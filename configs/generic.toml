@@ -1,0 +1,11 @@
+# Starting profile for an unpinned Wii U title.
+# Set paths in the command line or app; do not put game dumps or keys here.
+project_name = "Generic Wii U Title"
+output_dir = "export/generic"
+target_prefix = "wiiu-game"
+
+[target]
+# Optional identity and verification fields. Leave unset until identified.
+
+[hle_hooks]
+# Add only verified guest-address mappings for native replacements.

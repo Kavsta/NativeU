@@ -1,0 +1,38 @@
+# Build and generated output
+build/
+build-*/
+export/
+out/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CTestTestfile.cmake
+Makefile
+cmake_install.cmake
+compile_commands.json
+Testing/
+_deps/
+
+# Editor and OS files
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# User game data and keys
+*.rpx
+*.rpl
+*.wud
+*.wux
+*.wua
+*.tik
+*.tmd
+*.h3
+*.key
+keys.txt
+
+# Logs and captured output
+*.log
+*.ppm
+*.trace

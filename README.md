@@ -1,60 +1,71 @@
 # WiiURecompMac
 
-**An early-stage framework for native macOS ports of Wii U games.**
+An early-stage framework for native macOS ports of Wii U games. This repository now includes the first source snapshot of the analyzer, PowerPC recompiler, runtime foundations, per-game profile support, build setup, and shader inspection tools developed in the companion Paper Mario: Color Splash project.
 
-The goal is a reusable toolchain that analyzes Wii U executables, recompiles PowerPC code into native C++, supplies the Cafe OS services games use, and translates GX2 graphics for macOS. It should work from a per-game profile and report clearly what is supported, missing, or still being investigated.
-
-> **Status: planning and early development.** This repository currently contains the framework overview and roadmap. It is not yet a finished porting app or a general-purpose source tree. The shared toolchain is being developed alongside Paper Mario: Color Splash in the companion game repository.
+This is a starting codebase, not a finished general-purpose porting app. The only independently validated title in the source project's notes is The Legend of Zelda: The Wind Waker HD EU v0. Paper Mario: Color Splash has reached a coherent title screen in a recorded run, but the post-title graphics path remains blocked by an unbound GX2 pixel uniform block. No broad multi-title compatibility claim is made here.
 
 ## Target Macs and game data
 
-- **Hardware target:** Apple Silicon Macs from M1 Air through M6 Max. Wii U workloads are expected to fit within this range, but support must still be measured across chip generations, memory configurations, and macOS releases. Do not treat every model as validated until it has been tested.
-- **Game files:** users provide their own dump, including its code, content, and meta directories, plus their own keys.txt file. Game files and keys do not belong in either repository.
-- **Default location:** the app can look under ~/WiiURecomp for a game folder and keys.txt, then let the user choose another location.
-- **Custom locations:** provide separate game-folder and keys-file path fields. Users should be able to paste a copied pathname; do not require a fixed install location. Never copy keys into generated source, logs, or commits.
+The intended hardware range is Apple Silicon from M1 Air through M6 Max. Every model and macOS release still needs its own measured compatibility record.
 
-## Existing foundation
+Users provide their own Wii U dump, including `code`, `content`, and `meta`, and their own `keys.txt`. The planned app should look under `~/WiiURecomp` by default and allow separate, pasteable paths for the game folder and key file. This repository contains no game dump or keys. Keep those files, extracted game assets, generated game code, and local run logs out of version control.
 
-The companion project currently contains:
+## What is included
 
-- RPX/RPL analysis, relocation handling, and control-flow manifests.
-- A PowerPC-to-C++ static recompiler and generated native project support.
-- Guest memory, an Espresso interpreter, and Cafe OS high-level emulation.
-- GX2/Latte graphics support and an SDL3 host using Vulkan/MoltenVK on macOS.
-- Per-game profiles and tools for inspecting Wii U shader containers.
-- An Apple VideoToolbox H.264 decoder prototype.
+- `nWiiUAnalyzer/`: RPX/RPL parsing, relocation handling, executable analysis, manifests, and profile parsing.
+- `nWiiURecomp/`: PowerPC-to-C++ generation, generated-project support, command-line tools, and shader-container inspection/extraction.
+- `nWiiURuntime/`: guest memory, Espresso execution, Cafe OS services, GX2/Latte support, and runtime support code.
+- `configs/generic.toml`: an unpinned profile template. Put title-specific identities and verified HLE hooks in separate profiles.
+- First-party tests alongside the analyzer, recompiler, and runtime sources.
 
-These are foundations to evaluate and extract into this framework. They do not make every Wii U title compatible automatically.
+The snapshot was copied from `Kavsta/Paper-Mario-Color-Splash-Recomp` at commit `551aa70`. The original Color Splash repository was left intact. The copied runtime still contains WWHD-era defaults and renderer code; use an explicit game profile and treat renderer, video, and title-specific behavior as experimental until independently checked.
+
+## Build the host tools
+
+Install CMake, a C++20 compiler, OpenSSL, zlib, pkg-config, and shaderc. On macOS with Homebrew:
+
+```sh
+brew install cmake pkgconf openssl@3 zlib shaderc
+export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+cmake --build build -j4
+```
+
+This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. A generated native game runner additionally needs SDL3 and Vulkan/MoltenVK.
+
+Start with the generic profile when analyzing or recompiling an unidentified title:
+
+```sh
+./build/nWiiUAnalyzer/nwiiu-analyze --config configs/generic.toml \
+  /path/to/code/game.rpx build/game-manifest.json
+./build/nWiiURecomp/nwiiu-recompile --config configs/generic.toml \
+  /path/to/code/game.rpx /absolute/path/to/generated-game
+```
+
+The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
 ## Compatibility checklist
 
-This is the last recorded local validation state. A title-screen boot is a milestone, not a gameplay pass. Keep **verified**, **partial**, **blocked**, **not verified**, and **reported, not yet checked in** separate.
+Record each item separately for every title and tested Mac model:
 
-| Check | The Legend of Zelda: The Wind Waker HD EU v0 | Paper Mario: Color Splash |
-| --- | --- | --- |
-| Game profile / executable analysis | Verified baseline profile; this is the only independently validated title in the shared toolchain notes. | Color Splash profile exists; native project builds. |
-| Native start / title screen | The Cemu-derived port is the established playable baseline. Record the exact build and host when reproducing. | Native runner starts and has rendered coherent title-screen art. |
-| First controllable gameplay | Game plays through the Cemu-derived host; record a reproducible gameplay checkpoint before claiming full-playthrough support. | Not verified. The last recorded run stopped progressing after title input. |
-| Main rendering path | Baseline for WWHD; capture feature-level renderer evidence before claiming broader GX2 coverage. | Blocked after the title transition by an unbound pixel uniform block in the GX2/PM4 path. |
-| Video playback | Not separately recorded in the current compatibility notes. | H.264 decoder produced 607 frames in a run; visible playback is not verified. |
-| Audio | Needs a dedicated, reproducible pass record. | Not verified. |
-| Controller input | Needs a dedicated, reproducible pass record. | Scripted title input was observed; reliable gameplay control is not verified. |
-| Save / reload | Needs a dedicated, reproducible pass record. | Not verified. |
-| Mac model and macOS version | Record the exact tested hardware and OS with each run. | Development Mac only; exact compatibility coverage is not established. |
+| Check | Wind Waker HD EU v0 | Paper Mario: Color Splash |
+|---|---|---|
+| Profile / executable analysis | Validated baseline profile | Profile exists; native project builds |
+| Native launch / title screen | Cemu-derived port is the established playable baseline | Coherent title-screen art recorded |
+| First controllable gameplay | Record a reproducible checkpoint before claiming full support | Not verified; last recorded run stalled after title input |
+| Main rendering | Baseline for WWHD; broader GX2 coverage needs feature-level evidence | Blocked after title transition by unbound pixel uniform block in GX2/PM4 path |
+| Video | Needs a dedicated pass record | 607 frames decoded; visible playback not verified |
+| Audio / input / save and reload | Needs dedicated pass records | Audio and save/reload not verified; reliable gameplay input not verified |
+| Mac and macOS coverage | Record exact hardware and OS | Development Mac only; wider coverage unestablished |
 
-**Pending reports:** a collaborator reports shader caching, hardware video decoding, renderer optimizations, a direct Metal backend, and a Wind Waker title-screen boot in a separate build. These are not counted as verified here until the changes are committed, reviewed, and reproduced. Update the table from logs and builds after that handoff.
+Collaborator reports of shader caching, hardware video decoding, renderer optimizations, direct Metal, and a Wind Waker title-screen boot remain unverified here until committed, reviewed, and reproduced.
 
-## Roadmap
+## Next stages
 
-1. Finish a reliable Color Splash milestone: resolve post-title rendering, verify video and audio, establish controller input, and reach gameplay.
-2. After that progress is checked in, classify each change as shared framework, macOS backend, or game-specific, then move only reviewed and reproducible shared improvements here. See [COLOR_SPLASH_FRAMEWORK_HANDOFF.md](COLOR_SPLASH_FRAMEWORK_HANDOFF.md).
-3. Make title setup profile-driven: accept a user-selected game folder and keys-file path, generate an import/HLE report, and explain blockers before launch.
-4. Improve macOS onboarding with dependency checks, stable save/log locations, controller configuration, and application packaging.
-5. Validate the same framework with multiple independent game profiles and publish compatibility results based on observed tests.
-
-## Guiding principles
-
-- A successful compile, title screen, or window launch is not proof that a game works.
-- Keep title identity and settings in profiles; avoid hidden title-specific behavior in shared runtime code.
-- Diagnose missing imports and rendering failures with logs that name the guest routine, state, and draw call.
-- Never put game dumps, keys, copyrighted assets, or generated game content in the repositories.
+1. Resolve the Color Splash post-title rendering blocker and record a reproducible gameplay milestone.
+2. Review new Color Splash work and move only reusable, evidenced changes into this repository. Follow [the framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md).
+3. Separate per-game identity, addresses, hooks, and quirks into profiles.
+4. Build the macOS setup flow around user-selected game and key paths.
+5. Validate multiple games and Apple Silicon configurations before making compatibility claims.
