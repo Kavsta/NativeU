@@ -2819,27 +2819,41 @@ runtime.register_handler(
                 replay_address = previous->second.replay_address;
                 replay_capacity = previous->second.replay_capacity;
             }
-            const uint32_t required = static_cast<uint32_t>(payload_size);
+            // Keep capacities aligned so released neighbors can coalesce.
+            const uint32_t required =
+                (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
+            const auto reuse_free_block = [&] {
+                const auto best = replay_free_blocks_.lower_bound(required);
+                if (best == replay_free_blocks_.end()) return false;
+                replay_address = best->second;
+                replay_capacity = required;
+                // Split the remainder so one small list cannot pin a large
+                // block until that list is eventually retired.
+                const uint32_t remainder = best->first - required;
+                replay_free_blocks_.erase(best);
+                if (remainder != 0) {
+                    replay_free_blocks_.emplace(remainder,
+                                                replay_address + required);
+                }
+                return true;
+            };
+            if (required < replay_capacity) {
+                // Lists are often re-recorded at lower peak sizes. Release
+                // their unused tails immediately instead of keeping them live.
+                replay_free_blocks_.emplace(replay_capacity - required,
+                                            replay_address + required);
+                replay_capacity = required;
+                if (required == 0) replay_address = 0;
+            }
             if (required > replay_capacity) {
                 // A list that outgrew its replay block gives the old block
                 // back so re-recorded lists do not leak the bump arena.
                 if (replay_capacity != 0) {
-                    replay_free_blocks_.emplace_back(replay_address,
-                                                     replay_capacity);
+                    replay_free_blocks_.emplace(replay_capacity, replay_address);
                     replay_address = 0;
                     replay_capacity = 0;
                 }
-                bool reused = false;
-                for (auto block = replay_free_blocks_.begin();
-                     block != replay_free_blocks_.end(); ++block) {
-                    if (block->second >= required) {
-                        replay_address = block->first;
-                        replay_capacity = block->second;
-                        replay_free_blocks_.erase(block);
-                        reused = true;
-                        break;
-                    }
-                }
+                bool reused = reuse_free_block();
                 if (!reused) {
                     replay_data_cursor_ =
                         (replay_data_cursor_ + 15) & ~uint32_t{15};
@@ -2854,18 +2868,22 @@ runtime.register_handler(
                                 it->second.replay_capacity != 0 &&
                                 it->second.last_used + 120 <
                                     state_.swap_count) {
-                                replay_free_blocks_.emplace_back(
-                                    it->second.replay_address,
-                                    it->second.replay_capacity);
+                                replay_free_blocks_.emplace(
+                                    it->second.replay_capacity,
+                                    it->second.replay_address);
                                 it = recorded_display_lists_.erase(it);
                             } else {
                                 ++it;
                             }
                         }
-                        std::sort(replay_free_blocks_.begin(),
-                                  replay_free_blocks_.end());
+                        std::vector<std::pair<uint32_t, uint32_t>> by_address;
+                        by_address.reserve(replay_free_blocks_.size());
+                        for (const auto& [capacity, address] : replay_free_blocks_) {
+                            by_address.emplace_back(address, capacity);
+                        }
+                        std::sort(by_address.begin(), by_address.end());
                         std::vector<std::pair<uint32_t, uint32_t>> merged;
-                        for (const auto& block : replay_free_blocks_) {
+                        for (const auto& block : by_address) {
                             if (!merged.empty() &&
                                 merged.back().first + merged.back().second ==
                                     block.first) {
@@ -2884,17 +2902,11 @@ runtime.register_handler(
                                 kDisplayListReplayScratch;
                             merged.pop_back();
                         }
-                        replay_free_blocks_ = std::move(merged);
-                        for (auto block = replay_free_blocks_.begin();
-                             block != replay_free_blocks_.end(); ++block) {
-                            if (block->second >= required) {
-                                replay_address = block->first;
-                                replay_capacity = block->second;
-                                replay_free_blocks_.erase(block);
-                                reused = true;
-                                break;
-                            }
+                        replay_free_blocks_.clear();
+                        for (const auto& [address, capacity] : merged) {
+                            replay_free_blocks_.emplace(capacity, address);
                         }
+                        reused = reuse_free_block();
                     }
                     if (!reused &&
                         required >
@@ -2923,6 +2935,37 @@ runtime.register_handler(
                 std::move(commands)};
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
+            if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
+                static uint64_t last_report = std::numeric_limits<uint64_t>::max();
+                if (last_report == std::numeric_limits<uint64_t>::max() ||
+                    state_.swap_count - last_report >= 300) {
+                    last_report = state_.swap_count;
+                    uint64_t live = 0, payload = 0, free = 0;
+                    uint32_t largest = 0;
+                    for (const auto& [address, list] : recorded_display_lists_) {
+                        (void)address;
+                        live += list.replay_capacity;
+                        for (const auto& command : list.commands) {
+                            if (!command.data.empty()) {
+                                payload = (payload + 15) & ~uint64_t{15};
+                                payload += command.data.size();
+                            }
+                        }
+                    }
+                    for (const auto& block : replay_free_blocks_) {
+                        free += block.first;
+                        largest = std::max(largest, block.first);
+                    }
+                    std::fprintf(stderr,
+                        "DL-ARENA swap=%llu cursor=%u lists=%zu live=%llu "
+                        "payload=%llu free=%llu largest=%u\n",
+                        static_cast<unsigned long long>(state_.swap_count),
+                        replay_data_cursor_, recorded_display_lists_.size(),
+                        static_cast<unsigned long long>(live),
+                        static_cast<unsigned long long>(payload),
+                        static_cast<unsigned long long>(free), largest);
+                }
+            }
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLEND size=%u\n", size);
             }

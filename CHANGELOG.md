@@ -1,9 +1,21 @@
 # Changelog
 
-Changes on the fork's working line (`wiiu/main`). Everything below is dated
-2026-11-25 unless noted. Gates are default off unless stated; every change that
-landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class
-test machines (+-20 % noise on the shared base M5).
+Changes on the fork's working line (`wiiu/main`) plus explicitly labeled local
+follow-ups. Everything below is dated 2026-11-25 unless noted. Gates are default
+off unless stated. Integrated changes ship with synthetic-data unit tests;
+local follow-ups identify their verification status. Numbers are from Apple
+M5-class test machines (+-20 % noise on the shared base M5).
+
+## 2026-11-28 (local runtime follow-up)
+
+- Indexed the Color Splash follow-up history and ported three broadly reusable
+  runtime changes: paced guest-clock reads, bulk repeated memory fills, and
+  best-fit display-list replay allocation. See
+  [`COLOR-SPLASH-FOLLOWUP-INDEX.md`](COLOR-SPLASH-FOLLOWUP-INDEX.md)
+  for the commit inventory and the performance evidence and limits.
+- The full Release build completed successfully after pointing CMake at the
+  Apple Silicon OpenSSL installation. Tests were not run, and these changes
+  have not been validated in gameplay.
 
 ## 2026-11-25 (documentation)
 

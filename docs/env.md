@@ -99,6 +99,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_PRESENT_DUMP=<dir>` | Dump the composited window frame (shows the loading card). |
 | `NWIIU_TARGET_DUMP`, `NWIIU_DRAW_INPUT_DUMP`, `NWIIU_EXIT_SWAP`, `NWIIU_SWAP_LOG` | Render-target dumps, draw input dumps, exit after a swap count, per-swap log. |
 | `NWIIU_VTX_CACHE_VERIFY` | Verify every vertex-cache use (diagnostic). |
+| `NWIIU_DL_ARENA_STATS=1` | Every 300 swaps, report display-list replay arena cursor, live payload, free capacity, and largest free block. |
 
 Malformed numeric values are rejected (treated as off or the default) rather than
 wrapped; `NWIIU_TRANSLATION_CAP` and `NWIIU_BATCH_FLUSH` parse strictly.

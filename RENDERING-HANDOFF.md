@@ -1,14 +1,147 @@
 # Rendering investigation handoff
 
-Updated 2026-11-24. This note records the current Color Splash rendering
-investigation and where the next work should resume.
+Updated 2026-11-28. This note records the current general-runtime follow-up and
+the earlier Color Splash movie and rendering findings.
 
-## Current state
+## General-runtime follow-up port (2026-11-28)
+
+- Compared the local Color Splash branch with this checkout's baseline
+  `f202a32`, then ported three reusable runtime changes: swap-paced guest clock
+  reads and sleeping, block-copy expansion for repeated memory fills, and a
+  capacity-indexed display-list replay allocator with opt-in arena statistics.
+  The commit inventory and Color Splash measurements are in
+  [`COLOR-SPLASH-FOLLOWUP-INDEX.md`](COLOR-SPLASH-FOLLOWUP-INDEX.md).
+- The full Release build completed successfully with
+  `cmake --build build -j8`. This compiled the runtime and the project targets;
+  it is compile evidence only. Tests were not run, and neither game was
+  launched, so gameplay correctness and FPS impact are unverified.
+- CMake initially found an x86_64 OpenSSL library from `/usr/local` on this
+  Apple Silicon host. Reconfiguring with Homebrew's ARM OpenSSL path fixed the
+  local build; no project source change was needed for that setup issue.
+- The prior `fork` remote URL for `Kavsta/NewURecompSplash` no longer resolves.
+  The user's connected account lists the private general-tool repository as
+  `Kavsta/WiiURecompMac`; this work is kept on the separate
+  `codex/runtime-followup-2026-11-28` branch so the existing `main` stays
+  unchanged.
+
+## Movie playback investigation (2026-11-27)
+
+### What the logs show
+
+- The friend's baseline is local commit `f202a32`. Its handoff describes a
+  coherent title screen, but says the movie shader still falls back to the
+  software renderer with an `unbound GX2 uniform block` error. That note does
+  not establish that this exact baseline was verified through the movie or
+  gameplay. The earlier report of a semi-smooth movie came from a different
+  build/run, so this was not a controlled before-and-after comparison.
+- A controlled run of the local follow-up commit `a33bece` produced 2,500
+  1280x720 decoded movie frames through timestamp 83.416 seconds. H264 setup,
+  execution, and end calls succeeded, and the log reported no missing HLE
+  imports. Output was around 30 frames per second, but frame timestamps were
+  not in display order: 833 of 2,499 adjacent timestamps moved backwards. The
+  first observed reversal was from 1367 ms to 1334 ms at frame 39. This can
+  make motion look jerky even when the decoder is producing frames steadily.
+- Apple documents that VideoToolbox decompression output callbacks may arrive
+  in an order different from display order. That makes missing presentation
+  timestamp reordering a strong lead for the choppy movie image, but the logs
+  alone do not prove it is the only cause. The next video check should record
+  decode order, presentation timestamps, and the order in which frames are
+  submitted to the renderer, then verify a timestamp-ordered queue.
+- The sampled AX audio-mix trace contained 1,103 mix windows, 291 with active
+  voices, no clipped samples in that raw mix, and a peak of 20,379/32,767. This
+  rules out clipping at that sampled mix stage for that run; it does not rule
+  out clipping or timing errors later in resampling, device output, or movie
+  audio synchronization. Audio quality was therefore not confirmed fixed.
+- The pending callback queue peaked at 5,458 in one run and 6,868 in another.
+  Repeated producers included the app-frame callback and TV/DRC final-mix
+  callbacks. This is evidence of callback backlog, but does not by itself
+  identify which callback or scheduling behavior causes the audible errors.
+
+### First-button audio improvement in the local build
+
+- The user reported that audio on the first button press sounded much better
+  in the local build before the source was reverted. The direct audio-timing
+  change in local commit `a33bece` was in
+  `CafeRuntime::service_audio_frame()`: it changed the phase advance from a
+  fixed 800 samples per rendered frame to `800 * clamp(swap_interval, 1, 4)`.
+  Color Splash uses swap interval 2, so the runtime advances 1,600 samples per
+  30 Hz frame. This was intended to keep AX callbacks aligned with the audio
+  sample rate while the game renders at 30 Hz. It is the strongest code-level
+  explanation for the reported improvement, though there was no isolated
+  audio A/B test to prove it caused the change by itself.
+- Restoring the source to friend baseline `f202a32` removed this cadence
+  adjustment; the checked-out source is back to the fixed `audio_sample_phase_
+  += 800` behavior. The improved first-button sound should therefore be
+  treated as a result from the earlier local build, not the restored source.
+- The same local build did not produce a comparable improvement in the movie
+  scene. In the latest retained candidate run, all 2,500 decoded frames
+  arrived, but 833 of 2,499 adjacent timestamps still moved backwards. The
+  callback queue peaked at 7,164 pending callbacks. The user reported that the
+  movie still looked and sounded much the same; decoder throughput alone did
+  not make playback smooth.
+- The plaza transition remained blocked. The prior controlled attempt to enter
+  it completed `H264DECEnd` and `H264DECClose`, then guest-faulted with
+  `invalid mutex` in `OSLockMutex` at PC `0xC0004708`, LR `0x024353B4`, address
+  0, width 44. The user also reported that the latest play-test appeared to
+  crash as the scene ended while trying to enter Plaza. Its saved log instead
+  ends at the instruction budget at PC `0x025E2104` after decoder shutdown; it
+  does not record the mutex fault, and the app process was still present when
+  checked. No run confirmed playable plaza gameplay. Keep the earlier mutex
+  fault separate from the later budget stop and the user's visual report.
+
+### Audio scheduling and the guest mutex fault
+
+- An earlier controlled log completed `H264DECEnd` and `H264DECClose`, then
+  stopped on `invalid mutex` in `OSLockMutex`: PC `0xC0004708`, LR
+  `0x024353B4`, address 0, width 44. This places that failure after movie
+  decoding had completed in that run; it is a separate issue from a frame
+  timestamp arriving out of order.
+- Cemu's AX implementation keeps nested `AXUserBegin`/`AXUserEnd` protection
+  per guest thread and temporarily raises that thread's instruction quantum by
+  10,000. Its source comments specifically warn that Color Splash can block if
+  it is rescheduled while inside that protected section. The local HLE path
+  uses one shared `audio_protect_depth_` and does not apply that quantum boost.
+  This difference is a concrete lead for callback scheduling and the mutex
+  failure, but it has not yet been proven as the sole cause.
+- The attempted scripted post-movie A press was not a valid gameplay test:
+  one run delivered A before `H264DECEnd`; other bounded runs reached their
+  artificial instruction limit without proving a successful transition. Do
+  not describe gameplay as verified.
+
+### Why the build appears to have gone backwards
+
+The previous semi-smooth movie and the later local run were not the same
+revision under a controlled comparison. The local commit `a33bece` added
+changes across 17 files, including H264 callback/timestamp handling, callback
+arguments, audio phase handling, filesystem behavior, and diagnostics. The
+available logs show movie frames were decoded, but also show timestamp
+reversals, callback backlog, and the separate post-movie mutex fault. They do
+not establish which individual change caused the perceived regression, or
+whether the apparent difference came from build, configuration, or run-to-run
+conditions.
+
+The source checkout has since been restored to `f202a32`; no build was run
+after that restoration. Any existing executable may still contain the earlier
+locally built code and should not be treated as a build of the restored source.
+No files have been uploaded or published.
+
+### Source references
+
+- Cemu AX protection and scheduling behavior:
+  [`ax_voice.cpp`](https://github.com/cemu-project/Cemu/blob/2f49c079da1d50b85cea0ed99aedda58846b3523/src/Cafe/OS/libs/snd_core/ax_voice.cpp)
+- VideoToolbox callback ordering:
+  [Apple VideoToolbox decompression output callback](https://developer.apple.com/documentation/videotoolbox/vtdecompressionoutputcallback?changes=_4)
+- Relevant local logs, when still present:
+  `/private/tmp/colorsplash-stop-context-fullrun.log`,
+  `/private/tmp/colorsplash-postmovie-a.log`, and
+  `/private/tmp/colorsplash-gameplay-fallback-controlled.log`.
+
+## Earlier title-renderer diagnosis (2026-11-24)
 
 The game reaches its title screen and renders coherent title art. After input,
 the movie/transition rendering path still falls back to the software renderer
-with an `unbound GX2 uniform block` error. The latest diagnostic run ended at
-its configured 10-billion-instruction budget without a guest memory fault.
+with an `unbound GX2 uniform block` error. That earlier diagnostic run ended
+at its configured 10-billion-instruction budget without a guest memory fault.
 The observed draw range is around draw 53,501.
 
 ## Evidence collected

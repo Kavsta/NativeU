@@ -725,8 +725,11 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                                 earliest = &t;
                             }
                         }
-                        if (earliest != nullptr &&
-                            earliest->wake_tick > coreinit_.ticks()) {
+                        const uint64_t now =
+                            clock_tie_ != nullptr && clock_tie_->started()
+                                ? clock_tie_->target_ticks()
+                                : coreinit_.ticks();
+                        if (earliest != nullptr && earliest->wake_tick > now) {
                             advance_idle_to(earliest->wake_tick);
                         }
                     }
@@ -787,6 +790,12 @@ int32_t Machine::current_thread_priority() const {
 }
 
 uint64_t Machine::current_time_ticks() const {
+    // Once swap pacing starts, wall time is the shared guest timebase. Host
+    // worker instruction deltas aggregate work from several guest cores and
+    // would make OS time run faster as more cores stay busy.
+    if (clock_tie_ != nullptr && clock_tie_->started()) {
+        return clock_tie_->target_ticks();
+    }
     if (current_ == nullptr) {
         return coreinit_.ticks();
     }
@@ -807,12 +816,19 @@ void Machine::clamp_clock_to_wall() {
 }
 
 void Machine::advance_idle_to(uint64_t target) {
-    const uint64_t now = coreinit_.ticks();
+    const bool wall_clock = clock_tie_ != nullptr && clock_tie_->started();
+    const uint64_t now = wall_clock ? clock_tie_->target_ticks()
+                                    : coreinit_.ticks();
     if (target <= now) {
         return;
     }
     if (clock_tie_ != nullptr) {
         target = clock_tie_->idle_to(now, target);
+        // The tie waits for a wall-clock deadline. Advancing instruction-based
+        // ticks by the same amount would put guest time ahead again.
+        if (wall_clock) {
+            return;
+        }
     }
     coreinit_.advance_ticks(target - now);
 }
@@ -914,7 +930,10 @@ void Machine::sleep_current(uint64_t delta_ticks) {
 }
 
 void Machine::wake_elapsed_sleepers() {
-    const uint64_t now = coreinit_.ticks();
+    const uint64_t now =
+        clock_tie_ != nullptr && clock_tie_->started()
+            ? clock_tie_->target_ticks()
+            : coreinit_.ticks();
     for (auto& candidate : threads_) {
         if (candidate.state == ThreadState::waiting && candidate.sleeping &&
             candidate.wake_tick <= now) {
