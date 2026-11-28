@@ -23,6 +23,11 @@ the earlier Color Splash movie and rendering findings.
   `Kavsta/WiiURecompMac`; this work is kept on the separate
   `codex/runtime-followup-2026-11-28` branch so the existing `main` stays
   unchanged.
+- The branch is published at `23dc948`, and the local worktree is clean.
+  GitHub reports no common commit ancestor between this workline and the
+  repository's current `main`, so it cannot create a normal compare or pull
+  request for this branch. Keep it separate until the histories are reconciled;
+  do not merge it into `main` as-is.
 
 ## Movie playback investigation (2026-11-27)
 
