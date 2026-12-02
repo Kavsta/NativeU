@@ -167,6 +167,11 @@ add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME machine_test COMMAND machine_test)
+
+# Synthetic AX fixtures run without a game dump, SDL window or audio device.
+set_tests_properties(cafe_runtime_test machine_test PROPERTIES
+    LABELS "audio"
+    TIMEOUT 60)
 add_test(NAME machine_host_sleep_test COMMAND machine_test --host-sleep)
 add_test(NAME machine_host_contention_park_test
          COMMAND machine_test --host-contention-park)

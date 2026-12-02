@@ -190,6 +190,18 @@ building the native runner:
 It accepts either the game directory or the full path to code/main.rpx. Add
 runner options after the game path when needed.
 
+## Automated audio checks
+
+Run `tools/test-audio.sh` to build and run synthetic audio/runtime tests without
+opening a game window or audio device. No game dump or generated runner is
+needed. Set `CMAKE_BUILD_TYPE=Debug` for a debug build; pass a separate build
+directory as the script's first argument. Dependencies are CMake, a C++20
+compiler, OpenSSL, zlib, pkg-config, shaderc and SPIRV-Cross.
+
+The prepared [audio workflow](.github/workflows/audio.yml) runs Debug and Release
+on macOS for pushes and pull requests. See [audio correctness](AUDIO-CORRECTNESS.md)
+for the changes, coverage and remaining validation limits.
+
 ## Scope and limitations
 
 - This is an experimental recompilation project, not a drop-in Wii U emulator.

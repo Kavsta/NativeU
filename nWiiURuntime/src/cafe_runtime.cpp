@@ -42,6 +42,39 @@ constexpr uint32_t kAxSampleStride = kAxSamples * sizeof(uint32_t);
 constexpr uint32_t kAxSamplesOffset = 0x100;
 constexpr uint32_t kAxVoiceBase = 0x01012000;
 constexpr uint32_t kAxVoiceSize = 0x58;
+// Separate from the fixed Cafe system page, voices and final-mix buffers.
+constexpr uint32_t kAxAuxBase = 0x01020000;
+constexpr uint32_t kAxAuxStride = 0x1000;
+constexpr uint32_t kAxAuxInfo = 0x20;
+constexpr uint32_t ax_slot(uint32_t device, uint32_t id) {
+    return device == 0 ? 0 : 1 + id;
+}
+constexpr uint32_t ax_aux_data(uint32_t device, uint32_t id, uint32_t bus) {
+    return kAxAuxBase + (ax_slot(device, id) * 3 + bus) * kAxAuxStride;
+}
+constexpr bool ax_valid_device(uint32_t device, uint32_t id) {
+    return device < kAxDevices.size() && id < kAxDevices[device];
+}
+
+using AxPlane = std::array<int32_t, kAxSamples>;
+AxPlane read_ax_plane(const GuestMemory &memory, uint32_t address) {
+    AxPlane samples{};
+    for (size_t i = 0; i < samples.size(); ++i) {
+        samples[i] = static_cast<int32_t>(memory.read32(address + i * 4, 0));
+    }
+    return samples;
+}
+void write_ax_plane(GuestMemory &memory, uint32_t address, const AxPlane &samples) {
+    for (size_t i = 0; i < samples.size(); ++i) {
+        memory.write32(address + i * 4, static_cast<uint32_t>(samples[i]), 0);
+    }
+}
+uint32_t ax_relative_offset(uint32_t address, uint32_t offset, uint32_t reference,
+                            uint16_t format) {
+    const int64_t bytes = static_cast<int64_t>(address) - reference;
+    const int64_t units = format == 0 ? bytes * 2 : format == 0x0A ? bytes / 2 : bytes;
+    return static_cast<uint32_t>(static_cast<int64_t>(offset) + units);
+}
 }
 
 void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
@@ -59,6 +92,7 @@ void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
     proc_ui_.register_handlers(*this);
     padscore_.register_handlers(*this);
     act_.register_handlers(*this);
@@ -104,15 +138,23 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         });
     const auto init_audio = [this](CPUContext&, GuestMemory&) {
         ax_voices_.fill({});
+        audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
         aux_callbacks_.clear();
+        for (auto &volumes : aux_return_volume_)
+            volumes.fill(0x8000);
+        ++audio_generation_;
+        audio_sample_phase_ = 0;
+        audio_read_ = audio_write_ = audio_count_ = 0;
         return HleAction::return_to_lr;
     };
+    for (auto &volumes : aux_return_volume_)
+        volumes.fill(0x8000);
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
     register_handler(
         "sndcore2", "AXInitWithParams",
-        [init_audio](CPUContext& cpu, GuestMemory& memory) {
+        [this, init_audio](CPUContext &cpu, GuestMemory &memory) {
             constexpr int32_t kInitInvalidRenderer = -2;
             constexpr int32_t kInitInvalidFrameSize = -3;
             constexpr int32_t kInitInvalidPipeline = -4;
@@ -135,6 +177,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidPipeline);
             } else {
                 init_audio(cpu, memory);
+                audio_renderer_samples_ = renderer == 0 ? 96 : 144;
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                    std::fprintf(stderr, "AUDIO_INIT renderer=%u hz=%u samples=%u\n",
+                                 renderer, audio_renderer_samples_ * 1000 / 3,
+                                 audio_renderer_samples_);
+                }
                 cpu.gpr[3] = 0;
             }
             return HleAction::return_to_lr;
@@ -143,6 +191,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
             ax_voices_.fill({});
+            aux_callbacks_.clear();
+            ++audio_generation_;
+            audio_read_ = audio_write_ = audio_count_ = 0;
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -215,9 +266,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
             return HleAction::return_to_lr;
         });
-    // snduser2 (MIX / AXFX effects) accepted as no-ops. There is no
-    // mixer yet; the guest only needs the calls to succeed. GetMemSize reports
-    // a small buffer so the guest allocates something non-null.
+    // snduser2 MIX/AXFX helpers remain stubs. Registered guest auxiliary
+    // callbacks process the bus buffers; these helpers do not implement effects.
     for (const char* name :
          {"MIXInit", "MIXQuit", "MIXReleaseChannel", "MIXUpdateSettings",
           "AXFXSetHooks", "AXFXGetHooks"}) {
@@ -291,6 +341,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             voice.end_offset = memory.read32(offsets + 8, cpu.pc);
             voice.current_offset = memory.read32(offsets + 0xC, cpu.pc);
             voice.data = memory.read32(offsets + 0x10, cpu.pc);
+            voice.sample_data = voice.loop_data = voice.end_data = voice.data;
             if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
                 static std::atomic<uint64_t> calls{};
                 const uint64_t sequence =
@@ -319,9 +370,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             const uint32_t offsets = cpu.gpr[4];
             memory.write16(offsets, voice.format, cpu.pc);
             memory.write16(offsets + 2, voice.looping, cpu.pc);
-            memory.write32(offsets + 4, voice.loop_offset, cpu.pc);
-            memory.write32(offsets + 8, voice.end_offset, cpu.pc);
-            memory.write32(offsets + 0xC, voice.current_offset, cpu.pc);
+            memory.write32(offsets + 4,
+                           ax_relative_offset(voice.loop_data, voice.loop_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
+            memory.write32(offsets + 8,
+                           ax_relative_offset(voice.end_data, voice.end_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
+            memory.write32(offsets + 0xC,
+                           ax_relative_offset(voice.sample_data, voice.current_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
             memory.write32(offsets + 0x10, voice.data, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -333,12 +393,14 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
-    register_handler(
-        "snd_core", "AXGetVoiceCurrentOffsetEx",
-        [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = ax_voice(cpu.gpr[3]).current_offset;
-            return HleAction::return_to_lr;
-        });
+    register_handler("snd_core", "AXGetVoiceCurrentOffsetEx",
+                     [this](CPUContext &cpu, GuestMemory &) {
+                         const auto &voice = ax_voice(cpu.gpr[3]);
+                         cpu.gpr[3] =
+                             ax_relative_offset(voice.sample_data, voice.current_offset,
+                                                cpu.gpr[4], voice.format);
+                         return HleAction::return_to_lr;
+                     });
     register_handler(
         "snd_core", "AXGetVoiceLoopCount",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -350,39 +412,59 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
             voice.end_offset = cpu.gpr[4];
-            voice.data = cpu.gpr[5];
-            memory.write32(cpu.gpr[3] + 0x3C, voice.end_offset, cpu.pc);
-            memory.write32(cpu.gpr[3] + 0x44, voice.data, cpu.pc);
+            voice.end_data = cpu.gpr[5];
+            memory.write32(cpu.gpr[3] + 0x3C,
+                           ax_relative_offset(voice.end_data, voice.end_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
             return HleAction::return_to_lr;
         });
-    register_handler(
-        "snd_core", "AXSetVoiceEndOffset",
-        [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).end_offset = cpu.gpr[4];
-            memory.write32(cpu.gpr[3] + 0x3C, cpu.gpr[4], cpu.pc);
-            return HleAction::return_to_lr;
-        });
+    register_handler("snd_core", "AXSetVoiceEndOffset",
+                     [this](CPUContext &cpu, GuestMemory &memory) {
+                         auto &voice = ax_voice(cpu.gpr[3]);
+                         voice.end_offset = cpu.gpr[4];
+                         voice.end_data = voice.data;
+                         memory.write32(cpu.gpr[3] + 0x3C, cpu.gpr[4], cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
     register_handler(
         "snd_core", "AXSetVoiceLoopOffsetEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
             voice.loop_offset = cpu.gpr[4];
-            voice.data = cpu.gpr[5];
-            memory.write32(cpu.gpr[3] + 0x38, voice.loop_offset, cpu.pc);
-            memory.write32(cpu.gpr[3] + 0x44, voice.data, cpu.pc);
+            // The next block must not replace samples still playing now.
+            voice.loop_data = cpu.gpr[5];
+            memory.write32(cpu.gpr[3] + 0x38,
+                           ax_relative_offset(voice.loop_data, voice.loop_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
             return HleAction::return_to_lr;
         });
-    register_handler(
-        "snd_core", "AXSetVoiceLoopOffset",
-        [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).loop_offset = cpu.gpr[4];
-            memory.write32(cpu.gpr[3] + 0x38, cpu.gpr[4], cpu.pc);
-            return HleAction::return_to_lr;
-        });
+    register_handler("snd_core", "AXSetVoiceLoopOffset",
+                     [this](CPUContext &cpu, GuestMemory &memory) {
+                         auto &voice = ax_voice(cpu.gpr[3]);
+                         voice.loop_offset = cpu.gpr[4];
+                         voice.loop_data = voice.data;
+                         memory.write32(cpu.gpr[3] + 0x38, cpu.gpr[4], cpu.pc);
+                         return HleAction::return_to_lr;
+                     });
     register_handler(
         "snd_core", "AXSetVoiceSamplesAddr",
-        [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).data = cpu.gpr[4];
+        [this](CPUContext &cpu, GuestMemory &memory) {
+            auto &voice = ax_voice(cpu.gpr[3]);
+            voice.data = cpu.gpr[4];
+            memory.write32(cpu.gpr[3] + 0x38,
+                           ax_relative_offset(voice.loop_data, voice.loop_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
+            memory.write32(cpu.gpr[3] + 0x3C,
+                           ax_relative_offset(voice.end_data, voice.end_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
+            memory.write32(cpu.gpr[3] + 0x40,
+                           ax_relative_offset(voice.sample_data, voice.current_offset,
+                                              voice.data, voice.format),
+                           cpu.pc);
             memory.write32(cpu.gpr[3] + 0x44, cpu.gpr[4], cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -453,11 +535,20 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceDeviceMix",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
-            const bool apply_mix =
-                cpu.gpr[4] == 0 && cpu.gpr[5] == 0 && cpu.gpr[6] != 0;
+            const uint32_t device = cpu.gpr[4], id = cpu.gpr[5];
+            const bool apply_mix = ax_valid_device(device, id) && cpu.gpr[6] != 0;
             if (apply_mix) {
-                voice.mix[0] = memory.read16(cpu.gpr[6], cpu.pc);
-                voice.mix[1] = memory.read16(cpu.gpr[6] + 0x10, cpu.pc);
+                memory.validate_range(cpu.gpr[6], kAxChannels[device] * 16, cpu.pc,
+                                      MemoryAccess::read);
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    auto &mix = voice.mix[device][id][channel];
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        const uint32_t at = cpu.gpr[6] + channel * 16 + bus * 4;
+                        mix.volume[bus] = memory.read16(at, cpu.pc);
+                        mix.delta[bus] =
+                            static_cast<int16_t>(memory.read16(at + 2, cpu.pc));
+                    }
+                }
             }
             if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
                 static std::atomic<uint64_t> calls{};
@@ -468,9 +559,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                  "AUDIO_HLE device_mix seq=%llu voice=%08X "
                                  "device=%08X bus=%08X ptr=%08X applied=%u "
                                  "mix=%04X/%04X\n",
-                                 static_cast<unsigned long long>(sequence),
-                                 cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
-                                 apply_mix ? 1u : 0u, voice.mix[0], voice.mix[1]);
+                                 static_cast<unsigned long long>(sequence), cpu.gpr[3],
+                                 cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
+                                 apply_mix ? 1u : 0u, voice.mix[0][0][0].volume[0],
+                                 voice.mix[0][0][1].volume[0]);
                 }
             }
             cpu.gpr[3] = 0;
@@ -612,8 +704,15 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXRegisterAuxCallback",
-        [this](CPUContext& cpu, GuestMemory&) {
+        "snd_core", "AXRegisterAuxCallback",
+        [this](CPUContext &cpu, GuestMemory &memory) {
+            if (!ax_valid_device(cpu.gpr[3], cpu.gpr[4]) || cpu.gpr[5] >= 3) {
+                cpu.gpr[3] = static_cast<uint32_t>(-1);
+                return HleAction::return_to_lr;
+            }
+            if (cpu.gpr[6] != 0) {
+                memory.validate(cpu.gpr[6], 4, cpu.pc, MemoryAccess::execute);
+            }
             const auto key =
                 std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
             if (cpu.gpr[6] == 0) {
@@ -625,8 +724,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXGetAuxCallback",
-        [this](CPUContext& cpu, GuestMemory& memory) {
+        "snd_core", "AXSetAuxReturnVolume", [this](CPUContext &cpu, GuestMemory &) {
+            if (!ax_valid_device(cpu.gpr[3], cpu.gpr[4]) || cpu.gpr[5] >= 3) {
+                cpu.gpr[3] = static_cast<uint32_t>(-1);
+            } else {
+                aux_return_volume_[ax_slot(cpu.gpr[3], cpu.gpr[4])][cpu.gpr[5]] =
+                    static_cast<uint16_t>(cpu.gpr[6]);
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetAuxCallback", [this](CPUContext &cpu, GuestMemory &memory) {
             const auto callback = aux_callbacks_.find(
                 std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]));
             if (cpu.gpr[6] != 0) {
@@ -726,7 +835,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "AXSetDRCVSLimiterThreshold", "AXSetDRCVSOutputGain",
         "AXSetDRCVSSpeakerPosition", "AXSetDRCVSSurroundDepth",
         "AXSetDRCVSSurroundLevelGain", "AXGetSwapProfile",
-        "AXRegisterAuxCallback", "AXSetAuxReturnVolume",
         "DRCVS_Process", "DRCVS_SetOutputMode"};
     for (const char* symbol : audio_success) {
         register_handler("snd_core", symbol,
@@ -1184,27 +1292,27 @@ CafeRuntime::AxVoice& CafeRuntime::ax_voice(uint32_t address) {
 }
 
 int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
-    if (voice.data == 0) {
+    if (voice.sample_data == 0) {
         return 0;
     }
     if (voice.format == 0x0A) {
         return static_cast<int16_t>(
-            image_.memory.read16(voice.data + voice.current_offset * 2, 0));
+            image_.memory.read16(voice.sample_data + voice.current_offset * 2, 0));
     }
     if (voice.format == 0x19) {
         return static_cast<int16_t>(
-            image_.memory.read8(voice.data + voice.current_offset, 0) << 8);
+            image_.memory.read8(voice.sample_data + voice.current_offset, 0) << 8);
     }
     if (voice.format != 0) {
         return 0;
     }
     if ((voice.current_offset & 0xF) < 2) {
         voice.pred_scale =
-            image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+            image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
         voice.current_offset += 2;
     }
     const uint8_t packed =
-        image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+        image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
     int32_t nibble =
         (voice.current_offset & 1) == 0 ? packed >> 4 : packed & 0xF;
     if (nibble >= 8) {
@@ -1224,13 +1332,15 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     const int16_t sample = decode_audio_sample(voice);
     voice.previous[1] = voice.previous[0];
     voice.previous[0] = sample;
-    if (voice.current_offset == voice.end_offset) {
+    if (voice.current_offset == ax_relative_offset(voice.end_data, voice.end_offset,
+                                                   voice.sample_data, voice.format)) {
         ++voice.loop_count;
         if (!voice.looping) {
             voice.playing = false;
             return false;
         }
         voice.current_offset = voice.loop_offset;
+        voice.sample_data = voice.loop_data;
         voice.pred_scale = voice.loop_pred_scale;
         if (!voice.streaming) {
             voice.previous = voice.loop_previous;
@@ -1240,14 +1350,16 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     ++voice.current_offset;
     if (voice.format == 0 && (voice.current_offset & 0xF) < 2) {
         voice.pred_scale =
-            image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+            image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
         voice.current_offset += 2;
     }
     return true;
 }
 
 void CafeRuntime::mix_audio_frame() {
-    std::array<int64_t, kAudioFrameSamples> mixed{};
+    // Slot (TV / DRC0 / DRC1), bus (main / Aux A/B/C), channel, sample.
+    using Channels = std::array<std::array<int64_t, kAxSamples>, 6>;
+    std::array<std::array<Channels, 4>, 3> buses{};
     const bool trace_audio =
         NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr;
     uint32_t active_voices = 0;
@@ -1262,16 +1374,19 @@ void CafeRuntime::mix_audio_frame() {
         }
         ++active_voices;
         ++playing_voices;
-        voices_with_data += voice.data != 0;
+        voices_with_data += voice.sample_data != 0;
         voices_with_volume += voice.volume != 0;
-        voices_with_route += voice.mix[0] != 0 || voice.mix[1] != 0;
+        voices_with_route +=
+            voice.mix[0][0][0].volume[0] != 0 || voice.mix[0][0][1].volume[0] != 0;
+        std::array<int64_t, kAxSamples> voice_samples{};
+        uint32_t voice_sample_count = 0;
         for (uint32_t sample_index = 0;
-             sample_index < kAxSamples && voice.playing; ++sample_index) {
+             sample_index < audio_renderer_samples_ && voice.playing; ++sample_index) {
+            const int16_t decoded = decode_audio_sample(voice);
             const int64_t sample =
-                static_cast<int64_t>(decode_audio_sample(voice)) *
-                voice.volume / 0x8000;
-            mixed[sample_index * 2] += sample * voice.mix[0] / 0x8000;
-            mixed[sample_index * 2 + 1] += sample * voice.mix[1] / 0x8000;
+                static_cast<int64_t>(decoded) * voice.volume / 0x8000;
+            voice_samples[sample_index] = sample;
+            ++voice_sample_count;
             voice.volume = static_cast<uint16_t>(std::clamp<int32_t>(
                 static_cast<int32_t>(voice.volume) + voice.volume_delta, 0,
                 UINT16_MAX));
@@ -1281,74 +1396,184 @@ void CafeRuntime::mix_audio_frame() {
                 advance_audio_voice(voice);
             }
         }
-        const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
-        image_.memory.write32(address + 4, voice.playing, 0);
-        image_.memory.write32(address + 0x40, voice.current_offset, 0);
-    }
-    for (uint32_t slot = 0; slot < kAxChannels[0] * kAxDevices[0]; ++slot) {
-        const uint32_t samples =
-            kAxFinalMixData[0] + kAxSamplesOffset + slot * kAxSampleStride;
-        for (uint32_t index = 0; index < kAxSamples; ++index) {
-            int32_t sample = 0;
-            if (slot < 2) {
-                const int64_t raw = mixed[index * 2 + slot];
-                if (trace_audio) {
-                    static uint32_t frames = 0;
-                    static uint32_t active_voice_total = 0;
-                    static uint64_t clipped_sample_total = 0;
-                    static uint64_t peak_total = 0;
-                    const uint64_t magnitude = static_cast<uint64_t>(
-                        raw < 0 ? -raw : raw);
-                    peak_total = std::max(peak_total, magnitude);
-                    clipped_sample_total += raw < INT16_MIN || raw > INT16_MAX;
-                    if (index == 0 && slot == 0) {
-                        active_voice_total += active_voices;
-                    }
-                    if (index == kAxSamples - 1 && slot == 1 &&
-                        ++frames == 100) {
-                        std::fprintf(
-                            stderr,
-                            "AUDIO-MIX frames=%u active-voices-avg=%u "
-                            "clipped-samples=%llu peak=%llu\n",
-                            frames, active_voice_total / frames,
-                            static_cast<unsigned long long>(clipped_sample_total),
-                            static_cast<unsigned long long>(peak_total));
-                        frames = active_voice_total = 0;
-                        clipped_sample_total = peak_total = 0;
+        for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+            for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    auto &mix = voice.mix[device][id][channel];
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        auto &gain = mix.volume[bus];
+                        const int16_t delta = mix.delta[bus];
+                        if (gain == 0 && delta == 0)
+                            continue;
+                        auto &output = buses[ax_slot(device, id)][bus][channel];
+                        for (uint32_t i = 0; i < voice_sample_count; ++i) {
+                            output[i] += voice_samples[i] * gain / 0x8000;
+                            gain = static_cast<uint16_t>(std::clamp<int32_t>(
+                                static_cast<int32_t>(gain) + delta, 0, UINT16_MAX));
+                        }
                     }
                 }
-                sample = static_cast<int32_t>(std::clamp<int64_t>(
-                    raw, INT16_MIN, INT16_MAX));
             }
-            image_.memory.write32(samples + index * 4,
-                                  static_cast<uint32_t>(sample), 0);
+        }
+        const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
+        image_.memory.write32(address + 4, voice.playing, 0);
+        image_.memory.write32(address + 0x40,
+                              ax_relative_offset(voice.sample_data,
+                                                 voice.current_offset, voice.data,
+                                                 voice.format),
+                              0);
+    }
+    uint32_t nonzero = 0;
+    int64_t peak = 0;
+    for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+            const uint32_t slot = ax_slot(device, id);
+            for (uint32_t bus = 0; bus < 4; ++bus) {
+                const uint32_t base = bus == 0 ? kAxFinalMixData[device]
+                                               : ax_aux_data(device, id, bus - 1);
+                if (bus != 0) {
+                    // The real guest callback reads planar s32* channels through r3,
+                    // user data in r4, and {u32 channels, u32 samples} through r5.
+                    image_.memory.write32(base + kAxAuxInfo, kAxChannels[device], 0);
+                    image_.memory.write32(base + kAxAuxInfo + 4,
+                                          audio_renderer_samples_, 0);
+                }
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    const uint32_t index =
+                        bus == 0 ? id * kAxChannels[device] + channel : channel;
+                    const uint32_t samples =
+                        base + kAxSamplesOffset + index * kAxSampleStride;
+                    if (bus != 0)
+                        image_.memory.write32(base + channel * 4, samples, 0);
+                    AxPlane output{};
+                    for (uint32_t i = 0; i < kAxSamples; ++i) {
+                        const int64_t raw = buses[slot][bus][channel][i];
+                        output[i] = static_cast<int32_t>(
+                            std::clamp<int64_t>(raw, INT32_MIN, INT32_MAX));
+                        if (device == 0 && bus == 0 && channel < 2) {
+                            nonzero += raw != 0;
+                            peak = std::max(peak, std::abs(raw));
+                        }
+                    }
+                    write_ax_plane(image_.memory, samples, output);
+                }
+            }
         }
     }
-    if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
-        static std::atomic<uint64_t> mixed_frames{};
-        const uint64_t sequence =
-            mixed_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (trace_audio) {
+        static std::atomic<uint64_t> frames{};
+        const uint64_t sequence = frames.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sequence <= 128 || sequence % 120 == 0) {
-            uint32_t nonzero_samples = 0;
-            int64_t peak = 0;
-            for (const int64_t sample : mixed) {
-                nonzero_samples += sample != 0;
-                peak = std::max(peak, std::abs(sample));
-            }
             std::fprintf(stderr,
-                         "AUDIO_MIX seq=%llu playing=%u data=%u volume=%u "
-                         "route=%u nonzero=%u peak=%lld\n",
-                         static_cast<unsigned long long>(sequence),
-                         playing_voices, voices_with_data, voices_with_volume,
-                         voices_with_route, nonzero_samples,
-                         static_cast<long long>(peak));
+                         "AUDIO_MIX seq=%llu playing=%u data=%u volume=%u route=%u "
+                         "nonzero=%u peak=%lld\n",
+                         static_cast<unsigned long long>(sequence), playing_voices,
+                         voices_with_data, voices_with_volume, voices_with_route,
+                         nonzero, static_cast<long long>(peak));
         }
     }
 }
 
+void CafeRuntime::finish_audio_device(size_t device) {
+    const auto configured = device_upsample_stages_.find(static_cast<uint32_t>(device));
+    const bool before_final =
+        configured == device_upsample_stages_.end() || configured->second == 0;
+    const uint32_t count = before_final ? kAxSamples : audio_renderer_samples_;
+    image_.memory.write16(kAxFinalMixData[device] + 6, static_cast<uint16_t>(count), 0);
+    for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+        for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+            const uint32_t main =
+                kAxFinalMixData[device] + kAxSamplesOffset +
+                (id * kAxChannels[device] + channel) * kAxSampleStride;
+            std::array<int32_t, kAxSamples> input{};
+            auto output = read_ax_plane(image_.memory, main);
+            std::array<AxPlane, 3> returns{};
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (!aux_processed_[ax_slot(device, id)][bus])
+                    continue;
+                const uint32_t samples = ax_aux_data(device, id, bus) +
+                                         kAxSamplesOffset + channel * kAxSampleStride;
+                returns[bus] = read_ax_plane(image_.memory, samples);
+            }
+            for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+                int64_t mixed = output[i];
+                for (uint32_t bus = 0; bus < 3; ++bus) {
+                    if (!aux_processed_[ax_slot(device, id)][bus])
+                        continue;
+                    mixed += static_cast<int64_t>(returns[bus][i]) *
+                             aux_return_volume_[ax_slot(device, id)][bus] / 0x8000;
+                }
+                input[i] = static_cast<int32_t>(
+                    std::clamp<int64_t>(mixed, INT16_MIN, INT16_MAX));
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t position = i * audio_renderer_samples_;
+                const uint32_t index = position / count;
+                const uint32_t next = std::min(
+                    index + 1, static_cast<uint32_t>(audio_renderer_samples_ - 1));
+                const int64_t value =
+                    (static_cast<int64_t>(input[index]) * (count - position % count) +
+                     static_cast<int64_t>(input[next]) * (position % count)) /
+                    count;
+                output[i] = static_cast<int32_t>(value);
+            }
+            write_ax_plane(image_.memory, main, output);
+        }
+    }
+}
+
+bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data,
+                                         uint32_t function, uint32_t user_data) const {
+    if (stage == AudioCallbackStage::aux) {
+        for (const auto &[key, callback] : aux_callbacks_) {
+            const auto [device, id, bus] = key;
+            if (ax_aux_data(device, id, bus) == data)
+                return callback.first == function && callback.second == user_data;
+        }
+        return false;
+    }
+    if (stage == AudioCallbackStage::final) {
+        for (size_t device = 0; device < kAxFinalMixData.size(); ++device) {
+            if (kAxFinalMixData[device] == data)
+                return final_mix_callbacks_[device] == function;
+        }
+        return false;
+    }
+    return true;
+}
+
+void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    if (stage == AudioCallbackStage::begin) {
+        aux_processed_ = {};
+        mix_audio_frame();
+    }
+    if (stage == AudioCallbackStage::final) {
+        for (size_t device = 0; device < kAxFinalMixData.size(); ++device) {
+            if (kAxFinalMixData[device] == data)
+                finish_audio_device(device);
+        }
+    }
+}
+
+void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    if (stage == AudioCallbackStage::aux) {
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (data == kAxAuxBase + (slot * 3 + bus) * kAxAuxStride) {
+                    aux_processed_[slot][bus] = true;
+                }
+            }
+        }
+    }
+    if (stage == AudioCallbackStage::final)
+        capture_audio_frame(data);
+}
+
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        aux_processed_ = {};
         mix_audio_frame();
+        finish_audio_device(0);
     }
 }
 
@@ -1366,13 +1591,22 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         auto& frame = audio_frames_[audio_write_];
         uint32_t nonzero_samples = 0;
         int32_t peak = 0;
+        const uint32_t count = image_.memory.read16(data + 6, 0);
+        const uint32_t input_count = count == 96 ? 96 : kAxSamples;
+        const std::array<AxPlane, 2> planes{
+            read_ax_plane(image_.memory, data + kAxSamplesOffset),
+            read_ax_plane(image_.memory, data + kAxSamplesOffset + kAxSampleStride)};
         for (uint32_t index = 0; index < kAxSamples; ++index) {
             for (uint32_t channel = 0; channel < 2; ++channel) {
-                const uint32_t address =
-                    data + kAxSamplesOffset +
-                    channel * kAxSampleStride + index * 4;
-                const auto sample =
-                    static_cast<int16_t>(image_.memory.read32(address, 0));
+                const uint32_t position = index * input_count;
+                const uint32_t first = position / kAxSamples;
+                const uint32_t next = std::min(first + 1, input_count - 1);
+                const int32_t a = static_cast<int16_t>(planes[channel][first]);
+                const int32_t b = static_cast<int16_t>(planes[channel][next]);
+                const auto sample = static_cast<int16_t>(
+                    (static_cast<int64_t>(a) * (kAxSamples - position % kAxSamples) +
+                     static_cast<int64_t>(b) * (position % kAxSamples)) /
+                    kAxSamples);
                 frame[index * 2 + channel] = sample;
                 nonzero_samples += sample != 0;
                 peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
@@ -1402,9 +1636,7 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
          slot < kAxChannels[device] * kAxDevices[device]; ++slot) {
         const uint32_t samples =
             data + kAxSamplesOffset + slot * kAxSampleStride;
-        for (uint32_t index = 0; index < kAxSamples; ++index) {
-            image_.memory.write32(samples + index * 4, 0, 0);
-        }
+        write_ax_plane(image_.memory, samples, {});
     }
 }
 
@@ -1445,17 +1677,29 @@ void CafeRuntime::service_audio_frame() {
     // as far per rendered frame to keep Cafe audio at 48 kHz.
     const uint32_t interval =
         std::clamp(gx2_.state().swap_interval, 1u, 4u);
-    audio_sample_phase_ += 800 * interval;
+    queue_audio_samples(800 * interval);
+}
+
+void CafeRuntime::queue_audio_samples(uint32_t samples) {
+    audio_sample_phase_ += samples;
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
         machine_->queue_callback(frame_callback_, 0, true);
         for (const uint32_t callback : app_frame_callbacks_) {
             machine_->queue_callback(callback, 0, true);
         }
-        for (size_t device = 0; device < final_mix_callbacks_.size();
-             ++device) {
-            machine_->queue_callback(final_mix_callbacks_[device],
-                                     kAxFinalMixData[device], true);
+        machine_->queue_audio_callback(0, {}, AudioCallbackStage::begin);
+        for (const auto &[key, callback] : aux_callbacks_) {
+            const auto [device, id, bus] = key;
+            const uint32_t data = ax_aux_data(device, id, bus);
+            machine_->queue_audio_callback(callback.first,
+                                           {data, callback.second, data + kAxAuxInfo},
+                                           AudioCallbackStage::aux);
+        }
+        for (size_t device = 0; device < final_mix_callbacks_.size(); ++device) {
+            machine_->queue_audio_callback(final_mix_callbacks_[device],
+                                           {kAxFinalMixData[device], 0, 0},
+                                           AudioCallbackStage::final);
         }
     }
 }

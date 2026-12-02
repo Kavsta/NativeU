@@ -1,0 +1,42 @@
+name: Audio runtime tests
+
+"on":
+  pull_request:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audio-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audio:
+    name: macOS / ${{ matrix.build_type }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    env:
+      CMAKE_BUILD_TYPE: ${{ matrix.build_type }}
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: false
+      - name: Install command-line dependencies
+        run: brew install cmake pkg-config openssl shaderc spirv-cross
+      - name: Run synthetic audio and callback tests
+        shell: bash
+        run: |
+          export CMAKE_PREFIX_PATH="$(brew --prefix)"
+          export OPENSSL_ROOT_DIR="$(brew --prefix openssl)"
+          export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig:$(brew --prefix openssl)/lib/pkgconfig"
+          tools/test-audio.sh "$RUNNER_TEMP/audio-build"

@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased: shared audio correctness
+
+- Preserve independent current/loop/end stream addresses and relative offsets.
+- Process main and auxiliary audio buses through ordered guest callbacks, honor
+  return gains and 32/48 kHz renderer selection, and reject stale queued work.
+- Add synthetic streaming and callback regressions, a headless audio test script,
+  and a macOS Debug/Release GitHub Actions workflow. See AUDIO-CORRECTNESS.md for
+  coverage and validation limits; no new gameplay/FPS claim is made.
+
 ## 2026-11-26 (macOS movie and post-movie investigation)
 
 - VideoToolbox now receives the guest presentation timestamp for H.264 access
