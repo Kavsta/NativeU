@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/machine.h"
@@ -365,11 +367,11 @@ void test_exact_import_registration() {
     auto image = make_image();
     image.imports.emplace(kImportBase,
                           nwii::runtime::ImportTarget{"coreinit",
-                                                       "OSWaitEventWithTimeout"});
+                                                       "OSNotAnImplementedImport"});
     Machine machine(image);
     test::require(invoke(machine, kImportBase).category ==
                       StopCategory::missing_hle,
-                  "unimplemented timed event waits stay hidden");
+                  "unimplemented imports stay hidden");
 }
 
 void test_default_heap_data_import_handlers() {
@@ -2019,7 +2021,9 @@ void test_os_create_thread_abi_and_atomic_validation() {
                 abi::kOsThreadTag &&
             image.memory.read8(thread + abi::kOsThreadStateOffset, 0) ==
                 abi::kThreadReady &&
-            image.memory.read8(thread + abi::kOsThreadAttrOffset, 0) == 7 &&
+            // affinity inherited from the creating (main) thread, which the
+            // runtime pins to core 1 (attr 2) like Cafe's RPX entry thread
+            image.memory.read8(thread + abi::kOsThreadAttrOffset, 0) == 2 &&
             image.memory.read16(thread + abi::kOsThreadIdOffset, 0) == 2 &&
             image.memory.read32(thread + 0x328, 0) == 1 &&
             image.memory.read32(thread + abi::kOsThreadPriorityOffset, 0) ==
@@ -2233,28 +2237,29 @@ void test_os_fast_mutex_lifecycle() {
         image.memory.read32(kData + abi::kMutexTagOffset, 0) ==
                 abi::kOsFastMutexTag &&
             image.memory.read32(kData + 0x04, 0) == name &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Init writes tag, name and empty queue");
 
     test::require(
         invoke(machine, lock, {kData}).category ==
                 StopCategory::instruction_budget &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Lock acquires an uncontended fast mutex");
 
     test::require(
         invoke(machine, unlock, {kData}).category ==
                 StopCategory::instruction_budget &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Unlock releases an uncontended fast mutex");
 
+    // Cemu ignores non-owner fast-mutex unlocks (see unlock_fast_mutex).
     test::require(
         invoke(machine, unlock, {kData}).category ==
-                StopCategory::guest_fault,
-        "OSFastMutex_Unlock rejects an unowned fast mutex");
+            StopCategory::instruction_budget,
+        "OSFastMutex_Unlock ignores an unowned fast mutex");
 
     (void)current;
 }
