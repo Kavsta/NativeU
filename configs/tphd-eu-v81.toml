@@ -14,3 +14,16 @@ sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9
 
 # Runtime environment: NWIIU_PROFILE=tphd exports the bring-up gate set (env_profile.h);
 # variables you set yourself are never overridden. See docs/games/tphd-bringup.md.
+
+# Static shader scanner (nwiiu_shader_scan; tphd-gx2 2026-12-07). The game keeps its
+# GX2 shaders in gzip-wrapped resource packs (content/Shaders.pack.gz) whose stages
+# are plain GX2 shader structs. Offline: 1567/1567 PS + 1567/1567 VS translate and all
+# 3147 stages compile to MSL. rpx_gfd only adds SDK statics, so it is left out.
+[shader_scan]
+containers = ["gfd"]
+roots = ["content"]
+compression = ["gzip", "none"]
+extensions = ["pack", "gsh"]
+key_path = "gx2_struct"
+skip_streamout = true
+max_vs_signatures_per_program = 8

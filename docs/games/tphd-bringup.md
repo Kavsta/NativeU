@@ -1,0 +1,58 @@
+# Twilight Princess HD bring-up (third profile on the generic runtime)
+
+The Legend of Zelda: Twilight Princess HD (Wii U, EU, WUP-P-AZAP, title
+version 81) runs on the same generic Wii U recompiler and runtime as Color
+Splash and Wind Waker HD. The game is a profile (`configs/tphd-eu-v81.toml`)
+plus an `NWIIU_PROFILE=tphd` gate set; nothing in the runtime names the title.
+No game content (dumps, keys, shaders, textures, screenshots) is part of this
+tree; supply your own legally obtained dump.
+
+## Build and run
+
+Generate and build as in the [macOS build guide](../building/macos.md)
+(Twilight Princess HD section), then run the native runner with a window:
+
+    NWIIU_PROFILE=tphd ./build/tphd/tphd-native /path/to/code/Zelda.rpx \
+      --max-instructions 1000000000000000 --save-root "$HOME/nwiiu-saves/tphd" \
+      --window
+
+`NWIIU_TITLE_CONFIG=configs/tphd-eu-v81.toml` lets the shader scanner read the
+profile's `[shader_scan]` section (gzip-wrapped `Shaders.pack`, GX2 structs).
+
+## Gates (`NWIIU_PROFILE=tphd`)
+
+The Wind Waker HD rendering gates as the starting point, plus three gates the
+boot needs:
+
+- `NWIIU_PACE_VSYNC_SLEEP=1`: the render thread (priority 16) shares core 1
+  with the loader threads (priority 17). Without guest-blocking vsync/flip
+  waits it never leaves the run queue and the boot loading screen never
+  finishes.
+- `NWIIU_ALARM_FIRE=1`: the boot spins in `OSYieldThread` until its periodic
+  OSAlarm callback has run; alarms used to be stored but never fired.
+- `NWIIU_EABI_STACK_ARGS=1`: import arguments 9 and later are read at
+  `r1+8` (stencil ops, polygon-offset enables).
+
+## What the bring-up added to the shared runtime
+
+All generic, with unit tests; Color Splash and WWHD behave as before (new
+behaviour is either unreachable for them or behind a default-off gate):
+
+- per-thread GQRs (`psq_l`/`psq_st` with any GQR, `mtspr`/`mfspr` (U)GQR,
+  `ps_res`); the game reprograms UGQR1/6/7;
+- `_iob` data import in a section that ends mid-entry;
+- OSAlarm dispatch (`NWIIU_ALARM_FIRE`);
+- the missing coreinit / zlib125 / nn_* / padscore / vpad / gx2 imports
+  (semaphores, condition variables, thread suspend/priority, FS async results
+  through the message queue, inflate on host zlib, amiibo "no tag", tiling
+  apertures, ...);
+- analyzer: indirect tail calls (`bctr`) classified (828 unresolved -> 0);
+- GX2: empty uniform blocks / attribute buffers unbind instead of faulting;
+  triangle fans and quad strips expand; point/line draws are skipped
+  (logged once as `PRIM-SKIP`) until line/point pipelines exist;
+- `NWIIU_STUB_MISSING_HLE=1` bring-up aid (missing imports return 0 and log).
+
+## State
+
+See the status section of the bring-up notes kept with the project; in short:
+the boot loading screen renders at 30 fps; the next steps are listed there.
