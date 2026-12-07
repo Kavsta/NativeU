@@ -1,0 +1,16 @@
+# The Legend of Zelda: Twilight Princess HD (Wii U, EU, WUP-P-AZAP, title version 81) game profile.
+#
+# Third profile on the generic runtime (after Color Splash and Wind Waker HD). Started from the
+# WWHD profile; game-specific behaviour belongs here or behind an NWIIU_* gate, never hard-coded
+# in the runtime. The hash pins the main RPX of the EU v81 dump (code/<main>.rpx); the entry point
+# is adopted from the image.
+project_name  = "Twilight Princess HD"
+target_prefix = "tphd"
+
+[target]
+product_code = "WUP-P-AZAP"
+title_id     = "000500001019E600"
+sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
+
+# Runtime environment: NWIIU_PROFILE=tphd exports the bring-up gate set (env_profile.h);
+# variables you set yourself are never overridden. See docs/games/tphd-bringup.md.

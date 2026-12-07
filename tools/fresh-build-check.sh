@@ -4,6 +4,7 @@
 # when the game RPX paths are given, generate and build the native runners. No build dir is reused.
 #   PM_RPX=/path/to/color-splash/code/<main>.rpx     optional: Color Splash generate + native build
 #   WWHD_RPX=/path/to/wind-waker-hd/code/<main>.rpx  optional: Wind Waker HD generate + native build
+#   TPHD_RPX=/path/to/twilight-princess-hd/code/<main>.rpx  optional: Twilight Princess HD (EU v81) generate + native build
 #   J=<jobs> (default 6). Game files stay outside the checkout; nothing here copies them.
 # Prints TOOLS_EXIT / CTEST_EXIT / GEN_*_EXIT / NATIVE_*_EXIT lines; logs stay in <new-dir>.
 set -u
@@ -34,4 +35,5 @@ native() { # <name> <config> <rpx> <prefix> <target>
 }
 [ -n "${PM_RPX:-}" ] && native color-splash color-splash.toml "$PM_RPX" paper-mario-color-splash paper-mario-color-splash-native
 [ -n "${WWHD_RPX:-}" ] && native wwhd wwhd-eu-v0.toml "$WWHD_RPX" wwhd wwhd-native
+[ -n "${TPHD_RPX:-}" ] && native tphd tphd-eu-v81.toml "$TPHD_RPX" tphd tphd-native
 date; echo DONE

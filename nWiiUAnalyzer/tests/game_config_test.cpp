@@ -276,6 +276,29 @@ void test_generator_table_sets_option_defaults() {
         },
         "expected true or false", "generator options are booleans");
 }
+// tphd 2026-12-07: the checked-in Twilight Princess HD profile (EU v81) pins
+// its main RPX by hash and adopts the image's entry point; the generated CMake
+// targets are tphd-native / tphd-recompiled.
+void test_checked_in_tphd_profile_loads() {
+    const auto path =
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "tphd-eu-v81.toml";
+    const GameConfig config = nwiiu::analyzer::load_game_config(path);
+    test::require(config.project_name == "Twilight Princess HD",
+                  "tphd project name");
+    test::require(config.target_prefix() == "tphd", "tphd target prefix");
+    test::require(config.target.product_code == "WUP-P-AZAP" &&
+                      config.target.title_id == "000500001019E600",
+                  "tphd product code and title id");
+    test::require(config.target.verifies_hash() &&
+                      config.target.sha256.size() == 64,
+                  "tphd pins the RPX digest");
+    test::require(!config.target.pins_entry_point(),
+                  "tphd adopts the image's entry point");
+    test::require(config.hle_hooks.empty(), "tphd has no native hooks yet");
+    test::require(!config.generator_chain_blocks &&
+                      !config.generator_batch_accounting,
+                  "tphd keeps the plain generator output for bring-up");
+}
 // The checked-in Wind Waker HD profile must stay equal to the built-in default
 // (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.
 void test_checked_in_wwhd_profile_matches_builtin_target() {
@@ -313,5 +336,6 @@ int main() {
     test_generic_template_loads();
     test_checked_in_color_splash_profile_loads();
     test_checked_in_wwhd_profile_matches_builtin_target();
+    test_checked_in_tphd_profile_loads();
     test_generator_table_sets_option_defaults();
 }
