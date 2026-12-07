@@ -388,9 +388,24 @@ void clear_range(GuestMemory& memory, uint32_t address, uint32_t size,
         memory.write8(address + offset, 0, pc);
     }
 }
+// tphd-gx2 NWIIU_EABI_STACK_ARGS=1 (default off): the 9th and later integer
+// arguments of an import are read where the Cafe (PPC EABI) caller stores them,
+// r1+8, r1+12, ... Every call site of GX2SetDepthStencilControl,
+// GX2SetPolygonControl and GX2CopySurfaceEx in Twilight Princess HD, Color
+// Splash and Wind Waker HD stores them there (stw rN, 8..24(r1) before the bl);
+// FSReadFileWithPos already reads its 9th argument at r1+8. Off keeps the old
+// r1+40 slots, which read the caller's locals: the front stencil fail op, the
+// four back-face stencil ops and the point/line polygon-offset enable. Off by
+// default because the fix changes the raster keys of stencil draws (shipped
+// pipeline lists) on the validated titles. Value = byte offset of argument 9.
+uint32_t parse_stack_arg_offset(const char* value) {
+    return value != nullptr && value[0] == '1' ? 8u : 40u;
+}
+
 template <size_t Count>
 std::array<uint32_t, Count> integer_arguments(const CPUContext& cpu,
-                                              GuestMemory& memory) {
+                                              GuestMemory& memory,
+                                              uint32_t stack_offset = 40) {
     std::array<uint32_t, Count> args{};
     constexpr size_t register_count = Count < 8 ? Count : 8;
     for (size_t index = 0; index < register_count; ++index) {
@@ -399,7 +414,7 @@ std::array<uint32_t, Count> integer_arguments(const CPUContext& cpu,
     if constexpr (Count > 8) {
         constexpr uint32_t stack_bytes = (Count - 8) * sizeof(uint32_t);
         const auto stack_address =
-            static_cast<uint64_t>(cpu.gpr[1]) + 8 + 8 * sizeof(uint32_t);
+            static_cast<uint64_t>(cpu.gpr[1]) + stack_offset;
         if (stack_address + stack_bytes > 0x100000000ull) {
             throw GuestFault("invalid Cafe stack argument area", cpu.gpr[1],
                              stack_bytes, cpu.pc, MemoryAccess::read);
@@ -1627,6 +1642,8 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
 } // namespace
 
 Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
+    // Read per runtime (not cached) so tests can run both forms in one process.
+    stack_arg_offset_ = parse_stack_arg_offset(std::getenv("NWIIU_EABI_STACK_ARGS"));
     const char* prepared = NWII_CACHED_GETENV("NWIIU_PREPARED_DL");
     prepared_replay_ = prepared != nullptr && prepared[0] == '1';
     prepared_replay_trace_ = NWII_CACHED_GETENV("NWIIU_PREPARED_DL_STATS") != nullptr;
@@ -2028,7 +2045,7 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         recorded.gpr[index] = cpu.gpr[3 + index];
         recorded.fpr[index] = cpu.fpr[1 + index][0];
     }
-    const uint32_t stack = cpu.gpr[1] + 40;
+    const uint32_t stack = cpu.gpr[1] + stack_arg_offset_;
     for (uint32_t index = 0; index < stack_words; ++index) {
         recorded.stack[index] =
             memory_.read32(stack + index * 4, cpu.pc);
@@ -2959,7 +2976,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.fpr[1 + index] = {recorded.fpr[index], 0};
                 }
                 if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
                 if (!recorded.data.empty()) {
                     switch (display_list_payload_arg_[command - 1]) {
                     case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
@@ -2985,7 +3002,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.fpr[1 + index][0] = recorded.fpr[index];
                 }
                 if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                    replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
                 if (!recorded.data.empty()) {
                     const auto& name = display_list_handler_names_[command - 1];
                     if (name == "GX2CopySurface") {
@@ -4854,7 +4871,7 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetDepthStencilControl",
         [this](CPUContext& cpu, GuestMemory&) {
-            const auto args = integer_arguments<13>(cpu, memory_);
+            const auto args = integer_arguments<13>(cpu, memory_, stack_arg_offset_);
             state_.depth_stencil = {true, args};
             return HleAction::return_to_lr;
         });
@@ -4868,7 +4885,7 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetPolygonControl",
         [this](CPUContext& cpu, GuestMemory&) {
-            const auto args = integer_arguments<9>(cpu, memory_);
+            const auto args = integer_arguments<9>(cpu, memory_, stack_arg_offset_);
             state_.polygon_control = {true, args};
             if (polyofs_log_on()) {
                 polyofs_log("GX2SetPolygonControl(offset enables 6-8)",
