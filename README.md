@@ -46,6 +46,11 @@ Start with the generic profile when analyzing or recompiling an unidentified tit
 
 The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
+## Audio
+
+On macOS, choose **Audio → Mute** in a generated windowed runner’s menu bar.
+The checkmark shows whether the game’s audio is muted.
+
 ## Compatibility checklist
 
 Record each item separately for every title and tested Mac model:

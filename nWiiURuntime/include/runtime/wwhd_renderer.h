@@ -7,6 +7,7 @@
 #include "runtime/latte_shader.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
+#include "runtime/mac_audio_menu.h"
 
 #include <SDL3/SDL.h>
 
@@ -86,6 +87,12 @@ public:
         }
         gpu_ = std::make_unique<WwhdGpu>();
         cafe_.set_vpad_buttons(0);
+        audio_menu_.attach(audio_, [](void* stream, bool muted) {
+            const bool ok = SDL_SetAudioStreamGain(static_cast<SDL_AudioStream*>(stream),
+                                                   muted ? 0.0f : 1.0f);
+            if (!ok) std::fprintf(stderr, "SDL audio mute: %s\n", SDL_GetError());
+            return ok;
+        });
         gx2_.attach_event_callback(this, render_event);
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
         // a command ring on the guest thread; this (SDL main) thread renders.
@@ -124,6 +131,7 @@ public:
             (void)key;
             SDL_DestroyTexture(texture);
         }
+        audio_menu_.detach();
         SDL_DestroyAudioStream(audio_);
         SDL_DestroyRenderer(renderer_);
         gpu_.reset();
@@ -3319,6 +3327,7 @@ private:
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
+    MacAudioMenu audio_menu_;
     std::unique_ptr<WwhdGpu> gpu_;
     WwhdGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
