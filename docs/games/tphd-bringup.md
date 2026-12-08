@@ -104,7 +104,24 @@ behaviour is either unreachable for them or behind a default-off gate):
   (logged once as `PRIM-SKIP`) until line/point pipelines exist;
 - `NWIIU_STUB_MISSING_HLE=1` bring-up aid (missing imports return 0 and log).
 
+## Interpreter-only preview runner and slow hosts
+
+`nwiiu-recompile --interpreter-only` builds a renderer runner without any
+recompiled block in a minute (see the macOS guide). It runs the menus at about
+10 fps, and there the render loop (priority 16, core 1) never waits for the
+next retrace, so the priority-17 save thread on the same core never runs: after
+the Controller Selection the game waits for its save data forever. Cafe OS is
+strictly priority-preemptive, so this is not a runtime bug; for slow runs set
+`NWIIU_STARVE_GUARD_MS=20` (default off, not in the profile), which hands a
+thread starved for 20 ms of guest time one scheduler quantum. The native runner
+at the 30 fps cap does not need it.
+
 ## State
 
-See the status section of the bring-up notes kept with the project; in short:
-the boot loading screen renders at 30 fps; the next steps are listed there.
+The native runner (chained flavour, `NWIIU_PROFILE=tphd`) boots, plays the
+attract scene, reaches the title, the Controller Selection (GamePad
+detected, A confirms), the name entry and the opening cutscene in game. Known
+open items: parts of the in-game scene come out too dark (the spring water is
+black with white speckles, the distant background behind close-ups is black
+where Cemu shows the blurred scene), and line draws are still skipped
+(`PRIM-SKIP mode=2`).
