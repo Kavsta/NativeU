@@ -178,7 +178,7 @@ NWIIU_BLOCK_CHAIN = "1"
 # (the guest's next budget no longer waits for the ring to drain): 16-24 fps -> 30 fps in those windows.
 # Play profile only; wwhd (correctness set) stays synchronous.
 NWIIU_RENDER_THREAD = "1"
-NWIIU_RENDER_THREAD_RING = "2048"
+NWIIU_RENDER_THREAD_RING = "4096"   # wwhdperf: was 2048 (sailing: ~4700 commands per frame in one burst)
 NWIIU_RENDER_THREAD_SURF_ASYNC = "2"
 NWIIU_RENDER_THREAD_SNAP = "2"
 NWIIU_RENDER_THREAD_YIELD = "1"

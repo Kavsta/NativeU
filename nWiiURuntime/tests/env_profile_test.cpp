@@ -265,7 +265,7 @@ void test_wwhd() {
                   "wwhd-fast: no tiered prewarm (no .nwpr sidecar for WWHD yet)");
     // wwhd5 2026-12-08: render thread stack + YIELD in wwhd-fast only; the three bloom gates in both WWHD profiles
     for (const auto& [k, val] : std::vector<std::pair<const char*, const char*>>{
-             {"NWIIU_RENDER_THREAD", "1"}, {"NWIIU_RENDER_THREAD_RING", "2048"},
+             {"NWIIU_RENDER_THREAD", "1"}, {"NWIIU_RENDER_THREAD_RING", "4096"},  // wwhdperf: was 2048
              {"NWIIU_RENDER_THREAD_SURF_ASYNC", "2"}, {"NWIIU_RENDER_THREAD_SNAP", "2"},
              {"NWIIU_RENDER_THREAD_YIELD", "1"}}) {
         test::require(has(f, k, val), std::string("wwhd-fast: render thread row ") + k);
@@ -848,7 +848,7 @@ void test_wwhd_rows_moved_unchanged() {
     fast.emplace_back("NWIIU_BLOCK_CHAIN", "1");
     // 95df52e (wwhd5): the render thread stack + YIELD, play profile only
     fast.emplace_back("NWIIU_RENDER_THREAD", "1");
-    fast.emplace_back("NWIIU_RENDER_THREAD_RING", "2048");
+    fast.emplace_back("NWIIU_RENDER_THREAD_RING", "4096");  // wwhdperf: was 2048
     fast.emplace_back("NWIIU_RENDER_THREAD_SURF_ASYNC", "2");
     fast.emplace_back("NWIIU_RENDER_THREAD_SNAP", "2");
     fast.emplace_back("NWIIU_RENDER_THREAD_YIELD", "1");
