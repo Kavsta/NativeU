@@ -46,7 +46,9 @@ Start with the generic profile when analyzing or recompiling an unidentified tit
 
 The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
-## Audio
+## Display and audio
+
+The TV picture stays 16:9 in fullscreen and adds black bars where needed.
 
 On macOS, choose **Audio → Mute** in a generated windowed runner’s menu bar.
 The checkmark shows whether the game’s audio is muted.

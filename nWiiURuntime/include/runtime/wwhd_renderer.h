@@ -8,6 +8,7 @@
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/mac_audio_menu.h"
+#include "runtime/sdl_present_geometry.h"
 
 #include <SDL3/SDL.h>
 
@@ -2762,9 +2763,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination{
-            0.0f, 0.0f, static_cast<float>(output_width),
-            static_cast<float>(output_height)};
+        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
