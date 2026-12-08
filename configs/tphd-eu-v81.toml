@@ -113,6 +113,11 @@ NWIIU_SI_MODEL = "1"
 # tphd-render: the game opens InputMap_game.binput (its controller mapping) and los.bin before
 # FSInit; Cemu treats the filesystem as initialised from the start (cafe_filesystem.h).
 NWIIU_FS_EARLY_INIT = "1"
+# zshaders2 2026-12-08: the game never initialises its amiibo activate event (nn_nfp does that on the
+# console) and polls it once a quest log is loaded: every save load faulted at swap ~2527.
+# EVENT_LENIENT (Cemu's tag-free event semantics, logged) is the net for other untagged events.
+NWIIU_NFP_EVENT_INIT = "1"
+NWIIU_EVENT_LENIENT = "1"
 NWIIU_GPU_BATCH = "2"
 # tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
 # the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth

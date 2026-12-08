@@ -799,7 +799,7 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 48, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd)");
+    test::require(v.size() == 50, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57)");
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -831,6 +831,14 @@ void test_tphd() {
     }
     test::require(has(v, "NWIIU_SI_MODEL", "1"), "tphd: legacy SI model (no GameCube pads)");
     test::require(has(v, "NWIIU_FS_EARLY_INIT", "1"), "tphd: filesystem usable before FSInit");
+    // zshaders2: save loads poll the amiibo activate event (nn_nfp initialises it).
+    test::require(has(v, "NWIIU_NFP_EVENT_INIT", "1") && has(v, "NWIIU_EVENT_LENIENT", "1"),
+                  "tphd: nfp events initialised, untagged events Cemu-lenient");
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_NFP_EVENT_INIT", "1") &&
+                          !has(profile_vars(name), "NWIIU_EVENT_LENIENT", "1"),
+                      "the nfp event / lenient event gates stay out of the PM / WWHD profiles");
+    }
     for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
         test::require(!has(profile_vars(name), "NWIIU_SI_MODEL", "1") &&
                           !has(profile_vars(name), "NWIIU_FS_EARLY_INIT", "1"),
