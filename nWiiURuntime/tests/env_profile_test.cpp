@@ -246,7 +246,7 @@ void test_wwhd() {
                   "wwhd-fast: chained runner switches");
     const auto f = profile_vars("wwhd-fast");
     test::require(f.size() > v.size() && has(f, "NWIIU_GMEM_FAST", "1") &&
-                      has(f, "NWIIU_TRANSLATION_CAP", "8192") &&
+                      has(f, "NWIIU_TRANSLATION_CAP", "65536") &&
                       has(f, "NWIIU_BATCH_FLUSH", "128") && has(f, "NWIIU_POS_INVARIANT", "1"),
                   "wwhd-fast = plain + speed set");
     for (size_t i = 0; i < f.size(); ++i) {
@@ -281,6 +281,15 @@ void test_wwhd() {
     test::require(!has(profile_vars("color-splash-fast"), "NWIIU_RENDER_THREAD_YIELD", "1") &&
                       !has(profile_vars("tphd"), "NWIIU_RENDER_THREAD_YIELD", "1"),
                   "YIELD stays out of the PM / TPHD profiles");
+    // wwhdperf 2026-12-08: translations shared by content in the play profile (per-instance shader copies)
+    test::require(has(f, "NWIIU_SHADER_CONTENT_MEMO", "1") && has(f, "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                  "wwhd-fast: content memo + content-first rows");
+    test::require(!has(v, "NWIIU_SHADER_CONTENT_MEMO", "1") && !has(v, "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                  "wwhd (correctness set): no content-first rows");
+    for (const char* other : {"color-splash", "color-splash-fast", "tphd"}) {
+        test::require(!has(profile_vars(other), "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                      std::string("CONTENT_FIRST stays out of the PM / TPHD profiles: ") + other);
+    }
     test::require(profile_vars("wwhd-slow").empty(), "unknown wwhd variant does nothing");
 }
 
@@ -313,6 +322,9 @@ void test_spike_gates() {
         test::require(has(profile_vars("color-splash-fast"), k, "1"),
                       "color-splash-fast enables the pmspike gates");
         for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+            // wwhdperf: wwhd-fast carries the content memo (its own measured row, test_wwhd)
+            if (std::string_view(k) == "NWIIU_SHADER_CONTENT_MEMO" && std::string_view(name) == "wwhd-fast")
+                continue;
             for (const auto& [key, val] : profile_vars(name)) {
                 test::require(key != k, "other profiles leave the pmspike gates unset");
             }
@@ -830,7 +842,7 @@ void test_wwhd_rows_moved_unchanged() {
                           "NWIIU_VTX_VIEW"}) {
         fast.emplace_back(k, "1");
     }
-    fast.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
+    fast.emplace_back("NWIIU_TRANSLATION_CAP", "65536");  // wwhdperf: was 8192
     fast.emplace_back("NWIIU_BATCH_FLUSH", "128");
     fast.emplace_back("NWIIU_NATIVE_CHAIN", "2");
     fast.emplace_back("NWIIU_BLOCK_CHAIN", "1");
@@ -845,6 +857,9 @@ void test_wwhd_rows_moved_unchanged() {
     fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
     fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
     fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
+    // wwhdperf: translations shared by content (play profile only)
+    fast.emplace_back("NWIIU_SHADER_CONTENT_MEMO", "1");
+    fast.emplace_back("NWIIU_SHADER_CONTENT_FIRST", "1");
     const auto w = title_profile_vars("wwhd", toml.c_str());
     const auto wf = title_profile_vars("wwhd-fast", toml.c_str());
     test::require(w.error.empty() && w.vars == plain, "wwhd rows = the wwhd4 line's final rows");
@@ -886,7 +901,8 @@ void test_pm_keeps_title_gates_off() {
               "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_TEX_ARRAY",
               "NWIIU_EXEC_STACK_FIT", "NWIIU_STARVE_GUARD_MS", "NWIIU_TV_SCAN_MODE",
               "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_PS_DEBUG_IN", "NWIIU_SURFACE_COPY_TABLE",
-              "NWIIU_EXEC_PROFILE", "NWIIU_RT_COMP_MAP", "NWIIU_POLY_OFFSET"}) {
+              "NWIIU_EXEC_PROFILE", "NWIIU_RT_COMP_MAP", "NWIIU_POLY_OFFSET",
+              "NWIIU_SHADER_CONTENT_FIRST"}) {
             for (const auto& [a, b] : v) {
                 test::require(a != k, std::string(name) + " leaves " + k + " unset");
             }

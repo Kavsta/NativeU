@@ -166,7 +166,7 @@ NWIIU_SCAN_SKIP_DRC_GUEST = "1"
 NWIIU_GMEM_FAST = "1"
 NWIIU_SCAN_GUEST_LAZY = "1"
 NWIIU_VTX_VIEW = "1"
-NWIIU_TRANSLATION_CAP = "8192"
+NWIIU_TRANSLATION_CAP = "65536"   # wwhdperf: was 8192 (see the CONTENT_FIRST rows below)
 NWIIU_BATCH_FLUSH = "128"
 # wwhd3: the chained runner ([generator] above); 3D intro / first gameplay 20-29 -> 30.0 fps.
 # On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
@@ -190,3 +190,10 @@ NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"
 NWIIU_PREWARM_JOURNAL_FIRST = "1"
+# wwhdperf 2026-12-08 (box 3): the game keeps its own copy of the shader descriptors per model instance
+# (12-18k vs/ps/fs triples in the Tower of the Gods / later saves for ~1.5k programs). Past the address
+# memo's limit every draw of a new triple re-translated through the disk cache on the render thread
+# (55 % of it, 15-20 fps; escalating to 9 fps in longer sessions). Translations shared by content
+# (CONTENT_MEMO), new triples served from it in the async path (CONTENT_FIRST), address memo limit 65536.
+NWIIU_SHADER_CONTENT_MEMO = "1"
+NWIIU_SHADER_CONTENT_FIRST = "1"
