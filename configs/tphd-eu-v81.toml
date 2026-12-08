@@ -139,6 +139,18 @@ NWIIU_POLY_OFFSET = "2"
 # Controller Selection (A confirms, so the same pad scripts work in both modes); the GamePad
 # stays connected but idle. NWIIU_KPAD_PRO=0 = GamePad (as before).
 NWIIU_KPAD_PRO = "1"
+# zgfx2 2026-12-08: tall grass. The game keeps the GameCube grass system (dGrass_packet_c /
+# dFlower_packet_c) and draws each clump type as ONE instanced draw through its GX layer: vertex
+# stride 36 + a 68-byte per-clump instance stream, GX2DrawEx / GX2DrawIndexedEx numInstances =
+# visible clumps (exec profile z1: the draws ARE issued). Without these three the renderer read the
+# instance stream per vertex and drew one instance: no tall grass anywhere (Ordon fences / walls /
+# tree bases; Cemu and a Wii U capture show it). INSTANCE_FETCH = instance element for every vertex,
+# INSTANCING = CPU de-instancing of every instance (needs VTX_RANGE). z2: grass clumps where Cemu
+# has them, rest of the frame unchanged (PSNR 43 dB vs before, diffs only at the clumps); warm list
+# run 0 live translate / pipeline (no stage or pipeline key change).
+NWIIU_INSTANCE_FETCH = "1"
+NWIIU_INSTANCING = "1"
+NWIIU_VTX_RANGE = "1"
 # tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
 # the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth
 # convert 16 -> 0.6 ms), SCAN_COPY_TABLE + SCAN_COPY_FAST (guest scan copy, byte-identical),

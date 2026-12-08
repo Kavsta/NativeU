@@ -799,7 +799,7 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 53, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx)");
+    test::require(v.size() == 56, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 3 (zgfx2)");
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -833,6 +833,10 @@ void test_tphd() {
     test::require(has(v, "NWIIU_ROP_BLEND", "1") && has(v, "NWIIU_POLY_OFFSET", "2"),
                   "tphd: ROP3 OR as MAX blend + format-aware GX2 polygon offset (character shadows)");
     test::require(has(v, "NWIIU_KPAD_PRO", "1"), "tphd: Pro Controller on KPAD channel 0");
+    // zgfx2: the grass clumps are instanced draws (68-byte instance stream): every instance drawn.
+    test::require(has(v, "NWIIU_INSTANCE_FETCH", "1") && has(v, "NWIIU_INSTANCING", "1") &&
+                      has(v, "NWIIU_VTX_RANGE", "1"),
+                  "tphd: instance-rate fetch + CPU de-instancing (+ the range decode it needs)");
     for (const char* name : {"color-splash", "color-splash-fast"}) {
         test::require(!has(profile_vars(name), "NWIIU_POLY_OFFSET", "1") &&
                           !has(profile_vars(name), "NWIIU_KPAD_PRO", "1"),
