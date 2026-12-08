@@ -206,13 +206,13 @@ void test_guest_pro() {
     test::require(rig.r3() == 0xFFFFFFFFu, "WPADProbe(1) = none");
 
     runtime.set_vpad_buttons(0x8000);  // host A
-    runtime.set_vpad_sticks(0.5f, 1.0f, -0.25f, 0.0f);
+    runtime.set_vpad_sticks(0.5f, -0.5f, -0.25f, 0.0f);  // inside the unit circle (host sticks are normalised)
     rig.call("KPADReadEx", {0, kStatus, 16, kErr});
     test::require(rig.r3() == 1 && rig.rd(kErr) == 0, "one sample, error 0");
     test::require(rig.rd8(kStatus + 0x5C) == 31 && rig.rd8(kStatus + 0x5F) == 22, "Pro status header");
     test::require(rig.rd(kStatus + 0x60) == kp::button::a && rig.rd(kStatus + 0x64) == kp::button::a,
                   "host A = Pro A held + triggered");
-    test::require(rig.rf(kStatus + 0x6C) == 0.5f && rig.rf(kStatus + 0x70) == 1.0f &&
+    test::require(rig.rf(kStatus + 0x6C) == 0.5f && rig.rf(kStatus + 0x70) == -0.5f &&
                       rig.rf(kStatus + 0x74) == -0.25f,
                   "host sticks reach the Pro sticks");
     rig.call("KPADReadEx", {0, kStatus, 16, kErr});
