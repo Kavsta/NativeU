@@ -28,6 +28,25 @@ chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
 
+# Static shader scanner (nwiiu_shader_scan / first launch; zshaders2 2026-12-08). The game keeps its GX2
+# shaders in AGL SHARCFB archives (Common/Shaders/*.sharcfb, Cafe/Common/agl_resource_cafe.sarc and inside
+# the Yaz0 / SARC model and pack archives); the descriptors are the GX2 shader structs, keyed like the
+# runtime's GX2SetVertexShader / GX2SetPixelShader path. The two primitive-renderer *.gsh are plain GFD.
+# EU v0 dump (box 3): 6.5 s with 2 threads, 719 files, 2794 SHARCFB payloads, 11751 VS / 18223 PS unique
+# stages. sarc_gfd (zlists 2026-12-08): content/Common/Misc/Misc.szs = Yaz0(SARC(Misc.bfres)) carries two
+# embedded GFD streams (66 shaders) with the 9 VS / 17 PS programs no other container finds; with it every
+# journal pair of the four save-point harvests is an exact key hit (h1-h4: 2555 / 2628 / 2551 / 2584 src
+# blobs, was 1948 / 2067 on the route) and the list check resolves all 1016 records. rpx_gfd finds nothing.
+[shader_scan]
+containers = ["sharcfb", "gfd", "sarc_gfd"]
+roots = ["content"]
+compression = ["none"]
+extensions = ["gsh"]
+sharc_extensions = ["sharcfb", "sarc", "szs", "pack"]
+key_path = "gx2_struct"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
 # Runtime environment: NWIIU_PROFILE=wwhd (rendering gates) or NWIIU_PROFILE=wwhd-fast
 # (+ speed set incl. NWIIU_GMEM_FAST=1, wwhd9: +50 % swaps, frames identical) export the
 # rows below when this file is NWIIU_TITLE_CONFIG (wiiusplit 2026-12-08: the rows moved here
