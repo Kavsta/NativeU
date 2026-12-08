@@ -101,6 +101,10 @@ if [ "${1:-}" = "__r" ]; then
     say "job $job tests=$tests native=$native allow_shard_rebuild=$allow free=$(free_gb)GB src=$SRC"
     H="python3 -I $HERE/wiiu_build_helper.py"
     # ---- identity check BEFORE touching the tree
+    # quiet window: a perf run owns the box while $HOME/wiiu/QUIET exists; wait (log every 60 s), give up after WB_QUIET_WAIT s (default 3600)
+    q0=$SECONDS; while [ -e "$HOME/wiiu/QUIET" ]; do
+      [ $((SECONDS-q0)) -ge "${WB_QUIET_WAIT:-3600}" ] && { say "QUIET flag still present after ${WB_QUIET_WAIT:-3600}s: giving up"; fin 13; }
+      [ $(( (SECONDS-q0) % 60 )) -lt 5 ] && say "waiting: quiet window ($HOME/wiiu/QUIET: $(head -c 120 "$HOME/wiiu/QUIET" | tr '\n' ' '))"; sleep 5; done
     phase identity; guard 1
     mkdir -p "$SRC"; [ -f "$SRC/.wb/manifest.tsv" ] || { say "SRC has no manifest: fresh tree (or run adopt)"; }
     GJ="$($H genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"

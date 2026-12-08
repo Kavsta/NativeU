@@ -52,6 +52,7 @@ Box 3 only needs `gzip`, `shasum` and free disk (its floor is `WB_FLOOR3_GB`, de
     tools/wiiu_build.sh build wwhd --detach  &&  tools/wiiu_build.sh wait <JOB>   # when your own ssh may drop
 
 Test sets: `full` (everything), `pm` (PM gates + renderer/shader/profile suites), `quick` (profile/list/gate scripts, ~1 s), `none`, `re:REGEX`.
+Quiet window: while `$HOME/wiiu/QUIET` exists on the build Mac (a perf run owns the box; put the owner and reason inside) every build job waits before touching anything (exit 13 after `WB_QUIET_WAIT` s, default 3600). Remove the file when done.
 Exit codes: 0 ok, 3 STOP/refused paths, 4 lock busy, 5 disk guard, 6 shard identity changed, 7 overlay verify failed, 8 configure, 9 build, 10 tests,
-11 export missing, 12 native build. Never build by hand in these trees; do not make private copies of the source or build trees; to stop a
+11 export missing, 12 native build, 13 quiet window did not end. Never build by hand in these trees; do not make private copies of the source or build trees; to stop a
 running job create `$HOME/wiiu/wb/STOP`.
