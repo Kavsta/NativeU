@@ -50,7 +50,7 @@ max_vs_signatures_per_program = 8
 # Shipped pipeline list (csshaderlist S1-S5, zlists2 2026-12-08, harvested on the best-of binary): keys +
 # pipeline state only, no shader data. Union of one cold harvest run on the route and one per community save
 # point (chapters 1-3, 100 %) under wwhd-fast with RT_COMP_MAP / MUL_NONIEEE / POLY_OFFSET / DOT_MODIFIERS etc.
-# on (these change the stage ids and the pipeline keys, so a list harvested without them does not apply): 938 records,
+# on (these change the stage ids and the pipeline keys, so a list harvested without them does not apply): 951 records (round 2: + the 13 identities a prewarmed run adds),
 # 616 vertex signatures, 0 register variants; all resolve on a fresh machine through the first-launch scan
 # (sarc_gfd included). Used when NWIIU_SHADER_LIST=1 (wwhd-fast).
 [shader_list]
