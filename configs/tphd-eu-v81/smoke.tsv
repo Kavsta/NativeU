@@ -1,17 +1,17 @@
 # Twilight Princess HD smoke route for tools/smoke_all.sh (key<TAB>value; tools/smoke_check.py lists the keys).
-# Fresh save root (New Game), pad tools/tphd-pad-smoke1.txt: boot -> attract -> title -> Controller Selection ->
-# name entry -> Ordon Spring opening cutscene (zelda-int n1: Ordon from swap ~2800, 30 fps). One warm-up run (this
-# build's shader cache), then the scored run: frame diff at swaps 600..3600 vs the local goldens, fps, no crash.
-# No shipped pipeline list yet, so no live-compile gate (gate -); add it with the list.
+# Fresh save root (New Game), pad tools/tphd-pad-control.txt (tphd-play2 route5): boot -> title -> name entry ->
+# Ordon opening (PLUS skips the cutscene) -> first control of Link at swap ~3000, then walking. Profile tphd incl. the
+# shipped pipeline list. One warm-up run (this build's shader cache), then the scored run: live-compile gate (empty
+# configs/tphd-eu-v81/live-allow.tsv), fps, no crash, frame diff at swaps 600..3600 vs the local goldens.
 rpx	code/Zelda.rpx
 profile	tphd
-pad	tools/tphd-pad-smoke1.txt
+pad	tools/tphd-pad-control.txt
 save	-
 cap	175
 exit_swap	3640
 dumps	600:3600:600
 warmup	1
-gate	-
+gate	tphd-eu-v81
 fps_from	1000
 fps_min	25
 fps_drop	3
