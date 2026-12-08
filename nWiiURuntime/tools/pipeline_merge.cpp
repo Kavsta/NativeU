@@ -16,10 +16,17 @@
 //   nwiiu_pipeline_merge check --list LIST --index st_index.nwsi [--variants F.nwvr] [--drop-unresolved] [--dry-run]
 //       harvest check: every list record's vs_id must be in the stage index of the scan a player's first launch
 //       runs; a register variant the scan did not rebuild is dropped with the records that need it (printed).
+//   nwiiu_pipeline_merge cemu-sigs --out FILE.nwsg [--add FILE.nwsg]... ENTRIES.nwce...
+//       zshaders: vertex signatures (program id + fetch layout) from a Cemu cache export (tools/cemu_cache.py), for
+//       the first-launch scan's vertex stages. The export holds programs (local data); the .nwsg holds none.
+//   nwiiu_pipeline_merge cemu-compare ENTRIES.nwce CACHE_DIR...
+//       zshaders: what a Cemu cache knows vs our own harvest: programs, pipeline program pairs, vertex signatures,
+//       fetch program bytes and the vertex register words the register file gives (counts and ids only).
 //
 // A CACHE_DIR contributes pipelines.nwj + pipelines2.nwj (ids filled from its
 // src/ blobs when present); a *.nwj file argument is read as one journal (ids
 // stay empty unless the file sits in a cache dir that has the src/ blob).
+#include "runtime/cemu_entries.h"
 #include "runtime/env_profile.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/latte_shader.h"
@@ -46,8 +53,168 @@ int usage() {
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
                  "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
-                 "       nwiiu_pipeline_merge check --list LIST --index INDEX_FILE [--variants F.nwvr] [--drop-unresolved] [--dry-run]\n");
+                 "       nwiiu_pipeline_merge check --list LIST --index INDEX_FILE [--variants F.nwvr] [--drop-unresolved] [--dry-run]\n"
+                 "       nwiiu_pipeline_merge cemu-sigs --out FILE.nwsg [--add FILE.nwsg]... ENTRIES.nwce...\n"
+                 "       nwiiu_pipeline_merge cemu-compare ENTRIES.nwce CACHE_DIR...\n");
     return 3;
+}
+
+// zshaders: vertex signatures from a Cemu cache export.
+int cemu_sigs(int argc, char** argv) {
+    std::filesystem::path out;
+    std::vector<std::filesystem::path> inputs, lists;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--out" && i + 1 < argc) out = argv[++i];
+        else if (a == "--add" && i + 1 < argc) lists.push_back(argv[++i]);
+        else inputs.push_back(a);
+    }
+    if (out.empty() || inputs.empty()) return usage();
+    std::vector<plist::SigRecord> all;
+    for (const auto& in : inputs) {
+        std::vector<cemu::Entry> entries;
+        if (const auto why = cemu::read_entries(in, entries); !why.empty()) {
+            std::fprintf(stderr, "%s: %s\n", in.c_str(), why.c_str());
+            return 1;
+        }
+        cemu::SigStats st;
+        auto s = cemu::signatures(entries, &st);
+        std::printf("%s: vertex entries=%zu signatures=%zu no_fetch=%zu fetch_unparsed=%zu\n", in.c_str(),
+                    st.vertex_entries, st.signatures, st.no_fetch, st.fetch_failed);
+        all.insert(all.end(), s.begin(), s.end());
+    }
+    for (const auto& l : lists) {
+        std::vector<plist::SigRecord> s;
+        if (const auto why = plist::read_signatures(l, s); !why.empty()) {
+            std::fprintf(stderr, "%s: %s\n", l.c_str(), why.c_str());
+            return 1;
+        }
+        all.insert(all.end(), s.begin(), s.end());
+    }
+    const auto uniq = plist::canonical_signatures(std::move(all));
+    if (!plist::write_signatures(out, uniq)) { std::fprintf(stderr, "write failed\n"); return 1; }
+    std::printf("signatures=%zu -> %s\n", uniq.size(), out.c_str());
+    return 0;
+}
+
+// zshaders: a Cemu cache export against our own harvest of the same title (src/ blobs + journals).
+int cemu_compare(int argc, char** argv) {
+    std::vector<cemu::Entry> entries;
+    if (const auto why = cemu::read_entries(argv[2], entries); !why.empty()) {
+        std::fprintf(stderr, "%s: %s\n", argv[2], why.c_str());
+        return 1;
+    }
+    using Key = shcache::ShaderKey;
+    std::map<cemu::Link, const cemu::Entry*> by_link[3];
+    std::set<Key> c_vs, c_ps;
+    for (const auto& e : entries) {
+        const int slot = e.kind == cemu::Kind::vertex ? 0 : e.kind == cemu::Kind::geometry ? 1 : e.kind == cemu::Kind::pixel ? 2 : -1;
+        if (slot < 0) continue;
+        by_link[slot][cemu::Link{e.base, e.aux}] = &e;
+        if (const auto* p = e.program(cemu::Role::vertex)) c_vs.insert(shcache::program_id(*p));
+        if (const auto* p = e.program(cemu::Role::pixel)) c_ps.insert(shcache::program_id(*p));
+    }
+    std::set<std::pair<Key, Key>> c_pairs;
+    size_t c_pipes = 0, c_unlinked = 0;
+    for (const auto& e : entries) {
+        if (e.kind != cemu::Kind::pipeline) continue;
+        ++c_pipes;
+        const cemu::Entry* vs = e.links[0] ? by_link[0].count(*e.links[0]) ? by_link[0][*e.links[0]] : nullptr : nullptr;
+        const cemu::Entry* ps = e.links[2] ? by_link[2].count(*e.links[2]) ? by_link[2][*e.links[2]] : nullptr : nullptr;
+        if (vs == nullptr || ps == nullptr || !vs->program(cemu::Role::vertex) || !ps->program(cemu::Role::pixel)) {
+            ++c_unlinked;
+            continue;
+        }
+        c_pairs.insert({shcache::program_id(*vs->program(cemu::Role::vertex)),
+                        shcache::program_id(*ps->program(cemu::Role::pixel))});
+    }
+    // ours: every src blob of every cache dir
+    std::set<Key> o_vs, o_ps;
+    std::set<std::pair<Key, Key>> o_pairs;
+    using SigKey = std::vector<std::array<uint32_t, 6>>;  // (semantic, components, dst_sel) per input
+    const auto sig_key = [](const std::vector<shcache::VertexSigEntry>& sig) {
+        SigKey k;
+        for (const auto& e : sig) k.push_back({e.semantic, e.components, e.dst_sel[0], e.dst_sel[1], e.dst_sel[2], e.dst_sel[3]});
+        return k;
+    };
+    std::map<Key, std::set<SigKey>> o_sigs;
+    std::map<Key, std::vector<shcache::ShaderSource>> o_vs_src;
+    size_t blobs = 0;
+    for (int i = 3; i < argc; ++i) {
+        const std::filesystem::path dir = argv[i];
+        shcache::ShaderDiskCache disk(dir);
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(dir / "src", ec), end; !ec && it != end; it.increment(ec)) {
+            if (it->path().extension() != ".nwsrc") continue;
+            Key key;
+            const std::string stem = it->path().stem().string();
+            if (stem.size() != 32) continue;
+            key.hi = std::stoull(stem.substr(0, 16), nullptr, 16);
+            key.lo = std::stoull(stem.substr(16), nullptr, 16);
+            shcache::ShaderSource src;
+            if (!disk.load_source(key, src)) continue;
+            ++blobs;
+            const Key v = shcache::program_id(src.vs_program), p = shcache::program_id(src.ps_program);
+            o_vs.insert(v);
+            o_ps.insert(p);
+            o_pairs.insert({v, p});
+            try {
+                o_sigs[v].insert(sig_key(shcache::vertex_signature(latte_vertex_inputs(src.fetch_program, src.vs_regs))));
+            } catch (const std::exception&) {
+            }
+            if (o_vs_src[v].size() < 4) o_vs_src[v].push_back(std::move(src));
+        }
+    }
+    const auto both = [](const auto& a, const auto& b) {
+        size_t n = 0;
+        for (const auto& x : a) n += b.count(x);
+        return n;
+    };
+    std::printf("cemu: vertex programs=%zu pixel programs=%zu pipelines=%zu (unlinked %zu) program pairs=%zu\n",
+                c_vs.size(), c_ps.size(), c_pipes, c_unlinked, c_pairs.size());
+    std::printf("ours: src blobs=%zu vertex programs=%zu pixel programs=%zu program pairs=%zu\n", blobs, o_vs.size(),
+                o_ps.size(), o_pairs.size());
+    std::printf("common: vertex programs=%zu pixel programs=%zu program pairs=%zu | cemu-only: vs=%zu ps=%zu pairs=%zu "
+                "| ours-only: vs=%zu ps=%zu pairs=%zu\n",
+                both(c_vs, o_vs), both(c_ps, o_ps), both(c_pairs, o_pairs), c_vs.size() - both(c_vs, o_vs),
+                c_ps.size() - both(c_ps, o_ps), c_pairs.size() - both(c_pairs, o_pairs), o_vs.size() - both(o_vs, c_vs),
+                o_ps.size() - both(o_ps, c_ps), o_pairs.size() - both(o_pairs, c_pairs));
+    // per common vertex entry: signature with the full / our-count semantic table, fetch bytes, register words
+    size_t checked = 0, sig_full = 0, sig_counted = 0, fetch_same = 0, words_same = 0;
+    std::map<size_t, size_t> word_diff;  // index of a differing vertex register word -> entries
+    for (const auto& e : entries) {
+        if (e.kind != cemu::Kind::vertex || !e.program(cemu::Role::vertex)) continue;
+        const Key v = shcache::program_id(*e.program(cemu::Role::vertex));
+        const auto found = o_vs_src.find(v);
+        if (found == o_vs_src.end()) continue;
+        ++checked;
+        const auto& ours = found->second.front();
+        const uint32_t count = ours.vs_regs.size() > 16 ? ours.vs_regs[16] : 32;
+        if (const auto w = cemu::vertex_words(e)) {
+            if (const auto in = cemu::vertex_inputs(e, *w); in && o_sigs[v].count(sig_key(shcache::vertex_signature(*in)))) ++sig_full;
+        }
+        if (const auto w = cemu::vertex_words(e, count)) {
+            if (const auto in = cemu::vertex_inputs(e, *w); in && o_sigs[v].count(sig_key(shcache::vertex_signature(*in)))) ++sig_counted;
+            bool any_same = false;
+            for (const auto& src : found->second) {
+                any_same |= src.vs_regs == *w;
+                if (src.fetch_program == *e.program(cemu::Role::fetch)) {
+                    ++fetch_same;
+                    break;
+                }
+            }
+            words_same += any_same;
+            if (!any_same) {
+                for (size_t k = 0; k < w->size() && k < ours.vs_regs.size(); ++k)
+                    if ((*w)[k] != ours.vs_regs[k]) ++word_diff[k];
+            }
+        }
+    }
+    std::printf("vertex entries with a program we harvested=%zu: signature matches ours (full table)=%zu (our table size)=%zu "
+                "fetch bytes equal=%zu register words equal=%zu\n",
+                checked, sig_full, sig_counted, fetch_same, words_same);
+    for (const auto& [k, n] : word_diff) std::printf("  vertex word %zu differs in %zu entries\n", k, n);
+    return 0;
 }
 }  // namespace
 
@@ -342,6 +509,8 @@ int main(int argc, char** argv) {
                         prog.hex().c_str(), m.records, m.in_sigs ? 1 : 0, m.semantics, m.sig);
         return 0;
     }
+    if (cmd == "cemu-sigs") return cemu_sigs(argc, argv);
+    if (cmd == "cemu-compare" && argc >= 4) return cemu_compare(argc, argv);
     if (cmd == "coverage" && argc >= 4) {
         std::vector<shcache::PipelineRecord> recs;
         const auto why = plist::read_list(argv[2], recs);

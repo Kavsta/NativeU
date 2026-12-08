@@ -30,6 +30,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
+                                  src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -380,6 +381,10 @@ add_executable(pipeline_list_test tests/pipeline_list_test.cpp)
 target_link_libraries(pipeline_list_test PRIVATE nwiiu_runtime)
 target_include_directories(pipeline_list_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME pipeline_list_test COMMAND pipeline_list_test)
+add_executable(cemu_entries_test tests/cemu_entries_test.cpp)
+target_link_libraries(cemu_entries_test PRIVATE nwiiu_runtime)
+target_include_directories(cemu_entries_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cemu_entries_test COMMAND cemu_entries_test)
 add_executable(shader_async_test tests/shader_async_test.cpp)
 target_link_libraries(shader_async_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_async_test PRIVATE ../nWiiUAnalyzer/tests)
