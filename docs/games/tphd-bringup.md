@@ -135,3 +135,27 @@ attract scene, reaches the title, the Controller Selection (GamePad
 detected, A confirms), the name entry and the opening cutscene in game. The in-game
 environment (forest, cliffs, spring water) and the attract light shafts render
 like Cemu since `NWIIU_MUL_NONIEEE` joined the profile.
+
+## Character shadows and the Pro Controller (tphdgfx 2026-12-08)
+
+- Real-time shadows: the game draws its shadow casters into one texture with CB
+  ROP3 0xEE (logical OR, one colour channel per caster group) and re-draws the
+  ground under each shadow with GX2 polygon offset. Metal has no logic ops, so
+  the casters overwrote each other (shadows missing or cut), and without the
+  offset the receivers z-fought with the ground (blocks and stripes in every
+  shadow). `NWIIU_ROP_BLEND` (OR as MAX blend, exact for these 0/1 masks) and
+  `NWIIU_POLY_OFFSET=2` (constant in the D24S8 buffer's own units; `=1` would
+  treat it as D16, 256 times too much bias) are in the profile; the result matches Wii U hardware
+  captures (complete solid silhouettes). The box-3 Cemu reference (MoltenVK, no
+  logic ops) shows the copy look and is not a reference for shadows.
+- Controller: `NWIIU_KPAD_PRO=1` in the profile puts a Wii U Pro Controller on
+  KPAD channel 0 (TV-only play: items, Collection and menus on the TV). The
+  game's connect callback (channel, reason) probes it (type 31) and registers
+  it at boot and reads KPAD from then on (the GamePad goes idle once the first
+  Pro sample is read); the Controller Selection preselects the Pro Controller
+  (A confirms; the existing pad scripts work unchanged, PLUS now opens the item
+  screen instead of the GamePad pause). `NWIIU_KPAD_PRO=0` brings back the
+  GamePad.
+- Known open item: the tall grass tufts (one indexed draw per frame in Cemu and
+  on hardware) are never issued by the game in our runner (not a renderer drop:
+  no gap in the draw sequence, all files open); next step is the game side.

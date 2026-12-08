@@ -123,6 +123,22 @@ NWIIU_FS_EARLY_INIT = "1"
 NWIIU_NFP_EVENT_INIT = "1"
 NWIIU_EVENT_LENIENT = "1"
 NWIIU_GPU_BATCH = "2"
+# tphdgfx 2026-12-08: real-time character shadows. The game ORs its shadow casters into one
+# texture (CB ROP3 0xEE, one colour channel per caster group) and re-draws the ground under
+# each shadow with GX2 polygon offset. Without these two the casters overwrote each other
+# (Metal has no logic ops: copy) and the receivers z-fought with the ground: shadows missing,
+# cut, blocky or striped. With them they match Wii U hardware captures (whole solid
+# silhouettes; Cemu on MoltenVK has no logic ops and shows the copy look). POLY_OFFSET=2 = the
+# constant in the D24S8 depth buffer's own units (=1 treats every format as D16: 256x too much
+# bias here). Both change pipeline keys only (blend word / depth-bias words), not stage keys.
+NWIIU_ROP_BLEND = "1"
+NWIIU_POLY_OFFSET = "2"
+# tphdgfx: a Wii U Pro Controller on KPAD channel 0 (USER 12-08: easier to control; TV-only
+# play, items and menus on the TV). The host pad and pad scripts drive it: the game registers it
+# at boot (connect callback -> WPADProbe type 31), reads it from then on and preselects it at the
+# Controller Selection (A confirms, so the same pad scripts work in both modes); the GamePad
+# stays connected but idle. NWIIU_KPAD_PRO=0 = GamePad (as before).
+NWIIU_KPAD_PRO = "1"
 # tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
 # the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth
 # convert 16 -> 0.6 ms), SCAN_COPY_TABLE + SCAN_COPY_FAST (guest scan copy, byte-identical),

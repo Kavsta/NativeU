@@ -799,7 +799,7 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 50, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57)");
+    test::require(v.size() == 53, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx)");
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -828,6 +828,19 @@ void test_tphd() {
         test::require(!has(profile_vars(name), "NWIIU_PRIM_LINES", "1") &&
                           !has(profile_vars(name), "NWIIU_ROP_BLEND", "1"),
                       "the line / ROP gates stay out of the PM / WWHD profiles");
+    }
+    // tphdgfx: shadow casters ORed into one texture + polygon offset on the receivers; Pro Controller.
+    test::require(has(v, "NWIIU_ROP_BLEND", "1") && has(v, "NWIIU_POLY_OFFSET", "2"),
+                  "tphd: ROP3 OR as MAX blend + format-aware GX2 polygon offset (character shadows)");
+    test::require(has(v, "NWIIU_KPAD_PRO", "1"), "tphd: Pro Controller on KPAD channel 0");
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_POLY_OFFSET", "1") &&
+                          !has(profile_vars(name), "NWIIU_KPAD_PRO", "1"),
+                      "polygon offset / Pro Controller stay out of the PM profiles");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_KPAD_PRO", "1"),
+                      "the Pro Controller stays out of the WWHD profiles");
     }
     test::require(has(v, "NWIIU_SI_MODEL", "1"), "tphd: legacy SI model (no GameCube pads)");
     test::require(has(v, "NWIIU_FS_EARLY_INIT", "1"), "tphd: filesystem usable before FSInit");
