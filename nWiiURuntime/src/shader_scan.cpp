@@ -856,9 +856,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                     if (pit == ps_by_prog.end()) continue;
                     for (const size_t pi : pit->second) {
                         phit = true;
+                        // the PS cube mask is draw state (texture dims at the draw), not archive content: the
+                        // journal's (src/<key>.nwcm) is part of its key, so the scanned pair carries the same mask
                         const LatteShaderInput in{pm4::vs_regs(vs_list[vi].obj), vs_list[vi].program,
                                                   pm4::ps_regs(ps_list[pi].obj), ps_list[pi].program,
-                                                  blob.fetch_program};
+                                                  blob.fetch_program, blob.ps_cube_mask};
                         pair |= shcache::content_key(in, stamp) == blob_key;
                     }
                 }

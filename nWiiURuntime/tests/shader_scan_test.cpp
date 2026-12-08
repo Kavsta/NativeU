@@ -1346,6 +1346,40 @@ void V2_variant_misses_and_harvest_check() {
 // (here the shader-mask word, a gate-hashed one), so no scan could rebuild its stage. The harvest emits a P
 // record, the first-launch scan rebuilds the stage into the PS catalog from the scanned set + edits (verified by
 // the exact ps_full id), and the harvest check drops what the catalog cannot give.
+// --verify-journal with NWIIU_CUBE (pixel-gate process): the cube mask is draw state kept in the journal's
+// .nwcm sidecar and part of the blob key; the scanned pair must carry the journal's mask to compare keys.
+void C6_verify_carries_cube_mask() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto c = gfd_fx::container({vp}, {vregs}, {pp}, {pregs});
+    write_bytes(tmp.path() / "content/raw.gsh", c);
+    const auto g = gfd::find_shaders(c);
+    pm4::ShaderObject vo{g[0].words, g[0].size_word, g[0].ptr_word}, po{g[1].words, g[1].size_word, g[1].ptr_word};
+    shcache::ShaderSource src;
+    src.vs_regs.assign(pm4::vs_regs(vo).begin(), pm4::vs_regs(vo).end());
+    src.ps_regs.assign(pm4::ps_regs(po).begin(), pm4::ps_regs(po).end());
+    src.vs_program = vp;
+    src.ps_program = pp;
+    src.fetch_program = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto journal = tmp.path() / "journal";
+    shcache::ShaderDiskCache(journal).store_source(shcache::content_key(src.input(), "scanstamp"), src);
+    src.ps_cube_mask = 1;  // the same pair drawn with a cube map in slot 0
+    src.has_cube = true;
+    const auto cube_key = shcache::content_key(src.input(), "scanstamp");
+    shcache::ShaderDiskCache(journal).store_source(cube_key, src);
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"gfd"};
+    o.profile.roots = {"content"};
+    o.profile.key_path = "gx2_struct";
+    o.verify_journal = journal;
+    o.dry_run = true;
+    const auto r = run_scan(o);
+    check(r.verify_blobs == 2 && r.verify_pair_hit == 2 && r.verify_misses.empty(),
+          "C6 journal pairs with and without a cube mask both hit (the mask is keyed under NWIIU_CUBE)");
+}
+
 void V3_pixel_register_variants() {
     test::TempDir tmp;
     make_title(tmp.path());
@@ -1747,6 +1781,7 @@ int main(int argc, char** argv) {
         setenv("NWIIU_SHADER_MASK", "1", 1);
         setenv("NWIIU_CUBE", "1", 1);  // the cube mask is part of the id too
         V3_pixel_register_variants();
+        C6_verify_carries_cube_mask();
         std::printf("shader_scan_test pixel: %d checks passed\n", g_checks);
         return 0;
     }
