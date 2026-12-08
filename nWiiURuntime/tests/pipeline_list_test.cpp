@@ -593,6 +593,49 @@ void test_replay_records_and_stage_prewarm() {
     unsetenv("NWIIU_PREWARM_LIST");
 }
 
+// zshaders2 NWIIU_PREWARM_JOURNAL_FIRST: a list record the scan cannot resolve (its vs_id is in no stage index:
+// a program the game builds at run time) whose pipeline this machine already built (journal record with its own
+// key + the translation on disk). List first, the list's key wins the merge and the record is skipped on every
+// launch; journal first, the local key is kept (ids still filled from the list) and the pipeline prewarms.
+void test_prewarm_journal_first_keeps_the_local_key() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    auto listed = rec(70, 1, 0, 0, 90);  // the list's key (another translator stamp): nothing on this disk
+    listed.vs_id = {41, 42};
+    listed.ps_id = {43, 44};
+    const auto local = rec(70, 1, 0, 0, 91);  // the same pipeline under this machine's key
+    LatteTranslation t;
+    t.vertex_spirv = {0x07230203u, 7};
+    t.fragment_spirv = {0x07230203u, 8};
+    test::require(cache.disk().store(local.key, t), "local translation stored");
+    cache.journal_ext().append(local);
+    const auto list_file = listdir.path() / "w.nwpl";
+    test::require(plist::write_list(list_file, {listed}, {}), "write list");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    unsetenv("NWIIU_PREWARM_JOURNAL_FIRST");
+    std::string status;
+    auto recs = cache.replay_records(&status);
+    test::require(recs.size() == 1 && recs[0].key == listed.key, "default: the list's key wins the merge");
+    std::atomic<int> builds{0};
+    const auto count = [&](const PipelineRecord&, const LatteTranslation&) {
+        ++builds;
+        return true;
+    };
+    const auto off = cache.prewarm(count, 1);
+    test::require(off.built == 0 && off.skipped == 1 && builds == 0,
+                  "default: the unresolvable list record is skipped although this disk has the pipeline");
+    setenv("NWIIU_PREWARM_JOURNAL_FIRST", "1", 1);
+    recs = cache.replay_records(&status);
+    test::require(recs.size() == 1 && recs[0].key == local.key && recs[0].vs_id == listed.vs_id &&
+                      recs[0].ps_id == listed.ps_id && status.find("list ok entries=1") != std::string::npos,
+                  "journal first: the local key is kept, the ids come from the list copy");
+    const auto on = cache.prewarm(count, 1);
+    test::require(on.built == 1 && on.skipped == 0 && builds == 1,
+                  "journal first: the pipeline prewarms from the local translation");
+    unsetenv("NWIIU_PREWARM_JOURNAL_FIRST");
+    unsetenv("NWIIU_PREWARM_LIST");
+}
+
 void test_note_pipeline_ext_records_full_key() {
     test::TempDir tmp;
     ShaderCache cache(tmp.path(), "s", &stub);
@@ -1302,6 +1345,7 @@ int main() {
     test_coverage();
     test_format_pack_inverse();
     test_replay_records_and_stage_prewarm();
+    test_prewarm_journal_first_keeps_the_local_key();
     test_note_pipeline_ext_records_full_key();
     test_priority_file_and_identity();
     test_thread_count_and_partition();

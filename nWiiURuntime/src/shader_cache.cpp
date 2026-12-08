@@ -2,6 +2,7 @@
 #include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
+#include "runtime/env_parse.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -1634,22 +1635,34 @@ void ShaderCache::note_pipeline_ext(const LatteTranslation& t,
 std::vector<PipelineRecord> ShaderCache::replay_records(std::string* status) {
     std::vector<std::vector<PipelineRecord>> sources;
     std::string note;
+    std::vector<PipelineRecord> list;
+    bool have_list = false;
     const char* lp = std::getenv("NWIIU_PREWARM_LIST");
     if (lp != nullptr && lp[0] != '\0' && lp[0] != '0') {
-        std::vector<PipelineRecord> list;
         plist::ListInfo info;
         const std::string why = plist::read_list(lp, list, &info);
         if (why.empty()) {
             note = "list ok entries=" + std::to_string(list.size());
-            sources.push_back(std::move(list));
+            have_list = true;
         } else {
             note = "list refused: " + why;
         }
     }
+    // zshaders2 NWIIU_PREWARM_JOURNAL_FIRST=1 (default off): this machine's
+    // journals before the shipped list. merge() keeps the first key of a
+    // pipeline both hold; the list's key is another translator stamp's, so a
+    // list record the scan cannot resolve (a program the game builds at run
+    // time, not in the dump) was skipped on every launch and compiled live
+    // again, although this disk has its translation under the journal's key.
+    // Ids / ps_full missing from the journal copy are still filled from the
+    // list copy (merge), so nothing a list record carries is lost.
+    const bool journal_first = envparse::flag(std::getenv("NWIIU_PREWARM_JOURNAL_FIRST"));
+    if (have_list && !journal_first) sources.push_back(std::move(list));
     // ext first: a record rewritten with its current key (S5) wins over the
     // stale legacy copy of the same pipeline (merge keeps the first).
     sources.push_back(journal_ext_.read());
     sources.push_back(journal_.read());
+    if (have_list && journal_first) sources.push_back(std::move(list));
     auto merged = plist::merge(sources);
     auto filtered = plist::filter(merged, plist::gates_from_env());
     if (!note.empty()) {
