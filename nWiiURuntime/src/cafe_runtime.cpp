@@ -288,10 +288,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     // Pro Controller path (inert while the gate is off).
     padscore_.set_kpad_pro_hooks(KpadProHooks{
         [this] { return kpad_pro_input(); },
-        [this](uint32_t function, uint32_t channel) {
+        [this](uint32_t function, uint32_t channel, uint32_t reason) {
             if (machine_ != nullptr) {
-                // r3 = channel, r4 = WPAD_ERR_NONE (extra arguments default 0)
-                machine_->queue_callback(function, channel, true);
+                // r3 = channel, r4 = reason (WPAD_ERR_NONE / _NO_CONTROLLER)
+                machine_->queue_callback_args(function, channel, reason);
             }
         },
         [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
@@ -1119,6 +1119,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // pad 0 is always connected (Cemu VPADRead);
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
+                        padscore_.kpad_pro_tick();  // NWIIU_KPAD_PRO reconnect on a button
                         // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
                         // script drive the Pro Controller (KPAD channel 0); once
                         // the game reads it (it polls KPAD only from its
@@ -1446,11 +1447,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                          return HleAction::return_to_lr;
                      });
     // WPADProbe(chan, type*): no Wii remote is ever attached (-1), except the
-    // Pro Controller of NWIIU_KPAD_PRO on channel 0 (type 31 = URCC, Cemu).
+    // Pro Controller of NWIIU_KPAD_PRO on channel 0 (type 31 = URCC, Cemu)
+    // while the game has not disconnected it.
     register_handler(
         "padscore", "WPADProbe",
-        [](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
+                !padscore_.state().kpad_pro_disconnected) {
                 if (cpu.gpr[4] != 0) {
                     memory.write32(cpu.gpr[4], kpad_pro::kDeviceUrcc, cpu.pc);
                 }

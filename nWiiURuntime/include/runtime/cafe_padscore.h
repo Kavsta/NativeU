@@ -33,6 +33,11 @@ struct PadscoreState {
     // on channel 0 and Pro samples delivered by KPADRead(Ex).
     uint32_t kpad_pro_connects{};
     uint32_t kpad_pro_samples{};
+    // WPADDisconnect(0) drops the Pro Controller like the console does; any
+    // button on it reconnects it (connect callback again), as on hardware.
+    bool kpad_pro_disconnected{};
+    uint32_t kpad_pro_disconnects{};
+    uint32_t kpad_pro_reconnects{};
 
     bool operator==(const PadscoreState&) const = default;
 };
@@ -51,7 +56,9 @@ inline constexpr uint32_t kKpadMplsWorkSize = 0x5FE0;
 // and the guest time. Unset hooks = no input / no callback / time 0.
 struct KpadProHooks {
     std::function<kpad_pro::Input()> input;
-    std::function<void(uint32_t function, uint32_t channel)> queue_connect;
+    // Queues the guest connect callback: r3 = channel, r4 = reason
+    // (WPAD_ERR_NONE = 0 connected, WPAD_ERR_NO_CONTROLLER = -1 disconnected).
+    std::function<void(uint32_t function, uint32_t channel, uint32_t reason)> queue_connect;
     std::function<uint64_t()> now_ticks;
 };
 
@@ -70,6 +77,10 @@ public:
     void register_handlers(CafeRuntime& runtime);
     const PadscoreState& state() const { return state_; }
     void set_kpad_pro_hooks(KpadProHooks hooks) { pro_hooks_ = std::move(hooks); }
+    // NWIIU_KPAD_PRO: once per GamePad read (the title's input tick): a Pro
+    // Controller the game disconnected reconnects when one of its buttons is
+    // held (hardware: pressing a button on a Pro Controller connects it).
+    void kpad_pro_tick();
 
 private:
     // KPADRead / KPADReadEx on a channel with the Pro Controller: writes one

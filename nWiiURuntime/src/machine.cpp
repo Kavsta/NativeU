@@ -605,6 +605,15 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
     }
 }
 
+void Machine::queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4) {
+    if (function == 0) {
+        return;
+    }
+    queue_callback(function, r3, true);
+    pending_callbacks_.back().extra_arguments = {r4, 0};
+    pending_callbacks_.back().extra_arguments_set = true;
+}
+
 void Machine::queue_audio_callback(uint32_t function,
                                     std::array<uint32_t, 3> arguments,
                                     CafeRuntime::AudioCallbackStage stage) {
@@ -737,7 +746,8 @@ void Machine::begin_callback(Thread& candidate) {
     candidate.cpu.pc = callback.function;
     candidate.cpu.lr = callback_return_address_;
     candidate.cpu.gpr[3] = callback.argument;
-    if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
+    if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none ||
+        callback.extra_arguments_set) {
         candidate.cpu.gpr[4] = callback.extra_arguments[0];
         candidate.cpu.gpr[5] = callback.extra_arguments[1];
     }

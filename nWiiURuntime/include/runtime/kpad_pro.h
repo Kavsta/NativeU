@@ -40,6 +40,9 @@ inline constexpr uint32_t kStatusSize = 0xF0;
 inline constexpr int32_t kErrNone = 0;
 inline constexpr int32_t kErrNoSampleData = -1;
 inline constexpr int32_t kErrNoController = -2;
+// WPAD connect-callback reasons.
+inline constexpr int32_t kWpadErrNone = 0;
+inline constexpr int32_t kWpadErrNoController = -1;
 // KPADStatus field offsets (WUT kpad.h / Cemu KPADStatus_t).
 inline constexpr uint32_t kOffDevType = 0x5C;
 inline constexpr uint32_t kOffWpadErr = 0x5D;

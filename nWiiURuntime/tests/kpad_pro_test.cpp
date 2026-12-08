@@ -54,6 +54,7 @@ struct Rig {
              std::vector<std::pair<std::string, std::string>>{
                  {"padscore", "KPADSetConnectCallback"}, {"padscore", "KPADReadEx"},
                  {"padscore", "KPADRead"}, {"padscore", "WPADProbe"},
+                 {"padscore", "WPADDisconnect"},
                  {"vpad", "VPADRead"}, {"coreinit", "OSExitThread"}}) {
             address[symbol] = next;
             image.imports.emplace(next, ImportTarget{module, symbol});
@@ -244,6 +245,46 @@ void test_guest_pro() {
     nwii::runtime::kpad_pro_set_mode_for_test(-1);
 }
 
+// The game drops the Pro Controller with WPADDisconnect (Twilight Princess HD
+// does when one connects before its Controller Selection); a button on it
+// connects it again, as on the console.
+void test_guest_disconnect_reconnect() {
+    nwii::runtime::kpad_pro_set_mode_for_test(static_cast<int>(kp::Mode::pro));
+    Rig rig;
+    auto& runtime = rig.machine->cafe_runtime();
+    rig.call("KPADSetConnectCallback", {0, kCallback});
+    test::require(rig.machine->cancel_pending_callbacks(kCallback) == 1, "connect reported at registration");
+    rig.call("WPADDisconnect", {1});
+    test::require(!rig.pad().kpad_pro_disconnected, "WPADDisconnect(1): nothing there, nothing changes");
+    rig.call("WPADDisconnect", {0});
+    test::require(rig.pad().kpad_pro_disconnected && rig.pad().kpad_pro_disconnects == 1,
+                  "WPADDisconnect(0) drops the Pro Controller");
+    test::require(rig.machine->cancel_pending_callbacks(kCallback) == 1,
+                  "the connect callback hears the disconnect (WPAD_ERR_NO_CONTROLLER)");
+    rig.call("WPADDisconnect", {0});
+    test::require(rig.pad().kpad_pro_disconnects == 1, "a second disconnect is a no-op");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu, "disconnected: WPADProbe(0) = no controller");
+    rig.call("KPADReadEx", {0, kStatus, 16, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "disconnected: KPADReadEx = no controller (-2)");
+    rig.call("VPADRead", {0, kVpad, 1, kErr});  // input tick, no button: stays disconnected
+    test::require(rig.pad().kpad_pro_disconnected && rig.pad().kpad_pro_reconnects == 0,
+                  "no button held: stays disconnected");
+    runtime.set_vpad_buttons(0x8000);  // host A = a button on the Pro Controller
+    rig.call("VPADRead", {0, kVpad, 1, kErr});
+    test::require(!rig.pad().kpad_pro_disconnected && rig.pad().kpad_pro_reconnects == 1,
+                  "a held button reconnects it");
+    test::require(rig.machine->cancel_pending_callbacks(kCallback) == 1,
+                  "the connect callback hears the reconnect (WPAD_ERR_NONE)");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0 && rig.rd(kType) == kp::kDeviceUrcc, "reconnected: Pro Controller again");
+    rig.call("KPADReadEx", {0, kStatus, 16, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kStatus + 0x60) == kp::button::a &&
+                      rig.rd(kStatus + 0x64) == kp::button::a,
+                  "reconnected: the press arrives as a fresh trigger");
+    nwii::runtime::kpad_pro_set_mode_for_test(-1);
+}
+
 void test_guest_mirror() {
     nwii::runtime::kpad_pro_set_mode_for_test(static_cast<int>(kp::Mode::mirror));
     Rig rig;
@@ -264,6 +305,7 @@ int main() {
     test_reader_rules();
     test_guest_off();
     test_guest_pro();
+    test_guest_disconnect_reconnect();
     test_guest_mirror();
     return 0;
 }

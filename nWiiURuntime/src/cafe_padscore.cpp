@@ -26,9 +26,34 @@ kpad_pro::Mode kpad_pro_mode() {
 
 void kpad_pro_set_mode_for_test(int mode) { g_kpad_pro_override.store(mode); }
 
+void CafePadscore::kpad_pro_tick() {
+    if (kpad_pro_mode() == kpad_pro::Mode::off || !state_.kpad_pro_disconnected) {
+        return;
+    }
+    const kpad_pro::Input input = pro_hooks_.input ? pro_hooks_.input() : kpad_pro::Input{};
+    if (kpad_pro::from_vpad(input.vpad_buttons) == 0) {
+        return;
+    }
+    state_.kpad_pro_disconnected = false;
+    ++state_.kpad_pro_reconnects;
+    pro_reader_ = {};
+    const uint32_t callback = state_.kpad_connect_callback[0];
+    if (callback != 0 && pro_hooks_.queue_connect) {
+        pro_hooks_.queue_connect(callback, 0, static_cast<uint32_t>(kpad_pro::kWpadErrNone));
+    }
+    std::fprintf(stderr, "KPAD-PRO reconnect on button %08X (callback %08X, NWIIU_KPAD_PRO)\n",
+                 kpad_pro::from_vpad(input.vpad_buttons), callback);
+}
+
 uint32_t CafePadscore::read_pro(GuestMemory& memory, uint32_t pc,
                                 uint32_t buffer, uint32_t length,
                                 uint32_t error_out) {
+    if (state_.kpad_pro_disconnected) {
+        if (error_out != 0) {
+            memory.write32(error_out, static_cast<uint32_t>(kpad_pro::kErrNoController), pc);
+        }
+        return 0;
+    }
     const uint64_t now = pro_hooks_.now_ticks ? pro_hooks_.now_ticks() : 0;
     if (!pro_reader_.take(now, length)) {
         if (error_out != 0) {
@@ -119,9 +144,25 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             state_.kpad_mpls_workarea = buffer;
             return HleAction::return_to_lr;
         });
+    // WPADDisconnect(chan): nothing to drop, except the NWIIU_KPAD_PRO Pro
+    // Controller on channel 0, which disconnects (its connect callback hears
+    // WPAD_ERR_NO_CONTROLLER) until a button on it is pressed (kpad_pro_tick).
     runtime.register_handler(
         "padscore", "WPADDisconnect",
-        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
+                !state_.kpad_pro_disconnected) {
+                state_.kpad_pro_disconnected = true;
+                ++state_.kpad_pro_disconnects;
+                const uint32_t callback = state_.kpad_connect_callback[0];
+                if (callback != 0 && pro_hooks_.queue_connect) {
+                    pro_hooks_.queue_connect(callback, 0,
+                                             static_cast<uint32_t>(kpad_pro::kWpadErrNoController));
+                }
+                std::fprintf(stderr, "KPAD-PRO disconnected by the game (NWIIU_KPAD_PRO)\n");
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "padscore", "WPADDisableBluetooth",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
@@ -220,8 +261,9 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             // the way Cemu's padscore tick reports a connected controller.
             if (channel == 0 && callback != 0 &&
                 kpad_pro_mode() != kpad_pro::Mode::off) {
-                if (pro_hooks_.queue_connect) {
-                    pro_hooks_.queue_connect(callback, channel);
+                if (pro_hooks_.queue_connect && !state_.kpad_pro_disconnected) {
+                    pro_hooks_.queue_connect(callback, channel,
+                                             static_cast<uint32_t>(kpad_pro::kWpadErrNone));
                 }
                 ++state_.kpad_pro_connects;
                 std::fprintf(stderr, "KPAD-PRO connect callback %08X queued for channel 0 (NWIIU_KPAD_PRO)\n",

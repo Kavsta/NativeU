@@ -92,6 +92,9 @@ public:
     void advance_idle_to(uint64_t target);
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
+    // External callback with two arguments (r3, r4), e.g. padscore connect
+    // callbacks (channel, reason).
+    void queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4);
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -152,6 +155,7 @@ private:
         uint32_t owner_thread;
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
+        bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};
