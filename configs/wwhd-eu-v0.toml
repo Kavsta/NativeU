@@ -125,3 +125,11 @@ NWIIU_BATCH_FLUSH = "128"
 # On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
 NWIIU_NATIVE_CHAIN = "2"
 NWIIU_BLOCK_CHAIN = "1"
+# zshaders2 / zlists 2026-12-08: the shipped pipeline list ([shader_list] above) behind the compile card:
+# first-launch scan of the player's own archives ([shader_scan]: SHARCFB + GFD + GFD inside Yaz0 / SARC),
+# SPIR-V optimiser cache, prewarm workers = every core; the local journals win over the list's keys
+# (JOURNAL_FIRST). Play profile only; the plain wwhd correctness profile has none of them.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+NWIIU_PREWARM_JOURNAL_FIRST = "1"

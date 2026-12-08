@@ -254,6 +254,15 @@ void test_wwhd() {
             test::require(f[i].first != f[j].first, "wwhd-fast: no duplicate variable");
         }
     }
+    // zshaders2 / zlists 2026-12-08: shipped list + first-launch scan in the play profile only
+    test::require(has(f, "NWIIU_SHADER_LIST", "1") && has(f, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      has(f, "NWIIU_SHADER_PREWARM_THREADS", "auto") && has(f, "NWIIU_PREWARM_JOURNAL_FIRST", "1"),
+                  "wwhd-fast: shipped pipeline list, optimiser cache, prewarm threads, journal first");
+    test::require(!has(v, "NWIIU_SHADER_LIST", "1") && !has(v, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      !has(v, "NWIIU_PREWARM_JOURNAL_FIRST", "1"),
+                  "wwhd: the plain correctness profile carries no list switches");
+    test::require(!has(f, "NWIIU_SHADER_PREWARM_PRIORITY", "auto"),
+                  "wwhd-fast: no tiered prewarm (no .nwpr sidecar for WWHD yet)");
     test::require(profile_vars("wwhd-slow").empty(), "unknown wwhd variant does nothing");
 }
 
@@ -381,13 +390,14 @@ void test_combo_rows() {
                           "other profiles keep the ordinary full card");
         }
     }
-    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+    // wwhd-fast carries the list rows too (zshaders2 / zlists, asserted in test_wwhd): plain profiles only
+    for (const char* name : {"color-splash", "wwhd"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_PREWARM_THREADS",
                           "other profiles keep the default prewarm thread count");
         }
     }
-    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+    for (const char* name : {"color-splash", "wwhd"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_LIST" && key != "NWIIU_SHADER_OPT_CACHE",
                           "other profiles leave SHADER_LIST / SHADER_OPT_CACHE unset");
