@@ -4645,6 +4645,24 @@ private:
         }();
         return on;
     }
+    // wwhdperf NWIIU_SHADER_CONTENT_FIRST=1 (default off; only together with
+    // NWIIU_SHADER_CONTENT_MEMO): see drawprep::shader_content_first_enabled.
+    static bool content_first_on() {
+        static const bool on = [] {
+            const bool want = drawprep::shader_content_first_enabled(
+                NWII_CACHED_GETENV("NWIIU_SHADER_CONTENT_FIRST"));
+            const bool active = want && shader_content_memo_on();
+            if (want) {
+                std::fprintf(stderr, "SHADER-CONTENT-FIRST %s async_cap=%zu translation_cap=%zu\n",
+                             active ? "on" : "off (needs NWIIU_SHADER_CONTENT_MEMO=1)",
+                             drawprep::async_translation_cap(active, translation_cap()),
+                             translation_cap());
+            }
+            return active;
+        }();
+        return on;
+    }
+    uint64_t content_first_shared_{};  // render thread: address keys served by content
     static constexpr size_t kShaderContentMemoCap = 8192;
 
     // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
@@ -4655,7 +4673,10 @@ private:
         // The sync path caps the memo at 512 and re-translates beyond it; a
         // cold run passes that, so async keeps a larger memo (no in-line
         // translate at the cap).
-        constexpr size_t kAsyncMemoCap = 4096;
+        // wwhdperf NWIIU_SHADER_CONTENT_FIRST (+ CONTENT_MEMO): the limit
+        // follows NWIIU_TRANSLATION_CAP (drawprep::async_translation_cap).
+        static const size_t kAsyncMemoCap =
+            drawprep::async_translation_cap(content_first_on(), translation_cap());
         if (!shader_async::enabled()) {
             return &cached_shader(state);
         }
@@ -4668,6 +4689,16 @@ private:
             found != shader_translations_.end()) {
             return found->second.get();
         }
+        // wwhdperf: the same program content at another descriptor address
+        // (per-instance shader copies) shares the stored translation.
+        if (content_first_on()) {
+            if (const auto* shared = drawprep::memo_share_content(
+                    shader_translations_, key, shader_content_memo_, content, kAsyncMemoCap,
+                    uncached_shader_)) {
+                ++content_first_shared_;
+                return shared;
+            }
+        }
         const auto adopt = [&]() -> const LatteTranslation* {
             std::lock_guard lock(ready_translations_mutex_);
             const auto ready = ready_translations_.find(key);
@@ -4676,6 +4707,10 @@ private:
             }
             const LatteTranslation* result;
             auto adopted = std::make_shared<const LatteTranslation>(std::move(ready->second));
+            if (content_first_on()) {
+                drawprep::memo_note_content(shader_content_memo_, content, adopted,
+                                            kShaderContentMemoCap);
+            }
             if (shader_translations_.size() >= kAsyncMemoCap) {
                 uncached_shader_ = std::move(adopted);
                 result = uncached_shader_.get();
@@ -4700,8 +4735,12 @@ private:
                 LatteTranslation loaded;
                 if (cache->load_hit(owned.view(), loaded)) {
                     shader_async::queue().note_disk_hit();
-                    return shader_translations_
-                        .emplace(key, std::make_shared<const LatteTranslation>(std::move(loaded)))
+                    auto shared = std::make_shared<const LatteTranslation>(std::move(loaded));
+                    if (content_first_on()) {
+                        drawprep::memo_note_content(shader_content_memo_, content, shared,
+                                                    kShaderContentMemoCap);
+                    }
+                    return shader_translations_.emplace(key, std::move(shared))
                         .first->second.get();
                 }
             }
@@ -7948,6 +7987,13 @@ private:
             std::fprintf(stderr, "%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
                                                    "periodic").c_str());
+            if (content_first_on()) {  // wwhdperf
+                std::fprintf(stderr,
+                             "SHADER-CONTENT-FIRST swap=%llu shared=%llu addr_keys=%zu contents=%zu\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(content_first_shared_),
+                             shader_translations_.size(), shader_content_memo_.size());
+            }
         }
         if (prep_draw_mode_ != prepdraw::Mode::Off) {  // pm-prepdraw stage 0/1
             prep_draw_.end_swap(swap_count_);

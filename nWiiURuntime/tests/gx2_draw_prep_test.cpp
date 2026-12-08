@@ -1105,6 +1105,64 @@ void test_memo_get_capped() {
     test::require(memo_get_capped(none, 5, 0, overflow, make(5)) == 5 && none.empty(), "cap 0 never stores");
 }
 
+// wwhdperf NWIIU_SHADER_CONTENT_FIRST: one program content at many descriptor
+// addresses (per-instance shader copies) is translated once; every address key
+// shares that translation, below and past the address-memo cap.
+void test_shader_content_first_gate_and_cap() {
+    test::require(!shader_content_first_enabled(nullptr) && !shader_content_first_enabled("") &&
+                      !shader_content_first_enabled("0") && shader_content_first_enabled("1"),
+                  "content-first gate: unset / empty / 0 = off, 1 = on");
+    test::require(async_translation_cap(false, 65536) == 4096 && async_translation_cap(false, 512) == 4096,
+                  "gate off: the legacy async limit, whatever TRANSLATION_CAP says");
+    test::require(async_translation_cap(true, 65536) == 65536 && async_translation_cap(true, 512) == 4096 &&
+                      async_translation_cap(true, 8192, 100) == 8192,
+                  "gate on: TRANSLATION_CAP when larger, never below the legacy limit");
+}
+
+void test_memo_share_content_shares_one_translation() {
+    using Shared = std::shared_ptr<const LatteTranslation>;
+    using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>;
+    std::map<Key, Shared> by_address;
+    std::unordered_map<uint64_t, Shared> by_content;
+    Shared overflow;
+    const Shared one = [] {
+        auto t = std::make_shared<LatteTranslation>();
+        t->vertex_spirv = {1, 2, 3};
+        t->cache_key = {0xC0FFEE, 7};
+        return t;
+    }();
+    // unknown content: nothing shared, nothing stored
+    test::require(memo_share_content(by_address, Key{0x100, 0x200, 0x300, 0xAA}, by_content, 0xAA, 4, overflow) ==
+                          nullptr &&
+                      by_address.empty() && overflow == nullptr,
+                  "unknown content: nullptr, the address memo and overflow untouched");
+    memo_note_content(by_content, 0xAA, one, 8);
+    memo_note_content(by_content, 0xAA, std::make_shared<LatteTranslation>(), 8);
+    test::require(by_content.size() == 1 && by_content.at(0xAA).get() == one.get(),
+                  "note_content stores once and never replaces");
+    memo_note_content(by_content, 0xBB, Shared{}, 8);
+    test::require(by_content.count(0xBB) == 0, "an empty value is not remembered");
+    // 6 address triples (instances), same content, address cap 4
+    for (uint32_t i = 0; i < 6; ++i) {
+        const Key key{0x1000 + i * 0x100, 0x2000 + i * 0x100, 0x3000, 0xAA};
+        const auto* got = memo_share_content(by_address, key, by_content, 0xAA, 4, overflow);
+        test::require(got == one.get(), "every instance address shares the one translation (no copy)");
+        if (i < 4) {
+            test::require(by_address.size() == i + 1 && by_address.at(key).get() == one.get(),
+                          "below the cap the address key is stored");
+        } else {
+            test::require(by_address.size() == 4 && by_address.count(key) == 0 && overflow.get() == one.get(),
+                          "at the cap: not stored, parked in the overflow slot, still shared");
+        }
+    }
+    test::require(one.use_count() == 1 + 1 + 4 + 1, "one object: local + content memo + 4 address keys + overflow");
+    // cap of the content memo itself
+    std::unordered_map<uint64_t, Shared> small;
+    memo_note_content(small, 1, one, 1);
+    memo_note_content(small, 2, one, 1);
+    test::require(small.size() == 1 && small.count(2) == 0, "content memo at its cap stores nothing new");
+}
+
 void test_int_bits_signed_every_format_through_range_and_cache() {
     FakeMem mem;
     mem.randomise(31);
@@ -1294,6 +1352,8 @@ int main() {
     test_stream_cache_dynamic_reverify();
     test_translation_cap();
     test_memo_get_capped();
+    test_shader_content_first_gate_and_cap();
+    test_memo_share_content_shares_one_translation();
     test_int_bits_signed_every_format_through_range_and_cache();
     test_bulk_fault_falls_back_identically();
     test_bulk_size_limit_and_edges();

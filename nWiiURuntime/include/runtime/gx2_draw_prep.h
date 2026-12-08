@@ -1348,6 +1348,51 @@ typename Map::mapped_type content_memo_get_shared(Map& map, uint64_t content, si
     return value;
 }
 
+// wwhdperf NWIIU_SHADER_CONTENT_FIRST (default off; acts only together with
+// NWIIU_SHADER_CONTENT_MEMO): the address-keyed translation memo is filled from
+// the content memo. A title that keeps its own copy of the shader descriptors
+// per model / material instance (Wind Waker HD in a dungeon: 12-18k distinct
+// vs/ps/fs descriptor triples for ~1.5k programs) passed the async memo's fixed
+// 4096 entries and NWIIU_TRANSLATION_CAP, and from then on every draw of a new
+// triple re-translated through the disk cache on the render thread (box 3:
+// ShaderDiskCache::load 55 % of the thread, ~560 loads = 58 ms per frame,
+// 15-20 fps). With the gate a content already translated is shared under the
+// new address key (no translate, no queued job, no skipped draw), finished
+// async translations are remembered by content, and the async limit follows
+// NWIIU_TRANSLATION_CAP (entries are shared pointers, not copies).
+inline bool shader_content_first_enabled(const char* value) { return envparse::flag(value); }
+
+// Address-memo limit of the NWIIU_SHADER_ASYNC lookup: the legacy fixed size,
+// or NWIIU_TRANSLATION_CAP when it is larger and the gate is on.
+inline size_t async_translation_cap(bool content_first, size_t translation_cap,
+                                    size_t legacy = 4096) {
+    return content_first ? std::max(legacy, translation_cap) : legacy;
+}
+
+// Content-first lookup: `content` known to the content memo -> its shared value
+// is stored under `key` (below `cap`; at cap it is parked in `overflow`, valid
+// until the next over-cap use, like memo_get_capped) and returned. nullptr = the
+// content is not known (the caller translates as before). Never builds.
+template <class Map, class Memo>
+const typename Map::mapped_type::element_type* memo_share_content(
+    Map& map, const typename Map::key_type& key, const Memo& memo, uint64_t content,
+    size_t cap, typename Map::mapped_type& overflow) {
+    const auto found = memo.find(content);
+    if (found == memo.end() || found->second == nullptr) return nullptr;
+    if (map.size() < cap) return map.emplace(key, found->second).first->second.get();
+    overflow = found->second;
+    return overflow.get();
+}
+
+// Remember a finished translation under its content (no-op when the content is
+// already stored, the value is empty or the memo is at `cap`; never replaces).
+template <class Memo>
+void memo_note_content(Memo& memo, uint64_t content, const typename Memo::mapped_type& value,
+                       size_t cap) {
+    if (value == nullptr || memo.size() >= cap) return;
+    memo.emplace(content, value);
+}
+
 // ---- pmstreak NWIIU_INSTANCING: CPU de-instancing ---------------------------
 // Gates (repo convention, envparse::flag: unset / empty / leading '0' = off).
 // NWIIU_INSTANCE_FETCH is set by the color-splash profiles, so an explicit
