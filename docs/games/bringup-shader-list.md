@@ -298,6 +298,15 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
   Yaz0 / SARC level is named in the archive errors, the rest of the file still scans.
 - Wind Waker HD keeps its shaders in such archives (no `[shader_scan]` section before this, so a WWHD list could not resolve on a fresh
   machine).
+- Wind Waker HD result (EU v0): 6.5 s scan, 11751 VS / 18223 PS unique stages; every journal pair whose two programs are in the dump is an
+  exact `--verify-journal` key hit (1948 / 2067). `--verify-journal` now carries the journal's PS cube mask (draw state from the `.nwcm`
+  sidecar) into the scanned pair; before that every cube-mapped pair read as "regs equal (fetch program or key stamp differs)".
+- Records the scan can never resolve (a program the game builds or trims at run time, so it is in no container: WWHD 31 of 1016
+  records, 9 VS programs) compile once on a fresh machine. With the list merged first they were skipped by every later prewarm too (the
+  list's key is the harvest build's; merge keeps the first key) and compiled live on every launch: `NWIIU_PREWARM_JOURNAL_FIRST=1`
+  (wwhd-fast) merges this machine's journals first, so after one launch they prewarm from the local translation. A record kind that
+  rebuilds such programs from the player's bytes (base program id + truncation / byte edits, like `.nwvr`) is the open step for a
+  zero-compile first launch.
 
 ## Optional: pre-translate every scanned program (`NWIIU_SHADER_PRETRANSLATE=1`, default off)
 
