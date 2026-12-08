@@ -3610,9 +3610,14 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "MEMAllocFromFrmHeapEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t heap_arg = cpu.gpr[3], size_arg = cpu.gpr[4];
             cpu.gpr[3] = allocate_frame(cpu.gpr[3], cpu.gpr[4],
                                         static_cast<int32_t>(cpu.gpr[5]),
                                         cpu.pc);
+            if (NWII_CACHED_GETENV("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr, "HEAP frm-alloc heap=%08X size=%08X align=%d -> %08X lr=%08X\n",
+                             heap_arg, size_arg, static_cast<int32_t>(cpu.gpr[5]), cpu.gpr[3], cpu.lr);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3724,8 +3729,13 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "MEMGetAllocatableSizeForFrmHeapEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t heap_arg = cpu.gpr[3];
             cpu.gpr[3] = frame_allocatable(
                 cpu.gpr[3], static_cast<int32_t>(cpu.gpr[4]), cpu.pc);
+            if (NWII_CACHED_GETENV("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr, "HEAP frm-allocatable heap=%08X align=%d -> %08X lr=%08X\n",
+                             heap_arg, static_cast<int32_t>(cpu.gpr[4]), cpu.gpr[3], cpu.lr);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

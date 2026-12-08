@@ -914,6 +914,25 @@ void calc_surface_size_and_alignment(GuestMemory& memory, CPUContext& cpu) {
             address, 0x74, pc, MemoryAccess::read);
     }
     const auto& layout = std::get<LatteSurfaceLayout>(result);
+    // wwhd5 NWIIU_SURFACE_TRACE=<n> (diagnostic, default off): the first n
+    // calls with the caller's lr, to find the code that picks a render size.
+    {
+        static const long trace_left_init = [] {
+            const char* v = std::getenv("NWIIU_SURFACE_TRACE");
+            return v != nullptr ? std::strtol(v, nullptr, 10) : 0L;
+        }();
+        static long trace_left = trace_left_init;
+        if (trace_left > 0) {
+            --trace_left;
+            std::fprintf(stderr,
+                         "GX2-SURFACE dim=%u %ux%ux%u mips=%u fmt=%X aa=%u use=%X tile=%u -> "
+                         "size=%X align=%X pitch=%u lr=%08X\n",
+                         descriptor.dim, descriptor.width, descriptor.height, descriptor.depth,
+                         layout.mip_levels, descriptor.format, descriptor.aa, descriptor.use,
+                         descriptor.tile_mode, layout.image_size, layout.alignment, layout.pitch,
+                         cpu.lr);
+        }
+    }
 
     // Preflight the full struct range so no field is written on a fault.
     memory.validate_range(address, 0x74, pc, MemoryAccess::write);
@@ -4810,8 +4829,10 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::write);
             flush_lazy_scan_target(0);
-            std::fprintf(stderr, "GX2-TV SetTVBuffer mode=%u (%ux%u) format=%X buffering=%u lr=%08X\n",
-                         cpu.gpr[5], layout.width, layout.height, cpu.gpr[6], cpu.gpr[7], cpu.lr);
+            std::fprintf(stderr, "GX2-TV SetTVBuffer mode=%u (%ux%u) format=%X buffering=%u lr=%08X "
+                                 "buffer=%08X size=%X\n",
+                         cpu.gpr[5], layout.width, layout.height, cpu.gpr[6], cpu.gpr[7], cpu.lr,
+                         cpu.gpr[3], cpu.gpr[4]);
             state_.tv_scan_buffer = {
                 true,         cpu.gpr[3],   cpu.gpr[4],
                 cpu.gpr[5],   cpu.gpr[6],   cpu.gpr[7],
