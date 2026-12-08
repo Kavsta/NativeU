@@ -225,7 +225,15 @@ void test_wwhd() {
     test::require(has(v, "NWIIU_EXEC_STACK_FIT", "1") &&
                       has(profile_vars("wwhd-fast"), "NWIIU_EXEC_STACK_FIT", "1"),
                   "wwhd: predicate stack sized to the shader's nesting (layout panes)");
-    test::require(!has(v, "NWIIU_MUL_NONIEEE", "1"), "wwhd: MUL_NONIEEE off (wwhd5 cross-hatch)");
+    // wwhd4 2026-12-08 (97da9c3 / e91d563): cast shadows (depth arrays per slice, recorded depth views,
+    // depth-size passes, component selects on GPU targets, polygon offset), legacy MUL, disk-hit adoption.
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        for (const char* k : {"NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW",
+                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE",
+                              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
+            test::require(has(profile_vars(name), k, "1"), std::string("wwhd: wwhd4 gate ") + k);
+        }
+    }
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
             test::require(v[i].first != v[j].first, "wwhd: no duplicate variable");
@@ -766,7 +774,7 @@ void test_title_profile_env() {
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
     if (!title_config_present("wwhd-eu-v0.toml")) return;
-    // wiiusplit, game branch wiiu/game-wwhd: the rows are the zelda / wwhd4 line's (5cf5e92), same order.
+    // wiiusplit, game branch wiiu/game-wwhd: the rows are the wwhd4 line's final rows (e91d563), same order.
     const std::string toml = std::string(NWIIU_CONFIGS_DIR) + "/wwhd-eu-v0.toml";
     Vars plain;
     for (const char* k :
@@ -777,7 +785,9 @@ void test_wwhd_rows_moved_unchanged() {
           "NWIIU_SAMPLER_STATE", "NWIIU_RT_FORMATS", "NWIIU_TEX_SNORM", "NWIIU_TEX_MIPS",
           "NWIIU_MRT_ACTIVE", "NWIIU_DEPTH_SAMPLE_FIX", "NWIIU_DEPTH_COPY", "NWIIU_EXPORT_BURST",
           "NWIIU_SPI_MAP", "NWIIU_VTX_INT", "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C",
-          "NWIIU_PACE_VSYNC_SLEEP", "NWIIU_EABI_STACK_ARGS", "NWIIU_TEX_ARRAY", "NWIIU_EXEC_STACK_FIT"}) {
+          "NWIIU_PACE_VSYNC_SLEEP", "NWIIU_EABI_STACK_ARGS", "NWIIU_TEX_ARRAY", "NWIIU_EXEC_STACK_FIT",
+          "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_RT_COMP_MAP",
+          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
         plain.emplace_back(k, "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
@@ -795,7 +805,7 @@ void test_wwhd_rows_moved_unchanged() {
     fast.emplace_back("NWIIU_BLOCK_CHAIN", "1");
     const auto w = title_profile_vars("wwhd", toml.c_str());
     const auto wf = title_profile_vars("wwhd-fast", toml.c_str());
-    test::require(w.error.empty() && w.vars == plain, "wwhd rows = the wwhd4 line's rows");
+    test::require(w.error.empty() && w.vars == plain, "wwhd rows = the wwhd4 line's final rows");
     test::require(wf.error.empty() && wf.vars == fast, "wwhd-fast rows = the wwhd4 line's rows");
 }
 
