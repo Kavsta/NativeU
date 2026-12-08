@@ -82,7 +82,7 @@ expect(stc.host_format_pack([13]) == 13 and stc.host_format_pack([14, 2]) == 14 
 f32 = lambda x: struct.unpack("<I", struct.pack("<f", x))[0]
 pr = {stc.R_PA_SU_SC_MODE: 0x1a42, stc.R_POLY_FRONT_SCALE: f32(48.0), stc.R_POLY_FRONT_OFFSET: f32(80.0)}
 expect(stc.poly_offset_words(pr, 1) == [f32(20480.0), f32(3.0), 0], "poly offset words (80 x 256, 48 / 16)")
-expect(stc.poly_offset_words(dict(pr, **{stc.R_PA_SU_SC_MODE: 0x1242}), 1) == [0, 0, 0], "front enable off -> no bias")
+expect(stc.poly_offset_words({**pr, stc.R_PA_SU_SC_MODE: 0x1242}, 1) == [0, 0, 0], "front enable off -> no bias")
 expect(stc.poly_offset_words(pr, 6) == [0, 0, 0], "more than 5 colour targets -> no bias")
 expect(stc.poly_offset_words({stc.R_PA_SU_SC_MODE: 0x800}, 1) == [0, 0, 0], "zero offset and scale -> no bias")
 
