@@ -299,6 +299,26 @@ void test_reached_literal_and_dot4_forms_translate() {
                   "literal and DOT4 vertex shader compiles to SPIR-V");
 }
 
+void test_exec_mask_stack_tracks_nested_pushes() {
+    std::vector<uint8_t> pixel(112);
+    for (size_t i = 0; i < 6; ++i) {
+        put_word(pixel, i * 8 + 4, cf_normal(0, 0x0B, 1));
+    }
+    put_word(pixel, 48, 13);
+    put_word(pixel, 52, (9u << 26) | 0x80000000u);
+    put_word(pixel, 60, cf_normal(0, 0x0E, 1) | 7u);
+    put_word(pixel, 64, cf_export(0, 0, 0));
+    put_word(pixel, 68, cf_export_word(true));
+    put_word(pixel, 104, alu_mov_word0(249, 0, true));
+    put_word(pixel, 108, alu_mov_word1(0, 0));
+
+    const auto vertex = vertex_program();
+    const auto fetch = fetch_program();
+    const auto result = translate_latte(LatteShaderInput{{}, vertex, {}, pixel, fetch});
+    test::require(result.fragment_glsl.find("execStack[7]") != std::string::npos,
+                  "CF PUSH and ALU_PUSH_BEFORE both contribute to stack capacity");
+}
+
 void test_dot4_ieee_translates() {
     auto vs = dot_vertex_program();
     for (uint32_t channel = 0; channel < 4; ++channel) {
@@ -808,6 +828,7 @@ int main() {
     test_float_kill_discards_matching_fragments();
     test_dx10_comparisons_and_integer_kill_translate();
     test_execute_mask_control_flow_translates();
+    test_exec_mask_stack_tracks_nested_pushes();
     test_vertex_semantic_table_maps_semantic_to_gpr_plus_one();
     test_unmapped_fetch_semantics_are_ignored();
     test_vertex_fetch_endian_modes_match_cemu();

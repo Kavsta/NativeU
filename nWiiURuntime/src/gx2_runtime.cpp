@@ -26,6 +26,7 @@ namespace {
 constexpr uint32_t kDefaultCommandBufferSize = 0x400000;
 constexpr uint32_t kMinimumCommandBufferSize = 0x2000;
 constexpr uint32_t kDisplayListCommandTokenSize = 4;
+constexpr uint32_t kCafeStackArgumentsOffset = 8;
 constexpr uint32_t kDisplayListReplayScratch = 0x50000000;
 constexpr uint32_t kDisplayListReplayScratchSize = 0x10000000;
 constexpr uint32_t kDefaultAppIoStackSize = 0x1000;
@@ -288,7 +289,7 @@ std::array<uint32_t, Count> integer_arguments(const CPUContext& cpu,
     if constexpr (Count > 8) {
         constexpr uint32_t stack_bytes = (Count - 8) * sizeof(uint32_t);
         const auto stack_address =
-            static_cast<uint64_t>(cpu.gpr[1]) + 8 + 8 * sizeof(uint32_t);
+            static_cast<uint64_t>(cpu.gpr[1]) + kCafeStackArgumentsOffset;
         if (stack_address + stack_bytes > 0x100000000ull) {
             throw GuestFault("invalid Cafe stack argument area", cpu.gpr[1],
                              stack_bytes, cpu.pc, MemoryAccess::read);
@@ -1543,10 +1544,19 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         recorded.gpr[index] = cpu.gpr[3 + index];
         recorded.fpr[index] = cpu.fpr[1 + index][0];
     }
-    const uint32_t stack = cpu.gpr[1] + 40;
+    const uint64_t stack = uint64_t{cpu.gpr[1]} + kCafeStackArgumentsOffset;
+    const uint32_t stack_bytes = stack_words * sizeof(uint32_t);
+    if (stack_words != 0) {
+        if (stack + stack_bytes > 0x100000000ull) {
+            throw GuestFault("invalid Cafe stack argument area", cpu.gpr[1],
+                             stack_bytes, cpu.pc, MemoryAccess::read);
+        }
+        memory_.validate_range(static_cast<uint32_t>(stack), stack_bytes,
+                               cpu.pc, MemoryAccess::read);
+    }
     for (uint32_t index = 0; index < stack_words; ++index) {
         recorded.stack[index] =
-            memory_.read32(stack + index * 4, cpu.pc);
+            memory_.read32(static_cast<uint32_t>(stack) + index * 4, cpu.pc);
     }
     uint32_t data_source = 0;
     uint32_t data_size = 0;
@@ -1629,7 +1639,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 memory_.write32(kDisplayListReplayScratch + index * 4,
                                 recorded.stack[index], pc);
             }
-            replay.gpr[1] = kDisplayListReplayScratch - 40;
+            replay.gpr[1] = kDisplayListReplayScratch - kCafeStackArgumentsOffset;
         }
         if (!recorded.data.empty()) {
             replay_data_offset =

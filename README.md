@@ -2,7 +2,10 @@
 
 An early-stage framework for native macOS ports of Wii U games. This repository now includes the first source snapshot of the analyzer, PowerPC recompiler, runtime foundations, per-game profile support, build setup, and shader inspection tools developed in the companion Paper Mario: Color Splash project.
 
-This is a starting codebase, not a finished general-purpose porting app. The only independently validated title in the source project's notes is The Legend of Zelda: The Wind Waker HD EU v0. Paper Mario: Color Splash has reached a coherent title screen in a recorded run, but the post-title graphics path remains blocked by an unbound GX2 pixel uniform block. No broad multi-title compatibility claim is made here.
+The framework provides command-line tools and a runtime for generated runners.
+The companion [Color Splash prerelease](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/releases/tag/v0.1.0-rc.1)
+has verified native gameplay on Apple silicon. Framework builds and per-title
+gameplay each have their own verification status.
 
 ## Target Macs and game data
 
@@ -31,6 +34,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
   -DCMAKE_PREFIX_PATH="$(brew --prefix)"
 cmake --build build -j4
+ctest --test-dir build --output-on-failure
 ```
 
 This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. A generated native game runner additionally needs SDL3 and Vulkan/MoltenVK.
@@ -46,6 +50,18 @@ Start with the generic profile when analyzing or recompiling an unidentified tit
 
 The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
+## Shared runtime updates
+
+- Cafe `lzma920` dictionary imports decode LZMA and LZMA2 streams using Igor
+  Pavlov's public-domain SDK 9.20. The framework preserves the dictionary
+  position and reports the input consumed by each decode call.
+  [Companion source commit](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/commit/039fd4c)
+- GX2 reads integer arguments beyond the eight register arguments from the
+  slots immediately after the Cafe stack linkage words. Display lists capture
+  and replay the same slots. The Latte translator sizes its execution-mask
+  stack for shaders with deeper nesting.
+  [Companion source commit](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/commit/203ec86)
+
 ## Display and audio
 
 The TV picture stays 16:9 in fullscreen and adds black bars where needed.
@@ -53,9 +69,10 @@ The TV picture stays 16:9 in fullscreen and adds black bars where needed.
 On macOS, choose **Audio → Mute** in a generated windowed runner’s menu bar.
 The checkmark shows whether the game’s audio is muted.
 
-## Compatibility checklist
+## Historical compatibility baseline
 
-Record each item separately for every title and tested Mac model:
+These results predate the shared runtime updates. Record each item separately
+for each framework build, game and Mac model:
 
 | Check | Wind Waker HD EU v0 | Paper Mario: Color Splash |
 |---|---|---|
@@ -71,8 +88,8 @@ Collaborator reports of shader caching, hardware video decoding, renderer optimi
 
 ## Next stages
 
-1. Resolve the Color Splash post-title rendering blocker and record a reproducible gameplay milestone.
-2. Review new Color Splash work and move only reusable, evidenced changes into this repository. Follow [the framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md).
+1. Reproduce a post-title gameplay checkpoint on a generated framework runner.
+2. Review reusable fixes from later Color Splash releases using [the framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md).
 3. Separate per-game identity, addresses, hooks, and quirks into profiles.
 4. Build the macOS setup flow around user-selected game and key paths.
 5. Validate multiple games and Apple Silicon configurations before making compatibility claims.

@@ -1,7 +1,11 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 
-add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
+# Public-domain SDK matching the guest lzma920 import ABI.
+set(lzma920_sources third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c)
+set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
+add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp
+                                  src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
@@ -14,6 +18,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/patch_guard.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nwiiu_runtime PUBLIC include)
+target_include_directories(nwiiu_runtime PRIVATE third_party/lzma920)
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC)
 if(APPLE)
     target_sources(nwiiu_runtime PRIVATE src/mac_audio_menu.cpp)

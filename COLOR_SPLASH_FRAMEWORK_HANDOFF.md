@@ -33,7 +33,7 @@ Keep title-specific work out of generic code unless the framework has a profile-
 Before treating a graphics, HLE, video, audio, or input change as general, check it against both available reference titles where feasible:
 
 - **The Wind Waker HD EU v0:** established comparison baseline in the existing project notes.
-- **Paper Mario: Color Splash:** current development title; the last recorded local state rendered coherent title-screen art but was blocked after the title transition by an unbound pixel uniform block in the GX2/PM4 path. Recheck this status against the newly committed run before acting on it.
+- **Paper Mario: Color Splash:** the companion [v0.1.0-rc.1 prerelease](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/releases/tag/v0.1.0-rc.1) has verified native gameplay. Establish a separate checkpoint when testing a newly generated framework runner.
 
 Record at least build identity, tested Mac model and macOS version, stage reached, and relevant logs. A result for one title is evidence for that title; it is not proof of universal compatibility.
 

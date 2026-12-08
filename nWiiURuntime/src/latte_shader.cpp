@@ -271,12 +271,14 @@ public:
                 if (opcode == 0 || opcode == 0x0A || opcode == 0x13 ||
                     opcode == 0x14 || opcode == 0x19) {
                 } else if (opcode == 0x0B || opcode == 0x0C) {
-                    output << "  execStack[execStackIndex++] = execActive;\n";
+                    push_exec_mask(output);
                 } else if (opcode == 0x0D) {
                     output << "  if (execStack[execStackIndex - 1]) "
                               "execActive = !execActive;\n";
                 } else if (opcode == 0x0E) {
-                    output << "  execStackIndex -= " << (w1 & 7u)
+                    const auto pop_count = w1 & 7u;
+                    exec_stack_depth_ -= static_cast<int>(pop_count);
+                    output << "  execStackIndex -= " << pop_count
                            << "; execActive = execStack[execStackIndex];\n";
                 } else if (opcode == 0x06 || opcode == 0x07) {
                     // LOOP_START_DX10 / NO_AL, as Cemu's legacy
@@ -305,11 +307,18 @@ public:
 
     const std::vector<uint32_t>& samplers() const { return samplers_; }
     const std::vector<uint32_t>& fetch_blocks() const { return fetch_blocks_; }
+    int exec_stack_capacity() const { return exec_stack_capacity_; }
     const std::vector<LatteUniformBlockRef>& uniform_blocks() const {
         return uniform_blocks_;
     }
 
 private:
+    void push_exec_mask(std::ostringstream& output) {
+        ++exec_stack_depth_;
+        exec_stack_capacity_ = std::max(exec_stack_capacity_, exec_stack_depth_);
+        output << "  execStack[execStackIndex++] = execActive;\n";
+    }
+
     void emit_alu(std::ostringstream& output, uint32_t cf0, uint32_t cf1) {
         const size_t start = static_cast<size_t>(cf0 & 0x3FFFFFu) * 8;
         const uint32_t opcode = (cf1 >> 26) & 0xFu;
@@ -318,7 +327,7 @@ private:
             throw std::runtime_error(unsupported(stage_, start, cf0, cf1));
         }
         if (opcode == 0x09) {
-            output << "  execStack[execStackIndex++] = execActive;\n";
+            push_exec_mask(output);
         }
         output << "  if (execActive) {\n";
         const uint32_t slots = ((cf1 >> 18) & 0x7Fu) + 1;
@@ -366,8 +375,10 @@ private:
         }
         output << "  }\n";
         if (opcode == 0x0A) {
+            --exec_stack_depth_;
             output << "  execActive = execStack[--execStackIndex];\n";
         } else if (opcode == 0x0B) {
+            exec_stack_depth_ -= 2;
             output << "  execStackIndex -= 2; "
                       "execActive = execStack[execStackIndex];\n";
         } else if (opcode == 0x0F) {
@@ -950,6 +961,9 @@ private:
     std::vector<LatteUniformBlockRef> uniform_blocks_;
     std::vector<uint32_t> fetch_blocks_;
     uint32_t group_index_{};
+    int exec_stack_depth_{};
+    // Keep the original shader text for programs that fit in four entries.
+    int exec_stack_capacity_{4};
 };
 
 std::vector<uint32_t> compile(const std::string& source,
@@ -1036,7 +1050,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
-              "bool execStack[4]; int execStackIndex=0;\n";
+              "bool execStack[" << vertex_emitter.exec_stack_capacity()
+           << "]; int execStackIndex=0;\n";
     vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
               "  R[0] = vec4(intBitsToFloat(gl_VertexIndex), 0.0, 0.0, "
               "intBitsToFloat(gl_InstanceIndex));\n";
@@ -1120,7 +1135,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     } else {
         fragment << "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
                     "  bool execActive=true, predicateState=false; "
-                    "bool execStack[4]; int execStackIndex=0;\n"
+                    "bool execStack[" << pixel_emitter.exec_stack_capacity()
+                 << "]; int execStackIndex=0;\n"
                     "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n";
         for (uint32_t location = 0; location < 30; ++location) {
             fragment << "  R[" << location << "] = v" << location << ";\n";
