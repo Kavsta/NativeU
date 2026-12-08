@@ -34,17 +34,39 @@ inline std::atomic<int>& poly_offset_override() {
     return value;
 }
 inline void poly_offset_set_for_test(int value) { poly_offset_override().store(value); }
-inline bool poly_offset_enabled() {
-    const int o = poly_offset_override().load();
-    if (o >= 0) return o != 0;
-    static const bool on = [] {
-        const char* v = std::getenv("NWIIU_POLY_OFFSET");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
-    }();
-    return on;
+// tphdgfx: NWIIU_POLY_OFFSET=1 = wwhd4 (the constant in D16 units for every
+// depth format); =2 = the constant in units of the guest depth buffer's format
+// (D16 x256, 24-bit / float depth x1: Twilight Princess HD's D24S8 scene with
+// offsets like -10 got 256 times too much bias under =1, whole slabs of
+// geometry jumped in front of the sky). Any other non-zero value = 1.
+inline int poly_offset_mode_from(const char* v) {
+    if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+    return v[0] == '2' ? 2 : 1;
 }
+inline int poly_offset_mode() {
+    const int o = poly_offset_override().load();
+    if (o >= 0) return o;
+    static const int mode = poly_offset_mode_from(std::getenv("NWIIU_POLY_OFFSET"));
+    return mode;
+}
+inline bool poly_offset_enabled() { return poly_offset_mode() != 0; }
 
 inline constexpr float kD16ToD32Units = 256.0f;  // 2^-16 / 2^-24
+
+// Host (D32F, z in [0.5, 1)) depth units per guest constant-offset unit for a
+// GX2 depth surface format: UNORM_16 (D16) 2^-16 / 2^-24 = 256; 24-bit unorm
+// (D24S8 / X24) and float depth (R32F / D32F_S8) 1; anything else keeps the
+// D16 factor (the wwhd4 behaviour).
+constexpr float poly_offset_units(uint32_t gx2_depth_format) {
+    switch (gx2_depth_format & 0x3Fu) {
+    case 0x05: return kD16ToD32Units;  // UNORM_R16 / D16
+    case 0x11:                         // UNORM_R24_X8 / D24_S8
+    case 0x06:                         // FLOAT_R32 / D32
+    case 0x1E:                         // FLOAT_D24_S8 (D32F + S8)
+        return 1.0f;
+    default: return kD16ToD32Units;
+    }
+}
 inline constexpr unsigned kPolyOffsetMaxTargets = 5;  // words 4..6 free up to here
 
 // GX2 polygon offset as the guest set it (front / back offset and scale in
@@ -72,9 +94,10 @@ struct HostDepthBias {
     bool operator==(const HostDepthBias&) const = default;
 };
 inline std::optional<HostDepthBias> host_depth_bias(bool on, bool front_enable,
-                                                    const Gx2PolyOffset& o) {
+                                                    const Gx2PolyOffset& o,
+                                                    float units = kD16ToD32Units) {
     if (!on || !front_enable) return std::nullopt;
-    const HostDepthBias b{o.front_offset * kD16ToD32Units, o.front_scale, o.clamp};
+    const HostDepthBias b{o.front_offset * units, o.front_scale, o.clamp};
     if (b.constant == 0.0f && b.slope == 0.0f) return std::nullopt;
     return b;
 }

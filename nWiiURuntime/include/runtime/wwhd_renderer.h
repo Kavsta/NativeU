@@ -6136,11 +6136,17 @@ private:
             if (poly_offset_enabled() && state.polygon_offset.valid &&
                 raster_storage.depth.handle != nullptr) {
                 const auto& a = state.polygon_offset.args;
+                // tphdgfx NWIIU_POLY_OFFSET=2: constant in the guest depth format's units.
+                const float units =
+                    poly_offset_mode() == 2 && state.depth_buffer_address != 0
+                        ? poly_offset_units(surface(state.depth_buffer_address).format)
+                        : kD16ToD32Units;
                 const auto bias = host_depth_bias(
                     true, state.polygon_control.args[6] != 0,
                     poly_offset_from_args(std::bit_cast<float>(a[0]), std::bit_cast<float>(a[1]),
                                           std::bit_cast<float>(a[2]), std::bit_cast<float>(a[3]),
-                                          std::bit_cast<float>(a[4])));
+                                          std::bit_cast<float>(a[4])),
+                    units);
                 if (bias && !pack_depth_bias(raster_storage.mrt_blend,
                                              static_cast<unsigned>(1 + mrt_targets.size()),
                                              *bias)) {

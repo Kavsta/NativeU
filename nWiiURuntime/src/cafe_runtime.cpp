@@ -1120,9 +1120,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
                         // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
-                        // script drive the Pro Controller (KPAD channel 0); the
-                        // GamePad stays connected with no buttons / sticks.
-                        const bool pro_only = kpad_pro_mode() == kpad_pro::Mode::pro;
+                        // script drive the Pro Controller (KPAD channel 0); once
+                        // the game reads it (it polls KPAD only from its
+                        // Controller Selection on) the GamePad stays connected
+                        // with no buttons / sticks. Before that both get the input
+                        // (title screen START).
+                        const bool pro_only = kpad_pro_mode() == kpad_pro::Mode::pro &&
+                                              padscore_.state().kpad_pro_samples != 0;
                         const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
                         const uint32_t host_buttons = pro_only ? 0u : host.buttons;
                         const uint32_t held = host_buttons | scripted;

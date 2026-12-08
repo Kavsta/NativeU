@@ -200,6 +200,12 @@ void test_guest_pro() {
     rig.call("KPADSetConnectCallback", {0, 0});
     test::require(rig.pad().kpad_pro_connects == 1, "clearing the callback queues nothing");
 
+    runtime.set_vpad_buttons(0x0008);  // host PLUS before the game ever read the Pro Controller
+    rig.call("VPADRead", {0, kVpad, 1, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kVpad) == 0x0008,
+                  "Pro mode, no KPAD read yet: the GamePad still gets the input (title START)");
+    runtime.set_vpad_buttons(0);
+    rig.call("VPADRead", {0, kVpad, 1, kErr});
     rig.call("WPADProbe", {0, kType});
     test::require(rig.r3() == 0 && rig.rd(kType) == kp::kDeviceUrcc, "WPADProbe(0) = Pro Controller (31)");
     rig.call("WPADProbe", {1, kType});
@@ -234,7 +240,7 @@ void test_guest_pro() {
     rig.call("VPADRead", {0, kVpad, 1, kErr});
     test::require(rig.r3() == 1 && rig.rd(kErr) == 0 && rig.rd(kVpad) == 0 && rig.rd(kVpad + 0x0C) == 0 &&
                       rig.rd(kVpad + 0x10) == 0,
-                  "Pro mode: the GamePad is connected but gets no buttons / sticks");
+                  "Pro mode after the first KPAD read: the GamePad is connected but gets no buttons / sticks");
     nwii::runtime::kpad_pro_set_mode_for_test(-1);
 }
 

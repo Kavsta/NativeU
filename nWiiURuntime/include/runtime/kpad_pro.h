@@ -7,9 +7,11 @@
 // "Controller Selection" (GamePad or Pro Controller) can then be played on the
 // Pro path: it needs no GamePad screen (items / maps on the TV).
 //   unset / 0 = off: no Wii remote / Pro Controller is ever connected (before).
-//   1 = Pro Controller: host pad + pad script drive the Pro Controller; the
-//       GamePad stays connected but idle (VPADRead error 0, no buttons /
-//       sticks; touch still reaches it).
+//   1 = Pro Controller: host pad + pad script drive the Pro Controller; once
+//       the game has read it (KPAD sample delivered) the GamePad stays
+//       connected but idle (VPADRead error 0, no buttons / sticks; touch still
+//       reaches it). Until then both get the input: a title that polls only the
+//       GamePad before its Controller Selection still sees START.
 //   2 = mirror: Pro Controller connected AND the GamePad gets the same input.
 // Everything here is pure (no guest memory), so tests drive it with synthetic
 // input; cafe_padscore.cpp / cafe_runtime.cpp do the guest side.
