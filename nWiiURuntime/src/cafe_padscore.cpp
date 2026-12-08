@@ -5,6 +5,7 @@
 #include "runtime/memory.h"
 
 #include <atomic>
+#include <cstdio>
 #include <limits>
 
 namespace nwii::runtime {
@@ -44,7 +45,12 @@ uint32_t CafePadscore::read_pro(GuestMemory& memory, uint32_t pc,
     if (error_out != 0) {
         memory.write32(error_out, static_cast<uint32_t>(kpad_pro::kErrNone), pc);
     }
-    ++state_.kpad_pro_samples;
+    if (state_.kpad_pro_samples++ == 0 || (input.vpad_buttons != 0 && state_.kpad_pro_samples < 4096 &&
+                                           NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr)) {
+        std::fprintf(stderr, "KPAD-PRO sample=%u hold=%08X lx=%.2f ly=%.2f (NWIIU_KPAD_PRO)\n",
+                     state_.kpad_pro_samples, kpad_pro::from_vpad(input.vpad_buttons), input.lx,
+                     input.ly);
+    }
     return 1;
 }
 
@@ -218,6 +224,8 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
                     pro_hooks_.queue_connect(callback, channel);
                 }
                 ++state_.kpad_pro_connects;
+                std::fprintf(stderr, "KPAD-PRO connect callback %08X queued for channel 0 (NWIIU_KPAD_PRO)\n",
+                             callback);
             }
             cpu.gpr[3] = previous;
             return HleAction::return_to_lr;
