@@ -180,6 +180,24 @@ bool unwrap(uint32_t magic, const ShaderKey& key,
     return fnv64(payload.data(), payload.size()) == sum;
 }
 
+// Why unwrap() (or the payload parser after it) rejected a file: for the
+// keep-and-skip warning of an unreadable src blob.
+const char* unreadable_source_reason(uint32_t magic, const ShaderKey& key,
+                                     const std::vector<uint8_t>& file) {
+    constexpr size_t kHeader = 4 + 4 + 8 + 8 + 8 + 8;
+    if (file.size() < kHeader) return "short";
+    Reader r(file);
+    if (r.get<uint32_t>() != magic) return "magic";
+    if (r.get<uint32_t>() != kFormatVersion) return "format_version";
+    const uint64_t lo = r.get<uint64_t>(), hi = r.get<uint64_t>();
+    if (lo != key.lo || hi != key.hi) return "key";
+    const uint64_t size = r.get<uint64_t>(), sum = r.get<uint64_t>();
+    if (size != file.size() - kHeader) return "size";
+    const auto payload = std::span<const uint8_t>(file).subspan(kHeader);
+    if (fnv64(payload.data(), payload.size()) != sum) return "checksum";
+    return "payload";
+}
+
 unsigned default_threads() {
     return prewarm_thread_count(std::getenv("NWIIU_SHADER_PREWARM_THREADS"),
                                 std::thread::hardware_concurrency());
@@ -1125,11 +1143,33 @@ bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
             std::memcpy(&out.ps_cube_mask, cube.data(), 4);
             out.has_cube = true;
         }
+        std::lock_guard lock(mutex_);
+        ++source_stats_.hits;
         return true;
     }
-    std::error_code ec;
-    std::filesystem::remove(file, ec);
+    // zlists 12-08: a src blob is the only copy of a played shader input (the harvest's raw
+    // material, often another run's or another build's cache): one this build cannot parse
+    // (damaged, other format version, other key) is skipped and KEPT, never deleted. A later
+    // translate of the same content key replaces it with a good blob (store_source writes
+    // atomically), so the runtime still heals its own cache.
+    const char* why = unreadable_source_reason(kSrcMagic, key, bytes);
+    uint64_t n;
+    {
+        std::lock_guard lock(mutex_);
+        n = ++source_stats_.corrupt;
+    }
+    if (n <= kSourceWarnings) {
+        std::fprintf(stderr,
+                     "SHADER-SRC-UNREADABLE %s reason=%s bytes=%zu (kept, skipped)%s\n",
+                     key.hex().c_str(), why, bytes.size(),
+                     n == kSourceWarnings ? " [further ones counted only]" : "");
+    }
     return false;
+}
+
+CacheStats ShaderDiskCache::source_stats() const {
+    std::lock_guard lock(mutex_);
+    return source_stats_;
 }
 
 CacheStats ShaderDiskCache::stats() const {

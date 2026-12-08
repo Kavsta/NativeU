@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <set>
 #include <thread>
@@ -185,6 +186,67 @@ void X1_record_tail_sidecar_index() {
             shcache::ps_stage_full_id(b.ps_program, b.ps_regs, 1)) &&
               shcache::ps_stage_id(a.ps_program) == shcache::ps_stage_id(b.ps_program),
           "X1 full id differs by cube mask, program id does not");
+}
+
+// zlists 12-08 hazard: an unreadable src blob (damaged bytes, another build's
+// format version, a blob under the wrong name, garbage) is skipped and KEPT
+// byte-identical by load_source and by the tools that read caches through it
+// (signatures_from_cache = the harvest's vertex-signature pass); a later store of
+// the same key heals it.
+std::vector<uint8_t> read_bytes(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+
+void X3_unreadable_source_kept_not_deleted() {
+    test::TempDir tmp;
+    shcache::ShaderDiskCache disk(tmp.path());
+    const auto good = blob(1, fx::fetch_program({{.semantic = 0, .format = 30}}), 3);
+    const shcache::ShaderKey k1{0x11, 0x1}, k2{0x22, 0x2}, k3{0x33, 0x3}, k4{0x44, 0x4},
+        k5{0x55, 0x5}, k6{0x66, 0x6};
+    for (const auto& k : {k1, k2, k3, k4, k5, k6}) check(disk.store_source(k, good), "X3 store");
+    const auto file = [&](const shcache::ShaderKey& k) {
+        return tmp.path() / "src" / (k.hex() + ".nwsrc");
+    };
+    check(std::filesystem::exists(file(k1)), "X3 src blob path is src/<hex>.nwsrc");
+    // 1 payload byte flipped (checksum), 2 truncated, 3 other format version,
+    // 4 a blob stored under another key's name, 5 garbage, 6 left intact
+    auto b1 = read_bytes(file(k1));
+    b1.back() ^= 0x5a;
+    write_bytes(file(k1), b1);
+    auto b2 = read_bytes(file(k2));
+    b2.resize(b2.size() / 2);
+    write_bytes(file(k2), b2);
+    auto b3 = read_bytes(file(k3));
+    b3[4] ^= 0x7f;  // the format-version word follows the magic
+    write_bytes(file(k3), b3);
+    const auto b4 = read_bytes(file(k6));  // k6's bytes (its key in the header) under k4's name
+    write_bytes(file(k4), b4);
+    const std::vector<uint8_t> b5 = {'n', 'o', 't', ' ', 'a', ' ', 'b', 'l', 'o', 'b'};
+    write_bytes(file(k5), b5);
+    const std::vector<std::pair<shcache::ShaderKey, std::vector<uint8_t>>> bad = {
+        {k1, b1}, {k2, b2}, {k3, b3}, {k4, b4}, {k5, b5}};
+    for (const auto& [k, bytes] : bad) {
+        shcache::ShaderSource got;
+        check(!disk.load_source(k, got), "X3 an unreadable blob does not load");
+        check(std::filesystem::exists(file(k)) && read_bytes(file(k)) == bytes,
+              "X3 the unreadable blob is kept byte-identical (never deleted)");
+        check(disk.has_source(k), "X3 has_source still sees it");
+    }
+    shcache::ShaderSource got;
+    check(disk.load_source(k6, got) && got.vs_program == good.vs_program,
+          "X3 the intact blob still loads");
+    check(disk.source_stats().corrupt == 5 && disk.source_stats().hits == 1,
+          "X3 source_stats counts 5 unreadable (kept) + 1 hit");
+    // the tool path (harvest signatures over the whole dir) skips them and keeps them
+    const auto sigs = plist::signatures_from_cache(tmp.path());
+    check(sigs.size() == 1, "X3 signatures_from_cache reads the intact blob only");
+    for (const auto& [k, bytes] : bad) {
+        check(read_bytes(file(k)) == bytes, "X3 signatures_from_cache keeps every unreadable blob");
+    }
+    // a store of the same key heals it (atomic replace)
+    check(disk.store_source(k1, good) && disk.load_source(k1, got) && got.ps_cube_mask == 3,
+          "X3 a later store of the same key replaces the damaged blob");
 }
 
 // A guest memory holding three descriptors + programs, so the renderer's own
@@ -612,6 +674,7 @@ int main() {
     S1_profile_section_and_precedence();
     X1_record_tail_sidecar_index();
     X2_cube_recovered_from_pipeline_hash();
+    X3_unreadable_source_kept_not_deleted();
     S2_first_launch_resolves_exactly();
     S4_interrupted_first_launch_rescans();
     S2_card_progress_monotonic();

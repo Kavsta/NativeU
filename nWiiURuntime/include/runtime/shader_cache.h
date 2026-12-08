@@ -287,7 +287,12 @@ public:
     bool has_source(const ShaderKey& key) const;
     bool has_source_cube(const ShaderKey& key) const;  // the src/ cube sidecar exists
     bool store_source(const ShaderKey& key, const ShaderSource& s);
+    // A blob this build cannot parse returns false and is KEPT on disk (never
+    // deleted; counted in source_stats().corrupt, first kSourceWarnings logged
+    // as SHADER-SRC-UNREADABLE). Tools read other runs' caches through this.
     bool load_source(const ShaderKey& key, ShaderSource& out);
+    CacheStats source_stats() const;  // hits = parsed blobs, corrupt = unreadable (kept)
+    static constexpr uint64_t kSourceWarnings = 8;
     const std::filesystem::path& dir() const { return dir_; }
     CacheStats stats() const;
     // hitches: record play-time hits for the scoped page-in (null = off)
@@ -303,6 +308,7 @@ private:
     mutable std::mutex mutex_;
     CacheStats stats_;
     CacheStats stage_stats_;
+    CacheStats source_stats_;
     std::shared_ptr<PageInJournal> page_in_;
 };
 

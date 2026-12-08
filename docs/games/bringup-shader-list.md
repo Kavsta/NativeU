@@ -221,6 +221,7 @@ generic and default off; a title opts in through its profile.
 | S5 | re-keyed / id-less journal records written back once into `pipelines2.nwj` | `NWIIU_JOURNAL_REWRITE` (default = `NWIIU_SHADER_LIST`) |
 | H | `pm_harvest_pipelines.sh` needs `PM_PROFILE=<title profile>`: ids follow the profile's gates (NWIIU_SPI_MAP / NWIIU_CUBE / NWIIU_SHADER_MASK) exactly as the game computes them; legacy src blobs get their cube mask back from the pipeline hash; journals copied from another box take ids from any input dir holding the key; `nwiiu_pipeline_merge vsdiag` explains unresolved VS | - |
 | diag | `NWIIU_METAL_COLD_SALT=<text>` (Metal compiler cache miss without deleting the shared per-user cache), `NWIIU_SHADER_LIVE_ALL=1` (log every live compile) | default off |
+| safety | (zlists 12-08) `src/*.nwsrc` blobs are never deleted: a blob this build cannot parse (damage, another format version, another key) is skipped with `SHADER-SRC-UNREADABLE <key> reason=` (first 8 per cache, then counted) and kept byte-identical; the next translate of the same key replaces it. Merge / verify / sigs / scan harvests may read other runs' caches (tr/ and st/ entries are still dropped when damaged: they are rebuilt from the sources) | always |
 
 Color Splash list: `configs/color-splash/color-splash.nwpl` = 636 records
 (443 current pipeline identities, 442 resolvable; 193 from 11-24 journals that
