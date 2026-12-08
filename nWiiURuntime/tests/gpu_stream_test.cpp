@@ -361,6 +361,16 @@ void test_dyn_state() {
     c.scissor = ScissorDraw{1, 2, 3, 4};
     DynState d = c;
     test::require(dyn_changes(c, d) == 0, "equal scissors skip");
+    // wwhd5 NWIIU_BLEND_CONSTANT: a wanted constant is sent once per change;
+    // nullopt (gate off) never sends one, even after a value
+    DynState e;
+    e.blend = std::array<float, 4>{0.523f, 0.575f, 0.765f, 1.0f};
+    test::require(dyn_changes(def, e) == kDynBlend, "first blend constant is sent");
+    test::require(dyn_changes(e, e) == 0, "same blend constant skips");
+    DynState f2 = e;
+    f2.blend = std::array<float, 4>{1.0f, 0.828f, 0.454f, 1.0f};
+    test::require(dyn_changes(e, f2) == kDynBlend, "new blend constant is sent");
+    test::require((dyn_changes(e, def) & kDynBlend) == 0, "no constant wanted: nothing sent");
 
     Stream s;
     DrawRec r;

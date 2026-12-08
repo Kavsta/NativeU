@@ -263,6 +263,9 @@ public:
         std::optional<ViewportDraw> viewport;
         std::optional<ScissorDraw> scissor;
         uint8_t stencil_ref{};
+        // wwhd5 NWIIU_BLEND_CONSTANT: GX2SetBlendConstantColor as the pass's
+        // blend constants (CONSTANT_COLOR factors); nullopt = not sent.
+        std::optional<std::array<float, 4>> blend_constant;
         // pmfix F1 (NWIIU_MRT_ACTIVE): packed per-target write masks of
         // attachments 1..7 (gx2_mrt.h pack_mrt_write_masks), 0 = legacy.
         uint32_t mrt_masks{};
@@ -1186,6 +1189,7 @@ public:
             dyn.viewport = raster->viewport;
             dyn.scissor = raster->scissor;
             dyn.stencil_ref = raster->stencil_ref;
+            dyn.blend = raster->blend_constant;
         }
         return dyn;
     }
@@ -1476,6 +1480,10 @@ public:
                 }
                 if ((decision.dyn & stream::kDynStencil) != 0) {
                     SDL_SetGPUStencilReference(pass, rec.dyn.stencil_ref);
+                }
+                if ((decision.dyn & stream::kDynBlend) != 0 && rec.dyn.blend) {
+                    const auto& b = *rec.dyn.blend;
+                    SDL_SetGPUBlendConstants(pass, SDL_FColor{b[0], b[1], b[2], b[3]});
                 }
                 vb.clear();
                 for (uint32_t i = 0; i < rec.vb_count; ++i) {
@@ -2618,6 +2626,10 @@ private:
             SDL_SetGPUScissor(pass, &rect);
         }
         SDL_SetGPUStencilReference(pass, raster->stencil_ref);
+        if (raster->blend_constant) {
+            const auto& b = *raster->blend_constant;
+            SDL_SetGPUBlendConstants(pass, SDL_FColor{b[0], b[1], b[2], b[3]});
+        }
     }
 
     SDL_GPUCommandBuffer* command_buffer() {

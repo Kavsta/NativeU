@@ -12,6 +12,7 @@
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_dl_sampler.h"
+#include "runtime/gx2_blend_constant.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
@@ -2171,6 +2172,9 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         // wwhd5 NWIIU_DL_SAMPLER_VALUE: the sampler words as recorded
         : dl_sampler_payload_bytes(dl_sampler_value_enabled(), name) != 0
             ? kGx2SamplerSize
+        // wwhd5 NWIIU_BLEND_CONSTANT: the blend constant registers as recorded
+        : blend_constant_payload_bytes(blend_constant_enabled(), name) != 0
+            ? kGx2BlendConstantColorRegSize
             // wwhd4 NWIIU_DL_DEPTH_VIEW: the depth buffer (its view slice)
             // as it was when the command was recorded
             : dl_depth_payload_bytes(dl_depth_view_enabled(),
@@ -5786,6 +5790,21 @@ runtime.register_handler(
             state_.blend_constant = {true, args};
             return HleAction::return_to_lr;
         });
+    if (blend_constant_enabled()) {
+        // wwhd5 NWIIU_BLEND_CONSTANT: the register form (CB_BLEND_RED..ALPHA
+        // as float words); without the gate it stays a no-op stub below.
+        runtime.register_handler(
+            "gx2", "GX2SetBlendConstantColorReg",
+            [this](CPUContext& cpu, GuestMemory&) {
+                memory_.validate_range(cpu.gpr[3], kGx2BlendConstantColorRegSize, cpu.pc,
+                                       MemoryAccess::read);
+                std::array<uint32_t, 4> words{};
+                for (uint32_t i = 0; i < 4; ++i)
+                    words[i] = read_be32(memory_, cpu.gpr[3] + i * 4, cpu.pc);
+                state_.blend_constant = {true, words};
+                return HleAction::return_to_lr;
+            });
+    }
     runtime.register_handler(
         "gx2", "GX2SetViewport",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -6264,6 +6283,11 @@ runtime.register_handler(
           "GX2SetPointSize",
           "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
+        // wwhd5: real handler registered above when NWIIU_BLEND_CONSTANT is on
+        if (blend_constant_enabled() &&
+            std::string_view(symbol) == "GX2SetBlendConstantColorReg") {
+            continue;
+        }
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {

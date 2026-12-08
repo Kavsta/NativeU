@@ -129,10 +129,13 @@ struct DynState {
     std::optional<ViewportDraw> viewport;
     std::optional<ScissorDraw> scissor;
     uint8_t stencil_ref{0};
+    // wwhd5 NWIIU_BLEND_CONSTANT: CB_BLEND_RED..ALPHA for CONSTANT_COLOR blend
+    // factors; nullopt = never set (the old behaviour, SDL's pass default).
+    std::optional<std::array<float, 4>> blend;
     bool operator==(const DynState&) const = default;
 };
 
-enum DynChange : uint8_t { kDynViewport = 1, kDynScissor = 2, kDynStencil = 4 };
+enum DynChange : uint8_t { kDynViewport = 1, kDynScissor = 2, kDynStencil = 4, kDynBlend = 8 };
 
 // Which dynamic states must be re-sent when the pass currently has `current`
 // and the next draw wants `wanted`.
@@ -141,6 +144,8 @@ inline uint8_t dyn_changes(const DynState& current, const DynState& wanted) {
     if (!(current.viewport == wanted.viewport)) mask |= kDynViewport;
     if (!(current.scissor == wanted.scissor)) mask |= kDynScissor;
     if (current.stencil_ref != wanted.stencil_ref) mask |= kDynStencil;
+    // a wanted constant is sent when it differs; nullopt never sends one
+    if (wanted.blend && current.blend != wanted.blend) mask |= kDynBlend;
     return mask;
 }
 

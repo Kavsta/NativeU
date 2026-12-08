@@ -22,6 +22,7 @@
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_rt_mip.h"
+#include "runtime/gx2_blend_constant.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/scan_async.h"
@@ -6825,6 +6826,14 @@ private:
             }
         }
         out.stencil_ref = static_cast<uint8_t>(state.stencil_mask.args[2]);
+        // wwhd5 NWIIU_BLEND_CONSTANT: CONSTANT_COLOR blend factors read the
+        // game's GX2SetBlendConstantColor (Wind Waker HD's bloom upsamples
+        // weight the accumulated level by it); before, SDL's pass default.
+        if (blend_constant_enabled() && state.blend_constant.valid) {
+            out.blend_constant = std::array<float, 4>{
+                as_float(state.blend_constant.args[0]), as_float(state.blend_constant.args[1]),
+                as_float(state.blend_constant.args[2]), as_float(state.blend_constant.args[3])};
+        }
         out.viewport = decode_viewport(state.viewport.valid, state.viewport.args,
                                        output.width, output.height);
         out.scissor = decode_scissor(state.scissor.valid, state.scissor.args,

@@ -1,6 +1,7 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
 #include "runtime/gx2_dl_sampler.h"
+#include "runtime/gx2_blend_constant.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
@@ -2852,6 +2853,84 @@ void test_display_list_pixel_sampler_value() {
                   "sampler payload only for GX2SetPixelSampler with the gate on");
 }
 
+// wwhd5 NWIIU_BLEND_CONSTANT: GX2SetBlendConstantColorReg sets the blend
+// constant (it was a no-op), also from a display list (by value).
+void test_blend_constant_color_reg() {
+    constexpr uint32_t kSetBlendConstantImport = 0xC0006F00;
+    constexpr uint32_t kSetBlendConstantRegImport = 0xC0006F08;
+    constexpr uint32_t kRegStruct = 0x2C300000;
+    const auto f = [](float v) { return std::bit_cast<uint32_t>(v); };
+    for (const int gate : {0, 1}) {
+        nwii::runtime::blend_constant_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kDisplayList, 0x400, {true, true, false});
+        image.memory.map(kRegStruct, 0x100, {true, true, false});
+        const std::pair<uint32_t, const char*> imports[]{
+            {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+            {kEndDisplayListImport, "GX2EndDisplayList"},
+            {kCallDisplayListImport, "GX2CallDisplayList"},
+            {kSetBlendConstantImport, "GX2SetBlendConstantColor"},
+            {kSetBlendConstantRegImport, "GX2SetBlendConstantColorReg"},
+        };
+        for (const auto& [at, name] : imports)
+            image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+            CPUContext cpu;
+            cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "blend constant fixture imports succeed");
+            return cpu.gpr[3];
+        };
+        const auto regs = [&](float r, float g, float b, float a) {
+            image.memory.write32(kRegStruct + 0x0, f(r), 0);
+            image.memory.write32(kRegStruct + 0x4, f(g), 0);
+            image.memory.write32(kRegStruct + 0x8, f(b), 0);
+            image.memory.write32(kRegStruct + 0xC, f(a), 0);
+        };
+        const auto& state = runtime.gx2().state();
+        // the float form is unchanged by the gate
+        CPUContext cpu;
+        cpu.pc = kSetBlendConstantImport; cpu.lr = kReturn;
+        cpu.fpr[1][0] = std::bit_cast<uint64_t>(0.5);
+        cpu.fpr[2][0] = std::bit_cast<uint64_t>(0.25);
+        cpu.fpr[3][0] = std::bit_cast<uint64_t>(0.125);
+        cpu.fpr[4][0] = std::bit_cast<uint64_t>(1.0);
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "GX2SetBlendConstantColor runs");
+        test::require(state.blend_constant.valid && state.blend_constant.args[0] == f(0.5f) &&
+                          state.blend_constant.args[3] == f(1.0f),
+                      "GX2SetBlendConstantColor stores the four floats");
+        regs(0.523f, 0.575f, 0.765f, 1.0f);
+        call(kSetBlendConstantRegImport, kRegStruct);
+        if (gate == 1) {
+            test::require(state.blend_constant.args[0] == f(0.523f) &&
+                              state.blend_constant.args[2] == f(0.765f),
+                          "gate on: the register form sets the constant");
+            // recorded into a display list by value
+            call(kBeginDisplayListImport, kDisplayList, 0x200);
+            regs(1.0f, 0.828f, 0.454f, 1.0f);
+            call(kSetBlendConstantRegImport, kRegStruct);
+            const auto size = call(kEndDisplayListImport);
+            regs(9.0f, 9.0f, 9.0f, 9.0f);  // the game reuses the struct
+            call(kCallDisplayListImport, kDisplayList, size);
+            test::require(state.blend_constant.args[1] == f(0.828f) &&
+                              state.blend_constant.args[2] == f(0.454f),
+                          "gate on: a replay sets the recorded constant");
+        } else {
+            test::require(state.blend_constant.args[0] == f(0.5f),
+                          "gate off: the register form stays a no-op");
+        }
+    }
+    nwii::runtime::blend_constant_set_for_test(-1);
+    test::require(nwii::runtime::blend_constant_payload_bytes(true, "GX2SetBlendConstantColorReg") == 16 &&
+                      nwii::runtime::blend_constant_payload_bytes(false, "GX2SetBlendConstantColorReg") == 0 &&
+                      nwii::runtime::blend_constant_payload_bytes(true, "GX2SetBlendConstantColor") == 0,
+                  "blend constant payload only for the register form with the gate on");
+}
+
 void test_uncalled_display_lists_do_not_reserve_replay_arena() {
     auto image = make_image();
     image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
@@ -5034,6 +5113,7 @@ int main() {
     test_display_list_depth_buffer_view_snapshot();
     test_pixel_sampler_value();
     test_display_list_pixel_sampler_value();
+    test_blend_constant_color_reg();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The
