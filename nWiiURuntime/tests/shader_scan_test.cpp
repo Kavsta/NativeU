@@ -1,5 +1,6 @@
 // Static shader scanner: determinism (D), profile gating (G), report and
 // robustness (R), harvest/verify (H). Synthetic archives only.
+#include "runtime/gfd.h"
 #include "runtime/nw4f_bfsha.h"
 #include "support/gfd_builder.h"
 #include "support/rpx_builder.h"
@@ -8,6 +9,7 @@
 #include "runtime/shader_cache.h"
 #include "runtime/shader_scan.h"
 #include "support/fsha_builder.h"
+#include "support/sharc_builder.h"
 #include "support/latte_fixtures.h"
 #include "test_support.h"
 
@@ -809,6 +811,117 @@ void C1_gfd_container() {
     o4.profile.roots = {"content/shaders", "content/Effect"};
     const auto r4 = run_scan(o4);
     check(r4.archives == 2 && r4.gfd_files == 2 && r4.unique_ps == 4, "C1 bfsha and gfd together");
+}
+
+// zshaders2 sharcfb container (AGL SHARCFB archives, Wind Waker HD): the same shaders as a GX2 GFD file, stored
+// as SHARCFB standalone and inside Yaz0(SARC), give identical stage files, the same journal pair hit and the
+// same catalog words; non-shader archives are read without error, unlisted extensions are not opened.
+void C5_sharcfb_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program(), pp2 = fx::sample_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto gt = tmp.path() / "gfdtitle", st = tmp.path() / "shtitle";
+    write_bytes(gt / "content/Effect/raw.gsh", gfd_fx::container({vp}, {vregs}, {pp, pp2}, {pregs, pregs}));
+    sharc_fx::Stage v;
+    v.regs = vregs;
+    v.program = vp;
+    v.names = {"uMVP"};
+    v.attribs = {"aPosition"};
+    sharc_fx::Stage p1;
+    p1.pixel = true;
+    p1.regs = pregs;
+    p1.program = pp;
+    p1.names = {"uTex"};
+    auto p2 = p1;
+    p2.program = pp2;
+    const auto payload = sharc_fx::bahs({v, p1, p2});
+    write_bytes(st / "content/Common/Shaders/model.sharcfb", payload);
+    write_bytes(st / "content/Pack/level.szs",
+                sharc_fx::yaz0(sharc_fx::sarc({{"shader/model.sharcfb", payload}, {"x.bin", std::vector<uint8_t>(64, 1)}})));
+    write_bytes(st / "content/Pack/model.szs", sharc_fx::yaz0(std::vector<uint8_t>(300, 9)));  // no shaders
+    write_bytes(st / "content/Pack/skip.bin", payload);                                         // not listed
+    // the journal blob the runtime records for (VS, PS1) through GX2SetVertexShader / GX2SetPixelShader
+    const auto journal = tmp.path() / "journal";
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    {
+        const auto g = gfd::find_shaders(gfd_fx::container({vp}, {vregs}, {pp}, {pregs}));
+        pm4::ShaderObject vo{g[0].words, g[0].size_word, g[0].ptr_word}, po{g[1].words, g[1].size_word, g[1].ptr_word};
+        shcache::ShaderSource src;
+        src.vs_regs.assign(pm4::vs_regs(vo).begin(), pm4::vs_regs(vo).end());
+        src.ps_regs.assign(pm4::ps_regs(po).begin(), pm4::ps_regs(po).end());
+        src.vs_program = vp;
+        src.ps_program = pp;
+        src.fetch_program = fetch;
+        shcache::ShaderDiskCache(journal).store_source(shcache::content_key(src.input(), "scanstamp"), src);
+    }
+    auto og = options(gt, tmp.path() / "cg");
+    og.profile.containers = {"gfd"};
+    og.profile.roots = {"content"};
+    og.profile.key_path = "gx2_struct";
+    og.signatures_from = journal;
+    og.verify_journal = journal;
+    const auto rg = run_scan(og);
+    auto os = options(st, tmp.path() / "cs");
+    os.profile.containers = {"sharcfb"};
+    os.profile.roots = {"content"};
+    os.profile.key_path = "gx2_struct";
+    os.signatures_from = journal;
+    os.verify_journal = journal;
+    check(validate_profile(os.profile).empty(), "C5 sharcfb container accepted");
+    const auto rs = run_scan(os);
+    check(!rs.refused && rs.failures.empty() && rs.archive_errors.empty(), "C5 sharcfb scan succeeds");
+    check(rs.sharc_files == 2 && rs.sharc_shaders == 6 && rs.sharc_payloads == 2 && rs.sharc_yaz0 == 2 &&
+              rs.sharc_sarc == 1 && rs.sharc_errors == 0 && rs.gfd_files == 0 && rs.gfd_shaders == 0,
+          "C5 standalone + nested payloads found, the shader-less szs read cleanly, skip.bin not opened");
+    check(rs.unique_vs == 1 && rs.unique_ps == 2 && rs.ps_translated == 2 && rs.vs_translated == 1,
+          "C5 stages deduped across archives, PS + harvested VS translated");
+    check(rg.unique_vs == 1 && rg.unique_ps == 2 && rg.vs_translated == 1, "C5 the gfd control scan");
+    check(tree(tmp.path() / "cs", "st") == tree(tmp.path() / "cg", "st") && tree(tmp.path() / "cs", "st").size() == 3,
+          "C5 identical stage files (keys and contents) from SHARCFB and from GFD");
+    check(rs.verify_blobs == 1 && rs.verify_pair_hit == 1 && rs.verify_misses.empty() && rg.verify_pair_hit == 1,
+          "C5 the runtime's struct-path journal pair is a hit from the SHARCFB scan");
+    plist::PsCatalog cat;
+    auto o2 = options(st, tmp.path() / "cs2");
+    o2.profile = os.profile;
+    o2.ps_catalog = &cat;
+    check(run_scan(o2).ps_catalog == 2, "C5 catalog collects the PS variants");
+    const auto& vars = cat.by_id.at(shcache::ps_stage_id(pp));
+    check(vars.size() == 1 && vars[0].regs.size() == pm4::kPsRegWords && vars[0].regs[2] == 0x14000002,
+          "C5 catalog regs are the GX2 struct words");
+    // a damaged member is reported, the rest of the archive still scans
+    auto broken = sharc_fx::yaz0(sharc_fx::sarc({{"a", payload}}));
+    broken.resize(broken.size() / 2);
+    write_bytes(st / "content/Pack/broken.szs", broken);
+    auto o3 = options(st, tmp.path() / "cs3");
+    o3.profile = os.profile;
+    const auto r3 = run_scan(o3);
+    check(r3.sharc_errors == 1 && r3.archive_errors.size() == 1 && r3.archive_errors[0].find("broken.szs") == 0 &&
+              r3.unique_ps == 2,
+          "C5 damaged Yaz0 reported by name, other archives unaffected");
+    // own extension list
+    auto o4 = options(st, tmp.path() / "cs4");
+    o4.profile = os.profile;
+    o4.profile.sharc_extensions = {"sharcfb"};
+    const auto r4 = run_scan(o4);
+    check(r4.sharc_files == 1 && r4.sharc_yaz0 == 0 && r4.unique_ps == 2, "C5 sharc_extensions honoured");
+    // profile text
+    const auto parsed = parse_profile("[shader_scan]\ncontainers = [\"sharcfb\", \"gfd\"]\nroots = [\"content\"]\n"
+                                      "sharc_extensions = [\"sharcfb\", \"szs\"]\nkey_path = \"gx2_struct\"\n");
+    check(parsed.profile && parsed.profile->sharc_extensions == std::vector<std::string>{"sharcfb", "szs"} &&
+              validate_profile(*parsed.profile).empty(),
+          "C5 [shader_scan] sharc_extensions parsed");
+    // one file named by both containers is searched for both kinds
+    write_bytes(st / "content/Mixed/both.pack",
+                sharc_fx::sarc({{"g.gsh", gfd_fx::container({}, {}, {fx::sample_program(7u)}, {pregs})}, {"s.sharcfb", payload}}));
+    auto o5 = options(st, tmp.path() / "cs5");
+    o5.profile = os.profile;
+    o5.profile.containers = {"sharcfb", "gfd"};
+    o5.profile.roots = {"content/Mixed"};
+    o5.profile.extensions = {"pack"};
+    const auto r5 = run_scan(o5);
+    check(r5.sharc_files == 1 && r5.gfd_files == 1 && r5.gfd_shaders == 1 && r5.sharc_shaders == 3 && r5.unique_ps == 3,
+          "C5 a file in both lists is read once for both finders");
 }
 
 // gzip-wrapped resource pack (`*.pack.gz`: a TMPK-style table, then GX2 shader files): found only when the
@@ -1672,6 +1785,7 @@ int main(int argc, char** argv) {
     C1_gfd_container();
     C2_rpx_gfd_container();
     C4_gzip_pack();
+    C5_sharcfb_container();
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();

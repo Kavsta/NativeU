@@ -32,11 +32,15 @@ namespace nwii::runtime::scan {
 
 struct Profile {
     std::vector<std::string> containers;   // "nw4f_bfsha" | "gfd" | "rpx_gfd" (static shader structs in <root>/code/*.rpx)
+                                           // | "sharcfb" (AGL SHARCFB archives, also inside Yaz0 / SARC; runtime/sharc.h)
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's
     // GX2SetVertexShader path), whatever key_path says for display-list archives.
     std::vector<std::string> extensions;
+    // sharcfb: file extensions (without dot) opened as SHARCFB / Yaz0 / SARC
+    // (default sharcfb, sarc, szs, pack). Keyed from the GX2 struct words.
+    std::vector<std::string> sharc_extensions;
     std::vector<std::string> roots;        // relative to the title root
     std::vector<std::string> compression;  // "lz11_wrapped", "none", "gzip" (*.gz gfd files, only when named)
     std::string key_path = "pm4_dl";       // "pm4_dl" | "gx2_struct"
@@ -103,6 +107,8 @@ struct Report {
     size_t files_seen = 0;
     size_t archives = 0, archives_failed = 0, archives_duplicate = 0;
     size_t gfd_files = 0, gfd_shaders = 0;  // gfd container: files read, shaders found
+    size_t sharc_files = 0, sharc_shaders = 0;  // sharcfb container: files with shaders, shaders found
+    size_t sharc_payloads = 0, sharc_yaz0 = 0, sharc_sarc = 0, sharc_errors = 0;  // BAHS payloads, archives opened, damage
     size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
     size_t unique_vs = 0, unique_ps = 0, programs = 0;
     size_t streamout_archives = 0, streamout_skipped = 0;

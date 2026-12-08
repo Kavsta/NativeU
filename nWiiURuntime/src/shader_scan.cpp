@@ -2,6 +2,7 @@
 #include "runtime/pipeline_list.h"
 
 #include "runtime/gfd.h"
+#include "runtime/sharc.h"
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/latte_shader.h"
@@ -191,6 +192,7 @@ ProfileResult parse_profile(std::string_view text) {
         else if (key == "roots") ok = parse_array(p.roots);
         else if (key == "compression") ok = parse_array(p.compression);
         else if (key == "extensions") ok = parse_array(p.extensions);
+        else if (key == "sharc_extensions") ok = parse_array(p.sharc_extensions);
         else if (key == "key_path") ok = parse_string(val, p.key_path);
         else if (key == "skip_streamout") {
             ok = val == "true" || val == "false";
@@ -231,7 +233,7 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
-        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd") {
+        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "sharcfb") {
             return "unknown container kind '" + c + "'";
         }
     }
@@ -318,6 +320,10 @@ std::string Report::text() const {
       << archives_failed << " duplicate_archives=" << archives_duplicate << "\n";
     if (gfd_files != 0 || gfd_shaders != 0) {
         o << "gfd files=" << gfd_files << " shaders=" << gfd_shaders << "\n";
+    }
+    if (sharc_files != 0 || sharc_payloads != 0 || sharc_errors != 0) {
+        o << "sharcfb files=" << sharc_files << " shaders=" << sharc_shaders << " payloads=" << sharc_payloads
+          << " yaz0=" << sharc_yaz0 << " sarc=" << sharc_sarc << " damaged=" << sharc_errors << "\n";
     }
     o << "stages vs=" << vs_stages << " ps=" << ps_stages << " other=" << other_stages
       << " unique_vs=" << unique_vs << " unique_ps=" << unique_ps
@@ -423,6 +429,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     const bool want_rpx = contains(opt.profile.containers, "rpx_gfd");
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
+    const bool want_sharc = contains(opt.profile.containers, "sharcfb");
+    const std::vector<std::string> sharc_exts = opt.profile.sharc_extensions.empty()
+                                                    ? std::vector<std::string>{"sharcfb", "sarc", "szs", "pack"}
+                                                    : opt.profile.sharc_extensions;
+    std::set<std::filesystem::path> sharc_set, gfd_set;  // sharcfb files; files the gfd finder reads
     for (const auto& root : opt.profile.roots) {
         std::error_code ec;
         const auto dir = opt.title_root / root;
@@ -434,6 +445,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
             const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
             if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(it->path());
+            if (want_sharc) {
+                // SHARCFB / Yaz0 / SARC carry their own framing: no lz / gzip wrapper, no compression gate
+                const auto dot = name.rfind('.');
+                if (dot != std::string::npos && contains(sharc_exts, name.substr(dot + 1))) sharc_set.insert(it->path());
+            }
             if (want_gfd) {
                 std::string base = name;
                 bool wrapped = false, gz = false;
@@ -447,9 +463,16 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 const auto dot = base.rfind('.');
                 if (dot == std::string::npos) continue;
                 if (gz ? !allow_gz : wrapped ? !allow_lz : !allow_raw) continue;
-                if (contains(gfd_exts, base.substr(dot + 1))) gfd_files.push_back(it->path());
+                if (contains(gfd_exts, base.substr(dot + 1))) {
+                    gfd_files.push_back(it->path());
+                    gfd_set.insert(it->path());
+                }
             }
         }
+    }
+    // a file named by both containers is read once and searched for both (it would dedupe away otherwise)
+    for (const auto& f : sharc_set) {
+        if (gfd_set.count(f) == 0) gfd_files.push_back(f);
     }
     std::sort(gfd_files.begin(), gfd_files.end());
     // rpx_gfd: static GX2 shader structs in the title's own executables (<title_root>/code/*.rpx)
@@ -616,7 +639,15 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
 
     // ---- gfd container: shaders embedded in other files (key words = the GX2 struct)
     if (!gfd_files.empty()) {
-        struct GfdFile { std::string name; std::vector<gfd::Shader> shaders; bool failed = false; shcache::ShaderKey key; };
+        struct GfdFile {
+            std::string name;
+            std::vector<gfd::Shader> shaders;
+            bool failed = false;
+            shcache::ShaderKey key;
+            bool sharc = false;
+            size_t sharc_shaders = 0;
+            sharc::Stats sharc_stats;
+        };
         std::vector<GfdFile> found(gfd_files.size());
         parallel_for(gfd_files.size(), opt.threads, [&](size_t i) {
             const auto& f = gfd_files[i];
@@ -641,7 +672,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 bytes = std::move(*d);
             }
             g.key = bytes_key(bytes);
-            g.shaders = gfd::find_shaders(bytes);
+            if (gfd_set.count(f) != 0) g.shaders = gfd::find_shaders(bytes);
+            if (sharc_set.count(f) != 0) {
+                g.sharc = true;
+                const size_t before = g.shaders.size();
+                sharc::collect(bytes, g.shaders, g.sharc_stats);
+                g.sharc_shaders = g.shaders.size() - before;
+            }
         });
         std::set<shcache::ShaderKey> gfd_seen;
         for (auto& g : found) {
@@ -652,8 +689,22 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 continue;
             }
             if (!gfd_seen.insert(g.key).second) { ++rep.archives_duplicate; continue; }
+            if (g.sharc) {
+                rep.sharc_payloads += g.sharc_stats.sharcfb;
+                rep.sharc_yaz0 += g.sharc_stats.yaz0;
+                rep.sharc_sarc += g.sharc_stats.sarc;
+                rep.sharc_errors += g.sharc_stats.errors;
+                if (g.sharc_stats.errors != 0) {
+                    rep.archive_errors.push_back(g.name + ": " + std::to_string(g.sharc_stats.errors) +
+                                                 " damaged Yaz0 / SARC level(s)");
+                }
+                if (g.sharc_shaders != 0) {
+                    ++rep.sharc_files;
+                    rep.sharc_shaders += g.sharc_shaders;
+                }
+            }
             if (g.shaders.empty()) continue;
-            ++rep.gfd_files;
+            if (g.shaders.size() != g.sharc_shaders) ++rep.gfd_files;
             std::string stem = g.name;
             for (const char* suffix : {".lz", ".gz"}) {
                 const std::string sfx = suffix;
@@ -662,7 +713,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             }
             for (size_t si = 0; si < g.shaders.size(); ++si) {
                 auto& sh = g.shaders[si];
-                ++rep.gfd_shaders;
+                if (si < g.shaders.size() - g.sharc_shaders) ++rep.gfd_shaders;
                 (sh.pixel ? rep.ps_stages : rep.vs_stages) += 1;
                 pm4::ShaderObject obj;
                 obj.words = sh.words;

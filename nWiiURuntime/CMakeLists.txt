@@ -28,7 +28,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
-                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/cemu_entries.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
@@ -570,6 +570,10 @@ add_executable(gfd_test tests/gfd_test.cpp)
 target_link_libraries(gfd_test PRIVATE nwiiu_runtime)
 target_include_directories(gfd_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gfd_test COMMAND gfd_test)
+add_executable(sharc_test tests/sharc_test.cpp)
+target_link_libraries(sharc_test PRIVATE nwiiu_runtime)
+target_include_directories(sharc_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME sharc_test COMMAND sharc_test)
 
 add_executable(shader_scan_test tests/shader_scan_test.cpp)
 target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)

@@ -285,6 +285,20 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
 - Profile switches still off by decision (USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 7.
 
 
+### Scanner container `sharcfb` (zshaders2, 2026-12-08)
+
+- `containers = ["sharcfb"]`: AGL SHARCFB shader archives (`BAHS`, little-endian), standalone or nested in Yaz0 streams and SARC archives (at
+  most 8 levels; `runtime/sharc.h`). Files are picked by `sharc_extensions` (default `sharcfb`, `sarc`, `szs`, `pack`; no lz / gzip wrapper).
+  A SHARCFB descriptor is a GX2VertexShader / GX2PixelShader struct in little-endian words with relative pointers, so its word values are the
+  struct words the game hands to GX2SetVertexShader / GX2SetPixelShader: the stages key exactly like the `gfd` / struct path (`shader_scan_test`
+  C5: the same shaders as GFD and as SHARCFB in Yaz0(SARC) give identical `st/` files and the same `--verify-journal` pair hit).
+- Descriptor acceptance (no record-chain decoding): sane size / offset / mode words, 256-byte-aligned program inside the payload, printable
+  reflection names, microcode that matches the stage (CALL_FS first in a vertex program); one shader per program offset. Same rules as
+  nWiiURecomp's corpus walker, which the runtime cannot link. Report line `sharcfb files= shaders= payloads= yaz0= sarc= damaged=`; a damaged
+  Yaz0 / SARC level is named in the archive errors, the rest of the file still scans.
+- Wind Waker HD keeps its shaders in such archives (no `[shader_scan]` section before this, so a WWHD list could not resolve on a fresh
+  machine).
+
 ## Optional: pre-translate every scanned program (`NWIIU_SHADER_PRETRANSLATE=1`, default off)
 
 After the first-launch scan and the list prewarm, translate each scanned PS variant under cube mask 0 and the masks the shipped list recorded, and write the vertex / fragment MSL entries under
