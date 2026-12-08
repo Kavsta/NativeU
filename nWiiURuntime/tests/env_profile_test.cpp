@@ -854,10 +854,9 @@ void test_tphd() {
     test::require(has(v, "NWIIU_SHADER_LIST", "1") && has(v, "NWIIU_SHADER_OPT_CACHE", "1") &&
                       has(v, "NWIIU_SHADER_PREWARM_THREADS", "auto"),
                   "tphd: shipped pipeline list + optimiser cache + prewarm threads");
-    for (const char* name : {"wwhd", "wwhd-fast"}) {
-        test::require(!has(profile_vars(name), "NWIIU_SHADER_LIST", "1"),
-                      "the shader list stays out of the WWHD profiles");
-    }
+    // (the plain WWHD correctness profile only: on the integrated line wwhd-fast carries its own list rows)
+    test::require(!has(profile_vars("wwhd"), "NWIIU_SHADER_LIST", "1"),
+                  "the shader list stays out of the plain WWHD profile");
     test::require(has(v, "NWIIU_NATIVE_CHAIN", "2") && has(v, "NWIIU_BLOCK_CHAIN", "1"),
                   "tphd: chained runner switches");
     for (const char* k : {"NWIIU_SCAN_GUEST_LAZY", "NWIIU_SCAN_ASYNC", "NWIIU_SCAN_SKIP_DRC",
