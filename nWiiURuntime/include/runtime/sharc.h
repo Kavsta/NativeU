@@ -57,10 +57,24 @@ std::vector<gfd::Shader> sharcfb_shaders(std::span<const uint8_t> data);
 struct Stats {
     size_t yaz0 = 0, sarc = 0, sharcfb = 0;  // containers opened
     size_t errors = 0;                       // damaged Yaz0 / SARC, depth limit
+    size_t gfd_payloads = 0, gfd_shaders = 0;  // `gfd`: leaf payloads holding GX2 GFD streams, their shaders
+};
+
+// What collect() takes from the leaf payloads.
+struct Want {
+    bool sharcfb = true;  // SHARCFB ("BAHS") payloads
+    // zlists 12-08: GX2 GFD streams ("Gfx2", gfd::find_shaders) embedded in any other payload, e.g. the
+    // .gsh files a BFRES carries (Wind Waker HD content/Common/Misc/Misc.szs = Yaz0(SARC(Misc.bfres)) holds
+    // 9 VS / 17 PS programs the game submits; a raw-bytes search never sees them through Yaz0). Scanner
+    // container "sarc_gfd". The same GX2 struct words as the gfd container, so the same keys.
+    bool gfd = false;
 };
 
 // Recurses through Yaz0 and SARC (at most 8 levels) and appends the shaders of
-// every SHARCFB payload found (archive order). Other payloads are ignored.
-void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats& stats, int depth = 0);
+// every SHARCFB payload found (archive order); with want.gfd also the GFD
+// streams of every other payload (the top level included). Other payloads are
+// ignored.
+void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats& stats, int depth = 0,
+             Want want = {});
 
 }  // namespace nwii::runtime::sharc

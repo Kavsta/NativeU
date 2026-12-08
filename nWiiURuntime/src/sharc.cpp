@@ -238,7 +238,7 @@ std::vector<gfd::Shader> sharcfb_shaders(std::span<const uint8_t> data) {
     return out;
 }
 
-void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats& stats, int depth) {
+void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats& stats, int depth, Want want) {
     if (data.size() < 4) return;
     if (depth > kMaxDepth) {
         ++stats.errors;
@@ -251,7 +251,7 @@ void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats
             return;
         }
         ++stats.yaz0;
-        collect(*plain, out, stats, depth + 1);
+        collect(*plain, out, stats, depth + 1, want);
         return;
     }
     if (magic(data, 0, "SARC")) {
@@ -261,12 +261,21 @@ void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats
             return;
         }
         ++stats.sarc;
-        for (const auto& e : entries) collect(data.subspan(e.offset, e.size), out, stats, depth + 1);
+        for (const auto& e : entries) collect(data.subspan(e.offset, e.size), out, stats, depth + 1, want);
         return;
     }
     if (magic(data, 0, "BAHS")) {
+        if (!want.sharcfb) return;
         ++stats.sharcfb;
         auto shaders = sharcfb_shaders(data);
+        for (auto& s : shaders) out.push_back(std::move(s));
+        return;
+    }
+    if (want.gfd) {
+        auto shaders = gfd::find_shaders(data);
+        if (shaders.empty()) return;
+        ++stats.gfd_payloads;
+        stats.gfd_shaders += shaders.size();
         for (auto& s : shaders) out.push_back(std::move(s));
     }
 }

@@ -33,6 +33,8 @@ namespace nwii::runtime::scan {
 struct Profile {
     std::vector<std::string> containers;   // "nw4f_bfsha" | "gfd" | "rpx_gfd" (static shader structs in <root>/code/*.rpx)
                                            // | "sharcfb" (AGL SHARCFB archives, also inside Yaz0 / SARC; runtime/sharc.h)
+                                           // | "sarc_gfd" (GX2 GFD streams inside the Yaz0 / SARC archives of
+                                           //   sharc_extensions, e.g. a BFRES's embedded .gsh files; gfd keys)
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's
@@ -109,6 +111,7 @@ struct Report {
     size_t gfd_files = 0, gfd_shaders = 0;  // gfd container: files read, shaders found
     size_t sharc_files = 0, sharc_shaders = 0;  // sharcfb container: files with shaders, shaders found
     size_t sharc_payloads = 0, sharc_yaz0 = 0, sharc_sarc = 0, sharc_errors = 0;  // BAHS payloads, archives opened, damage
+    size_t sarc_gfd_files = 0, sarc_gfd_payloads = 0, sarc_gfd_shaders = 0;  // sarc_gfd container
     size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
     size_t unique_vs = 0, unique_ps = 0, programs = 0;
     size_t streamout_archives = 0, streamout_skipped = 0;

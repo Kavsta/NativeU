@@ -139,6 +139,43 @@ void S4_collect_nested() {
     check(out3.empty() && st3.errors == 1, "S4 nesting deeper than 8 levels stops");
 }
 
+// zlists: GFD streams (Gfx2) in non-SHARCFB payloads of Yaz0 / SARC (a BFRES's embedded .gsh files), only with
+// Want::gfd; Want::sharcfb = false skips BAHS payloads; counts.
+void S5_collect_gfd_payloads() {
+    const auto vp = fx::vertex_program(3), pp = fx::sample_program(5u);
+    const auto gsh = gfd_fx::container({vp}, {kVregs}, {pp}, {kPregs});
+    std::vector<uint8_t> bfres(0x60, 0x46);  // a resource file with the GFD stream embedded after its header
+    bfres.insert(bfres.end(), gsh.begin(), gsh.end());
+    bfres.resize(bfres.size() + 0x20, 0);
+    const auto payload = sharc_fx::bahs({vs_stage(), ps_stage()});
+    const auto szs = sharc_fx::yaz0(sharc_fx::sarc({{"Misc.bfres", bfres}, {"m.sharcfb", payload}}));
+    std::vector<gfd::Shader> plain;
+    sharc::Stats st0;
+    sharc::collect(szs, plain, st0);
+    check(plain.size() == 2 && st0.gfd_payloads == 0 && st0.gfd_shaders == 0, "S5 default: SHARCFB only");
+    std::vector<gfd::Shader> both;
+    sharc::Stats st1;
+    sharc::collect(szs, both, st1, 0, {.sharcfb = true, .gfd = true});
+    const auto direct = gfd::find_shaders(gsh);
+    check(both.size() == 4 && st1.gfd_payloads == 1 && st1.gfd_shaders == 2 && st1.sharcfb == 1 && st1.yaz0 == 1,
+          "S5 GFD in Yaz0(SARC(bfres)) found next to the SHARCFB payload");
+    check(direct.size() == 2 && both[0].words == direct[0].words && both[0].program == vp && both[1].program == pp &&
+              both[1].words == direct[1].words,
+          "S5 the nested GFD shaders carry the same struct words as the file read directly");
+    std::vector<gfd::Shader> only;
+    sharc::Stats st2;
+    sharc::collect(szs, only, st2, 0, {.sharcfb = false, .gfd = true});
+    check(only.size() == 2 && st2.sharcfb == 0 && st2.gfd_shaders == 2, "S5 sharcfb off: GFD shaders only");
+    std::vector<gfd::Shader> top;
+    sharc::Stats st3;
+    sharc::collect(bfres, top, st3, 0, {.sharcfb = false, .gfd = true});
+    check(top.size() == 2 && st3.gfd_payloads == 1, "S5 a top-level payload is searched too");
+    std::vector<gfd::Shader> none;
+    sharc::Stats st4;
+    sharc::collect(sharc_fx::yaz0(std::vector<uint8_t>(500, 7)), none, st4, 0, {.sharcfb = true, .gfd = true});
+    check(none.empty() && st4.errors == 0 && st4.gfd_payloads == 0, "S5 a payload without GFD streams adds nothing");
+}
+
 }  // namespace
 
 int main() {
@@ -146,6 +183,7 @@ int main() {
     S2_sarc();
     S3_sharcfb_descriptors();
     S4_collect_nested();
+    S5_collect_gfd_payloads();
     std::printf("sharc_test: %d checks passed\n", g_checks);
     return 0;
 }

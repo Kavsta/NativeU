@@ -924,6 +924,84 @@ void C5_sharcfb_container() {
           "C5 a file in both lists is read once for both finders");
 }
 
+// zlists sarc_gfd container (Wind Waker HD: content/Common/Misc/Misc.szs = Yaz0(SARC(Misc.bfres)) with two
+// embedded GFD streams = the 9 VS / 17 PS programs no other container found): the same shaders as a plain .gsh
+// give identical stage files and the same journal pair hit; without sarc_gfd the archive yields nothing; with
+// sharcfb + sarc_gfd one walk finds both kinds; the profile accepts the name.
+void C7_sarc_gfd_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program(), pp2 = fx::sample_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto gsh = gfd_fx::container({vp}, {vregs}, {pp, pp2}, {pregs, pregs});
+    const auto gt = tmp.path() / "gfdtitle", st = tmp.path() / "sarctitle";
+    write_bytes(gt / "content/Common/raw.gsh", gsh);
+    std::vector<uint8_t> bfres(0x80, 0x46);
+    bfres.insert(bfres.end(), gsh.begin(), gsh.end());
+    write_bytes(st / "content/Common/Misc/Misc.szs", sharc_fx::yaz0(sharc_fx::sarc({{"Misc.bfres", bfres}})));
+    write_bytes(st / "content/Common/Misc/Other.szs", sharc_fx::yaz0(std::vector<uint8_t>(300, 9)));  // no shaders
+    // the journal blob the runtime records for (VS, PS1) through GX2SetVertexShader / GX2SetPixelShader
+    const auto journal = tmp.path() / "journal";
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    {
+        const auto g = gfd::find_shaders(gfd_fx::container({vp}, {vregs}, {pp}, {pregs}));
+        pm4::ShaderObject vo{g[0].words, g[0].size_word, g[0].ptr_word}, po{g[1].words, g[1].size_word, g[1].ptr_word};
+        shcache::ShaderSource src;
+        src.vs_regs.assign(pm4::vs_regs(vo).begin(), pm4::vs_regs(vo).end());
+        src.ps_regs.assign(pm4::ps_regs(po).begin(), pm4::ps_regs(po).end());
+        src.vs_program = vp;
+        src.ps_program = pp;
+        src.fetch_program = fetch;
+        shcache::ShaderDiskCache(journal).store_source(shcache::content_key(src.input(), "scanstamp"), src);
+    }
+    auto og = options(gt, tmp.path() / "cg");
+    og.profile.containers = {"gfd"};
+    og.profile.roots = {"content"};
+    og.profile.extensions = {"gsh"};
+    og.profile.key_path = "gx2_struct";
+    og.signatures_from = journal;
+    og.verify_journal = journal;
+    const auto rg = run_scan(og);
+    // the Wind Waker HD profile before: sharcfb + gfd -> the Yaz0 archive's GFD streams are not seen
+    auto ob = options(st, tmp.path() / "cb");
+    ob.profile = og.profile;
+    ob.profile.containers = {"sharcfb", "gfd"};
+    ob.verify_journal = journal;
+    const auto rb = run_scan(ob);
+    check(rb.unique_vs == 0 && rb.unique_ps == 0 && rb.verify_pair_hit == 0, "C7 sharcfb + gfd miss GFD inside Yaz0");
+    auto os = options(st, tmp.path() / "cs");
+    os.profile = og.profile;
+    os.profile.containers = {"sharcfb", "gfd", "sarc_gfd"};
+    os.signatures_from = journal;
+    os.verify_journal = journal;
+    check(validate_profile(os.profile).empty(), "C7 sarc_gfd container accepted");
+    const auto rs = run_scan(os);
+    check(!rs.refused && rs.failures.empty() && rs.archive_errors.empty(), "C7 sarc_gfd scan succeeds");
+    check(rs.sarc_gfd_files == 1 && rs.sarc_gfd_payloads == 1 && rs.sarc_gfd_shaders == 3 && rs.sharc_files == 0 &&
+              rs.sharc_shaders == 0 && rs.sharc_yaz0 == 2 && rs.gfd_files == 0,
+          "C7 GFD found in Yaz0(SARC(bfres)), counted under sarc_gfd, the shader-less szs read cleanly");
+    check(rs.unique_vs == 1 && rs.unique_ps == 2 && rs.vs_translated == 1 && rg.unique_ps == 2,
+          "C7 stages from the archive = the plain gsh control");
+    check(tree(tmp.path() / "cs", "st") == tree(tmp.path() / "cg", "st") && tree(tmp.path() / "cs", "st").size() == 3,
+          "C7 identical stage files (keys and contents) from the nested GFD and from the plain .gsh");
+    check(rs.verify_blobs == 1 && rs.verify_pair_hit == 1 && rs.verify_misses.empty() && rg.verify_pair_hit == 1,
+          "C7 the runtime's struct-path journal pair is a hit from the nested GFD");
+    check(rs.text().find("sarc_gfd files=1 payloads=1 shaders=3") != std::string::npos, "C7 report line");
+    // sarc_gfd alone opens the sharc_extensions files too; a file also in the gfd extension list is walked once
+    write_bytes(st / "content/Both/b.pack", sharc_fx::sarc({{"x.bfres", bfres}}));
+    auto o2 = options(st, tmp.path() / "c2");
+    o2.profile = og.profile;
+    o2.profile.containers = {"gfd", "sarc_gfd"};
+    o2.profile.roots = {"content/Both"};
+    o2.profile.extensions = {"pack"};
+    const auto r2 = run_scan(o2);
+    check(r2.sarc_gfd_shaders == 3 && r2.gfd_shaders == 0 && r2.unique_ps == 2 && r2.unique_vs == 1,
+          "C7 a file in both lists is searched once (by the archive walk)");
+    const auto parsed = parse_profile("[shader_scan]\ncontainers = [\"sharcfb\", \"gfd\", \"sarc_gfd\"]\n"
+                                      "roots = [\"content\"]\nkey_path = \"gx2_struct\"\n");
+    check(parsed.profile && validate_profile(*parsed.profile).empty(), "C7 [shader_scan] text with sarc_gfd");
+}
+
 // gzip-wrapped resource pack (`*.pack.gz`: a TMPK-style table, then GX2 shader files): found only when the
 // profile names the "gzip" compression; the decompressed bytes dedupe against a raw copy; damage is reported.
 std::vector<uint8_t> gzip_bytes(const std::vector<uint8_t>& raw) {
@@ -1821,6 +1899,7 @@ int main(int argc, char** argv) {
     C2_rpx_gfd_container();
     C4_gzip_pack();
     C5_sharcfb_container();
+    C7_sarc_gfd_container();
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();

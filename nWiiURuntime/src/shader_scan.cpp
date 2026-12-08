@@ -233,7 +233,7 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
-        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "sharcfb") {
+        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "sharcfb" && c != "sarc_gfd") {
             return "unknown container kind '" + c + "'";
         }
     }
@@ -324,6 +324,10 @@ std::string Report::text() const {
     if (sharc_files != 0 || sharc_payloads != 0 || sharc_errors != 0) {
         o << "sharcfb files=" << sharc_files << " shaders=" << sharc_shaders << " payloads=" << sharc_payloads
           << " yaz0=" << sharc_yaz0 << " sarc=" << sharc_sarc << " damaged=" << sharc_errors << "\n";
+    }
+    if (sarc_gfd_files != 0 || sarc_gfd_shaders != 0) {
+        o << "sarc_gfd files=" << sarc_gfd_files << " payloads=" << sarc_gfd_payloads
+          << " shaders=" << sarc_gfd_shaders << "\n";
     }
     o << "stages vs=" << vs_stages << " ps=" << ps_stages << " other=" << other_stages
       << " unique_vs=" << unique_vs << " unique_ps=" << unique_ps
@@ -430,6 +434,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
     const bool want_sharc = contains(opt.profile.containers, "sharcfb");
+    const bool want_sarc_gfd = contains(opt.profile.containers, "sarc_gfd");
     const std::vector<std::string> sharc_exts = opt.profile.sharc_extensions.empty()
                                                     ? std::vector<std::string>{"sharcfb", "sarc", "szs", "pack"}
                                                     : opt.profile.sharc_extensions;
@@ -445,7 +450,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
             const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
             if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(it->path());
-            if (want_sharc) {
+            if (want_sharc || want_sarc_gfd) {
                 // SHARCFB / Yaz0 / SARC carry their own framing: no lz / gzip wrapper, no compression gate
                 const auto dot = name.rfind('.');
                 if (dot != std::string::npos && contains(sharc_exts, name.substr(dot + 1))) sharc_set.insert(it->path());
@@ -672,11 +677,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 bytes = std::move(*d);
             }
             g.key = bytes_key(bytes);
-            if (gfd_set.count(f) != 0) g.shaders = gfd::find_shaders(bytes);
-            if (sharc_set.count(f) != 0) {
+            const bool archive = sharc_set.count(f) != 0;
+            // sarc_gfd walks the archive's GFD streams itself (top level included): no second raw search
+            if (gfd_set.count(f) != 0 && !(archive && want_sarc_gfd)) g.shaders = gfd::find_shaders(bytes);
+            if (archive) {
                 g.sharc = true;
                 const size_t before = g.shaders.size();
-                sharc::collect(bytes, g.shaders, g.sharc_stats);
+                sharc::collect(bytes, g.shaders, g.sharc_stats, 0, {.sharcfb = want_sharc, .gfd = want_sarc_gfd});
                 g.sharc_shaders = g.shaders.size() - before;
             }
         });
@@ -698,9 +705,14 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                     rep.archive_errors.push_back(g.name + ": " + std::to_string(g.sharc_stats.errors) +
                                                  " damaged Yaz0 / SARC level(s)");
                 }
-                if (g.sharc_shaders != 0) {
+                if (g.sharc_shaders > g.sharc_stats.gfd_shaders) {
                     ++rep.sharc_files;
-                    rep.sharc_shaders += g.sharc_shaders;
+                    rep.sharc_shaders += g.sharc_shaders - g.sharc_stats.gfd_shaders;
+                }
+                if (g.sharc_stats.gfd_shaders != 0) {
+                    ++rep.sarc_gfd_files;
+                    rep.sarc_gfd_payloads += g.sharc_stats.gfd_payloads;
+                    rep.sarc_gfd_shaders += g.sharc_stats.gfd_shaders;
                 }
             }
             if (g.shaders.empty()) continue;
