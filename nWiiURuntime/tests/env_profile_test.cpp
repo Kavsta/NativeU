@@ -799,7 +799,7 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 45, "tphd: the 45 rows of the zelda line (73b0f06)");
+    test::require(v.size() == 48, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd)");
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -841,6 +841,14 @@ void test_tphd() {
     for (const char* k : {"NWIIU_GMEM_FAST", "NWIIU_SURFACE_COPY_TABLE", "NWIIU_SCAN_COPY_TABLE",
                           "NWIIU_SCAN_COPY_FAST", "NWIIU_RT_SNAPSHOT_GPU", "NWIIU_APERTURE_FAST"}) {
         test::require(has(v, k, "1"), std::string("tphd: exact speed gate ") + k);
+    }
+    // tphd-play2 6dbbccd: the shipped pipeline list switches (as Color Splash).
+    test::require(has(v, "NWIIU_SHADER_LIST", "1") && has(v, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      has(v, "NWIIU_SHADER_PREWARM_THREADS", "auto"),
+                  "tphd: shipped pipeline list + optimiser cache + prewarm threads");
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_SHADER_LIST", "1"),
+                      "the shader list stays out of the WWHD profiles");
     }
     test::require(has(v, "NWIIU_NATIVE_CHAIN", "2") && has(v, "NWIIU_BLOCK_CHAIN", "1"),
                   "tphd: chained runner switches");

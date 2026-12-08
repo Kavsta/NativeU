@@ -51,7 +51,7 @@ signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
 gates      = "raster,formats"
 allow      = "configs/tphd-eu-v81/live-allow.tsv"
 
-# NWIIU_PROFILE=tphd (rows moved unchanged from the zelda line's env_profile.h, 73b0f06).
+# NWIIU_PROFILE=tphd (rows moved unchanged from the zelda line's env_profile.h, 73b0f06 + 6dbbccd).
 [env_profile.tphd]
 # tphd 2026-12-07 (box 3 bring-up runs): the wwhd rendering gates as the starting point ...
 NWIIU_IDLE_SKIP = "1"
@@ -129,3 +129,9 @@ NWIIU_APERTURE_FAST = "1"
 # title. On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
 NWIIU_NATIVE_CHAIN = "2"
 NWIIU_BLOCK_CHAIN = "1"
+# tphd-play2 2026-12-08: the shipped pipeline list ([shader_list] above) + first-launch scan + SPIR-V
+# optimiser cache, as the Color Splash profile; prewarm workers = every core. `=0` opts out; a title
+# config without a list = no-op. Gate (pm_shadergate, empty allowlist): cold + warm PASS, 148/148.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
