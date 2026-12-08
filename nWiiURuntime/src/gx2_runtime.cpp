@@ -10,6 +10,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_sampler_init.h"
+#include "runtime/gx2_context_regs.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
@@ -3795,6 +3796,10 @@ runtime.register_handler(
                                       MemoryAccess::read);
             }
             state_.context_state_address = cpu.gpr[3];
+            // tphdgfx NWIIU_CONTEXT_REGS: reload the context's shadowed render state.
+            if (context_regs_enabled()) {
+                context_shadow_.activate(cpu.gpr[3], state_);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5871,6 +5876,9 @@ runtime.register_handler(
 
             auto pending = state_;
             apply_default_state(pending);
+            if (context_regs_enabled()) {
+                gx2ctx::default_latte_mirrors(pending);  // GX2SetDefaultState's CB registers
+            }
             pending.context_setup = {true, {address, flags}};
 
             clear_range(memory_, address, kContextStateSize, cpu.pc);
@@ -5887,7 +5895,13 @@ runtime.register_handler(
                 write_be32(memory_, address + kContextDisplayListSizeOffset, 8,
                            cpu.pc);
             }
-            state_ = pending;
+            if (context_regs_enabled()) {
+                context_shadow_.setup(address, state_);  // leave the old context first
+                state_ = pending;
+                context_shadow_.setup(address, state_);  // the new one holds the defaults
+            } else {
+                state_ = pending;
+            }
             return HleAction::return_to_lr;
         });
     // Reg variants apply the Latte register word (payload copied for

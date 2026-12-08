@@ -506,6 +506,12 @@ target_link_libraries(kpad_pro_test PRIVATE nwiiu_runtime)
 target_include_directories(kpad_pro_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME kpad_pro_test COMMAND kpad_pro_test)
 
+# tphdgfx NWIIU_CONTEXT_REGS: GX2 context-state register shadowing (gate via the test override)
+add_executable(gx2_context_regs_test tests/gx2_context_regs_test.cpp)
+target_link_libraries(gx2_context_regs_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_context_regs_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_context_regs_test COMMAND gx2_context_regs_test)
+
 add_executable(cafe_offline_stubs_test tests/cafe_offline_stubs_test.cpp)
 target_link_libraries(cafe_offline_stubs_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_offline_stubs_test PRIVATE ../nWiiUAnalyzer/tests)

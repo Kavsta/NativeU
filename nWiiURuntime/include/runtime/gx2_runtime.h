@@ -14,6 +14,7 @@
 #include <vector>
 #include <utility>
 #include <cstdint>
+#include <cstdlib>
 
 namespace nwii::runtime {
 class CafeRuntime;
@@ -224,6 +225,10 @@ struct Gx2State {
     bool operator==(const Gx2State&) const = default;
 };
 
+}  // namespace nwii::runtime
+#include "runtime/gx2_context_regs.h"  // tphdgfx: needs Gx2State (above)
+namespace nwii::runtime {
+
 enum class Gx2Event {
     clear_color,
     draw,
@@ -400,7 +405,21 @@ public:
         return std::exchange(pending_texture_recheck_, false);
     }
 
+    // tphdgfx NWIIU_CONTEXT_REGS (gx2_context_regs.h); tests read the shadow.
+    const gx2ctx::Shadow& context_shadow() const { return context_shadow_; }
+    static bool context_regs_enabled() {
+        const int o = context_regs_override();
+        if (o >= 0) return o != 0;
+        static const bool on = gx2ctx::enabled_from(std::getenv("NWIIU_CONTEXT_REGS"));
+        return on;
+    }
+    static int& context_regs_override() {
+        static int value = -1;
+        return value;
+    }
+
 private:
+    gx2ctx::Shadow context_shadow_;
     enum class PreparedCommand : uint8_t {
         generic, vertex_shader, pixel_shader, fetch_shader,
         vertex_uniforms, pixel_uniforms, vertex_block, pixel_block,
