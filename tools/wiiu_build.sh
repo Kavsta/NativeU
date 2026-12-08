@@ -1,0 +1,261 @@
+#!/bin/bash
+# wiiu_build.sh - ONE standard way to build the Wii U recompiler (tools + tests + per-title native runner) on the build Mac.
+# Generic tooling, no game content. Laptop side (this script) + build-Mac side (the same script, run as `__r ...`).
+#
+#   tools/wiiu_build.sh install                              push this script + wiiu_build_helper.py to the build Mac (content-addressed dir, never overwritten)
+#   tools/wiiu_build.sh status [TITLE]                       disk, lock holder, per-title tree / identity / last result
+#   tools/wiiu_build.sh adopt TITLE --src DIR [--tools DIR] [--native DIR] [--export DIR]
+#                                                            register an EXISTING configured tree (its objects are reused, nothing is moved or copied)
+#   tools/wiiu_build.sh build TITLE [--ref REF] [--repo DIR] [--tests SET] [--no-native] [--allow-shard-rebuild]
+#                                   [--ship] [--detach] [--prune] [--dry-run] [--old-manifest FILE]
+#         TITLE  pm | wwhd | tphd            REF  any commit of the repo (default HEAD; the COMMITTED tree is built, not the working tree)
+#         SET    full | pm | quick | none | re:REGEX   (default quick; run `full` before you report green)
+#   tools/wiiu_build.sh wait JOB                             follow a detached job's log to its end
+#   tools/wiiu_build.sh ship TITLE [--to box3]               send the last stripped binary to box 3 as bin/TITLE-native-SHA8 (sha verified)
+#
+# Environment (no hosts are stored in the repo):
+#   WB_B2     ssh arguments of the build Mac,   e.g. "-p PORT user@host"        (required)
+#   WB_BOX3   ssh arguments of the run box,     e.g. "-p PORT user@host"        (for ship)
+#   WB_ROOT   build root on the build Mac, relative to $HOME   (default wiiu/wb)
+#   WB_BIN3   binary dir on box 3 relative to $HOME             (default wiiu/bin)
+#   WB_FLOOR_GB  free-disk floor on the build Mac (default 10)   WB_JOBS  make/ninja jobs (default 6)
+#
+# Rules it enforces: ONE build at a time (flock, no stale locks); sources move by overlay of changed files only, every member and the whole
+# resulting tree verified by sha256 against the ref's manifest; shard objects are reused (a change of the generator / the shard header closure /
+# the export is a SHARD IDENTITY change and needs --allow-shard-rebuild); disk guard before every phase; STOP file ($WB/STOP) honoured.
+set -uo pipefail
+SELF="${BASH_SOURCE[0]}"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+HELPER="$HERE/wiiu_build_helper.py"
+WBR="${WB_ROOT:-wiiu/wb}"
+SSHO="-o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=8 -T"
+
+die() { echo "wiiu_build: $*" >&2; exit "${2:-2}"; }
+hp() { python3 -I "$HELPER" "$@"; }
+jget() { python3 -I -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+
+# ============================================================ build-Mac side (__r ...)
+if [ "${1:-}" = "__r" ]; then
+  shift; CMD="${1:?}"; shift
+  export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin
+  WB="$HOME/$WBR"; mkdir -p "$WB/state" "$WB/logs" "$WB/in" "$WB/bin"
+  FLOOR="${WB_FLOOR_GB:-10}"; JOBS="${WB_JOBS:-6}"
+  free_gb() { df -k "$HOME" | awk 'NR==2{printf "%d", $4/1048576}'; }
+  title_defaults() {   # export dir name, cmake target prefix
+    case "$1" in pm) EXPORT_NAME=color-splash; PREFIX=paper-mario-color-splash;; wwhd) EXPORT_NAME=wwhd; PREFIX=wwhd;;
+      tphd) EXPORT_NAME=tphd; PREFIX=tphd;; *) die "unknown title $1 (pm|wwhd|tphd)";; esac
+  }
+  load_conf() {        # sets SRC TOOLS NATIVE EXPORT EXPORT_NAME PREFIX
+    title_defaults "$1"
+    SRC="$WB/src"; TOOLS="$WB/build/tools"; NATIVE="$WB/build/$1"; EXPORT="$WB/export/$EXPORT_NAME"
+    [ -f "$WB/state/$1.conf" ] && . "$WB/state/$1.conf"
+    EXE="$NATIVE/$PREFIX-native"
+  }
+  case "$CMD" in
+  status)
+    echo "free_gb=$(free_gb) floor_gb=$FLOOR root=$WB script=$(basename "$HERE")"
+    echo "lock=$(tr '\n' ' ' < "$WB/lock" 2>/dev/null)"; [ -e "$WB/STOP" ] && echo "STOP=present"
+    for t in ${1:-pm wwhd tphd}; do
+      load_conf "$t"
+      echo "[$t] src=$SRC tree=$(cat "$SRC/.wb/TREE" 2>/dev/null || echo none) native=$NATIVE export=$EXPORT"
+      echo "[$t] gen=$(cat "$WB/state/$t.gen" 2>/dev/null || echo none) last=$(tr '\n' ' ' < "$WB/state/$t.last" 2>/dev/null)"
+    done ;;
+  manifest)   # print the stored source manifest of TITLE (for the overlay base)
+    load_conf "$1"; cat "$SRC/.wb/manifest.tsv" 2>/dev/null || true ;;
+  adopt)      # TITLE SRC [TOOLS NATIVE EXPORT]
+    t="$1"; load_conf "$t"; SRC="${2:?}"; TOOLS="${3:-$SRC/build}"; NATIVE="${4:-$SRC/build/$EXPORT_NAME}"; EXPORT="${5:-$SRC/export/$EXPORT_NAME}"
+    [ -f "$TOOLS/CMakeCache.txt" ] || die "no CMakeCache.txt in $TOOLS"
+    [ -f "$NATIVE/CMakeCache.txt" ] || echo "note: $NATIVE not configured (first native build will configure it, a FULL shard build)"
+    printf 'SRC=%s\nTOOLS=%s\nNATIVE=%s\nEXPORT=%s\n' "$SRC" "$TOOLS" "$NATIVE" "$EXPORT" > "$WB/state/$t.conf"
+    python3 -I "$HERE/wiiu_build_helper.py" adopt --src "$SRC"
+    python3 -I "$HERE/wiiu_build_helper.py" genid --src "$SRC" --export "$EXPORT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"
+    echo "adopted $t: gen=$(cat "$WB/state/$t.gen")" ;;
+  submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) SHIP   (overlay tar.zst on stdin) -> detached job
+    t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"
+    load_conf "$t"; [ -e "$WB/STOP" ] && die "STOP file present ($WB/STOP)" 3
+    job="$(date +%Y%m%d-%H%M%S)-$t"; ov="$WB/in/$job.ov.tar"
+    zstd -dc > "$ov" || die "overlay stream failed"
+    log="$WB/logs/$job.log"; : > "$log"
+    pid="$(python3 -I "$HERE/wiiu_build_helper.py" spawn --log "$log" -- bash "$HERE/wiiu_build.sh" __r runlocked "$t" "$job" "$tests" "$native" "$allow" "$prune")"
+    echo "JOB $job pid=$pid" ;;
+  tail)       # JOB OFFSET
+    f="$WB/logs/$1.log"; off="${2:-0}"; size=$(stat -f %z "$f"); tail -c +$((off+1)) "$f"; echo "@@OFFSET $size"
+    grep -q '^WB-DONE ' "$f" && echo "@@DONE $(grep '^WB-DONE ' "$f" | tail -1)" ;;
+  last)       # TITLE
+    cat "$WB/state/$1.last" ;;
+  runlocked)  # TITLE JOB ...: take the flock (wait up to WB_LOCK_WAIT s), then run; a busy lock ends the job loudly
+    python3 -I "$HERE/wiiu_build_helper.py" lockrun --lock "$WB/lock" --wait "${WB_LOCK_WAIT:-600}" --info "$1 job=$2" -- bash "$HERE/wiiu_build.sh" __r run "$@"
+    rc=$?; [ $rc = 4 ] && echo "WB-DONE rc=4 job=$2 (lock busy: another build holds $WB/lock)"; exit $rc ;;
+  run)        # runs under the lock, detached
+    t="$1"; job="$2"; tests="$3"; native="$4"; allow="$5"; prune="$6"
+    load_conf "$t"; ov="$WB/in/$job.ov.tar"; T0=$SECONDS; PH=""
+    say() { echo "$(date +%T) wb[$t]: $*"; }
+    phase() { PH="$1"; P0=$SECONDS; say "== $1"; }
+    pend() { say "-- $PH done $((SECONDS-P0))s"; TIMES="${TIMES:-} $PH=$((SECONDS-P0))s"; }
+    fin() { say "TOTAL $((SECONDS-T0))s"; echo "WB-DONE rc=$1 job=$job"; exit "$1"; }
+    guard() { [ -e "$WB/STOP" ] && { say "STOP file: aborting"; fin 3; }
+              f=$(free_gb); [ "$f" -ge $((FLOOR+$1)) ] || { say "DISK GUARD: free ${f} GB < floor $FLOOR + need $1 GB for $PH"; fin 5; }; }
+    export PKG_CONFIG_PATH="$(brew --prefix shaderc 2>/dev/null)/lib/pkgconfig"
+    say "job $job tests=$tests native=$native allow_shard_rebuild=$allow free=$(free_gb)GB src=$SRC"
+    H="python3 -I $HERE/wiiu_build_helper.py"
+    # ---- identity check BEFORE touching the tree
+    phase identity; guard 1
+    mkdir -p "$SRC"; [ -f "$SRC/.wb/manifest.tsv" ] || { say "SRC has no manifest: fresh tree (or run adopt)"; }
+    NEWGEN="$($H genid --src "$SRC" --overlay "$ov" --export "$EXPORT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
+    OLDGEN="$(cat "$WB/state/$t.gen" 2>/dev/null || echo none)"
+    say "shard identity: recorded=$OLDGEN new=$NEWGEN"
+    FRESH=0; [ -f "$NATIVE/CMakeCache.txt" ] || FRESH=1
+    if [ "$native" = 1 ] && [ "$FRESH" = 0 ] && [ "$OLDGEN" != "$NEWGEN" ]; then
+      if [ "$OLDGEN" = none ]; then say "REFUSED: $NATIVE exists but has no recorded identity; run 'adopt' (or pass --allow-shard-rebuild to rebuild it)"; [ "$allow" = 1 ] || fin 6; fi
+      if [ "$allow" != 1 ]; then say "REFUSED: SHARD IDENTITY CHANGED (generator / shard header closure / export): ALL shards would rebuild. Pass --allow-shard-rebuild if intended"; fin 6; fi
+      say "shard rebuild allowed (in place, disk-neutral)"
+    fi
+    pend
+    # ---- sources
+    phase apply; guard 1
+    $H apply --src "$SRC" --overlay "$ov" $([ "$prune" = 1 ] && echo --prune) || { say "APPLY FAILED"; fin 7; }
+    pend
+    # ---- tools + tests build
+    phase configure-tools
+    if [ ! -f "$TOOLS/CMakeCache.txt" ]; then
+      guard 3; mkdir -p "$TOOLS"
+      cmake -S "$SRC" -B "$TOOLS" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix)" > "$WB/logs/$job.cfg-tools.log" 2>&1 || { say "configure failed, see $WB/logs/$job.cfg-tools.log"; fin 8; }
+    else say "tools dir configured"; fi
+    pend
+    phase tools-build; guard 1
+    nice -n 10 cmake --build "$TOOLS" -j"$JOBS" > "$WB/logs/$job.tools.log" 2>&1; rc=$?
+    say "tools build rc=$rc TUs=$(grep -c 'Building CXX' "$WB/logs/$job.tools.log")"
+    [ $rc = 0 ] || { grep -E 'error|FAILED' "$WB/logs/$job.tools.log" | head -20; fin 9; }
+    pend
+    CT="n/a"
+    if [ "$tests" != none ]; then
+      phase "ctest($tests)"
+      read -r -a TA <<< "$($H testargs "$tests")"
+      nice -n 10 ctest --test-dir "$TOOLS" -j"$JOBS" --output-on-failure ${TA[@]+"${TA[@]}"} > "$WB/logs/$job.ctest.log" 2>&1; rc=$?
+      CT="$(grep -E 'tests passed|tests failed' "$WB/logs/$job.ctest.log" | tr -s ' ')"; say "ctest rc=$rc: $CT"
+      grep -E '\(Failed\)|\(Subprocess|\(Timeout\)' "$WB/logs/$job.ctest.log" | head -10
+      pend
+      [ $rc = 0 ] || fin 10
+    fi
+    SHA=""; SIZE=""; TUS=""
+    if [ "$native" = 1 ]; then
+      phase native; guard $([ "$FRESH" = 1 ] && echo 6 || echo 2)
+      [ -f "$EXPORT/program.cmake" ] || { say "export missing: $EXPORT/program.cmake (stream the export first; see docs/wiiu-build.md)"; fin 11; }
+      if [ "$FRESH" = 1 ]; then
+        say "FRESH native dir: full shard build"; mkdir -p "$NATIVE"
+        cmake -S "$SRC" -B "$NATIVE" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+          -DNWIIU_GENERATED_PROGRAM="$EXPORT" -DNWIIU_GENERATED_PREFIX="$PREFIX" > "$WB/logs/$job.cfg-native.log" 2>&1 || { say "configure failed"; fin 8; }
+      fi
+      nice -n 15 cmake --build "$NATIVE" --target "$PREFIX-native" -j"$JOBS" > "$WB/logs/$job.native.log" 2>&1; rc=$?
+      TUS="$(grep -c 'Building CXX' "$WB/logs/$job.native.log")"; say "native rc=$rc TUs=$TUS"
+      [ $rc = 0 ] || { grep -E 'error|FAILED' "$WB/logs/$job.native.log" | head -20; fin 12; }
+      pend
+      phase strip
+      strip -x "$EXE" && SHA="$(shasum -a 256 "$EXE" | cut -d' ' -f1)"; SIZE="$(stat -f %z "$EXE")"
+      say "stripped in place: sha256=$SHA size=$SIZE"; pend
+      echo "$NEWGEN" > "$WB/state/$t.gen"
+    else echo "$NEWGEN" > "$WB/state/$t.gen.tools-only"; fi
+    {
+      echo "JOB=$job"; echo "TREE=$(cat "$SRC/.wb/TREE")"; echo "GEN=$NEWGEN"; echo "EXE=$EXE"; echo "SHA256=$SHA"; echo "SIZE=$SIZE"
+      echo "CTEST=$CT"; echo "NATIVE_TUS=$TUS"; echo "TIMES=$TIMES"; echo "FREE_GB=$(free_gb)"
+    } > "$WB/state/$t.last"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date +%FT%T)" "$t" "$(cat "$SRC/.wb/TREE")" "${SHA:0:8}" "$CT" "$TIMES" >> "$WB/logs/index.tsv"
+    say "result: $(tr '\n' ' ' < "$WB/state/$t.last")"
+    fin 0 ;;
+  *) die "unknown remote command $CMD" ;;
+  esac
+  exit 0
+fi
+
+# ============================================================ laptop side
+[ $# -ge 1 ] || { sed -n 2,28p "$SELF"; exit 2; }
+SUB="$1"; shift
+V="$(cat "$SELF" "$HELPER" | shasum -a 256 | cut -c1-8)"
+need_b2() { [ -n "${WB_B2:-}" ] || die "set WB_B2 (ssh arguments of the build Mac)"; }
+rcall() {   # one remote action per ssh call
+  need_b2
+  local a=""; for x in "$@"; do a="$a $(printf '%q' "$x")"; done
+  # shellcheck disable=SC2086
+  ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r$a"
+}
+ensure_installed() {
+  need_b2
+  # shellcheck disable=SC2086
+  if ssh $SSHO $WB_B2 "test -f \$HOME/$WBR/bin/$V/wiiu_build.sh" 2>/dev/null; then return 0; fi
+  echo "wiiu_build: installing version $V on the build Mac"
+  # shellcheck disable=SC2086
+  ssh $SSHO $WB_B2 "mkdir -p \$HOME/$WBR/bin/$V" || die "mkdir failed"
+  # shellcheck disable=SC2086
+  cat "$SELF" | ssh $SSHO $WB_B2 "cat > \$HOME/$WBR/bin/$V/wiiu_build.sh" || die "push failed"
+  # shellcheck disable=SC2086
+  cat "$HELPER" | ssh $SSHO $WB_B2 "cat > \$HOME/$WBR/bin/$V/wiiu_build_helper.py" || die "push failed"
+}
+follow() {  # JOB -> exit code of the job
+  local job="$1" off=0 out rc=""
+  while :; do
+    out="$(rcall tail "$job" "$off")" || { echo "wiiu_build: ssh dropped; re-run: wiiu_build.sh wait $job" >&2; return 20; }
+    echo "$out" | grep -v '^@@' ; off="$(echo "$out" | sed -n 's/^@@OFFSET //p' | tail -1)"
+    rc="$(echo "$out" | sed -n 's/^@@DONE WB-DONE rc=\([0-9]*\).*/\1/p' | tail -1)"
+    [ -n "$rc" ] && return "$rc"; sleep "${WB_POLL:-10}"
+  done
+}
+
+case "$SUB" in
+install) ensure_installed; echo "installed $V" ;;
+status) ensure_installed; rcall status "$@" ;;
+adopt) T="${1:?title}"; shift; SRC=""; TL=""; NT=""; EX=""
+  while [ $# -gt 0 ]; do case "$1" in --src) SRC="$2";; --tools) TL="$2";; --native) NT="$2";; --export) EX="$2";; *) die "bad arg $1";; esac; shift 2; done
+  [ -n "$SRC" ] || die "adopt needs --src"; ensure_installed; rcall adopt "$T" "$SRC" "$TL" "$NT" "$EX" ;;
+wait) ensure_installed; follow "${1:?job}"; exit $? ;;
+ship)
+  T="${1:?title}"; shift; [ -n "${WB_BOX3:-}" ] || die "set WB_BOX3"; ensure_installed
+  BIN3="${WB_BIN3:-wiiu/bin}"
+  eval "$(rcall last "$T" | sed 's/^\([A-Z0-9_]*\)=\(.*\)$/L_\1="\2"/')"
+  [ -n "${L_SHA256:-}" ] || die "no stripped binary recorded for $T (build with native first)"
+  NAME="$T-native-${L_SHA256:0:8}"
+  # shellcheck disable=SC2086
+  if ssh $SSHO $WB_BOX3 "test -f \$HOME/$BIN3/$NAME.verified"; then echo "box 3 already has $BIN3/$NAME (verified)"; exit 0; fi
+  # shellcheck disable=SC2086
+  FREE3="$(ssh $SSHO $WB_BOX3 "df -k \$HOME | awk 'NR==2{printf \"%d\", \$4/1048576}'")"
+  NEEDG=$(( (L_SIZE / 1073741824) + 1 )); [ "$FREE3" -ge $(( ${WB_FLOOR3_GB:-9} + NEEDG )) ] || die "box 3 disk guard: free ${FREE3} GB < floor ${WB_FLOOR3_GB:-9} + $NEEDG GB"
+  T0=$SECONDS; mkdir -p "${WB_LOCAL_TMP:-${TMPDIR:-/tmp}/wiiu_build}"; CNT="${WB_LOCAL_TMP:-${TMPDIR:-/tmp}/wiiu_build}/ship-$T.bytes"
+  echo "wiiu_build: shipping $NAME ($L_SIZE bytes) b2 -> laptop -> box 3 (gzip)"
+  # shellcheck disable=SC2086
+  ssh $SSHO $WB_B2 "gzip -1 -c $(printf '%q' "$L_EXE")" | tee >(wc -c > "$CNT") | ssh $SSHO $WB_BOX3 "mkdir -p \$HOME/$BIN3 && gzip -dc > \$HOME/$BIN3/$NAME" || die "transfer failed"
+  # shellcheck disable=SC2086
+  sleep 1
+  GOT="$(ssh $SSHO $WB_BOX3 "shasum -a 256 \$HOME/$BIN3/$NAME" | cut -d' ' -f1)"
+  if [ "$GOT" = "$L_SHA256" ]; then
+    # shellcheck disable=SC2086
+    ssh $SSHO $WB_BOX3 "chmod +x \$HOME/$BIN3/$NAME && echo $L_SHA256 > \$HOME/$BIN3/$NAME.verified"
+    echo "SHIPPED $BIN3/$NAME sha verified, wire bytes $(tr -d ' ' < "$CNT"), $((SECONDS-T0))s"
+  else die "SHA MISMATCH on box 3 ($GOT != $L_SHA256): $BIN3/$NAME is NOT trustworthy (no .verified marker written)" 3; fi ;;
+build)
+  T="${1:?title}"; shift
+  REF=HEAD; REPO=""; TESTS=quick; NATIVE=1; ALLOW=0; SHIP=0; DETACH=0; PRUNE=0; DRY=0; OLDM=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --ref) REF="$2"; shift 2;; --repo) REPO="$2"; shift 2;; --tests) TESTS="$2"; shift 2;; --no-native) NATIVE=0; shift;;
+    --allow-shard-rebuild) ALLOW=1; shift;; --ship) SHIP=1; shift;; --detach) DETACH=1; shift;; --prune) PRUNE=1; shift;;
+    --dry-run) DRY=1; shift;; --old-manifest) OLDM="$2"; shift 2;; *) die "bad arg $1";; esac; done
+  [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel)"
+  COMMIT="$(git -C "$REPO" rev-parse --verify "$REF^{commit}")" || die "bad ref"
+  TREE="$(git -C "$REPO" rev-parse "$COMMIT^{tree}")"
+  bad="$(git -C "$REPO" ls-tree -r --name-only "$COMMIT" | grep -Ei '^work/|(^|/)(dump|out_)[^/]*/|\.(rpx|rpl|wua|wud|wux|wup|spv|metallib)$' || true)"
+  [ -z "$bad" ] || { echo "REFUSED: game-derived looking paths in $COMMIT:" >&2; echo "$bad" | head >&2; exit 3; }
+  W="${WB_LOCAL_TMP:-${TMPDIR:-/tmp}/wiiu_build}/$T"; mkdir -p "$W"   # reused per title, files overwritten
+  if [ -z "$OLDM" ]; then ensure_installed; rcall manifest "$T" > "$W/old.tsv" || die "cannot read the remote manifest"; OLDM="$W/old.tsv"; fi
+  [ -s "$OLDM" ] || echo "wiiu_build: remote tree has no manifest: sending the full tree"
+  git -C "$REPO" archive "$COMMIT" | hp overlay --old "$OLDM" --tar - --out "$W/ov.tar" --tree-id "${COMMIT:0:10}-${TREE:0:10}" > "$W/ov.json" || die "overlay failed"
+  zstd -q -3 -f "$W/ov.tar" -o "$W/ov.tar.zst"
+  echo "wiiu_build: commit ${COMMIT:0:10} tree ${TREE:0:10}: $(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print("%d files, %d added, %d modified, %d stale, %d content bytes" % (d["files"],d["added"],d["modified"],d["stale"],d["bytes"]))' "$W/ov.json"); upload $(stat -f %z "$W/ov.tar.zst") bytes (zstd)"
+  [ "$DRY" = 1 ] && { echo "dry-run: stop before upload (overlay in $W)"; exit 0; }
+  ensure_installed
+  # shellcheck disable=SC2086
+  OUT="$(ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
+  echo "$OUT"; JOB="$(echo "$OUT" | sed -n 's/^JOB \([^ ]*\).*/\1/p')"; [ -n "$JOB" ] || die "no job id"
+  [ "$DETACH" = 1 ] && { echo "detached; follow with: tools/wiiu_build.sh wait $JOB"; exit 0; }
+  follow "$JOB"; RC=$?
+  [ $RC = 0 ] && [ "$SHIP" = 1 ] && [ "$NATIVE" = 1 ] && exec "$SELF" ship "$T"
+  exit $RC ;;
+*) sed -n 2,28p "$SELF"; exit 2 ;;
+esac
