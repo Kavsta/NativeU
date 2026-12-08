@@ -61,18 +61,24 @@ inline bool parse_yield(const char* value) {
 }
 
 // NWIIU_RENDER_THREAD_RING: slots in the command ring. Default 256; a value
-// is clamped to 64..4096 (each slot holds a GX2 state copy, ~12.5 KB). With
-// NWIIU_RENDER_THREAD_FRAMES=1 the ring bounds how far the render thread may
-// lag, so it must hold a whole frame of commands to overlap one.
+// is clamped to 64..kMaxRingSlots (each slot holds a GX2 state copy, ~12.5 KB).
+// With NWIIU_RENDER_THREAD_FRAMES=1 the ring bounds how far the render thread
+// may lag, so it must hold a whole frame of commands to overlap one.
+// wwhdperf 2026-12-08: the limit was 4096; a title whose display lists replay
+// ~4700 draws per frame in one burst (sailing scenes) filled it and the guest
+// waited for one free slot per command (`Ring::begin` ~20 % of the guest host
+// thread) while the render thread idled later in the frame. 16384 slots
+// (~200 MB) is the new ceiling; the default is unchanged.
+inline constexpr size_t kMaxRingSlots = 16384;
 inline size_t parse_ring_slots(const char* value, size_t fallback = 256) {
     if (value == nullptr || *value == 0) return fallback;
     size_t slots = 0;
     for (const char* c = value; *c != 0; ++c) {
         if (*c < '0' || *c > '9') return fallback;
         slots = slots * 10 + static_cast<size_t>(*c - '0');
-        if (slots > 1u << 20) return 4096;
+        if (slots > 1u << 20) return kMaxRingSlots;
     }
-    return slots < 64 ? 64 : slots > 4096 ? 4096 : slots;
+    return slots < 64 ? 64 : slots > kMaxRingSlots ? kMaxRingSlots : slots;
 }
 
 inline void cpu_relax() {

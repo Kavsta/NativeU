@@ -641,7 +641,23 @@ static void test_parse_ring_slots() {
     test::require(rt::parse_ring_slots("") == 256, "empty keeps the default");
     test::require(rt::parse_ring_slots("2048") == 2048, "a plain number is taken");
     test::require(rt::parse_ring_slots("8") == 64, "clamped up to 64");
-    test::require(rt::parse_ring_slots("99999999999999999999") == 4096, "clamped down to 4096");
+    test::require(rt::parse_ring_slots("99999999999999999999") == rt::kMaxRingSlots &&
+                      rt::kMaxRingSlots == 16384,
+                  "clamped down to the 16384 ceiling");
+    // wwhdperf: values between the old 4096 limit and the new ceiling are taken
+    test::require(rt::parse_ring_slots("4096") == 4096 && rt::parse_ring_slots("8192") == 8192 &&
+                      rt::parse_ring_slots("16384") == 16384 && rt::parse_ring_slots("20000") == 16384,
+                  "4096 / 8192 / 16384 taken, larger clamped");
+    {
+        rt::Ring<int> deep(rt::parse_ring_slots("8192"));
+        test::require(deep.capacity() == 8192, "an 8192-slot ring holds 8192 commands");
+        for (int i = 0; i < 8192; ++i) {
+            deep.begin() = i;
+            deep.commit();
+        }
+        test::require(deep.submitted() == 8192 && deep.completed() == 0,
+                      "8192 commands queue without a consumer (no back pressure below capacity)");
+    }
     test::require(rt::parse_ring_slots("2k") == 256, "junk keeps the default");
     test::require(rt::parse_ring_slots("-1") == 256, "negative keeps the default");
     rt::Ring<int> ring(rt::parse_ring_slots("1500"));
