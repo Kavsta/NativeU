@@ -6,6 +6,7 @@
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/latte_shader.h"
+#include "runtime/latte_tiling.h"
 #include "runtime/async_render.h"
 #include "test_support.h"
 
@@ -3422,6 +3423,80 @@ void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
         }
 }
 
+// zlists: GX2CopySurface of a BC1 texture from LINEAR_SPECIAL (tile mode 16, no padding) into 2D thin1 and 1D thin1
+// (Twilight Princess HD, Gerudo Desert: BC1 128x128 mode 16 -> mode 4 faulted "unsupported GX2CopySurface layout").
+// Every 4x4 block (8 bytes) lands where the shared addrlib order puts it; the copy back restores the source.
+void test_copy_surface_bc1_linear_special_to_tiled() {
+    for (const uint32_t dst_mode : {4u, 2u}) {
+        auto image = make_image();
+        constexpr uint32_t destination_surface = kSurface + 0x100;
+        image.memory.map(kSurface, 0x174, {true, true, false});
+        image.memory.map(kCopySource, 0x1000, {true, true, false});
+        image.memory.map(kCopyDestination, 0x1000, {true, true, false});
+        image.imports.emplace(kCopySurfaceImport, nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+        // 32x32 BC1 = 8x8 blocks of 8 bytes; destination 2D thin1: pitch 32 blocks, 16 rows = 4096 bytes
+        const uint32_t dst_pitch = dst_mode == 4 ? 32 : 8, dst_size = dst_mode == 4 ? 4096 : 512;
+        const uint32_t dst_swizzle = dst_mode == 4 ? 0xD0000 : 0;
+        for (const auto [surface, pixels, tile_mode, pitch, size, swizzle] :
+             std::array{std::array<uint32_t, 6>{kSurface, kCopySource, 16, 8, 512, 0},
+                        std::array<uint32_t, 6>{destination_surface, kCopyDestination, dst_mode, dst_pitch, dst_size,
+                                                dst_swizzle}}) {
+            image.memory.write32(surface + 0x00, 1, 0);
+            image.memory.write32(surface + 0x04, 32, 0);
+            image.memory.write32(surface + 0x08, 32, 0);
+            image.memory.write32(surface + 0x0C, 1, 0);
+            image.memory.write32(surface + 0x10, 1, 0);
+            image.memory.write32(surface + 0x14, 0x31, 0);
+            image.memory.write32(surface + 0x18, 0, 0);
+            image.memory.write32(surface + 0x1C, 1, 0);
+            image.memory.write32(surface + 0x20, size, 0);
+            image.memory.write32(surface + 0x24, pixels, 0);
+            image.memory.write32(surface + 0x30, tile_mode, 0);
+            image.memory.write32(surface + 0x34, swizzle, 0);
+            image.memory.write32(surface + 0x38, 0x100, 0);
+            image.memory.write32(surface + 0x3C, pitch, 0);
+        }
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                image.memory.write32(kCopySource + (y * 8 + x) * 8, 0xB1000000u | (y << 8) | x, 0);
+                image.memory.write32(kCopySource + (y * 8 + x) * 8 + 4, 0x5EED0000u | (x << 8) | y, 0);
+            }
+        }
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto copy = [&](uint32_t from, uint32_t to) {
+            CPUContext cpu;
+            cpu.pc = kCopySurfaceImport;
+            cpu.lr = kReturn;
+            cpu.gpr[3] = from;
+            cpu.gpr[6] = to;
+            return executor.run(cpu, 1);
+        };
+        test::require(copy(kSurface, destination_surface).category == StopCategory::instruction_budget,
+                      "GX2CopySurface BC1 LINEAR_SPECIAL -> tiled returns to caller (no layout fault)");
+        bool placed = true;
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                const uint32_t at = nwii::runtime::latte::tiled_offset(x, y, dst_pitch, dst_mode, dst_swizzle, 8);
+                placed = placed && image.memory.read32(kCopyDestination + at, 0) == (0xB1000000u | (y << 8) | x) &&
+                         image.memory.read32(kCopyDestination + at + 4, 0) == (0x5EED0000u | (x << 8) | y);
+            }
+        }
+        test::require(placed, "GX2CopySurface BC1 blocks land at their tiled offsets");
+        for (uint32_t i = 0; i < 512; i += 4) image.memory.write32(kCopySource + i, 0, 0);
+        test::require(copy(destination_surface, kSurface).category == StopCategory::instruction_budget,
+                      "GX2CopySurface BC1 tiled -> LINEAR_SPECIAL returns to caller");
+        bool back = true;
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                back = back && image.memory.read32(kCopySource + (y * 8 + x) * 8, 0) == (0xB1000000u | (y << 8) | x);
+            }
+        }
+        test::require(back, "GX2CopySurface BC1 copy back restores the LINEAR_SPECIAL source");
+    }
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -4871,6 +4946,7 @@ int main() {
     test_begin_display_list_tracks_user_buffer();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
+    test_copy_surface_bc1_linear_special_to_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();
     test_calc_surface_cube_writes_six_slice_size();

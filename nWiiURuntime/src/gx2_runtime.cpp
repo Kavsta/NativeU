@@ -1033,9 +1033,16 @@ struct ApertureGeometry {
     uint32_t image{}, image_size{}, pitch{}, width{}, height{}, mode{}, swizzle{},
         bytes_per_element{};
 };
+// linear_special (zlists 12-08, the generic GX2CopySurface path only): also GX2
+// LINEAR_SPECIAL (tile mode 16) surfaces, laid out like
+// GX2CalcSurfaceSizeAndAlignment does (no padding at any level: pitch = level
+// width in elements, size = width x height x element bytes). Twilight Princess HD
+// copies a BC1 128x128 texture from LINEAR_SPECIAL into a 2D-tiled one (Gerudo
+// Desert, debug save ZTP85 swap 2637); the tiling aperture keeps refusing them.
 template <class Memory>
 std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surface,
-                                                  uint32_t level, uint32_t slice, uint32_t pc) {
+                                                  uint32_t level, uint32_t slice, uint32_t pc,
+                                                  bool linear_special = false) {
     memory.validate_range(surface, kCopySurfaceDescriptorSize, pc, MemoryAccess::read);
     const uint32_t width = read_be32(memory, surface + 0x04, pc);
     const uint32_t height = read_be32(memory, surface + 0x08, pc);
@@ -1052,7 +1059,19 @@ std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surfa
         (*bits % 8) != 0 || width == 0 || height == 0) {
         return std::nullopt;
     }
-    const auto layout = latte_mip_level_layout(tile_mode, format, width, height, level);
+    std::optional<LatteMipLevelLayout> layout;
+    if (tile_mode == 16 && linear_special) {
+        uint32_t w = std::max<uint32_t>(1u, width >> level), h = std::max<uint32_t>(1u, height >> level);
+        if ((format & 0x3Fu) >= 0x31 && (format & 0x3Fu) <= 0x35) {  // BC: elements are 4x4 blocks
+            w = 1u + (w - 1u) / 4u;
+            h = 1u + (h - 1u) / 4u;
+        }
+        const uint64_t size = uint64_t{w} * h * (*bits / 8);
+        if (size > std::numeric_limits<uint32_t>::max()) return std::nullopt;
+        layout = LatteMipLevelLayout{16, w, w, h, static_cast<uint32_t>(size)};
+    } else {
+        layout = latte_mip_level_layout(tile_mode, format, width, height, level);
+    }
     if (!layout) return std::nullopt;
     ApertureGeometry g;
     g.image = level == 0 ? image
@@ -1076,15 +1095,15 @@ std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surfa
 // tphd-gx2: GX2CopySurface for what the legacy path below refuses: any format
 // whose element is a whole number of bytes (BC formats copy 4x4 blocks, same
 // block size only), any mip level on either side (r4 / r7), slice 0, no AA,
-// tile modes linear aligned / 1D / 2D thin1. Nearest-texel scaling like the
+// tile modes linear aligned / 1D / 2D thin1 / linear special (zlists). Nearest-texel scaling like the
 // legacy loop; source and destination elements must have the same size.
 // false = not handled (the caller still refuses the layout).
 template <class Memory>
 bool copy_surface_generic(Memory& memory, uint32_t source, uint32_t destination,
                           const std::array<uint32_t, 5>& args, uint32_t pc) {
     if (args[1] != 0 || args[3] != 0) return false;  // slices
-    const auto src = aperture_geometry(memory, source, args[0], 0, pc);
-    const auto dst = aperture_geometry(memory, destination, args[2], 0, pc);
+    const auto src = aperture_geometry(memory, source, args[0], 0, pc, true);
+    const auto dst = aperture_geometry(memory, destination, args[2], 0, pc, true);
     if (!src || !dst || src->bytes_per_element != dst->bytes_per_element) return false;
     const auto block = [&](uint32_t descriptor) {
         const uint32_t f = read_be32(memory, descriptor + 0x14, pc) & 0x3Fu;
