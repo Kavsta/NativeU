@@ -124,7 +124,7 @@ if [ "${1:-}" = "__r" ]; then
     # ---- tools + tests build
     phase configure-tools
     if [ ! -f "$TOOLS/CMakeCache.txt" ]; then
-      guard 3; mkdir -p "$TOOLS"
+      guard 1; mkdir -p "$TOOLS"
       cmake -S "$SRC" -B "$TOOLS" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix)" > "$WB/logs/$job.cfg-tools.log" 2>&1 || { say "configure failed, see $WB/logs/$job.cfg-tools.log"; fin 8; }
     else say "tools dir configured"; fi
     pend
