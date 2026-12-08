@@ -51,6 +51,29 @@ JSystem JUTProcBar CPU/GPU meter (shown while PAD port 3, the debug pad, is
 connected) along the bottom of the loading screen, the attract scene and the
 title. The model reports "no controller" on every polled port, like Cemu.
 
+## Speed gates (also in `NWIIU_PROFILE=tphd`, tphd-perf 2026-12-08)
+
+All exact (same frames / bytes), measured on box 3 with the frame-cost census
+(render thread ms/frame at the title attract scene, one binary, gates off -> on):
+
+- `NWIIU_SURFACE_COPY_TABLE=1`: GX2ConvertDepthBufferToTextureSurface is a
+  guest-RAM copy (the game then peeks the texture through the tiling aperture);
+  per-pixel tiling math 15-17 -> 0.56 ms.
+- `NWIIU_SCAN_COPY_TABLE=1` + `NWIIU_SCAN_COPY_FAST=1`: guest scan-buffer copy.
+- `NWIIU_GMEM_FAST=1`: guest memory arena (DCZeroRange 0.5 -> 0.1 ms).
+- `NWIIU_RT_SNAPSHOT_GPU=1`: a draw sampling a live RGBA8 render target takes a
+  GPU copy instead of download + wait + upload; draw bucket 23-27 -> 3-4 ms.
+- `NWIIU_APERTURE_FAST=1`: the per-frame depth peek through
+  GX2AllocateTilingApertureEx reuses the de-tiled window when the surface bytes
+  are unchanged; 9-10 -> 0.6 ms.
+
+Render thread 104 -> 38 ms/frame at the title; the boot loading screen runs at
+the 30 fps vsync cap. The boot is frame-paced (the 3D attract scene starts at
+swap ~1830 at 10, 18 and 30 fps alike), so title time is bounded by 30 fps.
+These numbers were measured before the correctness gates above joined the
+profile (render targets then went through CPU readback, which `RT_SNAPSHOT_GPU`
+targets); with `RT_DIRECT_SAMPLE` on, `RT_SNAPSHOT_GPU` mostly has nothing to do.
+
 ## What the bring-up added to the shared runtime
 
 All generic, with unit tests; Color Splash and WWHD behave as before (new
