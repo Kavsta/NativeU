@@ -102,6 +102,8 @@ R_ALPHA_TEST, R_CL_VTE, R_CL_CLIP, R_CB_COLOR_CONTROL, R_CB_TARGET_MASK = 0xA104
 R_CB_COLOR0_BASE, R_CB_COLOR0_INFO, R_CB_BLEND0 = 0xA010, 0xA028, 0xA1E0
 R_DB_DEPTH_CONTROL, R_DB_DEPTH_BASE, R_DB_STENCILREFMASK, R_PA_SU_SC_MODE = 0xA200, 0xA003, 0xA10C, 0xA205
 R_TEX_PS, R_TEX_VS, R_SAMPLER0, R_VTX_ATTR0 = 0xE000, 0xE460, 0xF000, 0xE8C0
+# PA_SU_POLY_OFFSET_CLAMP / FRONT_SCALE / FRONT_OFFSET (dword register indexes), PA_SU_SC_MODE_CNTL bit 11 = front enable
+R_POLY_CLAMP, R_POLY_FRONT_SCALE, R_POLY_FRONT_OFFSET = 0xA37F, 0xA380, 0xA381
 
 
 def stage_key_words(r, vertex):
@@ -559,7 +561,30 @@ def raster_word(r, color_mask_nibble, depth_bound):
     return k | cull << 31 | front_cw << 33 | (color_mask_nibble & 0xF) << 34 | cmask << 40 | wmask << 48
 
 
-GATES = {'cube': True, 'tex_array': True, 'raster_state': True, 'rt_formats': True, 'mrt_active': True}
+GATES = {'cube': True, 'tex_array': True, 'raster_state': True, 'rt_formats': True, 'mrt_active': True,
+         'poly_offset': True}
+POLY_OFFSET_MAX_TARGETS = 5  # gx2_poly_offset.h: the bias rides in mrt_blend[4..6], only free up to 5 colour targets
+D16_TO_D32 = 256.0
+
+
+def _f32(bits):
+    return struct.unpack('<f', struct.pack('<I', bits & 0xFFFFFFFF))[0]
+
+
+def _bits(f):
+    return struct.unpack('<I', struct.pack('<f', f))[0]
+
+
+def poly_offset_words(r, color_targets):
+    """mrt_blend[4..6] of NWIIU_POLY_OFFSET (gx2_poly_offset.h host_depth_bias + pack_depth_bias): front offset x 256,
+    front scale / 16 (the template's FRONT_SCALE register holds scale x 16), clamp; all 0 = no bias."""
+    if not GATES['poly_offset'] or not (r.get(R_PA_SU_SC_MODE, 0) >> 11) & 1 or color_targets > POLY_OFFSET_MAX_TARGETS:
+        return [0, 0, 0]
+    const = _f32(r.get(R_POLY_FRONT_OFFSET, 0)) * D16_TO_D32
+    slope = _f32(r.get(R_POLY_FRONT_SCALE, 0)) / 16.0
+    if const == 0.0 and slope == 0.0:
+        return [0, 0, 0]
+    return [_bits(const), _bits(slope), r.get(R_POLY_CLAMP, 0) & 0xFFFFFFFF]
 
 
 def draw_fields(r, recipe=None):
@@ -603,7 +628,7 @@ def draw_fields(r, recipe=None):
         cubes += [c | bit for c in cubes]
     blend = (0x80000000 | (blend0 & 0x3FFFFFFF)) if (cc >> 8) & 1 else 0
     return {'blend': blend, 'format_pack': 0 if host == [0] else host_format_pack(host), 'raster_key': rk,
-            'mrt_masks': mrt_masks, 'mrt_blend': [0] * 7, 'cubes': cubes}
+            'mrt_masks': mrt_masks, 'mrt_blend': [0, 0, 0, 0] + poly_offset_words(r, count), 'cubes': cubes}
 
 
 # ================================================================ conversion
