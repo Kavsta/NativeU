@@ -9572,9 +9572,13 @@ private:
     void live_snap_narrow(LiveCommand& command, const Gx2State& state,
                           const rthread::DrawUse& use, Add&& add, Flush&& flush) {
         // wwhd2: with NWIIU_TEX_ARRAY the mask depends on the renderer's
-        // target maps (static_array_texture), so it is read live, not snapped.
+        // target maps (static_array_texture), so it is computed at execute
+        // time, not snapped. wwhd5: its guest inputs (every bound pixel
+        // descriptor) are copied, so a descriptor the guest rewrites after
+        // queueing the draw no longer changes the key (VERIFY cover_miss).
         const bool cube = latte_cube_enabled() && !latte_tex_array_enabled();
-        const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false};
+        const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false,
+                                           latte_tex_array_enabled()};
         if (cube) {
             uint32_t mask = 0;
             try {

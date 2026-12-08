@@ -198,6 +198,11 @@ struct PlanOptions {
     bool vertex_ranges{true};  // the renderer decodes the drawn range (NWIIU_VTX_RANGE)
     bool ub_oor{};             // NWIIU_UB_OOR_READ: vectors past a block's size are read
     bool cube_words{};         // NWIIU_CUBE: word 0 of every bound pixel texture is read
+    // wwhd5: NWIIU_TEX_ARRAY layer mask (the cube mask with 2D array slots):
+    // the render thread reads every bound pixel texture's descriptor (dim,
+    // and for a 2D array its image, size, swizzle and slice count to decide
+    // static vs GPU-rendered array), so the whole GX2Texture is copied.
+    bool array_descs{};
 };
 
 // Classes (RT-STATS / VERIFY order).
@@ -213,6 +218,8 @@ void plan_textures(const State& s, const DrawUse& use, const PlanOptions& o, Add
             add(kSnapTex, a, 0x9C);
             if (slot < s.pixel_sampler_addresses.size() && s.pixel_sampler_addresses[slot] != 0)
                 add(kSnapSampler, s.pixel_sampler_addresses[slot], 0x0C);
+        } else if (o.array_descs) {
+            add(kSnapTex, a, 0x9C);  // layer-mask key reads the descriptor
         } else if (o.cube_words) {
             add(kSnapTex, a, 4);  // GX2Texture dim word (cube-mask key)
         }

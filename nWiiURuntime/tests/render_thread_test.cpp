@@ -1108,6 +1108,18 @@ static void test_plan_partial() {
     // options: no cube words; out-of-range reads; whole buffers without VTX_RANGE
     const auto q = plan_all(s, use, rt::PlanOptions{false, true, false}, ir);
     test::require(!has(q, rt::kSnapTex, 0x30200, 4), "no cube mask: stale slot skipped");
+    // wwhd5 NWIIU_TEX_ARRAY layer mask: the bound unsampled pixel slot is
+    // copied whole (dim + image / size / swizzle / slices); sampled slots and
+    // the stale vertex slot as before; it wins over the cube-word option
+    for (const bool cube : {false, true}) {
+        const auto a = plan_all(s, use, rt::PlanOptions{true, false, cube, true}, ir);
+        test::require(has(a, rt::kSnapTex, 0x30200, 0x9C) && !has(a, rt::kSnapTex, 0x30200, 4),
+                      "array mask: stale pixel slot copied whole");
+        test::require(has(a, rt::kSnapTex, 0x30000, 0x9C) && has(a, rt::kSnapTex, 0x30100, 0x9C) &&
+                          has(a, rt::kSnapSampler, 0x31000, 0x0C),
+                      "array mask: sampled slots unchanged");
+        test::require(!has(a, rt::kSnapTex, 0x32100, 0x9C), "array mask: stale vertex slot skipped");
+    }
     test::require(has(q, rt::kSnapBlock, 0x21000 + 16, 7 * 16), "UB_OOR: vectors past the size");
     test::require(has(q, rt::kSnapVertex, 0x10000, 32 * 1000), "no VTX_RANGE: whole buffer");
     drawprep::IndexRange huge;
