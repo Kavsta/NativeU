@@ -252,6 +252,11 @@ target_link_libraries(exec_profile_test PRIVATE nwiiu_runtime)
 target_include_directories(exec_profile_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME exec_profile_test COMMAND exec_profile_test)
 
+add_executable(pc_log_test tests/pc_log_test.cpp)
+target_link_libraries(pc_log_test PRIVATE nwiiu_runtime)
+target_include_directories(pc_log_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pc_log_test COMMAND pc_log_test)
+
 add_executable(gx2_tphd_test tests/gx2_tphd_test.cpp)
 target_link_libraries(gx2_tphd_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_tphd_test PRIVATE ../nWiiUAnalyzer/tests)

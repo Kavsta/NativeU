@@ -8,6 +8,7 @@
 #include "runtime/hle_time_profile.h"
 #include "runtime/lean_import.h"
 #include "runtime/patch_bypass.h"
+#include "runtime/pc_log.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -1627,6 +1628,33 @@ ExecutionSlice Executor::run_slice(
                     }
                 }
                 w_prev_pc = cpu.pc;
+            }
+        }
+        // zgfx2 NWIIU_PC_LOG (runtime/pc_log.h): registers + guest backtrace
+        // at listed PCs.
+        {
+            static const pclog::Config& pl = pclog::config();
+            if (pl.enabled()) [[unlikely]] {
+                if (const int idx = pl.index_of(cpu.pc); idx >= 0) {
+                    static std::array<std::atomic<uint64_t>, 16> pl_hits{};
+                    const uint64_t n = pl_hits[static_cast<size_t>(idx)].fetch_add(
+                                           1, std::memory_order_relaxed) + 1;
+                    if (pl.should_log(n)) {
+                        pclog::Hit hit;
+                        hit.pc = cpu.pc; hit.lr = cpu.lr; hit.thread = active_thread;
+                        hit.n = n; hit.gpr = cpu.gpr.data();
+                        const auto& mem = image_.memory;
+                        const std::string line = pclog::format(
+                            pl, hit,
+                            [&mem](uint32_t a) -> uint32_t {
+                                try { return mem.read32(a, 0); } catch (...) { return 0; }
+                            },
+                            [&mem](uint32_t a) -> uint8_t {
+                                try { return mem.read8(a, 0); } catch (...) { return 0; }
+                            });
+                        std::fprintf(stderr, "%s\n", line.c_str());
+                    }
+                }
             }
         }
         static thread_local std::unordered_map<uint32_t, uint64_t>
