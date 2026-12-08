@@ -110,8 +110,10 @@ behaviour is either unreachable for them or behind a default-off gate):
   apertures, ...);
 - analyzer: indirect tail calls (`bctr`) classified (828 unresolved -> 0);
 - GX2: empty uniform blocks / attribute buffers unbind instead of faulting;
-  triangle fans and quad strips expand; point/line draws are skipped
-  (logged once as `PRIM-SKIP`) until line/point pipelines exist;
+  triangle fans and quad strips expand; line lists / strips / loops draw
+  with a line-list pipeline (`NWIIU_PRIM_LINES`, in the profile: the map
+  widget's outlines on the GamePad map and the TV minimap); point draws are
+  skipped (logged once as `PRIM-SKIP`);
 - `NWIIU_STUB_MISSING_HLE=1` bring-up aid (missing imports return 0 and log).
 
 ## Interpreter-only preview runner and slow hosts
