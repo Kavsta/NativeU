@@ -43,6 +43,16 @@ quad, and render targets went through CPU readback (loading screen 11 fps,
 attract 13 fps); with them the attract scene, logo and title screen render
 like the console (25 / 20 fps).
 
+Plus `NWIIU_MUL_NONIEEE=1` (legacy Latte MUL / MULADD: 0 times anything,
+including inf, is 0). The map shaders run the GX light loop over all eight
+lights and normalise the unused ones (colour 0, attenuation 0): with IEEE
+products `0 * inf` is NaN, the lit vertex colour turns into 0, and only the
+fog term was left: the Ordon forest, cliffs and spring water came out black
+(white speckles = the specular on top) and the attract light shafts were
+missing. With it the opening cutscene matches Cemu (swap 3240: mean colour
+within 0.4/255, MAD 0.97/255; before 10.7). Earlier A/Bs that found "no
+difference" ran stale shaders: the stage cache key did not include the gate.
+
 And `NWIIU_SI_MODEL=1`: the game links the SDK GameCube PAD library, which
 polls the legacy serial interface through `__OSReadRegister32Ex` interface 6.
 Without a model every register read 0, all four GameCube ports looked
@@ -120,8 +130,6 @@ at the 30 fps cap does not need it.
 
 The native runner (chained flavour, `NWIIU_PROFILE=tphd`) boots, plays the
 attract scene, reaches the title, the Controller Selection (GamePad
-detected, A confirms), the name entry and the opening cutscene in game. Known
-open items: parts of the in-game scene come out too dark (the spring water is
-black with white speckles, the distant background behind close-ups is black
-where Cemu shows the blurred scene), and line draws are still skipped
-(`PRIM-SKIP mode=2`).
+detected, A confirms), the name entry and the opening cutscene in game. The in-game
+environment (forest, cliffs, spring water) and the attract light shafts render
+like Cemu since `NWIIU_MUL_NONIEEE` joined the profile.
