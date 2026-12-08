@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/gx2_dl_sampler.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
@@ -2782,6 +2783,75 @@ void test_pixel_sampler_value() {
     rt::sampler_value_log_set_for_test(-1);
 }
 
+// wwhd5 NWIIU_DL_SAMPLER_VALUE: a GX2SetPixelSampler recorded into a display
+// list replays the sampler words of record time, not the live struct.
+void test_display_list_pixel_sampler_value() {
+    constexpr uint32_t kSamplerStruct = 0x2C200000;
+    for (const int gate : {0, 1}) {
+        nwii::runtime::dl_sampler_value_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kDisplayList, 0x400, {true, true, false});
+        image.memory.map(kSamplerStruct, 0x100, {true, true, false});
+        const std::pair<uint32_t, const char*> imports[]{
+            {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+            {kEndDisplayListImport, "GX2EndDisplayList"},
+            {kCallDisplayListImport, "GX2CallDisplayList"},
+            {kSetPixelSamplerImport, "GX2SetPixelSampler"},
+        };
+        for (const auto& [at, name] : imports)
+            image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+            CPUContext cpu;
+            cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "sampler value fixture imports succeed");
+            return cpu.gpr[3];
+        };
+        // clamp / bilinear while recording into slot 2
+        image.memory.write32(kSamplerStruct + 0x0, 0x02441292, 0);
+        image.memory.write32(kSamplerStruct + 0x4, 0x000E0000, 0);
+        image.memory.write32(kSamplerStruct + 0x8, 0x80000000, 0);
+        call(kBeginDisplayListImport, kDisplayList, 0x200);
+        call(kSetPixelSamplerImport, kSamplerStruct, 2);
+        const auto size = call(kEndDisplayListImport);
+        // the game reuses the memory before the list is replayed
+        image.memory.write32(kSamplerStruct + 0x0, 0x3B7E1BD0, 0);
+        image.memory.write32(kSamplerStruct + 0x4, 0x3B7E1CD0, 0);
+        image.memory.write32(kSamplerStruct + 0x8, 0, 0);
+        call(kCallDisplayListImport, kDisplayList, size);
+        const uint32_t bound = runtime.gx2().state().pixel_sampler_addresses[2];
+        if (gate == 1) {
+            test::require(bound != kSamplerStruct && image.memory.read32(bound, 0) == 0x02441292 &&
+                              image.memory.read32(bound + 4, 0) == 0x000E0000 &&
+                              image.memory.read32(bound + 8, 0) == 0x80000000,
+                          "gate on: replay binds the recorded sampler words");
+            test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 400) == 0,
+                          "gate on: the bound sampler copy keeps its replay block");
+            // a second replay after another rewrite still binds the recording
+            image.memory.write32(kSamplerStruct + 0x0, 0x11111111, 0);
+            call(kCallDisplayListImport, kDisplayList, size);
+            const uint32_t again = runtime.gx2().state().pixel_sampler_addresses[2];
+            test::require(image.memory.read32(again, 0) == 0x02441292,
+                          "gate on: every replay binds the recorded words");
+        } else {
+            test::require(bound == kSamplerStruct && image.memory.read32(bound, 0) == 0x3B7E1BD0,
+                          "gate off: replay binds the live struct (old behaviour)");
+        }
+        // an immediate call outside a list binds the struct itself either way
+        call(kSetPixelSamplerImport, kSamplerStruct, 3);
+        test::require(runtime.gx2().state().pixel_sampler_addresses[3] == kSamplerStruct,
+                      "immediate GX2SetPixelSampler binds the struct");
+    }
+    nwii::runtime::dl_sampler_value_set_for_test(-1);
+    test::require(nwii::runtime::dl_sampler_payload_bytes(true, "GX2SetPixelSampler") == 12 &&
+                      nwii::runtime::dl_sampler_payload_bytes(false, "GX2SetPixelSampler") == 0 &&
+                      nwii::runtime::dl_sampler_payload_bytes(true, "GX2SetPixelTexture") == 0,
+                  "sampler payload only for GX2SetPixelSampler with the gate on");
+}
+
 void test_uncalled_display_lists_do_not_reserve_replay_arena() {
     auto image = make_image();
     image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
@@ -4963,6 +5033,7 @@ int main() {
     test_replay_retirement_preserves_bound_descriptors();
     test_display_list_depth_buffer_view_snapshot();
     test_pixel_sampler_value();
+    test_display_list_pixel_sampler_value();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The

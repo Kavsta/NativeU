@@ -11,6 +11,7 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
@@ -2148,6 +2149,9 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
             ? 8u
         // wwhd4 NWIIU_POLY_OFFSET: the register words as recorded
         : (poly_offset_enabled() && name == "GX2SetPolygonOffsetReg") ? 20u
+        // wwhd5 NWIIU_DL_SAMPLER_VALUE: the sampler words as recorded
+        : dl_sampler_payload_bytes(dl_sampler_value_enabled(), name) != 0
+            ? kGx2SamplerSize
             // wwhd4 NWIIU_DL_DEPTH_VIEW: the depth buffer (its view slice)
             // as it was when the command was recorded
             : dl_depth_payload_bytes(dl_depth_view_enabled(),
@@ -2301,6 +2305,10 @@ bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) cons
         if (buffer.valid && contains(buffer.args[0])) return true;
     // wwhd4 NWIIU_DL_DEPTH_VIEW: a replayed depth buffer copy stays bound too
     if (contains(state_.depth_buffer_address)) return true;
+    // wwhd5 NWIIU_DL_SAMPLER_VALUE: so does a replayed sampler copy (a
+    // pointer into a replay block only exists with that gate on)
+    for (const auto pointer : state_.pixel_sampler_addresses)
+        if (contains(pointer)) return true;
     return false;
 }
 
@@ -2449,6 +2457,8 @@ void Gx2Runtime::retire_stale_display_lists() {
         for (const auto& buffer : state_.color_buffers)
             if (buffer.valid) bound_ranges.add(buffer.args[0]);
         bound_ranges.add(state_.depth_buffer_address);  // wwhd4 NWIIU_DL_DEPTH_VIEW
+        for (const auto pointer : state_.pixel_sampler_addresses)
+            bound_ranges.add(pointer);  // wwhd5 NWIIU_DL_SAMPLER_VALUE
     }
     for (auto it = recorded_display_lists_.begin();
          it != recorded_display_lists_.end(); ++it) {
