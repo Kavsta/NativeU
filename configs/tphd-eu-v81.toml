@@ -15,6 +15,18 @@ sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9
 # Runtime environment: NWIIU_PROFILE=tphd exports the bring-up gate set (env_profile.h);
 # variables you set yourself are never overridden. See docs/games/tphd-bringup.md.
 
+[generator]
+# Chained code flavour (tphd-perf 2026-12-08, as Color Splash): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (set by NWIIU_PROFILE=tphd); a runner generated
+# without them still works (the two switches then act as =1 / do nothing). Box 3 A/B on one
+# chained binary, chain switches off -> on: render thread 32.1 -> 21.1 ms/frame at the title
+# attract scene (~20M guest instructions/frame), 19.6 -> 13.7 ms on the loading screen.
+# `--no-chain-blocks --no-batch-accounting --no-lean-guard` generates the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
 # Static shader scanner (nwiiu_shader_scan; tphd-gx2 2026-12-07). The game keeps its
 # GX2 shaders in gzip-wrapped resource packs (content/Shaders.pack.gz) whose stages
 # are plain GX2 shader structs. Offline: 1567/1567 PS + 1567/1567 VS translate and all

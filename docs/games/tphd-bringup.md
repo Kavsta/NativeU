@@ -67,6 +67,17 @@ All exact (same frames / bytes), measured on box 3 with the frame-cost census
   GX2AllocateTilingApertureEx reuses the de-tiled window when the surface bytes
   are unchanged; 9-10 -> 0.6 ms.
 
+Chained runner (`configs/tphd-eu-v81.toml` `[generator]`: chain_blocks, batch_accounting,
+lean_guard; the profile sets `NWIIU_NATIVE_CHAIN=2` + `NWIIU_BLOCK_CHAIN=1`): render
+thread 32 -> 21 ms/frame at the title attract, 19.6 -> 13.7 ms on the loading
+screen. Regenerate (`nwiiu-recompile --config configs/tphd-eu-v81.toml ...`) and
+rebuild to get it; a box without room for the 1.3 GB export can stream it with
+`--tar - | zstd | ssh <build box> 'zstd -dc | tar -x'`.
+
+Optional, +1 frame of present latency (not in the profile): `NWIIU_SCAN_ASYNC=2`
++ `NWIIU_SCAN_SKIP_DRC=1` take the TV readback off the render thread
+(GX2CopyColorBufferToScanBuffer 10.3 -> 2.6 ms, 30.0 fps steady at the title).
+
 Render thread 104 -> 38 ms/frame at the title; the boot loading screen runs at
 the 30 fps vsync cap. The boot is frame-paced (the 3D attract scene starts at
 swap ~1830 at 10, 18 and 30 fps alike), so title time is bounded by 30 fps.

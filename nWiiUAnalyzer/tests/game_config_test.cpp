@@ -295,9 +295,11 @@ void test_checked_in_tphd_profile_loads() {
     test::require(!config.target.pins_entry_point(),
                   "tphd adopts the image's entry point");
     test::require(config.hle_hooks.empty(), "tphd has no native hooks yet");
-    test::require(!config.generator_chain_blocks &&
-                      !config.generator_batch_accounting,
-                  "tphd keeps the plain generator output for bring-up");
+    // tphd-perf 2026-12-08: the chained flavour (render thread -11 ms/frame).
+    test::require(config.generator_chain_blocks &&
+                      config.generator_batch_accounting &&
+                      config.generator_lean_guard,
+                  "tphd generates the chained flavour with the lean guard");
 }
 // The checked-in Wind Waker HD profile must stay equal to the built-in default
 // (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.
