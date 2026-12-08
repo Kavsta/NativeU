@@ -31,15 +31,25 @@ lean_guard       = true
 # Static shader scanner (nwiiu_shader_scan; tphd-gx2 2026-12-07). The game keeps its
 # GX2 shaders in gzip-wrapped resource packs (content/Shaders.pack.gz) whose stages
 # are plain GX2 shader structs. Offline: 1567/1567 PS + 1567/1567 VS translate and all
-# 3147 stages compile to MSL. rpx_gfd only adds SDK statics, so it is left out.
+# 3147 stages compile to MSL. rpx_gfd (tphd-play2 2026-12-08) adds the 16 shaders embedded in the RPX data:
+# the game submits one of them (a vertex program with no vertex inputs) in the Ordon route, and without
+# it that pipeline was an unresolved list record + one live compile.
 [shader_scan]
-containers = ["gfd"]
+containers = ["gfd", "rpx_gfd"]
 roots = ["content"]
 compression = ["gzip", "none"]
 extensions = ["pack", "gsh"]
 key_path = "gx2_struct"
 skip_streamout = true
 max_vs_signatures_per_program = 8
+
+# Shipped pipeline list (csshaderlist S1-S5, tphd-play 2026-12-08): keys + pipeline state only, no shader
+# data. Harvested with tools/pm_harvest_pipelines.sh (PM_PROFILE=tphd); used when NWIIU_SHADER_LIST=1.
+[shader_list]
+list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
+signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
+gates      = "raster,formats"
+allow      = "configs/tphd-eu-v81/live-allow.tsv"
 
 # NWIIU_PROFILE=tphd (rows moved unchanged from the zelda line's env_profile.h, 73b0f06).
 [env_profile.tphd]
