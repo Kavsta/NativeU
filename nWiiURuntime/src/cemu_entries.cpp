@@ -225,4 +225,18 @@ std::vector<plist::SigRecord> signatures(const std::vector<Entry>& entries, SigS
     return out;
 }
 
+Missing missing_programs(const std::vector<Entry>& entries, const std::set<shcache::ShaderKey>& have_vs,
+                         const std::set<shcache::ShaderKey>& have_ps) {
+    std::set<shcache::ShaderKey> vs, ps;
+    for (const auto& e : entries) {
+        if (const auto* p = e.program(Role::vertex); p != nullptr) {
+            if (const auto id = shcache::program_id(*p); have_vs.count(id) == 0) vs.insert(id);
+        }
+        if (const auto* p = e.program(Role::pixel); p != nullptr) {
+            if (const auto id = shcache::program_id(*p); have_ps.count(id) == 0) ps.insert(id);
+        }
+    }
+    return Missing{{vs.begin(), vs.end()}, {ps.begin(), ps.end()}};
+}
+
 }  // namespace nwii::runtime::cemu

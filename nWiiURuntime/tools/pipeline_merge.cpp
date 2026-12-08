@@ -179,6 +179,10 @@ int cemu_compare(int argc, char** argv) {
                 both(c_vs, o_vs), both(c_ps, o_ps), both(c_pairs, o_pairs), c_vs.size() - both(c_vs, o_vs),
                 c_ps.size() - both(c_ps, o_ps), c_pairs.size() - both(c_pairs, o_pairs), o_vs.size() - both(o_vs, c_vs),
                 o_ps.size() - both(o_ps, c_ps), o_pairs.size() - both(o_pairs, c_pairs));
+    // zshaders2: name what the Cemu run saw that no harvest has (ids only: the areas to play next)
+    const auto missing = cemu::missing_programs(entries, o_vs, o_ps);
+    for (const auto& k : missing.vs) std::printf("cemu-only vs %s\n", k.hex().c_str());
+    for (const auto& k : missing.ps) std::printf("cemu-only ps %s\n", k.hex().c_str());
     // per common vertex entry: signature with the full / our-count semantic table, fetch bytes, register words
     size_t checked = 0, sig_full = 0, sig_counted = 0, fetch_same = 0, words_same = 0;
     std::map<size_t, size_t> word_diff;  // index of a differing vertex register word -> entries

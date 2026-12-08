@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -78,5 +79,14 @@ struct SigStats {
 // the register file's semantic table (all 32 registers: see the limits above). Deduplicated and sorted
 // by plist::canonical_signatures.
 std::vector<plist::SigRecord> signatures(const std::vector<Entry>& entries, SigStats* stats = nullptr);
+
+// zshaders2: the program ids (shcache::program_id) of the export's vertex / pixel programs that are not in
+// `have_vs` / `have_ps`, sorted and unique: what the Cemu run saw that no harvest has (ids only, so the
+// areas to play next can be named without game data).
+struct Missing {
+    std::vector<shcache::ShaderKey> vs, ps;
+};
+Missing missing_programs(const std::vector<Entry>& entries, const std::set<shcache::ShaderKey>& have_vs,
+                         const std::set<shcache::ShaderKey>& have_ps);
 
 }  // namespace nwii::runtime::cemu

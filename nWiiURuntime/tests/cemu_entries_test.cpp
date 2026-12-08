@@ -117,9 +117,32 @@ void test_signatures_filter_by_the_semantic_table() {
     // duplicates collapse (same program + same inputs)
     test::require(cemu::signatures({e, e}).size() == 1, "duplicate entries give one signature");
 }
+
+// zshaders2: the Cemu-only programs (ids) of an export against what our harvests hold.
+void test_missing_programs_name_cemu_only_ids() {
+    auto a = vertex_entry({0}, {0}, 0xFF);
+    auto b = vertex_entry({0}, {0}, 0xFF);
+    std::vector<uint8_t> other(64, 0x5A);
+    for (auto& [role, bytes] : b.programs) {
+        if (role == cemu::Role::vertex) bytes = other;
+    }
+    cemu::Entry px;
+    px.kind = cemu::Kind::pixel;
+    const std::vector<uint8_t> pp(32, 0x33);
+    px.programs.emplace_back(cemu::Role::pixel, pp);
+    const std::vector<cemu::Entry> entries{a, b, b, px};
+    const auto id_a = shcache::program_id(*a.program(cemu::Role::vertex));
+    const auto id_b = shcache::program_id(other), id_p = shcache::program_id(pp);
+    const auto m = cemu::missing_programs(entries, {id_a}, {});
+    test::require(m.vs.size() == 1 && m.vs[0] == id_b && m.ps.size() == 1 && m.ps[0] == id_p,
+                  "the program we lack is named once, the harvested one not");
+    const auto none = cemu::missing_programs(entries, {id_a, id_b}, {id_p});
+    test::require(none.vs.empty() && none.ps.empty(), "nothing missing when every program is harvested");
+}
 }  // namespace
 
 int main() {
+    test_missing_programs_name_cemu_only_ids();
     test_export_round_trips_and_damage_is_refused();
     test_vertex_words_follow_the_context_registers();
     test_signatures_filter_by_the_semantic_table();
