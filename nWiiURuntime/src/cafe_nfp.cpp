@@ -1,12 +1,22 @@
 #include "runtime/cafe_nfp.h"
 
+#include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_runtime.h"
+#include "runtime/env_parse.h"
 #include "runtime/execution_image.h"
 #include "runtime/memory.h"
 
 namespace nwii::runtime {
 
-CafeNfp::CafeNfp(ExecutionImage& image) : memory_(image.memory) {}
+CafeNfp::CafeNfp(ExecutionImage& image, CafeCoreinit* coreinit)
+    : memory_(image.memory), coreinit_(coreinit),
+      event_init_(envparse::flag(std::getenv("NWIIU_NFP_EVENT_INIT"))) {}
+
+void CafeNfp::init_event(uint32_t event, uint32_t pc) {
+    if (event_init_ && coreinit_ != nullptr && event != 0) {
+        coreinit_->init_event(event, 0, 1, pc);
+    }
+}
 
 void CafeNfp::register_handlers(CafeRuntime& runtime) {
     const auto result = [](CPUContext& cpu, uint32_t value) {
@@ -30,6 +40,7 @@ void CafeNfp::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "nn_nfp", "SetActivateEvent__Q2_2nn3nfpFP7OSEvent",
         [this, result](CPUContext& cpu, GuestMemory&) {
+            init_event(cpu.gpr[3], cpu.pc);
             if (!state_.initialized) {
                 return result(cpu, kNfpResultNotInitialized);
             }
@@ -39,6 +50,7 @@ void CafeNfp::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "nn_nfp", "SetDeactivateEvent__Q2_2nn3nfpFP7OSEvent",
         [this, result](CPUContext& cpu, GuestMemory&) {
+            init_event(cpu.gpr[3], cpu.pc);
             if (!state_.initialized) {
                 return result(cpu, kNfpResultNotInitialized);
             }

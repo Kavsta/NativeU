@@ -49,7 +49,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  const std::map<uint32_t, std::string>& hle_hooks)
     : image_(image), coreinit_(image, std::move(shared_font)),
       filesystem_(image, std::move(title_root), std::move(save_root)),
-      olv_(image), nfp_(image), zlib_(image), cafe_runtime_(image), executor_(image), native_hooks_(image.memory) {
+      olv_(image), nfp_(image, &coreinit_), zlib_(image), cafe_runtime_(image), executor_(image), native_hooks_(image.memory) {
     if (const auto& root = filesystem_.save_root()) {
         // The renderer reads the resume room from the save the game boots (tiered prewarm, `auto`).
         setenv("NWIIU_SAVE_ROOT", root->c_str(), 1);

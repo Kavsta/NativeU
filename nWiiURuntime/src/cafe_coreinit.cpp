@@ -1,5 +1,6 @@
 #include "runtime/cafe_coreinit.h"
 #include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/frame_cost.h"
 #include "runtime/heap_oplog.h"
 
@@ -146,6 +147,8 @@ CafeCoreinit::CafeCoreinit(
                         {},
                         0,
                         false}}} {
+    event_lenient_ =
+        envparse::flag(std::getenv("NWIIU_EVENT_LENIENT"));
     constexpr std::array ranges{
         std::pair{abi::kCafeSystemStart, abi::kCafeSystemEnd},
         std::pair{abi::kMem2Heap, abi::kMem2End},
@@ -2925,29 +2928,68 @@ CafeCoreinit::MessageQueueState& CafeCoreinit::message_queue(uint32_t address,
     return found->second;
 }
 
-CafeCoreinit::EventState& CafeCoreinit::event(uint32_t address, uint32_t pc) {
+CafeCoreinit::EventState& CafeCoreinit::event(uint32_t address, uint32_t pc,
+                                              uint32_t lr) {
     validate_range(address, abi::kOsEventSize, pc, MemoryAccess::read);
     const auto found = events_.find(address);
-    if (found == events_.end() ||
-        abi::read_u32(memory_, address, 0, pc) != abi::kOsEventTag) {
+    const uint32_t tag = abi::read_u32(memory_, address, 0, pc);
+    if (found != events_.end() && tag == abi::kOsEventTag) {
+        return found->second;
+    }
+    if (!event_lenient_) {
         fault("invalid event", address, abi::kOsEventSize, pc);
     }
-    return found->second;
+    // NWIIU_EVENT_LENIENT: Cemu reads the guest struct without a tag check
+    // (cemu_assert_debug only). Keep the host waiter bookkeeping for the
+    // address (created on first use) and let the caller read value / mode.
+    if (lenient_event_uses_++ < 16) {
+        std::fprintf(stderr,
+                     "EVENT-LENIENT event=%08X tag=%08X value=%08X mode=%08X "
+                     "known=%u pc=%08X lr=%08X\n",
+                     address, tag,
+                     abi::read_u32(memory_, address, abi::kEventValueOffset,
+                                   pc),
+                     abi::read_u32(memory_, address, abi::kEventModeOffset,
+                                   pc),
+                     found != events_.end() ? 1u : 0u, pc, lr);
+    }
+    return found != events_.end() ? found->second : events_[address];
+}
+
+void CafeCoreinit::init_event(uint32_t event, uint32_t value, uint32_t mode,
+                              uint32_t pc) {
+    validate_range(event, abi::kOsEventSize, pc, MemoryAccess::write);
+    abi::write_u32(memory_, event, 0, abi::kOsEventTag, pc);
+    abi::write_u32(memory_, event, abi::kEventNameOffset, 0, pc);
+    abi::write_u32(memory_, event, abi::kEventValueOffset, value != 0, pc);
+    abi::write_u32(memory_, event, abi::kEventQueueOffset, 0, pc);
+    abi::write_u32(memory_, event, abi::kEventQueueOffset + 4, 0, pc);
+    abi::write_u32(memory_, event, abi::kEventQueueOffset + 8, event, pc);
+    abi::write_u32(memory_, event, abi::kEventModeOffset, mode, pc);
+    events_.insert_or_assign(event, EventState{});
+}
+
+uint32_t CafeCoreinit::event_mode(uint32_t address, uint32_t pc) const {
+    const uint32_t mode =
+        abi::read_u32(memory_, address, abi::kEventModeOffset, pc);
+    if (mode > 1) {
+        if (!event_lenient_) {
+            fault("invalid event mode", address, abi::kOsEventSize, pc);
+        }
+        return 0;
+    }
+    return mode;
 }
 
 HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
     const uint32_t address = cpu.gpr[3];
-    auto& state = event(address, cpu.pc);
+    auto& state = event(address, cpu.pc, cpu.lr);
     if (machine_ == nullptr) {
         fault("event requires Cafe scheduler", address, abi::kOsEventSize,
               cpu.pc);
     }
     validate_range(address, abi::kOsEventSize, cpu.pc, MemoryAccess::write);
-    const uint32_t mode =
-        abi::read_u32(memory_, address, abi::kEventModeOffset, cpu.pc);
-    if (mode > 1) {
-        fault("invalid event mode", address, abi::kOsEventSize, cpu.pc);
-    }
+    const uint32_t mode = event_mode(address, cpu.pc);
     const uint32_t current = machine_->current_thread_address();
     static uint32_t wait_trace_count = 0;
     const bool trace_wait = NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
@@ -3026,17 +3068,13 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
 
 HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
     const uint32_t address = cpu.gpr[3];
-    auto& state = event(address, cpu.pc);
+    auto& state = event(address, cpu.pc, cpu.lr);
     if (machine_ == nullptr) {
         fault("event requires Cafe scheduler", address, abi::kOsEventSize,
               cpu.pc);
     }
     validate_range(address, abi::kOsEventSize, cpu.pc, MemoryAccess::write);
-    const uint32_t mode =
-        abi::read_u32(memory_, address, abi::kEventModeOffset, cpu.pc);
-    if (mode > 1) {
-        fault("invalid event mode", address, abi::kOsEventSize, cpu.pc);
-    }
+    const uint32_t mode = event_mode(address, cpu.pc);
     const uint32_t current = machine_->current_thread_address();
     const auto granted =
         std::find(state.granted.begin(), state.granted.end(), current);
@@ -3099,17 +3137,13 @@ HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
 
 HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
     const uint32_t address = cpu.gpr[3];
-    auto& state = event(address, cpu.pc);
+    auto& state = event(address, cpu.pc, cpu.lr);
     if (machine_ == nullptr) {
         fault("event requires Cafe scheduler", address, abi::kOsEventSize,
               cpu.pc);
     }
     validate_range(address, abi::kOsEventSize, cpu.pc, MemoryAccess::write);
-    const uint32_t mode =
-        abi::read_u32(memory_, address, abi::kEventModeOffset, cpu.pc);
-    if (mode > 1) {
-        fault("invalid event mode", address, abi::kOsEventSize, cpu.pc);
-    }
+    const uint32_t mode = event_mode(address, cpu.pc);
     std::erase_if(state.waiters, [&](const MutexWaiter& waiter) {
         const auto timed = state.timed_wait_deadlines.find(waiter.thread);
         if (timed == state.timed_wait_deadlines.end() ||
@@ -4777,27 +4811,13 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSInitEvent",
         [this](CPUContext& cpu, GuestMemory&) {
-            const uint32_t event = cpu.gpr[3];
-            validate_range(event, abi::kOsEventSize, cpu.pc,
-                           MemoryAccess::write);
-            abi::write_u32(memory_, event, 0, abi::kOsEventTag, cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventNameOffset, 0, cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventValueOffset,
-                           cpu.gpr[4] != 0, cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventQueueOffset, 0, cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventQueueOffset + 4, 0,
-                           cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventQueueOffset + 8, event,
-                           cpu.pc);
-            abi::write_u32(memory_, event, abi::kEventModeOffset, cpu.gpr[5],
-                           cpu.pc);
-            events_.insert_or_assign(event, EventState{});
+            init_event(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "OSResetEvent",
         [this](CPUContext& cpu, GuestMemory&) {
-            static_cast<void>(event(cpu.gpr[3], cpu.pc));
+            static_cast<void>(event(cpu.gpr[3], cpu.pc, cpu.lr));
             if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 cpu.gpr[3] == 0x4DEA643Cu) {
                 std::fprintf(stderr,

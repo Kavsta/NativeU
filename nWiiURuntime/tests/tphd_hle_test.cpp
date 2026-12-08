@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -687,6 +688,66 @@ void test_nfp_without_a_tag() {
     test::require(!rig.machine->nfp().state().initialized, "Finalize resets");
 }
 
+// zshaders2 NWIIU_NFP_EVENT_INIT: TPHD hands an uninitialised OSEvent to
+// SetActivateEvent and later polls it with OSWaitEventWithTimeout(e, 0) (after
+// a save load). The console library (and Cemu) OSInitEvent it (auto reset).
+void test_nfp_event_init_gate() {
+    constexpr auto init = "Initialize__Q2_2nn3nfpFv";
+    constexpr auto act_ev = "SetActivateEvent__Q2_2nn3nfpFP7OSEvent";
+    constexpr auto deact_ev = "SetDeactivateEvent__Q2_2nn3nfpFP7OSEvent";
+    constexpr auto poll = "OSWaitEventWithTimeout";
+    const Names names{{"nn_nfp", init}, {"nn_nfp", act_ev},
+                      {"nn_nfp", deact_ev}, {"coreinit", poll}};
+    constexpr uint32_t ev = kData + 0x200;
+    constexpr uint32_t ev2 = kData + 0x240;
+
+    unsetenv("NWIIU_NFP_EVENT_INIT");
+    unsetenv("NWIIU_EVENT_LENIENT");
+    {
+        Rig rig(names);
+        test::require(!rig.machine->nfp().event_init(),
+                      "NWIIU_NFP_EVENT_INIT is off by default");
+        rig.call(init);
+        rig.call(act_ev, {ev});
+        test::require(rig.r3() == 0 && rig.rd(ev) == 0,
+                      "default: SetActivateEvent only records the pointer");
+        test::require(rig.call(poll, {ev, 0, 0}).category ==
+                          StopCategory::guest_fault,
+                      "default: polling the untouched event faults");
+    }
+    setenv("NWIIU_NFP_EVENT_INIT", "1", 1);
+    {
+        Rig rig(names);
+        test::require(rig.machine->nfp().event_init(),
+                      "NWIIU_NFP_EVENT_INIT=1 is read at construction");
+        for (uint32_t o = 0; o < abi::kOsEventSize; o += 4) {
+            rig.wr(ev + o, 0xA5A5A5A5);
+        }
+        // Like Cemu, the event is initialised even before nfp Initialize.
+        rig.call(deact_ev, {ev2});
+        test::require(rig.r3() == nwii::runtime::kNfpResultNotInitialized &&
+                          rig.rd(ev2) == abi::kOsEventTag,
+                      "SetDeactivateEvent initialises the event before the "
+                      "state check");
+        rig.call(init);
+        rig.call(act_ev, {ev});
+        test::require(
+            rig.r3() == 0 && rig.rd(ev) == abi::kOsEventTag &&
+                rig.rd(ev + abi::kEventValueOffset) == 0 &&
+                rig.rd(ev + abi::kEventModeOffset) == 1 &&
+                rig.rd(ev + abi::kEventQueueOffset + 8) == ev &&
+                rig.machine->nfp().state().activate_event == ev,
+            "SetActivateEvent = OSInitEvent(e, not signalled, auto) + record");
+        const auto stop = rig.call(poll, {ev, 0, 0});
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          rig.r3() == 0,
+                      "the activate event polls FALSE (no tag ever arrives)");
+        rig.call(act_ev, {0});
+        test::require(rig.r3() == 0, "a null event pointer is only recorded");
+    }
+    unsetenv("NWIIU_NFP_EVENT_INIT");
+}
+
 void test_olv_upload_stubs_and_act_uuid() {
     constexpr auto add = "AddCommonData__Q3_2nn3olv15UploadParamBaseFUiPCUcT1";
     constexpr auto num = "GetDataTypeNum__Q3_2nn3olv15UploadParamBaseCFUi";
@@ -812,6 +873,7 @@ int main() {
     test_kpad_and_vpad_setters_record_state();
     test_sysapp_and_curl_report_unavailable();
     test_nfp_without_a_tag();
+    test_nfp_event_init_gate();
     test_olv_upload_stubs_and_act_uuid();
     test_zlib_inflate_roundtrip_and_chunking();
     test_zlib_rejects_bad_streams_and_data();

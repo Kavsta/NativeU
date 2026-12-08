@@ -1629,6 +1629,155 @@ void test_auto_reset_event_wakes_one_waiter() {
         "woken event waiter returns without blocking again");
 }
 
+// zshaders2 NWIIU_EVENT_LENIENT: TPHD polls OSWaitEventWithTimeout(e, 0) on an
+// event whose 'eVnT' tag is gone after a save load; Cemu reads the struct
+// without a tag check. Off: the old guest fault. On: Cemu's semantics.
+void test_event_lenient_untagged_events() {
+    constexpr uint32_t wait_timeout = kImportBase;
+    constexpr uint32_t signal = kImportBase + 4;
+    constexpr uint32_t reset = kImportBase + 8;
+    constexpr uint32_t wait = kImportBase + 12;
+    constexpr uint32_t signal_all = kImportBase + 16;
+    auto add_imports = [&](ExecutionImage& image) {
+        image.memory.map(kData, 0x100, {true, true, false});
+        image.imports.emplace(wait_timeout,
+                              nwii::runtime::ImportTarget{
+                                  "coreinit", "OSWaitEventWithTimeout"});
+        image.imports.emplace(
+            signal, nwii::runtime::ImportTarget{"coreinit", "OSSignalEvent"});
+        image.imports.emplace(
+            reset, nwii::runtime::ImportTarget{"coreinit", "OSResetEvent"});
+        image.imports.emplace(
+            wait, nwii::runtime::ImportTarget{"coreinit", "OSWaitEvent"});
+        image.imports.emplace(signal_all,
+                              nwii::runtime::ImportTarget{
+                                  "coreinit", "OSSignalEventAll"});
+    };
+
+    unsetenv("NWIIU_EVENT_LENIENT");
+    {
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        test::require(!machine.coreinit().event_lenient(),
+                      "NWIIU_EVENT_LENIENT is off by default");
+        test::require(invoke(machine, wait_timeout, {kData, 0, 0}).category ==
+                          StopCategory::guest_fault,
+                      "default: a poll of an untagged event is a guest fault");
+    }
+    {
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        test::require(invoke(machine, signal, {kData}).category ==
+                          StopCategory::guest_fault,
+                      "default: signalling an untagged event is a guest fault");
+    }
+
+    setenv("NWIIU_EVENT_LENIENT", "1", 1);
+    {
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        test::require(machine.coreinit().event_lenient(),
+                      "NWIIU_EVENT_LENIENT=1 is read at construction");
+        // Zeroed struct (tag 0, value 0, mode 0): the timeout-0 poll fails.
+        machine.main_context().gpr[3] = 0xFFFFFFFFu;
+        test::require(
+            invoke(machine, wait_timeout, {kData, 0, 0}).category ==
+                    StopCategory::instruction_budget &&
+                machine.main_context().gpr[3] == 0 &&
+                image.memory.read32(kData, 0) == 0,
+            "lenient: polling a cleared untagged event returns FALSE and "
+            "leaves the tag alone");
+        // Signal with no waiter sets the value (manual mode keeps it set).
+        invoke(machine, signal, {kData});
+        test::require(
+            image.memory.read32(kData + abi::kEventValueOffset, 0) == 1,
+            "lenient: OSSignalEvent sets an untagged event's value");
+        invoke(machine, wait_timeout, {kData, 0, 0});
+        test::require(
+            machine.main_context().gpr[3] == 1 &&
+                image.memory.read32(kData + abi::kEventValueOffset, 0) == 1,
+            "lenient: a manual-reset untagged event stays signalled");
+        invoke(machine, reset, {kData});
+        test::require(
+            image.memory.read32(kData + abi::kEventValueOffset, 0) == 0,
+            "lenient: OSResetEvent clears an untagged event");
+        // Auto-reset mode: the successful poll consumes the signal.
+        image.memory.write32(kData + abi::kEventModeOffset, 1, 0);
+        invoke(machine, signal_all, {kData});
+        invoke(machine, wait_timeout, {kData, 0, 0});
+        test::require(
+            machine.main_context().gpr[3] == 1 &&
+                image.memory.read32(kData + abi::kEventValueOffset, 0) == 0,
+            "lenient: an auto-reset untagged event is consumed by one wait");
+        invoke(machine, wait_timeout, {kData, 0, 0});
+        test::require(machine.main_context().gpr[3] == 0,
+                      "lenient: the consumed auto-reset event polls FALSE");
+        // A garbage mode word is manual reset (Cemu: mode == AUTO or else).
+        image.memory.write32(kData + 0x40 + abi::kEventModeOffset, 0xA5A5A5A5,
+                             0);
+        image.memory.write32(kData + 0x40 + abi::kEventValueOffset, 7, 0);
+        test::require(
+            invoke(machine, wait_timeout, {kData + 0x40, 0, 0}).category ==
+                    StopCategory::instruction_budget &&
+                machine.main_context().gpr[3] == 1 &&
+                image.memory.read32(kData + 0x40 + abi::kEventValueOffset,
+                                    0) == 7,
+            "lenient: a garbage mode word behaves as manual reset");
+        test::require(machine.coreinit().lenient_event_uses() >= 7,
+                      "lenient uses are counted");
+    }
+    {
+        // Blocking wait on an untagged cleared event parks the thread and a
+        // signal from a peer wakes it (host bookkeeping created on demand).
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        CPUContext peer;
+        peer.pc = signal;
+        peer.lr = kReturn;
+        peer.gpr[3] = kData;
+        const uint32_t peer_thread = machine.add_thread(peer, 17);
+        machine.set_thread_affinity(peer_thread, 1);
+        machine.block_thread(peer_thread, kData + 0x80);
+        auto& main = machine.main_context();
+        main.running = true;
+        main.pc = wait;
+        main.lr = kReturn;
+        main.gpr[3] = kData;
+        machine.run(1, 1);
+        test::require(
+            image.memory.read8(machine.main_thread_address() +
+                                   abi::kOsThreadStateOffset,
+                               0) == abi::kThreadWaiting,
+            "lenient: OSWaitEvent blocks on a cleared untagged event");
+        machine.wake_thread(peer_thread);
+        machine.run(1, 1);
+        test::require(
+            image.memory.read8(machine.main_thread_address() +
+                                   abi::kOsThreadStateOffset,
+                               0) == abi::kThreadReady,
+            "lenient: OSSignalEvent wakes the waiter of an untagged event");
+    }
+    {
+        // A properly initialised event is unchanged by the gate.
+        auto image = make_image();
+        add_imports(image);
+        image.imports.emplace(kImportBase + 20, nwii::runtime::ImportTarget{
+                                                    "coreinit", "OSInitEvent"});
+        Machine machine(image);
+        invoke(machine, kImportBase + 20, {kData, 0, 1});
+        const uint64_t before = machine.coreinit().lenient_event_uses();
+        invoke(machine, wait_timeout, {kData, 0, 0});
+        test::require(machine.main_context().gpr[3] == 0 &&
+                          machine.coreinit().lenient_event_uses() == before,
+                      "lenient: a tagged event takes the normal path");
+    }
+    unsetenv("NWIIU_EVENT_LENIENT");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -2642,6 +2791,7 @@ int main() {
     test_interrupt_enable_state_round_trip();
     test_os_receive_message_fifo_wrap_and_atomicity();
     test_auto_reset_event_wakes_one_waiter();
+    test_event_lenient_untagged_events();
     test_os_create_thread_abi_and_atomic_validation();
     test_os_set_thread_name_preserves_guest_pointer();
     test_os_set_thread_affinity_updates_scheduler_metadata();

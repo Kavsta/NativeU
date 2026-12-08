@@ -124,6 +124,21 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     std::optional<uint64_t> next_alarm_tick() const;
     size_t armed_alarm_count() const { return armed_alarms_.size(); }
 
+    // zshaders2 NWIIU_EVENT_LENIENT=1 (default off, read per instance):
+    // OSWaitEvent / OSWaitEventWithTimeout / OSSignalEvent(All) /
+    // OSResetEvent on an event without the 'eVnT' tag (never initialised,
+    // or its tag overwritten by the game) behave like Cemu, whose coreinit
+    // only asserts the tag in debug builds: the value / mode words are read
+    // from guest memory (mode other than 1 = manual reset), so a poll with
+    // timeout 0 on a cleared event returns FALSE, a signal sets the value.
+    // Off, such an event is a guest fault ("invalid event"), as before.
+    bool event_lenient() const { return event_lenient_; }
+    // OSInitEvent(event, value, mode): the guest fields + fresh host waiter
+    // bookkeeping (also used by nn_nfp's SetActivateEvent / SetDeactivateEvent).
+    void init_event(uint32_t event, uint32_t value, uint32_t mode,
+                    uint32_t pc);
+    uint64_t lenient_event_uses() const { return lenient_event_uses_; }
+
     uint32_t main_thread_address() const { return abi::kMainThread; }
     uint64_t ticks() const { return ticks_; }
     void advance_ticks(uint64_t delta) { ticks_ += delta; }
@@ -331,7 +346,10 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
                              uint32_t pc);
     HleAction send_message(CPUContext& cpu);
     HleAction receive_message(CPUContext& cpu);
-    EventState& event(uint32_t address, uint32_t pc);
+    EventState& event(uint32_t address, uint32_t pc, uint32_t lr = 0);
+    // 0 = manual, 1 = auto reset; any other value faults unless lenient
+    // (then manual, as Cemu's `mode == AUTO ? ... : manual`).
+    uint32_t event_mode(uint32_t address, uint32_t pc) const;
     HleAction wait_event(CPUContext& cpu);
     HleAction wait_event_with_timeout(CPUContext& cpu);
     HleAction signal_event(CPUContext& cpu, bool all);
@@ -367,6 +385,8 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint16_t next_thread_id_{2};
     uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
+    bool event_lenient_{};
+    uint64_t lenient_event_uses_{};
     // tphd-hle (cafe_coreinit_extra.cpp): semaphores, condition variables,
     // thread sleep queues, locked cache, calendar time and thread control.
     struct SemaphoreState {

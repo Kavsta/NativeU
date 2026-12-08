@@ -3,6 +3,7 @@
 #include <cstdint>
 
 namespace nwii::runtime {
+class CafeCoreinit;
 class CafeRuntime;
 class ExecutionImage;
 class GuestMemory;
@@ -29,7 +30,13 @@ struct NfpState {
 
 class CafeNfp {
 public:
-    explicit CafeNfp(ExecutionImage& image);
+    // zshaders2 NWIIU_NFP_EVENT_INIT=1 (default off, read per instance):
+    // SetActivateEvent / SetDeactivateEvent initialise the event like the
+    // console library (Cemu: OSInitEvent(e, not signalled, auto reset))
+    // before recording it. Off, the pointer is only recorded: a title that
+    // never calls OSInitEvent itself (TPHD polls the activate event with
+    // OSWaitEventWithTimeout(e, 0)) then faults on an untagged event.
+    explicit CafeNfp(ExecutionImage& image, CafeCoreinit* coreinit = nullptr);
     CafeNfp(const CafeNfp&) = delete;
     CafeNfp& operator=(const CafeNfp&) = delete;
     CafeNfp(CafeNfp&&) = delete;
@@ -37,9 +44,13 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
     const NfpState& state() const { return state_; }
+    bool event_init() const { return event_init_; }
 
 private:
+    void init_event(uint32_t event, uint32_t pc);
     GuestMemory& memory_;
+    CafeCoreinit* coreinit_{};
+    bool event_init_{};
     NfpState state_;
 };
 } // namespace nwii::runtime
