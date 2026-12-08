@@ -294,9 +294,11 @@ void test_checked_in_wwhd_profile_matches_builtin_target() {
     test::require(config.hle_hooks.size() == 1 &&
                       config.hle_hooks.at(0x0275F480u) == "Yaz0Decode",
                   "wwhd Yaz0Decode hook");
-    test::require(!config.generator_chain_blocks &&
-                      !config.generator_batch_accounting,
-                  "wwhd keeps the plain generator output");
+    // wwhd3 2026-12-08: the chained flavour (3D intro 20-29 -> 30 fps).
+    test::require(config.generator_chain_blocks &&
+                      config.generator_batch_accounting &&
+                      config.generator_lean_guard,
+                  "wwhd generates the chained flavour with the lean guard");
 }
 } // namespace
 

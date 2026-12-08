@@ -16,6 +16,18 @@ entry_point  = 0x028EA9E0
 [hle_hooks]
 "0275F480" = "Yaz0Decode"
 
+[generator]
+# Chained code flavour (wwhd3 2026-12-08, as Color Splash / TPHD): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (set by NWIIU_PROFILE=wwhd-fast). Box 3, same
+# chained binary: switches off 20-29 fps in the 3D intro / first gameplay (frames past the
+# 33 ms vsync slot fall to 20 fps), on 30.0 fps steady from the title to the gameplay HUD
+# (render core 28-30 ms/frame, guest main thread 20-23 ms), 4083 -> 4970 swaps in 175 s.
+# `--no-chain-blocks --no-batch-accounting --no-lean-guard` generates the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
 # Runtime environment: NWIIU_PROFILE=wwhd (rendering gates) or NWIIU_PROFILE=wwhd-fast
 # (+ speed set incl. NWIIU_GMEM_FAST=1, wwhd9: +50 % swaps, frames identical) export the
 # rows below when this file is NWIIU_TITLE_CONFIG (wiiusplit 2026-12-08: the rows moved here
