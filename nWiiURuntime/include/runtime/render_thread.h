@@ -45,6 +45,21 @@ inline Mode parse_mode(const char* value) {
     return Mode::off;
 }
 
+// wwhd5 NWIIU_RENDER_THREAD_YIELD=1 (default off): the SDL main thread's ring
+// consumer (WwhdRenderer::live_service) returns after the command in progress
+// when an interrupt() is pending, instead of first draining every queued
+// command. The cooperative scheduler hands the guest host thread one
+// instruction budget at a time (Machine::run_coop_async) and only starts the
+// next one after main_service() returns; with a full ring (Wind Waker HD:
+// 3000-7000 draws per frame, ring 2048) the guest sat idle until the whole
+// ring was drained, which serialised guest and render work again. Order is
+// unchanged (FIFO ring, the next main_service() call continues where this one
+// stopped); only when the main thread notices the finished budget moves.
+// "1" = on, anything else = off.
+inline bool parse_yield(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 // NWIIU_RENDER_THREAD_RING: slots in the command ring. Default 256; a value
 // is clamped to 64..4096 (each slot holds a GX2 state copy, ~12.5 KB). With
 // NWIIU_RENDER_THREAD_FRAMES=1 the ring bounds how far the render thread may
@@ -217,6 +232,11 @@ public:
     }
 
     // ---- any thread ----
+    // Consumer, between commands (NWIIU_RENDER_THREAD_YIELD): true once for a
+    // pending interrupt(), which then no longer wakes the next wait_work().
+    bool take_interrupt() {
+        return interrupt_.exchange(false, std::memory_order_seq_cst);
+    }
     // Makes the consumer's wait_work() return Wake::interrupted once.
     void interrupt() {
         interrupt_.store(true, std::memory_order_seq_cst);

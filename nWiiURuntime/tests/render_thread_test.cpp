@@ -276,6 +276,102 @@ static void test_interrupt_keeps_work() {
     producer.join();
 }
 
+// wwhd5 NWIIU_RENDER_THREAD_YIELD: the consumer loop of
+// WwhdRenderer::live_service (peek / execute / complete, wait_work when empty),
+// with the yield check after each completed command. `interrupt_before` = id
+// of the command during whose execution the producer side calls interrupt()
+// (the guest finishing its budget). Returns why the call ended.
+static Ring::Wake service(Ring& ring, bool yield, std::vector<uint32_t>& order,
+                          uint32_t interrupt_before, Clock::duration wait) {
+    const auto deadline = Clock::now() + wait;
+    for (;;) {
+        Command* c = ring.peek();
+        if (c == nullptr) {
+            const auto wake = ring.wait_work(deadline);
+            if (wake != Ring::Wake::work) return wake;
+            continue;
+        }
+        if (c->id == interrupt_before) ring.interrupt();
+        order.push_back(c->id);
+        ring.complete();
+        if (yield && ring.take_interrupt()) return Ring::Wake::interrupted;
+    }
+}
+
+static void test_parse_yield() {
+    test::require(!rt::parse_yield(nullptr) && !rt::parse_yield("") && !rt::parse_yield("0"),
+                  "yield: unset / empty / 0 = off");
+    test::require(rt::parse_yield("1"), "yield: 1 = on");
+    test::require(!rt::parse_yield("2") && !rt::parse_yield("10") && !rt::parse_yield("on"),
+                  "yield: other values = off");
+}
+
+static void test_yield_returns_between_commands() {
+    // off: an interrupt during command 3 is only seen once the ring is empty
+    {
+        Ring ring(8, 0);
+        for (uint32_t id = 1; id <= 5; ++id) submit(ring, id, 0);
+        std::vector<uint32_t> order;
+        const auto wake = service(ring, false, order, 3, std::chrono::seconds(1));
+        test::require(wake == Ring::Wake::interrupted, "off: ends on the interrupt");
+        test::require(order == std::vector<uint32_t>({1, 2, 3, 4, 5}), "off: drained first");
+        test::require(ring.peek() == nullptr, "off: ring empty");
+    }
+    // on: returns right after command 3; 4 and 5 stay queued, in order
+    {
+        Ring ring(8, 0);
+        for (uint32_t id = 1; id <= 5; ++id) submit(ring, id, 0);
+        std::vector<uint32_t> order;
+        auto wake = service(ring, true, order, 3, std::chrono::seconds(1));
+        test::require(wake == Ring::Wake::interrupted, "on: ends on the interrupt");
+        test::require(order == std::vector<uint32_t>({1, 2, 3}), "on: returns after the command in progress");
+        test::require(ring.peek() != nullptr && ring.peek()->id == 4, "on: rest queued in order");
+        test::require(ring.completed() == 3 && ring.submitted() == 5, "on: tickets 1-3 completed");
+        // the consumed interrupt does not end the next call early
+        wake = service(ring, true, order, 0, std::chrono::milliseconds(20));
+        test::require(wake == Ring::Wake::timeout, "on: next call drains, then times out");
+        test::require(order == std::vector<uint32_t>({1, 2, 3, 4, 5}), "on: same order overall");
+    }
+    // on, no interrupt: identical to off (drain, then the deadline)
+    {
+        Ring ring(8, 0);
+        for (uint32_t id = 1; id <= 4; ++id) submit(ring, id, 0);
+        std::vector<uint32_t> order;
+        const auto wake = service(ring, true, order, 0, std::chrono::milliseconds(20));
+        test::require(wake == Ring::Wake::timeout && order.size() == 4, "on: no interrupt = full drain");
+    }
+}
+
+// Producer thread commits 20000 commands and interrupts every 7th; the
+// consumer serves with yield on and returns after each interrupt. Every
+// command runs exactly once, in submission order, and the producer's ticket
+// fence still completes.
+static void test_yield_stream() {
+    Ring ring(64, 50);
+    constexpr uint32_t kCommands = 20000;
+    std::atomic<bool> produced{false};
+    std::thread producer([&] {
+        for (uint32_t id = 1; id <= kCommands; ++id) {
+            submit(ring, id, 0);
+            if (id % 7 == 0) ring.interrupt();
+        }
+        test::require(ring.wait(kCommands), "yield stream: fence completes");
+        produced.store(true);
+    });
+    std::vector<uint32_t> order;
+    uint32_t returns = 0;
+    while (!produced.load() || ring.peek() != nullptr) {
+        if (service(ring, true, order, 0, std::chrono::milliseconds(2)) ==
+            Ring::Wake::interrupted)
+            ++returns;
+    }
+    producer.join();
+    bool in_order = order.size() == kCommands;
+    for (uint32_t i = 0; in_order && i < kCommands; ++i) in_order = order[i] == i + 1;
+    test::require(in_order, "yield stream: every command once, in order");
+    test::require(returns > 0, "yield stream: the consumer returned on interrupts");
+}
+
 static void test_range_hash() {
     std::array<uint8_t, 37> a{};
     for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i * 3);
@@ -1465,6 +1561,9 @@ int main() {
     test_serial_mode();
     test_failure_wakes_producer();
     test_interrupt_keeps_work();
+    test_parse_yield();
+    test_yield_returns_between_commands();
+    test_yield_stream();
     test_range_hash();
     test_surface_predictor();
     test_surface_request_key();

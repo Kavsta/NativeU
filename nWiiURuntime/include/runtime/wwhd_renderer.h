@@ -190,6 +190,9 @@ public:
                 live_serial_ = mode == rthread::Mode::serial;
                 const char* verify = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_VERIFY");
                 live_verify_ = verify != nullptr && verify[0] == '1';
+                // wwhd5: return to the scheduler loop between commands once
+                // the guest budget is done (render_thread.h parse_yield).
+                live_yield_ = rthread::parse_yield(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_YIELD"));
                 // 256 slots of ~12.6 KB stay inside the L2 cache; a full ring
                 // only makes the guest wait for one slot (back pressure).
                 live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
@@ -251,12 +254,12 @@ public:
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
-                             "snap_vtx_kb=%u read_check=%d snap_desc=%d vtx_range=%d\n",
+                             "snap_vtx_kb=%u read_check=%d snap_desc=%d vtx_range=%d yield=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
                              live_ring_->capacity(), live_surf_async_, live_snap_level_,
                              live_snap_ ? live_snap_->capacity() >> 20 : size_t{0},
                              live_snap_vtx_max_ >> 10, live_shadow_ ? 1 : 0,
-                             live_desc_ ? 1 : 0, vtx_range_on_ ? 1 : 0);
+                             live_desc_ ? 1 : 0, vtx_range_on_ ? 1 : 0, live_yield_ ? 1 : 0);
             }
         }
     }
@@ -9851,6 +9854,11 @@ private:
             }
             live_ring_->complete();
             if (swap && ++live_swaps_ % 300 == 0) live_stats();
+            // wwhd5 NWIIU_RENDER_THREAD_YIELD: a pending interrupt (the guest
+            // budget finished, or a main-thread wait predicate changed) ends
+            // this service call now; the queued rest stays in order for the
+            // next call instead of keeping the guest host thread idle.
+            if (live_yield_ && live_ring_->take_interrupt()) return;
         }
     }
 
@@ -10012,6 +10020,7 @@ private:
     bool live_{};
     bool live_serial_{};
     bool live_verify_{};
+    bool live_yield_{};  // wwhd5 NWIIU_RENDER_THREAD_YIELD
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
     std::atomic<bool> live_surface_result_{};
