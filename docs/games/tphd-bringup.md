@@ -43,6 +43,14 @@ quad, and render targets went through CPU readback (loading screen 11 fps,
 attract 13 fps); with them the attract scene, logo and title screen render
 like the console (25 / 20 fps).
 
+And `NWIIU_SI_MODEL=1`: the game links the SDK GameCube PAD library, which
+polls the legacy serial interface through `__OSReadRegister32Ex` interface 6.
+Without a model every register read 0, all four GameCube ports looked
+connected, and since the game runs with its development flag set it drew the
+JSystem JUTProcBar CPU/GPU meter (shown while PAD port 3, the debug pad, is
+connected) along the bottom of the loading screen, the attract scene and the
+title. The model reports "no controller" on every polled port, like Cemu.
+
 ## What the bring-up added to the shared runtime
 
 All generic, with unit tests; Color Splash and WWHD behave as before (new
