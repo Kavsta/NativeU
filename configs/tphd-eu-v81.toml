@@ -45,6 +45,10 @@ max_vs_signatures_per_program = 8
 
 # Shipped pipeline list (csshaderlist S1-S5, tphd-play 2026-12-08): keys + pipeline state only, no shader
 # data. Harvested with tools/pm_harvest_pipelines.sh (PM_PROFILE=tphd); used when NWIIU_SHADER_LIST=1.
+# zlists 2026-12-08: 267 records / 217 vertex signatures / 0 register variants = the control route + one run per
+# save point (community chapters 3 / 9 / 100 %, debug saves ZTP81 / ZTP85) + the attract demo (no input until
+# the title: the in-engine demo scenes; covers every program of the Cemu reference cache). All resolve on a
+# fresh machine through the first-launch scan.
 [shader_list]
 list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
 signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
