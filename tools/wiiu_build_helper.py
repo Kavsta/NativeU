@@ -12,8 +12,8 @@ Generic tooling, no game content. Standard library only. Subcommands:
                                             tree against NEW.manifest, record .wb/{manifest.tsv,TREE}
   adopt     --src D                          record the current tree of an existing directory as its manifest (no changes)
   genid     --src D [--overlay OV.tar] [--export E]
-                                            shard/generator identity: generator + analyzer sources, the runtime header closure
-                                            that generated shards include, and an export fingerprint
+                                            shard identity (genid) = runtime header closure that generated shards include + export
+                                            fingerprint; gen_hash = generator + analyzer sources (informational: export may be stale)
   testargs  NAME                             ctest selection (full | pm | quick | re:<regex>) -> ctest arguments
   spawn     --log FILE -- CMD...             start CMD detached (own session, output appended to FILE), print its pid
   lockrun   --lock FILE [--wait S] --info TXT -- CMD...
@@ -296,13 +296,19 @@ def genid(src, ov_members=None, export_dir=None, manifest=None):
     for root in GEN_ROOTS:
         files += view.listing(root, manifest)
     closure = shard_closure(view, manifest)
-    h = hashlib.sha256()
-    for p in sorted(set(files) | set(closure)):
-        data = view.read(p)
-        h.update(("%s %s\n" % (p, sha256_bytes(data) if data is not None else "missing")).encode())
+
+    def digest(paths):
+        h = hashlib.sha256()
+        for p in sorted(set(paths)):
+            data = view.read(p)
+            h.update(("%s %s\n" % (p, sha256_bytes(data) if data is not None else "missing")).encode())
+        return h.hexdigest()
+
+    # The shard objects depend on the export (what the generator already produced) and on the runtime headers the shard code includes.
+    # The generator / analyzer sources only matter when the export is regenerated: reported separately (gen_hash), never a rebuild trigger.
     fp = export_fingerprint(export_dir)
-    gid = hashlib.sha256((h.hexdigest() + fp).encode()).hexdigest()[:12]
-    return {"genid": gid, "sources": h.hexdigest()[:12], "closure": closure, "gen_files": len(files), "export": fp}
+    gid = hashlib.sha256((digest(closure) + fp).encode()).hexdigest()[:12]
+    return {"genid": gid, "gen_hash": digest(files)[:12], "closure": closure, "gen_files": len(files), "export": fp}
 
 
 # ---------- lock ----------

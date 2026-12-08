@@ -68,7 +68,9 @@ if [ "${1:-}" = "__r" ]; then
     [ -f "$NATIVE/CMakeCache.txt" ] || echo "note: $NATIVE not configured (first native build will configure it, a FULL shard build)"
     printf 'SRC=%s\nTOOLS=%s\nNATIVE=%s\nEXPORT=%s\n' "$SRC" "$TOOLS" "$NATIVE" "$EXPORT" > "$WB/state/$t.conf"
     python3 -I "$HERE/wiiu_build_helper.py" adopt --src "$SRC"
-    python3 -I "$HERE/wiiu_build_helper.py" genid --src "$SRC" --export "$EXPORT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"
+    GJ="$(python3 -I "$HERE/wiiu_build_helper.py" genid --src "$SRC" --export "$EXPORT")"
+    echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"
+    echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])' > "$WB/state/$t.genhash"
     echo "adopted $t: gen=$(cat "$WB/state/$t.gen")" ;;
   submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) SHIP   (overlay tar.zst on stdin) -> detached job
     t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"
@@ -101,13 +103,17 @@ if [ "${1:-}" = "__r" ]; then
     # ---- identity check BEFORE touching the tree
     phase identity; guard 1
     mkdir -p "$SRC"; [ -f "$SRC/.wb/manifest.tsv" ] || { say "SRC has no manifest: fresh tree (or run adopt)"; }
-    NEWGEN="$($H genid --src "$SRC" --overlay "$ov" --export "$EXPORT" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
+    GJ="$($H genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"
+    NEWGEN="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
+    NEWGH="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])')"
+    OLDGH="$(cat "$WB/state/$t.genhash" 2>/dev/null || echo none)"
+    [ "$OLDGH" = "$NEWGH" ] || say "NOTE: generator/analyzer sources changed ($OLDGH -> $NEWGH): the export may be STALE (regenerate it if the change affects generated code); shards are not rebuilt for this"
     OLDGEN="$(cat "$WB/state/$t.gen" 2>/dev/null || echo none)"
     say "shard identity: recorded=$OLDGEN new=$NEWGEN"
     FRESH=0; [ -f "$NATIVE/CMakeCache.txt" ] || FRESH=1
     if [ "$native" = 1 ] && [ "$FRESH" = 0 ] && [ "$OLDGEN" != "$NEWGEN" ]; then
       if [ "$OLDGEN" = none ]; then say "REFUSED: $NATIVE exists but has no recorded identity; run 'adopt' (or pass --allow-shard-rebuild to rebuild it)"; [ "$allow" = 1 ] || fin 6; fi
-      if [ "$allow" != 1 ]; then say "REFUSED: SHARD IDENTITY CHANGED (generator / shard header closure / export): ALL shards would rebuild. Pass --allow-shard-rebuild if intended"; fin 6; fi
+      if [ "$allow" != 1 ]; then say "REFUSED: SHARD IDENTITY CHANGED (shard header closure / export): ALL shards would rebuild. Pass --allow-shard-rebuild if intended"; fin 6; fi
       say "shard rebuild allowed (in place, disk-neutral)"
     fi
     pend
@@ -139,7 +145,7 @@ if [ "${1:-}" = "__r" ]; then
     fi
     SHA=""; SIZE=""; TUS=""
     if [ "$native" = 1 ]; then
-      phase native; guard $([ "$FRESH" = 1 ] && echo 6 || echo 2)
+      phase native; guard $([ "$FRESH" = 1 ] && echo 6 || echo 1)
       [ -f "$EXPORT/program.cmake" ] || { say "export missing: $EXPORT/program.cmake (stream the export first; see docs/wiiu-build.md)"; fin 11; }
       if [ "$FRESH" = 1 ]; then
         say "FRESH native dir: full shard build"; mkdir -p "$NATIVE"
@@ -153,7 +159,7 @@ if [ "${1:-}" = "__r" ]; then
       phase strip
       strip -x "$EXE" && SHA="$(shasum -a 256 "$EXE" | cut -d' ' -f1)"; SIZE="$(stat -f %z "$EXE")"
       say "stripped in place: sha256=$SHA size=$SIZE"; pend
-      echo "$NEWGEN" > "$WB/state/$t.gen"
+      echo "$NEWGEN" > "$WB/state/$t.gen"; echo "$NEWGH" > "$WB/state/$t.genhash"
     else echo "$NEWGEN" > "$WB/state/$t.gen.tools-only"; fi
     {
       echo "JOB=$job"; echo "TREE=$(cat "$SRC/.wb/TREE")"; echo "GEN=$NEWGEN"; echo "EXE=$EXE"; echo "SHA256=$SHA"; echo "SIZE=$SIZE"

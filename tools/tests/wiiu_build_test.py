@@ -130,7 +130,7 @@ class T(unittest.TestCase):
         g0 = wbh.genid(src)
         self.assertEqual(sorted(g0["closure"]), ["nWiiURuntime/include/runtime/execution_image.h", "nWiiURuntime/include/runtime/executor.h"])
 
-        def gen_with(change):
+        def gen_with(change, want_gen=False):
             new = dict(BASE)
             new.update(change)
             ov = os.path.join(self.td, "g%d.tar" % time.time_ns())
@@ -143,16 +143,20 @@ class T(unittest.TestCase):
                         nm = wbh.parse_manifest(d.decode())
                     elif not ti.name.startswith(".wb/"):
                         members[ti.name] = d
-            return wbh.genid(src, members, None, nm)["genid"]
+            r = wbh.genid(src, members, None, nm)
+            return r["genid"] if not want_gen else r["gen_hash"]
 
         same = gen_with({})
         self.assertEqual(same, g0["genid"])
         # runtime-only edits (renderer header, a .cpp, a toml) do NOT change the identity
         self.assertEqual(gen_with({"nWiiURuntime/include/runtime/gx2_runtime.h": b"// changed\n", "nWiiURuntime/src/gx2_runtime.cpp": b"int b;\n",
                                    "configs/t.toml": b"a=9\n"}), g0["genid"])
-        # a shard-included header, the generator, or a header pulled in by one DO
+        # a shard-included header or a header pulled in by one DOES
         self.assertNotEqual(gen_with({"nWiiURuntime/include/runtime/execution_image.h": b"// changed\n"}), g0["genid"])
-        self.assertNotEqual(gen_with({"nWiiURecomp/src/project_generator.cpp": BASE["nWiiURecomp/src/project_generator.cpp"] + b"//\n"}), g0["genid"])
+        # generator edits do not (the export fingerprint decides), but they change gen_hash: "export may be stale"
+        gen = {"nWiiURecomp/src/project_generator.cpp": BASE["nWiiURecomp/src/project_generator.cpp"] + b"//\n"}
+        self.assertEqual(gen_with(gen), g0["genid"])
+        self.assertNotEqual(gen_with(gen, True), g0["gen_hash"])
 
     def test_export_fingerprint_changes_with_the_export(self):
         e = os.path.join(self.td, "e")
