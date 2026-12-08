@@ -244,6 +244,39 @@ bool CafeRuntime::next_vpad_touch() {
     return taken;
 }
 
+// tphdgfx NWIIU_KPAD_PRO: the Pro Controller reads the same host pad and pad
+// script as the GamePad (VPADRead): buttons ORed, script sticks override the
+// host sticks while held, an analog LS:x:y line wins for the left stick.
+kpad_pro::Input CafeRuntime::kpad_pro_input() {
+    const bool script_only = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+    VpadInput host;
+    if (!script_only) {
+        std::lock_guard lock(vpad_input_mutex_);
+        host = vpad_input_;
+    }
+    const uint32_t swap = gx2_.state().swap_count;
+    kpad_pro::Input input;
+    input.vpad_buttons = host.buttons | scripted_pad_buttons(swap);
+    float lx = host.sticks[0], ly = host.sticks[1], rx = host.sticks[2], ry = host.sticks[3];
+    const uint32_t mask = scripted_pad().mask(swap);
+    float slx, sly, srx, sry;
+    PadScript::sticks(mask, slx, sly, srx, sry);
+    if (mask & (PadScript::kLSU | PadScript::kLSD | PadScript::kLSL | PadScript::kLSR)) {
+        lx = slx;
+        ly = sly;
+    }
+    if (mask & (PadScript::kRSU | PadScript::kRSD | PadScript::kRSL | PadScript::kRSR)) {
+        rx = srx;
+        ry = sry;
+    }
+    scripted_pad().left_stick(swap, lx, ly);
+    input.lx = lx;
+    input.ly = ly;
+    input.rx = rx;
+    input.ry = ry;
+    return input;
+}
+
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
     if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
@@ -251,6 +284,17 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
     proc_ui_.register_handlers(*this);
     padscore_.register_handlers(*this);
+    // tphdgfx NWIIU_KPAD_PRO: input, connect callback and guest time for the
+    // Pro Controller path (inert while the gate is off).
+    padscore_.set_kpad_pro_hooks(KpadProHooks{
+        [this] { return kpad_pro_input(); },
+        [this](uint32_t function, uint32_t channel) {
+            if (machine_ != nullptr) {
+                // r3 = channel, r4 = WPAD_ERR_NONE (extra arguments default 0)
+                machine_->queue_callback(function, channel, true);
+            }
+        },
+        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
     register_handler(
@@ -1075,8 +1119,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // pad 0 is always connected (Cemu VPADRead);
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
-                        const uint32_t scripted = scripted_pad_buttons(input_swap);
-                        const uint32_t host_buttons = host.buttons;
+                        // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
+                        // script drive the Pro Controller (KPAD channel 0); the
+                        // GamePad stays connected with no buttons / sticks.
+                        const bool pro_only = kpad_pro_mode() == kpad_pro::Mode::pro;
+                        const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
+                        const uint32_t host_buttons = pro_only ? 0u : host.buttons;
                         const uint32_t held = host_buttons | scripted;
                         memory.write32(cpu.gpr[4], held, cpu.pc);
                         {
@@ -1097,6 +1145,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 rx = srx; ry = sry;
                             }
                             scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
+                            if (pro_only) {
+                                lx = ly = rx = ry = 0.0f;
+                            }
                             const float axes[4] = {lx, ly, rx, ry};
                             if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
                                 static std::array<float, 4> previous_axes{};
@@ -1390,10 +1441,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                      [](CPUContext&, GuestMemory&) {
                          return HleAction::return_to_lr;
                      });
-    // WPADProbe(chan, type*): no Wii remote is ever attached (-1).
+    // WPADProbe(chan, type*): no Wii remote is ever attached (-1), except the
+    // Pro Controller of NWIIU_KPAD_PRO on channel 0 (type 31 = URCC, Cemu).
     register_handler(
         "padscore", "WPADProbe",
         [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
+                if (cpu.gpr[4] != 0) {
+                    memory.write32(cpu.gpr[4], kpad_pro::kDeviceUrcc, cpu.pc);
+                }
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
             if (cpu.gpr[4] != 0) {
                 memory.write32(cpu.gpr[4], 0xFFu, cpu.pc);
             }

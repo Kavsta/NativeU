@@ -150,6 +150,8 @@ private:
     std::atomic<bool> vpad_touch_pending_{false};
     // Advance vpad_touch_ to the next queued event; true if one was taken.
     bool next_vpad_touch();
+    // tphdgfx NWIIU_KPAD_PRO: host pad + pad script input for the Pro Controller.
+    kpad_pro::Input kpad_pro_input();
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;

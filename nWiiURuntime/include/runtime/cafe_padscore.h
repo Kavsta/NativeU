@@ -1,10 +1,14 @@
 #pragma once
 
+#include "runtime/kpad_pro.h"
+
 #include <array>
 #include <cstdint>
+#include <functional>
 
 namespace nwii::runtime {
 class CafeRuntime;
+class GuestMemory;
 
 // Host-observable padscore state. Fields are added only as the authenticated
 // trace reaches the call that mutates them; no controller is connected in this
@@ -25,6 +29,10 @@ struct PadscoreState {
     std::array<bool, 4> kpad_dpd{};
     std::array<bool, 4> kpad_mpls{};
     std::array<uint32_t, 4> kpad_connect_callback{};
+    // tphdgfx NWIIU_KPAD_PRO: connect callbacks queued for the Pro Controller
+    // on channel 0 and Pro samples delivered by KPADRead(Ex).
+    uint32_t kpad_pro_connects{};
+    uint32_t kpad_pro_samples{};
 
     bool operator==(const PadscoreState&) const = default;
 };
@@ -37,6 +45,20 @@ inline constexpr uint32_t kKpadUnifiedWpadStatusSize = 0x44;
 // is the byte count a KPADSetMplsWorkarea buffer must provide.
 inline constexpr uint32_t kKpadMplsWorkSize = 0x5FE0;
 
+// tphdgfx NWIIU_KPAD_PRO: what the Pro Controller path needs from the runtime
+// (CafeRuntime installs these): the current host / scripted pad input, a way to
+// queue the guest connect callback (function, channel; reason = WPAD_ERR_NONE)
+// and the guest time. Unset hooks = no input / no callback / time 0.
+struct KpadProHooks {
+    std::function<kpad_pro::Input()> input;
+    std::function<void(uint32_t function, uint32_t channel)> queue_connect;
+    std::function<uint64_t()> now_ticks;
+};
+
+// NWIIU_KPAD_PRO mode of this process (cached), test override first.
+kpad_pro::Mode kpad_pro_mode();
+void kpad_pro_set_mode_for_test(int mode);  // -1 = environment
+
 class CafePadscore {
 public:
     CafePadscore() = default;
@@ -47,8 +69,15 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
     const PadscoreState& state() const { return state_; }
+    void set_kpad_pro_hooks(KpadProHooks hooks) { pro_hooks_ = std::move(hooks); }
 
 private:
+    // KPADRead / KPADReadEx on a channel with the Pro Controller: writes one
+    // sample (or none, see kpad_pro::Reader::take) and returns the count.
+    uint32_t read_pro(GuestMemory& memory, uint32_t pc, uint32_t buffer,
+                      uint32_t length, uint32_t error_out);
     PadscoreState state_;
+    KpadProHooks pro_hooks_;
+    kpad_pro::Reader pro_reader_;
 };
 } // namespace nwii::runtime

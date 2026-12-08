@@ -500,6 +500,12 @@ target_link_libraries(cafe_padscore_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_padscore_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_padscore_test COMMAND cafe_padscore_test)
 
+# tphdgfx NWIIU_KPAD_PRO: Pro Controller on KPAD / WPAD channel 0 (all modes via the test override)
+add_executable(kpad_pro_test tests/kpad_pro_test.cpp)
+target_link_libraries(kpad_pro_test PRIVATE nwiiu_runtime)
+target_include_directories(kpad_pro_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME kpad_pro_test COMMAND kpad_pro_test)
+
 add_executable(cafe_offline_stubs_test tests/cafe_offline_stubs_test.cpp)
 target_link_libraries(cafe_offline_stubs_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_offline_stubs_test PRIVATE ../nWiiUAnalyzer/tests)

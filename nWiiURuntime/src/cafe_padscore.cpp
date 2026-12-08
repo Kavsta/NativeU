@@ -1,11 +1,52 @@
 #include "runtime/cafe_padscore.h"
 
 #include "runtime/cafe_runtime.h"
+#include "runtime/env_cache.h"
 #include "runtime/memory.h"
 
+#include <atomic>
 #include <limits>
 
 namespace nwii::runtime {
+
+namespace {
+std::atomic<int> g_kpad_pro_override{-1};
+}  // namespace
+
+kpad_pro::Mode kpad_pro_mode() {
+    const int o = g_kpad_pro_override.load();
+    if (o >= 0) {
+        return static_cast<kpad_pro::Mode>(o);
+    }
+    static const kpad_pro::Mode mode =
+        kpad_pro::mode_from(NWII_CACHED_GETENV("NWIIU_KPAD_PRO"));
+    return mode;
+}
+
+void kpad_pro_set_mode_for_test(int mode) { g_kpad_pro_override.store(mode); }
+
+uint32_t CafePadscore::read_pro(GuestMemory& memory, uint32_t pc,
+                                uint32_t buffer, uint32_t length,
+                                uint32_t error_out) {
+    const uint64_t now = pro_hooks_.now_ticks ? pro_hooks_.now_ticks() : 0;
+    if (!pro_reader_.take(now, length)) {
+        if (error_out != 0) {
+            memory.write32(error_out, static_cast<uint32_t>(kpad_pro::kErrNoSampleData), pc);
+        }
+        return 0;
+    }
+    memory.validate_range(buffer, kpad_pro::kStatusSize, pc, MemoryAccess::write);
+    const kpad_pro::Input input = pro_hooks_.input ? pro_hooks_.input() : kpad_pro::Input{};
+    const auto bytes = kpad_pro::encode(pro_reader_.next(input));
+    for (uint32_t i = 0; i < kpad_pro::kStatusSize; ++i) {
+        memory.write8(buffer + i, bytes[i], pc);
+    }
+    if (error_out != 0) {
+        memory.write32(error_out, static_cast<uint32_t>(kpad_pro::kErrNone), pc);
+    }
+    ++state_.kpad_pro_samples;
+    return 1;
+}
 
 void CafePadscore::register_handlers(CafeRuntime& runtime) {
     // WUT: void WPADEnableURCC(BOOL enable). Decaf treats it as a stub with no
@@ -99,15 +140,25 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // KPADRead(chan, buf, length) / KPADReadEx(chan, buf, length, err*): no
+    // controller (-2) unless NWIIU_KPAD_PRO puts a Pro Controller on channel 0.
     runtime.register_handler(
         "padscore", "KPADRead",
-        [](CPUContext& cpu, GuestMemory&) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
+                cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], 0);
+                return HleAction::return_to_lr;
+            }
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "padscore", "KPADReadEx",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
+                cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
+                return HleAction::return_to_lr;
+            }
             if (cpu.gpr[6] != 0) {
                 memory.write32(cpu.gpr[6], 0xFFFFFFFE, cpu.pc);
             }
@@ -154,8 +205,20 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
-            const uint32_t previous = state_.kpad_connect_callback[cpu.gpr[3]];
-            state_.kpad_connect_callback[cpu.gpr[3]] = cpu.gpr[4];
+            const uint32_t channel = cpu.gpr[3];
+            const uint32_t callback = cpu.gpr[4];
+            const uint32_t previous = state_.kpad_connect_callback[channel];
+            state_.kpad_connect_callback[channel] = callback;
+            // NWIIU_KPAD_PRO: the Pro Controller on channel 0 is already
+            // connected, so the new callback hears it once (chan, WPAD_ERR_NONE)
+            // the way Cemu's padscore tick reports a connected controller.
+            if (channel == 0 && callback != 0 &&
+                kpad_pro_mode() != kpad_pro::Mode::off) {
+                if (pro_hooks_.queue_connect) {
+                    pro_hooks_.queue_connect(callback, channel);
+                }
+                ++state_.kpad_pro_connects;
+            }
             cpu.gpr[3] = previous;
             return HleAction::return_to_lr;
         });
