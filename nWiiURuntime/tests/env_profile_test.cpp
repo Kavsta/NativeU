@@ -788,6 +788,89 @@ void test_pm_keeps_title_gates_off() {
     }
 }
 
+// wiiusplit 2026-12-08: the tphd rows are [env_profile.tphd] of configs/tphd-eu-v81.toml (game
+// branch wiiu/game-tphd); the asserts are the zelda line's (73b0f06), read through the config.
+Vars tphd_vars(const char* name) {
+    const std::string toml = std::string(NWIIU_CONFIGS_DIR) + "/tphd-eu-v81.toml";
+    auto r = title_profile_vars(name, toml.c_str());
+    test::require(r.error.empty(), "tphd-eu-v81.toml parses: " + r.error);
+    return r.vars;
+}
+
+void test_tphd() {
+    const auto v = tphd_vars("tphd");
+    test::require(v.size() == 45, "tphd: the 45 rows of the zelda line (73b0f06)");
+    test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
+                      has(v, "NWIIU_EABI_STACK_ARGS", "1"),
+                  "tphd: the three boot gates");
+    test::require(has(v, "NWIIU_POS_INVARIANT", "1") && has(v, "NWIIU_SWAP_PACE", "1") &&
+                      has(v, "NWIIU_GPU_BATCH", "2"),
+                  "tphd: wwhd rendering gates as the start");
+    test::require(!has(v, "NWIIU_DL_PATCH_SHADERS", "1"), "tphd: no Color Splash DL gate");
+    // tphd-render 2026-12-08: the attract scene / title only render right with the
+    // validated correctness set (white/magenta terrain and a pale logo without it).
+    for (const char* k :
+         {"NWIIU_RT_DIRECT_SAMPLE", "NWIIU_SURFACE_CACHE", "NWIIU_GPU_COPY", "NWIIU_STATE_REGS",
+          "NWIIU_RASTER_STATE", "NWIIU_ALPHA_TEST", "NWIIU_SAMPLER_STATE", "NWIIU_RT_FORMATS",
+          "NWIIU_TEX_SNORM", "NWIIU_TEX_MIPS", "NWIIU_MRT_ACTIVE", "NWIIU_DEPTH_SAMPLE_FIX",
+          "NWIIU_DEPTH_COPY", "NWIIU_EXPORT_BURST", "NWIIU_SPI_MAP", "NWIIU_VTX_INT",
+          "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C"}) {
+        test::require(has(v, k, "1"), std::string("tphd: correctness gate ") + k);
+    }
+    // tphd-ingame: legacy 0 * inf = 0 MUL (black Ordon environment without it)
+    test::require(has(v, "NWIIU_MUL_NONIEEE", "1"), "tphd: legacy-MUL emulation on");
+    for (const auto& [k, value] : v) {
+        test::require(k != "NWIIU_MUL_NONIEEE_OPS", "tphd: default MUL_NONIEEE op classes");
+    }
+    test::require(!has(v, "NWIIU_SHADER_ASYNC", "1"), "tphd: no async shader skips");
+    test::require(has(v, "NWIIU_PRIM_LINES", "1"), "tphd: line lists drawn (map outlines)");
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_PRIM_LINES", "1") &&
+                          !has(profile_vars(name), "NWIIU_ROP_BLEND", "1"),
+                      "the line / ROP gates stay out of the PM / WWHD profiles");
+    }
+    test::require(has(v, "NWIIU_SI_MODEL", "1"), "tphd: legacy SI model (no GameCube pads)");
+    test::require(has(v, "NWIIU_FS_EARLY_INIT", "1"), "tphd: filesystem usable before FSInit");
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_SI_MODEL", "1") &&
+                          !has(profile_vars(name), "NWIIU_FS_EARLY_INIT", "1"),
+                      "the SI model / FS early init stay out of the PM / WWHD profiles");
+    }
+    // tphd-perf: only exact speed gates (same frames), none that changes
+    // presentation timing or what the guest can read back.
+    for (const char* k : {"NWIIU_GMEM_FAST", "NWIIU_SURFACE_COPY_TABLE", "NWIIU_SCAN_COPY_TABLE",
+                          "NWIIU_SCAN_COPY_FAST", "NWIIU_RT_SNAPSHOT_GPU", "NWIIU_APERTURE_FAST"}) {
+        test::require(has(v, k, "1"), std::string("tphd: exact speed gate ") + k);
+    }
+    test::require(has(v, "NWIIU_NATIVE_CHAIN", "2") && has(v, "NWIIU_BLOCK_CHAIN", "1"),
+                  "tphd: chained runner switches");
+    for (const char* k : {"NWIIU_SCAN_GUEST_LAZY", "NWIIU_SCAN_ASYNC", "NWIIU_SCAN_SKIP_DRC",
+                          "NWIIU_SCAN_SKIP_DRC_GUEST", "NWIIU_RENDER_THREAD", "NWIIU_UPSCALE_DEFER"}) {
+        test::require(!has(v, k, "1"), std::string("tphd: no timing / readback-changing gate ") + k);
+    }
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (size_t j = i + 1; j < v.size(); ++j) {
+            test::require(v[i].first != v[j].first, "tphd: no duplicate variable");
+        }
+    }
+    // (NWIIU_EABI_STACK_ARGS is in the Color Splash profiles since pm31, 2026-12-07.)
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_ALARM_FIRE", "1") &&
+                          has(profile_vars(name), "NWIIU_EABI_STACK_ARGS", "1"),
+                      "ALARM_FIRE stays out of the PM profiles; EABI_STACK_ARGS is shared");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_ALARM_FIRE", "1"),
+                      "ALARM_FIRE stays out of the WWHD profiles (unmeasured there)");
+    }
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_RT_SNAPSHOT_GPU", "1") &&
+                          !has(profile_vars(name), "NWIIU_APERTURE_FAST", "1"),
+                      "the tphd-perf gates stay out of the PM / WWHD profiles");
+    }
+    test::require(tphd_vars("tphd-fast").empty(), "no tphd-fast yet");
+}
+
 int main() {
     // wiiusplit: the WWHD profiles are rows of configs/wwhd-eu-v0.toml now; every
     // profile_vars("wwhd*") below reads them through the title config.
@@ -797,6 +880,7 @@ int main() {
     test_wwhd_rows_moved_unchanged();
     test_checked_in_title_profiles_parse();
     test_pm_keeps_title_gates_off();
+    test_tphd();
     test_block_chain_resolves_profile_row();
     test_trig_turns();
     test_spike_gates();

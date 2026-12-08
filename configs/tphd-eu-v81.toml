@@ -12,8 +12,9 @@ product_code = "WUP-P-AZAP"
 title_id     = "000500001019E600"
 sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
 
-# Runtime environment: NWIIU_PROFILE=tphd exports the bring-up gate set (env_profile.h);
-# variables you set yourself are never overridden. See docs/games/tphd-bringup.md.
+# Runtime environment: NWIIU_PROFILE=tphd with NWIIU_TITLE_CONFIG=<this file> exports the rows of
+# [env_profile.tphd] below (until 2026-12-08 they were compiled into env_profile.h; same rows,
+# same order); variables you set yourself are never overridden. See docs/games/tphd-bringup.md.
 
 [generator]
 # Chained code flavour (tphd-perf 2026-12-08, as Color Splash): guarded block-to-block tail
@@ -39,3 +40,82 @@ extensions = ["pack", "gsh"]
 key_path = "gx2_struct"
 skip_streamout = true
 max_vs_signatures_per_program = 8
+
+# NWIIU_PROFILE=tphd (rows moved unchanged from the zelda line's env_profile.h, 73b0f06).
+[env_profile.tphd]
+# tphd 2026-12-07 (box 3 bring-up runs): the wwhd rendering gates as the starting point ...
+NWIIU_IDLE_SKIP = "1"
+NWIIU_SWAP_PACE = "1"
+NWIIU_SWKBD = "1"
+NWIIU_POS_INVARIANT = "1"
+NWIIU_TEX_SRGB = "1"
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+# ... plus what TPHD needs to boot: PACE_VSYNC_SLEEP (the render thread at priority 16 never
+# blocks otherwise and the loader threads at 17 on the same core never run: boot screen stuck),
+# ALARM_FIRE (boot spins until its periodic alarm fires) and EABI_STACK_ARGS (import arguments
+# 9+ at r1+8: stencil ops, polygon-offset enables).
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_ALARM_FIRE = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+# tphd-render 2026-12-08 (box 3 runs d1-d8): without the validated 11-25 correctness set the
+# title attract scene drew its terrain/cliffs flat white and magenta (the TEV-port terrain pixel
+# shaders read the wrong VS outputs and saturated), the title logo as a pale quad, no depth
+# attachment and no colour masks, depth sampled from guest RAM. With these 18 gates the attract,
+# logo and title render like the console; render targets stay on the GPU (loading screen
+# 11 -> 25 fps, attract 13 -> 20 fps). LATTE_TRIG_TURNS / INSTANCE_FETCH / MRT_BLEND made no
+# visible difference and stay out; SHADER_ASYNC stays out so a cold cache never skips draws.
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+# tphd-ingame 2026-12-08: Latte's legacy MUL / MULADD give 0 for 0 * inf. The GX light loop of
+# the map shaders normalises unused lights (colour 0, attenuation 0): IEEE 0 * inf = NaN wipes
+# the lit vertex colour, so the Ordon forest / cliffs / spring water came out black (only fog
+# left) and the attract god rays were missing. With it swap 3240 matches Cemu (MAD 0.97/255,
+# was 10.7). Earlier "no difference" A/Bs ran stale IEEE stages (stage cache key lacked the gate).
+NWIIU_MUL_NONIEEE = "1"
+# tphd-ingame: the map widget (GamePad map, TV minimap) draws its outlines as line lists;
+# skipped they were missing (box 3 v1: outlines as in Cemu's pass dump of the widget).
+NWIIU_PRIM_LINES = "1"
+# tphd-render: the game's SDK PAD library polls the legacy serial interface; without the SI
+# model every GameCube port looks connected and port 3 (the debug pad) turns the JUTProcBar
+# meter on (runtime/legacy_si.h).
+NWIIU_SI_MODEL = "1"
+# tphd-render: the game opens InputMap_game.binput (its controller mapping) and los.bin before
+# FSInit; Cemu treats the filesystem as initialised from the start (cafe_filesystem.h).
+NWIIU_FS_EARLY_INIT = "1"
+NWIIU_GPU_BATCH = "2"
+# tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
+# the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth
+# convert 16 -> 0.6 ms), SCAN_COPY_TABLE + SCAN_COPY_FAST (guest scan copy, byte-identical),
+# RT_SNAPSHOT_GPU (RT CPU snapshot as a GPU copy, draw 25 -> 3 ms), APERTURE_FAST (depth peek
+# 9 -> 0.6 ms).
+NWIIU_GMEM_FAST = "1"
+NWIIU_SURFACE_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_FAST = "1"
+NWIIU_RT_SNAPSHOT_GPU = "1"
+NWIIU_APERTURE_FAST = "1"
+# tphd-perf: the chained runner ([generator] above); render thread 32 -> 21 ms/frame at the
+# title. On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
+NWIIU_NATIVE_CHAIN = "2"
+NWIIU_BLOCK_CHAIN = "1"
