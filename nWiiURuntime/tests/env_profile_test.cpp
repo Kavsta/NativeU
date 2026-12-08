@@ -813,6 +813,11 @@ void test_wwhd_rows_moved_unchanged() {
     fast.emplace_back("NWIIU_BATCH_FLUSH", "128");
     fast.emplace_back("NWIIU_NATIVE_CHAIN", "2");
     fast.emplace_back("NWIIU_BLOCK_CHAIN", "1");
+    // 3e9c2ce: the shipped list switches (play profile only), same order as the toml
+    fast.emplace_back("NWIIU_SHADER_LIST", "1");
+    fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+    fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
+    fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
     const auto w = title_profile_vars("wwhd", toml.c_str());
     const auto wf = title_profile_vars("wwhd-fast", toml.c_str());
     test::require(w.error.empty() && w.vars == plain, "wwhd rows = the wwhd4 line's final rows");
