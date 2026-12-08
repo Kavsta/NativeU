@@ -33,6 +33,16 @@ boot needs:
 - `NWIIU_EABI_STACK_ARGS=1`: import arguments 9 and later are read at
   `r1+8` (stencil ops, polygon-offset enables).
 
+Plus the 18 correctness gates validated on Color Splash and Wind Waker HD
+(`RT_DIRECT_SAMPLE`, `SURFACE_CACHE`, `GPU_COPY`, `STATE_REGS`, `RASTER_STATE`,
+`ALPHA_TEST`, `SAMPLER_STATE`, `RT_FORMATS`, `TEX_SNORM`, `TEX_MIPS`,
+`MRT_ACTIVE`, `DEPTH_SAMPLE_FIX`, `DEPTH_COPY`, `EXPORT_BURST`, `SPI_MAP`,
+`VTX_INT`, `TEX_R16`, `TEX_SAMPLE_C`). Without them the title attract scene
+drew its terrain and cliffs flat white / magenta, the title logo as a pale
+quad, and render targets went through CPU readback (loading screen 11 fps,
+attract 13 fps); with them the attract scene, logo and title screen render
+like the console (25 / 20 fps).
+
 ## What the bring-up added to the shared runtime
 
 All generic, with unit tests; Color Splash and WWHD behave as before (new
