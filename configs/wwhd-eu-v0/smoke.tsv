@@ -1,0 +1,24 @@
+# Wind Waker HD smoke route for tools/smoke_all.sh (key<TAB>value; tools/smoke_check.py lists the keys).
+# From the machine's WWHD save (label "wwhd"; never run in place) with tools/wwhd-pad-play1.txt: menus, the Outset
+# cutscenes and in-game control with Link walking (wwhd3 / wwhd4: HUD + control from swap ~3400, 30 fps chained).
+# One warm-up run (this build's shader cache), then the scored run: frame diff at swaps 512..3584 vs the local
+# goldens, fps, no crash. No shipped pipeline list yet, so no live-compile gate (gate -).
+# The runner needs the Wii U shared font on this machine: SMOKE_ARGS_WWHD_EU_V0="--shared-font <CafeStd.ttf>".
+rpx	code/cking.rpx
+profile	wwhd-fast
+pad	tools/wwhd-pad-play1.txt
+save	wwhd
+cap	170
+exit_swap	3600
+dumps	512:3584:512
+warmup	1
+gate	-
+fps_from	1000
+fps_min	18
+fps_drop	3
+speed_tol	-
+env	NWIIU_SWKBD_TEXT=Link
+diff_pct	2.0
+diff_mad	3.0
+noise_k	1.5
+note	box 3 (M5), one game window under ~/nps5val/LOCK; ~135 s per run
