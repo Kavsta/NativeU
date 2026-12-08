@@ -588,6 +588,28 @@ void test_rt_comp_map_salts_keys() {
     latte_set_rt_comp_map_for_test(-1);
 }
 
+// wwhd5 NWIIU_DOT_MODIFIERS changes the emitted text: salted only when on.
+void test_dot_modifiers_salt_keys() {
+    Fixture f;
+    const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
+    latte_set_dot_modifiers_for_test(0);
+    const auto k_off = content_key(f.input(), "s");
+    const auto st_off = ps_stage_key(ps, "s");
+    const auto id_off = ps_stage_id(ps);
+    latte_set_dot_modifiers_for_test(1);
+    const auto k_on = content_key(f.input(), "s");
+    const auto st_on = ps_stage_key(ps, "s");
+    const auto id_on = ps_stage_id(ps);
+    latte_set_dot_modifiers_for_test(-1);
+    test::require(!(k_off == k_on), "dot-mods salts the content key");
+    test::require(!(st_off == st_on), "dot-mods salts the PS stage key");
+    test::require(!(id_off == id_on), "dot-mods salts the stamp-free PS id");
+    latte_set_dot_modifiers_for_test(0);
+    test::require(content_key(f.input(), "s") == k_off && ps_stage_key(ps, "s") == st_off,
+                  "dot-mods off: keys unchanged");
+    latte_set_dot_modifiers_for_test(-1);
+}
+
 // wwhd3: load_hit returns a stored translation (with its key) and never
 // translates or writes on a miss.
 void test_load_hit_never_translates() {
@@ -779,6 +801,7 @@ int main() {
     test_trig_turns_salts_keys();
     test_exec_stack_fit_salts_keys();
     test_rt_comp_map_salts_keys();
+    test_dot_modifiers_salt_keys();
     test_load_hit_never_translates();
     test_hash_stability();
     test_serialization_roundtrip();

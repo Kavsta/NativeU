@@ -493,15 +493,39 @@ private:
                        << ")";
             }
             output << ";\n";
+            // wwhd5 NWIIU_DOT_MODIFIERS: each lane's output modifier (x2 /
+            // x4 / /2) and clamp apply to the result it writes, like every
+            // other ALU op (Cemu: clamp(dot(..), 0, 1) on a clamped DOT4);
+            // before, both were dropped.
+            const bool dot_mods = latte_dot_modifiers_enabled();
+            std::array<std::string, 4> lane_value;
             for (size_t i = 0; i < 4; ++i) {
                 const auto& instruction = group[i];
+                std::string value = "dotResult" + std::to_string(group_id);
+                if (dot_mods) {
+                    switch ((instruction.w1 >> 5) & 3u) {
+                    case 1: value = "2.0 * " + value; break;
+                    case 2: value = "4.0 * " + value; break;
+                    case 3: value = "0.5 * " + value; break;
+                    default: break;
+                    }
+                    if ((instruction.w1 >> 31) != 0) value = "clamp(" + value + ", 0.0, 1.0)";
+                }
+                lane_value[i] = value;
                 if (((instruction.w1 >> 4) & 1u) != 0) {
                     writes << "  R[" << ((instruction.w1 >> 21) & 0x7Fu)
                            << "]." << kChannel[(instruction.w1 >> 29) & 3u]
-                           << " = dotResult" << group_id << ";\n";
+                           << " = " << value << ";\n";
                 }
             }
-            writes << "  PV = vec4(dotResult" << group_id << ");\n";
+            if (dot_mods) {
+                for (size_t i = 0; i < 4; ++i) {
+                    writes << "  PV." << kChannel[(group[i].w1 >> 29) & 3u] << " = "
+                           << lane_value[i] << ";\n";
+                }
+            } else {
+                writes << "  PV = vec4(dotResult" << group_id << ");\n";
+            }
             first_instruction = 4;
         }
 
@@ -1801,6 +1825,22 @@ uint32_t latte_exec_stack_size(uint32_t max_depth) {
     // Upstream 203ec86: always fitted (the gate only salts the cache keys).
     return latte_exec_stack_size_for(max_depth, true);
 }
+
+namespace {
+std::atomic<int> g_dot_modifiers_override{-1};
+}
+// wwhd5 NWIIU_DOT_MODIFIERS=1 (default off, salted): DOT4 / DOT4_IEEE lanes
+// apply their output modifier and clamp (see emit_group).
+bool latte_dot_modifiers_enabled() {
+    const int o = g_dot_modifiers_override.load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_DOT_MODIFIERS");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+void latte_set_dot_modifiers_for_test(int value) { g_dot_modifiers_override.store(value); }
 
 namespace {
 std::atomic<int> g_rt_comp_map_override{-1};

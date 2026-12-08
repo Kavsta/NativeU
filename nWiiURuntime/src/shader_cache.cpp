@@ -362,6 +362,10 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_rt_comp_map_enabled()) {
         field("rt-comp-map-2", 13);  // -2: select chain, no array
     }
+    // wwhd5 NWIIU_DOT_MODIFIERS: DOT4 clamp / omod, salted only when on
+    if (latte_dot_modifiers_enabled()) {
+        field("dot-mods", 9);
+    }
     if (latte_trig_turns_enabled()) {
         field("trig-turns", 11);
     }
@@ -430,6 +434,10 @@ public:
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
         if (latte_rt_comp_map_enabled()) {
             field("rt-comp-map-2", 13);  // -2: select chain, no array
+        }
+        // wwhd5 NWIIU_DOT_MODIFIERS: DOT4 clamp / omod, salted only when on
+        if (latte_dot_modifiers_enabled()) {
+            field("dot-mods", 9);
         }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
@@ -501,6 +509,10 @@ public:
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
         if (latte_rt_comp_map_enabled()) {
             field("rt-comp-map-2", 13);  // -2: select chain, no array
+        }
+        // wwhd5 NWIIU_DOT_MODIFIERS: DOT4 clamp / omod, salted only when on
+        if (latte_dot_modifiers_enabled()) {
+            field("dot-mods", 9);
         }
         if (latte_fetch4_enabled()) {
             field("fetch4", 7);

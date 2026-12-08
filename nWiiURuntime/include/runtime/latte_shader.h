@@ -127,6 +127,9 @@ void latte_set_tex_array_for_test(int value);  // -1 = follow the env gate
 // the select into the texture view; SDL_GPU views have no swizzle.
 inline constexpr uint32_t kLatteRtCompMapSlots = 16;
 inline constexpr uint32_t kLatteCompMapIdentity = 0x00010203u;
+// wwhd5 NWIIU_DOT_MODIFIERS: DOT4 lanes apply their output modifier + clamp.
+bool latte_dot_modifiers_enabled();
+void latte_set_dot_modifiers_for_test(int value);  // -1 = follow the env gate
 bool latte_rt_comp_map_enabled();
 void latte_set_rt_comp_map_for_test(int value);  // -1 = follow the env gate
 const char* latte_rt_comp_map_helper_text();

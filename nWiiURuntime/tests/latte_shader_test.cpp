@@ -1738,6 +1738,46 @@ void test_mul_nonieee_gate() {
     nwii::runtime::latte_set_mul_nonieee_for_test(-1);
 }
 
+// wwhd5 NWIIU_DOT_MODIFIERS: a clamped DOT4 (Wind Waker HD's bloom bright
+// pass: clamp(dot(colour, 10 x luma))) and an x2 DOT4 apply their lane
+// modifiers to the written register and PV; gate off = the old text.
+void test_dot_modifiers_gate() {
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto has = [](const std::string& text, const char* needle) {
+        return text.find(needle) != std::string::npos;
+    };
+    auto dot = dot_vertex_program();
+    for (uint32_t channel = 0; channel < 4; ++channel) {
+        // group 1: clamp on every lane; group 2: output modifier x2
+        put_word(dot, 44 + channel * 8, alu_dot_word1(channel, channel == 0) | (1u << 31));
+        put_word(dot, 76 + channel * 8, alu_dot_word1(channel, channel == 1) | (1u << 5));
+    }
+    nwii::runtime::latte_set_dot_modifiers_for_test(0);
+    const auto off = translate_latte(LatteShaderInput{no_registers, dot, no_registers, ps, fs});
+    test::require(!has(off.vertex_glsl, "clamp(dotResult") && !has(off.vertex_glsl, "2.0 * dotResult") &&
+                      has(off.vertex_glsl, "PV = vec4(dotResult1);"),
+                  "dot modifiers off: old text (modifiers dropped)");
+    nwii::runtime::latte_set_dot_modifiers_for_test(1);
+    const auto on = translate_latte(LatteShaderInput{no_registers, dot, no_registers, ps, fs});
+    test::require(has(on.vertex_glsl, "= clamp(dotResult1, 0.0, 1.0);") &&
+                      has(on.vertex_glsl, "PV.x = clamp(dotResult1, 0.0, 1.0);") &&
+                      has(on.vertex_glsl, "PV.w = clamp(dotResult1, 0.0, 1.0);"),
+                  "dot modifiers on: clamped DOT4 writes and PV are clamped");
+    test::require(has(on.vertex_glsl, "R[0].y = 2.0 * dotResult2;") &&
+                      has(on.vertex_glsl, "PV.y = 2.0 * dotResult2;"),
+                  "dot modifiers on: x2 output modifier applied");
+    test::require(!on.vertex_spirv.empty() && on.vertex_spirv.front() == 0x07230203u,
+                  "dot modifiers on: compiles to SPIR-V");
+    const auto plain = translate_latte(LatteShaderInput{no_registers, dot_vertex_program(),
+                                                        no_registers, ps, fs});
+    test::require(!has(plain.vertex_glsl, "clamp(dotResult") &&
+                      has(plain.vertex_glsl, "PV.x = dotResult1;"),
+                  "dot modifiers on: an unmodified DOT4 is unchanged in value");
+    nwii::runtime::latte_set_dot_modifiers_for_test(-1);
+}
+
 void test_ps_debug_in_gate() {
     const auto ps = fetch4_pixel_program();
     const auto fs = fetch_program();
@@ -1842,6 +1882,7 @@ int main() {
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();
     test_mul_nonieee_gate();
+    test_dot_modifiers_gate();
     test_ps_debug_in_gate();
     test_pos_invariant_gate();
     test_cube_reduction_translates();
