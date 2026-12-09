@@ -1,0 +1,199 @@
+# The Legend of Zelda: The Wind Waker HD (Wii U, EU v0, WUP-P-BCZP) game profile.
+#
+# Mirrors the built-in default profile (nwiiu::analyzer::kWwhdEuV0 and
+# default_hle_hooks()); this file lets it be passed with --config like any other
+# title. Game-specific behaviour belongs here or in the runtime environment,
+# not hard-coded in the runtime.
+project_name  = "Wind Waker HD"
+target_prefix = "wwhd"
+
+[target]
+product_code = "WUP-P-BCZP"
+title_id     = "0005000010143600"
+sha256       = "f9f461738949a09481dc1a31c01ad27db813c4c6058fdd7d015624a4146bbf0b"
+entry_point  = 0x028EA9E0
+
+[hle_hooks]
+"0275F480" = "Yaz0Decode"
+
+[generator]
+# Chained code flavour (wwhd3 2026-12-08, as Color Splash / TPHD): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (set by NWIIU_PROFILE=wwhd-fast). Box 3, same
+# chained binary: switches off 20-29 fps in the 3D intro / first gameplay (frames past the
+# 33 ms vsync slot fall to 20 fps), on 30.0 fps steady from the title to the gameplay HUD
+# (render core 28-30 ms/frame, guest main thread 20-23 ms), 4083 -> 4970 swaps in 175 s.
+# `--no-chain-blocks --no-batch-accounting --no-lean-guard` generates the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Static shader scanner (nwiiu_shader_scan / first launch; zshaders2 2026-12-08). The game keeps its GX2
+# shaders in AGL SHARCFB archives (Common/Shaders/*.sharcfb, Cafe/Common/agl_resource_cafe.sarc and inside
+# the Yaz0 / SARC model and pack archives); the descriptors are the GX2 shader structs, keyed like the
+# runtime's GX2SetVertexShader / GX2SetPixelShader path. The two primitive-renderer *.gsh are plain GFD.
+# EU v0 dump (box 3): 6.5 s with 2 threads, 719 files, 2794 SHARCFB payloads, 11751 VS / 18223 PS unique
+# stages. sarc_gfd (zlists 2026-12-08): content/Common/Misc/Misc.szs = Yaz0(SARC(Misc.bfres)) carries two
+# embedded GFD streams (66 shaders) with the 9 VS / 17 PS programs no other container finds; with it every
+# journal pair of the four save-point harvests is an exact key hit (h1-h4: 2555 / 2628 / 2551 / 2584 src
+# blobs, was 1948 / 2067 on the route) and the list check resolves all 1016 records. rpx_gfd finds nothing.
+[shader_scan]
+containers = ["sharcfb", "gfd", "sarc_gfd"]
+roots = ["content"]
+compression = ["none"]
+extensions = ["gsh"]
+sharc_extensions = ["sharcfb", "sarc", "szs", "pack"]
+key_path = "gx2_struct"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+# Shipped pipeline list (csshaderlist S1-S5, zlists2 + zlists3 2026-12-08, harvested on the best-of binary): keys +
+# pipeline state only, no shader data. Union of cold harvest runs (list off) on the route, the community save points
+# (chapters 1-3, two 100 % saves with all three Quest Logs each) and community saves from the Wii U save threads
+# (Tower of the Gods, hero mode start, Tower of Ganon, Swift Sail, walkthrough points), plus the identities the gate
+# runs add under wwhd-fast with RT_COMP_MAP / MUL_NONIEEE / POLY_OFFSET / DOT_MODIFIERS etc. on (these change the stage
+# ids and the pipeline keys, so a list harvested without them does not apply; also harvested with the wwhdperf rows TRANSLATION_CAP 65536 / CONTENT_MEMO /
+# CONTENT_FIRST on, so draws that used to be skipped are included) PLUS 10 394 records converted from a community Cemu
+# shader/pipeline cache of the EUR title (chriztr's collection, github.com/chriztr/cemu_shader_and_pipeline_caches; no
+# licence file, personal collection with submissions from others): only the pipeline identities (program hashes + register
+# state) are used, converted with tools/shader_cemu_convert.py and computed from the local game dump's programs exactly as
+# our renderer keys them (recall vs our harvests 83.9 %; prewarm builds all with 0 failed; the converted-only list cuts live
+# compiles 75-100 % on three saves). No Cemu code or cache file is shipped or read at run time. 12873 records,
+# 3862 vertex signatures, 0 register variants; all resolve on a fresh machine through the first-launch scan
+# (sarc_gfd included). Used when NWIIU_SHADER_LIST=1 (wwhd-fast).
+[shader_list]
+list       = "configs/wwhd-eu-v0/wwhd-eu-v0.nwpl"
+signatures = "configs/wwhd-eu-v0/wwhd-eu-v0.nwsg"
+gates      = "raster,formats"
+allow      = "configs/wwhd-eu-v0/live-allow.tsv"
+
+# Runtime environment: NWIIU_PROFILE=wwhd (rendering gates) or NWIIU_PROFILE=wwhd-fast
+# (+ speed set incl. NWIIU_GMEM_FAST=1, wwhd9: +50 % swaps, frames identical) export the
+# rows below when this file is NWIIU_TITLE_CONFIG (wiiusplit 2026-12-08: the rows moved here
+# from the runtime's built-in table; on this game branch they are the wwhd4 line's final rows,
+# e91d563). Variables you set yourself are never
+# overridden. Not in a profile: NWIIU_DL_PATCH_SHADERS (Color Splash only, PM4 display-list
+# shaders; WWHD uses the plain GX2 shader path). Optional: NWIIU_SWAP_PACE=0 = uncapped
+# benchmarking, NWIIU_FPS_CAP=<n> extra hard cap, NWIIU_SWAP_PACE_STATS=1 logs flips/s and
+# the flip-interval histogram, NWIIU_SWKBD_TEXT=Link pre-types the New Game name,
+# NWIIU_SWKBD_TRACE=1 logs the keyboard (pad: A/PLUS = OK, B = delete, UP/DOWN = cycle the
+# last char, RIGHT = append).
+[env_profile.wwhd]
+NWIIU_IDLE_SKIP = "1"       # skip idle sleeps in virtual time
+NWIIU_SWAP_PACE = "1"       # wall-clock vblank pacing (59.94 Hz grid; the title is 30 fps on console)
+NWIIU_SWKBD = "1"           # system keyboard HLE (the New Game name entry waits on swkbd)
+NWIIU_POS_INVARIANT = "1"   # required: depth pre-pass + LEQUAL colour pass need bit-identical z
+                            # (without it black 32x32 tiles on characters and the dock, wwhd7)
+NWIIU_TEX_SRGB = "1"        # recommended rendering gates (wwhd5/6) from here on
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+# wwhd2 2026-12-07: the rest of the validated 11-25 gate set (wwhd8c-gates.sh, the runs that
+# reached Outset; wiiu-generic 11-28 "fault B": the profile never carried them, so render targets
+# were read back through the CPU, GX2Set*Reg state / raster / sampler state were ignored and
+# shaders compiled on the game thread), plus PACE_VSYNC_SLEEP (paced title hang, "fault A": the
+# vsync wait must block the guest thread so lower-priority threads on that core run) and
+# EABI_STACK_ARGS (import args 9+ at r1+8: GX2SetDepthStencilControl stencil ops,
+# GX2SetPolygonControl offset enables). MUL_NONIEEE stays off (wwhd5: cross-hatch on WWHD).
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_SHADER_ASYNC = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+# wwhd2: NintendoWare font sheets are one 2D array texture; without it glyphs on sheet >= 1
+# show sheet 0's glyph ("no Outset Island ha").
+NWIIU_TEX_ARRAY = "1"
+# wwhd3: NintendoWare layout shaders nest predicate pushes 10-13 deep; the fixed 4-entry exec
+# stack overflowed (flat File Selection panel).
+NWIIU_EXEC_STACK_FIT = "1"
+# wwhd4 2026-12-08 (box 3 r1-r10 vs Cemu): cast shadows. The cascaded shadow map (3-slice D16 array)
+# renders each cascade into its own slice (DEPTH_ARRAY, display lists keep the recorded view: DL_DEPTH_VIEW)
+# at the depth size (DEPTH_ONLY_PASS) and is sampled as an array; the materials read the shadow mask through
+# a component select (RT_COMP_MAP). MUL_NONIEEE: legacy MUL (tphd-ingame; WWHD sky / cumulus closer to Cemu,
+# the older cross-hatch verdict predates the stage-key fix e6a89b7). SHADER_ASYNC_DISK_HIT: cached stages
+# draw at once (the name-entry background is captured in one frame; skipped draws captured red).
+NWIIU_DEPTH_ARRAY = "1"
+NWIIU_DEPTH_ONLY_PASS = "1"
+NWIIU_DL_DEPTH_VIEW = "1"
+NWIIU_RT_COMP_MAP = "1"
+NWIIU_MUL_NONIEEE = "1"
+NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+# POLY_OFFSET: the shadow pass's polygon offset as depth bias (no self-shadowed, over-dark receivers;
+# box-3 r20 = Cemu at 2048-3584).
+NWIIU_POLY_OFFSET = "1"
+# wwhd5 2026-12-08 (box 3 vs Cemu frames 1792 / 2560 / 3584): the bloom (the "haze / glow" around the
+# lookout and on characters). Display-list replays keep the recorded sampler words (the pyramid read every
+# tap from one stale mip), GX2 blend constants reach CONSTANT_COLOR factors (the upsample weights), DOT4
+# lanes keep their clamp (the bright pass clamps dot(colour, 10 x luma)). All three together = Cemu's look;
+# the sampler fix alone over-blooms. DOT_MODIFIERS salts every stage key (a harvested list must use it).
+NWIIU_DL_SAMPLER_VALUE = "1"
+NWIIU_BLEND_CONSTANT = "1"
+NWIIU_DOT_MODIFIERS = "1"
+NWIIU_GPU_BATCH = "2"
+
+# Speed set (wwhd8, frame-identical, 13.8 -> ~21+ fps cutscene); NWIIU_GMEM_FAST recommended
+# (wwhd9); NWIIU_SCAN_GUEST_LAZY / NWIIU_VTX_VIEW safe, optional.
+[env_profile.wwhd-fast]
+base = "wwhd"
+NWIIU_SHADER_MEMO = "1"
+NWIIU_SCAN_SKIP_DRC = "1"
+NWIIU_SCAN_ASYNC = "1"
+NWIIU_VTX_RANGE = "1"
+NWIIU_VTX_CACHE = "1"
+NWIIU_SYNTH_FAST = "1"
+NWIIU_SCAN_COPY_TABLE = "1"
+NWIIU_SCAN_RGB10_TABLE = "1"     # RGB10A2 scan encode tables
+NWIIU_SCAN_SKIP_DRC_GUEST = "1"
+NWIIU_GMEM_FAST = "1"
+NWIIU_SCAN_GUEST_LAZY = "1"
+NWIIU_VTX_VIEW = "1"
+NWIIU_TRANSLATION_CAP = "65536"   # wwhdperf: was 8192 (see the CONTENT_FIRST rows below)
+NWIIU_BATCH_FLUSH = "128"
+# wwhd3: the chained runner ([generator] above); 3D intro / first gameplay 20-29 -> 30.0 fps.
+# On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
+NWIIU_NATIVE_CHAIN = "2"
+NWIIU_BLOCK_CHAIN = "1"
+# wwhd5 2026-12-08 (box 3, play1 route): the CPU-bound windows (flyover 730-1060, dialog close-ups
+# 2820-3270) were one host thread running guest + 3000-7000 replayed draws per frame. The live-read render
+# thread (ring 2048, async surface requests, snapshot of what the pair reads) + RENDER_THREAD_YIELD
+# (the guest's next budget no longer waits for the ring to drain): 16-24 fps -> 30 fps in those windows.
+# Play profile only; wwhd (correctness set) stays synchronous.
+NWIIU_RENDER_THREAD = "1"
+NWIIU_RENDER_THREAD_RING = "2048"
+NWIIU_RENDER_THREAD_SURF_ASYNC = "2"
+NWIIU_RENDER_THREAD_SNAP = "2"
+NWIIU_RENDER_THREAD_YIELD = "1"
+# zshaders2 / zlists 2026-12-08: the shipped pipeline list ([shader_list] above) behind the compile card:
+# first-launch scan of the player's own archives ([shader_scan]: SHARCFB + GFD + GFD inside Yaz0 / SARC),
+# SPIR-V optimiser cache, prewarm workers = every core; the local journals win over the list's keys
+# (JOURNAL_FIRST). Play profile only; the plain wwhd correctness profile has none of them.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+NWIIU_PREWARM_JOURNAL_FIRST = "1"
+# wwhdperf 2026-12-08 (box 3): the game keeps its own copy of the shader descriptors per model instance
+# (12-18k vs/ps/fs triples in the Tower of the Gods / later saves for ~1.5k programs). Past the address
+# memo's limit every draw of a new triple re-translated through the disk cache on the render thread
+# (55 % of it, 15-20 fps; escalating to 9 fps in longer sessions). Translations shared by content
+# (CONTENT_MEMO), new triples served from it in the async path (CONTENT_FIRST), address memo limit 65536.
+NWIIU_SHADER_CONTENT_MEMO = "1"
+NWIIU_SHADER_CONTENT_FIRST = "1"

@@ -104,13 +104,9 @@ void test_swap_pace() {
 // wait plus yield starved lower-priority loader threads: boot hang on b2).
 // WWHD keeps the old behaviour until it is measured there.
 void test_pace_vsync_sleep() {
-    for (const char* name : {"color-splash", "color-splash-fast"}) {
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
         test::require(has(profile_vars(name), "NWIIU_PACE_VSYNC_SLEEP", "1"),
-                      "color-splash profiles enable NWIIU_PACE_VSYNC_SLEEP");
-    }
-    for (const char* name : {"wwhd", "wwhd-fast"}) {
-        test::require(!has(profile_vars(name), "NWIIU_PACE_VSYNC_SLEEP", "1"),
-                      "wwhd profiles leave NWIIU_PACE_VSYNC_SLEEP off");
+                      "game profiles enable NWIIU_PACE_VSYNC_SLEEP");
     }
 }
 
@@ -204,15 +200,95 @@ void test_wwhd() {
                   "wwhd: idle skip, swkbd, batch");
     test::require(!has(v, "NWIIU_DL_PATCH_SHADERS", "1"), "wwhd: no Color Splash DL shader gate");
     test::require(!has(v, "NWIIU_GMEM_FAST", "1"), "wwhd: no speed gates in the plain profile");
+    // wwhd2 2026-12-07: the validated 11-25 gate set (wwhd8c-gates.sh) is complete in
+    // the profile (wiiu-generic 11-28 fault B: 18 of these were missing).
+    for (const char* k :
+         {"NWIIU_RT_DIRECT_SAMPLE", "NWIIU_SURFACE_CACHE", "NWIIU_GPU_COPY", "NWIIU_SHADER_ASYNC",
+          "NWIIU_STATE_REGS", "NWIIU_RASTER_STATE", "NWIIU_ALPHA_TEST", "NWIIU_SAMPLER_STATE",
+          "NWIIU_RT_FORMATS", "NWIIU_TEX_SNORM", "NWIIU_TEX_MIPS", "NWIIU_MRT_ACTIVE",
+          "NWIIU_DEPTH_SAMPLE_FIX", "NWIIU_DEPTH_COPY", "NWIIU_EXPORT_BURST", "NWIIU_SPI_MAP",
+          "NWIIU_VTX_INT", "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C", "NWIIU_TEX_SRGB",
+          "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK", "NWIIU_CUBE", "NWIIU_FETCH4",
+          "NWIIU_COMP_REPLICATE"}) {
+        test::require(has(v, k, "1"), "wwhd: validated 11-25 gate in the profile");
+    }
+    test::require(has(v, "NWIIU_EABI_STACK_ARGS", "1"),
+                  "wwhd: import arguments 9+ read at r1+8 (stencil ops, polygon offset enables)");
+    test::require(has(v, "NWIIU_TEX_ARRAY", "1"),
+                  "wwhd: 2D array textures (multi-sheet fonts) sampled with every slice");
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_TEX_ARRAY", "1"),
+                      "Color Splash keeps its shipped keys (TEX_ARRAY unmeasured there)");
+        test::require(!has(profile_vars(name), "NWIIU_EXEC_STACK_FIT", "1"),
+                      "Color Splash keeps its shipped keys (EXEC_STACK_FIT unmeasured there)");
+    }
+    test::require(has(v, "NWIIU_EXEC_STACK_FIT", "1") &&
+                      has(profile_vars("wwhd-fast"), "NWIIU_EXEC_STACK_FIT", "1"),
+                  "wwhd: predicate stack sized to the shader's nesting (layout panes)");
+    // wwhd4 2026-12-08 (97da9c3 / e91d563): cast shadows (depth arrays per slice, recorded depth views,
+    // depth-size passes, component selects on GPU targets, polygon offset), legacy MUL, disk-hit adoption.
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        for (const char* k : {"NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW",
+                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE",
+                              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
+            test::require(has(profile_vars(name), k, "1"), std::string("wwhd: wwhd4 gate ") + k);
+        }
+    }
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (size_t j = i + 1; j < v.size(); ++j) {
+            test::require(v[i].first != v[j].first, "wwhd: no duplicate variable");
+        }
+    }
+    test::require(!has(v, "NWIIU_NATIVE_CHAIN", "2") && !has(v, "NWIIU_BLOCK_CHAIN", "1"),
+                  "wwhd (correctness set): no chain switches");
+    test::require(has(profile_vars("wwhd-fast"), "NWIIU_NATIVE_CHAIN", "2") &&
+                      has(profile_vars("wwhd-fast"), "NWIIU_BLOCK_CHAIN", "1"),
+                  "wwhd-fast: chained runner switches");
     const auto f = profile_vars("wwhd-fast");
     test::require(f.size() > v.size() && has(f, "NWIIU_GMEM_FAST", "1") &&
-                      has(f, "NWIIU_TRANSLATION_CAP", "8192") &&
+                      has(f, "NWIIU_TRANSLATION_CAP", "65536") &&
                       has(f, "NWIIU_BATCH_FLUSH", "128") && has(f, "NWIIU_POS_INVARIANT", "1"),
                   "wwhd-fast = plain + speed set");
     for (size_t i = 0; i < f.size(); ++i) {
         for (size_t j = i + 1; j < f.size(); ++j) {
             test::require(f[i].first != f[j].first, "wwhd-fast: no duplicate variable");
         }
+    }
+    // zshaders2 / zlists 2026-12-08: shipped list + first-launch scan in the play profile only
+    test::require(has(f, "NWIIU_SHADER_LIST", "1") && has(f, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      has(f, "NWIIU_SHADER_PREWARM_THREADS", "auto") && has(f, "NWIIU_PREWARM_JOURNAL_FIRST", "1"),
+                  "wwhd-fast: shipped pipeline list, optimiser cache, prewarm threads, journal first");
+    test::require(!has(v, "NWIIU_SHADER_LIST", "1") && !has(v, "NWIIU_SHADER_OPT_CACHE", "1") &&
+                      !has(v, "NWIIU_PREWARM_JOURNAL_FIRST", "1"),
+                  "wwhd: the plain correctness profile carries no list switches");
+    test::require(!has(f, "NWIIU_SHADER_PREWARM_PRIORITY", "auto"),
+                  "wwhd-fast: no tiered prewarm (no .nwpr sidecar for WWHD yet)");
+    // wwhd5 2026-12-08: render thread stack + YIELD in wwhd-fast only; the three bloom gates in both WWHD profiles
+    for (const auto& [k, val] : std::vector<std::pair<const char*, const char*>>{
+             {"NWIIU_RENDER_THREAD", "1"}, {"NWIIU_RENDER_THREAD_RING", "2048"},
+             {"NWIIU_RENDER_THREAD_SURF_ASYNC", "2"}, {"NWIIU_RENDER_THREAD_SNAP", "2"},
+             {"NWIIU_RENDER_THREAD_YIELD", "1"}}) {
+        test::require(has(f, k, val), std::string("wwhd-fast: render thread row ") + k);
+        test::require(!has(v, k, val), std::string("wwhd: no render thread row ") + k);
+    }
+    for (const char* k : {"NWIIU_DL_SAMPLER_VALUE", "NWIIU_BLEND_CONSTANT", "NWIIU_DOT_MODIFIERS"}) {
+        test::require(has(v, k, "1") && has(f, k, "1"), std::string("wwhd: bloom gate ") + k);
+        for (const char* other : {"color-splash", "color-splash-fast", "tphd"}) {
+            test::require(!has(profile_vars(other), k, "1"),
+                          std::string("bloom gates stay out of the PM / TPHD profiles: ") + k);
+        }
+    }
+    test::require(!has(profile_vars("color-splash-fast"), "NWIIU_RENDER_THREAD_YIELD", "1") &&
+                      !has(profile_vars("tphd"), "NWIIU_RENDER_THREAD_YIELD", "1"),
+                  "YIELD stays out of the PM / TPHD profiles");
+    // wwhdperf 2026-12-08: translations shared by content in the play profile (per-instance shader copies)
+    test::require(has(f, "NWIIU_SHADER_CONTENT_MEMO", "1") && has(f, "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                  "wwhd-fast: content memo + content-first rows");
+    test::require(!has(v, "NWIIU_SHADER_CONTENT_MEMO", "1") && !has(v, "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                  "wwhd (correctness set): no content-first rows");
+    for (const char* other : {"color-splash", "color-splash-fast", "tphd"}) {
+        test::require(!has(profile_vars(other), "NWIIU_SHADER_CONTENT_FIRST", "1"),
+                      std::string("CONTENT_FIRST stays out of the PM / TPHD profiles: ") + other);
     }
     test::require(profile_vars("wwhd-slow").empty(), "unknown wwhd variant does nothing");
 }
@@ -246,6 +322,9 @@ void test_spike_gates() {
         test::require(has(profile_vars("color-splash-fast"), k, "1"),
                       "color-splash-fast enables the pmspike gates");
         for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+            // wwhdperf: wwhd-fast carries the content memo (its own measured row, test_wwhd)
+            if (std::string_view(k) == "NWIIU_SHADER_CONTENT_MEMO" && std::string_view(name) == "wwhd-fast")
+                continue;
             for (const auto& [key, val] : profile_vars(name)) {
                 test::require(key != k, "other profiles leave the pmspike gates unset");
             }
@@ -307,6 +386,14 @@ void test_combo_rows() {
     for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             for (const auto& [k, v] : rows) {
+                // wwhd3: wwhd-fast runs the chained runner (its own measured rows).
+                const bool chain_row = std::string_view(k) == "NWIIU_NATIVE_CHAIN" ||
+                                       std::string_view(k) == "NWIIU_BLOCK_CHAIN";
+                const bool render_thread_row =
+                    std::string_view(k).rfind("NWIIU_RENDER_THREAD", 0) == 0;
+                if ((chain_row || render_thread_row) && std::string_view(name) == "wwhd-fast") {
+                    continue;
+                }
                 test::require(key != k, "other profiles leave the combo rows unset");
             }
         }
@@ -335,13 +422,14 @@ void test_combo_rows() {
                           "other profiles keep the ordinary full card");
         }
     }
-    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+    // wwhd-fast carries the list rows too (zshaders2 / zlists, asserted in test_wwhd): plain profiles only
+    for (const char* name : {"color-splash", "wwhd"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_PREWARM_THREADS",
                           "other profiles keep the default prewarm thread count");
         }
     }
-    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+    for (const char* name : {"color-splash", "wwhd"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_LIST" && key != "NWIIU_SHADER_OPT_CACHE",
                           "other profiles leave SHADER_LIST / SHADER_OPT_CACHE unset");
@@ -512,7 +600,12 @@ void test_eabi_stack_args_row() {
         test::require(has(profile_vars(name), "NWIIU_EABI_STACK_ARGS", "1"),
                       "Color Splash profiles set NWIIU_EABI_STACK_ARGS=1");
     }
-    for (const char* name : {"wwhd", "wwhd-fast", "zelda", ""}) {
+    // game branch wiiu/game-wwhd: the WWHD rows carry it too (wwhd2 b14802f / 34df0fa).
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_EABI_STACK_ARGS", "1"),
+                      "WWHD profiles set NWIIU_EABI_STACK_ARGS=1");
+    }
+    for (const char* name : {"zelda", ""}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_EABI_STACK_ARGS", "other profiles leave EABI_STACK_ARGS unset");
         }
@@ -615,9 +708,11 @@ void test_block_chain_resolves_profile_row() {
                   "explicit NWIIU_BLOCK_CHAIN=1 without the fast profile");
     test::require(!block_chain_wanted(nullptr, nullptr) &&
                       !block_chain_wanted(nullptr, "color-splash") &&
-                      !block_chain_wanted(nullptr, "wwhd-fast") &&
+                      !block_chain_wanted(nullptr, "wwhd") &&
                       !block_chain_wanted("", "color-splash-fast"),
                   "no row, no variable (or an empty one): off");
+    test::require(block_chain_wanted(nullptr, "wwhd-fast"),
+                  "wwhd-fast row: block chaining on (chained runner)");
 }
 
 // wiiusplit 2026-12-08: title profiles are data in the title config.
@@ -721,11 +816,21 @@ void test_title_profile_env() {
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
     if (!title_config_present("wwhd-eu-v0.toml")) return;
+    // wiiusplit, game branch wiiu/game-wwhd: the rows are the wwhd4 line's final rows (e91d563), same order.
     const std::string toml = std::string(NWIIU_CONFIGS_DIR) + "/wwhd-eu-v0.toml";
     Vars plain;
-    for (const char* k : {"NWIIU_IDLE_SKIP", "NWIIU_SWAP_PACE", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT",
-                          "NWIIU_TEX_SRGB", "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK",
-                          "NWIIU_CUBE", "NWIIU_FETCH4", "NWIIU_COMP_REPLICATE"}) {
+    for (const char* k :
+         {"NWIIU_IDLE_SKIP", "NWIIU_SWAP_PACE", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT", "NWIIU_TEX_SRGB",
+          "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK", "NWIIU_CUBE", "NWIIU_FETCH4",
+          "NWIIU_COMP_REPLICATE", "NWIIU_RT_DIRECT_SAMPLE", "NWIIU_SURFACE_CACHE", "NWIIU_GPU_COPY",
+          "NWIIU_SHADER_ASYNC", "NWIIU_STATE_REGS", "NWIIU_RASTER_STATE", "NWIIU_ALPHA_TEST",
+          "NWIIU_SAMPLER_STATE", "NWIIU_RT_FORMATS", "NWIIU_TEX_SNORM", "NWIIU_TEX_MIPS",
+          "NWIIU_MRT_ACTIVE", "NWIIU_DEPTH_SAMPLE_FIX", "NWIIU_DEPTH_COPY", "NWIIU_EXPORT_BURST",
+          "NWIIU_SPI_MAP", "NWIIU_VTX_INT", "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C",
+          "NWIIU_PACE_VSYNC_SLEEP", "NWIIU_EABI_STACK_ARGS", "NWIIU_TEX_ARRAY", "NWIIU_EXEC_STACK_FIT",
+          "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_RT_COMP_MAP",
+          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET",
+          "NWIIU_DL_SAMPLER_VALUE", "NWIIU_BLEND_CONSTANT", "NWIIU_DOT_MODIFIERS"}) {
         plain.emplace_back(k, "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
@@ -737,12 +842,28 @@ void test_wwhd_rows_moved_unchanged() {
                           "NWIIU_VTX_VIEW"}) {
         fast.emplace_back(k, "1");
     }
-    fast.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
+    fast.emplace_back("NWIIU_TRANSLATION_CAP", "65536");  // wwhdperf: was 8192
     fast.emplace_back("NWIIU_BATCH_FLUSH", "128");
+    fast.emplace_back("NWIIU_NATIVE_CHAIN", "2");
+    fast.emplace_back("NWIIU_BLOCK_CHAIN", "1");
+    // 95df52e (wwhd5): the render thread stack + YIELD, play profile only
+    fast.emplace_back("NWIIU_RENDER_THREAD", "1");
+    fast.emplace_back("NWIIU_RENDER_THREAD_RING", "2048");
+    fast.emplace_back("NWIIU_RENDER_THREAD_SURF_ASYNC", "2");
+    fast.emplace_back("NWIIU_RENDER_THREAD_SNAP", "2");
+    fast.emplace_back("NWIIU_RENDER_THREAD_YIELD", "1");
+    // 3e9c2ce: the shipped list switches (play profile only), same order as the toml
+    fast.emplace_back("NWIIU_SHADER_LIST", "1");
+    fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+    fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
+    fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
+    // wwhdperf: translations shared by content (play profile only)
+    fast.emplace_back("NWIIU_SHADER_CONTENT_MEMO", "1");
+    fast.emplace_back("NWIIU_SHADER_CONTENT_FIRST", "1");
     const auto w = title_profile_vars("wwhd", toml.c_str());
     const auto wf = title_profile_vars("wwhd-fast", toml.c_str());
-    test::require(w.error.empty() && w.vars == plain, "wwhd rows = the former built-in rows");
-    test::require(wf.error.empty() && wf.vars == fast, "wwhd-fast rows = the former built-in rows");
+    test::require(w.error.empty() && w.vars == plain, "wwhd rows = the wwhd4 line's final rows");
+    test::require(wf.error.empty() && wf.vars == fast, "wwhd-fast rows = the wwhd4 line's rows");
 }
 
 // Every checked-in title config parses (a game branch's config is covered by the
@@ -780,7 +901,8 @@ void test_pm_keeps_title_gates_off() {
               "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_TEX_ARRAY",
               "NWIIU_EXEC_STACK_FIT", "NWIIU_STARVE_GUARD_MS", "NWIIU_TV_SCAN_MODE",
               "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_PS_DEBUG_IN", "NWIIU_SURFACE_COPY_TABLE",
-              "NWIIU_EXEC_PROFILE", "NWIIU_RT_COMP_MAP", "NWIIU_POLY_OFFSET"}) {
+              "NWIIU_EXEC_PROFILE", "NWIIU_RT_COMP_MAP", "NWIIU_POLY_OFFSET",
+              "NWIIU_SHADER_CONTENT_FIRST"}) {
             for (const auto& [a, b] : v) {
                 test::require(a != k, std::string(name) + " leaves " + k + " unset");
             }
