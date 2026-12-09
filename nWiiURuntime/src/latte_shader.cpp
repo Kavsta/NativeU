@@ -1798,7 +1798,8 @@ bool latte_exec_stack_fit_enabled() {
 }
 void latte_set_exec_stack_fit_for_test(int value) { g_exec_stack_fit_override.store(value); }
 uint32_t latte_exec_stack_size(uint32_t max_depth) {
-    return latte_exec_stack_size_for(max_depth, latte_exec_stack_fit_enabled());
+    // Upstream 203ec86: always fitted (the gate only salts the cache keys).
+    return latte_exec_stack_size_for(max_depth, true);
 }
 
 namespace {

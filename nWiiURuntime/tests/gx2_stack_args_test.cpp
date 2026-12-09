@@ -4,7 +4,8 @@
 // GX2SetPolygonControl call site of Color Splash, WWHD and TPHD does
 // `stw rN, 8..24(r1)` before the bl); the legacy runtime read r1+40, i.e. the
 // caller's own locals. Synthetic call frames only:
-//  - `1` reads arguments 9-13 from r1+8, unset / `0` / other values keep r1+40;
+//  - unset / `1` / other values read arguments 9-13 from r1+8 (the default
+//    since upstream 203ec86), `0` keeps the legacy r1+40;
 //  - the decoded raster state (front stencil fail op, back-face ops) and its
 //    pipeline-key word follow the slot that was read;
 //  - the stack preflight covers exactly the slot that is read (fault address,
@@ -116,8 +117,8 @@ RasterState decoded(const Gx2State& s) {
 // Which slot each env value selects; the registers always hold arguments 1-8.
 void test_slot_per_env_value() {
     struct Case { const char* env; bool eabi; };
-    for (const Case c : {Case{nullptr, false}, Case{"0", false}, Case{"", false},
-                         Case{"2", false}, Case{"1", true}}) {
+    for (const Case c : {Case{nullptr, true}, Case{"0", false}, Case{"", true},
+                         Case{"2", true}, Case{"1", true}}) {
         Rig rig(c.env);
         rig.frame(kEabiArgs, kLocals);
         const auto stop = rig.depth_stencil();
@@ -127,8 +128,8 @@ void test_slot_per_env_value() {
         for (uint32_t i = 0; i < 8; ++i)
             test::require(a[i] == kDsRegs[i], "arguments 1-8 come from r3..r10");
         test::require(rig.stack_args() == (c.eabi ? kEabiArgs : kLocals),
-                      c.eabi ? "NWIIU_EABI_STACK_ARGS=1: arguments 9-13 from r1+8"
-                             : "unset / 0 / other: arguments 9-13 from r1+40 (legacy)");
+                      c.eabi ? "unset / 1 / other: arguments 9-13 from r1+8"
+                             : "NWIIU_EABI_STACK_ARGS=0: arguments 9-13 from r1+40 (legacy)");
         // GX2SetPolygonControl: argument 9 (point/line offset enable) from the same slot.
         rig.w32(kSp + 8, 1);
         rig.w32(kSp + 40, 0x77);
@@ -144,7 +145,7 @@ void test_slot_per_env_value() {
 // The raster state the renderer keys pipelines on: only the stencil fields fed
 // by arguments 9-13 differ between the two forms.
 void test_raster_state_follows_slot() {
-    Rig legacy(nullptr), eabi("1");
+    Rig legacy("0"), eabi(nullptr);
     legacy.frame(kEabiArgs, kLocals);
     eabi.frame(kEabiArgs, kLocals);
     legacy.depth_stencil();
@@ -166,7 +167,7 @@ void test_raster_state_follows_slot() {
     test::require(pack_raster_key(e) != pack_raster_key(l),
                   "the pipeline raster key of a stencil draw changes (shipped lists re-harvested)");
     // Stencil off: the stack arguments do not reach the key (canonical faces).
-    Rig off_l(nullptr), off_e("1");
+    Rig off_l("0"), off_e(nullptr);
     off_l.frame(kEabiArgs, kLocals);
     off_e.frame(kEabiArgs, kLocals);
     off_l.call(kDepthStencil, {1, 1, 3, 0, 1, 7, 2, 0});
@@ -175,7 +176,7 @@ void test_raster_state_follows_slot() {
                       pack_raster_key(decoded(off_e.state())),
                   "stencil-off draws keep their raster key");
     // Back face not separate: back = front, so only the front fail op moves.
-    Rig nb_l(nullptr), nb_e("1");
+    Rig nb_l("0"), nb_e(nullptr);
     nb_l.frame(kEabiArgs, kLocals);
     nb_e.frame(kEabiArgs, kLocals);
     nb_l.call(kDepthStencil, {1, 1, 3, 1, 0, 7, 2, 0});
@@ -209,7 +210,7 @@ void test_stack_preflight() {
                       "EABI: a frame that ends after argument 13 is enough");
     }
     {
-        Rig rig(nullptr, 0x1C, kSp);
+        Rig rig("0", 0x1C, kSp);
         const auto before = rig.state();
         const auto stop = rig.depth_stencil();
         test::require(stop.category == StopCategory::guest_fault &&
@@ -224,7 +225,7 @@ void test_stack_preflight() {
 // time. mask = gx2lean parts (0 = generic record/replay).
 void display_list_case(const char* env, uint32_t mask) {
     gl::set_mask_for_test(mask);
-    const bool eabi = env != nullptr && env[0] == '1';
+    const bool eabi = env == nullptr || env[0] != '0';
     {
         Rig rig(env);
         rig.frame(kEabiArgs, kLocals);

@@ -392,8 +392,9 @@ void test_tiling_aperture_round_trip() {
 }
 
 void stack_args_case(bool eabi) {
-    if (eabi) setenv("NWIIU_EABI_STACK_ARGS", "1", 1);
-    else unsetenv("NWIIU_EABI_STACK_ARGS");
+    // Default (unset) = EABI since upstream 203ec86; =0 keeps the legacy slot.
+    if (eabi) unsetenv("NWIIU_EABI_STACK_ARGS");
+    else setenv("NWIIU_EABI_STACK_ARGS", "0", 1);
     Rig rig({"GX2SetDepthStencilControl", "GX2SetPolygonControl"});
     // EABI slots r1+8.. hold the real arguments; r1+40.. hold caller locals
     for (uint32_t i = 0; i < 5; ++i) {
@@ -404,7 +405,7 @@ void stack_args_case(bool eabi) {
     test::require(rig.run(c) == StopCategory::instruction_budget, "depth-stencil control returns");
     const auto& ds = rig.state().depth_stencil.args;
     test::require(eabi ? (ds[8] == 10 && ds[12] == 14) : (ds[8] == 0x900 && ds[12] == 0x904),
-                  eabi ? "EABI gate: arguments 9-13 from r1+8" : "default: arguments 9-13 from r1+40 (legacy)");
+                  eabi ? "default: arguments 9-13 from r1+8 (EABI)" : "=0: arguments 9-13 from r1+40 (legacy)");
     c = rig.cpu_for("GX2SetPolygonControl", {1, 0, 1, 0, 2, 2, 0, 0});
     rig.run(c);
     test::require(rig.state().polygon_control.args[8] == (eabi ? 10u : 0x900u),

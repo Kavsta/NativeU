@@ -578,8 +578,9 @@ private:
     bool prepared_replay_diagnostics_{};
     bool registering_builtin_handlers_{};
     // NWIIU_EABI_STACK_ARGS (gx2_runtime.cpp parse_stack_arg_offset): byte
-    // offset from r1 of the 9th integer argument (40 legacy, 8 Cafe EABI).
-    uint32_t stack_arg_offset_{40};
+    // offset from r1 of the 9th integer argument (8 Cafe EABI, the default;
+    // 40 legacy with NWIIU_EABI_STACK_ARGS=0).
+    uint32_t stack_arg_offset_{8};
     // tphd-gx2 GX2AllocateTilingApertureEx / GX2FreeTilingAperture (Cemu
     // GX2_TilingAperture.cpp): a linear copy of one surface level in a private
     // guest window, written back on free when the CPU changed it.

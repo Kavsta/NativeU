@@ -339,6 +339,24 @@ void test_tex_inside_pushed_region_is_exec_guarded() {
                   "TEX result write is wrapped in if (execActive)");
 }
 
+void test_exec_mask_stack_tracks_nested_pushes() {
+    std::vector<uint8_t> bytes(112);
+    for (size_t i = 0; i < 6; ++i) {
+        put_word(bytes, i * 8 + 4, cf_normal(0, 0x0B, 1));
+    }
+    put_word(bytes, 48, 13);
+    put_word(bytes, 52, (9u << 26) | 0x80000000u);
+    put_word(bytes, 60, cf_normal(0, 0x0E, 1) | 7u);
+    put_word(bytes, 64, cf_export(0, 0, 0));
+    put_word(bytes, 68, cf_export_word(true));
+    put_word(bytes, 104, alu_mov_word0(249, 0, true));
+    put_word(bytes, 108, alu_mov_word1(0, 0));
+
+    const auto stage = nwii::runtime::translate_pixel_stage(bytes);
+    test::require(stage.glsl.find("execStack[7]") != std::string::npos,
+                  "both CF PUSH and ALU_PUSH_BEFORE contribute to stack capacity");
+}
+
 void test_tex_identity_swizzle_writes_all_channels() {
     const auto glsl = sample_fragment(tex_dst_word1(0, 0, 1, 2, 3));
     test::require(glsl.find("R[0].x = texel.x") != std::string::npos &&
@@ -1313,13 +1331,15 @@ void test_exec_stack_fit_gate() {
     const auto deep_on = translate_latte(LatteShaderInput{no_registers, deep_vs, no_registers, deep_ps, fs});
     const auto flat_on = translate_latte(LatteShaderInput{no_registers, flat_vs, no_registers, flat_ps, fs});
     nwii::runtime::latte_set_exec_stack_fit_for_test(-1);
-    test::require(has(deep_off.vertex_glsl, "bool execStack[4];") &&
-                      has(deep_off.fragment_glsl, "bool execStack[4];"),
-                  "gate off: the fixed 4-entry stack as before");
+    // Upstream 203ec86 sizes the stack unconditionally; the gate only salts the
+    // cache keys now (title lists harvested under it keep their keys).
+    test::require(deep_off.vertex_glsl == deep_on.vertex_glsl &&
+                      deep_off.fragment_glsl == deep_on.fragment_glsl,
+                  "gate off: the same fitted stack as gate on (the gate is a key salt only)");
     test::require(has(deep_on.vertex_glsl, "bool execStack[6];") &&
                       has(deep_on.fragment_glsl, "bool execStack[13];") &&
                       !has(deep_on.vertex_glsl, "bool execStack[4];"),
-                  "gate on: the stack holds the deepest nesting (6 VS, 13 PS)");
+                  "the stack holds the deepest nesting (6 VS, 13 PS)");
     test::require(!deep_on.vertex_spirv.empty() && deep_on.vertex_spirv.front() == 0x07230203u &&
                       !deep_on.fragment_spirv.empty() && deep_on.fragment_spirv.front() == 0x07230203u,
                   "fitted stacks compile to SPIR-V");
@@ -1330,11 +1350,10 @@ void test_exec_stack_fit_gate() {
     }
     test::require(pushes == 13, "13 nested pushes emitted");
     test::require(flat_on.vertex_glsl == flat_off.vertex_glsl &&
-                      flat_on.fragment_glsl == flat_off.fragment_glsl,
-                  "depth <= 4: byte-identical GLSL with the gate on");
-    test::require(deep_on.vertex_glsl.size() == deep_off.vertex_glsl.size() &&
-                      deep_on.fragment_glsl.size() == deep_off.fragment_glsl.size() + 1,
-                  "only the declaration differs");
+                      flat_on.fragment_glsl == flat_off.fragment_glsl &&
+                      has(flat_on.vertex_glsl, "bool execStack[4];") &&
+                      has(flat_on.fragment_glsl, "bool execStack[4];"),
+                  "depth <= 4: the old 4-entry declaration, byte-identical either way");
 }
 
 void test_program_extent_covers_trailing_fetch_clauses() {
@@ -1817,6 +1836,7 @@ int main() {
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();
+    test_exec_mask_stack_tracks_nested_pushes();
     test_tex_identity_swizzle_writes_all_channels();
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();

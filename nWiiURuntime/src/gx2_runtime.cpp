@@ -95,6 +95,8 @@ namespace {
 constexpr uint32_t kDefaultCommandBufferSize = 0x400000;
 constexpr uint32_t kMinimumCommandBufferSize = 0x2000;
 constexpr uint32_t kDisplayListCommandTokenSize = 4;
+// Cafe PPC spills begin after the stack linkage words.
+constexpr uint32_t kCafeStackArgumentsOffset = 8;
 constexpr uint32_t kDisplayListReplayScratch = 0x50000000;
 constexpr uint32_t kDisplayListReplayScratchSize = 0x10000000;
 constexpr uint32_t kDefaultAppIoStackSize = 0x1000;
@@ -406,24 +408,25 @@ void clear_range(GuestMemory& memory, uint32_t address, uint32_t size,
         memory.write8(address + offset, 0, pc);
     }
 }
-// tphd-gx2 NWIIU_EABI_STACK_ARGS=1 (default off): the 9th and later integer
-// arguments of an import are read where the Cafe (PPC EABI) caller stores them,
-// r1+8, r1+12, ... Every call site of GX2SetDepthStencilControl,
-// GX2SetPolygonControl and GX2CopySurfaceEx in Twilight Princess HD, Color
-// Splash and Wind Waker HD stores them there (stw rN, 8..24(r1) before the bl);
-// FSReadFileWithPos already reads its 9th argument at r1+8. Off keeps the old
-// r1+40 slots, which read the caller's locals: the front stencil fail op, the
-// four back-face stencil ops and the point/line polygon-offset enable. Off by
-// default because the fix changes the raster keys of stencil draws (shipped
-// pipeline lists) on the validated titles. Value = byte offset of argument 9.
+// tphd-gx2 NWIIU_EABI_STACK_ARGS: the 9th and later integer arguments of an
+// import are read where the Cafe (PPC EABI) caller stores them, r1+8, r1+12,
+// ... Every call site of GX2SetDepthStencilControl, GX2SetPolygonControl and
+// GX2CopySurfaceEx in Twilight Princess HD, Color Splash and Wind Waker HD
+// stores them there (stw rN, 8..24(r1) before the bl); FSReadFileWithPos
+// already reads its 9th argument at r1+8. Default on since upstream 203ec86
+// made r1+8 unconditional; NWIIU_EABI_STACK_ARGS=0 keeps the legacy r1+40
+// slots (the caller's locals: the front stencil fail op, the four back-face
+// stencil ops and the point/line polygon-offset enable), for a title whose
+// shipped pipeline list still carries those raster keys. Value = byte offset
+// of argument 9.
 uint32_t parse_stack_arg_offset(const char* value) {
-    return value != nullptr && value[0] == '1' ? 8u : 40u;
+    return value != nullptr && value[0] == '0' ? 40u : kCafeStackArgumentsOffset;
 }
 
 template <size_t Count>
 std::array<uint32_t, Count> integer_arguments(const CPUContext& cpu,
                                               GuestMemory& memory,
-                                              uint32_t stack_offset = 40) {
+                                              uint32_t stack_offset = kCafeStackArgumentsOffset) {
     std::array<uint32_t, Count> args{};
     constexpr size_t register_count = Count < 8 ? Count : 8;
     for (size_t index = 0; index < register_count; ++index) {
