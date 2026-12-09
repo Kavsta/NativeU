@@ -62,6 +62,30 @@ The command-line tools can also inspect or extract supported shader containers. 
   stack for shaders with deeper nesting.
   [Companion source commit](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/commit/203ec86)
 
+## Working line and Zelda branches (fork)
+
+The `zelda/*` branches of this fork carry the framework from the companion
+fork's working line (`computerguy526/Paper-Mario-Color-Splash-Recomp`, branch
+`wiiu/main-up-2026-12-09`) plus the generic work of the Twilight Princess HD
+and Wind Waker HD bring-ups:
+
+| Branch | Contents |
+|---|---|
+| `zelda/generic` | Framework only: analyzer, recompiler, runtime, tests, the generic docs (`docs/env.md` gate reference, `docs/wiiu-build.md`, `docs/games/bringup-shader-list.md`) and tools (`tools/wiiu_build.sh`, smoke, live-compile gate, list harvest and conversion). `configs/` holds `generic.toml` only. |
+| `zelda/tphd` | `zelda/generic` + Twilight Princess HD EU v81 data: `configs/tphd-eu-v81.toml` (profile rows `[env_profile.tphd]`), its shipped pipeline list and sidecars, smoke spec, pad scripts, bring-up notes. |
+| `zelda/wwhd` | `zelda/generic` + Wind Waker HD EU v0 data: `configs/wwhd-eu-v0.toml` (`[env_profile.wwhd*]`), list, smoke spec, pad scripts, bring-up notes. |
+
+Every commit taken from the companion fork keeps its author and names its
+origin in a `Source-commit:` trailer. Runtime behaviour that only one title
+needs is a default-off `NWIIU_*` gate that the title turns on in its profile
+rows; the Zelda work adds no title IDs or guest addresses to the runtime
+(the built-in WWHD EU v0 target in `nWiiUAnalyzer` predates it). The Color
+Splash profiles are still built into `env_profile.h`; its data lives in the
+Color Splash project.
+Pipeline-list records converted from community Cemu caches are our own
+records (hashes and pipeline state, no shader code); the list provenance
+names the source.
+
 ## Display and audio
 
 The TV picture stays 16:9 in fullscreen and adds black bars where needed.
