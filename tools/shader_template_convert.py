@@ -565,6 +565,8 @@ GATES = {'cube': True, 'tex_array': True, 'raster_state': True, 'rt_formats': Tr
          'poly_offset': True}
 POLY_OFFSET_MAX_TARGETS = 5  # gx2_poly_offset.h: the bias rides in mrt_blend[4..6], only free up to 5 colour targets
 D16_TO_D32 = 256.0
+POLY_UNITS_MODE = 1  # NWIIU_POLY_OFFSET value: 2 = the constant in the depth buffer's own units (Twilight Princess HD)
+R_DB_DEPTH_INFO_ = 0xA004
 
 
 def _f32(bits):
@@ -580,7 +582,10 @@ def poly_offset_words(r, color_targets):
     front scale / 16 (the template's FRONT_SCALE register holds scale x 16), clamp; all 0 = no bias."""
     if not GATES['poly_offset'] or not (r.get(R_PA_SU_SC_MODE, 0) >> 11) & 1 or color_targets > POLY_OFFSET_MAX_TARGETS:
         return [0, 0, 0]
-    const = _f32(r.get(R_POLY_FRONT_OFFSET, 0)) * D16_TO_D32
+    units = D16_TO_D32
+    if POLY_UNITS_MODE == 2 and (r.get(R_DB_DEPTH_INFO_, 0) & 7) in (2, 3, 4, 5, 6):
+        units = 1.0  # gx2_poly_offset.h poly_offset_units: 24-bit / float depth x1 (Latte formats 8_24, 8_24F, 32F, X24_8_32F)
+    const = _f32(r.get(R_POLY_FRONT_OFFSET, 0)) * units
     slope = _f32(r.get(R_POLY_FRONT_SCALE, 0)) / 16.0
     if const == 0.0 and slope == 0.0:
         return [0, 0, 0]

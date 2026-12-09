@@ -63,10 +63,65 @@ def read_nwce(path):
     return shaders, pipes
 
 
+def canonical_fetch(fetch):
+    """The fetch microcode as OUR GX2InitFetchShaderEx encoder lays it out for the attribute streams of a game-built
+    fetch shader (Cemu keeps the game's own bytes: fetch-size field 0 and no bit 19 in word 2 on titles that build
+    the shader themselves, while our identity hashes the encoder output). Same layout parse as vertex_inputs;
+    None = not a plain VTX_TC fetch (caller keeps the original bytes)."""
+    import struct as st
+    if len(fetch) < 16 or len(fetch) % 4:
+        return None
+    w = st.unpack('<%dI' % (len(fetch) // 4), fetch)
+    address, cf = w[0], w[1]
+    if address == 0 and (cf >> 23) & 0x7F == 0x14:
+        return fetch
+    if (cf >> 23) & 0x7F != 3:
+        return None
+    attribs = []
+    for i in range(((cf >> 10) & 7) + (((cf >> 19) & 1) << 3) + 1):
+        o = address * 2 + i * 4
+        if o + 2 >= len(w) or w[o] & 0x1F != 1:
+            return None
+        w0, w1, w2 = w[o], w[o + 1], w[o + 2]
+        num = (w1 >> 28) & 3
+        fmt = (0x800 if num == 2 else 0x100 if num == 1 else 0) | (0x200 if (w1 >> 30) & 1 else 0)
+        inst = (w0 >> 5) & 1
+        sel = (w0 >> 24) & 3
+        mask = 0
+        for sh, bit in ((24, 9), (16, 12), (8, 15), (0, 18)):
+            mask |= ((w1 >> bit) & 7) << sh
+        attribs.append({'location': w1 & 0x7F, 'buffer': ((w0 >> 8) & 0xFF) - 0xA0, 'offset': w2 & 0xFFFF,
+                        'format': fmt, 'type': inst, 'divisor': {1: 2, 2: 3, 3: 1}.get(sel, 0) if inst else 0,
+                        'mask': mask, 'endian': (w2 >> 16) & 3, 'data_format': (w1 >> 22) & 0x3F})
+    for a in attribs:
+        if a['data_format'] not in S.DATA_BITS:
+            return None
+    return S.fetch_program(attribs)
+
+
+def legacy_pipeline_hash(vs, ps, fetch, cube):
+    """wwhd_renderer shader_content_hash with NWIIU_SHADER_MEMO off (Twilight Princess HD profile): one FNV over the cube
+    mask, then (struct words, size, program words) of vertex, pixel and fetch shader. vs / ps = (words, program)."""
+    h = 1469598103934665603
+    h = ((h ^ cube) * 1099511628211) & S.M64
+
+    def mix(v):
+        nonlocal h
+        h = ((h ^ v) * 1099511628211) & S.M64
+    for words, prog in (vs, ps, ([], fetch)):
+        for v in words:
+            mix(v)
+        mix(len(prog))
+        for (v,) in struct.iter_unpack('>I', prog[:min(len(prog), 0x10000) // 4 * 4]):
+            mix(v)
+    return h
+
+
 class CemuConverter:
-    def __init__(self, nwce, programs):
+    def __init__(self, nwce, programs, hash_mode='memo'):
         self.shaders, self.pipes = read_nwce(nwce)
         self.programs = programs
+        self.hash_mode = hash_mode
         self.stats = collections.Counter()
 
     def records(self):
@@ -101,9 +156,12 @@ class CemuConverter:
             if f is None:
                 self.stats['both faces culled'] += 1
                 continue
+            fetch = canonical_fetch(fetch) or fetch
             fs_comp = S.component([], fetch)
             for cube in f['cubes']:
-                r = {'pipeline_hash': S.pipeline_hash(dv['comp'], dq['comp'], fs_comp, cube), 'blend': f['blend'],
+                ph = (legacy_pipeline_hash((dv['words'], dv['program']), (dq['words'], dq['program']), fetch, cube)
+                      if self.hash_mode == 'legacy' else S.pipeline_hash(dv['comp'], dq['comp'], fs_comp, cube))
+                r = {'pipeline_hash': ph, 'blend': f['blend'],
                      'streams': streams, 'format_pack': f['format_pack'], 'raster_key': f['raster_key'],
                      'mrt_masks': f['mrt_masks'], 'mrt_blend': f['mrt_blend'], 'cube': cube,
                      'src': {'vs_regs': dv['words'], 'ps_regs': dq['words'], 'vs_program': vprog, 'ps_program': pprog,
@@ -114,7 +172,7 @@ class CemuConverter:
 
 def cmd_measure(args):
     progs = S.Programs.from_corpus(args.corpus)
-    conv = CemuConverter(args.nwce, progs)
+    conv = CemuConverter(args.nwce, progs, args.hash)
     G = conv.records()
     units, _ = S.our_units(args.cache)
     ours = {S.identity(r): (S.their_program_hash(s['vs_program']), S.their_program_hash(s['ps_program'])) for r, s in units}
@@ -133,7 +191,7 @@ def cmd_measure(args):
 
 def cmd_convert(args):
     progs = S.Programs.from_corpus(args.corpus)
-    conv = CemuConverter(args.nwce, progs)
+    conv = CemuConverter(args.nwce, progs, args.hash)
     G = conv.records()
     out_src = os.path.join(args.out_cache, 'src')
     journal = os.path.join(args.out_cache, 'pipelines2.nwj')
@@ -166,12 +224,17 @@ def main(argv=None):
     p = sub.add_parser('measure')
     p.add_argument('--nwce', required=True)
     p.add_argument('--corpus', required=True)
+    p.add_argument('--hash', choices=('memo', 'legacy'), default='memo', help='pipeline hash form: memo (WWHD) or legacy FNV (SHADER_MEMO off, TPHD)')
+    p.add_argument('--poly-offset', type=int, choices=(1, 2), default=1, help='NWIIU_POLY_OFFSET mode of the profile')
     p.add_argument('--cache', action='append', required=True)
     p = sub.add_parser('convert')
     p.add_argument('--nwce', required=True)
     p.add_argument('--corpus', required=True)
+    p.add_argument('--hash', choices=('memo', 'legacy'), default='memo', help='pipeline hash form: memo (WWHD) or legacy FNV (SHADER_MEMO off, TPHD)')
+    p.add_argument('--poly-offset', type=int, choices=(1, 2), default=1, help='NWIIU_POLY_OFFSET mode of the profile')
     p.add_argument('--out-cache', required=True)
     args = ap.parse_args(argv)
+    S.POLY_UNITS_MODE = args.poly_offset
     return {'measure': cmd_measure, 'convert': cmd_convert}[args.cmd](args)
 
 
