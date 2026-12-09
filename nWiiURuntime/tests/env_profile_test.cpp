@@ -799,7 +799,7 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 56, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 3 (zgfx2)");
+    test::require(v.size() == 57, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2)");
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");
@@ -837,6 +837,12 @@ void test_tphd() {
     test::require(has(v, "NWIIU_INSTANCE_FETCH", "1") && has(v, "NWIIU_INSTANCING", "1") &&
                       has(v, "NWIIU_VTX_RANGE", "1"),
                   "tphd: instance-rate fetch + CPU de-instancing (+ the range decode it needs)");
+    // zgfx2: GX2SetContextState reloads the shadowed render state (post library context).
+    test::require(has(v, "NWIIU_CONTEXT_REGS", "1"), "tphd: GX2 context-state register shadowing");
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_CONTEXT_REGS", "1"),
+                      "context-state shadowing stays out of the PM / WWHD profiles (unmeasured there)");
+    }
     for (const char* name : {"color-splash", "color-splash-fast"}) {
         test::require(!has(profile_vars(name), "NWIIU_POLY_OFFSET", "1") &&
                           !has(profile_vars(name), "NWIIU_KPAD_PRO", "1"),

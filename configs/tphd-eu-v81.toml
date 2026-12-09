@@ -151,6 +151,15 @@ NWIIU_KPAD_PRO = "1"
 NWIIU_INSTANCE_FETCH = "1"
 NWIIU_INSTANCING = "1"
 NWIIU_VTX_RANGE = "1"
+# zgfx2 2026-12-09: ghosting. The post library runs in its own GX2 context (GX2SetContextState);
+# the console reloads that context's shadowed CB / DB / PA registers on the switch. Without the
+# shadowing the bloom passes inherited the last scene draw's blend (CB_COLOR_CONTROL blend on,
+# RGB-only mask), never replaced the bloom buffer, and bloom-apply added a picture from an
+# older camera shot every frame (save chp1 prison cutscene: wolf close-up overlaid with the cell
+# bars of the previous shot, Midna green and see-through; Cemu clean). CONTEXT_REGS = generic
+# tphdgfx d053f1b (gx2_context_regs_test). Changes pipeline keys (blend / mask words of the post
+# passes), not stage keys.
+NWIIU_CONTEXT_REGS = "1"
 # tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
 # the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth
 # convert 16 -> 0.6 ms), SCAN_COPY_TABLE + SCAN_COPY_FAST (guest scan copy, byte-identical),
