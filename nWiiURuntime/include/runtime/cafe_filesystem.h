@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -28,8 +29,35 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
 
+    // tphd-render NWIIU_FS_EARLY_INIT=1 (default off; on in NWIIU_PROFILE=tphd):
+    // the filesystem counts as initialised before FSInit, like Cemu
+    // (coreinit_FS.cpp sFSInitialized = true: "some games rely on FSInit being
+    // called before main()? Twilight Princess for example reads files before it
+    // calls FSInit"). Off, FSAddClient / FSInitCmdBlock / commands before FSInit
+    // fail (FATAL / FS_ERROR_NOT_INIT), so Twilight Princess HD never loaded
+    // InputMap_game.binput (its controller mapping) and los.bin.
+    static bool early_init_enabled(const char* value) {
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }
+    bool initialized() const { return fs_initialized_; }
+
+    // tphd-hle: FS*Async completion. The async entry points run the matching
+    // synchronous command at once (the content is local) and then post the
+    // FSAsyncResult message to the caller's ioMsgQueue through this hook
+    // (Machine wires it to the coreinit message queue; false = queue full).
+    using AsyncPost = std::function<bool(uint32_t queue, uint32_t message,
+                                         uint32_t pc)>;
+    void set_async_post(AsyncPost post) { async_post_ = std::move(post); }
+    // Guest layout of the FSAsyncResult kept inside the caller's FSCmdBlock.
+    static constexpr uint32_t kAsyncResultOffset = 0x900;
+    static constexpr uint32_t kAsyncResultSize = 0x30;
+    static constexpr uint32_t kAsyncMessageType = 8;
+
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
+
+    // The save root the launch was given (--save-root), canonical; nullopt without one.
+    const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
 
 private:
     struct OpenMode {
@@ -50,6 +78,7 @@ private:
         bool write{};
         bool append{};
         bool namespace_writable{};
+        bool system_language{};
     };
 
     struct DirectoryEntry {
@@ -83,7 +112,7 @@ private:
         bool allow_missing, int32_t& detail) const noexcept;
     std::optional<ResolvedPath> resolve_content(
         std::string_view guest_path, bool allow_missing,
-        int32_t& detail) const noexcept;
+        int32_t& detail, uint32_t client = 0) const noexcept;
     std::optional<ResolvedPath> resolve_save(uint8_t slot,
                                              std::string_view guest_path,
                                              bool allow_missing,
@@ -118,6 +147,8 @@ private:
                            bool save, uint8_t slot, uint32_t pc);
     void close_client_handles(uint32_t client);
     uint32_t allocate_handle();
+    int32_t complete_async(CPUContext& cpu, uint32_t client, uint32_t block,
+                           uint32_t async_data, int32_t result);
 
     ExecutionImage& image_;
     GuestMemory& memory_;
@@ -134,5 +165,7 @@ private:
     std::map<uint32_t, std::array<uint32_t, 3>> notifications_;
     std::map<uint32_t, File> files_;
     std::map<uint32_t, Directory> directories_;
+    std::map<std::string, std::function<int32_t(CPUContext&)>> sync_ops_;
+    AsyncPost async_post_;
 };
 } // namespace nwii::runtime

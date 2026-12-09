@@ -24,6 +24,25 @@ extern bool g_disable_range_active;
 // enabling them breaks rendering; NWIIU_RELOC_BLOCKS re-enables them so the
 // defect can be reproduced without regenerating the module.
 extern const bool g_reloc_blocks_enabled;
+// g_patched_count != 0 || g_disable_range_active, kept in step by
+// set_patched_addresses: one load for the common "no patch at all" case on
+// chained block edges (block_chain.h).
+extern bool g_patch_any;
+
+// Lean chain guard (nwiiu-recompile --lean-guard, pm19 2026-12-07): the whole
+// per-edge gate state of a chained tail in one 16-byte object, so a block loads
+// one global address instead of one per flag. `enabled` mirrors g_block_chain.
+// [lo, hi] is the *effective* patch bracket: the published bracket when patches
+// exist, empty (lo = 0xFFFFFFFF, hi = 0) when none do, and everything
+// (lo = 0, hi = 0xFFFFFFFF) while a NWIIU_DISABLE_* / NWIIU_ONLY_* range is
+// active, so a range outside the bracket needs no patch test and every other
+// range goes through range_has_patch_slow exactly as range_has_patch does.
+struct alignas(16) ChainGate {
+    bool enabled;
+    uint32_t lo;
+    uint32_t hi;
+};
+extern ChainGate g_chain_gate;
 
 void set_patched_addresses(const uint32_t* addresses, uint32_t count);
 

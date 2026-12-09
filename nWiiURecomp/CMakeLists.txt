@@ -37,6 +37,46 @@ target_compile_options(native_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME native_test COMMAND native_test)
 
+add_executable(chain_test tests/chain_test.cpp
+    tests/generated/chain_project_fixture.cpp)
+target_link_libraries(chain_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_test PRIVATE
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_fixture.cpp")
+target_compile_options(chain_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_test COMMAND chain_test)
+
+# cschain F3: the same parity suite over the program generated with
+# --chain-blocks --batch-accounting, plus a fault at every instruction index.
+add_executable(chain_batch_test tests/chain_test.cpp
+    tests/generated/chain_project_batch_fixture.cpp
+    tests/generated/batch_fault_fixture.cpp)
+target_link_libraries(chain_batch_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_batch_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_batch_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_batch_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/batch_fault_fixture.cpp")
+target_compile_options(chain_batch_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_batch_test COMMAND chain_batch_test)
+
+# pm19: the same suite over --chain-blocks --batch-accounting --lean-guard.
+add_executable(chain_lean_test tests/chain_test.cpp
+    tests/generated/chain_project_lean_fixture.cpp
+    tests/generated/batch_fault_fixture.cpp)
+target_link_libraries(chain_lean_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_lean_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_lean_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_project_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/batch_fault_fixture.cpp")
+target_compile_options(chain_lean_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_lean_test COMMAND chain_lean_test)
+
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
 target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests)

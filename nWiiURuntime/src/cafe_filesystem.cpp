@@ -1,5 +1,9 @@
+#include "runtime/title_config.h"
+#include "runtime/frame_cost.h"
+#include "runtime/fs_read_bulk.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
+#include "runtime/startup_trace.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -52,6 +56,29 @@ constexpr int32_t kErrorNotDir = -0x30029;
 constexpr int32_t kErrorTooBig = -0x3002A;
 constexpr int32_t kErrorOutOfRange = -0x3002B;
 constexpr int32_t kErrorOutOfResources = -0x3002C;
+
+// The SDK uses this system resource to turn cafe.language into a two-letter
+// code, including when it selects the localized mesh on the Save Block.
+constexpr std::string_view kLanguageDirectory =
+    "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
+constexpr std::string_view kLanguageFile =
+    "/vol/storage_mlc01/sys/title/0005001b/1005c000/content/language.txt";
+constexpr std::string_view kLanguageCodes =
+    "\"ja\",\n\"en\",\n\"fr\",\n\"de\",\n\"it\",\n\"es\",\n"
+    "\"zh\",\n\"ko\",\n\"nl\",\n\"pt\",\n\"ru\",\n\"zh\",\n";
+
+size_t copy_buffered_read(GuestMemory& memory, uint32_t destination,
+                          const std::vector<uint8_t>& contents, uint64_t position,
+                          uint64_t requested, uint32_t pc, bool bulk) {
+    if (position >= contents.size()) {
+        return 0;
+    }
+    const auto start = static_cast<size_t>(position);
+    const auto count = static_cast<size_t>(
+        std::min<uint64_t>(requested, contents.size() - start));
+    fsbulk::copy_to_guest(memory, destination, contents.data() + start, count, pc, bulk);
+    return count;
+}
 
 static bool g_stat_raw_lz = false;  // raw .lz stat unless alias
 std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
@@ -201,9 +228,16 @@ CafeFilesystem::CafeFilesystem(
     std::optional<std::filesystem::path> save_root)
     : image_(image), memory_(image.memory),
       content_root_(canonical_root(title_root / "content")) {
+    // csshaderlist S2: the renderer's first-launch scan reads the dump's shaders.
+    if (!title_root.empty()) {
+        titlecfg::set_title_root(content_root_.parent_path());
+    }
     if (save_root) {
         save_root_ = canonical_root(*save_root);
     }
+    // NWIIU_FS_EARLY_INIT: initialised from the start (Cemu); FSShutdown still
+    // resets it and FSInit sets it again.
+    fs_initialized_ = early_init_enabled(std::getenv("NWIIU_FS_EARLY_INIT"));
 }
 
 std::filesystem::path CafeFilesystem::canonical_root(
@@ -397,7 +431,19 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
 
 std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     std::string_view guest_path, bool allow_missing,
-    int32_t& detail) const noexcept {
+    int32_t& detail, uint32_t client) const noexcept {
+    // Cemu iosu_fsa.cpp __FSATranslatePath resolves relative paths against
+    // the client's working directory (the sound archive uses this form).
+    std::string absolute;
+    if (!guest_path.empty() && guest_path.front() != '/') {
+        const auto cwd = current_directories_.find(client);
+        if (cwd == current_directories_.end()) {
+            detail = kErrorInvalidPath;
+            return std::nullopt;
+        }
+        absolute = cwd->second + "/" + std::string(guest_path);
+        guest_path = absolute;
+    }
     constexpr std::string_view prefix = "/vol/content";
     if (guest_path != prefix &&
         !(guest_path.size() > prefix.size() &&
@@ -673,6 +719,10 @@ int32_t CafeFilesystem::finish(uint32_t client, int32_t detail,
     if (detail == kErrorEndFile) {
         return kStatusOk;
     }
+    if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+        std::fprintf(stderr, "FSERROR client=%08X detail=%d mask=%08X\n",
+                     client, detail, error_mask);
+    }
     struct Mapping {
         int32_t detail;
         uint32_t flag;
@@ -753,11 +803,29 @@ int32_t CafeFilesystem::open_file(
     if (!save && parsed->write) {
         return finish(client, kErrorPermission, error_mask);
     }
+    const auto register_file = [&](File file) {
+        const auto handle = allocate_handle();
+        if (handle == 0) {
+            return finish(client, kErrorOutOfResources, error_mask);
+        }
+        abi::write_u32(memory_, output_handle, 0, handle, pc);
+        files_.emplace(handle, std::move(file));
+        return success(client);
+    };
+    if (!save && guest_path == kLanguageFile) {
+        File file;
+        file.client = client;
+        file.path = kLanguageFile;
+        file.read = true;
+        file.system_language = true;
+        file.decoded_contents.assign(kLanguageCodes.begin(), kLanguageCodes.end());
+        return register_file(std::move(file));
+    }
     int32_t detail{};
     const auto resolved = save
                               ? resolve_save(slot, guest_path, parsed->create,
                                              detail)
-                              : resolve_content(guest_path, false, detail);
+                              : resolve_content(guest_path, false, detail, client);
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
@@ -831,13 +899,7 @@ int32_t CafeFilesystem::open_file(
         const auto end = file.stream.tellp();
         file.position = end < 0 ? 0 : static_cast<uint64_t>(end);
     }
-    const auto handle = allocate_handle();
-    if (handle == 0) {
-        return finish(client, kErrorOutOfResources, error_mask);
-    }
-    abi::write_u32(memory_, output_handle, 0, handle, pc);
-    files_.emplace(handle, std::move(file));
-    return success(client);
+    return register_file(std::move(file));
 }
 
 int32_t CafeFilesystem::open_directory(
@@ -850,16 +912,22 @@ int32_t CafeFilesystem::open_directory(
     if (output_handle == 0) {
         return finish(client, kErrorInvalidBuffer, error_mask);
     }
-    int32_t detail{};
-    const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
-                               : resolve_content(guest_path, false, detail);
-    if (!resolved) {
-        return finish(client, detail, error_mask);
-    }
-    auto entries = snapshot_directory(resolved->path, resolved->writable,
-                                      detail);
-    if (!entries) {
-        return finish(client, detail, error_mask);
+    std::optional<std::vector<DirectoryEntry>> entries;
+    if (!save && guest_path == kLanguageDirectory) {
+        entries.emplace();
+        entries->push_back({"language.txt", kStatFile, 0444u,
+                            static_cast<uint32_t>(kLanguageCodes.size())});
+    } else {
+        int32_t detail{};
+        const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
+                                   : resolve_content(guest_path, false, detail, client);
+        if (!resolved) {
+            return finish(client, detail, error_mask);
+        }
+        entries = snapshot_directory(resolved->path, resolved->writable, detail);
+        if (!entries) {
+            return finish(client, detail, error_mask);
+        }
     }
     const auto handle = allocate_handle();
     if (handle == 0) {
@@ -871,13 +939,51 @@ int32_t CafeFilesystem::open_directory(
     return success(client);
 }
 
+int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
+                                       uint32_t block, uint32_t async_data,
+                                       int32_t result) {
+    if (!fs_initialized_ || block == 0 || async_data == 0) {
+        return result < 0 ? result : kStatusFatal;
+    }
+    const uint32_t callback = memory_.read32(async_data, cpu.pc);
+    const uint32_t param = memory_.read32(async_data + 4, cpu.pc);
+    const uint32_t queue = memory_.read32(async_data + 8, cpu.pc);
+    if (queue == 0) {
+        // Callback completion needs a four-argument guest call from the
+        // scheduler; no title has needed it yet, so fail loudly.
+        throw GuestFault(callback != 0 ? "FS async callback completion is not supported"
+                                        : "FS async command without callback or queue",
+                         async_data, 12, cpu.pc, MemoryAccess::read);
+    }
+    const uint32_t record = block + kAsyncResultOffset;
+    memory_.validate_range(record, kAsyncResultSize, cpu.pc,
+                           MemoryAccess::write);
+    abi::write_u32(memory_, record, 0x00, callback, cpu.pc);
+    abi::write_u32(memory_, record, 0x04, param, cpu.pc);
+    abi::write_u32(memory_, record, 0x08, queue, cpu.pc);
+    // ioMsg: {message = result record, 0, 0, type}.
+    abi::write_u32(memory_, record, 0x0C, record, cpu.pc);
+    abi::write_u32(memory_, record, 0x10, 0, cpu.pc);
+    abi::write_u32(memory_, record, 0x14, 0, cpu.pc);
+    abi::write_u32(memory_, record, 0x18, kAsyncMessageType, cpu.pc);
+    abi::write_u32(memory_, record, 0x1C, client, cpu.pc);
+    abi::write_u32(memory_, record, 0x20, block, cpu.pc);
+    abi::write_u32(memory_, record, 0x24, as_guest(result), cpu.pc);
+    if (async_post_) {
+        async_post_(queue, record + 0x0C, cpu.pc);
+    }
+    return kStatusOk;
+}
+
 void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     auto bind = [this, &runtime](std::string module, std::string symbol,
                                  auto operation) {
+        sync_ops_[symbol] = operation;
         runtime.register_handler(
-            std::move(module), std::move(symbol),
-            [this, operation = std::move(operation)](CPUContext& cpu,
+            std::move(module), symbol,
+            [this, name = symbol, operation = std::move(operation)](CPUContext& cpu,
                                                      GuestMemory&) {
+                startup_trace::Operation timing(name);
                 try {
                     cpu.gpr[3] = as_guest(operation(cpu));
                 } catch (const GuestFault&) {
@@ -976,7 +1082,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidPath, mask);
         }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto resolved = resolve_content(*path, false, detail, client);
         if (!resolved) {
             return finish(client, detail, mask);
         }
@@ -986,7 +1092,18 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                         : kErrorNotDir,
                           mask);
         }
-        current_directories_[client] = *path;
+        // Cemu's FSA changeDir stores a normalized directory ending in '/'.
+        // lexically_relative(root, root) is ".": storing "/vol/content/."
+        // lets callers append "sound/..." into the nonexistent ".sound/...".
+        const auto relative = resolved->path.lexically_relative(content_root_);
+        std::string cwd = "/vol/content/";
+        if (relative != "." && !relative.empty()) {
+            cwd += relative.generic_string();
+            if (cwd.back() != '/') {
+                cwd += '/';
+            }
+        }
+        current_directories_[client] = std::move(cwd);
         return success(client);
     });
     bind("coreinit", "FSGetCwd", [this](CPUContext& cpu) {
@@ -1023,9 +1140,18 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
              if (!fs_initialized_) {
                  return kErrorNotInit;
              }
-             const auto error = last_errors_.find(cpu.gpr[3]);
-             return error == last_errors_.end() ? kErrorInvalidClient
-                                                : error->second;
+             // Cemu coreinit_FS.cpp returns no viewer error. Ordinary command
+             // failures (including absent saves) remain in FSGetLastError;
+             // they are not system error-viewer codes.
+             const int32_t result = clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
+             if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+                 static unsigned traces = 0;
+                 if (traces++ < 32) {
+                     std::fprintf(stderr, "FSVIEW client=%08X result=%d caller=%08X\n",
+                                  cpu.gpr[3], result, cpu.lr);
+                 }
+             }
+             return result;
          });
     bind("coreinit", "FSGetVolumeState", [this](CPUContext& cpu) {
         return fs_initialized_ && clients_.contains(cpu.gpr[3]) ? 1 : 11;
@@ -1042,8 +1168,17 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                        : kErrorInvalidPath,
                           mask);
         }
+        if (*path == kLanguageDirectory || *path == kLanguageFile) {
+            const bool directory = *path == kLanguageDirectory;
+            write_stat(cpu.gpr[6],
+                       DirectoryEntry{{}, directory ? kStatDirectory : kStatFile,
+                                      directory ? 0555u : 0444u,
+                                      directory ? 0u : static_cast<uint32_t>(kLanguageCodes.size())},
+                       cpu.pc);
+            return success(client);
+        }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto resolved = resolve_content(*path, false, detail, client);
         if (!resolved) {
             return finish(client, detail, mask);
         }
@@ -1114,6 +1249,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (cpu.gpr[6] == 0) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
+        if (file->second.system_language) {
+            write_stat(cpu.gpr[6],
+                       DirectoryEntry{{}, kStatFile, 0444u,
+                                      static_cast<uint32_t>(kLanguageCodes.size())},
+                       cpu.pc);
+            return success(client);
+        }
         g_stat_raw_lz = file->second.decoded_contents.empty();
         write_stat(cpu.gpr[6], file->second.path,
                    file->second.namespace_writable, cpu.pc);
@@ -1121,6 +1263,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         return success(client);
     });
     bind("coreinit", "FSReadFile", [this](CPUContext& cpu) {
+        framecost::Scope fs_cost(framecost::FsRead);
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[10];
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
@@ -1135,8 +1278,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
+        const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
-                                trace_count++ < 128;
+                                (trace_count++ < 128 || movie_read);
         const uint64_t trace_position = file.position;
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
@@ -1146,19 +1290,11 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         uint64_t transferred{};
+        // hitches NWIIU_FS_READ_BULK: one validated memcpy per chunk
+        const bool bulk = fsbulk::on();
         if (!file.decoded_contents.empty()) {
-            const uint64_t available =
-                file.position < file.decoded_contents.size()
-                    ? file.decoded_contents.size() - file.position
-                    : 0;
-            transferred = std::min(total, available);
-            for (uint64_t index = 0; index < transferred; ++index) {
-                memory_.write8(
-                    cpu.gpr[5] + static_cast<uint32_t>(index),
-                    file.decoded_contents[static_cast<size_t>(file.position +
-                                                               index)],
-                    cpu.pc);
-            }
+            transferred = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
+                                             file.position, total, cpu.pc, bulk);
         } else {
             file.stream.clear();
             file.stream.seekg(static_cast<std::streamoff>(file.position),
@@ -1166,23 +1302,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             if (file.stream.fail()) {
                 return finish(client, kErrorOutOfRange, mask);
             }
-            std::array<char, 4096> bytes{};
-            while (transferred < total) {
-                const auto amount = static_cast<std::streamsize>(
-                    std::min<uint64_t>(bytes.size(), total - transferred));
-                file.stream.read(bytes.data(), amount);
-                const auto read = file.stream.gcount();
-                for (std::streamsize index = 0; index < read; ++index) {
-                    memory_.write8(
-                        cpu.gpr[5] +
-                            static_cast<uint32_t>(transferred + index),
-                        static_cast<uint8_t>(bytes[index]), cpu.pc);
-                }
-                transferred += static_cast<uint64_t>(read);
-                if (read != amount) {
-                    break;
-                }
-            }
+            transferred = fsbulk::read_stream(
+                file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+                [&](const uint8_t* data, size_t n, uint64_t offset) {
+                    fsbulk::copy_to_guest(memory_,
+                                          cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                          data, n, cpu.pc, bulk);
+                });
         }
         file.position += transferred;
         file.stream.clear();
@@ -1214,6 +1340,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                        static_cast<int32_t>(transferred / cpu.gpr[6]));
     });
     bind("coreinit", "FSReadFileWithPos", [this](CPUContext& cpu) {
+        framecost::Scope fs_cost(framecost::FsRead);
         const auto client = cpu.gpr[3];
         const uint64_t mask_address =
             static_cast<uint64_t>(cpu.gpr[1]) + 8;
@@ -1234,8 +1361,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
+        const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
-                                trace_count++ < 128;
+                                (trace_count++ < 128 || movie_read);
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
@@ -1244,6 +1372,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         const uint64_t position = cpu.gpr[8];
+        const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
+        if (file.system_language) {
+            const auto count = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
+                                                  position, total, cpu.pc, bulk);
+            file.position = position + count;
+            if (count == 0) {
+                return finish(client, kErrorEndFile, mask);
+            }
+            return success(client, static_cast<int32_t>(count / cpu.gpr[6]));
+        }
         uint64_t transferred{};
         file.stream.clear();
         file.stream.seekg(static_cast<std::streamoff>(position),
@@ -1251,23 +1389,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, mask);
         }
-        std::array<char, 4096> bytes{};
-        while (transferred < total) {
-            const auto amount = static_cast<std::streamsize>(
-                std::min<uint64_t>(bytes.size(), total - transferred));
-            file.stream.read(bytes.data(), amount);
-            const auto read = file.stream.gcount();
-            for (std::streamsize index = 0; index < read; ++index) {
-                memory_.write8(
-                    cpu.gpr[5] +
-                        static_cast<uint32_t>(transferred + index),
-                    static_cast<uint8_t>(bytes[index]), cpu.pc);
-            }
-            transferred += static_cast<uint64_t>(read);
-            if (read != amount) {
-                break;
-            }
-        }
+        transferred = fsbulk::read_stream(
+            file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+            [&](const uint8_t* data, size_t n, uint64_t offset) {
+                fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                      data, n, cpu.pc, bulk);
+            });
         file.position = position + transferred;
         file.stream.clear();
         if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
@@ -1589,8 +1716,17 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!path || !mode) {
             return finish(client, kErrorInvalidPath, mask);
         }
-        return open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[8], mask,
-                         true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        const auto result =
+            open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[8], mask,
+                      true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "SAVEOPEN result=%d slot=%u path=%s mode=%s "
+                         "caller=%08X\n",
+                         result, cpu.gpr[5], path->c_str(), mode->c_str(),
+                         cpu.lr);
+        }
+        return result;
     });
     bind("nn_save", "SAVEOpenDir", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
@@ -1599,8 +1735,112 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!path) {
             return finish(client, kErrorInvalidPath, mask);
         }
-        return open_directory(client, cpu.gpr[4], *path, cpu.gpr[7], mask,
-                              true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        const auto result =
+            open_directory(client, cpu.gpr[4], *path, cpu.gpr[7], mask, true,
+                           static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "SAVEOPENDIR result=%d slot=%u path=%s caller=%08X\n",
+                         result, cpu.gpr[5], path->c_str(), cpu.lr);
+        }
+        return result;
+    });
+
+    // tphd-hle: SAVERemove (nn_save): delete a file or empty directory in the
+    // writable save slot (client r3, block r4, slot r5, path r6, mask r7).
+    bind("nn_save", "SAVERemove", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[6], kPathLimit, cpu.pc);
+        if (!path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        int32_t detail{};
+        const auto resolved = resolve_save(static_cast<uint8_t>(cpu.gpr[5]),
+                                           *path, false, detail);
+        if (!resolved) {
+            return finish(client, detail, mask);
+        }
+        std::error_code error;
+        if (std::filesystem::equivalent(resolved->path,
+                                        save_slot(static_cast<uint8_t>(cpu.gpr[5]),
+                                                  detail).value_or(std::filesystem::path{}),
+                                        error)) {
+            return finish(client, kErrorPermission, mask);  // never the slot root
+        }
+        const auto removed = std::filesystem::remove(resolved->path, error);
+        if (error) {
+            return finish(client, error_from_code(error), mask);
+        }
+        if (!removed) {
+            return finish(client, kErrorNotFound, mask);
+        }
+        return success(client);
+    });
+    // SAVERollbackQuota: this runtime keeps no save quota journal, so there is
+    // nothing to roll back; a valid command succeeds.
+    bind("nn_save", "SAVERollbackQuota", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        int32_t detail{};
+        const auto root = resolve_save(static_cast<uint8_t>(cpu.gpr[5]), "",
+                                       false, detail);
+        return root ? success(client) : finish(client, detail, mask);
+    });
+
+    // tphd-hle: FS*Async. Each async command is its synchronous twin with one
+    // more argument (FSAsyncData* in the next register / stack slot, after
+    // the error mask). The command completes immediately; the result goes to
+    // the ioMsgQueue of the FSAsyncData (see complete_async).
+    auto bind_async = [this, &runtime](const char* name, const char* twin,
+                                       int data_register) {
+        runtime.register_handler(
+            "coreinit", name,
+            [this, twin, data_register](CPUContext& cpu, GuestMemory&) {
+                const uint32_t client = cpu.gpr[3];
+                const uint32_t block = cpu.gpr[4];
+                uint32_t async_data = 0;
+                if (data_register >= 0) {
+                    async_data = cpu.gpr[data_register];
+                } else {
+                    async_data = memory_.read32(cpu.gpr[1] + 0xC, cpu.pc);
+                }
+                int32_t result{};
+                try {
+                    result = sync_ops_.at(twin)(cpu);
+                } catch (const GuestFault&) {
+                    throw;
+                } catch (...) {
+                    result = kStatusFatal;
+                }
+                cpu.gpr[3] = as_guest(complete_async(cpu, client, block,
+                                                     async_data, result));
+                return HleAction::return_to_lr;
+            });
+    };
+    bind_async("FSOpenFileAsync", "FSOpenFile", 9);
+    bind_async("FSCloseFileAsync", "FSCloseFile", 7);
+    bind_async("FSReadFileWithPosAsync", "FSReadFileWithPos", -1);
+    // FSGetAsyncResult(OSMessage*) -> FSAsyncResult* (the message payload).
+    runtime.register_handler(
+        "coreinit", "FSGetAsyncResult",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = memory_.read32(cpu.gpr[3], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // FSGetErrorCodeForViewer: like FSGetLastErrorCodeForViewer, no viewer
+    // error code (Cemu returns none for ordinary command failures).
+    bind("coreinit", "FSGetErrorCodeForViewer", [this](CPUContext& cpu) {
+        if (!fs_initialized_) {
+            return kErrorNotInit;
+        }
+        return clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
     });
 }
 } // namespace nwii::runtime

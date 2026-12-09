@@ -5,13 +5,43 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Opt-in PGO / ThinLTO (NWIIU_PGO, NWIIU_PGO_PROFILE, NWIIU_LTO); all off by default.
+include(cmake/NwiiuPgo.cmake)
+nwiiu_pgo_apply()
+
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
 enable_testing()
+add_test(NAME nwiiu_pgo_flags_test
+         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_pgo_test.cmake")
 add_subdirectory(nWiiUAnalyzer)
 add_subdirectory(nWiiURuntime)
 add_subdirectory(nWiiURecomp)
+
+# Run-log analysers in tools/ (run_pace.py, run_summary.py), checked on a synthetic log.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME run_log_tools_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
+    add_test(NAME launcher_env_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_env_test.py")
+    add_test(NAME pm_shadergate_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
+    add_test(NAME pm_save_warp_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_save_warp_test.py")
+    add_test(NAME pm_harvest_pipelines_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
+    add_test(NAME wiiu_build_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_build_test.py")
+    add_test(NAME pgo_regen_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pgo_regen_test.py")
+    # wiiusplit: tools/smoke_all.sh + tools/smoke_check.py end to end with a fake runner (synthetic frames/logs).
+    add_test(NAME smoke_all_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/smoke_all_test.py")
+    add_test(NAME shader_template_convert_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_template_convert_test.py")
+endif()
 
 # Studio clones raylib, ImGui and four more projects at configure time, so a
 # build of the CLIs would otherwise need the network — and recompile_cli_test,

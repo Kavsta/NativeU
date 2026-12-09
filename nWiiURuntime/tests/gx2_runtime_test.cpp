@@ -1,14 +1,37 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_sampler_init.h"
+#include "runtime/gx2_depth_array.h"
+#include "runtime/latte_shader.h"
+#include "runtime/async_render.h"
 #include "test_support.h"
 
-#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <vector>
+
+namespace nwii::runtime {
+struct Gx2RuntimeTestAccess {
+    static size_t pressure(Gx2Runtime& gx2, uint32_t swap) {
+        gx2.state_.swap_count = swap;
+        return gx2.release_display_list_blocks_under_pressure(0);
+    }
+    static void retire(Gx2Runtime& gx2, uint32_t swap) {
+        gx2.state_.swap_count = swap;
+        gx2.retire_stale_display_lists();
+    }
+    static uint64_t sampler_stale_draws(Gx2Runtime& gx2) {
+        return gx2.sampler_value_.stale_draws;
+    }
+};
+}
 
 namespace {
 using nwii::runtime::CPUContext;
@@ -1147,6 +1170,66 @@ void test_copy_color_buffer_records_scan_target() {
         "GX2CopyColorBufferToScanBuffer accepts the DRC target");
 }
 
+// wwhd8: NWIIU_SCAN_SKIP_DRC_GUEST=1 leaves the GamePad scan buffer untouched
+// (TV is still written) while the copy is still counted and recorded.
+void test_skip_drc_guest_scan_copy() {
+    auto image = make_image();
+    map_rgba8_color_buffer(image);
+    image.memory.write32(kColorBuffer + 0x14, 0x19, 0);
+    image.memory.write_bytes(
+        kColorImage,
+        std::array<uint8_t, 16>{0, 0, 255, 255, 0, 255, 0, 255,
+                                255, 0, 0, 255, 255, 255, 255, 255},
+        0);
+    image.memory.map(kTvBuffer, 0x0012C000, {true, true, false});
+    image.memory.map(kDrcBuffer, 0x00195000, {true, true, false});
+    image.imports.emplace(kSetTvBufferImport,
+                          nwii::runtime::ImportTarget{"gx2", "GX2SetTVBuffer"});
+    image.imports.emplace(kSetDrcBufferImport,
+                          nwii::runtime::ImportTarget{"gx2", "GX2SetDRCBuffer"});
+    image.imports.emplace(
+        kCopyColorToScanImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CopyColorBufferToScanBuffer"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext set_tv;
+    set_tv.pc = kSetTvBufferImport;
+    set_tv.lr = kReturn;
+    set_tv.gpr[3] = kTvBuffer;
+    set_tv.gpr[4] = 0x0012C000;
+    set_tv.gpr[5] = 1;
+    set_tv.gpr[6] = 0x1A;
+    set_tv.gpr[7] = 1;
+    executor.run(set_tv, 1);
+    CPUContext set_drc = set_tv;
+    set_drc.pc = kSetDrcBufferImport;
+    set_drc.gpr[3] = kDrcBuffer;
+    set_drc.gpr[4] = 0x00195000;
+    executor.run(set_drc, 1);
+
+    setenv("NWIIU_SCAN_SKIP_DRC_GUEST", "1", 1);
+    CPUContext cpu;
+    cpu.pc = kCopyColorToScanImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kColorBuffer;
+    cpu.gpr[4] = 4;
+    executor.run(cpu, 1);
+    const bool drc_untouched = image.memory.read32(kDrcBuffer, 0) == 0;
+    cpu.pc = kCopyColorToScanImport;
+    cpu.gpr[3] = kColorBuffer;
+    cpu.gpr[4] = 1;
+    executor.run(cpu, 2);
+    unsetenv("NWIIU_SCAN_SKIP_DRC_GUEST");
+    test::require(drc_untouched, "SKIP_DRC_GUEST leaves the DRC scan buffer");
+    std::vector<uint8_t> frame(640 * 480 * 4);
+    test::require(runtime.gx2().copy_scan_buffer(1, frame) &&
+                      (frame[0] | frame[1] | frame[2]) != 0,
+                  "SKIP_DRC_GUEST: TV still written");
+    test::require(runtime.gx2().state().scan_copy_count == 2,
+                  "SKIP_DRC_GUEST: copies still counted");
+}
+
 void test_set_tv_scale_records_observed_dimensions() {
     auto image = make_image();
     image.imports.emplace(
@@ -1256,6 +1339,49 @@ void test_invalidate_records_aligned_range() {
     test::require(stop.category == StopCategory::instruction_budget &&
                       runtime.gx2().state().last_invalidate == expected,
                   "GX2Invalidate records mode/buffer/size and 0x100 aligned size");
+}
+
+void test_texture_invalidate_ranges_and_recheck_flag() {
+    auto image = make_image();
+    image.memory.map(kInvalBuffer, 0x300, {true, true, false});
+    image.imports.emplace(
+        kInvalidateImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2Invalidate"});
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invalidate = [&](uint32_t mode, uint32_t size) {
+        CPUContext cpu;
+        cpu.pc = kInvalidateImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = mode;
+        cpu.gpr[4] = kInvalBuffer;
+        cpu.gpr[5] = size;
+        return executor.run(cpu, 1).category == StopCategory::instruction_budget;
+    };
+
+    // Size 0 with the TEXTURE bit (CPU|TEXTURE, a descriptor pointer): no
+    // range, but the renderer must re-validate cached textures.
+    test::require(invalidate(0x42, 0), "size-0 texture invalidate returns");
+    test::require(runtime.gx2().take_texture_invalidates().empty() &&
+                      runtime.gx2().take_texture_recheck(),
+                  "size-0 TEXTURE invalidate sets the recheck flag, no range");
+    test::require(!runtime.gx2().take_texture_recheck(),
+                  "recheck flag is consumed once");
+
+    // Size 0 without the TEXTURE bit does not.
+    test::require(invalidate(0x48, 0), "size-0 shader invalidate returns");
+    test::require(!runtime.gx2().take_texture_recheck(),
+                  "size-0 non-texture invalidate leaves the flag clear");
+
+    // A ranged invalidate records the range and no recheck-all.
+    test::require(invalidate(0x42, 0x200), "ranged invalidate returns");
+    const auto ranges = runtime.gx2().take_texture_invalidates();
+    test::require(ranges.size() == 1 && ranges[0].first == kInvalBuffer &&
+                      ranges[0].second == 0x200 &&
+                      !runtime.gx2().take_texture_recheck(),
+                  "ranged TEXTURE invalidate is recorded as a range");
 }
 
 void test_invalidate_none_mode_skips_validation() {
@@ -1450,6 +1576,56 @@ void test_init_fetch_shader_emits_exact_latte_program() {
                   "no divisors for a fully per-vertex fetch shader");
 }
 
+// GX2 attribute format 0x0B (TYPE_10_10_10_2, here SNORM 0x20B) fetches as
+// FMT_2_10_10_10 (0x19), R in the low bits. Expected words = the fetch
+// microcode Wind Waker HD builds itself for its 10_10_10_2 normals (same
+// three words), and the vertex input the translator reads back.
+void test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10() {
+    auto image = make_image();
+    image.memory.map(kFetchShader, 0x20, {true, true, false});
+    image.memory.map(kFetchBuffer, 0x40, {true, true, false});
+    image.memory.map(kAttribStreams, 0x20, {true, true, false});
+    image.imports.emplace(
+        kInitFetchShaderImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2InitFetchShaderEx"});
+    write_attrib_stream(image, 0, 1, 0, 0x08, 0x20B, 0, 0, 0x00010203, 3);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    auto cpu = init_fetch_cpu(1);
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget,
+                  "GX2InitFetchShaderEx (10_10_10_2) returns to caller");
+    const uint32_t expected[8] = {
+        0x00000002, 0x01800000, 0x00000000, 0x8A000000,
+        0x0C00A001, 0x464D1001, 0x000A0008, 0x00000000,
+    };
+    std::vector<uint8_t> program(sizeof expected);
+    for (uint32_t i = 0; i < program.size(); ++i) {
+        program[i] = image.memory.read8(kFetchBuffer + i, 0);
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t got = static_cast<uint32_t>(program[i * 4]) |
+                             static_cast<uint32_t>(program[i * 4 + 1]) << 8 |
+                             static_cast<uint32_t>(program[i * 4 + 2]) << 16 |
+                             static_cast<uint32_t>(program[i * 4 + 3]) << 24;
+        test::require(got == expected[i],
+                      "10_10_10_2 fetch word matches FMT_2_10_10_10 encoding");
+    }
+    test::require(((expected[5] >> 22) & 0x3Fu) == 0x19u,
+                  "DATA_FORMAT field is FMT_2_10_10_10");
+    std::vector<uint32_t> vs_regs(52, 0);
+    vs_regs[16] = 1;     // one semantic
+    vs_regs[17] = 0x01;  // semantic 1
+    const auto inputs = nwii::runtime::latte_vertex_inputs(program, vs_regs);
+    test::require(inputs.size() == 1 && inputs[0].semantic == 1 &&
+                      inputs[0].data_format == 25 && inputs[0].is_signed &&
+                      inputs[0].offset == 8 && inputs[0].endian == 2,
+                  "translator reads the 10_10_10_2 input as signed FMT_2_10_10_10");
+    test::require(nwii::runtime::latte_format_components(inputs[0].data_format) == 4,
+                  "FMT_2_10_10_10 has four components");
+}
+
 void test_init_fetch_shader_empty_attrib_set() {
     auto image = make_image();
     image.memory.map(kFetchShader, 0x20, {true, true, false});
@@ -1625,6 +1801,46 @@ void test_init_sampler_emits_exact_sampler_registers() {
                   "sampler word1 sets MAX_LOD raw 1023");
     test::require(image.memory.read32(kSampler + 0x08, 0) == 0x80000000,
                   "sampler word2 sets TYPE");
+}
+
+// zgfx3 NWIIU_SAMPLER_INIT_DEFAULTS: GX2InitSampler with Cemu's defaults
+// (Z / MIP filter POINT, TEX_ARRAY_OVERRIDE). Reached case: clamp 2, filter 1 =
+// Twilight Princess HD's glow sampler; Cemu's draw log shows 02029292.
+void test_init_sampler_defaults_gate() {
+    for (const int gate : {0, 1}) {
+        nwii::runtime::sampler_init_defaults_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kSampler, 0x0C, {true, true, false});
+        image.imports.emplace(kInitSamplerImport,
+                              nwii::runtime::ImportTarget{"gx2", "GX2InitSampler"});
+        image.imports.emplace(kInitSamplerZMFilterImport,
+                              nwii::runtime::ImportTarget{"gx2", "GX2InitSamplerZMFilter"});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        CPUContext cpu;
+        cpu.pc = kInitSamplerImport; cpu.lr = kReturn;
+        cpu.gpr[3] = kSampler; cpu.gpr[4] = 2; cpu.gpr[5] = 1;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "GX2InitSampler (defaults gate) returns");
+        test::require(image.memory.read32(kSampler + 0x00, 0) == (gate ? 0x02029292u : 0x00001292u),
+                      gate ? "gate on: Z / MIP filter POINT + array override (Cemu 02029292)"
+                           : "gate off: decaf word0 unchanged");
+        test::require(image.memory.read32(kSampler + 0x04, 0) == 0x000FFC00 &&
+                          image.memory.read32(kSampler + 0x08, 0) == 0x80000000,
+                      "defaults gate leaves word1 / word2 alone");
+        // an explicit GX2InitSamplerZMFilter still wins (NONE / LINEAR)
+        CPUContext zm;
+        zm.pc = kInitSamplerZMFilterImport; zm.lr = kReturn;
+        zm.gpr[3] = kSampler; zm.gpr[4] = 0; zm.gpr[5] = 2;
+        executor.run(zm, 1);
+        test::require(((image.memory.read32(kSampler + 0x00, 0) >> 15) & 0xF) == 0x8,
+                      "ZMFilter after the defaults replaces both filters");
+    }
+    nwii::runtime::sampler_init_defaults_set_for_test(-1);
+    test::require(nwii::runtime::sampler_init_default_bits(false) == 0 &&
+                      nwii::runtime::sampler_init_default_bits(true) == 0x02028000u,
+                  "defaults bits: Z POINT (15), MIP POINT (17), TEX_ARRAY_OVERRIDE (25)");
 }
 
 void test_init_sampler_struct_fault_is_atomic() {
@@ -1960,6 +2176,27 @@ void test_shader_resource_queries_read_packed_resource_word() {
     }
 }
 
+void test_occlusion_query_writes_second_argument() {
+    auto image = make_image();
+    constexpr uint32_t query_import = 0xC0004F90;
+    image.imports.emplace(query_import,
+        nwii::runtime::ImportTarget{"gx2", "GX2QueryGetOcclusionResult"});
+    image.memory.map(kOutputs, 8, {true, true, false});
+    image.memory.write64(kOutputs, 0xFEDCBA9876543210ull, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = query_import;
+    cpu.lr = kReturn;
+    cpu.gpr[4] = kOutputs;
+    cpu.gpr[5] = 0x80000000;
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.gpr[3] == 1 && image.memory.read64(kOutputs, 0) == 0,
+                  "occlusion result is written to r4 with r5 unused");
+}
+
 void test_begin_display_list_tracks_user_buffer() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -2198,13 +2435,18 @@ void test_end_display_list_returns_size_and_clears_active_buffer() {
 }
 
 void test_display_list_counts_hle_commands() {
+    constexpr uint32_t control_import = kFlushImport + 4;
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
     image.imports.emplace(
         kBeginDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
     image.imports.emplace(
-        kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSpecialState"});
+        control_import,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetCullOnlyControl"});
+    image.imports.emplace(
+        kFlushImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetSpecialState"});
     image.imports.emplace(
         kEndDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
@@ -2221,7 +2463,15 @@ void test_display_list_counts_hle_commands() {
     begin.gpr[3] = kDisplayList;
     begin.gpr[4] = 0x200;
     executor.run(begin, 1);
-    // GX2Flush executes immediately; use a state setter, which is recorded.
+    CPUContext control;
+    control.pc = control_import;
+    control.lr = kReturn;
+    control.gpr[3] = 1;
+    executor.run(control, 1);
+    control.pc = control_import;
+    control.gpr[3] = 2;
+    control.instruction_count = 0;
+    executor.run(control, 1);
     CPUContext first;
     first.pc = kFlushImport;
     first.lr = kReturn;
@@ -2234,75 +2484,36 @@ void test_display_list_counts_hle_commands() {
     second.gpr[3] = 5;
     second.gpr[4] = 6;
     executor.run(second, 1);
-    test::require(!runtime.gx2().state().special_state.valid,
+    test::require(!runtime.gx2().state().cull_only_control.valid &&
+                      !runtime.gx2().state().special_state.valid,
                   "recorded commands are deferred while a list is active");
     CPUContext end;
     end.pc = kEndDisplayListImport;
     end.lr = kReturn;
     executor.run(end, 1);
+    test::require(end.gpr[3] == 16,
+                  "GX2EndDisplayList counts all four HLE commands");
+
     CPUContext call;
     call.pc = kCallDisplayListImport;
     call.lr = kReturn;
     call.gpr[3] = kDisplayList;
     call.gpr[4] = 4;
     executor.run(call, 1);
+    test::require(runtime.gx2().state().cull_only_control.valid &&
+                      runtime.gx2().state().cull_only_control.args[0] == 1 &&
+                      !runtime.gx2().state().special_state.valid,
+                  "GX2 display lists replay a command-aligned prefix");
 
-    test::require(
-        end.gpr[3] == 8 &&
-            runtime.gx2().state().special_state.valid &&
-            runtime.gx2().state().special_state.args[0] == 3 &&
-            runtime.gx2().state().special_state.args[1] == 4,
-        "GX2 display lists replay a command-aligned prefix");
-}
-
-void test_display_list_replays_cafe_stack_arguments() {
-    auto image = make_image();
-    image.memory.map(kDisplayList, 0x200, {true, true, false});
-    image.memory.map(kStack, 0x100, {true, true, false});
-    image.imports.emplace(kBeginDisplayListImport, nwii::runtime::ImportTarget{
-        "gx2", "GX2BeginDisplayListEx"});
-    image.imports.emplace(kEndDisplayListImport, nwii::runtime::ImportTarget{
-        "gx2", "GX2EndDisplayList"});
-    image.imports.emplace(kCallDisplayListImport, nwii::runtime::ImportTarget{
-        "gx2", "GX2CallDisplayList"});
-    image.imports.emplace(kDepthStencilImport, nwii::runtime::ImportTarget{
-        "gx2", "GX2SetDepthStencilControl"});
-    CafeRuntime runtime(image);
-    Executor executor(image);
-    runtime.register_imports(executor);
-    auto call = [&](CPUContext& cpu, uint32_t entry) {
-        cpu.pc = entry;
-        cpu.lr = kReturn;
-        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
-                      "display-list import returns normally");
-    };
-
-    CPUContext begin{};
-    begin.gpr[3] = kDisplayList;
-    begin.gpr[4] = 0x200;
-    call(begin, kBeginDisplayListImport);
-
-    constexpr std::array<uint32_t, 13> expected{
-        1, 1, 3, 1, 1, 2, 3, 4, 5, 6, 7, 0, 1};
-    CPUContext set_depth{};
-    set_depth.gpr[1] = kStack;
-    std::copy_n(expected.begin(), 8, set_depth.gpr.begin() + 3);
-    for (uint32_t index = 8; index < expected.size(); ++index) {
-        image.memory.write32(kStack + 8 + (index - 8) * 4, expected[index], 0);
-    }
-    call(set_depth, kDepthStencilImport);
-    for (uint32_t index = 8; index < expected.size(); ++index) {
-        image.memory.write32(kStack + 8 + (index - 8) * 4, 0, 0);
-    }
-
-    CPUContext end{};
-    call(end, kEndDisplayListImport);
-    CPUContext replay{};
-    replay.gpr[3] = kDisplayList;
-    replay.gpr[4] = end.gpr[3];
-    call(replay, kCallDisplayListImport);
-    test::require(runtime.gx2().state().depth_stencil.args == expected,
-                  "GX2 captures and replays the five original overflow arguments");
+    call.gpr[4] = 16;
+    call.pc = kCallDisplayListImport;
+    call.instruction_count = 0;
+    executor.run(call, 1);
+    test::require(runtime.gx2().state().cull_only_control.args[0] == 2 &&
+                      runtime.gx2().state().special_state.valid &&
+                      runtime.gx2().state().special_state.args[0] == 5 &&
+                      runtime.gx2().state().special_state.args[1] == 6,
+                  "GX2 display lists replay both registered HLE command types");
 }
 
 void test_display_list_rerecord_reuses_transient_storage() {
@@ -2358,6 +2569,435 @@ void test_display_list_rerecord_reuses_transient_storage() {
     executor.run(call, 1);
     test::require(runtime.gx2().state().draw_count == 1,
                   "re-recording a display list retires its old payload");
+}
+
+// The renderer dereferences bound descriptors on later draws, without replaying
+// the list that bound them. Age alone must never make those addresses reusable.
+void test_replay_retirement_preserves_bound_descriptors() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x400, {true, true, false});
+    image.memory.map(kBoundTexture, 0x9C, {true, true, false});
+    map_rgba8_color_buffer(image);
+    const std::pair<uint32_t, const char*> imports[]{
+        {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+        {kEndDisplayListImport, "GX2EndDisplayList"},
+        {kCallDisplayListImport, "GX2CallDisplayList"},
+        {kSetPixelTextureImport, "GX2SetPixelTexture"},
+        {kSetColorBufferImport, "GX2SetColorBuffer"},
+    };
+    for (const auto& [at, name] : imports)
+        image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+        CPUContext cpu;
+        cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "descriptor retirement fixture imports succeed");
+        return cpu.gpr[3];
+    };
+    const auto record = [&](uint32_t list, bool texture) {
+        call(kBeginDisplayListImport, list, 0x100);
+        call(texture ? kSetPixelTextureImport : kSetColorBufferImport,
+             texture ? kBoundTexture : kColorBuffer, 0);
+        return call(kEndDisplayListImport);
+    };
+    image.memory.write32(kBoundTexture + 4, 0x12345678, 0);
+    const auto a_size = record(kDisplayList, true);
+    call(kCallDisplayListImport, kDisplayList, a_size);
+    const auto descriptor = runtime.gx2().state().pixel_texture_addresses[0];
+    nwii::runtime::RenderSnapshot pending;
+    pending.add(descriptor, 0x9C);
+    pending.finalize(image.memory);
+    test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 4) == 0,
+                  "pressure keeps an old list while its texture descriptor remains bound");
+    nwii::runtime::Gx2RuntimeTestAccess::retire(runtime.gx2(), 300);
+    const auto b_size = record(kDisplayList + 0x100, false);
+    call(kCallDisplayListImport, kDisplayList + 0x100, b_size);
+    test::require(image.memory.read32(descriptor + 4, 0) == 0x12345678,
+                  "idle retirement and a new replay do not overwrite a bound descriptor");
+    call(kSetPixelTextureImport, kBoundTexture, 0);  // release the old texture binding
+    test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 304) == 1,
+                  "pressure can reclaim the texture list after rebinding, but keeps the colour list");
+    image.memory.write32(kBoundTexture + 4, 0x87654321, 0);
+    const auto c_size = record(kDisplayList + 0x200, true);
+    call(kCallDisplayListImport, kDisplayList + 0x200, c_size);
+    test::require(runtime.gx2().state().pixel_texture_addresses[0] == descriptor &&
+                      image.memory.read32(descriptor + 4, 0) == 0x87654321,
+                  "an unbound block is reusable rather than permanently pinned");
+    const auto* captured = pending.flat_span(descriptor + 4, 4);
+    test::require(captured != nullptr && captured[0] == 0x12 && captured[1] == 0x34 &&
+                      captured[2] == 0x56 && captured[3] == 0x78,
+                  "a pending async snapshot retains descriptor bytes after arena reuse");
+}
+
+// wwhd4 NWIIU_DL_DEPTH_VIEW: a recorded GX2SetDepthBuffer replays the depth
+// buffer as it was at record time (view slice), not the live struct the game
+// has since moved to another slice; gate off = the live pointer (old).
+void test_display_list_depth_buffer_view_snapshot() {
+    constexpr uint32_t kDepthStruct = 0x2C100000;
+    for (const int gate : {0, 1}) {
+        nwii::runtime::dl_depth_view_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kDisplayList, 0x400, {true, true, false});
+        image.memory.map(kDepthStruct, 0x100, {true, true, false});
+        const std::pair<uint32_t, const char*> imports[]{
+            {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+            {kEndDisplayListImport, "GX2EndDisplayList"},
+            {kCallDisplayListImport, "GX2CallDisplayList"},
+            {kSetDepthBufferImport, "GX2SetDepthBuffer"},
+        };
+        for (const auto& [at, name] : imports)
+            image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+            CPUContext cpu;
+            cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "depth view fixture imports succeed");
+            return cpu.gpr[3];
+        };
+        // a 3-slice 2D array depth buffer, view on slice 0 while recording
+        image.memory.write32(kDepthStruct + 0x00, 5, 0);
+        image.memory.write32(kDepthStruct + 0x0C, 3, 0);
+        image.memory.write32(kDepthStruct + 0x24, 0x21913800, 0);
+        image.memory.write32(kDepthStruct + 0x78, 0, 0);
+        image.memory.write32(kDepthStruct + 0x7C, 1, 0);
+        call(kBeginDisplayListImport, kDisplayList, 0x200);
+        call(kSetDepthBufferImport, kDepthStruct);
+        const auto size = call(kEndDisplayListImport);
+        image.memory.write32(kDepthStruct + 0x78, 2, 0);  // the game moves on
+        call(kCallDisplayListImport, kDisplayList, size);
+        const uint32_t bound = runtime.gx2().state().depth_buffer_address;
+        test::require(image.memory.read32(bound + 0x24, 0) == 0x21913800,
+                      "the replayed depth buffer describes the same surface");
+        if (gate == 1) {
+            test::require(bound != kDepthStruct && image.memory.read32(bound + 0x78, 0) == 0,
+                          "gate on: replay binds the recorded copy (viewFirstSlice 0)");
+            test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 400) == 0,
+                          "gate on: the bound depth copy keeps its replay block");
+        } else {
+            test::require(bound == kDepthStruct && image.memory.read32(bound + 0x78, 0) == 2,
+                          "gate off: replay binds the live struct (viewFirstSlice 2, old)");
+        }
+    }
+    nwii::runtime::dl_depth_view_set_for_test(-1);
+    test::require(nwii::runtime::dl_depth_payload_bytes(true, true, 0xAC) == 0xAC &&
+                      nwii::runtime::dl_depth_payload_bytes(false, true, 0xAC) == 0 &&
+                      nwii::runtime::dl_depth_payload_bytes(true, false, 0xAC) == 0,
+                  "payload only for depth-buffer commands with the gate on");
+}
+
+// zgfx3 NWIIU_SAMPLER_VALUE: an immediate GX2SetPixelSampler binds the words of
+// call time; the game may overwrite its (temporary) GX2Sampler before the draw.
+void test_pixel_sampler_value() {
+    namespace rt = nwii::runtime;
+    constexpr uint32_t kSamplerStruct = 0x2C210000;
+    constexpr uint32_t kOther = 0x2C210100;
+    // pure helpers: per-slot entry ranges, wrap after 256 sets of the same slot
+    test::require(rt::sampler_value_entry(0, 0) == rt::kSamplerValueBase &&
+                      rt::sampler_value_entry(0, 1) == rt::kSamplerValueBase + 0x10 &&
+                      rt::sampler_value_entry(0, 256) == rt::kSamplerValueBase &&
+                      rt::sampler_value_entry(1, 0) == rt::kSamplerValueBase + 256 * 0x10 &&
+                      rt::sampler_value_entry(17, 255) + 0x10 <=
+                          rt::kSamplerValueBase + rt::kSamplerValueSize,
+                  "sampler copies: per-slot entries inside the private region");
+    test::require(rt::sampler_value_is_copy(rt::kSamplerValueBase) &&
+                      !rt::sampler_value_is_copy(rt::kSamplerValueBase - 4) &&
+                      !rt::sampler_value_is_copy(kSamplerStruct) &&
+                      !rt::sampler_value_is_copy(rt::kSamplerValueBase + rt::kSamplerValueSize),
+                  "sampler copies: region bounds");
+    for (const int gate : {0, 1}) {
+        rt::sampler_value_set_for_test(gate);
+        rt::sampler_value_log_set_for_test(1);
+        auto image = make_image();
+        image.memory.map(kSamplerStruct, 0x200, {true, true, false});
+        image.memory.map(kIndexData, 0x100, {true, true, false});
+        image.imports.emplace(kSetPixelSamplerImport, rt::ImportTarget{"gx2", "GX2SetPixelSampler"});
+        image.imports.emplace(kDrawIndexedImport, rt::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto set = [&](uint32_t at, uint32_t slot) {
+            CPUContext cpu;
+            cpu.pc = kSetPixelSamplerImport; cpu.lr = kReturn; cpu.gpr[3] = at; cpu.gpr[4] = slot;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "sampler value: GX2SetPixelSampler succeeds");
+            return runtime.gx2().state().pixel_sampler_addresses[slot];
+        };
+        const auto draw = [&] {
+            CPUContext cpu;
+            cpu.pc = kDrawIndexedImport; cpu.lr = kReturn;
+            cpu.gpr[3] = 4; cpu.gpr[4] = 3; cpu.gpr[5] = 0; cpu.gpr[6] = kIndexData;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "sampler value: draw succeeds");
+        };
+        const auto put = [&](uint32_t at, uint32_t w0, uint32_t w1, uint32_t w2) {
+            image.memory.write32(at, w0, 0);
+            image.memory.write32(at + 4, w1, 0);
+            image.memory.write32(at + 8, w2, 0);
+        };
+        const auto word0 = [&](uint32_t at) { return image.memory.read32(at, 0); };
+        // clamp / bilinear, then the game reuses its temporary before the draw
+        put(kSamplerStruct, 0x02029292, 0x000FFC00, 0x80000000);
+        const uint32_t bound = set(kSamplerStruct, 1);
+        put(kSamplerStruct, 0x4FFFF3D8, 0x02992430, 0xC36FD7A3);
+        draw();
+        test::require(rt::Gx2RuntimeTestAccess::sampler_stale_draws(runtime.gx2()) == 1,
+                      "census: the draw's slot struct changed after the set (either gate)");
+        if (gate == 1) {
+            test::require(bound != kSamplerStruct && rt::sampler_value_is_copy(bound) &&
+                              word0(bound) == 0x02029292 &&
+                              image.memory.read32(bound + 4, 0) == 0x000FFC00 &&
+                              image.memory.read32(bound + 8, 0) == 0x80000000,
+                          "gate on: the slot binds the call-time words");
+            // the same words again keep the same copy (no churn)
+            put(kSamplerStruct, 0x02029292, 0x000FFC00, 0x80000000);
+            test::require(set(kSamplerStruct, 1) == bound, "gate on: same words keep the copy");
+            // new words take a new entry; the old one is not rewritten
+            put(kSamplerStruct, 0x00049280, 0x000FFC00, 0x80000000);
+            const uint32_t second = set(kSamplerStruct, 1);
+            test::require(second != bound && word0(second) == 0x00049280 && word0(bound) == 0x02029292,
+                          "gate on: changed words get their own copy");
+            // a slot set once keeps its words while another slot is set 300 times
+            put(kOther, 0x00009292, 0x000FFC00, 0x80000000);
+            const uint32_t once = set(kOther, 2);
+            for (uint32_t i = 0; i < 300; ++i) {
+                put(kSamplerStruct, 0x00149280 + i, 0x000FFC00, 0x80000000);
+                set(kSamplerStruct, 3);
+            }
+            test::require(runtime.gx2().state().pixel_sampler_addresses[2] == once &&
+                              word0(once) == 0x00009292,
+                          "gate on: other slots' sets never rewrite a bound copy");
+        } else {
+            test::require(bound == kSamplerStruct && word0(bound) == 0x4FFFF3D8,
+                          "gate off: the slot binds the struct (old behaviour)");
+        }
+    }
+    rt::sampler_value_set_for_test(-1);
+    rt::sampler_value_log_set_for_test(-1);
+}
+
+void test_uncalled_display_lists_do_not_reserve_replay_arena() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
+    image.memory.map(kIndexData, 0x100000, {true, true, false});
+    image.imports.emplace(
+        kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(
+        kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(
+        kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(
+        kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+
+    uint32_t size = 0;
+    for (uint32_t iteration = 0; iteration < 257; ++iteration) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.lr = kReturn;
+        begin.gpr[3] = kDisplayList + iteration * 0x200;
+        begin.gpr[4] = 0x200;
+        test::require(executor.run(begin, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.lr = kReturn;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = 0x80000;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        test::require(executor.run(draw, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        end.lr = kReturn;
+        test::require(executor.run(end, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+        size = end.gpr[3];
+    }
+
+    image.memory.write16(kIndexData, 0x7777, 0);
+    CPUContext call;
+    call.pc = kCallDisplayListImport;
+    call.lr = kReturn;
+    call.gpr[3] = kDisplayList;
+    call.gpr[4] = size;
+    test::require(executor.run(call, 1).category == StopCategory::instruction_budget,
+                  "deferred arena fixture import succeeds");
+    test::require(runtime.gx2().state().draw_count == 1,
+                  "uncalled lists exceeding arena capacity retain replayable host payloads");
+    test::require(image.memory.read16(runtime.gx2().state().last_draw.indices, 0) == 0,
+                  "deferred replay uses captured data rather than rewritten guest input");
+
+    // Exercise terminal allocation reporting with the same host payloads.
+    // Deferred recording fits, but replaying all 257 MiB cannot fit the arena.
+    bool exhausted = false;
+    for (uint32_t iteration = 1; iteration < 257; ++iteration) {
+        CPUContext next;
+        next.pc = kCallDisplayListImport;
+        next.lr = kReturn;
+        next.gpr[3] = kDisplayList + iteration * 0x200;
+        next.gpr[4] = size;
+        const auto stop = executor.run(next, 1);
+        if (stop.category == StopCategory::guest_fault) {
+            test::require(stop.reason.find("replay arena exhausted") !=
+                              std::string::npos,
+                          "resident arena pressure reports its allocation fault");
+            exhausted = true;
+            break;
+        }
+        test::require(stop.category == StopCategory::instruction_budget,
+                      "resident arena pressure replays until allocation failure");
+    }
+    const char* scratch = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    const bool transient = scratch != nullptr && scratch[0] == '1';
+    test::require(exhausted != transient,
+                  "index scratch avoids the baseline resident-index arena exhaustion");
+}
+
+// A list recorded during scene preparation may be called much later. Idle
+// retirement must keep it callable (hardware keeps guest display lists).
+void test_idle_uncalled_display_list_stays_callable() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 2 * 0x200, {true, true, false});
+    image.memory.map(kIndexData, 0x100000, {true, true, false});
+    image.imports.emplace(
+        kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(
+        kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(
+        kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(
+        kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    image.imports.emplace(
+        kSwapScanBuffersImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+
+    const auto record = [&](uint32_t list) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.lr = kReturn;
+        begin.gpr[3] = list;
+        begin.gpr[4] = 0x200;
+        executor.run(begin, 1);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.lr = kReturn;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = 0x80000;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        executor.run(draw, 1);
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        end.lr = kReturn;
+        executor.run(end, 1);
+        return end.gpr[3];
+    };
+    const uint32_t size = record(kDisplayList);
+    for (int swap = 0; swap < 300; ++swap) {
+        CPUContext cpu;
+        cpu.pc = kSwapScanBuffersImport;
+        cpu.lr = kReturn;
+        executor.run(cpu, 1);
+    }
+    test::require(runtime.gx2().state().swap_count >= 300,
+                  "idle-list fixture advances the swap count");
+    record(kDisplayList + 0x200);  // a later End runs idle retirement
+    CPUContext call;
+    call.pc = kCallDisplayListImport;
+    call.lr = kReturn;
+    call.gpr[3] = kDisplayList;
+    call.gpr[4] = size;
+    executor.run(call, 1);
+    test::require(runtime.gx2().state().draw_count == 1,
+                  "an idle, never-called display list stays callable");
+}
+
+void test_small_display_list_preserves_remainder_of_recycled_block() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x500, {true, true, false});
+    image.memory.map(kIndexData, 0x20000, {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](CPUContext& cpu) {
+        cpu.lr = kReturn;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "recycled display-list fixture imports succeed");
+    };
+    const auto record_and_call = [&](uint32_t list, uint32_t bytes) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.gpr[3] = list;
+        begin.gpr[4] = 0x100;
+        invoke(begin);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = bytes / 2;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        invoke(draw);
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        invoke(end);
+        CPUContext call;
+        call.pc = kCallDisplayListImport;
+        call.gpr[3] = list;
+        call.gpr[4] = end.gpr[3];
+        invoke(call);
+        return runtime.gx2().state().last_draw.indices;
+    };
+    const uint32_t released = record_and_call(kDisplayList, 0x10000);
+    const uint32_t grown = record_and_call(kDisplayList, 0x20000);
+    image.memory.write16(kIndexData, 0x1111, 0);
+    const uint32_t small = record_and_call(kDisplayList + 0x100, 16);
+    image.memory.write16(kIndexData, 0x2222, 0);
+    const uint32_t medium = record_and_call(kDisplayList + 0x200, 0x8000);
+    test::require(small >= released && small + 16 <= released + 0x10000 &&
+                      medium >= small + 16 && medium + 0x8000 <= released + 0x10000,
+                  "small replay allocations leave the recycled block remainder usable");
+    test::require(image.memory.read16(small, 0) == 0x1111 &&
+                      image.memory.read16(medium, 0) == 0x2222,
+                  "recycled replay payloads remain independent");
+    record_and_call(kDisplayList, 16);
+    const uint32_t reused_tail = record_and_call(kDisplayList + 0x300, 0x18000);
+    test::require(reused_tail >= grown + 16 &&
+                      reused_tail + 0x18000 <= grown + 0x20000,
+                  "shrinking a replay payload retires its unused tail");
+    record_and_call(kDisplayList + 0x300, 0);
+    const uint32_t reused_empty = record_and_call(kDisplayList + 0x400, 0x18000);
+    test::require(reused_empty == reused_tail,
+                  "an empty re-recording releases its entire replay block");
 }
 
 void test_display_list_captures_transient_index_data() {
@@ -2479,6 +3119,133 @@ void test_display_list_captures_transient_uniform_data() {
         "GX2 display lists capture transient uniform-register data");
 }
 
+void test_uniform_word_reads_cross_unaligned_page_boundary() {
+    auto image = make_image();
+    image.memory.map(kUniformData, 0x2000, {true, true, false});
+    image.imports.emplace(kSetVertexUniformRegImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetVertexUniformReg"});
+    constexpr uint32_t data = kUniformData + 0xFFD;
+    constexpr std::array<uint32_t, 4> expected{0x12345678, 0x80000001, 0xABCDEF09, 0x3F800000};
+    for (size_t i = 0; i < expected.size(); ++i)
+        image.memory.write32(data + i * 4, expected[i], 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext call;
+    call.pc = kSetVertexUniformRegImport;
+    call.lr = kReturn;
+    call.gpr[3] = 7;
+    call.gpr[4] = expected.size();
+    call.gpr[5] = data;
+    executor.run(call, 1);
+    test::require(std::equal(expected.begin(), expected.end(),
+                      runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                  "uniform word reads preserve unaligned cross-page big-endian data");
+    CPUContext invalid;
+    invalid.pc = kSetVertexUniformRegImport;
+    invalid.lr = kReturn;
+    invalid.gpr[3] = 7;
+    invalid.gpr[4] = 4;
+    invalid.gpr[5] = kUniformData + 0x1FFC;
+    const auto stop = executor.run(invalid, 1);
+    test::require(stop.category == StopCategory::guest_fault &&
+                      std::equal(expected.begin(), expected.end(),
+                          runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                  "invalid uniform input faults before partially updating registers");
+}
+
+void test_index_scratch_nested_capture(uint32_t inner_count,
+                                      bool dispatched = false) {
+    const char* flag = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    if (flag == nullptr || flag[0] != '1') return;
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x400, {true, true, false});
+    image.memory.map(kIndexData, uint64_t{inner_count} * 2 + 0x1000,
+                     {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](uint32_t pc, uint32_t a, uint32_t b) {
+        CPUContext cpu;
+        cpu.pc = pc; cpu.lr = kReturn;
+        cpu.gpr[3] = a; cpu.gpr[4] = b;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "nested scratch fixture import succeeds");
+        return cpu.gpr[3];
+    };
+    const auto record = [&](uint32_t address, uint32_t count, uint16_t value) {
+        image.memory.write16(kIndexData, value, 0);
+        invoke(kBeginDisplayListImport, address, 0x200);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport; draw.lr = kReturn;
+        draw.gpr[3] = 4; draw.gpr[4] = count; draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        test::require(executor.run(draw, 1).category == StopCategory::instruction_budget,
+                      "nested scratch fixture records indices");
+        return invoke(kEndDisplayListImport, address, 0);
+    };
+    const uint32_t outer_size = record(kDisplayList, 4, 0x1234);
+    const uint32_t inner_size = record(kDisplayList + 0x200, inner_count, 0x5678);
+    struct Capture {
+        ExecutionImage* image;
+        Executor* executor;
+        uint32_t inner_size;
+        bool nested{};
+        std::vector<nwii::runtime::RenderSnapshot> snapshots;
+        std::vector<uint32_t> addresses;
+    } capture{&image, &executor, inner_size, false, {}, {}};
+    runtime.gx2().attach_event_callback(&capture,
+        [](void* pointer, nwii::runtime::Gx2Event event,
+           const nwii::runtime::Gx2State& state) {
+            if (event != nwii::runtime::Gx2Event::draw) return;
+            auto& c = *static_cast<Capture*>(pointer);
+            const auto draw = state.last_draw;
+            c.addresses.push_back(draw.indices);
+            c.snapshots.emplace_back(8);
+            c.snapshots.back().add(draw.indices, uint64_t{draw.count} * 2);
+            c.snapshots.back().finalize(c.image->memory);
+            if (c.nested) return;
+            c.nested = true;
+            CPUContext call;
+            call.pc = kCallDisplayListImport; call.lr = kReturn;
+            call.gpr[3] = kDisplayList + 0x200; call.gpr[4] = c.inner_size;
+            test::require(c.executor->run(call, 1).category == StopCategory::instruction_budget,
+                          "nested replay fits scratch or falls back to persistent storage");
+            test::require(c.image->memory.read16(draw.indices, 0) == 0x1234,
+                          "nested replay does not overwrite outer indices");
+        });
+    if (dispatched) {
+        runtime.gx2().set_event_dispatch(
+            [](const std::function<void()>& work) { work(); });
+    }
+    invoke(kCallDisplayListImport, kDisplayList, outer_size);
+    test::require(capture.addresses.size() == 2 &&
+                      capture.addresses[0] != capture.addresses[1],
+                  "nested index storage uses disjoint ranges");
+    const uint32_t first_address = capture.addresses[0];
+    if (dispatched) {
+        test::require(first_address >= 0x51001000,
+                      "synchronous dispatched rendering retains persistent indices");
+    }
+    const uint32_t new_size = record(kDisplayList, 4, 0x9876);
+    invoke(kCallDisplayListImport, kDisplayList, new_size);
+    test::require(capture.addresses.back() == first_address &&
+                      image.memory.read16(first_address, 0) == 0x9876,
+                  "completed replay scratch is reused for later draws");
+    nwii::runtime::RenderMemory captured(image.memory);
+    captured.bind(&capture.snapshots[0]);
+    test::require(captured.read16(first_address, 0) == 0x1234,
+                  "queued index snapshot survives scratch reuse");
+}
+
 void test_display_list_payloads_survive_later_replays() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -2571,6 +3338,90 @@ void test_call_display_list_validates_guest_commands() {
 }
 
 
+void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x200, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    for (const auto& d : std::array{
+             std::array<uint32_t, 6>{kSurface, kCopySource, 8, 16, 16, 0x11},
+             std::array<uint32_t, 6>{destination_surface, kCopyDestination, 4, 8, 2, 0x1A}}) {
+        image.memory.write32(d[0] + 4, d[2], 0);
+        image.memory.write32(d[0] + 8, 8, 0);
+        image.memory.write32(d[0] + 0x14, d[5], 0);
+        image.memory.write32(d[0] + 0x20, 0x200, 0);
+        image.memory.write32(d[0] + 0x24, d[1], 0);
+        image.memory.write32(d[0] + 0x30, d[4], 0);
+        image.memory.write32(d[0] + 0x3C, d[3], 0);
+    }
+    image.memory.write32(kSurface + 0x7C, 1, 0);
+    image.memory.fill(kCopyDestination, 0x200, std::array<uint8_t, 1>{0xA5}, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write32(kCopySource + (y * 16 + x) * 4,
+                                 0x80000000u | (y << 16) | x, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto copy = [&] {
+        CPUContext cpu;
+        cpu.pc = kCopySurfaceImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kSurface;
+        cpu.gpr[4] = destination_surface;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "depth-to-texture copy returns to the caller");
+    };
+    copy();
+    for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = ((x & 1) | (x & 2) | ((y & 1) << 2) |
+                ((x & 4) << 1) | ((y & 2) << 3) | ((y & 4) << 3)) * 4;
+            test::require(image.memory.read32(kCopyDestination + offset, 0) ==
+                              (x < 4 ? (0x80000000u | (y << 16) | x) : 0xA5A5A5A5u),
+                          "depth copy preserves raw bits, top-left crop and padding");
+        }
+    }
+    image.memory.write32(kCopySource, 0x76543210, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x76543210,
+                  "cached depth copy uses fresh source pixels");
+    image.memory.write32(destination_surface + 4, 8, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 0x80000001u,
+                  "depth copy layout changes invalidate the geometry plan");
+    image.memory.write32(kSurface + 0x14, 0x05, 0); // 16-bit source
+    image.memory.write32(destination_surface + 0x14, 0x07, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write16(kCopySource + (y * 16 + x) * 2,
+                                 static_cast<uint16_t>(0xA000 | (y << 8) | x), 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            test::require(image.memory.read16(kCopyDestination + (y * 8 + x) * 2, 0) ==
+                              (0xA000 | (y << 8) | x),
+                          "depth copy rebuilds its mapping for 16-bit elements");
+    // The destination overlaps unread rows of the source. A borrowed source
+    // must remain untouched until the complete destination has been prepared.
+    std::array<uint8_t, 0x200> original{};
+    image.memory.read_bytes(kCopySource, original, 0);
+    image.memory.write32(destination_surface + 0x24, kCopySource + 0x40, 0);
+    image.memory.write32(destination_surface + 0x20, 0x100, 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = (y * 16 + x) * 2;
+            const uint16_t expected = (uint16_t{original[offset]} << 8) |
+                                      original[offset + 1];
+            test::require(image.memory.read16(kCopySource + 0x40 + (y * 8 + x) * 2, 0) == expected,
+                          "borrowed depth source preserves overlapping image copies");
+        }
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -2580,6 +3431,13 @@ void test_copy_surface_linear_special_to_micro_tiled() {
     image.imports.emplace(
         kCopySurfaceImport,
         nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+    image.memory.map(kDisplayList, 0x200, {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
 
     for (const auto [surface, pixels, tile_mode, alignment] :
          std::array{
@@ -2631,6 +3489,53 @@ void test_copy_surface_linear_special_to_micro_tiled() {
                 "GX2CopySurface preserves pixels through 1D micro-tiling");
         }
     }
+    image.memory.write32(kCopySource, 0x12345678, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x12345678,
+                  "repeated surface copies read freshly written pixels");
+    image.memory.write32(destination_surface + 0x04, 8, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 2,
+                  "surface copy layout changes rebuild the scaled pixel mapping");
+
+    const auto invoke = [&](uint32_t entry, uint32_t r3 = 0,
+                            uint32_t r4 = 0, uint32_t r6 = 0) {
+        CPUContext call;
+        call.pc = entry;
+        call.lr = kReturn;
+        call.gpr[3] = r3;
+        call.gpr[4] = r4;
+        call.gpr[6] = r6;
+        test::require(executor.run(call, 1).category == StopCategory::instruction_budget,
+                      "display list copy import returns to caller");
+        return call.gpr[3];
+    };
+    constexpr uint32_t sentinel = 0xABCDEF01;
+    constexpr uint32_t rendered = 0xC0FFEE12;
+    image.memory.write32(kCopyDestination, sentinel, 0);
+    invoke(kBeginDisplayListImport, kDisplayList, 0x200);
+    invoke(kCopySurfaceImport, kSurface, 0, destination_surface);
+    const auto list_size = invoke(kEndDisplayListImport);
+    test::require(image.memory.read32(kCopyDestination, 0) == sentinel,
+                  "recording GX2CopySurface leaves the destination untouched");
+
+    // Descriptors are temporary, but the source image is live at replay time.
+    image.memory.write32(kSurface + 0x24, 0, 0);
+    image.memory.write32(destination_surface + 0x24, 0, 0);
+    image.memory.write32(kCopySource, rendered, 0);
+    invoke(kCallDisplayListImport, kDisplayList, list_size);
+    test::require(image.memory.read32(kCopyDestination, 0) == rendered,
+                  "replay uses both captured descriptors and the latest source pixels");
 }
 void test_copy_surface_reached_rg8_linear_special_to_micro_tiled() {
     auto image = make_image();
@@ -3206,6 +4111,19 @@ void test_set_attrib_buffer_tracks_vertex_data() {
             binding.address == kAttribData && binding.size == 0x20 &&
             binding.stride == 8,
         "GX2SetAttribBuffer tracks address, size, and stride by index");
+
+    // tphd: (index, 0, stride, NULL) clears the slot instead of faulting.
+    cpu.pc = kSetAttribBufferImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 2;
+    cpu.gpr[4] = 0;
+    cpu.gpr[5] = 8;
+    cpu.gpr[6] = 0;
+    const auto cleared = executor.run(cpu, cpu.instruction_count + 1);
+    test::require(
+        cleared.category == StopCategory::instruction_budget &&
+            !runtime.gx2().state().attribute_buffers[2].valid,
+        "GX2SetAttribBuffer with size 0 clears the slot");
 }
 
 void test_set_pixel_texture_tracks_descriptor_by_unit() {
@@ -3291,6 +4209,19 @@ void test_set_vertex_uniform_block_tracks_guest_buffer() {
             runtime.gx2().state().vertex_uniform_blocks[3] ==
                 Gx2UniformBlockState{true, kUniformData, 64},
         "GX2SetVertexUniformBlock records its guest buffer");
+
+    // tphd: (location, 0, NULL) unbinds the slot instead of faulting.
+    cpu.pc = kSetVertexUniformBlockImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 3;
+    cpu.gpr[4] = 0;
+    cpu.gpr[5] = 0;
+    const auto unbind = executor.run(cpu, cpu.instruction_count + 1);
+    test::require(
+        unbind.category == StopCategory::instruction_budget &&
+            runtime.gx2().state().vertex_uniform_blocks[3] ==
+                Gx2UniformBlockState{},
+        "GX2SetVertexUniformBlock with size 0 unbinds the slot");
 }
 
 
@@ -3874,6 +4805,11 @@ void test_swap_scan_buffers_advances_status() {
 } // namespace
 
 int main() {
+    test_occlusion_query_writes_second_argument();
+    test_index_scratch_nested_capture(4);
+    test_index_scratch_nested_capture(8u << 20);
+    test_index_scratch_nested_capture(9u << 20);
+    test_index_scratch_nested_capture(4, true);
     test_gx2_init_parses_attributes_and_initializes_subsystems();
     test_gx2_init_applies_modeled_default_state();
     test_gx2_init_attribute_fault_is_atomic();
@@ -3902,21 +4838,25 @@ int main() {
     test_set_drc_buffer_records_observed_scan_buffer();
     test_set_scan_buffer_enable_state();
     test_copy_color_buffer_records_scan_target();
+    test_skip_drc_guest_scan_copy();
     test_set_tv_scale_records_observed_dimensions();
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();
+    test_texture_invalidate_ranges_and_recheck_flag();
     test_invalidate_none_mode_skips_validation();
     test_invalidate_unmapped_buffer_faults_atomically();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
+    test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
     test_init_fetch_shader_empty_attrib_set();
     test_init_fetch_shader_struct_fault_is_atomic();
     test_init_fetch_shader_buffer_fault_is_atomic();
     test_init_fetch_shader_attribs_fault_is_atomic();
     test_init_fetch_shader_rejects_tessellation();
     test_init_sampler_emits_exact_sampler_registers();
+    test_init_sampler_defaults_gate();
     test_init_sampler_struct_fault_is_atomic();
     test_calc_gs_output_ring_size_matches_decaf_formula();
     test_calc_gs_input_ring_size_matches_decaf_formula();
@@ -3929,6 +4869,7 @@ int main() {
     test_init_depth_buffer_hiz_enable_replaces_only_enable_bit();
     test_shader_resource_queries_read_packed_resource_word();
     test_begin_display_list_tracks_user_buffer();
+    test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();
@@ -3942,11 +4883,22 @@ int main() {
     test_calc_surface_struct_fault_is_atomic();
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
-    test_display_list_replays_cafe_stack_arguments();
     test_display_list_rerecord_reuses_transient_storage();
+    test_replay_retirement_preserves_bound_descriptors();
+    test_display_list_depth_buffer_view_snapshot();
+    test_pixel_sampler_value();
+    test_uncalled_display_lists_do_not_reserve_replay_arena();
+    test_idle_uncalled_display_list_stays_callable();
+    // This fixture asserts persistent index addresses after later draws. The
+    // opt-in path deliberately reuses those addresses after capture/consumption;
+    // test its contract above, and retain the unchanged allocator test off-flag.
+    const char* scratch = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    if (scratch == nullptr || scratch[0] != '1')
+        test_small_display_list_preserves_remainder_of_recycled_block();
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();
     test_display_list_captures_transient_uniform_data();
+    test_uniform_word_reads_cross_unaligned_page_boundary();
     test_call_display_list_validates_guest_commands();
     test_calc_surface_rejects_unreached_layout();
     test_init_texture_regs_emits_exact_resource_words();

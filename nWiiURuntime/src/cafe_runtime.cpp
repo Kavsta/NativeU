@@ -1,72 +1,132 @@
+#include "runtime/gx2_lean.h"
+#include "runtime/startup_trace.h"
+#include <string_view>
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
+#include "runtime/flightrec.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <fstream>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <memory>
 #include <utility>
 #include <zlib.h>
+#include "runtime/pad_script.h"
 
 namespace nwii::runtime {
 void register_lzma920(CafeRuntime& runtime);
 
 namespace {
-// scripted pad. NWIIU_PAD_SCRIPT=file, lines "<swap> <buttons> <frames>",
-// buttons = hex/decimal mask or names joined by '+' (A B X Y L R ZL ZR PLUS
-// MINUS UP DOWN LEFT RIGHT). Held from swap <swap> for <frames> swaps.
-uint32_t scripted_pad_buttons(uint32_t swap) {
-    struct Entry { uint32_t swap, buttons, frames; };
-    static const std::vector<Entry> entries = [] {
-        std::vector<Entry> out;
-        const char* path = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT");
-        if (path == nullptr) return out;
-        std::FILE* f = std::fopen(path, "r");
-        if (f == nullptr) return out;
-        char line[256];
-        while (std::fgets(line, sizeof line, f)) {
-            if (line[0] == '#') continue;
-            char names[128];
-            unsigned s = 0, frames = 0;
-            if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) continue;
-            uint32_t mask = 0;
-            if (names[0] >= '0' && names[0] <= '9') {
-                mask = static_cast<uint32_t>(std::strtoul(names, nullptr, 0));
-            } else {
-                static const std::pair<const char*, uint32_t> table[] = {
-                    {"A", 0x8000}, {"B", 0x4000}, {"X", 0x2000}, {"Y", 0x1000},
-                    {"L", 0x20}, {"R", 0x10}, {"ZL", 0x80}, {"ZR", 0x40},
-                    {"PLUS", 0x8}, {"START", 0x8}, {"MINUS", 0x4},
-                    {"HOME", 0x2}, {"UP", 0x200}, {"DOWN", 0x100},
-                    {"LEFT", 0x800}, {"RIGHT", 0x400}};
-                std::string rest = names;
-                size_t at = 0;
-                while (at <= rest.size()) {
-                    size_t plus = rest.find('+', at);
-                    if (plus == std::string::npos) plus = rest.size();
-                    const std::string tok = rest.substr(at, plus - at);
-                    for (const auto& e : table)
-                        if (tok == e.first) mask |= e.second;
-                    at = plus + 1;
-                }
-            }
-            out.push_back({s, mask, frames});
+bool stub_missing_hle() {
+    const char* value = std::getenv("NWIIU_STUB_MISSING_HLE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+HleHandler missing_hle_stub(const ImportTarget& target) {
+    return [name = target.module + "::" + target.symbol,
+            calls = std::make_shared<uint64_t>(0)](CPUContext& cpu,
+                                                   GuestMemory&) {
+        if ((*calls)++ == 0) {
+            std::fprintf(stderr, "STUB-HLE %s first call lr=%08X r3=%08X r4=%08X\n",
+                         name.c_str(), cpu.lr, cpu.gpr[3], cpu.gpr[4]);
         }
-        std::fclose(f);
+        cpu.gpr[3] = 0;
+        return HleAction::return_to_lr;
+    };
+}
+}  // namespace
+
+// Opt-in local PCM evidence. A capture.start marker begins one bounded capture;
+// ordinary playback does no file I/O. Samples precede host mute/device gain.
+struct AxCapture {
+    std::filesystem::path directory;
+    std::map<std::string, std::ofstream> files;
+    std::array<std::vector<int32_t>, 96> source;
+    std::ofstream metadata;
+    uint32_t frame{};
+    uint32_t events{};
+    uint64_t host_ns{};
+    size_t bytes{};
+    bool active{}, done{};
+    explicit AxCapture(std::filesystem::path path) : directory(std::move(path)) {}
+    void begin() {
+        if (done) return;
+        if (!active) {
+            std::error_code error;
+            if (!std::filesystem::exists(directory / "capture.start", error)) return;
+            std::filesystem::create_directories(directory, error);
+            if (error) { done = true; return; }
+            metadata.open(directory / "frames.tsv");
+            metadata << "frame\thost_ns\tvoice\tdata\toffset\tend\tloop\tratio\tvolume\tformat\n";
+            active = true;
+            std::fprintf(stderr, "AUDIO-PCM begin directory=%s frames=4000 max_bytes=67108864\n", directory.c_str());
+        }
+        if (++frame > 4000 || bytes >= 64 * 1024 * 1024) {
+            active = false; done = true;
+            files.clear(); metadata.close();
+            std::fprintf(stderr, "AUDIO-PCM completed frames=%u bytes=%zu\n", frame - 1, bytes);
+        }
+        host_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        for (auto& samples : source) samples.clear();
+    }
+    void write(const std::string& name, std::span<const int32_t> samples,
+               uint32_t rate, uint32_t channels) {
+        if (!active || samples.empty() || done) return;
+        if (bytes + samples.size_bytes() > 64 * 1024 * 1024) {
+            active = false; done = true; files.clear(); metadata.close(); return;
+        }
+        const std::string key = name + "-" + std::to_string(rate) + "-" + std::to_string(channels);
+        auto found = files.find(key);
+        if (found == files.end()) {
+            if (files.size() >= 128) return;
+            found = files.try_emplace(key, directory / (key + ".s32le"), std::ios::binary).first;
+        }
+        if constexpr (std::endian::native == std::endian::little) {
+            found->second.write(reinterpret_cast<const char*>(samples.data()), samples.size_bytes());
+        } else {
+            for (auto sample : samples) {
+                const uint32_t value = NWII_BSWAP32(static_cast<uint32_t>(sample));
+                found->second.write(reinterpret_cast<const char*>(&value), sizeof(value));
+            }
+        }
+        if (!found->second) { active = false; done = true; files.clear(); metadata.close(); return; }
+        bytes += samples.size_bytes();
+    }
+    void planes(const char* stage, const GuestMemory& memory, uint32_t base,
+                uint32_t count, uint32_t rate) {
+        if (!active) return;
+        std::array<int32_t, 288> stereo{};
+        for (uint32_t channel = 0; channel < 2; ++channel)
+            for (uint32_t i = 0; i < count; ++i)
+                stereo[i * 2 + channel] = static_cast<int32_t>(memory.read32(base + channel * 144 * 4 + i * 4, 0));
+        write(stage, std::span<const int32_t>(stereo).first(count * 2), rate, 2);
+    }
+};
+
+namespace {
+// scripted pad: NWIIU_PAD_SCRIPT=file, see runtime/pad_script.h
+const PadScript& scripted_pad() {
+    static const PadScript script = [] {
+        PadScript out;
+        const char* path = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT");
+        if (path != nullptr) out.load_file(path);
         return out;
     }();
-    uint32_t held = 0;
-    for (const auto& e : entries) {
-        if (swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
-    }
-    return held;
+    return script;
 }
+uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swap); }
 
 constexpr std::array<uint32_t, 2> kAxFinalMixData{0x0101D000, 0x0101E000};
 constexpr std::array<uint16_t, 2> kAxChannels{6, 4};
@@ -76,10 +136,119 @@ constexpr uint32_t kAxSampleStride = kAxSamples * sizeof(uint32_t);
 constexpr uint32_t kAxSamplesOffset = 0x100;
 constexpr uint32_t kAxVoiceBase = 0x01012000;
 constexpr uint32_t kAxVoiceSize = 0x58;
+// Separate from the fixed Cafe system page, voices and final-mix buffers.
+constexpr uint32_t kAxAuxBase = 0x01020000;
+constexpr uint32_t kAxAuxStride = 0x1000;
+constexpr uint32_t kAxAuxInfo = 0x20;
+constexpr uint32_t ax_slot(uint32_t device, uint32_t id) {
+    return device == 0 ? 0 : 1 + id;
+}
+constexpr uint32_t ax_aux_data(uint32_t device, uint32_t id, uint32_t bus) {
+    return kAxAuxBase + (ax_slot(device, id) * 3 + bus) * kAxAuxStride;
+}
+constexpr bool ax_valid_device(uint32_t device, uint32_t id) {
+    return device < kAxDevices.size() && id < kAxDevices[device];
+}
+
+using AxPlane = std::array<int32_t, kAxSamples>;
+uint32_t ax_relative_offset(uint32_t address, uint32_t offset,
+                            uint32_t reference, uint16_t format) {
+    const int64_t bytes = static_cast<int64_t>(address) - reference;
+    const int64_t units = format == 0 ? bytes * 2 : format == 0x0A ? bytes / 2 : bytes;
+    return static_cast<uint32_t>(static_cast<int64_t>(offset) + units);
+}
+AxPlane read_ax_plane(const GuestMemory& memory, uint32_t address, bool bulk) {
+    AxPlane samples{};
+    if (bulk) {
+        std::array<uint32_t, kAxSamples> raw{};
+        memory.read_bytes(address, {reinterpret_cast<uint8_t*>(raw.data()), sizeof(raw)}, 0);
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<int32_t>(NWII_BSWAP32(raw[i]));
+    } else {
+        for (size_t i = 0; i < samples.size(); ++i) samples[i] = static_cast<int32_t>(memory.read32(address + i * 4, 0));
+    }
+    return samples;
+}
+void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& samples, bool bulk) {
+    if (bulk) {
+        std::array<uint32_t, kAxSamples> raw{};
+        for (size_t i = 0; i < samples.size(); ++i) raw[i] = NWII_BSWAP32(static_cast<uint32_t>(samples[i]));
+        memory.write_bytes(address, {reinterpret_cast<const uint8_t*>(raw.data()), sizeof(raw)}, 0);
+    } else {
+        for (size_t i = 0; i < samples.size(); ++i) memory.write32(address + i * 4, static_cast<uint32_t>(samples[i]), 0);
+    }
+}
+}
+
+void CafeRuntime::set_vpad_input(VpadInput input) {
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_ = input;
+}
+
+void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_.buttons = buttons;
+}
+
+void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
+    std::array sticks{lx, ly, rx, ry};
+    normalize_vpad_sticks(sticks);
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_.sticks = sticks;
+}
+
+void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
+                                   bool motion, uint64_t arrival_us) {
+    const VpadTouch touch{x, y, down, motion, arrival_us};
+    std::lock_guard lock(vpad_touch_mutex_);
+    if (motion && vpad_touch_count_ != 0) {
+        VpadTouch& back =
+            vpad_touch_ring_[(vpad_touch_head_ + vpad_touch_count_ - 1) % kVpadTouchRing];
+        if (back.motion) {
+            back = touch;
+            return;
+        }
+    }
+    // Cap the backlog if a title stops polling. Resume with the newest event.
+    if (vpad_touch_count_ == kVpadTouchRing) {
+        vpad_touch_count_ = 0;
+    }
+    vpad_touch_ring_[(vpad_touch_head_ + vpad_touch_count_) % kVpadTouchRing] = touch;
+    ++vpad_touch_count_;
+    vpad_touch_pending_.store(true, std::memory_order_release);
+}
+
+void CafeRuntime::cancel_vpad_touch() {
+    std::lock_guard lock(vpad_touch_mutex_);
+    vpad_touch_count_ = 0;
+    vpad_touch_cancel_ = true;  // applied to the consumer-owned sample on its next read
+    vpad_touch_pending_.store(true, std::memory_order_release);
+}
+
+bool CafeRuntime::next_vpad_touch() {
+    if (!vpad_touch_pending_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard lock(vpad_touch_mutex_);
+    if (vpad_touch_cancel_) {
+        vpad_touch_.down = false;
+        vpad_touch_cancel_ = false;
+    }
+    bool taken = false;
+    if (vpad_touch_count_ != 0) {
+        vpad_touch_ = vpad_touch_ring_[vpad_touch_head_];
+        vpad_touch_head_ = (vpad_touch_head_ + 1) % kVpadTouchRing;
+        --vpad_touch_count_;
+        taken = true;
+    }
+    vpad_touch_pending_.store(vpad_touch_count_ != 0, std::memory_order_release);
+    return taken;
 }
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
+        audio_capture_ = std::make_shared<AxCapture>(path);
+    image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
     proc_ui_.register_handlers(*this);
     padscore_.register_handlers(*this);
     act_.register_handlers(*this);
@@ -125,15 +294,22 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         });
     const auto init_audio = [this](CPUContext&, GuestMemory&) {
         ax_voices_.fill({});
+        audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
         aux_callbacks_.clear();
+        for (auto& volumes : aux_return_volume_) volumes.fill(0x8000);
+        ++audio_generation_;
+        audio_sample_phase_ = 0;
+        audio_host_ns_ = audio_host_fraction_ = 0;
+        audio_read_ = audio_write_ = audio_count_ = 0;
         return HleAction::return_to_lr;
     };
+    for (auto& volumes : aux_return_volume_) volumes.fill(0x8000);
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
     register_handler(
         "sndcore2", "AXInitWithParams",
-        [init_audio](CPUContext& cpu, GuestMemory& memory) {
+        [this, init_audio](CPUContext& cpu, GuestMemory& memory) {
             constexpr int32_t kInitInvalidRenderer = -2;
             constexpr int32_t kInitInvalidFrameSize = -3;
             constexpr int32_t kInitInvalidPipeline = -4;
@@ -156,6 +332,11 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidPipeline);
             } else {
                 init_audio(cpu, memory);
+                audio_renderer_samples_ = renderer == 0 ? 96 : 144;
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                    std::fprintf(stderr, "AUDIO_INIT renderer=%u hz=%u samples=%u\n",
+                        renderer, audio_renderer_samples_ * 1000 / 3, audio_renderer_samples_);
+                }
                 cpu.gpr[3] = 0;
             }
             return HleAction::return_to_lr;
@@ -164,6 +345,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
             ax_voices_.fill({});
+            aux_callbacks_.clear();
+            ++audio_generation_;
+            audio_read_ = audio_write_ = audio_count_ = 0;
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -184,6 +368,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.write32(voice + 0x1C, cpu.gpr[3], cpu.pc);
                 memory.write32(voice + 0x24, cpu.gpr[5], cpu.pc);
                 memory.write32(voice + 0x48, cpu.gpr[4], cpu.pc);
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                    index < 8) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE acquire_ex voice=%08X "
+                                 "priority=%08X callback=%08X\n",
+                                 voice, cpu.gpr[3], cpu.gpr[5]);
+                }
                 cpu.gpr[3] = voice;
                 return HleAction::return_to_lr;
             }
@@ -208,6 +399,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.write32(voice + 0x1C, cpu.gpr[3], cpu.pc);
                 memory.write32(voice + 0x24, cpu.gpr[5], cpu.pc);
                 memory.write32(voice + 0x48, cpu.gpr[4], cpu.pc);
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                    index < 8) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE acquire voice=%08X "
+                                 "priority=%08X callback=%08X\n",
+                                 voice, cpu.gpr[3], cpu.gpr[5]);
+                }
                 cpu.gpr[3] = voice;
                 return HleAction::return_to_lr;
             }
@@ -229,7 +427,24 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
          {"MIXInit", "MIXQuit", "MIXReleaseChannel", "MIXUpdateSettings",
           "AXFXSetHooks", "AXFXGetHooks"}) {
         register_handler("snduser2", name,
-                         [](CPUContext& cpu, GuestMemory&) {
+                         [name](CPUContext& cpu, GuestMemory&) {
+                             if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") !=
+                                 nullptr) {
+                                 static std::atomic<uint64_t> calls{};
+                                 const uint64_t sequence =
+                                     calls.fetch_add(
+                                         1, std::memory_order_relaxed) + 1;
+                                 if (sequence <= 128) {
+                                     std::fprintf(
+                                         stderr,
+                                         "AUDIO_HLE snduser2_stub seq=%llu "
+                                         "symbol=%s args=%08X/%08X/%08X\n",
+                                         static_cast<unsigned long long>(
+                                             sequence),
+                                         name, cpu.gpr[3], cpu.gpr[4],
+                                         cpu.gpr[5]);
+                                 }
+                             }
                              cpu.gpr[3] = 0;
                              return HleAction::return_to_lr;
                          });
@@ -273,6 +488,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceOffsets",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("offsets", cpu, voice);
             const uint32_t offsets = cpu.gpr[4];
             memory.validate_range(offsets, 0x14, cpu.pc, MemoryAccess::read);
             voice.format = memory.read16(offsets, cpu.pc);
@@ -281,6 +497,22 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             voice.end_offset = memory.read32(offsets + 8, cpu.pc);
             voice.current_offset = memory.read32(offsets + 0xC, cpu.pc);
             voice.data = memory.read32(offsets + 0x10, cpu.pc);
+            voice.sample_data = voice.loop_data = voice.end_data = voice.data;
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 32) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE offsets seq=%llu voice=%08X "
+                                 "format=%04X loop=%u start=%08X "
+                                 "end=%08X data=%08X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], voice.format, voice.looping,
+                                 voice.current_offset, voice.end_offset,
+                                 voice.data);
+                }
+            }
             for (uint32_t offset = 0; offset < 0x14; offset += 2) {
                 memory.write16(cpu.gpr[3] + 0x34 + offset,
                                memory.read16(offsets + offset, cpu.pc), cpu.pc);
@@ -294,9 +526,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             const uint32_t offsets = cpu.gpr[4];
             memory.write16(offsets, voice.format, cpu.pc);
             memory.write16(offsets + 2, voice.looping, cpu.pc);
-            memory.write32(offsets + 4, voice.loop_offset, cpu.pc);
-            memory.write32(offsets + 8, voice.end_offset, cpu.pc);
-            memory.write32(offsets + 0xC, voice.current_offset, cpu.pc);
+            memory.write32(offsets + 4, ax_relative_offset(voice.loop_data, voice.loop_offset, voice.data, voice.format), cpu.pc);
+            memory.write32(offsets + 8, ax_relative_offset(voice.end_data, voice.end_offset, voice.data, voice.format), cpu.pc);
+            memory.write32(offsets + 0xC, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), cpu.pc);
             memory.write32(offsets + 0x10, voice.data, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -311,7 +543,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "snd_core", "AXGetVoiceCurrentOffsetEx",
         [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = ax_voice(cpu.gpr[3]).current_offset;
+            const auto& voice = ax_voice(cpu.gpr[3]);
+            cpu.gpr[3] = ax_relative_offset(voice.sample_data, voice.current_offset, cpu.gpr[4], voice.format);
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -324,16 +557,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceEndOffsetEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("end-ex", cpu, voice);
             voice.end_offset = cpu.gpr[4];
-            voice.data = cpu.gpr[5];
-            memory.write32(cpu.gpr[3] + 0x3C, voice.end_offset, cpu.pc);
-            memory.write32(cpu.gpr[3] + 0x44, voice.data, cpu.pc);
+            voice.end_data = cpu.gpr[5];
+            memory.write32(cpu.gpr[3] + 0x3C, ax_relative_offset(voice.end_data, voice.end_offset, voice.data, voice.format), cpu.pc);
             return HleAction::return_to_lr;
         });
     register_handler(
         "snd_core", "AXSetVoiceEndOffset",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).end_offset = cpu.gpr[4];
+            trace_audio_voice("end", cpu, ax_voice(cpu.gpr[3]));
+            auto& voice = ax_voice(cpu.gpr[3]);
+            voice.end_offset = cpu.gpr[4];
+            voice.end_data = voice.data;
             memory.write32(cpu.gpr[3] + 0x3C, cpu.gpr[4], cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -341,23 +577,32 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceLoopOffsetEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
+            trace_audio_voice("loop-ex", cpu, voice);
             voice.loop_offset = cpu.gpr[4];
-            voice.data = cpu.gpr[5];
-            memory.write32(cpu.gpr[3] + 0x38, voice.loop_offset, cpu.pc);
-            memory.write32(cpu.gpr[3] + 0x44, voice.data, cpu.pc);
+            // The next block must not replace samples still playing now.
+            voice.loop_data = cpu.gpr[5];
+            memory.write32(cpu.gpr[3] + 0x38, ax_relative_offset(voice.loop_data, voice.loop_offset, voice.data, voice.format), cpu.pc);
             return HleAction::return_to_lr;
         });
     register_handler(
         "snd_core", "AXSetVoiceLoopOffset",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).loop_offset = cpu.gpr[4];
+            trace_audio_voice("loop", cpu, ax_voice(cpu.gpr[3]));
+            auto& voice = ax_voice(cpu.gpr[3]);
+            voice.loop_offset = cpu.gpr[4];
+            voice.loop_data = voice.data;
             memory.write32(cpu.gpr[3] + 0x38, cpu.gpr[4], cpu.pc);
             return HleAction::return_to_lr;
         });
     register_handler(
         "snd_core", "AXSetVoiceSamplesAddr",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            ax_voice(cpu.gpr[3]).data = cpu.gpr[4];
+            trace_audio_voice("samples", cpu, ax_voice(cpu.gpr[3]));
+            auto& voice = ax_voice(cpu.gpr[3]);
+            voice.data = cpu.gpr[4];
+            memory.write32(cpu.gpr[3] + 0x38, ax_relative_offset(voice.loop_data, voice.loop_offset, voice.data, voice.format), cpu.pc);
+            memory.write32(cpu.gpr[3] + 0x3C, ax_relative_offset(voice.end_data, voice.end_offset, voice.data, voice.format), cpu.pc);
+            memory.write32(cpu.gpr[3] + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), cpu.pc);
             memory.write32(cpu.gpr[3] + 0x44, cpu.gpr[4], cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -382,6 +627,22 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceState",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                cpu.gpr[4] != 0) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 64 || sequence % 120 == 0) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE play seq=%llu voice=%08X "
+                                 "format=%04X data=%08X offset=%08X "
+                                 "end=%08X volume=%u mix=%04X/%04X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], voice.format, voice.data,
+                                 voice.current_offset, voice.end_offset,
+                                 voice.volume, voice.mix[0][0][0].volume[0], voice.mix[0][0][1].volume[0]);
+                }
+            }
             voice.playing = cpu.gpr[4] != 0;
             memory.write32(cpu.gpr[3] + 4, voice.playing, cpu.pc);
             return HleAction::return_to_lr;
@@ -412,9 +673,45 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceDeviceMix",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
-            if (cpu.gpr[4] == 0 && cpu.gpr[5] == 0 && cpu.gpr[6] != 0) {
-                voice.mix[0] = memory.read16(cpu.gpr[6], cpu.pc);
-                voice.mix[1] = memory.read16(cpu.gpr[6] + 0x10, cpu.pc);
+            const uint32_t device = cpu.gpr[4], id = cpu.gpr[5];
+            const bool apply_mix = ax_valid_device(device, id) && cpu.gpr[6] != 0;
+            if (apply_mix) {
+                memory.validate_range(cpu.gpr[6], kAxChannels[device] * 16,
+                                      cpu.pc, MemoryAccess::read);
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    auto& mix = voice.mix[device][id][channel];
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        const uint32_t at = cpu.gpr[6] + channel * 16 + bus * 4;
+                        mix.volume[bus] = memory.read16(at, cpu.pc);
+                        mix.delta[bus] = static_cast<int16_t>(memory.read16(at + 2, cpu.pc));
+                    }
+                }
+            }
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 64) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE device_mix seq=%llu voice=%08X "
+                                 "device=%08X bus=%08X ptr=%08X applied=%u "
+                                 "mix=%04X/%04X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
+                                 apply_mix ? 1u : 0u, voice.mix[0][0][0].volume[0], voice.mix[0][0][1].volume[0]);
+                    if (NWII_CACHED_GETENV("NWIIU_MUSIC_TRACE") != nullptr &&
+                        cpu.gpr[6] != 0) {
+                        std::fprintf(stderr, "MUSIC-ROUTE voice=%08X lr=%08X words=",
+                                     cpu.gpr[3], cpu.lr);
+                        const uint32_t channels = cpu.gpr[4] == 0 ? 6u :
+                                                  cpu.gpr[4] == 1 ? 4u : 1u;
+                        for (uint32_t word = 0; word < std::min(channels, 3u) * 8; ++word) {
+                            std::fprintf(stderr, "%s%04X", word == 0 ? "" : "/",
+                                         memory.read16(cpu.gpr[6] + word * 2, cpu.pc));
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
             }
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
@@ -518,15 +815,24 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXRegisterAppFrameCallback",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t callback = cpu.gpr[3];
-            if (callback == 0 || (callback & 3) != 0) {
-                cpu.gpr[3] = static_cast<uint32_t>(-8);
+            if (callback == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(-17);
                 return HleAction::return_to_lr;
             }
-            memory.validate(callback, 4, cpu.pc, MemoryAccess::execute);
-            app_frame_callback_ = callback;
-            if (machine_ != nullptr) {
-                machine_->queue_callback(callback, 0);
+            if ((callback & 3) != 0) {
+                throw GuestFault("invalid AX callback", callback, 4,
+                                 cpu.pc, MemoryAccess::execute);
             }
+            memory.validate(callback, 4, cpu.pc, MemoryAccess::execute);
+            const auto free = std::find(app_frame_callbacks_.begin(),
+                                        app_frame_callbacks_.end(), 0);
+            if (free == app_frame_callbacks_.end()) {
+                cpu.gpr[3] = static_cast<uint32_t>(-15);
+                return HleAction::return_to_lr;
+            }
+            // Cemu ax_ist.cpp keeps 64 independent app registrations. A movie
+            // callback must not replace the sound engine's existing callback.
+            *free = callback;
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
@@ -542,15 +848,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.validate(callback, 4, cpu.pc,
                                 MemoryAccess::execute);
             }
-            app_frame_callback_ = callback;
-            if (callback != 0 && machine_ != nullptr) {
-                machine_->queue_callback(callback, 0);
-            }
+            cpu.gpr[3] = std::exchange(frame_callback_, callback);
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXRegisterAuxCallback",
-        [this](CPUContext& cpu, GuestMemory&) {
+        "snd_core", "AXRegisterAuxCallback",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (!ax_valid_device(cpu.gpr[3], cpu.gpr[4]) || cpu.gpr[5] >= 3) {
+                cpu.gpr[3] = static_cast<uint32_t>(-1);
+                return HleAction::return_to_lr;
+            }
+            if (cpu.gpr[6] != 0) {
+                memory.validate(cpu.gpr[6], 4, cpu.pc, MemoryAccess::execute);
+            }
             const auto key =
                 std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
             if (cpu.gpr[6] == 0) {
@@ -562,7 +872,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXGetAuxCallback",
+        "snd_core", "AXSetAuxReturnVolume",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!ax_valid_device(cpu.gpr[3], cpu.gpr[4]) || cpu.gpr[5] >= 3) {
+                cpu.gpr[3] = static_cast<uint32_t>(-1);
+            } else {
+                aux_return_volume_[ax_slot(cpu.gpr[3], cpu.gpr[4])][cpu.gpr[5]] =
+                    static_cast<uint16_t>(cpu.gpr[6]);
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetAuxCallback",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const auto callback = aux_callbacks_.find(
                 std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]));
@@ -618,8 +940,23 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "snd_core", "AXDeregisterAppFrameCallback",
         [this](CPUContext& cpu, GuestMemory&) {
-            if (app_frame_callback_ == cpu.gpr[3]) {
-                app_frame_callback_ = 0;
+            const uint32_t callback = cpu.gpr[3];
+            if (callback == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(-17);
+                return HleAction::return_to_lr;
+            }
+            const auto registered = std::find(app_frame_callbacks_.begin(),
+                                              app_frame_callbacks_.end(), callback);
+            if (registered == app_frame_callbacks_.end()) {
+                cpu.gpr[3] = static_cast<uint32_t>(-16);
+                return HleAction::return_to_lr;
+            }
+            *registered = 0;
+            if (machine_ != nullptr &&
+                std::find(app_frame_callbacks_.begin(), app_frame_callbacks_.end(),
+                          callback) == app_frame_callbacks_.end() &&
+                frame_callback_ != callback) {
+                machine_->cancel_pending_callbacks(callback);
             }
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
@@ -648,7 +985,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "AXSetDRCVSLimiterThreshold", "AXSetDRCVSOutputGain",
         "AXSetDRCVSSpeakerPosition", "AXSetDRCVSSurroundDepth",
         "AXSetDRCVSSurroundLevelGain", "AXGetSwapProfile",
-        "AXRegisterAuxCallback", "AXSetAuxReturnVolume",
         "DRCVS_Process", "DRCVS_SetOutputMode"};
     for (const char* symbol : audio_success) {
         register_handler("snd_core", symbol,
@@ -658,14 +994,14 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                          });
     }
     register_handler(
-        "sndcore2", "AXSetDeviceUpsampleStage",
+        "snd_core", "AXSetDeviceUpsampleStage",
         [this](CPUContext& cpu, GuestMemory&) {
             device_upsample_stages_[cpu.gpr[3]] = cpu.gpr[4];
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXGetDeviceUpsampleStage",
+        "snd_core", "AXGetDeviceUpsampleStage",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t device = cpu.gpr[3];
             if (cpu.gpr[4] != 0) {
@@ -718,6 +1054,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         [this](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t kVpadStatusSize = 0xAC;
             const uint32_t channel = cpu.gpr[3];
+            const bool script_only =
+                NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+            VpadInput host;
+            if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
+                std::lock_guard lock(vpad_input_mutex_);
+                host = vpad_input_;
+            }
             uint32_t samples = 0;
             uint32_t error = 0xFFFFFFFF;
             if (cpu.gpr[5] != 0) {
@@ -731,18 +1074,117 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                     if (cpu.gpr[3] == 0) {
                         // pad 0 is always connected (Cemu VPADRead);
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
-                        const uint32_t held =
-                            vpad_buttons_ | scripted_pad_buttons(
-                                gx2_.state().swap_count);
+                        const uint32_t input_swap = gx2_.state().swap_count;
+                        const uint32_t scripted = scripted_pad_buttons(input_swap);
+                        const uint32_t host_buttons = host.buttons;
+                        const uint32_t held = host_buttons | scripted;
                         memory.write32(cpu.gpr[4], held, cpu.pc);
+                        {
+                            // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
+                            float lx = host.sticks[0];
+                            float ly = host.sticks[1];
+                            float rx = host.sticks[2];
+                            float ry = host.sticks[3];
+                            const uint32_t mask = scripted_pad().mask(gx2_.state().swap_count);
+                            float slx, sly, srx, sry;
+                            PadScript::sticks(mask, slx, sly, srx, sry);
+                            if (mask & (PadScript::kLSU | PadScript::kLSD |
+                                        PadScript::kLSL | PadScript::kLSR)) {
+                                lx = slx; ly = sly;
+                            }
+                            if (mask & (PadScript::kRSU | PadScript::kRSD |
+                                        PadScript::kRSL | PadScript::kRSR)) {
+                                rx = srx; ry = sry;
+                            }
+                            scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
+                            const float axes[4] = {lx, ly, rx, ry};
+                            if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
+                                static std::array<float, 4> previous_axes{};
+                                static uint32_t previous_buttons{}, events{};
+                                if (held != previous_buttons ||
+                                    !std::equal(std::begin(axes), std::end(axes),
+                                                previous_axes.begin())) {
+                                    if (events++ < 512) {
+                                        std::fprintf(stderr,
+                                            "PAD-EVENT swap=%llu thread=%08X lr=%08X "
+                                            "held=%08X lx=%.2f ly=%.2f rx=%.2f ry=%.2f\n",
+                                            static_cast<unsigned long long>(gx2_.state().swap_count),
+                                            machine_ == nullptr ? 0 : machine_->current_thread_address(),
+                                            cpu.lr, held, lx, ly, rx, ry);
+                                    }
+                                    previous_buttons = held;
+                                    std::copy(std::begin(axes), std::end(axes), previous_axes.begin());
+                                }
+                            }
+                            for (uint32_t i = 0; i < 4; ++i) {
+                                uint32_t bits;
+                                std::memcpy(&bits, &axes[i], 4);
+                                memory.write32(cpu.gpr[4] + 0x0C + 4 * i, bits, cpu.pc);
+                            }
+                        }
                         memory.write32(cpu.gpr[4] + 4,
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        // touch validity 3 (INVALID_XY), identity dir matrix
-                        memory.write16(cpu.gpr[4] + 0x58, 3, cpu.pc);
-                        memory.write16(cpu.gpr[4] + 0x60, 3, cpu.pc);
-                        memory.write16(cpu.gpr[4] + 0x68, 3, cpu.pc);
+                        const bool pointer_sample = !script_only && next_vpad_touch();
+                        if (pointer_sample) {
+                            if (vpad_touch_.arrival_us != 0) {
+                                const auto read_us = std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
+                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
+                                             input_swap, unsigned(vpad_touch_.down),
+                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
+                                             unsigned(vpad_touch_.y),
+                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
+                                             static_cast<long long>(read_us));
+                            }
+                        }
+                        for (uint32_t i = 0; i < 3; ++i) {
+                            uint32_t acceleration, gyro;
+                            std::memcpy(&acceleration, &host.acceleration[i], sizeof(acceleration));
+                            std::memcpy(&gyro, &host.gyro[i], sizeof(gyro));
+                            memory.write32(cpu.gpr[4] + 0x1C + 4 * i, acceleration, cpu.pc);
+                            memory.write32(cpu.gpr[4] + 0x38 + 4 * i, gyro, cpu.pc);
+                        }
+                        // Preserve every captured mouse press, motion and release.
+                        // Use hardware touch when the pointer is idle.
+                        VpadTouch touch;
+                        if (!script_only) {
+                            if (pointer_sample || vpad_touch_.down) {
+                                touch = vpad_touch_;
+                                vpad_dsu_touch_ = {};
+                            } else if (host.touch.down) {
+                                vpad_dsu_touch_ = host.touch;
+                                touch = {host.touch.x, host.touch.y, true};
+                            } else if (vpad_dsu_touch_.down) {
+                                // Release at the last hardware position, including on disconnect.
+                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
+                                vpad_dsu_touch_ = {};
+                            } else {
+                                touch = vpad_touch_;
+                            }
+                        }
+                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
+                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
+                        // (down=0) once its frames end.
+                        if (float tx = 0.f, ty = 0.f;
+                            scripted_pad().touch_point(input_swap, tx, ty)) {
+                            uint16_t rx = 0, ry = 0;
+                            PadScript::touch_raw(tx, ty, rx, ry);
+                            touch = VpadTouch{rx, ry, true, false, 0};
+                        }
+                        // The normal and two filtered slots share one sample.
+                        for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
+                            if (touch.x != 0 || touch.y != 0 || touch.down) {
+                                memory.write16(cpu.gpr[4] + offset, touch.x, cpu.pc);
+                                memory.write16(cpu.gpr[4] + offset + 2, touch.y, cpu.pc);
+                                memory.write16(cpu.gpr[4] + offset + 4, touch.down ? 1 : 0, cpu.pc);
+                            }
+                            memory.write16(cpu.gpr[4] + offset + 6, touch.down ? 0 : 3, cpu.pc);
+                        }
+                        // Neutral orientation for keyboard and pointer input.
                         memory.write32(cpu.gpr[4] + 0x6C, 0x3F800000, cpu.pc);
                         memory.write32(cpu.gpr[4] + 0x7C, 0x3F800000, cpu.pc);
                         memory.write32(cpu.gpr[4] + 0x8C, 0x3F800000, cpu.pc);
@@ -758,11 +1200,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             }
                             ++calls;
                         }
-                        if (held != 0 && NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
-                            static uint32_t pad_trace = 0;
-                            if (pad_trace++ < 40) {
-                                std::fprintf(stderr, "PAD hold=%08X swap=%u lr=%08X\n",
-                                             held, gx2_.state().swap_count, cpu.lr);
+                        if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
+                            static uint32_t previous_host = ~0u;
+                            static uint32_t previous_script = ~0u;
+                            if (host_buttons != previous_host ||
+                                scripted != previous_script) {
+                                std::fprintf(stderr,
+                                             "PAD state=%08X host=%08X "
+                                             "script=%08X swap=%u lr=%08X\n",
+                                             held, host_buttons, scripted,
+                                             input_swap, cpu.lr);
+                                previous_host = host_buttons;
+                                previous_script = scripted;
                             }
                         }
                         vpad_last_buttons_ = held;
@@ -785,8 +1234,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 std::fprintf(stderr,
                              "VPAD_READ caller=%08X channel=%u buttons=%08X "
                              "connected=%u samples=%u error=%08X\n",
-                             cpu.lr, channel, vpad_buttons_,
-                             vpad_connected_, samples, error);
+                             cpu.lr, channel, host.buttons,
+                             unsigned(channel == 0), samples, error);
             }
             return HleAction::return_to_lr;
         });
@@ -917,6 +1366,107 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 return HleAction::return_to_lr;
             });
     }
+    // Offline stubs for system services Wind Waker HD reaches during boot but
+    // which have no local meaning (no network, no Miiverse, no account UI).
+    // Each returns the "nothing here / not available" answer and never
+    // touches guest memory beyond the documented out-parameter.
+    for (const char* symbol :
+         {"VPADBASEGetHeadphoneStatus", "WPADGetBatteryLevel",
+          "SYSLaunchAccount", "SYSLaunchSettings",
+          "GetPrincipalId__Q2_2nn3actFv"}) {
+        const char* module =
+            std::string_view(symbol) == "VPADBASEGetHeadphoneStatus"
+                ? "vpadbase"
+            : std::string_view(symbol) == "WPADGetBatteryLevel" ? "padscore"
+            : std::string_view(symbol).starts_with("SYSLaunch") ? "sysapp"
+                                                                : "nn_act";
+        register_handler(module, symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0;
+                             return HleAction::return_to_lr;
+                         });
+    }
+    register_handler("padscore", "WPADControlMotor",
+                     [](CPUContext&, GuestMemory&) {
+                         return HleAction::return_to_lr;
+                     });
+    // WPADProbe(chan, type*): no Wii remote is ever attached (-1).
+    register_handler(
+        "padscore", "WPADProbe",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0) {
+                memory.write32(cpu.gpr[4], 0xFFu, cpu.pc);
+            }
+            cpu.gpr[3] = 0xFFFFFFFFu;
+            return HleAction::return_to_lr;
+        });
+    register_handler("coreinit", "OSDynLoad_Release",
+                     [](CPUContext&, GuestMemory&) {
+                         return HleAction::return_to_lr;
+                     });
+    // ENVGetEnvironmentVariable(name, buffer, size): the environment is empty.
+    register_handler(
+        "coreinit", "ENVGetEnvironmentVariable",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0 && cpu.gpr[5] != 0) {
+                memory.write8(cpu.gpr[4], 0, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // Miiverse (nn_olv): offline. Parameter setters, accessors and
+    // constructors are inert; operations that would talk to the server fail.
+    for (const char* symbol : {
+          "GetAppData__Q3_2nn3olv18DownloadedDataBaseCFPUcPUiUi",
+          "GetBodyMemo__Q3_2nn3olv18DownloadedDataBaseCFPUcPUiUi",
+          "GetBodyText__Q3_2nn3olv18DownloadedDataBaseCFPwUi",
+          "GetCommentCount__Q3_2nn3olv18DownloadedPostDataCFv",
+          "GetEmpathyCount__Q3_2nn3olv18DownloadedPostDataCFv",
+          "GetErrorCode__Q2_2nn3olvFRCQ2_2nn6Result",
+          "GetExternalImageDataSize__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetMiiNickname__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostDate__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostId__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetResultByPostApp__Q2_2nn3olvFv",
+          "GetTopicTag__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetUserPid__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "SetAppData__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetBodyTextMaxLength__Q3_2nn3olv28UploadPostDataByPostAppParamFUi",
+          "SetExternalImageData__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetFlags__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetFlags__Q3_2nn3olv28UploadPostDataByPostAppParamFUi",
+          "SetPostDataMaxNum__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetPostId__Q3_2nn3olv19StartPortalAppParamFPCc",
+          "SetPostId__Q3_2nn3olv28UploadEmpathyToPostDataParamFPCc",
+          "SetSearchKey__Q3_2nn3olv15UploadParamBaseFPCwUc",
+          "SetSearchKey__Q3_2nn3olv25DownloadPostDataListParamFPCwUc",
+          "SetTopicTag__Q3_2nn3olv15UploadParamBaseFPCw",
+          "SetUserPid__Q3_2nn3olv19StartPortalAppParamFUi",
+          "TestFlags__Q3_2nn3olv18DownloadedDataBaseCFUi",
+          "__ct__Q3_2nn3olv19StartPortalAppParamFv",
+          "__ct__Q3_2nn3olv28UploadEmpathyToPostDataParamFv",
+          "__ct__Q3_2nn3olv28UploadPostDataByPostAppParamFv",
+          "__dt__Q3_2nn3olv15UploadParamBaseFv",
+          "__dt__Q3_2nn3olv18DownloadedDataBaseFv"}) {
+        register_handler("nn_olv", symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0;
+                             return HleAction::return_to_lr;
+                         });
+    }
+    for (const char* symbol : {
+          "Cancel__Q2_2nn3olvFv",
+          "DownloadExternalImageData__Q3_2nn3olv18DownloadedDataBaseCFPvPUiUi",
+          "DownloadPostDataList__Q2_2nn3olvFPQ3_2nn3olv19DownloadedTopicDataPQ3_2nn3olv18DownloadedPostDataPUiUiPCQ3_2nn3olv25DownloadPostDataListParam",
+          "StartPortalApp__Q2_2nn3olvFPCQ3_2nn3olv19StartPortalAppParam",
+          "UploadEmpathyToPostData__Q2_2nn3olvFPCQ3_2nn3olv28UploadEmpathyToPostDataParam",
+          "UploadPostDataByPostApp__Q2_2nn3olvFPCQ3_2nn3olv28UploadPostDataByPostAppParam"}) {
+        register_handler("nn_olv", symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0xA1103000u;  // failure result
+                             return HleAction::return_to_lr;
+                         });
+    }
 }
 
 CafeRuntime::AxVoice& CafeRuntime::ax_voice(uint32_t address) {
@@ -934,28 +1484,37 @@ CafeRuntime::AxVoice& CafeRuntime::ax_voice(uint32_t address) {
     return voice;
 }
 
+void CafeRuntime::trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice) {
+    if (!audio_capture_ || audio_capture_->done || audio_capture_->events >= 4096) return;
+    ++audio_capture_->events;
+    std::fprintf(stderr,
+        "AUDIO-VOICE-UPDATE frame=%u op=%s voice=%08X lr=%08X arg4=%08X arg5=%08X data=%08X offset=%u end=%u loop=%u loops=%u\n",
+        audio_capture_->frame, operation, cpu.gpr[3], cpu.lr, cpu.gpr[4], cpu.gpr[5],
+        voice.sample_data, voice.current_offset, voice.end_offset, voice.loop_offset, voice.loop_count);
+}
+
 int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
-    if (voice.data == 0) {
+    if (voice.sample_data == 0) {
         return 0;
     }
     if (voice.format == 0x0A) {
         return static_cast<int16_t>(
-            image_.memory.read16(voice.data + voice.current_offset * 2, 0));
+            image_.memory.read16(voice.sample_data + voice.current_offset * 2, 0));
     }
     if (voice.format == 0x19) {
         return static_cast<int16_t>(
-            image_.memory.read8(voice.data + voice.current_offset, 0) << 8);
+            image_.memory.read8(voice.sample_data + voice.current_offset, 0) << 8);
     }
     if (voice.format != 0) {
         return 0;
     }
     if ((voice.current_offset & 0xF) < 2) {
         voice.pred_scale =
-            image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+            image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
         voice.current_offset += 2;
     }
     const uint8_t packed =
-        image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+        image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
     int32_t nibble =
         (voice.current_offset & 1) == 0 ? packed >> 4 : packed & 0xF;
     if (nibble >= 8) {
@@ -973,15 +1532,21 @@ int16_t CafeRuntime::decode_audio_sample(AxVoice& voice) {
 
 bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     const int16_t sample = decode_audio_sample(voice);
+    if (audio_capture_ && audio_capture_->active) {
+        auto& samples = audio_capture_->source[static_cast<size_t>(&voice - ax_voices_.data())];
+        // Ratios are guest-controlled; bound diagnostics even for malformed SRC.
+        if (samples.size() < 4096) samples.push_back(sample);
+    }
     voice.previous[1] = voice.previous[0];
     voice.previous[0] = sample;
-    if (voice.current_offset == voice.end_offset) {
+    if (voice.current_offset == ax_relative_offset(voice.end_data, voice.end_offset, voice.sample_data, voice.format)) {
         ++voice.loop_count;
         if (!voice.looping) {
             voice.playing = false;
             return false;
         }
         voice.current_offset = voice.loop_offset;
+        voice.sample_data = voice.loop_data;
         voice.pred_scale = voice.loop_pred_scale;
         if (!voice.streaming) {
             voice.previous = voice.loop_previous;
@@ -991,26 +1556,52 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
     ++voice.current_offset;
     if (voice.format == 0 && (voice.current_offset & 0xF) < 2) {
         voice.pred_scale =
-            image_.memory.read8(voice.data + voice.current_offset / 2, 0);
+            image_.memory.read8(voice.sample_data + voice.current_offset / 2, 0);
         voice.current_offset += 2;
     }
     return true;
 }
 
 void CafeRuntime::mix_audio_frame() {
-    std::array<int64_t, kAudioFrameSamples> mixed{};
+    if (audio_capture_) audio_capture_->begin();
+    // Slot (TV / DRC0 / DRC1), bus (main / Aux A/B/C), channel, sample.
+    using Channels = std::array<std::array<int64_t, kAxSamples>, 6>;
+    std::array<std::array<Channels, 4>, 3> buses{};
+    const bool trace_music = NWII_CACHED_GETENV("NWIIU_MUSIC_TRACE") != nullptr;
+    const bool trace_audio =
+        NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr;
+    uint32_t active_voices = 0;
+    uint32_t playing_voices = 0;
+    uint32_t voices_with_data = 0;
+    uint32_t voices_with_volume = 0;
+    uint32_t voices_with_route = 0;
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
             continue;
         }
+        if (audio_capture_ && audio_capture_->active) {
+            audio_capture_->metadata << audio_capture_->frame << '\t' << audio_capture_->host_ns << '\t' << index << '\t'
+                << voice.sample_data << '\t' << voice.current_offset << '\t' << voice.end_offset << '\t'
+                << voice.loop_offset << '\t' << voice.ratio << '\t' << voice.volume << '\t' << voice.format << '\n';
+        }
+        ++active_voices;
+        ++playing_voices;
+        voices_with_data += voice.sample_data != 0;
+        voices_with_volume += voice.volume != 0;
+        voices_with_route += voice.mix[0][0][0].volume[0] != 0 || voice.mix[0][0][1].volume[0] != 0;
+        int32_t source_peak = 0;
+        std::array<int64_t, kAxSamples> voice_samples{};
+        uint32_t voice_sample_count = 0;
         for (uint32_t sample_index = 0;
-             sample_index < kAxSamples && voice.playing; ++sample_index) {
-            const int64_t sample =
-                static_cast<int64_t>(decode_audio_sample(voice)) *
-                voice.volume / 0x8000;
-            mixed[sample_index * 2] += sample * voice.mix[0] / 0x8000;
-            mixed[sample_index * 2 + 1] += sample * voice.mix[1] / 0x8000;
+             sample_index < audio_renderer_samples_ && voice.playing; ++sample_index) {
+            const int16_t decoded = decode_audio_sample(voice);
+            if (trace_music) {
+                source_peak = std::max(source_peak, std::abs(static_cast<int32_t>(decoded)));
+            }
+            const int64_t sample = static_cast<int64_t>(decoded) * voice.volume / 0x8000;
+            voice_samples[sample_index] = sample;
+            ++voice_sample_count;
             voice.volume = static_cast<uint16_t>(std::clamp<int32_t>(
                 static_cast<int32_t>(voice.volume) + voice.volume_delta, 0,
                 UINT16_MAX));
@@ -1020,28 +1611,201 @@ void CafeRuntime::mix_audio_frame() {
                 advance_audio_voice(voice);
             }
         }
+        for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+            for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    auto& mix = voice.mix[device][id][channel];
+                    for (uint32_t bus = 0; bus < 4; ++bus) {
+                        auto& gain = mix.volume[bus];
+                        const int16_t delta = mix.delta[bus];
+                        if (gain == 0 && delta == 0) continue;
+                        auto& output = buses[ax_slot(device, id)][bus][channel];
+                        for (uint32_t i = 0; i < voice_sample_count; ++i) {
+                            output[i] += voice_samples[i] * gain / 0x8000;
+                            gain = static_cast<uint16_t>(std::clamp<int32_t>(
+                                static_cast<int32_t>(gain) + delta, 0, UINT16_MAX));
+                        }
+                    }
+                }
+            }
+        }
+        if (audio_capture_ && audio_capture_->active) {
+            const uint32_t rate = audio_renderer_samples_ * 1000 / 3;
+            const auto name = "voice" + std::to_string(index);
+            audio_capture_->write(name + "-source", audio_capture_->source[index],
+                static_cast<uint32_t>(static_cast<uint64_t>(rate) * voice.ratio / 0x10000), 1);
+            AxPlane output{};
+            for (size_t i = 0; i < output.size(); ++i) output[i] = static_cast<int32_t>(voice_samples[i]);
+            audio_capture_->write(name + "-src-gain", std::span<const int32_t>(output).first(audio_renderer_samples_), rate, 1);
+        }
+        if (trace_music) {
+            static std::atomic<uint64_t> observations{};
+            static std::atomic<uint32_t> reports{};
+            const uint64_t sequence = observations.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((sequence <= 8 || sequence % 1000 == 0) &&
+                reports.fetch_add(1, std::memory_order_relaxed) < 128) {
+                std::fprintf(stderr,
+                    "MUSIC-SOURCE voice=%08X format=%04X data=%08X offset=%08X "
+                    "peak=%d volume=%u route=%04X/%04X ratio=%08X\n",
+                    kAxVoiceBase + index * kAxVoiceSize, voice.format, voice.sample_data,
+                    voice.current_offset, source_peak, voice.volume,
+                    voice.mix[0][0][0].volume[0], voice.mix[0][0][1].volume[0], voice.ratio);
+            }
+        }
         const uint32_t address = kAxVoiceBase + index * kAxVoiceSize;
         image_.memory.write32(address + 4, voice.playing, 0);
-        image_.memory.write32(address + 0x40, voice.current_offset, 0);
+        image_.memory.write32(address + 0x40, ax_relative_offset(voice.sample_data, voice.current_offset, voice.data, voice.format), 0);
     }
-    for (uint32_t slot = 0; slot < kAxChannels[0] * kAxDevices[0]; ++slot) {
-        const uint32_t samples =
-            kAxFinalMixData[0] + kAxSamplesOffset + slot * kAxSampleStride;
-        for (uint32_t index = 0; index < kAxSamples; ++index) {
-            int32_t sample = 0;
-            if (slot < 2) {
-                sample = static_cast<int32_t>(std::clamp<int64_t>(
-                    mixed[index * 2 + slot], INT16_MIN, INT16_MAX));
+    uint32_t nonzero = 0;
+    int64_t peak = 0;
+    for (uint32_t device = 0; device < kAxDevices.size(); ++device) {
+        for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+            const uint32_t slot = ax_slot(device, id);
+            for (uint32_t bus = 0; bus < 4; ++bus) {
+                const uint32_t base = bus == 0 ? kAxFinalMixData[device] :
+                    ax_aux_data(device, id, bus - 1);
+                if (bus != 0) {
+                    // The real guest callback reads planar s32* channels through r3,
+                    // user data in r4, and {u32 channels, u32 samples} through r5.
+                    image_.memory.write32(base + kAxAuxInfo, kAxChannels[device], 0);
+                    image_.memory.write32(base + kAxAuxInfo + 4, audio_renderer_samples_, 0);
+                }
+                for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+                    const uint32_t index = bus == 0 ? id * kAxChannels[device] + channel : channel;
+                    const uint32_t samples = base + kAxSamplesOffset + index * kAxSampleStride;
+                    if (bus != 0) image_.memory.write32(base + channel * 4, samples, 0);
+                    AxPlane output{};
+                    for (uint32_t i = 0; i < kAxSamples; ++i) {
+                        const int64_t raw = buses[slot][bus][channel][i];
+                        output[i] = static_cast<int32_t>(std::clamp<int64_t>(raw, INT32_MIN, INT32_MAX));
+                        if (device == 0 && bus == 0 && channel < 2) {
+                            nonzero += raw != 0;
+                            peak = std::max(peak, std::abs(raw));
+                        }
+                    }
+                    write_ax_plane(image_.memory, samples, output, audio_bulk_);
+                }
             }
-            image_.memory.write32(samples + index * 4,
-                                  static_cast<uint32_t>(sample), 0);
+        }
+    }
+    if (audio_capture_) {
+        const uint32_t rate = audio_renderer_samples_ * 1000 / 3;
+        audio_capture_->planes("tv-main-input", image_.memory, kAxFinalMixData[0] + kAxSamplesOffset, audio_renderer_samples_, rate);
+        audio_capture_->planes("tv-auxc-before", image_.memory, ax_aux_data(0, 0, 2) + kAxSamplesOffset, audio_renderer_samples_, rate);
+    }
+    if (trace_audio) {
+        static std::atomic<uint64_t> frames{};
+        const uint64_t sequence = frames.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (sequence <= 128 || sequence % 120 == 0) {
+            std::fprintf(stderr,
+                "AUDIO_MIX seq=%llu playing=%u data=%u volume=%u route=%u nonzero=%u peak=%lld\n",
+                static_cast<unsigned long long>(sequence), playing_voices,
+                voices_with_data, voices_with_volume, voices_with_route, nonzero,
+                static_cast<long long>(peak));
         }
     }
 }
 
+void CafeRuntime::finish_audio_device(size_t device) {
+    const auto configured = device_upsample_stages_.find(static_cast<uint32_t>(device));
+    const bool before_final = configured == device_upsample_stages_.end() || configured->second == 0;
+    const uint32_t count = before_final ? kAxSamples : audio_renderer_samples_;
+    image_.memory.write16(kAxFinalMixData[device] + 6, static_cast<uint16_t>(count), 0);
+    for (uint32_t id = 0; id < kAxDevices[device]; ++id) {
+        for (uint32_t channel = 0; channel < kAxChannels[device]; ++channel) {
+            const uint32_t main = kAxFinalMixData[device] + kAxSamplesOffset +
+                (id * kAxChannels[device] + channel) * kAxSampleStride;
+            std::array<int32_t, kAxSamples> input{};
+            auto output = read_ax_plane(image_.memory, main, audio_bulk_);
+            std::array<AxPlane, 3> returns{};
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (!aux_processed_[ax_slot(device, id)][bus]) continue;
+                const uint32_t samples = ax_aux_data(device, id, bus) +
+                    kAxSamplesOffset + channel * kAxSampleStride;
+                returns[bus] = read_ax_plane(image_.memory, samples, audio_bulk_);
+            }
+            for (uint32_t i = 0; i < audio_renderer_samples_; ++i) {
+                int64_t mixed = output[i];
+                for (uint32_t bus = 0; bus < 3; ++bus) {
+                    if (!aux_processed_[ax_slot(device, id)][bus]) continue;
+                    mixed += static_cast<int64_t>(returns[bus][i]) *
+                        aux_return_volume_[ax_slot(device, id)][bus] / 0x8000;
+                }
+                input[i] = static_cast<int32_t>(std::clamp<int64_t>(mixed, INT16_MIN, INT16_MAX));
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t position = i * audio_renderer_samples_;
+                const uint32_t index = position / count;
+                const uint32_t next = std::min(index + 1, static_cast<uint32_t>(audio_renderer_samples_ - 1));
+                const int64_t value = (static_cast<int64_t>(input[index]) * (count - position % count) +
+                    static_cast<int64_t>(input[next]) * (position % count)) / count;
+                output[i] = static_cast<int32_t>(value);
+            }
+            write_ax_plane(image_.memory, main, output, audio_bulk_);
+        }
+    }
+    if (device == 0 && audio_capture_)
+        audio_capture_->planes("tv-prefinal", image_.memory, kAxFinalMixData[0] + kAxSamplesOffset, count, count * 1000 / 3);
+}
+
+bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data,
+                                         uint32_t function, uint32_t user_data) const {
+    if (stage == AudioCallbackStage::aux) {
+        for (const auto& [key, callback] : aux_callbacks_) {
+            const auto [device, id, bus] = key;
+            if (ax_aux_data(device, id, bus) == data) return callback.first == function && callback.second == user_data;
+        }
+        return false;
+    }
+    if (stage == AudioCallbackStage::final) {
+        for (size_t device = 0; device < kAxFinalMixData.size(); ++device) {
+            if (kAxFinalMixData[device] == data) return final_mix_callbacks_[device] == function;
+        }
+        return false;
+    }
+    return true;
+}
+
+void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    if (stage == AudioCallbackStage::begin) {
+        aux_processed_ = {};
+        mix_audio_frame();
+    }
+    if (stage == AudioCallbackStage::final) {
+        for (size_t device = 0; device < kAxFinalMixData.size(); ++device) {
+            if (kAxFinalMixData[device] == data) finish_audio_device(device);
+        }
+    }
+}
+
+void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    if (stage == AudioCallbackStage::aux) {
+        if (audio_capture_ && data == ax_aux_data(0, 0, 2))
+            audio_capture_->planes("tv-auxc-after", image_.memory, data + kAxSamplesOffset, audio_renderer_samples_, audio_renderer_samples_ * 1000 / 3);
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            for (uint32_t bus = 0; bus < 3; ++bus) {
+                if (data == kAxAuxBase + (slot * 3 + bus) * kAxAuxStride) {
+                    aux_processed_[slot][bus] = true;
+                }
+            }
+        }
+        if (NWII_CACHED_GETENV("NWIIU_MUSIC_TRACE") != nullptr) {
+            static std::atomic<uint64_t> frames{};
+            const uint64_t sequence = frames.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (sequence <= 8 || sequence % 1000 == 0) {
+                std::fprintf(stderr, "MUSIC-AUX completed=%llu data=%08X\n",
+                    static_cast<unsigned long long>(sequence), data);
+            }
+        }
+    }
+    if (stage == AudioCallbackStage::final) capture_audio_frame(data);
+}
+
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        aux_processed_ = {};
         mix_audio_frame();
+        finish_audio_device(0);
     }
 }
 
@@ -1057,14 +1821,45 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
 
     if (device == 0) {
         auto& frame = audio_frames_[audio_write_];
+        uint32_t nonzero_samples = 0;
+        int32_t peak = 0;
+        const uint32_t count = image_.memory.read16(data + 6, 0);
+        const uint32_t input_count = count == 96 ? 96 : kAxSamples;
+        if (audio_capture_)
+            audio_capture_->planes("tv-postfinal", image_.memory, data + kAxSamplesOffset, input_count, input_count * 1000 / 3);
+        const std::array<AxPlane, 2> planes{
+            read_ax_plane(image_.memory, data + kAxSamplesOffset, audio_bulk_),
+            read_ax_plane(image_.memory, data + kAxSamplesOffset + kAxSampleStride, audio_bulk_)};
         for (uint32_t index = 0; index < kAxSamples; ++index) {
             for (uint32_t channel = 0; channel < 2; ++channel) {
-                const uint32_t address =
-                    data + kAxSamplesOffset +
-                    channel * kAxSampleStride + index * 4;
-                frame[index * 2 + channel] =
-                    static_cast<int16_t>(image_.memory.read32(address, 0));
+                const uint32_t position = index * input_count;
+                const uint32_t first = position / kAxSamples;
+                const uint32_t next = std::min(first + 1, input_count - 1);
+                const int32_t a = static_cast<int16_t>(planes[channel][first]);
+                const int32_t b = static_cast<int16_t>(planes[channel][next]);
+                const auto sample = static_cast<int16_t>((static_cast<int64_t>(a) * (kAxSamples - position % kAxSamples) +
+                    static_cast<int64_t>(b) * (position % kAxSamples)) / kAxSamples);
+                frame[index * 2 + channel] = sample;
+                nonzero_samples += sample != 0;
+                peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
             }
+        }
+        if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+            static std::atomic<uint64_t> captured_frames{};
+            const uint64_t sequence =
+                captured_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (sequence <= 128 || sequence % 120 == 0) {
+                std::fprintf(stderr,
+                             "AUDIO_CAPTURE seq=%llu nonzero=%u peak=%d "
+                             "queued=%zu\n",
+                             static_cast<unsigned long long>(sequence),
+                             nonzero_samples, peak, audio_count_);
+            }
+        }
+        if (audio_capture_ && audio_capture_->active) {
+            std::array<int32_t, kAudioFrameSamples> output{};
+            std::copy(frame.begin(), frame.end(), output.begin());
+            audio_capture_->write("host-output", output, 48000, 2);
         }
         audio_write_ = (audio_write_ + 1) % audio_frames_.size();
         if (audio_count_ == audio_frames_.size()) {
@@ -1078,9 +1873,7 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
          slot < kAxChannels[device] * kAxDevices[device]; ++slot) {
         const uint32_t samples =
             data + kAxSamplesOffset + slot * kAxSampleStride;
-        for (uint32_t index = 0; index < kAxSamples; ++index) {
-            image_.memory.write32(samples + index * 4, 0, 0);
-        }
+        write_ax_plane(image_.memory, samples, {}, audio_bulk_);
     }
 }
 
@@ -1090,6 +1883,23 @@ bool CafeRuntime::pop_audio_frame(
         return false;
     }
     samples = audio_frames_[audio_read_];
+    if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+        static std::atomic<uint64_t> popped_frames{};
+        const uint64_t sequence =
+            popped_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (sequence <= 128 || sequence % 120 == 0) {
+            uint32_t nonzero_samples = 0;
+            int32_t peak = 0;
+            for (const int16_t sample : samples) {
+                nonzero_samples += sample != 0;
+                peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
+            }
+            std::fprintf(stderr,
+                         "AUDIO_POP seq=%llu nonzero=%u peak=%d queued=%zu\n",
+                         static_cast<unsigned long long>(sequence),
+                         nonzero_samples, peak, audio_count_);
+        }
+    }
     audio_read_ = (audio_read_ + 1) % audio_frames_.size();
     --audio_count_;
     return true;
@@ -1099,20 +1909,73 @@ void CafeRuntime::service_audio_frame() {
     if (machine_ == nullptr) {
         return;
     }
-    audio_sample_phase_ += 800;
+    // 800 stereo samples cover one 60 Hz vblank. Color Splash requests a
+    // swap interval of two (30 Hz), so its audio callbacks must advance twice
+    // as far per rendered frame to keep Cafe audio at 48 kHz.
+    const uint32_t interval =
+        std::clamp(gx2_.state().swap_interval, 1u, 4u);
+    queue_audio_samples(800 * interval);
+}
+
+void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
+    if (machine_ == nullptr) return;
+    if (audio_host_ns_ == 0) {
+        audio_host_ns_ = monotonic_ns;
+        // Prime one video interval, then produce solely by elapsed host time.
+        queue_audio_samples(800 * std::clamp(gx2_.state().swap_interval, 1u, 4u));
+        return;
+    }
+    const uint64_t elapsed = monotonic_ns >= audio_host_ns_ ? monotonic_ns - audio_host_ns_ : 0;
+    audio_host_ns_ = monotonic_ns;
+    // Do not replay seconds of old sound after a paused/debugged process.
+    const uint64_t bounded = std::min<uint64_t>(elapsed, 100'000'000);
+    const uint64_t numerator = bounded * 48000 + audio_host_fraction_;
+    audio_host_fraction_ = numerator % 1'000'000'000;
+    queue_audio_samples(static_cast<uint32_t>(numerator / 1'000'000'000));
+}
+
+void CafeRuntime::queue_audio_samples(uint32_t samples) {
+    audio_sample_phase_ += samples;
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
-        machine_->queue_callback(app_frame_callback_, 0, true);
-        for (size_t device = 0; device < final_mix_callbacks_.size();
-             ++device) {
-            machine_->queue_callback(final_mix_callbacks_[device],
-                                     kAxFinalMixData[device], true);
+        machine_->queue_callback(frame_callback_, 0, true);
+        for (const uint32_t callback : app_frame_callbacks_) {
+            machine_->queue_callback(callback, 0, true);
+        }
+        machine_->queue_audio_callback(0, {}, AudioCallbackStage::begin);
+        if (audio_aux_enabled_) {
+        for (const auto& [key, callback] : aux_callbacks_) {
+            const auto [device, id, bus] = key;
+            const uint32_t data = ax_aux_data(device, id, bus);
+            machine_->queue_audio_callback(callback.first,
+                {data, callback.second, data + kAxAuxInfo}, AudioCallbackStage::aux);
+        }
+        }
+        for (size_t device = 0; device < final_mix_callbacks_.size(); ++device) {
+            machine_->queue_audio_callback(final_mix_callbacks_[device],
+                {kAxFinalMixData[device], 0, 0}, AudioCallbackStage::final);
         }
     }
 }
 
 void CafeRuntime::register_handler(std::string module, std::string symbol,
                                    HleHandler handler) {
+    if (NWII_CACHED_GETENV("NWIIU_MUSIC_TRACE") != nullptr &&
+        (module == "snd_core" || module == "sndcore2") &&
+        (symbol == "AXRegisterAuxCallback" || symbol == "AXSetAuxReturnVolume" ||
+         symbol == "AXRegisterDeviceFinalMixCallback")) {
+        handler = [name = module + "::" + symbol, inner = std::move(handler)](
+                      CPUContext& cpu, GuestMemory& memory) {
+            static std::atomic<uint32_t> reports{};
+            if (reports.fetch_add(1, std::memory_order_relaxed) < 128) {
+                std::fprintf(stderr,
+                    "MUSIC-CALL symbol=%s lr=%08X args=%08X/%08X/%08X/%08X/%08X\n",
+                    name.c_str(), cpu.lr, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                    cpu.gpr[6], cpu.gpr[7]);
+            }
+            return inner(cpu, memory);
+        };
+    }
     const bool is_gx2_query_or_setup =
         symbol.starts_with("GX2Get") || symbol.starts_with("GX2Calc") ||
         symbol.starts_with("GX2Init") || symbol.starts_with("GX2Query") ||
@@ -1123,13 +1986,19 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetDefaultAllocator" ||
         symbol == "GX2CopyDisplayList" ||
         symbol == "GX2SetSurfaceSwizzle" ||
-        symbol == "GX2CopySurface" || symbol == "GX2Flush" ||
+        symbol == "GX2Flush" ||
         symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
         symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" ||
         symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||
         symbol == "GX2SetDRCEnable" || symbol == "GX2SetTVScale" ||
         symbol == "GX2SetDRCScale" || symbol == "GX2SetSwapInterval" ||
-        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown";
+        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown" ||
+        // tphd-gx2: setup / debug calls and the tiling aperture (returns values)
+        symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" ||
+        symbol == "GX2PrintGPUStatus" || symbol == "GX2RSetAllocator" ||
+        symbol == "GX2RGetDebugOptions" ||
+        symbol == "GX2AllocateTilingApertureEx" ||
+        symbol == "GX2FreeTilingAperture";
     const bool records_display_command =
         module == "gx2" && symbol != "GX2BeginDisplayListEx" &&
         symbol != "GX2GetCurrentDisplayList" &&
@@ -1141,13 +2010,47 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
-        handler = [this, command, handler = std::move(handler)](
-                      CPUContext& cpu, GuestMemory& memory) {
-            const CPUContext recorded = cpu;
-            if (gx2_.record_display_list_command(command, recorded)) {
-                return HleAction::return_to_lr;
-            }
-            return handler(cpu, memory);
+        if (gx2lean::on(gx2lean::kRecord)) {
+            // gx2lean: the recorder only reads the context; no copy.
+            handler = [this, command, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                if (gx2_.record_display_list_command(command, cpu)) {
+                    return HleAction::return_to_lr;
+                }
+                return handler(cpu, memory);
+            };
+        } else {
+            handler = [this, command, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                const CPUContext recorded = cpu;
+                if (gx2_.record_display_list_command(command, recorded)) {
+                    return HleAction::return_to_lr;
+                }
+                return handler(cpu, memory);
+            };
+        }
+    }
+    // Flight recorder: GX2 calls (verbose) and H264 calls (light) record the
+    // symbol hash and the first three argument registers. The wrapper is
+    // installed only when the recorder is on, so off costs nothing.
+    if (flightrec::on() && (module == "gx2" || module == "h264")) {
+        const bool light = module != "gx2";
+        if (light || flightrec::verbose()) {
+            const uint64_t name_hash = flightrec::hash_str(symbol.c_str());
+            const uint16_t ev =
+                light ? flightrec::EvImportCall : flightrec::EvGx2Call;
+            handler = [name_hash, ev, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                flightrec::rec(ev, name_hash, cpu.gpr[3], cpu.gpr[4],
+                               cpu.gpr[5]);
+                return handler(cpu, memory);
+            };
+        }
+    }
+    if (startup_trace::enabled()) {
+        handler = [name = module + "::" + symbol, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+            startup_trace::Operation timing(name);
+            return inner(cpu, memory);
         };
     }
     auto module_it = handlers_.try_emplace(std::move(module)).first;
@@ -1193,6 +2096,12 @@ void CafeRuntime::register_imports(Executor& executor) const {
         std::cout << "MISSING HLE: " << target.module << "::"
                   << target.symbol << " at 0x" << std::hex << address
                   << std::dec << '\n';
+        // Bring-up aid (default off): NWIIU_STUB_MISSING_HLE=1 installs a stub
+        // that returns 0 in r3 and logs its first call, so one run lists every
+        // missing import a title reaches instead of stopping at the first.
+        if (stub_missing_hle()) {
+            executor.register_hle(address, missing_hle_stub(target));
+        }
     }
 
     std::cout << "Total missing HLE imports: " << missing_count << '\n';

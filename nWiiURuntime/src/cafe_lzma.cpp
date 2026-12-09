@@ -2,7 +2,6 @@
 
 #include <array>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -17,10 +16,6 @@ namespace {
 constexpr uint32_t kDictionary = 20;
 constexpr uint32_t kDictionaryPos = 36;
 constexpr uint32_t kDictionarySize = 40;
-
-bool fits_guest_address_space(uint32_t address, uint32_t size) {
-    return uint64_t{address} + size <= (uint64_t{1} << 32);
-}
 
 // The game supplies its own output dictionary. Probability tables stay on
 // the host for the dictionary interface, and are released by FreeProbs or
@@ -59,9 +54,6 @@ SRes allocate(Decoder& decoder, bool lzma2, const CPUContext& cpu, GuestMemory& 
 
 SRes decode(Decoder& decoder, bool lzma2, const CPUContext& cpu, GuestMemory& memory) {
     const auto address = cpu.gpr[3];
-    if (!fits_guest_address_space(address, kDictionarySize + 4)) {
-        return SZ_ERROR_PARAM;
-    }
     memory.validate_range(address, kDictionarySize + 4, cpu.pc, MemoryAccess::read);
     const auto limit = cpu.gpr[4];
     const auto input = cpu.gpr[5];
@@ -71,33 +63,43 @@ SRes decode(Decoder& decoder, bool lzma2, const CPUContext& cpu, GuestMemory& me
     const auto position = memory.read32(address + kDictionaryPos, cpu.pc);
     if (!decoder.initialized || position > limit || limit > capacity ||
         cpu.gpr[7] > LZMA_FINISH_END || (capacity != 0 && dictionary == 0) ||
-        (input_size != 0 && input == 0) ||
-        !fits_guest_address_space(dictionary, capacity) ||
-        !fits_guest_address_space(input, input_size)) {
+        (input_size != 0 && input == 0)) {
         return SZ_ERROR_PARAM;
     }
     memory.validate(address + kDictionaryPos, 4, cpu.pc, MemoryAccess::write);
     memory.validate(cpu.gpr[6], 4, cpu.pc, MemoryAccess::write);
     memory.validate(cpu.gpr[8], 4, cpu.pc, MemoryAccess::write);
 
-    // Retain the dictionary across chunks through the existing guest-memory API.
-    // The SDK needs contiguous buffers even when the guest spans several pages.
-    memory.validate_range(input, input_size, cpu.pc, MemoryAccess::read);
-    memory.validate_range(dictionary, capacity, cpu.pc, MemoryAccess::write);
-    memory.validate_range(dictionary, capacity, cpu.pc, MemoryAccess::read);
-    std::vector<Byte> source(input_size);
-    std::vector<Byte> output(capacity);
-    if (!source.empty()) {
-        memory.read_bytes(input, source, cpu.pc);
-    }
-    if (!output.empty()) {
-        memory.read_bytes(dictionary, output, cpu.pc);
-    }
+    // The arena lets the SDK decode directly into guest memory. Keep the
+    // same dictionary semantics on paged and callback-backed memory.
     Byte empty{};
-    const Byte* src = source.empty() ? &empty : source.data();
+    std::vector<Byte> input_copy;
+    std::vector<Byte> output_copy;
+    const Byte* src = &empty;
+    Byte* output = &empty;
+    if (input_size != 0) {
+        src = memory.checked_span(input, input_size, cpu.pc, MemoryAccess::read);
+        if (src == nullptr ||
+            (uint64_t{input} < uint64_t{dictionary} + capacity &&
+             uint64_t{dictionary} < uint64_t{input} + input_size)) {
+            memory.validate_range(input, input_size, cpu.pc, MemoryAccess::read);
+            input_copy.resize(input_size);
+            memory.read_bytes(input, input_copy, cpu.pc);
+            src = input_copy.data();
+        }
+    }
+    if (capacity != 0) {
+        output = memory.checked_span(dictionary, capacity, cpu.pc, MemoryAccess::write);
+        if (output == nullptr) {
+            memory.validate_range(dictionary, capacity, cpu.pc, MemoryAccess::write);
+            output_copy.resize(capacity);
+            memory.read_bytes(dictionary, output_copy, cpu.pc);
+            output = output_copy.data();
+        }
+    }
 
     auto& state = decoder.state.decoder;
-    state.dic = output.empty() ? &empty : output.data();
+    state.dic = output;
     state.dicPos = position;
     state.dicBufSize = capacity;
     SizeT consumed = input_size;
@@ -110,9 +112,13 @@ SRes decode(Decoder& decoder, bool lzma2, const CPUContext& cpu, GuestMemory& me
     state.buf = nullptr;
 
     if (state.dicPos > position) {
-        memory.write_bytes(dictionary + position,
-                           std::span(output).subspan(position, state.dicPos - position),
-                           cpu.pc);
+        const auto produced = static_cast<uint32_t>(state.dicPos - position);
+        if (output_copy.empty()) {
+            memory.mark_written(dictionary + position, produced);
+        } else {
+            memory.write_bytes(dictionary + position,
+                               std::span(output_copy).subspan(position, produced), cpu.pc);
+        }
     }
     memory.write32(address + kDictionaryPos, static_cast<uint32_t>(state.dicPos), cpu.pc);
     memory.write32(cpu.gpr[6], static_cast<uint32_t>(consumed), cpu.pc);
@@ -130,10 +136,6 @@ void register_lzma920(CafeRuntime& runtime) {
             [states, lzma2](CPUContext& cpu, GuestMemory& memory) {
                 std::lock_guard lock(states->mutex);
                 const auto address = cpu.gpr[3];
-                if (!fits_guest_address_space(address, kDictionarySize + 4)) {
-                    cpu.gpr[3] = SZ_ERROR_PARAM;
-                    return HleAction::return_to_lr;
-                }
                 memory.validate_range(address, kDictionarySize + 4, cpu.pc, MemoryAccess::write);
                 auto decoder = std::make_unique<Decoder>(lzma2);
                 const auto result = allocate(*decoder, lzma2, cpu, memory);

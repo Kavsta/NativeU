@@ -1,5 +1,13 @@
 #include "runtime/executor.h"
+#include "runtime/exec_profile.h"
+#include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
+#include "runtime/gx2_lean.h"
+#include "runtime/frame_cost.h"
+#include "runtime/host_pc_sample.h"
+#include "runtime/hle_time_profile.h"
+#include "runtime/lean_import.h"
+#include "runtime/patch_bypass.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -17,7 +25,61 @@
 namespace nwii::runtime {
 std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
+// pm19 NWIIU_LEAN_IMPORT. -1 = follow the environment.
+std::atomic<int> g_lean_import_override{-1};
+// An import handled inside lean_dispatch that must end the slice leaves its
+// action here for run_slice (1 = guest exit, 2 = reschedule); cpu.pc is still
+// the import address, as after the full iteration's early returns.
+thread_local uint8_t t_lean_import_pending = 0;
+thread_local uint64_t t_lean_import_calls = 0;
+// Every per-dispatch diagnostic the full run_slice iteration honours before an
+// import call keeps the full path (the lean path does none of them).
+bool lean_import_diag_clear() {
+    static const bool env_clear = [] {
+        for (const char* name :
+             {"NWIIU_DISPATCH_RING", "NWIIU_WATCH_RANGE", "NWIIU_OPEN_TRACE",
+              "NWIIU_OPEN_PROFILE", "NWIIU_IMPORT_TRACE", "NWIIU_STOP_CONTEXT"}) {
+            if (std::getenv(name) != nullptr) return false;
+        }
+        return true;
+    }();
+    return env_clear && !framecost::hle_census_on() &&
+           !framecost::guest_census_on() && !hle_time_profile::enabled();
+}
 using nwiiu::analyzer::PpcInstruction;
+
+struct HleTimingTotals {
+    struct Entry { std::string name; uint64_t calls{}, wait{}, wall{}, held{}, maximum{}; };
+    std::map<uint32_t, Entry> entries;
+    uint64_t started{hle_time_profile::now()}, report{started};
+    uint32_t reports{};
+    void add(uint32_t pc, uint32_t thread, const ImportTarget& import,
+             uint64_t wait, uint64_t wall, uint64_t held) {
+        const uint64_t current = hle_time_profile::now();
+        static const uint64_t delay = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_HLE_TIME_START_MS");
+            return text ? std::strtoull(text, nullptr, 10) * 1000000ull : 0ull;
+        }();
+        if (current - started < delay || reports >= 32) { report = current; return; }
+        auto& entry = entries[pc];
+        if (entry.name.empty()) entry.name = import.module + "::" + import.symbol;
+        ++entry.calls; entry.wait += wait; entry.wall += wall; entry.held += held;
+        entry.maximum = std::max(entry.maximum, held);
+        if (current - report < 2000000000ull) return;
+        std::vector<std::pair<uint64_t, uint32_t>> sorted;
+        for (const auto& [address, e] : entries) sorted.emplace_back(e.held, address);
+        std::sort(sorted.begin(), sorted.end(), std::greater<>{});
+        for (size_t i = 0; i < std::min<size_t>(12, sorted.size()); ++i) {
+            const auto address = sorted[i].second;
+            const auto& e = entries[address];
+            std::fprintf(stderr, "HLE-TIME thread=%08X pc=%08X name=%s window_ms=%.1f calls=%llu wait_ms=%.3f wall_ms=%.3f held_ms=%.3f max_held_ms=%.3f\n",
+                thread, address, e.name.c_str(), (current-report)/1e6,
+                static_cast<unsigned long long>(e.calls), e.wait/1e6,
+                e.wall/1e6, e.held/1e6, e.maximum/1e6);
+        }
+        entries.clear(); report = current; ++reports;
+    }
+};
 
 ExecutionStop make_stop(StopCategory category, const char* reason,
                         const CPUContext& cpu) {
@@ -75,11 +137,34 @@ ExecutionStop Executor::with_faulting_word(ExecutionStop stop) const {
     return stop;
 }
 
+bool lean_import_enabled() {
+    const int forced = g_lean_import_override.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    static const bool on = [] {
+        const char* value = std::getenv("NWIIU_LEAN_IMPORT");
+        return value != nullptr && value[0] != '\0' &&
+               !(value[0] == '0' && value[1] == '\0');
+    }();
+    return on;
+}
+
+uint64_t lean_import_calls() { return t_lean_import_calls; }
+
+void set_lean_import_override(int mode) {
+    g_lean_import_override.store(mode, std::memory_order_relaxed);
+}
+
 Executor::Executor(ExecutionImage& image)
-    : image_(image), native_pages_(0x10000) {}
+    : image_(image), native_pages_(0x10000) {
+    if (const char* mode = std::getenv("NWIIU_NATIVE_CHAIN");
+        mode != nullptr && !dispatch_diagnostics_enabled()) {
+        const long value = std::strtol(mode, nullptr, 10);
+        native_chain_ = value < 0 ? 0 : (value > 2 ? 2 : static_cast<int>(value));
+    }
+}
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
-                               NativeThunk thunk) {
+                               NativeThunk thunk, NativeThunk block) {
     if (instruction_count == 0) {
         throw std::invalid_argument(
             "native thunk instruction count must be positive");
@@ -90,19 +175,64 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     }
     if ((address & 3) != 0) {
         unaligned_native_thunks_.insert_or_assign(
-            address, RegisteredNative{instruction_count, thunk});
+            address, RegisteredNative{instruction_count, thunk, nullptr});
         return;
     }
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
-    (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk};
+    (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk, block};
+}
+
+namespace {
+struct PatchBypass {
+    const CPUContext* cpu = nullptr;
+    uint32_t pc = 0;
+};
+thread_local PatchBypass t_patch_bypass;
+} // namespace
+
+void request_patch_bypass(const CPUContext& cpu, uint32_t pc) {
+    t_patch_bypass = {&cpu, pc};
+}
+
+bool consume_patch_bypass(const CPUContext& cpu, uint32_t pc) {
+    if (t_patch_bypass.cpu != &cpu || t_patch_bypass.pc != pc) {
+        return false;
+    }
+    t_patch_bypass = {};
+    return true;
+}
+
+namespace {
+std::string uncovered_patch_message(uint32_t address) {
+    char text[64];
+    std::snprintf(text, sizeof text, "%08X", address);
+    return std::string("native patch at ") + text +
+           " is not covered by the recompiled code: the generator emits patch "
+           "tests only at the hook addresses of the profile it was given "
+           "([hle_hooks]) that start a block. Regenerate with the profile that "
+           "names this hook.";
+}
+} // namespace
+
+void Executor::declare_patch_coverage(std::span<const uint32_t> addresses) {
+    std::set<uint32_t> coverage(addresses.begin(), addresses.end());
+    for (const uint32_t address : patched_addresses_) {
+        if (!coverage.contains(address)) {
+            throw std::runtime_error(uncovered_patch_message(address));
+        }
+    }
+    patch_coverage_ = std::move(coverage);
 }
 
 void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if ((address & 3) != 0) {
         throw std::invalid_argument("patch address must be word aligned");
+    }
+    if (patch_coverage_ && !patch_coverage_->contains(address)) {
+        throw std::runtime_error(uncovered_patch_message(address));
     }
     if (!patched_addresses_.insert(address).second) {
         throw std::invalid_argument("patch address already registered");
@@ -111,13 +241,43 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
-    (*page)[(address & 0xFFFF) >> 2] = {1, thunk};
+    (*page)[(address & 0xFFFF) >> 2] = {1, thunk, nullptr};
 }
 
 void Executor::register_hle(uint32_t address, HleHandler handler) {
     if (!hle_handlers_.emplace(address, std::move(handler)).second) {
         throw std::invalid_argument("HLE address already registered");
     }
+}
+
+// gx2lean NWIIU_GX2_LEAN=import: direct-mapped, per host thread cache of the
+// two map lookups. Both maps only grow (entries are never erased, std::map
+// nodes never move), so a slot stays valid while both sizes are unchanged;
+// any registration invalidates every slot, misses included.
+void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
+                                    const HleHandler*& handler) const {
+    struct Slot {
+        uint64_t owner = 0;  // Executor::import_cache_id_
+        uint32_t pc = 1;  // never a guest pc (pcs are word aligned)
+        size_t imports = 0, handlers = 0;
+        const ImportTarget* import = nullptr;
+        const HleHandler* handler = nullptr;
+    };
+    static thread_local std::array<Slot, 1024> slots;
+    Slot& slot = slots[(pc >> 2) & (slots.size() - 1)];
+    const size_t imports = image_.imports.size();
+    const size_t handlers = hle_handlers_.size();
+    if (slot.owner != import_cache_id_ || slot.pc != pc || slot.imports != imports ||
+        slot.handlers != handlers) {
+        slot = Slot{import_cache_id_, pc, imports, handlers, nullptr, nullptr};
+        if (const auto found = image_.imports.find(pc); found != image_.imports.end()) {
+            slot.import = &found->second;
+            if (const auto h = hle_handlers_.find(pc); h != hle_handlers_.end())
+                slot.handler = &h->second;
+        }
+    }
+    import = slot.import;
+    handler = slot.handler;
 }
 
 size_t Executor::trace_enter(uint32_t address, uint32_t thread_id,
@@ -200,8 +360,8 @@ void Executor::step(CPUContext& cpu) {
         case 31: // ps_nmadd
             break;
         default:
-            if (xo == 26 && instruction.ra() == 0) { // ps_rsqrte
-                break;
+            if ((xo == 26 || xo == 24) && instruction.ra() == 0) {
+                break;  // ps_rsqrte / ps_res
             }
             if (xo == 32) { // ps_cmpo0
                 if ((instruction.rt() & 3) != 0) {
@@ -276,18 +436,15 @@ void Executor::step(CPUContext& cpu) {
         }
         break;
     case 57:
-        if (instruction.ra() == 0 || instruction.ps_i() != 0) {
+        if (instruction.ra() == 0) {
             unsupported(pc, "reserved paired-single update load form");
         }
         break;
     case 56:
     case 60:
-        if (instruction.ps_i() == 1 || instruction.ps_i() > 5) {
-            unsupported(pc, "unsupported paired-single GQR index");
-        }
-        break;
+        break;  // any GQR: type and scale come from cpu.gqr
     case 61:
-        if (instruction.ra() == 0 || instruction.ps_i() != 0) {
+        if (instruction.ra() == 0) {
             unsupported(pc, "reserved paired-single update store form");
         }
         break;
@@ -437,13 +594,9 @@ void Executor::step(CPUContext& cpu) {
         if (xo == 1014 && instruction.rt() != 0) {
             unsupported(pc, "reserved dcbz field");
         }
-        if (xo == 339 && instruction.spr() != 8 &&
-            instruction.spr() != 9) {
-            unsupported(pc, "unsupported SPR");
-        }
-        if (xo == 467 && instruction.spr() != 8 &&
+        if ((xo == 339 || xo == 467) && instruction.spr() != 8 &&
             instruction.spr() != 9 &&
-            (instruction.spr() < 898 || instruction.spr() > 901)) {
+            !ppc::spr_is_gqr(instruction.spr())) {
             unsupported(pc, "unsupported SPR");
         }
         if (xo == 597 &&
@@ -553,6 +706,8 @@ void Executor::step(CPUContext& cpu) {
                           instruction.rb());
         } else if (xo == 26) {
             ppc::ps_rsqrte(cpu, instruction.rt(), instruction.rb());
+        } else if (xo == 24) {
+            ppc::ps_res(cpu, instruction.rt(), instruction.rb());
         } else if (instruction.xo5() == 25) {
             ppc::ps_mul(cpu, instruction.rt(), instruction.ra(),
                         instruction.frc());
@@ -1168,6 +1323,112 @@ ExecutionStop Executor::run(CPUContext& cpu, uint64_t max_instructions) {
     return stop;
 }
 
+// cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
+// without the diagnostic preamble of a full run_slice iteration. Every test the
+// full iteration makes before a native dispatch is made here in the same order
+// (running, budget, registered native, patch bypass, block fits); anything
+// else (import, interpreter fallback, unaligned pc, pending bypass, a dispatch
+// that made no progress) returns to run_slice, which decides exactly as before.
+// So instruction_count at every block boundary and every slice end is
+// unchanged. Callers hold the GuestFault try region.
+void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
+                             uint64_t& dispatches) {
+    const PatchBypass& bypass = t_patch_bypass;
+    const bool direct = native_chain_ >= 2;
+    GuestMemory& memory = image_.memory;
+    // pm19 NWIIU_LEAN_IMPORT: an import call is handled in this loop with the
+    // same steps, in the same order, as the full run_slice iteration makes for
+    // it when every per-dispatch diagnostic is off (running, budget, lookup,
+    // gate, handler, action, return through lr). Anything else (no handler,
+    // unaligned pc, the interpreter) still returns to run_slice.
+    // One import call. True = handled and returned through lr (keep going);
+    // false = not handled here (nothing was touched) or the action ends the
+    // slice (t_lean_import_pending set, cpu.pc still the import).
+    const auto lean_import_call = [this](CPUContext& cpu) -> bool {
+        const ImportTarget* import_target = nullptr;
+        const HleHandler* import_handler = nullptr;
+        if (gx2lean::on(gx2lean::kImport)) {
+            lookup_import_cached(cpu.pc, import_target, import_handler);
+        } else if (const auto import = image_.imports.find(cpu.pc);
+                   import != image_.imports.end()) {
+            import_target = &import->second;
+            if (const auto handler = hle_handlers_.find(cpu.pc);
+                handler != hle_handlers_.end()) {
+                import_handler = &handler->second;
+            }
+        }
+        if (import_target == nullptr || import_handler == nullptr) {
+            return false;
+        }
+        cpu.current_instruction.reset();
+        ++t_lean_import_calls;
+        HleAction action;
+        {
+            struct Gate {
+                HleGate* gate;
+                explicit Gate(HleGate* g) : gate(g) {
+                    if (gate != nullptr) gate->enter();
+                }
+                ~Gate() {
+                    if (gate != nullptr) gate->leave();
+                }
+            } gate{hle_gate_};
+            framecost::census_hit(cpu.lr);
+            action = (*import_handler)(cpu, image_.memory);
+        }
+        if (!cpu.running || action == HleAction::exit) {
+            cpu.running = false;
+            t_lean_import_pending = 1;
+            return false;
+        }
+        if (action == HleAction::reschedule) {
+            t_lean_import_pending = 2;
+            return false;
+        }
+        cpu.pc = cpu.lr;
+        return true;
+    };
+    const bool imports = lean_import_enabled() && !trace_enabled_ &&
+                         lean_import_diag_clear();
+    while (cpu.running) {
+        const uint64_t count = cpu.instruction_count;
+        const uint32_t pc = cpu.pc;
+        if (count >= endpoint || (pc & 3) != 0) {
+            return;
+        }
+        const NativePage* page = native_pages_[pc >> 16].get();
+        if (page == nullptr) {
+            if (imports && lean_import_call(cpu)) continue;
+            return;
+        }
+        const RegisteredNative& next = (*page)[(pc & 0xFFFF) >> 2];
+        if (next.instruction_count == 0) {
+            if (imports && lean_import_call(cpu)) continue;
+            return;
+        }
+        if (next.instruction_count > endpoint - count ||
+            bypass.cpu != nullptr) {
+            return;
+        }
+        ++dispatches;
+        cpu.current_instruction.reset();
+        // The shard dispatcher's own entry tests for this block: a runtime
+        // patch in its range sends it back (the dispatcher returns), a hook
+        // address is a patch entry without `block`, and the relocated-word
+        // checks only apply without an executor.
+        if (direct && next.block != nullptr &&
+            !(g_patch_any &&
+              range_has_patch(pc, static_cast<uint32_t>(next.instruction_count)))) {
+            next.block(cpu, memory);
+        } else {
+            next.thunk(cpu, memory);
+        }
+        if (cpu.pc == pc && cpu.instruction_count == count) {
+            return;
+        }
+    }
+}
+
 ExecutionSlice Executor::run_slice(
     CPUContext& cpu, uint64_t absolute_instruction_endpoint) {
     return run_slice(cpu, absolute_instruction_endpoint, 0);
@@ -1201,16 +1462,53 @@ ExecutionSlice Executor::run_slice(
     // per block would bounce a cache line between host core threads.
     struct CountFlush {
         Executor& self;
+        const CPUContext& cpu;
+        uint32_t thread;
+        uint64_t start_instructions;
         uint64_t dispatches{};
         uint64_t fallbacks{};
+        uint64_t hle_calls{};   // cshotspot NWIIU_GUEST_CENSUS
+        uint64_t interp_steps{};
+        uint64_t gx2_ns{};
+        uint64_t hle_other_ns{};
         ~CountFlush() {
             self.native_dispatch_count_.fetch_add(dispatches,
                                                   std::memory_order_relaxed);
             self.native_fallback_count_.fetch_add(fallbacks,
                                                   std::memory_order_relaxed);
+            if (framecost::guest_census_on()) {
+                framecost::guest_census().add(
+                    thread, {cpu.instruction_count - start_instructions,
+                             dispatches, fallbacks, hle_calls, interp_steps,
+                             1, gx2_ns, hle_other_ns});
+            }
         }
-    } counts{*this};
+    } counts{*this, cpu, active_thread, cpu.instruction_count};
+    framecost::PcSampleScope sample_scope;
+    struct HostPcThread {  // cshotspot NWIIU_HOSTPC_SAMPLE: tag samples with the guest thread
+        bool on;
+        HostPcThread(uint32_t thread) : on(hostpc::configured()) {
+            if (on) hostpc::current_guest_thread().store(thread, std::memory_order_relaxed);
+        }
+        ~HostPcThread() {
+            if (on) hostpc::current_guest_thread().store(0, std::memory_order_relaxed);
+        }
+    } host_pc_thread{active_thread};
+    // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts (runtime/exec_profile.h).
+    static execprofile::ExecProfile* const exec_profile = execprofile::global();
+    // cschain F1: per-slice, so a test can flip the mode between slices.
+    const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
+                      !profile_opening && exec_profile == nullptr;
     while (true) {
+        // Enablement is process-cached; avoid the helper call and argument
+        // loads on every dispatched block when PC sampling is disabled.
+        if (sample_scope.enabled) {
+            framecost::pc_sample_target(cpu.pc, cpu.lr, active_thread);
+        }
+        if (exec_profile != nullptr) [[unlikely]] {
+            exec_profile->hit(cpu.pc);
+            exec_profile->maybe_write(execprofile::global_path());
+        }
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
                                       "guest requested exit", cpu));
@@ -1386,6 +1684,9 @@ ExecutionSlice Executor::run_slice(
                    found != unaligned_native_thunks_.end()) {
             native = &found->second;
         }
+        if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
+            native = nullptr;  // a hook handed this dispatch to the guest code
+        }
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
@@ -1395,6 +1696,20 @@ ExecutionSlice Executor::run_slice(
             cpu.native_executor = this;
             try {
                 native->thunk(cpu, image_.memory);
+                if (lean) {
+                    lean_dispatch(cpu, absolute_instruction_endpoint,
+                                  counts.dispatches);
+                    if (t_lean_import_pending != 0) {
+                        const uint8_t pending = t_lean_import_pending;
+                        t_lean_import_pending = 0;
+                        if (pending == 1) {
+                            return terminal(make_stop(
+                                StopCategory::guest_exit,
+                                "guest requested exit", cpu));
+                        }
+                        return {SliceCategory::reschedule, std::nullopt};
+                    }
+                }
             } catch (const GuestFault& fault) {
                 if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {
@@ -1456,14 +1771,24 @@ ExecutionSlice Executor::run_slice(
             ++counts.fallbacks;
         }
 
-        const auto import = image_.imports.find(cpu.pc);
-        if (import != image_.imports.end()) {
-            const auto handler = hle_handlers_.find(cpu.pc);
-            if (handler == hle_handlers_.end()) {
+        const ImportTarget* import_target = nullptr;
+        const HleHandler* import_handler = nullptr;
+        if (gx2lean::on(gx2lean::kImport)) {
+            lookup_import_cached(cpu.pc, import_target, import_handler);
+        } else if (const auto import = image_.imports.find(cpu.pc);
+                   import != image_.imports.end()) {
+            import_target = &import->second;
+            if (const auto handler = hle_handlers_.find(cpu.pc);
+                handler != hle_handlers_.end()) {
+                import_handler = &handler->second;
+            }
+        }
+        if (import_target != nullptr) {
+            if (import_handler == nullptr) {
                 auto stop = make_stop(StopCategory::missing_hle,
                                       "unimplemented Cafe import", cpu);
-                stop.module = import->second.module;
-                stop.symbol = import->second.symbol;
+                stop.module = (*import_target).module;
+                stop.symbol = (*import_target).symbol;
                 std::copy_n(cpu.gpr.begin() + 3, stop.argument_gprs.size(),
                             stop.argument_gprs.begin());
                 return terminal(std::move(stop));
@@ -1471,17 +1796,36 @@ ExecutionSlice Executor::run_slice(
             cpu.current_instruction.reset();
             struct GateScope {
                 HleGate* gate;
-                explicit GateScope(HleGate* g) : gate(g) {
-                    if (gate != nullptr) {
-                        gate->enter();
+                uint32_t pc, thread;
+                const ImportTarget& import;
+                bool profile;
+                uint64_t start{}, acquired{}, ownership{};
+                GateScope(HleGate* g, uint32_t address, uint32_t tid,
+                          const ImportTarget& target)
+                    : gate(g), pc(address), thread(tid), import(target),
+                      profile(g != nullptr && hle_time_profile::enabled()) {
+                    if (profile) start = hle_time_profile::now();
+                    if (gate != nullptr) gate->enter();
+                    if (profile) {
+                        acquired = hle_time_profile::now();
+                        ownership = hle_time_profile::ownership_time();
                     }
                 }
                 ~GateScope() {
-                    if (gate != nullptr) {
-                        gate->leave();
+                    uint64_t wall = 0, held = 0;
+                    if (profile) {
+                        wall = hle_time_profile::now() - acquired;
+                        held = hle_time_profile::ownership_time() - ownership;
+                    }
+                    if (gate != nullptr) gate->leave();
+                    if (profile) {
+                        static thread_local HleTimingTotals totals;
+                        totals.add(pc, thread, import, acquired-start, wall, held);
                     }
                 }
-            } gate_scope{hle_gate_};
+            } gate_scope{hle_gate_, cpu.pc, active_thread, (*import_target)};
+            ++counts.hle_calls;
+            framecost::census_hit(cpu.lr);  // NWIIU_IMPORT_CENSUS (off: one compare)
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
             {
@@ -1499,7 +1843,7 @@ ExecutionSlice Executor::run_slice(
                     };
                     static Counts counts;
                     const std::string key =
-                        import->second.module + "::" + import->second.symbol;
+                        (*import_target).module + "::" + (*import_target).symbol;
                     if (counts.map[key]++ == 0) {
                         std::fprintf(stderr, "IMPFIRST %s thread=%u lr=%08X insn=%llu\n",
                                      key.c_str(), active_thread, cpu.lr,
@@ -1508,10 +1852,43 @@ ExecutionSlice Executor::run_slice(
                 }
             }
             const size_t trace_slot =
-                trace_enter(cpu.pc, active_thread, import->second);
+                trace_enter(cpu.pc, active_thread, (*import_target));
             HleAction action;
+            // cshotspot NWIIU_GUEST_CENSUS: wall time inside the handler
+            struct HleTime {
+                uint64_t* total;
+                uint64_t t0;
+                ~HleTime() {
+                    if (total != nullptr) *total += framecost::now_ns() - t0;
+                }
+            } hle_time{nullptr, 0};
+            // gx2lean NWIIU_HLE_CENSUS: per-import wall + draw time inside
+            struct HleCensusScope {
+                uint32_t thread = 0, pc = 0;
+                const char* name = nullptr;
+                uint64_t t0 = 0, d0 = 0;
+                ~HleCensusScope() {
+                    if (name != nullptr)
+                        framecost::hle_census().add(thread, pc, name,
+                                                    framecost::now_ns() - t0,
+                                                    framecost::draw_ns_now() - d0);
+                }
+            } hle_census_scope;
+            if (framecost::hle_census_on()) {
+                hle_census_scope.thread = active_thread;
+                hle_census_scope.pc = cpu.pc;
+                hle_census_scope.name = (*import_target).symbol.c_str();
+                hle_census_scope.d0 = framecost::draw_ns_now();
+                hle_census_scope.t0 = framecost::now_ns();
+            }
+            if (framecost::guest_census_on()) {
+                hle_time.total = (*import_target).module == "gx2"
+                                     ? &counts.gx2_ns
+                                     : &counts.hle_other_ns;
+                hle_time.t0 = framecost::now_ns();
+            }
             try {
-                action = handler->second(cpu, image_.memory);
+                action = (*import_handler)(cpu, image_.memory);
             } catch (const GuestFault& fault) {
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));
@@ -1532,6 +1909,7 @@ ExecutionSlice Executor::run_slice(
         }
 
 
+        ++counts.interp_steps;
         try {
             step(cpu);
         } catch (const GuestFault& fault) {

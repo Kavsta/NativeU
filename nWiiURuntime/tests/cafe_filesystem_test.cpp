@@ -1,9 +1,13 @@
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/fs_read_bulk.h"
 #include "test_support.h"
 
 #include <array>
+#include <cstdlib>
+#include <vector>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -58,9 +62,10 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 28>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 29>
     kImports{{
         {"coreinit", "FSAddClient"},
+        {"coreinit", "FSChangeDir"},
         {"coreinit", "FSCloseDir"},
         {"coreinit", "FSCloseFile"},
         {"coreinit", "FSDelClient"},
@@ -296,8 +301,8 @@ void test_exact_imports_and_end_to_end_io() {
     test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1,
                                                1, content_handle, 0,
                                                kAllErrors}) == kPermission &&
-                      fixture.call("FSGetLastErrorCodeForViewer", {kClientA}) ==
-                          kErrorPermission,
+                      fixture.call("FSGetLastError", {kClientA}) == kErrorPermission &&
+                      fixture.call("FSGetLastErrorCodeForViewer", {kClientA}) == 0,
                   "content handle remains read-only");
     test::require(fixture.call("FSCloseFile", {kClientA, kCmdA,
                                                content_handle,
@@ -312,6 +317,29 @@ void test_exact_imports_and_end_to_end_io() {
                                                fixture.handle(),
                                                kAllErrors}) == kOk,
                   "case-insensitive content handle closes");
+
+    fixture.string(kPath, "Common/test.bin");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                               kHandle, kAllErrors}) == kOk,
+                  "relative content path opens against client cwd");
+    fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+    fixture.string(kPath, "Common");
+    test::require(fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors}) == kOk,
+                  "relative chdir resolves against client cwd");
+    fixture.string(kPath, "test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "relative stat follows changed client cwd");
+    fixture.string(kPath, "/vol/content");
+    fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors});
+    test::require(fixture.call("FSGetCwd", {kClientA, kCmdA, kBuffer, 64,
+                                             kAllErrors}) == kOk &&
+                      fixture.guest_string(kBuffer) == "/vol/content/",
+                  "root chdir returns a slash-terminated cwd without dot");
+    fixture.string(kPath, fixture.guest_string(kBuffer) + "Common/test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "appending an asset to cwd preserves its directory boundary");
 
     fixture.string(kPath, "/vol/content/Common");
     test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle,
@@ -403,7 +431,8 @@ void test_path_validation_containment_and_deterministic_directories() {
                       *normalized == std::filesystem::weakly_canonical(
                                          tree.content / "Common" / "test.bin"),
                   "resolver normalizes within canonical content root");
-    const std::string nul_path{"/vol/content/Common/test.bin\0/escape", 43};
+    constexpr char kNulPath[] = "/vol/content/Common/test.bin\0/escape";
+    const std::string nul_path{kNulPath, sizeof(kNulPath) - 1};  // 36 bytes, NUL inside
     test::require(!fixture.filesystem.resolve_content_path(nul_path),
                   "resolver seam rejects embedded NUL");
     test::require(!fixture.filesystem.resolve_content_path(
@@ -696,7 +725,152 @@ void test_modes_save_absence_state_and_exception_translation() {
 }
 } // namespace
 
+// review round 1: a multi-chunk read (> 1 MiB) through the real FSReadFile
+// handler on arena guest memory: bulk on copies in 1 MiB validated chunks
+// (3 for 2.5 MiB + 17 bytes), bulk off byte by byte; same guest bytes, same
+// count, and a read past the end stops at the end of the file.
+void test_bulk_read_multi_chunk() {
+    TempTree tree;
+    constexpr uint32_t kBig = 0x20000000;
+    constexpr uint32_t kBigSize = 0x00300000;  // 3 MiB guest buffer
+    const size_t n = (size_t{5} << 19) + 17;    // 2.5 MiB + 17
+    std::string data(n, '\0');
+    uint32_t x = 12345;
+    for (auto& c : data) {
+        x = x * 1103515245u + 12345u;
+        c = static_cast<char>(x >> 24);
+    }
+    TempTree::write(tree.content / "Common" / "big.bin", data);
+    std::vector<std::vector<uint8_t>> images;
+    for (int bulk : {0, 1}) {
+        setenv("NWIIU_GMEM_FAST", "1", 1);  // arena memory: the bulk path can run
+        Fixture fixture(tree.title, tree.save);
+        unsetenv("NWIIU_GMEM_FAST");
+        fixture.image.memory.map(kBig, kBigSize, {true, true, false});
+        nwii::runtime::fsbulk::override_mode() = bulk;
+        fixture.initialize();
+        fixture.string(kPath, "/vol/content/Common/big.bin");
+        fixture.string(kMode, "rb");
+        test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors}) == kOk,
+                      "big file opens");
+        const auto h = fixture.handle();
+        const uint64_t before = nwii::runtime::fsbulk::bulk_chunks().load();
+        // ask for 3 MiB: the file ends first (short read)
+        test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBig, 1, kBigSize, h, 0, kAllErrors}) ==
+                          static_cast<int32_t>(n),
+                      "multi-chunk read returns the file size");
+        const uint64_t chunks = nwii::runtime::fsbulk::bulk_chunks().load() - before;
+        test::require(bulk ? chunks == 3 : chunks == 0, "bulk: three 1 MiB chunks; off: none");
+        std::vector<uint8_t> got(kBigSize);
+        fixture.image.memory.read_bytes(kBig, got, 0);
+        test::require(std::equal(data.begin(), data.end(), got.begin(),
+                                 [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; }),
+                      "guest bytes = file bytes");
+        test::require(std::all_of(got.begin() + static_cast<long>(n), got.end(), [](uint8_t b) { return b == 0; }),
+                      "nothing written past the end of the file");
+        images.push_back(std::move(got));
+        nwii::runtime::fsbulk::override_mode() = -1;
+    }
+    test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
+}
+
+void test_system_language_resource() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    constexpr std::string_view directory =
+        "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
+    const std::string path = std::string{directory} + "/language.txt";
+    fixture.string(kPath, directory);
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "system language directory is available");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "system directory stat");
+    test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle,
+                                             kAllErrors}) == kOk,
+                  "SDK probes the system language directory");
+    const auto directory_handle = fixture.handle();
+    test::require(fixture.call("FSReadDir", {kClientA, kCmdA, directory_handle,
+                                             kBuffer, kAllErrors}) == kOk &&
+                      fixture.guest_string(kBuffer + 0x64) == "language.txt",
+                  "system directory exposes its language file");
+    test::require(fixture.call("FSCloseDir", {kClientA, kCmdA, directory_handle,
+                                              kAllErrors}) == kOk,
+                  "system language directory closes normally");
+
+    fixture.string(kPath, path);
+    fixture.string(kMode, "r");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                              kHandle, kAllErrors}) == kOk,
+                  "SDK can open its language table");
+    const auto handle = fixture.handle();
+    test::require(fixture.call("FSGetStatFile", {kClientA, kCmdA, handle, kStat,
+                                                 kAllErrors}) == kOk,
+                  "system language handle supports stat");
+    require_stat(fixture, kStat, 0x01000000, 0444, 72, "language file stat");
+    test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 512,
+                                              handle, 0, kAllErrors}) == 72,
+                  "language file returns its exact length");
+    test::require(fixture.guest_string(kBuffer).starts_with("\"ja\",\n\"en\",\n"),
+                  "Cafe language index 1 resolves to English");
+    test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 1,
+                                              handle, 0, kAllErrors}) == 0,
+                  "language file returns EOF after its last entry");
+    test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1,
+                                               handle, 0, kAllErrors}) == kPermission,
+                  "system language handle is read-only");
+    test::require(fixture.call("FSCloseFile", {kClientA, kCmdA, handle,
+                                               kAllErrors}) == kOk,
+                  "system language file closes normally");
+}
+
+// tphd-render NWIIU_FS_EARLY_INIT: Twilight Princess HD adds its client, inits a
+// command block and opens InputMap_game.binput / los.bin before it calls
+// FSInit. Cemu treats the filesystem as initialised from the start; with the
+// gate the runtime does the same (read when the filesystem is constructed),
+// FSShutdown still tears it down and FSInit brings it back.
+void test_early_init_gate() {
+    TempTree tree;
+    test::require(!CafeFilesystem::early_init_enabled(nullptr) &&
+                      !CafeFilesystem::early_init_enabled("0") &&
+                      !CafeFilesystem::early_init_enabled("") &&
+                      CafeFilesystem::early_init_enabled("1"),
+                  "NWIIU_FS_EARLY_INIT parses like the other gates");
+    {
+        Fixture off(tree.title, tree.save);
+        test::require(!off.filesystem.initialized() &&
+                          off.call("FSAddClient", {kClientA, kAllErrors}) == kFatal,
+                      "gate off: client add before FSInit still fails");
+    }
+    setenv("NWIIU_FS_EARLY_INIT", "1", 1);
+    Fixture early(tree.title, tree.save);
+    unsetenv("NWIIU_FS_EARLY_INIT");
+    test::require(early.filesystem.initialized(), "gate on: initialised before FSInit");
+    early.call("FSInitCmdBlock", {kCmdA});
+    test::require(early.call("FSAddClient", {kClientA, kAllErrors}) == kOk,
+                  "gate on: client add before FSInit succeeds");
+    early.string(kPath, "/vol/content/Common/test.bin");
+    early.string(kMode, "r");
+    test::require(early.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle,
+                                            kAllErrors}) == kOk &&
+                      early.handle() != 0,
+                  "gate on: a content file opens before FSInit");
+    test::require(early.call("FSCloseFile", {kClientA, kCmdA, early.handle(),
+                                             kAllErrors}) == kOk,
+                  "gate on: and closes");
+    test::require(early.call("FSInit") == kOk &&
+                      early.call("FSAddClient", {kClientA, kAllErrors}) == kAlreadyOpen,
+                  "a later FSInit keeps the early client");
+    early.call("FSShutdown");
+    test::require(early.call("FSGetLastError", {kClientA}) == kErrorNotInit,
+                  "FSShutdown still uninitialises");
+    early.call("FSInit");
+    test::require(early.call("FSAddClient", {kClientA, kAllErrors}) == kOk,
+                  "FSInit after shutdown initialises again");
+}
+
 int main() {
+    test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
     test_path_validation_containment_and_deterministic_directories();
     test_typed_owned_monotonic_handles_and_client_errors();
@@ -704,4 +878,11 @@ int main() {
     test_save_write_preflights_entire_guest_buffer();
     test_save_init_dir_uses_declared_save_status();
     test_modes_save_absence_state_and_exception_translation();
+    test_early_init_gate();
+    // hitches NWIIU_FS_READ_BULK: the end-to-end reads give the same results
+    // with the bulk copy (1 MiB stream chunks, validated memcpy or fallback).
+    nwii::runtime::fsbulk::override_mode() = 1;
+    test_exact_imports_and_end_to_end_io();
+    nwii::runtime::fsbulk::override_mode() = -1;
+    test_bulk_read_multi_chunk();
 }

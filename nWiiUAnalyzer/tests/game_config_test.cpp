@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -143,9 +144,29 @@ void test_malformed_input_names_the_line() {
     test::require_throws(
         [] { parse_game_config("project_name = \"x\"\nbogus = 1\n"); },
         "unknown key", "unknown root keys are rejected");
+    {
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nkey_path = \"pm4_dl\"\n");
+        test::require(cfg.project_name == "x", "[shader_scan] table is accepted (read by the scanner)");
+    }
     test::require_throws(
         [] { parse_game_config("[nope]\n"); }, "unknown table",
         "unknown tables are rejected");
+    {  // csshaderlist: the runtime's [shader_list] table is skipped, not refused
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[shader_list]\nlist = \"configs/t/t.nwpl\"\ngates = \"raster,formats\"\n");
+        test::require(cfg.project_name == "x", "[shader_list] table is accepted (read by the runtime)");
+    }
+    {  // wiiusplit: [env_profile.<name>] tables are the runtime's (NWIIU_PROFILE rows)
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[env_profile.x-fast]\nbase = \"x\"\nNWIIU_A = \"1\"\n"
+            "[target]\ntitle_id = \"0005000010143600\"\n");
+        test::require(cfg.project_name == "x" && cfg.target.title_id == "0005000010143600",
+                      "[env_profile.*] tables are accepted (read by the runtime), later tables still parse");
+    }
+    test::require_throws(
+        [] { parse_game_config("[env_profile.x y]\n"); }, "unsupported character",
+        "an env_profile name is a bare key");
     test::require_throws(
         [] { parse_game_config("project_name = \"x\"\n[target]\nname = 5\n"); },
         "expected a quoted string", "type mismatch is rejected");
@@ -176,6 +197,86 @@ void test_load_reads_a_file_and_records_its_path() {
         [&] { nwiiu::analyzer::load_game_config(temp.path() / "missing"); },
         "cannot open config", "a missing profile is reported");
 }
+
+// The checked-in Color Splash profile (MACOS_BUILD.txt passes it to
+// nwiiu-recompile) must keep parsing and keep its identity fields.
+void test_checked_in_color_splash_profile_loads() {
+    const auto path =
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "color-splash.toml";
+    const GameConfig config = nwiiu::analyzer::load_game_config(path);
+    test::require(config.project_name == "Paper Mario: Color Splash",
+                  "color splash project name");
+    test::require(config.target_prefix() == "paper-mario-color-splash",
+                  "color splash target prefix matches the CMake prefix");
+    test::require(config.target.title_id == "000500001F600B00",
+                  "color splash title id");
+    test::require(!config.target.verifies_hash(),
+                  "color splash profile is permissive about the dump hash");
+    // One opt-in hook (NWIIU_HLE_LZ11): the inlined LZ11 loop of the resource
+    // loader. Its parameter list must survive the TOML string intact.
+    test::require(config.hle_hooks.size() == 1 &&
+                      config.hle_hooks.count(0x0233C76Cu) == 1 &&
+                      config.hle_hooks.at(0x0233C76Cu) ==
+                          "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"
+                          "exit=0233CB44)",
+                  "color splash names the LZ11 loop hook with its parameters");
+    // The standard generate command builds the chained, batch-accounted
+    // flavour the color-splash-fast profile uses (cscombo 2026-12-05).
+    test::require(config.generator_chain_blocks &&
+                      config.generator_batch_accounting,
+                  "color splash generates --chain-blocks --batch-accounting");
+}
+
+void test_generator_table_sets_option_defaults() {
+    const GameConfig plain = parse_game_config("project_name = \"p\"\n");
+    test::require(!plain.generator_chain_blocks &&
+                      !plain.generator_batch_accounting,
+                  "generator options default off");
+    const GameConfig on = parse_game_config(
+        "project_name = \"p\"\n[generator]\nchain_blocks = true\n"
+        "batch_accounting = false\n");
+    test::require(on.generator_chain_blocks, "chain_blocks parses");
+    test::require(!on.generator_batch_accounting, "batch_accounting parses");
+    test::require(!plain.generator_lean_guard && !on.generator_lean_guard,
+                  "lean_guard defaults off");
+    test::require(parse_game_config("project_name = \"p\"\n[generator]\n"
+                                    "lean_guard = true\n")
+                      .generator_lean_guard,
+                  "lean_guard parses");
+    test::require_throws(
+        [] {
+            parse_game_config(
+                "project_name = \"p\"\n[generator]\nchain = true\n");
+        },
+        "unknown [generator] key", "unknown generator keys are rejected");
+    test::require_throws(
+        [] {
+            parse_game_config(
+                "project_name = \"p\"\n[generator]\nchain_blocks = 1\n");
+        },
+        "expected true or false", "generator options are booleans");
+}
+// The checked-in Wind Waker HD profile must stay equal to the built-in default
+// (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.
+void test_checked_in_wwhd_profile_matches_builtin_target() {
+    const auto path =
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "wwhd-eu-v0.toml";
+    const GameConfig config = nwiiu::analyzer::load_game_config(path);
+    const auto& builtin = nwiiu::analyzer::kWwhdEuV0;
+    test::require(config.target_prefix() == "wwhd", "wwhd target prefix");
+    test::require(config.target.product_code == builtin.product_code,
+                  "wwhd product code");
+    test::require(config.target.title_id == builtin.title_id, "wwhd title id");
+    test::require(config.target.sha256 == builtin.sha256, "wwhd sha256");
+    test::require(config.target.entry_point == builtin.entry_point,
+                  "wwhd entry point");
+    test::require(config.hle_hooks.size() == 1 &&
+                      config.hle_hooks.at(0x0275F480u) == "Yaz0Decode",
+                  "wwhd Yaz0Decode hook");
+    test::require(!config.generator_chain_blocks &&
+                      !config.generator_batch_accounting,
+                  "wwhd keeps the plain generator output");
+}
 } // namespace
 
 int main() {
@@ -188,4 +289,7 @@ int main() {
     test_a_ghidra_exported_profile_loads();
     test_malformed_input_names_the_line();
     test_load_reads_a_file_and_records_its_path();
+    test_checked_in_color_splash_profile_loads();
+    test_checked_in_wwhd_profile_matches_builtin_target();
+    test_generator_table_sets_option_defaults();
 }
