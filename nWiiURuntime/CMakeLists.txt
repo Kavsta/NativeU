@@ -823,3 +823,8 @@ add_executable(native_edges_test tests/native_edges_test.cpp)
 target_link_libraries(native_edges_test PRIVATE nwiiu_runtime)
 target_include_directories(native_edges_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME native_edges_test COMMAND native_edges_test)
+
+add_executable(draw_census_test tests/draw_census_test.cpp)
+target_link_libraries(draw_census_test PRIVATE nwiiu_runtime)
+target_include_directories(draw_census_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME draw_census_test COMMAND draw_census_test)
