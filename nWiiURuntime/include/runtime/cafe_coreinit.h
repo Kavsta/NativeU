@@ -133,6 +133,14 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     // timeout 0 on a cleared event returns FALSE, a signal sets the value.
     // Off, such an event is a guest fault ("invalid event"), as before.
     bool event_lenient() const { return event_lenient_; }
+    // tpnfp NWIIU_WAIT_TIMEOUT_ABI (default ON, read per instance; =0 restores
+    // the old read): a 64-bit argument that follows one 32-bit argument is
+    // passed in r5:r6 (EABI odd-register pair; r4 is skipped), so
+    // OSWaitEventWithTimeout's OSTime and OSSwapAtomic64's value come from
+    // r5:r6. The old read took r4:r5: callers leave r4 as scratch, so a
+    // timeout-0 poll (the SDK's try-wait wrapper: r5 = r6 = 0) became a wait
+    // of (r4 << 32) ticks whenever r4 was not 0.
+    bool wait_timeout_abi() const { return pair_abi_; }
     // OSInitEvent(event, value, mode): the guest fields + fresh host waiter
     // bookkeeping (also used by nn_nfp's SetActivateEvent / SetDeactivateEvent).
     void init_event(uint32_t event, uint32_t value, uint32_t mode,
@@ -352,6 +360,10 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     uint32_t event_mode(uint32_t address, uint32_t pc) const;
     HleAction wait_event(CPUContext& cpu);
     HleAction wait_event_with_timeout(CPUContext& cpu);
+    // The 64-bit argument whose EABI pair starts at r<first> (odd), or the
+    // legacy pair one register lower with NWIIU_WAIT_TIMEOUT_ABI=0.
+    uint64_t pair_argument(const CPUContext& cpu, uint32_t first) const;
+    uint64_t wait_timeout_argument(const CPUContext& cpu) const;
     HleAction signal_event(CPUContext& cpu, bool all);
     static bool waiter_before(const MutexWaiter& left,
                               const MutexWaiter& right);
@@ -386,6 +398,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
     bool event_lenient_{};
+    bool pair_abi_{true};
     uint64_t lenient_event_uses_{};
     // tphd-hle (cafe_coreinit_extra.cpp): semaphores, condition variables,
     // thread sleep queues, locked cache, calendar time and thread control.
