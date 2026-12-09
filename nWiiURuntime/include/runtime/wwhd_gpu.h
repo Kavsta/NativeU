@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/pipeline_use_log.h"
 #include "runtime/frame_cost.h"
 #include "runtime/gpu_time.h"
 #include "runtime/compile_progress.h"
@@ -346,6 +347,14 @@ public:
 
     bool depth_supported() const {
         return depth_format_ != SDL_GPU_TEXTUREFORMAT_INVALID;
+    }
+
+    // zlists4: NWIIU_PIPELINE_USE_LOG=1 logs each distinct pipeline the render thread asks for.
+    void note_pipeline_use(const pipeuse::Key& pkey) {
+        if (!pipeuse::enabled() || progress::t_replay_thread) return;
+        if (pipeline_use_.note(pkey)) {
+            std::fprintf(stderr, "%s\n", pipeuse::format_line(pkey).c_str());
+        }
     }
 
     // Prewarm: build (and keep) the pipeline for a journal record. Safe from
@@ -2713,6 +2722,7 @@ private:
             return found != pipelines_.end() ? found->second : nullptr;
         };
         if (auto* hit = lookup()) {
+            note_pipeline_use(pkey);
             return hit;
         }
         if (shader_async::on_worker_flag()) {
@@ -2809,6 +2819,7 @@ private:
             std::lock_guard lock(pipelines_mutex_);
             if (const auto found = pipelines_.find(pkey);
                 found != pipelines_.end()) {
+                note_pipeline_use(pkey);
                 return found->second;
             }
         }
@@ -2818,6 +2829,7 @@ private:
             tail_cache != nullptr && tail_cache->hold_for_prewarm_tail()) {
             std::lock_guard lock(pipelines_mutex_);
             if (const auto found = pipelines_.find(pkey); found != pipelines_.end()) {
+                note_pipeline_use(pkey);
                 return found->second;
             }
         }
@@ -3202,6 +3214,7 @@ private:
         if (result != pipeline) {
             SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
         }
+        note_pipeline_use(pkey);
         if (progress::log_live(live_compile.elapsed_ms()) &&
             !progress::t_replay_thread) {
             std::fprintf(stderr,
@@ -3242,6 +3255,7 @@ private:
     void* (*metal_texture_fn_)(SDL_GPUTexture*){};
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
+    pipeuse::UseLog pipeline_use_;  // zlists4: NWIIU_PIPELINE_USE_LOG
     using PipelineKey =
         std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
                    std::array<uint32_t, 7>>;
