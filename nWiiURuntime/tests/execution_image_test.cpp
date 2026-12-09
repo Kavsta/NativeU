@@ -107,9 +107,35 @@ void require_invalid(RpxImage rpx, const char* expected, const char* message) {
         [&] { (void)nwii::runtime::make_execution_image(rpx); }, expected,
         message);
 }
+
+void test_relocated_export_table_permissions() {
+    auto rpx = make_rpx();
+    constexpr uint32_t table = 0xC0000000;
+    const auto section = static_cast<uint32_t>(rpx.sections.size());
+    rpx.sections.push_back(
+        {section, ".fexports", nwiiu::analyzer::kShtRplExports,
+         nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfExec, table, 36,
+         36, 0, 0, 4, 0,
+         {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 24,
+          0, 0, 0, 0, 0, 0, 0, 0, 'b', 'o', 'o', 't', 0, 0, 0, 0,
+          0, 0, 0, 0}});
+    rpx.relocations.push_back(
+        {section, table + 8, nwiiu::analyzer::kRppcAddr32, 0, "boot", 0, kCode});
+
+    auto image = nwii::runtime::make_execution_image(rpx);
+    test::require(image.memory.read32(table, 0) == 1 &&
+                      image.memory.read32(table + 8, 0) == kCode &&
+                      image.memory.read8(table + 24, 0) == 'b',
+                  "the export table preserves names and relocates addresses");
+    test::require_throws([&] { image.memory.write32(table + 8, 0, 0); },
+                         "permission", "guest writes to exports are refused");
+    test::require_throws([&] { (void)image.memory.fetch32(table); },
+                         "permission", "guest execution of exports is refused");
+}
 } // namespace
 
 int main() {
+    test_relocated_export_table_permissions();
     auto image = nwii::runtime::make_execution_image(make_rpx());
     test::require(image.memory.read32(kData, 0) == kTarget,
                   "ADDR32 materialized");

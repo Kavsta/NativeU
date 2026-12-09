@@ -15,7 +15,8 @@ bool is_mapped_section(const nwiiu::analyzer::Section& section) {
            section.decompressed_size != 0 &&
            (section.type == nwiiu::analyzer::kShtProgbits ||
             section.type == nwiiu::analyzer::kShtNobits ||
-            section.type == nwiiu::analyzer::kShtRplImports);
+            section.type == nwiiu::analyzer::kShtRplImports ||
+            section.type == nwiiu::analyzer::kShtRplExports);
 }
 struct SdaRelocation {
     uint32_t base;
@@ -79,15 +80,18 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
         if (!is_mapped_section(section)) {
             continue;
         }
+        // The execute flag on an export table identifies function exports.
+        const bool export_table = section.type == nwiiu::analyzer::kShtRplExports;
         const MemoryPermissions permissions{
             true,
-            section.type == nwiiu::analyzer::kShtRplImports ||
-                (section.flags & nwiiu::analyzer::kShfWrite) != 0,
-            (section.flags & nwiiu::analyzer::kShfExec) != 0};
-        if (section.type == nwiiu::analyzer::kShtProgbits) {
+            !export_table && (section.type == nwiiu::analyzer::kShtRplImports ||
+                              (section.flags & nwiiu::analyzer::kShfWrite) != 0),
+            !export_table && (section.flags & nwiiu::analyzer::kShfExec) != 0};
+        if (section.type == nwiiu::analyzer::kShtProgbits || export_table) {
             if (section.data.size() != section.decompressed_size) {
-                throw std::runtime_error(
-                    "PROGBITS initial data size mismatch");
+                throw std::runtime_error(export_table
+                    ? "export table initial data size mismatch"
+                    : "PROGBITS initial data size mismatch");
             }
             image.memory.map(section.address, section.decompressed_size,
                              permissions, section.data);
