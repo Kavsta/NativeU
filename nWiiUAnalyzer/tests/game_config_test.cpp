@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -198,11 +199,30 @@ void test_load_reads_a_file_and_records_its_path() {
         "cannot open config", "a missing profile is reported");
 }
 
+// Title configs are per-game data: the generic line holds configs/generic.toml,
+// a game branch adds its configs/<title>.toml. A check of a title whose config
+// is not in this checkout prints SKIP instead of failing.
+bool title_config_present(const std::filesystem::path& path) {
+    if (std::filesystem::exists(path)) return true;
+    std::printf("SKIP %s: per-game data, not in this checkout\n",
+                path.filename().string().c_str());
+    return false;
+}
+
+// The generic template stays a loadable, unpinned profile.
+void test_generic_template_loads() {
+    const GameConfig config = nwiiu::analyzer::load_game_config(
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "generic.toml");
+    test::require(config.project_name == "Generic Wii U Title", "generic project name");
+    test::require(config.hle_hooks.empty(), "generic profile pins no HLE hooks");
+}
+
 // The checked-in Color Splash profile (MACOS_BUILD.txt passes it to
 // nwiiu-recompile) must keep parsing and keep its identity fields.
 void test_checked_in_color_splash_profile_loads() {
     const auto path =
         std::filesystem::path(NWIIU_CONFIGS_DIR) / "color-splash.toml";
+    if (!title_config_present(path)) return;
     const GameConfig config = nwiiu::analyzer::load_game_config(path);
     test::require(config.project_name == "Paper Mario: Color Splash",
                   "color splash project name");
@@ -261,6 +281,7 @@ void test_generator_table_sets_option_defaults() {
 void test_checked_in_wwhd_profile_matches_builtin_target() {
     const auto path =
         std::filesystem::path(NWIIU_CONFIGS_DIR) / "wwhd-eu-v0.toml";
+    if (!title_config_present(path)) return;
     const GameConfig config = nwiiu::analyzer::load_game_config(path);
     const auto& builtin = nwiiu::analyzer::kWwhdEuV0;
     test::require(config.target_prefix() == "wwhd", "wwhd target prefix");
@@ -289,6 +310,7 @@ int main() {
     test_a_ghidra_exported_profile_loads();
     test_malformed_input_names_the_line();
     test_load_reads_a_file_and_records_its_path();
+    test_generic_template_loads();
     test_checked_in_color_splash_profile_loads();
     test_checked_in_wwhd_profile_matches_builtin_target();
     test_generator_table_sets_option_defaults();

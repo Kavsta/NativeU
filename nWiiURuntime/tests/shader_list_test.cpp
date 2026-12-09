@@ -125,8 +125,13 @@ void S1_profile_section_and_precedence() {
           "S1 a missing list file is not exported");
     check(!decide("1", nullptr, std::nullopt, true).set_list, "S1 no section: nothing");
 #ifdef NWIIU_REPO_DIR
-    // the shipped Color Splash profile: both sections parse, paths in the repo
+    // the shipped Color Splash profile: both sections parse, paths in the repo.
+    // Title data is per-game: a checkout without the Color Splash config skips this.
     const std::filesystem::path real_toml = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash.toml";
+    if (!std::filesystem::exists(real_toml)) {
+        std::printf("SKIP S1 configs/color-splash.toml: per-game data, not in this checkout\n");
+        return;
+    }
     const auto real = load_shader_list(real_toml);
     check(real.error.empty() && real.shader_list &&
               real.shader_list->list == std::filesystem::path(NWIIU_REPO_DIR) /
@@ -634,6 +639,10 @@ void S2_card_progress_monotonic() {
 void S5_shipped_prewarm_data_consistent() {
 #ifdef NWIIU_REPO_DIR
     const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
+    if (!std::filesystem::exists(dir / "color-splash.nwpl")) {
+        std::printf("SKIP S5 configs/color-splash: per-game data, not in this checkout\n");
+        return;
+    }
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&

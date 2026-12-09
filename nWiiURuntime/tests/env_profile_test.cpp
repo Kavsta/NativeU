@@ -6,6 +6,7 @@
 #include "runtime/msl_convert.h"
 #include "test_support.h"
 
+#include <cstdio>
 #include <cstdlib>
 
 #include <filesystem>
@@ -32,6 +33,15 @@ bool has(const Vars& v, const char* k, const char* val) {
             return true;
         }
     }
+    return false;
+}
+
+// Title configs are per-game data: the generic line holds configs/generic.toml,
+// a game branch adds its configs/<title>.toml. A check of a title whose config
+// is not in this checkout prints SKIP instead of failing.
+bool title_config_present(const char* file) {
+    if (std::filesystem::exists(std::filesystem::path(NWIIU_CONFIGS_DIR) / file)) return true;
+    std::printf("SKIP %s: per-game data, not in this checkout\n", file);
     return false;
 }
 
@@ -75,7 +85,9 @@ void test_color_splash() {
 // 30 fps pacing is part of every game profile; an explicit NWIIU_SWAP_PACE=0
 // (uncapped benchmarking) still wins because apply() never overrides.
 void test_swap_pace() {
+    const bool wwhd = title_config_present("wwhd-eu-v0.toml");
     for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        if (!wwhd && std::string(name).rfind("wwhd", 0) == 0) continue;
         test::require(has(profile_vars(name), "NWIIU_SWAP_PACE", "1"),
                       "profile enables NWIIU_SWAP_PACE");
     }
@@ -182,6 +194,9 @@ void test_metalfx_default() {
 }
 
 void test_wwhd() {
+    const auto cf = profile_vars("color-splash-fast");
+    test::require(has(cf, "NWIIU_GMEM_FAST", "1"), "color-splash-fast keeps GMEM_FAST");
+    if (!title_config_present("wwhd-eu-v0.toml")) return;
     const auto v = profile_vars("wwhd");
     test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
     test::require(has(v, "NWIIU_IDLE_SKIP", "1") && has(v, "NWIIU_SWKBD", "1") &&
@@ -200,8 +215,6 @@ void test_wwhd() {
         }
     }
     test::require(profile_vars("wwhd-slow").empty(), "unknown wwhd variant does nothing");
-    const auto cf = profile_vars("color-splash-fast");
-    test::require(has(cf, "NWIIU_GMEM_FAST", "1"), "color-splash-fast keeps GMEM_FAST");
 }
 
 void test_user_values_win() {
@@ -707,6 +720,7 @@ void test_title_profile_env() {
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
 // unchanged (names, values, order).
 void test_wwhd_rows_moved_unchanged() {
+    if (!title_config_present("wwhd-eu-v0.toml")) return;
     const std::string toml = std::string(NWIIU_CONFIGS_DIR) + "/wwhd-eu-v0.toml";
     Vars plain;
     for (const char* k : {"NWIIU_IDLE_SKIP", "NWIIU_SWAP_PACE", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT",
@@ -750,7 +764,9 @@ void test_checked_in_title_profiles_parse() {
                           "profile resolves: " + sec.name + " " + r.error);
         }
     }
-    test::require(files >= 2 && sections >= 2, "the configs directory holds the checked-in titles");
+    // configs/generic.toml is always there; titles come with their game branch.
+    test::require(files >= 1, "the configs directory holds the generic template and the checked-in titles");
+    std::printf("checked-in title configs: %zu file(s), %zu profile section(s)\n", files, sections);
 }
 
 // The shared base guards Paper Mario: gates that came with the other bring-ups
