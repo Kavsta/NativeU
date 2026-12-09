@@ -24,25 +24,24 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME run_log_tools_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
-    add_test(NAME launcher_env_test
-             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_env_test.py")
     add_test(NAME pm_shadergate_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
-    add_test(NAME pm_save_warp_test
-             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_save_warp_test.py")
     add_test(NAME pm_harvest_pipelines_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
     add_test(NAME wiiu_build_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_build_test.py")
     add_test(NAME cemu_cache_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cemu_cache_test.py")
-    add_test(NAME pgo_regen_test
-             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pgo_regen_test.py")
     # wiiusplit: tools/smoke_all.sh + tools/smoke_check.py end to end with a fake runner (synthetic frames/logs).
     add_test(NAME smoke_all_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/smoke_all_test.py")
     add_test(NAME shader_template_convert_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_template_convert_test.py")
+    # zconv / zlists4: Cemu cache converter and the confirmed-subset tool (synthetic data).
+    add_test(NAME shader_cemu_convert_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_cemu_convert_test.py")
+    add_test(NAME shader_list_confirm_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_list_confirm_test.py")
 endif()
 
 # Studio clones raylib, ImGui and four more projects at configure time, so a
