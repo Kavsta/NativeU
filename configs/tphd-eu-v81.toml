@@ -1,0 +1,189 @@
+# The Legend of Zelda: Twilight Princess HD (Wii U, EU, WUP-P-AZAP, title version 81) game profile.
+#
+# Third profile on the generic runtime (after Color Splash and Wind Waker HD). Started from the
+# WWHD profile; game-specific behaviour belongs here or behind an NWIIU_* gate, never hard-coded
+# in the runtime. The hash pins the main RPX of the EU v81 dump (code/<main>.rpx); the entry point
+# is adopted from the image.
+project_name  = "Twilight Princess HD"
+target_prefix = "tphd"
+
+[target]
+product_code = "WUP-P-AZAP"
+title_id     = "000500001019E600"
+sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
+
+# Runtime environment: NWIIU_PROFILE=tphd with NWIIU_TITLE_CONFIG=<this file> exports the rows of
+# [env_profile.tphd] below (until 2026-12-08 they were compiled into env_profile.h; same rows,
+# same order); variables you set yourself are never overridden. See docs/games/tphd-bringup.md.
+
+[generator]
+# Chained code flavour (tphd-perf 2026-12-08, as Color Splash): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (set by NWIIU_PROFILE=tphd); a runner generated
+# without them still works (the two switches then act as =1 / do nothing). Box 3 A/B on one
+# chained binary, chain switches off -> on: render thread 32.1 -> 21.1 ms/frame at the title
+# attract scene (~20M guest instructions/frame), 19.6 -> 13.7 ms on the loading screen.
+# `--no-chain-blocks --no-batch-accounting --no-lean-guard` generates the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Static shader scanner (nwiiu_shader_scan; tphd-gx2 2026-12-07). The game keeps its
+# GX2 shaders in gzip-wrapped resource packs (content/Shaders.pack.gz) whose stages
+# are plain GX2 shader structs. Offline: 1567/1567 PS + 1567/1567 VS translate and all
+# 3147 stages compile to MSL. rpx_gfd (tphd-play2 2026-12-08) adds the 16 shaders embedded in the RPX data:
+# the game submits one of them (a vertex program with no vertex inputs) in the Ordon route, and without
+# it that pipeline was an unresolved list record + one live compile.
+[shader_scan]
+containers = ["gfd", "rpx_gfd"]
+roots = ["content"]
+compression = ["gzip", "none"]
+extensions = ["pack", "gsh"]
+key_path = "gx2_struct"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+# Shipped pipeline list (csshaderlist S1-S5, tphd-play 2026-12-08): keys + pipeline state only, no shader
+# data. Harvested with tools/pm_harvest_pipelines.sh (PM_PROFILE=tphd); used when NWIIU_SHADER_LIST=1.
+# zlists 2026-12-08 round 2 (zlists3): 524 records / 379 vertex signatures / 0 register variants = the control route +
+# one run per community save point (all 23 saves: chapters 1-21 incl. 11_1 / 11_2 and the 100 % save) + the attract demo,
+# harvested with the final profile rows (ROP_BLEND, POLY_OFFSET=2, INSTANCING / INSTANCE_FETCH / VTX_RANGE, CONTEXT_REGS
+# post-library context state: these change pipeline keys; the stage keys are unchanged). All resolve on a fresh machine
+# through the first-launch scan.
+# zconv5 2026-12-09 hybrid: the 524 harvested records + 1306 records converted from the community Cemu shader / pipeline
+# cache of the EU release (chriztr/cemu_shader_and_pipeline_caches, a player-contributed collection; only hashes and
+# register-derived key words are kept, no shader data), converted by tools/shader_cemu_convert.py (legacy pipeline hash,
+# canonical fetch, depth-unit poly offset): 1830 records / 1217 vertex signatures, check 0 unresolved, 89 % of our
+# harvested identities reproduced exactly, gates 0 live compiles on route + 3 saves.
+[shader_list]
+list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
+signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
+gates      = "raster,formats"
+allow      = "configs/tphd-eu-v81/live-allow.tsv"
+
+# NWIIU_PROFILE=tphd (rows moved unchanged from the zelda line's env_profile.h, 73b0f06 + 6dbbccd).
+[env_profile.tphd]
+# tphd 2026-12-07 (box 3 bring-up runs): the wwhd rendering gates as the starting point ...
+NWIIU_IDLE_SKIP = "1"
+NWIIU_SWAP_PACE = "1"
+NWIIU_SWKBD = "1"
+NWIIU_POS_INVARIANT = "1"
+NWIIU_TEX_SRGB = "1"
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+# ... plus what TPHD needs to boot: PACE_VSYNC_SLEEP (the render thread at priority 16 never
+# blocks otherwise and the loader threads at 17 on the same core never run: boot screen stuck),
+# ALARM_FIRE (boot spins until its periodic alarm fires) and EABI_STACK_ARGS (import arguments
+# 9+ at r1+8: stencil ops, polygon-offset enables).
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_ALARM_FIRE = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+# tphd-render 2026-12-08 (box 3 runs d1-d8): without the validated 11-25 correctness set the
+# title attract scene drew its terrain/cliffs flat white and magenta (the TEV-port terrain pixel
+# shaders read the wrong VS outputs and saturated), the title logo as a pale quad, no depth
+# attachment and no colour masks, depth sampled from guest RAM. With these 18 gates the attract,
+# logo and title render like the console; render targets stay on the GPU (loading screen
+# 11 -> 25 fps, attract 13 -> 20 fps). LATTE_TRIG_TURNS / INSTANCE_FETCH / MRT_BLEND made no
+# visible difference and stay out; SHADER_ASYNC stays out so a cold cache never skips draws.
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+# tphd-ingame 2026-12-08: Latte's legacy MUL / MULADD give 0 for 0 * inf. The GX light loop of
+# the map shaders normalises unused lights (colour 0, attenuation 0): IEEE 0 * inf = NaN wipes
+# the lit vertex colour, so the Ordon forest / cliffs / spring water came out black (only fog
+# left) and the attract god rays were missing. With it swap 3240 matches Cemu (MAD 0.97/255,
+# was 10.7). Earlier "no difference" A/Bs ran stale IEEE stages (stage cache key lacked the gate).
+NWIIU_MUL_NONIEEE = "1"
+# tphd-ingame: the map widget (GamePad map, TV minimap) draws its outlines as line lists;
+# skipped they were missing (box 3 v1: outlines as in Cemu's pass dump of the widget).
+NWIIU_PRIM_LINES = "1"
+# tphd-render: the game's SDK PAD library polls the legacy serial interface; without the SI
+# model every GameCube port looks connected and port 3 (the debug pad) turns the JUTProcBar
+# meter on (runtime/legacy_si.h).
+NWIIU_SI_MODEL = "1"
+# tphd-render: the game opens InputMap_game.binput (its controller mapping) and los.bin before
+# FSInit; Cemu treats the filesystem as initialised from the start (cafe_filesystem.h).
+NWIIU_FS_EARLY_INIT = "1"
+# zshaders2 2026-12-08: the game never initialises its amiibo activate event (nn_nfp does that on the
+# console) and polls it once a quest log is loaded: every save load faulted at swap ~2527.
+# EVENT_LENIENT (Cemu's tag-free event semantics, logged) is the net for other untagged events.
+NWIIU_NFP_EVENT_INIT = "1"
+NWIIU_EVENT_LENIENT = "1"
+NWIIU_GPU_BATCH = "2"
+# tphdgfx 2026-12-08: real-time character shadows. The game ORs its shadow casters into one
+# texture (CB ROP3 0xEE, one colour channel per caster group) and re-draws the ground under
+# each shadow with GX2 polygon offset. Without these two the casters overwrote each other
+# (Metal has no logic ops: copy) and the receivers z-fought with the ground: shadows missing,
+# cut, blocky or striped. With them they match Wii U hardware captures (whole solid
+# silhouettes; Cemu on MoltenVK has no logic ops and shows the copy look). POLY_OFFSET=2 = the
+# constant in the D24S8 depth buffer's own units (=1 treats every format as D16: 256x too much
+# bias here). Both change pipeline keys only (blend word / depth-bias words), not stage keys.
+NWIIU_ROP_BLEND = "1"
+NWIIU_POLY_OFFSET = "2"
+# tphdgfx: a Wii U Pro Controller on KPAD channel 0 (USER 12-08: easier to control; TV-only
+# play, items and menus on the TV). The host pad and pad scripts drive it: the game registers it
+# at boot (connect callback -> WPADProbe type 31), reads it from then on and preselects it at the
+# Controller Selection (A confirms, so the same pad scripts work in both modes); the GamePad
+# stays connected but idle. NWIIU_KPAD_PRO=0 = GamePad (as before).
+NWIIU_KPAD_PRO = "1"
+# zgfx2 2026-12-08: tall grass. The game keeps the GameCube grass system (dGrass_packet_c /
+# dFlower_packet_c) and draws each clump type as ONE instanced draw through its GX layer: vertex
+# stride 36 + a 68-byte per-clump instance stream, GX2DrawEx / GX2DrawIndexedEx numInstances =
+# visible clumps (exec profile z1: the draws ARE issued). Without these three the renderer read the
+# instance stream per vertex and drew one instance: no tall grass anywhere (Ordon fences / walls /
+# tree bases; Cemu and a Wii U capture show it). INSTANCE_FETCH = instance element for every vertex,
+# INSTANCING = CPU de-instancing of every instance (needs VTX_RANGE). z2: grass clumps where Cemu
+# has them, rest of the frame unchanged (PSNR 43 dB vs before, diffs only at the clumps); warm list
+# run 0 live translate / pipeline (no stage or pipeline key change).
+NWIIU_INSTANCE_FETCH = "1"
+NWIIU_INSTANCING = "1"
+NWIIU_VTX_RANGE = "1"
+# zgfx2 2026-12-09: ghosting. The post library runs in its own GX2 context (GX2SetContextState);
+# the console reloads that context's shadowed CB / DB / PA registers on the switch. Without the
+# shadowing the bloom passes inherited the last scene draw's blend (CB_COLOR_CONTROL blend on,
+# RGB-only mask), never replaced the bloom buffer, and bloom-apply added a picture from an
+# older camera shot every frame (save chp1 prison cutscene: wolf close-up overlaid with the cell
+# bars of the previous shot, Midna green and see-through; Cemu clean). CONTEXT_REGS = generic
+# tphdgfx d053f1b (gx2_context_regs_test). Changes pipeline keys (blend / mask words of the post
+# passes), not stage keys.
+NWIIU_CONTEXT_REGS = "1"
+# tphd-perf 2026-12-08 (box 3, census A/B on one binary): exact speed gates, render thread at
+# the title attract 104 -> 38 ms/frame. GMEM_FAST (frames identical), SURFACE_COPY_TABLE (depth
+# convert 16 -> 0.6 ms), SCAN_COPY_TABLE + SCAN_COPY_FAST (guest scan copy, byte-identical),
+# RT_SNAPSHOT_GPU (RT CPU snapshot as a GPU copy, draw 25 -> 3 ms), APERTURE_FAST (depth peek
+# 9 -> 0.6 ms).
+NWIIU_GMEM_FAST = "1"
+NWIIU_SURFACE_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_FAST = "1"
+NWIIU_RT_SNAPSHOT_GPU = "1"
+NWIIU_APERTURE_FAST = "1"
+# tphd-perf: the chained runner ([generator] above); render thread 32 -> 21 ms/frame at the
+# title. On a plain runner NATIVE_CHAIN=2 acts as 1 and BLOCK_CHAIN does nothing.
+NWIIU_NATIVE_CHAIN = "2"
+NWIIU_BLOCK_CHAIN = "1"
+# tphd-play2 2026-12-08: the shipped pipeline list ([shader_list] above) + first-launch scan + SPIR-V
+# optimiser cache, as the Color Splash profile; prewarm workers = every core. `=0` opts out; a title
+# config without a list = no-op. Gate (pm_shadergate, empty allowlist): cold + warm PASS, 148/148.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
