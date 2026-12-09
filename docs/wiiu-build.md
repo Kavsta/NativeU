@@ -2,6 +2,32 @@
 
 One standard builder for every title (PM, TPHD, WWHD). Generic tooling, no game content, no hosts stored in the repo.
 
+For a clean local build, run `tools/fresh-build-check.sh <repository> <branch> <new-directory>`.
+Set `WWHD_RPX` or `TPHD_RPX` to the absolute path to a matching EU executable to also compile the corresponding runner.
+For Color Splash, set `PM_RPX` and `PM_CONFIG` to the executable and the companion project's profile.
+Keep dumps and saves outside the source checkout.
+
+## Generate a native runner locally
+
+Build the [host tools](../README.md#build-the-host-tools) first and install SDL3.
+Run these commands from the repository root for Wind Waker HD EU v0.
+
+```sh
+rpx=/path/to/code/cking.rpx
+./build/nWiiURecomp/nwiiu-recompile --config configs/wwhd-eu-v0.toml \
+  "$rpx" "$PWD/build/export/wwhd"
+cmake -S . -B build/wwhd -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+  -DNWIIU_GENERATED_PROGRAM="$PWD/build/export/wwhd" -DNWIIU_GENERATED_PREFIX=wwhd
+cmake --build build/wwhd --target wwhd-native -j4
+NWIIU_PROFILE=wwhd-fast ./build/wwhd/wwhd-native "$rpx" \
+  --save-root "$HOME/nwiiu-saves/wwhd" --window
+```
+
+For Twilight Princess HD EU v81, use `code/Zelda.rpx`, the config
+`configs/tphd-eu-v81.toml`, the prefix `tphd`, and `NWIIU_PROFILE=tphd`.
+
 ## What it does
 
 1. Resolves a commit of this repo (`--ref`, default HEAD; the committed tree is built, not the working tree) and computes the sha256 manifest of its tree.
@@ -19,9 +45,10 @@ One standard builder for every title (PM, TPHD, WWHD). Generic tooling, no game 
 A title's shard objects (3000-5000 TUs, 20+ minutes) depend on the export and on the runtime headers that generated shard code includes
 (derived from the `#include \"runtime/...\"` strings the generator emits, plus their closure: executor.h, execution_image.h, cpu_context.h,
 memory.h, patch_guard.h, ppc_semantics*.h, batch_accounting.h, block_chain.h, env_cache.h, ...). The tool hashes exactly that plus an export
-fingerprint (`genid`). Runtime-only edits (renderer, shader, configs, tests, tools) and generator/analyzer edits never change it (a generator edit
-prints a NOTE that the export may be stale: regenerate it if the change affects generated code). If `genid` changes, the build REFUSES (exit 6)
-unless you pass `--allow-shard-rebuild`; the rebuild then runs in place (disk-neutral) and the new identity is recorded.
+fingerprint (`genid`). The fingerprint hashes the relative paths and bytes of the exported files, so a same-size edit changes the fingerprint.
+When the recorded generator or analyzer source hash changes, regenerate the export for the selected commit and pass `--export-current` on the next
+native build. A tools-only build leaves the recorded native identity alone. When the shard identity changes, pass `--allow-shard-rebuild`
+to rebuild the existing object directory.
 
 ## Build-Mac layout (`$HOME/wiiu/wb`, override with `WB_ROOT`)
 
@@ -54,5 +81,5 @@ Box 3 only needs `gzip`, `shasum` and free disk (its floor is `WB_FLOOR3_GB`, de
 Test sets: `full` (everything), `pm` (PM gates + renderer/shader/profile suites), `quick` (profile/list/gate scripts, ~1 s), `none`, `re:REGEX`.
 Quiet window: while `$HOME/wiiu/QUIET` exists on the build Mac (a perf run owns the box; put the owner and reason inside) every build job waits before touching anything (exit 13 after `WB_QUIET_WAIT` s, default 3600). Remove the file when done.
 Exit codes: 0 ok, 3 STOP/refused paths, 4 lock busy, 5 disk guard, 6 shard identity changed, 7 overlay verify failed, 8 configure, 9 build, 10 tests,
-11 export missing, 12 native build, 13 quiet window did not end. Never build by hand in these trees; do not make private copies of the source or build trees; to stop a
+11 export missing, 12 native build, 13 quiet window did not end, 14 generated export needs refresh. Never build by hand in these trees; do not make private copies of the source or build trees; to stop a
 running job create `$HOME/wiiu/wb/STOP`.

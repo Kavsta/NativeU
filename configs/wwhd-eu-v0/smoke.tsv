@@ -2,7 +2,7 @@
 # From the machine's WWHD save (label "wwhd"; never run in place) with tools/wwhd-pad-play1.txt: menus, the Outset
 # cutscenes and in-game control with Link walking (wwhd3 / wwhd4: HUD + control from swap ~3400, 30 fps chained).
 # One warm-up run (this build's shader cache), then the scored run: frame diff at swaps 512..3584 vs the local
-# goldens, fps, no crash. No shipped pipeline list yet, so no live-compile gate (gate -). blk_fail 1: WWHD runs
+# goldens, fps, no crash, and the live-compile gate for the shipped pipeline list. blk_fail 1: WWHD runs
 # match one golden exactly (candidate worst blk 3.2 of 8), and the NWIIU_TEX_ARRAY=0 regression only moves the
 # "Outset Island" title card (swap 1024 blk 13.3).
 # The runner needs the Wii U shared font on this machine: SMOKE_ARGS_WWHD_EU_V0="--shared-font <CafeStd.ttf>".
@@ -14,7 +14,7 @@ cap	170
 exit_swap	3600
 dumps	512:3584:512
 warmup	1
-gate	-
+gate	wwhd-eu-v0
 fps_from	1000
 fps_min	18
 fps_drop	3

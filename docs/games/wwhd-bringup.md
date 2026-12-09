@@ -9,10 +9,10 @@ own legally obtained dump.
 
 ## Build and run
 
-Build the toolchain as in `../../README.md`, then use `tools/build-wwhd-port.sh` /
-`[macOS build guide](../building/macos.md)` with `--config configs/wwhd-eu-v0.toml` and your own dump.
-Export the gates below before launching the runner. Scripted input is
-available through `NWIIU_PAD_SCRIPT=<file>`; sample scripts for WWHD are in
+Build the runner with `configs/wwhd-eu-v0.toml` and your own dump using the
+[native runner build guide](../wiiu-build.md). Launch with
+`NWIIU_PROFILE=wwhd-fast` to use the bundled pipeline list and performance gates.
+The profile applies the settings below. Sample scripts for `NWIIU_PAD_SCRIPT` are in
 `tools/wwhd-pad-*.txt` (input scripts only: swap number, buttons, frames).
 Script lines may hold the left stick as `<swap> LS:<x>:<y> <frames>`.
 
@@ -39,9 +39,10 @@ Speed set (frame-identical, cutscene 13.8 -> ~21+ fps):
 
 ## Shader list
 
-Follow the generic [shader list bring-up step](bringup-shader-list.md): harvest
-the WWHD journals into `configs/wwhd-eu-v0/` once the route is stable, then run
-the cold rehearsal and the live-compile gate.
+The `wwhd-fast` profile includes 12,873 pipeline records and 3,862 vertex
+signatures. The [profile](../../configs/wwhd-eu-v0.toml) records how they were
+collected. The smoke route checks live compiles against the title's allowlist.
+Use the [shader list guide](bringup-shader-list.md) when refreshing the list.
 
 ## What this branch adds on top of the shared base
 

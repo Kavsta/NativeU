@@ -8,6 +8,7 @@ regression (dark frames, crash, slow, live compile, missing exit swap, missing p
 titles without a runner on this machine SKIP, labels are never reused, plus unit cases of the spec parser, the BMP
 reader (24-bit bottom-up, 32-bit bit-field top-down) and the noise rule."""
 import os
+import shlex
 import shutil
 import stat
 import struct
@@ -118,8 +119,9 @@ def setup(tmp):
     write_exe(to, TIMEOUT)
     local = os.path.join(tmp, "machine.env")
     with open(local, "w") as f:
-        f.write("SMOKE_OUT=%s/out\nSMOKE_GOLDEN=%s/golden\nSMOKE_GAME_FAKE_A=%s\nSMOKE_EXE_FAKE_A=%s\n"
-                "SMOKE_SAVE_SLOT=%s\nSMOKE_FLOOR_GB=0\nSMOKE_TIMEOUT=%s\n" % (tmp, tmp, game, exe, save, to))
+        f.write("SMOKE_OUT=%s\nSMOKE_GOLDEN=%s\nSMOKE_GAME_FAKE_A=%s\nSMOKE_EXE_FAKE_A=%s\n"
+                "SMOKE_SAVE_SLOT=%s\nSMOKE_FLOOR_GB=0\nSMOKE_TIMEOUT=%s\n" %
+                tuple(shlex.quote(x) for x in (os.path.join(tmp, "out"), os.path.join(tmp, "golden"), game, exe, save, to)))
     return root, local, save
 
 
@@ -130,7 +132,7 @@ def smoke(root, local, *extra):
 
 
 def test_end_to_end():
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(prefix="smoke tools ") as tmp:
         root, local, save = setup(tmp)
         rc, o = smoke(root, local, "--label", "g1", "--golden", "g1")
         expect(rc == 0 and "TITLE fake-a GOLDEN g1 recorded" in o, "golden g1 recorded", o)
@@ -146,6 +148,16 @@ def test_end_to_end():
                "the save master is copied, never run in place")
         rc, o = smoke(root, local, "--label", "ok")
         expect(rc == 2 and "exists" in o, "a label is never reused", o)
+        # A title is skipped when this machine has neither its runner nor dump. If all selected titles
+        # are skipped, the tool must not turn an empty smoke into a passing build verdict.
+        empty = os.path.join(tmp, "empty machine.env")
+        with open(empty, "w") as f:
+            f.write("SMOKE_OUT=%s\nSMOKE_GOLDEN=%s\nSMOKE_FLOOR_GB=0\nSMOKE_TIMEOUT=%s\n" %
+                    tuple(shlex.quote(x) for x in (os.path.join(tmp, "out"), os.path.join(tmp, "golden"),
+                                                    os.path.join(tmp, "fake-timeout"))))
+        rc, o = smoke(root, empty, "--titles", "fake-a", "--label", "all-skipped")
+        expect(rc == 3 and "TITLE fake-a SKIP" in o and "SMOKE NOT-RUN" in o and "SMOKE PASS" not in o,
+               "all-skipped smoke is NOT-RUN, never PASS", o)
         cases = [
             ("dark", "FAKE_DARK=1", "frames=FAIL"),
             ("spot", "FAKE_SPOT=1", "frames=FAIL"),  # the spec of fake-a sets blk_fail 1
@@ -184,8 +196,9 @@ def test_end_to_end():
         rc, o = smoke(root, local, "--label", "nodisk3", "--no-warmup")
         expect(rc == 3 and "TITLE fake-a NOT-RUN" in o and "Traceback" not in o, "NOT-RUN also without warm-up", o)
         rc, o = smoke(root, local, "--label", "dry", "--dry-run")
-        expect(rc == 0 and "(dry)" in o and not os.path.exists(os.path.join(tmp, "out", "dry")),
-               "dry run plans without running", o)
+        expect(rc == 0 and "(dry)" in o and "SMOKE DRY-RUN" in o and "SMOKE PASS" not in o and
+               not os.path.exists(os.path.join(tmp, "out", "dry")),
+               "dry run reports a plan without a build verdict", o)
 
 
 def write_bmp24(path, w, h, px):

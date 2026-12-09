@@ -6,7 +6,7 @@
 #   tools/wiiu_build.sh status [TITLE]                       disk, lock holder, per-title tree / identity / last result
 #   tools/wiiu_build.sh adopt TITLE --src DIR [--tools DIR] [--native DIR] [--export DIR]
 #                                                            register an EXISTING configured tree (its objects are reused, nothing is moved or copied)
-#   tools/wiiu_build.sh build TITLE [--ref REF] [--repo DIR] [--tests SET] [--no-native] [--allow-shard-rebuild]
+#   tools/wiiu_build.sh build TITLE [--ref REF] [--repo DIR] [--tests SET] [--no-native] [--allow-shard-rebuild] [--export-current]
 #                                   [--ship] [--detach] [--prune] [--dry-run] [--old-manifest FILE]
 #         TITLE  pm | wwhd | tphd            REF  any commit of the repo (default HEAD; the COMMITTED tree is built, not the working tree)
 #         SET    full | pm | quick | none | re:REGEX   (default quick; run `full` before you report green)
@@ -72,13 +72,13 @@ if [ "${1:-}" = "__r" ]; then
     echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"
     echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])' > "$WB/state/$t.genhash"
     echo "adopted $t: gen=$(cat "$WB/state/$t.gen")" ;;
-  submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) SHIP   (overlay tar.zst on stdin) -> detached job
-    t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"
+  submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) EXPORT_CURRENT(0|1) (overlay tar.zst on stdin) -> detached job
+    t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"; export_current="$6"
     load_conf "$t"; [ -e "$WB/STOP" ] && die "STOP file present ($WB/STOP)" 3
     job="$(date +%Y%m%d-%H%M%S)-$t"; ov="$WB/in/$job.ov.tar"
     zstd -dc > "$ov" || die "overlay stream failed"
     log="$WB/logs/$job.log"; : > "$log"
-    pid="$(python3 -I "$HERE/wiiu_build_helper.py" spawn --log "$log" -- bash "$HERE/wiiu_build.sh" __r runlocked "$t" "$job" "$tests" "$native" "$allow" "$prune")"
+    pid="$(python3 -I "$HERE/wiiu_build_helper.py" spawn --log "$log" -- bash "$HERE/wiiu_build.sh" __r runlocked "$t" "$job" "$tests" "$native" "$allow" "$prune" "$export_current")"
     echo "JOB $job pid=$pid" ;;
   tail)       # JOB OFFSET
     f="$WB/logs/$1.log"; off="${2:-0}"; size=$(stat -f %z "$f"); tail -c +$((off+1)) "$f"; echo "@@OFFSET $size"
@@ -89,7 +89,7 @@ if [ "${1:-}" = "__r" ]; then
     python3 -I "$HERE/wiiu_build_helper.py" lockrun --lock "$WB/lock" --wait "${WB_LOCK_WAIT:-600}" --info "$1 job=$2" -- bash "$HERE/wiiu_build.sh" __r run "$@"
     rc=$?; [ $rc = 4 ] && echo "WB-DONE rc=4 job=$2 (lock busy: another build holds $WB/lock)"; exit $rc ;;
   run)        # runs under the lock, detached
-    t="$1"; job="$2"; tests="$3"; native="$4"; allow="$5"; prune="$6"
+    t="$1"; job="$2"; tests="$3"; native="$4"; allow="$5"; prune="$6"; export_current="$7"
     load_conf "$t"; ov="$WB/in/$job.ov.tar"; T0=$SECONDS; PH=""
     say() { echo "$(date +%T) wb[$t]: $*"; }
     phase() { PH="$1"; P0=$SECONDS; say "== $1"; }
@@ -99,7 +99,6 @@ if [ "${1:-}" = "__r" ]; then
               f=$(free_gb); [ "$f" -ge $((FLOOR+$1)) ] || { say "DISK GUARD: free ${f} GB < floor $FLOOR + need $1 GB for $PH"; fin 5; }; }
     export PKG_CONFIG_PATH="$(brew --prefix shaderc 2>/dev/null)/lib/pkgconfig"
     say "job $job tests=$tests native=$native allow_shard_rebuild=$allow free=$(free_gb)GB src=$SRC"
-    H="python3 -I $HERE/wiiu_build_helper.py"
     # ---- identity check BEFORE touching the tree
     # quiet window: a perf run owns the box while $HOME/wiiu/QUIET exists; wait (log every 60 s), give up after WB_QUIET_WAIT s (default 3600)
     q0=$SECONDS; while [ -e "$HOME/wiiu/QUIET" ]; do
@@ -107,11 +106,20 @@ if [ "${1:-}" = "__r" ]; then
       [ $(( (SECONDS-q0) % 60 )) -lt 5 ] && say "waiting: quiet window ($HOME/wiiu/QUIET: $(head -c 120 "$HOME/wiiu/QUIET" | tr '\n' ' '))"; sleep 5; done
     phase identity; guard 1
     mkdir -p "$SRC"; [ -f "$SRC/.wb/manifest.tsv" ] || { say "SRC has no manifest: fresh tree (or run adopt)"; }
-    GJ="$($H genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"
+    GJ="$(hp genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"
     NEWGEN="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
     NEWGH="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])')"
     OLDGH="$(cat "$WB/state/$t.genhash" 2>/dev/null || echo none)"
-    [ "$OLDGH" = "$NEWGH" ] || say "NOTE: generator/analyzer sources changed ($OLDGH -> $NEWGH): the export may be STALE (regenerate it if the change affects generated code); shards are not rebuilt for this"
+    if [ "$native" = 1 ]; then
+      if [ "$export_current" = 1 ]; then
+        hp exportcheck --old "$OLDGH" --new "$NEWGH" --export-current || fin 14
+        [ "$OLDGH" = "$NEWGH" ] || say "generated export refresh explicitly confirmed ($OLDGH -> $NEWGH)"
+      else
+        hp exportcheck --old "$OLDGH" --new "$NEWGH" || { say "REFUSED: generated export may be stale; regenerate it, then retry with --export-current"; fin 14; }
+      fi
+    elif [ "$OLDGH" != "$NEWGH" ]; then
+      say "NOTE: generator/analyzer sources changed ($OLDGH -> $NEWGH); a native build requires a regenerated export and --export-current"
+    fi
     OLDGEN="$(cat "$WB/state/$t.gen" 2>/dev/null || echo none)"
     say "shard identity: recorded=$OLDGEN new=$NEWGEN"
     FRESH=0; [ -f "$NATIVE/CMakeCache.txt" ] || FRESH=1
@@ -123,7 +131,7 @@ if [ "${1:-}" = "__r" ]; then
     pend
     # ---- sources
     phase apply; guard 1
-    $H apply --src "$SRC" --overlay "$ov" $([ "$prune" = 1 ] && echo --prune) || { say "APPLY FAILED"; fin 7; }
+    hp apply --src "$SRC" --overlay "$ov" $([ "$prune" = 1 ] && echo --prune) || { say "APPLY FAILED"; fin 7; }
     pend
     # ---- tools + tests build
     phase configure-tools
@@ -140,7 +148,7 @@ if [ "${1:-}" = "__r" ]; then
     CT="n/a"
     if [ "$tests" != none ]; then
       phase "ctest($tests)"
-      read -r -a TA <<< "$($H testargs "$tests")"
+      read -r -a TA <<< "$(hp testargs "$tests")"
       nice -n 10 ctest --test-dir "$TOOLS" -j"$JOBS" --output-on-failure ${TA[@]+"${TA[@]}"} > "$WB/logs/$job.ctest.log" 2>&1; rc=$?
       CT="$(grep -E 'tests passed|tests failed' "$WB/logs/$job.ctest.log" | tr -s ' ')"; say "ctest rc=$rc: $CT"
       grep -E '\(Failed\)|\(Subprocess|\(Timeout\)' "$WB/logs/$job.ctest.log" | head -10
@@ -242,10 +250,10 @@ ship)
   else die "SHA MISMATCH on box 3 ($GOT != $L_SHA256): $BIN3/$NAME is NOT trustworthy (no .verified marker written)" 3; fi ;;
 build)
   T="${1:?title}"; shift
-  REF=HEAD; REPO=""; TESTS=quick; NATIVE=1; ALLOW=0; SHIP=0; DETACH=0; PRUNE=0; DRY=0; OLDM=""
+  REF=HEAD; REPO=""; TESTS=quick; NATIVE=1; ALLOW=0; EXPORT_CURRENT=0; SHIP=0; DETACH=0; PRUNE=0; DRY=0; OLDM=""
   while [ $# -gt 0 ]; do case "$1" in
     --ref) REF="$2"; shift 2;; --repo) REPO="$2"; shift 2;; --tests) TESTS="$2"; shift 2;; --no-native) NATIVE=0; shift;;
-    --allow-shard-rebuild) ALLOW=1; shift;; --ship) SHIP=1; shift;; --detach) DETACH=1; shift;; --prune) PRUNE=1; shift;;
+    --allow-shard-rebuild) ALLOW=1; shift;; --export-current) EXPORT_CURRENT=1; shift;; --ship) SHIP=1; shift;; --detach) DETACH=1; shift;; --prune) PRUNE=1; shift;;
     --dry-run) DRY=1; shift;; --old-manifest) OLDM="$2"; shift 2;; *) die "bad arg $1";; esac; done
   [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel)"
   COMMIT="$(git -C "$REPO" rev-parse --verify "$REF^{commit}")" || die "bad ref"
@@ -261,7 +269,7 @@ build)
   [ "$DRY" = 1 ] && { echo "dry-run: stop before upload (overlay in $W)"; exit 0; }
   ensure_installed
   # shellcheck disable=SC2086
-  OUT="$(ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
+  OUT="$(ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE $EXPORT_CURRENT" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
   echo "$OUT"; JOB="$(echo "$OUT" | sed -n 's/^JOB \([^ ]*\).*/\1/p')"; [ -n "$JOB" ] || die "no job id"
   [ "$DETACH" = 1 ] && { echo "detached; follow with: tools/wiiu_build.sh wait $JOB"; exit 0; }
   follow "$JOB"; RC=$?

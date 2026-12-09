@@ -13,13 +13,15 @@ Generic tooling, no game content. Standard library only. Subcommands:
   adopt     --src D                          record the current tree of an existing directory as its manifest (no changes)
   genid     --src D [--overlay OV.tar] [--export E]
                                             shard identity (genid) = runtime header closure that generated shards include + export
-                                            fingerprint; gen_hash = generator + analyzer sources (informational: export may be stale)
-  testargs  NAME                             ctest selection (full | pm | quick | re:<regex>) -> ctest arguments
+                                            content fingerprint; gen_hash = generator + analyzer sources
+  exportcheck --old HASH --new HASH [--export-current]
+                                            refuse a native build after generator changes until export refresh is affirmed
+  testargs  NAME                             ctest selection (full | pm | quick | none | re:<regex>) -> ctest arguments
   spawn     --log FILE -- CMD...             start CMD detached (own session, output appended to FILE), print its pid
   lockrun   --lock FILE [--wait S] --info TXT -- CMD...
                                             run CMD while holding an flock (auto-released if the holder dies, no stale locks)
 
-Exit codes: 0 ok, 2 usage/verify failure, 4 lock busy.
+Exit codes: 0 ok, 2 usage/verify failure, 4 lock busy, 14 generated export needs refresh.
 """
 import argparse
 import fcntl
@@ -277,14 +279,21 @@ def export_fingerprint(export_dir):
         dirs.sort()
         for f in sorted(files):
             p = os.path.join(root, f)
-            st = os.stat(p)
-            h.update(("%s:%d\n" % (os.path.relpath(p, export_dir), st.st_size)).encode())
+            rel = os.path.relpath(p, export_dir).replace(os.sep, "/")
+            with open(p, "rb") as fh:
+                data = fh.read()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(len(data).to_bytes(8, "big"))
+            h.update(data)
             n += 1
-    prog = os.path.join(export_dir, "program.cmake")
-    if os.path.exists(prog):
-        with open(prog, "rb") as fh:
-            h.update(fh.read())
     return "%d-%s" % (n, h.hexdigest()[:16])
+
+
+def export_is_current(old_generator_hash, new_generator_hash, affirmed=False):
+    """Whether a saved export may be used after generator/analyzer sources change."""
+    return (old_generator_hash in ("", "none") or
+            old_generator_hash == new_generator_hash or affirmed)
 
 
 def genid(src, ov_members=None, export_dir=None, manifest=None):
@@ -355,6 +364,10 @@ def main(argv=None):
     g.add_argument("--export")
     t = sp.add_parser("testargs")
     t.add_argument("name")
+    ec = sp.add_parser("exportcheck")
+    ec.add_argument("--old", required=True)
+    ec.add_argument("--new", required=True)
+    ec.add_argument("--export-current", action="store_true")
     sw = sp.add_parser("spawn")
     sw.add_argument("--log", required=True)
     sw.add_argument("rest", nargs=argparse.REMAINDER)
@@ -409,6 +422,10 @@ def main(argv=None):
         else:
             sys.stderr.write("unknown test set %s (full|pm|quick|none|re:REGEX)\n" % name)
             return 2
+    elif ns.sub == "exportcheck":
+        if not export_is_current(ns.old, ns.new, ns.export_current):
+            sys.stderr.write("generator/analyzer sources changed; regenerate the generated export, then retry with --export-current\n")
+            return 14
     elif ns.sub == "spawn":
         rest = [x for x in ns.rest if x != "--"]
         with open(ns.log, "ab") as lf:

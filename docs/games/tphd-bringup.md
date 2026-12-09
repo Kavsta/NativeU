@@ -9,8 +9,8 @@ tree; supply your own legally obtained dump.
 
 ## Build and run
 
-Generate and build as in the [macOS build guide](../building/macos.md)
-(Twilight Princess HD section), then run the native runner with a window:
+Generate and build with `configs/tphd-eu-v81.toml` using the
+[native runner build guide](../wiiu-build.md). Then run the native runner in a window.
 
     NWIIU_PROFILE=tphd ./build/tphd/tphd-native /path/to/code/Zelda.rpx \
       --max-instructions 1000000000000000 --save-root "$HOME/nwiiu-saves/tphd" \
@@ -119,7 +119,7 @@ behaviour is either unreachable for them or behind a default-off gate):
 ## Interpreter-only preview runner and slow hosts
 
 `nwiiu-recompile --interpreter-only` builds a renderer runner without any
-recompiled block in a minute (see the macOS guide). It runs the menus at about
+recompiled block in a minute (see the build guide). It runs the menus at about
 10 fps, and there the render loop (priority 16, core 1) never waits for the
 next retrace, so the priority-17 save thread on the same core never runs: after
 the Controller Selection the game waits for its save data forever. Cafe OS is

@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -12,6 +13,7 @@ import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
 HELPER = os.path.join(HERE, "..", "wiiu_build_helper.py")
 spec = importlib.util.spec_from_file_location("wbh", HELPER)
 wbh = importlib.util.module_from_spec(spec)
@@ -47,6 +49,16 @@ def write_tree(root, files):
             fh.write(d)
 
 
+def apply_overlay_file(src, path, prune=False):
+    with open(path, "rb") as fh:
+        return wbh.apply_overlay(src, fh, prune)
+
+
+def saved_manifest(src):
+    with open(os.path.join(src, ".wb", "manifest.tsv")) as fh:
+        return wbh.parse_manifest(fh.read())
+
+
 class T(unittest.TestCase):
     def setUp(self):
         self._td = tempfile.TemporaryDirectory()
@@ -72,9 +84,9 @@ class T(unittest.TestCase):
         os.makedirs(src)
         ov, st = self.overlay({}, BASE)
         self.assertEqual(st["added"], len(BASE))
-        r = wbh.apply_overlay(src, open(ov, "rb"))
+        r = apply_overlay_file(src, ov)
         self.assertEqual(r["verified"], len(BASE))
-        man = wbh.parse_manifest(open(os.path.join(src, ".wb", "manifest.tsv")).read())
+        man = saved_manifest(src)
         new = dict(BASE)
         new["configs/t.toml"] = b"a=2\n"
         new["docs/new.md"] = b"x\n"
@@ -85,13 +97,13 @@ class T(unittest.TestCase):
         # untouched files keep their mtime (ninja must not rebuild them)
         keep = os.path.join(src, "CMakeLists.txt")
         os.utime(keep, (1000, 1000))
-        r2 = wbh.apply_overlay(src, open(ov2, "rb"))
+        r2 = apply_overlay_file(src, ov2)
         self.assertEqual(r2["changed"], 2)
         self.assertEqual(int(os.stat(keep).st_mtime), 1000)
         self.assertEqual(r2["stale"], 1)   # stale file left in place by default
         self.assertTrue(os.path.exists(os.path.join(src, "nWiiURuntime/src/gx2_runtime.cpp")))
         # same overlay again changes nothing semantically and still verifies
-        r3 = wbh.apply_overlay(src, open(ov2, "rb"), prune=True)
+        r3 = apply_overlay_file(src, ov2, prune=True)
         self.assertEqual(r3["pruned"], 1)
         self.assertFalse(os.path.exists(os.path.join(src, "nWiiURuntime/src/gx2_runtime.cpp")))
 
@@ -106,27 +118,28 @@ class T(unittest.TestCase):
                 if ti.name == "configs/t.toml":
                     data = b"a=666\n"
                 wbh.add_bytes(b, ti.name, data)
-        with self.assertRaises(SystemExit):
-            wbh.apply_overlay(src, open(bad, "rb"))
+        with open(bad, "rb") as fh, self.assertRaises(SystemExit):
+            wbh.apply_overlay(src, fh)
 
     def test_verify_catches_a_locally_modified_file_the_overlay_did_not_touch(self):
         src = os.path.join(self.td, "s")
         os.makedirs(src)
-        wbh.apply_overlay(src, open(self.overlay({}, BASE)[0], "rb"))
-        man = wbh.parse_manifest(open(os.path.join(src, ".wb", "manifest.tsv")).read())
+        apply_overlay_file(src, self.overlay({}, BASE)[0])
+        man = saved_manifest(src)
         with open(os.path.join(src, "CMakeLists.txt"), "wb") as fh:   # drift
             fh.write(b"edited on the box\n")
         new = dict(BASE)
         new["configs/t.toml"] = b"a=3\n"
-        with self.assertRaises(SystemExit) as c:
-            wbh.apply_overlay(src, open(self.overlay(man, new)[0], "rb"))
+        ov, _ = self.overlay(man, new)
+        with open(ov, "rb") as fh, self.assertRaises(SystemExit) as c:
+            wbh.apply_overlay(src, fh)
         self.assertIn("CMakeLists.txt", str(c.exception))
 
     def test_genid_tracks_shard_inputs_only(self):
         src = os.path.join(self.td, "s")
         os.makedirs(src)
-        wbh.apply_overlay(src, open(self.overlay({}, BASE)[0], "rb"))
-        man = wbh.parse_manifest(open(os.path.join(src, ".wb", "manifest.tsv")).read())
+        apply_overlay_file(src, self.overlay({}, BASE)[0])
+        man = saved_manifest(src)
         g0 = wbh.genid(src)
         self.assertEqual(sorted(g0["closure"]), ["nWiiURuntime/include/runtime/execution_image.h", "nWiiURuntime/include/runtime/executor.h"])
 
@@ -162,14 +175,30 @@ class T(unittest.TestCase):
         e = os.path.join(self.td, "e")
         write_tree(e, {"program.cmake": b"x", "shards/a.cpp": b"1"})
         f0 = wbh.export_fingerprint(e)
-        write_tree(e, {"shards/b.cpp": b"22"})
+        # Equal-size generated code edits must invalidate the shard identity too.
+        write_tree(e, {"shards/a.cpp": b"2"})
+        self.assertNotEqual(f0, wbh.export_fingerprint(e))
+        write_tree(e, {"shards/b.cpp": b"2"})
         self.assertNotEqual(f0, wbh.export_fingerprint(e))
         self.assertEqual(wbh.export_fingerprint(os.path.join(self.td, "none")), "none")
+
+    def test_export_generator_staleness_requires_explicit_refresh(self):
+        self.assertTrue(wbh.export_is_current("none", "new"))
+        self.assertTrue(wbh.export_is_current("same", "same"))
+        self.assertFalse(wbh.export_is_current("old", "new"))
+        self.assertTrue(wbh.export_is_current("old", "new", affirmed=True))
+        args = [sys.executable, "-I", HELPER, "exportcheck", "--old", "old", "--new", "new"]
+        stale = subprocess.run(args, capture_output=True, text=True)
+        self.assertEqual(stale.returncode, 14)
+        self.assertIn("regenerate the generated export", stale.stderr)
+        current = subprocess.run(args + ["--export-current"], capture_output=True, text=True)
+        self.assertEqual(current.returncode, 0)
 
     def test_lock_is_exclusive_and_dies_with_its_holder(self):
         lock = os.path.join(self.td, "lock")
         holder = subprocess.Popen([sys.executable, "-I", HELPER, "lockrun", "--lock", lock, "--info", "agent-a", "--",
-                                   sys.executable, "-c", "import time; time.sleep(30)"])
+                                   sys.executable, "-c", "import time; time.sleep(30)"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             for _ in range(50):
                 if os.path.exists(lock) and os.path.getsize(lock):
@@ -190,9 +219,33 @@ class T(unittest.TestCase):
             return subprocess.run([sys.executable, "-I", HELPER, "testargs", n], capture_output=True, text=True)
         self.assertEqual(ta("full").stdout.strip(), "")
         self.assertEqual(ta("none").stdout.strip(), "NONE")
-        self.assertTrue(ta("pm").stdout.startswith("-R"))
+        self.assertTrue(ta("quick").stdout.startswith("-R"))
         self.assertEqual(ta("re:^abc").stdout.strip(), "-R ^abc")
         self.assertEqual(ta("bogus").returncode, 2)
+        self.assertTrue(ta("pm").stdout.startswith("-R"))
+
+    @unittest.skipUnless(shutil.which("zstd") and shutil.which("shasum"),
+                         "dry-run integration needs zstd and shasum")
+    def test_builder_dry_run_handles_paths_with_spaces(self):
+        with tempfile.TemporaryDirectory(prefix="wiiu build tools ") as td:
+            tools = os.path.join(td, "checkout with spaces", "tools")
+            os.makedirs(tools)
+            script = os.path.join(tools, "wiiu_build.sh")
+            helper = os.path.join(tools, "wiiu_build_helper.py")
+            shutil.copy(os.path.join(ROOT, "tools", "wiiu_build.sh"), script)
+            shutil.copy(os.path.join(ROOT, "tools", "wiiu_build_helper.py"), helper)
+            os.chmod(script, 0o755)
+            old_manifest = os.path.join(td, "old manifest.tsv")
+            with open(old_manifest, "w"):
+                pass
+            env = dict(os.environ)
+            env["WB_LOCAL_TMP"] = os.path.join(td, "local temporary files")
+            result = subprocess.run(
+                ["bash", script, "build", "pm", "--repo", ROOT,
+                 "--old-manifest", old_manifest, "--dry-run"],
+                capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("dry-run: stop before upload", result.stdout)
 
 
 if __name__ == "__main__":

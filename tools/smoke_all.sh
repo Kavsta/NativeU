@@ -11,9 +11,9 @@
 # names one), mean fps and game speed (PACE-STATS guest_time_ratio), and the frame diff of the fixed dump swaps vs the
 # goldens within golden-vs-golden noise (tools/smoke_check.py). --golden <label> records a golden run instead (make
 # two, g1 and g2: their difference is the noise). --no-warmup skips the warm-up when SMOKE_CACHE_SEED_K is already
-# this build's warm cache (e.g. the cache-run dir of an earlier smoke of the same binary). Exit 0 = every title PASS
-# (or SKIP), 1 = a FAIL, 2 = setup error, 3 = a run did not happen (disk below the floor, save missing): that is
-# no verdict on the build, never a regression result (a control smoke that exits 3 proves nothing; free the space and rerun).
+# this build's warm cache (e.g. the cache-run dir of an earlier smoke of the same binary). Exit 0 = all executed titles
+# PASS (other titles may SKIP), 1 = a FAIL, 2 = setup error, 3 = no runner ran or a run did not happen (disk below
+# the floor, save missing): that is no verdict on the build (free the space / provide inputs and rerun).
 #
 # Game-derived data (dumps, saves, goldens, shader caches) stay on the machine; the repo holds only this script,
 # tools/smoke_check.py and the per-title specs (the Color Splash spec on the base, the others on their game branches).
@@ -30,7 +30,7 @@
 #   SMOKE_TIMEOUT=<cmd>        gtimeout / timeout (default: gtimeout if present)
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
-CHECK="python3 -I $HERE/tools/smoke_check.py"
+check() { python3 -I "$HERE/tools/smoke_check.py" "$@"; }
 LOCAL= BUILD= TITLES= LABEL=$(date +%m%d-%H%M%S) GOLDEN= SKIPCT=0 DRY=0 NOWARM=0
 XENV=()
 while [ $# -gt 0 ]; do
@@ -60,13 +60,15 @@ RUN=$SMOKE_OUT/$LABEL
 SUM=$RUN/SUMMARY.txt
 say() { echo "$*"; [ $DRY = 1 ] || echo "$*" >> "$SUM"; }
 key() { echo "$1" | tr 'a-z-' 'A-Z_'; }
-val() { eval "printf '%s' \"\${$1:-}\""; }
+val() { local name=$1; printf '%s' "${!name:-}"; }
 freegb() { df -k "$1" | awk 'NR==2{printf "%d", $4/1048576}'; }
 clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
 
 say "SMOKE label=$LABEL tree=$HERE commit=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || cat "$HERE/SRC-COMMIT" 2>/dev/null || echo -) mode=${GOLDEN:-check} warmup=$([ $NOWARM = 1 ] && echo off || echo spec) env=${XENV[*]:-} host=$(hostname -s)"
 FAILS=0
 NORUN=0
+RUNS=0
+SKIPS=0
 if [ -n "$BUILD" ] && [ $SKIPCT = 0 ]; then
   if [ $DRY = 1 ]; then say "CTEST (dry) ctest --test-dir $BUILD"
   else
@@ -111,6 +113,7 @@ run_title() {
   echo "RUN $tag $(date +%T) exe=$(shasum -a 256 "$exe" | cut -c1-16) $exe" > "$out/$tag.cmd"
   printf '%s\n' "${envs[@]}" ${penv[@]+"${penv[@]}"} ${XENV[@]+"${XENV[@]}"} >> "$out/$tag.cmd"
   local s=$SECONDS
+  RUNS=$((RUNS+1))
   ${SMOKE_RUN_WRAP:-} env "${envs[@]}" ${penv[@]+"${penv[@]}"} ${XENV[@]+"${XENV[@]}"} \
     "$TO" "$SMOKE_SPEC_CAP" "$exe" "$game/$SMOKE_SPEC_RPX" --window --max-instructions "${SMOKE_MAXI:-400000000000}" \
     --save-root "$save" ${args[@]+"${args[@]}"} > "$out/$tag.log" 2>&1
@@ -124,8 +127,8 @@ for t in $ALL; do
   [ -f "$spec" ] || { say "TITLE $t FAIL no $spec in this checkout"; FAILS=$((FAILS+1)); continue; }
   K=$(key "$t"); exe=$(val "SMOKE_EXE_$K"); game=$(val "SMOKE_GAME_$K")
   if [ -z "$exe" ] || [ ! -x "$exe" ] || [ -z "$game" ] || [ ! -d "$game" ]; then
-    say "TITLE $t SKIP (no runner / game dump on this machine: SMOKE_EXE_$K, SMOKE_GAME_$K)"; continue; fi
-  specsh=$($CHECK spec "$spec") || { say "TITLE $t FAIL bad spec"; FAILS=$((FAILS+1)); continue; }
+    say "TITLE $t SKIP (no runner / game dump on this machine: SMOKE_EXE_$K, SMOKE_GAME_$K)"; SKIPS=$((SKIPS+1)); continue; fi
+  specsh=$(check spec "$spec") || { say "TITLE $t FAIL bad spec"; FAILS=$((FAILS+1)); continue; }
   eval "$specsh"
   say "TITLE $t profile=$SMOKE_SPEC_PROFILE cap=$SMOKE_SPEC_CAP exit=$SMOKE_SPEC_EXIT_SWAP dumps=$SMOKE_SPEC_DUMPS exe=$(shasum -a 256 "$exe" | cut -c1-16)"
   if [ $DRY = 1 ]; then say "  (dry) warmup=$SMOKE_SPEC_WARMUP gate=$SMOKE_SPEC_GATE swaps=$SMOKE_SPEC_SWAPS"; continue; fi
@@ -139,7 +142,7 @@ for t in $ALL; do
       say "TITLE $t NOT-RUN (warm-up did not run, rc=$(cat "$out/warmup.rc"): disk floor / missing save; no verdict on the build)"
       NORUN=$((NORUN+1)); continue
     fi
-    $CHECK log "$out/warmup.log" --rc "$(cat "$out/warmup.rc")" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" > "$out/warmup.check" 2>&1
+    check log "$out/warmup.log" --rc "$(cat "$out/warmup.rc")" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" > "$out/warmup.check" 2>&1
     say "  warmup: $(grep -E '^CHECK (crash|exit)' "$out/warmup.check" | tr '\n' ' ' | cut -c1-200)"
   fi
   tag=run; [ -n "$GOLDEN" ] && tag=$GOLDEN
@@ -156,7 +159,7 @@ for t in $ALL; do
     bash "$HERE/tools/pm_shadergate.sh" game "$SMOKE_SPEC_GATE" "$out/$tag.log" > "$out/check-gate.txt" 2>&1; grc=$?
   fi
   if [ -n "$GOLDEN" ]; then
-    $CHECK log "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" --fps-from "${SMOKE_SPEC_FPS_FROM:-0}" \
+    check log "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" --fps-from "${SMOKE_SPEC_FPS_FROM:-0}" \
       --fps-min 0.1 ${speed[@]+"${speed[@]}"} > "$out/$tag.check" 2>&1
     v=$(tail -1 "$out/$tag.check")
     [ $grc -eq 0 ] || v="gate FAIL"
@@ -171,13 +174,13 @@ for t in $ALL; do
   fi
   glogs=(); gdirs=()
   for g in g1 g2; do [ -d "$G/$g" ] && { gdirs+=(--golden "$G/$g"); glogs+=(--golden-log "$G/$g.log"); }; done
-  $CHECK log "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" --profile "$SMOKE_SPEC_PROFILE" \
+  check log "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" --profile "$SMOKE_SPEC_PROFILE" \
     --fps-from "${SMOKE_SPEC_FPS_FROM:-0}" --fps-min "${SMOKE_SPEC_FPS_MIN:-0}" --fps-drop "${SMOKE_SPEC_FPS_DROP:-0}" \
     ${speed[@]+"${speed[@]}"} ${glogs[@]+"${glogs[@]}"} > "$out/check-log.txt" 2>&1; lrc=$?
   if [ ${#gdirs[@]} -eq 0 ]; then
     echo "VERDICT FAIL no goldens under $G (record g1 and g2 with --golden)" > "$out/check-frames.txt"; frc=1
   else
-    $CHECK frames --cand "$out/$tag" ${gdirs[@]+"${gdirs[@]}"} --swaps "$SMOKE_SPEC_SWAPS" \
+    check frames --cand "$out/$tag" ${gdirs[@]+"${gdirs[@]}"} --swaps "$SMOKE_SPEC_SWAPS" \
       --k "${SMOKE_SPEC_NOISE_K:-1.5}" --pct "${SMOKE_SPEC_DIFF_PCT:-2.0}" --mad "${SMOKE_SPEC_DIFF_MAD:-3.0}" \
       --blk "${SMOKE_SPEC_DIFF_BLK:-8.0}" $([ "${SMOKE_SPEC_BLK_FAIL:-0}" = 1 ] && echo --blk-fail) > "$out/check-frames.txt" 2>&1; frc=$?
   fi
@@ -188,5 +191,7 @@ for t in $ALL; do
   grep -E '^CHECK frame .* (FAIL|WARN)|^WORST|^WARNINGS' "$out/check-frames.txt" | head -10 | sed 's/^/    /' | while read -r l; do say "$l"; done
 done
 if [ $FAILS -ne 0 ]; then say "SMOKE FAIL ($FAILS)"; exit 1; fi
+if [ $DRY = 1 ]; then say "SMOKE DRY-RUN (no build verdict)"; exit 0; fi
 if [ $NORUN -ne 0 ]; then say "SMOKE NOT-RUN ($NORUN title(s) did not run: no verdict)"; exit 3; fi
+if [ $RUNS -eq 0 ]; then say "SMOKE NOT-RUN (no title runner executed; $SKIPS title(s) skipped)"; exit 3; fi
 say "SMOKE PASS"
