@@ -53,8 +53,8 @@ max_vs_signatures_per_program = 8
 # (Tower of the Gods, hero mode start, Tower of Ganon, Swift Sail, walkthrough points), plus the identities the gate
 # runs add under wwhd-fast with RT_COMP_MAP / MUL_NONIEEE / POLY_OFFSET / DOT_MODIFIERS etc. on (these change the stage
 # ids and the pipeline keys, so a list harvested without them does not apply; also harvested with the wwhdperf rows TRANSLATION_CAP 65536 / CONTENT_MEMO /
-# CONTENT_FIRST on, so draws that used to be skipped are included): 2477 records,
-# 1261 vertex signatures, 0 register variants; all resolve on a fresh machine through the first-launch scan
+# CONTENT_FIRST on, so draws that used to be skipped are included): 2479 records,
+# 1262 vertex signatures, 0 register variants; all resolve on a fresh machine through the first-launch scan
 # (sarc_gfd included). Used when NWIIU_SHADER_LIST=1 (wwhd-fast).
 [shader_list]
 list       = "configs/wwhd-eu-v0/wwhd-eu-v0.nwpl"
