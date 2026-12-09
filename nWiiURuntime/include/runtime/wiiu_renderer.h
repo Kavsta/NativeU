@@ -3954,6 +3954,11 @@ private:
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
         if (shader_memo_on_) {
+            // zdeep NWIIU_SHADER_MEMO_RECHECK=N (default 1 = once per swap): keep a
+            // program's full hash for N swaps; fingerprint + GX2Invalidate still drop it.
+            static const size_t recheck = envparse::count_at_least(
+                std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+            if (shader_memo_.recheck() != recheck) shader_memo_.set_recheck(recheck);
             const auto t0 = prep_clock();
             const uint64_t hash = shader_memo_.resolve(
                 mem_,

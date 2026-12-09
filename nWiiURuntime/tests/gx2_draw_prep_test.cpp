@@ -574,6 +574,34 @@ void test_shader_memo() {
     const uint64_t h3 = memo.resolve(mem, t, 2);
     test::require(h3 != h1 && h3 == shader_combined_hash(mem, t) && memo.stats().invalidated == 1,
                   "GX2Invalidate shader range drops the entry");
+    {
+        // zdeep: recheck window N keeps the hash for N swaps; fingerprint and invalidate still win
+        ShaderMemo m2;
+        m2.set_recheck(4);
+        const uint64_t a = m2.resolve(mem, t, 10);
+        const uint64_t r0 = m2.stats().rehashes;
+        test::require(m2.resolve(mem, t, 11) == a && m2.resolve(mem, t, 13) == a &&
+                          m2.stats().rehashes == r0,
+                      "recheck 4: no rehash inside the window");
+        test::require(m2.resolve(mem, t, 14) == a && m2.stats().rehashes == r0 + 3,
+                      "recheck 4: one rehash per program when the window ends");
+        mem.write32(0x10000, 0xABCD0001);  // sampled word: fingerprint miss inside the window
+        const uint64_t b = m2.resolve(mem, t, 15);
+        test::require(b != a && b == shader_combined_hash(mem, t),
+                      "recheck window: fingerprint change is picked up immediately");
+        mem.write32(0x10000 + 12, 0x22222222);  // unsampled word
+        test::require(m2.resolve(mem, t, 16) == b, "unsampled write stays stale inside the window");
+        m2.invalidate_range(0x10000 + 12, 0x10000 + 16);
+        test::require(m2.resolve(mem, t, 16) == shader_combined_hash(mem, t),
+                      "invalidate drops the entry inside the window");
+        ShaderMemo m3;  // default = legacy once-per-swap
+        m3.resolve(mem, t, 5);
+        test::require(m3.recheck() == 1 && m3.resolve(mem, t, 6) == shader_combined_hash(mem, t) &&
+                          m3.stats().rehashes == 6,
+                      "default recheck 1 rehashes every swap");
+        m3.set_recheck(0);
+        test::require(m3.recheck() == 1, "recheck 0 clamps to 1");
+    }
     const size_t before = memo.size();
     memo.invalidate_range(0x50000, 0x50100);
     test::require(memo.size() == before, "unrelated range keeps the entries");
