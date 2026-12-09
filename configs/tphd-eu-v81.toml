@@ -50,6 +50,11 @@ max_vs_signatures_per_program = 8
 # harvested with the final profile rows (ROP_BLEND, POLY_OFFSET=2, INSTANCING / INSTANCE_FETCH / VTX_RANGE, CONTEXT_REGS
 # post-library context state: these change pipeline keys; the stage keys are unchanged). All resolve on a fresh machine
 # through the first-launch scan.
+# zconv5 2026-12-09 hybrid: the 524 harvested records + 1306 records converted from the community Cemu shader / pipeline
+# cache of the EU release (chriztr/cemu_shader_and_pipeline_caches, a player-contributed collection; only hashes and
+# register-derived key words are kept, no shader data), converted by tools/shader_cemu_convert.py (legacy pipeline hash,
+# canonical fetch, depth-unit poly offset): 1830 records / 1217 vertex signatures, check 0 unresolved, 89 % of our
+# harvested identities reproduced exactly, gates 0 live compiles on route + 3 saves.
 [shader_list]
 list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
 signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
