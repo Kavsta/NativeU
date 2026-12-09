@@ -664,8 +664,10 @@ void test_nfp_without_a_tag() {
     rig.call(init);
     test::require(rig.r3() == 0 && rig.machine->nfp().state().initialized,
                   "Initialize succeeds");
-    rig.call(act_ev, {0x4000});
-    test::require(rig.r3() == 0 && rig.machine->nfp().state().activate_event == 0x4000,
+    // The event is initialised (default since tpnfp), so it must be mapped.
+    rig.call(act_ev, {kData + 0x300});
+    test::require(rig.r3() == 0 &&
+                      rig.machine->nfp().state().activate_event == kData + 0x300,
                   "activate event recorded");
     rig.call(start);
     test::require(rig.r3() == 0 && rig.machine->nfp().state().detecting,
@@ -701,25 +703,27 @@ void test_nfp_event_init_gate() {
     constexpr uint32_t ev = kData + 0x200;
     constexpr uint32_t ev2 = kData + 0x240;
 
-    unsetenv("NWIIU_NFP_EVENT_INIT");
+    // tpnfp: initialisation is the console behaviour, so it is on by
+    // default; =0 keeps the old record-only path.
+    setenv("NWIIU_NFP_EVENT_INIT", "0", 1);
     unsetenv("NWIIU_EVENT_LENIENT");
     {
         Rig rig(names);
         test::require(!rig.machine->nfp().event_init(),
-                      "NWIIU_NFP_EVENT_INIT is off by default");
+                      "NWIIU_NFP_EVENT_INIT=0 turns initialisation off");
         rig.call(init);
         rig.call(act_ev, {ev});
         test::require(rig.r3() == 0 && rig.rd(ev) == 0,
-                      "default: SetActivateEvent only records the pointer");
+                      "=0: SetActivateEvent only records the pointer");
         test::require(rig.call(poll, {ev, 0, 0}).category ==
                           StopCategory::guest_fault,
-                      "default: polling the untouched event faults");
+                      "=0: polling the untouched event faults");
     }
-    setenv("NWIIU_NFP_EVENT_INIT", "1", 1);
+    unsetenv("NWIIU_NFP_EVENT_INIT");
     {
         Rig rig(names);
         test::require(rig.machine->nfp().event_init(),
-                      "NWIIU_NFP_EVENT_INIT=1 is read at construction");
+                      "NWIIU_NFP_EVENT_INIT is on by default");
         for (uint32_t o = 0; o < abi::kOsEventSize; o += 4) {
             rig.wr(ev + o, 0xA5A5A5A5);
         }

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <string>
 
 namespace nwii::runtime {
 class CafeCoreinit;
@@ -8,16 +10,43 @@ class CafeRuntime;
 class ExecutionImage;
 class GuestMemory;
 
-// nn_nfp (amiibo). A console with no NFC reader/tag: the library can be
-// initialised and detection started, but no tag ever arrives, so the activate
-// event is never signalled and every tag/application-area call reports that
-// no tag is mounted. The Result values are synthetic (nn::Result layout
-// (level << 29) | (module << 20) | description with a made-up NFP module id):
-// titles only test the failure bit and hand the value to GetErrorCode.
+// nn_nfp (amiibo) as a console with a GamePad (NFC reader) and no amiibo on it.
+// The library initialises, detection starts and stops, the activate /
+// deactivate events are initialised and never signalled (no tag arrives),
+// and every call that needs a detected or mounted tag fails. Titles keep
+// their own amiibo prompt up until the player cancels it (their own UI), as
+// on hardware.
+//
+// Results follow nn::Result: (level << 29) | (module << 20) | description,
+// module 27 = NN_NFP (titles check it: a failure of another module is not an
+// amiibo error to them). Every "no tag / wrong state" failure is the STATUS
+// level with description 0, as Cemu returns it; the two application-area
+// descriptions are Cemu's NN_RESULT_NFP_CODE_* values.
+inline constexpr uint32_t kNfpModule = 27;
+constexpr uint32_t nfp_result(uint32_t level, uint32_t description) {
+    return (level << 29) | (kNfpModule << 20) | description;
+}
 inline constexpr uint32_t kNfpResultSuccess = 0;
-inline constexpr uint32_t kNfpResultNotInitialized = 0xC0B00A80;
-inline constexpr uint32_t kNfpResultNoTag = 0xA0B01D00;
-inline constexpr uint32_t kNfpResultInvalidState = 0xC0B01100;
+inline constexpr uint32_t kNfpResultStatus = nfp_result(5, 0);  // 0xA1B00000
+inline constexpr uint32_t kNfpResultNoTag = kNfpResultStatus;
+inline constexpr uint32_t kNfpResultNotInitialized = kNfpResultStatus;
+inline constexpr uint32_t kNfpResultInvalidState = kNfpResultStatus;
+inline constexpr uint32_t kNfpResultNoAppArea = nfp_result(5, 0x10400);
+inline constexpr uint32_t kNfpResultAppAreaIdMismatch = nfp_result(5, 0x11300);
+// nn::nfp::GetErrorCode: the 168-xxxx error-viewer range.
+inline constexpr uint32_t kNfpErrorCodeBase = 1680000;
+
+// nn::nfp::GetNfpState values (NFP_STATE_*).
+enum class NfpLibState : uint32_t {
+    none = 0,
+    init = 1,
+    search = 2,
+    active = 3,
+    deactive = 4,
+    mount = 5,
+    unexpected = 6,
+    mount_rom = 7,
+};
 
 struct NfpState {
     bool initialized{};
@@ -28,14 +57,19 @@ struct NfpState {
     bool operator==(const NfpState&) const = default;
 };
 
+// GetErrorCode(const nn::Result&) for a raw Result value: 0 for success, an
+// NFP failure maps its description to 1680000 + (description >> 7), any other
+// failure to 1680000 (Cemu's rule, including its 7-bit / 10-bit legacy form).
+uint32_t nfp_error_code(uint32_t result);
+
 class CafeNfp {
 public:
-    // zshaders2 NWIIU_NFP_EVENT_INIT=1 (default off, read per instance):
     // SetActivateEvent / SetDeactivateEvent initialise the event like the
     // console library (Cemu: OSInitEvent(e, not signalled, auto reset))
-    // before recording it. Off, the pointer is only recorded: a title that
-    // never calls OSInitEvent itself (TPHD polls the activate event with
-    // OSWaitEventWithTimeout(e, 0)) then faults on an untagged event.
+    // before recording it: titles hand over an event they never initialise
+    // themselves and then poll it. tpnfp: default ON;
+    // NWIIU_NFP_EVENT_INIT=0 (read per instance) only records the pointer.
+    // NWIIU_NFP_LOG=1 prints the first 64 nn_nfp calls (`NFP-CALL`).
     explicit CafeNfp(ExecutionImage& image, CafeCoreinit* coreinit = nullptr);
     CafeNfp(const CafeNfp&) = delete;
     CafeNfp& operator=(const CafeNfp&) = delete;
@@ -44,13 +78,20 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
     const NfpState& state() const { return state_; }
+    NfpLibState lib_state() const;
     bool event_init() const { return event_init_; }
+    // Calls per export (short name, e.g. "StartDetection"), for tests / logs.
+    uint32_t calls(const std::string& name) const;
 
 private:
     void init_event(uint32_t event, uint32_t pc);
+    void note(const char* name, uint32_t arg, uint32_t result);
     GuestMemory& memory_;
     CafeCoreinit* coreinit_{};
-    bool event_init_{};
+    bool event_init_{true};
+    bool log_{};
+    uint32_t logged_{};
     NfpState state_;
+    std::map<std::string, uint32_t> calls_;
 };
 } // namespace nwii::runtime
