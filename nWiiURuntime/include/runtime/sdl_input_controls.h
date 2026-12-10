@@ -1,0 +1,217 @@
+#pragma once
+
+#include "runtime/dsu_controller.h"
+#include "runtime/env_cache.h"
+#include "runtime/input_bindings.h"
+#include "runtime/mac_menu_controls.h"
+#include "runtime/sdl_controller.h"
+
+#include <optional>
+
+namespace nwii::runtime {
+
+// SDL and DSU input for the Wii U GamePad channel shared by native runners.
+class SdlInputControls {
+public:
+    void initialize() {
+        controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
+        std::error_code bindings_ec;
+        if (std::filesystem::exists(bindings_.path(), bindings_ec)) {
+            std::string error;
+            if (!bindings_.load(error)) std::fprintf(stderr, "CONTROLS: %s\n", error.c_str());
+        }
+        controller_.select(bindings_.device);
+        dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
+    }
+
+    void shutdown() { controller_.shutdown(); }
+
+    void update_capture(const MacMenuControls& menu) {
+        const bool capture = menu.wants_gamepad_capture();
+        if (capture != capturing_gamepad_) {
+            if (capture) {
+                const char* hint = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+                previous_background_hint_ = hint ? std::optional<std::string>(hint) : std::nullopt;
+                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+            } else if (previous_background_hint_) {
+                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, previous_background_hint_->c_str());
+            } else {
+                SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+            }
+            capturing_gamepad_ = capture;
+        }
+    }
+
+    void handle(const SDL_Event& event, MacMenuControls& menu) {
+        controller_.handle(event);
+        if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
+            event.type == SDL_EVENT_GAMEPAD_REMAPPED ||
+            event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            menu.input_devices_changed();
+        }
+        if (menu.wants_gamepad_capture() && controller_.id() != 0) {
+            if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.which == controller_.id()) {
+                const char* button = InputBindings::button_name(
+                    static_cast<SDL_GamepadButton>(event.gbutton.button));
+                if (button) menu.capture_gamepad(button);
+            }
+            if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && event.gaxis.which == controller_.id() &&
+                std::abs(int(event.gaxis.value)) >= 24576) {
+                const char* axis = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(event.gaxis.axis));
+                if (axis) {
+                    const auto binding = std::string(event.gaxis.value < 0 ? "-" : "+") + axis;
+                    menu.capture_gamepad(binding.c_str());
+                }
+            }
+        }
+    }
+
+    VpadInput read(const MacMenuControls& menu) {
+        const bool editing = menu.editing_input();
+        const auto source = bindings_.source;
+        const auto enabled = [source, editing](InputSource type) {
+            return !editing && (source == InputSource::automatic || source == type);
+        };
+        VpadInput keyboard;
+        if (enabled(InputSource::keyboard)) {
+            int num_keys{};
+            const bool* keys = SDL_GetKeyboardState(&num_keys);
+            keyboard = bindings_.keyboard_input(keys, num_keys);
+            normalize_vpad_sticks(keyboard.sticks);
+        }
+        uint32_t buttons = keyboard.buttons;
+        const char* auto_a_duration = NWII_CACHED_GETENV("NWIIU_AUTO_A_MS");
+        const uint64_t auto_a_limit =
+            auto_a_duration == nullptr
+                ? 5000u
+                : static_cast<uint64_t>(
+                      std::strtoull(auto_a_duration, nullptr, 10));
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_A") != nullptr &&
+            SDL_GetTicks() < auto_a_limit &&
+            (SDL_GetTicks() / 500) % 2 == 0) {
+            buttons |= vpad_button::a;
+        }
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_START") != nullptr &&
+            (SDL_GetTicks() / 500) % 2 == 0) {
+            buttons |= vpad_button::plus;
+        }
+        // Read DSU each pump so switching sources does not leave old samples queued.
+        VpadInput input = dsu_.read();
+        if (!enabled(InputSource::dsu)) input = {};
+        const auto local = enabled(InputSource::gamepad)
+            ? bindings_.gamepad_input(controller_.gamepad()) : VpadInput{};
+        input.buttons |= buttons | local.buttons;
+        for (size_t i = 0; i < input.sticks.size(); i += 2) {
+            const auto magnitude = [i](const auto& sticks) {
+                return sticks[i] * sticks[i] + sticks[i + 1] * sticks[i + 1];
+            };
+            if (magnitude(local.sticks) > magnitude(input.sticks)) {
+                input.sticks[i] = local.sticks[i];
+                input.sticks[i + 1] = local.sticks[i + 1];
+            }
+            if (magnitude(keyboard.sticks) > 0.0f) {
+                input.sticks[i] = keyboard.sticks[i];
+                input.sticks[i + 1] = keyboard.sticks[i + 1];
+            }
+        }
+        return input;
+    }
+
+    void configure(InputControlAction action, int index, const char* value, InputControlsView& view) {
+        auto candidate = bindings_;
+        const auto devices = controller_.devices();
+        view.status.clear();
+        bool save = false;
+        switch (action) {
+            case InputControlAction::source:
+                if (index >= 0 && index < int(std::size(InputBindings::sources))) {
+                    candidate.source = static_cast<InputSource>(index);
+                    save = true;
+                }
+                break;
+            case InputControlAction::device:
+                if (index == 0) {
+                    candidate.device.clear();
+                    save = true;
+                } else if (index > 0 && size_t(index) <= devices.size()) {
+                    candidate.device = devices[index - 1].key;
+                    save = true;
+                }
+                break;
+            case InputControlAction::key:
+            case InputControlAction::gamepad:
+            case InputControlAction::clear_key:
+            case InputControlAction::clear_gamepad: {
+                const bool keyboard = action == InputControlAction::key || action == InputControlAction::clear_key;
+                save = candidate.rebind(size_t(index), keyboard, value ? value : "");
+                if (!save) view.status = "Input could not be bound.";
+                break;
+            }
+            case InputControlAction::reset:
+                candidate.reset();
+                save = true;
+                break;
+            case InputControlAction::reload:
+                if (candidate.load(view.status)) {
+                    bindings_ = std::move(candidate);
+                    controller_.select(bindings_.device);
+                    view.status = "Bindings reloaded.";
+                }
+                break;
+            case InputControlAction::edit_file: {
+                std::error_code ec;
+                if (!std::filesystem::exists(bindings_.path(), ec)) {
+                    bindings_.save(view.status);
+                }
+                break;
+            }
+            case InputControlAction::refresh:
+                break;
+        }
+        if (save && candidate.save(view.status)) {
+            bindings_ = std::move(candidate);
+            controller_.select(bindings_.device);
+            view.status = "Bindings saved.";
+        }
+        view.file = bindings_.path().string();
+        view.source = static_cast<int>(bindings_.source);
+        view.can_capture_gamepad = controller_.gamepad() && SDL_GamepadConnected(controller_.gamepad());
+        view.device = 0;
+        view.devices = {"First Available"};
+        for (const auto& device : devices) {
+            view.devices.push_back(device.name);
+            if (device.key == bindings_.device) view.device = int(view.devices.size() - 1);
+        }
+        if (!bindings_.device.empty() && view.device == 0) {
+            view.devices.emplace_back("Selected Controller Disconnected");
+            view.device = int(view.devices.size() - 1);
+        }
+        view.rows.clear();
+        for (size_t i = 0; i < InputBindings::count; ++i) {
+            view.rows.push_back({input_actions[i].label, bindings_.name(i, true), bindings_.name(i, false)});
+        }
+    }
+
+private:
+    static std::filesystem::path input_config_path() {
+        if (const char* custom = std::getenv("NWIIU_INPUT_CONFIG"); custom && *custom) {
+            return std::filesystem::absolute(custom);
+        }
+        if (const char* home = std::getenv("HOME"); home && *home) {
+#if defined(__APPLE__)
+            return std::filesystem::path(home) / "Library/Application Support/nWiiURecomp/controls.ini";
+#else
+            return std::filesystem::path(home) / ".config/nWiiURecomp/controls.ini";
+#endif
+        }
+        return std::filesystem::absolute("controls.ini");
+    }
+
+    SdlController controller_;
+    DsuController dsu_;
+    InputBindings bindings_{input_config_path()};
+    bool capturing_gamepad_{};
+    std::optional<std::string> previous_background_hint_;
+};
+
+} // namespace nwii::runtime

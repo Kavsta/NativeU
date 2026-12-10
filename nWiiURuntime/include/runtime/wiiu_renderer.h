@@ -40,10 +40,8 @@
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/sdl_gamepad_display.h"
+#include "runtime/sdl_input_controls.h"
 #include "runtime/sdl_present_geometry.h"
-#include "runtime/sdl_controller.h"
-#include "runtime/dsu_controller.h"
-#include "runtime/mac_menu_controls.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
@@ -149,11 +147,11 @@ public:
             ? GamePadLayout::corner : GamePadLayout::hidden;
 #if defined(__APPLE__)
         menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
-                              active_upscale(), !res_cfg_.on() && metalfx::available());
+                              active_upscale(), !res_cfg_.on() && metalfx::available(),
+                              request_input_control);
 #endif
         run_startup_prewarm();
-        controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
-        dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
+        input_controls_.initialize();
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
@@ -306,7 +304,7 @@ public:
         }
         menu_controls_.detach();
         gamepad_display_.shutdown();
-        controller_.shutdown();
+        input_controls_.shutdown();
         SDL_DestroyAudioStream(audio_);
         SDL_DestroyRenderer(renderer_);
         gpu_.reset();
@@ -327,6 +325,7 @@ public:
             }
             event_pump_ms_ = now;
         }
+        input_controls_.update_capture(menu_controls_);
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT ||
@@ -339,7 +338,7 @@ public:
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
-            controller_.handle(event);
+            input_controls_.handle(event, menu_controls_);
             if (!gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
@@ -354,67 +353,7 @@ public:
                     static_cast<unsigned long long>(swap_count_), focused);
             }
         }
-        const bool* key = SDL_GetKeyboardState(nullptr);
-        uint32_t buttons = 0;
-        if (key[SDL_SCANCODE_P]) {
-            buttons |= 1u << 3;
-        }
-        if (key[SDL_SCANCODE_DOWN]) {
-            buttons |= 1u << 8;
-        }
-        if (key[SDL_SCANCODE_UP]) {
-            buttons |= 1u << 9;
-        }
-        if (key[SDL_SCANCODE_RIGHT]) {
-            buttons |= 1u << 10;
-        }
-        if (key[SDL_SCANCODE_LEFT]) {
-            buttons |= 1u << 11;
-        }
-        if (key[SDL_SCANCODE_ESCAPE]) {
-            buttons |= 1u << 14;
-        }
-        if (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_SPACE]) {
-            buttons |= 1u << 15;
-        }
-        const char* auto_a_duration = NWII_CACHED_GETENV("NWIIU_AUTO_A_MS");
-        const uint64_t auto_a_limit =
-            auto_a_duration == nullptr
-                ? 5000u
-                : static_cast<uint64_t>(
-                      std::strtoull(auto_a_duration, nullptr, 10));
-        if (NWII_CACHED_GETENV("NWIIU_AUTO_A") != nullptr &&
-            SDL_GetTicks() < auto_a_limit &&
-            (SDL_GetTicks() / 500) % 2 == 0) {
-            buttons |= 1u << 15;
-        }
-        if (NWII_CACHED_GETENV("NWIIU_AUTO_START") != nullptr &&
-            (SDL_GetTicks() / 500) % 2 == 0) {
-            buttons |= 1u << 3;
-        }
-        VpadInput input = dsu_.read();
-        const VpadInput local = controller_.read();
-        input.buttons |= buttons | local.buttons;
-        std::array keyboard{
-            float(key[SDL_SCANCODE_D]) - float(key[SDL_SCANCODE_A]),
-            float(key[SDL_SCANCODE_W]) - float(key[SDL_SCANCODE_S]),
-            float(key[SDL_SCANCODE_L]) - float(key[SDL_SCANCODE_J]),
-            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K])};
-        normalize_vpad_sticks(keyboard);
-        for (size_t i = 0; i < input.sticks.size(); i += 2) {
-            const auto magnitude = [i](const auto& sticks) {
-                return sticks[i] * sticks[i] + sticks[i + 1] * sticks[i + 1];
-            };
-            if (magnitude(local.sticks) > magnitude(input.sticks)) {
-                input.sticks[i] = local.sticks[i];
-                input.sticks[i + 1] = local.sticks[i + 1];
-            }
-            if (magnitude(keyboard) > 0.0f) {
-                input.sticks[i] = keyboard[i];
-                input.sticks[i + 1] = keyboard[i + 1];
-            }
-        }
-        cafe_.set_vpad_input(input);
+        cafe_.set_vpad_input(input_controls_.read(menu_controls_));
         return true;
     }
 
@@ -10139,8 +10078,7 @@ private:
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
     SdlGamePadDisplay gamepad_display_;
-    SdlController controller_;
-    DsuController dsu_;
+    SdlInputControls input_controls_;
     // all renderer guest reads go through mem_ (live in sync mode,
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
@@ -10451,6 +10389,11 @@ private:
     std::optional<uint32_t> requested_upscale_;
     GamePadLayout shown_layout_{GamePadLayout::hidden};
     uint32_t shown_upscale_{};
+
+    static void request_input_control(void* context, InputControlAction action, int index,
+                                      const char* value, InputControlsView& view) {
+        static_cast<WiiURenderer*>(context)->input_controls_.configure(action, index, value, view);
+    }
 
     static void request_menu_control(void* context, MenuControl control, int value) {
         auto& renderer = *static_cast<WiiURenderer*>(context);

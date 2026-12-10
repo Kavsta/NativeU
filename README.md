@@ -88,6 +88,26 @@ and [shader-list guide](docs/games/bringup-shader-list.md) cover the shared tool
 The native Color Splash profile and game-specific data live in
 [SplashComp](https://github.com/Kavsta/SplashComp).
 
+## Controls
+
+Every generated native runner with a macOS game window has a **Controls** menu.
+Choose **Controls → Configure…**, select an input source or SDL device, then
+click a binding and press a key, controller button, or stick direction. The
+same bindings are available to each game that reads the Wii U GamePad.
+Games that require a separate Wii Remote channel still need support for that
+channel in the runtime.
+
+The shared defaults are **A = Enter or Space**, **B = Escape**, **X = T**,
+**Y = Y**, and **Plus = P**. **WASD** controls the left stick, **IJKL** the
+right stick, and the arrow keys the D-pad. The mouse or trackpad can touch
+the GamePad display.
+
+**Controls → Edit Bindings File…** opens
+`~/Library/Application Support/nWiiURecomp/controls.ini`. After saving, choose
+**Reload Bindings** to apply changes while the game is running. For a separate
+bindings file per game, set `NWIIU_INPUT_CONFIG` to the desired path in the
+game launcher. `NWIIU_CONTROLLER_MAPPINGS` still accepts SDL device definitions.
+
 ## Display and audio
 
 The TV picture stays 16:9 in fullscreen and adds black bars where needed.
