@@ -100,7 +100,7 @@ def canonical_fetch(fetch):
 
 
 def legacy_pipeline_hash(vs, ps, fetch, cube):
-    """wwhd_renderer shader_content_hash with NWIIU_SHADER_MEMO off (Twilight Princess HD profile): one FNV over the cube
+    """WiiURenderer shader_content_hash with NWIIU_SHADER_MEMO off (Twilight Princess HD profile): one FNV over the cube
     mask, then (struct words, size, program words) of vertex, pixel and fetch shader. vs / ps = (words, program)."""
     h = 1469598103934665603
     h = ((h ^ cube) * 1099511628211) & S.M64

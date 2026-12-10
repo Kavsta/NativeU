@@ -209,7 +209,7 @@ void test_deterministic_project() {
                      "runner reports native dispatch count");
     require_contains(runner, "Native fallbacks: ",
                      "runner reports native fallback count");
-    require_contains(runner, "nwii::runtime::WwhdRenderer display",
+    require_contains(runner, "nwii::runtime::WiiURenderer display",
                      "window mode starts the GX2 event renderer");
 
     test::require(sizeof(((nwiiu_static_module*)nullptr)->title_version) ==
@@ -499,7 +499,7 @@ void test_interpreter_only_project() {
                      "the hook stays in the patch coverage");
     require_contains(registry, "void register_recompiled_blocks(",
                      "the runner's registration entry point exists");
-    require_contains(read_file(root / "main.cpp"), "nwii::runtime::WwhdRenderer",
+    require_contains(read_file(root / "main.cpp"), "nwii::runtime::WiiURenderer",
                      "the runner keeps the renderer");
 
     // Same inputs without the option still translate (and fail on the word).

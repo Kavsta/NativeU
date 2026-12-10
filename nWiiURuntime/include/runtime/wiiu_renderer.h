@@ -50,7 +50,7 @@
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
-#include "runtime/wwhd_gpu.h"
+#include "runtime/wiiu_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/render_thread.h"
 #include "runtime/snap_plan.h"
@@ -95,9 +95,9 @@ extern "C" int __llvm_profile_write_file(void);
 
 namespace nwii::runtime {
 
-class WwhdRenderer {
+class WiiURenderer {
 public:
-    WwhdRenderer(ExecutionImage& image, CafeRuntime& cafe)
+    WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
@@ -144,7 +144,7 @@ public:
             SDL_Quit();
             fail("SDL audio");
         }
-        gpu_ = std::make_unique<WwhdGpu>();
+        gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
 #if defined(__APPLE__)
@@ -265,7 +265,7 @@ public:
         }
     }
 
-    ~WwhdRenderer() {
+    ~WiiURenderer() {
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
             gx2_.set_render_live({}, {}, {});
@@ -314,8 +314,8 @@ public:
         SDL_Quit();
     }
 
-    WwhdRenderer(const WwhdRenderer&) = delete;
-    WwhdRenderer& operator=(const WwhdRenderer&) = delete;
+    WiiURenderer(const WiiURenderer&) = delete;
+    WiiURenderer& operator=(const WiiURenderer&) = delete;
 
     bool pump_events() {
         if (NWII_CACHED_GETENV("NWIIU_EVENT_PUMP_TRACE") != nullptr) {
@@ -1548,13 +1548,13 @@ private:
                    "c[4 + int(AR.x)].x") != std::string::npos;
     }
 
-    static std::optional<std::vector<WwhdGpu::RectQuad>>
+    static std::optional<std::vector<WiiUGpu::RectQuad>>
     expand_constant_rects(const std::vector<uint32_t>& indices,
                           std::span<const uint32_t> uniforms) {
         if (uniforms.size() < 256 * 4 || indices.size() < 3) {
             return std::nullopt;
         }
-        std::vector<WwhdGpu::RectQuad> rects;
+        std::vector<WiiUGpu::RectQuad> rects;
         rects.reserve(indices.size() / 3);
         const auto read_vector = [uniforms](uint32_t index) {
             std::array<uint32_t, 4> result{};
@@ -1588,7 +1588,7 @@ private:
                 return std::nullopt;
             }
             const std::array<uint32_t, 3> ids{i0, i1, i2};
-            std::array<WwhdGpu::RectVertex, 3> input{};
+            std::array<WiiUGpu::RectVertex, 3> input{};
             for (size_t vertex = 0; vertex < input.size(); ++vertex) {
                 input[vertex].position = read_vector(ids[vertex]);
                 input[vertex].varying = read_vector(ids[vertex] + 4);
@@ -1604,7 +1604,7 @@ private:
             const float d02 = distance_squared(input[0], input[2]);
             const float d12 = distance_squared(input[1], input[2]);
 
-            WwhdGpu::RectQuad rect{};
+            WiiUGpu::RectQuad rect{};
             if (d01 > d02 && d01 > d12) {
                 rect = {input[2], input[1], input[0],
                         {generate(input[0].position, input[1].position,
@@ -1652,7 +1652,7 @@ private:
 
     // MRT colour targets 1..7 (NWIIU_RT_FORMATS=1): created empty, rendered
     // by the GPU path only.
-    WwhdGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
+    WiiUGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
         const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
@@ -1666,7 +1666,7 @@ private:
             .first->second;
     }
 
-    WwhdGpu::Texture& gpu_target(uint32_t descriptor,
+    WiiUGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
         const auto value = color_surface(descriptor);
         const auto key = target_key(value);
@@ -2283,8 +2283,8 @@ private:
     // command stream when that is byte-identical (rt_snapshot_gpu_exact).
     // nullopt = take the CPU path (also under NWIIU_GPU_SOURCE_TRACE, which
     // prints downloaded pixels).
-    std::optional<WwhdGpu::Texture> rt_snapshot_gpu(const TargetKey& key,
-                                                    const WwhdGpu::Texture& source) {
+    std::optional<WiiUGpu::Texture> rt_snapshot_gpu(const TargetKey& key,
+                                                    const WiiUGpu::Texture& source) {
         if (!rt_snapshot_gpu_on_ ||
             NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
             return std::nullopt;
@@ -2330,9 +2330,9 @@ private:
     // (NWIIU_RT_DIRECT_SAMPLE=1): the target itself is bound, or a GPU copy
     // of it when it is also the colour output of this draw. Returns a null
     // texture when the legacy CPU snapshot must be used.
-    WwhdGpu::Texture gpu_direct_target_sample(
+    WiiUGpu::Texture gpu_direct_target_sample(
         const TargetKey& sampled_key, const TargetKey& live_key,
-        WwhdGpu::Texture live, const TargetKey* output_key,
+        WiiUGpu::Texture live, const TargetKey* output_key,
         const Surface& value) {
         const RtSamplePath sample_path =
             mrt_active_on_
@@ -2383,7 +2383,7 @@ private:
         return snapshot->second;
     }
 
-    WwhdGpu::Texture gpu_sampled_texture(
+    WiiUGpu::Texture gpu_sampled_texture(
         uint32_t descriptor, const TargetKey* output_key = nullptr,
         uint32_t sampler_address = 0) {
         last_sample_src_ = TexSource::null_texture;
@@ -2458,15 +2458,15 @@ private:
         }
         // Only targets with this view's image address can share its backing
         // (rt_same_backing); walk that key range, not the whole map.
-        std::optional<WwhdGpu::Texture> aliased;
+        std::optional<WiiUGpu::Texture> aliased;
         for_each_same_backing(
             gpu_targets_, target_key_value,
-            [&](const TargetKey& candidate_key, const WwhdGpu::Texture& candidate) {
+            [&](const TargetKey& candidate_key, const WiiUGpu::Texture& candidate) {
             if (surface_cache_on_ &&
                 !(cached_source && *cached_source == candidate_key)) {
                 return false;
             }
-            aliased = [&]() -> WwhdGpu::Texture {
+            aliased = [&]() -> WiiUGpu::Texture {
                 // A GX2 texture view can describe the same backing image with
                 // reduced logical dimensions while preserving its full pitch and
                 // allocation size. Sample the live GPU target instead of stale
@@ -2736,7 +2736,7 @@ private:
     // First-use creation of a static (CPU-decoded) sampled texture from its
     // level-0 RGBA8 pixels: signature record, mips, sRGB/snorm format,
     // upload. Shared by the draw path and NWIIU_TEX_PRELOAD adoption.
-    WwhdGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
+    WiiUGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
                                             uint32_t descriptor,
                                             const std::vector<uint8_t>& pixels) {
         if (texture_revalidate_ && !snapshot_async()) {
@@ -2991,7 +2991,7 @@ private:
         }
         return true;
     }
-    std::optional<WwhdGpu::Texture> create_bc_native(const TextureKey& key, const Surface& value,
+    std::optional<WiiUGpu::Texture> create_bc_native(const TextureKey& key, const Surface& value,
                                                      uint32_t descriptor) {
         static const bool tex_mips = NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr;
         static const bool tex_srgb = NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
@@ -3009,7 +3009,7 @@ private:
             // the RGBA8 path would build a mip chain: take the guest's levels
             if (tex_bc_native_mode() == 2) return std::nullopt;
             levels = std::min<uint32_t>(guest_mips,
-                                        WwhdGpu::mip_levels_for(value.width, value.height));
+                                        WiiUGpu::mip_levels_for(value.width, value.height));
             bc.mips = guest_mips_of(descriptor, value, levels);
             if (bc.mips.levels <= 1) return std::nullopt;  // not a plain 2D texture
         }
@@ -3032,7 +3032,7 @@ private:
     }
 
     void refresh_gpu_texture(const TextureKey& key, const Surface& value,
-                             WwhdGpu::Texture& texture) {
+                             WiiUGpu::Texture& texture) {
         if (const auto tag = movie_tag(value)) {
             // The guest bytes behind a tag never change (only the tag does),
             // so the content signature cannot see a new frame: compare serials.
@@ -3688,7 +3688,7 @@ private:
     // ---- pmfix NWIIU_TARGET_DUMP ----------------------------------------
     struct DumpTarget {
         unsigned slot{};
-        WwhdGpu::Texture texture;
+        WiiUGpu::Texture texture;
         uint32_t image{};
         uint32_t format{};
         bool active{true};
@@ -3702,7 +3702,7 @@ private:
         bool range{};  // per-draw (range) mode
         bool probe{};  // TPROBE lines
         std::vector<DumpTarget> targets;
-        WwhdGpu::Texture depth{};
+        WiiUGpu::Texture depth{};
         uint32_t depth_image{};
         bool valid{};
         bool same_set(const TargetDumpGroup& other) const {
@@ -3770,9 +3770,9 @@ private:
 
     // Before the draw is issued. Group mode (no draw range): the previous
     // group is written now, before this draw can overwrite a shared target.
-    bool target_dump_begin(const Gx2State& state, WwhdGpu::Texture& output,
-                           const std::vector<WwhdGpu::Texture>& mrt,
-                           const WwhdGpu::Raster* raster,
+    bool target_dump_begin(const Gx2State& state, WiiUGpu::Texture& output,
+                           const std::vector<WiiUGpu::Texture>& mrt,
+                           const WiiUGpu::Raster* raster,
                            TargetDumpGroup& group) {
         const auto& files = target_dump_list();
         const auto& probes = target_probe_list();
@@ -3792,7 +3792,7 @@ private:
         group.probe = probe_here;
         group.last_draw = state.draw_count;
         group.ps = state.pixel_shader_address;
-        const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
+        const auto add = [&](unsigned slot, const WiiUGpu::Texture& texture) {
             DumpTarget target;
             target.slot = slot;
             target.texture = texture;
@@ -3933,7 +3933,7 @@ private:
                 const auto raw = gpu_->download_raw(t);
                 DumpStats stats;
                 const auto rgba = dump_rgba8(
-                    t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
+                    t.format, WiiUGpu::texel_bytes(t.format), raw.data(),
                     static_cast<size_t>(t.width) * t.height, &stats);
                 const auto name = group.range
                     ? dump_file_name_indexed("t", group.swap, group.swap_index, target.slot,
@@ -3979,16 +3979,16 @@ private:
                                                          : latte_depth_view_translation();
                 auto scratch = gpu_->create_target(group.depth.width,
                                                    group.depth.height);
-                WwhdGpu::Raster raster;
+                WiiUGpu::Raster raster;
                 raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
                 const std::tuple<uint32_t, uint32_t, uint32_t> key{0xD0D0D0D0u,
                                                                    0xD0D0D0D1u, 0u};
                 const std::array<uint32_t, 4> zero{};
                 const std::array<uint32_t, 3> indices{0, 1, 2};
-                const std::array<WwhdGpu::Texture, 1> sampled{group.depth};
+                const std::array<WiiUGpu::Texture, 1> sampled{group.depth};
                 gpu_->draw(key, view, scratch,
-                           std::span<const WwhdGpu::VertexStream>{}, indices,
-                           zero, zero, std::span<const WwhdGpu::Texture>{},
+                           std::span<const WiiUGpu::VertexStream>{}, indices,
+                           zero, zero, std::span<const WiiUGpu::Texture>{},
                            sampled, {}, &raster);
                 auto view_pixels = gpu_->download(scratch);
                 const size_t texels = static_cast<size_t>(scratch.width) * scratch.height;
@@ -4317,7 +4317,7 @@ private:
     // Unbound hole below an active colour slot: a same-size scratch target.
     // wwhd4 NWIIU_DEPTH_ONLY_PASS: never-written colour target of a depth-only
     // pass, sized like its depth buffer (format kept: same pipeline formats).
-    WwhdGpu::Texture depth_only_placeholder(uint32_t width, uint32_t height,
+    WiiUGpu::Texture depth_only_placeholder(uint32_t width, uint32_t height,
                                             HostFormat format) {
         const auto key = std::tuple{width, height, static_cast<uint32_t>(format)};
         auto found = depth_only_placeholders_.find(key);
@@ -4330,7 +4330,7 @@ private:
         return found->second;
     }
 
-    WwhdGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
+    WiiUGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
         const auto key = std::pair{width, height};
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
@@ -4438,7 +4438,7 @@ private:
         bool built{};
         uint8_t stale{};
         uint32_t max_index{}, range_first{};
-        std::vector<WwhdGpu::VertexStream> streams;  // view set, data empty
+        std::vector<WiiUGpu::VertexStream> streams;  // view set, data empty
         std::shared_ptr<const std::vector<uint32_t>> indices;
         std::vector<std::pair<drawprep::StreamKey, uint64_t>> spans;
         size_t bytes{};
@@ -5018,7 +5018,7 @@ private:
             max_index = prep_rec->max_index;
             range_first = prep_rec->range_first;
         }
-        std::vector<WwhdGpu::VertexStream> streams;
+        std::vector<WiiUGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         const auto& rates = instance_fetch_on() ? fetch_rates(state)
                                                 : no_fetch_rates();
@@ -5074,12 +5074,12 @@ private:
             const uint32_t vertices = source.stride == 0
                                           ? max_index + 1
                                           : source.size / source.stride;
-            WwhdGpu::VertexStream stream{
+            WiiUGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
                 struct PrepTimer {
-                    WwhdRenderer* self;
+                    WiiURenderer* self;
                     std::chrono::steady_clock::time_point t0;
                     ~PrepTimer() { self->prep_ns_streams_ += self->prep_since(t0); }
                 } prep_timer{this, prep_t0};
@@ -5402,7 +5402,7 @@ private:
             ps_exports = pixel_export_mask(state);
         }
         std::vector<SampleTag> sample_tags;
-        std::vector<WwhdGpu::Texture> vertex_sampled;
+        std::vector<WiiUGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
             if (slot >= state.vertex_texture_addresses.size() ||
@@ -5422,7 +5422,7 @@ private:
                 return fallback(error.what());
             }
         }
-        std::vector<WwhdGpu::Texture> sampled;
+        std::vector<WiiUGpu::Texture> sampled;
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
             if (slot >= state.pixel_texture_addresses.size() ||
@@ -5684,7 +5684,7 @@ private:
             pending_clears_.erase(clear);
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
-        std::vector<WwhdGpu::Texture> mrt_targets;
+        std::vector<WiiUGpu::Texture> mrt_targets;
         if (rt_formats_on_ && mrt_active_on_) {
             // Only the active buffers are written; an inactive slot below the
             // highest active one stays attached with a zero write mask (an
@@ -5719,7 +5719,7 @@ private:
         // wwhd4 NWIIU_DEPTH_ONLY_PASS: a draw that writes no colour renders at
         // the depth buffer's size (colour placeholder, MRT slots dropped);
         // `pass_output` replaces `output` as the pass target from here on.
-        WwhdGpu::Texture pass_output = output;
+        WiiUGpu::Texture pass_output = output;
         if (mrt_active_on_ && raster_on_ && gpu_->depth_supported() &&
             state.depth_buffer_address != 0 && depth_only_pass_enabled()) {
             const auto ds = depth_view_surface(state.depth_buffer_address);
@@ -5761,7 +5761,7 @@ private:
                 ps_samplers.push_back(sampler);
             }
         }
-        const WwhdGpu::DrawExtras extras{mrt_targets, ps_samplers};
+        const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
         // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
         // every sampled texture with format, mips, tile mode, sampler words).
@@ -6148,8 +6148,8 @@ private:
         }
         // pmrender step 6 (NWIIU_RASTER_STATE=1): depth attachment, depth /
         // stencil / cull / colour-mask pipeline state, viewport, scissor.
-        WwhdGpu::Raster raster_storage;
-        const WwhdGpu::Raster* raster = nullptr;
+        WiiUGpu::Raster raster_storage;
+        const WiiUGpu::Raster* raster = nullptr;
         if (raster_on_ && gpu_->depth_supported()) {
             vertex_uniforms.insert(
                 vertex_uniforms.end(),
@@ -6272,7 +6272,7 @@ private:
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
         } else {
-            std::span<const WwhdGpu::VertexStream> streams_use = streams;
+            std::span<const WiiUGpu::VertexStream> streams_use = streams;
             std::span<const uint32_t> indices_use = indices;
             if (prep_skip) {
                 streams_use = prep_rec->streams;
@@ -6325,7 +6325,7 @@ private:
                     r.range_first = range_first;
                     r.streams.reserve(streams.size());
                     for (size_t i = 0; i < streams.size(); ++i) {
-                        WwhdGpu::VertexStream v{streams[i].location, streams[i].format,
+                        WiiUGpu::VertexStream v{streams[i].location, streams[i].format,
                                                 streams[i].pitch, {}, streams[i].view};
                         if (v.view == nullptr) {
                             v.view = std::make_shared<const std::vector<uint8_t>>(streams[i].data);
@@ -6594,7 +6594,7 @@ private:
 
     // ---- pmrender step 6: depth / raster state --------------------------------
     struct DepthEntry {
-        WwhdGpu::Texture texture;
+        WiiUGpu::Texture texture;
         DepthClear pending;
         // wwhd4 NWIIU_DEPTH_ARRAY: bumped by every depth write / clear / copy
         // into this target (an assembled depth array re-copies a layer when
@@ -6647,13 +6647,13 @@ private:
         return !gpu_depth_array_sources(descriptor).empty();
     }
     struct DepthArrayEntry {
-        WwhdGpu::Texture texture;
+        WiiUGpu::Texture texture;
         std::vector<DepthArrayLayerSource> copied;
     };
     // The array texture bound for `descriptor`: every slice's GPU depth target
     // copied into its layer (only layers whose source was written since the
     // last copy). Slices never rendered get a cleared (far) target first.
-    std::optional<WwhdGpu::Texture> gpu_depth_array(uint32_t descriptor) {
+    std::optional<WiiUGpu::Texture> gpu_depth_array(uint32_t descriptor) {
         const auto found_sources = gpu_depth_array_sources(descriptor);
         if (found_sources.empty()) {
             return std::nullopt;
@@ -6820,8 +6820,8 @@ private:
     }
 
     // Fills `out`; false = the draw rasterises nothing.
-    bool build_raster(const Gx2State& state, const WwhdGpu::Texture& output,
-                      uint32_t target_mask, WwhdGpu::Raster& out) {
+    bool build_raster(const Gx2State& state, const WiiUGpu::Texture& output,
+                      uint32_t target_mask, WiiUGpu::Raster& out) {
         bool depth_bound = false;
         TargetKey depth_key{};
         uint32_t depth_image = 0;
@@ -6910,7 +6910,7 @@ private:
     // reads the GPU depth, not stale guest RAM. Not while it is the depth
     // attachment of the current draw (feedback), and only for a surface that
     // was rendered here.
-    std::optional<WwhdGpu::Texture> gpu_sampled_depth(const Surface& value) {
+    std::optional<WiiUGpu::Texture> gpu_sampled_depth(const Surface& value) {
         if (!raster_on_ || value.image == 0) {
             return std::nullopt;
         }
@@ -7518,12 +7518,12 @@ private:
             std::vector<uint8_t> pixels;
             const bool async_plain = scan_async_plain(
                 scan_async_level_on(), scan_target, scan_xfer != ScanTransfer::none,
-                WwhdGpu::is_rgba8_family(gpu_source->second.format));
+                WiiUGpu::is_rgba8_family(gpu_source->second.format));
             if (async_plain ||
                 scan_async_eligible(
                     scan_async_on(), scan_target,
                     scan_xfer == ScanTransfer::encode,
-                    WwhdGpu::is_rgba8_family(gpu_source->second.format))) {
+                    WiiUGpu::is_rgba8_family(gpu_source->second.format))) {
                 const auto& t = gpu_source->second;
                 // Resolve whatever the GPU has finished; block only when every
                 // slot is still in flight.
@@ -7534,7 +7534,7 @@ private:
                 auto& slot = scan_slots_[index];
                 slot.read = gpu_->begin_download_raw_async(t, true);
                 slot.format = t.format;
-                slot.bytes_per_texel = WwhdGpu::texel_bytes(t.format);
+                slot.bytes_per_texel = WiiUGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
                 slot.plain = async_plain;
                 slot.width = t.width * t.scale;
@@ -7549,12 +7549,12 @@ private:
             // Any synchronous writer must not be overtaken by older frames.
             scan_async_drain();
             if (scan_xfer == ScanTransfer::encode &&
-                !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
+                !WiiUGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
                 const auto raw = gpu_->download_raw(t, true);
                 // hitches: the readback holds the target's texels (in_w x
                 // in_h); scan_w x scan_h also carries the present factor.
-                pixels = scan_sync_encode(t.format, WwhdGpu::texel_bytes(t.format), raw,
+                pixels = scan_sync_encode(t.format, WiiUGpu::texel_bytes(t.format), raw,
                                           scan_size);
             } else {
                 pixels = gpu_->download(gpu_source->second, true);
@@ -8484,7 +8484,7 @@ private:
 
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
-        auto& self = *static_cast<WwhdRenderer*>(context);
+        auto& self = *static_cast<WiiURenderer*>(context);
         if (self.live_) {
             self.live_record(event, state);
             return;
@@ -10287,16 +10287,16 @@ private:
     SDL_AudioStream* audio_{};
     bool audio_muted_{};
     std::string audio_experiment_mode_;
-    std::unique_ptr<WwhdGpu> gpu_;
+    std::unique_ptr<WiiUGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
     progress::Overlay progress_overlay_;
-    WwhdGpu::Texture gpu_null_texture_;
-    std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
-    std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
+    WiiUGpu::Texture gpu_null_texture_;
+    std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
+    std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
     std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
-    std::map<TextureKey, WwhdGpu::Texture> gpu_cube_textures_;
+    std::map<TextureKey, WiiUGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
@@ -10345,7 +10345,7 @@ private:
         parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
     bool surface_cache_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
-    std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
+    std::map<TargetKey, WiiUGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
     // csshaderlist task 4: translations are immutable once built and shared between
@@ -10453,7 +10453,7 @@ private:
     uint32_t shown_upscale_{};
 
     static void request_menu_control(void* context, MenuControl control, int value) {
-        auto& renderer = *static_cast<WwhdRenderer*>(context);
+        auto& renderer = *static_cast<WiiURenderer*>(context);
         switch (control) {
             case MenuControl::gamepad:
                 renderer.requested_layout_ = static_cast<GamePadLayout>(value);
@@ -10627,7 +10627,7 @@ private:
     }
     // pm-mfx step 3: the scaler reads the SDL_GPU target directly (see
     // metalfx::gpu_input_eligible). nullptr = not taken (caller reads back).
-    SDL_Texture* present_upscale_gpu(const WwhdGpu::Texture& source, uint32_t in_w,
+    SDL_Texture* present_upscale_gpu(const WiiUGpu::Texture& source, uint32_t in_w,
                                      uint32_t in_h, uint32_t up, ScanTransfer xfer) {
         if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ ||
             (xfer != ScanTransfer::none && xfer != ScanTransfer::encode)) {
@@ -10686,7 +10686,7 @@ private:
     uint64_t load_unpatched_base_{};
     // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
     struct ScanAsyncSlot {
-        WwhdGpu::AsyncRead read;
+        WiiUGpu::AsyncRead read;
         HostFormat format{};
         uint32_t bytes_per_texel{};
         uint32_t up{1};  // pmload: present upscale factor
@@ -10770,11 +10770,11 @@ private:
     std::vector<Gx2RtKey> sample_outputs_;
     std::map<uint64_t, uint32_t> ps_export_masks_;
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
-    std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WwhdGpu::Texture>
+    std::map<std::pair<uint32_t, uint32_t>, WiiUGpu::Texture> mrt_placeholders_;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture>
         depth_only_placeholders_;  // wwhd4 NWIIU_DEPTH_ONLY_PASS
     uint64_t depth_only_passes_{};
-    std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
+    std::map<DepthMapKey, WiiUGpu::Texture> depth_snapshots_;
     std::map<TargetKey, DepthArrayEntry> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
     uint64_t depth_array_copies_{};
     uint32_t depth_array_logs_{};

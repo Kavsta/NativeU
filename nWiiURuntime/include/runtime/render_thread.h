@@ -46,7 +46,7 @@ inline Mode parse_mode(const char* value) {
 }
 
 // wwhd5 NWIIU_RENDER_THREAD_YIELD=1 (default off): the SDL main thread's ring
-// consumer (WwhdRenderer::live_service) returns after the command in progress
+// consumer (WiiURenderer::live_service) returns after the command in progress
 // when an interrupt() is pending, instead of first draining every queued
 // command. The cooperative scheduler hands the guest host thread one
 // instruction budget at a time (Machine::run_coop_async) and only starts the
@@ -383,7 +383,7 @@ inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t
 }
 
 // pmfix (2026-12-07): the key of one renderer surface request
-// (WwhdRenderer::live_surface_request) from its by-value descriptor copies:
+// (WiiURenderer::live_surface_request) from its by-value descriptor copies:
 // kind, mode, sub-resource word, which descriptors are present, and their
 // bytes, concatenated. The descriptor addresses are not part of it: the
 // render thread answers from the copied bytes, so two requests with equal

@@ -1,4 +1,4 @@
-#include "runtime/wwhd_gpu.h"
+#include "runtime/wiiu_gpu.h"
 #include "test_support.h"
 
 #include <shaderc/shaderc.hpp>
@@ -18,11 +18,11 @@ std::vector<uint32_t> compile(const char* text, shaderc_shader_kind kind) {
 
 std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
                             bool slab = false) {
-    // pm30: NWIIU_RESIDENT_SLAB is read when the WwhdGpu is created.
+    // pm30: NWIIU_RESIDENT_SLAB is read when the WiiUGpu is created.
     setenv("NWIIU_RESIDENT_SLAB", slab ? "1" : "0", 1);
-    WwhdGpu gpu;
+    WiiUGpu gpu;
     auto target = gpu.create_target(32, 32);
-    std::array<WwhdGpu::VertexStream, 3> streams;
+    std::array<WiiUGpu::VertexStream, 3> streams;
     for (size_t i = 0; i < streams.size(); ++i) {
         auto& s = streams[i];
         s.location = 0;
@@ -61,7 +61,7 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
                                        draw % 2 ? 0.25f : 0.75f),
                 std::bit_cast<uint32_t>(1.0f)};
             gpu.draw({1, 2, 0}, shader, target,
-                     std::span<const WwhdGpu::VertexStream>(&streams[draw % 3], 1),
+                     std::span<const WiiUGpu::VertexStream>(&streams[draw % 3], 1),
                      indices, vu, fu, {}, {});
         }
         auto pixels = gpu.download_raw(target);
@@ -96,7 +96,7 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
         const float y1 = -0.5f + static_cast<float>(i % 5) * 0.4f;
         const std::array<float, 6> vertices{x0, -1, 1, -1, x0, y1};
         std::memcpy(bytes.data(), vertices.data(), sizeof(vertices));
-        WwhdGpu::VertexStream s;
+        WiiUGpu::VertexStream s;
         s.location = 0;
         s.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
         s.pitch = 8;
@@ -107,7 +107,7 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
             std::bit_cast<uint32_t>(static_cast<float>(i % 11) / 10.0f),
             std::bit_cast<uint32_t>(static_cast<float>(i % 13) / 12.0f),
             std::bit_cast<uint32_t>(static_cast<float>(i % 3) / 2.0f), one};
-        gpu.draw({1, 2, 0}, shader, target, std::span<const WwhdGpu::VertexStream>(&s, 1),
+        gpu.draw({1, 2, 0}, shader, target, std::span<const WiiUGpu::VertexStream>(&s, 1),
                  indices, vu, fu, {}, {});
         if (i % 100 == 99) {
             auto pixels = gpu.download_raw(target);

@@ -277,7 +277,7 @@ static void test_interrupt_keeps_work() {
 }
 
 // wwhd5 NWIIU_RENDER_THREAD_YIELD: the consumer loop of
-// WwhdRenderer::live_service (peek / execute / complete, wait_work when empty),
+// WiiURenderer::live_service (peek / execute / complete, wait_work when empty),
 // with the yield check after each completed command. `interrupt_before` = id
 // of the command during whose execution the producer side calls interrupt()
 // (the guest finishing its budget). Returns why the call ended.

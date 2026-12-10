@@ -43,7 +43,7 @@
 
 namespace nwii::runtime {
 
-class WwhdGpu {
+class WiiUGpu {
 public:
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
@@ -275,7 +275,7 @@ public:
         std::array<uint32_t, 7> mrt_blend{};
     };
 
-    explicit WwhdGpu(bool optimize_fragments = spirvopt::enabled())
+    explicit WiiUGpu(bool optimize_fragments = spirvopt::enabled())
         : optimize_fragments_(optimize_fragments && spirvopt::available()) {
         backend_ = msl::selected_backend();
         device_ = backend_ == msl::Backend::metal
@@ -396,7 +396,7 @@ public:
         }
     }
 
-    ~WwhdGpu() {
+    ~WiiUGpu() {
         shader_async::shutdown_global();  // workers touch pipelines_/device_
         try {
             flush();
@@ -432,8 +432,8 @@ public:
         SDL_DestroyGPUDevice(device_);
     }
 
-    WwhdGpu(const WwhdGpu&) = delete;
-    WwhdGpu& operator=(const WwhdGpu&) = delete;
+    WiiUGpu(const WiiUGpu&) = delete;
+    WiiUGpu& operator=(const WiiUGpu&) = delete;
 
     Texture create_target(uint32_t width, uint32_t height,
                           std::span<const uint8_t> pixels = {},
@@ -2449,8 +2449,8 @@ private:
     VertexStageCache vertex_stage_cache_;
     // pm30 NWIIU_RESIDENT_SLAB (resident_slab.h): slab buffers for resident
     // vertex data. Render thread only. Shared so region holders that outlive
-    // the WwhdGpu members only touch the allocator (buffers are released in
-    // ~WwhdGpu before the device).
+    // the WiiUGpu members only touch the allocator (buffers are released in
+    // ~WiiUGpu before the device).
     struct SlabPool {
         SDL_GPUDevice* device{};
         rslab::Allocator alloc;

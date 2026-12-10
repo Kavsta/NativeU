@@ -50,6 +50,11 @@ Start with the generic profile when analyzing or recompiling an unidentified tit
 
 The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
+The shared renderer lives in `runtime/wiiu_renderer.h` and uses the GPU backend
+in `runtime/wiiu_gpu.h`. If an existing generated runner still includes the old
+renderer header, regenerate its source with the updated `nwiiu-recompile` before
+building it again.
+
 ## Shared runtime updates
 
 - Cafe `lzma920` dictionary imports decode LZMA and LZMA2 streams using Igor

@@ -334,7 +334,7 @@ std::string runner_source(const analyzer::GameConfig& config) {
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "runtime/machine.h"
-#include "runtime/wwhd_renderer.h"
+#include "runtime/wiiu_renderer.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
             stop = machine.run(options.max_instructions,
                                nwii::runtime::kSchedulerQuantum);
         } else {
-            nwii::runtime::WwhdRenderer display(image,
+            nwii::runtime::WiiURenderer display(image,
                                                 machine.cafe_runtime());
             uint64_t executed = 0;
             while (executed < options.max_instructions && !host_closed) {
