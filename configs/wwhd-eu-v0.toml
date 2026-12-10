@@ -137,6 +137,10 @@ NWIIU_DL_DEPTH_VIEW = "1"
 NWIIU_RT_COMP_MAP = "1"
 NWIIU_MUL_NONIEEE = "1"
 NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+# wiimetal 2026-12-10: a draw skipped while its pipeline builds keeps the depth clear it carried; a
+# pipeline the driver refuses is tried again instead of ending the game. No effect on a warm run.
+NWIIU_SKIP_KEEPS_CLEAR = "1"
+NWIIU_PIPELINE_RETRY = "1"
 # POLY_OFFSET: the shadow pass's polygon offset as depth bias (no self-shadowed, over-dark receivers;
 # box-3 r20 = Cemu at 2048-3584).
 NWIIU_POLY_OFFSET = "1"
