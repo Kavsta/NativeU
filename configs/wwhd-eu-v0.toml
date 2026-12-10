@@ -136,7 +136,10 @@ NWIIU_DEPTH_ONLY_PASS = "1"
 NWIIU_DL_DEPTH_VIEW = "1"
 NWIIU_RT_COMP_MAP = "1"
 NWIIU_MUL_NONIEEE = "1"
-NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+# wiimetal 2026-12-10 (b2, start + sea route, A-B-A): "1" = at most 64 cached stages per swap; the rest were
+# queued and their draws dropped although everything was on disk (585-782 draws in every warm session, in
+# bursts at scene changes). All of them at once: 0 dropped, 0 queued, no more frames over 50 ms at the starts.
+NWIIU_SHADER_ASYNC_DISK_HIT = "4096"
 # wiimetal 2026-12-10: a draw skipped while its pipeline builds keeps the depth clear it carried; a
 # pipeline the driver refuses is tried again instead of ending the game. No effect on a warm run.
 NWIIU_SKIP_KEEPS_CLEAR = "1"

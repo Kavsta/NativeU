@@ -229,10 +229,12 @@ void test_wwhd() {
     // depth-size passes, component selects on GPU targets, polygon offset), legacy MUL, disk-hit adoption.
     for (const char* name : {"wwhd", "wwhd-fast"}) {
         for (const char* k : {"NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW",
-                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE",
-                              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
+                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE", "NWIIU_POLY_OFFSET"}) {
             test::require(has(profile_vars(name), k, "1"), std::string("wwhd: wwhd4 gate ") + k);
         }
+        // wiimetal: every cached stage of a swap, no dropped draws on a warm run
+        test::require(has(profile_vars(name), "NWIIU_SHADER_ASYNC_DISK_HIT", "4096"),
+                      "wwhd: disk-hit adoption covers a whole scene start");
     }
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
@@ -831,7 +833,7 @@ void test_wwhd_rows_moved_unchanged() {
           "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_RT_COMP_MAP",
           "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET",
           "NWIIU_DL_SAMPLER_VALUE", "NWIIU_BLEND_CONSTANT", "NWIIU_DOT_MODIFIERS"}) {
-        plain.emplace_back(k, "1");
+        plain.emplace_back(k, std::string_view(k) == "NWIIU_SHADER_ASYNC_DISK_HIT" ? "4096" : "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
     Vars fast = plain;
