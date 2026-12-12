@@ -1,5 +1,6 @@
 #include "runtime/async_render.h"
 #include "runtime/gx2_vertex_cache.h"
+#include "runtime/mp10_indices.h"
 #include "runtime/gx2_text_mask.h"
 #include "runtime/shader_word_memo.h"
 #include "test_support.h"
@@ -68,7 +69,33 @@ static void check_text_mask() {
                   "short source is rejected");
 }
 
+static void check_indices() {
+    Mp10IndexCache cache;
+    std::array<uint8_t, 256> raw{};
+    unsigned decodes = 0;
+    uint32_t maximum = 0;
+    auto fetch = [&](uint32_t address, uint32_t offset, uint32_t type) {
+        const auto& result = cache.get(address, type, offset, 128, raw, maximum,
+            [&](auto& decoded) {
+                ++decodes;
+                for (size_t i = 0; i < decoded.size(); ++i)
+                    decoded[i] = offset + raw[i * 2 + (type == 4)];
+            });
+        return result[27];
+    };
+    fetch(1, 0, 0);
+    fetch(1, 0, 0);
+    test::require(decodes == 1, "repeated indices decoded once");
+    raw[54] = 42;
+    test::require(fetch(1, 0, 0) == 42 && maximum == 42, "in-place index write");
+    test::require(fetch(1, 2, 0) == 44 && fetch(1, 2, 4) == 2, "index offset and endian");
+    for (unsigned i = 2; i < 1030; ++i) fetch(i, 0, 0);
+    const auto before = decodes;
+    test::require(fetch(1, 0, 0) == 42 && decodes == before + 1, "bounded index eviction");
+}
+
 int main() {
+    check_indices();
     check_text_mask();
     check_geometry(GmemMode::legacy);
     check_geometry(GmemMode::fast);

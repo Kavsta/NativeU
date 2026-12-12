@@ -204,6 +204,10 @@ CafeCoreinit::CafeCoreinit(
                         {},
                         0,
                         false}}} {
+    const char* incremental = std::getenv("NWIIU_MP10_HEAP_DELTA");
+    incremental_heap_mirror_ = (!incremental || *incremental != '0') &&
+        !std::getenv("NWIIU_HEAP_TRACE") && !std::getenv("NWIIU_POOL_TRACE") &&
+        !std::getenv("NWIIU_MATRIX_TRACE") && !std::getenv("NWIIU_COLOR_TABLE_TRACE");
     const char* wait_abi = std::getenv("NWIIU_WAIT_TIMEOUT_ABI");
     wait_timeout_abi_ = wait_abi == nullptr || std::string_view(wait_abi) != "0";
     system_region_ = read_title_region(title_root);
@@ -463,7 +467,8 @@ void CafeCoreinit::mirror_frame(const FrameHeap& heap) {
                    0);
 }
 
-void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
+void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc,
+                                   uint32_t changed, size_t free_index) {
     if (!heap.mirror_blocks) {
         return;
     }
@@ -476,7 +481,15 @@ void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
     abi::write_u32(memory_, heap.handle,
                    abi::kExpandedHeapFreeListOffset + 4, free_tail, pc);
 
-    for (size_t index = 0; index < heap.free.size(); ++index) {
+    // An allocation replaces one free node with zero, one or two nodes.
+    // A release coalesces into one node. Publish the replacement(s) plus
+    // their immediate neighbours before returning to the guest. Creation
+    // and resize retain the full traversal.
+    const bool delta = incremental_heap_mirror_ && changed != 0;
+    const size_t first = delta && free_index ? free_index - 1 : 0;
+    const size_t limit = delta ? std::min(heap.free.size(), free_index + 3)
+                               : heap.free.size();
+    for (size_t index = first; index < limit; ++index) {
         const auto& block = heap.free[index];
         abi::write_u32(memory_, block.address,
                        abi::kExpandedBlockAttribsOffset, 0, pc);
@@ -507,9 +520,20 @@ void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
     abi::write_u32(memory_, heap.handle,
                    abi::kExpandedHeapUsedListOffset + 4, used_tail, pc);
 
-    uint32_t previous = 0;
-    for (auto allocation = heap.allocated.begin();
-         allocation != heap.allocated.end(); ++allocation) {
+    // lower_bound is the inserted allocation or the successor of the
+    // removed allocation. Both links around that position can change.
+    auto begin = heap.allocated.begin();
+    auto end = heap.allocated.end();
+    if (delta) {
+        begin = heap.allocated.lower_bound(changed);
+        end = begin;
+        if (end != heap.allocated.end() && end->first == changed) ++end;
+        if (end != heap.allocated.end()) ++end;
+        if (begin != heap.allocated.begin()) --begin;
+    }
+    uint32_t previous = begin == heap.allocated.begin()
+        ? 0 : std::prev(begin)->first - abi::kExpandedBlockSize;
+    for (auto allocation = begin; allocation != end; ++allocation) {
         auto next = allocation;
         ++next;
         const uint32_t block =
@@ -1299,7 +1323,7 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
             ExpandedAllocation{allocation_start,
                                allocation_end - allocation_start,
                                allocation_end - result, alignment < 0});
-        mirror_expanded(heap, pc);
+        mirror_expanded(heap, pc, result, index);
         if (result == 0x4DEACB80u &&
             NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
             std::array<uint32_t, 8> payload{};
@@ -1353,7 +1377,7 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
         heap.free.erase(heap.free.begin() +
                         static_cast<ptrdiff_t>(index + 1));
     }
-    mirror_expanded(heap, pc);
+    mirror_expanded(heap, pc, address, index);
 }
 
 uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,

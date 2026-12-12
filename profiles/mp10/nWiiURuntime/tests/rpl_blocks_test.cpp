@@ -143,8 +143,15 @@ void compare_blocks(RplCatalog catalog) {
                  x.terminal->fault_width != y.terminal->fault_width ||
                  x.terminal->fault_access != y.terminal->fault_access ||
                  x.terminal->raw_instruction != y.terminal->raw_instruction))) {
-                if (++mismatches <= 8)
+                if (++mismatches <= 8) {
                     std::fprintf(stderr, "RPL mismatch +%x trial=%d pc=%x/%x\n", block.offset, trial, l.pc, r.pc);
+                    if (a != b) {
+                        const auto diff = std::mismatch(a.begin(), a.end(), b.begin());
+                        std::fprintf(stderr, "memory +%zx ref=%02x native=%02x\n",
+                                     size_t(diff.first - a.begin()), *diff.first, *diff.second);
+                    }
+                    if (l.fpr != r.fpr) std::fprintf(stderr, "floating registers differ\n");
+                }
             }
             if (a != seed) ref.memory.write_bytes(data, seed, 0);
             if (b != seed) native.memory.write_bytes(data, seed, 0);

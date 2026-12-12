@@ -1,5 +1,6 @@
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
+#include "runtime/mp10_import_bindings.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -771,6 +772,11 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                               "global instruction budget exhausted", 0);
     }
 
+    std::optional<Mp10ImportBindings> import_bindings;
+    if (const char* option = NWII_CACHED_GETENV("NWIIU_MP10_BINDINGS");
+        option == nullptr || std::string_view(option) != "0") {
+        import_bindings.emplace(executor_);
+    }
     static const bool sig_dump_on = [] {
         if (NWII_CACHED_GETENV("NWIIU_DISPATCH_RING") != nullptr)
             std::signal(SIGUSR2, [](int) { g_dump_threads_req.store(true); });
@@ -817,8 +823,9 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             before > std::numeric_limits<uint64_t>::max() - allowance
                 ? std::numeric_limits<uint64_t>::max()
                 : before + allowance;
-        auto slice = executor_.run_slice(current_->cpu, endpoint,
-                                         current_->address);
+        auto slice = import_bindings
+            ? import_bindings->run_slice(current_->cpu, endpoint, current_->address)
+            : executor_.run_slice(current_->cpu, endpoint, current_->address);
         const uint64_t delta = current_->cpu.instruction_count - before;
         executed += delta;
         coreinit_.advance_ticks(delta);

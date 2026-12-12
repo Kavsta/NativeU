@@ -73,6 +73,21 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
         images.insert(images.end(), pixels.begin(), pixels.end());
     }
     test::require(distinct.size() >= 4, "geometry and uniform changes alter rendered output");
+    // The sampled key misses word two. Alternating a triangle and a
+    // degenerate triangle must still change the output on every submission.
+    std::array<uint32_t, 258> collision{0, 1, 2};
+    const auto one = std::bit_cast<uint32_t>(1.0f);
+    const std::array<uint32_t, 4> vu{one, one, 0, 0}, fu{one, 0, 0, one};
+    for (int i = 0; i < 4; ++i) {
+        collision[2] = i % 2 ? 0 : 2;
+        gpu.clear(target, {0, 0, 0, 1});
+        gpu.draw({1, 2, 0}, shader, target, std::span(&streams[2], 1), collision,
+                 vu, fu, {}, {});
+        const auto pixels = gpu.download(target);
+        bool red = false;
+        for (size_t j = 0; j < pixels.size(); j += 4) red |= pixels[j] != 0;
+        test::require(red == (i % 2 == 0), "index lookup checks unsampled bytes");
+    }
     // Exceed the 64 MiB bound. Old decoded owners must be dropped with
     // their buffers even when SDL still holds the submitted GPU commands.
     for (uint32_t i = 0; i < 1300; ++i) {

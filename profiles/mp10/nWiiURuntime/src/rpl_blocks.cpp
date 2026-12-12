@@ -11,6 +11,14 @@ namespace nwii::runtime {
     else ppc::stfs(cpu, memory, frs, ra, displacement);
 }
 
+[[gnu::noinline]] void rpl_store_pair(CPUContext& cpu, GuestMemory& memory,
+                                     uint32_t frs, uint32_t ra, bool w,
+                                     uint32_t gqr, int32_t displacement,
+                                     bool update) {
+    if (update) ppc::psq_stu(cpu, memory, frs, ra, w, gqr, displacement);
+    else ppc::psq_st(cpu, memory, frs, ra, w, gqr, displacement);
+}
+
 size_t install_rpl_blocks(Executor& executor, const ExecutionImage& image,
                           const RplLinkedModule& module, RplCatalog catalog) {
     if (catalog.blocks.empty() || catalog.name != module.name ||

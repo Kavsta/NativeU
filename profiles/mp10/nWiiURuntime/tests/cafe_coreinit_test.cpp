@@ -13,9 +13,14 @@
 #include <string_view>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace nwii::runtime {
 struct CafeCoreinitTestAccess {
+    static void incremental(CafeCoreinit& coreinit, bool enabled) {
+        coreinit.incremental_heap_mirror_ = enabled;
+    }
+
     static void seed_mutex(CafeCoreinit& coreinit, uint32_t address,
                            uint32_t owner, uint32_t recursion) {
         coreinit.mutexes_.insert_or_assign(
@@ -362,6 +367,59 @@ void test_frame_and_expanded_heaps() {
                 coreinit.frame_allocatable(abi::kMem2Heap, 8, kReturn));
         },
         "invalid frame heap", "wrong heap kind hard-faults");
+}
+
+void test_expanded_heap_links() {
+    auto ref_image = make_image();
+    auto image = make_image();
+    CafeCoreinit reference(ref_image), fast(image);
+    CafeCoreinitTestAccess::incremental(reference, false);
+    CafeCoreinitTestAccess::incremental(fast, true);
+    constexpr uint32_t base = 0x31001000, size = 0x8000;
+    for (auto* api : {&reference, &fast}) {
+        test::require(api->create_expanded_heap(base, size, 0, kReturn) == base,
+                      "expanded heap created");
+    }
+    std::vector<uint8_t> expected(size), actual(size);
+    auto check = [&] {
+        ref_image.memory.read_bytes(base, expected, kReturn);
+        image.memory.read_bytes(base, actual, kReturn);
+        test::require(actual == expected, "incremental heap matches full heap bytes");
+    };
+    check();
+    uint32_t seed = 63331;
+    auto random = [&] { return seed = seed * 1664525u + 1013904223u; };
+    std::vector<uint32_t> live;
+    auto release = [&](size_t i) {
+        reference.free_expanded(base, live[i], kReturn);
+        fast.free_expanded(base, live[i], kReturn);
+        live[i] = live.back();
+        live.pop_back();
+        check();
+    };
+    for (unsigned step = 0; step < 2048; ++step) {
+        const unsigned op = random() % 11;
+        if (live.empty() || op < 6) {
+            const uint32_t amount = random() % 384;
+            const int alignment = random() & 0x100 ? 4 : -4;
+            const int align = alignment * (1 << (random() % 7));
+            const auto ptr = reference.allocate_expanded(base, amount, align, kReturn);
+            test::require(ptr == fast.allocate_expanded(base, amount, align, kReturn),
+                          "allocation addresses match");
+            if (ptr) live.push_back(ptr);
+        } else if (op == 6) {
+            const auto address = live[random() % live.size()];
+            const auto amount = random() % 512;
+            const auto reference_size = reference.resize_expanded(base, address, amount, kReturn);
+            test::require(reference_size == fast.resize_expanded(base, address, amount, kReturn),
+                          "resize results match");
+        } else {
+            release(random() % live.size());
+            continue;
+        }
+        check();
+    }
+    while (!live.empty()) release(random() % live.size());
 }
 
 void test_mem_find_contain_heap_nested_ranges() {
@@ -3285,6 +3343,7 @@ int main() {
     test_abi_constants_and_guest_fields();
     test_sparse_cafe_memory_and_collision();
     test_frame_and_expanded_heaps();
+    test_expanded_heap_links();
     test_mem_find_contain_heap_nested_ranges();
     test_exact_import_registration();
     test_default_heap_data_import_handlers();

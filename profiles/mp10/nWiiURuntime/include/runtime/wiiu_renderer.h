@@ -3,8 +3,10 @@
 #include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
+#include "runtime/gx2_bcn.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_vertex_cache.h"
+#include "runtime/mp10_indices.h"
 #include "runtime/gx2_text_mask.h"
 #include "runtime/shader_word_memo.h"
 #include "runtime/latte_shader.h"
@@ -15,6 +17,7 @@
 #include "runtime/mac_play_activity.h"
 #include "runtime/scan_async.h"
 #include "runtime/mp10_scan.h"
+#include "runtime/mp10_texture.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
 
@@ -398,22 +401,33 @@ private:
         };
     }
 
-    void decode_bc1(const Surface& surface, std::vector<uint8_t>& pixels) const {
+    template <size_t Bytes>
+    const uint8_t* texture_block(const Surface& surface, uint32_t offset,
+                                 std::span<const uint8_t> source,
+                                 std::array<uint8_t, Bytes>& scalar) const {
+        if (const uint8_t* bytes = mp10_texture_block<Bytes>(source, offset)) {
+            return bytes;
+        }
+        for (uint32_t i = 0; i < Bytes; ++i) {
+            scalar[i] = mem_.read8(surface.image + offset + i, 0);
+        }
+        return scalar.data();
+    }
+
+    void decode_bc1(const Surface& surface, std::vector<uint8_t>& pixels,
+                    std::span<const uint8_t> source) const {
         const uint32_t block_pitch = surface.pitch;
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        mp10_texture_rows(block_height, source, [&](uint32_t by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, block_pitch, surface.mode, surface.swizzle, 8);
-                if (offset + 8 > surface.image_size) {
+                if (uint64_t{offset} + 8 > surface.image_size) {
                     throw std::runtime_error("BC1 block exceeds GX2 surface");
                 }
-                std::array<uint8_t, 8> block{};
-                for (uint32_t i = 0; i < block.size(); ++i) {
-                    block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
-                }
+                std::array<uint8_t, 8> scalar;
+                const auto* block = texture_block(surface, offset, source, scalar);
                 const uint16_t c0 =
                     static_cast<uint16_t>(block[0] | (block[1] << 8));
                 const uint16_t c1 =
@@ -461,24 +475,22 @@ private:
                     }
                 }
             }
-        }
+        });
     }
 
-    void decode_bc3(const Surface& surface, std::vector<uint8_t>& pixels) const {
+    void decode_bc3(const Surface& surface, std::vector<uint8_t>& pixels,
+                    std::span<const uint8_t> source) const {
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        mp10_texture_rows(block_height, source, [&](uint32_t by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, surface.pitch, surface.mode, surface.swizzle, 16);
-                if (offset + 16 > surface.image_size) {
+                if (uint64_t{offset} + 16 > surface.image_size) {
                     throw std::runtime_error("BC3 block exceeds GX2 surface");
                 }
-                std::array<uint8_t, 16> block{};
-                for (uint32_t i = 0; i < block.size(); ++i) {
-                    block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
-                }
+                std::array<uint8_t, 16> scalar;
+                const auto* block = texture_block(surface, offset, source, scalar);
 
                 std::array<uint8_t, 8> alpha{block[0], block[1]};
                 if (alpha[0] > alpha[1]) {
@@ -538,26 +550,24 @@ private:
                     }
                 }
             }
-        }
+        });
     }
 
-    void decode_bc4(const Surface& surface, std::vector<uint8_t>& pixels) const {
+    void decode_bc4(const Surface& surface, std::vector<uint8_t>& pixels,
+                    std::span<const uint8_t> source) const {
 
         const uint32_t block_pitch = surface.pitch;
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        mp10_texture_rows(block_height, source, [&](uint32_t by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, block_pitch, surface.mode, surface.swizzle, 8);
-                if (offset + 8 > surface.image_size) {
+                if (uint64_t{offset} + 8 > surface.image_size) {
                     throw std::runtime_error("BC4 block exceeds GX2 surface");
                 }
-                std::array<uint8_t, 8> block{};
-                for (uint32_t i = 0; i < block.size(); ++i) {
-                    block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
-                }
+                std::array<uint8_t, 8> scalar;
+                const auto* block = texture_block(surface, offset, source, scalar);
                 std::array<uint8_t, 8> values{block[0], block[1]};
                 if (block[0] > block[1]) {
                     for (uint32_t i = 1; i <= 6; ++i) {
@@ -594,25 +604,23 @@ private:
                     }
                 }
             }
-        }
+        });
     }
 
-    void decode_bc5(const Surface& surface, std::vector<uint8_t>& pixels) const {
+    void decode_bc5(const Surface& surface, std::vector<uint8_t>& pixels,
+                    std::span<const uint8_t> source) const {
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        mp10_texture_rows(block_height, source, [&](uint32_t by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, surface.pitch, surface.mode, surface.swizzle, 16);
-                if (offset + 16 > surface.image_size) {
+                if (uint64_t{offset} + 16 > surface.image_size) {
                     throw std::runtime_error("BC5 block exceeds GX2 surface");
                 }
-                std::array<uint8_t, 16> block{};
-                for (uint32_t i = 0; i < block.size(); ++i) {
-                    block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
-                }
-                const auto channel = [&block](uint32_t base) {
+                std::array<uint8_t, 16> scalar;
+                const auto* block = texture_block(surface, offset, source, scalar);
+                const auto channel = [block](uint32_t base) {
                     std::array<uint8_t, 8> values{
                         block[base], block[base + 1]};
                     if (values[0] > values[1]) {
@@ -656,36 +664,35 @@ private:
                     }
                 }
             }
-        }
+        });
     }
 
-    void decode_rgba8(const Surface& surface,
-                      std::vector<uint8_t>& pixels) const {
-        for (uint32_t y = 0; y < surface.height; ++y) {
+    void decode_rgba8(const Surface& surface, std::vector<uint8_t>& pixels,
+                      std::span<const uint8_t> source) const {
+        const bool bgra = (surface.format & 0x3Fu) == 0x19;
+        if (surface.mode != 2 && surface.mode != 4 &&
+            mp10_copy_linear_rgba8(source, pixels, surface.width,
+                                   surface.height, surface.pitch, bgra)) {
+            return;
+        }
+        mp10_texture_rows(surface.height, source, [&](uint32_t y) {
             for (uint32_t x = 0; x < surface.width; ++x) {
-                const uint32_t source = tiled_offset(
+                const uint32_t offset = tiled_offset(
                     x, y, surface.pitch, surface.mode, surface.swizzle, 4);
-                if (source + 4 > surface.image_size) {
+                if (uint64_t{offset} + 4 > surface.image_size) {
                     throw std::runtime_error(
                         "RGBA8 pixel exceeds GX2 surface");
                 }
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
-                const uint8_t c0 =
-                    mem_.read8(surface.image + source, 0);
-                const uint8_t c1 =
-                    mem_.read8(surface.image + source + 1, 0);
-                const uint8_t c2 =
-                    mem_.read8(surface.image + source + 2, 0);
-                pixels[destination] =
-                    (surface.format & 0x3Fu) == 0x19 ? c2 : c0;
-                pixels[destination + 1] = c1;
-                pixels[destination + 2] =
-                    (surface.format & 0x3Fu) == 0x19 ? c0 : c2;
-                pixels[destination + 3] =
-                    mem_.read8(surface.image + source + 3, 0);
+                std::array<uint8_t, 4> scalar;
+                const auto* pixel = texture_block(surface, offset, source, scalar);
+                pixels[destination] = pixel[bgra ? 2 : 0];
+                pixels[destination + 1] = pixel[1];
+                pixels[destination + 2] = pixel[bgra ? 0 : 2];
+                pixels[destination + 3] = pixel[3];
             }
-        }
+        });
     }
 
     void decode_rg8(const Surface& surface,
@@ -894,22 +901,10 @@ private:
 
     static void apply_component_map(uint32_t component_map,
                                     std::vector<uint8_t>& pixels) {
-        const std::array<uint32_t, 4> selectors{
-            (component_map >> 24) & 0xFFu,
-            (component_map >> 16) & 0xFFu,
-            (component_map >> 8) & 0xFFu,
-            component_map & 0xFFu,
-        };
-        for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
-            const std::array<uint8_t, 6> source{
-                pixels[pixel + 0], pixels[pixel + 1], pixels[pixel + 2],
-                pixels[pixel + 3], 0, 255};
-            for (uint32_t component = 0; component < 4; ++component) {
-                pixels[pixel + component] =
-                    selectors[component] < source.size()
-                        ? source[selectors[component]]
-                        : 0;
-            }
+        if (mp10_texture_fast_enabled()) {
+            component_map_fast(component_map, pixels.data(), pixels.size(), 255);
+        } else {
+            component_map_reference(component_map, pixels.data(), pixels.size(), 255);
         }
     }
 
@@ -1110,44 +1105,54 @@ private:
         triangles.push_back(static_cast<Index>(c));
     }
 
-    std::vector<uint32_t> draw_indices(const Gx2DrawState& draw) {
-        std::vector<uint32_t> indices(draw.count);
+    const std::vector<uint32_t>& draw_indices(const Gx2DrawState& draw,
+                                               uint32_t* maximum = nullptr) {
+        auto& indices = index_scratch_;
+        const auto finish = [&]() -> const std::vector<uint32_t>& {
+            if (maximum)
+                *maximum = indices.empty() ? 0 : *std::max_element(indices.begin(), indices.end());
+            return indices;
+        };
         if (!draw.indexed) {
+            indices.resize(draw.count);
             for (uint32_t index = 0; index < draw.count; ++index) {
                 indices[index] = index + draw.offset;
             }
-            return indices;
+            return finish();
         }
         const uint32_t size =
             draw.index_type == 0 || draw.index_type == 4 ? 2u : 4u;
-        const auto decode = [&](const auto& reader) {
+        const auto decode = [&](const auto& reader, auto& output) {
             for (uint32_t index = 0; index < draw.count; ++index) {
                 const uint32_t address = draw.indices + index * size;
                 if (draw.index_type == 0) {
-                    indices[index] = reader.read8(address, 0) |
+                    output[index] = reader.read8(address, 0) |
                                      (uint32_t{reader.read8(address + 1, 0)} << 8);
                 } else if (draw.index_type == 4) {
-                    indices[index] = reader.read16(address, 0);
+                    output[index] = reader.read16(address, 0);
                 } else if (draw.index_type == 1) {
-                    indices[index] = reader.read8(address, 0) |
+                    output[index] = reader.read8(address, 0) |
                                      (uint32_t{reader.read8(address + 1, 0)} << 8) |
                                      (uint32_t{reader.read8(address + 2, 0)} << 16) |
                                      (uint32_t{reader.read8(address + 3, 0)} << 24);
                 } else {
-                    indices[index] = reader.read32(address, 0);
+                    output[index] = reader.read32(address, 0);
                 }
-                indices[index] += draw.offset;
+                output[index] += draw.offset;
             }
         };
         const auto bulk = bulk_vertices_
             ? read_gx2_bulk(mem_, draw.indices, uint64_t{draw.count} * size, bulk_indices_)
             : Gx2BulkView{};
-        if (bulk) {
-            decode(bulk);
-        } else {
-            decode(mem_);
+        if (maximum && bulk && cache_vertices_ && mp10_fast_indices() &&
+            draw.count >= 128 && draw.count <= 262144) {
+            return index_cache_.get(draw.indices, draw.index_type, draw.offset, draw.count,
+                                    bulk.bytes, *maximum, [&](auto& out) { decode(bulk, out); });
         }
-        return indices;
+        indices.resize(draw.count);
+        if (bulk) decode(bulk, indices);
+        else decode(mem_, indices);
+        return finish();
     }
 
     template <typename Index = int>
@@ -1323,19 +1328,26 @@ private:
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
         std::vector<uint8_t> pixels(
             static_cast<size_t>(value.width) * value.height * 4);
-        switch (value.format & 0x3Fu) {
+        const uint32_t format = value.format & 0x3Fu;
+        std::span<const uint8_t> source;
+        if (mp10_texture_fast_enabled() && value.width != 0 && value.height != 0 &&
+            (format == 0x19 || format == 0x1A || bc_native_block_bytes(format) != 0)) {
+            source = read_gx2_bulk(mem_, value.image, value.image_size,
+                                   texture_scratch_).bytes;
+        }
+        switch (format) {
         case 0x01: decode_r8(value, pixels); break;
         case 0x07: decode_rg8(value, pixels); break;
         case 0x19:
-        case 0x1A: decode_rgba8(value, pixels); break;
+        case 0x1A: decode_rgba8(value, pixels, source); break;
         case 0x0E: decode_r32_float(value, pixels); break;
         case 0x11: decode_r24_unorm_x8(value, pixels); break;
         case 0x10: decode_r16g16_float(value, pixels); break;
         case 0x16: decode_r11g11b10_float(value, pixels); break;
-        case 0x31: decode_bc1(value, pixels); break;
-        case 0x33: decode_bc3(value, pixels); break;
-        case 0x34: decode_bc4(value, pixels); break;
-        case 0x35: decode_bc5(value, pixels); break;
+        case 0x31: decode_bc1(value, pixels, source); break;
+        case 0x33: decode_bc3(value, pixels, source); break;
+        case 0x34: decode_bc4(value, pixels, source); break;
+        case 0x35: decode_bc5(value, pixels, source); break;
         default:
             if (value.format == 0x05) {
                 decode_r16_unorm(value, pixels);
@@ -1832,11 +1844,8 @@ private:
                 translated.ps_sampler_slots.size());
         }
 
-        const auto source_indices = draw_indices(state.last_draw);
-        const uint32_t max_index = source_indices.empty()
-                                       ? 0
-                                       : *std::max_element(source_indices.begin(),
-                                                           source_indices.end());
+        uint32_t max_index{};
+        const auto& source_indices = draw_indices(state.last_draw, &max_index);
         std::vector<WiiUGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         if (bulk_vertices_) {
@@ -3815,12 +3824,15 @@ private:
         raster_state_enabled(NWII_CACHED_GETENV("NWIIU_VTX_BULK"))};
     Gx2VertexCache vertex_cache_;
     std::vector<uint8_t> bulk_indices_;
+    std::vector<uint32_t> index_scratch_;
+    Mp10IndexCache index_cache_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TargetKey, DepthTarget> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
     std::map<TextureKey, Gx2TextMask> text_masks_;
     std::vector<uint8_t> text_scratch_;
+    std::vector<uint8_t> texture_scratch_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;

@@ -1,5 +1,6 @@
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/executor.h"
+#include "runtime/mp10_import_bindings.h"
 #include "runtime/ppc_semantics.h"
 #include "test_support.h"
 
@@ -669,6 +670,56 @@ void test_dynamic_import_dispatch() {
     test::require(result.category == StopCategory::guest_exit &&
                       calls == 2 && collision.gpr[4] == 1,
                   "colliding import slots resolve by full address");
+}
+
+void test_cooperative_import_bindings_across_slices() {
+    using nwii::runtime::ImportTarget;
+    using nwii::runtime::Mp10ImportBindings;
+
+    auto image = make_image({0x60000000, 0x60000000});
+    image.imports.emplace(kImport, ImportTarget{"guest", "Alias", kCode});
+    Executor executor(image);
+    executor.register_hle(kImport, [&](CPUContext& call, nwii::runtime::GuestMemory& memory) {
+        CPUContext nested;
+        nested.pc = kCode;
+        const auto stop = executor.run(nested, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          nested.pc == kCode + 4,
+                      "a reentrant standalone call can execute inside a cooperative slice");
+        return exit_hle(call, memory);
+    });
+    Mp10ImportBindings bindings(executor);
+
+    CPUContext cpu;
+    cpu.pc = kImport;
+    const auto warm = bindings.run_slice(cpu, 1, 0);
+    test::require(warm.category == SliceCategory::quantum && cpu.pc == kCode + 4,
+                  "guest alias takes precedence over a cached host binding");
+
+    image.imports.at(kImport).guest_target = kImport;
+    cpu.pc = kImport;
+    const auto cycle = bindings.run_slice(cpu, 2, 0);
+    test::require(cycle.terminal && cycle.terminal->category == StopCategory::guest_fault,
+                  "cached import still validates its live guest target");
+
+    image.imports.at(kImport).guest_target = 0;
+    cpu.pc = kImport;
+    const auto host = bindings.run_slice(cpu, 2, 0);
+    test::require(host.terminal && host.terminal->category == StopCategory::guest_exit,
+                  "a cached guest alias can become a host binding");
+
+    cpu = CPUContext{};
+    cpu.pc = kCode + 4;
+    image.imports.emplace(cpu.pc, ImportTarget{"loaded", "Exit"});
+    const auto missing = bindings.run_slice(cpu, 2, 0);
+    test::require(missing.terminal && missing.terminal->category == StopCategory::missing_hle,
+                  "an import added between slices invalidates a cached gap");
+
+    executor.register_hle(cpu.pc, exit_hle);
+    const auto handled = bindings.run_slice(cpu, 2, 0);
+    test::require(handled.terminal && handled.terminal->category == StopCategory::guest_exit &&
+                      cpu.gpr[3] == 0x55,
+                  "a previously missing handler can bind without growing imports");
 }
 
 void test_interpreted_pages() {
@@ -2318,6 +2369,7 @@ int main() {
     test_stops_and_failed_instruction_accounting();
     test_missing_and_registered_hle_dispatch();
     test_dynamic_import_dispatch();
+    test_cooperative_import_bindings_across_slices();
     test_interpreted_pages();
     test_slice_boundaries();
     test_dispatch_precedence_and_native_thunks();

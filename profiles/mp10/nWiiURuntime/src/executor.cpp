@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/mp10_import_bindings.h"
 #include "runtime/rpl_blocks.h"
 #include "runtime/env_cache.h"
 
@@ -7,7 +8,6 @@
 
 #include <algorithm>
 #include <array>
-#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -1407,46 +1407,13 @@ ExecutionSlice Executor::run_slice(
             }
         }
     };
-    // RPL code can spend a whole quantum between two import addresses.
-    // Cache that exact interval, including the gap after the last import.
-    // Dynamic loading adds bindings during HLE calls. Never carry an interval
-    // or a binding across a change in table size or across slices.
-    uint64_t gap_begin = 0, gap_end = 0;
-    size_t binding_count = image_.imports.size();
-    struct Binding {
-        uint32_t pc;
-        const ImportTarget* target;
-        const HleHandler* handler;
-    };
-    std::array<Binding, 64> bindings;
-    uint64_t valid = 0;
-    const auto lookup = [&](uint32_t pc) -> const Binding* {
-        if (binding_count != image_.imports.size()) [[unlikely]] {
-            gap_end = 0;
-            valid = 0;
-            binding_count = image_.imports.size();
-        }
-        if (pc >= gap_begin && pc < gap_end) return nullptr;
-        const size_t slot = (pc >> 2) & (bindings.size() - 1);
-        const uint64_t bit = uint64_t{1} << slot;
-        auto& entry = bindings[slot];
-        if ((valid & bit) && entry.pc == pc) return &entry;
-        const auto it = image_.imports.lower_bound(pc);
-        if (it == image_.imports.end() || it->first != pc) {
-            gap_begin = it == image_.imports.begin()
-                            ? 0 : uint64_t{std::prev(it)->first} + 1;
-            gap_end = it == image_.imports.end()
-                          ? (uint64_t{1} << 32) : it->first;
-            return nullptr;
-        }
-        // Both maps are append-only while executing. std::map insertion
-        // preserves pointers. Missing handlers must be looked up again.
-        const auto hle = hle_handlers_.find(pc);
-        entry = {pc, &it->second,
-                 hle == hle_handlers_.end() ? nullptr : &hle->second};
-        if (entry.handler) valid |= bit;
-        else valid &= ~bit;
-        return &entry;
+    // Only the cooperative scheduler supplies cache storage across slices.
+    auto* const run_bindings = Mp10ImportBindings::take(*this);
+    ImportBindingCache<64, 2> slice_bindings;
+    const auto lookup = [&](uint32_t pc) -> const ImportBinding* {
+        return run_bindings != nullptr
+            ? run_bindings->lookup(pc, image_.imports, hle_handlers_)
+            : slice_bindings.lookup(pc, image_.imports, hle_handlers_);
     };
     while (true) {
         if (!cpu.running) {

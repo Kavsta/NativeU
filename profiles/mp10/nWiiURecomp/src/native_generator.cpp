@@ -1039,14 +1039,19 @@ void emit_instruction(std::ostringstream& output,
                << ", " << instruction.ps_displacement() << ");\n";
         return;
     case 60:
-        output << "    nwii::runtime::ppc::psq_st(cpu, memory, "
-               << instruction.rt() << ", " << instruction.ra() << ", "
-               << boolean(instruction.ps_w()) << ", " << instruction.ps_i()
-               << ", " << instruction.ps_displacement() << ");\n";
-        return;
     case 61:
-        output << "    nwii::runtime::ppc::psq_stu(cpu, memory, "
-               << instruction.rt() << ", " << instruction.ra() << ", "
+        // A folded paired load/store can retain a signalling NaN instead
+        // of rounding through the two double-precision guest lanes.
+        if (relative) {
+            output << "    nwii::runtime::rpl_store_pair(cpu, memory, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << boolean(instruction.ps_w()) << ", " << instruction.ps_i()
+                   << ", " << instruction.ps_displacement() << ", "
+                   << boolean(opcode == 61) << ");\n";
+            return;
+        }
+        output << "    nwii::runtime::ppc::" << (opcode == 61 ? "psq_stu" : "psq_st")
+               << "(cpu, memory, " << instruction.rt() << ", " << instruction.ra() << ", "
                << boolean(instruction.ps_w()) << ", " << instruction.ps_i()
                << ", " << instruction.ps_displacement() << ");\n";
         return;

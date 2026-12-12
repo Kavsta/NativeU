@@ -201,7 +201,9 @@ void mirror_fast_mutex(uint32_t address, const FastMutexState& state,
 HleAction lock_fast_mutex(uint32_t address, CPUContext& cpu);
 HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     void mirror_frame(const FrameHeap& heap);
-    void mirror_expanded(const ExpandedHeap& heap, uint32_t pc);
+    bool incremental_heap_mirror_{};
+    void mirror_expanded(const ExpandedHeap& heap, uint32_t pc,
+                         uint32_t changed = 0, size_t free_index = 0);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
     HleAction lock_mutex(uint32_t address, CPUContext& cpu);
     HleAction unlock_mutex(uint32_t address, CPUContext& cpu);

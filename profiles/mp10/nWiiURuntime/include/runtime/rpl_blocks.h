@@ -14,6 +14,10 @@ namespace nwii::runtime {
 void rpl_store_single(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
                       uint32_t ra, int32_t displacement, bool update);
 
+void rpl_store_pair(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
+                    uint32_t ra, bool w, uint32_t gqr, int32_t displacement,
+                    bool update);
+
 struct RplBlock {
     uint32_t offset;
     std::span<const uint8_t> bytes;

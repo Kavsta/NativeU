@@ -2,6 +2,7 @@
 
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gx2_sampler.h"
+#include "runtime/mp10_indices.h"
 #include "runtime/latte_shader.h"
 
 #ifdef NWIIU_ENABLE_METAL
@@ -653,14 +654,32 @@ private:
                 const auto match = decoded_buffers_.find(decoded.get());
                 if (match != decoded_buffers_.end()) return reuse(*match->second);
             }
-            hash = geometry_hash(usage, bytes);
-            const auto found = geometry_cache_.find(hash);
-            cache_miss = found == geometry_cache_.end();
-            if (!cache_miss) {
+            const auto match = [&](uint64_t key) -> const ResidentBuffer* {
+                const auto found = geometry_cache_.find(key);
+                cache_miss = found == geometry_cache_.end();
+                if (cache_miss) return nullptr;
                 const auto& entry = found->second;
-                if (entry.usage == usage && entry.contents->size() == bytes.size() &&
-                    std::memcmp(entry.contents->data(), bytes.data(), bytes.size()) == 0)
-                    return reuse(entry);
+                if (entry.usage != usage || entry.contents->size() != bytes.size() ||
+                    std::memcmp(entry.contents->data(), bytes.data(), bytes.size()) != 0)
+                    return nullptr;
+                return &entry;
+            };
+            // Index draws often reuse large immutable buffers. Sample only to
+            // locate a candidate, then compare every byte. A collision gets
+            // the ordinary full hash, so both buffers can stay resident.
+            if (usage == SDL_GPU_BUFFERUSAGE_INDEX && bytes.size() >= 512 &&
+                mp10_fast_indices()) {
+                hash = bytes.size() ^ 0x89fb8c67d5a9bc53ull;
+                for (size_t i = 0; i < 8; ++i) {
+                    uint64_t word;
+                    std::memcpy(&word, bytes.data() + i * (bytes.size() - 8) / 7, 8);
+                    hash = (hash ^ word) * 1099511628211ull;
+                }
+                if (const auto* entry = match(hash)) return reuse(*entry);
+            }
+            if (!cache_miss) {
+                hash = geometry_hash(usage, bytes);
+                if (const auto* entry = match(hash)) return reuse(*entry);
             }
         }
         if (upload.copy == nullptr) {

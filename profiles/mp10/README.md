@@ -47,8 +47,8 @@ Normal launches use live input and have no scripted buttons or forced mute.
 ## Native blocks for dynamically loaded modules
 
 A full US build looks for `bd001.rpl` beside the RPX. When its SHA-256
-matches [bd001.hot](bd001.hot), the builder compiles frequently used
-Mushroom Park code with the same PowerPC emitter as the main program.
+matches [bd001.hot](bd001.hot), the builder compiles 576 profiled
+Mushroom Park blocks with the same PowerPC emitter as the main program.
 The profile contains a module digest followed by pairs of hexadecimal
 byte offsets from the start of the executable section and decimal
 instruction counts. It contains no instruction bytes. Keep generated
@@ -146,6 +146,10 @@ The following environment overrides are useful for local comparisons.
 
 | Setting | Effect |
 |---|---|
+| `NWIIU_MP10_HEAP_DELTA=0` | Rebuild all guest heap links after each change for comparison. |
+| `NWIIU_MP10_BINDINGS=0` | Disable the per-run import binding cache across scheduler slices. |
+| `NWIIU_MP10_INDICES=0` | Bypass the index cache during draw submission. |
+| `NWIIU_MP10_TEXTURE_FAST=0` | Use the reference texture decode path. |
 | `NWIIU_MP10_ACTIVITY=0` | Disable the macOS activity request for a background comparison. |
 | `NWIIU_MP10_PREWARM=0` | Disable shader journal reads and writes and background preparation. |
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
