@@ -18,6 +18,7 @@ inline void configure_mp10() {
     setenv("NWIIU_WINDOW_TITLE", "Mario Party 10", 0);
 #ifdef NWIIU_ENABLE_METAL
     setenv("NWIIU_GPU_BACKEND", "metal", 0);
+    setenv("NWIIU_MP10_PREWARM", "1", 0);
     setenv("NWIIU_GPU_DEBUG", "0", 0);
 #endif
 }

@@ -73,6 +73,10 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian);
 //   VS uniforms:  layout(std140, set=1, binding=0) uniform VsRegs {vec4 c[256];}
 //   PS uniforms:  layout(std140, set=3, binding=0) uniform PsRegs {vec4 c[256];}
 //   PS samplers:  layout(set=2, binding=<index into ps_sampler_slots>)
+// Used by the Metal warmup worker and the live translator. Cache keys include
+// the full generated source and the stage, never a guest address.
+std::vector<uint32_t> compile_latte_stage(const std::string& source, bool vertex);
+
 LatteTranslation translate_latte(const LatteShaderInput& input);
 
 }  // namespace nwii::runtime

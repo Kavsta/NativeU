@@ -1242,14 +1242,12 @@ ExecutionSlice Executor::run_slice(
                                                   std::memory_order_relaxed);
         }
     } counts{*this};
-    while (true) {
-        if (!cpu.running) {
-            return terminal(make_stop(StopCategory::guest_exit,
-                                      "guest requested exit", cpu));
-        }
-        if (cpu.instruction_count >= absolute_instruction_endpoint) {
-            return {SliceCategory::quantum, std::nullopt};
-        }
+    // Keep the thread-local watch ranges, trace maps and their lazy
+    // initialization guards off the normal block-to-block dispatch path.
+    static const bool diagnostics = std::getenv("NWIIU_DISPATCH_RING") ||
+        std::getenv("NWIIU_WATCH_RANGE") || std::getenv("NWIIU_OPEN_TRACE") ||
+        std::getenv("NWIIU_OPEN_PROFILE");
+    const auto trace_dispatch = [&] {
         // NWIIU_DISPATCH_RING=1 keeps the last 6000 dispatches
         // and prints them when a guest fault stops execution.
         {
@@ -1405,6 +1403,16 @@ ExecutionSlice Executor::run_slice(
                              cpu.pc_history[previous]);
             }
         }
+    };
+    while (true) {
+        if (!cpu.running) {
+            return terminal(make_stop(StopCategory::guest_exit,
+                                      "guest requested exit", cpu));
+        }
+        if (cpu.instruction_count >= absolute_instruction_endpoint) {
+            return {SliceCategory::quantum, std::nullopt};
+        }
+        if (diagnostics) [[unlikely]] trace_dispatch();
         RegisteredNative* native = nullptr;
         if ((cpu.pc & 3) == 0) {
             const auto& page = native_pages_[cpu.pc >> 16];

@@ -5,6 +5,7 @@
 
 #ifdef NWIIU_ENABLE_METAL
 #include "runtime/msl_convert.h"
+#include "runtime/mp10_metal_stages.h"
 #endif
 #include <SDL3/SDL.h>
 #include <cstdlib>
@@ -116,6 +117,9 @@ public:
             device_ = nullptr;
             fail("SDL_CreateGPUSampler depth");
         }
+#ifdef NWIIU_ENABLE_METAL
+        if (metal_) stages_.start(device_);
+#endif
     }
 
     void wait_idle() {
@@ -126,6 +130,9 @@ public:
     }
 
     ~WiiUGpu() {
+#ifdef NWIIU_ENABLE_METAL
+        stages_.stop();
+#endif
         if (command_ != nullptr) {
             end_raster_pass();
             SDL_CancelGPUCommandBuffer(command_);
@@ -858,32 +865,28 @@ private:
             "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_FRAGMENT,
             static_cast<uint32_t>(translated.ps_sampler_slots.size()),
             0, 0, 1, 0};
+        SDL_GPUShader* vertex{};
+        SDL_GPUShader* fragment{};
 #ifdef NWIIU_ENABLE_METAL
-        std::string vertex_msl, fragment_msl;
+        Mp10MetalStages::Shader vertex_owner, fragment_owner;
         if (metal_) {
-            vertex_msl = msl::spirv_to_msl(translated.vertex_spirv,
-                                           msl::Stage::vertex,
-                                           vertex_info.num_samplers, true);
-            fragment_msl = msl::spirv_to_msl(translated.fragment_spirv,
-                                             msl::Stage::fragment,
-                                             fragment_info.num_samplers,
-                                             raster && raster->state.has_depth);
-            const auto set_msl = [](auto& info, const std::string& source) {
-                info.format = SDL_GPU_SHADERFORMAT_MSL;
-                info.entrypoint = "main0";
-                info.code = reinterpret_cast<const uint8_t*>(source.c_str());
-                info.code_size = source.size() + 1;
-            };
-            set_msl(vertex_info, vertex_msl);
-            set_msl(fragment_info, fragment_msl);
-        }
+            vertex_owner = stages_.get(translated.vertex_spirv, translated.vertex_glsl,
+                                       true, vertex_info.num_samplers, true);
+            fragment_owner = stages_.get(translated.fragment_spirv, translated.fragment_glsl,
+                                         false, fragment_info.num_samplers,
+                                         raster && raster->state.has_depth);
+            vertex = vertex_owner.get();
+            fragment = fragment_owner.get();
+        } else
 #endif
-        auto* vertex = SDL_CreateGPUShader(device_, &vertex_info);
-        auto* fragment = SDL_CreateGPUShader(device_, &fragment_info);
-        if (vertex == nullptr || fragment == nullptr) {
-            SDL_ReleaseGPUShader(device_, vertex);
-            SDL_ReleaseGPUShader(device_, fragment);
-            fail("SDL_CreateGPUShader");
+        {
+            vertex = SDL_CreateGPUShader(device_, &vertex_info);
+            fragment = SDL_CreateGPUShader(device_, &fragment_info);
+            if (!vertex || !fragment) {
+                if (vertex) SDL_ReleaseGPUShader(device_, vertex);
+                if (fragment) SDL_ReleaseGPUShader(device_, fragment);
+                fail("SDL_CreateGPUShader");
+            }
         }
         std::vector<SDL_GPUVertexBufferDescription> descriptions;
         std::vector<SDL_GPUVertexAttribute> attributes;
@@ -987,8 +990,13 @@ private:
             }
         }
         auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
-        SDL_ReleaseGPUShader(device_, vertex);
-        SDL_ReleaseGPUShader(device_, fragment);
+#ifdef NWIIU_ENABLE_METAL
+        if (!metal_)
+#endif
+        {
+            SDL_ReleaseGPUShader(device_, vertex);
+            SDL_ReleaseGPUShader(device_, fragment);
+        }
         if (pipeline == nullptr) {
             fail("SDL_CreateGPUGraphicsPipeline");
         }
@@ -999,6 +1007,7 @@ private:
     uint32_t batch_limit_{24};
 #ifdef NWIIU_ENABLE_METAL
     bool metal_{};
+    Mp10MetalStages stages_;
 #endif
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};

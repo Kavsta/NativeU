@@ -9,6 +9,8 @@
 #include <cstdlib>
 #include <cstdint>
 #include <iomanip>
+#include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -1077,6 +1079,25 @@ std::vector<uint32_t> compile(const std::string& source,
 }
 } // namespace
 
+std::vector<uint32_t> compile_latte_stage(const std::string& source, bool vertex) {
+    static std::mutex lock;
+    static std::map<std::string, std::vector<uint32_t>, std::less<>> stages[2];
+    static size_t used = 0;
+    auto& cache = stages[vertex];
+    {
+        std::lock_guard guard(lock);
+        if (auto it = cache.find(source); it != cache.end()) return it->second;
+    }
+    // A live draw may race the worker. Never block a draw on unrelated work.
+    auto words = compile(source, vertex ? shaderc_glsl_vertex_shader : shaderc_glsl_fragment_shader,
+                         vertex ? "Latte vertex" : "Latte pixel");
+    const auto size = source.size() + words.size() * sizeof(uint32_t);
+    std::lock_guard guard(lock);
+    if (size + used <= (24u << 20) && cache.size() < 512 &&
+        cache.try_emplace(source, words).second) used += size;
+    return words;
+}
+
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     switch (endian) {
     case 0:
@@ -1268,10 +1289,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     }
     fragment << "}\n";
     result.fragment_glsl = fragment.str();
-    result.vertex_spirv = compile(result.vertex_glsl,
-                                  shaderc_glsl_vertex_shader, "Latte vertex");
-    result.fragment_spirv = compile(result.fragment_glsl,
-                                    shaderc_glsl_fragment_shader, "Latte pixel");
+    result.vertex_spirv = compile_latte_stage(result.vertex_glsl, true);
+    result.fragment_spirv = compile_latte_stage(result.fragment_glsl, false);
     return result;
 }
 

@@ -100,6 +100,17 @@ public:
     }
     uint64_t misses() const { return misses_; }
 
+    // Sync draws execute on the guest thread. A validated arena view is
+    // valid for that draw only. Snapshot readers must never see live bytes.
+    std::span<const uint8_t> contiguous_read(uint32_t address, uint32_t size) const {
+        if (snapshot_ || !live_.has_arena() || !size) return {};
+        std::span<const uint8_t> result;
+        live_.visit_bytes(address, size, 0, [&](const uint8_t* p, size_t n) {
+            if (n == size) result = {p, n};
+        });
+        return result;
+    }
+
     uint8_t read8(uint32_t address, uint32_t pc) const {
         if (const uint8_t* page = lookup(address)) {
             return page[address & 0xFFFu];

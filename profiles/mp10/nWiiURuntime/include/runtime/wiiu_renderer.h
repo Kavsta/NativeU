@@ -5,6 +5,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_vertex_cache.h"
+#include "runtime/shader_word_memo.h"
 #include "runtime/latte_shader.h"
 #include "runtime/wiiu_gpu.h"
 #include "runtime/async_render.h"
@@ -1127,11 +1128,12 @@ private:
             .first->second;
     }
 
-    static void append_triangle(std::vector<int>& triangles, uint32_t a,
+    template <typename Index>
+    static void append_triangle(std::vector<Index>& triangles, uint32_t a,
                                 uint32_t b, uint32_t c) {
-        triangles.push_back(static_cast<int>(a));
-        triangles.push_back(static_cast<int>(b));
-        triangles.push_back(static_cast<int>(c));
+        triangles.push_back(static_cast<Index>(a));
+        triangles.push_back(static_cast<Index>(b));
+        triangles.push_back(static_cast<Index>(c));
     }
 
     std::vector<uint32_t> draw_indices(const Gx2DrawState& draw) {
@@ -1174,15 +1176,17 @@ private:
         return indices;
     }
 
-    static std::vector<int>
+    template <typename Index = int>
+    static std::vector<Index>
     triangle_indices(uint32_t mode, const std::vector<uint32_t>& source) {
-        std::vector<int> triangles;
+        std::vector<Index> triangles;
         if (mode == 4) {
             triangles.reserve(source.size());
             for (uint32_t index : source) {
-                triangles.push_back(static_cast<int>(index));
+                triangles.push_back(static_cast<Index>(index));
             }
         } else if (mode == 6) {
+            if (source.size() > 2) triangles.reserve((source.size() - 2) * 3);
             for (size_t i = 2; i < source.size(); ++i) {
                 if ((i & 1u) == 0) {
                     append_triangle(triangles, source[i - 2], source[i - 1],
@@ -1558,10 +1562,10 @@ private:
                 if (block < blocks.size() && blocks[block].valid) {
                     const uint32_t words = std::min<uint32_t>(
                         blocks[block].size / 4, kLatteFetchBlockVectors * 4);
-                    for (uint32_t i = 0; i < words; ++i) {
-                        values[first + i] = SDL_Swap32(mem_.read32(
-                            blocks[block].address + i * 4, 0));
-                    }
+                    // A big-endian read followed by Swap32 is a raw copy on
+                    // the little-endian target. Preserve guest byte order.
+                    if (words) mem_.read_bytes(blocks[block].address,
+                        {reinterpret_cast<uint8_t*>(values.data() + first), words * 4u}, 0);
                 }
             }
         };
@@ -1643,13 +1647,36 @@ private:
         };
         const auto program = [&](uint32_t descriptor, uint32_t size_offset,
                                  uint32_t data_offset, uint32_t regs_bytes) {
-            for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
-                mix(mem_.read32(descriptor + i * 4, 0));
-            }
             const uint32_t size =
                 mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
                 mem_.read32(descriptor + data_offset, 0);
+            const uint32_t bytes = std::min(size & ~3u, 0x10000u);
+            const auto view = mem_.contiguous_read(data, bytes);
+            if (!view.empty()) {
+                // Verify the complete hashed range on every draw, including
+                // in-place writes to an existing descriptor between draws.
+                const auto regs = mem_.contiguous_read(descriptor, regs_bytes);
+                const auto incoming = h;
+                auto& entry = shader_words_[(descriptor >> 4) % shader_words_.size()];
+                if (entry.matches(incoming, size, regs, view)) {
+                    h = entry.result;
+                    return;
+                }
+                const auto words = [&](std::span<const uint8_t> span) {
+                    const Gx2BulkView bulk{span, 0};
+                    for (uint32_t i = 0; i < span.size(); i += 4)
+                        mix(bulk.read32(i, 0));
+                };
+                words(regs);
+                mix(size);
+                words(view);
+                entry.set(incoming, size, regs, view, h);
+                return;
+            }
+            for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
+                mix(mem_.read32(descriptor + i * 4, 0));
+            }
             mix(size);
             for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
                 mix(mem_.read32(data + i, 0));
@@ -2019,13 +2046,12 @@ private:
             }
         }
 
-        const auto triangles =
-            triangle_indices(state.last_draw.mode, source_indices);
-        std::vector<uint32_t> indices;
-        indices.reserve(triangles.size());
-        for (const int index : triangles) {
-            indices.push_back(static_cast<uint32_t>(index));
+        // A triangle list is already in the GPU's unsigned index format.
+        std::vector<uint32_t> expanded;
+        if (state.last_draw.mode != 4) {
+            expanded = triangle_indices<uint32_t>(state.last_draw.mode, source_indices);
         }
+        const auto& indices = state.last_draw.mode == 4 ? source_indices : expanded;
         const auto output_key = target_key(surface(state.color_buffers[0].args[0]));
         const bool raster_on = raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"));
         const auto depth_surface = raster_on && state.depth_buffer_address != 0
@@ -3768,6 +3794,7 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>
         shader_translations_;
+    std::array<ShaderWordMemo, 257> shader_words_;
     uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
     std::array<Target, 5> scan_targets_{};

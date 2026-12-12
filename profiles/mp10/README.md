@@ -44,6 +44,31 @@ swaps and `602 10 2048` holds A. The replay replaces live remote input until
 the app exits. Use a separate timeout or instruction budget when automating.
 Normal launches use live input and have no scripted buttons or forced mute.
 
+## Metal shader warmup
+
+On the first visit to a scene, the renderer records the generated vertex and
+fragment shader source locally. On subsequent launches one background thread
+prepares those stages while the game starts. A draw uses a prepared stage
+only when its compiled program, shader type, sampler count and depth variant
+match. A missing stage compiles on demand. A new pipeline can still cause a
+pause, particularly on first visits or after a driver update.
+
+The default journal is
+`~/Library/Caches/WiiURecompMac/mp10-metal-v1/stages.bin`.
+With `NWIIU_USER_DIR` set, the journal is under
+`$NWIIU_USER_DIR/mp10-metal-v1/` instead. Keep this machine-generated data
+local. The journal holds up to 512 records or 16 MiB. If another process
+has locked it, the renderer continues with an in-memory cache. To reset a
+damaged cache, close the app and move just the journal aside. No save data
+is stored in it.
+
+For comparisons use a separate empty user directory per run. Copy only
+`mp10-metal-v1` into the warm test directory. Use the same input replay,
+window state and machine load, and retain the original timing logs.
+`MP10-WARM` reports the stages built by the background thread.
+`MP10-STAGES` at clean shutdown counts memory hits and newly compiled stages.
+These counts exclude the creation of pipelines from already compiled stages.
+
 ## Rendering checks
 
 The Mushroom Park welcome dialogue is a useful check for the shader
@@ -62,6 +87,7 @@ The following environment overrides are useful for local comparisons.
 
 | Setting | Effect |
 |---|---|
+| `NWIIU_MP10_PREWARM=0` | Disable shader journal reads and writes and background preparation. |
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
@@ -76,4 +102,5 @@ It does not measure GPU execution time in isolation.
 To include the offscreen Metal test, run
 `NWIIU_GPU_RENDER_TEST=1 ctest --test-dir build/test-mp10 --output-on-failure`.
 It checks buffer replacement and eviction against uncached rendering, then
-verifies linear and sRGB texture sampling and the scan output conversion.
+verifies linear and sRGB texture sampling, scan output conversion, warm
+relaunch and recovery from a truncated stage journal.

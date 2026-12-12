@@ -40,8 +40,12 @@ Gx2BulkView read_gx2_bulk(const Memory& memory, uint32_t address,
     if (size == 0 || size > max_read || uint64_t{address} + size > (uint64_t{1} << 32)) {
         return {};
     }
-    scratch.resize(static_cast<size_t>(size));
     try {
+        if constexpr (requires { memory.contiguous_read(address, uint32_t{}); }) {
+            const auto view = memory.contiguous_read(address, static_cast<uint32_t>(size));
+            if (!view.empty()) return {view, address};
+        }
+        scratch.resize(static_cast<size_t>(size));
         memory.read_bytes(address, scratch, 0);
     } catch (const std::exception&) {
         // Preserve the scalar path for partially mapped or unusual layouts.
@@ -105,6 +109,10 @@ public:
             current.view = fresh;
             return current.view;
         }
+        const auto update_raw = [&](Buffer& buffer) {
+            if (fresh.bytes.data() == scratch.data()) buffer.raw.swap(scratch);
+            else buffer.raw.assign(fresh.bytes.begin(), fresh.bytes.end());
+        };
         const BufferKey key{address, size};
         auto [entry, inserted] = buffers_.try_emplace(key);
         auto& buffer = entry->second;
@@ -115,7 +123,7 @@ public:
                 buffers_.erase(entry);
                 throw;
             }
-            buffer.raw.swap(scratch);
+            update_raw(buffer);
             bytes_ += size;
         } else {
             lru_.splice(lru_.end(), lru_, buffer.lru);
@@ -123,7 +131,7 @@ public:
             // to a recycled attribute address can occur between draws.
             if (std::memcmp(buffer.raw.data(), fresh.bytes.data(), size) != 0) {
                 ++stats_.changed;
-                buffer.raw.swap(scratch);
+                update_raw(buffer);
                 buffer.layouts.clear();
                 bytes_ -= buffer.decoded_bytes;
                 buffer.decoded_bytes = 0;

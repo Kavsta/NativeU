@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <bit>
 #include <set>
+#include <fstream>
+#include <filesystem>
+#include <unistd.h>
 
 using namespace nwii::runtime;
 
@@ -103,11 +106,12 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
 
 void check_color_transfer(LatteTranslation shader) {
     shader.ps_sampler_slots.push_back(0);
-    shader.fragment_spirv = compile(R"(#version 450
+    shader.fragment_glsl = R"(#version 450
 layout(location=0) out vec4 color;
 layout(set=2,binding=0) uniform sampler2D image0;
 void main() { color = texture(image0, vec2(0.5)); }
-)", shaderc_fragment_shader);
+)";
+    shader.fragment_spirv = compile_latte_stage(shader.fragment_glsl, false);
     WiiUGpu gpu;
     auto target = gpu.create_target(4, 4);
     constexpr std::array<uint8_t, 4> texel{128, 145, 204, 64};
@@ -151,19 +155,34 @@ int main() {
         return 1;
     }
     LatteTranslation shader;
-    shader.vertex_spirv = compile(R"(#version 450
+    shader.vertex_glsl = R"(#version 450
 layout(location=0) in vec2 position;
 layout(set=1,binding=0) uniform VS { vec4 transform; } v;
 void main() { gl_Position = vec4(position * v.transform.xy + v.transform.zw, 0.5, 1); }
-)", shaderc_vertex_shader);
+)";
+    shader.vertex_spirv = compile_latte_stage(shader.vertex_glsl, true);
     shader.fragment_spirv = compile(R"(#version 450
 layout(location=0) out vec4 color;
 layout(set=3,binding=0) uniform PS { vec4 color; } p;
 void main() { color = p.color; }
 )", shaderc_fragment_shader);
+    setenv("NWIIU_MP10_PREWARM", "0", 1);
     const auto transient = render(shader, false);
     test::require(transient == render(shader, true),
                   "resident and transient paths render byte-identical changed scenes");
+    auto pattern = (std::filesystem::temp_directory_path() / "mp10-stages-XXXXXX").string();
+    test::require(mkdtemp(pattern.data()) != nullptr, "private stage directory");
+    setenv("NWIIU_USER_DIR", pattern.c_str(), 1);
+    setenv("NWIIU_MP10_PREWARM", "1", 1);
+    const auto log = std::filesystem::path(pattern) / "mp10-metal-v1/stages.bin";
     check_color_transfer(shader);
+    const auto bytes = std::filesystem::file_size(log);
+    test::require(bytes > shader.vertex_glsl.size(), "record Metal stage sources");
+    check_color_transfer(shader);
+    test::require(std::filesystem::file_size(log) == bytes, "avoid duplicate records");
+    std::filesystem::resize_file(log, bytes - 1);
+    check_color_transfer(shader);
+    test::require(std::filesystem::file_size(log) == bytes - 1, "preserve incomplete journal");
+    std::filesystem::remove_all(pattern);
     SDL_Quit();
 }

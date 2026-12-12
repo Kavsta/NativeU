@@ -1,0 +1,62 @@
+#include "runtime/async_render.h"
+#include "runtime/gx2_vertex_cache.h"
+#include "runtime/shader_word_memo.h"
+#include "test_support.h"
+
+using namespace nwii::runtime;
+
+static void check_geometry(GmemMode mode) {
+    GuestMemory memory(mode);
+    constexpr uint32_t base = 0x20000000;
+    memory.map(base, 8192, {true, true, false}, {});
+    constexpr uint32_t address = base + 4092;
+    memory.write32(address, 0x12345678, 0);
+    memory.write32(address + 4, 0xabcdef01, 0);
+    RenderMemory render(memory);
+    Gx2VertexCache cache;
+    const Gx2VertexCache::Layout layout{};
+    cache.begin_draw();
+    const auto raw = cache.prepare(render, 0, address, 8, true);
+    test::require(raw.read32(address + 4, 0) == 0xabcdef01, "cross-page read");
+    std::vector<uint8_t> bytes{1, 2, 3};
+    const auto decoded = cache.remember(0, layout, bytes);
+    cache.begin_draw();
+    cache.prepare(render, 0, address, 8, true);
+    test::require(cache.find(0, layout) == decoded, "unchanged guest buffer hit");
+
+    RenderSnapshot snapshot;
+    snapshot.add(address, 8);
+    snapshot.finalize(memory);
+    memory.write32(address, 0x87654321, 0);
+    test::require(raw.read32(address, 0) == 0x12345678, "cache owns a stable copy");
+    render.bind(&snapshot);
+    test::require(render.contiguous_read(address, 8).empty(), "snapshot forbids live view");
+    cache.begin_draw();
+    cache.prepare(render, 0, address, 8, true);
+    test::require(cache.find(0, layout) == decoded, "snapshot sees old bytes");
+    render.bind(nullptr);
+    cache.begin_draw();
+    const auto changed = cache.prepare(render, 0, address, 8, true);
+    test::require(!cache.find(0, layout) && changed.read32(address, 0) == 0x87654321,
+                  "in-place writes invalidate decoded data");
+    std::vector<uint8_t> scratch;
+    test::require(!read_gx2_bulk(render, base + 8190, 4, scratch), "unmapped tail falls back");
+    test::require(!read_gx2_bulk(render, 0xFFFFFFFE, 4, scratch), "wrapped read falls back");
+}
+
+int main() {
+    check_geometry(GmemMode::legacy);
+    check_geometry(GmemMode::fast);
+    std::array<uint8_t, 8> code{};
+    std::array<uint8_t, 4> regs{};
+    ShaderWordMemo entry;
+    entry.set(42, 8, regs, code, 999);
+    test::require(entry.matches(42, 8, regs, code) && entry.result == 999, "exact match");
+    test::require(!entry.matches(43, 8, regs, code) && !entry.matches(42, 9, regs, code),
+                  "previous stage and program length contribute");
+    code[4]++;
+    test::require(!entry.matches(42, 8, regs, code), "changed code");
+    code[4]--;
+    regs[0]++;
+    test::require(!entry.matches(42, 8, regs, code), "changed register");
+}
