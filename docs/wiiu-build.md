@@ -1,6 +1,6 @@
 # Building the Wii U recompiler: `tools/wiiu_build.sh`
 
-One standard builder for every title (PM, TPHD, WWHD). Generic tooling, no game content, no hosts stored in the repo.
+For local Wii or Wii U app builds, use the [dual-platform builder](dual-native-build.md). This guide covers the dedicated Wii U build and deployment workflow for Color Splash, Twilight Princess HD and Wind Waker HD.
 
 For a clean local build, run `tools/fresh-build-check.sh <repository> <branch> <new-directory>`.
 Set `WWHD_RPX` or `TPHD_RPX` to the absolute path to a matching EU executable to also compile the corresponding runner.

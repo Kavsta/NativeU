@@ -1,34 +1,52 @@
 # WiiURecompMac
 
-An early-stage framework for native macOS ports of Wii U games. This repository now includes the first source snapshot of the analyzer, PowerPC recompiler, runtime foundations, per-game profile support, build setup, and shader inspection tools developed in the companion Paper Mario: Color Splash project.
+An experimental PowerPC recompiler for **Wii and Wii U on Apple silicon**. One command selects the backend, builds a native macOS runner and packages a local app from your own game files. Both backends ship in this repository.
 
-The framework provides command-line tools and a runtime for generated runners.
-The companion [Color Splash prerelease](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/releases/tag/v0.1.0-rc.1)
-has verified native gameplay on Apple silicon. Framework builds and per-title
-gameplay each have their own verification status.
+[Build guide](docs/dual-native-build.md) · [Compatibility checks](docs/dual-native-build.md#verification) · [Controls](#controls) · [Wii backend credits](backends/wii/CREDITS.md)
 
-## Target Macs and game data
+## Build either platform
 
-The intended hardware range is Apple Silicon from M1 Air through M6 Max. Every model and macOS release still needs its own measured compatibility record.
+Install Xcode Command Line Tools, Homebrew and Python 3.11 or later. From the repository root, install the [build dependencies](docs/dual-native-build.md#setup), then run the command for your game. Choose an unused app name.
 
-Users provide their own Wii U dump, including `code`, `content`, and `meta`, and their own `keys.txt`. The planned app should look under `~/WiiURecomp` by default and allow separate, pasteable paths for the game folder and key file. This repository contains no game dump or keys. Keep those files, extracted game assets, generated game code, and local run logs out of version control.
+```sh
+# Wii game played with a sideways Wii Remote
+python3 tools/native_build.py "/path/to/game.rvz" --app "$HOME/Applications/My Wii Game.app" --sideways
+
+# Wii U game with an extracted code/ directory
+python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My Wii U Game.app"
+```
+
+| Platform | Input | What the app needs at launch |
+|---|---|---|
+| Wii | RVZ, ISO, WBFS or extracted disc | The app contains the packed disc. |
+| Wii U | Extracted game folder or a specific RPX | Keep the original dump at the same path. |
+
+Both apps use local Homebrew libraries. Add `--inspect` to check the input type without building. Keep dumps, keys, generated code, saves and app bundles private.
+
+## Compatibility
+
+The Wii build reached the World 1-1 map in **New Super Mario Bros. Wii** (USA revision 2, RVZ) with corrected terrain lighting. ISO and WBFS have format checks only.
+
+The Wii U build ran a fully translated test program. A partial **Mario Party 10** build passed memory setup and stopped at an unimplemented Friends service import. See the [verification notes](docs/dual-native-build.md#verification) for the exact scope and the [Wii U profiles](#framework-and-zelda-profiles) for revision-specific work.
 
 ## What is included
 
+- `tools/native_build.py` routes builds, isolates their output and packages local macOS apps.
+- [`backends/wii/`](backends/wii/INTEGRATION.md) contains the Wii runtime, translator and disc tools from Zontex/wii-recomp, with its GPL-3.0-or-later licence and credits.
 - `nWiiUAnalyzer/`: RPX/RPL parsing, relocation handling, executable analysis, manifests, and profile parsing.
 - `nWiiURecomp/`: PowerPC-to-C++ generation, generated-project support, command-line tools, and shader-container inspection/extraction.
 - `nWiiURuntime/`: guest memory, Espresso execution, Cafe OS services, GX2/Latte support, and runtime support code.
 - `configs/`: an unpinned profile template and region-specific Zelda profiles.
 - First-party tests alongside the analyzer, recompiler, and runtime sources.
 
-The snapshot was copied from `Kavsta/Paper-Mario-Color-Splash-Recomp` at commit `551aa70`. The original Color Splash repository was left intact. The copied runtime still contains WWHD-era defaults and renderer code; use an explicit game profile and treat renderer, video, and title-specific behavior as experimental until independently checked.
+The Wii backend comes from [Zontex/wii-recomp](https://github.com/Zontex/wii-recomp). Its [licence](backends/wii/LICENSE), [credits](backends/wii/CREDITS.md) and [local modifications](backends/wii/INTEGRATION.md) are included. The Wii U framework started from [SplashComp at 551aa70](https://github.com/Kavsta/SplashComp/commit/551aa70).
 
 ## Build the host tools
 
-Install CMake, a C++20 compiler, OpenSSL, zlib, pkg-config, and shaderc. On macOS with Homebrew:
+To develop the Wii U analyzer and recompiler directly, use a C++20 compiler and the following Homebrew dependencies.
 
 ```sh
-brew install cmake pkgconf openssl@3 zlib shaderc
+brew install cmake pkgconf openssl@3 zlib shaderc sdl3
 export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
   -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
@@ -39,7 +57,7 @@ ctest --test-dir build --output-on-failure
 
 This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. A generated native game runner additionally needs SDL3 and Vulkan/MoltenVK.
 
-Start with the generic profile when analyzing or recompiling an unidentified title:
+The generic profile is a starting point for analyzing or recompiling an unidentified Wii U title.
 
 ```sh
 ./build/nWiiUAnalyzer/nwiiu-analyze --config configs/generic.toml \
@@ -50,22 +68,24 @@ Start with the generic profile when analyzing or recompiling an unidentified tit
 
 The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
 
-The shared renderer lives in `runtime/wiiu_renderer.h` and uses the GPU backend
-in `runtime/wiiu_gpu.h`. If an existing generated runner still includes the old
+The [Wii U renderer](nWiiURuntime/include/runtime/wiiu_renderer.h) uses the
+[Wii U GPU backend](nWiiURuntime/include/runtime/wiiu_gpu.h). If an existing generated runner still includes the old
 renderer header, regenerate its source with the updated `nwiiu-recompile` before
 building it again.
 
-## Shared runtime updates
+## Wii U runtime updates
+
+- The MEM2 heap now starts after the last occupied RPX page when a large data section extends past the default heap address.
 
 - Cafe `lzma920` dictionary imports decode LZMA and LZMA2 streams using Igor
   Pavlov's public-domain SDK 9.20. The framework preserves the dictionary
   position and reports the input consumed by each decode call.
-  [Companion source commit](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/commit/039fd4c)
+  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/039fd4c)
 - GX2 reads integer arguments beyond the eight register arguments from the
   slots immediately after the Cafe stack linkage words. Display lists capture
   and replay the same slots. The Latte translator sizes its execution-mask
   stack for shaders with deeper nesting.
-  [Companion source commit](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp/commit/203ec86)
+  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/203ec86)
 
 ## Framework and Zelda profiles
 
@@ -90,7 +110,9 @@ The native Color Splash profile and game-specific data live in
 
 ## Controls
 
-Every generated native runner with a macOS game window has a **Controls** menu.
+Wii apps use the Wii backend’s controller settings in `controllers.ini`. See [Wii controls and sideways mode](docs/dual-native-build.md#wii).
+
+Generated Wii U runners with a macOS game window have a **Controls** menu.
 Choose **Controls → Configure…**, select an input source or SDL device, then
 click a binding and press a key, controller button, or stick direction. The
 same bindings are available to each game that reads the Wii U GamePad.
@@ -108,34 +130,13 @@ the GamePad display.
 bindings file per game, set `NWIIU_INPUT_CONFIG` to the desired path in the
 game launcher. `NWIIU_CONTROLLER_MAPPINGS` still accepts SDL device definitions.
 
-## Display and audio
+## Wii U display and audio
 
 The TV picture stays 16:9 in fullscreen and adds black bars where needed.
 
 On macOS, choose **Audio → Mute** in a generated windowed runner’s menu bar.
 The checkmark shows whether the game’s audio is muted.
 
-## Historical compatibility baseline
+## Earlier Wii U work
 
-These results predate the shared runtime updates. Record each item separately
-for each framework build, game and Mac model:
-
-| Check | Wind Waker HD EU v0 | Paper Mario: Color Splash |
-|---|---|---|
-| Profile / executable analysis | Validated baseline profile | Profile exists; native project builds |
-| Native launch / title screen | Cemu-derived port is the established playable baseline | Coherent title-screen art recorded |
-| First controllable gameplay | Record a reproducible checkpoint before claiming full support | Not verified; last recorded run stalled after title input |
-| Main rendering | Baseline for WWHD; broader GX2 coverage needs feature-level evidence | Blocked after title transition by unbound pixel uniform block in GX2/PM4 path |
-| Video | Needs a dedicated pass record | 607 frames decoded; visible playback not verified |
-| Audio / input / save and reload | Needs dedicated pass records | Audio and save/reload not verified; reliable gameplay input not verified |
-| Mac and macOS coverage | Record exact hardware and OS | Development Mac only; wider coverage unestablished |
-
-Collaborator reports of shader caching, hardware video decoding, renderer optimizations, direct Metal, and a Wind Waker title-screen boot remain unverified here until committed, reviewed, and reproduced.
-
-## Next stages
-
-1. Reproduce a post-title gameplay checkpoint on a generated framework runner.
-2. Review reusable fixes from later Color Splash releases using [the framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md).
-3. Separate per-game identity, addresses, hooks, and quirks into profiles.
-4. Build the macOS setup flow around user-selected game and key paths.
-5. Validate multiple games and Apple Silicon configurations before making compatibility claims.
+The [historical compatibility baseline](docs/games/historical-baseline.md) records the original framework tests. The [framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md) tracks work shared with SplashComp.

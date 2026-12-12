@@ -22,6 +22,13 @@ add_subdirectory(nWiiURecomp)
 # Run-log analysers in tools/ (run_pace.py, run_summary.py), checked on a synthetic log.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
+    if(UNIX AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
+        add_test(NAME native_build_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_build.py")
+        add_test(NAME wii_disc_tools_test
+                 COMMAND "${Python3_EXECUTABLE}" -B -m unittest test_recomp_extract_disc test_recomp_decode
+                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/backends/wii/test")
+    endif()
     add_test(NAME run_log_tools_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
     add_test(NAME pm_shadergate_test

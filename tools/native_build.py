@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""Build Wii and Wii U games locally on macOS (Python 3.11+)."""
+import argparse
+import fcntl
+import hashlib
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+WII = ROOT / "backends/wii"
+BUILD = ROOT / "build/dual"
+WII_MAGIC = bytes.fromhex("5d1c9ea3")
+
+
+def identify(source):
+    """Recognize inputs without writing output. nodtool validates the actual disc."""
+    if source.is_dir():
+        if (source / "sys/main.dol").is_file():
+            disc_id(source)
+            return "wii", source
+        choices = [p for p in (source / "code").glob("*")
+                   if p.is_file() and p.suffix.lower() == ".rpx"]
+        if len(choices) != 1:
+            raise ValueError("Select a Wii disc or one specific Wii U .rpx")
+        source = choices[0]
+    with source.open("rb") as fp:
+        header = fp.read(0x80)
+    ext = source.suffix.lower()
+    if ext == ".rpx" and header.startswith(b"\x7fELF"):
+        return "wiiu", source
+    if ((ext == ".rvz" and header[:4] == b"RVZ\x01" and header[0x70:0x74] == WII_MAGIC)
+            or (ext == ".iso" and header[0x18:0x1c] == WII_MAGIC)
+            or (ext == ".wbfs" and header[:4] == b"WBFS")):
+        return "wii", source
+    raise ValueError("Expected Wii RVZ, ISO, WBFS, extracted disc, or Wii U RPX")
+
+
+def disc_id(folder):
+    for name in ("sys/main.dol", "sys/boot.bin", "sys/fst.bin", "tmd.bin"):
+        if not (folder / name).is_file():
+            raise ValueError(f"Incomplete Wii disc, missing {name}")
+    with (folder / "sys/boot.bin").open("rb") as fp:
+        header = fp.read(32)
+    if header[24:28] != WII_MAGIC or not re.fullmatch(b"[A-Z0-9]{6}", header[:6]):
+        raise ValueError("Invalid Wii boot header")
+    return header[:6].decode("ascii")
+
+
+def sha256(path):
+    with path.open("rb") as fp:
+        return hashlib.file_digest(fp, "sha256").hexdigest()
+
+
+def run(args, **kwargs):
+    subprocess.run(args, check=True, **kwargs)
+
+
+@contextmanager
+def locked(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / ".build.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError(f"Another build is using {folder}") from exc
+        yield
+
+
+def wiiu(source, config, jobs, brew, functions=None):
+    fingerprint = [sha256(source), sha256(config)]
+    if functions is not None:
+        fingerprint.append(sha256(functions))
+    work = BUILD / "wiiu" / hashlib.sha256("".join(fingerprint).encode()).hexdigest()
+    with locked(work):
+        return compile_wiiu(work, source, config, jobs, brew, functions)
+
+
+def compile_wiiu(work, source, config, jobs, brew, functions):
+    # Give each game/profile pair a separate generator and object directory.
+    cfg = tomllib.loads(config.read_text())
+    prefix = cfg.get("target_prefix", "")
+    if not isinstance(prefix, str) or not re.fullmatch("[a-z0-9]+(?:-[a-z0-9]+)*", prefix):
+        raise ValueError("Set an explicit lower-case, hyphenated target_prefix in the Wii U profile")
+    flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
+             f"-DCMAKE_PREFIX_PATH={brew}", f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3"]
+    # Configure the same CMake tree twice so the runner reuses all runtime objects.
+    tree = work / "runner"
+    run(["cmake", "-S", ROOT, "-B", tree, *flags, "-DNWIIU_GENERATED_PROGRAM="])
+    run(["cmake", "--build", tree, "--target", "nwiiu-recompile", "-j", str(jobs)])
+    generated = work / "generated"
+    generator = tree / "nWiiURecomp/nwiiu-recompile"
+    # Regeneration replaces the whole source directory, forcing every shard to rebuild.
+    stamp = work / "generator.sha256"
+    digest = sha256(generator)
+    if not (generated / "program.cmake").is_file() or not stamp.exists() or stamp.read_text() != digest:
+        extra = ["--only-functions", functions] if functions else []
+        run([generator, "--config", config, *extra, source, generated])
+        stamp.write_text(digest)
+    run(["cmake", "-S", ROOT, "-B", work / "runner", *flags,
+         f"-DNWIIU_GENERATED_PROGRAM={generated}", f"-DNWIIU_GENERATED_PREFIX={prefix}"])
+    run(["cmake", "--build", work / "runner", "--target", prefix + "-native", "-j", str(jobs)])
+    return work / "runner" / (prefix + "-native")
+
+
+LAUNCH = r'''#!/bin/bash
+set -eu
+umask 077
+bin="$(cd "$(dirname "$0")" && pwd)"
+data="${WII_RECOMP_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/Wii/@ID@}"
+mkdir -p "$data"
+cd "$data"
+export WII_RECOMP_SAVES="$data/saves" WII_RECOMP_SHADER_CACHE="$data/shader-cache"
+export WII_RECOMP_TITLE_DATA="$data/title-data" WII_RECOMP_CACHE="$data/native-cache"
+export WII_RECOMP_GAPS="$data/gaps.txt" WII_RECOMP_REMOTE_SLOTS="$data/remotes.txt"
+export WII_RECOMP_CONTROLLERS="$data/controllers.ini" WII_RECOMP_CERTIFICATES="$data/certificates"
+export WII_RECOMP_SHOP_SERVER=off
+export VK_ICD_FILENAMES="@BREW@/etc/vulkan/icd.d/MoltenVK_icd.json"
+if [[ -f "$bin/../Resources/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
+    cp -n "$bin/../Resources/controls.ini" "$WII_RECOMP_CONTROLLERS"
+fi
+exec "$bin/wii-recomp" "$bin/../Resources/@ID@.wrd" > "$data/latest.log" 2>&1
+'''
+
+
+WIIU_LAUNCH = r'''#!/bin/bash
+set -eu
+umask 077
+bin="$(cd "$(dirname "$0")" && pwd)"
+data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}"
+mkdir -p "$data/saves"
+cd "$data"
+exec > "$data/latest.log" 2>&1
+IFS= read -r rpx < "$bin/../Resources/input.txt"
+if [[ ! -f "$rpx" ]]; then
+    echo "Missing game input: $rpx"
+    exit 1
+fi
+exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
+'''
+
+
+def package(app, platform, code, runner, source, brew, sideways=False):
+    if app.suffix != ".app" or app.exists() or app.is_symlink():
+        raise ValueError("Choose a new local .app path")
+    if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
+        raise ValueError("Unsupported Homebrew prefix")
+    app.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+        target = Path(tmp) / app.name
+        contents = target / "Contents"
+        mac = contents / "MacOS"
+        res = contents / "Resources"
+        mac.mkdir(parents=True)
+        res.mkdir()
+        if platform == "wii":
+            binary = mac / "wii-recomp"
+            launcher = LAUNCH
+            shutil.copy2(source, res)
+            shutil.copy2(WII / "LICENSE", res / "Wii-Recomp-LICENSE.txt")
+            shutil.copy2(WII / "CREDITS.md", res / "Wii-Recomp-CREDITS.md")
+        else:
+            binary = mac / "wiiu-native"
+            launcher = WIIU_LAUNCH
+            if "\n" in str(source):
+                raise ValueError("Newlines in Wii U input paths are unsupported")
+            (res / "input.txt").write_text(str(source.resolve()) + "\n")
+        shutil.copy2(runner, binary)
+        if sideways:
+            # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
+            (res / "controls.ini").write_text(
+                "[player1]\nattachment = none\nsideways = yes\n\n[keys]\n"
+                "up = left\ndown = right\nleft = down\nright = up\n"
+                "one = 1\ntwo = 2\nshake = q\n")
+        (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
+            CFBundleExecutable="Launch", CFBundleIdentifier=f"local.nwiiurecomp.{platform}.{code}",
+            CFBundleName=app.stem, CFBundlePackageType="APPL", CFBundleVersion="1",
+            NSHighResolutionCapable=True, NSBluetoothAlwaysUsageDescription="Connect Wii Remotes.")))
+        script = mac / "Launch"
+        script.write_text(launcher.replace("@ID@", code).replace("@BREW@", str(brew)))
+        script.chmod(0o755)
+        run(["codesign", "--force", "-s", "-", binary])
+        run(["codesign", "--force", "-s", "-", target])
+        run(["codesign", "--verify", "--deep", "--strict", target])
+        target.rename(app)
+    return app
+
+
+def disc_digest(source):
+    if source.is_file():
+        return sha256(source)
+    # An extracted mod can change assets without changing main.dol.
+    digest = hashlib.sha256()
+    for path in sorted(source.rglob("*")):
+        if path.is_file():
+            digest.update(os.fsencode(path.relative_to(source)) + b"\0")
+            digest.update(bytes.fromhex(sha256(path)))
+    return digest.hexdigest()
+
+
+def wii(source, args, brew):
+    tools = WII / "recomp/tools"
+    work = BUILD / "wii" / disc_digest(source)
+    env = dict(os.environ, SDL3_PREFIX=str(brew), VULKAN_SDK=str(brew),
+               WII_RECOMP_WORK_DIR=str(work), PYTHONDONTWRITEBYTECODE="1")
+    with locked(work):
+        # Generated C includes ../../runtime. Only the source is shared between titles.
+        runtime = work / "recomp/runtime"
+        runtime.parent.mkdir(exist_ok=True)
+        if not runtime.is_symlink():
+            runtime.symlink_to(os.path.relpath(WII / "recomp/runtime", runtime.parent.resolve()), target_is_directory=True)
+        if runtime.resolve(strict=True) != (WII / "recomp/runtime").resolve():
+            raise ValueError(f"Unexpected runtime link at {runtime}")
+        disc = source
+        if source.is_file():
+            disc = work / "disc"
+            if not disc.exists():
+                with locked(BUILD / "wii"):
+                    run([sys.executable, tools / "extract_disc.py", source, "--into", disc], env=env)
+        code = disc_id(disc)
+        run([sys.executable, tools / "add_game.py", disc, "--jobs", str(args.jobs)],
+            cwd=work, env=env)
+        image = work / "games" / (code + ".wrd")
+        runner = work / "recomp/build/wii-recomp"
+        if not image.is_file() or not runner.is_file():
+            raise ValueError("Wii backend did not produce both the runner and packed disc")
+        if args.app:
+            return package(args.app, "wii", code, runner, image, brew, args.sideways)
+        print(f"Wii runner: {runner}")
+        return image
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--inspect", action="store_true", help="identify the builder without compiling")
+    parser.add_argument("--only-functions", type=Path, help="Wii U partial build from a list of guest addresses")
+    parser.add_argument("--config", type=Path, help="Wii U TOML profile")
+    parser.add_argument("--jobs", type=int, default=5)
+    parser.add_argument("--app", type=Path, help="new local macOS app to create")
+    parser.add_argument("--sideways", action="store_true", help="start a new Wii app profile with a sideways remote")
+    args = parser.parse_args()
+    os.umask(0o077)
+    try:
+        platform, source = identify(args.input.expanduser().resolve(strict=True))
+        print(f"{platform} builder selected for {source}", flush=True)
+        if args.inspect:
+            return
+        if args.jobs < 1 or (args.sideways and not args.app):
+            parser.error("Use positive --jobs and supply --app with --sideways")
+        if args.app and (args.app.exists() or args.app.is_symlink() or args.app.suffix != ".app"):
+            parser.error("Choose a new .app output path")
+        if (platform == "wii" and (args.config or args.only_functions)) or (platform == "wiiu" and args.sideways):
+            parser.error("--config and --only-functions are for Wii U, --sideways is for Wii")
+        brew = Path(subprocess.check_output(["brew", "--prefix"], text=True).strip())
+        if platform == "wii":
+            result = wii(source, args, brew)
+        else:
+            result = wiiu(source, args.config or ROOT / "configs/generic.toml", args.jobs, brew, args.only_functions)
+            if args.app:
+                result = package(args.app, "wiiu", sha256(source)[:20], result, source, brew)
+        print(f"Local output: {result}")
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        parser.exit(1, f"Build stopped: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,160 @@
+"""Synthetic headers and command routing. No disc, network or compiler required."""
+from contextlib import ExitStack
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import native_build as build
+
+
+class NativeBuildTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.enterContext(patch.object(build, "BUILD", self.root / "outputs"))
+
+    def file(self, name, data=b""):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_wii_containers(self):
+        for name, data in [
+            ("test.RVZ", b"RVZ\x01".ljust(112, b"\0") + build.WII_MAGIC),
+            ("test.iso", bytes(24) + build.WII_MAGIC),
+            ("test.wbfs", b"WBFS"),
+        ]:
+            with self.subTest(name=name):
+                path = self.file(name, data)
+                self.assertEqual(build.identify(path), ("wii", path))
+
+    def test_extracted(self):
+        self.file("sys/main.dol")
+        with self.assertRaisesRegex(ValueError, "boot.bin"):
+            build.identify(self.root)
+        self.file("sys/boot.bin", b"ABCD01".ljust(24, b"\0") + build.WII_MAGIC)
+        self.file("sys/fst.bin")
+        self.file("tmd.bin")
+        self.assertEqual(build.disc_id(self.root), "ABCD01")
+        self.assertEqual(build.identify(self.root), ("wii", self.root))
+
+    def test_wiiu(self):
+        source = self.file("code/Example.RPX", b"\x7fELF")
+        self.assertEqual(build.identify(self.root), ("wiiu", source))
+        self.file("code/other.rpx", b"\x7fELF")
+        with self.assertRaises(ValueError):
+            build.identify(self.root)
+        self.assertEqual(build.identify(source), ("wiiu", source))
+
+    def test_invalid_headers(self):
+        for name in ["bad.rvz", "bad.wbfs", "bad.iso", "bad.rpx", "unknown"]:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                build.identify(self.file(name, b"RVZ\x01"))
+
+    def test_existing_app_is_preserved(self):
+        marker = self.file("Existing.app/Contents/marker", b"keep")
+        with self.assertRaises(ValueError):
+            build.package(self.root / "Existing.app", None, None, None, None, None, False)
+        self.assertEqual(marker.read_bytes(), b"keep")
+
+    def test_wiiu_commands(self):
+        source = self.file("code/demo.rpx", b"\x7fELF")
+        config = self.file("demo.toml", b'target_prefix = "demo"')
+        def create_files(command):
+            if "nwiiu-recompile" in command:
+                generator = command[2] / "nWiiURecomp/nwiiu-recompile"
+                generator.parent.mkdir(parents=True, exist_ok=True)
+                generator.write_bytes(b"generator")
+            elif "--config" in command:
+                command[-1].mkdir(exist_ok=True)
+                (command[-1] / "program.cmake").touch()
+
+        with patch.object(build, "run", side_effect=create_files) as run:
+            output = build.wiiu(source, config, 2, Path("/opt/homebrew"))
+            commands = [call.args[0] for call in run.call_args_list]
+            run.reset_mock()
+            self.assertEqual(build.wiiu(source, config, 2, Path("/opt/homebrew")), output)
+            self.assertFalse(any("--config" in c.args[0] for c in run.call_args_list))
+            partial = build.wiiu(source, config, 2, Path("/opt/homebrew"), self.file("pcs", b"02000000"))
+            self.assertNotEqual(partial, output)
+        self.assertEqual(output.name, "demo-native")
+        self.assertEqual(commands[2][1:4], ["--config", config, source])
+        self.assertIn("-DNWIIU_GENERATED_PREFIX=demo", commands[3])
+        self.assertIn(output.name, commands[-1])
+
+    def test_bundled_wii_sources(self):
+        for name in ("LICENSE", "CREDITS.md", "recomp/tools/add_game.py",
+                     "recomp/translate/emit.py", "recomp/runtime/gx_vertex.c",
+                     "recomp/runtime/data/font_japanese.bin"):
+            self.assertTrue((build.WII / name).is_file(), name)
+
+    def test_wii_build_isolation(self):
+        disc = self.root / "disc"
+        self.file("disc/sys/main.dol")
+        self.file("disc/sys/boot.bin", b"TEST01".ljust(24, b"\0") + build.WII_MAGIC)
+        self.file("disc/sys/fst.bin")
+        self.file("disc/tmd.bin")
+        asset = self.file("disc/files/test", b"original")
+
+        def make_image(command, cwd, env):
+            self.assertEqual(command[1], build.WII / "recomp/tools/add_game.py")
+            self.assertEqual(Path(env["WII_RECOMP_WORK_DIR"]), cwd)
+            self.assertEqual((cwd / "recomp/runtime").resolve(), build.WII / "recomp/runtime")
+            for name in ("games/TEST01.wrd", "recomp/build/wii-recomp"):
+                target = cwd / name
+                target.parent.mkdir(exist_ok=True)
+                target.touch()
+
+        args = SimpleNamespace(app=None, jobs=2)
+        with patch.object(build, "run", side_effect=make_image):
+            first = build.wii(disc, args, Path("/opt/homebrew"))
+            asset.write_bytes(b"modified")
+            second = build.wii(disc, args, Path("/opt/homebrew"))
+            self.assertNotEqual(first, second)
+            self.assertTrue(first.is_file() and second.is_file())
+
+    def test_lock(self):
+        with build.locked(self.root):
+            with self.assertRaisesRegex(ValueError, "Another build"):
+                with build.locked(self.root):
+                    self.fail("Second writer acquired lock")
+
+    def test_package_launchers(self):
+        runner = self.file("runner", b"fake")
+        for platform in ("wii", "wiiu"):
+            source = self.file("TEST01.wrd" if platform == "wii" else "test $file/code/test.rpx")
+            app = self.root / (platform + " app.app")
+            with patch.object(build, "run"):
+                build.package(app, platform, "TEST01", runner, source,
+                              Path("/opt/homebrew"), platform == "wii")
+            resources = app / "Contents/Resources"
+            launcher = (app / "Contents/MacOS/Launch").read_text()
+            self.assertNotIn("@ID@", launcher)
+            self.assertNotIn("@BREW@", launcher)
+            if platform == "wii":
+                self.assertTrue((resources / source.name).is_file())
+                self.assertTrue((resources / "controls.ini").is_file())
+                self.assertIn("WII_RECOMP_USER_DIR", launcher)
+            else:
+                self.assertEqual((resources / "input.txt").read_text().strip(), str(source.resolve()))
+                self.assertNotIn(str(source), launcher)
+                self.assertIn("NWIIU_USER_DIR", launcher)
+
+    def test_inspect_only(self):
+        source = self.file("disc.iso", bytes(24) + build.WII_MAGIC)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(build.sys, "argv", ["native_build.py", str(source), "--inspect"]))
+            stack.enter_context(patch.object(build.os, "umask"))
+            proc = stack.enter_context(patch.object(build, "subprocess"))
+            build.main()
+            self.assertFalse(proc.mock_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
