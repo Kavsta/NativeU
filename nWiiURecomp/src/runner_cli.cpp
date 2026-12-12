@@ -1,5 +1,7 @@
 #include "nwiiu/recomp/runner_cli.h"
 
+#include "runtime/wua_vfs.h"
+
 #include <charconv>
 #include <iomanip>
 #include <sstream>
@@ -49,7 +51,7 @@ std::string_view access_name(nwii::runtime::MemoryAccess access) {
 RunnerOptions parse_runner_options(std::span<const std::string_view> args) {
     if (args.empty() || args[0].empty()) {
         throw std::invalid_argument(
-            "usage: nwiiu-run <input.rpx> --max-instructions <positive> "
+            "usage: nwiiu-run <input.rpx|input.wua> --max-instructions <positive> "
             "[--config <profile.toml>] [--save-root <dir>] "
             "[--shared-font <ttf>] [--trace] [--window]");
     }
@@ -123,8 +125,21 @@ RunnerOptions parse_runner_options(std::span<const std::string_view> args) {
     }
 
     std::filesystem::path input{std::string{args[0]}};
+    std::filesystem::path title_root = input.parent_path().parent_path();
+    if (nwii::runtime::wua::is_wua_file(input)) {
+        // A decrypted title stored in a .wua: the executable is extracted to a
+        // cache file, the archive itself is the title root (content served in
+        // place by CafeFilesystem).
+        std::string error;
+        const auto rpx = nwii::runtime::wua::extract_main_rpx(input, &error);
+        if (!rpx) {
+            throw std::invalid_argument(".wua: " + error);
+        }
+        title_root = input;
+        input = *rpx;
+    }
     return {input,
-            input.parent_path().parent_path(),
+            title_root,
             std::move(save_root),
             std::move(shared_font),
             std::move(config),

@@ -1,6 +1,7 @@
 #include "runtime/first_launch.h"
 
 #include "runtime/compile_progress.h"
+#include "runtime/wua_vfs.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -66,6 +67,12 @@ Outcome run(const Request& req) {
     }
     if (req.title_root.empty()) {
         o.why = "no title root";
+        return o;
+    }
+    if (wua::is_wua_file(req.title_root)) {
+        // The scanner walks real directories; a .wua title is served in place
+        // (CafeFilesystem) and has none. Shipped lists / harvested caches still apply.
+        o.why = "title is a .wua archive: first-launch shader scan needs a folder";
         return o;
     }
     auto& c = progress::counters();

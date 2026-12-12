@@ -13,6 +13,7 @@ find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
 enable_testing()
+include(cmake/NwiiuWua.cmake)
 add_test(NAME nwiiu_pgo_flags_test
          COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_pgo_test.cmake")
 option(NWIIU_MP10_COMPAT "Use the Mario Party 10 compatibility profile" OFF)

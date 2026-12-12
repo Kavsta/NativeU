@@ -34,6 +34,8 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+target_link_libraries(nwiiu_runtime PUBLIC nwiiu_wua_vfs)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
 # by CMAKE_CONFIGURE_DEPENDS).

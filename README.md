@@ -19,7 +19,7 @@ python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My
 | Platform | Input | What the app needs at launch |
 |---|---|---|
 | Wii | RVZ, ISO, WBFS or extracted disc | The app contains the packed disc. |
-| Wii U | Extracted game folder or a specific RPX | Keep the original dump at the same path. |
+| Wii U | Extracted game folder, RPX or [decrypted WUA](docs/dual-native-build.md#wii-u-archives) | Keep the original folder or archive at the same path. |
 
 Both apps use local Homebrew libraries. Add `--inspect` to check the input type without building. Keep dumps, keys, generated code, saves and app bundles private.
 

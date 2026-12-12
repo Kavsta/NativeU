@@ -7,7 +7,7 @@ Run the same command from the WiiURecompMac root for either platform. The tool r
 Install Xcode command line tools and Homebrew. Use Python 3.11 or later.
 
 ```sh
-brew install python cmake ninja pkgconf openssl@3 zlib shaderc sdl3 glfw molten-vk vulkan-loader
+brew install python cmake ninja pkgconf openssl@3 zlib zstd shaderc sdl3 glfw molten-vk vulkan-loader
 python3 tools/native_build.py --help
 ```
 
@@ -37,9 +37,35 @@ Supply an extracted game folder with one RPX in `code/`, or explicitly select th
 
 A normal build translates all selected program blocks. For development only, `--only-functions pcs.txt` limits native translation to functions containing listed hex guest addresses, one per line. Other code uses the interpreter. A partial build has its own cache and cannot replace the full build.
 
+### Wii U archives
+
+For a decrypted ZArchive file, install `zstd` with Homebrew and keep the archive in place after building.
+
+```sh
+python3 tools/native_build.py "/path/to/game.wua" --inspect
+python3 tools/native_build.py "/path/to/game.wua" --app "$HOME/Applications/My Wii U Game.app"
+build/dual/wua/nwiiu_wua info "/path/to/game.wua"
+build/dual/wua/nwiiu_wua verify "/path/to/game.wua"
+```
+
+`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash for profile selection and saves. The same RPX in a folder and an archive shares the default save directory. Use a separate `NWIIU_USER_DIR` for experiments.
+
+The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The app records these choices.
+
+Content streams from the archive. The helper's `extract-rpx` command caches the executable under `~/Library/Caches/nwiiu-wua` by default on macOS. Set `NWIIU_WUA_CACHE` to an absolute path to override it. The full MP10 profile also uses `extract-code` to cache matching RPL modules and metadata. The folder-based first-launch shader scan is skipped on archive launches.
+
+To create a WUA from your own decrypted folders, use a separate ZArchive CLI and the built helper. The packer verifies the archive and compares each member with the source using SHA-256 before publishing the output.
+
+```sh
+tools/wiiu_pack_wua.sh --zarchive /path/to/zarchive --wua-tool build/dual/wua/nwiiu_wua \
+  "/path/to/new.wua" "/path/to/base" "/path/to/update"
+```
+
+The [vendored ZArchive reader](../nWiiURuntime/third_party/zarchive/README-nwiiu.txt) includes local validation fixes. It uses the MIT-0 license and a public-domain SHA-256 implementation. Tests use synthetic archives. Retail WUA gameplay remains unverified.
+
 ### Mario Party 10 (USA)
 
-Install the additional Metal dependency with `brew install spirv-cross`. Use the complete extracted title with its update applied, including the RPLs and content. The builder checks the RPX against [the pinned US revision](../configs/mario-party-10-us.toml). An explicit custom config overrides automatic selection.
+Install the additional Metal dependency with `brew install spirv-cross`. Use a complete extracted title with its update applied or a decrypted WUA with the same base and update, including the RPLs and content. The builder checks the RPX against [the pinned US revision](../configs/mario-party-10-us.toml). An explicit custom config overrides automatic selection.
 
 ```sh
 python3 tools/native_build.py "/path/to/merged title" --inspect
@@ -73,7 +99,7 @@ Successful compilation alone does not establish playability. The local checks on
 | Input | Result |
 |---|---|
 | New Super Mario Bros. Wii, SMNE01 USA revision 2 RVZ | Built a local app and reached the World 1-1 map with the terrain lighting fix. |
-| Small Wii U test RPX | Full translation and 25,000 instructions on the bounded loop fixture. |
+| Small Wii U test RPX | Built the loop fixture from a synthetic WUA. Archive and extracted RPX runs stopped at 25,000 instructions with identical logs and zero native fallbacks. |
 | Mario Party 10, shared runtime | The entry-only build passed the former Friends stop at 326,755 guest instructions and reached the 500,000-instruction test limit. Offline initialization and shutdown only. |
 | Mario Party 10, US full profile | The local app reached Mushroom Park using virtual Wii Remote input. A second bounded run skipped early GPU rendering through swap 3599 and verified Mario’s dice roll, train movement, Mini Star pickup and handoff to Luigi’s CPU turn by swap 7,200. The generator reproduced all 4,565 source shards and the registry. This verification reused matching compiled guest objects and rebuilt the host, launcher and runtime. The Mushroom Park welcome frame now shows the announcer with a blue-and-white cap. Board rendering still falls short of 60 FPS and the first use of new shaders can stall. Full matches, online play and all minigames remain unverified. |
 | ISO and WBFS | Synthetic format checks only. |

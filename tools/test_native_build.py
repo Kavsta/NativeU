@@ -44,6 +44,19 @@ class NativeBuildTest(unittest.TestCase):
         self.assertEqual(build.disc_id(self.root), "ABCD01")
         self.assertEqual(build.identify(self.root), ("wii", self.root))
 
+    def test_wua_profile_and_code_staging(self):
+        archive = self.file("game.WUA", bytes(144) + bytes.fromhex("169f52d6"))
+        self.assertEqual(build.identify(archive), ("wiiu", archive))
+        with self.assertRaises(ValueError):
+            build.identify(self.file("bad.wua", bytes(160)))
+        source = self.file("private/code/game.rpx", b"\x7fELF")
+        digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
+        for key, expected in [(digest, ["extract-rpx", "extract-code"]), ("0" * 64, ["extract-rpx"])]:
+            with patch.object(build, "run"), patch.object(build, "sha256", return_value=key), \
+                 patch.object(build.subprocess, "check_output", return_value=f"{source}\n") as invoke:
+                self.assertEqual(build.resolve_wua(archive, None, 2, Path("/opt/homebrew")), source)
+                self.assertEqual([call.args[0][1] for call in invoke.call_args_list], expected)
+
     def test_wiiu(self):
         source = self.file("code/Example.RPX", b"\x7fELF")
         self.assertEqual(build.identify(self.root), ("wiiu", source))

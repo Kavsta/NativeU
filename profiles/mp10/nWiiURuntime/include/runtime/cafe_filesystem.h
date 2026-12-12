@@ -2,12 +2,14 @@
 
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "runtime/wua_vfs.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -32,6 +34,8 @@ public:
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
 
+    bool wua_backed() const { return static_cast<bool>(wua_); }
+
 private:
     struct OpenMode {
         bool read{};
@@ -44,6 +48,9 @@ private:
     struct File {
         uint32_t client{};
         std::filesystem::path path;
+        // The WUA buffer outlives the stream and is attached after the move
+        // into files_, since a moved fstream keeps its own file buffer.
+        std::unique_ptr<std::streambuf> wua_buf;
         std::fstream stream;
         std::vector<uint8_t> decoded_contents;
         uint64_t position{};
@@ -127,6 +134,10 @@ private:
     HleAction complete_async(CPUContext& cpu, uint32_t client,
                              uint32_t command, int32_t status,
                              const AsyncDispatch& dispatch);
+    // "<file>.wua/content" is a virtual root for each selected archive layer.
+    std::optional<std::string> wua_relative(const std::filesystem::path& path) const;
+    std::optional<ResolvedPath> resolve_wua(std::string_view relative,
+                                            int32_t& detail) const;
     std::optional<std::vector<DirectoryEntry>> snapshot_directory(
         const std::filesystem::path& path, bool writable,
         int32_t& detail) const;
@@ -150,6 +161,7 @@ private:
     GuestMemory& memory_;
     Machine* machine_{};
     std::filesystem::path content_root_;
+    std::shared_ptr<wua::Archive> wua_;
     std::optional<std::filesystem::path> save_root_;
     bool fs_initialized_{};
     bool save_initialized_{};
