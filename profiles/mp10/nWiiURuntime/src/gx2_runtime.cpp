@@ -1452,10 +1452,6 @@ void Gx2Runtime::copy_color_buffer_to_scan(
                          scan.size, pc, MemoryAccess::write);
     }
 
-    surface_scratch_.resize(image_size);
-    memory_.read_bytes(image, surface_scratch_, pc);
-    scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
-
     // Cache only the layout, never pixels. Two bounded tables accommodate
     // alternating TV and DRC layouts. Read and validate guest memory on each
     // call, including when source and destination overlap.
@@ -1463,7 +1459,11 @@ void Gx2Runtime::copy_color_buffer_to_scan(
         const char* value = std::getenv("NWIIU_SCAN_LAYOUT");
         return value && std::strcmp(value, "1") == 0;
     }();
-    if (reuse_layout && format != 0x19 && scan_size <= 16u * 1024 * 1024) {
+    if (reuse_layout && scan_size <= 16u * 1024 * 1024) {
+        // For unscaled widths the GX2 tiling function keeps each aligned
+        // group of four RGBA pixels contiguous (x bits 0 and 1 are linear).
+        const uint32_t group = width == scan.width && width % 4 == 0 ? 4 : 1;
+        const uint32_t bytes = group * 4;
         using Layout = std::array<uint32_t, 8>;
         struct Offsets {
             Layout key{};
@@ -1475,13 +1475,13 @@ void Gx2Runtime::copy_color_buffer_to_scan(
                          scan.width, scan.height};
         if (table.key != key) {
             std::vector<uint32_t> offsets;
-            offsets.reserve(static_cast<size_t>(scan.width) * scan.height);
+            offsets.reserve(static_cast<size_t>(scan.width / group) * scan.height);
             for (uint32_t y = 0; y < scan.height; ++y) {
                 const auto sy = static_cast<uint32_t>(uint64_t{height} * y / scan.height);
-                for (uint32_t x = 0; x < scan.width; ++x) {
+                for (uint32_t x = 0; x < scan.width; x += group) {
                     const auto sx = static_cast<uint32_t>(uint64_t{width} * x / scan.width);
                     const auto offset = surface_pixel_offset(sx, sy, pitch, mode, swizzle, 4);
-                    if (offset > image_size - 4)
+                    if (offset > image_size || image_size - offset < bytes)
                         throw GuestFault("invalid GX2 color surface image size", image,
                                          image_size, pc, MemoryAccess::read);
                     offsets.push_back(offset);
@@ -1490,15 +1490,46 @@ void Gx2Runtime::copy_color_buffer_to_scan(
             table.bytes = std::move(offsets);
             table.key = key;
         }
-        size_t i = 0;
-        for (uint32_t y = 0; y < scan.height; ++y) {
-            auto* row = scan_scratch_.data() + size_t{y} * scan.pitch * 4;
-            for (uint32_t x = 0; x < scan.width; ++x)
-                std::memcpy(row + x * 4, surface_scratch_.data() + table.bytes[i++], 4);
+        // Read directly from checked arena memory when possible. Stage the
+        // entire output so aliased scan buffers still see the original source.
+        const auto* source = memory_.checked_span(image, image_size, pc, MemoryAccess::read);
+        if (!source) {
+            surface_scratch_.resize(image_size);
+            memory_.read_bytes(image, surface_scratch_, pc);
+            source = surface_scratch_.data();
+        }
+        scan_scratch_.resize(static_cast<size_t>(scan_size));
+        // The MP10 color surface uses 0x19. Keep the scalar path's R/B
+        // mapping while letting Clang shuffle four adjacent texels together.
+        const auto copy_rows = [&]<uint32_t Group, bool SwapRB>() {
+            size_t i = 0;
+            for (uint32_t y = 0; y < scan.height; ++y) {
+                auto* row = scan_scratch_.data() + size_t{y} * scan.pitch * 4;
+                for (uint32_t x = 0; x < scan.width; x += Group) {
+                    auto* out = row + x * 4;
+                    std::memcpy(out, source + table.bytes[i++], Group * 4);
+                    if constexpr (SwapRB) {
+                        for (uint32_t j = 0; j < Group * 4; j += 4)
+                            std::swap(out[j], out[j + 2]);
+                    }
+                }
+                std::memset(row + scan.width * 4, 0, (scan.pitch - scan.width) * 4);
+            }
+        };
+        if (group == 4) {
+            if (format == 0x19) copy_rows.operator()<4, true>();
+            else copy_rows.operator()<4, false>();
+        } else {
+            if (format == 0x19) copy_rows.operator()<1, true>();
+            else copy_rows.operator()<1, false>();
         }
         memory_.write_bytes(scan.address, scan_scratch_, pc);
         return;
     }
+    surface_scratch_.resize(image_size);
+    memory_.read_bytes(image, surface_scratch_, pc);
+    scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
+
     for (uint32_t y = 0; y < scan.height; ++y) {
         const uint32_t source_y =
             static_cast<uint32_t>(static_cast<uint64_t>(height) * y /

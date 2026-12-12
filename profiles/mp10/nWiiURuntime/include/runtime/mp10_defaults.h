@@ -10,7 +10,8 @@ inline void configure_mp10() {
                      "NWIIU_RASTER_STATE", "NWIIU_SCHED_INDEX",
                      "NWIIU_GPU_RESIDENT_BUFFERS", "NWIIU_VTX_CACHE",
                      "NWIIU_SCAN_ASYNC", "NWIIU_GMEM_FAST", "NWIIU_BLOCK_CHAIN",
-                     "NWIIU_SCAN_LAYOUT", "NWIIU_GEOMETRY_HASH4"}) {
+                     "NWIIU_SCAN_LAYOUT", "NWIIU_GEOMETRY_HASH4",
+                     "NWIIU_GPU_MERGE_PASSES", "NWIIU_TEX_SRGB", "NWIIU_SCAN_SRGB"}) {
         setenv(key, "1", 0);
     }
     setenv("NWIIU_BATCH_FLUSH", "24", 0);

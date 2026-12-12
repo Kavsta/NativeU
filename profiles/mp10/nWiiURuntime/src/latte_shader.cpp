@@ -932,7 +932,9 @@ private:
             }
             record_sampler();
             const bool map = map_texture_components_ && resource < kLatteTextureMapSlots;
-            output << "  R[" << destination << "] = ";
+            // A sample can scatter components or preserve lanes of the
+            // destination. Read all coordinates before writing aliased GPRs.
+            output << "  { vec4 texel = ";
             if (map) {
                 output << "map_components(";
             }
@@ -956,6 +958,8 @@ private:
                        << resource % 4 << "])";
             }
             output << ";\n";
+            emit_tex_result("texel", "float");
+            output << "  }\n";
         }
     }
 
@@ -1053,7 +1057,12 @@ void bind_pixel_inputs(std::ostringstream& fragment,
 
 std::vector<uint32_t> compile(const std::string& source,
                               shaderc_shader_kind kind, const char* name) {
-    shaderc::Compiler compiler;
+    // Keep glslang's built-in symbol tables alive across stage translations.
+    // Each translating thread owns its compiler. Options and results stay local.
+    static thread_local shaderc::Compiler compiler;
+    if (!compiler.IsValid()) {
+        throw std::runtime_error("Failed to initialize shaderc");
+    }
     shaderc::CompileOptions options;
     options.SetTargetEnvironment(shaderc_target_env_vulkan,
                                  shaderc_env_version_vulkan_1_0);

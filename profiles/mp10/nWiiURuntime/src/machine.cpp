@@ -999,6 +999,7 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
     }
     current_->state = ThreadState::waiting;
     current_->wait_object = wait_object;
+    if (index_ready_) waiter_slot(wait_object) = true;
     current_->sleeping = true;
     const uint64_t now = current_time_ticks();
     current_->wake_tick =
@@ -1046,6 +1047,7 @@ void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {
     }
     blocked.state = ThreadState::waiting;
     blocked.wait_object = wait_object;
+    if (index_ready_) waiter_slot(wait_object) = true;
     coreinit_.set_thread_state(blocked.address, abi::kThreadWaiting);
 }
 
@@ -1065,12 +1067,22 @@ void Machine::wake_thread(uint32_t thread_address) {
 }
 
 void Machine::wake_waiters(uint32_t wait_object) {
+    // Always check object zero, which includes plain timed sleeps.
+    const bool indexed = index_ready_ && wait_object != 0;
+    const bool skip = indexed && !waiter_slot(wait_object);
+    if (skip && !verify_index_) return;
+
+    bool collision = false;
     for (auto& candidate : threads_) {
-        if (candidate.state == ThreadState::waiting &&
-            candidate.wait_object == wait_object) {
+        if (candidate.state != ThreadState::waiting) continue;
+        if (candidate.wait_object == wait_object) {
+            if (skip) throw std::logic_error("Cafe index missed a waiter");
             enqueue(candidate);
+        } else if (indexed && &waiter_slot(candidate.wait_object) == &waiter_slot(wait_object)) {
+            collision = true;
         }
     }
+    if (indexed) waiter_slot(wait_object) = collision;
 }
 
 void Machine::sleep_current(uint64_t delta_ticks) {

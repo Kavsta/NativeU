@@ -10,6 +10,7 @@
 #include "runtime/async_render.h"
 #include "runtime/mac_audio_menu.h"
 #include "runtime/scan_async.h"
+#include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
 
 #include <SDL3/SDL.h>
@@ -310,6 +311,7 @@ private:
         uint32_t width{};
         uint32_t height{};
         bool static_texture{};
+        bool scan_uploaded{};
         std::vector<uint8_t> pixels;
     };
 
@@ -1533,9 +1535,13 @@ private:
                          value.image, pixels[0], pixels[1], pixels[2],
                          pixels[3]);
         }
+        // Decoded BC1/BC3 and RGBA8 texels retain their original transfer
+        // function. Convert sRGB at sample time, before filtering, never on alpha.
+        const bool srgb = raster_state_enabled(NWII_CACHED_GETENV("NWIIU_TEX_SRGB")) &&
+            (value.format == 0x431 || value.format == 0x433 || value.format == 0x41A);
         return gpu_textures_
             .emplace(key, gpu_->create_texture(value.width, value.height,
-                                               pixels))
+                                               pixels, srgb))
             .first->second;
     }
     std::vector<uint32_t> gpu_uniforms(
@@ -2794,6 +2800,7 @@ private:
         ScanAsyncRing<2> ring;
         struct Slot {
             WiiUGpu::AsyncReadback transfer;
+            ScanTransfer color_transfer{ScanTransfer::none};
             uint32_t width{}, height{};
         };
         std::array<Slot, 2> slots;
@@ -2812,11 +2819,19 @@ private:
                 destination.width != slot.width || destination.height != slot.height) {
                 return;
             }
-            destination.pixels.assign(bytes.begin(), bytes.end());
+            // The mapped transfer is read-only. Convert a persistent staging
+            // copy when the guest scan buffer uses a different transfer function.
+            if (slot.color_transfer != ScanTransfer::none ||
+                (target == 1 && NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr)) {
+                destination.pixels.assign(bytes.begin(), bytes.end());
+                scan_convert_rgba8(slot.color_transfer, destination.pixels.data(), bytes.size() / 4);
+                bytes = destination.pixels;
+            }
             if (!SDL_UpdateTexture(destination.texture, nullptr, bytes.data(),
                                    static_cast<int>(slot.width * 4))) {
                 fail("SDL GPU scan async upload");
             }
+            destination.scan_uploaded = true;
         });
     }
 
@@ -2832,17 +2847,18 @@ private:
         }
     }
 
-    void queue_scan_read(uint32_t target, WiiUGpu::Texture source) {
+    void queue_scan_read(uint32_t target, WiiUGpu::Texture source, ScanTransfer transfer) {
         auto& scan = scan_readbacks_[target];
         const size_t index = scan_async_acquire(scan.ring, scan.blocked,
             [&](size_t i) { return scan_read_ready(target, i); },
             [&](size_t i) { resolve_scan_read(target, i); });
         auto& slot = scan.slots[index];
         gpu_->begin_download(source, slot.transfer);
+        slot.color_transfer = transfer;
         slot.width = source.width;
         slot.height = source.height;
         scan.ring.submitted();
-        if (scan_targets_[target].pixels.empty()) {
+        if (!scan_targets_[target].scan_uploaded) {
             // Supply the first image (and the first image after a resize)
             // before presenting. Subsequent scans can trail the GPU.
             resolve_scan_reads(target, true);
@@ -2856,6 +2872,9 @@ private:
             return;
         }
         const auto value = surface(descriptor);
+        const auto& scan = scan_target == 4 ? state.drc_scan_buffer : state.tv_scan_buffer;
+        const auto transfer = scan.valid && scan_srgb_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_SRGB"))
+            ? scan_transfer(value.format, scan.format) : ScanTransfer::none;
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
             auto& destination = scan_targets_[scan_target];
@@ -2872,6 +2891,7 @@ private:
                 destination.width = value.width;
                 destination.height = value.height;
                 destination.static_texture = true;
+                destination.scan_uploaded = false;
                 destination.pixels.clear();
                 if (destination.texture == nullptr ||
                     !SDL_SetTextureScaleMode(destination.texture,
@@ -2882,11 +2902,12 @@ private:
                 }
             }
             if (async_scan_) {
-                queue_scan_read(scan_target, gpu_source->second);
+                queue_scan_read(scan_target, gpu_source->second, transfer);
                 return;
             }
-            const auto pixels = gpu_->download(gpu_source->second);
-            destination.pixels = pixels;
+            destination.pixels = gpu_->download(gpu_source->second);
+            auto& pixels = destination.pixels;
+            scan_convert_rgba8(transfer, pixels.data(), pixels.size() / 4);
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 (scan_copies_ < 8 ||
                  (scan_target == 1 && swap_count_ % 120 == 119))) {
@@ -2934,6 +2955,7 @@ private:
                 destination.width = std::get<1>(candidate_key);
                 destination.height = std::get<2>(candidate_key);
                 destination.static_texture = true;
+                destination.scan_uploaded = false;
                 destination.pixels.clear();
                 if (destination.texture == nullptr ||
                     !SDL_SetTextureScaleMode(destination.texture,
@@ -2944,11 +2966,12 @@ private:
                 }
             }
             if (async_scan_) {
-                queue_scan_read(scan_target, candidate);
+                queue_scan_read(scan_target, candidate, transfer);
                 return;
             }
-            const auto pixels = gpu_->download(candidate);
-            destination.pixels = pixels;
+            destination.pixels = gpu_->download(candidate);
+            auto& pixels = destination.pixels;
+            scan_convert_rgba8(transfer, pixels.data(), pixels.size() / 4);
             if (!SDL_UpdateTexture(
                     destination.texture, nullptr, pixels.data(),
                     static_cast<int>(std::get<1>(candidate_key) * 4u))) {
@@ -3064,6 +3087,12 @@ private:
 
     void swap(const Gx2State& state) {
         ++swap_count_;
+        if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
+            std::fprintf(stderr, "SWAP-TIMING swap=%llu ns=%llu draws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(SDL_GetTicksNS()),
+                         static_cast<unsigned long long>(state.draw_count));
+        }
         if (async_scan_) {
             resolve_scan_reads(1, false);
         }
@@ -3110,10 +3139,13 @@ private:
                 }
                 SDL_Surface* shot = nullptr;
                 if (target.static_texture && !target.pixels.empty()) {
+                    // The TV texture is presented with SDL_BLENDMODE_NONE. Guest alpha
+                    // may be zero on fully visible pixels. Ignore it for TV captures
+                    // without touching guest memory or intermediate render targets.
                     shot = SDL_CreateSurfaceFrom(
                         static_cast<int>(target.width),
                         static_cast<int>(target.height),
-                        SDL_PIXELFORMAT_RGBA32, target.pixels.data(),
+                        SDL_PIXELFORMAT_RGBX32, target.pixels.data(),
                         static_cast<int>(target.width * 4));
                 } else if (SDL_SetRenderTarget(renderer_, target.texture)) {
                     shot = SDL_RenderReadPixels(renderer_, nullptr);

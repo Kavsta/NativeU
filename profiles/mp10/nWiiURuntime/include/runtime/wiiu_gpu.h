@@ -183,10 +183,11 @@ public:
     }
 
     Texture create_texture(uint32_t width, uint32_t height,
-                           std::span<const uint8_t> pixels = {}) {
+                           std::span<const uint8_t> pixels = {}, bool srgb = false) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.format = srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB
+                           : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
         info.height = height;
@@ -549,7 +550,7 @@ private:
     struct ResidentBuffer {
         SDL_GPUBuffer* handle;
         SDL_GPUBufferUsageFlags usage;
-        std::vector<uint8_t> contents;
+        std::shared_ptr<const std::vector<uint8_t>> contents;
         std::list<uint64_t>::iterator recency;
     };
 
@@ -588,25 +589,36 @@ private:
     SDL_GPUBufferBinding geometry_buffer(SDL_GPUCommandBuffer* command,
                                          GeometryUpload& upload,
                                          SDL_GPUBufferUsageFlags usage,
-                                         std::span<const uint8_t> bytes) {
+                                         std::span<const uint8_t> bytes,
+                                         const std::shared_ptr<const std::vector<uint8_t>>& decoded = {}) {
         constexpr size_t max_cached_buffer = 2u << 20;
         const bool eligible = resident_buffers_ && !bytes.empty() &&
                               bytes.size() <= max_cached_buffer;
-        const uint64_t hash = eligible ? geometry_hash(usage, bytes) : 0;
+        uint64_t hash = 0;
         bool cache_miss = false;
         if (eligible) {
             ++geometry_lookups_;
+            const auto reuse = [&](const ResidentBuffer& entry) {
+                geometry_lru_.splice(geometry_lru_.end(), geometry_lru_, entry.recency);
+                ++geometry_matches_;
+                geometry_reused_bytes_ += bytes.size();
+                return SDL_GPUBufferBinding{entry.handle, 0};
+            };
+            // Gx2VertexCache rechecks raw guest bytes on every draw. Its
+            // immutable decoded vectors live until the last owner lets go.
+            // Retaining that owner prevents pointer reuse after guest writes.
+            if (decoded) {
+                const auto match = decoded_buffers_.find(decoded.get());
+                if (match != decoded_buffers_.end()) return reuse(*match->second);
+            }
+            hash = geometry_hash(usage, bytes);
             const auto found = geometry_cache_.find(hash);
             cache_miss = found == geometry_cache_.end();
             if (!cache_miss) {
                 const auto& entry = found->second;
-                if (entry.usage == usage && entry.contents.size() == bytes.size() &&
-                    std::memcmp(entry.contents.data(), bytes.data(), bytes.size()) == 0) {
-                    geometry_lru_.splice(geometry_lru_.end(), geometry_lru_, entry.recency);
-                    ++geometry_matches_;
-                    geometry_reused_bytes_ += bytes.size();
-                    return {entry.handle, 0};
-                }
+                if (entry.usage == usage && entry.contents->size() == bytes.size() &&
+                    std::memcmp(entry.contents->data(), bytes.data(), bytes.size()) == 0)
+                    return reuse(entry);
             }
         }
         if (upload.copy == nullptr) {
@@ -620,9 +632,13 @@ private:
             geometry_lru_.push_back(hash);
             try {
                 const auto recency = std::prev(geometry_lru_.end());
-                geometry_cache_.emplace(hash, ResidentBuffer{
-                    buffer, usage, {bytes.begin(), bytes.end()}, recency});
+                auto owner = decoded ? decoded : std::make_shared<const std::vector<uint8_t>>(
+                    bytes.begin(), bytes.end());
+                const auto entry = geometry_cache_.emplace(hash, ResidentBuffer{
+                    buffer, usage, std::move(owner), recency}).first;
+                if (decoded) decoded_buffers_.emplace(decoded.get(), &entry->second);
             } catch (...) {
+                geometry_cache_.erase(hash);
                 geometry_lru_.pop_back();
                 throw;
             }
@@ -637,7 +653,7 @@ private:
                           std::span<const uint32_t> indices, GeometryUpload& upload) {
         for (const auto& stream : streams) {
             upload.vertices.push_back(
-                geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes()));
+                geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes(), stream.cached));
         }
         const auto index_bytes = std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()};
@@ -651,7 +667,8 @@ private:
         while (geometry_resident_bytes_ > max_resident_bytes ||
                geometry_cache_.size() > max_entries) {
             const auto entry = geometry_cache_.find(geometry_lru_.front());
-            geometry_resident_bytes_ -= entry->second.contents.size();
+            decoded_buffers_.erase(entry->second.contents.get());
+            geometry_resident_bytes_ -= entry->second.contents->size();
             // The draw has bound the buffer, so SDL retains it until GPU completion.
             SDL_ReleaseGPUBuffer(device_, entry->second.handle);
             geometry_cache_.erase(entry);
@@ -996,6 +1013,9 @@ private:
     uint64_t render_passes_started_{}, render_passes_reused_{};
     std::list<uint64_t> geometry_lru_;
     std::unordered_map<uint64_t, ResidentBuffer> geometry_cache_;
+    // unordered_map preserves entry addresses on rehash. Remove the secondary
+    // index before erasing the owning entry in trim_geometry_cache().
+    std::unordered_map<const std::vector<uint8_t>*, const ResidentBuffer*> decoded_buffers_;
     size_t geometry_resident_bytes_{};
     uint64_t geometry_matches_{}, geometry_lookups_{}, geometry_reused_bytes_{};
     std::map<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t>,

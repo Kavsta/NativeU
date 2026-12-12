@@ -187,6 +187,12 @@ private:
     bool index_ready_{};
     bool verify_index_{};
     std::vector<Thread*> ready_;
+    // A lock release often has no waiters. A false slot proves absence.
+    // Collisions and stale flags only incur a scan, never a missed wake.
+    std::array<bool, 1024> possible_waiters_{};
+    bool& waiter_slot(uint32_t object) {
+        return possible_waiters_[(object >> 2) % possible_waiters_.size()];
+    }
     // May be earlier than the real minimum after an explicit wake. A stale
     // lower bound only costs one extra scan and cannot delay a wake.
     std::optional<uint64_t> next_wake_;

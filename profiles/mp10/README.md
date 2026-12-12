@@ -43,3 +43,37 @@ in swaps and WPAD button mask. For instance, `522 10 2` holds Right for ten
 swaps and `602 10 2048` holds A. The replay replaces live remote input until
 the app exits. Use a separate timeout or instruction budget when automating.
 Normal launches use live input and have no scripted buttons or forced mute.
+
+## Rendering checks
+
+The Mushroom Park welcome dialogue is a useful check for the shader
+translator. Look for a blue-and-white cap, dark eyes and brown shoes on
+the lower-left announcer. The player Toad on the right has red spots.
+Latte texture samples apply the texture component map first, then the
+instruction’s channel selectors. A masked register channel retains its
+previous value. The test `latte_sample_test` covers this ordering.
+
+The profile uses the sRGB flag on supported color textures (RGBA8, BC1 and
+BC3), then applies the requested transfer function when the TV or GamePad
+scan buffer differs from the source. TV screenshots ignore the guest alpha
+channel, as the actual display does. Intermediate render targets retain alpha.
+
+The following environment overrides are useful for local comparisons.
+
+| Setting | Effect |
+|---|---|
+| `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
+| `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
+| `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
+| `NWIIU_SCHED_INDEX=verify` | Cross-check ready and sleeping threads and scan for missed waiters. |
+| `NWIIU_SWAP_TIMINGS=1` | Log the swap number, monotonic timestamp in nanoseconds and cumulative draw count. |
+
+For performance tests, subtract adjacent timestamps and draw counts. Match
+the camera and draw sequence before comparing runs. A swap measures the
+application's frame interval, which includes CPU work and any blocking waits.
+It does not measure GPU execution time in isolation.
+
+To include the offscreen Metal test, run
+`NWIIU_GPU_RENDER_TEST=1 ctest --test-dir build/test-mp10 --output-on-failure`.
+It checks buffer replacement and eviction against uncached rendering, then
+verifies linear and sRGB texture sampling and the scan output conversion.

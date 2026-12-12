@@ -234,6 +234,30 @@ void test_pinned_core_excludes_other_threads() {
 }
 
 
+void test_waiter_index_collisions() {
+    auto image = make_image();
+    Machine machine(image);
+    const auto first = machine.main_thread_address();
+    const auto second = machine.add_thread(CPUContext{}, 16);
+    constexpr uint32_t a = 0x1004, b = a + 4096;
+    machine.wake_waiters(a);
+    machine.block_thread(first, a);
+    machine.block_thread(second, b);
+    machine.wake_waiters(a);
+    test::require(!machine.is_waiting_on(first, a) && machine.is_waiting_on(second, b),
+                  "wake releases only the requested object");
+    machine.wake_waiters(b);
+    test::require(!machine.is_waiting_on(second, b), "colliding wait survives");
+    machine.block_thread(first, a);
+    machine.wake_thread(first);
+    machine.wake_waiters(a);
+    machine.block_thread(first, a);
+    machine.block_thread(second, a);
+    machine.wake_waiters(a);
+    test::require(!machine.is_waiting_on(first, a) && !machine.is_waiting_on(second, a),
+                  "reused lock wakes every waiter");
+}
+
 void test_deadlock_does_not_spin() {
     auto image = make_image();
     Machine machine(image);
@@ -878,6 +902,7 @@ int main() {
     test_priority_selection();
     test_cross_core_affinity_scheduling();
     test_pinned_core_excludes_other_threads();
+    test_waiter_index_collisions();
     test_deadlock_does_not_spin();
     test_mutex_block_unlock_retry_and_lr_return();
     test_contended_try_lock_does_not_enqueue_or_preempt();
