@@ -27,7 +27,7 @@ Both apps use local Homebrew libraries. Add `--inspect` to check the input type 
 
 The Wii build reached the World 1-1 map in **New Super Mario Bros. Wii** (USA revision 2, RVZ) with corrected terrain lighting. ISO and WBFS have format checks only.
 
-The Wii U build ran a fully translated test program. A partial **Mario Party 10** build passed memory setup and stopped at an unimplemented Friends service import. See the [verification notes](docs/dual-native-build.md#verification) for the exact scope and the [Wii U profiles](#framework-and-zelda-profiles) for revision-specific work.
+The Wii U build ran a fully translated test program. The matching US **Mario Party 10** executable automatically selects an experimental Metal profile. It reached Mushroom Park and accepted Wii Remote input. Rendering and speed still need work. See the [verification notes](docs/dual-native-build.md#verification) for the exact scope and the [Wii U profiles](#framework-and-zelda-profiles) for revision-specific work.
 
 ## What is included
 

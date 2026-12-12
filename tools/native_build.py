@@ -17,6 +17,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
 BUILD = ROOT / "build/dual"
+MP10 = ROOT / "configs/mario-party-10-us.toml"
 WII_MAGIC = bytes.fromhex("5d1c9ea3")
 
 
@@ -74,10 +75,26 @@ def locked(folder):
         yield
 
 
+def wiiu_profile(digest, config=None):
+    # An explicit generic/custom profile takes precedence over automatic routing.
+    if config is not None and config.resolve() != MP10:
+        return config
+    if digest == tomllib.loads(MP10.read_text())["target"]["sha256"]:
+        return MP10
+    if config is not None:
+        raise ValueError("The Mario Party 10 USA profile requires the matching RPX revision")
+    return ROOT / "configs/generic.toml"
+
+
 def wiiu(source, config, jobs, brew, functions=None):
-    fingerprint = [sha256(source), sha256(config)]
+    digest = sha256(source)
+    config = wiiu_profile(digest, config)
+    fingerprint = [digest, sha256(config)]
     if functions is not None:
         fingerprint.append(sha256(functions))
+    elif config == MP10:
+        # A byte-for-byte copy used as a custom config still uses the generic ABI.
+        fingerprint.append("mp10-chain-v1")
     work = BUILD / "wiiu" / hashlib.sha256("".join(fingerprint).encode()).hexdigest()
     with locked(work):
         return compile_wiiu(work, source, config, jobs, brew, functions)
@@ -91,6 +108,11 @@ def compile_wiiu(work, source, config, jobs, brew, functions):
         raise ValueError("Set an explicit lower-case, hyphenated target_prefix in the Wii U profile")
     flags = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
              f"-DCMAKE_PREFIX_PATH={brew}", f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3"]
+    mp10 = config == MP10 and functions is None
+    if mp10:
+        flags.extend(["-DNWIIU_MP10_COMPAT=ON", "-DNWIIU_ENABLE_METAL=ON"])
+    else:
+        flags.append("-DNWIIU_MP10_COMPAT=OFF")
     # Configure the same CMake tree twice so the runner reuses all runtime objects.
     tree = work / "runner"
     run(["cmake", "-S", ROOT, "-B", tree, *flags, "-DNWIIU_GENERATED_PROGRAM="])
@@ -102,7 +124,8 @@ def compile_wiiu(work, source, config, jobs, brew, functions):
     digest = sha256(generator)
     if not (generated / "program.cmake").is_file() or not stamp.exists() or stamp.read_text() != digest:
         extra = ["--only-functions", functions] if functions else []
-        run([generator, "--config", config, *extra, source, generated])
+        options = ["--chain-blocks"] if mp10 else []
+        run([generator, *options, "--config", config, *extra, source, generated])
         stamp.write_text(digest)
     run(["cmake", "-S", ROOT, "-B", work / "runner", *flags,
          f"-DNWIIU_GENERATED_PROGRAM={generated}", f"-DNWIIU_GENERATED_PREFIX={prefix}"])
@@ -252,6 +275,10 @@ def main():
         platform, source = identify(args.input.expanduser().resolve(strict=True))
         print(f"{platform} builder selected for {source}", flush=True)
         if args.inspect:
+            if platform == "wiiu":
+                profile = wiiu_profile(sha256(source), args.config)
+                compat = profile == MP10 and args.only_functions is None
+                print(f"Profile {profile.name}, runtime {'MP10' if compat else 'shared'}")
             return
         if args.jobs < 1 or (args.sideways and not args.app):
             parser.error("Use positive --jobs and supply --app with --sideways")
@@ -263,7 +290,7 @@ def main():
         if platform == "wii":
             result = wii(source, args, brew)
         else:
-            result = wiiu(source, args.config or ROOT / "configs/generic.toml", args.jobs, brew, args.only_functions)
+            result = wiiu(source, args.config, args.jobs, brew, args.only_functions)
             if args.app:
                 result = package(args.app, "wiiu", sha256(source)[:20], result, source, brew)
         print(f"Local output: {result}")

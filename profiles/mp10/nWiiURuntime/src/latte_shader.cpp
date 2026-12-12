@@ -1,0 +1,1269 @@
+#include "runtime/env_cache.h"
+#include "runtime/latte_shader.h"
+
+#include <shaderc/shaderc.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdlib>
+#include <cstdint>
+#include <iomanip>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace nwii::runtime {
+namespace {
+constexpr std::array<const char*, 4> kChannel{"x", "y", "z", "w"};
+
+uint32_t word(std::span<const uint8_t> bytes, size_t offset,
+              const char* stage) {
+    if (offset > bytes.size() || bytes.size() - offset < 4) {
+        throw std::runtime_error(std::string{"truncated Latte "} + stage +
+                                 " shader at byte " +
+                                 std::to_string(offset));
+    }
+    return static_cast<uint32_t>(bytes[offset]) |
+           (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+           (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+           (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+}
+
+std::string unsupported(const char* stage, size_t offset, uint32_t first,
+                        uint32_t second) {
+    std::ostringstream message;
+    message << "unsupported Latte " << stage << " instruction at byte 0x"
+            << std::hex << offset << " raw=0x" << std::setw(8)
+            << std::setfill('0') << first << ":0x" << std::setw(8) << second;
+    return message.str();
+}
+
+uint32_t components(uint32_t format) {
+    switch (format) {
+    case 1:
+    case 5:
+    case 6:
+    case 13:
+    case 14: return 1;
+    case 2:
+    case 7:
+    case 15:
+    case 16:
+    case 29:
+    case 30: return 2;
+    case 22:
+    case 47:
+    case 48: return 3;
+    case 25:
+    case 26:
+    case 27:
+    case 31:
+    case 32: return 4;
+    case 34:
+    case 35: return 4;
+    default:
+        throw std::runtime_error("unsupported Latte vertex format " +
+                                 std::to_string(format));
+    }
+}
+
+std::string vector_type(uint32_t count) {
+    return count == 1 ? "float" : "vec" + std::to_string(count);
+}
+
+std::string selected(const std::string& value, uint32_t selection) {
+    if (selection < 4) {
+        return value + "." + kChannel[selection];
+    }
+    if (selection == 4 || selection == 7) {
+        return "0.0";
+    }
+    if (selection == 5) {
+        return "1.0";
+    }
+    throw std::runtime_error("unsupported Latte component selection " +
+                             std::to_string(selection));
+}
+
+std::vector<LatteVertexInput>
+parse_fetch(std::span<const uint8_t> program,
+            const std::array<uint32_t, 2>& divisors) {
+    if (program.size() < 16) {
+        throw std::runtime_error("truncated Latte fetch shader");
+    }
+    const uint32_t address = word(program, 0, "fetch");
+    const uint32_t cf = word(program, 4, "fetch");
+    // GX2InitFetchShader emits a lone RETURN for a shader with no vertex
+    // attributes. Such shaders can generate their vertices from VertexID.
+    if (address == 0 && ((cf >> 23) & 0x7Fu) == 0x14u) {
+        return {};
+    }
+    if (((cf >> 23) & 0x7Fu) != 3) {
+        throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
+    }
+    const uint32_t count = ((cf >> 10) & 7u) +
+                           (((cf >> 19) & 1u) << 3) + 1;
+    std::vector<LatteVertexInput> inputs;
+    inputs.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
+        const uint32_t w0 = word(program, offset, "fetch");
+        const uint32_t w1 = word(program, offset + 4, "fetch");
+        const uint32_t w2 = word(program, offset + 8, "fetch");
+        if ((w0 & 0x1Fu) != 1) {
+            throw std::runtime_error(
+                unsupported("fetch VTX", offset, w0, w1));
+        }
+        const uint32_t resource = (w0 >> 8) & 0xFFu;
+        if (resource < 0xA0u) {
+            throw std::runtime_error("invalid Latte attribute resource");
+        }
+        uint32_t instance_divisor = 0;
+        const uint32_t fetch_type = (w0 >> 5) & 3u;
+        if (fetch_type == 1) {
+            const uint32_t selector = (w0 >> 24) & 3u;
+            instance_divisor = selector == 3 ? 1
+                               : selector != 0 ? divisors[selector - 1] : 0;
+            if (instance_divisor == 0) {
+                throw std::runtime_error("invalid Latte instance divisor");
+            }
+        }
+        inputs.push_back({
+            w1 & 0xFFu,
+            resource - 0xA0u,
+            w2 & 0xFFFFu,
+            (w1 >> 22) & 0x3Fu,
+            (w1 >> 28) & 3u,
+            ((w1 >> 30) & 1u) != 0,
+            {(w1 >> 9) & 7u, (w1 >> 12) & 7u, (w1 >> 15) & 7u,
+             (w1 >> 18) & 7u},
+            (w2 >> 16) & 3u,
+            instance_divisor,
+        });
+        static_cast<void>(components(inputs.back().data_format));
+    }
+    return inputs;
+}
+
+struct AluInstruction {
+    uint32_t w0{};
+    uint32_t w1{};
+};
+
+uint32_t source_count(const AluInstruction& instruction) {
+    if (((instruction.w1 >> 15) & 7u) != 0) {
+        return 3;
+    }
+    switch ((instruction.w1 >> 7) & 0x7FFu) {
+    case 0x19: return 1;
+    case 0x16: return 1;
+    case 0x18: return 1; // MOVA_INT
+    case 0x50: return 2;
+    default: return 2;
+    }
+}
+bool is_transcendental(uint32_t opcode) {
+    return (opcode >= 0x61 && opcode <= 0x6F) || opcode == 0x73 ||
+           opcode == 0x75 || opcode == 0x79;
+}
+
+
+std::string source(const AluInstruction& instruction, uint32_t index,
+                   const std::vector<uint32_t>& literals,
+                   const std::array<uint32_t, 2>& kcache,
+                   const std::array<uint32_t, 2>& kcache_banks,
+                   std::vector<LatteUniformBlockRef>& block_refs) {
+    uint32_t selector{};
+    uint32_t channel{};
+    bool negate{};
+    bool absolute{};
+    if (index == 0) {
+        selector = instruction.w0 & 0x1FFu;
+        channel = (instruction.w0 >> 10) & 3u;
+        negate = ((instruction.w0 >> 12) & 1u) != 0;
+        absolute = ((instruction.w1 >> 15) & 7u) == 0 &&
+                   (instruction.w1 & 1u) != 0;
+    } else if (index == 1) {
+        selector = (instruction.w0 >> 13) & 0x1FFu;
+        channel = (instruction.w0 >> 23) & 3u;
+        negate = ((instruction.w0 >> 25) & 1u) != 0;
+        absolute = ((instruction.w1 >> 15) & 7u) == 0 &&
+                   ((instruction.w1 >> 1) & 1u) != 0;
+    } else {
+        selector = instruction.w1 & 0x1FFu;
+        channel = (instruction.w1 >> 10) & 3u;
+        negate = ((instruction.w1 >> 12) & 1u) != 0;
+    }
+    const bool relative = index == 0
+                              ? ((instruction.w0 >> 9) & 1u) != 0
+                          : index == 1
+                              ? ((instruction.w0 >> 22) & 1u) != 0
+                              : ((instruction.w1 >> 9) & 1u) != 0;
+    const auto indexed_address = [&](uint32_t base, bool gpr) {
+        std::string address = std::to_string(base);
+        if (relative) {
+            const uint32_t mode = (instruction.w0 >> 26) & 7u;
+            if (mode >= kChannel.size()) {
+                throw std::runtime_error("unsupported Latte relative index mode");
+            }
+            // GPR operands use AR.x in each of the address-register modes.
+            address += std::string{" + int(AR."} + kChannel[gpr ? 0 : mode] + ")";
+            if (gpr) {
+                address = "uint(" + address + ") < 128u ? " + address + " : 0";
+            }
+        }
+        return address;
+    };
+
+    std::string value;
+    if (selector < 128) {
+        value = "R[" + indexed_address(selector, true) + "]." + kChannel[channel];
+    } else if (selector < 192) {
+        const uint32_t cache = selector < 160 ? 0 : 1;
+        const LatteUniformBlockRef ref{
+            kcache_banks[cache],
+            kcache[cache] + selector - (cache == 0 ? 128 : 160)};
+        auto found = std::find(block_refs.begin(), block_refs.end(), ref);
+        if (found == block_refs.end()) {
+            found = block_refs.insert(block_refs.end(), ref);
+        }
+        value = "b[" +
+                std::to_string(
+                    static_cast<size_t>(found - block_refs.begin())) +
+                "]." + kChannel[channel];
+    } else if (selector >= 256) {
+        value = "c[" + indexed_address(selector - 256, false) + "]." +
+                kChannel[channel];
+    } else {
+        switch (selector) {
+        case 248: value = "0.0"; break;
+        case 249: value = "1.0"; break;
+        case 250: value = "uintBitsToFloat(1u)"; break;
+        case 251: value = "uintBitsToFloat(0xFFFFFFFFu)"; break;
+        case 252: value = "0.5"; break;
+        case 253:
+            if (channel >= literals.size()) {
+                throw std::runtime_error("missing Latte ALU literal");
+            }
+            value = "uintBitsToFloat(" + std::to_string(literals[channel]) +
+                    "u)";
+            break;
+        case 254: value = "PV." + std::string{kChannel[channel]}; break;
+        case 255: value = "PS"; break;
+        default:
+            throw std::runtime_error("unsupported Latte ALU source " +
+                                     std::to_string(selector));
+        }
+    }
+    if (absolute) {
+        value = "abs(" + value + ")";
+    }
+    if (negate) {
+        value = "-(" + value + ")";
+    }
+    return value;
+}
+
+class Emitter {
+public:
+    Emitter(const char* stage, std::span<const uint8_t> program, bool map_texture_components)
+        : stage_(stage), program_(program), map_texture_components_(map_texture_components) {}
+
+    void emit(std::ostringstream& output) {
+        for (size_t cf_offset = 0; cf_offset + 8 <= program_.size();
+             cf_offset += 8) {
+            const uint32_t w0 = word(program_, cf_offset, stage_);
+            const uint32_t w1 = word(program_, cf_offset + 4, stage_);
+            const uint32_t type = (w1 >> 28) & 3u;
+            if (type == 2 || type == 3) {
+                emit_alu(output, w0, w1);
+            } else if (type == 1) {
+                emit_export(output, w0, w1);
+            } else {
+                const uint32_t opcode = (w1 >> 23) & 0x7Fu;
+                if (opcode == 0 || opcode == 0x0A || opcode == 0x13 ||
+                    opcode == 0x14 || opcode == 0x19) {
+                } else if (opcode == 0x0B || opcode == 0x0C) {
+                    push_exec_mask(output);
+                } else if (opcode == 0x0D) {
+                    output << "  if (execStack[execStackIndex - 1]) "
+                              "execActive = !execActive;\n";
+                } else if (opcode == 0x0E) {
+                    const auto pop_count = w1 & 7u;
+                    exec_stack_depth_ -= static_cast<int>(pop_count);
+                    output << "  execStackIndex -= " << pop_count
+                           << "; execActive = execStack[execStackIndex];\n";
+                } else if (opcode == 0x06 || opcode == 0x07) {
+                    // LOOP_START_DX10 / NO_AL, as Cemu's legacy
+                    // decompiler: loop while the exec mask stays active.
+                    output << "  { bool loopActive = execActive; int loopGuard"
+                           << cf_offset << " = 0;\n"
+                              "  while (execActive && loopGuard" << cf_offset
+                           << "++ < 256) {\n";
+                } else if (opcode == 0x05) {  // LOOP_END
+                    output << "  }\n  execActive = loopActive; }\n";
+                } else if (opcode == 0x09) {  // LOOP_BREAK
+                    output << "  if (execActive) break;\n";
+                } else if (opcode == 1) {
+                    emit_texture(output, w0, w1);
+                } else {
+                    throw std::runtime_error(
+                        unsupported(stage_, cf_offset, w0, w1));
+                }
+            }
+            if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) ||
+                (((w1 >> 23) & 0x7Fu) == 0x14 && type == 0)) {
+                break;
+            }
+        }
+    }
+
+    const std::vector<uint32_t>& samplers() const { return samplers_; }
+    const std::vector<uint32_t>& fetch_blocks() const { return fetch_blocks_; }
+    const std::array<bool, 30>& vertex_exports() const { return vertex_exports_; }
+    int exec_stack_capacity() const { return exec_stack_capacity_; }
+    const std::vector<LatteUniformBlockRef>& uniform_blocks() const {
+        return uniform_blocks_;
+    }
+
+private:
+    void push_exec_mask(std::ostringstream& output) {
+        ++exec_stack_depth_;
+        exec_stack_capacity_ = std::max(exec_stack_capacity_, exec_stack_depth_);
+        output << "  execStack[execStackIndex++] = execActive;\n";
+    }
+
+    void emit_alu(std::ostringstream& output, uint32_t cf0, uint32_t cf1) {
+        const size_t start = static_cast<size_t>(cf0 & 0x3FFFFFu) * 8;
+        const uint32_t opcode = (cf1 >> 26) & 0xFu;
+        if (opcode != 0x08 && opcode != 0x09 && opcode != 0x0A &&
+            opcode != 0x0B && opcode != 0x0E && opcode != 0x0F) {
+            throw std::runtime_error(unsupported(stage_, start, cf0, cf1));
+        }
+        if (opcode == 0x09) {
+            push_exec_mask(output);
+        }
+        output << "  if (execActive) {\n";
+        const uint32_t slots = ((cf1 >> 18) & 0x7Fu) + 1;
+        kcache_[0] = ((cf1 >> 2) & 0xFFu) * 16u;
+        kcache_[1] = ((cf1 >> 10) & 0xFFu) * 16u;
+        kcache_banks_[0] = (cf0 >> 22) & 0xFu;
+        kcache_banks_[1] = (cf0 >> 26) & 0xFu;
+        size_t slot = 0;
+        while (slot < slots) {
+            std::vector<AluInstruction> group;
+            for (uint32_t unit = 0; unit < 5 && slot < slots; ++unit, ++slot) {
+                const size_t offset = start + slot * 8;
+                AluInstruction instruction{word(program_, offset, stage_),
+                                           word(program_, offset + 4, stage_)};
+                group.push_back(instruction);
+                if ((instruction.w0 >> 31) != 0) {
+                    ++slot;
+                    break;
+                }
+            }
+            uint32_t literal_count = 0;
+            for (const auto& instruction : group) {
+                const uint32_t count = source_count(instruction);
+                if (count > 0 && (instruction.w0 & 0x1FFu) == 253) {
+                    literal_count = std::max(literal_count,
+                                             ((instruction.w0 >> 10) & 3u) + 1);
+                }
+                if (count > 1 && ((instruction.w0 >> 13) & 0x1FFu) == 253) {
+                    literal_count = std::max(literal_count,
+                                             ((instruction.w0 >> 23) & 3u) + 1);
+                }
+                if (count > 2 && (instruction.w1 & 0x1FFu) == 253) {
+                    literal_count = std::max(
+                        literal_count, ((instruction.w1 >> 10) & 3u) + 1);
+                }
+            }
+            std::vector<uint32_t> literals;
+            literals.reserve(literal_count);
+            for (uint32_t i = 0; i < literal_count; ++i) {
+                literals.push_back(word(program_, start + slot * 8 + i * 4,
+                                        stage_));
+            }
+            slot += (literal_count + 1) / 2;
+            emit_group(output, group, literals);
+        }
+        output << "  }\n";
+        if (opcode == 0x0A) {
+            --exec_stack_depth_;
+            output << "  execActive = execStack[--execStackIndex];\n";
+        } else if (opcode == 0x0B) {
+            exec_stack_depth_ -= 2;
+            output << "  execStackIndex -= 2; "
+                      "execActive = execStack[execStackIndex];\n";
+        } else if (opcode == 0x0F) {
+            output << "  if (execStack[execStackIndex - 1]) "
+                      "execActive = !execActive;\n";
+        } else if (opcode == 0x0E) {
+            // ALU_BREAK, leave the loop when the clause's predicate
+            // update cleared the exec mask (Cemu: aluBreak deferred).
+            output << "  if (!execActive) break;\n";
+        }
+    }
+
+    void emit_group(std::ostringstream& output,
+                    const std::vector<AluInstruction>& group,
+                    const std::vector<uint32_t>& literals) {
+        const uint32_t group_id = group_index_++;
+        std::ostringstream writes;
+        size_t first_instruction = 0;
+        const uint32_t group_opcode = group.empty()
+                                          ? 0u
+                                          : (group.front().w1 >> 7) & 0x7FFu;
+        if (group_opcode == 0x52) {
+            if (group.size() < 4) {
+                throw std::runtime_error("Latte CUBE group must contain four lanes");
+            }
+            const auto x = source(group[1], 1, literals, kcache_, kcache_banks_, uniform_blocks_);
+            const auto y = source(group[0], 1, literals, kcache_, kcache_banks_, uniform_blocks_);
+            const auto z = source(group[0], 0, literals, kcache_, kcache_banks_, uniform_blocks_);
+            output << "  vec3 cubeDir" << group_id << " = vec3(" << x << "," << y << "," << z << ");\n"
+                   << "  vec3 cubeAbs" << group_id << " = abs(cubeDir" << group_id << ");\n"
+                   << "  vec4 cubeResult" << group_id << ";\n"
+                   << "  if (cubeAbs" << group_id << ".z >= max(cubeAbs" << group_id << ".x, cubeAbs" << group_id << ".y)) {\n"
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".z < 0.0 ? -cubeDir" << group_id << ".x : cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".z, intBitsToFloat(cubeDir" << group_id << ".z < 0.0 ? 5 : 4));\n"
+                   << "  } else if (cubeAbs" << group_id << ".y >= cubeAbs" << group_id << ".x) {\n"
+                   << "    cubeResult" << group_id << " = vec4(cubeDir" << group_id << ".y < 0.0 ? -cubeDir" << group_id << ".z : cubeDir" << group_id << ".z, cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".y, intBitsToFloat(cubeDir" << group_id << ".y < 0.0 ? 3 : 2));\n"
+                   << "  } else {\n"
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".x < 0.0 ? cubeDir" << group_id << ".z : -cubeDir" << group_id << ".z, 2.0 * cubeDir" << group_id << ".x, intBitsToFloat(cubeDir" << group_id << ".x < 0.0 ? 1 : 0));\n  }\n";
+            for (size_t i = 0; i < 4; ++i) {
+                const auto& instruction = group[i];
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                if (((instruction.w1 >> 4) & 1u) != 0) {
+                    writes << "  R[" << ((instruction.w1 >> 21) & 0x7Fu) << "]."
+                           << kChannel[channel] << " = cubeResult" << group_id << "." << kChannel[i] << ";\n";
+                }
+                writes << "  PV." << kChannel[channel] << " = cubeResult" << group_id << "." << kChannel[i] << ";\n";
+            }
+            first_instruction = 4;
+        } else if (group_opcode == 0x50 || group_opcode == 0x51) {
+            if (group.size() < 4) {
+                throw std::runtime_error(
+                    "Latte DOT4 group must contain four lanes");
+            }
+            output << "  float dotResult" << group_id << " = ";
+            for (size_t i = 0; i < 4; ++i) {
+                if (i != 0) {
+                    output << " + ";
+                }
+                output << "("
+                       << source(group[i], 0, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << " * "
+                       << source(group[i], 1, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << ")";
+            }
+            output << ";\n";
+            for (size_t i = 0; i < 4; ++i) {
+                const auto& instruction = group[i];
+                if (((instruction.w1 >> 4) & 1u) != 0) {
+                    writes << "  R[" << ((instruction.w1 >> 21) & 0x7Fu)
+                           << "]." << kChannel[(instruction.w1 >> 29) & 3u]
+                           << " = dotResult" << group_id << ";\n";
+                }
+            }
+            writes << "  PV = vec4(dotResult" << group_id << ");\n";
+            first_instruction = 4;
+        }
+
+        std::array<bool, 4> used{};
+        used.fill(first_instruction != 0);
+        for (size_t i = first_instruction; i < group.size(); ++i) {
+            const auto& instruction = group[i];
+            const uint32_t encoding = (instruction.w1 >> 15) & 7u;
+            const uint32_t opcode =
+                encoding == 0 ? (instruction.w1 >> 7) & 0x7FFu
+                              : (instruction.w1 >> 13) & 0x1Fu;
+            if (encoding == 0 && opcode == 0x1A) {
+                continue;
+            }
+
+            if (encoding == 0 && opcode == 0x16) {
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                writes << "  AR." << kChannel[channel] << " = clamp(floor("
+                       << source(instruction, 0, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << "), -256.0, 255.0);\n";
+                continue;
+            }
+            if (encoding == 0 && opcode == 0x18) {
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                writes << "  AR." << kChannel[channel]
+                       << " = float(clamp(floatBitsToInt("
+                       << source(instruction, 0, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << "), -256, 255));\n";
+                continue;
+            }
+
+            std::string predicate;
+            std::string predicate_name;
+            const auto first = source(instruction, 0, literals, kcache_,
+                                      kcache_banks_, uniform_blocks_);
+            std::string expression;
+            if (encoding != 0) {
+                const auto second =
+                    source(instruction, 1, literals, kcache_, kcache_banks_,
+                           uniform_blocks_);
+                const auto third =
+                    source(instruction, 2, literals, kcache_, kcache_banks_,
+                           uniform_blocks_);
+                if (opcode == 0x18) {
+                    expression = "(" + first + " == 0.0 ? " + second +
+                                 " : " + third + ")";
+                } else if (opcode == 0x19) {
+                    expression = "(" + first + " > 0.0 ? " + second +
+                                 " : " + third + ")";
+                } else if (opcode == 0x1A) {
+                    expression = "(" + first + " >= 0.0 ? " + second +
+                                 " : " + third + ")";
+                } else if (opcode == 0x1C) {
+                    expression = "(floatBitsToInt(" + first + ") == 0 ? " +
+                                 second + " : " + third + ")";
+                } else if (opcode == 0x1D) {
+                    expression = "(floatBitsToInt(" + first + ") > 0 ? " +
+                                 second + " : " + third + ")";
+                } else if (opcode == 0x1E) {
+                    expression = "(floatBitsToInt(" + first + ") >= 0 ? " +
+                                 second + " : " + third + ")";
+                } else {
+                    if (opcode != 0x07 &&
+                        (opcode < 0x10 || opcode > 0x17)) {
+                        throw std::runtime_error(unsupported(
+                            stage_, i * 8, instruction.w0, instruction.w1));
+                    }
+                    expression = first + " * " + second + " + " + third;
+                    const uint32_t modifier =
+                        opcode == 0x07 ? 0 : (opcode - 0x10) & 3u;
+                    if (modifier == 1) {
+                        expression = "2.0 * (" + expression + ")";
+                    } else if (modifier == 2) {
+                        expression = "4.0 * (" + expression + ")";
+                    } else if (modifier == 3) {
+                        expression = "0.5 * (" + expression + ")";
+                    }
+                }
+            } else {
+                const auto second =
+                    source_count(instruction) > 1
+                        ? source(instruction, 1, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                        : std::string{};
+                switch (opcode) {
+                case 0x00: expression = first + " + " + second; break;
+                case 0x01:
+                case 0x02: expression = first + " * " + second; break;
+                case 0x03:
+                case 0x05:
+                    expression = "max(" + first + ", " + second + ")";
+                    break;
+                case 0x04:
+                case 0x06:
+                    expression = "min(" + first + ", " + second + ")";
+                    break;
+                case 0x08:
+                    expression =
+                        "(" + first + " == " + second + " ? 1.0 : 0.0)";
+                    break;
+                case 0x09:
+                    expression =
+                        "(" + first + " > " + second + " ? 1.0 : 0.0)";
+                    break;
+                case 0x0C:
+                    expression = "intBitsToFloat((" + first + " == " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0D:
+                    expression = "intBitsToFloat((" + first + " > " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0E:
+                    expression = "intBitsToFloat((" + first + " >= " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0F:
+                    expression = "intBitsToFloat((" + first + " != " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0A:
+                    expression =
+                        "(" + first + " >= " + second + " ? 1.0 : 0.0)";
+                    break;
+                case 0x0B:
+                    expression =
+                        "(" + first + " != " + second + " ? 1.0 : 0.0)";
+                    break;
+                case 0x20: predicate = first + " == " + second; break;
+                case 0x21: predicate = first + " > " + second; break;
+                case 0x22: predicate = first + " >= " + second; break;
+                case 0x23: predicate = first + " != " + second; break;
+                case 0x42:
+                    predicate = "floatBitsToInt(" + first +
+                                ") == floatBitsToInt(" + second + ")";
+                    break;
+                case 0x43:
+                    predicate = "floatBitsToInt(" + first +
+                                ") > floatBitsToInt(" + second + ")";
+                    break;
+                case 0x44:
+                    predicate = "floatBitsToInt(" + first +
+                                ") >= floatBitsToInt(" + second + ")";
+                    break;
+                case 0x45:
+                    predicate = "floatBitsToInt(" + first +
+                                ") != floatBitsToInt(" + second + ")";
+                    break;
+                case 0x3A:
+                    expression =
+                        "uintBitsToFloat(floatBitsToInt(" + first +
+                        ") == floatBitsToInt(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x3B:
+                    expression =
+                        "uintBitsToFloat(floatBitsToInt(" + first +
+                        ") > floatBitsToInt(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x3C:
+                    expression =
+                        "uintBitsToFloat(floatBitsToInt(" + first +
+                        ") >= floatBitsToInt(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x3D:
+                    expression =
+                        "uintBitsToFloat(floatBitsToInt(" + first +
+                        ") != floatBitsToInt(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x3E:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") > floatBitsToUint(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x3F:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") >= floatBitsToUint(" + second +
+                        ") ? 0xFFFFFFFFu : 0u)";
+                    break;
+                case 0x10: expression = "fract(" + first + ")"; break;
+                case 0x11: expression = "trunc(" + first + ")"; break;
+                case 0x12: expression = "ceil(" + first + ")"; break;
+                case 0x14: expression = "floor(" + first + ")"; break;
+                case 0x19: expression = first; break;
+                case 0x13: expression = "roundEven(" + first + ")"; break;
+                case 0x61: expression = "exp2(" + first + ")"; break;
+                case 0x62:
+                    expression = "log2(max(0.0, " + first + "))";
+                    break;
+                case 0x6A: expression = "sqrt(" + first + ")"; break;
+                case 0x64:
+                case 0x65:
+                case 0x66: expression = "(1.0 / " + first + ")"; break;
+                case 0x69: expression = "inversesqrt(" + first + ")"; break;
+                // R700 scalar transcendental opcodes. The guest shader ISA
+                // defines SIN/COS directly on the input angle (radians).
+                case 0x6E: expression = "sin(" + first + ")"; break;
+                case 0x6F: expression = "cos(" + first + ")"; break;
+                case 0x6B:
+                    expression = "intBitsToFloat(int(" + first + "))";
+                    break;
+                case 0x6C:
+                    expression = "float(floatBitsToInt(" + first + "))";
+                    break;
+                case 0x6D:
+                    expression = "float(floatBitsToUint(" + first + "))";
+                    break;
+                case 0x70:
+                    expression =
+                        "intBitsToFloat(floatBitsToInt(" + first +
+                        ") >> (floatBitsToUint(" + second + ") & 31u))";
+                    break;
+                case 0x71:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") >> (floatBitsToUint(" + second + ") & 31u))";
+                    break;
+                case 0x72:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") << (floatBitsToUint(" + second + ") & 31u))";
+                    break;
+                case 0x73:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") * floatBitsToUint(" + second + "))";
+                    break;
+                case 0x79:
+                    expression = "uintBitsToFloat(uint(" + first + "))";
+                    break;
+                case 0x2C:
+                case 0x2E:
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("floating-point KILL outside pixel shader");
+                    }
+                    output << "  if (" << first << (opcode == 0x2E ? " >= " : " == ") << second
+                           << ") discard;\n";
+                    continue;
+                case 0x46:
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("KILLE_INT outside pixel shader");
+                    }
+                    output << "  if (floatBitsToInt(" << first
+                           << ") == floatBitsToInt(" << second
+                           << ")) discard;\n";
+                    continue;
+                case 0x49:
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("KILLNE_INT outside pixel shader");
+                    }
+                    output << "  if (floatBitsToInt(" << first
+                           << ") != floatBitsToInt(" << second
+                           << ")) discard;\n";
+                    continue;
+                case 0x34:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") + floatBitsToUint(" + second + "))";
+                    break;
+                case 0x30:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") & floatBitsToUint(" + second + "))";
+                    break;
+                default:
+                    throw std::runtime_error(unsupported(
+                        stage_, i * 8, instruction.w0, instruction.w1));
+                }
+                if (!predicate.empty()) {
+                    predicate_name = "pred" + std::to_string(group_id) + "_" +
+                                     std::to_string(i);
+                    output << "  bool " << predicate_name << " = " << predicate
+                           << ";\n";
+                    expression =
+                        opcode >= 0x42
+                            ? "uintBitsToFloat(" + predicate_name +
+                                  " ? 0xFFFFFFFFu : 0u)"
+                            : "(" + predicate_name + " ? 1.0 : 0.0)";
+                }
+                switch ((instruction.w1 >> 5) & 3u) {
+                case 1: expression = "2.0 * (" + expression + ")"; break;
+                case 2: expression = "4.0 * (" + expression + ")"; break;
+                case 3: expression = "0.5 * (" + expression + ")"; break;
+                default: break;
+                }
+            }
+            if ((instruction.w1 >> 31) != 0) {
+                expression = "clamp(" + expression + ", 0.0, 1.0)";
+            }
+
+            const uint32_t channel = (instruction.w1 >> 29) & 3u;
+            const bool scalar =
+                (encoding == 0 && is_transcendental(opcode)) || used[channel];
+            used[channel] = true;
+            output << "  float alu" << group_id << "_" << i << " = "
+                   << expression << ";\n";
+            if (encoding != 0 || ((instruction.w1 >> 4) & 1u) != 0) {
+                writes << "  R[" << ((instruction.w1 >> 21) & 0x7Fu) << "]."
+                       << kChannel[channel] << " = alu" << group_id << "_" << i
+                       << ";\n";
+            }
+            if (predicate_name.empty()) {
+                if (scalar) {
+                    writes << "  PS = alu" << group_id << "_" << i << ";\n";
+                } else {
+                    writes << "  PV." << kChannel[channel] << " = alu"
+                           << group_id << "_" << i << ";\n";
+                }
+            }
+            if (encoding == 0 && ((instruction.w1 >> 2) & 3u) != 0) {
+                if (predicate_name.empty()) {
+                    throw std::runtime_error(
+                        "unsupported Latte predicate mask update");
+                }
+                if (((instruction.w1 >> 3) & 1u) != 0) {
+                    writes << "  predicateState = " << predicate_name << ";\n";
+                }
+                if (((instruction.w1 >> 2) & 1u) != 0) {
+                    writes << "  execActive = " << predicate_name << ";\n";
+                }
+            }
+        }
+        output << writes.str();
+    }
+
+    void emit_texture(std::ostringstream& output, uint32_t address,
+                      uint32_t cf) {
+        const uint32_t count = ((cf >> 10) & 7u) +
+                               (((cf >> 19) & 1u) << 3) + 1;
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
+            const uint32_t w0 = word(program_, offset, stage_);
+            const uint32_t w1 = word(program_, offset + 4, stage_);
+            const uint32_t w2 = word(program_, offset + 8, stage_);
+            const uint32_t opcode = w0 & 0x1Fu;
+            const uint32_t resource = (w0 >> 8) & 0xFFu;
+            const uint32_t source_gpr = (w0 >> 16) & 0x7Fu;
+            const uint32_t destination = w1 & 0x7Fu;
+            auto record_sampler = [&] {
+                if (std::find(samplers_.begin(), samplers_.end(), resource) ==
+                    samplers_.end()) {
+                    samplers_.push_back(resource);
+                }
+            };
+            auto emit_tex_result = [&](const std::string& value,
+                                       const char* source_type) {
+                for (uint32_t channel = 0; channel < 4; ++channel) {
+                    const uint32_t selector = (w1 >> (9 + channel * 3)) & 7u;
+                    if (selector == 7) {
+                        continue;
+                    }
+                    output << "    R[" << destination << "]."
+                           << kChannel[channel] << " = ";
+                    if (selector < 4) {
+                        if (std::string_view(source_type) == "int") {
+                            output << "intBitsToFloat(" << value << "."
+                                   << kChannel[selector] << ")";
+                        } else {
+                            output << value << "." << kChannel[selector];
+                        }
+                    } else if (selector == 4) {
+                        output << "0.0";
+                    } else if (selector == 5) {
+                        output << "1.0";
+                    } else {
+                        throw std::runtime_error(
+                            "unsupported Latte TEX destination selector");
+                    }
+                    output << ";\n";
+                }
+            };
+            if (opcode == 0x07 || opcode == 0x08) { // GET_GRADIENTS_H/V
+                if (std::string_view(stage_) != "pixel") {
+                    throw std::runtime_error(
+                        "vertex texture-gradient instruction unsupported");
+                }
+                output << "  { vec4 gradient = "
+                       << (opcode == 0x07 ? "dFdx" : "dFdy") << "(vec4(";
+                for (uint32_t channel = 0; channel < 4; ++channel) {
+                    if (channel != 0) {
+                        output << ", ";
+                    }
+                    output << selected("R[" + std::to_string(source_gpr) + "]",
+                                       (w2 >> (20 + channel * 3)) & 7u);
+                }
+                output << "));\n";
+                emit_tex_result("gradient", "float");
+                output << "  }\n";
+                continue;
+            }
+            if (opcode == 0x04) { // GET_TEXTURE_RESINFO
+                record_sampler();
+                const std::string lod = selected(
+                    "R[" + std::to_string(source_gpr) + "]",
+                    (w2 >> 29) & 7u);
+                output << "  { int levels = textureQueryLevels(tex" << resource
+                       << "); int mip = clamp(floatBitsToInt(" << lod
+                       << "), 0, levels - 1);\n"
+                          "    ivec4 info = ivec4(textureSize(tex"
+                       << resource << ", mip), 0, levels);\n";
+                emit_tex_result("info", "int");
+                output << "  }\n";
+                continue;
+            }
+            if (opcode == 0 && ((w0 >> 8) & 0xFFu) >= 0x80u) {
+                // VTX_INST_FETCH from a uniform block (resource 0x80+n)
+                const uint32_t block = ((w0 >> 8) & 0xFFu) - 0x80u;
+                auto found = std::find(fetch_blocks_.begin(),
+                                       fetch_blocks_.end(), block);
+                if (found == fetch_blocks_.end()) {
+                    if (!fetch_blocks_.empty()) {
+                        throw std::runtime_error(
+                            "more than one Latte uniform-block fetch");
+                    }
+                    found = fetch_blocks_.insert(fetch_blocks_.end(), block);
+                }
+                const uint32_t fb = static_cast<uint32_t>(
+                    found - fetch_blocks_.begin());
+                const uint32_t src = (w0 >> 16) & 0x7Fu;
+                const uint32_t dst = w1 & 0x7Fu;
+                const uint32_t offset_vec = (w2 & 0xFFFFu) / 16u;
+                output << "  { vec4 f = fb" << fb << "[clamp(floatBitsToInt(R["
+                       << src << "]." << kChannel[(w0 >> 24) & 3u] << ") + "
+                       << offset_vec << ", 0, " << (kLatteFetchBlockVectors - 1)
+                       << ")];\n";
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t sel = (w1 >> (9 + i * 3)) & 7u;
+                    if (sel < 4) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = f." << kChannel[sel] << ";\n";
+                    } else if (sel == 4) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = 0.0;\n";
+                    } else if (sel == 5) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = 1.0;\n";
+                    }
+                }
+                output << "  }\n";
+                continue;
+            }
+            if (opcode != 0x0F && opcode != 0x10 && opcode != 0x11 &&
+                opcode != 0x13) {
+                throw std::runtime_error(
+                    unsupported("pixel TEX", offset, w0, w1));
+            }
+            const uint32_t sampler = (w2 >> 15) & 0x1Fu;
+            if (resource != sampler) {
+                throw std::runtime_error("separate Latte resource/sampler slots unsupported");
+            }
+            record_sampler();
+            const bool map = map_texture_components_ && resource < kLatteTextureMapSlots;
+            output << "  R[" << destination << "] = ";
+            if (map) {
+                output << "map_components(";
+            }
+            output << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
+                                                       : "texture(tex")
+                   << resource << ", vec2("
+                   << selected("R[" + std::to_string(source_gpr) + "]",
+                               (w2 >> 20) & 7u)
+                   << ", "
+                   << selected("R[" + std::to_string(source_gpr) + "]",
+                               (w2 >> 23) & 7u)
+                   << ")";
+            if (opcode == 0x11) {
+                output << ", R[" << source_gpr << "].w";
+            } else if (opcode == 0x13) {
+                output << ", 0.0";
+            }
+            output << ")";
+            if (map) {
+                output << ", texture_map[" << resource / 4 << "]["
+                       << resource % 4 << "])";
+            }
+            output << ";\n";
+        }
+    }
+
+    void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
+        const uint32_t base = w0 & 0x1FFFu;
+        const uint32_t type = (w0 >> 13) & 3u;
+        const uint32_t gpr = (w0 >> 15) & 0x7Fu;
+        std::string value = "vec4(";
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i != 0) {
+                value += ", ";
+            }
+            value += selected("R[" + std::to_string(gpr) + "]",
+                              (w1 >> (i * 3)) & 7u);
+        }
+        value += ")";
+        if (std::string{stage_} == "vertex") {
+            if (type == 1 && base == 60) {
+                output << "  gl_Position = " << value << ";\n";
+            } else if (type == 2 && base < vertex_exports_.size()) {
+                vertex_exports_[base] = true;
+                output << "  v" << base << " = " << value << ";\n";
+            } else {
+                throw std::runtime_error("unsupported Latte vertex export");
+            }
+        } else if (type == 0 && base < 8) {
+            output << "  outColor" << base << " = " << value << ";\n";
+        } else if (type == 1 && base == 61) {
+            output << "  gl_FragDepth = R[" << gpr << "].x;\n";
+        } else {
+            throw std::runtime_error(
+                "unsupported Latte pixel export type=" +
+                std::to_string(type) + " base=" + std::to_string(base));
+        }
+    }
+
+    const char* stage_;
+    std::span<const uint8_t> program_;
+    bool map_texture_components_;
+    std::vector<uint32_t> samplers_;
+    std::array<uint32_t, 2> kcache_{};
+    std::array<uint32_t, 2> kcache_banks_{};
+    std::vector<LatteUniformBlockRef> uniform_blocks_;
+    std::vector<uint32_t> fetch_blocks_;
+    std::array<bool, 30> vertex_exports_{};
+    uint32_t group_index_{};
+    int exec_stack_depth_{};
+    // Keep the original shader text for programs that fit in four entries.
+    int exec_stack_capacity_{4};
+};
+
+void bind_pixel_inputs(std::ostringstream& fragment,
+                       const LatteShaderInput& input,
+                       const std::array<bool, 30>& vertex_exports) {
+    const auto vs = input.vs_regs;
+    const auto ps = input.ps_regs;
+    if (vs.size() < 14 || ps.size() < 5) {
+        for (size_t index = 0; index < vertex_exports.size(); ++index) {
+            fragment << "  R[" << index << "] = v" << index << ";\n";
+        }
+        return;
+    }
+
+    const size_t exports = std::min<size_t>(vertex_exports.size(), vs[3] * 4ull);
+    const size_t inputs = std::min<size_t>({ps[4], 32, ps.size() - 5});
+    for (size_t index = 0; index < inputs; ++index) {
+        const auto control = ps[5 + index];
+        const auto semantic = control & 0xFFu;
+        size_t slot = 0;
+        for (; slot < exports; ++slot) {
+            const auto output = (vs[4 + slot / 4] >> ((slot % 4) * 8)) & 0xFFu;
+            if (vertex_exports[slot] && output == semantic) {
+                break;
+            }
+        }
+        if (slot < exports) {
+            fragment << "  R[" << index << "] = v" << slot << ";\n";
+        } else {
+            // SPI default inputs independently select RGB and alpha.
+            const auto fallback = (control >> 8) & 3u;
+            fragment << "  R[" << index << "] = vec4("
+                     << (fallback >= 2 ? "1.0, 1.0, 1.0, " : "0.0, 0.0, 0.0, ")
+                     << (fallback & 1u ? "1.0" : "0.0") << ");\n";
+        }
+    }
+    if (ps[2] & (1u << 8)) {
+        fragment << "  R[" << ((ps[2] >> 10) & 0x1Fu) << "] = gl_FragCoord;\n";
+    }
+    if (ps[3] & (1u << 8)) {
+        fragment << "  R[" << ((ps[3] >> 12) & 0x1Fu) << "]."
+                 << kChannel[(ps[3] >> 9) & 3u]
+                 << " = gl_FrontFacing ? 1.0 : 0.0;\n";
+    }
+}
+
+std::vector<uint32_t> compile(const std::string& source,
+                              shaderc_shader_kind kind, const char* name) {
+    shaderc::Compiler compiler;
+    shaderc::CompileOptions options;
+    options.SetTargetEnvironment(shaderc_target_env_vulkan,
+                                 shaderc_env_version_vulkan_1_0);
+    options.SetTargetSpirv(shaderc_spirv_version_1_0);
+    options.SetWarningsAsErrors();
+    const auto result = compiler.CompileGlslToSpv(source, kind, name, options);
+    if (result.GetCompilationStatus() != shaderc_compilation_status_success) {
+        throw std::runtime_error(std::string{name} + ": " +
+                                 result.GetErrorMessage() + "\n" + source);
+    }
+    return {result.cbegin(), result.cend()};
+}
+} // namespace
+
+uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
+    switch (endian) {
+    case 0:
+        return ((word & 0x000000FFu) << 24) |
+               ((word & 0x0000FF00u) << 8) |
+               ((word & 0x00FF0000u) >> 8) |
+               ((word & 0xFF000000u) >> 24);
+    case 1:
+        return (word << 16) | (word >> 16);
+    case 2:
+        return word;
+    default:
+        throw std::runtime_error("invalid Latte vertex endian mode");
+    }
+}
+
+LatteTranslation translate_latte(const LatteShaderInput& input) {
+    LatteTranslation result;
+    result.vertex_inputs = parse_fetch(input.fetch_program, input.fetch_divisors);
+    if (input.vs_regs.size() > 17) {
+        const size_t semantic_count =
+            std::min<size_t>({input.vs_regs[16], 32,
+                              input.vs_regs.size() - 17});
+        const auto semantics = input.vs_regs.subspan(17, semantic_count);
+        std::erase_if(result.vertex_inputs, [&](const LatteVertexInput& value) {
+            return std::none_of(
+                semantics.begin(), semantics.end(), [&](uint32_t semantic) {
+                    return (semantic & 0xFFu) == value.semantic;
+                });
+        });
+    }
+
+    Emitter vertex_emitter("vertex", input.vs_program, input.map_texture_components);
+    std::ostringstream vertex_body;
+    vertex_emitter.emit(vertex_body);
+    result.vs_sampler_slots = vertex_emitter.samplers();
+    result.vertex_uniform_blocks = vertex_emitter.uniform_blocks();
+    result.vertex_fetch_blocks = vertex_emitter.fetch_blocks();
+
+    std::ostringstream vertex;
+    vertex << "#version 450\n";
+    for (const auto& value : result.vertex_inputs) {
+        vertex << "layout(location=" << value.semantic << ") in "
+               << vector_type(components(value.data_format)) << " a"
+               << value.semantic << ";\n";
+    }
+    for (uint32_t location = 0; location < 30; ++location) {
+        vertex << "layout(location=" << location << ") out vec4 v"
+               << location << ";\n";
+    }
+    vertex << "layout(std140, set=1, binding=0) uniform VsRegs { "
+              "vec4 c[256]; vec4 b["
+           << std::max<size_t>(1, result.vertex_uniform_blocks.size())
+           << "]; ";
+    for (size_t i = 0; i < result.vertex_fetch_blocks.size(); ++i) {
+        vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+    }
+    if (input.map_texture_components) {
+        vertex << "uvec4 texture_map[" << kLatteTextureMapSlots / 4 << "]; ";
+    }
+    vertex << "};\n";
+    for (size_t i = 0; i < result.vs_sampler_slots.size(); ++i) {
+        vertex << "layout(set=0, binding=" << i
+               << ") uniform sampler2D tex" << result.vs_sampler_slots[i]
+               << ";\n";
+    }
+    constexpr std::string_view texture_map_glsl =
+        "float map_component(vec4 t, uint s) {\n"
+        "  return s == 0u ? t.x : s == 1u ? t.y : s == 2u ? t.z : s == 3u ? t.w"
+        " : s == 5u ? 1.0 : 0.0;\n"
+        "}\n"
+        "vec4 map_components(vec4 t, uint m) {\n"
+        "  if (m == 0x00010203u) return t;\n"
+        "  return vec4(map_component(t, (m >> 24) & 255u), map_component(t, (m >> 16) & 255u),\n"
+        "              map_component(t, (m >> 8) & 255u), map_component(t, m & 255u));\n"
+        "}\n";
+    if (input.map_texture_components) {
+        vertex << texture_map_glsl;
+    }
+    vertex << "void main() {\n"
+              "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
+              "  vec4 AR=vec4(0.0);\n"
+              "  bool execActive=true, predicateState=false; "
+              "bool execStack[" << vertex_emitter.exec_stack_capacity()
+           << "]; int execStackIndex=0;\n";
+    vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
+              "  R[0] = vec4(intBitsToFloat(gl_VertexIndex), 0.0, 0.0, "
+              "intBitsToFloat(gl_InstanceIndex));\n";
+    for (const auto& value : result.vertex_inputs) {
+        uint32_t gpr = value.semantic + 1;
+        if (input.vs_regs.size() > 17) {
+            const size_t semantic_count =
+                std::min<size_t>({input.vs_regs[16], 32,
+                                  input.vs_regs.size() - 17});
+            bool found = false;
+            for (size_t index = 0; index < semantic_count; ++index) {
+                if ((input.vs_regs[17 + index] & 0xFFu) == value.semantic) {
+                    gpr = static_cast<uint32_t>(index + 1);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                throw std::runtime_error("unmapped Latte vertex semantic " +
+                                         std::to_string(value.semantic));
+            }
+        }
+        const uint32_t count = components(value.data_format);
+        vertex << "  R[" << gpr << "] = vec4(";
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i != 0) {
+                vertex << ", ";
+            }
+            vertex << selected("a" + std::to_string(value.semantic),
+                               value.dst_sel[i]);
+        }
+        vertex << ");\n";
+        static_cast<void>(count);
+    }
+    vertex << vertex_body.str();
+    if (input.remap_clip_z) {
+        // Convert the full GX2 clip range [-w, w] to Vulkan's [0, w].
+        vertex << "  gl_Position.z = 0.5 * (gl_Position.z + gl_Position.w);\n";
+    }
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
+        vertex << "  const vec2 debugPositions[4] = vec2[4]("
+                  "vec2(-1.0,-1.0),vec2(1.0,-1.0),"
+                  "vec2(-1.0,1.0),vec2(1.0,1.0));\n"
+                  "  gl_Position = vec4(debugPositions[gl_VertexIndex & 3],"
+                  "0.0,1.0);\n";
+    }
+    vertex << "}\n";
+    result.vertex_glsl = vertex.str();
+    Emitter pixel_emitter("pixel", input.ps_program, input.map_texture_components);
+    std::ostringstream pixel_body;
+    pixel_emitter.emit(pixel_body);
+    result.ps_sampler_slots = pixel_emitter.samplers();
+    result.fragment_uniform_blocks = pixel_emitter.uniform_blocks();
+    result.fragment_fetch_blocks = pixel_emitter.fetch_blocks();
+
+    std::ostringstream fragment;
+    fragment << "#version 450\n";
+    for (uint32_t location = 0; location < 30; ++location) {
+        fragment << "layout(location=" << location << ") in vec4 v"
+                 << location << ";\n";
+    }
+    for (uint32_t location = 0; location < 8; ++location) {
+        fragment << "layout(location=" << location << ") out vec4 outColor"
+                 << location << ";\n";
+    }
+    fragment << "layout(std140, set=3, binding=0) uniform PsRegs { "
+                "vec4 c[256]; vec4 b["
+             << std::max<size_t>(1, result.fragment_uniform_blocks.size())
+             << "]; ";
+    for (size_t i = 0; i < result.fragment_fetch_blocks.size(); ++i) {
+        fragment << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+    }
+    if (input.map_texture_components) {
+        fragment << "uvec4 texture_map[" << kLatteTextureMapSlots / 4 << "]; ";
+    }
+    fragment << "};\n";
+    for (size_t i = 0; i < result.ps_sampler_slots.size(); ++i) {
+        fragment << "layout(set=2, binding=" << i
+                 << ") uniform sampler2D tex" << result.ps_sampler_slots[i]
+                 << ";\n";
+    }
+    if (input.map_texture_components) {
+        fragment << texture_map_glsl;
+    }
+    fragment << "void main() {\n";
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
+        !result.ps_sampler_slots.empty()) {
+        fragment << "  outColor0 = texelFetch(tex"
+                 << result.ps_sampler_slots.front() << ", ivec2(0), 0);\n";
+    } else {
+        fragment << "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
+                    "  vec4 AR=vec4(0.0);\n"
+                    "  bool execActive=true, predicateState=false; "
+                    "bool execStack[" << pixel_emitter.exec_stack_capacity()
+                 << "]; int execStackIndex=0;\n"
+                    "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n";
+        bind_pixel_inputs(fragment, input, vertex_emitter.vertex_exports());
+        fragment << pixel_body.str();
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
+            fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";
+        }
+    }
+    fragment << "}\n";
+    result.fragment_glsl = fragment.str();
+    result.vertex_spirv = compile(result.vertex_glsl,
+                                  shaderc_glsl_vertex_shader, "Latte vertex");
+    result.fragment_spirv = compile(result.fragment_glsl,
+                                    shaderc_glsl_fragment_shader, "Latte pixel");
+    return result;
+}
+
+} // namespace nwii::runtime

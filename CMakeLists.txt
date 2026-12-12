@@ -15,9 +15,14 @@ find_package(ZLIB REQUIRED)
 enable_testing()
 add_test(NAME nwiiu_pgo_flags_test
          COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_pgo_test.cmake")
-add_subdirectory(nWiiUAnalyzer)
-add_subdirectory(nWiiURuntime)
-add_subdirectory(nWiiURecomp)
+option(NWIIU_MP10_COMPAT "Use the Mario Party 10 compatibility profile" OFF)
+if(NWIIU_MP10_COMPAT)
+    add_subdirectory(profiles/mp10)
+else()
+    add_subdirectory(nWiiUAnalyzer)
+    add_subdirectory(nWiiURuntime)
+    add_subdirectory(nWiiURecomp)
+endif()
 
 # Run-log analysers in tools/ (run_pace.py, run_summary.py), checked on a synthetic log.
 find_package(Python3 COMPONENTS Interpreter QUIET)
@@ -75,6 +80,12 @@ if(DEFINED NWIIU_GENERATED_PROGRAM
             "${NWIIU_GENERATED_PROGRAM}")
     endif()
     include("${NWIIU_GENERATED_PROGRAM_CMAKE}")
+    if(NWIIU_MP10_COMPAT AND TARGET mario-party-10-recompiled)
+        target_compile_options(mario-party-10-recompiled PRIVATE -O2)
+        target_precompile_headers(mario-party-10-recompiled PRIVATE
+            <runtime/executor.h> <runtime/patch_guard.h> <runtime/cpu_context.h>
+            <runtime/memory.h> <runtime/ppc_semantics.h>)
+    endif()
     # The generated targets are named after the profile's target_prefix, so the
     # name to check for comes from the caller. It defaults to wwhd, which is
     # what tools/build-wwhd-port.sh and the Cemu patch expect.

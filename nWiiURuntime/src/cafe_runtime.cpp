@@ -1315,6 +1315,16 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // Offline titles can open and close the friends library without logging in.
+    for (const char* symbol : {"Initialize__Q2_2nn2fpFv",
+                               "Finalize__Q2_2nn2fpFv"}) {
+        register_handler(
+            "nn_fp", symbol,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            });
+    }
     for (const char* symbol : {"socket_lib_init", "socket_lib_finish",
                                "NSSLInit", "NSSLFinish"}) {
         register_handler(

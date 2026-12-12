@@ -33,9 +33,20 @@ The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture m
 
 ### Wii U
 
-Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The generic profile is the default. Select a matching profile with `--config configs/tphd-eu-v81.toml` for example. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
+Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The generic profile is the default except for the exact Mario Party 10 revision below. Select a matching profile with `--config configs/tphd-eu-v81.toml` for example. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
 
 A normal build translates all selected program blocks. For development only, `--only-functions pcs.txt` limits native translation to functions containing listed hex guest addresses, one per line. Other code uses the interpreter. A partial build has its own cache and cannot replace the full build.
+
+### Mario Party 10 (USA)
+
+Install the additional Metal dependency with `brew install spirv-cross`. Use the complete extracted title with its update applied, including the RPLs and content. The builder checks the RPX against [the pinned US revision](../configs/mario-party-10-us.toml). An explicit custom config overrides automatic selection.
+
+```sh
+python3 tools/native_build.py "/path/to/merged title" --inspect
+python3 tools/native_build.py "/path/to/merged title" --app "$HOME/Applications/Mario Party 10.app"
+```
+
+The full build uses the [MP10 profile](../profiles/mp10/README.md). Partial builds use the shared runtime. The profile maps arrows to the Wii Remote D-pad, Space or Return to A, Escape to B, P to Plus and 1/2 to the numbered buttons. Try Right on the title screen, then use A to confirm. Move the mouse over the game window to point.
 
 ## Build output and saves
 
@@ -63,5 +74,6 @@ Successful compilation alone does not establish playability. The local checks on
 |---|---|
 | New Super Mario Bros. Wii, SMNE01 USA revision 2 RVZ | Built a local app and reached the World 1-1 map with the terrain lighting fix. |
 | Small Wii U test RPX | Full translation and 25,000 instructions on the bounded loop fixture. |
-| Mario Party 10, partial translation | The entry function was translated with `--only-functions`. Startup passed the MEM2 heap overlap and stopped after 326,755 guest instructions at `nn_fp:Initialize__Q2_2nn2fpFv`. The separate title development branch has additional runtime changes. |
+| Mario Party 10, shared runtime | The entry-only build passed the former Friends stop at 326,755 guest instructions and reached the 500,000-instruction test limit. Offline initialization and shutdown only. |
+| Mario Party 10, US full profile | The local app reached Mushroom Park using virtual Wii Remote input. A second bounded run skipped early GPU rendering through swap 3599 and verified Mario’s dice roll, train movement, Mini Star pickup and handoff to Luigi’s CPU turn by swap 7,200. The generator reproduced all 4,565 source shards and the registry. This verification reused matching compiled guest objects and rebuilt the host, launcher and runtime. The board still has a dark foreground silhouette and runs below real time. Full matches, online play and all minigames remain unverified. |
 | ISO and WBFS | Synthetic format checks only. |

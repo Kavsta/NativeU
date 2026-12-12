@@ -88,6 +88,26 @@ class NativeBuildTest(unittest.TestCase):
         self.assertIn("-DNWIIU_GENERATED_PREFIX=demo", commands[3])
         self.assertIn(output.name, commands[-1])
 
+    def test_mp10_routing(self):
+        source = self.file("code/tenst.rpx", b"synthetic")
+        self.assertEqual(build.wiiu_profile(build.sha256(source)), build.ROOT / "configs/generic.toml")
+        with self.assertRaises(ValueError):
+            build.wiiu_profile(build.sha256(source), build.MP10)
+        digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
+        self.assertEqual(build.wiiu_profile(digest), build.MP10)
+        custom = self.root / "custom.toml"
+        self.assertEqual(build.wiiu_profile(digest, custom), custom)
+        for partial in (False, True):
+            work = self.root / str(partial)
+            work.mkdir()
+            with patch.object(build, "run") as run, patch.object(build, "sha256", return_value=digest):
+                build.compile_wiiu(work, source, build.MP10, 2, Path("/opt/homebrew"),
+                                   self.root / "pcs" if partial else None)
+                commands = [call.args[0] for call in run.call_args_list]
+                self.assertEqual("-DNWIIU_MP10_COMPAT=ON" in commands[0], not partial)
+                self.assertEqual("--chain-blocks" in commands[2], not partial)
+                self.assertEqual("--only-functions" in commands[2], partial)
+
     def test_bundled_wii_sources(self):
         for name in ("LICENSE", "CREDITS.md", "recomp/tools/add_game.py",
                      "recomp/translate/emit.py", "recomp/runtime/gx_vertex.c",

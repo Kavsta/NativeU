@@ -1,0 +1,1006 @@
+#pragma once
+
+#include "runtime/gx2_raster_state.h"
+#include "runtime/latte_shader.h"
+
+#ifdef NWIIU_ENABLE_METAL
+#include "runtime/msl_convert.h"
+#endif
+#include <SDL3/SDL.h>
+#include <cstdlib>
+#include <string>
+
+#include <array>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <list>
+#include <memory>
+#include <span>
+#include <stdexcept>
+#include <tuple>
+#include <unordered_map>
+#include <vector>
+
+namespace nwii::runtime {
+
+class WiiUGpu {
+public:
+    struct Texture {
+        SDL_GPUTexture* handle{};
+        uint32_t width{};
+        uint32_t height{};
+        bool depth{};
+        uint32_t component_map{0x00010203u};
+    };
+
+    struct Raster {
+        RasterState state;
+        Texture depth;
+        DepthClear clear;
+        uint8_t stencil_reference{};
+        std::optional<ViewportDraw> viewport;
+        std::optional<ScissorDraw> scissor;
+    };
+
+    struct VertexStream {
+        uint32_t location{};
+        SDL_GPUVertexElementFormat format{};
+        uint32_t pitch{};
+        std::vector<uint8_t> data;
+        bool per_instance{};
+        std::shared_ptr<const std::vector<uint8_t>> cached;
+
+        std::span<const uint8_t> bytes() const {
+            return cached ? std::span<const uint8_t>{*cached} : std::span<const uint8_t>{data};
+        }
+    };
+
+    struct RectVertex {
+        std::array<uint32_t, 4> position{};
+        std::array<uint32_t, 4> varying{};
+    };
+
+    using RectQuad = std::array<RectVertex, 4>;
+
+    WiiUGpu() {
+        if (const auto* value = std::getenv("NWIIU_BATCH_FLUSH")) {
+            char* end = nullptr;
+            const auto limit = std::strtoul(value, &end, 10);
+            if (*end == 0 && limit >= 1 && limit <= 512)
+                batch_limit_ = static_cast<uint32_t>(limit);
+        }
+        const auto* backend = std::getenv("NWIIU_GPU_BACKEND");
+        const bool metal = backend && std::strcmp(backend, "metal") == 0;
+#ifndef NWIIU_ENABLE_METAL
+        if (metal) throw std::runtime_error("Metal backend was not built");
+#else
+        metal_ = metal;
+#endif
+        const char* debug = std::getenv("NWIIU_GPU_DEBUG");
+        const bool validation = !debug || std::strcmp(debug, "0") != 0;
+        device_ = SDL_CreateGPUDevice(metal ? SDL_GPU_SHADERFORMAT_MSL
+                                            : SDL_GPU_SHADERFORMAT_SPIRV,
+                                      validation, metal ? "metal" : "vulkan");
+        if (device_ == nullptr) {
+            fail("SDL_CreateGPUDevice");
+        }
+        if (std::getenv("NWIIU_GPU_FALLBACK_TRACE"))
+            std::fprintf(stderr, "GPU-CONFIG driver=%s batch=%u debug=%d\n",
+                         SDL_GetGPUDeviceDriver(device_), batch_limit_, validation);
+        depth_format_ = SDL_GPUTextureSupportsFormat(
+            device_, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_TEXTURETYPE_2D,
+            SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)
+            ? SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT
+            : SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
+        SDL_GPUSamplerCreateInfo info{};
+        info.min_filter = SDL_GPU_FILTER_LINEAR;
+        info.mag_filter = SDL_GPU_FILTER_LINEAR;
+        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR;
+        info.address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        sampler_ = SDL_CreateGPUSampler(device_, &info);
+        if (sampler_ == nullptr) {
+            SDL_DestroyGPUDevice(device_);
+            device_ = nullptr;
+            fail("SDL_CreateGPUSampler");
+        }
+        info.min_filter = info.mag_filter = SDL_GPU_FILTER_NEAREST;
+        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        depth_sampler_ = SDL_CreateGPUSampler(device_, &info);
+        if (depth_sampler_ == nullptr) {
+            SDL_ReleaseGPUSampler(device_, sampler_);
+            SDL_DestroyGPUDevice(device_);
+            device_ = nullptr;
+            fail("SDL_CreateGPUSampler depth");
+        }
+    }
+
+    void wait_idle() {
+        flush();
+        if (!SDL_WaitForGPUIdle(device_)) {
+            fail("SDL_WaitForGPUIdle");
+        }
+    }
+
+    ~WiiUGpu() {
+        if (command_ != nullptr) {
+            end_raster_pass();
+            SDL_CancelGPUCommandBuffer(command_);
+        }
+        SDL_WaitForGPUIdle(device_);
+        for (const auto& [key, pipeline] : pipelines_) {
+            static_cast<void>(key);
+            SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
+        }
+        if (resident_buffers_) {
+            std::fprintf(stderr,
+                         "GPU-GEOMETRY-CACHE matches=%llu lookups=%llu reused_bytes=%llu resident_bytes=%zu entries=%zu\n",
+                         static_cast<unsigned long long>(geometry_matches_),
+                         static_cast<unsigned long long>(geometry_lookups_),
+                         static_cast<unsigned long long>(geometry_reused_bytes_),
+                         geometry_resident_bytes_, geometry_cache_.size());
+        }
+        if (merge_render_passes_) {
+            std::fprintf(stderr, "GPU-RENDER-PASSES started=%llu reused=%llu\n",
+                         static_cast<unsigned long long>(render_passes_started_),
+                         static_cast<unsigned long long>(render_passes_reused_));
+        }
+        for (const auto& [hash, buffer] : geometry_cache_) {
+            SDL_ReleaseGPUBuffer(device_, buffer.handle);
+        }
+        SDL_ReleaseGPUSampler(device_, depth_sampler_);
+        SDL_ReleaseGPUSampler(device_, sampler_);
+        SDL_DestroyGPUDevice(device_);
+    }
+
+    WiiUGpu(const WiiUGpu&) = delete;
+    WiiUGpu& operator=(const WiiUGpu&) = delete;
+
+    Texture create_target(uint32_t width, uint32_t height,
+                          std::span<const uint8_t> pixels = {}) {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                     SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1;
+        info.num_levels = 1;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture target");
+        }
+        Texture result{texture, width, height};
+        if (!pixels.empty()) {
+            upload(result, pixels);
+        }
+        return result;
+    }
+
+    Texture create_texture(uint32_t width, uint32_t height,
+                           std::span<const uint8_t> pixels = {}) {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1;
+        info.num_levels = 1;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture sampled");
+        }
+        Texture result{texture, width, height};
+        if (!pixels.empty()) {
+            upload(result, pixels);
+        }
+        return result;
+    }
+
+    void copy_texture(Texture source, Texture destination) {
+        end_raster_pass();
+        auto* command = command_buffer();
+        auto* pass = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureLocation src{source.handle, 0, 0, 0, 0, 0};
+        const SDL_GPUTextureLocation dst{destination.handle, 0, 0, 0, 0, 0};
+        SDL_CopyGPUTextureToTexture(pass, &src, &dst, source.width,
+                                    source.height, 1, false);
+        SDL_EndGPUCopyPass(pass);
+        finish_operation();
+    }
+
+    Texture create_depth_target(uint32_t width, uint32_t height) {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = depth_format_;
+        info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                     SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1;
+        info.num_levels = 1;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture depth target");
+        }
+        return {texture, width, height, true};
+    }
+
+    void clear_depth(Texture depth, const DepthClear& clear) {
+        end_raster_pass();
+        auto* command = command_buffer();
+        const auto info = depth_target_info(depth, clear);
+        auto* pass = SDL_BeginGPURenderPass(command, nullptr, 0, &info);
+        SDL_EndGPURenderPass(pass);
+        finish_operation();
+    }
+
+    void upload(Texture texture, std::span<const uint8_t> pixels) {
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                         pixels.size());
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer texture");
+        }
+        std::memcpy(mapped, pixels.data(), pixels.size());
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        end_raster_pass();
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureTransferInfo source{
+            transfer, 0, texture.width, texture.height};
+        const SDL_GPUTextureRegion destination{
+            texture.handle, 0, 0, 0, 0, 0, texture.width, texture.height, 1};
+        SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        SDL_EndGPUCopyPass(copy);
+        finish_operation();
+        // no wait_idle(): SDL_GPU defers the release of an in-flight
+        // transfer buffer until the copy has finished, and the queue orders
+        // the copy before later draws. (A device-wide wait per upload was
+        // ~10% of the title frame.)
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+    }
+
+    void release(Texture texture) {
+        if (texture.handle != nullptr) {
+            SDL_ReleaseGPUTexture(device_, texture.handle);
+        }
+    }
+
+    void clear(Texture target, const std::array<float, 4>& color) {
+        end_raster_pass();
+        auto* command = command_buffer();
+        const SDL_GPUColorTargetInfo info{
+            target.handle, 0, 0,
+            {color[0], color[1], color[2], color[3]},
+            SDL_GPU_LOADOP_CLEAR, SDL_GPU_STOREOP_STORE,
+            nullptr, 0, 0, false, false, 0, 0};
+        auto* pass = SDL_BeginGPURenderPass(command, &info, 1, nullptr);
+        SDL_EndGPURenderPass(pass);
+        finish_operation();
+    }
+
+    void draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+              const LatteTranslation& translated, Texture target,
+              std::span<const VertexStream> streams,
+              std::span<const uint32_t> indices,
+              std::span<const uint32_t> vertex_uniforms,
+              std::span<const uint32_t> fragment_uniforms,
+              std::span<const Texture> vertex_sampled,
+              std::span<const Texture> sampled, const Raster* raster = nullptr,
+              uint32_t instances = 1) {
+        auto* pipeline = graphics_pipeline(key, translated, streams, raster);
+        auto* command = command_buffer();
+        GeometryUpload geometry(device_, streams.size());
+        prepare_geometry(command, streams, indices, geometry);
+
+        SDL_PushGPUVertexUniformData(
+            command, 0, vertex_uniforms.data(),
+            static_cast<uint32_t>(vertex_uniforms.size_bytes()));
+        SDL_PushGPUFragmentUniformData(
+            command, 0, fragment_uniforms.data(),
+            static_cast<uint32_t>(fragment_uniforms.size_bytes()));
+        const SDL_GPUColorTargetInfo color{
+            target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
+            SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+        auto* pass = raster_pass(command, color, target, raster);
+        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        geometry.bind(pass);
+        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
+        vertex_sampler_bindings.reserve(vertex_sampled.size());
+        for (const auto texture : vertex_sampled) {
+            vertex_sampler_bindings.push_back(sample_binding(texture));
+        }
+        if (!vertex_sampler_bindings.empty()) {
+            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
+                                      vertex_sampler_bindings.size());
+        }
+        std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
+        sampler_bindings.reserve(sampled.size());
+        for (const auto texture : sampled) {
+            sampler_bindings.push_back(sample_binding(texture));
+        }
+        if (!sampler_bindings.empty()) {
+            SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
+                                        sampler_bindings.size());
+        }
+        SDL_DrawGPUIndexedPrimitives(pass, indices.size(), instances, 0, 0, 0);
+        finish_draw();
+        trim_geometry_cache();
+    }
+
+    void draw_rects(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+        const LatteTranslation& translated, Texture target,
+        std::span<const VertexStream> streams,
+        std::span<const RectQuad> rects,
+        std::span<const uint32_t> base_vertex_uniforms,
+        std::span<const uint32_t> fragment_uniforms,
+        std::span<const Texture> vertex_sampled,
+        std::span<const Texture> sampled, const Raster* raster = nullptr,
+        uint32_t instances = 1) {
+        if (base_vertex_uniforms.size() < 8 * 4) {
+            throw std::runtime_error("short GX2 rect vertex uniform table");
+        }
+        auto* pipeline = graphics_pipeline(key, translated, streams, raster);
+        constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
+        auto* command = command_buffer();
+        GeometryUpload geometry(device_, streams.size());
+        prepare_geometry(command, streams, quad_indices, geometry);
+
+        SDL_PushGPUFragmentUniformData(
+            command, 0, fragment_uniforms.data(),
+            static_cast<uint32_t>(fragment_uniforms.size_bytes()));
+        const SDL_GPUColorTargetInfo color{
+            target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
+            SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+        auto* pass = raster_pass(command, color, target, raster);
+        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        geometry.bind(pass);
+        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
+        vertex_sampler_bindings.reserve(vertex_sampled.size());
+        for (const auto texture : vertex_sampled) {
+            vertex_sampler_bindings.push_back(sample_binding(texture));
+        }
+        if (!vertex_sampler_bindings.empty()) {
+            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
+                                      vertex_sampler_bindings.size());
+        }
+        std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
+        sampler_bindings.reserve(sampled.size());
+        for (const auto texture : sampled) {
+            sampler_bindings.push_back(sample_binding(texture));
+        }
+        if (!sampler_bindings.empty()) {
+            SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
+                                        sampler_bindings.size());
+        }
+
+        std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
+                                              base_vertex_uniforms.end());
+        for (const auto& rect : rects) {
+            for (size_t vertex = 0; vertex < rect.size(); ++vertex) {
+                std::copy(rect[vertex].position.begin(),
+                          rect[vertex].position.end(),
+                          vertex_uniforms.begin() + vertex * 4);
+                std::copy(rect[vertex].varying.begin(),
+                          rect[vertex].varying.end(),
+                          vertex_uniforms.begin() + (4 + vertex) * 4);
+            }
+            SDL_PushGPUVertexUniformData(
+                command, 0, vertex_uniforms.data(),
+                static_cast<uint32_t>(vertex_uniforms.size() *
+                                      sizeof(uint32_t)));
+            SDL_DrawGPUIndexedPrimitives(pass, quad_indices.size(), instances, 0, 0,
+                                         0);
+        }
+        finish_draw();
+        trim_geometry_cache();
+    }
+
+    std::vector<uint8_t> download(Texture texture) {
+        end_raster_pass();
+        const size_t size = static_cast<size_t>(texture.width) *
+                            texture.height * 4;
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                         size);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureRegion source{texture.handle, 0, 0, 0, 0, 0,
+                                          texture.width, texture.height, 1};
+        const SDL_GPUTextureTransferInfo destination{
+            transfer, 0, texture.width, texture.height};
+        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        SDL_EndGPUCopyPass(copy);
+        flush();
+        if (!SDL_WaitForGPUIdle(device_)) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_WaitForGPUIdle");
+        }
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer download");
+        }
+        std::vector<uint8_t> pixels(size);
+        std::memcpy(pixels.data(), mapped, size);
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        return pixels;
+    }
+
+    struct AsyncReadback {
+        SDL_GPUTransferBuffer* transfer{};
+        SDL_GPUFence* fence{};
+        size_t size{};
+    };
+
+    void begin_download(Texture texture, AsyncReadback& read) {
+        if (read.fence != nullptr) {
+            throw std::logic_error("scan readback is still in flight");
+        }
+        const size_t size = size_t{texture.width} * texture.height * 4;
+        if (read.size != size) {
+            auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
+            if (read.transfer != nullptr) {
+                SDL_ReleaseGPUTransferBuffer(device_, read.transfer);
+            }
+            read.transfer = transfer;
+            read.size = size;
+        }
+        end_raster_pass();
+        auto* command = command_buffer();
+        auto* pass = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureRegion source{texture.handle, 0, 0, 0, 0, 0,
+                                          texture.width, texture.height, 1};
+        const SDL_GPUTextureTransferInfo dest{read.transfer, 0, texture.width, texture.height};
+        SDL_DownloadFromGPUTexture(pass, &source, &dest);
+        SDL_EndGPUCopyPass(pass);
+        command_ = nullptr;
+        commands_in_batch_ = 0;
+        read.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (read.fence == nullptr) {
+            fail("SDL_SubmitGPUCommandBufferAndAcquireFence");
+        }
+    }
+
+    bool download_ready(const AsyncReadback& read) const {
+        return SDL_QueryGPUFence(device_, read.fence);
+    }
+
+    template <class Consume>
+    void finish_download(AsyncReadback& read, Consume&& consume) {
+        if (!SDL_QueryGPUFence(device_, read.fence) &&
+            !SDL_WaitForGPUFences(device_, true, &read.fence, 1)) {
+            fail("SDL_WaitForGPUFences");
+        }
+        SDL_ReleaseGPUFence(device_, read.fence);
+        read.fence = nullptr;
+        const auto* pixels = static_cast<const uint8_t*>(
+            SDL_MapGPUTransferBuffer(device_, read.transfer, false));
+        if (pixels == nullptr) {
+            fail("SDL_MapGPUTransferBuffer scan");
+        }
+        try {
+            consume(std::span<const uint8_t>{pixels, read.size});
+        } catch (...) {
+            SDL_UnmapGPUTransferBuffer(device_, read.transfer);
+            throw;
+        }
+        SDL_UnmapGPUTransferBuffer(device_, read.transfer);
+    }
+
+    void release_download(AsyncReadback& read) {
+        if (read.fence != nullptr) {
+            SDL_ReleaseGPUFence(device_, read.fence);
+        }
+        if (read.transfer != nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, read.transfer);
+        }
+        read = {};
+    }
+
+private:
+    struct GeometryUpload {
+        SDL_GPUDevice* device;
+        SDL_GPUCopyPass* copy{};
+        std::vector<SDL_GPUBufferBinding> vertices;
+        SDL_GPUBufferBinding indices{};
+        std::vector<SDL_GPUBuffer*> transient_buffers;
+        std::vector<SDL_GPUTransferBuffer*> transfers;
+
+        GeometryUpload(SDL_GPUDevice* owner, size_t streams) : device(owner) {
+            vertices.reserve(streams);
+            transient_buffers.reserve(streams + 1);
+            transfers.reserve(streams + 1);
+        }
+        ~GeometryUpload() {
+            end_copy();
+            for (auto* transfer : transfers) {
+                SDL_ReleaseGPUTransferBuffer(device, transfer);
+            }
+            for (auto* buffer : transient_buffers) {
+                SDL_ReleaseGPUBuffer(device, buffer);
+            }
+        }
+        void end_copy() {
+            if (copy != nullptr) {
+                SDL_EndGPUCopyPass(copy);
+                copy = nullptr;
+            }
+        }
+        void bind(SDL_GPURenderPass* pass) const {
+            if (!vertices.empty()) {
+                SDL_BindGPUVertexBuffers(pass, 0, vertices.data(), vertices.size());
+            }
+            SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        }
+    };
+
+    struct ResidentBuffer {
+        SDL_GPUBuffer* handle;
+        SDL_GPUBufferUsageFlags usage;
+        std::vector<uint8_t> contents;
+        std::list<uint64_t>::iterator recency;
+    };
+
+    static uint64_t geometry_hash(SDL_GPUBufferUsageFlags usage,
+                                  std::span<const uint8_t> data) {
+        uint64_t hash = 14695981039346656037ull ^ usage ^ (uint64_t{data.size()} << 8);
+        // Break the long multiply dependency into four independent lanes.
+        // Cache hits still require an exact comparison of the entire buffer.
+        static const bool parallel_hash = [] {
+            const char* value = std::getenv("NWIIU_GEOMETRY_HASH4");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (parallel_hash && data.size() >= 32) {
+            uint64_t lanes[4]{hash, hash + 1, hash + 2, hash + 3};
+            do {
+                uint64_t words[4];
+                std::memcpy(words, data.data(), sizeof(words));
+                for (size_t i = 0; i < 4; ++i)
+                    lanes[i] = (lanes[i] ^ words[i]) * 1099511628211ull;
+                data = data.subspan(sizeof(words));
+            } while (data.size() >= 32);
+            for (auto lane : lanes) hash = (hash ^ lane) * 1099511628211ull;
+        }
+        while (data.size() >= sizeof(uint64_t)) {
+            uint64_t word{};
+            std::memcpy(&word, data.data(), sizeof(word));
+            hash = (hash ^ word) * 1099511628211ull;
+            data = data.subspan(sizeof(word));
+        }
+        for (const uint8_t byte : data) {
+            hash = (hash ^ byte) * 1099511628211ull;
+        }
+        return hash;
+    }
+
+    SDL_GPUBufferBinding geometry_buffer(SDL_GPUCommandBuffer* command,
+                                         GeometryUpload& upload,
+                                         SDL_GPUBufferUsageFlags usage,
+                                         std::span<const uint8_t> bytes) {
+        constexpr size_t max_cached_buffer = 2u << 20;
+        const bool eligible = resident_buffers_ && !bytes.empty() &&
+                              bytes.size() <= max_cached_buffer;
+        const uint64_t hash = eligible ? geometry_hash(usage, bytes) : 0;
+        bool cache_miss = false;
+        if (eligible) {
+            ++geometry_lookups_;
+            const auto found = geometry_cache_.find(hash);
+            cache_miss = found == geometry_cache_.end();
+            if (!cache_miss) {
+                const auto& entry = found->second;
+                if (entry.usage == usage && entry.contents.size() == bytes.size() &&
+                    std::memcmp(entry.contents.data(), bytes.data(), bytes.size()) == 0) {
+                    geometry_lru_.splice(geometry_lru_.end(), geometry_lru_, entry.recency);
+                    ++geometry_matches_;
+                    geometry_reused_bytes_ += bytes.size();
+                    return {entry.handle, 0};
+                }
+            }
+        }
+        if (upload.copy == nullptr) {
+            end_raster_pass();
+            upload.copy = SDL_BeginGPUCopyPass(command);
+        }
+        auto [buffer, transfer] = upload_buffer(upload.copy, usage, bytes);
+        upload.transfers.push_back(transfer);
+        upload.transient_buffers.push_back(buffer);
+        if (cache_miss) {
+            geometry_lru_.push_back(hash);
+            try {
+                const auto recency = std::prev(geometry_lru_.end());
+                geometry_cache_.emplace(hash, ResidentBuffer{
+                    buffer, usage, {bytes.begin(), bytes.end()}, recency});
+            } catch (...) {
+                geometry_lru_.pop_back();
+                throw;
+            }
+            geometry_resident_bytes_ += bytes.size();
+            upload.transient_buffers.pop_back();
+        }
+        return {buffer, 0};
+    }
+
+    void prepare_geometry(SDL_GPUCommandBuffer* command,
+                          std::span<const VertexStream> streams,
+                          std::span<const uint32_t> indices, GeometryUpload& upload) {
+        for (const auto& stream : streams) {
+            upload.vertices.push_back(
+                geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes()));
+        }
+        const auto index_bytes = std::span<const uint8_t>{
+            reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()};
+        upload.indices = geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_INDEX, index_bytes);
+        upload.end_copy();
+    }
+
+    void trim_geometry_cache() {
+        constexpr size_t max_resident_bytes = 64u << 20;
+        constexpr size_t max_entries = 4096;
+        while (geometry_resident_bytes_ > max_resident_bytes ||
+               geometry_cache_.size() > max_entries) {
+            const auto entry = geometry_cache_.find(geometry_lru_.front());
+            geometry_resident_bytes_ -= entry->second.contents.size();
+            // The draw has bound the buffer, so SDL retains it until GPU completion.
+            SDL_ReleaseGPUBuffer(device_, entry->second.handle);
+            geometry_cache_.erase(entry);
+            geometry_lru_.pop_front();
+        }
+    }
+
+    [[noreturn]] static void fail(const char* operation) {
+        throw std::runtime_error(std::string{operation} + ": " +
+                                 SDL_GetError());
+    }
+
+    SDL_GPUCommandBuffer* command_buffer() {
+        if (command_ == nullptr) {
+            command_ = SDL_AcquireGPUCommandBuffer(device_);
+            if (command_ == nullptr) {
+                fail("SDL_AcquireGPUCommandBuffer");
+            }
+        }
+        return command_;
+    }
+
+    void finish_operation() {
+        if (++commands_in_batch_ >= batch_limit_) {
+            flush();
+        }
+    }
+
+    void flush() {
+        if (command_ == nullptr) {
+            return;
+        }
+        end_raster_pass();
+        auto* command = command_;
+        command_ = nullptr;
+        commands_in_batch_ = 0;
+        if (!SDL_SubmitGPUCommandBuffer(command)) {
+            fail("SDL_SubmitGPUCommandBuffer");
+        }
+    }
+
+    SDL_GPUCommandBuffer* command_{};
+    size_t commands_in_batch_{};
+
+    SDL_GPUTransferBuffer* transfer_buffer(SDL_GPUTransferBufferUsage usage,
+                                            size_t size) {
+        SDL_GPUTransferBufferCreateInfo info{};
+        info.usage = usage;
+        info.size = static_cast<uint32_t>(size);
+        auto* transfer = SDL_CreateGPUTransferBuffer(device_, &info);
+        if (transfer == nullptr) {
+            fail("SDL_CreateGPUTransferBuffer");
+        }
+        return transfer;
+    }
+
+    std::pair<SDL_GPUBuffer*, SDL_GPUTransferBuffer*> upload_buffer(
+        SDL_GPUCopyPass* copy, SDL_GPUBufferUsageFlags usage,
+        std::span<const uint8_t> bytes) {
+        SDL_GPUBufferCreateInfo buffer_info{};
+        buffer_info.usage = usage;
+        buffer_info.size = static_cast<uint32_t>(bytes.size());
+        auto* buffer = SDL_CreateGPUBuffer(device_, &buffer_info);
+        if (buffer == nullptr) {
+            fail("SDL_CreateGPUBuffer");
+        }
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                         bytes.size());
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            SDL_ReleaseGPUBuffer(device_, buffer);
+            fail("SDL_MapGPUTransferBuffer buffer");
+        }
+        std::memcpy(mapped, bytes.data(), bytes.size());
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        const SDL_GPUTransferBufferLocation source{transfer, 0};
+        const SDL_GPUBufferRegion destination{
+            buffer, 0, static_cast<uint32_t>(bytes.size())};
+        SDL_UploadToGPUBuffer(copy, &source, &destination, false);
+        return {buffer, transfer};
+    }
+
+    SDL_GPUTextureSamplerBinding sample_binding(Texture texture) const {
+        return {texture.handle, texture.depth ? depth_sampler_ : sampler_};
+    }
+
+    static SDL_GPUDepthStencilTargetInfo depth_target_info(
+        Texture target, const DepthClear& clear) {
+        SDL_GPUDepthStencilTargetInfo info{};
+        info.texture = target.handle;
+        info.clear_depth = clear.depth_value;
+        info.clear_stencil = clear.stencil_value;
+        info.load_op = clear.depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        info.stencil_load_op = clear.stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        info.store_op = info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+        return info;
+    }
+
+    void end_raster_pass() {
+        if (raster_pass_ != nullptr) {
+            SDL_EndGPURenderPass(raster_pass_);
+            raster_pass_ = nullptr;
+            has_custom_viewport_ = has_custom_scissor_ = false;
+        }
+    }
+
+    void finish_draw() {
+        if (!merge_render_passes_) {
+            end_raster_pass();
+        }
+        finish_operation();
+    }
+
+    SDL_GPURenderPass* raster_pass(SDL_GPUCommandBuffer* command,
+                                   const SDL_GPUColorTargetInfo& color,
+                                   Texture target, const Raster* raster) {
+        SDL_GPUDepthStencilTargetInfo depth{};
+        if (raster != nullptr && raster->state.has_depth) {
+            depth = depth_target_info(raster->depth, raster->clear);
+        }
+        const bool clear_depth_or_stencil = depth.texture != nullptr && raster->clear.pending();
+        if (raster_pass_ != nullptr && raster_color_ == color.texture &&
+            raster_depth_ == depth.texture && !clear_depth_or_stencil) {
+            ++render_passes_reused_;
+        } else {
+            end_raster_pass();
+            raster_pass_ = SDL_BeginGPURenderPass(command, &color, 1,
+                                               depth.texture != nullptr ? &depth : nullptr);
+            raster_color_ = color.texture;
+            raster_depth_ = depth.texture;
+            ++render_passes_started_;
+        }
+        auto* pass = raster_pass_;
+        const bool custom_viewport = raster != nullptr && raster->viewport.has_value();
+        const bool custom_scissor = raster != nullptr && raster->scissor.has_value();
+        if (!custom_viewport && has_custom_viewport_) {
+            const SDL_GPUViewport viewport{0, 0, static_cast<float>(target.width),
+                                           static_cast<float>(target.height), 0, 1};
+            SDL_SetGPUViewport(pass, &viewport);
+        }
+        if (!custom_scissor && has_custom_scissor_) {
+            const SDL_Rect scissor{0, 0, static_cast<int>(target.width),
+                                   static_cast<int>(target.height)};
+            SDL_SetGPUScissor(pass, &scissor);
+        }
+        has_custom_viewport_ = custom_viewport;
+        has_custom_scissor_ = custom_scissor;
+        if (raster != nullptr) {
+            if (raster->viewport) {
+                const auto& view = *raster->viewport;
+                const SDL_GPUViewport viewport{view.rect.x, view.rect.y, view.rect.w,
+                                                view.rect.h, view.min_depth, view.max_depth};
+                SDL_SetGPUViewport(pass, &viewport);
+            }
+            if (raster->scissor) {
+                const auto& clip = *raster->scissor;
+                const SDL_Rect scissor{clip.x, clip.y, clip.w, clip.h};
+                SDL_SetGPUScissor(pass, &scissor);
+            }
+            if (raster->state.stencil_test) {
+                SDL_SetGPUStencilReference(pass, raster->stencil_reference);
+            }
+        }
+        return pass;
+    }
+
+    SDL_GPUGraphicsPipeline* graphics_pipeline(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+        const LatteTranslation& translated,
+        std::span<const VertexStream> streams, const Raster* raster) {
+        const auto pipeline_key = std::pair{key, raster != nullptr
+            ? pack_raster_key(raster->state) : uint64_t{0}};
+        if (const auto found = pipelines_.find(pipeline_key);
+            found != pipelines_.end()) {
+            return found->second;
+        }
+        SDL_GPUShaderCreateInfo vertex_info{
+            translated.vertex_spirv.size() * sizeof(uint32_t),
+            reinterpret_cast<const uint8_t*>(translated.vertex_spirv.data()),
+            "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_VERTEX,
+            static_cast<uint32_t>(translated.vs_sampler_slots.size()), 0, 0, 1,
+            0};
+        SDL_GPUShaderCreateInfo fragment_info{
+            translated.fragment_spirv.size() * sizeof(uint32_t),
+            reinterpret_cast<const uint8_t*>(translated.fragment_spirv.data()),
+            "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_FRAGMENT,
+            static_cast<uint32_t>(translated.ps_sampler_slots.size()),
+            0, 0, 1, 0};
+#ifdef NWIIU_ENABLE_METAL
+        std::string vertex_msl, fragment_msl;
+        if (metal_) {
+            vertex_msl = msl::spirv_to_msl(translated.vertex_spirv,
+                                           msl::Stage::vertex,
+                                           vertex_info.num_samplers, true);
+            fragment_msl = msl::spirv_to_msl(translated.fragment_spirv,
+                                             msl::Stage::fragment,
+                                             fragment_info.num_samplers,
+                                             raster && raster->state.has_depth);
+            const auto set_msl = [](auto& info, const std::string& source) {
+                info.format = SDL_GPU_SHADERFORMAT_MSL;
+                info.entrypoint = "main0";
+                info.code = reinterpret_cast<const uint8_t*>(source.c_str());
+                info.code_size = source.size() + 1;
+            };
+            set_msl(vertex_info, vertex_msl);
+            set_msl(fragment_info, fragment_msl);
+        }
+#endif
+        auto* vertex = SDL_CreateGPUShader(device_, &vertex_info);
+        auto* fragment = SDL_CreateGPUShader(device_, &fragment_info);
+        if (vertex == nullptr || fragment == nullptr) {
+            SDL_ReleaseGPUShader(device_, vertex);
+            SDL_ReleaseGPUShader(device_, fragment);
+            fail("SDL_CreateGPUShader");
+        }
+        std::vector<SDL_GPUVertexBufferDescription> descriptions;
+        std::vector<SDL_GPUVertexAttribute> attributes;
+        descriptions.reserve(streams.size());
+        attributes.reserve(streams.size());
+        for (uint32_t slot = 0; slot < streams.size(); ++slot) {
+            descriptions.push_back({
+                slot, streams[slot].pitch,
+                streams[slot].per_instance ? SDL_GPU_VERTEXINPUTRATE_INSTANCE
+                                           : SDL_GPU_VERTEXINPUTRATE_VERTEX,
+                0});
+            attributes.push_back({streams[slot].location, slot,
+                                  streams[slot].format, 0});
+        }
+        // blend state from the Latte CB_BLEND0_CONTROL word carried in
+        // the pipeline key (bit31 = enabled). Cemu semantics: when separate
+        // alpha blend is off the alpha factors/op follow the color ones.
+        const auto latte_factor = [](uint32_t f) {
+            switch (f) {
+            case 0: return SDL_GPU_BLENDFACTOR_ZERO;
+            case 1: return SDL_GPU_BLENDFACTOR_ONE;
+            case 2: return SDL_GPU_BLENDFACTOR_SRC_COLOR;
+            case 3: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+            case 4: case 0xB: return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+            case 5: case 0xC: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+            case 6: return SDL_GPU_BLENDFACTOR_DST_ALPHA;
+            case 7: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
+            case 8: return SDL_GPU_BLENDFACTOR_DST_COLOR;
+            case 9: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
+            case 0xA: return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+            case 0xD: case 0x13: return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
+            case 0xE: case 0x14: return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
+            default: return SDL_GPU_BLENDFACTOR_ONE;
+            }
+        };
+        const auto latte_op = [](uint32_t f) {
+            switch (f) {
+            case 1: return SDL_GPU_BLENDOP_SUBTRACT;
+            case 2: return SDL_GPU_BLENDOP_MIN;
+            case 3: return SDL_GPU_BLENDOP_MAX;
+            case 4: return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+            default: return SDL_GPU_BLENDOP_ADD;
+            }
+        };
+        const uint32_t blend_word = std::get<2>(key);
+        const bool blend_on = (blend_word & 0x80000000u) != 0;
+        const uint32_t c_src = blend_word & 0x1F, c_op = (blend_word >> 5) & 7,
+                       c_dst = (blend_word >> 8) & 0x1F;
+        const bool separate = ((blend_word >> 29) & 1u) != 0;
+        const uint32_t a_src = separate ? (blend_word >> 16) & 0x1F : c_src,
+                       a_op = separate ? (blend_word >> 21) & 7 : c_op,
+                       a_dst = separate ? (blend_word >> 24) & 0x1F : c_dst;
+        SDL_GPUColorTargetDescription color{
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+            {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
+             latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
+             0, blend_on, false, 0, 0}};
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        info.vertex_shader = vertex;
+        info.fragment_shader = fragment;
+        info.vertex_input_state = {descriptions.data(),
+                                   static_cast<uint32_t>(descriptions.size()),
+                                   attributes.data(),
+                                   static_cast<uint32_t>(attributes.size())};
+        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+        info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
+        info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+        info.rasterizer_state.enable_depth_clip = true;
+        info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        info.target_info = {&color, 1, SDL_GPU_TEXTUREFORMAT_INVALID,
+                            false, 0, 0, 0};
+        if (raster != nullptr) {
+            const auto& state = raster->state;
+            color.blend_state.enable_color_write_mask = true;
+            color.blend_state.color_write_mask = state.color_mask;
+            info.rasterizer_state.cull_mode = state.cull == 1 ? SDL_GPU_CULLMODE_FRONT
+                : state.cull == 2 ? SDL_GPU_CULLMODE_BACK : SDL_GPU_CULLMODE_NONE;
+            info.rasterizer_state.front_face = state.front_cw
+                ? SDL_GPU_FRONTFACE_CLOCKWISE : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            if (state.has_depth) {
+                const auto stencil = [](const StencilFace& face) {
+                    return SDL_GPUStencilOpState{
+                        static_cast<SDL_GPUStencilOp>(sdl_stencil_op_value(face.fail)),
+                        static_cast<SDL_GPUStencilOp>(sdl_stencil_op_value(face.pass)),
+                        static_cast<SDL_GPUStencilOp>(sdl_stencil_op_value(face.zfail)),
+                        static_cast<SDL_GPUCompareOp>(sdl_compare_op_value(face.func)),
+                    };
+                };
+                auto& ds = info.depth_stencil_state;
+                ds.compare_op = static_cast<SDL_GPUCompareOp>(sdl_compare_op_value(state.depth_func));
+                ds.back_stencil_state = stencil(state.back);
+                ds.front_stencil_state = stencil(state.front);
+                ds.compare_mask = state.stencil_compare_mask;
+                ds.write_mask = state.stencil_write_mask;
+                ds.enable_depth_test = state.depth_test;
+                ds.enable_depth_write = state.depth_write;
+                ds.enable_stencil_test = state.stencil_test;
+                info.target_info.depth_stencil_format = depth_format_;
+                info.target_info.has_depth_stencil_target = true;
+            }
+        }
+        auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+        SDL_ReleaseGPUShader(device_, vertex);
+        SDL_ReleaseGPUShader(device_, fragment);
+        if (pipeline == nullptr) {
+            fail("SDL_CreateGPUGraphicsPipeline");
+        }
+        pipelines_.emplace(pipeline_key, pipeline);
+        return pipeline;
+    }
+
+    uint32_t batch_limit_{24};
+#ifdef NWIIU_ENABLE_METAL
+    bool metal_{};
+#endif
+    SDL_GPUDevice* device_{};
+    SDL_GPUSampler* sampler_{};
+    SDL_GPUSampler* depth_sampler_{};
+    SDL_GPUTextureFormat depth_format_{};
+    const bool resident_buffers_{raster_state_enabled(std::getenv("NWIIU_GPU_RESIDENT_BUFFERS"))};
+    const bool merge_render_passes_{raster_state_enabled(std::getenv("NWIIU_GPU_MERGE_PASSES"))};
+    SDL_GPURenderPass* raster_pass_{};
+    SDL_GPUTexture* raster_color_{};
+    SDL_GPUTexture* raster_depth_{};
+    bool has_custom_viewport_{}, has_custom_scissor_{};
+    uint64_t render_passes_started_{}, render_passes_reused_{};
+    std::list<uint64_t> geometry_lru_;
+    std::unordered_map<uint64_t, ResidentBuffer> geometry_cache_;
+    size_t geometry_resident_bytes_{};
+    uint64_t geometry_matches_{}, geometry_lookups_{}, geometry_reused_bytes_{};
+    std::map<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t>,
+             SDL_GPUGraphicsPipeline*>
+        pipelines_;
+};
+
+} // namespace nwii::runtime

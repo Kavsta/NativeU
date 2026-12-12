@@ -1,0 +1,116 @@
+# The MP10 bring-up branch uses a different executor and native block ABI.
+# Compile a consistent set of headers for both the generator and its runner.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
+find_package(Threads REQUIRED)
+function(mp10_files output component)
+    set(files)
+    foreach(file IN LISTS ARGN)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${component}/${file}")
+            list(APPEND files "${CMAKE_CURRENT_SOURCE_DIR}/${component}/${file}")
+        else()
+            list(APPEND files "${PROJECT_SOURCE_DIR}/${component}/${file}")
+        endif()
+    endforeach()
+    set(${output} ${files} PARENT_SCOPE)
+endfunction()
+
+mp10_files(files nWiiUAnalyzer
+    src/analysis.cpp
+    src/game_config.cpp
+    src/hash.cpp
+    src/manifest.cpp
+    src/rpx.cpp)
+add_library(nwiiu_analyzer STATIC ${files})
+set_target_properties(nwiiu_analyzer PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(nwiiu_analyzer PUBLIC nWiiUAnalyzer/include "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/include")
+target_link_libraries(nwiiu_analyzer PUBLIC OpenSSL::Crypto ZLIB::ZLIB)
+
+mp10_files(files nWiiURuntime
+    src/cafe_lzma.cpp
+    src/memory.cpp
+    src/execution_image.cpp
+    src/ppc_semantics.cpp
+    src/executor.cpp
+    src/cafe_runtime.cpp
+    src/cafe_zlib125.cpp
+    src/cafe_proc_ui.cpp
+    src/gx2_runtime.cpp
+    src/gx2r_resources.cpp
+    src/h264_runtime.cpp
+    src/latte_surface.cpp
+    src/latte_shader.cpp
+    src/cafe_coreinit.cpp
+    src/cafe_mp_tasks.cpp
+    src/cafe_dynamic_loader.cpp
+    src/dynamic_rpl.cpp
+    src/cafe_filesystem.cpp
+    src/cafe_olv.cpp
+    src/cafe_padscore.cpp
+    src/cafe_act.cpp
+    src/cafe_nfp.cpp
+    src/machine.cpp
+    src/machine_host_threads.cpp
+    src/native_hooks.cpp
+    src/patch_guard.cpp)
+add_library(nwiiu_runtime STATIC ${files})
+set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(nwiiu_runtime PUBLIC nWiiURuntime/include "${PROJECT_SOURCE_DIR}/nWiiURuntime/include")
+set(lzma "${PROJECT_SOURCE_DIR}/nWiiURuntime/third_party/lzma920")
+set_source_files_properties("${lzma}/LzmaDec.c" "${lzma}/Lzma2Dec.c" PROPERTIES LANGUAGE CXX)
+target_sources(nwiiu_runtime PRIVATE "${lzma}/LzmaDec.c" "${lzma}/Lzma2Dec.c")
+target_include_directories(nwiiu_runtime PRIVATE "${lzma}")
+target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC ZLIB::ZLIB Threads::Threads)
+if(APPLE)
+    option(NWIIU_ENABLE_METAL "Build the optional SPIRV-Cross Metal backend" OFF)
+    if(NWIIU_ENABLE_METAL)
+        # SPIRV-Cross (Apache-2.0): SPIR-V -> MSL for the Metal GPU backend.
+        find_path(SPIRV_CROSS_INCLUDE_DIR spirv_cross_c.h
+                  PATH_SUFFIXES spirv_cross REQUIRED)
+        set(SPIRV_CROSS_LIBS "")
+        foreach(lib spirv-cross-c spirv-cross-msl spirv-cross-glsl spirv-cross-hlsl spirv-cross-cpp
+                    spirv-cross-reflect spirv-cross-core)
+            find_library(SPVX_${lib} ${lib} REQUIRED)
+            list(APPEND SPIRV_CROSS_LIBS ${SPVX_${lib}})
+        endforeach()
+        mp10_files(msl nWiiURuntime src/msl_convert.cpp)
+        target_sources(nwiiu_runtime PRIVATE ${msl})
+        target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR})
+        target_link_libraries(nwiiu_runtime PUBLIC ${SPIRV_CROSS_LIBS})
+        target_compile_definitions(nwiiu_runtime PUBLIC NWIIU_ENABLE_METAL=1)
+    endif()
+    mp10_files(menu nWiiURuntime src/mac_audio_menu.cpp)
+    target_sources(nwiiu_runtime PRIVATE ${menu})
+    set_source_files_properties(${menu} PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
+    target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+endif()
+
+foreach(test IN ITEMS cafe_mp_tasks cafe_padscore dynamic_rpl cafe_nfp cafe_zlib125 cafe_coreinit machine executor memory_fast)
+    mp10_files(source nWiiURuntime tests/${test}_test.cpp)
+    add_executable(${test}_test ${source})
+    target_link_libraries(${test}_test PRIVATE nwiiu_runtime)
+    target_include_directories(${test}_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
+    add_test(NAME ${test}_test COMMAND ${test}_test)
+endforeach()
+
+mp10_files(files nWiiURecomp
+    src/native_generator.cpp
+    src/project_generator.cpp
+    src/recompile_cli.cpp
+    src/runner_cli.cpp
+    src/shader_corpus.cpp
+    src/shader_gfd.cpp
+    src/shader_identity.cpp
+    src/shader_sarc.cpp
+    src/shader_sharcfb.cpp
+    src/shader_walk.cpp
+    src/shader_yaz0.cpp)
+add_library(nwiiu_recomp STATIC ${files})
+set_target_properties(nwiiu_recomp PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(nwiiu_recomp PUBLIC nWiiURecomp/include "${PROJECT_SOURCE_DIR}/nWiiURecomp/include")
+target_link_libraries(nwiiu_recomp PUBLIC nwiiu_runtime OpenSSL::Crypto)
+mp10_files(cli nWiiURecomp src/recompile_main.cpp)
+add_executable(nwiiu-recompile ${cli})
+target_link_libraries(nwiiu-recompile PRIVATE nwiiu_recomp)
+set_target_properties(nwiiu-recompile PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/nWiiURecomp")

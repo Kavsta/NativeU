@@ -95,6 +95,25 @@ ExecutionImage make_image() {
     return image;
 }
 
+void test_offline_friends_lifecycle() {
+    auto image = make_image();
+    image.imports.emplace(kCapturedA + 0x100, nwii::runtime::ImportTarget{"nn_fp", "Initialize__Q2_2nn2fpFv"});
+    image.imports.emplace(kCapturedB + 0x100, nwii::runtime::ImportTarget{"nn_fp", "Finalize__Q2_2nn2fpFv"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    for (auto pc : {kCapturedA + 0x100, kCapturedB + 0x100}) {
+        CPUContext cpu{};
+        cpu.pc = pc;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0xffffffff;
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.pc == kReturn && cpu.gpr[3] == 0,
+                      "offline friends lifecycle returns success");
+    }
+}
+
 void test_lzma_dictionary_streams() {
     // Independent raw LZMA1 and LZMA2 streams produced with Python's lzma.
     constexpr uint8_t lzma1[] = {
@@ -1200,6 +1219,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_exact_routing_and_captured_state();
+    test_offline_friends_lifecycle();
     test_lzma_dictionary_streams();
     test_lzma_rejects_bad_calls_without_guest_writes();
     test_lzma_dictionary_limit_and_overlapping_input();

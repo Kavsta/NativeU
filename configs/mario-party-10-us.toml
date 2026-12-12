@@ -1,0 +1,10 @@
+project_name = "Mario Party 10 (USA)"
+output_dir = "export/mario-party-10"
+target_prefix = "mario-party-10"
+
+[target]
+product_code = "WUP-P-ABAE"
+title_id = "0005000010162D00"
+sha256 = "2ce4b4e50c5bf826ef8bb7c2166db242f9de590baf7fe7d5896f1367ec34b8c1"
+
+[hle_hooks]
