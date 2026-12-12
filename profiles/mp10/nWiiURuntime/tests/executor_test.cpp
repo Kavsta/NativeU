@@ -626,6 +626,94 @@ void test_missing_and_registered_hle_dispatch() {
     }
 }
 
+void test_dynamic_import_dispatch() {
+    // The first branch caches the interval containing its return address.
+    // Loading a module during the callback must make the new import visible
+    // immediately, even before the next scheduler quantum.
+    auto image = make_image({0x48000001, 0x60000000});
+    image.branch_overrides.emplace(kCode, kImport);
+    image.imports.emplace(kImport, nwii::runtime::ImportTarget{"loader", "Mount"});
+    Executor executor(image);
+    executor.register_hle(kImport, [&](CPUContext&, nwii::runtime::GuestMemory&) {
+        image.imports.emplace(kCode + 4,
+                              nwii::runtime::ImportTarget{"loaded", "Exit"});
+        executor.register_hle(kCode + 4, exit_hle);
+        return HleAction::return_to_lr;
+    });
+    CPUContext cpu;
+    cpu.pc = kCode;
+    const auto stop = executor.run(cpu, 2);
+    test::require(stop.category == StopCategory::guest_exit &&
+                      cpu.instruction_count == 1 && cpu.gpr[3] == 0x55,
+                  "import added inside an interpreted address gap");
+
+    ExecutionImage other;
+    Executor dispatch(other);
+    constexpr uint32_t second = kImport + 256;
+    other.imports.emplace(kImport, nwii::runtime::ImportTarget{"module", "A"});
+    other.imports.emplace(second, nwii::runtime::ImportTarget{"module", "B"});
+    // Two imports with identical low address bits alternate in one slice.
+    int calls = 0;
+    dispatch.register_hle(kImport, [&](CPUContext& c, nwii::runtime::GuestMemory&) {
+        c.lr = second;
+        return ++calls == 2 ? HleAction::exit : HleAction::return_to_lr;
+    });
+    dispatch.register_hle(second, [](CPUContext& c, nwii::runtime::GuestMemory&) {
+        c.gpr[4]++;
+        c.lr = kImport;
+        return HleAction::return_to_lr;
+    });
+    CPUContext collision;
+    collision.pc = kImport;
+    const auto result = dispatch.run(collision, 1);
+    test::require(result.category == StopCategory::guest_exit &&
+                      calls == 2 && collision.gpr[4] == 1,
+                  "colliding import slots resolve by full address");
+}
+
+void test_interpreted_pages() {
+    using nwii::runtime::GuestMemory;
+    using nwii::runtime::GmemMode;
+    using nwii::runtime::MemoryAccess;
+    ExecutionImage image;
+    image.memory = GuestMemory(GmemMode::fast);
+    image.memory.map(kCode, 4096, {false, false, true});
+    image.memory.map(kCode + 4096, 4096, {true, true, false});
+    constexpr auto last = kCode + 4092;
+    image.memory.patch32(last, d_form(14, 3, 3, 1));
+    Executor executor(image);
+    for (int i = 0; i < 2; ++i) {
+        CPUContext cpu;
+        cpu.pc = last;
+        const auto stop = executor.run(cpu, 2);
+        require_guest_fault(stop, "execute permission at page boundary");
+        test::require(cpu.gpr[3] == 1 && stop.pc == last + 4 &&
+                          stop.fault_access == MemoryAccess::execute &&
+                          stop.fault_width == 4 && stop.history_size == 1 &&
+                          stop.history[0] == last && stop.instruction_count == 1,
+                      "only the executable word was traced");
+    }
+    image.memory.patch32(last, 0);
+    CPUContext changed;
+    changed.pc = last;
+    const auto fault = executor.run(changed, 1);
+    require_guest_fault(fault, "patched invalid word must be decoded again");
+    test::require(fault.raw_instruction == 0 && changed.gpr[3] == 0,
+                  "same address with a different instruction");
+
+    image.memory.patch32(kCode, 0x48000000);
+    CPUContext loop;
+    loop.pc = kCode;
+    const auto stop = executor.run(loop, 50);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      stop.instruction_count == 50 && stop.history_size == 32,
+                  "cached branches retain the budget and history");
+    image.branch_overrides.emplace(kCode, last);
+    const auto redirected = executor.run_slice(loop, 51);
+    test::require(redirected.category == SliceCategory::quantum && loop.pc == last,
+                  "a new slice sees a new branch relocation");
+}
+
 void test_slice_boundaries() {
     {
         auto image = make_image({0x38630001});
@@ -2229,6 +2317,8 @@ int main() {
     test_branch_override();
     test_stops_and_failed_instruction_accounting();
     test_missing_and_registered_hle_dispatch();
+    test_dynamic_import_dispatch();
+    test_interpreted_pages();
     test_slice_boundaries();
     test_dispatch_precedence_and_native_thunks();
     test_budget_and_history_ring();

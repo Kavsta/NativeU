@@ -1,5 +1,6 @@
 #include "runtime/async_render.h"
 #include "runtime/gx2_vertex_cache.h"
+#include "runtime/gx2_text_mask.h"
 #include "runtime/shader_word_memo.h"
 #include "test_support.h"
 
@@ -44,7 +45,31 @@ static void check_geometry(GmemMode mode) {
     test::require(!read_gx2_bulk(render, 0xFFFFFFFE, 4, scratch), "wrapped read falls back");
 }
 
+static void check_text_mask() {
+    Gx2TextMask mask;
+    std::array<uint8_t, 6> glyphs{1, 2, 99, 3, 4, 99};
+    test::require(Gx2TextMask::supports(1, 1, 0x05050500u) &&
+                      !Gx2TextMask::supports(1, 2, 0x05050500u) &&
+                      !Gx2TextMask::supports(1, 1, 0x00010203u),
+                  "only linear white alpha masks use this path");
+    test::require(!mask.checked(0), "initial mask needs an upload");
+    mask.remember(0, glyphs);
+    test::require(mask.checked(0) && !mask.checked(1) && mask.matches(glyphs),
+                  "recheck once per frame, skip identical uploads");
+    mask.reuse(1);
+    glyphs[3] = 87;
+    test::require(mask.checked(1) && !mask.matches(glyphs),
+                  "same descriptor with a rewritten glyph needs a new upload");
+    const auto rgba = Gx2TextMask::expand(glyphs, 2, 2, 3);
+    test::require(rgba == std::vector<uint8_t>{255,255,255,1, 255,255,255,2,
+                                               255,255,255,87, 255,255,255,4},
+                  "respect the row pitch and replicate white");
+    test::require(Gx2TextMask::expand(glyphs, 2, 3, 3).empty(),
+                  "short source is rejected");
+}
+
 int main() {
+    check_text_mask();
     check_geometry(GmemMode::legacy);
     check_geometry(GmemMode::fast);
     std::array<uint8_t, 8> code{};

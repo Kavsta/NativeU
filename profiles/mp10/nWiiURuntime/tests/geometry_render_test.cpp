@@ -140,6 +140,30 @@ void main() { color = texture(image0, vec2(0.5)); }
         }
         gpu.release(texture);
     }
+    // A single image, sampled beyond the right edge. Repeating must
+    // return the left red texel, clamping must keep the right green one.
+    // Change the sampler without changing the texture or pipeline key.
+    shader.fragment_glsl = R"(#version 450
+layout(location=0) out vec4 color;
+layout(set=2,binding=0) uniform sampler2D image0;
+void main() { color = texture(image0, vec2(1.25, 0.5)); }
+)";
+    shader.fragment_spirv = compile_latte_stage(shader.fragment_glsl, false);
+    constexpr std::array<uint8_t, 8> pair{255, 0, 0, 255, 0, 255, 0, 255};
+    auto strip = gpu.create_texture(2, 1, pair);
+    for (const auto mode : {SamplerClamp::wrap, SamplerClamp::clamp_last,
+                            SamplerClamp::mirror, SamplerClamp::wrap}) {
+        strip.sampler = gpu.pixel_sampler(static_cast<uint32_t>(mode));
+        gpu.clear(target, {0, 0, 0, 0});
+        gpu.draw({3, 5, 0}, shader, target, std::span(&stream, 1), indices,
+                 uniforms, uniforms, {}, std::span(&strip, 1));
+        const auto pixels = gpu.download(target);
+        const bool wrap = mode == SamplerClamp::wrap;
+        test::require(pixels.size() == 64 && pixels[0] == (wrap ? 255 : 0) &&
+                          pixels[1] == (wrap ? 0 : 255),
+                      "each draw must use its bound sampler on a shared image");
+    }
+    gpu.release(strip);
     gpu.release(target);
 }
 } // namespace

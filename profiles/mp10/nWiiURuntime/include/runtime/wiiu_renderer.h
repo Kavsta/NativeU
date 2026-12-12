@@ -5,11 +5,14 @@
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_vertex_cache.h"
+#include "runtime/gx2_text_mask.h"
 #include "runtime/shader_word_memo.h"
 #include "runtime/latte_shader.h"
+#include "runtime/latte_tiling.h"
 #include "runtime/wiiu_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/mac_audio_menu.h"
+#include "runtime/mac_play_activity.h"
 #include "runtime/scan_async.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
@@ -91,6 +94,7 @@ public:
             fail("SDL audio");
         }
         gpu_ = std::make_unique<WiiUGpu>();
+        play_activity_.begin();
         cafe_.set_vpad_buttons(0);
         if (const char* remote = NWII_CACHED_GETENV("NWIIU_VIRTUAL_WIIMOTE");
             remote != nullptr && std::string_view(remote) == "1") {
@@ -374,45 +378,11 @@ private:
     static uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t pitch,
                                  uint32_t mode, uint32_t swizzle,
                                  uint32_t bytes_per_element) {
-        if (mode != 2 && mode != 4) {
-            return (y * pitch + x) * bytes_per_element;
-        }
-        const uint32_t x0 = x & 1u;
-        const uint32_t x1 = (x >> 1) & 1u;
-        const uint32_t x2 = (x >> 2) & 1u;
-        const uint32_t y0 = y & 1u;
-        const uint32_t y1 = (y >> 1) & 1u;
-        const uint32_t y2 = (y >> 2) & 1u;
-        uint32_t pixel_index;
-        if (bytes_per_element == 8) {
-            pixel_index = x0 | (y0 << 1) | (x1 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        } else if (bytes_per_element == 16) {
-            pixel_index = y0 | (x0 << 1) | (x1 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        } else {
-            pixel_index = x0 | (x1 << 1) | (y0 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        }
-        if (mode == 2) {
-            const uint32_t micro_tile =
-                ((x >> 3) + (pitch >> 3) * (y >> 3)) *
-                (64u * bytes_per_element);
-            return micro_tile + pixel_index * bytes_per_element;
-        }
-        const uint32_t pipe = ((y >> 3) ^ (x >> 3)) & 1u;
-        const uint32_t bank =
-            (((y >> 5) ^ (x >> 3)) & 1u) |
-            ((((y >> 4) ^ (x >> 4)) & 1u) << 1);
-        const uint32_t bank_pipe =
-            (pipe + 2u * bank) ^ ((swizzle >> 8) & 7u);
-        const uint32_t macro_tile =
-            (512u * bytes_per_element) *
-            ((x >> 5) + (pitch >> 5) * (y >> 4));
-        const uint32_t total =
-            pixel_index * bytes_per_element + (macro_tile >> 3);
-        return ((total & ~0xFFu) << 3) | ((bank_pipe >> 1) << 9) |
-               ((bank_pipe & 1u) << 8) | (total & 0xFFu);
+        return latte::tile_legacy()
+                   ? latte::legacy_renderer_offset(x, y, pitch, mode, swizzle,
+                                                   bytes_per_element)
+                   : latte::tiled_offset(x, y, pitch, mode, swizzle,
+                                         bytes_per_element);
     }
 
     static std::array<uint8_t, 4> rgb565(uint16_t value) {
@@ -1515,6 +1485,35 @@ private:
             return gpu_null_texture();
         }
         const auto key = texture_key(value);
+        if (Gx2TextMask::supports(value.format, value.mode, value.component_map)) {
+            auto& mask = text_masks_[key];
+            const auto cached = gpu_textures_.find(key);
+            if (cached != gpu_textures_.end() && mask.checked(swap_count_)) {
+                return cached->second;
+            }
+            const uint64_t size = value.height
+                ? uint64_t{value.height - 1} * value.pitch + value.width : 0;
+            if (size && size <= value.image_size && value.pitch >= value.width) {
+                const auto raw = read_gx2_bulk(mem_, value.image, size, text_scratch_);
+                if (raw) {
+                    if (cached != gpu_textures_.end() && mask.matches(raw.bytes)) {
+                        mask.reuse(swap_count_);
+                        return cached->second;
+                    }
+                    const auto pixels = Gx2TextMask::expand(
+                        raw.bytes, value.width, value.height, value.pitch);
+                    auto texture = cached;
+                    if (texture == gpu_textures_.end()) {
+                        texture = gpu_textures_.emplace(key, gpu_->create_texture(
+                            value.width, value.height, pixels)).first;
+                    } else {
+                        gpu_->upload(texture->second, pixels);
+                    }
+                    mask.remember(swap_count_, raw.bytes);
+                    return texture->second;
+                }
+            }
+        }
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
             if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
@@ -2101,6 +2100,12 @@ private:
             try {
                 sampled.push_back(gpu_sampled_texture(
                     state.pixel_texture_addresses[slot], output_key, depth_attachment));
+                // Samplers belong to slots, not image cache entries. Only
+                // change the per-draw copy, even for a shared texture.
+                if (slot < state.pixel_sampler_addresses.size() &&
+                    state.pixel_sampler_addresses[slot] && !sampled.back().depth) {
+                    sampled.back().sampler = gpu_->pixel_sampler(state.pixel_sampler_word0[slot]);
+                }
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
@@ -3114,6 +3119,9 @@ private:
     void swap(const Gx2State& state) {
         ++swap_count_;
         if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
+            std::fprintf(stderr, "MP10-HOST %llu %d\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         SDL_GetKeyboardFocus() == window_ ? 1 : 0);
             std::fprintf(stderr, "SWAP-TIMING swap=%llu ns=%llu draws=%llu\n",
                          static_cast<unsigned long long>(swap_count_),
                          static_cast<unsigned long long>(SDL_GetTicksNS()),
@@ -3571,9 +3579,9 @@ private:
         const bool swap = event == Gx2Event::swap_scan_buffers;
         if (swap) {
             command->invalidates = gx2_.take_texture_invalidates();
-            // Only the software path's cache (textures_) is evicted by
-            // invalidates; the GPU texture cache never is. Re-copy only keys
-            // the software path has decoded.
+            // Snapshot the next frame's first mask sample even if the guest
+            // kept its descriptor. The render thread compares those bytes
+            // with the previous upload. Other GPU textures stay resident.
             std::set<TextureKey> software;
             {
                 std::lock_guard lock(async_mutex_);
@@ -3581,6 +3589,11 @@ private:
             }
             for (auto it = async_known_textures_.begin();
                  it != async_known_textures_.end();) {
+                if (Gx2TextMask::supports(std::get<3>(it->first),
+                                          std::get<5>(it->first), it->second)) {
+                    it = async_known_textures_.erase(it);
+                    continue;
+                }
                 if (!software.count(*it)) {
                     ++it;
                     continue;
@@ -3776,6 +3789,7 @@ private:
     SDL_AudioStream* audio_{};
     bool virtual_remote_enabled_{};
     bool tv_presented_{};
+    MacPlayActivity play_activity_;
     MacAudioMenu audio_menu_;
     std::unique_ptr<WiiUGpu> gpu_;
     WiiUGpu::Texture gpu_null_texture_;
@@ -3788,6 +3802,8 @@ private:
     std::map<TargetKey, DepthTarget> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
+    std::map<TextureKey, Gx2TextMask> text_masks_;
+    std::vector<uint8_t> text_scratch_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;

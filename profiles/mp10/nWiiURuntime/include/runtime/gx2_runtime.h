@@ -194,6 +194,8 @@ struct Gx2State {
     uint64_t draw_count{};
     Gx2DrawState last_draw;
     std::array<uint32_t, 18> pixel_sampler_addresses{};
+    // The guest may immediately reuse its descriptor for the next slot.
+    std::array<uint32_t, 18> pixel_sampler_word0{};
     Gx2InvalidateState last_invalidate;
 
     bool operator==(const Gx2State&) const = default;

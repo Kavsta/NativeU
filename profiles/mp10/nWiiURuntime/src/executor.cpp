@@ -5,6 +5,8 @@
 #include "runtime/ppc_semantics.h"
 
 #include <algorithm>
+#include <array>
+#include <iterator>
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
@@ -1404,6 +1406,47 @@ ExecutionSlice Executor::run_slice(
             }
         }
     };
+    // RPL code can spend a whole quantum between two import addresses.
+    // Cache that exact interval, including the gap after the last import.
+    // Dynamic loading adds bindings during HLE calls. Never carry an interval
+    // or a binding across a change in table size or across slices.
+    uint64_t gap_begin = 0, gap_end = 0;
+    size_t binding_count = image_.imports.size();
+    struct Binding {
+        uint32_t pc;
+        const ImportTarget* target;
+        const HleHandler* handler;
+    };
+    std::array<Binding, 64> bindings;
+    uint64_t valid = 0;
+    const auto lookup = [&](uint32_t pc) -> const Binding* {
+        if (binding_count != image_.imports.size()) [[unlikely]] {
+            gap_end = 0;
+            valid = 0;
+            binding_count = image_.imports.size();
+        }
+        if (pc >= gap_begin && pc < gap_end) return nullptr;
+        const size_t slot = (pc >> 2) & (bindings.size() - 1);
+        const uint64_t bit = uint64_t{1} << slot;
+        auto& entry = bindings[slot];
+        if ((valid & bit) && entry.pc == pc) return &entry;
+        const auto it = image_.imports.lower_bound(pc);
+        if (it == image_.imports.end() || it->first != pc) {
+            gap_begin = it == image_.imports.begin()
+                            ? 0 : uint64_t{std::prev(it)->first} + 1;
+            gap_end = it == image_.imports.end()
+                          ? (uint64_t{1} << 32) : it->first;
+            return nullptr;
+        }
+        // Both maps are append-only while executing. std::map insertion
+        // preserves pointers. Missing handlers must be looked up again.
+        const auto hle = hle_handlers_.find(pc);
+        entry = {pc, &it->second,
+                 hle == hle_handlers_.end() ? nullptr : &hle->second};
+        if (entry.handler) valid |= bit;
+        else valid &= ~bit;
+        return &entry;
+    };
     while (true) {
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
@@ -1498,10 +1541,10 @@ ExecutionSlice Executor::run_slice(
             ++counts.fallbacks;
         }
 
-        const auto import = image_.imports.find(cpu.pc);
-        if (import != image_.imports.end()) {
-            if (import->second.guest_target != 0) {
-                const uint32_t target = import->second.guest_target;
+        if (const auto* binding = lookup(cpu.pc)) {
+            const auto& target_info = *binding->target;
+            if (target_info.guest_target != 0) {
+                const uint32_t target = target_info.guest_target;
                 if (image_.imports.contains(target) || (target & 3u) != 0) {
                     return terminal(make_guest_fault_stop(
                         GuestFault("invalid guest import target", target, 4,
@@ -1512,12 +1555,12 @@ ExecutionSlice Executor::run_slice(
                 cpu.pc = target;
                 continue;
             }
-            const auto handler = hle_handlers_.find(cpu.pc);
-            if (handler == hle_handlers_.end()) {
+            const auto* handler = binding->handler;
+            if (handler == nullptr) {
                 auto stop = make_stop(StopCategory::missing_hle,
                                       "unimplemented Cafe import", cpu);
-                stop.module = import->second.module;
-                stop.symbol = import->second.symbol;
+                stop.module = target_info.module;
+                stop.symbol = target_info.symbol;
                 std::copy_n(cpu.gpr.begin() + 3, stop.argument_gprs.size(),
                             stop.argument_gprs.begin());
                 return terminal(std::move(stop));
@@ -1553,7 +1596,7 @@ ExecutionSlice Executor::run_slice(
                     };
                     static Counts counts;
                     const std::string key =
-                        import->second.module + "::" + import->second.symbol;
+                        target_info.module + "::" + target_info.symbol;
                     if (counts.map[key]++ == 0) {
                         std::fprintf(stderr, "IMPFIRST %s thread=%u lr=%08X insn=%llu\n",
                                      key.c_str(), active_thread, cpu.lr,
@@ -1562,10 +1605,10 @@ ExecutionSlice Executor::run_slice(
                 }
             }
             const size_t trace_slot =
-                trace_enter(cpu.pc, active_thread, import->second);
+                trace_enter(cpu.pc, active_thread, target_info);
             HleAction action;
             try {
-                action = handler->second(cpu, image_.memory);
+                action = (*handler)(cpu, image_.memory);
             } catch (const GuestFault& fault) {
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));

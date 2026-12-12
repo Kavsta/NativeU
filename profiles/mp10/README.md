@@ -83,16 +83,33 @@ BC3), then applies the requested transfer function when the TV or GamePad
 scan buffer differs from the source. TV screenshots ignore the guest alpha
 channel, as the actual display does. Intermediate render targets retain alpha.
 
+The renderer captures the GX2 pixel sampler when it is bound. It uses the
+requested U/V wrap modes and minification and magnification filters on each
+color texture. Border sampling uses clamp-to-edge, and mirror-once uses
+mirrored repeat. The current texture path exposes a single mip level.
+Linear R8 text masks are checked against their guest bytes on first use each
+frame. This prevents stale letters when a menu reuses its font storage.
+
+The CPU dispatcher caches resolved imports and an interval containing no
+imports for one execution slice. Adding bindings while loading a module
+invalidates the lookup cache. Diagnostic tracing and instruction budgets
+still apply.
+
+On macOS the interactive player holds a user-initiated activity until it
+closes, including when another app has focus. The activity permits idle
+system sleep. The OS still controls scheduling under load.
+
 The following environment overrides are useful for local comparisons.
 
 | Setting | Effect |
 |---|---|
+| `NWIIU_MP10_ACTIVITY=0` | Disable the macOS activity request for a background comparison. |
 | `NWIIU_MP10_PREWARM=0` | Disable shader journal reads and writes and background preparation. |
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
 | `NWIIU_SCHED_INDEX=verify` | Cross-check ready and sleeping threads and scan for missed waiters. |
-| `NWIIU_SWAP_TIMINGS=1` | Log the swap number, monotonic timestamp in nanoseconds and cumulative draw count. |
+| `NWIIU_SWAP_TIMINGS=1` | Log the swap number, timestamp in nanoseconds, draw count and keyboard focus. |
 
 For performance tests, subtract adjacent timestamps and draw counts. Match
 the camera and draw sequence before comparing runs. A swap measures the
@@ -102,5 +119,5 @@ It does not measure GPU execution time in isolation.
 To include the offscreen Metal test, run
 `NWIIU_GPU_RENDER_TEST=1 ctest --test-dir build/test-mp10 --output-on-failure`.
 It checks buffer replacement and eviction against uncached rendering, then
-verifies linear and sRGB texture sampling, scan output conversion, warm
+verifies address modes on a shared image, linear and sRGB texture sampling, scan output conversion, warm
 relaunch and recovery from a truncated stage journal.

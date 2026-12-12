@@ -79,9 +79,9 @@ if(APPLE)
         target_link_libraries(nwiiu_runtime PUBLIC ${SPIRV_CROSS_LIBS})
         target_compile_definitions(nwiiu_runtime PUBLIC NWIIU_ENABLE_METAL=1)
     endif()
-    mp10_files(menu nWiiURuntime src/mac_audio_menu.cpp)
-    target_sources(nwiiu_runtime PRIVATE ${menu})
-    set_source_files_properties(${menu} PROPERTIES
+    mp10_files(mac_sources nWiiURuntime src/mac_audio_menu.cpp src/mac_play_activity.cpp)
+    target_sources(nwiiu_runtime PRIVATE ${mac_sources})
+    set_source_files_properties(${mac_sources} PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
 endif()

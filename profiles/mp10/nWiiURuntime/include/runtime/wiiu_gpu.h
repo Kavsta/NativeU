@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/gx2_raster_state.h"
+#include "runtime/gx2_sampler.h"
 #include "runtime/latte_shader.h"
 
 #ifdef NWIIU_ENABLE_METAL
@@ -34,6 +35,7 @@ public:
         uint32_t height{};
         bool depth{};
         uint32_t component_map{0x00010203u};
+        SDL_GPUSampler* sampler{};
     };
 
     struct Raster {
@@ -158,6 +160,9 @@ public:
         for (const auto& [hash, buffer] : geometry_cache_) {
             SDL_ReleaseGPUBuffer(device_, buffer.handle);
         }
+        for (auto* sampler : pixel_samplers_) {
+            if (sampler) SDL_ReleaseGPUSampler(device_, sampler);
+        }
         SDL_ReleaseGPUSampler(device_, depth_sampler_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
@@ -186,6 +191,36 @@ public:
         if (!pixels.empty()) {
             upload(result, pixels);
         }
+        return result;
+    }
+
+    // Textures are 2D and have a single mip level. Share the 3 x 3
+    // address mode pairs and 2 x 2 min/mag filters across all texture views.
+    SDL_GPUSampler* pixel_sampler(uint32_t word0) {
+        const auto desc = decode_gx2_sampler(word0, 0, 0);
+        const auto u = sampler_address(desc.clamp_x);
+        const auto v = sampler_address(desc.clamp_y);
+        const size_t key = (static_cast<size_t>(u) * 3 + static_cast<size_t>(v)) * 4 +
+                           (desc.min_linear ? 2 : 0) + (desc.mag_linear ? 1 : 0);
+        auto& result = pixel_samplers_[key];
+        if (result) return result;
+        const auto address = [](SamplerAddress mode) {
+            switch (mode) {
+            case SamplerAddress::repeat: return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+            case SamplerAddress::mirrored_repeat:
+                return SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
+            default: return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            }
+        };
+        SDL_GPUSamplerCreateInfo info{};
+        info.address_mode_u = address(u);
+        info.address_mode_v = address(v);
+        info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+        info.min_filter = desc.min_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        info.mag_filter = desc.mag_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        info.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        result = SDL_CreateGPUSampler(device_, &info);
+        if (!result) fail("SDL_CreateGPUSampler pixel");
         return result;
     }
 
@@ -760,7 +795,8 @@ private:
     }
 
     SDL_GPUTextureSamplerBinding sample_binding(Texture texture) const {
-        return {texture.handle, texture.depth ? depth_sampler_ : sampler_};
+        auto* color_sampler = texture.sampler ? texture.sampler : sampler_;
+        return {texture.handle, texture.depth ? depth_sampler_ : color_sampler};
     }
 
     static SDL_GPUDepthStencilTargetInfo depth_target_info(
@@ -1012,6 +1048,7 @@ private:
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};
     SDL_GPUSampler* depth_sampler_{};
+    std::array<SDL_GPUSampler*, 36> pixel_samplers_{};
     SDL_GPUTextureFormat depth_format_{};
     const bool resident_buffers_{raster_state_enabled(std::getenv("NWIIU_GPU_RESIDENT_BUFFERS"))};
     const bool merge_render_passes_{raster_state_enabled(std::getenv("NWIIU_GPU_MERGE_PASSES"))};

@@ -2907,6 +2907,7 @@ runtime.register_handler(
             }
             memory_.validate_range(cpu.gpr[3], 0x0C, cpu.pc,
                                    MemoryAccess::read);
+            state_.pixel_sampler_word0[id] = read_be32(memory_, cpu.gpr[3], cpu.pc);
             state_.pixel_sampler_addresses[id] = cpu.gpr[3];
             return HleAction::return_to_lr;
         });
