@@ -138,12 +138,12 @@ CafeCoreinit::CafeCoreinit(
                    {abi::kFgHeap,
                     {abi::kFgHeap, abi::kFgStart, abi::kFgEnd,
                      abi::kFgStart, abi::kFgEnd, 0}}},
-      expanded_heaps_{{abi::kMem2Heap,
-                       {abi::kMem2Heap,
-                        abi::kMem2Start,
+      expanded_heaps_{{image_.mem2_heap_base,
+                       {image_.mem2_heap_base,
+                        image_.mem2_heap_start(),
                         abi::kMem2End,
-                        {{abi::kMem2Start,
-                          abi::kMem2End - abi::kMem2Start}},
+                        {{image_.mem2_heap_start(),
+                          abi::kMem2End - image_.mem2_heap_start()}},
                         {},
                         0,
                         false}}} {
@@ -153,9 +153,9 @@ CafeCoreinit::CafeCoreinit(
         abi_gate != nullptr && abi_gate[0] != '\0') {
         pair_abi_ = envparse::flag(abi_gate);
     }
-    constexpr std::array ranges{
+    const std::array ranges{
         std::pair{abi::kCafeSystemStart, abi::kCafeSystemEnd},
-        std::pair{abi::kMem2Heap, abi::kMem2End},
+        std::pair{image_.mem2_heap_base, abi::kMem2End},
         std::pair{abi::kFgHeap, abi::kFgEnd},
         std::pair{abi::kMem1Heap, abi::kMem1End},
     };
@@ -380,7 +380,7 @@ uint32_t CafeCoreinit::base_heap(uint32_t type, uint32_t pc) const {
     case 0:
         return abi::kMem1Heap;
     case 1:
-        return abi::kMem2Heap;
+        return image_.mem2_heap_base;
     case 8:
         return abi::kFgHeap;
     default:
@@ -3541,7 +3541,7 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "MEMAllocFromDefaultHeap",
         [this](CPUContext& cpu, GuestMemory&) {
-            cpu.gpr[3] = allocate_expanded(abi::kMem2Heap, cpu.gpr[3], 8,
+            cpu.gpr[3] = allocate_expanded(image_.mem2_heap_base, cpu.gpr[3], 8,
                                            cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -3549,14 +3549,14 @@ runtime.register_handler(
         "coreinit", "MEMAllocFromDefaultHeapEx",
         [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = allocate_expanded(
-                abi::kMem2Heap, cpu.gpr[3], static_cast<int32_t>(cpu.gpr[4]),
+                image_.mem2_heap_base, cpu.gpr[3], static_cast<int32_t>(cpu.gpr[4]),
                 cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "MEMFreeToDefaultHeap",
         [this](CPUContext& cpu, GuestMemory&) {
-            free_expanded(abi::kMem2Heap, cpu.gpr[3], cpu.pc);
+            free_expanded(image_.mem2_heap_base, cpu.gpr[3], cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3934,7 +3934,7 @@ runtime.register_handler(
             memory.validate(cpu.gpr[6], 4, cpu.pc, MemoryAccess::write);
             if (shared_font_address_ == 0) {
                 shared_font_address_ = allocate_expanded(
-                    abi::kMem2Heap, static_cast<uint32_t>(shared_font_.size()),
+                    image_.mem2_heap_base, static_cast<uint32_t>(shared_font_.size()),
                     64, cpu.pc);
                 for (size_t index = 0; index < shared_font_.size(); ++index) {
                     memory.write8(
@@ -5275,7 +5275,7 @@ runtime.register_handler(
                       abi::kOsMutexSize, cpu.pc);
             }
             mutexes_.erase(address);
-            free_expanded(abi::kMem2Heap, address, cpu.pc);
+            free_expanded(image_.mem2_heap_base, address, cpu.pc);
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             memory.write32(pointer, 0, cpu.pc);
             return HleAction::return_to_lr;
@@ -5290,9 +5290,9 @@ runtime.register_handler(
             }
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             const uint32_t address = allocate_expanded(
-                abi::kMem2Heap, abi::kOsMutexSize, 8, cpu.pc);
+                image_.mem2_heap_base, abi::kOsMutexSize, 8, cpu.pc);
             if (address == 0) {
-                fault("GHS mutex heap exhausted", abi::kMem2Heap, 4,
+                fault("GHS mutex heap exhausted", image_.mem2_heap_base, 4,
                       cpu.pc);
             }
             init_mutex(address, cpu.pc);

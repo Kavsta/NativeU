@@ -531,7 +531,7 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
-            locked_cache_ = allocate_expanded(abi::kMem2Heap,
+            locked_cache_ = allocate_expanded(image_.mem2_heap_base,
                                               kLockedCacheSize, 32, cpu.pc);
             cpu.gpr[3] = locked_cache_;
             return HleAction::return_to_lr;
@@ -539,7 +539,7 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "coreinit", "LCDealloc", [this](CPUContext& cpu, GuestMemory&) {
             if (locked_cache_ != 0) {
-                free_expanded(abi::kMem2Heap, locked_cache_, cpu.pc);
+                free_expanded(image_.mem2_heap_base, locked_cache_, cpu.pc);
                 locked_cache_ = 0;
             }
             return HleAction::return_to_lr;

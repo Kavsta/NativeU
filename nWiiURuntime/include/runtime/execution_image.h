@@ -1,6 +1,7 @@
 #pragma once
 
 #include "nwiiu/analyzer/rpx.h"
+#include "runtime/cafe_abi.h"
 #include "runtime/cpu_context.h"
 #include "runtime/memory.h"
 
@@ -23,6 +24,10 @@ struct ExecutionImage {
     uint32_t sda2_base{};
     std::map<uint32_t, uint32_t> branch_overrides;
     std::map<uint32_t, ImportTarget> imports;
+    uint32_t mem2_heap_base{abi::kMem2Heap};
+    uint32_t mem2_heap_start() const {
+        return mem2_heap_base + abi::kMem2HeapHeaderSize;
+    }
 };
 
 ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx);

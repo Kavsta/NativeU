@@ -376,8 +376,12 @@ void test_exact_import_registration() {
                   "unimplemented imports stay hidden");
 }
 
-void test_default_heap_data_import_handlers() {
+void test_default_heap_data_import_handlers(uint32_t occupied) {
     auto image = make_image();
+    if (occupied) {
+        image.memory.map(abi::kMem2Heap, occupied, {true, true, false});
+        image.mem2_heap_base += occupied;
+    }
     constexpr uint32_t alloc = kImportBase;
     constexpr uint32_t alloc_ex = kImportBase + 4;
     constexpr uint32_t free = kImportBase + 8;
@@ -399,7 +403,7 @@ void test_default_heap_data_import_handlers() {
     invoke(machine, alloc_ex, {0x20, 0x100});
     const uint32_t aligned = machine.main_context().gpr[3];
     test::require(
-        first == ((abi::kMem2Start + 7) & ~uint32_t{7}) &&
+        first == ((abi::kMem2Start + occupied + 7) & ~uint32_t{7}) &&
             (aligned & 0xFF) == 0,
         "default heap uses MEM2 and honors explicit alignment");
     invoke(machine, free, {first});
@@ -2846,7 +2850,8 @@ int main() {
     test_sparse_cafe_memory_and_collision();
     test_frame_and_expanded_heaps();
     test_exact_import_registration();
-    test_default_heap_data_import_handlers();
+    test_default_heap_data_import_handlers(0);
+    test_default_heap_data_import_handlers(0x2000);
     test_thread_time_exception_and_debug_handlers();
     test_ghs_file_lock_pointer();
     test_iob_import_tail_past_section_end();

@@ -136,6 +136,21 @@ void test_relocated_export_table_permissions() {
 
 int main() {
     test_relocated_export_table_permissions();
+    {
+        namespace abi = nwii::runtime::abi;
+        auto rpx = make_rpx();
+        test::require(nwii::runtime::make_execution_image(rpx).mem2_heap_base ==
+                          abi::kMem2Heap, "small images keep the default heap");
+        auto& bss = rpx.sections.at(2);
+        bss.address = abi::kMem2Heap - 16;
+        auto larger = nwii::runtime::make_execution_image(rpx);
+        test::require(larger.mem2_heap_base == abi::kMem2Heap + 0x1000 &&
+                          larger.mem2_heap_start() == abi::kMem2Start + 0x1000,
+                      "MEM2 heap follows the last occupied page");
+        bss.address = abi::kMem2End - 32;
+        require_invalid(rpx, "RPX leaves no room for the MEM2 heap",
+                        "reject an image consuming the entire heap");
+    }
     auto image = nwii::runtime::make_execution_image(make_rpx());
     test::require(image.memory.read32(kData, 0) == kTarget,
                   "ADDR32 materialized");

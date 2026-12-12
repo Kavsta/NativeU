@@ -80,6 +80,18 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
         if (!is_mapped_section(section)) {
             continue;
         }
+        // Large RPX data sections can extend past the conventional MEM2 base.
+        // Leave every mapped section intact and begin the heap on a fresh page.
+        const uint64_t section_end =
+            uint64_t{section.address} + section.decompressed_size;
+        if (section.address < abi::kMem2End && section_end > image.mem2_heap_base) {
+            const uint64_t next_page =
+                (section_end + kPageSize - 1) & ~uint64_t{kPageSize - 1};
+            if (next_page >= abi::kMem2End) {
+                throw std::runtime_error("RPX leaves no room for the MEM2 heap");
+            }
+            image.mem2_heap_base = static_cast<uint32_t>(next_page);
+        }
         // The execute flag on an export table identifies function exports.
         const bool export_table = section.type == nwiiu::analyzer::kShtRplExports;
         const MemoryPermissions permissions{

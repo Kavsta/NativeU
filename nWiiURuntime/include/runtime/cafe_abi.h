@@ -36,7 +36,8 @@ constexpr uint32_t kGhsErrno = kGhsFlocks + kGhsIobCount * sizeof(uint32_t);
 
 constexpr uint32_t kMem1Start = 0xF400004C;
 constexpr uint32_t kMem1End = 0xF6000000;
-constexpr uint32_t kMem2Start = 0x10520054;
+constexpr uint32_t kMem2HeapHeaderSize = 0x54;
+constexpr uint32_t kMem2Start = kMem2Heap + kMem2HeapHeaderSize;
 constexpr uint32_t kMem2End = 0x4DFA0000;
 constexpr uint32_t kFgStart = 0xE000004C;
 constexpr uint32_t kFgEnd = 0xE2800000;
