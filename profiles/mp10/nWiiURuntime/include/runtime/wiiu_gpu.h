@@ -357,7 +357,10 @@ public:
             target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
             SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
         auto* pass = raster_pass(command, color, target, raster);
-        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (pipeline != bound_pipeline_) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bound_pipeline_ = pipeline;
+        }
         geometry.bind(pass);
         bind_samplers(pass, vertex_sampled, sampled);
         SDL_DrawGPUIndexedPrimitives(pass, indices.size(), instances, 0, 0, 0);
@@ -391,7 +394,10 @@ public:
             target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
             SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
         auto* pass = raster_pass(command, color, target, raster);
-        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (pipeline != bound_pipeline_) {
+            SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bound_pipeline_ = pipeline;
+        }
         geometry.bind(pass);
         bind_samplers(pass, vertex_sampled, sampled);
 
@@ -579,6 +585,13 @@ private:
         std::list<uint64_t>::iterator recency;
     };
 
+    // A small front cache keeps hot immutable owners off the hash-table path.
+    // The owning map has stable addresses and evictions invalidate both indexes.
+    const ResidentBuffer*& recent_geometry(const void* owner) {
+        const auto key = reinterpret_cast<uintptr_t>(owner);
+        return recent_buffers_[((key >> 4) ^ (key >> 16)) & (recent_buffers_.size() - 1)];
+    }
+
     static uint64_t geometry_hash(SDL_GPUBufferUsageFlags usage,
                                   std::span<const uint8_t> data) {
         uint64_t hash = 14695981039346656037ull ^ usage ^ (uint64_t{data.size()} << 8);
@@ -633,10 +646,13 @@ private:
             // immutable decoded vectors live until the last owner lets go.
             // Retaining that owner prevents pointer reuse after guest writes.
             if (decoded) {
-                const auto match = decoded_buffers_.find(decoded.get());
-                if (match != decoded_buffers_.end() && match->second->usage == usage &&
-                    match->second->contents.data() == bytes.data() &&
-                    match->second->contents.size() == bytes.size()) return reuse(*match->second);
+                auto& entry = recent_geometry(decoded.get());
+                if (!entry || entry->owner.get() != decoded.get()) {
+                    const auto match = decoded_buffers_.find(decoded.get());
+                    entry = match == decoded_buffers_.end() ? nullptr : match->second;
+                }
+                if (entry && entry->usage == usage && entry->contents.data() == bytes.data() &&
+                    entry->contents.size() == bytes.size()) return reuse(*entry);
             }
             const auto match = [&](uint64_t key) -> const ResidentBuffer* {
                 const auto found = geometry_cache_.find(key);
@@ -723,6 +739,8 @@ private:
         while (geometry_resident_bytes_ > max_resident_bytes ||
                geometry_cache_.size() > max_entries) {
             const auto entry = geometry_cache_.find(geometry_lru_.front());
+            auto& recent = recent_geometry(entry->second.owner.get());
+            if (recent == &entry->second) recent = nullptr;
             decoded_buffers_.erase(entry->second.owner.get());
             geometry_resident_bytes_ -= entry->second.contents.size();
             // The draw has bound the buffer, so SDL retains it until GPU completion.
@@ -829,6 +847,7 @@ private:
         if (raster_pass_ != nullptr) {
             SDL_EndGPURenderPass(raster_pass_);
             raster_pass_ = nullptr;
+            bound_pipeline_ = nullptr;
             has_custom_viewport_ = has_custom_scissor_ = false;
         }
     }
@@ -872,24 +891,33 @@ private:
                                    static_cast<int>(target.height)};
             SDL_SetGPUScissor(pass, &scissor);
         }
-        has_custom_viewport_ = custom_viewport;
-        has_custom_scissor_ = custom_scissor;
         if (raster != nullptr) {
             if (raster->viewport) {
                 const auto& view = *raster->viewport;
                 const SDL_GPUViewport viewport{view.rect.x, view.rect.y, view.rect.w,
                                                 view.rect.h, view.min_depth, view.max_depth};
-                SDL_SetGPUViewport(pass, &viewport);
+                const auto& prev = last_viewport_;
+                if (!has_custom_viewport_ || prev.x != viewport.x || prev.y != viewport.y ||
+                    prev.w != viewport.w || prev.h != viewport.h ||
+                    prev.min_depth != viewport.min_depth || prev.max_depth != viewport.max_depth) {
+                    SDL_SetGPUViewport(pass, &viewport);
+                    last_viewport_ = viewport;
+                }
             }
             if (raster->scissor) {
                 const auto& clip = *raster->scissor;
                 const SDL_Rect scissor{clip.x, clip.y, clip.w, clip.h};
-                SDL_SetGPUScissor(pass, &scissor);
+                if (!has_custom_scissor_ || !SDL_RectsEqual(&last_scissor_, &scissor)) {
+                    SDL_SetGPUScissor(pass, &scissor);
+                    last_scissor_ = scissor;
+                }
             }
             if (raster->state.stencil_test) {
                 SDL_SetGPUStencilReference(pass, raster->stencil_reference);
             }
         }
+        has_custom_viewport_ = custom_viewport;
+        has_custom_scissor_ = custom_scissor;
         return pass;
     }
 
@@ -1039,7 +1067,13 @@ private:
                 info.target_info.has_depth_stencil_target = true;
             }
         }
+        const auto start = std::getenv("NWIIU_SWAP_TIMINGS") ? SDL_GetTicksNS() : 0;
         auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+        if (start) {
+            const auto elapsed = SDL_GetTicksNS() - start;
+            if (elapsed >= 2'000'000)
+                std::fprintf(stderr, "MP10-PIPELINE ms=%.3f\n", elapsed / 1e6);
+        }
 #ifdef NWIIU_ENABLE_METAL
         if (!metal_)
 #endif
@@ -1067,6 +1101,10 @@ private:
     const bool resident_buffers_{raster_state_enabled(std::getenv("NWIIU_GPU_RESIDENT_BUFFERS"))};
     const bool merge_render_passes_{raster_state_enabled(std::getenv("NWIIU_GPU_MERGE_PASSES"))};
     SDL_GPURenderPass* raster_pass_{};
+    // A pipeline binding and dynamic viewport/scissor last for one pass.
+    SDL_GPUGraphicsPipeline* bound_pipeline_{};
+    SDL_GPUViewport last_viewport_{};
+    SDL_Rect last_scissor_{};
     SDL_GPUTexture* raster_color_{};
     SDL_GPUTexture* raster_depth_{};
     bool has_custom_viewport_{}, has_custom_scissor_{};
@@ -1078,6 +1116,7 @@ private:
     // unordered_map preserves entry addresses on rehash. Remove the secondary
     // index before erasing the owning entry in trim_geometry_cache().
     std::unordered_map<const void*, const ResidentBuffer*> decoded_buffers_;
+    std::array<const ResidentBuffer*, 4096> recent_buffers_{};
     size_t geometry_resident_bytes_{};
     uint64_t geometry_matches_{}, geometry_lookups_{}, geometry_reused_bytes_{};
     std::map<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t>,

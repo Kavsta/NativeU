@@ -1415,6 +1415,12 @@ ExecutionSlice Executor::run_slice(
             ? run_bindings->lookup(pc, image_.imports, hle_handlers_)
             : slice_bindings.lookup(pc, image_.imports, hle_handlers_);
     };
+    const auto aligned_entry = [&](uint32_t pc) -> RegisteredNative* {
+        const auto& page = native_pages_[pc >> 16];
+        if (!page) return nullptr;
+        auto& entry = (*page)[(pc & 0xffff) >> 2];
+        return entry.instruction_count ? &entry : nullptr;
+    };
     while (true) {
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
@@ -1426,13 +1432,7 @@ ExecutionSlice Executor::run_slice(
         if (diagnostics) [[unlikely]] trace_dispatch();
         RegisteredNative* native = nullptr;
         if ((cpu.pc & 3) == 0) {
-            const auto& page = native_pages_[cpu.pc >> 16];
-            if (page != nullptr) {
-                auto& candidate = (*page)[(cpu.pc & 0xFFFF) >> 2];
-                if (candidate.instruction_count != 0) {
-                    native = &candidate;
-                }
-            }
+            native = aligned_entry(cpu.pc);
         } else if (const auto found = unaligned_native_thunks_.find(cpu.pc);
                    found != unaligned_native_thunks_.end()) {
             native = &found->second;
@@ -1440,14 +1440,25 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
-            ++counts.dispatches;
-            cpu.current_instruction.reset();
-            cpu.native_instruction_endpoint = absolute_instruction_endpoint;
-            cpu.native_executor = this;
-            cpu.native_chain = allow_chain && !profile_opening &&
-                               !trace_enabled_ && patched_addresses_.empty();
             try {
-                native->thunk(cpu, image_.memory);
+                // A dynamic return frequently lands in another native block.
+                // Keep those returns in a small loop, preserving the quantum,
+                // per-entry patch checks and the faulting block pointer.
+                for (;;) {
+                    ++counts.dispatches;
+                    cpu.current_instruction.reset();
+                    cpu.native_instruction_endpoint = absolute_instruction_endpoint;
+                    cpu.native_executor = this;
+                    cpu.native_chain = allow_chain && !profile_opening &&
+                                       !trace_enabled_ && patched_addresses_.empty();
+                    native->thunk(cpu, image_.memory);
+                    if (diagnostics || !cpu.running || (cpu.pc & 3) ||
+                        cpu.instruction_count >= absolute_instruction_endpoint) break;
+                    auto* next = aligned_entry(cpu.pc);
+                    if (!next || next->instruction_count >
+                        absolute_instruction_endpoint - cpu.instruction_count) break;
+                    native = next;
+                }
             } catch (const ChangedRplBlock&) {
                 // Dynamic modules run under the cooperative scheduler.
                 // Retry at the same PC with normal interpreter accounting.

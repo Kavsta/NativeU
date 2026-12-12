@@ -833,6 +833,28 @@ void test_slice_boundaries() {
 void test_dispatch_precedence_and_native_thunks() {
     {
         ExecutionImage image;
+        CPUContext cpu;
+        Executor executor(image);
+        constexpr uint32_t start = 0x1234fffc;
+        cpu.pc = start;
+        const auto advance = [](CPUContext& c, nwii::runtime::GuestMemory&) {
+            nwii::runtime::ppc::trace_instruction(c, 0x60000000);
+            c.pc += 4;
+        };
+        executor.register_native(start, 1, advance);
+        executor.register_native(start + 4, 1, advance);
+        executor.register_native(start + 8, 1, native_exit);
+        const auto yielded = executor.run(cpu, 2);
+        test::require(yielded.category == StopCategory::instruction_budget &&
+                      cpu.pc == start + 8 && executor.native_dispatch_count() == 2,
+                      "native returns across pages respect exact slice budget");
+        const auto done = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(done.category == StopCategory::guest_exit &&
+                      executor.native_dispatch_count() == 3,
+                      "native exit after cross-page resume");
+    }
+    {
+        ExecutionImage image;
         image.imports.emplace(kImport,
                               nwii::runtime::ImportTarget{"coreinit", "Missing"});
         CPUContext cpu;

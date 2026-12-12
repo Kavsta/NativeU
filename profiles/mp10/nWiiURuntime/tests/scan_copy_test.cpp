@@ -13,7 +13,7 @@ constexpr uint32_t kReturn = 0x02000000;
 constexpr uint32_t kSetTv = 0xc0001000, kSetDrc = kSetTv + 4, kCopy = kSetDrc + 4;
 constexpr uint32_t kBuffer = 0x20000000, kPixels = 0x21000000;
 
-void check_scan(bool drc, bool tiled, bool alias) {
+void check_scan(bool drc, uint32_t mode, bool alias) {
     ExecutionImage image;
     constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
     image.memory.map(kReturn, branch.size(), {true, false, true}, branch);
@@ -39,7 +39,8 @@ void check_scan(bool drc, bool tiled, bool alias) {
     set(0x14, 0x1a);
     set(0x20, size);
     set(0x24, kPixels);
-    set(0x30, tiled ? 2 : 16);
+    set(0x30, mode);
+    set(0x34, 0x500);
     set(0x3c, pitch);
     CafeRuntime runtime(image);
     Executor executor(image);
@@ -85,7 +86,11 @@ void check_scan(bool drc, bool tiled, bool alias) {
                 const auto tile = ((y / 8) * (pitch / 8) + x / 8) * 64;
                 const auto in_tile = (x % 4) + (y % 2) * 4 +
                                      ((x / 4) % 2) * 8 + ((y % 8) / 2) * 16;
-                const auto src = tiled ? tile + in_tile : linear;
+                const auto bank = ((y / 32 ^ x / 8) & 1) | (((y / 16 ^ x / 16) & 1) << 1);
+                const auto pipe = (y / 8 ^ x / 8) & 1;
+                const auto common = ((y / 16) * (pitch / 32) + x / 32) * 512;
+                const auto macro = common + (((2 * bank + pipe) ^ 5) * 64);
+                const auto src = mode == 16 ? linear : (mode == 2 ? tile : macro) + in_tile;
                 for (uint32_t c = 0; c < 4; ++c) {
                     const auto dst = swap_rb && (c == 0 || c == 2) ? 2 - c : c;
                     expected[linear * 4 + dst] = input[src * 4 + c] =
@@ -105,8 +110,7 @@ void check_scan(bool drc, bool tiled, bool alias) {
 int main() {
     for (bool drc : {false, true}) {
         for (bool alias : {false, true}) {
-            check_scan(drc, false, alias);
-            check_scan(drc, true, alias);
+            for (uint32_t mode : {16u, 2u, 4u}) check_scan(drc, mode, alias);
         }
     }
 }

@@ -78,6 +78,35 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
     std::array<uint32_t, 258> collision{0, 1, 2};
     const auto one = std::bit_cast<uint32_t>(1.0f);
     const std::array<uint32_t, 4> vu{one, one, 0, 0}, fu{one, 0, 0, one};
+    // Mix repeated and changing viewport/scissor pairs, a full-target reset
+    // and a pass boundary while keeping the pipeline and vertices identical.
+    for (int pass = 0; pass < 2; ++pass) {
+        gpu.clear(target, {0, 0, 0, 1});
+        WiiUGpu::Raster raster{};
+        const auto draw = [&](std::array<uint32_t, 4> color) {
+            gpu.draw({2, 3, 0}, shader, target, std::span(&streams[2], 1), indices,
+                     vu, color, {}, {}, &raster);
+        };
+        raster.viewport = ViewportDraw{{0, 0, 16, 32}};
+        raster.scissor = ScissorDraw{0, 0, 8, 32};
+        draw({one, 0, 0, one});
+        draw({0, one, 0, one});
+        raster.viewport.reset();
+        raster.scissor.reset();
+        draw({one, 0, 0, one});
+        raster.viewport = ViewportDraw{{16, 0, 16, 32}};
+        raster.scissor = ScissorDraw{16, 0, 8, 32};
+        draw({0, one, 0, one});
+        raster.scissor = ScissorDraw{24, 0, 8, 32};
+        draw({0, 0, one, one});
+        auto pixels = gpu.download(target);
+        for (unsigned x = 0; x < 32; ++x) {
+            const auto channel = x < 16 ? 0 : x < 24 ? 1 : 2;
+            test::require(pixels[(16 * 32 + x) * 4 + channel] == 255,
+                          "dynamic GPU state follows the active render pass");
+        }
+        images.insert(images.end(), pixels.begin(), pixels.end());
+    }
     for (int i = 0; i < 4; ++i) {
         collision[2] = i % 2 ? 0 : 2;
         gpu.clear(target, {0, 0, 0, 1});

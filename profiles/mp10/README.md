@@ -126,6 +126,18 @@ only when its compiled program, shader type, sampler count and depth variant
 match. A missing stage compiles on demand. A new pipeline can still cause a
 pause, particularly on first visits or after a driver update.
 
+The background queue keeps known cutout variants close to their original
+shader. The MP10 hints pair journal headers (flags, length and CRC32) with
+an alpha comparison. A missing source or a different translated layout
+falls back to normal discovery. These hints schedule work only. The actual
+draw still requires a complete SPIR-V and stage configuration match.
+Only the variants requested by the game are recorded in the journal.
+
+With `NWIIU_SWAP_TIMINGS=1`, `MP10-CUTOUT` reports additional queued stages,
+`MP10-LIVE` measures foreground SPIR-V to Metal conversion and shader creation,
+and `MP10-PIPELINE` reports graphics pipeline creation taking at least 2 ms.
+An empty application journal does not clear macOS driver caches.
+
 The default journal is
 `~/Library/Caches/WiiURecompMac/mp10-metal-v1/stages.bin`.
 With `NWIIU_USER_DIR` set, the journal is under
@@ -155,8 +167,9 @@ Check that the grass, flowers and tree canopies show the scenery through
 their transparent edges. The fragment shader applies the GX2 alpha test
 to color output zero before writing color or depth. The comparison mode
 selects a shader variant. Its reference value can change between draws
-without compiling another shader. A journal from an older build needs one
-visit to record any new variants.
+without compiling another shader. For older journals, the player can prepare 15 known Mushroom Park variants
+from the already recorded fragment sources. An empty journal still needs
+a first visit to discover the shaders.
 
 The profile uses the sRGB flag on supported color textures (RGBA8, BC1 and
 BC3), then applies the requested transfer function when the TV or GamePad
