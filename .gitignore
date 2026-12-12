@@ -21,6 +21,14 @@ _deps/
 *.swo
 
 # User game data and keys
+*.rvz
+*.iso
+*.wbfs
+*.wrd
+*.dff
+*.dol
+*.rel
+*.app/
 *.rpx
 *.rpl
 *.wud
@@ -36,3 +44,9 @@ keys.txt
 *.log
 *.ppm
 *.trace
+!/backends/wii/recomp/tools/replay/Makefile
+__pycache__/
+*.pyc
+*.wad
+nand.bin
+keys.bin
