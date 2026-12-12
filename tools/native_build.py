@@ -110,7 +110,8 @@ def compile_wiiu(work, source, config, jobs, brew, functions):
              f"-DCMAKE_PREFIX_PATH={brew}", f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3"]
     mp10 = config == MP10 and functions is None
     if mp10:
-        flags.extend(["-DNWIIU_MP10_COMPAT=ON", "-DNWIIU_ENABLE_METAL=ON"])
+        flags.extend(["-DNWIIU_MP10_COMPAT=ON", "-DNWIIU_ENABLE_METAL=ON",
+                      f"-DNWIIU_MP10_CODE_DIR={source.parent}"])
     else:
         flags.append("-DNWIIU_MP10_COMPAT=OFF")
     # Configure the same CMake tree twice so the runner reuses all runtime objects.

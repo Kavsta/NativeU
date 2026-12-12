@@ -468,7 +468,8 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
 void emit_instruction(std::ostringstream& output,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
-                      const std::map<uint32_t, uint32_t>& branch_overrides) {
+                      const std::map<uint32_t, uint32_t>& branch_overrides,
+                      bool relative) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
@@ -597,7 +598,9 @@ void emit_instruction(std::ostringstream& output,
     case 16: {
         const auto override = branch_overrides.find(address);
         output << "    nwii::runtime::ppc::bc(cpu, ";
-        if (override == branch_overrides.end()) {
+        if (relative && !instruction.absolute_address()) {
+            output << "cpu.pc + " << hex32(instruction.branch_target(0)) << 'u';
+        } else if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
@@ -611,7 +614,9 @@ void emit_instruction(std::ostringstream& output,
     case 18: {
         const auto override = branch_overrides.find(address);
         output << "    nwii::runtime::ppc::b(cpu, ";
-        if (override == branch_overrides.end()) {
+        if (relative && !instruction.absolute_address()) {
+            output << "cpu.pc + " << hex32(instruction.branch_target(0)) << 'u';
+        } else if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
@@ -1000,6 +1005,14 @@ void emit_instruction(std::ostringstream& output,
     case 53:
     case 54:
     case 55: {
+        // Keep the f64 register boundary between lfs and stfs. Folding
+        // them to a word move would preserve signaling NaNs incorrectly.
+        if (relative && (opcode == 52 || opcode == 53)) {
+            output << "    nwii::runtime::rpl_store_single(cpu, memory, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << instruction.simm() << ", " << boolean(opcode == 53) << ");\n";
+            return;
+        }
         const char* name = opcode == 48   ? "lfs"
                            : opcode == 49 ? "lfsu"
                            : opcode == 50 ? "lfd"
@@ -1152,7 +1165,7 @@ std::string generate_native(
     std::string_view name, uint32_t start_address,
     std::span<const uint32_t> instructions,
     const std::map<uint32_t, uint32_t>& branch_overrides,
-    bool require_terminator) {
+    bool require_terminator, bool relative = false) {
     if (!is_identifier(name)) {
         throw std::invalid_argument("invalid native function identifier");
     }
@@ -1186,14 +1199,14 @@ std::string generate_native(
         try {
             emit_instruction(output, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides);
+                             branch_overrides, relative);
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
     }
-    if (!valid_terminator) {
+    if (!valid_terminator && !relative) {
         output << "    cpu.pc = "
                << hex32(start_address + static_cast<uint32_t>(
                                             instructions.size() *
@@ -1204,6 +1217,11 @@ std::string generate_native(
     return output.str();
 }
 } // namespace
+
+std::string generate_rpl_block(std::string_view name,
+                               std::span<const uint32_t> instructions) {
+    return generate_native(name, 0, instructions, {}, false, true);
+}
 
 std::string generate_native_block(
     std::string_view name, uint32_t start_address,

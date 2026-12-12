@@ -1,0 +1,81 @@
+#include "nwiiu/analyzer/hash.h"
+#include "nwiiu/analyzer/rpx.h"
+#include "nwiiu/recomp/native_generator.h"
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+
+// The profile contains only a digest, text offsets and instruction counts.
+// Generate the implementation from the local title, never from a runtime dump.
+int main(int argc, char** argv) try {
+    if (argc != 4) throw std::runtime_error("expected module, profile, output");
+    const std::filesystem::path path(argv[1]);
+    std::ifstream profile(argv[2]);
+    std::string hash;
+    if (!(profile >> hash)) throw std::runtime_error("missing RPL profile digest");
+    std::ofstream out;
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.open(argv[3]);
+    if (nwiiu::analyzer::sha256_file(path) != hash) {
+        std::cerr << "No matching RPL profile. Using the interpreter.\n";
+        out << "// No matching module.\n";
+        return 0;
+    }
+    const auto image = nwiiu::analyzer::load_rpx(path, nwiiu::analyzer::kAnyTitle);
+    if (image.sha256 != hash) throw std::runtime_error("module changed during build");
+    const nwiiu::analyzer::Section* text = nullptr;
+    for (const auto& s : image.sections) {
+        if (s.analyzable_code() && (!text || s.address < text->address)) text = &s;
+    }
+    if (!text) throw std::runtime_error("module has no executable code");
+    out << "#include \"runtime/rpl_blocks.h\"\nusing namespace nwii::runtime;\n";
+    std::ostringstream entries;
+    uint32_t offset, count;
+    size_t accepted = 0;
+    while (profile >> std::ws && !profile.eof()) {
+        if (!(profile >> std::hex >> offset >> std::dec >> count) ||
+            (offset & 3) || !count || count > 64 ||
+            uint64_t{offset} + count * 4 > text->data.size()) {
+            throw std::runtime_error("invalid RPL profile range");
+        }
+        std::vector<uint32_t> words;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto* p = text->data.data() + offset + i * 4;
+            words.push_back((uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+                            (uint32_t{p[2]} << 8) | p[3]);
+        }
+        const auto name = "rpl_block_" + std::to_string(offset);
+        try {
+            out << nwiiu::recomp::generate_rpl_block(name, words);
+        } catch (const std::invalid_argument&) {
+            continue; // Unsupported encodings retain interpreter diagnostics.
+        }
+        out << "static constexpr uint8_t " << name << "_text[]{";
+        for (uint32_t i = 0; i < count * 4; ++i)
+            out << unsigned(text->data[offset + i]) << ',';
+        out << "};\nstatic void " << name << "_guard(CPUContext& c, GuestMemory& m) {\n"
+            << "    guard_rpl_block(c, m, " << name << "_text);\n"
+            << "    RplHistory trace{c, " << name << "_text};\n"
+            << "    " << name << "(c, m);\n}\n";
+        entries << "    {" << offset << ", " << name << "_text, " << name << "_guard},\n";
+        ++accepted;
+    }
+    if (!accepted) throw std::runtime_error("no supported RPL blocks");
+    const auto module = path.stem().string();
+    if (module.empty() || module.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos)
+        throw std::runtime_error("invalid RPL module name");
+    out << "namespace {\nconstexpr RplBlock blocks[]{\n" << entries.str()
+        << "};\nconst bool registered = []{\n"
+        << "    player_rpl_catalog() = {\"" << module << "\", \"" << hash
+        << "\", blocks};\n    return true;\n}();\n}\n";
+    out.close();
+    std::cout << "Compiled " << accepted << " RPL blocks for " << module << '\n';
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

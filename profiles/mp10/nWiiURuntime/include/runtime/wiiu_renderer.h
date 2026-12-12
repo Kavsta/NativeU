@@ -23,6 +23,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#if defined(__APPLE__)
+#include <time.h>
+#endif
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -3119,6 +3122,12 @@ private:
     void swap(const Gx2State& state) {
         ++swap_count_;
         if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
+#if defined(__APPLE__)
+            std::fprintf(stderr, "MP10-THREAD %llu %llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(
+                             clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)));
+#endif
             std::fprintf(stderr, "MP10-HOST %llu %d\n",
                          static_cast<unsigned long long>(swap_count_),
                          SDL_GetKeyboardFocus() == window_ ? 1 : 0);

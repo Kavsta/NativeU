@@ -105,6 +105,9 @@ class NativeBuildTest(unittest.TestCase):
                                    self.root / "pcs" if partial else None)
                 commands = [call.args[0] for call in run.call_args_list]
                 self.assertEqual("-DNWIIU_MP10_COMPAT=ON" in commands[0], not partial)
+                for configure in (commands[0], commands[3]):
+                    self.assertEqual(f"-DNWIIU_MP10_CODE_DIR={source.parent}" in configure,
+                                     not partial)
                 self.assertEqual("--chain-blocks" in commands[2], not partial)
                 self.assertEqual("--only-functions" in commands[2], partial)
 

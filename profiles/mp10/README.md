@@ -44,6 +44,32 @@ swaps and `602 10 2048` holds A. The replay replaces live remote input until
 the app exits. Use a separate timeout or instruction budget when automating.
 Normal launches use live input and have no scripted buttons or forced mute.
 
+## Native blocks for dynamically loaded modules
+
+A full US build looks for `bd001.rpl` beside the RPX. When its SHA-256
+matches [bd001.hot](bd001.hot), the builder compiles frequently used
+Mushroom Park code with the same PowerPC emitter as the main program.
+The profile contains a module digest followed by pairs of hexadecimal
+byte offsets from the start of the executable section and decimal
+instruction counts. It contains no instruction bytes. Keep generated
+sources, object files and the resulting game app local.
+
+The profile was selected from a sampled opening sequence in Mushroom
+Park. Blocks stop at branches, branch targets and observed relocation
+boundaries. A profile is a performance hint. The loader checks the module
+name, digest, read-only text, post-link bytes, branch overrides, import
+slots and host patches. A mismatch leaves the affected code interpreted.
+The dispatcher checks the remaining quantum and the compiled entry
+checks the live bytes before running. A late patch retires that entry.
+Unprofiled modules continue through the regular loader.
+
+Set `NWIIU_MP10_RPL=0` at launch to compare the interpreter in the same
+binary. Direct CMake users can pass `-DNWIIU_MP10_CODE_DIR=/path/to/code`
+with the full generated game target. In that build, `rpl_blocks_test`
+also runs every compiled block against the interpreter at a different
+base address. Without local title data, the test still checks synthetic
+blocks, late patches, imports and partial instruction budgets.
+
 ## Metal shader warmup
 
 On the first visit to a scene, the renderer records the generated vertex and
@@ -109,7 +135,7 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
 | `NWIIU_SCHED_INDEX=verify` | Cross-check ready and sleeping threads and scan for missed waiters. |
-| `NWIIU_SWAP_TIMINGS=1` | Log the swap number, timestamp in nanoseconds, draw count and keyboard focus. |
+| `NWIIU_SWAP_TIMINGS=1` | Log swap number, timestamp, draw count, keyboard focus and RPL registrations. On macOS, `MP10-THREAD` gives cumulative calling-thread CPU time in ns. |
 
 For performance tests, subtract adjacent timestamps and draw counts. Match
 the camera and draw sequence before comparing runs. A swap measures the

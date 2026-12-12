@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/rpl_blocks.h"
 #include "runtime/env_cache.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
@@ -1480,6 +1481,11 @@ ExecutionSlice Executor::run_slice(
                                !trace_enabled_ && patched_addresses_.empty();
             try {
                 native->thunk(cpu, image_.memory);
+            } catch (const ChangedRplBlock&) {
+                // Dynamic modules run under the cooperative scheduler.
+                // Retry at the same PC with normal interpreter accounting.
+                native->instruction_count = 0;
+                continue;
             } catch (const GuestFault& fault) {
                 if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {

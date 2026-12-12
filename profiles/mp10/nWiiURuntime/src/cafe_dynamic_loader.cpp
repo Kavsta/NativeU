@@ -4,6 +4,7 @@
 #include "runtime/dynamic_rpl.h"
 #include "runtime/env_cache.h"
 #include "runtime/machine.h"
+#include "runtime/rpl_blocks.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -95,6 +96,15 @@ uint32_t CafeCoreinit::mount_rpl(RplLinkedModule module, CafeRuntime* runtime) {
         }
         if (runtime != nullptr && !binding.guest_target.has_value()) {
             runtime->bind_import(machine_->executor(), entry->first, entry->second);
+        }
+    }
+    if (runtime && machine_ && !player_rpl_catalog().blocks.empty()) {
+        const char* option = NWII_CACHED_GETENV("NWIIU_MP10_RPL");
+        const auto count = option && std::string_view(option) == "0"
+            ? 0 : install_rpl_blocks(machine_->executor(), image_, module, player_rpl_catalog());
+        if (NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS")) {
+            std::fprintf(stderr, "MP10-RPL module=%s base=%08X blocks=%zu\n",
+                         module.name.c_str(), rpl_layout_.code_base, count);
         }
     }
     rpl_layout_ = std::move(module.next_layout);

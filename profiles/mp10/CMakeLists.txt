@@ -44,6 +44,7 @@ mp10_files(files nWiiURuntime
     src/cafe_mp_tasks.cpp
     src/cafe_dynamic_loader.cpp
     src/dynamic_rpl.cpp
+    src/rpl_blocks.cpp
     src/cafe_filesystem.cpp
     src/cafe_olv.cpp
     src/cafe_padscore.cpp
@@ -86,7 +87,7 @@ if(APPLE)
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
 endif()
 
-foreach(test IN ITEMS cafe_mp_tasks cafe_padscore dynamic_rpl cafe_nfp cafe_zlib125 cafe_coreinit machine executor memory_fast scan_copy gx2_scan_convert latte_sample mp10_draw_cache)
+foreach(test IN ITEMS cafe_mp_tasks cafe_padscore dynamic_rpl rpl_blocks cafe_nfp cafe_zlib125 cafe_coreinit machine executor memory_fast scan_copy gx2_scan_convert latte_sample mp10_draw_cache)
     mp10_files(source nWiiURuntime tests/${test}_test.cpp)
     add_executable(${test}_test ${source})
     target_link_libraries(${test}_test PRIVATE nwiiu_runtime)
@@ -132,3 +133,25 @@ if(APPLE AND NWIIU_ENABLE_METAL)
     set_tests_properties(mp10_geometry_render_test PROPERTIES SKIP_RETURN_CODE 77
         ENVIRONMENT "NWIIU_GPU_BACKEND=metal;SDL_AUDIO_DRIVER=dummy")
 endif()
+
+# Runtime-only builds and other titles do not depend on any local game data.
+set(NWIIU_MP10_CODE_DIR "" CACHE PATH "Directory containing the local title's RPLs")
+add_executable(mp10-rpl-codegen EXCLUDE_FROM_ALL nWiiURecomp/src/rpl_codegen.cpp)
+target_link_libraries(mp10-rpl-codegen PRIVATE nwiiu_recomp)
+
+function(mp10_add_rpl_blocks target)
+    set(module "${NWIIU_MP10_CODE_DIR}/bd001.rpl")
+    if(NOT NWIIU_MP10_CODE_DIR OR NOT EXISTS "${module}")
+        return()
+    endif()
+    set(profile "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/bd001.hot")
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/mp10_bd001.cpp")
+    add_custom_command(OUTPUT "${output}"
+        COMMAND mp10-rpl-codegen "${module}" "${profile}" "${output}"
+        DEPENDS mp10-rpl-codegen "${module}" "${profile}"
+        VERBATIM)
+    add_library(mp10-rpl-objects OBJECT "${output}")
+    target_link_libraries(mp10-rpl-objects PRIVATE nwiiu_runtime)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:mp10-rpl-objects>)
+    target_sources(rpl_blocks_test PRIVATE $<TARGET_OBJECTS:mp10-rpl-objects>)
+endfunction()

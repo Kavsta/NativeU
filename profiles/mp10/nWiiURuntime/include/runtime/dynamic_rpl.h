@@ -56,6 +56,7 @@ struct RplLoadRequest {
 
 struct RplLinkedModule {
     std::string name;
+    std::string sha256;
     uint32_t entry_point{};
     std::vector<RplMappedSegment> segments;
     // REL24 sites route through Executor's PC override table when rebasing

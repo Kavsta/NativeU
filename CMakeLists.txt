@@ -80,6 +80,9 @@ if(DEFINED NWIIU_GENERATED_PROGRAM
             "${NWIIU_GENERATED_PROGRAM}")
     endif()
     include("${NWIIU_GENERATED_PROGRAM_CMAKE}")
+    if(NWIIU_MP10_COMPAT AND TARGET mario-party-10-native)
+        mp10_add_rpl_blocks(mario-party-10-native)
+    endif()
     if(NWIIU_MP10_COMPAT AND TARGET mario-party-10-recompiled)
         target_compile_options(mario-party-10-recompiled PRIVATE -O2)
         target_precompile_headers(mario-party-10-recompiled PRIVATE

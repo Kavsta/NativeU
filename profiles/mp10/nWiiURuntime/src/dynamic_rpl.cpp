@@ -545,6 +545,7 @@ RplLinkedModule link_rpl_image(const RpxImage& image,
     const SectionBases plan = plan_section_bases(image, layout);
     RplLinkedModule linked;
     linked.name = std::move(module_name);
+    linked.sha256 = image.sha256;
     const Section* entry_section = image.section_containing(image.entry_point);
     if (entry_section == nullptr) {
         throw std::runtime_error("RPL entry point is outside mapped sections");
