@@ -1106,7 +1106,8 @@ private:
     }
 
     const std::vector<uint32_t>& draw_indices(const Gx2DrawState& draw,
-                                               uint32_t* maximum = nullptr) {
+                                               uint32_t* maximum = nullptr,
+                                               Mp10IndexOwner* owner = nullptr) {
         auto& indices = index_scratch_;
         const auto finish = [&]() -> const std::vector<uint32_t>& {
             if (maximum)
@@ -1147,7 +1148,7 @@ private:
         if (maximum && bulk && cache_vertices_ && mp10_fast_indices() &&
             draw.count >= 128 && draw.count <= 262144) {
             return index_cache_.get(draw.indices, draw.index_type, draw.offset, draw.count,
-                                    bulk.bytes, *maximum, [&](auto& out) { decode(bulk, out); });
+                                    bulk.bytes, *maximum, [&](auto& out) { decode(bulk, out); }, owner);
         }
         indices.resize(draw.count);
         if (bulk) decode(bulk, indices);
@@ -1845,7 +1846,9 @@ private:
         }
 
         uint32_t max_index{};
-        const auto& source_indices = draw_indices(state.last_draw, &max_index);
+        Mp10IndexOwner index_owner;
+        const auto& source_indices = draw_indices(state.last_draw, &max_index,
+            state.last_draw.mode == 4 ? &index_owner : nullptr);
         std::vector<WiiUGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         if (bulk_vertices_) {
@@ -2510,7 +2513,7 @@ private:
         } else {
             gpu_->draw(pipeline_key, translated, output, streams, indices,
                        vertex_uniforms, pixel_uniforms, vertex_sampled,
-                       sampled, raster_override, instances);
+                       sampled, raster_override, instances, index_owner);
         }
         if (depth != nullptr) {
             if (raster.state.depth_write || depth->pending.depth) {

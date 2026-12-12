@@ -72,6 +72,7 @@ static void check_text_mask() {
 static void check_indices() {
     Mp10IndexCache cache;
     std::array<uint8_t, 256> raw{};
+    Mp10IndexOwner owner;
     unsigned decodes = 0;
     uint32_t maximum = 0;
     auto fetch = [&](uint32_t address, uint32_t offset, uint32_t type) {
@@ -80,14 +81,18 @@ static void check_indices() {
                 ++decodes;
                 for (size_t i = 0; i < decoded.size(); ++i)
                     decoded[i] = offset + raw[i * 2 + (type == 4)];
-            });
+            }, &owner);
         return result[27];
     };
     fetch(1, 0, 0);
+    const auto first = owner;
     fetch(1, 0, 0);
+    test::require(owner && owner == first, "immutable upload reused on cache hit");
     test::require(decodes == 1, "repeated indices decoded once");
     raw[54] = 42;
     test::require(fetch(1, 0, 0) == 42 && maximum == 42, "in-place index write");
+    test::require(owner != first && first->at(27) == 0 && owner->at(27) == 42,
+                  "guest rewrite leaves in-flight indices intact");
     test::require(fetch(1, 2, 0) == 44 && fetch(1, 2, 4) == 2, "index offset and endian");
     for (unsigned i = 2; i < 1030; ++i) fetch(i, 0, 0);
     const auto before = decodes;

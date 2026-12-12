@@ -145,10 +145,21 @@ function(mp10_add_rpl_blocks target)
         return()
     endif()
     set(profile "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/bd001.hot")
+    set(link_inputs)
+    set(link_profile)
+    foreach(name IN ITEMS tenst.rpx boot.rpl menu.rpl)
+        if(EXISTS "${NWIIU_MP10_CODE_DIR}/${name}")
+            list(APPEND link_inputs "${NWIIU_MP10_CODE_DIR}/${name}")
+        endif()
+    endforeach()
+    list(LENGTH link_inputs link_count)
+    if(link_count EQUAL 3)
+        set(link_profile "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/bd001.linked.hot")
+    endif()
     set(output "${CMAKE_CURRENT_BINARY_DIR}/mp10_bd001.cpp")
     add_custom_command(OUTPUT "${output}"
-        COMMAND mp10-rpl-codegen "${module}" "${profile}" "${output}"
-        DEPENDS mp10-rpl-codegen "${module}" "${profile}"
+        COMMAND mp10-rpl-codegen "${module}" "${profile}" "${output}" ${link_profile}
+        DEPENDS mp10-rpl-codegen "${module}" "${profile}" ${link_profile} ${link_inputs}
         VERBATIM)
     add_library(mp10-rpl-objects OBJECT "${output}")
     target_link_libraries(mp10-rpl-objects PRIVATE nwiiu_runtime)

@@ -1517,27 +1517,41 @@ void Gx2Runtime::copy_color_buffer_to_scan(
         auto* output = direct ? direct : scan_scratch_.data();
         // The MP10 color surface uses 0x19. Keep the scalar path's R/B
         // mapping while letting Clang shuffle four adjacent texels together.
+        // Resolve the thread-local table on this thread. The workers only
+        // touch validated offsets and disjoint rows. Join before mark_written.
+        const auto* offsets = table.bytes.data();
+        const auto bands = fast ? mp10_scan_bands(size_t{scan.width} * scan.height) : 1;
         const auto copy_rows = [&]<uint32_t Group, bool SwapRB>() {
-            size_t i = 0;
-            for (uint32_t y = 0; y < scan.height; ++y) {
-                auto* row = output + size_t{y} * scan.pitch * 4;
-                for (uint32_t x = 0; x < grouped; x += Group) {
-                    auto* out = row + x * 4;
-                    std::memcpy(out, source + table.bytes[i++], Group * 4);
-                    if constexpr (SwapRB) {
-                        for (uint32_t j = 0; j < Group * 4; j += 4)
-                            std::swap(out[j], out[j + 2]);
-                    }
-                }
-                if constexpr (Group == 4) {
-                    for (uint32_t x = grouped; x < scan.width; ++x) {
+            parallel_bands(scan.height, bands, [&](size_t first, size_t end) {
+                size_t i = first * entries;
+                for (size_t y = first; y < end; ++y) {
+                    auto* row = output + size_t{y} * scan.pitch * 4;
+                    for (uint32_t x = 0; x < grouped; x += Group) {
                         auto* out = row + x * 4;
-                        std::memcpy(out, source + table.bytes[i++], 4);
-                        if constexpr (SwapRB) std::swap(out[0], out[2]);
+                        const auto* in = source + offsets[i++];
+#if defined(__aarch64__)
+                        if constexpr (SwapRB && Group == 4) {
+                            constexpr uint8x16_t bgra{2,1,0,3, 6,5,4,7, 10,9,8,11, 14,13,12,15};
+                            vst1q_u8(out, vqtbl1q_u8(vld1q_u8(in), bgra));
+                            continue;
+                        }
+#endif
+                        std::memcpy(out, in, Group * 4);
+                        if constexpr (SwapRB) {
+                            for (uint32_t j = 0; j < Group * 4; j += 4)
+                                std::swap(out[j], out[j + 2]);
+                        }
                     }
+                    if constexpr (Group == 4) {
+                        for (uint32_t x = grouped; x < scan.width; ++x) {
+                            auto* out = row + x * 4;
+                            std::memcpy(out, source + offsets[i++], 4);
+                            if constexpr (SwapRB) std::swap(out[0], out[2]);
+                        }
+                    }
+                    std::memset(row + scan.width * 4, 0, (scan.pitch - scan.width) * 4);
                 }
-                std::memset(row + scan.width * 4, 0, (scan.pitch - scan.width) * 4);
-            }
+            });
         };
         if (group == 4) {
             if (format == 0x19) copy_rows.operator()<4, true>();

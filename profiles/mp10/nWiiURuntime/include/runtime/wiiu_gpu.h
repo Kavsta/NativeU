@@ -341,11 +341,11 @@ public:
               std::span<const uint32_t> fragment_uniforms,
               std::span<const Texture> vertex_sampled,
               std::span<const Texture> sampled, const Raster* raster = nullptr,
-              uint32_t instances = 1) {
+              uint32_t instances = 1, const Mp10IndexOwner& owner = {}) {
         auto* pipeline = graphics_pipeline(key, translated, streams, raster);
         auto* command = command_buffer();
-        GeometryUpload geometry(device_, streams.size());
-        prepare_geometry(command, streams, indices, geometry);
+        GeometryUpload geometry(device_, vertex_bindings_, streams.size());
+        prepare_geometry(command, streams, indices, geometry, owner);
 
         SDL_PushGPUVertexUniformData(
             command, 0, vertex_uniforms.data(),
@@ -359,24 +359,7 @@ public:
         auto* pass = raster_pass(command, color, target, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         geometry.bind(pass);
-        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
-        vertex_sampler_bindings.reserve(vertex_sampled.size());
-        for (const auto texture : vertex_sampled) {
-            vertex_sampler_bindings.push_back(sample_binding(texture));
-        }
-        if (!vertex_sampler_bindings.empty()) {
-            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
-                                      vertex_sampler_bindings.size());
-        }
-        std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
-        sampler_bindings.reserve(sampled.size());
-        for (const auto texture : sampled) {
-            sampler_bindings.push_back(sample_binding(texture));
-        }
-        if (!sampler_bindings.empty()) {
-            SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
-                                        sampler_bindings.size());
-        }
+        bind_samplers(pass, vertex_sampled, sampled);
         SDL_DrawGPUIndexedPrimitives(pass, indices.size(), instances, 0, 0, 0);
         finish_draw();
         trim_geometry_cache();
@@ -398,7 +381,7 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams, raster);
         constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
         auto* command = command_buffer();
-        GeometryUpload geometry(device_, streams.size());
+        GeometryUpload geometry(device_, vertex_bindings_, streams.size());
         prepare_geometry(command, streams, quad_indices, geometry);
 
         SDL_PushGPUFragmentUniformData(
@@ -410,24 +393,7 @@ public:
         auto* pass = raster_pass(command, color, target, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         geometry.bind(pass);
-        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
-        vertex_sampler_bindings.reserve(vertex_sampled.size());
-        for (const auto texture : vertex_sampled) {
-            vertex_sampler_bindings.push_back(sample_binding(texture));
-        }
-        if (!vertex_sampler_bindings.empty()) {
-            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
-                                      vertex_sampler_bindings.size());
-        }
-        std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
-        sampler_bindings.reserve(sampled.size());
-        for (const auto texture : sampled) {
-            sampler_bindings.push_back(sample_binding(texture));
-        }
-        if (!sampler_bindings.empty()) {
-            SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
-                                        sampler_bindings.size());
-        }
+        bind_samplers(pass, vertex_sampled, sampled);
 
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
                                               base_vertex_uniforms.end());
@@ -554,18 +520,32 @@ public:
     }
 
 private:
+    void bind_samplers(SDL_GPURenderPass* pass, std::span<const Texture> vertex,
+                       std::span<const Texture> fragment) {
+        const auto bind = [&](std::span<const Texture> textures, auto apply) {
+            if (textures.empty()) return;
+            sampler_bindings_.clear();
+            sampler_bindings_.reserve(textures.size());
+            for (const auto& texture : textures)
+                sampler_bindings_.push_back(sample_binding(texture));
+            apply(pass, 0, sampler_bindings_.data(), static_cast<uint32_t>(textures.size()));
+        };
+        bind(vertex, SDL_BindGPUVertexSamplers);
+        bind(fragment, SDL_BindGPUFragmentSamplers);
+    }
+
     struct GeometryUpload {
         SDL_GPUDevice* device;
         SDL_GPUCopyPass* copy{};
-        std::vector<SDL_GPUBufferBinding> vertices;
+        std::vector<SDL_GPUBufferBinding>& vertices;
         SDL_GPUBufferBinding indices{};
         std::vector<SDL_GPUBuffer*> transient_buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
 
-        GeometryUpload(SDL_GPUDevice* owner, size_t streams) : device(owner) {
+        GeometryUpload(SDL_GPUDevice* owner, std::vector<SDL_GPUBufferBinding>& scratch,
+                       size_t streams) : device(owner), vertices(scratch) {
+            vertices.clear();
             vertices.reserve(streams);
-            transient_buffers.reserve(streams + 1);
-            transfers.reserve(streams + 1);
         }
         ~GeometryUpload() {
             end_copy();
@@ -593,7 +573,9 @@ private:
     struct ResidentBuffer {
         SDL_GPUBuffer* handle;
         SDL_GPUBufferUsageFlags usage;
-        std::shared_ptr<const std::vector<uint8_t>> contents;
+        // The owner keeps the complete span alive, even after guest cache eviction.
+        std::shared_ptr<const void> owner;
+        std::span<const uint8_t> contents;
         std::list<uint64_t>::iterator recency;
     };
 
@@ -633,7 +615,7 @@ private:
                                          GeometryUpload& upload,
                                          SDL_GPUBufferUsageFlags usage,
                                          std::span<const uint8_t> bytes,
-                                         const std::shared_ptr<const std::vector<uint8_t>>& decoded = {}) {
+                                         const std::shared_ptr<const void>& decoded = {}) {
         constexpr size_t max_cached_buffer = 2u << 20;
         const bool eligible = resident_buffers_ && !bytes.empty() &&
                               bytes.size() <= max_cached_buffer;
@@ -652,15 +634,17 @@ private:
             // Retaining that owner prevents pointer reuse after guest writes.
             if (decoded) {
                 const auto match = decoded_buffers_.find(decoded.get());
-                if (match != decoded_buffers_.end()) return reuse(*match->second);
+                if (match != decoded_buffers_.end() && match->second->usage == usage &&
+                    match->second->contents.data() == bytes.data() &&
+                    match->second->contents.size() == bytes.size()) return reuse(*match->second);
             }
             const auto match = [&](uint64_t key) -> const ResidentBuffer* {
                 const auto found = geometry_cache_.find(key);
                 cache_miss = found == geometry_cache_.end();
                 if (cache_miss) return nullptr;
                 const auto& entry = found->second;
-                if (entry.usage != usage || entry.contents->size() != bytes.size() ||
-                    std::memcmp(entry.contents->data(), bytes.data(), bytes.size()) != 0)
+                if (entry.usage != usage || entry.contents.size() != bytes.size() ||
+                    std::memcmp(entry.contents.data(), bytes.data(), bytes.size()) != 0)
                     return nullptr;
                 return &entry;
             };
@@ -684,6 +668,8 @@ private:
         }
         if (upload.copy == nullptr) {
             end_raster_pass();
+            upload.transient_buffers.reserve(upload.vertices.capacity() + 1);
+            upload.transfers.reserve(upload.vertices.capacity() + 1);
             upload.copy = SDL_BeginGPUCopyPass(command);
         }
         auto [buffer, transfer] = upload_buffer(upload.copy, usage, bytes);
@@ -693,10 +679,14 @@ private:
             geometry_lru_.push_back(hash);
             try {
                 const auto recency = std::prev(geometry_lru_.end());
-                auto owner = decoded ? decoded : std::make_shared<const std::vector<uint8_t>>(
-                    bytes.begin(), bytes.end());
+                auto owner = decoded;
+                if (!owner) {
+                    auto copy = std::make_shared<const std::vector<uint8_t>>(bytes.begin(), bytes.end());
+                    bytes = *copy;
+                    owner = std::move(copy);
+                }
                 const auto entry = geometry_cache_.emplace(hash, ResidentBuffer{
-                    buffer, usage, std::move(owner), recency}).first;
+                    buffer, usage, std::move(owner), bytes, recency}).first;
                 if (decoded) decoded_buffers_.emplace(decoded.get(), &entry->second);
             } catch (...) {
                 geometry_cache_.erase(hash);
@@ -711,14 +701,19 @@ private:
 
     void prepare_geometry(SDL_GPUCommandBuffer* command,
                           std::span<const VertexStream> streams,
-                          std::span<const uint32_t> indices, GeometryUpload& upload) {
+                          std::span<const uint32_t> indices, GeometryUpload& upload,
+                          const Mp10IndexOwner& index_owner = {}) {
         for (const auto& stream : streams) {
             upload.vertices.push_back(
                 geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes(), stream.cached));
         }
         const auto index_bytes = std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()};
-        upload.indices = geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_INDEX, index_bytes);
+        // Expanded primitives and transient indices still use content matching.
+        const bool owned = index_owner && index_owner->data() == indices.data() &&
+                           index_owner->size() == indices.size();
+        upload.indices = geometry_buffer(command, upload, SDL_GPU_BUFFERUSAGE_INDEX,
+                                         index_bytes, owned ? index_owner : nullptr);
         upload.end_copy();
     }
 
@@ -728,8 +723,8 @@ private:
         while (geometry_resident_bytes_ > max_resident_bytes ||
                geometry_cache_.size() > max_entries) {
             const auto entry = geometry_cache_.find(geometry_lru_.front());
-            decoded_buffers_.erase(entry->second.contents.get());
-            geometry_resident_bytes_ -= entry->second.contents->size();
+            decoded_buffers_.erase(entry->second.owner.get());
+            geometry_resident_bytes_ -= entry->second.contents.size();
             // The draw has bound the buffer, so SDL retains it until GPU completion.
             SDL_ReleaseGPUBuffer(device_, entry->second.handle);
             geometry_cache_.erase(entry);
@@ -1076,11 +1071,13 @@ private:
     SDL_GPUTexture* raster_depth_{};
     bool has_custom_viewport_{}, has_custom_scissor_{};
     uint64_t render_passes_started_{}, render_passes_reused_{};
+    std::vector<SDL_GPUBufferBinding> vertex_bindings_;
+    std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings_;
     std::list<uint64_t> geometry_lru_;
     std::unordered_map<uint64_t, ResidentBuffer> geometry_cache_;
     // unordered_map preserves entry addresses on rehash. Remove the secondary
     // index before erasing the owning entry in trim_geometry_cache().
-    std::unordered_map<const std::vector<uint8_t>*, const ResidentBuffer*> decoded_buffers_;
+    std::unordered_map<const void*, const ResidentBuffer*> decoded_buffers_;
     size_t geometry_resident_bytes_{};
     uint64_t geometry_matches_{}, geometry_lookups_{}, geometry_reused_bytes_{};
     std::map<std::pair<std::tuple<uint32_t, uint32_t, uint32_t>, uint64_t>,

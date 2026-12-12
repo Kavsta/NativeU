@@ -106,9 +106,13 @@ void compare_blocks(RplCatalog catalog) {
     std::vector<uint8_t> seed(65536), a(seed.size()), b(seed.size());
     std::mt19937 rng(12345);
     for (auto& byte : seed) byte = uint8_t(rng());
+    // Exercise relocated constant loads on mapped synthetic data as well
+    // as faults. Do not require a copy of the game's data section.
+    constexpr uint32_t constants = 0x080C0000;
     for (auto* image : {&ref, &native}) {
         image->memory = GuestMemory(GmemMode::fast);
         image->memory.map(base, seg.size, seg.permissions, seg.initial_data);
+        image->memory.map(constants, seed.size(), {true, false, false}, seed);
         image->memory.map(data, seed.size(), {true, true, false}, seed);
     }
     Executor interpreter(ref), compiled(native);

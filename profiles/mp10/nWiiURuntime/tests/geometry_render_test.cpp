@@ -88,6 +88,22 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
         for (size_t j = 0; j < pixels.size(); j += 4) red |= pixels[j] != 0;
         test::require(red == (i % 2 == 0), "index lookup checks unsampled bytes");
     }
+    // Keep the same immutable indices across draws. A mismatched owner
+    // must never cause expanded indices to reuse the other GPU buffer.
+    const auto retained = std::make_shared<const std::vector<uint32_t>>(258, 0);
+    collision[2] = 2;
+    for (int i = 0; i < 4; ++i) {
+        const auto visible = i == 2;
+        const auto src = visible ? std::span<const uint32_t>(collision)
+                                 : std::span<const uint32_t>(*retained);
+        gpu.clear(target, {0, 0, 0, 1});
+        gpu.draw({1, 2, 0}, shader, target, std::span(&streams[2], 1), src,
+                 vu, fu, {}, {}, nullptr, 1, retained);
+        const auto pixels = gpu.download(target);
+        bool red = false;
+        for (size_t j = 0; j < pixels.size(); j += 4) red |= pixels[j] != 0;
+        test::require(red == visible, "index owner and span must agree");
+    }
     // Exceed the 64 MiB bound. Old decoded owners must be dropped with
     // their buffers even when SDL still holds the submitted GPU commands.
     for (uint32_t i = 0; i < 1300; ++i) {

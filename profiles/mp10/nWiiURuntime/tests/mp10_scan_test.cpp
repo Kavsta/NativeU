@@ -7,7 +7,7 @@
 int main() {
     using namespace nwii::runtime;
     for (auto transfer : {ScanTransfer::none, ScanTransfer::encode, ScanTransfer::decode}) {
-        for (size_t count : {0, 1, 15, 16, 17, 255, 256, 259, 854, 1280}) {
+        for (size_t count : {0, 1, 15, 16, 17, 255, 256, 259, 854, 1280, 854 * 480 + 3, 1280 * 720}) {
             std::vector<uint8_t> src(count * 4 + 2);
             for (size_t i = 0; i < count; ++i) {
                 for (size_t c = 0; c < 4; ++c)

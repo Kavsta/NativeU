@@ -49,14 +49,19 @@ Normal launches use live input and have no scripted buttons or forced mute.
 A full US build looks for `bd001.rpl` beside the RPX. When its SHA-256
 matches [bd001.hot](bd001.hot), the builder compiles 576 profiled
 Mushroom Park blocks with the same PowerPC emitter as the main program.
+When `tenst.rpx`, `boot.rpl` and `menu.rpl` are also available, it runs
+the runtime linker in the observed load order and generates another
+[139 blocks](bd001.linked.hot) using the predicted linked addresses.
+If the layout differs in play, the usual byte checks reject mismatches.
+A missing dependency leaves the original 576 blocks available.
 The profile contains a module digest followed by pairs of hexadecimal
 byte offsets from the start of the executable section and decimal
 instruction counts. It contains no instruction bytes. Keep generated
 sources, object files and the resulting game app local.
 
 The profile was selected from a sampled opening sequence in Mushroom
-Park. Blocks stop at branches, branch targets and observed relocation
-boundaries. A profile is a performance hint. The loader checks the module
+Park. Blocks stop at branches and observed branch targets. The original
+profile also stops before relocated words. A profile is a performance hint. The loader checks the module
 name, digest, read-only text, post-link bytes, branch overrides, import
 slots and host patches. A mismatch leaves the affected code interpreted.
 The dispatcher checks the remaining quantum and the compiled entry
@@ -72,7 +77,7 @@ blocks, late patches, imports and partial instruction budgets.
 
 ## Guest dispatch and display copies
 
-The standalone US runner uses [512 sampled RPX offsets](nWiiURecomp/src/mp10_dispatch.inc)
+The standalone US runner uses [2,048 sampled RPX offsets](nWiiURecomp/src/mp10_dispatch.inc)
 to enter existing compiled functions directly. The generator checks the
 profile digest and only selects entries present in this translation. Offsets
 are relative to the first translated block. The executor retains the original
@@ -80,12 +85,21 @@ instruction budget checks. When chaining is disabled or a patch overlaps,
 the entry returns to the original shard dispatcher. The external module
 still performs its original live word checks.
 
+The index cache verifies every guest byte before reusing a decoded vector.
+A guest write creates a new vector. The renderer retains the old one for
+the lifetime of its GPU buffer. Expanded primitives and other temporary
+indices still require a full byte comparison on a cache hit.
+
 The guest scan copy groups four contiguous pixels at a time for unscaled
 widths and handles the remaining pixels individually. It writes directly
 into validated, separate guest arena buffers. Aliased buffers use staging.
 On Apple silicon the asynchronous display path can apply the same 8-bit
 sRGB table while copying a mapped GPU image into staging, preserving alpha.
-These changes leave guest clock rates, draw calls and resolution unchanged.
+At 262,144 pixels or more, the fast path divides guest copies and display
+color conversion into four independent bands on macOS. Each guest copy
+finishes before publishing the write. The renderer finishes color conversion
+before releasing the mapped readback. These changes leave guest clock rates,
+draw calls and resolution unchanged.
 
 ## Metal shader warmup
 
@@ -155,6 +169,7 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_MP10_DIRECT=0` | Keep the original RPX shard dispatcher for all blocks. |
+| `NWIIU_MP10_SCAN_BANDS=0` | Use one CPU thread for guest copies and display color conversion. |
 | `NWIIU_MP10_SCAN_FAST=0` | Compare the original staged guest copy and scalar display conversion. |
 | `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
 | `NWIIU_SCHED_INDEX=verify` | Cross-check ready and sleeping threads and scan for missed waiters. |
