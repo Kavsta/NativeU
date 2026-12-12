@@ -14,6 +14,7 @@
 #include "runtime/mac_audio_menu.h"
 #include "runtime/mac_play_activity.h"
 #include "runtime/scan_async.h"
+#include "runtime/mp10_scan.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
 
@@ -2857,8 +2858,15 @@ private:
             // copy when the guest scan buffer uses a different transfer function.
             if (slot.color_transfer != ScanTransfer::none ||
                 (target == 1 && NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr)) {
-                destination.pixels.assign(bytes.begin(), bytes.end());
-                scan_convert_rgba8(slot.color_transfer, destination.pixels.data(), bytes.size() / 4);
+                if (fast_scan_enabled()) {
+                    destination.pixels.resize(bytes.size());
+                    stage_scan(slot.color_transfer, bytes.data(), destination.pixels.data(),
+                               bytes.size() / 4);
+                } else {
+                    destination.pixels.assign(bytes.begin(), bytes.end());
+                    scan_convert_rgba8(slot.color_transfer, destination.pixels.data(),
+                                       bytes.size() / 4);
+                }
                 bytes = destination.pixels;
             }
             if (!SDL_UpdateTexture(destination.texture, nullptr, bytes.data(),

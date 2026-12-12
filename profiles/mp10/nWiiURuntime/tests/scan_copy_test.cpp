@@ -13,7 +13,7 @@ constexpr uint32_t kReturn = 0x02000000;
 constexpr uint32_t kSetTv = 0xc0001000, kSetDrc = kSetTv + 4, kCopy = kSetDrc + 4;
 constexpr uint32_t kBuffer = 0x20000000, kPixels = 0x21000000;
 
-void check_scan(bool drc, bool tiled) {
+void check_scan(bool drc, bool tiled, bool alias) {
     ExecutionImage image;
     constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
     image.memory.map(kReturn, branch.size(), {true, false, true}, branch);
@@ -25,6 +25,8 @@ void check_scan(bool drc, bool tiled) {
     const uint32_t width = drc ? 854 : 640;
     image.memory.map(kBuffer, 0x9c, {true, true, false});
     image.memory.map(kPixels, size, {true, true, false});
+    const uint32_t dst_address = alias ? kPixels : kPixels + 0x400000;
+    if (!alias) image.memory.map(dst_address, size, {true, true, false});
     auto set = [&](uint32_t offset, uint32_t value) {
         image.memory.write32(kBuffer + offset, value, 0);
     };
@@ -47,8 +49,8 @@ void check_scan(bool drc, bool tiled) {
         test::require(stop.category == StopCategory::instruction_budget &&
                       cpu.pc == kReturn, "GX2 scan import returned");
     };
-    // Deliberately alias the source and destination, including the tiled case.
-    call(drc ? kSetDrc : kSetTv, {kPixels, size, 1, 0x1a, 1});
+    // Exercise both the direct arena write and the alias-safe staging path.
+    call(drc ? kSetDrc : kSetTv, {dst_address, size, 1, 0x1a, 1});
     std::vector<uint8_t> expected(size), actual(size), input(size);
     for (unsigned pass = 0; pass < 4; ++pass) {
         // Reuse the same offset table when the channel order changes.
@@ -70,8 +72,9 @@ void check_scan(bool drc, bool tiled) {
             }
         }
         image.memory.write_bytes(kPixels, input, 0);
+        if (!alias) image.memory.fill(dst_address, size, std::array<uint8_t, 1>{0xff}, 0);
         call(kCopy, {kBuffer, drc ? 4u : 1u});
-        image.memory.read_bytes(kPixels, actual, 0);
+        image.memory.read_bytes(dst_address, actual, 0);
         test::require(actual == expected, "scan preserves pixels, refreshes aliased input and clears padding");
     }
 }
@@ -79,7 +82,9 @@ void check_scan(bool drc, bool tiled) {
 
 int main() {
     for (bool drc : {false, true}) {
-        check_scan(drc, false);
-        check_scan(drc, true);
+        for (bool alias : {false, true}) {
+            check_scan(drc, false, alias);
+            check_scan(drc, true, alias);
+        }
     }
 }

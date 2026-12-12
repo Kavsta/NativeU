@@ -8,6 +8,7 @@
 #include "runtime/latte_surface.h"
 #include "runtime/memory.h"
 #include "runtime/machine.h"
+#include "runtime/mp10_scan.h"
 
 #include <algorithm>
 #include <bit>
@@ -1462,8 +1463,11 @@ void Gx2Runtime::copy_color_buffer_to_scan(
     if (reuse_layout && scan_size <= 16u * 1024 * 1024) {
         // For unscaled widths the GX2 tiling function keeps each aligned
         // group of four RGBA pixels contiguous (x bits 0 and 1 are linear).
-        const uint32_t group = width == scan.width && width % 4 == 0 ? 4 : 1;
-        const uint32_t bytes = group * 4;
+        // The DRC's 854 pixels leave two scalar texels at the end of each row.
+        const bool fast = fast_scan_enabled();
+        const uint32_t group = width == scan.width && (fast || width % 4 == 0) ? 4 : 1;
+        const uint32_t grouped = scan.width / group * group;
+        const uint32_t entries = grouped / group + (scan.width - grouped);
         using Layout = std::array<uint32_t, 8>;
         struct Offsets {
             Layout key{};
@@ -1475,42 +1479,61 @@ void Gx2Runtime::copy_color_buffer_to_scan(
                          scan.width, scan.height};
         if (table.key != key) {
             std::vector<uint32_t> offsets;
-            offsets.reserve(static_cast<size_t>(scan.width / group) * scan.height);
+            offsets.reserve(static_cast<size_t>(entries) * scan.height);
             for (uint32_t y = 0; y < scan.height; ++y) {
                 const auto sy = static_cast<uint32_t>(uint64_t{height} * y / scan.height);
-                for (uint32_t x = 0; x < scan.width; x += group) {
+                for (uint32_t x = 0; x < scan.width;) {
+                    const uint32_t pixels = x < grouped ? group : 1;
+                    const uint32_t bytes = pixels * 4;
                     const auto sx = static_cast<uint32_t>(uint64_t{width} * x / scan.width);
                     const auto offset = surface_pixel_offset(sx, sy, pitch, mode, swizzle, 4);
                     if (offset > image_size || image_size - offset < bytes)
                         throw GuestFault("invalid GX2 color surface image size", image,
                                          image_size, pc, MemoryAccess::read);
                     offsets.push_back(offset);
+                    x += pixels;
                 }
             }
             table.bytes = std::move(offsets);
             table.key = key;
         }
-        // Read directly from checked arena memory when possible. Stage the
-        // entire output so aliased scan buffers still see the original source.
+        // All offsets have been validated before the first destination write.
+        // Aliased buffers must still see the entire original source.
         const auto* source = memory_.checked_span(image, image_size, pc, MemoryAccess::read);
         if (!source) {
             surface_scratch_.resize(image_size);
             memory_.read_bytes(image, surface_scratch_, pc);
             source = surface_scratch_.data();
         }
-        scan_scratch_.resize(static_cast<size_t>(scan_size));
+        const bool separate = uint64_t{image} + image_size <= scan.address ||
+                              uint64_t{scan.address} + scan_size <= image;
+        const bool tracing = NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") ||
+                             NWII_CACHED_GETENV("NWIIU_POOL_TRACE") ||
+                             NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE");
+        const auto size = static_cast<uint32_t>(scan_size);
+        auto* direct = fast && separate && !tracing
+            ? memory_.checked_span(scan.address, size, pc, MemoryAccess::write) : nullptr;
+        if (!direct) scan_scratch_.resize(size);
+        auto* output = direct ? direct : scan_scratch_.data();
         // The MP10 color surface uses 0x19. Keep the scalar path's R/B
         // mapping while letting Clang shuffle four adjacent texels together.
         const auto copy_rows = [&]<uint32_t Group, bool SwapRB>() {
             size_t i = 0;
             for (uint32_t y = 0; y < scan.height; ++y) {
-                auto* row = scan_scratch_.data() + size_t{y} * scan.pitch * 4;
-                for (uint32_t x = 0; x < scan.width; x += Group) {
+                auto* row = output + size_t{y} * scan.pitch * 4;
+                for (uint32_t x = 0; x < grouped; x += Group) {
                     auto* out = row + x * 4;
                     std::memcpy(out, source + table.bytes[i++], Group * 4);
                     if constexpr (SwapRB) {
                         for (uint32_t j = 0; j < Group * 4; j += 4)
                             std::swap(out[j], out[j + 2]);
+                    }
+                }
+                if constexpr (Group == 4) {
+                    for (uint32_t x = grouped; x < scan.width; ++x) {
+                        auto* out = row + x * 4;
+                        std::memcpy(out, source + table.bytes[i++], 4);
+                        if constexpr (SwapRB) std::swap(out[0], out[2]);
                     }
                 }
                 std::memset(row + scan.width * 4, 0, (scan.pitch - scan.width) * 4);
@@ -1523,7 +1546,8 @@ void Gx2Runtime::copy_color_buffer_to_scan(
             if (format == 0x19) copy_rows.operator()<1, true>();
             else copy_rows.operator()<1, false>();
         }
-        memory_.write_bytes(scan.address, scan_scratch_, pc);
+        if (direct) memory_.mark_written(scan.address, size);
+        else memory_.write_bytes(scan.address, scan_scratch_, pc);
         return;
     }
     surface_scratch_.resize(image_size);

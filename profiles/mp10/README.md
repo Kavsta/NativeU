@@ -70,6 +70,23 @@ also runs every compiled block against the interpreter at a different
 base address. Without local title data, the test still checks synthetic
 blocks, late patches, imports and partial instruction budgets.
 
+## Guest dispatch and display copies
+
+The standalone US runner uses [512 sampled RPX offsets](nWiiURecomp/src/mp10_dispatch.inc)
+to enter existing compiled functions directly. The generator checks the
+profile digest and only selects entries present in this translation. Offsets
+are relative to the first translated block. The executor retains the original
+instruction budget checks. When chaining is disabled or a patch overlaps,
+the entry returns to the original shard dispatcher. The external module
+still performs its original live word checks.
+
+The guest scan copy groups four contiguous pixels at a time for unscaled
+widths and handles the remaining pixels individually. It writes directly
+into validated, separate guest arena buffers. Aliased buffers use staging.
+On Apple silicon the asynchronous display path can apply the same 8-bit
+sRGB table while copying a mapped GPU image into staging, preserving alpha.
+These changes leave guest clock rates, draw calls and resolution unchanged.
+
 ## Metal shader warmup
 
 On the first visit to a scene, the renderer records the generated vertex and
@@ -133,6 +150,8 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_MP10_PREWARM=0` | Disable shader journal reads and writes and background preparation. |
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
+| `NWIIU_MP10_DIRECT=0` | Keep the original RPX shard dispatcher for all blocks. |
+| `NWIIU_MP10_SCAN_FAST=0` | Compare the original staged guest copy and scalar display conversion. |
 | `NWIIU_SCAN_LAYOUT=0` | Use the scalar guest scan copy. |
 | `NWIIU_SCHED_INDEX=verify` | Cross-check ready and sleeping threads and scan for missed waiters. |
 | `NWIIU_SWAP_TIMINGS=1` | Log swap number, timestamp, draw count, keyboard focus and RPL registrations. On macOS, `MP10-THREAD` gives cumulative calling-thread CPU time in ns. |

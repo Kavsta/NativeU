@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <map>
 #include <set>
 #include <span>
@@ -351,7 +352,60 @@ std::string profile_source(const analyzer::GameConfig& config) {
     return output.str();
 }
 
-std::string runner_source(const analyzer::GameConfig& config) {
+// Only the standalone runner has validated the RPX and applied its relocations.
+// Keep the external module's dispatcher and its live word checks intact.
+void emit_direct_entries(std::ostream& out, const analyzer::GameConfig& config,
+                         std::span<const TranslatedBlock> blocks) {
+    if (config.target.sha256 !=
+        "2ce4b4e50c5bf826ef8bb7c2166db242f9de590baf7fe7d5896f1367ec34b8c1") {
+        out << "static void install_direct_entries(nwii::runtime::Executor&) {}\n";
+        return;
+    }
+    static constexpr uint32_t hot[] = {
+#include "mp10_dispatch.inc"
+    };
+    static_assert(std::is_sorted(std::begin(hot), std::end(hot)));
+    out << R"(
+#include "runtime/patch_guard.h"
+#include <cstdlib>
+namespace {
+using namespace nwii::runtime;
+// Executor checks the first block's budget. Delegate to the normal shard
+// when diagnostics or patches are active, including patches added later.
+template<uint32_t Pc, uint32_t Count, NativeThunk Direct, NativeThunk Shard>
+void enter_hot(CPUContext& cpu, GuestMemory& mem) {
+    if (cpu.native_chain && !range_has_patch(Pc, Count)) {
+        Direct(cpu, mem);
+    } else {
+        Shard(cpu, mem);
+    }
+}
+)";
+
+    std::ostringstream install;
+    install << R"(
+void install_direct_entries(Executor& executor) {
+    if (const auto* opt = std::getenv("NWIIU_MP10_DIRECT"); opt && *opt == '0') return;
+)";
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        const auto& entry = blocks[i];
+        const auto offset = entry.block.start - blocks.front().block.start;
+        if (!std::binary_search(std::begin(hot), std::end(hot), offset))
+            continue;
+        const auto shard = dispatch_name(i / kBlocksPerShard);
+        const auto pc = hex32(entry.block.start);
+        const auto count = entry.block.instruction_count;
+        out << "extern \"C\" void " << entry.symbol << "(CPUContext&, GuestMemory&);\n"
+            << "extern \"C\" void " << shard << "(CPUContext&, GuestMemory&);\n";
+        install << "    executor.register_native(" << pc << ", " << count
+                << ", &enter_hot<" << pc << ", " << count << ", "
+                << entry.symbol << ", " << shard << ">);\n";
+    }
+    out << install.str() << "}\n} // namespace\n";
+}
+
+std::string runner_source(const analyzer::GameConfig& config,
+                          std::span<const TranslatedBlock> blocks) {
     std::ostringstream output;
     output << R"(#define SDL_MAIN_HANDLED
 #include <SDL3/SDL.h>
@@ -377,8 +431,9 @@ std::string runner_source(const analyzer::GameConfig& config) {
 
 void register_recompiled_blocks(nwii::runtime::Executor& executor);
 
-)" << profile_source(config)
-           << R"(
+)" << profile_source(config);
+    emit_direct_entries(output, config, blocks);
+    output << R"(
 int main(int argc, char** argv) {
     try {
         nwii::runtime::configure_mp10();
@@ -395,6 +450,7 @@ int main(int argc, char** argv) {
                                        options.save_root, options.shared_font,
                                        profile_hooks());
         register_recompiled_blocks(machine.executor());
+        install_direct_entries(machine.executor());
         machine.executor().set_trace_enabled(options.trace);
 
         nwii::runtime::ExecutionStop stop;
@@ -827,7 +883,7 @@ ProjectSummary generate_native_project(
         files.emplace_back(shard_name(shard), std::move(source));
     }
     files.emplace_back("registry.cpp", registry_source(translated, shard_count));
-    files.emplace_back("main.cpp", runner_source(config));
+    files.emplace_back("main.cpp", runner_source(config, translated));
     files.emplace_back("module.cpp", module_source(config));
     files.emplace_back("program.cmake",
                        program_cmake_source(shard_count, prefix));
