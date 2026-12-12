@@ -20,6 +20,10 @@ void check_scan(bool drc, bool tiled, bool alias) {
     image.imports.emplace(kSetTv, ImportTarget{"gx2", "GX2SetTVBuffer"});
     image.imports.emplace(kSetDrc, ImportTarget{"gx2", "GX2SetDRCBuffer"});
     image.imports.emplace(kCopy, ImportTarget{"gx2", "GX2CopyColorBufferToScanBuffer"});
+    constexpr uint32_t kUniform = kCopy + 4;
+    image.imports.emplace(kUniform, ImportTarget{"gx2", "GX2SetVertexUniformReg"});
+    constexpr uint32_t kAlpha = kUniform + 4;
+    image.imports.emplace(kAlpha, ImportTarget{"gx2", "GX2SetAlphaTestReg"});
     const uint32_t pitch = drc ? 864 : 640;
     const uint32_t size = pitch * 480 * 4;
     const uint32_t width = drc ? 854 : 640;
@@ -49,6 +53,24 @@ void check_scan(bool drc, bool tiled, bool alias) {
         test::require(stop.category == StopCategory::instruction_budget &&
                       cpu.pc == kReturn, "GX2 scan import returned");
     };
+    for (uint32_t control : {12u, 3u, 14u}) {
+        image.memory.write32(kPixels, control, 0);
+        image.memory.write32(kPixels + 4, 0x3f000000, 0);
+        call(kAlpha, {kPixels});
+        const auto& test_state = runtime.gx2().state().alpha_test;
+        test::require(test_state.valid && test_state.args[0] == (control >> 3) &&
+                      test_state.args[1] == (control & 7) && test_state.args[2] == 0x3f000000,
+                      "GX2 alpha comparison, enable bit and reference");
+    }
+    // Unaligned registers across a page boundary, including the last slot.
+    for (uint32_t value : {0x89abcdefu, 0x01800203u}) {
+        image.memory.write32(kPixels + 4095, value, 0);
+        image.memory.write32(kPixels + 4099, ~value, 0);
+        call(kUniform, {1022, 2, kPixels + 4095});
+        const auto& regs = runtime.gx2().state().vertex_uniform_registers;
+        test::require(regs[1021] == 0 && regs[1022] == value && regs[1023] == ~value,
+                      "GX2 unaligned big-endian register update");
+    }
     // Exercise both the direct arena write and the alias-safe staging path.
     call(drc ? kSetDrc : kSetTv, {dst_address, size, 1, 0x1a, 1});
     std::vector<uint8_t> expected(size), actual(size), input(size);

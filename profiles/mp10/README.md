@@ -75,15 +75,31 @@ also runs every compiled block against the interpreter at a different
 base address. Without local title data, the test still checks synthetic
 blocks, late patches, imports and partial instruction budgets.
 
+## Frame pacing
+
+The interactive player limits the TV and GamePad together to 60 swaps per
+second. It waits only for the remaining time in each 16.67 ms frame. A
+slow frame resets the deadline, so slow scenes can run below 60 FPS.
+The limit also applies during replays. With `NWIIU_SWAP_TIMINGS=1`,
+`MP10-PACE` gives the swap, work time and actual time spent waiting
+for the limiter in nanoseconds. `MP10-EVENT` reports the next swap and elapsed time
+when draining window events takes at least 2 ms.
+
 ## Guest dispatch and display copies
 
-The standalone US runner uses [2,048 sampled RPX offsets](nWiiURecomp/src/mp10_dispatch.inc)
+The standalone US runner uses [2,709 sampled RPX offsets](nWiiURecomp/src/mp10_dispatch.inc)
 to enter existing compiled functions directly. The generator checks the
 profile digest and only selects entries present in this translation. Offsets
 are relative to the first translated block. The executor retains the original
 instruction budget checks. When chaining is disabled or a patch overlaps,
 the entry returns to the original shard dispatcher. The external module
 still performs its original live word checks.
+
+The renderer reuses staging buffers for vertex streams, textures and
+uniforms. It reads unaligned big-endian uniform words from validated guest
+memory and retains scalar reads for noncontiguous memory. Metal submits
+batches of up to 96 operations by default. Set `NWIIU_BATCH_FLUSH=24`
+to compare the previous batch size.
 
 The index cache verifies every guest byte before reusing a decoded vector.
 A guest write creates a new vector. The renderer retains the old one for
@@ -134,6 +150,13 @@ the lower-left announcer. The player Toad on the right has red spots.
 Latte texture samples apply the texture component map first, then the
 instruction’s channel selectors. A masked register channel retains its
 previous value. The test `latte_sample_test` covers this ordering.
+
+Check that the grass, flowers and tree canopies show the scenery through
+their transparent edges. The fragment shader applies the GX2 alpha test
+to color output zero before writing color or depth. The comparison mode
+selects a shader variant. Its reference value can change between draws
+without compiling another shader. A journal from an older build needs one
+visit to record any new variants.
 
 The profile uses the sRGB flag on supported color textures (RGBA8, BC1 and
 BC3), then applies the requested transfer function when the TV or GamePad

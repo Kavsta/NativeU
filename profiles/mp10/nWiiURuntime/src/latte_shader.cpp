@@ -20,6 +20,17 @@
 #include <vector>
 
 namespace nwii::runtime {
+
+std::string latte_alpha_discard(uint32_t compare) {
+    // GX2 compare functions in hardware order. Only the operation is
+    // specialized. A changing cutoff remains a per-draw uniform.
+    static constexpr std::array<const char*, 8> ops{"", "<", "==", "<=", ">", "!=", ">=", ""};
+    if (compare == 0) return "  discard;\n";
+    if (compare >= 7) return {};
+    return std::string{"  if (!(outColor0.a "} + ops[compare] +
+           " alphaRef.x)) discard;\n";
+}
+
 namespace {
 constexpr std::array<const char*, 4> kChannel{"x", "y", "z", "w"};
 
@@ -327,6 +338,7 @@ public:
 
     const std::vector<uint32_t>& samplers() const { return samplers_; }
     const std::vector<uint32_t>& fetch_blocks() const { return fetch_blocks_; }
+    bool exports_color0() const { return exports_color0_; }
     const std::array<bool, 30>& vertex_exports() const { return vertex_exports_; }
     int exec_stack_capacity() const { return exec_stack_capacity_; }
     const std::vector<LatteUniformBlockRef>& uniform_blocks() const {
@@ -988,6 +1000,7 @@ private:
                 throw std::runtime_error("unsupported Latte vertex export");
             }
         } else if (type == 0 && base < 8) {
+            if (base == 0) exports_color0_ = true;
             output << "  outColor" << base << " = " << value << ";\n";
         } else if (type == 1 && base == 61) {
             output << "  gl_FragDepth = R[" << gpr << "].x;\n";
@@ -1006,6 +1019,7 @@ private:
     std::array<uint32_t, 2> kcache_banks_{};
     std::vector<LatteUniformBlockRef> uniform_blocks_;
     std::vector<uint32_t> fetch_blocks_;
+    bool exports_color0_{};
     std::array<bool, 30> vertex_exports_{};
     uint32_t group_index_{};
     int exec_stack_depth_{};
@@ -1259,6 +1273,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     if (input.map_texture_components) {
         fragment << "uvec4 texture_map[" << kLatteTextureMapSlots / 4 << "]; ";
     }
+    if (input.alpha_compare < 7) fragment << "vec4 alphaRef; ";
     fragment << "};\n";
     for (size_t i = 0; i < result.ps_sampler_slots.size(); ++i) {
         fragment << "layout(set=2, binding=" << i
@@ -1286,6 +1301,9 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
             NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
             fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";
         }
+    }
+    if (pixel_emitter.exports_color0()) {
+        fragment << latte_alpha_discard(input.alpha_compare);
     }
     fragment << "}\n";
     result.fragment_glsl = fragment.str();

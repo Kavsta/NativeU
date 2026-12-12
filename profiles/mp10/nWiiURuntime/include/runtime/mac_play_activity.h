@@ -10,6 +10,7 @@ public:
     MacPlayActivity(const MacPlayActivity&) = delete;
     MacPlayActivity& operator=(const MacPlayActivity&) = delete;
 #if defined(__APPLE__)
+    static void prepare_window(void* native);
     ~MacPlayActivity();
     void begin();
 private:

@@ -14,7 +14,7 @@ inline void configure_mp10() {
                      "NWIIU_GPU_MERGE_PASSES", "NWIIU_TEX_SRGB", "NWIIU_SCAN_SRGB"}) {
         setenv(key, "1", 0);
     }
-    setenv("NWIIU_BATCH_FLUSH", "24", 0);
+    setenv("NWIIU_BATCH_FLUSH", "96", 0);
     setenv("NWIIU_WINDOW_TITLE", "Mario Party 10", 0);
 #ifdef NWIIU_ENABLE_METAL
     setenv("NWIIU_GPU_BACKEND", "metal", 0);

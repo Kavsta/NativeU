@@ -1,12 +1,19 @@
 #include "runtime/mac_play_activity.h"
 
-#import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
 
 namespace nwii::runtime {
+
+void MacPlayActivity::prepare_window(void* native) {
+    // The SDL window has no restorable document or game state.
+    NSWindow* window = (__bridge NSWindow*)native;
+    window.restorable = NO;
+    [window disableSnapshotRestoration];
+}
 
 void MacPlayActivity::begin() {
     if (token_) return;

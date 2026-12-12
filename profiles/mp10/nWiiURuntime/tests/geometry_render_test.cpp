@@ -171,6 +171,26 @@ void main() { color = texture(image0, vec2(0.5)); }
         }
         gpu.release(texture);
     }
+    // A cutout must leave the background untouched. Change the threshold
+    // without changing the shader, texture or pipeline, then restore it.
+    shader.fragment_glsl = R"(#version 450
+layout(location=0) out vec4 outColor0;
+layout(set=2,binding=0) uniform sampler2D image0;
+layout(std140,set=3,binding=0) uniform PsRegs { vec4 alphaRef; };
+void main() { outColor0 = texture(image0, vec2(0.5));
+)" + latte_alpha_discard(4) + "}\n";
+    shader.fragment_spirv = compile_latte_stage(shader.fragment_glsl, false);
+    auto leaf = gpu.create_texture(1, 1, texel, false);
+    for (const float cutoff : {0.5f, 0.0f, 0.5f}) {
+        const std::array<uint32_t, 4> ref{std::bit_cast<uint32_t>(cutoff), 0, 0, 0};
+        gpu.clear(target, {0, 1, 0, 1});
+        gpu.draw({3, 6, 0}, shader, target, std::span(&stream, 1), indices,
+                 uniforms, ref, {}, std::span(&leaf, 1));
+        auto pixels = gpu.download(target);
+        test::require(pixels[1] == (cutoff > 0 ? 255 : texel[1]) &&
+                      pixels[3] == (cutoff > 0 ? 255 : texel[3]), "GX2 cutout alpha test");
+    }
+    gpu.release(leaf);
     // A single image, sampled beyond the right edge. Repeating must
     // return the left red texel, clamping must keep the right green one.
     // Change the sampler without changing the texture or pipeline key.

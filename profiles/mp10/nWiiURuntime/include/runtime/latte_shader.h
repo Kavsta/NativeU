@@ -35,7 +35,11 @@ struct LatteShaderInput {
     bool remap_clip_z{};
     std::array<uint32_t, 2> fetch_divisors{};
     bool map_texture_components{};
+    uint32_t alpha_compare{7};  // GX2_COMPARE_FUNC_ALWAYS, also used when disabled
 };
+
+// Applied to the exported fragment alpha before depth and color writes.
+std::string latte_alpha_discard(uint32_t compare);
 
 constexpr uint32_t kLatteTextureMapSlots = 32;
 constexpr uint32_t kLatteIdentityTextureMap = 0x00010203u;

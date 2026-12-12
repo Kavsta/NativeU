@@ -17,6 +17,7 @@
 #include "runtime/mac_play_activity.h"
 #include "runtime/scan_async.h"
 #include "runtime/mp10_scan.h"
+#include "runtime/mp10_pacing.h"
 #include "runtime/mp10_texture.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
@@ -69,6 +70,10 @@ public:
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
+#if defined(__APPLE__)
+        MacPlayActivity::prepare_window(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr));
+#endif
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
 #if defined(__APPLE__)
@@ -192,11 +197,20 @@ public:
     WiiURenderer& operator=(const WiiURenderer&) = delete;
 
     bool pump_events() {
+        const auto started = raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))
+            ? SDL_GetTicksNS() : 0;
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
                 return false;
             }
+        }
+        if (started) {
+            const auto elapsed = SDL_GetTicksNS() - started;
+            if (elapsed >= 2'000'000)
+                std::fprintf(stderr, "MP10-EVENT %llu %llu\n",
+                             static_cast<unsigned long long>(swap_count_ + 1),
+                             static_cast<unsigned long long>(elapsed));
         }
         const bool* key = SDL_GetKeyboardState(nullptr);
         uint32_t buttons = 0;
@@ -1564,13 +1578,17 @@ private:
                                                pixels, srgb))
             .first->second;
     }
-    std::vector<uint32_t> gpu_uniforms(
+    void gpu_uniforms(
+        std::vector<uint32_t>& values,
         std::span<const uint32_t> registers,
         std::span<const Gx2UniformBlockState> blocks,
         std::span<const LatteUniformBlockRef> refs,
         std::span<const uint32_t> fetch_blocks = {},
         const char* stage = "shader") {
-        std::vector<uint32_t> values(registers.begin(), registers.end());
+        values.clear();
+        values.reserve(registers.size() + std::max<size_t>(1, refs.size()) * 4 +
+                       fetch_blocks.size() * kLatteFetchBlockVectors * 4 + kLatteTextureMapSlots + 4);
+        values.assign(registers.begin(), registers.end());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
@@ -1588,9 +1606,8 @@ private:
         if (refs.empty()) {
             values.resize(values.size() + 4);
             append_fetch_blocks();
-            return values;
+            return;
         }
-        values.reserve(values.size() + refs.size() * 4);
         for (const auto ref : refs) {
             if (ref.block >= blocks.size() || !blocks[ref.block].valid ||
                 blocks[ref.block].size < 16 ||
@@ -1614,13 +1631,19 @@ private:
             }
         }
         append_fetch_blocks();
-        return values;
     }
 
 
     std::array<uint32_t, 2> fetch_divisors(uint32_t shader) {
         return {mem_.read32(shader + 0x18, 0),
                 mem_.read32(shader + 0x1C, 0)};
+    }
+
+    static uint32_t alpha_compare(const Gx2State& state) {
+        const auto& test = state.alpha_test;
+        return test.valid && test.args[0] &&
+               raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))
+            ? test.args[1] & 7u : 7u;
     }
 
     LatteTranslation translate_shader(const Gx2State& state) {
@@ -1649,7 +1672,8 @@ private:
         return translate_latte(
             {vs_regs, vs, ps_regs, ps, fs, !state.clip_half_z,
              fetch_divisors(state.fetch_shader_address),
-             raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))});
+             raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE")),
+             alpha_compare(state)});
     }
 
     // shader objects are re-loaded at recycled guest addresses
@@ -1705,6 +1729,7 @@ private:
             mix(divisor);
         }
         mix(state.clip_half_z);
+        mix(alpha_compare(state));
         return h;
     }
 
@@ -1849,7 +1874,8 @@ private:
         Mp10IndexOwner index_owner;
         const auto& source_indices = draw_indices(state.last_draw, &max_index,
             state.last_draw.mode == 4 ? &index_owner : nullptr);
-        std::vector<WiiUGpu::VertexStream> streams;
+        auto& streams = stream_scratch_;
+        streams.clear();
         streams.reserve(translated.vertex_inputs.size());
         if (bulk_vertices_) {
             vertex_cache_.begin_draw();
@@ -2081,7 +2107,8 @@ private:
         }
         const auto depth_key = target_key(depth_surface);
         const auto* depth_attachment = raster.state.has_depth ? &depth_key : nullptr;
-        std::vector<WiiUGpu::Texture> vertex_sampled;
+        auto& vertex_sampled = vertex_sample_scratch_;
+        vertex_sampled.clear();
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
             if (slot >= state.vertex_texture_addresses.size()) {
@@ -2106,7 +2133,8 @@ private:
                 return fallback(error.what());
             }
         }
-        std::vector<WiiUGpu::Texture> sampled;
+        auto& sampled = pixel_sample_scratch_;
+        sampled.clear();
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
             if (slot >= state.pixel_texture_addresses.size() ||
@@ -2171,16 +2199,14 @@ private:
                     pixels[0], pixels[1], pixels[2], pixels[3]);
             }
         }
-        std::vector<uint32_t> vertex_uniforms;
-        std::vector<uint32_t> pixel_uniforms;
+        auto& vertex_uniforms = vertex_uniform_scratch_;
+        auto& pixel_uniforms = pixel_uniform_scratch_;
         try {
-            vertex_uniforms =
-                gpu_uniforms(state.vertex_uniform_registers,
+            gpu_uniforms(vertex_uniforms, state.vertex_uniform_registers,
                              state.vertex_uniform_blocks,
                              translated.vertex_uniform_blocks,
                              translated.vertex_fetch_blocks, "vertex");
-            pixel_uniforms =
-                gpu_uniforms(state.pixel_uniform_registers,
+            gpu_uniforms(pixel_uniforms, state.pixel_uniform_registers,
                              state.pixel_uniform_blocks,
                              translated.fragment_uniform_blocks,
                              translated.fragment_fetch_blocks, "pixel");
@@ -2202,6 +2228,10 @@ private:
             };
             append_maps(vertex_uniforms, translated.vs_sampler_slots, vertex_sampled);
             append_maps(pixel_uniforms, translated.ps_sampler_slots, sampled);
+            if (alpha_compare(state) < 7) {
+                // Match PsRegs std140 layout after texture swizzles.
+                pixel_uniforms.insert(pixel_uniforms.end(), {state.alpha_test.args[2], 0, 0, 0});
+            }
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= (NWII_CACHED_GETENV("NWIIU_DIAG_LO") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&
@@ -3140,6 +3170,7 @@ private:
     }
 
     void swap(const Gx2State& state) {
+        const auto frame = pacing_.pace(SDL_GetTicksNS, SDL_DelayPrecise);
         ++swap_count_;
         if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
 #if defined(__APPLE__)
@@ -3148,12 +3179,16 @@ private:
                          static_cast<unsigned long long>(
                              clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)));
 #endif
+            std::fprintf(stderr, "MP10-PACE %llu %llu %llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(frame.work_ns),
+                         static_cast<unsigned long long>(frame.waited_ns));
             std::fprintf(stderr, "MP10-HOST %llu %d\n",
                          static_cast<unsigned long long>(swap_count_),
                          SDL_GetKeyboardFocus() == window_ ? 1 : 0);
             std::fprintf(stderr, "SWAP-TIMING swap=%llu ns=%llu draws=%llu\n",
                          static_cast<unsigned long long>(swap_count_),
-                         static_cast<unsigned long long>(SDL_GetTicksNS()),
+                         static_cast<unsigned long long>(frame.swap_ns),
                          static_cast<unsigned long long>(state.draw_count));
         }
         if (async_scan_) {
@@ -3829,6 +3864,11 @@ private:
     std::vector<uint8_t> bulk_indices_;
     std::vector<uint32_t> index_scratch_;
     Mp10IndexCache index_cache_;
+    // The GPU consumes these spans during draw submission. Keep capacity
+    // across draws, but never reuse contents or guest pointers.
+    std::vector<uint32_t> vertex_uniform_scratch_, pixel_uniform_scratch_;
+    std::vector<WiiUGpu::VertexStream> stream_scratch_;
+    std::vector<WiiUGpu::Texture> vertex_sample_scratch_, pixel_sample_scratch_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TargetKey, DepthTarget> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
@@ -3850,6 +3890,7 @@ private:
     std::array<AsyncScan, 5> scan_readbacks_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
+    Mp10Pacing pacing_;
     uint64_t swap_count_{};
     uint32_t dbg_ub_addr_{};  // debug
     uint64_t scan_copies_{};

@@ -5,6 +5,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2r_resources.h"
+#include "runtime/gx2_state_regs.h"
 #include "runtime/latte_surface.h"
 #include "runtime/memory.h"
 #include "runtime/machine.h"
@@ -207,10 +208,19 @@ void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
         throw GuestFault("invalid GX2 uniform register range", data,
                          count * 4, cpu.pc, MemoryAccess::read);
     }
-    memory.validate_range(data, count * 4, cpu.pc, MemoryAccess::read);
-    for (uint32_t index = 0; index < count; ++index) {
-        registers[offset + index] =
-            read_be32(memory, data + index * 4, cpu.pc);
+    // Validate once for contiguous guest RAM. Sources may be unaligned.
+    if (const auto* bytes = memory.checked_span(data, count * 4, cpu.pc, MemoryAccess::read)) {
+        for (uint32_t index = 0; index < count; ++index) {
+            const auto* word = bytes + index * 4;
+            registers[offset + index] = (uint32_t{word[0]} << 24) |
+                (uint32_t{word[1]} << 16) | (uint32_t{word[2]} << 8) | word[3];
+        }
+    } else {
+        memory.validate_range(data, count * 4, cpu.pc, MemoryAccess::read);
+        for (uint32_t index = 0; index < count; ++index) {
+            registers[offset + index] =
+                read_be32(memory, data + index * 4, cpu.pc);
+        }
     }
     valid = true;
 }
@@ -4063,8 +4073,16 @@ runtime.register_handler(
             if (cpu.gpr[6] & 4u) state_.cb_target_mask = cpu.gpr[5];
             return HleAction::return_to_lr;
         });
+    runtime.register_handler(
+        "gx2", "GX2SetAlphaTestReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto reg = decode_alpha_test_reg(memory_.read32(cpu.gpr[3], cpu.pc));
+            state_.alpha_test = {true, {reg.enable, reg.func,
+                                        memory_.read32(cpu.gpr[3] + 4, cpu.pc)}};
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol :
-         {"GX2SetAlphaTestReg", "GX2SetBlendConstantColorReg",
+         {"GX2SetBlendConstantColorReg",
           "GX2SetDepthStencilControlReg", "GX2SetGeometrySampler",
           "GX2SetGeometrySamplerBorderColor", "GX2SetGeometryShader",
           "GX2SetGeometryShaderInputRingBuffer",
