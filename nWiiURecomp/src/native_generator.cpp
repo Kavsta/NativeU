@@ -1,4 +1,5 @@
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/paired_codegen.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -456,7 +457,7 @@ case 599:
     throw std::invalid_argument("unsupported PowerPC instruction");
 }
 
-void emit_instruction(std::ostringstream& output,
+void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
@@ -1006,6 +1007,12 @@ case 599:
         return;
     }
     case 56:
+        if (paired && paired_float_candidate(instruction)) {
+            output << "    nwii::runtime::ppc::paired::load_pair(cpu, memory, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << instruction.ps_displacement() << ");\n";
+            return;
+        }
         output << "    nwii::runtime::ppc::psq_l(cpu, memory, "
                << instruction.rt() << ", " << instruction.ra() << ", "
                << boolean(instruction.ps_w()) << ", " << instruction.ps_i()
@@ -1211,7 +1218,9 @@ std::string generate_native(
         }
     }
     const bool batch = options != nullptr && options->batch_accounting;
+    const bool paired = use_paired_loads(instructions);
     std::ostringstream output;
+    if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
               "#include \"runtime/ppc_semantics.h\"\n";
@@ -1242,7 +1251,7 @@ std::string generate_native(
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
-            emit_instruction(output, PpcInstruction{instructions[index]},
+            emit_instruction(output, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch);
         } catch (const std::invalid_argument& error) {

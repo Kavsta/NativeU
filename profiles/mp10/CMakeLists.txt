@@ -174,3 +174,8 @@ if(NWIIU_HAVE_WUA)
     target_link_libraries(mp10_wua_filesystem_test PRIVATE nwiiu_runtime)
     add_test(NAME mp10_wua_filesystem_test COMMAND mp10_wua_filesystem_test)
 endif()
+
+add_executable(ppc_pairs_test "${PROJECT_SOURCE_DIR}/nWiiURecomp/tests/ppc_pairs_test.cpp")
+target_link_libraries(ppc_pairs_test PRIVATE nwiiu_recomp)
+target_include_directories(ppc_pairs_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
+add_test(NAME ppc_pairs_test COMMAND ppc_pairs_test)

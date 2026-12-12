@@ -49,6 +49,9 @@ Normal launches use live input and have no scripted buttons or forced mute.
 A full US build looks for `bd001.rpl` beside the RPX. When its SHA-256
 matches [bd001.hot](bd001.hot), the builder compiles 576 profiled
 Mushroom Park blocks with the same PowerPC emitter as the main program.
+Both use the [shared Wii U paired-load selection](../../nWiiURecomp/include/nwiiu/recomp/paired_codegen.h).
+Run `ctest --test-dir <build> -R '^ppc_pairs_test$'` after building the test
+in either configuration to compare load results and guest faults.
 When `tenst.rpx`, `boot.rpl` and `menu.rpl` are also available, it runs
 the runtime linker in the observed load order and generates another
 [139 blocks](bd001.linked.hot) using the predicted linked addresses.

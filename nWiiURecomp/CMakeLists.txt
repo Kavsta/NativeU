@@ -122,3 +122,8 @@ add_shader_test(shader_walk_test tests/shader_walk_test.cpp)
 add_shader_test(shader_identity_test tests/shader_identity_test.cpp)
 add_shader_test(shader_corpus_test tests/shader_corpus_test.cpp)
 add_shader_test(shader_corpus_gate_test tests/shader_corpus_gate_test.cpp)
+
+add_executable(ppc_pairs_test "${PROJECT_SOURCE_DIR}/nWiiURecomp/tests/ppc_pairs_test.cpp")
+target_link_libraries(ppc_pairs_test PRIVATE nwiiu_recomp)
+target_include_directories(ppc_pairs_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
+add_test(NAME ppc_pairs_test COMMAND ppc_pairs_test)
