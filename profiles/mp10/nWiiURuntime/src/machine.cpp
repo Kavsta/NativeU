@@ -1,4 +1,5 @@
 #include "runtime/machine.h"
+#include "runtime/wua_vfs.h"
 #include "runtime/env_cache.h"
 
 #include <algorithm>
@@ -15,6 +16,16 @@
 namespace nwii::runtime {
 
 namespace {
+// The module loader and metadata readers require real paths. Keep the
+// archive as the filesystem root so content stays compressed and seekable.
+std::filesystem::path code_root(const std::filesystem::path& root) {
+    if (!wua::is_wua_file(root)) return root;
+    std::string error;
+    const auto rpx = wua::extract_title_code(root, &error);
+    if (!rpx) throw std::invalid_argument(".wua code: " + error);
+    return rpx->parent_path().parent_path();
+}
+
 constexpr uint32_t kGuestCallReturnStub = 0xC1000008u;
 constexpr const char* kGuestCallReturnModule = "runtime";
 constexpr const char* kGuestCallReturnSymbol = "GuestCallReturn";
@@ -30,8 +41,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  std::optional<std::filesystem::path> save_root,
                  std::optional<std::filesystem::path> shared_font,
                  const std::map<uint32_t, std::string>& hle_hooks)
-    : image_(image), coreinit_(image, std::move(shared_font), title_root),
-      nfp_(image, title_root),
+    : image_(image), code_root_(code_root(title_root)),
+      coreinit_(image, std::move(shared_font), code_root_),
+      nfp_(image, code_root_),
       filesystem_(image, std::move(title_root), std::move(save_root)),
       olv_(image), cafe_runtime_(image), executor_(image) {
     current_ = nullptr;

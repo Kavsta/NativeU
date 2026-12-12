@@ -5,6 +5,8 @@
 //   nwiiu_wua verify <file.wua>                 whole-archive SHA-256 check
 //   nwiiu_wua ls     <file.wua> [path]          merged (update over base) listing
 //   nwiiu_wua cat    <file.wua> <path>          file bytes to stdout
+//   nwiiu_wua extract-rpx <file.wua>           cache the selected RPX and print its path
+//   nwiiu_wua extract-code <file.wua>          cache the RPX, RPLs and metadata
 //   nwiiu_wua sha256 <file.wua> <title-dir>     "<sha256>  ./<rel>" per file of ONE
 //                                               title folder (no overlay), sorted by
 //                                               path bytes; compare with
@@ -57,11 +59,24 @@ int fail(const std::string& message) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        return fail("usage: nwiiu_wua info|verify|ls|cat|sha256 <file.wua> [arg]");
+        return fail("usage: nwiiu_wua info|verify|ls|cat|sha256|extract-rpx|extract-code <file.wua> [arg]");
     }
     const std::string cmd = argv[1];
     const std::filesystem::path file = argv[2];
     std::string error;
+    if (cmd == "extract-rpx" || cmd == "extract-code") {
+        if (argc != 3) {
+            return fail("usage: nwiiu_wua extract-rpx|extract-code <file.wua>");
+        }
+        const auto rpx = cmd == "extract-code"
+            ? nwii::runtime::wua::extract_title_code(file, &error)
+            : nwii::runtime::wua::extract_main_rpx(file, &error);
+        if (!rpx) {
+            return fail(error);
+        }
+        std::cout << rpx->string() << '\n';
+        return 0;
+    }
     if (cmd == "verify") {
         if (!Archive::verify_integrity(file, &error)) {
             return fail("INTEGRITY FAIL: " + error);

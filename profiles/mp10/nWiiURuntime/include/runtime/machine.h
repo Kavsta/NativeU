@@ -175,6 +175,7 @@ private:
     static thread_local bool coop_guest_thread_;
 
     ExecutionImage& image_;
+    std::filesystem::path code_root_;
     CafeCoreinit coreinit_;
     CafeNfp nfp_;
     CafeFilesystem filesystem_;

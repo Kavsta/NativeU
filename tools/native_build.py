@@ -34,6 +34,10 @@ def identify(source):
         source = choices[0]
     with source.open("rb") as fp:
         header = fp.read(0x80)
+        if source.suffix.lower() == ".wua" and len(header) == 0x80:
+            fp.seek(-4, os.SEEK_END)
+            if fp.read(4) == bytes.fromhex("169f52d6"):
+                return "wiiu", source
     ext = source.suffix.lower()
     if ext == ".rpx" and header.startswith(b"\x7fELF"):
         return "wiiu", source
@@ -41,7 +45,7 @@ def identify(source):
             or (ext == ".iso" and header[0x18:0x1c] == WII_MAGIC)
             or (ext == ".wbfs" and header[:4] == b"WBFS")):
         return "wii", source
-    raise ValueError("Expected Wii RVZ, ISO, WBFS, extracted disc, or Wii U RPX")
+    raise ValueError("Expected Wii RVZ, ISO, WBFS, extracted disc, or Wii U RPX/WUA")
 
 
 def disc_id(folder):
@@ -84,6 +88,28 @@ def wiiu_profile(digest, config=None):
     if config is not None:
         raise ValueError("The Mario Party 10 USA profile requires the matching RPX revision")
     return ROOT / "configs/generic.toml"
+
+
+def resolve_wua(source, config, jobs, brew, functions=None):
+    """Compile the small archive tool before selecting a profile by RPX digest."""
+    work = BUILD / "wua"
+    with locked(work):
+        run(["cmake", "-S", ROOT, "-B", work, "-G", "Ninja",
+             "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_PREFIX_PATH={brew}",
+             f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3", "-DNWIIU_WUA=ON"])
+        run(["cmake", "--build", work, "--target", "nwiiu_wua", "-j", str(jobs)])
+
+        def extract(command):
+            line = subprocess.check_output([work / "nwiiu_wua", command, source], text=True)
+            result = Path(line.removesuffix("\n"))
+            if not result.is_absolute() or identify(result) != ("wiiu", result) or result.suffix.lower() != ".rpx":
+                raise ValueError("The archive did not yield a valid Wii U executable")
+            return result
+
+        rpx = extract("extract-rpx")
+        if functions is None and wiiu_profile(sha256(rpx), config) == MP10:
+            rpx = extract("extract-code")
+        return rpx
 
 
 def wiiu(source, config, jobs, brew, functions=None):
@@ -166,6 +192,12 @@ if [[ ! -f "$rpx" ]]; then
     echo "Missing game input: $rpx"
     exit 1
 fi
+for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX; do
+    if [[ -f "$bin/../Resources/$key" ]]; then
+        IFS= read -r value < "$bin/../Resources/$key"
+        if [[ -n "$value" ]]; then export "$key=$value"; else unset "$key"; fi
+    fi
+done
 exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
 '''
 
@@ -195,6 +227,12 @@ def package(app, platform, code, runner, source, brew, sideways=False):
             if "\n" in str(source):
                 raise ValueError("Newlines in Wii U input paths are unsupported")
             (res / "input.txt").write_text(str(source.resolve()) + "\n")
+            if source.suffix.lower() == ".wua":
+                for key in ("NWIIU_WUA_TITLE", "NWIIU_WUA_RPX"):
+                    value = os.getenv(key, "")
+                    if "\n" in value or "\r" in value:
+                        raise ValueError(f"Invalid newline in {key}")
+                    (res / key).write_text(value + "\n")
         shutil.copy2(runner, binary)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
@@ -275,7 +313,9 @@ def main():
         platform, source = identify(args.input.expanduser().resolve(strict=True))
         print(f"{platform} builder selected for {source}", flush=True)
         if args.inspect:
-            if platform == "wiiu":
+            if platform == "wiiu" and source.suffix.lower() == ".wua":
+                print("WUA footer recognized. The build selects the profile from the archived RPX.")
+            elif platform == "wiiu":
                 profile = wiiu_profile(sha256(source), args.config)
                 compat = profile == MP10 and args.only_functions is None
                 print(f"Profile {profile.name}, runtime {'MP10' if compat else 'shared'}")
@@ -290,9 +330,11 @@ def main():
         if platform == "wii":
             result = wii(source, args, brew)
         else:
-            result = wiiu(source, args.config, args.jobs, brew, args.only_functions)
+            executable = (resolve_wua(source, args.config, args.jobs, brew, args.only_functions)
+                          if source.suffix.lower() == ".wua" else source)
+            result = wiiu(executable, args.config, args.jobs, brew, args.only_functions)
             if args.app:
-                result = package(args.app, "wiiu", sha256(source)[:20], result, source, brew)
+                result = package(args.app, "wiiu", sha256(executable)[:20], result, source, brew)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")
