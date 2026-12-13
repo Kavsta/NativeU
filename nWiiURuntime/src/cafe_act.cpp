@@ -2,7 +2,60 @@
 
 #include "runtime/cafe_runtime.h"
 
+#include <array>
+
 namespace nwii::runtime {
+namespace {
+
+constexpr uint16_t ffl_crc16_ccitt(const uint8_t* bytes, uint32_t size) {
+    uint16_t crc = 0;
+    for (uint32_t index = 0; index < size; ++index) {
+        crc ^= static_cast<uint16_t>(bytes[index]) << 8;
+        for (uint32_t bit = 0; bit < 8; ++bit) {
+            crc = (crc & 0x8000) != 0
+                      ? static_cast<uint16_t>((crc << 1) ^ 0x1021)
+                      : static_cast<uint16_t>(crc << 1);
+        }
+    }
+    return crc;
+}
+
+constexpr std::array<uint8_t, kActFflStoreDataSize> make_default_local_mii() {
+    std::array<uint8_t, kActFflStoreDataSize> data{};
+
+    // The high nibble of byte 3 identifies Wii U as the birth platform.
+    // A zero timestamp and device hash keep the local profile anonymous.
+    data[3] = 0x40;
+    data[0x0C] = 0xD0; // normal Mii created on Wii U; timestamp is zero.
+
+    // The runtime's profile is deliberately plain and local. All unspecified
+    // face fields remain at their format defaults.
+    constexpr char16_t name[] = u"Local";
+    for (uint32_t index = 0; index < 5; ++index) {
+        const uint16_t character = static_cast<uint16_t>(name[index]);
+        data[0x1A + index * 2] = static_cast<uint8_t>(character);
+        data[0x1B + index * 2] = static_cast<uint8_t>(character >> 8);
+        data[0x48 + index * 2] = static_cast<uint8_t>(character);
+        data[0x49 + index * 2] = static_cast<uint8_t>(character >> 8);
+    }
+    data[0x2E] = 0x40; // neutral height
+    data[0x2F] = 0x40; // neutral build
+    // FFLStoreData encodes eyebrow Y in bits 9..13 of the little-endian
+    // field at 0x3a. A zero-filled position fails the 3..18 range check.
+    constexpr uint8_t eyebrow_y = 10;
+    data[0x3B] = eyebrow_y << 1;
+
+    // FFLStoreData stores its CRC-16/CCITT in big-endian order at 0x5E.
+    const uint16_t crc = ffl_crc16_ccitt(data.data(), 0x5E);
+    data[0x5E] = static_cast<uint8_t>(crc >> 8);
+    data[0x5F] = static_cast<uint8_t>(crc);
+    return data;
+}
+
+constexpr auto kDefaultLocalMii = make_default_local_mii();
+static_assert(kActFflStoreDataSize == 0x60);
+
+} // namespace
 
 void CafeAct::register_handlers(CafeRuntime& runtime) {
     // nn::Result nn::act::Initialize(void) -- Initialize__Q2_2nn3actFv.
@@ -41,6 +94,80 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "nn_act", "GetAccountId__Q2_2nn3actFPc",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (!state_.init_ref_count) cpu.gpr[3] = kActResultNotInitialised;
+            else if (!cpu.gpr[3]) cpu.gpr[3] = kActResultInvalidPointer;
+            else {
+                memory.write8(cpu.gpr[3], 0, cpu.pc);
+                cpu.gpr[3] = kActResultAccountNotFound;
+            }
+            return HleAction::return_to_lr;
+        });
+    // The single local account has neither a network link nor a cached
+    // network residence. The console country does not imply either.
+    runtime.register_handler(
+        "nn_act", "IsNetworkAccount__Q2_2nn3actFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_act", "GetSimpleAddressId__Q2_2nn3actFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0; // Invalid address ID for an offline account.
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_act", "IsSlotOccupied__Q2_2nn3actFUc",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto slot = static_cast<uint8_t>(cpu.gpr[3]);
+            cpu.gpr[3] = state_.init_ref_count != 0 && slot == kActDefaultSlot;
+            return HleAction::return_to_lr;
+        });
+    const auto persistent_id = [this](uint8_t slot) -> uint32_t {
+        if (state_.init_ref_count == 0) return 0;
+        return (slot == kActDefaultSlot || slot == kActCurrentUserSlot)
+                   ? kActDefaultPersistentId : 0;
+    };
+    runtime.register_handler(
+        "nn_act", "GetPersistentId__Q2_2nn3actFv",
+        [persistent_id](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = persistent_id(kActCurrentUserSlot);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_act", "GetPersistentIdEx__Q2_2nn3actFUc",
+        [persistent_id](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = persistent_id(static_cast<uint8_t>(cpu.gpr[3]));
+            return HleAction::return_to_lr;
+        });
+    // GetMii reads the current account. GetMiiEx accepts an explicit slot.
+    const auto get_mii = [](CPUContext& cpu, GuestMemory& memory, uint8_t slot) {
+        const uint32_t output = cpu.gpr[3];
+        if (output == 0) {
+            cpu.gpr[3] = kActResultInvalidPointer;
+        } else if (slot != kActDefaultSlot && slot != kActCurrentUserSlot) {
+            cpu.gpr[3] = kActResultAccountNotFound;
+        } else {
+            memory.validate_range(output, kActFflStoreDataSize, cpu.pc,
+                                  MemoryAccess::write);
+            memory.write_bytes(output, kDefaultLocalMii, cpu.pc);
+            cpu.gpr[3] = kNnResultSuccess;
+        }
+        return HleAction::return_to_lr;
+    };
+    runtime.register_handler(
+        "nn_act", "GetMii__Q2_2nn3actFP12FFLStoreData",
+        [get_mii](CPUContext& cpu, GuestMemory& memory) {
+            return get_mii(cpu, memory, kActCurrentUserSlot);
+        });
+    runtime.register_handler(
+        "nn_act", "GetMiiEx__Q2_2nn3actFP12FFLStoreDataUc",
+        [get_mii](CPUContext& cpu, GuestMemory& memory) {
+            return get_mii(cpu, memory, static_cast<uint8_t>(cpu.gpr[4]));
+        });
+    runtime.register_handler(
         "nn_act",
         "GetParentalControlSlotNoEx__Q2_2nn3actFPUcUc",
         [](CPUContext& cpu, GuestMemory& memory) {
@@ -54,6 +181,33 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
                 return HleAction::return_to_lr;
             }
             memory.write8(cpu.gpr[3], kActDefaultParentalControlSlot, cpu.pc);
+            cpu.gpr[3] = kNnResultSuccess;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_act", "GetTransferableIdEx__Q2_2nn3actFPULUiUc",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t output = cpu.gpr[3];
+            const uint8_t slot = static_cast<uint8_t>(cpu.gpr[5]);
+            if (output == 0) {
+                cpu.gpr[3] = kActResultInvalidPointer;
+                return HleAction::return_to_lr;
+            }
+            if (slot != kActSystemSlot && slot != kActDefaultSlot &&
+                slot != kActCurrentUserSlot) {
+                cpu.gpr[3] = kActResultAccountNotFound;
+                return HleAction::return_to_lr;
+            }
+
+            // Keep the console and offline account identifiers stable within
+            // the local runtime, with the guest's requested namespace.
+            constexpr uint32_t local_console_id = 0x80000000;
+            const uint32_t local_id = slot == kActSystemSlot
+                                          ? local_console_id
+                                          : kActDefaultPersistentId;
+            const uint64_t transferable_id =
+                (static_cast<uint64_t>(local_id) << 32) | cpu.gpr[4];
+            memory.write64(output, transferable_id, cpu.pc);
             cpu.gpr[3] = kNnResultSuccess;
             return HleAction::return_to_lr;
         });

@@ -24,8 +24,8 @@ namespace nwii::runtime::msl {
 
 enum class Backend { vulkan, metal };
 
-// NWIIU_GPU_BACKEND=vulkan|metal (default vulkan). The runtime has no
-// per-profile environment, so the env var is the profile-level switch too.
+// NWIIU_GPU_BACKEND=vulkan|metal. The selector defaults to Metal on Apple
+// hosts and Vulkan elsewhere. The parser retains its legacy Vulkan fallback.
 Backend parse_backend(const char* value);
 Backend selected_backend();
 const char* backend_name(Backend b);

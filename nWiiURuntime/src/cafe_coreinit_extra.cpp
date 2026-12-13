@@ -447,6 +447,7 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             abi::write_u8(memory_, thread, abi::kOsThreadAttrOffset,
                           static_cast<uint8_t>(attr | kThreadAttrDetached),
                           cpu.pc);
+            if (machine_) machine_->wake_waiters(thread + abi::kOsThreadExitValueOffset);
             return HleAction::return_to_lr;
         });
     // OSCancelThread: this runtime has no cancellation points, so the

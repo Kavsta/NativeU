@@ -97,6 +97,35 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
 
     CPUContext main;
     initialize_cpu(image_, main);
+    if (image_.preinit_user) {
+        // Run on the main thread, within normal instruction budgets. The
+        // loader passes pointers to three replaceable arena handles. Reserve
+        // their slots in Cafe system memory immediately after OSSystemInfo.
+        constexpr uint32_t slots = abi::kOsSystemInfo + abi::kOsSystemInfoSize;
+        constexpr uint32_t done = slots + 12;
+        image_.memory.write32(slots, coreinit_.base_heap(0), 0);
+        image_.memory.write32(slots + 4, coreinit_.base_heap(8), 0);
+        image_.memory.write32(slots + 8, coreinit_.base_heap(1), 0);
+        if (!image_.imports.emplace(done, ImportTarget{"loader", "preinit_return"}).second)
+            throw std::runtime_error("RPX preinit return address collision");
+        executor_.register_hle(done, [this, entry = main, pending = true]
+            (CPUContext& cpu, GuestMemory& memory) mutable {
+                if (!pending || &cpu != &main_context())
+                    throw std::runtime_error("unexpected RPX preinit return");
+                pending = false;
+                coreinit_.install_base_heaps(memory.read32(slots, cpu.pc),
+                    memory.read32(slots + 4, cpu.pc), memory.read32(slots + 8, cpu.pc));
+                const auto count = cpu.instruction_count;
+                cpu = entry;
+                cpu.instruction_count = count;
+                return HleAction::reschedule;
+            });
+        main.pc = image_.preinit_user;
+        main.lr = done;
+        main.gpr[3] = slots;
+        main.gpr[4] = slots + 4;
+        main.gpr[5] = slots + 8;
+    }
     threads_.push_back(
         // Cafe starts the RPX entry point on core 1. Letting the main thread
         // migrate to core 0 or 2 breaks core-mask rendezvous: guest code uses
@@ -210,10 +239,61 @@ void Machine::terminate_thread(uint32_t thread_address) {
     if (target.state == ThreadState::moribund) {
         return;
     }
+    finish_thread(target);
+}
+
+void Machine::finish_thread(Thread& target) {
+    // A detached thread's storage may be recycled before the next create.
+    // Remember the old generation's attribute before guest code can reuse it.
+    target.detached_at_exit =
+        (image_.memory.read8(target.address + abi::kOsThreadAttrOffset, 0) & 8u) != 0;
     target.state = ThreadState::moribund;
     target.sleeping = false;
     target.wait_object = 0;
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
+    wake_waiters(target.address + abi::kOsThreadExitValueOffset);
+}
+
+bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_only) {
+    if (!has_thread(thread_address)) {
+        return false;
+    }
+    auto& terminated = thread(thread_address);
+    if ((detached_only && !terminated.detached_at_exit) ||
+        terminated.state != ThreadState::moribund || terminated.wait_object != 0 ||
+        terminated.sleeping ||
+        current_ == &terminated || callback_thread_address_ == thread_address) {
+        return false;
+    }
+
+    // Keep the old deque element alive: a host worker can still hold its
+    // address after the exit HLE returned. Leaving it moribund makes that
+    // worker skip requeueing it; a subsequent create appends a new generation.
+    live_threads_.erase(thread_address);
+    terminated.wait_object = 0;
+    terminated.wake_tick = 0;
+    terminated.sleeping = false;
+    terminated.pinned_core = 0xFF;
+    for (auto& scheduled : scheduled_threads_) {
+        if (scheduled == thread_address) {
+            scheduled = 0;
+        }
+    }
+    for (auto& pinned : pinned_threads_) {
+        if (pinned == thread_address) {
+            pinned = 0;
+        }
+    }
+    if (cross_core_wake_ == thread_address) {
+        cross_core_wake_ = 0;
+    }
+    std::erase_if(pending_callbacks_, [thread_address](const auto& callback) {
+        return callback.owner_thread == thread_address;
+    });
+    if (host_ != nullptr) {
+        notify_host_threads();
+    }
+    return true;
 }
 
 uint32_t Machine::active_thread_count() const {
@@ -1192,9 +1272,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {
-                current_->state = ThreadState::moribund;
-                coreinit_.set_thread_state(current_->address,
-                                           abi::kThreadMoribund);
+                finish_thread(*current_);
             }
             current_ = nullptr;
             slice.terminal->instruction_count = executed;
@@ -1448,8 +1526,7 @@ void Machine::exit_current(int32_t value) {
                      current_->cpu.lr, value);
     if (const char* tt = NWII_CACHED_GETENV("NWIIU_THREAD_TRACE"); tt != nullptr && tt[0] == 50)
         nwii_ring_dump_req.store(true);
-    current_->state = ThreadState::moribund;
-    coreinit_.set_thread_state(current_->address, abi::kThreadMoribund);
+    finish_thread(*current_);
 }
 
 void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {

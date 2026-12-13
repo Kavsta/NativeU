@@ -610,9 +610,7 @@ void Machine::host_worker(uint32_t worker) {
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {
-                selected->state = ThreadState::moribund;
-                coreinit_.set_thread_state(selected->address,
-                                           abi::kThreadMoribund);
+                finish_thread(*selected);
             } else if (selected->state == ThreadState::running) {
                 // Keep the faulting thread off the cores; the run is over.
                 selected->state = ThreadState::suspended;

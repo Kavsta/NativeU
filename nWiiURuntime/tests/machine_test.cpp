@@ -81,6 +81,29 @@ ExecutionImage make_image() {
     return image;
 }
 
+void test_preinit_before_entry() {
+    auto image = make_image();
+    image.entry_point = kCodeA;
+    image.preinit_user = kCallback;
+    map_words(image, kCallback, {0x38001234, 0x90050000, 0x4e800020}); // *r5 = 0x1234, blr
+    Machine machine(image);
+    auto& cpu = machine.main_context();
+    test::require(cpu.pc == kCallback &&
+                  image.memory.read32(cpu.gpr[3], 0) == abi::kMem1Heap &&
+                  image.memory.read32(cpu.gpr[4], 0) == abi::kFgHeap &&
+                  image.memory.read32(cpu.gpr[5], 0) == image.mem2_heap_base,
+                  "preinit sees pointers in MEM1, foreground, MEM2 order");
+    machine.run(2, 1);
+    test::require(machine.coreinit().base_heap(1) == image.mem2_heap_base,
+                  "sliced preinit does not install a partial heap set");
+    machine.run(2, 1);
+    test::require(cpu.pc == kCodeA + 4 && cpu.gpr[3] == 1 && cpu.gpr[4] == 0 &&
+                  cpu.lr == 0 && cpu.instruction_count == 4 &&
+                  machine.coreinit().base_heap(1) == 0x1234,
+                  "preinit commits changed heap handles and restores entry state");
+
+}
+
 void test_quantum_global_budget_ticks_and_fifo() {
     auto image = make_image();
     Machine machine(image);
@@ -1538,6 +1561,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_async_chunked();
     test_lz11_jobs_are_scoped_and_joined();
     test_lz11_loop_hook_bad_parameters();
+    test_preinit_before_entry();
     test_quantum_global_budget_ticks_and_fifo();
     test_save_root_exported_for_prewarm();
     test_priority_selection();

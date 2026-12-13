@@ -583,7 +583,8 @@ void test_save_remove_and_rollback() {
     test::require(rig.r3() != 0 && std::filesystem::exists(dirs.save / "slot-3"),
                   "the slot root itself is never removed");
     rig.call("SAVERollbackQuota", {client, block, 3, 0xFFFFFFFF});
-    test::require(rig.r3() == 0, "SAVERollbackQuota succeeds on a valid slot");
+    test::require(static_cast<int32_t>(rig.r3()) == -14,
+                  "legacy unjournaled saves report rollback unsupported");
 }
 
 // ------------------------------------------------------- padscore/vpad/misc

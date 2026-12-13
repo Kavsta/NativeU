@@ -112,6 +112,34 @@ void test_dynamic_expanded_heap_lifecycle() {
                   "expanded destroy returns its handle");
 }
 
+void test_adjust_and_user_heap(int fast) {
+    CafeCoreinit::set_heap_fast(fast);
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{"coreinit","MEMAdjustExpHeap"});
+    image.imports.emplace(kImportBase+4, nwii::runtime::ImportTarget{"coreinit","MEMCreateUserHeapHandle"});
+    Machine machine(image);
+    auto& os = machine.coreinit();
+    const auto heap = os.create_expanded_heap(kHeapMapping, 0x800, 0, kPc);
+    const auto tail = os.allocate_expanded(heap, 64, -4, kPc);
+    invoke(machine, kImportBase, {heap});
+    test::require(!machine.main_context().gpr[3], "cannot shrink an occupied tail");
+    os.free_expanded(heap, tail, kPc);
+    invoke(machine, kImportBase, {heap});
+    const auto bytes = machine.main_context().gpr[3];
+    test::require(bytes == abi::kExpandedHeapSize &&
+                  image.memory.read32(heap + abi::kHeapDataEndOffset, 0) == heap + bytes,
+                  "heap shrink retains header and releases the trailing free block");
+    invoke(machine, kImportBase+4, {heap + bytes, 0x800 - bytes});
+    const auto user = machine.main_context().gpr[3];
+    test::require(user == heap + bytes &&
+                  image.memory.read32(user + abi::kHeapDataStartOffset, 0) > user &&
+                  image.memory.read32(user + abi::kHeapDataEndOffset, 0) == heap + 0x800,
+                  "custom heap can use the released range");
+    invoke(machine, kImportBase+4, {0xfffffff0, 0x100});
+    test::require(!machine.main_context().gpr[3], "reject wrapping user heaps");
+    CafeCoreinit::set_heap_fast(-1);
+}
+
 void test_heap_lifecycle_hle_bindings() {
     auto image = make_image();
     constexpr std::array<const char*, 6> symbols{
@@ -159,5 +187,7 @@ void test_heap_lifecycle_hle_bindings() {
 int main() {
     test_dynamic_frame_heap_lifecycle();
     test_dynamic_expanded_heap_lifecycle();
+    test_adjust_and_user_heap(0);
+    test_adjust_and_user_heap(1);
     test_heap_lifecycle_hle_bindings();
 }

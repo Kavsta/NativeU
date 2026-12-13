@@ -2,6 +2,7 @@
 
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "runtime/save_journal.h"
 #include "runtime/wua_vfs.h"
 
 #include <array>
@@ -58,6 +59,7 @@ private:
         bool write{};
         bool append{};
         bool namespace_writable{};
+        std::string save_quota;
     };
 
     struct DirectoryEntry {
@@ -71,6 +73,7 @@ private:
         uint32_t client{};
         std::vector<DirectoryEntry> entries;
         size_t position{};
+        std::string save_quota;
     };
 
     struct ResolvedPath {
@@ -104,6 +107,8 @@ private:
                                              int32_t& detail) const noexcept;
     std::optional<std::filesystem::path> save_slot(uint8_t slot,
                                                    int32_t& detail) const;
+    static std::string save_quota_name(uint8_t slot);
+    bool has_open_save_handles(std::string_view quota) const;
 
     std::optional<std::string> guest_string(uint32_t address,
                                             uint32_t limit,
@@ -156,6 +161,8 @@ private:
                            bool save, uint8_t slot, uint32_t pc);
     void close_client_handles(uint32_t client);
     uint32_t allocate_handle();
+    int32_t flush_save_quota(uint32_t client, uint8_t slot,
+                             uint32_t error_mask);
 
     ExecutionImage& image_;
     GuestMemory& memory_;
@@ -163,6 +170,7 @@ private:
     std::filesystem::path content_root_;
     std::shared_ptr<wua::Archive> wua_;
     std::optional<std::filesystem::path> save_root_;
+    std::unique_ptr<SaveJournal> save_journal_;
     bool fs_initialized_{};
     bool save_initialized_{};
     uint32_t next_handle_{1};

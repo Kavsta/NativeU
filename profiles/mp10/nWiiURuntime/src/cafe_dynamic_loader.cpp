@@ -1,3 +1,5 @@
+#include "runtime/submission_profile.h"
+#include "runtime/mp10_execution_profile.h"
 #include "runtime/cafe_coreinit.h"
 
 #include "runtime/cafe_runtime.h"
@@ -56,8 +58,16 @@ void CafeCoreinit::prepare_main_rpl_exports() {
     if (executable.empty()) {
         throw std::runtime_error("title has no RPX provider for its RPLs");
     }
-    auto exports = parse_rpl_exports(nwiiu::analyzer::load_rpx(
-        executable, nwiiu::analyzer::kAnyTitle));
+    const auto main_image = nwiiu::analyzer::load_rpx(
+        executable, nwiiu::analyzer::kAnyTitle);
+    if (submission_profile::enabled) {
+        for (const auto& s : main_image.sections) {
+            if (s.executable())
+                mp10_profile::register_code_range(executable.stem().string(),
+                                                  s.address, s.decompressed_size);
+        }
+    }
+    auto exports = parse_rpl_exports(main_image);
     RplExports coreinit_data;
     for (const auto& [address, import] : image_.imports) {
         if (import.module == "coreinit" &&
@@ -78,6 +88,8 @@ uint32_t CafeCoreinit::mount_rpl(RplLinkedModule module, CafeRuntime* runtime) {
     for (const auto& segment : module.segments) {
         memory_.map(segment.address, segment.size, segment.permissions,
                     segment.initial_data);
+        if (submission_profile::enabled && segment.permissions.executable)
+            mp10_profile::register_code_range(module.name, segment.address, segment.size);
     }
     for (const auto& [branch, target] : module.branch_overrides) {
         if (!image_.branch_overrides.emplace(branch, target).second) {

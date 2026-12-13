@@ -24,6 +24,7 @@ struct ExecutionImage {
     uint32_t sda2_base{};
     std::map<uint32_t, uint32_t> branch_overrides;
     std::map<uint32_t, ImportTarget> imports;
+    uint32_t preinit_user{};
     uint32_t mem2_heap_base{abi::kMem2Heap};
     uint32_t mem2_heap_start() const {
         return mem2_heap_base + abi::kMem2HeapHeaderSize;

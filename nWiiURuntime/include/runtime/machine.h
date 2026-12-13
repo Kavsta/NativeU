@@ -62,6 +62,7 @@ public:
     void set_thread_priority(uint32_t thread_address, int32_t priority);
     // Ends any non-current thread now (state moribund); no-op if already so.
     void terminate_thread(uint32_t thread_address);
+    bool retire_terminated_thread(uint32_t thread_address, bool detached_only = false);
     uint32_t active_thread_count() const;
     CPUContext& context(uint32_t thread_address);
     const CPUContext& context(uint32_t thread_address) const;
@@ -149,7 +150,9 @@ private:
         // NWIIU_STARVE_GUARD_MS: guest time at which the thread last became
         // ready (set by enqueue).
         uint64_t ready_tick{};
+        bool detached_at_exit{};
     };
+    void finish_thread(Thread& target);
     struct PendingCallback {
         uint32_t function;
         uint32_t argument;

@@ -872,6 +872,34 @@ void test_guarded_first_entry() {
     test::require(run(2) == 1, "native replacement retires fallback");
 }
 
+void test_patch_published_inside_native_run() {
+    auto image = make_image({0x60000000, 0x60000000, 0x60000000});
+    Executor executor(image);
+    executor.register_native(kCode, 1, [](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+        static constexpr uint32_t changed = kCode + 8;
+        nwii::runtime::set_patched_addresses(&changed, 1);
+        ++cpu.instruction_count;
+        cpu.pc += 4;
+    });
+    executor.register_direct(kCode + 4, 2,
+        [](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+            cpu.gpr[3] = 1;
+            cpu.instruction_count += 2;
+        },
+        [](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+            cpu.gpr[3] = 2;
+            cpu.instruction_count += 2;
+        });
+    CPUContext cpu;
+    cpu.pc = kCode;
+    const auto stop = executor.run(cpu, 3);
+    nwii::runtime::set_patched_addresses(nullptr, 0);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.instruction_count == 3 && cpu.gpr[3] == 2 &&
+                      executor.native_dispatch_count() == 2,
+                  "a patch published by a predecessor forces the successor shard");
+}
+
 void test_dispatch_precedence_and_native_thunks() {
     {
         auto image = make_image({0x60000000, 0x38600007, 0x60000000});
@@ -2467,6 +2495,7 @@ void test_time_base_and_indexed_float_forms() {
 
 int main() {
     test_guarded_first_entry();
+    test_patch_published_inside_native_run();
     test_decoder_fields();
     test_integer_memory_and_spr_instructions();
     test_reserved_stwu();

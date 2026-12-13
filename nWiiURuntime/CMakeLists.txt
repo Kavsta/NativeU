@@ -21,7 +21,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
-                                  src/cafe_filesystem.cpp src/cafe_olv.cpp
+                                  src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
@@ -279,6 +279,8 @@ add_executable(gx2_runtime_test tests/gx2_runtime_test.cpp)
 target_link_libraries(gx2_runtime_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_runtime_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_runtime_test COMMAND gx2_runtime_test)
+add_test(NAME gx2_texture_value_test COMMAND gx2_runtime_test)
+set_tests_properties(gx2_texture_value_test PROPERTIES ENVIRONMENT "NWIIU_TEXTURE_VALUE=1")
 add_test(NAME gx2_surface_copy_table_test COMMAND gx2_runtime_test)
 set_tests_properties(gx2_surface_copy_table_test PROPERTIES
     ENVIRONMENT "NWIIU_SURFACE_COPY_TABLE=1")
@@ -380,6 +382,11 @@ add_test(NAME machine_host_contention_park_test
          COMMAND machine_test --host-contention-park)
 add_test(NAME machine_host_contention_yield_test
          COMMAND machine_test --host-contention-yield)
+
+add_executable(cafe_save_transaction_test tests/cafe_save_transaction_test.cpp)
+target_link_libraries(cafe_save_transaction_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_save_transaction_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_save_transaction_test COMMAND cafe_save_transaction_test)
 
 add_executable(cafe_filesystem_test tests/cafe_filesystem_test.cpp)
 target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)
@@ -570,6 +577,16 @@ add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_act_test COMMAND cafe_act_test)
+
+add_executable(cafe_camera_test tests/cafe_camera_test.cpp)
+target_link_libraries(cafe_camera_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_camera_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_camera_test COMMAND cafe_camera_test)
+
+add_executable(gx2_defaults_test tests/gx2_defaults_test.cpp)
+target_link_libraries(gx2_defaults_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_defaults_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_defaults_test COMMAND gx2_defaults_test)
 
 add_executable(h264_runtime_test tests/h264_runtime_test.cpp)
 target_link_libraries(h264_runtime_test PRIVATE nwiiu_runtime)

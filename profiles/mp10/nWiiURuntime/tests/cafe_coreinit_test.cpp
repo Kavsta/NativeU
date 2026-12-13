@@ -1,3 +1,6 @@
+#include <cstdlib>
+#include "runtime/cafe_country.h"
+#include "runtime/cafe_sysapp.h"
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
 #include "runtime/cafe_abi.h"
@@ -1187,6 +1190,24 @@ void test_dc_zero_range() {
         "DCZeroRange clears only the requested bytes");
 }
 
+void test_last_frame_policy() {
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{
+        "coreinit", "OSSetScreenCapturePermission"});
+    image.imports.emplace(kImportBase + 4, nwii::runtime::ImportTarget{
+        "coreinit", "OSGetScreenCapturePermission"});
+    Machine machine(image);
+    const auto policy = [&](uint32_t offset, uint32_t enabled = 0) {
+        const auto stop = invoke(machine, kImportBase + offset, {enabled});
+        test::require(stop.category == StopCategory::instruction_budget,
+                      "capture policy returns normally");
+        return machine.main_context().gpr[3];
+    };
+    test::require(policy(4) == 1 && policy(0, 0) == 1 && policy(4) == 0 &&
+                      policy(0, 1) == 0 && policy(4) == 1,
+                  "guest frame policy starts enabled and returns its previous value");
+}
+
 void test_dc_flush_range() {
     auto image = make_image();
     image.imports.emplace(
@@ -1194,6 +1215,9 @@ void test_dc_flush_range() {
     image.imports.emplace(
         kImportBase + 4,
         nwii::runtime::ImportTarget{"coreinit", "DCStoreRange"});
+    image.imports.emplace(
+        kImportBase + 8,
+        nwii::runtime::ImportTarget{"snd_core", "AXPrepareEfxData"});
     const std::array<uint8_t, 4> bytes{0x11, 0x22, 0x33, 0x44};
     image.memory.map(kData, bytes.size(), {true, false, false}, bytes);
     Machine machine(image);
@@ -1205,6 +1229,13 @@ void test_dc_flush_range() {
             store.category == StopCategory::instruction_budget &&
             image.memory.read32(kData, 0) == 0x11223344,
         "DCFlushRange and DCStoreRange are unified-memory coherency no-ops");
+    const auto publish = invoke(machine, kImportBase + 8, {kData, bytes.size()});
+    test::require(publish.category == StopCategory::instruction_budget &&
+                      image.memory.read32(kData, 0) == 0x11223344,
+                  "AX sample publication preserves read-only data");
+    const auto invalid = invoke(machine, kImportBase + 8, {0xffffffe0, 64});
+    test::require(invalid.category == StopCategory::guest_fault,
+                  "AX rejects a wrapping sample range");
 }
 
 void test_os_is_address_range_dc_valid() {
@@ -1269,14 +1300,47 @@ void test_uc_open_and_close() {
             closed.category == StopCategory::instruction_budget &&
             machine.main_context().gpr[3] == 0,
         "UC service returns English and unrestricted game networking defaults");
+    constexpr char key[] = "cafe.cntry_reg";
+    for (uint32_t i = 0; i < sizeof(key); ++i)
+        image.memory.write8(kData + i, key[i], 0);
+    const auto country = invoke(machine, kImportBase + 8, {1, 2, kData, 0});
+    using nwii::runtime::cafe_country_id;
+    test::require(country.category == StopCategory::instruction_budget &&
+                      image.memory.read32(language_output, 0) ==
+                          cafe_country_id(std::getenv("NWIIU_COUNTRY_ID")) &&
+                      image.memory.read8(parental_output, 0) == 0 &&
+                      image.memory.read32(kData + 0x48, 0) == 0,
+                  "country query writes a single word in a mixed request");
+    test::require(cafe_country_id(nullptr) == 49 && cafe_country_id("65") == 65 &&
+                      cafe_country_id("0") == 49 && cafe_country_id("256") == 49 &&
+                      cafe_country_id("1x") == 49,
+                  "country configuration is a bounded decimal ID");
+    image.memory.write32(language_output, 0xCAFEBABE, 0);
+    image.memory.write32(second + 0x44, 3, 0);
+    const auto invalid = invoke(machine, kImportBase + 8, {1, 2, kData, 0});
+    test::require(invalid.category == StopCategory::guest_fault &&
+                      image.memory.read32(language_output, 0) == 0xCAFEBABE,
+                  "a malformed second record prevents all output writes");
 }
 
 void test_mcp_region_matches_title_metadata() {
+    using nwii::runtime::cafe_system_application_title_id;
+    using nwii::runtime::cafe_system_region_with_override;
+    test::require(cafe_system_region_with_override(0x02, nullptr) == 0x02 &&
+                      cafe_system_region_with_override(0x04, "1") == 0x01 &&
+                      cafe_system_region_with_override(0x04, "2") == 0x02 &&
+                      cafe_system_region_with_override(0x04, "4") == 0x04 &&
+                      cafe_system_region_with_override(0x04, "2x") == 0x04 &&
+                      cafe_system_application_title_id(12, 0x02) == 0,
+                  "shared system title helper validates regions and indexes");
     auto image = make_image();
     image.memory.map(kData, 0x46, {true, true, false});
     image.imports.emplace(
         kImportBase,
         nwii::runtime::ImportTarget{"coreinit", "MCP_GetSysProdSettings"});
+    image.imports.emplace(
+        kImportBase + 4,
+        nwii::runtime::ImportTarget{"sysapp", "_SYSGetSystemApplicationTitleId"});
     const auto root = std::filesystem::temp_directory_path() /
         ("nwiiu-mcp-region-" +
          std::to_string(reinterpret_cast<uintptr_t>(&image)));
@@ -1287,16 +1351,24 @@ void test_mcp_region_matches_title_metadata() {
     }
     Machine machine(image, root, root / "save");
     const auto stop = invoke(machine, kImportBase, {1, kData});
+    const auto mcp_result = machine.main_context().gpr[3];
+    const auto title_stop = invoke(machine, kImportBase + 4, {0});
+    const uint64_t actual_title =
+        (static_cast<uint64_t>(machine.main_context().gpr[3]) << 32) |
+        machine.main_context().gpr[4];
     std::filesystem::remove(root / "meta/meta.xml");
     std::filesystem::remove(root / "meta");
     std::filesystem::remove(root / "save");
     std::filesystem::remove(root);
     test::require(stop.category == StopCategory::instruction_budget &&
-                      machine.main_context().gpr[3] == 0 &&
+                      mcp_result == 0 &&
                       image.memory.read32(kData, 0) == 2 &&
                       image.memory.read32(kData + 8, 0) == 2 &&
-                      image.memory.read32(kData + 0x10, 0) == 0x4E545343,
-                  "MCP uses the North American region and NTSC from title metadata");
+                      image.memory.read32(kData + 0x10, 0) == 0x4E545343 &&
+                      title_stop.category == StopCategory::instruction_budget &&
+                      actual_title == cafe_system_application_title_id(0, 2) &&
+                      actual_title == 0x0005001010040100,
+                  "MCP and sysapp use North American region from title metadata");
 }
 
 void test_os_get_shared_data_loads_standard_font() {
@@ -3051,6 +3123,32 @@ void test_os_set_thread_affinity_updates_scheduler_metadata() {
         "OSSetThreadAffinity supports mapped thread objects before creation");
 }
 
+void test_join_blocks_for_lower_priority_worker() {
+    constexpr uint32_t join = kImportBase, exit = kImportBase + 4;
+    constexpr uint32_t result = kData + 0x80;
+    auto image = make_image();
+    image.memory.map(result, 4, {true, true, false});
+    image.imports.emplace(join, nwii::runtime::ImportTarget{"coreinit", "OSJoinThread"});
+    image.imports.emplace(exit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    Machine machine(image);
+    CPUContext worker{};
+    worker.pc = exit;
+    worker.gpr[3] = 0x12345678;
+    const auto target = machine.add_thread(worker, 17);
+    machine.set_thread_affinity(target, 2);
+    auto& main = machine.main_context();
+    // HLE entries do not retire PowerPC instructions. Count the first
+    // instruction at the return address only after the join has completed.
+    const auto stop = invoke(machine, join, {target, result});
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      main.gpr[3] == 1 &&
+                      image.memory.read32(result, 0) == 0x12345678 &&
+                      !machine.has_thread(target),
+                  "join sleeps, lower priority worker exits, caller collects once");
+    invoke(machine, join, {target, result});
+    test::require(main.gpr[3] == 0, "duplicate join fails");
+}
+
 void test_os_resume_thread_returns_counter_and_hands_off() {
     constexpr uint32_t create = kImportBase;
     constexpr uint32_t resume = kImportBase + 4;
@@ -3398,6 +3496,7 @@ int main() {
     test_os_get_shared_data_loads_standard_font();
     test_os_dynload_set_allocator_validates_and_stores_callbacks();
     test_os_dynload_resolves_title_stubs_and_rejects_unknown_modules();
+    test_last_frame_policy();
     test_dc_flush_range();
     test_os_is_address_range_dc_valid();
     test_dc_flush_range_no_sync();
@@ -3425,6 +3524,7 @@ int main() {
     test_os_thread_name_preserves_guest_pointer();
     test_os_test_thread_cancel_honors_pending_request();
     test_os_set_thread_affinity_updates_scheduler_metadata();
+    test_join_blocks_for_lower_priority_worker();
     test_os_resume_thread_returns_counter_and_hands_off();
     test_os_fast_mutex_lifecycle();
     test_os_try_lock_mutex_lifecycle_and_faults();

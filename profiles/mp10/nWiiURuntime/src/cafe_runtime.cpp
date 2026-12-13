@@ -1,4 +1,7 @@
+#include "runtime/gx2_command_handler.h"
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_camera.h"
+#include "runtime/cafe_boss_offline.h"
 #include "runtime/cafe_zlib125.h"
 #include "runtime/env_cache.h"
 #include "runtime/machine.h"
@@ -92,23 +95,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     padscore_.register_handlers(*this);
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
-    register_handler(
-        "camera", "CAMGetMemReq", [](CPUContext& cpu, GuestMemory& memory) {
-            constexpr uint32_t stream_info_size = 0x0C;
-            constexpr uint32_t invalid_argument = static_cast<uint32_t>(-1);
-            // The software camera interface reserves the compatibility work
-            // buffer used by Cemu. Camera capture is not needed for this query.
-            constexpr uint32_t camera_work_size = 1024;
-            const uint32_t stream_info = cpu.gpr[3];
-            if (stream_info == 0) {
-                cpu.gpr[3] = invalid_argument;
-            } else {
-                memory.validate_range(stream_info, stream_info_size, cpu.pc,
-                                      MemoryAccess::read);
-                cpu.gpr[3] = camera_work_size;
-            }
-            return HleAction::return_to_lr;
-        });
+    register_offline_camera(*this);
     // On current Cafe OS, VPAD is initialized by the system and this
     // deprecated entry point returns without affecting the connected pad.
     register_handler(
@@ -1042,6 +1029,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
+    register_offline_task_results(*this);
     register_handler(
         "nn_boss", "IsRegistered__Q3_2nn4boss4TaskCFv",
         [](CPUContext& cpu, GuestMemory&) {
@@ -1298,14 +1286,7 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
-        handler = [this, command, handler = std::move(handler)](
-                      CPUContext& cpu, GuestMemory& memory) {
-            const CPUContext recorded = cpu;
-            if (gx2_.record_display_list_command(command, recorded)) {
-                return HleAction::return_to_lr;
-            }
-            return handler(cpu, memory);
-        };
+        handler = display_command_handler(gx2_, command, std::move(handler));
     }
     auto module_it = handlers_.try_emplace(std::move(module)).first;
     if (module_it->first == "snd_core") {

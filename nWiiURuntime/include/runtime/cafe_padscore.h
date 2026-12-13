@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/cafe_input.h"
 #include "runtime/kpad_pro.h"
 
 #include <array>
@@ -29,6 +30,12 @@ struct PadscoreState {
     std::array<bool, 4> kpad_dpd{};
     std::array<bool, 4> kpad_mpls{};
     std::array<uint32_t, 4> kpad_connect_callback{};
+    // Shared KPAD input policy and calibration, independent of Pro mapping.
+    std::array<cafe_input::KpadInputSettings, 4> kpad_input{};
+    bool kpad_stick_cross_clamp_enabled{};
+    // DRC1/DRC2 gyro settings. Defaults match the documented standard drift
+    // mode and TV-facing direction.
+    std::array<cafe_input::VpadGyroSettings, 2> vpad_gyro{};
     // tphdgfx NWIIU_KPAD_PRO: connect callbacks queued for the Pro Controller
     // on channel 0 and Pro samples delivered by KPADRead(Ex).
     uint32_t kpad_pro_connects{};
@@ -81,6 +88,10 @@ public:
     // Controller the game disconnected reconnects when one of its buttons is
     // held (hardware: pressing a button on a Pro Controller connects it).
     void kpad_pro_tick();
+
+    // The generic VPADRead adapter applies configured orientation only to the
+    // direction field. Gyro samples remain the host-provided raw values.
+    cafe_input::Direction vpad_direction_for_read(uint32_t channel) const;
 
 private:
     // KPADRead / KPADReadEx on a channel with the Pro Controller: writes one

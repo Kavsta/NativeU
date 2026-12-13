@@ -50,9 +50,9 @@ build/dual/wua/nwiiu_wua info "/path/to/game.wua"
 build/dual/wua/nwiiu_wua verify "/path/to/game.wua"
 ```
 
-`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash for profile selection and saves. The same RPX in a folder and an archive shares the default save directory. Use a separate `NWIIU_USER_DIR` for experiments.
+`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash for profile selection. Matching base title IDs in a folder and an archive share the default user directory. Use a separate `NWIIU_USER_DIR` for experiments.
 
-The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The app records these choices.
+The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The builder pins the selected base layer before extraction, checks it again at packaging time and records the selection in the app. Rebuild after changing the selected title or executable.
 
 Content streams from the archive. The helper's `extract-rpx` command caches the executable under `~/Library/Caches/nwiiu-wua` by default on macOS. Set `NWIIU_WUA_CACHE` to an absolute path to override it. The full MP10 profile also uses `extract-code` to cache matching RPL modules and metadata. The folder-based first-launch shader scan is skipped on archive launches.
 
@@ -107,7 +107,9 @@ digest, live code and execution budget before running the new entries.
 
 ## Build output and saves
 
-Builds go under `build/dual/wii/` or `build/dual/wiiu/`. The Wii cache key includes all disc bytes, including modified assets. The Wii U cache key covers the RPX, profile and any function list. The tool refuses concurrent writers for the same output tree. Keep the input separate from the output. Both platforms use fresh per-game profiles under `~/Library/Application Support/nWiiURecomp/`, with `Wii/<disc-id>/` and `WiiU/<RPX-hash-prefix>/` respectively. App names do not select saves. See `latest.log` there if the app exits.
+New Wii U packages use the title ID in the folder’s `meta/meta.xml` or the selected WUA base layer. Updates share the base title’s user folder. A standalone RPX without metadata keeps its original hash-based layout. Existing apps and user folders stay in place. To continue a previous save, set `NWIIU_USER_DIR` to the existing per-game directory containing `saves/`. Check the game and territory first. The builder never moves or merges saves. For folder builds with metadata, the launcher verifies the exact metadata used to select the save directory. If you replace or edit that metadata, rebuild the app before launching.
+
+Builds go under `build/dual/wii/` or `build/dual/wiiu/`. The Wii cache key includes all disc bytes, including modified assets. The Wii U cache key covers the RPX, profile and any function list. The tool refuses concurrent writers for the same output tree. Keep the input separate from the output. Both platforms use fresh per-game profiles under `~/Library/Application Support/nWiiURecomp/`, with `Wii/<disc-id>/` and `WiiU/title-<base-title-id>/` respectively. App names do not select saves. See `latest.log` there if the app exits.
 
 To test with a separate save directory, launch the appropriate bundle directly.
 
@@ -115,6 +117,17 @@ To test with a separate save directory, launch the appropriate bundle directly.
 WII_RECOMP_USER_DIR="$(mktemp -d)" WII_RECOMP_MUTE=1 "$HOME/Applications/My Wii Game.app/Contents/MacOS/Launch"
 NWIIU_USER_DIR="$(mktemp -d)" SDL_AUDIODRIVER=dummy "$HOME/Applications/My Wii U Game.app/Contents/MacOS/Launch"
 ```
+
+### Local Wii U diagnostics
+
+Use these options only on isolated test runs. A new user directory keeps tests separate from existing play data.
+
+- `NWIIU_COUNTRY_ID` accepts a decimal console country ID from 1 through 255. The default is 49 (US). `NWIIU_SYSTEM_REGION` separately selects the system region for retail system titles. Use 1 for Japan, 2 for North America or 4 for Europe. Changing these settings does not install system data or connect a network account.
+- `NWIIU_SAVE_JOURNAL=1` enables experimental account save transactions. Always give this mode a dedicated, private save root. On first open the runtime seeds a workspace from any existing slot there. A successful quota flush publishes a generation under `.nwiiu-save-journal`. Rollback discards changes since that flush. After a publication error, close the process and reopen the journal before trying again. Keep the entire directory including hidden files. The original slot does not receive the journaled changes. Do not alternate modes in the same directory. The default direct-write mode does not support transactional rollback.
+- `NWIIU_SYSTEM_TITLES` selects an optional absolute path to a private, read-only copy of your own Wii U system title tree. Point it at the directory containing `<high-id>/<low-id>/content/`. Each ID is eight hexadecimal digits. The runtime only reads regular files. It never installs or downloads system resources.
+- `NWIIU_PRIVATE_SHARED_DATA=1` lets a guest open files inside precreated `.nwiiu-private-shared/<high-id>/<low-id>/user/common/` subdirectories of its private save root. Provision only the empty subdirectories needed for the test. This experimental mount is per game. It bypasses the account journal and does not support shared quota flush. Never point it at a live console or emulator save directory. Use private host-owned trees for both options and keep them unchanged while the game is running. Links and traversal are rejected at lookup time.
+- `NWIIU_TEXTURE_VALUE=1` is an experimental option for the generic synchronous renderer. It preserves the GX2 texture descriptor for each shader stage and slot when a game reuses temporary memory before drawing. Image data stays in guest memory. Leave this option off for asynchronous capture or threaded rendering. Use `NWIIU_TEXTURE_BIND_TRACE=1` only for short diagnostics because it logs each non-null bind.
+- `NWIIU_FAST_DISPATCH=1` enables an experimental native dispatch loop in the MP10 profile. Leave it unset for the reference path. Compare identical scenes with matching focus and shader cache state. Diagnostic profiles and frame dumps can change timing.
 
 ## Verification
 

@@ -603,6 +603,35 @@ void test_blend_constant_uses_floating_argument_channel() {
                   "GX2 floating arguments come from f1 through f4");
 }
 
+void test_register_viewport_and_scissor() {
+    auto image = make_image();
+    const char* names[]{"GX2InitViewportReg", "GX2SetViewportReg",
+                        "GX2InitScissorReg", "GX2SetScissorReg"};
+    for (unsigned i = 0; i < 4; ++i)
+        image.imports.emplace(kImport+4+4*i, nwii::runtime::ImportTarget{"gx2", names[i]});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    constexpr float v[]{11, 22, 640, 360, 0.25f, 0.75f};
+    for (unsigned i = 0; i < 4; ++i) {
+        auto cpu = init_cpu();
+        cpu.pc = kImport+4+4*i;
+        if (i == 0) for (unsigned j = 0; j < 6; ++j)
+            cpu.fpr[j+1][0] = std::bit_cast<uint64_t>(static_cast<double>(v[j]));
+        if (i == 2) {
+            cpu.gpr[4] = 7; cpu.gpr[5] = 8; cpu.gpr[6] = 222; cpu.gpr[7] = 111;
+        }
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "register setter returned");
+    }
+    const auto& state = runtime.gx2().state();
+    for (unsigned i = 0; i < 6; ++i)
+        test::require(state.viewport.args[i] == std::bit_cast<uint32_t>(v[i]),
+                      "viewport register round trip");
+    test::require(state.scissor.args == std::array<uint32_t,4>{7,8,222,111},
+                  "scissor register round trip");
+}
+
 void test_viewport_uses_six_floating_arguments() {
     auto image = make_image();
     image.imports.emplace(
@@ -4365,18 +4394,45 @@ void test_set_pixel_texture_tracks_descriptor_by_unit() {
     cpu.gpr[3] = kBoundTexture;
     cpu.gpr[4] = 3;
 
+    image.memory.write32(kBoundTexture + 4, 128, 0);
     const auto stop = executor.run(cpu, 1);
     test::require(
         stop.category == StopCategory::instruction_budget &&
             runtime.gx2().state().pixel_texture_addresses[3] == kBoundTexture,
         "GX2SetPixelTexture tracks the descriptor by texture unit");
 
+    if (const char* opt = std::getenv("NWIIU_TEXTURE_VALUE");
+        opt && std::string_view(opt) == "1") {
+        const auto first = runtime.gx2().state();
+        auto bind = [&](uint32_t unit, uint32_t width) {
+            image.memory.write32(kBoundTexture + 4, width, 0);
+            cpu.pc = kSetPixelTextureImport;
+            cpu.gpr[3] = kBoundTexture;
+            cpu.gpr[4] = unit;
+            cpu.instruction_count = 0;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "texture rebind");
+        };
+        bind(1, 256);
+        bind(3, 512);
+        image.memory.write32(kBoundTexture + 4, 0xffffffffu, 0);
+        const auto width = [](const auto& state, size_t unit) {
+            const auto* copy = state.pixel_bindings.get(unit, kBoundTexture);
+            return copy && copy->covers(kBoundTexture + 4, 4)
+                ? copy->be32(kBoundTexture + 4) : 0u;
+        };
+        test::require(width(first, 3) == 128 && width(runtime.gx2().state(), 1) == 256 &&
+                          width(runtime.gx2().state(), 3) == 512,
+                      "bind retains each slot and past draw across descriptor reuse");
+    }
     cpu.pc = kSetPixelTextureImport;
     cpu.gpr[3] = 0;
     cpu.instruction_count = 0;
     const auto unbind = executor.run(cpu, 1);
     test::require(unbind.category == StopCategory::instruction_budget,
                   "GX2SetPixelTexture null unbind returns to caller");
+    test::require(!runtime.gx2().state().pixel_bindings.get(3, kBoundTexture),
+                  "null bind releases the slot copy");
     test::require(runtime.gx2().state().pixel_texture_addresses[3] == 0,
                   "GX2SetPixelTexture accepts null to unbind a texture unit");
 }
@@ -5046,6 +5102,7 @@ int main() {
     test_color_control_updates_state();
     test_blend_control_updates_target_state();
     test_blend_constant_uses_floating_argument_channel();
+    test_register_viewport_and_scissor();
     test_viewport_uses_six_floating_arguments();
     test_alpha_test_uses_mixed_argument_channels();
     test_target_channel_masks_preserve_all_targets();

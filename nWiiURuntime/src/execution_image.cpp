@@ -1,4 +1,5 @@
 #include "runtime/execution_image.h"
+#include <string_view>
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 
@@ -286,6 +287,33 @@ case nwiiu::analyzer::kRppcRel16Ha:
                      .second) {
                 throw std::runtime_error("duplicate import address");
             }
+        }
+    }
+    // Function export records are relocated before lookup. The ELF symbol
+    // table may only name the section, even when the RPX exports a routine.
+    constexpr std::string_view name = "__preinit_user";
+    for (const auto& section : rpx.sections) {
+        const auto size = section.decompressed_size;
+        if (section.type != nwiiu::analyzer::kShtRplExports ||
+            !(section.flags & nwiiu::analyzer::kShfExec) ||
+            !is_mapped_section(section) || size < 8) continue;
+        const auto base = section.address;
+        const auto count = image.memory.read32(base, 0);
+        if (count > (size - 8) / 8) continue;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto entry = base + 8 + i * 8;
+            const auto offset = image.memory.read32(entry + 4, 0) & 0x7fffffffu;
+            if (offset < 8 + count * 8 || offset >= size ||
+                name.size() >= size - offset) continue;
+            uint32_t j = 0;
+            while (j < name.size() &&
+                   image.memory.read8(base + offset + j, 0) == name[j]) ++j;
+            if (j != name.size() || image.memory.read8(base + offset + j, 0)) continue;
+            const auto pc = image.memory.read32(entry, 0);
+            if (!pc || (pc & 3) || image.preinit_user)
+                throw std::runtime_error("invalid or duplicate RPX __preinit_user");
+            image.memory.validate(pc, 4, 0, MemoryAccess::execute);
+            image.preinit_user = pc;
         }
     }
     return image;

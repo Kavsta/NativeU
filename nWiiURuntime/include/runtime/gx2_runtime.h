@@ -116,6 +116,47 @@ struct Gx2InvalidateRecord {
     bool operator==(const Gx2InvalidateRecord&) const = default;
 };
 
+// csrender stage 2b: a GX2 descriptor (GX2Surface / colour / depth buffer)
+// copied by value when a surface request is queued, so a request executed
+// later does not read a guest stack temporary that has changed since.
+struct Gx2DescriptorCopy {
+    static constexpr uint32_t kMaxBytes = 0xB0;  // >= depth buffer (0xAC)
+    uint32_t address{};
+    uint32_t size{};  // 0 = none
+    std::array<uint8_t, kMaxBytes> bytes{};
+    bool operator==(const Gx2DescriptorCopy&) const = default;
+    bool covers(uint32_t at, uint32_t count) const {
+        return size != 0 && at >= address &&
+               uint64_t{at} + count <= uint64_t{address} + size;
+    }
+    uint32_t be32(uint32_t at) const {  // caller checked covers(at, 4)
+        const uint8_t* p = bytes.data() + (at - address);
+        return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 |
+               uint32_t{p[2]} << 8 | p[3];
+    }
+};
+// The same temporary may be reused to bind different slots. Share tables
+// between copies of the draw state until a later bind changes one slot.
+class Gx2TextureBindings {
+    using Table = std::array<Gx2DescriptorCopy, 32>;
+    std::shared_ptr<Table> table_;
+public:
+    const Gx2DescriptorCopy* get(size_t slot, uint32_t address) const {
+        if (!table_ || !address || slot >= table_->size()) return nullptr;
+        const auto& item = (*table_)[slot];
+        return item.address == address && item.size ? &item : nullptr;
+    }
+    void set(size_t slot, const Gx2DescriptorCopy& value) {
+        if (!table_) table_ = std::make_shared<Table>();
+        else if (table_.use_count() > 1) table_ = std::make_shared<Table>(*table_);
+        table_->at(slot) = value;
+    }
+    bool operator==(const Gx2TextureBindings& other) const {
+        return table_ == other.table_ ||
+               (table_ && other.table_ && *table_ == *other.table_);
+    }
+};
+
 struct Gx2State {
     bool initialized{};
     uint32_t main_core_id{0xFFFFFFFFu};
@@ -210,6 +251,7 @@ struct Gx2State {
     uint32_t aa_mode{};
     std::array<uint32_t, 4> misc_params{};
     Gx2ScalarState<2> gx2r_allocator;
+    Gx2TextureBindings vertex_bindings, pixel_bindings;
     std::array<uint32_t, 32> vertex_texture_addresses{};
     std::array<uint32_t, 32> pixel_texture_addresses{};
     std::array<Gx2AttribBufferState, 16> attribute_buffers{};
@@ -256,24 +298,6 @@ struct Gx2SurfaceOp {
 };
 using Gx2SurfaceHook = std::function<bool(const Gx2SurfaceOp&)>;
 
-// csrender stage 2b: a GX2 descriptor (GX2Surface / colour / depth buffer)
-// copied by value when a surface request is queued, so a request executed
-// later does not read a guest stack temporary that has changed since.
-struct Gx2DescriptorCopy {
-    static constexpr uint32_t kMaxBytes = 0xB0;  // >= depth buffer (0xAC)
-    uint32_t address{};
-    uint32_t size{};  // 0 = none
-    std::array<uint8_t, kMaxBytes> bytes{};
-    bool covers(uint32_t at, uint32_t count) const {
-        return size != 0 && at >= address &&
-               uint64_t{at} + count <= uint64_t{address} + size;
-    }
-    uint32_t be32(uint32_t at) const {  // caller checked covers(at, 4)
-        const uint8_t* p = bytes.data() + (at - address);
-        return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 |
-               uint32_t{p[2]} << 8 | p[3];
-    }
-};
 // Descriptor sizes a request reads (a, b) per kind; 0 = no descriptor.
 inline std::array<uint32_t, 2> gx2_surface_op_descriptor_sizes(const Gx2SurfaceOp& op) {
     switch (op.kind) {
@@ -549,6 +573,9 @@ private:
     std::function<void(int)> main_service_;
     std::function<void()> main_wake_;
     Machine* machine_{};
+    struct GuestEvent { uint32_t function{}, data{}; };
+    std::array<GuestEvent, 5> guest_events_{};
+    void signal_guest_event(uint32_t event);
     SwapPacer* resolve_pacer();
     void pace_stats(uint64_t flips);
     std::unique_ptr<SwapPacer> pacer_;

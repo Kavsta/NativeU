@@ -49,7 +49,13 @@ Backend parse_backend(const char* value) {
     return Backend::vulkan;
 }
 Backend selected_backend() {
-    return parse_backend(std::getenv("NWIIU_GPU_BACKEND"));
+    const auto* requested = std::getenv("NWIIU_GPU_BACKEND");
+#if defined(__APPLE__)
+    // The generic macOS runner has no environment profile to select Metal.
+    // Keep an explicit Vulkan request intact for comparison.
+    if (!requested || !*requested) return Backend::metal;
+#endif
+    return parse_backend(requested);
 }
 const char* backend_name(Backend b) {
     return b == Backend::metal ? "metal" : "vulkan";

@@ -1,3 +1,4 @@
+#include "runtime/gx2_default_controls.h"
 #include "runtime/title_config.h"
 #include <cstdio>
 #include <cstdlib>
@@ -353,7 +354,8 @@ void bind_uniform_block(
 template <std::size_t Count>
 void bind_texture(GuestMemory& memory, uint32_t descriptor, uint32_t unit,
                   uint32_t pc,
-                  std::array<uint32_t, Count>& addresses) {
+                  std::array<uint32_t, Count>& addresses,
+                  Gx2TextureBindings& bindings, bool async_render) {
     if (unit >= addresses.size()) {
         throw GuestFault("invalid GX2 texture unit", unit, 4, pc,
                          MemoryAccess::read);
@@ -361,6 +363,28 @@ void bind_texture(GuestMemory& memory, uint32_t descriptor, uint32_t unit,
     if (descriptor != 0) {
         memory.validate_range(descriptor, kTextureSize, pc,
                               MemoryAccess::read);
+    }
+    if (descriptor && NWII_CACHED_GETENV("NWIIU_TEXTURE_BIND_TRACE")) {
+        std::fprintf(stderr, "TEX-BIND unit=%u descriptor=%08X image=%08X %ux%u format=%X\n",
+                     unit, descriptor, memory.read32(descriptor + 0x24, pc),
+                     memory.read32(descriptor + 4, pc), memory.read32(descriptor + 8, pc),
+                     memory.read32(descriptor + 0x14, pc));
+    }
+    // GX2 sets texture registers immediately. Keep the image in guest memory.
+    // The asynchronous capture paths use a separate image-range planner.
+    static const bool by_value = [] {
+        const char* v = std::getenv("NWIIU_TEXTURE_VALUE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    if (by_value && !async_render) {
+        Gx2DescriptorCopy copy{};
+        static_assert(kTextureSize <= Gx2DescriptorCopy::kMaxBytes);
+        if (descriptor != 0) {
+            copy.address = descriptor;
+            copy.size = kTextureSize;
+            memory.read_bytes(descriptor, std::span{copy.bytes}.first(kTextureSize), pc);
+        }
+        bindings.set(unit, copy);
     }
     addresses[unit] = descriptor;
 }
@@ -2159,6 +2183,8 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                 name == "GX2SetColorBuffer" ||
                 name == "GX2SetColorBufferRegs"
             ? kTextureSize
+        : name == "GX2SetViewportReg" ? 48u
+        : name == "GX2SetScissorReg" ? 8u
         : (name == "GX2SetBlendControlReg" || name == "GX2SetColorControlReg")
             ? 8u
         : (state_regs_on() && (name == "GX2SetDepthStencilControlReg" ||
@@ -2973,11 +2999,13 @@ void Gx2Runtime::apply_prepared_command(
                                                   : state_.pixel_uniform_blocks);
         break;
     case PreparedCommand::vertex_texture:
-        bind_texture(memory_, a[0], a[1], pc, state_.vertex_texture_addresses);
+        bind_texture(memory_, a[0], a[1], pc, state_.vertex_texture_addresses,
+                     state_.vertex_bindings, async_render_);
         break;
     case PreparedCommand::pixel_texture:
         bind_texture(memory_, recorded.data.empty() ? a[0] : data_address,
-                     a[1], pc, state_.pixel_texture_addresses);
+                     a[1], pc, state_.pixel_texture_addresses,
+                     state_.pixel_bindings, async_render_);
         break;
     case PreparedCommand::attrib_buffer:
         bind_attrib_buffer(memory_, a[0], a[1], a[2], a[3], pc,
@@ -3325,6 +3353,12 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 // GX2Set*Shader command when the buffer is copied or called.
 static std::map<uint32_t, std::pair<uint32_t, uint32_t>> g_patched_shader_lists;
 
+void Gx2Runtime::signal_guest_event(uint32_t event) {
+    const auto cb = guest_events_[event];
+    if (machine_ && cb.function)
+        machine_->queue_callback_args(cb.function, event, cb.data);
+}
+
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     // A later user-supplied override with the same symbol must remain generic.
     registering_builtin_handlers_ = true;
@@ -3630,8 +3664,22 @@ runtime.register_handler(
         return HleAction::return_to_lr;
     });
     runtime.register_handler(
+        "gx2", "GX2SetEventCallback",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const auto index = cpu.gpr[3];
+            if (index >= guest_events_.size())
+                throw GuestFault("invalid GX2 callback event", index, 4, cpu.pc, MemoryAccess::read);
+            if (cpu.gpr[4]) memory.validate(cpu.gpr[4], 4, cpu.pc, MemoryAccess::execute);
+            guest_events_[index] = {cpu.gpr[4], cpu.gpr[5]};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "gx2", "GX2Flush", [this](CPUContext&, GuestMemory&) {
             ++state_.flush_count;
+            if (guest_events_[1].function) {
+                live_frame_fence(rthread::kFenceDrawDone, false);
+                signal_guest_event(1); // Bottom-of-pipe command completion.
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3640,6 +3688,7 @@ runtime.register_handler(
             // timestamp to retire): everything queued is executed on return.
             live_frame_fence(rthread::kFenceDrawDone, false);
             ++state_.flush_count;
+            signal_guest_event(1);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
@@ -3788,6 +3837,13 @@ runtime.register_handler(
             if (outputs[3] != 0) {
                 memory.write64(outputs[3], state_.last_vsync, cpu.pc);
             }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetDefaultState",
+        [this](CPUContext&, GuestMemory&) {
+            apply_default_state(state_);
+            reset_gx2_render_controls(state_);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5322,14 +5378,16 @@ runtime.register_handler(
         "gx2", "GX2SetPixelTexture",
         [this](CPUContext& cpu, GuestMemory&) {
             bind_texture(memory_, cpu.gpr[3], cpu.gpr[4], cpu.pc,
-                         state_.pixel_texture_addresses);
+                         state_.pixel_texture_addresses,
+                         state_.pixel_bindings, async_render_);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2SetVertexTexture",
         [this](CPUContext& cpu, GuestMemory&) {
             bind_texture(memory_, cpu.gpr[3], cpu.gpr[4], cpu.pc,
-                         state_.vertex_texture_addresses);
+                         state_.vertex_texture_addresses,
+                         state_.vertex_bindings, async_render_);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5812,6 +5870,101 @@ runtime.register_handler(
                 return HleAction::return_to_lr;
             });
     }
+    runtime.register_handler(
+        "gx2", "GX2InitColorControlReg",
+        [](CPUContext& cpu, GuestMemory& mem) {
+            const auto& a = cpu.gpr;
+            mem.write32(a[3], (a[6] ? 2u : 0u) | (a[7] ? 0u : 16u) |
+                ((a[5] & 255u) << 8) | ((a[4] & 255u) << 16), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitBlendControlReg",
+        [this](CPUContext& cpu, GuestMemory& mem) {
+            const auto a = integer_arguments<9>(cpu, mem, stack_arg_offset_);
+            mem.validate_range(a[0], 8, cpu.pc, MemoryAccess::write);
+            mem.write32(a[0], a[1], cpu.pc);
+            mem.write32(a[0]+4, (a[2]&31u) | ((a[4]&7u)<<5) | ((a[3]&31u)<<8) |
+                ((a[6]&31u)<<16) | ((a[8]&7u)<<21) | ((a[7]&31u)<<24) |
+                (a[5] ? 1u<<29 : 0u), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitAlphaTestReg",
+        [](CPUContext& cpu, GuestMemory& mem) {
+            mem.validate_range(cpu.gpr[3], 8, cpu.pc, MemoryAccess::write);
+            mem.write32(cpu.gpr[3], (cpu.gpr[4] ? 8u : 0u) | (cpu.gpr[5]&7u), cpu.pc);
+            mem.write32(cpu.gpr[3]+4, float_arguments<1>(cpu)[0], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitDepthStencilControlReg",
+        [this](CPUContext& cpu, GuestMemory& mem) {
+            const auto a = integer_arguments<14>(cpu, mem, stack_arg_offset_);
+            constexpr unsigned shifts[]{1,2,4,0,7,8,14,17,11,20,26,29,23};
+            uint32_t word = 0;
+            for (unsigned i = 0; i < 13; ++i)
+                word |= (a[i+1] & ((i == 2 || i >= 5) ? 7u : 1u)) << shifts[i];
+            mem.write32(a[0], word, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitPolygonControlReg",
+        [this](CPUContext& cpu, GuestMemory& mem) {
+            const auto a = integer_arguments<10>(cpu, mem, stack_arg_offset_);
+            mem.write32(a[0], ((a[1]&1u)<<2) | (a[2]&1u) | ((a[3]&1u)<<1) |
+                ((a[4]&3u)<<3) | ((a[5]&7u)<<5) | ((a[6]&7u)<<8) |
+                ((a[7]&1u)<<11) | ((a[8]&1u)<<12) | ((a[9]&1u)<<13), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitScissorReg",
+        [](CPUContext& cpu, GuestMemory& mem) {
+            const auto& a = cpu.gpr;
+            mem.validate_range(a[3], 8, cpu.pc, MemoryAccess::write);
+            mem.write32(a[3], 0x80000000u | (a[4]&0x7fffu) | ((a[5]&0x7fffu)<<16), cpu.pc);
+            mem.write32(a[3]+4, ((a[4]+a[6])&0x7fffu) | (((a[5]+a[7])&0x7fffu)<<16), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetScissorReg",
+        [this](CPUContext& cpu, GuestMemory& mem) {
+            mem.validate_range(cpu.gpr[3], 8, cpu.pc, MemoryAccess::read);
+            const auto tl = mem.read32(cpu.gpr[3], cpu.pc);
+            const auto br = mem.read32(cpu.gpr[3]+4, cpu.pc);
+            const auto x = tl&0x7fffu, y = (tl>>16)&0x7fffu;
+            state_.scissor = {true, {x, y, std::max(x, br&0x7fffu)-x,
+                                          std::max(y, (br>>16)&0x7fffu)-y}};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2InitViewportReg",
+        [](CPUContext& cpu, GuestMemory& mem) {
+            const auto a = float_arguments<6>(cpu);
+            const auto f = [&](int i) { return std::bit_cast<float>(a[i]); };
+            const float sx = f(2)*0.5f, sy = -f(3)*0.5f;
+            const float z = (f(5)-f(4))*0.5f;
+            // PA_CL_VPORT scale/offset pairs, guard bands and depth range.
+            const float values[]{sx, f(0)+sx, sy, f(1)-sy, z, f(4)+z,
+                                 1.f, 1.f, 1.f, 1.f, f(4), f(5)};
+            mem.validate_range(cpu.gpr[3], sizeof(values), cpu.pc, MemoryAccess::write);
+            for (unsigned i = 0; i < 12; ++i)
+                mem.write32(cpu.gpr[3]+4*i, std::bit_cast<uint32_t>(values[i]), cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetViewportReg",
+        [this](CPUContext& cpu, GuestMemory& mem) {
+            mem.validate_range(cpu.gpr[3], 48, cpu.pc, MemoryAccess::read);
+            const auto f = [&](unsigned i) {
+                return std::bit_cast<float>(mem.read32(cpu.gpr[3]+4*i, cpu.pc));
+            };
+            state_.viewport = {true, {std::bit_cast<uint32_t>(f(1)-f(0)),
+                std::bit_cast<uint32_t>(f(3)+f(2)), std::bit_cast<uint32_t>(2*f(0)),
+                std::bit_cast<uint32_t>(-2*f(2)), mem.read32(cpu.gpr[3]+40, cpu.pc),
+                mem.read32(cpu.gpr[3]+44, cpu.pc)}};
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetViewport",
         [this](CPUContext& cpu, GuestMemory&) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/submission_profile.h"
 #include "runtime/render_thread.h"
 
 #include <array>
@@ -58,6 +59,7 @@ class PreparedSubmission {
     Batch& begin() {
         check();
         if (!pending_) {
+            submission_profile::Scope<submission_profile::Reserve> profile;
             auto& batch = ring_.begin();
             check(); // begin may have blocked behind a failed consumer
             pending_ = &batch;
@@ -125,6 +127,7 @@ public:
     uint64_t submitted() const { return ring_.submitted(); }
 
     void drain() {
+        submission_profile::Scope<submission_profile::Drain> profile;
         publish();
         ring_.drain();
         check();

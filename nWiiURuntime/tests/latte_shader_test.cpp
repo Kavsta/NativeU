@@ -1067,6 +1067,24 @@ bool has(const std::string& text, const char* needle) {
     return text.find(needle) != std::string::npos;
 }
 
+void test_mova_reserves_vector_lane() {
+    for (const uint32_t opcode : {0x16u, 0x18u}) {
+        auto vs = dependent_group_vertex_program();
+        put_word(vs, 20, opcode << 7); // MOVA to AR.x
+        put_word(vs, 28, alu_mov_word1(2, 0)); // another x uses the scalar lane
+        const auto shader = nwii::runtime::translate_vertex_stage(
+            vs, {}, std::span<const nwii::runtime::LatteVertexInput>{});
+        test::require(has(shader.glsl, "PS = alu0_1;") &&
+                      !has(shader.glsl, "PV.x = alu0_1;"),
+                      "address-register writes consume the vector lane");
+        put_word(vs, 28, alu_mov_word1(2, 1));
+        const auto other = nwii::runtime::translate_vertex_stage(
+            vs, {}, std::span<const nwii::runtime::LatteVertexInput>{});
+        test::require(has(other.glsl, "PV.y = alu0_1;"),
+                      "unrelated vector lanes remain available");
+    }
+}
+
 void test_mova_int_loads_address_register() {
     // the exact word pair shape that failed in a scan: src R0.x, op 0x18, no GPR write
     const auto glsl = pixel_glsl_for_alu(0x801f0000u, 0x00000c00u);
@@ -1464,6 +1482,23 @@ void test_spi_map_locations() {
     nwii::runtime::latte_vs_out_locations(regs, loc);
     test::require(loc[0] == 1 && loc[1] == -1 && loc[2] == -1 && loc[3] == -1,
                   "first holder keeps a duplicated id, 0xFF unused");
+    regs[3] = 2;
+    regs[4] = 0x84828386u;
+    regs[5] = 0xFFFF8085u;
+    nwii::runtime::latte_vs_out_locations(regs, loc);
+    const uint32_t ps[]{0,0,0,0,7,0x182,0x186,0x183,0x181,0x185,0x184,0x2FE};
+    int32_t inputs[30];
+    uint32_t defaults[30];
+    nwii::runtime::latte_ps_in_locations(ps, inputs, defaults);
+    test::require(loc[0] == 6 && inputs[1] == loc[0] && inputs[0] == loc[2] &&
+                  inputs[3] == 1 && loc[5] == 0 && loc[6] == -1 &&
+                  inputs[6] == -1 && defaults[6] == 2,
+                  "high-bank semantics link by ID and retain input defaults");
+    regs[3] = 1;
+    regs[4] = 0xFF018000u;
+    nwii::runtime::latte_vs_out_locations(regs, loc);
+    test::require(loc[0] == 0 && loc[1] == -1 && loc[2] == 1,
+                  "mixed semantics cannot alias a low ID");
     // too-short register table: nothing mapped
     nwii::runtime::latte_vs_out_locations(std::span<const uint32_t>(regs.data(), 5), loc);
     test::require(loc[0] == -1, "short table maps nothing");
@@ -1842,6 +1877,7 @@ int main() {
     setenv("NWIIU_CUBE", "1", 1);
     setenv("NWIIU_FETCH4", "1", 1);
     setenv("NWIIU_SHADER_MASK", "1", 1);
+    test_mova_reserves_vector_lane();
     test_mova_int_loads_address_register();
     test_kill_comparison_family();
     test_integer_logic_and_minmax_ops();

@@ -1,3 +1,4 @@
+#include "runtime/gx2_default_controls.h"
 #include "runtime/env_cache.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/cafe_cores.h"
@@ -1945,8 +1946,9 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2QueryGetOcclusionResult",
         [](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[5] != 0) {
-                memory.write64(cpu.gpr[5], 0, cpu.pc);
+            // The legacy fallback writes pZPass (r4). r5 is not an argument.
+            if (cpu.gpr[4] != 0) {
+                memory.write64(cpu.gpr[4], 0, cpu.pc);
             }
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
@@ -2208,13 +2210,13 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2Flush", [this](CPUContext&, GuestMemory&) {
             ++state_.flush_count;
-            if (!async_render_) notify(Gx2Event::flush);
+            notify(Gx2Event::flush);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2DrawDone", [this](CPUContext& cpu, GuestMemory&) {
             ++state_.flush_count;
-            if (!async_render_) notify(Gx2Event::draw_done);
+            notify(Gx2Event::draw_done);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
@@ -2281,6 +2283,13 @@ runtime.register_handler(
             if (outputs[3] != 0) {
                 memory.write64(outputs[3], state_.last_vsync, cpu.pc);
             }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetDefaultState",
+        [this](CPUContext&, GuestMemory&) {
+            apply_default_state(state_);
+            reset_gx2_render_controls(state_);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

@@ -127,6 +127,16 @@ void test_relocated_export_table_permissions() {
                       image.memory.read32(table + 8, 0) == kCode &&
                       image.memory.read8(table + 24, 0) == 'b',
                   "the export table preserves names and relocates addresses");
+    test::require(image.preinit_user == 0, "unrelated exports do not change startup");
+    auto& data = rpx.sections.back().data;
+    data[15] = 16;
+    constexpr char name[] = "__preinit_user";
+    for (unsigned i = 0; i < sizeof(name); ++i) data[i + 16] = name[i];
+    test::require(nwii::runtime::make_execution_image(rpx).preinit_user == kCode,
+                  "function export resolves using the relocated entry");
+    data[15] = 35;
+    test::require(!nwii::runtime::make_execution_image(rpx).preinit_user,
+                  "truncated name is not a preinit function");
     test::require_throws([&] { image.memory.write32(table + 8, 0, 0); },
                          "permission", "guest writes to exports are refused");
     test::require_throws([&] { (void)image.memory.fetch32(table); },

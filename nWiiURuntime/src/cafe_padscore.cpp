@@ -5,6 +5,7 @@
 #include "runtime/memory.h"
 
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <limits>
 
@@ -78,6 +79,20 @@ uint32_t CafePadscore::read_pro(GuestMemory& memory, uint32_t pc,
     }
     return 1;
 }
+
+cafe_input::Direction CafePadscore::vpad_direction_for_read(
+    uint32_t channel) const {
+    if (channel >= state_.vpad_gyro.size()) {
+        return cafe_input::kDefaultDirection;
+    }
+    const auto& settings = state_.vpad_gyro[channel];
+    if (!settings.direction_revision_enabled) {
+        return settings.direction;
+    }
+    return cafe_input::blend(settings.direction, settings.direction_base,
+                             settings.direction_revision_weight);
+}
+
 
 void CafePadscore::register_handlers(CafeRuntime& runtime) {
     // WUT: void WPADEnableURCC(BOOL enable). Decaf treats it as a stub with no
@@ -272,5 +287,178 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = previous;
             return HleAction::return_to_lr;
         });
+
+    // Nintendo Land's shared KPAD pointer filter. PPC places the f32 values in
+    // FPR1/FPR2; r4/r5 are unrelated and intentionally ignored.
+    runtime.register_handler(
+        "padscore", "KPADSetPosParam",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.kpad_input.size()) {
+                state_.kpad_input[channel].position_filter = {
+                    cafe_input::fpr_f32(cpu, 1), cafe_input::fpr_f32(cpu, 2)};
+            }
+            return HleAction::return_to_lr;
+        });
+    const auto stick_cross_clamp = [this](bool enabled) {
+        return [this, enabled](CPUContext&, GuestMemory&) {
+            state_.kpad_stick_cross_clamp_enabled = enabled;
+            return HleAction::return_to_lr;
+        };
+    };
+    runtime.register_handler("padscore", "KPADEnableStickCrossClamp",
+                             stick_cross_clamp(true));
+    runtime.register_handler("padscore", "KPADDisableStickCrossClamp",
+                             stick_cross_clamp(false));
+
+    // MotionPlus state stays independent for the four KPAD channels. A mode
+    // getter writes the SDK enum to guest memory; a direction argument is the
+    // full three-Vec basis, not the pointer value.
+    runtime.register_handler(
+        "padscore", "KPADGetMplsZeroDriftMode",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.kpad_input.size()) {
+                memory.write32(cpu.gpr[4],
+                               state_.kpad_input[channel].motionplus.zero_drift_mode,
+                               cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "KPADSetMplsZeroDriftMode",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.kpad_input.size()) {
+                state_.kpad_input[channel].motionplus.zero_drift_mode = cpu.gpr[4];
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "KPADSetMplsDirection",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.kpad_input.size()) {
+                const auto direction = cafe_input::read_direction(
+                    memory, cpu.gpr[4], cpu.pc);
+                state_.kpad_input[channel].motionplus.direction = direction;
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "KPADSetMplsDirReviseBase",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.kpad_input.size()) {
+                const auto direction = cafe_input::read_direction(
+                    memory, cpu.gpr[4], cpu.pc);
+                state_.kpad_input[channel].motionplus.direction_base = direction;
+            }
+            return HleAction::return_to_lr;
+        });
+    const auto kpad_motion_weight = [this, &runtime](const char* symbol,
+                                           float cafe_input::KpadMotionSettings::*field) {
+        runtime.register_handler(
+            "padscore", symbol,
+            [this, field](CPUContext& cpu, GuestMemory&) {
+                const uint32_t channel = cpu.gpr[3];
+                if (channel < state_.kpad_input.size()) {
+                    state_.kpad_input[channel].motionplus.*field =
+                        cafe_input::fpr_f32(cpu, 1);
+                }
+                return HleAction::return_to_lr;
+            });
+    };
+    kpad_motion_weight("KPADSetMplsDirReviseParam",
+                       &cafe_input::KpadMotionSettings::direction_revision_weight);
+    kpad_motion_weight("KPADSetMplsDpdReviseParam",
+                       &cafe_input::KpadMotionSettings::dpd_revision_weight);
+    const auto kpad_motion_switch = [this, &runtime](const char* symbol, bool enabled,
+                                           bool cafe_input::KpadMotionSettings::*field) {
+        runtime.register_handler(
+            "padscore", symbol,
+            [this, enabled, field](CPUContext& cpu, GuestMemory&) {
+                const uint32_t channel = cpu.gpr[3];
+                if (channel < state_.kpad_input.size()) {
+                    state_.kpad_input[channel].motionplus.*field = enabled;
+                }
+                return HleAction::return_to_lr;
+            });
+    };
+    kpad_motion_switch("KPADDisableMplsDirRevise", false,
+                       &cafe_input::KpadMotionSettings::direction_revision_enabled);
+    kpad_motion_switch("KPADEnableMplsDirRevise", true,
+                       &cafe_input::KpadMotionSettings::direction_revision_enabled);
+    kpad_motion_switch("KPADEnableMplsDpdRevise", true,
+                       &cafe_input::KpadMotionSettings::dpd_revision_enabled);
+    kpad_motion_switch("KPADDisableMplsDpdRevise", false,
+                       &cafe_input::KpadMotionSettings::dpd_revision_enabled);
+
+    // VPAD gyro settings use the two DRC channels and the same direction ABI.
+    runtime.register_handler(
+        "vpad", "VPADGetGyroZeroDriftMode",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.vpad_gyro.size()) {
+                memory.write32(cpu.gpr[4], state_.vpad_gyro[channel].zero_drift_mode,
+                               cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "vpad", "VPADSetGyroZeroDriftMode",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.vpad_gyro.size()) {
+                state_.vpad_gyro[channel].zero_drift_mode = cpu.gpr[4];
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "vpad", "VPADSetGyroDirection",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.vpad_gyro.size()) {
+                const auto direction = cafe_input::read_direction(
+                    memory, cpu.gpr[4], cpu.pc);
+                state_.vpad_gyro[channel].direction = direction;
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "vpad", "VPADSetGyroDirReviseBase",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.vpad_gyro.size()) {
+                const auto direction = cafe_input::read_direction(
+                    memory, cpu.gpr[4], cpu.pc);
+                state_.vpad_gyro[channel].direction_base = direction;
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "vpad", "VPADSetGyroDirReviseParam",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel < state_.vpad_gyro.size()) {
+                state_.vpad_gyro[channel].direction_revision_weight =
+                    cafe_input::fpr_f32(cpu, 1);
+            }
+            return HleAction::return_to_lr;
+        });
+    const auto vpad_direction_revision = [this, &runtime](const char* symbol, bool enabled) {
+        runtime.register_handler(
+            "vpad", symbol,
+            [this, enabled](CPUContext& cpu, GuestMemory&) {
+                const uint32_t channel = cpu.gpr[3];
+                if (channel < state_.vpad_gyro.size()) {
+                    state_.vpad_gyro[channel].direction_revision_enabled = enabled;
+                }
+                return HleAction::return_to_lr;
+            });
+    };
+    vpad_direction_revision("VPADDisableGyroDirRevise", false);
+    vpad_direction_revision("VPADEnableGyroDirRevise", true);
+
 }
 } // namespace nwii::runtime

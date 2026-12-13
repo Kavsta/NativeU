@@ -32,6 +32,7 @@ inline constexpr uint32_t kActDefaultPersistentId = 0x80000001;
 inline constexpr uint32_t kActDefaultPrincipalId = 1;
 //   createAccount(): account->parentalControlSlotNo = 1
 inline constexpr uint8_t kActDefaultParentalControlSlot = 1;
+inline constexpr uint32_t kActFflStoreDataSize = 0x60;
 
 // nn::act slot selectors (nn_act_types.h).
 inline constexpr uint8_t kActCurrentUserSlot = 254;

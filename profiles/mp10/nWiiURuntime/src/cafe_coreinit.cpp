@@ -1,11 +1,15 @@
+#include "runtime/cafe_capture_policy.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
+#include "runtime/cafe_country.h"
+#include "runtime/cafe_sysapp.h"
 #include "runtime/cafe_time.h"
 #include "runtime/cafe_mp_tasks.h"
 #include "runtime/env_cache.h"
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/machine.h"
+#include "runtime/cafe_thread_join.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2424,22 +2428,8 @@ image_.imports.try_emplace(
     runtime.register_handler(
         "sysapp", "_SYSGetSystemApplicationTitleId",
         [this](CPUContext& cpu, GuestMemory&) {
-            // WUT SYSTEM_APP_ID order, with the Japanese retail title IDs
-            // from the WiiUBrew system title database.
-            constexpr std::array<uint64_t, 12> titles{
-                0x0005001010040000, 0x0005001010047000, 0x0005001010048000,
-                0x0005001010049000, 0x000500101004A000, 0x000500101004B000,
-                0x000500101004C000, 0x000500101004D000, 0x000500101004E000,
-                0x000500301001700A, 0x000500101005A000, 0x0005001010062000};
-            uint64_t title = 0;
-            if (cpu.gpr[3] < titles.size()) {
-                const uint64_t japan_title = titles[cpu.gpr[3]];
-                switch (system_region_) {
-                case 0x01: title = japan_title; break;
-                case 0x02: title = japan_title + 0x100; break;
-                case 0x04: title = japan_title + 0x200; break;
-                }
-            }
+            const uint64_t title =
+                cafe_system_application_title_id(cpu.gpr[3], system_region_);
             cpu.gpr[3] = static_cast<uint32_t>(title >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(title);
             return HleAction::return_to_lr;
@@ -2870,6 +2860,9 @@ runtime.register_handler(
                               MemoryAccess::read);
         return HleAction::return_to_lr;
     };
+    // AXPrepareEfxData publishes the same guest sample range to the
+    // audio hardware. The mixer reads the unified guest memory directly.
+    runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range);
     runtime.register_handler("coreinit", "DCFlushRange", flush_range);
     runtime.register_handler("coreinit", "DCFlushRangeNoSync", flush_range);
     runtime.register_handler("coreinit", "DCStoreRange", flush_range);
@@ -2903,6 +2896,7 @@ runtime.register_handler(
         [](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t setting_size = 0x54;
             constexpr char language_key[] = "cafe.language";
+            constexpr char country_key[] = "cafe.cntry_reg";
             constexpr char parental_prefix[] = "p_acct1.";
             const uint32_t count = cpu.gpr[4];
             const uint32_t settings = cpu.gpr[5];
@@ -2933,18 +2927,20 @@ runtime.register_handler(
                 const uint32_t setting = settings + index * setting_size;
                 const bool is_language =
                     matches(setting, language_key, sizeof(language_key));
+                const bool is_country =
+                    matches(setting, country_key, sizeof(country_key));
                 const bool is_parental = matches(
                     setting, parental_prefix, sizeof(parental_prefix) - 1);
                 const uint32_t type = memory.read32(setting + 0x44, cpu.pc);
                 const uint32_t size = memory.read32(setting + 0x4C, cpu.pc);
                 const uint32_t output = memory.read32(setting + 0x50, cpu.pc);
-                if ((!is_language || type != 3 || size < 4) &&
+                if ((!(is_language || is_country) || type != 3 || size < 4) &&
                     (!is_parental || type != 1 || size < 1)) {
                     throw GuestFault("unsupported UCReadSysConfig setting",
                                      setting, setting_size, cpu.pc,
                                      MemoryAccess::read);
                 }
-                memory.validate_range(output, is_language ? 4 : 1, cpu.pc,
+                memory.validate_range(output, is_parental ? 1 : 4, cpu.pc,
                                       MemoryAccess::write);
             }
             for (uint32_t index = 0; index < count; ++index) {
@@ -2956,6 +2952,9 @@ runtime.register_handler(
                 memory.write32(setting + 0x48, 0, cpu.pc);
                 if (is_language) {
                     memory.write32(output, 1, cpu.pc);
+                } else if (matches(setting, country_key, sizeof(country_key))) {
+                    memory.write32(output, cafe_country_id(std::getenv("NWIIU_COUNTRY_ID")),
+                                   cpu.pc);
                 } else {
                     memory.write8(output, 0, cpu.pc);
                 }
@@ -3477,46 +3476,10 @@ runtime.register_handler(
                          state == abi::kThreadMoribund;
             return HleAction::return_to_lr;
         });
-    // OSJoinThread (Cemu coreinit_Thread): TRUE and *result = exit
-    // value once the thread is moribund; otherwise yield and retry the call.
     runtime.register_handler(
         "coreinit", "OSJoinThread",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            const uint32_t thread = cpu.gpr[3];
-            const uint32_t result = cpu.gpr[4];
-            memory.validate_range(thread, abi::kOsThreadSize, cpu.pc,
-                                  MemoryAccess::read);
-            if (memory.read8(thread + abi::kOsThreadStateOffset, cpu.pc) ==
-                abi::kThreadMoribund) {
-                const uint32_t exit_value = memory.read32(
-                    thread + abi::kOsThreadExitValueOffset, cpu.pc);
-                memory.validate(thread + abi::kOsThreadStateOffset, 1,
-                                cpu.pc, MemoryAccess::write);
-                memory.validate(thread + abi::kOsThreadIdOffset, 2, cpu.pc,
-                                MemoryAccess::write);
-                if (result != 0) {
-                    memory.validate(result, 4, cpu.pc, MemoryAccess::write);
-                }
-                if (machine_ != nullptr && machine_->has_thread(thread) &&
-                    !machine_->retire_terminated_thread(thread)) {
-                    cpu.gpr[3] = 0;
-                    return HleAction::return_to_lr;
-                }
-                if (result != 0) {
-                    memory.write32(result, exit_value, cpu.pc);
-                }
-                memory.write8(thread + abi::kOsThreadStateOffset,
-                              abi::kThreadNone, cpu.pc);
-                memory.write16(thread + abi::kOsThreadIdOffset, 0x8000,
-                               cpu.pc);
-                cpu.gpr[3] = 1;
-                return HleAction::return_to_lr;
-            }
-            if (machine_ == nullptr) {
-                fault("OSJoinThread requires Cafe scheduler", cpu.pc, 4,
-                      cpu.pc);
-            }
-            return HleAction::reschedule;  // pc stays: the join re-executes
+            return join_cafe_thread(machine_, cpu, memory);
         });
     // MEMAllocator over an expanded heap (Cemu coreinit_MEMAllocator:
     // struct {func*, heap, align}). Custom guest allocator functions are not
@@ -3602,6 +3565,7 @@ runtime.register_handler(
             std::atomic_thread_fence(std::memory_order_seq_cst);
             return HleAction::return_to_lr;
         });
+    register_capture_policy(runtime);
     runtime.register_handler(
         "coreinit", "OSIsDebuggerPresent",
         [](CPUContext& cpu, GuestMemory&) {

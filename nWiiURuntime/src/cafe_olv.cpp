@@ -1,3 +1,4 @@
+#include "runtime/cafe_olv_language.h"
 #include "runtime/cafe_olv.h"
 
 #include "runtime/cafe_runtime.h"
@@ -15,6 +16,21 @@ constexpr uint32_t kDownloadPostDataListParamSize = 0x1000;
 CafeOlv::CafeOlv(ExecutionImage& image) : memory_(image.memory) {}
 
 void CafeOlv::register_handlers(CafeRuntime& runtime) {
+    register_post_language(runtime);
+    runtime.register_handler(
+        "nn_olv", "SetFlags__Q3_2nn3olv15InitializeParamFUi",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3], cpu.gpr[4], cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "PreloadPostApp__Q2_2nn3olvFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            // No external applet is launched on the offline host.
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "nn_olv", "__ct__Q3_2nn3olv15InitializeParamFv",
         [this](CPUContext& cpu, GuestMemory&) {

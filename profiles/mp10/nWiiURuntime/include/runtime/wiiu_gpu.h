@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/submission_profile.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/sdl_draw_bindings.h"
@@ -156,6 +157,7 @@ public:
     void start_submission(bool serial) {
         if (submission_ || command_) throw std::logic_error("GPU submission already active");
         submission_ = std::make_unique<Submission>([this](DrawPacket& p) {
+            submission_profile::Scope<submission_profile::Encode> profile;
             encode_draw(p.pipeline, p.target, p.streams,
                         p.owner ? std::span<const uint32_t>(*p.owner)
                                 : std::span<const uint32_t>(p.indices),
@@ -462,6 +464,7 @@ private:
               DrawStorage* transfer) {
         auto* pipeline = graphics_pipeline(key, translated, streams, raster);
         if (!submission_) {
+            submission_profile::Scope<submission_profile::InlineEncode> profile;
             encode_draw(pipeline, target, streams, indices, vertex_uniforms,
                         fragment_uniforms, vertex_sampled, sampled, raster, instances, owner);
             return;
@@ -536,10 +539,20 @@ public:
         std::span<const Texture> vertex_sampled,
         std::span<const Texture> sampled, const Raster* raster = nullptr,
         uint32_t instances = 1) {
-        auto encode = [&] { encode_draw_rects(key, translated, target, streams, rects, base_vertex_uniforms,
-                               fragment_uniforms, vertex_sampled, sampled, raster, instances); };
-        if (submission_) submission_->sync(encode);
-        else encode();
+        auto encode = [&] {
+            encode_draw_rects(key, translated, target, streams, rects,
+                              base_vertex_uniforms, fragment_uniforms,
+                              vertex_sampled, sampled, raster, instances);
+        };
+        if (submission_) {
+            submission_->sync([&] {
+                submission_profile::Scope<submission_profile::Encode> profile;
+                encode();
+            });
+        } else {
+            submission_profile::Scope<submission_profile::InlineEncode> profile;
+            encode();
+        }
     }
 
 private:
@@ -691,9 +704,10 @@ public:
 
     template <class Consume>
     void finish_download(AsyncReadback& read, Consume&& consume) {
-        if (!SDL_QueryGPUFence(device_, read.fence) &&
-            !SDL_WaitForGPUFences(device_, true, &read.fence, 1)) {
-            fail("SDL_WaitForGPUFences");
+        if (!SDL_QueryGPUFence(device_, read.fence)) {
+            submission_profile::Scope<submission_profile::Fence> profile;
+            if (!SDL_WaitForGPUFences(device_, true, &read.fence, 1))
+                fail("SDL_WaitForGPUFences");
         }
         SDL_ReleaseGPUFence(device_, read.fence);
         read.fence = nullptr;

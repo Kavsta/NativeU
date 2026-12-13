@@ -228,6 +228,45 @@ void test_surface_reached_3d_uses_thick_tiling() {
                   "3D degrades to Tiled1DThick with slice-padded size 1024");
 }
 
+// The AddrLib path already computes both thick modes and pads 3D slices to
+// their four-slice thickness. These explicit layouts must agree with GX2's
+// existing Default 3D selection; use descriptors rather than guessed pitch or
+// mip offsets. The first descriptor uses a 32-bit signed texture format.
+void test_surface_explicit_thick_modes_use_3d_addr_layout() {
+    const LatteSurfaceDescriptor thick_1d{2, 8, 8, 8, 1, 0x0816, 0, 1, 3, 0};
+    const LatteSurfaceDescriptor default_1d{2, 8, 8, 8, 1, 0x0816, 0, 1, 0, 0};
+    const auto explicit_1d = calculate_surface_size_and_alignment(thick_1d);
+    const auto selected_1d = calculate_surface_size_and_alignment(default_1d);
+    test::require(std::holds_alternative<LatteSurfaceLayout>(explicit_1d) &&
+                      std::holds_alternative<LatteSurfaceLayout>(selected_1d),
+                  "explicit 1D thick 3D layout is supported");
+    const auto& explicit_1d_layout = std::get<LatteSurfaceLayout>(explicit_1d);
+    test::require(explicit_1d_layout.tile_mode == 3 &&
+                      explicit_1d_layout ==
+                          std::get<LatteSurfaceLayout>(selected_1d),
+                  "8x8x8 layout matches Default 3D thick selection");
+
+    const LatteSurfaceDescriptor thick_2d{2, 128, 128, 8, 1, 0x0816, 0, 1, 7, 0};
+    const LatteSurfaceDescriptor default_2d{2, 128, 128, 8, 1, 0x0816, 0, 1, 0, 0};
+    const auto explicit_2d = calculate_surface_size_and_alignment(thick_2d);
+    const auto selected_2d = calculate_surface_size_and_alignment(default_2d);
+    test::require(std::holds_alternative<LatteSurfaceLayout>(explicit_2d) &&
+                      std::holds_alternative<LatteSurfaceLayout>(selected_2d),
+                  "explicit 2D thick 3D layout is supported");
+    const auto& explicit_2d_layout = std::get<LatteSurfaceLayout>(explicit_2d);
+    test::require(explicit_2d_layout.tile_mode == 7 &&
+                      explicit_2d_layout ==
+                          std::get<LatteSurfaceLayout>(selected_2d),
+                  "explicit 2D thick layout matches Default 3D selection");
+
+    const auto invalid_dimension = calculate_surface_size_and_alignment(
+        {1, 8, 8, 1, 1, 0x0816, 0, 1, 3, 0});
+    test::require(
+        std::get<LatteSurfaceComputeError>(invalid_dimension).code ==
+            LatteSurfaceComputeErrorCode::unsupported_tile_mode,
+        "thick tiling remains limited to 3D surfaces");
+}
+
 void test_surface_reached_explicit_1d_thin_16x8() {
     const auto result = calculate_surface_size_and_alignment(
         {1, 16, 8, 1, 1, 0x1A, 0, 1, 2, 0});
@@ -336,6 +375,7 @@ int main() {
     test_surface_reached_1d_array_forces_height_one();
     test_surface_reached_2d_array_uses_depth_slices();
     test_surface_reached_3d_uses_thick_tiling();
+    test_surface_explicit_thick_modes_use_3d_addr_layout();
     test_surface_reached_explicit_1d_thin_16x8();
     test_surface_reached_linear_special_16x8_is_tightly_packed();
     test_surface_reached_explicit_2d_mip_chain();

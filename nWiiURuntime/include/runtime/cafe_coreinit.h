@@ -64,6 +64,11 @@ public:
     // False when the queue is full. Faults on a queue that was never inited.
     bool post_message(uint32_t queue, uint32_t message, uint32_t pc);
 
+    void install_base_heaps(uint32_t mem1, uint32_t fg, uint32_t mem2) {
+        mem1_base_ = mem1;
+        fg_base_ = fg;
+        mem2_base_ = mem2;
+    }
     uint32_t base_heap(uint32_t type, uint32_t pc = 0) const;
     uint32_t create_expanded_heap(uint32_t base, uint32_t size,
                                   uint32_t flags, uint32_t pc);
@@ -372,6 +377,9 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     GuestMemory& memory_;
     Machine* machine_{};
     std::map<uint32_t, FrameHeap> frame_heaps_;
+    uint32_t mem1_base_{abi::kMem1Heap};
+    uint32_t fg_base_{abi::kFgHeap};
+    uint32_t mem2_base_{image_.mem2_heap_base};
     std::map<uint32_t, ExpandedHeap> expanded_heaps_;
     std::map<uint32_t, UnitHeap> unit_heaps_;
 std::map<uint32_t, BlockHeap> block_heaps_;

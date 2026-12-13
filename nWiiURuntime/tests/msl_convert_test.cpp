@@ -65,6 +65,17 @@ int main() {
     setenv("NWIIU_MSL_SCALAR_REGS", "1", 1);
     setenv("NWIIU_MSL_SCALAR_REGS_SKIP", hex64_for_test(msl_source_hash(kSkipVs)).c_str(), 1);
     // backend selection
+    unsetenv("NWIIU_GPU_BACKEND");
+#ifdef __APPLE__
+    test::require(selected_backend() == Backend::metal, "native Apple backend");
+#else
+    test::require(selected_backend() == Backend::vulkan, "portable backend");
+#endif
+    setenv("NWIIU_GPU_BACKEND", "vulkan", 1);
+    test::require(selected_backend() == Backend::vulkan, "explicit Vulkan");
+    setenv("NWIIU_GPU_BACKEND", "metal", 1);
+    test::require(selected_backend() == Backend::metal, "explicit Metal");
+    unsetenv("NWIIU_GPU_BACKEND");
     test::require(parse_backend(nullptr) == Backend::vulkan, "default vulkan");
     test::require(parse_backend("vulkan") == Backend::vulkan, "vulkan");
     test::require(parse_backend("metal") == Backend::metal, "metal");

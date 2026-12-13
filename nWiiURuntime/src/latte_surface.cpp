@@ -268,8 +268,16 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
     if (surface.tile_mode != kTileDefault &&
         surface.tile_mode != kTileLinearAligned &&
         surface.tile_mode != kTile1DThin1 &&
+        surface.tile_mode != kTile1DThick &&
         surface.tile_mode != kTile2DThin1 &&
+        surface.tile_mode != kTile2DThick &&
         surface.tile_mode != kTileLinearSpecial) {
+        return surface_error(LatteSurfaceComputeErrorCode::unsupported_tile_mode,
+                             surface);
+    }
+    if ((surface.tile_mode == kTile1DThick ||
+         surface.tile_mode == kTile2DThick) &&
+        surface.dim != kDimTexture3D) {
         return surface_error(LatteSurfaceComputeErrorCode::unsupported_tile_mode,
                              surface);
     }

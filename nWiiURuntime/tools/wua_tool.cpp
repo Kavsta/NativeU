@@ -19,6 +19,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -59,11 +60,21 @@ int fail(const std::string& message) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        return fail("usage: nwiiu_wua info|verify|ls|cat|sha256|extract-rpx|extract-code <file.wua> [arg]");
+        return fail("usage: nwiiu_wua info|base-id|base-layer|verify|ls|cat|sha256|extract-rpx|extract-code <file.wua> [arg]");
     }
     const std::string cmd = argv[1];
     const std::filesystem::path file = argv[2];
     std::string error;
+    if (cmd == "base-id" || cmd == "base-layer") {
+        const char* requested = std::getenv("NWIIU_WUA_TITLE");
+        auto archive = Archive::open(file, requested ? requested : "", &error);
+        if (!archive) return fail(error);
+        if (archive->layers().empty()) return fail("No title selected");
+        // The optional update is first, the selected base is last.
+        const auto& base = archive->layers().back();
+        std::cout << (cmd == "base-id" ? base.substr(0, 16) : base) << '\n';
+        return 0;
+    }
     if (cmd == "extract-rpx" || cmd == "extract-code") {
         if (argc != 3) {
             return fail("usage: nwiiu_wua extract-rpx|extract-code <file.wua>");

@@ -14,6 +14,19 @@ inline auto* aligned_native(const Pages& pages, uint32_t pc) {
     return entry && entry->instruction_count ? entry : nullptr;
 }
 
+// For executors with stable, never-retired pages. A same-page successor
+// needs no directory lookup. Reload the slot itself on every edge because
+// registering a patch or replacing a module can change it in place.
+template<class Pages, class Entry>
+inline Entry* next_aligned_native(const Pages& pages, uint32_t previous,
+                                  Entry* slot, uint32_t pc) {
+    if ((previous ^ pc) >= 0x10000u) return aligned_native(pages, pc);
+    const auto delta = static_cast<int32_t>(pc & 0xffffu) -
+                       static_cast<int32_t>(previous & 0xffffu);
+    auto* next = slot + delta / 4;
+    return next->instruction_count ? next : nullptr;
+}
+
 // The caller has already checked the remaining instruction budget and
 // import/hook precedence. Re-evaluate the patch predicate on every entry,
 // including patches published after registration. Resolve the cold target

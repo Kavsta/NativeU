@@ -31,6 +31,7 @@
 #include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_texture_extent.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/tex_preload.h"
@@ -450,7 +451,19 @@ private:
 
     // csrender stage 2b: a descriptor word, from the by-value copies of the
     // surface request being executed when they cover it, else guest memory.
+    // Scope a texture view to one sampler. Only descriptor words are read
+    // from the bound copy, even when the game reuses the address for a slot.
+    mutable const Gx2DescriptorCopy* texture_view_{};
+    struct TextureView {
+        const Gx2DescriptorCopy*& active;
+        const Gx2DescriptorCopy* previous;
+        TextureView(const Gx2DescriptorCopy*& view, const Gx2DescriptorCopy* copy)
+            : active(view), previous(std::exchange(active, copy)) {}
+        ~TextureView() { active = previous; }
+    };
     uint32_t desc_read32(uint32_t address) const {
+        if (texture_view_ && texture_view_->covers(address, 4))
+            return texture_view_->be32(address);
         if (desc_overlay_ != nullptr) [[unlikely]] {
             for (const auto& copy : *desc_overlay_)
                 if (copy.covers(address, 4)) return copy.be32(address);
@@ -470,6 +483,11 @@ private:
             desc_read32(descriptor + 0x84),
         };
     }
+    Surface pixel_surface(const Gx2State& state, size_t slot) const {
+        const uint32_t address = state.pixel_texture_addresses.at(slot);
+        TextureView view(texture_view_, state.pixel_bindings.get(slot, address));
+        return surface(address);
+    }
     // wwhd6 NWIIU_RT_MIP: the surface a descriptor describes at mip `level`
     // (smaller size, the level's own key address). Level 0 = surface().
     Surface surface_level(uint32_t descriptor, uint32_t level) const {
@@ -477,11 +495,10 @@ private:
         if (level == 0) {
             return value;
         }
-        auto& memory = mem_;
-        const uint32_t mip_ptr = memory.read32(descriptor + 0x2C, 0);
-        const uint32_t offset0 = memory.read32(descriptor + 0x40, 0);
+        const uint32_t mip_ptr = desc_read32(descriptor + 0x2C);
+        const uint32_t offset0 = desc_read32(descriptor + 0x40);
         const uint32_t offset_n =
-            memory.read32(descriptor + 0x40 + 4u * std::min(level - 1u, 12u), 0);
+            desc_read32(descriptor + 0x40 + 4u * std::min(level - 1u, 12u));
         value.image = rt_mip_image(value.image, value.image_size, mip_ptr, level,
                                    offset0, offset_n);
         value.width = rt_mip_dim(value.width, level);
@@ -1160,6 +1177,7 @@ private:
             return nullptr;
         }
         const auto value = surface(descriptor);
+        if (!valid_gx2_texture_extent(value.width, value.height)) return nullptr;
         if (const auto target = targets_.find(target_key(value));
             target != targets_.end()) {
             return target->second.texture;
@@ -2134,6 +2152,8 @@ private:
     }
 
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
+        if (!valid_gx2_texture_extent(value.width, value.height))
+            throw std::invalid_argument("invalid GX2 decode dimensions");
         framecost::Scope dec_cost(framecost::TexDecode);
         std::vector<uint8_t> pixels(
             static_cast<size_t>(value.width) * value.height * 4);
@@ -2326,6 +2346,15 @@ private:
         return snapshot->second;
     }
 
+    WiiUGpu::Texture gpu_null_texture() {
+        if (gpu_null_texture_.handle == nullptr) {
+            static constexpr std::array<uint8_t, 4> transparent{};
+            gpu_null_texture_ = gpu_->create_texture(1, 1, transparent);
+        }
+        last_sample_src_ = TexSource::null_texture;
+        return gpu_null_texture_;
+    }
+
     WiiUGpu::Texture gpu_sampled_texture(
         uint32_t descriptor, const TargetKey* output_key = nullptr,
         uint32_t sampler_address = 0) {
@@ -2334,6 +2363,13 @@ private:
             return {};
         }
         auto value = surface(descriptor);
+        if (!valid_gx2_texture_extent(value.width, value.height)) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr)
+                std::fprintf(stderr,
+                             "GPU-INVALID-EXTENT descriptor=%08X image=%08X %ux%u format=%X\n",
+                             descriptor, value.image, value.width, value.height, value.format);
+            return gpu_null_texture();
+        }
         if (rt_mip_on_ && sampler_address != 0) {
             // wwhd6 NWIIU_RT_MIP: a sampler pinned to one LOD (or a view that
             // starts at a deeper mip) reads that level's own host target.
@@ -2341,8 +2377,8 @@ private:
                 mem_.read32(sampler_address, 0),
                 mem_.read32(sampler_address + 4, 0), 0);
             const uint32_t level = rt_mip_sample_level(
-                mem_.read32(descriptor + 0x74, 0),
-                mem_.read32(descriptor + 0x78, 0), desc.min_lod, desc.max_lod);
+                desc_read32(descriptor + 0x74),
+                desc_read32(descriptor + 0x78), desc.min_lod, desc.max_lod);
             if (level > 0) {
                 const auto level_value = surface_level(descriptor, level);
                 if (gpu_targets_.find(target_key(level_value)) !=
@@ -2466,8 +2502,8 @@ private:
                 std::fputc('\n', stderr);
             }
         }
-        if (latte_cube_enabled() && mem_.read32(descriptor, 0) == 3u &&
-            mem_.read32(descriptor + 0x0C, 0) == 6u && value.image != 0) {
+        if (latte_cube_enabled() && desc_read32(descriptor) == 3u &&
+            desc_read32(descriptor + 0x0C) == 6u && value.image != 0) {
             // pmfix2: cube map = 6-layer array, static content, cached by key
             const auto key = texture_key(value);
             if (const auto found = gpu_cube_textures_.find(key);
@@ -2489,7 +2525,7 @@ private:
                 px.resize(static_cast<size_t>(value.width) * value.height * 4, 0);
                 all.insert(all.end(), px.begin(), px.end());
             }
-            const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+            const uint32_t guest_mips = desc_read32(descriptor + 0x10);
             if (NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
                 uint64_t sum = 0;
                 for (const uint8_t b : all) sum += b;
@@ -2549,7 +2585,7 @@ private:
                 return found->second;
             }
             auto slices = gx2_array_slices(value.image, value.image_size,
-                                           mem_.read32(descriptor + 0x0C, 0),
+                                           desc_read32(descriptor + 0x0C),
                                            value.swizzle);
             if (slices.empty()) {  // uneven size: one slice, as before
                 slices.push_back({value.image, value.image_size, value.swizzle});
@@ -2564,7 +2600,7 @@ private:
                 px.resize(static_cast<size_t>(value.width) * value.height * 4, 0);
                 all.insert(all.end(), px.begin(), px.end());
             }
-            const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+            const uint32_t guest_mips = desc_read32(descriptor + 0x10);
             if (NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
                 std::fprintf(stderr, "TEX-ARRAY image=%08X %ux%u fmt=%X slices=%zu mips=%u\n",
                              value.image, value.width, value.height, value.format,
@@ -2586,14 +2622,7 @@ private:
         last_sample_src_ = gx2_is_depth_format(value.format)
                                ? TexSource::depth_ram_fallback
                                : TexSource::static_upload;
-        if (value.image == 0) {
-            if (gpu_null_texture_.handle == nullptr) {
-                static constexpr std::array<uint8_t, 4> transparent{};
-                gpu_null_texture_ = gpu_->create_texture(1, 1, transparent);
-            }
-            last_sample_src_ = TexSource::null_texture;
-            return gpu_null_texture_;
-        }
+        if (value.image == 0) return gpu_null_texture();
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
@@ -2698,7 +2727,7 @@ private:
             NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr;
         static const bool tex_srgb =
             NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
-        const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+        const uint32_t guest_mips = desc_read32(descriptor + 0x10);
         HostFormat tex_format = HostFormat::rgba8;
         if (tex_srgb && rt_formats_on_ && (value.format & 0x400u) != 0) {
             const uint32_t hw = value.format & 0x3Fu;
@@ -2820,15 +2849,15 @@ private:
     GuestMips guest_mips_of(uint32_t descriptor, const Surface& value,
                             uint32_t levels) const {
         GuestMips g;
-        const uint32_t mip_ptr = mem_.read32(descriptor + 0x2C, 0);
-        const uint32_t offset0 = mem_.read32(descriptor + 0x40, 0);
+        const uint32_t mip_ptr = desc_read32(descriptor + 0x2C);
+        const uint32_t offset0 = desc_read32(descriptor + 0x40);
         g.base1 = mip_ptr != 0 ? mip_ptr
                                : value.image + (offset0 != 0 ? offset0 : value.image_size);
         for (uint32_t i = 1; i < 13; ++i) {
-            g.offsets[i] = mem_.read32(descriptor + 0x40 + 4u * i, 0);
+            g.offsets[i] = desc_read32(descriptor + 0x40 + 4u * i);
         }
         // 2D textures only (dim 1); arrays / 3D / cube keep generated mips
-        g.levels = mem_.read32(descriptor + 0x00, 0) == 1 ? levels : 0u;
+        g.levels = desc_read32(descriptor + 0x00) == 1 ? levels : 0u;
         return g;
     }
     std::vector<std::vector<uint8_t>> guest_mip_pixels(const Surface& value,
@@ -2947,7 +2976,7 @@ private:
         if (!host || !gpu_->bc_supported(*host)) return std::nullopt;
         BcNative bc;
         uint32_t levels = 1;
-        const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+        const uint32_t guest_mips = desc_read32(descriptor + 0x10);
         if (tex_mips && guest_mips > 1) {
             // the RGBA8 path would build a mip chain: take the guest's levels
             if (tex_bc_native_mode() == 2) return std::nullopt;
@@ -3533,7 +3562,7 @@ private:
     // bound texture are decided by this one test.
     bool static_array_texture(uint32_t descriptor) const {
         if (!latte_tex_array_enabled() || descriptor == 0 ||
-            mem_.read32(descriptor, 0) != 5u) {
+            desc_read32(descriptor) != 5u) {
             return false;
         }
         const uint32_t image = surface(descriptor).image;
@@ -3573,7 +3602,8 @@ private:
             [&](size_t slot) {
                 const uint32_t d = state.pixel_texture_addresses[slot];
                 if (d == 0) return 0u;
-                const uint32_t dim = mem_.read32(d, 0);
+                TextureView view(texture_view_, state.pixel_bindings.get(slot, d));
+                const uint32_t dim = desc_read32(d);
                 // a GPU-written 2D array stays a flat slot (static_array_texture)
                 // unless NWIIU_DEPTH_ARRAY binds its slices as one depth array
                 if (dim != kGx2SurfaceDim2DArray) return dim;
@@ -5352,6 +5382,8 @@ private:
                 state.vertex_texture_addresses[slot] == 0) {
                 return fallback("vertex-sampler-address-missing");
             }
+            TextureView view(texture_view_, state.vertex_bindings.get(
+                slot, state.vertex_texture_addresses[slot]));
             try {
                 vertex_sampled.push_back(gpu_sampled_texture(
                     state.vertex_texture_addresses[slot], &output_key));
@@ -5372,6 +5404,8 @@ private:
                 state.pixel_texture_addresses[slot] == 0) {
                 return fallback("pixel-sampler-address-missing");
             }
+            TextureView view(texture_view_, state.pixel_bindings.get(
+                slot, state.pixel_texture_addresses[slot]));
             try {
                 sampled.push_back(gpu_sampled_texture(
                     state.pixel_texture_addresses[slot], &output_key,
@@ -5416,7 +5450,7 @@ private:
                 }
                 const auto slot = translated.ps_sampler_slots[index];
                 const auto descriptor = state.pixel_texture_addresses[slot];
-                const auto value = surface(descriptor);
+                const auto value = pixel_surface(state, slot);
                 std::fprintf(
                     stderr,
                     "GPU-SAMPLE draw#%llu index=%zu slot=%u descriptor=%08X "
@@ -5591,7 +5625,7 @@ private:
                 }
                 const uint32_t descriptor =
                     state.pixel_texture_addresses[slot];
-                const auto texture = surface(descriptor);
+                const auto texture = pixel_surface(state, slot);
                 std::fprintf(
                     stderr,
                     "GPU-DIAG-TEX draw#%llu slot=%u descriptor=%08X "
@@ -5939,6 +5973,7 @@ private:
                         continue;
                     }
                     const uint32_t d = state.pixel_texture_addresses[slot];
+                    TextureView bound_view(texture_view_, state.pixel_bindings.get(slot, d));
                     const auto t = surface(d);
                     uint32_t sw[3]{};
                     if (slot < state.pixel_sampler_addresses.size() &&
@@ -5953,10 +5988,10 @@ private:
                         " | s%u %08X %ux%u fmt=%X mips=%u vmips=%u mode=%u "
                         "comp=%08X smp=%08X,%08X,%08X dim=%u,%u vsl=%u,%u",
                         slot, t.image, t.width, t.height, t.format,
-                        mem_.read32(d + 0x10, 0), mem_.read32(d + 0x78, 0),
+                        desc_read32(d + 0x10), desc_read32(d + 0x78),
                         t.mode, t.component_map, sw[0], sw[1], sw[2],
-                        mem_.read32(d, 0), mem_.read32(d + 0x0C, 0),
-                        mem_.read32(d + 0x7C, 0), mem_.read32(d + 0x80, 0));
+                        desc_read32(d), desc_read32(d + 0x0C),
+                        desc_read32(d + 0x7C), desc_read32(d + 0x80));
                     for (const auto& tag : sample_tags) {
                         if (tag.slot != slot) {
                             continue;
@@ -6001,7 +6036,7 @@ private:
                 }
                 const uint32_t slot = translated.ps_sampler_slots[index];
                 const auto value =
-                    surface(state.pixel_texture_addresses[slot]);
+                    pixel_surface(state, slot);
                 std::fprintf(stderr,
                              "GPU-INPUT draw#%llu slot=%u image=%08X %ux%u rgb=%u visible=%zu first=%u,%u,%u,%u\n",
                              static_cast<unsigned long long>(state.draw_count),
@@ -7104,8 +7139,12 @@ private:
                 {u, v},
             };
         }
-        SDL_Texture* texture =
-            sampled_texture(state.pixel_texture_addresses[0]);
+        SDL_Texture* texture;
+        {
+            const uint32_t address = state.pixel_texture_addresses[0];
+            TextureView view(texture_view_, state.pixel_bindings.get(0, address));
+            texture = sampled_texture(address);
+        }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             overlay_logs_ < 64) {
             for (size_t slot = 0;
@@ -7114,7 +7153,7 @@ private:
                     continue;
                 }
                 const auto bound =
-                    surface(state.pixel_texture_addresses[slot]);
+                    pixel_surface(state, slot);
                 if (bound.image != 0x1EBDE000u) {
                     continue;
                 }
@@ -7149,7 +7188,7 @@ private:
                  slot < state.pixel_texture_addresses.size(); ++slot) {
                 if (state.pixel_texture_addresses[slot] != 0) {
                     const auto bound =
-                        surface(state.pixel_texture_addresses[slot]);
+                        pixel_surface(state, slot);
                     char buffer[64];
                     std::snprintf(buffer, sizeof(buffer), " t%zu=%08X/%ux%u",
                                   slot, bound.image, bound.width,
@@ -7699,7 +7738,7 @@ private:
                     state.pixel_texture_addresses[slot] == 0) {
                     continue;
                 }
-                const auto value = surface(state.pixel_texture_addresses[slot]);
+                const auto value = pixel_surface(state, slot);
                 if (value.image == 0) {
                     continue;
                 }
@@ -8569,7 +8608,10 @@ private:
             if (!dumping) {
                 throw;
             }
-            std::fprintf(stderr, "DUMP-SKIP: %s\n", error.what());
+            std::fprintf(stderr, "DUMP-SKIP: event=%u draw=%llu swap=%u %s\n",
+                         static_cast<unsigned>(event),
+                         static_cast<unsigned long long>(state.draw_count),
+                         state.swap_count, error.what());
         }
     }
 

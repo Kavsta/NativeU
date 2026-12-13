@@ -161,6 +161,9 @@ void test_download_post_data_list_param_constructor() {
         import, nwii::runtime::ImportTarget{
                     "nn_olv", "__ct__Q3_2nn3olv25DownloadPostDataListParamFv"});
 
+    image.imports.emplace(
+        import + 4, nwii::runtime::ImportTarget{
+                        "nn_olv", "SetLanguageId__Q3_2nn3olv25DownloadPostDataListParamFUc"});
     CafeOlv olv(image);
     CafeRuntime runtime(image);
     Executor executor(image);
@@ -183,6 +186,24 @@ void test_download_post_data_list_param_constructor() {
         test::require(image.memory.read8(self + offset, 0) == 0,
                       "parameter constructor clears its complete object");
     }
+    for (uint32_t value : {0u, 1u, 0xFEu}) {
+        image.memory.write32(self + 0x38, 0xFFFFA5A5, 0);
+        cpu.pc = import + 4;
+        cpu.gpr[3] = self;
+        cpu.gpr[4] = value;
+        const auto end = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(end.category == StopCategory::instruction_budget &&
+                          cpu.gpr[3] == 0x01100080u &&
+                          image.memory.read32(self + 0x38, 0) ==
+                              ((value << 24) | 0x0001A5A5u) &&
+                          image.memory.read32(self + 0x3c, 0) == 0,
+                      "language and presence bytes preserve neighboring parameters");
+    }
+    cpu.pc = import + 4;
+    cpu.gpr[3] = 0;
+    executor.run(cpu, cpu.instruction_count + 1);
+    test::require(cpu.gpr[3] == 0xC1106600u, "null language parameter rejected");
+
 }
 
 } // namespace

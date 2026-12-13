@@ -23,10 +23,12 @@ inline constexpr uint32_t kProcUiCallbackTypeCount = 6;
 struct ProcUiState {
     bool running{};
     uint32_t save_callback{};
-uint32_t save_callback_arg{};
+    uint32_t save_callback_arg{};
     std::array<std::vector<ProcUiCallbackRegistration>,
                kProcUiCallbackTypeCount>
         callbacks{};
+    uint32_t mem1_storage{};
+    uint32_t mem1_bytes{};
 
     bool operator==(const ProcUiState&) const = default;
 };

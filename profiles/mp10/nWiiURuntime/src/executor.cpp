@@ -2,6 +2,7 @@
 #include "runtime/native_lookup.h"
 #include "runtime/patch_guard.h"
 #include "runtime/mp10_import_bindings.h"
+#include "runtime/mp10_execution_profile.h"
 #include "runtime/rpl_blocks.h"
 #include "runtime/env_cache.h"
 
@@ -13,16 +14,333 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
 #include <csignal>
+#include <ctime>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <utility>
 #include <unordered_map>
+#include <vector>
 
 namespace nwii::runtime {
 std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
+constexpr uint64_t kGuestProfileSamplePeriod = 128;
+constexpr size_t kGuestProfileMaxEdges = 2048;
+constexpr size_t kGuestProfileMaxImports = 1024;
+constexpr size_t kGuestProfileMaxModules = 128;
+constexpr size_t kGuestProfilePrintEdges = 12;
+constexpr size_t kGuestProfilePrintImports = 12;
+constexpr size_t kGuestProfilePrintModules = 12;
+
+struct GuestCodeRange {
+    uint32_t begin{};
+    uint64_t end{};
+    std::string module;
+};
+
+std::vector<GuestCodeRange> guest_code_ranges;
+
+enum class GuestExitReason : size_t {
+    next_native,
+    import,
+    interpreter,
+    budget,
+    unaligned,
+    guest_exit,
+    diagnostic_guard,
+    native_too_large,
+    guest_fault,
+    changed_block,
+    missing_hle,
+    guest_import_redirect,
+    count,
+};
+
+constexpr std::array<const char*,
+                     static_cast<size_t>(GuestExitReason::count)>
+    kGuestExitNames{
+        "next_native", "import", "interpreter", "budget", "unaligned",
+        "guest_exit", "diagnostic_guard", "native_too_large", "guest_fault",
+        "changed_block", "missing_hle", "guest_import_redirect"};
+
+struct GuestModuleSample {
+    uint64_t native_cpu_ns{};
+    uint64_t native_guest_instructions{};
+    uint64_t native_samples{};
+    uint64_t interpreter_cpu_ns{};
+    uint64_t interpreter_samples{};
+};
+
+struct GuestImportSample {
+    uint64_t calls{};
+    uint64_t cpu_ns{};
+    uint64_t wall_ns{};
+};
+
+struct GuestProfileWindow {
+    uint64_t slices{};
+    uint64_t dispatches{};
+    uint64_t native_entries{};
+    uint64_t direct_entries{};
+    uint64_t shard_entries{};
+    uint64_t interpreter_steps{};
+    uint64_t interpreter_samples{};
+    uint64_t import_calls{};
+    uint64_t import_samples{};
+    uint64_t import_returns{};
+    uint64_t import_reschedules{};
+    uint64_t import_guest_calls{};
+    uint64_t import_exits{};
+    uint64_t guest_import_redirects{};
+    uint64_t edge_samples{};
+    uint64_t edge_drops{};
+    uint64_t module_drops{};
+    uint64_t window_wall_start_ns{};
+    std::array<uint64_t, static_cast<size_t>(GuestExitReason::count)> exits{};
+    std::unordered_map<std::string, GuestModuleSample> modules;
+    std::unordered_map<uint64_t, uint64_t> edges;
+    // Keys are "module\x1fsymbol" so table insertion is only done for samples.
+    std::unordered_map<std::string, GuestImportSample> imports;
+};
+
+struct GuestProfileState {
+    GuestProfileWindow window;
+    uint64_t window_id{};
+    uint64_t import_rng{0x8EBC6AF09C88C6E3ull};
+    uint64_t edge_rng{0x589965CC75374CC3ull};
+    uint64_t native_rng{0x1D8E4E27C47D124Full};
+    uint64_t interpreter_rng{0xEB44ACCAB455D165ull};
+};
+
+bool guest_profile_enabled() {
+    static const bool enabled = [] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_MP10_PROFILE");
+        if (!value || std::string_view(value) != "1") return false;
+        const char* threads = std::getenv("NWIIU_HOST_THREADS");
+        if (threads && std::strtoul(threads, nullptr, 10) != 0) {
+            std::fprintf(stderr, "Guest CPU profiling requires the cooperative scheduler\n");
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+
+GuestProfileState& guest_profile_state() {
+    static thread_local GuestProfileState state;
+    return state;
+}
+
+uint64_t guest_profile_clock_ns(clockid_t clock) {
+    timespec value{};
+    if (clock_gettime(clock, &value) != 0) {
+        return 0;
+    }
+    return static_cast<uint64_t>(value.tv_sec) * 1'000'000'000ull +
+           static_cast<uint64_t>(value.tv_nsec);
+}
+
+uint64_t guest_profile_thread_cpu_ns() {
+#if defined(CLOCK_THREAD_CPUTIME_ID)
+    return guest_profile_clock_ns(CLOCK_THREAD_CPUTIME_ID);
+#else
+    return 0;
+#endif
+}
+
+// Estimate back-to-back clock cost once per calling thread. Aggregate before
+// subtraction so an under-resolved individual tick does not bias short blocks.
+uint64_t guest_profile_net_ns(uint64_t elapsed, uint64_t calls) {
+    static thread_local const uint64_t overhead = [] {
+        std::array<uint64_t, 129> probes{};
+        for (auto& ns : probes) {
+            const auto begin = guest_profile_thread_cpu_ns();
+            const auto end = guest_profile_thread_cpu_ns();
+            if (end >= begin) ns = end - begin;
+        }
+        std::ranges::sort(probes);
+        return probes[probes.size() / 2];
+    }();
+    const uint64_t adjustment = calls * overhead;
+    return elapsed > adjustment ? elapsed - adjustment : 0;
+}
+
+uint64_t guest_profile_wall_ns() {
+#if defined(CLOCK_MONOTONIC)
+    return guest_profile_clock_ns(CLOCK_MONOTONIC);
+#else
+    return 0;
+#endif
+}
+
+std::string_view guest_module_for_pc(uint32_t pc) {
+    for (auto range = guest_code_ranges.rbegin();
+         range != guest_code_ranges.rend(); ++range) {
+        if (pc >= range->begin && static_cast<uint64_t>(pc) < range->end) {
+            return range->module;
+        }
+    }
+    return "unregistered";
+}
+
+bool guest_profile_sample(uint64_t& rng) {
+    rng ^= rng << 13;
+    rng ^= rng >> 7;
+    rng ^= rng << 17;
+    return (rng & (kGuestProfileSamplePeriod - 1)) == 0;
+}
+
+void guest_profile_record_module_sample(GuestProfileState* state,
+                                        uint32_t pc,
+                                        uint64_t guest_instructions,
+                                        uint64_t cpu_ns,
+                                        bool native_entry) {
+    if (state == nullptr) {
+        return;
+    }
+    const std::string_view owner = guest_module_for_pc(pc);
+    const std::string module(owner);
+    if (state->window.modules.size() >= kGuestProfileMaxModules &&
+        !state->window.modules.contains(module)) {
+        ++state->window.module_drops;
+        return;
+    }
+    auto& sample = state->window.modules[module];
+    if (native_entry) {
+        sample.native_cpu_ns += cpu_ns;
+        sample.native_guest_instructions += guest_instructions;
+        ++sample.native_samples;
+    } else {
+        sample.interpreter_cpu_ns += cpu_ns;
+        ++sample.interpreter_samples;
+        ++state->window.interpreter_samples;
+    }
+}
+
+void guest_profile_record_exit(GuestProfileState* state,
+                               GuestExitReason reason) {
+    if (state != nullptr) {
+        ++state->window.exits[static_cast<size_t>(reason)];
+    }
+}
+
+void guest_profile_record_edge(GuestProfileState* state, uint32_t from,
+                               uint32_t to) {
+    if (state == nullptr) {
+        return;
+    }
+    if (!guest_profile_sample(state->edge_rng)) {
+        return;
+    }
+    const uint64_t key = (static_cast<uint64_t>(from) << 32) | to;
+    auto found = state->window.edges.find(key);
+    if (found != state->window.edges.end()) {
+        ++found->second;
+        ++state->window.edge_samples;
+    } else if (state->window.edges.size() < kGuestProfileMaxEdges) {
+        state->window.edges.emplace(key, 1);
+        ++state->window.edge_samples;
+    } else {
+        ++state->window.edge_drops;
+    }
+}
+
+void guest_profile_record_action(GuestProfileState* state, HleAction action) {
+    if (state == nullptr) {
+        return;
+    }
+    switch (action) {
+    case HleAction::return_to_lr: ++state->window.import_returns; break;
+    case HleAction::reschedule:
+        ++state->window.import_reschedules;
+        break;
+    case HleAction::guest_call:
+        ++state->window.import_guest_calls;
+        break;
+    case HleAction::exit:
+        ++state->window.import_exits;
+        break;
+    }
+}
+
+class GuestImportProbe {
+public:
+    GuestImportProbe(GuestProfileState* state, std::string_view module,
+                     std::string_view symbol)
+        : state_(state), module_(module), symbol_(symbol) {
+        if (state_ == nullptr) {
+            return;
+        }
+        ++state_->window.import_calls;
+        sampled_ = guest_profile_sample(state_->import_rng);
+        if (sampled_) {
+            ++state_->window.import_samples;
+            cpu_start_ns_ = guest_profile_thread_cpu_ns();
+            wall_start_ns_ = guest_profile_wall_ns();
+        }
+    }
+
+    ~GuestImportProbe() {
+        if (!sampled_ || state_ == nullptr) {
+            return;
+        }
+        const uint64_t cpu_end_ns = guest_profile_thread_cpu_ns();
+        const uint64_t wall_end_ns = guest_profile_wall_ns();
+        std::string key(module_);
+        key.push_back('\x1f');
+        key.append(symbol_);
+        if (state_->window.imports.size() < kGuestProfileMaxImports ||
+            state_->window.imports.contains(key)) {
+            auto& sample = state_->window.imports[key];
+            ++sample.calls;
+            if (cpu_start_ns_ != 0 && cpu_end_ns >= cpu_start_ns_) {
+                sample.cpu_ns += cpu_end_ns - cpu_start_ns_;
+            }
+            if (wall_start_ns_ != 0 && wall_end_ns >= wall_start_ns_) {
+                sample.wall_ns += wall_end_ns - wall_start_ns_;
+            }
+        }
+    }
+
+private:
+    GuestProfileState* state_{};
+    std::string_view module_;
+    std::string_view symbol_;
+    uint64_t cpu_start_ns_{};
+    uint64_t wall_start_ns_{};
+    bool sampled_{};
+};
+
+void guest_profile_reset_window(GuestProfileState& state) {
+    state.window.slices = 0;
+    state.window.dispatches = 0;
+    state.window.native_entries = 0;
+    state.window.direct_entries = 0;
+    state.window.shard_entries = 0;
+    state.window.interpreter_steps = 0;
+    state.window.interpreter_samples = 0;
+    state.window.import_calls = 0;
+    state.window.import_samples = 0;
+    state.window.import_returns = 0;
+    state.window.import_reschedules = 0;
+    state.window.import_guest_calls = 0;
+    state.window.import_exits = 0;
+    state.window.guest_import_redirects = 0;
+    state.window.edge_samples = 0;
+    state.window.edge_drops = 0;
+    state.window.module_drops = 0;
+    state.window.exits.fill(0);
+    state.window.modules.clear();
+    state.window.edges.clear();
+    state.window.imports.clear();
+    state.window.window_wall_start_ns = guest_profile_wall_ns();
+}
+
 using nwiiu::analyzer::PpcInstruction;
 
 ExecutionStop make_stop(StopCategory category, const char* reason,
@@ -63,6 +381,200 @@ ExecutionStop make_guest_fault_stop(const GuestFault& fault,
     return stop;
 }
 } // namespace
+
+namespace mp10_profile {
+
+void register_code_range(std::string_view module, uint32_t begin,
+                         uint32_t size) {
+    if (!guest_profile_enabled() || module.empty() || size == 0) {
+        return;
+    }
+    const uint64_t end = static_cast<uint64_t>(begin) + size;
+    if (end > 0x1'0000'0000ull) {
+        return;
+    }
+    const auto duplicate = std::find_if(
+        guest_code_ranges.begin(), guest_code_ranges.end(),
+        [&](const GuestCodeRange& range) {
+            return range.begin == begin && range.end == end &&
+                   range.module == module;
+        });
+    if (duplicate != guest_code_ranges.end()) {
+        return;
+    }
+    guest_code_ranges.push_back({begin, end, std::string(module)});
+    std::stable_sort(guest_code_ranges.begin(), guest_code_ranges.end(),
+                     [](const GuestCodeRange& left,
+                        const GuestCodeRange& right) {
+                         return left.begin < right.begin;
+                     });
+}
+
+void flush_window() {
+    if (!guest_profile_enabled()) {
+        return;
+    }
+    auto& state = guest_profile_state();
+    const uint64_t wall_now = guest_profile_wall_ns();
+    if (state.window.window_wall_start_ns == 0) {
+        state.window.window_wall_start_ns = wall_now;
+    }
+    const uint64_t window_wall_ns =
+        wall_now >= state.window.window_wall_start_ns
+            ? wall_now - state.window.window_wall_start_ns
+            : 0;
+    uint64_t native_sample_cpu_ns = 0;
+    uint64_t interpreter_sample_cpu_ns = 0;
+    std::vector<std::pair<std::string_view, GuestModuleSample>> modules;
+    modules.reserve(state.window.modules.size());
+    for (const auto& [module, raw] : state.window.modules) {
+        auto sample = raw;
+        sample.native_cpu_ns = guest_profile_net_ns(sample.native_cpu_ns,
+                                                     sample.native_samples);
+        sample.interpreter_cpu_ns = guest_profile_net_ns(sample.interpreter_cpu_ns,
+                                                          sample.interpreter_samples);
+        native_sample_cpu_ns += sample.native_cpu_ns;
+        interpreter_sample_cpu_ns += sample.interpreter_cpu_ns;
+        modules.emplace_back(module, sample);
+    }
+    std::ranges::sort(modules, [](const auto& left, const auto& right) {
+        return left.second.native_cpu_ns + left.second.interpreter_cpu_ns >
+               right.second.native_cpu_ns + right.second.interpreter_cpu_ns;
+    });
+
+    std::vector<std::pair<uint64_t, uint64_t>> edges;
+    edges.reserve(state.window.edges.size());
+    for (const auto& [edge, samples] : state.window.edges) {
+        edges.emplace_back(edge, samples);
+    }
+    std::ranges::sort(edges, [](const auto& left, const auto& right) {
+        return left.second > right.second;
+    });
+
+    std::vector<std::pair<std::string_view, GuestImportSample>> imports;
+    imports.reserve(state.window.imports.size());
+    for (const auto& [import, sample] : state.window.imports) {
+        imports.emplace_back(import, sample);
+    }
+    std::ranges::sort(imports, [](const auto& left, const auto& right) {
+        return left.second.cpu_ns > right.second.cpu_ns;
+    });
+
+    const uint64_t window_id = ++state.window_id;
+    std::fprintf(stderr,
+                 "MP10-GUEST-PROFILE window=%llu window_wall_ns=%llu"
+                 " native_sample_cpu_ns=%llu native_est_cpu_ns=%llu"
+                 " interpreter_sample_cpu_ns=%llu interpreter_est_cpu_ns=%llu"
+                 " slices=%llu dispatches=%llu"
+                 " native=%llu direct=%llu shard=%llu interpreted=%llu"
+                 " interpreter_samples=%llu imports=%llu import_samples=%llu"
+                 " import_return=%llu import_reschedule=%llu import_guest_call=%llu"
+                 " import_exit=%llu guest_import_redirects=%llu"
+                 " edge_samples=%llu edge_drops=%llu module_drops=%llu\n",
+                 static_cast<unsigned long long>(window_id),
+                 static_cast<unsigned long long>(window_wall_ns),
+                 static_cast<unsigned long long>(native_sample_cpu_ns),
+                 static_cast<unsigned long long>(native_sample_cpu_ns *
+                                                kGuestProfileSamplePeriod),
+                 static_cast<unsigned long long>(interpreter_sample_cpu_ns),
+                 static_cast<unsigned long long>(interpreter_sample_cpu_ns *
+                                                kGuestProfileSamplePeriod),
+                 static_cast<unsigned long long>(state.window.slices),
+                 static_cast<unsigned long long>(state.window.dispatches),
+                 static_cast<unsigned long long>(state.window.native_entries),
+                 static_cast<unsigned long long>(state.window.direct_entries),
+                 static_cast<unsigned long long>(state.window.shard_entries),
+                 static_cast<unsigned long long>(state.window.interpreter_steps),
+                 static_cast<unsigned long long>(state.window.interpreter_samples),
+                 static_cast<unsigned long long>(state.window.import_calls),
+                 static_cast<unsigned long long>(state.window.import_samples),
+                 static_cast<unsigned long long>(state.window.import_returns),
+                 static_cast<unsigned long long>(state.window.import_reschedules),
+                 static_cast<unsigned long long>(state.window.import_guest_calls),
+                 static_cast<unsigned long long>(state.window.import_exits),
+                 static_cast<unsigned long long>(state.window.guest_import_redirects),
+                 static_cast<unsigned long long>(state.window.edge_samples),
+                 static_cast<unsigned long long>(state.window.edge_drops),
+                 static_cast<unsigned long long>(state.window.module_drops));
+
+    for (size_t index = 0;
+         index < static_cast<size_t>(GuestExitReason::count); ++index) {
+        const uint64_t count = state.window.exits[index];
+        if (count != 0) {
+            std::fprintf(stderr,
+                         "MP10-GUEST-EXIT window=%llu reason=%s count=%llu\n",
+                         static_cast<unsigned long long>(window_id),
+                         kGuestExitNames[index],
+                         static_cast<unsigned long long>(count));
+        }
+    }
+    for (size_t index = 0;
+         index < std::min(kGuestProfilePrintModules, modules.size()); ++index) {
+        const auto& [module, sample] = modules[index];
+        std::fprintf(stderr,
+                     "MP10-GUEST-MODULE window=%llu module=%.*s"
+                     " native_cpu_sample_ns=%llu native_est_cpu_ns=%llu"
+                     " native_samples=%llu native_guest_instructions=%llu"
+                     " interpreter_cpu_sample_ns=%llu interpreter_est_cpu_ns=%llu"
+                     " interpreter_samples=%llu\n",
+                     static_cast<unsigned long long>(window_id),
+                     static_cast<int>(module.size()), module.data(),
+                     static_cast<unsigned long long>(sample.native_cpu_ns),
+                     static_cast<unsigned long long>(sample.native_cpu_ns *
+                                                    kGuestProfileSamplePeriod),
+                     static_cast<unsigned long long>(sample.native_samples),
+                     static_cast<unsigned long long>(
+                         sample.native_guest_instructions),
+                     static_cast<unsigned long long>(sample.interpreter_cpu_ns),
+                     static_cast<unsigned long long>(sample.interpreter_cpu_ns *
+                                                    kGuestProfileSamplePeriod),
+                     static_cast<unsigned long long>(
+                         sample.interpreter_samples));
+    }
+    for (size_t index = 0;
+         index < std::min(kGuestProfilePrintEdges, edges.size()); ++index) {
+        const uint32_t from = static_cast<uint32_t>(edges[index].first >> 32);
+        const uint32_t to = static_cast<uint32_t>(edges[index].first);
+        const std::string_view module = guest_module_for_pc(from);
+        std::fprintf(stderr,
+                     "MP10-GUEST-EDGE window=%llu module=%.*s from=%08X to=%08X"
+                     " samples=%llu estimated=%llu\n",
+                     static_cast<unsigned long long>(window_id),
+                     static_cast<int>(module.size()), module.data(), from, to,
+                     static_cast<unsigned long long>(edges[index].second),
+                     static_cast<unsigned long long>(edges[index].second *
+                                                    kGuestProfileSamplePeriod));
+    }
+    for (size_t index =
+             0; index < std::min(kGuestProfilePrintImports, imports.size());
+         ++index) {
+        const auto& [key, sample] = imports[index];
+        const size_t separator = key.find('\x1f');
+        const std::string_view module = key.substr(0, separator);
+        const std::string_view symbol =
+            separator == std::string_view::npos
+                ? std::string_view{}
+                : key.substr(separator + 1);
+        std::fprintf(stderr,
+                     "MP10-GUEST-IMPORT window=%llu module=%.*s symbol=%.*s"
+                     " samples=%llu cpu_sample_ns=%llu wall_sample_ns=%llu"
+                     " est_calls=%llu est_cpu_ns=%llu\n",
+                     static_cast<unsigned long long>(window_id),
+                     static_cast<int>(module.size()), module.data(),
+                     static_cast<int>(symbol.size()), symbol.data(),
+                     static_cast<unsigned long long>(sample.calls),
+                     static_cast<unsigned long long>(sample.cpu_ns),
+                     static_cast<unsigned long long>(sample.wall_ns),
+                     static_cast<unsigned long long>(sample.calls *
+                                                    kGuestProfileSamplePeriod),
+                     static_cast<unsigned long long>(sample.cpu_ns *
+                                                    kGuestProfileSamplePeriod));
+    }
+
+    guest_profile_reset_window(state);
+}
+
+} // namespace mp10_profile
 
 // Recompiled blocks do not record the raw instruction word on the hot path:
 // that cost a store on every guest instruction for a field only a fault report
@@ -1220,6 +1732,14 @@ ExecutionSlice Executor::run_slice(
 ExecutionSlice Executor::run_slice(
     CPUContext& cpu, uint64_t absolute_instruction_endpoint,
     uint32_t active_thread) {
+    GuestProfileState* const guest_profile =
+        guest_profile_enabled() ? &guest_profile_state() : nullptr;
+    if (guest_profile != nullptr) {
+        ++guest_profile->window.slices;
+        if (guest_profile->window.window_wall_start_ns == 0) {
+            guest_profile->window.window_wall_start_ns = guest_profile_wall_ns();
+        }
+    }
     static std::unordered_map<uint32_t, uint64_t> opening_profile;
     const bool profile_opening =
         NWII_CACHED_GETENV("NWIIU_OPEN_PROFILE") != nullptr;
@@ -1433,12 +1953,26 @@ ExecutionSlice Executor::run_slice(
     };
     const bool chain_enabled = allow_chain && !profile_opening;
     const bool observe_dispatch = diagnostics;
+    static const bool fast_dispatch = [] {
+        const char* value = std::getenv("NWIIU_FAST_DISPATCH");
+        return value && std::string_view(value) == "1";
+    }();
+    const bool fast_run = fast_dispatch && !guest_profile &&
+                          chain_enabled && !observe_dispatch;
     while (true) {
         if (!cpu.running) {
+            if (guest_profile != nullptr) {
+                guest_profile_record_exit(guest_profile,
+                                          GuestExitReason::guest_exit);
+            }
             return terminal(make_stop(StopCategory::guest_exit,
                                       "guest requested exit", cpu));
         }
         if (cpu.instruction_count >= absolute_instruction_endpoint) {
+            if (guest_profile != nullptr) {
+                guest_profile_record_exit(guest_profile,
+                                          GuestExitReason::budget);
+            }
             return {SliceCategory::quantum, std::nullopt};
         }
         if (observe_dispatch) [[unlikely]] trace_dispatch();
@@ -1449,16 +1983,55 @@ ExecutionSlice Executor::run_slice(
                    found != cold_native_thunks_.end()) {
             native = &found->second;
         }
+        if (guest_profile != nullptr && native != nullptr &&
+            native->instruction_count >
+                absolute_instruction_endpoint - cpu.instruction_count) {
+            guest_profile_record_exit(guest_profile,
+                                      GuestExitReason::native_too_large);
+        }
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
             bool redispatch = false;
             try {
+                // Keep instrumentation and the cold fallback map out of a
+                // contiguous native run. Entry guards remain live after each
+                // thunk, even when it publishes a patch or changes tracing.
+                if (fast_run && !(cpu.pc & 3u)) {
+                    while (!trace_enabled_ && patched_addresses_.empty() &&
+                           native->thunk && native->instruction_count <= UINT32_MAX &&
+                           !range_has_patch(cpu.pc, static_cast<uint32_t>(
+                                                        native->instruction_count))) {
+                        const uint32_t previous = cpu.pc;
+                        ++counts.dispatches;
+                        cpu.current_instruction.reset();
+                        cpu.native_instruction_endpoint = absolute_instruction_endpoint;
+                        cpu.native_executor = this;
+                        cpu.native_chain = true;
+                        native->thunk(cpu, image_.memory);
+                        if (!cpu.running || (cpu.pc & 3u) ||
+                            cpu.instruction_count >= absolute_instruction_endpoint) {
+                            redispatch = true;
+                            break;
+                        }
+                        native = next_aligned_native(native_pages_, previous, native, cpu.pc);
+                        if (!native || native->instruction_count >
+                                           absolute_instruction_endpoint - cpu.instruction_count)
+                            break;
+                    }
+                    if (redispatch) continue;
+                }
                 // Reuse the probe that ended a native run for the interpreter
                 // or import below. A diagnostic, exit, unaligned PC or expired
                 // budget still needs the full dispatch preamble.
-                for (;;) {
+                while (native && native->instruction_count <=
+                                     absolute_instruction_endpoint - cpu.instruction_count) {
                     ++counts.dispatches;
+                    const uint32_t native_pc = cpu.pc;
+                    const uint64_t instructions_before = cpu.instruction_count;
+                    const bool sample_native =
+                        guest_profile != nullptr &&
+                        guest_profile_sample(guest_profile->native_rng);
                     cpu.current_instruction.reset();
                     cpu.native_instruction_endpoint = absolute_instruction_endpoint;
                     cpu.native_executor = this;
@@ -1472,22 +2045,99 @@ ExecutionSlice Executor::run_slice(
                             return it == cold_native_thunks_.end()
                                 ? native->thunk : it->second.thunk;
                         });
+                    const uint64_t cpu_start_ns =
+                        sample_native ? guest_profile_thread_cpu_ns() : 0;
                     entry(cpu, image_.memory);
-                    if (observe_dispatch || !cpu.running || (cpu.pc & 3) ||
-                        cpu.instruction_count >= absolute_instruction_endpoint) {
+                    if (guest_profile != nullptr) {
+                        const auto cpu_end_ns =
+                            sample_native ? guest_profile_thread_cpu_ns() : 0;
+                        ++guest_profile->window.dispatches;
+                        ++guest_profile->window.native_entries;
+                        const auto fallback =
+                            cold_native_thunks_.find(native_pc);
+                        if (fallback != cold_native_thunks_.end()) {
+                            if (entry == fallback->second.thunk) {
+                                ++guest_profile->window.shard_entries;
+                            } else {
+                                ++guest_profile->window.direct_entries;
+                            }
+                        }
+                        guest_profile_record_edge(guest_profile, native_pc,
+                                                  cpu.pc);
+                        if (sample_native) {
+                            if (cpu_start_ns != 0 &&
+                                cpu_end_ns >= cpu_start_ns) {
+                                guest_profile_record_module_sample(
+                                    guest_profile, native_pc,
+                                    cpu.instruction_count - instructions_before,
+                                    cpu_end_ns - cpu_start_ns, true);
+                            }
+                        }
+                        if (!cpu.running) {
+                            // Count once in the outer termination check.
+                            redispatch = true;
+                            break;
+                        }
+                        if (cpu.pc & 3) {
+                            guest_profile_record_exit(
+                                guest_profile, GuestExitReason::unaligned);
+                            redispatch = true;
+                            break;
+                        }
+                        if (cpu.instruction_count >=
+                            absolute_instruction_endpoint) {
+                            // Count once in the outer termination check.
+                            redispatch = true;
+                            break;
+                        }
+                        if (observe_dispatch) {
+                            guest_profile_record_exit(
+                                guest_profile,
+                                GuestExitReason::diagnostic_guard);
+                            redispatch = true;
+                            break;
+                        }
+                    } else if (observe_dispatch || !cpu.running ||
+                               (cpu.pc & 3) ||
+                               cpu.instruction_count >=
+                                   absolute_instruction_endpoint) {
                         redispatch = true;
                         break;
                     }
                     native = aligned_native(native_pages_, cpu.pc);
                     if (!native || native->instruction_count >
-                        absolute_instruction_endpoint - cpu.instruction_count) break;
+                                       absolute_instruction_endpoint -
+                                           cpu.instruction_count) {
+                        if (guest_profile != nullptr) {
+                            guest_profile_record_exit(
+                                guest_profile,
+                                !native
+                                    ? (image_.imports.contains(cpu.pc)
+                                           ? GuestExitReason::import
+                                           : GuestExitReason::interpreter)
+                                    : GuestExitReason::native_too_large);
+                        }
+                        break;
+                    }
+                    if (guest_profile != nullptr) {
+                        guest_profile_record_exit(
+                            guest_profile, GuestExitReason::next_native);
+                    }
                 }
             } catch (const ChangedRplBlock&) {
                 // Dynamic modules run under the cooperative scheduler.
                 // Retry at the same PC with normal interpreter accounting.
+                if (guest_profile != nullptr) {
+                    guest_profile_record_exit(
+                        guest_profile, GuestExitReason::changed_block);
+                }
                 native->instruction_count = 0;
                 continue;
             } catch (const GuestFault& fault) {
+                if (guest_profile != nullptr) {
+                    guest_profile_record_exit(guest_profile,
+                                              GuestExitReason::guest_fault);
+                }
                 if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {
                         std::fprintf(stderr, "FAULT_MEMORY base=%08X", base);
@@ -1558,12 +2208,24 @@ ExecutionSlice Executor::run_slice(
                                    cpu.pc, MemoryAccess::execute),
                         cpu));
                 }
+                if (guest_profile != nullptr) {
+                    ++guest_profile->window.guest_import_redirects;
+                    guest_profile_record_exit(
+                        guest_profile, GuestExitReason::guest_import_redirect);
+                    guest_profile_record_edge(
+                        guest_profile, cpu.lr >= 4 ? cpu.lr - 4 : cpu.pc,
+                        target);
+                }
                 cpu.current_instruction.reset();
                 cpu.pc = target;
                 continue;
             }
             const auto* handler = binding->handler;
             if (handler == nullptr) {
+                if (guest_profile != nullptr) {
+                    guest_profile_record_exit(guest_profile,
+                                              GuestExitReason::missing_hle);
+                }
                 auto stop = make_stop(StopCategory::missing_hle,
                                       "unimplemented Cafe import", cpu);
                 stop.module = target_info.module;
@@ -1615,10 +2277,23 @@ ExecutionSlice Executor::run_slice(
                 trace_enter(cpu.pc, active_thread, target_info);
             HleAction action;
             try {
-                action = (*handler)(cpu, image_.memory);
+                if (guest_profile != nullptr) {
+                    GuestImportProbe import_probe(
+                        guest_profile, target_info.module, target_info.symbol);
+                    action = (*handler)(cpu, image_.memory);
+                } else {
+                    action = (*handler)(cpu, image_.memory);
+                }
             } catch (const GuestFault& fault) {
+                if (guest_profile != nullptr) {
+                    guest_profile_record_exit(guest_profile,
+                                              GuestExitReason::guest_fault);
+                }
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));
+            }
+            if (guest_profile != nullptr) {
+                guest_profile_record_action(guest_profile, action);
             }
             if (!cpu.running || action == HleAction::exit) {
                 cpu.running = false;
@@ -1635,13 +2310,40 @@ ExecutionSlice Executor::run_slice(
             cpu.pc = cpu.lr;
             continue;
         }
-
-
+        const uint32_t interpreter_pc = cpu.pc;
+        const uint64_t instructions_before = cpu.instruction_count;
+        const bool sample_interpreter =
+            guest_profile != nullptr &&
+            guest_profile_sample(guest_profile->interpreter_rng);
+        const uint64_t cpu_start_ns =
+            sample_interpreter ? guest_profile_thread_cpu_ns() : 0;
         try {
             step(cpu);
         } catch (const GuestFault& fault) {
+            if (guest_profile != nullptr) {
+                guest_profile_record_exit(guest_profile,
+                                          GuestExitReason::guest_fault);
+            }
             return terminal(with_faulting_word(
                 make_guest_fault_stop(fault, cpu)));
+        }
+        if (guest_profile != nullptr) {
+            const auto cpu_end_ns =
+                sample_interpreter ? guest_profile_thread_cpu_ns() : 0;
+            ++guest_profile->window.dispatches;
+            ++guest_profile->window.interpreter_steps;
+            if (cpu.pc != interpreter_pc + 4) {
+                guest_profile_record_edge(guest_profile, interpreter_pc,
+                                          cpu.pc);
+            }
+            if (sample_interpreter) {
+                if (cpu_start_ns != 0 && cpu_end_ns >= cpu_start_ns) {
+                    guest_profile_record_module_sample(
+                        guest_profile, interpreter_pc,
+                        cpu.instruction_count - instructions_before,
+                        cpu_end_ns - cpu_start_ns, false);
+                }
+            }
         }
     }
 }

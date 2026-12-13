@@ -73,6 +73,7 @@ constexpr uint32_t kOsThreadSpecificOffset = 0x57C;
 constexpr uint32_t kOsThreadTypeOffset = 0x5BC;
 constexpr uint32_t kOsThreadNameOffset = 0x5C0;
 constexpr uint32_t kOsThreadTag = 0x74487244;
+constexpr uint8_t kThreadNone = 0;
 constexpr uint8_t kThreadReady = 1;
 constexpr uint8_t kThreadRunning = 2;
 constexpr uint8_t kThreadWaiting = 4;

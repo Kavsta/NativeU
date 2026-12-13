@@ -1,10 +1,13 @@
 #pragma once
 
+#include "runtime/submission_profile.h"
+#include "runtime/mp10_execution_profile.h"
 #include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_texture_extent.h"
 #include "runtime/gx2_vertex_cache.h"
 #include "runtime/mp10_indices.h"
 #include "runtime/gx2_text_mask.h"
@@ -944,6 +947,7 @@ private:
             return nullptr;
         }
         const auto value = surface(descriptor);
+        if (!valid_gx2_texture_extent(value.width, value.height)) return nullptr;
         if (const auto target = targets_.find(target_key(value));
             target != targets_.end()) {
             return target->second.texture;
@@ -1359,6 +1363,8 @@ private:
     }
 
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
+        if (!valid_gx2_texture_extent(value.width, value.height))
+            throw std::invalid_argument("invalid GX2 decode dimensions");
         std::vector<uint8_t> pixels(
             static_cast<size_t>(value.width) * value.height * 4);
         const uint32_t format = value.format & 0x3Fu;
@@ -1473,6 +1479,13 @@ private:
             return {};
         }
         const auto value = surface(descriptor);
+        if (!valid_gx2_texture_extent(value.width, value.height)) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr)
+                std::fprintf(stderr,
+                             "GPU-INVALID-EXTENT descriptor=%08X image=%08X %ux%u format=%X\n",
+                             descriptor, value.image, value.width, value.height, value.format);
+            return gpu_null_texture();
+        }
         const auto target_key_value = target_key(value);
         if (const auto target = gpu_targets_.find(target_key_value);
             target != gpu_targets_.end()) {
@@ -3219,6 +3232,10 @@ private:
     void swap(const Gx2State& state) {
         const auto frame = pacing_.pace(SDL_GetTicksNS, SDL_DelayPrecise);
         ++swap_count_;
+        if (submission_profile::enabled && submission_profile::boundary(swap_count_)) {
+            submission_profile::flush(swap_count_);
+            if (!async_) mp10_profile::flush_window();
+        }
         event_pump_.presented();
         if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
 #if defined(__APPLE__)
@@ -3326,6 +3343,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
+        submission_profile::Scope<submission_profile::Present> profile;
         const SDL_FRect destination = present_geometry::tv(output_width, output_height);
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
@@ -3520,10 +3538,10 @@ private:
         try {
             switch (event) {
             case Gx2Event::flush:
-                if (gpu_->prepared()) gpu_->submit_pending();
+                gpu_->submit_pending();
                 break;
             case Gx2Event::draw_done:
-                if (gpu_->prepared()) gpu_->wait_idle();
+                gpu_->wait_idle();
                 break;
             case Gx2Event::clear_color:
                 clear(state);
@@ -3531,13 +3549,17 @@ private:
             case Gx2Event::clear_depth_stencil:
                 clear_depth(state);
                 break;
-            case Gx2Event::draw:
+            case Gx2Event::draw: {
+                submission_profile::Scope<submission_profile::Draw> profile;
                 dump_draw(state);
                 draw(state);
                 break;
-            case Gx2Event::copy_scan_buffer:
+            }
+            case Gx2Event::copy_scan_buffer: {
+                submission_profile::Scope<submission_profile::Scan> profile;
                 copy_to_scan(state);
                 break;
+            }
             case Gx2Event::swap_scan_buffers:
                 swap(state);
                 fps_tick(state.swap_count);
@@ -3559,7 +3581,7 @@ private:
                 break;
             }
         } catch (const std::exception& error) {
-            if (!dumping) {
+            if (!dumping || event == Gx2Event::draw_done || event == Gx2Event::flush) {
                 throw;
             }
             std::fprintf(stderr, "DUMP-SKIP: %s\n", error.what());
@@ -3692,10 +3714,20 @@ private:
         auto command = std::make_unique<AsyncCommand>();
         command->event = event;
         command->state = state;
-        async_capture(event, state, command->snapshot);
-        command->snapshot.finalize(image_.memory);
+        const bool finish = event == Gx2Event::draw_done;
+        // A barrier consumes no guest descriptors. In particular, the
+        // previous draw may have already retired its borrowed input data.
+        if (!finish && event != Gx2Event::flush) {
+            async_capture(event, state, command->snapshot);
+            command->snapshot.finalize(image_.memory);
+        }
         const bool swap = event == Gx2Event::swap_scan_buffers;
         if (swap) {
+            // Guest counters live on this producer, independently of the
+            // render consumer's submission counters and present clock.
+            if (submission_profile::enabled &&
+                submission_profile::boundary(state.swap_count))
+                mp10_profile::flush_window();
             command->invalidates = gx2_.take_texture_invalidates();
             // Snapshot the next frame's first mask sample even if the guest
             // kept its descriptor. The render thread compares those bytes
@@ -3737,15 +3769,26 @@ private:
             cafe_.service_audio_frame();
         }
         async_snapshot_bytes_ += command->snapshot.size_bytes();
+        uint64_t ticket = 0;
         {
             std::lock_guard lock(async_mutex_);
             async_queue_.push_back(std::move(command));
+            if (finish) ticket = ++async_finish_queued_;
             if (swap) {
                 ++async_swaps_queued_;
             }
             ++async_commands_;
         }
         async_cv_.notify_all();
+        if (finish) {
+            // Completion is published by the main-thread consumer only
+            // after wait_idle() returns. A swap count is not a GPU fence.
+            std::unique_lock lock(async_mutex_);
+            async_done_cv_.wait(lock, [&] {
+                return async_finish_done_ >= ticket || async_error_ != nullptr;
+            });
+            if (async_error_) std::rethrow_exception(async_error_);
+        }
         if (swap) {
             // Flip queue depth: at most async_frames_ frames ahead of the
             // render thread (like a console swap chain / GX2WaitForVsync).
@@ -3814,9 +3857,11 @@ private:
                     .count();
             const bool swap =
                 command->event == Gx2Event::swap_scan_buffers;
+            const bool finish = command->event == Gx2Event::draw_done;
             command.reset();
             lock.lock();
-            if (swap || async_error_ != nullptr) {
+            if (swap || finish || async_error_ != nullptr) {
+                if (finish && !async_error_) ++async_finish_done_;
                 if (swap) {
                     ++async_swaps_done_;
                 }
@@ -3843,6 +3888,8 @@ private:
     bool async_wake_{};
     uint64_t async_swaps_queued_{};
     uint64_t async_swaps_done_{};
+    uint64_t async_finish_queued_{};
+    uint64_t async_finish_done_{};
     std::atomic<uint64_t> async_commands_{};
     std::exception_ptr async_error_;
     std::set<TextureKey> async_known_textures_;    // guest thread only

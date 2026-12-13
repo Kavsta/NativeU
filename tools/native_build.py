@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
@@ -79,6 +80,39 @@ def locked(folder):
         yield
 
 
+def selected_layer(source):
+    layer = subprocess.check_output(
+        [BUILD / "wua" / "nwiiu_wua", "base-layer", source], text=True).strip()
+    if not re.fullmatch(r"[0-9a-fA-F]{16}_[vV][0-9]+", layer):
+        raise ValueError("Invalid WUA layer")
+    return layer
+
+
+def rpx_identity(source, digest):
+    """Parse and fingerprint exactly the same bytes for the packaged launcher."""
+    path = source.parent.parent / "meta" / "meta.xml"
+    if source.parent.name.lower() != "code" or not path.is_file():
+        return digest[:20], None
+    data = path.read_bytes()
+    try:
+        xml = ET.fromstring(data)
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed title metadata in {path}") from exc
+    ids = xml.findall("./title_id")
+    if len(ids) != 1:
+        raise ValueError(f"Expected exactly one title_id in {path}")
+    return title_save_key((ids[0].text or "").strip()), hashlib.sha256(data).hexdigest()
+
+
+def title_save_key(title):
+    if not re.fullmatch(r"[0-9a-fA-F]{16}", title):
+        raise ValueError("Invalid Wii U title ID")
+    title = title.lower()
+    if title.startswith("0005000e"):
+        title = "00050000" + title[8:]
+    return "title-" + title
+
+
 def wiiu_profile(digest, config=None):
     # An explicit generic/custom profile takes precedence over automatic routing.
     if config is not None and config.resolve() != MP10:
@@ -99,8 +133,12 @@ def resolve_wua(source, config, jobs, brew, functions=None):
              f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3", "-DNWIIU_WUA=ON"])
         run(["cmake", "--build", work, "--target", "nwiiu_wua", "-j", str(jobs)])
 
+        layer = selected_layer(source)
+        env = dict(os.environ, NWIIU_WUA_TITLE=layer)
+
         def extract(command):
-            line = subprocess.check_output([work / "nwiiu_wua", command, source], text=True)
+            line = subprocess.check_output(
+                [work / "nwiiu_wua", command, source], text=True, env=env)
             result = Path(line.removesuffix("\n"))
             if not result.is_absolute() or identify(result) != ("wiiu", result) or result.suffix.lower() != ".rpx":
                 raise ValueError("The archive did not yield a valid Wii U executable")
@@ -109,7 +147,7 @@ def resolve_wua(source, config, jobs, brew, functions=None):
         rpx = extract("extract-rpx")
         if functions is None and wiiu_profile(sha256(rpx), config) == MP10:
             rpx = extract("extract-code")
-        return rpx
+        return rpx, layer
 
 
 def wiiu(source, config, jobs, brew, functions=None):
@@ -187,14 +225,18 @@ WIIU_LAUNCH = r'''#!/bin/bash
 set -eu
 umask 077
 bin="$(cd "$(dirname "$0")" && pwd)"
-data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}"
-mkdir -p "$data/saves"
-cd "$data"
-exec > "$data/latest.log" 2>&1
 IFS= read -r rpx < "$bin/../Resources/input.txt"
 if [[ ! -f "$rpx" ]]; then
     echo "Missing game input: $rpx"
     exit 1
+fi
+if [[ -f "$bin/../Resources/meta.sha256" ]]; then
+    IFS= read -r expected < "$bin/../Resources/meta.sha256"
+    meta="$(dirname "$rpx")/../meta/meta.xml"
+    if [[ ! -f "$meta" || "$(/usr/bin/shasum -a 256 < "$meta" | cut -d' ' -f1)" != "$expected" ]]; then
+        echo "Wii U metadata changed. Rebuild the app before opening this save." >&2
+        exit 1
+    fi
 fi
 for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX; do
     if [[ -f "$bin/../Resources/$key" ]]; then
@@ -202,11 +244,15 @@ for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX; do
         if [[ -n "$value" ]]; then export "$key=$value"; else unset "$key"; fi
     fi
 done
+data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}"
+mkdir -p "$data/saves"
+cd "$data"
+exec > "$data/latest.log" 2>&1
 exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
 '''
 
 
-def package(app, platform, code, runner, source, brew, sideways=False):
+def package(app, platform, code, runner, source, brew, sideways=False, *, identity=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -232,11 +278,21 @@ def package(app, platform, code, runner, source, brew, sideways=False):
                 raise ValueError("Newlines in Wii U input paths are unsupported")
             (res / "input.txt").write_text(str(source.resolve()) + "\n")
             if source.suffix.lower() == ".wua":
-                for key in ("NWIIU_WUA_TITLE", "NWIIU_WUA_RPX"):
-                    value = os.getenv(key, "")
+                # Pin even implicit selections. The archive reader rejects a missing
+                # base layer instead of picking another title at the same path.
+                layer = selected_layer(source)
+                if layer != identity or title_save_key(layer[:16]) != code:
+                    raise ValueError("WUA title changed while building")
+                for key, value in (("NWIIU_WUA_TITLE", layer),
+                                   ("NWIIU_WUA_RPX", os.getenv("NWIIU_WUA_RPX", ""))):
                     if "\n" in value or "\r" in value:
                         raise ValueError(f"Invalid newline in {key}")
                     (res / key).write_text(value + "\n")
+            elif code.startswith("title-"):
+                key, metadata = rpx_identity(source.resolve(), "")
+                if key != code or metadata != identity:
+                    raise ValueError("Wii U title changed while building")
+                (res / "meta.sha256").write_text(metadata + "\n")
         shutil.copy2(runner, binary)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
@@ -334,11 +390,21 @@ def main():
         if platform == "wii":
             result = wii(source, args, brew)
         else:
-            executable = (resolve_wua(source, args.config, args.jobs, brew, args.only_functions)
-                          if source.suffix.lower() == ".wua" else source)
+            if source.suffix.lower() == ".wua":
+                executable, identity = resolve_wua(
+                    source, args.config, args.jobs, brew, args.only_functions)
+                key = title_save_key(identity[:16])
+            else:
+                executable = source
+                if args.app:
+                    key, identity = rpx_identity(source, sha256(source))
             result = wiiu(executable, args.config, args.jobs, brew, args.only_functions)
             if args.app:
-                result = package(args.app, "wiiu", sha256(executable)[:20], result, source, brew)
+                digest = sha256(executable)
+                if key != digest[:20]:
+                    print(f"Default Wii U user folder: WiiU/{key}. Existing hash-based saves "
+                          "stay in place. Set NWIIU_USER_DIR to select an existing user folder.")
+                result = package(args.app, "wiiu", key, result, source, brew, identity=identity)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")

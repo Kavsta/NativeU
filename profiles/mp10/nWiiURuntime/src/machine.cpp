@@ -921,6 +921,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                 current_->state = ThreadState::moribund;
                 coreinit_.set_thread_state(current_->address,
                                            abi::kThreadMoribund);
+                wake_waiters(current_->address + abi::kOsThreadExitValueOffset);
             }
             current_ = nullptr;
             slice.terminal->instruction_count = executed;
@@ -1100,6 +1101,7 @@ void Machine::exit_current(int32_t value) {
         nwii_ring_dump_req.store(true);
     current_->state = ThreadState::moribund;
     coreinit_.set_thread_state(current_->address, abi::kThreadMoribund);
+    wake_waiters(current_->address + abi::kOsThreadExitValueOffset);
 }
 
 void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {

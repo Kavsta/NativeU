@@ -1,3 +1,4 @@
+#include "runtime/cafe_shared_path.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
 
@@ -209,42 +210,6 @@ bool is_drive_path(std::string_view path) {
            path[1] == ':';
 }
 
-int32_t write_title_resource_path(GuestMemory& memory, const CPUContext& cpu,
-                                  std::string_view root,
-                                  std::string_view resource_suffix,
-                                  std::string_view resource) {
-    const uint32_t output = cpu.gpr[6];
-    const uint32_t output_length = cpu.gpr[7];
-    if (output_length == 0 ||
-        output_length >
-            static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-        return kStatusFatal;
-    }
-
-    char title_id_words[18]{};
-    const int title_id_length = std::snprintf(
-        title_id_words, sizeof(title_id_words), "%08x/%08x", cpu.gpr[3],
-        cpu.gpr[4]);
-    if (title_id_length != 17) {
-        return kStatusFatal;
-    }
-    std::string path{root};
-    path += title_id_words;
-    path += resource_suffix;
-    path += resource;
-
-    const size_t capacity = output_length;
-    const size_t chars_to_copy = std::min(path.size(), capacity - 1);
-    const uint32_t bytes_to_write =
-        static_cast<uint32_t>(chars_to_copy + 1);
-    memory.validate(output, bytes_to_write, cpu.pc, MemoryAccess::write);
-    for (size_t index = 0; index < chars_to_copy; ++index) {
-        memory.write8(output + static_cast<uint32_t>(index),
-                      static_cast<uint8_t>(path[index]), cpu.pc);
-    }
-    memory.write8(output + static_cast<uint32_t>(chars_to_copy), 0, cpu.pc);
-    return path.size() < capacity ? kStatusOk : kStatusFatal;
-}
 } // namespace
 
 CafeFilesystem::CafeFilesystem(
@@ -263,6 +228,11 @@ CafeFilesystem::CafeFilesystem(
     }
     if (save_root) {
         save_root_ = canonical_root(*save_root);
+        // Transactional saves are opt-in so older user roots keep their
+        // existing directory layout unless selected by the launcher.
+        if (SaveJournal::enabled_by_environment()) {
+            save_journal_ = std::make_unique<SaveJournal>(*save_root_);
+        }
     }
 }
 
@@ -458,6 +428,22 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
 std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     std::string_view guest_path, bool allow_missing,
     int32_t& detail) const noexcept {
+    if (guest_path.starts_with(kSharedSavePrefix) && save_root_ &&
+        private_shared_files_enabled()) {
+        const auto resource = guest_path.substr(kSharedSavePrefix.size());
+        if (auto file = title_resource_file(*save_root_, resource, true, allow_missing)) {
+            detail = kErrorOk;
+            return ResolvedPath{*file, true};
+        }
+        detail = kErrorNotFound;
+        return std::nullopt;
+    }
+    if (guest_path.starts_with(kSystemTitlePrefix)) {
+        if (auto file = system_content_file(guest_path.substr(kSystemTitlePrefix.size()))) {
+            detail = kErrorOk;
+            return ResolvedPath{*file, false};
+        }
+    }
     const auto is_hex_word = [](std::string_view word) {
         return word.size() == 8 &&
                std::all_of(word.begin(), word.end(), [](unsigned char c) {
@@ -480,8 +466,8 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
                 const auto resource = title_path.substr(resource_offset);
                 if (!invalid_relative(resource) &&
                     resource.find('\\') == std::string_view::npos) {
-                    // These virtual MLC paths have no host mount in this
-                    // runtime; report absence without probing another root.
+                    // An unavailable system file or shared save must not
+                    // fall back to the normal game content directory.
                     detail = kErrorNotFound;
                     return true;
                 }
@@ -611,6 +597,19 @@ std::optional<std::filesystem::path> CafeFilesystem::save_slot(
         detail = kErrorNotFound;
         return std::nullopt;
     }
+    if (save_journal_) {
+        const auto workspace = save_journal_->workspace(save_quota_name(slot));
+        if (!workspace) {
+            detail = kErrorNotFound;
+            return std::nullopt;
+        }
+        if (!contains(*save_root_, *workspace)) {
+            detail = kErrorInvalidPath;
+            return std::nullopt;
+        }
+        detail = kErrorOk;
+        return workspace;
+    }
     std::error_code error;
     const auto lexical =
         *save_root_ / ("slot-" + std::to_string(slot));
@@ -634,6 +633,10 @@ std::optional<std::filesystem::path> CafeFilesystem::save_slot(
     }
     detail = kErrorOk;
     return candidate;
+}
+
+std::string CafeFilesystem::save_quota_name(uint8_t slot) {
+    return "account-" + std::to_string(slot);
 }
 
 std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_save(
@@ -940,6 +943,50 @@ void CafeFilesystem::close_client_handles(uint32_t client) {
     });
 }
 
+bool CafeFilesystem::has_open_save_handles(std::string_view quota) const {
+    if (std::any_of(files_.begin(), files_.end(), [quota](const auto& item) {
+            return item.second.save_quota == quota;
+        })) {
+        return true;
+    }
+    return std::any_of(directories_.begin(), directories_.end(),
+                       [quota](const auto& item) {
+                           return item.second.save_quota == quota;
+                       });
+}
+
+int32_t CafeFilesystem::flush_save_quota(uint32_t client, uint8_t slot,
+                                         uint32_t error_mask) {
+    int32_t detail{};
+    if (!resolve_save(slot, "", false, detail)) {
+        return finish(client, detail, error_mask);
+    }
+    if (!save_journal_) {
+        return success(client);
+    }
+
+    const auto quota = save_quota_name(slot);
+    std::vector<std::filesystem::path> open_writable_files;
+    for (auto& [handle, file] : files_) {
+        (void)handle;
+        if (file.save_quota != quota || !file.write) {
+            continue;
+        }
+        errno = 0;
+        file.stream.clear();
+        file.stream.flush();
+        if (file.stream.fail()) {
+            return finish(client,
+                          errno == ENOSPC ? kErrorFull : kErrorAccess,
+                          error_mask);
+        }
+        open_writable_files.push_back(file.path);
+    }
+    const auto error = save_journal_->commit(quota, open_writable_files);
+    return error ? finish(client, error_from_code(error), error_mask)
+                 : success(client);
+}
+
 int32_t CafeFilesystem::open_file(
     uint32_t client, uint32_t command, std::string_view guest_path,
     std::string_view mode, uint32_t output_handle, uint32_t error_mask,
@@ -954,18 +1001,23 @@ int32_t CafeFilesystem::open_file(
     if (!parsed) {
         return finish(client, kErrorInvalidParam, error_mask);
     }
-    if (!save && parsed->write) {
+    const bool shared = !save && guest_path.starts_with(kSharedSavePrefix) &&
+                        save_root_ && private_shared_files_enabled();
+    if (!save && parsed->write && !shared) {
         return finish(client, kErrorPermission, error_mask);
     }
     int32_t detail{};
     const auto resolved = save
                               ? resolve_save(slot, guest_path, parsed->create,
                                              detail)
-                              : resolve_content(guest_path, false, detail);
+                              : resolve_content(guest_path, shared && parsed->create, detail);
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
-    if (!save) {
+    if (parsed->write && !resolved->writable) {
+        return finish(client, kErrorPermission, error_mask);
+    }
+    if (!save && !shared) {
         if (const auto member = wua_relative(resolved->path)) {
             const auto node = wua_->find(*member);
             if (!node) {
@@ -1018,7 +1070,7 @@ int32_t CafeFilesystem::open_file(
         }
         const auto canonical_parent = std::filesystem::weakly_canonical(
             parent, error);
-        const auto& root = save ? *save_root_ : content_root_;
+        const auto& root = (save || shared) ? *save_root_ : content_root_;
         if (error || !contains(root, canonical_parent)) {
             return finish(client, kErrorInvalidPath, error_mask);
         }
@@ -1045,6 +1097,9 @@ int32_t CafeFilesystem::open_file(
     file.write = parsed->write;
     file.append = parsed->append;
     file.namespace_writable = resolved->writable;
+    if (save) {
+        file.save_quota = save_quota_name(slot);
+    }
     file.stream.open(file.path, flags);
     if (!file.stream.is_open()) {
         return finish(client, errno == EACCES ? kErrorPermission
@@ -1105,7 +1160,8 @@ int32_t CafeFilesystem::open_directory(
     }
     abi::write_u32(memory_, output_handle, 0, handle, pc);
     directories_.emplace(
-        handle, Directory{client, std::move(*entries), 0});
+        handle, Directory{client, std::move(*entries), 0,
+                          save ? save_quota_name(slot) : std::string{}});
     return success(client);
 }
 
@@ -1146,7 +1202,7 @@ int32_t CafeFilesystem::stat_path(uint32_t client, uint32_t command,
         return finish(client, detail, error_mask);
     }
     g_stat_raw_lz = path->ends_with(".lz");
-    write_stat(output, resolved->path, false, pc);
+    write_stat(output, resolved->path, resolved->writable, pc);
     g_stat_raw_lz = false;
     return success(client);
 }
@@ -2036,6 +2092,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                               mask);
             }
         }
+        if (save_journal_) {
+            return flush_save_quota(client, slot, mask);
+        }
         return success(client);
     });
     bind("coreinit", "FSSetPosFile", [this](CPUContext& cpu) {
@@ -2205,8 +2264,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (error) {
             return kStatusFull;
         }
+        const auto account_slot = static_cast<uint8_t>(cpu.gpr[3]);
+        if (save_journal_) {
+            const auto legacy =
+                *save_root_ / ("slot-" + std::to_string(account_slot));
+            const auto opened = save_journal_->open_quota(
+                save_quota_name(account_slot), legacy);
+            return opened ? kStatusOk : kStatusFull;
+        }
         int32_t detail{};
-        const auto slot = save_slot(static_cast<uint8_t>(cpu.gpr[3]), detail);
+        const auto slot = save_slot(account_slot, detail);
         if (!slot) {
             return kStatusFull;
         }
@@ -2226,10 +2293,8 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
             return *failure;
         }
-        int32_t detail{};
-        const auto root = resolve_save(static_cast<uint8_t>(cpu.gpr[5]), "",
-                                       false, detail);
-        return root ? success(client) : finish(client, detail, mask);
+        return flush_save_quota(client, static_cast<uint8_t>(cpu.gpr[5]),
+                                mask);
     });
     bind("nn_save", "SAVEGetStat", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
@@ -2269,6 +2334,29 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return open_directory(client, cpu.gpr[4], *path, cpu.gpr[7], mask,
                               true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+    });
+    bind("nn_save", "SAVERollbackQuota", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        if (!save_journal_) {
+            return finish(client, kErrorUnsupported, mask);
+        }
+        const auto account_slot = static_cast<uint8_t>(cpu.gpr[5]);
+        int32_t detail{};
+        const auto root = resolve_save(account_slot, "", false, detail);
+        if (!root) {
+            return finish(client, detail, mask);
+        }
+        const auto quota = save_quota_name(account_slot);
+        if (has_open_save_handles(quota)) {
+            return finish(client, kErrorAlreadyOpen, mask);
+        }
+        const auto error = save_journal_->rollback(quota);
+        return error ? finish(client, error_from_code(error), mask)
+                     : success(client);
     });
     bind("nn_save", "SAVEGetSharedDataTitlePath", [this](CPUContext& cpu) {
         const auto resource = guest_string(cpu.gpr[5], kPathLimit, cpu.pc);

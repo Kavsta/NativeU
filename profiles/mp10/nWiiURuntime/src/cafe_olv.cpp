@@ -1,3 +1,4 @@
+#include "runtime/cafe_olv_language.h"
 #include "runtime/cafe_olv.h"
 
 #include "runtime/cafe_runtime.h"
@@ -28,6 +29,7 @@ constexpr uint32_t kOlvInvalidPointer = 0xC1106600;
 CafeOlv::CafeOlv(ExecutionImage& image) : memory_(image.memory) {}
 
 void CafeOlv::register_handlers(CafeRuntime& runtime) {
+    register_post_language(runtime);
     runtime.register_handler(
         "nn_olv", "__ct__Q3_2nn3olv15InitializeParamFv",
         [this](CPUContext& cpu, GuestMemory&) {

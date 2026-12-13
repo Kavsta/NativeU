@@ -541,8 +541,12 @@ private:
                 continue;
             }
 
+            // MOVA writes AR instead of a GPR, but still consumes the
+            // destination vector lane. A second operation on that channel
+            // in the same group produces PS for the following group.
             if (encoding == 0 && opcode == 0x16) {
                 const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                used[channel] = true;
                 writes << "  AR." << kChannel[channel] << " = clamp(floor("
                        << source(instruction, 0, literals, kcache_,
                                  kcache_banks_, uniform_blocks_)
@@ -554,6 +558,7 @@ private:
                 // MOVA_INT: AR = clamp(int(src), -256, 255); the source is
                 // an integer bit pattern (R600 ISA; Cemu's MOVA_INT agrees).
                 const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                used[channel] = true;
                 writes << "  AR." << kChannel[channel]
                        << " = float(clamp(floatBitsToInt("
                        << source(instruction, 0, literals, kcache_,
@@ -1918,6 +1923,18 @@ bool latte_spi_map_enabled() {
     return on;
 }
 
+// SPI semantics are byte IDs, not GLSL locations. Some shader toolchains
+// allocate the entire interpolant bank from 0x80 instead of zero. Normalize
+// that bank in both separately compiled stages, retaining its permutation.
+// Never fold a high ID onto a live low ID in a mixed table. Sentinel values
+// 0xfe/0xff remain unmapped and preserve the pixel input default.
+template <typename Read>
+static uint32_t spi_semantic_base(uint32_t n, Read read) {
+    for (uint32_t i = 0; i < n; ++i)
+        if (read(i) < 30) return 0;
+    return 0x80u;
+}
+
 void latte_vs_out_locations(std::span<const uint32_t> vs_regs, int32_t out[30]) {
     for (uint32_t j = 0; j < 30; ++j) {
         out[j] = -1;
@@ -1926,9 +1943,14 @@ void latte_vs_out_locations(std::span<const uint32_t> vs_regs, int32_t out[30]) 
         return;
     }
     const uint32_t words = std::min<uint32_t>(vs_regs[3], 10);
+    const auto semantic = [&](uint32_t j) {
+        return (vs_regs[4 + j / 4] >> (8 * (j % 4))) & 0xFFu;
+    };
+    const uint32_t n = std::min(30u, words * 4);
+    const uint32_t base = spi_semantic_base(n, semantic);
     bool used[30] = {};
-    for (uint32_t j = 0; j < 30 && j / 4 < words; ++j) {
-        const uint32_t id = (vs_regs[4 + j / 4] >> (8 * (j % 4))) & 0xFFu;
+    for (uint32_t j = 0; j < n; ++j) {
+        const uint32_t id = semantic(j) - base;
         if (id < 30 && !used[id]) {
             used[id] = true;
             out[j] = static_cast<int32_t>(id);
@@ -1968,10 +1990,13 @@ uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30
     }
     const uint32_t n = std::min<uint32_t>({ps_regs[4], 30u,
                                            static_cast<uint32_t>(ps_regs.size() - 5)});
+    const uint32_t base = spi_semantic_base(n, [&](uint32_t i) {
+        return ps_regs[5 + i] & 0xFFu;
+    });
     bool used[30] = {};
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t word = ps_regs[5 + i];
-        const uint32_t sem = word & 0xFFu;
+        const uint32_t sem = (word & 0xFFu) - base;
         defaults[i] = (word >> 8) & 3u;
         if (sem < 30 && !used[sem]) {
             used[sem] = true;

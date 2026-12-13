@@ -65,7 +65,7 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 29>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 31>
     kImports{{
         {"coreinit", "FSAddClient"},
         {"coreinit", "FSChangeDir"},
@@ -91,6 +91,8 @@ constexpr std::array<std::pair<std::string_view, std::string_view>, 29>
         {"coreinit", "FSWriteFile"},
         {"nn_save", "SAVEFlushQuota"},
         {"nn_save", "SAVEGetStat"},
+        {"nn_save", "SAVEGetSharedDataTitlePath"},
+        {"nn_save", "SAVEGetSharedSaveDataPath"},
         {"nn_save", "SAVEInit"},
         {"nn_save", "SAVEInitSaveDir"},
         {"nn_save", "SAVEOpenDir"},
@@ -364,13 +366,20 @@ void test_exact_imports_and_end_to_end_io() {
     test::require(fixture.call("SAVEFlushQuota", {kClientA, kCmdA, 2,
                                                   kAllErrors}) == kOk,
                   "save quota flush validates slot");
-    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 2, kStat,
+    fixture.string(kPath, "");
+    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 2, kPath, kStat,
                                                kAllErrors}) == kOk,
                   "save slot stat succeeds");
     require_stat(fixture, kStat, 0x80000000, 0777, 0,
                  "packed deterministic save directory stat");
 
     fixture.string(kPath, "progress.bin");
+    fixture.image.memory.write32(kStat, 0xaabbccdd, 0);
+    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 2, kPath,
+                                               kStat, 8}) == kNotFound &&
+                  fixture.image.memory.read32(kPath, 0) == 0x70726f67 &&
+                  fixture.image.memory.read32(kStat, 0) == 0xaabbccdd,
+                  "missing save preserves the path and stat output");
     fixture.string(kMode, "w+");
     test::require(fixture.call("SAVEOpenFile", {kClientA, kCmdA, 2, kPath,
                                                 kMode, kHandle,
@@ -395,6 +404,12 @@ void test_exact_imports_and_end_to_end_io() {
                                                kAllErrors}) == kOk,
                   "save file closes through coreinit");
 
+    test::require(fixture.call("SAVEGetStat", {kClientA, kCmdA, 2, kPath,
+                                               kStat, kAllErrors}) == kOk &&
+                  fixture.image.memory.read32(kStat + 0x10, 0) == 4 &&
+                  fixture.image.memory.read32(kPath, 0) == 0x70726f67,
+                  "save stat reports the file size without touching the path");
+
     fixture.string(kPath, "");
     test::require(fixture.call("SAVEOpenDir", {kClientA, kCmdA, 2, kPath,
                                                kHandle, kAllErrors}) == kOk,
@@ -403,6 +418,21 @@ void test_exact_imports_and_end_to_end_io() {
     test::require(fixture.call("FSCloseDir", {kClientA, kCmdA, save_dir,
                                               kAllErrors}) == kOk,
                   "save directory closes through coreinit");
+    fixture.string(kPath, "language.txt");
+    test::require(fixture.call("SAVEGetSharedDataTitlePath",
+                               {0x0005001B, 0x1005C000, kPath, kBuffer, 256}) == kOk &&
+                      fixture.guest_string(kBuffer) ==
+                          "/vol/storage_mlc01/sys/title/0005001b/1005c000/content/language.txt",
+                  "shared resource resolves to a system title guest path");
+    test::require(fixture.call("SAVEGetSharedSaveDataPath",
+                               {0x00050000, 0x10102000, kPath, kBuffer, 256}) == kOk &&
+                      fixture.guest_string(kBuffer) ==
+                          "/vol/storage_mlc01/usr/save/00050000/10102000/user/common/language.txt",
+                  "shared save uses the common directory");
+    test::require(fixture.call("SAVEGetSharedSaveDataPath",
+                               {0x00050000, 0x10102000, kPath, kBuffer, 4}) == kFatal &&
+                      fixture.guest_string(kBuffer) == "/vo",
+                  "short output is terminated and returns failure");
     fixture.call("SAVEShutdown");
     test::require(fixture.call("FSDelClient", {kClientA, kAllErrors}) == kOk,
                   "client deletion succeeds");
@@ -413,6 +443,74 @@ void test_exact_imports_and_end_to_end_io() {
         test::require(fixture.called.contains(symbol),
                       std::string{symbol} + " exact import exercised");
     }
+}
+
+void test_private_system_content() {
+    TempTree tree;
+    const auto root = tree.outside / "title";
+    const auto dir = root / "0005001b" / "0000abcd" / "content";
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir / "item.bin") << "xyz";
+    std::filesystem::create_symlink(tree.outside / "secret.bin", dir / "link");
+    constexpr auto base = "/vol/storage_mlc01/sys/title/0005001b/0000abcd/content/";
+    const std::string path = std::string(base) + "item.bin";
+    unsetenv("NWIIU_SYSTEM_TITLES");
+    Fixture fixture(tree.title, tree.save);
+    test::require(!fixture.filesystem.resolve_content_path(path),
+                  "system content is opt-in");
+    setenv("NWIIU_SYSTEM_TITLES", root.c_str(), 1);
+    fixture.initialize();
+    for (auto suffix : {"link", "../content/item.bin", "./item.bin", "/item.bin"})
+        test::require(!fixture.filesystem.resolve_content_path(std::string(base) + suffix),
+                      "system content rejects aliases and symlinks");
+    fixture.string(kPath, path);
+    fixture.string(kMode, "wb");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                              kHandle, kAllErrors}) != kOk,
+                  "system files cannot be overwritten");
+    fixture.string(kMode, "rb");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                              kHandle, kAllErrors}) == kOk,
+                  "read-only system file opens");
+    const auto handle = fixture.handle();
+    test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 3,
+                                              handle, 0, kAllErrors}) == 3 &&
+                      fixture.image.memory.read8(kBuffer, 0) == 'x',
+                  "guest reads mounted system data");
+    unsetenv("NWIIU_SYSTEM_TITLES");
+}
+
+void test_private_shared_files() {
+    TempTree tree;
+    const auto dir = tree.save / ".nwiiu-private-shared" / "00050010" /
+                     "1000abcd" / "user" / "common" / "db";
+    std::filesystem::create_directories(dir);
+    std::filesystem::create_symlink(tree.outside / "secret.bin", dir / "link");
+    std::filesystem::create_hard_link(tree.outside / "secret.bin", dir / "hard");
+    const std::string base = "/vol/storage_mlc01/usr/save/00050010/1000abcd/user/common/db/";
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    const auto open = [&](std::string_view name) {
+        fixture.string(kPath, base + std::string(name));
+        fixture.string(kMode, "wb");
+        return fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                           kHandle, kAllErrors});
+    };
+    unsetenv("NWIIU_PRIVATE_SHARED_DATA");
+    test::require(open("local.bin") != kOk, "no implicit shared writes");
+    setenv("NWIIU_PRIVATE_SHARED_DATA", "1", 1);
+    for (auto name : {"link", "hard", "../escape", "absent/file", "sub\\name"})
+        test::require(open(name) != kOk, "reject aliases and unprovisioned directories");
+    test::require(open("local.bin") == kOk, "create isolated database");
+    const auto handle = fixture.handle();
+    fixture.image.memory.write8(kBuffer, 0x37, 0);
+    test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1,
+                                               handle, 0, kAllErrors}) == 1 &&
+                      fixture.call("FSCloseFile", {kClientA, kCmdA, handle,
+                                                   kAllErrors}) == kOk &&
+                      std::ifstream(dir / "local.bin").get() == 0x37,
+                  "shared data stored only in the private tree");
+    unsetenv("NWIIU_PRIVATE_SHARED_DATA");
 }
 
 void test_path_validation_containment_and_deterministic_directories() {
@@ -990,6 +1088,8 @@ void test_wua_backend_matches_folder() {
 int main() {
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
+    test_private_system_content();
+    test_private_shared_files();
     test_path_validation_containment_and_deterministic_directories();
     test_typed_owned_monotonic_handles_and_client_errors();
     test_save_open_preflights_output_handle_before_host_io();

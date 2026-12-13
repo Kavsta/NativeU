@@ -1,7 +1,9 @@
-#include "runtime/gx2_lean.h"
+#include "runtime/gx2_command_handler.h"
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_camera.h"
+#include "runtime/cafe_boss_offline.h"
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
 #include "runtime/machine.h"
@@ -297,6 +299,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
+    register_offline_camera(*this);
     register_handler(
         "vpad", "VPADControlMotor",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
@@ -464,6 +467,17 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
             return HleAction::return_to_lr;
         });
+    // The original sound library uses snd_user. As with snduser2, the
+    // software mixer has no device pan or volume stage on a muted host.
+    for (const char* name : {"MIXInit", "MIXQuit", "MIXSetDeviceSoundMode",
+                             "MIXUpdateSettings", "MIXInitDeviceControl",
+                             "MIXInitInputControl", "MIXSetDeviceFader",
+                             "MIXSetDevicePan", "MIXSetDeviceSPan", "MIXSetInput"}) {
+        register_handler("snd_user", name, [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    }
     // snduser2 (MIX / AXFX effects) accepted as no-ops. There is no
     // mixer yet; the guest only needs the calls to succeed. GetMemSize reports
     // a small buffer so the guest allocates something non-null.
@@ -511,13 +525,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                          });
     }
     register_handler(
-        "sndcore2", "AXVoiceBegin",
+        "snd_core", "AXVoiceBegin",
         [this](CPUContext& cpu, GuestMemory&) {
             ax_voice(cpu.gpr[3]).protected_state = true;
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXVoiceEnd",
+        "snd_core", "AXVoiceEnd",
         [this](CPUContext& cpu, GuestMemory&) {
             ax_voice(cpu.gpr[3]).protected_state = false;
             return HleAction::return_to_lr;
@@ -881,7 +895,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXRegisterFrameCallback",
+        "snd_core", "AXRegisterFrameCallback",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t callback = cpu.gpr[3];
             if (callback != 0) {
@@ -1240,10 +1254,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             }
                             memory.write16(cpu.gpr[4] + offset + 6, touch.down ? 0 : 3, cpu.pc);
                         }
-                        // Neutral orientation for keyboard and pointer input.
-                        memory.write32(cpu.gpr[4] + 0x6C, 0x3F800000, cpu.pc);
-                        memory.write32(cpu.gpr[4] + 0x7C, 0x3F800000, cpu.pc);
-                        memory.write32(cpu.gpr[4] + 0x8C, 0x3F800000, cpu.pc);
+                        cafe_input::write_direction(
+                            memory, cpu.gpr[4] + 0x6C,
+                            padscore_.vpad_direction_for_read(channel), cpu.pc);
                         memory.write8(cpu.gpr[4] + 0xA1, 0xC0, cpu.pc);
                         if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
                             static uint32_t last_swap = ~0u, calls = 0;
@@ -1415,6 +1428,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
+    register_offline_task_results(*this);
     register_handler(
         "nn_boss", "IsRegistered__Q3_2nn4boss4TaskCFv",
         [](CPUContext& cpu, GuestMemory&) {
@@ -2062,7 +2076,7 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetDefaultAllocator" ||
         symbol == "GX2CopyDisplayList" ||
         symbol == "GX2SetSurfaceSwizzle" ||
-        symbol == "GX2Flush" ||
+        symbol == "GX2SetEventCallback" || symbol == "GX2Flush" ||
         symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
         symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" ||
         symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||
@@ -2086,25 +2100,7 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
-        if (gx2lean::on(gx2lean::kRecord)) {
-            // gx2lean: the recorder only reads the context; no copy.
-            handler = [this, command, handler = std::move(handler)](
-                          CPUContext& cpu, GuestMemory& memory) {
-                if (gx2_.record_display_list_command(command, cpu)) {
-                    return HleAction::return_to_lr;
-                }
-                return handler(cpu, memory);
-            };
-        } else {
-            handler = [this, command, handler = std::move(handler)](
-                          CPUContext& cpu, GuestMemory& memory) {
-                const CPUContext recorded = cpu;
-                if (gx2_.record_display_list_command(command, recorded)) {
-                    return HleAction::return_to_lr;
-                }
-                return handler(cpu, memory);
-            };
-        }
+        handler = display_command_handler(gx2_, command, std::move(handler));
     }
     // Flight recorder: GX2 calls (verbose) and H264 calls (light) record the
     // symbol hash and the first three argument registers. The wrapper is

@@ -36,7 +36,18 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
-        "proc_ui", "ProcUIProcessMessages",
+        "proc_ui", "ProcUISetMEM1Storage",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] && cpu.gpr[4])
+                memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc, MemoryAccess::write);
+            state_.mem1_storage = cpu.gpr[3];
+            state_.mem1_bytes = cpu.gpr[4];
+            return HleAction::return_to_lr;
+        });
+    // Both message pumps stay foreground for the local single-process host.
+    for (const auto* name : {"ProcUIProcessMessages", "ProcUISubProcessMessages"})
+    runtime.register_handler(
+        "proc_ui", name,
         [](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;

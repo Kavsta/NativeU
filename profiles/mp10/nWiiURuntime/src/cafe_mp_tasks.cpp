@@ -1,3 +1,4 @@
+#include "runtime/submission_profile.h"
 #include "runtime/cafe_mp_tasks.h"
 
 #include "runtime/cafe_abi.h"
@@ -380,12 +381,17 @@ private:
                             core, cpu.pc);
         }
 
+        // Inclusive callback interval. A guest yield may include scheduler work.
+        const auto profile_start = submission_profile::enabled
+            ? submission_profile::Stamp::start() : submission_profile::Stamp{};
         const std::array<uint32_t, 2> arguments{data, size};
         return machine_.invoke_guest_callback(
             cpu, function, arguments,
-            [self, task, queue, start_time, core](CPUContext& caller,
+            [self, task, queue, start_time, core, profile_start](CPUContext& caller,
                                             GuestMemory& memory,
                                             const CPUContext& callback_result) {
+                if (submission_profile::enabled)
+                    profile_start.record(submission_profile::Callback);
                 const uint32_t pc = caller.pc;
                 {
                     std::scoped_lock lock(self->mutex_);

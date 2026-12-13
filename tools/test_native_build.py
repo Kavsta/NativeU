@@ -53,9 +53,68 @@ class NativeBuildTest(unittest.TestCase):
         digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
         for key, expected in [(digest, ["extract-rpx", "extract-code"]), ("0" * 64, ["extract-rpx"])]:
             with patch.object(build, "run"), patch.object(build, "sha256", return_value=key), \
-                 patch.object(build.subprocess, "check_output", return_value=f"{source}\n") as invoke:
-                self.assertEqual(build.resolve_wua(archive, None, 2, Path("/opt/homebrew")), source)
-                self.assertEqual([call.args[0][1] for call in invoke.call_args_list], expected)
+                 patch.object(build.subprocess, "check_output", side_effect=[
+                     "000500001234abcd_v32\n", *[f"{source}\n" for _ in expected]]) as invoke:
+                self.assertEqual(build.resolve_wua(archive, None, 2, Path("/opt/homebrew")),
+                                 (source, "000500001234abcd_v32"))
+                calls = invoke.call_args_list
+                self.assertEqual([c.args[0][1] for c in calls], ["base-layer", *expected])
+                for call in calls[1:]:
+                    self.assertEqual(call.kwargs["env"]["NWIIU_WUA_TITLE"], "000500001234abcd_v32")
+
+    def test_wiiu_save_key(self):
+        rpx = self.file("local/code/game.rpx", b"version one")
+        digest = build.sha256(rpx)
+        self.assertEqual(build.rpx_identity(rpx, digest)[0], digest[:20])
+        meta = self.file("local/meta/meta.xml",
+                         b"<menu><title_id>000500001234ABCD</title_id></menu>")
+        key = build.rpx_identity(rpx, digest)[0]
+        self.assertEqual(key, "title-000500001234abcd")
+        rpx.write_bytes(b"version two")
+        self.assertEqual(build.rpx_identity(rpx, build.sha256(rpx))[0], key)
+        meta.write_text("<menu><title_id>0005000e1234abcd</title_id></menu>")
+        self.assertEqual(build.rpx_identity(rpx, digest)[0], key)
+        meta.write_text("<menu><title_id>000500001234ABCE</title_id></menu>")
+        self.assertNotEqual(build.rpx_identity(rpx, digest)[0], key)
+        meta.write_text("<menu><title_id>../other</title_id></menu>")
+        with self.assertRaises(ValueError):
+            build.rpx_identity(rpx, digest)[0]
+
+    def test_archive_pins_selected_layer_to_save_identity(self):
+        source = self.file("input.wua")
+        runner = self.file("runner", b"fake")
+        app = self.root / "Pinned.app"
+        key = "title-000500001234abcd"
+        with patch.object(build, "run"), patch.object(
+                build.subprocess, "check_output", return_value="000500001234ABCD_v32\n"):
+            build.package(app, "wiiu", key, runner, source, Path("/opt/homebrew"),
+                          identity="000500001234ABCD_v32")
+            self.assertEqual((app / "Contents/Resources/NWIIU_WUA_TITLE").read_text(),
+                             "000500001234ABCD_v32\n")
+            with self.assertRaisesRegex(ValueError, "WUA title changed"):
+                build.package(self.root / "Other.app", "wiiu", "title-000500001234abce",
+                              runner, source, Path("/opt/homebrew"), identity="000500001234ABCD_v32")
+            with self.assertRaisesRegex(ValueError, "WUA title changed"):
+                build.package(self.root / "Swapped.app", "wiiu", key, runner, source,
+                              Path("/opt/homebrew"), identity="000500001234ABCD_v16")
+
+    def test_replaced_title_cannot_reuse_packaged_save(self):
+        source = self.file("swapped/code/title.rpx", b"identical bytes")
+        meta = self.file("swapped/meta/meta.xml",
+                         b"<menu><title_id>000500001234abcd</title_id></menu>")
+        app = self.root / "test.app"
+        data = self.root / "must-not-exist"
+        with patch.object(build, "run"):
+            build.package(app, "wiiu", "title-000500001234abcd",
+                          self.file("runner", b"fake"), source, Path("/opt/homebrew"),
+                          identity=build.rpx_identity(source, "")[1])
+        meta.write_text("<menu><title_id>000500001234abce</title_id></menu>")
+        result = build.subprocess.run(["/bin/bash", app / "Contents/MacOS/Launch"],
+            env={"NWIIU_USER_DIR": str(data), "PATH": "/usr/bin:/bin"},
+            capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("metadata changed", result.stderr)
+        self.assertFalse(data.exists())
 
     def test_wiiu(self):
         source = self.file("code/Example.RPX", b"\x7fELF")

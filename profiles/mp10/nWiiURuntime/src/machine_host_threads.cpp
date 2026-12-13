@@ -97,6 +97,7 @@ struct Machine::HostThreads final : HleGate {
         requests.push_back(&request);
         notify_main();
         done_cv.wait(control, [&] { return request.done; });
+        if (request.error) std::rethrow_exception(request.error);
     }
 
     // wake the main thread, which waits either on ctl_cv or (async
@@ -138,7 +139,14 @@ struct Machine::HostThreads final : HleGate {
             Machine::current_ = request->thread;
             Machine::current_core_ = request->core;
             Machine::slice_start_instruction_count_ = request->slice_start;
-            (*request->work)();
+            // Always return ownership to the waiting guest, including on a
+            // renderer error. The worker reports the failure after releasing
+            // its HLE gate, so shutdown can still join every worker.
+            try {
+                (*request->work)();
+            } catch (...) {
+                request->error = std::current_exception();
+            }
             Machine::current_ = nullptr;
             control.lock();
             request->done = true;
@@ -152,6 +160,7 @@ struct Machine::HostThreads final : HleGate {
         uint32_t core;
         uint64_t slice_start;
         bool done{};
+        std::exception_ptr error{};
     };
 
     Machine& machine;
@@ -472,8 +481,18 @@ void Machine::host_worker(uint32_t worker) {
         }
         ++host.busy;
         lock.unlock();
-        auto slice = executor_.run_slice(selected->cpu, endpoint,
-                                         selected->address);
+        ExecutionSlice slice;
+        try {
+            slice = executor_.run_slice(selected->cpu, endpoint, selected->address);
+        } catch (const std::exception& error) {
+            ExecutionStop stop{};
+            stop.category = StopCategory::input_error;
+            stop.reason = std::string("host execution failed: ") + error.what();
+            stop.pc = selected->cpu.pc;
+            stop.lr = selected->cpu.lr;
+            stop.active_thread = selected->address;
+            slice = {SliceCategory::terminal, std::move(stop)};
+        }
         lock.lock();
         --host.busy;
 
@@ -486,6 +505,7 @@ void Machine::host_worker(uint32_t worker) {
                 selected->state = ThreadState::moribund;
                 coreinit_.set_thread_state(selected->address,
                                            abi::kThreadMoribund);
+                wake_waiters(selected->address + abi::kOsThreadExitValueOffset);
             } else if (selected->state == ThreadState::running) {
                 // Keep the faulting thread off the cores; the run is over.
                 selected->state = ThreadState::suspended;
