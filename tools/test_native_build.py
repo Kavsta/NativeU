@@ -199,7 +199,10 @@ class NativeBuildTest(unittest.TestCase):
         profile = self.file("game.profdata", b"version 1")
         args = source, config, 2, Path("/opt/homebrew")
         with patch.object(build, "compile_wiiu", side_effect=lambda path, *a, **kw: path) as compile:
-            normal = build.wiiu(*args)
+            with patch.dict(build.os.environ, {"NWIIU_COPY_LOOPS": "0"}):
+                normal = build.wiiu(*args)
+            with patch.dict(build.os.environ, {"NWIIU_COPY_LOOPS": "1"}):
+                self.assertNotEqual(normal, build.wiiu(*args))
             self.assertFalse(compile.call_args.kwargs["extra_flags"])
             train = build.wiiu(*args, train=raw)
             self.assertTrue(raw.is_dir())

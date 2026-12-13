@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "nwiiu/recomp/paired_codegen.h"
@@ -1224,6 +1225,8 @@ std::string generate_native(
         resume = leaf_resume(start_address, instructions, chain.front(),
                              options->leaf_targets, options->chain_targets);
     }
+    const auto copy_edge = std::find(chain.begin(), chain.end(), start_address) != chain.end()
+        ? counted_copy_edge(instructions) : std::string{};
     const bool batch = options != nullptr && options->batch_accounting;
     const bool paired = use_paired_loads(instructions);
     const auto regions = emit_native_regions()
@@ -1234,6 +1237,7 @@ std::string generate_native(
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
               "#include \"runtime/ppc_semantics.h\"\n";
+    if (!copy_edge.empty()) output << "#include \"runtime/counted_copy.h\"\n";
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
@@ -1312,6 +1316,8 @@ std::string generate_native(
                             : " && nwii::runtime::chain_ok(cpu, ")
                    << hex32(successor)
                    << ", " << target.instruction_count << ")) {\n";
+            if (successor == start_address && !copy_edge.empty())
+                output << "            " << copy_edge << "\n";
             if (resume) {
                 const auto& next = options->chain_targets.at(*resume);
                 output << "            " << target.symbol << "(cpu, memory);\n"

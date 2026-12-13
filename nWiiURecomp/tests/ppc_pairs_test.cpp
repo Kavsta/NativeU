@@ -1,3 +1,5 @@
+#include "nwiiu/recomp/copy_codegen.h"
+#include "runtime/counted_copy.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/region_codegen.h"
 #include "runtime/ppc_region.h"
@@ -11,6 +13,60 @@
 namespace {
 using namespace nwii::runtime;
 using test::require;
+
+void counted_copies() {
+    using nwiiu::recomp::counted_copy_edge;
+    const std::array<uint32_t, 3> code{0x8d5e0001, 0x9d430001, 0x4200fff8};
+    require(counted_copy_edge(code).find("10, 30, 3") != std::string::npos,
+            "forward update pair with counted back edge");
+    for (const auto& [index, word] : std::array<std::pair<int,uint32_t>, 9>{{
+        {0, 0x8d400001}, {0, 0x8d4a0001}, {0, 0x8d5e0002}, {1, 0x9d630001},
+        {1, 0x9d4a0001}, {1, 0x9d5e0001}, {2, 0x4200fffc}, {2, 0x4200fff9},
+        {2, 0x4182fff8}}}) {
+        auto other = code;
+        other[index] = word;
+        require(counted_copy_edge(other).empty(), "unsafe copy pattern");
+    }
+
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x1000, 0x3000, {true, true, false});
+    mem.map(0x4000, 0x1000, {true, false, false});
+    const auto initial = [](uint32_t src, uint32_t dst, unsigned count, uint64_t budget) {
+        CPUContext c{};
+        c.gpr[30] = src - 1;
+        c.gpr[3] = dst - 1;
+        c.ctr = count;
+        c.pc = 0x8000;
+        c.instruction_count = 17;
+        c.native_instruction_endpoint = 17 + budget;
+        return c;
+    };
+    for (unsigned i = 0; i < 4096; ++i) mem.write8(0x1800 + i, uint8_t(i * 37), 0);
+    for (unsigned budget : {48u, 50u, 203u, 3072u, 6144u}) {
+        auto c = initial(0x1ff0, 0x3000, 1024, budget);
+        const auto n = std::min(budget / 3, 1024u);
+        mem.write8(0x3000 + n, 0xac, 0);
+        require(counted_copy(c, mem, 10, 30, 3), "copy accepted");
+        require(c.instruction_count == 17 + 3*n && c.ctr == 1024 - n &&
+                c.pc == (c.ctr ? 0x8000 : 0x800c) &&
+                c.gpr[3] == 0x2fff + n && c.gpr[30] == 0x1fef + n &&
+                c.gpr[10] == mem.read8(c.gpr[30], 0), "counted loop state");
+        for (unsigned i = 0; i < n; ++i)
+            require(mem.read8(0x3000 + i, 0) == mem.read8(0x1ff0 + i, 0), "copied byte");
+        require(mem.read8(0x3000 + n, 0) == 0xac, "slice budget respected");
+    }
+    for (auto c : {initial(0x1800, 0x1801, 256, 768), initial(0x1fff, 0x3fff, 64, 192),
+                   initial(0x4fff, 0x3000, 64, 192), initial(0x1800, 0x3000, 0, 192),
+                   initial(0xfffffff0, 0x3000, 64, 192), initial(0x1800, 0x3000, 64, 47)}) {
+        const auto before = c;
+        auto address = c.gpr[3] + 1;
+        const auto value = mem.read8(address, 0);
+        require(!counted_copy(c, mem, 10, 30, 3) && before.gpr == c.gpr &&
+                before.ctr == c.ctr && before.pc == c.pc &&
+                before.instruction_count == c.instruction_count && mem.read8(address, 0) == value,
+                "overlap, empty, wrap, fault and short slices stay scalar");
+    }
+}
 
 void leaf_chains() {
     using namespace nwiiu::recomp;
@@ -169,6 +225,9 @@ void generation() {
 int main() {
     for (auto mode : {GmemMode::fast, GmemMode::legacy, GmemMode::arena})
         loads<CPUContext>(mode);
+    setenv("NWIIU_COPY_LOOPS", "1", 1);
+    setenv("NWIIU_HOST_THREADS", "0", 1);
+    counted_copies();
     leaf_chains();
     generation();
     regions();

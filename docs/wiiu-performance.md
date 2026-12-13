@@ -194,3 +194,21 @@ frame, its successor and a later burst of guest work still miss the frame
 budget. Tighter loading can also concentrate work in individual loading
 frames. These are warm measurements on one Mac. They do not establish
 stable 60 FPS or speedups for other titles.
+
+## Counted byte copies
+
+The Wii U generators can combine the remaining iterations of a PowerPC
+`lbzu`, `stbu`, `bdnz` loop with unit strides and three distinct registers.
+The first iteration runs normally. The existing chain guard checks the
+self-edge before the shortcut. It can copy only whole iterations inside
+the current instruction budget, preserving the final loaded byte, both
+pointers, CTR and the resume PC.
+
+With native chaining active, set `NWIIU_COPY_LOOPS=1` during both generation
+and launch to opt in. The native builder uses a separate build directory for
+this experiment so the standard generated code stays unchanged.
+The default is off, including in fast builds. Set it to `0` for a same-binary
+comparison. Unsupported mappings, memory tracing, address wrap, host guest
+threads, forward overlap that reads its own writes, and validation failure
+use the original loop. Regenerate older shards before testing this setting.
+It does not change vertical blank timing or the speed of the guest clock.

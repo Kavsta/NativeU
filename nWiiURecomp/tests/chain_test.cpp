@@ -634,6 +634,32 @@ void test_dispatch_accounting() {
                   "chained tails replace dispatches");
 }
 
+void test_counted_copy_generation() {
+    const std::array<uint32_t, 3> words{0x8d5e0001, 0x9d430001, 0x4200fff8};
+    nwiiu::recomp::NativeBlockOptions opt;
+    opt.chain = true;
+    opt.batch_accounting = kBatch;
+    opt.lean_guard = kLean;
+    opt.chain_targets.emplace(kText, nwiiu::recomp::ChainTarget{3, "copy_loop"});
+    const auto emit = [&] {
+        return nwiiu::recomp::generate_native_block("copy_loop", kText, words, {}, opt);
+    };
+    ::unsetenv("NWIIU_COPY_LOOPS");
+    test::require(emit().find("counted_copy") == std::string::npos, "opt-in generation");
+    ::setenv("NWIIU_COPY_LOOPS", "1", 1);
+    const auto code = emit();
+    const auto guard = code.find(kLean ? "chain_ok_lean(" : "chain_ok(");
+    const auto copy = code.find("counted_copy(cpu, memory, 10, 30, 3)");
+    test::require(guard != std::string::npos && copy != std::string::npos &&
+                  guard < copy && code.find("return copy_loop(", copy) != std::string::npos,
+                  "copy shortcut must follow the self-edge guard and preserve scalar fallback");
+    opt.chain = false;
+    test::require(emit().find("counted_copy") == std::string::npos, "unchained block");
+    opt.chain = true;
+    opt.chain_targets.clear();
+    test::require(emit().find("counted_copy") == std::string::npos, "missing loop target");
+}
+
 void test_tail_needs_executor_and_flag() {
     static ExecutionImage image = nwii::runtime::make_execution_image(make_rpx());
     image.memory.map(kData, 0x100, {true, true, false});
@@ -714,6 +740,7 @@ int main() {
     test_fault_every_index();
 #endif
     test_dispatch_accounting();
+    test_counted_copy_generation();
     test_tail_needs_executor_and_flag();
     std::puts(kLean ? "chain_lean_test ok"
                   : kBatch ? "chain_batch_test ok" : "chain_test ok");

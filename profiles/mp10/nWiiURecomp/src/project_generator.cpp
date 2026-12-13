@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/project_generator.h"
 
@@ -179,7 +180,12 @@ void append_chain(std::string& source, const analyzer::BasicBlock& block,
                    "        !nwii::runtime::range_has_patch(" + address + ", " + size + ")";
         };
         tail += "    if (" + guard(pc, count) + ")";
-        if (auto resume = leaf_resume(block.start, words, target, leaves, targets)) {
+        const auto copy = target == block.start ? counted_copy_edge(words) : std::string{};
+        if (!copy.empty()) {
+            source.insert(0, "#include \"runtime/counted_copy.h\"\n");
+            tail += " {\n        " + copy + "\n"
+                    "        [[clang::musttail]] return " + name + "(cpu, memory);\n    }\n";
+        } else if (auto resume = leaf_resume(block.start, words, target, leaves, targets)) {
             const auto next = symbol_name(*resume);
             declarations += "extern \"C\" void " + next +
                 "(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);\n";

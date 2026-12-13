@@ -167,6 +167,8 @@ def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
         fingerprint.append("native-regions-v1")
     if os.environ.get("NWIIU_CHAIN_LEAVES") == "1":
         fingerprint.append("chain-leaves-v1")
+    if os.environ.get("NWIIU_COPY_LOOPS") == "1":
+        fingerprint.append("counted-copy-v1")
     extra_flags = []
     if train and profile:
         raise ValueError("Choose either profile collection or profile use")
