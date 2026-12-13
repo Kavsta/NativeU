@@ -96,6 +96,8 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_GPU_BATCH` | `2` | `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Batches draws into a staging arena and submits them together (`2` = pass-run planner). |
 | `NWIIU_TRANSLATION_CAP` | `8192` / `65536` | `color-splash-fast` (8192), `wwhd-fast` (65536, wwhdperf 2026-12-08 with `NWIIU_SHADER_CONTENT_FIRST`) | In-memory translation memo size (default 512 = legacy). |
 | `NWIIU_PREPARED_SUBMIT` | off | opt-in | With `NWIIU_GPU_BATCH=1`, use a dedicated thread to encode and submit complete batches. Use `1` or `on` for overlap, `serial` to wait after each batch, and `0` for synchronous encoding. Modes 0 and 2 of GPU_BATCH retain their existing paths. The MP10 profile uses its own packet format, described in its README. |
+| `NWIIU_CHAIN_LEAVES` | off | opt-in | Generation time only. Enable checked returns for eligible linked leaf calls with block chaining. See [performance notes](wiiu-performance.md#short-guest-calls-and-compiler-profiling). |
+| `NWIIU_PREPARED_UPLOADS` | off | opt-in | MP10 compatibility renderer. Queue owned static texture uploads with prepared draw submission. Requires `NWIIU_PREPARED_SUBMIT=1`. See [performance notes](wiiu-performance.md#ordered-uploads-with-prepared-draw-submission). |
 | `NWIIU_BATCH_FLUSH` | `128` | `color-splash-fast`, `wwhd-fast` | With `GPU_BATCH=2`: submit the recorded stream every N entries so the GPU renders while the CPU keeps recording (legacy default 2048). |
 | `NWIIU_RESIDENT_GEOMETRY` | `1` | `color-splash-fast` | Resident immutable vertex buffers (csperf 2026-12-03). See the optional-gate row below. |
 | `NWIIU_RESIDENT_SLAB` | `1` | `color-splash-fast`, MP10 Metal | Resident vertex vectors in 4 MB slab buffers instead of one GPU buffer each (pm30 2026-12-07): render-thread busy route -0.65 ms, fountain -1.25 ms on b2. See the optional-gate row below. |
@@ -511,6 +513,9 @@ the appropriate GPU wait. Exercise both worker settings with
 `NWIIU_GPU_RENDER_TEST=1 ctest --test-dir BUILD -R generic_prepared_`.
 
 The MP10 profile also supports `NWIIU_CORE_BUDGET` and `NWIIU_GUEST_CLOCK`.
+The fast compatibility launcher enables the guest clock, cooperative flip
+wait, bulk reads and bulk memory operations. Use `NWIIU_FLIP_BACKOFF=0`
+to disable bounded idle waits. See [cooperative loading](wiiu-performance.md#cooperative-loading-during-presentation-waits).
 See [profile controls](../profiles/mp10/README.md) for their scope.
 Use `python3 tools/swap_profile.py latest.log --window scene=101-175` with
 swap logs or add `--ftr` for a generic frame trace. Select equivalent scenes

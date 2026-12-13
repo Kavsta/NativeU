@@ -8,7 +8,7 @@ python3 tools/native_build.py "/path/to/your/game" --wiiu-fast --app "$HOME/Appl
 
 The builder isolates the fast build from the standard one. Shared-runtime builds opt into native PowerPC regions, guarded block chaining, batched accounting and the launcher defaults in [native_build.py](../tools/native_build.py). These include frame pacing, faster guest memory, vertex reuse, asynchronous display copies, texture preload and shader prewarm. Explicit runtime values take priority. The exact US Dr. Luigi RPX also gets its tested region and thread starvation guard. Other revisions keep their own settings.
 
-The full US Mario Party 10 profile retains its own renderer and runtime settings. With the flag it also requests native regions at generation time. Both renderers use the same bounded RGBA8 tile decoder. For MP10, using `--only-functions` selects the shared development runtime and bypasses the full profile and its RPL build. Keep those runs separate.
+The full US Mario Party 10 profile retains its own renderer and runtime settings. With the flag it requests native regions at generation time. Its launcher enables fast dispatch, borrowed register snapshots during GX2 recording and [ordered texture uploads](#ordered-uploads-with-prepared-draw-submission) on the prepared draw thread. Explicit environment settings take precedence. Both renderers use the same bounded RGBA8 tile decoder. For MP10, using `--only-functions` selects the shared development runtime and bypasses the full profile and its RPL build. Keep those runs separate.
 
 ## How to reproduce a measurement
 
@@ -65,3 +65,132 @@ The final replay reached Game Over by the capture at swap 3000. Its TV and GameP
 - Use the title's own swap interval. Dr. Luigi requested one 59.94 Hz vblank per flip. Adding another 60 FPS limiter gave about 58.7 FPS. Retain a game's interval and check guest clock speed before concluding that a frame-rate change is a gain.
 - For MP10, compare the same focused Mushroom Park approach, board title and Welcome windows. Check text, cutouts, TV and GamePad output before accepting a speedup. Use `NWIIU_MP10_TEXTURE_FAST=0` for the scalar control and `1` for the accelerated path. This changes all MP10 texture fast paths together. No MP10 gameplay FPS gain has been measured in this change.
 - For Nintendo Land, measure startup callbacks and input readiness before selecting a gameplay window. Keep each title's region, controller requirements, saves and cache independent.
+
+## Ordered uploads with prepared draw submission
+
+A caller that has finished decoding a fresh static texture can hand off its
+owned byte vector to the encoder. Use `PreparedSubmission::upload` only when
+the destination survives until the consumer retires the work. The queue
+publishes the preceding partial draw batch and its upload together. A later
+draw sees the upload first. This removes one producer wait per eligible
+texture. It does not change the sampler, shader cache or color conversion.
+
+The MP10 profile opts in with `NWIIU_PREPARED_SUBMIT=1` and
+`NWIIU_PREPARED_UPLOADS=1`. The option defaults to off outside the fast preset. Serial submission
+and allocations over 4 MiB wait for the encoder. A 16-slot queue holds at
+most 64 MiB of pending pixel allocations. Updates to existing textures,
+borrowed buffers and render targets use the existing synchronous path.
+Texture destruction still drains the queue. Host retirement and GPU
+completion are separate events.
+
+In two reversed-order comparisons on the US Mushroom Park replay, the first
+board frame took 181.8 and 181.9 ms with synchronous uploads and 144.0 and
+142.6 ms with queued uploads. This was a warm pipeline cache. All four
+matched 521 reference draw counts and had zero live compiles. A separate
+capture matched all 22 reference frames byte for byte. The Welcome window
+remained around 51 FPS. Measure the first resource-heavy frame separately
+from steady gameplay when evaluating another title. Shared-runtime games
+already have a different staging path under `NWIIU_TEX_UPLOAD_BATCH`.
+
+## Short guest calls and compiler profiling
+
+Set `NWIIU_CHAIN_LEAVES=1` **when generating** a project with
+`--chain-blocks` to try a direct native return through a single PowerPC
+block ending in a plain `blr`. The generator requires a direct linked
+branch, an eligible callee and an eligible return site. It rechecks the
+returned PC, chain permission, instruction budget and patches before
+tail-jumping into the continuation. No recursive guest stack is built.
+Unresolved edges fall back to dispatch. Regenerate with the variable unset
+to compare. The native builder uses separate work directories.
+
+For MP10 compatibility builds the combination of this flag and
+`--wiiu-fast` also selects `--batch-accounting`. A block that reads the
+time base retains per-instruction counting. Faults reconstruct the count
+through the faulting instruction. Dynamic modules retain their own guards
+and accounting. The shared fast builder already requests batched accounting.
+
+Clang IR profiling can be tested independently of guest chaining. Use separate
+CMake build directories and keep identical generated sources, architecture,
+compiler version and optimisation level. Add the options below to the usual
+runner configure commands. Supply absolute paths in a private work directory.
+
+1. Create an empty raw profile directory. Configure training with
+   `-DNWIIU_PGO=gen-ir -DNWIIU_PGO_PROFILE=/absolute/path/raw`.
+2. Build and run representative scenes. Allow the program to exit cleanly.
+   Retain only the runner profiles. Building other targets in this tree can
+   also produce profiles. Exclude all training runs from timings.
+3. Merge those files with `xcrun llvm-profdata merge -o /absolute/path/play.profdata /absolute/path/raw/*.profraw`.
+4. Configure the comparison with
+   `-DNWIIU_PGO=use-ir -DNWIIU_PGO_PROFILE=/absolute/path/play.profdata`.
+   To measure cross-file optimisation, compare a second build adding
+   `-DNWIIU_LTO=thin`. The older `gen` and `use` modes form a separate pair.
+   Keep raw and merged profiles local and retrain after source changes.
+
+The same compiler settings are available through the native builder. Use
+`--wiiu-train DIR` for instrumentation and `--wiiu-profile FILE` for profile
+use. `--wiiu-thinlto` enables ThinLTO independently. These options are
+Wii U only. Changing the profile contents invalidates cached objects.
+A full build can require substantial disk space and link memory. For a
+small test, pass the same `--only-functions` list to both builds.
+
+```sh
+umask 077
+work=$(mktemp -d)
+game="/absolute/path/to/your/game.rpx"
+export NWIIU_CHAIN_LEAVES=1
+python3 tools/native_build.py "$game" --wiiu-fast --wiiu-train "$work/build-profiles" --app "$work/Training.app"
+mkdir "$work/run-profiles"
+# Use a private save root and a separate profile filename for the game.
+NWIIU_MUTE=1 NWIIU_USER_DIR="$work/training-data" LLVM_PROFILE_FILE="$work/run-profiles/play-%p.profraw" "$work/Training.app/Contents/MacOS/Launch"
+xcrun llvm-profdata merge -o "$work/play.profdata" "$work/run-profiles/"*.profraw
+python3 tools/native_build.py "$game" --wiiu-fast --wiiu-profile "$work/play.profdata" --wiiu-thinlto --app "$work/Optimised.app"
+unset NWIIU_CHAIN_LEAVES
+```
+
+A local experiment profiled selected hot guest blocks and runtime units while
+reusing existing compiled shards. The expanded profile covered 19,257 blocks
+and one loaded module. Across two warm, focused runs it averaged 55.56 FPS
+in Welcome, rising to 58.11 with ThinLTO. Approach and title averaged 60.00
+and 59.99 with ThinLTO. These figures describe a partial rebuild and a short
+fixed route. A clean fast build does not include this training data. Repeat
+the same camera windows, verify the draw trace and check images separately.
+
+The compatibility runtime now keeps the same single patch-presence flag as
+the shared runtime. A nonempty patch list or an active diagnostic range still
+requires the original checks. Replacing or clearing the list recomputes the
+flag. In the matched pair with this change, Welcome moved from 57.75 to
+58.33 FPS and p95 fell from 18.33 to 17.93 ms. This is a small effect relative
+to the variation between sessions.
+
+## Cooperative loading during presentation waits
+
+The fast compatibility launcher pairs `NWIIU_GUEST_CLOCK=1` with
+`NWIIU_PACE_VSYNC_SLEEP=1`. After the first display swap, the cooperative
+scheduler uses elapsed time for the guest clock. A synchronous single-interval
+flip requested early sleeps the requesting guest thread until it can retry.
+Other runnable guest work uses the remaining interval. The renderer still
+enforces its display cap. No extra interval is charged to a late request.
+Host-thread and asynchronous render paths bypass the new flip wait.
+
+Repeated voluntary yields during a pending flip can keep an entire host core
+busy. After 32 short yields, the scheduler checks each runnable peer, pending
+callbacks, timers and the sleeping presenter. The idle wait is bounded by
+400 microseconds and leaves 100 microseconds before the earliest known
+deadline. Set `NWIIU_FLIP_BACKOFF=0` to compare CPU time. The setting has no
+effect on a guest thread doing sustained work.
+
+Fast builds also use `NWIIU_FS_READ_BULK` and `NWIIU_MEMCPY_FAST` for suitable
+file reads and memory operations. Set both to zero together with both clock
+options to compare against the previous loading behavior. Keep the same
+recording and shader seed, realign by board draws and inspect the fade
+separately. A swap that starts drawing the board may still have an opaque
+loading overlay.
+
+Local focused Mushroom Park measurements on a partial profiled build found
+the clear board about 2.8 seconds after character confirmation, previously
+about 42.5 seconds. Park and Title averaged 59.99 FPS. Welcome averaged
+56.10 across two 81-frame samples, with p95 of 19.27 ms. The first board
+frame, its successor and a later burst of guest work still miss the frame
+budget. Tighter loading can also concentrate work in individual loading
+frames. These are warm measurements on one Mac. They do not establish
+stable 60 FPS or speedups for other titles.

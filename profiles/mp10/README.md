@@ -245,9 +245,14 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_GPU_MERGE_PASSES=0` | End the Metal render pass after each draw. |
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_CORE_BUDGET=0` | Disable the profile default that carries the remaining cooperative turn budget per guest core. |
-| `NWIIU_GUEST_CLOCK=1` | Opt into the display clock in cooperative mode with no host guest threads. |
+| `NWIIU_GUEST_CLOCK=1` | Fast compatibility builds tie guest time to the monotonic display clock from the first swap in cooperative mode. Set to `0` for the instruction clock. |
+| `NWIIU_PACE_VSYNC_SLEEP=1` | The fast compatibility launcher enables a cooperative wait before single-interval flips. Other runnable threads can progress while the presenter waits. This leaves the 60 Hz wall-clock cap in place. Disabled with host threads or async rendering. Set both this and `NWIIU_GUEST_CLOCK` to `0` to compare the legacy loading path. |
+| `NWIIU_FLIP_BACKOFF=0` | Disable bounded idle waits during a pending clocked flip. The scheduler checks for 32 short voluntary yields, unsampled ready peers, callbacks, alarms and sleeping threads before waiting up to 400 microseconds. |
+| `NWIIU_FS_READ_BULK=1` | Fast builds copy file reads in validated chunks of up to 1 MiB. Set to `0` for byte copies. |
+| `NWIIU_MEMCPY_FAST=1` | Fast builds use bulk block moves, fills and zeroing on supported guest memory. Set to `0` for comparison. Traced and unsupported memory retains individual access checks. |
 | `NWIIU_NATIVE_REGIONS=1` | Opt in during generation to combine repeated floating-point memory checks. Use `0` at launch for a same-binary comparison. See [runtime settings](../../docs/env.md). |
 | `NWIIU_PREPARED_SUBMIT=1` | Opt into the Metal submission thread. Use `serial` to wait after each draw or `0` for the default synchronous path. `NWIIU_ASYNC_RENDER=1` takes precedence. |
+| `NWIIU_PREPARED_UPLOADS=1` | Enabled by the experimental `--wiiu-fast` launcher. Queue owned static texture uploads with prepared draw submission. Requires `NWIIU_PREPARED_SUBMIT=1`. See [performance notes](../../docs/wiiu-performance.md#ordered-uploads-with-prepared-draw-submission). |
 | `NWIIU_MP10_DIRECT=0` | Keep the original RPX shard dispatcher for all blocks. |
 | `NWIIU_MP10_SCAN_BANDS=0` | Use one CPU thread for guest copies and display color conversion. |
 | `NWIIU_MP10_SCAN_FAST=0` | Compare the original staged guest copy and scalar display conversion. |

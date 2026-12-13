@@ -167,6 +167,7 @@ class NativeBuildTest(unittest.TestCase):
         self.assertIn("-DNWIIU_GENERATED_PREFIX=demo", commands[3])
         self.assertIn(output.name, commands[-1])
 
+    @patch.dict(build.os.environ, {"NWIIU_CHAIN_LEAVES": "0"})
     def test_fast_generation_is_separate(self):
         source = self.file("game.rpx")
         config = self.file("game.toml", b'target_prefix = "game"')
@@ -185,6 +186,36 @@ class NativeBuildTest(unittest.TestCase):
             command = run.call_args_list[2].args[0]
             self.assertIn("--chain-blocks", command)
             self.assertNotIn("--lean-guard", command)
+            self.assertNotIn("--batch-accounting", command)
+            run.reset_mock()
+            with patch.dict(build.os.environ, {"NWIIU_CHAIN_LEAVES": "1"}):
+                build.wiiu(source, build.MP10, 2, Path("/opt/homebrew"), fast=True)
+            self.assertIn("--batch-accounting", run.call_args_list[2].args[0])
+
+    def test_ir_build_isolation(self):
+        source = self.file("game.rpx", b"test")
+        config = self.file("test.toml", b'target_prefix = "game"')
+        raw = self.root / "raw profiles"
+        profile = self.file("game.profdata", b"version 1")
+        args = source, config, 2, Path("/opt/homebrew")
+        with patch.object(build, "compile_wiiu", side_effect=lambda path, *a, **kw: path) as compile:
+            normal = build.wiiu(*args)
+            self.assertFalse(compile.call_args.kwargs["extra_flags"])
+            train = build.wiiu(*args, train=raw)
+            self.assertTrue(raw.is_dir())
+            self.assertEqual(compile.call_args.kwargs["extra_flags"],
+                             ["-DNWIIU_PGO=gen-ir", f"-DNWIIU_PGO_PROFILE={raw.resolve()}"])
+            first = build.wiiu(*args, profile=profile, thin=True)
+            self.assertEqual(compile.call_args.kwargs["extra_flags"],
+                             ["-DNWIIU_PGO=use-ir", f"-DNWIIU_PGO_PROFILE={profile.resolve()}",
+                              "-DNWIIU_LTO=thin"])
+            profile.write_bytes(b"version 2")
+            second = build.wiiu(*args, profile=profile, thin=True)
+            self.assertEqual(len({normal, train, first, second, build.wiiu(*args, thin=True)}), 5)
+            with self.assertRaises(ValueError):
+                build.wiiu(*args, train=raw, profile=profile)
+            with self.assertRaises(ValueError):
+                build.wiiu(*args, profile=raw)
 
     def test_wiiu_launch_environment(self):
         source = self.file("game.rpx")
@@ -200,7 +231,27 @@ class NativeBuildTest(unittest.TestCase):
                                  env={**env, **options}, check=True)
             return dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines()
                         if line.startswith("NWIIU_"))
-        for index, digest in enumerate((None, "a"*64, build.DR_LUIGI_US)):
+        with patch.object(build, "run"):
+            digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
+            compat = build.package(self.root / "compat.app", "wiiu", "demo", runner,
+                                   source, Path("/opt/homebrew"), fast_digest=digest,
+                                   compatibility=True)
+        values = launch(compat)
+        for key, value in build.COMPAT_FAST_DEFAULTS.items():
+            self.assertEqual(values["NWIIU_" + key], value)
+        for key in ("SHADER_CACHE_DIR", "SWAP_PACE", "FPS_CAP", "COUNTRY_ID"):
+            self.assertNotIn("NWIIU_" + key, values)
+        override = launch(compat, NWIIU_PREPARED_SUBMIT="serial", NWIIU_PREPARED_UPLOADS="0",
+                          NWIIU_PACE_VSYNC_SLEEP="0", NWIIU_GUEST_CLOCK="0",
+                          NWIIU_FS_READ_BULK="0",
+                          NWIIU_MEMCPY_FAST="0")
+        for key in ("FS_READ_BULK", "MEMCPY_FAST", "GUEST_CLOCK"):
+            self.assertEqual(values["NWIIU_" + key], "1")
+            self.assertEqual(override["NWIIU_" + key], "0")
+        self.assertEqual(override["NWIIU_PACE_VSYNC_SLEEP"], "0")
+        self.assertEqual(override["NWIIU_PREPARED_SUBMIT"], "serial")
+        self.assertEqual(override["NWIIU_PREPARED_UPLOADS"], "0")
+        for index, digest in enumerate((None, "a"*64, build.DR_LUIGI_US, digest)):
             with patch.object(build, "run"):
                 app = build.package(self.root / f"game{index}.app", "wiiu", "demo",
                                     runner, source, Path("/opt/homebrew"), fast_digest=digest)
@@ -209,6 +260,7 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertNotIn("NWIIU_" + key, values)
             self.assertEqual(values["NWIIU_MUTE"], "1")
             self.assertEqual(values["NWIIU_TEX_PRELOAD"], "0")
+            self.assertNotIn("NWIIU_PREPARED_UPLOADS", values)
             self.assertNotIn("NWIIU_FPS_CAP", values)
             self.assertEqual("NWIIU_SYSTEM_REGION" in values, digest == build.DR_LUIGI_US)
             self.assertEqual("NWIIU_STARVE_GUARD_MS" in values, digest == build.DR_LUIGI_US)
