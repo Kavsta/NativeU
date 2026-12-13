@@ -1,5 +1,8 @@
+#include <cstdlib>
+#include <string_view>
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/executor.h"
+#include "runtime/patch_guard.h"
 #include "runtime/mp10_import_bindings.h"
 #include "runtime/ppc_semantics.h"
 #include "runtime/cafe_time.h"
@@ -829,6 +832,44 @@ void test_slice_boundaries() {
                           cpu.pc == kImport,
                       "existing running flag exit preserves import PC");
     }
+}
+
+void test_guarded_first_entry() {
+    const auto direct = +[](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+        cpu.gpr[3] = 1;
+        cpu.instruction_count += 2;
+        cpu.running = false;
+    };
+    const auto fallback = +[](CPUContext& cpu, nwii::runtime::GuestMemory&) {
+        cpu.gpr[3] = 2;
+        cpu.instruction_count += 2;
+        cpu.running = false;
+    };
+    auto image = make_image({0x60000000, 0x60000000});
+    Executor executor(image);
+    const auto mode = std::getenv("NWIIU_BLOCK_CHAIN");
+    const uint32_t expected = mode && std::string_view(mode) == "1" ? 1 : 2;
+    executor.register_direct(kCode, 2, direct, fallback);
+    auto run = [&](uint64_t budget) {
+        CPUContext cpu;
+        cpu.pc = kCode;
+        executor.run(cpu, budget);
+        test::require(cpu.instruction_count == budget, "exact dispatch budget");
+        return cpu.gpr[3];
+    };
+    test::require(run(1) == 0, "short budget executes one guest instruction");
+    test::require(run(2) == expected, "first entry obeys chain setting");
+    executor.set_trace_enabled(true);
+    test::require(run(2) == 2, "trace uses shard");
+    executor.set_trace_enabled(false);
+    const uint32_t changed = kCode + 4;
+    nwii::runtime::set_patched_addresses(&changed, 1);
+    test::require(run(2) == 2, "late interior patch uses shard");
+    nwii::runtime::set_patched_addresses(nullptr, 0);
+    test::require(run(2) == expected, "patch removal restores entry");
+    executor.register_native(kCode, 2, direct);
+    executor.set_trace_enabled(true);
+    test::require(run(2) == 1, "native replacement retires fallback");
 }
 
 void test_dispatch_precedence_and_native_thunks() {
@@ -2425,6 +2466,7 @@ void test_time_base_and_indexed_float_forms() {
 
 
 int main() {
+    test_guarded_first_entry();
     test_decoder_fields();
     test_integer_memory_and_spr_instructions();
     test_reserved_stwu();

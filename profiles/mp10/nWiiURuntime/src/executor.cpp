@@ -1,5 +1,6 @@
 #include "runtime/executor.h"
 #include "runtime/native_lookup.h"
+#include "runtime/patch_guard.h"
 #include "runtime/mp10_import_bindings.h"
 #include "runtime/rpl_blocks.h"
 #include "runtime/env_cache.h"
@@ -94,7 +95,7 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
         return;
     }
     if ((address & 3) != 0) {
-        unaligned_native_thunks_.insert_or_assign(
+        cold_native_thunks_.insert_or_assign(
             address, RegisteredNative{instruction_count, thunk});
         return;
     }
@@ -102,7 +103,20 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
+    if (!cold_native_thunks_.empty()) cold_native_thunks_.erase(address);
     (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk};
+}
+
+void Executor::register_direct(uint32_t address, uint32_t count,
+                               NativeThunk block, NativeThunk shard) {
+    if ((address & 3) || !block || !shard || !count) {
+        throw std::invalid_argument("invalid direct native entry");
+    }
+    if (image_.imports.contains(address) || patched_addresses_.contains(address)) return;
+    auto& page = native_pages_[address >> 16];
+    if (!page) page = std::make_unique<NativePage>();
+    cold_native_thunks_.insert_or_assign(address, RegisteredNative{count, shard});
+    (*page)[(address & 0xFFFF) >> 2] = {count, block};
 }
 
 void Executor::register_patch(uint32_t address, NativeThunk thunk) {
@@ -116,6 +130,7 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
+    cold_native_thunks_.erase(address);
     (*page)[(address & 0xFFFF) >> 2] = {1, thunk};
 }
 
@@ -1430,8 +1445,8 @@ ExecutionSlice Executor::run_slice(
         RegisteredNative* native = nullptr;
         if ((cpu.pc & 3) == 0) {
             native = aligned_native(native_pages_, cpu.pc);
-        } else if (const auto found = unaligned_native_thunks_.find(cpu.pc);
-                   found != unaligned_native_thunks_.end()) {
+        } else if (const auto found = cold_native_thunks_.find(cpu.pc);
+                   found != cold_native_thunks_.end()) {
             native = &found->second;
         }
         if (native != nullptr &&
@@ -1449,7 +1464,15 @@ ExecutionSlice Executor::run_slice(
                     cpu.native_executor = this;
                     cpu.native_chain = chain_enabled && !trace_enabled_ &&
                                        patched_addresses_.empty();
-                    native->thunk(cpu, image_.memory);
+                    const auto entry = select_native_entry(
+                        cpu.native_chain && !observe_dispatch, cpu.pc,
+                        native->instruction_count, native->thunk, range_has_patch,
+                        [&] {
+                            auto it = cold_native_thunks_.find(cpu.pc);
+                            return it == cold_native_thunks_.end()
+                                ? native->thunk : it->second.thunk;
+                        });
+                    entry(cpu, image_.memory);
                     if (observe_dispatch || !cpu.running || (cpu.pc & 3) ||
                         cpu.instruction_count >= absolute_instruction_endpoint) {
                         redispatch = true;

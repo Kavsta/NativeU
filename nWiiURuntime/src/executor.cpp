@@ -25,6 +25,11 @@
 #include <unordered_map>
 
 namespace nwii::runtime {
+namespace {
+inline bool native_patch_overlap(uint32_t pc, uint32_t count) {
+    return g_patch_any && range_has_patch(pc, count);
+}
+} // namespace
 std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
 // pm19 NWIIU_LEAN_IMPORT. -1 = follow the environment.
@@ -1414,13 +1419,10 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         // patch in its range sends it back (the dispatcher returns), a hook
         // address is a patch entry without `block`, and the relocated-word
         // checks only apply without an executor.
-        if (direct && next.block != nullptr &&
-            !(g_patch_any &&
-              range_has_patch(pc, static_cast<uint32_t>(next.instruction_count)))) {
-            next.block(cpu, memory);
-        } else {
-            next.thunk(cpu, memory);
-        }
+        const auto target = select_native_entry(
+            direct && !trace_enabled_, pc, next.instruction_count, next.block,
+            native_patch_overlap, [&] { return next.thunk; });
+        target(cpu, memory);
         if (cpu.pc == pc && cpu.instruction_count == count) {
             return;
         }
@@ -1714,7 +1716,13 @@ ExecutionSlice Executor::run_slice(
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
             cpu.native_executor = this;
             try {
-                native->thunk(cpu, image_.memory);
+                // Apply the same guard at slice entry as at every successor.
+                const auto target = select_native_entry(
+                    lean && native_chain_ >= 2 && !trace_enabled_ &&
+                        !(cpu.pc & 3) && t_patch_bypass.cpu == nullptr,
+                    cpu.pc, native->instruction_count, native->block,
+                    native_patch_overlap, [&] { return native->thunk; });
+                target(cpu, image_.memory);
                 if (lean) {
                     lean_dispatch(cpu, absolute_instruction_endpoint,
                                   counts.dispatches);

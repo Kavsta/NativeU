@@ -370,16 +370,6 @@ void emit_direct_entries(std::ostream& out, const analyzer::GameConfig& config,
 #include <cstdlib>
 namespace {
 using namespace nwii::runtime;
-// Executor checks the first block's budget. Delegate to the normal shard
-// when diagnostics or patches are active, including patches added later.
-template<uint32_t Pc, uint32_t Count, NativeThunk Direct, NativeThunk Shard>
-void enter_hot(CPUContext& cpu, GuestMemory& mem) {
-    if (cpu.native_chain && !range_has_patch(Pc, Count)) {
-        Direct(cpu, mem);
-    } else {
-        Shard(cpu, mem);
-    }
-}
 )";
 
     std::ostringstream install;
@@ -397,9 +387,8 @@ void install_direct_entries(Executor& executor) {
         const auto count = entry.block.instruction_count;
         out << "extern \"C\" void " << entry.symbol << "(CPUContext&, GuestMemory&);\n"
             << "extern \"C\" void " << shard << "(CPUContext&, GuestMemory&);\n";
-        install << "    executor.register_native(" << pc << ", " << count
-                << ", &enter_hot<" << pc << ", " << count << ", "
-                << entry.symbol << ", " << shard << ">);\n";
+        install << "    executor.register_direct(" << pc << ", " << count
+                << ", &" << entry.symbol << ", &" << shard << ");\n";
     }
     out << install.str() << "}\n} // namespace\n";
 }

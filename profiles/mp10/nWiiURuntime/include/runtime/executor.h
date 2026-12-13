@@ -87,6 +87,10 @@ public:
     explicit Executor(ExecutionImage& image);
     void register_native(uint32_t address, uint64_t instruction_count,
                          NativeThunk thunk);
+    // Verified image blocks only. Keep the shard for tracing, patches,
+    // non-chained execution and builds with diagnostics enabled.
+    void register_direct(uint32_t address, uint32_t count,
+                         NativeThunk block, NativeThunk shard);
     void register_patch(uint32_t address, NativeThunk thunk);
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
@@ -122,7 +126,9 @@ private:
 
     ExecutionImage& image_;
     std::vector<std::unique_ptr<NativePage>> native_pages_;
-    std::map<uint32_t, RegisteredNative> unaligned_native_thunks_;
+    // Unaligned entries and aligned direct-entry fallbacks are disjoint.
+    // Neither needs a slot on the hot path. Rebinding drops old fallbacks.
+    std::map<uint32_t, RegisteredNative> cold_native_thunks_;
     std::set<uint32_t> patched_addresses_;
     std::atomic<uint64_t> native_dispatch_count_{};
     std::atomic<uint64_t> native_fallback_count_{};
