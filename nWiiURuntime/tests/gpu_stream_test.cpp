@@ -29,6 +29,27 @@ size_t count(const std::vector<Step>& plan, StepKind k) {
     return n;
 }
 
+void test_bounded_pass_alignment() {
+    test::require(parse_pass_align("1", 96) == 2048, "common default cap");
+    test::require(parse_pass_align("1", 96, 512) == 512, "backend cap");
+    test::require(parse_pass_align("999", 96, 512) == 512, "bounded explicit cap");
+    test::require(parse_pass_align("12", 96, 512) == 96, "respect soft threshold");
+    test::require(parse_pass_align("bad", 96, 512) == 0, "invalid option");
+    const BatchCaps caps{1000, 2, 3, 0};
+    BatchGate gate;
+    test::require(!gate.after_entry(0, 2, caps) && gate.due(), "soft limit");
+    test::require(continues_raster_pass(true, true, H(1), H(2), H(1), H(2), false),
+                  "matching pass");
+    test::require(!continues_raster_pass(true, true, H(1), H(2), H(1), H(2), true) &&
+                  !continues_raster_pass(true, true, H(1), H(2), H(1), H(3), false) &&
+                  !continues_raster_pass(true, true, H(1), H(2), H(3), H(2), false) &&
+                  !continues_raster_pass(false, true, H(1), H(2), H(1), H(2), false),
+                  "clear, depth or color change, and disabled merging break a pass");
+    test::require(gate.before_new_pass() && gate.after_entry(0, 3, caps), "hard limit");
+    gate.flushed();
+    test::require(!gate.before_new_pass(), "submission clears deferred state");
+}
+
 void test_mode_parse() {
     test::require(parse_batch_mode(nullptr) == 0, "unset = 0");
     test::require(parse_batch_mode("") == 0, "empty = 0");
@@ -436,6 +457,7 @@ void test_big_sequence_invariants() {
 
 int main() {
     test_mode_parse();
+    test_bounded_pass_alignment();
     test_pass_runs();
     test_depth_and_mrt_key();
     test_draw_depth_clear_breaks_pass();

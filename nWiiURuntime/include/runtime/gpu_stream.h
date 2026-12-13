@@ -9,6 +9,7 @@
 
 #include "runtime/gx2_raster_state.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -32,18 +33,37 @@ inline int parse_batch_mode(const char* value) {
 
 // gbuf NWIIU_BATCH_PASS_ALIGN: unset, empty or '0' = off (0). "1" = on with
 // the default hard cap of 2048 entries per batch; a number >= 2 = that hard
-// cap, clamped to [soft, 8192] (soft = NWIIU_BATCH_FLUSH). Malformed = off.
+// cap, clamped to [soft, max_cap] (soft = NWIIU_BATCH_FLUSH). Malformed = off.
 // On: reaching the soft limit no longer flushes in the middle of a render pass;
 // the batch is flushed at the next entry that would start a new pass, at frame
 // end (BatchGate::at_frame_end), or at the hard cap / the 24 MB staging limit.
-inline size_t parse_pass_align(const char* value, size_t soft) {
+inline constexpr size_t kMaxPassAlignEntries = 8192;
+
+inline size_t parse_pass_align(const char* value, size_t soft,
+                               size_t max_cap = kMaxPassAlignEntries) {
     if (value == nullptr || value[0] < '1' || value[0] > '9') return 0;
+    if (max_cap == 0) return 0;
     char* end = nullptr;
     const unsigned long long n = std::strtoull(value, &end, 10);
     if (end == value || *end != '\0') return 0;
-    if (n == 1) return soft > 2048 ? soft : 2048;
-    if (n < soft) return soft;
-    return n > 8192 ? 8192 : static_cast<size_t>(n);
+    const size_t minimum_cap = std::min(soft, max_cap);
+    if (n == 1) return std::max(minimum_cap, std::min(size_t{2048}, max_cap));
+    if (n < minimum_cap) return minimum_cap;
+    return n > max_cap ? max_cap : static_cast<size_t>(n);
+}
+
+// MP10 uses the same pass identity for both pass merging and the natural-pass
+// batch boundary. Keeping this predicate pure lets its GPU header share the
+// exact rule with policy tests without pulling in SDL types.
+template <class TextureHandle>
+inline bool continues_raster_pass(bool merging, bool pass_open,
+                                  TextureHandle current_color,
+                                  TextureHandle current_depth,
+                                  TextureHandle next_color,
+                                  TextureHandle next_depth,
+                                  bool depth_clear) {
+    return merging && pass_open && current_color == next_color &&
+           current_depth == next_depth && !depth_clear;
 }
 
 // gbuf NWIIU_COPY_DEDUP: unset, empty or "0..." off, anything else on.

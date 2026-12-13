@@ -8,6 +8,7 @@
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/mp10_indices.h"
 #include "runtime/latte_shader.h"
+#include "runtime/gpu_stream.h"
 
 #ifdef NWIIU_ENABLE_METAL
 #include "runtime/msl_convert.h"
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <map>
 #include <list>
+#include <limits>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -88,10 +90,16 @@ private:
     std::unique_ptr<Submission> submission_;
 
     void cancel_pending() noexcept {
-        if (!command_) return;
+        if (!command_) {
+            commands_in_batch_ = 0;
+            batch_gate_.flushed();
+            return;
+        }
         end_raster_pass();
         SDL_CancelGPUCommandBuffer(command_);
         command_ = nullptr;
+        commands_in_batch_ = 0;
+        batch_gate_.flushed();
     }
 
 public:
@@ -99,9 +107,15 @@ public:
         if (const auto* value = std::getenv("NWIIU_BATCH_FLUSH")) {
             char* end = nullptr;
             const auto limit = std::strtoul(value, &end, 10);
-            if (*end == 0 && limit >= 1 && limit <= 512)
+            if (*end == 0 && limit >= 1 && limit <= kMaxBatchOperations)
                 batch_limit_ = static_cast<uint32_t>(limit);
         }
+        // Opt-in natural-pass alignment. NWIIU_BATCH_FLUSH remains the soft
+        // threshold; NWIIU_BATCH_PASS_ALIGN=1 selects the 512-op hard cap, or
+        // a number selects an explicit cap clamped to [soft, 512].
+        batch_pass_align_cap_ = static_cast<uint32_t>(stream::parse_pass_align(
+            std::getenv("NWIIU_BATCH_PASS_ALIGN"), batch_limit_,
+            kMaxBatchOperations));
         const auto* backend = std::getenv("NWIIU_GPU_BACKEND");
         const bool metal = backend && std::strcmp(backend, "metal") == 0;
 #ifndef NWIIU_ENABLE_METAL
@@ -118,8 +132,10 @@ public:
             fail("SDL_CreateGPUDevice");
         }
         if (std::getenv("NWIIU_GPU_FALLBACK_TRACE"))
-            std::fprintf(stderr, "GPU-CONFIG driver=%s batch=%u debug=%d\n",
-                         SDL_GetGPUDeviceDriver(device_), batch_limit_, validation);
+            std::fprintf(stderr,
+                         "GPU-CONFIG driver=%s batch=%u pass_align_cap=%u debug=%d\n",
+                         SDL_GetGPUDeviceDriver(device_), batch_limit_,
+                         batch_pass_align_cap_, validation);
         depth_format_ = SDL_GPUTextureSupportsFormat(
             device_, SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT, SDL_GPU_TEXTURETYPE_2D,
             SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER)
@@ -326,6 +342,7 @@ public:
 
 private:
     void encode_copy_texture(Texture source, Texture destination) {
+        align_before_boundary();
         end_raster_pass();
         auto* command = command_buffer();
         auto* pass = SDL_BeginGPUCopyPass(command);
@@ -365,6 +382,7 @@ public:
 
 private:
     void encode_clear_depth(Texture depth, const DepthClear& clear) {
+        align_before_boundary();
         end_raster_pass();
         auto* command = command_buffer();
         const auto info = depth_target_info(depth, clear);
@@ -383,6 +401,7 @@ public:
 
 private:
     void encode_upload(Texture texture, std::span<const uint8_t> pixels) {
+        align_before_boundary();
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
@@ -435,6 +454,7 @@ public:
 
 private:
     void encode_clear(Texture target, const std::array<float, 4>& color) {
+        align_before_boundary();
         end_raster_pass();
         auto* command = command_buffer();
         const SDL_GPUColorTargetInfo info{
@@ -523,6 +543,7 @@ private:
                      std::span<const Texture> vertex_sampled,
                      std::span<const Texture> sampled, const Raster* raster,
                      uint32_t instances, const Mp10IndexOwner& owner) {
+        align_before_draw(target, raster);
         auto* command = command_buffer();
         GeometryUpload geometry(device_, vertex_bindings_, streams.size());
         prepare_geometry(command, streams, indices, geometry, owner);
@@ -590,6 +611,7 @@ private:
         if (base_vertex_uniforms.size() < 8 * 4) {
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
+        align_before_draw(target, raster);
         auto* pipeline = graphics_pipeline(key, translated, streams, raster);
         constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
         auto* command = command_buffer();
@@ -644,6 +666,7 @@ public:
 
 private:
     std::vector<uint8_t> encode_download(Texture texture) {
+        align_before_boundary();
         end_raster_pass();
         const size_t size = static_cast<size_t>(texture.width) *
                             texture.height * 4;
@@ -689,6 +712,7 @@ public:
 
 private:
     void encode_begin_download(Texture texture, AsyncReadback& read) {
+        align_before_boundary();
         if (read.fence != nullptr) {
             throw std::logic_error("scan readback is still in flight");
         }
@@ -711,6 +735,7 @@ private:
         SDL_EndGPUCopyPass(pass);
         command_ = nullptr;
         commands_in_batch_ = 0;
+        batch_gate_.flushed();
         read.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
         if (read.fence == nullptr) {
             fail("SDL_SubmitGPUCommandBufferAndAcquireFence");
@@ -1000,19 +1025,27 @@ private:
     }
 
     void finish_operation() {
-        if (++commands_in_batch_ >= batch_limit_) {
+        ++commands_in_batch_;
+        const auto* why = batch_gate_.after_entry(
+            0, commands_in_batch_,
+            stream::BatchCaps{std::numeric_limits<size_t>::max(), batch_limit_,
+                              batch_pass_align_cap_, 0});
+        if (why != nullptr) {
             flush();
         }
     }
 
     void flush() {
         if (command_ == nullptr) {
+            commands_in_batch_ = 0;
+            batch_gate_.flushed();
             return;
         }
         end_raster_pass();
         auto* command = command_;
         command_ = nullptr;
         commands_in_batch_ = 0;
+        batch_gate_.flushed();
         if (!SDL_SubmitGPUCommandBuffer(command)) {
             fail("SDL_SubmitGPUCommandBuffer");
         }
@@ -1093,6 +1126,26 @@ private:
         finish_operation();
     }
 
+    // At the soft limit, keep extending the current pass. Submit before a
+    // pass break so target, depth-clear, copy, upload and readback ordering
+    // remains explicit. These checks only split command buffers; they never
+    // change the draw/pass/resource order within the SDL GPU queue.
+    void align_before_boundary() {
+        if (batch_gate_.before_new_pass() != nullptr) flush();
+    }
+
+    void align_before_draw(Texture target, const Raster* raster) {
+        if (!batch_gate_.due()) return;
+        SDL_GPUTexture* depth = raster != nullptr && raster->state.has_depth
+                                    ? raster->depth.handle : nullptr;
+        const bool depth_clear = depth != nullptr && raster->clear.pending();
+        if (!stream::continues_raster_pass(
+                merge_render_passes_, raster_pass_ != nullptr, raster_color_,
+                raster_depth_, target.handle, depth, depth_clear)) {
+            flush();
+        }
+    }
+
     SDL_GPURenderPass* raster_pass(SDL_GPUCommandBuffer* command,
                                    const SDL_GPUColorTargetInfo& color,
                                    Texture target, const Raster* raster) {
@@ -1101,8 +1154,10 @@ private:
             depth = depth_target_info(raster->depth, raster->clear);
         }
         const bool clear_depth_or_stencil = depth.texture != nullptr && raster->clear.pending();
-        if (raster_pass_ != nullptr && raster_color_ == color.texture &&
-            raster_depth_ == depth.texture && !clear_depth_or_stencil) {
+        if (stream::continues_raster_pass(
+                merge_render_passes_, raster_pass_ != nullptr, raster_color_,
+                raster_depth_, color.texture, depth.texture,
+                clear_depth_or_stencil)) {
             ++render_passes_reused_;
         } else {
             end_raster_pass();
@@ -1322,7 +1377,10 @@ private:
         return pipeline;
     }
 
+    static constexpr uint32_t kMaxBatchOperations = 512;
     uint32_t batch_limit_{24};
+    uint32_t batch_pass_align_cap_{};
+    stream::BatchGate batch_gate_;
 #ifdef NWIIU_ENABLE_METAL
     bool metal_{};
     Mp10MetalStages stages_;
