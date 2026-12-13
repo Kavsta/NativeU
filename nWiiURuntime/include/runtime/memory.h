@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <type_traits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -193,6 +194,21 @@ public:
         }
         write64_slow(address, value, pc);
     }
+    // Non-faulting probe for a straight-line native region. Borrow only
+    // until the next mapping change or callback. The same full-page flags
+    // as read64/write64 exclude traced, partial and unbacked mappings.
+    template<bool Read, bool Write>
+    auto region_span(uint32_t address, uint32_t size) {
+        static_assert(Read || Write);
+        using Pointer = std::conditional_t<Write, uint8_t*, const uint8_t*>;
+        constexpr auto required = (Read ? kFastRead : 0) | (Write ? kFastWrite : 0);
+        if (mode_ != GmemMode::fast || !size ||
+            size > kPageSize - (address & (kPageSize - 1)) ||
+            (fast_attr_[address >> 12] & required) != required)
+            return Pointer{};
+        return Pointer(fast_attr_ + kAttrBytes + address);
+    }
+
     // pmgmem: pointer to `size` contiguous guest bytes (raw big-endian) after
     // a full validate_range with `access`, or null when the memory has no
     // arena. Read spans of never-written pages see zeros, like read_bytes.

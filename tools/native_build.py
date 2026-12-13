@@ -121,6 +121,9 @@ def wiiu(source, config, jobs, brew, functions=None):
     elif config == MP10:
         # A byte-for-byte copy used as a custom config still uses the generic ABI.
         fingerprint.append("mp10-chain-v1")
+    # Native regions change emitted source even with an identical generator.
+    if os.environ.get("NWIIU_NATIVE_REGIONS") == "1":
+        fingerprint.append("native-regions-v1")
     work = BUILD / "wiiu" / hashlib.sha256("".join(fingerprint).encode()).hexdigest()
     with locked(work):
         return compile_wiiu(work, source, config, jobs, brew, functions)

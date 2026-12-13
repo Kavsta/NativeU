@@ -1,5 +1,6 @@
 #include "nwiiu/recomp/native_generator.h"
 #include "nwiiu/recomp/paired_codegen.h"
+#include "nwiiu/recomp/region_codegen.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -1219,7 +1220,10 @@ std::string generate_native(
     }
     const bool batch = options != nullptr && options->batch_accounting;
     const bool paired = use_paired_loads(instructions);
+    const auto regions = emit_native_regions()
+        ? native_regions(instructions) : std::vector<NativeRegion>{};
     std::ostringstream output;
+    if (!regions.empty()) output << "#include \"runtime/ppc_region.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
@@ -1247,7 +1251,7 @@ std::string generate_native(
     if (batch) {
         output << "    try {\n";
     }
-    for (size_t index = 0; index < instructions.size(); ++index) {
+    emit_regions(output, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
@@ -1259,7 +1263,7 @@ std::string generate_native(
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
-    }
+    });
     if (batch) {
         // Anything thrown inside the body (GuestFault from a memory slow path,
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of

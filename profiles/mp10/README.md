@@ -246,6 +246,7 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_TEX_SRGB=0` and `NWIIU_SCAN_SRGB=0` | Disable both color conversions for comparison with the older output. |
 | `NWIIU_CORE_BUDGET=0` | Disable the profile default that carries the remaining cooperative turn budget per guest core. |
 | `NWIIU_GUEST_CLOCK=1` | Opt into the display clock in cooperative mode with no host guest threads. |
+| `NWIIU_NATIVE_REGIONS=1` | Opt in during generation to combine repeated floating-point memory checks. Use `0` at launch for a same-binary comparison. See [runtime settings](../../docs/env.md). |
 | `NWIIU_PREPARED_SUBMIT=1` | Opt into the Metal submission thread. Use `serial` to wait after each draw or `0` for the default synchronous path. `NWIIU_ASYNC_RENDER=1` takes precedence. |
 | `NWIIU_MP10_DIRECT=0` | Keep the original RPX shard dispatcher for all blocks. |
 | `NWIIU_MP10_SCAN_BANDS=0` | Use one CPU thread for guest copies and display color conversion. |

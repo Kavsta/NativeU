@@ -491,6 +491,19 @@ runner to include the runtime changes. Trace mode, patches or an insufficient
 instruction budget can prevent direct entry. Keep the same runner and inputs
 for comparisons.
 
+Set `NWIIU_NATIVE_REGIONS=1` when running the Wii U generator or the native
+build tool to emit experimental straight-line floating-point regions. The
+build tool uses a separate cache key. A region-enabled binary uses the fast
+path by default. Set `NWIIU_NATIVE_REGIONS=0` before launch to compare the
+scalar fallback in that binary. Enabling it at launch alone cannot add regions
+to an ordinary build.
+
+Each region stays within one static basic block and groups repeated memory
+checks by base register. It preserves the original transfer order. Unavailable
+fast memory, mixed permissions, a range crossing a page or nonzero GQR0
+selects the original sequence before execution. Dynamic RPL code and the
+Wii backend keep their original paths.
+
 For the optional prepared worker, use the same batch mode in both runs.
 `NWIIU_BATCH_FLUSH` also limits queued records in the mode 1 worker.
 An explicit flush waits for host submission. Device completion still requires

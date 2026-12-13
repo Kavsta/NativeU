@@ -1,3 +1,5 @@
+#include "nwiiu/recomp/region_codegen.h"
+#include "runtime/ppc_region.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/ppc_pairs.h"
 #include "test_support.h"
@@ -59,6 +61,65 @@ void loads(GmemMode mode) {
     }
 }
 
+void regions() {
+    using namespace nwiiu::recomp;
+    const std::vector<uint32_t> code{0xe0438ff8, 0xe0630000, 0xe0830008, 0xf0430010};
+    auto ranges = native_regions(code);
+    require(ranges.size() == 1 && ranges[0].used == 1 &&
+                ranges[0].spans[0].lo == -8 && ranges[0].spans[0].hi == 24 &&
+                ranges[0].spans[0].read && ranges[0].spans[0].write,
+            "combine non-updating float accesses by base and width");
+    setenv("NWIIU_NATIVE_REGIONS", "0", 1);
+    require(generate_native_block("vectors", 0x2000000, code, {}).find("region::") ==
+                std::string::npos, "disabled generator leaves scalar code alone");
+    setenv("NWIIU_NATIVE_REGIONS", "1", 1);
+    const auto body = generate_native_block("vectors", 0x2000000, code, {});
+    require(body.find("region::transfer<56, 1>") != std::string::npos &&
+                body.find("ppc::psq_st(") != std::string::npos,
+            "emit fast single and scalar fallback");
+    for (const auto op : {0x38630004u, 0xe0631000u, 0xe4630000u, 0x48000004u}) {
+        auto split = code;
+        split[1] = op;
+        require(native_regions(split).empty(), "stop at base updates, GQR changes or branches");
+    }
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x1000, 0x1000, {true, true, false});
+    mem.map(0x2000, 0x1000, {true, false, false});
+    mem.map(0x3000, 0x1000, {false, true, false});
+    mem.write64(0x1000, 0x7f81234580000000ull, 0);
+    mem.write64(0x3000, 0, 0);
+    require(!mem.region_span<true, true>(0x1ffc, 8) &&
+                !mem.region_span<true, true>(0x2000, 8) &&
+                !mem.region_span<true, false>(0x3000, 8) &&
+                !mem.region_span<true, false>(0xfffffffc, 8) &&
+                !mem.region_span<true, false>(0x4000, 8), "reject mixed or inaccessible pages");
+    auto* span = mem.region_span<true, true>(0x1000, 128);
+    require(span != nullptr, "fast full page is available");
+    CPUContext cpu{}, ref{};
+    cpu.gpr[1] = ref.gpr[1] = 0x1000;
+    std::mt19937_64 rng(61);
+    for (int n = 0; n < 4096; ++n) {
+        const uint64_t bits = n == 0 ? 0x7f81234580000000ull :
+                              n == 1 ? 0x0000000180000001ull : rng();
+        mem.write64(0x1001, bits, 0);
+        ppc::region::transfer<56, false>(cpu, 2, span + 1);
+        ppc::psq_l(ref, mem, 2, 1, false, 0, 1);
+        ppc::region::transfer<56, true>(cpu, 3, span + 1);
+        ppc::psq_l(ref, mem, 3, 1, true, 0, 1);
+        cpu.fpr[4] = ref.fpr[4] = {rng(), rng()};
+        ppc::region::transfer<60, false>(cpu, 4, span + 9);
+        ppc::psq_st(ref, mem, 4, 1, false, 0, 17);
+        ppc::region::transfer<50, false>(cpu, 3, span + 9);
+        ppc::lfd(ref, mem, 3, 1, 17);
+        ppc::region::transfer<54, false>(cpu, 4, span + 25);
+        ppc::stfd(ref, mem, 4, 1, 33);
+        require(cpu.fpr == ref.fpr && cpu.pc == ref.pc &&
+                    mem.read64(0x1009, 0) == mem.read64(0x1011, 0) &&
+                    mem.read64(0x1019, 0) == mem.read64(0x1021, 0),
+                "region preserves bits, alias order and guest PC");
+    }
+}
+
 void generation() {
     std::vector<uint32_t> words{0xe1810024, 0xe1818024, 0xe1812024};
     constexpr auto madd = (4u << 26) | (11 << 21) | (12 << 16) | (14 << 11) | (13 << 6) | (29 << 1);
@@ -80,4 +141,5 @@ int main() {
     for (auto mode : {GmemMode::fast, GmemMode::legacy, GmemMode::arena})
         loads<CPUContext>(mode);
     generation();
+    regions();
 }

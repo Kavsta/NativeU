@@ -76,6 +76,7 @@ class NativeBuildTest(unittest.TestCase):
             build.package(self.root / "Existing.app", None, None, None, None, None, False)
         self.assertEqual(marker.read_bytes(), b"keep")
 
+    @patch.dict(build.os.environ, {"NWIIU_NATIVE_REGIONS": "0"})
     def test_wiiu_commands(self):
         source = self.file("code/demo.rpx", b"\x7fELF")
         config = self.file("demo.toml", b'target_prefix = "demo"')
@@ -96,6 +97,12 @@ class NativeBuildTest(unittest.TestCase):
             self.assertFalse(any("--config" in c.args[0] for c in run.call_args_list))
             partial = build.wiiu(source, config, 2, Path("/opt/homebrew"), self.file("pcs", b"02000000"))
             self.assertNotEqual(partial, output)
+            with patch.dict(build.os.environ, {"NWIIU_NATIVE_REGIONS": "1"}):
+                run.reset_mock()
+                regions = build.wiiu(source, config, 2, Path("/opt/homebrew"))
+                self.assertNotEqual(regions, output)
+                self.assertTrue(any("--config" in c.args[0] for c in run.call_args_list))
+            self.assertEqual(build.wiiu(source, config, 2, Path("/opt/homebrew")), output)
         self.assertEqual(output.name, "demo-native")
         self.assertEqual(commands[2][1:4], ["--config", config, source])
         self.assertIn("-DNWIIU_GENERATED_PREFIX=demo", commands[3])
