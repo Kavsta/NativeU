@@ -82,6 +82,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_SHADER_MEMO` | `1` | `color-splash-fast`, `wwhd-fast` | Per-draw shader content-hash memo (speed). |
 | `NWIIU_GPU_REUSE_BINDINGS` | `1` | MP10 | Reuse unchanged buffer and offset bindings within each pass in the general batched renderer and MP10. MP10 also compares vertex and fragment samplers. |
 | `NWIIU_EVENT_COALESCE` | `1` | MP10 | Coalesce empty SDL polls less than 2 ms apart within one frame. Pending events bypass the interval. |
+| `NWIIU_MSL_SCALAR_REGS` | `1` | MP10 Metal | Use zeroed locals for the fixed register indices in converted fragment shaders. Vertex shaders, indirect access and unrecognised register layouts keep the original representation. Set `0` to compare against the original conversion. Applies during both warmup and live creation. |
 | `NWIIU_SCAN_STREAMING` | `1` | MP10 Metal | Use SDL streaming textures for asynchronous scan uploads. Falls back to the normal update when locking fails. |
 | `NWIIU_VTX_INTERN` | `1` | MP10 | Share immutable decoded streams after an exact byte comparison. Requires cached shared views (`NWIIU_VTX_VIEW` in the general renderer). |
 | `NWIIU_SCAN_SKIP_DRC` | `1` | `color-splash-fast`, `wwhd-fast`, MP10 | Skip the GamePad scan readback unless presented or dumped. |

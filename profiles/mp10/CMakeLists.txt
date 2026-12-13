@@ -96,6 +96,13 @@ foreach(test IN ITEMS cafe_act cafe_camera cafe_core_launch cafe_turn_budget caf
     add_test(NAME ${test}_test COMMAND ${test}_test)
 endforeach()
 
+if(APPLE AND NWIIU_ENABLE_METAL)
+    add_executable(mp10_msl_test nWiiURuntime/tests/mp10_msl_test.cpp)
+    target_link_libraries(mp10_msl_test PRIVATE nwiiu_runtime)
+    target_include_directories(mp10_msl_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
+    add_test(NAME mp10_msl_test COMMAND mp10_msl_test)
+endif()
+
 add_test(NAME executor_fast_dispatch_test COMMAND executor_test)
 set_tests_properties(executor_fast_dispatch_test PROPERTIES
     ENVIRONMENT "NWIIU_BLOCK_CHAIN=1;NWIIU_FAST_DISPATCH=1")

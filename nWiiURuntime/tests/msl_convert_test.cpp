@@ -374,6 +374,8 @@ int main() {
             "        R[i] = float4(0.0);\n"
             "    }\n";
         const std::string head = "fragment main0_out main0(main0_in in [[stage_in]])\n{\n";
+        test::require(!scalarize_registers(head + init + "    float4 guest_r0 = R[0];\n"),
+                      "skip existing identifiers that would conflict");
         const auto basic = scalarize_registers(
             head + init + "    R[0] = in.v0;\n    R[5].x = R[0].y * 2.0;\n"
                           "    float4 outR[2]; outR[1] = R[5]; float R_1 = R[5].x;\n");

@@ -1,4 +1,7 @@
 #include "runtime/msl_convert.h"
+#include "runtime/msl_registers.h"
+#include <cstdlib>
+#include <utility>
 #include <spirv_cross_c.h>
 #include <stdexcept>
 
@@ -63,6 +66,14 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
     if (spvc_compiler_compile(comp, &source) != SPVC_SUCCESS) {
         throw std::runtime_error(std::string("spirv-cross compile: ") +
                                  spvc_context_get_last_error_string(c.ctx));
+    }
+    // Both prewarm and live translations come through here. Keep the
+    // original SPIR-V, bindings and GLSL journal independent of this pass.
+    if (stage == Stage::fragment) {
+        const char* setting = std::getenv("NWIIU_MSL_SCALAR_REGS");
+        if (setting && std::string_view(setting) == "1") {
+            if (auto rewritten = scalarize_register_array(source)) return std::move(*rewritten);
+        }
     }
     return source;
 }
