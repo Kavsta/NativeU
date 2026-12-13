@@ -54,7 +54,8 @@ Run `ctest --test-dir <build> -R '^ppc_pairs_test$'` after building the test
 in either configuration to compare load results and guest faults.
 When `tenst.rpx`, `boot.rpl` and `menu.rpl` are also available, it runs
 the runtime linker in the observed load order and generates another
-[139 blocks](bd001.linked.hot) using the predicted linked addresses.
+[651 blocks](bd001.linked.hot) using the predicted linked addresses.
+This gives 1,227 independently callable entries for the verified board module.
 If the layout differs in play, the usual byte checks reject mismatches.
 A missing dependency leaves the original 576 blocks available.
 The profile contains a module digest followed by pairs of hexadecimal
@@ -62,9 +63,14 @@ byte offsets from the start of the executable section and decimal
 instruction counts. It contains no instruction bytes. Keep generated
 sources, object files and the resulting game app local.
 
-The profile was selected from a sampled opening sequence in Mushroom
-Park. Blocks stop at branches and observed branch targets. The original
-profile also stops before relocated words. A profile is a performance hint. The loader checks the module
+The ranges come from local Mushroom Park traces. The base list stops before
+relocated words. The generator can join consecutive profiled ranges within
+64 instructions, stopping at branches and retaining every original start.
+A jump into the middle still enters at the corresponding registered PC.
+For the verified module 196 starting addresses execute longer sequences.
+The [range planner](../../tools/rpl_profile.py) finds gaps from local step
+counts. The [general tool notes](../../docs/dual-native-build.md#profiling-wii-u-modules)
+describe its inputs. A profile is a performance hint. The loader checks the module
 name, digest, read-only text, post-link bytes, branch overrides, import
 slots and host patches. A mismatch leaves the affected code interpreted.
 The dispatcher checks the remaining quantum and the compiled entry
@@ -75,7 +81,11 @@ Set `NWIIU_MP10_RPL=0` at launch to compare the interpreter in the same
 binary. Direct CMake users can pass `-DNWIIU_MP10_CODE_DIR=/path/to/code`
 with the full generated game target. In that build, `rpl_blocks_test`
 also runs every compiled block against the interpreter at a different
-base address. Without local title data, the test still checks synthetic
+base address with two deterministic sequences of 32 and 256 inputs.
+Both compare registers, memory, fault details, PC history and budgets.
+Generated module code keeps paired multiplication separate so a later
+operation cannot change which NaN sign reaches a guest store.
+Without local title data, the test still checks synthetic
 blocks, late patches, imports and partial instruction budgets.
 
 ## Frame pacing

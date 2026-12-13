@@ -11,6 +11,8 @@
 
 namespace nwii::runtime {
 
+void rpl_ps_mul(CPUContext& cpu, uint32_t d, uint32_t a, uint32_t c);
+
 void rpl_store_single(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
                       uint32_t ra, int32_t displacement, bool update);
 

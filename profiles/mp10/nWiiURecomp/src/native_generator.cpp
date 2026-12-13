@@ -530,8 +530,11 @@ void emit_instruction(std::ostringstream& output, bool paired,
             const char* name = instruction.xo5() == 12   ? "ps_muls0"
                                : instruction.xo5() == 13 ? "ps_muls1"
                                                         : "ps_mul";
-            output << "    nwii::runtime::ppc::" << name << "(cpu, "
-                   << instruction.rt() << ", " << instruction.ra() << ", "
+            if (relative && instruction.xo5() == 25)
+                output << "    nwii::runtime::rpl_ps_mul(cpu, ";
+            else
+                output << "    nwii::runtime::ppc::" << name << "(cpu, ";
+            output << instruction.rt() << ", " << instruction.ra() << ", "
                    << instruction.frc() << ");\n";
         } else if (instruction.xo5() == 20 ||
                    instruction.xo5() == 21) {

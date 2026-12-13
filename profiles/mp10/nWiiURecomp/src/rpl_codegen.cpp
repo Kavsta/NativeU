@@ -1,6 +1,7 @@
 #include "nwiiu/analyzer/hash.h"
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/straight_line.h"
 
 #include "runtime/dynamic_rpl.h"
 
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 
@@ -72,41 +74,21 @@ int main(int argc, char** argv) try {
     if (!text) throw std::runtime_error("module has no executable code");
     out << "#include \"runtime/rpl_blocks.h\"\nusing namespace nwii::runtime;\n";
     std::ostringstream entries;
-    uint32_t offset, count;
-    size_t accepted = 0;
-    const auto emit = [&](std::istream& ranges, const std::vector<uint8_t>& bytes) {
+    std::map<uint32_t, uint32_t> blocks;
+    const auto read_ranges = [&](std::istream& ranges, const std::vector<uint8_t>& bytes) {
+        uint32_t offset, count;
         while (ranges >> std::ws && !ranges.eof()) {
             if (!(ranges >> std::hex >> offset >> std::dec >> count) ||
                 (offset & 3) || !count || count > 64 ||
-                uint64_t{offset} + count * 4 > bytes.size()) {
+                uint64_t{offset} + count * 4 > bytes.size() ||
+                !blocks.emplace(offset, count).second) {
                 throw std::runtime_error("invalid RPL profile range");
             }
-            std::vector<uint32_t> words;
-            for (uint32_t i = 0; i < count; ++i) {
-                const auto* p = bytes.data() + offset + i * 4;
-                words.push_back((uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
-                                (uint32_t{p[2]} << 8) | p[3]);
-            }
-            const auto name = "rpl_block_" + std::to_string(offset);
-            try {
-                out << nwiiu::recomp::generate_rpl_block(name, words);
-            } catch (const std::invalid_argument&) {
-                continue; // Unsupported encodings retain interpreter diagnostics.
-            }
-            out << "static constexpr uint8_t " << name << "_text[]{";
-            for (uint32_t i = 0; i < count * 4; ++i)
-                out << unsigned(bytes[offset + i]) << ',';
-            out << "};\nstatic void " << name << "_guard(CPUContext& c, GuestMemory& m) {\n"
-                << "    guard_rpl_block(c, m, " << name << "_text);\n"
-                << "    RplHistory trace{c, " << name << "_text};\n"
-                << "    " << name << "(c, m);\n}\n";
-            entries << "    {" << offset << ", " << name << "_text, " << name << "_guard},\n";
-            ++accepted;
         }
     };
-    emit(profile, text->data);
+    read_ranges(profile, text->data);
+    std::vector<uint8_t> linked;
     if (argc == 5) {
-        std::vector<uint8_t> linked;
         try {
             linked = linked_text(path.parent_path(), image);
         } catch (const std::runtime_error& error) {
@@ -116,9 +98,46 @@ int main(int argc, char** argv) try {
         if (!linked.empty()) {
             std::ifstream extra(argv[4]);
             if (!extra) throw std::runtime_error("missing linked RPL profile");
-            emit(extra, linked);
+            read_ranges(extra, linked);
         }
     }
+    const auto& bytes = linked.empty() ? text->data : linked;
+    size_t accepted = 0, extended = 0;
+    for (const auto& [offset, initial] : blocks) {
+        if (uint64_t{offset} + initial * 4 > bytes.size()) continue;
+        auto count = nwiiu::recomp::straight_line_count(bytes, blocks, offset, initial);
+        std::vector<uint32_t> words;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto* p = bytes.data() + offset + i * 4;
+            words.push_back((uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+                            (uint32_t{p[2]} << 8) | p[3]);
+        }
+        const auto name = "rpl_block_" + std::to_string(offset);
+        try {
+            out << nwiiu::recomp::generate_rpl_block(name, words);
+        } catch (const std::invalid_argument&) {
+            // An unsupported successor must not disable a valid prefix.
+            if (count == initial) continue;
+            count = initial;
+            words.resize(count);
+            try {
+                out << nwiiu::recomp::generate_rpl_block(name, words);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+        }
+        extended += count > initial;
+        out << "static constexpr uint8_t " << name << "_text[]{";
+        for (uint32_t i = 0; i < count * 4; ++i)
+            out << unsigned(bytes[offset + i]) << ',';
+        out << "};\nstatic void " << name << "_guard(CPUContext& c, GuestMemory& m) {\n"
+            << "    guard_rpl_block(c, m, " << name << "_text);\n"
+            << "    RplHistory trace{c, " << name << "_text};\n"
+            << "    " << name << "(c, m);\n}\n";
+        entries << "    {" << offset << ", " << name << "_text, " << name << "_guard},\n";
+        ++accepted;
+    }
+    std::cerr << "Extended " << extended << " straight-line entries\n";
     if (!accepted) throw std::runtime_error("no supported RPL blocks");
     const auto module = path.stem().string();
     if (module.empty() || module.find_first_not_of(

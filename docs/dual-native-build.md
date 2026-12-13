@@ -76,6 +76,35 @@ python3 tools/native_build.py "/path/to/merged title" --app "$HOME/Applications/
 
 The full build uses the [MP10 profile](../profiles/mp10/README.md). Partial builds use the shared runtime. The profile maps arrows to the Wii Remote D-pad, Space or Return to A, Escape to B, P to Plus and 1/2 to the numbered buttons. Try Right on the title screen, then use A to confirm. Move the mouse over the game window to point.
 
+### Profiling Wii U modules
+
+Both Wii U executors share the aligned native entry lookup. The fast memory
+backend can fetch an aligned instruction from a resident page that has execute
+permission throughout. Partial pages, traced memory and callback memory keep
+the checked path. Patches remain visible on the next fetch.
+
+For development, [rpl_profile.py](../tools/rpl_profile.py) proposes additional
+module ranges from two private inputs captured from the same loaded image.
+The first has one hexadecimal address and big-endian instruction word per
+line. Mark relocations and imports with `rel ADDRESS` or `imp ADDRESS`.
+The second contains `STEP WINDOW HEX_PC HITS` lines from an instrumented
+interpreter. Ordinary swap timing logs do not contain these records.
+
+```sh
+python3 tools/rpl_profile.py --base "$TEXT_BASE" --size "$TEXT_SIZE" \
+  --words "$LOCAL_WORDS" --trace "$LOCAL_TRACE" --existing "$BASE_PROFILE" \
+  > "$PRIVATE_DIR/additions.hot"
+```
+
+Use byte addresses and sizes in decimal or with a `0x` prefix. Repeat
+`--existing` for each earlier range list. Output rows contain a hexadecimal
+offset relative to the text segment and a decimal instruction count.
+Keep the observations and generated code private. Verify additions with
+the native generator, interpreter parity tests and a matched scene replay.
+The module loader and profile selection remain title-specific. The MP10
+profile uses the shared straight-line range helper and verifies the module
+digest, live code and execution budget before running the new entries.
+
 ## Build output and saves
 
 Builds go under `build/dual/wii/` or `build/dual/wiiu/`. The Wii cache key includes all disc bytes, including modified assets. The Wii U cache key covers the RPX, profile and any function list. The tool refuses concurrent writers for the same output tree. Keep the input separate from the output. Both platforms use fresh per-game profiles under `~/Library/Application Support/nWiiURecomp/`, with `Wii/<disc-id>/` and `WiiU/<RPX-hash-prefix>/` respectively. App names do not select saves. See `latest.log` there if the app exits.

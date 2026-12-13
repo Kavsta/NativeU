@@ -1,4 +1,5 @@
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/straight_line.h"
 
 #include "runtime/executor.h"
 #include "test_support.h"
@@ -1465,9 +1466,23 @@ void test_startup_surface_generation() {
         },
         "neg reserved RB rejected");
 }
+void test_straight_line_ranges() {
+    using nwiiu::recomp::straight_line_count;
+    std::array<uint8_t, 260> code{};
+    const std::map<uint32_t, uint32_t> ranges{{0, 1}, {4, 1}, {8, 62}, {256, 1}};
+    test::require(straight_line_count(code, ranges, 0, 1) == 64, "bounded fallthrough");
+    test::require(straight_line_count(code, ranges, 4, 1) == 64, "preserve interior entries");
+    test::require(straight_line_count(std::span(code).first(12), ranges, 0, 1) == 2,
+                  "stop before a truncated block");
+    for (uint32_t branch : {0x48000004u, 0x41820004u, 0x4e800020u, 0x4e800420u}) {
+        for (unsigned i = 0; i < 4; ++i) code[i + 4] = uint8_t(branch >> (24 - 8 * i));
+        test::require(straight_line_count(code, ranges, 0, 1) == 2, "stop at control transfer");
+    }
+}
 } // namespace
 
 int main() {
+    test_straight_line_ranges();
     test_exact_source();
     test_rejections();
     test_final_direct_branch();

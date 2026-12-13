@@ -287,6 +287,30 @@ void test_trace_env_disables_bits() {
                   "trace env: accesses still work (slow path)");
 }
 
+void test_fetch_permissions() {
+    GuestMemory mem(GmemMode::fast);
+    mem.map(0x1000, 4096, {false, false, true});
+    mem.map(0x2000, 4096, {true, true, false});
+    mem.map(0x3000, 4, {true, false, true});
+    mem.map(0x3004, 4, {true, true, false});
+    mem.patch32(0x1ffc, 0x38601234);
+    mem.write32(0x2000, 0x60000000, 0);
+    mem.patch32(0x3000, 0x48000000);
+    mem.write32(0x3004, 0x60000000, 0);
+    test::require(mem.fetch32(0x1ffc) == 0x38601234 &&
+                  mem.fetch32(0x3000) == 0x48000000, "execute-only and mixed pages");
+    mem.patch32(0x1ffc, 0x4e800020);
+    test::require(mem.fetch32(0x1ffc) == 0x4e800020, "fetch sees patched word");
+    test::require(run([&]{ return mem.read32(0x1ffc, 0); }).faulted,
+                  "execute permission does not grant data reads");
+    for (uint32_t pc : {0x1ffeu, 0x2000u, 0x3004u}) {
+        const auto result = run([&]{ return mem.fetch32(pc); });
+        test::require(result.faulted && result.address == pc && result.pc == pc &&
+                      result.width == 4 && result.access == int(MemoryAccess::execute),
+                      "misaligned or non-executable fetch");
+    }
+}
+
 void test_atomics_patch_fetch_move() {
     GuestMemory m(GmemMode::fast);
     m.map(0x40000000, 0x2000, {true, true, false});
@@ -391,6 +415,7 @@ int main() {
     test_untouched_and_first_write();
     test_cross_page();
     test_trace_env_disables_bits();
+    test_fetch_permissions();
     test_atomics_patch_fetch_move();
     test_move_bytes();
     const uint32_t ops = 1000000;

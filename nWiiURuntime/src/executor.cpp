@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/native_lookup.h"
 #include "runtime/exec_profile.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
@@ -1397,16 +1398,12 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         if (count >= endpoint || (pc & 3) != 0) {
             return;
         }
-        const NativePage* page = native_pages_[pc >> 16].get();
-        if (page == nullptr) {
+        const auto* entry = aligned_native(native_pages_, pc);
+        if (!entry) {
             if (imports && lean_import_call(cpu)) continue;
             return;
         }
-        const RegisteredNative& next = (*page)[(pc & 0xFFFF) >> 2];
-        if (next.instruction_count == 0) {
-            if (imports && lean_import_call(cpu)) continue;
-            return;
-        }
+        const auto& next = *entry;
         if (next.instruction_count > endpoint - count ||
             bypass.cpu != nullptr) {
             return;
@@ -1701,13 +1698,7 @@ ExecutionSlice Executor::run_slice(
         }
         RegisteredNative* native = nullptr;
         if ((cpu.pc & 3) == 0) {
-            const auto& page = native_pages_[cpu.pc >> 16];
-            if (page != nullptr) {
-                auto& candidate = (*page)[(cpu.pc & 0xFFFF) >> 2];
-                if (candidate.instruction_count != 0) {
-                    native = &candidate;
-                }
-            }
+            native = aligned_native(native_pages_, cpu.pc);
         } else if (const auto found = unaligned_native_thunks_.find(cpu.pc);
                    found != unaligned_native_thunks_.end()) {
             native = &found->second;

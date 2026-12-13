@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/native_lookup.h"
 #include "runtime/mp10_import_bindings.h"
 #include "runtime/rpl_blocks.h"
 #include "runtime/env_cache.h"
@@ -1415,12 +1416,8 @@ ExecutionSlice Executor::run_slice(
             ? run_bindings->lookup(pc, image_.imports, hle_handlers_)
             : slice_bindings.lookup(pc, image_.imports, hle_handlers_);
     };
-    const auto aligned_entry = [&](uint32_t pc) -> RegisteredNative* {
-        const auto& page = native_pages_[pc >> 16];
-        if (!page) return nullptr;
-        auto& entry = (*page)[(pc & 0xffff) >> 2];
-        return entry.instruction_count ? &entry : nullptr;
-    };
+    const bool chain_enabled = allow_chain && !profile_opening;
+    const bool observe_dispatch = diagnostics;
     while (true) {
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
@@ -1429,10 +1426,10 @@ ExecutionSlice Executor::run_slice(
         if (cpu.instruction_count >= absolute_instruction_endpoint) {
             return {SliceCategory::quantum, std::nullopt};
         }
-        if (diagnostics) [[unlikely]] trace_dispatch();
+        if (observe_dispatch) [[unlikely]] trace_dispatch();
         RegisteredNative* native = nullptr;
         if ((cpu.pc & 3) == 0) {
-            native = aligned_entry(cpu.pc);
+            native = aligned_native(native_pages_, cpu.pc);
         } else if (const auto found = unaligned_native_thunks_.find(cpu.pc);
                    found != unaligned_native_thunks_.end()) {
             native = &found->second;
@@ -1440,24 +1437,27 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
+            bool redispatch = false;
             try {
-                // A dynamic return frequently lands in another native block.
-                // Keep those returns in a small loop, preserving the quantum,
-                // per-entry patch checks and the faulting block pointer.
+                // Reuse the probe that ended a native run for the interpreter
+                // or import below. A diagnostic, exit, unaligned PC or expired
+                // budget still needs the full dispatch preamble.
                 for (;;) {
                     ++counts.dispatches;
                     cpu.current_instruction.reset();
                     cpu.native_instruction_endpoint = absolute_instruction_endpoint;
                     cpu.native_executor = this;
-                    cpu.native_chain = allow_chain && !profile_opening &&
-                                       !trace_enabled_ && patched_addresses_.empty();
+                    cpu.native_chain = chain_enabled && !trace_enabled_ &&
+                                       patched_addresses_.empty();
                     native->thunk(cpu, image_.memory);
-                    if (diagnostics || !cpu.running || (cpu.pc & 3) ||
-                        cpu.instruction_count >= absolute_instruction_endpoint) break;
-                    auto* next = aligned_entry(cpu.pc);
-                    if (!next || next->instruction_count >
+                    if (observe_dispatch || !cpu.running || (cpu.pc & 3) ||
+                        cpu.instruction_count >= absolute_instruction_endpoint) {
+                        redispatch = true;
+                        break;
+                    }
+                    native = aligned_native(native_pages_, cpu.pc);
+                    if (!native || native->instruction_count >
                         absolute_instruction_endpoint - cpu.instruction_count) break;
-                    native = next;
                 }
             } catch (const ChangedRplBlock&) {
                 // Dynamic modules run under the cooperative scheduler.
@@ -1519,7 +1519,7 @@ ExecutionSlice Executor::run_slice(
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));
             }
-            continue;
+            if (redispatch) continue;
         }
         if (native != nullptr) {
             ++counts.fallbacks;

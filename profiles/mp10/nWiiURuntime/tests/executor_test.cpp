@@ -832,6 +832,40 @@ void test_slice_boundaries() {
 
 void test_dispatch_precedence_and_native_thunks() {
     {
+        auto image = make_image({0x60000000, 0x38600007, 0x60000000});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.register_native(kCode, 1, [](CPUContext& c, nwii::runtime::GuestMemory&) {
+            nwii::runtime::ppc::trace_instruction(c, 0x60000000);
+            c.pc += 4;
+        });
+        executor.register_native(kCode + 4, 2, native_exit);
+        const auto stop = executor.run(cpu, 2);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.pc == kCode + 8 && cpu.gpr[3] == 7 && cpu.gpr[4] == 0 &&
+                      executor.native_dispatch_count() == 1 &&
+                      executor.native_fallback_count() == 1,
+                      "oversized successor interprets one word and charges one fallback");
+    }
+    {
+        ExecutionImage image;
+        image.imports.emplace(kImport, nwii::runtime::ImportTarget{"coreinit", "Exit"});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.register_hle(kImport, exit_hle);
+        executor.register_native(kCode, 1, [](CPUContext& c, nwii::runtime::GuestMemory&) {
+            nwii::runtime::ppc::trace_instruction(c, 0x60000000);
+            c.pc = kImport;
+        });
+        const auto stop = executor.run(cpu, 2);
+        test::require(stop.category == StopCategory::guest_exit &&
+                      cpu.gpr[3] == 0x55 && executor.native_dispatch_count() == 1 &&
+                      executor.native_fallback_count() == 0,
+                      "native return into an import retains HLE accounting");
+    }
+    {
         ExecutionImage image;
         CPUContext cpu;
         Executor executor(image);

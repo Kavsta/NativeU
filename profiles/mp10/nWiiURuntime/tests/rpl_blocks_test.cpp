@@ -88,7 +88,7 @@ bool equivalent(const CPUContext& a, const CPUContext& b) {
 
 // Exercise the exact compiled player catalog at another load address, with
 // synthetic inputs. No title files or saves are read by this executable.
-void compare_blocks(RplCatalog catalog) {
+void compare_blocks(RplCatalog catalog, int trials) {
     if (catalog.blocks.empty()) return;
     RplLinkedModule module;
     module.name = catalog.name;
@@ -118,7 +118,6 @@ void compare_blocks(RplCatalog catalog) {
     Executor interpreter(ref), compiled(native);
     test::require(install_rpl_blocks(compiled, native, module, catalog) == catalog.blocks.size(),
                   "mount every generated block");
-    constexpr int trials = 32;
     int mismatches = 0, faults = 0;
     for (const auto& block : catalog.blocks) {
         for (int trial = 0; trial < trials; ++trial) {
@@ -170,5 +169,8 @@ void compare_blocks(RplCatalog catalog) {
 
 int main() {
     check_guards();
-    compare_blocks(player_rpl_catalog());
+    // Preserve the original deterministic sequence and exercise the longer
+    // sequence that exposed opposite-sign NaN propagation in paired math.
+    compare_blocks(player_rpl_catalog(), 32);
+    compare_blocks(player_rpl_catalog(), 256);
 }

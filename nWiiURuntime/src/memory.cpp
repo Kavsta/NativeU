@@ -13,6 +13,9 @@
 
 namespace nwii::runtime {
 namespace {
+// Separate from the read/write flags. A touched, wholly executable page
+// allows an aligned instruction fetch without a second mapping lookup.
+constexpr uint8_t kFastExecute = 8;
 void fill_pattern(uint8_t* destination, size_t size,
                   std::span<const uint8_t> pattern, size_t phase = 0) {
     if (pattern.size() == 1) {
@@ -248,7 +251,7 @@ void GuestMemory::map(uint32_t address, uint32_t size,
                                  std::memory_order_relaxed);
             if (!full && arena_active()) {
                 __atomic_fetch_and(&arena_[pg],
-                                   static_cast<uint8_t>(~(kFastRead | kFastWrite)),
+                                   static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute)),
                                    __ATOMIC_RELAXED);
             }
         }
@@ -418,7 +421,8 @@ void GuestMemory::touch_page(uint32_t page_index) {
     if (fast_bits_) {
         const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
         if ((perm & 0x80u) == 0) {
-            bits |= ((perm & 1u) ? kFastRead : 0) | ((perm & 2u) ? kFastWrite : 0);
+            bits |= ((perm & 1u) ? kFastRead : 0) | ((perm & 2u) ? kFastWrite : 0) |
+                    ((perm & 4u) ? kFastExecute : 0);
         }
     }
     const uint8_t old = __atomic_fetch_or(&arena_[page_index], bits,
@@ -926,6 +930,11 @@ uint32_t GuestMemory::fetch32(uint32_t address) const {
     if (address % 4 != 0) {
         throw GuestFault("unaligned instruction fetch", address, 4, address,
                          MemoryAccess::execute);
+    }
+    if (fast_attr_[address >> 12] & kFastExecute) {
+        uint32_t raw;
+        std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+        return NWII_BSWAP32(raw);
     }
     if (external()) {
         return callbacks_.read32(callbacks_.context, address);
