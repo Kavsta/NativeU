@@ -43,6 +43,7 @@
 #include "runtime/sdl_input_controls.h"
 #include "runtime/sdl_present_geometry.h"
 #include "runtime/sdl_scan_upload.h"
+#include "runtime/sdl_event_pump.h"
 #include "runtime/gx2_stream_pool.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
@@ -329,7 +330,8 @@ public:
         }
         input_controls_.update_capture(menu_controls_);
         SDL_Event event;
-        while (SDL_PollEvent(&event)) {
+        const bool poll = event_pump_.due();
+        while (poll && SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT ||
                 (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                  event.window.windowID == SDL_GetWindowID(window_))) {
@@ -7916,6 +7918,7 @@ private:
                          static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
         }
         ++swap_count_;
+        event_pump_.presented();
         swap_base_draw_ = state.draw_count;
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
             std::fprintf(stderr, "%s\n",
@@ -10640,6 +10643,7 @@ private:
     uint64_t scan_async_blocked_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
+    SdlEventPump event_pump_;
     uint64_t swap_count_{};
     native_movie::FrameClassifier movie_cls_;
     std::vector<uint32_t> movie_sampled_;

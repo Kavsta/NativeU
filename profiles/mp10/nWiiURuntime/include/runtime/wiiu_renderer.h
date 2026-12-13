@@ -22,6 +22,7 @@
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
 #include "runtime/sdl_scan_upload.h"
+#include "runtime/sdl_event_pump.h"
 
 #include <SDL3/SDL.h>
 
@@ -201,17 +202,23 @@ public:
         const auto started = raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))
             ? SDL_GetTicksNS() : 0;
         SDL_Event event;
-        while (SDL_PollEvent(&event)) {
+        const bool poll = event_pump_.due();
+        uint32_t event_count = 0, first_type = 0, last_type = 0;
+        while (poll && SDL_PollEvent(&event)) {
+            if (started) {
+                if (!event_count++) first_type = event.type;
+                last_type = event.type;
+            }
             if (event.type == SDL_EVENT_QUIT) {
                 return false;
             }
         }
-        if (started) {
+        if (started && poll) {
             const auto elapsed = SDL_GetTicksNS() - started;
             if (elapsed >= 2'000'000)
-                std::fprintf(stderr, "MP10-EVENT %llu %llu\n",
+                std::fprintf(stderr, "MP10-EVENT %llu %llu count=%u first=%u last=%u\n",
                              static_cast<unsigned long long>(swap_count_ + 1),
-                             static_cast<unsigned long long>(elapsed));
+                             static_cast<unsigned long long>(elapsed), event_count, first_type, last_type);
         }
         const bool* key = SDL_GetKeyboardState(nullptr);
         uint32_t buttons = 0;
@@ -3190,6 +3197,7 @@ private:
     void swap(const Gx2State& state) {
         const auto frame = pacing_.pace(SDL_GetTicksNS, SDL_DelayPrecise);
         ++swap_count_;
+        event_pump_.presented();
         if (raster_state_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_TIMINGS"))) {
 #if defined(__APPLE__)
             std::fprintf(stderr, "MP10-THREAD %llu %llu\n",
@@ -3909,6 +3917,7 @@ private:
     Target feedback_target_;
     std::set<std::string> dumped_;
     Mp10Pacing pacing_;
+    SdlEventPump event_pump_;
     uint64_t swap_count_{};
     uint32_t dbg_ub_addr_{};  // debug
     uint64_t scan_copies_{};

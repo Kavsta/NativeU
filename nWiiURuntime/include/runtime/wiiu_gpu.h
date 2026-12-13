@@ -10,12 +10,13 @@
 #include "runtime/gx2_format.h"
 #include "runtime/res_scale.h"
 #include "runtime/gx2_sampler.h"
+#include "runtime/sdl_draw_bindings.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gpu_stream.h"
 #include "runtime/gpu_pass_trace.h"
 #include "runtime/gpu_submit.h"
 #include "runtime/resident_geometry.h"
-#include "runtime/resident_slab.h"
+#include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
@@ -1110,6 +1111,7 @@ public:
         SDL_GPUTexture* pass_target = nullptr;
         SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
         const Rec* previous = nullptr;
+        SdlDrawBindings draw_bindings;
         std::vector<SDL_GPUBufferBinding> vb;
         std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
         for (const auto& rec : recs_) {
@@ -1131,6 +1133,7 @@ public:
             if (needs_bind(false, bound_pipeline, rec.pipeline) ||
                 bound_pipeline == nullptr) {
                 SDL_BindGPUGraphicsPipeline(pass, rec.pipeline);
+                draw_bindings.reset();
                 bound_pipeline = rec.pipeline;
             }
             vb.clear();
@@ -1139,13 +1142,7 @@ public:
                 vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
                               binding.offset});
             }
-            if (!vb.empty()) {
-                SDL_BindGPUVertexBuffers(pass, 0, vb.data(), vb.size());
-            }
-            const SDL_GPUBufferBinding index_binding{batch_buffer_,
-                                                     rec.index_offset};
-            SDL_BindGPUIndexBuffer(pass, &index_binding,
-                                   SDL_GPU_INDEXELEMENTSIZE_32BIT);
+            draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
             if (rec.vs_count != 0 &&
                 !(previous != nullptr && same_samplers(*previous, rec, true))) {
                 vs.clear();
@@ -1409,6 +1406,7 @@ public:
         const auto passes_before=stat_passes_;
         SDL_GPURenderPass* pass = nullptr;
         stream::BindState bound;
+        SdlDrawBindings draw_bindings;
         std::vector<SDL_GPUBufferBinding> vb;
         std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
         const auto color_info = [](SDL_GPUTexture* t, bool clear,
@@ -1458,6 +1456,7 @@ public:
                 const auto& rec = stream_.draws()[step.draw];
                 const auto decision = stream::decide_binds(bound, stream_, rec);
                 if (decision.pipeline) {
+                    draw_bindings.reset();
                     SDL_BindGPUGraphicsPipeline(
                         pass, const_cast<SDL_GPUGraphicsPipeline*>(
                                   static_cast<const SDL_GPUGraphicsPipeline*>(
@@ -1500,13 +1499,7 @@ public:
                     vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
                                   binding.offset});
                 }
-                if (!vb.empty()) {
-                    SDL_BindGPUVertexBuffers(pass, 0, vb.data(), vb.size());
-                }
-                const SDL_GPUBufferBinding index_binding{batch_buffer_,
-                                                         rec.index_offset};
-                SDL_BindGPUIndexBuffer(pass, &index_binding,
-                                       SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
                 const auto& tex = stream_.tex_pool();
                 const auto& smp = stream_.smp_pool();
                 if (decision.vs_samplers) {
@@ -2215,14 +2208,8 @@ private:
                           tex_pool_.begin() + bf);
     }
 
-    // pm30: a resident vector's GPU home: its own buffer (offset 0) or a
-    // range of a slab buffer (NWIIU_RESIDENT_SLAB); `keep` owns either.
-    struct ResidentVertexBuffer {
-        std::shared_ptr<void> keep;  // dedicated buffer or slab region
-        SDL_GPUBuffer* buffer{};
-        uint32_t offset{};
-        explicit operator bool() const { return buffer != nullptr; }
-    };
+    using SlabPool = rslab::SlabPool;
+    using ResidentVertexBuffer = rslab::ResidentVertexBuffer;
     struct VertexBinding {
         SDL_GPUBuffer* buffer{}; // null selects the transient batch buffer
         uint32_t offset{};
@@ -2233,8 +2220,9 @@ private:
             !stream.view->empty() && stream.view->size() % 4 == 0) {
             auto entry = resident_vertices_.get(stream.view, [&] {
                 const auto size = static_cast<uint32_t>(stream.view->size());
-                ResidentVertexBuffer resource = slab_cfg_.on ? slab_resident(size)
-                                                             : ResidentVertexBuffer{};
+                ResidentVertexBuffer resource = slab_cfg_.on
+                    ? rslab::allocate_slab(slab_pool_, device_, slab_cfg_, size)
+                    : ResidentVertexBuffer{};
                 if (!resource) {
                     SDL_GPUBufferCreateInfo info{};
                     info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
@@ -2447,39 +2435,6 @@ private:
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
-    // pm30 NWIIU_RESIDENT_SLAB (resident_slab.h): slab buffers for resident
-    // vertex data. Render thread only. Shared so region holders that outlive
-    // the WiiUGpu members only touch the allocator (buffers are released in
-    // ~WiiUGpu before the device).
-    struct SlabPool {
-        SDL_GPUDevice* device{};
-        rslab::Allocator alloc;
-        std::vector<SDL_GPUBuffer*> buffers;
-        uint64_t dedicated{}, dedicated_bytes{};  // live entries outside slabs
-        SlabPool(SDL_GPUDevice* d, const rslab::Config& c) : device(d), alloc(c) {}
-        void free(const rslab::Region& r) {
-            if (!alloc.free(r)) return;
-            if (r.slab < buffers.size() && buffers[r.slab] != nullptr) {
-                if (device != nullptr) SDL_ReleaseGPUBuffer(device, buffers[r.slab]);
-                buffers[r.slab] = nullptr;
-            }
-        }
-        void release_all() {
-            for (auto*& b : buffers) {
-                if (b != nullptr && device != nullptr) SDL_ReleaseGPUBuffer(device, b);
-                b = nullptr;
-            }
-            device = nullptr;
-        }
-    };
-    struct SlabHold {  // one region; returned when the last owner drops
-        std::shared_ptr<SlabPool> pool;
-        rslab::Region region;
-        SlabHold(std::shared_ptr<SlabPool> p, rslab::Region r) : pool(std::move(p)), region(r) {}
-        SlabHold(const SlabHold&) = delete;
-        SlabHold& operator=(const SlabHold&) = delete;
-        ~SlabHold() { pool->free(region); }
-    };
     struct DedicatedHold {  // dedicated buffer while slabs are on (counted)
         std::shared_ptr<SDL_GPUBuffer> buffer;
         std::shared_ptr<SlabPool> pool;
@@ -2493,30 +2448,6 @@ private:
             pool->dedicated_bytes -= bytes;
         }
     };
-    ResidentVertexBuffer slab_resident(uint32_t size) {
-        if (!slab_pool_) slab_pool_ = std::make_shared<SlabPool>(device_, slab_cfg_);
-        auto& pool = *slab_pool_;
-        if (pool.device == nullptr) return {};
-        bool created = false;
-        const auto region = pool.alloc.alloc(size, &created);
-        if (!region) return {};
-        if (pool.buffers.size() <= region->slab) pool.buffers.resize(region->slab + 1, nullptr);
-        if (created || pool.buffers[region->slab] == nullptr) {
-            SDL_GPUBufferCreateInfo info{};
-            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-            info.size = pool.alloc.config().slab_bytes;
-            pool.buffers[region->slab] = SDL_CreateGPUBuffer(device_, &info);
-            if (pool.buffers[region->slab] == nullptr) {
-                pool.free(*region);
-                return {};
-            }
-        }
-        ResidentVertexBuffer r;
-        r.keep = std::make_shared<SlabHold>(slab_pool_, *region);
-        r.buffer = pool.buffers[region->slab];
-        r.offset = region->offset;
-        return r;
-    }
     struct ResidentUpload {
         std::shared_ptr<void> keep;  // holds the buffer / region until encoded
         SDL_GPUBuffer* buffer{};

@@ -2,6 +2,8 @@
 
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gx2_sampler.h"
+#include "runtime/sdl_draw_bindings.h"
+#include "runtime/sdl_vertex_slab.h"
 #include "runtime/mp10_indices.h"
 #include "runtime/latte_shader.h"
 
@@ -159,8 +161,10 @@ public:
                          static_cast<unsigned long long>(render_passes_reused_));
         }
         for (const auto& [hash, buffer] : geometry_cache_) {
-            SDL_ReleaseGPUBuffer(device_, buffer.handle);
+            if (!buffer.slab.keep) SDL_ReleaseGPUBuffer(device_, buffer.handle);
         }
+        geometry_cache_.clear();
+        if (slab_pool_) slab_pool_->release_all();
         for (auto* sampler : pixel_samplers_) {
             if (sampler) SDL_ReleaseGPUSampler(device_, sampler);
         }
@@ -316,6 +320,7 @@ public:
 
     void release(Texture texture) {
         if (texture.handle != nullptr) {
+            bindings_.reset();
             SDL_ReleaseGPUTexture(device_, texture.handle);
         }
     }
@@ -359,9 +364,10 @@ public:
         auto* pass = raster_pass(command, color, target, raster);
         if (pipeline != bound_pipeline_) {
             SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bindings_.reset();
             bound_pipeline_ = pipeline;
         }
-        geometry.bind(pass);
+        bindings_.geometry(pass, geometry.vertices, geometry.indices);
         bind_samplers(pass, vertex_sampled, sampled);
         SDL_DrawGPUIndexedPrimitives(pass, indices.size(), instances, 0, 0, 0);
         finish_draw();
@@ -396,9 +402,10 @@ public:
         auto* pass = raster_pass(command, color, target, raster);
         if (pipeline != bound_pipeline_) {
             SDL_BindGPUGraphicsPipeline(pass, pipeline);
+            bindings_.reset();
             bound_pipeline_ = pipeline;
         }
-        geometry.bind(pass);
+        bindings_.geometry(pass, geometry.vertices, geometry.indices);
         bind_samplers(pass, vertex_sampled, sampled);
 
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
@@ -528,16 +535,18 @@ public:
 private:
     void bind_samplers(SDL_GPURenderPass* pass, std::span<const Texture> vertex,
                        std::span<const Texture> fragment) {
-        const auto bind = [&](std::span<const Texture> textures, auto apply) {
+        const auto bind = [&](bool vs, std::span<const Texture> textures, auto apply) {
             if (textures.empty()) return;
             sampler_bindings_.clear();
             sampler_bindings_.reserve(textures.size());
             for (const auto& texture : textures)
                 sampler_bindings_.push_back(sample_binding(texture));
-            apply(pass, 0, sampler_bindings_.data(), static_cast<uint32_t>(textures.size()));
+            bindings_.samplers(vs, sampler_bindings_, [&](uint32_t first, const auto* data, uint32_t n) {
+                apply(pass, first, data, n);
+            });
         };
-        bind(vertex, SDL_BindGPUVertexSamplers);
-        bind(fragment, SDL_BindGPUFragmentSamplers);
+        bind(true, vertex, SDL_BindGPUVertexSamplers);
+        bind(false, fragment, SDL_BindGPUFragmentSamplers);
     }
 
     struct GeometryUpload {
@@ -568,12 +577,6 @@ private:
                 copy = nullptr;
             }
         }
-        void bind(SDL_GPURenderPass* pass) const {
-            if (!vertices.empty()) {
-                SDL_BindGPUVertexBuffers(pass, 0, vertices.data(), vertices.size());
-            }
-            SDL_BindGPUIndexBuffer(pass, &indices, SDL_GPU_INDEXELEMENTSIZE_32BIT);
-        }
     };
 
     struct ResidentBuffer {
@@ -583,6 +586,7 @@ private:
         std::shared_ptr<const void> owner;
         std::span<const uint8_t> contents;
         std::list<uint64_t>::iterator recency;
+        rslab::ResidentVertexBuffer slab;
     };
 
     // A small front cache keeps hot immutable owners off the hash-table path.
@@ -640,7 +644,7 @@ private:
                 geometry_lru_.splice(geometry_lru_.end(), geometry_lru_, entry.recency);
                 ++geometry_matches_;
                 geometry_reused_bytes_ += bytes.size();
-                return SDL_GPUBufferBinding{entry.handle, 0};
+                return SDL_GPUBufferBinding{entry.handle, entry.slab.offset};
             };
             // Gx2VertexCache rechecks raw guest bytes on every draw. Its
             // immutable decoded vectors live until the last owner lets go.
@@ -688,9 +692,14 @@ private:
             upload.transfers.reserve(upload.vertices.capacity() + 1);
             upload.copy = SDL_BeginGPUCopyPass(command);
         }
-        auto [buffer, transfer] = upload_buffer(upload.copy, usage, bytes);
+        // Pack immutable vertex streams only. An evicted region can be
+        // reused by a later ordered copy, never by cycling the whole slab.
+        auto slab = cache_miss && slab_cfg_.on && usage == SDL_GPU_BUFFERUSAGE_VERTEX
+            ? rslab::allocate_slab(slab_pool_, device_, slab_cfg_, static_cast<uint32_t>(bytes.size()))
+            : rslab::ResidentVertexBuffer{};
+        auto [buffer, transfer] = upload_buffer(upload.copy, usage, bytes, slab);
         upload.transfers.push_back(transfer);
-        upload.transient_buffers.push_back(buffer);
+        if (!slab) upload.transient_buffers.push_back(buffer);
         if (cache_miss) {
             geometry_lru_.push_back(hash);
             try {
@@ -702,7 +711,7 @@ private:
                     owner = std::move(copy);
                 }
                 const auto entry = geometry_cache_.emplace(hash, ResidentBuffer{
-                    buffer, usage, std::move(owner), bytes, recency}).first;
+                    buffer, usage, std::move(owner), bytes, recency, slab}).first;
                 if (decoded) decoded_buffers_.emplace(decoded.get(), &entry->second);
             } catch (...) {
                 geometry_cache_.erase(hash);
@@ -710,9 +719,9 @@ private:
                 throw;
             }
             geometry_resident_bytes_ += bytes.size();
-            upload.transient_buffers.pop_back();
+            if (!slab) upload.transient_buffers.pop_back();
         }
-        return {buffer, 0};
+        return {buffer, slab.offset};
     }
 
     void prepare_geometry(SDL_GPUCommandBuffer* command,
@@ -744,7 +753,8 @@ private:
             decoded_buffers_.erase(entry->second.owner.get());
             geometry_resident_bytes_ -= entry->second.contents.size();
             // The draw has bound the buffer, so SDL retains it until GPU completion.
-            SDL_ReleaseGPUBuffer(device_, entry->second.handle);
+            bindings_.reset();
+            if (!entry->second.slab.keep) SDL_ReleaseGPUBuffer(device_, entry->second.handle);
             geometry_cache_.erase(entry);
             geometry_lru_.pop_front();
         }
@@ -801,11 +811,11 @@ private:
 
     std::pair<SDL_GPUBuffer*, SDL_GPUTransferBuffer*> upload_buffer(
         SDL_GPUCopyPass* copy, SDL_GPUBufferUsageFlags usage,
-        std::span<const uint8_t> bytes) {
+        std::span<const uint8_t> bytes, const rslab::ResidentVertexBuffer& slab) {
         SDL_GPUBufferCreateInfo buffer_info{};
         buffer_info.usage = usage;
         buffer_info.size = static_cast<uint32_t>(bytes.size());
-        auto* buffer = SDL_CreateGPUBuffer(device_, &buffer_info);
+        auto* buffer = slab ? slab.buffer : SDL_CreateGPUBuffer(device_, &buffer_info);
         if (buffer == nullptr) {
             fail("SDL_CreateGPUBuffer");
         }
@@ -814,14 +824,14 @@ private:
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
         if (mapped == nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, transfer);
-            SDL_ReleaseGPUBuffer(device_, buffer);
+            if (!slab) SDL_ReleaseGPUBuffer(device_, buffer);
             fail("SDL_MapGPUTransferBuffer buffer");
         }
         std::memcpy(mapped, bytes.data(), bytes.size());
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         const SDL_GPUTransferBufferLocation source{transfer, 0};
         const SDL_GPUBufferRegion destination{
-            buffer, 0, static_cast<uint32_t>(bytes.size())};
+            buffer, slab.offset, static_cast<uint32_t>(bytes.size())};
         SDL_UploadToGPUBuffer(copy, &source, &destination, false);
         return {buffer, transfer};
     }
@@ -1102,6 +1112,9 @@ private:
     const bool merge_render_passes_{raster_state_enabled(std::getenv("NWIIU_GPU_MERGE_PASSES"))};
     SDL_GPURenderPass* raster_pass_{};
     // A pipeline binding and dynamic viewport/scissor last for one pass.
+    const rslab::Config slab_cfg_{rslab::parse(std::getenv("NWIIU_RESIDENT_SLAB"))};
+    std::shared_ptr<rslab::SlabPool> slab_pool_;
+    SdlDrawBindings bindings_;
     SDL_GPUGraphicsPipeline* bound_pipeline_{};
     SDL_GPUViewport last_viewport_{};
     SDL_Rect last_scissor_{};

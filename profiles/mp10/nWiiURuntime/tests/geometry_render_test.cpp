@@ -1,6 +1,7 @@
 #include "runtime/wiiu_gpu.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_scan_upload.h"
+#include "runtime/sdl_event_pump.h"
 #include "test_support.h"
 
 #include <shaderc/shaderc.hpp>
@@ -23,6 +24,7 @@ std::vector<uint32_t> compile(const char* text, shaderc_shader_kind kind) {
 }
 
 std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
+    setenv("NWIIU_GPU_REUSE_BINDINGS", candidate ? "1" : "0", 1);
     setenv("NWIIU_GPU_RESIDENT_BUFFERS", candidate ? "1" : "0", 1);
     setenv("NWIIU_GPU_MERGE_PASSES", candidate ? "1" : "0", 1);
     WiiUGpu gpu;
@@ -249,6 +251,67 @@ void main() { color = texture(image0, vec2(1.25, 0.5)); }
 }
 } // namespace
 
+static void check_draw_bindings() {
+    SdlDrawBindings cache(true);
+    int tokens[6]{};
+    auto buffer = [&](int i) { return reinterpret_cast<SDL_GPUBuffer*>(&tokens[i]); };
+    SDL_GPUBufferBinding vb[]{{buffer(0), 0}, {buffer(1), 4}, {buffer(2), 8}};
+    SDL_GPUBufferBinding ib{buffer(3), 0};
+    unsigned vertex_calls{}, index_calls{}, begin{}, length{};
+    auto send = [&] {
+        cache.geometry(vb, ib, [&](uint32_t first, const auto* data, uint32_t count) {
+            test::require(data == vb + first, "correct vertex binding slice");
+            ++vertex_calls;
+            begin = first;
+            length = count;
+        }, [&](const auto*) { ++index_calls; });
+    };
+    send();
+    send();
+    test::require(vertex_calls == 1 && length == 3 && index_calls == 1, "reuse unchanged draw");
+    vb[1].offset += 4;
+    send();
+    test::require(vertex_calls == 2 && begin == 1 && length == 1 && index_calls == 1,
+                  "one vertex slot at a different offset");
+    ib.offset = 16;
+    send();
+    test::require(index_calls == 2 && vertex_calls == 2, "same index buffer at new offset");
+    vb[0].buffer = buffer(4);
+    vb[2].buffer = buffer(5);
+    send();
+    test::require(vertex_calls == 3 && !begin && length == 3, "disjoint slot changes");
+
+    SDL_GPUTextureSamplerBinding sampled[]{{reinterpret_cast<SDL_GPUTexture*>(&tokens[0]),
+                                            reinterpret_cast<SDL_GPUSampler*>(&tokens[1])}};
+    unsigned calls = 0;
+    auto apply = [&](uint32_t, const auto*, uint32_t) { ++calls; };
+    cache.samplers(true, sampled, apply);
+    cache.samplers(false, sampled, apply);
+    cache.samplers(false, sampled, apply);
+    sampled[0].sampler = reinterpret_cast<SDL_GPUSampler*>(&tokens[2]);
+    cache.samplers(false, sampled, apply);
+    test::require(calls == 3, "stage and sampler identity are distinct");
+    cache.reset();
+    send();
+    cache.samplers(false, sampled, apply);
+    test::require(vertex_calls == 4 && index_calls == 3 && calls == 4, "full bind on new pass");
+}
+
+static void check_event_pump() {
+    SdlEventPump pump(true);
+    auto empty = [] { return false; };
+    test::require(pump.due(0, empty) && !pump.due(1, empty), "coalesce consecutive budgets");
+    pump.presented();
+    test::require(pump.due(2, empty) && !pump.due(2'000'001, empty) &&
+                  pump.due(2'000'002, empty), "new frame and bounded polling during loads");
+    test::require(pump.due(2'000'003, [] { return true; }), "queued input bypasses timer");
+    SDL_Event event{};
+    event.type = SDL_EVENT_QUIT;
+    test::require(SDL_PushEvent(&event) && pump.due() && SDL_HasEvent(SDL_EVENT_QUIT),
+                  "queued quit is still available");
+    SDL_FlushEvent(SDL_EVENT_QUIT);
+}
+
 static void check_scan_upload() {
     auto* window = SDL_CreateWindow("Scan upload test", 65, 19, SDL_WINDOW_HIDDEN);
     test::require(window != nullptr, "hidden scan window");
@@ -299,6 +362,8 @@ int main() {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+    check_draw_bindings();
+    check_event_pump();
     check_scan_upload();
     LatteTranslation shader;
     shader.vertex_glsl = R"(#version 450
@@ -313,9 +378,12 @@ layout(set=3,binding=0) uniform PS { vec4 color; } p;
 void main() { color = p.color; }
 )", shaderc_fragment_shader);
     setenv("NWIIU_MP10_PREWARM", "0", 1);
+    setenv("NWIIU_RESIDENT_SLAB", "0", 1);
     const auto transient = render(shader, false);
     test::require(transient == render(shader, true),
                   "resident and transient paths render byte-identical changed scenes");
+    setenv("NWIIU_RESIDENT_SLAB", "1", 1);
+    test::require(transient == render(shader, true), "slab offsets render byte-identical scenes");
     auto pattern = (std::filesystem::temp_directory_path() / "mp10-stages-XXXXXX").string();
     test::require(mkdtemp(pattern.data()) != nullptr, "private stage directory");
     setenv("NWIIU_USER_DIR", pattern.c_str(), 1);

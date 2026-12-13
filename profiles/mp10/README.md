@@ -202,6 +202,20 @@ types, instance inputs and unusual offsets keep full comparisons. A change
 inside the checked span refreshes the entire buffer. The cache checks a
 different span again before using it, including within the same swap.
 
+Metal can keep several immutable vertex streams in one GPU buffer. Each
+draw binds the buffer and byte offset for its own stream. In a merged pass
+the renderer compares these bindings and sampler pairs with the previous
+draw and sends the changed range. A pipeline change, a new pass or a
+resource eviction forces fresh bindings. Uniforms still update every draw.
+
+The guest can return control to SDL several times in a frame. If the event
+queue is empty and the previous poll began less than 2 ms ago, the renderer
+can skip a redundant native poll. The first poll after a swap and queued
+events bypass this check. This does not bound time spent inside AppKit.
+With swap timings enabled, `MP10-EVENT` records the upcoming swap, elapsed
+nanoseconds, event count and first and last SDL event types for polls of
+at least 2 ms. A count of zero means the poll returned no events.
+
 The renderer captures the GX2 pixel sampler when it is bound. It uses the
 requested U/V wrap modes and minification and magnification filters on each
 color texture. Border sampling uses clamp-to-edge, and mirror-once uses
@@ -233,6 +247,9 @@ The following environment overrides are useful for local comparisons.
 | `NWIIU_MP10_DIRECT=0` | Keep the original RPX shard dispatcher for all blocks. |
 | `NWIIU_MP10_SCAN_BANDS=0` | Use one CPU thread for guest copies and display color conversion. |
 | `NWIIU_MP10_SCAN_FAST=0` | Compare the original staged guest copy and scalar display conversion. |
+| `NWIIU_GPU_REUSE_BINDINGS=0` | Rebind all vertex, index and sampler slots for each draw. |
+| `NWIIU_RESIDENT_SLAB=0` | Use dedicated Metal buffers for resident vertex streams. |
+| `NWIIU_EVENT_COALESCE=0` | Poll SDL after every CPU budget. |
 | `NWIIU_SCAN_STREAMING=0` | Use static SDL textures and the original TV upload. |
 | `NWIIU_SCAN_SKIP_DRC=0` | Read back the hidden GamePad image as well as the TV. |
 | `NWIIU_VTX_INTERN=0` | Keep separate allocations for byte-identical decoded streams. |
