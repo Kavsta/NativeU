@@ -666,7 +666,7 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         "AX callback repeats on a serviced audio frame");
 }
 
-void test_return_bearing_guest_callback_reschedules_and_restores_hle() {
+void test_return_bearing_guest_callback_reschedules_and_restores_hle(bool gated) {
     auto image = make_image();
     image.imports.emplace(kGuestCallbackInvoke,
                           nwii::runtime::ImportTarget{"test", "Invoke"});
@@ -688,7 +688,7 @@ void test_return_bearing_guest_callback_reschedules_and_restores_hle() {
 
     Machine machine(image);
     CallbackHleGate gate;
-    machine.executor().set_hle_gate(&gate);
+    if (gated) machine.executor().set_hle_gate(&gate);
     uint32_t caller_thread = 0;
     uint32_t caller_stack = 0;
     bool continuation_ran = false;
@@ -765,6 +765,26 @@ void test_vsync_wait_advances_one_sixtieth_second() {
         stop.category == StopCategory::instruction_budget &&
             machine.coreinit().ticks() == guest_ticks_per_frame + 2,
         "GX2WaitForVsync advances 1/60 second of the guest time base");
+}
+
+void test_cooperative_clock_wakes_vblank_waiter() {
+    auto image = make_image();
+    image.imports.emplace(kWaitForVsync,
+                          nwii::runtime::ImportTarget{"gx2", "GX2WaitForVsync"});
+    Machine machine(image);
+    if (machine.uses_host_threads()) return;
+    // The opt-in path only changes time after the first display swap.
+    const auto start = machine.current_time_ticks();
+    machine.start_display_clock();
+    machine.main_context().pc = kWaitForVsync;
+    machine.main_context().lr = kReturnA;
+    // The HLE wait consumes no guest instructions. Both NOPs run after wake.
+    const auto stop = machine.run(2, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      stop.instruction_count == 2 &&
+                      machine.current_time_ticks() - start >= 1'035'937 &&
+                      machine.main_context().pc == kReturnA + 8,
+                  "vblank wakes the guest without burning its execution budget");
 }
 
 void test_machine_binds_owned_filesystem_handlers() {
@@ -912,8 +932,10 @@ int main() {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
-    test_return_bearing_guest_callback_reschedules_and_restores_hle();
+    test_return_bearing_guest_callback_reschedules_and_restores_hle(true);
+    test_return_bearing_guest_callback_reschedules_and_restores_hle(false);
     test_vsync_wait_advances_one_sixtieth_second();
+    test_cooperative_clock_wakes_vblank_waiter();
     test_machine_binds_owned_filesystem_handlers();
     test_machine_binds_owned_proc_ui_handlers();
     test_machine_patches_wwhd_yaz0_decompressor();

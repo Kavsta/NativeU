@@ -1,5 +1,6 @@
 #include "runtime/env_cache.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/cafe_cores.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -1383,7 +1384,7 @@ void initialize_command_pool(GuestMemory& memory, Gx2State& pending,
         static_cast<uint32_t>(stack_base - base);
 
     pending.initialized = true;
-    pending.main_core_id = 1;
+    pending.main_core_id = kCafeMainCore;
     pending.events_initialized = true;
     pending.flip_callback_installed = true;
     pending.command_buffer_pool_initialized = true;
@@ -2226,12 +2227,13 @@ runtime.register_handler(
             if (machine_ == nullptr) {
                 return HleAction::return_to_lr;
             }
-            machine_->sleep_current(abi::kTimerClockSpeed / 60);
+            machine_->wait_for_vblank();
             cpu.pc = cpu.lr;
             return HleAction::reschedule;
         });
     runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
+            if (machine_) machine_->start_display_clock();
             ++state_.swap_count;
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.

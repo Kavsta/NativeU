@@ -1057,8 +1057,8 @@ void test_vsync_wait_advances_one_sixtieth_second() {
 
     test::require(
         stop.category == StopCategory::instruction_budget &&
-            machine.coreinit().ticks() == abi::kBusClockSpeed / 60 + 2,
-        "GX2WaitForVsync advances one 60 Hz host frame");
+            machine.coreinit().ticks() == 62'156'250 / 60 + 2,
+        "GX2WaitForVsync advances one 60 Hz period in timebase ticks");
 }
 
 void test_machine_binds_owned_filesystem_handlers() {

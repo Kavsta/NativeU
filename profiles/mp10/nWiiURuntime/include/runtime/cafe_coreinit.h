@@ -242,6 +242,9 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
         uint32_t callback;
     };
     std::map<uint32_t, ArmedAlarm> armed_alarms_;
+    // Lower bound only. Cancelling or postponing an alarm can cause one
+    // early scan. next_alarm_tick() still returns the exact idle deadline.
+    uint64_t alarm_check_tick_{UINT64_MAX};
     void arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
                    uint32_t callback);
     std::map<uint32_t, std::vector<MutexWaiter>> thread_queues_;

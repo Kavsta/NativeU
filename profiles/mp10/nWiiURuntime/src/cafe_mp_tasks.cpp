@@ -335,6 +335,9 @@ private:
         uint32_t function = 0;
         uint32_t data = 0;
         uint32_t size = 0;
+        // Charge completion to the core that ran the task even when a
+        // callback yields and resumes on a different logical processor.
+        const uint32_t core = machine_.current_core_id();
         uint64_t start_time = 0;
         {
             std::scoped_lock lock(mutex_);
@@ -374,13 +377,13 @@ private:
             start_time = machine_.current_time_ticks();
             memory_.write32(task + kTaskStateOffset, kTaskRun, cpu.pc);
             memory_.write32(task + kTaskCoreIndexOffset,
-                            machine_.current_core_id(), cpu.pc);
+                            core, cpu.pc);
         }
 
         const std::array<uint32_t, 2> arguments{data, size};
         return machine_.invoke_guest_callback(
             cpu, function, arguments,
-            [self, task, queue, start_time](CPUContext& caller,
+            [self, task, queue, start_time, core](CPUContext& caller,
                                             GuestMemory& memory,
                                             const CPUContext& callback_result) {
                 const uint32_t pc = caller.pc;
@@ -392,12 +395,18 @@ private:
                         queue + kQueueStateOffset, pc);
                     const uint32_t running = memory.read32(
                         queue + kQueueRunCountOffset, pc);
-                    const uint32_t done = memory.read32(
-                        queue + kQueueDoneCountOffset + 4, pc);
+                    uint64_t total_done = 0;
+                    uint32_t done = 0;
+                    for (uint32_t slot = 0; slot < 3; ++slot) {
+                        const uint32_t value = memory.read32(
+                            queue + kQueueDoneCountOffset + slot * 4, pc);
+                        total_done += value;
+                        if (slot == core) done = value;
+                    }
                     const uint32_t count = memory.read32(
                         queue + kQueueTaskCountOffset, pc);
                     if (task_state != kTaskRun || running == 0 ||
-                        done == std::numeric_limits<uint32_t>::max()) {
+                        total_done >= count) {
                         throw GuestFault("invalid MP task completion", task,
                                          kTaskSize, pc, MemoryAccess::write);
                     }
@@ -411,18 +420,18 @@ private:
                               pc);
                     memory.write32(queue + kQueueRunCountOffset, running - 1,
                                    pc);
-                    memory.write32(queue + kQueueDoneCountOffset + 4, done + 1,
+                    memory.write32(queue + kQueueDoneCountOffset + core * 4, done + 1,
                                    pc);
                     if (queue_state == kQueueStopping && running == 1) {
                         memory.write32(queue + kQueueStateOffset, kQueueStop,
                                        pc);
                     }
-                    if (count == done + 1) {
+                    if (count == total_done + 1) {
                         memory.write32(queue + kQueueStateOffset, kQueueDone,
                                        pc);
                     }
                 }
-                caller.gpr[3] = 1;
+                write_bool(caller, callback_result.gpr[3] != 0);
                 self->machine_.wake_waiters(queue);
                 return HleAction::return_to_lr;
             });

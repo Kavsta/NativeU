@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/cafe_coreinit.h"
+#include "runtime/cafe_time.h"
 #include "runtime/cafe_nfp.h"
 #include "runtime/cafe_olv.h"
 #include "runtime/cafe_filesystem.h"
@@ -18,6 +19,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace nwii::runtime {
@@ -74,6 +76,8 @@ public:
     void unpin_current_core();
     int32_t current_thread_priority() const;
     uint64_t current_time_ticks() const;
+    void start_display_clock();
+    void wait_for_vblank();
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
     bool return_from_callback();
@@ -150,6 +154,7 @@ private:
                                      GuestMemory& memory);
     void wake_elapsed_sleepers();
     void fire_due_alarms();
+    void sleep_current_until(uint64_t deadline);
     bool wake_earliest_sleeper();
     ExecutionStop scheduler_stop(StopCategory category, const char* reason,
                                  uint64_t instruction_count) const;
@@ -177,12 +182,16 @@ private:
     ExecutionImage& image_;
     std::filesystem::path code_root_;
     CafeCoreinit coreinit_;
+    std::optional<GuestClockTie> display_clock_;
+    uint64_t display_epoch_{};
     CafeNfp nfp_;
     CafeFilesystem filesystem_;
     CafeOlv olv_;
     CafeRuntime cafe_runtime_;
     Executor executor_;
     std::deque<Thread> threads_;
+    // Appends preserve addresses. Scheduling still uses deque order.
+    std::unordered_map<uint32_t, Thread*> live_threads_;
     // Cooperative mode only. Deque elements keep their address across
     // push_back. Retiring a guest thread never reuses its deque element.
     bool index_ready_{};

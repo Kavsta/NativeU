@@ -87,13 +87,16 @@ if(APPLE)
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit" "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
 endif()
 
-foreach(test IN ITEMS cafe_mp_tasks cafe_padscore dynamic_rpl rpl_blocks cafe_nfp cafe_zlib125 cafe_coreinit machine executor memory_fast scan_copy gx2_scan_convert latte_sample mp10_draw_cache mp10_scan mp10_texture mp10_pacing mp10_cutout)
+foreach(test IN ITEMS cafe_core_launch cafe_turn_budget cafe_mp_tasks cafe_padscore dynamic_rpl rpl_blocks cafe_nfp cafe_zlib125 cafe_coreinit machine executor memory_fast scan_copy gx2_scan_convert latte_sample mp10_draw_cache mp10_scan mp10_texture mp10_pacing mp10_cutout)
     mp10_files(source nWiiURuntime tests/${test}_test.cpp)
     add_executable(${test}_test ${source})
     target_link_libraries(${test}_test PRIVATE nwiiu_runtime)
     target_include_directories(${test}_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
     add_test(NAME ${test}_test COMMAND ${test}_test)
 endforeach()
+
+set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
+    ENVIRONMENT "NWIIU_HOST_THREADS=3")
 
 mp10_files(files nWiiURecomp
     src/native_generator.cpp

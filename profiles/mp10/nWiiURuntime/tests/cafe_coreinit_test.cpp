@@ -1,6 +1,7 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
 #include "runtime/cafe_abi.h"
+#include "runtime/cafe_time.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/machine.h"
 #include "test_support.h"
@@ -1539,15 +1540,42 @@ void test_os_create_alarm_initializes_guest_object() {
 
 void test_os_get_core_id_returns_emulated_main_core() {
     auto image = make_image();
-    image.imports.emplace(
-        kImportBase,
-        nwii::runtime::ImportTarget{"coreinit", "OSGetCoreId"});
+    constexpr uint32_t current = kImportBase;
+    constexpr uint32_t main = current + 4;
+    constexpr uint32_t is_main = current + 8;
+    constexpr uint32_t default_thread = current + 12;
+    constexpr uint32_t count = current + 16;
+    using nwii::runtime::ImportTarget;
+    image.imports.emplace(current, ImportTarget{"coreinit", "OSGetCoreId"});
+    image.imports.emplace(main, ImportTarget{"coreinit", "OSGetMainCoreId"});
+    image.imports.emplace(is_main, ImportTarget{"coreinit", "OSIsMainCore"});
+    image.imports.emplace(default_thread, ImportTarget{"coreinit", "OSGetDefaultThread"});
+    image.imports.emplace(count, ImportTarget{"coreinit", "OSGetCoreCount"});
     Machine machine(image);
-
-    const auto stop = invoke(machine, kImportBase);
-    test::require(stop.category == StopCategory::instruction_budget &&
-                      machine.main_context().gpr[3] == 1,
-                  "OSGetCoreId returns the emulated Cafe main core");
+    const auto query = [&](uint32_t address, uint32_t arg = 0) {
+        const auto stop = invoke(machine, address, {arg});
+        test::require(stop.category == StopCategory::instruction_budget,
+                      "core query returns normally");
+        return machine.main_context().gpr[3];
+    };
+    test::require(query(count) == 3, "Cafe core count is independent of the host");
+    test::require(query(current) == 1 && query(main) == 1 && query(is_main) == 1,
+                  "RPX starts on the advertised Cafe main core");
+    constexpr std::array<uint32_t, 3> defaults{
+        abi::kDefaultThreadCore0, abi::kMainThread, abi::kDefaultThreadCore2};
+    for (uint32_t core = 0; core < defaults.size(); ++core) {
+        const auto address = query(default_thread, core);
+        test::require(address == defaults[core] &&
+                          (image.memory.read8(address + abi::kOsThreadAttrOffset, 0) & 7) ==
+                              (1u << core),
+                      "default thread affinity matches its Cafe core");
+        // Exercise each scheduler slot between invocations, including a
+        // main thread running off the main core.
+        machine.set_thread_affinity(machine.main_thread_address(), 1u << core);
+        test::require(query(current) == core && query(main) == 1 &&
+                          query(is_main) == (core == 1),
+                      "main core is fixed, OSIsMainCore follows execution");
+    }
 }
 
 void test_interrupt_enable_state_round_trip() {
@@ -1946,10 +1974,10 @@ void test_auto_reset_event_wakes_one_waiter() {
         "woken event waiter returns without blocking again");
 }
 
-// tpnfp NWIIU_WAIT_TIMEOUT_ABI: OSWaitEventWithTimeout(OSEvent*, OSTime) and
+// tpnfp NWIIU_WAIT_TIMEOUT_ABI: OSWaitEventWithTimeout(OSEvent*, OSTimeNanoseconds) and
 // OSSwapAtomic64(u64*, u64) take their 64-bit argument in r5:r6 (EABI odd
 // register pair); r4 is caller scratch. The SDK's try-wait wrapper sets only
-// r5 = r6 = 0, so reading r4:r5 turned a poll into a (r4 << 32)-tick sleep
+// r5 = r6 = 0, so reading r4:r5 turned a poll into a (r4 << 32)-nanosecond sleep
 // when the caller happened to leave a nonzero value in r4.
 void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
     constexpr uint32_t init_event = kImportBase;
@@ -1980,16 +2008,23 @@ void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
                           machine.main_context().pc != wait_timeout &&
                           machine.coreinit().ticks() - before < 0x1000,
                       "timeout-0 poll with r4 = 1 returns FALSE at once");
-        // Timeout 100 ticks in r5:r6 (r4 garbage): a lone waiter times out
-        // after ~100 ticks, not after r4 << 32.
+        constexpr auto hz = abi::kBusClockSpeed / 4;
+        using nwii::runtime::event_wait_ticks;
+        static_assert(event_wait_ticks(-1, hz) == 0);
+        static_assert(event_wait_ticks(0, hz) == 0);
+        static_assert(event_wait_ticks(1, hz) == 1);
+        static_assert(event_wait_ticks(1'000'000, hz) == 62'157);
+        static_assert(event_wait_ticks(1'000'000'000, hz) == hz);
+        static_assert(event_wait_ticks(INT64_MAX, hz) > 500'000'000'000'000'000ull);
+        // One millisecond in r5:r6, with unrelated scratch in r4.
         const uint64_t start = machine.coreinit().ticks();
         machine.main_context().gpr[3] = 0xFFFFFFFFu;
-        invoke(machine, wait_timeout, {kData, 7, 0, 100});
+        invoke(machine, wait_timeout, {kData, 7, 0, 1'000'000});
         machine.run(4, 4);
         test::require(machine.main_context().gpr[3] == 0 &&
-                          machine.coreinit().ticks() - start >= 100 &&
-                          machine.coreinit().ticks() - start < 0x10000,
-                      "a 100-tick timeout in r5:r6 expires after ~100 ticks");
+                          machine.coreinit().ticks() - start >= 62'157 &&
+                          machine.coreinit().ticks() - start < 62'170,
+                      "one millisecond uses timer ticks and expires once");
         // A signalled event still returns TRUE whatever r4 holds.
         image.memory.write32(kData + abi::kEventValueOffset, 1, 0);
         invoke(machine, wait_timeout, {kData, 9, 0, 0});
@@ -2020,8 +2055,9 @@ void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
         invoke(machine, wait_timeout, {kData, 1, 0, 0});
         machine.run(4, 4);
         test::require(machine.main_context().gpr[3] == 0 &&
-                          machine.coreinit().ticks() - start >= (1ull << 32),
-                      "legacy: r4 = 1 turns the poll into a 2^32-tick wait");
+                          machine.coreinit().ticks() - start >= 266959061ull &&
+                          machine.coreinit().ticks() - start < 266959073ull,
+                      "legacy: r4 = 1 turns the poll into a 2^32-nanosecond wait");
     }
     unsetenv("NWIIU_WAIT_TIMEOUT_ABI");
 }

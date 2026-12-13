@@ -2,6 +2,7 @@
 #include "runtime/executor.h"
 #include "runtime/mp10_import_bindings.h"
 #include "runtime/ppc_semantics.h"
+#include "runtime/cafe_time.h"
 #include "test_support.h"
 
 #include <array>
@@ -2382,6 +2383,17 @@ void test_time_base_and_indexed_float_forms() {
     step_word(spr_form(4, 269, 371), cpu, image);
     test::require(cpu.gpr[3] == 0x9ABC0001 && cpu.gpr[4] == 0x12345678,
                   "mftb reads both halves of the guest time base");
+    {
+        int64_t ns = 0;
+        nwii::runtime::GuestClockTie tie([&] { return ns; }, [](int64_t) {});
+        tie.start(0x200000000ull);
+        nwii::runtime::GuestTimebaseScope scope(&tie);
+        ns += 1'000'000'000;
+        step_word(spr_form(3, 268, 371), cpu, image);
+        step_word(spr_form(4, 269, 371), cpu, image);
+        test::require(cpu.gpr[3] == 62'156'250 && cpu.gpr[4] == 2,
+                      "mftb uses the shared wall epoch for both halves");
+    }
 
     cpu.fpr[6] = {double_bits(4.0), double_bits(-8.0)};
     step_word(x_form(4, 6, 0, 6, 24), cpu, image);

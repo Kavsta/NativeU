@@ -3,6 +3,7 @@
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/swap_pacer.h"
+#include "runtime/cafe_time.h"
 #include "test_support.h"
 
 #include <array>
@@ -464,7 +465,39 @@ void test_vsync_grace_counts_each_vblank_once() {
                   "a sleep wait right after the slept-to vblank waits a whole vblank");
 }
 
+void test_cafe_timebase() {
+    using namespace nwii::runtime;
+    constexpr uint32_t hz = 62'156'250;
+    static_assert(next_vblank_tick(0, hz, 60) == 1'035'938);
+    static_assert(next_vblank_tick(1'035'937, hz, 60) == 1'035'938);
+    static_assert(next_vblank_tick(1'035'938, hz, 60) == 2'071'875);
+    static_assert(next_vblank_tick(hz - 1, hz, 60) == hz);
+    static_assert(next_vblank_tick(3ull * hz, hz, 30) == 3ull * hz + hz / 30);
+    uint64_t tick = 0;
+    for (unsigned n = 0; n < 60 * 3600; ++n) {
+        tick = next_vblank_tick(tick, hz, 60);
+    }
+    test::require(tick == 3600ull * hz, "fractional vblank ticks do not drift");
+    Fake fake;
+    GuestClockTie clock([&] { return fake.now; }, [&](int64_t n) { fake.now = n; });
+    {
+        GuestTimebaseScope scope(&clock);
+        test::require(GuestTimebaseScope::read(90) == 90, "unstarted timebase fallback");
+        clock.start(90);
+        fake.now += 1'000'000'000;
+        test::require(GuestTimebaseScope::read(500) == 90 + hz,
+                      "busy guest work is independent of elapsed time");
+        {
+            GuestTimebaseScope other(nullptr);
+            test::require(GuestTimebaseScope::read(123) == 123, "nested guest isolation");
+        }
+        test::require(GuestTimebaseScope::read(123) == 90 + hz, "outer clock restored");
+    }
+    test::require(GuestTimebaseScope::read(456) == 456, "timebase scope restored");
+}
+
 int main() {
+    test_cafe_timebase();
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
     test_explicit_30fps_cap_does_not_add_a_vblank();

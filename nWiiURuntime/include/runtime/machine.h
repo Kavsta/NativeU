@@ -22,6 +22,7 @@
 #include <set>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace nwii::runtime {
@@ -222,6 +223,8 @@ private:
     Executor executor_;
     NativeHookSession native_hooks_;
     std::deque<Thread> threads_;
+    // Appends preserve addresses. Scheduling still uses deque order.
+    std::unordered_map<uint32_t, Thread*> live_threads_;
     // Per host thread: in host-thread mode each host core thread runs its
     // own current Cafe thread. Cooperative mode only uses the main thread's.
     static thread_local Thread* current_;

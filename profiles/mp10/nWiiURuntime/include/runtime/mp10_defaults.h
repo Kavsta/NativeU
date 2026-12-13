@@ -14,6 +14,7 @@ inline void configure_mp10() {
                      "NWIIU_GPU_MERGE_PASSES", "NWIIU_TEX_SRGB", "NWIIU_SCAN_SRGB"}) {
         setenv(key, "1", 0);
     }
+    setenv("NWIIU_CORE_BUDGET", "1", 0);
     setenv("NWIIU_GPU_REUSE_BINDINGS", "1", 0);
     setenv("NWIIU_EVENT_COALESCE", "1", 0);
     setenv("NWIIU_VTX_INTERN", "1", 0);

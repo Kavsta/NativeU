@@ -108,6 +108,18 @@ void test_alarms(bool on) {
     test::require(coreinit.armed_alarm_count() == 0 &&
                       !coreinit.next_alarm_tick().has_value(),
                   "OSCancelAlarm disarms");
+    // Replace a later timer with an earlier one, then cancel the minimum.
+    invoke(machine, kPeriodic, {periodic, 0, 0, 5000, 0, 1000, kCallback});
+    test::require(coreinit.take_due_alarms(250).empty(), "no early callback");
+    invoke(machine, kPeriodic, {oneshot, 0, 0, 300, 0, 100, kCallback});
+    auto early = coreinit.take_due_alarms(300);
+    test::require(early.size() == 1 && early.front().alarm == oneshot,
+                  "inserting an earlier alarm invalidates the fast path");
+    invoke(machine, kCancel, {oneshot});
+    test::require(coreinit.next_alarm_tick() == 5000 &&
+                      coreinit.take_due_alarms(400).empty() &&
+                      coreinit.take_due_alarms(5000).size() == 1,
+                  "cancellation cannot hide or duplicate the next callback");
 }
 } // namespace
 

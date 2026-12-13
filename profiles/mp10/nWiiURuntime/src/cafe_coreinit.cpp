@@ -1,4 +1,6 @@
 #include "runtime/cafe_coreinit.h"
+#include "runtime/cafe_cores.h"
+#include "runtime/cafe_time.h"
 #include "runtime/cafe_mp_tasks.h"
 #include "runtime/env_cache.h"
 
@@ -309,14 +311,18 @@ void CafeCoreinit::arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
         return;
     }
     armed_alarms_.insert_or_assign(alarm, ArmedAlarm{next, period, callback});
+    alarm_check_tick_ = std::min(alarm_check_tick_, next);
 }
 
 std::vector<CafeCoreinit::DueAlarm> CafeCoreinit::take_due_alarms(
     uint64_t now) {
+    if (now < alarm_check_tick_) return {};
     std::vector<DueAlarm> due;
+    uint64_t earliest = UINT64_MAX;
     for (auto it = armed_alarms_.begin(); it != armed_alarms_.end();) {
         auto& [alarm, armed] = *it;
         if (armed.next > now) {
+            earliest = std::min(earliest, armed.next);
             ++it;
             continue;
         }
@@ -333,8 +339,10 @@ std::vector<CafeCoreinit::DueAlarm> CafeCoreinit::take_due_alarms(
             armed.next = now + armed.period;
         }
         abi::write_u64(memory_, alarm, abi::kAlarmNextFireOffset, armed.next, 0);
+        earliest = std::min(earliest, armed.next);
         ++it;
     }
+    alarm_check_tick_ = earliest;
     return due;
 }
 
@@ -2092,9 +2100,20 @@ HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
         return HleAction::return_to_lr;
     }
 
+    // A fresh unsignalled poll requires neither a clock sample nor a
+    // queue entry. A resumed waiter must keep its original deadline.
+    const bool fresh = deadline == state.timed_wait_deadlines.end();
+    uint64_t timeout = 0;
+    if (fresh) {
+        timeout = event_wait_ticks(static_cast<int64_t>(event_pair_argument(cpu)),
+                                   abi::kBusClockSpeed / 4);
+        if (timeout == 0) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        }
+    }
     const uint64_t now = machine_->current_time_ticks();
-    if (deadline != state.timed_wait_deadlines.end() &&
-        now >= deadline->second) {
+    if (!fresh && now >= deadline->second) {
         std::erase_if(state.waiters, [current](const MutexWaiter& waiter) {
             return waiter.thread == current;
         });
@@ -2105,14 +2124,7 @@ HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
         return HleAction::return_to_lr;
     }
 
-    uint64_t timeout = 0;
-    if (deadline == state.timed_wait_deadlines.end()) {
-        timeout = event_pair_argument(cpu);
-        if (static_cast<int64_t>(timeout) <= 0) {
-            cpu.gpr[3] = 0;
-            return HleAction::return_to_lr;
-        }
-        timeout = static_cast<uint64_t>(static_cast<int64_t>(timeout));
+    if (fresh) {
         state.timed_wait_deadlines.emplace(
             current,
             timeout > std::numeric_limits<uint64_t>::max() - now
@@ -3423,6 +3435,27 @@ runtime.register_handler(
             return HleAction::reschedule;
         });
     runtime.register_handler(
+        "coreinit", "OSGetCoreCount",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = kCafeCoreCount;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSGetMainCoreId",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = kCafeMainCore;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSIsMainCore",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (machine_ == nullptr) {
+                fault("core id requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+            }
+            cpu.gpr[3] = machine_->current_core_id() == kCafeMainCore;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "OSGetCoreId",
         [this](CPUContext& cpu, GuestMemory&) {
             if (machine_ == nullptr) {
@@ -3549,12 +3582,6 @@ runtime.register_handler(
             cpu.gpr[4] = static_cast<uint32_t>(old_value);
             return HleAction::return_to_lr;
         });
-runtime.register_handler(
-    "coreinit", "OSGetMainCoreId",
-    [](CPUContext& cpu, GuestMemory&) {
-        cpu.gpr[3] = 0;
-        return HleAction::return_to_lr;
-    });
     runtime.register_handler(
         "coreinit", "OSReadRegister16",
         [](CPUContext& cpu, GuestMemory&) {
@@ -3782,7 +3809,7 @@ runtime.register_handler(
         [](CPUContext& cpu, GuestMemory&) {
             switch (cpu.gpr[3]) {
             case 0: cpu.gpr[3] = abi::kDefaultThreadCore0; break;
-            case 1: cpu.gpr[3] = abi::kMainThread; break;
+            case kCafeMainCore: cpu.gpr[3] = abi::kMainThread; break;
             case 2: cpu.gpr[3] = abi::kDefaultThreadCore2; break;
             default: cpu.gpr[3] = 0; break;
             }

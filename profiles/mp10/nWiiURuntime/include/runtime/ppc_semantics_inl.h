@@ -2,6 +2,7 @@
 
 #include "runtime/ppc_semantics.h"
 #include "runtime/env_cache.h"
+#include "runtime/cafe_time.h"
 
 #include <array>
 #include <algorithm>
@@ -737,7 +738,8 @@ inline bool valid_time_base_register(uint32_t tbr) {
 }
 
 inline void mftb(CPUContext& cpu, uint32_t rt, uint32_t tbr) {
-    const uint64_t ticks = cpu.time_base_offset + cpu.instruction_count;
+    const uint64_t ticks = GuestTimebaseScope::read(
+        cpu.time_base_offset + cpu.instruction_count);
     cpu.gpr[rt] = static_cast<uint32_t>(tbr == 269 ? ticks >> 32 : ticks);
     cpu.pc += 4;
 }

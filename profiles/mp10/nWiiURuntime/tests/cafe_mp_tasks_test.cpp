@@ -138,9 +138,42 @@ void test_mp_task_queue_callback_and_timeout() {
                       image.memory.read32(queue + 4, 0) == 2,
                   "timed queue wait schedules and returns false at deadline");
 }
+
+void test_three_core_completion_and_callback_results() {
+    auto image = make_image();
+    // li r3,0 / blr and li r3,1 / blr
+    constexpr std::array<uint8_t, 16> callbacks{
+        0x38,0x60,0,0, 0x4e,0x80,0,0x20, 0x38,0x60,0,1, 0x4e,0x80,0,0x20};
+    image.memory.map(kCallback + 8, callbacks.size(), {true, false, true}, callbacks);
+    Machine machine(image);
+    constexpr uint32_t queue = kData, entries = kData + 0x80;
+    constexpr uint32_t fn[] = {kCallback + 8, kCallback + 16, kCallback};
+    constexpr uint32_t results[] = {0, 1, 0x1234};
+    invoke(machine, "MPInitTaskQ", {queue, entries, 3});
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t task = kData + 0x100 + i * 0x40;
+        invoke(machine, "MPInitTask", {task, fn[i], 0, 0});
+        invoke(machine, "MPEnqueTask", {queue, task});
+    }
+    invoke(machine, "MPStartTaskQ", {queue});
+    for (uint32_t i = 0; i < 3; ++i) {
+        machine.set_thread_affinity(machine.main_thread_address(), 1u << i);
+        invoke(machine, "MPDequeTask", {queue});
+        const auto task = machine.main_context().gpr[3];
+        const auto stop = invoke(machine, "MPRunTask", {task}, 3, 3);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          machine.main_context().gpr[3] == (results[i] != 0) &&
+                          image.memory.read32(task + 0x18, 0) == results[i] &&
+                          image.memory.read32(task + 0x1c, 0) == i &&
+                          image.memory.read32(queue + 0x14 + 4 * i, 0) == 1 &&
+                          image.memory.read32(queue + 4, 0) == (i == 2 ? 16u : 2u),
+                      "each core receives credit and only the final task ends the queue");
+    }
+}
 } // namespace
 
 int main() {
     test_mp_task_queue_callback_and_timeout();
+    test_three_core_completion_and_callback_results();
     return 0;
 }

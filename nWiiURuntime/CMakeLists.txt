@@ -356,6 +356,16 @@ target_link_libraries(heap_defer_test PRIVATE nwiiu_runtime)
 target_include_directories(heap_defer_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME heap_defer_test COMMAND heap_defer_test)
 
+add_executable(cafe_turn_budget_test tests/cafe_turn_budget_test.cpp)
+target_link_libraries(cafe_turn_budget_test PRIVATE nwiiu_runtime)
+add_test(NAME cafe_turn_budget_test COMMAND cafe_turn_budget_test)
+
+add_executable(cafe_core_launch_test tests/cafe_core_launch_test.cpp)
+target_link_libraries(cafe_core_launch_test PRIVATE nwiiu_runtime)
+add_test(NAME cafe_core_launch_test COMMAND cafe_core_launch_test)
+set_tests_properties(cafe_core_launch_test PROPERTIES TIMEOUT 10
+    ENVIRONMENT "NWIIU_HOST_THREADS=3")
+
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)

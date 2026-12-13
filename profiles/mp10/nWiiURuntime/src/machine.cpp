@@ -1,4 +1,6 @@
 #include "runtime/machine.h"
+#include "runtime/cafe_turn_budget.h"
+#include "runtime/cafe_cores.h"
 #include "runtime/wua_vfs.h"
 #include "runtime/env_cache.h"
 #include "runtime/mp10_import_bindings.h"
@@ -7,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
+#include <chrono>
+#include <thread>
 #include <atomic>
 #include <iostream>
 #include <limits>
@@ -58,6 +62,16 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         host_thread_count_ =
             value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
     }
+    if (const auto* option = std::getenv("NWIIU_GUEST_CLOCK");
+        host_thread_count_ == 0 && option && std::string_view(option) == "1") {
+        using Clock = std::chrono::steady_clock;
+        using Ns = std::chrono::nanoseconds;
+        display_clock_.emplace(
+            [] { return std::chrono::duration_cast<Ns>(
+                        Clock::now().time_since_epoch()).count(); },
+            [](int64_t ns) { std::this_thread::sleep_until(
+                                std::chrono::time_point<Clock, Ns>(Ns(ns))); });
+    }
     if (const char* mode = std::getenv("NWIIU_SCHED_INDEX");
         !host_thread_count_ && mode) {
         verify_index_ = std::string_view(mode) == "verify";
@@ -103,13 +117,14 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         // Cafe starts the RPX entry point on core 1. Letting the main thread
         // migrate to core 0 or 2 breaks core-mask rendezvous: guest code uses
         // the logical core ID as its rendezvous slot.
-        {main, coreinit_.main_thread_address(), 16, ThreadState::ready, 2, 0,
-         enqueue_sequence_++});
+        {main, coreinit_.main_thread_address(), 16, ThreadState::ready,
+         kCafeMainAffinity, 0, enqueue_sequence_++});
+    live_threads_.emplace(threads_.back().address, &threads_.back());
     if (index_ready_) ready_.push_back(&threads_.back());
     coreinit_.initialize_thread(coreinit_.main_thread_address(), 1, 16,
                                 image_.stack_top, image_.stack_base);
     abi::write_u8(image_.memory, coreinit_.main_thread_address(),
-                  abi::kOsThreadAttrOffset, 2, 0);
+                  abi::kOsThreadAttrOffset, kCafeMainAffinity, 0);
 
     const auto add_default_thread = [&](uint32_t address, uint8_t core,
                                         uint32_t stack_bottom,
@@ -119,6 +134,10 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         }
         coreinit_.initialize_thread(address, 0x8000, 16, stack_top,
                                     stack_bottom);
+        // Match the guest-visible affinity to the suspended scheduler slot.
+        const auto affinity = static_cast<uint8_t>(1u << core);
+        abi::write_u8(image_.memory, address, abi::kOsThreadAttrOffset,
+                      affinity, 0);
         coreinit_.set_thread_state(address, 0);
         CPUContext context;
         initialize_cpu(image_, context);
@@ -127,8 +146,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         context.gpr[1] = (stack_top & ~uint32_t{7}) - 8;
         context.gpr[2] = main.gpr[2];
         context.gpr[13] = main.gpr[13];
-        add_suspended_thread(address, std::move(context), 16,
-                             static_cast<uint8_t>(1u << core));
+        add_suspended_thread(address, std::move(context), 16, affinity);
     };
     add_default_thread(abi::kDefaultThreadCore0, 0,
                        abi::kDefaultThreadCore0StackBottom,
@@ -156,6 +174,7 @@ uint32_t Machine::add_thread(CPUContext context, int32_t priority) {
     const uint32_t address = abi::kSecondThread;
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::ready, 7, 0, enqueue_sequence_++});
+    live_threads_.emplace(threads_.back().address, &threads_.back());
     if (index_ready_) ready_.push_back(&threads_.back());
     coreinit_.initialize_thread(address, 2, priority,
                                 threads_.back().cpu.gpr[1], 0);
@@ -174,16 +193,11 @@ void Machine::add_suspended_thread(uint32_t address, CPUContext context,
     }
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::suspended, affinity, 0, 0});
+    live_threads_.emplace(threads_.back().address, &threads_.back());
 }
 
 bool Machine::has_thread(uint32_t address) const {
-    const auto found = std::find_if(
-        threads_.rbegin(), threads_.rend(),
-        [address](const Thread& candidate) {
-            return candidate.address == address &&
-                   candidate.state != ThreadState::retired;
-        });
-    return found != threads_.rend();
+    return live_threads_.contains(address);
 }
 void Machine::set_thread_affinity(uint32_t thread_address, uint8_t affinity) {
     thread(thread_address).affinity = affinity & 7;
@@ -210,6 +224,8 @@ bool Machine::retire_terminated_thread(uint32_t thread_address) {
     // address after the exit HLE returned. Marking it retired makes that
     // worker skip requeueing it; a subsequent create appends a new generation.
     if (index_ready_) std::erase(ready_, &terminated);
+    // A recreated OSThread at this address must get its own context.
+    live_threads_.erase(thread_address);
     terminated.state = ThreadState::retired;
     terminated.wait_object = 0;
     terminated.wake_tick = 0;
@@ -258,29 +274,19 @@ void Machine::dump_threads(std::ostream& output) const {
 }
 
 Machine::Thread& Machine::thread(uint32_t address) {
-    const auto found = std::find_if(
-        threads_.rbegin(), threads_.rend(),
-        [address](const Thread& candidate) {
-            return candidate.address == address &&
-                   candidate.state != ThreadState::retired;
-        });
-    if (found == threads_.rend()) {
+    const auto found = live_threads_.find(address);
+    if (found == live_threads_.end()) {
         throw std::invalid_argument("unknown Cafe thread");
     }
-    return *found;
+    return *found->second;
 }
 
 const Machine::Thread& Machine::thread(uint32_t address) const {
-    const auto found = std::find_if(
-        threads_.rbegin(), threads_.rend(),
-        [address](const Thread& candidate) {
-            return candidate.address == address &&
-                   candidate.state != ThreadState::retired;
-        });
-    if (found == threads_.rend()) {
+    const auto found = live_threads_.find(address);
+    if (found == live_threads_.end()) {
         throw std::invalid_argument("unknown Cafe thread");
     }
-    return *found;
+    return *found->second;
 }
 
 CPUContext& Machine::context(uint32_t thread_address) {
@@ -768,6 +774,10 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     if (!coop_guest_thread_ && cafe_runtime_.gx2().async_render()) {
         return run_coop_async(global_instruction_budget, quantum);
     }
+    const GuestTimebaseScope clock_scope(display_clock_ ? &*display_clock_ : nullptr);
+    const char* carry = NWII_CACHED_GETENV("NWIIU_CORE_BUDGET");
+    const bool share_budget = carry && std::string_view(carry) == "1";
+    CafeTurnBudget turns;
     uint64_t executed = 0;
     const bool sync_trace = NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
     constexpr std::array<uint32_t, 12> sync_watch_addresses{
@@ -813,7 +823,13 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                 (thread(owner).state != ThreadState::ready &&
                  thread(owner).state != ThreadState::running);
             if (owner_blocked) {
+                const auto displaced_core = current_core_;
                 if (auto* callback_thread = select_ready(owner)) {
+                    if (share_budget && current_ != callback_thread &&
+                        current_->affinity == (1u << displaced_core) &&
+                        !pinned_threads_[displaced_core]) {
+                        turns.displaced(displaced_core, current_->address);
+                    }
                     current_ = callback_thread;
                     begin_callback(*current_);
                 }
@@ -827,7 +843,11 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         last_active_thread_ = current_->address;
 
         const uint64_t remaining = global_instruction_budget - executed;
-        const uint64_t allowance = std::min(quantum, remaining);
+        const auto core = current_core_;
+        const bool eligible = share_budget && current_->affinity == (1u << core) &&
+                           !pinned_threads_[core] && current_->address != callback_thread_address_;
+        const uint64_t allowance = turns.allowance(
+            core, current_->address, quantum, remaining, eligible);
         const uint64_t before = current_->cpu.instruction_count;
         slice_start_instruction_count_ = before;
         current_->cpu.time_base_offset = coreinit_.ticks() - before;
@@ -839,8 +859,16 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             ? import_bindings->run_slice(current_->cpu, endpoint, current_->address)
             : executor_.run_slice(current_->cpu, endpoint, current_->address);
         const uint64_t delta = current_->cpu.instruction_count - before;
+        if (eligible && slice.category == SliceCategory::reschedule) {
+            turns.rescheduled(core, current_->address, delta, quantum);
+        }
         executed += delta;
-        coreinit_.advance_ticks(delta);
+        if (display_clock_ && display_clock_->started()) {
+            const auto wall = display_clock_->target_ticks();
+            if (wall > coreinit_.ticks()) coreinit_.advance_ticks(wall - coreinit_.ticks());
+        } else {
+            coreinit_.advance_ticks(delta);
+        }
 
         if (sync_trace) {
             static uint32_t last_sync_method_sample =
@@ -910,7 +938,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         {
             static const bool idle_skip =
                 NWII_CACHED_GETENV("NWIIU_IDLE_SKIP") != nullptr;
-            if (idle_skip) {
+            if (idle_skip && !(display_clock_ && display_clock_->started())) {
                 static uint32_t spin_streak = 0;
                 if (slice.category == SliceCategory::reschedule && delta < 600) {
                     uint32_t live = 0;
@@ -996,7 +1024,27 @@ int32_t Machine::current_thread_priority() const {
     return current_->priority;
 }
 
+void Machine::start_display_clock() {
+    if (display_clock_ && !display_clock_->started()) {
+        display_epoch_ = current_time_ticks();
+        display_clock_->start(display_epoch_);
+    }
+}
+
+void Machine::wait_for_vblank() {
+    if (!display_clock_ || !display_clock_->started()) {
+        sleep_current(abi::kTimerClockSpeed / 60);
+        return;
+    }
+    // All waiters share the same grid, independent of presentation speed.
+    const uint64_t now = current_time_ticks();
+    const uint64_t deadline = display_epoch_ +
+        next_vblank_tick(now - display_epoch_, abi::kTimerClockSpeed, 60);
+    sleep_current_until(deadline);
+}
+
 uint64_t Machine::current_time_ticks() const {
+    if (display_clock_ && display_clock_->started()) return display_clock_->target_ticks();
     if (current_ == nullptr) {
         return coreinit_.ticks();
     }
@@ -1031,12 +1079,10 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
 
 bool Machine::is_waiting_on(uint32_t thread_address,
                             uint32_t wait_object) const {
-    if (!has_thread(thread_address)) {
-        return false;
-    }
-    const auto& waiting = thread(thread_address);
-    return waiting.state == ThreadState::waiting &&
-           waiting.wait_object == wait_object;
+    const auto found = live_threads_.find(thread_address);
+    return found != live_threads_.end() &&
+           found->second->state == ThreadState::waiting &&
+           found->second->wait_object == wait_object;
 }
 
 void Machine::exit_current(int32_t value) {
@@ -1105,13 +1151,17 @@ void Machine::wake_waiters(uint32_t wait_object) {
 }
 
 void Machine::sleep_current(uint64_t delta_ticks) {
+    sleep_current_until(current_time_ticks() + delta_ticks);
+}
+
+void Machine::sleep_current_until(uint64_t deadline) {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");
     }
     current_->state = ThreadState::waiting;
     current_->wait_object = 0;
     current_->sleeping = true;
-    current_->wake_tick = current_time_ticks() + delta_ticks;
+    current_->wake_tick = deadline;
     track_sleep(current_->wake_tick);
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
 }
@@ -1158,6 +1208,18 @@ bool Machine::wake_earliest_sleeper() {
     }
     if (earliest == nullptr) {
         return false;
+    }
+    if (display_clock_ && display_clock_->started()) {
+        uint64_t deadline = earliest->wake_tick;
+        if (CafeCoreinit::alarm_fire_enabled()) {
+            if (const auto alarm = coreinit_.next_alarm_tick()) {
+                deadline = std::min(deadline, *alarm);
+            }
+        }
+        display_clock_->idle_to(coreinit_.ticks(), deadline);
+        const auto now = display_clock_->target_ticks();
+        if (now > coreinit_.ticks()) coreinit_.advance_ticks(now - coreinit_.ticks());
+        return true; // Recheck all sleepers and alarms after the host wait.
     }
     if (earliest->wake_tick > coreinit_.ticks()) {
         coreinit_.advance_ticks(earliest->wake_tick - coreinit_.ticks());

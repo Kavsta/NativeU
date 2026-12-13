@@ -9,6 +9,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/cafe_cores.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_context_regs.h"
 #include "runtime/gx2_depth_array.h"
@@ -1819,7 +1820,7 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
         static_cast<uint32_t>(stack_base - base);
 
     pending.initialized = true;
-    pending.main_core_id = 1;
+    pending.main_core_id = kCafeMainCore;
     pending.events_initialized = true;
     pending.flip_callback_installed = true;
     pending.command_buffer_pool_initialized = true;
@@ -3688,7 +3689,10 @@ runtime.register_handler(
             // Paced: the host vblank wait above was the sleep and guest time
             // follows wall, so just yield (no extra virtual 1/60 s).
             if (pacer == nullptr || clock_tie_ == nullptr) {
-                machine_->sleep_current(abi::kBusClockSpeed / 60);
+                // The guest scheduler measures timebase ticks. The bus
+                // runs four times faster than that counter.
+                constexpr uint64_t timer_hz = abi::kBusClockSpeed / 4;
+                machine_->sleep_current(timer_hz / 60);
             }
             cpu.pc = cpu.lr;
             return HleAction::reschedule;
