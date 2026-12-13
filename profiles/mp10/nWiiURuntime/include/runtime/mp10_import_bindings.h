@@ -1,9 +1,8 @@
 #pragma once
 
-#include "runtime/executor.h"
+#include "runtime/import_cache.h"
 
 #include <array>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -12,15 +11,10 @@
 
 namespace nwii::runtime {
 
-struct ImportBinding {
-    uint32_t pc;
-    const ImportTarget* target;
-    const HleHandler* handler;
-};
-
-template <size_t SlotCount, unsigned AddressShift>
-class ImportBindingCache {
-    static_assert(SlotCount >= 64 && std::has_single_bit(SlotCount));
+// Short standalone calls use a validity bitmap to avoid initialising a full
+// table for every quantum. Scheduled execution reuses the shared cache.
+class SliceImportCache {
+    static constexpr size_t SlotCount = 64;
 
 public:
     const ImportBinding* lookup(
@@ -31,25 +25,15 @@ public:
         if (import_count_ != imports.size()) [[unlikely]] {
             import_count_ = imports.size();
             gap_end_ = 0;
-            valid_.fill(0);
+            valid_ = 0;
         }
         if (pc >= gap_begin_ && pc < gap_end_) return nullptr;
 
-        uint32_t key = pc >> AddressShift;
-        if constexpr (SlotCount > 64) {
-            // Mix in the import arena so two modules' stub offsets can coexist.
-            key ^= pc >> 16;
-        }
+        const auto key = pc >> 2;
         const size_t slot = key & (SlotCount - 1);
-        auto& valid = valid_[slot / 64];
-        const uint64_t bit = uint64_t{1} << (slot % 64);
+        const uint64_t bit = uint64_t{1} << slot;
         auto& binding = bindings_[slot];
-        if ((valid & bit) && binding.pc == pc) {
-            if constexpr (SlotCount == 64) return &binding;
-            if (binding.handler != nullptr || binding.target->guest_target != 0) {
-                return &binding;
-            }
-        }
+        if ((valid_ & bit) && binding.pc == pc) return &binding;
 
         const auto target = imports.lower_bound(pc);
         if (target == imports.end() || target->first != pc) {
@@ -59,32 +43,25 @@ public:
             return nullptr;
         }
 
-        if constexpr (SlotCount > 64) {
-            if (target->second.guest_target != 0) {
-                binding = {pc, &target->second, nullptr};
-                valid |= bit;
-                return &binding;
-            }
-        }
         const auto handler = handlers.find(pc);
         binding = {pc, &target->second,
                    handler == handlers.end() ? nullptr : &handler->second};
         // Registering a handler for an existing import need not grow imports.
-        if (binding.handler != nullptr) valid |= bit;
-        else valid &= ~bit;
+        if (binding.handler != nullptr) valid_ |= bit;
+        else valid_ &= ~bit;
         return &binding;
     }
 
 private:
     uint64_t gap_begin_{}, gap_end_{};
     size_t import_count_{};
-    std::array<uint64_t, SlotCount / 64> valid_{};
+    uint64_t valid_{};
     std::array<ImportBinding, SlotCount> bindings_;
 };
 
 class Mp10ImportBindings {
 public:
-    using Cache = ImportBindingCache<256, 3>;
+    using Cache = ImportCache<512, 3>;
 
     explicit Mp10ImportBindings(Executor& executor) : executor_(executor) {}
     Mp10ImportBindings(const Mp10ImportBindings&) = delete;

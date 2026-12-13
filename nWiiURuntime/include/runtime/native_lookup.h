@@ -21,9 +21,11 @@ template<class Pages, class Entry>
 inline Entry* next_aligned_native(const Pages& pages, uint32_t previous,
                                   Entry* slot, uint32_t pc) {
     if ((previous ^ pc) >= 0x10000u) return aligned_native(pages, pc);
-    const auto delta = static_cast<int32_t>(pc & 0xffffu) -
-                       static_cast<int32_t>(previous & 0xffffu);
-    auto* next = slot + delta / 4;
+    // Same page and word-aligned: the signed byte distance fits in 17
+    // bits and is exactly divisible by four. Subtract unsigned PCs first
+    // so even addresses near 0xffffffff wrap safely on a backward edge.
+    const auto bytes = static_cast<int32_t>(pc - previous);
+    auto* next = slot + (bytes >> 2);
     return next->instruction_count ? next : nullptr;
 }
 

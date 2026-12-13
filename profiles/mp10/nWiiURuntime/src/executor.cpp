@@ -1945,7 +1945,7 @@ ExecutionSlice Executor::run_slice(
     };
     // Only the cooperative scheduler supplies cache storage across slices.
     auto* const run_bindings = Mp10ImportBindings::take(*this);
-    ImportBindingCache<64, 2> slice_bindings;
+    SliceImportCache slice_bindings;
     const auto lookup = [&](uint32_t pc) -> const ImportBinding* {
         return run_bindings != nullptr
             ? run_bindings->lookup(pc, image_.imports, hle_handlers_)
@@ -1957,6 +1957,8 @@ ExecutionSlice Executor::run_slice(
         const char* value = std::getenv("NWIIU_FAST_DISPATCH");
         return value && std::string_view(value) == "1";
     }();
+    static const bool import_trace =
+        NWII_CACHED_GETENV("NWIIU_IMPORT_TRACE") != nullptr;
     const bool fast_run = fast_dispatch && !guest_profile &&
                           chain_enabled && !observe_dispatch;
     while (true) {
@@ -2003,18 +2005,49 @@ ExecutionSlice Executor::run_slice(
                            !range_has_patch(cpu.pc, static_cast<uint32_t>(
                                                         native->instruction_count))) {
                         const uint32_t previous = cpu.pc;
+                        // Keep the validated target only for this invocation.
+                        const auto thunk = native->thunk;
                         ++counts.dispatches;
                         cpu.current_instruction.reset();
                         cpu.native_instruction_endpoint = absolute_instruction_endpoint;
                         cpu.native_executor = this;
                         cpu.native_chain = true;
-                        native->thunk(cpu, image_.memory);
+                        thunk(cpu, image_.memory);
                         if (!cpu.running || (cpu.pc & 3u) ||
                             cpu.instruction_count >= absolute_instruction_endpoint) {
                             redispatch = true;
                             break;
                         }
                         native = next_aligned_native(native_pages_, previous, native, cpu.pc);
+                        // A native-to-host edge often returns straight to a
+                        // native block. Never cross a diagnostic, HLE gate
+                        // or guest redirect. The ordinary path handles those.
+                        if (!native && run_bindings && !trace_enabled_ && !hle_gate_ &&
+                            !import_trace) {
+                            const auto* call = run_bindings->lookup(
+                                cpu.pc, image_.imports, hle_handlers_);
+                            if (call && call->handler && !call->target->guest_target) {
+                                cpu.current_instruction.reset();
+                                const auto action = (*call->handler)(cpu, image_.memory);
+                                if (!cpu.running || action == HleAction::exit) {
+                                    cpu.running = false;
+                                    redispatch = true;
+                                    break;
+                                }
+                                if (action != HleAction::return_to_lr)
+                                    return {SliceCategory::reschedule, std::nullopt};
+                                // Read the live LR and reload the native slot.
+                                // A host call can change both, install patches
+                                // or enable tracing before returning.
+                                cpu.pc = cpu.lr;
+                                if ((cpu.pc & 3u) || cpu.instruction_count >=
+                                                        absolute_instruction_endpoint) {
+                                    redispatch = true;
+                                    break;
+                                }
+                                native = aligned_native(native_pages_, cpu.pc);
+                            }
+                        }
                         if (!native || native->instruction_count >
                                            absolute_instruction_endpoint - cpu.instruction_count)
                             break;
@@ -2125,6 +2158,7 @@ ExecutionSlice Executor::run_slice(
                     }
                 }
             } catch (const ChangedRplBlock&) {
+                if (!native) throw;
                 // Dynamic modules run under the cooperative scheduler.
                 // Retry at the same PC with normal interpreter accounting.
                 if (guest_profile != nullptr) {
@@ -2251,8 +2285,6 @@ ExecutionSlice Executor::run_slice(
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
             {
-                static const bool import_trace =
-                    NWII_CACHED_GETENV("NWIIU_IMPORT_TRACE") != nullptr;
                 if (import_trace) {
                     struct Counts {
                         std::unordered_map<std::string, uint64_t> map;

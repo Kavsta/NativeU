@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/executor.h"
+#include "runtime/import_cache.h"
 #include "runtime/patch_guard.h"
 #include "runtime/ppc_semantics.h"
 #include "test_support.h"
@@ -570,6 +571,38 @@ void test_stops_and_failed_instruction_accounting() {
                           stop.history[0] == kCode,
                       "unaligned branch hard stop retains and traces word");
     }
+}
+
+void test_import_cache() {
+    using namespace nwii::runtime;
+    ImportCache<8, 3> cache;
+    std::map<uint32_t, ImportTarget> imports;
+    std::map<uint32_t, HleHandler> handlers;
+    const auto lookup = [&](uint32_t pc) {
+        return cache.lookup(pc, imports, handlers, 7);
+    };
+    test::require(!lookup(0) && !lookup(UINT32_MAX), "initial gap spans all guest addresses");
+    imports.emplace(kImport, ImportTarget{"library", "late"});
+    const auto* late = lookup(kImport);
+    test::require(late && !late->handler, "late registration splits a cached gap");
+    handlers.emplace(kImport, [](CPUContext&, GuestMemory&) { return HleAction::exit; });
+    test::require(lookup(kImport)->handler == &handlers.at(kImport),
+                  "handler growth invalidates unresolved imports");
+    for (uint32_t pc : {kImport + 64, kImport + 4, UINT32_MAX, 0u}) {
+        imports.emplace(pc, ImportTarget{"other", "alias"});
+    }
+    for (uint32_t pc : {kImport, kImport + 64, kImport, kImport + 4, UINT32_MAX, 0u}) {
+        const auto* hit = lookup(pc);
+        test::require(hit && hit->target == &imports.at(pc), "full PC survives cache collisions");
+    }
+    test::require(!lookup(1) && !lookup(UINT32_MAX - 1), "gap ends exclude live imports");
+    auto others = imports;
+    auto other_handlers = handlers;
+    test::require(lookup(kImport)->handler == &handlers.at(kImport), "warm first owner");
+    const auto* switched = cache.lookup(kImport, others, other_handlers, 8);
+    test::require(switched && switched->target == &others.at(kImport) &&
+                      switched->handler == &other_handlers.at(kImport),
+                  "equal map sizes do not leak bindings across executors");
 }
 
 void test_missing_and_registered_hle_dispatch() {
@@ -2265,6 +2298,7 @@ int main() {
     test_crxor_condition_register_logic();
     test_branch_override();
     test_stops_and_failed_instruction_accounting();
+    test_import_cache();
     test_missing_and_registered_hle_dispatch();
     test_slice_boundaries();
     test_dispatch_precedence_and_native_thunks();

@@ -1,5 +1,6 @@
 #include "runtime/executor.h"
 #include "runtime/native_lookup.h"
+#include "runtime/import_cache.h"
 #include "runtime/exec_profile.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
@@ -263,28 +264,10 @@ void Executor::register_hle(uint32_t address, HleHandler handler) {
 // any registration invalidates every slot, misses included.
 void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
                                     const HleHandler*& handler) const {
-    struct Slot {
-        uint64_t owner = 0;  // Executor::import_cache_id_
-        uint32_t pc = 1;  // never a guest pc (pcs are word aligned)
-        size_t imports = 0, handlers = 0;
-        const ImportTarget* import = nullptr;
-        const HleHandler* handler = nullptr;
-    };
-    static thread_local std::array<Slot, 1024> slots;
-    Slot& slot = slots[(pc >> 2) & (slots.size() - 1)];
-    const size_t imports = image_.imports.size();
-    const size_t handlers = hle_handlers_.size();
-    if (slot.owner != import_cache_id_ || slot.pc != pc || slot.imports != imports ||
-        slot.handlers != handlers) {
-        slot = Slot{import_cache_id_, pc, imports, handlers, nullptr, nullptr};
-        if (const auto found = image_.imports.find(pc); found != image_.imports.end()) {
-            slot.import = &found->second;
-            if (const auto h = hle_handlers_.find(pc); h != hle_handlers_.end())
-                slot.handler = &h->second;
-        }
-    }
-    import = slot.import;
-    handler = slot.handler;
+    static thread_local ImportCache<1024, 2> cache;
+    const auto* binding = cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
+    import = binding ? binding->target : nullptr;
+    handler = binding ? binding->handler : nullptr;
 }
 
 size_t Executor::trace_enter(uint32_t address, uint32_t thread_id,

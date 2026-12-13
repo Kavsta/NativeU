@@ -676,6 +676,65 @@ void test_dynamic_import_dispatch() {
                   "colliding import slots resolve by full address");
 }
 
+void test_native_import_resume() {
+    using namespace nwii::runtime;
+    struct Gate final : HleGate {
+        unsigned enters{}, leaves{};
+        void enter() override { ++enters; }
+        void leave() override { ++leaves; }
+    } gate;
+    ExecutionImage image;
+    image.imports.emplace(kImport, ImportTarget{"lib", "test"});
+    Executor executor(image);
+    Mp10ImportBindings bindings(executor);
+    unsigned calls = 0;
+    HleAction result = HleAction::return_to_lr;
+    executor.register_native(kCode, 1, [](CPUContext& c, GuestMemory&) {
+        ppc::trace_instruction(c, 0x60000000);
+        c.pc = kImport;
+        c.lr = kCode;
+    });
+    executor.register_native(kCode + 4, 1, [](CPUContext& c, GuestMemory&) {
+        ++c.gpr[9];
+        ++c.instruction_count;
+        c.pc = kCode + 8;
+    });
+    executor.register_hle(kImport, [&](CPUContext& c, GuestMemory&) {
+        ++calls;
+        test::require(!c.current_instruction && c.pc == kImport, "host call PC and instruction");
+        c.lr = kCode + 4;
+        return result;
+    });
+    CPUContext c;
+    c.pc = kCode;
+    auto stop = bindings.run_slice(c, 1, 0);
+    test::require(stop.category == SliceCategory::quantum && calls == 0 && c.pc == kImport,
+                  "budget boundary before host entry");
+    for (bool gated : {false, true}) {
+        executor.set_hle_gate(gated ? &gate : nullptr);
+        c = CPUContext{};
+        c.pc = kCode;
+        stop = bindings.run_slice(c, 2, 0);
+        test::require(stop.category == SliceCategory::quantum && c.pc == kCode + 8 &&
+                          c.gpr[9] == 1 && calls == (gated ? 2u : 1u),
+                      "use the live return address exactly once");
+    }
+    test::require(gate.enters == 1 && gate.leaves == 1, "gate protects the host call");
+    executor.set_hle_gate(nullptr);
+    for (auto action : {HleAction::guest_call, HleAction::reschedule, HleAction::exit}) {
+        c = CPUContext{};
+        c.pc = kCode;
+        result = action;
+        stop = bindings.run_slice(c, 2, 0);
+        test::require(c.pc == kImport && c.gpr[9] == 0 &&
+                          (action == HleAction::exit
+                               ? stop.terminal && stop.terminal->category == StopCategory::guest_exit
+                               : stop.category == SliceCategory::reschedule),
+                      "non-returning host action preserves the import PC");
+    }
+    test::require(calls == 5, "no host call was replayed");
+}
+
 void test_cooperative_import_bindings_across_slices() {
     using nwii::runtime::ImportTarget;
     using nwii::runtime::Mp10ImportBindings;
@@ -901,6 +960,33 @@ void test_patch_published_inside_native_run() {
 }
 
 void test_dispatch_precedence_and_native_thunks() {
+    {
+        // Exercise the largest backward jump within the final 64 KiB page.
+        // Rebinding between slices must take effect on the very next edge.
+        constexpr uint32_t low = 0xffff0000u;
+        constexpr uint32_t high = 0xfffffffcu;
+        ExecutionImage image;
+        Executor executor(image);
+        CPUContext cpu;
+        cpu.pc = low;
+        executor.register_native(low, 1, [](CPUContext& c, nwii::runtime::GuestMemory&) {
+            ++c.instruction_count;
+            c.pc = high;
+        });
+        executor.register_native(high, 1, [](CPUContext& c, nwii::runtime::GuestMemory&) {
+            ++c.instruction_count;
+            c.pc = low;
+        });
+        const auto pause = executor.run(cpu, 1);
+        test::require(pause.category == StopCategory::instruction_budget && cpu.pc == high,
+                      "stop before executing the last aligned slot");
+        executor.register_native(low, 1, native_exit);
+        const auto stop = executor.run(cpu, 3);
+        test::require(stop.category == StopCategory::guest_exit &&
+                      cpu.gpr[4] == 0xDEADBEEF && cpu.instruction_count == 3 &&
+                      executor.native_dispatch_count() == 3,
+                      "backward same-page jump sees the rebound destination");
+    }
     {
         auto image = make_image({0x60000000, 0x38600007, 0x60000000});
         CPUContext cpu;
@@ -2508,6 +2594,7 @@ int main() {
     test_stops_and_failed_instruction_accounting();
     test_missing_and_registered_hle_dispatch();
     test_dynamic_import_dispatch();
+    test_native_import_resume();
     test_cooperative_import_bindings_across_slices();
     test_interpreted_pages();
     test_slice_boundaries();
