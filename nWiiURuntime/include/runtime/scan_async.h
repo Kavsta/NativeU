@@ -114,6 +114,21 @@ bool scan_async_resolve_oldest(ScanAsyncRing<N>& ring, bool wait, Ready&& ready,
     return true;
 }
 
+// When the latest copy sometimes finishes before present and sometimes
+// after, draining everything ready alternates skipped and repeated images.
+// Hold only the newest submission from this swap. Older copies may still
+// become ready after acquisition. A swap with no new copy can show the last
+// image, and explicit drains always bypass this presentation policy.
+template <std::size_t N, class Ready, class Resolve>
+void scan_async_present(ScanAsyncRing<N>& ring, uint64_t& previous_submit,
+                        bool defer_latest, Ready&& ready, Resolve&& resolve) {
+    const bool hold = defer_latest && ring.submits() != previous_submit;
+    previous_submit = ring.submits();
+    while (ring.in_flight() > (hold ? 1u : 0u) &&
+           scan_async_resolve_oldest(ring, false, ready, resolve)) {
+    }
+}
+
 // Waits for and resolves every in-flight slot, oldest first (frame dumps,
 // shutdown, any synchronous scan writer).
 template <std::size_t N, class Ready, class Resolve>

@@ -18,6 +18,7 @@ inline void configure_mp10() {
     setenv("NWIIU_GPU_REUSE_BINDINGS", "1", 0);
     setenv("NWIIU_EVENT_COALESCE", "1", 0);
     setenv("NWIIU_VTX_INTERN", "1", 0);
+    setenv("NWIIU_SCAN_DEFER_LATEST", "1", 0);
     setenv("NWIIU_SCAN_SKIP_DRC", "1", 0);
     setenv("NWIIU_BATCH_FLUSH", "96", 0);
     setenv("NWIIU_WINDOW_TITLE", "Mario Party 10", 0);

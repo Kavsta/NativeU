@@ -10,6 +10,45 @@
 namespace {
 using namespace nwii::runtime;
 
+void test_present_sequence() {
+    ScanAsyncRing<2> ring;
+    uint64_t previous = 0;
+    uint64_t blocked = 0;
+    std::vector<uint64_t> shown;
+    bool done = true;
+    auto ready = [&](size_t) { return done; };
+    auto resolve = [&](size_t) { shown.push_back(ring.resolves() + 1); };
+    auto submit = [&] {
+        scan_async_acquire(ring, blocked, ready, resolve);
+        ring.submitted();
+    };
+    auto present = [&] { scan_async_present(ring, previous, true, ready, resolve); };
+    submit();
+    scan_async_drain(ring, ready, resolve);
+    present();
+    test::require(shown.size() == 1, "first frame available immediately");
+    for (int i = 2; i <= 10; ++i) {
+        done = true;
+        submit();
+        done = i % 2 == 0;
+        present();
+        test::require(shown.back() == i - 1 && ring.lag() == 1, "stable scan sequence");
+    }
+    present();
+    test::require(shown.back() == 10 && ring.empty(), "last image without another copy");
+    done = false;
+    submit();
+    submit();
+    present();
+    test::require(shown.back() == 10, "do not wait on unfinished readback");
+    done = true;
+    scan_async_present(ring, previous, false, ready, resolve);
+    test::require(shown.back() == 12 && blocked == 0, "drain ready slots in order");
+    submit();
+    scan_async_present(ring, previous, false, ready, resolve);
+    test::require(shown.back() == 13 && ring.empty(), "immediate opt-out");
+}
+
 void test_parse() {
     test::require(!scan_async_enabled(nullptr), "!scan_async_enabled(nullptr)");
     test::require(!scan_async_enabled(""), "!scan_async_enabled(\"\")");
@@ -163,6 +202,7 @@ void test_malformed_gate_values() {
 
 int main() {
     test_parse();
+    test_present_sequence();
     test_fill_and_resolve_in_order();
     test_random_matches_queue_model();
     test_eligibility();

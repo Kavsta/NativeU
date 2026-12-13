@@ -2932,6 +2932,7 @@ private:
         };
         std::array<Slot, 2> slots;
         uint64_t blocked{};
+        uint64_t previous_submit{};
     };
 
     bool scan_read_ready(uint32_t target, size_t index) const {
@@ -2989,8 +2990,8 @@ private:
         if (wait) {
             scan_async_drain(ring, ready, resolve);
         } else {
-            while (scan_async_resolve_oldest(ring, false, ready, resolve)) {
-            }
+            const bool defer = scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_DEFER_LATEST"));
+            scan_async_present(ring, scan_readbacks_[target].previous_submit, defer, ready, resolve);
         }
     }
 
