@@ -39,6 +39,8 @@ A normal build translates all selected program blocks. For development only, `--
 
 On Apple silicon, the Wii U generator can read two adjacent floats together in blocks with at least 16 paired multiplies or multiply-adds. This applies to full and partial builds, including the Mario Party 10 profile. Eligibility depends on the PowerPC instructions in each block. The [shared load helper](../nWiiURuntime/include/runtime/ppc_pairs.h) checks the current GQR0 load format and uses the normal guest memory checks. Single-lane, quantized, updating and callback-backed reads retain the original path. Stores and arithmetic keep their existing semantics. Rebuild the native program to use the change. Existing apps and saves are unaffected.
 
+Use `--wiiu-fast` with `--app` to try the [Wii U performance preset and measurement guide](wiiu-performance.md). It uses a separate build directory. Rebuild the app to pick up launcher or renderer changes. Packaged Wii U launchers clear inherited shader tracing, shader dumps, GPU draw tracing and automatic A/Start presses. Set `NWIIU_KEEP_DIAGNOSTICS=1` when intentionally running with those flags.
+
 ### Wii U archives
 
 For a decrypted ZArchive file, install `zstd` with Homebrew and keep the archive in place after building.

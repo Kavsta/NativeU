@@ -3,6 +3,7 @@
 // Micro/MacroTiled for thin1, 1 sample, slice 0), on synthetic surfaces only.
 
 #include "runtime/latte_tiling.h"
+#include "runtime/latte_rgba8.h"
 
 #include <array>
 #include <cstdint>
@@ -72,7 +73,36 @@ uint64_t macro_tiled(uint32_t x, uint32_t y, uint32_t bpp, uint32_t pitch,
 }
 }  // namespace ref
 
+static void check_rgba8_tiles() {
+    constexpr uint32_t width = 72, height = 56, pitch = 96;
+    std::vector<uint8_t> raw(pitch * 64 * 4), dst(width * height * 4);
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<uint8_t>(i * 31 + (i >> 8) * 17);
+    for (uint32_t mode : {2u, 4u}) {
+        for (uint32_t swizzle = 0; swizzle < 2048; swizzle += 256) {
+            require(latte::copy_tiled_rgba8(raw, dst, width, height, pitch,
+                                             mode, swizzle), "full microtiles");
+            for (uint32_t y = 0; y < height; ++y) {
+                for (uint32_t x = 0; x < width; ++x) {
+                    const auto at = latte::tiled_offset(x, y, pitch, mode, swizzle, 4);
+                    require(std::memcmp(dst.data() + (y * width + x) * 4,
+                                        raw.data() + at, 4) == 0, "tile vs scalar");
+                }
+            }
+        }
+    }
+    const auto before = dst;
+    require(!latte::copy_tiled_rgba8(raw, dst, 71, height, pitch, 4, 0), "partial tile");
+    require(!latte::copy_tiled_rgba8(raw, dst, width, height, 80, 4, 0), "bad pitch");
+    require(!latte::copy_tiled_rgba8(raw, dst, width, height, pitch, 1, 0), "linear");
+    require(!latte::copy_tiled_rgba8(raw, dst, width, 64, pitch, 4, 0), "short output");
+    raw.pop_back();
+    require(!latte::copy_tiled_rgba8(raw, dst, width, height, pitch, 4, 0), "short input");
+    require(dst == before, "rejected layout left output intact");
+}
+
 int main() {
+    check_rgba8_tiles();
     // 1) every element size, modes 2 / 4, several pitches and swizzles: equal
     //    to the reference, and a permutation (no two elements collide).
     for (const uint32_t bpe : {1u, 2u, 4u, 8u, 16u}) {

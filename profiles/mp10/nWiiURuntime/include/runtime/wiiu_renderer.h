@@ -14,6 +14,7 @@
 #include "runtime/shader_word_memo.h"
 #include "runtime/latte_shader.h"
 #include "runtime/latte_tiling.h"
+#include "runtime/latte_rgba8.h"
 #include "runtime/wiiu_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/mac_audio_menu.h"
@@ -704,6 +705,9 @@ private:
     void decode_rgba8(const Surface& surface, std::vector<uint8_t>& pixels,
                       std::span<const uint8_t> source) const {
         const bool bgra = (surface.format & 0x3Fu) == 0x19;
+        if (!bgra && !latte::tile_legacy() && source.size() == surface.image_size &&
+            latte::copy_tiled_rgba8(source, pixels, surface.width, surface.height,
+                                    surface.pitch, surface.mode, surface.swizzle)) return;
         if (surface.mode != 2 && surface.mode != 4 &&
             mp10_copy_linear_rgba8(source, pixels, surface.width,
                                    surface.height, surface.pitch, bgra)) {

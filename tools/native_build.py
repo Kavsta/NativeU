@@ -150,7 +150,7 @@ def resolve_wua(source, config, jobs, brew, functions=None):
         return rpx, layer
 
 
-def wiiu(source, config, jobs, brew, functions=None):
+def wiiu(source, config, jobs, brew, functions=None, *, fast=False):
     digest = sha256(source)
     config = wiiu_profile(digest, config)
     fingerprint = [digest, sha256(config)]
@@ -160,14 +160,16 @@ def wiiu(source, config, jobs, brew, functions=None):
         # A byte-for-byte copy used as a custom config still uses the generic ABI.
         fingerprint.append("mp10-chain-v1")
     # Native regions change emitted source even with an identical generator.
-    if os.environ.get("NWIIU_NATIVE_REGIONS") == "1":
+    if fast:
+        fingerprint.append("wiiu-fast-v1")
+    if fast or os.environ.get("NWIIU_NATIVE_REGIONS") == "1":
         fingerprint.append("native-regions-v1")
     work = BUILD / "wiiu" / hashlib.sha256("".join(fingerprint).encode()).hexdigest()
     with locked(work):
-        return compile_wiiu(work, source, config, jobs, brew, functions)
+        return compile_wiiu(work, source, config, jobs, brew, functions, fast=fast)
 
 
-def compile_wiiu(work, source, config, jobs, brew, functions):
+def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False):
     # Give each game/profile pair a separate generator and object directory.
     cfg = tomllib.loads(config.read_text())
     prefix = cfg.get("target_prefix", "")
@@ -193,7 +195,10 @@ def compile_wiiu(work, source, config, jobs, brew, functions):
     if not (generated / "program.cmake").is_file() or not stamp.exists() or stamp.read_text() != digest:
         extra = ["--only-functions", functions] if functions else []
         options = ["--chain-blocks"] if mp10 else []
-        run([generator, *options, "--config", config, *extra, source, generated])
+        if fast and not mp10:
+            options = ["--chain-blocks", "--batch-accounting", "--lean-guard"]
+        env = dict(os.environ, NWIIU_NATIVE_REGIONS="1") if fast else None
+        run([generator, *options, "--config", config, *extra, source, generated], env=env)
         stamp.write_text(digest)
     run(["cmake", "-S", ROOT, "-B", work / "runner", *flags,
          f"-DNWIIU_GENERATED_PROGRAM={generated}", f"-DNWIIU_GENERATED_PREFIX={prefix}"])
@@ -221,6 +226,39 @@ exec "$bin/wii-recomp" "$bin/../Resources/@ID@.wrd" > "$data/latest.log" 2>&1
 '''
 
 
+# These are shared-runtime switches. The MP10 renderer has its own defaults.
+# Keep app-specific saves, inputs, mute state and any FPS override independent.
+DR_LUIGI_US = "04389300db14206433572e0e06384f0b03d57706679fda49a5192449ed2d3990"
+FAST_DEFAULTS = {
+    **dict.fromkeys("""
+        BLOCK_CHAIN LEAN_IMPORT GMEM_FAST CORE_BUDGET SWAP_PACE PACE_VSYNC_SLEEP
+        DL_PATCH_SHADERS RT_DIRECT_SAMPLE SURFACE_CACHE GPU_COPY RT_FORMATS
+        SAMPLER_STATE RASTER_STATE STATE_REGS ALPHA_TEST VTX_INT SPI_MAP
+        SHADER_MASK EXPORT_BURST TEX_SRGB SCAN_SRGB COMP_REPLICATE INSTANCE_FETCH
+        VTX_RANGE VTX_CACHE VTX_CACHE_FAST SYNTH_FAST PREP_DRAW PREP_INDEX_HASH
+        TEX_FAST_DECODE SHADER_MEMO SHADER_CONTENT_MEMO SCAN_COPY_TABLE
+        SCAN_ASYNC SCAN_COPY_FAST GX2_LEAN DL_ARENA_FAST TEX_COMP_FAST
+        TEX_UPLOAD_BATCH TEX_PRELOAD FS_READ_BULK MEMCPY_FAST SHADER_PREWARM
+    """.split(), "1"),
+    "NATIVE_CHAIN": "2", "GPU_BATCH": "2", "BATCH_FLUSH": "128",
+    "TEX_PRELOAD_MB": "8", "TEX_PRELOAD_THREADS": "4", "SHADER_PREWARM_THREADS": "auto",
+}
+
+
+def fast_launch_settings(digest):
+    """Emit only trusted constants into the app. Never interpolate a path into shell code."""
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Expected an RPX SHA-256")
+    defaults = FAST_DEFAULTS.copy()
+    if digest == DR_LUIGI_US:
+        defaults.update(STARVE_GUARD_MS="24", SYSTEM_REGION="2", COUNTRY_ID="49")
+    lines = [f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
+             for key, value in defaults.items()]
+    lines.append('export NWIIU_SHADER_CACHE_DIR="${NWIIU_SHADER_CACHE_DIR-$data/shaders/'
+                 + digest + '}"')
+    return "\n".join(lines)
+
+
 WIIU_LAUNCH = r'''#!/bin/bash
 set -eu
 umask 077
@@ -244,15 +282,21 @@ for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX; do
         if [[ -n "$value" ]]; then export "$key=$value"; else unset "$key"; fi
     fi
 done
+# Presence alone can trigger a second translation, disk dumps or input.
+if [[ "${NWIIU_KEEP_DIAGNOSTICS:-0}" != 1 ]]; then
+    unset NWIIU_SHADER_TRACE NWIIU_SHADER_DUMP NWIIU_GPU_DRAW_TRACE
+    unset NWIIU_AUTO_A NWIIU_AUTO_START
+fi
 data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}"
 mkdir -p "$data/saves"
 cd "$data"
 exec > "$data/latest.log" 2>&1
+# @WIIU_SETTINGS@
 exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
 '''
 
 
-def package(app, platform, code, runner, source, brew, sideways=False, *, identity=None):
+def package(app, platform, code, runner, source, brew, sideways=False, *, identity=None, fast_digest=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -273,7 +317,8 @@ def package(app, platform, code, runner, source, brew, sideways=False, *, identi
             shutil.copy2(WII / "CREDITS.md", res / "Wii-Recomp-CREDITS.md")
         else:
             binary = mac / "wiiu-native"
-            launcher = WIIU_LAUNCH
+            settings = fast_launch_settings(fast_digest) if fast_digest else ""
+            launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
             if "\n" in str(source):
                 raise ValueError("Newlines in Wii U input paths are unsupported")
             (res / "input.txt").write_text(str(source.resolve()) + "\n")
@@ -362,6 +407,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("--inspect", action="store_true", help="identify the builder without compiling")
+    parser.add_argument("--wiiu-fast", action="store_true",
+                        help="opt in to native regions and shared Wii U app performance settings")
     parser.add_argument("--only-functions", type=Path, help="Wii U partial build from a list of guest addresses")
     parser.add_argument("--config", type=Path, help="Wii U TOML profile")
     parser.add_argument("--jobs", type=int, default=5)
@@ -386,6 +433,8 @@ def main():
             parser.error("Choose a new .app output path")
         if (platform == "wii" and (args.config or args.only_functions)) or (platform == "wiiu" and args.sideways):
             parser.error("--config and --only-functions are for Wii U, --sideways is for Wii")
+        if args.wiiu_fast and (platform != "wiiu" or not args.app):
+            parser.error("--wiiu-fast packages Wii U runtime settings and requires a Wii U input and --app")
         brew = Path(subprocess.check_output(["brew", "--prefix"], text=True).strip())
         if platform == "wii":
             result = wii(source, args, brew)
@@ -398,13 +447,16 @@ def main():
                 executable = source
                 if args.app:
                     key, identity = rpx_identity(source, sha256(source))
-            result = wiiu(executable, args.config, args.jobs, brew, args.only_functions)
+            result = wiiu(executable, args.config, args.jobs, brew, args.only_functions,
+                          fast=args.wiiu_fast)
             if args.app:
                 digest = sha256(executable)
                 if key != digest[:20]:
                     print(f"Default Wii U user folder: WiiU/{key}. Existing hash-based saves "
                           "stay in place. Set NWIIU_USER_DIR to select an existing user folder.")
-                result = package(args.app, "wiiu", key, result, source, brew, identity=identity)
+                mp10 = args.only_functions is None and wiiu_profile(digest, args.config) == MP10
+                result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
+                                 fast_digest=digest if args.wiiu_fast and not mp10 else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")

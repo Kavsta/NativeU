@@ -139,7 +139,7 @@ class NativeBuildTest(unittest.TestCase):
     def test_wiiu_commands(self):
         source = self.file("code/demo.rpx", b"\x7fELF")
         config = self.file("demo.toml", b'target_prefix = "demo"')
-        def create_files(command):
+        def create_files(command, **kwargs):
             if "nwiiu-recompile" in command:
                 generator = command[2] / "nWiiURecomp/nwiiu-recompile"
                 generator.parent.mkdir(parents=True, exist_ok=True)
@@ -166,6 +166,63 @@ class NativeBuildTest(unittest.TestCase):
         self.assertEqual(commands[2][1:4], ["--config", config, source])
         self.assertIn("-DNWIIU_GENERATED_PREFIX=demo", commands[3])
         self.assertIn(output.name, commands[-1])
+
+    def test_fast_generation_is_separate(self):
+        source = self.file("game.rpx")
+        config = self.file("game.toml", b'target_prefix = "game"')
+        digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
+        with patch.object(build, "run") as run, patch.object(build, "sha256", return_value=digest):
+            normal = build.wiiu(source, config, 2, Path("/opt/homebrew"))
+            run.reset_mock()
+            fast = build.wiiu(source, config, 2, Path("/opt/homebrew"), fast=True)
+            self.assertNotEqual(normal, fast)
+            generator = run.call_args_list[2]
+            for option in ("--chain-blocks", "--batch-accounting", "--lean-guard"):
+                self.assertIn(option, generator.args[0])
+            self.assertEqual(generator.kwargs["env"]["NWIIU_NATIVE_REGIONS"], "1")
+            run.reset_mock()
+            build.wiiu(source, build.MP10, 2, Path("/opt/homebrew"), fast=True)
+            command = run.call_args_list[2].args[0]
+            self.assertIn("--chain-blocks", command)
+            self.assertNotIn("--lean-guard", command)
+
+    def test_wiiu_launch_environment(self):
+        source = self.file("game.rpx")
+        runner = self.file("fake", b"#!/bin/bash\nenv\n")
+        runner.chmod(0o755)
+        data = self.root / "private data"
+        env = {"PATH": "/bin:/usr/bin", "NWIIU_USER_DIR": str(data),
+               "NWIIU_SHADER_TRACE": "0", "NWIIU_SHADER_DUMP": "old",
+               "NWIIU_AUTO_A": "1", "NWIIU_AUTO_START": "1", "NWIIU_GPU_DRAW_TRACE": "1",
+               "NWIIU_TEX_PRELOAD": "0", "NWIIU_MUTE": "1"}
+        def launch(app, **options):
+            build.subprocess.run([app / "Contents/MacOS/Launch"],
+                                 env={**env, **options}, check=True)
+            return dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines()
+                        if line.startswith("NWIIU_"))
+        for index, digest in enumerate((None, "a"*64, build.DR_LUIGI_US)):
+            with patch.object(build, "run"):
+                app = build.package(self.root / f"game{index}.app", "wiiu", "demo",
+                                    runner, source, Path("/opt/homebrew"), fast_digest=digest)
+            values = launch(app)
+            for key in ("SHADER_TRACE", "SHADER_DUMP", "AUTO_A", "AUTO_START", "GPU_DRAW_TRACE"):
+                self.assertNotIn("NWIIU_" + key, values)
+            self.assertEqual(values["NWIIU_MUTE"], "1")
+            self.assertEqual(values["NWIIU_TEX_PRELOAD"], "0")
+            self.assertNotIn("NWIIU_FPS_CAP", values)
+            self.assertEqual("NWIIU_SYSTEM_REGION" in values, digest == build.DR_LUIGI_US)
+            self.assertEqual("NWIIU_STARVE_GUARD_MS" in values, digest == build.DR_LUIGI_US)
+            if digest:
+                self.assertEqual(values["NWIIU_SHADER_CACHE_DIR"], str(data / "shaders" / digest))
+                self.assertEqual(values["NWIIU_SWAP_PACE"], "1")
+                self.assertEqual(values["NWIIU_TEX_COMP_FAST"], "1")
+            else:
+                self.assertNotIn("NWIIU_SHADER_CACHE_DIR", values)
+            debug = launch(app, NWIIU_KEEP_DIAGNOSTICS="1", NWIIU_SHADER_CACHE_DIR="/private")
+            self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
+            self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")
+        with self.assertRaises(ValueError):
+            build.fast_launch_settings("not-a-digest")
 
     def test_mp10_routing(self):
         source = self.file("code/tenst.rpx", b"synthetic")

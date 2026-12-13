@@ -15,6 +15,7 @@
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
+#include "runtime/latte_rgba8.h"
 #include "runtime/frame_cost.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -888,6 +889,12 @@ private:
 
     void decode_rgba8(const Surface& surface,
                       std::vector<uint8_t>& pixels) const {
+        const auto& snapshot = decode_src();
+        if (snapshot.data && snapshot.base == surface.image &&
+            (surface.format & 0x3fu) == 0x1a && !latte::tile_legacy() &&
+            latte::copy_tiled_rgba8({snapshot.data, snapshot.size}, pixels,
+                                    surface.width, surface.height, surface.pitch,
+                                    surface.mode, surface.swizzle)) return;
         for (uint32_t y = 0; y < surface.height; ++y) {
             for (uint32_t x = 0; x < surface.width; ++x) {
                 const uint32_t source = tiled_offset(
