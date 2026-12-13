@@ -697,7 +697,18 @@ void test_tail_needs_executor_and_flag() {
 } // namespace
 
 int main() {
+    ::unsetenv("NWIIU_CHAIN_LEAVES");
     test_generator_output();
+    ::setenv("NWIIU_CHAIN_LEAVES", "1", 1);
+    const auto with_leaf = generate_shards(true, kBatch, kLean);
+    const auto no_chain = generate_shards(false, kBatch, kLean);
+    ::unsetenv("NWIIU_CHAIN_LEAVES");
+    test::require(with_leaf.find("return recomp_02000008(cpu, memory)") != std::string::npos,
+                  "linked leaf resumes at caller fallthrough");
+    test::require(with_leaf.find("return recomp_02000018(cpu, memory)") == std::string::npos,
+                  "import edges cannot resume through a leaf");
+    test::require(no_chain.find("return recomp_02000008(cpu, memory)") == std::string::npos,
+                  "leaf option cannot enable disabled chains");
     test_parity();
 #if NWIIU_CHAIN_BATCH
     test_fault_every_index();

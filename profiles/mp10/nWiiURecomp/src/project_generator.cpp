@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/project_generator.h"
 
 #include "nwiiu/analyzer/analysis.h"
@@ -160,7 +161,8 @@ std::vector<uint32_t> chain_successors(
 void append_chain(std::string& source, const analyzer::BasicBlock& block,
                   std::span<const uint32_t> words,
                   const std::map<uint32_t, uint32_t>& overrides,
-                  const std::map<uint32_t, uint32_t>& targets) {
+                  const std::map<uint32_t, uint32_t>& targets,
+                  const std::set<uint32_t>& leaves) {
     std::string declarations, tail;
     for (const auto target : chain_successors(block.start, words, overrides)) {
         const auto it = targets.find(target);
@@ -170,11 +172,24 @@ void append_chain(std::string& source, const analyzer::BasicBlock& block,
         const auto count = std::to_string(it->second);
         declarations += "extern \"C\" void " + name +
             "(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);\n";
-        tail += "    if (cpu.native_chain && cpu.pc == " + pc +
-                " && cpu.instruction_count < cpu.native_instruction_endpoint &&\n"
-                "        " + count + " <= cpu.native_instruction_endpoint - cpu.instruction_count &&\n"
-                "        !nwii::runtime::range_has_patch(" + pc + ", " + count + "))\n"
-                "        [[clang::musttail]] return " + name + "(cpu, memory);\n";
+        const auto guard = [](const auto& address, const auto& size) {
+            return "cpu.native_chain && cpu.pc == " + address +
+                   " && cpu.instruction_count < cpu.native_instruction_endpoint &&\n"
+                   "        " + size + " <= cpu.native_instruction_endpoint - cpu.instruction_count &&\n"
+                   "        !nwii::runtime::range_has_patch(" + address + ", " + size + ")";
+        };
+        tail += "    if (" + guard(pc, count) + ")";
+        if (auto resume = leaf_resume(block.start, words, target, leaves, targets)) {
+            const auto next = symbol_name(*resume);
+            declarations += "extern \"C\" void " + next +
+                "(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);\n";
+            tail += " {\n        " + name + "(cpu, memory);\n"
+                    "        if (cpu.running && " +
+                    guard(hex32(*resume), std::to_string(targets.at(*resume))) + ")\n"
+                    "            [[clang::musttail]] return " + next + "(cpu, memory);\n    }\n";
+        } else {
+            tail += "\n        [[clang::musttail]] return " + name + "(cpu, memory);\n";
+        }
     }
     if (tail.empty()) return;
     source.insert(source.rfind('}'), "#if defined(__clang__)\n" + tail + "#endif\n");
@@ -706,7 +721,7 @@ void replace_directory(const std::filesystem::path& temporary,
 ProjectSummary generate_native_project(
     const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
     const std::filesystem::path& output_directory,
-    const analyzer::GameConfig& config, bool chain_blocks) {
+    const analyzer::GameConfig& config, bool chain_blocks, bool batch_accounting) {
     if (output_directory.empty() || output_directory.filename().empty()) {
         throw std::invalid_argument("output directory must name a directory");
     }
@@ -715,11 +730,15 @@ ProjectSummary generate_native_project(
     const auto execution_image = nwii::runtime::make_execution_image(image);
     const auto blocks = ordered_blocks(analysis);
     std::map<uint32_t, uint32_t> targets;
+    std::set<uint32_t> leaves;
     if (chain_blocks) {
+        const bool collect = emit_leaf_chains();
         for (const auto& block : blocks) {
             if (!execution_image.imports.contains(block.start) &&
                 !config.hle_hooks.contains(block.start)) {
                 targets.emplace(block.start, block.instruction_count);
+                if (collect && ends_in_blr(execution_image.memory, block))
+                    leaves.insert(block.start);
             }
         }
     }
@@ -768,10 +787,10 @@ ProjectSummary generate_native_project(
                  external_safe && !overrides.contains(block.start),
                  std::move(relocated_words),
                  generate_native_block(symbol, block.start, instructions,
-                                       overrides)});
+                                       overrides, batch_accounting)});
             if (chain_blocks) {
                 append_chain(translated.back().source, block, instructions,
-                             overrides, targets);
+                             overrides, targets, leaves);
             }
             instruction_count += block.instruction_count;
         } catch (const std::exception& error) {

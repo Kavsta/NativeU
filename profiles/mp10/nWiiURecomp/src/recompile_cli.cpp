@@ -129,10 +129,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
 
     std::vector<std::string_view> positional;
     bool chain_blocks = false;
+    bool batch_accounting = false;
     std::string_view config_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--chain-blocks") {
             chain_blocks = true;
+        } else if (arguments[index] == "--batch-accounting") {
+            batch_accounting = true;
         } else if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -145,7 +148,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     }
 
     if (positional.size() != 2) {
-        error << "usage: nwiiu-recompile [--chain-blocks] [--config <profile.toml>] "
+        error << "usage: nwiiu-recompile [--chain-blocks] [--batch-accounting] [--config <profile.toml>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -161,7 +164,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         const auto image = analyzer::load_rpx(positional[0], config.target);
         const auto analysis = analyzer::analyze(image);
         const auto summary =
-            generate_native_project(image, analysis, positional[1], config, chain_blocks);
+            generate_native_project(image, analysis, positional[1], config,
+                                    chain_blocks, batch_accounting);
 
         std::ostringstream text;
         text.imbue(std::locale::classic());

@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/project_generator.h"
 
 #include "nwiiu/analyzer/analysis.h"
@@ -757,11 +758,14 @@ ProjectSummary generate_native_project(
     block_options.lean_guard = options.lean_guard;
     if (options.chain_blocks) {
         block_options.chain = true;
+        const bool leaves = emit_leaf_chains();
         for (const auto& block : blocks) {
             if (execution_image.imports.contains(block.start) ||
                 hook_addresses.contains(block.start)) {
                 continue;
             }
+            if (leaves && ends_in_blr(execution_image.memory, block))
+                block_options.leaf_targets.insert(block.start);
             block_options.chain_targets.emplace(
                 block.start, ChainTarget{block.instruction_count,
                                          symbol_name(block.start)});

@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "nwiiu/recomp/paired_codegen.h"
 #include "nwiiu/recomp/region_codegen.h"
@@ -1218,6 +1219,11 @@ std::string generate_native(
             }
         }
     }
+    std::optional<uint32_t> resume;
+    if (chain.size() == 1) {
+        resume = leaf_resume(start_address, instructions, chain.front(),
+                             options->leaf_targets, options->chain_targets);
+    }
     const bool batch = options != nullptr && options->batch_accounting;
     const bool paired = use_paired_loads(instructions);
     const auto regions = emit_native_regions()
@@ -1234,6 +1240,12 @@ std::string generate_native(
     if (!chain.empty()) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
+        if (resume) {
+            output << "extern \"C\" void "
+                   << options->chain_targets.at(*resume).symbol
+                   << "(nwii::runtime::CPUContext&, "
+                      "nwii::runtime::GuestMemory&);\n";
+        }
         for (const uint32_t successor : chain) {
             output << "extern \"C\" void "
                    << options->chain_targets.at(successor).symbol
@@ -1299,9 +1311,19 @@ std::string generate_native(
                    << (lean ? " && nwii::runtime::chain_ok_lean(cpu, "
                             : " && nwii::runtime::chain_ok(cpu, ")
                    << hex32(successor)
-                   << ", " << target.instruction_count << ")) {\n"
-                   << "            NWII_MUSTTAIL return " << target.symbol
-                   << "(cpu, memory);\n        }\n";
+                   << ", " << target.instruction_count << ")) {\n";
+            if (resume) {
+                const auto& next = options->chain_targets.at(*resume);
+                output << "            " << target.symbol << "(cpu, memory);\n"
+                       << "            if (cpu.running && cpu.pc == " << hex32(*resume)
+                       << (lean ? " && nwii::runtime::g_chain_gate.enabled && nwii::runtime::chain_ok_lean(cpu, "
+                                : " && nwii::runtime::g_block_chain && nwii::runtime::chain_ok(cpu, ")
+                       << hex32(*resume) << ", " << next.instruction_count << "))\n"
+                       << "                NWII_MUSTTAIL return " << next.symbol << "(cpu, memory);\n";
+            } else {
+                output << "            NWII_MUSTTAIL return " << target.symbol << "(cpu, memory);\n";
+            }
+            output << "        }\n";
         }
         output << "    }\n#endif\n";
     }

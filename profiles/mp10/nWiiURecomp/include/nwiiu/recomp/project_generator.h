@@ -26,5 +26,6 @@ struct ProjectSummary {
 ProjectSummary generate_native_project(
     const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
     const std::filesystem::path& output_directory,
-    const analyzer::GameConfig& config, bool chain_blocks = false);
+    const analyzer::GameConfig& config, bool chain_blocks = false,
+    bool batch_accounting = false);
 } // namespace nwiiu::recomp

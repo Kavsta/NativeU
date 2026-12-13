@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@ struct NativeBlockOptions {
     // instead of g_block_chain + chain_ok; the same decisions, about half the
     // host instructions per block edge. Only meaningful with `chain`.
     bool lean_guard{false};
+    std::set<uint32_t> leaf_targets;
 };
 
 std::string generate_native_block(

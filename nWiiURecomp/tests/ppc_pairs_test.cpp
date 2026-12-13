@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/region_codegen.h"
 #include "runtime/ppc_region.h"
 #include "nwiiu/recomp/native_generator.h"
@@ -10,6 +11,34 @@
 namespace {
 using namespace nwii::runtime;
 using test::require;
+
+void leaf_chains() {
+    using namespace nwiiu::recomp;
+    struct Block { uint32_t start, end, instruction_count; };
+    struct Memory {
+        uint32_t last;
+        uint32_t fetch32(uint32_t address) const {
+            require(address == 0x1014, "check the last instruction");
+            return last;
+        }
+    };
+    const Block block{0x1010, 0x1018, 2};
+    require(ends_in_blr(Memory{0x4e800020}, block), "unconditional return");
+    require(!ends_in_blr(Memory{0x4e800021}, block), "linked indirect branch");
+    require(!ends_in_blr(Memory{0x4d820020}, block), "conditional return");
+    require(!ends_in_blr(Memory{0x4e800020}, Block{}), "empty block");
+    const std::set<uint32_t> leaves{0x1010};
+    const std::set<uint32_t> eligible{0x1010, 0x1004};
+    const uint32_t call[]{0x48000011}, jump[]{0x48000010};
+    require(leaf_resume(0x1000, call, 0x1010, leaves, eligible) == 0x1004,
+            "linked direct call may resume at its fallthrough");
+    require(!leaf_resume(0x1000, jump, 0x1010, leaves, eligible), "plain jump");
+    require(!leaf_resume(0x1000, call, 0x1010, leaves, leaves), "unavailable return");
+    require(!leaf_resume(0x1000, call, 0x1010, {}, eligible), "unknown callee");
+    require(!leaf_resume(0x1000, call, 0x1004, eligible, eligible), "redirected call");
+    require(!leaf_resume(0xfffffffc, call, 0xc, {0xc}, std::set<uint32_t>{0}),
+            "wrapped return");
+}
 
 template<class Context>
 void loads(GmemMode mode) {
@@ -140,6 +169,7 @@ void generation() {
 int main() {
     for (auto mode : {GmemMode::fast, GmemMode::legacy, GmemMode::arena})
         loads<CPUContext>(mode);
+    leaf_chains();
     generation();
     regions();
 }

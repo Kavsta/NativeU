@@ -471,7 +471,7 @@ void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
-                      bool relative) {
+                      bool relative, bool batch) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
@@ -480,7 +480,8 @@ void emit_instruction(std::ostringstream& output, bool paired,
     // ring with a modulo and an optional store on every guest instruction,
     // which only the headless runner ever reads back; on this path it is pure
     // overhead and the module has to keep pace with a JIT.
-    output << "    ++cpu.instruction_count;\n";
+    if (batch) output << "    cpu.pc = " << hex32(address) << ";\n";
+    else output << "    ++cpu.instruction_count;\n";
 
     const uint32_t opcode = instruction.opcode();
     const uint32_t xo = instruction.extended_opcode();
@@ -1181,7 +1182,7 @@ std::string generate_native(
     std::string_view name, uint32_t start_address,
     std::span<const uint32_t> instructions,
     const std::map<uint32_t, uint32_t>& branch_overrides,
-    bool require_terminator, bool relative = false) {
+    bool require_terminator, bool relative = false, bool batch = false) {
     if (!is_identifier(name)) {
         throw std::invalid_argument("invalid native function identifier");
     }
@@ -1200,10 +1201,23 @@ std::string generate_native(
     }
     validate_overrides(start_address, instructions, branch_overrides);
 
+    // A time-base read observes the exact instruction count even inside a
+    // block. Relative RPL code also needs its runtime PC. Keep both scalar.
+    if (batch) {
+        batch = !relative && instructions.size() > 1;
+        for (const uint32_t word : instructions) {
+            const PpcInstruction op{word};
+            if (op.opcode() == 31 && op.extended_opcode() == 371) {
+                batch = false;
+                break;
+            }
+        }
+    }
     const bool paired = use_paired_loads(instructions);
     const auto regions = !relative && emit_native_regions()
         ? native_regions(instructions) : std::vector<NativeRegion>{};
     std::ostringstream output;
+    if (batch) output << "#include \"runtime/batch_accounting.h\"\n";
     if (!regions.empty()) output << "#include \"runtime/ppc_region.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
@@ -1214,19 +1228,34 @@ std::string generate_native(
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
-    emit_regions(output, instructions, regions, false, [&](size_t index) {
+    if (batch) output << "    try {\n";
+    emit_regions(output, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
             emit_instruction(output, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides, relative);
+                             branch_overrides, relative, batch);
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
     });
+    if (batch) {
+        // Anything thrown inside the body (GuestFault from a memory slow path,
+        // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
+        // the instruction that threw; the handler adds the instructions up to
+        // and including it, exactly what the per-instruction count held.
+        output << "    } catch (...) {\n"
+                  "        nwii::runtime::batch_fault(cpu, "
+               << hex32(start_address)
+               << ");\n"
+                  "        throw;\n"
+                  "    }\n"
+                  "    cpu.instruction_count += "
+               << instructions.size() << ";\n";
+    }
     if (!valid_terminator && !relative) {
         output << "    cpu.pc = "
                << hex32(start_address + static_cast<uint32_t>(
@@ -1247,9 +1276,10 @@ std::string generate_rpl_block(std::string_view name,
 std::string generate_native_block(
     std::string_view name, uint32_t start_address,
     std::span<const uint32_t> instructions,
-    const std::map<uint32_t, uint32_t>& branch_overrides) {
+    const std::map<uint32_t, uint32_t>& branch_overrides,
+    bool batch_accounting) {
     return generate_native(name, start_address, instructions, branch_overrides,
-                           false);
+                           false, false, batch_accounting);
 }
 
 std::string generate_native_function(
