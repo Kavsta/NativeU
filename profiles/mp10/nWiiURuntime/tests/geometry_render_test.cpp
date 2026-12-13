@@ -1,6 +1,7 @@
 #include "runtime/wiiu_gpu.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_scan_upload.h"
+#include "runtime/mp10_scan.h"
 #include "runtime/sdl_event_pump.h"
 #include "test_support.h"
 
@@ -331,9 +332,18 @@ static void check_scan_upload() {
             for (int frame : {0, 1, 2}) {
                 for (size_t i = 0; i < pixels.size(); ++i)
                     pixels[i] = static_cast<uint8_t>(i * 29 + frame * 73);
-                test::require(upload_scan_rgba8(texture, pixels, streaming) &&
-                              SDL_RenderTexture(renderer, texture, nullptr, nullptr),
-                              "upload and draw scan");
+                if (streaming && frame != 0) {
+                    const auto transfer = frame == 1 ? ScanTransfer::encode : ScanTransfer::decode;
+                    test::require(try_stream_rgba8(texture,
+                        [&](uint8_t* dst, size_t first, size_t count) {
+                            stage_scan(transfer, pixels.data() + first * 4, dst, count);
+                        }), "write converted scan directly into the streaming texture");
+                    scan_convert_rgba8(transfer, pixels.data(), pixels.size() / 4);
+                } else {
+                    test::require(upload_scan_rgba8(texture, pixels, streaming), "upload scan");
+                }
+                test::require(SDL_RenderTexture(renderer, texture, nullptr, nullptr),
+                              "draw scan");
                 auto* shot = SDL_RenderReadPixels(renderer, nullptr);
                 test::require(shot && shot->w == width && shot->h == height, "read scan image");
                 std::vector<uint8_t> result(pixels.size());

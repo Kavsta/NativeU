@@ -80,6 +80,13 @@ public:
     bool has_arena() const { return arena_active(); }
     void map(uint32_t address, uint32_t size, MemoryPermissions permissions,
              std::span<const uint8_t> initial = {});
+    // Conservative filter for speculative render captures only. A mixed
+    // page or external mapping still needs the normal checked read.
+    bool may_read_page(uint32_t address) const {
+        if (external() || flat_base_ || !page_perm_) return true;
+        const uint8_t flags = page_perm_[address >> 12].load(std::memory_order_relaxed);
+        return (flags & (0x80u | 1u)) != 0;
+    }
     uint64_t mapped_bytes() const;
     uint64_t resident_bytes() const;
     // Hot paths are inline: the module is built without LTO, so an

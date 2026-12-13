@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <span>
@@ -34,9 +35,12 @@ class SdlDrawBindings {
             if (prev.size() == next.size()) {
                 while (first < end && equal(prev[first], next[first])) ++first;
                 if (first == end) return;
-                while (equal(prev[end - 1], next[end - 1])) --end;
+                while (end > first && equal(prev[end - 1], next[end - 1])) --end;
+                // The prefix and suffix already match the live bindings.
+                std::copy(next.begin() + first, next.begin() + end, prev.begin() + first);
+            } else {
+                prev.assign(next.begin(), next.end());
             }
-            prev.assign(next.begin(), next.end());
         }
         bind(first, next.data() + first, end - first);
     }

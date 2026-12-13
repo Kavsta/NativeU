@@ -105,6 +105,11 @@ struct RenderSnapshot {
             std::sort(pending.begin(), pending.end());
             pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
         }
+        // Omit known holes before allocating or probing every 64-byte
+        // fragment. Retain partial pages for the checked fallback below.
+        std::erase_if(pending, [&](uint32_t block) {
+            return !memory.may_read_page(block << page_shift);
+        });
         // Compact successful captures in the request list itself. Moving that
         // list into pages avoids a second per-draw allocation and metadata copy.
         bytes.resize(pending.size() * kPage);

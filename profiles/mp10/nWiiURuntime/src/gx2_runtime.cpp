@@ -1,6 +1,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/cafe_cores.h"
+#include "runtime/gx2_uniform_words.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -209,13 +210,11 @@ void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
         throw GuestFault("invalid GX2 uniform register range", data,
                          count * 4, cpu.pc, MemoryAccess::read);
     }
-    // Validate once for contiguous guest RAM. Sources may be unaligned.
-    if (const auto* bytes = memory.checked_span(data, count * 4, cpu.pc, MemoryAccess::read)) {
-        for (uint32_t index = 0; index < count; ++index) {
-            const auto* word = bytes + index * 4;
-            registers[offset + index] = (uint32_t{word[0]} << 24) |
-                (uint32_t{word[1]} << 16) | (uint32_t{word[2]} << 8) | word[3];
-        }
+    // checked_span validates the entire range in arena mode. Validate
+    // the fallback before writing any registers, including on a guest fault.
+    if (const auto* source = memory.checked_span(
+            data, count * 4, cpu.pc, MemoryAccess::read)) {
+        copy_uniform_words(registers.data() + offset, source, count);
     } else {
         memory.validate_range(data, count * 4, cpu.pc, MemoryAccess::read);
         for (uint32_t index = 0; index < count; ++index) {

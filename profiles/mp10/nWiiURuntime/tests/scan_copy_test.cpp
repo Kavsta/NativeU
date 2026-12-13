@@ -72,6 +72,19 @@ void check_scan(bool drc, uint32_t mode, bool alias) {
         test::require(regs[1021] == 0 && regs[1022] == value && regs[1023] == ~value,
                       "GX2 unaligned big-endian register update");
     }
+    // Rewrite the same unaligned source, preserving the adjacent registers.
+    for (uint32_t words : {4u, 12u, 16u, 7u, 64u}) {
+        const auto before = runtime.gx2().state().vertex_uniform_registers;
+        auto expected_regs = before;
+        for (uint32_t i = 0; i < words; ++i) {
+            const uint32_t bits = 0xff800001u + (words << 8) + i;
+            image.memory.write32(kPixels + 4095 + 4 * i, bits, 0);
+            expected_regs[11 + i] = bits;
+        }
+        call(kUniform, {11, words, kPixels + 4095});
+        test::require(runtime.gx2().state().vertex_uniform_registers == expected_regs,
+                      "GX2 uniform update preserves raw bits and untouched words");
+    }
     // Exercise both the direct arena write and the alias-safe staging path.
     call(drc ? kSetDrc : kSetTv, {dst_address, size, 1, 0x1a, 1});
     std::vector<uint8_t> expected(size), actual(size), input(size);

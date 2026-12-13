@@ -11,6 +11,7 @@
 #include <exception>
 #include <list>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <span>
 #include <tuple>
@@ -60,7 +61,9 @@ Gx2BulkView read_gx2_bulk(const Memory& memory, uint32_t address,
 }
 
 class Gx2VertexCache {
-    using BufferKey = std::pair<uint32_t, uint32_t>;
+    // Hash only the lookup key. Every hit still checks the guest bytes
+    // before a decoded stream can be reused, including same-frame rewrites.
+    using BufferKey = uint64_t;
 
 public:
     using Layout = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t,
@@ -118,7 +121,7 @@ public:
             if (fresh.bytes.data() == scratch.data()) buffer.raw.swap(scratch);
             else buffer.raw.assign(fresh.bytes.begin(), fresh.bytes.end());
         };
-        const BufferKey key{address, size};
+        const BufferKey key = (uint64_t{address} << 32) | size;
         auto [entry, inserted] = buffers_.try_emplace(key);
         auto& buffer = entry->second;
         if (inserted) {
@@ -188,7 +191,16 @@ private:
     std::array<Slot, 16> slots_{};
     std::array<std::vector<uint8_t>, 16> scratch_;
     std::list<BufferKey> lru_;
-    std::map<BufferKey, Buffer> buffers_;
+    struct BufferHash {
+        size_t operator()(BufferKey key) const noexcept {
+            // Mix both the aligned address and length on power-of-two tables.
+            key ^= key >> 31;
+            key *= 0x9e3779b97f4a7c15ULL;
+            return static_cast<size_t>(key ^ (key >> 32));
+        }
+    };
+    // Rehashing preserves references to live nodes used by the current draw.
+    std::unordered_map<BufferKey, Buffer, BufferHash> buffers_;
     size_t bytes_{};
     Stats stats_{};
     std::unique_ptr<Gx2StreamPool> pool_{[] {

@@ -10,6 +10,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/cafe_cores.h"
+#include "runtime/gx2_uniform_words.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_context_regs.h"
 #include "runtime/gx2_depth_array.h"
@@ -317,20 +318,17 @@ void set_uniform_registers(GuestMemory& memory, uint32_t offset, uint32_t count,
         throw GuestFault("invalid GX2 uniform register range", data,
                          count * 4, pc, MemoryAccess::read);
     }
-    memory.validate_range(data, count * 4, pc, MemoryAccess::read);
+    // checked_span validates the entire range in arena mode. Validate
+    // the fallback before writing any registers, including on a guest fault.
     if (const auto* source = memory.checked_span(
             data, count * 4, pc, MemoryAccess::read)) {
-        // The whole source range is already validated. Decode consecutive
-        // words directly so each uniform need not repeat memory dispatch.
-        for (uint32_t index = 0; index < count; ++index) {
-            uint32_t raw;
-            std::memcpy(&raw, source + index * 4, sizeof(raw));
-            registers[offset + index] = NWII_BSWAP32(raw);
-        }
+        copy_uniform_words(registers.data() + offset, source, count);
     } else {
-        for (uint32_t index = 0; index < count; ++index)
+        memory.validate_range(data, count * 4, pc, MemoryAccess::read);
+        for (uint32_t index = 0; index < count; ++index) {
             registers[offset + index] =
                 read_be32(memory, data + index * 4, pc);
+        }
     }
     valid = true;
 }

@@ -2921,6 +2921,20 @@ private:
                 destination.width != slot.width || destination.height != slot.height) {
                 return;
             }
+            // Keep the exact CPU snapshot for frame dumps. During normal
+            // presentation, fuse transfer conversion with the SDL upload.
+            const bool snapshot = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
+                                  NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr;
+            if (!snapshot && scan_streaming_enabled() && fast_scan_enabled() &&
+                slot.color_transfer != ScanTransfer::none &&
+                bytes.size() / 4 >= size_t{slot.width} * slot.height &&
+                try_stream_rgba8(destination.texture,
+                    [&](uint8_t* dst, size_t first, size_t count) {
+                        stage_scan(slot.color_transfer, bytes.data() + first * 4, dst, count);
+                    })) {
+                destination.scan_uploaded = true;
+                return;
+            }
             // The mapped transfer is read-only. Convert a persistent staging
             // copy when the guest scan buffer uses a different transfer function.
             if (slot.color_transfer != ScanTransfer::none ||

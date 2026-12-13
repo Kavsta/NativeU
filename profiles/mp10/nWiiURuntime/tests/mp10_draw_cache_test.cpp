@@ -136,6 +136,24 @@ static void check_stream_pool() {
 }
 
 int main() {
+    {
+        GuestMemory guest;
+        guest.map(0x10000, 4096, {false, true, false});
+        guest.map(0x20040, 64, {true, true, false});
+        guest.write32(0x20040, 0x12345678, 0);
+        test::require(!guest.may_read_page(0x10000) &&
+                          !guest.may_read_page(0x1f000) &&
+                          guest.may_read_page(0x20000),
+                      "exclude unreadable pages but preserve partial mappings");
+        RenderSnapshot capture;
+        capture.add(0x10000, 0x20000);
+        capture.finalize(guest);
+        test::require(capture.pages.size() == 1 && capture.bytes[64] == 0x12,
+                      "sparse snapshot keeps the readable piece");
+        guest.map(0x1f000, 4096, {true, true, false});
+        test::require(guest.may_read_page(0x1f000), "new mapping becomes visible");
+    }
+
     check_stream_pool();
     check_indices();
     check_text_mask();
