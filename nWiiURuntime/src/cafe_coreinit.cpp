@@ -3882,8 +3882,12 @@ runtime.register_handler(
             const uint32_t count = cpu.gpr[5];
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
-            for (uint32_t index = 0; index < count; ++index) {
-                memory.write8(destination + index, value, cpu.pc);
+            if (memcpy_fast_on() && memory.bulk_write_allowed()) {
+                memory.fill(destination, count, std::span{&value, 1}, cpu.pc);
+            } else {
+                for (uint32_t index = 0; index < count; ++index) {
+                    memory.write8(destination + index, value, cpu.pc);
+                }
             }
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -3896,8 +3900,13 @@ runtime.register_handler(
         [](CPUContext& cpu, GuestMemory& memory) {
             memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                   MemoryAccess::write);
-            for (uint32_t index = 0; index < cpu.gpr[4]; ++index) {
-                memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
+            if (memcpy_fast_on() && memory.bulk_write_allowed()) {
+                constexpr uint8_t zero = 0;
+                memory.fill(cpu.gpr[3], cpu.gpr[4], std::span{&zero, 1}, cpu.pc);
+            } else {
+                for (uint32_t index = 0; index < cpu.gpr[4]; ++index) {
+                    memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
+                }
             }
             return HleAction::return_to_lr;
         });

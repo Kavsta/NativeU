@@ -79,6 +79,10 @@ public:
     static GmemMode mode_from_env();
     GmemMode mode() const { return mode_; }
     bool has_arena() const { return arena_active(); }
+    // Replacing individual byte writes is safe only on the owned, untraced arena.
+    bool bulk_write_allowed() const {
+        return arena_active() && !flat_base_ && !external() && !trace_on_;
+    }
     void map(uint32_t address, uint32_t size, MemoryPermissions permissions,
              std::span<const uint8_t> initial = {});
     // Conservative filter for speculative render captures only. A mixed

@@ -1,3 +1,5 @@
+#include "runtime/flip_poll.h"
+#include "runtime/flip_budget.h"
 #include "runtime/gx2_default_controls.h"
 #include "runtime/env_cache.h"
 #include "runtime/gx2_runtime.h"
@@ -2236,6 +2238,21 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
+            // Delay only the calling guest thread. Resuming the same import
+            // commits the flip once, after any remaining guest wait expires.
+            static const bool budget = []{
+                const auto* opt = std::getenv("NWIIU_PACE_VSYNC_SLEEP");
+                return opt && std::string_view(opt) == "1";
+            }();
+            if (budget && machine_ && !machine_->uses_host_threads() && !async_render()) {
+                const auto delay = remaining_flip_ticks(state_.last_flip,
+                    machine_->current_time_ticks(), state_.swap_interval, abi::kTimerClockSpeed);
+                if (delay) {
+                    FlipPoll::waiting(machine_->current_thread_address());
+                    machine_->sleep_current(delay);
+                    return HleAction::reschedule;
+                }
+            }
             if (machine_) machine_->start_display_clock();
             ++state_.swap_count;
             ++state_.flip_count;

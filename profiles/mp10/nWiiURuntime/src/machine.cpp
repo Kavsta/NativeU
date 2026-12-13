@@ -1,3 +1,4 @@
+#include "runtime/flip_poll.h"
 #include "runtime/machine.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
@@ -778,6 +779,8 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     const char* carry = NWII_CACHED_GETENV("NWIIU_CORE_BUDGET");
     const bool share_budget = carry && std::string_view(carry) == "1";
     CafeTurnBudget turns;
+    const auto* backoff = NWII_CACHED_GETENV("NWIIU_FLIP_BACKOFF");
+    FlipPoll poll(display_clock_ && (!backoff || std::string_view(backoff) != "0"));
     uint64_t executed = 0;
     const bool sync_trace = NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
     constexpr std::array<uint32_t, 12> sync_watch_addresses{
@@ -855,6 +858,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             before > std::numeric_limits<uint64_t>::max() - allowance
                 ? std::numeric_limits<uint64_t>::max()
                 : before + allowance;
+        poll.begin_slice(current_->address);
         auto slice = import_bindings
             ? import_bindings->run_slice(current_->cpu, endpoint, current_->address)
             : executor_.run_slice(current_->cpu, endpoint, current_->address);
@@ -929,6 +933,35 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         }
         if (current_->state == ThreadState::running) {
             enqueue(*current_);
+        }
+        if (poll.record(current_->address, delta) && pending_callbacks_.empty() &&
+            !callback_saved_context_ && display_clock_ && display_clock_->started()) {
+            bool pending = false, ready = false;
+            auto wake = std::numeric_limits<uint64_t>::max();
+            for (const auto& t : threads_) {
+                if (t.state == ThreadState::ready && !poll.sampled(t.address)) {
+                    ready = true;
+                    break;
+                }
+                if (t.state == ThreadState::waiting && t.sleeping) {
+                    pending |= t.address == poll.presenter();
+                    wake = std::min(wake, t.wake_tick);
+                }
+            }
+            if (pending && !ready) {
+                if (CafeCoreinit::alarm_fire_enabled()) {
+                    if (auto alarm = coreinit_.next_alarm_tick())
+                        wake = std::min(wake, *alarm);
+                }
+                const auto now = display_clock_->target_ticks();
+                const auto end = FlipPoll::deadline(now, wake, abi::kTimerClockSpeed);
+                if (end > now) {
+                    display_clock_->idle_to(now, end);
+                    const auto actual = display_clock_->target_ticks();
+                    if (actual > coreinit_.ticks())
+                        coreinit_.advance_ticks(actual - coreinit_.ticks());
+                }
+            }
         }
         // NWIIU_IDLE_SKIP=1 (default off). Guest worker threads that
         // poll a flag with OSYieldThread never block, so virtual time (one

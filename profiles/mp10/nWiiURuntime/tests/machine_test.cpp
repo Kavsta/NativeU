@@ -6,6 +6,8 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <filesystem>
 #include <optional>
 #include <type_traits>
@@ -767,6 +769,46 @@ void test_vsync_wait_advances_one_sixtieth_second() {
         "GX2WaitForVsync advances 1/60 second of the guest time base");
 }
 
+void test_cooperative_flip_wait() {
+    using namespace nwii::runtime;
+    auto image = make_image();
+    image.imports.emplace(kWaitForVsync, ImportTarget{"gx2", "GX2SwapScanBuffers"});
+    Machine machine(image);
+    if (machine.uses_host_threads()) return;
+    unsigned events = 0;
+    machine.cafe_runtime().gx2().attach_event_callback(
+        &events, [](void* ctx, Gx2Event event, const Gx2State&) {
+            if (event == Gx2Event::swap_scan_buffers) ++*static_cast<unsigned*>(ctx);
+        });
+    const auto flip = [&] {
+        machine.main_context().pc = kWaitForVsync;
+        machine.main_context().lr = kReturnA;
+        const auto stop = machine.run(2, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          stop.instruction_count == 2 && machine.main_context().pc == kReturnA + 8,
+                      "flip waits preserve the caller and instruction budget");
+    };
+    flip();
+    const auto first = machine.cafe_runtime().gx2().state().last_flip;
+    flip();
+    const auto& state = machine.cafe_runtime().gx2().state();
+    test::require(events == 2 && state.swap_count == 2 && state.flip_count == 2,
+                  "resuming an early flip publishes one event");
+    const auto active = [](const char* name) {
+        const auto* value = std::getenv(name);
+        return value && std::string_view(value) == "1";
+    };
+    if (!active("NWIIU_GUEST_CLOCK")) {
+        const auto interval = state.last_flip - first;
+        const auto period = abi::kTimerClockSpeed / 60;
+        test::require(active("NWIIU_PACE_VSYNC_SLEEP") ? interval == period : interval < period,
+                      "only paced cooperative flips wait for the previous interval");
+    } else if (active("NWIIU_PACE_VSYNC_SLEEP")) {
+        test::require(state.last_flip >= first + abi::kTimerClockSpeed / 60,
+                      "a paced display-clock retry cannot publish the flip early");
+    }
+}
+
 void test_cooperative_clock_wakes_vblank_waiter() {
     auto image = make_image();
     image.imports.emplace(kWaitForVsync,
@@ -935,6 +977,7 @@ int main() {
     test_return_bearing_guest_callback_reschedules_and_restores_hle(true);
     test_return_bearing_guest_callback_reschedules_and_restores_hle(false);
     test_vsync_wait_advances_one_sixtieth_second();
+    test_cooperative_flip_wait();
     test_cooperative_clock_wakes_vblank_waiter();
     test_machine_binds_owned_filesystem_handlers();
     test_machine_binds_owned_proc_ui_handlers();

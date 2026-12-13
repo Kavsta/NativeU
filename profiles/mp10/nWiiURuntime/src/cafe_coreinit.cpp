@@ -1,3 +1,4 @@
+#include "runtime/flip_poll.h"
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
@@ -27,6 +28,13 @@
 
 namespace nwii::runtime {
 namespace {
+bool memcpy_fast_on() {
+    static const bool on = [] {
+        const auto* v = NWII_CACHED_GETENV("NWIIU_MEMCPY_FAST");
+        return v && std::string_view(v) == "1";
+    }();
+    return on;
+}
 constexpr uint32_t kErreulaHandle = 0x45525245;
 constexpr uint32_t kSwkbdHandle = 0x53574B42;
 constexpr uint32_t kErreulaStub = 0xC1000000;
@@ -2808,6 +2816,11 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            if (memcpy_fast_on() &&
+                memory.move_bytes(destination, source, count, cpu.pc)) {
+                cpu.gpr[3] = destination;
+                return HleAction::return_to_lr;
+            }
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
@@ -2834,8 +2847,12 @@ runtime.register_handler(
             const uint32_t count = cpu.gpr[5];
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
-            for (uint32_t index = 0; index < count; ++index) {
-                memory.write8(destination + index, value, cpu.pc);
+            if (memcpy_fast_on() && memory.bulk_write_allowed()) {
+                memory.fill(destination, count, std::span{&value, 1}, cpu.pc);
+            } else {
+                for (uint32_t index = 0; index < count; ++index) {
+                    memory.write8(destination + index, value, cpu.pc);
+                }
             }
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -2848,8 +2865,13 @@ runtime.register_handler(
         [](CPUContext& cpu, GuestMemory& memory) {
             memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                   MemoryAccess::write);
-            for (uint32_t index = 0; index < cpu.gpr[4]; ++index) {
-                memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
+            if (memcpy_fast_on() && memory.bulk_write_allowed()) {
+                constexpr uint8_t zero = 0;
+                memory.fill(cpu.gpr[3], cpu.gpr[4], std::span{&zero, 1}, cpu.pc);
+            } else {
+                for (uint32_t index = 0; index < cpu.gpr[4]; ++index) {
+                    memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
+                }
             }
             return HleAction::return_to_lr;
         });
@@ -3425,6 +3447,7 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            FlipPoll::yielded();
             // Host-thread mode: when no other thread could take this core,
             // a yield is a no-op; skip the slice exit and scheduler round.
             if (machine_->host_thread_count() != 0 &&

@@ -132,6 +132,11 @@ endforeach()
 add_test(NAME scan_copy_fast COMMAND scan_copy_test)
 set_tests_properties(scan_copy_fast PROPERTIES ENVIRONMENT "NWIIU_SCAN_LAYOUT=1;NWIIU_GMEM_FAST=1")
 
+add_test(NAME machine_cooperative_flip COMMAND machine_test)
+set_tests_properties(machine_cooperative_flip PROPERTIES ENVIRONMENT "NWIIU_PACE_VSYNC_SLEEP=1;NWIIU_GUEST_CLOCK=0;NWIIU_HOST_THREADS=0")
+add_test(NAME machine_display_flip COMMAND machine_test)
+set_tests_properties(machine_display_flip PROPERTIES ENVIRONMENT "NWIIU_PACE_VSYNC_SLEEP=1;NWIIU_GUEST_CLOCK=1;NWIIU_HOST_THREADS=0")
+
 if(APPLE AND NWIIU_ENABLE_METAL)
     find_package(SDL3 3.2 REQUIRED CONFIG)
     add_executable(mp10_geometry_render_test nWiiURuntime/tests/geometry_render_test.cpp)
@@ -193,3 +198,9 @@ add_executable(ppc_pairs_test "${PROJECT_SOURCE_DIR}/nWiiURecomp/tests/ppc_pairs
 target_link_libraries(ppc_pairs_test PRIVATE nwiiu_recomp)
 target_include_directories(ppc_pairs_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
 add_test(NAME ppc_pairs_test COMMAND ppc_pairs_test)
+
+# Keep patch list replacement and edge semantics aligned across both runtimes.
+add_executable(patch_guard_test "${PROJECT_SOURCE_DIR}/nWiiURuntime/tests/patch_guard_test.cpp")
+target_link_libraries(patch_guard_test PRIVATE nwiiu_runtime)
+target_include_directories(patch_guard_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
+add_test(NAME patch_guard_test COMMAND patch_guard_test)

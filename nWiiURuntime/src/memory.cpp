@@ -846,7 +846,7 @@ void GuestMemory::write_bytes(uint32_t address,
 
 bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
                              uint32_t count, uint32_t pc) {
-    if (arena_ == nullptr || flat_base_ != nullptr || external() || trace_on_) {
+    if (!bulk_write_allowed()) {
         return false;
     }
     validate_range(source, count, pc, MemoryAccess::read);
@@ -861,7 +861,7 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
 
 bool GuestMemory::write_bytes_bulk(uint32_t address,
                                    std::span<const uint8_t> input, uint32_t pc) {
-    if (arena_ == nullptr || flat_base_ != nullptr || external() || trace_on_ ||
+    if (!bulk_write_allowed() ||
         uint64_t{address} + input.size() > (uint64_t{1} << 32)) {
         return false;
     }

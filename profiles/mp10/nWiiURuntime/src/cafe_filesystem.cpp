@@ -1,5 +1,6 @@
 #include "runtime/cafe_shared_path.h"
 #include "runtime/cafe_filesystem.h"
+#include "runtime/fs_read_bulk.h"
 #include "runtime/env_cache.h"
 
 #include "runtime/cafe_abi.h"
@@ -1245,12 +1246,10 @@ int32_t CafeFilesystem::read_file(uint32_t client, uint32_t command,
                 ? file.decoded_contents.size() - file.position
                 : 0;
         transferred = std::min(total, available);
-        for (uint64_t index = 0; index < transferred; ++index) {
-            memory_.write8(
-                destination + static_cast<uint32_t>(index),
-                file.decoded_contents[static_cast<size_t>(file.position +
-                                                           index)],
-                pc);
+        if (transferred) {
+            fsbulk::copy_to_guest(memory_, destination,
+                                  file.decoded_contents.data() + static_cast<size_t>(file.position),
+                                  static_cast<size_t>(transferred), pc, fsbulk::on());
         }
     } else {
         file.stream.clear();
@@ -1259,23 +1258,13 @@ int32_t CafeFilesystem::read_file(uint32_t client, uint32_t command,
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, error_mask);
         }
-        std::array<char, 4096> bytes{};
-        while (transferred < total) {
-            const auto amount = static_cast<std::streamsize>(
-                std::min<uint64_t>(bytes.size(), total - transferred));
-            file.stream.read(bytes.data(), amount);
-            const auto read = file.stream.gcount();
-            for (std::streamsize index = 0; index < read; ++index) {
-                memory_.write8(
-                    destination +
-                        static_cast<uint32_t>(transferred + index),
-                    static_cast<uint8_t>(bytes[index]), pc);
-            }
-            transferred += static_cast<uint64_t>(read);
-            if (read != amount) {
-                break;
-            }
-        }
+        const bool bulk = fsbulk::on();
+        transferred = fsbulk::read_stream(
+            file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+            [&](const uint8_t* bytes, size_t size, uint64_t offset) {
+                fsbulk::copy_to_guest(memory_, destination + static_cast<uint32_t>(offset),
+                                      bytes, size, pc, bulk);
+            });
     }
     file.position += transferred;
     file.stream.clear();
@@ -1342,22 +1331,13 @@ int32_t CafeFilesystem::read_file_with_pos(
     if (file.stream.fail()) {
         return finish(client, kErrorOutOfRange, error_mask);
     }
-    std::array<char, 4096> bytes{};
-    while (transferred < total) {
-        const auto amount = static_cast<std::streamsize>(
-            std::min<uint64_t>(bytes.size(), total - transferred));
-        file.stream.read(bytes.data(), amount);
-        const auto read = file.stream.gcount();
-        for (std::streamsize index = 0; index < read; ++index) {
-            memory_.write8(destination + static_cast<uint32_t>(transferred +
-                                                               index),
-                           static_cast<uint8_t>(bytes[index]), pc);
-        }
-        transferred += static_cast<uint64_t>(read);
-        if (read != amount) {
-            break;
-        }
-    }
+    const bool bulk = fsbulk::on();
+    transferred = fsbulk::read_stream(
+        file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+        [&](const uint8_t* bytes, size_t size, uint64_t offset) {
+            fsbulk::copy_to_guest(memory_, destination + static_cast<uint32_t>(offset),
+                                  bytes, size, pc, bulk);
+        });
     file.position = static_cast<uint64_t>(position) + transferred;
     file.stream.clear();
     if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {

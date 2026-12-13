@@ -20,6 +20,8 @@ extern uint32_t g_patch_hi;
 // Diagnostic: NWIIU_DISABLE_LO/HI defer every block overlapping [lo, hi), which
 // allows bisecting a misbehaving block at runtime instead of per rebuild.
 extern bool g_disable_range_active;
+// Mirror the shared runtime's single-load rejection for unpatched code.
+extern bool g_patch_any;
 // Blocks holding loader-relocated words are deferred by default because
 // enabling them breaks rendering; NWIIU_RELOC_BLOCKS re-enables them so the
 // defect can be reproduced without regenerating the module.
@@ -30,6 +32,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count);
 bool range_has_patch_slow(uint32_t start, uint32_t instructions);
 
 inline bool range_has_patch(uint32_t start, uint32_t instructions) {
+    if (!g_patch_any) return false;
     if (!g_disable_range_active) {
         if (g_patched_count == 0) {
             return false;
