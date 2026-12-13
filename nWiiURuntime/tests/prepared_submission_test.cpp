@@ -52,6 +52,47 @@ void ordering(bool serial) {
     test::require(closed && seen.size() == 2049, "shutdown drains the last partial batch");
 }
 
+void uploads(bool serial) {
+    std::vector<unsigned> seen;
+    Queue queue([&](Packet& p) { seen.push_back(p.id); }, []() noexcept {}, serial);
+    for (unsigned n = 0; n < 64; ++n) {
+        queue.submit([&](Packet& p) { p.id = 2*n; });
+        std::vector<uint8_t> bytes(45, static_cast<uint8_t>(2*n+1));
+        queue.upload(std::move(bytes), [&](std::span<const uint8_t> data) {
+            test::require(data.size() == 45 && data.front() == data.back(),
+                          "upload did not retain decoded bytes");
+            seen.push_back(data.front());
+        });
+        bytes.assign(45, 0);
+        if (serial) test::require(seen.size() == 2*n+2, "serial upload must retire");
+    }
+    queue.drain();
+    test::require(seen.size() == 128, "missing draw or upload");
+    for (unsigned i = 0; i < seen.size(); ++i)
+        test::require(seen[i] == i, "upload reordered across draw");
+    std::vector<uint8_t> large(4 * 1024 * 1024 + 1, 77);
+    large.resize(1);
+    bool ready = false;
+    queue.upload(std::move(large), [&](std::span<const uint8_t> data) {
+        ready = data.size() == 1 && data[0] == 77;
+    });
+    test::require(ready, "oversized allocation did not use synchronous handoff");
+}
+
+void upload_error() {
+    Queue queue([](Packet&) {}, []() noexcept {});
+    bool caught = false;
+    try {
+        queue.upload({1, 2}, [](std::span<const uint8_t>) {
+            throw std::runtime_error("upload");
+        });
+        queue.drain();
+    } catch (const std::runtime_error& e) {
+        caught = e.what() == std::string("upload");
+    }
+    test::require(caught, "upload failure did not propagate");
+}
+
 void failure(bool barrier) {
     bool caught = false, closed = false;
     {
@@ -70,6 +111,9 @@ void failure(bool barrier) {
 } // namespace
 
 int main() {
+    uploads(false);
+    uploads(true);
+    upload_error();
     ordering(false);
     ordering(true);
     failure(false);

@@ -1609,8 +1609,8 @@ private:
         const bool srgb = raster_state_enabled(NWII_CACHED_GETENV("NWIIU_TEX_SRGB")) &&
             (value.format == 0x431 || value.format == 0x433 || value.format == 0x41A);
         return gpu_textures_
-            .emplace(key, gpu_->create_texture(value.width, value.height,
-                                               pixels, srgb))
+            .emplace(key, gpu_->create_sampled_image(value.width, value.height,
+                                                     std::move(pixels), srgb))
             .first->second;
     }
     void gpu_uniforms(

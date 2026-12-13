@@ -297,6 +297,27 @@ public:
         return result;
     }
 
+    // Queue only fresh immutable images. Updates, render targets and borrowed
+    // spans continue to synchronize. release() drains outstanding host work.
+    Texture create_sampled_image(uint32_t width, uint32_t height,
+                                 std::vector<uint8_t>&& pixels, bool srgb) {
+        static const bool enabled =
+            raster_state_enabled(std::getenv("NWIIU_PREPARED_UPLOADS"));
+        if (!enabled || !submission_ || pixels.empty())
+            return create_texture(width, height, pixels, srgb);
+        const auto image = create_texture(width, height, {}, srgb);
+        try {
+            submission_->upload(std::move(pixels),
+                [this, image](std::span<const uint8_t> data) {
+                    encode_upload(image, data);
+                });
+        } catch (...) {
+            SDL_ReleaseGPUTexture(device_, image.handle);
+            throw;
+        }
+        return image;
+    }
+
     void copy_texture(Texture source, Texture destination) {
         auto encode = [&] { encode_copy_texture(source, destination); };
         if (submission_) submission_->sync(encode);

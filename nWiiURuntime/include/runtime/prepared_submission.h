@@ -9,6 +9,7 @@
 #include <exception>
 #include <functional>
 #include <stdexcept>
+#include <span>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -131,6 +132,23 @@ public:
         publish();
         ring_.drain();
         check();
+    }
+
+    // A completed decode owns its pixels. Publish it behind all earlier draws
+    // and ahead of the next one. Limit the storage retained by each ring slot,
+    // including excess vector capacity. Larger inputs borrow through sync().
+    template<class Encode>
+    void upload(std::vector<uint8_t>&& pixels, Encode encode) {
+        constexpr size_t limit = 4 * 1024 * 1024;
+        if (serial_ || pixels.capacity() > limit) {
+            sync([&] { encode(std::span<const uint8_t>{pixels}); });
+            return;
+        }
+        auto& batch = begin();
+        batch.barrier = [data = std::move(pixels), encode = std::move(encode)] {
+            encode(std::span<const uint8_t>{data});
+        };
+        publish();
     }
 
     // A synchronous handoff for readbacks, flushes and operations that may
