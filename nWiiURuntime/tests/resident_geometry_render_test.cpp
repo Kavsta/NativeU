@@ -115,6 +115,12 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
         }
         if (i % 30 == 29) gpu.stage_frame_end();
     }
+    if (gpu_batch_mode() == 1 &&
+        rthread::parse_mode(std::getenv("NWIIU_PREPARED_SUBMIT")) != rthread::Mode::off) {
+        test::require(gpu.prepared_batches() > 1, "worker encoded multiple batches");
+    } else {
+        test::require(!gpu.prepared_batches(), "reference path stayed synchronous");
+    }
     gpu.release(target);
     return images;
 }
@@ -141,7 +147,11 @@ layout(location=0) out vec4 color;
 layout(set=3,binding=0) uniform PS { vec4 color; } p;
 void main() { color = p.color; }
 )", shaderc_fragment_shader);
+    const auto* requested = std::getenv("NWIIU_PREPARED_SUBMIT");
+    const std::string mode = requested ? requested : "0";
+    setenv("NWIIU_PREPARED_SUBMIT", "0", 1);
     const auto transient = render(shader, false);
+    setenv("NWIIU_PREPARED_SUBMIT", mode.c_str(), 1);
     test::require(transient == render(shader, true),
                   "resident and transient paths render byte-identical changed scenes");
     test::require(transient == render(shader, true, true),

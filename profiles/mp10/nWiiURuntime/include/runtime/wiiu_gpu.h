@@ -3,6 +3,7 @@
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/sdl_draw_bindings.h"
+#include "runtime/prepared_submission.h"
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/mp10_indices.h"
 #include "runtime/latte_shader.h"
@@ -68,8 +69,31 @@ public:
         std::array<uint32_t, 4> varying{};
     };
 
+    using DrawStorage = PreparedDrawStorage<VertexStream, Texture>;
     using RectQuad = std::array<RectVertex, 4>;
 
+private:
+    // Published packets have no spans into the guest or the draw scratch
+    // arena. Cached geometry is immutable, transient streams copy their data.
+    struct DrawPacket : DrawStorage {
+        SDL_GPUGraphicsPipeline* pipeline{};
+        Texture target{};
+        std::optional<Raster> raster;
+        uint32_t instances{};
+        Mp10IndexOwner owner;
+        std::vector<uint32_t> indices;
+    };
+    using Submission = PreparedSubmission<DrawPacket>;
+    std::unique_ptr<Submission> submission_;
+
+    void cancel_pending() noexcept {
+        if (!command_) return;
+        end_raster_pass();
+        SDL_CancelGPUCommandBuffer(command_);
+        command_ = nullptr;
+    }
+
+public:
     WiiUGpu() {
         if (const auto* value = std::getenv("NWIIU_BATCH_FLUSH")) {
             char* end = nullptr;
@@ -127,21 +151,40 @@ public:
 #endif
     }
 
+    // Present and pipeline creation stay on the caller. Only the encoder
+    // thread accesses a live command buffer, including copies and readbacks.
+    void start_submission(bool serial) {
+        if (submission_ || command_) throw std::logic_error("GPU submission already active");
+        submission_ = std::make_unique<Submission>([this](DrawPacket& p) {
+            encode_draw(p.pipeline, p.target, p.streams,
+                        p.owner ? std::span<const uint32_t>(*p.owner)
+                                : std::span<const uint32_t>(p.indices),
+                        p.vertex, p.fragment, p.vertex_textures, p.textures,
+                        p.raster ? &*p.raster : nullptr, p.instances, p.owner);
+        }, [this]() noexcept { cancel_pending(); }, serial);
+    }
+
+    bool prepared() const { return submission_ != nullptr; }
+    void stop_submission() noexcept { submission_.reset(); }
+
+    void submit_pending() {
+        if (submission_) submission_->sync([this] { flush(); });
+        else flush();
+    }
+
     void wait_idle() {
-        flush();
+        submit_pending();
         if (!SDL_WaitForGPUIdle(device_)) {
             fail("SDL_WaitForGPUIdle");
         }
     }
 
     ~WiiUGpu() {
+        submission_.reset();
 #ifdef NWIIU_ENABLE_METAL
         stages_.stop();
 #endif
-        if (command_ != nullptr) {
-            end_raster_pass();
-            SDL_CancelGPUCommandBuffer(command_);
-        }
+        cancel_pending();
         SDL_WaitForGPUIdle(device_);
         for (const auto& [key, pipeline] : pipelines_) {
             static_cast<void>(key);
@@ -253,6 +296,13 @@ public:
     }
 
     void copy_texture(Texture source, Texture destination) {
+        auto encode = [&] { encode_copy_texture(source, destination); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_copy_texture(Texture source, Texture destination) {
         end_raster_pass();
         auto* command = command_buffer();
         auto* pass = SDL_BeginGPUCopyPass(command);
@@ -263,6 +313,8 @@ public:
         SDL_EndGPUCopyPass(pass);
         finish_operation();
     }
+
+public:
 
     Texture create_depth_target(uint32_t width, uint32_t height) {
         SDL_GPUTextureCreateInfo info{};
@@ -283,6 +335,13 @@ public:
     }
 
     void clear_depth(Texture depth, const DepthClear& clear) {
+        auto encode = [&] { encode_clear_depth(depth, clear); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_clear_depth(Texture depth, const DepthClear& clear) {
         end_raster_pass();
         auto* command = command_buffer();
         const auto info = depth_target_info(depth, clear);
@@ -291,7 +350,16 @@ public:
         finish_operation();
     }
 
+public:
+
     void upload(Texture texture, std::span<const uint8_t> pixels) {
+        auto encode = [&] { encode_upload(texture, pixels); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_upload(Texture texture, std::span<const uint8_t> pixels) {
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
@@ -318,14 +386,32 @@ public:
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
     }
 
+public:
+
     void release(Texture texture) {
         if (texture.handle != nullptr) {
+            if (submission_) {
+                try {
+                    submission_->drain();
+                } catch (...) {
+                    // Stop the consumer before releasing resources on error.
+                    submission_.reset();
+                    throw;
+                }
+            }
             bindings_.reset();
             SDL_ReleaseGPUTexture(device_, texture.handle);
         }
     }
 
     void clear(Texture target, const std::array<float, 4>& color) {
+        auto encode = [&] { encode_clear(target, color); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_clear(Texture target, const std::array<float, 4>& color) {
         end_raster_pass();
         auto* command = command_buffer();
         const SDL_GPUColorTargetInfo info{
@@ -338,6 +424,18 @@ public:
         finish_operation();
     }
 
+public:
+
+    // Consume scratch arrays only after pipeline selection and validation.
+    // Callers must rebuild scratch on the next draw, even after a fallback.
+    void draw_prepared(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+                       const LatteTranslation& translated, Texture target,
+                       DrawStorage& data, std::span<const uint32_t> indices,
+                       const Raster* raster, uint32_t instances, const Mp10IndexOwner& owner) {
+        issue_draw(key, translated, target, data.streams, indices, data.vertex, data.fragment,
+                   data.vertex_textures, data.textures, raster, instances, owner, &data);
+    }
+
     void draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
               const LatteTranslation& translated, Texture target,
               std::span<const VertexStream> streams,
@@ -347,7 +445,60 @@ public:
               std::span<const Texture> vertex_sampled,
               std::span<const Texture> sampled, const Raster* raster = nullptr,
               uint32_t instances = 1, const Mp10IndexOwner& owner = {}) {
+        issue_draw(key, translated, target, streams, indices, vertex_uniforms, fragment_uniforms,
+                   vertex_sampled, sampled, raster, instances, owner, nullptr);
+    }
+
+private:
+    void issue_draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+              const LatteTranslation& translated, Texture target,
+              std::span<const VertexStream> streams,
+              std::span<const uint32_t> indices,
+              std::span<const uint32_t> vertex_uniforms,
+              std::span<const uint32_t> fragment_uniforms,
+              std::span<const Texture> vertex_sampled,
+              std::span<const Texture> sampled, const Raster* raster,
+              uint32_t instances, const Mp10IndexOwner& owner,
+              DrawStorage* transfer) {
         auto* pipeline = graphics_pipeline(key, translated, streams, raster);
+        if (!submission_) {
+            encode_draw(pipeline, target, streams, indices, vertex_uniforms,
+                        fragment_uniforms, vertex_sampled, sampled, raster, instances, owner);
+            return;
+        }
+        submission_->submit([&](DrawPacket& p) {
+            p.pipeline = pipeline;
+            p.target = target;
+            if (raster) p.raster = *raster;
+            else p.raster.reset();
+            p.instances = instances;
+            if (owner && owner->data() == indices.data() && owner->size() == indices.size()) {
+                p.owner = owner;
+            } else {
+                p.owner.reset();
+                p.indices.assign(indices.begin(), indices.end());
+            }
+            if (transfer) {
+                p.exchange(*transfer);
+            } else {
+                p.streams.assign(streams.begin(), streams.end());
+                p.vertex.assign(vertex_uniforms.begin(), vertex_uniforms.end());
+                p.fragment.assign(fragment_uniforms.begin(), fragment_uniforms.end());
+                p.vertex_textures.assign(vertex_sampled.begin(), vertex_sampled.end());
+                p.textures.assign(sampled.begin(), sampled.end());
+            }
+        });
+    }
+
+private:
+    void encode_draw(SDL_GPUGraphicsPipeline* pipeline, Texture target,
+                     std::span<const VertexStream> streams,
+                     std::span<const uint32_t> indices,
+                     std::span<const uint32_t> vertex_uniforms,
+                     std::span<const uint32_t> fragment_uniforms,
+                     std::span<const Texture> vertex_sampled,
+                     std::span<const Texture> sampled, const Raster* raster,
+                     uint32_t instances, const Mp10IndexOwner& owner) {
         auto* command = command_buffer();
         GeometryUpload geometry(device_, vertex_bindings_, streams.size());
         prepare_geometry(command, streams, indices, geometry, owner);
@@ -374,7 +525,25 @@ public:
         trim_geometry_cache();
     }
 
+public:
     void draw_rects(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+        const LatteTranslation& translated, Texture target,
+        std::span<const VertexStream> streams,
+        std::span<const RectQuad> rects,
+        std::span<const uint32_t> base_vertex_uniforms,
+        std::span<const uint32_t> fragment_uniforms,
+        std::span<const Texture> vertex_sampled,
+        std::span<const Texture> sampled, const Raster* raster = nullptr,
+        uint32_t instances = 1) {
+        auto encode = [&] { encode_draw_rects(key, translated, target, streams, rects, base_vertex_uniforms,
+                               fragment_uniforms, vertex_sampled, sampled, raster, instances); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_draw_rects(
         const std::tuple<uint32_t, uint32_t, uint32_t>& key,
         const LatteTranslation& translated, Texture target,
         std::span<const VertexStream> streams,
@@ -430,7 +599,17 @@ public:
         trim_geometry_cache();
     }
 
+public:
+
     std::vector<uint8_t> download(Texture texture) {
+        if (!submission_) return encode_download(texture);
+        std::vector<uint8_t> result;
+        submission_->sync([&] { result = encode_download(texture); });
+        return result;
+    }
+
+private:
+    std::vector<uint8_t> encode_download(Texture texture) {
         end_raster_pass();
         const size_t size = static_cast<size_t>(texture.width) *
                             texture.height * 4;
@@ -461,6 +640,7 @@ public:
         return pixels;
     }
 
+public:
     struct AsyncReadback {
         SDL_GPUTransferBuffer* transfer{};
         SDL_GPUFence* fence{};
@@ -468,6 +648,13 @@ public:
     };
 
     void begin_download(Texture texture, AsyncReadback& read) {
+        auto encode = [&] { encode_begin_download(texture, read); };
+        if (submission_) submission_->sync(encode);
+        else encode();
+    }
+
+private:
+    void encode_begin_download(Texture texture, AsyncReadback& read) {
         if (read.fence != nullptr) {
             throw std::logic_error("scan readback is still in flight");
         }
@@ -495,6 +682,8 @@ public:
             fail("SDL_SubmitGPUCommandBufferAndAcquireFence");
         }
     }
+
+public:
 
     bool download_ready(const AsyncReadback& read) const {
         return SDL_QueryGPUFence(device_, read.fence);

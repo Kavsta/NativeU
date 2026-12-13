@@ -11,6 +11,7 @@
 #include "runtime/res_scale.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/sdl_draw_bindings.h"
+#include "runtime/prepared_submission.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gpu_stream.h"
 #include "runtime/gpu_pass_trace.h"
@@ -339,7 +340,16 @@ public:
                 break;
             }
         }
+        const auto mode = rthread::parse_mode(std::getenv("NWIIU_PREPARED_SUBMIT"));
+        if (gpu_batch_mode() == 1 && mode != rthread::Mode::off) {
+            prepared_ = std::make_unique<BatchSubmission>([this](const RecordedBatch& b) {
+                encode_records(b.bytes, b.stage, b.draws, b.subs, b.vertices, b.textures,
+                               b.uniforms, b.words);
+            }, []() noexcept {}, mode == rthread::Mode::serial);
+        }
     }
+
+    uint64_t prepared_batches() const { return prepared_ ? prepared_->submitted() : 0; }
 
     size_t pipeline_count() {
         std::lock_guard lock(pipelines_mutex_);
@@ -403,6 +413,7 @@ public:
             flush();
         } catch (...) {
         }
+        prepared_.reset();
         SDL_WaitForGPUIdle(device_);
         // Resource deleters capture device_: release owners before destroying it.
         vb_pool_.clear();
@@ -935,6 +946,7 @@ public:
     }
 
     void release(Texture texture) {
+        drain_prepared();
         flush_if_used(texture.handle, "release");
         if (upl_.contains(texture.handle)) {
             flush_uploads();
@@ -1079,6 +1091,16 @@ public:
     // with the same target.
     // `why` names the trigger for the NWIIU_PASS_TRACE diagnostic only.
     void flush(const char* why = "ext") {
+        flush_records(why, false);
+        drain_prepared();
+    }
+
+private:
+    void drain_prepared() {
+        if (prepared_) prepared_->drain();
+    }
+
+    void flush_records(const char* why, bool overlap) {
         flush_why_ = why;
         flush_uploads();  // cspresent NWIIU_TEX_UPLOAD_BATCH: staged uploads first
         if (gpu_batch_mode() == 2) {
@@ -1090,93 +1112,23 @@ public:
         }
         const auto t0 = timing_now();
         const size_t bytes = arena_.used();
-        ensure_batch_buffers(bytes);
-        auto* mapped = static_cast<uint8_t*>(
-            SDL_MapGPUTransferBuffer(device_, batch_transfer_, true));
-        if (mapped == nullptr) {
-            fail("SDL_MapGPUTransferBuffer batch");
-        }
-        std::memcpy(mapped, stage_.data(), bytes);
-        SDL_UnmapGPUTransferBuffer(device_, batch_transfer_);
-        auto* command = command_buffer();
-        gpuenc::TagScope enc_tag("arena");  // pm18 diag: blit ms by kind in GPU-ENC-WIN
-        auto* copy_pass = SDL_BeginGPUCopyPass(command);
-        const SDL_GPUTransferBufferLocation source{batch_transfer_, 0};
-        const SDL_GPUBufferRegion destination{
-            batch_buffer_, 0, static_cast<uint32_t>(bytes)};
-        SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
-        SDL_EndGPUCopyPass(copy_pass);
-
-        SDL_GPURenderPass* pass = nullptr;
-        SDL_GPUTexture* pass_target = nullptr;
-        SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
-        const Rec* previous = nullptr;
-        SdlDrawBindings draw_bindings;
-        std::vector<SDL_GPUBufferBinding> vb;
-        std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
-        for (const auto& rec : recs_) {
-            const bool fresh =
-                pass == nullptr ||
-                !same_render_pass(pass_target, rec.target.handle);
-            if (fresh) {
-                if (pass != nullptr) {
-                    SDL_EndGPURenderPass(pass);
-                }
-                const SDL_GPUColorTargetInfo color{
-                    rec.target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
-                    SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
-                pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
-                pass_target = rec.target.handle;
-                bound_pipeline = nullptr;
-                previous = nullptr;
-            }
-            if (needs_bind(false, bound_pipeline, rec.pipeline) ||
-                bound_pipeline == nullptr) {
-                SDL_BindGPUGraphicsPipeline(pass, rec.pipeline);
-                draw_bindings.reset();
-                bound_pipeline = rec.pipeline;
-            }
-            vb.clear();
-            for (uint32_t i = 0; i < rec.vb_count; ++i) {
-                const auto& binding = vb_pool_[rec.vb_first + i];
-                vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
-                              binding.offset});
-            }
-            draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
-            if (rec.vs_count != 0 &&
-                !(previous != nullptr && same_samplers(*previous, rec, true))) {
-                vs.clear();
-                for (uint32_t i = 0; i < rec.vs_count; ++i) {
-                    vs.push_back({tex_pool_[rec.vs_first + i], sampler_});
-                }
-                SDL_BindGPUVertexSamplers(pass, 0, vs.data(), vs.size());
-            }
-            if (rec.ps_count != 0 &&
-                !(previous != nullptr && same_samplers(*previous, rec, false))) {
-                ps.clear();
-                for (uint32_t i = 0; i < rec.ps_count; ++i) {
-                    ps.push_back({tex_pool_[rec.ps_first + i], sampler_});
-                }
-                SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
-            }
-            SDL_PushGPUFragmentUniformData(
-                command, 0, uni_bytes(rec.fragment_uniform),
-                uni_size(rec.fragment_uniform));
-            for (uint32_t i = 0; i < rec.sub_count; ++i) {
-                const auto& sub = subs_[rec.sub_first + i];
-                SDL_PushGPUVertexUniformData(command, 0,
-                                             uni_bytes(sub.uniform),
-                                             uni_size(sub.uniform));
-                SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0, 0,
-                                             0);
-            }
-            previous = &rec;
-        }
-        if (pass != nullptr) {
-            SDL_EndGPURenderPass(pass);
-        }
-        submit(command);
         timing_draws_ += recs_.size();
+        if (prepared_) {
+            prepared_->submit([&](RecordedBatch& b) {
+                b.bytes = bytes;
+                b.stage.swap(stage_);
+                b.draws.swap(recs_);
+                b.subs.swap(subs_);
+                b.vertices.swap(vb_pool_);
+                b.textures.swap(tex_pool_);
+                b.uniforms.swap(uniforms_);
+                b.words.swap(uniform_words_);
+            });
+            if (!overlap) drain_prepared();
+        } else {
+            encode_records(bytes, stage_, recs_, subs_, vb_pool_, tex_pool_,
+                           uniforms_, uniform_words_);
+        }
         recs_.clear();
         subs_.clear();
         vb_pool_.clear();
@@ -1188,6 +1140,7 @@ public:
         timing_note(t0, true);
     }
 
+public:
     // ---- NWIIU_GPU_BATCH=2: recorded stream (gpu_stream.h) ----
     static stream::DynState dyn_state(const Raster* raster) {
         stream::DynState dyn;
@@ -1678,6 +1631,7 @@ public:
     }
 
     void flush_if_used(SDL_GPUTexture* handle, const char* why = "ref") {
+        drain_prepared();
         if (gpu_batch_mode() == 2) {
             if (stream_.references(handle)) {
                 flush(why);
@@ -2198,14 +2152,15 @@ private:
         return rec;
     }
 
-    bool same_samplers(const Rec& a, const Rec& b, bool vertex) const {
+    static bool same_samplers(const std::vector<SDL_GPUTexture*>& textures,
+                              const Rec& a, const Rec& b, bool vertex) {
         const uint32_t af = vertex ? a.vs_first : a.ps_first;
         const uint32_t ac = vertex ? a.vs_count : a.ps_count;
         const uint32_t bf = vertex ? b.vs_first : b.ps_first;
         const uint32_t bc = vertex ? b.vs_count : b.ps_count;
         return ac == bc &&
-               std::equal(tex_pool_.begin() + af, tex_pool_.begin() + af + ac,
-                          tex_pool_.begin() + bf);
+               std::equal(textures.begin() + af, textures.begin() + af + ac,
+                          textures.begin() + bf);
     }
 
     using SlabPool = rslab::SlabPool;
@@ -2215,6 +2170,118 @@ private:
         uint32_t offset{};
         ResidentGeometryCache<ResidentVertexBuffer>::EntryPtr owner;
     };
+    struct RecordedBatch {
+        size_t bytes{};
+        std::vector<uint8_t> stage;
+        std::vector<Rec> draws;
+        std::vector<Sub> subs;
+        std::vector<VertexBinding> vertices;
+        std::vector<SDL_GPUTexture*> textures;
+        std::vector<UniformSlot> uniforms;
+        std::vector<uint32_t> words;
+    };
+    using BatchSubmission = PreparedSubmission<RecordedBatch, 1, 2>;
+    std::unique_ptr<BatchSubmission> prepared_;
+
+    // A complete legacy batch, including the staging area, belongs to one
+    // thread until submit. Textures are released only after drain_prepared().
+    void encode_records(size_t bytes, const std::vector<uint8_t>& stage,
+                        const std::vector<Rec>& records, const std::vector<Sub>& subs,
+                        const std::vector<VertexBinding>& vertices,
+                        const std::vector<SDL_GPUTexture*>& textures,
+                        const std::vector<UniformSlot>& slots,
+                        const std::vector<uint32_t>& words) {
+        const auto uniform_data = [&](uint32_t i) { return words.data() + slots[i].first; };
+        const auto uniform_size = [&](uint32_t i) { return slots[i].bytes; };
+        ensure_batch_buffers(bytes);
+        auto* mapped = static_cast<uint8_t*>(
+            SDL_MapGPUTransferBuffer(device_, batch_transfer_, true));
+        if (mapped == nullptr) {
+            fail("SDL_MapGPUTransferBuffer batch");
+        }
+        std::memcpy(mapped, stage.data(), bytes);
+        SDL_UnmapGPUTransferBuffer(device_, batch_transfer_);
+        auto* command = SDL_AcquireGPUCommandBuffer(device_);
+        if (!command) fail("SDL_AcquireGPUCommandBuffer batch");
+        gpuenc::TagScope enc_tag("arena");  // pm18 diag: blit ms by kind in GPU-ENC-WIN
+        auto* copy_pass = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTransferBufferLocation source{batch_transfer_, 0};
+        const SDL_GPUBufferRegion destination{
+            batch_buffer_, 0, static_cast<uint32_t>(bytes)};
+        SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
+        SDL_EndGPUCopyPass(copy_pass);
+
+        SDL_GPURenderPass* pass = nullptr;
+        SDL_GPUTexture* pass_target = nullptr;
+        SDL_GPUGraphicsPipeline* bound_pipeline = nullptr;
+        const Rec* previous = nullptr;
+        SdlDrawBindings draw_bindings;
+        std::vector<SDL_GPUBufferBinding> vb;
+        std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
+        for (const auto& rec : records) {
+            const bool fresh =
+                pass == nullptr ||
+                !same_render_pass(pass_target, rec.target.handle);
+            if (fresh) {
+                if (pass != nullptr) {
+                    SDL_EndGPURenderPass(pass);
+                }
+                const SDL_GPUColorTargetInfo color{
+                    rec.target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
+                    SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+                pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+                pass_target = rec.target.handle;
+                bound_pipeline = nullptr;
+                previous = nullptr;
+            }
+            if (needs_bind(false, bound_pipeline, rec.pipeline) ||
+                bound_pipeline == nullptr) {
+                SDL_BindGPUGraphicsPipeline(pass, rec.pipeline);
+                draw_bindings.reset();
+                bound_pipeline = rec.pipeline;
+            }
+            vb.clear();
+            for (uint32_t i = 0; i < rec.vb_count; ++i) {
+                const auto& binding = vertices[rec.vb_first + i];
+                vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
+                              binding.offset});
+            }
+            draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
+            if (rec.vs_count != 0 &&
+                !(previous != nullptr && same_samplers(textures, *previous, rec, true))) {
+                vs.clear();
+                for (uint32_t i = 0; i < rec.vs_count; ++i) {
+                    vs.push_back({textures[rec.vs_first + i], sampler_});
+                }
+                SDL_BindGPUVertexSamplers(pass, 0, vs.data(), vs.size());
+            }
+            if (rec.ps_count != 0 &&
+                !(previous != nullptr && same_samplers(textures, *previous, rec, false))) {
+                ps.clear();
+                for (uint32_t i = 0; i < rec.ps_count; ++i) {
+                    ps.push_back({textures[rec.ps_first + i], sampler_});
+                }
+                SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
+            }
+            SDL_PushGPUFragmentUniformData(
+                command, 0, uniform_data(rec.fragment_uniform),
+                uniform_size(rec.fragment_uniform));
+            for (uint32_t i = 0; i < rec.sub_count; ++i) {
+                const auto& sub = subs[rec.sub_first + i];
+                SDL_PushGPUVertexUniformData(command, 0,
+                                             uniform_data(sub.uniform),
+                                             uniform_size(sub.uniform));
+                SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0, 0,
+                                             0);
+            }
+            previous = &rec;
+        }
+        if (pass != nullptr) {
+            SDL_EndGPURenderPass(pass);
+        }
+        submit(command);
+    }
+
     VertexBinding stage_vertex(const VertexStream& stream) {
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
             !stream.view->empty() && stream.view->size() % 4 == 0) {
@@ -2304,8 +2371,9 @@ private:
             }
             return;
         }
-        if (batch_full(arena_.used(), recs_.size())) {
-            flush();
+        if (batch_full(arena_.used(), recs_.size()) ||
+            (prepared_ && recs_.size() >= batch_flush_entries())) {
+            flush_records("limit", true);
         }
     }
 
@@ -2351,6 +2419,7 @@ private:
         if (upl_.empty() || upl_flushing_) {
             return;
         }
+        drain_prepared();
         upl_flushing_ = true;
         framecost::Scope cost(framecost::Texture);
         if (ptrace_range_.contains(stage_swap_)) {
@@ -2573,6 +2642,7 @@ private:
     }
 
     SDL_GPUCommandBuffer* command_buffer() {
+        drain_prepared();
         // cspresent NWIIU_TEX_UPLOAD_BATCH: staged uploads go on the queue
         // before any other command buffer (same order as unbatched uploads).
         flush_uploads();

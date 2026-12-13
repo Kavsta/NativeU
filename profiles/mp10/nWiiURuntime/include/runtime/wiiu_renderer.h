@@ -121,6 +121,14 @@ public:
             if (!ok) std::fprintf(stderr, "SDL audio mute: %s\n", SDL_GetError());
             return ok;
         });
+        // Snapshot rendering already has a separate command stream.
+        const auto mode = rthread::parse_mode(NWII_CACHED_GETENV("NWIIU_PREPARED_SUBMIT"));
+        const auto* snapshot = NWII_CACHED_GETENV("NWIIU_ASYNC_RENDER");
+        if (mode != rthread::Mode::off && !(snapshot && snapshot[0] == '1')) {
+            gpu_->start_submission(mode == rthread::Mode::serial);
+            std::fprintf(stderr, "GX2 prepared submission enabled (%s)\n",
+                         mode == rthread::Mode::serial ? "serial" : "overlap");
+        }
         gx2_.attach_event_callback(this, render_event);
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
         // a command ring on the guest thread; this (SDL main) thread renders.
@@ -147,6 +155,7 @@ public:
             async_queue_.clear();
         }
         gx2_.attach_event_callback(nullptr, nullptr);
+        gpu_->stop_submission();
         if (async_scan_) {
             for (size_t target = 0; target < scan_readbacks_.size(); ++target) {
                 auto& scan = scan_readbacks_[target];
@@ -1883,7 +1892,7 @@ private:
         Mp10IndexOwner index_owner;
         const auto& source_indices = draw_indices(state.last_draw, &max_index,
             state.last_draw.mode == 4 ? &index_owner : nullptr, &min_index);
-        auto& streams = stream_scratch_;
+        auto& streams = draw_scratch_.streams;
         streams.clear();
         streams.reserve(translated.vertex_inputs.size());
         if (bulk_vertices_) {
@@ -2132,7 +2141,7 @@ private:
         }
         const auto depth_key = target_key(depth_surface);
         const auto* depth_attachment = raster.state.has_depth ? &depth_key : nullptr;
-        auto& vertex_sampled = vertex_sample_scratch_;
+        auto& vertex_sampled = draw_scratch_.vertex_textures;
         vertex_sampled.clear();
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -2158,7 +2167,7 @@ private:
                 return fallback(error.what());
             }
         }
-        auto& sampled = pixel_sample_scratch_;
+        auto& sampled = draw_scratch_.textures;
         sampled.clear();
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
@@ -2224,8 +2233,8 @@ private:
                     pixels[0], pixels[1], pixels[2], pixels[3]);
             }
         }
-        auto& vertex_uniforms = vertex_uniform_scratch_;
-        auto& pixel_uniforms = pixel_uniform_scratch_;
+        auto& vertex_uniforms = draw_scratch_.vertex;
+        auto& pixel_uniforms = draw_scratch_.fragment;
         try {
             gpu_uniforms(vertex_uniforms, state.vertex_uniform_registers,
                              state.vertex_uniform_blocks,
@@ -2566,9 +2575,8 @@ private:
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, raster_override, instances);
         } else {
-            gpu_->draw(pipeline_key, translated, output, streams, indices,
-                       vertex_uniforms, pixel_uniforms, vertex_sampled,
-                       sampled, raster_override, instances, index_owner);
+            gpu_->draw_prepared(pipeline_key, translated, output, draw_scratch_, indices,
+                                raster_override, instances, index_owner);
         }
         if (depth != nullptr) {
             if (raster.state.depth_write || depth->pending.depth) {
@@ -3511,6 +3519,12 @@ private:
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
+            case Gx2Event::flush:
+                if (gpu_->prepared()) gpu_->submit_pending();
+                break;
+            case Gx2Event::draw_done:
+                if (gpu_->prepared()) gpu_->wait_idle();
+                break;
             case Gx2Event::clear_color:
                 clear(state);
                 break;
@@ -3906,9 +3920,7 @@ private:
     Mp10IndexCache index_cache_;
     // The GPU consumes these spans during draw submission. Keep capacity
     // across draws, but never reuse contents or guest pointers.
-    std::vector<uint32_t> vertex_uniform_scratch_, pixel_uniform_scratch_;
-    std::vector<WiiUGpu::VertexStream> stream_scratch_;
-    std::vector<WiiUGpu::Texture> vertex_sample_scratch_, pixel_sample_scratch_;
+    WiiUGpu::DrawStorage draw_scratch_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TargetKey, DepthTarget> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;

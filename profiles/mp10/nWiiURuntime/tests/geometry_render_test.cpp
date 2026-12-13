@@ -29,6 +29,8 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
     setenv("NWIIU_GPU_RESIDENT_BUFFERS", candidate ? "1" : "0", 1);
     setenv("NWIIU_GPU_MERGE_PASSES", candidate ? "1" : "0", 1);
     WiiUGpu gpu;
+    const auto mode = rthread::parse_mode(std::getenv("NWIIU_PREPARED_SUBMIT"));
+    if (candidate && mode != rthread::Mode::off) gpu.start_submission(mode == rthread::Mode::serial);
     auto target = gpu.create_target(32, 32);
     std::array<WiiUGpu::VertexStream, 3> streams;
     for (size_t i = 0; i < streams.size(); ++i) {
@@ -65,9 +67,21 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
                 std::bit_cast<uint32_t>(frame % 3 == 2 ? 1.0f :
                                        draw % 2 ? 0.25f : 0.75f),
                 std::bit_cast<uint32_t>(1.0f)};
-            gpu.draw({1, 2, 0}, shader, target,
-                     std::span<const WiiUGpu::VertexStream>(&streams[draw % 3], 1),
-                     indices, vu, fu, {}, {});
+            if (gpu.prepared()) {
+                WiiUGpu::DrawStorage scratch;
+                scratch.streams.push_back(streams[draw % 3]);
+                scratch.vertex.assign(vu.begin(), vu.end());
+                scratch.fragment.assign(fu.begin(), fu.end());
+                gpu.draw_prepared({1, 2, 0}, shader, target, scratch, indices,
+                                  nullptr, 1, {});
+                // Reusing the returned storage must not change a queued draw.
+                scratch.vertex.assign(17, 0);
+                scratch.fragment.clear();
+            } else {
+                gpu.draw({1, 2, 0}, shader, target,
+                         std::span<const WiiUGpu::VertexStream>(&streams[draw % 3], 1),
+                         indices, vu, fu, {}, {});
+            }
         }
         auto pixels = gpu.download(target);
         test::require(std::any_of(pixels.begin(), pixels.end(), [](auto v) {
@@ -177,6 +191,8 @@ void main() { color = texture(image0, vec2(0.5)); }
 )";
     shader.fragment_spirv = compile_latte_stage(shader.fragment_glsl, false);
     WiiUGpu gpu;
+    const auto mode = rthread::parse_mode(std::getenv("NWIIU_PREPARED_SUBMIT"));
+    if (mode != rthread::Mode::off) gpu.start_submission(mode == rthread::Mode::serial);
     auto target = gpu.create_target(4, 4);
     constexpr std::array<uint8_t, 4> texel{128, 145, 204, 64};
     WiiUGpu::VertexStream stream{};

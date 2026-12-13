@@ -2208,11 +2208,13 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2Flush", [this](CPUContext&, GuestMemory&) {
             ++state_.flush_count;
+            if (!async_render_) notify(Gx2Event::flush);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2DrawDone", [this](CPUContext& cpu, GuestMemory&) {
             ++state_.flush_count;
+            if (!async_render_) notify(Gx2Event::draw_done);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });

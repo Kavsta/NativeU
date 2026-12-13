@@ -135,6 +135,12 @@ if(APPLE AND NWIIU_ENABLE_METAL)
     add_test(NAME mp10_geometry_render_test COMMAND mp10_geometry_render_test)
     set_tests_properties(mp10_geometry_render_test PROPERTIES SKIP_RETURN_CODE 77
         ENVIRONMENT "NWIIU_GPU_BACKEND=metal;SDL_AUDIO_DRIVER=dummy")
+    foreach(mode IN ITEMS serial on)
+        add_test(NAME mp10_prepared_${mode}_test COMMAND mp10_geometry_render_test)
+        set_tests_properties(mp10_prepared_${mode}_test PROPERTIES
+            SKIP_RETURN_CODE 77 TIMEOUT 90
+            ENVIRONMENT "NWIIU_GPU_BACKEND=metal;SDL_AUDIO_DRIVER=dummy;NWIIU_PREPARED_SUBMIT=${mode}")
+    endforeach()
 endif()
 
 # Runtime-only builds and other titles do not depend on any local game data.

@@ -207,6 +207,8 @@ enum class Gx2Event {
     copy_scan_buffer,
     swap_scan_buffers,
     clear_depth_stencil,
+    flush,
+    draw_done,
 };
 
 using Gx2EventCallback = void (*)(void*, Gx2Event, const Gx2State&);
