@@ -1,5 +1,10 @@
 #pragma once
 
+#include "runtime/gx2_vertex_window.h"
+#include "runtime/gx2_stream_pool.h"
+
+#include <cstdlib>
+
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -92,7 +97,7 @@ public:
 
     template <class Memory>
     Gx2BulkView prepare(const Memory& memory, size_t slot, uint32_t address,
-                        uint32_t size, bool cache) {
+                        uint32_t size, bool cache, Gx2VertexWindow window = {}) {
         auto& current = slots_[slot];
         if (current.prepared) {
             return current.view;
@@ -129,7 +134,12 @@ public:
             lru_.splice(lru_.end(), lru_, buffer.lru);
             // Verify once per draw, even within the same swap. Guest writes
             // to a recycled attribute address can occur between draws.
-            if (std::memcmp(buffer.raw.data(), fresh.bytes.data(), size) != 0) {
+            // The decoded streams describe a single complete snapshot. A
+            // draw may only rely on records checked for that draw. On a
+            // mismatch refresh the whole snapshot and invalidate all layouts.
+            if (window.begin >= window.end || window.end > size) window = {0, size};
+            if (std::memcmp(buffer.raw.data() + window.begin, fresh.bytes.data() + window.begin,
+                            window.end - window.begin) != 0) {
                 ++stats_.changed;
                 update_raw(buffer);
                 buffer.layouts.clear();
@@ -162,7 +172,8 @@ public:
         if (buffer == nullptr || data.empty() || data.size() > (2u << 20)) {
             return {};
         }
-        const auto decoded = std::make_shared<const std::vector<uint8_t>>(std::move(data));
+        const auto decoded = pool_ ? pool_->take(std::move(data))
+            : std::make_shared<const std::vector<uint8_t>>(std::move(data));
         const auto [entry, inserted] = buffer->layouts.emplace(layout, decoded);
         if (inserted) {
             bytes_ += decoded->size();
@@ -180,6 +191,10 @@ private:
     std::map<BufferKey, Buffer> buffers_;
     size_t bytes_{};
     Stats stats_{};
+    std::unique_ptr<Gx2StreamPool> pool_{[] {
+        const auto* value = std::getenv("NWIIU_VTX_INTERN");
+        return value && *value && *value != '0' ? std::make_unique<Gx2StreamPool>() : nullptr;
+    }()};
 };
 
 }  // namespace nwii::runtime

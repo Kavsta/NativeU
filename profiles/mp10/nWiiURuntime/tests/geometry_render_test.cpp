@@ -1,5 +1,6 @@
 #include "runtime/wiiu_gpu.h"
 #include "runtime/gx2_scan_convert.h"
+#include "runtime/sdl_scan_upload.h"
 #include "test_support.h"
 
 #include <shaderc/shaderc.hpp>
@@ -248,6 +249,46 @@ void main() { color = texture(image0, vec2(1.25, 0.5)); }
 }
 } // namespace
 
+static void check_scan_upload() {
+    auto* window = SDL_CreateWindow("Scan upload test", 65, 19, SDL_WINDOW_HIDDEN);
+    test::require(window != nullptr, "hidden scan window");
+    auto* renderer = SDL_CreateRenderer(window, "metal");
+    test::require(renderer != nullptr, "Metal scan renderer");
+    for (int width : {65, 854, 1280}) {
+        constexpr int height = 19;
+        auto* target = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                         SDL_TEXTUREACCESS_TARGET, width, height);
+        test::require(target && SDL_SetRenderTarget(renderer, target), "scan readback target");
+        for (bool streaming : {false, true}) {
+            auto* texture = create_scan_texture(renderer, width, height, streaming);
+            test::require(texture && SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE),
+                          "unblended scan texture");
+            test::require(!upload_scan_rgba8(texture, {}, streaming), "reject truncated image");
+            std::vector<uint8_t> pixels(width * height * 4);
+            for (int frame : {0, 1, 2}) {
+                for (size_t i = 0; i < pixels.size(); ++i)
+                    pixels[i] = static_cast<uint8_t>(i * 29 + frame * 73);
+                test::require(upload_scan_rgba8(texture, pixels, streaming) &&
+                              SDL_RenderTexture(renderer, texture, nullptr, nullptr),
+                              "upload and draw scan");
+                auto* shot = SDL_RenderReadPixels(renderer, nullptr);
+                test::require(shot && shot->w == width && shot->h == height, "read scan image");
+                std::vector<uint8_t> result(pixels.size());
+                test::require(SDL_ConvertPixels(width, height, shot->format, shot->pixels,
+                                              shot->pitch, SDL_PIXELFORMAT_RGBA32,
+                                              result.data(), width * 4) && result == pixels,
+                              "Metal scan bytes including alpha");
+                SDL_DestroySurface(shot);
+            }
+            SDL_DestroyTexture(texture);
+        }
+        SDL_SetRenderTarget(renderer, nullptr);
+        SDL_DestroyTexture(target);
+    }
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+}
+
 int main() {
     // Opt in explicitly: a green CPU-only CTest run must not imply GPU coverage.
     if (std::getenv("NWIIU_GPU_RENDER_TEST") == nullptr) {
@@ -258,6 +299,7 @@ int main() {
         std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
         return 1;
     }
+    check_scan_upload();
     LatteTranslation shader;
     shader.vertex_glsl = R"(#version 450
 layout(location=0) in vec2 position;

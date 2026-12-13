@@ -15,6 +15,7 @@
 // the renderer decodes exactly these ranges in VTX_RANGE mode and pmrt's render
 // thread capture calls the same function (see NOTES "pmr2b:").
 #include "runtime/latte_shader.h"
+#include "runtime/gx2_vertex_window.h"
 
 #include <memory>
 #include <algorithm>
@@ -550,14 +551,11 @@ read_ranges_for(const DrawDesc& d, const IndexRange& index_range,
                              in.buffer_address + in.offset + eb});
                 continue;
             }
-            const uint32_t avail = in.buffer_size / in.stride;
-            if (index_range.min_index >= avail) {
-                continue;
-            }
-            const uint32_t last = std::min(index_range.max_index, avail - 1);
-            r.push_back({in.buffer_address + in.offset +
-                             index_range.min_index * in.stride,
-                         in.buffer_address + in.offset + last * in.stride + eb});
+            const auto window = gx2_vertex_window(in.buffer_size, in.stride,
+                                                  index_range.min_index, index_range.max_index);
+            if (window.end == 0) continue;
+            r.push_back({in.buffer_address + in.offset + window.begin,
+                         in.buffer_address + in.offset + (window.end - in.stride) + eb});
         }
     }
     merge_ranges(r);

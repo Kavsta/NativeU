@@ -21,6 +21,11 @@
 
 namespace nwii::runtime {
 
+// Host presentation only. The guest scan memory and GX2GetLastFrame remain live.
+constexpr bool skip_hidden_scan(uint32_t target, bool enabled, bool visible, bool dumping) {
+    return target == 4 && enabled && !visible && !dumping;
+}
+
 enum class ScanTransfer : uint8_t { none, encode, decode };
 
 constexpr bool gx2_format_is_srgb(uint32_t gx2_format) {

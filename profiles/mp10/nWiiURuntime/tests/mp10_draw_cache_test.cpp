@@ -26,16 +26,35 @@ static void check_geometry(GmemMode mode) {
     cache.prepare(render, 0, address, 8, true);
     test::require(cache.find(0, layout) == decoded, "unchanged guest buffer hit");
 
+    // A different index range must see a same-swap change outside the
+    // previous draw, even when both draws share the same buffer and layout.
+    memory.write32(address + 4, 0x11223344, 0);
+    cache.begin_draw();
+    cache.prepare(render, 0, address, 8, true, gx2_vertex_window(8, 4, 0, 0));
+    test::require(cache.find(0, layout) == decoded, "untouched prefix still reusable");
+    cache.begin_draw();
+    const auto tail = cache.prepare(render, 0, address, 8, true, gx2_vertex_window(8, 4, 1, 1));
+    test::require(!cache.find(0, layout) && tail.read32(address + 4, 0) == 0x11223344,
+                  "freshly referenced suffix invalidates all layouts");
+    bytes = {4, 5, 6};
+    const auto refreshed = cache.remember(0, layout, bytes);
+    test::require(gx2_vertex_window(8, 0, 0, 1).end == 0 &&
+                  gx2_vertex_window(8, 4, 2, 2).end == 0 &&
+                  gx2_vertex_window(8, 4, 1, 0).end == 0 &&
+                  gx2_vertex_window(23, 4, 1, 2, 16).end == 23 &&
+                  gx2_vertex_window(UINT32_MAX, 1, 4, UINT32_MAX, 16).end == UINT32_MAX,
+                  "empty, partial and overflow-safe comparison windows");
+
     RenderSnapshot snapshot;
     snapshot.add(address, 8);
     snapshot.finalize(memory);
     memory.write32(address, 0x87654321, 0);
-    test::require(raw.read32(address, 0) == 0x12345678, "cache owns a stable copy");
+    test::require(tail.read32(address, 0) == 0x12345678, "cache owns a stable copy");
     render.bind(&snapshot);
     test::require(render.contiguous_read(address, 8).empty(), "snapshot forbids live view");
     cache.begin_draw();
     cache.prepare(render, 0, address, 8, true);
-    test::require(cache.find(0, layout) == decoded, "snapshot sees old bytes");
+    test::require(cache.find(0, layout) == refreshed, "snapshot sees old bytes");
     render.bind(nullptr);
     cache.begin_draw();
     const auto changed = cache.prepare(render, 0, address, 8, true);
@@ -74,14 +93,14 @@ static void check_indices() {
     std::array<uint8_t, 256> raw{};
     Mp10IndexOwner owner;
     unsigned decodes = 0;
-    uint32_t maximum = 0;
+    uint32_t minimum = 0, maximum = 0;
     auto fetch = [&](uint32_t address, uint32_t offset, uint32_t type) {
         const auto& result = cache.get(address, type, offset, 128, raw, maximum,
             [&](auto& decoded) {
                 ++decodes;
                 for (size_t i = 0; i < decoded.size(); ++i)
                     decoded[i] = offset + raw[i * 2 + (type == 4)];
-            }, &owner);
+            }, &owner, &minimum);
         return result[27];
     };
     fetch(1, 0, 0);
@@ -94,12 +113,30 @@ static void check_indices() {
     test::require(owner != first && first->at(27) == 0 && owner->at(27) == 42,
                   "guest rewrite leaves in-flight indices intact");
     test::require(fetch(1, 2, 0) == 44 && fetch(1, 2, 4) == 2, "index offset and endian");
+    test::require(fetch(1, 2, 0) == 44 && minimum == 2 && maximum == 44,
+                  "cached bounds include the base vertex");
     for (unsigned i = 2; i < 1030; ++i) fetch(i, 0, 0);
     const auto before = decodes;
     test::require(fetch(1, 0, 0) == 42 && decodes == before + 1, "bounded index eviction");
 }
 
+static void check_stream_pool() {
+    Gx2StreamPool pool;
+    std::vector<uint8_t> bytes(512, 1);
+    auto take = [&] { return pool.take(std::vector<uint8_t>(bytes)); };
+    const auto first = take();
+    test::require(first == take(), "identical streams share an immutable allocation");
+    bytes[10] = 2; // Between samples, so the candidate key is unchanged.
+    auto second = take();
+    test::require(first != second && first->at(10) == 1 && second->at(10) == 2,
+                  "sample collision preserves both immutable streams");
+    std::weak_ptr<const std::vector<uint8_t>> weak = second;
+    second.reset();
+    test::require(weak.expired(), "pool releases unreferenced data");
+}
+
 int main() {
+    check_stream_pool();
     check_indices();
     check_text_mask();
     check_geometry(GmemMode::legacy);

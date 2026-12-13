@@ -21,6 +21,7 @@
 #include "runtime/mp10_texture.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/sdl_present_geometry.h"
+#include "runtime/sdl_scan_upload.h"
 
 #include <SDL3/SDL.h>
 
@@ -1121,7 +1122,8 @@ private:
 
     const std::vector<uint32_t>& draw_indices(const Gx2DrawState& draw,
                                                uint32_t* maximum = nullptr,
-                                               Mp10IndexOwner* owner = nullptr) {
+                                               Mp10IndexOwner* owner = nullptr,
+                                               uint32_t* minimum = nullptr) {
         auto& indices = index_scratch_;
         const auto finish = [&]() -> const std::vector<uint32_t>& {
             if (maximum)
@@ -1162,7 +1164,7 @@ private:
         if (maximum && bulk && cache_vertices_ && mp10_fast_indices() &&
             draw.count >= 128 && draw.count <= 262144) {
             return index_cache_.get(draw.indices, draw.index_type, draw.offset, draw.count,
-                                    bulk.bytes, *maximum, [&](auto& out) { decode(bulk, out); }, owner);
+                                    bulk.bytes, *maximum, [&](auto& out) { decode(bulk, out); }, owner, minimum);
         }
         indices.resize(draw.count);
         if (bulk) decode(bulk, indices);
@@ -1870,15 +1872,29 @@ private:
                 translated.ps_sampler_slots.size());
         }
 
-        uint32_t max_index{};
+        uint32_t min_index{}, max_index{};
         Mp10IndexOwner index_owner;
         const auto& source_indices = draw_indices(state.last_draw, &max_index,
-            state.last_draw.mode == 4 ? &index_owner : nullptr);
+            state.last_draw.mode == 4 ? &index_owner : nullptr, &min_index);
         auto& streams = stream_scratch_;
         streams.clear();
         streams.reserve(translated.vertex_inputs.size());
         if (bulk_vertices_) {
             vertex_cache_.begin_draw();
+        }
+        // Only cached triangle lists use the GPU indices verbatim. All
+        // attributes sharing a slot use the same comparison. Reject mixed
+        // rates and unusual offsets. Allow a final fetch to cross a
+        // record boundary by checking an extra 16 bytes (one float4).
+        bool bounded = index_owner && !NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE");
+        if (bounded) {
+            for (const auto& input : translated.vertex_inputs) {
+                if (input.buffer >= state.attribute_buffers.size() || input.instance_divisor ||
+                    input.offset > state.attribute_buffers[input.buffer].stride) {
+                    bounded = false;
+                    break;
+                }
+            }
         }
         for (const auto& input : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) {
@@ -1940,7 +1956,9 @@ private:
                 return fallback("attribute-buffer-too-large", input.buffer);
             }
             const auto bulk = bulk_vertices_ && vertices != 0 && end <= source.size
-                ? vertex_cache_.prepare(mem_, input.buffer, source.address, source.size, cache_vertices_)
+                ? vertex_cache_.prepare(mem_, input.buffer, source.address, source.size, cache_vertices_,
+                    bounded ? gx2_vertex_window(source.size, source.stride, min_index, max_index, 16)
+                            : Gx2VertexWindow{})
                 : Gx2BulkView{};
             const Gx2VertexCache::Layout layout{
                 source.stride, input.offset, input.data_format, input.endian,
@@ -2911,8 +2929,7 @@ private:
                 }
                 bytes = destination.pixels;
             }
-            if (!SDL_UpdateTexture(destination.texture, nullptr, bytes.data(),
-                                   static_cast<int>(slot.width * 4))) {
+            if (!upload_scan_rgba8(destination.texture, bytes, scan_streaming_enabled())) {
                 fail("SDL GPU scan async upload");
             }
             destination.scan_uploaded = true;
@@ -2955,6 +2972,11 @@ private:
         if (descriptor == 0 || scan_target >= scan_targets_.size()) {
             return;
         }
+        // This presenter only displays the TV. Keep guest copies intact.
+        if (skip_hidden_scan(scan_target, scan_srgb_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_SKIP_DRC")),
+                             false, NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr)) {
+            return;
+        }
         const auto value = surface(descriptor);
         const auto& scan = scan_target == 4 ? state.drc_scan_buffer : state.tv_scan_buffer;
         const auto transfer = scan.valid && scan_srgb_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_SRGB"))
@@ -2967,11 +2989,9 @@ private:
                 destination.height != value.height ||
                 !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
-                destination.texture = SDL_CreateTexture(
-                    renderer_, SDL_PIXELFORMAT_RGBA32,
-                    SDL_TEXTUREACCESS_STATIC,
-                    static_cast<int>(value.width),
-                    static_cast<int>(value.height));
+                destination.texture = create_scan_texture(
+                    renderer_, static_cast<int>(value.width), static_cast<int>(value.height),
+                    scan_streaming_enabled());
                 destination.width = value.width;
                 destination.height = value.height;
                 destination.static_texture = true;
@@ -3031,11 +3051,9 @@ private:
                 destination.height != std::get<2>(candidate_key) ||
                 !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
-                destination.texture = SDL_CreateTexture(
-                    renderer_, SDL_PIXELFORMAT_RGBA32,
-                    SDL_TEXTUREACCESS_STATIC,
-                    static_cast<int>(std::get<1>(candidate_key)),
-                    static_cast<int>(std::get<2>(candidate_key)));
+                destination.texture = create_scan_texture(
+                    renderer_, static_cast<int>(std::get<1>(candidate_key)), static_cast<int>(std::get<2>(candidate_key)),
+                    scan_streaming_enabled());
                 destination.width = std::get<1>(candidate_key);
                 destination.height = std::get<2>(candidate_key);
                 destination.static_texture = true;

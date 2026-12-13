@@ -42,6 +42,8 @@
 #include "runtime/sdl_gamepad_display.h"
 #include "runtime/sdl_input_controls.h"
 #include "runtime/sdl_present_geometry.h"
+#include "runtime/sdl_scan_upload.h"
+#include "runtime/gx2_stream_pool.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
@@ -5063,10 +5065,10 @@ private:
                                 key, swap_count_, signature)) {
                             stream.view = std::move(hit);
                         } else {
-                            auto fresh = std::make_shared<std::vector<uint8_t>>();
-                            decode_into(*fresh);
-                            std::shared_ptr<const std::vector<uint8_t>> shared =
-                                std::move(fresh);
+                            std::vector<uint8_t> fresh;
+                            decode_into(fresh);
+                            auto shared = stream_pool_ ? stream_pool_->take(std::move(fresh))
+                                : std::make_shared<const std::vector<uint8_t>>(std::move(fresh));
                             stream_cache_.insert_shared(key, shared, signature(),
                                                         swap_count_);
                             stream.view = std::move(shared);
@@ -7348,9 +7350,7 @@ private:
                                                        destination.pixels);
             });
         if (keep && destination.present == nullptr &&
-            !SDL_UpdateTexture(destination.texture, nullptr,
-                               destination.pixels.data(),
-                               static_cast<int>(slot.width * slot.up * 4))) {
+            !upload_scan_rgba8(destination.texture, destination.pixels, scan_streaming_enabled())) {
             fail("SDL GPU scan async upload");
         }
         if (keep) {
@@ -7385,9 +7385,8 @@ private:
         // scan target when it is hidden and NWIIU_DRC_DUMP is absent, so its
         // GPU readback (a device-wide wait + CPU encode, ~half of the scan
         // copy cost) is skipped.
-        if (scan_target == 4 && scan_skip_drc_on() &&
-            !gamepad_display_.visible() &&
-            NWII_CACHED_GETENV("NWIIU_DRC_DUMP") == nullptr) {
+        if (skip_hidden_scan(scan_target, scan_skip_drc_on(), gamepad_display_.visible(),
+                             NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr)) {
             return;
         }
         const auto value = surface(descriptor);
@@ -7411,11 +7410,9 @@ private:
                 destination.height != scan_h ||
                 !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
-                destination.texture = SDL_CreateTexture(
-                    renderer_, SDL_PIXELFORMAT_RGBA32,
-                    SDL_TEXTUREACCESS_STATIC,
-                    static_cast<int>(scan_w),
-                    static_cast<int>(scan_h));
+                destination.texture = create_scan_texture(
+                    renderer_, static_cast<int>(scan_w), static_cast<int>(scan_h),
+                    scan_streaming_enabled());
                 destination.width = scan_w;
                 destination.height = scan_h;
                 destination.static_texture = true;
@@ -7541,11 +7538,9 @@ private:
                 destination.height != std::get<2>(candidate_key) ||
                 !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
-                destination.texture = SDL_CreateTexture(
-                    renderer_, SDL_PIXELFORMAT_RGBA32,
-                    SDL_TEXTUREACCESS_STATIC,
-                    static_cast<int>(std::get<1>(candidate_key)),
-                    static_cast<int>(std::get<2>(candidate_key)));
+                destination.texture = create_scan_texture(
+                    renderer_, static_cast<int>(std::get<1>(candidate_key)), static_cast<int>(std::get<2>(candidate_key)),
+                    scan_streaming_enabled());
                 destination.width = std::get<1>(candidate_key);
                 destination.height = std::get<2>(candidate_key);
                 destination.static_texture = true;
@@ -10310,6 +10305,8 @@ private:
     }
     drawprep::ShaderMemo shader_memo_;
     drawprep::StreamCache stream_cache_;
+    std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
+        ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};
     uint32_t prep_inv_logged_{};
     uint64_t prep_unbounded_invalidates_{};

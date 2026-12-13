@@ -30,7 +30,7 @@ class Mp10IndexCache {
     struct Entry {
         std::vector<uint8_t> raw;
         Mp10IndexOwner indices;
-        uint32_t maximum;
+        uint32_t minimum, maximum;
         std::list<Key>::iterator position;
     };
     std::map<Key, Entry> entries_;
@@ -40,7 +40,8 @@ public:
     template<class Decode>
     const std::vector<uint32_t>& get(uint32_t address, uint32_t type, uint32_t offset,
                                      uint32_t count, std::span<const uint8_t> bytes,
-                                     uint32_t& maximum, Decode decode, Mp10IndexOwner* owner = nullptr) {
+                                     uint32_t& maximum, Decode decode, Mp10IndexOwner* owner = nullptr,
+                                     uint32_t* minimum = nullptr) {
         const Key key{address, type, offset, count};
         auto [it, inserted] = entries_.try_emplace(key);
         auto& entry = it->second;
@@ -57,9 +58,12 @@ public:
             decode(*next);
             entry.indices = std::move(next);
             entry.raw.assign(bytes.begin(), bytes.end());
-            entry.maximum = *std::max_element(entry.indices->begin(), entry.indices->end());
+            const auto [lo, hi] = std::minmax_element(entry.indices->begin(), entry.indices->end());
+            entry.minimum = count ? *lo : 0;
+            entry.maximum = count ? *hi : 0;
         }
         maximum = entry.maximum;
+        if (minimum) *minimum = entry.minimum;
         while (recent_.size() > 1 && (bytes_ > (8u << 20) || recent_.size() > 1024)) {
             const auto victim = entries_.find(recent_.front());
             bytes_ -= victim->second.raw.size() + victim->second.indices->size() * 4;

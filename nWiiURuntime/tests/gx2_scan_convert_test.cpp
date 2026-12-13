@@ -12,6 +12,11 @@ namespace {
 using namespace nwii::runtime;
 
 void test_transfer_table() {
+    test::require(skip_hidden_scan(4, true, false, false) &&
+                  !skip_hidden_scan(1, true, false, false) &&
+                  !skip_hidden_scan(4, false, false, false) &&
+                  !skip_hidden_scan(4, true, true, false) &&
+                  !skip_hidden_scan(4, true, false, true), "only unobserved DRC readbacks may skip");
     test::require(scan_transfer(0x816, 0x41A) == ScanTransfer::encode,
                   "float linear -> sRGB scan encodes");
     test::require(scan_transfer(0x01A, 0x41A) == ScanTransfer::encode,
