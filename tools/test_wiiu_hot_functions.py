@@ -27,6 +27,20 @@ class SelectionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             hot.select(self.funcs, {}, 10)
 
+    def test_partial_build_keeps_native_functions_without_recounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prior = Path(tmp) / "prior"
+            prior.write_text("100 5000000000\n")
+            kept = hot.selection_starts(prior)
+            self.assertEqual(hot.select(self.funcs, {0x108: 12}, 10, keep=kept),
+                             {0x100: 0, 0x108: 12})
+            with self.assertRaises(ValueError):
+                hot.select(self.funcs, {0x108: 12}, 10, keep={0x104})
+            for bad in ("100 -5", "105 1", "100 4\n100 4"):
+                prior.write_text(bad)
+                with self.assertRaises(ValueError):
+                    hot.selection_starts(prior)
+
     def test_file_format_digest_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as tmp:
             rpx, manifest, profile, out = [Path(tmp) / name for name in
