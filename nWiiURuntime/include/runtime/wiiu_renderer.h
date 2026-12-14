@@ -8578,7 +8578,10 @@ private:
         if (shot != nullptr) {
             const auto path = std::filesystem::path(dir) /
                               ("present_" + std::to_string(swap_count_) + ".bmp");
-            SDL_SaveBMP(shot, path.string().c_str());
+            if (!present_geometry::save_present_bmp(shot, SDL_GetWindowFlags(window_),
+                                                     path.string().c_str())) {
+                std::fprintf(stderr, "PRESENT-DUMP failed: %s\n", SDL_GetError());
+            }
             SDL_DestroySurface(shot);
         }
     }

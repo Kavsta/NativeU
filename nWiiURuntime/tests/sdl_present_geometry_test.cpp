@@ -1,7 +1,10 @@
 #include "runtime/sdl_present_geometry.h"
 #include "test_support.h"
 
+#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL_timer.h>
 #include <cmath>
+#include <string>
 #include <initializer_list>
 
 using namespace nwii::runtime::present_geometry;
@@ -15,7 +18,27 @@ static void require_rect(SDL_FRect actual, SDL_FRect expected, const char* messa
                   near(actual.w, expected.w) && near(actual.h, expected.h), message);
 }
 
+static void test_present_capture() {
+    auto* frame = SDL_CreateSurface(1, 1, SDL_PIXELFORMAT_RGBA32);
+    test::require(frame && SDL_WriteSurfacePixel(frame, 0, 0, 48, 177, 203, 0),
+                  "create a coloured pixel with zero alpha");
+    const auto file = "opaque-window-" + std::to_string(SDL_GetTicksNS()) + ".bmp";
+    for (const bool transparent : {false, true}) {
+        test::require(save_present_bmp(frame, transparent ? SDL_WINDOW_TRANSPARENT : 0,
+                                       file.c_str()), "save presentation");
+        auto* saved = SDL_LoadBMP(file.c_str());
+        SDL_RemovePath(file.c_str());
+        Uint8 r{}, g{}, b{}, a{};
+        test::require(saved && SDL_ReadSurfacePixel(saved, 0, 0, &r, &g, &b, &a) &&
+                          r == 48 && g == 177 && b == 203 && a == (transparent ? 0 : 255),
+                      "capture matches window opacity without modifying the original");
+        SDL_DestroySurface(saved);
+    }
+    SDL_DestroySurface(frame);
+}
+
 int main() {
+    test_present_capture();
     test::require(window_presentable(SDL_WINDOW_INPUT_FOCUS),
                   "focused window can present");
     test::require(window_presentable(SDL_WINDOW_FULLSCREEN),

@@ -243,7 +243,7 @@ class NativeBuildTest(unittest.TestCase):
         for key, value in build.COMPAT_FAST_DEFAULTS.items():
             self.assertEqual(values["NWIIU_" + key], value)
         for key in ("SHADER_CACHE_DIR", "SWAP_PACE", "FPS_CAP", "COUNTRY_ID",
-                    "DEPTH_ONLY_PASS", "POLY_OFFSET"):
+                    "DEPTH_ONLY_PASS", "POLY_OFFSET", "DOT_MODIFIERS"):
             self.assertNotIn("NWIIU_" + key, values)
         override = launch(compat, NWIIU_PREPARED_SUBMIT="serial", NWIIU_PREPARED_UPLOADS="0",
                           NWIIU_PACE_VSYNC_SLEEP="0", NWIIU_GUEST_CLOCK="0",
@@ -274,13 +274,17 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(values["NWIIU_TEX_COMP_FAST"], "1")
                 self.assertEqual(values["NWIIU_DEPTH_ONLY_PASS"], "1")
                 self.assertEqual(values["NWIIU_POLY_OFFSET"], "2")
-                custom = launch(app, NWIIU_DEPTH_ONLY_PASS="0", NWIIU_POLY_OFFSET="1")
+                self.assertEqual(values["NWIIU_DOT_MODIFIERS"], "1")
+                custom = launch(app, NWIIU_DEPTH_ONLY_PASS="0", NWIIU_POLY_OFFSET="1",
+                                NWIIU_DOT_MODIFIERS="0")
+                self.assertEqual(custom["NWIIU_DOT_MODIFIERS"], "0")
                 self.assertEqual(custom["NWIIU_DEPTH_ONLY_PASS"], "0")
                 self.assertEqual(custom["NWIIU_POLY_OFFSET"], "1")
             else:
                 self.assertNotIn("NWIIU_SHADER_CACHE_DIR", values)
                 self.assertNotIn("NWIIU_DEPTH_ONLY_PASS", values)
                 self.assertNotIn("NWIIU_POLY_OFFSET", values)
+                self.assertNotIn("NWIIU_DOT_MODIFIERS", values)
             debug = launch(app, NWIIU_KEEP_DIAGNOSTICS="1", NWIIU_SHADER_CACHE_DIR="/private")
             self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
             self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")

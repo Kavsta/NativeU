@@ -272,6 +272,8 @@ FAST_DEFAULTS = {
     # A shadow pass can leave a smaller, masked colour attachment bound.
     # Size it from depth and respect the guest bias in its own format's units.
     "DEPTH_ONLY_PASS": "1", "POLY_OFFSET": "2",
+    # HDR composition can consume a clamped dot through PV without a GPR write.
+    "DOT_MODIFIERS": "1",
     "NATIVE_CHAIN": "2", "GPU_BATCH": "2", "BATCH_FLUSH": "128",
     "TEX_PRELOAD_MB": "8", "TEX_PRELOAD_THREADS": "4", "SHADER_PREWARM_THREADS": "auto",
 }

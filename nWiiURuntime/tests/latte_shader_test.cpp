@@ -1861,6 +1861,26 @@ void test_dot_modifiers_gate() {
     test::require(!has(plain.vertex_glsl, "clamp(dotResult") &&
                       has(plain.vertex_glsl, "PV.x = dotResult1;"),
                   "dot modifiers on: an unmodified DOT4 is unchanged in value");
+
+    // An HDR composition pass can use the dot solely via PV, without a
+    // register write. An unclamped value makes one minus luminance negative.
+    std::vector<uint8_t> pv_only(56);
+    put_word(pv_only, 0, 2);
+    put_word(pv_only, 4, (8u << 26) | (4u << 18) | 0x80000000u);
+    put_word(pv_only, 8, cf_export(0, 0, 0));
+    put_word(pv_only, 12, cf_export_word(true));
+    for (uint32_t channel = 0; channel < 4; ++channel) {
+        put_word(pv_only, 16 + channel * 8, alu_dot_word0(channel, channel == 3));
+        put_word(pv_only, 20 + channel * 8, alu_dot_word1(channel, false) | (1u << 31));
+    }
+    put_word(pv_only, 48, 254u | (1u << 12) | (249u << 13) | (1u << 31));
+    put_word(pv_only, 52, 1u << 4);
+    const auto composite = translate_latte(
+        LatteShaderInput{no_registers, dot_vertex_program(), no_registers, pv_only, fs});
+    test::require(has(composite.fragment_glsl, "PV.x = clamp(dotResult0, 0.0, 1.0);") &&
+                      has(composite.fragment_glsl, "-(PV.x) + 1.0") &&
+                      !composite.fragment_spirv.empty(),
+                  "fragment dot clamps PV before the next ALU group without a GPR write");
     nwii::runtime::latte_set_dot_modifiers_for_test(-1);
 }
 

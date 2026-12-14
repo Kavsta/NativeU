@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_video.h>
 
 #include <algorithm>
@@ -10,6 +11,19 @@ namespace nwii::runtime::present_geometry {
 
 inline constexpr bool window_presentable(SDL_WindowFlags flags) {
     return (flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
+}
+
+// An opaque window displays RGB even where the guest left zero alpha.
+// Keep raw scan targets intact. Only the composited screenshot drops alpha.
+inline bool save_present_bmp(SDL_Surface* frame, SDL_WindowFlags flags, const char* path) {
+    if ((flags & SDL_WINDOW_TRANSPARENT) != 0 || !SDL_ISPIXELFORMAT_ALPHA(frame->format)) {
+        return SDL_SaveBMP(frame, path);
+    }
+    SDL_Surface* rgb = SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGR24);
+    if (!rgb) return false;
+    const bool saved = SDL_SaveBMP(rgb, path);
+    SDL_DestroySurface(rgb);
+    return saved;
 }
 
 inline SDL_FRect fit(int output_width, int output_height,
