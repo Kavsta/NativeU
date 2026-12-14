@@ -2004,13 +2004,15 @@ void Gx2Runtime::copy_color_buffer_to_scan(
             pending.image = image;
             pending.image_size = image_size;
             pending.bgra = format == 0x19;
+            pending.unscaled_width = width == scan.width;
             pending.scan = scan;
             pending.table = std::move(table);
             pending.pc = pc;
             ++lazy_scan_deferred_;
             return;
         }
-        apply_scan_copy(image, image_size, scan, format == 0x19, *table, pc);
+        apply_scan_copy(image, image_size, scan, format == 0x19, *table, pc,
+                        width == scan.width);
         return;
     }
     surface_scratch_.resize(image_size);
@@ -2054,7 +2056,7 @@ void Gx2Runtime::copy_color_buffer_to_scan(
 void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
                                  const Gx2ScanBufferState& scan, bool bgra,
                                  const std::vector<uint32_t>& table,
-                                 uint32_t pc) {
+                                 uint32_t pc, bool unscaled_width) {
     const uint64_t scan_size =
         static_cast<uint64_t>(scan.pitch) * scan.height * 4;
     // heapscan NWIIU_SCAN_COPY_FAST=1: de-tile straight from the guest image
@@ -2077,9 +2079,17 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
             scan.address, static_cast<uint32_t>(scan_size), pc, MemoryAccess::write);
         if (src != nullptr && dst != nullptr) {
             memory_.mark_written(scan.address, static_cast<uint32_t>(scan_size));
-            scan_apply_offsets_parallel(table.data(), src, dst, scan.width,
-                                        scan.height, scan.pitch, bgra,
-                                        kScanCopyBands);
+            static const bool quads = [] {
+                const char* v = NWII_CACHED_GETENV("NWIIU_SCAN_QUADS");
+                return v && v[0] == '1' && v[1] == 0;
+            }();
+            if (quads && unscaled_width && !bgra) {
+                scan_copy_rgba_quads(table.data(), src, dst, scan.width,
+                                     scan.height, scan.pitch, kScanCopyBands);
+            } else {
+                scan_apply_offsets_parallel(table.data(), src, dst, scan.width,
+                                            scan.height, scan.pitch, bgra, kScanCopyBands);
+            }
             ++scan_copy_fast_count_;
             return;
         }
@@ -2109,7 +2119,7 @@ void Gx2Runtime::flush_lazy_scan_target(int index) {
     pending.active = false;
     ++lazy_scan_flushes_;
     apply_scan_copy(pending.image, pending.image_size, pending.scan,
-                    pending.bgra, *pending.table, pending.pc);
+                    pending.bgra, *pending.table, pending.pc, pending.unscaled_width);
     pending.table.reset();
 }
 
@@ -3755,14 +3765,16 @@ runtime.register_handler(
                 ++state_.vsync_wait_count;
                 state_.last_vsync =
                     std::max<uint64_t>(1, machine_->current_time_ticks());
-                machine_->sleep_current(
-                    std::max<uint64_t>(1, clock_tie_->ticks_for_ns(pacer->ns_to_next_vblank())));
+                const auto owner = pacer->phase_enabled() ? machine_->current_thread_address() : 0;
+                const auto wait = pacer->ns_to_next_vblank(owner);
+                machine_->sleep_current(std::max<uint64_t>(1, clock_tie_->ticks_for_ns(wait)));
                 cpu.pc = cpu.lr;
                 return HleAction::reschedule;
             }
             if (pacer != nullptr) {
                 const auto t_sleep = std::chrono::steady_clock::now();
-                pacer->wait_vsync();
+                pacer->wait_vsync(pacer->phase_enabled() && machine_
+                                      ? machine_->current_thread_address() : 0);
                 pace_sleep_ns_ += std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
                                       std::chrono::steady_clock::now() -
@@ -3808,9 +3820,10 @@ runtime.register_handler(
             if (SwapPacer* pacer = resolve_pacer();
                 pacer != nullptr && clock_tie_ != nullptr &&
                 machine_ != nullptr && pace_vsync_sleep()) {
-                constexpr int64_t kGuestBlockMinNs = 1000000;
                 const int64_t wait = pacer->swap_wait_ns(state_.swap_interval);
-                if (wait > kGuestBlockMinNs) {
+                if (wait > SwapPacer::kSlackNs) {
+                    if (pacer->phase_enabled())
+                        pacer->note_guest_block(state_.swap_interval, machine_->current_thread_address());
                     machine_->clamp_clock_to_wall();
                     ++pace_swap_blocks_;
                     machine_->sleep_current(
@@ -3820,7 +3833,8 @@ runtime.register_handler(
             }
             if (SwapPacer* pacer = resolve_pacer()) {
                 const auto t_sleep = std::chrono::steady_clock::now();
-                pacer->swap(state_.swap_interval);
+                pacer->swap(state_.swap_interval, pacer->phase_enabled() && machine_
+                                                       ? machine_->current_thread_address() : 0);
                 pace_sleep_ns_ += std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
                                       std::chrono::steady_clock::now() -
@@ -5132,6 +5146,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SetSwapInterval", [this](CPUContext& cpu, GuestMemory&) {
+            if (pacer_ && state_.swap_interval != cpu.gpr[3]) pacer_->reset_phase();
             state_.swap_interval = cpu.gpr[3];
             return HleAction::return_to_lr;
         });
@@ -6554,6 +6569,8 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                 SwapPacer::kNtscVblankNs, cap);
             pacer_->set_vsync_grace_ns(
                 parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US")));
+            const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
+            pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.
             const char* ck = NWII_CACHED_GETENV("NWIIU_SWAP_PACE_CLOCK");
             if (ck == nullptr || ck[0] != '0')
@@ -6612,7 +6629,7 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
                  "guest_time_ratio=%.3f os_time_reads/s=%.0f pace_sleep_ms/flip=%.2f "
-                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu grace_hits=%llu\n",
+                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu grace_hits=%llu phase_hits=%llu grace_shift_ns=%llu flips=%llu vblank=%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
@@ -6632,7 +6649,11 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
                  static_cast<unsigned long long>(pace_hist_[3]),
                  static_cast<unsigned long long>(pace_hist_[4]),
                  static_cast<unsigned long long>(pace_swap_blocks_),
-                 static_cast<unsigned long long>(pacer_ ? pacer_->grace_hits() : 0));
+                 static_cast<unsigned long long>(pacer_ ? pacer_->grace_hits() : 0),
+                 static_cast<unsigned long long>(pacer_ ? pacer_->phase_hits() : 0),
+                 static_cast<unsigned long long>(pacer_ ? pacer_->grace_shift_ns() : 0),
+                 static_cast<unsigned long long>(flips),
+                 static_cast<unsigned long long>(pacer_ ? pacer_->last_flip_vblank() : 0));
     pace_hist_.fill(0);
     pace_stat_sleep_ = pace_sleep_ns_;
     pace_stat_idle_ = clock_tie_ ? clock_tie_->idle_sleep_ns() : 0;

@@ -57,9 +57,15 @@ public:
     // spaces the presents on the grid. (Waiting for the new flip itself would
     // stack with the WaitForVsync the titles call every frame and quantize a
     // 27 ms frame to 50 ms.) Returns the flip vblank index.
-    uint64_t swap(uint32_t interval) {
+    uint64_t swap(uint32_t interval, uint32_t owner = 0) {
         int64_t now = now_();
         start(now);
+        // A guest sleep may retry this HLE. Only the same guest may
+        // consume the blocked flip, and only at its original deadline.
+        bool slack = pending_block_ && owner == phase_owner_;
+        reset_phase();
+        const bool eligible = phase_enabled_ && interval == 1 && last_interval_ == 1;
+        last_interval_ = interval;
         if (interval == 0) {
             // GX2SetSwapInterval(0): flip immediately, no vblank wait.
             last_flip_ns_ = now;
@@ -71,9 +77,14 @@ public:
         if (flips_ != 0) {
             const int64_t when = flip_due(interval);
             if (when > now) {
+                slack |= when - now > kSlackNs;
                 sleep_until_(when);
                 now = now_();
             }
+        }
+        if (eligible && slack && vblank_at(now) == last_flip_vblank_) {
+            phase_vblank_ = last_flip_vblank_;
+            phase_owner_ = owner;
         }
         last_present_ns_ = now;
         uint64_t target = vblank_at(now) + 1;
@@ -103,15 +114,37 @@ public:
     // reached and moves the grid so it falls on `now` (variable-refresh
     // style). A frame that misses its vblank by 1 ms then waits 0 ms instead
     // of a whole extra vblank (34 ms frame -> 34 ms, not 50 ms).
-    void set_vsync_grace_ns(int64_t ns) { grace_ns_ = ns > 0 ? ns : 0; }
+    void set_vsync_grace_ns(int64_t ns) {
+        reset_phase();
+        grace_ns_ = ns > 0 ? ns : 0;
+    }
+    // Opt-in: accept one late wait on a paced flip without pushing all
+    // future deadlines back. Retain sliding grace under sustained load.
+    static constexpr int64_t kSlackNs = 1000000;
+    void set_phase_grace(bool enabled) {
+        reset_phase();
+        phase_enabled_ = enabled;
+    }
+    bool phase_enabled() const { return phase_enabled_; }
+    void reset_phase() {
+        pending_block_ = false;
+        phase_vblank_ = 0;
+    }
+    void note_guest_block(uint32_t interval, uint32_t owner) {
+        reset_phase();
+        pending_block_ = phase_enabled_ && interval == 1 && last_interval_ == 1;
+        phase_owner_ = owner;
+    }
+    uint64_t phase_hits() const { return phase_hits_; }
+    uint64_t grace_shift_ns() const { return grace_shift_ns_; }
     int64_t vsync_grace_ns() const { return grace_ns_; }
     uint64_t grace_hits() const { return grace_hits_; }
 
     // GX2WaitForVsync: sleep to the next vblank, return its index.
-    uint64_t wait_vsync() {
+    uint64_t wait_vsync(uint32_t owner = 0) {
         const int64_t now = now_();
         start(now);
-        if (take_grace(now)) return vblank_at(now);
+        if (take_grace(now, owner)) return vblank_at(now);
         const uint64_t target = vblank_at(now) + 1;
         taken_ = static_cast<int64_t>(target);
         sleep_until_(vblank_time(target));
@@ -120,10 +153,10 @@ public:
 
     // Nanoseconds from now to the next vblank on the grid (always > 0). Used
     // when a vsync wait blocks the guest thread instead of the host thread.
-    int64_t ns_to_next_vblank() {
+    int64_t ns_to_next_vblank(uint32_t owner = 0) {
         const int64_t now = now_();
         start(now);
-        if (take_grace(now)) return 1;
+        if (take_grace(now, owner)) return 1;
         const uint64_t target = vblank_at(now) + 1;
         taken_ = static_cast<int64_t>(target);
         return vblank_time(target) - now;
@@ -151,13 +184,20 @@ private:
     // leaves the next wait a whole vblank to wait, even inside the window,
     // so back-to-back waits and wait loops still block (and the grid does
     // not slide forward on every call).
-    bool take_grace(int64_t now) {
+    bool take_grace(int64_t now, uint32_t owner) {
+        const uint64_t eligible = owner == phase_owner_ ? phase_vblank_ : 0;
+        reset_phase();
         if (grace_ns_ <= 0 || now <= t0_) return false;
         const int64_t since = (now - t0_) % period_ns_;
         if (since == 0 || since > grace_ns_) return false;
         const int64_t index = (now - t0_) / period_ns_;
         if (index <= taken_) return false;
-        t0_ += since;
+        if (eligible != 0 && static_cast<uint64_t>(index) == eligible) {
+            ++phase_hits_;
+        } else {
+            t0_ += since;
+            grace_shift_ns_ += since;
+        }
         taken_ = index;
         ++grace_hits_;
         return true;
@@ -181,6 +221,9 @@ private:
     int64_t last_present_ns_{};
     int64_t grace_ns_{};
     uint64_t grace_hits_{};
+    uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
+    uint32_t phase_owner_{}, last_interval_{};
+    bool phase_enabled_{}, pending_block_{};
     int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
 

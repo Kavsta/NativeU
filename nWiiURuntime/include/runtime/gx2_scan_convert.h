@@ -347,6 +347,28 @@ inline void scan_apply_offsets_rows(const uint32_t* table, const uint8_t* src,
         }
     }
 }
+// In thin 32-bit surfaces the low two address bits of the pixel index
+// are x0 and x1. At unscaled width each group of four pixels is therefore
+// contiguous, including bank-swizzled surfaces. Odd row ends stay scalar.
+inline void scan_copy_rgba_quads(const uint32_t* table, const uint8_t* src,
+                                 uint8_t* dst, uint32_t w, uint32_t h,
+                                 uint32_t pitch, size_t bands) {
+    parallel_bands(h, bands, [&](size_t begin, size_t end) {
+        for (size_t y = begin; y < end; ++y) {
+            auto* row = dst + y * pitch * 4;
+            const auto* offsets = table + y * w;
+            size_t x = 0;
+            for (; x + 4 <= w; x += 4) {
+                std::memcpy(row + x * 4, src + offsets[x], 16);
+            }
+            for (; x < w; ++x) {
+                std::memcpy(row + x * 4, src + offsets[x], 4);
+            }
+            if (pitch > w) std::memset(row + size_t{w} * 4, 0, size_t{pitch - w} * 4);
+        }
+    });
+}
+
 inline void scan_apply_offsets_parallel(const uint32_t* table, const uint8_t* src,
                                         uint8_t* dst, uint32_t w, uint32_t h,
                                         uint32_t dst_pitch_px, bool bgra, size_t bands) {

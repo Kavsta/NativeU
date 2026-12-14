@@ -7,6 +7,7 @@
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_scan_convert.h"
+#include "runtime/latte_tiling.h"
 #include "test_support.h"
 
 #include <array>
@@ -59,6 +60,37 @@ void test_encode_into() {
     nwii::runtime::set_scan_rgb10_table_for_test(false);
 }
 
+void test_scan_quads() {
+    using namespace nwii::runtime;
+    std::mt19937 rng(177);
+    for (uint32_t w : {1u, 3u, 4u, 7u, 31u, 63u, 854u, 1280u}) {
+        constexpr uint32_t h = 35;
+        const uint32_t pitch = (w + 31) & ~31u;
+        std::vector<uint8_t> src(pitch * 48 * 4 + 1);
+        for (auto& v : src) v = static_cast<uint8_t>(rng());
+        for (auto mode : {1u, 2u, 4u, 16u}) {
+            for (auto swizzle : {0u, 0x500u}) {
+                std::vector<uint32_t> offsets(w * h);
+                for (uint32_t y = 0; y < h; ++y) {
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const auto off = latte::tiled_offset(x, y, pitch, mode, swizzle, 4);
+                        test::require(off + 4 < src.size() &&
+                                      off == latte::legacy_copy_offset(x, y, pitch, mode, swizzle, 4),
+                                      "validated thin 32-bit offsets");
+                        offsets[y * w + x] = off;
+                    }
+                }
+                std::vector<uint8_t> expected((w + 3) * h * 4 + 1);
+                scan_apply_offsets(offsets.data(), src.data()+1, expected.data()+1, w, h, w+3, false);
+                std::vector<uint8_t> actual(expected.size(), 0xad);
+                actual[0] = 0;
+                scan_copy_rgba_quads(offsets.data(), src.data()+1, actual.data()+1, w, h, w+3, 4);
+                test::require(expected == actual, "scan groups preserve pixels, tails and padding");
+            }
+        }
+    }
+}
+
 void test_offsets_parallel() {
     std::mt19937 rng(12);
     for (int round = 0; round < 40; ++round) {
@@ -97,14 +129,14 @@ struct Rig {
     std::unique_ptr<CafeRuntime> runtime;
     std::unique_ptr<Executor> executor;
     Rig(uint32_t mode, uint32_t format, uint32_t swizzle, uint32_t color_image, uint32_t seed,
-        bool readonly_tv = false) {
+        bool readonly_tv = false, uint32_t w = 256) {
         constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
         image.memory.map(kReturn, 4, {true, false, true}, branch);
         image.memory.map(kColorBuffer, 0x9C, {true, true, false});
-        image.memory.map(kColorImage, 0x40000, {true, true, false});
+        image.memory.map(kColorImage, 0x50000, {true, true, false});
         image.memory.map(kTv, kTvSize, {true, !readonly_tv, false});
         auto& m = image.memory;
-        const uint32_t w = 256, h = 128, image_size = w * h * 4;
+        const uint32_t h = 128, image_size = w * h * 4;
         m.write32(kColorBuffer + 0x04, w, 0);
         m.write32(kColorBuffer + 0x08, h, 0);
         m.write32(kColorBuffer + 0x0C, 1, 0);
@@ -173,6 +205,18 @@ void test_guest_scan_copy() {
             }
         }
     }
+    // Same x coordinates, scaled y. Exercise the four-pixel path through the
+    // actual guest copy, including a non-zero macro-tile swizzle.
+    for (uint32_t mode : {1u, 2u, 4u}) {
+        nwii::runtime::scan_copy_fast_override() = 0;
+        Rig ref(mode, 0x1A, 0x00050000, kColorImage, seed, false, 640);
+        ref.call(kCopy, kColorBuffer, 1);
+        nwii::runtime::scan_copy_fast_override() = 1;
+        Rig fast(mode, 0x1A, 0x00050000, kColorImage, seed, false, 640);
+        fast.call(kCopy, kColorBuffer, 1);
+        test::require(fast.runtime->gx2().scan_copy_fast_count() == 1 && ref.tv() == fast.tv(),
+                      "equal-width guest quad copy matches scalar reference");
+    }
     // Colour image overlapping the scan buffer: the fast path steps aside
     // (reading while writing would differ) and the reference runs.
     nwii::runtime::scan_copy_fast_override() = 0;
@@ -207,7 +251,9 @@ int main() {
     setenv("NWIIU_SCAN_COPY_TABLE", "1", 1);
     setenv("NWIIU_GMEM_FAST", "1", 1);  // the in-place path needs the arena
     test_encode_into();
+    setenv("NWIIU_SCAN_QUADS", "1", 1);
     test_offsets_parallel();
+    test_scan_quads();
     test_guest_scan_copy();
     std::puts("scan_copy_fast_test OK");
     return 0;

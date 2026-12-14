@@ -496,7 +496,78 @@ void test_cafe_timebase() {
     test::require(GuestTimebaseScope::read(456) == 456, "timebase scope restored");
 }
 
+void test_phase_grace() {
+    constexpr int64_t late = 1'500'000;
+    const auto prepare = [](SwapPacer& p) {
+        p.set_vsync_grace_ns(4'000'000);
+        p.set_phase_grace(true);
+        p.swap(1, 7);
+    };
+    for (bool guest : {false, true}) {
+        Fake f;
+        const auto origin = f.now;
+        auto p = f.make();
+        prepare(*p);
+        for (int i = 1; i <= 120; ++i) {
+            f.now += i % 2 ? 5'000'000 : 9'000'000;
+            if (guest) {
+                const auto delay = p->swap_wait_ns(1);
+                test::require(delay > SwapPacer::kSlackNs, "pacing blocked");
+                p->note_guest_block(1, 7);
+                f.now += delay;
+            }
+            p->swap(1, 7);
+            f.now += late;
+            if (guest) {
+                test::require(p->ns_to_next_vblank(7) == 1, "accept a late guest wait");
+            } else {
+                test::require(p->wait_vsync(7) == static_cast<uint64_t>(i), "accept a late host wait");
+            }
+            test::require(p->vblank_time(0) == origin, "no cumulative phase drift");
+        }
+        test::require(p->phase_hits() == 120 && p->grace_shift_ns() == 0, "account preserved deadlines");
+        test::require(p->ns_to_next_vblank(7) == kP - late, "one claim per vblank");
+    }
+    for (int case_id = 0; case_id < 6; ++case_id) {
+        Fake f;
+        auto p = f.make();
+        prepare(*p);
+        p->note_guest_block(1, 7);
+        f.now += kP;
+        if (case_id == 0) p->reset_phase();
+        if (case_id == 1 || case_id == 2) f.now += kP;
+        p->swap(case_id == 2 ? 2 : (case_id == 3 ? 0 : 1), case_id == 4 ? 8 : 7);
+        f.now += late;
+        p->ns_to_next_vblank(case_id == 5 ? 8 : 7);
+        test::require(p->phase_hits() == 0 && p->grace_shift_ns() == late,
+                      "discard cancelled, stale, other-interval or other-thread slack");
+    }
+    for (auto work : {17'000'000, 18'000'000, 19'000'000, 34'000'000}) {
+        Fake f;
+        auto p = f.make();
+        const int interval = work > 30'000'000 ? 2 : 1;
+        p->set_vsync_grace_ns(4'000'000);
+        p->set_phase_grace(true);
+        p->swap(interval);
+        const auto start = f.now;
+        for (int i = 0; i < 100; ++i) {
+            f.now += work;
+            p->wait_vsync();
+            p->swap(interval);
+        }
+        test::require(f.now - start == int64_t{100} * work && !p->phase_hits(),
+                      "sustained overload keeps sliding grace");
+    }
+    Fake capped;
+    auto p = capped.make(30);
+    prepare(*p);
+    const auto start = capped.now;
+    p->swap(1, 7);
+    test::require(capped.now - start >= 33'333'333, "phase does not bypass frame cap");
+}
+
 int main() {
+    test_phase_grace();
     test_cafe_timebase();
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();

@@ -487,7 +487,8 @@ private:
                                    uint32_t pc, int scan_target = -1);
     void apply_scan_copy(uint32_t image, uint32_t image_size,
                          const Gx2ScanBufferState& scan, bool bgra,
-                         const std::vector<uint32_t>& table, uint32_t pc);
+                         const std::vector<uint32_t>& table, uint32_t pc,
+                         bool unscaled_width);
     void flush_lazy_scan_target(int index);
     static int scan_guest_lazy_level();
     void reserve_display_list_replay(uint32_t address, uint32_t pc,
@@ -612,6 +613,7 @@ private:
         uint32_t image{};
         uint32_t image_size{};
         bool bgra{};
+        bool unscaled_width{};
         Gx2ScanBufferState scan;
         std::shared_ptr<const std::vector<uint32_t>> table;
         uint32_t pc{};
