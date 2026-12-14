@@ -119,6 +119,49 @@ bool descriptor(std::span<const uint8_t> d, size_t base, const Spec& spec, gfd::
     return true;
 }
 
+// Wii U BFRES v3 stores external files in the last resource dictionary.
+// The signed offsets are relative to each pointer word. Bound the scan to
+// each declared member so a bad descriptor cannot read the next member.
+void collect_fres(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats& stats) {
+    if (data.size() < 0x6C || data[4] != 3 || rd16(data, 8, true) != 0xFEFF) return;
+    const size_t size = rd32(data, 12, true);
+    if (size < 0x6C || size > data.size()) return;
+    data = data.first(size);
+    const auto relative = [&](size_t word) {
+        const uint32_t raw = rd32(data, word, true);
+        if (raw == 0) return size;
+        const auto target = int64_t(word) + static_cast<int32_t>(raw);
+        return target < 0 || target >= int64_t(size) ? size : static_cast<size_t>(target);
+    };
+    const auto count = rd16(data, 0x66, true);
+    if (count == 0) return;
+    const auto table = relative(0x4C);
+    const size_t need = 24 + size_t{count} * 16;  // header, sentinel node, then entries
+    if (need > size - table || rd32(data, table, true) < need ||
+        rd32(data, table, true) > size - table || rd32(data, table + 4, true) != count) {
+        ++stats.errors;
+        return;
+    }
+    std::map<size_t, size_t> archives;
+    for (size_t i = 0; i < count; ++i) {
+        const auto desc = relative(table + 24 + i * 16 + 12);
+        if (size - desc < 8) continue;
+        const auto start = relative(desc);
+        const auto length = rd32(data, desc + 4, true);
+        if (length < 0x20 || length > size - start || !magic(data, start, "BAHS")) continue;
+        if (rd32(data, start + 8, false) != length) continue;
+        archives.emplace(start, length);
+    }
+    size_t end = 0;
+    for (const auto& [start, length] : archives) {
+        if (start < end) continue;  // never scan overlapping ranges twice
+        end = start + length;
+        ++stats.sharcfb;
+        auto shaders = sharcfb_shaders(data.subspan(start, length));
+        for (auto& shader : shaders) out.push_back(std::move(shader));
+    }
+}
+
 constexpr int kMaxDepth = 8;
 
 }  // namespace
@@ -271,6 +314,7 @@ void collect(std::span<const uint8_t> data, std::vector<gfd::Shader>& out, Stats
         for (auto& s : shaders) out.push_back(std::move(s));
         return;
     }
+    if (want.sharcfb && magic(data, 0, "FRES")) collect_fres(data, out, stats);
     if (want.gfd) {
         auto shaders = gfd::find_shaders(data);
         if (shaders.empty()) return;

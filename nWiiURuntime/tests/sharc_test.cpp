@@ -176,6 +176,40 @@ void S5_collect_gfd_payloads() {
     check(none.empty() && st4.errors == 0 && st4.gfd_payloads == 0, "S5 a payload without GFD streams adds nothing");
 }
 
+void S6_external_bfres() {
+    auto payload = sharc_fx::bahs({vs_stage(), ps_stage()});
+    sharc_fx::put_le(payload, 8, static_cast<uint32_t>(payload.size()));
+    std::vector<uint8_t> fres{'F', 'R', 'E', 'S', 3, 0, 0, 1, 0xFE, 0xFF};
+    fres.resize(0x200, 0);
+    fres.insert(fres.end(), payload.begin(), payload.end());
+    sharc_fx::put_be(fres, 12, static_cast<uint32_t>(fres.size()));
+    sharc_fx::put_be(fres, 0x4C, 0x100 - 0x4C);
+    fres[0x67] = 1;
+    sharc_fx::put_be(fres, 0x100, 40);
+    sharc_fx::put_be(fres, 0x104, 1);
+    sharc_fx::put_be(fres, 0x124, 0x6Cu - 0x124u);  // backward descriptor pointer
+    sharc_fx::put_be(fres, 0x6C, 0x200 - 0x6C);
+    sharc_fx::put_be(fres, 0x70, static_cast<uint32_t>(payload.size()));
+    auto scan = [](const std::vector<uint8_t>& file, bool enabled) {
+        std::vector<gfd::Shader> out;
+        sharc::Stats st;
+        sharc::collect(sharc_fx::yaz0(sharc_fx::sarc({{"outer.bfres", file}})),
+                       out, st, 0, {.sharcfb = enabled, .gfd = true});
+        return out;
+    };
+    const auto both = scan(fres, true);
+    check(both.size() == 2 && both[0].program == vs_stage().program &&
+              both[1].program == ps_stage().program, "S6 embedded SHARCFB vertex and pixel programs");
+    check(scan(fres, false).empty(), "S6 GFD-only scan excludes embedded SHARCFB");
+    for (const auto field : {12u, 0x4Cu, 0x100u, 0x104u, 0x124u, 0x6Cu, 0x70u, 0x208u}) {
+        auto corrupt = fres;
+        sharc_fx::put_be(corrupt, field, 0x7FFFFFFF);
+        check(scan(corrupt, true).empty(), "S6 invalid table or member bounds");
+    }
+    fres[0x67] = 0;
+    check(scan(fres, true).empty(), "S6 ignores unreferenced BAHS bytes in model data");
+}
+
 }  // namespace
 
 int main() {
@@ -184,6 +218,7 @@ int main() {
     S3_sharcfb_descriptors();
     S4_collect_nested();
     S5_collect_gfd_payloads();
+    S6_external_bfres();
     std::printf("sharc_test: %d checks passed\n", g_checks);
     return 0;
 }
