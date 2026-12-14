@@ -212,6 +212,16 @@ void test_offline_account_identity() {
     const auto eyebrow_y = (image.memory.read8(kData + 0x3B, 0) >> 1) & 31u;
     test::require(eyebrow_y >= 3 && eyebrow_y <= 18,
                   "profile has a valid eyebrow position");
+    const auto field = [&](uint32_t offset) {
+        return image.memory.read8(kData + offset, 0) |
+               (image.memory.read8(kData + offset + 1, 0) << 8);
+    };
+    test::require(((field(0x34) >> 9) & 15) == 4 && ((field(0x36) >> 5) & 15) > 0 &&
+                      ((field(0x36) >> 9) & 31) == 12 && ((field(0x38) >> 8) & 15) == 4,
+                  "offline eyes and brows have visible size and spacing");
+    test::require(((field(0x3C) >> 5) & 15) == 4 && ((field(0x3E) >> 9) & 15) == 4 &&
+                      (field(0x40) & 31) == 13,
+                  "offline nose and mouth have visible size and placement");
     uint16_t crc = 0;
     for (unsigned i = 0; i < kActFflStoreDataSize; ++i) {
         crc ^= uint16_t(image.memory.read8(kData + i, 0)) << 8;

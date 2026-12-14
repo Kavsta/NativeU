@@ -28,8 +28,7 @@ constexpr std::array<uint8_t, kActFflStoreDataSize> make_default_local_mii() {
     data[3] = 0x40;
     data[0x0C] = 0xD0; // normal Mii created on Wii U; timestamp is zero.
 
-    // The runtime's profile is deliberately plain and local. All unspecified
-    // face fields remain at their format defaults.
+    // Keep the offline profile anonymous and independent of console data.
     constexpr char16_t name[] = u"Local";
     for (uint32_t index = 0; index < 5; ++index) {
         const uint16_t character = static_cast<uint16_t>(name[index]);
@@ -40,10 +39,19 @@ constexpr std::array<uint8_t, kActFflStoreDataSize> make_default_local_mii() {
     }
     data[0x2E] = 0x40; // neutral height
     data[0x2F] = 0x40; // neutral build
-    // FFLStoreData encodes eyebrow Y in bits 9..13 of the little-endian
-    // field at 0x3a. A zero-filled position fails the 3..18 range check.
-    constexpr uint8_t eyebrow_y = 10;
-    data[0x3B] = eyebrow_y << 1;
+    // Feature positions and scales in FFLStoreData are literal packed
+    // values. Leaving them zero stacks tiny features near the hairline.
+    const auto field = [&](size_t pos, uint16_t value) {
+        data[pos] = static_cast<uint8_t>(value);
+        data[pos + 1] = static_cast<uint8_t>(value >> 8);
+    };
+    field(0x34, (3u << 13) | (4u << 9) | 2u);    // eye aspect, scale, style
+    field(0x36, (12u << 9) | (2u << 5) | 4u);    // height, spacing, rotation
+    field(0x38, (3u << 12) | (4u << 8) | 6u);    // brow aspect, scale, style
+    field(0x3A, (10u << 9) | (2u << 5) | 6u);    // height, spacing, rotation
+    field(0x3C, (9u << 9) | (4u << 5) | 1u);     // nose height, scale, style
+    field(0x3E, (3u << 13) | (4u << 9) | 1u);    // mouth aspect, scale, style
+    field(0x40, 13u);                             // mouth height
 
     // FFLStoreData stores its CRC-16/CCITT in big-endian order at 0x5E.
     const uint16_t crc = ffl_crc16_ccitt(data.data(), 0x5E);
