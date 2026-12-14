@@ -1,0 +1,96 @@
+# Twilight Princess HD, USA v81. This release shares the European executable.
+# Select by title ID as well as digest. Keep saves under the base US ID.
+project_name  = "Twilight Princess HD"
+target_prefix = "tphd"
+
+[target]
+product_code = "WUP-P-AZAE"
+title_id     = "000500001019E500"
+sha256       = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
+
+[generator]
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+[shader_scan]
+containers = ["gfd", "rpx_gfd"]
+roots = ["content"]
+compression = ["gzip", "none"]
+extensions = ["pack", "gsh"]
+key_path = "gx2_struct"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+# Shared v81 pipeline metadata. Guest assets come from the local US dump.
+[shader_list]
+list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
+signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"
+gates      = "raster,formats"
+allow      = "configs/tphd-eu-v81/live-allow.tsv"
+
+[env_profile.tphd]
+NWIIU_IDLE_SKIP = "1"
+NWIIU_SWAP_PACE = "1"
+NWIIU_SWKBD = "1"
+NWIIU_POS_INVARIANT = "1"
+NWIIU_TEX_SRGB = "1"
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_ALARM_FIRE = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+NWIIU_MUL_NONIEEE = "1"
+NWIIU_PRIM_LINES = "1"
+NWIIU_SI_MODEL = "1"
+NWIIU_FS_EARLY_INIT = "1"
+NWIIU_NFP_EVENT_INIT = "1"
+NWIIU_EVENT_LENIENT = "1"
+NWIIU_GPU_BATCH = "2"
+NWIIU_ROP_BLEND = "1"
+NWIIU_POLY_OFFSET = "2"
+NWIIU_KPAD_PRO = "1"
+NWIIU_INSTANCE_FETCH = "1"
+NWIIU_INSTANCING = "1"
+NWIIU_VTX_RANGE = "1"
+NWIIU_CONTEXT_REGS = "1"
+NWIIU_GMEM_FAST = "1"
+NWIIU_SURFACE_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_TABLE = "1"
+NWIIU_SCAN_COPY_FAST = "1"
+NWIIU_RT_SNAPSHOT_GPU = "1"
+NWIIU_APERTURE_FAST = "1"
+NWIIU_NATIVE_CHAIN = "2"
+NWIIU_BLOCK_CHAIN = "1"
+NWIIU_SHADER_LIST = "1"
+# Reducing per-fragment register pressure lets the render thread yield at
+# 30 Hz. Keep correctness gates and the guest scheduler unchanged.
+NWIIU_SHADER_OPTIMIZE = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+
+# US console settings for the localised game. Explicit overrides take priority.
+NWIIU_SYSTEM_REGION = "2"
+NWIIU_COUNTRY_ID = "49"

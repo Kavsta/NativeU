@@ -19,6 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
 BUILD = ROOT / "build/dual"
 MP10 = ROOT / "configs/mario-party-10-us.toml"
+TPHD_EU = ROOT / "configs/tphd-eu-v81.toml"
+TPHD_US = ROOT / "configs/tphd-us-v81.toml"
+TPHD_TITLE_IDS = {
+    "tphd-us-v81.toml": "000500001019e500",
+    "tphd-eu-v81.toml": "000500001019e600",
+}
 WII_MAGIC = bytes.fromhex("5d1c9ea3")
 
 
@@ -90,18 +96,64 @@ def selected_layer(source):
 
 def rpx_identity(source, digest):
     """Parse and fingerprint exactly the same bytes for the packaged launcher."""
-    path = source.parent.parent / "meta" / "meta.xml"
-    if source.parent.name.lower() != "code" or not path.is_file():
+    metadata = rpx_metadata(source, digest, strict=True)
+    if metadata is None:
         return digest[:20], None
-    data = path.read_bytes()
+    title, metadata_digest, _ = metadata
+    return title_save_key(title), metadata_digest
+
+
+def read_title_metadata(path, *, strict=False):
+    """Pin the same bytes used to select the save namespace."""
+    if not path.is_file():
+        return None
     try:
+        data = path.read_bytes()
         xml = ET.fromstring(data)
     except ET.ParseError as exc:
-        raise ValueError(f"Malformed title metadata in {path}") from exc
+        if strict:
+            raise ValueError(f"Malformed title metadata in {path}") from exc
+        return None
     ids = xml.findall("./title_id")
     if len(ids) != 1:
-        raise ValueError(f"Expected exactly one title_id in {path}")
-    return title_save_key((ids[0].text or "").strip()), hashlib.sha256(data).hexdigest()
+        if strict:
+            raise ValueError(f"Expected exactly one title_id in {path}")
+        return None
+    title = (ids[0].text or "").strip()
+    try:
+        title_save_key(title)
+    except ValueError:
+        if strict:
+            raise
+        return None
+    return title, hashlib.sha256(data).hexdigest(), path.name
+
+
+def rpx_metadata(source, digest=None, *, strict=False):
+    """Return a valid title identity, tolerating optional metadata on unrelated inputs."""
+    if source.parent.name.lower() != "code":
+        return None
+    if digest is None and source.is_file():
+        digest = sha256(source)
+    root = source.parent.parent
+    meta_path = root / "meta" / "meta.xml"
+    app_path = source.parent / "app.xml"
+    targets = [tphd_target(p) for p in tphd_profiles() if p.is_file()]
+    shared_rpx = any(digest == target["sha256"] for target in targets)
+    meta = read_title_metadata(meta_path, strict=strict and not shared_rpx)
+    app = read_title_metadata(app_path)
+    # Update-only folders can carry a different executable revision and a
+    # base-game meta.xml. Check the update ID before selecting by digest.
+    known_ids = {t["title_id"] for t in targets}
+    for record in (app, meta):
+        if record:
+            reject_tphd_update_only(source, record[0], known_ids)
+    if not shared_rpx:
+        return meta
+
+    if meta and app and base_title_id(meta[0]) != base_title_id(app[0]):
+        raise ValueError(f"Wii U title IDs disagree between {meta_path} and {app_path}")
+    return meta or app
 
 
 def title_save_key(title):
@@ -113,14 +165,105 @@ def title_save_key(title):
     return "title-" + title
 
 
-def wiiu_profile(digest, config=None):
-    # An explicit generic/custom profile takes precedence over automatic routing.
-    if config is not None and config.resolve() != MP10:
-        return config
-    if digest == tomllib.loads(MP10.read_text())["target"]["sha256"]:
-        return MP10
+def profile_target(config):
+    target = tomllib.loads(config.read_text()).get("target")
+    if not isinstance(target, dict):
+        raise ValueError(f"Missing [target] metadata in {config}")
+    title = target.get("title_id", "")
+    raw_digest = target.get("sha256", "")
+    digest = raw_digest.lower() if isinstance(raw_digest, str) else ""
+    if (not isinstance(title, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", title)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError(f"Invalid title ID or RPX SHA-256 in {config}")
+    return {"title_id": title.lower(), "sha256": digest}
+
+
+def base_title_id(title):
+    return title_save_key(title)[6:]
+
+
+def tphd_profiles():
+    return TPHD_US, TPHD_EU
+
+
+def tphd_target(config):
+    target = profile_target(config)
+    expected = TPHD_TITLE_IDS.get(config.name)
+    if expected is None or target["title_id"] != expected:
+        raise ValueError(f"Invalid pinned Twilight Princess HD v81 target in {config}")
+    return target
+
+
+def reject_tphd_update_only(source, title, known_ids):
+    if title is None:
+        return
+    title = title.lower()
+    if not re.fullmatch(r"0005000e[0-9a-fA-F]{8}", title):
+        return
+    base_id = base_title_id(title)
+    if base_id in known_ids and not (source.parent.parent / "content/Shaders.pack.gz").is_file():
+        raise ValueError(f"The selected RPX is from Twilight Princess HD's update ({title}), "
+                         "but base content/Shaders.pack.gz is missing; provide the complete base "
+                         "title or a merged folder")
+
+
+def is_tphd_profile(config):
+    return config is not None and config.resolve() in {path.resolve() for path in tphd_profiles()}
+
+
+def wiiu_save_key(digest, title_id=None, profile=None):
+    if title_id is not None:
+        return title_save_key(title_id)
+    if is_tphd_profile(profile):
+        # A metadata-free RPX needs the explicitly selected region to keep the
+        # identical USA/EU executable from sharing a save directory.
+        return title_save_key(tphd_target(profile)["title_id"])
+    return digest[:20]
+
+
+def wiiu_profile(digest, config=None, title_id=None):
+    # Explicit title profiles must match the pinned revision and any available
+    # title metadata. Other explicit configs retain their existing override behavior.
     if config is not None:
-        raise ValueError("The Mario Party 10 USA profile requires the matching RPX revision")
+        resolved = config.resolve()
+        if resolved == MP10.resolve():
+            if digest != profile_target(MP10)["sha256"]:
+                raise ValueError("The Mario Party 10 USA profile requires the matching RPX revision")
+            return MP10
+        for profile in tphd_profiles():
+            if resolved == profile.resolve():
+                target = tphd_target(profile)
+                if digest != target["sha256"]:
+                    raise ValueError(f"The Twilight Princess HD profile {profile.name} requires its pinned RPX revision")
+                if title_id is not None and base_title_id(title_id) != target["title_id"]:
+                    raise ValueError(f"The Twilight Princess HD profile {profile.name} does not match title ID {title_id}")
+                return profile
+        return config
+
+    if digest == profile_target(MP10)["sha256"]:
+        return MP10
+
+    # The EU and USA v81 releases share one RPX byte-for-byte. Only the base
+    # title ID (metadata or the selected WUA layer) safely identifies the region.
+    matching = []
+    known_ids = set()
+    for profile in tphd_profiles():
+        if not profile.is_file():
+            continue
+        target = tphd_target(profile)
+        known_ids.add(target["title_id"])
+        if digest == target["sha256"]:
+            matching.append((profile, target))
+    if matching:
+        if title_id is None:
+            raise ValueError("This Twilight Princess HD RPX is shared by USA and EU; supply metadata or an explicit regional --config")
+        title = base_title_id(title_id)
+        for profile, target in matching:
+            if title == target["title_id"]:
+                return profile
+        if title not in known_ids:
+            raise ValueError(f"Twilight Princess HD v81 has no profile for title ID {title_id}; "
+                             "provide matching title metadata or use a custom --config")
     return ROOT / "configs/generic.toml"
 
 
@@ -145,15 +288,15 @@ def resolve_wua(source, config, jobs, brew, functions=None):
             return result
 
         rpx = extract("extract-rpx")
-        if functions is None and wiiu_profile(sha256(rpx), config) == MP10:
+        if functions is None and wiiu_profile(sha256(rpx), config, layer[:16]) == MP10:
             rpx = extract("extract-code")
         return rpx, layer
 
 
 def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
-         train=None, profile=None, thin=False):
+         train=None, profile=None, thin=False, title_id=None):
     digest = sha256(source)
-    config = wiiu_profile(digest, config)
+    config = wiiu_profile(digest, config, title_id)
     fingerprint = [digest, sha256(config)]
     if functions is not None:
         fingerprint.append(sha256(functions))
@@ -290,7 +433,7 @@ COMPAT_FAST_DEFAULTS = {
 }
 
 
-def fast_launch_settings(digest, *, compatibility=False):
+def fast_launch_settings(digest, *, compatibility=False, profile=None):
     """Emit only trusted constants into the app. Never interpolate a path into shell code."""
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Expected an RPX SHA-256")
@@ -298,6 +441,9 @@ def fast_launch_settings(digest, *, compatibility=False):
         return "\n".join(f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
                          for key, value in COMPAT_FAST_DEFAULTS.items())
     defaults = FAST_DEFAULTS.copy()
+    if is_tphd_profile(profile):
+        # The shared v81 list was captured without the DOT modifier key salt.
+        defaults["DOT_MODIFIERS"] = "0"
     if digest == DR_LUIGI_US:
         defaults.update(STARVE_GUARD_MS="24", SYSTEM_REGION="2", COUNTRY_ID="49")
     lines = [f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
@@ -318,7 +464,15 @@ if [[ ! -f "$rpx" ]]; then
 fi
 if [[ -f "$bin/../Resources/meta.sha256" ]]; then
     IFS= read -r expected < "$bin/../Resources/meta.sha256"
-    meta="$(dirname "$rpx")/../meta/meta.xml"
+    meta_source="meta.xml"
+    if [[ -f "$bin/../Resources/meta.source" ]]; then
+        IFS= read -r meta_source < "$bin/../Resources/meta.source"
+    fi
+    case "$meta_source" in
+        meta.xml) meta="$(dirname "$rpx")/../meta/meta.xml" ;;
+        app.xml) meta="$(dirname "$rpx")/app.xml" ;;
+        *) echo "Invalid Wii U metadata source: $meta_source" >&2; exit 1 ;;
+    esac
     if [[ ! -f "$meta" || "$(/usr/bin/shasum -a 256 < "$meta" | cut -d' ' -f1)" != "$expected" ]]; then
         echo "Wii U metadata changed. Rebuild the app before opening this save." >&2
         exit 1
@@ -340,12 +494,53 @@ mkdir -p "$data/saves"
 cd "$data"
 exec > "$data/latest.log" 2>&1
 # @WIIU_SETTINGS@
+# @WIIU_PROFILE_SETTINGS@
 exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
 '''
 
 
+def package_title_config(title_config, resources):
+    """Bundle a TPHD config and its relative pipeline-list metadata."""
+    title_config = title_config.resolve()
+    if not title_config.is_file():
+        raise ValueError(f"Cannot package missing Wii U title config: {title_config}")
+    tphd_target(title_config)
+    packaged = resources / "configs" / title_config.name
+    packaged.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(title_config, packaged)
+
+    config = tomllib.loads(title_config.read_text())
+    shader_list = config.get("shader_list", {})
+    if not isinstance(shader_list, dict):
+        raise ValueError(f"Invalid [shader_list] in {title_config}")
+    source_root = title_config.parent.parent if title_config.parent.name == "configs" else title_config.parent
+    for key in ("list", "signatures", "allow"):
+        relative = shader_list.get(key)
+        if relative is None:
+            continue
+        if not isinstance(relative, str) or not relative:
+            raise ValueError(f"Invalid [shader_list].{key} in {title_config}")
+        source = Path(relative)
+        if source.is_absolute():
+            raise ValueError(f"Absolute [shader_list].{key} paths cannot be bundled")
+        source = source_root / source
+        destination = resources / relative
+        if not destination.resolve().is_relative_to(resources.resolve()):
+            raise ValueError(f"Unsafe [shader_list].{key} path in {title_config}")
+        if not source.is_file():
+            raise ValueError(f"Cannot package missing shader-list metadata: {source}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+        if key == "signatures":
+            variant_rules = source.with_suffix(".nwvr")
+            if variant_rules.is_file():
+                shutil.copy2(variant_rules, destination.with_suffix(".nwvr"))
+    return resources / "configs" / title_config.name
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
-            identity=None, fast_digest=None, compatibility=False):
+            identity=None, identity_path=None, fast_digest=None, compatibility=False,
+            title_config=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -366,9 +561,23 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
             shutil.copy2(WII / "CREDITS.md", res / "Wii-Recomp-CREDITS.md")
         else:
             binary = mac / "wiiu-native"
-            settings = (fast_launch_settings(fast_digest, compatibility=compatibility)
-                        if fast_digest else "")
+            settings = (fast_launch_settings(fast_digest, compatibility=compatibility,
+                                             profile=title_config) if fast_digest else "")
             launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
+            profile_settings = ""
+            if title_config is not None:
+                title_config = title_config.expanduser().resolve()
+                bundled_config = package_title_config(title_config, res)
+                config_name = bundled_config.name
+                profile_digest = tphd_target(title_config)["sha256"]
+                profile_settings = f'''if [[ "${{NWIIU_PROFILE+x}}" != x ]]; then
+    export NWIIU_PROFILE=tphd
+fi
+if [[ "${{NWIIU_TITLE_CONFIG+x}}" != x ]]; then
+    export NWIIU_TITLE_CONFIG="$bin/../Resources/configs/{config_name}"
+fi
+export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_digest}}}"'''
+            launcher = launcher.replace("# @WIIU_PROFILE_SETTINGS@", profile_settings)
             if "\n" in str(source):
                 raise ValueError("Newlines in Wii U input paths are unsupported")
             (res / "input.txt").write_text(str(source.resolve()) + "\n")
@@ -384,10 +593,25 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                         raise ValueError(f"Invalid newline in {key}")
                     (res / key).write_text(value + "\n")
             elif code.startswith("title-"):
-                key, metadata = rpx_identity(source.resolve(), "")
-                if key != code or metadata != identity:
-                    raise ValueError("Wii U title changed while building")
-                (res / "meta.sha256").write_text(metadata + "\n")
+                if identity is not None:
+                    source_digest = sha256(source.resolve())
+                    metadata = rpx_metadata(source.resolve(), source_digest, strict=True)
+                    if metadata is None:
+                        raise ValueError("Wii U title changed while building")
+                    key = title_save_key(metadata[0])
+                    metadata_digest = metadata[1]
+                    if (key != code or metadata_digest != identity
+                            or (identity_path is not None and metadata[2] != identity_path)):
+                        raise ValueError("Wii U title changed while building")
+                    (res / "meta.sha256").write_text(metadata_digest + "\n")
+                    (res / "meta.source").write_text(metadata[2] + "\n")
+                else:
+                    metadata = rpx_metadata(source.resolve())
+                    if metadata is not None and title_save_key(metadata[0]) != code:
+                        raise ValueError("Wii U title changed while building")
+                    if metadata is not None:
+                        (res / "meta.sha256").write_text(metadata[1] + "\n")
+                        (res / "meta.source").write_text(metadata[2] + "\n")
         shutil.copy2(runner, binary)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
@@ -480,8 +704,11 @@ def main():
             if platform == "wiiu" and source.suffix.lower() == ".wua":
                 print("WUA footer recognized. The build selects the profile from the archived RPX.")
             elif platform == "wiiu":
-                profile = wiiu_profile(sha256(source), args.config)
-                compat = profile == MP10 and args.only_functions is None
+                digest = sha256(source)
+                metadata = rpx_metadata(source, digest)
+                title_id = metadata[0] if metadata else None
+                profile = wiiu_profile(digest, args.config, title_id)
+                compat = profile.resolve() == MP10.resolve() and args.only_functions is None
                 print(f"Profile {profile.name}, runtime {'MP10' if compat else 'shared'}")
             return
         if args.jobs < 1 or (args.sideways and not args.app):
@@ -501,22 +728,32 @@ def main():
             if source.suffix.lower() == ".wua":
                 executable, identity = resolve_wua(
                     source, args.config, args.jobs, brew, args.only_functions)
-                key = title_save_key(identity[:16])
+                title_id = identity[:16]
+                identity_path = None
+                digest = sha256(executable)
             else:
                 executable = source
-                if args.app:
-                    key, identity = rpx_identity(source, sha256(source))
-            result = wiiu(executable, args.config, args.jobs, brew, args.only_functions,
-                          fast=args.wiiu_fast, train=args.wiiu_train,
-                          profile=args.wiiu_profile, thin=args.wiiu_thinlto)
-            if args.app:
                 digest = sha256(executable)
+                metadata = rpx_metadata(executable, digest, strict=bool(args.app))
+                title_id = metadata[0] if metadata else None
+                identity_path = metadata[2] if metadata else None
+                if args.app:
+                    identity = metadata[1] if metadata else None
+            selected_config = wiiu_profile(digest, args.config, title_id)
+            result = wiiu(executable, selected_config, args.jobs, brew, args.only_functions,
+                          fast=args.wiiu_fast, train=args.wiiu_train,
+                          profile=args.wiiu_profile, thin=args.wiiu_thinlto,
+                          title_id=title_id)
+            if args.app:
+                key = wiiu_save_key(digest, title_id, selected_config)
                 if key != digest[:20]:
                     print(f"Default Wii U user folder: WiiU/{key}. Existing hash-based saves "
                           "stay in place. Set NWIIU_USER_DIR to select an existing user folder.")
-                mp10 = args.only_functions is None and wiiu_profile(digest, args.config) == MP10
+                mp10 = args.only_functions is None and selected_config.resolve() == MP10.resolve()
                 result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
-                                 fast_digest=digest if args.wiiu_fast else None, compatibility=mp10)
+                                 identity_path=identity_path,
+                                 fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
+                                 title_config=selected_config if is_tphd_profile(selected_config) else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")

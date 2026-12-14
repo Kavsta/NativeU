@@ -1,5 +1,6 @@
 """Synthetic headers and command routing. No disc, network or compiler required."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -108,6 +109,7 @@ class NativeBuildTest(unittest.TestCase):
             build.package(app, "wiiu", "title-000500001234abcd",
                           self.file("runner", b"fake"), source, Path("/opt/homebrew"),
                           identity=build.rpx_identity(source, "")[1])
+        self.assertEqual((app / "Contents/Resources/meta.source").read_text(), "meta.xml\n")
         meta.write_text("<menu><title_id>000500001234abce</title_id></menu>")
         result = build.subprocess.run(["/bin/bash", app / "Contents/MacOS/Launch"],
             env={"NWIIU_USER_DIR": str(data), "PATH": "/usr/bin:/bin"},
@@ -313,6 +315,225 @@ class NativeBuildTest(unittest.TestCase):
                                      not partial)
                 self.assertEqual("--chain-blocks" in commands[2], not partial)
                 self.assertEqual("--only-functions" in commands[2], partial)
+
+    def tphd_profiles(self):
+        digest = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
+        us = self.file("game/configs/tphd-us-v81.toml",
+                       (f'[target]\ntitle_id = "000500001019E500"\nsha256 = "{digest}"\n'
+                        '[shader_list]\nlist = "configs/tphd-eu-v81/test.nwpl"\n'
+                        'signatures = "configs/tphd-eu-v81/test.nwsg"\n'
+                        'allow = "configs/tphd-eu-v81/live-allow.tsv"\n').encode())
+        eu = self.file("game/configs/tphd-eu-v81.toml",
+                       f'[target]\ntitle_id = "000500001019E600"\nsha256 = "{digest}"\n'.encode())
+        self.file("game/configs/tphd-eu-v81/test.nwpl", b"list metadata")
+        self.file("game/configs/tphd-eu-v81/test.nwsg", b"signature metadata")
+        self.file("game/configs/tphd-eu-v81/test.nwvr", b"variant metadata")
+        self.file("game/configs/tphd-eu-v81/live-allow.tsv", b"allow metadata")
+        return us, eu, digest
+
+    def test_shipping_tphd_profiles(self):
+        us, eu = build.tphd_profiles()
+        digest = build.tphd_target(us)["sha256"]
+        self.assertEqual(digest, build.tphd_target(eu)["sha256"])
+        for profile in (us, eu):
+            title = build.tphd_target(profile)["title_id"]
+            self.assertEqual(build.wiiu_profile(digest, title_id=title), profile)
+        bundled = build.package_title_config(us, self.root / "resources")
+        config = build.tomllib.loads(bundled.read_text())
+        gates = config["env_profile"]["tphd"]
+        self.assertEqual(gates["NWIIU_SHADER_OPTIMIZE"], "1")
+        self.assertEqual(gates["NWIIU_SHADER_OPT_CACHE"], "1")
+        self.assertEqual(gates["NWIIU_TEX_SAMPLE_C"], "1")
+        self.assertNotIn("NWIIU_STARVE_GUARD_MS", gates)
+        for key in ("list", "signatures", "allow"):
+            self.assertTrue((self.root / "resources" / config["shader_list"][key]).is_file())
+
+    def test_tphd_region_profile_routing(self):
+        us, eu, digest = self.tphd_profiles()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(build, "TPHD_US", us))
+            stack.enter_context(patch.object(build, "TPHD_EU", eu))
+            self.assertEqual(build.wiiu_profile(digest, title_id="000500001019E500"), us)
+            self.assertEqual(build.wiiu_profile(digest, title_id="000500001019E600"), eu)
+            self.assertEqual(build.wiiu_profile(digest, title_id="0005000e1019e500"), us)
+            executable = self.file("identified/code/Zelda.rpx", b"same RPX")
+            metadata = self.file("identified/meta/meta.xml",
+                                 b"<menu><title_id>000500001019E500</title_id></menu>")
+            title, _, _ = build.rpx_metadata(executable, digest)
+            self.assertEqual(build.wiiu_profile(digest, title_id=title), us)
+            metadata.write_text("<menu><title_id>000500001019E600</title_id></menu>")
+            title, _, _ = build.rpx_metadata(executable, digest)
+            self.assertEqual(build.wiiu_profile(digest, title_id=title), eu)
+            with self.assertRaisesRegex(ValueError, "does not match title ID"):
+                build.wiiu_profile(digest, us, title)
+            with self.assertRaisesRegex(ValueError, "supply metadata or an explicit regional --config"):
+                build.wiiu_profile(digest)
+            with self.assertRaisesRegex(ValueError, "matching title metadata or use a custom --config"):
+                build.wiiu_profile(digest, title_id="000500001234abcd")
+            self.assertEqual(build.wiiu_profile("0" * 64, title_id="000500001019E500"),
+                             build.ROOT / "configs/generic.toml")
+            self.assertEqual(build.wiiu_profile("0" * 64, title_id="000500001234abcd"),
+                             build.ROOT / "configs/generic.toml")
+            self.assertEqual(build.wiiu_profile(digest, us), us)
+            self.assertEqual(build.wiiu_profile(digest, eu), eu)
+            with self.assertRaisesRegex(ValueError, "does not match title ID"):
+                build.wiiu_profile(digest, us, "000500001019E600")
+            with self.assertRaisesRegex(ValueError, "pinned RPX revision"):
+                build.wiiu_profile("0" * 64, us)
+            mislabeled = self.file("mislabeled/tphd-us-v81.toml",
+                                   f'[target]\ntitle_id = "000500001019E600"\nsha256 = "{digest}"\n'.encode())
+            with patch.object(build, "TPHD_US", mislabeled):
+                with self.assertRaisesRegex(ValueError, "Invalid pinned Twilight Princess HD v81 target"):
+                    build.wiiu_profile(digest, mislabeled, "000500001019E600")
+            custom = self.file("custom.toml", b'target_prefix = "custom"')
+            self.assertEqual(build.wiiu_profile(digest, custom), custom)
+
+    def test_tphd_update_only_rpx_is_rejected(self):
+        us, eu, _ = self.tphd_profiles()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(build, "TPHD_US", us))
+            stack.enter_context(patch.object(build, "TPHD_EU", eu))
+            source = self.file("update-only/code/Zelda.rpx", b"update RPX")
+            self.file("update-only/code/app.xml",
+                      b"<app><title_id>0005000E1019E500</title_id></app>")
+            self.file("update-only/meta/meta.xml",
+                      b"<menu><title_id>000500001019E500</title_id></menu>")
+            with self.assertRaisesRegex(ValueError, "base content/Shaders.pack.gz is missing"):
+                build.rpx_metadata(source)
+            self.file("update-only/content/Shaders.pack.gz", b"base shader pack")
+            self.assertEqual(build.rpx_metadata(source)[0], "000500001019E500")
+
+    def test_tphd_app_metadata_fallback_and_region_cross_check(self):
+        us, eu, digest = self.tphd_profiles()
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(build, "TPHD_US", us))
+            stack.enter_context(patch.object(build, "TPHD_EU", eu))
+            source = self.file("app-fallback/code/Zelda.rpx", b"shared RPX")
+            app_xml = self.file("app-fallback/code/app.xml",
+                                b"<app><title_id>0005000E1019E500</title_id></app>")
+            self.file("app-fallback/content/Shaders.pack.gz", b"base content")
+
+            fallback = build.rpx_metadata(source, digest)
+            self.assertEqual(fallback[0], "0005000E1019E500")
+            self.assertEqual(fallback[2], "app.xml")
+            self.assertEqual(build.wiiu_profile(digest, title_id=fallback[0]), us)
+
+            self.file("app-fallback/meta/meta.xml",
+                      b"<menu><title_id>000500001019E500</title_id></menu>")
+            self.assertEqual(build.rpx_metadata(source, digest)[2], "meta.xml")
+            app_xml.write_text("<app><title_id>0005000E1019E600</title_id></app>")
+            with self.assertRaisesRegex(ValueError, "title IDs disagree"):
+                build.rpx_metadata(source, digest)
+
+            fallback_source = self.file("package-check/code/Zelda.rpx", b"shared RPX")
+            app_xml = self.file("package-check/code/app.xml",
+                                b"<app><title_id>0005000E1019E500</title_id></app>")
+            self.file("package-check/content/Shaders.pack.gz", b"base content")
+            identity = build.rpx_identity(fallback_source, digest)
+            app = self.root / "TPHD USA.app"
+            original_sha256 = build.sha256
+            def fake_sha256(path):
+                return digest if Path(path).resolve() == fallback_source.resolve() else original_sha256(path)
+
+            with patch.object(build, "run"), patch.object(build, "sha256", side_effect=fake_sha256):
+                build.package(app, "wiiu", identity[0], self.file("runner", b"#!/bin/bash\nenv\n"),
+                              fallback_source, Path("/opt/homebrew"), identity=identity[1],
+                              identity_path="app.xml")
+            self.assertEqual((app / "Contents/Resources/meta.source").read_text(), "app.xml\n")
+            app_xml.write_text("<app><title_id>0005000E1019E600</title_id></app>")
+            rejected = build.subprocess.run([app / "Contents/MacOS/Launch"],
+                env={"NWIIU_USER_DIR": str(self.root / "private saves"), "PATH": "/usr/bin:/bin"},
+                capture_output=True, text=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("metadata changed", rejected.stderr)
+
+    def test_unrelated_malformed_optional_metadata_is_ignored_by_inspect(self):
+        source = self.file("unrelated/code/game.rpx", b"\x7fELF" + bytes(64))
+        self.file("unrelated/code/app.xml", b"<app><title_id>")
+        self.file("unrelated/meta/meta.xml", b"<menu><title_id>")
+        digest = build.sha256(source)
+        self.assertIsNone(build.rpx_metadata(source, digest))
+        output = StringIO()
+        with patch.object(sys, "argv", ["native_build.py", str(source), "--inspect"]):
+            with redirect_stdout(output):
+                build.main()
+        self.assertIn("Profile generic.toml", output.getvalue())
+
+    def test_tphd_bare_rpx_saves_and_packaged_profile(self):
+        us, eu, digest = self.tphd_profiles()
+        runner = self.file("runner", b"#!/bin/bash\nenv\n")
+        runner.chmod(0o755)
+        source = self.file("bare/Zelda.rpx", b"shared RPX")
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(build, "TPHD_US", us))
+            stack.enter_context(patch.object(build, "TPHD_EU", eu))
+            us_key = build.wiiu_save_key(digest, profile=us)
+            eu_key = build.wiiu_save_key(digest, profile=eu)
+            self.assertEqual(us_key, "title-000500001019e500")
+            self.assertEqual(eu_key, "title-000500001019e600")
+            self.assertNotEqual(us_key, eu_key)
+            self.assertEqual(build.wiiu_save_key(digest), digest[:20])
+            self.assertEqual(build.wiiu_save_key(digest, "000500001019e500", eu), us_key)
+
+            app = self.root / "Twilight Princess HD USA.app"
+            with patch.object(build, "run"):
+                build.package(app, "wiiu", us_key, runner, source,
+                              Path("/opt/homebrew"), title_config=us)
+            resources = app / "Contents/Resources"
+            self.assertFalse((resources / "meta.sha256").exists())
+            self.assertFalse((resources / "NWIIU_TITLE_CONFIG").exists())
+            self.assertEqual((resources / "configs/tphd-eu-v81/test.nwpl").read_bytes(),
+                             b"list metadata")
+            self.assertEqual((resources / "configs/tphd-eu-v81/test.nwsg").read_bytes(),
+                             b"signature metadata")
+            self.assertEqual((resources / "configs/tphd-eu-v81/test.nwvr").read_bytes(),
+                             b"variant metadata")
+            self.assertEqual((resources / "configs/tphd-eu-v81/live-allow.tsv").read_bytes(),
+                             b"allow metadata")
+            moved_app = self.root / "moved" / app.name
+            moved_app.parent.mkdir()
+            app.rename(moved_app)
+            launch = moved_app / "Contents/MacOS/Launch"
+            data = self.root / "private data"
+
+            def launch_env(**overrides):
+                env = {"PATH": "/bin:/usr/bin", "NWIIU_USER_DIR": str(data)}
+                env.update(overrides)
+                build.subprocess.run([launch], env=env, check=True, capture_output=True)
+                return dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines()
+                            if line.startswith("NWIIU_"))
+
+            defaults = launch_env()
+            self.assertEqual(defaults["NWIIU_PROFILE"], "tphd")
+            expected_config = moved_app / "Contents/MacOS/../Resources/configs/tphd-us-v81.toml"
+            self.assertEqual(defaults["NWIIU_TITLE_CONFIG"], str(expected_config))
+            self.assertEqual(defaults["NWIIU_SHADER_CACHE_DIR"],
+                             str(data / "shaders" / digest))
+            custom = launch_env(NWIIU_PROFILE="custom", NWIIU_TITLE_CONFIG="/private/profile.toml",
+                                NWIIU_KPAD_PRO="0")
+            self.assertEqual(custom["NWIIU_PROFILE"], "custom")
+            self.assertEqual(custom["NWIIU_TITLE_CONFIG"], "/private/profile.toml")
+            self.assertEqual(custom["NWIIU_KPAD_PRO"], "0")
+            self.assertIn(f"WiiU/{us_key}", launch.read_text())
+
+            fast_app = self.root / "Twilight Princess HD USA Fast.app"
+            with patch.object(build, "run"):
+                build.package(fast_app, "wiiu", us_key, runner, source,
+                              Path("/opt/homebrew"), fast_digest=digest, title_config=us)
+            fast_data = self.root / "fast private data"
+            build.subprocess.run([fast_app / "Contents/MacOS/Launch"],
+                                 env={"PATH": "/bin:/usr/bin", "NWIIU_USER_DIR": str(fast_data)},
+                                 check=True, capture_output=True)
+            fast_values = dict(line.split("=", 1) for line in (fast_data / "latest.log").read_text().splitlines()
+                               if line.startswith("NWIIU_"))
+            self.assertEqual(fast_values["NWIIU_DOT_MODIFIERS"], "0")
+            build.subprocess.run([fast_app / "Contents/MacOS/Launch"],
+                                 env={"PATH": "/bin:/usr/bin", "NWIIU_USER_DIR": str(fast_data),
+                                      "NWIIU_DOT_MODIFIERS": "1"},
+                                 check=True, capture_output=True)
+            fast_override = dict(line.split("=", 1) for line in (fast_data / "latest.log").read_text().splitlines()
+                                 if line.startswith("NWIIU_"))
+            self.assertEqual(fast_override["NWIIU_DOT_MODIFIERS"], "1")
 
     def test_bundled_wii_sources(self):
         for name in ("LICENSE", "CREDITS.md", "recomp/tools/add_game.py",
