@@ -279,6 +279,10 @@ bool latte_export_burst_enabled();
 // SAMPLE_C (0x18) becomes a manual LEQUAL depth compare against src.w instead
 // of an unsupported-instruction fallback draw. Read from the env on each call.
 bool latte_sample_c_enabled();
+// Mode 2 filters comparison results for single-level pixel shadow maps.
+// One SQ_TEX_SAMPLER_WORD0 per slot follows the optional component map.
+inline constexpr unsigned kLatteShadowSlots = 16;
+bool latte_sample_c_filtered();
 
 // pmfix2 NWIIU_SPI_MAP=1 (default off; stage keys are salted): the VS output
 // parameter j carries the semantic id found in SPI_VS_OUT_ID (vs_regs[4+j/4],

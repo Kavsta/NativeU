@@ -11,16 +11,62 @@
 
 namespace nwii::runtime {
 
+// Only unmodified 8-bit UNORM scans can bypass the CPU transfer path.
+// A renderer-owned texture may only be reused by the same kind of writer.
+// In particular, a delayed SDL texture upload must not overwrite a GPU copy.
+struct DirectScan {
+    uint32_t target;
+    uint32_t width, height;
+    uint32_t scale, upscale;
+    bool plain_rgba8, transfer, popup, movie, capture;
+
+    constexpr bool eligible() const {
+        return (target == 1 || target == 4) && width && height &&
+               scale == 1 && upscale == 1 && plain_rgba8 && !transfer &&
+               !popup && !movie && !capture;
+    }
+    constexpr bool reuse_gpu(bool owned, uint32_t old_w, uint32_t old_h) const {
+        return owned && width == old_w && height == old_h && eligible();
+    }
+};
+
 inline bool scan_async_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 // tphd-perf: NWIIU_SCAN_ASYNC=2 also takes the plain RGBA8 TV copy (no
 // transfer: the readback bytes are the presented bytes) through the ring.
-// 0 = off, 1 = the sRGB-encoding float copies only (as before), 2 = both.
+// 0 = off, 1 = sRGB-encoding float TV copies, 2 = both TV paths.
+// 3 queues both screens and finishes at this swap. 4 defers a complete
+// TV + GamePad pair together, so the CPU can start the next guest frame.
 inline int scan_async_level(const char* value) {
     if (!scan_async_enabled(value)) return 0;
-    return value[0] == '2' && value[1] == '\0' ? 2 : 1;
+    if (value[1] == '\0' && value[0] >= '2' && value[0] <= '4') return value[0] - '0';
+    return 1;
 }
+
+// A scan fence belongs to one display. Treat the two guest copies as a
+// single presentation unit, even when the first fence signals immediately.
+// Old slots can retire during acquisition, but this swap's slots must wait
+// for the boundary. Any synchronous writer makes the whole swap synchronous.
+class ScanPair {
+public:
+    void submitted(uint32_t target) { targets_ |= target; }
+    void synchronize() { synchronous_ = true; }
+    bool prior(uint64_t resolved) const { return resolved < boundary_; }
+    unsigned finish(uint64_t submitted, size_t pending) {
+        const bool pair = !synchronous_ && targets_ == (1u | 4u) &&
+                          submitted - boundary_ == 2 && pending >= 2;
+        boundary_ = submitted;
+        targets_ = 0;
+        synchronous_ = false;
+        return pair ? 2u : 0u;
+    }
+
+private:
+    uint64_t boundary_{};
+    uint32_t targets_{};
+    bool synchronous_{};
+};
 
 template <std::size_t N>
 class ScanAsyncRing {
@@ -93,7 +139,8 @@ constexpr bool scan_async_eligible(bool gate_on, uint32_t scan_target,
 // source; the slot is resolved as a plain byte copy (scan_async_plain).
 constexpr bool scan_async_plain(int level, uint32_t scan_target, bool any_transfer,
                                 bool source_rgba8) {
-    return level >= 2 && scan_target == 1 && !any_transfer && source_rgba8;
+    const bool eligible = (level >= 2 && scan_target == 1) || ((level == 3 || level == 4) && scan_target == 4);
+    return eligible && !any_transfer && source_rgba8;
 }
 
 // Resolves the oldest in-flight slot: `ready(slot)` (only asked when !wait)

@@ -1192,6 +1192,21 @@ void test_sample_c_on_array_slot() {
                       has(arr, "cmpd = texture(tex0, vec3(") &&
                       has(arr, ".w <= cmpd ? 1.0 : 0.0"),
                   "array bit: SAMPLE_C at (s, t, slice) against src.w");
+    setenv("NWIIU_TEX_SAMPLE_C", "2", 1);
+    const auto pcf = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(pcf, "uvec4 shadowState[4]") && has(pcf, "textureGather(tex0, uv)") &&
+                      has(pcf, "lessThanEqual(r, d)") && has(pcf, "mix(c.w, c.z, f.x)") &&
+                      has(pcf, "mix(c.x, c.y, f.x)") && has(pcf, "step(vec2(0.5), f)"),
+                  "SAMPLE_C mode 2 filters comparisons in gather order with point fallback");
+    const auto cascade = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(cascade, "textureGather(tex0, vec3(uv, ") &&
+                      has(cascade, "textureSize(tex0, 0).xy"),
+                  "array PCF uses the selected slice and its two-dimensional extent");
+    put_word(ps, 16, 0x18u | (5u << 8));
+    put_word(ps, 24, 0x10800000u | (5u << 15) | (2u << 29));
+    const auto sparse = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(sparse, "R[0].z, shadowState[1][1]") && has(sparse, "textureGather(tex5, uv)"),
+                  "SAMPLE_C honours the reference selector and sparse resource slot");
     nwii::runtime::latte_set_tex_array_for_test(-1);
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }

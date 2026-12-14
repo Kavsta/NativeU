@@ -588,6 +588,20 @@ void test_rt_comp_map_salts_keys() {
     latte_set_rt_comp_map_for_test(-1);
 }
 
+void test_sample_c_filter_keys() {
+    Fixture f;
+    const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
+    setenv("NWIIU_TEX_SAMPLE_C", "1", 1);
+    const auto content = content_key(f.input(), "s");
+    const auto stage = ps_stage_key(ps, "s");
+    const auto id = ps_stage_id(ps);
+    setenv("NWIIU_TEX_SAMPLE_C", "2", 1);
+    test::require(!(content == content_key(f.input(), "s")) &&
+                      !(stage == ps_stage_key(ps, "s")) && !(id == ps_stage_id(ps)),
+                  "filtered shadow uniforms must not reuse the single-compare shader");
+    unsetenv("NWIIU_TEX_SAMPLE_C");
+}
+
 // wwhd5 NWIIU_DOT_MODIFIERS changes the emitted text: salted only when on.
 void test_dot_modifiers_salt_keys() {
     Fixture f;
@@ -801,6 +815,7 @@ int main() {
     test_trig_turns_salts_keys();
     test_exec_stack_fit_salts_keys();
     test_rt_comp_map_salts_keys();
+    test_sample_c_filter_keys();
     test_dot_modifiers_salt_keys();
     test_load_hit_never_translates();
     test_hash_stability();

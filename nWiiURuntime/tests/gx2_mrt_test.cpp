@@ -233,6 +233,14 @@ void test_rop_blend_word() {
 }
 
 int main() {
+    using namespace nwii::runtime;
+    static_assert(metal_alpha_accumulation(8, 0x81010104, true));
+    static_assert(metal_alpha_accumulation(8, 0xA1040001, true));
+    static_assert(!metal_alpha_accumulation(8, 0x80000000, true));
+    static_assert(!metal_alpha_accumulation(8, 0x81010104, false));
+    static_assert(!metal_alpha_accumulation(15, 0x81010104, true));
+    static_assert(!metal_alpha_accumulation(8, 0x01010104, true));
+    static_assert(kPreserveRgbAccumulateAlpha == 0xA104010D);
     test_stale_targets_do_not_limit_pass();
     test_r16();
     test_active_mask_is_the_three_way_intersection();

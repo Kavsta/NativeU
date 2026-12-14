@@ -119,6 +119,18 @@ struct TargetBlend {
     bool operator==(const TargetBlend&) const = default;
 };
 
+// Metal can drop the contribution of an alpha-only SRC_ALPHA + ONE
+// draw. Use a dynamic zero RGB blend constant to preserve destination RGB
+// while keeping the actual alpha factors separate. Restrict to a single
+// target so no other attachment can consume the overridden constant.
+constexpr bool metal_alpha_accumulation(uint32_t mask, uint32_t blend, bool single) {
+    if (!single || (mask & 15u) != 8 || !(blend & 0x80000000u)) return false;
+    const auto alpha = (blend & (1u << 29)) ? (blend >> 16) : blend;
+    return (alpha & 0x1FFFu) == 0x104u;
+}
+constexpr uint32_t kPreserveRgbAccumulateAlpha =
+    (1u << 31) | (1u << 29) | (0x104u << 16) | 0x10Du;
+
 // ---- ROP3 logic ops as blend equations (tphd-ingame, gate NWIIU_ROP_BLEND) --
 // CB_COLOR_CONTROL bits 16..23 = ROP3 (0xCC copy). Metal, and so SDL_GPU on
 // either backend, has no logic op (Cemu on macOS: "LogicOp not supported",

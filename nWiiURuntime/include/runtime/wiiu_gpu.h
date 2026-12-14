@@ -401,6 +401,9 @@ public:
         }
     }
 
+    // Borrowed by the optional SDL GPU renderer. Destroy the renderer first.
+    SDL_GPUDevice* device() const { return device_; }
+
     void wait_idle() {
         flush("idle");
         if (!SDL_WaitForGPUIdle(device_)) {
@@ -1965,10 +1968,12 @@ public:
         return SDL_QueryGPUFence(device_, read.fence);
     }
     template <typename Consume>
-    void finish_download_async(AsyncRead& read, Consume&& consume) {
+    void finish_download_async(AsyncRead& read, Consume&& consume, uint64_t* fence_ns = nullptr) {
+        const auto start = fence_ns ? framecost::now_ns() : 0;
         if (!SDL_WaitForGPUFences(device_, true, &read.fence, 1)) {
             fail("SDL_WaitForGPUFences");
         }
+        if (fence_ns) *fence_ns += framecost::now_ns() - start;
         void* mapped = SDL_MapGPUTransferBuffer(device_, read.transfer, false);
         if (mapped == nullptr) {
             fail("SDL_MapGPUTransferBuffer async");

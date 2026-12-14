@@ -65,6 +65,20 @@ void test_shadow_pure() {
     s.cb_target_mask = 0x1u;
     test::require(!shadow.activate(kCtxB + 0x100000, s) && s.cb_target_mask == 0x1u,
                   "an unknown context keeps the registers as they are");
+    s.fetch_shader_address = 0x100;
+    s.vertex_shader_address = 0x200;
+    s.pixel_shader_address = 0x300;
+    shadow.setup(kCtxA, s);
+    shadow.setup(kCtxB, s);
+    s.fetch_shader_address = 0x400;
+    s.vertex_shader_address = 0x500;
+    s.pixel_shader_address = 0x600;
+    test::require(shadow.activate(kCtxA, s) && s.fetch_shader_address == 0x100 &&
+                      s.vertex_shader_address == 0x200 && s.pixel_shader_address == 0x300,
+                  "restore the program bound before the temporary pass");
+    test::require(shadow.activate(kCtxB, s) && s.fetch_shader_address == 0x400 &&
+                      s.vertex_shader_address == 0x500 && s.pixel_shader_address == 0x600,
+                  "resume a preconfigured pass without new shader calls");
     Gx2State a, b;
     a.viewport = {true, {0, 0, 1920, 1080, 0, 1}};
     a.cb_target_mask = 0x77777777u;

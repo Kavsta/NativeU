@@ -10,6 +10,109 @@
 namespace {
 using namespace nwii::runtime;
 
+void test_direct_scan() {
+    constexpr DirectScan tv{1, 1280, 720, 1, 1, true, false, false, false, false};
+    constexpr DirectScan pad{4, 854, 480, 1, 1, true, false, false, false, false};
+    static_assert(tv.reuse_gpu(true, 1280, 720) && pad.reuse_gpu(true, 854, 480));
+    static_assert(!tv.reuse_gpu(false, 1280, 720) && !tv.reuse_gpu(true, 854, 480));
+    for (auto field : {&DirectScan::transfer, &DirectScan::popup,
+                       &DirectScan::movie, &DirectScan::capture}) {
+        auto scan = pad;
+        scan.*field = true;
+        test::require(!scan.reuse_gpu(true, 854, 480), "legacy writer replaces GPU scan");
+    }
+    for (auto field : {&DirectScan::target, &DirectScan::scale, &DirectScan::upscale}) {
+        auto scan = tv;
+        scan.*field = 2;
+        test::require(!scan.eligible(), "reject incompatible scan");
+    }
+    auto scan = tv;
+    scan.plain_rgba8 = false;
+    test::require(!scan.eligible(), "non-UNORM or mismatched format");
+    scan = tv;
+    scan.height = 0;
+    test::require(!scan.eligible(), "empty scan");
+}
+
+void test_paired_swaps() {
+    test::require(scan_async_level("4") == 4 && scan_async_level("40") == 1 &&
+                      scan_async_plain(4, 4, false, true), "opt into paired presentation");
+    ScanAsyncRing<3> ring;
+    ScanPair pair;
+    uint64_t blocked = 0;
+    auto ready = [&](size_t) { return pair.prior(ring.resolves()); };
+    auto consume = [](size_t) {};
+    auto submit = [&](uint32_t target) {
+        scan_async_acquire(ring, blocked, ready, consume);
+        ring.submitted();
+        pair.submitted(target);
+    };
+    auto present = [&] {
+        auto hold = pair.finish(ring.submits(), ring.in_flight());
+        while (ring.in_flight() > hold) scan_async_resolve_oldest(ring, true, ready, consume);
+    };
+    submit(1); submit(4); pair.synchronize(); present();
+    test::require(ring.empty(), "first swap presents synchronously");
+    for (unsigned i = 0; i < 9; ++i) {
+        submit(i % 2 ? 4 : 1); submit(i % 2 ? 1 : 4);
+        present();
+        test::require(ring.in_flight() == 2 && ring.resolves() == 2 * (i + 1),
+                      "both displays lag together across wraparound");
+    }
+    present();
+    test::require(ring.empty(), "a swap without copies presents the last pair");
+    submit(4); submit(4); present();
+    test::require(ring.empty(), "duplicate screen cannot count as a pair");
+    submit(1); submit(4); submit(1); present();
+    test::require(ring.empty(), "multiple copies force synchronization");
+    submit(1); submit(4); present(); submit(4); present();
+    test::require(ring.empty(), "switch to one display drains both screens");
+}
+
+void test_pair_fence_timing() {
+    // GPU completion can fall on either side of acquisition. Exercise the
+    // three-slot ring under back pressure and verify the actual visible pair.
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        ScanAsyncRing<3> ring;
+        ScanPair pair;
+        uint64_t blocked = 0;
+        std::mt19937 rng(42);
+        struct Copy { unsigned frame; uint32_t target; };
+        std::array<Copy, 3> slots{};
+        unsigned tv = 0, pad = 0;
+        auto consume = [&](size_t i) {
+            const auto copy = slots[i];
+            (copy.target == 1 ? tv : pad) = copy.frame;
+        };
+        auto ready = [&](size_t) {
+            return pair.prior(ring.resolves()) && (mode == 1 || (mode == 2 && rng() % 2));
+        };
+        for (unsigned frame = 1; frame <= 500; ++frame) {
+            const uint32_t first = rng() % 2 ? 1 : 4;
+            for (auto target : {first, 5u - first}) {
+                const auto index = scan_async_acquire(ring, blocked, ready, consume);
+                slots[index] = {frame, target};
+                ring.submitted();
+                pair.submitted(target);
+                if (frame == 1 && target == first) {
+                    pair.synchronize();
+                    scan_async_drain(ring, ready, consume);
+                }
+            }
+            const auto hold = pair.finish(ring.submits(), ring.in_flight());
+            while (ring.in_flight() > hold) scan_async_resolve_oldest(ring, true, ready, consume);
+            const auto expected = frame == 1 || (frame - 1) % 37 == 0 ? frame : frame - 1;
+            test::require(tv == expected && pad == expected, "same frame on TV and GamePad");
+            if (frame % 37 == 0) {
+                pair.synchronize();
+                scan_async_drain(ring, ready, consume);
+                test::require(tv == frame && pad == frame, "dumps include the latest pair");
+            }
+        }
+        test::require(mode == 1 ? blocked == 0 : blocked > 0, "exercise ring pressure");
+    }
+}
+
 void test_present_sequence() {
     ScanAsyncRing<2> ring;
     uint64_t previous = 0;
@@ -146,7 +249,14 @@ void test_level_two_plain_rgba8() {
     test::require(scan_async_plain(2, 1, false, true), "level 2: plain RGBA8 TV copy goes async");
     test::require(!scan_async_plain(1, 1, false, true), "level 1 keeps plain copies sync");
     test::require(!scan_async_plain(0, 1, false, true), "off keeps plain copies sync");
-    test::require(!scan_async_plain(2, 4, false, true), "GamePad target stays sync");
+    test::require(!scan_async_plain(2, 4, false, true), "level 2 keeps GamePad sync");
+    test::require(scan_async_level("3") == 3 && scan_async_level("30") == 1,
+                  "only the exact level 3 opts into paired readbacks");
+    test::require(scan_async_plain(3, 1, false, true) && scan_async_plain(3, 4, false, true),
+                  "level 3 queues both plain RGBA8 displays");
+    test::require(!scan_async_plain(3, 4, true, true) && !scan_async_plain(3, 4, false, false) &&
+                      !scan_async_plain(3, 2, false, true),
+                  "no plain readback for conversion, float or non-display targets");
     test::require(!scan_async_plain(2, 1, true, true), "a copy with a transfer is not plain");
     test::require(!scan_async_plain(2, 1, false, false), "a non-RGBA8 source is not plain");
 }
@@ -202,6 +312,9 @@ void test_malformed_gate_values() {
 
 int main() {
     test_parse();
+    test_direct_scan();
+    test_paired_swaps();
+    test_pair_fence_timing();
     test_present_sequence();
     test_fill_and_resolve_in_order();
     test_random_matches_queue_model();

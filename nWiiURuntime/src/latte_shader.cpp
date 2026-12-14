@@ -1133,6 +1133,25 @@ private:
                 record_sampler();
                 const std::string rs = "R[" + std::to_string(source_gpr) + "]";
                 const bool c_array = slot_array(resource);
+                if (latte_sample_c_filtered() && std::string_view(stage_) == "pixel" &&
+                    resource < kLatteShadowSlots) {
+                    // A raw depth sample followed by a comparison gives hard steps.
+                    // Gather in the sampler's address mode and compare before filtering.
+                    const std::string tex = "tex" + std::to_string(resource);
+                    output << "  { vec2 uv = vec2(" << selected(rs, (w2 >> 20) & 7u)
+                           << ", " << selected(rs, (w2 >> 23) & 7u) << ");\n"
+                           << "    vec2 px = uv * vec2(textureSize(" << tex << ", 0).xy);\n"
+                           << "    vec4 depths = textureGather(" << tex << ", "
+                           << (c_array ? "vec3(uv, " + selected(rs, (w2 >> 26) & 7u) + ")" : "uv")
+                           << ");\n"
+                           << "    vec4 texel = vec4(latte_shadow(depths, px, "
+                           << selected(rs, (w2 >> 29) & 7u) << ", shadowState["
+                           << (resource / 4) << "][" << (resource % 4)
+                           << "]));\n";
+                    emit_tex_result("texel", "float");
+                    output << "  }\n";
+                    continue;
+                }
                 output << "  { float cmpd = texture(tex" << resource
                        << (c_array ? ", vec3(" : ", vec2(") << selected(rs, (w2 >> 20) & 7u) << ", "
                        << selected(rs, (w2 >> 23) & 7u)
@@ -1673,6 +1692,11 @@ bool latte_alpha_fold_enabled() {
     return v != nullptr && v[0] == '1';
 }
 
+bool latte_sample_c_filtered() {
+    const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");
+    return v != nullptr && v[0] == '2';
+}
+
 bool latte_sample_c_enabled() {
     const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");  // read each call (tests)
     return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -2109,7 +2133,31 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
     if (latte_rt_comp_map_enabled()) {
         fragment << "uvec4 rsw[" << (kLatteRtCompMapSlots / 4) << "]; ";
     }
+    const bool filtered = latte_sample_c_filtered() && !result.sampler_slots.empty();
+    if (filtered) {
+        fragment << "uvec4 shadowState[" << kLatteShadowSlots / 4 << "]; ";
+    }
     fragment << "};\n";
+    if (filtered) {
+        fragment << R"glsl(
+float latte_shadow(vec4 d, vec2 px, float refZ, uint state) {
+    uint func = (state >> 26u) & 7u;
+    vec4 r = vec4(refZ);
+    vec4 c = func == 3u ? vec4(lessThanEqual(r, d)) :
+             func == 1u ? vec4(lessThan(r, d)) :
+             func == 2u ? vec4(equal(r, d)) :
+             func == 4u ? vec4(greaterThan(r, d)) :
+             func == 5u ? vec4(notEqual(r, d)) :
+             func == 6u ? vec4(greaterThanEqual(r, d)) : vec4(float(func == 7u));
+    vec2 dx = dFdx(px), dy = dFdy(px);
+    uint shift = max(dot(dx, dx), dot(dy, dy)) > 1.0 ? 12u : 9u;
+    vec2 f = fract(px - vec2(0.5));
+    if (((state >> shift) & 7u) == 0u) f = step(vec2(0.5), f);
+    // textureGather order is (-,+), (+,+), (+,-), (-,-).
+    return mix(mix(c.w, c.z, f.x), mix(c.x, c.y, f.x), f.y);
+}
+)glsl";
+    }
     if (alpha_test && latte_alpha_fold_enabled()) {
         // NWIIU_ALPHA_FOLD: the pipeline folds this to false for draws whose
         // alpha test is off, so those shaders carry no discard (Cemu compiles

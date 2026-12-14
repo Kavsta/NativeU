@@ -174,6 +174,21 @@ static void test_bc_native() {
 }
 
 int main() {
+    using nwii::runtime::decode_bc_export;
+    std::vector<uint8_t> words(16, 0);
+    words[1] = 0xF8;
+    words[2] = words[3] = 0xFF;  // high half must be ignored
+    const auto red = decode_bc_export(0x431, 4, 4, words);
+    require(red.size() == 64 && red[0] == 255 && red[1] == 0 && red[63] == 255,
+            "uint16 export to BC1");
+    words.assign(16, 0);
+    words[0] = 157;
+    words[8] = 31;
+    const auto blue = decode_bc_export(0x433, 3, 2, words);
+    require(blue.size() == 24 && blue[2] == 255 && blue[23] == 157,
+            "uint32 export to BC3 including partial edges and alpha");
+    require(decode_bc_export(0x433, 5, 4, words).empty() &&
+            decode_bc_export(0x1A, 4, 4, words).empty(), "reject mismatched exports");
     test_bc2_alpha_and_color();
     test_bc_native();
     test_bcn_bands();

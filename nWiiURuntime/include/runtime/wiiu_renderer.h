@@ -15,6 +15,7 @@
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_rgba32f.h"
+#include "runtime/mac_play_activity.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/latte_rgba8.h"
 #include "runtime/frame_cost.h"
@@ -117,6 +118,7 @@ public:
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
+        play_activity_.begin();
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
 #if defined(__APPLE__)
@@ -125,8 +127,32 @@ public:
             renderer_driver = "vulkan";
 #endif
         }
-        renderer_ = SDL_CreateRenderer(window_, renderer_driver);
+        // SDL 3.4 can render on the same queue as the Wii U GPU. A specific
+        // renderer override still wins. The control uses the same backend and
+        // ordinary synchronous RGBA uploads, for a matched colour comparison.
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+        const char* direct = NWII_CACHED_GETENV("NWIIU_SCAN_DIRECT");
+        if (direct && (std::string_view(direct) == "1" || std::string_view(direct) == "control") &&
+            !NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER")) {
+            gpu_ = std::make_unique<WiiUGpu>();
+            renderer_ = SDL_CreateGPURenderer(gpu_->device(), window_);
+            if (renderer_ && SDL_GetGPURendererDevice(renderer_) != gpu_->device()) {
+                SDL_DestroyRenderer(renderer_);
+                renderer_ = nullptr;
+            }
+            if (renderer_) {
+                shared_renderer_ = true;
+                scan_direct_ = direct[0] == '1';
+                std::fprintf(stderr, "SCAN-DIRECT shared device, copies=%s\n",
+                             scan_direct_ ? "gpu" : "control");
+            } else {
+                std::fprintf(stderr, "SCAN-DIRECT renderer unavailable: %s\n", SDL_GetError());
+            }
+        }
+#endif
+        if (!renderer_) renderer_ = SDL_CreateRenderer(window_, renderer_driver);
         if (renderer_ == nullptr) {
+            gpu_.reset();
             SDL_DestroyWindow(window_);
             window_ = nullptr;
             SDL_Quit();
@@ -143,12 +169,13 @@ public:
             audio_ = nullptr;
             SDL_DestroyRenderer(renderer_);
             renderer_ = nullptr;
+            gpu_.reset();
             SDL_DestroyWindow(window_);
             window_ = nullptr;
             SDL_Quit();
             fail("SDL audio");
         }
-        gpu_ = std::make_unique<WiiUGpu>();
+        if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
 #if defined(__APPLE__)
@@ -351,7 +378,8 @@ public:
             }
         }
         apply_menu_controls();
-        if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
+        if (NWII_CACHED_GETENV("NWIIU_FRAME_TIMES") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
             const int focused = gamepad_display_.focused();
             if (focused != capture_focus_last_) {
@@ -428,6 +456,8 @@ private:
         // then hold the 1x frame (dumps read the surface back).
         SDL_Texture* present{};
         uint64_t revision{};
+        uint64_t source_swap{};
+        SDL_GPUTexture* direct{}; // borrowed only while texture owns it
     };
 
     struct Surface {
@@ -1625,6 +1655,8 @@ private:
         if (!rt_formats_on_) {
             return HostFormat::rgba8;
         }
+        // Preserve bitcast integer exports until a matching BC view is bound.
+        if (value.format == 0x11F || value.format == 0x122) return HostFormat::rgba32f;
         const auto info = gx2_color_format_info(value.format);
         if (!info || info->block_compressed) {
             return HostFormat::rgba8;
@@ -2471,6 +2503,57 @@ private:
         return gpu_null_texture_;
     }
 
+    struct BlockView {
+        uint64_t generation{};
+        WiiUGpu::Texture texture{};
+    };
+    std::map<TextureKey, BlockView> block_views_;
+
+    // Resolve an integer render target reinterpreted as a compressed texture.
+    // Do this only for a live GPU write with matching block geometry. RAM
+    // contains the previous image until the guest explicitly reads it back.
+    std::optional<WiiUGpu::Texture> block_view(const Surface& value, uint32_t descriptor) {
+        const uint32_t fmt = bc_export_format(value.format);
+        if (!fmt || !value.image || !surface_cache_on_ || !rt_formats_on_) return {};
+        const uint32_t nx = (value.width + 3) / 4, ny = (value.height + 3) / 4;
+        const TargetKey base{value.image, nx, ny, fmt};
+        const SurfaceState* latest = nullptr;
+        auto found = gpu_targets_.end();
+        for (auto it = gpu_targets_.lower_bound(base); it != gpu_targets_.end(); ++it) {
+            const auto& key = it->first;
+            if (std::get<0>(key) != value.image || std::get<1>(key) != nx ||
+                std::get<2>(key) != ny || std::get<3>(key) != fmt) break;
+            if (std::get<8>(key) != value.color_slice ||
+                it->second.format != HostFormat::rgba32f) continue;
+            const auto* state = surface_cache_.find(key);
+            if (state && state->gpu_valid && (!latest || state->write_order > latest->write_order)) {
+                latest = state;
+                found = it;
+            }
+        }
+        if (!latest) return {};
+        auto& view = block_views_[texture_key(value)];
+        if (!view.texture.handle || view.generation != latest->write_order) {
+            const auto generation = latest->write_order;
+            flush_gpu_clear(found->first);
+            auto pixels = decode_bc_export(value.format, value.width, value.height,
+                                           gpu_->download_raw(found->second));
+            if (pixels.empty()) return {};
+            apply_component_map(value.component_map, pixels);
+            const auto levels = NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr
+                                    ? desc_read32(descriptor + 0x10) : 1u;
+            auto texture = gpu_->create_texture(value.width, value.height, pixels,
+                                                 cube_format(value), levels);
+            if (view.texture.handle) gpu_->release(view.texture);
+            view = {generation, texture};
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE"))
+                std::fprintf(stderr, "BC-VIEW %08X %ux%u format=%X source=%X\n",
+                             value.image, value.width, value.height, value.format, fmt);
+        }
+        last_sample_src_ = TexSource::rt_cpucopy;
+        return view.texture;
+    }
+
     WiiUGpu::Texture gpu_sampled_texture(
         uint32_t descriptor, const TargetKey* output_key = nullptr,
         uint32_t sampler_address = 0) {
@@ -2507,6 +2590,9 @@ private:
                     value = level_value;
                 }
             }
+        }
+        if (dim == 1 && bc_export_format(value.format)) {
+            if (auto view = block_view(value, descriptor)) return *view;
         }
         const auto target_key_value = target_key(value);
         resolve_rgba8_view(target_key_value);
@@ -5161,7 +5247,9 @@ private:
             if (instance_rate_input(rates, input.semantic)) {
                 source.stride = 0;
             }
-            if (!source.valid) {
+            if (!source.valid && (input.buffer == 0 || !state.attribute_buffers[0].valid ||
+                                  instance_rate_input(rates, input.semantic) ||
+                                  max_index >= 65536 || range_first > max_index)) {
                 return fallback("vertex-input-buffer-invalid", input.buffer);
             }
             if (source.stride == 0 && max_index >= 1000000) {
@@ -5203,6 +5291,22 @@ private:
                                           : source.size / source.stride;
             WiiUGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
+            if (!source.valid) {
+                // A shared fetch shader can declare extra inputs for lighting
+                // even on unlit quads. Keep the same pipeline layout and supply
+                // default components without reading an unbound guest address.
+                const size_t count = max_index - range_first + 1;
+                stream.data.resize(count * components * sizeof(float), 0);
+                if (components == 4) {
+                    constexpr float one = 1.0f;
+                    for (size_t i = 0; i < count; ++i) {
+                        std::memcpy(stream.data.data() + (4 * i + 3) * sizeof(float),
+                                    &one, sizeof(one));
+                    }
+                }
+                streams.push_back(std::move(stream));
+                continue;
+            }
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
                 struct PrepTimer {
@@ -5877,6 +5981,20 @@ private:
             }
         }
         std::vector<SDL_GPUSampler*> ps_samplers;
+        // Keep the sampler word in draw data. A display list can bind the
+        // same shader with different depth comparisons or filter modes.
+        static const bool filtered_shadow = latte_sample_c_filtered();
+        const bool shadow_state = filtered_shadow && !translated.ps_sampler_slots.empty();
+        size_t shadow_base = 0;
+        if (shadow_state) {
+            shadow_base = 4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
+                                kLatteFetchBlockVectors * translated.fragment_fetch_blocks.size()) +
+                          (latte_alpha_test_enabled() ? 4u : 0u) +
+                          (latte_rt_comp_map_enabled() ? kLatteRtCompMapSlots : 0u);
+            pixel_uniforms.resize(shadow_base, 0u);
+            // No sampler bound: retain the point LEQUAL fallback.
+            pixel_uniforms.resize(shadow_base + kLatteShadowSlots, 3u << 26);
+        }
         if (sampler_state_on_) {
             size_t sampler_index = 0;
             for (const uint32_t slot : translated.ps_sampler_slots) {
@@ -5889,7 +6007,10 @@ private:
                 if (slot < state.pixel_sampler_addresses.size() &&
                     state.pixel_sampler_addresses[slot] != 0) {
                     const uint32_t at = state.pixel_sampler_addresses[slot];
-                    auto desc = decode_gx2_sampler(mem_.read32(at, 0),
+                    const uint32_t word0 = mem_.read32(at, 0);
+                    if (shadow_state && slot < kLatteShadowSlots)
+                        pixel_uniforms[shadow_base + slot] = word0;
+                    auto desc = decode_gx2_sampler(word0,
                                                    mem_.read32(at + 4, 0),
                                                    mem_.read32(at + 8, 0));
                     clamp_lod_to_levels(desc, tex_levels);  // level 0 (+ GPU mips)
@@ -6233,7 +6354,7 @@ private:
             blend_enabled_by_env && ((state.cb_color_control >> 8) & 1u) != 0
                 ? (0x80000000u | (state.cb_blend0_control & 0x3FFFFFFFu))
                 : uint32_t{0};
-        const uint32_t blend_word =
+        uint32_t blend_word =
             rop_blend ? rop_blend_word(state.cb_color_control, legacy_blend_word)
                       : legacy_blend_word;
         if (NWII_CACHED_GETENV("NWIIU_BLEND_TRACE") != nullptr) {
@@ -6337,6 +6458,13 @@ private:
                                      1 + mrt_targets.size());
                     }
                 }
+            }
+            if (metal_alpha_accumulation(target_mask, blend_word, mrt_targets.empty()) &&
+                pass_output.format == HostFormat::rgba8 &&
+                msl::selected_backend() == msl::Backend::metal) {
+                raster_storage.key |= uint64_t{0xF} << 34;
+                raster_storage.blend_constant = std::array<float, 4>{};
+                blend_word = kPreserveRgbAccumulateAlpha;
             }
             raster = &raster_storage;
         }
@@ -7553,18 +7681,20 @@ private:
                 }
                 destination.present = present_upscale(slot.width, slot.height, slot.up,
                                                        destination.pixels);
-            });
+            }, scan_timing_ ? &scan_cost_.fence_ns : nullptr);
         if (keep && destination.present == nullptr &&
             !upload_scan_rgba8(destination.texture, destination.pixels, scan_streaming_enabled())) {
             fail("SDL GPU scan async upload");
         }
         if (keep) {
             ++destination.revision;
+            destination.source_swap = slot.source_swap;
         }
     }
     // Brings the scan textures/pixels fully up to date (frame dumps, shutdown,
     // any synchronous scan writer).
     void scan_async_drain() {
+        if (scan_async_level_on() == 4) scan_pair_.synchronize();
         nwii::runtime::scan_async_drain(
             scan_ring_,
             [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
@@ -7575,6 +7705,64 @@ private:
         static const bool on = scan_srgb_enabled(
             NWII_CACHED_GETENV("NWIIU_SCAN_SKIP_DRC"));
         return on;
+    }
+
+    // The SDL texture owns its SDL_GPUTexture. Never release the handle or
+    // route a CPU upload through it. No raw pointer survives a resize.
+    static void release_scan_texture(Target& destination) {
+        destination.direct = nullptr;
+        SDL_DestroyTexture(destination.texture);
+        destination.texture = nullptr;
+    }
+
+    bool direct_scan(Target& destination, const WiiUGpu::Texture& source,
+                     const DirectScan& scan) {
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+        if (!scan.eligible() || !source.handle) return false;
+        if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height)) {
+            SDL_Texture* texture = create_scan_texture(renderer_, static_cast<int>(scan.width),
+                                                       static_cast<int>(scan.height), false);
+            auto* handle = texture ? static_cast<SDL_GPUTexture*>(SDL_GetPointerProperty(
+                SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, nullptr))
+                : nullptr;
+            if (!handle || texture->format != SDL_PIXELFORMAT_RGBA32 ||
+                SDL_GetGPUTextureFormatFromPixelFormat(texture->format) !=
+                    SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
+                SDL_GetNumberProperty(SDL_GetTextureProperties(texture),
+                                      SDL_PROP_TEXTURE_COLORSPACE_NUMBER, 0) != SDL_COLORSPACE_SRGB ||
+                !SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE) ||
+                !SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_LINEAR)) {
+                SDL_DestroyTexture(texture);
+                scan_direct_ = false;
+                std::fprintf(stderr, "SCAN-DIRECT unsupported texture, using CPU copies\n");
+                return false;
+            }
+            release_scan_texture(destination);
+            destination.texture = texture;
+            destination.direct = handle;
+            destination.width = scan.width;
+            destination.height = scan.height;
+            destination.static_texture = true;
+        }
+        // Record a snapshot at copy time, before the guest can draw over its
+        // source. Submit on the shared queue before SDL can sample the result
+        // or another copy can replace the texture. No CPU fence is required.
+        {
+            CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
+            gpu_->copy(source, {destination.direct, scan.width, scan.height, HostFormat::rgba8});
+            gpu_->flush();
+        }
+        destination.present = nullptr;
+        destination.pixels.clear();
+        ++destination.revision;
+        destination.source_swap = swap_count_ + 1;
+        return true;
+#else
+        (void)destination;
+        (void)source;
+        (void)scan;
+        return false;
+#endif
     }
 
     void copy_to_scan(const Gx2State& state) {
@@ -7611,25 +7799,6 @@ private:
             const uint32_t scan_up = scan_size.up;
             const uint32_t scan_w = scan_size.present_w;
             const uint32_t scan_h = scan_size.present_h;
-            if (destination.texture == nullptr ||
-                destination.width != scan_w ||
-                destination.height != scan_h ||
-                !destination.static_texture) {
-                SDL_DestroyTexture(destination.texture);
-                destination.texture = create_scan_texture(
-                    renderer_, static_cast<int>(scan_w), static_cast<int>(scan_h),
-                    scan_streaming_enabled());
-                destination.width = scan_w;
-                destination.height = scan_h;
-                destination.static_texture = true;
-                if (destination.texture == nullptr ||
-                    !SDL_SetTextureScaleMode(destination.texture,
-                                             SDL_SCALEMODE_LINEAR) ||
-                    !SDL_SetTextureBlendMode(destination.texture,
-                                             SDL_BLENDMODE_NONE)) {
-                    fail("SDL GPU scan target");
-                }
-            }
             // pmfix3 NWIIU_SCAN_SRGB: the TV/DRC scan buffer is sRGB-typed
             // (GX2SetTVBuffer format 0x4xx); the copy from a linear colour
             // buffer encodes. Float sources are read back in their own format.
@@ -7647,11 +7816,44 @@ private:
                                                                      : "none");
                 }
             }
+            if (scan_direct_) {
+                const auto& t = gpu_source->second;
+                const DirectScan scan{scan_target, scan_w, scan_h, t.scale, scan_up,
+                    t.format == HostFormat::rgba8 && value.format == 0x1Au &&
+                        t.width == scan_w && t.height == scan_h,
+                    scan_xfer != ScanTransfer::none,
+                    gamepad_display_.layout() == GamePadLayout::popup,
+                    movie_active() || movie_present_.has_value(),
+                    NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
+                        NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr};
+                if (direct_scan(destination, t, scan)) return;
+            }
+            if (destination.direct || destination.texture == nullptr ||
+                destination.width != scan_w ||
+                destination.height != scan_h ||
+                !destination.static_texture) {
+                if (scan_async_level_on() == 4) scan_async_drain();
+                release_scan_texture(destination);
+                destination.texture = create_scan_texture(
+                    renderer_, static_cast<int>(scan_w), static_cast<int>(scan_h),
+                    scan_streaming_enabled());
+                destination.width = scan_w;
+                destination.height = scan_h;
+                destination.static_texture = true;
+                if (destination.texture == nullptr ||
+                    !SDL_SetTextureScaleMode(destination.texture,
+                                             SDL_SCALEMODE_LINEAR) ||
+                    !SDL_SetTextureBlendMode(destination.texture,
+                                             SDL_BLENDMODE_NONE)) {
+                    fail("SDL GPU scan target");
+                }
+            }
             // pm-mfx step 3 NWIIU_UPSCALE_GPU_INPUT: no readback at all; the
             // scaler reads the target on the shared SDL_GPU Metal device.
             if (SDL_Texture* zc = present_upscale_gpu(
                     gpu_source->second, scan_size.in_w, scan_size.in_h, scan_up, scan_xfer)) {
                 destination.present = zc;
+                destination.source_swap = swap_count_ + 1;
                 // 1x-size placeholder (dumps read the ring surface back)
                 destination.pixels.resize(static_cast<size_t>(scan_size.in_w) *
                                           scan_size.in_h * 4);
@@ -7661,20 +7863,32 @@ private:
             const bool async_plain = scan_async_plain(
                 scan_async_level_on(), scan_target, scan_xfer != ScanTransfer::none,
                 WiiUGpu::is_rgba8_family(gpu_source->second.format));
-            if (async_plain ||
+            // A synchronous fallback on the shared device must stay in
+            // step with direct scans, including transitions to a popup.
+            if (!shared_renderer_ && (async_plain ||
                 scan_async_eligible(
                     scan_async_on(), scan_target,
                     scan_xfer == ScanTransfer::encode,
-                    WiiUGpu::is_rgba8_family(gpu_source->second.format))) {
+                    WiiUGpu::is_rgba8_family(gpu_source->second.format)))) {
                 const auto& t = gpu_source->second;
                 // Resolve whatever the GPU has finished; block only when every
                 // slot is still in flight.
+                const auto start = scan_timing_ ? framecost::now_ns() : 0;
                 const auto index = scan_async_acquire(
                     scan_ring_, scan_async_blocked_,
-                    [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
+                    [&](std::size_t i) {
+                        if (scan_async_level_on() == 4 && !scan_pair_.prior(scan_ring_.resolves()))
+                            return false;
+                        return gpu_->async_read_ready(scan_slots_[i].read);
+                    },
                     [&](std::size_t i) { scan_async_resolve_slot(i); });
                 auto& slot = scan_slots_[index];
-                slot.read = gpu_->begin_download_raw_async(t, true);
+                if (scan_timing_) scan_cost_.acquire_ns += framecost::now_ns() - start;
+                {
+                    CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
+                    slot.read = gpu_->begin_download_raw_async(t, true);
+                }
+                slot.source_swap = swap_count_ + 1;
                 slot.format = t.format;
                 slot.bytes_per_texel = WiiUGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
@@ -7683,6 +7897,7 @@ private:
                 slot.height = t.height * t.scale;
                 slot.up = scan_up;
                 scan_ring_.submitted();
+                if (scan_async_level_on() == 4) scan_pair_.submitted(scan_target);
                 if (destination.pixels.empty()) {
                     scan_async_drain();  // nothing to show yet: first frame sync
                 }
@@ -7727,6 +7942,7 @@ private:
                 fail("SDL GPU scan download");
             }
             ++destination.revision;
+            destination.source_swap = swap_count_ + 1;
             return;
         }
         for (const auto& [candidate_key, candidate] : gpu_targets_) {
@@ -7739,11 +7955,12 @@ private:
                 continue;
             }
             auto& destination = scan_targets_[scan_target];
-            if (destination.texture == nullptr ||
+            if (destination.direct || destination.texture == nullptr ||
                 destination.width != std::get<1>(candidate_key) ||
                 destination.height != std::get<2>(candidate_key) ||
                 !destination.static_texture) {
-                SDL_DestroyTexture(destination.texture);
+                if (scan_async_level_on() == 4) scan_async_drain();
+                release_scan_texture(destination);
                 destination.texture = create_scan_texture(
                     renderer_, static_cast<int>(std::get<1>(candidate_key)), static_cast<int>(std::get<2>(candidate_key)),
                     scan_streaming_enabled());
@@ -7771,6 +7988,7 @@ private:
                 fail("SDL GPU scan view upload");
             }
             ++destination.revision;
+            destination.source_swap = swap_count_ + 1;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SCANCOPY-ALIAS image=%08X source=%ux%u scan=%ux%u allocated=%ux%u bytes=%zu scan=%u\n",
@@ -7822,11 +8040,11 @@ private:
                          static_cast<void*>(source->second.texture));
         }
         auto& destination = scan_targets_[scan_target];
-        if (destination.texture == nullptr ||
+        if (destination.direct || destination.texture == nullptr ||
             destination.width != source->second.width ||
             destination.height != source->second.height ||
             destination.static_texture) {
-            SDL_DestroyTexture(destination.texture);
+            release_scan_texture(destination);
             destination.texture = SDL_CreateTexture(
                 renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
                 static_cast<int>(source->second.width),
@@ -7852,6 +8070,7 @@ private:
             fail("SDL GX2 scan copy");
         }
         ++destination.revision;
+        destination.source_swap = swap_count_ + 1;
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
             (scan_probe_logs_ < 8 || state.scan_copy_count % 500 == 0)) {
             ++scan_probe_logs_;
@@ -8154,6 +8373,14 @@ private:
             }
         }
         flightrec::note_swap(state.draw_count);
+        // Group both readbacks, but never display mismatched swaps. Resolve
+        // before any presentation path, including a movie taking over.
+        if (scan_async_level_on() == 3) scan_async_drain();
+        if (scan_async_level_on() == 4) {
+            if (movie_present_) scan_pair_.synchronize();
+            const auto hold = scan_pair_.finish(scan_ring_.submits(), scan_ring_.in_flight());
+            while (scan_ring_.in_flight() > hold) scan_async_resolve_oldest(true);
+        }
         if (native_movie::enabled()) {
             movie_swap_housekeeping();
             const auto serial = std::exchange(movie_present_, std::nullopt);
@@ -8171,7 +8398,12 @@ private:
             std::fputc('\n', stderr);
         }
         auto& source = scan_targets_[1];
-        const auto& drc = scan_targets_[4];
+        auto& drc = scan_targets_[4];
+        // A popup can open between the last copy and this swap. It owns
+        // another renderer and can only use the most recent CPU pixels.
+        if (drc.direct && drc.pixels.empty() && gamepad_display_.layout() == GamePadLayout::popup) {
+            drc.pixels = gpu_->download({drc.direct, drc.width, drc.height, HostFormat::rgba8});
+        }
         static const uint64_t dump_interval = [] {
             const char* value = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
             return value == nullptr
@@ -8301,8 +8533,11 @@ private:
         }
         if (!draw_audio_button()) fail("SDL audio button");
         if (dump_dir != nullptr) present_dump(dump_dir);
-        if (!SDL_RenderPresent(renderer_)) {
-            fail("SDL GX2 present");
+        {
+            CostScope cost(scan_timing_ ? &scan_cost_.present_ns : nullptr);
+            if (!SDL_RenderPresent(renderer_)) {
+                fail("SDL GX2 present");
+            }
         }
         gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
                                        drc.pixels, drc.revision);
@@ -8694,7 +8929,10 @@ private:
                 if (movie_active() && movie_on_scan(state)) {
                     break;
                 }
-                copy_to_scan(state);
+                {
+                    CostScope cost(scan_timing_ ? &scan_cost_.copy_ns : nullptr);
+                    copy_to_scan(state);
+                }
                 break;
             case Gx2Event::swap_scan_buffers:
                 {
@@ -8703,6 +8941,7 @@ private:
                     const uint64_t swap_t0 = framecost::now_ns();
                     swap(state);
                     last_swap_ns_ = framecost::now_ns() - swap_t0;  // csgpu FTR
+                    if (scan_timing_) report_scan_cost();
                 }
                 if (texpreload::mode() != 0) tex_preload_swap();
                 if (gpu_) gpu_->stage_frame_end();
@@ -10425,6 +10664,7 @@ private:
     uint64_t frame_prev_ns_{}, frame_n_{}, frame_gt50_{}, frame_gt100_{};
     double frame_max_ms_{};
     uint32_t fps_frames_{};
+    MacPlayActivity play_activity_;
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
@@ -10837,6 +11077,7 @@ private:
     // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
     struct ScanAsyncSlot {
         WiiUGpu::AsyncRead read;
+        uint64_t source_swap{};
         HostFormat format{};
         uint32_t bytes_per_texel{};
         uint32_t up{1};  // pmload: present upscale factor
@@ -10845,7 +11086,40 @@ private:
         uint32_t height{};
         bool plain{};  // tphd-perf NWIIU_SCAN_ASYNC=2: RGBA8 bytes, no encode
     };
+    bool shared_renderer_{};
+    bool scan_direct_{};
+    bool scan_timing_{scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_TIMING"))};
+    struct ScanCost {
+        uint64_t copy_ns{}, acquire_ns{}, submit_ns{}, fence_ns{}, present_ns{};
+    } scan_cost_;
+    uint64_t scan_reported_blocks_{};
+
+    void report_scan_cost() {
+        // Timers overlap. Acquisition includes slot retirements, which
+        // include fence waits. Fence waits can also occur at swap or drain.
+        const auto& tv = scan_targets_[1];
+        const auto& pad = scan_targets_[4];
+        std::fprintf(stderr, "PAIR %llu %llu %llu %d %zu\n",
+                     static_cast<unsigned long long>(swap_count_),
+                     static_cast<unsigned long long>(tv.source_swap),
+                     static_cast<unsigned long long>(pad.source_swap),
+                     static_cast<int>(present_geometry::window_presentable(SDL_GetWindowFlags(window_))),
+                     scan_ring_.in_flight());
+        std::fprintf(stderr, "SCAN-TIME swap=%llu direct_tv=%d direct_pad=%d blocked=%llu "
+                     "copy_ms=%.4f acquire_ms=%.4f submit_ms=%.4f fence_ms=%.4f "
+                     "swap_ms=%.4f present_ms=%.4f\n",
+                     static_cast<unsigned long long>(swap_count_),
+                     tv.direct != nullptr, pad.direct != nullptr,
+                     static_cast<unsigned long long>(scan_async_blocked_ - scan_reported_blocks_),
+                     scan_cost_.copy_ns / 1e6, scan_cost_.acquire_ns / 1e6,
+                     scan_cost_.submit_ns / 1e6, scan_cost_.fence_ns / 1e6,
+                     last_swap_ns_ / 1e6, scan_cost_.present_ns / 1e6);
+        scan_cost_ = {};
+        scan_reported_blocks_ = scan_async_blocked_;
+    }
+
     ScanAsyncRing<3> scan_ring_;
+    ScanPair scan_pair_;
     std::array<ScanAsyncSlot, 3> scan_slots_{};
     uint64_t scan_async_blocked_{};
     Target feedback_target_;

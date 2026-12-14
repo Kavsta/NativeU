@@ -188,6 +188,45 @@ inline void bcn_store_block(const std::array<std::array<uint8_t, 4>, 16>& texels
     }
 }
 
+// A render-to-block pass exports four integer lanes per 4x4 area.
+// The shader translator carries each lane as float bits. Read the bits
+// directly, including values that are subnormal or NaN as floats.
+inline uint32_t bc_export_format(uint32_t sampled) {
+    switch (sampled) {
+    case 0x31: case 0x431: return 0x11F;  // four low 16-bit halves
+    case 0x33: case 0x433: return 0x122;  // four full 32-bit words
+    default: return 0;
+    }
+}
+
+inline std::vector<uint8_t> decode_bc_export(uint32_t sampled, uint32_t width,
+                                               uint32_t height,
+                                               const std::vector<uint8_t>& raw) {
+    const uint32_t format = bc_export_format(sampled);
+    if (!format || !width || !height || width > 16384 || height > 16384) return {};
+    const size_t nx = (width + 3u) / 4u, ny = (height + 3u) / 4u;
+    if (raw.size() != nx * ny * 16) return {};
+    std::vector<uint8_t> pixels(size_t(width) * height * 4);
+    for (uint32_t y = 0; y < ny; ++y) {
+        for (uint32_t x = 0; x < nx; ++x) {
+            const auto* block = raw.data() + (y * nx + x) * 16;
+            std::array<std::array<uint8_t, 4>, 16> texels{};
+            if (format == 0x11F) {
+                uint8_t packed[8];
+                for (unsigned j = 0; j < 4; ++j)
+                    std::memcpy(packed + j * 2, block + j * 4, 2);
+                texels = bc1_block_rgba(packed);
+            } else {
+                texels = bc_color_block_rgba(block + 8, true);
+                const auto alpha = decode_bcn_channel(block, false);
+                for (size_t i = 0; i < 16; ++i) texels[i][3] = alpha[i];
+            }
+            bcn_store_block(texels, x, y, width, height, pixels.data());
+        }
+    }
+    return pixels;
+}
+
 // cscemu NWIIU_TEX_BC_NATIVE (2026-12-04, default off): sample BC1/BC3/BC4/BC5
 // textures as native GPU BCn instead of decoding them to RGBA8 on the CPU.
 // Cemu does this on Metal (LatteToMtl maps GX2 BC formats to MTL BC pixel

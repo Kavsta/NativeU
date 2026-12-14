@@ -15,8 +15,9 @@
 // Shadowed here: the colour / depth / raster state the renderer reads
 // (CB_COLOR_CONTROL, CB_TARGET_MASK, CB_BLENDn_CONTROL and their GX2 call
 // mirrors, DB depth / stencil, PA polygon control / offset, alpha test /
-// alpha-to-mask, blend constant, viewport, scissor). Buffers, shaders,
-// textures and uniforms are left to the game (it sets them per pass).
+// alpha-to-mask, blend constant, viewport, scissor) and graphics shaders.
+// Context switches can select a preconfigured shader pass without issuing
+// another GX2Set*Shader. Resource descriptors remain separate.
 // Default state additionally resets the Latte mirrors GX2SetDefaultState
 // writes (CB_TARGET_MASK all 0xF, CB_COLOR_CONTROL copy / no blend; it sets no
 // blend control).
@@ -52,6 +53,9 @@ struct Regs {
     Gx2ScalarState<2> alpha_to_mask;
     Gx2ScalarState<6> viewport;
     Gx2ScalarState<4> scissor;
+    uint32_t vertex_shader{};
+    uint32_t pixel_shader{};
+    uint32_t fetch_shader{};
     bool operator==(const Regs&) const = default;
 };
 
@@ -60,7 +64,8 @@ inline Regs capture(const Gx2State& s) {
             s.blend_controls, s.polygon_offset, s.stencil_mask_reg, s.blend_constant,
             s.alpha_test, s.cb_blend0_control, s.cb_blend_words, s.cb_blend_set,
             s.cb_color_control, s.cb_target_mask, s.target_channel_masks, s.alpha_to_mask,
-            s.viewport, s.scissor};
+            s.viewport, s.scissor, s.vertex_shader_address, s.pixel_shader_address,
+            s.fetch_shader_address};
 }
 
 inline void restore(Gx2State& s, const Regs& r) {
@@ -82,6 +87,9 @@ inline void restore(Gx2State& s, const Regs& r) {
     s.alpha_to_mask = r.alpha_to_mask;
     s.viewport = r.viewport;
     s.scissor = r.scissor;
+    s.vertex_shader_address = r.vertex_shader;
+    s.pixel_shader_address = r.pixel_shader;
+    s.fetch_shader_address = r.fetch_shader;
 }
 
 // GX2SetDefaultState's register values for the Latte mirrors (the GX2 call

@@ -326,6 +326,7 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     }
     if (latte_sample_c_enabled()) {
         field("sample-c", 9);
+        if (latte_sample_c_filtered()) field("shadow-pcf", 10);
     }
     if (latte_spi_map_enabled()) {
         field("spi-map", 8);
@@ -459,6 +460,7 @@ public:
         }
         if (latte_sample_c_enabled()) {
             field("sample-c", 9);
+            if (latte_sample_c_filtered()) field("shadow-pcf", 10);
         }
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
@@ -488,6 +490,7 @@ public:
     void header_id(const char* stage) {
         u32(kFormatVersion);
         field("id", 3);
+        if (latte_sample_c_filtered()) field("shadow-pcf", 10);
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
         }
