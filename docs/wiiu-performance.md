@@ -27,6 +27,42 @@ grep -E '^(FT |FRAME-SPIKE|PACE-STATS|SHADER-PREWARM|SHADER-LIVE-COUNT)' "$trial
 4. Report frame count, mean FPS (1000 divided by mean frame time in ms), p95, p99, maximum and counts over 20 and 33.33 ms. Check the actual scene, especially after a loading transition. Record any captures, focus changes and menu or game-over frames. Use a separate diagnostic pass with `NWIIU_FRAME_COST=1` and `NWIIU_FRAME_TRACE=1-3400` for per-frame costs. Nested costs overlap.
 5. For a clean control, build without the flag. To isolate runtime options use the same binary and toggle one option at a time. The launcher clears inherited `NWIIU_SHADER_TRACE`, `NWIIU_SHADER_DUMP`, `NWIIU_GPU_DRAW_TRACE`, `NWIIU_AUTO_A` and `NWIIU_AUTO_START`. Use `NWIIU_KEEP_DIAGNOSTICS=1` for intentional tracing. Setting a presence-based variable to zero can still enable it.
 
+## Measuring TV and GamePad presentation
+
+On games that copy both screens every swap, compare `NWIIU_SCAN_ASYNC=1` with experimental mode `4` using the same executable, input, graphics settings and cache state. Mode 4 lets the CPU start the next frame before both GPU readbacks finish. It presents a complete TV and GamePad pair one swap late, adding about 16.7 ms at 60 Hz. A single display, extra copies or synchronous writes force a drain. Keep the default for latency-sensitive games until you have checked touch response.
+
+1. Set `NWIIU_FRAME_TIMES=2`. Compare matching scenes and record focus changes, p95 and p99 frame times, and frames over 20 and 33.33 ms. Measure throughput unpaced and repeat with normal pacing. `NWIIU_SWAP_PACE_STATS=1` reports the guest interval and clock rate.
+2. Test output separately. Set `NWIIU_DRC_PRESENT=1` and `NWIIU_PRESENT_DUMP` to an empty directory. Use `NWIIU_FRAME_DUMP_FROM`, `NWIIU_FRAME_DUMP_TO` and `NWIIU_FRAME_DUMP_INTERVAL=1` to capture a short moving sequence. Compare both areas against the previous swap in a synchronous run.
+3. Leave `NWIIU_FRAME_DUMP` unset during this check. It drains the queue and captures the current swap, which hides the presentation delay. Exclude picture capture and heavy render traces from timing runs.
+
+## Testing presentation and pacing changes
+
+Keep the same game revision, graphics settings, save snapshot, refresh interval and input route. Separate focused, visible background and covered windows. A covered window can skip the final present. Report spikes and the number of missed refreshes alongside mean FPS. At interval 1, subtract the change in `flips` from the change in `vblank` between two `NWIIU_SWAP_PACE_STATS=1` samples. Report `grace_shift_ns` separately because an accepted late wait can move the clock origin.
+
+* Compare strict pacing, `NWIIU_VSYNC_GRACE_US=4000`, and that same allowance with `NWIIU_VSYNC_PHASE=1`. The latter keeps the original grid after a qualifying blocked swap. It does not change the game's nominal refresh rate.
+* Compare `NWIIU_SCAN_QUADS=1` with the scalar guest scan copy using `NWIIU_SCAN_COPY_FAST=1` and `NWIIU_SCAN_COPY_TABLE=1`. This changes how the guest buffer is populated. The host display path is independent.
+* For unscaled RGBA8 output, compare paired `NWIIU_SCAN_ASYNC=4` against `NWIIU_SCAN_DIRECT=control` and `NWIIU_SCAN_DIRECT=1` with SDL 3.4 or newer. Confirm the shared device in the startup log. On that device synchronous copies replace the readback queue for incompatible scans. A renderer override or unavailable shared renderer retains the ordinary path.
+* With `NWIIU_SCAN_TIMING=1`, each `PAIR` row records swap, TV source, GamePad source, window presentability and outstanding reads. A screen that did not receive a new copy may legitimately retain its previous source. Check both screens during motion with `NWIIU_PRESENT_DUMP` and exclude captures from performance windows. Raw TV and GamePad dumps change the transfer path. Use `SCAN-TIME` to distinguish texture retirement, fence waits and presentation. Only async waits appear in the fence timer.
+
+## Preparing a local shader recipe
+
+Start with a private pipeline journal from the target game. Build `nwiiu_pipeline_merge` and `nwiiu_shader_scan` from the same revision as the runtime. Run the following with the same graphics environment used for gameplay. Use an unused output directory outside the game and its cache.
+
+```sh
+python3 tools/wiiu_shader_recipe.py create --title-root "$GAME" --cache "$HARVEST" \
+  --tools "$BUILD/nWiiURuntime" --out "$RECIPE"
+NWIIU_TITLE_CONFIG="$(python3 tools/wiiu_shader_recipe.py verify \
+  --title-root "$GAME" --recipe "$RECIPE")" || exit 1
+export NWIIU_TITLE_CONFIG NWIIU_SHADER_LIST=1 NWIIU_SHADER_SCAN=1
+export NWIIU_SHADER_CACHE=1 NWIIU_SHADER_PREWARM=1 NWIIU_SHADER_SCAN_THREADS=2
+export NWIIU_SHADER_CACHE_DIR="$PRIVATE_TEST_CACHE"
+unset NWIIU_PREWARM_LIST NWIIU_PREWARM_SIGS
+```
+
+The recipe contains a scan profile, pipeline metadata, signatures and a manifest. Verification checks the RPX hashes, selected graphics settings and output file digests. It does not fingerprint the entire content tree. The scanner also reads embedded shader archives in Wii U BFRES v3 external file dictionaries. Use repeated `--root content/path` options to narrow the search. Unresolved records are omitted and can still compile during play.
+
+Launch once with a new empty application cache, then repeat with that cache intact. Check the list selection, scanned and built entries, `SHADER-PREPARE` startup time, and `SHADER-LIVE-COUNT` at exit. A warm driver cache may survive both runs. Keep the original journal, game content and compiled products private.
+
 ## Select a smaller development build
 
 An interpreted run with `NWIIU_EXEC_PROFILE=/absolute/path/pcs.txt` periodically writes hex PCs and decimal dispatch counts. Native block entry counts have different semantics. Keep the RPX, manifest and histogram together. An optional earlier snapshot from the same process gives the final scene a lower selection threshold. Profiles contain no identity field, so the selector can verify the executable against the manifest only.
@@ -41,6 +77,8 @@ python3 tools/native_build.py "/path/to/code/game.rpx" --wiiu-fast \
 ```
 
 Add `--before /path/to/earlier-snapshot.txt` to the selector for a scene-specific pass. The output must be a new file. The default selects functions averaging over ten hits per static instruction, or over one hit since the earlier snapshot. Lower `--minimum` for more coverage. Unselected paths retain interpreter fallback. Use a full build for release validation.
+
+When profiling a partial build, pass `--keep build/selected.pcs` to the selector and write to a new output file. This retains previously compiled functions even when their bodies no longer appear in the interpreter histogram. The output counts cover only the current profile. Use selections from the same RPX revision. The tool checks function starts against the manifest, but the selection file itself has no game identity.
 
 ## Dr. Luigi US findings, 14 December 2026
 
