@@ -27,6 +27,8 @@ NWIIU_PROFILE=wwhd-fast ./build/wwhd/wwhd-native "$rpx" \
 
 For Twilight Princess HD EU v81, use `code/Zelda.rpx`, the config
 `configs/tphd-eu-v81.toml`, the prefix `tphd`, and `NWIIU_PROFILE=tphd`.
+Set `NWIIU_TITLE_CONFIG` to the matching TOML when running a standalone binary.
+For USA v81, use the [dual-platform builder](dual-native-build.md#twilight-princess-hd) with the complete US folder. Its app launcher selects the matching profile automatically.
 
 ## What it does
 

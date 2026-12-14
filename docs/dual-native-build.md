@@ -33,13 +33,28 @@ The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture m
 
 ### Wii U
 
-Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The generic profile is the default except for the exact Mario Party 10 revision below. Select a matching profile with `--config configs/tphd-eu-v81.toml` for example. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
+Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder selects supported Mario Party 10 and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
 
 A normal build translates all selected program blocks. For development only, `--only-functions pcs.txt` limits native translation to functions containing listed hex guest addresses, one per line. Other code uses the interpreter. A partial build has its own cache and cannot replace the full build.
 
 On Apple silicon, the Wii U generator can read two adjacent floats together in blocks with at least 16 paired multiplies or multiply-adds. This applies to full and partial builds, including the Mario Party 10 profile. Eligibility depends on the PowerPC instructions in each block. The [shared load helper](../nWiiURuntime/include/runtime/ppc_pairs.h) checks the current GQR0 load format and uses the normal guest memory checks. Single-lane, quantized, updating and callback-backed reads retain the original path. Stores and arithmetic keep their existing semantics. Rebuild the native program to use the change. Existing apps and saves are unaffected.
 
-Use `--wiiu-fast` with `--app` to try the [Wii U performance preset and measurement guide](wiiu-performance.md). It uses a separate build directory. Rebuild the app to pick up launcher or renderer changes. The shared fast launcher now honours guest DOT4 scaling and clamping by default. If you use a [local shader recipe](wiiu-performance.md#preparing-a-local-shader-recipe), verify it with the updated settings before launch. Packaged Wii U launchers clear inherited shader tracing, shader dumps, GPU draw tracing and automatic A/Start presses. Set `NWIIU_KEEP_DIAGNOSTICS=1` when intentionally running with those flags.
+Use `--wiiu-fast` with `--app` to try the [Wii U performance preset and measurement guide](wiiu-performance.md). It uses a separate build directory. Rebuild the app to pick up launcher or renderer changes. The shared fast launcher honours guest DOT4 scaling and clamping by default, except for the two Twilight Princess HD v81 profiles. If you use a [local shader recipe](wiiu-performance.md#preparing-a-local-shader-recipe), verify it with the updated settings before launch. Packaged Wii U launchers clear inherited shader tracing, shader dumps, GPU draw tracing and automatic A/Start presses. Set `NWIIU_KEEP_DIAGNOSTICS=1` when intentionally running with those flags.
+
+#### Twilight Princess HD
+
+Use the complete v81 game folder. The US opening test used the standard native build with the optional SPIRV-Tools optimiser available at configure time.
+
+```sh
+brew install spirv-tools spirv-headers
+GAME="/path/to/complete/Twilight Princess HD"
+python3 tools/native_build.py "$GAME" --inspect
+python3 tools/native_build.py "$GAME" --app "$HOME/Applications/Twilight Princess HD.app"
+```
+
+Check for `tphd-us-v81.toml` or `tphd-eu-v81.toml` in the inspection output. The US and EU executables share a SHA-256. Their title IDs distinguish the regions and keep saves separate. The builder checks `meta/meta.xml` and `code/app.xml` for conflicting IDs. A metadata-free RPX requires an explicit regional config such as `--config configs/tphd-us-v81.toml`. The game still needs its content directory, including `Shaders.pack.gz`.
+
+The app includes the profile and pipeline metadata. First launch compiles shaders locally and can take about a minute. See the [test results and troubleshooting notes](games/tphd-bringup.md).
 
 ### Wii U archives
 
@@ -52,7 +67,7 @@ build/dual/wua/nwiiu_wua info "/path/to/game.wua"
 build/dual/wua/nwiiu_wua verify "/path/to/game.wua"
 ```
 
-`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash for profile selection. Matching base title IDs in a folder and an archive share the default user directory. Use a separate `NWIIU_USER_DIR` for experiments.
+`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash and the selected title ID for profile selection. Matching base title IDs in a folder and an archive share the default user directory. Use a separate `NWIIU_USER_DIR` for experiments.
 
 The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The builder pins the selected base layer before extraction, checks it again at packaging time and records the selection in the app. Rebuild after changing the selected title or executable.
 

@@ -10,7 +10,7 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi**, and a Mushroom Park board turn in **Mario Party 10**. In **Nintendo Land**, scripted GamePad input cleared the first two gates of Yoshi’s Fruit Cart. A [later graphics check](docs/nintendo-land.md#graphics-and-pipeline-verification) confirmed the Mii faces and entrance sign and measured **59.65 FPS** during part of Gate 1. The plaza ran more slowly.
 
-The list covers tested revisions, Zelda profiles, known issues and games that still stop at startup. Full playthroughs remain unverified.
+[Twilight Princess HD USA v81](docs/games/tphd-bringup.md) is playable through the opening route to Ordon Spring. The game targets 30 FPS. The list covers tested revisions, known issues and games that still stop at startup. Full playthroughs remain unverified.
 
 For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
 
@@ -74,8 +74,9 @@ The Wii backend comes from [Zontex/wii-recomp](https://github.com/Zontex/wii-rec
 
 ## Framework and Zelda profiles
 
-The shared framework includes two European Zelda profiles from
+The Wind Waker HD and Twilight Princess HD European profiles come from
 [computerguy526’s fork](https://github.com/computerguy526/WiiURecompMac/branches).
+The USA v81 Twilight Princess profile shares the verified European pipeline list and uses a separate save directory.
 See [Choosing a Wii U build](docs/compatibility.md#choosing-a-wii-u-build) for
 matching revisions, configuration files and launch settings. The bundled pipeline
 lists contain hashes, vertex layouts and pipeline state. The runtime reads the

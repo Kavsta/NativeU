@@ -1,23 +1,38 @@
-# Twilight Princess HD bring-up (third profile on the generic runtime)
+# Twilight Princess HD on the shared Wii U runtime
 
-The Legend of Zelda: Twilight Princess HD (Wii U, EU, WUP-P-AZAP, title
-version 81) runs on the same generic Wii U recompiler and runtime as Color
-Splash and Wind Waker HD. The game is a profile (`configs/tphd-eu-v81.toml`)
-plus an `NWIIU_PROFILE=tphd` gate set; nothing in the runtime names the title.
-No game content (dumps, keys, shaders, textures, screenshots) is part of this
-tree; supply your own legally obtained dump.
+## USA v81 · Playable through Ordon Spring
 
-## Build and run
+The [native builder](../dual-native-build.md#twilight-princess-hd) supports two v81 profiles. Both releases use the same executable. Their title IDs select different console settings and save directories.
 
-Generate and build with `configs/tphd-eu-v81.toml` using the
-[native runner build guide](../wiiu-build.md). Then run the native runner in a window.
+| Release | Product | Base title ID | Profile |
+| --- | --- | --- | --- |
+| USA | WUP-P-AZAE | `000500001019E500` | [US v81](../../configs/tphd-us-v81.toml) |
+| Europe | WUP-P-AZAP | `000500001019E600` | [EU v81](../../configs/tphd-eu-v81.toml) |
 
-    NWIIU_PROFILE=tphd ./build/tphd/tphd-native /path/to/code/Zelda.rpx \
-      --max-instructions 1000000000000000 --save-root "$HOME/nwiiu-saves/tphd" \
-      --window
+Supply your own complete dump. Keep the game folder in place when moving the app. The app sets `NWIIU_PROFILE=tphd` and points `NWIIU_TITLE_CONFIG` at its bundled regional TOML. A standalone runner needs both variables. Set `NWIIU_SHADER_CACHE_DIR` to a writable per-title directory for local shader preparation.
 
-`NWIIU_TITLE_CONFIG=configs/tphd-eu-v81.toml` lets the shader scanner read the
-profile's `[shader_scan]` section (gzip-wrapped `Shaders.pack`, GX2 structs).
+### US test on Apple M4, 14 December 2026
+
+The packaged runner reached controller selection, Link and Epona name entry, the waterfall opening and the item screen. A private test runner using the same shared runtime and scripted Pro Controller input verified movement, camera rotation, conversation, the forest path transition and the approach to Epona at Ordon Spring. No warp, imported save or scheduler override was used.
+
+The game requests one frame every two refreshes, targeting **30 FPS**. With the fragment optimiser off, Metal waits left the controller selection screen running slowly. The lower-priority save thread stayed ready at the same instruction in two samples. Asynchronous display copies alone did not restore progression. With `NWIIU_SHADER_OPTIMIZE=1` and synchronous display copies, the game advanced normally. The US profile enables the optimiser and caches its results. If controller selection stalls, check for SPIRV-Tools and SPIRV-Headers at configure time. A warm cache can legitimately report zero optimiser runs.
+
+| Background-visible sample | Mean FPS | Median frame | p95 | Worst |
+| --- | ---: | ---: | ---: | ---: |
+| Waterfall opening | 29.97 | 33.35 ms | 34.46 ms | 53.79 ms |
+| First movement and camera | 30.06 | 33.39 ms | 34.56 ms | 59.84 ms |
+| Forest path | 30.17 | 33.30 ms | 35.00 ms | 60.19 ms |
+| Spring approach | 29.59 | 33.32 ms | 38.59 ms | 75.86 ms |
+
+These are short diagnostic windows with captures and adjacent frames excluded. Guest clock ratio was 1.000. Sampling and pacing jitter can put a short window just above 30 FPS. Longer stalls occurred during startup. No full-game performance claim is implied.
+
+The US shader pack and RPX resolved all **1,830 pipeline records** and **1,217 vertex signatures** in the existing v81 list. The first empty-cache run took 60.55 seconds to prepare with optimisation off. The optimised gameplay run used a populated cache and logged zero live translations, new pipelines or shader stalls through swap 8,635. These timings used different settings. Keep `NWIIU_DOT_MODIFIERS` off for this list. Turning it on changed the vertex keys and left all 1,830 entries unresolved. The fast app preset now preserves that default for both v81 profiles.
+
+The private run produced nonzero 48 kHz stereo samples through a dummy audio device. Audible quality, physical controllers, GamePad mode, saving and reloading, Ordon Village entry and later play remain unverified. The European tall-grass issue below remains open. The US run also reported an unresolved `coreinit::OSSwitchFiberEx` import on exit.
+
+## European v81 bring-up notes
+
+The following observations and timings come from the earlier European profile work.
 
 ## Gates (`NWIIU_PROFILE=tphd`)
 

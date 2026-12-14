@@ -4,7 +4,7 @@
 
 **Updated 14 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
-Each entry records the furthest point demonstrated for that version. **Gameplay** means controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
+Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
 ## Wii
 
@@ -26,7 +26,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | **[Paper Mario: Color Splash](https://github.com/Kavsta/SplashComp)** · EU v0 | Gameplay · separate build | [SplashComp](https://github.com/Kavsta/SplashComp) reached the world map, Port Prisma and a Ruddy Road card battle. A full playthrough remains unverified. |
 | **The Legend of Zelda: The Wind Waker HD** · EU v0 | Opening | The profile author reached the Outset opening, HUD and initial control. Some text shows placeholder glyphs. Leaving the house remains unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · EU v81 | Opening | The profile author reached controller selection, name entry and the opening cutscene. Some tall grass is missing. |
-| **The Legend of Zelda: Twilight Princess HD** · USA v81 | Opening | A separate local preview reached controller selection, name entry and the opening scene. The US profile is not bundled. |
+| **The Legend of Zelda: Twilight Princess HD** · USA v81 | **Playable** | [Opening through Ordon Spring](games/tphd-bringup.md). Scripted Pro Controller input moved Link, rotated the camera, opened items and started dialogue. Sampled gameplay ran near the native 30 FPS target on M4. Ordon Village entry, save reload and later progression remain unverified. |
 
 ### Choosing a Wii U build
 
@@ -35,7 +35,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 - **Nintendo Land** was tested on an Apple silicon development build with private system data, scripted touch and motion, and interpreter fallback. See the [test setup and known issues](nintendo-land.md) before comparing a default build.
 - **Paper Mario: Color Splash** uses a separate build. Follow the [SplashComp macOS build guide](https://github.com/Kavsta/SplashComp/blob/main/docs/building/macos.md). WiiURecompMac does not yet include its game profile or first-visit shader catalog.
 - **The Wind Waker HD** uses [`--config configs/wwhd-eu-v0.toml`](../configs/wwhd-eu-v0.toml) and `NWIIU_PROFILE=wwhd-fast` at launch. See the [profile notes](games/wwhd-bringup.md).
-- **Twilight Princess HD** uses [`--config configs/tphd-eu-v81.toml`](../configs/tphd-eu-v81.toml) and `NWIIU_PROFILE=tphd` at launch. The [profile notes](games/tphd-bringup.md) apply to the European revision only.
+- **Twilight Princess HD** v81 uses [USA](../configs/tphd-us-v81.toml) or [EU](../configs/tphd-eu-v81.toml) settings. The [builder](dual-native-build.md#twilight-princess-hd) checks the title ID as well as the shared executable hash. Install SPIRV-Tools before building the US version.
 
 The Zelda profiles check the executable revision. Match the region and update before building. For [decrypted WUA archives](dual-native-build.md#wii-u-archives), synthetic archive and execution tests passed. Retail WUA gameplay remains unverified.
 
