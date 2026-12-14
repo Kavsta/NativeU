@@ -104,6 +104,14 @@ void S1_profile_section_and_precedence() {
           "S1 paths are relative to the repo root, comment stripped");
     check(repo_base("/repo/configs/t.toml") == "/repo" && repo_base("/x/y/t.toml") == "/x/y",
           "S1 repo base = parent of configs/");
+    check(shader_config_path("/private/recipe/profile.toml", "/app/configs/title.toml") ==
+              std::filesystem::path("/private/recipe/profile.toml") &&
+              shader_config_path(nullptr, "/app/configs/title.toml") ==
+                  std::filesystem::path("/app/configs/title.toml") &&
+              shader_config_path("", "/app/configs/title.toml") ==
+                  std::filesystem::path("/app/configs/title.toml") &&
+              shader_config_path(nullptr, nullptr).empty(),
+          "S1 shader recipe overrides the scan/list config and falls back to title config");
     check(!parse_shader_list("[shader_scan]\nkey_path = \"pm4_dl\"\n", "/r").shader_list,
           "S1 no section = no list");
     check(!parse_shader_list("[shader_list]\nbogus = \"x\"\n", "/r").error.empty(),

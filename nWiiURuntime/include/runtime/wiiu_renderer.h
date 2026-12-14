@@ -3499,9 +3499,9 @@ private:
         const bool pretr_on = pretranslate::enabled() && !cache->read_only();
         if (titlecfg::shader_list_enabled() && !cache->read_only()) {
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
-            const char* toml = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
+            const auto toml = titlecfg::shader_config_path();
             const char* scan_env = NWII_CACHED_GETENV("NWIIU_SHADER_SCAN");
-            if (list != nullptr && list[0] != '\0' && list[0] != '0' && toml != nullptr &&
+            if (list != nullptr && list[0] != '\0' && list[0] != '0' && !toml.empty() &&
                 (scan_env == nullptr || scan_env[0] != '0')) {
                 const auto prof = scan::load_profile(toml);
                 if (!prof.profile) {

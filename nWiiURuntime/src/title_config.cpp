@@ -96,6 +96,22 @@ ParseResult load_shader_list(const std::filesystem::path& toml_file) {
     return parse_shader_list(ss.str(), repo_base(toml_file));
 }
 
+std::filesystem::path shader_config_path(const char* shader_recipe_env,
+                                         const char* title_config_env) {
+    if (shader_recipe_env != nullptr && shader_recipe_env[0] != '\0') {
+        return shader_recipe_env;
+    }
+    if (title_config_env != nullptr && title_config_env[0] != '\0') {
+        return title_config_env;
+    }
+    return {};
+}
+
+std::filesystem::path shader_config_path() {
+    return shader_config_path(std::getenv("NWIIU_SHADER_RECIPE"),
+                              std::getenv("NWIIU_TITLE_CONFIG"));
+}
+
 Decision decide(const char* shader_list_env, const char* prewarm_list_env,
                 const std::optional<ShaderList>& cfg, bool list_exists) {
     Decision d;
@@ -136,15 +152,15 @@ bool apply_env() {
     if (!shader_list_enabled()) {
         return false;
     }
-    const char* toml = std::getenv("NWIIU_TITLE_CONFIG");
+    const auto toml = shader_config_path();
     std::optional<ShaderList> cfg;
     std::string err;
-    if (toml != nullptr && toml[0] != '\0') {
+    if (!toml.empty()) {
         auto r = load_shader_list(toml);
         cfg = std::move(r.shader_list);
         err = std::move(r.error);
     } else {
-        err = "NWIIU_TITLE_CONFIG unset";
+        err = "NWIIU_SHADER_RECIPE and NWIIU_TITLE_CONFIG unset";
     }
     std::error_code ec;
     const bool exists = cfg && std::filesystem::exists(cfg->list, ec);

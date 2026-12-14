@@ -20,6 +20,9 @@
 //                              NWIIU_PREWARM_LIST=0 opts out. Also enables
 //                              the first-launch scan (S2) and exports
 //                              NWIIU_PREWARM_SIGS=<signatures>.
+//   NWIIU_SHADER_RECIPE=<toml> optional shader scan/list config. It is used
+//                              only for shader list resolution and scanning;
+//                              NWIIU_TITLE_CONFIG remains the env-profile source.
 
 #include <filesystem>
 #include <optional>
@@ -42,6 +45,12 @@ std::filesystem::path repo_base(const std::filesystem::path& toml_file);
 ParseResult parse_shader_list(std::string_view toml_text,
                               const std::filesystem::path& base);
 ParseResult load_shader_list(const std::filesystem::path& toml_file);
+
+// Shader-list and scan config selection. An explicit NWIIU_SHADER_RECIPE wins;
+// otherwise use the title config. This does not change env-profile selection.
+std::filesystem::path shader_config_path(const char* shader_recipe_env,
+                                         const char* title_config_env);
+std::filesystem::path shader_config_path();
 
 // Env precedence (pure; tested). `shader_list_env` = NWIIU_SHADER_LIST,
 // `prewarm_list_env` = NWIIU_PREWARM_LIST.

@@ -46,14 +46,16 @@ Keep the same game revision, graphics settings, save snapshot, refresh interval 
 
 ## Preparing a local shader recipe
 
+Keep `NWIIU_PROFILE` and `NWIIU_TITLE_CONFIG` set to the same values used by the game. The separate `NWIIU_SHADER_RECIPE` selects the scan and pipeline list without replacing the title’s controller, timing or rendering settings. For a title with a verified bundled list, keep that list when testing new records. A prewarmed journal alone can lack source data for every existing entry.
+
 Start with a private pipeline journal from the target game. Retain its matching shader source files (`.nwsrc`) and cube-mask metadata (`.nwcm`) in the cache’s `src/` directory. Missing metadata can prevent the merge tool from establishing the exact pixel shader identity. Compare the final record count with the original journal even when the scan reports no unresolved stages. Build `nwiiu_pipeline_merge` and `nwiiu_shader_scan` from the same revision as the runtime. Run the following with the same graphics environment used for gameplay. Use an unused output directory outside the game and its cache.
 
 ```sh
 python3 tools/wiiu_shader_recipe.py create --title-root "$GAME" --cache "$HARVEST" \
   --tools "$BUILD/nWiiURuntime" --out "$RECIPE"
-NWIIU_TITLE_CONFIG="$(python3 tools/wiiu_shader_recipe.py verify \
+NWIIU_SHADER_RECIPE="$(python3 tools/wiiu_shader_recipe.py verify \
   --title-root "$GAME" --recipe "$RECIPE")" || exit 1
-export NWIIU_TITLE_CONFIG NWIIU_SHADER_LIST=1 NWIIU_SHADER_SCAN=1
+export NWIIU_SHADER_RECIPE NWIIU_SHADER_LIST=1 NWIIU_SHADER_SCAN=1
 export NWIIU_SHADER_CACHE=1 NWIIU_SHADER_PREWARM=1 NWIIU_SHADER_SCAN_THREADS=2
 export NWIIU_SHADER_CACHE_DIR="$PRIVATE_TEST_CACHE"
 unset NWIIU_PREWARM_LIST NWIIU_PREWARM_SIGS
@@ -61,7 +63,7 @@ unset NWIIU_PREWARM_LIST NWIIU_PREWARM_SIGS
 
 The recipe contains a scan profile, pipeline metadata, signatures and a manifest. Verification checks the RPX hashes, selected graphics settings and output file digests. It does not fingerprint the entire content tree. The scanner reads embedded shader archives in Wii U BFRES v3 external file dictionaries and checks GFD containers at any byte offset in packed data. Use repeated `--root content/path` options to narrow the search. Unresolved records are omitted and can still compile during play.
 
-Regenerate older recipes from the original journal if verification reports a graphics settings mismatch. The manifest now also records `NWIIU_DOT_MODIFIERS`, `NWIIU_MUL_NONIEEE`, `NWIIU_MUL_NONIEEE_OPS`, `NWIIU_FETCH4`, `NWIIU_EXEC_STACK_FIT`, `NWIIU_RT_COMP_MAP` and `NWIIU_LATTE_TRIG_TURNS`. Run both commands with the effective launcher settings exported, including `NWIIU_DOT_MODIFIERS=1` for the shared fast defaults. A change in these settings can change stage IDs even when the guest program bytes are identical.
+Regenerate older recipes from the original journal if verification reports a graphics settings mismatch. The manifest now also records `NWIIU_DOT_MODIFIERS`, `NWIIU_MUL_NONIEEE`, `NWIIU_MUL_NONIEEE_OPS`, `NWIIU_FETCH4`, `NWIIU_EXEC_STACK_FIT`, `NWIIU_RT_COMP_MAP` and `NWIIU_LATTE_TRIG_TURNS`. Run both commands with the effective launcher settings exported, including `NWIIU_DOT_MODIFIERS=1` for the shared fast defaults. Twilight Princess HD keeps that setting at `0` for its v81 pipeline list, including in the fast preset. A change in these settings can change stage IDs even when the guest program bytes are identical.
 
 Launch once with a new empty application cache, then repeat with that cache intact. Check the list selection, scanned and built entries, `SHADER-PREPARE` startup time, and `SHADER-LIVE-COUNT` at exit. A warm driver cache may survive both runs. Keep the original journal, game content and compiled products private.
 

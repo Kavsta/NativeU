@@ -5,8 +5,11 @@ Use the game's usual graphics environment for both commands. Example:
   python3 tools/wiiu_shader_recipe.py create --title-root GAME --cache PRIVATE \
       --tools BUILD/nWiiURuntime --out RECIPE
   python3 tools/wiiu_shader_recipe.py verify --title-root GAME --recipe RECIPE
-Then launch with NWIIU_SHADER_LIST=1 NWIIU_TITLE_CONFIG=/absolute/RECIPE/profile.toml.
-The first launch scans the player's game and compiles the stages locally.
+Then launch with NWIIU_SHADER_LIST=1, keep NWIIU_TITLE_CONFIG set to the title
+profile, and set NWIIU_SHADER_RECIPE=/absolute/RECIPE/profile.toml. The recipe
+config controls shader-list resolution and scanning; the title config continues
+to provide NWIIU_PROFILE settings. The first launch scans the player's game and
+compiles the stages locally.
 """
 import argparse
 import hashlib
@@ -17,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 
 
 # These gates affect which harvested inputs identify a stage or filter a pipeline.
@@ -26,6 +30,21 @@ GATES = ("PROFILE", "RASTER_STATE", "RT_FORMATS", "CUBE", "TEX_ARRAY",
          "DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
          "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS")
 FILES = ("profile.toml", "recipe.nwpl", "recipe.nwsg")
+BUILTIN_PROFILES = {"color-splash", "color-splash-fast"}
+# Stage-key gate projection for built-in profiles when a title TOML profile
+# inherits one. Keep unrelated profile settings out of the recipe identity.
+BUILTIN_PROFILE_GATES = {
+    "color-splash": {
+        "RASTER_STATE": "1", "RT_FORMATS": "1", "CUBE": "1",
+        "SHADER_MASK": "1", "SPI_MAP": "1", "POS_INVARIANT": "2",
+        "MUL_NONIEEE": "1", "FETCH4": "1", "LATTE_TRIG_TURNS": "1",
+    },
+    "color-splash-fast": {
+        "RASTER_STATE": "1", "RT_FORMATS": "1", "CUBE": "1",
+        "SHADER_MASK": "1", "SPI_MAP": "1", "POS_INVARIANT": "2",
+        "MUL_NONIEEE": "1", "FETCH4": "1", "LATTE_TRIG_TURNS": "1",
+    },
+}
 
 
 def digest(path):
@@ -36,12 +55,69 @@ def digest(path):
     return h.hexdigest()
 
 
+def _title_profile_gates(environ):
+    """Return selected TOML profile gate rows, including base rows."""
+    name = environ.get("NWIIU_PROFILE")
+    config_path = environ.get("NWIIU_TITLE_CONFIG")
+    # Runtime built-ins ignore NWIIU_TITLE_CONFIG. Preserve their earlier
+    # identity behavior when they are selected directly.
+    if not name or not config_path or name in BUILTIN_PROFILES:
+        return {}
+    try:
+        config = tomllib.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    profiles = config.get("env_profile", {})
+    if not isinstance(profiles, dict):
+        return {}
+
+    def resolve(profile_name, depth=0, seen=frozenset()):
+        if profile_name in BUILTIN_PROFILE_GATES:
+            return dict(BUILTIN_PROFILE_GATES[profile_name])
+        if depth > 8 or profile_name in seen:
+            return None
+        section = profiles.get(profile_name)
+        if not isinstance(section, dict):
+            return None
+        values = {}
+        base = section.get("base")
+        if base is not None:
+            if not isinstance(base, str):
+                return None
+            inherited = resolve(base, depth + 1, seen | {profile_name})
+            if inherited is None:
+                return None
+            values.update(inherited)
+        for gate in GATES:
+            if gate == "PROFILE":
+                continue
+            key = "NWIIU_" + gate
+            if key in section:
+                value = section[key]
+                if not isinstance(value, str):
+                    return None
+                values[gate] = value
+        return values
+
+    return resolve(name) or {}
+
+
+def effective_gate_values(environ=None):
+    """Profile defaults plus explicit overrides for only the shader-ID gates."""
+    env = os.environ if environ is None else environ
+    profile_gates = _title_profile_gates(env)
+    return {
+        gate: env.get("NWIIU_" + gate, profile_gates.get(gate))
+        for gate in GATES
+    }
+
+
 def identity(root):
     files = sorted((root / "code").glob("*.rpx"))
     if not files or not (root / "content").is_dir():
         raise ValueError("expected a Wii U title folder with code/*.rpx and content/")
     return {"rpx": {p.name: digest(p) for p in files},
-            "gates": {key: os.environ.get("NWIIU_" + key) for key in GATES}}
+            "gates": effective_gate_values()}
 
 
 def profile(roots):
@@ -54,7 +130,9 @@ def profile(roots):
     return ('[shader_scan]\ncontainers = ["rpx_gfd", "sarc_gfd", "sharcfb", "gfd"]\n'
             'roots = ' + json.dumps(roots) + '\n'
             'sharc_extensions = ["pack", "sarc", "szs", "sharcfb"]\n'
-            'extensions = ["gsh", "ptcl"]\ncompression = ["none", "lz11_wrapped", "gzip"]\n'
+            # Some titles ship standalone GFD streams as gzip-wrapped .pack.gz
+            # resources. Scan pack as a GFD extension as well as a SHARCFB input.
+            'extensions = ["gsh", "pack", "ptcl"]\ncompression = ["none", "lz11_wrapped", "gzip"]\n'
             'key_path = "gx2_struct"\n\n[shader_list]\nlist = "recipe.nwpl"\n'
             'signatures = "recipe.nwsg"\ngates = "all"\n')
 

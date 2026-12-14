@@ -76,6 +76,40 @@ class RecipeTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "graphics environment"):
                         recipe.verify(self.game, self.out)
 
+    def test_title_profile_gates_and_explicit_overrides(self):
+        config = self.game / "title.toml"
+        config.write_text(
+            '[env_profile.base]\n'
+            'NWIIU_MUL_NONIEEE = "1"\n'
+            'NWIIU_TEX_SAMPLE_C = "1"\n'
+            'NWIIU_SYSTEM_REGION = "49"\n'
+            '[env_profile.demo]\n'
+            'base = "base"\n'
+            'NWIIU_FETCH4 = "1"\n'
+        )
+        recipe_path = self.game / "private" / "profile.toml"
+        env = {"NWIIU_PROFILE": "demo", "NWIIU_TITLE_CONFIG": str(config),
+               "NWIIU_SHADER_RECIPE": str(recipe_path),
+               "NWIIU_MUL_NONIEEE": "0", "NWIIU_SYSTEM_REGION": "2"}
+        with patch.dict(os.environ, env, clear=True):
+            with patch("subprocess.run", side_effect=self.fake_tool):
+                recipe.create(self.args)
+            identity = json.loads((self.out / "manifest.json").read_text())["identity"]
+            gates = identity["gates"]
+            self.assertEqual(gates["PROFILE"], "demo")
+            self.assertEqual(gates["MUL_NONIEEE"], "0")  # explicit override wins
+            self.assertEqual(gates["TEX_SAMPLE_C"], "1")  # inherited TOML value
+            self.assertEqual(gates["FETCH4"], "1")  # selected TOML value
+            self.assertNotIn("SYSTEM_REGION", gates)
+            self.assertNotIn(str(config), json.dumps(identity))
+            self.assertNotIn(str(recipe_path), json.dumps(identity))
+            recipe.verify(self.game, self.out)
+
+        changed = {**env, "NWIIU_TEX_SAMPLE_C": "0"}
+        with patch.dict(os.environ, changed, clear=True):
+            with self.assertRaisesRegex(ValueError, "graphics environment"):
+                recipe.verify(self.game, self.out)
+
     def test_failed_scan_cannot_publish(self):
         with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "merge")):
             with self.assertRaises(subprocess.CalledProcessError):
@@ -90,6 +124,12 @@ class RecipeTest(unittest.TestCase):
             self.args.out = path
             with self.assertRaises(ValueError):
                 recipe.create(self.args)
+
+    def test_profile_scans_gzip_wrapped_pack_gfd(self):
+        text = recipe.profile(["content"])
+        self.assertIn('extensions = ["gsh", "pack", "ptcl"]', text)
+        self.assertIn('compression = ["none", "lz11_wrapped", "gzip"]', text)
+        self.assertIn('sharc_extensions = ["pack", "sarc", "szs", "sharcfb"]', text)
 
 
 if __name__ == "__main__":
