@@ -133,6 +133,8 @@ Use these options only on isolated test runs. A new user directory keeps tests s
 
 ## Verification
 
+See the [game compatibility list](compatibility.md) for current results by title, region and revision.
+
 Run offline checks from the repository root.
 
 ```sh
@@ -140,11 +142,11 @@ python3 -I -B tools/test_native_build.py
 (cd backends/wii/test && python3 -B -m unittest test_recomp_add_game test_recomp_extract_disc test_recomp_disc test_recomp_decode test_recomp_translate test_recomp_modules)
 ```
 
-Successful compilation alone does not establish playability. The local checks on 12 December 2026 covered the following cases.
+The following checks describe the 12 December 2026 builds. Later performance trials are recorded in the [Wii U performance guide](wiiu-performance.md).
 
 | Input | Result |
 |---|---|
-| New Super Mario Bros. Wii, SMNE01 USA revision 2 RVZ | Built a local app and reached the World 1-1 map with the terrain lighting fix. |
+| New Super Mario Bros. Wii, SMNE01 USA revision 2 RVZ | Built a local app and reached the World 1 map with the terrain lighting fix. A separate level test recorded movement, jumps and coin pickups in 1-1. |
 | Small Wii U test RPX | Built the loop fixture from a synthetic WUA. Archive and extracted RPX runs stopped at 25,000 instructions with identical logs and zero native fallbacks. |
 | Mario Party 10, shared runtime | The entry-only build passed the former Friends stop at 326,755 guest instructions and reached the 500,000-instruction test limit. Offline initialization and shutdown only. |
 | Mario Party 10, US full profile | The local app reached Mushroom Park using virtual Wii Remote input. A second bounded run skipped early GPU rendering through swap 3599 and verified Mario’s dice roll, train movement, Mini Star pickup and handoff to Luigi’s CPU turn by swap 7,200. The generator reproduced all 4,565 source shards and the registry. This verification reused matching compiled guest objects and rebuilt the host, launcher and runtime. The Mushroom Park welcome frame now shows the announcer with a blue-and-white cap. Board rendering still falls short of 60 FPS and the first use of new shaders can stall. Full matches, online play and all minigames remain unverified. |

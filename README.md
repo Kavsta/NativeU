@@ -1,12 +1,20 @@
 # WiiURecompMac
 
-An experimental PowerPC recompiler for **Wii and Wii U on Apple silicon**. One command selects the backend, builds a native macOS runner and packages a local app from your own game files. Both backends ship in this repository.
+Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 
-[Build guide](docs/dual-native-build.md) · [Compatibility checks](docs/dual-native-build.md#verification) · [Controls](#controls) · [Wii backend credits](backends/wii/CREDITS.md)
+[Build guide](docs/dual-native-build.md) · [Game compatibility](docs/compatibility.md) · [Controls](#controls) · [Saves](docs/dual-native-build.md#build-output-and-saves) · [Performance](docs/wiiu-performance.md)
+
+## Compatibility
+
+**[See the full game compatibility list →](docs/compatibility.md)**
+
+Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi** and a Mushroom Park board turn in **Mario Party 10**. The list covers tested revisions, Zelda profiles, known issues and games that still stop at startup. Full playthroughs remain unverified.
+
+For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
 
 ## Build either platform
 
-Install Xcode Command Line Tools, Homebrew and Python 3.11 or later. From the repository root, install the [build dependencies](docs/dual-native-build.md#setup), then run the command for your game. Choose an unused app name.
+Install Xcode Command Line Tools, Homebrew and Python 3.11 or later. Follow [setup](docs/dual-native-build.md#setup) to install the dependencies. From the repository root, run the command for your game with an unused app name.
 
 ```sh
 # Wii game played with a sideways Wii Remote
@@ -16,108 +24,20 @@ python3 tools/native_build.py "/path/to/game.rvz" --app "$HOME/Applications/My W
 python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My Wii U Game.app"
 ```
 
-| Platform | Input | What the app needs at launch |
-|---|---|---|
-| Wii | RVZ, ISO, WBFS or extracted disc | The app contains the packed disc. |
-| Wii U | Extracted game folder, RPX or [decrypted WUA](docs/dual-native-build.md#wii-u-archives) | Keep the original folder or archive at the same path. |
+- **Wii** accepts RVZ, ISO, WBFS or an extracted disc. The app includes a packed copy of the disc.
+- **Wii U** accepts an extracted game folder, RPX or [decrypted WUA](docs/dual-native-build.md#wii-u-archives). Keep the original files at the same path. Check the [game list](docs/compatibility.md#wii-u) for any extra dependencies or profile settings.
 
-Both apps use local Homebrew libraries. Add `--inspect` to check the input type without building. Keep dumps, keys, generated code, saves and app bundles private.
-
-## Compatibility
-
-The Wii build reached the World 1-1 map in **New Super Mario Bros. Wii** (USA revision 2, RVZ) with corrected terrain lighting. ISO and WBFS have format checks only.
-
-The Wii U build ran a fully translated test program. The matching US **Mario Party 10** executable automatically selects an experimental Metal profile. It reached Mushroom Park and accepted Wii Remote input. Rendering and speed still need work. See the [verification notes](docs/dual-native-build.md#verification) for the exact scope and the [Wii U profiles](#framework-and-zelda-profiles) for revision-specific work.
-
-## What is included
-
-- `tools/native_build.py` routes builds, isolates their output and packages local macOS apps.
-- [`backends/wii/`](backends/wii/INTEGRATION.md) contains the Wii runtime, translator and disc tools from Zontex/wii-recomp, with its GPL-3.0-or-later licence and credits.
-- `nWiiUAnalyzer/`: RPX/RPL parsing, relocation handling, executable analysis, manifests, and profile parsing.
-- `nWiiURecomp/`: PowerPC-to-C++ generation, generated-project support, command-line tools, and shader-container inspection/extraction.
-- `nWiiURuntime/`: guest memory, Espresso execution, Cafe OS services, GX2/Latte support, and runtime support code.
-- `configs/`: an unpinned profile template and region-specific Zelda profiles.
-- First-party tests alongside the analyzer, recompiler, and runtime sources.
-
-The Wii backend comes from [Zontex/wii-recomp](https://github.com/Zontex/wii-recomp). Its [licence](backends/wii/LICENSE), [credits](backends/wii/CREDITS.md) and [local modifications](backends/wii/INTEGRATION.md) are included. The Wii U framework started from [SplashComp at 551aa70](https://github.com/Kavsta/SplashComp/commit/551aa70).
-
-## Build the host tools
-
-To develop the Wii U analyzer and recompiler directly, use a C++20 compiler and the following Homebrew dependencies.
-
-```sh
-brew install cmake pkgconf openssl@3 zlib shaderc sdl3
-export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
-  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-cmake --build build -j4
-ctest --test-dir build --output-on-failure
-```
-
-This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. A generated native game runner additionally needs SDL3 and Vulkan/MoltenVK.
-
-The generic profile is a starting point for analyzing or recompiling an unidentified Wii U title.
-
-```sh
-./build/nWiiUAnalyzer/nwiiu-analyze --config configs/generic.toml \
-  /path/to/code/game.rpx build/game-manifest.json
-./build/nWiiURecomp/nwiiu-recompile --config configs/generic.toml \
-  /path/to/code/game.rpx /absolute/path/to/generated-game
-```
-
-The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
-
-The [Wii U renderer](nWiiURuntime/include/runtime/wiiu_renderer.h) uses the
-[Wii U GPU backend](nWiiURuntime/include/runtime/wiiu_gpu.h). If an existing generated runner still includes the old
-renderer header, regenerate its source with the updated `nwiiu-recompile` before
-building it again.
-
-## Wii U runtime updates
-
-- The MEM2 heap now starts after the last occupied RPX page when a large data section extends past the default heap address.
-
-- Cafe `lzma920` dictionary imports decode LZMA and LZMA2 streams using Igor
-  Pavlov's public-domain SDK 9.20. The framework preserves the dictionary
-  position and reports the input consumed by each decode call.
-  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/039fd4c)
-- GX2 reads integer arguments beyond the eight register arguments from the
-  slots immediately after the Cafe stack linkage words. Display lists capture
-  and replay the same slots. The Latte translator sizes its execution-mask
-  stack for shaders with deeper nesting.
-  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/203ec86)
-
-## Framework and Zelda profiles
-
-`main` integrates the shared runtime and both Zelda profiles from
-[computerguy526's WiiURecompMac fork](https://github.com/computerguy526/WiiURecompMac/branches).
-The checked-in profiles apply to these specific game builds.
-
-| Build | Configuration and bring-up notes |
-|---|---|
-| Twilight Princess HD EU v81 | [Profile](configs/tphd-eu-v81.toml) · [Bring-up notes](docs/games/tphd-bringup.md) |
-| Wind Waker HD EU v0 | [Profile](configs/wwhd-eu-v0.toml) · [Bring-up notes](docs/games/wwhd-bringup.md) |
-
-Both profiles carry smoke route inputs and pipeline lists. The lists store
-hashes, vertex input layouts, and pipeline state. The runtime resolves
-shaders from the player's own dump. Each profile records the source of its
-metadata and the tests reported by the branch author.
-
-The [environment reference](docs/env.md), [builder guide](docs/wiiu-build.md),
-and [shader-list guide](docs/games/bringup-shader-list.md) cover the shared tools.
-The native Color Splash profile and game-specific data live in
-[SplashComp](https://github.com/Kavsta/SplashComp).
+Use `--inspect` in place of `--app` and its path to check the input without compiling. Both platforms use local Homebrew libraries. Keep your game files, keys, generated code, saves and app bundles private.
 
 ## Controls
 
 Wii apps use the Wii backend’s controller settings in `controllers.ini`. See [Wii controls and sideways mode](docs/dual-native-build.md#wii).
 
-Generated Wii U runners with a macOS game window have a **Controls** menu.
+Wii U apps using the shared macOS renderer have a **Controls** menu.
 Choose **Controls → Configure…**, select an input source or SDL device, then
 click a binding and press a key, controller button, or stick direction. The
 same bindings are available to each game that reads the Wii U GamePad.
-Games that require a separate Wii Remote channel still need support for that
-channel in the runtime.
+The [Mario Party 10 profile](docs/dual-native-build.md#mario-party-10-usa) uses its own virtual Wii Remote bindings.
 
 The shared defaults are **A = Enter or Space**, **B = Escape**, **X = T**,
 **Y = Y**, and **Plus = P**. **WASD** controls the left stick, **IJKL** the
@@ -137,6 +57,77 @@ The TV picture stays 16:9 in fullscreen and adds black bars where needed.
 On macOS, choose **Audio → Mute** in a generated windowed runner’s menu bar.
 The checkmark shows whether the game’s audio is muted.
 
-## Earlier Wii U work
+## What is included
+
+- `tools/native_build.py` routes builds, isolates their output and packages local macOS apps.
+- [`backends/wii/`](backends/wii/INTEGRATION.md) contains the Wii runtime, translator and disc tools from Zontex/wii-recomp, with its GPL-3.0-or-later licence and credits.
+- `nWiiUAnalyzer/`: RPX/RPL parsing, relocation handling, executable analysis, manifests, and profile parsing.
+- `nWiiURecomp/`: PowerPC-to-C++ generation, generated-project support, command-line tools, and shader-container inspection/extraction.
+- `nWiiURuntime/`: guest memory, Espresso execution, Cafe OS services, GX2/Latte support, and runtime support code.
+- `configs/`: the generic Wii U template and revision-specific profiles for Mario Party 10 and Zelda.
+- [`profiles/mp10/`](profiles/mp10/README.md) contains the US Mario Party 10 runtime and Metal renderer.
+- First-party tests alongside the analyzer, recompiler, and runtime sources.
+
+The Wii backend comes from [Zontex/wii-recomp](https://github.com/Zontex/wii-recomp). Its [licence](backends/wii/LICENSE), [credits](backends/wii/CREDITS.md) and [local modifications](backends/wii/INTEGRATION.md) are included. The Wii U framework started from [SplashComp at 551aa70](https://github.com/Kavsta/SplashComp/commit/551aa70).
+
+## Framework and Zelda profiles
+
+The shared framework includes two European Zelda profiles from
+[computerguy526’s fork](https://github.com/computerguy526/WiiURecompMac/branches).
+See [Choosing a Wii U build](docs/compatibility.md#choosing-a-wii-u-build) for
+matching revisions, configuration files and launch settings. The bundled pipeline
+lists contain hashes, vertex layouts and pipeline state. The runtime reads the
+shaders from your own game files.
+
+[Environment variables](docs/env.md) · [Wii U builder](docs/wiiu-build.md) · [Shader lists](docs/games/bringup-shader-list.md)
+
+## Build the host tools
+
+To develop the Wii U analyzer and recompiler directly, use a C++20 compiler and the following Homebrew dependencies.
+
+```sh
+brew install cmake pkgconf openssl@3 zlib shaderc sdl3
+export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+cmake --build build -j4
+ctest --test-dir build --output-on-failure
+```
+
+This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. See the [app build guide](docs/dual-native-build.md#setup) for graphics and controller dependencies.
+
+The generic profile is a starting point for analyzing or recompiling an unidentified Wii U title.
+
+```sh
+./build/nWiiUAnalyzer/nwiiu-analyze --config configs/generic.toml \
+  /path/to/code/game.rpx build/game-manifest.json
+./build/nWiiURecomp/nwiiu-recompile --config configs/generic.toml \
+  /path/to/code/game.rpx /absolute/path/to/generated-game
+```
+
+The command-line tools can also inspect or extract supported shader containers. See their `--help` output and source tests for currently supported formats.
+
+The [Wii U renderer](nWiiURuntime/include/runtime/wiiu_renderer.h) uses the
+[Wii U GPU backend](nWiiURuntime/include/runtime/wiiu_gpu.h). If an existing generated runner still includes the old
+renderer header, regenerate its source with the updated `nwiiu-recompile` before
+building it again.
+
+<details>
+<summary>Earlier Wii U runtime changes</summary>
+
+
+- The MEM2 heap now starts after the last occupied RPX page when a large data section extends past the default heap address.
+- Cafe `lzma920` dictionary imports decode LZMA and LZMA2 streams using Igor
+  Pavlov's public-domain SDK 9.20. The framework preserves the dictionary
+  position and reports the input consumed by each decode call.
+  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/039fd4c)
+- GX2 reads integer arguments beyond the eight register arguments from the
+  slots immediately after the Cafe stack linkage words. Display lists capture
+  and replay the same slots. The Latte translator sizes its execution-mask
+  stack for shaders with deeper nesting.
+  [Companion source commit](https://github.com/Kavsta/SplashComp/commit/203ec86)
 
 The [historical compatibility baseline](docs/games/historical-baseline.md) records the original framework tests. The [framework handoff](COLOR_SPLASH_FRAMEWORK_HANDOFF.md) tracks work shared with SplashComp.
+
+</details>

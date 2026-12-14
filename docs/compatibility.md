@@ -1,0 +1,51 @@
+# Game compatibility
+
+[WiiURecompMac](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
+
+**Updated 14 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+
+Each entry records the furthest point demonstrated for that version. **Gameplay** means controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
+
+## Wii
+
+| Game and edition | Status | What worked and what remains |
+| --- | --- | --- |
+| **New Super Mario Bros. Wii** · USA rev. 2 · `SMNE01` | Gameplay | The RVZ build reached the World 1 map and entered 1-1. Mario moved, jumped onto blocks and collected coins. Level completion, multiplayer and later worlds are unverified. |
+
+Build with [`--sideways`](dual-native-build.md#wii) for this game. Use the arrows to move, **2** to jump, **1** to run and **Q** to shake. The bundled Wii backend includes a [terrain lighting fix](../backends/wii/INTEGRATION.md) for World 1.
+
+The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed synthetic format checks. The gameplay result above is specific to RVZ.
+
+## Wii U
+
+| Game and edition | Status | What worked and what remains |
+| --- | --- | --- |
+| **Dr. Luigi** · USA v0 | Gameplay | Operation L, one player, Classic reached Game Over. TV and GamePad images matched. A warm 720p sample averaged **59.94 FPS** over 290 frame intervals. Audio, save reload and other modes remain unverified. |
+| **Mario Party 10** · USA · `WUP-P-ABAE` | Gameplay | Virtual Wii Remote input worked in Mushroom Park. A replay verified the dice roll, train movement, Mini Star pickup and handoff to the CPU. Loading hitches and dips below 60 FPS remain. Full matches and the complete minigame roster remain unverified. |
+| **The Legend of Zelda: The Wind Waker HD** · EU v0 | Opening | The profile author reached the Outset opening, HUD and initial control. Some text shows placeholder glyphs. Leaving the house remains unverified. |
+| **The Legend of Zelda: Twilight Princess HD** · EU v81 | Opening | The profile author reached controller selection, name entry and the opening cutscene. Some tall grass is missing. |
+| **The Legend of Zelda: Twilight Princess HD** · USA v81 | Opening | A separate local preview reached controller selection, name entry and the opening scene. The US profile is not bundled. |
+| **Nintendo Land** · USA v32 | Startup only | An interpreted test loaded title assets and submitted frames. The test stopped after viewport and scissor assertions. No interactive title screen or attraction has been verified. |
+
+### Choosing a Wii U build
+
+- **Dr. Luigi** uses the shared runtime. Try [`--wiiu-fast`](wiiu-performance.md) with `--app` for the tested US executable. The [measurements](wiiu-performance.md#dr-luigi-us-findings-14-december-2026) used a private save and muted audio.
+- **Mario Party 10** requires `spirv-cross` and the [matching US executable](../configs/mario-party-10-us.toml). The full builder selects the [Metal profile](../profiles/mp10/README.md) automatically. Follow the [setup and virtual Wii Remote instructions](dual-native-build.md#mario-party-10-usa). The [board replay](dual-native-build.md#verification) skipped early rendering for part of the test. [Performance trials](wiiu-performance.md) measured short scenes on development builds.
+- **The Wind Waker HD** uses [`--config configs/wwhd-eu-v0.toml`](../configs/wwhd-eu-v0.toml) and `NWIIU_PROFILE=wwhd-fast` at launch. See the [profile notes](games/wwhd-bringup.md).
+- **Twilight Princess HD** uses [`--config configs/tphd-eu-v81.toml`](../configs/tphd-eu-v81.toml) and `NWIIU_PROFILE=tphd` at launch. The [profile notes](games/tphd-bringup.md) apply to the European revision only.
+
+The Zelda profiles check the executable revision. Match the region and update before building. For [decrypted WUA archives](dual-native-build.md#wii-u-archives), synthetic archive and execution tests passed. Retail WUA gameplay remains unverified.
+
+## Related projects
+
+**Paper Mario: Color Splash** has its own native build, game profile and shader catalog in [SplashComp](https://github.com/Kavsta/SplashComp). The [historical framework tests](games/historical-baseline.md) predate that work.
+
+The [bundled Wii backend](../backends/wii/INTEGRATION.md) also documents these **upstream** tests. They have not been reproduced with this project's Apple silicon app builder.
+
+- **Wii Fit Plus** — [first-time setup and Body Test](../backends/wii/recomp/tools/autoplay/games/RFPE01/setup.py), with a benchmark on an Intel Mac.
+- **Mario Kart Wii** — menus and return to the Wii Menu, plus a [Luigi Circuit test script](../backends/wii/recomp/tools/autoplay/games/RMCE01/race.py). The [upstream roadmap](../backends/wii/ROADMAP.md) still lists race performance as open.
+- **The Last Story** — used for [upstream regression checks](../backends/wii/docs/native_ios.md). The available notes give no gameplay milestone.
+
+## Report a result
+
+[Open an issue](https://github.com/Kavsta/WiiURecompMac/issues/new) with the game, region, update version, input format, Git commit, Mac model, macOS version and build flags. Describe the last working scene and the first failure. For FPS reports, include the scene, resolution and whether the shader cache was warm. Share only short, redacted logs. Keep dumps, keys, generated game code and save files private.
