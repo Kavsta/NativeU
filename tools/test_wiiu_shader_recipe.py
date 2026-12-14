@@ -64,6 +64,18 @@ class RecipeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             recipe.verify(self.game, self.out)
 
+    def test_shader_id_gates_must_match(self):
+        with patch.dict(os.environ, {"NWIIU_DOT_MODIFIERS": "1", "NWIIU_FETCH4": "1",
+                                     "NWIIU_MUL_NONIEEE": "1"}):
+            with patch("subprocess.run", side_effect=self.fake_tool):
+                recipe.create(self.args)
+            recipe.verify(self.game, self.out)
+            for gate in ("DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
+                         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS"):
+                with self.subTest(gate=gate), patch.dict(os.environ, {"NWIIU_" + gate: "different"}):
+                    with self.assertRaisesRegex(ValueError, "graphics environment"):
+                        recipe.verify(self.game, self.out)
+
     def test_failed_scan_cannot_publish(self):
         with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "merge")):
             with self.assertRaises(subprocess.CalledProcessError):

@@ -28,7 +28,13 @@ struct Block {
 
 std::vector<Shader> find_shaders(std::span<const uint8_t> bytes) {
     std::vector<Shader> out;
-    for (size_t at = 0; at + 0x40 <= bytes.size(); at += 4) {
+    // Embedded GFD streams can start at any byte in a packed resource.
+    // Skip directly to candidate magic bytes, then validate the full stream.
+    for (size_t at = 0; bytes.size() - at >= 0x40; ++at) {
+        const auto* next = static_cast<const uint8_t*>(
+            std::memchr(bytes.data() + at, 'G', bytes.size() - at - 0x40 + 1));
+        if (!next) break;
+        at = static_cast<size_t>(next - bytes.data());
         if (std::memcmp(bytes.data() + at, "Gfx2", 4) != 0) continue;
         const uint32_t hs = be32(bytes, at + 4);
         if (hs < 0x10 || hs > 0x100 || at + hs + kBlockHeader > bytes.size()) continue;
@@ -81,7 +87,7 @@ std::vector<Shader> find_shaders(std::span<const uint8_t> bytes) {
             prog->used = true;
             out.push_back(std::move(s));
         }
-        at = (p - 4) & ~size_t{3};  // resume after this container's last block
+        at = p - 1;  // resume after this container's last block
     }
     return out;
 }

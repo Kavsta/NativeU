@@ -22,7 +22,9 @@ import tempfile
 # These gates affect which harvested inputs identify a stage or filter a pipeline.
 # The runtime independently stamps and validates its local compiled products.
 GATES = ("PROFILE", "RASTER_STATE", "RT_FORMATS", "CUBE", "TEX_ARRAY",
-         "SHADER_MASK", "SPI_MAP", "TEX_SAMPLE_C", "POS_INVARIANT")
+         "SHADER_MASK", "SPI_MAP", "TEX_SAMPLE_C", "POS_INVARIANT",
+         "DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
+         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS")
 FILES = ("profile.toml", "recipe.nwpl", "recipe.nwsg")
 
 

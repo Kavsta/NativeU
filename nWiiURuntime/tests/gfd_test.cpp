@@ -41,6 +41,22 @@ void F2_embedded_and_two_containers() {
           "F2 containers embedded in other bytes are found in file order");
 }
 
+void F2_packed_containers() {
+    const auto vs = gfd_fx::container({kProg8}, {{5}}, {}, {});
+    const auto ps = gfd_fx::container({}, {}, {kProg16}, {{7}});
+    for (size_t prefix = 0; prefix < 4; ++prefix) {
+        // Invalid magic candidate, then two immediately adjacent streams.
+        std::vector<uint8_t> file{'G', 'f', 'x', '2', 0, 0, 0, 0};
+        file.insert(file.end(), prefix, 0xCC);
+        file.insert(file.end(), vs.begin(), vs.end());
+        file.insert(file.end(), ps.begin(), ps.end());
+        const auto s = gfd::find_shaders(file);
+        check(s.size() == 2 && !s[0].pixel && s[0].words[0] == 5 && s[0].program == kProg8 &&
+                  s[1].pixel && s[1].words[0] == 7 && s[1].program == kProg16,
+              "F2 packed streams preserve order, registers and bytes at each alignment");
+    }
+}
+
 void F3_damage_never_crashes() {
     const auto c = gfd_fx::container({kProg16}, {{1}}, {kProg8}, {{2}});
     for (size_t cut = 0; cut < c.size(); cut += 7) {
@@ -136,6 +152,7 @@ void R1_rpx_static_structs() {
 int main() {
     F1_vs_and_ps();
     F2_embedded_and_two_containers();
+    F2_packed_containers();
     F3_damage_never_crashes();
     F4_program_size_larger_than_block();
     R1_rpx_static_structs();

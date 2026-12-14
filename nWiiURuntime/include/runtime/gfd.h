@@ -36,7 +36,7 @@ struct Shader {
 inline constexpr uint32_t kVsSizeWord = 52, kVsPtrWord = 53;
 inline constexpr uint32_t kPsSizeWord = 41, kPsPtrWord = 42;
 
-// Finds every well-formed "Gfx2" container in `bytes` (4-byte aligned scan) and
+// Finds every well-formed "Gfx2" container in `bytes` at any byte offset and
 // returns its shaders in file order. Headers whose struct is shorter than the
 // size/pointer words, or without a matching program block, are skipped.
 std::vector<Shader> find_shaders(std::span<const uint8_t> bytes);
