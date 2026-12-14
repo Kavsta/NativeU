@@ -8,7 +8,9 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 **[See the full game compatibility list →](docs/compatibility.md)**
 
-Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi**, and a Mushroom Park board turn in **Mario Party 10**. A scripted [Nintendo Land test](docs/nintendo-land.md) cleared the first two gates of Yoshi’s Fruit Cart. The list covers tested revisions, Zelda profiles, known issues and games that still stop at startup. Full playthroughs remain unverified.
+Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi**, and a Mushroom Park board turn in **Mario Party 10**. In **Nintendo Land**, scripted GamePad input cleared the first two gates of Yoshi’s Fruit Cart. A [later graphics check](docs/nintendo-land.md#graphics-and-pipeline-verification) confirmed the Mii faces and entrance sign and measured **59.65 FPS** during part of Gate 1. The plaza ran more slowly.
+
+The list covers tested revisions, Zelda profiles, known issues and games that still stop at startup. Full playthroughs remain unverified.
 
 For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
 
