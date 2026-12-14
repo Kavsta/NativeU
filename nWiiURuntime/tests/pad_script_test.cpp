@@ -45,6 +45,22 @@ int main() {
     assert(raw_x == 4095 && raw_y == 1);  // bottom-right
     PadScript::touch_raw(0.25f, 0.75f, raw_x, raw_y);
     assert(raw_x == 1024 && raw_y == 1025);  // lround as the mouse path
+    PadScript::Motion sample;
+    assert(!p.motion(100, sample));
+    assert(!p.add_line("0 ROT:1:2:3 0"));
+    assert(!p.add_line("0 ROT:0:nan:0 5"));
+    assert(!p.add_line("0 ROT:0:1:0junk 5"));
+    assert(!p.add_line("4294967293 ROT:0:1:0 10"));
+    assert(p.add_line("600 ROT:-90:0:0 60"));
+    assert(!p.add_line("640 ROT:0:0:0 30"));
+    assert(p.add_line("670 ROT:-90:360:0 120"));
+    assert(!p.motion(599, sample));
+    assert(p.motion(600, sample) && sample.gravity[1] == 1.f);
+    assert(p.motion(630, sample) && sample.angle[0] == -.125f && sample.gyro[0] == -.25f);
+    assert(p.motion(660, sample) && sample.gravity[2] > .999f && sample.gyro[0] == 0.f);
+    assert(p.motion(730, sample) && sample.gyro[1] == .5f && sample.axes[0] < -.999f);
+    assert(p.motion(800, sample) && sample.angle[1] == 1.f && sample.gyro[1] == 0.f);
+    assert(p.mask(730) == 0 && p.motion(630, sample) && sample.angle[0] == -.125f);
     std::puts("pad_script_test ok");
     return 0;
 }

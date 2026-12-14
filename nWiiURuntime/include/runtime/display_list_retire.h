@@ -19,7 +19,10 @@ namespace nwii::runtime::dlretire {
 
 inline constexpr uint64_t kIdleSwaps = 120;
 inline constexpr uint64_t kHostBudgetBytes = 512ull << 20;
-inline constexpr size_t kMaxLists = 65536;
+// A scene can hold over 120k one-to-four-command material lists while
+// remaining well below the byte budget. Keep a separate guard against
+// excessive map node counts without treating every list as 8 KiB.
+inline constexpr size_t kMaxLists = kHostBudgetBytes / 1024;
 
 struct Entry {
     uint64_t last_used{};   // swap of the last record or replay

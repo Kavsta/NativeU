@@ -1,7 +1,7 @@
 #pragma once
 
 // pmfix F1: which colour buffers a draw really writes (gate NWIIU_MRT_ACTIVE,
-// default off). Pure logic, no GPU types.
+// automatic with format + raster support). Pure logic, no GPU types.
 //
 // Before: every colour buffer slot 1..7 that was ever bound stayed attached to
 // every later draw, so a full-screen lighting pass that samples the G-buffers
@@ -25,6 +25,13 @@ constexpr unsigned kMrtMaxTargets = 8;
 
 inline bool mrt_active_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+// A stale small attachment limits the entire SDL render pass, even with
+// its write mask clear. Use the guest shader exports when modelling MRTs.
+// Preserve explicit overrides and the single-target legacy path.
+inline bool use_active_mrt(const char* override_value, bool formats, bool raster) {
+    return override_value ? mrt_active_enabled(override_value) : formats && raster;
 }
 
 // Bit i set: colour buffer i is bound, exported by the shader, and its

@@ -4,6 +4,7 @@
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/machine.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
@@ -2546,6 +2547,74 @@ void test_display_list_counts_hle_commands() {
                       runtime.gx2().state().special_state.args[0] == 5 &&
                       runtime.gx2().state().special_state.args[1] == 6,
                   "GX2 display lists replay both registered HLE command types");
+}
+
+void test_guest_relocated_display_lists() {
+    constexpr uint32_t copy = 0xC0007400;
+    constexpr uint32_t move = copy + 4;
+    constexpr uint32_t block = copy + 8;
+    constexpr uint32_t saved = kDisplayList + 0x100;
+    constexpr uint32_t other = kDisplayList + 0x200;
+    auto image = make_image();
+    const std::pair<uint32_t, const char*> imports[]{
+        {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+        {kEndDisplayListImport, "GX2EndDisplayList"},
+        {kCallDisplayListImport, "GX2CallDisplayList"},
+        {kSetVertexUniformRegImport, "GX2SetVertexUniformReg"},
+        {kFlushImport, "GX2SetSpecialState"},
+    };
+    for (const auto& [at, name] : imports)
+        image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+    image.imports.emplace(copy, nwii::runtime::ImportTarget{"coreinit", "memcpy"});
+    image.imports.emplace(move, nwii::runtime::ImportTarget{"coreinit", "memmove"});
+    image.imports.emplace(block, nwii::runtime::ImportTarget{"coreinit", "OSBlockMove"});
+    nwii::runtime::Machine machine(image);
+    auto& runtime = machine.cafe_runtime();
+    const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0) {
+        auto& cpu = machine.main_context(); cpu.running = true;
+        cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b; cpu.gpr[5] = c;
+        test::require(machine.run(1, 1).category == StopCategory::instruction_budget,
+                      "relocated list fixture import succeeds");
+        return cpu.gpr[3];
+    };
+    const auto record = [&](uint32_t n) {
+        image.memory.write32(kUniformData, n, 0);
+        call(kBeginDisplayListImport, kDisplayList, 0x100);
+        call(kSetVertexUniformRegImport, 28, 1, kUniformData);
+        call(kFlushImport, n, 1);
+        return call(kEndDisplayListImport);
+    };
+    const auto replay = [&](uint32_t list, uint32_t expected) {
+        call(kCallDisplayListImport, list, 8);
+        const auto& state = runtime.gx2().state();
+        test::require(state.vertex_uniform_registers[28] == expected &&
+                          state.special_state.args[0] == expected,
+                      "copied list retains its command arguments and captured uniform");
+    };
+
+    const auto size = record(1);
+    test::require(size == 8, "two commands recorded");
+    replay(kDisplayList, 1); // The source now owns a replay block.
+    call(copy, saved, kDisplayList, size);
+    record(2);
+    replay(kDisplayList, 2);
+    replay(saved, 1);
+    call(block, other, saved, size);
+    call(copy, saved, kDisplayList, size);
+    replay(saved, 2);
+    replay(other, 1);
+    // Overlapping move still carries the original snapshot.
+    call(move, other + 4, other, size);
+    replay(saved, 2);
+    replay(other + 4, 1);
+    // Ordinary guest bytes replacing a copied list invalidate its metadata.
+    image.memory.write32(kUniformData, 0x80000000, 0);
+    image.memory.write32(kUniformData + 4, 0x80000000, 0);
+    call(copy, saved, kUniformData, size);
+    replay(saved, 1);
+    // Partial copies cannot install the untransferred command.
+    call(copy, saved, kDisplayList, size - 4);
+    replay(saved, 1);
 }
 
 void test_display_list_rerecord_reuses_transient_storage() {
@@ -5165,6 +5234,7 @@ int main() {
     test_calc_surface_struct_fault_is_atomic();
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
+    test_guest_relocated_display_lists();
     test_display_list_rerecord_reuses_transient_storage();
     test_replay_retirement_preserves_bound_descriptors();
     test_display_list_depth_buffer_view_snapshot();

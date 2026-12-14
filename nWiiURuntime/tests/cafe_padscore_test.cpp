@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -633,9 +634,35 @@ void test_vpad_gyro_state_and_direction_read() {
                   "VPADRead direction round-trips through the big-endian basis");
 }
 
+void test_scripted_motion() {
+    auto image = make_image();
+    constexpr uint32_t swap = kVpadReadImport + 4;
+    image.imports.emplace(swap, nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+    const auto field = [&](uint32_t offset) {
+        return std::bit_cast<float>(image.memory.read32(kVpadStatus + offset, 0));
+    };
+    read_vpad(executor, cpu, image);
+    test::require(close(field(0x38), -15.f) && close(field(0x44), 0.f),
+                  "first sample supplies pitch rate without jumping to the final pose");
+    invoke(executor, cpu, swap, "scripted motion clock advances one swap");
+    read_vpad(executor, cpu, image);
+    test::require(close(field(0x24), 1.f) && close(field(0x28), 1.f) &&
+                      close(field(0x38), 0.f) && close(field(0x44), -.25f) &&
+                      close(field(0x6C + 7 * 4), 1.f),
+                  "upright GamePad gravity, angle, stopped gyro and basis agree");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--motion") {
+        test_scripted_motion();
+        return 0;
+    }
     test_enable_urcc_records_flag();
     test_enable_wii_remote_records_flag();
     test_init_ex_records_ring_registration();

@@ -8,6 +8,11 @@
 // Held from swap <swap> for <frames> swaps. '#' starts a comment line.
 // GamePad touch (wwhd3): "<swap> TOUCH:<x>:<y> <frames>" holds a touch at (x, y), fractions of
 // the GamePad screen from its top-left corner (0..1); released after the last frame.
+// ROT:pitch:yaw:roll interpolates to absolute degrees over <frames> swaps.
+// The last pose holds. Use increasing, non-overlapping intervals for rotation.
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +36,19 @@ public:
         unsigned s = 0, frames = 0;
         if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) return false;
         uint32_t mask = 0;
+        if (std::strncmp(names, "ROT:", 4) == 0) {
+            Rotation next{s, frames, {}};
+            auto& a = next.degrees;
+            char extra;
+            if (std::sscanf(names + 4, "%f:%f:%f%c", &a[0], &a[1], &a[2], &extra) != 3 ||
+                frames == 0 || frames > UINT32_MAX - s) return false;
+            for (float angle : a)
+                if (!std::isfinite(angle) || std::abs(angle) > 36000.f) return false;
+            if (!rotations_.empty() && s < rotations_.back().swap + rotations_.back().frames)
+                return false;
+            rotations_.push_back(next);
+            return true;
+        }
         if (std::strncmp(names, "LS:", 3) == 0) {
             float sx = 0.f, sy = 0.f;
             if (std::sscanf(names + 3, "%f:%f", &sx, &sy) != 2) return false;
@@ -123,9 +141,43 @@ public:
         raw_x = static_cast<uint16_t>(clamp01(x) * 4095.0f + 0.5f);
         raw_y = static_cast<uint16_t>((1.0f - clamp01(y)) * 4094.0f + 1.0f + 0.5f);
     }
-    size_t size() const { return entries_.size(); }
+    struct Motion {
+        std::array<float, 3> angle, gyro, gravity;
+        std::array<float, 9> axes;
+    };
+
+    // A pure function of swap number. Repeated VPAD reads cannot advance time.
+    bool motion(uint32_t swap, Motion& sample) const {
+        if (rotations_.empty() || swap < rotations_.front().swap) return false;
+        const auto it = std::upper_bound(rotations_.begin(), rotations_.end(), swap,
+            [](uint32_t n, const Rotation& r) { return n < r.swap; }) - 1;
+        const auto from = it == rotations_.begin() ? std::array<float, 3>{} : (it - 1)->degrees;
+        const auto elapsed = swap - it->swap;
+        const float t = std::min(1.f, float(elapsed) / it->frames);
+        float radians[3];
+        for (size_t i = 0; i < 3; ++i) {
+            const float delta = it->degrees[i] - from[i];
+            const float degrees = elapsed >= it->frames ? it->degrees[i] : from[i] + delta * t;
+            sample.angle[i] = degrees / 360.f;
+            // Simulated 60 Hz samples, independent of host frame pacing.
+            sample.gyro[i] = elapsed < it->frames ? delta * 60.f / (360.f * it->frames) : 0.f;
+            radians[i] = degrees * 0.01745329252f;
+        }
+        const float cp = std::cos(radians[0]), sp = std::sin(radians[0]);
+        const float cy = std::cos(radians[1]), sy = std::sin(radians[1]);
+        const float cr = std::cos(radians[2]), sr = std::sin(radians[2]);
+        // Local X/Y/Z axes in world coordinates. Project world up onto each.
+        sample.axes = {cy*cr + sy*sp*sr, cp*sr, -sy*cr + cy*sp*sr,
+                       -cy*sr + sy*sp*cr, cp*cr, sy*sr + cy*sp*cr,
+                       sy*cp, -sp, cy*cp};
+        sample.gravity = {sample.axes[1], sample.axes[4], sample.axes[7]};
+        return true;
+    }
+    size_t size() const { return entries_.size() + rotations_.size(); }
 
 private:
+    struct Rotation { uint32_t swap, frames; std::array<float, 3> degrees; };
+    std::vector<Rotation> rotations_;
     struct Entry { uint32_t swap, buttons, frames; float sx, sy; bool stick; bool touch = false; };
     std::vector<Entry> entries_;
 };

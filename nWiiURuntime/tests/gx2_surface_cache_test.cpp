@@ -11,6 +11,26 @@ constexpr Gx2RtKey kScene{0xF4000800, 1280, 720, 0x816, 0x3A0000, 4, 0, 1280};
 constexpr Gx2RtKey kBloom{0xF5000000, 640, 360, 0x816, 0xE8000, 4, 0, 640};
 constexpr Gx2RtKey kSceneView{0xF4000800, 640, 360, 0x816, 0x3A0000, 4, 0, 1280};
 
+void test_rgba8_views() {
+    SurfaceCache cache;
+    Gx2RtKey linear{0x1000, 64, 32, 0x1A, 8192, 4, 0, 64};
+    auto srgb = linear;
+    std::get<3>(srgb) = 0x41A;
+    cache.on_gpu_write(linear, 7, kRoleColor);
+    test::require(cache.newer_rgba8_view(srgb) == linear, "first sRGB view inherits UNORM");
+    cache.on_gpu_write(srgb, 7, kRoleColor);
+    test::require(cache.newer_rgba8_view(linear) == srgb, "newer write in same swap wins");
+    auto unrelated = linear;
+    std::get<7>(unrelated) = 128;
+    test::require(!cache.newer_rgba8_view(unrelated), "different pitch stays separate");
+    cache.on_view_resolve(linear, srgb);
+    test::require(!cache.newer_rgba8_view(linear) && !cache.newer_rgba8_view(srgb),
+                  "both views current after resolve");
+    cache.on_gpu_write(linear, 8, kRoleColor);
+    cache.on_guest_write(linear);
+    test::require(!cache.newer_rgba8_view(srgb), "invalid GPU data cannot replace a view");
+}
+
 void test_state_machine() {
     SurfaceCache cache;
     test::require(cache.find(kScene) == nullptr, "unknown surface has no entry");
@@ -105,6 +125,7 @@ void test_gpu_source_matches_full_walk() {
 
 int main() {
     test_gpu_source_matches_full_walk();
+    test_rgba8_views();
     test_state_machine();
     test_overlap_lookup();
     test_revalidation_only_for_guest_surfaces();

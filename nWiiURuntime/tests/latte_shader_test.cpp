@@ -1204,6 +1204,29 @@ void test_fetch4_gathers() {
                   "FETCH4 (TEX 0x0F) is a textureGather (NWIIU_FETCH4)");
 }
 
+void test_set_cubemap_index() {
+    auto ps = pixel_program();
+    ps.resize(48);
+    put_word(ps, 4, cf_normal(2, 1, 2));
+    put_word(ps, 16, 0x0004010eu); // index for resource 1 from R4.y
+    put_word(ps, 20, 0x001ffe00u);
+    put_word(ps, 24, 1u << 20);
+    put_word(ps, 32, 0x110u);
+    put_word(ps, 36, 0xf00d1000u);
+    put_word(ps, 40, 0x10808000u);
+    const auto indexed = nwii::runtime::translate_pixel_stage(ps, {}, 2u);
+    test::require(has(indexed.glsl, "float cubeIndex1 = 0.0;") &&
+                  has(indexed.glsl, "if (execActive) cubeIndex1 = R[4].y;") &&
+                  has(indexed.glsl, "6.0 * floor(cubeIndex1 + 0.5)") &&
+                  indexed.sampler_slots.size() == 1 && indexed.sampler_slots.front() == 1,
+                  "per-resource cube index and face address");
+    put_word(ps, 16, 0x0004020eu);
+    const auto other = nwii::runtime::translate_pixel_stage(ps, {}, 2u);
+    test::require(!has(other.glsl, "6.0 * floor(cubeIndex") &&
+                  other.sampler_slots.size() == 1,
+                  "a setter on another resource does not affect the sample");
+}
+
 void test_cube_slot_samples_as_array() {
     auto ps = pixel_program();
     put_word(ps, 16, 0x11u);  // SAMPLE_L from slot 0
@@ -1225,6 +1248,10 @@ void test_tex_array_slot_samples_as_array() {
     test::require(has(off, "uniform sampler2D tex0;") && has(off, "texture(tex0, vec2("),
                   "gate off: the array bit is ignored, flat 2D sample as before");
     nwii::runtime::latte_set_tex_array_for_test(1);
+    const auto mask = nwii::runtime::latte_layer_mask(1, [](size_t) { return 2u; }, true, true);
+    const auto volume = nwii::runtime::translate_pixel_stage(ps, {}, mask).glsl;
+    test::require(has(volume, "uniform sampler3D tex0;") && has(volume, "texture(tex0, vec3(") &&
+                      !has(volume, " - 1.0, floor("), "volume uses normalized 3D coordinates");
     const auto arr = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
     test::require(has(arr, "uniform sampler2DArray tex0;") && has(arr, "texture(tex0, vec3(") &&
                       !has(arr, " - 1.0, "),
@@ -1583,6 +1610,15 @@ void test_shader_mask_slots() {
                   "pixel stage writes the remapped colour slot (NWIIU_SHADER_MASK)");
 }
 
+void test_rgba8_view_translation() {
+    const auto encode = nwii::runtime::latte_rgba8_view_translation(true);
+    const auto decode = nwii::runtime::latte_rgba8_view_translation(false);
+    test::require(encode.cache_key != decode.cache_key &&
+                  encode.fragment_spirv != decode.fragment_spirv &&
+                  encode.ps_sampler_slots == std::vector<uint32_t>{0} &&
+                  decode.vertex_inputs.empty(), "distinct one-sampler RGBA8 view shaders");
+}
+
 void test_depth_view_translation_compiles() {
     const auto t = nwii::runtime::latte_depth_view_translation();
     test::require(!t.vertex_spirv.empty() && t.vertex_spirv[0] == 0x07230203u &&
@@ -1889,6 +1925,7 @@ int main() {
     test_sample_c_on_array_slot();
     test_program_extent_covers_trailing_fetch_clauses();
     test_pixel_output_mask_scans_exports();
+    test_rgba8_view_translation();
     test_depth_view_translation_compiles();
     test_exec_stack_fit_gate();
     test_rt_comp_map_gate();
@@ -1905,6 +1942,7 @@ int main() {
     test_export_burst();
     test_spi_map_locations();
     test_cube_slot_samples_as_array();
+    test_set_cubemap_index();
     test_tex_array_slot_samples_as_array();
     test_fetch4_gathers();
     test_shader_mask_slots();

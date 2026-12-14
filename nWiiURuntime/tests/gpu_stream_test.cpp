@@ -215,6 +215,13 @@ void test_copy_destination_layer() {
     Stream s;
     s.add_copy(H(1), H(3), 64, 64);
     s.add_copy(H(4), H(3), 64, 64, CopyWhy::depth_array, 2);
+    test::require(!s.repeats_pending_copy(H(4), H(3), 64, 64),
+                  "copy to a different layer does not satisfy a base copy");
+    Stream cube;
+    cube.add_copy(H(4), H(3), 32, 32, CopyWhy::color_array, 5, 1);
+    const auto levels = build_plan(cube);
+    test::require(levels.size() == 1 && levels[0].copy_dst_layer == 5 &&
+                  levels[0].copy_dst_mip == 1, "preserve cube face and mip");
     const auto plan = build_plan(s);
     test::require(plan.size() == 2 && plan[0].kind == StepKind::copy &&
                       plan[1].kind == StepKind::copy,

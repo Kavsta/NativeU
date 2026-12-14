@@ -78,6 +78,8 @@ inline const char* copy_why_name(stream::CopyWhy w) {
     case stream::CopyWhy::depth_snapshot: return "dsnap";
     case stream::CopyWhy::surface_copy: return "gx2copy";
     case stream::CopyWhy::depth_copy: return "dcopy";
+    case stream::CopyWhy::volume_slice: return "volume";
+    case stream::CopyWhy::color_array: return "carray";
     case stream::CopyWhy::depth_array: return "darray";
     case stream::CopyWhy::unknown: break;
     }

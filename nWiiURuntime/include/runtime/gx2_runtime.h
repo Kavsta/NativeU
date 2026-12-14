@@ -410,6 +410,9 @@ public:
                                            HleHandler handler);
     bool record_display_list_command(uint32_t command,
                                      const CPUContext& cpu);
+    // Called only after a successful guest memory copy. A complete recorded
+    // command list travels with its bytes, independently of its old storage.
+    void on_guest_copy(uint32_t destination, uint32_t source, uint32_t count);
     bool copy_scan_buffer(uint32_t target, std::span<uint8_t> output) const;
     const Gx2State& state() const { return state_; }
     // pmgmem NWIIU_SCAN_GUEST_LAZY=1: deferred guest scan-buffer writes are

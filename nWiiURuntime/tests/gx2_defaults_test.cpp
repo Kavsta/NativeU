@@ -13,6 +13,12 @@ static_assert(!valid_gx2_texture_extent(0, 1));
 static_assert(!valid_gx2_texture_extent(8193, 1));
 static_assert(!valid_gx2_texture_extent(1, 8193));
 static_assert(!valid_gx2_texture_extent(0xffffffffu, 0xffffffffu));
+static_assert(valid_layered_upload(16, 16, 8, 4, true));
+static_assert(valid_layered_upload(1024, 1024, 6, 8, false));
+static_assert(!valid_layered_upload(2049, 1, 1, 4, true));
+static_assert(!valid_layered_upload(8, 8, 0, 4, false));
+static_assert(!valid_layered_upload(2048, 2048, 256, 4, true));
+static_assert(!valid_layered_upload(UINT32_MAX, UINT32_MAX, 6, 16, false));
 
 int main() {
     constexpr uint32_t base = 0xc0010000;

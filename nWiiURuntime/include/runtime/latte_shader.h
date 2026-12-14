@@ -156,6 +156,12 @@ inline uint32_t latte_layer_cube_bits(uint32_t mask, bool array_on) {
 inline uint32_t latte_layer_array_bits(uint32_t mask, bool array_on) {
     return array_on ? (mask >> 16) : 0u;
 }
+// With array support each of the first 16 slots has two bits. Their
+// otherwise impossible intersection identifies a GPU-backed 3D texture.
+// Old flat, cube and array shaders keep their original cache keys.
+inline uint32_t latte_layer_volume_bits(uint32_t mask, bool array_on) {
+    return array_on ? (mask & (mask >> 16)) : 0u;
+}
 // Mask from the GX2 surface dim word of each bound pixel texture slot (0 =
 // unbound): cube (3) only with the cube gate, 2D array (5) only with the array
 // gate and only for slots 0-15; with the array gate cube bits stop at slot 15.
@@ -167,6 +173,8 @@ uint32_t latte_layer_mask(size_t slots, DimOf dim_of, bool cube_on, bool array_o
         const uint32_t dim = dim_of(slot);
         if (cube_on && dim == 3u && slot < cube_limit) {
             mask |= 1u << slot;
+        } else if (array_on && dim == 2u && slot < 16) {
+            mask |= 0x10001u << slot;
         } else if (array_on && dim == 5u && slot < 16) {
             mask |= 1u << (16 + slot);
         }
@@ -309,6 +317,7 @@ uint32_t latte_pixel_output_mask(std::span<const uint8_t> program,
 // R = floor(d*255)/255, G = fract(d*255) so the depth can be rebuilt on the
 // CPU from an RGBA8 target. Built on demand, never used by the game path.
 LatteTranslation latte_depth_view_translation();
+LatteTranslation latte_rgba8_view_translation(bool source_srgb);
 // pm-silhouette NWIIU_TARGET_DUMP_DEPTH_BITS=1: same pass, but texelFetch and
 // the float's 32 bits packed into RGBA8 (R = low byte), so depth dumps are exact.
 LatteTranslation latte_depth_bits_view_translation();

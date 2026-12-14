@@ -22,6 +22,10 @@ constexpr Gx2RtKey kScene{0xF4000800, 1280, 720, 0x816, 0x3A0000, 4, 0, 1280};
 constexpr Gx2RtKey kBloom{0xF5000000, 640, 360, 0x816, 0xE8000, 4, 0, 640};
 
 void test_legacy_path_is_kept_when_the_gate_is_off() {
+    const auto f0 = nwii::runtime::rt_face_key(kScene, 0);
+    const auto f5 = nwii::runtime::rt_face_key(kScene, 5);
+    test::require(!rt_same_backing(f0, f5) && !rt_same_backing(kScene, f0),
+                  "independent render targets for cube faces");
     test::require(rt_sample_path(false, kScene, nullptr) ==
                       RtSamplePath::cpu_snapshot,
                   "gate off without output keeps the CPU snapshot");

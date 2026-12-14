@@ -206,6 +206,8 @@ enum class CopyWhy : uint8_t {
     depth_snapshot,  // sampled depth that is also the draw's depth attachment
     surface_copy,    // GX2CopySurface (colour)
     depth_copy,      // GX2ConvertDepthBufferToTextureSurface / depth CopySurface
+    volume_slice,    // rendered colour slice -> 3D texture Z plane
+    color_array,     // rendered face -> sampled array layer and mip
     depth_array,     // wwhd4 NWIIU_DEPTH_ARRAY: depth slice -> layer of the sampled array
 };
 
@@ -214,6 +216,7 @@ struct CopyRec {
     Handle destination{};
     uint32_t width{}, height{};  // region (min of both), backend use
     CopyWhy why{CopyWhy::unknown};
+    uint32_t dst_mip{};
     uint32_t dst_layer{};  // wwhd4: destination array layer (0 = plain 2D)
 };
 
@@ -257,10 +260,10 @@ public:
     }
     void add_copy(Handle source, Handle destination, uint32_t width = 0,
                   uint32_t height = 0, CopyWhy why = CopyWhy::unknown,
-                  uint32_t dst_layer = 0) {
+                  uint32_t dst_layer = 0, uint32_t dst_mip = 0) {
         refs_.insert(source);
         refs_.insert(destination);
-        copies_.push_back({source, destination, width, height, why, dst_layer});
+        copies_.push_back({source, destination, width, height, why, dst_mip, dst_layer});
         entries_.push_back({EntryKind::copy,
                             static_cast<uint32_t>(copies_.size() - 1)});
     }
@@ -331,6 +334,7 @@ public:
             case EntryKind::copy: {
                 const auto& c = copies_[it->index];
                 if (c.source == source && c.destination == destination &&
+                    c.dst_mip == 0 && c.dst_layer == 0 &&
                     c.width == width && c.height == height) {
                     return true;
                 }
@@ -403,6 +407,7 @@ struct Step {
     Handle other{};   // copy destination
     uint32_t copy_w{}, copy_h{};
     CopyWhy copy_why{CopyWhy::unknown};
+    uint32_t copy_dst_mip{};
     uint32_t copy_dst_layer{};  // wwhd4: destination array layer
     std::array<float, 4> color{};  // clear_pass
 };
@@ -537,6 +542,7 @@ inline std::vector<Step> build_plan(const Stream& s, PlanStats* stats = nullptr)
             step.copy_h = c.height;
             step.copy_why = c.why;
             step.copy_dst_layer = c.dst_layer;
+            step.copy_dst_mip = c.dst_mip;
             steps.push_back(step);
             ++st.copies;
             break;

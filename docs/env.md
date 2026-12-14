@@ -41,14 +41,14 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_IDLE_SKIP` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Skip idle sleeps in virtual (guest) time. |
 | `NWIIU_SWAP_PACE` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Wall-clock vblank pacing (59.94 Hz grid; GX2SetSwapInterval(n) flips every n-th vblank) and guest clock tied to wall time. `0` = uncapped benchmarking. |
 | `NWIIU_RT_DIRECT_SAMPLE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Sample a live GPU render target without leaving the GPU (the target itself, or a GPU copy when it is also this draw's colour output); the legacy CPU snapshot is the fallback. |
-| `NWIIU_SURFACE_CACHE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Surface state machine (gx2_surface_cache.h) decides which GPU surface backs a sample. |
+| `NWIIU_SURFACE_CACHE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Track which GPU surface backs a sample. With `NWIIU_RT_FORMATS`, synchronise matching RGBA8 UNORM and sRGB views after writes. |
 | `NWIIU_GPU_COPY` | `1` | `color-splash`, `color-splash-fast`, `tphd` | GX2CopySurface / clears of GPU-resident surfaces stay on the GPU. |
 | `NWIIU_RT_FORMATS` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Real colour-target host formats plus multiple render targets (RGBA8 otherwise). |
 | `NWIIU_SAMPLER_STATE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | GX2 sampler words applied per slot. |
 | `NWIIU_TEX_SNORM` | `1` | `color-splash`, `color-splash-fast`, `tphd` | BC5 with the GX2 snorm number format (normal maps). |
 | `NWIIU_RASTER_STATE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Depth attachment, depth/stencil/cull/colour-mask pipeline state, viewport and scissor from guest state. |
 | `NWIIU_STATE_REGS` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Decodes the register-struct variants of the GX2 state setters. |
-| `NWIIU_MRT_ACTIVE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Active colour set of the multiple-render-target outputs. |
+| `NWIIU_MRT_ACTIVE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Use only bound, exported colour targets with a nonzero write mask. Automatic when both `NWIIU_RT_FORMATS` and `NWIIU_RASTER_STATE` are on. Set `0` to disable filtering. |
 | `NWIIU_DEPTH_SAMPLE_FIX` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Depth-as-texture decided from this draw's own depth attachment. |
 | `NWIIU_EXPORT_BURST` | `1` | `color-splash`, `color-splash-fast`, `tphd` | A CF export with BURST_COUNT n exports n+1 consecutive registers (Color Splash G-buffer shaders export colours 2..4 as one burst). |
 | `NWIIU_TEX_FAST_DECODE` | `1` | `color-splash-fast` | Texture decode from one bulk guest read, BCn split into threaded bands (`NWIIU_TEX_FAST_DECODE_VERIFY=1` re-decodes on the slow path and counts differing bytes). b2 2026-11-30: texture-decode time at the worst scene-load spikes down about 30 %, verify 0 bytes. `=0` opts out. |
@@ -69,7 +69,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_KPAD_PRO` | `1` | `tphd` | A Wii U Pro Controller on KPAD / WPAD channel 0 (Cemu padscore semantics): `WPADProbe(0)` = type 31 (URCC), `KPADRead(Ex)(0)` = one Pro sample (devType 31, format 22, buttons / sticks in the extension block; a second read within 1 ms returns none, like the console queue), the channel-0 connect callback fires when registered; `WPADDisconnect(0)` drops it (callback with WPAD_ERR_NO_CONTROLLER) until a button on it is held (checked once per `VPADRead`), then it reconnects (callback with WPAD_ERR_NONE), as a console Pro Controller does. `1` = the host pad and the pad script drive the Pro Controller; from the first Pro sample the game reads on, the GamePad stays connected but idle (touch still reaches it), before that both get the input (a title that polls only the GamePad until its Controller Selection still sees START); `2` = both get the same input; `0` = GamePad only (before). Titles with a GamePad / Pro Controller choice then play on the TV-only Pro path. `runtime/kpad_pro.h`, test kpad_pro_test. |
 | `NWIIU_FS_EARLY_INIT` | `1` | `tphd` | The filesystem counts as initialised before `FSInit` (Cemu `sFSInitialized = true`: Twilight Princess reads files before FSInit). Off, `FSAddClient` / `FSInitCmdBlock` / FS commands before `FSInit` fail with FATAL / `FS_ERROR_NOT_INIT` (Twilight Princess HD then never loads `InputMap_game.binput` and `los.bin`). `FSShutdown` still uninitialises. Test cafe_filesystem_test. |
 | `NWIIU_SHADER_MASK` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Colour export k goes to the k-th enabled CB_SHADER_MASK slot. |
-| `NWIIU_CUBE` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Cube maps as 6-layer arrays (water / environment lighting). |
+| `NWIIU_CUBE` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Cube maps as six-layer arrays. GPU-rendered faces and mip levels are copied into their own layers after each write. |
 | `NWIIU_FETCH4` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | TEX opcode 0x0F as textureGather (shadow lookups). |
 | `NWIIU_TEX_SRGB` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | sRGB-typed textures are linearised on sampling (Color Splash: needs `RT_FORMATS`). |
 | `NWIIU_TEX_MIPS` | `1` | `color-splash`, `color-splash-fast`, `tphd` | GPU mip chain for textures the guest gave mips. |
@@ -229,7 +229,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | --- | --- |
 | `NWIIU_STUB_MISSING_HLE=1` | Bring-up aid: every import without a handler returns 0 in r3 (logs `STUB-HLE <module>::<symbol>` on its first call) instead of stopping with `missing_hle`, so one run lists every missing import a new title reaches. Results past a stubbed constructor-like import are not trustworthy. |
 | `NWIIU_PAD_SCRIPT=<file>` | Scripted input, lines `<swap> <buttons> <frames>` (`A`, `PLUS`, ...; left stick `LSU/LSD/LSL/LSR`, right stick `RS*`, or `LS:<x>:<y>`; GamePad touch `TOUCH:<x>:<y>` in screen fractions from the top-left, wwhd3). Samples: `tools/wwhd-pad-*.txt`. |
-| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral input outside its intervals. Unset for live keyboard, mouse and controller input. |
+| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral buttons and sticks outside their intervals. In this mode, a line such as `120 ROT:-90:0:0 60` moves the GamePad from flat to upright over 60 swaps. Use absolute pitch, yaw and roll in degrees. Rotation intervals must be ordered and cannot overlap. The final pose holds, with rates calculated at 60 swaps per second. Unset for live keyboard, mouse and controller input. |
 | `NWIIU_DRC_PRESENT=1` | Start with the GamePad in the lower-right corner. Use the macOS GamePad menu to change its layout during play. Click, hold or drag inside the visible GamePad to send touch input. |
 | `NWIIU_CONTROLLER_MAPPINGS=<file>` | Load per-device SDL gamepad mappings at startup. The macOS Color Splash launcher looks for `~/Library/Application Support/nWiiURecomp/controllers.txt` when this variable is unset. |
 | `NWIIU_DSU_SERVER=<IPv4[:port]>` | Connect to slot 0 of RWUG Client in DSU mode. Default UDP port is 26760. The Color Splash launcher reads `~/Library/Application Support/nWiiURecomp/dsu-server.txt` when this variable is unset. |
@@ -523,3 +523,9 @@ See [profile controls](../profiles/mp10/README.md) for their scope.
 Use `python3 tools/swap_profile.py latest.log --window scene=101-175` with
 swap logs or add `--ftr` for a generic frame trace. Select equivalent scenes
 by content and compare foreground windows separately.
+
+### Renderer diagnostics
+
+With `NWIIU_TEX_ARRAY=1`, GPU-rendered volume slices such as colour lookup tables are assembled into a 3D texture at mip level zero. Static volume uploads retain their previous sampling path.
+
+Set `NWIIU_GPU_FALLBACK_TRACE=unique` to log the first occurrence of each vertex shader, pixel shader and fallback reason combination, up to 128 reports. This keeps repeated startup draws from filling the trace before gameplay.

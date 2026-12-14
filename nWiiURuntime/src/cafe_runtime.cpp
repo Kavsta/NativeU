@@ -1211,6 +1211,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                              static_cast<long long>(read_us));
                             }
                         }
+                        auto direction = padscore_.vpad_direction_for_read(channel);
+                        PadScript::Motion motion;
+                        if (script_only && !pro_only && scripted_pad().motion(input_swap, motion)) {
+                            host.acceleration = motion.gravity;
+                            host.gyro = motion.gyro;
+                            memory.write32(cpu.gpr[4] + 0x28, std::bit_cast<uint32_t>(1.f), cpu.pc);
+                            for (uint32_t i = 0; i < 3; ++i) {
+                                memory.write32(cpu.gpr[4] + 0x44 + 4 * i,
+                                               std::bit_cast<uint32_t>(motion.angle[i]), cpu.pc);
+                                direction.axes[i] = {motion.axes[3*i], motion.axes[3*i + 1],
+                                                     motion.axes[3*i + 2]};
+                            }
+                        }
                         for (uint32_t i = 0; i < 3; ++i) {
                             uint32_t acceleration, gyro;
                             std::memcpy(&acceleration, &host.acceleration[i], sizeof(acceleration));
@@ -1256,7 +1269,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         }
                         cafe_input::write_direction(
                             memory, cpu.gpr[4] + 0x6C,
-                            padscore_.vpad_direction_for_read(channel), cpu.pc);
+                            direction, cpu.pc);
                         memory.write8(cpu.gpr[4] + 0xA1, 0xC0, cpu.pc);
                         if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
                             static uint32_t last_swap = ~0u, calls = 0;

@@ -14,6 +14,7 @@
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
+#include "runtime/gx2_rgba32f.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/latte_rgba8.h"
 #include "runtime/frame_cost.h"
@@ -439,6 +440,7 @@ private:
         uint32_t swizzle{};
         uint32_t pitch{};
         uint32_t component_map{};
+        uint32_t color_slice{};
     };
 
     [[noreturn]] static void fail(const char* operation) {
@@ -486,6 +488,7 @@ private:
     }
     Surface pixel_surface(const Gx2State& state, size_t slot) const {
         const uint32_t address = state.pixel_texture_addresses.at(slot);
+        if (!address) return {};
         TextureView view(texture_view_, state.pixel_bindings.get(slot, address));
         return surface(address);
     }
@@ -506,22 +509,25 @@ private:
         value.height = rt_mip_dim(value.height, level);
         return value;
     }
-    // Colour buffer surface: with NWIIU_RT_MIP the buffer's viewMip (0x74)
-    // selects the mip level the draw renders into.
+    // The six MRT outputs of a cubemap pass can all share an address.
+    // GX2ColorBuffer selects the face and mip independently.
     Surface color_surface(uint32_t descriptor) const {
-        if (!rt_mip_on_ || descriptor == 0) {
-            return surface(descriptor);
+        if (!descriptor) return {};
+        auto value = surface_level(descriptor, rt_mip_on_ ? desc_read32(descriptor + 0x74) : 0);
+        const auto dim = desc_read32(descriptor);
+        if ((latte_cube_enabled() && dim == 3u) || (latte_tex_array_enabled() && dim == 2u)) {
+            const auto layers = desc_read32(descriptor + 0x0C);
+            const auto slice = desc_read32(descriptor + 0x78);
+            if (slice < layers && (dim == 2u || layers == 6u)) value.color_slice = slice + 1;
         }
-        return surface_level(descriptor, mem_.read32(descriptor + 0x74, 0));
+        return value;
     }
-    using TargetKey =
-        std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                   uint32_t, uint32_t, uint32_t>;
+    using TargetKey = Gx2RtKey;
     using TextureKey = std::pair<TargetKey, uint32_t>;
 
     static TargetKey target_key(const Surface& value) {
         return {value.image, value.width, value.height, value.format,
-                value.image_size, value.mode, value.swizzle, value.pitch};
+                value.image_size, value.mode, value.swizzle, value.pitch, value.color_slice};
     }
     static TextureKey texture_key(const Surface& value) {
         return {target_key(value), value.component_map};
@@ -1018,6 +1024,19 @@ private:
         }
     }
 
+    void decode_rgba32f(const Surface& value, std::vector<uint8_t>& pixels,
+                        HostFormat output = HostFormat::rgba8) const {
+        if (value.format != 0x823u) {
+            throw std::runtime_error("unsupported sampled GX2 texture format " +
+                                     std::to_string(value.format));
+        }
+        decode_gx2_rgba32f(value.width, value.height, value.pitch, value.mode,
+                           value.swizzle, value.image, value.image_size, value.component_map,
+                           output, pixels, [&](uint32_t address, std::span<uint8_t> bytes) {
+                               mem_.read_bytes(address, bytes, 0);
+                           });
+    }
+
     void decode_r32_float(const Surface& surface,
                           std::vector<uint8_t>& pixels) const {
         for (uint32_t y = 0; y < surface.height; ++y) {
@@ -1218,6 +1237,9 @@ private:
         case 0x19:
         case 0x1A:
             decode_rgba8(value, pixels);
+            break;
+        case 0x23:
+            decode_rgba32f(value, pixels);
             break;
         case 0x0E:
             decode_r32_float(value, pixels);
@@ -2142,6 +2164,7 @@ private:
             break;
         case 0x19:
         case 0x1A: decode_rgba8(value, pixels); break;
+        case 0x23: decode_rgba32f(value, pixels); break;
         case 0x0E: decode_r32_float(value, pixels); break;
         case 0x11: decode_r24_unorm_x8(value, pixels); break;
         case 0x10: decode_r16g16_float(value, pixels); break;
@@ -2353,6 +2376,92 @@ private:
         return snapshot->second;
     }
 
+    // GX2 can reinterpret one image as linear or sRGB. Keep both host
+    // formats for correct blending and sampling, resolving only on a change
+    // of view after a write. All work remains ordered in the GPU stream.
+    void resolve_rgba8_view(const TargetKey& key) {
+        if (!rt_formats_on_ || !surface_cache_on_) return;
+        const auto other = surface_cache_.newer_rgba8_view(key);
+        if (!other) return;
+        const auto src = gpu_targets_.find(*other);
+        if (src == gpu_targets_.end()) return;
+        const bool from_srgb = std::get<3>(*other) == 0x41A;
+        const auto& source = src->second;
+        const auto format = from_srgb ? HostFormat::rgba8 : HostFormat::rgba8_srgb;
+        auto dest = gpu_targets_.find(key);
+        if (dest == gpu_targets_.end()) {
+            dest = gpu_targets_.emplace(key, gpu_->create_target(
+                source.width, source.height, {}, format, source.scale)).first;
+        }
+        if (source.scale != dest->second.scale || dest->second.format != format) return;
+        const auto& view = from_srgb ? rgba8_view_shader<true>() : rgba8_view_shader<false>();
+        WiiUGpu::Raster raster;
+        raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
+        constexpr std::array<uint32_t, 4> zero{};
+        constexpr std::array<uint32_t, 3> indices{0, 1, 2};
+        const std::array<WiiUGpu::Texture, 1> sampled{source};
+        gpu_->draw({0xD0D0D0D0u, from_srgb ? 0xD0D0D0D5u : 0xD0D0D0D6u, 0u},
+                   view, dest->second, {}, indices, zero, zero, {}, sampled, {}, &raster);
+        surface_cache_.on_view_resolve(key, *other);
+    }
+
+    template<bool Srgb>
+    static const LatteTranslation& rgba8_view_shader() {
+        static const auto shader = latte_rgba8_view_translation(Srgb);
+        return shader;
+    }
+
+    struct LayeredTarget {
+        WiiUGpu::Texture texture;
+        std::vector<uint64_t> versions;
+    };
+    std::map<std::tuple<TargetKey, uint32_t, bool>, LayeredTarget> layered_targets_;
+
+    // Assemble GPU-written colour slices into a 3D texture or cube face array.
+    // The host attachments stay 2D. Each face/mip is copied once per write.
+    std::optional<WiiUGpu::Texture> layered_target(
+        uint32_t descriptor, const Surface& value, bool volume) {
+        const auto key = target_key(value);
+        const auto first = gpu_targets_.find(rt_face_key(key, 0));
+        if (first == gpu_targets_.end()) return {};
+        const uint32_t layers = desc_read32(descriptor + 0x0C);
+        if (!layers || layers > 2048) return {};
+        auto& array = layered_targets_[{key, layers, volume}];
+        if (!array.texture.handle) {
+            const auto& target = first->second;
+            const uint32_t levels = !volume && rt_mip_on_ ? std::max(1u, desc_read32(descriptor + 0x10)) : 1u;
+            const uint32_t w = target.width * target.scale;
+            const uint32_t h = target.height * target.scale;
+            array.texture = gpu_->create_texture_array(w, h, layers, {}, levels, target.format, volume);
+            array.texture.width = target.width;
+            array.texture.height = target.height;
+            array.texture.scale = target.scale;
+            array.versions.resize(layers * array.texture.levels);
+        }
+        for (uint32_t level = 0; level < array.texture.levels; ++level) {
+            const auto base = target_key(surface_level(descriptor, level));
+            for (uint32_t face = 0; face < layers; ++face) {
+                const auto face_key = rt_face_key(base, face);
+                const auto* state = surface_cache_.find(face_key);
+                auto& version = array.versions[level * layers + face];
+                if (!state || !state->gpu_valid || version == state->write_order) continue;
+                const auto it = gpu_targets_.find(face_key);
+                if (it == gpu_targets_.end() || it->second.format != array.texture.format ||
+                    it->second.scale != array.texture.scale) continue;
+                gpu_->copy(it->second, array.texture,
+                           volume ? stream::CopyWhy::volume_slice : stream::CopyWhy::color_array,
+                           face, level);
+                version = state->write_order;
+                if (visual_trace_on_) {
+                    std::fprintf(stderr, "LAYER-RT image=%08X slice=%u mip=%u swap=%llu\n",
+                                 value.image, face, level, static_cast<unsigned long long>(swap_count_));
+                }
+            }
+        }
+        last_sample_src_ = TexSource::rt_gpucopy;
+        return array.texture;
+    }
+
     WiiUGpu::Texture gpu_null_texture() {
         if (gpu_null_texture_.handle == nullptr) {
             static constexpr std::array<uint8_t, 4> transparent{};
@@ -2377,6 +2486,11 @@ private:
                              descriptor, value.image, value.width, value.height, value.format);
             return gpu_null_texture();
         }
+        const auto dim = desc_read32(descriptor);
+        if ((latte_cube_enabled() && dim == 3u && desc_read32(descriptor + 0x0C) == 6u) ||
+            (latte_tex_array_enabled() && dim == 2u)) {
+            if (auto array = layered_target(descriptor, value, dim == 2u)) return *array;
+        }
         if (rt_mip_on_ && sampler_address != 0) {
             // wwhd6 NWIIU_RT_MIP: a sampler pinned to one LOD (or a view that
             // starts at a deeper mip) reads that level's own host target.
@@ -2395,6 +2509,7 @@ private:
             }
         }
         const auto target_key_value = target_key(value);
+        resolve_rgba8_view(target_key_value);
         // NWIIU_SURFACE_CACHE=1: the cache decides which GPU-resident
         // surface backs this sample (exact key, else same backing image);
         // the map walk below is the legacy equivalent.
@@ -2658,6 +2773,11 @@ private:
         }
         framecost::Scope tex_cost(framecost::Texture);
         if (texpreload::mode() != 0) tex_preload_first_use(key, value);
+        if (value.format == 0x823u) {
+            std::vector<uint8_t> pixels;
+            decode_rgba32f(value, pixels, HostFormat::rgba32f);
+            return create_static_texture(key, value, descriptor, pixels);
+        }
         // cscemu NWIIU_TEX_BC_NATIVE: BCn as native GPU BC (detile only).
         if (tex_bc_native_mode() != 0 && !movie_tag(value)) {
             if (auto native = create_bc_native(key, value, descriptor)) {
@@ -2713,7 +2833,7 @@ private:
     }
 
     // First-use creation of a static (CPU-decoded) sampled texture from its
-    // level-0 RGBA8 pixels: signature record, mips, sRGB/snorm format,
+    // level-0 RGBA8 or RGBA32F pixels: signature record, mips, sRGB/snorm format,
     // upload. Shared by the draw path and NWIIU_TEX_PRELOAD adoption.
     WiiUGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
                                             uint32_t descriptor,
@@ -2726,6 +2846,17 @@ private:
         flightrec::rec(flightrec::EvTexture, value.image,
                        uint64_t{value.width} << 32 | value.height,
                        value.format, 1);
+        if (value.format == 0x823u) {
+            // create_texture only auto-uploads RGBA8-family formats.
+            auto texture = gpu_->create_texture(value.width, value.height, {}, HostFormat::rgba32f);
+            try {
+                gpu_->upload(texture, pixels);
+                return gpu_textures_.emplace(key, texture).first->second;
+            } catch (...) {
+                gpu_->release(texture);
+                throw;
+            }
+        }
         // pmvisual: NWIIU_TEX_MIPS=1 builds a GPU mip chain for textures the
         // guest gave mips (only level 0 is decoded); NWIIU_TEX_SRGB=1 (needs
         // RT_FORMATS) uploads GX2 sRGB-typed (0x400) RGBA8 / BC1-3 data as an
@@ -3052,6 +3183,12 @@ private:
                        uint64_t{value.width} << 32 | value.height,
                        value.format, 2);
         try {
+            if (texture.format == HostFormat::rgba32f) {
+                std::vector<uint8_t> pixels;
+                decode_rgba32f(value, pixels, texture.format);
+                gpu_->upload(texture, pixels);
+                return;
+            }
             if (const auto bc = bc_native_.find(key); bc != bc_native_.end()) {
                 std::vector<std::vector<uint8_t>> levels;
                 if (bc_native_levels(value, bc->second, texture.levels, levels)) {
@@ -3613,6 +3750,10 @@ private:
                 const uint32_t dim = desc_read32(d);
                 // a GPU-written 2D array stays a flat slot (static_array_texture)
                 // unless NWIIU_DEPTH_ARRAY binds its slices as one depth array
+                // Only GPU-backed volume textures have 3D storage. Leave
+                // legacy static uploads on their existing flat shader path.
+                if (dim == 2u && array_on)
+                    return gpu_targets_.contains(rt_face_key(target_key(surface(d)), 0)) ? 2u : 1u;
                 if (dim != kGx2SurfaceDim2DArray) return dim;
                 const bool is_static = static_array_texture(d);
                 return gx2_slot_layer_dim(dim, is_static,
@@ -4310,8 +4451,8 @@ private:
         return found->second;
     }
 
-    WiiUGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
-        const auto key = std::pair{width, height};
+    WiiUGpu::Texture mrt_placeholder(uint32_t width, uint32_t height, unsigned slot) {
+        const auto key = std::tuple{width, height, slot};
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
             found = mrt_placeholders_
@@ -4819,9 +4960,15 @@ private:
                 flightrec::note_fallback(std::string(reason).c_str(),
                                          state.draw_count);
             }
-            if (NWII_CACHED_GETENV("NWIIU_GPU_FALLBACK_TRACE") != nullptr) {
-                static uint32_t reports = 0;
-                if (reports++ < 128) {
+            if (const char* trace = NWII_CACHED_GETENV("NWIIU_GPU_FALLBACK_TRACE")) {
+                // Repeated failures in a loading screen can exhaust the trace
+                // before the first interactive scene. Keep diagnostics bounded.
+                static thread_local uint32_t reports = 0;
+                static thread_local std::set<std::tuple<uint32_t, uint32_t, std::string>> seen;
+                if (reports < 128 && (std::string_view(trace) != "unique" ||
+                        seen.emplace(state.vertex_shader_address, state.pixel_shader_address,
+                                     reason).second)) {
+                    ++reports;
                     std::fprintf(
                         stderr,
                         "GPU-FALLBACK-REASON draw#%llu reason=%.*s "
@@ -5369,9 +5516,9 @@ private:
             // its write mask is zero. Slot 0 is always attached by the host.
             sample_outputs_.push_back(output_key);
             for (unsigned i = 1; i < mrt_plan.count; ++i) {
-                if ((bound >> i) & 1u) {
+                if ((mrt_plan.active >> i) & 1u) {
                     sample_outputs_.push_back(
-                        target_key(surface(state.color_buffers[i].args[0])));
+                        target_key(color_surface(state.color_buffers[i].args[0])));
                 }
             }
             // depth-only draw without a depth attachment draws nothing
@@ -5407,9 +5554,16 @@ private:
         std::vector<WiiUGpu::Texture> sampled;
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
-            if (slot >= state.pixel_texture_addresses.size() ||
-                state.pixel_texture_addresses[slot] == 0) {
-                return fallback("pixel-sampler-address-missing");
+            if (slot >= state.pixel_texture_addresses.size()) {
+                return fallback("pixel-sampler-out-of-range");
+            }
+            // The shader layout includes resources from conditional paths.
+            // Keep the binding index even if the guest never bound this slot.
+            // Like a descriptor with a null image, it reads transparent black.
+            if (state.pixel_texture_addresses[slot] == 0) {
+                sampled.push_back(gpu_null_texture());
+                sample_tags.push_back({slot, TexSource::null_texture, 0});
+                continue;
             }
             TextureView view(texture_view_, state.pixel_bindings.get(
                 slot, state.pixel_texture_addresses[slot]));
@@ -5654,6 +5808,7 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        if (!pending_clears_.contains(software_target)) resolve_rgba8_view(output_key);
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
         if (color_writes && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
@@ -5664,29 +5819,30 @@ private:
         }
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
+            if (visual_trace_active()) {
+                std::fprintf(stderr, "VISCLEAR swap=%llu image=%08X rgba=%g,%g,%g,%g\n",
+                             static_cast<unsigned long long>(swap_count_), output_key[0],
+                             clear->second[0], clear->second[1], clear->second[2], clear->second[3]);
+            }
             gpu_->clear(output, clear->second);
             pending_clears_.erase(clear);
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
         std::vector<WiiUGpu::Texture> mrt_targets;
         if (rt_formats_on_ && mrt_active_on_) {
-            // Only the active buffers are written; an inactive slot below the
-            // highest active one stays attached with a zero write mask (an
-            // unbound one gets a same-size placeholder), higher slots drop.
+            // SDL limits the pass to its smallest attachment. Preserve slot
+            // indices with distinct, output-sized targets for masked holes.
             for (unsigned i = 1; i < mrt_plan.count; ++i) {
-                const auto& buffer = state.color_buffers[i];
-                if (buffer.valid && buffer.args[0] != 0) {
-                    mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
-                    if (((mrt_plan.active >> i) & 1u) != 0) {
-                        surface_cache_.on_gpu_write(
-                            target_key(color_surface(buffer.args[0])), swap_count_,
-                            kRoleColor);
-                        note_gpu_write(color_surface(buffer.args[0]).image, state);
-                    }
-                } else {
-                    mrt_targets.push_back(mrt_placeholder(output.width,
-                                                           output.height));
+                if (((mrt_plan.active >> i) & 1u) == 0) {
+                    mrt_targets.push_back(mrt_placeholder(output.width, output.height, i));
+                    continue;
                 }
+                const auto descriptor = state.color_buffers[i].args[0];
+                resolve_rgba8_view(target_key(color_surface(descriptor)));
+                mrt_targets.push_back(gpu_target_unseeded(descriptor));
+                const auto surface = color_surface(descriptor);
+                surface_cache_.on_gpu_write(target_key(surface), swap_count_, kRoleColor);
+                note_gpu_write(surface.image, state);
             }
         } else if (rt_formats_on_ && color_writes) {
             for (size_t i = 1; i < state.color_buffers.size(); ++i) {
@@ -6475,6 +6631,7 @@ private:
         const auto destination = surface(op.b);
         const auto source_key = target_key(source);
         const auto destination_key = target_key(destination);
+        resolve_rgba8_view(source_key);
         const auto gpu_source = surface_cache_.gpu_source(source_key);
         CopyRequest request;
         request.enabled = gpu_copy_on_;
@@ -7438,6 +7595,7 @@ private:
             return;
         }
         const auto value = surface(descriptor);
+        resolve_rgba8_view(target_key(value));
         if (gpu_copy_on_) {
             flush_gpu_clear(target_key(value));
         }
@@ -10728,7 +10886,8 @@ private:
     SDL_GPUTexture* bound_depth_{};
     // pmfix: F1 NWIIU_MRT_ACTIVE (active colour set), F2 NWIIU_DEPTH_SAMPLE_FIX
     // (depth-as-texture from the current draw's attachment). Both default off.
-    bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
+    bool mrt_active_on_{use_active_mrt(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"),
+                                       rt_formats_on_, raster_on_)};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
@@ -10763,7 +10922,7 @@ private:
     std::vector<Gx2RtKey> sample_outputs_;
     std::map<uint64_t, uint32_t> ps_export_masks_;
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
-    std::map<std::pair<uint32_t, uint32_t>, WiiUGpu::Texture> mrt_placeholders_;
+    std::map<std::tuple<uint32_t, uint32_t, unsigned>, WiiUGpu::Texture> mrt_placeholders_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture>
         depth_only_placeholders_;  // wwhd4 NWIIU_DEPTH_ONLY_PASS
     uint64_t depth_only_passes_{};

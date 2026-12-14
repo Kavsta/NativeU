@@ -71,7 +71,14 @@ void test_pressure_release_frees_all_but_the_last_swaps() {
                   "a wide keep window releases nothing");
 }
 
+void test_many_small_lists_survive_under_byte_budget() {
+    const std::vector<Entry> lists(131072, Entry{0, 512, false});
+    test::require(plan(lists, 1000).erase.empty(),
+                  "small persistent command lists survive an idle collection");
+}
+
 int main() {
+    test_many_small_lists_survive_under_byte_budget();
     test_pressure_release_frees_all_but_the_last_swaps();
     test_idle_lists_release_blocks_but_are_kept();
     test_recent_lists_are_never_touched();

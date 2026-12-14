@@ -4,6 +4,20 @@
 namespace {
 using namespace nwii::runtime;
 
+void test_stale_targets_do_not_limit_pass() {
+    test::require(use_active_mrt(nullptr, true, true), "filter attachments by default");
+    test::require(!use_active_mrt(nullptr, false, true) &&
+                  !use_active_mrt(nullptr, true, false), "legacy paths unchanged");
+    test::require(!use_active_mrt("0", true, true) && use_active_mrt("1", false, false),
+                  "explicit overrides take precedence");
+    // Switching from a six-output pass to a larger one, slots 1..5
+    // remain bound to 32x32 textures but only slot 0 receives RGB.
+    const auto prior = plan_mrt(0x3f, 0x3f, 0x00777777u);
+    const auto next = plan_mrt(0x3f, 0x01, 0x00000007u);
+    test::require(prior.count == 6 && next.count == 1 && next.active == 1 &&
+                  next.write_mask[0] == 7, "drop stale attachments and retain RGB");
+}
+
 void test_active_mask_is_the_three_way_intersection() {
     // bound 0,1,2; shader exports 0,1,2; every nibble non-zero
     test::require(active_color_mask(0x07, 0x07, 0xFFFFFFFFu) == 0x07, "all active");
@@ -219,6 +233,7 @@ void test_rop_blend_word() {
 }
 
 int main() {
+    test_stale_targets_do_not_limit_pass();
     test_r16();
     test_active_mask_is_the_three_way_intersection();
     test_color_control_can_disable_all_color_writes();

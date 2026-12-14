@@ -280,11 +280,13 @@ public:
     Emitter(const char* stage, std::span<const uint8_t> program)
         : stage_(stage), program_(program) {}
 
+    uint32_t cube_index_slots() const { return cube_index_slots_; }
     void set_cube_mask(uint32_t mask) { cube_mask_ = mask; }
     // wwhd2: the layer mask word = cube slots (bits 0-15 with NWIIU_TEX_ARRAY,
     // else all bits) + 2D array slots (bits 16-31, NWIIU_TEX_ARRAY only).
     bool slot_cube(uint32_t resource) const {
         return resource < 32 &&
+               !(latte_layer_volume_bits(cube_mask_, latte_tex_array_enabled()) & (1u << resource)) &&
                ((latte_layer_cube_bits(cube_mask_, latte_tex_array_enabled()) >> resource) & 1u) != 0;
     }
     bool slot_array(uint32_t resource) const {
@@ -1006,6 +1008,15 @@ private:
                 }
                 output << "    }\n";
             };
+            // SET_CUBEMAP_INDEX sets the array element for later samples
+            // on this resource. It does not read a texture or write a GPR.
+            if (opcode == 0x0E && std::string_view(stage_) == "pixel" && resource < 32) {
+                cube_index_slots_ |= 1u << resource;
+                output << "  if (execActive) cubeIndex" << resource << " = "
+                       << selected("R[" + std::to_string(source_gpr) + "]",
+                                   (w2 >> 20) & 7u) << ";\n";
+                continue;
+            }
             if (opcode == 0x07 || opcode == 0x08) { // GET_GRADIENTS_H/V
                 if (std::string_view(stage_) != "pixel") {
                     throw std::runtime_error(
@@ -1184,8 +1195,12 @@ private:
                                           (w2 >> 26) & 7u) + " + 0.5)"
                        : is_array ? selected("R[" + std::to_string(source_gpr) + "]",
                                              (w2 >> 26) & 7u)
-                               : std::string{})
-                   << ")";
+                               : std::string{});
+            // Cubes are stored as groups of six consecutive face layers.
+            if (is_cube && (cube_index_slots_ & (1u << resource))) {
+                output << " + 6.0 * floor(cubeIndex" << resource << " + 0.5)";
+            }
+            output << ")";
             if (opcode == 0x12) {  // SAMPLE_LB: bias = src.w + lod_bias (1.3.3 fixed)
                 int32_t lod_bias = static_cast<int32_t>((w1 >> 21) & 0x7Fu);
                 if (lod_bias >= 64) lod_bias -= 128;
@@ -1272,6 +1287,7 @@ private:
     std::span<const uint8_t> program_;
     uint8_t color_slot_[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     uint32_t cube_mask_{};
+    uint32_t cube_index_slots_{};
     int32_t exec_depth_{};
     uint32_t max_exec_depth_{};
     std::vector<uint32_t> samplers_;
@@ -1393,6 +1409,36 @@ LatteTranslation latte_depth_view_translation() {
     result.fragment_spirv = compile(fragment, shaderc_glsl_fragment_shader, "depth view pixel");
     result.ps_sampler_slots = {0};
     result.cache_key = {0xDE97F1E1D0000001ull, 0xDE97F1E1D0000002ull};
+    return result;
+}
+
+// SDL forbids raw copies between UNORM and sRGB formats. Counteract the
+// automatic hardware decode (reading sRGB) or encode (writing sRGB) so the
+// same guest bytes remain visible through either view. Alpha is always linear.
+LatteTranslation latte_rgba8_view_translation(bool source_srgb) {
+    LatteTranslation result = latte_depth_view_translation();
+    std::string fragment = R"(#version 450
+layout(location=0) in vec4 v0;
+layout(location=0) out vec4 outColor0;
+layout(std140, set=3, binding=0) uniform PsRegs { vec4 c[1]; };
+layout(set=2, binding=0) uniform sampler2D tex0;
+void main() {
+    vec4 pixel = texelFetch(tex0, ivec2(gl_FragCoord.xy), 0);
+    vec3 x = pixel.rgb;
+)";
+    fragment += source_srgb
+        ? R"(    vec3 rgb = mix(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055,
+                   12.92 * x, lessThanEqual(x, vec3(0.0031308)));
+)"
+        : R"(    vec3 rgb = mix(pow((x + 0.055) / 1.055, vec3(2.4)),
+                   x / 12.92, lessThanEqual(x, vec3(0.04045)));
+)";
+    fragment += R"(    outColor0 = vec4(rgb, pixel.a) + c[0] * 0.0;
+}
+)";
+    result.fragment_glsl = fragment;
+    result.fragment_spirv = compile(fragment, shaderc_glsl_fragment_shader, "RGBA8 view");
+    result.cache_key[1] = source_srgb ? 0xDE97F1E1D0000005ull : 0xDE97F1E1D0000006ull;
     return result;
 }
 
@@ -2078,8 +2124,10 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
             (latte_cube_enabled() && slot < 32 &&
              ((latte_layer_cube_bits(cube_mask, array_on) >> slot) & 1u) != 0) ||
             (slot < 16 && ((latte_layer_array_bits(cube_mask, array_on) >> slot) & 1u) != 0);
+        const bool volume = slot < 16 && (latte_layer_volume_bits(cube_mask, array_on) & (1u << slot));
         fragment << "layout(set=2, binding=" << i
-                 << (cube ? ") uniform sampler2DArray tex"
+                 << (volume ? ") uniform sampler3D tex"
+                          : cube ? ") uniform sampler2DArray tex"
                           : ") uniform sampler2D tex")
                  << result.sampler_slots[i] << ";\n";
     }
@@ -2134,6 +2182,10 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
             pixel_body.str(),
             alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2',
             latte_ps_program_hash(ps_program));
+        for (unsigned i = 0; i < 32; ++i) {
+            if (pixel_emitter.cube_index_slots() & (1u << i))
+                fragment << "  float cubeIndex" << i << " = 0.0;\n";
+        }
         fragment << pixel_body.str();
         if (alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2') {
             // NWIIU_ALPHA_TEST=2: declare the uniform only (A/B diagnostic)

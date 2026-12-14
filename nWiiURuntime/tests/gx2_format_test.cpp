@@ -1,4 +1,5 @@
 #include "runtime/gx2_format.h"
+#include "runtime/gx2_rgba32f.h"
 #include "runtime/gx2_sampler.h"
 #include "test_support.h"
 
@@ -17,6 +18,7 @@ void test_format_table() {
     check(0x41A, HostFormat::rgba8_srgb, 4, "0x41A srgb");
     check(0x816, HostFormat::r11g11b10f, 4, "0x816 r11g11b10f");
     check(0x80E, HostFormat::r32f, 4, "0x80E r32f");
+    check(0x823, HostFormat::rgba32f, 16, "0x823 rgba32f");
     check(0x820, HostFormat::rgba16f, 8, "0x820 rgba16f");
     check(0x81F, HostFormat::rgba16f, 8, "0x81F rgba16f");
     check(0x01, HostFormat::r8, 1, "0x01 r8");
@@ -34,6 +36,45 @@ void test_format_table() {
     test::require(unknown && !unknown->exact &&
                       unknown->host == HostFormat::rgba8,
                   "unknown falls back to rgba8");
+}
+
+void test_rgba32f_sample() {
+    constexpr uint32_t base = 0x40000;
+    std::vector<uint8_t> data(32 * 32 * 16), out;
+    const auto read = [&](uint32_t address, std::span<uint8_t> bytes) {
+        test::require(address >= base && address - base <= data.size() - 16 &&
+                          bytes.size() == 16, "RGBA32F read out of range");
+        std::memcpy(bytes.data(), data.data() + (address - base), 16);
+    };
+    // Thin macro tiles, swizzle 1. Vertical neighbours are 16 bytes apart,
+    // horizontal neighbours are 32 bytes apart within an 8x8 microtile.
+    const float texel[4] = {-3.5f, 0.5f, 4.25f, 0.25f};
+    for (size_t offset : {0x110u, 0x120u, 0x200u, 0x2500u})
+        std::memcpy(data.data() + offset, texel, 16);
+    const auto decode = [&](uint32_t map, HostFormat fmt) {
+        decode_gx2_rgba32f(32, 32, 32, 4, 0x100, base, 16384, map, fmt, out, read);
+    };
+    decode(0x00010203u, HostFormat::rgba32f);
+    test::require(out.size() == 16384 && out[0] == 0, "RGBA32F output size");
+    for (size_t index : {32u, 1u, 8u, 512u})
+        test::require(std::memcmp(out.data() + index * 16, texel, 16) == 0,
+                      "RGBA32F detiling preserves float values");
+    decode(0x02000504u, HostFormat::rgba32f);
+    const float mapped[4] = {4.25f, -3.5f, 1.f, 0.f};
+    test::require(std::memcmp(out.data() + 16, mapped, 16) == 0,
+                  "RGBA32F component selectors include float constants");
+    decode(0x02000504u, HostFormat::rgba8);
+    const uint8_t rgba[4] = {0, 128, 255, 64};
+    test::require(out.size() == 4096 && std::memcmp(out.data() + 4, rgba, 4) == 0,
+                  "CPU RGBA32F decode leaves compSel for the caller");
+    bool rejected = false;
+    try {
+        decode_gx2_rgba32f(32, 32, 32, 4, 0, base, 16383, 0x00010203u,
+                           HostFormat::rgba32f, out, read);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    test::require(rejected, "reject a truncated RGBA32F image");
 }
 
 void test_pack_is_zero_for_legacy() {
@@ -220,6 +261,7 @@ int main() {
     test_array_slice_swizzle();
     test_array_slices();
     test_format_table();
+    test_rgba32f_sample();
     test_pack_is_zero_for_legacy();
     test_texel_conversion();
     test_sampler_decode();

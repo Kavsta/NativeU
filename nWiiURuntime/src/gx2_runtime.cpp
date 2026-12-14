@@ -2338,6 +2338,50 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     return true;
 }
 
+void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
+                               uint32_t count) {
+    if (!count || source == destination || recorded_display_lists_.empty()) return;
+
+    // The host commands live outside guest RAM. Engines often record into
+    // a scratch buffer, memcpy the returned byte count into a permanent
+    // allocation, then immediately overwrite the scratch list. Take a deep
+    // copy before invalidating the destination (memmove can overlap).
+    // Never transfer ownership of a replay block or an in-flight fence.
+    std::optional<RecordedDisplayList> copy;
+    if (const auto it = recorded_display_lists_.find(source);
+        it != recorded_display_lists_.end() && it->second.size == count) {
+        copy.emplace(it->second);
+        copy->capacity = count;
+        copy->replay_address = 0;
+        copy->replay_capacity = 0;
+        copy->live_barrier = 0;
+        copy->last_used = state_.swap_count;
+    }
+
+    // A replacement may also be raw PM4. Drop overwritten metadata so the
+    // normal packet decoder sees it instead of stale HLE commands. Visit
+    // only the affected address range, never scan the entire list table.
+    auto it = recorded_display_lists_.lower_bound(destination);
+    if (it != recorded_display_lists_.begin()) {
+        const auto prior = std::prev(it);
+        if (uint64_t{prior->first} + prior->second.size > destination) it = prior;
+    }
+    const uint64_t end = uint64_t{destination} + count;
+    while (it != recorded_display_lists_.end() && it->first < end) {
+        if (std::find(active_replay_lists_.begin(), active_replay_lists_.end(),
+                      it->first) != active_replay_lists_.end()) {
+            ++it;
+            continue;
+        }
+        release_replay_block(it->second.replay_address, it->second.replay_capacity);
+        it = recorded_display_lists_.erase(it);
+    }
+    if (copy) {
+        recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
+        retire_stale_display_lists();
+    }
+}
+
 bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) const {
     const auto contains = [=](uint32_t pointer) {
         return capacity != 0 && pointer != 0 &&
@@ -2517,9 +2561,11 @@ void Gx2Runtime::retire_stale_display_lists() {
             std::find(active_replay_lists_.begin(), active_replay_lists_.end(), it->first) !=
                 active_replay_lists_.end()) continue;
         lists.push_back(it);
+        // Many small lists can cost more in host bookkeeping than payloads.
+        constexpr size_t entry_bytes = sizeof(*it) + 4 * sizeof(void*);
         entries.push_back({it->second.last_used,
-                           uint64_t{it->second.payload_size} +
-                               it->second.commands.size() *
+                           entry_bytes + uint64_t{it->second.payload_size} +
+                               it->second.commands.capacity() *
                                    sizeof(RecordedDisplayListCommand),
                            it->second.replay_capacity != 0});
     }

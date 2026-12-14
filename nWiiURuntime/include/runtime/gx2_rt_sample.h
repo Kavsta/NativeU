@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <span>
 #include <tuple>
@@ -17,9 +18,15 @@ namespace nwii::runtime {
 // the guest CPU reads the memory. This header holds the decision so it can
 // be unit tested without a GPU device.
 
-// image, width, height, format, image_size, tile mode, swizzle, pitch
-using Gx2RtKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-                            uint32_t, uint32_t, uint32_t>;
+// image, width, height, format, image_size, tile mode, swizzle, pitch,
+// colour slice + 1 (zero for a whole image). Padded mip storage need not
+// divide evenly into faces, so do not invent a per-face guest byte address.
+using Gx2RtKey = std::array<uint32_t, 9>;
+
+constexpr Gx2RtKey rt_face_key(Gx2RtKey surface, uint32_t face) {
+    surface[8] = face + 1;
+    return surface;
+}
 
 enum class RtSamplePath : uint8_t {
     // legacy: CPU download + upload into the per-key snapshot texture
@@ -41,7 +48,7 @@ constexpr bool rt_same_backing(const Gx2RtKey& target, const Gx2RtKey& view) {
            std::get<4>(target) == std::get<4>(view) &&
            std::get<5>(target) == std::get<5>(view) &&
            std::get<6>(target) == std::get<6>(view) &&
-           std::get<7>(target) == std::get<7>(view);
+           std::get<7>(target) == std::get<7>(view) && target[8] == view[8];
 }
 
 // Visit, in key order, the entries of a map keyed by Gx2RtKey that share the

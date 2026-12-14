@@ -8,6 +8,7 @@
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
+#include "runtime/gx2_texture_extent.h"
 #include "runtime/res_scale.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/sdl_draw_bindings.h"
@@ -591,14 +592,19 @@ public:
         return result;
     }
 
-    // pmfix2 NWIIU_CUBE: `layers` RGBA8 images of width x height (layer-major
-    // in `pixels`) as a 2D array texture; mips generated on the GPU.
+    // An empty span seeds every layer from the same zeroed transfer slice.
+    // GPU-backed views then overwrite the slices that have guest writes.
     Texture create_texture_array(uint32_t width, uint32_t height, uint32_t layers,
                                  std::span<const uint8_t> pixels,
                                  uint32_t levels = 1,
-                                 HostFormat format = HostFormat::rgba8) {
+                                 HostFormat format = HostFormat::rgba8, bool volume = false) {
+        if (!valid_layered_upload(width, height, layers, texel_bytes(format), volume))
+            throw std::invalid_argument("invalid GPU layered texture extent");
+        const size_t layer_bytes = static_cast<size_t>(width) * height * texel_bytes(format);
+        if (!pixels.empty() && pixels.size() != layer_bytes * layers)
+            throw std::invalid_argument("incomplete GPU layered texture upload");
         SDL_GPUTextureCreateInfo info{};
-        info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+        info.type = volume ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D_ARRAY;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
@@ -624,22 +630,22 @@ public:
         Texture result{texture, width, height, format,
                        static_cast<uint8_t>(levels)};
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
-                                         pixels.size());
+                                         pixels.empty() ? layer_bytes : pixels.size());
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
         if (mapped == nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, transfer);
             fail("SDL_MapGPUTransferBuffer array");
         }
-        std::memcpy(mapped, pixels.data(), pixels.size());
+        if (pixels.empty()) std::memset(mapped, 0, layer_bytes);
+        else std::memcpy(mapped, pixels.data(), pixels.size());
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         auto* command = command_buffer();
         auto* copy = SDL_BeginGPUCopyPass(command);
-        const size_t layer_bytes = static_cast<size_t>(width) * height * 4;
         for (uint32_t layer = 0; layer < layers; ++layer) {
             const SDL_GPUTextureTransferInfo source{
-                transfer, static_cast<uint32_t>(layer_bytes * layer), width, height};
+                transfer, pixels.empty() ? 0u : static_cast<uint32_t>(layer_bytes * layer), width, height};
             const SDL_GPUTextureRegion destination{
-                texture, 0, layer, 0, 0, 0, width, height, 1};
+                texture, 0, volume ? 0u : layer, 0, 0, volume ? layer : 0u, width, height, 1};
             SDL_UploadToGPUTexture(copy, &source, &destination, false);
         }
         SDL_EndGPUCopyPass(copy);
@@ -656,7 +662,7 @@ public:
     // CPU round trip; the queue orders it before the following draw.
     void copy(Texture source, Texture destination,
               stream::CopyWhy why = stream::CopyWhy::unknown,
-              uint32_t dst_layer = 0) {
+              uint32_t dst_layer = 0, uint32_t dst_mip = 0) {
         if (source.scale != destination.scale) {
             // pmload: a scaled and an unscaled target never share a region copy
             // (the allowlist is by size, so same-size copies match).
@@ -664,16 +670,21 @@ public:
                          source.scale, destination.scale);
             return;
         }
-        const uint32_t cw = std::min(source.width, destination.width) * source.scale;
-        const uint32_t ch = std::min(source.height, destination.height) * source.scale;
+        if (dst_mip >= destination.levels || dst_mip >= 32) {
+            throw std::runtime_error("GPU copy destination mip out of range");
+        }
+        const uint32_t cw = std::min(source.width * source.scale,
+                                     std::max(1u, (destination.width * destination.scale) >> dst_mip));
+        const uint32_t ch = std::min(source.height * source.scale,
+                                     std::max(1u, (destination.height * destination.scale) >> dst_mip));
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
-            if (dst_layer == 0 && copy_dedup_on() &&
+            if (dst_layer == 0 && dst_mip == 0 && copy_dedup_on() &&
                 stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch, copy_dedup_ds())) {
                 ++copy_dedup_skipped_;
                 return;
             }
-            stream_.add_copy(source.handle, destination.handle, cw, ch, why, dst_layer);
+            stream_.add_copy(source.handle, destination.handle, cw, ch, why, dst_layer, dst_mip);
             maybe_full();
             return;
         }
@@ -682,7 +693,9 @@ public:
         auto* command = command_buffer();
         auto* pass = SDL_BeginGPUCopyPass(command);
         const SDL_GPUTextureLocation from{source.handle, 0, 0, 0, 0, 0};
-        const SDL_GPUTextureLocation to{destination.handle, 0, dst_layer, 0, 0, 0};
+        const bool volume = why == stream::CopyWhy::volume_slice;
+        const SDL_GPUTextureLocation to{destination.handle, dst_mip, volume ? 0u : dst_layer,
+                                        0, 0, volume ? dst_layer : 0u};
         SDL_CopyGPUTextureToTexture(pass, &from, &to, cw, ch, 1, false);
         SDL_EndGPUCopyPass(pass);
         submit(command);
@@ -1528,7 +1541,9 @@ public:
                 const SDL_GPUTextureLocation to{
                     const_cast<SDL_GPUTexture*>(
                         static_cast<const SDL_GPUTexture*>(step.other)),
-                    0, step.copy_dst_layer, 0, 0, 0};
+                    step.copy_dst_mip,
+                    step.copy_why == stream::CopyWhy::volume_slice ? 0u : step.copy_dst_layer,
+                    0, 0, step.copy_why == stream::CopyWhy::volume_slice ? step.copy_dst_layer : 0u};
                 SDL_CopyGPUTextureToTexture(cp, &from, &to, step.copy_w,
                                             step.copy_h, 1, false);
                 SDL_EndGPUCopyPass(cp);

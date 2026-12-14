@@ -536,6 +536,10 @@ add_executable(cafe_padscore_test tests/cafe_padscore_test.cpp)
 target_link_libraries(cafe_padscore_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_padscore_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_padscore_test COMMAND cafe_padscore_test)
+file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/vpad-motion.txt" CONTENT "0 ROT:-90:0:0 1\n")
+add_test(NAME cafe_pad_motion_test COMMAND cafe_padscore_test --motion)
+set_tests_properties(cafe_pad_motion_test PROPERTIES ENVIRONMENT
+    "NWIIU_PAD_SCRIPT_ONLY=1;NWIIU_PAD_SCRIPT=${CMAKE_CURRENT_BINARY_DIR}/vpad-motion.txt")
 
 # tphdgfx NWIIU_KPAD_PRO: Pro Controller on KPAD / WPAD channel 0 (all modes via the test override)
 add_executable(kpad_pro_test tests/kpad_pro_test.cpp)

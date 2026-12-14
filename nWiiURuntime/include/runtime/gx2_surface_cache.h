@@ -32,6 +32,7 @@ struct SurfaceState {
     bool guest_valid{true};
     bool gpu_valid{false};
     uint64_t last_render_swap{0};
+    uint64_t write_order{0};
     uint8_t roles{0};
     uint64_t signature{0};
 };
@@ -59,7 +60,34 @@ public:
         entry.gpu_valid = true;
         entry.guest_valid = false;
         entry.last_render_swap = swap;
+        entry.write_order = ++write_order_;
         entry.roles |= role;
+    }
+
+    // The same RGBA8 allocation may be rendered through either the UNORM
+    // or sRGB view. Only the encoding changes. Ordering within a swap matters.
+    std::optional<Gx2RtKey> newer_rgba8_view(Gx2RtKey key) const {
+        const auto format = std::get<3>(key);
+        if ((format != 0x1A && format != 0x41A) || !std::get<0>(key)) return {};
+        auto other = key;
+        std::get<3>(other) ^= 0x400u;
+        const auto* src = find(other);
+        if (!src || !src->gpu_valid) return {};
+        const auto* dst = find(key);
+        if (dst && dst->write_order >= src->write_order) return {};
+        return other;
+    }
+
+    // Resolving a format view preserves the content generation. Counting it
+    // as a new write would trigger a redundant copy in the reverse direction.
+    void on_view_resolve(const Gx2RtKey& dst, const Gx2RtKey& src) {
+        const auto& from = entries_.at(src);
+        auto& to = entries_[dst];
+        to.write_order = from.write_order;
+        to.last_render_swap = from.last_render_swap;
+        to.gpu_valid = true;
+        to.guest_valid = from.guest_valid;
+        to.roles |= kRoleSampled;
     }
 
     // The GPU contents were written back to guest RAM.
@@ -118,6 +146,7 @@ public:
     }
 
 private:
+    uint64_t write_order_{};
     std::map<Gx2RtKey, SurfaceState> entries_;
 };
 

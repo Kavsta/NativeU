@@ -3847,12 +3847,13 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "coreinit", "OSBlockMove",
-        [this](CPUContext& cpu, GuestMemory& memory) {
+        [&runtime](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
             }
@@ -3871,6 +3872,7 @@ runtime.register_handler(
                                   memory.read8(source + index, cpu.pc), cpu.pc);
                 }
             }
+            runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });
@@ -5422,12 +5424,13 @@ runtime.register_handler(
     }
     runtime.register_handler(
         "coreinit", "memmove",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [&runtime](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
             }
@@ -5455,17 +5458,19 @@ runtime.register_handler(
                     copied += amount;
                 }
             }
+            runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "memcpy",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [&runtime](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
             if (memcpy_fast_on() &&
                 memory.move_bytes(destination, source, count, cpu.pc)) {
+                runtime.gx2().on_guest_copy(destination, source, count);
                 cpu.gpr[3] = destination;
                 return HleAction::return_to_lr;
             }
@@ -5481,6 +5486,7 @@ runtime.register_handler(
                 memory.write_bytes(destination + copied, chunk, cpu.pc);
                 copied += amount;
             }
+            runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });

@@ -76,7 +76,7 @@ constexpr Gx2RtKey rt_mip_key(const Gx2RtKey& base, uint32_t level, uint32_t lev
             std::get<4>(base),
             std::get<5>(base),
             std::get<6>(base),
-            std::get<7>(base)};
+            std::get<7>(base), base[8]};
 }
 
 }  // namespace nwii::runtime
