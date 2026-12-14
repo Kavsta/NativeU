@@ -26,7 +26,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | **The Legend of Zelda: The Wind Waker HD** · EU v0 | Opening | The profile author reached the Outset opening, HUD and initial control. Some text shows placeholder glyphs. Leaving the house remains unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · EU v81 | Opening | The profile author reached controller selection, name entry and the opening cutscene. Some tall grass is missing. |
 | **The Legend of Zelda: Twilight Princess HD** · USA v81 | Opening | A separate local preview reached controller selection, name entry and the opening scene. The US profile is not bundled. |
-| **Nintendo Land** · USA v32 | Opening | A [diagnostic run](nintendo-land.md) completed plaza training with scripted GamePad input, ascended Central Tower and reached the attraction tour. No attraction gameplay verified yet. |
+| **Nintendo Land** · USA v32 | Gameplay | A [private diagnostic run](nintendo-land.md) cleared two gates in Yoshi’s Fruit Cart with scripted GamePad input and returned to the plaza. Mii portraits and some lobby graphics still render incorrectly. Other attractions remain unverified. |
 
 ### Choosing a Wii U build
 

@@ -269,6 +269,9 @@ FAST_DEFAULTS = {
         SCAN_ASYNC SCAN_COPY_FAST GX2_LEAN DL_ARENA_FAST TEX_COMP_FAST
         TEX_UPLOAD_BATCH TEX_PRELOAD FS_READ_BULK MEMCPY_FAST SHADER_PREWARM
     """.split(), "1"),
+    # A shadow pass can leave a smaller, masked colour attachment bound.
+    # Size it from depth and respect the guest bias in its own format's units.
+    "DEPTH_ONLY_PASS": "1", "POLY_OFFSET": "2",
     "NATIVE_CHAIN": "2", "GPU_BATCH": "2", "BATCH_FLUSH": "128",
     "TEX_PRELOAD_MB": "8", "TEX_PRELOAD_THREADS": "4", "SHADER_PREWARM_THREADS": "auto",
 }
