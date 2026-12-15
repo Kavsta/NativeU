@@ -4243,6 +4243,7 @@ runtime.register_handler(
             for (uint32_t offset = 0; offset < abi::kOsThreadSize; ++offset) {
                 memory.write8(thread + offset, 0, cpu.pc);
             }
+            thread_exception_callbacks_.erase(thread);
             abi::write_u64(memory_, thread, abi::kOsContextTagOffset,
                            abi::kOsContextTag, cpu.pc);
             abi::write_u32(memory_, thread,
@@ -4550,6 +4551,29 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "coreinit", "OSIsEnabledOverlayArena",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = overlay_arena_enabled_;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSEnableOverlayArena",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            // Foreground-only runtime. The AV argument in r3 requires no
+            // handover. Back the guest range sparsely, once per process.
+            constexpr uint32_t base = 0xA0000000u;
+            constexpr uint32_t size = 448u * 1024 * 1024;
+            memory.validate_range(cpu.gpr[4], 4, cpu.pc, MemoryAccess::write);
+            memory.validate_range(cpu.gpr[5], 4, cpu.pc, MemoryAccess::write);
+            if (!overlay_arena_enabled_) {
+                memory.map(base, size, {true, true, false});
+                overlay_arena_enabled_ = true;
+            }
+            memory.write32(cpu.gpr[4], base, cpu.pc);
+            memory.write32(cpu.gpr[5], size, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "OSGetMemBound",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t type = cpu.gpr[3];
@@ -4608,6 +4632,12 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         });
     register_capture_policy(runtime);
+    runtime.register_handler(
+        "coreinit", "OSGetSecurityLevel",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0; // OS_SECURITY_LEVEL_PROD
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "coreinit", "OSIsDebuggerPresent",
         [](CPUContext& cpu, GuestMemory&) {
@@ -5022,16 +5052,15 @@ runtime.register_handler(
             validate_range(rendezvous, 0x0C, cpu.pc, MemoryAccess::write);
             abi::write_u32(memory_, rendezvous,
                            machine_->current_core_id() * 4, 1, cpu.pc);
-            bool complete = true;
+            uint32_t arrivals = 0;
             for (uint32_t core = 0; core < 3; ++core) {
-                if ((core_mask & (1u << core)) != 0 &&
-                    abi::read_u32(memory_, rendezvous, core * 4, cpu.pc) == 0) {
-                    complete = false;
-                }
+                if (abi::read_u32(memory_, rendezvous, core * 4, cpu.pc))
+                    arrivals |= 1u << core;
             }
+            const bool complete = (core_mask & 7u & ~arrivals) == 0;
+            const bool released = machine_->release_rendezvous(rendezvous, arrivals);
             static uint32_t rendezvous_trace_count = 0;
             if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
-                rendezvous == 0x10165D44u &&
                 rendezvous_trace_count++ < 32) {
                 std::fprintf(stderr,
                              "RENDEZVOUS address=%08X thread=%08X pc=%08X lr=%08X core=%u mask=%02X slots=%u,%u,%u complete=%u\n",
@@ -5047,8 +5076,11 @@ runtime.register_handler(
                 machine_->block_current(rendezvous);
                 return HleAction::reschedule;
             }
-            machine_->wake_waiters(rendezvous);
             cpu.gpr[3] = 1;
+            if (released) {
+                cpu.pc = cpu.lr;
+                return HleAction::reschedule;
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5155,21 +5187,49 @@ runtime.register_handler(
         return lock_fast_mutex(cpu.gpr[3], cpu);
     });
     runtime.register_handler(
+        "coreinit", "OSFastMutex_TryLock",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto address = cpu.gpr[3];
+            const auto owner = fast_mutex(address, cpu.pc).owner;
+            if (owner && machine_ && owner != machine_->current_thread_address()) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            const auto action = lock_fast_mutex(address, cpu);
+            cpu.gpr[3] = 1;
+            return action;
+        });
+    runtime.register_handler(
         "coreinit", "OSTryLockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
             return try_lock_mutex(cpu.gpr[3], cpu);
         });
+    // Both APIs replace registrations. The original form uses the current
+    // thread and core. Setting all cores returns the calling core's old value.
+    auto set_exception = [this](CPUContext& cpu, uint32_t mode, uint32_t type,
+                                uint32_t callback) {
+        if (mode < 1 || mode > 4 || type >= global_exception_callbacks_.size()) {
+            fault("invalid exception mode or type", type, 4, cpu.pc);
+        }
+        const uint32_t core = machine_ ? machine_->current_core_id() : kCafeMainCore;
+        const uint32_t thread = machine_ ? machine_->current_thread_address() : 0;
+        auto& table = (mode == 1 || mode == 3) ? thread_exception_callbacks_[thread]
+                                               : global_exception_callbacks_;
+        auto& slots = table[type];
+        cpu.gpr[3] = slots.at(core);
+        if (mode >= 3) slots.fill(callback);
+        else slots[core] = callback;
+        return HleAction::return_to_lr;
+    };
     runtime.register_handler(
         "coreinit", "OSSetExceptionCallback",
-        [this](CPUContext& cpu, GuestMemory&) {
-            const uint32_t type = cpu.gpr[3];
-            if (type >= exception_callbacks_.size()) {
-                fault("invalid exception type", type, 4, cpu.pc);
-            }
-            const uint32_t previous = exception_callbacks_[type];
-            exception_callbacks_[type] = cpu.gpr[4];
-            cpu.gpr[3] = previous;
-            return HleAction::return_to_lr;
+        [set_exception](CPUContext& cpu, GuestMemory&) {
+            return set_exception(cpu, 1, cpu.gpr[3], cpu.gpr[4]);
+        });
+    runtime.register_handler(
+        "coreinit", "OSSetExceptionCallbackEx",
+        [set_exception](CPUContext& cpu, GuestMemory&) {
+            return set_exception(cpu, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
         });
     runtime.register_handler(
         "coreinit", "OSUnlockMutex",
@@ -5277,6 +5337,26 @@ runtime.register_handler(
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
+    // This runtime loads its executable from a host image. It has no Cafe
+    // dynamic loader heaps to measure. Fail the optional query without
+    // touching the output buffer or reporting invented allocation counters.
+    runtime.register_handler(
+        "coreinit", "OSDynLoad_GetLoaderHeapStatistics",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t out = cpu.gpr[3];
+            if (!out) {
+                cpu.gpr[3] = 0xBAD1002Du; // NULL_LOADER_MEM_INFO
+            } else {
+                try {
+                    memory.validate_range(out, 6 * sizeof(uint32_t), cpu.pc,
+                                          MemoryAccess::write);
+                    cpu.gpr[3] = 0xBAD10001u; // UNKNOWN
+                } catch (const GuestFault&) {
+                    cpu.gpr[3] = 0xBAD1002Cu; // LOADER_MEM_INFO_BAD_PTR
+                }
+            }
+            return HleAction::return_to_lr;
+        });
     // STOP list: no Cemu/WWHD implementation or needs guest-context /
     // guest-callback machinery this runtime does not have.
     for (const auto& [symbol, why] :
@@ -5285,9 +5365,7 @@ runtime.register_handler(
               "needs a guest visitor callback loop over the used-block chain"},
           {"OSSaveContext", "setjmp-like CPU context capture"},
           {"OSLoadContext", "CPU context restore"},
-          {"OSSwitchStack", "stack switch with a guest call"},
-          {"OSDynLoad_GetLoaderHeapStatistics",
-           "no reference implementation"}}) {
+          {"OSSwitchStack", "stack switch with a guest call"}}) {
         runtime.register_handler(
             "coreinit", symbol,
             [symbol = std::string(symbol), why = std::string(why)](

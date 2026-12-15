@@ -419,6 +419,18 @@ inline void subfe(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool r
     }
     cpu.pc += 4;
 }
+inline void subfme(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc) {
+    const uint32_t a = cpu.gpr[ra];
+    const bool carry_in = (cpu.xer & kXerCa) != 0;
+    // ~RA + (-1) + CA. Preserve the carry even when (-1) + CA wraps.
+    const uint64_t result = static_cast<uint64_t>(~a) + 0xffffffffu + carry_in;
+    cpu.gpr[rt] = static_cast<uint32_t>(result);
+    set_ca(cpu, (result >> 32) != 0);
+    if (oe) set_ov(cpu, !carry_in && a == 0x7fffffffu);
+    if (rc) set_integer_cr(cpu, 0, cpu.gpr[rt]);
+    cpu.pc += 4;
+}
+
 inline void subfze(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc) {
     const uint32_t a = cpu.gpr[ra];
     const bool carry_in = (cpu.xer & kXerCa) != 0;
@@ -1173,6 +1185,28 @@ inline void lfdu(CPUContext& cpu, GuestMemory& memory, uint32_t frt,
     require_update_form(cpu, frt, ra, false);
 
     const uint32_t address = effective_address(cpu, ra, displacement);
+    cpu.fpr[frt][0] = memory.read64(address, cpu.pc);
+    cpu.gpr[ra] = address;
+    cpu.pc += 4;
+}
+inline void stfdux(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
+                  uint32_t ra, uint32_t rb) {
+    require_update_form(cpu, frs, ra, false);
+    const uint32_t address = indexed_address(cpu, ra, rb);
+    memory.write64(address, cpu.fpr[frs][0], cpu.pc);
+    cpu.gpr[ra] = address;
+    cpu.pc += 4;
+}
+inline void stfdx(CPUContext& cpu, GuestMemory& memory, uint32_t frs,
+                  uint32_t ra, uint32_t rb) {
+    const uint32_t address = indexed_address(cpu, ra, rb);
+    memory.write64(address, cpu.fpr[frs][0], cpu.pc);
+    cpu.pc += 4;
+}
+inline void lfdux(CPUContext& cpu, GuestMemory& memory, uint32_t frt,
+                  uint32_t ra, uint32_t rb) {
+    require_update_form(cpu, frt, ra, false);
+    const uint32_t address = indexed_address(cpu, ra, rb);
     cpu.fpr[frt][0] = memory.read64(address, cpu.pc);
     cpu.gpr[ra] = address;
     cpu.pc += 4;

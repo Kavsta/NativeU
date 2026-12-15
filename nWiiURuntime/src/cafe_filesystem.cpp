@@ -2132,6 +2132,22 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         return result;
     });
 
+    bind("nn_save", "SAVEMakeDir", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask))
+            return *failure;
+        const auto path = guest_string(cpu.gpr[6], kPathLimit, cpu.pc);
+        if (!path) return finish(client, kErrorInvalidPath, mask);
+        int32_t detail{};
+        const auto resolved = resolve_save(static_cast<uint8_t>(cpu.gpr[5]), *path, true, detail);
+        if (!resolved) return finish(client, detail, mask);
+        std::error_code error;
+        if (!std::filesystem::create_directory(resolved->path, error))
+            return finish(client, error ? error_from_code(error) : kErrorExists, mask);
+        return success(client);
+    });
+
     // tphd-hle: SAVERemove (nn_save): delete a file or empty directory in the
     // writable save slot (client r3, block r4, slot r5, path r6, mask r7).
     bind("nn_save", "SAVERemove", [this](CPUContext& cpu) {

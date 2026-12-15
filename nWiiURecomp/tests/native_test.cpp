@@ -15,6 +15,7 @@
 #include <string>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -630,6 +631,12 @@ void test_rejections() {
         ReservedCase{x_form(31, 8, 9, 8, 597), false},
         ReservedCase{x_form(31, 31, 1, 12, 597), false},
         ReservedCase{x_form(31, 4, 4, 11, 522), false},
+        ReservedCase{x_form(31, 3, 0, 3, 631), false},
+        ReservedCase{x_form(31, 3, 1, 2, 631, true), false},
+        ReservedCase{x_form(31, 3, 0, 3, 759), false},
+        ReservedCase{x_form(31, 3, 1, 2, 759, true), false},
+        ReservedCase{x_form(31, 3, 1, 2, 727, true), false},
+        ReservedCase{x_form(31, 3, 4, 1, 232), false},
         ReservedCase{x_form(31, 3, 3, 1, 202), false},
         ReservedCase{x_form(31, 3, 3, 1, 714), false},
         ReservedCase{x_form(31, 6, 0, 1, 200, true), false},
@@ -1306,6 +1313,11 @@ void test_startup_surface_generation() {
         Case{d_form(52, 3, 4, 0), "::stfs(", false},
         Case{d_form(54, 3, 4, 0), "::stfd(", false},
         Case{uint32_t{0xDDA904E8}, "::stfdu(", false},
+        Case{x_form(31, 3, 4, 5, 631), "::lfdux(", false},
+        Case{x_form(31, 3, 4, 5, 727), "::stfdx(", false},
+        Case{x_form(31, 3, 4, 5, 759), "::stfdux(", false},
+        Case{x_form(31, 3, 4, 0, 232), "::subfme(", false},
+        Case{x_form(31, 3, 4, 0, 744, true), "::subfme(", false},
         Case{x_form(59, 3, 4, 5, 20), "::fsubs(", false},
         Case{a_form(59, 3, 4, 5, 0, 18), "::fdivs(", false},
         Case{a_form(59, 3, 4, 5, 0, 21), "::fadds(", false},
@@ -1410,6 +1422,42 @@ void test_startup_surface_generation() {
             generate_native_function("surface", kProgramAddress, program, {});
         test::require(generated.find(test_case.helper) != std::string::npos,
                       "listed startup form emits native semantics");
+    }
+
+    const auto emission = [](uint32_t word) {
+        return generate_native_function(
+            "indexed_or_carry_form", kProgramAddress,
+            std::array<uint32_t, 2>{word, 0x4E800020}, {});
+    };
+    test::require(
+        emission(x_form(31, 6, 4, 5, 631)).find(
+            "nwii::runtime::ppc::lfdux(cpu, memory, 6, 4, 5);") !=
+            std::string::npos,
+        "lfdux emission preserves FRT, RA, and RB");
+    test::require(
+        emission(x_form(31, 6, 4, 5, 727)).find(
+            "nwii::runtime::ppc::stfdx(cpu, memory, 6, 4, 5);") !=
+            std::string::npos,
+        "stfdx emission preserves FRS, RA, and RB");
+    test::require(
+        emission(x_form(31, 6, 4, 5, 759)).find(
+            "nwii::runtime::ppc::stfdux(cpu, memory, 6, 4, 5);") !=
+            std::string::npos,
+        "stfdux emission preserves FRS, RA, and RB");
+    for (const auto& [xo, rc, expected] :
+         std::array<std::tuple<uint32_t, bool, std::string_view>, 4>{
+             std::tuple{232u, false,
+                        "nwii::runtime::ppc::subfme(cpu, 3, 4, false, false);"},
+             std::tuple{232u, true,
+                        "nwii::runtime::ppc::subfme(cpu, 3, 4, false, true);"},
+             std::tuple{744u, false,
+                        "nwii::runtime::ppc::subfme(cpu, 3, 4, true, false);"},
+             std::tuple{744u, true,
+                        "nwii::runtime::ppc::subfme(cpu, 3, 4, true, true);"}}) {
+        test::require(
+            emission(x_form(31, 3, 4, 0, xo, rc)).find(expected) !=
+                std::string::npos,
+            "subfme emission carries OE and Rc independently");
     }
 
     const auto conditional = generate_native_function(

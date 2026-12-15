@@ -114,6 +114,7 @@ private:
     uint64_t audio_generation_{};
     std::array<uint32_t, 64> app_frame_callbacks_{};
     uint32_t frame_callback_{};
+    uint32_t exceed_callback_{};
     uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};

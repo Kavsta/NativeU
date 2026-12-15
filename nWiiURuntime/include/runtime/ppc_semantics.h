@@ -53,6 +53,7 @@ void mfcr(CPUContext& cpu, uint32_t rt);
 void subf(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void subfc(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void subfe(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
+void subfme(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc);
 void subfze(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc);
 void neg(CPUContext& cpu, uint32_t rt, uint32_t ra, bool rc);
 void cntlzw(CPUContext& cpu, uint32_t ra, uint32_t rs, bool rc);
@@ -165,6 +166,12 @@ void stfiwx(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
 void stfsx(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
            uint32_t rb);
 void lfsx(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
+          uint32_t rb);
+void lfdux(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
+          uint32_t rb);
+void stfdx(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
+          uint32_t rb);
+void stfdux(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
           uint32_t rb);
 void lfdx(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
           uint32_t rb);

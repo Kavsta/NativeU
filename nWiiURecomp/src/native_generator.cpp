@@ -295,6 +295,8 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
                 return;
             }
             break;
+        case 232:
+        case 744:
         case 200:
         case 712:
         case 202:
@@ -317,11 +319,12 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
                 return;
             }
             break;
-case 599:
-    if (!instruction.rc()) {
-        return;
-    }
-    break;
+        case 599:
+        case 727:
+            if (!instruction.rc()) return;
+            break;
+        case 631:
+        case 759:
         case 567:
             if (!instruction.rc() && instruction.ra() != 0) {
                 return;
@@ -728,11 +731,17 @@ void emit_instruction(std::ostringstream& output, bool paired,
                    << instruction.ra() << ", " << instruction.rb()
                    << ");\n";
             return;
-case 599:
-    output << "    nwii::runtime::ppc::lfdx(cpu, memory, "
-           << instruction.rt() << ", " << instruction.ra() << ", "
-           << instruction.rb() << ");\n";
-    return;
+        case 599:
+        case 631:
+        case 727:
+        case 759:
+            output << "    nwii::runtime::ppc::"
+                   << (xo == 599 ? "lfdx" : xo == 631 ? "lfdux"
+                       : xo == 727 ? "stfdx" : "stfdux")
+                   << "(cpu, memory, " << instruction.rt() << ", "
+                   << instruction.ra() << ", " << instruction.rb()
+                   << ");\n";
+            return;
         case 20:
         case 119:
         case 375:
@@ -796,6 +805,13 @@ case 599:
                    << "(cpu, memory, " << instruction.rt() << ", "
                    << instruction.ra() << ", " << instruction.rb()
                    << ");\n";
+            return;
+        case 232:
+        case 744:
+            output << "    nwii::runtime::ppc::subfme(cpu, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << boolean(xo == 744) << ", "
+                   << boolean(instruction.rc()) << ");\n";
             return;
         case 200:
         case 712:

@@ -480,6 +480,9 @@ void Executor::step(CPUContext& cpu) {
         case 311:
         case 535:
         case 567:
+        case 631:
+        case 727:
+        case 759:
         case 599:
         case 55:
         case 183:
@@ -517,6 +520,8 @@ void Executor::step(CPUContext& cpu) {
         case 136:
         case 138:
         case 412:
+        case 232:
+        case 744:
         case 200:
         case 712:
         case 202:
@@ -549,7 +554,7 @@ void Executor::step(CPUContext& cpu) {
             unsupported(pc, "reserved opcode-31 RB field");
         }
         if ((xo == 200 || xo == 202 || xo == 712 || xo == 714 ||
-             xo == 234 || xo == 746) &&
+             xo == 232 || xo == 744 || xo == 234 || xo == 746) &&
             instruction.rb() != 0) {
             unsupported(pc, "reserved zero-operand RB field");
         }
@@ -561,14 +566,14 @@ void Executor::step(CPUContext& cpu) {
             (instruction.ra() == 0 || instruction.ra() == instruction.rt())) {
             unsupported(pc, "reserved update load form");
         }
-        if (xo == 567 && instruction.ra() == 0) {
+        if ((xo == 567 || xo == 631) && instruction.ra() == 0) {
             unsupported(pc, "reserved update load form");
         }
         if (xo == 55 &&
             (instruction.ra() == 0 || instruction.ra() == instruction.rt())) {
             unsupported(pc, "reserved update load form");
         }
-        if ((xo == 183 || xo == 695) && instruction.ra() == 0) {
+        if ((xo == 183 || xo == 695 || xo == 759) && instruction.ra() == 0) {
             unsupported(pc, "reserved update store form");
         }
         if ((xo == 119 || xo == 375) &&
@@ -885,6 +890,18 @@ void Executor::step(CPUContext& cpu) {
                        instruction.rb());
             return;
 
+        case 631:
+            ppc::lfdux(cpu, image_.memory, instruction.rt(), instruction.ra(),
+                      instruction.rb());
+            return;
+        case 727:
+            ppc::stfdx(cpu, image_.memory, instruction.rs(), instruction.ra(),
+                      instruction.rb());
+            return;
+        case 759:
+            ppc::stfdux(cpu, image_.memory, instruction.rs(), instruction.ra(),
+                      instruction.rb());
+            return;
         case 599:
             ppc::lfdx(cpu, image_.memory, instruction.rt(), instruction.ra(),
                       instruction.rb());
@@ -1002,6 +1019,11 @@ void Executor::step(CPUContext& cpu) {
         case 10:
             ppc::addc(cpu, instruction.rt(), instruction.ra(),
                       instruction.rb(), instruction.rc());
+            return;
+        case 232:
+        case 744:
+            ppc::subfme(cpu, instruction.rt(), instruction.ra(), xo == 744,
+                        instruction.rc());
             return;
         case 200:
         case 712:

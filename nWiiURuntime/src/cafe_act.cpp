@@ -7,6 +7,11 @@
 namespace nwii::runtime {
 namespace {
 
+constexpr uint32_t kFflMiiNameOffset = 0x1A;
+constexpr uint32_t kFflCreatorNameOffset = 0x48;
+constexpr uint32_t kFflMiiNameLengthMax = 10;
+constexpr uint32_t kActMiiNameSize = kFflMiiNameLengthMax + 1;
+
 constexpr uint16_t ffl_crc16_ccitt(const uint8_t* bytes, uint32_t size) {
     uint16_t crc = 0;
     for (uint32_t index = 0; index < size; ++index) {
@@ -32,10 +37,13 @@ constexpr std::array<uint8_t, kActFflStoreDataSize> make_default_local_mii() {
     constexpr char16_t name[] = u"Local";
     for (uint32_t index = 0; index < 5; ++index) {
         const uint16_t character = static_cast<uint16_t>(name[index]);
-        data[0x1A + index * 2] = static_cast<uint8_t>(character);
-        data[0x1B + index * 2] = static_cast<uint8_t>(character >> 8);
-        data[0x48 + index * 2] = static_cast<uint8_t>(character);
-        data[0x49 + index * 2] = static_cast<uint8_t>(character >> 8);
+        data[kFflMiiNameOffset + index * 2] = static_cast<uint8_t>(character);
+        data[kFflMiiNameOffset + index * 2 + 1] =
+            static_cast<uint8_t>(character >> 8);
+        data[kFflCreatorNameOffset + index * 2] =
+            static_cast<uint8_t>(character);
+        data[kFflCreatorNameOffset + index * 2 + 1] =
+            static_cast<uint8_t>(character >> 8);
     }
     data[0x2E] = 0x40; // neutral height
     data[0x2F] = 0x40; // neutral build
@@ -62,6 +70,16 @@ constexpr std::array<uint8_t, kActFflStoreDataSize> make_default_local_mii() {
 
 constexpr auto kDefaultLocalMii = make_default_local_mii();
 static_assert(kActFflStoreDataSize == 0x60);
+static_assert(kFflMiiNameOffset + kFflMiiNameLengthMax * 2 <=
+              kActFflStoreDataSize);
+static_assert(kFflCreatorNameOffset + kFflMiiNameLengthMax * 2 <=
+              kActFflStoreDataSize);
+
+uint16_t ffl_mii_name_character(uint32_t index) {
+    const uint32_t offset = kFflMiiNameOffset + index * 2;
+    return static_cast<uint16_t>(kDefaultLocalMii[offset]) |
+           static_cast<uint16_t>(kDefaultLocalMii[offset + 1] << 8);
+}
 
 } // namespace
 
@@ -112,8 +130,37 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
             }
             return HleAction::return_to_lr;
         });
+    // No network account is provisioned. Do not populate either server
+    // output or substitute host credentials for the local console profile.
+    runtime.register_handler(
+        "nn_act", "GetHostServerSettings__Q2_2nn3actFPcT1Uc",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (!state_.init_ref_count) cpu.gpr[3] = kActResultNotInitialised;
+            else if (!cpu.gpr[3] || !cpu.gpr[4]) cpu.gpr[3] = kActResultInvalidPointer;
+            else cpu.gpr[3] = kActResultAccountNotFound;
+            return HleAction::return_to_lr;
+        });
     // The single local account has neither a network link nor a cached
     // network residence. The console country does not imply either.
+    runtime.register_handler(
+        "nn_act", "GetCountry__Q2_2nn3actFPc",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (!state_.init_ref_count) cpu.gpr[3] = kActResultNotInitialised;
+            else if (!cpu.gpr[3]) cpu.gpr[3] = kActResultInvalidPointer;
+            else {
+                // A local-only account has no network country.
+                memory.write8(cpu.gpr[3], 0, cpu.pc);
+                cpu.gpr[3] = kNnResultSuccess;
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_act", "GetUtcOffset__Q2_2nn3actFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            // Signed 64-bit microseconds. No time zone on a local account.
+            cpu.gpr[3] = cpu.gpr[4] = 0;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "nn_act", "IsNetworkAccount__Q2_2nn3actFv",
         [](CPUContext& cpu, GuestMemory&) {
@@ -175,6 +222,34 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
         [get_mii](CPUContext& cpu, GuestMemory& memory) {
             return get_mii(cpu, memory, static_cast<uint8_t>(cpu.gpr[4]));
         });
+    // GetMiiName returns the current account's FFLStoreData name as UTF-16.
+    // The FFL record stores ten little-endian UTF-16 code units at 0x1A;
+    // nn::act's output buffer has an eleventh unit for the terminator.
+    runtime.register_handler(
+        "nn_act", "GetMiiName__Q2_2nn3actFPw",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t output = cpu.gpr[3];
+            if (state_.init_ref_count == 0) {
+                cpu.gpr[3] = kActResultNotInitialised;
+            } else if (output == 0) {
+                cpu.gpr[3] = kActResultInvalidPointer;
+            } else {
+                memory.validate_range(output, kActMiiNameSize * 2, cpu.pc,
+                                      MemoryAccess::write);
+                bool terminated = false;
+                for (uint32_t index = 0; index < kFflMiiNameLengthMax;
+                     ++index) {
+                    uint16_t character = ffl_mii_name_character(index);
+                    if (terminated) character = 0;
+                    memory.write16(output + index * 2, character, cpu.pc);
+                    terminated = terminated || character == 0;
+                }
+                memory.write16(output + kFflMiiNameLengthMax * 2, 0,
+                               cpu.pc);
+                cpu.gpr[3] = kNnResultSuccess;
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "nn_act",
         "GetParentalControlSlotNoEx__Q2_2nn3actFPUcUc",
@@ -223,20 +298,30 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
     // The 16-byte UUID of the current (local, non-network) account. Decaf's
     // IOS fpd server derives it from account data; this runtime has none, so
     // the default local account reports a fixed, non-zero version-4 UUID.
+    auto uuid = [](CPUContext& cpu, GuestMemory& memory) {
+        if (cpu.gpr[3] == 0) {
+            cpu.gpr[3] = kActResultInvalidPointer;
+            return HleAction::return_to_lr;
+        }
+        memory.validate_range(cpu.gpr[3], kActUuidSize, cpu.pc,
+                              MemoryAccess::write);
+        for (uint32_t index = 0; index < kActUuidSize; ++index) {
+            memory.write8(cpu.gpr[3] + index, kActDefaultUuid[index],
+                          cpu.pc);
+        }
+        cpu.gpr[3] = kNnResultSuccess;
+        return HleAction::return_to_lr;
+    };
+    runtime.register_handler("nn_act", "GetUuid__Q2_2nn3actFP7ACTUuid", uuid);
     runtime.register_handler(
-        "nn_act", "GetUuid__Q2_2nn3actFP7ACTUuid",
-        [](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[3] == 0) {
-                cpu.gpr[3] = kActResultInvalidPointer;
-                return HleAction::return_to_lr;
-            }
-            memory.validate_range(cpu.gpr[3], kActUuidSize, cpu.pc,
-                                  MemoryAccess::write);
-            for (uint32_t index = 0; index < kActUuidSize; ++index) {
-                memory.write8(cpu.gpr[3] + index, kActDefaultUuid[index],
-                              cpu.pc);
-            }
-            cpu.gpr[3] = kNnResultSuccess;
+        "nn_act", "GetUuidEx__Q2_2nn3actFP7ACTUuidUc",
+        [this, uuid](CPUContext& cpu, GuestMemory& memory) {
+            const auto slot = static_cast<uint8_t>(cpu.gpr[4]);
+            if (!state_.init_ref_count) cpu.gpr[3] = kActResultNotInitialised;
+            else if (!cpu.gpr[3]) cpu.gpr[3] = kActResultInvalidPointer;
+            else if (slot != kActDefaultSlot && slot != kActCurrentUserSlot)
+                cpu.gpr[3] = kActResultAccountNotFound;
+            else return uuid(cpu, memory);
             return HleAction::return_to_lr;
         });
 }

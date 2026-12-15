@@ -30,6 +30,35 @@ constexpr uint32_t kSelf = kData + 0xCA0;
 constexpr uint32_t kObjectSize = 0xC208;
 constexpr uint32_t kBaseSize = 0xC008;
 
+void test_empty_post_result() {
+    ExecutionImage image;
+    constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
+    image.memory.map(kReturn, branch.size(), {true, false, true}, branch);
+    image.memory.map(kData, 0x10000, {true, true, false});
+    image.imports.emplace(kImport, nwii::runtime::ImportTarget{
+        "nn_olv", "__ct__Q3_2nn3olv16UploadedPostDataFv"});
+    image.imports.emplace(kImport + 4, nwii::runtime::ImportTarget{
+        "nn_olv", "TestFlags__Q3_2nn3olv16UploadedPostDataCFUi"});
+    CafeOlv olv(image);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    olv.register_handlers(runtime);
+    runtime.register_imports(executor);
+    image.memory.write32(kSelf, UINT32_MAX, 0);
+    image.memory.write64(kSelf + kObjectSize - 4, UINT64_MAX, 0);
+    CPUContext cpu{};
+    cpu.pc = kImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSelf;
+    test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget &&
+                  cpu.gpr[3] == kSelf && image.memory.read64(kSelf + kObjectSize - 4, 0) == UINT32_MAX,
+                  "empty uploaded post has correct boundaries");
+    cpu.pc = kImport + 4;
+    cpu.gpr[4] = UINT32_MAX;
+    executor.run(cpu, cpu.instruction_count + 1);
+    test::require(cpu.gpr[3] == 0, "no flags on an empty upload");
+}
+
 void test_downloaded_post_data_constructor() {
     ExecutionImage image;
     constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -209,6 +238,7 @@ void test_download_post_data_list_param_constructor() {
 } // namespace
 
 int main() {
+    test_empty_post_result();
     test_downloaded_post_data_constructor();
     test_constructor_validates_full_writable_range_before_mutation();
     test_downloaded_topic_data_constructor();

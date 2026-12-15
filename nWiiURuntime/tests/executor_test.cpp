@@ -2212,6 +2212,124 @@ void test_startup_control_and_faults() {
                             "unsupported forms remain hard faults");
     }
 }
+void test_indexed_double_memory_forms() {
+    auto image = make_image({0});
+    CPUContext cpu;
+
+    constexpr uint64_t first = 0xFFF8123456789ABC;
+    constexpr uint64_t second = 0x0123456789ABCDEF;
+    constexpr uint64_t loaded = 0x8000000000000001;
+    constexpr uint64_t lane1 = 0xFEDCBA9876543210;
+
+    cpu.gpr[1] = kData + 8;
+    cpu.gpr[2] = 0x10;
+    cpu.fpr[5][0] = first;
+    step_word(x_form(31, 5, 1, 2, 727), cpu, image); // stfdx f5,r1,r2
+    test::require(image.memory.read64(kData + 0x18, 0) == first,
+                  "stfdx stores the exact lane-0 payload at RA+RB");
+
+    cpu.gpr[2] = kData + 0x30;
+    cpu.fpr[8][0] = second;
+    step_word(x_form(31, 8, 0, 2, 727), cpu, image); // stfdx f8,0,r2
+    test::require(image.memory.read64(kData + 0x30, 0) == second,
+                  "stfdx treats RA zero as the constant zero");
+
+    // RA == RB makes both updates depend on the pre-update base value.
+    cpu.gpr[3] = kData / 2;
+    cpu.fpr[6][0] = second;
+    step_word(x_form(31, 6, 3, 3, 759), cpu, image); // stfdux f6,r3,r3
+    test::require(image.memory.read64(kData, 0) == second &&
+                      cpu.gpr[3] == kData,
+                  "stfdux stores at the old RA+RB and then updates RA");
+
+    cpu.gpr[5] = (kData + 0x40) / 2;
+    image.memory.write64(kData + 0x40, loaded, 0);
+    cpu.fpr[7][0] = first;
+    cpu.fpr[7][1] = lane1;
+    step_word(x_form(31, 7, 5, 5, 631), cpu, image); // lfdux f7,r5,r5
+    test::require(cpu.fpr[7][0] == loaded && cpu.fpr[7][1] == lane1 &&
+                      cpu.gpr[5] == kData + 0x40,
+                  "lfdux loads lane 0 exactly, preserves lane 1, then updates RA");
+}
+
+void test_indexed_double_reserved_forms() {
+    constexpr std::array reserved{
+        x_form(31, 3, 0, 3, 631),        // lfdux RA=0
+        x_form(31, 3, 1, 2, 631, true),  // lfdux Rc=1
+        x_form(31, 3, 0, 3, 759),        // stfdux RA=0
+        x_form(31, 3, 1, 2, 759, true),  // stfdux Rc=1
+        x_form(31, 3, 1, 2, 727, true),  // stfdx Rc=1
+    };
+    constexpr uint64_t untouched = 0xA5A55A5A12345678;
+    for (const uint32_t word : reserved) {
+        auto image = make_image({word});
+        image.memory.write64(kData, untouched, 0);
+        CPUContext cpu;
+        cpu.pc = kCode;
+        cpu.gpr[1] = kData;
+        cpu.gpr[2] = 0;
+        cpu.gpr[3] = kData;
+        cpu.fpr[3][0] = 0xFEDCBA9876543210;
+        const auto gpr_before = cpu.gpr;
+        const auto fpr_before = cpu.fpr;
+        const auto stop = Executor(image).run(cpu, 1);
+        require_guest_fault(stop, "reserved indexed double form faults");
+        test::require(cpu.gpr == gpr_before && cpu.fpr == fpr_before &&
+                          image.memory.read64(kData, 0) == untouched,
+                      "reserved indexed double form faults before access or update");
+    }
+}
+
+void test_subfme_carry_overflow_and_record_semantics() {
+    struct Case {
+        uint32_t word;
+        uint32_t ra;
+        uint32_t xer;
+        uint8_t cr0;
+        uint32_t result;
+        uint32_t expected_xer;
+        uint8_t expected_cr0;
+    };
+    constexpr std::array cases{
+        // XO 232 never changes OV/SO; the carry-out is clear here.
+        Case{x_form(31, 4, 3, 0, 232, true), 0xFFFFFFFF, 0xC1234567,
+             0x6, 0xFFFFFFFF, 0xC1234567, 0x9},
+        // With OE clear, a signed-overflow-shaped result still only updates CA.
+        Case{x_form(31, 3, 3, 0, 232), 0x7FFFFFFF, 0x41234567,
+             0x6, 0x7FFFFFFF, 0x61234567, 0x6},
+        // CA=1 changes the result to zero and the record form sees sticky SO.
+        Case{x_form(31, 3, 3, 0, 232, true), 0xFFFFFFFF, 0xE1234567,
+             0x6, 0, 0xE1234567, 0x3},
+        // XO 744 with CA=0 overflows; OE sets both OV and sticky SO.
+        Case{x_form(31, 3, 3, 0, 744, true), 0x7FFFFFFF, 0x01234567,
+             0x6, 0x7FFFFFFF, 0xE1234567, 0x5},
+        // CA=1 avoids overflow at the same RA boundary and clears OV.
+        Case{x_form(31, 3, 3, 0, 744, true), 0x7FFFFFFF, 0x21234567,
+             0x6, 0x80000000, 0x21234567, 0x8},
+        // No overflow clears OV but retains an already-set SO bit.
+        Case{x_form(31, 3, 3, 0, 744, true), 0xFFFFFFFF, 0xE1234567,
+             0x6, 0, 0xA1234567, 0x3},
+        // OE and Rc are independent: overflow occurs without changing CR0.
+        Case{x_form(31, 3, 3, 0, 744), 0x7FFFFFFF, 0x01234567,
+             0x6, 0x7FFFFFFF, 0xE1234567, 0x6},
+    };
+
+    for (const auto& test_case : cases) {
+        auto image = make_image({test_case.word});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        cpu.gpr[3] = test_case.ra;
+        cpu.xer = test_case.xer;
+        cpu.cr[0] = test_case.cr0;
+        const auto stop = Executor(image).run(cpu, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          cpu.gpr[3] == test_case.result &&
+                          cpu.xer == test_case.expected_xer &&
+                          cpu.cr[0] == test_case.expected_cr0,
+                      "subfme separates CA, OE overflow, sticky SO, and Rc");
+    }
+}
+
 void test_ps_sum1_operand_lanes() {
     {
         CPUContext cpu;
@@ -2311,6 +2429,9 @@ int main() {
     test_whole_wwhd_opcode31_forms();
     test_whole_wwhd_second_wave_forms();
     test_startup_float_forms();
+    test_indexed_double_memory_forms();
+    test_indexed_double_reserved_forms();
+    test_subfme_carry_overflow_and_record_semantics();
     test_ps_sum1_operand_lanes();
     test_startup_control_and_faults();
 }

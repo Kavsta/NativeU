@@ -233,6 +233,92 @@ void test_offline_account_identity() {
                   "offline profile is a bounded FFL record with a valid checksum");
 }
 
+void test_get_mii_name_uses_current_account_ffl_data() {
+    using namespace nwii::runtime;
+    constexpr uint32_t get_mii = 0xC0010014;
+    constexpr uint32_t country = 0xC001001C, offset = 0xC0010020, uuid = 0xC0010024;
+    constexpr uint32_t get_mii_name = 0xC0010018;
+    constexpr uint32_t output = kData + 0x80;
+    auto image = make_image();
+    image.imports.emplace(get_mii, ImportTarget{
+        "nn_act", "GetMii__Q2_2nn3actFP12FFLStoreData"});
+    constexpr uint32_t settings = 0xC0010028;
+    image.imports.emplace(settings, ImportTarget{"nn_act", "GetHostServerSettings__Q2_2nn3actFPcT1Uc"});
+    image.imports.emplace(country, ImportTarget{"nn_act", "GetCountry__Q2_2nn3actFPc"});
+    image.imports.emplace(offset, ImportTarget{"nn_act", "GetUtcOffset__Q2_2nn3actFv"});
+    image.imports.emplace(uuid, ImportTarget{"nn_act", "GetUuidEx__Q2_2nn3actFP7ACTUuidUc"});
+    image.imports.emplace(get_mii_name, ImportTarget{
+        "nn_act", "GetMiiName__Q2_2nn3actFPw"});
+    image.memory.map(kData, 0x100, {true, true, false});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+
+    image.memory.write16(output, 0xBEEF, 0);
+    cpu.gpr[3] = output;
+    invoke(executor, cpu, get_mii_name,
+           "uninitialized GetMiiName returns through LR");
+    test::require(cpu.gpr[3] == kActResultNotInitialised &&
+                      image.memory.read16(output, 0) == 0xBEEF,
+                  "GetMiiName reports an uninitialized ACT library without writing output");
+
+    cpu.gpr[3] = 0;
+    invoke(executor, cpu, kInitialize, "initialize ACT before reading Mii name");
+    cpu.gpr[3] = output;
+    cpu.gpr[4] = output + 1;
+    cpu.gpr[5] = kActCurrentUserSlot;
+    invoke(executor, cpu, settings, "query network settings on a local account");
+    test::require(cpu.gpr[3] == kActResultAccountNotFound &&
+                  image.memory.read16(output, 0) == 0xBEEF, "no network settings returned");
+    cpu.gpr[3] = output;
+    invoke(executor, cpu, country, "read local account country");
+    test::require(cpu.gpr[3] == 0 && image.memory.read8(output, 0) == 0,
+                  "no network country");
+    cpu.gpr[3] = cpu.gpr[4] = 42;
+    invoke(executor, cpu, offset, "read local offset");
+    test::require(!cpu.gpr[3] && !cpu.gpr[4], "offline offset is 64-bit zero");
+    for (auto slot : {1u, 2u}) {
+        cpu.gpr[3] = output;
+        cpu.gpr[4] = slot;
+        invoke(executor, cpu, uuid, "slot UUID");
+        test::require(cpu.gpr[3] == (slot == 1 ? kNnResultSuccess : kActResultAccountNotFound)
+                      && image.memory.read8(output, 0) == kActDefaultUuid[0],
+                      "UUID is available for the occupied slot only");
+    }
+    cpu.gpr[3] = kData;
+    invoke(executor, cpu, get_mii, "read current account FFLStoreData");
+    test::require(cpu.gpr[3] == kNnResultSuccess,
+                  "current local account supplies its FFLStoreData");
+
+    constexpr uint32_t kNameUnits = 10;
+    constexpr uint32_t kNameOffset = 0x1A;
+    image.memory.write8(output + (kNameUnits + 1) * 2, 0xCC, 0);
+    cpu.gpr[3] = output;
+    invoke(executor, cpu, get_mii_name,
+           "initialized GetMiiName returns through LR");
+    test::require(cpu.gpr[3] == kNnResultSuccess,
+                  "GetMiiName succeeds for the current local account");
+
+    for (uint32_t index = 0; index < kNameUnits; ++index) {
+        const uint16_t expected = static_cast<uint16_t>(
+            image.memory.read8(kData + kNameOffset + index * 2, 0) |
+            (image.memory.read8(kData + kNameOffset + index * 2 + 1, 0)
+             << 8));
+        test::require(image.memory.read16(output + index * 2, 0) == expected,
+                      "GetMiiName converts the FFL name code units to guest UTF-16");
+    }
+    test::require(image.memory.read16(output + kNameUnits * 2, 0) == 0 &&
+                      image.memory.read8(output + (kNameUnits + 1) * 2, 0) == 0xCC,
+                  "GetMiiName terminates the 11-unit ACT buffer without overrun");
+
+    cpu.gpr[3] = 0;
+    invoke(executor, cpu, get_mii_name,
+           "null GetMiiName output returns through LR");
+    test::require(cpu.gpr[3] == kActResultInvalidPointer,
+                  "GetMiiName reports a null output pointer");
+}
+
 } // namespace
 
 int main() {
@@ -242,5 +328,6 @@ int main() {
     test_offline_task();
     test_get_slot_no_returns_default_local_slot();
     test_get_parental_control_slot_writes_default_account_value();
+    test_get_mii_name_uses_current_account_ffl_data();
     return 0;
 }

@@ -259,6 +259,13 @@ bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_on
         return false;
     }
     auto& terminated = thread(thread_address);
+    if (NWII_CACHED_GETENV("NWIIU_THREAD_TRACE")) {
+        std::fprintf(stderr, "THREAD-RETIRE addr=%08X detached=%d ended=%d wait=%08X "
+                             "sleep=%d current=%d callback=%08X\n",
+                     thread_address, terminated.detached_at_exit,
+                     terminated.state == ThreadState::moribund, terminated.wait_object,
+                     terminated.sleeping, current_ == &terminated, callback_thread_address_);
+    }
     if ((detached_only && !terminated.detached_at_exit) ||
         terminated.state != ThreadState::moribund || terminated.wait_object != 0 ||
         terminated.sleeping ||
@@ -1553,6 +1560,26 @@ void Machine::wake_thread(uint32_t thread_address) {
     if (can_run_on_another_core && cross_core_wake_ == 0) {
         cross_core_wake_ = thread_address;
     }
+}
+
+bool Machine::release_rendezvous(uint32_t address, uint32_t arrivals) {
+    // Commit each satisfied wait before the guest can reinitialize this
+    // barrier. Retrying the import on wake could join the next generation.
+    bool released = false;
+    for (auto& peer : threads_) {
+        if (peer.state != ThreadState::waiting || peer.wait_object != address ||
+            peer.sleeping || peer.cpu.gpr[3] != address) continue;
+        const auto call = image_.imports.find(peer.cpu.pc);
+        if (call == image_.imports.end() || call->second.module != "coreinit" ||
+            call->second.symbol != "OSWaitRendezvous") continue;
+        const auto mask = peer.cpu.gpr[4] & 7u;
+        if ((arrivals & mask) != mask) continue;
+        peer.cpu.gpr[3] = 1;
+        peer.cpu.pc = peer.cpu.lr;
+        wake_thread(peer.address);
+        released = true;
+    }
+    return released;
 }
 
 void Machine::wake_waiters(uint32_t wait_object) {

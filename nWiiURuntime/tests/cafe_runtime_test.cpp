@@ -95,23 +95,78 @@ ExecutionImage make_image() {
     return image;
 }
 
+void test_offline_network_clock() {
+    auto image = make_image();
+    constexpr uint32_t call = kCapturedA + 0x100;
+    image.imports.emplace(call, nwii::runtime::ImportTarget{"nn_acp", "ACPGetNetworkTime"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu{};
+    cpu.pc = call;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kData;
+    cpu.gpr[4] = kData + 8;
+    image.memory.write64(kData, UINT64_MAX, 0);
+    image.memory.write64(kData + 8, UINT64_MAX, 0);
+    test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget &&
+                  cpu.gpr[3] == 0 && image.memory.read64(kData, 0) == 0 &&
+                  image.memory.read64(kData + 8, 0) == UINT32_MAX,
+                  "offline network time is invalid with preserved adjacent word");
+}
+
+void test_offline_resolver() {
+    auto image = make_image();
+    constexpr uint32_t call = kCapturedA + 0x100;
+    image.imports.emplace(call, nwii::runtime::ImportTarget{"nsysnet", "set_resolver_allocator"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    for (const auto release : {kReturn, 0u}) {
+        CPUContext cpu{};
+        cpu.pc = call;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kReturn;
+        cpu.gpr[4] = release;
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.pc == kReturn && cpu.gpr[3] == (release ? 0u : UINT32_MAX),
+                      "resolver requires a pair of callbacks");
+    }
+}
+
 void test_offline_friends_lifecycle() {
     auto image = make_image();
     image.imports.emplace(kCapturedA + 0x100, nwii::runtime::ImportTarget{"nn_fp", "Initialize__Q2_2nn2fpFv"});
     image.imports.emplace(kCapturedB + 0x100, nwii::runtime::ImportTarget{"nn_fp", "Finalize__Q2_2nn2fpFv"});
+    constexpr auto initialized = kCapturedA + 0x108;
+    constexpr auto online = initialized + 4, list = initialized + 8, login = list + 4;
+    image.imports.emplace(login, nwii::runtime::ImportTarget{
+        "nn_fp", "LoginAsync__Q2_2nn2fpFPFQ2_2nn6ResultPv_vPv"});
+    image.imports.emplace(initialized, nwii::runtime::ImportTarget{"nn_fp", "IsInitialized__Q2_2nn2fpFv"});
+    image.imports.emplace(online, nwii::runtime::ImportTarget{"nn_fp", "IsOnline__Q2_2nn2fpFv"});
+    image.imports.emplace(list, nwii::runtime::ImportTarget{"nn_fp", "GetFriendList__Q2_2nn2fpFPUiT1UiT3"});
     CafeRuntime cafe(image);
     Executor executor(image);
     cafe.register_imports(executor);
-    for (auto pc : {kCapturedA + 0x100, kCapturedB + 0x100}) {
+    auto call = [&](uint32_t pc) {
         CPUContext cpu{};
         cpu.pc = pc;
         cpu.lr = kReturn;
-        cpu.gpr[3] = 0xffffffff;
+        cpu.gpr[3] = kData;
+        cpu.gpr[4] = kData + 4;
         const auto stop = executor.run(cpu, 1);
         test::require(stop.category == StopCategory::instruction_budget &&
-                      cpu.pc == kReturn && cpu.gpr[3] == 0,
-                      "offline friends lifecycle returns success");
-    }
+                      cpu.pc == kReturn, "friends call returns");
+        return cpu.gpr[3];
+    };
+    image.memory.write32(kData + 4, 99, 0);
+    test::require(!call(initialized) && call(login) == 0xC0C00580u &&
+                  call(kCapturedA + 0x100) == 0 && call(login) == 0xC0C00780u &&
+                  call(initialized) == 1 && !call(online) &&
+                  call(list) == 0 && image.memory.read32(kData + 4, 0) == 0 &&
+                  call(kCapturedB + 0x100) == 0 && !call(initialized),
+                  "local friends lifecycle independent of online state");
 }
 
 void test_lzma_dictionary_streams() {
@@ -1009,6 +1064,12 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
     image.imports.emplace(
         set_state,
         nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceState"});
+    constexpr uint32_t exceed = 0xC0001054, dropped = 0xC0001058,
+                       load = 0xC000105C, count = 0xC0001060;
+    image.imports.emplace(exceed, nwii::runtime::ImportTarget{"snd_core", "AXRegisterExceedCallback"});
+    image.imports.emplace(dropped, nwii::runtime::ImportTarget{"snd_core", "AXGetDroppedVoiceCount"});
+    image.imports.emplace(load, nwii::runtime::ImportTarget{"snd_core", "AXGetDspLoad"});
+    image.imports.emplace(count, nwii::runtime::ImportTarget{"snd_core", "AXGetNumVoices"});
     CafeRuntime cafe(image);
     cafe.set_audio_bulk(bulk);
     Executor executor(image);
@@ -1026,6 +1087,12 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
         return cpu.gpr[3];
     };
 
+    call(exceed, {kReturn});
+    call(exceed, {0});
+    cpu.fpr[1][0] = 1;
+    call(load, {});
+    test::require(cpu.fpr[1][0] == 0 && call(dropped, {99}) == 0 &&
+                  call(count, {99}) == 0, "no DSP load or dropped voices");
     image.memory.write16(kData, 1000, 0);
     image.memory.write16(kData + 2, static_cast<uint16_t>(-1000), 0);
     image.memory.write16(kData + 4, 2000, 0);
@@ -1046,6 +1113,7 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
     call(set_mix, {voice, 0, 0, mix});
     call(set_ve, {voice, ve});
     call(set_state, {voice, 1});
+    test::require(call(count, {}) == 1, "one active AX voice");
     cafe.prepare_audio_frame(0x0101D000);
     cafe.capture_audio_frame(0x0101D000);
 
@@ -1219,6 +1287,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_exact_routing_and_captured_state();
+    test_offline_network_clock();
+    test_offline_resolver();
     test_offline_friends_lifecycle();
     test_lzma_dictionary_streams();
     test_lzma_rejects_bad_calls_without_guest_writes();

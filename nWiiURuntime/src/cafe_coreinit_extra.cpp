@@ -5,6 +5,7 @@
 // symbols the other titles do not import, so their behaviour is unchanged.
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_cores.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -521,36 +522,93 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
 
-    // ---- locked cache ----
-    // The 16 KB locked cache is modelled as one block of plain MEM2: DMA
-    // enable/disable are no-ops (copies are ordinary memory), LCAlloc hands
-    // out the single block, LCDealloc returns it.
+    // Each logical CPU has its own 16 KiB locked cache. Keep this memory
+    // separate from the guest's allocator, which can own the whole MEM2 heap.
+    constexpr uint32_t unit = 512;
+    auto core = [this] { return machine_ ? machine_->current_core_id() : kCafeMainCore; };
+    auto base = [core] { return 0xFFC00000u + core() * 0x40000u; };
     runtime.register_handler(
-        "coreinit", "LCAlloc", [this](CPUContext& cpu, GuestMemory&) {
+        "coreinit", "LCAlloc", [this, core, base](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t size = cpu.gpr[3];
-            if (size == 0 || size > kLockedCacheSize || locked_cache_ != 0) {
-                cpu.gpr[3] = 0;
-                return HleAction::return_to_lr;
+            cpu.gpr[3] = 0;
+            if (!size || size > kLockedCacheSize) return HleAction::return_to_lr;
+            auto& cache = locked_cache_.at(core());
+            const auto count = (size + unit - 1) / unit;
+            uint32_t run = 0;
+            for (uint32_t i = 0; i < cache.units.size(); ++i) {
+                run = cache.units[i] ? 0 : run + 1;
+                if (run != count) continue;
+                if (!cache.mapped) {
+                    memory.map(base(), kLockedCacheSize, {true, true, false});
+                    cache.mapped = true;
+                }
+                const auto first = i + 1 - count;
+                // Store the run length at its head, mark interior units busy.
+                std::fill_n(cache.units.begin() + first, count, 0xFF);
+                cache.units[first] = static_cast<uint8_t>(count);
+                cpu.gpr[3] = base() + first * unit;
+                break;
             }
-            locked_cache_ = allocate_expanded(image_.mem2_heap_base,
-                                              kLockedCacheSize, 32, cpu.pc);
-            cpu.gpr[3] = locked_cache_;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
-        "coreinit", "LCDealloc", [this](CPUContext& cpu, GuestMemory&) {
-            if (locked_cache_ != 0) {
-                free_expanded(image_.mem2_heap_base, locked_cache_, cpu.pc);
-                locked_cache_ = 0;
-            }
+        "coreinit", "LCDealloc", [this, core, base](CPUContext& cpu, GuestMemory&) {
+            const uint32_t offset = cpu.gpr[3] - base();
+            if (offset >= kLockedCacheSize || offset % unit) return HleAction::return_to_lr;
+            auto& blocks = locked_cache_.at(core()).units;
+            const uint32_t index = offset / unit;
+            const uint32_t count = blocks[index];
+            if (count && count <= blocks.size() - index)
+                std::fill_n(blocks.begin() + index, count, 0);
             return HleAction::return_to_lr;
         });
-    for (const char* symbol : {"LCEnableDMA", "LCDisableDMA"}) {
-        runtime.register_handler(
-            "coreinit", symbol, [](CPUContext&, GuestMemory&) {
+    runtime.register_handler("coreinit", "LCGetUnallocated",
+        [this, core](CPUContext& cpu, GuestMemory&) {
+            const auto& blocks = locked_cache_.at(core()).units;
+            cpu.gpr[3] = static_cast<uint32_t>(std::count(blocks.begin(), blocks.end(), 0)) * unit;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler("coreinit", "LCIsDMAEnabled",
+        [this, core](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = locked_cache_.at(core()).dma;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler("coreinit", "LCEnableDMA",
+        [this, core](CPUContext& cpu, GuestMemory& memory) {
+            const auto id = core();
+            const auto affinity = machine_ ? memory.read8(machine_->current_thread_address()
+                + abi::kOsThreadAttrOffset, cpu.pc) & 7u : 1u << id;
+            cpu.gpr[3] = affinity == (1u << id);
+            if (cpu.gpr[3]) locked_cache_.at(id).dma = true;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler("coreinit", "LCDisableDMA",
+        [this, core](CPUContext&, GuestMemory&) {
+            locked_cache_.at(core()).dma = false;
+            return HleAction::return_to_lr;
+        });
+    // Both operations take the destination first. Synchronous completion
+    // makes a subsequent queue wait immediate, even for a zero threshold.
+    for (bool load : {true, false}) {
+        runtime.register_handler("coreinit", load ? "LCLoadDMABlocks" : "LCStoreDMABlocks",
+            [this, base, core, load](CPUContext& cpu, GuestMemory& memory) {
+                const uint32_t dst = cpu.gpr[3], src = cpu.gpr[4], count = cpu.gpr[5];
+                const uint32_t lc = load ? dst : src;
+                const uint32_t bytes = count ? count * 32 : 4096;
+                if (count > 127 || lc - base() > kLockedCacheSize - bytes ||
+                    !locked_cache_.at(core()).dma)
+                    fault("invalid locked cache transfer", lc, bytes, cpu.pc);
+                if (!memory.move_bytes(dst, src, bytes, cpu.pc)) {
+                    std::array<uint8_t, 4096> scratch;
+                    auto data = std::span(scratch).first(bytes);
+                    memory.read_bytes(src, data, cpu.pc);
+                    memory.write_bytes(dst, data, cpu.pc);
+                }
                 return HleAction::return_to_lr;
             });
     }
+    runtime.register_handler("coreinit", "LCWaitDMAQueue",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
 
     // ---- system queries ----
     runtime.register_handler(

@@ -493,10 +493,16 @@ void test_thread_time_exception_and_debug_handlers() {
     constexpr uint32_t time = kImportBase + 8;
     constexpr uint32_t callback = kImportBase + 12;
     constexpr uint32_t debugger = kImportBase + 16;
+    constexpr uint32_t security = kImportBase + 40;
+    image.imports.emplace(security, nwii::runtime::ImportTarget{
+        "coreinit", "OSGetSecurityLevel"});
     constexpr uint32_t set_specific = kImportBase + 20;
     constexpr uint32_t priority = kImportBase + 24;
     constexpr uint32_t wall_time = kImportBase + 28;
     constexpr uint32_t tick = kImportBase + 32;
+    constexpr uint32_t ex = kImportBase + 36;
+    image.imports.emplace(ex, nwii::runtime::ImportTarget{
+        "coreinit", "OSSetExceptionCallbackEx"});
     image.imports.emplace(current, nwii::runtime::ImportTarget{
                                        "coreinit", "OSGetCurrentThread"});
     image.imports.emplace(specific, nwii::runtime::ImportTarget{
@@ -578,6 +584,8 @@ void test_thread_time_exception_and_debug_handlers() {
     test::require(returned_wall_time >= returned_ticks,
                   "OSGetTime returns monotonic 64-bit ticks in r3:r4");
     const uint64_t previous_ticks = machine.coreinit().ticks();
+    invoke(machine, security, {1});
+    test::require(machine.main_context().gpr[3] == 0, "production console level");
     invoke(machine, debugger);
     test::require(machine.main_context().gpr[3] == 0 &&
                       machine.coreinit().ticks() > previous_ticks,
@@ -589,6 +597,14 @@ void test_thread_time_exception_and_debug_handlers() {
     invoke(machine, callback, {3, 0x33334444});
     test::require(machine.main_context().gpr[3] == 0x11112222,
                   "exception callback returns prior state");
+    invoke(machine, ex, {4, 3, 0x44445554});
+    test::require(machine.main_context().gpr[3] == 0, "independent global callback");
+    invoke(machine, ex, {2, 3, 0});
+    test::require(machine.main_context().gpr[3] == 0x44445554, "global clear");
+    invoke(machine, ex, {3, 3, 0});
+    test::require(machine.main_context().gpr[3] == 0x33334444, "legacy thread callback");
+    invoke(machine, ex, {1, 3, 0});
+    test::require(machine.main_context().gpr[3] == 0, "thread clear");
 
     auto invalid = make_image();
     invalid.imports.emplace(specific, nwii::runtime::ImportTarget{
@@ -1333,6 +1349,49 @@ void test_os_dynload_set_allocator_validates_and_stores_callbacks() {
 }
 
 
+void test_overlay_arena() {
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{
+        "coreinit", "OSIsEnabledOverlayArena"});
+    image.imports.emplace(kImportBase + 4, nwii::runtime::ImportTarget{
+        "coreinit", "OSEnableOverlayArena"});
+    image.memory.map(kData, 8, {true, true, false});
+    Machine machine(image);
+    invoke(machine, kImportBase);
+    test::require(machine.main_context().gpr[3] == 0, "overlay initially off");
+    const auto before = image.memory.mapped_bytes();
+    for (unsigned i = 0; i < 2; ++i) {
+        invoke(machine, kImportBase + 4, {1, kData, kData + 4});
+        invoke(machine, kImportBase);
+        test::require(machine.main_context().gpr[3] == 1 &&
+                      image.memory.read32(kData, 0) == 0xA0000000u &&
+                      image.memory.read32(kData + 4, 0) == 0x1C000000u &&
+                      image.memory.mapped_bytes() == before + 0x1C000000u,
+                      "overlay maps once with correct bounds");
+        test::require(image.memory.read32(0xBBFFFFFCu, 0) == i,
+                      "overlay is zeroed then preserved across re-enable");
+        image.memory.write32(0xBBFFFFFCu, i + 1, 0);
+    }
+}
+
+void test_loader_stats_unavailable() {
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{
+        "coreinit", "OSDynLoad_GetLoaderHeapStatistics"});
+    image.memory.map(kData, 32, {true, true, false});
+    image.memory.write32(kData, 0x76543210, 0);
+    Machine machine(image);
+    const auto result = invoke(machine, kImportBase, {kData});
+    test::require(result.category == StopCategory::instruction_budget &&
+                  machine.main_context().gpr[3] == 0xBAD10001u &&
+                  image.memory.read32(kData, 0) == 0x76543210,
+                  "unavailable loader statistics return an error without output");
+    invoke(machine, kImportBase, {0});
+    test::require(machine.main_context().gpr[3] == 0xBAD1002Du, "null stats output");
+    invoke(machine, kImportBase, {kData + 12});
+    test::require(machine.main_context().gpr[3] == 0xBAD1002Cu, "short stats output");
+}
+
 void test_os_dynload_resolves_title_stubs_and_rejects_unknown_modules() {
     auto image = make_image();
     image.imports.emplace(
@@ -1659,9 +1718,48 @@ void test_os_init_rendezvous_clears_core_flags() {
                                abi::kOsThreadStateOffset,
                            0) == abi::kThreadReady,
         "released core 1 thread returns to the ready queue");
+    test::require((machine.main_context().pc == kReturn ||
+                   machine.main_context().pc == kReturn + 4) &&
+                  machine.main_context().gpr[3] == 1,
+                  "a released peer has completed the wait before the next generation");
+    image.memory.write32(kData, 0, 0);
+    image.memory.write32(kData + 4, 0, 0);
     machine.run(1, 1);
-    test::require(machine.main_context().gpr[3] == 1,
-                  "released core 1 rendezvous returns TRUE");
+    test::require(image.memory.read32(kData + 4, 0) == 0,
+                  "a released peer does not reenter a reset rendezvous");
+}
+
+void test_asymmetric_rendezvous() {
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{
+        "coreinit", "OSWaitRendezvous"});
+    image.memory.map(kData, 12, {true, true, false});
+    Machine machine(image);
+    CPUContext peer;
+    peer.pc = kImportBase;
+    peer.lr = kReturn;
+    peer.gpr[3] = kData;
+    peer.gpr[4] = 2; // Wait only for core 1.
+    const auto id = machine.add_thread(peer, 17);
+    machine.block_thread(id, kData);
+    peer.pc = kReturn;
+    constexpr auto other = abi::kDefaultThreadCore2;
+    machine.context(other) = peer;
+    machine.block_thread(other, kData);
+    image.memory.write32(kData, 1, 0);
+    auto& main = machine.main_context();
+    main.running = true;
+    main.pc = kImportBase;
+    main.lr = kReturn;
+    main.gpr[3] = kData;
+    main.gpr[4] = 4; // Core 2 has yet to arrive.
+    machine.run(1, 1);
+    test::require(machine.is_waiting_on(machine.main_thread_address(), kData) &&
+                  !machine.is_waiting_on(id, kData) && machine.context(id).gpr[3] == 1,
+                  "arrival releases peers independently of its own mask");
+    test::require(machine.is_waiting_on(other, kData) &&
+                  machine.context(other).gpr[3] == kData,
+                  "same address alone does not identify a rendezvous waiter");
 }
 
 void test_os_init_thread_queue_preserves_padding() {
@@ -2795,6 +2893,9 @@ void test_os_fast_mutex_lifecycle() {
         lock, nwii::runtime::ImportTarget{"coreinit", "OSFastMutex_Lock"});
     image.imports.emplace(
         unlock, nwii::runtime::ImportTarget{"coreinit", "OSFastMutex_Unlock"});
+    constexpr uint32_t attempt = kImportBase + 12;
+    image.imports.emplace(attempt, nwii::runtime::ImportTarget{
+        "coreinit", "OSFastMutex_TryLock"});
 
     image.memory.map(kData, 0x200, {true, true, false});
 
@@ -2828,6 +2929,15 @@ void test_os_fast_mutex_lifecycle() {
             image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
             image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Unlock releases an uncontended fast mutex");
+
+    for (uint32_t depth = 1; depth <= 2; ++depth) {
+        invoke(machine, attempt, {kData});
+        test::require(machine.main_context().gpr[3] == 1 &&
+            image.memory.read32(kData + abi::kFastMutexRecursionOffset, 0) == depth,
+            "fast try-lock acquires and recurses");
+    }
+    invoke(machine, unlock, {kData});
+    invoke(machine, unlock, {kData});
 
     // Cemu ignores non-owner fast-mutex unlocks (see unlock_fast_mutex).
     test::require(
@@ -3081,6 +3191,8 @@ int main() {
     test_system_application_title_ids_match_mcp_region();
     test_os_get_shared_data_loads_standard_font();
     test_os_dynload_set_allocator_validates_and_stores_callbacks();
+    test_overlay_arena();
+    test_loader_stats_unavailable();
     test_os_dynload_resolves_title_stubs_and_rejects_unknown_modules();
     test_last_frame_policy();
     test_dc_flush_range();
@@ -3089,6 +3201,7 @@ int main() {
     test_os_create_alarm_initializes_guest_object();
     test_os_get_core_id_returns_emulated_main_core();
     test_os_init_rendezvous_clears_core_flags();
+    test_asymmetric_rendezvous();
     test_os_init_thread_queue_preserves_padding();
     test_os_init_event_initializes_guest_object();
     test_os_init_message_queue();

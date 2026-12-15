@@ -7,6 +7,7 @@
 
 namespace nwii::runtime {
 namespace {
+constexpr uint32_t kUploadedPostDataSize = 0xC208;
 constexpr uint32_t kDownloadedPostDataSize = 0xC208;
 constexpr uint32_t kDownloadedDataBaseSize = 0xC008;
 constexpr uint32_t kDownloadedTopicDataSize = 0x1000;
@@ -76,6 +77,34 @@ void CafeOlv::register_handlers(CafeRuntime& runtime) {
         "nn_olv", "SetReportTypes__Q3_2nn3olv6ReportFUi",
         [](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "SetReportTypes__Q3_2nn3olv15InitializeParamFUi",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3] + 4, cpu.gpr[4], cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // Offline OLV does not launch a posting applet. Its result container
+    // starts empty, has no owned host resources, and preserves the object
+    // pointer on construction and destruction.
+    runtime.register_handler(
+        "nn_olv", "__ct__Q3_2nn3olv16UploadedPostDataFv",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t self = cpu.gpr[3];
+            memory.validate_range(self, kUploadedPostDataSize, cpu.pc, MemoryAccess::write);
+            constexpr uint8_t zero = 0;
+            memory.fill(self, kUploadedPostDataSize, {&zero, 1}, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "__dt__Q3_2nn3olv16UploadedDataBaseFv",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "nn_olv", "TestFlags__Q3_2nn3olv16UploadedPostDataCFUi",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            cpu.gpr[3] = (memory.read32(cpu.gpr[3], cpu.pc) & cpu.gpr[4]) != 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

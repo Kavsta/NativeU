@@ -317,7 +317,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     for (const char* symbol : {"MICOpen", "MICGetStatus", "MICClose",
-                               "MICSetDataConsumed", "MICUninit"}) {
+                               "MICSetDataConsumed", "MICUninit",
+                               "MICGetState", "MICSetState"}) {
         register_handler(
             "mic", symbol,
             [](CPUContext& cpu, GuestMemory&) {
@@ -341,6 +342,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         });
     const auto init_audio = [this](CPUContext&, GuestMemory&) {
         ax_voices_.fill({});
+        exceed_callback_ = 0;
         audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
         aux_callbacks_.clear();
@@ -392,6 +394,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
             ax_voices_.fill({});
+            exceed_callback_ = 0;
             aux_callbacks_.clear();
             ++audio_generation_;
             audio_read_ = audio_write_ = audio_count_ = 0;
@@ -894,6 +897,39 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // The host mixer has no emulated DSP cycle budget. Guest DSP overload
+    // and load-shedding events are distinct from host output underruns.
+    register_handler(
+        "snd_core", "AXRegisterExceedCallback",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t callback = cpu.gpr[3];
+            if (callback & 3u)
+                throw GuestFault("unaligned AX exceed callback", callback, 4,
+                                 cpu.pc, MemoryAccess::execute);
+            if (callback) memory.validate(callback, 4, cpu.pc, MemoryAccess::execute);
+            exceed_callback_ = callback;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetDroppedVoiceCount",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetDspLoad",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.fpr[1][0] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetNumVoices",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = static_cast<uint32_t>(std::count_if(
+                ax_voices_.begin(), ax_voices_.end(),
+                [](const auto& voice) { return voice.acquired && voice.playing; }));
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "snd_core", "AXRegisterFrameCallback",
         [this](CPUContext& cpu, GuestMemory& memory) {
@@ -1321,6 +1357,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             return HleAction::return_to_lr;
         });
+    // No network clock is synchronized in this offline runtime. Report an
+    // invalid sample rather than presenting the guest uptime as network time.
+    register_handler(
+        "nn_acp", "ACPGetNetworkTime",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t out = cpu.gpr[3], valid = cpu.gpr[4];
+            memory.validate_range(out, 8, cpu.pc, MemoryAccess::write);
+            memory.validate_range(valid, 4, cpu.pc, MemoryAccess::write);
+            memory.write64(out, 0, cpu.pc);
+            memory.write32(valid, 0, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol : {"Initialize__Q2_2nn2acFv",
                                "Connect__Q2_2nn2acFv",
                                "Finalize__Q2_2nn2acFv",
@@ -1341,16 +1390,85 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
-    // Offline titles can open and close the friends library without logging in.
-    for (const char* symbol : {"Initialize__Q2_2nn2fpFv",
-                               "Finalize__Q2_2nn2fpFv"}) {
-        register_handler(
-            "nn_fp", symbol,
-            [](CPUContext& cpu, GuestMemory&) {
+    // Initializing the friends library is independent of a network login.
+    // The local profile has no cached friends and receives no notifications.
+    struct FriendsState {
+        bool initialized{};
+        uint32_t mask{}, callback{}, context{};
+    };
+    const auto friends = std::make_shared<FriendsState>();
+    constexpr uint32_t not_initialized = 0xC0C00580u;
+    constexpr uint32_t invalid_argument = 0xC0C00680u;
+    // The offline profile has no synchronized network clock. Reject the
+    // request synchronously, without queueing a completion for a failed call.
+    register_handler("nn_fp", "LoginAsync__Q2_2nn2fpFPFQ2_2nn6ResultPv_vPv",
+        [friends](CPUContext& cpu, GuestMemory&) {
+            constexpr uint32_t network_clock_invalid = 0xC0C00780u;
+            cpu.gpr[3] = friends->initialized ? network_clock_invalid : not_initialized;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp", "Initialize__Q2_2nn2fpFv",
+        [friends](CPUContext& cpu, GuestMemory&) {
+            friends->initialized = true;
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp", "Finalize__Q2_2nn2fpFv",
+        [friends](CPUContext& cpu, GuestMemory&) {
+            *friends = {};
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp", "IsInitialized__Q2_2nn2fpFv",
+        [friends](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = friends->initialized;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp", "IsOnline__Q2_2nn2fpFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp", "GetFriendList__Q2_2nn2fpFPUiT1UiT3",
+        [friends](CPUContext& cpu, GuestMemory& memory) {
+            if (!friends->initialized) cpu.gpr[3] = not_initialized;
+            else if (!cpu.gpr[4]) cpu.gpr[3] = invalid_argument;
+            else {
+                memory.write32(cpu.gpr[4], 0, cpu.pc);
                 cpu.gpr[3] = 0;
-                return HleAction::return_to_lr;
-            });
-    }
+            }
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_fp",
+        "SetNotificationHandler__Q2_2nn2fpFUiPFQ3_2nn2fp16NotificationTypeUiPv_vPv",
+        [friends](CPUContext& cpu, GuestMemory& memory) {
+            if (!friends->initialized) cpu.gpr[3] = not_initialized;
+            else {
+                if (cpu.gpr[4]) memory.validate(cpu.gpr[4], 4, cpu.pc, MemoryAccess::execute);
+                friends->mask = cpu.gpr[3];
+                friends->callback = cpu.gpr[4];
+                friends->context = cpu.gpr[5];
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
+    // Keep the guest's resolver hooks local. The offline runtime does not
+    // perform name lookups, so it never needs to allocate resolver work RAM.
+    register_handler(
+        "nsysnet", "set_resolver_allocator",
+        [hooks = std::array<uint32_t, 2>{}](CPUContext& cpu, GuestMemory& memory) mutable {
+            const std::array<uint32_t, 2> pair{cpu.gpr[3], cpu.gpr[4]};
+            for (const uint32_t fn : pair) {
+                if (!fn || (fn & 3u)) {
+                    cpu.gpr[3] = UINT32_MAX;
+                    return HleAction::return_to_lr;
+                }
+                memory.validate(fn, 4, cpu.pc, MemoryAccess::execute);
+            }
+            hooks = pair;
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol : {"socket_lib_init", "socket_lib_finish",
                                "NSSLInit", "NSSLFinish"}) {
         register_handler(
@@ -2081,7 +2199,7 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     }
     const bool is_gx2_query_or_setup =
         symbol.starts_with("GX2Get") || symbol.starts_with("GX2Calc") ||
-        symbol.starts_with("GX2Init") || symbol.starts_with("GX2Query") ||
+        symbol.starts_with("GX2Init") || symbol.starts_with("GX2QueryGet") ||
         symbol.starts_with("GX2Temp") || symbol.starts_with("GX2Sample") ||
         symbol.starts_with("GX2GPUTime") ||
         symbol.starts_with("GX2DebugTag") ||
