@@ -100,9 +100,23 @@ void test_encode_rejects() {
     test::require(!encode_surface_pixels(rgba, 2, 2, 0x1A, small, linear),
                   "an image smaller than the surface is rejected, not overrun");
 }
+void test_format_filter() {
+    test::require(readback_format_allowed("1+7", 0x07) && readback_format_allowed("1+7", 0x01) &&
+                      !readback_format_allowed("1+7", 0x19), "+ separates ids too");
+    test::require(readback_format_allowed(nullptr, 0x19) && readback_format_allowed("", 0x07),
+                  "no list: every format");
+    test::require(readback_format_allowed("1,7", 0x07) && readback_format_allowed("1,7", 0x01) &&
+                      !readback_format_allowed("1,7", 0x19),
+                  "list restricts to R8 and RG8");
+    test::require(readback_format_allowed("1a", 0x1A) && !readback_format_allowed("1a", 0x01),
+                  "hex multi-digit id, no prefix match");
+    test::require(readback_format_allowed("7", 0x207) && !readback_format_allowed("x,", 0x07),
+                  "high format bits ignored; junk matches nothing");
+}
 }  // namespace
 
 int main() {
+    test_format_filter();
     test_policy_parsing();
     test_signal_modes();
     test_readback_set_sequences();

@@ -53,6 +53,36 @@ constexpr bool invalidate_signals_readback(ReadbackPolicy policy,
     return false;
 }
 
+// NWIIU_RT_READBACK_FORMATS="1,7" (hex GX2 surface format ids, low 6 bits):
+// restrict the readback to those formats (e.g. R8/RG8 paint masks), so a game
+// that only needs a CPU copy of small mask targets does not pay for the large
+// colour targets. Unset or empty: every supported format.
+inline bool readback_format_allowed(const char* list, uint32_t format) {
+    if (list == nullptr || list[0] == '\0') {
+        return true;
+    }
+    const char* p = list;
+    while (*p != '\0') {
+        uint32_t v = 0;
+        bool any = false;
+        while ((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            const char c = *p++;
+            v = v * 16 + static_cast<uint32_t>(c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10);
+            any = true;
+        }
+        if (any && v == (format & 0x3Fu)) {
+            return true;
+        }
+        if (*p == ',') {
+            ++p;
+        } else if (*p != '\0' && !any) {
+            ++p;
+        }
+    }
+    return false;
+}
+
 // Keys to download for one GX2Invalidate(mode, buffer, size). size 0xFFFFFFFF
 // is the full-range sentinel; size 0 carries no usable range. Only gpu_valid
 // surfaces whose guest RAM is stale (!guest_valid) qualify, so a surface is
