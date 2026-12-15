@@ -22,7 +22,10 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include "runtime/wua_vfs.h"
+
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -64,6 +67,9 @@ std::string validate_profile(const Profile& p);
 
 struct Options {
     std::filesystem::path title_root;
+    // A .wua title (set instead of walking title_root): the scan lists and reads the archive in place, update
+    // layer over base, with Loadiine-relative virtual paths. Generic: first-launch scan of a .wua-only install.
+    std::shared_ptr<wua::Archive> archive;
     Profile profile;
     std::filesystem::path cache_dir;
     std::string stamp;                    // default: shcache::build_stamp()

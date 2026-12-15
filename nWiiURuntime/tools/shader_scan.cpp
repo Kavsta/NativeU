@@ -78,6 +78,15 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nwiiu_shader_scan: --emit-variants needs --verify-journal DIR\n");
         return 3;
     }
+    if (wua::is_wua_file(opt.title_root)) {  // --title-root may name a .wua (update over base, read in place)
+        const char* override_title = std::getenv("NWIIU_WUA_TITLE");
+        std::string error;
+        opt.archive = wua::Archive::open(opt.title_root, override_title ? override_title : "", &error);
+        if (!opt.archive) {
+            std::fprintf(stderr, "nwiiu_shader_scan: cannot open .wua: %s\n", error.c_str());
+            return 3;
+        }
+    }
     if (opt.cache_dir.empty()) opt.cache_dir = shcache::ShaderCache::default_dir();
     const auto loaded = scan::load_profile(profile_path);
     if (!loaded.profile) {

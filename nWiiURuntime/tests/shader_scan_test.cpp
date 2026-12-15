@@ -22,6 +22,10 @@
 
 #include <zlib.h>
 
+#ifdef NWIIU_HAVE_ZSTD
+#include "wua_test_util.h"
+#endif
+
 namespace {
 using namespace nwii::runtime;
 using namespace nwii::runtime::scan;
@@ -145,6 +149,55 @@ void A2_uncompressed_archives() {
 }
 
 // ------------------------------------------------------------- determinism
+
+#ifdef NWIIU_HAVE_ZSTD
+// A .wua title is scanned in place (update layer over base): same stages, report counts and cache bytes as the
+// same files in a folder; the update layer's file wins over the base's.
+void A3_wua_title_matches_folder() {
+    test::TempDir tmp;
+    const auto folder = tmp.path() / "dump";
+    make_title(folder);
+    const std::string layer = "0005000010176900_v16";
+    wua_test::pack_folder(folder, layer, tmp.path() / "t.wua");
+    check(wua::is_wua_file(tmp.path() / "t.wua"), "A3 archive written");
+    const auto from_folder = run_scan(options(folder, tmp.path() / "cf"));
+    std::string error;
+    auto o = options(tmp.path() / "t.wua", tmp.path() / "cw");
+    o.archive = wua::Archive::open(tmp.path() / "t.wua", "", &error);
+    check(static_cast<bool>(o.archive), "A3 archive opens");
+    const auto from_wua = run_scan(o);
+    check(!from_wua.refused && from_wua.failures.empty(), "A3 wua scan succeeds");
+    check(from_wua.files_seen == from_folder.files_seen && from_wua.archives == from_folder.archives &&
+              from_wua.unique_vs == from_folder.unique_vs && from_wua.unique_ps == from_folder.unique_ps &&
+              from_wua.programs == from_folder.programs,
+          "A3 wua report counts equal the folder's");
+    check(from_wua.files_seen == 2 && from_wua.ps_translated == 2, "A3 both archives read through the wua");
+    check(tree(tmp.path() / "cw", "st") == tree(tmp.path() / "cf", "st") && !tree(tmp.path() / "cw", "st").empty(),
+          "A3 stored stages are byte-identical to the folder scan");
+    // update overlay: an update layer with only beta replaced by alpha's bytes
+    const auto upd = tmp.path() / "upd";
+    {
+        const auto raw = fsha::build(archive_a());
+        write_bytes(upd / "content/shaders/beta.bfsha.lz", fsha::lz11_wrap(raw));
+    }
+    std::map<std::string, std::string> files;
+    for (const auto& root : {std::pair{folder, layer}, std::pair{upd, std::string("0005000e10176900_v288")}}) {
+        for (const auto& e : std::filesystem::recursive_directory_iterator(root.first)) {
+            if (!e.is_regular_file()) continue;
+            std::ifstream in(e.path(), std::ios::binary);
+            files[root.second + "/" + e.path().lexically_relative(root.first).generic_string()] =
+                std::string(std::istreambuf_iterator<char>(in), {});
+        }
+    }
+    wua_test::build(tmp.path() / "u.wua", files);
+    auto ou = options(tmp.path() / "u.wua", tmp.path() / "cu");
+    ou.archive = wua::Archive::open(tmp.path() / "u.wua", "", &error);
+    check(static_cast<bool>(ou.archive), "A3 overlaid archive opens");
+    const auto over = run_scan(ou);
+    check(over.files_seen == 2 && over.archives == 1 && over.archives_duplicate == 1,
+          "A3 the update's beta (= alpha bytes) replaces the base's: the two files now dedupe");
+}
+#endif
 
 void D1_two_scans_identical() {
     test::TempDir tmp;
@@ -1865,6 +1918,9 @@ int main(int argc, char** argv) {
     }
     A1_counts_and_dedupe();
     A2_uncompressed_archives();
+#ifdef NWIIU_HAVE_ZSTD
+    A3_wua_title_matches_folder();
+#endif
     D1_two_scans_identical();
     D2_thread_counts();
     D3_listing_order();

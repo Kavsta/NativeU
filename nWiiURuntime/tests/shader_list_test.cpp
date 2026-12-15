@@ -14,6 +14,9 @@
 #include "support/fsha_builder.h"
 #include "support/latte_fixtures.h"
 #include "test_support.h"
+#ifdef NWIIU_HAVE_ZSTD
+#include "wua_test_util.h"
+#endif
 
 #include <chrono>
 #include <cstdio>
@@ -453,6 +456,19 @@ void S2_first_launch_resolves_exactly() {
     check(firstlaunch::needs_scan(box_b, firstlaunch::marker("other", list, sigs)),
           "S2 another build stamp rescans");
     check(firstlaunch::run(req).skipped, "S2 run() honours the marker");
+#ifdef NWIIU_HAVE_ZSTD
+    {  // the same title as a .wua: the first-launch scan reads the archive in place (no folder needed)
+        wua_test::pack_folder(tmp.path() / "content", "0005000010176900_v0/content", tmp.path() / "w.wua");
+        auto wreq = req;
+        wreq.title_root = tmp.path() / "w.wua";
+        wreq.cache_dir = tmp.path() / "box_w";
+        const auto wout = firstlaunch::run(wreq);
+        check(wout.ran && wout.why.empty() && wout.report.failures.empty(), "S2w a .wua title scans in place");
+        check(wout.catalog && wout.report.ps_catalog == out.report.ps_catalog && wout.report.ps_catalog == 2 &&
+                  wout.report.index_entries == out.report.index_entries,
+              "S2w the .wua scan finds the same programs and index as the folder scan");
+    }
+#endif
     // a register-variant file next to the signatures (<sigs>.nwvr) is part of the marker and is loaded by the scan
     check(firstlaunch::variants_path(sigs) == tmp.path() / "t.nwvr" && firstlaunch::variants_path({}).empty(),
           "S2 variants file sits next to the signatures");

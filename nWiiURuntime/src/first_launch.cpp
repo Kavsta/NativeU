@@ -69,16 +69,22 @@ Outcome run(const Request& req) {
         o.why = "no title root";
         return o;
     }
+    std::shared_ptr<wua::Archive> archive;
     if (wua::is_wua_file(req.title_root)) {
-        // The scanner walks real directories; a .wua title is served in place
-        // (CafeFilesystem) and has none. Shipped lists / harvested caches still apply.
-        o.why = "title is a .wua archive: first-launch shader scan needs a folder";
-        return o;
+        // The scanner reads the archive in place (same layer pick as the runtime's CafeFilesystem).
+        const char* override_title = std::getenv("NWIIU_WUA_TITLE");
+        std::string error;
+        archive = wua::Archive::open(req.title_root, override_title ? override_title : "", &error);
+        if (!archive) {
+            o.why = "cannot open .wua for the first-launch shader scan: " + error;
+            return o;
+        }
     }
     auto& c = progress::counters();
     o.catalog = std::make_shared<plist::PsCatalog>();
     scan::Options opt;
     opt.title_root = req.title_root;
+    opt.archive = archive;
     opt.profile = req.profile;
     opt.cache_dir = req.cache_dir;
     opt.stamp = req.stamp;
