@@ -433,6 +433,16 @@ COMPAT_FAST_DEFAULTS = {
 }
 
 
+# Optional shared renderer preset. Keep opt-in scheduling independent of
+# game identity, texture correctness experiments, clock speed and FPS caps.
+THREADED_FAST_DEFAULTS = {
+    "HOST_THREADS": "0", "RENDER_THREAD": "1", "RENDER_THREAD_SNAP": "2",
+    "RENDER_THREAD_RING": "2048", "RENDER_THREAD_SURF_ASYNC": "2",
+    "RENDER_THREAD_YIELD": "1", "PREP_INDEX_VIEW": "1",
+    "RESIDENT_GEOMETRY": "1", "RESIDENT_SLAB": "1", "SCAN_ASYNC": "4",
+}
+
+
 def fast_launch_settings(digest, *, compatibility=False, profile=None):
     """Emit only trusted constants into the app. Never interpolate a path into shell code."""
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
@@ -441,19 +451,28 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
         return "\n".join(f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
                          for key, value in COMPAT_FAST_DEFAULTS.items())
     defaults = FAST_DEFAULTS.copy()
+    lines = []
     if is_tphd_profile(profile):
         # The shared v81 list was captured without the DOT modifier key salt.
         defaults["DOT_MODIFIERS"] = "0"
     elif profile is None or profile.resolve() == (ROOT / "configs/generic.toml").resolve():
         # A render loop behind the vblank grid may never give a ready
         # lower-priority loader or save thread a turn on its guest core.
+        # Metal can keep constant-index shader registers in locals. The
+        # converter leaves indirect accesses and unfamiliar layouts intact.
+        # Export before the regular defaults so an explicit value always wins.
+        lines.append('if [[ "${NWIIU_THREADED_FAST-0}" == 1 ]]; then')
+        lines.extend(f'    export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
+                     for key, value in THREADED_FAST_DEFAULTS.items())
+        lines.append("fi")
         defaults.update(STARVE_GUARD_MS="24", TEX_SAMPLE_C="2",
                         TEX_ARRAY="1", RT_MIP="1", CUBE="1", TEX_SNORM="1", TEX_OFFSETS="1",
-                        SCAN_RGB10_TABLE="1")
+                        SCAN_RGB10_TABLE="1", MSL_SCALAR_REGS="1",
+                        TEX_SIG_FAST="1")
     if digest == DR_LUIGI_US:
         defaults.update(SYSTEM_REGION="2", COUNTRY_ID="49")
-    lines = [f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
-             for key, value in defaults.items()]
+    lines.extend(f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
+                 for key, value in defaults.items())
     lines.append('export NWIIU_SHADER_CACHE_DIR="${NWIIU_SHADER_CACHE_DIR-$data/shaders/'
                  + digest + '}"')
     return "\n".join(lines)

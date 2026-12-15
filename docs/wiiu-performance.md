@@ -10,6 +10,27 @@ The builder isolates the fast build from the standard one. Shared-runtime builds
 
 The full US Mario Party 10 profile retains its own renderer and runtime settings. With the flag it requests native regions at generation time. Its launcher enables fast dispatch, borrowed register snapshots during GX2 recording and [ordered texture uploads](#ordered-uploads-with-prepared-draw-submission) on the prepared draw thread. Explicit environment settings take precedence. Both renderers use the same bounded RGBA8 tile decoder. For MP10, using `--only-functions` selects the shared development runtime and bypasses the full profile and its RPL build. Keep those runs separate.
 
+## Threaded rendering with the generic fast launcher
+
+A shared-runtime app built with `--wiiu-fast` and the generic Wii U profile uses Metal locals for statically indexed shader registers and reads sampled texture signatures in place when supported. Indirect register access keeps the original shader representation. To compare with the previous settings, set `NWIIU_MSL_SCALAR_REGS=0` and `NWIIU_TEX_SIG_FAST=0`.
+
+For a separate trial, opt into threaded rendering on the same build. Use a private test directory and the same starting save as the control.
+
+```sh
+NWIIU_USER_DIR="$(mktemp -d)" NWIIU_MUTE=1 NWIIU_THREADED_FAST=1 \
+  "$HOME/Applications/Wii U Trial.app/Contents/MacOS/Launch"
+```
+
+The launcher queues draw inputs by value, lets the guest scheduler resume between queued commands, reuses resident geometry buffers and delays the paired display copy by one swap. Explicit settings still take priority. Omit `NWIIU_THREADED_FAST` for the synchronous control. The preset does not force a frame rate, change the guest clock, enable timing grace or enable experimental array targets. Compatibility runtimes and custom profiles retain their own settings.
+
+Check the actual scene and draw counts before comparing frame times. A stalled loading screen can still present at full speed. In a separate diagnostic run set `NWIIU_RENDER_THREAD_VERIFY=1`. In `RT-STATS`, check actual read mismatches and coverage misses, then `copies`, `changed` and `outside`. The latter two count changed snapshots and ranges without a reference. Compare `live_diffs` to the final whole-binding differences by class. A whole binding can change in live memory while the draw uses its saved subrange correctly. The check covers captured guest ranges and excludes untracked data such as texture payloads. Verification changes frame timing.
+
+### Splatoon USA v288
+
+Two focused, warm-cache replays with the threaded preset on Metal measured 55.81–59.27 FPS during the tutorial introduction and 58.49–59.28 FPS at the tilt prompt. The same runner with the generic fast settings and threading off measured 37.79 and 51.59 FPS respectively. Both windows end before free movement.
+
+A separate keyboard playtest with a private motion helper reached the wall. No ink appeared to swim through, and the player could not climb. The focused portion after handoff averaged 54.04 FPS over 16,216 frames, with 32 frames over 100 ms. The runtime counted 151 live shader or pipeline operations over 16 ms. The two longest focused frames (1.89 and 2.17 seconds) occurred before the first logged live compilation. Check those stalls separately from shader warmup.
+
 ## How to reproduce a measurement
 
 1. Give each run a private `NWIIU_USER_DIR`. Use the same initial save state, input, renderer, resolution, focus and hardware. Keep console content and generated files local. Use one game at a time.
