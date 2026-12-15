@@ -782,12 +782,22 @@ public:
         // sequential word reads hit the same range: try the last hit first
         if (const uint8_t* p = in(ranges_[last_], address, size)) return p;
         if (sorted_ != nullptr) {
+            // Shader words and texture data are often sequential reads in
+            // the gaps between snapshots. Only cache a gap in the union of
+            // all intervals, never a miss due to the requested read size.
+            if (address >= gap_begin_ && address < gap_end_) return nullptr;
             // last entry starting at or below the address, then back while
             // an earlier entry may still reach past it
             size_t lo = 0, hi = count_;
             while (lo < hi) {
                 const size_t mid = (lo + hi) / 2;
                 if (sorted_[mid].start <= address) lo = mid + 1; else hi = mid;
+            }
+            const uint64_t covered_end = lo ? sorted_[lo - 1].max_end : 0;
+            if (covered_end <= address) {
+                gap_begin_ = covered_end;
+                gap_end_ = lo < count_ ? sorted_[lo].start : uint64_t{1} << 32;
+                return nullptr;
             }
             const uint64_t end = uint64_t{address} + size;
             for (size_t i = lo; i-- > 0;) {
@@ -819,6 +829,28 @@ private:
     const uint8_t* base_{};
     const Sorted* sorted_{};
     mutable size_t last_{};
+    mutable uint64_t gap_begin_{}, gap_end_{};
+};
+
+// VERIFY only. A whole-binding hash may sample live RAM when only part of
+// the binding was copied. Compare those live reads and the actual stored
+// subranges independently against the immutable record-time shadow.
+struct SnapshotAudit {
+    uint64_t compared{}, changed{}, outside{};
+    uint32_t live_mask{};
+    void compare_copy(const SnapView& shadow, const SnapRange& r, const uint8_t* base) {
+        const auto* original = shadow.find(r.address, r.size);
+        if (!original) {
+            ++outside;  // e.g. a render target outside the input shadow
+            return;
+        }
+        ++compared;
+        changed += std::memcmp(original, base + r.offset, r.size) != 0;
+    }
+    void compare_live(size_t kind, const uint8_t* original, const uint8_t* now, size_t size) {
+        if (original && std::memcmp(original, now, size) != 0)
+            live_mask |= 1u << kind;
+    }
 };
 
 // NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound

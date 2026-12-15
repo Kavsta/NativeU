@@ -8,6 +8,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_bcn.h"
+#include "runtime/gx2_clear_fill.h"
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_prep_index_hash.h"
@@ -809,23 +810,27 @@ private:
             if (r.semantic == semantic) return r.instance;
         return false;
     }
-    // Fetch rates of the bound fetch shader, cached per shader address and
-    // re-read when its program bytes change.
+    // Compare every byte on lookup. Reuse storage without retaining a guest
+    // pointer or sharing mutable entries across renderer instances.
+    struct FetchRateEntry {
+        std::vector<uint8_t> program;
+        std::vector<LatteFetchRate> rates;
+    };
+    std::map<uint32_t, FetchRateEntry> fetch_rate_cache_;
+    std::vector<uint8_t> fetch_program_;
     const std::vector<LatteFetchRate>& fetch_rates(const Gx2State& state) {
-        struct Entry { std::vector<uint8_t> program; std::vector<LatteFetchRate> rates; };
-        static std::map<uint32_t, Entry> cache;
         const uint32_t fs = state.fetch_shader_address;
         if (fs == 0) return no_fetch_rates();
         const uint32_t size = mem_.read32(fs + 8, 0);
         const uint32_t address = mem_.read32(fs + 12, 0);
         if (size == 0 || size > 0x10000) return no_fetch_rates();
-        std::vector<uint8_t> program(size);
-        mem_.read_bytes(address, program, 0);
-        if (cache.size() > 4096) cache.clear();
-        auto& e = cache[fs];
-        if (e.program != program) {
-            e.rates = latte_fetch_rates(program);
-            e.program = std::move(program);
+        fetch_program_.resize(size);
+        mem_.read_bytes(address, fetch_program_, 0);
+        if (fetch_rate_cache_.size() > 4096) fetch_rate_cache_.clear();
+        auto& e = fetch_rate_cache_[fs];
+        if (e.program != fetch_program_) {
+            e.rates = latte_fetch_rates(fetch_program_);
+            e.program.swap(fetch_program_);
         }
         return e.rates;
     }
@@ -3340,15 +3345,14 @@ private:
         std::span<const Gx2UniformBlockState> blocks,
         std::span<const LatteUniformBlockRef> refs,
         std::span<const uint32_t> fetch_blocks = {},
-        const char* stage = "shader") {
+        size_t suffix_words = 0) {
         CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
-        static_cast<void>(stage);
         std::vector<uint32_t> values;
         if (uniform_reserve_) {
             // Growing for block/fetch data otherwise reallocates and recopies
-            // register words. Include room for the pixel alpha-test suffix.
+            // register words. Include any pixel alpha and component-map suffix.
             values.reserve(registers.size() + std::max<size_t>(1, refs.size()) * 4 +
-                           fetch_blocks.size() * kLatteFetchBlockVectors * 4 + 4);
+                           fetch_blocks.size() * kLatteFetchBlockVectors * 4 + suffix_words);
         }
         values.insert(values.end(), registers.begin(), registers.end());
         const auto append_fetch_blocks = [&] {
@@ -5269,9 +5273,11 @@ private:
             range_first = prep_rec->range_first;
         }
         std::vector<WiiUGpu::VertexStream> streams;
-        streams.reserve(translated.vertex_inputs.size());
-        const auto& rates = instance_fetch_on() ? fetch_rates(state)
-                                                : no_fetch_rates();
+        // A prepared hit already checked the fetch program and owns the
+        // decoded streams. Verification and instanced draws still decode.
+        if (!prep_skip) streams.reserve(translated.vertex_inputs.size());
+        const auto& rates = !prep_skip && instance_fetch_on()
+                                ? fetch_rates(state) : no_fetch_rates();
         for (const auto& input : prep_skip ? no_vertex_inputs() : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) {
                 return fallback("vertex-input-buffer-index-out-of-range");
@@ -5677,7 +5683,12 @@ private:
         } else if (visual_trace_active()) {
             ps_exports = pixel_export_mask(state);
         }
+        // Only the component-map suffix and visual trace consume these
+        // tags. Avoid a second guest descriptor decode per ordinary sample.
+        const bool component_map = latte_rt_comp_map_enabled();
+        const bool collect_tags = visual_trace_on_ || component_map;
         std::vector<SampleTag> sample_tags;
+        if (collect_tags) sample_tags.reserve(translated.ps_sampler_slots.size());
         std::vector<WiiUGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -5716,7 +5727,7 @@ private:
             // Like a descriptor with a null image, it reads transparent black.
             if (state.pixel_texture_addresses[slot] == 0) {
                 sampled.push_back(gpu_null_texture());
-                sample_tags.push_back({slot, TexSource::null_texture, 0});
+                if (collect_tags) sample_tags.push_back({slot, TexSource::null_texture, 0});
                 continue;
             }
             TextureView view(texture_view_, state.pixel_bindings.get(
@@ -5727,9 +5738,11 @@ private:
                     slot < state.pixel_sampler_addresses.size()
                         ? state.pixel_sampler_addresses[slot]
                         : 0u));
-                sample_tags.push_back(
-                    {slot, last_sample_src_,
-                     surface(state.pixel_texture_addresses[slot]).image});
+                if (collect_tags) {
+                    sample_tags.push_back(
+                        {slot, last_sample_src_,
+                         surface(state.pixel_texture_addresses[slot]).image});
+                }
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
@@ -5786,12 +5799,14 @@ private:
                 gpu_uniforms(state.vertex_uniform_registers,
                              state.vertex_uniform_blocks,
                              translated.vertex_uniform_blocks,
-                             translated.vertex_fetch_blocks, "vertex");
+                             translated.vertex_fetch_blocks);
             pixel_uniforms =
                 gpu_uniforms(state.pixel_uniform_registers,
                              state.pixel_uniform_blocks,
                              translated.fragment_uniform_blocks,
-                             translated.fragment_fetch_blocks, "pixel");
+                             translated.fragment_fetch_blocks,
+                             (latte_alpha_test_enabled() ? 4u : 0u) +
+                                 (component_map ? kLatteRtCompMapSlots : 0u));
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
@@ -5840,7 +5855,7 @@ private:
                         : 0.0f),
                  on ? state.alpha_test.args[2] : 0u, 0u, 0u});
         }
-        if (latte_rt_comp_map_enabled()) {
+        if (component_map) {
             // wwhd4 NWIIU_RT_COMP_MAP: `uvec4 rsw[4]` after `at` (or after the
             // fetch blocks): the GX2 component select of every pixel slot whose
             // texture is bound straight from the GPU (render target / depth),
@@ -8954,7 +8969,9 @@ private:
                                         sync_experiment == CaptureExperiment::stage_reuse ||
                                         sync_experiment == CaptureExperiment::resident_geometry;
         render_timing_ = async != nullptr ? async->timing : sync_stage_profile;
-        uniform_reserve_ = async != nullptr && async->uniform_reserve;
+        // Size synchronous uploads once. Preserve the separate async
+        // experiment's baseline and its explicit reserve control.
+        uniform_reserve_ = async == nullptr || async->uniform_reserve;
         static const bool resident_gate =
             resident_geometry_gate(NWII_CACHED_GETENV("NWIIU_RESIDENT_GEOMETRY"));
         static const bool resident_control =
@@ -9102,7 +9119,7 @@ private:
         uint64_t swaps{}, draws{}, draw_ns{}, uniform_ns{}, submit_ns{};
         std::array<uint64_t, 6> events{};
     } render_cost_;
-    bool uniform_reserve_{}; // render thread only; opt-in live comparison
+    bool uniform_reserve_{}; // render thread only
     bool render_timing_{}; // render thread only; commands carry immutable timing selection
     struct CaptureProfile {
         uint64_t draws{}, bytes{}, prepare_ns{}, collect_ns{}, texture_ns{};
@@ -9754,10 +9771,12 @@ private:
     // the shader does not use are included, so the count is an upper bound.
     static constexpr std::array<const char*, 5> kLiveVerifyNames{
         "texdesc", "sampler", "ublock", "index", "vertex"};
-    // With stage 2c copies, `view` is the command's copies: the execute-time
-    // hash then covers what the renderer actually reads.
+    // When the command covers only part of a binding, this conservative
+    // hash reads the whole binding live. Audit those reads separately.
     std::array<uint64_t, 5> live_ranges_hash(const Gx2State& state,
-                                             const rthread::SnapView* view = nullptr) const {
+                                             const rthread::SnapView* view = nullptr,
+                                             const rthread::SnapView* shadow = nullptr,
+                                             rthread::SnapshotAudit* audit = nullptr) const {
         const auto& memory = image_.memory;
         std::array<rthread::RangeHash, 5> hash{};
         const auto add = [&](size_t kind, uint32_t address, uint64_t size) {
@@ -9768,9 +9787,19 @@ private:
                     return;
                 }
             }
+            const uint8_t* original = shadow && audit ? shadow->find(address, size) : nullptr;
             try {
                 memory.visit_bytes(address, size, 0,
                     [&](const uint8_t* data, size_t count) {
+                        if (original) {
+                            // The guest may write live memory between a comparison and
+                            // a second walk for the hash. Inspect the same sample twice.
+                            thread_local std::vector<uint8_t> sample;
+                            sample.assign(data, data + count);
+                            data = sample.data();
+                            audit->compare_live(kind, original, data, count);
+                            original += count;
+                        }
                         hash[kind].add(data, count);
                     });
             } catch (...) {
@@ -10032,8 +10061,8 @@ private:
         uint32_t kind{}, address{};
         uint64_t size{}, at{};  // at = offset in the command's arena block
     };
-    template <class Add>
-    static void live_snap_descriptors(const std::vector<LivePlanned>& planned,
+    template <class Ranges, class Add>
+    static void live_snap_descriptors(const Ranges& planned,
                                       const Gx2State& state, Add&& add) {
         const auto descriptor = [&](uint32_t address, uint32_t size) {
             if (address == 0) return;
@@ -10180,6 +10209,10 @@ private:
             return to;
         };
         live_snap_full(state, add, 8u << 20);
+        // Render targets and scan/clear descriptors are also copied by
+        // live_snap_capture. Include them in the independent shadow even
+        // when no shader samples those targets as input textures.
+        live_snap_descriptors(command.shadow, state, add);
     }
 
     // Guest thread: a surface operation that needs its result (or may write
@@ -10226,6 +10259,14 @@ private:
                 }
             }
             if (captured) {
+                // This hook only decides whether guest memory needs a fill.
+                // The following clear event still runs in order. Never train
+                // the descriptor predictor here: its key excludes the color.
+                if (live_surf_async_ && live_snap_ &&
+                    clear_has_no_ram_fallback(op, descriptors[0])) {
+                    live_clear_no_fill_.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
                 // pmfix: content key, no descriptor addresses (a display-list
                 // replayed GX2CopySurface passes moving replay-block copies).
                 std::array<uint8_t, 2 * Gx2DescriptorCopy::kMaxBytes> bytes{};
@@ -10320,18 +10361,27 @@ private:
                         const rthread::SnapView view(
                             command->snaps.data(), command->snaps.size(),
                             live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_);
-                        if (command->verified) {
-                            const auto now_hash = live_ranges_hash(
-                                command->state, view.empty() ? nullptr : &view);
-                            ++live_verify_draws_;
-                            for (size_t i = 0; i < now_hash.size(); ++i)
-                                live_verify_bad_[i] += now_hash[i] != command->verify[i];
-                        }
-                        // stage 2d VERIFY: compare every read with the shadow
                         const rthread::SnapView shadow(
                             command->shadow.data(), command->shadow.size(),
                             live_shadow_ ? live_shadow_->base() : nullptr, &live_shadow_sorted_);
                         const bool checked = live_shadow_ && command->verified && !shadow.empty();
+                        if (command->verified) {
+                            live_audit_.live_mask = 0;
+                            if (checked) {
+                                for (const auto& r : command->snaps)
+                                    live_audit_.compare_copy(shadow, r, live_snap_->base());
+                            }
+                            const auto now_hash = live_ranges_hash(
+                                command->state, view.empty() ? nullptr : &view,
+                                checked ? &shadow : nullptr, &live_audit_);
+                            ++live_verify_draws_;
+                            for (size_t i = 0; i < now_hash.size(); ++i) {
+                                if (now_hash[i] == command->verify[i]) continue;
+                                ++live_verify_bad_[i];
+                                if (live_audit_.live_mask & (1u << i)) ++live_verify_live_[i];
+                            }
+                        }
+                        // stage 2d VERIFY: compare every actual read with the shadow
                         if (checked) {
                             live_check_.begin(&shadow, command->shadow_kind.data());
                             mem_.check(&live_check_);
@@ -10402,9 +10452,10 @@ private:
         }
         {
             char text[96];
-            std::snprintf(text, sizeof text, " surf_async=%.1f mispredict_total=%llu",
+            std::snprintf(text, sizeof text, " surf_async=%.1f mispredict_total=%llu clear_no_fill=%.1f",
                           live_surface_async_n_.exchange(0) / 300.0,
-                          static_cast<unsigned long long>(live_predictor_.mispredicts()));
+                          static_cast<unsigned long long>(live_predictor_.mispredicts()),
+                          live_clear_no_fill_.exchange(0) / 300.0);
             fences += text;
         }
         if (live_snap_) {
@@ -10499,6 +10550,18 @@ private:
                 verify += text;
             }
             live_check_.reset_counts();
+            std::snprintf(text, sizeof text, " copies=%llu changed=%llu outside=%llu live_diffs:",
+                          static_cast<unsigned long long>(live_audit_.compared),
+                          static_cast<unsigned long long>(live_audit_.changed),
+                          static_cast<unsigned long long>(live_audit_.outside));
+            verify += text;
+            for (size_t i = 0; i < kLiveVerifyNames.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%llu", kLiveVerifyNames[i],
+                              static_cast<unsigned long long>(live_verify_live_[i]));
+                verify += text;
+            }
+            live_verify_live_ = {};
+            live_audit_ = {};
             // the stage 2c whole-range hash below is an upper bound once the
             // copies are narrowed (unread bytes the guest rewrote count too)
             verify += " |";
@@ -10542,6 +10605,7 @@ private:
     uint32_t live_surf_async_{};
     rthread::SurfacePredictor live_predictor_;
     std::atomic<uint64_t> live_surface_async_n_{};
+    std::atomic<uint64_t> live_clear_no_fill_{};
     const std::array<Gx2DescriptorCopy, 2>* desc_overlay_{};  // render thread only
     std::atomic<uint64_t> live_commands_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_n_{};
@@ -10583,7 +10647,8 @@ private:
     std::vector<rthread::SnapView::Sorted> live_shadow_sorted_;  // render thread only
     rthread::ReadCheck live_check_;             // render thread only
     uint64_t live_verify_draws_{};             // render thread only
-    std::array<uint64_t, 5> live_verify_bad_{};
+    std::array<uint64_t, 5> live_verify_bad_{}, live_verify_live_{};
+    rthread::SnapshotAudit live_audit_{};
 
     ExecutionImage& image_;
     CafeRuntime& cafe_;

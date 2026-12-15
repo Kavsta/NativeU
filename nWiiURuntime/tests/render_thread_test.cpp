@@ -770,6 +770,37 @@ static void test_snap_view() {
     }
 }
 
+static void test_snap_gap_and_audit() {
+    std::array<uint8_t, 128> saved{};
+    std::array<uint8_t, 128> bytes{};
+    const rt::SnapRange whole{0x1000, 96, 0};
+    const rt::SnapView shadow(&whole, 1, saved.data());
+    const rt::SnapRange ranges[] = {
+        {0x1000, 8, 0}, {0x1004, 2, 4}, {0x1020, 4, 32},
+        {0x1030, 8, 48}, {0x1040, 4, 64}};
+    std::vector<rt::SnapView::Sorted> scratch;
+    const rt::SnapView view(ranges, 5, bytes.data(), &scratch);
+    test::require(!view.find(0x100A, 1) && !view.find(0x101F, 1), "sequential gap");
+    test::require(view.find(0x1007, 1) && view.find(0x1020, 4), "both gap boundaries");
+    test::require(!view.find(0x1031, 12) && view.find(0x1031, 4),
+                  "cross-boundary miss does not hide a short hit");
+    test::require(!view.find(0x1044, 1) && !view.find(0xFFFFFFFF, 1) &&
+                  view.find(0x1043, 1), "trailing gap excludes last copied byte");
+
+    rt::SnapshotAudit audit;
+    auto live = saved;
+    live[20] = 1;
+    audit.compare_live(2, saved.data(), live.data(), 96);
+    for (const auto& range : ranges) audit.compare_copy(shadow, range, bytes.data());
+    test::require(audit.live_mask == 4 && audit.compared == 5 && !audit.changed,
+                  "whole binding changed outside the saved slices");
+    bytes[32] = 1;
+    audit.compare_copy(shadow, ranges[2], bytes.data());
+    audit.compare_copy(shadow, {0x2000, 4, 0}, bytes.data());
+    test::require(audit.changed == 1 && audit.compared == 6 && audit.outside == 1,
+                  "corrupt copy and missing reference are counted separately");
+}
+
 // One thread: ticket ownership, wrap with padding, waits, overflow.
 static void test_snap_arena_single() {
     rt::SnapArena arena(256);
@@ -1603,6 +1634,7 @@ int main() {
     test_parse_snap();
     test_effective_surf_async();
     test_snap_view();
+    test_snap_gap_and_audit();
     test_snap_arena_single();
     // consumer held: everything queued before anything runs (ring and
     // arena large enough to hold the whole stream)

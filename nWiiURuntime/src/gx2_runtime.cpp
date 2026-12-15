@@ -1,3 +1,4 @@
+#include "runtime/gx2_clear_fill.h"
 #include "runtime/gx2_default_controls.h"
 #include "runtime/title_config.h"
 #include <cstdio>
@@ -255,20 +256,17 @@ void clear_color_surface(Memory& memory, uint32_t descriptor,
     memory.validate_range(descriptor, kColorBufferSize, pc,
                           MemoryAccess::read);
     const uint32_t format = read_be32(memory, descriptor + 0x14, pc);
-    const uint32_t format_id = format & 0x3Fu;
     const uint32_t image_size = read_be32(memory, descriptor + 0x20, pc);
     const uint32_t image = read_be32(memory, descriptor + 0x24, pc);
-    const bool is_float_r32 = format == 0x80Eu;
+    const ClearFill fill = clear_fill(format, color);
     if (image == 0 || image_size == 0) {
         return;
     }
-    const bool zero = color[0] == 0 && color[1] == 0 && color[2] == 0 &&
-                      color[3] == 0;
-    if (zero) {
+    if (fill == ClearFill::zero) {
         // A zero clear has the same all-zero byte representation across GX2
         // formats, including the formats that this CPU fallback cannot pack.
         memory.fill(image, image_size, std::array<uint8_t, 1>{0}, pc);
-    } else if (is_float_r32) {
+    } else if (fill == ClearFill::r32) {
         // WUT GX2_SURFACE_FORMAT_FLOAT_R32 (0x80E) is a one-channel 32-bit
         // float target. The clear value for its R channel is the first GX2
         // color argument; store that guest word in big-endian byte order.
@@ -278,22 +276,21 @@ void clear_color_surface(Memory& memory, uint32_t descriptor,
             static_cast<uint8_t>(color[0] >> 8),
             static_cast<uint8_t>(color[0])};
         memory.fill(image, image_size, pixel, pc);
-    } else if (format_id == 0x01) {
+    } else if (fill == ClearFill::r8) {
         // GX2_SURFACE_FORMAT_UNORM_R8 stores only the red channel per pixel.
         memory.fill(image, image_size,
                     std::array<uint8_t, 1>{unorm8(color[0])}, pc);
-    } else if (format_id == 0x07) {
+    } else if (fill == ClearFill::rg8) {
         // GX2 two-channel 8-bit surfaces store the red and green values.
         memory.fill(image, image_size,
                     std::array<uint8_t, 2>{unorm8(color[0]),
                                            unorm8(color[1])},
                     pc);
-    } else if (format_id == 0x16 || format_id == 0x19 ||
-               format_id == 0x1A) {
+    } else if (fill == ClearFill::rgba8 || fill == ClearFill::bgra8) {
         std::array<uint8_t, 4> pixel{
             unorm8(color[0]), unorm8(color[1]), unorm8(color[2]),
             unorm8(color[3])};
-        if (format_id == 0x19) {
+        if (fill == ClearFill::bgra8) {
             std::swap(pixel[0], pixel[2]);
         }
         memory.fill(image, image_size, pixel, pc);

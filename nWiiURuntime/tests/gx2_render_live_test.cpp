@@ -5,6 +5,7 @@
 // at that moment.
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
+#include "runtime/gx2_clear_fill.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/render_thread.h"
 #include "test_support.h"
@@ -297,6 +298,37 @@ void test_surface_request_carries_fallback_args() {
     test::require(sizes[0] == 0x9C && sizes[1] == 0, "clear: one colour-buffer descriptor");
 }
 
+void test_clear_ownership_query() {
+    Fixture f(true);
+    constexpr uint32_t desc = kData + 0x100, image = kData + 0x800;
+    auto copy = write_descriptor(f, desc, 0x9C, 4, 2, image, 0x20);
+    Gx2SurfaceOp op{Gx2SurfaceOp::Kind::clear, desc, 0, 0, 0,
+                    {0, 0, 0, std::bit_cast<uint32_t>(1.0f)}, 0x1234};
+    for (uint32_t format : {0x01u, 0x07u, 0x16u, 0x19u, 0x41Au, 0x80Eu}) {
+        copy.bytes[0x16] = static_cast<uint8_t>(format >> 8);
+        copy.bytes[0x17] = static_cast<uint8_t>(format);
+        test::require(!clear_has_no_ram_fallback(op, copy),
+                      "packed nonzero clear still needs ownership");
+    }
+    copy.bytes[0x16] = 8;
+    copy.bytes[0x17] = 0x23;
+    test::require(clear_has_no_ram_fallback(op, copy), "nonzero unsupported clear has no RAM fill");
+    test::require(!clear_has_no_ram_fallback(op, {}), "no descriptor cannot bypass");
+    auto short_copy = copy;
+    --short_copy.size;
+    test::require(!clear_has_no_ram_fallback(op, short_copy), "partial descriptor cannot bypass");
+    auto other = op;
+    other.kind = Gx2SurfaceOp::Kind::copy;
+    test::require(!clear_has_no_ram_fallback(other, copy), "copy still needs ownership");
+    f.image.memory.write32(image, 0x12345678, 0);
+    f.runtime->gx2().apply_surface_fallback(op, {copy, {}});
+    test::require(f.image.memory.read32(image, 0) == 0x12345678, "nonzero fallback preserves RAM");
+    op.color = {};
+    test::require(!clear_has_no_ram_fallback(op, copy), "zero clear on same target needs ownership");
+    f.runtime->gx2().apply_surface_fallback(op, {copy, {}});
+    test::require(f.image.memory.read32(image, 0) == 0, "zero fallback still clears RAM");
+}
+
 // stage 2b misprediction: the fallback reads the by-value descriptor copy,
 // not the guest bytes that changed after the request was queued.
 void test_surface_fallback_by_value() {
@@ -440,6 +472,7 @@ int main() {
     test_block_quarantine();
     test_surface_request();
     test_surface_request_carries_fallback_args();
+    test_clear_ownership_query();
     test_surface_fallback_by_value();
     test_replayed_copy_request_key_is_stable();
     test_off_is_unchanged();
