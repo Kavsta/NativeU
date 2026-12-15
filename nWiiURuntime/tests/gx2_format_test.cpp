@@ -257,6 +257,13 @@ void test_r4g4_r5g6b5_texels() {
 }
 
 int main() {
+    using namespace nwii::runtime;
+    static_assert(gx2_cube_faces(6) && gx2_cube_faces(12) && gx2_cube_faces(2046));
+    static_assert(!gx2_cube_faces(0) && !gx2_cube_faces(7) && !gx2_cube_faces(2052));
+    const auto faces = gx2_array_slices(0x10000, 0xc000, 12, 0);
+    test::require(faces.size() == 12 && faces[6].image == 0x16000 &&
+                  faces.back().image == 0x1b000 && faces.back().size == 0x1000,
+                  "two cube maps retain distinct consecutive face groups");
     test_comp_sel_replicate();
     test_array_slice_swizzle();
     test_array_slices();

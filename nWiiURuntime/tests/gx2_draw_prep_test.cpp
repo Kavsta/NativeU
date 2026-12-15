@@ -1342,6 +1342,17 @@ void test_deinstance_helpers() {
 }
 
 int main() {
+    test::require(!software_triangle_candidate(true, 16, 4, 681) &&
+                  !software_triangle_candidate(false, 32, 4, 3) &&
+                  !software_triangle_candidate(true, 8, 4, 2) &&
+                  software_triangle_candidate(true, 8, 4, 3) &&
+                  software_triangle_candidate(true, 32, 0x13, 4),
+                  "reject unusable fallback draws before taking GPU attachment");
+    test::require(instance_element_fits(0x1000, 48, 32, 8, 8) &&
+                  !instance_element_fits(0x1000, 48, 48, 0, 4) &&
+                  !instance_element_fits(0x1000, 48, 32, 12, 8) &&
+                  !instance_element_fits(0xffffffe0, 64, 32, 0, 4),
+                  "base instance must leave room for the complete attribute");
     test_content_memo_get();
     test_content_memo_get_shared();
     test_deinstance_helpers();

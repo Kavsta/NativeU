@@ -232,6 +232,67 @@ void test_copy_surface_ex_full_rect_copies() {
 
 // GX2CopySurface beyond the legacy RGBA8/RG8 level-0 path: an R8 surface and a
 // mip-level source (the legacy path threw "unsupported GX2CopySurface layout").
+void test_conditional_draws() {
+    Rig rig({"GX2QueryBegin", "GX2QueryEnd", "GX2QueryBeginConditionalRender",
+             "GX2QueryEndConditionalRender", "GX2DrawEx", "GX2DrawIndexedEx", "GX2DrawIndexedEx2"});
+    const auto call = [&](const char* name, std::array<uint32_t,8> args = {}) {
+        auto c = rig.cpu_for(name, args);
+        test::require(rig.run(c) == StopCategory::instruction_budget, "query command returns");
+    };
+    call("GX2QueryBegin", {2, kData});
+    call("GX2QueryEnd", {2, kData});
+    call("GX2QueryBeginConditionalRender", {2, kData, 0, 1});
+    call("GX2DrawEx", {4, 3, 0, 1});
+    call("GX2DrawIndexedEx", {4, 3, 0, kData + 256, 0, 1});
+    test::require(rig.state().draw_count == 0, "empty positive predicate suppresses both draws");
+    call("GX2QueryEndConditionalRender");
+    call("GX2DrawEx", {4, 3, 0, 1});
+    call("GX2QueryBeginConditionalRender", {2, kData, 0, 0});
+    call("GX2DrawEx", {4, 3, 0, 1});
+    call("GX2QueryEndConditionalRender");
+    test::require(rig.state().draw_count == 2, "end and inverted predicate restore draws");
+    call("GX2QueryBegin", {2, kData});
+    call("GX2DrawEx", {4, 3, 0, 1});
+    call("GX2QueryEnd", {2, kData});
+    call("GX2QueryBeginConditionalRender", {2, kData, 0, 1});
+    call("GX2DrawEx", {4, 3, 0, 1});
+    test::require(rig.state().draw_count == 4, "reusing a query invalidates stale empty result");
+    call("GX2QueryEndConditionalRender");
+    call("GX2DrawIndexedEx2", {4, 3, 9, kData + 256, 1, 2, 7});
+    test::require(rig.state().last_draw.base_instance == 7 && rig.state().last_draw.instances == 2 &&
+                  rig.state().last_draw.offset == 1, "indexed extended base and instance count");
+    call("GX2DrawIndexedEx", {4, 3, 9, kData + 256, 1, 2, 7});
+    test::require(rig.state().last_draw.base_instance == 0, "ordinary indexed draw ignores r9");
+}
+
+void test_copy_volume_planes() {
+    Rig rig({"GX2CopySurface"});
+    constexpr uint32_t src = kData + 0x100, dst = kData + 0x200;
+    constexpr uint32_t linear = kData + 0x10000, tiled = kData + 0x20000;
+    put_surface(rig, src, linear, 16, 8, 16, 1);
+    put_surface(rig, dst, tiled, 16, 8, 3, 1);
+    for (auto d : {src, dst}) {
+        rig.w32(d, 2);
+        rig.w32(d + 0x0c, 5);
+        rig.w32(d + 0x20, (d == src ? 5 : 8) * 128);
+        rig.w32(d + 0x3c, 16);
+    }
+    rig.w32(linear + 4 * 128 + 16 + 8, 0x12345678);
+    rig.w32(tiled + 256 + 64 + 16, 0xabcdef01);
+    auto c = rig.cpu_for("GX2CopySurface", {src, 0, 4, dst, 0, 2});
+    test::require(rig.run(c) == StopCategory::instruction_budget &&
+                  rig.r32(tiled + 256 + 128 + 16) == 0x12345678 &&
+                  rig.r32(tiled + 256 + 64 + 16) == 0xabcdef01,
+                  "R8 volume writes only the selected microtile plane");
+    c = rig.cpu_for("GX2CopySurface", {src, 0, 4, dst, 0, 4});
+    test::require(rig.run(c) == StopCategory::instruction_budget &&
+                  rig.r32(tiled + 512 + 256 + 16) == 0x12345678,
+                  "thick Z groups advance by four planes");
+    c = rig.cpu_for("GX2CopySurface", {dst, 0, 2, src, 0, 1});
+    test::require(rig.run(c) == StopCategory::instruction_budget &&
+                  rig.r32(linear + 128 + 16 + 8) == 0x12345678, "volume readback");
+}
+
 void test_copy_surface_generic_formats_and_mips() {
     Rig rig({"GX2CopySurface"});
     {
@@ -424,6 +485,8 @@ int main() {
     test_every_tphd_gx2_import_is_bound();
     test_clear_values_and_queries();
     test_copy_surface_ex_full_rect_copies();
+    test_conditional_draws();
+    test_copy_volume_planes();
     test_copy_surface_generic_formats_and_mips();
     test_tiling_aperture_round_trip();
     test_tiling_aperture_repeat_sees_changes();

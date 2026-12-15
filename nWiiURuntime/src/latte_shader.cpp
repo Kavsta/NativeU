@@ -1122,7 +1122,10 @@ private:
                 output << "    }\n  }\n";
                 continue;
             }
-            if (opcode == 0x18 && latte_sample_c_enabled()) {
+            // SAMPLE_C_LZ uses the same compare, pinned to the base level.
+            // textureGather already operates on the base level.
+            const bool compare = (opcode == 0x18 || opcode == 0x1B) && latte_sample_c_enabled();
+            if (compare) {
                 // wwhd2 NWIIU_TEX_SAMPLE_C: SAMPLE_C = depth-compare sample.
                 // Manual compare (LEQUAL, reference = src.w) on the raw depth
                 // texel; no hardware PCF. Result replicated to all channels.
@@ -1152,11 +1155,12 @@ private:
                     output << "  }\n";
                     continue;
                 }
-                output << "  { float cmpd = texture(tex" << resource
+                output << "  { float cmpd = " << (opcode == 0x1B ? "textureLod(tex" : "texture(tex")
+                       << resource
                        << (c_array ? ", vec3(" : ", vec2(") << selected(rs, (w2 >> 20) & 7u) << ", "
                        << selected(rs, (w2 >> 23) & 7u)
                        << (c_array ? ", " + selected(rs, (w2 >> 26) & 7u) : std::string{})
-                       << ")).r;\n"
+                       << (opcode == 0x1B ? "), 0.0).r;\n" : ")).r;\n")
                        << "    vec4 texel = vec4(" << rs
                        << ".w <= cmpd ? 1.0 : 0.0);\n";
             } else if (opcode == 0x0F && latte_fetch4_enabled()) {
@@ -1180,7 +1184,7 @@ private:
                                    : std::string(")"))
                        << ");\n";
             }
-            if ((opcode == 0x18 && latte_sample_c_enabled()) ||
+            if (compare ||
                 (opcode == 0x0F && latte_fetch4_enabled())) {
                 emit_tex_result("texel", "float");
                 output << "  }\n";
@@ -1200,9 +1204,24 @@ private:
             // wwhd2 NWIIU_TEX_ARRAY: 2D array slot sampled at (s, t, slice);
             // the sampler2DArray lookup rounds and clamps the slice itself.
             const bool is_array = !is_cube && slot_array(resource);
-            output << "  { vec4 texel = "
-                   << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
-                                                       : "texture(tex")
+            // GX2 stores signed offsets in half-texel units. Use constant
+            // texel offsets so the sampler applies them at the selected LOD.
+            // The third array coordinate selects a layer, never a Z offset.
+            const bool volume = resource < 16 &&
+                (latte_layer_volume_bits(cube_mask_, latte_tex_array_enabled()) &
+                 (1u << resource));
+            const auto texel_offset = [](uint32_t bits) {
+                const int v = static_cast<int>(bits & 31u);
+                return (v < 16 ? v : v - 32) / 2;
+            };
+            const int dx = texel_offset(w2);
+            const int dy = texel_offset(w2 >> 5);
+            const int dz = volume ? texel_offset(w2 >> 10) : 0;
+            const bool use_offset = !is_cube && opcode >= 0x10 &&
+                (dx || dy || dz) && latte_tex_offsets_enabled();
+            output << "  { vec4 texel = texture"
+                   << (opcode == 0x11 || opcode == 0x13 ? "Lod" : "")
+                   << (use_offset ? "Offset(tex" : "(tex")
                    << resource << (is_cube || is_array ? ", vec3(" : ", vec2(")
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 20) & 7u)
@@ -1220,15 +1239,21 @@ private:
                 output << " + 6.0 * floor(cubeIndex" << resource << " + 0.5)";
             }
             output << ")";
-            if (opcode == 0x12) {  // SAMPLE_LB: bias = src.w + lod_bias (1.3.3 fixed)
+            if (opcode == 0x11) {
+                output << ", R[" << source_gpr << "].w";
+            } else if (opcode == 0x13) {
+                output << ", 0.0";
+            }
+            if (use_offset) {
+                output << (volume ? ", ivec3(" : ", ivec2(") << dx << ", " << dy;
+                if (volume) output << ", " << dz;
+                output << ")";
+            }
+            if (opcode == 0x12) {  // SAMPLE_LB takes its bias after the offset.
                 int32_t lod_bias = static_cast<int32_t>((w1 >> 21) & 0x7Fu);
                 if (lod_bias >= 64) lod_bias -= 128;
                 output << ", R[" << source_gpr << "].w + "
                        << (static_cast<float>(lod_bias) / 8.0f);
-            } else if (opcode == 0x11) {
-                output << ", R[" << source_gpr << "].w";
-            } else if (opcode == 0x13) {
-                output << ", 0.0";
             }
             output << ");\n";
             emit_resource_swizzle(output, resource);
@@ -1876,6 +1901,19 @@ bool latte_cube_enabled() {
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+
+namespace {
+std::atomic<int> g_tex_offsets_override{-1};
+}
+void latte_set_tex_offsets_for_test(int value) { g_tex_offsets_override = value; }
+bool latte_tex_offsets_enabled() {
+    static const bool enabled = [] {
+        const auto* v = NWII_CACHED_GETENV("NWIIU_TEX_OFFSETS");
+        return v && *v && *v != '0';
+    }();
+    const int override_value = g_tex_offsets_override.load();
+    return override_value < 0 ? enabled : override_value != 0;
 }
 
 std::atomic<int> g_tex_array_override{-1};

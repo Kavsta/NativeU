@@ -189,6 +189,14 @@ int main() {
             "uint32 export to BC3 including partial edges and alpha");
     require(decode_bc_export(0x433, 5, 4, words).empty() &&
             decode_bc_export(0x1A, 4, 4, words).empty(), "reject mismatched exports");
+    words.resize(32, 0);
+    words[16] = 42;
+    words[24] = 205;
+    const auto mask = decode_bc_export(0x35, 5, 3, words);
+    require(mask.size() == 60 && mask[0] == 157 && mask[1] == 31 &&
+            mask[2] == 0 && mask[3] == 255 && mask[56] == 42 && mask[57] == 205,
+            "BC5 preserves both channels across clipped blocks");
+    require(decode_bc_export(0x35, 8, 8, words).empty(), "reject short BC5 exports");
     test_bc2_alpha_and_color();
     test_bc_native();
     test_bcn_bands();

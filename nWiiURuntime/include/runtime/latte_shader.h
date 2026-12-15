@@ -108,6 +108,8 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
 // the post-CUBE coordinates the game already computes: (s - 1, t - 1, face).
 // The CUBE ALU op then returns the face id as a float like the hardware.
 bool latte_cube_enabled();
+bool latte_tex_offsets_enabled();
+void latte_set_tex_offsets_for_test(int value);
 // wwhd2 NWIIU_TEX_ARRAY=1 (default off, salted): GX2 2D array textures (dim 5,
 // e.g. NintendoWare font sheets) are uploaded with every slice and sampled as
 // sampler2DArray at (s, t, slice). The pixel stage's sampler layer mask word

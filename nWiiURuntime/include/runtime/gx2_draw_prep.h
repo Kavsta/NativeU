@@ -163,6 +163,21 @@ inline bool line_expandable(uint32_t mode) {
     return mode == 2 || mode == 3 || mode == 0x12;
 }
 
+// Only these layouts have an SDL_Vertex decoder. A skipped draw must
+// leave the live GPU attachment and any pending clear intact.
+inline bool software_triangle_candidate(bool valid, uint32_t stride, uint32_t mode,
+                                        uint32_t count) {
+    return valid && (stride == 8 || stride == 32) && count >= 3 &&
+           triangle_expandable(mode);
+}
+
+inline bool instance_element_fits(uint32_t address, uint32_t size, uint64_t skip,
+                                  uint32_t offset, uint32_t bytes) {
+    if (skip >= size || bytes == 0) return false;
+    const uint64_t end = skip + offset + bytes;
+    return end <= size && address + end <= (uint64_t{1} << 32);
+}
+
 // Line list for line `mode` (every index reduced by `rebase`): pairs for a
 // list (a trailing odd index is dropped like the hardware), consecutive pairs
 // for a strip, plus the closing pair for a loop of 3+ vertices.

@@ -128,12 +128,14 @@ private:
 // pmharden: the renderer's policy around the ring, as pure functions over
 // callbacks so it can be tested without a GPU.
 //
-// Whether a scan copy goes through the async ring at all: gate on, TV target,
-// sRGB-encoding copy from a non-RGBA8 source. Everything else is the old sync
-// path (which first drains the ring so older frames never overtake it).
-constexpr bool scan_async_eligible(bool gate_on, uint32_t scan_target,
+// Both scan targets can use the same raw readback and sRGB encoder.
+// Keep DRC synchronous in TV-only modes, where a second queued copy
+// could arrive at a different swap. Levels 3 and 4 pair both displays.
+constexpr bool scan_async_eligible(int level, uint32_t scan_target,
                                    bool encode_transfer, bool source_rgba8) {
-    return gate_on && scan_target == 1 && encode_transfer && !source_rgba8;
+    const bool tv = level > 0 && scan_target == 1;
+    const bool drc = (level == 3 || level == 4) && scan_target == 4;
+    return (tv || drc) && encode_transfer && !source_rgba8;
 }
 // Level 2 (tphd-perf): also a TV copy without any transfer from an RGBA8
 // source; the slot is resolved as a plain byte copy (scan_async_plain).

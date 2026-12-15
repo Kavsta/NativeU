@@ -11,6 +11,7 @@ public:
     MacPlayActivity& operator=(const MacPlayActivity&) = delete;
 #if defined(__APPLE__)
     ~MacPlayActivity();
+    static bool show_on_desktop(void* cocoa_window);
     void begin();
 private:
     void* token_{};

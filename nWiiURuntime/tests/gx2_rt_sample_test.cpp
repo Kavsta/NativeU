@@ -190,7 +190,29 @@ void test_snapshot_gpu_gate_parsing() {
 
 }  // namespace
 
+void test_sparse_color_array() {
+    using namespace nwii::runtime;
+    std::map<Gx2RtKey, int> targets{{kScene, 1}, {rt_face_key(kBloom, 0), 2}};
+    test::require(rt_first_layer(targets, kScene, 5) == targets.end(),
+                  "whole surface and neighboring images are not slices");
+    targets.emplace(rt_face_key(kScene, 4), 3);
+    test::require(rt_first_layer(targets, kScene, 5)->second == 3 &&
+                      rt_first_layer(targets, kScene, 4) == targets.end(),
+                  "nonzero first write respects array bounds");
+    targets.emplace(rt_face_key(kScene, 2), 4);
+    test::require(rt_first_layer(targets, kScene, 5)->second == 4 &&
+                      targets.at(rt_face_key(kScene, 4)) == 3,
+                  "writes to other slices preserve earlier slices");
+    test::require(rt_color_array_view(5, 5, 4, 1) &&
+                      !rt_color_array_view(5, 5, 5, 1) &&
+                      !rt_color_array_view(5, 1, 0, 1) &&
+                      !rt_color_array_view(5, 5, 0, 2) &&
+                      !rt_color_array_view(1, 5, 0, 1),
+                  "only individual slices of color arrays");
+}
+
 int main() {
+    test_sparse_color_array();
     test_same_backing_range_walk_matches_the_full_walk();
     test_legacy_path_is_kept_when_the_gate_is_off();
     test_other_target_is_bound_directly();

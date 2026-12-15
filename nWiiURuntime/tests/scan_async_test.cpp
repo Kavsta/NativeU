@@ -228,12 +228,23 @@ struct Model {
 };
 
 void test_eligibility() {
-    test::require(scan_async_eligible(true, 1, true, false), "TV encode non-rgba8 goes async");
-    test::require(!scan_async_eligible(false, 1, true, false), "gate off = legacy sync path");
-    test::require(!scan_async_eligible(true, 4, true, false), "GamePad target stays sync");
-    test::require(!scan_async_eligible(true, 0, true, false), "other scan targets stay sync");
-    test::require(!scan_async_eligible(true, 1, false, false), "no sRGB encode = sync");
-    test::require(!scan_async_eligible(true, 1, true, true), "rgba8 source = sync");
+    test::require(scan_async_eligible(1, 1, true, false), "TV encode non-rgba8 goes async");
+    test::require(!scan_async_eligible(0, 1, true, false), "gate off = legacy sync path");
+    test::require(!scan_async_eligible(1, 4, true, false), "GamePad target stays sync");
+    test::require(!scan_async_eligible(2, 4, true, false),
+                  "TV-only async modes retain synchronous DRC");
+    for (int level : {3, 4}) {
+        test::require(scan_async_eligible(level, 1, true, false) &&
+                          scan_async_eligible(level, 4, true, false),
+                      "paired modes queue both encoded RGB10A2 scans");
+        test::require(!scan_async_eligible(level, 4, false, false) &&
+                          !scan_async_eligible(level, 4, true, true) &&
+                          !scan_async_eligible(level, 2, true, false),
+                      "only non-RGBA8 sRGB encoding enters the raw conversion path");
+    }
+    test::require(!scan_async_eligible(1, 0, true, false), "other scan targets stay sync");
+    test::require(!scan_async_eligible(1, 1, false, false), "no sRGB encode = sync");
+    test::require(!scan_async_eligible(1, 1, true, true), "rgba8 source = sync");
 }
 
 // tphd-perf NWIIU_SCAN_ASYNC=2: level parsing, and the plain RGBA8 TV copy

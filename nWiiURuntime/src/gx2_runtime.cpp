@@ -1137,19 +1137,68 @@ std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surfa
     return g;
 }
 
+// A level-zero 3D surface can use 8x8x4 microtiles. Limit the mapping to
+// one complete slice group so a write preserves neighbours and padding.
+struct CopyPlane {
+    ApertureGeometry g;
+    uint32_t plane{};
+    uint64_t offset(uint32_t x, uint32_t y) const {
+        if (g.mode != 3)
+            return surface_pixel_offset(x, y, g.pitch, g.mode, g.swizzle, g.bytes_per_element);
+        const uint64_t tile = uint64_t{y >> 3} * (g.pitch >> 3) + (x >> 3);
+        return (tile * 256 + plane * 64 + latte::micro_pixel_index(x, y, g.bytes_per_element))
+               * g.bytes_per_element;
+    }
+};
+
+template <class Memory>
+std::optional<CopyPlane> copy_plane(Memory& memory, uint32_t surface, uint32_t level,
+                                    uint32_t slice, uint32_t pc) {
+    const auto field = [&](uint32_t offset) { return read_be32(memory, surface + offset, pc); };
+    const uint32_t mode = field(0x30);
+    if (mode != 3 && slice == 0) {
+        auto g = aperture_geometry(memory, surface, level, 0, pc, true);
+        if (!g) return std::nullopt;
+        return CopyPlane{*g};
+    }
+    if (level || field(0x18) || (mode != 16 && mode != 3 && mode != 2 && mode != 1) ||
+        field(0) != 2 || slice >= field(0x0c)) return std::nullopt;
+    uint32_t w = field(4), h = field(8);
+    const uint32_t format = field(0x14), pitch = field(0x3c), image = field(0x24);
+    const auto bits = gx2_surface_format_bits(format);
+    if (!bits || *bits < 8 || *bits % 8 || !w || !h || !image) return std::nullopt;
+    if ((format & 63) >= 0x31 && (format & 63) <= 0x35) {
+        w = 1 + (w - 1) / 4;
+        h = 1 + (h - 1) / 4;
+    }
+    const bool tiled = mode == 2 || mode == 3;
+    if (pitch < w || (tiled && (pitch & 7))) return std::nullopt;
+    const uint32_t thickness = mode == 3 ? 4 : 1, bpe = *bits / 8;
+    const uint64_t rows = tiled ? ((uint64_t{h} + 7) & ~uint64_t{7}) : h;
+    const uint64_t stride = uint64_t{pitch} * thickness * bpe;
+    const uint32_t available = field(0x20);
+    if (stride > available / rows) return std::nullopt;
+    const uint32_t group = static_cast<uint32_t>(stride * rows);
+    const uint64_t start = uint64_t{group} * (slice / thickness);
+    if (start + group > available || image + start + group > (1ull << 32)) return std::nullopt;
+    return CopyPlane{{image + static_cast<uint32_t>(start), group, pitch, w, h,
+                      mode, field(0x34), bpe}, slice % thickness};
+}
+
 // tphd-gx2: GX2CopySurface for what the legacy path below refuses: any format
 // whose element is a whole number of bytes (BC formats copy 4x4 blocks, same
-// block size only), any mip level on either side (r4 / r7), slice 0, no AA,
+// block size only), any 2D mip level, or level-zero volume slices, no AA,
 // tile modes linear aligned / 1D / 2D thin1 / linear special (zlists). Nearest-texel scaling like the
 // legacy loop; source and destination elements must have the same size.
 // false = not handled (the caller still refuses the layout).
 template <class Memory>
 bool copy_surface_generic(Memory& memory, uint32_t source, uint32_t destination,
                           const std::array<uint32_t, 5>& args, uint32_t pc) {
-    if (args[1] != 0 || args[3] != 0) return false;  // slices
-    const auto src = aperture_geometry(memory, source, args[0], 0, pc, true);
-    const auto dst = aperture_geometry(memory, destination, args[2], 0, pc, true);
-    if (!src || !dst || src->bytes_per_element != dst->bytes_per_element) return false;
+    const auto from = copy_plane(memory, source, args[0], args[1], pc);
+    const auto to = copy_plane(memory, destination, args[2], args[3], pc);
+    if (!from || !to || from->g.bytes_per_element != to->g.bytes_per_element) return false;
+    const auto* src = &from->g;
+    const auto* dst = &to->g;
     const auto block = [&](uint32_t descriptor) {
         const uint32_t f = read_be32(memory, descriptor + 0x14, pc) & 0x3Fu;
         return f >= 0x31 && f <= 0x35;
@@ -1169,9 +1218,9 @@ bool copy_surface_generic(Memory& memory, uint32_t source, uint32_t destination,
         const uint32_t sy = static_cast<uint32_t>(uint64_t{src->height} * y / dst->height);
         for (uint32_t x = 0; x < dst->width; ++x) {
             const uint32_t sx = static_cast<uint32_t>(uint64_t{src->width} * x / dst->width);
-            const uint64_t so = surface_pixel_offset(sx, sy, src->pitch, src->mode, src->swizzle, bpe);
-            const uint64_t d = surface_pixel_offset(x, y, dst->pitch, dst->mode, dst->swizzle, bpe);
-            if (so + bpe > src_bytes.size() || d + bpe > dst_bytes.size()) continue;
+            const uint64_t so = from->offset(sx, sy);
+            const uint64_t d = to->offset(x, y);
+            if (so + bpe > src_bytes.size() || d + bpe > dst_bytes.size()) return false;
             std::memcpy(dst_bytes.data() + d, src_bytes.data() + so, bpe);
         }
     }
@@ -2168,6 +2217,10 @@ bool pace_vsync_sleep() {
 }
 }  // namespace
 
+static bool indexed_draw_command(std::string_view name) {
+    return name == "GX2DrawIndexedEx" || name == "GX2DrawIndexedEx2";
+}
+
 uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                                                    HleHandler handler) {
     const auto prepared =
@@ -2194,6 +2247,7 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                 name == "GX2SetColorBufferRegs"
             ? kTextureSize
         : name == "GX2SetViewportReg" ? 48u
+        : name == "GX2SetTargetChannelMasksReg" ? 4u
         : name == "GX2SetScissorReg" ? 8u
         : (name == "GX2SetBlendControlReg" || name == "GX2SetColorControlReg")
             ? 8u
@@ -2218,7 +2272,7 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                                          name == "GX2ClearDepthStencilEx",
                                      kDepthBufferSize));
     display_list_payload_arg_.push_back(
-        name == "GX2DrawIndexedEx" ? PayloadArg::indices_r6
+        indexed_draw_command(name) ? PayloadArg::indices_r6
         : (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg")
             ? PayloadArg::uniforms_r5
         : name == "GX2CopySurface" ? PayloadArg::surface_pair_r3_r6
@@ -2302,7 +2356,7 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         memory_.read_bytes(cpu.gpr[6], data.subspan(kCopySurfaceReplayStride,
                                                    kCopySurfaceDescriptorSize), cpu.pc);
     } else if (lean_record ? payload_arg == PayloadArg::indices_r6
-                    : name == "GX2DrawIndexedEx") {
+                    : indexed_draw_command(name)) {
         const uint32_t index_size =
             cpu.gpr[5] == 0 || cpu.gpr[5] == 4 ? 2u : 4u;
         const uint64_t bytes =
@@ -2685,7 +2739,7 @@ void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
         for (const auto& command : list.commands) {
             if (command.data.empty()) continue;
             const auto& name = display_list_handler_names_[command.command - 1];
-            const size_t kind = name == "GX2DrawIndexedEx" ? 0
+            const size_t kind = indexed_draw_command(name) ? 0
                 : (name == "GX2SetVertexUniformReg" ||
                    name == "GX2SetPixelUniformReg") ? 1
                 : (name == "GX2SetPixelTexture" ||
@@ -3257,8 +3311,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             const bool scratch_index = transient_indices &&
                 (lean_replay ? display_list_payload_arg_[command - 1] ==
                                    PayloadArg::indices_r6
-                             : display_list_handler_names_[command - 1] ==
-                                   "GX2DrawIndexedEx");
+                             : indexed_draw_command(display_list_handler_names_[command - 1]));
             replay_data_offset =
                 (replay_data_offset + 15) & ~uint32_t{15};
             data_address =
@@ -3331,7 +3384,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     if (name == "GX2CopySurface") {
                         replay.gpr[3] = data_address;
                         replay.gpr[6] = data_address + kCopySurfaceReplayStride;
-                    } else if (name == "GX2DrawIndexedEx") {
+                    } else if (indexed_draw_command(name)) {
                         replay.gpr[6] = data_address;
                     }
                     else if (name == "GX2SetVertexUniformReg" ||
@@ -3504,12 +3557,50 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2DebugTagUserString",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    // The backend does not expose exact depth-pass counts. An empty query
+    // is definitely invisible. For scopes with geometry, conservatively
+    // retain draws instead of treating an unavailable result as zero.
+    struct OcclusionScopes {
+        std::set<uint32_t> empty;
+        uint32_t active{};
+        uint64_t start_draw{};
+        bool suppress{};
+    };
+    const auto queries = std::make_shared<OcclusionScopes>();
     runtime.register_handler(
         "gx2", "GX2QueryBegin",
-        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] == 0 || cpu.gpr[3] == 2) {
+                queries->active = cpu.gpr[4];
+                queries->empty.erase(queries->active);
+                queries->start_draw = state_.draw_count;
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2QueryEnd",
-        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (queries->active && queries->active == cpu.gpr[4] &&
+                (cpu.gpr[3] == 0 || cpu.gpr[3] == 2)) {
+                if (queries->start_draw == state_.draw_count)
+                    queries->empty.insert(queries->active);
+                queries->active = 0;
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2QueryBeginConditionalRender",
+        [queries](CPUContext& cpu, GuestMemory&) {
+            queries->suppress = (cpu.gpr[3] == 0 || cpu.gpr[3] == 2) &&
+                                cpu.gpr[6] != 0 && queries->empty.contains(cpu.gpr[4]);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2QueryEndConditionalRender",
+        [queries](CPUContext&, GuestMemory&) {
+            queries->suppress = false;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2QueryGetOcclusionResult",
         [](CPUContext& cpu, GuestMemory& memory) {
@@ -4599,8 +4690,7 @@ runtime.register_handler(
                     payload_size += command.data.size();
                     if (lean_end ? display_list_payload_arg_[command.command - 1] ==
                                        PayloadArg::indices_r6
-                                 : display_list_handler_names_[command.command - 1] ==
-                                       "GX2DrawIndexedEx") {
+                                 : indexed_draw_command(display_list_handler_names_[command.command - 1])) {
                         max_index_size = std::max(max_index_size,
                             static_cast<uint32_t>(command.data.size()));
                     } else {
@@ -5468,7 +5558,8 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2DrawEx",
-        [this](CPUContext& cpu, GuestMemory&) {
+        [this, queries](CPUContext& cpu, GuestMemory&) {
+            if (queries->suppress) return HleAction::return_to_lr;
             static uint32_t trace_count = 0;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 trace_count++ < 16) {
@@ -5488,45 +5579,49 @@ runtime.register_handler(
             notify(Gx2Event::draw);
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
-        "gx2", "GX2DrawIndexedEx",
-        [this](CPUContext& cpu, GuestMemory&) {
-            static uint32_t trace_count = 0;
-            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
-                trace_count++ < 16) {
-                std::fprintf(stderr,
-                             "GX2_DRAW lr=%08X indexed=1 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",
-                             cpu.lr, cpu.gpr[3], cpu.gpr[4],
-                             state_.attribute_buffers[0].valid,
-                             state_.attribute_buffers[0].address,
-                             state_.attribute_buffers[0].stride,
-                             state_.color_buffers[0].valid,
-                             state_.color_buffers[0].args[0]);
-            }
-            const uint32_t index_type = cpu.gpr[5];
-            uint32_t index_size = 0;
-            if (index_type == 0 || index_type == 4) {
-                index_size = 2;
-            } else if (index_type == 1 || index_type == 9) {
-                index_size = 4;
-            } else {
-                throw GuestFault("invalid GX2 index type", index_type, 4,
-                                 cpu.pc, MemoryAccess::read);
-            }
-            const uint32_t count = cpu.gpr[4];
-            if (count > std::numeric_limits<uint32_t>::max() / index_size) {
-                throw GuestFault("invalid GX2 index range", cpu.gpr[6],
-                                 count, cpu.pc, MemoryAccess::read);
-            }
-            memory_.validate_range(cpu.gpr[6], count * index_size, cpu.pc,
-                                   MemoryAccess::read);
-            state_.last_draw = {true, true, cpu.gpr[3], count, index_type,
-                                cpu.gpr[6], cpu.gpr[7], cpu.gpr[8]};
-            ++state_.draw_count;
-            if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
-            notify(Gx2Event::draw);
-            return HleAction::return_to_lr;
-        });
+    for (const bool extended : {false, true}) {
+        runtime.register_handler(
+            "gx2", extended ? "GX2DrawIndexedEx2" : "GX2DrawIndexedEx",
+            [this, queries, extended](CPUContext& cpu, GuestMemory&) {
+                if (queries->suppress) return HleAction::return_to_lr;
+                static uint32_t trace_count = 0;
+                if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
+                    trace_count++ < 16) {
+                    std::fprintf(stderr,
+                                 "GX2_DRAW lr=%08X indexed=1 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",
+                                 cpu.lr, cpu.gpr[3], cpu.gpr[4],
+                                 state_.attribute_buffers[0].valid,
+                                 state_.attribute_buffers[0].address,
+                                 state_.attribute_buffers[0].stride,
+                                 state_.color_buffers[0].valid,
+                                 state_.color_buffers[0].args[0]);
+                }
+                const uint32_t index_type = cpu.gpr[5];
+                uint32_t index_size = 0;
+                if (index_type == 0 || index_type == 4) {
+                    index_size = 2;
+                } else if (index_type == 1 || index_type == 9) {
+                    index_size = 4;
+                } else {
+                    throw GuestFault("invalid GX2 index type", index_type, 4,
+                                     cpu.pc, MemoryAccess::read);
+                }
+                const uint32_t count = cpu.gpr[4];
+                if (count > std::numeric_limits<uint32_t>::max() / index_size) {
+                    throw GuestFault("invalid GX2 index range", cpu.gpr[6],
+                                     count, cpu.pc, MemoryAccess::read);
+                }
+                memory_.validate_range(cpu.gpr[6], count * index_size, cpu.pc,
+                                       MemoryAccess::read);
+                state_.last_draw = {true, true, cpu.gpr[3], count, index_type,
+                                    cpu.gpr[6], cpu.gpr[7], cpu.gpr[8],
+                                    extended ? cpu.gpr[9] : 0u};
+                ++state_.draw_count;
+                if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
+                notify(Gx2Event::draw);
+                return HleAction::return_to_lr;
+            });
+    }
     runtime.register_handler(
         "gx2", "GX2SetColorControl",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -6061,6 +6156,16 @@ runtime.register_handler(
             if (alpha_log_window(state_.draw_count))
                 std::fprintf(stderr, "ALPHA-SET GX2SetAlphaTest en=%u func=%u draws=%llu lr=%08X\n",
                              cpu.gpr[3], cpu.gpr[4], static_cast<unsigned long long>(state_.draw_count), cpu.lr);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetTargetChannelMasksReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto mask = memory_.read32(cpu.gpr[3], cpu.pc);
+            state_.cb_target_mask = mask;
+            state_.target_channel_masks.valid = true;
+            for (unsigned i = 0; i < 8; ++i)
+                state_.target_channel_masks.args[i] = (mask >> (4 * i)) & 15;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

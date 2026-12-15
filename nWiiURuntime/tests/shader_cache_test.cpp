@@ -567,6 +567,27 @@ void test_exec_stack_fit_salts_keys() {
 
 // wwhd4: NWIIU_RT_COMP_MAP adds the rsw uniform and a remap per fetch, so it
 // salts the content key, the stage keys and the stamp-free ids; off = old keys.
+void test_tex_offsets_salts_keys() {
+    Fixture f;
+    const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
+    latte_set_tex_offsets_for_test(0);
+    const auto k_off = content_key(f.input(), "s");
+    const auto st_off = ps_stage_key(ps, "s");
+    const auto id_off = ps_stage_id(ps);
+    latte_set_tex_offsets_for_test(1);
+    const auto k_on = content_key(f.input(), "s");
+    const auto st_on = ps_stage_key(ps, "s");
+    const auto id_on = ps_stage_id(ps);
+    latte_set_tex_offsets_for_test(-1);
+    test::require(!(k_off == k_on), "tex-offset salts the content key");
+    test::require(!(st_off == st_on), "tex-offset salts the PS stage key");
+    test::require(!(id_off == id_on), "tex-offset salts the stamp-free PS id");
+    latte_set_tex_offsets_for_test(0);
+    test::require(content_key(f.input(), "s") == k_off && ps_stage_key(ps, "s") == st_off,
+                  "off: keys unchanged");
+    latte_set_tex_offsets_for_test(-1);
+}
+
 void test_rt_comp_map_salts_keys() {
     Fixture f;
     const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
@@ -815,6 +836,7 @@ int main() {
     test_trig_turns_salts_keys();
     test_exec_stack_fit_salts_keys();
     test_rt_comp_map_salts_keys();
+    test_tex_offsets_salts_keys();
     test_sample_c_filter_keys();
     test_dot_modifiers_salt_keys();
     test_load_hit_never_translates();

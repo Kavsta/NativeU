@@ -376,6 +376,41 @@ void test_ticks_to_calendar_time() {
                   "negative ticks fall back into 1999");
 }
 
+void test_cache_transfer() {
+    Rig rig({{"coreinit", "LCAlloc"}, {"coreinit", "LCDealloc"},
+             {"coreinit", "LCEnableDMA"}, {"coreinit", "LCDisableDMA"},
+             {"coreinit", "LCIsDMAEnabled"}, {"coreinit", "LCGetUnallocated"},
+             {"coreinit", "LCLoadDMABlocks"}, {"coreinit", "LCStoreDMABlocks"},
+             {"coreinit", "LCWaitDMAQueue"}});
+    rig.call("LCIsDMAEnabled");
+    test::require(!rig.r3(), "DMA initially disabled");
+    rig.call("LCEnableDMA");
+    test::require(rig.r3() == 1, "pinned core enables DMA");
+    rig.call("LCAlloc", {4096});
+    const auto block = rig.r3();
+    rig.call("LCAlloc", {512});
+    test::require(block && rig.r3() == block + 4096, "separate cache blocks");
+    rig.call("LCGetUnallocated");
+    test::require(rig.r3() == 0x2e00, "counts free cache space");
+    rig.wr(kData, 0x12345678);
+    rig.wr(kData + 4092, 0xabcdef01);
+    rig.call("LCLoadDMABlocks", {block, kData, 0});
+    rig.call("LCWaitDMAQueue", {0});
+    test::require(rig.rd(block) == 0x12345678 && rig.rd(block + 4092) == 0xabcdef01,
+                  "zero count loads 128 blocks");
+    rig.wr(block + 60, 123);
+    rig.wr(block + 64, 456);
+    rig.call("LCStoreDMABlocks", {kData + 4096, block, 2});
+    test::require(rig.rd(kData + 4156) == 123 && !rig.rd(kData + 4160),
+                  "store transfers exactly two blocks");
+    rig.call("LCDealloc", {block});
+    rig.call("LCGetUnallocated");
+    test::require(rig.r3() == 0x3e00, "deallocate only the requested run");
+    rig.call("LCDisableDMA");
+    rig.call("LCIsDMAEnabled");
+    test::require(!rig.r3(), "DMA disabled");
+}
+
 void test_small_queries_and_locked_cache() {
     Rig rig({{"coreinit", "OSGetConsoleType"}, {"coreinit", "OSGetShutdownReason"},
              {"coreinit", "OSIsHomeButtonMenuEnabled"},
@@ -405,8 +440,8 @@ void test_small_queries_and_locked_cache() {
     const uint32_t block = rig.r3();
     test::require(block != 0 && (block & 31) == 0, "LCAlloc hands out 16 KB");
     rig.call("LCAlloc", {0x100});
-    test::require(rig.r3() == 0, "the locked cache is single-owner");
-    rig.call("LCDealloc");
+    test::require(rig.r3() == 0, "the full cache cannot fit another allocation");
+    rig.call("LCDealloc", {block});
     rig.call("LCAlloc", {0x4001});
     test::require(rig.r3() == 0, "more than 16 KB is refused");
     rig.call("LCAlloc", {0x100});
@@ -450,7 +485,7 @@ const Names kFsNames = {
     {"coreinit", "FSGetAsyncResult"}, {"coreinit", "OSInitMessageQueue"},
     {"coreinit", "OSReceiveMessage"}, {"coreinit", "FSGetErrorCodeForViewer"},
     {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"},
-    {"nn_save", "SAVEOpenFile"}, {"nn_save", "SAVERemove"},
+    {"nn_save", "SAVEOpenFile"}, {"nn_save", "SAVEMakeDir"}, {"nn_save", "SAVERemove"},
     {"nn_save", "SAVERollbackQuota"}, {"coreinit", "FSCloseFile"},
 };
 
@@ -565,6 +600,16 @@ void test_save_remove_and_rollback() {
     rig.call("FSInitCmdBlock", {block});
     rig.call("SAVEInit");
     rig.call("SAVEInitSaveDir", {3});
+    rig.str(path, "data");
+    rig.call("SAVEMakeDir", {client, block, 3, path, 0xFFFFFFFF});
+    test::require(!rig.r3() && std::filesystem::is_directory(dirs.save / "slot-3" / "data"),
+                  "save directory is created in the requested slot");
+    rig.call("SAVEMakeDir", {client, block, 3, path, 0xFFFFFFFF});
+    test::require(rig.r3() != 0, "duplicate save directory is reported");
+    rig.str(path, "../escape");
+    rig.call("SAVEMakeDir", {client, block, 3, path, 0xFFFFFFFF});
+    test::require(rig.r3() != 0 && !std::filesystem::exists(dirs.save / "escape"),
+                  "cannot create outside slot");
     const auto file = dirs.save / "slot-3" / "slot.sav";
     std::ofstream(file, std::ios::binary) << "x";
     test::require(std::filesystem::exists(file), "test file exists");
@@ -871,6 +916,7 @@ int main() {
     test_suspend_continue_priority_cancel_detach();
     test_self_suspend_stops_the_thread();
     test_ticks_to_calendar_time();
+    test_cache_transfer();
     test_small_queries_and_locked_cache();
     test_fs_async_posts_results_to_the_queue();
     test_fs_async_failure_and_callback_paths();

@@ -146,6 +146,10 @@ public:
     struct DrawExtras {
         std::span<const Texture> mrt;
         std::span<SDL_GPUSampler* const> ps_samplers;
+        uint32_t first_instance;
+        DrawExtras(std::span<const Texture> targets = {},
+                   std::span<SDL_GPUSampler* const> samplers = {}, uint32_t base = 0)
+            : mrt(targets), ps_samplers(samplers), first_instance(base) {}
     };
 
     static SDL_GPUTextureFormat sdl_format(HostFormat f) {
@@ -1031,7 +1035,7 @@ public:
         rec.fragment_uniform = stage_uniform(fragment_uniforms);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         subs_.push_back({stage_uniform(vertex_uniforms),
-                         static_cast<uint32_t>(indices.size())});
+                         static_cast<uint32_t>(indices.size()), extras.first_instance});
         rec.sub_count = 1;
         rec.has_vertex_uniform = true;
         recs_.push_back(rec);
@@ -1093,7 +1097,7 @@ public:
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
             subs_.push_back({stage_uniform(vertex_uniforms),
-                             static_cast<uint32_t>(quad_indices.size())});
+                             static_cast<uint32_t>(quad_indices.size()), extras.first_instance});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
         rec.has_vertex_uniform = true;
@@ -1243,7 +1247,7 @@ public:
         rec.fragment_uniform = stage_uniform(fragment_uniforms);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         subs_.push_back({stage_uniform(vertex_uniforms),
-                         static_cast<uint32_t>(indices.size())});
+                         static_cast<uint32_t>(indices.size()), extras.first_instance});
         rec.sub_count = 1;
         stream_.add_draw(rec);
         maybe_full();
@@ -1291,7 +1295,7 @@ public:
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
             subs_.push_back({stage_uniform(vertex_uniforms),
-                             static_cast<uint32_t>(quad_indices.size())});
+                             static_cast<uint32_t>(quad_indices.size()), extras.first_instance});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
         stream_.add_draw(rec);
@@ -1506,7 +1510,7 @@ public:
                                                  uni_bytes(sub.uniform),
                                                  uni_size(sub.uniform));
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
-                                                 0, 0);
+                                                 0, sub.first_instance);
                 }
                 break;
             }
@@ -1756,7 +1760,7 @@ public:
             SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
                                         sampler_bindings.size());
         }
-        SDL_DrawGPUIndexedPrimitives(pass, indices.size(), 1, 0, 0, 0);
+        SDL_DrawGPUIndexedPrimitives(pass, indices.size(), 1, 0, 0, extras.first_instance);
         SDL_EndGPURenderPass(pass);
         submit(command);
         for (auto* transfer : transfers) {
@@ -1869,7 +1873,7 @@ public:
                 static_cast<uint32_t>(vertex_uniforms.size() *
                                       sizeof(uint32_t)));
             SDL_DrawGPUIndexedPrimitives(pass, quad_indices.size(), 1, 0, 0,
-                                         0);
+                                         extras.first_instance);
         }
         SDL_EndGPURenderPass(pass);
         submit(command);
@@ -2101,6 +2105,7 @@ private:
     struct Sub {
         uint32_t uniform{};  // slot
         uint32_t index_count{};
+        uint32_t first_instance{};
     };
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
@@ -2292,7 +2297,7 @@ private:
                                              uniform_data(sub.uniform),
                                              uniform_size(sub.uniform));
                 SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0, 0,
-                                             0);
+                                             sub.first_instance);
             }
             previous = &rec;
         }

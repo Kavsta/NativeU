@@ -267,6 +267,12 @@ constexpr std::array<uint8_t, 4> r5g6b5_to_rgba8(uint16_t texel) {
 // pmfix2: bank/pipe swizzle (SWIZZLE bits 8-10) of slice `slice` of a macro
 // tiled array / cube surface: rotates by 2 per slice (fitted on the harbour
 // cube maps: slices 0..5 = 0,2,4,6,0,2 for base 0).
+// The descriptor counts faces. The shader adds six times the selected
+// cube index to the face within that cube.
+constexpr bool gx2_cube_faces(uint32_t count) {
+    return count != 0 && count <= 2048 && count % 6 == 0;
+}
+
 inline uint32_t gx2_array_slice_swizzle(uint32_t swizzle, uint32_t slice) {
     const uint32_t bank_pipe = ((swizzle >> 8) + 2u * slice) & 7u;
     return (swizzle & ~(7u << 8)) | (bank_pipe << 8);

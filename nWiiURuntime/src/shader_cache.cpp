@@ -360,6 +360,7 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         field("exec-stack-fit", 15);
     }
     // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
+    if (latte_tex_offsets_enabled()) field("tex-offset", 10);
     if (latte_rt_comp_map_enabled()) {
         field("rt-comp-map-2", 13);  // -2: select chain, no array
     }
@@ -433,6 +434,7 @@ public:
             field("exec-stack-fit", 15);
         }
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
+        if (latte_tex_offsets_enabled()) field("tex-offset", 10);
         if (latte_rt_comp_map_enabled()) {
             field("rt-comp-map-2", 13);  // -2: select chain, no array
         }
@@ -510,6 +512,7 @@ public:
             field("exec-stack-fit", 15);
         }
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
+        if (latte_tex_offsets_enabled()) field("tex-offset", 10);
         if (latte_rt_comp_map_enabled()) {
             field("rt-comp-map-2", 13);  // -2: select chain, no array
         }

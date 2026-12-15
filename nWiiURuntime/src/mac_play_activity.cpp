@@ -8,6 +8,33 @@
 
 namespace nwii::runtime {
 
+bool MacPlayActivity::show_on_desktop(void* cocoa_window) {
+    @autoreleasepool {
+        NSWindow* window = (__bridge NSWindow*)cocoa_window;
+        if (!window || ![NSThread isMainThread]) return false;
+        // Order the initially hidden window only after it is below desktop
+        // icons. Never activate the application or join a full-screen Space.
+        const NSWindowLevel level = CGWindowLevelForKey(kCGDesktopIconWindowLevelKey) - 1;
+        if (level >= NSNormalWindowLevel || level <= CGWindowLevelForKey(kCGDesktopWindowLevelKey))
+            return false;
+        window.level = level;
+        window.ignoresMouseEvents = YES;
+        window.collectionBehavior = NSWindowCollectionBehaviorStationary |
+                                    NSWindowCollectionBehaviorIgnoresCycle |
+                                    NSWindowCollectionBehaviorFullScreenNone;
+        if (window.level != level) return false;
+        [window orderBack:nil];
+        std::fprintf(stderr, "DESKTOP-WINDOW level=%ld key=%d active=%d visible=%d\n",
+                     (long)window.level, (int)window.isKeyWindow, (int)NSApp.active,
+                     (int)window.visible);
+        if (window.level != level || window.isKeyWindow || NSApp.active) {
+            [window orderOut:nil];
+            return false;
+        }
+        return true;
+    }
+}
+
 void MacPlayActivity::begin() {
     if (token_) return;
     const char* setting = std::getenv("NWIIU_PLAY_ACTIVITY");

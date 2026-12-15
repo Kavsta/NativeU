@@ -104,11 +104,22 @@ class WiiURenderer {
 public:
     WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
+        SDL_WindowFlags launch_flags = SDL_WINDOW_RESIZABLE;
+#if defined(__APPLE__)
+        const auto* desktop_setting = NWII_CACHED_GETENV("NWIIU_DESKTOP_ONLY");
+        const bool desktop = desktop_setting && std::string_view(desktop_setting) == "1";
+        if (desktop) {
+            SDL_SetHintWithPriority(SDL_HINT_MAC_BACKGROUND_APP, "1", SDL_HINT_OVERRIDE);
+            SDL_SetHintWithPriority(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0", SDL_HINT_OVERRIDE);
+            SDL_SetHintWithPriority(SDL_HINT_WINDOW_ACTIVATE_WHEN_RAISED, "0", SDL_HINT_OVERRIDE);
+            launch_flags |= SDL_WINDOW_HIDDEN;
+        }
+#endif
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
         window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
-                                   SDL_WINDOW_RESIZABLE |
+                                   launch_flags |
                                        // pm-mfx2 NWIIU_WINDOW_HIDPI (default on): real
                                        // pixels on Retina for the card and the present
                                        (cardtext::hidpi_window(NWII_CACHED_GETENV("NWIIU_WINDOW_HIDPI"))
@@ -118,6 +129,14 @@ public:
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
+#if defined(__APPLE__)
+        if (desktop && !MacPlayActivity::show_on_desktop(SDL_GetPointerProperty(
+                SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr))) {
+            SDL_DestroyWindow(window_);
+            SDL_Quit();
+            throw std::runtime_error("Desktop-only presentation unavailable");
+        }
+#endif
         play_activity_.begin();
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
@@ -179,9 +198,13 @@ public:
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
 #if defined(__APPLE__)
-        menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
-                              active_upscale(), !res_cfg_.on() && metalfx::available(),
-                              request_input_control);
+        if (!desktop) {
+            menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
+                                  active_upscale(), !res_cfg_.on() && metalfx::available(),
+                                  request_input_control);
+        } else {
+            std::fprintf(stderr, "DESKTOP-AUDIO driver=%s\n", SDL_GetCurrentAudioDriver());
+        }
 #endif
         run_startup_prewarm();
         input_controls_.initialize();
@@ -545,10 +568,15 @@ private:
         if (!descriptor) return {};
         auto value = surface_level(descriptor, rt_mip_on_ ? desc_read32(descriptor + 0x74) : 0);
         const auto dim = desc_read32(descriptor);
-        if ((latte_cube_enabled() && dim == 3u) || (latte_tex_array_enabled() && dim == 2u)) {
+        if (color_array_on_ && dim == kGx2SurfaceDim2DArray) {
+            const auto slice = desc_read32(descriptor + 0x78);
+            if (rt_color_array_view(dim, desc_read32(descriptor + 0x0C), slice,
+                                    desc_read32(descriptor + 0x7C)))
+                value.color_slice = slice + 1;
+        } else if ((latte_cube_enabled() && dim == 3u) || (latte_tex_array_enabled() && dim == 2u)) {
             const auto layers = desc_read32(descriptor + 0x0C);
             const auto slice = desc_read32(descriptor + 0x78);
-            if (slice < layers && (dim == 2u || layers == 6u)) value.color_slice = slice + 1;
+            if (slice < layers && (dim == 2u || gx2_cube_faces(layers))) value.color_slice = slice + 1;
         }
         return value;
     }
@@ -834,7 +862,10 @@ private:
 
     // pmvisual NWIIU_TEX_SNORM=1: BC5 with the GX2 snorm number format (0x200).
     static bool snorm_bc5(const Surface& surface) {
-        static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_SNORM") != nullptr;
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_SNORM");
+            return v && *v && *v != '0';
+        }();
         return on && (surface.format & 0x3Fu) == 0x35 &&
                (surface.format & 0x200u) != 0;
     }
@@ -2454,10 +2485,9 @@ private:
     std::optional<WiiUGpu::Texture> layered_target(
         uint32_t descriptor, const Surface& value, bool volume) {
         const auto key = target_key(value);
-        const auto first = gpu_targets_.find(rt_face_key(key, 0));
-        if (first == gpu_targets_.end()) return {};
         const uint32_t layers = desc_read32(descriptor + 0x0C);
-        if (!layers || layers > 2048) return {};
+        const auto first = rt_first_layer(gpu_targets_, key, layers);
+        if (first == gpu_targets_.end()) return {};
         auto& array = layered_targets_[{key, layers, volume}];
         if (!array.texture.handle) {
             const auto& target = first->second;
@@ -2484,7 +2514,7 @@ private:
                            volume ? stream::CopyWhy::volume_slice : stream::CopyWhy::color_array,
                            face, level);
                 version = state->write_order;
-                if (visual_trace_on_) {
+                if (visual_trace_on_ && visual_trace_active()) {
                     std::fprintf(stderr, "LAYER-RT image=%08X slice=%u mip=%u swap=%llu\n",
                                  value.image, face, level, static_cast<unsigned long long>(swap_count_));
                 }
@@ -2570,8 +2600,9 @@ private:
             return gpu_null_texture();
         }
         const auto dim = desc_read32(descriptor);
-        if ((latte_cube_enabled() && dim == 3u && desc_read32(descriptor + 0x0C) == 6u) ||
-            (latte_tex_array_enabled() && dim == 2u)) {
+        if ((latte_cube_enabled() && dim == 3u && gx2_cube_faces(desc_read32(descriptor + 0x0C))) ||
+            (latte_tex_array_enabled() && dim == 2u) ||
+            (color_array_on_ && dim == kGx2SurfaceDim2DArray)) {
             if (auto array = layered_target(descriptor, value, dim == 2u)) return *array;
         }
         if (rt_mip_on_ && sampler_address != 0) {
@@ -2711,17 +2742,23 @@ private:
             }
         }
         if (latte_cube_enabled() && desc_read32(descriptor) == 3u &&
-            desc_read32(descriptor + 0x0C) == 6u && value.image != 0) {
-            // pmfix2: cube map = 6-layer array, static content, cached by key
-            const auto key = texture_key(value);
+            gx2_cube_faces(desc_read32(descriptor + 0x0C)) && value.image != 0) {
+            const auto layers = desc_read32(descriptor + 0x0C);
+            if (!valid_layered_upload(value.width, value.height, layers, 4, false) ||
+                value.image_size == 0 || value.image_size % layers != 0 ||
+                uint64_t{value.image} + value.image_size > (uint64_t{1} << 32))
+                throw std::runtime_error("invalid cube texture layout");
+            const auto key = std::make_tuple(texture_key(value), dim, desc_read32(descriptor + 0x0C),
+                                             desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
                 last_sample_src_ = TexSource::static_upload;
                 return found->second;
             }
-            const uint32_t slice = value.image_size / 6u;
+            const uint32_t slice = value.image_size / layers;
             std::vector<uint8_t> all;
-            for (uint32_t face = 0; face < 6; ++face) {
+            all.reserve(size_t{value.width} * value.height * layers * 4);
+            for (uint32_t face = 0; face < layers; ++face) {
                 Surface s = value;
                 s.image = value.image + face * slice;
                 s.image_size = slice;
@@ -2745,7 +2782,7 @@ private:
             if (const char* d = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_DIR");
                 d != nullptr && NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
                 std::filesystem::create_directories(d);
-                for (uint32_t face = 0; face < 6; ++face) {
+                for (uint32_t face = 0; face < layers; ++face) {
                     const auto png = png_encode_rgba8(
                         all.data() + static_cast<size_t>(face) * value.width *
                                          value.height * 4,
@@ -2771,7 +2808,7 @@ private:
             last_sample_src_ = TexSource::static_upload;
             return gpu_cube_textures_
                 .emplace(key, gpu_->create_texture_array(
-                                  value.width, value.height, 6, all,
+                                  value.width, value.height, layers, all,
                                   guest_mips > 1 ? guest_mips : 1u,
                                   cube_format(value)))
                 .first->second;
@@ -2786,7 +2823,8 @@ private:
             // wwhd2 NWIIU_TEX_ARRAY: 2D array (dim 5) = every slice uploaded
             // into one array texture, static content, cached by key like the
             // cube maps (the PS samples it as sampler2DArray at (s, t, slice)).
-            const auto key = texture_key(value);
+            const auto key = std::make_tuple(texture_key(value), dim, desc_read32(descriptor + 0x0C),
+                                             desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
                 last_sample_src_ = TexSource::static_upload;
@@ -3834,12 +3872,17 @@ private:
                 if (d == 0) return 0u;
                 TextureView view(texture_view_, state.pixel_bindings.get(slot, d));
                 const uint32_t dim = desc_read32(d);
-                // a GPU-written 2D array stays a flat slot (static_array_texture)
-                // unless NWIIU_DEPTH_ARRAY binds its slices as one depth array
+                // Match the GPU array binding even if the first write was
+                // to a nonzero layer. Static and depth bindings follow below.
+                if (color_array_on_ && dim == kGx2SurfaceDim2DArray &&
+                    rt_first_layer(gpu_targets_, target_key(surface(d)),
+                                   desc_read32(d + 0x0C)) != gpu_targets_.end())
+                    return dim;
                 // Only GPU-backed volume textures have 3D storage. Leave
                 // legacy static uploads on their existing flat shader path.
                 if (dim == 2u && array_on)
-                    return gpu_targets_.contains(rt_face_key(target_key(surface(d)), 0)) ? 2u : 1u;
+                    return rt_first_layer(gpu_targets_, target_key(surface(d)),
+                                          desc_read32(d + 0x0C)) != gpu_targets_.end() ? 2u : 1u;
                 if (dim != kGx2SurfaceDim2DArray) return dim;
                 const bool is_static = static_array_texture(d);
                 return gx2_slot_layer_dim(dim, is_static,
@@ -5240,11 +5283,16 @@ private:
                 return fallback("vertex-input-buffer-index-out-of-range");
             }
             auto source = state.attribute_buffers[input.buffer];
-            // pmstreak NWIIU_INSTANCE_FETCH=1: an instance-rate input reads
-            // instance 0's element for every vertex (the renderer draws one
-            // instance), not element[vertex] of the instance buffer, which
-            // stretched Color Splash effect quads into screen-wide beams.
+            // Instance inputs start at the guest base instance. Vertex-rate
+            // attributes in the same buffer retain their original address.
             if (instance_rate_input(rates, input.semantic)) {
+                const uint64_t skip = uint64_t{source.stride} * state.last_draw.base_instance;
+                if (skip && !drawprep::instance_element_fits(
+                        source.address, source.size, skip, input.offset,
+                        drawprep::element_bytes(input.data_format)))
+                    return fallback("instance-base-out-of-range", input.buffer);
+                source.address += static_cast<uint32_t>(skip);
+                source.size -= static_cast<uint32_t>(skip);
                 source.stride = 0;
             }
             if (!source.valid && (input.buffer == 0 || !state.attribute_buffers[0].valid ||
@@ -5565,9 +5613,12 @@ private:
                         const uint32_t available =
                             src.stride == 0 ? 0u : src.size / src.stride;
                         const uint32_t element_count = 1u + (n - 1u) / divisors[i];
+                        const auto first = state.last_draw.base_instance;
+                        if (first > UINT32_MAX - element_count)
+                            return fallback("instance-count-overflow", input.buffer);
                         std::vector<uint8_t> elements(size_t{element_count} * stream.pitch, 0);
                         drawprep::decode_vertices(mem_, fmt, src.address, src.stride,
-                                                  available, 0, element_count, elements.data());
+                                                  available, first, element_count, elements.data());
                         stream.data = drawprep::spread_instance_stream(
                             elements, stream.pitch, n, vcount, divisors[i]);
                     } else {
@@ -5636,9 +5687,14 @@ private:
         std::vector<WiiUGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
-            if (slot >= state.vertex_texture_addresses.size() ||
-                state.vertex_texture_addresses[slot] == 0) {
-                return fallback("vertex-sampler-address-missing");
+            if (slot >= state.vertex_texture_addresses.size()) {
+                return fallback("vertex-sampler-out-of-range", slot);
+            }
+            // As in the pixel stage, slots used only by conditional shader
+            // paths still occupy positions in the host binding layout.
+            if (state.vertex_texture_addresses[slot] == 0) {
+                vertex_sampled.push_back(gpu_null_texture());
+                continue;
             }
             TextureView view(texture_view_, state.vertex_bindings.get(
                 slot, state.vertex_texture_addresses[slot]));
@@ -6022,7 +6078,7 @@ private:
                 ps_samplers.push_back(sampler);
             }
         }
-        const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers};
+        const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers, state.last_draw.base_instance};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
         // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
         // every sampled texture with format, mips, tile mode, sampler words).
@@ -7250,7 +7306,22 @@ private:
     }
 
     void clear(const Gx2State& state) {
-        auto& output = target(state.last_color_clear.args[0]);
+        const auto descriptor = state.last_color_clear.args[0];
+        if (color_array_on_ && gpu_ && desc_read32(descriptor) == kGx2SurfaceDim2DArray) {
+            const auto value = color_surface(descriptor);
+            if (value.color_slice) {
+                // An array sample can follow a clear without another draw.
+                // Materialize the clear and advance just this layer's version.
+                auto& slice = gpu_target_unseeded(descriptor);
+                gpu_->clear(slice, {as_float(state.last_color_clear.args[1]),
+                                    as_float(state.last_color_clear.args[2]),
+                                    as_float(state.last_color_clear.args[3]),
+                                    as_float(state.last_color_clear.args[4])});
+                surface_cache_.on_gpu_write(target_key(value), swap_count_, kRoleColor);
+                return;
+            }
+        }
+        auto& output = target(descriptor);
         // GX2 fast clears only touch CMASK metadata; the color data stays
         // intact until rendering resumes. Defer the clear to the next draw
         // on this target so scan copies read the completed frame.
@@ -7338,6 +7409,19 @@ private:
             !gx2_color_writes_enabled(state.cb_color_control)) {
             return;
         }
+        const auto& attribute = state.attribute_buffers[0];
+        if (!drawprep::software_triangle_candidate(
+                attribute.valid, attribute.stride, state.last_draw.mode,
+                state.last_draw.count)) {
+            return;
+        }
+        const auto source_indices = draw_indices(state.last_draw);
+        const auto indices = triangle_indices(state.last_draw.mode, source_indices);
+        if (indices.empty()) return;
+
+        // sync_gpu_target releases the original GPU texture. Round-tripping
+        // a float target through the SDL RGBA8 surface loses its encoding.
+        // Never do that for a draw the software path cannot submit.
         ++load_fallback_draws_;  // pmload: the 2D software fallback ran (garbage source)
         async_software_used_.store(true, std::memory_order_relaxed);
         sync_gpu_target(color_surface(state.color_buffers[0].args[0]),
@@ -7375,19 +7459,10 @@ private:
             std::fprintf(stderr, " tex=%08X\n",
                          state.pixel_texture_addresses[0]);
         }
-        const auto& attribute = state.attribute_buffers[0];
-        if (attribute.stride != 8 && attribute.stride != 32) {
-            // ponytail: SDL_RenderGeometry is only the 2D fallback; skip 3D
-            // layouts until the existing Latte translator is wired to SDL_GPU.
-            return;
-        }
         const uint32_t buffer_vertex_count = attribute.size / attribute.stride;
         const float normalized_scale =
             state.last_draw.count == 3 && buffer_vertex_count == 4 ? 2.0f
                                                                    : 1.0f;
-        const auto source_indices = draw_indices(state.last_draw);
-        const auto indices =
-            triangle_indices(state.last_draw.mode, source_indices);
         uint32_t vertex_count = buffer_vertex_count;
         for (const int index : indices) {
             vertex_count =
@@ -7631,11 +7706,6 @@ private:
         }
         return c;
     }
-    static bool scan_async_on() {
-        static const bool on =
-            scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
-        return on;
-    }
     static int scan_async_level_on() {
         static const int level =
             scan_async_level(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
@@ -7867,7 +7937,7 @@ private:
             // step with direct scans, including transitions to a popup.
             if (!shared_renderer_ && (async_plain ||
                 scan_async_eligible(
-                    scan_async_on(), scan_target,
+                    scan_async_level_on(), scan_target,
                     scan_xfer == ScanTransfer::encode,
                     WiiUGpu::is_rgba8_family(gpu_source->second.format)))) {
                 const auto& t = gpu_source->second;
@@ -10682,7 +10752,7 @@ private:
     std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
-    std::map<TextureKey, WiiUGpu::Texture> gpu_cube_textures_;
+    std::map<std::tuple<TextureKey, uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
@@ -11167,6 +11237,8 @@ private:
                                        rt_formats_on_, raster_on_)};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool color_array_on_{latte_tex_array_enabled() &&
+                         mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_RT_COLOR_ARRAY"))};
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
     // zgfx2: R4_G4 in the sampled (red = low nibble) order, gx2_format.h;

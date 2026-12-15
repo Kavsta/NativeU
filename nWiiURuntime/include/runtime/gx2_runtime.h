@@ -73,6 +73,7 @@ struct Gx2DrawState {
     uint32_t indices{};
     uint32_t offset{};
     uint32_t instances{};
+    uint32_t base_instance{};
 
     bool operator==(const Gx2DrawState&) const = default;
 };

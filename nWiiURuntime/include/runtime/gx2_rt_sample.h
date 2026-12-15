@@ -28,6 +28,23 @@ constexpr Gx2RtKey rt_face_key(Gx2RtKey surface, uint32_t face) {
     return surface;
 }
 
+// A layered render target need not start with a write to slice zero.
+// Gx2RtKey's final element sorts the individual slices after the whole image.
+template<class Targets>
+auto rt_first_layer(const Targets& targets, Gx2RtKey base, uint32_t layers) {
+    if (layers == 0 || layers > 2048) return targets.end();
+    const auto it = targets.lower_bound(rt_face_key(base, 0));
+    if (it == targets.end() || it->first > rt_face_key(base, layers - 1))
+        return targets.end();
+    return it;
+}
+
+constexpr bool rt_color_array_view(uint32_t dim, uint32_t layers,
+                                   uint32_t first, uint32_t count) {
+    return dim == 5 && layers > 1 && layers <= 2048 && first < layers &&
+           count <= 1;
+}
+
 enum class RtSamplePath : uint8_t {
     // legacy: CPU download + upload into the per-key snapshot texture
     cpu_snapshot,

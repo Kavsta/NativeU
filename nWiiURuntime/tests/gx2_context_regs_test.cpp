@@ -102,7 +102,7 @@ struct Rig {
         image.memory.map(kData, kDataSize, {true, true, false});
         uint32_t next = kImportBase;
         for (const char* symbol : {"GX2SetupContextStateEx", "GX2SetContextState",
-                                   "GX2SetTargetChannelMasks"}) {
+                                   "GX2SetTargetChannelMasks", "GX2SetTargetChannelMasksReg"}) {
             address[symbol] = next;
             image.imports.emplace(next, ImportTarget{"gx2", symbol});
             next += 4;
@@ -131,6 +131,11 @@ void run_sequence(Rig& rig) {
 void test_handlers_on() {
     Gx2Runtime::context_regs_override() = 1;
     Rig rig;
+    rig.image.memory.write32(kData, 0xA000007Bu, 0);
+    rig.call("GX2SetTargetChannelMasksReg", {kData});
+    const auto& channels = rig.machine->cafe_runtime().gx2().state().target_channel_masks;
+    test::require(rig.mask() == 0xA000007Bu && channels.valid && channels.args[0] == 11 &&
+                  channels.args[1] == 7 && channels.args[7] == 10, "decode all channel mask nibbles");
     run_sequence(rig);
     test::require(rig.mask() == 0x00000007u,
                   "gate on: switching back to the main context restores its CB_TARGET_MASK");

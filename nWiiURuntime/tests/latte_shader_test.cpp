@@ -662,6 +662,30 @@ void test_sample_lz_translates() {
     test::require(supported, "SAMPLE_LZ compiles to SPIR-V");
 }
 
+void test_sample_offsets() {
+    const auto vs = vertex_program();
+    auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> regs{};
+    const auto compile = [&] {
+        return translate_latte(LatteShaderInput{regs, vs, regs, ps, fs});
+    };
+    put_word(ps, 16, 0x11u);
+    put_word(ps, 24, 0x10800000u | 6u | (28u << 5));
+    nwii::runtime::latte_set_tex_offsets_for_test(1);
+    const auto lod = compile();
+    test::require(lod.fragment_glsl.find("textureLodOffset(tex0") != std::string::npos &&
+                  lod.fragment_glsl.find("R[0].w, ivec2(3, -2)") != std::string::npos &&
+                  !lod.fragment_spirv.empty(), "signed offset at explicit LOD");
+    put_word(ps, 16, 0x12u);
+    test::require(compile().fragment_glsl.find("ivec2(3, -2), R[0].w") != std::string::npos,
+                  "bias follows offset");
+    nwii::runtime::latte_set_tex_offsets_for_test(0);
+    test::require(compile().fragment_glsl.find("textureOffset") == std::string::npos,
+                  "offsets disabled for existing profiles");
+    nwii::runtime::latte_set_tex_offsets_for_test(-1);
+}
+
 void test_sample_l_translates() {
     const auto vs = vertex_program();
     auto ps = pixel_program();
@@ -1173,6 +1197,14 @@ void test_sample_c_gate() {
     const auto glsl = nwii::runtime::translate_pixel_stage(ps).glsl;
     test::require(has(glsl, "cmpd = texture(tex0, vec2(") && has(glsl, ".w <= cmpd ? 1.0 : 0.0"),
                   "SAMPLE_C compares src.w against the depth texel");
+    put_word(ps, 16, 0x1Bu);
+    const auto zero = nwii::runtime::translate_pixel_stage(ps).glsl;
+    test::require(has(zero, "cmpd = textureLod(tex0, vec2(") && has(zero, "), 0.0).r;"),
+                  "SAMPLE_C_LZ explicitly selects level zero");
+    setenv("NWIIU_TEX_SAMPLE_C", "2", 1);
+    const auto filtered = nwii::runtime::translate_pixel_stage(ps).glsl;
+    test::require(has(filtered, "textureGather(tex0, uv)") && has(filtered, "latte_shadow(depths"),
+                  "filtered SAMPLE_C_LZ compares base-level texels before interpolation");
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }
 
@@ -2006,6 +2038,7 @@ int main() {
     test_trig_turns_gate();
     test_sample_lz_translates();
     test_sample_l_translates();
+    test_sample_offsets();
     test_get_gradients_v_translates();
     test_get_gradients_h_translates();
     test_get_texture_resinfo_translates();

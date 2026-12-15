@@ -194,7 +194,7 @@ inline void bcn_store_block(const std::array<std::array<uint8_t, 4>, 16>& texels
 inline uint32_t bc_export_format(uint32_t sampled) {
     switch (sampled) {
     case 0x31: case 0x431: return 0x11F;  // four low 16-bit halves
-    case 0x33: case 0x433: return 0x122;  // four full 32-bit words
+    case 0x33: case 0x433: case 0x35: return 0x122;  // four full 32-bit words
     default: return 0;
     }
 }
@@ -216,6 +216,13 @@ inline std::vector<uint8_t> decode_bc_export(uint32_t sampled, uint32_t width,
                 for (unsigned j = 0; j < 4; ++j)
                     std::memcpy(packed + j * 2, block + j * 4, 2);
                 texels = bc1_block_rgba(packed);
+            } else if (sampled == 0x35) {
+                // BC5_UNORM packs independent red and green blocks. The
+                // texture view can select either channel as opacity.
+                const auto r = decode_bcn_channel(block, false);
+                const auto g = decode_bcn_channel(block + 8, false);
+                for (size_t i = 0; i < 16; ++i)
+                    texels[i] = {r[i], g[i], 0, 255};
             } else {
                 texels = bc_color_block_rgba(block + 8, true);
                 const auto alpha = decode_bcn_channel(block, false);
