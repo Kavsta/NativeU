@@ -1630,6 +1630,51 @@ void test_spi_map_pixel_inputs() {
                   "front-face and position inputs land in their GPRs");
 }
 
+void test_spi_dup_semantic_alias() {
+    // Splatoon ink shaders: two PS inputs both naming semantic 0 (word 0x100),
+    // position enabled at GPR 0. Hardware feeds both inputs from the same VS
+    // parameter; fragment position then overwrites R0 only.
+    std::vector<uint32_t> regs(41, 0);
+    regs[2] = 1u << 8;  // POSITION_ENA, ADDR 0
+    regs[4] = 2;
+    regs[5] = regs[6] = 0x100u;
+    int32_t loc[30], alias[30];
+    uint32_t def[30];
+    nwii::runtime::latte_ps_in_locations(regs, loc, def, alias);
+    test::require(loc[0] == 0 && loc[1] == -1 && alias[0] == -1 && alias[1] == 0 && def[1] == 1,
+                  "second holder of a semantic aliases the first");
+    // unique semantics and 0xFE entries never alias
+    regs[6] = 0x101u;
+    nwii::runtime::latte_ps_in_locations(regs, loc, def, alias);
+    test::require(alias[0] == -1 && alias[1] == -1 && loc[1] == 1, "unique inputs: no alias");
+    regs[5] = 0x2FEu; regs[6] = 0x2FEu;
+    nwii::runtime::latte_ps_in_locations(regs, loc, def, alias);
+    test::require(alias[0] == -1 && alias[1] == -1 && loc[0] == -1, "missing inputs keep their default");
+    // three inputs, 4 repeated twice
+    regs[4] = 3; regs[5] = 0x104u; regs[6] = 0x101u; regs[7] = 0x104u;
+    nwii::runtime::latte_ps_in_locations(regs, loc, def, alias);
+    test::require(alias[2] == 0 && alias[1] == -1 && loc[2] == -1, "alias points at first holder");
+    // translation: gate off keeps the constant (control), gate on reads the varying
+    regs[4] = 2; regs[5] = regs[6] = 0x100u;
+    std::vector<uint8_t> prog(16);
+    put_word(prog, 0, cf_export(0, 0, 0));
+    put_word(prog, 4, cf_export_word(true));
+    nwii::runtime::latte_set_spi_dup_alias_for_test(0);
+    const auto off = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    test::require(has(off, "R[1] = vec4(0.0, 0.0, 0.0, 1.0);") && !has(off, "R[1] = v0;"),
+                  "control: duplicate input defaults when the gate is off");
+    nwii::runtime::latte_set_spi_dup_alias_for_test(1);
+    const auto on = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    const auto p0 = on.find("R[0] = v0;");
+    const auto p1 = on.find("R[1] = v0;");
+    const auto pp = on.find("R[0] = gl_FragCoord;");
+    test::require(p0 != std::string::npos && p1 != std::string::npos && pp != std::string::npos &&
+                      pp > p0 && pp > p1 && !has(on, "R[1] = vec4(0.0, 0.0, 0.0, 1.0);") &&
+                      has(on, "layout(location=0) in vec4 v0;") && !has(on, "in vec4 v1;"),
+                  "gate on: R1 reads the varying, R0 then takes fragment position");
+    nwii::runtime::latte_set_spi_dup_alias_for_test(-1);
+}
+
 void test_shader_mask_slots() {
     uint8_t slot[8];
     nwii::runtime::latte_color_slot_map(0x000F000Fu, slot);
@@ -2014,6 +2059,7 @@ int main() {
     test_fetch4_gathers();
     test_shader_mask_slots();
     test_spi_map_pixel_inputs();
+    test_spi_dup_semantic_alias();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();

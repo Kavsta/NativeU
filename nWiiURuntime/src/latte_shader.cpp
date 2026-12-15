@@ -2031,6 +2031,18 @@ bool latte_spi_map_enabled() {
     return on;
 }
 
+static int g_spi_dup_test = -1;
+void latte_set_spi_dup_alias_for_test(int v) { g_spi_dup_test = v; }
+
+bool latte_spi_dup_alias_enabled() {
+    if (g_spi_dup_test >= 0) return g_spi_dup_test != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_SPI_MAP");
+        return v != nullptr && v[0] == '2';
+    }();
+    return on;
+}
+
 // SPI semantics are byte IDs, not GLSL locations. Some shader toolchains
 // allocate the entire interpolant bank from 0x80 instead of zero. Normalize
 // that bank in both separately compiled stages, retaining its permutation.
@@ -2088,10 +2100,13 @@ std::string latte_alpha_test_glsl() {
 }
 
 uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30],
-                               uint32_t defaults[30]) {
+                               uint32_t defaults[30], int32_t alias[30]) {
+    int32_t holder[30];
     for (uint32_t i = 0; i < 30; ++i) {
         out[i] = -1;
         defaults[i] = 0;
+        holder[i] = -1;
+        if (alias) alias[i] = -1;
     }
     if (ps_regs.size() < 5) {
         return 0;
@@ -2109,6 +2124,11 @@ uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30
         if (sem < 30 && !used[sem]) {
             used[sem] = true;
             out[i] = static_cast<int32_t>(sem);
+            holder[sem] = static_cast<int32_t>(i);
+        } else if (sem < 30 && alias) {
+            // Hardware reads the same VS parameter for every input that names
+            // this semantic: the later input aliases the first holder.
+            alias[i] = holder[sem];
         }
     }
     return n;
@@ -2137,10 +2157,13 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
     fragment << "#version 450\n";
     int32_t ps_loc[30];
     uint32_t ps_def[30];
+    int32_t ps_alias[30];
+    std::fill(ps_alias, ps_alias + 30, -1);
     uint32_t ps_inputs = 30;
     const bool spi_map = latte_spi_map_enabled() && ps_regs.size() >= 5;
     if (spi_map) {
-        ps_inputs = latte_ps_in_locations(ps_regs, ps_loc, ps_def);
+        ps_inputs = latte_ps_in_locations(ps_regs, ps_loc, ps_def,
+                                          latte_spi_dup_alias_enabled() ? ps_alias : nullptr);
     }
     for (uint32_t location = 0; location < 30; ++location) {
         if (!spi_map) {
@@ -2235,6 +2258,8 @@ float latte_shadow(vec4 d, vec2 px, float refZ, uint state) {
         for (uint32_t location = 0; location < ps_inputs; ++location) {
             if (!spi_map || ps_loc[location] >= 0) {
                 fragment << "  R[" << location << "] = v" << location << ";\n";
+            } else if (ps_alias[location] >= 0) {
+                fragment << "  R[" << location << "] = v" << ps_alias[location] << ";\n";
             } else if (ps_def[location] != 0) {
                 // DEFAULT_VAL: 1 = (0,0,0,1) 2 = (1,1,1,0) 3 = (1,1,1,1)
                 fragment << "  R[" << location << "] = vec4("
