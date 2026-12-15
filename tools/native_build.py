@@ -444,8 +444,14 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     if is_tphd_profile(profile):
         # The shared v81 list was captured without the DOT modifier key salt.
         defaults["DOT_MODIFIERS"] = "0"
+    elif profile is None or profile.resolve() == (ROOT / "configs/generic.toml").resolve():
+        # A render loop behind the vblank grid may never give a ready
+        # lower-priority loader or save thread a turn on its guest core.
+        defaults.update(STARVE_GUARD_MS="24", TEX_SAMPLE_C="2",
+                        TEX_ARRAY="1", RT_MIP="1", CUBE="1", TEX_SNORM="1", TEX_OFFSETS="1",
+                        SCAN_RGB10_TABLE="1")
     if digest == DR_LUIGI_US:
-        defaults.update(STARVE_GUARD_MS="24", SYSTEM_REGION="2", COUNTRY_ID="49")
+        defaults.update(SYSTEM_REGION="2", COUNTRY_ID="49")
     lines = [f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
              for key, value in defaults.items()]
     lines.append('export NWIIU_SHADER_CACHE_DIR="${NWIIU_SHADER_CACHE_DIR-$data/shaders/'
@@ -540,7 +546,7 @@ def package_title_config(title_config, resources):
 
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
-            title_config=None):
+            title_config=None, fast_profile=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -562,7 +568,7 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
         else:
             binary = mac / "wiiu-native"
             settings = (fast_launch_settings(fast_digest, compatibility=compatibility,
-                                             profile=title_config) if fast_digest else "")
+                                             profile=title_config or fast_profile) if fast_digest else "")
             launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
             profile_settings = ""
             if title_config is not None:
@@ -770,6 +776,7 @@ def main():
                 result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
                                  identity_path=identity_path,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
+                                 fast_profile=selected_config,
                                  title_config=selected_config if is_tphd_profile(selected_config) else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

@@ -4617,26 +4617,14 @@ private:
             e.instance_rate_input |= instance_rate_input(rates, input.semantic);
         }
         const uint32_t index_size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
-        const uint8_t* index_bytes = nullptr;
-        if (d.indexed && d.count != 0) {
-            const uint64_t n = uint64_t{d.count} * index_size;
-            index_bytes = mem_.flat_span(d.indices, n);
-            if (index_bytes == nullptr && n <= (4u << 20)) {
-                // No flat mapping: one copy of the index bytes (profile only).
-                prep_draw_index_copy_.resize(n);
-                mem_.read_bytes(d.indices, prep_draw_index_copy_, 0);
-                index_bytes = prep_draw_index_copy_.data();
-                ++st.index_copied;
-            }
-            e.index_span_flat = index_bytes != nullptr;
-        }
+        // Reject instanced/rect draws before reading any index data.
+        e.index_span_flat = d.count != 0;
         if (!prepdraw::eligible(e)) {
             st.no_rect += e.rect_constant_index;
             st.no_instance += e.instance_rate_input || e.instances > 1;
             st.no_span += e.indexed && !e.index_span_flat;
             return false;
         }
-        ++st.eligible;
         prepdraw::KeyBuilder k;
         k.word(0x50D0'0001ull ^ (uint64_t{vtx_int_on_} << 8) ^
                (uint64_t{instance_fetch_on()} << 9) ^ (uint64_t{instancing_on()} << 10));
@@ -4644,14 +4632,20 @@ private:
         k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
-        if (index_bytes != nullptr) {
-            const size_t size = size_t{d.count} * index_size;
-            if (prepdraw::fast_index_hash_enabled()) {
-                prepdraw::add_index_hash(k, index_bytes, size);
-            } else {
-                k.bytes(index_bytes, size);
+        if (d.indexed) {
+            const bool available = prepdraw::with_index_bytes(
+                mem_, d.indices, uint64_t{d.count} * index_size, prep_index_view_on_,
+                prep_draw_index_copy_, st.index_copied,
+                [&](const uint8_t* bytes, size_t size) {
+                    if (prepdraw::fast_index_hash_enabled()) prepdraw::add_index_hash(k, bytes, size);
+                    else k.bytes(bytes, size);
+                });
+            if (!available) {
+                ++st.no_span;
+                return false;
             }
         }
+        ++st.eligible;
         for (const auto& input : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) return false;
             const auto& b = state.attribute_buffers[input.buffer];
@@ -10821,6 +10815,7 @@ private:
     // pmspeed3: span-hash stream signatures, zero-copy, shared per swap.
     bool vtx_cache_fast_on_{prep_gate("NWIIU_VTX_CACHE_FAST")};
     // pmgmem: cache hit / miss streams reference the cache entry (no copies).
+    bool prep_index_view_on_{prep_gate("NWIIU_PREP_INDEX_VIEW")};
     bool vtx_view_on_{prep_gate("NWIIU_VTX_VIEW")};
     static bool tex_sig_fast_sample() {
         static const bool on = prep_gate("NWIIU_TEX_SIG_FAST");

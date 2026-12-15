@@ -269,7 +269,10 @@ class NativeBuildTest(unittest.TestCase):
             self.assertNotIn("NWIIU_PREPARED_UPLOADS", values)
             self.assertNotIn("NWIIU_FPS_CAP", values)
             self.assertEqual("NWIIU_SYSTEM_REGION" in values, digest == build.DR_LUIGI_US)
-            self.assertEqual("NWIIU_STARVE_GUARD_MS" in values, digest == build.DR_LUIGI_US)
+            self.assertEqual(values.get("NWIIU_STARVE_GUARD_MS"), "24" if digest else None)
+            self.assertEqual(values.get("NWIIU_TEX_SAMPLE_C"), "2" if digest else None)
+            for option in ("NWIIU_TEX_ARRAY", "NWIIU_RT_MIP", "NWIIU_CUBE", "NWIIU_TEX_SNORM", "NWIIU_TEX_OFFSETS", "NWIIU_SCAN_RGB10_TABLE"):
+                self.assertEqual(values.get(option), "1" if digest else None)
             if digest:
                 self.assertEqual(values["NWIIU_SHADER_CACHE_DIR"], str(data / "shaders" / digest))
                 self.assertEqual(values["NWIIU_SWAP_PACE"], "1")
@@ -278,7 +281,17 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(values["NWIIU_POLY_OFFSET"], "2")
                 self.assertEqual(values["NWIIU_DOT_MODIFIERS"], "1")
                 custom = launch(app, NWIIU_DEPTH_ONLY_PASS="0", NWIIU_POLY_OFFSET="1",
-                                NWIIU_DOT_MODIFIERS="0")
+                                NWIIU_DOT_MODIFIERS="0", NWIIU_TEX_SAMPLE_C="1",
+                                NWIIU_CUBE="0", NWIIU_TEX_SNORM="0",
+                                NWIIU_STARVE_GUARD_MS="0", NWIIU_TEX_ARRAY="0", NWIIU_RT_MIP="0",
+                                NWIIU_SCAN_RGB10_TABLE="0")
+                self.assertEqual(custom["NWIIU_CUBE"], "0")
+                self.assertEqual(custom["NWIIU_TEX_SNORM"], "0")
+                self.assertEqual(custom["NWIIU_RT_MIP"], "0")
+                self.assertEqual(custom["NWIIU_TEX_ARRAY"], "0")
+                self.assertEqual(custom["NWIIU_STARVE_GUARD_MS"], "0")
+                self.assertEqual(custom["NWIIU_SCAN_RGB10_TABLE"], "0")
+                self.assertEqual(custom["NWIIU_TEX_SAMPLE_C"], "1")
                 self.assertEqual(custom["NWIIU_DOT_MODIFIERS"], "0")
                 self.assertEqual(custom["NWIIU_DEPTH_ONLY_PASS"], "0")
                 self.assertEqual(custom["NWIIU_POLY_OFFSET"], "1")
@@ -290,6 +303,9 @@ class NativeBuildTest(unittest.TestCase):
             debug = launch(app, NWIIU_KEEP_DIAGNOSTICS="1", NWIIU_SHADER_CACHE_DIR="/private")
             self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
             self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")
+        custom_profile = build.fast_launch_settings("a" * 64, profile=self.root / "custom.toml")
+        for option in ("STARVE_GUARD_MS", "TEX_SAMPLE_C", "TEX_ARRAY", "RT_MIP", "CUBE", "TEX_SNORM", "TEX_OFFSETS", "SCAN_RGB10_TABLE"):
+            self.assertNotIn("NWIIU_" + option, custom_profile)
         with self.assertRaises(ValueError):
             build.fast_launch_settings("not-a-digest")
 

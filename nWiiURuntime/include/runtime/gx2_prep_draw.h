@@ -84,6 +84,37 @@ private:
 };
 
 // Per-draw facts that decide whether a draw may use the cache at all.
+// Consume a contiguous view inside the visit. The ordinary fast guest arena
+// is contiguous after validation but does not advertise an unchecked flat
+// pointer. Never let a callback pointer escape, or combine split spans into
+// separate hash calls (both key algorithms depend on the full byte length).
+template<class Memory, class Consume>
+bool with_index_bytes(const Memory& mem, uint32_t address, uint64_t size,
+                      bool allow_view, std::vector<uint8_t>& scratch,
+                      uint64_t& copies, Consume consume) {
+    if (!size) return false;
+    if (const auto* ptr = mem.flat_span(address, size)) {
+        consume(ptr, static_cast<size_t>(size));
+        return true;
+    }
+    if (size > (4u << 20)) return false;
+    if (allow_view) {
+        bool consumed = false;
+        mem.visit_bytes(address, size, 0, [&](const uint8_t* ptr, size_t count) {
+            if (count == size) {
+                consume(ptr, count);
+                consumed = true;
+            }
+        });
+        if (consumed) return true;
+    }
+    scratch.resize(static_cast<size_t>(size));
+    mem.read_bytes(address, scratch, 0);
+    ++copies;
+    consume(scratch.data(), scratch.size());
+    return true;
+}
+
 struct Eligibility {
     bool translated{};          // shader translation present
     bool rect_constant_index{}; // mode 0x13 with the constant-indexed rect shader

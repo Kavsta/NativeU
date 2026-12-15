@@ -109,11 +109,14 @@ inline int& scan_rgb10_table_override() {
 inline void set_scan_rgb10_table_for_test(bool on) {
     scan_rgb10_table_override() = on ? 1 : 0;
 }
+constexpr bool scan_rgb10_table_requested(const char* value) {
+    return value && value[0] && !(value[0] == '0' && value[1] == 0);
+}
 inline bool scan_rgb10_table_on() {
     if (scan_rgb10_table_override() >= 0) {
         return scan_rgb10_table_override() == 1;
     }
-    static const bool on = std::getenv("NWIIU_SCAN_RGB10_TABLE") != nullptr;
+    static const bool on = scan_rgb10_table_requested(std::getenv("NWIIU_SCAN_RGB10_TABLE"));
     return on;
 }
 

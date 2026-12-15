@@ -11,6 +11,49 @@ namespace pd = nwii::runtime::prepdraw;
 
 namespace {
 
+struct IndexMemory {
+    enum Path { flat, arena, pages, external } path;
+    uint8_t bytes[6]{0, 1, 0, 2, 0, 3};
+    const uint8_t* flat_span(uint32_t, uint64_t) const { return path == flat ? bytes : nullptr; }
+    template<class Fn>
+    bool visit_bytes(uint32_t, uint64_t, uint32_t, Fn fn) const {
+        if (path == external) return false;
+        if (path == pages) { fn(bytes, 2); fn(bytes + 2, 4); }
+        else fn(bytes, 6);
+        return true;
+    }
+    void read_bytes(uint32_t, std::vector<uint8_t>& dst, uint32_t) const {
+        test::require(dst.size() == sizeof(bytes), "bounded index copy");
+        std::memcpy(dst.data(), bytes, sizeof(bytes));
+    }
+};
+
+void test_index_views() {
+    IndexMemory m{IndexMemory::flat};
+    std::vector<uint8_t> scratch;
+    pd::KeyBuilder reference;
+    reference.bytes(m.bytes, 6);
+    for (auto path : {IndexMemory::flat, IndexMemory::arena, IndexMemory::pages, IndexMemory::external}) {
+        m.path = path;
+        for (bool views : {false, true}) {
+            uint64_t copies = 0;
+            unsigned calls = 0;
+            pd::KeyBuilder actual;
+            auto hash = [&](const uint8_t* p, size_t n) { ++calls; actual.bytes(p, n); };
+            test::require(pd::with_index_bytes(m, 0, 6, views, scratch, copies, hash) &&
+                          calls == 1 && actual.digest() == reference.digest(),
+                          "all index paths preserve the complete key");
+            test::require(copies == (path != IndexMemory::flat && (!views || path != IndexMemory::arena)),
+                          "only contiguous index views avoid copying");
+            test::require(!pd::with_index_bytes(m, 0, 0, views, scratch, copies, hash) &&
+                          calls == 1, "empty draw has no index key");
+            if (path != IndexMemory::flat)
+                test::require(!pd::with_index_bytes(m, 0, 4194305, views, scratch, copies, hash) &&
+                              calls == 1, "oversized slow path stays ineligible");
+        }
+    }
+}
+
 struct DrawFacts {
     uint64_t shader = 0x1122334455667788ull;
     uint32_t mode = 4, count = 6, index_type = 0, offset = 0, instances = 1;
@@ -204,6 +247,7 @@ void test_stats_line() {
 }  // namespace
 
 int main() {
+    test_index_views();
     test_parse_mode();
     test_digest_sensitivity();
     test_bytes_are_address_free();

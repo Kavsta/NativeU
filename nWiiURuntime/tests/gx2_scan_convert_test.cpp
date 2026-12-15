@@ -97,6 +97,9 @@ void test_raw_float_encode() {
 
 // The fast paths must equal the generic per-texel loop for every code.
 void test_fast_paths_match_generic() {
+    test::require(scan_rgb10_table_requested("1") && !scan_rgb10_table_requested(nullptr) &&
+                  !scan_rgb10_table_requested("0") && !scan_rgb10_table_requested(""),
+                  "explicit zero disables lookup in fast launchers");
     set_scan_rgb10_table_for_test(true);
     const auto generic = [](HostFormat f, uint32_t bpt, const uint8_t* raw) {
         float v[4];
