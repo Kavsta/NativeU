@@ -31,6 +31,10 @@ if(Python3_Interpreter_FOUND)
     if(UNIX AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
         add_test(NAME native_build_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_build.py")
+        add_test(NAME wiiu_folder_update_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_folder_update.py")
+        add_test(NAME wiiu_pack_wua_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_pack_wua.py")
         add_test(NAME wii_disc_tools_test
                  COMMAND "${Python3_EXECUTABLE}" -B -m unittest test_recomp_extract_disc test_recomp_decode
                  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/backends/wii/test")

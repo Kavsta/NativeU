@@ -680,6 +680,8 @@ def wii(source, args, brew):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
+    parser.add_argument("--update", type=Path, action="append", metavar="FOLDER",
+                        help="overlay an extracted Wii U update (repeat to select the newest)")
     parser.add_argument("--inspect", action="store_true", help="identify the builder without compiling")
     parser.add_argument("--wiiu-fast", action="store_true",
                         help="opt in to native regions and shared Wii U app performance settings")
@@ -699,14 +701,25 @@ def main():
     os.umask(0o077)
     try:
         platform, source = identify(args.input.expanduser().resolve(strict=True))
+        view = None
+        if args.update:
+            if platform != "wiiu" or source.suffix.lower() != ".rpx":
+                parser.error("--update requires an extracted Wii U game")
+            if __package__:
+                from .wiiu_folder_update import select_update
+            else:
+                from wiiu_folder_update import select_update
+            view = select_update(source, args.update)
+            platform, source = identify(view.executable)
+            print(f"Update v{view.version} over title {view.title}", flush=True)
         print(f"{platform} builder selected for {source}", flush=True)
         if args.inspect:
             if platform == "wiiu" and source.suffix.lower() == ".wua":
                 print("WUA footer recognized. The build selects the profile from the archived RPX.")
             elif platform == "wiiu":
                 digest = sha256(source)
-                metadata = rpx_metadata(source, digest)
-                title_id = metadata[0] if metadata else None
+                metadata = None if view else rpx_metadata(source, digest)
+                title_id = view.title if view else (metadata[0] if metadata else None)
                 profile = wiiu_profile(digest, args.config, title_id)
                 compat = profile.resolve() == MP10.resolve() and args.only_functions is None
                 print(f"Profile {profile.name}, runtime {'MP10' if compat else 'shared'}")
@@ -721,6 +734,10 @@ def main():
             parser.error("Profile and ThinLTO options require a Wii U input")
         if args.wiiu_fast and (platform != "wiiu" or not args.app):
             parser.error("--wiiu-fast packages Wii U runtime settings and requires a Wii U input and --app")
+        if view:
+            with locked(BUILD / "updates"):
+                source = view.stage(BUILD / "updates")
+            print(f"Effective game input: {source}", flush=True)
         brew = Path(subprocess.check_output(["brew", "--prefix"], text=True).strip())
         if platform == "wii":
             result = wii(source, args, brew)

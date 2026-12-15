@@ -35,6 +35,13 @@ The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture m
 
 Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder selects supported Mario Party 10 and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
 
+For a separate extracted update, point the input at the base RPX and pass the update folder with `--update`. Repeat `--update` to offer multiple versions; the builder selects the newest matching version and rejects unrelated IDs, duplicate update versions and versions older than the base. It checks `code/app.xml` title identity and hexadecimal `title_version` against the metadata title ID and decimal version. The original folders stay untouched. The effective view is staged under `build/dual/wiiu/updates/` using APFS `clonefile` when available and ordinary file copies as a fallback. Keep the build tree with the app, since the staged RPX and assets are its input. `--inspect` validates the selection without staging the view.
+
+```sh
+python3 tools/native_build.py "/path/to/base/code/game.rpx" --update "/path/to/update" --inspect
+python3 tools/native_build.py "/path/to/base/code/game.rpx" --update "/path/to/update-v144" --update "/path/to/update-v288" --app "$HOME/Applications/My Wii U Game.app"
+```
+
 A normal build translates all selected program blocks. For development only, `--only-functions pcs.txt` limits native translation to functions containing listed hex guest addresses, one per line. Other code uses the interpreter. A partial build has its own cache and cannot replace the full build.
 
 On Apple silicon, the Wii U generator can read two adjacent floats together in blocks with at least 16 paired multiplies or multiply-adds. This applies to full and partial builds, including the Mario Party 10 profile. Eligibility depends on the PowerPC instructions in each block. The [shared load helper](../nWiiURuntime/include/runtime/ppc_pairs.h) checks the current GQR0 load format and uses the normal guest memory checks. Single-lane, quantized, updating and callback-backed reads retain the original path. Stores and arithmetic keep their existing semantics. Rebuild the native program to use the change. Existing apps and saves are unaffected.
@@ -79,6 +86,8 @@ To create a WUA from your own decrypted folders, use a separate ZArchive CLI and
 tools/wiiu_pack_wua.sh --zarchive /path/to/zarchive --wua-tool build/dual/wua/nwiiu_wua \
   "/path/to/new.wua" "/path/to/base" "/path/to/update"
 ```
+
+The packer uses `code/app.xml` to identify an update layer whose `meta/meta.xml` still carries the base title ID. It validates matching base/update IDs and the hexadecimal app version against the decimal metadata version, then writes the update under the `0005000E` title prefix so the runtime can overlay it. Existing meta-only WUA folders remain supported.
 
 The [vendored ZArchive reader](../nWiiURuntime/third_party/zarchive/README-nwiiu.txt) includes local validation fixes. It uses the MIT-0 license and a public-domain SHA-256 implementation. Tests use synthetic archives. Retail WUA gameplay remains unverified.
 

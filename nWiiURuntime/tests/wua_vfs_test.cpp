@@ -18,7 +18,8 @@ namespace {
 using nwii::runtime::wua::Archive;
 
 constexpr const char* kBase = "0005000010143600_v0";
-constexpr const char* kUpdate = "0005000e10143600_v16";
+constexpr const char* kOlderUpdate = "0005000e10143600_v16";
+constexpr const char* kUpdate = "0005000e10143600_v288";
 constexpr const char* kDlc = "0005000c10143600_v3";
 
 std::string big_a() { return wua_test::pattern(200 * 1024 + 123, 1); }   // 4 blocks
@@ -31,6 +32,8 @@ std::map<std::string, std::string> sample_files() {
         {std::string(kBase) + "/content/Cafe/patched.txt", "old"},
         {std::string(kBase) + "/code/app.rpx", "RPX0"},
         {std::string(kBase) + "/meta/meta.xml", "<x/>"},
+        {std::string(kOlderUpdate) + "/content/Cafe/patched.txt", "older update"},
+        {std::string(kOlderUpdate) + "/content/Cafe/old-only.bin", "old only"},
         {std::string(kUpdate) + "/content/Cafe/patched.txt", "new!"},
         {std::string(kUpdate) + "/content/Cafe/added.bin", big_b()},
         {std::string(kDlc) + "/content/0010/dlc.bin", "dlc"},
@@ -60,12 +63,12 @@ void test_titles_and_layers() {
     test::require(!parse_title_dir("0005000e10143600_v1x"), "bad digits");
     test::require(!parse_title_dir("0005000e10143600_v99999999999"), "version overflow");
     std::vector<TitleDir> titles;
-    for (const auto* n : {kDlc, kUpdate, kBase}) {
+    for (const auto* n : {kDlc, kOlderUpdate, kUpdate, kBase}) {
         titles.push_back(*parse_title_dir(n));
     }
     const auto layers = pick_layers(titles, "");
     test::require(layers.size() == 2 && layers[0] == kUpdate && layers[1] == kBase,
-                  "update overlays base, dlc not a layer");
+                  "highest matching update overlays base, dlc and older update are not layers");
     test::require(pick_layers(titles, kBase) == std::vector<std::string>({kUpdate, kBase}),
                   "explicit base keeps its update");
     test::require(pick_layers(titles, "nope").empty(), "unknown title override");
@@ -83,7 +86,7 @@ void test_lookup_list_read() {
     std::string error;
     auto archive = Archive::open(path, "", &error);
     test::require(archive != nullptr, "open: " + error);
-    test::require(archive->titles().size() == 3, "three title folders");
+    test::require(archive->titles().size() == 4, "base, two updates and DLC are listed");
     test::require(archive->layers().size() == 2, "two layers");
 
     std::string canonical;
@@ -98,8 +101,10 @@ void test_lookup_list_read() {
 
     // overlay: update wins, added file visible, base file still visible
     test::require(*archive->read_all("content/Cafe/patched.txt") == std::vector<uint8_t>({'n','e','w','!'}),
-                  "update file wins");
+                  "highest update file wins over older update and base");
     test::require(archive->find("content/Cafe/added.bin")->size == 70000, "update-only file");
+    test::require(!archive->find("content/Cafe/old-only.bin"),
+                  "older update-only file is not mounted");
     test::require(archive->find("code/app.rpx").has_value(), "base code reachable");
     test::require(!archive->find("content/0010/dlc.bin"), "dlc not overlaid");
 

@@ -4,8 +4,8 @@
 #
 #   tools/wiiu_pack_wua.sh [options] OUT.wua FOLDER [FOLDER ...]
 #
-# Each FOLDER is one title (base, update or DLC); its meta/meta.xml gives title_id + title_version, so the
-# archive gets <16hex>_v<decimal> subfolders (base+update+DLC can share one file). Options:
+# Each FOLDER is one title (base, update or DLC); metadata determines its layer ID and decimal version,
+# so the archive gets <16hex>_v<decimal> subfolders (base+update+DLC can share one file). Options:
 #   --zarchive BIN   the `zarchive` CLI (default: $WUA_ZARCHIVE, then PATH)
 #   --wua-tool BIN   nwiiu_wua from the runtime build (default: $WUA_TOOL, then PATH)
 #   --force          overwrite an existing OUT.wua
@@ -44,7 +44,7 @@ fi
 
 fsize() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
 free_gb() { df -k "$1" | awk 'NR==2{printf "%d", $4/1048576}'; }
-meta() { sed -n "s|.*<$2[^>]*>\([^<]*\)</$2>.*|\1|p" "$1/meta/meta.xml" 2>/dev/null | head -1; }
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)" || die "cannot locate packer tools"
 
 declare -a NAMES=() SRCS=()
 total_kb=0
@@ -52,9 +52,10 @@ for f in "$@"; do
   f="$(cd "$f" && pwd -P)" || die "title directory missing"
   case "$ODIR/" in "$f/"*) die "output directory is inside source title $f";; esac
   [ -d "$f/code" ] && [ -d "$f/content" ] && [ -d "$f/meta" ] || die "$f is not a Loadiine folder (code/ content/ meta/)"
-  tid="$(meta "$f" title_id | tr 'A-F' 'a-f')"; ver="$(meta "$f" title_version)"
-  case "$tid" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) die "no valid title_id in $f/meta/meta.xml";; esac
-  case "$ver" in ''|*[!0-9]*) die "no valid title_version in $f/meta/meta.xml";; esac
+  if ! layer="$(python3 "$SCRIPT_DIR/wiiu_title_layer.py" "$f")"; then
+    die "could not determine title layer from $f"
+  fi
+  IFS=$'\t' read -r tid ver <<< "$layer"
   name="${tid}_v${ver}"
   for n in "${NAMES[@]:-}"; do [ "$n" != "$name" ] || die "two folders map to $name"; done
   NAMES+=("$name"); SRCS+=("$f")
