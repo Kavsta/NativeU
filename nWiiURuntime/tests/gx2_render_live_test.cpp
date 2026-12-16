@@ -37,11 +37,12 @@ namespace rt = nwii::runtime::rthread;
 constexpr uint32_t kReturn = 0x02000000, kData = 0x10000000;
 constexpr uint32_t kListA = 0x30000000, kListB = kListA + 0x1000;
 enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, DrawDone, Swap, Invalidate, UniformReg,
-                  ClearColor, CopySurface };
-constexpr std::array<const char*, 11> kNames{
+                  ClearColor, CopySurface, QueryBegin, QueryEnd, QueryGet };
+constexpr std::array<const char*, 14> kNames{
     "GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList",
     "GX2SetPixelTexture", "GX2DrawEx", "GX2DrawDone", "GX2SwapScanBuffers",
-    "GX2Invalidate", "GX2SetVertexUniformReg", "GX2ClearColor", "GX2CopySurface"};
+    "GX2Invalidate", "GX2SetVertexUniformReg", "GX2ClearColor", "GX2CopySurface",
+    "GX2QueryBegin", "GX2QueryEnd", "GX2QueryGetOcclusionResult"};
 
 struct Wait {
     uint64_t ticket;
@@ -90,7 +91,7 @@ struct Fixture {
                 },
                 [this](const Gx2SurfaceOp& op) {
                     requests.push_back(op);
-                    return false;
+                    return op.kind == Gx2SurfaceOp::Kind::query;
                 },
                 [this] { return lag ? executed : submitted; });
         }
@@ -466,6 +467,41 @@ void test_off_is_unchanged() {
 }
 
 int main() {
+#if defined(__APPLE__)
+    setenv("NWIIU_OCCLUSION_QUERY", "1", 1);
+    setenv("NWIIU_GPU_BATCH", "2", 1);
+    {
+        Fixture f(true);
+        constexpr uint32_t q = kData, out = kData + 128;
+        auto& mem = f.image.memory;
+        mem.write64(out, 0x1234, 0);
+        f.issue(QueryBegin, {0, q});
+        f.issue(DrawEx, {4, 3, 0, 1});
+        f.issue(QueryEnd, {0, q});
+        test::require(f.requests.size() == 2 && f.requests[0].query &&
+                      !f.requests[1].query, "query brackets submitted draws");
+        auto part = f.requests.front().query;
+        f.requests.front().query->add(0x100000000ull);
+        f.requests.clear();
+        test::require(f.issue(QueryGet, {q, out}) == 0 && mem.read64(out, 0) == 0x1234,
+                      "pending result leaves output untouched");
+        part->add(7);
+        part.reset();
+        test::require(f.issue(QueryGet, {q, out}) == 1 && mem.read64(out, 0) == 0x100000007ull,
+                      "all passes counted in guest byte order");
+        f.issue(QueryBegin, {0, q});
+        f.issue(QueryEnd, {0, q});
+        auto late = f.requests.front().query;
+        f.requests.clear();
+        f.issue(QueryBegin, {0, q});
+        f.issue(QueryEnd, {0, q});
+        f.requests.clear();
+        late->add(88);
+        late.reset();
+        test::require(f.issue(QueryGet, {q, out}) == 1 && mem.read64(out, 0) == 0,
+                      "late callback cannot corrupt reused empty result");
+    }
+#endif
     test_drawdone_and_swap();
     test_one_frame_in_flight();
     test_rerecord_barrier();

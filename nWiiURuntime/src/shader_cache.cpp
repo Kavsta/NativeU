@@ -330,6 +330,8 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     }
     if (latte_spi_map_enabled()) {
         field("spi-map", 8);
+        // A full translation hit bypasses both stage lookups.
+        if (latte_spi_dup_alias_enabled()) field("spi-dup", 8);
     }
     if (latte_mul_nonieee_enabled()) {
         { field("mul-nonieee", 12); const unsigned m = latte_mul_nonieee_ops(); field(&m, sizeof m); }
@@ -466,6 +468,8 @@ public:
         }
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
+            // The scan marker also uses a PS key with no register payload.
+            if (stage[0] == 'P' && latte_spi_dup_alias_enabled()) field("spi-dup", 8);
         }
         if (latte_trig_turns_enabled()) {
             field("trig-turns", 11);
@@ -488,13 +492,15 @@ public:
         }
         field(stage, std::strlen(stage));
     }
-    // Stamp-free, env-free header for the shader ids (pmprep).
+    // Stamp-free header for the shader ids (pmprep).
     void header_id(const char* stage) {
         u32(kFormatVersion);
         field("id", 3);
         if (latte_sample_c_filtered()) field("shadow-pcf", 10);
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
+            // The scan marker also uses a PS key with no register payload.
+            if (stage[0] == 'P' && latte_spi_dup_alias_enabled()) field("spi-dup", 8);
         }
         if (latte_mul_nonieee_enabled()) {
             { field("mul-nonieee", 12); const unsigned m = latte_mul_nonieee_ops(); field(&m, sizeof m); }

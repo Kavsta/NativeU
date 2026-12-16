@@ -41,6 +41,68 @@ void test_signal_modes() {
                   "never ignores everything");
 }
 
+void test_readback_request() {
+    constexpr auto inv = ReadbackPolicy::invalidate;
+    constexpr auto always = ReadbackPolicy::always;
+    constexpr uint32_t cpu = kInvalidateCpu;
+    for (const auto bit : {kInvalidateTexture, kInvalidateColorBuffer, kInvalidateDepthBuffer}) {
+        test::require(!readback_request_possible(inv, bit, 4096), "non-CPU surface update");
+        test::require(!readback_request_possible(inv, bit | cpu, 0), "zero bytes");
+        test::require(readback_request_possible(inv, bit | cpu, 1), "one-byte overlap may matter");
+        test::require(readback_request_possible(inv, bit | cpu, ~0u), "full range keeps ordering");
+        test::require(readback_request_possible(always, bit, 1), "always includes surface-only mode");
+    }
+    test::require(!readback_request_possible(inv, cpu, ~0u), "CPU only has no surface");
+    test::require(!readback_request_possible(ReadbackPolicy::never, ~0u, ~0u), "disabled");
+}
+
+void test_array_readback() {
+    constexpr Gx2RtKey key{0x10000, 64, 64, 7, 0xA000, 4, 0x100, 64, 3};
+    constexpr auto mode = kInvalidateCpu | kInvalidateTexture;
+    SurfaceCache cache;
+    cache.on_gpu_write(key, 1, kRoleColor, 5);
+    auto layer = readback_range(key, *cache.find(key));
+    test::require(layer && layer->image == 0x14000 && layer->size == 0x2000 &&
+                  layer->swizzle == 0x500, "use the selected layer's bytes and bank rotation");
+    const auto first = rt_face_key(key, 0);
+    cache.on_gpu_write(first, 2, kRoleColor, 5);
+    auto keys = readback_set(cache, ReadbackPolicy::invalidate, mode, 0x13fff, 2);
+    test::require(keys.size() == 1 && keys.front() == key, "partial read excludes other slices");
+    cache.on_readback(key);
+    keys = readback_set(cache, ReadbackPolicy::invalidate, mode, 0, ~0u);
+    test::require(keys.size() == 1 && keys.front() == first, "only read layer becomes guest-valid");
+    for (auto count : {0u, 2u, 7u, 4096u}) {
+        cache.on_gpu_write(key, 3, kRoleColor, count);
+        test::require(!readback_range(key, *cache.find(key)), "unknown or invalid layer layout");
+    }
+}
+
+void test_pending_clear_readback() {
+    SurfaceCache cache;
+    constexpr auto inv = ReadbackPolicy::invalidate;
+    constexpr uint32_t mode = kInvalidateCpu | kInvalidateColorBuffer;
+    auto mask = kBloom;
+    std::get<3>(mask) = 7;
+    cache.on_gpu_write(kScene, 1, kRoleColor);
+    cache.on_gpu_write(mask, 1, kRoleColor);
+    cache.on_readback(mask);
+    const auto order = cache.find(mask)->write_order;
+    cache.on_pending_clear(mask);
+    cache.on_pending_clear(kUntouched);
+    test::require(cache.find(mask)->write_order == order && !cache.find(kUntouched),
+                  "pending clear preserves scan ordering and does not create targets");
+    auto keys = readback_set(cache, inv, mode, 0, ~0u);
+    test::require(keys.size() == 2, "both stale after draw and deferred clear");
+    for (const auto& k : keys) {
+        if (readback_format_allowed("1,7", std::get<3>(k))) cache.on_readback(k);
+    }
+    keys = readback_set(cache, inv, mode, 0, ~0u);
+    test::require(keys.size() == 1 && keys.front() == kScene, "filtered read keeps other format stale");
+    cache.on_pending_clear(mask);
+    keys = readback_set(cache, inv, mode, std::get<0>(mask) - 1, 2);
+    test::require(keys.size() == 1 && keys.front() == mask, "immediate partial CPU read after clear");
+}
+
 void test_readback_set_sequences() {
     SurfaceCache cache;
     cache.on_gpu_write(kScene, 1, kRoleColor);
@@ -119,6 +181,9 @@ int main() {
     test_format_filter();
     test_policy_parsing();
     test_signal_modes();
+    test_readback_request();
+    test_array_readback();
+    test_pending_clear_readback();
     test_readback_set_sequences();
     test_encode_linear_rgba8();
     test_encode_rejects();

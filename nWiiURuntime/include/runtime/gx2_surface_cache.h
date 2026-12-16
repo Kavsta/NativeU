@@ -35,6 +35,7 @@ struct SurfaceState {
     uint64_t write_order{0};
     uint8_t roles{0};
     uint64_t signature{0};
+    uint32_t array_layers{};  // validated mip-zero 2D array, else 0
 };
 
 // Where the next sample of a surface must come from.
@@ -55,11 +56,13 @@ public:
     }
 
     // A draw / clear / GPU copy wrote the surface on the GPU.
-    void on_gpu_write(const Gx2RtKey& key, uint64_t swap, uint8_t role) {
+    void on_gpu_write(const Gx2RtKey& key, uint64_t swap, uint8_t role,
+                      uint32_t array_layers = 0) {
         auto& entry = entries_[key];
         entry.gpu_valid = true;
         entry.guest_valid = false;
         entry.last_render_swap = swap;
+        entry.array_layers = array_layers;
         entry.write_order = ++write_order_;
         entry.roles |= role;
     }
@@ -84,10 +87,21 @@ public:
         const auto& from = entries_.at(src);
         auto& to = entries_[dst];
         to.write_order = from.write_order;
+        to.array_layers = from.array_layers;
         to.last_render_swap = from.last_render_swap;
         to.gpu_valid = true;
         to.guest_valid = from.guest_valid;
         to.roles |= kRoleSampled;
+    }
+
+    // A deferred clear changes what the next CPU read must see. Leave the
+    // GPU generation alone until materialisation so scan copies still see
+    // the completed frame. A never-rendered target remains guest-backed.
+    void on_pending_clear(const Gx2RtKey& key) {
+        const auto it = entries_.find(key);
+        if (it != entries_.end() && it->second.gpu_valid) {
+            it->second.guest_valid = false;
+        }
     }
 
     // The GPU contents were written back to guest RAM.

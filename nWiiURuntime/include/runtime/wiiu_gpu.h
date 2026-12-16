@@ -3,6 +3,7 @@
 #include "runtime/pipeline_use_log.h"
 #include "runtime/frame_cost.h"
 #include "runtime/gpu_time.h"
+#include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
@@ -995,6 +996,8 @@ public:
         submit(command);
     }
 
+    void set_query(const visibility::Token& q) { query_ = q; }
+
     // ---- draw submission (NWIIU_GPU_BATCH=1 records, flush() submits) ----
     void draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
               const LatteTranslation& translated, Texture target,
@@ -1247,8 +1250,9 @@ public:
         rec.fragment_uniform = stage_uniform(fragment_uniforms);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         subs_.push_back({stage_uniform(vertex_uniforms),
-                         static_cast<uint32_t>(indices.size()), extras.first_instance});
+                         static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
+        has_queries_ |= bool(query_);
         stream_.add_draw(rec);
         maybe_full();
     }
@@ -1295,9 +1299,10 @@ public:
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
             subs_.push_back({stage_uniform(vertex_uniforms),
-                             static_cast<uint32_t>(quad_indices.size()), extras.first_instance});
+                             static_cast<uint32_t>(quad_indices.size()), extras.first_instance, query_});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
+        has_queries_ |= bool(query_);
         stream_.add_draw(rec);
         maybe_full();
     }
@@ -1391,9 +1396,22 @@ public:
                 dont_store ? SDL_GPU_STOREOP_DONT_CARE : SDL_GPU_STOREOP_STORE,
                 nullptr, 0, 0, false, false, 0, 0};
         };
+        bool counting = false;
         for (const auto& step : plan) {
             switch (step.kind) {
             case stream::StepKind::begin_pass: {
+                if (has_queries_) {
+                    // Arm only those passes that include a queried draw.
+                    for (auto it = &step + 1; it != plan.data() + plan.size() &&
+                         it->kind == stream::StepKind::draw; ++it) {
+                        const auto& d = stream_.draws()[it->draw];
+                        if (d.sub_count && subs_[d.sub_first].query) {
+                            counting = true;
+                            visibility::begin_pass();
+                            break;
+                        }
+                    }
+                }
                 const auto& rec = stream_.draws()[step.draw];
                 if(trace_batch) std::fprintf(stderr,
                     "GPU-PASS swap=%u batch=%u draw=%u target=%p pipeline=%p size=%ux%u colors=%u depth=%u\n",
@@ -1509,6 +1527,7 @@ public:
                     SDL_PushGPUVertexUniformData(command, 0,
                                                  uni_bytes(sub.uniform),
                                                  uni_size(sub.uniform));
+                    if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
                                                  0, sub.first_instance);
                 }
@@ -1516,6 +1535,7 @@ public:
             }
             case stream::StepKind::end_pass:
                 SDL_EndGPURenderPass(pass);
+                if (counting) { visibility::end_pass(); counting = false; }
                 pass = nullptr;
                 break;
             case stream::StepKind::clear_pass: {
@@ -1582,6 +1602,7 @@ public:
         stat_draws_ += stats.draws;
         timing_draws_ += stats.draws;
         stream_.clear();
+        has_queries_ = false;
         subs_.clear();
         vb_pool_.clear();
         resident_uploads_.clear();
@@ -2102,10 +2123,13 @@ private:
         uint32_t sub_first{}, sub_count{};
         bool has_vertex_uniform{};
     };
+    visibility::Token query_;
+    bool has_queries_{};
     struct Sub {
         uint32_t uniform{};  // slot
         uint32_t index_count{};
         uint32_t first_instance{};
+        visibility::Token query{};
     };
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_

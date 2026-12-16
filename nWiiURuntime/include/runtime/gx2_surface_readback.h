@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 
+#include "runtime/gx2_format.h"
 #include "runtime/gx2_surface_cache.h"
 
 namespace nwii::runtime {
@@ -53,6 +54,13 @@ constexpr bool invalidate_signals_readback(ReadbackPolicy policy,
     return false;
 }
 
+// Safe on either side of the render queue. Surface ownership, format and
+// overlap are only known once all preceding GPU commands have been processed.
+constexpr bool readback_request_possible(ReadbackPolicy policy, uint32_t mode,
+                                         uint32_t size) {
+    return size != 0 && invalidate_signals_readback(policy, mode);
+}
+
 // NWIIU_RT_READBACK_FORMATS="1,7" (hex GX2 surface format ids, low 6 bits):
 // restrict the readback to those formats (e.g. R8/RG8 paint masks), so a game
 // that only needs a CPU copy of small mask targets does not pay for the large
@@ -83,6 +91,23 @@ inline bool readback_format_allowed(const char* list, uint32_t format) {
     return false;
 }
 
+// The host key identifies an attachment, while a CPU read targets a byte
+// range. A nonzero view tag is slice+1, never the number of layers. A cube,
+// volume or mip view cannot safely be written to the base of the allocation.
+inline std::optional<Gx2ArraySlice> readback_range(const Gx2RtKey& key,
+                                                   const SurfaceState& state) {
+    if (!key[8]) return Gx2ArraySlice{key[0], key[4], key[6]};
+    const auto layers = state.array_layers;
+    if (layers < 2 || layers > 2048 || key[8] > layers || !key[4] ||
+        key[4] % layers || uint64_t{key[0]} + key[4] > (1ull << 32)) {
+        return {};
+    }
+    const auto slice = key[8] - 1;
+    const auto bytes = key[4] / layers;
+    return Gx2ArraySlice{key[0] + slice * bytes, bytes,
+                         gx2_array_slice_swizzle(key[6], slice)};
+}
+
 // Keys to download for one GX2Invalidate(mode, buffer, size). size 0xFFFFFFFF
 // is the full-range sentinel; size 0 carries no usable range. Only gpu_valid
 // surfaces whose guest RAM is stale (!guest_valid) qualify, so a surface is
@@ -92,15 +117,17 @@ inline std::vector<Gx2RtKey> readback_set(const SurfaceCache& cache,
                                           uint32_t mode, uint32_t buffer,
                                           uint32_t size) {
     std::vector<Gx2RtKey> out;
-    if (!invalidate_signals_readback(policy, mode) || size == 0) {
+    if (!readback_request_possible(policy, mode, size)) {
         return out;
     }
     for (const auto& [key, state] : cache.entries()) {
         if (!state.gpu_valid || state.guest_valid) {
             continue;
         }
-        const uint64_t image = std::get<0>(key);
-        const uint64_t bytes = std::get<4>(key) != 0 ? std::get<4>(key) : 1;
+        const auto range = readback_range(key, state);
+        if (!range) continue;
+        const uint64_t image = range->image;
+        const uint64_t bytes = range->size ? range->size : 1;
         if (size == 0xFFFFFFFFu ||
             (image < uint64_t{buffer} + size && uint64_t{buffer} < image + bytes)) {
             out.push_back(key);

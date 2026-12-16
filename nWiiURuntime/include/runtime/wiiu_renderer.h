@@ -5981,9 +5981,7 @@ private:
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
         if (color_writes && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
-            surface_cache_.on_gpu_write(
-                target_key(color_surface(state.color_buffers[0].args[0])), swap_count_,
-                kRoleColor);
+            mark_color_write(output_key, state.color_buffers[0].args[0]);
             note_gpu_write(color_surface(state.color_buffers[0].args[0]).image, state);
         }
         if (const auto clear = pending_clears_.find(software_target);
@@ -6010,7 +6008,7 @@ private:
                 resolve_rgba8_view(target_key(color_surface(descriptor)));
                 mrt_targets.push_back(gpu_target_unseeded(descriptor));
                 const auto surface = color_surface(descriptor);
-                surface_cache_.on_gpu_write(target_key(surface), swap_count_, kRoleColor);
+                mark_color_write(target_key(surface), descriptor);
                 note_gpu_write(surface.image, state);
             }
         } else if (rt_formats_on_ && color_writes) {
@@ -6020,9 +6018,7 @@ private:
                     continue;
                 }
                 mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
-                surface_cache_.on_gpu_write(
-                    target_key(color_surface(buffer.args[0])), swap_count_,
-                    kRoleColor);
+                mark_color_write(target_key(color_surface(buffer.args[0])), buffer.args[0]);
             }
         }
         // wwhd4 NWIIU_DEPTH_ONLY_PASS: a draw that writes no colour renders at
@@ -6742,6 +6738,10 @@ private:
             }
         }
         switch (op.kind) {
+        case Gx2SurfaceOp::Kind::query:
+            if (!gpu_) return false;
+            gpu_->set_query(op.query);
+            return true;
         case Gx2SurfaceOp::Kind::invalidate:
             readback_for_invalidate(op.mode, op.a, op.b);
             return false;
@@ -6874,6 +6874,16 @@ private:
         return true;
     }
 
+    void mark_color_write(const TargetKey& key, uint32_t descriptor) {
+        uint32_t layers = 0;
+        if (key[8] && color_array_on_ && readback_policy_ != ReadbackPolicy::never &&
+            desc_read32(descriptor) == kGx2SurfaceDim2DArray &&
+            desc_read32(descriptor + 0x74) == 0 && desc_read32(descriptor + 0x18) == 0) {
+            layers = desc_read32(descriptor + 0x0C);
+        }
+        surface_cache_.on_gpu_write(key, swap_count_, kRoleColor, layers);
+    }
+
     // NWIIU_RT_READBACK=invalidate|always: write GPU-resident surfaces back
     // to guest RAM when the guest signals a CPU read. Default (never) writes
     // nothing, like Cemu.
@@ -6903,14 +6913,16 @@ private:
                 }
                 continue;
             }
+            const auto range = readback_range(key, *surface_cache_.find(key));
+            if (!range) continue;
             flush_gpu_clear(key);
             const auto pixels = gpu_->download(target->second);
-            std::vector<uint8_t> image(std::get<4>(key), 0);
+            std::vector<uint8_t> image(range->size, 0);
             const uint32_t pitch = std::get<7>(key);
             const uint32_t mode_bits = std::get<5>(key);
-            const uint32_t swizzle = std::get<6>(key);
+            const uint32_t swizzle = range->swizzle;
             // start from the current guest bytes so padding is preserved
-            image_.memory.read_bytes(std::get<0>(key), image, 0);
+            image_.memory.read_bytes(range->image, image, 0);
             if (!encode_surface_pixels(
                     pixels.data(), target->second.width, target->second.height,
                     format, image,
@@ -6920,9 +6932,8 @@ private:
                     })) {
                 continue;
             }
-            gx2_.flush_lazy_scan_overlapping(std::get<0>(key),
-                                             std::get<4>(key));
-            image_.memory.write_bytes(std::get<0>(key), image, 0);
+            gx2_.flush_lazy_scan_overlapping(range->image, range->size);
+            image_.memory.write_bytes(range->image, image, 0);
             surface_cache_.on_readback(key);
             flightrec::rec_verbose(flightrec::EvTexture, std::get<0>(key),
                                    uint64_t{std::get<1>(key)} << 32 |
@@ -7330,7 +7341,7 @@ private:
                                     as_float(state.last_color_clear.args[2]),
                                     as_float(state.last_color_clear.args[3]),
                                     as_float(state.last_color_clear.args[4])});
-                surface_cache_.on_gpu_write(target_key(value), swap_count_, kRoleColor);
+                mark_color_write(target_key(value), descriptor);
                 return;
             }
         }
@@ -7338,6 +7349,9 @@ private:
         // GX2 fast clears only touch CMASK metadata; the color data stays
         // intact until rendering resumes. Defer the clear to the next draw
         // on this target so scan copies read the completed frame.
+        if (readback_policy_ != ReadbackPolicy::never) {
+            surface_cache_.on_pending_clear(target_key(color_surface(descriptor)));
+        }
         pending_clears_[output.texture] = {
             as_float(state.last_color_clear.args[1]),
             as_float(state.last_color_clear.args[2]),
@@ -10244,9 +10258,15 @@ private:
                              static_cast<unsigned long long>(live_predictor_.mispredicts()));
             }
         }
+        // After draining any mispredicted fallback, omit only invalidates
+        // that cannot request GPU data. GX2 still tracks texture invalidation.
+        if (op.kind == Gx2SurfaceOp::Kind::invalidate &&
+            !readback_request_possible(readback_policy_, op.mode, op.b)) {
+            return false;
+        }
         std::array<Gx2DescriptorCopy, 2> descriptors{};
         uint64_t key = 0;
-        if (op.kind != Gx2SurfaceOp::Kind::invalidate) {
+        if (op.kind != Gx2SurfaceOp::Kind::invalidate && op.kind != Gx2SurfaceOp::Kind::query) {
             const auto sizes = gx2_surface_op_descriptor_sizes(op);
             const std::array<uint32_t, 2> addresses{op.a, op.b};
             bool captured = true;
@@ -10285,7 +10305,8 @@ private:
         }
         const bool kind_async = live_surf_async_ >= 2 ||
                                 (live_surf_async_ == 1 && op.kind == Gx2SurfaceOp::Kind::clear);
-        const bool queue_async = kind_async && key != 0 && live_predictor_.predict_handled(key);
+        const bool queue_async = op.kind == Gx2SurfaceOp::Kind::query ||
+                                 (kind_async && key != 0 && live_predictor_.predict_handled(key));
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
         command.surface_async = queue_async;
@@ -10304,7 +10325,7 @@ private:
     }
 
     // Render thread: one surface request from the ring.
-    void live_execute_surface(const LiveCommand& command) {
+    void live_execute_surface(LiveCommand& command) {
         const bool has_copies = command.descriptors[0].size != 0 || command.descriptors[1].size != 0;
         desc_overlay_ = has_copies ? &command.descriptors : nullptr;
         bool handled = false;
@@ -10315,6 +10336,11 @@ private:
             throw;
         }
         desc_overlay_ = nullptr;
+        if (command.op.kind == Gx2SurfaceOp::Kind::query) {
+            // A retired ring slot must never retain a writer until slot reuse.
+            command.op.query.reset();
+            return;
+        }
         const size_t kind = static_cast<size_t>(command.op.kind) & 3;
         live_surface_n_[kind].fetch_add(1, std::memory_order_relaxed);
         if (handled) live_surface_yes_[kind].fetch_add(1, std::memory_order_relaxed);

@@ -1,5 +1,6 @@
 #include "runtime/compile_progress.h"
 #include "runtime/shader_cache.h"
+#include "support/latte_fixtures.h"
 #include "test_support.h"
 
 #include <atomic>
@@ -68,6 +69,53 @@ bool same_translation(const LatteTranslation& a, const LatteTranslation& b) {
            a.fragment_uniform_blocks == b.fragment_uniform_blocks &&
            a.vertex_fetch_blocks == b.vertex_fetch_blocks &&
            a.fragment_fetch_blocks == b.fragment_fetch_blocks;
+}
+
+// Position replaces R0. R1 repeats R0's input semantic, so its exported
+// colour is the default in SPI mode 1 and the interpolant in mode 2.
+void test_spi_alias_cache_switch() {
+    Fixture f;
+    f.vs_regs.assign(52, 0);
+    f.vs = latte_fx::vertex_program();
+    f.fs = latte_fx::fetch_program();
+    f.ps_regs.assign(41, 0);
+    f.ps_regs[2] = 1u << 8;
+    f.ps_regs[4] = 2;
+    f.ps_regs[5] = f.ps_regs[6] = 0x100;
+    f.ps.assign(16, 0);
+    latte_fx::put_word(f.ps, 0, latte_fx::cf_export(1, 0, 0));
+    latte_fx::put_word(f.ps, 4, latte_fx::cf_export_word(true));
+
+    const auto input = f.input();
+    const auto stamp = build_stamp();
+    latte_set_spi_dup_alias_for_test(0);
+    const auto legacy = content_key(input, stamp);
+    const auto stage = ps_stage_key(f.ps, stamp, f.ps_regs);
+    const auto marker = ps_stage_key(f.ps, stamp);  // first-launch salt has no registers
+    const auto original = translate_latte(input).fragment_spirv;
+    latte_set_spi_dup_alias_for_test(1);
+    const auto aliased = translate_latte(input).fragment_spirv;
+    test::require(original != aliased, "duplicate input changes the exported pixel");
+    test::require(legacy != content_key(input, stamp), "SPI aliases change the full translation key");
+    test::require(stage != ps_stage_key(f.ps, stamp, f.ps_regs), "SPI aliases change the pixel stage");
+    test::require(marker != ps_stage_key(f.ps, stamp), "SPI aliases invalidate the scan marker");
+
+    for (int first : {0, 1}) {
+        test::TempDir tmp;
+        for (int step = 0; step < 4; ++step) {
+            const int alias = first ^ (step & 1);
+            latte_set_spi_dup_alias_for_test(alias);
+            ShaderCache cache(tmp.path(), stamp);
+            LatteTranslation hit;
+            test::require(cache.load_hit(input, hit) == (step >= 2),
+                          "each SPI mode misses once, then hits after switching back");
+            const auto& expected = alias ? aliased : original;
+            test::require(cache.translate(input).fragment_spirv == expected,
+                          "shared disk cache matches fresh translation in either order");
+        }
+    }
+    latte_set_spi_dup_alias_for_test(-1);
+    test::require(content_key(input, stamp) == legacy, "SPI mode 1 keeps its original key");
 }
 
 void test_hash_stability() {
@@ -830,6 +878,8 @@ void test_live_counter_split() {
 }
 
 int main() {
+    setenv("NWIIU_SPI_MAP", "1", 1);  // cached at first use, alias toggled by the test hook
+    test_spi_alias_cache_switch();
     test_page_in_dir();
     test_page_in_journal();
     test_live_counter_split();

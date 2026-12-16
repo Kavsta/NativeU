@@ -2485,6 +2485,7 @@ bool Gx2Runtime::apply_surface_fallback(
     case Gx2SurfaceOp::Kind::clear:
         clear_color_surface(memory, op.a, op.color, op.pc);
         return true;
+    case Gx2SurfaceOp::Kind::query:
     case Gx2SurfaceOp::Kind::invalidate:
         return false;
     }
@@ -3554,10 +3555,12 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2DebugTagUserString",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
-    // The backend does not expose exact depth-pass counts. An empty query
+    // Keep conservative conditional rendering separate from optional CPU queries. An empty query
     // is definitely invisible. For scopes with geometry, conservatively
     // retain draws instead of treating an unavailable result as zero.
     struct OcclusionScopes {
+        std::map<uint32_t, std::shared_ptr<visibility::Result>> results;
+        bool measuring{};
         std::set<uint32_t> empty;
         uint32_t active{};
         uint64_t start_draw{};
@@ -3571,6 +3574,17 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
                 queries->active = cpu.gpr[4];
                 queries->empty.erase(queries->active);
                 queries->start_draw = state_.draw_count;
+                if (visibility::enabled() && queries->active) {
+                    queries->results.erase(queries->active);
+                    if (cpu.gpr[3] == 0) {
+                        Gx2SurfaceOp op{Gx2SurfaceOp::Kind::query};
+                        auto result = std::make_shared<visibility::Result>();
+                        op.query = std::make_shared<visibility::Writer>(result);
+                        queries->measuring = surface_op(op);
+                        if (queries->measuring)
+                            queries->results.emplace(queries->active, result);
+                    }
+                }
             }
             return HleAction::return_to_lr;
         });
@@ -3581,6 +3595,10 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
                 (cpu.gpr[3] == 0 || cpu.gpr[3] == 2)) {
                 if (queries->start_draw == state_.draw_count)
                     queries->empty.insert(queries->active);
+                if (queries->measuring) {
+                    surface_op({Gx2SurfaceOp::Kind::query});
+                    queries->measuring = false;
+                }
                 queries->active = 0;
             }
             return HleAction::return_to_lr;
@@ -3600,11 +3618,24 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         });
     runtime.register_handler(
         "gx2", "GX2QueryGetOcclusionResult",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this,queries](CPUContext& cpu, GuestMemory& memory) {
+            uint64_t samples = 0;
+            auto result = queries->results.find(cpu.gpr[3]);
+            const bool ready = result == queries->results.end() || result->second->poll(samples);
+            static const bool trace = std::getenv("NWIIU_VISIBILITY_TRACE") != nullptr;
+            if (trace && result != queries->results.end() && state_.swap_count >= 3350 &&
+                (state_.swap_count % 30 == 0 || state_.swap_count == 3841))
+                std::fprintf(stderr,"VISRESULT swap=%u ptr=%08x ready=%u count=%llu\n",
+                             state_.swap_count, cpu.gpr[3], unsigned(ready),
+                             static_cast<unsigned long long>(samples));
+            if (!ready) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
             // The result is the second argument. Color Splash's Disco Ball
             // effect passes a stack uint64_t in r4 and leaves r5 unspecified.
             if (cpu.gpr[4] != 0) {
-                memory.write64(cpu.gpr[4], 0, cpu.pc);
+                memory.write64(cpu.gpr[4], samples, cpu.pc);
             }
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;

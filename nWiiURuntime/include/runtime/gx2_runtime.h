@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "runtime/gx2_visibility.h"
 #include "runtime/gx2_aperture_fast.h"
 #include "runtime/swap_pacer.h"
 #include "runtime/display_list_arena.h"
@@ -286,7 +287,7 @@ using Gx2EventCallback = void (*)(void*, Gx2Event, const Gx2State&);
 // the hook on the render-owning thread before doing the guest-memory work;
 // a true return means "handled on the GPU, skip the guest-memory path".
 struct Gx2SurfaceOp {
-    enum class Kind : uint8_t { invalidate, copy, clear, copy_depth };
+    enum class Kind : uint8_t { invalidate, copy, clear, copy_depth, query };
     Kind kind{};
     uint32_t a{};     // invalidate: buffer; copy: source descriptor; clear: descriptor
     uint32_t b{};     // invalidate: size;   copy: destination descriptor (copy_depth: depth buffer -> texture surface)
@@ -296,6 +297,7 @@ struct Gx2SurfaceOp {
     // the render thread (clear colour words, the GX2 call's pc for faults).
     std::array<uint32_t, 4> color{};
     uint32_t pc{};
+    visibility::Token query{};
 };
 using Gx2SurfaceHook = std::function<bool(const Gx2SurfaceOp&)>;
 
@@ -305,6 +307,7 @@ inline std::array<uint32_t, 2> gx2_surface_op_descriptor_sizes(const Gx2SurfaceO
     case Gx2SurfaceOp::Kind::copy: return {0x74, 0x74};        // GX2Surface x2
     case Gx2SurfaceOp::Kind::copy_depth: return {0xAC, 0x74};  // depth buffer -> surface
     case Gx2SurfaceOp::Kind::clear: return {0x9C, 0};          // colour buffer
+    case Gx2SurfaceOp::Kind::query:
     case Gx2SurfaceOp::Kind::invalidate: return {0, 0};
     }
     return {0, 0};

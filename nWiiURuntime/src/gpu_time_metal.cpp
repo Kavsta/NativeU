@@ -522,3 +522,101 @@ bool install_metal_hook() {
 }
 }  // namespace nwii::runtime::gputime
 #endif
+
+// SDL_GPU has no portable occlusion-query API. Intercept only the synchronous
+// creation of a marked stream pass. Normal encoders use the original descriptor.
+// Command buffers may be submitted later than the CPU-side GX2QueryEnd.
+#include "runtime/gx2_visibility.h"
+#if defined(__APPLE__) && defined(__OBJC__)
+namespace nwii::runtime::visibility {
+namespace {
+using CreateEncoder = void* (*)(void*, SEL, void*);
+struct Counts {
+    id<MTLBuffer> buffer;
+    std::vector<Token> writers;
+    void complete(bool success) {
+        if (success) {
+            auto* values = static_cast<const uint64_t*>(buffer.contents);
+            for (size_t i = 0; i < writers.size(); ++i) writers[i]->add(values[i]);
+        }
+    }
+};
+thread_local bool armed;
+// SDL owns this encoder between BeginGPURenderPass and EndGPURenderPass.
+thread_local void* borrowed_encoder;
+thread_local std::shared_ptr<Counts> current;
+thread_local Writer* active;
+CreateEncoder original[2]{};
+template<unsigned Slot> void* intercept(void* self, SEL sel, void* descriptor) {
+    const auto create = original[Slot];
+    if (!armed || !descriptor) return create(self, sel, descriptor);
+    armed = false;
+    auto cb = (__bridge id<MTLCommandBuffer>)self;
+    auto pass = (__bridge MTLRenderPassDescriptor*)descriptor;
+    if (pass.visibilityResultBuffer) return create(self, sel, descriptor);
+    auto counts = std::make_shared<Counts>();
+    counts->buffer = [cb.device newBufferWithLength:8192 options:MTLResourceStorageModeShared];
+    if (!counts->buffer) return create(self, sel, descriptor);
+    MTLRenderPassDescriptor* copy = [pass copy];
+    copy.visibilityResultBuffer = counts->buffer;
+    void* value = create(self, sel, (__bridge void*)copy);
+    if (value) {
+        borrowed_encoder = value;
+        current = counts;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            counts->complete(done.status == MTLCommandBufferStatusCompleted);
+            counts->writers.clear();
+        }];
+    }
+    return value;
+}
+void install() {
+    @autoreleasepool {
+        id<MTLCommandQueue> q = [MTLCreateSystemDefaultDevice() newCommandQueue];
+        if (!q) return;
+        SEL sel = @selector(renderCommandEncoderWithDescriptor:);
+        Method first = class_getInstanceMethod(object_getClass([q commandBuffer]), sel);
+        Method other = class_getInstanceMethod(
+            object_getClass([q commandBufferWithUnretainedReferences]), sel);
+        if (first) {
+            original[0] = reinterpret_cast<CreateEncoder>(method_getImplementation(first));
+            method_setImplementation(first, reinterpret_cast<IMP>(intercept<0>));
+        }
+        if (other && other != first) {
+            original[1] = reinterpret_cast<CreateEncoder>(method_getImplementation(other));
+            method_setImplementation(other, reinterpret_cast<IMP>(intercept<1>));
+        }
+    }
+}
+} // namespace
+void begin_pass() {
+    static std::once_flag installed;
+    std::call_once(installed, install);
+    armed = true;
+}
+void select(const Token& token) {
+    auto encoder = (__bridge id<MTLRenderCommandEncoder>)borrowed_encoder;
+    if (!encoder || active == token.get()) return;
+    active = token.get();
+    if (!token || current->writers.size() >= current->buffer.length / sizeof(uint64_t)) {
+        [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        return;
+    }
+    auto offset = current->writers.size() * sizeof(uint64_t);
+    current->writers.push_back(token);
+    [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:offset];
+}
+void end_pass() {
+    armed = false;
+    borrowed_encoder = nullptr;
+    current.reset();
+    active = nullptr;
+}
+} // namespace nwii::runtime::visibility
+#else
+namespace nwii::runtime::visibility {
+void begin_pass() {}
+void select(const Token&) {}
+void end_pass() {}
+}
+#endif
