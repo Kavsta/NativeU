@@ -27,9 +27,26 @@ Check the actual scene and draw counts before comparing frame times. A stalled l
 
 ### Splatoon USA v288
 
-Two focused, warm-cache replays with the threaded preset on Metal measured 55.81–59.27 FPS during the tutorial introduction and 58.49–59.28 FPS at the tilt prompt. The same runner with the generic fast settings and threading off measured 37.79 and 51.59 FPS respectively. Both windows end before free movement.
+On USA v16 with the v288 folder update, an earlier keyboard test reached the first wall with no visible ink. A later offline test on Apple silicon showed orange paint, squid swimming, wall climbs, a dash jump, crate destruction and the final Super Jump. The Plaza intro and title rendered. Pressing ZL + ZR led to an unsupported depth-to-texture layout in `GX2ConvertDepthBufferToTextureSurface`. The private save did not change. Plaza movement and a successful reload remain unverified.
 
-A separate keyboard playtest with a private motion helper reached the wall. No ink appeared to swim through, and the player could not climb. The focused portion after handoff averaged 54.04 FPS over 16,216 frames, with 32 frames over 100 ms. The runtime counted 151 live shader or pipeline operations over 16 ms. The two longest focused frames (1.89 and 2.17 seconds) occurred before the first logged live compilation. Check those stalls separately from shader warmup.
+The test used the threaded fast profile with `NWIIU_GPU_BATCH=2`, `NWIIU_BATCH_FLUSH=128`, `NWIIU_SPI_MAP=2`, `NWIIU_TEX_ARRAY=1`, `NWIIU_RT_COLOR_ARRAY=1`, `NWIIU_DEPTH_ARRAY=1`, `NWIIU_RASTER_STATE=1`, `NWIIU_DEPTH_COPY=1` and `NWIIU_OCCLUSION_QUERY=1`. Render-target readback was off. The final jump run also enabled both direct scan options below. The depth array and visibility options were tested together. Their individual contributions to climbing remain unmeasured.
+
+Mode 2 separates cached shader translations when two pixel inputs share a semantic. CPU-polled visibility queries can report sample counts on the Metal batch path. Display lists capture the depth and destination descriptors at record time while reading pixel data at execution. This fixed the earlier fault immediately after the jump. A later depth copy still fails on title confirmation.
+
+#### Display conversion measurements
+
+The optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RGB10=1` combination converts eligible RGB10A2 output on the GPU for the TV and GamePad. The following focused, warm-cache samples used the same starting cache with frame dumps disabled. Both windows precede free movement. Each configuration ran once.
+
+| Scene and swaps | Path | FPS | p95 / p99 (ms) | Mean copy (ms) | Frames over 33.33 ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Opening 1850–2200 | Control | 45.54 | 33.75 / 34.73 | 1.972 | 34 / 351 |
+| Opening 1850–2200 | Direct | 55.96 | 28.95 / 34.93 | 0.547 | 6 / 351 |
+| Tilt 2430–2720 | Control | 57.45 | 19.74 / 33.44 | 1.704 | 3 / 291 |
+| Tilt 2430–2720 | Direct | 56.75 | 30.33 / 34.53 | 0.315 | 7 / 291 |
+
+The direct path reduced copy time in both scenes. The tilt sample had worse tail latency. All four windows had a guest clock ratio of 1.000 and no live compilation time. Keep the option off by default while validating more scenes. Neither sustained 60 FPS gameplay nor 30 FPS Plaza movement has been measured.
+
+Open reports include missing projectile effects, fragmented transparency, dark edges, lower-right black bars at certain angles, crate and bolt artifacts, and black patches in the Plaza intro. Character selection improved in an earlier Metal test. Verify the gameplay effects separately.
 
 ## How to reproduce a measurement
 
