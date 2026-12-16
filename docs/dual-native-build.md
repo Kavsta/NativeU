@@ -78,7 +78,9 @@ build/dual/wua/nwiiu_wua verify "/path/to/game.wua"
 
 The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The builder pins the selected base layer before extraction, checks it again at packaging time and records the selection in the app. Rebuild after changing the selected title or executable.
 
-Content streams from the archive. The helper's `extract-rpx` command caches the executable under `~/Library/Caches/nwiiu-wua` by default on macOS. Set `NWIIU_WUA_CACHE` to an absolute path to override it. The full MP10 profile also uses `extract-code` to cache matching RPL modules and metadata. The folder-based first-launch shader scan is skipped on archive launches.
+Content streams from the archive. The helper's `extract-rpx` command caches the executable under `~/Library/Caches/nwiiu-wua` by default on macOS. Set `NWIIU_WUA_CACHE` to an absolute path to override it. The full MP10 profile also uses `extract-code` to cache matching RPL modules and metadata.
+
+When a profile has a shader list and scanning is enabled, the runtime scans the selected WUA in place on first launch. It reads matching update files before base files. The standalone `nwiiu_shader_scan` tool also accepts a WUA path as `--title-root`. See [shader preparation](games/bringup-shader-list.md#scanning-a-wua).
 
 To create a WUA from your own decrypted folders, use a separate ZArchive CLI and the built helper. The packer verifies the archive and compares each member with the source using SHA-256 before publishing the output.
 

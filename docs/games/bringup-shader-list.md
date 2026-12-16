@@ -1,5 +1,13 @@
 # Bring-up step: shipped shader list and startup precompile (every title profile)
 
+## Scanning a WUA
+
+The runtime and `nwiiu_shader_scan` read decrypted WUA content in place. Use the same `NWIIU_WUA_TITLE` selection as the app when the archive contains several games. A matching update overrides the corresponding base files. Scanning uses the profile’s list and signatures, so an archive by itself cannot supply missing pipeline records. The [local recipe creation script](../wiiu-performance.md#preparing-a-local-shader-recipe) still expects an extracted folder.
+
+Use the same shader settings during collection and playback. In particular, `NWIIU_SPI_MAP=2` can change pixel shader input routing. Its translations have separate cache identities. Switching from mode 1 does not require deleting a working cache.
+
+## Original implementation notes
+
 Status 2026-12-05 (csshaderlist, branch pm/shaderlist-impl-2026-12-05): stages
 S0-S5 are implemented, unit tested and env/profile-gated (default off), and
 Color Splash has a harvested list in `configs/color-splash/`. The rehearsal

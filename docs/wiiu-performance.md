@@ -33,6 +33,8 @@ The test used the threaded fast profile with `NWIIU_GPU_BATCH=2`, `NWIIU_BATCH_F
 
 Mode 2 separates cached shader translations when two pixel inputs share a semantic. CPU-polled visibility queries can report sample counts on the Metal batch path. Display lists capture the depth and destination descriptors at record time while reading pixel data at execution. This fixed the earlier fault immediately after the jump. A later depth copy still fails on title confirmation.
 
+The 17 focused test targets passed in 20 runs, including the depth descriptor regression with `NWIIU_GX2_LEAN` set to `0`, `1`, `record` and `replay`. These checks reused existing runtime objects. The offline game test used an extracted update, private saves and muted output. Audio playback and other titles were outside this check.
+
 #### Display conversion measurements
 
 The optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RGB10=1` combination converts eligible RGB10A2 output on the GPU for the TV and GamePad. The following focused, warm-cache samples used the same starting cache with frame dumps disabled. Both windows precede free movement. Each configuration ran once.
@@ -85,6 +87,8 @@ Keep the same game revision, graphics settings, save snapshot, refresh interval 
 ## Preparing a local shader recipe
 
 Keep `NWIIU_PROFILE` and `NWIIU_TITLE_CONFIG` set to the same values used by the game. The separate `NWIIU_SHADER_RECIPE` selects the scan and pipeline list without replacing the title’s controller, timing or rendering settings. For a title with a verified bundled list, keep that list when testing new records. A prewarmed journal alone can lack source data for every existing entry.
+
+Use an extracted game folder for `tools/wiiu_shader_recipe.py`. The standalone scanner and the first-launch runtime also support [WUA content](games/bringup-shader-list.md#scanning-a-wua). Set the same `NWIIU_SPI_MAP` mode for scanning, merging and gameplay.
 
 Start with a private pipeline journal from the target game. Retain its matching shader source files (`.nwsrc`) and cube-mask metadata (`.nwcm`) in the cache’s `src/` directory. Missing metadata can prevent the merge tool from establishing the exact pixel shader identity. Compare the final record count with the original journal even when the scan reports no unresolved stages. Build `nwiiu_pipeline_merge` and `nwiiu_shader_scan` from the same revision as the runtime. Run the following with the same graphics environment used for gameplay. Use an unused output directory outside the game and its cache.
 

@@ -12,6 +12,8 @@ Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in *
 
 [Twilight Princess HD USA v81](docs/games/tphd-bringup.md) is playable through the opening route to Ordon Spring. The game targets 30 FPS. The list covers tested revisions, known issues and games that still stop at startup. Full playthroughs remain unverified.
 
+[Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) reached the final Super Jump in the offline tutorial with experimental Metal settings. Paint, swimming and wall climbing worked. A depth-copy error still blocks entry to Inkopolis Plaza after the title prompt.
+
 For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
 
 ## Build either platform
