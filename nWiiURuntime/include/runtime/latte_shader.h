@@ -218,8 +218,13 @@ bool latte_mul_nonieee_op(unsigned bit);  // gate on and op class (1 MUL, 2 MULA
 // (4-texel gather of the red channel) instead of a filtered sample.
 bool latte_fetch4_enabled();
 // Pure helper: per PS input i the interpolant location (-1: constant default).
+// alias (optional): for a later input repeating an earlier input's semantic, the
+// index of that first holder (else -1). NWIIU_SPI_MAP=2 makes the pixel stage read
+// the holder's interpolant for it instead of the constant default.
 uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30],
-                               uint32_t defaults[30]);
+                               uint32_t defaults[30], int32_t alias[30] = nullptr);
+bool latte_spi_dup_alias_enabled();
+void latte_set_spi_dup_alias_for_test(int v);  // -1 env, 0 off, 1 on
 
 // pmvisual NWIIU_ALPHA_TEST=1 (default off): pixel shaders get a trailing
 // `vec4 at` uniform (x = compare func + 1, 0 = test off; y = reference) and

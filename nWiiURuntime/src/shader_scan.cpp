@@ -47,6 +47,27 @@ bool read_file(const std::filesystem::path& p, std::vector<uint8_t>& out) {
     return static_cast<bool>(in);
 }
 
+// Source-file access for a scan: a real directory tree or a .wua archive (Options::archive). With an archive,
+// paths are virtual Loadiine-relative paths ("content/Pack/x.pack") and nothing on disk backs them.
+bool read_source(const Options& opt, const std::filesystem::path& p, std::vector<uint8_t>& out) {
+    if (!opt.archive) return read_file(p, out);
+    auto bytes = opt.archive->read_all(p.generic_string());
+    if (!bytes) return false;
+    out = std::move(*bytes);
+    return true;
+}
+
+// Every regular file under `dir` (relative path) of the archive, depth first, in listing order.
+void archive_walk(wua::Archive& archive, const std::string& dir, std::vector<std::filesystem::path>& out) {
+    const auto entries = archive.list(dir);
+    if (!entries) return;
+    for (const auto& e : *entries) {
+        const std::string rel = dir.empty() ? e.name : dir + "/" + e.name;
+        if (e.is_dir) archive_walk(archive, rel, out);
+        else out.emplace_back(rel);
+    }
+}
+
 bool write_text_atomic(const std::filesystem::path& p, const std::string& text) {
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);
@@ -439,40 +460,50 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                                                     ? std::vector<std::string>{"sharcfb", "sarc", "szs", "pack"}
                                                     : opt.profile.sharc_extensions;
     std::set<std::filesystem::path> sharc_set, gfd_set;  // sharcfb files; files the gfd finder reads
+    // One pass body for both sources: `path` is the real file or the archive-relative virtual one.
+    const auto visit = [&](const std::filesystem::path& path) {
+        const std::string name = path.filename().string();
+        const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
+        const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
+        if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
+        if (want_sharc || want_sarc_gfd) {
+            // SHARCFB / Yaz0 / SARC carry their own framing: no lz / gzip wrapper, no compression gate
+            const auto dot = name.rfind('.');
+            if (dot != std::string::npos && contains(sharc_exts, name.substr(dot + 1))) sharc_set.insert(path);
+        }
+        if (want_gfd) {
+            std::string base = name;
+            bool wrapped = false, gz = false;
+            if (base.size() > 3 && base.compare(base.size() - 3, 3, ".lz") == 0) {
+                base.resize(base.size() - 3);
+                wrapped = true;
+            } else if (base.size() > 3 && base.compare(base.size() - 3, 3, ".gz") == 0) {
+                base.resize(base.size() - 3);
+                gz = true;
+            }
+            const auto dot = base.rfind('.');
+            if (dot == std::string::npos) return;
+            if (gz ? !allow_gz : wrapped ? !allow_lz : !allow_raw) return;
+            if (contains(gfd_exts, base.substr(dot + 1))) {
+                gfd_files.push_back(path);
+                gfd_set.insert(path);
+            }
+        }
+    };
     for (const auto& root : opt.profile.roots) {
         std::error_code ec;
+        if (opt.archive) {
+            std::vector<std::filesystem::path> listed;
+            archive_walk(*opt.archive, root, listed);
+            for (const auto& path : listed) visit(path);
+            continue;
+        }
         const auto dir = opt.title_root / root;
         if (!std::filesystem::is_directory(dir, ec)) continue;
         for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end;
              it.increment(ec)) {
             if (!it->is_regular_file(ec)) continue;
-            const std::string name = it->path().filename().string();
-            const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
-            const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
-            if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(it->path());
-            if (want_sharc || want_sarc_gfd) {
-                // SHARCFB / Yaz0 / SARC carry their own framing: no lz / gzip wrapper, no compression gate
-                const auto dot = name.rfind('.');
-                if (dot != std::string::npos && contains(sharc_exts, name.substr(dot + 1))) sharc_set.insert(it->path());
-            }
-            if (want_gfd) {
-                std::string base = name;
-                bool wrapped = false, gz = false;
-                if (base.size() > 3 && base.compare(base.size() - 3, 3, ".lz") == 0) {
-                    base.resize(base.size() - 3);
-                    wrapped = true;
-                } else if (base.size() > 3 && base.compare(base.size() - 3, 3, ".gz") == 0) {
-                    base.resize(base.size() - 3);
-                    gz = true;
-                }
-                const auto dot = base.rfind('.');
-                if (dot == std::string::npos) continue;
-                if (gz ? !allow_gz : wrapped ? !allow_lz : !allow_raw) continue;
-                if (contains(gfd_exts, base.substr(dot + 1))) {
-                    gfd_files.push_back(it->path());
-                    gfd_set.insert(it->path());
-                }
-            }
+            visit(it->path());
         }
     }
     // a file named by both containers is read once and searched for both (it would dedupe away otherwise)
@@ -482,7 +513,15 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     std::sort(gfd_files.begin(), gfd_files.end());
     // rpx_gfd: static GX2 shader structs in the title's own executables (<title_root>/code/*.rpx)
     std::set<std::filesystem::path> rpx_set;
-    if (want_rpx) {
+    if (want_rpx && opt.archive) {
+        if (const auto entries = opt.archive->list("code")) {
+            for (const auto& e : *entries) {
+                if (e.is_dir || std::filesystem::path(e.name).extension() != ".rpx") continue;
+                rpx_set.insert(std::filesystem::path("code") / e.name);
+                gfd_files.push_back(std::filesystem::path("code") / e.name);
+            }
+        }
+    } else if (want_rpx) {
         std::error_code ec;
         for (std::filesystem::directory_iterator it(opt.title_root / "code", ec), end; !ec && it != end;
              it.increment(ec)) {
@@ -519,7 +558,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 stem.resize(stem.size() - s.size());
             }
         }
-        if (!read_file(f, bytes)) {
+        if (!read_source(opt, f, bytes)) {
             ++rep.archives_failed;
             rep.archive_errors.push_back(stem + ": cannot read file");
             continue;
@@ -659,7 +698,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             auto& g = found[i];
             g.name = f.filename().string();
             std::vector<uint8_t> bytes;
-            if (!read_file(f, bytes)) { g.failed = true; return; }
+            if (!read_source(opt, f, bytes)) { g.failed = true; return; }
             if (rpx_set.count(f) != 0) {
                 g.key = bytes_key(bytes);
                 const auto regions = gfd::rpx_data_regions(bytes);

@@ -588,13 +588,16 @@ void feed_ps_body(KeyHasher& h, std::span<const uint8_t> ps_program,
     if (latte_spi_map_enabled() && ps_regs.size() >= 5) {
         int32_t loc[30];
         uint32_t def[30];
-        const uint32_t n = latte_ps_in_locations(ps_regs, loc, def);
+        int32_t alias[30];
+        const uint32_t n = latte_ps_in_locations(
+            ps_regs, loc, def, latte_spi_dup_alias_enabled() ? alias : nullptr);
         h.u32(n);
         h.u32(ps_regs[2]);  // position / front-face input registers
         h.u32(ps_regs[3]);
         for (uint32_t i = 0; i < n; ++i) {
             h.u32(static_cast<uint32_t>(loc[i]));
             h.u32(def[i]);
+            if (latte_spi_dup_alias_enabled()) h.u32(static_cast<uint32_t>(alias[i]));
         }
     }
 }

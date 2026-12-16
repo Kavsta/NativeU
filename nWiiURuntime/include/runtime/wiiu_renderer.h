@@ -6890,6 +6890,10 @@ private:
                 continue;
             }
             const uint32_t format = std::get<3>(key);
+            if (!readback_format_allowed(
+                    NWII_CACHED_GETENV("NWIIU_RT_READBACK_FORMATS"), format)) {
+                continue;
+            }
             if (readback_bytes_per_element(format) == 0) {
                 static int logged = 0;
                 if (logged++ < 4) {
