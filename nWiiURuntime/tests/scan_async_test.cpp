@@ -30,6 +30,22 @@ void test_direct_scan() {
     scan.plain_rgba8 = false;
     test::require(!scan.eligible(), "non-UNORM or mismatched format");
     scan = tv;
+    scan.plain_rgba8 = false;
+    scan.encode_rgb10 = true;
+    test::require(!scan.eligible(), "RGB10 requires encode");
+    scan.transfer = true;
+    test::require(scan.eligible(), "RGB10 TV conversion");
+    scan.target = 4;
+    test::require(scan.eligible(), "RGB10 pad conversion");
+    scan.plain_rgba8 = true;
+    test::require(!scan.eligible(), "disallow ambiguous formats");
+    scan.plain_rgba8 = false;
+    for (auto field : {&DirectScan::popup, &DirectScan::movie, &DirectScan::capture}) {
+        auto blocked = scan;
+        blocked.*field = true;
+        test::require(!blocked.eligible(), "RGB10 requires compatible destination");
+    }
+    scan = tv;
     scan.height = 0;
     test::require(!scan.eligible(), "empty scan");
 }

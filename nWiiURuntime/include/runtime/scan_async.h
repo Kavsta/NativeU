@@ -11,7 +11,8 @@
 
 namespace nwii::runtime {
 
-// Only unmodified 8-bit UNORM scans can bypass the CPU transfer path.
+// Direct copies need like-for-like UNORM data. An explicitly requested
+// linear RGB10A2 scan can use a GPU sRGB conversion pass instead.
 // A renderer-owned texture may only be reused by the same kind of writer.
 // In particular, a delayed SDL texture upload must not overwrite a GPU copy.
 struct DirectScan {
@@ -20,9 +21,12 @@ struct DirectScan {
     uint32_t scale, upscale;
     bool plain_rgba8, transfer, popup, movie, capture;
 
+    bool encode_rgb10{};
     constexpr bool eligible() const {
         return (target == 1 || target == 4) && width && height &&
-               scale == 1 && upscale == 1 && plain_rgba8 && !transfer &&
+               scale == 1 && upscale == 1 &&
+               ((plain_rgba8 && !transfer && !encode_rgb10) ||
+                (!plain_rgba8 && transfer && encode_rgb10)) &&
                !popup && !movie && !capture;
     }
     constexpr bool reuse_gpu(bool owned, uint32_t old_w, uint32_t old_h) const {

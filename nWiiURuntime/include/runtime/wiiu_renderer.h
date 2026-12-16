@@ -7812,13 +7812,32 @@ private:
         destination.texture = nullptr;
     }
 
+    // The sampled attachment is linear UNORM. Reuse the existing shader
+    // which writes sRGB-encoded bytes to an RGBA8 UNORM target. Both the TV
+    // and the GamePad must snapshot at copy time, on the shared SDL queue.
+    void encode_direct_scan(const WiiUGpu::Texture& source, WiiUGpu::Texture output) {
+        WiiUGpu::Raster raster;
+        raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
+        constexpr std::array<uint32_t, 4> zero{};
+        constexpr std::array<uint32_t, 3> indices{0, 1, 2};
+        const std::array<WiiUGpu::Texture, 1> sampled{source};
+        gpu_->draw({0xD0D0D0D0u, 0xD0D0D0D5u, 0u}, rgba8_view_shader<true>(),
+                   output, {}, indices, zero, zero, {}, sampled, {}, &raster);
+    }
+
     bool direct_scan(Target& destination, const WiiUGpu::Texture& source,
                      const DirectScan& scan) {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
         if (!scan.eligible() || !source.handle) return false;
-        if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height)) {
-            SDL_Texture* texture = create_scan_texture(renderer_, static_cast<int>(scan.width),
-                                                       static_cast<int>(scan.height), false);
+        if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height) ||
+            (scan.encode_rgb10 && SDL_GetNumberProperty(
+                SDL_GetTextureProperties(destination.texture), SDL_PROP_TEXTURE_ACCESS_NUMBER,
+                SDL_TEXTUREACCESS_STATIC) != SDL_TEXTUREACCESS_TARGET)) {
+            SDL_Texture* texture = scan.encode_rgb10
+                ? SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
+                                    static_cast<int>(scan.width), static_cast<int>(scan.height))
+                : create_scan_texture(renderer_, static_cast<int>(scan.width),
+                                      static_cast<int>(scan.height), false);
             auto* handle = texture ? static_cast<SDL_GPUTexture*>(SDL_GetPointerProperty(
                 SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, nullptr))
                 : nullptr;
@@ -7846,7 +7865,9 @@ private:
         // or another copy can replace the texture. No CPU fence is required.
         {
             CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
-            gpu_->copy(source, {destination.direct, scan.width, scan.height, HostFormat::rgba8});
+            WiiUGpu::Texture output{destination.direct, scan.width, scan.height, HostFormat::rgba8};
+            if (scan.encode_rgb10) encode_direct_scan(source, output);
+            else gpu_->copy(source, output);
             gpu_->flush();
         }
         destination.present = nullptr;
@@ -7922,7 +7943,11 @@ private:
                     gamepad_display_.layout() == GamePadLayout::popup,
                     movie_active() || movie_present_.has_value(),
                     NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
-                        NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr};
+                        NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr,
+                    value.format == 0x19 && t.format == HostFormat::rgb10a2 &&
+                        t.width == scan_w && t.height == scan_h &&
+                        scan_xfer == ScanTransfer::encode && !shader_async::enabled() &&
+                        prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
                 if (direct_scan(destination, t, scan)) return;
             }
             if (destination.direct || destination.texture == nullptr ||
