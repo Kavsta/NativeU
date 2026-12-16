@@ -3586,6 +3586,61 @@ void test_call_display_list_validates_guest_commands() {
 }
 
 
+void test_depth_copy_captures_temporary_descriptors() {
+    auto image = make_image();
+    constexpr uint32_t dst = kSurface + 0x100;
+    image.memory.map(kDisplayList, 0x200, {true, true, false});
+    image.memory.map(kSurface, 0xAC, {true, true, false});
+    image.memory.map(dst, 0x74, {true, true, false});
+    image.memory.map(kCopySource, 0x100, {true, true, false});
+    image.memory.map(kCopyDestination, 0x100, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    for (const auto d : {kSurface, dst}) {
+        image.memory.write32(d + 4, 8, 0);
+        image.memory.write32(d + 8, 8, 0);
+        image.memory.write32(d + 0x14, d == kSurface ? 0x11 : 0x1A, 0);
+        image.memory.write32(d + 0x20, 0x100, 0);
+        image.memory.write32(d + 0x24, d == kSurface ? kCopySource : kCopyDestination, 0);
+        image.memory.write32(d + 0x30, 16, 0);
+        image.memory.write32(d + 0x3C, 8, 0);
+    }
+    image.memory.write32(kSurface + 0x7C, 1, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](uint32_t entry, uint32_t r3 = 0, uint32_t r4 = 0) {
+        CPUContext cpu;
+        cpu.pc = entry;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = r3;
+        cpu.gpr[4] = r4;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "recorded depth conversion accepts reused descriptor storage");
+        return cpu.gpr[3];
+    };
+    image.memory.write32(kCopyDestination, 0xDEADBEEF, 0);
+    invoke(kBeginDisplayListImport, kDisplayList, 0x200);
+    invoke(kCopySurfaceImport, kSurface, dst);
+    const auto size = invoke(kEndDisplayListImport);
+    test::require(size != 0 && image.memory.read32(kCopyDestination, 0) == 0xDEADBEEF,
+                  "depth conversion is deferred until replay");
+    image.memory.fill(kSurface, 0xAC, std::array<uint8_t, 1>{0xAA}, 0);
+    image.memory.fill(dst, 0x74, std::array<uint8_t, 1>{0xBB}, 0);
+    for (const auto value : {0xC0FFEE12u, 0x76543210u}) {
+        image.memory.write32(kCopySource, value, 0);
+        invoke(kCallDisplayListImport, kDisplayList, size);
+        test::require(image.memory.read32(kCopyDestination, 0) == value,
+                      "depth replay retains descriptors but reads fresh pixels");
+    }
+}
+
 void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -5219,6 +5274,7 @@ int main() {
     test_init_depth_buffer_hiz_enable_replaces_only_enable_bit();
     test_shader_resource_queries_read_packed_resource_word();
     test_begin_display_list_tracks_user_buffer();
+    test_depth_copy_captures_temporary_descriptors();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
     test_copy_surface_bc1_linear_special_to_tiled();

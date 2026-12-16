@@ -114,6 +114,7 @@ constexpr uint32_t kCopySurfaceDescriptorSize = 0x74;
 // The renderer's shared surface reader also reads the component map at +0x84.
 constexpr uint32_t kCopySurfaceReplayStride = 0x90;
 constexpr uint32_t kDepthBufferSize = 0xAC;
+constexpr uint32_t kDepthReplayStride = (kDepthBufferSize + 15u) & ~15u;
 constexpr uint32_t kContextProfilingOffset = 0x9800;
 constexpr uint32_t kContextDisplayListSizeOffset = 0x9804;
 constexpr uint32_t kContextDisplayListOffset = 0x9E00;
@@ -2273,6 +2274,7 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         : (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg")
             ? PayloadArg::uniforms_r5
         : name == "GX2CopySurface" ? PayloadArg::surface_pair_r3_r6
+        : name == "GX2ConvertDepthBufferToTextureSurface" ? PayloadArg::depth_pair_r3_r4
             : PayloadArg::r3);
     display_list_handler_names_.push_back(std::move(name));
     display_list_handlers_.push_back(std::move(handler));
@@ -2344,7 +2346,15 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     // classification as the name compares below).
     const bool lean_record = gx2lean::on(gx2lean::kRecord);
     const PayloadArg payload_arg = display_list_payload_arg_[command - 1];
-    if (payload_arg == PayloadArg::surface_pair_r3_r6) {
+    if (payload_arg == PayloadArg::depth_pair_r3_r4) {
+        // Both descriptors may live on the caller's stack. Snapshot the full
+        // depth view and destination surface, keeping their image pointers live.
+        recorded.data.resize(kDepthReplayStride + kCopySurfaceReplayStride);
+        auto data = std::span<uint8_t>(recorded.data);
+        memory_.read_bytes(cpu.gpr[3], data.first(kDepthBufferSize), cpu.pc);
+        memory_.read_bytes(cpu.gpr[4], data.subspan(kDepthReplayStride,
+                                                   kCopySurfaceDescriptorSize), cpu.pc);
+    } else if (payload_arg == PayloadArg::surface_pair_r3_r6) {
         // The application can reuse temporary GX2Surface descriptors while
         // the recorded copy must continue to refer to the two original images.
         recorded.data.resize(2u * kCopySurfaceReplayStride);
@@ -3355,6 +3365,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     switch (display_list_payload_arg_[command - 1]) {
                     case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
                     case PayloadArg::uniforms_r5: replay.gpr[5] = data_address; break;
+                    case PayloadArg::depth_pair_r3_r4:
+                        replay.gpr[3] = data_address;
+                        replay.gpr[4] = data_address + kDepthReplayStride;
+                        break;
                     case PayloadArg::surface_pair_r3_r6:
                         replay.gpr[3] = data_address;
                         replay.gpr[6] = data_address + kCopySurfaceReplayStride;
@@ -3379,7 +3393,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.gpr[1] = kDisplayListReplayScratch - stack_arg_offset_;
                 if (!recorded.data.empty()) {
                     const auto& name = display_list_handler_names_[command - 1];
-                    if (name == "GX2CopySurface") {
+                    if (name == "GX2ConvertDepthBufferToTextureSurface") {
+                        replay.gpr[3] = data_address;
+                        replay.gpr[4] = data_address + kDepthReplayStride;
+                    } else if (name == "GX2CopySurface") {
                         replay.gpr[3] = data_address;
                         replay.gpr[6] = data_address + kCopySurfaceReplayStride;
                     } else if (indexed_draw_command(name)) {
