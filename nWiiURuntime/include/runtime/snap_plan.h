@@ -40,7 +40,7 @@ struct UseInput {
     uint32_t buffer{};    // attribute buffer slot
     uint32_t offset{};    // byte offset in the vertex
     uint32_t bytes{};     // element bytes (drawprep::element_bytes), 0 = not read
-    bool instance{};      // instance-rate input the renderer reads as stride 0
+    bool instance{};      // instance-rate input, independent of the vertex index range
     bool operator==(const UseInput&) const = default;
 };
 
@@ -66,8 +66,7 @@ struct DrawUse {
 // one copy is cheaper than two ranges plus a lookup.
 inline constexpr uint32_t kUseBlockGap = 8;
 
-// What a translated pair reads. `instance[i]` = input i is instance-rate and
-// the renderer reads it as stride 0 (NWIIU_INSTANCE_FETCH).
+// What a translated pair reads. `instance[i]` marks an instance-rate input.
 inline DrawUse make_draw_use(uint64_t content, std::span<const LatteVertexInput> inputs,
                              std::span<const uint8_t> instance,
                              std::span<const uint32_t> vs_slots,
@@ -203,6 +202,8 @@ struct PlanOptions {
     // and for a 2D array its image, size, swizzle and slice count to decide
     // static vs GPU-rendered array), so the whole GX2Texture is copied.
     bool array_descs{};
+    uint32_t base_instance{};
+    uint32_t instances{1};  // one when guest instancing expansion is disabled
 };
 
 // Classes (RT-STATS / VERIFY order).
@@ -258,7 +259,7 @@ void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&&
 
 // Vertex bytes: per used attribute buffer the union of its inputs' stream
 // spans over the drawn index range (drawprep::stream_span), the single element
-// of a stride-0 / instance-rate input, or the whole buffer when the renderer
+// of a stride-0 input, the drawn instance span, or the whole buffer when the renderer
 // decodes it whole (no VTX_RANGE, empty or pathological range).
 template <class State, class Add>
 void plan_vertices(const State& s, const DrawUse& use, const PlanOptions& o,
@@ -273,9 +274,24 @@ void plan_vertices(const State& s, const DrawUse& use, const PlanOptions& o,
         if (in.buffer >= s.attribute_buffers.size() || in.buffer >= kBuffers) continue;
         const auto& b = s.attribute_buffers[in.buffer];
         if (!b.valid || in.bytes == 0) continue;
-        const uint32_t stride = in.instance ? 0u : b.stride;
+        const uint32_t stride = b.stride;
         uint64_t l, h;
-        if (stride == 0) {
+        if (in.instance && stride != 0) {
+            // The initial decode reads the base instance. CPU expansion then
+            // reads each element at its original stride. A custom divisor can
+            // only decrease that count, so plan the divisor-one upper bound.
+            const uint64_t skip = uint64_t{o.base_instance} * stride;
+            if (skip && !drawprep::instance_element_fits(
+                    b.address, b.size, skip, in.offset, in.bytes)) continue;
+            l = uint64_t{b.address} + skip + in.offset;
+            h = l + in.bytes;
+            if (range_mode && drawprep::deinstance_fits(
+                    o.instances, ir.max_index - ir.min_index + 1, 0)) {
+                const uint32_t available = (b.size - static_cast<uint32_t>(skip)) / stride;
+                const uint32_t count = std::min(o.instances, available);
+                if (count > 1) h += uint64_t{count - 1} * stride;
+            }
+        } else if (stride == 0) {
             l = uint64_t{b.address} + in.offset;
             h = l + in.bytes;
         } else if (!range_mode) {

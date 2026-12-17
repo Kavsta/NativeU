@@ -4,6 +4,31 @@
 namespace {
 using namespace nwii::runtime;
 
+void test_component_map_is_captured_per_sampled_view() {
+    std::array<uint32_t, 16> maps;
+    maps.fill(0x00010203u);
+    // Two slots bound from the same temporary descriptor, each with its
+    // own view. Keep their swizzles even after the descriptor is rewritten.
+    uint32_t selector = 0x01020300u;
+    unsigned reads = 0;
+    auto read = [&] { ++reads; return selector; };
+    capture_rt_component_map(maps, 4, TexSource::rt_bind, read);
+    selector = 0x00010405u;
+    capture_rt_component_map(maps, 6, TexSource::rt_gpucopy, read);
+    selector = 0x00040405u;
+    capture_rt_component_map(maps, 15, TexSource::depth_gpu, read);
+    selector = 0;
+    capture_rt_component_map(maps, 16, TexSource::rt_bind, read);
+    for (auto source : {TexSource::static_upload, TexSource::rt_cpucopy,
+                        TexSource::depth_ram_fallback, TexSource::null_texture}) {
+        capture_rt_component_map(maps, 2, source, read);
+    }
+    test::require(maps[4] == 0x01020300u && maps[6] == 0x00010405u &&
+                  maps[15] == 0x00040405u, "per-view GPU sample component maps");
+    test::require(maps[2] == 0x00010203u && reads == 3,
+                  "skip CPU-swizzled, absent and out-of-range slots");
+}
+
 void test_stale_targets_do_not_limit_pass() {
     test::require(use_active_mrt(nullptr, true, true), "filter attachments by default");
     test::require(!use_active_mrt(nullptr, false, true) &&
@@ -241,6 +266,7 @@ int main() {
     static_assert(!metal_alpha_accumulation(15, 0x81010104, true));
     static_assert(!metal_alpha_accumulation(8, 0x01010104, true));
     static_assert(kPreserveRgbAccumulateAlpha == 0xA104010D);
+    test_component_map_is_captured_per_sampled_view();
     test_stale_targets_do_not_limit_pass();
     test_r16();
     test_active_mask_is_the_three_way_intersection();

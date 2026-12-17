@@ -527,7 +527,7 @@ private:
         }
         return mem_.read32(address, 0);
     }
-    Surface surface(uint32_t descriptor) const {
+    Surface surface(uint32_t descriptor, bool texture = true) const {
         return {
             desc_read32(descriptor + 0x04),
             desc_read32(descriptor + 0x08),
@@ -537,7 +537,7 @@ private:
             desc_read32(descriptor + 0x30),
             desc_read32(descriptor + 0x34),
             desc_read32(descriptor + 0x3C),
-            desc_read32(descriptor + 0x84),
+            texture ? desc_read32(descriptor + 0x84) : 0u,
         };
     }
     Surface pixel_surface(const Gx2State& state, size_t slot) const {
@@ -4504,12 +4504,6 @@ private:
     }
 
     // ---- pmfix helpers ---------------------------------------------------
-    // wwhd4 NWIIU_RT_COMP_MAP: sources bound without a CPU decode (the decode
-    // applies the component select itself).
-    static constexpr bool rt_comp_map_applies(TexSource source) {
-        return source == TexSource::rt_bind || source == TexSource::rt_gpucopy ||
-               source == TexSource::depth_gpu;
-    }
     struct SampleTag {
         uint32_t slot{};
         TexSource source{};
@@ -4699,8 +4693,8 @@ private:
             if (snapshot_async()) why = "async render";
             else if (!vtx_range_on_ || !vtx_cache_on_ || !vtx_cache_fast_on_ || !shader_memo_on_)
                 why = "needs VTX_RANGE + VTX_CACHE + VTX_CACHE_FAST + SHADER_MEMO";
-            else if (instancing_on())
-                why = "NWIIU_INSTANCING";
+            // prep_draw_key rejects both multi-instance draws and any
+            // instance-rate input before lookup. Ordinary draws still reuse.
             else {
                 for (const char* k : {"NWIIU_VISUAL_TRACE", "NWIIU_GPU_DRAW_TRACE", "NWIIU_RENDER_TRACE",
                                       "NWIIU_TARGET_DUMP", "NWIIU_DRAW_INPUT_DUMP", "NWIIU_VTX_CACHE_VERIFY",
@@ -5683,10 +5677,10 @@ private:
         } else if (visual_trace_active()) {
             ps_exports = pixel_export_mask(state);
         }
-        // Only the component-map suffix and visual trace consume these
-        // tags. Avoid a second guest descriptor decode per ordinary sample.
         const bool component_map = latte_rt_comp_map_enabled();
-        const bool collect_tags = visual_trace_on_ || component_map;
+        std::array<uint32_t, kLatteRtCompMapSlots> component_maps;
+        if (component_map) component_maps.fill(kLatteCompMapIdentity);
+        const bool collect_tags = visual_trace_on_ && visual_trace_active();
         std::vector<SampleTag> sample_tags;
         if (collect_tags) sample_tags.reserve(translated.ps_sampler_slots.size());
         std::vector<WiiUGpu::Texture> vertex_sampled;
@@ -5738,10 +5732,14 @@ private:
                     slot < state.pixel_sampler_addresses.size()
                         ? state.pixel_sampler_addresses[slot]
                         : 0u));
+                if (component_map) {
+                    capture_rt_component_map(component_maps, slot, last_sample_src_, [&] {
+                        return desc_read32(state.pixel_texture_addresses[slot] + 0x84);
+                    });
+                }
                 if (collect_tags) {
-                    sample_tags.push_back(
-                        {slot, last_sample_src_,
-                         surface(state.pixel_texture_addresses[slot]).image});
+                    sample_tags.push_back({slot, last_sample_src_,
+                        desc_read32(state.pixel_texture_addresses[slot] + 0x24)});
                 }
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
@@ -5866,16 +5864,8 @@ private:
                           translated.fragment_fetch_blocks.size()) +
                 (latte_alpha_test_enabled() ? 4u : 0u);
             pixel_uniforms.resize(base, 0u);  // gpu_uniforms never exceeds the declared prefix
-            std::array<uint32_t, kLatteRtCompMapSlots> words;
-            words.fill(kLatteCompMapIdentity);
-            for (const auto& tag : sample_tags) {
-                if (tag.slot < kLatteRtCompMapSlots && rt_comp_map_applies(tag.source) &&
-                    tag.slot < state.pixel_texture_addresses.size() &&
-                    state.pixel_texture_addresses[tag.slot] != 0) {
-                    words[tag.slot] = surface(state.pixel_texture_addresses[tag.slot]).component_map;
-                }
-            }
-            pixel_uniforms.insert(pixel_uniforms.end(), words.begin(), words.end());
+            pixel_uniforms.insert(pixel_uniforms.end(), component_maps.begin(),
+                                  component_maps.end());
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= (NWII_CACHED_GETENV("NWIIU_DIAG_LO") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&
@@ -6723,7 +6713,7 @@ private:
             if (visual_trace_active()) {
                 const auto describe = [&](uint32_t d) {
                     if (d == 0) return std::string("-");
-                    const auto v = surface(d);
+                    const auto v = surface(d, false);
                     char text[96];
                     std::snprintf(text, sizeof(text), "%08X/%X/%ux%u/dim%u,%u", v.image,
                                   v.format, v.width, v.height, desc_read32(d),
@@ -6775,35 +6765,86 @@ private:
         if (!depth_copy_on_ || !raster_on_ || op.a == 0 || op.b == 0) {
             return false;
         }
-        const auto source = surface(op.a);
-        const auto destination = surface(op.b);
-        DepthEntry* source_entry = nullptr;
-        for (auto& [key, entry] : depth_targets_) {
-            const auto& descriptor = std::get<0>(key);
-            if (depth_entry_matches(true, std::get<0>(descriptor),
-                                    {std::get<1>(descriptor), std::get<2>(descriptor)},
-                                    {entry.texture.width, entry.texture.height},
-                                    source.image, {source.width, source.height})) {
-                source_entry = &entry;
-                break;
-            }
-        }
-        if (!depth_copy_possible(true, source_entry != nullptr, source.width,
-                                 source.height, destination.width,
-                                 destination.height, op.sub_resource_args)) {
+        auto source = surface(op.a, false);
+        auto destination = surface(op.b, false);
+        uint32_t count = 1;
+        if (op.kind == Gx2SurfaceOp::Kind::copy_depth) {
+            // A GX2DepthBuffer has a view following GX2Surface. Bare surface
+            // copies below do not have those fields.
+            const uint32_t first = desc_read32(op.a + 0x78);
+            count = std::max(1u, desc_read32(op.a + 0x7C));
+            if (desc_read32(op.a + 0x74) || op.color[2]) return false;
+            const auto select = [&](Surface& value, uint32_t desc, uint32_t layer) {
+                if (desc_read32(desc) != kGx2SurfaceDim2DArray)
+                    return layer == 0 && count == 1;
+                if (!depth_array_enabled()) return false;
+                const auto plane = gx2_array_view(value.image, value.image_size,
+                    desc_read32(desc + 0x0C), value.swizzle, layer, count);
+                if (!plane) return false;
+                value.image = plane->image;
+                value.image_size = plane->size;
+                value.swizzle = plane->swizzle;
+                return true;
+            };
+            if (!select(source, op.a, first) || !select(destination, op.b, op.color[3]))
+                return false;
+        } else if (op.sub_resource_args) {
             return false;
         }
-        if (source_entry->pending.pending()) {
-            gpu_->clear_depth(source_entry->texture, source_entry->pending);
-            source_entry->pending = {};
+        if (source.width != destination.width || source.height != destination.height)
+            return false;
+        const auto layer_at = [](Surface v, uint32_t index) {
+            v.image += index * v.image_size;
+            v.swizzle = gx2_array_slice_swizzle(v.swizzle, index);
+            return v;
+        };
+        const auto source_for = [&](const Surface& v) -> DepthEntry* {
+            const auto id = target_key(v);
+            if (pending_depth_clears_.contains(id))
+                return &depth_entry(id, v.width, v.height);
+            if (auto hit = depth_targets_.find({id, v.width, v.height});
+                hit != depth_targets_.end()) return &hit->second;
+            // The texture view can use a different format for the same depth.
+            for (auto& [key, entry] : depth_targets_) {
+                const auto& descriptor = std::get<0>(key);
+                if (depth_entry_matches(true, descriptor[0], {descriptor[1], descriptor[2]},
+                                        {entry.texture.width, entry.texture.height},
+                                        v.image, {v.width, v.height})) return &entry;
+            }
+            return nullptr;
+        };
+        // Resolve all inputs before writing. As in gpu_depth_array(), once
+        // GPU ownership is established a never-rendered layer starts at far Z.
+        DepthEntry* first = source_for(source);
+        std::vector<DepthEntry*> inputs;
+        if (count > 1) {
+            inputs.reserve(count);
+            inputs.push_back(first);
+            for (uint32_t i = 1; i < count; ++i)
+                inputs.push_back(source_for(layer_at(source, i)));
+            if (std::none_of(inputs.begin(), inputs.end(), [](auto* p) { return p; }))
+                return false;
+        } else if (!first) {
+            return false;
         }
-        auto& target = depth_entry(target_key(destination), destination.width,
-                                   destination.height);
-        target.pending = {};
-        ++target.writes;
-        gpu_->copy(source_entry->texture, target.texture, stream::CopyWhy::depth_copy);
-        if (visual_trace_on_) {
-            gpu_write_stamps_[destination.image] = {swap_count_, 0};
+        // For overlapping slices of the same array, copy in memmove order.
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t index = destination.image > source.image ? count - 1 - i : i;
+            const auto src = layer_at(source, index);
+            const auto dst = layer_at(destination, index);
+            auto* input = count == 1 ? first : inputs[index];
+            if (!input) input = &depth_entry(target_key(src), src.width, src.height);
+            auto& target = depth_entry(target_key(dst), dst.width, dst.height);
+            if (input == &target) continue;  // retain pending clears on in-place transitions
+            if (input->pending.pending()) {
+                gpu_->clear_depth(input->texture, input->pending);
+                input->pending = {};
+                ++input->writes;
+            }
+            target.pending = {};
+            ++target.writes;
+            gpu_->copy(input->texture, target.texture, stream::CopyWhy::depth_copy);
+            if (visual_trace_on_) gpu_write_stamps_[dst.image] = {swap_count_, 0};
         }
         return true;
     }
@@ -6814,7 +6855,7 @@ private:
         // pmfix NWIIU_DEPTH_COPY: GX2CopySurface of a depth surface (Cemu
         // reference: scene depth -> the texture the lighting pass samples).
         if (depth_copy_on_ && op.a != 0 && op.b != 0 &&
-            gx2_is_depth_format(surface(op.a).format) && gpu_copy_depth(op)) {
+            gx2_is_depth_format(surface(op.a, false).format) && gpu_copy_depth(op)) {
             return true;
         }
         if (!gpu_copy_on_ || op.a == 0 || op.b == 0) {
@@ -6977,8 +7018,10 @@ private:
         for (const auto& [key, entry] : depth_targets_) {
             const auto& depth_key = std::get<0>(key);
             for (size_t i = 0; i < slices.size(); ++i) {
+                // An array needs equally sized layers. A recycled address can
+                // still have an older, larger attachment in the depth cache.
                 if (found[i] == nullptr &&
-                    depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
+                    depth_entry_matches(true, std::get<0>(depth_key),
                                         {std::get<1>(depth_key), std::get<2>(depth_key)},
                                         {entry.texture.width, entry.texture.height},
                                         slices[i].image, {value.width, value.height})) {
@@ -10161,7 +10204,8 @@ private:
         // queueing the draw no longer changes the key (VERIFY cover_miss).
         const bool cube = latte_cube_enabled() && !latte_tex_array_enabled();
         const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false,
-                                           latte_tex_array_enabled()};
+                                           latte_tex_array_enabled(), state.last_draw.base_instance,
+                                           instancing_on() ? state.last_draw.instances : 1u};
         if (cube) {
             uint32_t mask = 0;
             try {
@@ -10328,6 +10372,9 @@ private:
                                               descriptors[0].size + descriptors[1].size);
             }
         }
+        // The prediction key ORs mip and slice. Keep subresource conversions
+        // synchronous so one layer cannot train the predictor for another mip.
+        if (op.kind == Gx2SurfaceOp::Kind::copy_depth && op.sub_resource_args) key = 0;
         const bool kind_async = live_surf_async_ >= 2 ||
                                 (live_surf_async_ == 1 && op.kind == Gx2SurfaceOp::Kind::clear);
         const bool queue_async = op.kind == Gx2SurfaceOp::Kind::query ||

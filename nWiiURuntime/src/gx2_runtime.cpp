@@ -16,6 +16,7 @@
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_context_regs.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_format.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/gx2_poly_offset.h"
@@ -1413,8 +1414,8 @@ constexpr uint32_t kTilingApertureBase = 0xE8000000;  // DC-invalid window (OSIs
 constexpr uint32_t kTilingApertureSize = 0x02000000;  // 32 MB, as Cemu
 
 // Cemu's GX2ConvertDepthBufferToTextureSurface copies the depth surface into a
-// texture surface with GX2CopySurface semantics. The title's reached call uses
-// one un-antialiased slice, so perform the same layout-aware pixel copy here.
+// texture surface. Resolve the view to one plane before the layout-aware
+// pixel copy. In-place usage transitions can cover multiple layers.
 template <class Memory>
 void convert_depth_values(Memory& memory, uint32_t depth_buffer,
                           uint32_t destination, uint32_t destination_mip,
@@ -1440,19 +1441,19 @@ void convert_depth_values(Memory& memory, uint32_t depth_buffer,
     const uint32_t source_aa = read_be32(memory, depth_buffer + 0x18, pc);
     const uint32_t destination_aa =
         read_be32(memory, destination + 0x18, pc);
-    const uint32_t source_image_size =
+    uint32_t source_image_size =
         read_be32(memory, depth_buffer + 0x20, pc);
-    const uint32_t destination_image_size =
+    uint32_t destination_image_size =
         read_be32(memory, destination + 0x20, pc);
-    const uint32_t source_image = read_be32(memory, depth_buffer + 0x24, pc);
-    const uint32_t destination_image =
+    uint32_t source_image = read_be32(memory, depth_buffer + 0x24, pc);
+    uint32_t destination_image =
         read_be32(memory, destination + 0x24, pc);
     const uint32_t source_mode = read_be32(memory, depth_buffer + 0x30, pc);
     const uint32_t destination_mode =
         read_be32(memory, destination + 0x30, pc);
-    const uint32_t source_swizzle =
+    uint32_t source_swizzle =
         read_be32(memory, depth_buffer + 0x34, pc);
-    const uint32_t destination_swizzle =
+    uint32_t destination_swizzle =
         read_be32(memory, destination + 0x34, pc);
     const uint32_t source_pitch = read_be32(memory, depth_buffer + 0x3C, pc);
     const uint32_t destination_pitch =
@@ -1460,8 +1461,7 @@ void convert_depth_values(Memory& memory, uint32_t depth_buffer,
 
     const auto source_bits = gx2_surface_format_bits(source_format);
     const auto destination_bits = gx2_surface_format_bits(destination_format);
-    if (source_mip != 0 || destination_mip != 0 || source_slice != 0 ||
-        destination_slice != 0 || source_slices != 1 || source_aa != 0 ||
+    if (source_mip != 0 || destination_mip != 0 || source_aa != 0 ||
         destination_aa != 0 || source_width == 0 || source_height == 0 ||
         destination_width == 0 || destination_height == 0 ||
         destination_width > source_width ||
@@ -1469,70 +1469,120 @@ void convert_depth_values(Memory& memory, uint32_t depth_buffer,
         !destination_bits || *source_bits != *destination_bits ||
         (*source_bits != 16 && *source_bits != 32) ||
         !supported_surface_mode(source_mode) ||
-        !supported_surface_mode(destination_mode) || source_pitch == 0 ||
-        destination_pitch == 0 || source_image_size < *source_bits / 8 ||
+        !supported_surface_mode(destination_mode) || source_pitch < source_width ||
+        destination_pitch < destination_width || source_image_size < *source_bits / 8 ||
         destination_image_size < *source_bits / 8 || source_image == 0 ||
         destination_image == 0) {
         throw GuestFault("unsupported GX2 depth-to-texture layout",
                          depth_buffer, kDepthBufferSize, pc,
                          MemoryAccess::read);
     }
-    if (source_image == destination_image) {
+    // Resolve the view before comparing addresses. Two array layers can
+    // share the base pointer without naming the same storage.
+    const auto select_layer = [&](uint32_t d, uint32_t first, uint32_t count,
+                                  uint32_t& address, uint32_t& bytes, uint32_t& swizzle) {
+        const uint32_t layers = read_be32(memory, d, pc) == kGx2SurfaceDim2DArray
+                                    ? read_be32(memory, d + 0x0C, pc) : 1u;
+        const auto layer = gx2_array_view(address, bytes, layers, swizzle, first, count);
+        if (!layer) {
+            throw GuestFault("invalid GX2 depth-to-texture view", d, kSurfaceSize,
+                             pc, MemoryAccess::read);
+        }
+        address = layer->image;
+        bytes = layer->size;
+        swizzle = layer->swizzle;
+    };
+    select_layer(depth_buffer, source_slice, source_slices, source_image,
+                 source_image_size, source_swizzle);
+    select_layer(destination, destination_slice, source_slices, destination_image,
+                 destination_image_size, destination_swizzle);
+    const auto fits = [&](uint32_t pitch, uint32_t height, uint32_t bytes) {
+        return uint64_t{pitch} * height <= bytes / (*source_bits / 8);
+    };
+    if (!fits(source_pitch, source_height, source_image_size) ||
+        !fits(destination_pitch, destination_height, destination_image_size)) {
+        throw GuestFault("short GX2 depth-to-texture view", depth_buffer,
+                         kDepthBufferSize, pc, MemoryAccess::read);
+    }
+    if (source_image == destination_image && source_image_size == destination_image_size &&
+        source_width == destination_width && source_height == destination_height &&
+        source_format == destination_format && source_mode == destination_mode &&
+        source_pitch == destination_pitch && source_swizzle == destination_swizzle) {
+        // A change of usage on the very same layers needs no memory transfer.
         return;
     }
-
-    memory.validate_range(source_image, source_image_size, pc,
+    // The range check above bounds both products by the allocation sizes.
+    // Stage the entire destination so overlapping layer ranges cannot clobber
+    // later input layers, and a bad layout never publishes a partial copy.
+    const uint32_t input_size = source_image_size * source_slices;
+    const uint32_t output_size = destination_image_size * source_slices;
+    memory.validate_range(source_image, input_size, pc,
                           MemoryAccess::read);
-    memory.validate_range(destination_image, destination_image_size, pc,
+    memory.validate_range(destination_image, output_size, pc,
                           MemoryAccess::write);
     std::vector<uint8_t> staged_source;
     std::span<const uint8_t> source_bytes;
     if (NWII_CACHED_GETENV("NWIIU_DEPTH_COPY_VIEW") != nullptr) {
         // Borrow only a complete contiguous source. Destination writes happen
         // after all pixel reads, so overlapping guest images remain safe.
-        memory.visit_bytes(source_image, source_image_size, pc,
+        memory.visit_bytes(source_image, input_size, pc,
             [&](const uint8_t* data, size_t count) {
-                if (count == source_image_size) source_bytes = {data, count};
+                if (count == input_size) source_bytes = {data, count};
             });
     }
     if (source_bytes.empty()) {
-        staged_source.resize(source_image_size);
+        staged_source.resize(input_size);
         memory.read_bytes(source_image, staged_source, pc);
         source_bytes = staged_source;
     }
     const uint32_t bytes_per_element = *source_bits / 8;
-    std::vector<uint8_t> dst_bytes(destination_image_size);
-    memory.read_bytes(destination_image, dst_bytes, pc);
-    if (copy_surface_from_table<false>(
-            {source_width, source_height, source_pitch, source_mode,
-             source_swizzle, source_image_size, destination_width,
-             destination_height, destination_pitch, destination_mode,
-             destination_swizzle, destination_image_size, bytes_per_element},
-            source_bytes, dst_bytes, source_image, pc,
-            "GX2 depth-to-texture pixel exceeds surface")) {
-        memory.write_bytes(destination_image, dst_bytes, pc);
-        return;
-    }
-    for (uint32_t y = 0; y < destination_height; ++y) {
-        for (uint32_t x = 0; x < destination_width; ++x) {
-            const uint32_t source_offset = surface_pixel_offset(
-                x, y, source_pitch, source_mode, source_swizzle,
-                bytes_per_element);
-            const uint32_t destination_offset = surface_pixel_offset(
-                x, y, destination_pitch, destination_mode,
-                destination_swizzle, bytes_per_element);
-            if (source_offset > source_image_size - bytes_per_element ||
-                destination_offset >
-                    destination_image_size - bytes_per_element) {
-                throw GuestFault("GX2 depth-to-texture pixel exceeds surface",
-                                 source_image + source_offset,
-                                 bytes_per_element, pc, MemoryAccess::read);
+    std::vector<uint8_t> output(output_size);
+    memory.read_bytes(destination_image, output, pc);
+    for (uint32_t layer = 0; layer < source_slices; ++layer) {
+        const uint32_t start = layer * source_image_size;
+        const auto src_bytes = source_bytes.subspan(start, source_image_size);
+        auto dst_bytes = std::span<uint8_t>(output).subspan(
+            layer * destination_image_size, destination_image_size);
+        const uint32_t src_swizzle = gx2_array_slice_swizzle(source_swizzle, layer);
+        const uint32_t dst_swizzle = gx2_array_slice_swizzle(destination_swizzle, layer);
+        if (source_width == destination_width && source_height == destination_height &&
+            source_pitch == source_width && source_pitch == destination_pitch &&
+            source_mode == destination_mode && src_swizzle == dst_swizzle &&
+            uint64_t{source_width} * source_height * bytes_per_element == source_image_size &&
+            source_image_size == destination_image_size) {
+            std::memcpy(dst_bytes.data(), src_bytes.data(), source_image_size);
+            continue;
+        }
+        if (copy_surface_from_table<false>(
+                {source_width, source_height, source_pitch, source_mode,
+                 src_swizzle, source_image_size, destination_width,
+                 destination_height, destination_pitch, destination_mode,
+                 dst_swizzle, destination_image_size, bytes_per_element},
+                src_bytes, dst_bytes, source_image + start, pc,
+                "GX2 depth-to-texture pixel exceeds surface")) {
+            continue;
+        }
+        for (uint32_t y = 0; y < destination_height; ++y) {
+            for (uint32_t x = 0; x < destination_width; ++x) {
+                const uint32_t source_offset = surface_pixel_offset(
+                    x, y, source_pitch, source_mode, src_swizzle,
+                    bytes_per_element);
+                const uint32_t destination_offset = surface_pixel_offset(
+                    x, y, destination_pitch, destination_mode,
+                    dst_swizzle, bytes_per_element);
+                if (source_offset > source_image_size - bytes_per_element ||
+                    destination_offset >
+                        destination_image_size - bytes_per_element) {
+                    throw GuestFault("GX2 depth-to-texture pixel exceeds surface",
+                                     source_image + start + source_offset,
+                                     bytes_per_element, pc, MemoryAccess::read);
+                }
+                std::memcpy(dst_bytes.data() + destination_offset,
+                            src_bytes.data() + source_offset, bytes_per_element);
             }
-            std::memcpy(dst_bytes.data() + destination_offset,
-                        source_bytes.data() + source_offset, bytes_per_element);
         }
     }
-    memory.write_bytes(destination_image, dst_bytes, pc);
+    memory.write_bytes(destination_image, output, pc);
 }
 
 void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
@@ -2490,7 +2540,7 @@ bool Gx2Runtime::apply_surface_fallback(
                             op.pc, op.sub_resource_args == 0);
         return true;
     case Gx2SurfaceOp::Kind::copy_depth:
-        convert_depth_values(memory, op.a, op.b, op.sub_resource_args, 0, op.pc);
+        convert_depth_values(memory, op.a, op.b, op.color[2], op.color[3], op.pc);
         return true;
     case Gx2SurfaceOp::Kind::clear:
         clear_color_surface(memory, op.a, op.color, op.pc);
@@ -4984,7 +5034,8 @@ runtime.register_handler(
             // pmfix NWIIU_DEPTH_COPY: GPU-resident depth -> texture surface
             // copy (the post effects sample the copy), guest RAM copy skipped.
             if (surface_op({Gx2SurfaceOp::Kind::copy_depth, cpu.gpr[3],
-                            cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6], {}, cpu.pc})) {
+                            cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6],
+                            {0, 0, cpu.gpr[5], cpu.gpr[6]}, cpu.pc})) {
                 return HleAction::return_to_lr;
             }
             flush_lazy_scan_all();

@@ -264,6 +264,19 @@ enum class TexSource : uint8_t {
     static_upload, rt_bind, rt_gpucopy, rt_cpucopy, depth_gpu,
     depth_ram_fallback, null_texture,
 };
+// Only GPU-backed samples still need the component select. Read it while
+// the slot's bound descriptor is active. The same guest descriptor address
+// may be rewritten between two binds or before the draw is submitted.
+template <class ReadMap>
+inline void capture_rt_component_map(std::span<uint32_t> maps, uint32_t slot,
+                                     TexSource source, ReadMap read_map) {
+    if (slot < maps.size() &&
+        (source == TexSource::rt_bind || source == TexSource::rt_gpucopy ||
+         source == TexSource::depth_gpu)) {
+        maps[slot] = read_map();
+    }
+}
+
 constexpr std::string_view tex_source_name(TexSource s) {
     switch (s) {
     case TexSource::static_upload: return "static";

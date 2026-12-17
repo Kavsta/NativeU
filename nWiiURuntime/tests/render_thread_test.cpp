@@ -1120,6 +1120,31 @@ static void test_plan_partial() {
     // vertex: buffer 0 vertices 100..149, whole strides (span signature)
     test::require(has(p, rt::kSnapVertex, 0x10000 + 100 * 32, 50 * 32), "drawn stride span only");
     test::require(has(p, rt::kSnapVertex, 0x40000 + 4, 4), "instance-rate input: one element");
+    {
+        auto expanded = on;
+        expanded.instances = 6;
+        expanded.base_instance = 2;
+        const auto inst = plan_all(s, use, expanded, ir);
+        test::require(has(inst, rt::kSnapVertex, 0x40000 + 2 * 16 + 4, 5 * 16 + 4),
+                      "instance span starts at base and includes the last fetched element");
+        test::require(has(inst, rt::kSnapVertex, 0x10000 + 100 * 32, 50 * 32),
+                      "instance expansion leaves vertex-rate elements unchanged");
+        expanded.instances = 1;
+        test::require(has(plan_all(s, use, expanded, ir), rt::kSnapVertex,
+                          0x40000 + 2 * 16 + 4, 4), "single instance uses the guest base");
+        expanded.instances = 6;
+        expanded.base_instance = 48;
+        test::require(has(plan_all(s, use, expanded, ir), rt::kSnapVertex,
+                          0x40000 + 48 * 16 + 4, 16 + 4), "instance span clips to bound elements");
+        expanded.base_instance = UINT32_MAX;
+        for (const auto& r : plan_all(s, use, expanded, ir))
+            test::require(!(r.kind == rt::kSnapVertex && r.address >= 0x40000),
+                          "out-of-range instance skip cannot wrap");
+        auto fixed = s;
+        fixed.attribute_buffers[3].stride = 0;
+        test::require(has(plan_all(fixed, use, expanded, ir), rt::kSnapVertex, 0x40000 + 4, 4),
+                      "constant instance input never steps");
+    }
     for (const auto& r : p)
         test::require(!(r.kind == rt::kSnapVertex && r.address >= 0x50000 && r.address < 0x51000),
                       "unused buffer not copied");

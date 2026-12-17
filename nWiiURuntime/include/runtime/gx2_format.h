@@ -287,6 +287,19 @@ struct Gx2ArraySlice {
     uint32_t size;
     uint32_t swizzle;
 };
+// First layer of a level-zero view. Bounds are checked before adding the
+// offset so neither a malformed range nor a wrapping guest pointer can alias
+// another attachment. The caller decides whether a multi-layer copy is valid.
+inline std::optional<Gx2ArraySlice> gx2_array_view(uint32_t image, uint32_t size,
+                                                   uint32_t layers, uint32_t swizzle,
+                                                   uint32_t first, uint32_t count) {
+    if (!image || !size || layers == 0 || layers > 2048 || !count ||
+        first >= layers || count > layers - first || size % layers ||
+        uint64_t{image} + size > (uint64_t{1} << 32)) return std::nullopt;
+    const uint32_t stride = size / layers;
+    return Gx2ArraySlice{image + first * stride, stride, gx2_array_slice_swizzle(swizzle, first)};
+}
+
 inline std::vector<Gx2ArraySlice> gx2_array_slices(uint32_t image, uint32_t image_size,
                                                    uint32_t depth, uint32_t swizzle) {
     std::vector<Gx2ArraySlice> slices;

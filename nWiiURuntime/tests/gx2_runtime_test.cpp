@@ -3586,6 +3586,131 @@ void test_call_display_list_validates_guest_commands() {
 }
 
 
+void test_depth_copy_array_subresources() {
+    auto image = make_image();
+    auto& memory = image.memory;
+    constexpr uint32_t dst = kSurface + 0x100;
+    constexpr uint32_t stride = 8 * 8 * 4;
+    memory.map(kSurface, 0x200, {true, true, false});
+    memory.map(kCopySource, stride * 2, {true, true, false});
+    memory.map(kCopyDestination, stride * 2, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    for (uint32_t p : {kSurface, dst}) {
+        memory.write32(p, 5, 0);   // 2D array
+        memory.write32(p + 4, 8, 0);
+        memory.write32(p + 8, 8, 0);
+        memory.write32(p + 0x0C, 2, 0);
+        memory.write32(p + 0x10, 1, 0);
+        memory.write32(p + 0x14, 0x11, 0);
+        memory.write32(p + 0x1C, p == dst ? 1 : 4, 0);
+        memory.write32(p + 0x20, stride * 2, 0);
+        memory.write32(p + 0x24, kCopySource, 0);
+        memory.write32(p + 0x30, 16, 0);
+        memory.write32(p + 0x3C, 8, 0);
+    }
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto issue = [&](uint32_t first, uint32_t count, uint32_t target, uint32_t mip = 0) {
+        memory.write32(kSurface + 0x78, first, 0);
+        memory.write32(kSurface + 0x7C, count, 0);
+        CPUContext cpu;
+        cpu.pc = kCopySurfaceImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kSurface;
+        cpu.gpr[4] = dst;
+        cpu.gpr[5] = mip;
+        cpu.gpr[6] = target;
+        return executor.run(cpu, 1).category;
+    };
+    constexpr auto done = StopCategory::instruction_budget;
+    constexpr auto fault = StopCategory::guest_fault;
+    memory.write32(kCopySource, 0x12345678, 0);
+    memory.write32(kCopySource + stride, 0x99999999, 0);
+    test::require(issue(0, 2, 0) == done && issue(1, 1, 1) == done &&
+                  memory.read32(kCopySource + stride, 0) == 0x99999999,
+                  "depth array usage transitions retain existing layers");
+    test::require(issue(0, 1, 1) == done && memory.read32(kCopySource + stride, 0) == 0x12345678,
+                  "same storage at another slice requires a real copy");
+    test::require(issue(1, 2, 0) == fault && issue(0, 1, 2) == fault &&
+                  issue(2, 1, 2) == fault && issue(0, 1, 0, 1) == fault,
+                  "out-of-range array views and mip levels still fault");
+    memory.write32(dst + 0x24, kCopyDestination, 0);
+    memory.write32(kCopySource + stride, 0x87654321, 0);
+    test::require(issue(0, 2, 0) == done &&
+                  memory.read32(kCopyDestination, 0) == 0x12345678 &&
+                  memory.read32(kCopyDestination + stride, 0) == 0x87654321,
+                  "copying an array transfers both distinct layers");
+    memory.write32(kCopyDestination, 0, 0);
+    test::require(issue(0, 2, 1) == fault && memory.read32(kCopyDestination + stride, 0) == 0x87654321,
+                  "invalid destination range cannot partially update another layer");
+    nwii::runtime::Gx2SurfaceOp captured{};
+    runtime.gx2().set_surface_hook([&](const auto& op) { captured = op; return true; });
+    test::require(issue(0, 1, 1) == done && captured.color[2] == 0 && captured.color[3] == 1,
+                  "queued conversion distinguishes slice one from mip one");
+    std::array<nwii::runtime::Gx2DescriptorCopy, 2> descriptors{};
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& c = descriptors[i];
+        c.address = i == 0 ? kSurface : dst;
+        c.size = i == 0 ? 0xAC : 0x74;
+        memory.read_bytes(c.address, std::span<uint8_t>(c.bytes).first(c.size), 0);
+    }
+    memory.write32(dst + 0x24, 0, 0);
+    memory.write32(kCopySource, 0xCAFEBABE, 0);
+    test::require(runtime.gx2().apply_surface_fallback(captured, descriptors) &&
+                  memory.read32(kCopyDestination + stride, 0) == 0xCAFEBABE &&
+                  memory.read32(kCopyDestination, 0) == 0,
+                  "delayed fallback uses saved views, live pixels and the correct slice");
+}
+
+void test_depth_array_macro_tiled_copy() {
+    // Two D16 layers, matching tiling, different allocations. Check data
+    // throughout each layer, including the layer-specific bank/pipe rotation.
+    auto image = make_image();
+    auto& memory = image.memory;
+    constexpr uint32_t dst = kSurface + 0x100;
+    constexpr uint32_t target = kCopySource + 0x02000000;
+    constexpr uint32_t side = 2048;
+    constexpr uint32_t bytes = 2 * side * side;
+    memory.map(kSurface, 0x200, {true, true, false});
+    memory.map(kCopySource, bytes * 2, {true, true, false});
+    memory.map(target, bytes * 2, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    for (uint32_t p : {kSurface, dst}) {
+        memory.write32(p, 5, 0);
+        memory.write32(p + 4, side, 0);
+        memory.write32(p + 8, side, 0);
+        memory.write32(p + 0x0C, 2, 0);
+        memory.write32(p + 0x10, 1, 0);
+        memory.write32(p + 0x14, 5, 0);
+        memory.write32(p + 0x1C, p == dst ? 1 : 4, 0);
+        memory.write32(p + 0x20, bytes * 2, 0);
+        memory.write32(p + 0x24, p == dst ? target : kCopySource, 0);
+        memory.write32(p + 0x30, 4, 0);
+        memory.write32(p + 0x34, 0xD0000, 0);
+        memory.write32(p + 0x38, 0x800, 0);
+        memory.write32(p + 0x3C, side, 0);
+    }
+    memory.write32(kSurface + 0x7C, 2, 0);
+    constexpr std::array offsets{0u, bytes - 4, bytes, bytes + 0x400, 2 * bytes - 4};
+    for (uint32_t offset : offsets) memory.write32(kCopySource + offset, 0x12340001 ^ offset, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[4] = dst;
+    test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                  "D16 macro-tiled two-layer depth copy succeeds");
+    for (uint32_t offset : offsets)
+        test::require(memory.read32(target + offset, 0) == (0x12340001 ^ offset),
+                      "both layers of D16 data are copied");
+}
+
 void test_depth_copy_captures_temporary_descriptors() {
     auto image = make_image();
     constexpr uint32_t dst = kSurface + 0x100;
@@ -5274,6 +5399,8 @@ int main() {
     test_init_depth_buffer_hiz_enable_replaces_only_enable_bit();
     test_shader_resource_queries_read_packed_resource_word();
     test_begin_display_list_tracks_user_buffer();
+    test_depth_array_macro_tiled_copy();
+    test_depth_copy_array_subresources();
     test_depth_copy_captures_temporary_descriptors();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
