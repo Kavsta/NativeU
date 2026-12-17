@@ -27,17 +27,42 @@ Check the actual scene and draw counts before comparing frame times. A stalled l
 
 ### Splatoon USA v288
 
-On USA v16 with the v288 folder update, an earlier keyboard test reached the first wall with no visible ink. A later offline test on Apple silicon showed orange paint, squid swimming, wall climbs, a dash jump, crate destruction and the final Super Jump. The Plaza intro and title rendered. Pressing ZL + ZR led to an unsupported depth-to-texture layout in `GX2ConvertDepthBufferToTextureSurface`. The private save did not change. Plaza movement and a successful reload remain unverified.
+On 17 December 2026, the USA v16 game with the extracted v288 update completed the offline tutorial on Apple silicon. Scripted GamePad input produced visible ink, squid swimming, a dash jump, a grate crossing, crate destruction and wall climbs. After the final Super Jump, ZL + ZR at the title reached the first Inkopolis News dialogue. The run aborted there, before the first A input. The private save remained byte-identical to its pre-completion state. Plaza movement, reload persistence, audio playback and network play are unverified.
 
-The test used the threaded fast profile with `NWIIU_GPU_BATCH=2`, `NWIIU_BATCH_FLUSH=128`, `NWIIU_SPI_MAP=2`, `NWIIU_TEX_ARRAY=1`, `NWIIU_RT_COLOR_ARRAY=1`, `NWIIU_DEPTH_ARRAY=1`, `NWIIU_RASTER_STATE=1`, `NWIIU_DEPTH_COPY=1` and `NWIIU_OCCLUSION_QUERY=1`. Render-target readback was off. The final jump run also enabled both direct scan options below. The depth array and visibility options were tested together. Their individual contributions to climbing remain unmeasured.
+#### Reproducing the renderer configuration
 
-Mode 2 separates cached shader translations when two pixel inputs share a semantic. CPU-polled visibility queries can report sample counts on the Metal batch path. Display lists capture the depth and destination descriptors at record time while reading pixel data at execution. This fixed the earlier fault immediately after the jump. A later depth copy still fails on title confirmation.
+The test used the threaded fast profile with these overrides and rendering options. Render-target readback was off. The run used a private save, dummy audio and scripted input. The settings were tested together. No new defaults were enabled.
 
-The 17 focused test targets passed in 20 runs, including the depth descriptor regression with `NWIIU_GX2_LEAN` set to `0`, `1`, `record` and `replay`. These checks reused existing runtime objects. The offline game test used an extracted update, private saves and muted output. Audio playback and other titles were outside this check.
+```sh
+export NWIIU_GPU_BATCH=2 NWIIU_BATCH_FLUSH=128 NWIIU_SPI_MAP=2
+export NWIIU_TEX_ARRAY=1 NWIIU_RT_COLOR_ARRAY=1 NWIIU_DEPTH_ARRAY=1
+export NWIIU_RASTER_STATE=1 NWIIU_DEPTH_COPY=1 NWIIU_OCCLUSION_QUERY=1
+export NWIIU_SCAN_DIRECT=1 NWIIU_SCAN_DIRECT_RGB10=1
+export NWIIU_INSTANCE_FETCH=1 NWIIU_VTX_RANGE=1 NWIIU_INSTANCING=1
+export NWIIU_POS_INVARIANT=2 NWIIU_RT_COMP_MAP=1 NWIIU_MUL_NONIEEE=1
+```
+
+The existing shader cache separates duplicate pixel input semantics in SPI mode 2. CPU-polled visibility queries can report sample counts on the Metal batch path. Display lists capture the depth and destination descriptors when recorded and read pixels at execution.
+
+The shared runtime now retains destination mip and slice separately and handles level-zero depth array views across layers. A two-layer 2048×2048 D16 copy reproduced the earlier failure. The renderer also checks attachment dimensions when an address is reused. At title confirmation it bound two 1640×1640 layers at an address previously used for 2048×2048. The regression suite passed 23 checks across 20 targets using incremental build artifacts, including GX2 lean modes `0`, `1`, `record` and `replay`.
+
+#### Current blocker and diagnostic timing
+
+At swap 39,282 SDL reported that the viewport exceeded the current render target. The crash stack goes through `SDL_RenderPresent` and SDL's queued draw commands inside `WiiURenderer::swap`. Inspect the queued viewport, logical output and actual drawable dimensions across target changes. The stack alone does not establish which size was stale.
+
+The diagnostic replay captured frames every 60 swaps and included live shader work. The first frame after the title transition's depth array bind took 2,652.59 ms. The following focused samples show where to investigate. They cannot establish a performance gain or sustained gameplay speed.
+
+| Scene | Swaps | FPS | p95 / p99 (ms) | Worst (ms) |
+| --- | --- | ---: | ---: | ---: |
+| Tutorial movement and firing | 3,550–3,930 | 50.90 | 33.26 / 43.91 | 57.90 |
+| Wall climb | 33,523–34,088 | 58.70 | 18.20 / 38.88 | 44.96 |
+| Inkopolis News | 38,940–39,282 | 27.74 | 49.73 / 54.35 | 73.77 |
+
+None of these three windows logged live shader work. The sampled guest clock ratio was 1.000. Measure the 60 FPS gameplay and 30 FPS Plaza targets again with frame dumps off after verifying control and a private save reload.
 
 #### Display conversion measurements
 
-The optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RGB10=1` combination converts eligible RGB10A2 output on the GPU for the TV and GamePad. The following focused, warm-cache samples used the same starting cache with frame dumps disabled. Both windows precede free movement. Each configuration ran once.
+In an earlier test, the optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RGB10=1` combination converts eligible RGB10A2 output on the GPU for the TV and GamePad. The following focused, warm-cache samples used the same starting cache with frame dumps disabled. Both windows precede free movement. Each configuration ran once.
 
 | Scene and swaps | Path | FPS | p95 / p99 (ms) | Mean copy (ms) | Frames over 33.33 ms |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -48,7 +73,7 @@ The optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RGB10=1` combination c
 
 The direct path reduced copy time in both scenes. The tilt sample had worse tail latency. All four windows had a guest clock ratio of 1.000 and no live compilation time. Keep the option off by default while validating more scenes. Neither sustained 60 FPS gameplay nor 30 FPS Plaza movement has been measured.
 
-Open reports include missing projectile effects, fragmented transparency, dark edges, lower-right black bars at certain angles, crate and bolt artifacts, and black patches in the Plaza intro. Character selection improved in an earlier Metal test. Verify the gameplay effects separately.
+The previous block artifacts on the graffiti wall disappeared at the matched camera angle with vertex invariance, render-target component mapping and non-IEEE multiplication enabled together. Their individual effects remain unmeasured. Check projectile travel, transparent geometry, lower-right bars, dark edges, crates, bolts and dark Plaza surfaces in motion before closing those reports.
 
 ## How to reproduce a measurement
 
