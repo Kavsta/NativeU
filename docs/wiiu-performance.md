@@ -27,11 +27,11 @@ Check the actual scene and draw counts before comparing frame times. A stalled l
 
 ### Splatoon USA v288
 
-On 17 December 2026, the USA v16 game with the extracted v288 update completed the offline tutorial on Apple silicon. Scripted GamePad input produced visible ink, squid swimming, a dash jump, a grate crossing, crate destruction and wall climbs. After the final Super Jump, ZL + ZR at the title reached the first Inkopolis News dialogue. The run aborted there, before the first A input. The private save remained byte-identical to its pre-completion state. Plaza movement, reload persistence, audio playback and network play are unverified.
+On 17 December 2026, the USA v16 game with the extracted v288 update completed the offline tutorial on Apple silicon. Scripted GamePad input produced visible ink, squid swimming, a dash jump, a grate crossing, crate destruction and wall climbs. After the final Super Jump, ZL + ZR at the title reached the first Inkopolis News dialogue. After the SDL presentation fix, the same route advanced through News and the Plaza introduction. The level 1 Inkling walked forward and turned right across the crossing. The private save changed after the introduction. A separate process loaded a copy, skipped the tutorial and News after title confirmation, and accepted movement again. Y recentered the initially downward camera. These checks used scripted input and dummy audio. Physical motion controls, audio playback, battles and online play remain unverified.
 
 #### Reproducing the renderer configuration
 
-The test used the threaded fast profile with these overrides and rendering options. Render-target readback was off. The run used a private save, dummy audio and scripted input. The settings were tested together. No new defaults were enabled.
+The test used the threaded fast profile with these overrides and rendering options. Render-target readback was off. The run used a private save, dummy audio and scripted input. The settings were tested together. These overrides describe the first successful Plaza run. The shadow border and pixel reuse trials below are optional.
 
 ```sh
 export NWIIU_GPU_BATCH=2 NWIIU_BATCH_FLUSH=128 NWIIU_SPI_MAP=2
@@ -46,19 +46,31 @@ The existing shader cache separates duplicate pixel input semantics in SPI mode 
 
 The shared runtime now retains destination mip and slice separately and handles level-zero depth array views across layers. A two-layer 2048×2048 D16 copy reproduced the earlier failure. The renderer also checks attachment dimensions when an address is reused. At title confirmation it bound two 1640×1640 layers at an address previously used for 2048×2048. The regression suite passed 23 checks across 20 targets using incremental build artifacts, including GX2 lean modes `0`, `1`, `record` and `replay`.
 
-#### Current blocker and diagnostic timing
+#### Presentation, graphics and cache validation
 
-At swap 39,282 SDL reported that the viewport exceeded the current render target. The crash stack goes through `SDL_RenderPresent` and SDL's queued draw commands inside `WiiURenderer::swap`. Inspect the queued viewport, logical output and actual drawable dimensions across target changes. The stack alone does not establish which size was stale.
+SDL 3.4.20 could queue a viewport larger than its previous GPU backbuffer during a window resize. A targeted Retina resize test reproduced the assertion. The shared GPU presenter now synchronizes a changed pixel size before queuing geometry and uses the default viewport. The test passed after the change, and News advanced past the previous abort. The original trace did not record a resize, so the precise trigger in that run remains unknown.
 
-The diagnostic replay captured frames every 60 swaps and included live shader work. The first frame after the title transition's depth array bind took 2,652.59 ms. The following focused samples show where to investigate. They cannot establish a performance gain or sustained gameplay speed.
+Depth arrays now read dimensions and layer counts from the bound descriptor snapshot. The vertex cache rechecks zero-stride inputs within a swap when draws reuse a buffer address. With optional `NWIIU_TEX_SAMPLE_C=3`, filtered depth comparison supports fixed black and white borders. The comparison passed an offscreen Metal test. The Plaza crossing looked similar in modes 2 and 3.
 
-| Scene | Swaps | FPS | p95 / p99 (ms) | Worst (ms) |
-| --- | --- | ---: | ---: | ---: |
-| Tutorial movement and firing | 3,550–3,930 | 50.90 | 33.26 / 43.91 | 57.90 |
-| Wall climb | 33,523–34,088 | 58.70 | 18.20 / 38.88 | 44.96 |
-| Inkopolis News | 38,940–39,282 | 27.74 | 49.73 / 54.35 | 73.77 |
+The original title-to-News frame at swap 38,808 lasted 2,652.59 ms. In an offline cache test, withholding the exact 47 shader pairs and enabling `NWIIU_PS_STAGE_REUSE=1` reproduced 45 complete translations from other cached stages with identical SPIR-V and bindings. The other two needed a new vertex or pixel translation. The option checks the texture types actually used by the pixel shader and preserves the full pair and pipeline keys. This measures eligibility only. It cannot predict elapsed driver time.
 
-None of these three windows logged live shader work. The sampled guest clock ratio was 1.000. Measure the 60 FPS gameplay and 30 FPS Plaza targets again with frame dumps off after verifying control and a private save reload.
+The cache also recognizes two exact internal RGBA8 conversion pipelines. The combined test with shadow mode 3 and stage reuse enabled prepared 5,622 of 5,622 journal entries in 48.1 seconds after changing translator settings. Three live translations still occurred before the title selection.
+
+#### Diagnostic timings
+
+| Scene | Frames | FPS | p95 / p99 (ms) | Worst (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier tutorial movement and firing | 381 | 50.90 | 33.26 / 43.91 | 57.90 |
+| Earlier wall climb | 566 | 58.70 | 18.20 / 38.88 | 44.96 |
+| News after presentation fix, background | 384 | 29.17 | 40.31 / 51.50 | 53.59 |
+| Combined build, saved Plaza crossing | 100 | 28.45 | 49.55 / 51.64 | 66.47 |
+| Combined build, stationary after crossing | 1,500 | 27.70 | 51.32 / 53.60 | 237.55 |
+
+These samples include periodic frame captures. The guest clock ratio was 1.000. All except News were focused. The rows cover different scenes and cache histories. None establish sustained 60 FPS gameplay or 30 FPS Plaza performance. The first tour still had multi-second stalls during pipeline creation.
+
+A separate focused test started two processes in sequence from copies of the same Plaza save and cache. Enabling `NWIIU_BATCH_PASS_ALIGN=1` changed the crossing from 28.66 to 27.88 FPS over 100 frames and the stationary view from 27.58 to 28.42 FPS over 1,000 frames. Both timed windows excluded screenshots and logged zero live shader work. NPC positions differed. The mixed result does not justify a default change.
+
+On a short firing diagnostic with 5,629 pipelines prepared, the 250 frames before consecutive captures averaged 51.43 FPS with a 21.51 ms p95. The same run logged zero live translations or pipeline builds. Diagnostic tracing disabled prepared-draw reuse, so this is not a release benchmark.
 
 #### Display conversion measurements
 
@@ -71,7 +83,7 @@ In an earlier test, the optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RG
 | Tilt 2430–2720 | Control | 57.45 | 19.74 / 33.44 | 1.704 | 3 / 291 |
 | Tilt 2430–2720 | Direct | 56.75 | 30.33 / 34.53 | 0.315 | 7 / 291 |
 
-The direct path reduced copy time in both scenes. The tilt sample had worse tail latency. All four windows had a guest clock ratio of 1.000 and no live compilation time. Keep the option off by default while validating more scenes. Neither sustained 60 FPS gameplay nor 30 FPS Plaza movement has been measured.
+The direct path reduced copy time in both scenes. The tilt sample had worse tail latency. All four windows had a guest clock ratio of 1.000 and no live compilation time. Keep the option off by default while validating more scenes. Use a saved Plaza start to avoid repeating the tutorial for hub tests.
 
 The previous block artifacts on the graffiti wall disappeared at the matched camera angle with vertex invariance, render-target component mapping and non-IEEE multiplication enabled together. Their individual effects remain unmeasured. Check projectile travel, transparent geometry, lower-right bars, dark edges, crates, bolts and dark Plaza surfaces in motion before closing those reports.
 
