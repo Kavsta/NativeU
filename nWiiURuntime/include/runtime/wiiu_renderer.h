@@ -162,6 +162,10 @@ public:
             }
             if (renderer_) {
                 shared_renderer_ = true;
+                if (!SDL_GetRenderOutputSize(renderer_, &gpu_window_size_.width,
+                                             &gpu_window_size_.height)) {
+                    fail("SDL GPU window size");
+                }
                 scan_direct_ = direct[0] == '1';
                 std::fprintf(stderr, "SCAN-DIRECT shared device, copies=%s\n",
                              scan_direct_ ? "gpu" : "control");
@@ -2475,8 +2479,7 @@ private:
 
     template<bool Srgb>
     static const LatteTranslation& rgba8_view_shader() {
-        static const auto shader = latte_rgba8_view_translation(Srgb);
-        return shader;
+        return shcache::rgba8_view_shader<Srgb>();
     }
 
     struct LayeredTarget {
@@ -3515,7 +3518,7 @@ private:
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
                 }
-                SDL_SetRenderTarget(renderer_, nullptr);
+                begin_progress_frame();
                 SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
                 SDL_RenderClear(renderer_);
                 if (progress::card_enabled()) {
@@ -3693,7 +3696,7 @@ private:
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
                 }
-                SDL_SetRenderTarget(renderer_, nullptr);
+                begin_progress_frame();
                 SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
                 SDL_RenderClear(renderer_);
                 if (progress::card_enabled()) {
@@ -3764,9 +3767,13 @@ private:
     bool pump_tail_hold_card() {
         SDL_PumpEvents();
         if (SDL_HasEvent(SDL_EVENT_QUIT)) return false;  // stop holding; pump_events() handles the quit
+        if (!present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            SDL_Delay(16);
+            return true;
+        }
         auto view = progress_overlay_.step(progress::read(), progress::now_ms());
         view.mode = progress::Mode::Card;
-        SDL_SetRenderTarget(renderer_, nullptr);
+        begin_progress_frame();
         SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
         SDL_RenderClear(renderer_);
         if (progress::card_enabled()) {
@@ -7002,13 +7009,13 @@ private:
     std::vector<const DepthEntry*> gpu_depth_array_sources(uint32_t descriptor) const {
         std::vector<const DepthEntry*> found;
         if (!depth_array_enabled() || !latte_tex_array_enabled() || !raster_on_ ||
-            descriptor == 0 || mem_.read32(descriptor, 0) != kGx2SurfaceDim2DArray ||
+            descriptor == 0 || desc_read32(descriptor) != kGx2SurfaceDim2DArray ||
             depth_targets_.empty() || !gpu_->depth_array_supported()) {
             return found;
         }
         const Surface value = surface(descriptor);
         const auto slices = gx2_array_slices(value.image, value.image_size,
-                                             mem_.read32(descriptor + 0x0C, 0),
+                                             desc_read32(descriptor + 0x0C),
                                              value.swizzle);
         if (slices.size() < 2) {
             return found;
@@ -7060,7 +7067,7 @@ private:
         }
         const Surface value = surface(descriptor);
         const auto slices = gx2_array_slices(value.image, value.image_size,
-                                             mem_.read32(descriptor + 0x0C, 0),
+                                             desc_read32(descriptor + 0x0C),
                                              value.swizzle);
         // size of the slices' GPU targets (= the output they were rendered with)
         uint32_t width = 0, height = 0, scale = 1;
@@ -8455,7 +8462,7 @@ private:
             fail("SDL_GetRenderOutputSize");
         }
         const SDL_FRect destination = present_geometry::tv(output_width, output_height);
-        if (!SDL_SetRenderTarget(renderer_, nullptr) ||
+        if (!begin_window_frame(output_width, output_height) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
             !SDL_RenderTexture(renderer_, movie_texture_, nullptr,
@@ -8679,7 +8686,7 @@ private:
         const SDL_FRect destination = present_geometry::tv(output_width, output_height);
         // pmload: while the frame is not a valid game picture the loading card
         // replaces it (cross-fades back over load_view.alpha).
-        if (!SDL_SetRenderTarget(renderer_, nullptr) ||
+        if (!begin_window_frame(output_width, output_height) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
             (source.texture != nullptr && !(load_view.show && load_view.alpha >= 1.0f) &&
@@ -11322,6 +11329,20 @@ private:
         bool plain{};  // tphd-perf NWIIU_SCAN_ASYNC=2: RGBA8 bytes, no encode
     };
     bool shared_renderer_{};
+    present_geometry::GpuWindowSize gpu_window_size_{};
+
+    bool begin_window_frame(int width, int height) {
+        return SDL_SetRenderTarget(renderer_, nullptr) &&
+               (!shared_renderer_ || gpu_window_size_.synchronize(renderer_, width, height));
+    }
+
+    void begin_progress_frame() {
+        int w = 0, h = 0;
+        if ((shared_renderer_ && !SDL_GetRenderOutputSize(renderer_, &w, &h)) ||
+            !begin_window_frame(w, h)) {
+            fail("SDL progress frame");
+        }
+    }
     bool scan_direct_{};
     bool scan_timing_{scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_TIMING"))};
     struct ScanCost {

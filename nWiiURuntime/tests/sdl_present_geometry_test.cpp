@@ -1,7 +1,8 @@
 #include "runtime/sdl_present_geometry.h"
 #include "test_support.h"
 
-#include <SDL3/SDL_filesystem.h>
+#include <SDL3/SDL.h>
+#include <cstdlib>
 #include <SDL3/SDL_timer.h>
 #include <cmath>
 #include <string>
@@ -37,7 +38,57 @@ static void test_present_capture() {
     SDL_DestroySurface(frame);
 }
 
+// Opt in on a host with a real GPU and window server. On SDL 3.4.20
+// the first grow asserted in SDL_SetGPUViewport before synchronization.
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+static void test_gpu_resize() {
+    SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+    test::require(SDL_Init(SDL_INIT_VIDEO), "initialize video");
+    auto* window = SDL_CreateWindow("Presentation resize test", 320, 180,
+                                    SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE);
+    test::require(window, "create test window");
+    auto* device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL | SDL_GPU_SHADERFORMAT_SPIRV |
+                                      SDL_GPU_SHADERFORMAT_DXIL, true, nullptr);
+    test::require(device, "create validation device");
+    auto* renderer = SDL_CreateGPURenderer(device, window);
+    test::require(renderer, "create GPU renderer");
+    GpuWindowSize size;
+    test::require(SDL_GetRenderOutputSize(renderer, &size.width, &size.height), "initial pixels");
+    auto* source = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
+                                     SDL_TEXTUREACCESS_TARGET, 320, 180);
+    test::require(source, "create source target");
+    bool grew = false;
+    for (int width : {320, 480, 256, 480, 480}) {
+        test::require(SDL_SetWindowSize(window, width, width * 9 / 16) && SDL_SyncWindow(window),
+                      "resize test window");
+        SDL_PumpEvents();
+        int w{}, h{};
+        test::require(SDL_SetRenderTarget(renderer, source) && SDL_RenderClear(renderer) &&
+                      SDL_SetRenderTarget(renderer, nullptr) && SDL_GetRenderOutputSize(renderer, &w, &h),
+                      "switch to window target");
+        grew |= w > size.width;
+        test::require(size.synchronize(renderer, w, h) && !size.changed(w, h), "sync drawable");
+        auto dest = tv(w, h);
+        test::require(SDL_RenderClear(renderer) && SDL_RenderTexture(renderer, source, nullptr, &dest) &&
+                      SDL_RenderPresent(renderer), "draw resized window");
+    }
+    test::require(grew, "window actually grew");
+    SDL_DestroyTexture(source);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyGPUDevice(device);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+}
+#endif
+
 int main() {
+    GpuWindowSize initial{640, 360};
+    test::require(!initial.changed(640, 360) && !initial.changed(0, 0) &&
+                  initial.changed(960, 360) && initial.changed(640, 240),
+                  "recognize backing pixel changes and ignore zero-sized outputs");
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (SDL_GetHintBoolean("NWIIU_TEST_GPU_RESIZE", false)) test_gpu_resize();
+#endif
     test_present_capture();
     test::require(window_presentable(SDL_WINDOW_INPUT_FOCUS),
                   "focused window can present");

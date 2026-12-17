@@ -1239,6 +1239,19 @@ void test_sample_c_on_array_slot() {
     const auto sparse = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
     test::require(has(sparse, "R[0].z, shadowState[1][1]") && has(sparse, "textureGather(tex5, uv)"),
                   "SAMPLE_C honours the reference selector and sparse resource slot");
+    test::require(!has(sparse, "latte_border_depth"), "mode 2 keeps its original gather");
+    setenv("NWIIU_TEX_SAMPLE_C", "3", 1);
+    const auto border = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 21).glsl;
+    test::require(has(border, "textureGather(tex5, vec3(uv, ") &&
+                      has(border, "latte_border_depth(depths, px, vec2(textureSize(tex5, 0).xy), shadowState[1][1])") &&
+                      has(border, "R[0].z, shadowState[1][1]") &&
+                      border.find("depths = latte_border_depth") < border.find("latte_shadow(depths"),
+                  "mode 3 restores border depth before comparison on the selected array slot");
+    put_word(ps, 16, 0x1Bu | (5u << 8));
+    const auto flat_border = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(flat_border, "textureGather(tex5, uv)") &&
+                      has(flat_border, "depths = latte_border_depth"),
+                  "mode 3 also restores border depth on flat SAMPLE_C_LZ");
     nwii::runtime::latte_set_tex_array_for_test(-1);
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }

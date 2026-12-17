@@ -830,8 +830,7 @@ public:
     StreamCache(const StreamCache&) = delete;  // lru_ points into map_
     StreamCache& operator=(const StreamCache&) = delete;
 
-    // `signature` is called only when the entry was last verified in an
-    // earlier swap. Returns the decoded bytes or null.
+    // Verify dynamic streams on every use and other streams once a swap.
     template <class SigFn>
     const std::vector<uint8_t>* find(const StreamKey& key, uint64_t swap,
                                      SigFn&& signature) {
@@ -848,7 +847,7 @@ public:
             const char* v = std::getenv("NWIIU_VTX_CACHE_VERIFY");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();  // diagnostic: re-verify every use
-        const bool dynamic = verify_all || dynamic_.count(key) != 0;
+        const bool dynamic = verify_all || is_dynamic(key);
         if (dynamic || e.verified_swap != swap) {
             uint64_t current;
             if constexpr (std::is_invocable_v<SigFn, bool>) {
@@ -921,8 +920,12 @@ public:
                     std::make_shared<const std::vector<uint8_t>>(std::move(data)),
                     signature, swap);
     }
-    // pm-prepdraw: a key ever found stale (re-verified on every use).
-    bool is_dynamic(const StreamKey& key) const { return dynamic_.count(key) != 0; }
+    // Constant and per-instance inputs can occupy the same ring-buffer
+    // address in consecutive draws. Recheck their single element even on
+    // the first reuse within a swap, including prepared-draw validation.
+    bool is_dynamic(const StreamKey& key) const {
+        return key.stride == 0 || dynamic_.count(key) != 0;
+    }
     // pmgmem: insert already-shared bytes (no copy); the caller keeps a
     // reference as the draw's view. Returns false when the cache refused it.
     bool insert_shared(const StreamKey& key,

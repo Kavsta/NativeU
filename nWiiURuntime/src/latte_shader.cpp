@@ -1146,8 +1146,13 @@ private:
                            << "    vec2 px = uv * vec2(textureSize(" << tex << ", 0).xy);\n"
                            << "    vec4 depths = textureGather(" << tex << ", "
                            << (c_array ? "vec3(uv, " + selected(rs, (w2 >> 26) & 7u) + ")" : "uv")
-                           << ");\n"
-                           << "    vec4 texel = vec4(latte_shadow(depths, px, "
+                           << ");\n";
+                    if (latte_sample_c_border()) {
+                        output << "    depths = latte_border_depth(depths, px, vec2(textureSize("
+                               << tex << ", 0).xy), shadowState[" << (resource / 4)
+                               << "][" << (resource % 4) << "]);\n";
+                    }
+                    output << "    vec4 texel = vec4(latte_shadow(depths, px, "
                            << selected(rs, (w2 >> 29) & 7u) << ", shadowState["
                            << (resource / 4) << "][" << (resource % 4)
                            << "]));\n";
@@ -1719,7 +1724,12 @@ bool latte_alpha_fold_enabled() {
 
 bool latte_sample_c_filtered() {
     const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");
-    return v != nullptr && v[0] == '2';
+    return v != nullptr && (v[0] == '2' || v[0] == '3');
+}
+
+bool latte_sample_c_border() {
+    const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");
+    return v != nullptr && v[0] == '3';
 }
 
 bool latte_sample_c_enabled() {
@@ -2199,6 +2209,28 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
         fragment << "uvec4 shadowState[" << kLatteShadowSlots / 4 << "]; ";
     }
     fragment << "};\n";
+    if (filtered && latte_sample_c_border()) {
+        // SDL clamps a CLAMP_BORDER sampler to edge. Restore only out-of-range
+        // taps in gather order, before the comparison and the PCF weights.
+        // Register border colours need separate guest state.
+        fragment << R"glsl(
+vec4 latte_border_depth(vec4 d, vec2 px, vec2 sizeXY, uint state) {
+    bool bx = (state & 7u) == 6u;
+    bool by = ((state >> 3u) & 7u) == 6u;
+    uint colour = (state >> 22u) & 3u;
+    if ((!bx && !by) || colour == 3u) return d;
+    float z = colour == 2u ? 1.0 : 0.0;
+    float x = floor(px.x - 0.5);
+    float y = floor(px.y - 0.5);
+    bool x0 = bx && (x < 0.0 || x >= sizeXY.x);
+    bool x1 = bx && (x < -1.0 || x >= sizeXY.x - 1.0);
+    bool y0 = by && (y < 0.0 || y >= sizeXY.y);
+    bool y1 = by && (y < -1.0 || y >= sizeXY.y - 1.0);
+    return vec4(x0 || y1 ? z : d.x, x1 || y1 ? z : d.y,
+                x1 || y0 ? z : d.z, x0 || y0 ? z : d.w);
+}
+)glsl";
+    }
     if (filtered) {
         fragment << R"glsl(
 float latte_shadow(vec4 d, vec2 px, float refZ, uint state) {

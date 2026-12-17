@@ -290,6 +290,8 @@ bool latte_sample_c_enabled();
 // One SQ_TEX_SAMPLER_WORD0 per slot follows the optional component map.
 inline constexpr unsigned kLatteShadowSlots = 16;
 bool latte_sample_c_filtered();
+// Mode 3 also applies fixed border depth to out-of-range gather taps.
+bool latte_sample_c_border();
 
 // pmfix2 NWIIU_SPI_MAP=1 (default off; stage keys are salted): the VS output
 // parameter j carries the semantic id found in SPI_VS_OUT_ID (vs_regs[4+j/4],

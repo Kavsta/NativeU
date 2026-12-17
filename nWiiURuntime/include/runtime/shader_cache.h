@@ -71,6 +71,14 @@ namespace nwii::runtime::shcache {
 
 inline constexpr uint32_t kFormatVersion = 1;
 
+// One immutable built-in per direction, shared by prewarm and live resolves.
+// These have no guest program or disk translation to recover from the journal.
+template<bool Srgb>
+inline const LatteTranslation& rgba8_view_shader() {
+    static const auto shader = latte_rgba8_view_translation(Srgb);
+    return shader;
+}
+
 struct ShaderKey {
     uint64_t lo{};
     uint64_t hi{};

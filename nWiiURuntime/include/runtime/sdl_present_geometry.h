@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_render.h>
 #include <SDL3/SDL_surface.h>
 #include <SDL3/SDL_video.h>
 
@@ -12,6 +13,30 @@ namespace nwii::runtime::present_geometry {
 inline constexpr bool window_presentable(SDL_WindowFlags flags) {
     return (flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
 }
+
+// SDL's GPU renderer updates the window viewport on a pixel-size event,
+// but its private backbuffer is resized only after presenting. On growth
+// a draw queued before that present can exceed the old target. Present the
+// previous image without queuing geometry first. Keep the default viewport
+// so scaled overlays cannot multiply an explicit pixel-sized rectangle.
+struct GpuWindowSize {
+    int width{};
+    int height{};
+
+    bool changed(int w, int h) const {
+        return w > 0 && h > 0 && (w != width || h != height);
+    }
+
+    // Call with the window target bound, before queuing any window geometry.
+    bool synchronize(SDL_Renderer* renderer, int w, int h) {
+        if (!changed(w, h)) return true;
+        if (!SDL_SetRenderViewport(renderer, nullptr) || !SDL_RenderPresent(renderer))
+            return false;
+        width = w;
+        height = h;
+        return true;
+    }
+};
 
 // An opaque window displays RGB even where the guest left zero alpha.
 // Keep raw scan targets intact. Only the composited screenshot drops alpha.

@@ -3,6 +3,7 @@
 
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
+#include "runtime/gx2_format.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -327,6 +328,7 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_sample_c_enabled()) {
         field("sample-c", 9);
         if (latte_sample_c_filtered()) field("shadow-pcf", 10);
+        if (latte_sample_c_border()) field("shadow-border", 13);
     }
     if (latte_spi_map_enabled()) {
         field("spi-map", 8);
@@ -465,6 +467,7 @@ public:
         if (latte_sample_c_enabled()) {
             field("sample-c", 9);
             if (latte_sample_c_filtered()) field("shadow-pcf", 10);
+            if (latte_sample_c_border()) field("shadow-border", 13);
         }
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
@@ -497,6 +500,7 @@ public:
         u32(kFormatVersion);
         field("id", 3);
         if (latte_sample_c_filtered()) field("shadow-pcf", 10);
+        if (latte_sample_c_border()) field("shadow-border", 13);
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
             // The scan marker also uses a PS key with no register payload.
@@ -1575,6 +1579,90 @@ bool ShaderCache::hold_for_prewarm_tail(uint64_t max_wait_ms) {
     return true;
 }
 
+namespace {
+
+// Only the PS is shared. Keep every existing persistent identity unchanged.
+// The ordinary content key salts both CUBE and TEX_ARRAY independently and
+// covers every register. Remove the vertex inputs and layer word for lookup.
+ShaderKey pixel_family(const LatteShaderInput& in, std::string_view stamp) {
+    return content_key({{}, {}, in.ps_regs, in.ps_program, {}, 0}, stamp);
+}
+
+// translate_pixel_stage records each resource whose type reaches the emitter,
+// including RESINFO, LD, SAMPLE_C and FETCH4. With arrays enabled the two
+// bits of a slot distinguish 2D, cube, array and volume. Be conservative on
+// slots outside the representation rather than shifting by an invalid amount.
+uint32_t pixel_layer_bits(std::span<const uint32_t> slots) {
+    const bool arrays = latte_tex_array_enabled();
+    uint32_t used = 0;
+    for (uint32_t slot : slots) {
+        if (slot >= (arrays ? 16u : 32u)) return ~0u;
+        used |= 1u << slot;
+    }
+    return arrays ? used | (used << 16) : used;
+}
+
+bool reuse_pixel_stages() {
+    return envparse::flag(std::getenv("NWIIU_PS_STAGE_REUSE")) &&
+           (latte_cube_enabled() || latte_tex_array_enabled());
+}
+
+// Process-local hints only, never shader data. The actual pair must validate
+// in the requesting cache. No I/O under the lock, including during prewarm.
+struct PixelHints {
+    struct Hint {
+        uint32_t used, types;
+        ShaderKey pair;
+    };
+    std::mutex mutex;
+    std::multimap<ShaderKey, Hint> entries;
+
+    void remember(const LatteShaderInput& in, std::string_view stamp, ShaderKey pair,
+                  const LatteTranslation& t) {
+        const uint32_t used = pixel_layer_bits(t.ps_sampler_slots);
+        if (used == ~0u) return;
+        const uint32_t types = in.ps_cube_mask & used;
+        const auto family = pixel_family(in, stamp);
+        std::lock_guard guard(mutex);
+        auto [it, end] = entries.equal_range(family);
+        for (; it != end; ++it) {
+            if (it->second.used == used && it->second.types == types) return;
+        }
+        if (entries.size() < 16384) entries.emplace(family, Hint{used, types, pair});
+    }
+
+    bool load(ShaderDiskCache& disk, const LatteShaderInput& in,
+              std::string_view stamp, LatteStage& out) {
+        const auto family = pixel_family(in, stamp);
+        Hint hint{};
+        {
+            std::lock_guard guard(mutex);
+            auto [it, end] = entries.equal_range(family);
+            for (; it != end; ++it) {
+                const auto& h = it->second;
+                if ((in.ps_cube_mask & h.used) == h.types) break;
+            }
+            if (it == end) return false;
+            hint = it->second;
+        }
+        LatteTranslation t;
+        if (disk.load(hint.pair, t) != ShaderDiskCache::Load::hit ||
+            pixel_layer_bits(t.ps_sampler_slots) != hint.used) return false;
+        out.spirv = std::move(t.fragment_spirv);
+        out.sampler_slots = std::move(t.ps_sampler_slots);
+        out.uniform_blocks = std::move(t.fragment_uniform_blocks);
+        out.fetch_blocks = std::move(t.fragment_fetch_blocks);
+        return true;
+    }
+};
+
+PixelHints& pixel_hints() {
+    static PixelHints hints;
+    return hints;
+}
+
+}  // namespace
+
 LatteTranslation ShaderCache::build(const LatteShaderInput& input,
                                     const ShaderKey& key, int* stage_hits) {
     if (!use_stages_) {
@@ -1595,6 +1683,9 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
             vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
             phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
         }
+    }
+    if (!phit && reuse_pixel_stages()) {
+        phit = pixel_hints().load(disk_, input, stamp_, ps);
     }
     if (stage_hits != nullptr) {
         *stage_hits = (vhit ? 1 : 0) + (phit ? 1 : 0);
@@ -1657,7 +1748,9 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     }
     t.cache_key = {key.lo, key.hi};
     if (!read_only_) {
-        disk_.store(key, t);
+        if (disk_.store(key, t) && use_stages_ && reuse_pixel_stages()) {
+            pixel_hints().remember(input, stamp_, key, t);
+        }
         disk_.store_source(key, ShaderSource::from(input));
     }
     return t;
@@ -1740,6 +1833,24 @@ std::vector<PipelineRecord> ShaderCache::replay_records(std::string* status) {
         *status = note;
     }
     return filtered;
+}
+
+// Only reconstruct the two renderer-owned RGBA8 view passes. Require the
+// original pipeline state as well as the full translator key so a missing
+// guest translation or a future variant cannot acquire a substitute shader.
+static const LatteTranslation* replay_rgba8_view(const PipelineRecord& r) {
+    constexpr uint64_t raster = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
+    if (r.raster_key != raster || r.blend_word || !r.streams.empty() ||
+        r.mrt_masks || r.mrt_blend != std::array<uint32_t, 7>{} ||
+        r.vs_id != ShaderKey{} || r.ps_id != ShaderKey{} || r.ps_full != ShaderKey{}) {
+        return nullptr;
+    }
+    const bool srgb = r.pipeline_hash == 0xD0D0D0D5D0D0D0D0ull;
+    if (!srgb && r.pipeline_hash != 0xD0D0D0D6D0D0D0D0ull) return nullptr;
+    const auto target = srgb ? HostFormat::rgba8 : HostFormat::rgba8_srgb;
+    if (r.format_pack != host_format_pack(&target, 1)) return nullptr;
+    const auto& shader = srgb ? rgba8_view_shader<true>() : rgba8_view_shader<false>();
+    return r.key == ShaderKey{shader.cache_key[0], shader.cache_key[1]} ? &shader : nullptr;
 }
 
 PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
@@ -1961,6 +2072,16 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                             was_staged = true;
                             if (exact_new) ps_exact.fetch_add(1);
                         }
+                    }
+                    if (!have && !have_src) {
+                        if (const auto* shader = replay_rgba8_view(r)) {
+                            t = *shader;
+                            have = true;
+                        }
+                    }
+                    if (have && have_src && src.has_cube && !was_staged &&
+                        use_stages_ && reuse_pixel_stages()) {
+                        pixel_hints().remember(src.input(), stamp_, rec.key, t);
                     }
                     rec_load_us = elapsed_us(load_start);
                     us_load.fetch_add(rec_load_us, std::memory_order_relaxed);

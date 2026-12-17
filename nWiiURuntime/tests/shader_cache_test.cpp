@@ -384,6 +384,117 @@ void test_journal_roundtrip_and_recovery() {
     }
 }
 
+void test_prewarm_rgba8_views() {
+    test::TempDir tmp;
+    ShaderCache writer(tmp.path(), "before");
+    constexpr uint64_t raster = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
+    // Both view directions are real full-screen triangles without guest
+    // shader blobs. A wrong key, target or vertex layout must stay unresolved.
+    const auto from_srgb = latte_rgba8_view_translation(true);
+    const auto from_linear = latte_rgba8_view_translation(false);
+    constexpr uint64_t decode = 0xD0D0D0D5D0D0D0D0ull;
+    constexpr uint64_t encode = 0xD0D0D0D6D0D0D0D0ull;
+    writer.note_pipeline_ext(from_srgb, decode, 0, {}, 0, raster);
+    writer.note_pipeline_ext(from_linear, encode, 0, {}, 1, raster);
+    writer.note_pipeline_ext(from_srgb, decode, 0, {}, 1, raster);
+    const StreamDesc stream{0, 30, 8};
+    writer.note_pipeline_ext(from_linear, encode, 0, std::span(&stream, 1), 1, raster);
+    writer.note_pipeline_ext(from_srgb, 1234, 0, {}, 0, raster);
+    // Same pipeline hash with an incorrect shader key in its own journal
+    // avoids deduplication with the real pass.
+    test::TempDir bad;
+    ShaderCache wrong(bad.path(), "before");
+    wrong.note_pipeline_ext(from_linear, decode, 0, {}, 0, raster);
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    setenv("NWIIU_RT_FORMATS", "1", 1);
+    ShaderCache fresh(tmp.path(), "after", nullptr, true);
+    const auto result = fresh.prewarm([&](const PipelineRecord& r, const LatteTranslation& t) {
+        return (r.pipeline_hash == decode && t == from_srgb) ||
+               (r.pipeline_hash == encode && t == from_linear);
+    }, 2);
+    test::require(result.built == 2 && result.failed == 0 && result.skipped == 3,
+                  "only the two supported RGBA8 passes replay without guest shaders");
+    test::require(wrong.prewarm({}, 1).skipped == 1, "wrong built-in key stays unresolved");
+    unsetenv("NWIIU_RT_FORMATS");
+    unsetenv("NWIIU_RASTER_STATE");
+    test::require(fresh.prewarm({}, 1).entries == 0, "disabled raster gate filters views");
+}
+
+void test_reuse_pixel_stages() {
+    test::TempDir tmp;
+    latte_set_tex_array_for_test(1);
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    unsetenv("NWIIU_PS_STAGE_REUSE");
+    Fixture f;
+    f.vs_regs.assign(52, 0);
+    f.vs = latte_fx::vertex_program();
+    f.fs = latte_fx::fetch_program();
+    f.ps_regs.assign(41, 0);
+    f.ps = latte_fx::sample_program();
+    // A sparse slot near the limit, so both bits exercise unsigned shifts.
+    latte_fx::put_word(f.ps, 16, 0x10u | (15u << 8));
+    latte_fx::put_word(f.ps, 24, 0x10800000u | (15u << 15));
+    const auto stamp = build_stamp();
+    auto source = f.input();
+    auto changed = source;
+    changed.ps_cube_mask = (1u << 2) | (1u << 18);
+    ShaderCache writer(tmp.path(), stamp);
+    const auto seed = writer.translate(source);
+    test::require(seed.ps_sampler_slots == std::vector<uint32_t>{15}, "sparse sampler reached");
+    writer.note_pipeline_ext(seed, 0x12345, 0, {}, 0, 0);
+    const auto changed_key = content_key(changed, stamp);
+    test::require(changed_key != content_key(source, stamp), "preserve full mask identity");
+
+    ShaderCache probe(tmp.path(), stamp, nullptr, true);
+    StageTranslators traps;
+    traps.pixel = [](std::span<const uint8_t>, std::span<const uint32_t>, uint32_t) -> LatteStage {
+        throw std::logic_error("normal PS translation");
+    };
+    probe.set_stage_translators(traps);
+    auto misses = [&](LatteShaderInput input) {
+        try {
+            probe.build(input, content_key(input, stamp));
+        } catch (const std::logic_error& e) {
+            return std::string_view(e.what()) == "normal PS translation";
+        }
+        return false;
+    };
+    test::require(probe.prewarm({}, 1).built == 1 && misses(changed), "default off");
+    setenv("NWIIU_PS_STAGE_REUSE", "1", 1);
+    test::require(probe.prewarm({}, 2).built == 1, "seed from prewarm pair");
+    test::require(!misses(changed), "unused texture types reuse a prior PS");
+    int hits = 0;
+    const auto reused = probe.build(changed, changed_key, &hits);
+    const auto fresh = translate_latte(changed);
+    test::require(hits == 2 && reused.fragment_spirv == fresh.fragment_spirv &&
+                      reused.ps_sampler_slots == fresh.ps_sampler_slots &&
+                      reused.fragment_uniform_blocks == fresh.fragment_uniform_blocks &&
+                      reused.fragment_fetch_blocks == fresh.fragment_fetch_blocks,
+                  "irrelevant bits reuse the exact translated pixel stage");
+    for (uint32_t bit : {1u << 15, 1u << 31, (1u << 15) | (1u << 31)}) {
+        auto other = changed;
+        other.ps_cube_mask |= bit;
+        test::require(misses(other), "reached cube, array and volume changes must translate");
+    }
+    f.ps_regs[2] ^= 1u << 8;
+    test::require(misses(changed), "SPI change must translate");
+    f.ps_regs[2] ^= 1u << 8;
+    f.ps[16] ^= 1;
+    test::require(misses(changed), "program change must translate");
+    f.ps[16] ^= 1;
+    LatteTranslation check;
+    test::require(!probe.load_hit(changed, check), "read-only reuse never stores an alias");
+    const auto stored = writer.translate(changed);
+    test::require(stored.cache_key == std::array<uint64_t, 2>{changed_key.lo, changed_key.hi} &&
+                      probe.load_hit(changed, check), "writable pair keeps the requested key");
+    // Delete only the synthetic candidate file. The hint cannot bypass disk validation.
+    std::filesystem::remove(tmp.path() / "tr" / (content_key(source, stamp).hex() + ".nwtr"));
+    test::require(misses(changed), "absent candidate falls back to translation");
+    unsetenv("NWIIU_PS_STAGE_REUSE");
+    unsetenv("NWIIU_RASTER_STATE");
+    latte_set_tex_array_for_test(-1);
+}
+
 void test_prewarm_replays_journal() {
     test::TempDir tmp;
     ShaderCache cache(tmp.path(), "s", &stub_translate);
@@ -668,6 +779,18 @@ void test_sample_c_filter_keys() {
     test::require(!(content == content_key(f.input(), "s")) &&
                       !(stage == ps_stage_key(ps, "s")) && !(id == ps_stage_id(ps)),
                   "filtered shadow uniforms must not reuse the single-compare shader");
+    const auto filtered = content_key(f.input(), "s");
+    const auto filtered_stage = ps_stage_key(ps, "s");
+    const auto filtered_id = ps_stage_id(ps);
+    setenv("NWIIU_TEX_SAMPLE_C", "3", 1);
+    test::require(!(filtered == content_key(f.input(), "s")) &&
+                      !(filtered_stage == ps_stage_key(ps, "s")) &&
+                      !(filtered_id == ps_stage_id(ps)),
+                  "border-aware filtering has distinct shader keys");
+    setenv("NWIIU_TEX_SAMPLE_C", "2", 1);
+    test::require(filtered == content_key(f.input(), "s") &&
+                      filtered_stage == ps_stage_key(ps, "s") && filtered_id == ps_stage_id(ps),
+                  "mode 2 keys survive a border filtering test");
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }
 
@@ -896,7 +1019,9 @@ int main() {
     test_corrupted_entry_recovery();
     test_journal_roundtrip_and_recovery();
     test_prewarm_replays_journal();
+    test_prewarm_rgba8_views();
     test_prewarm_rekeys_records_after_a_gate_change();
+    test_reuse_pixel_stages();
     test_progress_state_machine();
     return 0;
 }

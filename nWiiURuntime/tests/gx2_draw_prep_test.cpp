@@ -799,6 +799,26 @@ void test_stream_cache_lru_matches_scan() {
 }
 }  // namespace
 
+static void test_instance_stream_rewrite() {
+    FakeMem mem;
+    mem.randomise(1);
+    const StreamKey k{0x1000, 0, 8, 35, 2, 0, 0, 3, 40, 0};
+    for (bool fast : {false, true}) {
+        StreamCache cache;
+        const auto sig = [&](bool fresh) {
+            return fast ? cache.span_signature(mem, k, 7, fresh) : raw_stream_signature(mem, k);
+        };
+        const auto original = sig(true);
+        cache.insert(k, std::vector<uint8_t>(640, 1), original, 7);
+        const auto first = cache.find_shared(k, 7, sig);
+        test::require(first && first->front() == 1, "unchanged constant input is shared");
+        mem.b[0x1008] ^= 0x5A;
+        test::require(!cache.find_shared(k, 7, sig), "same-swap rewritten instance is decoded again");
+        test::require(sig(cache.is_dynamic(k)) != original, "prepared input sees the new instance");
+        test::require(first->front() == 1, "previous draw retains its original bytes");
+    }
+}
+
 static void test_stream_cache_dynamic_reverify() {
     FakeMem mem;
     mem.randomise(2);
@@ -1360,6 +1380,7 @@ int main() {
     test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
     test_int_bits_matches_legacy_vtx_int();
+    test_instance_stream_rewrite();
     test_stream_cache_dynamic_reverify();
     test_translation_cap();
     test_memo_get_capped();
