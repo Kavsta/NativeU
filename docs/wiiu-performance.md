@@ -33,7 +33,9 @@ On 17 December 2026, the USA v16 game with the extracted v288 update completed t
 
 #### Focused Splatoon benchmarks
 
-On 18 December 2026, the shared runtime averaged **57.76 FPS** during the balloon lesson’s firing sequence and **29.92 FPS** in the stationary Plaza view. These short offline tests used experimental settings. Sustained 60 FPS gameplay remains unverified.
+The [five-run follow-up](splatoon-firing.md) documents the moving-fire regression, refresh timing and remaining work. The following table preserves the original comparison.
+
+In the earlier 18 December 2026 comparison, the shared runtime averaged **57.76 FPS** during the balloon lesson’s firing sequence and **29.92 FPS** in the stationary Plaza view. These short offline tests used experimental settings. Sustained 60 FPS gameplay remains unverified.
 
 | Scene and swaps | Earlier FPS | Updated FPS | Earlier p95 (ms) | Updated p95 (ms) | Updated p99 (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -51,6 +53,14 @@ The comparison includes several runtime changes. Queued diagnostic output, absol
 **Loading can still hitch.** The first Plaza run built four additional pipelines before the crossing and recorded a 1,638 ms frame. A repeat prepared all 5,633 previous entries but encountered eleven more pipelines and a 972 ms frame while loading. That repeat averaged 29.98 FPS crossing and 29.87 FPS stationary. The longest frame in the tutorial run was 401 ms before the measured scenes, with zero live shader builds throughout that run.
 
 To compare the same configuration, combine the [renderer settings](#reproducing-the-renderer-configuration) with the [projectile settings](#projectile-direction). Use `NWIIU_SPLIT_IDLE_SLEEP=1`, `NWIIU_FRAME_LOG_ASYNC=1` and `NWIIU_FRAME_TIMES=2`. These tests enabled scan timing only in the Plaza on both builds. Keep separate copies of the same save and shader cache and compare matching focused intervals.
+
+#### Follow-up on firing and first-use shaders
+
+The optional generic threaded fast preset now enables `NWIIU_METAL_PARALLEL_STAGES=1`. On a live Metal miss it can create the two shader stages concurrently and waits for both before pipeline creation. Set it to `0` for a serial comparison. Background compilation and pipeline journal replay keep their own scheduling. The shader translator retains compiler state after the first stage miss. Across four Plaza pairs translated three times each, the median fell from 96.23 to 8.96 ms. All 12 pairs matched both reference SPIR-V stages.
+
+In a separate test of four expensive Plaza records, fresh Metal pipelines averaged 247 ms in parallel and 275 ms serial after startup. Repeating the identical warm inputs took 1.6–6.3 ms each. The focused Plaza follow-up averaged 29.97 FPS in both windows. New shaders still caused a 1,280 ms loading frame before the crossing.
+
+For the 600-frame firing window, the same binary recorded 56.29, 59.45, 56.37 and 54.31 FPS with `NWIIU_BATCH_FLUSH` set to 128, 192, 192 and 128 respectively. The larger batch size reduced render submission work, but the moving-fire result changed direction across matched pairs. The default stays at 128. Compare command counts as well as swap IDs. The same inputs produced roughly 1,126 or 1,300 commands per frame during moving fire. No firing trial compiled a shader during play.
 
 #### Reproducing the renderer configuration
 
