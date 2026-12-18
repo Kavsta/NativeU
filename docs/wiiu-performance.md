@@ -31,6 +31,27 @@ Check the actual scene and draw counts before comparing frame times. A stalled l
 
 On 17 December 2026, the USA v16 game with the extracted v288 update completed the offline tutorial on Apple silicon. Scripted GamePad input produced visible ink, squid swimming, a dash jump, a grate crossing, crate destruction and wall climbs. After the final Super Jump, ZL + ZR at the title reached the first Inkopolis News dialogue. After the SDL presentation fix, the same route advanced through News and the Plaza introduction. The level 1 Inkling walked forward and turned right across the crossing. The private save changed after the introduction. A separate process loaded a copy, skipped the tutorial and News after title confirmation, and accepted movement again. Y recentered the initially downward camera. These checks used scripted input and dummy audio. Physical motion controls, audio playback, battles and online play remain unverified.
 
+#### Focused Splatoon benchmarks
+
+On 18 December 2026, the shared runtime averaged **57.76 FPS** during the balloon lesson’s firing sequence and **29.92 FPS** in the stationary Plaza view. These short offline tests used experimental settings. Sustained 60 FPS gameplay remains unverified.
+
+| Scene and swaps | Earlier FPS | Updated FPS | Earlier p95 (ms) | Updated p95 (ms) | Updated p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Aim 2800–3139 | 53.74 | 57.88 | 32.53 | 18.35 | 33.03 |
+| Firing 3200–3799 | 50.94 | 57.76 | 31.36 | 19.80 | 31.97 |
+| Movement 3830–4100 | 51.41 | 58.01 | 33.32 | 19.23 | 31.20 |
+| Moving and firing 3980–4097 | 47.78 | 58.94 | 33.95 | 18.50 | 29.47 |
+| Plaza crossing 1550–1649 | 28.14 | 29.98 | 45.51 | 34.91 | 38.29 |
+| Plaza stationary 1850–2849 | 28.95 | 29.92 | 49.31 | 34.40 | 36.04 |
+
+Both builds used matching scripted input, a focused window, muted audio and a guest clock ratio of 1.000. Each prepared the same 5,629 pipelines. No shader compilation occurred within the measured windows. The 118 frames of moving and firing are a subset of the movement sample. The two runs submitted about 1,126 render commands per frame in that interval. Plaza crowds varied.
+
+The comparison includes several runtime changes. Queued diagnostic output, absolute wait deadlines and the optional split sleep ran together with the array clear fix. Matching the selected GPU layer removed two waits per frame totaling about 2.5 ms in three sampled Plaza intervals. During firing, 18 of 600 frames still exceeded 25 ms. Enabling snapshot descriptor sharing separately increased capture time in a trial, so it stays opt-in.
+
+**Loading can still hitch.** The first Plaza run built four additional pipelines before the crossing and recorded a 1,638 ms frame. A repeat prepared all 5,633 previous entries but encountered eleven more pipelines and a 972 ms frame while loading. That repeat averaged 29.98 FPS crossing and 29.87 FPS stationary. The longest frame in the tutorial run was 401 ms before the measured scenes, with zero live shader builds throughout that run.
+
+To compare the same configuration, combine the [renderer settings](#reproducing-the-renderer-configuration) with the [projectile settings](#projectile-direction). Use `NWIIU_SPLIT_IDLE_SLEEP=1`, `NWIIU_FRAME_LOG_ASYNC=1` and `NWIIU_FRAME_TIMES=2`. These tests enabled scan timing only in the Plaza on both builds. Keep separate copies of the same save and shader cache and compare matching focused intervals.
+
 #### Reproducing the renderer configuration
 
 The test used the threaded fast profile with these overrides and rendering options. Render-target readback was off. The run used a private save, dummy audio and scripted input. The settings were tested together. These overrides describe the first successful Plaza run. The shadow border and pixel reuse trials below are optional.

@@ -2,7 +2,7 @@
 
 [WiiURecompMac](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 17 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 18 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
@@ -24,7 +24,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | **Mario Party 10** · USA · `WUP-P-ABAE` | Gameplay | Virtual Wii Remote input worked in Mushroom Park. A replay verified the dice roll, train movement, Mini Star pickup and handoff to the CPU. Loading hitches and dips below 60 FPS remain. Full matches and the complete minigame roster remain unverified. |
 | **Nintendo Land** · USA v32 | Gameplay | Scripted touch input cleared two gates in Yoshi’s Fruit Cart. [Follow-up tests](nintendo-land.md#graphics-and-pipeline-verification) verified the Mii faces and measured **59.65 FPS** in a Gate 1 sample. The plaza and picker ran more slowly. Hitches and jagged shadows remain. Other attractions are unverified. |
 | **[Paper Mario: Color Splash](https://github.com/Kavsta/SplashComp)** · EU v0 | Gameplay · separate build | [SplashComp](https://github.com/Kavsta/SplashComp) reached the world map, Port Prisma and a Ruddy Road card battle. A full playthrough remains unverified. |
-| **Splatoon** · USA v288 | Offline Plaza control verified | USA v16 with the [v288 update](dual-native-build.md) and [experimental Metal settings](wiiu-performance.md#splatoon-usa-v288). Ink, swimming, wall climbs, crates, the final Super Jump, News and saved Plaza movement worked. Y recentered the camera after reload. Rendering and pacing issues remain. Battles, audio playback and online play are unverified. |
+| **Splatoon** · USA v288 | Offline Plaza control verified | USA v16 with the [v288 update](dual-native-build.md) and [experimental Metal settings](wiiu-performance.md#splatoon-usa-v288). Ink, swimming, wall climbs, crates, the final Super Jump, News and saved Plaza movement worked. Y recentered the camera after reload. [Focused samples](wiiu-performance.md#focused-splatoon-benchmarks) averaged **57.76 FPS** firing and **29.92 FPS** stationary in the Plaza. Visual defects, frame drops and loading hitches remain. Battles, audio playback and online play are unverified. |
 | **The Legend of Zelda: The Wind Waker HD** · EU v0 | Opening | The profile author reached the Outset opening, HUD and initial control. Some text shows placeholder glyphs. Leaving the house remains unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · EU v81 | Opening | The profile author reached controller selection, name entry and the opening cutscene. Some tall grass is missing. |
 | **The Legend of Zelda: Twilight Princess HD** · USA v81 | **Playable** | [Opening through Ordon Spring](games/tphd-bringup.md). Scripted Pro Controller input moved Link, rotated the camera, opened items and started dialogue. Sampled gameplay ran near the native 30 FPS target on M4. Ordon Village entry, save reload and later progression remain unverified. |
