@@ -24,6 +24,25 @@ void test_bound_block_reads_the_guest_words() {
                   "vec4 2 of block 7 is read from address + 32");
 }
 
+void test_bulk_reader_respects_bounds() {
+    Blocks blocks{};
+    blocks[2] = {true, 0x2100, 32};
+    unsigned calls = 0;
+    const auto copy = [&](uint32_t address, std::span<uint32_t> words) {
+        ++calls;
+        test::require(address == 0x2110 && words.size() == 4, "one complete vec4");
+        for (uint32_t i = 0; i < 4; ++i) words[i] = fake_read(address + i * 4);
+    };
+    using nwii::runtime::load_uniform_vector;
+    test::require(load_uniform_vector(blocks, {2, 1}, copy) ==
+                      read_uniform_vector(blocks, {2, 1}, fake_read),
+                  "vector and scalar paths agree");
+    const std::array<uint32_t, 4> zero{};
+    test::require(load_uniform_vector(blocks, {2, 2}, copy) == zero &&
+                      load_uniform_vector(blocks, {3, 0}, copy) == zero && calls == 1,
+                  "neither unbound nor out-of-range reads invoke the bulk reader");
+}
+
 void test_unbound_block_reads_as_zero() {
     // the Color Splash movie shader reads kcache bank 0 while only block 7 is
     // bound: this used to abort the GPU draw ("pixel GX2 uniform block=0").
@@ -88,6 +107,7 @@ void test_oor_read_gate_reads_memory_past_the_size() {
 
 int main() {
     test_bound_block_reads_the_guest_words();
+    test_bulk_reader_respects_bounds();
     test_unbound_block_reads_as_zero();
     test_out_of_range_vector_reads_as_zero();
     test_tiny_and_invalid_blocks_read_as_zero();

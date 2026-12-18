@@ -36,10 +36,10 @@ inline bool ub_oor_read_enabled() {
     return o >= 0 ? o != 0 : env_on;
 }
 
-template <typename ReadWord>
-std::array<uint32_t, 4> read_uniform_vector(
+template <typename ReadVector>
+std::array<uint32_t, 4> load_uniform_vector(
     std::span<const Gx2UniformBlockState> blocks, LatteUniformBlockRef ref,
-    ReadWord&& read32) {
+    ReadVector&& read4) {
     std::array<uint32_t, 4> value{};
     if (ref.block >= blocks.size() || !blocks[ref.block].valid) {
         return value;
@@ -53,10 +53,18 @@ std::array<uint32_t, 4> read_uniform_vector(
         return value;
     }
     const uint32_t address = block.address + ref.vector * 16;
-    for (uint32_t component = 0; component < 4; ++component) {
-        value[component] = read32(address + component * 4);
-    }
+    read4(address, value);
     return value;
+}
+
+template <typename ReadWord>
+std::array<uint32_t, 4> read_uniform_vector(
+    std::span<const Gx2UniformBlockState> blocks, LatteUniformBlockRef ref,
+    ReadWord&& read32) {
+    return load_uniform_vector(blocks, ref, [&](uint32_t address, auto& value) {
+        for (uint32_t component = 0; component < 4; ++component)
+            value[component] = read32(address + component * 4);
+    });
 }
 
 }  // namespace nwii::runtime

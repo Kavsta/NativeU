@@ -392,6 +392,14 @@ void check_live_overlay() {
     RenderMemory view(memory);
     const rthread::SnapView snap(ranges.data(), ranges.size(), arena.base());
     view.overlay(&snap);
+    test::require(view.captured_span(0x30100, 0x40) == to &&
+                      view.captured_span(0x30108, 0x38) == to + 8 &&
+                      !view.captured_span(0x30100, 0x41) &&
+                      !view.captured_span(0x300F0, 0x20) &&
+                      !view.captured_span(0x30180, 4) &&
+                      !view.captured_span(0x30100, 0) &&
+                      !view.captured_span(0xFFFFFFFC, 8),
+                  "bulk reads require a complete, non-wrapping command copy");
     test::require(view.read32(0x30104, 0) == 0x01000104u, "read32 from the copy");
     test::require(view.read16(0x30106, 0) == 0x0104u, "read16 from the copy");
     test::require(view.read8(0x30107, 0) == 0x04u, "read8 from the copy");
@@ -445,6 +453,8 @@ void check_read_check() {
     check.begin(&shadow, kinds.data());
     view.overlay(&snap);
     view.check(&check);
+    test::require(!view.captured_span(0x30100, 0x40),
+                  "verification preserves the scalar read stream");
     test::require(view.read32(0x30104, 0) == 0x01000104u, "checked read32 returns the copy");
     test::require(view.read16(0x30106, 0) == 0x0104u && view.read8(0x30107, 0) == 0x04u,
                   "checked read16 / read8");

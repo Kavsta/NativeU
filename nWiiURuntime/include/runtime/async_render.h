@@ -344,6 +344,14 @@ public:
     // reported (bytes as returned, served by the copies or not); nullptr = off.
     void check(rthread::ReadCheck* c) { check_ = c; }
 
+    // Borrow only a complete range from the current immutable command.
+    // During verification retain the original individual read reports.
+    const uint8_t* captured_span(uint32_t address, uint32_t bytes) const {
+        if (!overlay_ || check_ || !bytes || uint64_t{address} + bytes > 0x100000000ull)
+            return nullptr;
+        return overlay_->find(address, bytes);
+    }
+
     uint8_t read8(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
             const uint8_t* p = overlay_->find(address, 1);

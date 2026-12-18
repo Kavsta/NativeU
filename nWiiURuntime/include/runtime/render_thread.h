@@ -147,7 +147,7 @@ public:
     T& begin() {
         const uint64_t head = head_.load(std::memory_order_relaxed);
         if (head - tail_.load(std::memory_order_acquire) >= capacity()) {
-            ++full_waits_;
+            full_waits_.fetch_add(1, std::memory_order_relaxed);
             if (!wait(head - capacity() + 1)) {
                 // Failed and still full: the command is dropped, the caller
                 // gets a private slot so it never touches one in use.
@@ -217,7 +217,7 @@ public:
     // Waits for a command, an interrupt() or the deadline.
     Wake wait_work(std::chrono::steady_clock::time_point deadline) {
         for (uint32_t i = 0;; ++i) {
-            if (interrupt_.exchange(false, std::memory_order_seq_cst))
+            if (take_interrupt())
                 return Wake::interrupted;
             if (tail_.load(std::memory_order_relaxed) !=
                 head_.load(std::memory_order_seq_cst))
@@ -234,7 +234,7 @@ public:
                        head_.load(std::memory_order_seq_cst);
         });
         consumer_parked_.store(false, std::memory_order_seq_cst);
-        if (interrupt_.exchange(false, std::memory_order_seq_cst))
+        if (take_interrupt())
             return Wake::interrupted;
         return woke ? Wake::work : Wake::timeout;
     }
@@ -243,7 +243,10 @@ public:
     // Consumer, between commands (NWIIU_RENDER_THREAD_YIELD): true once for a
     // pending interrupt(), which then no longer wakes the next wait_work().
     bool take_interrupt() {
-        return interrupt_.exchange(false, std::memory_order_seq_cst);
+        // The idle spin loop polls this on every iteration. An exchange
+        // would request exclusive ownership even when there is no interrupt.
+        return interrupt_.load(std::memory_order_seq_cst) &&
+               interrupt_.exchange(false, std::memory_order_seq_cst);
     }
     // Makes the consumer's wait_work() return Wake::interrupted once.
     void interrupt() {
@@ -260,7 +263,8 @@ public:
     bool failed() const { return failed_.load(std::memory_order_acquire); }
 
     Stats stats() const {
-        return {full_waits_, producer_parks_.load(), consumer_parks_.load(),
+        return {full_waits_.load(std::memory_order_relaxed),
+                producer_parks_.load(), consumer_parks_.load(),
                 max_depth_.load(std::memory_order_relaxed)};
     }
     void reset_max_depth() { max_depth_.store(0, std::memory_order_relaxed); }
@@ -269,14 +273,15 @@ private:
     std::unique_ptr<T[]> slots_;
     size_t mask_{};
     uint32_t spin_{};
-    alignas(64) std::atomic<uint64_t> head_{0};  // submitted (producer writes)
-    alignas(64) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
-    alignas(64) std::atomic<bool> consumer_parked_{false};
+    // Keep the two publishers on separate cache lines on Apple silicon.
+    alignas(128) std::atomic<uint64_t> head_{0};  // submitted (producer writes)
+    alignas(128) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
+    alignas(128) std::atomic<bool> consumer_parked_{false};
     std::atomic<bool> producer_waiting_{false};
     std::atomic<bool> interrupt_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> max_depth_{0};
-    uint64_t full_waits_{};  // producer only
+    std::atomic<uint64_t> full_waits_{0};  // written by producer, sampled by consumer
     std::unique_ptr<T> overflow_;  // producer only
     bool dropping_{};              // producer only
     std::atomic<uint64_t> producer_parks_{0};

@@ -534,6 +534,20 @@ private:
         return mem_.read32(address, 0);
     }
     Surface surface(uint32_t descriptor, bool texture = true) const {
+        // A GX2 surface reads eight or nine words of the same queued
+        // descriptor. Resolve its range once while the command owns it.
+        // Bound and per-operation copies still have precedence over it.
+        if (!texture_view_ && !desc_overlay_) {
+            if (const auto* data = mem_.captured_span(descriptor, texture ? 0x88 : 0x40)) {
+                const auto word = [data](size_t offset) -> uint32_t {
+                    const auto* p = data + offset;
+                    return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+                           (uint32_t{p[2]} << 8) | p[3];
+                };
+                return {word(0x04), word(0x08), word(0x14), word(0x20), word(0x24),
+                        word(0x30), word(0x34), word(0x3C), texture ? word(0x84) : 0u};
+            }
+        }
         return {
             desc_read32(descriptor + 0x04),
             desc_read32(descriptor + 0x08),
@@ -2173,12 +2187,12 @@ private:
         // the timing fields change every swap: print only when a count moved
         if (swap_count_ % 60 == 0 && !tex_preload_stats_.same_counts(tex_preload_logged_)) {
             tex_preload_logged_ = tex_preload_stats_;
-            std::fprintf(stderr, "%s\n",
-                         tex_preload_stats_
-                             .line(swap_count_, tex_preload_pool_ ? tex_preload_pool_->pending() : 0,
-                                   tex_preload_adopted_.size(), tex_preload_list().size(),
-                                   tex_preload_list().failed_flushes())
-                             .c_str());
+            framelog::print("%s\n",
+                            tex_preload_stats_
+                                .line(swap_count_, tex_preload_pool_ ? tex_preload_pool_->pending() : 0,
+                                      tex_preload_adopted_.size(), tex_preload_list().size(),
+                                      tex_preload_list().failed_flushes())
+                                .c_str());
         }
     }
 
@@ -3360,6 +3374,19 @@ private:
                            fetch_blocks.size() * kLatteFetchBlockVectors * 4 + suffix_words);
         }
         values.insert(values.end(), registers.begin(), registers.end());
+        // Each SDL_Swap32(read32(...)) restores the guest byte order on
+        // little-endian hosts. Only a complete immutable span can bypass
+        // the scalar path, including its per-word live fallback and audit.
+        const auto upload = [this](uint32_t address, std::span<uint32_t> out) {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (const auto* bytes = mem_.captured_span(address, out.size_bytes())) {
+                    std::memcpy(out.data(), bytes, out.size_bytes());
+                    return;
+                }
+            }
+            for (size_t i = 0; i < out.size(); ++i)
+                out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
+        };
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
@@ -3367,10 +3394,7 @@ private:
                 if (block < blocks.size() && blocks[block].valid) {
                     const uint32_t words = std::min<uint32_t>(
                         blocks[block].size / 4, kLatteFetchBlockVectors * 4);
-                    for (uint32_t i = 0; i < words; ++i) {
-                        values[first + i] = SDL_Swap32(mem_.read32(
-                            blocks[block].address + i * 4, 0));
-                    }
+                    upload(blocks[block].address, std::span(values).subspan(first, words));
                 }
             }
         };
@@ -3383,11 +3407,7 @@ private:
         for (const auto ref : refs) {
             // unbound / out-of-range uniform blocks read as zero (hardware and
             // Cemu behaviour); never a reason to fall back off the GPU path.
-            const auto vec = read_uniform_vector(
-                blocks, ref, [this](uint32_t address) {
-                    return static_cast<uint32_t>(
-                        SDL_Swap32(mem_.read32(address, 0)));
-                });
+            const auto vec = load_uniform_vector(blocks, ref, upload);
             values.insert(values.end(), vec.begin(), vec.end());
         }
         append_fetch_blocks();
@@ -9856,7 +9876,13 @@ private:
     // synchronous path, only on the render thread.
     bool snapshot_async() const { return async_ && !live_; }
 
+    struct SnapshotBatch {
+        std::array<uint64_t, 5> bytes{}, ranges{};
+        uint64_t ns{}, narrowed{}, unplanned{}, skipped{}, skipped_bytes{};
+    };
+
     struct LiveCommand {
+        SnapshotBatch snapshot_stats;  // used only on swap tickets
         Gx2Event event{};
         bool surface{};   // ordered surface request (op), not a GX2 event
         bool surface_async{};  // stage 2b: queued without a wait (predicted handled)
@@ -9978,12 +10004,12 @@ private:
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             const auto start = std::chrono::steady_clock::now();
             live_snap_capture(command, event, state);
-            live_snap_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                        std::chrono::steady_clock::now() - start).count(),
-                                    std::memory_order_relaxed);
+            snap_batch_.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count();
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
+            if (live_snap_) command.snapshot_stats = std::exchange(snap_batch_, {});
             if (live_desc_) live_desc_end_frame();
             command.invalidates = gx2_.take_texture_invalidates();
             command.recheck = gx2_.take_texture_recheck();
@@ -9995,7 +10021,6 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
-        live_commands_.fetch_add(1, std::memory_order_relaxed);
         if (live_serial_) live_wait(ticket, rthread::kFenceSerial);
     }
 
@@ -10047,8 +10072,6 @@ private:
     // synchronous renderer would read at this point.
     void live_snap_capture(LiveCommand& command, Gx2Event event, const Gx2State& state) {
         const uint64_t ticket = live_ring_->submitted() + 1;
-        std::array<uint64_t, 5> bytes{};
-        std::array<uint64_t, 5> ranges{};
         auto& plan = live_snap_plan_;
         plan.clear();
         // stage 2e: descriptors from the shared, content-checked slots
@@ -10092,15 +10115,21 @@ private:
             }
             for (auto& r : plan) {
                 try {
-                    image_.memory.read_bytes(
-                        r.address, std::span<uint8_t>(to + r.at, static_cast<size_t>(r.size)), 0);
+                    auto& memory = image_.memory;
+                    auto* dest = to + r.at;
+                    const auto size = static_cast<uint32_t>(r.size);
+                    const auto* src = memory.region_span<true, false>(r.address, size);
+                    if (!src) memory.read_bytes(r.address, {dest, size}, 0);
+                    else if (size == 0x9C) std::memcpy(dest, src, 0x9C);
+                    else if (size == 0x0C) std::memcpy(dest, src, 0x0C);
+                    else std::memcpy(dest, src, size);
                 } catch (...) {
                     r.size = 0;  // unmapped: the renderer meets the fault live, as before
                     continue;
                 }
                 command.snaps.push_back({r.address, static_cast<uint32_t>(r.size), offset + r.at});
-                bytes[r.kind] += r.size;
-                ++ranges[r.kind];
+                snap_batch_.bytes[r.kind] += r.size;
+                ++snap_batch_.ranges[r.kind];
             }
             return to;
         };
@@ -10116,20 +10145,16 @@ private:
             if (use != nullptr) {
                 live_snap_narrow(command, state, *use, add, flush);
                 command.use_content = use->content;
-                ++live_snap_narrowed_;
+                ++snap_batch_.narrowed;
             } else {
                 live_snap_full(state, add, live_snap_vtx_max_);
                 flush();
-                live_snap_unplanned_ += live_snap_level_ >= 2;
+                snap_batch_.unplanned += live_snap_level_ >= 2;
             }
         } else {
             flush();
         }
         plan.clear();
-        for (size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] != 0) live_snap_bytes_[i].fetch_add(bytes[i], std::memory_order_relaxed);
-            if (ranges[i] != 0) live_snap_range_n_[i].fetch_add(ranges[i], std::memory_order_relaxed);
-        }
     }
 
     // Stage 2e (rthread::DescCache): serve one descriptor range of a command
@@ -10211,8 +10236,8 @@ private:
         for (const auto& b : state.attribute_buffers) {
             if (!b.valid || b.size == 0) continue;
             if (b.size > vtx_max) {
-                live_snap_vtx_skipped_.fetch_add(1, std::memory_order_relaxed);
-                live_snap_vtx_skipped_bytes_.fetch_add(b.size, std::memory_order_relaxed);
+                ++snap_batch_.skipped;
+                snap_batch_.skipped_bytes += b.size;
                 continue;  // too large to copy per draw: read live
             }
             add(4, b.address, b.size);
@@ -10290,8 +10315,8 @@ private:
         rthread::plan_vertices(state, use, options, range,
             [&](uint32_t kind, uint32_t address, uint64_t size) {
                 if (size > live_snap_vtx_max_) {
-                    live_snap_vtx_skipped_.fetch_add(1, std::memory_order_relaxed);
-                    live_snap_vtx_skipped_bytes_.fetch_add(size, std::memory_order_relaxed);
+                    ++snap_batch_.skipped;
+                    snap_batch_.skipped_bytes += size;
                     return;
                 }
                 add(kind, address, size);
@@ -10416,7 +10441,6 @@ private:
         command.verified = false;
         command.op = op;
         const uint64_t ticket = live_ring_->commit();
-        live_commands_.fetch_add(1, std::memory_order_relaxed);
         if (queue_async) {
             live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
             return true;
@@ -10544,9 +10568,24 @@ private:
                 const uint64_t busy = static_cast<uint64_t>(
                     std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now() - start).count());
+                ++live_commands_;
                 live_busy_ns_ += busy;
                 live_busy_total_ns_.fetch_add(busy, std::memory_order_relaxed);  // csgpu FTR
                 live_cmds_total_.fetch_add(1, std::memory_order_relaxed);
+            }
+            // Consume before releasing the ring slot. Frames queued ahead
+            // cannot contribute to the previous 300-swap reporting window.
+            if (swap && live_snap_) {
+                const auto& stats = command->snapshot_stats;
+                for (size_t i = 0; i < stats.bytes.size(); ++i) {
+                    snap_totals_.bytes[i] += stats.bytes[i];
+                    snap_totals_.ranges[i] += stats.ranges[i];
+                }
+                snap_totals_.ns += stats.ns;
+                snap_totals_.narrowed += stats.narrowed;
+                snap_totals_.unplanned += stats.unplanned;
+                snap_totals_.skipped += stats.skipped;
+                snap_totals_.skipped_bytes += stats.skipped_bytes;
             }
             live_ring_->complete();
             if (swap && ++live_swaps_ % 300 == 0) live_stats();
@@ -10590,6 +10629,7 @@ private:
             fences += text;
         }
         if (live_snap_) {
+            const auto totals = std::exchange(snap_totals_, {});
             // stage 2c copies per frame: KB per class, vertex buffers left
             // live for size, ranges that did not fit the arena (total)
             static constexpr std::array<const char*, 5> kSnapNames{
@@ -10598,28 +10638,28 @@ private:
             for (size_t i = 0; i < kSnapNames.size(); ++i) {
                 char text[64];
                 std::snprintf(text, sizeof text, " %s=%.1f", kSnapNames[i],
-                              live_snap_bytes_[i].exchange(0) / 300.0 / 1024.0);
+                              totals.bytes[i] / 300.0 / 1024.0);
                 fences += text;
             }
             char text[320];
             std::snprintf(text, sizeof text,
                           " copy_ms=%.3f vtx_live=%.1f/%.1fKB overflow_total=%llu ranges(per frame):",
-                          live_snap_ns_.exchange(0) / 300.0 / 1e6,
-                          live_snap_vtx_skipped_.exchange(0) / 300.0,
-                          live_snap_vtx_skipped_bytes_.exchange(0) / 300.0 / 1024.0,
+                          totals.ns / 300.0 / 1e6,
+                          totals.skipped / 300.0,
+                          totals.skipped_bytes / 300.0 / 1024.0,
                           static_cast<unsigned long long>(live_snap_overflow_.load()));
             fences += text;
             for (size_t i = 0; i < kSnapNames.size(); ++i) {
                 std::snprintf(text, sizeof text, " %s=%.0f", kSnapNames[i],
-                              live_snap_range_n_[i].exchange(0) / 300.0);
+                              totals.ranges[i] / 300.0);
                 fences += text;
             }
             if (live_snap_level_ >= 2) {
                 // stage 2d: draws planned from a published DrawUse vs copied
                 // as stage 2c (pair not yet translated / software path), uses
                 // whose content key no longer matched at execute (total)
-                const uint64_t narrowed = live_snap_narrowed_.exchange(0);
-                const uint64_t unplanned = live_snap_unplanned_.exchange(0);
+                const uint64_t narrowed = totals.narrowed;
+                const uint64_t unplanned = totals.unplanned;
                 std::snprintf(text, sizeof text,
                               " planned=%.1f%% unplanned=%.1f use_stale_total=%llu uses=%zu",
                               narrowed + unplanned == 0
@@ -10715,7 +10755,7 @@ private:
         framelog::print("RT-STATS swap=%llu cmds=%.0f busy_ms=%.2f fences(n/ms per frame):%s "
                      "depth_max=%llu full=%llu parks_guest=%llu parks_render=%llu%s\n",
                      static_cast<unsigned long long>(swap_count_),
-                     live_commands_.exchange(0) / 300.0, live_busy_ns_ / 300.0 / 1e6,
+                     std::exchange(live_commands_, 0) / 300.0, live_busy_ns_ / 300.0 / 1e6,
                      fences.c_str(), static_cast<unsigned long long>(ring.max_depth),
                      static_cast<unsigned long long>(ring.full_waits),
                      static_cast<unsigned long long>(ring.producer_parks),
@@ -10737,12 +10777,11 @@ private:
     std::atomic<uint64_t> live_surface_async_n_{};
     std::atomic<uint64_t> live_clear_no_fill_{};
     const std::array<Gx2DescriptorCopy, 2>* desc_overlay_{};  // render thread only
-    std::atomic<uint64_t> live_commands_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_n_{};
     std::array<std::atomic<uint64_t>, 4> live_surface_n_{};
     std::array<std::atomic<uint64_t>, 4> live_surface_yes_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_ns_{};
-    uint64_t live_busy_ns_{}, live_swaps_{};   // render thread only
+    alignas(128) uint64_t live_busy_ns_{}, live_swaps_{}, live_commands_{};  // render thread only
     // csgpu NWIIU_FRAME_TRACE: monotonic totals for the per-frame FTR line
     std::atomic<uint64_t> live_busy_total_ns_{}, live_cmds_total_{}, live_fence_total_ns_{};
     uint64_t last_swap_ns_{};
@@ -10752,9 +10791,9 @@ private:
     std::unique_ptr<rthread::SnapArena> live_snap_;
     std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only
     uint32_t live_snap_vtx_max_{1u << 20};
-    std::array<std::atomic<uint64_t>, 5> live_snap_bytes_{};
-    std::atomic<uint64_t> live_snap_vtx_skipped_{}, live_snap_vtx_skipped_bytes_{};
-    std::atomic<uint64_t> live_snap_overflow_{}, live_snap_ns_{};
+    alignas(128) SnapshotBatch snap_batch_{};  // guest thread only
+    alignas(128) SnapshotBatch snap_totals_{};  // render thread only
+    std::atomic<uint64_t> live_snap_overflow_{};
     // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): guest thread only
     std::unique_ptr<rthread::DescCache> live_desc_;
     std::array<std::atomic<uint64_t>, 4> live_desc_n_{};  // hit, fill, rewrite, miss
@@ -10768,8 +10807,6 @@ private:
     struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; };
     std::unordered_map<rthread::UseTable::Key, LiveUseSeen, rthread::UseTable::KeyHash>
         live_use_seen_;                         // render thread only
-    std::atomic<uint64_t> live_snap_narrowed_{}, live_snap_unplanned_{};
-    std::array<std::atomic<uint64_t>, 5> live_snap_range_n_{};
     std::vector<LivePlanned> live_snap_plan_;   // guest thread only
     std::atomic<uint64_t> live_use_stale_{};
     std::vector<uint32_t> live_snap_index_scratch_;  // guest thread only

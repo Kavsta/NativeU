@@ -2918,9 +2918,9 @@ void Gx2Runtime::sampler_value_census(uint32_t pc) {
     }
 }
 
-void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
+void Gx2Runtime::reserve_display_list_replay(RecordedDisplayList& list, uint32_t address,
+                                            uint32_t pc,
                                             bool transient_indices) {
-    auto& list = recorded_display_lists_.at(address);
     list.last_used = state_.swap_count;
     flush_replay_quarantine(false);  // csrender F5
     const uint32_t payload_size = transient_indices
@@ -3197,10 +3197,11 @@ void Gx2Runtime::apply_prepared_command(
 }
 
 void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
-                                     uint32_t pc) {
-    const auto found = recorded_display_lists_.find(address);
-    if (found == recorded_display_lists_.end()) {
-        return;
+                                     uint32_t pc, RecordedDisplayList* list) {
+    if (!list) {
+        const auto found = recorded_display_lists_.find(address);
+        if (found == recorded_display_lists_.end()) return;
+        list = &found->second;
     }
     // hitch2 NWIIU_DL_SLOW: phase split of a slow replay (default off).
     static const double slow_ms = dlslow::parse_threshold_ms(
@@ -3263,7 +3264,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     constexpr uint32_t kIndexScratchBytes = 16u << 20;
     const uint32_t scratch_start = index_scratch_cursor_;
     const uint32_t scratch_size =
-        (found->second.max_index_size + 15) & ~uint32_t{15};
+        (list->max_index_size + 15) & ~uint32_t{15};
     // csrender: the shared index scratch is rewritten by the next replay,
     // which a live-read render thread could still be reading.
     const bool transient_indices = transient_indices_ && !render_live_ &&
@@ -3283,18 +3284,18 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         std::vector<uint32_t>& lists;
         ~ActiveReplay() { lists.pop_back(); }
     } active_replay{active_replay_lists_};
-    if (found->second.live_barrier != 0) {
+    if (list->live_barrier != 0) {
         // csrender F4: re-recorded over its own replay block.
         if (render_live_)
-            live_wait_(found->second.live_barrier, rthread::kFenceListRerecord);
-        found->second.live_barrier = 0;
+            live_wait_(list->live_barrier, rthread::kFenceListRerecord);
+        list->live_barrier = 0;
     }
-    reserve_display_list_replay(address, pc, transient_indices);
+    reserve_display_list_replay(*list, address, pc, transient_indices);
     if (slow.on) slow.pre_ns = SlowDiag::since(slow.t0);
-    found->second.last_used = state_.swap_count;
+    list->last_used = state_.swap_count;
     ++stat_lists_replayed_;
-    stat_replays_older_ += found->second.recorded_swap != state_.swap_count;
-    const auto& display_list = found->second;
+    stat_replays_older_ += list->recorded_swap != state_.swap_count;
+    const auto& display_list = *list;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
     // their parent's inclusive time but are subtracted from its self time.
     struct CommandTiming {
@@ -4644,13 +4645,16 @@ runtime.register_handler(
             std::fprintf(stderr, "DLCALL address=%08X size=%u\n", cpu.gpr[3],
                          cpu.gpr[4]);
         }
-        if (recorded_display_lists_.find(cpu.gpr[3]) ==
-            recorded_display_lists_.end()) {
+        // Reuse the hit only for this call. A patched list may change the
+        // recording table, so resolve misses again after applying patches.
+        const auto found = recorded_display_lists_.find(cpu.gpr[3]);
+        auto* list = found == recorded_display_lists_.end() ? nullptr : &found->second;
+        if (!list) {
             CPUContext issue = cpu;
             apply_patched_shader_list(issue);
         }
         ++stat_display_list_calls_;
-        replay_display_list(cpu.gpr[3], cpu.gpr[4], cpu.pc);
+        replay_display_list(cpu.gpr[3], cpu.gpr[4], cpu.pc, list);
         return HleAction::return_to_lr;
     };
     runtime.register_handler("gx2", "GX2CallDisplayList", call_display_list);

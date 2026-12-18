@@ -495,10 +495,11 @@ private:
                          bool unscaled_width);
     void flush_lazy_scan_target(int index);
     static int scan_guest_lazy_level();
-    void reserve_display_list_replay(uint32_t address, uint32_t pc,
+    void reserve_display_list_replay(RecordedDisplayList& list, uint32_t address, uint32_t pc,
                                      bool transient_indices = false);
     void report_replay_arena(bool failure, uint32_t failed_list = 0);
-    void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
+    void replay_display_list(uint32_t address, uint32_t size, uint32_t pc,
+                             RecordedDisplayList* list = nullptr);
     void apply_prepared_command(PreparedCommand kind,
                                 const RecordedDisplayListCommand& recorded,
                                 uint32_t data_address, uint32_t pc);
