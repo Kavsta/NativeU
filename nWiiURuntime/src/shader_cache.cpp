@@ -6,6 +6,8 @@
 #include "runtime/env_parse.h"
 #include "runtime/gx2_format.h"
 
+#include <shaderc/shaderc.hpp>
+
 #include <algorithm>
 #include <cerrno>
 #include <atomic>
@@ -1693,6 +1695,12 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
     }
     if (!vhit || !phit) {
         progress::LiveScope live(progress::LiveKind::translate);  // counted only when a stage is translated
+        // Shaderc releases process-wide glslang state when its last compiler
+        // dies. Keep that state warm across stage and pipeline misses. Never
+        // compile through this handle: each translator keeps its own compiler
+        // and options, including on concurrent prewarm workers. A disk-only
+        // launch does not initialize shaderc.
+        [[maybe_unused]] static const shaderc::Compiler compiler_lifetime;
         if (!vhit) {
             vs = stages_.vertex(input.vs_program, input.vs_regs, inputs);
             if (!read_only_) {

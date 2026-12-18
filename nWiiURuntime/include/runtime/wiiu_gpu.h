@@ -38,6 +38,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <future>
+#include <thread>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -3061,6 +3063,30 @@ private:
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             static_cast<uint32_t>(translated.ps_sampler_slots.size()),
             0, 0, 1, 0};
+        // Live compilation can overlap the two independent Metal stages.
+        // Journal replay already fans out and must not spawn nested workers.
+        // Both sources and the device remain alive through get(). The default
+        // async policy can defer execution if a worker cannot be started.
+        static const bool parallel_metal =
+            envparse::flag(std::getenv("NWIIU_METAL_PARALLEL_STAGES"));
+        struct StageResult {
+            SDL_GPUShader* shader;
+            std::string error;
+        };
+        std::future<StageResult> pending_fragment;
+        if (metal && parallel_metal && !progress::t_replay_thread &&
+            !shader_async::on_worker_flag()) {
+            pending_fragment = std::async([this, &fragment_info, caller = std::this_thread::get_id()] {
+                // Deferred execution reuses the caller's SDL state. Only a
+                // foreign worker owns the TLS it creates for this stage.
+                struct Cleanup {
+                    bool worker;
+                    ~Cleanup() { if (worker) SDL_CleanupTLS(); }
+                } cleanup{std::this_thread::get_id() != caller};
+                auto* shader = SDL_CreateGPUShader(device_, &fragment_info);
+                return StageResult{shader, shader ? "" : SDL_GetError()};
+            });
+        }
         SDL_GPUShader* vertex = nullptr;
         if (specialized_vs) {
             auto specialized_info = vertex_info;
@@ -3069,11 +3095,17 @@ private:
             vertex = SDL_CreateGPUShader(device_, &specialized_info);
         }
         if (vertex == nullptr) vertex = SDL_CreateGPUShader(device_, &vertex_info);
-        auto* fragment = SDL_CreateGPUShader(device_, &fragment_info);
+        // Save the error before a serial or deferred call can overwrite it.
+        const std::string vertex_error = vertex ? "" : SDL_GetError();
+        const auto fragment_result = pending_fragment.valid() ? pending_fragment.get()
+            : StageResult{SDL_CreateGPUShader(device_, &fragment_info), {}};
+        auto* fragment = fragment_result.shader;
         if (vertex == nullptr || fragment == nullptr) {
-            SDL_ReleaseGPUShader(device_, vertex);
-            SDL_ReleaseGPUShader(device_, fragment);
-            fail("SDL_CreateGPUShader");
+            const std::string error = !vertex ? vertex_error :
+                (fragment_result.error.empty() ? SDL_GetError() : fragment_result.error);
+            if (vertex) SDL_ReleaseGPUShader(device_, vertex);
+            if (fragment) SDL_ReleaseGPUShader(device_, fragment);
+            throw std::runtime_error("SDL_CreateGPUShader: " + error);
         }
         std::vector<SDL_GPUVertexBufferDescription> descriptions;
         std::vector<SDL_GPUVertexAttribute> attributes;

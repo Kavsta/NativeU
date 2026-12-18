@@ -283,6 +283,8 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(threaded["NWIIU_RENDER_THREAD_YIELD"], "1")
                 self.assertEqual(threaded["NWIIU_SPLIT_IDLE_SLEEP"], "1")
                 self.assertNotIn("NWIIU_SPLIT_IDLE_SLEEP", values)
+                self.assertEqual(threaded["NWIIU_METAL_PARALLEL_STAGES"], "1")
+                self.assertNotIn("NWIIU_METAL_PARALLEL_STAGES", values)
                 self.assertNotIn("NWIIU_VSYNC_GRACE_US", threaded)
                 self.assertNotIn("NWIIU_RT_COLOR_ARRAY", threaded)
                 self.assertNotIn("NWIIU_FPS_CAP", threaded)
@@ -300,7 +302,8 @@ class NativeBuildTest(unittest.TestCase):
                                 NWIIU_STARVE_GUARD_MS="0", NWIIU_TEX_ARRAY="0", NWIIU_RT_MIP="0",
                                 NWIIU_SCAN_RGB10_TABLE="0", NWIIU_MSL_SCALAR_REGS="0",
                                 NWIIU_TEX_SIG_FAST="0", NWIIU_RENDER_THREAD_YIELD="0",
-                                NWIIU_THREADED_FAST="1", NWIIU_SCAN_ASYNC="0", NWIIU_SPLIT_IDLE_SLEEP="0")
+                                NWIIU_THREADED_FAST="1", NWIIU_SCAN_ASYNC="0",
+                                NWIIU_METAL_PARALLEL_STAGES="0", NWIIU_SPLIT_IDLE_SLEEP="0")
                 self.assertEqual(custom["NWIIU_CUBE"], "0")
                 self.assertEqual(custom["NWIIU_TEX_SNORM"], "0")
                 self.assertEqual(custom["NWIIU_RT_MIP"], "0")
@@ -312,6 +315,7 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(custom["NWIIU_SCAN_ASYNC"], "0")
                 self.assertEqual(custom["NWIIU_RENDER_THREAD_YIELD"], "0")
                 self.assertEqual(custom["NWIIU_SPLIT_IDLE_SLEEP"], "0")
+                self.assertEqual(custom["NWIIU_METAL_PARALLEL_STAGES"], "0")
                 self.assertNotIn("NWIIU_RENDER_THREAD", values)
                 self.assertEqual(custom["NWIIU_TEX_SAMPLE_C"], "1")
                 self.assertEqual(custom["NWIIU_DOT_MODIFIERS"], "0")
