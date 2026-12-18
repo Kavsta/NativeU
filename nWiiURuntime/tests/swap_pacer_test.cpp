@@ -327,8 +327,7 @@ void test_pace_deferred_for_skip() {
                   "from the skip swap on: paced");
 }
 void test_ns_to_next_vblank_and_tie_ticks() {
-    // NWIIU_PACE_VSYNC_SLEEP turns a vsync wait into a guest sleep of
-    // ticks_for_ns(ns_to_next_vblank()): both must land on the vblank grid.
+    // The relative wait remains available as a diagnostic control.
     Fake f;
     auto p = f.make();
     const int64_t t0 = f.now;
@@ -343,6 +342,41 @@ void test_ns_to_next_vblank_and_tie_ticks() {
     // 62.15 MHz timebase / 59.94 Hz = 1,036,875 ticks per vblank.
     test::require(one_vblank > 1036000 && one_vblank < 1037800, "one vblank in guest ticks at the Espresso timebase");
     test::require(tie.ticks_for_ns(0) == 0 && tie.ticks_for_ns(-5) == 0, "no ticks for non-positive durations");
+}
+void test_absolute_guest_deadlines() {
+    Fake f;
+    auto p = f.make();
+    auto tie = make_tie(f);
+    tie->start(5000);
+    f.now += 123'456;  // The clock tie and vblank grid start at different times.
+    const int64_t origin = f.now;
+    for (int i = 1; i <= 600; ++i) {
+        const auto wait = p->vsync_wait();
+        test::require(wait.deadline_ns == origin + i * kP, "guest waits keep the grid");
+        f.now += 3'000'000;  // Descheduled between HLE deadline choice and parking.
+        const uint64_t tick = tie->deadline_ticks(wait.deadline_ns);
+        test::require(tie->target_ticks() + tie->ticks_for_ns(wait.remaining_ns()) > tick,
+                      "relative sleep would include scheduler latency");
+        tie->idle_to(tie->target_ticks(), tick);
+        test::require(f.now >= wait.deadline_ns && f.now <= wait.deadline_ns + 17 &&
+                          tie->target_ticks() >= tick,
+                      "wake on the first guest tick at or after vblank");
+    }
+    const auto late = p->vsync_wait();
+    f.now = late.deadline_ns + 1'000'000;
+    const auto before = f.slept_to.size();
+    tie->idle_to(tie->target_ticks(), tie->deadline_ticks(late.deadline_ns));
+    test::require(f.slept_to.size() == before, "elapsed guest deadline does not sleep again");
+
+    // GX2SwapScanBuffers sleeps to the previous flip, then retries the HLE.
+    const auto previous = p->swap(2);
+    const auto retry = p->swap_wait(2);
+    test::require(retry.remaining_ns() > SwapPacer::kSlackNs, "guest swap should block");
+    f.now += 4'000'000;
+    tie->idle_to(tie->target_ticks(), tie->deadline_ticks(retry.deadline_ns));
+    test::require(f.now >= retry.deadline_ns && f.now <= retry.deadline_ns + 17 &&
+                      p->swap_wait_ns(2) == 0 && p->swap(2) == previous + 2,
+                  "guest swap retry keeps its deadline and interval");
 }
 void test_swap_wait_ns_matches_host_sleep_path() {
     // NWIIU_PACE_VSYNC_SLEEP: the swapping guest thread blocks for
@@ -585,6 +619,7 @@ int main() {
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
     test_ns_to_next_vblank_and_tie_ticks();
+    test_absolute_guest_deadlines();
     test_swap_wait_ns_matches_host_sleep_path();
     test_vsync_grace();
     test_vsync_grace_counts_each_vblank_once();

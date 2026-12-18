@@ -738,7 +738,7 @@ static void test_snap_view() {
     test::require(view.find(0x3000, 4) == nullptr, "unrelated: live");
     const rt::SnapView none;
     test::require(none.empty() && none.find(0x1000, 4) == nullptr, "empty view: live");
-    // sorted lookup (render-thread scratch) answers exactly like the scan,
+    // Both indexed paths answer like the reference scan,
     // with overlapping and nested ranges in any order
     uint32_t seed = 99;
     const auto next = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 8) & 0xFFFF; };
@@ -746,7 +746,7 @@ static void test_snap_view() {
     std::vector<rt::SnapView::Sorted> scratch;
     for (int round = 0; round < 50; ++round) {
         std::vector<rt::SnapRange> rs;
-        const size_t n = 1 + next() % 60;
+        const size_t n = 1 + next() % 100;
         for (size_t i = 0; i < n; ++i)
             rs.push_back({0x10000u + (next() % 0x4000), 1u + next() % 0x800,
                           static_cast<uint64_t>(next() % 0x8000)});
@@ -758,6 +758,8 @@ static void test_snap_view() {
             const uint8_t* x = scan.find(a, sz);
             const uint8_t* y = sorted.find(a, sz);
             test::require((x == nullptr) == (y == nullptr), "sorted: same hit / miss");
+            if (n <= 64)
+                test::require(x == y, "page mask matches reference scan including overlap order");
             if (y != nullptr) {
                 // a hit must be inside some range that contains the read
                 bool ok = false;
@@ -767,6 +769,33 @@ static void test_snap_view() {
                 test::require(ok, "sorted: hit maps into a containing range");
             }
         }
+    }
+}
+
+static void test_snap_page_mask() {
+    // Cross a page, hash multiple ranges to the same bucket, include
+    // an oversized stream and force use of the highest bit.
+    std::array<rt::SnapRange, 65> rs{};
+    for (size_t i = 0; i < rs.size(); ++i)
+        rs[i] = {0x100000u + static_cast<uint32_t>(i * 0x400000), 16, i * 16};
+    rs[1] = {0x23FF, 16, 16};
+    rs[2] = {0x20000, 0x9000, 2048};
+    rs[3] = {0, 0, 0};
+    rs[4] = {0xFFFFFFF0u, 16, 64};
+    std::vector<uint8_t> bytes(2048 + 0x9000);
+    std::vector<rt::SnapView::Sorted> scratch;
+    for (auto count : {64u, 65u}) {
+        const rt::SnapView view(rs.data(), count, bytes.data(), &scratch);
+        test::require(view.find(0x2400, 4) == bytes.data() + 17, "cross-page range");
+        test::require(view.find(rs[63].address, 16) == bytes.data() + 1008 &&
+                      view.last() == 63, "last mask bit and collisions");
+        test::require(!view.find(rs[62].address + 12, 8), "no partial hit");
+        test::require(!view.find(0x100000u + 66 * 0x400000u, 4), "collision miss");
+        test::require(view.find(0x28FFC, 4) == bytes.data() + 2048 + 0x8FFC,
+                      "large stream end");
+        test::require(!view.find(0x29000, 4), "past large stream");
+        test::require(view.find(0xFFFFFFFF, 1) == bytes.data() + 79 &&
+                      !view.find(0xFFFFFFFF, 2) && !view.find(0, 1), "top guest address");
     }
 }
 
@@ -1659,6 +1688,7 @@ int main() {
     test_parse_snap();
     test_effective_surf_async();
     test_snap_view();
+    test_snap_page_mask();
     test_snap_gap_and_audit();
     test_snap_arena_single();
     // consumer held: everything queued before anything runs (ring and

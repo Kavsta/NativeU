@@ -87,6 +87,23 @@ void test_clear_copy_ordering() {
     test::require(route_copy(r) == CopyRoute::gpu_copy, "copies chain");
 }
 
+void test_layer_clear_ownership() {
+    SurfaceCache cache;
+    const Gx2RtKey base{0x100000, 640, 360, 0x816, 0x200000, 4, 0, 640};
+    const auto first = rt_face_key(base, 0);
+    const auto other = rt_face_key(base, 1);
+    test::require(!clear_target_resident(cache, first), "first clear uses RAM");
+    cache.on_gpu_write(other, 1, kRoleColor);
+    test::require(clear_target_resident(cache, other), "valid selected layer");
+    test::require(!clear_target_resident(cache, first), "sibling is independent");
+    test::require(!clear_target_resident(cache, base), "layer does not own entire image");
+    cache.on_gpu_write(base, 2, kRoleColor);
+    test::require(!clear_target_resident(cache, first), "base cannot authorize a layer");
+    cache.on_guest_write(other);
+    test::require(!clear_target_resident(cache, other), "guest rewrite restores fallback");
+    test::require(clear_target_resident(cache, base), "other keys stay valid");
+}
+
 void test_gate_parse() {
     test::require(!gpu_copy_enabled(nullptr) && !gpu_copy_enabled("") && !gpu_copy_enabled("0"),
                   "default off");
@@ -99,6 +116,7 @@ int main() {
     test_region_clamp();
     test_clear_routing();
     test_clear_copy_ordering();
+    test_layer_clear_ownership();
     test_gate_parse();
     return 0;
 }

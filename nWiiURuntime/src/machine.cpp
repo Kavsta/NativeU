@@ -1592,13 +1592,17 @@ void Machine::wake_waiters(uint32_t wait_object) {
 }
 
 void Machine::sleep_current(uint64_t delta_ticks) {
+    sleep_current_until(current_time_ticks() + delta_ticks);
+}
+
+void Machine::sleep_current_until(uint64_t wake_tick) {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");
     }
     current_->state = ThreadState::waiting;
     current_->wait_object = 0;
     current_->sleeping = true;
-    current_->wake_tick = current_time_ticks() + delta_ticks;
+    current_->wake_tick = wake_tick;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep");
 }

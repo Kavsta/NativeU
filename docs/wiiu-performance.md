@@ -14,6 +14,8 @@ The full US Mario Party 10 profile retains its own renderer and runtime settings
 
 A shared-runtime app built with `--wiiu-fast` and the generic Wii U profile uses Metal locals for statically indexed shader registers and reads sampled texture signatures in place when supported. Indirect register access keeps the original shader representation. To compare with the previous settings, set `NWIIU_MSL_SCALAR_REGS=0` and `NWIIU_TEX_SIG_FAST=0`.
 
+The generic fast launcher sets `NWIIU_LATTE_TRIG_TURNS=1` so shader SIN and COS interpret one full rotation as one turn. This keeps directional effects aligned with their motion. Set it to `0` to compare the previous radians path. The launcher preserves the original setting when you supply a runtime profile, title configuration, shader recipe or prewarm list, or enable `NWIIU_SHADER_LIST=1`. Other profiles and the standalone runner retain their existing defaults.
+
 For a separate trial, opt into threaded rendering on the same build. Use a private test directory and the same starting save as the control.
 
 ```sh
@@ -85,7 +87,25 @@ In an earlier test, the optional `NWIIU_SCAN_DIRECT=1` and `NWIIU_SCAN_DIRECT_RG
 
 The direct path reduced copy time in both scenes. The tilt sample had worse tail latency. All four windows had a guest clock ratio of 1.000 and no live compilation time. Keep the option off by default while validating more scenes. Use a saved Plaza start to avoid repeating the tutorial for hub tests.
 
-The previous block artifacts on the graffiti wall disappeared at the matched camera angle with vertex invariance, render-target component mapping and non-IEEE multiplication enabled together. Their individual effects remain unmeasured. Check projectile travel, transparent geometry, lower-right bars, dark edges, crates, bolts and dark Plaza surfaces in motion before closing those reports.
+The previous block artifacts on the graffiti wall disappeared at the matched camera angle with vertex invariance, render-target component mapping and non-IEEE multiplication enabled together. Their individual effects remain unmeasured. The separate dark square in the opening also disappeared in a later view, though the camera angle differed. The crate mesh has dark recessed backing. The circular mechanism has an animated light mask with a 300-frame cycle. Check for additional flicker or broken edges during movement. Transparency, corner artifacts and Plaza shadows still need verification.
+
+#### Projectile direction
+
+On the short balloon lesson, `NWIIU_LATTE_TRIG_TURNS=1` restored the orange trail from muzzle to target. Consecutive frames show the trail moving forward, ink hitting the balloon and the balloon bursting. The vertex shader converts radians to turns before SIN and COS. Treating those inputs as radians again misdirected the trail by about 69 degrees. In a Metal replay of three shots on the same captured inputs, the dot product of the normalised trail axis and velocity improved from 0.35–0.36 to at least 0.997. The pixel shader stayed identical.
+
+For this follow-up, start with the configuration above and set `NWIIU_LATTE_TRIG_TURNS=1`, `NWIIU_TEX_SAMPLE_C=3` and `NWIIU_PS_STAGE_REUSE=1`. Warm a private cache under these settings. Leave `NWIIU_DEPTH_FEEDBACK` unset for ordinary use. Enabling it prevented mismatched depth attachments in a diagnostic run but brightened the wall and paving substantially. The intended lighting remains unverified.
+
+#### Guest wake timing and array clears
+
+The optional generic threaded fast preset enables `NWIIU_SPLIT_IDLE_SLEEP=1` on the shared runtime. On macOS the clock can wake once before a frame-length idle deadline and sleep again for the remainder. This adds at most one extra sleep per idle wait. Both sleeps block. Explicit overrides win, and the timing change does not require a new shader cache. Use `NWIIU_SPLIT_IDLE_SLEEP=0` on the same build to measure single-sleep behavior.
+
+With color-array rendering enabled, the GPU ownership check for a materialized array clear uses the selected layer and mip. A valid sibling or base image cannot authorize skipping the guest memory fill. Keep the synchronous fallback when the selected layer is missing or guest memory is newer.
+
+#### Interpreting verbose traces
+
+With per-frame timing or scan diagnostics enabled, a single writer drains queued lines to stderr in batches. Frame times, focus changes and live shader reports share the same queue so the frame reader sees them in order. Other diagnostics can appear earlier in the file. Match records by swap number. The two 1 MiB buffers bound queued data. A blocked sink can lose complete records, which invalidates the run. Check for loss markers, contiguous swap IDs and the final shader counts. Shutdown drains queued data, including the explicit exit-swap path. Compare synchronous output with `NWIIU_FRAME_LOG_ASYNC=0`.
+
+Use the guest clock and actual swap interval when investigating a missed refresh. A paced guest thread now wakes against the selected deadline even if it was preempted while parking. A gap between event polls includes all intervening work. An expensive swap callback can appear in the following frame's renderer and fence counters, so adding those counters to wall time double-counts work.
 
 ## How to reproduce a measurement
 
@@ -119,6 +139,7 @@ Keep the same game revision, graphics settings, save snapshot, refresh interval 
 * Compare strict pacing, `NWIIU_VSYNC_GRACE_US=4000`, and that same allowance with `NWIIU_VSYNC_PHASE=1`. The latter keeps the original grid after a qualifying blocked swap. It does not change the game's nominal refresh rate.
 * Compare `NWIIU_SCAN_QUADS=1` with the scalar guest scan copy using `NWIIU_SCAN_COPY_FAST=1` and `NWIIU_SCAN_COPY_TABLE=1`. This changes how the guest buffer is populated. The host display path is independent.
 * For unscaled RGBA8 output, compare paired `NWIIU_SCAN_ASYNC=4` against `NWIIU_SCAN_DIRECT=control` and `NWIIU_SCAN_DIRECT=1` with SDL 3.4 or newer. Confirm the shared device in the startup log. On that device synchronous copies replace the readback queue for incompatible scans. A renderer override or unavailable shared renderer retains the ordinary path.
+* Leave `NWIIU_SCAN_TIMING` off in timed comparisons. Use a separate diagnostic run to inspect copying. The synchronous report itself took 673 ms of a 705 ms frame in one instrumented run. Its time falls outside `swap_ms`. In threaded rendering the swap command completes after the frame counter samples it, so check the next frame's render and guest wait totals too.
 * With `NWIIU_SCAN_TIMING=1`, each `PAIR` row records swap, TV source, GamePad source, window presentability and outstanding reads. A screen that did not receive a new copy may legitimately retain its previous source. Check both screens during motion with `NWIIU_PRESENT_DUMP` and exclude captures from performance windows. Raw TV and GamePad dumps change the transfer path. Use `SCAN-TIME` to distinguish texture retirement, fence waits and presentation. Only async waits appear in the fence timer.
 
 ## Preparing a local shader recipe
@@ -142,7 +163,7 @@ unset NWIIU_PREWARM_LIST NWIIU_PREWARM_SIGS
 
 The recipe contains a scan profile, pipeline metadata, signatures and a manifest. Verification checks the RPX hashes, selected graphics settings and output file digests. It does not fingerprint the entire content tree. The scanner reads embedded shader archives in Wii U BFRES v3 external file dictionaries and checks GFD containers at any byte offset in packed data. Use repeated `--root content/path` options to narrow the search. Unresolved records are omitted and can still compile during play.
 
-Regenerate older recipes from the original journal if verification reports a graphics settings mismatch. The manifest now also records `NWIIU_DOT_MODIFIERS`, `NWIIU_MUL_NONIEEE`, `NWIIU_MUL_NONIEEE_OPS`, `NWIIU_FETCH4`, `NWIIU_EXEC_STACK_FIT`, `NWIIU_RT_COMP_MAP` and `NWIIU_LATTE_TRIG_TURNS`. Run both commands with the effective launcher settings exported, including `NWIIU_DOT_MODIFIERS=1` for the shared fast defaults. Twilight Princess HD keeps that setting at `0` for its v81 pipeline list, including in the fast preset. A change in these settings can change stage IDs even when the guest program bytes are identical.
+Regenerate older recipes from the original journal if verification reports a graphics settings mismatch. The manifest now also records `NWIIU_DOT_MODIFIERS`, `NWIIU_MUL_NONIEEE`, `NWIIU_MUL_NONIEEE_OPS`, `NWIIU_FETCH4`, `NWIIU_EXEC_STACK_FIT`, `NWIIU_RT_COMP_MAP` and `NWIIU_LATTE_TRIG_TURNS`. Run both commands with the effective launcher settings exported, including `NWIIU_DOT_MODIFIERS=1` for the shared fast defaults. Twilight Princess HD keeps that setting at `0` for its v81 pipeline list, including in the fast preset. For a recipe harvested with the new generic fast settings, explicitly export `NWIIU_LATTE_TRIG_TURNS=1` during creation, verification and launch. Keep the variable unset for older recipes recorded without it. A change in these settings can change stage IDs even when the guest program bytes are identical.
 
 Launch once with a new empty application cache, then repeat with that cache intact. Check the list selection, scanned and built entries, `SHADER-PREPARE` startup time, and `SHADER-LIVE-COUNT` at exit. A warm driver cache may survive both runs. Keep the original journal, game content and compiled products private.
 

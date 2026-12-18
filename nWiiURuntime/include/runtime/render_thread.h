@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -754,13 +756,33 @@ public:
         uint32_t index{};
     };
     SnapView() = default;
-    // With `scratch`, more than a few ranges are sorted by start so a read
-    // outside every copy (shader words, live textures) is answered with one
-    // binary search instead of a scan over every range of the draw.
+    // Use a bit per range for ordinary draws. Reserve the interval sort
+    // for draws with more than 64 ranges. Without scratch, keep the
+    // linear reference path used by verification and tests.
     SnapView(const SnapRange* ranges, size_t count, const uint8_t* base,
              std::vector<Sorted>* scratch = nullptr)
         : ranges_(ranges), count_(count), base_(base) {
         if (scratch == nullptr || count <= 4) return;
+        // Local to the consumer's pair of views. No per-ring-slot storage.
+        if (count <= 64) {
+            pages_.emplace();
+            for (size_t i = 0; i < count; ++i) {
+                const auto& r = ranges[i];
+                if (!r.size) continue;
+                const auto first = r.address >> kPageShift;
+                const auto last = (uint64_t{r.address} + r.size - 1) >> kPageShift;
+                const uint64_t bit = uint64_t{1} << i;
+                // Bound setup for large index/vertex streams. Every lookup
+                // considers those ranges regardless of its page.
+                if (last - first >= 8) {
+                    wide_ |= bit;
+                } else {
+                    for (auto page = first; page <= last; ++page)
+                        (*pages_)[bucket(page)] |= bit;
+                }
+            }
+            return;
+        }
         scratch->resize(count);
         for (size_t i = 0; i < count; ++i)
             (*scratch)[i] = {ranges[i].address, uint64_t{ranges[i].address} + ranges[i].size, 0,
@@ -788,11 +810,14 @@ public:
             if (address >= gap_begin_ && address < gap_end_) return nullptr;
             // last entry starting at or below the address, then back while
             // an earlier entry may still reach past it
-            size_t lo = 0, hi = count_;
-            while (lo < hi) {
-                const size_t mid = (lo + hi) / 2;
-                if (sorted_[mid].start <= address) lo = mid + 1; else hi = mid;
+            // Halve the search span independently of the comparison result.
+            // Check the final candidate separately for a leading gap.
+            size_t lo = 0;
+            for (size_t n = count_; n > 1; n -= n / 2) {
+                const size_t mid = lo + n / 2;
+                lo = sorted_[mid].start <= address ? mid : lo;
             }
+            lo += sorted_[lo].start <= address;
             const uint64_t covered_end = lo ? sorted_[lo - 1].max_end : 0;
             if (covered_end <= address) {
                 gap_begin_ = covered_end;
@@ -806,6 +831,21 @@ public:
                     last_ = sorted_[i].index;
                     return in(ranges_[last_], address, size);
                 }
+            }
+            return nullptr;
+        }
+        if (pages_) {
+            // A whole read can only fit in a range covering its first
+            // page. Hash collisions add candidates, never false hits.
+            // Visit overlaps in capture order like the reference scan.
+            uint64_t bits = (*pages_)[bucket(address >> kPageShift)] | wide_;
+            while (bits) {
+                const size_t i = std::countr_zero(bits);
+                if (const uint8_t* p = in(ranges_[i], address, size)) {
+                    last_ = i;
+                    return p;
+                }
+                bits &= bits - 1;
             }
             return nullptr;
         }
@@ -827,6 +867,10 @@ private:
     const SnapRange* ranges_{};
     size_t count_{};
     const uint8_t* base_{};
+    static constexpr unsigned kPageShift = 10;
+    static size_t bucket(uint32_t page) { return (page ^ (page >> 6)) & 63u; }
+    std::optional<std::array<uint64_t, 64>> pages_;
+    uint64_t wide_{};
     const Sorted* sorted_{};
     mutable size_t last_{};
     mutable uint64_t gap_begin_{}, gap_end_{};

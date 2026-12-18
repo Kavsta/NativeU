@@ -1,3 +1,4 @@
+#include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
 #include "runtime/gx2_default_controls.h"
 #include "runtime/title_config.h"
@@ -2263,6 +2264,17 @@ bool pace_vsync_sleep() {
     }();
     return on;
 }
+
+void sleep_for_paced_flip(Machine& machine, const GuestClockTie& tie, SwapPacer::Wait wait) {
+    static const char* absolute = NWII_CACHED_GETENV("NWIIU_ABSOLUTE_VSYNC");
+    if (absolute != nullptr && absolute[0] == '0') {
+        machine.sleep_current(std::max<uint64_t>(1, tie.ticks_for_ns(wait.remaining_ns())));
+    } else {
+        // If the deadline already passed, the next scheduler turn can wake
+        // this guest immediately. Still yield so other runnable cores get a turn.
+        machine.sleep_current_until(tie.deadline_ticks(wait.deadline_ns));
+    }
+}
 }  // namespace
 
 static bool indexed_draw_command(std::string_view name) {
@@ -3952,8 +3964,7 @@ runtime.register_handler(
                 state_.last_vsync =
                     std::max<uint64_t>(1, machine_->current_time_ticks());
                 const auto owner = pacer->phase_enabled() ? machine_->current_thread_address() : 0;
-                const auto wait = pacer->ns_to_next_vblank(owner);
-                machine_->sleep_current(std::max<uint64_t>(1, clock_tie_->ticks_for_ns(wait)));
+                sleep_for_paced_flip(*machine_, *clock_tie_, pacer->vsync_wait(owner));
                 cpu.pc = cpu.lr;
                 return HleAction::reschedule;
             }
@@ -4006,14 +4017,13 @@ runtime.register_handler(
             if (SwapPacer* pacer = resolve_pacer();
                 pacer != nullptr && clock_tie_ != nullptr &&
                 machine_ != nullptr && pace_vsync_sleep()) {
-                const int64_t wait = pacer->swap_wait_ns(state_.swap_interval);
-                if (wait > SwapPacer::kSlackNs) {
+                const auto wait = pacer->swap_wait(state_.swap_interval);
+                if (wait.remaining_ns() > SwapPacer::kSlackNs) {
                     if (pacer->phase_enabled())
                         pacer->note_guest_block(state_.swap_interval, machine_->current_thread_address());
                     machine_->clamp_clock_to_wall();
                     ++pace_swap_blocks_;
-                    machine_->sleep_current(
-                        std::max<uint64_t>(1, clock_tie_->ticks_for_ns(wait)));
+                    sleep_for_paced_flip(*machine_, *clock_tie_, wait);
                     return HleAction::reschedule;  // pc stays: swap re-executes
                 }
             }
@@ -6783,8 +6793,19 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                             .count());
                 },
                 [](int64_t when) {
-                    std::this_thread::sleep_until(
-                        clock::time_point(std::chrono::nanoseconds(when)));
+                    const auto deadline = clock::time_point(std::chrono::nanoseconds(when));
+#if defined(__APPLE__)
+                    // Bound timer coalescing on frame-length guest sleeps. Both
+                    // sleeps use the original deadline, with no spin or clock advance.
+                    static const char* split = NWII_CACHED_GETENV("NWIIU_SPLIT_IDLE_SLEEP");
+                    if (split && split[0] == '1') {
+                        const auto left = deadline - clock::now();
+                        if (left >= std::chrono::milliseconds(1) &&
+                            left <= std::chrono::milliseconds(20))
+                            std::this_thread::sleep_until(deadline - left / 4);
+                    }
+#endif
+                    std::this_thread::sleep_until(deadline);
                 });
         }
         attach_clock_tie();
@@ -6827,8 +6848,7 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     }
     const uint64_t ticks = machine_ ? machine_->current_time_ticks() : 0;
     const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
-    std::fprintf(stderr,
-                 "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
+    framelog::print("PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
                  "guest_time_ratio=%.3f os_time_reads/s=%.0f pace_sleep_ms/flip=%.2f "
                  "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu grace_hits=%llu phase_hits=%llu grace_shift_ns=%llu flips=%llu vblank=%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,

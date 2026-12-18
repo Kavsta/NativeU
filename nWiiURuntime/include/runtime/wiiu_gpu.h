@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/frame_log.h"
 #include "runtime/pipeline_use_log.h"
 #include "runtime/frame_cost.h"
 #include "runtime/gpu_time.h"
@@ -62,7 +63,7 @@ public:
         if (const char* why = gate_.at_frame_end()) flush(why);
         if (++gb_frames_ == 30) {
             if (copy_dedup_on()) {
-                std::fprintf(stderr, "COPY-DEDUP swap=%u frames=30 skipped=%llu\n", stage_swap_,
+                framelog::print("COPY-DEDUP swap=%u frames=30 skipped=%llu\n", stage_swap_,
                              (unsigned long long)copy_dedup_skipped_);
                 copy_dedup_skipped_ = 0;
             }
@@ -71,11 +72,10 @@ public:
                 for (const auto& [k, v] : flush_why_count_) {
                     why += ' ' + k + '=' + std::to_string(v);
                 }
-                std::fprintf(stderr, "GPU-FLUSH-WHY swap=%u frames=30%s\n", stage_swap_, why.c_str());
+                framelog::print("GPU-FLUSH-WHY swap=%u frames=30%s\n", stage_swap_, why.c_str());
             }
             if (loadstore_on()) {
-                std::fprintf(stderr,
-                             "RT-LOADSTORE swap=%u frames=30 passes=%llu color_att=%llu "
+                framelog::print("RT-LOADSTORE swap=%u frames=30 passes=%llu color_att=%llu "
                              "color_dontcare=%llu depth_att=%llu depth_dontcare=%llu "
                              "stencil_dontcare=%llu\n",
                              stage_swap_, (unsigned long long)ls_.passes,
@@ -90,14 +90,14 @@ public:
         if (stage_reuse_ || stage_trace_ || resident_reuse_) {
             if (++stage_report_frames_ == 30) {
                 const auto& v = vertex_stage_cache_.stats;
-                std::fprintf(stderr, "GPU-STAGE swap=%u reuse=%u frames=30 batches=%llu draws=%llu passes=%llu uploaded=%llu vertex_requested=%llu repeated=%llu saved=%llu hits=%llu misses=%llu\n",
+                framelog::print("GPU-STAGE swap=%u reuse=%u frames=30 batches=%llu draws=%llu passes=%llu uploaded=%llu vertex_requested=%llu repeated=%llu saved=%llu hits=%llu misses=%llu\n",
                     stage_swap_, stage_reuse_, (unsigned long long)stage_batches_,
                     (unsigned long long)stage_draws_, (unsigned long long)stage_passes_,
                     (unsigned long long)stage_uploaded_, (unsigned long long)v.requested,
                     (unsigned long long)v.repeated, (unsigned long long)v.saved,
                     (unsigned long long)v.hits, (unsigned long long)v.misses);
                 const auto& r = resident_vertices_.stats;
-                std::fprintf(stderr, "GPU-RESIDENT swap=%u enabled=%u frames=30 requested=%llu saved=%llu hits=%llu misses=%llu bypasses=%llu evictions=%llu bytes=%zu entries=%zu\n",
+                framelog::print("GPU-RESIDENT swap=%u enabled=%u frames=30 requested=%llu saved=%llu hits=%llu misses=%llu bypasses=%llu evictions=%llu bytes=%zu entries=%zu\n",
                     stage_swap_, resident_reuse_, (unsigned long long)r.requested,
                     (unsigned long long)r.saved, (unsigned long long)r.hits,
                     (unsigned long long)r.misses, (unsigned long long)r.bypasses,
@@ -107,7 +107,7 @@ public:
                     // pm30: slab memory vs what the entries use; dedicated = entries
                     // outside slabs (too large / over the slab cap), page-rounded.
                     const auto& a = slab_pool_ ? slab_pool_->alloc.stats : rslab::Stats{};
-                    std::fprintf(stderr, "GPU-RESIDENT-SLAB swap=%u slabs=%zu slab_mb=%.2f used_mb=%.2f dedicated=%llu dedicated_mb=%.2f created=%llu released=%llu too_large=%llu over_cap=%llu\n",
+                    framelog::print("GPU-RESIDENT-SLAB swap=%u slabs=%zu slab_mb=%.2f used_mb=%.2f dedicated=%llu dedicated_mb=%.2f created=%llu released=%llu too_large=%llu over_cap=%llu\n",
                         stage_swap_, slab_pool_ ? slab_pool_->alloc.live_slabs() : size_t{0},
                         (slab_pool_ ? slab_pool_->alloc.live_bytes() : 0) / 1048576.0,
                         (slab_pool_ ? slab_pool_->alloc.used_bytes() : 0) / 1048576.0,
@@ -116,7 +116,7 @@ public:
                         (unsigned long long)a.slabs_created, (unsigned long long)a.slabs_released,
                         (unsigned long long)a.too_large, (unsigned long long)a.over_cap);
                 }
-                std::fprintf(stderr, "GPU-FLUSH-COST swap=%u frames=30 plan_ms=%.3f upload_ms=%.3f encode_ms=%.3f submit_ms=%.3f\n",
+                framelog::print("GPU-FLUSH-COST swap=%u frames=30 plan_ms=%.3f upload_ms=%.3f encode_ms=%.3f submit_ms=%.3f\n",
                     stage_swap_, flush_cost_.plan, flush_cost_.upload,
                     flush_cost_.encode, flush_cost_.submit);
                 stage_report_frames_=0;stage_batches_=stage_draws_=stage_passes_=stage_uploaded_=0;
@@ -3267,8 +3267,7 @@ private:
         note_pipeline_use(pkey);
         if (progress::log_live(live_compile.elapsed_ms()) &&
             !progress::t_replay_thread) {
-            std::fprintf(stderr,
-                         "SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu "
+            framelog::print("SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu "
                          "fmt=%016llx raster=%016llx\n",
                          std::get<1>(key), std::get<0>(key), std::get<2>(key),
                          static_cast<unsigned long long>(live_compile.elapsed_ms()),

@@ -438,7 +438,7 @@ COMPAT_FAST_DEFAULTS = {
 THREADED_FAST_DEFAULTS = {
     "HOST_THREADS": "0", "RENDER_THREAD": "1", "RENDER_THREAD_SNAP": "2",
     "RENDER_THREAD_RING": "2048", "RENDER_THREAD_SURF_ASYNC": "2",
-    "RENDER_THREAD_YIELD": "1", "PREP_INDEX_VIEW": "1",
+    "RENDER_THREAD_YIELD": "1", "PREP_INDEX_VIEW": "1", "SPLIT_IDLE_SLEEP": "1",
     "RESIDENT_GEOMETRY": "1", "RESIDENT_SLAB": "1", "SCAN_ASYNC": "4",
 }
 
@@ -465,6 +465,16 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
         lines.extend(f'    export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
                      for key, value in THREADED_FAST_DEFAULTS.items())
         lines.append("fi")
+        # GX2 SIN/COS consume turns. Respect existing profile and list stage
+        # IDs, including a caller's choice to leave the old gate unset.
+        lines.extend((
+            'if [[ -z "${NWIIU_PROFILE-}" && -z "${NWIIU_TITLE_CONFIG-}" &&',
+            '      -z "${NWIIU_SHADER_RECIPE-}" &&',
+            '      ( -z "${NWIIU_PREWARM_LIST-}" || "${NWIIU_PREWARM_LIST-}" == 0 ) &&',
+            '      "${NWIIU_SHADER_LIST-0}" != 1* ]]; then',
+            '    export NWIIU_LATTE_TRIG_TURNS="${NWIIU_LATTE_TRIG_TURNS-1}"',
+            'fi',
+        ))
         defaults.update(STARVE_GUARD_MS="24", TEX_SAMPLE_C="2",
                         TEX_ARRAY="1", RT_MIP="1", CUBE="1", TEX_SNORM="1", TEX_OFFSETS="1",
                         SCAN_RGB10_TABLE="1", MSL_SCALAR_REGS="1",

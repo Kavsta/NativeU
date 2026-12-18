@@ -67,6 +67,13 @@ constexpr bool clear_skips_ram_fill(bool enabled, bool gpu_valid) {
     return enabled && gpu_valid;
 }
 
+// The clear event materializes single array layers independently. Neither
+// an adjacent layer nor a whole-image entry proves that this layer is valid.
+inline bool clear_target_resident(const SurfaceCache& cache, const Gx2RtKey& target) {
+    const auto* state = cache.find(target);
+    return state && state->gpu_valid;
+}
+
 constexpr bool gpu_copy_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }

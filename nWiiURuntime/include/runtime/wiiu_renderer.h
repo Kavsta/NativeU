@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/frame_log.h"
 #include "runtime/native_movie.h"
 #include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
@@ -337,6 +338,7 @@ public:
             tail_cache->set_tail_hold_pump({});  // the pump captures this renderer
         if (prewarm_job_) prewarm_job_->cancel();  // a background prewarm: stop, do not finish the list
         prewarm_job_.reset();
+        framelog::drain();
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
                          .c_str());
@@ -380,7 +382,7 @@ public:
         if (NWII_CACHED_GETENV("NWIIU_EVENT_PUMP_TRACE") != nullptr) {
             const uint64_t now = SDL_GetTicks();
             if (event_pump_ms_ != 0 && now - event_pump_ms_ > 100) {
-                std::fprintf(stderr, "EVENT-PUMP gap_ms=%llu swap=%llu\n",
+                framelog::print("EVENT-PUMP gap_ms=%llu swap=%llu\n",
                              static_cast<unsigned long long>(now - event_pump_ms_),
                              static_cast<unsigned long long>(swap_count_));
             }
@@ -412,7 +414,7 @@ public:
             const int focused = gamepad_display_.focused();
             if (focused != capture_focus_last_) {
                 capture_focus_last_ = focused;
-                std::fprintf(stderr, "CAPTURE-FOCUS swap=%llu focused=%d\n",
+                framelog::print("CAPTURE-FOCUS swap=%llu focused=%d\n",
                     static_cast<unsigned long long>(swap_count_), focused);
             }
         }
@@ -3876,8 +3878,12 @@ private:
             return current_live_->cube_mask;
         // wwhd2: cube slots (dim 3) and, with NWIIU_TEX_ARRAY, 2D array slots
         // (dim 5) in bits 16+ (latte_layer_mask); gate off = the old mask.
+        // The packed array key reserves its upper half for the low
+        // slots' layer bits. Higher slots cannot affect this key. Keep
+        // snapshots and actual sampler bindings for all slots intact.
+        const auto count = state.pixel_texture_addresses.size();
         return latte_layer_mask(
-            state.pixel_texture_addresses.size(),
+            array_on ? std::min<size_t>(count, 16) : count,
             [&](size_t slot) {
                 const uint32_t d = state.pixel_texture_addresses[slot];
                 if (d == 0) return 0u;
@@ -5650,6 +5656,7 @@ private:
                     state.polygon_control.args, target_mask, true);
                 if (decoded.has_depth) {
                     cur_depth_image_ = depth_surface.image;
+                    if (depth_feedback_on_) cur_depth_key_ = target_key(depth_surface);
                 }
             }
         }
@@ -6760,9 +6767,15 @@ private:
         if (!gpu_copy_on_ || descriptor == 0) {
             return false;
         }
-        const auto* state = surface_cache_.find(target_key(surface(descriptor)));
+        // Match clear()'s materialized array view. A base lookup loses
+        // the layer and can trigger a CPU fill covering the entire array.
+        if (color_array_on_ && gpu_ && desc_read32(descriptor) == kGx2SurfaceDim2DArray) {
+            const auto view = color_surface(descriptor);
+            if (view.color_slice)
+                return clear_target_resident(surface_cache_, target_key(view));
+        }
         return clear_skips_ram_fill(gpu_copy_on_,
-                                    state != nullptr && state->gpu_valid);
+                                    clear_target_resident(surface_cache_, target_key(surface(descriptor))));
     }
 
     // pmfix NWIIU_DEPTH_COPY=1 (needs RASTER_STATE): GX2ConvertDepthBufferTo-
@@ -7314,9 +7327,17 @@ private:
         if (!raster_on_ || value.image == 0) {
             return std::nullopt;
         }
+        const bool feedback = depth_feedback_matches(
+            depth_feedback_on_, cur_depth_image_, {cur_depth_key_[1], cur_depth_key_[2]},
+            value.image, {value.width, value.height});
+        // A depth clear can precede the first draw in the pass. Consume it
+        // before the snapshot, even if the attachment has not been created.
+        if (feedback && pending_depth_clears_.contains(cur_depth_key_))
+            depth_entry(cur_depth_key_, value.width, value.height);
         for (auto& [key, entry] : depth_targets_) {
             const auto& depth_key = std::get<0>(key);
-            if (!depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
+            if (feedback && depth_key != cur_depth_key_) continue;
+            if (!depth_entry_matches(depth_fix_on_ || feedback, std::get<0>(depth_key),
                                      {std::get<1>(depth_key), std::get<2>(depth_key)},
                                      {entry.texture.width, entry.texture.height},
                                      value.image, {value.width, value.height})) {
@@ -7327,7 +7348,7 @@ private:
             // never from the previous draw's bound_depth_, and a surface with
             // a GPU depth entry never falls back to stale guest RAM.
             const auto path = depth_sample_path(
-                depth_fix_on_, true,
+                depth_fix_on_ || feedback, true,
                 cur_depth_image_ != 0 && cur_depth_image_ == value.image,
                 entry.texture.handle == bound_depth_);
             if (path == DepthSamplePath::ram_upload) {
@@ -8516,7 +8537,7 @@ private:
         event_pump_.presented();
         swap_base_draw_ = state.draw_count;
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
-            std::fprintf(stderr, "%s\n",
+            framelog::print("%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
                                                    "periodic").c_str());
             if (content_first_on()) {  // wwhdperf
@@ -9140,6 +9161,7 @@ private:
                 fps_tick(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
+                    framelog::drain();  // _Exit bypasses the writer destructor
                     // pmfix3 NWIIU_EXIT_SWAP: the data is in, stop the run
                     std::fprintf(stderr, "%s\n",
                                  progress::live_count_line(progress::read(), swap_count_,
@@ -10690,8 +10712,7 @@ private:
         }
         // per frame over the last 300 swaps: commands, render-thread busy
         // time, fence waits as count/ms; ring totals since start.
-        std::fprintf(stderr,
-                     "RT-STATS swap=%llu cmds=%.0f busy_ms=%.2f fences(n/ms per frame):%s "
+        framelog::print("RT-STATS swap=%llu cmds=%.0f busy_ms=%.2f fences(n/ms per frame):%s "
                      "depth_max=%llu full=%llu parks_guest=%llu parks_render=%llu%s\n",
                      static_cast<unsigned long long>(swap_count_),
                      live_commands_.exchange(0) / 300.0, live_busy_ns_ / 300.0 / 1e6,
@@ -10812,7 +10833,7 @@ private:
             if (frame_prev_ns_ != 0) {
                 const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
                 ++frame_n_;
-                if (frame_times == 2) std::fprintf(stderr, "FT swap=%u ms=%.2f\n", swap, ms);
+                if (frame_times == 2) framelog::print("FT swap=%u ms=%.2f\n", swap, ms);
                 frame_max_ms_ = std::max(frame_max_ms_, ms);
                 frame_gt50_ += ms > 50.0;
                 frame_gt100_ += ms > 100.0;
@@ -10825,10 +10846,10 @@ private:
                 if (framecost::on()) cost = framecost::take_and_reset();
                 if (ms > 50.0) {
                     if (framecost::on()) {
-                        std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f cost %s\n", swap,
+                        framelog::print("FRAME-SPIKE swap=%u ms=%.1f cost %s\n", swap,
                                      ms, cost.c_str());
                     } else {
-                        std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
+                        framelog::print("FRAME-SPIKE swap=%u ms=%.1f\n", swap,
                                      ms);
                     }
                 }
@@ -10837,8 +10858,7 @@ private:
                     const uint64_t cmds = live_cmds_total_.load(std::memory_order_relaxed);
                     const uint64_t fence = live_fence_total_ns_.load(std::memory_order_relaxed);
                     if (trace)
-                        std::fprintf(stderr,
-                                     "FTR swap=%u ms=%.2f rt_busy=%.2f rt_cmds=%llu gwait=%.2f "
+                        framelog::print("FTR swap=%u ms=%.2f rt_busy=%.2f rt_cmds=%llu gwait=%.2f "
                                      "swap_ms=%.2f %s\n",
                                      swap, ms, (busy - ftr_busy_) / 1e6,
                                      static_cast<unsigned long long>(cmds - ftr_cmds_),
@@ -10850,7 +10870,7 @@ private:
                 }
                 // cscemu NWIIU_FRAME_COST=2: steady-state window averages
                 if (framecost::window_on() && framecost::window().full()) {
-                    std::fprintf(stderr, "%s\n", framecost::window().report(swap).c_str());
+                    framelog::print("%s\n", framecost::window().report(swap).c_str());
                     framecost::window().clear();
                 }
             }
@@ -10870,10 +10890,9 @@ private:
             SDL_SetWindowTitle(window_, line);
         }
         if (now - fps_log_ >= 5000) {
-            std::fprintf(stderr, "FPS %s\n", line);
+            framelog::print("FPS %s\n", line);
             if (frame_n_ != 0) {
-                std::fprintf(stderr,
-                             "FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
+                framelog::print("FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
                              "max_ms=%.1f\n",
                              static_cast<unsigned long long>(frame_n_),
                              static_cast<unsigned long long>(frame_gt50_),
@@ -10882,9 +10901,7 @@ private:
             }
             if (snapshot_async()) {
                 const double window = (now - fps_log_) / 1000.0;
-                std::fprintf(
-                    stderr,
-                    "ASYNC-STATS cmds=%llu snapshot=%.1f MB/s guest_wait=%.0f "
+                framelog::print("ASYNC-STATS cmds=%llu snapshot=%.1f MB/s guest_wait=%.0f "
                     "ms/s render_busy=%.0f ms/s misses=%llu tex_copies=%llu "
                     "tex=%.1f MB/s software_path=%d\n",
                     static_cast<unsigned long long>(async_commands_.load()),
@@ -11355,13 +11372,13 @@ private:
         // include fence waits. Fence waits can also occur at swap or drain.
         const auto& tv = scan_targets_[1];
         const auto& pad = scan_targets_[4];
-        std::fprintf(stderr, "PAIR %llu %llu %llu %d %zu\n",
+        framelog::print("PAIR %llu %llu %llu %d %zu\n",
                      static_cast<unsigned long long>(swap_count_),
                      static_cast<unsigned long long>(tv.source_swap),
                      static_cast<unsigned long long>(pad.source_swap),
                      static_cast<int>(present_geometry::window_presentable(SDL_GetWindowFlags(window_))),
                      scan_ring_.in_flight());
-        std::fprintf(stderr, "SCAN-TIME swap=%llu direct_tv=%d direct_pad=%d blocked=%llu "
+        framelog::print("SCAN-TIME swap=%llu direct_tv=%d direct_pad=%d blocked=%llu "
                      "copy_ms=%.4f acquire_ms=%.4f submit_ms=%.4f fence_ms=%.4f "
                      "swap_ms=%.4f present_ms=%.4f\n",
                      static_cast<unsigned long long>(swap_count_),
@@ -11418,6 +11435,9 @@ private:
     // (depth-as-texture from the current draw's attachment). Both default off.
     bool mrt_active_on_{use_active_mrt(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"),
                                        rt_formats_on_, raster_on_)};
+    TargetKey cur_depth_key_{};
+    bool depth_feedback_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_DEPTH_FEEDBACK"))};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
     bool color_array_on_{latte_tex_array_enabled() &&

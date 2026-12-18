@@ -1,3 +1,4 @@
+#include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/pipeline_list.h"
 
@@ -1705,8 +1706,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
             }
         }
         if (progress::log_live(live.elapsed_ms()) && !progress::t_replay_thread) {
-            std::fprintf(stderr,
-                         "SHADER-LIVE translate %s stage_hits=%d ms=%llu\n",
+            framelog::print("SHADER-LIVE translate %s stage_hits=%d ms=%llu\n",
                          key.hex().c_str(), (vhit ? 1 : 0) + (phit ? 1 : 0),
                          static_cast<unsigned long long>(live.elapsed_ms()));
         }
@@ -1741,7 +1741,7 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
         t = translator_(input);
         if (progress::log_live(live.elapsed_ms()) &&
             !progress::t_replay_thread) {
-            std::fprintf(stderr, "SHADER-LIVE translate %s stage_hits=0 ms=%llu\n",
+            framelog::print("SHADER-LIVE translate %s stage_hits=0 ms=%llu\n",
                          key.hex().c_str(),
                          static_cast<unsigned long long>(live.elapsed_ms()));
         }

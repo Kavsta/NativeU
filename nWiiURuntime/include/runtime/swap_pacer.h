@@ -15,6 +15,7 @@
 #pragma once
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -97,16 +98,27 @@ public:
         return target;
     }
 
-    // Nanoseconds swap(interval) would sleep right now (0 = it would not).
+    // Keep both times from the same clock sample. The guest scheduler may
+    // be preempted between choosing the deadline and parking the thread.
+    struct Wait {
+        int64_t sampled_ns;
+        int64_t deadline_ns;
+        int64_t remaining_ns() const { return deadline_ns - sampled_ns; }
+    };
+
+    // Deadline at which swap(interval) can proceed.
     // NWIIU_PACE_VSYNC_SLEEP blocks the swapping guest thread for this long
     // and retries the swap, instead of sleeping the host thread, which with
     // one host thread also froze every other guest core (loader threads).
-    int64_t swap_wait_ns(uint32_t interval) {
+    Wait swap_wait(uint32_t interval) {
         const int64_t now = now_();
         start(now);
-        if (interval == 0 || flips_ == 0) return 0;
+        if (interval == 0 || flips_ == 0) return {now, now};
         const int64_t when = flip_due(interval);
-        return when > now ? when - now : 0;
+        return {now, when > now ? when : now};
+    }
+    int64_t swap_wait_ns(uint32_t interval) {
+        return swap_wait(interval).remaining_ns();
     }
 
     // NWIIU_VSYNC_GRACE_US (csperf, default 0 = off): a vsync wait that
@@ -151,15 +163,17 @@ public:
         return target;
     }
 
-    // Nanoseconds from now to the next vblank on the grid (always > 0). Used
-    // when a vsync wait blocks the guest thread instead of the host thread.
-    int64_t ns_to_next_vblank(uint32_t owner = 0) {
+    // Select the next vblank once when blocking the guest rather than the host.
+    Wait vsync_wait(uint32_t owner = 0) {
         const int64_t now = now_();
         start(now);
-        if (take_grace(now, owner)) return 1;
+        if (take_grace(now, owner)) return {now, now + 1};
         const uint64_t target = vblank_at(now) + 1;
         taken_ = static_cast<int64_t>(target);
-        return vblank_time(target) - now;
+        return {now, vblank_time(target)};
+    }
+    int64_t ns_to_next_vblank(uint32_t owner = 0) {
+        return vsync_wait(owner).remaining_ns();
     }
     uint64_t flips() const { return flips_; }
     uint64_t last_flip_vblank() const { return last_flip_vblank_; }
@@ -295,6 +309,13 @@ public:
     uint64_t ticks_for_ns(int64_t ns) const {
         return ns > 0 ? static_cast<uint64_t>(static_cast<double>(ns) * ticks_per_ns_) : 0;
     }
+    // The first guest tick at or after an absolute deadline on the host
+    // clock shared with SwapPacer. Never restart a wait from a later sample.
+    uint64_t deadline_ticks(int64_t wall_ns) const {
+        if (wall_ns <= wall0_) return ticks0_;
+        return ticks0_ + static_cast<uint64_t>(
+            std::ceil(static_cast<double>(wall_ns - wall0_) * ticks_per_ns_));
+    }
     // Flip / vsync: new guest time >= wall target, never backwards.
     uint64_t clamp_forward(uint64_t current) const {
         if (!started_) return current;
@@ -309,7 +330,7 @@ public:
             const double ns =
                 static_cast<double>(target - ticks0_) / ticks_per_ns_;
             const int64_t before = now_();
-            sleep_until_(wall0_ + static_cast<int64_t>(ns));
+            sleep_until_(wall0_ + static_cast<int64_t>(std::ceil(ns)));
             idle_sleep_ns_ += now_() - before;
         }
         return target;

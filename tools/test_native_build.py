@@ -245,7 +245,7 @@ class NativeBuildTest(unittest.TestCase):
         for key, value in build.COMPAT_FAST_DEFAULTS.items():
             self.assertEqual(values["NWIIU_" + key], value)
         for key in ("SHADER_CACHE_DIR", "SWAP_PACE", "FPS_CAP", "COUNTRY_ID",
-                    "DEPTH_ONLY_PASS", "POLY_OFFSET", "DOT_MODIFIERS"):
+                    "DEPTH_ONLY_PASS", "POLY_OFFSET", "DOT_MODIFIERS", "LATTE_TRIG_TURNS"):
             self.assertNotIn("NWIIU_" + key, values)
         override = launch(compat, NWIIU_PREPARED_SUBMIT="serial", NWIIU_PREPARED_UPLOADS="0",
                           NWIIU_PACE_VSYNC_SLEEP="0", NWIIU_GUEST_CLOCK="0",
@@ -272,7 +272,7 @@ class NativeBuildTest(unittest.TestCase):
             self.assertEqual(values.get("NWIIU_STARVE_GUARD_MS"), "24" if digest else None)
             self.assertEqual(values.get("NWIIU_TEX_SAMPLE_C"), "2" if digest else None)
             for option in ("NWIIU_TEX_ARRAY", "NWIIU_RT_MIP", "NWIIU_CUBE", "NWIIU_TEX_SNORM", "NWIIU_TEX_OFFSETS", "NWIIU_SCAN_RGB10_TABLE",
-                           "NWIIU_MSL_SCALAR_REGS", "NWIIU_TEX_SIG_FAST"):
+                           "NWIIU_MSL_SCALAR_REGS", "NWIIU_TEX_SIG_FAST", "NWIIU_LATTE_TRIG_TURNS"):
                 self.assertEqual(values.get(option), "1" if digest else None)
             if digest:
                 threaded = launch(app, NWIIU_THREADED_FAST="1")
@@ -281,6 +281,8 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(threaded["NWIIU_SCAN_ASYNC"], "4")
                 self.assertEqual(threaded["NWIIU_HOST_THREADS"], "0")
                 self.assertEqual(threaded["NWIIU_RENDER_THREAD_YIELD"], "1")
+                self.assertEqual(threaded["NWIIU_SPLIT_IDLE_SLEEP"], "1")
+                self.assertNotIn("NWIIU_SPLIT_IDLE_SLEEP", values)
                 self.assertNotIn("NWIIU_VSYNC_GRACE_US", threaded)
                 self.assertNotIn("NWIIU_RT_COLOR_ARRAY", threaded)
                 self.assertNotIn("NWIIU_FPS_CAP", threaded)
@@ -293,11 +295,12 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(values["NWIIU_DOT_MODIFIERS"], "1")
                 custom = launch(app, NWIIU_DEPTH_ONLY_PASS="0", NWIIU_POLY_OFFSET="1",
                                 NWIIU_DOT_MODIFIERS="0", NWIIU_TEX_SAMPLE_C="1",
+                                NWIIU_LATTE_TRIG_TURNS="0",
                                 NWIIU_CUBE="0", NWIIU_TEX_SNORM="0",
                                 NWIIU_STARVE_GUARD_MS="0", NWIIU_TEX_ARRAY="0", NWIIU_RT_MIP="0",
                                 NWIIU_SCAN_RGB10_TABLE="0", NWIIU_MSL_SCALAR_REGS="0",
                                 NWIIU_TEX_SIG_FAST="0", NWIIU_RENDER_THREAD_YIELD="0",
-                                NWIIU_THREADED_FAST="1", NWIIU_SCAN_ASYNC="0")
+                                NWIIU_THREADED_FAST="1", NWIIU_SCAN_ASYNC="0", NWIIU_SPLIT_IDLE_SLEEP="0")
                 self.assertEqual(custom["NWIIU_CUBE"], "0")
                 self.assertEqual(custom["NWIIU_TEX_SNORM"], "0")
                 self.assertEqual(custom["NWIIU_RT_MIP"], "0")
@@ -308,9 +311,11 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(custom["NWIIU_TEX_SIG_FAST"], "0")
                 self.assertEqual(custom["NWIIU_SCAN_ASYNC"], "0")
                 self.assertEqual(custom["NWIIU_RENDER_THREAD_YIELD"], "0")
+                self.assertEqual(custom["NWIIU_SPLIT_IDLE_SLEEP"], "0")
                 self.assertNotIn("NWIIU_RENDER_THREAD", values)
                 self.assertEqual(custom["NWIIU_TEX_SAMPLE_C"], "1")
                 self.assertEqual(custom["NWIIU_DOT_MODIFIERS"], "0")
+                self.assertEqual(custom["NWIIU_LATTE_TRIG_TURNS"], "0")
                 self.assertEqual(custom["NWIIU_DEPTH_ONLY_PASS"], "0")
                 self.assertEqual(custom["NWIIU_POLY_OFFSET"], "1")
             else:
@@ -318,12 +323,21 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertNotIn("NWIIU_DEPTH_ONLY_PASS", values)
                 self.assertNotIn("NWIIU_POLY_OFFSET", values)
                 self.assertNotIn("NWIIU_DOT_MODIFIERS", values)
+            if digest == "a" * 64:
+                for selector in ("NWIIU_PROFILE", "NWIIU_TITLE_CONFIG", "NWIIU_SHADER_RECIPE",
+                                 "NWIIU_PREWARM_LIST", "NWIIU_SHADER_LIST"):
+                    with self.subTest(selector=selector):
+                        self.assertNotIn("NWIIU_LATTE_TRIG_TURNS", launch(app, **{selector: "1"}))
+                opted_in = launch(app, NWIIU_SHADER_RECIPE="new.toml", NWIIU_LATTE_TRIG_TURNS="1")
+                self.assertEqual(opted_in["NWIIU_LATTE_TRIG_TURNS"], "1")
+                no_list = launch(app, NWIIU_SHADER_LIST="0", NWIIU_PREWARM_LIST="0")
+                self.assertEqual(no_list["NWIIU_LATTE_TRIG_TURNS"], "1")
             debug = launch(app, NWIIU_KEEP_DIAGNOSTICS="1", NWIIU_SHADER_CACHE_DIR="/private")
             self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
             self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")
         custom_profile = build.fast_launch_settings("a" * 64, profile=self.root / "custom.toml")
         for option in ("STARVE_GUARD_MS", "TEX_SAMPLE_C", "TEX_ARRAY", "RT_MIP", "CUBE", "TEX_SNORM", "TEX_OFFSETS", "SCAN_RGB10_TABLE",
-                       "MSL_SCALAR_REGS", "TEX_SIG_FAST", "RENDER_THREAD_YIELD"):
+                       "MSL_SCALAR_REGS", "TEX_SIG_FAST", "RENDER_THREAD_YIELD", "LATTE_TRIG_TURNS"):
             self.assertNotIn("NWIIU_" + option, custom_profile)
         with self.assertRaises(ValueError):
             build.fast_launch_settings("not-a-digest")
@@ -562,6 +576,7 @@ class NativeBuildTest(unittest.TestCase):
             fast_values = dict(line.split("=", 1) for line in (fast_data / "latest.log").read_text().splitlines()
                                if line.startswith("NWIIU_"))
             self.assertEqual(fast_values["NWIIU_DOT_MODIFIERS"], "0")
+            self.assertNotIn("NWIIU_LATTE_TRIG_TURNS", fast_values)
             build.subprocess.run([fast_app / "Contents/MacOS/Launch"],
                                  env={"PATH": "/bin:/usr/bin", "NWIIU_USER_DIR": str(fast_data),
                                       "NWIIU_DOT_MODIFIERS": "1"},

@@ -128,6 +128,25 @@ void test_depth_sample_path() {
                   "fix: no GPU entry -> RAM");
 }
 
+void test_depth_feedback() {
+    constexpr uint32_t image = 0xE1535000;
+    constexpr std::array<uint32_t, 2> tv{1280, 720}, pad{848, 480};
+    test::require(!depth_feedback_matches(false, image, tv, image, tv) &&
+                  !depth_feedback_matches(true, 0, tv, 0, tv) &&
+                  !depth_feedback_matches(true, image, pad, image, tv) &&
+                  !depth_feedback_matches(true, image, tv, image + 1024, tv),
+                  "feedback selection ignores non-overlapping views and disabled mode");
+    const bool exact = depth_feedback_matches(true, image, tv, image, tv);
+    test::require(exact && !depth_entry_matches(exact, image, pad, pad, image, tv) &&
+                  !depth_entry_matches(exact, image, tv, pad, image, tv) &&
+                  depth_entry_matches(exact, image, tv, tv, image, tv),
+                  "feedback selection rejects smaller descriptors and attachments");
+    for (const bool last_bound : {false, true})
+        test::require(depth_sample_path(exact, true, true, last_bound) ==
+                          DepthSamplePath::gpu_snapshot,
+                      "depth feedback snapshots even if the previous binding changed");
+}
+
 void test_depth_entry_match_and_copy() {
     constexpr std::array<uint32_t, 2> scene{1280, 720};
     constexpr std::array<uint32_t, 2> shadow{1024, 1024};
@@ -275,6 +294,7 @@ int main() {
     test_plan_drops_trailing_and_masks_holes();
     test_pack_roundtrip();
     test_depth_sample_path();
+    test_depth_feedback();
     test_depth_entry_match_and_copy();
     test_vertex_int();
     test_misc();

@@ -237,6 +237,16 @@ constexpr bool depth_entry_matches(bool fix_on, uint32_t entry_image,
                         attachment_size == sampled_size));
 }
 
+// A depth feedback draw samples its own depth attachment. An older target
+// at the same address (e.g. the other display) must not provide the sample.
+constexpr bool depth_feedback_matches(bool on, uint32_t attached_image,
+                                      std::array<uint32_t, 2> attached_size,
+                                      uint32_t sampled_image,
+                                      std::array<uint32_t, 2> sampled_size) {
+    return on && attached_image != 0 && attached_image == sampled_image &&
+           attached_size == sampled_size;
+}
+
 // GX2ConvertDepthBufferToTextureSurface on GPU: needs a GPU depth source of
 // the same size as the destination texture and no mip/slice arguments.
 constexpr bool depth_copy_possible(bool gate_on, bool has_gpu_source,

@@ -124,6 +124,7 @@ public:
     void wake_waiters(uint32_t wait_object);
     bool release_rendezvous(uint32_t address, uint32_t arrivals);
     void sleep_current(uint64_t delta_ticks);
+    void sleep_current_until(uint64_t wake_tick);
     void dump_threads(std::ostream& output) const;
     // Host threads running Cafe cores (NWIIU_HOST_THREADS); 0 = cooperative.
     uint32_t host_thread_count() const { return host_thread_count_; }
