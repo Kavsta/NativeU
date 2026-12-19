@@ -1,0 +1,31 @@
+# Adapted from Kavsta/SplashComp 21dc817. See configs/color-splash/LICENSE.
+# EU retail revision only. The LZ11 loop entry and exit are executable-specific.
+project_name  = "Paper Mario: Color Splash"
+target_prefix = "paper-mario-color-splash"
+
+[target]
+sha256   = "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2"
+title_id = "000500001F600B00"
+
+[generator]
+chain_blocks     = true
+batch_accounting = true
+lean_guard      = true
+
+[hle_hooks]
+"0233C76C" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CB44)"
+
+[shader_scan]
+containers = ["nw4f_bfsha", "gfd", "rpx_gfd"]
+roots = ["content/shaders", "content/Effect"]
+compression = ["lz11_wrapped", "none"]
+extensions = ["ptcl"]
+key_path = "pm4_dl"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+[shader_list]
+list       = "configs/color-splash/color-splash.nwpl"
+signatures = "configs/color-splash/color-splash.nwsg"
+gates      = "raster,formats"
+allow      = "configs/color-splash/live-allow.tsv"

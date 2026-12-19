@@ -122,6 +122,7 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
         switch (relocation.type) {
         case nwiiu::analyzer::kRppcAddr32:
         case nwiiu::analyzer::kRppcRel24:
+        case nwiiu::analyzer::kRppcRel14:
         case nwiiu::analyzer::kRppcEmbSda21:
             width = 4;
             break;
@@ -219,6 +220,24 @@ case nwiiu::analyzer::kRppcRel16Ha:
                      .second) {
                 throw std::runtime_error("duplicate branch override");
             }
+            break;
+        }
+        case nwiiu::analyzer::kRppcRel14: {
+            if ((relocation.source_address | target) % 4 != 0) {
+                throw std::runtime_error("REL14 source and target must be aligned");
+            }
+            const uint32_t word = image.memory.fetch32(relocation.source_address);
+            if (nwiiu::analyzer::PpcInstruction{word}.opcode() != 16 ||
+                (word & 2u) != 0) {
+                throw std::runtime_error(
+                    "REL14 source must be a relative conditional branch");
+            }
+            const int64_t displacement =
+                static_cast<int64_t>(target) - relocation.source_address;
+            if (displacement < -0x8000 || displacement > 0x7FFC) {
+                throw std::runtime_error("REL14 displacement is out of range");
+            }
+            image.branch_overrides.emplace(relocation.source_address, target);
             break;
         }
         case nwiiu::analyzer::kRppcEmbSda21: {

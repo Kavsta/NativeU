@@ -405,6 +405,89 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual("--chain-blocks" in commands[2], not partial)
                 self.assertEqual("--only-functions" in commands[2], partial)
 
+    def test_color_splash_revision_and_first_visit_catalog(self):
+        config = build.COLOR_SPLASH
+        title = "000500001f600b00"
+        digest = "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2"
+        self.assertEqual(build.wiiu_profile(digest), config)
+        self.assertEqual(build.wiiu_profile(digest, title_id=title.upper()), config)
+        self.assertEqual(build.wiiu_profile(digest, config, title), config)
+        self.assertEqual(build.wiiu_save_key(digest, profile=config), "title-" + title)
+        with self.assertRaisesRegex(ValueError, "title ID"):
+            build.wiiu_profile(digest, title_id="000500001f600a00")
+        for selected in (config, None):
+            with self.assertRaisesRegex(ValueError, "pinned"):
+                build.wiiu_profile("1" * 64, selected, title)
+        self.assertEqual(build.wiiu_profile("1" * 64, title_id="000500001f600a00"),
+                         build.ROOT / "configs/generic.toml")
+        # Only metadata from the first-visit release of SplashComp belongs in the app.
+        resources = self.root / "Resources"
+        resources.mkdir()
+        build.package_title_config(config, resources)
+        directory = resources / "configs/color-splash"
+        catalog = {
+            "color-splash.nwpl": "5457871588f19e80acc7ac5358c296b8fb936372d538cba7d77043b9f6f0caf8",
+            "color-splash.nwsg": "f5f1861bd91910f9e353ec14f55b5abcd0ed27fa8c76c282ed03ddd8d2833cf9",
+            "color-splash.nwvr": "e9017c43ef949305a2062a80fb1d795efc156d5a2fc3957a937ba44c790444a5",
+        }
+        self.assertEqual({p.name for p in directory.iterdir()}, set(catalog) | {"live-allow.tsv"})
+        for name, expected in catalog.items():
+            self.assertEqual(build.sha256(directory / name), expected)
+        self.assertFalse(any(line.strip() and not line.startswith("#")
+                             for line in (directory / "live-allow.tsv").read_text().splitlines()))
+        self.assertTrue((resources / "SplashComp-LICENSE.txt").is_file())
+
+    def test_color_splash_app_auto_config_and_overrides(self):
+        runner = self.file("runner", b"#!/bin/bash\nenv\nprintf 'arg %s\\n' \"$@\"\n")
+        runner.chmod(0o755)
+        source = self.file("EU/code/main.rpx", b"fixture")
+        title = "000500001f600b00"
+        digest = build.sha256(source)
+        self.file("EU/code/app.xml", f"<app><title_id>{title}</title_id></app>".encode())
+        data = self.root / "private data"
+        app = self.root / "Splash Trial.app"
+        target = dict(sha256=digest, title_id=title)
+        with patch.object(build, "splash_target", return_value=target), patch.object(build, "run"):
+            self.assertEqual(build.rpx_metadata(source), (title, build.sha256(source.parent / "app.xml"), "app.xml"))
+            config = build.wiiu_profile(digest, title_id=title)
+            build.package(app, "wiiu", "title-" + title, runner, source, Path("/opt/homebrew"),
+                          title_config=config, fast_digest=digest)
+        launch = app / "Contents/MacOS/Launch"
+        font = self.file("font file.ttf", b"font")
+        self.file("Library/Application Support/nWiiURecomp/dsu-server.txt", b"127.0.0.1:26760")
+        mappings = self.file("Library/Application Support/nWiiURecomp/controllers.txt")
+        env = dict(PATH="/bin:/usr/bin", NWIIU_USER_DIR=str(data), HOME=str(self.root),
+                   NWIIU_SHARED_FONT=str(font), NWIIU_AUTO_A="1", NWIIU_PAD_SCRIPT="test.pad")
+
+        def launch_env(**overrides):
+            build.subprocess.run([launch, "discard"], env={**env, **overrides}, check=True)
+            log = (data / "latest.log").read_text()
+            self.assertIn("arg --shared-font\narg " + str(font), log)
+            self.assertNotIn("arg discard", log)
+            return dict(line.split("=", 1) for line in log.splitlines() if line.startswith("NWIIU_"))
+
+        defaults = launch_env()
+        self.assertEqual(defaults["NWIIU_PROFILE"], "color-splash-fast")
+        self.assertEqual(defaults["NWIIU_SHADER_CACHE_DIR"], str(data / "shaders" / digest))
+        self.assertEqual(defaults["NWIIU_CONTROLLER_MAPPINGS"], str(mappings))
+        self.assertEqual(defaults["NWIIU_DSU_SERVER"], "127.0.0.1:26760")
+        self.assertEqual(defaults["NWIIU_FPS_CAP"], "30")
+        self.assertEqual(defaults["NWIIU_SHADER_PREWARM_HOLD"], "1")
+        self.assertEqual(defaults["NWIIU_DRC_PRESENT"], "1")
+        for flag in ("AUTO_A", "PAD_SCRIPT", "DOT_MODIFIERS", "HOST_THREADS", "ASYNC_RENDER", "MUTE"):
+            self.assertNotIn("NWIIU_" + flag, defaults)
+        custom = launch_env(NWIIU_SWAP_PACE="0", NWIIU_DSU_SERVER="", NWIIU_SHADER_CACHE="0",
+                            NWIIU_DRC_PRESENT="0", NWIIU_KEEP_DIAGNOSTICS="1")
+        self.assertNotIn("NWIIU_DRC_PRESENT", custom)
+        self.assertEqual(custom["NWIIU_PAD_SCRIPT"], "test.pad")
+        self.assertNotIn("NWIIU_FPS_CAP", custom)
+        self.assertEqual(custom["NWIIU_DSU_SERVER"], "")
+        self.assertEqual(custom["NWIIU_SHADER_CACHE"], "0")
+        source.write_bytes(b"changed revision")
+        result = build.subprocess.run([launch], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"executable changed", result.stderr)
+
     def tphd_profiles(self):
         digest = "28922198517578c9261ac0b0b04a586252033d3bbcf7980b79e37638775b12a9"
         us = self.file("game/configs/tphd-us-v81.toml",

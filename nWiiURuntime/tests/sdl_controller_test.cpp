@@ -1,11 +1,51 @@
-#include "runtime/sdl_controller.h"
+#include "runtime/sdl_input_controls.h"
 #include "test_support.h"
 
 using namespace nwii::runtime;
 
+namespace {
+uint32_t press(const InputBindings& bindings, SDL_Scancode key) {
+    std::array<bool, SDL_SCANCODE_COUNT> keys{};
+    keys[key] = true;
+    return bindings.keyboard_input(keys.data(), int(keys.size())).buttons;
+}
+
+void profile_bindings() {
+    using namespace vpad_button;
+    for (const char* profile : {"color-splash", "color-splash-fast"}) {
+        const auto bindings = input_bindings_for_profile(profile, nullptr);
+        test::require(bindings.path().filename() == "splash-controls.ini", "reuse SplashComp settings");
+        test::require(press(bindings, SDL_SCANCODE_SPACE) == a && press(bindings, SDL_SCANCODE_RETURN) == b &&
+                      press(bindings, SDL_SCANCODE_ESCAPE) == 0 && press(bindings, SDL_SCANCODE_T) == x &&
+                      press(bindings, SDL_SCANCODE_Y) == y, "Color Splash face buttons");
+    }
+    for (const char* profile : std::array<const char*, 3>{nullptr, "wwhd-fast", "tphd"}) {
+        const auto bindings = input_bindings_for_profile(profile, nullptr);
+        test::require(bindings.path().filename() == "controls.ini", "shared settings for other games");
+        test::require(press(bindings, SDL_SCANCODE_SPACE) == a && press(bindings, SDL_SCANCODE_RETURN) == a &&
+                      press(bindings, SDL_SCANCODE_ESCAPE) == b, "shared keyboard defaults");
+    }
+
+    test::TempDir temp;
+    const auto path = temp.path() / "custom.ini";
+    std::ofstream(path) << "keyboard.a = Q\nkeyboard.y =\ngamepad.a = west\n";
+    auto bindings = input_bindings_for_profile("color-splash-fast", path.string().c_str());
+    std::string error;
+    test::require(bindings.path() == path && bindings.load(error), "explicit input file takes priority");
+    test::require(press(bindings, SDL_SCANCODE_Q) == a && press(bindings, SDL_SCANCODE_SPACE) == 0 &&
+                  press(bindings, SDL_SCANCODE_Y) == 0 && bindings.name(0, false) == "west",
+                  "keyboard and controller overrides including unbound keys");
+    test::require(press(bindings, SDL_SCANCODE_RETURN) == b, "partial file inherits title defaults");
+    bindings.reset();
+    test::require(press(bindings, SDL_SCANCODE_SPACE) == a && press(bindings, SDL_SCANCODE_RETURN) == b &&
+                  bindings.name(0, false) == "east", "reset restores title defaults");
+}
+} // namespace
+
 int main() {
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) return 77;
+    profile_bindings();
     int devices = 0;
     SDL_free(SDL_GetGamepads(&devices));
     if (devices != 0) {
@@ -48,6 +88,10 @@ int main() {
                   "SDL position, click and trigger reach the correct VPAD bits");
     test::require(state.sticks[1] == 1.0f && state.sticks[2] == 0.0f,
                   "SDL Y points up and the radial dead zone filters drift");
+
+    const auto splash = input_bindings_for_profile("color-splash", nullptr).gamepad_input(controller.gamepad());
+    test::require(splash.buttons == state.buttons && splash.sticks == state.sticks,
+                  "Color Splash uses the shared physical controller layout");
 
     SDL_CloseJoystick(joystick);
     test::require(SDL_DetachVirtualJoystick(id), "virtual controller detached");

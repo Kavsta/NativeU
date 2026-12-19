@@ -87,7 +87,12 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
             return coreinit_.post_message(queue, message, pc);
         });
-    cafe_runtime_.register_imports(executor_);
+    std::map<uint32_t, uint32_t> guest_imports;
+    if (const char* cafe_libs = std::getenv("NWIIU_CAFE_LIBS");
+        cafe_libs != nullptr && *cafe_libs != '\0') {
+        guest_imports = coreinit_.mount_cafe_libs(cafe_libs);
+    }
+    cafe_runtime_.register_imports(executor_, guest_imports);
     for (const auto& [address, name] : hle_hooks) {
         // Throws "unknown HLE hook" for a name the runtime does not know; an
         // opt-in hook whose gate is off installs nothing.
@@ -729,6 +734,9 @@ void Machine::begin_synchronous_callback(CPUContext& cpu,
     cpu.pc = batch.calls.front().first;
     cpu.lr = callback_return_address_;
     cpu.gpr[3] = batch.calls.front().second;
+    if (batch.second_argument.has_value()) {
+        cpu.gpr[4] = *batch.second_argument;
+    }
 }
 
 bool Machine::call_guest_callbacks(
@@ -745,12 +753,27 @@ bool Machine::call_guest_callbacks(
         (void)argument;
         image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
     }
-    SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}};
+    SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}, {}, {}};
     batch.saved.pc = cpu.lr;
     synchronous_callbacks_[current_->address].push_back(std::move(batch));
     begin_synchronous_callback(
         cpu, synchronous_callbacks_.at(current_->address).back());
     return true;
+}
+
+void Machine::call_module_entry(
+    CPUContext& cpu, uint32_t function, uint32_t handle, uint32_t reason,
+    std::function<void(CPUContext&, uint32_t)> complete) {
+    if (current_ == nullptr || &current_->cpu != &cpu) {
+        throw std::logic_error("module entry requires the calling guest thread");
+    }
+    ensure_callback_return_address();
+    image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
+    SynchronousCallbacks batch{cpu, {{function, handle}}, reason, std::move(complete)};
+    batch.saved.pc = cpu.lr;
+    auto& callbacks = synchronous_callbacks_[current_->address];
+    callbacks.push_back(std::move(batch));
+    begin_synchronous_callback(cpu, callbacks.back());
 }
 
 uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
@@ -859,11 +882,16 @@ bool Machine::return_from_callback() {
             begin_synchronous_callback(current_->cpu, batch);
         } else {
             const uint64_t instructions = current_->cpu.instruction_count;
+            const uint32_t result = current_->cpu.gpr[3];
+            auto complete = std::move(batch.complete);
             current_->cpu = std::move(batch.saved);
             current_->cpu.instruction_count = instructions;
             synchronous->second.pop_back();
             if (synchronous->second.empty()) {
                 synchronous_callbacks_.erase(synchronous);
+            }
+            if (complete) {
+                complete(current_->cpu, result);
             }
         }
         enqueue(*current_);

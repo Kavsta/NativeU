@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/cafe_abi.h"
+#include "runtime/dynamic_rpl.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
@@ -59,6 +60,9 @@ public:
     CafeCoreinit& operator=(CafeCoreinit&&) = delete;
 
     void attach_machine(Machine& machine);
+    // Returns guest function bindings by import slot for dispatch setup.
+    std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
+    HleAction release_cafe_library(CPUContext& cpu);
     void register_handlers(CafeRuntime& runtime);
     // tphd-hle: non-blocking OSSendMessage from the host (FS async results).
     // False when the queue is full. Faults on a queue that was never inited.
@@ -402,6 +406,16 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
     std::vector<uint8_t> shared_font_;
     uint32_t dynload_alloc_{};
     uint32_t dynload_free_{};
+    struct CafeLibrary {
+        std::string name;
+        uint32_t entry{};
+        RplExports exports;
+        uint32_t references{};
+        bool calling_entry{};
+    };
+    std::map<uint32_t, CafeLibrary> cafe_libraries_;
+    std::optional<HleAction> acquire_cafe_library(CPUContext& cpu);
+    std::optional<HleAction> find_cafe_library_export(CPUContext& cpu);
 std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint32_t shared_font_address_{};
     bool overlay_arena_enabled_ = false;

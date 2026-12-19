@@ -20,6 +20,7 @@
 namespace nwii::runtime {
 
 enum class InputSource { automatic, keyboard, gamepad, dsu };
+enum class InputPreset { shared, color_splash };
 
 struct InputAction {
     const char* name;
@@ -63,7 +64,8 @@ public:
     static constexpr size_t stick_start = count - 8;
     static constexpr std::string_view sources[] = {"automatic", "keyboard", "gamepad", "dsu"};
 
-    explicit InputBindings(std::filesystem::path path) : path_(std::move(path)) {
+    explicit InputBindings(std::filesystem::path path, InputPreset preset = InputPreset::shared)
+        : path_(std::move(path)), preset_(preset) {
         reset();
     }
 
@@ -72,10 +74,15 @@ public:
         device.clear();
         for (size_t i = 0; i < count; ++i) {
             keys_[i] = {input_actions[i].key, SDL_SCANCODE_UNKNOWN};
+            if (input_actions[i].mask == vpad_button::a) {
+                // Color Splash reserves Return for B. Other titles accept either A key.
+                if (preset_ == InputPreset::color_splash) keys_[i][0] = SDL_SCANCODE_SPACE;
+                else keys_[i][1] = SDL_SCANCODE_SPACE;
+            } else if (input_actions[i].mask == vpad_button::b && preset_ == InputPreset::color_splash) {
+                keys_[i][0] = SDL_SCANCODE_RETURN;
+            }
             set(i, false, input_actions[i].gamepad);
         }
-        // Keep both legacy keys for A in generated runners.
-        keys_.front()[1] = SDL_SCANCODE_SPACE;
     }
 
     std::string name(size_t index, bool keyboard) const {
@@ -188,7 +195,7 @@ public:
             error = "Could not open the bindings file.";
             return false;
         }
-        InputBindings candidate(path_);
+        InputBindings candidate(path_, preset_);
         std::string line;
         for (size_t number = 1; std::getline(file, line); ++number) {
             trim(line);
@@ -324,6 +331,7 @@ private:
     }
 
     std::filesystem::path path_;
+    InputPreset preset_;
     std::array<std::array<SDL_Scancode, 2>, count> keys_{};
     std::array<GamepadBinding, count> gamepad_{};
 };

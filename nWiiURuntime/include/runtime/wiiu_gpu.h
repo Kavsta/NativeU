@@ -397,10 +397,11 @@ public:
         try {
             // pmprep: extended records carry the colour-format pack and the
             // raster word, so gate-on pipelines are rebuilt too.
-            const auto formats = unpack_host_format_pack(record.format_pack);
+            const auto formats = prewarm_target_formats(
+                record.format_pack, unpack_raster_key(record.raster_key) ? record.mrt_masks : 0);
             graphics_pipeline(key, translated, streams, formats,
                               record.raster_key, record.mrt_masks,
-                              record.mrt_blend);
+                              record.mrt_blend, &record);
             return true;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "SHADER-PREWARM pipeline failed: %s\n",
@@ -2759,10 +2760,14 @@ private:
         std::span<const VertexStream> streams,
         std::span<const HostFormat> formats, uint64_t raster_key,
         uint32_t mrt_masks = 0,
-        const std::array<uint32_t, 7>& mrt_blend = {}) {
+        std::array<uint32_t, 7> mrt_blend = {},
+        const shcache::PipelineRecord* replay = nullptr) {
+        if (formats.size() > 1 && unpack_raster_key(raster_key)) {
+            normalize_mrt_blend(mrt_blend, mrt_masks, formats.size());
+        }
         if (!shader_async::enabled()) {
             return build_pipeline(base_key, translated, streams, formats,
-                                  raster_key, mrt_masks, mrt_blend);
+                                  raster_key, mrt_masks, mrt_blend, replay);
         }
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
@@ -2780,7 +2785,7 @@ private:
         }
         if (shader_async::on_worker_flag()) {
             return build_pipeline(base_key, translated, streams, formats,
-                                  raster_key, mrt_masks, mrt_blend);
+                                  raster_key, mrt_masks, mrt_blend, replay);
         }
         uint64_t blend_fold = 0;
         for (const auto w : mrt_blend) {
@@ -2794,7 +2799,7 @@ private:
             static_cast<uint64_t>(std::get<2>(base_key)) |
                 static_cast<uint64_t>(mrt_masks) << 32,
             format_pack, raster_key ^ blend_fold};
-        if (!progress::t_replay_thread) {  // the render thread, not prewarm
+        if (!replay && !progress::t_replay_thread) {  // only enqueue live draws
             std::vector<VertexStream> stream_copy;
             stream_copy.reserve(streams.size());
             for (const auto& s : streams) {
@@ -2851,7 +2856,7 @@ private:
             }
         } release{queue, akey, external};
         return build_pipeline(base_key, translated, streams, formats,
-                              raster_key, mrt_masks, mrt_blend);
+                              raster_key, mrt_masks, mrt_blend, replay);
     }
 
     SDL_GPUGraphicsPipeline* build_pipeline(
@@ -2860,7 +2865,8 @@ private:
         std::span<const VertexStream> streams,
         std::span<const HostFormat> formats, uint64_t raster_key,
         uint32_t mrt_masks = 0,
-        const std::array<uint32_t, 7>& mrt_blend = {}) {
+        const std::array<uint32_t, 7>& mrt_blend = {},
+        const shcache::PipelineRecord* replay = nullptr) {
         framecost::Scope pipe_cost(framecost::Pipeline);
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
@@ -3317,12 +3323,14 @@ private:
             }
             // pmprep: the extended journal carries format pack + raster word,
             // so every pipeline is journalled (legacy ones as zero words).
+            // Journal the source identity on replay. Recording host placeholders
+            // as fresh variants would duplicate list records on the next launch.
             cache->note_pipeline_ext(
                 translated,
                 (static_cast<uint64_t>(std::get<1>(key)) << 32) |
                     std::get<0>(key),
-                std::get<2>(key), descs, format_pack, raster_key, mrt_masks,
-                mrt_blend);
+                std::get<2>(key), descs, replay ? replay->format_pack : format_pack,
+                raster_key, mrt_masks, replay ? replay->mrt_blend : mrt_blend);
         }
         return result;
     }

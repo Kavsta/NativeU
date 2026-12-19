@@ -28,7 +28,8 @@ public:
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
-    void register_imports(Executor& executor) const;
+    void register_imports(Executor& executor,
+                          const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
     void service_audio_clock(uint64_t monotonic_ns);
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }

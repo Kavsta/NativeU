@@ -14,6 +14,8 @@
 // Inactive slots below the highest active one stay attached with a zero write
 // mask (the pass needs a gap-free attachment list); slots above it are dropped.
 
+#include "runtime/gx2_format.h"
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -108,6 +110,23 @@ constexpr uint8_t packed_write_mask(uint32_t packed, uint8_t target0_mask,
     return static_cast<uint8_t>((packed >> (4 * (i - 1))) & 0xFu);
 }
 
+// The renderer binds a distinct RGBA8 placeholder for each inactive MRT
+// slot below the highest active one. Older journals carry the original
+// targets' formats there. Use the host attachments for pipeline creation
+// while keeping the stored records and shader identities intact.
+inline constexpr HostFormat kMrtPlaceholderFormat = HostFormat::rgba8;
+
+inline std::vector<HostFormat> prewarm_target_formats(uint64_t pack, uint32_t masks) {
+    auto formats = unpack_host_format_pack(pack);
+    // Slot zero is always the real target. A legacy mask has no per-slot data.
+    for (unsigned i = 1; i < formats.size(); ++i) {
+        if (packed_write_mask(masks, 0xFu, i) == 0) {
+            formats[i] = kMrtPlaceholderFormat;
+        }
+    }
+    return formats;
+}
+
 // ---- per-target blend state (pmfix3, gate NWIIU_MRT_BLEND) ------------------
 // Latte has one CB_BLENDn_CONTROL word per colour target and one enable bit
 // per target in CB_COLOR_CONTROL bits 8..15. Packed word for the pipeline key:
@@ -169,6 +188,19 @@ constexpr TargetBlend target_blend(uint32_t cb_color_control,
 
 constexpr uint32_t pack_target_blend(const TargetBlend& b) {
     return 0x40000000u | (b.enabled ? 0x80000000u : 0u) | (b.word & 0x3FFFFFFFu);
+}
+
+// A masked placeholder cannot write any channel. Discard its stale blend
+// registers before both synchronous and async pipeline lookups. Only visit
+// attached slots: unused words can carry depth bias instead of blend state.
+constexpr void normalize_mrt_blend(std::array<uint32_t, kMrtMaxTargets - 1>& words,
+                                   uint32_t masks, size_t count) {
+    if ((masks >> 31) == 0) return;
+    for (unsigned i = 1; i < count && i < kMrtMaxTargets; ++i) {
+        if (packed_write_mask(masks, 0xFu, i) == 0) {
+            words[i - 1] = pack_target_blend({false, 1u});
+        }
+    }
 }
 
 // Pipeline-key words for targets 1..7 (index i-1). All zero when the gate is

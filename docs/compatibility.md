@@ -2,7 +2,7 @@
 
 [WiiURecompMac](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 18 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 19 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
@@ -23,7 +23,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | **Dr. Luigi** · USA v0 | Gameplay | Operation L, one player, Classic reached Game Over. TV and GamePad images matched. A warm 720p sample averaged **59.94 FPS** over 290 frame intervals. Audio, save reload and other modes remain unverified. |
 | **Mario Party 10** · USA · `WUP-P-ABAE` | Gameplay | Virtual Wii Remote input worked in Mushroom Park. A replay verified the dice roll, train movement, Mini Star pickup and handoff to the CPU. Loading hitches and dips below 60 FPS remain. Full matches and the complete minigame roster remain unverified. |
 | **Nintendo Land** · USA v32 | Gameplay | Scripted touch input cleared two gates in Yoshi’s Fruit Cart. [Follow-up tests](nintendo-land.md#graphics-and-pipeline-verification) verified the Mii faces and measured **59.65 FPS** in a Gate 1 sample. The plaza and picker ran more slowly. Hitches and jagged shadows remain. Other attractions are unverified. |
-| **[Paper Mario: Color Splash](https://github.com/Kavsta/SplashComp)** · EU v0 | Gameplay · separate build | [SplashComp](https://github.com/Kavsta/SplashComp) reached the world map, Port Prisma and a Ruddy Road card battle. A full playthrough remains unverified. |
+| **[Paper Mario: Color Splash](games/color-splash.md)** · EU v0 | Gameplay | The shared app reached Port Prisma and the Blue District. Cold and warm early-save runs prepared 1,337 pipelines with zero live compiles. A separate Ruddy Road replay verified a GamePad card attack. Full playthrough unverified. |
 | **Splatoon** · USA v288 | Offline Plaza control verified | USA v16 with the [v288 update](dual-native-build.md) and [experimental Metal settings](wiiu-performance.md#splatoon-usa-v288). Ink, swimming, wall climbs, crates, the final Super Jump, News and saved Plaza movement worked. Y recentered the camera after reload. [Matched heavy runs](splatoon-firing.md#moving-fire-and-guest-cpu-time) measured **48.70–49.43 FPS** moving and firing. An earlier Plaza run averaged **29.97 FPS**. Visual defects, frame drops and loading hitches remain. Physical motion controls, audio playback, battles and online play are unverified. |
 | **The Legend of Zelda: The Wind Waker HD** · EU v0 | Opening | The profile author reached the Outset opening, HUD and initial control. Some text shows placeholder glyphs. Leaving the house remains unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · EU v81 | Opening | The profile author reached controller selection, name entry and the opening cutscene. Some tall grass is missing. |
@@ -34,7 +34,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 - **Dr. Luigi** uses the shared runtime. Try [`--wiiu-fast`](wiiu-performance.md) with `--app` for the tested US executable. The [measurements](wiiu-performance.md#dr-luigi-us-findings-14-december-2026) used a private save and muted audio.
 - **Mario Party 10** requires `spirv-cross` and the [matching US executable](../configs/mario-party-10-us.toml). The full builder selects the [Metal profile](../profiles/mp10/README.md) automatically. Follow the [setup and virtual Wii Remote instructions](dual-native-build.md#mario-party-10-usa). The [board replay](dual-native-build.md#verification) skipped early rendering for part of the test. [Performance trials](wiiu-performance.md) measured short scenes on development builds.
 - **Nintendo Land** was tested on an Apple silicon development build with private system data, scripted touch and motion, and interpreter fallback. See the [test setup and known issues](nintendo-land.md) before comparing a default build.
-- **Paper Mario: Color Splash** uses a separate build. Follow the [SplashComp macOS build guide](https://github.com/Kavsta/SplashComp/blob/main/docs/building/macos.md). WiiURecompMac does not yet include its game profile or first-visit shader catalog.
+- **Paper Mario: Color Splash** auto-selects the [EU v0 profile](games/color-splash.md) from the executable. Use the standard app builder with the complete game folder.
 - **The Wind Waker HD** uses [`--config configs/wwhd-eu-v0.toml`](../configs/wwhd-eu-v0.toml) and `NWIIU_PROFILE=wwhd-fast` at launch. See the [profile notes](games/wwhd-bringup.md).
 - **Twilight Princess HD** v81 uses [USA](../configs/tphd-us-v81.toml) or [EU](../configs/tphd-eu-v81.toml) settings. The [builder](dual-native-build.md#twilight-princess-hd) checks the title ID as well as the shared executable hash. Install SPIRV-Tools before building the US version.
 

@@ -217,12 +217,10 @@ void test_generic_template_loads() {
     test::require(config.hle_hooks.empty(), "generic profile pins no HLE hooks");
 }
 
-// The checked-in Color Splash profile (MACOS_BUILD.txt passes it to
-// nwiiu-recompile) must keep parsing and keep its identity fields.
+// The pinned Color Splash profile must retain its identity and code generation settings.
 void test_checked_in_color_splash_profile_loads() {
     const auto path =
         std::filesystem::path(NWIIU_CONFIGS_DIR) / "color-splash.toml";
-    if (!title_config_present(path)) return;
     const GameConfig config = nwiiu::analyzer::load_game_config(path);
     test::require(config.project_name == "Paper Mario: Color Splash",
                   "color splash project name");
@@ -230,8 +228,8 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash target prefix matches the CMake prefix");
     test::require(config.target.title_id == "000500001F600B00",
                   "color splash title id");
-    test::require(!config.target.verifies_hash(),
-                  "color splash profile is permissive about the dump hash");
+    test::require(config.target.verifies_hash(),
+                  "color splash must verify the executable before applying the loop hook");
     // One opt-in hook (NWIIU_HLE_LZ11): the inlined LZ11 loop of the resource
     // loader. Its parameter list must survive the TOML string intact.
     test::require(config.hle_hooks.size() == 1 &&
@@ -243,8 +241,8 @@ void test_checked_in_color_splash_profile_loads() {
     // The standard generate command builds the chained, batch-accounted
     // flavour the color-splash-fast profile uses (cscombo 2026-12-05).
     test::require(config.generator_chain_blocks &&
-                      config.generator_batch_accounting,
-                  "color splash generates --chain-blocks --batch-accounting");
+                      config.generator_batch_accounting && config.generator_lean_guard,
+                  "color splash generates --chain-blocks --batch-accounting --lean-guard");
 }
 
 void test_generator_table_sets_option_defaults() {

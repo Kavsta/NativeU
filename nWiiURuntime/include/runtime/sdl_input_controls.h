@@ -10,6 +10,25 @@
 
 namespace nwii::runtime {
 
+inline InputBindings input_bindings_for_profile(const char* profile,
+                                                const char* custom = std::getenv("NWIIU_INPUT_CONFIG")) {
+    const std::string_view name = profile ? profile : "";
+    const bool splash = name == "color-splash" || name == "color-splash-fast";
+    const auto preset = splash ? InputPreset::color_splash : InputPreset::shared;
+    if (custom && *custom) return InputBindings(std::filesystem::absolute(custom), preset);
+
+    // Reuse SplashComp's bindings without changing the shared controls of other games.
+    const char* file = splash ? "splash-controls.ini" : "controls.ini";
+    if (const char* home = std::getenv("HOME"); home && *home) {
+#if defined(__APPLE__)
+        return InputBindings(std::filesystem::path(home) / "Library/Application Support/nWiiURecomp" / file, preset);
+#else
+        return InputBindings(std::filesystem::path(home) / ".config/nWiiURecomp" / file, preset);
+#endif
+    }
+    return InputBindings(std::filesystem::absolute(file), preset);
+}
+
 // SDL and DSU input for the Wii U GamePad channel shared by native runners.
 class SdlInputControls {
 public:
@@ -193,23 +212,9 @@ public:
     }
 
 private:
-    static std::filesystem::path input_config_path() {
-        if (const char* custom = std::getenv("NWIIU_INPUT_CONFIG"); custom && *custom) {
-            return std::filesystem::absolute(custom);
-        }
-        if (const char* home = std::getenv("HOME"); home && *home) {
-#if defined(__APPLE__)
-            return std::filesystem::path(home) / "Library/Application Support/nWiiURecomp/controls.ini";
-#else
-            return std::filesystem::path(home) / ".config/nWiiURecomp/controls.ini";
-#endif
-        }
-        return std::filesystem::absolute("controls.ini");
-    }
-
     SdlController controller_;
     DsuController dsu_;
-    InputBindings bindings_{input_config_path()};
+    InputBindings bindings_{input_bindings_for_profile(std::getenv("NWIIU_PROFILE"))};
     bool capturing_gamepad_{};
     std::optional<std::string> previous_background_hint_;
 };

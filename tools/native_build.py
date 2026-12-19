@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
 BUILD = ROOT / "build/dual"
 MP10 = ROOT / "configs/mario-party-10-us.toml"
+COLOR_SPLASH = ROOT / "configs/color-splash.toml"
 TPHD_EU = ROOT / "configs/tphd-eu-v81.toml"
 TPHD_US = ROOT / "configs/tphd-us-v81.toml"
 TPHD_TITLE_IDS = {
@@ -139,8 +140,9 @@ def rpx_metadata(source, digest=None, *, strict=False):
     meta_path = root / "meta" / "meta.xml"
     app_path = source.parent / "app.xml"
     targets = [tphd_target(p) for p in tphd_profiles() if p.is_file()]
-    shared_rpx = any(digest == target["sha256"] for target in targets)
-    meta = read_title_metadata(meta_path, strict=strict and not shared_rpx)
+    pinned = (any(digest == target["sha256"] for target in targets)
+              or digest == splash_target()["sha256"])
+    meta = read_title_metadata(meta_path, strict=strict and not pinned)
     app = read_title_metadata(app_path)
     # Update-only folders can carry a different executable revision and a
     # base-game meta.xml. Check the update ID before selecting by digest.
@@ -148,7 +150,7 @@ def rpx_metadata(source, digest=None, *, strict=False):
     for record in (app, meta):
         if record:
             reject_tphd_update_only(source, record[0], known_ids)
-    if not shared_rpx:
+    if not pinned:
         return meta
 
     if meta and app and base_title_id(meta[0]) != base_title_id(app[0]):
@@ -211,19 +213,43 @@ def is_tphd_profile(config):
     return config is not None and config.resolve() in {path.resolve() for path in tphd_profiles()}
 
 
+def is_splash_profile(config):
+    return config is not None and config.resolve() == COLOR_SPLASH.resolve()
+
+
+def splash_target():
+    target = profile_target(COLOR_SPLASH)
+    if target["title_id"] != "000500001f600b00":
+        raise ValueError(f"Invalid pinned Color Splash EU target in {COLOR_SPLASH}")
+    return target
+
+
+def bundled_target(config):
+    return splash_target() if is_splash_profile(config) else tphd_target(config)
+
+
 def wiiu_save_key(digest, title_id=None, profile=None):
     if title_id is not None:
         return title_save_key(title_id)
-    if is_tphd_profile(profile):
+    if is_tphd_profile(profile) or is_splash_profile(profile):
         # A metadata-free RPX needs the explicitly selected region to keep the
         # identical USA/EU executable from sharing a save directory.
-        return title_save_key(tphd_target(profile)["title_id"])
+        return title_save_key(bundled_target(profile)["title_id"])
     return digest[:20]
 
 
 def wiiu_profile(digest, config=None, title_id=None):
     # Explicit title profiles must match the pinned revision and any available
     # title metadata. Other explicit configs retain their existing override behavior.
+    if config is None or is_splash_profile(config):
+        target = splash_target()
+        if digest == target["sha256"]:
+            if title_id is not None and base_title_id(title_id) != target["title_id"]:
+                raise ValueError(f"Color Splash EU does not match title ID {title_id}")
+            return COLOR_SPLASH
+        if config is not None or (title_id is not None and base_title_id(title_id) == target["title_id"]):
+            raise ValueError("Color Splash EU requires the pinned v0 RPX revision for its LZ11 hook. "
+                             "Use a custom --config for other revisions.")
     if config is not None:
         resolved = config.resolve()
         if resolved == MP10.resolve():
@@ -419,7 +445,7 @@ def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False, ext
         if fast and not mp10:
             options = ["--chain-blocks", "--batch-accounting", "--lean-guard"]
         env = dict(os.environ, NWIIU_NATIVE_REGIONS="1") if fast else None
-        previous = generated_state(generated) if edge_sources else {}
+        previous = generated_state(generated) if edge_sources or is_splash_profile(config) else {}
         stamp.unlink(missing_ok=True)
         run([generator, *options, *edge_args, "--config", config, *extra, source, generated], env=env)
         restore_unchanged(generated, previous)
@@ -500,6 +526,9 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     """Emit only trusted constants into the app. Never interpolate a path into shell code."""
     if not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Expected an RPX SHA-256")
+    if is_splash_profile(profile):
+        # The generic fast defaults salt shader IDs and invalidate this catalog.
+        return ""
     if compatibility:
         return "\n".join(f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
                          for key, value in COMPAT_FAST_DEFAULTS.items())
@@ -541,6 +570,41 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     return "\n".join(lines)
 
 
+# Adapted from SplashComp tools/run-color-splash-macos.sh (configs/color-splash/LICENSE).
+SPLASH_SETTINGS = r'''# Match SplashComp's first-visit shader keys and single-host-thread pacing.
+export NWIIU_GPU_BACKEND="${NWIIU_GPU_BACKEND-metal}"
+if [[ "${NWIIU_SWAP_PACE:-1}" != 0 ]]; then
+    export NWIIU_FPS_CAP="${NWIIU_FPS_CAP-30}"
+fi
+export NWIIU_AUDIO_WALL_CLOCK="${NWIIU_AUDIO_WALL_CLOCK-1}"
+export NWIIU_SHADER_OPTIMIZE="${NWIIU_SHADER_OPTIMIZE-1}"
+export NWIIU_TEX_SIG_FAST="${NWIIU_TEX_SIG_FAST-1}"
+export NWIIU_NATIVE_MOVIE="${NWIIU_NATIVE_MOVIE-2}"
+export NWIIU_NATIVE_MOVIE_MATRIX="${NWIIU_NATIVE_MOVIE_MATRIX-bt601_full}"
+export NWIIU_NATIVE_MOVIE_GAMMA="${NWIIU_NATIVE_MOVIE_GAMMA-2.2}"
+export NWIIU_SHADER_CACHE="${NWIIU_SHADER_CACHE-1}"
+export NWIIU_SHADER_PREWARM="${NWIIU_SHADER_PREWARM-1}"
+export NWIIU_SHADER_PREWARM_HOLD="${NWIIU_SHADER_PREWARM_HOLD-1}"
+export NWIIU_WINDOW_TITLE="${NWIIU_WINDOW_TITLE-Paper Mario: Color Splash}"
+# The renderer checks presence, so translate a zero override into an unset flag.
+if [[ "${NWIIU_DRC_PRESENT-1}" == 0 ]]; then unset NWIIU_DRC_PRESENT; else export NWIIU_DRC_PRESENT=1; fi
+if [[ "${NWIIU_KEEP_DIAGNOSTICS:-0}" != 1 ]]; then
+    unset NWIIU_FRAME_DUMP_INTERVAL NWIIU_PAD_SCRIPT NWIIU_PAD_SCRIPT_ONLY
+    unset NWIIU_COLOR_LIVE_WARP NWIIU_COLOR_LIVE_PAD NWIIU_COLOR_STORY_RATE
+fi
+controller_dir="$HOME/Library/Application Support/nWiiURecomp"
+if [[ -z ${NWIIU_CONTROLLER_MAPPINGS+x} && -f "$controller_dir/controllers.txt" ]]; then
+    export NWIIU_CONTROLLER_MAPPINGS="$controller_dir/controllers.txt"
+fi
+if [[ -z ${NWIIU_DSU_SERVER+x} && -f "$controller_dir/dsu-server.txt" ]]; then
+    IFS= read -r NWIIU_DSU_SERVER < "$controller_dir/dsu-server.txt" || true
+    export NWIIU_DSU_SERVER
+fi
+font=${NWIIU_SHARED_FONT:-/Applications/Cemu.app/Contents/SharedSupport/resources/sharedFonts/CafeStd.ttf}
+if [[ -f "$font" ]]; then set -- --shared-font "$font"; fi
+'''
+
+
 WIIU_LAUNCH = r'''#!/bin/bash
 set -eu
 umask 077
@@ -549,6 +613,13 @@ IFS= read -r rpx < "$bin/../Resources/input.txt"
 if [[ ! -f "$rpx" ]]; then
     echo "Missing game input: $rpx"
     exit 1
+fi
+if [[ -f "$bin/../Resources/rpx.sha256" ]]; then
+    IFS= read -r expected < "$bin/../Resources/rpx.sha256"
+    if [[ "$(/usr/bin/shasum -a 256 < "$rpx" | cut -d' ' -f1)" != "$expected" ]]; then
+        echo "Wii U executable changed. Rebuild the app before opening this save." >&2
+        exit 1
+    fi
 fi
 if [[ -f "$bin/../Resources/meta.sha256" ]]; then
     IFS= read -r expected < "$bin/../Resources/meta.sha256"
@@ -581,18 +652,22 @@ data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}
 mkdir -p "$data/saves"
 cd "$data"
 exec > "$data/latest.log" 2>&1
+set --
 # @WIIU_SETTINGS@
 # @WIIU_PROFILE_SETTINGS@
-exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615
+exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instructions 18446744073709551615 "$@"
 '''
 
 
 def package_title_config(title_config, resources):
-    """Bundle a TPHD config and its relative pipeline-list metadata."""
+    """Bundle a pinned title config and its relative pipeline-list metadata."""
     title_config = title_config.resolve()
     if not title_config.is_file():
         raise ValueError(f"Cannot package missing Wii U title config: {title_config}")
-    tphd_target(title_config)
+    bundled_target(title_config)
+    splash = is_splash_profile(title_config)
+    if splash:
+        shutil.copy2(title_config.parent / "color-splash/LICENSE", resources / "SplashComp-LICENSE.txt")
     packaged = resources / "configs" / title_config.name
     packaged.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(title_config, packaged)
@@ -604,7 +679,7 @@ def package_title_config(title_config, resources):
     source_root = title_config.parent.parent if title_config.parent.name == "configs" else title_config.parent
     for key in ("list", "signatures", "allow"):
         relative = shader_list.get(key)
-        if relative is None:
+        if relative is None and not splash:
             continue
         if not isinstance(relative, str) or not relative:
             raise ValueError(f"Invalid [shader_list].{key} in {title_config}")
@@ -621,6 +696,8 @@ def package_title_config(title_config, resources):
         shutil.copy2(source, destination)
         if key == "signatures":
             variant_rules = source.with_suffix(".nwvr")
+            if splash and not variant_rules.is_file():
+                raise ValueError(f"Missing Color Splash shader variants: {variant_rules}")
             if variant_rules.is_file():
                 shutil.copy2(variant_rules, destination.with_suffix(".nwvr"))
     return resources / "configs" / title_config.name
@@ -657,14 +734,22 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                 title_config = title_config.expanduser().resolve()
                 bundled_config = package_title_config(title_config, res)
                 config_name = bundled_config.name
-                profile_digest = tphd_target(title_config)["sha256"]
+                profile_digest = bundled_target(title_config)["sha256"]
+                splash = is_splash_profile(title_config)
+                preset = "color-splash-fast" if splash else "tphd"
                 profile_settings = f'''if [[ "${{NWIIU_PROFILE+x}}" != x ]]; then
-    export NWIIU_PROFILE=tphd
+    export NWIIU_PROFILE={preset}
 fi
 if [[ "${{NWIIU_TITLE_CONFIG+x}}" != x ]]; then
     export NWIIU_TITLE_CONFIG="$bin/../Resources/configs/{config_name}"
 fi
 export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_digest}}}"'''
+                if splash:
+                    profile_settings += "\n" + SPLASH_SETTINGS
+                    if source.suffix.lower() != ".wua":
+                        if sha256(source) != profile_digest:
+                            raise ValueError("Color Splash RPX changed while building")
+                        (res / "rpx.sha256").write_text(profile_digest + "\n")
             launcher = launcher.replace("# @WIIU_PROFILE_SETTINGS@", profile_settings)
             if "\n" in str(source):
                 raise ValueError("Newlines in Wii U input paths are unsupported")
@@ -860,11 +945,12 @@ def main():
                     print(f"Default Wii U user folder: WiiU/{key}. Existing hash-based saves "
                           "stay in place. Set NWIIU_USER_DIR to select an existing user folder.")
                 mp10 = args.only_functions is None and selected_config.resolve() == MP10.resolve()
+                bundled = is_tphd_profile(selected_config) or is_splash_profile(selected_config)
                 result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
                                  identity_path=identity_path,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
                                  fast_profile=selected_config,
-                                 title_config=selected_config if is_tphd_profile(selected_config) else None)
+                                 title_config=selected_config if bundled else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Build stopped: {exc}\n")

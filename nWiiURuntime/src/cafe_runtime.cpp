@@ -1622,8 +1622,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler("coreinit", "OSDynLoad_Release",
-                     [](CPUContext&, GuestMemory&) {
-                         return HleAction::return_to_lr;
+                     [this](CPUContext& cpu, GuestMemory&) {
+                         return machine_ ? machine_->coreinit().release_cafe_library(cpu)
+                                         : HleAction::return_to_lr;
                      });
     // ENVGetEnvironmentVariable(name, buffer, size): the environment is empty.
     register_handler(
@@ -2272,10 +2273,18 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     }
 }
 
-void CafeRuntime::register_imports(Executor& executor) const {
+void CafeRuntime::register_imports(
+    Executor& executor, const std::map<uint32_t, uint32_t>& guest_imports) const {
     size_t missing_count = 0;
 
     for (const auto& [address, target] : image_.imports) {
+        if (auto guest = guest_imports.find(address); guest != guest_imports.end()) {
+            executor.register_hle(address, [pc = guest->second](CPUContext& cpu, GuestMemory&) {
+                cpu.pc = pc;
+                return HleAction::reschedule;
+            });
+            continue;
+        }
         // _iob is data, initialized by CafeCoreinit at its import address.
         if (target.module == "coreinit" &&
             (target.symbol == "_iob" || target.symbol == "environ" ||

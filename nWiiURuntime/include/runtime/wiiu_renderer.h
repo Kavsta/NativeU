@@ -4639,7 +4639,7 @@ private:
         if (found == mrt_placeholders_.end()) {
             found = mrt_placeholders_
                         .emplace(key, gpu_->create_target(
-                                          width, height, {}, HostFormat::rgba8,
+                                          width, height, {}, kMrtPlaceholderFormat,
                                           rs(width, height)))
                         .first;
         }

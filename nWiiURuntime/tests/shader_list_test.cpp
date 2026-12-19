@@ -137,12 +137,7 @@ void S1_profile_section_and_precedence() {
     check(!decide("1", nullptr, std::nullopt, true).set_list, "S1 no section: nothing");
 #ifdef NWIIU_REPO_DIR
     // the shipped Color Splash profile: both sections parse, paths in the repo.
-    // Title data is per-game: a checkout without the Color Splash config skips this.
     const std::filesystem::path real_toml = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash.toml";
-    if (!std::filesystem::exists(real_toml)) {
-        std::printf("SKIP S1 configs/color-splash.toml: per-game data, not in this checkout\n");
-        return;
-    }
     const auto real = load_shader_list(real_toml);
     check(real.error.empty() && real.shader_list &&
               real.shader_list->list == std::filesystem::path(NWIIU_REPO_DIR) /
@@ -657,20 +652,14 @@ void S2_card_progress_monotonic() {
 
 }  // namespace
 
-// pm33: the shipped Color Splash prewarm data is self-consistent. Lists from two lines (wiiu/main's
-// harvests, upstream's) are combined with nwiiu_pipeline_merge; a binary conflict resolved by taking
-// one side's file, or a sidecar left from an older list, shows up here instead of in a player's run.
+// Color Splash ships the first-visit catalog without the older mixed-save priority sidecar.
 void S5_shipped_prewarm_data_consistent() {
 #ifdef NWIIU_REPO_DIR
     const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
-    if (!std::filesystem::exists(dir / "color-splash.nwpl")) {
-        std::printf("SKIP S5 configs/color-splash: per-game data, not in this checkout\n");
-        return;
-    }
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size(),
+              info.count == list.size() && list.size() == 1337,
           "S5 shipped list reads with this build's key/list version");
     bool ids = true;
     std::set<uint64_t> identities;
@@ -686,19 +675,15 @@ void S5_shipped_prewarm_data_consistent() {
     std::vector<shcache::PipelineRecord> half(list.begin(), list.begin() + list.size() / 2);
     check(plist::merge_canonical({}, {half, list}) == list && plist::merge_canonical({}, {list, half}) == list,
           "S5 union with a subset, either order: unchanged");
-    plist::PriorityTags tags;
-    check(plist::read_priority(dir / "color-splash.nwpr", tags).empty() && !tags.empty(),
-          "S5 prewarm sidecar parses");
-    auto pruned = tags;
-    check(plist::prune_priority(pruned, list) == 0,
-          "S5 every sidecar id is a record of the shipped list (sidecar not stale)");
+    check(!std::filesystem::exists(dir / "color-splash.nwpr"),
+          "S5 no priority tags from the earlier mixed-save catalog");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && !sigs.empty(),
+    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && sigs.size() == 337,
           "S5 signature file parses");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S5 signature file is canonical (deduplicated by program + signature, sorted)");
     std::vector<plist::VariantRecord> variants;
-    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && !variants.empty(),
+    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && variants.size() == 10,
           "S5 register-variant file parses");
 #endif
 }

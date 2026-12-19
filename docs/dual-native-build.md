@@ -33,7 +33,7 @@ The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture m
 
 ### Wii U
 
-Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder selects supported Mario Party 10 and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
+Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder selects supported Mario Party 10, Paper Mario: Color Splash and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
 
 For a separate extracted update, point the input at the base RPX and pass the update folder with `--update`. Repeat `--update` to offer multiple versions; the builder selects the newest matching version and rejects unrelated IDs, duplicate update versions and versions older than the base. It checks `code/app.xml` title identity and hexadecimal `title_version` against the metadata title ID and decimal version. The original folders stay untouched. The effective view is staged under `build/dual/wiiu/updates/` using APFS `clonefile` when available and ordinary file copies as a fallback. Keep the build tree with the app, since the staged RPX and assets are its input. `--inspect` validates the selection without staging the view.
 
@@ -47,6 +47,15 @@ A normal build translates all selected program blocks. For development only, `--
 On Apple silicon, the Wii U generator can read two adjacent floats together in blocks with at least 16 paired multiplies or multiply-adds. This applies to full and partial builds, including the Mario Party 10 profile. Eligibility depends on the PowerPC instructions in each block. The [shared load helper](../nWiiURuntime/include/runtime/ppc_pairs.h) checks the current GQR0 load format and uses the normal guest memory checks. Single-lane, quantized, updating and callback-backed reads retain the original path. Stores and arithmetic keep their existing semantics. Rebuild the native program to use the change. Existing apps and saves are unaffected.
 
 Use `--wiiu-fast` with `--app` to try the [Wii U performance preset and measurement guide](wiiu-performance.md). It uses a separate build directory. Rebuild the app to pick up launcher or renderer changes. The shared fast launcher honours guest DOT4 scaling and clamping by default, except for the two Twilight Princess HD v81 profiles. If you use a [local shader recipe](wiiu-performance.md#preparing-a-local-shader-recipe), verify it with the updated settings before launch. Packaged Wii U launchers clear inherited shader tracing, shader dumps, GPU draw tracing and automatic A/Start presses. Set `NWIIU_KEEP_DIAGNOSTICS=1` when intentionally running with those flags.
+
+#### Paper Mario: Color Splash
+
+The EU v0 executable selects `color-splash.toml`. Keep the original game folder in place. First launch prepares the bundled first-visit pipelines. The standard app already uses `color-splash-fast`. See [controls, saves and shader checks](games/color-splash.md).
+
+```sh
+python3 tools/native_build.py "/path/to/Color Splash" --inspect
+python3 tools/native_build.py "/path/to/Color Splash" --app "$HOME/Applications/Color Splash.app"
+```
 
 #### Twilight Princess HD
 

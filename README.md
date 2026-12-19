@@ -14,7 +14,7 @@ Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in *
 
 [Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) cleared the offline tutorial and Inkopolis News with experimental Metal settings. A separate launch restored control in Inkopolis Plaza from a save. In the [latest focused comparison](docs/splatoon-firing.md#moving-fire-and-guest-cpu-time), the heavier moving-fire sequence ran at **48.70–49.43 FPS**. An earlier Plaza run averaged **29.97 FPS**. Visual defects, frame drops and loading hitches remain.
 
-For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
+[Paper Mario: Color Splash EU v0](docs/games/color-splash.md) builds with the shared Wii U runtime. The app packages the first-visit shader catalog from [SplashComp](https://github.com/Kavsta/SplashComp) and compiles shaders from your own dump on first launch.
 
 ## Build either platform
 
@@ -48,6 +48,8 @@ The shared defaults are **A = Enter or Space**, **B = Escape**, **X = T**,
 right stick, and the arrow keys the D-pad. The mouse or trackpad can touch
 the GamePad display.
 
+**Color Splash** uses **Space for A** and **Return for B**, with its own `splash-controls.ini` beside the shared bindings file.
+
 **Controls → Edit Bindings File…** opens
 `~/Library/Application Support/nWiiURecomp/controls.ini`. After saving, choose
 **Reload Bindings** to apply changes while the game is running. For a separate
@@ -68,11 +70,13 @@ The checkmark shows whether the game’s audio is muted.
 - `nWiiUAnalyzer/`: RPX/RPL parsing, relocation handling, executable analysis, manifests, and profile parsing.
 - `nWiiURecomp/`: PowerPC-to-C++ generation, generated-project support, command-line tools, and shader-container inspection/extraction.
 - `nWiiURuntime/`: guest memory, Espresso execution, Cafe OS services, GX2/Latte support, and runtime support code.
-- `configs/`: the generic Wii U template and revision-specific profiles for Mario Party 10 and Zelda.
+- `configs/`: the generic Wii U template and revision-specific profiles for Mario Party 10, Color Splash and Zelda.
 - [`profiles/mp10/`](profiles/mp10/README.md) contains the US Mario Party 10 runtime and Metal renderer.
 - First-party tests alongside the analyzer, recompiler, and runtime sources.
 
 The Wii backend comes from [Zontex/wii-recomp](https://github.com/Zontex/wii-recomp). Its [licence](backends/wii/LICENSE), [credits](backends/wii/CREDITS.md) and [local modifications](backends/wii/INTEGRATION.md) are included. The Wii U framework started from [SplashComp at 551aa70](https://github.com/Kavsta/SplashComp/commit/551aa70).
+
+The [Color Splash profile and CafeLibs support](docs/games/color-splash.md) incorporate work from SplashComp. Credit to Volodymyr Vovchok / BlackLine Interactive, computerguy526, Kavsta and contributors. See the [upstream license](configs/color-splash/LICENSE).
 
 ## Framework and Zelda profiles
 

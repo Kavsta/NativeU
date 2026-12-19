@@ -4,6 +4,43 @@
 namespace {
 using namespace nwii::runtime;
 
+void test_prewarm_attachment_formats() {
+    constexpr uint64_t recorded = 0x0500000000d6b6edULL;
+    constexpr uint64_t live = 0x0500000000d0000dULL;
+    constexpr uint32_t masks = 0x8000f000u;
+    const auto expected = unpack_host_format_pack(live);
+    test::require(prewarm_target_formats(recorded, masks) == expected,
+                  "older MRT records use RGBA8 placeholders for the three masked slots");
+    test::require(prewarm_target_formats(live, masks) == expected,
+                  "already canonical attachments stay unchanged");
+    for (uint32_t mask : {0u, 0x8000ffffu, 0x80001234u}) {
+        test::require(prewarm_target_formats(recorded, mask) == unpack_host_format_pack(recorded),
+                      "legacy and writable attachments retain their recorded formats");
+    }
+    test::require(prewarm_target_formats(0, masks).empty() &&
+                      prewarm_target_formats(13, masks) == unpack_host_format_pack(13),
+                  "single attachment and legacy RGBA8 keys stay unchanged");
+}
+
+void test_masked_blend_equivalence() {
+    const std::array<uint32_t, 7> original{
+        0xc1010101, 0xc0000001, 0xc5040504, 0xc5040504, 0x123, 0x456, 0x789};
+    auto a = original;
+    auto b = original;
+    b[0] = 0xc5040504;
+    b[1] = 0xc1010101;
+    normalize_mrt_blend(a, 0x8000f000u, 5);
+    normalize_mrt_blend(b, 0x8000f000u, 5);
+    test::require(a == b && a[3] == original[3], "masked blend registers share a pipeline");
+    test::require(a[4] == original[4] && a[5] == original[5] && a[6] == original[6],
+                  "unattached words carry polygon offset");
+    a = original;
+    normalize_mrt_blend(a, 0, 5);
+    test::require(a == original, "no normalization without explicit per-target masks");
+    normalize_mrt_blend(a, 0x80001234u, 5);
+    test::require(a == original, "partial write masks keep their blend state");
+}
+
 void test_component_map_is_captured_per_sampled_view() {
     std::array<uint32_t, 16> maps;
     maps.fill(0x00010203u);
@@ -285,6 +322,8 @@ int main() {
     static_assert(!metal_alpha_accumulation(15, 0x81010104, true));
     static_assert(!metal_alpha_accumulation(8, 0x01010104, true));
     static_assert(kPreserveRgbAccumulateAlpha == 0xA104010D);
+    test_prewarm_attachment_formats();
+    test_masked_blend_equivalence();
     test_component_map_is_captured_per_sampled_view();
     test_stale_targets_do_not_limit_pass();
     test_r16();
