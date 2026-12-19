@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,8 +17,9 @@ namespace nwii::runtime {
 
 inline constexpr size_t kTextureSignatureMaxSamples = 4096;
 
-// Strided 64-bit FNV-1a over 8-byte words. At most `max_samples` words are
-// sampled; the first and last words are always included. The byte count is
+// Strided 64-bit FNV-1a over 8-byte words. Integer division can yield
+// nearly twice max_samples words. The last word is always mixed again
+// if already sampled by the loop. The byte count is
 // mixed in so differently sized images do not collide trivially.
 // Same signature over any random-access source: word_at(byte_offset) returns
 // the 8 bytes at that offset (host-order load), byte_at(offset) one byte.
@@ -98,44 +100,54 @@ inline uint64_t texture_signature_chunks(size_t size, size_t lead,
 // samples. This does not rely on GX2 invalidation or incomplete write tracking.
 class TextureSampleSignature {
 public:
-    uint64_t signature(std::span<const uint8_t> bytes) {
+    uint64_t signature(std::span<const uint8_t> bytes, bool* reused = nullptr) {
         const size_t words = bytes.size() / 8;
         const size_t stride = std::max<size_t>(1, words / kTextureSignatureMaxSamples);
         const size_t count = words == 0 ? 0 : (words - 1) / stride + 2;
-        bool same = valid_ && size_ == bytes.size() && samples_.size() == count;
-        if (same) {
-            uint64_t difference = 0;
-            size_t sample = 0;
-            for (size_t i = 0; i < words; i += stride) {
-                uint64_t value;
-                std::memcpy(&value, bytes.data() + i * 8, 8);
-                difference |= value ^ samples_[sample++];
+        uint64_t tail = 0;
+        if (bytes.size() % 8 != 0)
+            std::memcpy(&tail, bytes.data() + words * 8, bytes.size() % 8);
+
+        bool same = valid_ && size_ == bytes.size() && samples_.size() == count && tail == tail_;
+        if (same && words != 0) {
+            if (stride == 1) {
+                // The last word occurs twice in the hash. Check both copies,
+                // including if it changed during the previous sample.
+                same = std::memcmp(bytes.data(), samples_.data(), words * 8) == 0 &&
+                       samples_[words - 1] == samples_[words];
+            } else {
+                size_t sample = 0;
+                uint64_t difference = 0;
+                for (size_t i = 0; i < words; i += stride) {
+                    uint64_t value;
+                    std::memcpy(&value, bytes.data() + i * 8, 8);
+                    difference |= value ^ samples_[sample++];
+                }
+                uint64_t last;
+                std::memcpy(&last, bytes.data() + (words - 1) * 8, 8);
+                same = difference == 0 && last == samples_[sample];
             }
-            if (words != 0) {
-                uint64_t value;
-                std::memcpy(&value, bytes.data() + (words - 1) * 8, 8);
-                difference |= value ^ samples_[sample];
-            }
-            uint64_t tail = 0;
-            if (bytes.size() % 8 != 0)
-                std::memcpy(&tail, bytes.data() + words * 8, bytes.size() % 8);
-            same = difference == 0 && tail == tail_;
         }
+        if (reused) *reused = same;
         if (same) return signature_;
         if (samples_.capacity() < count)
             std::vector<uint64_t>(count).swap(samples_);
         else
             samples_.resize(count);
+        // Hash exactly what we store. Rereading guest bytes for the hash
+        // could pair the saved samples with a different image.
         size_t sample = 0;
-        for (size_t i = 0; i < words; i += stride)
-            std::memcpy(&samples_[sample++], bytes.data() + i * 8, 8);
-        if (words != 0)
-            std::memcpy(&samples_[sample], bytes.data() + (words - 1) * 8, 8);
-        tail_ = 0;
-        if (bytes.size() % 8 != 0)
-            std::memcpy(&tail_, bytes.data() + words * 8, bytes.size() % 8);
+        signature_ = texture_signature_sampled(
+            bytes.size(),
+            [&](size_t offset) {
+                uint64_t word;
+                std::memcpy(&word, bytes.data() + offset, 8);
+                samples_[sample++] = word;
+                return word;
+            },
+            [&](size_t offset) { return reinterpret_cast<const uint8_t*>(&tail)[offset % 8]; });
+        tail_ = tail;
         size_ = bytes.size();
-        signature_ = texture_signature(bytes);
         valid_ = true;
         return signature_;
     }
@@ -145,6 +157,54 @@ private:
     uint64_t signature_{};
     uint64_t tail_{};
     bool valid_{};
+};
+
+// Optional render-thread memo. The address only selects a candidate. Every
+// use rechecks the original sample set, even after a same-address rewrite.
+// At most 128 entries of 8192 words each (8 MiB of sample payload).
+class TextureSampleMemo {
+    struct Entry {
+        uint64_t key{};
+        uint64_t used{};
+        TextureSampleSignature samples;
+    };
+    std::array<std::array<Entry, 4>, 32> sets_{};
+    uint64_t clock_{};
+
+public:
+    struct Stats {
+        uint64_t checks{}, reused{}, bytes{};
+    };
+    Stats contiguous, strided;
+    uint64_t evictions{};
+
+    uint64_t signature(uint32_t image, std::span<const uint8_t> bytes) {
+        if (bytes.size() < 512) return texture_signature(bytes);
+        const uint64_t key = uint64_t(image) << 32 | bytes.size();
+        // Guest image addresses are often page-aligned.
+        const uint64_t hash = (key ^ (key >> 29)) * 0x9e3779b97f4a7c15ull;
+        auto& set = sets_[hash >> 59];
+        Entry* entry = &set.front();
+        for (auto& candidate : set) {
+            if (candidate.key == key) {
+                entry = &candidate;
+                break;
+            }
+            if (candidate.used < entry->used) entry = &candidate;
+        }
+        if (entry->key != key && entry->used) ++evictions;
+        entry->key = key;
+        entry->used = ++clock_;
+        bool reused;
+        const auto value = entry->samples.signature(bytes, &reused);
+        const size_t words = bytes.size() / 8;
+        const size_t stride = std::max<size_t>(1, words / kTextureSignatureMaxSamples);
+        auto& stats = stride == 1 ? contiguous : strided;
+        ++stats.checks;
+        stats.reused += reused;
+        stats.bytes += ((words - 1) / stride + 2) * 8 + bytes.size() % 8;
+        return value;
+    }
 };
 
 enum class TextureValidation {

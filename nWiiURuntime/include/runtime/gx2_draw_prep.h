@@ -1137,7 +1137,9 @@ uint64_t shader_content_hash(const Mem& mem, const ShaderTriple& t) {
 template <class Mem>
 const uint8_t* shader_span(const Mem& mem, uint32_t address, uint64_t bytes) {
     if (bytes == 0 || bytes > (uint64_t{1} << 32) - address) return nullptr;
-    if constexpr (requires { mem.flat_span(address, bytes); }) {
+    if constexpr (requires { mem.shader_bytes(address, bytes); }) {
+        return mem.shader_bytes(address, bytes);
+    } else if constexpr (requires { mem.flat_span(address, bytes); }) {
         return mem.flat_span(address, bytes);
     }
     return nullptr;

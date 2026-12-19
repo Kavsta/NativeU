@@ -213,6 +213,19 @@ public:
         return Pointer(fast_attr_ + kAttrBytes + address);
     }
 
+    // Borrow raw guest bytes for a synchronous read. Every page must pass
+    // the same fast-read test as read32, including the last partial page.
+    // Never keep this view across a mapping change or a guest callback.
+    const uint8_t* fast_read_span(uint32_t address, uint64_t size) const {
+        if (mode_ != GmemMode::fast || !arena_active() || !size ||
+            size > (uint64_t{1} << 32) - address)
+            return nullptr;
+        const uint32_t last = static_cast<uint32_t>(address + size - 1) >> 12;
+        for (uint32_t page = address >> 12; page <= last; ++page)
+            if (!(fast_attr_[page] & kFastRead)) return nullptr;
+        return fast_attr_ + kAttrBytes + address;
+    }
+
     // pmgmem: pointer to `size` contiguous guest bytes (raw big-endian) after
     // a full validate_range with `access`, or null when the memory has no
     // arena. Read spans of never-written pages see zeros, like read_bytes.

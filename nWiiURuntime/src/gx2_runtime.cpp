@@ -1,3 +1,4 @@
+#include "runtime/frame_timeline.h"
 #include "runtime/frame_log.h"
 #include "runtime/gx2_clear_fill.h"
 #include "runtime/gx2_default_controls.h"
@@ -307,31 +308,6 @@ void clear_color_surface(Memory& memory, uint32_t descriptor,
         }
         return;
     }
-}
-template <std::size_t Count>
-void set_uniform_registers(GuestMemory& memory, uint32_t offset, uint32_t count,
-                           uint32_t data, uint32_t pc,
-                           std::array<uint32_t, Count>& registers,
-                           bool& valid) {
-    if ((offset >> 16) != 0 || offset > registers.size() ||
-        count > registers.size() - offset ||
-        count > std::numeric_limits<uint32_t>::max() / 4) {
-        throw GuestFault("invalid GX2 uniform register range", data,
-                         count * 4, pc, MemoryAccess::read);
-    }
-    // checked_span validates the entire range in arena mode. Validate
-    // the fallback before writing any registers, including on a guest fault.
-    if (const auto* source = memory.checked_span(
-            data, count * 4, pc, MemoryAccess::read)) {
-        copy_uniform_words(registers.data() + offset, source, count);
-    } else {
-        memory.validate_range(data, count * 4, pc, MemoryAccess::read);
-        for (uint32_t index = 0; index < count; ++index) {
-            registers[offset + index] =
-                read_be32(memory, data + index * 4, pc);
-        }
-    }
-    valid = true;
 }
 void bind_uniform_block(
     GuestMemory& memory, uint32_t index, uint32_t size, uint32_t address,
@@ -1950,7 +1926,35 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
 }
 } // namespace
 
+void Gx2UniformBanks::set(bool vertex, GuestMemory& memory, uint32_t offset,
+                          uint32_t count, uint32_t data, uint32_t pc) {
+    auto& registers = vertex ? vertex_ : pixel_;
+    if ((offset >> 16) != 0 || offset > registers.size() ||
+        count > registers.size() - offset ||
+        count > std::numeric_limits<uint32_t>::max() / 4) {
+        throw GuestFault("invalid GX2 uniform register range", data,
+                         count * 4, pc, MemoryAccess::read);
+    }
+    // checked_span validates the entire range in arena mode. Validate
+    // the fallback before writing any registers, including on a guest fault.
+    if (const auto* source = memory.checked_span(
+            data, count * 4, pc, MemoryAccess::read)) {
+        copy_uniform_words(registers.data() + offset, source, count);
+    } else {
+        memory.validate_range(data, count * 4, pc, MemoryAccess::read);
+        for (uint32_t index = 0; index < count; ++index) {
+            registers[offset + index] =
+                read_be32(memory, data + index * 4, pc);
+        }
+    }
+    auto& end = vertex ? vertex_end_ : pixel_end_;
+    end = std::max<uint16_t>(end, static_cast<uint16_t>(count ? offset + count + 1 : 1));
+}
+
 Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
+    const char* front = std::getenv("NWIIU_DL_FRONT_INDEX");
+    if (front && std::string_view(front) == "1")
+        list_index_ = std::make_unique<ListIndex>();
     // Read per runtime (not cached) so tests can run both forms in one process.
     stack_arg_offset_ = parse_stack_arg_offset(std::getenv("NWIIU_EABI_STACK_ARGS"));
     const char* prepared = NWII_CACHED_GETENV("NWIIU_PREPARED_DL");
@@ -2507,7 +2511,7 @@ void Gx2Runtime::on_guest_copy(uint32_t destination, uint32_t source,
             continue;
         }
         release_replay_block(it->second.replay_address, it->second.replay_capacity);
-        it = recorded_display_lists_.erase(it);
+        it = erase_list(it);
     }
     if (copy) {
         recorded_display_lists_.try_emplace(it, destination, std::move(*copy));
@@ -2725,7 +2729,7 @@ void Gx2Runtime::retire_stale_display_lists() {
         for (const size_t i : plan.release) collect(lists[i]->second);
         for (const size_t i : plan.erase) {
             collect(lists[i]->second);
-            recorded_display_lists_.erase(lists[i]);
+            erase_list(lists[i]);
         }
         fast_free_.add_bulk(returned);
         return;
@@ -2733,7 +2737,7 @@ void Gx2Runtime::retire_stale_display_lists() {
     for (const size_t i : plan.release) give_back(lists[i]->second);
     for (const size_t i : plan.erase) {
         give_back(lists[i]->second);
-        recorded_display_lists_.erase(lists[i]);
+        erase_list(lists[i]);
     }
 }
 
@@ -3166,10 +3170,8 @@ void Gx2Runtime::apply_prepared_command(
     case PreparedCommand::vertex_uniforms:
     case PreparedCommand::pixel_uniforms: {
         const bool vertex = kind == PreparedCommand::vertex_uniforms;
-        set_uniform_registers(memory_, a[0], a[1],
-            recorded.data.empty() ? a[2] : data_address, pc,
-            vertex ? state_.vertex_uniform_registers : state_.pixel_uniform_registers,
-            vertex ? state_.vertex_uniforms_valid : state_.pixel_uniforms_valid);
+        state_.uniforms.set(vertex, memory_, a[0], a[1],
+                            recorded.data.empty() ? a[2] : data_address, pc);
         break;
     }
     case PreparedCommand::vertex_block:
@@ -3199,9 +3201,8 @@ void Gx2Runtime::apply_prepared_command(
 void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                                      uint32_t pc, RecordedDisplayList* list) {
     if (!list) {
-        const auto found = recorded_display_lists_.find(address);
-        if (found == recorded_display_lists_.end()) return;
-        list = &found->second;
+        list = find_list(address);
+        if (!list) return;
     }
     // hitch2 NWIIU_DL_SLOW: phase split of a slow replay (default off).
     static const double slow_ms = dlslow::parse_threshold_ms(
@@ -3545,6 +3546,57 @@ void Gx2Runtime::signal_guest_event(uint32_t event) {
     if (machine_ && cb.function)
         machine_->queue_callback_args(cb.function, event, cb.data);
 }
+
+namespace {
+// Only cache functions of the packet bytes. Shader code, block data and
+// handlers are still resolved at each issue, including inside nested lists.
+struct Pm4IssuePlan {
+    std::vector<uint8_t> bytes;
+    pm4::DecodedList decoded;
+    pm4::BlendRegs blend;
+    uint32_t blend_targets{};
+    std::optional<pm4::ShaderObject> vs, ps, fs;
+
+    explicit Pm4IssuePlan(std::span<const uint8_t> raw)
+        : bytes(raw.begin(), raw.end()),
+          decoded(pm4::decode_list(pm4::words_from_be_bytes(bytes))),
+          blend(pm4::blend_regs(decoded)),
+          vs(pm4::synth_vertex(decoded)), ps(pm4::synth_pixel(decoded)),
+          fs(pm4::synth_fetch(decoded)) {
+        for (uint32_t i = 1; i < 8; ++i)
+            if (decoded.has(0x1E0 + i)) blend_targets |= 1u << i;
+    }
+};
+
+constexpr size_t kPm4PlanBytes = 512;
+struct Pm4Counts { uint64_t checks{}, hits{}; };
+thread_local Pm4Counts pm4_counts;
+
+std::shared_ptr<const Pm4IssuePlan> pm4_issue_plan(
+        GuestMemory& memory, uint32_t address, uint32_t bytes, uint32_t pc) {
+    // A fresh, checked read observes patches and callback-backed mappings.
+    // Exact byte equality is required even on a hit at the same address.
+    std::array<uint8_t, kPm4PlanBytes> buffer;
+    const auto raw = std::span(buffer).first(bytes);
+    memory.read_bytes(address, raw, pc);
+    using Plan = std::shared_ptr<const Pm4IssuePlan>;
+    static thread_local std::array<std::array<Plan, 2>, 512> cache;
+    auto& ways = cache[(address * 2654435769u) >> 23];
+    if (timeline::enabled()) ++pm4_counts.checks;
+    for (auto& plan : ways) {
+        if (plan && plan->bytes.size() == bytes &&
+            std::memcmp(plan->bytes.data(), raw.data(), bytes) == 0) {
+            if (timeline::enabled()) ++pm4_counts.hits;
+            return plan;
+        }
+    }
+    // Keep the active plan alive even if a nested call evicts this set.
+    auto next = std::make_shared<const Pm4IssuePlan>(raw);
+    ways[1] = std::move(ways[0]);
+    ways[0] = next;
+    return next;
+}
+} // namespace
 
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     // A later user-supplied override with the same symbol must remain generic.
@@ -3960,12 +4012,22 @@ runtime.register_handler(
             // nothing else is runnable; GX2SwapScanBuffers still paces flips.
             if (pacer != nullptr && clock_tie_ != nullptr && pace_vsync_sleep() &&
                 machine_ != nullptr) {
+                // Sample once at wait entry. Accounting can cross the requested
+                // vblank if the host is preempted. Keep the original absolute
+                // deadline and still yield. A second call selects its own slot.
+                const auto owner = pacer->phase_enabled() ? machine_->current_thread_address() : 0;
+                const auto deadline = pacer->vsync_wait(owner);
                 machine_->clamp_clock_to_wall();
                 ++state_.vsync_wait_count;
                 state_.last_vsync =
                     std::max<uint64_t>(1, machine_->current_time_ticks());
-                const auto owner = pacer->phase_enabled() ? machine_->current_thread_address() : 0;
-                sleep_for_paced_flip(*machine_, *clock_tie_, pacer->vsync_wait(owner));
+                if (timeline::enabled()) {
+                    const auto guest = machine_->current_thread_address();
+                    const timeline::Tag tag{state_.swap_count + 1, 0};
+                    timeline::log("wait", tag, guest, deadline.sampled_ns, deadline.deadline_ns);
+                    timeline::arm(machine_, guest, tag, deadline.deadline_ns);
+                }
+                sleep_for_paced_flip(*machine_, *clock_tie_, deadline);
                 cpu.pc = cpu.lr;
                 return HleAction::reschedule;
             }
@@ -4005,7 +4067,12 @@ runtime.register_handler(
             // csrender F2: the frame's draws are finished before the flip
             // is paced, so no draw of this frame is in flight when the guest
             // starts the next one and the present stays on the vblank grid.
+            const timeline::Tag tag{state_.swap_count + 1,
+                                    timeline::enabled() && render_live_ ? live_ticket_() : 0};
+            if (timeline::enabled()) timeline::log("issue", tag, timeline::cpu(),
+                machine_ ? machine_->current_thread_address() : 0, state_.swap_interval);
             live_frame_fence(rthread::kFenceSwap, true);
+            if (timeline::enabled()) timeline::log("retired", tag);
             // Pace first: the flip happens on the vblank, so the present
             // (notify below) is evenly spaced.
             // NWIIU_PACE_VSYNC_SLEEP=1 (paced + clock tie): a swap that must
@@ -4024,6 +4091,11 @@ runtime.register_handler(
                         pacer->note_guest_block(state_.swap_interval, machine_->current_thread_address());
                     machine_->clamp_clock_to_wall();
                     ++pace_swap_blocks_;
+                    if (timeline::enabled()) {
+                        const auto guest = machine_->current_thread_address();
+                        timeline::log("retry", tag, guest, wait.sampled_ns, wait.deadline_ns);
+                        timeline::arm(machine_, guest, tag, wait.deadline_ns);
+                    }
                     sleep_for_paced_flip(*machine_, *clock_tie_, wait);
                     return HleAction::reschedule;  // pc stays: swap re-executes
                 }
@@ -4038,6 +4110,16 @@ runtime.register_handler(
                                       t_sleep).count();
                 if (machine_ != nullptr) {
                     machine_->clamp_clock_to_wall();
+                }
+            }
+            if (timeline::enabled()) {
+                if (auto* p = resolve_pacer()) {
+                    const auto flip = p->last_flip_vblank();
+                    timeline::log("flip", tag, flip, p->vblank_time(flip), timeline::cpu());
+                    if (pm4_counts.checks) {
+                        timeline::log("pm4", tag, pm4_counts.checks, pm4_counts.hits);
+                        pm4_counts = {};
+                    }
                 }
             }
             // Stats also run unpaced (NWIIU_SWAP_PACE=0) as the control.
@@ -4069,6 +4151,7 @@ runtime.register_handler(
                     ? state_.swap_count
                     : std::max<uint64_t>(1, machine_->current_time_ticks());
             notify(Gx2Event::swap_scan_buffers);
+            if (timeline::enabled()) timeline::log("return", tag, timeline::cpu());
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4246,57 +4329,65 @@ runtime.register_handler(
         };
         const uint32_t list = cpu.gpr[3];
         const uint32_t bytes = cpu.gpr[4] & ~3u;
-        std::vector<uint32_t> list_words(bytes / 4);
-        if (lean_copydl) {
-            // gx2lean copydl: one bounds-checked read of the whole list
-            // (the handlers validated the range already) instead of a
-            // checked read32 per word; same host-endian words.
-            std::vector<uint8_t> raw(list_words.size() * 4);
-            memory_.read_bytes(list, raw, cpu.pc);
-            for (size_t i = 0; i < list_words.size(); ++i) {
-                uint32_t w;
-                std::memcpy(&w, raw.data() + i * 4, 4);
-                list_words[i] = __builtin_bswap32(w);
-            }
-        } else {
-            for (uint32_t i = 0; i < list_words.size(); ++i) {
-                list_words[i] = memory_.read32(list + i * 4, cpu.pc);
-            }
-        }
-        // Shared pure decode (also used by the offline shader scanner).
-        // gx2lean copydl: decode_list is pure, so equal words reuse the
-        // previous decode (exact word compare, not just the hash).
+        static const bool reuse_pm4 = [] {
+            const char* flag = NWII_CACHED_GETENV("NWIIU_DL_PM4_REUSE");
+            return flag && std::string_view(flag) == "1";
+        }();
+        const auto plan = reuse_pm4 && lean_copydl && bytes && bytes <= kPm4PlanBytes
+            ? pm4_issue_plan(memory_, list, bytes, cpu.pc) : nullptr;
         std::shared_ptr<const pm4::DecodedList> decoded_ptr;
-        if (lean_copydl) {
-            static std::unordered_map<
-                uint64_t, std::vector<std::pair<std::vector<uint32_t>,
-                                                std::shared_ptr<const pm4::DecodedList>>>>
-                decode_cache;
-            static size_t decode_cache_entries = 0;
-            uint64_t key = 0xCBF29CE484222325ull ^ list_words.size();
-            for (const uint32_t w : list_words) key = (key ^ w) * 0x100000001B3ull;
-            auto& bucket = decode_cache[key];
-            for (const auto& [words, value] : bucket) {
-                if (words == list_words) {
-                    decoded_ptr = value;
-                    break;
+        if (!plan) {
+            std::vector<uint32_t> list_words(bytes / 4);
+            if (lean_copydl) {
+                // gx2lean copydl: one bounds-checked read of the whole list
+                // (the handlers validated the range already) instead of a
+                // checked read32 per word; same host-endian words.
+                std::vector<uint8_t> raw(list_words.size() * 4);
+                memory_.read_bytes(list, raw, cpu.pc);
+                for (size_t i = 0; i < list_words.size(); ++i) {
+                    uint32_t w;
+                    std::memcpy(&w, raw.data() + i * 4, 4);
+                    list_words[i] = __builtin_bswap32(w);
+                }
+            } else {
+                for (uint32_t i = 0; i < list_words.size(); ++i) {
+                    list_words[i] = memory_.read32(list + i * 4, cpu.pc);
                 }
             }
-            if (decoded_ptr == nullptr) {
-                if (decode_cache_entries >= 4096) {
-                    decode_cache.clear();
-                    decode_cache_entries = 0;
+            // Shared pure decode (also used by the offline shader scanner).
+            // gx2lean copydl: decode_list is pure, so equal words reuse the
+            // previous decode (exact word compare, not just the hash).
+            if (lean_copydl) {
+                static std::unordered_map<
+                    uint64_t, std::vector<std::pair<std::vector<uint32_t>,
+                                                    std::shared_ptr<const pm4::DecodedList>>>>
+                    decode_cache;
+                static size_t decode_cache_entries = 0;
+                uint64_t key = 0xCBF29CE484222325ull ^ list_words.size();
+                for (const uint32_t w : list_words) key = (key ^ w) * 0x100000001B3ull;
+                auto& bucket = decode_cache[key];
+                for (const auto& [words, value] : bucket) {
+                    if (words == list_words) {
+                        decoded_ptr = value;
+                        break;
+                    }
                 }
+                if (decoded_ptr == nullptr) {
+                    if (decode_cache_entries >= 4096) {
+                        decode_cache.clear();
+                        decode_cache_entries = 0;
+                    }
+                    decoded_ptr = std::make_shared<const pm4::DecodedList>(
+                        pm4::decode_list(list_words));
+                    decode_cache[key].emplace_back(list_words, decoded_ptr);
+                    ++decode_cache_entries;
+                }
+            } else {
                 decoded_ptr = std::make_shared<const pm4::DecodedList>(
                     pm4::decode_list(list_words));
-                decode_cache[key].emplace_back(list_words, decoded_ptr);
-                ++decode_cache_entries;
             }
-        } else {
-            decoded_ptr = std::make_shared<const pm4::DecodedList>(
-                pm4::decode_list(list_words));
         }
-        const pm4::DecodedList& decoded = *decoded_ptr;
+        const pm4::DecodedList& decoded = plan ? plan->decoded : *decoded_ptr;
         const auto& ctx = decoded.ctx;
         const auto& uniform_blocks = decoded.uniform_blocks;
         const bool bad = decoded.bad;
@@ -4368,7 +4459,7 @@ runtime.register_handler(
         }
         {
             // blend / color-control / target-mask registers.
-            const pm4::BlendRegs blend = pm4::blend_regs(decoded);
+            const pm4::BlendRegs blend = plan ? plan->blend : pm4::blend_regs(decoded);
             const uint32_t valid = blend.valid;
             if (valid != 0) {
                 for (size_t index = lean_copydl ? lean_first_index("NWIIU_SetLatteBlendRegs") : 0;
@@ -4390,7 +4481,8 @@ runtime.register_handler(
             }
         }
         for (uint32_t target = 1; target < 8; ++target) {
-            if (!decoded.has(0x1E0 + target)) {
+            if (plan ? !(plan->blend_targets & (1u << target))
+                     : !decoded.has(0x1E0 + target)) {
                 continue;
             }
             for (size_t index = lean_copydl ? lean_first_index("NWIIU_SetLatteBlendTarget") : 0;
@@ -4611,11 +4703,13 @@ runtime.register_handler(
             return false;
         };
         bool any = false;
-        if (auto vs = pm4::synth_vertex(decoded)) {  // SQ_PGM_START_VS block
+        const auto vs_local = plan ? std::nullopt : pm4::synth_vertex(decoded);
+        if (const auto& vs = plan ? plan->vs : vs_local) {  // SQ_PGM_START_VS block
             any |= issue_shader("GX2SetVertexShader",
                                 synth(vs->words, vs->size_word, vs->ptr_word));
         }
-        if (auto ps = pm4::synth_pixel(decoded)) {  // SQ_PGM_START_PS block
+        const auto ps_local = plan ? std::nullopt : pm4::synth_pixel(decoded);
+        if (const auto& ps = plan ? plan->ps : ps_local) {  // SQ_PGM_START_PS block
             const auto& w = ps->words;
             if (trace) {
                 std::fprintf(stderr, "PM4-PS list=%08X prog=%08X size=%X res0=%X ps_in=%X/%X nin=%u prog:",
@@ -4628,7 +4722,8 @@ runtime.register_handler(
             any |= issue_shader("GX2SetPixelShader",
                                 synth(ps->words, ps->size_word, ps->ptr_word));
         }
-        if (auto fs = pm4::synth_fetch(decoded)) {  // SQ_PGM_START_FS block
+        const auto fs_local = plan ? std::nullopt : pm4::synth_fetch(decoded);
+        if (const auto& fs = plan ? plan->fs : fs_local) {  // SQ_PGM_START_FS block
             any |= issue_shader("GX2SetFetchShader",
                                 synth(fs->words, fs->size_word, fs->ptr_word));
         }
@@ -4645,10 +4740,9 @@ runtime.register_handler(
             std::fprintf(stderr, "DLCALL address=%08X size=%u\n", cpu.gpr[3],
                          cpu.gpr[4]);
         }
-        // Reuse the hit only for this call. A patched list may change the
-        // recording table, so resolve misses again after applying patches.
-        const auto found = recorded_display_lists_.find(cpu.gpr[3]);
-        auto* list = found == recorded_display_lists_.end() ? nullptr : &found->second;
+        // Never cache misses. A patched list may change the recording table,
+        // so replay resolves a miss again after applying patches.
+        auto* list = find_list(cpu.gpr[3]);
         if (!list) {
             CPUContext issue = cpu;
             apply_patched_shader_list(issue);
@@ -4817,48 +4911,28 @@ runtime.register_handler(
             // Recorded bytes already live in commands. Reserve guest replay
             // storage only when called: scene preparation records many lists
             // which may never be submitted.
-            uint32_t replay_address = 0, replay_capacity = 0;
-            if (const auto old = recorded_display_lists_.find(display_list.address);
-                old != recorded_display_lists_.end()) {
-                replay_address = old->second.replay_address;
-                replay_capacity = old->second.replay_capacity;
-            }
+            std::vector<RecordedDisplayListCommand> finished;
             if (lean_end) {
-                // gx2lean record: one map lookup; the stored list gets an
-                // exact-size copy and the recording buffer keeps its capacity
-                // for the next list on this core (no regrowth from zero).
-                std::vector<RecordedDisplayListCommand> finished;
+                // Keep the recording buffer's capacity for the next list.
                 finished.reserve(commands.size());
                 std::move(commands.begin(), commands.end(),
                           std::back_inserter(finished));
                 commands.clear();
-                auto& entry = recorded_display_lists_[display_list.address];
-                entry = {size, display_list.capacity, replay_address,
-                         replay_capacity, std::move(finished)};
-                entry.payload_size = static_cast<uint32_t>(payload_size);
-                entry.indexless_payload_size =
-                    static_cast<uint32_t>(indexless_payload_size);
-                entry.max_index_size = max_index_size;
-                entry.last_used = state_.swap_count;
-                entry.recorded_swap = state_.swap_count;
             } else {
-            recorded_display_lists_[display_list.address] = {
-                size, display_list.capacity, replay_address, replay_capacity,
-                std::move(commands)};
-            recorded_display_lists_[display_list.address].payload_size =
-                static_cast<uint32_t>(payload_size);
-            recorded_display_lists_[display_list.address].indexless_payload_size =
-                static_cast<uint32_t>(indexless_payload_size);
-            recorded_display_lists_[display_list.address].max_index_size = max_index_size;
-            if (render_live_ && replay_capacity != 0) {
-                recorded_display_lists_[display_list.address].live_barrier =
-                    live_ticket_();
+                finished = std::move(commands);
             }
-            recorded_display_lists_[display_list.address].last_used =
-                state_.swap_count;
-            recorded_display_lists_[display_list.address].recorded_swap =
-                state_.swap_count;
-            }
+            auto& entry = recorded_display_lists_[display_list.address];
+            entry = {size, display_list.capacity, entry.replay_address,
+                     entry.replay_capacity, std::move(finished)};
+            entry.payload_size = static_cast<uint32_t>(payload_size);
+            entry.indexless_payload_size = static_cast<uint32_t>(indexless_payload_size);
+            entry.max_index_size = max_index_size;
+            // Both paths reuse the old guest block. Defer the fence until
+            // the first replay that can overwrite bytes still in flight.
+            if (render_live_ && entry.replay_capacity != 0)
+                entry.live_barrier = live_ticket_();
+            entry.last_used = state_.swap_count;
+            entry.recorded_swap = state_.swap_count;
             ++stat_lists_recorded_;
             retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
@@ -5557,9 +5631,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetVertexUniformReg",
         [this](CPUContext& cpu, GuestMemory&) {
-            set_uniform_registers(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
-                                  cpu.pc, state_.vertex_uniform_registers,
-                                  state_.vertex_uniforms_valid);
+            state_.uniforms.set(true, memory_, cpu.gpr[3], cpu.gpr[4],
+                                cpu.gpr[5], cpu.pc);
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
                 cpu.gpr[3] < 20 && cpu.gpr[3] + cpu.gpr[4] > 12) {
                 std::fprintf(
@@ -5568,23 +5641,22 @@ runtime.register_handler(
                     "c3=%08X,%08X,%08X,%08X c4=%08X,%08X,%08X,%08X\n",
                     static_cast<unsigned long long>(state_.draw_count),
                     cpu.lr, cpu.gpr[5], cpu.gpr[3], cpu.gpr[4],
-                    state_.vertex_uniform_registers[12],
-                    state_.vertex_uniform_registers[13],
-                    state_.vertex_uniform_registers[14],
-                    state_.vertex_uniform_registers[15],
-                    state_.vertex_uniform_registers[16],
-                    state_.vertex_uniform_registers[17],
-                    state_.vertex_uniform_registers[18],
-                    state_.vertex_uniform_registers[19]);
+                    state_.uniforms.vertex()[12],
+                    state_.uniforms.vertex()[13],
+                    state_.uniforms.vertex()[14],
+                    state_.uniforms.vertex()[15],
+                    state_.uniforms.vertex()[16],
+                    state_.uniforms.vertex()[17],
+                    state_.uniforms.vertex()[18],
+                    state_.uniforms.vertex()[19]);
             }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2SetPixelUniformReg",
         [this](CPUContext& cpu, GuestMemory&) {
-            set_uniform_registers(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
-                                  cpu.pc, state_.pixel_uniform_registers,
-                                  state_.pixel_uniforms_valid);
+            state_.uniforms.set(false, memory_, cpu.gpr[3], cpu.gpr[4],
+                                cpu.gpr[5], cpu.pc);
             static uint32_t trace_count = 0;
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
                 trace_count++ < 32) {
@@ -6802,11 +6874,17 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                     // Bound timer coalescing on frame-length guest sleeps. Both
                     // sleeps use the original deadline, with no spin or clock advance.
                     static const char* split = NWII_CACHED_GETENV("NWIIU_SPLIT_IDLE_SLEEP");
-                    if (split && split[0] == '1') {
+                    static const bool fine = split && std::string_view(split) == "2";
+                    if (split && (split[0] == '1' || fine)) {
                         const auto left = deadline - clock::now();
                         if (left >= std::chrono::milliseconds(1) &&
-                            left <= std::chrono::milliseconds(20))
+                            left <= std::chrono::milliseconds(20)) {
                             std::this_thread::sleep_until(deadline - left / 4);
+                            // A long final sleep can itself be coalesced. Keep the
+                            // original deadline, even when either sleep overshoots.
+                            if (fine && deadline - clock::now() > std::chrono::milliseconds(1))
+                                std::this_thread::sleep_until(deadline - std::chrono::microseconds(450));
+                        }
                     }
 #endif
                     std::this_thread::sleep_until(deadline);

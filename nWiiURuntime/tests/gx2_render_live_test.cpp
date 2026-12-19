@@ -13,12 +13,36 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <span>
 #include <initializer_list>
 #include <vector>
 
 namespace nwii::runtime {
 struct Gx2RuntimeTestAccess {
+    static bool indexed(Gx2Runtime& gx2) { return bool(gx2.list_index_); }
+    static bool cached(Gx2Runtime& gx2, uint32_t address) {
+        const auto& slot = gx2.list_index_->slot(address);
+        return slot.address == address && slot.list;
+    }
+    static bool missing(Gx2Runtime& gx2, uint32_t address) {
+        return gx2.find_list(address) == nullptr;
+    }
+    static void test_collision(Gx2Runtime& gx2, uint32_t address) {
+        auto& slot = gx2.list_index_->slot(address);
+        for (uint32_t offset = 0x2000; offset < 0x100000; offset += 4) {
+            const auto other = address + offset;
+            if (&slot != &gx2.list_index_->slot(other)) continue;
+            auto it = gx2.recorded_display_lists_.try_emplace(other).first;
+            test::require(gx2.find_list(other) == &it->second &&
+                          gx2.find_list(address) == &gx2.recorded_display_lists_.at(address),
+                          "colliding addresses require exact key equality");
+            gx2.erase_list(it);
+            test::require(cached(gx2, address), "erasing a collision preserves the newer hit");
+            return;
+        }
+        test::require(false, "fixture found no colliding display list");
+    }
     static std::vector<uint8_t> payload(Gx2Runtime& gx2, uint32_t list) {
         const auto& rec = gx2.recorded_display_lists_.at(list);
         std::vector<uint8_t> bytes(rec.replay_capacity);
@@ -128,6 +152,30 @@ struct Fixture {
         return n;
     }
 };
+
+void test_front_index() {
+    using Access = Gx2RuntimeTestAccess;
+    Fixture f(true);
+    auto& gx2 = f.runtime->gx2();
+    test::require(Access::indexed(gx2), "front index enabled for this runtime");
+    test::require(Access::missing(gx2, kListA), "miss before recording");
+    f.fill(kData + 0x400, 16, 0x33330000);
+    const uint32_t size = f.record(kListA, 4);
+    f.issue(Call, {kListA, size});
+    test::require(f.submitted == 1 && Access::cached(gx2, kListA),
+                  "first call after a miss finds the new recording");
+    Access::test_collision(gx2, kListA);
+    // Invalidate via the interior of the list, then reuse its original address.
+    f.image.memory.write32(kListA + 4, 0, 0);
+    gx2.on_guest_copy(kListA + 4, kData, 4);
+    test::require(!Access::cached(gx2, kListA) && Access::missing(gx2, kListA),
+                  "partial overwrite evicts the front entry before freeing its node");
+    f.fill(kData + 0x400, 16, 0x44440000);
+    const auto next = f.record(kListA, 4);
+    f.issue(Call, {kListA, next});
+    test::require(f.submitted == 2 && gx2.state().uniforms.vertex()[0] == 0x44440000,
+                  "reused address replays new bytes");
+}
 
 // F1 / F2: GX2DrawDone and GX2SwapScanBuffers wait for everything submitted
 // so far; the swap's wait comes before the swap event itself is queued.
@@ -512,4 +560,21 @@ int main() {
     test_surface_fallback_by_value();
     test_replayed_copy_request_key_is_stable();
     test_off_is_unchanged();
+#if defined(_WIN32)
+    _putenv_s("NWIIU_DL_FRONT_INDEX", "1x");
+#else
+    setenv("NWIIU_DL_FRONT_INDEX", "1x", 1);
+#endif
+    {
+        Fixture f(true);
+        test::require(!Gx2RuntimeTestAccess::indexed(f.runtime->gx2()),
+                      "malformed index flag keeps the ordered lookup");
+    }
+#if defined(_WIN32)
+    _putenv_s("NWIIU_DL_FRONT_INDEX", "1");
+#else
+    setenv("NWIIU_DL_FRONT_INDEX", "1", 1);
+#endif
+    test_front_index();
+    test_rerecord_barrier();
 }

@@ -47,6 +47,8 @@ int main() {
     // The patched-shader-list path is opt-in and its flag is cached on first
     // use, so enable it before any runtime object exists.
     setenv("NWIIU_DL_PATCH_SHADERS", "1", 1);
+    setenv("NWIIU_DL_PM4_REUSE", "1", 0);
+    setenv("NWIIU_GX2_LEAN", "copydl", 0);
 
     ExecutionImage image;
     constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -71,12 +73,15 @@ int main() {
     test::require(!state.pixel_uniform_blocks[0].valid,
                   "no pixel block before the display list is copied");
 
-    CPUContext copy;
-    copy.pc = kCopyImport;
-    copy.lr = kReturn;
-    copy.gpr[3] = kList;
-    copy.gpr[4] = static_cast<uint32_t>(list.size() * 4);
-    executor.run(copy, 1);
+    const auto issue = [&] {
+        CPUContext copy;
+        copy.pc = kCopyImport;
+        copy.lr = kReturn;
+        copy.gpr[3] = kList;
+        copy.gpr[4] = static_cast<uint32_t>(list.size() * 4);
+        executor.run(copy, 1);
+    };
+    issue();
 
     const auto& ps0 = state.pixel_uniform_blocks[0];
     test::require(ps0.valid && ps0.address == kData + 0x100 && ps0.size == 0x40,
@@ -90,5 +95,13 @@ int main() {
     test::require(!state.pixel_uniform_blocks[1].valid &&
                       !state.vertex_uniform_blocks[0].valid,
                   "unrelated blocks and texture resources stay unbound");
+    // Same address and size, including rewrites in the middle of the packet.
+    for (uint32_t offset : {0x200u, 0x340u, 0x480u, 0x200u}) {
+        list[11] = kData + offset;
+        put(image, kList, list);
+        issue();
+        test::require(ps9.address == kData + offset && ps9.size == 0x80,
+                      "rewritten PM4 resource block is visible on replay");
+    }
     return 0;
 }

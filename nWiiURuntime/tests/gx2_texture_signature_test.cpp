@@ -176,7 +176,53 @@ void test_sample_cache_preserves_signature() {
                   "same-swap invalidation detects rewrites with sample cache");
 }
 
+void test_live_memo() {
+    TextureSampleMemo memo;
+    constexpr uint32_t address = 0x10000003;
+    const auto verify = [&](std::span<const uint8_t> bytes, uint32_t key) {
+        test::require(memo.signature(key, bytes) == texture_signature(bytes),
+                      "live memo preserves original hash");
+    };
+    for (const size_t length : {0u, 511u, 512u, 32767u, 65535u, 65536u, 65543u, 65544u, 1048583u}) {
+        auto store = image(length + 1);
+        auto bytes = std::span<uint8_t>(store).subspan(1);
+        verify(bytes, address);
+        verify(bytes, address);
+        const size_t words = length / 8;
+        const size_t stride = std::max<size_t>(1, words / kTextureSignatureMaxSamples);
+        if (!words) continue;
+        for (size_t off : {size_t{0}, stride * 8, (words - 1) * 8, length - 1}) {
+            bytes[off] ^= 0x47;
+            verify(bytes, address);
+            verify(bytes, address);
+        }
+        if (stride > 1) {
+            const auto hits = memo.strided.reused;
+            bytes[8] ^= 0x31;
+            verify(bytes, address);
+            test::require(memo.strided.reused == hits + 1,
+                          "an unsampled change leaves the signature unchanged");
+        }
+    }
+    test::require(memo.contiguous.reused && memo.strided.reused, "both sample paths hit");
+    auto bytes = image(4096);
+    TextureSignatureState state;
+    const auto compute = [&] { return memo.signature(address, bytes); };
+    validate_texture_signature(state, 4, compute);
+    bytes[17] ^= 0x7b;
+    texture_signature_invalidate(state);
+    test::require(validate_texture_signature(state, 4, compute) == TextureValidation::changed,
+                  "same-swap invalidation still detects in-place writes");
+    for (unsigned i = 0; i < 192; ++i) {
+        bytes[i] ^= 0x93;
+        verify(bytes, address + i * 0x1000u);
+    }
+    test::require(memo.evictions > 0, "bounded memo evicts older candidates");
+    verify(bytes, address);
+}
+
 int main() {
+    test_live_memo();
     test_sample_cache_preserves_signature();
     test_chunked_signature_matches_contiguous();
     test_guest_memory_zero_copy_signature();

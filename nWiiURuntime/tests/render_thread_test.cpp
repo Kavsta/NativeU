@@ -224,6 +224,20 @@ static void test_serial_mode() {
                       "serial: sync order and sync memory contents");
 }
 
+static void test_wait_for_last_ticket() {
+    Ring ring(16, 0);
+    for (uint32_t i = 1; i <= 8; ++i) submit(ring, i, 0);
+    std::thread consumer([&] {
+        while (!ring.stats().producer_parks) std::this_thread::yield();
+        for (uint32_t i = 1; i <= 8; ++i) {
+            test::require(ring.peek()->id == i, "ordered ticket completion");
+            ring.complete();
+        }
+    });
+    test::require(ring.wait(8) && ring.completed() == 8, "park until the final ticket");
+    consumer.join();
+}
+
 // Consumer error: waiting producers wake up, wait() reports the failure,
 // later submits never block even when the ring is full.
 static void test_failure_wakes_producer() {
@@ -1116,6 +1130,38 @@ static void test_scan_index_range() {
 
 // Partial ranges: exactly the drawn stride span, referenced vectors, sampled
 // slots; stage 2c would copy every bound byte.
+static void test_unique_textures() {
+    TState s{};
+    rt::DrawUse use{};
+    rt::PlanOptions options{};
+    options.cube_words = true;
+    use.ps_slots = 6;
+    use.vs_slots = 1;
+    s.pixel_texture_addresses[0] = s.pixel_texture_addresses[1] = 0x10000;
+    s.pixel_texture_addresses[2] = 0x20000;
+    s.vertex_texture_addresses[0] = 0x10000;
+    s.pixel_sampler_addresses[1] = s.pixel_sampler_addresses[2] = 0x30000;
+    using Record = std::array<uint32_t, 3>;
+    std::vector<Record> full, compact;
+    for (unsigned n = 0; n < 128; ++n) {
+        full.clear();
+        compact.clear();
+        rt::plan_textures(s, use, options, [&](uint32_t k, uint32_t a, uint32_t z) { full.push_back({k,a,z}); });
+        rt::plan_unique_textures(s, use, options, [&](uint32_t k, uint32_t a, uint32_t z) { compact.push_back({k,a,z}); });
+        if (!n) test::require(compact.size() < full.size(), "repeated descriptors coalesced");
+        auto cursor = full.begin();
+        for (const auto& r : compact) {
+            cursor = std::find(cursor, full.end(), r);
+            test::require(cursor != full.end(), "copy order preserved");
+            ++cursor;
+        }
+        for (const auto& r : full)
+            test::require(std::find(compact.begin(), compact.end(), r) != compact.end(),
+                          "full descriptor coverage including address collisions");
+        s.pixel_texture_addresses[2] += 16;
+    }
+}
+
 static void test_plan_partial() {
     TState s;
     s.attribute_buffers[0] = {true, 0x10000, 32 * 1000, 32};  // 1000 vertices
@@ -1237,8 +1283,57 @@ static void test_plan_partial() {
                   "range clamped to the available vertices");
 }
 
-static void test_use_table() {
-    rt::UseTable table;
+static void test_keyed_plans() {
+    rt::UseTable table(true);
+    const rt::UseTable::Key a{1,2,3};
+    uint64_t content = 0;
+    test::require(!table.for_capture(a, content), "missing key uses full capture");
+    auto original = std::make_shared<rt::DrawUse>();
+    original->content = 42;
+    original->ps_slots = 0x80000001u;
+    original->vs_slots = 4;
+    original->inputs.push_back({1, 4, 8, true});
+    original->blocks.push_back({1, 4, 0, 9});
+    table.publish(a, original);
+    const auto* cached = table.for_capture(a, content);
+    test::require(cached == original.get() && content == 42, "cold plan then published");
+    const auto start = table.refreshes();
+    for (uint32_t i = 0; i < 4096; ++i) {
+        table.publish({2, 4, i}, original);
+        test::require(table.for_capture(a, content) == cached && content == 42,
+                      "rehashing unrelated keys preserves immutable plan");
+    }
+    auto equivalent = std::make_shared<rt::DrawUse>(*original);
+    equivalent->content = 99;
+    table.publish(a, equivalent);
+    test::require(table.for_capture(a, content) == cached && content == 99 &&
+                  cached->content == 42 && table.find(a)->content == 99 &&
+                  table.refreshes() == start && table.equivalent() == 1,
+                  "equal reads retain immutable plan and update exact identity without a refresh");
+    for (int change = 0; change < 6; ++change) {
+        auto wider = std::make_shared<rt::DrawUse>(*original);
+        switch (change) {
+        case 0: wider->ps_slots ^= 1u << 31; break;
+        case 1: wider->vs_slots |= 1; break;
+        case 2: wider->fetch_blocks[0] = 4; break;
+        case 3: wider->inputs[0].instance = false; break;
+        case 4: wider->blocks[0].end++; break;
+        case 5: wider->full = true; break;
+        }
+        table.publish(a, wider);
+        test::require(table.for_capture(a, content)->full, "a changed layout selects full capture");
+        table.publish(a, original);
+        test::require(table.find(a)->full, "ambiguous key stays full");
+        table.publish(a, nullptr);
+        test::require(!table.for_capture(a, content), "withdrawn plan no longer used");
+        table.publish(a, original);
+        test::require(table.for_capture(a, content) == original.get(), "republished after withdrawal");
+    }
+    test::require(table.ambiguous() == 5, "explicit full distinct from changing reads");
+}
+
+static void test_use_table(bool keyed) {
+    rt::UseTable table(keyed);
     const rt::UseTable::Key a{1, 2, 3}, b{1, 2, 4};
     test::require(table.find(a) == nullptr, "unknown key");
     const uint64_t r0 = table.refreshes();
@@ -1672,6 +1767,7 @@ int main() {
     test_ticket_fence();
     test_partial_ticket();
     test_serial_mode();
+    test_wait_for_last_ticket();
     test_failure_wakes_producer();
     test_interrupt_keeps_work();
     test_parse_yield();
@@ -1702,8 +1798,11 @@ int main() {
     // stage 2d
     test_make_draw_use();
     test_scan_index_range();
+    test_unique_textures();
     test_plan_partial();
-    test_use_table();
+    test_use_table(false);
+    test_use_table(true);
+    test_keyed_plans();
     test_verify_equivalence(true, true);    // everything queued first
     test_verify_equivalence(true, false);   // ring + arenas wrap while running
     test_verify_equivalence(false, true);   // sensitivity: no copies

@@ -1,3 +1,4 @@
+#include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
 #include "runtime/cafe_turn_budget.h"
 #include "runtime/cafe_cores.h"
@@ -1182,6 +1183,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         current_->state = ThreadState::running;
         coreinit_.set_thread_state(current_->address, abi::kThreadRunning);
         last_active_thread_ = current_->address;
+        timeline::dispatched(this, current_->address);
 
         const uint64_t remaining = global_instruction_budget - executed;
         const auto core = current_core_;

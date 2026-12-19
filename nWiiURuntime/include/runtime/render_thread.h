@@ -188,12 +188,12 @@ public:
         }
         std::unique_lock lock(mutex_);
         ++producer_parks_;
-        producer_waiting_.store(true, std::memory_order_seq_cst);
+        waiting_ticket_.store(ticket, std::memory_order_seq_cst);
         done_cv_.wait(lock, [&] {
             return tail_.load(std::memory_order_seq_cst) >= ticket ||
                    failed_.load(std::memory_order_acquire);
         });
-        producer_waiting_.store(false, std::memory_order_seq_cst);
+        waiting_ticket_.store(0, std::memory_order_seq_cst);
         return tail_.load(std::memory_order_seq_cst) >= ticket;
     }
     bool drain() { return wait(submitted()); }
@@ -207,11 +207,14 @@ public:
     }
     // Marks the command from peek() finished and releases its fence.
     void complete() {
-        tail_.store(tail_.load(std::memory_order_relaxed) + 1,
-                    std::memory_order_seq_cst);
-        if (producer_waiting_.load(std::memory_order_seq_cst)) {
+        const auto completed = tail_.load(std::memory_order_relaxed) + 1;
+        tail_.store(completed, std::memory_order_seq_cst);
+        // A single producer waits for one exact ticket. Earlier completions
+        // cannot satisfy it. The producer rechecks tail_ after publishing
+        // its ticket so a completion racing with parking cannot be lost.
+        if (waiting_ticket_.load(std::memory_order_seq_cst) == completed) {
             std::lock_guard lock(mutex_);
-            done_cv_.notify_all();
+            done_cv_.notify_one();
         }
     }
     // Waits for a command, an interrupt() or the deadline.
@@ -277,7 +280,7 @@ private:
     alignas(128) std::atomic<uint64_t> head_{0};  // submitted (producer writes)
     alignas(128) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
     alignas(128) std::atomic<bool> consumer_parked_{false};
-    std::atomic<bool> producer_waiting_{false};
+    std::atomic<uint64_t> waiting_ticket_{0};
     std::atomic<bool> interrupt_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> max_depth_{0};
@@ -802,6 +805,19 @@ public:
         sorted_ = scratch->data();
     }
     bool empty() const { return count_ == 0; }
+    // A failed find() only excludes full coverage. Even one captured
+    // word in the middle of a program precludes a bulk live shader read.
+    bool overlaps(uint32_t address, uint64_t size) const {
+        if (!size) return false;
+        if (size > (uint64_t{1} << 32) - address) return true;
+        const uint64_t end = address + size;
+        for (size_t i = 0; i < count_; ++i) {
+            const auto& r = ranges_[i];
+            if (r.size && r.address < end && uint64_t{r.address} + r.size > address)
+                return true;
+        }
+        return false;
+    }
     // index of the range that served the last successful find()
     size_t last() const { return last_; }
     const uint8_t* find(uint32_t address, uint64_t size) const {

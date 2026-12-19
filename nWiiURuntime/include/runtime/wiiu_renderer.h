@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
 #include "runtime/native_movie.h"
@@ -70,6 +71,9 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+#endif
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -96,6 +100,9 @@
 #include <utility>
 #include <vector>
 
+#ifdef NWIIU_EDGE_TOKEN
+#include "runtime/native_edges.h"
+#endif
 #ifdef NWIIU_PGO_GEN
 extern "C" int __llvm_profile_write_file(void);
 #endif
@@ -291,6 +298,13 @@ public:
                     live_surf_async_ = level;
                 }
                 if (live_snap_level_ != 0) {
+                    snap_clock_off_ = envparse::flag(NWII_CACHED_GETENV("NWIIU_SNAP_SKIP_TIMER"));
+                    snap_batch_ranges_ = envparse::flag(NWII_CACHED_GETENV("NWIIU_SNAP_BATCH_RANGES"));
+#if defined(__APPLE__)
+                    live_snap_ticks_ = envparse::flag(NWII_CACHED_GETENV("NWIIU_SNAP_RAW_TICKS")) &&
+                                       mach_timebase_info(&snap_timebase_) == KERN_SUCCESS &&
+                                       snap_timebase_.denom != 0;
+#endif
                     const size_t mb = rthread::parse_size(
                         NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB"), 64, 4, 1024);
                     live_snap_vtx_max_ = static_cast<uint32_t>(
@@ -300,6 +314,8 @@ public:
                     // shared by content-checked slots after the arena
                     const char* desc = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_DESC");
                     const bool desc_on = desc != nullptr && desc[0] == '1' && desc[1] == 0;
+                    const char* dedup = NWII_CACHED_GETENV("NWIIU_SNAP_UNIQUE_TEXTURES");
+                    unique_textures_ = !desc_on && dedup && std::string_view(dedup) == "1";
                     constexpr uint32_t kDescSlots = 16384;
                     live_snap_ = std::make_unique<rthread::SnapArena>(
                         mb << 20, desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0);
@@ -338,6 +354,7 @@ public:
             tail_cache->set_tail_hold_pump({});  // the pump captures this renderer
         if (prewarm_job_) prewarm_job_->cancel();  // a background prewarm: stop, do not finish the list
         prewarm_job_.reset();
+        report_live_caches();
         framelog::drain();
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
@@ -1469,19 +1486,19 @@ private:
                         stem.string() + ".uniforms.bin", std::ios::binary);
                     uniforms.write(
                         reinterpret_cast<const char*>(
-                            state.vertex_uniform_registers.data()),
+                            state.uniforms.vertex().data()),
                         static_cast<std::streamsize>(
-                            state.vertex_uniform_registers.size() *
-                            sizeof(state.vertex_uniform_registers[0])));
+                            state.uniforms.vertex().size() *
+                            sizeof(state.uniforms.vertex()[0])));
                     std::ofstream pixel_uniforms(
                         stem.string() + ".pixel-uniforms.bin",
                         std::ios::binary);
                     pixel_uniforms.write(
                         reinterpret_cast<const char*>(
-                            state.pixel_uniform_registers.data()),
+                            state.uniforms.pixel().data()),
                         static_cast<std::streamsize>(
-                            state.pixel_uniform_registers.size() *
-                            sizeof(state.pixel_uniform_registers[0])));
+                            state.uniforms.pixel().size() *
+                            sizeof(state.uniforms.pixel()[0])));
                 }
             }
             std::fprintf(stderr,
@@ -3061,7 +3078,8 @@ private:
     template <typename Memory>
     static uint64_t content_signature(const Memory& memory,
                                       const Surface& value,
-                                      TextureSampleSignature* sample_cache = nullptr) {
+                                      TextureSampleSignature* sample_cache = nullptr,
+                                      TextureSampleMemo* live_memo = nullptr) {
         constexpr uint32_t kMaxBytes = 16u << 20;
         const uint32_t bytes = std::min<uint32_t>(
             value.image_size != 0 ? value.image_size
@@ -3093,6 +3111,8 @@ private:
                         return 0;  // same as the copy path
                     }
                     if (ok && !chunks.empty()) {
+                        if (live_memo != nullptr && chunks.size() == 1)
+                            return live_memo->signature(value.image, {chunks[0], bytes});
                         if (sample_cache != nullptr && chunks.size() == 1)
                             return sample_cache->signature({chunks[0], bytes});
                         return texture_signature_chunks(bytes, lead, chunks);
@@ -3321,7 +3341,9 @@ private:
         } else {
             changed = validate_texture_signature(
                           gpu_texture_sigs_[key], swap_count_,
-                          [&] { return content_signature(mem_, value); }) ==
+                          [&] {
+                              return content_signature(mem_, value, nullptr, live_tex_memo_.get());
+                          }) ==
                       TextureValidation::changed;
         }
         if (!changed) {
@@ -5828,12 +5850,12 @@ private:
         std::vector<uint32_t> pixel_uniforms;
         try {
             vertex_uniforms =
-                gpu_uniforms(state.vertex_uniform_registers,
+                gpu_uniforms(state.uniforms.vertex(),
                              state.vertex_uniform_blocks,
                              translated.vertex_uniform_blocks,
                              translated.vertex_fetch_blocks);
             pixel_uniforms =
-                gpu_uniforms(state.pixel_uniform_registers,
+                gpu_uniforms(state.uniforms.pixel(),
                              state.pixel_uniform_blocks,
                              translated.fragment_uniform_blocks,
                              translated.fragment_fetch_blocks,
@@ -5912,7 +5934,7 @@ private:
                          state.last_draw.indexed, state.last_draw.mode,
                          state.last_draw.count, state.last_draw.index_type,
                          state.last_draw.indices, state.last_draw.offset,
-                         state.vertex_uniform_registers.size(),
+                         state.uniforms.vertex().size(),
                          vertex_uniforms.size());
             for (size_t block = 0;
                  block < state.vertex_uniform_blocks.size(); ++block) {
@@ -6159,9 +6181,9 @@ private:
                     std::ofstream(stem.string() + ".vert") << dump_source->vertex_glsl;
                     std::ofstream ub(stem.string() + ".ub", std::ios::binary);
                     ub.write(reinterpret_cast<const char*>(
-                                 state.pixel_uniform_registers.data()),
+                                 state.uniforms.pixel().data()),
                              static_cast<std::streamsize>(
-                                 state.pixel_uniform_registers.size() * 4));
+                                 state.uniforms.pixel().size() * 4));
                 }
                 const auto out = color_surface(state.color_buffers[0].args[0]);
                 std::fprintf(
@@ -6416,9 +6438,9 @@ private:
             std::fprintf(stderr, "GPU-VREGS draw#%llu",
                          static_cast<unsigned long long>(state.draw_count));
             for (size_t i = 0;
-                 i < 16 && i < state.vertex_uniform_registers.size(); ++i) {
+                 i < 16 && i < state.uniforms.vertex().size(); ++i) {
                 std::fprintf(stderr, " %08X",
-                             state.vertex_uniform_registers[i]);
+                             state.uniforms.vertex()[i]);
             }
             std::fputc('\n', stderr);
         }
@@ -8569,17 +8591,14 @@ private:
             }
         }
         if (prep_draw_mode_ != prepdraw::Mode::Off) {  // pm-prepdraw stage 0/1
-            prep_draw_.end_swap(swap_count_);
-            if (prep_draw_mode_ != prepdraw::Mode::Profile) {
-                size_t bytes = 0;
-                prep_draw_.for_each([&](const PrepRecord& r) { bytes += r.bytes; });
-                prep_draw_bytes_ = bytes;
-                if (bytes > prep_draw_budget_) {
-                    prep_draw_.drop_idle(swap_count_, 2);
-                }
+            if (prep_draw_mode_ == prepdraw::Mode::Profile) {
+                prep_draw_.end_swap(swap_count_);
+            } else {
+                prep_draw_.end_budgeted_swap(swap_count_, prep_draw_bytes_, prep_draw_budget_,
+                    [](const PrepRecord& r) { return r.bytes; });
             }
             if (swap_count_ % 150 == 0) {
-                std::fprintf(stderr, "%s\n",
+                framelog::print("%s\n",
                              prepdraw::stats_line(swap_count_, prep_draw_.stats(),
                                                   prep_draw_.size()).c_str());
                 prep_draw_.stats() = {};
@@ -9181,6 +9200,8 @@ private:
                 fps_tick(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
+                    report_live_caches();
+                    if (timeline::enabled()) timeline::flush();
                     framelog::drain();  // _Exit bypasses the writer destructor
                     // pmfix3 NWIIU_EXIT_SWAP: the data is in, stop the run
                     std::fprintf(stderr, "%s\n",
@@ -9193,6 +9214,9 @@ private:
 #ifdef NWIIU_PGO_GEN
                     // NWIIU_PGO=gen: _Exit skips the profile writer, so write it here.
                     __llvm_profile_write_file();
+#endif
+#ifdef NWIIU_EDGE_TOKEN
+                    nwii::runtime::edges::flush();
 #endif
                     std::_Exit(0);
                 }
@@ -9970,11 +9994,38 @@ private:
         if (async_error_) std::rethrow_exception(async_error_);
     }
 
+    // Report on ordinary shutdown and on the benchmark's explicit _Exit.
+    void report_live_caches() const {
+        if (live_uses_.keyed()) {
+            std::fprintf(stderr, "SNAP-KEY equivalent=%llu ambiguous=%llu\n",
+                         static_cast<unsigned long long>(live_uses_.equivalent()),
+                         static_cast<unsigned long long>(live_uses_.ambiguous()));
+        }
+        if (live_tex_memo_) {
+            const auto& memo = *live_tex_memo_;
+            std::fprintf(stderr,
+                         "TEX-LIVE-MEMO contiguous=%llu/%llu sampled_bytes=%llu "
+                         "strided=%llu/%llu sampled_bytes=%llu evictions=%llu\n",
+                         static_cast<unsigned long long>(memo.contiguous.reused),
+                         static_cast<unsigned long long>(memo.contiguous.checks),
+                         static_cast<unsigned long long>(memo.contiguous.bytes),
+                         static_cast<unsigned long long>(memo.strided.reused),
+                         static_cast<unsigned long long>(memo.strided.checks),
+                         static_cast<unsigned long long>(memo.strided.bytes),
+                         static_cast<unsigned long long>(memo.evictions));
+        }
+    }
+
     // Guest thread: block until `ticket` commands are executed.
     void live_wait(uint64_t ticket, int kind) {
         if (live_ring_->completed() >= ticket) return;
         const auto start = std::chrono::steady_clock::now();
         const bool ok = live_ring_->wait(ticket);
+        if (timeline::enabled()) {
+            const auto start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                start.time_since_epoch()).count();
+            timeline::log("fence", {0, ticket}, kind, start_ns, ok);
+        }
         live_fence_n_[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
         const uint64_t waited = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -10002,13 +10053,33 @@ private:
         command.shadow.clear();
         command.shadow_kind.clear();
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
-            const auto start = std::chrono::steady_clock::now();
-            live_snap_capture(command, event, state);
-            snap_batch_.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
+            if (snap_clock_off_) {
+                live_snap_capture(command, event, state);
+            } else
+#if defined(__APPLE__)
+            // Snapshot diagnostics only. Keep ticks on the producer and convert
+            // once on swap. Never mix them with wait or presentation clocks.
+            if (live_snap_ticks_) {
+                const auto start = mach_absolute_time();
+                live_snap_capture(command, event, state);
+                snap_elapsed_ticks_ += mach_absolute_time() - start;
+            } else
+#endif
+            {
+                const auto start = std::chrono::steady_clock::now();
+                live_snap_capture(command, event, state);
+                snap_batch_.ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count();
+            }
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
+#if defined(__APPLE__)
+            if (live_snap_ticks_) {
+                const auto ticks = std::exchange(snap_elapsed_ticks_, 0);
+                snap_batch_.ns = ticks * snap_timebase_.numer / snap_timebase_.denom;
+            }
+#endif
             if (live_snap_) command.snapshot_stats = std::exchange(snap_batch_, {});
             if (live_desc_) live_desc_end_frame();
             command.invalidates = gx2_.take_texture_invalidates();
@@ -10021,13 +10092,17 @@ private:
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
+        if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
+            const bool swap = event == Gx2Event::swap_scan_buffers;
+            timeline::log(swap ? "publish" : "produce", {state.swap_count + !swap, ticket});
+        }
         if (live_serial_) live_wait(ticket, rthread::kFenceSerial);
     }
 
     // Render thread, stage 2d: publish what this shader pair reads (once per
     // pair and content key), for the guest thread's copy plan. A command whose
     // copies were planned from a different content key than the one executing
-    // now counts as stale (its unread-by-plan bytes were read live).
+    // now counts as stale. Different keys can still have identical reads.
     void live_use_publish(const Gx2State& state, const LatteTranslation& translated) {
         const uint64_t content = current_shader_hash_;
         if (current_live_->use_content != 0 && current_live_->use_content != content)
@@ -10077,6 +10152,7 @@ private:
         // stage 2e: descriptors from the shared, content-checked slots
         const uint64_t desc_done = live_desc_ ? live_ring_->completed() : 0;
         const size_t desc_first = command.snaps.size();
+        uint64_t planned_bytes = 0;
         // plan a range (copied at the next flush)
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
@@ -10087,18 +10163,16 @@ private:
                 return;
             if (!plan.empty() && plan.back().address == address && plan.back().size >= size)
                 return;  // same binding again
-            plan.push_back({kind, address, size, 0});
+            plan.push_back({kind, address, static_cast<uint32_t>(size)});
+            planned_bytes += (size + 15) & ~uint64_t{15};
         };
         // one arena allocation for every planned range (the consumer's
         // completed count is read once, not per range), then the copies;
-        // returns the start of the block (nullptr: everything read live)
+        // Return the final range for the narrow index scan. An allocation
+        // failure or fault on that range falls back to a live index read.
         const auto flush = [&]() -> uint8_t* {
             if (plan.empty()) return nullptr;
-            uint64_t total = 0;
-            for (auto& r : plan) {
-                r.at = total;
-                total += (r.size + 15) & ~uint64_t{15};
-            }
+            const uint64_t total = std::exchange(planned_bytes, 0);
             uint64_t offset = 0;
             uint8_t* to = total > live_snap_->capacity() ? nullptr : live_snap_->alloc(
                 static_cast<size_t>(total), ticket,
@@ -10113,38 +10187,51 @@ private:
                 plan.clear();
                 return nullptr;
             }
-            for (auto& r : plan) {
+            uint64_t next = 0;
+            uint8_t* last = nullptr;
+            // Reserve the final range slots in one operation. Compact faults
+            // out before publication, retaining the first flush and descriptors.
+            size_t used = command.snaps.size();
+            if (snap_batch_ranges_) command.snaps.resize(used + plan.size());
+            for (const auto& r : plan) {
+                const auto at = next;
+                next += (uint64_t{r.size} + 15) & ~uint64_t{15};
                 try {
                     auto& memory = image_.memory;
-                    auto* dest = to + r.at;
-                    const auto size = static_cast<uint32_t>(r.size);
+                    auto* dest = to + at;
+                    const auto size = r.size;
                     const auto* src = memory.region_span<true, false>(r.address, size);
                     if (!src) memory.read_bytes(r.address, {dest, size}, 0);
                     else if (size == 0x9C) std::memcpy(dest, src, 0x9C);
                     else if (size == 0x0C) std::memcpy(dest, src, 0x0C);
                     else std::memcpy(dest, src, size);
                 } catch (...) {
-                    r.size = 0;  // unmapped: the renderer meets the fault live, as before
+                    last = nullptr;  // unmapped: the renderer meets the fault live, as before
                     continue;
                 }
-                command.snaps.push_back({r.address, static_cast<uint32_t>(r.size), offset + r.at});
+                last = to + at;
+                const rthread::SnapRange range{r.address, r.size, offset + at};
+                if (snap_batch_ranges_) command.snaps[used++] = range;
+                else command.snaps.push_back(range);
                 snap_batch_.bytes[r.kind] += r.size;
                 ++snap_batch_.ranges[r.kind];
             }
-            return to;
+            if (snap_batch_ranges_ && used < command.snaps.size()) command.snaps.resize(used);
+            return last;
         };
         live_snap_descriptors(plan, state, add);
         command.cube_valid = false;
         if (event == Gx2Event::draw) {
-            std::shared_ptr<const rthread::DrawUse> use;
+            const rthread::DrawUse* use = nullptr;
+            uint64_t content = 0;
             if (live_snap_level_ >= 2) {
-                use = live_uses_.find({state.vertex_shader_address, state.pixel_shader_address,
-                                       state.fetch_shader_address});
+                use = live_uses_.for_capture({state.vertex_shader_address, state.pixel_shader_address,
+                                              state.fetch_shader_address}, content);
                 if (use != nullptr && use->full) use = nullptr;
             }
             if (use != nullptr) {
                 live_snap_narrow(command, state, *use, add, flush);
-                command.use_content = use->content;
+                command.use_content = content;
                 ++snap_batch_.narrowed;
             } else {
                 live_snap_full(state, add, live_snap_vtx_max_);
@@ -10198,8 +10285,7 @@ private:
     // 0xAC) for every event, as the snapshot capture of NWIIU_ASYNC_RENDER
     // takes them (a clear and a later draw must read the same bytes).
     struct LivePlanned {
-        uint32_t kind{}, address{};
-        uint64_t size{}, at{};  // at = offset in the command's arena block
+        uint32_t kind{}, address{}, size{};
     };
     template <class Ranges, class Add>
     static void live_snap_descriptors(const Ranges& planned,
@@ -10273,7 +10359,8 @@ private:
                 command.cube_valid = false;  // the renderer reads it live, as before
             }
         }
-        rthread::plan_textures(state, use, options, add);
+        if (unique_textures_) rthread::plan_unique_textures(state, use, options, add);
+        else rthread::plan_textures(state, use, options, add);
         rthread::plan_blocks(state, use, options, add);
         const auto& draw = state.last_draw;
         const auto desc = drawprep_desc(draw);
@@ -10281,16 +10368,14 @@ private:
         const bool copy_indices = draw.indexed && draw.indices != 0 && index_bytes != 0 &&
                                   index_bytes <= (1u << 20);
         if (copy_indices) add(3, draw.indices, index_bytes);
-        const size_t index_slot = copy_indices ? live_snap_plan_.size() - 1 : SIZE_MAX;
-        const bool index_planned = copy_indices && live_snap_plan_.back().address == draw.indices &&
+        const bool index_planned = copy_indices && !live_snap_plan_.empty() &&
+                                   live_snap_plan_.back().address == draw.indices &&
                                    live_snap_plan_.back().size >= index_bytes;
-        uint8_t* block = flush();
+        const auto* indices = flush();
         drawprep::IndexRange range;
         if (draw.indexed) {
-            const bool copied = block != nullptr && index_planned &&
-                                live_snap_plan_[index_slot].size != 0;
-            if (copied) {
-                range = rthread::scan_index_range(desc, block + live_snap_plan_[index_slot].at);
+            if (index_planned && indices) {
+                range = rthread::scan_index_range(desc, indices);
             } else if (draw.count != 0) {
                 // not copied (too large / overflow): the range from live bytes,
                 // as the renderer will read them
@@ -10507,6 +10592,13 @@ private:
                 continue;
             }
             const auto start = std::chrono::steady_clock::now();
+            const timeline::Tag tag = timeline::enabled() ?
+                timeline::Tag{swap_count_ + 1, live_ring_->completed() + 1} : timeline::Tag{};
+            std::optional<timeline::Scope> trace_scope;
+            if (timeline::enabled()) {
+                trace_scope.emplace(tag);
+                if ((tag.ticket & 127) == 0) timeline::log("consume", tag);
+            }
             bool swap = false;
             if (!live_ring_->failed()) {
                 try {
@@ -10587,6 +10679,8 @@ private:
                 snap_totals_.skipped += stats.skipped;
                 snap_totals_.skipped_bytes += stats.skipped_bytes;
             }
+            if (timeline::enabled() && (swap || (tag.ticket & 127) == 0))
+                timeline::log(swap ? "presentReturn" : "complete", tag, live_busy_ns_);
             live_ring_->complete();
             if (swap && ++live_swaps_ % 300 == 0) live_stats();
             // wwhd5 NWIIU_RENDER_THREAD_YIELD: a pending interrupt (the guest
@@ -10641,10 +10735,12 @@ private:
                               totals.bytes[i] / 300.0 / 1024.0);
                 fences += text;
             }
-            char text[320];
+            char text[320], timing[40] = "disabled";
+            if (!snap_clock_off_)
+                std::snprintf(timing, sizeof timing, "%.3f", totals.ns / 300.0 / 1e6);
             std::snprintf(text, sizeof text,
-                          " copy_ms=%.3f vtx_live=%.1f/%.1fKB overflow_total=%llu ranges(per frame):",
-                          totals.ns / 300.0 / 1e6,
+                          " copy_ms=%s vtx_live=%.1f/%.1fKB overflow_total=%llu ranges(per frame):",
+                          timing,
                           totals.skipped / 300.0,
                           totals.skipped_bytes / 300.0 / 1024.0,
                           static_cast<unsigned long long>(live_snap_overflow_.load()));
@@ -10791,10 +10887,17 @@ private:
     std::unique_ptr<rthread::SnapArena> live_snap_;
     std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only
     uint32_t live_snap_vtx_max_{1u << 20};
+    bool snap_clock_off_{}, snap_batch_ranges_{};
     alignas(128) SnapshotBatch snap_batch_{};  // guest thread only
+#if defined(__APPLE__)
+    uint64_t snap_elapsed_ticks_{};
+    mach_timebase_info_data_t snap_timebase_{};
+    bool live_snap_ticks_{};
+#endif
     alignas(128) SnapshotBatch snap_totals_{};  // render thread only
     std::atomic<uint64_t> live_snap_overflow_{};
     // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): guest thread only
+    bool unique_textures_{};
     std::unique_ptr<rthread::DescCache> live_desc_;
     std::array<std::atomic<uint64_t>, 4> live_desc_n_{};  // hit, fill, rewrite, miss
     std::atomic<uint64_t> live_desc_mapped_{};
@@ -10978,6 +11081,9 @@ private:
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    std::unique_ptr<TextureSampleMemo> live_tex_memo_{
+        tex_sig_fast_sample() && prep_gate("NWIIU_TEX_LIVE_MEMO")
+            ? std::make_unique<TextureSampleMemo>() : nullptr};
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
     std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
     std::map<TextureKey, TexPreloadAdopted> tex_preload_adopted_;  // preloaded, not yet sampled

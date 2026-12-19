@@ -1,6 +1,7 @@
 // cscombo3 NWIIU_GPU_TIME (diagnostic, default off): see runtime/gpu_time.h.
 // Compiled as Objective-C++ on Apple (CMake adds -x objective-c++ -fobjc-arc).
-// Only called when NWIIU_GPU_TIME is set: with the env unset nothing here runs.
+// Enabled only by GPU_TIME or FRAME_TIMELINE.
+#include "runtime/frame_timeline.h"
 #include "runtime/gpu_time.h"
 
 #include <cstdio>
@@ -448,7 +449,36 @@ constexpr int kSlots = 2;
 CommitFn g_orig[kSlots]{};
 Method g_method[kSlots]{};
 
+namespace tl = nwii::runtime::timeline;
+std::atomic<uint64_t> next_buffer{1}, next_drawable{1};
+using PresentFn = void (*)(id, SEL, id<MTLDrawable>);
+PresentFn original_present[kSlots]{};
+Method present_methods[kSlots]{};
+template<int I>
+void present(id self, SEL cmd, id<MTLDrawable> drawable) {
+    if (drawable && [drawable respondsToSelector:@selector(addPresentedHandler:)]) {
+        const auto tag = tl::current;
+        const auto serial = next_drawable.fetch_add(1, std::memory_order_relaxed);
+        tl::log("drawable", tag, serial, drawable.drawableID);
+        [drawable addPresentedHandler:^(id<MTLDrawable> d) {
+            tl::log("display", tag, serial, uint64_t(d.presentedTime * 1e9));
+        }];
+    }
+    original_present[I](self, cmd, drawable);
+}
+void hook_present(Class c, int index) {
+    Method m = class_getInstanceMethod(c, @selector(presentDrawable:));
+    if (!m || (index && m == present_methods[0])) return;
+    present_methods[index] = m;
+    auto fn = index ? present<1> : present<0>;
+    original_present[index] = reinterpret_cast<PresentFn>(
+        method_setImplementation(m, reinterpret_cast<IMP>(fn)));
+}
+
 void add_handler(id self) {
+    const auto tag = tl::current;
+    const auto serial = tl::enabled() ? next_buffer.fetch_add(1, std::memory_order_relaxed) : 0;
+    if (serial) tl::log("commit", tag, serial, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     const uint32_t frame =
         nwii::runtime::gputime::commit_frame().load(std::memory_order_relaxed);
     const bool enc = ge::on();
@@ -456,7 +486,9 @@ void add_handler(id self) {
         const double s = cb.GPUStartTime;
         const double e = cb.GPUEndTime;
         if (enc) finish_cb((__bridge void*)cb, frame);
-        if (s > 0.0 && e > s) nwii::runtime::gputime::agg().add(frame, s, e);
+        if (serial) tl::log("gpu", tag, serial, uint64_t(s * 1e9), uint64_t(e * 1e9));
+        if (nwii::runtime::gputime::mode() && s > 0.0 && e > s)
+            nwii::runtime::gputime::agg().add(frame, s, e);
     }];
 }
 void commit0(id self, SEL cmd) {
@@ -494,6 +526,10 @@ bool install_metal_hook() {
             if (q == nil) return;
             Class a = object_getClass([q commandBuffer]);
             Class b = object_getClass([q commandBufferWithUnretainedReferences]);
+            if (tl::enabled()) {
+                hook_present(a, 0);
+                if (a != b) hook_present(b, 1);
+            }
             hooked = hook_class(a, 0);
             hooked = hook_class(b, hooked);
             if (hooked > 0 && nwii::runtime::gpuenc::on()) {

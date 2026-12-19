@@ -1,6 +1,8 @@
 // cscombo3 NWIIU_GPU_TIME: per-frame GPU-time aggregation (gpu_time.h) on
 // synthetic command-buffer intervals (no Metal).
 #include "runtime/gpu_time.h"
+#include "runtime/frame_timeline.h"
+#include <thread>
 #include "test_support.h"
 
 #include <cmath>
@@ -86,7 +88,46 @@ static void test_window() {
     require(gt::gt_line(f) == "GT swap=7 gpu_ms=1.500 busy_ms=1.250 cbs=2", "gt line");
 }
 
+static void test_timeline() {
+    namespace tl = nwii::runtime::timeline;
+    require(tl::current.frame == 0, "outside a command");
+    {
+        tl::Scope a({10, 30});
+        { tl::Scope b({10, 31}); require(tl::current.ticket == 31, "inner ticket"); }
+        require(tl::current.ticket == 30, "restored ticket");
+    }
+    require(tl::current.ticket == 0, "unowned after scope");
+    tl::Slot slots[64]{};
+    tl::Trace t(slots, 64);
+    auto write = [&](uint64_t serial) {
+        for (uint64_t i = 0; i < 50; ++i)
+            t.push({"gpu", {serial, i}, 10, serial, 20, 21});
+    };
+    std::thread other(write, 1);
+    write(2);
+    other.join();
+    auto* fp = std::tmpfile();
+    require(fp != nullptr, "scratch trace");
+    t.dump(fp);
+    auto size = std::ftell(fp);
+    t.dump(fp);
+    require(std::ftell(fp) == size, "flush only once");
+    std::rewind(fp);
+    char buf[160];
+    size_t lines = 0;
+    std::string last;
+    while (std::fgets(buf, sizeof(buf), fp)) {
+        ++lines;
+        last = buf;
+    }
+    std::fclose(fp);
+    require(lines == 66 && last == "end,0,0,0,64,36,0\n", "bounded loss accounting");
+    for (const auto& slot : slots)
+        require(slot.ready.load() && slot.data.x == slot.data.tag.frame, "published complete row");
+}
+
 int main() {
+    test_timeline();
     test_mode();
     test_union();
     test_drain();

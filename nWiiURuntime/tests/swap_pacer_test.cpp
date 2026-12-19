@@ -343,6 +343,30 @@ void test_ns_to_next_vblank_and_tie_ticks() {
     test::require(one_vblank > 1036000 && one_vblank < 1037800, "one vblank in guest ticks at the Espresso timebase");
     test::require(tie.ticks_for_ns(0) == 0 && tie.ticks_for_ns(-5) == 0, "no ticks for non-positive durations");
 }
+void test_vsync_accounting_crosses_boundary() {
+    Fake f;
+    auto p = f.make();
+    auto tie = make_tie(f);
+    tie->start(30);
+    const int64_t origin = f.now;
+    p->swap(1);
+    f.now += kP - 8'000;
+    const auto entered = p->vsync_wait(7);
+    f.now += 242'000;  // host preemption during clock accounting
+    const auto accounted = tie->clamp_forward(30);
+    test::require(entered.deadline_ns == origin + kP &&
+                      tie->deadline_ticks(entered.deadline_ns) <= accounted,
+                  "the original blank is already due at guest park");
+    test::require(tie->idle_to(accounted, tie->deadline_ticks(entered.deadline_ns)) == accounted &&
+                      f.slept_to.empty(), "do not restart a stale wait for another period");
+    const auto second = p->vsync_wait(7);
+    test::require(second.deadline_ns == origin + 2*kP && second.remaining_ns() > kP/2,
+                  "a separate wait still requests the following blank");
+    f.now = second.deadline_ns;
+    test::require(p->vsync_wait(8).deadline_ns == origin + 3*kP &&
+                      p->grace_shift_ns() == 0, "no grace or shared-owner clock shift");
+}
+
 void test_absolute_guest_deadlines() {
     Fake f;
     auto p = f.make();
@@ -619,6 +643,7 @@ int main() {
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
     test_ns_to_next_vblank_and_tie_ticks();
+    test_vsync_accounting_crosses_boundary();
     test_absolute_guest_deadlines();
     test_swap_wait_ns_matches_host_sleep_path();
     test_vsync_grace();

@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <string_view>
 
 namespace {
 using nwii::runtime::CafeCoreinit;
@@ -123,7 +124,28 @@ void test_alarms(bool on) {
 }
 } // namespace
 
-int main() {
+void host_alarm() {
+    auto image = make_image();
+    image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
+    Machine machine(image);
+    const uint32_t alarm = kData;
+    invoke(machine, kCreate, {alarm});
+    invoke(machine, kOneShot, {alarm, 0, 0, 100, kCallback});
+    test::require(machine.coreinit().armed_alarm_count() == 1, "one host alarm armed");
+    machine.coreinit().advance_ticks(200);
+    machine.main_context().pc = kReturn;
+    machine.run(1, 1);
+    test::require(machine.coreinit().armed_alarm_count() == 0 &&
+                      machine.main_context().gpr[3] == alarm &&
+                      machine.main_context().pc == kImportBase + 16,
+                  "host scheduler borrowed the owner to run the due callback once");
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--host-alarm") {
+        host_alarm();
+        return 0;
+    }
     const char* gate = std::getenv("NWIIU_ALARM_FIRE");
     test_alarms(gate != nullptr && gate[0] == '1');
     return 0;

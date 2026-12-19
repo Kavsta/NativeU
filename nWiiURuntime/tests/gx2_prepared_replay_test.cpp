@@ -53,6 +53,45 @@ struct Outcome {
     bool operator==(const Outcome&) const = default;
 };
 
+void test_uniform_ring_reuse() {
+    ExecutionImage image;
+    auto& m = image.memory;
+    m.map(kData, 4096, {true, true, false});
+    for (uint32_t i = 0; i < 1024; ++i) m.write32(kData + i * 4, i + 1, 0);
+    Gx2UniformBanks slot, sparse, short_bank, empty;
+    slot.set(true, m, 0, 1024, kData, 0);
+    slot.set(false, m, 0, 1024, kData, 0);
+    sparse.set(false, m, 1023, 1, kData, 0);
+    sparse.set(true, m, 31, 1, kData + 12, 0);
+    sparse.set(true, m, 0, 1, kData, 0);
+    slot = sparse;
+    test::require(slot == sparse && slot.vertex()[31] == 4 &&
+                  slot.pixel()[1023] == 1 && slot.pixel()[1022] == 0,
+                  "sparse writes preserve holes, earlier high words and last word");
+    short_bank.set(false, m, 0, 1, kData + 4, 0);
+    slot = short_bank;
+    test::require(slot == short_bank && !slot.vertex_valid() && slot.pixel()[0] == 2,
+                  "a shorter snapshot clears both stale tails");
+    short_bank.set(false, m, 0, 1, kData + 8, 0);
+    test::require(slot.pixel()[0] == 2, "snapshot owns its words");
+    empty.set(false, m, 1024, 0, kData, 0);
+    slot = empty;
+    test::require(slot == empty && slot.pixel_valid() && !slot.vertex_valid(),
+                  "zero-count write remains valid and contains zeroes");
+    slot = Gx2UniformBanks{};
+    test::require(slot == Gx2UniformBanks{}, "reset invalidates both banks");
+    for (auto offset : {32u, 1023u}) {
+        bool fault = false;
+        try {
+            slot.set(true, m, offset, 2, kData + 4092, 0);
+        } catch (const GuestFault&) {
+            fault = true;
+        }
+        test::require(fault && slot == Gx2UniformBanks{},
+                      "invalid source or destination leaves no partial write");
+    }
+}
+
 Outcome run(bool prepared, unsigned scenario, bool diagnostics = false) {
     ExecutionImage image;
     const std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -153,10 +192,10 @@ Outcome run(bool prepared, unsigned scenario, bool diagnostics = false) {
         test::require(result.overrides == 2,
                       "prepared replay executes custom same-name handlers on both replays");
     if (scenario == 0) {
-        test::require(result.state.vertex_uniform_registers[12] == 0x12340500,
+        test::require(result.state.uniforms.vertex()[12] == 0x12340500,
                       "prepared replay retains recorded uniform bytes");
         test::require(result.draws.size() == 4 &&
-                      result.draws[0].vertex_uniform_registers[12] == 0x12340500,
+                      result.draws[0].uniforms.vertex()[12] == 0x12340500,
                       "prepared replay preserves ordered draw-visible state");
     }
     return result;
@@ -164,6 +203,7 @@ Outcome run(bool prepared, unsigned scenario, bool diagnostics = false) {
 }
 
 int main() {
+    test_uniform_ring_reuse();
     for (unsigned scenario = 0; scenario <= 11; ++scenario) {
         const auto baseline = run(false, scenario);
         test::require(baseline == run(true, scenario),

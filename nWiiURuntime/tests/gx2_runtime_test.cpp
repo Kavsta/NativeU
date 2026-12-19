@@ -2587,7 +2587,7 @@ void test_guest_relocated_display_lists() {
     const auto replay = [&](uint32_t list, uint32_t expected) {
         call(kCallDisplayListImport, list, 8);
         const auto& state = runtime.gx2().state();
-        test::require(state.vertex_uniform_registers[28] == expected &&
+        test::require(state.uniforms.vertex()[28] == expected &&
                           state.special_state.args[0] == expected,
                       "copied list retains its command arguments and captured uniform");
     };
@@ -3362,7 +3362,7 @@ void test_display_list_captures_transient_uniform_data() {
 
     test::require(
         std::equal(expected.begin(), expected.end(),
-                   runtime.gx2().state().vertex_uniform_registers.begin() +
+                   runtime.gx2().state().uniforms.vertex().begin() +
                        28),
         "GX2 display lists capture transient uniform-register data");
 }
@@ -3387,7 +3387,7 @@ void test_uniform_word_reads_cross_unaligned_page_boundary() {
     call.gpr[5] = data;
     executor.run(call, 1);
     test::require(std::equal(expected.begin(), expected.end(),
-                      runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                      runtime.gx2().state().uniforms.vertex().begin() + 7),
                   "uniform word reads preserve unaligned cross-page big-endian data");
     CPUContext invalid;
     invalid.pc = kSetVertexUniformRegImport;
@@ -3398,7 +3398,7 @@ void test_uniform_word_reads_cross_unaligned_page_boundary() {
     const auto stop = executor.run(invalid, 1);
     test::require(stop.category == StopCategory::guest_fault &&
                       std::equal(expected.begin(), expected.end(),
-                          runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                          runtime.gx2().state().uniforms.vertex().begin() + 7),
                   "invalid uniform input faults before partially updating registers");
 }
 
@@ -4710,9 +4710,9 @@ void test_set_vertex_uniform_reg_copies_guest_words() {
     const auto stop = executor.run(cpu, 1);
     test::require(
         stop.category == StopCategory::instruction_budget &&
-            runtime.gx2().state().vertex_uniforms_valid &&
+            runtime.gx2().state().uniforms.vertex_valid() &&
             std::equal(values.begin(), values.end(),
-                       runtime.gx2().state().vertex_uniform_registers.begin() +
+                       runtime.gx2().state().uniforms.vertex().begin() +
                            28),
         "GX2SetVertexUniformReg copies big-endian guest constants");
 }

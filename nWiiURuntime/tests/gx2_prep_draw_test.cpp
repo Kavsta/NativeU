@@ -201,6 +201,38 @@ void test_eviction() {
     test::require(u.size() == 0, "idle > 600 swaps dropped at a 64-swap sweep");
 }
 
+void test_incremental_budget() {
+    pd::Table<size_t> t;
+    const pd::Digest a{1, 2}, b{3, 4};
+    size_t bytes = 0, visits = 0;
+    const auto add = [&](pd::Digest key, uint64_t swap, size_t amount) {
+        pd::Table<size_t>::Entry* e = nullptr;
+        t.probe(key, swap);
+        t.probe(key, swap, &e);
+        e->payload = amount;
+        bytes += amount;
+    };
+    const auto finish = [&](uint64_t swap, size_t limit) {
+        t.end_budgeted_swap(swap, bytes, limit, [&](size_t n) { ++visits; return n; });
+    };
+    add(a, 1, 100);
+    add(b, 4, 7);
+    finish(4, 107);
+    test::require(bytes == 107 && visits == 0 && t.size() == 2, "no scan at budget");
+    finish(5, 106);
+    test::require(bytes == 107 && visits == 0 && t.size() == 1, "pressure keeps admission timing");
+    t.stats() = {};
+    finish(6, 106);
+    finish(7, 106);
+    test::require(bytes == 7 && visits == 1, "recount once even after a stats reset");
+    add(a, 634, 9);
+    finish(640, 106);
+    test::require(bytes == 9 && visits == 2, "idle sweep accounted at the same swap");
+    t.erase(a);
+    finish(641, 106);
+    test::require(bytes == 0, "explicit eviction clears the last charge");
+}
+
 // Stage 1 helpers: payload storage, byte walk, budget drop keeps recent records.
 void test_payload_and_budget() {
     pd::Table<size_t> t;
@@ -257,5 +289,6 @@ int main() {
     test_eviction();
     test_stats_line();
     test_payload_and_budget();
+    test_incremental_budget();
     return 0;
 }

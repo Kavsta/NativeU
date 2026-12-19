@@ -14,6 +14,7 @@
 
 #include "runtime/memory.h"
 #include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/render_thread.h"
 
 #include <algorithm>
@@ -431,6 +432,15 @@ public:
         }
         return live_.read32(address, pc);
     }
+    // Used only by shader hashing. Keep the scalar fallback for mixed
+    // live/captured programs, verification and callback-backed memory.
+    const uint8_t* shader_bytes(uint32_t address, uint64_t size) const {
+        if (const auto* p = flat_span(address, size)) return p;
+        if (!shader_spans_ || snapshot_ || check_ ||
+            (overlay_ && overlay_->overlaps(address, size)))
+            return nullptr;
+        return live_.fast_read_span(address, size);
+    }
     // A captured contiguous span is immutable for this command's lifetime.
     // Signatures can hash it directly without copying the draw data again.
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
@@ -581,6 +591,7 @@ private:
     rthread::ReadCheck* check_{};
     mutable uint32_t last_page_{0xFFFFFFFFu};
     mutable const uint8_t* last_data_{};
+    const bool shader_spans_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SHADER_SPANS"))};
     const bool lookup_cache_enabled_{
         NWII_CACHED_GETENV("NWIIU_SNAPSHOT_LOOKUP_CACHE") != nullptr};
     mutable std::array<uint32_t, 16> lookup_pages_{};

@@ -27,6 +27,8 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -60,6 +62,12 @@ struct DrawUse {
     std::vector<UseInput> inputs;
     std::vector<UseBlock> blocks;
     bool operator==(const DrawUse&) const = default;
+    // Dynamic layer masks can change shader identity without changing the
+    // bytes required by the guest snapshot. Keep shader identity separate.
+    bool same_reads(const DrawUse& b) const {
+        return full == b.full && vs_slots == b.vs_slots && ps_slots == b.ps_slots &&
+               fetch_blocks == b.fetch_blocks && inputs == b.inputs && blocks == b.blocks;
+    }
 };
 
 // Two referenced vectors of a block closer than this (in vec4) share a range:
@@ -231,6 +239,22 @@ void plan_textures(const State& s, const DrawUse& use, const PlanOptions& o, Add
     }
 }
 
+// Limit reuse to one synchronous plan. Never cache descriptor contents or
+// addresses between draws. Collisions only cause an extra copy. In particular
+// a 4-byte cube word does not cover a full descriptor at the same address.
+template <class State, class Add>
+void plan_unique_textures(const State& state, const DrawUse& use, const PlanOptions& options,
+                          Add&& add) {
+    std::array<uint64_t, 16> recent{};
+    plan_textures(state, use, options, [&](uint32_t kind, uint32_t address, uint32_t size) {
+        const uint64_t key = (uint64_t{address} << 32) | (uint64_t{kind} << 24) | size;
+        auto& slot = recent[(address * 0x9E3779B9u) >> 28];
+        if (slot == key) return;
+        slot = key;
+        add(kind, address, size);
+    });
+}
+
 // Referenced uniform-block bytes and fetch-block prefixes.
 template <class State, class Add>
 void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&& add) {
@@ -332,27 +356,59 @@ public:
         }
     };
 
-    // Any thread (the render thread). A null use withdraws the key.
+    UseTable() : UseTable([] {
+        const char* v = std::getenv("NWIIU_SNAP_KEY_VERSION");
+        return v && std::string_view(v) == "1";
+    }()) {}
+    explicit UseTable(bool keyed) : keyed_(keyed) {}
+
+    // A null publication withdraws the key and clears any ambiguity. A
+    // different layout at the same triple cannot be selected safely on the
+    // producer, so retain the full-copy fallback for subsequent commands.
     void publish(Key key, Ptr use) {
         std::lock_guard lock(mutex_);
-        shared_[key] = std::move(use);
+        auto& entry = shared_[key];
+        if (keyed_ && use && entry.use) {
+            if (entry.use->same_reads(*use)) {
+                entry.content.store(use->content, std::memory_order_release);
+                ++equivalent_;
+                return;
+            }
+            if (entry.use->full) return;
+            if (!use->full) {
+                auto full = std::make_shared<DrawUse>();
+                full->full = true;
+                full->content = use->content;
+                use = std::move(full);
+                ++ambiguous_;
+            }
+        }
+        entry.use = std::move(use);
+        if (keyed_) {
+            entry.generation.fetch_add(1, std::memory_order_release);
+            entry.content.store(entry.use ? entry.use->content : 0, std::memory_order_release);
+        }
         version_.fetch_add(1, std::memory_order_release);
     }
-    // The one reader thread.
-    Ptr find(Key key) {
-        const uint64_t version = version_.load(std::memory_order_acquire);
-        if (const auto it = local_.find(key); it != local_.end() && it->second.version == version)
-            return it->second.use;
-        Ptr use;
-        {
-            std::lock_guard lock(mutex_);
-            if (const auto it = shared_.find(key); it != shared_.end()) use = it->second;
-        }
-        if (local_.size() >= kLocalCap) local_.clear();
-        local_[key] = {use, version};
-        ++refreshes_;
-        return use;
+
+    // Only one reader. Borrow its cached plan until the next lookup. Only
+    // the reader modifies local_, so publication never races its shared_ptr.
+    // The actual content ID must travel separately from an equivalent plan.
+    const DrawUse* for_capture(Key key, uint64_t& content) {
+        const auto& cached = lookup(key, content);
+        return cached.get();
     }
+    Ptr find(Key key) {
+        uint64_t content;
+        const auto& use = lookup(key, content);
+        if (!use || use->content == content) return use;
+        auto copy = std::make_shared<DrawUse>(*use);
+        copy->content = content;
+        return copy;
+    }
+    bool keyed() const { return keyed_; }
+    uint64_t equivalent() const { std::lock_guard lock(mutex_); return equivalent_; }
+    uint64_t ambiguous() const { std::lock_guard lock(mutex_); return ambiguous_; }
     uint64_t refreshes() const { return refreshes_; }  // reader thread
     size_t size() const {
         std::lock_guard lock(mutex_);
@@ -361,12 +417,48 @@ public:
 
 private:
     static constexpr size_t kLocalCap = 1u << 15;
+    struct Published {
+        Ptr use;  // under mutex_
+        std::atomic<uint64_t> generation{}, content{};
+    };
     struct Local {
         Ptr use;
         uint64_t version{};
+        const Published* entry{};
     };
+    const Ptr& lookup(Key key, uint64_t& content) {
+        if (const auto it = local_.find(key); it != local_.end()) {
+            const auto& cached = it->second;
+            if (const auto* entry = cached.entry) {
+                // Read in reverse publication order. Observing a new plan's
+                // content necessarily makes its generation visible too.
+                content = entry->content.load(std::memory_order_acquire);
+                if (entry->generation.load(std::memory_order_acquire) == cached.version)
+                    return cached.use;
+            } else if (version_.load(std::memory_order_acquire) == cached.version) {
+                content = cached.use ? cached.use->content : 0;
+                return cached.use;
+            }
+        }
+        if (local_.size() >= kLocalCap) local_.clear();
+        auto& cached = local_[key];
+        std::lock_guard lock(mutex_);
+        ++refreshes_;
+        const auto it = shared_.find(key);
+        // Map nodes survive rehash. Never erase a withdrawn node since a
+        // reader can retain its address until its local cache is cleared.
+        const auto* entry = it == shared_.end() ? nullptr : &it->second;
+        cached.use = entry ? entry->use : nullptr;
+        cached.entry = keyed_ ? entry : nullptr;
+        cached.version = (cached.entry ? entry->generation : version_).load(std::memory_order_relaxed);
+        content = cached.entry ? entry->content.load(std::memory_order_relaxed)
+                               : (cached.use ? cached.use->content : 0);
+        return cached.use;
+    }
+    const bool keyed_;
     mutable std::mutex mutex_;
-    std::unordered_map<Key, Ptr, KeyHash> shared_;
+    uint64_t equivalent_{}, ambiguous_{};
+    std::unordered_map<Key, Published, KeyHash> shared_;
     std::atomic<uint64_t> version_{1};
     std::unordered_map<Key, Local, KeyHash> local_;  // reader thread only
     uint64_t refreshes_{};

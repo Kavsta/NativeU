@@ -187,7 +187,12 @@ public:
         ++stats_.admitted;
         return Probe::Admitted;
     }
-    void erase(const Digest& d) { stats_.evicted += map_.erase(d); }
+    void erase(const Digest& d) {
+        if (map_.erase(d)) {
+            ++stats_.evicted;
+            recount_ = true;
+        }
+    }
 
     // At the swap: every 64 swaps drop entries idle for idle_swaps; over the cap
     // drop entries idle for 120 swaps, then anything not used in the last 2.
@@ -195,6 +200,20 @@ public:
         if (swap % 64 == 0) drop_older_than(swap, idle_swaps);
         if (map_.size() > max_entries_) drop_older_than(swap, 120);
         if (map_.size() > max_entries_) drop_older_than(swap, 2);
+    }
+    // The renderer accounts for builds and invalidations as they happen.
+    // Only table eviction can make that total stale. Preserve admission
+    // timing: a pressure drop affects the total at the *next* swap.
+    template <class Bytes>
+    void end_budgeted_swap(uint64_t swap, size_t& bytes, size_t budget, Bytes size_of) {
+        end_swap(swap);
+        if (recount_) {
+            size_t total = 0;
+            for_each([&](const Payload& p) { total += size_of(p); });
+            bytes = total;
+            recount_ = false;
+        }
+        if (bytes > budget) drop_idle(swap, 2);
     }
     size_t size() const { return map_.size(); }
     template <class Fn>
@@ -211,6 +230,7 @@ private:
         for (auto it = map_.begin(); it != map_.end();) {
             if (swap > it->second.last_used_swap && swap - it->second.last_used_swap > age) {
                 it = map_.erase(it);
+                recount_ = true;
                 ++stats_.evicted;
             } else {
                 ++it;
@@ -218,6 +238,7 @@ private:
         }
     }
     size_t max_entries_;
+    bool recount_{};  // independent of resettable reporting counters
     std::unordered_map<Digest, Entry, DigestHash> map_;
     SeenFilter seen_;
     Stats stats_;

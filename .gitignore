@@ -50,3 +50,7 @@ __pycache__/
 *.wad
 nand.bin
 keys.bin
+
+# Local Wii U profiler captures
+frame-timeline.csv
+*.edges

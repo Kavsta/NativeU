@@ -498,7 +498,77 @@ void check_read_check() {
     test::require(check.draws() == 3, "draws counted");
 }
 
+// Exercise the same hashing path with and without the fast arena. The
+// reference deliberately exposes only read32 to the shader helpers.
+void check_shader_spans() {
+    constexpr uint32_t desc = 0x11000, code = 0x11FF0;
+    constexpr drawprep::ShaderLayout layout{8, 12, 8};
+    for (const auto mode : {GmemMode::fast, GmemMode::arena, GmemMode::legacy}) {
+        GuestMemory guest(mode);
+        guest.map(0x11000, 0x2000, {true, true, false});
+        guest.map(0x13000, 0x1000, {false, true, false});
+        guest.map(0x14000, 0x1000, {true, true, false});
+        guest.write32(desc + 8, 64, 0);
+        guest.write32(desc + 12, code, 0);
+        for (uint32_t i = 0; i < 64; i += 4)
+            guest.write32(code + i, 0xBABE0000 + i, 0);
+        guest.write32(0x13000, 42, 0);
+        guest.write32(0x14000, 17, 0);
+        const bool fast = guest.mode() == GmemMode::fast && guest.region_span<true, false>(code, 4);
+        test::require(bool(guest.fast_read_span(code, 64)) == fast &&
+                          !guest.fast_read_span(code, 0) &&
+                          !guest.fast_read_span(code, UINT64_MAX) &&
+                          !guest.fast_read_span(0xFFFFFFFC, 8) &&
+                          !guest.fast_read_span(0x12FFC, 0x1008),
+                      "fast shader read requires all pages, including interior pages");
+        RenderMemory view(guest);
+        const bool on = envparse::flag(std::getenv("NWIIU_SHADER_SPANS"));
+        struct Scalar {
+            const RenderMemory& view;
+            uint32_t read32(uint32_t a, uint32_t pc) const { return view.read32(a, pc); }
+        } scalar{view};
+        const auto match = [&] {
+            test::require(drawprep::shader_component_hash(view, desc, layout) ==
+                              drawprep::shader_component_hash(scalar, desc, layout) &&
+                              drawprep::shader_fingerprint(view, desc, layout) ==
+                              drawprep::shader_fingerprint(scalar, desc, layout),
+                          "span and scalar shader identity agree");
+        };
+        test::require(bool(view.shader_bytes(code, 64)) == (on && fast), "shader span gate");
+        match();
+        const auto old = drawprep::shader_component_hash(view, desc, layout);
+        guest.write32(code + 16, 0x12345678, 0);
+        match();
+        test::require(drawprep::shader_component_hash(view, desc, layout) != old,
+                      "same address rewrite changes hash");
+        std::array<uint8_t, 64> bytes{};
+        std::array<rthread::SnapRange, 2> ranges{{{code - 4, 4, 0}, {code + 64, 4, 4}}};
+        const rthread::SnapView adjacent(ranges.data(), ranges.size(), bytes.data());
+        view.overlay(&adjacent);
+        test::require(bool(view.shader_bytes(code, 64)) == (on && fast),
+                      "adjacent captures are disjoint");
+        match();
+        const rthread::SnapRange piece{code + 16, 4, 0};
+        const rthread::SnapView partial(&piece, 1, bytes.data());
+        view.overlay(&partial);
+        test::require(!view.shader_bytes(code, 64) && view.read32(code + 16, 0) == 0,
+                      "a captured word forces mixed program reads to scalar");
+        match();
+        const rthread::SnapRange all{code, 64, 0};
+        const rthread::SnapView full(&all, 1, bytes.data());
+        view.overlay(&full);
+        test::require(view.shader_bytes(code, 64) == bytes.data(), "prefer complete snapshot");
+        match();
+        view.overlay(nullptr);
+        rthread::ReadCheck check;
+        view.check(&check);
+        test::require(!view.shader_bytes(code, 64), "retain per-read verification");
+        view.check(nullptr);
+    }
+}
+
 int main() {
+    check_shader_spans();
     {
         GuestMemory guest;
         guest.map(0x10000, 4096, {false, true, false});

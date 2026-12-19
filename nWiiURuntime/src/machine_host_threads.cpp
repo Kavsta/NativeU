@@ -1,3 +1,4 @@
+#include "runtime/frame_timeline.h"
 // Host-thread execution mode for the Cafe scheduler (NWIIU_HOST_THREADS).
 //
 // The Wii U has three PowerPC cores. The cooperative scheduler in machine.cpp
@@ -35,6 +36,7 @@
 #include "runtime/hle_time_profile.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -186,6 +188,9 @@ struct Machine::HostThreads final : HleGate {
     std::vector<std::thread> workers;
     std::thread::id main_id;
     uint32_t busy{}; // workers inside an unlocked slice (guarded by big)
+    // A guest wakeup may make a thread ready before its previous run_slice
+    // has returned. Ownership is by object, not recyclable guest address.
+    std::array<const Thread*, 3> active{}; // guarded by big
 
     // Run control, renderer funnel (guarded by ctl).
     std::mutex ctl;
@@ -377,13 +382,17 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
                pinned.state == ThreadState::suspended ||
                pinned.state == ThreadState::moribund;
     };
+    const auto available = [this](const Thread& candidate) {
+        const auto& owners = host_->active;
+        return std::find(owners.begin(), owners.end(), &candidate) == owners.end();
+    };
     const auto best = [&](uint32_t excluded) {
         Thread* selected = nullptr;
         for (auto& candidate : threads_) {
             if (candidate.state != ThreadState::ready ||
                 (candidate.affinity & (1u << core)) == 0 ||
                 (candidate.pinned_core < 3 && candidate.pinned_core != core) ||
-                candidate.address == excluded ||
+                candidate.address == excluded || !available(candidate) ||
                 !core_available(candidate, core)) {
                 continue;
             }
@@ -402,7 +411,7 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
     if (NWII_CACHED_GETENV("NWIIU_CALLBACK_RUN_TO_RETURN") != nullptr &&
         callback_saved_context_) {
         auto& callback_thread = thread(callback_thread_address_);
-        if (callback_thread.state == ThreadState::ready &&
+        if (callback_thread.state == ThreadState::ready && available(callback_thread) &&
             (callback_thread.affinity & (1u << core)) != 0 &&
             (callback_thread.pinned_core >= 3 ||
              callback_thread.pinned_core == core) &&
@@ -476,6 +485,9 @@ void Machine::host_worker(uint32_t worker) {
         }
 
         wake_elapsed_sleepers();
+        // Same interrupt boundary as the cooperative loop. The HLE gate
+        // serialises taking alarms and pushing the associated callbacks.
+        fire_due_alarms();
         Thread* selected = nullptr;
         for (size_t tried = 0; tried < cores.size() && selected == nullptr;
              ++tried) {
@@ -493,7 +505,9 @@ void Machine::host_worker(uint32_t worker) {
                     threads_.begin(), threads_.end(), [](const Thread& t) {
                         return t.state == ThreadState::ready;
                     });
-                if (!any_ready && pending_callbacks_.empty()) {
+                // A pending callback needs a runnable context to borrow.
+                // Keeping a sleeping owner parked here prevented progress.
+                if (!any_ready) {
                     if (wake_earliest_sleeper()) {
                         continue;
                     }
@@ -518,6 +532,7 @@ void Machine::host_worker(uint32_t worker) {
         current_ = selected;
         selected->state = ThreadState::running;
         coreinit_.set_thread_state(selected->address, abi::kThreadRunning);
+        timeline::dispatched(this, selected->address);
         last_active_thread_ = selected->address;
         const uint64_t before = selected->cpu.instruction_count;
         slice_start_instruction_count_ = before;
@@ -535,6 +550,7 @@ void Machine::host_worker(uint32_t worker) {
                              selected->cpu.pc, selected->priority);
             }
         }
+        host.active[worker] = selected;
         ++host.busy;
         const uint32_t entry_pc = selected->cpu.pc;
         const auto slice_start = profile ? std::chrono::steady_clock::now()
@@ -546,6 +562,8 @@ void Machine::host_worker(uint32_t worker) {
                                        : std::chrono::steady_clock::time_point{};
         lock.lock();
         --host.busy;
+        host.active[worker] = nullptr;
+        if (selected->state == ThreadState::ready) notify_host_threads();
 
         const uint64_t delta = selected->cpu.instruction_count - before;
         if (profile) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
 #include "runtime/pipeline_use_log.h"
@@ -323,7 +324,7 @@ public:
                          SDL_GetVersion());
         }
         // cscombo3 NWIIU_GPU_TIME (diagnostic): per-frame Metal GPU time
-        if (gputime::mode() != 0) gputime::install_metal_hook();
+        if (gputime::mode() != 0 || timeline::enabled()) gputime::install_metal_hook();
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_LINEAR;
         info.mag_filter = SDL_GPU_FILTER_LINEAR;

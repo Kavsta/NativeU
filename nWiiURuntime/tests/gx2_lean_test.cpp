@@ -320,6 +320,9 @@ void test_copydl() {
     // patched-shader-list path + SYNTH_FAST are cached on first use
     setenv("NWIIU_DL_PATCH_SHADERS", "1", 1);
     setenv("NWIIU_SYNTH_FAST", "1", 1);
+    // Exercise exact packet reuse by default. An explicit 0 still tests the
+    // older lean decode, and every step also runs the non-lean reference.
+    setenv("NWIIU_DL_PM4_REUSE", "1", 0);
     namespace fx = latte_fx;
     ExecutionImage image;
     constexpr std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -409,6 +412,24 @@ void test_copydl() {
                   "gx2lean copydl: program rewrites give new objects, the old bytes the old one");
     test::require(rows[2][0] != rows[0][0] && rows[4][0] != rows[2][0],
                   "gx2lean copydl: a rewritten program binds a different object");
+
+    step(make_list(0x102));                 // third variant in the same set
+    step(a);                                 // evicted variant must decode afresh
+    test::require(rows.back() == rows.front(), "replay after PM4 plan eviction");
+    auto boundary = a;
+    test::require(boundary.size() < 128, "PM4 fixture fits small plan");
+    boundary.resize(128, 0x80000000u);       // type-2 padding up to 512 bytes
+    step(boundary);
+    boundary.back() = 0xC0016900u;           // truncated final SET_CONTEXT_REG
+    step(boundary);
+    boundary.push_back(0x202u);              // above plan limit, still truncated
+    step(boundary);
+    boundary.push_back(0xAC0010u);
+    step(boundary);
+    test::require(rows.back()[3] != rows.front()[3],
+                  "oversized PM4 list applies its trailing register");
+    step(a);
+    test::require(rows.back() == rows.front(), "small PM4 plan after fallback");
 }
 
 }  // namespace

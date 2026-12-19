@@ -2,6 +2,7 @@
 #include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
 #include "runtime/fs_read_bulk.h"
+#include "runtime/fs_read_ahead.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
@@ -1591,6 +1592,11 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         file.position += transferred;
         file.stream.clear();
+        if (transferred >= 65536 && transferred == total && fsbulk::read_ahead_enabled() &&
+            !file.write && !file.namespace_writable && !file.wua_buf && !file.system_language &&
+            file.save_quota.empty() && file.decoded_contents.empty() && contains(content_root_, file.path)) {
+            fsbulk::advise_next(file.path, file.position, transferred);
+        }
         if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
             std::fprintf(stderr,
                          "FSREAD path=%s pos=%llu requested=%llu "

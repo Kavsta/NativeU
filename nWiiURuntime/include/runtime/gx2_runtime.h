@@ -1,5 +1,8 @@
 #pragma once
+#include <algorithm>
 #include <array>
+#include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/gx2_aperture_fast.h"
 #include "runtime/swap_pacer.h"
@@ -159,6 +162,53 @@ public:
     }
 };
 
+// A draw owns both register banks by value. All writes go through set(), so
+// bytes beyond the high-water marks are always zero, even on a reused ring
+// slot. Extents include holes and do not depend on the currently bound shaders.
+class Gx2UniformBanks {
+public:
+    using Bank = std::array<uint32_t, 1024>;
+    const Bank& vertex() const { return vertex_; }
+    const Bank& pixel() const { return pixel_; }
+    bool vertex_valid() const { return vertex_end_ != 0; }
+    bool pixel_valid() const { return pixel_end_ != 0; }
+    void set(bool vertex, GuestMemory& memory, uint32_t offset, uint32_t count,
+             uint32_t data, uint32_t pc);
+
+    Gx2UniformBanks() = default;
+    Gx2UniformBanks(const Gx2UniformBanks&) = default;
+    Gx2UniformBanks& operator=(const Gx2UniformBanks& src) {
+        if (this == &src) return *this;
+        static const bool compact = envparse::flag(
+            NWII_CACHED_GETENV("NWIIU_GX2_COMPACT_UNIFORMS"));
+        if (compact) {
+            assign(vertex_, vertex_end_, src.vertex_, src.vertex_end_);
+            assign(pixel_, pixel_end_, src.pixel_, src.pixel_end_);
+        } else {
+            vertex_ = src.vertex_;
+            pixel_ = src.pixel_;
+        }
+        vertex_end_ = src.vertex_end_;
+        pixel_end_ = src.pixel_end_;
+        return *this;
+    }
+    bool operator==(const Gx2UniformBanks& b) const {
+        return vertex_valid() == b.vertex_valid() && pixel_valid() == b.pixel_valid() &&
+               vertex_ == b.vertex_ && pixel_ == b.pixel_;
+    }
+
+private:
+    // Zero means invalid. An empty write is valid and has encoded end 1.
+    uint16_t vertex_end_{}, pixel_end_{};
+    Bank vertex_{}, pixel_{};
+    static void assign(Bank& dst, unsigned old_end, const Bank& src, unsigned end) {
+        const unsigned count = end ? end - 1 : 0;
+        if (count) std::copy_n(src.begin(), count, dst.begin());
+        if (old_end > count + 1)
+            std::fill(dst.begin() + count, dst.begin() + (old_end - 1), 0u);
+    }
+};
+
 struct Gx2State {
     bool initialized{};
     uint32_t main_core_id{0xFFFFFFFFu};
@@ -179,10 +229,7 @@ struct Gx2State {
     Gx2ScalarState<6> stencil_mask;
     Gx2ScalarState<9> polygon_control;
     Gx2ScalarState<7> shader_mode;
-    bool vertex_uniforms_valid{};
-    bool pixel_uniforms_valid{};
-    std::array<uint32_t, 1024> vertex_uniform_registers{};
-    std::array<uint32_t, 1024> pixel_uniform_registers{};
+    Gx2UniformBanks uniforms;
     std::array<Gx2UniformBlockState, 16> vertex_uniform_blocks{};
     std::array<Gx2UniformBlockState, 16> pixel_uniform_blocks{};
     Gx2ScalarState<4> color_control;
@@ -678,7 +725,39 @@ private:
         recording_display_lists_;
     std::array<std::array<std::vector<RecordedDisplayListCommand>, 4>, 3>
         recording_display_list_stack_;
-    std::map<uint32_t, RecordedDisplayList> recorded_display_lists_;
+    using RecordedLists = std::map<uint32_t, RecordedDisplayList>;
+    RecordedLists recorded_display_lists_;
+    // Optional, producer-only lookup accelerator. The ordered map still owns
+    // each list, including its payload and live barrier. Reassigning an existing
+    // mapped value preserves its address. Erasure must go through erase_list.
+    struct ListIndex {
+        struct Entry {
+            uint32_t address{};
+            RecordedDisplayList* list{};
+        };
+        static constexpr unsigned bits = 13;
+        std::array<Entry, 1u << bits> entries{};
+        Entry& slot(uint32_t address) {
+            // Mix before taking high bits so aligned lists share no fixed stride.
+            return entries[(address * 0x9e3779b9u) >> (32 - bits)];
+        }
+    };
+    std::unique_ptr<ListIndex> list_index_;
+    RecordedDisplayList* find_list(uint32_t address) {
+        auto* slot = list_index_ ? &list_index_->slot(address) : nullptr;
+        if (slot && slot->address == address && slot->list) return slot->list;
+        const auto it = recorded_display_lists_.find(address);
+        if (it == recorded_display_lists_.end()) return nullptr;
+        if (slot) *slot = {address, &it->second};
+        return &it->second;
+    }
+    RecordedLists::iterator erase_list(RecordedLists::iterator it) {
+        if (list_index_) {
+            auto& slot = list_index_->slot(it->first);
+            if (slot.address == it->first) slot = {};
+        }
+        return recorded_display_lists_.erase(it);
+    }
     uint64_t last_display_list_gc_swap_{};
     uint64_t last_arena_class_report_swap_{};
     uint32_t arena_class_reports_{};

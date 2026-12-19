@@ -143,6 +143,59 @@ void test_save_root_exported_for_prewarm() {
     unsetenv("NWIIU_SAVE_ROOT");
 }
 
+void test_host_context_ownership() {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    auto image = make_image();
+    image.imports.emplace(kSleep, nwii::runtime::ImportTarget{"test", "Requeue"});
+    image.imports.emplace(kTryLock, nwii::runtime::ImportTarget{"test", "Resume"});
+    Machine machine(image);
+    machine.main_context().pc = kSleep;
+    std::atomic<bool> released{}, overlap{};
+    std::atomic<unsigned> entries{};
+    machine.executor().register_hle(kSleep, [&](CPUContext& cpu, GuestMemory&) {
+        cpu.pc = kTryLock;
+        machine.block_current(kMutex);
+        machine.set_thread_affinity(machine.main_thread_address(), 4);
+        machine.wake_thread(machine.main_thread_address());
+        // A ready thread with new affinity is visible to another worker while
+        // this HLE drops the lock. Its CPU state still belongs to this slice.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+        machine.sleep_host_until(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline.time_since_epoch()).count());
+        released = true;
+        return HleAction::reschedule;
+    });
+    machine.executor().register_hle(kTryLock, [&](CPUContext&, GuestMemory&) {
+        overlap = !released.load();
+        ++entries;
+        return HleAction::exit;
+    });
+    const auto stop = machine.run(20, 1);
+    test::require(stop.category == StopCategory::guest_exit && !overlap && entries == 1,
+                  "a woken context is only reacquired after the releasing slice returns");
+}
+
+void test_host_sleep_with_callback() {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    auto image = make_image();
+    image.imports.emplace(kSleep, nwii::runtime::ImportTarget{"test", "SleepAndQueue"});
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    image.memory.map(0x4FFF0000, 0x10000, {true, true, false});
+    map_words(image, kCallback, {0x3880002A, 0x4E800020}); // li r4,42 ; blr
+    Machine machine(image);
+    machine.main_context().pc = kSleep;
+    machine.executor().register_hle(kSleep, [&](CPUContext& cpu, GuestMemory&) {
+        cpu.pc = kCodeB;
+        machine.sleep_current(200);
+        machine.queue_callback(kCallback, 17, true);
+        return HleAction::reschedule;
+    });
+    machine.run(2, 1);
+    const auto& cpu = machine.main_context();
+    test::require(cpu.pc == kCallbackExit && cpu.gpr[3] == 17 && cpu.gpr[4] == 42,
+                  "a queued callback may borrow the earliest awakened sleeper");
+}
+
 void test_host_sleep_allows_another_core_to_enter_hle() {
     setenv("NWIIU_HOST_THREADS", "3", 1);
     auto image = make_image();
@@ -1539,6 +1592,11 @@ void test_lz11_loop_hook_bad_parameters() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--host-sleep-callback") {
+        test_host_context_ownership();
+        test_host_sleep_with_callback();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--host-sleep") {
         test_host_sleep_allows_another_core_to_enter_hle();
         return 0;

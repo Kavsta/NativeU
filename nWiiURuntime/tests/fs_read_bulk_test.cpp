@@ -5,6 +5,7 @@
 // an arena or with a trace env falls back, and the chunked stream reader
 // returns the same bytes and short-read count with 4 KiB and 1 MiB chunks.
 #include "runtime/fs_read_bulk.h"
+#include "runtime/fs_read_ahead.h"
 #include "runtime/memory.h"
 #include "test_support.h"
 
@@ -125,6 +126,29 @@ void test_stream_chunks() {
     }
 }
 
+void test_read_ahead() {
+    test::require(fsbulk::advice_size(0, 20, 0) == 0 &&
+                      fsbulk::advice_size(65536, 65536, 65536) == 0 &&
+                      fsbulk::advice_size(65536, 66000, 65536) == 464 &&
+                      fsbulk::advice_size(65536, 65537, 65535) == 0 &&
+                      fsbulk::advice_size(1000000, UINT64_MAX, 999999) == 262144 &&
+                      fsbulk::advice_size(0, UINT64_MAX, UINT64_MAX) == 0,
+                  "sequential advice honors EOF, short reads, wraparound and size cap");
+#if defined(__APPLE__)
+    test::TempDir tmp;
+    const auto path = tmp.path() / "loose.bin";
+    const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    test::require(fd >= 0 && ::ftruncate(fd, 200000) == 0, "temporary content");
+    ::lseek(fd, 17, SEEK_SET);
+    fsbulk::advise_fd(fd, 65536, 65536); // the filesystem may decline this hint
+    test::require(::lseek(fd, 0, SEEK_CUR) == 17, "prefetch never consumes file bytes");
+    ::close(fd);
+    errno = EINVAL;
+    fsbulk::advise_next(tmp.path() / "missing", 65536, 65536);
+    test::require(errno == EINVAL, "speculative open failures stay invisible");
+#endif
+}
+
 void test_env() {
     test::require(fsbulk::parse("1") && !fsbulk::parse("0") && !fsbulk::parse(nullptr) &&
                       !fsbulk::parse("") && !fsbulk::parse("11"),
@@ -143,5 +167,6 @@ int main() {
     test_trace_env_falls_back();
     test_stream_chunks();
     test_env();
+    test_read_ahead();
     return 0;
 }
