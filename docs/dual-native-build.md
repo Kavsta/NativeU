@@ -2,6 +2,12 @@
 
 Run the same command from the WiiURecompMac root for either platform. The tool reads the input header and selects the in-tree Wii or Wii U compiler. Each backend supplies its own PowerPC translation, graphics, input and operating system code. There is no second repository to clone.
 
+## Build time
+
+Allow about **20–35 minutes** for a first Color Splash build on an M4 Mac with 16 GB of memory. From starting the builder to producing the app, EU v0 took **21 minutes 37 seconds** and USA v16 took **26 minutes 44 seconds**. The USA build used seven parallel jobs. This estimate excludes installing dependencies and preparing shaders at first launch. Wii titles use a different compiler, and other games can take more or less time.
+
+The longest step is usually compiling thousands of generated C++ files. The `[completed/total]` counter restarts for each build stage, and files take different amounts of time. Keep `build/dual/` for faster rebuilds. Small changes can reuse existing objects, while a new game revision or different compiler settings can require a full build. To play again, open the existing app.
+
 ## Setup
 
 Install Xcode command line tools and Homebrew. Use Python 3.11 or later.
@@ -50,7 +56,7 @@ Use `--wiiu-fast` with `--app` to try the [Wii U performance preset and measurem
 
 #### Paper Mario: Color Splash
 
-The EU v0 executable selects `color-splash.toml`. Keep the original game folder in place. First launch prepares the bundled first-visit pipelines. The standard app already uses `color-splash-fast`. See [controls, saves and shader checks](games/color-splash.md).
+The builder selects `color-splash.toml` for EU v0 and `color-splash-us-v16.toml` for USA v16. Both use `color-splash-fast`. Keep the original game folders in place and choose different app names if you build both. EU v0 prepares the bundled first-visit pipelines. USA v16 compiles shaders on demand each session with disk caching disabled. See [controls, saves and shader checks](games/color-splash.md).
 
 ```sh
 python3 tools/native_build.py "/path/to/Color Splash" --inspect
@@ -86,6 +92,7 @@ The inspector reports the base title ID, product code, region mask, versions, ef
 | Release | Selection |
 | --- | --- |
 | Twilight Princess HD USA and Europe v81 | The executables are identical. The title ID chooses the profile and save folder. |
+| Color Splash USA v16 | The US executable has its own decompression hook and uses on-demand shaders. |
 | Color Splash Europe v0 and Wind Waker HD Europe v0 | The matching executable enables the title's address-specific decompressor and packaged shader data. Different executable revisions of those IDs require a compatible config. |
 | Mario Party 10 USA | A matching executable can use the compatibility runtime. Conflicting title metadata prevents this selection. |
 | Dr. Luigi USA v0 | The generic runtime uses the known US settings. |

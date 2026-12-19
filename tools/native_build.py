@@ -243,7 +243,8 @@ def is_tphd_profile(config):
 
 
 def is_splash_profile(config):
-    return config is not None and config.resolve() == COLOR_SPLASH.resolve()
+    variant = packaged_variant(config)
+    return variant is not None and variant.preset == "color-splash-fast"
 
 
 def splash_target():
@@ -269,7 +270,7 @@ def bundled_target(config):
     variant = packaged_variant(config)
     if not variant or not variant.preset:
         raise ValueError(f"Missing launcher preset in {config}")
-    target = splash_target() if is_splash_profile(config) else profile_target(config)
+    target = splash_target() if config.resolve() == COLOR_SPLASH.resolve() else profile_target(config)
     if target["title_id"] != variant.title_id:
         raise ValueError(f"Invalid bundled title ID in {config}")
     return target
@@ -628,9 +629,6 @@ export NWIIU_TEX_SIG_FAST="${NWIIU_TEX_SIG_FAST-1}"
 export NWIIU_NATIVE_MOVIE="${NWIIU_NATIVE_MOVIE-2}"
 export NWIIU_NATIVE_MOVIE_MATRIX="${NWIIU_NATIVE_MOVIE_MATRIX-bt601_full}"
 export NWIIU_NATIVE_MOVIE_GAMMA="${NWIIU_NATIVE_MOVIE_GAMMA-2.2}"
-export NWIIU_SHADER_CACHE="${NWIIU_SHADER_CACHE-1}"
-export NWIIU_SHADER_PREWARM="${NWIIU_SHADER_PREWARM-1}"
-export NWIIU_SHADER_PREWARM_HOLD="${NWIIU_SHADER_PREWARM_HOLD-1}"
 export NWIIU_WINDOW_TITLE="${NWIIU_WINDOW_TITLE-Paper Mario: Color Splash}"
 # The renderer checks presence, so translate a zero override into an unset flag.
 if [[ "${NWIIU_DRC_PRESENT-1}" == 0 ]]; then unset NWIIU_DRC_PRESENT; else export NWIIU_DRC_PRESENT=1; fi
@@ -648,6 +646,19 @@ if [[ -z ${NWIIU_DSU_SERVER+x} && -f "$controller_dir/dsu-server.txt" ]]; then
 fi
 font=${NWIIU_SHARED_FONT:-/Applications/Cemu.app/Contents/SharedSupport/resources/sharedFonts/CafeStd.ttf}
 if [[ -f "$font" ]]; then set -- --shared-font "$font"; fi
+'''
+
+
+SPLASH_PREWARM = r'''export NWIIU_SHADER_CACHE="${NWIIU_SHADER_CACHE-1}"
+export NWIIU_SHADER_PREWARM="${NWIIU_SHADER_PREWARM-1}"
+export NWIIU_SHADER_PREWARM_HOLD="${NWIIU_SHADER_PREWARM_HOLD-1}"
+'''
+
+# This release has no verified list. Do not pick up another game's recipe
+# or pipeline journal, even if launched from a development shell.
+ON_DEMAND_SHADERS = r'''unset NWIIU_SHADER_CACHE_DIR NWIIU_SHADER_RECIPE NWIIU_PREWARM_SIGS
+export NWIIU_SHADER_LIST=0 NWIIU_PREWARM_LIST=0 NWIIU_SHADER_CACHE=0
+export NWIIU_SHADER_OPT_CACHE=0 NWIIU_SHADER_PREWARM=0 NWIIU_SHADER_PREWARM_HOLD=0
 '''
 
 
@@ -732,6 +743,10 @@ def package_title_config(title_config, resources):
     shutil.copy2(title_config, packaged)
 
     config = tomllib.loads(title_config.read_text())
+    if packaged_variant(title_config).shaders_on_demand:
+        if "shader_list" in config or "shader_scan" in config:
+            raise ValueError("On-demand profiles must not package shader data")
+        return packaged
     shader_list = config.get("shader_list", {})
     if not isinstance(shader_list, dict):
         raise ValueError(f"Invalid [shader_list] in {title_config}")
@@ -852,10 +867,14 @@ fi
 export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_digest}}}"'''
                 if splash:
                     profile_settings += "\n" + SPLASH_SETTINGS
+                    if not variant.shaders_on_demand:
+                        profile_settings += "\n" + SPLASH_PREWARM
                     if not release and source.suffix.lower() != ".wua":
                         if sha256(source) != profile_digest:
                             raise ValueError("Color Splash RPX changed while building")
                         (res / "rpx.sha256").write_text(profile_digest + "\n")
+                if variant.shaders_on_demand:
+                    profile_settings += "\n" + ON_DEMAND_SHADERS
             launcher = launcher.replace("# @WIIU_PROFILE_SETTINGS@", profile_settings)
             if "\n" in str(source):
                 raise ValueError("Newlines in Wii U input paths are unsupported")

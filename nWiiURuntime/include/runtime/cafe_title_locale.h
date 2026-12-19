@@ -86,8 +86,10 @@ inline CafeLocale cafe_title_locale(std::string_view xml) {
 // missing file or rewrite a complete, already-localized path.
 inline std::string cafe_localized_alias(uint64_t title, std::string_view path,
                                         const CafeLocale& locale) {
-    if (title != 0x000500001F600B00ULL || !path.starts_with("Graphics/") ||
-        !path.ends_with(".EUR_")) return {};
+    const bool matching_prefix =
+        (title == 0x000500001F600B00ULL && path.ends_with(".EUR_")) ||
+        (title == 0x000500001F600A00ULL && path.ends_with(".USA_"));
+    if (!matching_prefix || !path.starts_with("Graphics/")) return {};
     std::string result{path};
     result += locale.language_code();
     result += ".bfres.lz";

@@ -14,9 +14,11 @@ Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in *
 
 [Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) cleared the offline tutorial and Inkopolis News with experimental Metal settings. A separate launch restored control in Inkopolis Plaza from a save. In the [latest focused comparison](docs/splatoon-firing.md#moving-fire-and-guest-cpu-time), the heavier moving-fire sequence ran at **48.70–49.43 FPS**. An earlier Plaza run averaged **29.97 FPS**. Visual defects, frame drops and loading hitches remain.
 
-[Paper Mario: Color Splash EU v0](docs/games/color-splash.md) builds with the shared Wii U runtime. The app packages the first-visit shader catalog from [SplashComp](https://github.com/Kavsta/SplashComp) and compiles shaders from your own dump on first launch.
+[Paper Mario: Color Splash](docs/games/color-splash.md) uses the shared Wii U runtime. EU v0 includes the first-visit shader catalog from [SplashComp](https://github.com/Kavsta/SplashComp). USA v16 compiles shaders on demand each session.
 
 ## Build either platform
+
+**Build time.** For a Wii U game the size of Color Splash, allow roughly **20–35 minutes** for the first build on an M4 Mac after setup. Times vary by game and Mac. [Build timing and reuse](docs/dual-native-build.md#build-time) explains what takes time and what you can keep.
 
 Install Xcode Command Line Tools, Homebrew and Python 3.11 or later. Follow [setup](docs/dual-native-build.md#setup) to install the dependencies. From the repository root, run the command for your game with an unused app name.
 

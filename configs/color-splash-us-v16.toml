@@ -1,0 +1,17 @@
+# USA retail v16. The LZ11 loop matches EU v0 at different guest addresses.
+# This release compiles shaders on demand and ships no pipeline catalog.
+project_name  = "Paper Mario: Color Splash (USA)"
+target_prefix = "paper-mario-color-splash"
+
+[target]
+product_code = "WUP-P-CNFE"
+title_id = "000500001F600A00"
+sha256 = "0b6993a5b83e9e0a844c0fea549503ebf728399f64406cae17fd4cff27e219dc"
+
+[generator]
+chain_blocks = true
+batch_accounting = true
+lean_guard = true
+
+[hle_hooks]
+"0233C690" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CA68)"

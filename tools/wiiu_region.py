@@ -81,6 +81,7 @@ class Variant:
     require_hook: bool = False
     preset: str | None = None
     fast_preset: str | None = None
+    shaders_on_demand: bool = False
 
 
 # Exact executable hashes live in the bundled configs. Verify their declared
@@ -88,6 +89,8 @@ class Variant:
 VARIANTS = {
     "tphd-us-v81.toml": Variant("Twilight Princess HD v81", "000500001019e500", "WUP-P-AZAE", 2, 81, preset="tphd"),
     "tphd-eu-v81.toml": Variant("Twilight Princess HD v81", "000500001019e600", "WUP-P-AZAP", 4, 81, preset="tphd"),
+    "color-splash-us-v16.toml": Variant("Color Splash USA", "000500001f600a00", "WUP-P-CNFE", 2, 16,
+                                        require_hook=True, preset="color-splash-fast", shaders_on_demand=True),
     "color-splash.toml": Variant("Color Splash EU", "000500001f600b00", "WUP-P-CNFP", 4, 0, require_hook=True,
                                 preset="color-splash-fast"),
     "mario-party-10-us.toml": Variant("Mario Party 10 USA", "0005000010162d00", "WUP-P-ABAE", 2, None),

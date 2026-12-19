@@ -423,8 +423,8 @@ class NativeBuildTest(unittest.TestCase):
         for selected in (config, None):
             with self.assertRaisesRegex(ValueError, "pinned"):
                 build.wiiu_profile("1" * 64, selected, title)
-        self.assertEqual(build.wiiu_profile("1" * 64, title_id="000500001f600a00"),
-                         build.ROOT / "configs/generic.toml")
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            build.wiiu_profile("1" * 64, title_id="000500001f600a00")
         # Only metadata from the first-visit release of SplashComp belongs in the app.
         resources = self.root / "Resources"
         resources.mkdir()
@@ -441,6 +441,50 @@ class NativeBuildTest(unittest.TestCase):
         self.assertFalse(any(line.strip() and not line.startswith("#")
                              for line in (directory / "live-allow.tsv").read_text().splitlines()))
         self.assertTrue((resources / "SplashComp-LICENSE.txt").is_file())
+
+    def test_color_splash_usa_uses_its_own_hook_without_eu_catalog(self):
+        title = "000500001f600a00"
+        digest = "0b6993a5b83e9e0a844c0fea549503ebf728399f64406cae17fd4cff27e219dc"
+        meta = build.regions.Metadata(title, 16, "WUP-P-CNFE", 2)
+        selected = build.select_release(digest, meta)
+        config = selected.profile
+        self.assertEqual(config.name, "color-splash-us-v16.toml")
+        self.assertEqual(selected.region, 2)
+        self.assertEqual(build.wiiu_save_key(digest, profile=config), "title-" + title)
+        self.assertEqual(build.tomllib.loads(config.read_text())["hle_hooks"], {
+            "0233C690": "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CA68)"})
+        with self.assertRaisesRegex(ValueError, "title ID"):
+            build.wiiu_profile(digest, title_id="000500001f600b00")
+        with self.assertRaisesRegex(ValueError, "version"):
+            build.select_release(digest, build.regions.Metadata(title, 0))
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            build.wiiu_profile(digest, build.COLOR_SPLASH)
+        runner = self.file("runner", b"#!/bin/bash\nenv\n")
+        runner.chmod(0o755)
+        source = self.file("USA/code/main.rpx", b"fixture")
+        app = self.root / "USA Trial.app"
+        data = self.root / "private"
+        fixture_digest = build.sha256(source)
+        record = build.release_record(selected, meta, fixture_digest, source)
+        with patch.object(build, "run"):
+            build.package(app, "wiiu", "title-" + title, runner, source, Path("/opt/homebrew"),
+                          title_config=config, fast_digest=fixture_digest, release=record)
+        resources = app / "Contents/Resources"
+        self.assertEqual(list((resources / "configs").iterdir()), [resources / "configs" / config.name])
+        self.assertTrue((resources / "SplashComp-LICENSE.txt").is_file())
+        env = dict(PATH="/bin:/usr/bin", HOME=str(self.root), NWIIU_USER_DIR=str(data),
+                   NWIIU_SHADER_RECIPE="eu.toml", NWIIU_SHADER_LIST="1", NWIIU_PREWARM_LIST="eu.nwpl",
+                   NWIIU_SHADER_CACHE_DIR="other", NWIIU_SHADER_CACHE="1")
+        build.subprocess.run([app / "Contents/MacOS/Launch"], env=env, check=True)
+        settings = dict(line.split("=", 1) for line in (data / "latest.log").read_text().splitlines()
+                        if line.startswith("NWIIU_"))
+        self.assertEqual(settings["NWIIU_SYSTEM_REGION"], "2")
+        self.assertEqual(settings["NWIIU_PROFILE"], "color-splash-fast")
+        self.assertEqual(settings["NWIIU_FPS_CAP"], "30")
+        for name in ("SHADER_CACHE", "SHADER_LIST", "PREWARM_LIST", "SHADER_PREWARM", "SHADER_OPT_CACHE"):
+            self.assertEqual(settings["NWIIU_" + name], "0")
+        self.assertNotIn("NWIIU_SHADER_RECIPE", settings)
+        self.assertNotIn("NWIIU_SHADER_CACHE_DIR", settings)
 
     def test_color_splash_app_auto_config_and_overrides(self):
         runner = self.file("runner", b"#!/bin/bash\nenv\nprintf 'arg %s\\n' \"$@\"\n")

@@ -917,6 +917,15 @@ void test_title_locale() {
                       localized.filesystem.resolve_content_path(path).value_or("").filename() ==
                           "BootBg.EUR_fr.bfres.lz",
                   "legacy asset aliases use the same per-launch locale as UC");
+    TempTree::write(dir / "BootBg.USA_en.bfres.lz", "US English");
+    TempTree::write(meta, "<menu><region>02</region><title_id>000500001F600A00</title_id></menu>");
+    Fixture usa(tree.title, tree.save);
+    constexpr std::string_view us_path = "/vol/content/Graphics/UI/Title/BootBg.USA_";
+    test::require(usa.filesystem.resolve_content_path(us_path).value_or("").filename() ==
+                      "BootBg.USA_en.bfres.lz" &&
+                      !usa.filesystem.resolve_content_path(path) &&
+                      !localized.filesystem.resolve_content_path(us_path),
+                  "Color Splash language aliases never cross regional editions");
     TempTree::write(dir / "BootBg.EUR_", "exact");
     test::require(localized.filesystem.resolve_content_path(path).value_or("").filename() == "BootBg.EUR_",
                   "exact names win before any language fallback");
