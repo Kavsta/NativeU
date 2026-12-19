@@ -11,6 +11,7 @@
 #include <ios>
 #include <limits>
 #include <random>
+#include <set>
 
 #ifdef NWIIU_HAVE_ZSTD
 #include "zarchive/zarchivereader.h"
@@ -108,48 +109,61 @@ std::optional<TitleDir> parse_title_dir(std::string_view name) {
 
 std::vector<std::string> pick_layers(const std::vector<TitleDir>& titles,
                                      const std::string& title_override,
-                                     bool overlay_update) {
+                                     bool overlay_update, std::string* error) {
+    const auto fail = [&](std::string message) {
+        if (error) *error = std::move(message);
+        return std::vector<std::string>{};
+    };
+    constexpr uint64_t game_type = 0x00050000u;
+    constexpr uint64_t update_type = 0x0005000eu;
     const TitleDir* base = nullptr;
-    if (!title_override.empty()) {
-        for (const auto& t : titles) {
-            if (lower(t.dir) == lower(title_override)) {
-                base = &t;
-            }
+    const auto requested = lower(title_override);
+    std::set<std::pair<uint64_t, uint32_t>> versions;
+    std::string bases;
+    for (const auto& t : titles) {
+        // Reject alternate spellings of the same version (e.g. v16 and v016).
+        if (!versions.emplace(t.title_id, t.version).second) {
+            return fail("duplicate WUA title version: " + t.dir);
         }
-        if (!base) {
-            return {};
-        }
-    } else {
-        for (const auto& t : titles) {
-            if ((t.title_id >> 32) == 0x00050000u &&
-                (!base || t.title_id < base->title_id ||
-                 (t.title_id == base->title_id && t.version > base->version))) {
-                base = &t;
-            }
-        }
-        if (!base && !titles.empty()) {
-            base = &titles.front();
+        if (!requested.empty()) {
+            if (lower(t.dir) == requested) base = &t;
+        } else if ((t.title_id >> 32) == game_type) {
+            bases += " " + t.dir;
+            if (!base || t.version > base->version) base = &t;
         }
     }
     if (!base) {
-        return {};
+        return fail(requested.empty() ? "no base game in WUA" :
+                    "title folder not found: " + title_override);
     }
-    std::vector<std::string> layers;
-    if (overlay_update && (base->title_id >> 32) == 0x00050000u) {
-        const TitleDir* update = nullptr;
-        for (const auto& t : titles) {
-            if ((t.title_id >> 32) == 0x0005000Eu &&
-                (t.title_id & 0xFFFFFFFFu) == (base->title_id & 0xFFFFFFFFu) &&
-                (!update || t.version > update->version)) {
-                update = &t;
+    if (!overlay_update) return {base->dir};
+    if ((base->title_id >> 32) != game_type) {
+        return fail("NWIIU_WUA_TITLE must name a base game: " + base->dir);
+    }
+
+    const TitleDir* update = nullptr;
+    for (const auto& t : titles) {
+        if (requested.empty() && (t.title_id >> 32) == game_type && t.title_id != base->title_id) {
+            return fail("multiple WUA games, select one with NWIIU_WUA_TITLE:" + bases);
+        }
+        if ((t.title_id >> 32) != update_type) continue;
+        const uint64_t owner = (game_type << 32) | (t.title_id & 0xffffffffu);
+        if (owner != base->title_id) {
+            // Updates for other selectable games in a multi-title archive
+            // belong to those games and do not participate in this view.
+            const auto it = versions.lower_bound({owner, 0});
+            if (it == versions.end() || it->first != owner) {
+                return fail("WUA update has no matching base game: " + t.dir);
             }
+            continue;
         }
-        if (update) {
-            layers.push_back(update->dir);
+        if (t.version < base->version) {
+            return fail("WUA update " + t.dir + " is older than " + base->dir);
         }
+        if (!update || t.version > update->version) update = &t;
     }
-    layers.push_back(base->dir);
-    return layers;
+    if (update) return {update->dir, base->dir};
+    return {base->dir};
 }
 
 bool is_wua_file(const std::filesystem::path& path) {
@@ -161,6 +175,10 @@ bool is_wua_file(const std::filesystem::path& path) {
 }
 
 #ifndef NWIIU_HAVE_ZSTD
+std::optional<std::string> main_rpx_sha256(const std::filesystem::path&, std::string* error) {
+    if (error) *error = "built without zstd: .wua archives are not supported";
+    return std::nullopt;
+}
 std::optional<std::filesystem::path> extract_main_rpx(const std::filesystem::path&,
                                                       std::string* error) {
     if (error) {
@@ -182,7 +200,7 @@ std::shared_ptr<Archive> Archive::open(const std::filesystem::path&, const std::
 }
 Archive::~Archive() = default;
 std::optional<Node> Archive::find(std::string_view, std::string*) { return std::nullopt; }
-std::optional<std::vector<Entry>> Archive::list(std::string_view) { return std::nullopt; }
+std::optional<std::vector<Entry>> Archive::list(std::string_view, std::optional<size_t>) { return std::nullopt; }
 uint64_t Archive::read(const Node&, uint64_t, uint64_t, void*) { return 0; }
 std::unique_ptr<std::streambuf> Archive::open_file(std::string_view) { return nullptr; }
 std::optional<std::vector<uint8_t>> Archive::read_all(std::string_view) { return std::nullopt; }
@@ -226,9 +244,16 @@ std::shared_ptr<Archive> Archive::open(const std::filesystem::path& path,
     if (archive->titles_.empty()) {
         return fail("no <titleID>_v<version> folder in " + path.string());
     }
-    archive->layers_ = pick_layers(archive->titles_, title_override, overlay_update);
-    if (archive->layers_.empty()) {
-        return fail("title folder not found: " + title_override);
+    archive->layers_ = pick_layers(archive->titles_, title_override, overlay_update, error);
+    if (archive->layers_.empty()) return nullptr;
+    // A packaged runner must see the exact overlay used to compile the RPX.
+    // This is a check, not an override that could silently disable an update.
+    if (const char* expected = std::getenv("NWIIU_WUA_UPDATE");
+        overlay_update && expected && *expected) {
+        const std::string actual = archive->layers_.size() == 2 ? archive->layers_.front() : "none";
+        if (lower(expected) != lower(actual)) {
+            return fail(std::string("WUA update changed, expected ") + expected + ", found " + actual);
+        }
     }
     archive->reader_ = std::move(reader);
     return archive;
@@ -311,11 +336,13 @@ std::optional<Node> Archive::find(std::string_view relative, std::string* canoni
     return found->node;
 }
 
-std::optional<std::vector<Entry>> Archive::list(std::string_view relative) {
+std::optional<std::vector<Entry>> Archive::list(std::string_view relative,
+                                                 std::optional<size_t> only_layer) {
     std::lock_guard lock(mutex_);
     std::vector<Entry> entries;
     bool any_dir = false;
     for (size_t layer = 0; layer < layers_.size(); ++layer) {
+        if (only_layer && layer != *only_layer) continue;
         bool blocked = false;
         const auto found = resolve_in_layer(layer, relative, blocked);
         if (blocked || (found && !found->node.is_dir)) {
@@ -647,12 +674,15 @@ bool publish_cache_member(Archive& archive, const CacheMember& member,
     return !ec || cached_member_matches(destination, member);
 }
 
-std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
+struct CodeView {
+    std::shared_ptr<Archive> archive;
+    std::vector<CacheMember> members;  // Selected RPX first, then optional modules and metadata.
+};
+
+std::optional<CodeView> inspect_code(const fs::path& wua_file, bool auxiliary,
                                      std::string* error) {
-    const auto fail = [&](std::string message) -> std::optional<std::filesystem::path> {
-        if (error) {
-            *error = std::move(message);
-        }
+    const auto fail = [&](std::string message) -> std::optional<CodeView> {
+        if (error) *error = std::move(message);
         return std::nullopt;
     };
     const char* title = std::getenv("NWIIU_WUA_TITLE");
@@ -683,7 +713,7 @@ std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
         return fail("no .rpx in code/ of " + wua_file.string());
     }
     std::string chosen = rpx.front();   // listing is sorted by name
-    if (const char* want = std::getenv("NWIIU_WUA_RPX")) {
+    if (const char* want = std::getenv("NWIIU_WUA_RPX"); want && *want) {
         const auto hit = std::find_if(rpx.begin(), rpx.end(),
                                       [&](const std::string& n) { return lower(n) == lower(want); });
         if (hit == rpx.end()) {
@@ -691,16 +721,33 @@ std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
         }
         chosen = *hit;
     }
+    if (archive->layers().size() == 2) {
+        // Match extracted-folder updates. A content-only update inherits the
+        // base executable. A code update must supply that same program name.
+        for (size_t layer = 0; layer < 2; ++layer) {
+            bool has_rpx = false;
+            bool has_chosen = false;
+            if (const auto files = archive->list("code", layer)) {
+                for (const auto& entry : *files) {
+                    if (entry.is_dir || !lower(entry.name).ends_with(".rpx")) continue;
+                    has_rpx = true;
+                    if (lower(entry.name) == lower(chosen)) has_chosen = true;
+                }
+            }
+            if (!has_chosen && (layer == 1 || has_rpx)) {
+                return fail("WUA executable " + chosen + " does not match " + archive->layers()[layer]);
+            }
+        }
+    }
     const auto main_rpx = fs::path("code") / chosen;
     paths.insert(paths.begin(), main_rpx);
     if (auxiliary) {
-        if (const auto meta = archive->find("meta/meta.xml"); meta && !meta->is_dir) {
-            paths.emplace_back("meta/meta.xml");
+        for (const auto* xml : {"meta/meta.xml", "code/app.xml"}) {
+            if (const auto node = archive->find(xml); node && !node->is_dir) paths.emplace_back(xml);
         }
     }
 
     std::vector<CacheMember> members;
-    Sha256 bundle;
     for (const auto& relative : paths) {
         const auto name = relative.generic_string();
         const auto node = archive->find(name);
@@ -708,11 +755,33 @@ std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
         if (!digest) {
             return fail("cannot read " + name);
         }
-        bundle.add(name.c_str(), name.size() + 1);
-        bundle.add(digest->data(), digest->size());
+        if (const char* expected = std::getenv("NWIIU_WUA_RPX_SHA256");
+            relative == main_rpx && expected && *expected && lower(expected) != hex_digest(*digest)) {
+            return fail("WUA executable changed since packaging: " + name);
+        }
         members.push_back({relative, *node, *digest});
     }
 
+    return CodeView{std::move(archive), std::move(members)};
+}
+
+std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
+                                     std::string* error) {
+    const auto fail = [&](std::string message) -> std::optional<std::filesystem::path> {
+        if (error) {
+            *error = std::move(message);
+        }
+        return std::nullopt;
+    };
+    const auto view = inspect_code(wua_file, auxiliary, error);
+    if (!view) return std::nullopt;
+    const auto& [archive, members] = *view;
+    Sha256 bundle;
+    for (const auto& member : members) {
+        const auto name = member.relative.generic_string();
+        bundle.add(name.c_str(), name.size() + 1);
+        bundle.add(member.digest.data(), member.digest.size());
+    }
     const auto user_cache = user_cache_directory();
     if (user_cache.empty()) {
         return fail("cannot locate the user's cache directory; set NWIIU_WUA_CACHE");
@@ -732,9 +801,16 @@ std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
             return fail("cannot cache " + out.string());
         }
     }
-    return dir / main_rpx;
+    return dir / members.front().relative;
 }
 } // namespace
+
+std::optional<std::string> main_rpx_sha256(
+    const std::filesystem::path& wua_file, std::string* error) {
+    const auto view = inspect_code(wua_file, false, error);
+    if (!view) return std::nullopt;
+    return hex_digest(view->members.front().digest);
+}
 
 std::optional<std::filesystem::path> extract_main_rpx(
     const std::filesystem::path& wua_file, std::string* error) {

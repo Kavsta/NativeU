@@ -22,6 +22,15 @@ constexpr const char* kOlderUpdate = "0005000e10143600_v16";
 constexpr const char* kUpdate = "0005000e10143600_v288";
 constexpr const char* kDlc = "0005000c10143600_v3";
 
+void set_option(const char* key, const char* value = nullptr) {
+#ifdef _WIN32
+    _putenv_s(key, value ? value : "");
+#else
+    if (value) setenv(key, value, 1);
+    else unsetenv(key);
+#endif
+}
+
 std::string big_a() { return wua_test::pattern(200 * 1024 + 123, 1); }   // 4 blocks
 std::string big_b() { return wua_test::pattern(70000, 2); }
 
@@ -72,9 +81,32 @@ void test_titles_and_layers() {
     test::require(pick_layers(titles, kBase) == std::vector<std::string>({kUpdate, kBase}),
                   "explicit base keeps its update");
     test::require(pick_layers(titles, "nope").empty(), "unknown title override");
-    // an update of another game is not applied
-    std::vector<TitleDir> other{*parse_title_dir(kBase), *parse_title_dir("0005000e99999999_v1")};
-    test::require(pick_layers(other, "").size() == 1, "foreign update ignored");
+    const auto base16 = *parse_title_dir("0005000010143600_v16");
+    const auto base32 = *parse_title_dir("0005000010143600_v32");
+    const auto update16 = *parse_title_dir(kOlderUpdate);
+    const auto other = *parse_title_dir("0005000099999999_v0");
+    const auto foreign = *parse_title_dir("0005000e99999999_v1");
+    test::require(pick_layers({base32, base16}, "") == std::vector<std::string>{base32.dir},
+                  "newest version of one base ID wins");
+    test::require(pick_layers({base32, base16}, base16.dir) == std::vector<std::string>{base16.dir},
+                  "explicit version wins");
+    test::require(pick_layers({base16, update16}, "").size() == 2, "equal version allowed");
+    test::require(pick_layers({base32, update16}, "").empty(), "older update rejected");
+    test::require(pick_layers({base16, foreign}, "").empty(), "unmatched update rejected");
+    test::require(pick_layers({base16, update16, *parse_title_dir("0005000e10143600_v016")}, "").empty(),
+                  "alternate decimal spellings cannot duplicate a version");
+    test::require(pick_layers({foreign}, "").empty(), "update alone is not a game");
+    test::require(pick_layers({*parse_title_dir(kDlc)}, "").empty(), "DLC alone is not a game");
+    std::string error;
+    const std::vector<TitleDir> editions{base16, update16, other, foreign};
+    test::require(pick_layers(editions, "", true, &error).empty() &&
+                  error.find("NWIIU_WUA_TITLE") != std::string::npos &&
+                  error.find(base16.dir) != std::string::npos && error.find(other.dir) != std::string::npos,
+                  "ambiguity reports selectable bases");
+    test::require(pick_layers(editions, base16.dir) == std::vector<std::string>{update16.dir, base16.dir},
+                  "only selected edition gets its update");
+    test::require(pick_layers(editions, other.dir) == std::vector<std::string>{foreign.dir, other.dir},
+                  "selecting a different edition picks its own update");
 }
 
 void test_lookup_list_read() {
@@ -88,6 +120,8 @@ void test_lookup_list_read() {
     test::require(archive != nullptr, "open: " + error);
     test::require(archive->titles().size() == 4, "base, two updates and DLC are listed");
     test::require(archive->layers().size() == 2, "two layers");
+    test::require(nwii::runtime::wua::main_rpx_sha256(path, &error).has_value(),
+                  "content update inherits the base executable");
 
     std::string canonical;
     auto node = archive->find("CONTENT/cafe/data.bin", &canonical);
@@ -176,7 +210,17 @@ void test_override_and_errors() {
     const auto path = dir.path() / "g.wua";
     wua_test::build(path, sample_files());
     std::string error;
-    auto archive = Archive::open(path, std::string(kUpdate), &error);
+    const auto mismatch = dir.path() / "mismatch.wua";
+    wua_test::build(mismatch, {{std::string(kBase) + "/code/game.rpx", "base"},
+                               {std::string(kUpdate) + "/code/other.rpx", "update"}});
+    test::require(!nwii::runtime::wua::main_rpx_sha256(mismatch, &error),
+                  "incompatible RPX filename rejected");
+    set_option("NWIIU_WUA_RPX", "other.rpx");
+    test::require(!nwii::runtime::wua::main_rpx_sha256(mismatch, &error),
+                  "an override cannot select an unrelated update RPX");
+    set_option("NWIIU_WUA_RPX");
+    test::require(!Archive::open(path, kUpdate, &error), "cannot bind an update as the base game");
+    auto archive = Archive::open(path, kUpdate, &error, false);
     test::require(archive != nullptr && archive->layers().size() == 1 && archive->layers()[0] == kUpdate,
                   "explicit update-only title");
     test::require(Archive::open(path, "0005000010143600_v9", &error) == nullptr && !error.empty(),
@@ -284,19 +328,12 @@ void test_code_cache_and_overlay() {
     test::TempDir dir;
     const auto path = dir.path() / "game.wua";
     const auto cache = (dir.path() / "cache").string();
-#ifdef _WIN32
-    _putenv_s("NWIIU_WUA_CACHE", cache.c_str());
-    _putenv_s("NWIIU_WUA_TITLE", "");
-    _putenv_s("NWIIU_WUA_RPX", "");
-#else
-    setenv("NWIIU_WUA_CACHE", cache.c_str(), 1);
-    unsetenv("NWIIU_WUA_TITLE");
-    unsetenv("NWIIU_WUA_RPX");
-#endif
+    set_option("NWIIU_WUA_CACHE", cache.c_str());
     auto files = sample_files();
     files[std::string(kBase) + "/code/board.rpl"] = "old";
     files[std::string(kUpdate) + "/code/board.rpl"] = "new";
     files[std::string(kUpdate) + "/code/app.rpx"] = "RPX1";
+    files[std::string(kUpdate) + "/code/app.xml"] = "<app/>";
     files[std::string(kUpdate) + "/content/hidden"] = "file";
     files[std::string(kBase) + "/content/hidden/child"] = "masked";
     wua_test::build(path, files);
@@ -308,6 +345,22 @@ void test_code_cache_and_overlay() {
         std::ifstream input(file, std::ios::binary);
         return std::string(std::istreambuf_iterator<char>(input), {});
     };
+    set_option("NWIIU_WUA_UPDATE", "none");
+    test::require(!extract_main_rpx(path, &error), "new update rejected by base-only pin");
+    set_option("NWIIU_WUA_UPDATE", kOlderUpdate);
+    test::require(!extract_title_code(path, &error), "update pin never forces an old version");
+    test::require(Archive::open(path, kOlderUpdate, &error, false) != nullptr, "raw layer read bypasses pin");
+    set_option("NWIIU_WUA_UPDATE", kUpdate);
+    const auto unpatched = dir.path() / "base.wua";
+    wua_test::build(unpatched, {{std::string(kBase) + "/code/app.rpx", "RPX0"}});
+    test::require(!Archive::open(unpatched, kBase, &error), "vanished update rejected");
+    set_option("NWIIU_WUA_UPDATE", "none");
+    test::require(Archive::open(unpatched, kBase, &error) != nullptr, "base-only pin accepted");
+    set_option("NWIIU_WUA_UPDATE", kUpdate);
+    const auto* digest = "25e8ee65f9c3ad773036331f57f30bb3402db972fd591cb9aa940377f70c898d";
+    test::require(main_rpx_sha256(path, &error) == digest && !std::filesystem::exists(cache),
+                  "inspect effective RPX without materializing code");
+    set_option("NWIIU_WUA_RPX_SHA256", digest);
     const auto rpx = extract_main_rpx(path, &error);
     test::require(rpx && read(*rpx) == "RPX1", "extract updated RPX: " + error);
     test::require(!std::filesystem::exists(rpx->parent_path() / "board.rpl"), "RPX only");
@@ -317,7 +370,7 @@ void test_code_cache_and_overlay() {
     const auto full = extract_title_code(path, &error);
     test::require(full && full != rpx && read(*full) == "RPX1", "separate code cache");
     const auto code = full->parent_path();
-    test::require(read(code / "board.rpl") == "new" &&
+    test::require(read(code / "board.rpl") == "new" && read(code / "app.xml") == "<app/>" &&
                   read(code.parent_path() / "meta/meta.xml") == "<x/>", "overlay RPL and base metadata");
     files[std::string(kUpdate) + "/code/board.rpl"] = "v02";
     const auto next = dir.path() / "another.wua";
@@ -325,10 +378,19 @@ void test_code_cache_and_overlay() {
     const auto changed = extract_title_code(next, &error);
     test::require(changed && changed != full && read(changed->parent_path() / "board.rpl") == "v02"
                   && read(code / "board.rpl") == "new", "RPL-only update gets a separate cache");
+    files[std::string(kUpdate) + "/code/app.rpx"] = "RPX2";
+    const auto replaced = dir.path() / "replaced.wua";
+    wua_test::build(replaced, files);
+    test::require(!extract_main_rpx(replaced, &error) && !extract_title_code(replaced, &error) &&
+                  error.find("executable changed") != std::string::npos,
+                  "same layer with different executable rejected in both runners");
 }
 } // namespace
 
 int main() {
+    for (const auto* key : {"NWIIU_WUA_TITLE", "NWIIU_WUA_UPDATE", "NWIIU_WUA_RPX", "NWIIU_WUA_RPX_SHA256"}) {
+        set_option(key);
+    }
     test_titles_and_layers();
     test_lookup_list_read();
     test_override_and_errors();

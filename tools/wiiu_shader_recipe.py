@@ -112,11 +112,40 @@ def effective_gate_values(environ=None):
     }
 
 
-def identity(root):
+def scan_fingerprint(root, roots):
+    """Hash the configured scanner inputs, without publishing a game's file list."""
+    # Match the extensions and compression modes emitted by profile(). Do not
+    # invalidate shader records for an unrelated audio or text localisation.
+    profile(roots)
+    files = set()
+    for name in roots:
+        scan = root / name
+        if not scan.is_dir() or root not in scan.resolve().parents:
+            raise ValueError("missing scan directory or directory outside the game")
+        for path in scan.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("linked scan input")
+            if not path.is_file():
+                continue
+            ext = path.suffix
+            base = path.with_suffix("") if ext in (".gz", ".lz") else path
+            if ext in (".sarc", ".szs", ".sharcfb") or base.suffix in (".gsh", ".pack", ".ptcl"):
+                files.add(path)
+    h = hashlib.sha256()
+    for path in sorted(files):
+        h.update(os.fsencode(path.relative_to(root)) + b"\0")
+        h.update(bytes.fromhex(digest(path)))
+    return h.hexdigest()
+
+
+def identity(root, roots):
+    root = root.resolve()
     files = sorted((root / "code").glob("*.rpx"))
     if not files or not (root / "content").is_dir():
         raise ValueError("expected a Wii U title folder with code/*.rpx and content/")
     return {"rpx": {p.name: digest(p) for p in files},
+            "modules": {p.name: digest(p) for p in sorted((root / "code").glob("*.rpl"))},
+            "scan_sha256": scan_fingerprint(root, roots),
             "gates": effective_gate_values()}
 
 
@@ -141,10 +170,16 @@ def verify(root, folder):
     if folder.name == "configs":
         raise ValueError("place the recipe in its own subdirectory, not configs itself")
     manifest = json.loads((folder / "manifest.json").read_text())
-    if manifest.get("version") != 1 or manifest.get("identity") != identity(root):
-        raise ValueError("RPX revision or graphics environment differs from the recipe")
+    if manifest.get("version") != 2:
+        raise ValueError("recipe lacks regional input checks, recreate it from the local journal")
     if manifest.get("files") != {name: digest(folder / name) for name in FILES}:
         raise ValueError("incomplete or modified recipe")
+    config = (folder / "profile.toml").read_text()
+    roots = tomllib.loads(config).get("shader_scan", {}).get("roots")
+    if not isinstance(roots, list) or not roots or not all(isinstance(r, str) for r in roots):
+        raise ValueError("invalid recipe scan roots")
+    if config != profile(roots) or manifest.get("identity") != identity(root, roots):
+        raise ValueError("RPX revision, modules, shader assets or graphics environment differs from the recipe")
     return folder.resolve() / "profile.toml"
 
 
@@ -158,11 +193,9 @@ def create(args):
     for base in (cache, root):
         if base in folder.resolve().parents:
             raise ValueError("keep recipe output separate from the game and cache")
-    ident = identity(root)
     roots = args.root or ["content"]
     config = profile(roots)
-    if any(not (root / name).is_dir() or root not in (root / name).resolve().parents for name in roots):
-        raise ValueError("missing scan directory or directory outside the game")
+    ident = identity(root, roots)
     tools = args.tools.resolve(strict=True)
     merge, scanner = tools / "nwiiu_pipeline_merge", tools / "nwiiu_shader_scan"
     folder.parent.mkdir(parents=True, exist_ok=True)
@@ -189,7 +222,7 @@ def create(args):
         if (not summary or int(info.get("count", 0)) == 0 or
                 info["count"] != info.get("with_ids") or info["count"] != info.get("with_ps_full")):
             raise ValueError("no complete, resolvable pipeline records")
-        manifest = {"version": 1, "identity": ident, "records": int(info["count"]),
+        manifest = {"version": 2, "identity": ident, "records": int(info["count"]),
                     "files": {name: digest(output / name) for name in FILES}}
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
         verify(root, output)

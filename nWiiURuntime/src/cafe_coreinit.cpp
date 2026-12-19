@@ -1,8 +1,7 @@
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
-#include "runtime/cafe_country.h"
-#include "runtime/cafe_sysapp.h"
+#include "runtime/cafe_locale.h"
 #include "runtime/cafe_time.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
@@ -3436,7 +3435,7 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
     return HleAction::return_to_lr;
 }
 
-void CafeCoreinit::register_handlers(CafeRuntime& runtime) {
+void CafeCoreinit::register_handlers(CafeRuntime& runtime, CafeLocale locale) {
 runtime.register_handler(
     "coreinit", "MCP_Open",
     [](CPUContext& cpu, GuestMemory&) {
@@ -3464,9 +3463,8 @@ image_.imports.try_emplace(
         });
 runtime.register_handler(
     "sysapp", "_SYSGetSystemApplicationTitleId",
-    [](CPUContext& cpu, GuestMemory&) {
-        const uint32_t region = cafe_system_region_with_override(
-            0x04, NWII_CACHED_GETENV("NWIIU_SYSTEM_REGION"));
+    [locale](CPUContext& cpu, GuestMemory&) {
+        const uint32_t region = locale.region;
         const uint64_t title =
             cafe_system_application_title_id(cpu.gpr[3], region);
         cpu.gpr[3] = static_cast<uint32_t>(title >> 32);
@@ -3475,7 +3473,7 @@ runtime.register_handler(
     });
 runtime.register_handler(
     "coreinit", "MCP_GetSysProdSettings",
-    [](CPUContext& cpu, GuestMemory& memory) {
+    [locale](CPUContext& cpu, GuestMemory& memory) {
         constexpr uint32_t settings_size = 0x46;
         const uint32_t output = cpu.gpr[4];
 
@@ -3484,8 +3482,7 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         }
 
-        const uint32_t region = cafe_system_region_with_override(
-            0x04, NWII_CACHED_GETENV("NWIIU_SYSTEM_REGION"));
+        const uint32_t region = locale.region;
         memory.validate_range(output, settings_size, cpu.pc,
                               MemoryAccess::write);
 
@@ -3952,7 +3949,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "coreinit", "UCReadSysConfig",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [locale](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t setting_size = 0x54;
             constexpr char language_key[] = "cafe.language";
             constexpr char country_key[] = "cafe.cntry_reg";
@@ -4010,10 +4007,9 @@ runtime.register_handler(
                     memory.read32(setting + 0x50, cpu.pc);
                 memory.write32(setting + 0x48, 0, cpu.pc);
                 if (is_language) {
-                    memory.write32(output, 1, cpu.pc);
+                    memory.write32(output, locale.language, cpu.pc);
                 } else if (matches(setting, country_key, sizeof(country_key))) {
-                    memory.write32(output, cafe_country_id(std::getenv("NWIIU_COUNTRY_ID")),
-                                   cpu.pc);
+                    memory.write32(output, locale.country, cpu.pc);
                 } else {
                     memory.write8(output, 0, cpu.pc);
                 }

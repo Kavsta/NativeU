@@ -33,7 +33,7 @@ The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture m
 
 ### Wii U
 
-Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder selects supported Mario Party 10, Paper Mario: Color Splash and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
+Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder recognises the listed Mario Party 10, Paper Mario: Color Splash, Wind Waker HD and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.
 
 For a separate extracted update, point the input at the base RPX and pass the update folder with `--update`. Repeat `--update` to offer multiple versions; the builder selects the newest matching version and rejects unrelated IDs, duplicate update versions and versions older than the base. It checks `code/app.xml` title identity and hexadecimal `title_version` against the metadata title ID and decimal version. The original folders stay untouched. The effective view is staged under `build/dual/wiiu/updates/` using APFS `clonefile` when available and ordinary file copies as a fallback. Keep the build tree with the app, since the staged RPX and assets are its input. `--inspect` validates the selection without staging the view.
 
@@ -72,6 +72,44 @@ Check for `tphd-us-v81.toml` or `tphd-eu-v81.toml` in the inspection output. The
 
 The app includes the profile and pipeline metadata. First launch compiles shaders locally and can take about a minute. See the [test results and troubleshooting notes](games/tphd-bringup.md).
 
+### Regional releases
+
+Run the inspector on the complete game directory before building. When using an update, pass the same update arguments to both commands.
+
+```sh
+python3 tools/native_build.py "$GAME" --update "$UPDATE" --inspect
+python3 tools/native_build.py "$GAME" --update "$UPDATE" --app "$HOME/Applications/My Game.app"
+```
+
+The inspector reports the base title ID, product code, region mask, versions, effective RPX hash, selected runtime and profile, console defaults and save key. `Contents/Resources/release.json` in a new app records the release used to build it. A successful inspection confirms the input and selection only. See [compatibility](compatibility.md) for gameplay testing.
+
+| Release | Selection |
+| --- | --- |
+| Twilight Princess HD USA and Europe v81 | The executables are identical. The title ID chooses the profile and save folder. |
+| Color Splash Europe v0 and Wind Waker HD Europe v0 | The matching executable enables the title's address-specific decompressor and packaged shader data. Different executable revisions of those IDs require a compatible config. |
+| Mario Party 10 USA | A matching executable can use the compatibility runtime. Conflicting title metadata prevents this selection. |
+| Dr. Luigi USA v0 | The generic runtime uses the known US settings. |
+| Other releases | A generic profile is available when no required hook is known. Regional detection alone does not verify a game's compatibility. |
+
+The builder checks the identifiers in `meta/meta.xml` and `code/app.xml`, including the decimal menu version and hexadecimal app version. The [variant registry](../tools/wiiu_region.py) supplies verified release constraints. When a generic game allows several retail regions, the builder prefers Europe, then the US, then Japan. With no mask it checks known title IDs and product-code hints before falling back to Europe. Unsupported masks without a recognised retail bit stop the build. A product-code hint never enables a hook. A new regional edition needs a separate profile only when special code or settings are necessary. Verify executable and module revisions, localised assets, mods, save reload and cold and warm pipeline counts before reporting compatibility. Never transfer hard-coded addresses solely because two releases have similar names.
+
+**Console settings.** Japan defaults to Japanese. Other supported regions default to English. The country ID keeps its independent default of 49. To select a language the game contains, set a package default or override it for a single launch.
+
+```sh
+python3 tools/native_build.py "$GAME" --language fr --app "$HOME/Applications/Game FR.app"
+NWIIU_SYSTEM_LANGUAGE=1 "$HOME/Applications/Game FR.app/Contents/MacOS/Launch"
+```
+
+| Builder option | Launch override | Choices |
+| --- | --- | --- |
+| `--system-region` | `NWIIU_SYSTEM_REGION` | `jpn` (1), `usa` (2), `eur` (4) |
+| `--language` | `NWIIU_SYSTEM_LANGUAGE` | `ja` (0), `en` (1), `fr` (2), `de` (3), `it` (4), `es` (5), `zh-Hans` (6), `ko` (7), `nl` (8), `pt` (9), `ru` (10), `zh-Hant` (11) |
+| `--country-id` | `NWIIU_COUNTRY_ID` | Decimal 1–255 |
+
+Valid launch overrides take precedence over the packaged defaults. A console override cannot supply missing assets, change the executable profile, convert mods or redirect saves. Stick to settings supported by the game. The same rules apply to the shared and Mario Party 10 app launchers. Direct runner launches read console settings from the environment and mounted metadata.
+
+**Wii discs.** For an extracted Wii disc, inspection reports its six-character disc ID, disc number, revision, console area and DOL hash. ISO and RVZ headers can identify the release before extraction. WBFS identification completes when the disc is extracted. Wii saves remain keyed by disc ID, with separate native and shader caches for different revisions and DOLs.
+
 ### Wii U archives
 
 For a decrypted ZArchive file, install `zstd` with Homebrew and keep the archive in place after building.
@@ -83,9 +121,16 @@ build/dual/wua/nwiiu_wua info "/path/to/game.wua"
 build/dual/wua/nwiiu_wua verify "/path/to/game.wua"
 ```
 
-`--inspect` checks the footer signature. The build compiles the archive helper, reads the selected RPX and uses its hash and the selected title ID for profile selection. Matching base title IDs in a folder and an archive share the default user directory. Use a separate `NWIIU_USER_DIR` for experiments.
+The normal build compiles the archive helper automatically. With the helper installed under `build/dual/wua/` or specified by `WUA_TOOL`, `--inspect` reads both layers and hashes the selected RPX without extracting it. Without the helper the inspector reports only the archive footer. To enable inspection before the first game build, run the following commands.
 
-The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. For multiple games or executables, set `NWIIU_WUA_TITLE` to the title directory (for example `000500001f600b00_v0`) and `NWIIU_WUA_RPX` to the RPX filename before building. The builder pins the selected base layer before extraction, checks it again at packaging time and records the selection in the app. Rebuild after changing the selected title or executable.
+```sh
+cmake -S . -B build/dual/wua -G Ninja -DNWIIU_WUA=ON -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix)" -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+cmake --build build/dual/wua --target nwiiu_wua
+```
+
+The selected title and executable determine the profile. Matching base title IDs in a folder and an archive share the default user directory. Use a separate `NWIIU_USER_DIR` for experiments.
+
+The reader overlays the matching update on the base game. DLC can appear in the archive listing but is not mounted as base content. Archives containing different base titles require `NWIIU_WUA_TITLE` to identify the base directory, for example `000500001f600b00_v0`. Use `NWIIU_WUA_RPX` to select a specific executable when needed. The reader rejects duplicate versions, orphan updates and updates older than the selected base. The launcher records the selected base, update (including its absence) and executable hash. Rebuild after changing those inputs.
 
 Content streams from the archive. The helper's `extract-rpx` command caches the executable under `~/Library/Caches/nwiiu-wua` by default on macOS. Set `NWIIU_WUA_CACHE` to an absolute path to override it. The full MP10 profile also uses `extract-code` to cache matching RPL modules and metadata.
 
@@ -144,7 +189,7 @@ digest, live code and execution budget before running the new entries.
 
 ## Build output and saves
 
-New Wii U packages use the title ID in the folder’s `meta/meta.xml` or the selected WUA base layer. Updates share the base title’s user folder. A standalone RPX without metadata keeps its original hash-based layout. Existing apps and user folders stay in place. To continue a previous save, set `NWIIU_USER_DIR` to the existing per-game directory containing `saves/`. Check the game and territory first. The builder never moves or merges saves. For folder builds with metadata, the launcher verifies the exact metadata used to select the save directory. If you replace or edit that metadata, rebuild the app before launching.
+New Wii U packages use the base title ID from the game metadata, the selected WUA layer or a matching known release. Matching updates share the base title’s user folder. An unidentified standalone RPX uses a hash-based folder. Different regional title IDs have independent saves. The default Wii U shader cache separates title ID, executable hash and effective version. Existing apps and user folders stay in place. To continue a previous save, set `NWIIU_USER_DIR` to the existing per-game directory containing `saves/`. Check the game and territory first. The builder never moves or merges saves. Folder launchers check the RPX and both metadata files, including their absence, before accessing saves. Rebuild after changing any of them.
 
 Builds go under `build/dual/wii/` or `build/dual/wiiu/`. The Wii cache key includes all disc bytes, including modified assets. The Wii U cache key covers the RPX, profile and any function list. The tool refuses concurrent writers for the same output tree. Keep the input separate from the output. Both platforms use fresh per-game profiles under `~/Library/Application Support/nWiiURecomp/`, with `Wii/<disc-id>/` and `WiiU/title-<base-title-id>/` respectively. App names do not select saves. See `latest.log` there if the app exits.
 

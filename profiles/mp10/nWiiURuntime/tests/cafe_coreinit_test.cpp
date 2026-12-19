@@ -1255,7 +1255,7 @@ void test_os_is_address_range_dc_valid() {
     test::require(machine.main_context().gpr[3] == 1,
                   "memory above the invalid cache window is valid");
 }
-void test_uc_open_and_close() {
+void test_uc_open_and_close(uint32_t expected_language) {
     auto image = make_image();
     image.imports.emplace(
         kImportBase, nwii::runtime::ImportTarget{"coreinit", "UCOpen"});
@@ -1296,10 +1296,10 @@ void test_uc_open_and_close() {
     test::require(
         opened.category == StopCategory::instruction_budget && handle == 1 &&
             read.category == StopCategory::instruction_budget &&
-            language == 1 && image.memory.read8(parental_output, 0) == 0 &&
+            language == expected_language && image.memory.read8(parental_output, 0) == 0 &&
             closed.category == StopCategory::instruction_budget &&
             machine.main_context().gpr[3] == 0,
-        "UC service returns English and unrestricted game networking defaults");
+        "UC service returns the configured language and unrestricted game networking defaults");
     constexpr char key[] = "cafe.cntry_reg";
     for (uint32_t i = 0; i < sizeof(key); ++i)
         image.memory.write8(kData + i, key[i], 0);
@@ -3491,7 +3491,15 @@ int main() {
     test_os_block_move();
     test_os_block_set();
     test_dc_zero_range();
-    test_uc_open_and_close();
+    unsetenv("NWIIU_SYSTEM_REGION");
+    unsetenv("NWIIU_SYSTEM_LANGUAGE");
+    test_uc_open_and_close(1);
+    setenv("NWIIU_SYSTEM_REGION", "1", 1);
+    test_uc_open_and_close(0);
+    setenv("NWIIU_SYSTEM_LANGUAGE", "2", 1);
+    test_uc_open_and_close(2);
+    unsetenv("NWIIU_SYSTEM_REGION");
+    unsetenv("NWIIU_SYSTEM_LANGUAGE");
     test_mcp_region_matches_title_metadata();
     test_os_get_shared_data_loads_standard_font();
     test_os_dynload_set_allocator_validates_and_stores_callbacks();

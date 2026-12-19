@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import sys
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wiiu_shader_recipe as recipe
 
 
@@ -132,6 +134,24 @@ class RecipeTest(unittest.TestCase):
             self.args.out = path
             with self.assertRaises(ValueError):
                 recipe.create(self.args)
+
+    def test_same_executable_different_regional_shader_inputs(self):
+        for name in ("title.pack.gz", "effects.ptcl.lz", "area.szs", "ui.sharcfb"):
+            (self.game / "content" / name).write_bytes(b"original")
+        with patch("subprocess.run", side_effect=self.fake_tool):
+            recipe.create(self.args)
+        (self.game / "content/menu.txt").write_bytes(b"new text")
+        recipe.verify(self.game, self.out)
+        for path in (self.game / "content").iterdir():
+            if path.suffix == ".txt":
+                continue
+            path.write_bytes(b"regional change")
+            with self.assertRaisesRegex(ValueError, "shader assets"):
+                recipe.verify(self.game, self.out)
+            path.write_bytes(b"original")
+        (self.game / "code/test.rpl").write_bytes(b"new module")
+        with self.assertRaisesRegex(ValueError, "modules"):
+            recipe.verify(self.game, self.out)
 
     def test_profile_scans_gzip_wrapped_pack_gfd(self):
         text = recipe.profile(["content"])

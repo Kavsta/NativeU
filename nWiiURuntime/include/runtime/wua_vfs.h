@@ -54,7 +54,8 @@ class Archive : public std::enable_shared_from_this<Archive> {
 public:
     // title_override: exact subfolder name, or empty for the automatic pick
     // (env NWIIU_WUA_TITLE is honoured by the caller). On failure returns
-    // nullptr and fills *error.
+    // nullptr and fills *error. NWIIU_WUA_UPDATE pins the expected update
+    // directory or "none". Pass overlay_update=false for raw layer inspection.
     static std::shared_ptr<Archive> open(const std::filesystem::path& path,
                                          const std::string& title_override,
                                          std::string* error,
@@ -71,7 +72,9 @@ public:
     // case-insensitive, '/' or '\\'. `canonical` receives the true-case path.
     std::optional<Node> find(std::string_view relative,
                              std::string* canonical = nullptr);
-    std::optional<std::vector<Entry>> list(std::string_view relative);
+    // By default merge all layers. Supply an index in layers() to inspect one.
+    std::optional<std::vector<Entry>> list(std::string_view relative,
+                                           std::optional<size_t> only_layer = std::nullopt);
     uint64_t read(const Node& node, uint64_t offset, uint64_t length,
                   void* out);
     // Seekable istream-style buffer over one file (64 KiB window).
@@ -111,6 +114,10 @@ private:
     friend class FileBuf;
 };
 
+// Inspect exactly the same executable as extract_main_rpx without writing a cache.
+std::optional<std::string> main_rpx_sha256(const std::filesystem::path& wua_file,
+                                            std::string* error);
+
 // For a runner given a .wua instead of <dump>/code/<name>.rpx: extracts the
 // title's main executable (the only code/*.rpx, else NWIIU_WUA_RPX, else the
 // first by name) to <cache>/<digest>/code/ and returns its path. The cache is
@@ -118,16 +125,17 @@ private:
 std::optional<std::filesystem::path> extract_main_rpx(
     const std::filesystem::path& wua_file, std::string* error);
 
-// Also materialize overlaid code/*.rpl and meta/meta.xml, when present, for
+// Also materialize overlaid code/*.rpl, code/app.xml and meta/meta.xml for
 // runners that load title modules and metadata from the executable's folder.
 std::optional<std::filesystem::path> extract_title_code(
     const std::filesystem::path& wua_file, std::string* error);
 
-// Picks the base title (and its update) out of `titles`. Rules: override name
-// wins; else the base game 00050000xxxxxxxx with the lowest title id order
-// (a .wua of one game has one); with no 00050000 title, the first title.
+// Select the newest version of a single base ID unless explicitly selected.
+// Return an empty vector on ambiguity or incompatible versions. A raw layer
+// request (overlay_update=false) can inspect an update or DLC independently.
 std::vector<std::string> pick_layers(const std::vector<TitleDir>& titles,
                                      const std::string& title_override,
-                                     bool overlay_update = true);
+                                     bool overlay_update = true,
+                                     std::string* error = nullptr);
 
 } // namespace nwii::runtime::wua

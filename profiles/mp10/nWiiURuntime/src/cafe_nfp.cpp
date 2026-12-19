@@ -1,67 +1,22 @@
 #include "runtime/cafe_nfp.h"
 
 #include "runtime/cafe_abi.h"
+#include "runtime/cafe_title_locale.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/machine.h"
 #include "runtime/memory.h"
 
-#include <charconv>
-#include <fstream>
-#include <string>
-#include <system_error>
-
 namespace nwii::runtime {
 namespace {
 constexpr uint64_t kMarioParty10UsTitleId = 0x0005000010162D00ULL;
 constexpr uint64_t kMarioParty10PalTitleId = 0x0005000010162E00ULL;
-
-uint64_t read_title_id(const std::filesystem::path& title_root) {
-    if (title_root.empty()) {
-        return 0;
-    }
-    std::ifstream metadata(title_root / "meta/meta.xml",
-                           std::ios::binary | std::ios::ate);
-    const auto size = metadata.tellg();
-    if (size <= 0 || size > 512 * 1024) {
-        return 0;
-    }
-    std::string xml(static_cast<size_t>(size), '\0');
-    metadata.seekg(0);
-    if (!metadata.read(xml.data(), static_cast<std::streamsize>(xml.size()))) {
-        return 0;
-    }
-
-    const auto tag = xml.find("<title_id");
-    const auto first = xml.find('>', tag);
-    if (tag == std::string::npos || first == std::string::npos) {
-        return 0;
-    }
-    const auto last = xml.find("</title_id>", first + 1);
-    if (last == std::string::npos) {
-        return 0;
-    }
-    const auto begin = xml.find_first_not_of(" \r\n\t", first + 1);
-    if (begin == std::string::npos || begin >= last) {
-        return 0;
-    }
-    const auto end = xml.find_last_not_of(" \r\n\t", last - 1);
-    if (end == std::string::npos || end < begin) {
-        return 0;
-    }
-    uint64_t title_id = 0;
-    const auto [parsed_end, error] = std::from_chars(
-        xml.data() + begin, xml.data() + end + 1, title_id, 16);
-    return error == std::errc{} && parsed_end == xml.data() + end + 1
-               ? title_id
-               : 0;
-}
 } // namespace
 
 CafeNfp::CafeNfp(ExecutionImage& image,
                  const std::filesystem::path& title_root)
     : memory_(image.memory) {
-    const uint64_t title_id = read_title_id(title_root);
+    const uint64_t title_id = cafe_base_title_id(cafe_title_metadata(title_root, nullptr));
     mario_party_10_poll_yield_ = title_id == kMarioParty10UsTitleId ||
                                  title_id == kMarioParty10PalTitleId;
 }

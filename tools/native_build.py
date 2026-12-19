@@ -3,7 +3,7 @@
 import argparse
 import fcntl
 import hashlib
-from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -14,18 +14,22 @@ import sys
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from dataclasses import asdict, replace
+
+if __package__:
+    from . import native_archive, wiiu_region as regions
+else:
+    import native_archive, wiiu_region as regions
 
 ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
 BUILD = ROOT / "build/dual"
+WWHD = ROOT / "configs/wwhd-eu-v0.toml"
 MP10 = ROOT / "configs/mario-party-10-us.toml"
 COLOR_SPLASH = ROOT / "configs/color-splash.toml"
 TPHD_EU = ROOT / "configs/tphd-eu-v81.toml"
 TPHD_US = ROOT / "configs/tphd-us-v81.toml"
-TPHD_TITLE_IDS = {
-    "tphd-us-v81.toml": "000500001019e500",
-    "tphd-eu-v81.toml": "000500001019e600",
-}
 WII_MAGIC = bytes.fromhex("5d1c9ea3")
 
 
@@ -67,6 +71,37 @@ def disc_id(folder):
     return header[:6].decode("ascii")
 
 
+def wii_release(source):
+    """Inspect readable disc headers without extracting containers during --inspect."""
+    folder = source.is_dir()
+    if not folder and source.suffix.lower() == ".wbfs":
+        return None  # WBFS disc table is handled by the extractor.
+    with ((source / "sys/boot.bin") if folder else source).open("rb") as f:
+        if not folder and source.suffix.lower() == ".rvz":
+            f.seek(0x58)
+        header = f.read(32)
+    if (header[24:28] != WII_MAGIC or not re.fullmatch(b"[A-Z0-9]{6}", header[:6])):
+        return None
+    code = header[:6].decode("ascii")
+    # Match console_settings_make() in the Wii backend, including its PAL fallback.
+    area = next((name for letters, name in (("EN", "USA"), ("JW", "JPN"), ("KQT", "KOR"))
+                 if code[3] in letters), "EUR")
+    release = dict(disc_id=code, disc_number=header[6], revision=header[7], console=area)
+    if folder:
+        release["dol_sha256"] = sha256(source / "sys/main.dol")
+    return release
+
+
+def report_disc(release):
+    if release is None:
+        print("Wii region and revision will be read from the extracted disc.")
+    else:
+        print(f"Wii {release['disc_id']} disc {release['disc_number']} revision {release['revision']}, "
+              f"console {release['console']}, saves Wii/{release['disc_id']}")
+        if "dol_sha256" in release:
+            print("DOL SHA-256", release["dol_sha256"])
+
+
 def sha256(path):
     with path.open("rb") as fp:
         return hashlib.file_digest(fp, "sha256").hexdigest()
@@ -87,12 +122,8 @@ def locked(folder):
         yield
 
 
-def selected_layer(source):
-    layer = subprocess.check_output(
-        [BUILD / "wua" / "nwiiu_wua", "base-layer", source], text=True).strip()
-    if not re.fullmatch(r"[0-9a-fA-F]{16}_[vV][0-9]+", layer):
-        raise ValueError("Invalid WUA layer")
-    return layer
+def archive_tool():
+    return BUILD / "wua" / "nwiiu_wua"
 
 
 def rpx_identity(source, digest):
@@ -150,8 +181,6 @@ def rpx_metadata(source, digest=None, *, strict=False):
     for record in (app, meta):
         if record:
             reject_tphd_update_only(source, record[0], known_ids)
-    if not pinned:
-        return meta
 
     if meta and app and base_title_id(meta[0]) != base_title_id(app[0]):
         raise ValueError(f"Wii U title IDs disagree between {meta_path} and {app_path}")
@@ -190,8 +219,8 @@ def tphd_profiles():
 
 def tphd_target(config):
     target = profile_target(config)
-    expected = TPHD_TITLE_IDS.get(config.name)
-    if expected is None or target["title_id"] != expected:
+    variant = regions.VARIANTS.get(config.name)
+    if not variant or variant.preset != "tphd" or target["title_id"] != variant.title_id:
         raise ValueError(f"Invalid pinned Twilight Princess HD v81 target in {config}")
     return target
 
@@ -219,78 +248,89 @@ def is_splash_profile(config):
 
 def splash_target():
     target = profile_target(COLOR_SPLASH)
-    if target["title_id"] != "000500001f600b00":
+    if target["title_id"] != regions.VARIANTS[COLOR_SPLASH.name].title_id:
         raise ValueError(f"Invalid pinned Color Splash EU target in {COLOR_SPLASH}")
     return target
 
 
+def profile_paths():
+    # An explicit external config with the same filename is still a custom profile.
+    overrides = {p.name: p for p in (*tphd_profiles(), COLOR_SPLASH, MP10, WWHD)}
+    return tuple(overrides.get(name, regions.CONFIGS / name) for name in regions.VARIANTS)
+
+
+def packaged_variant(config):
+    if config is None or config.resolve() not in {p.resolve() for p in profile_paths()}:
+        return None
+    return regions.VARIANTS[config.resolve().name]
+
+
 def bundled_target(config):
-    return splash_target() if is_splash_profile(config) else tphd_target(config)
+    variant = packaged_variant(config)
+    if not variant or not variant.preset:
+        raise ValueError(f"Missing launcher preset in {config}")
+    target = splash_target() if is_splash_profile(config) else profile_target(config)
+    if target["title_id"] != variant.title_id:
+        raise ValueError(f"Invalid bundled title ID in {config}")
+    return target
 
 
 def wiiu_save_key(digest, title_id=None, profile=None):
     if title_id is not None:
         return title_save_key(title_id)
-    if is_tphd_profile(profile) or is_splash_profile(profile):
+    if packaged_variant(profile):
         # A metadata-free RPX needs the explicitly selected region to keep the
         # identical USA/EU executable from sharing a save directory.
-        return title_save_key(bundled_target(profile)["title_id"])
+        return title_save_key(profile_target(profile)["title_id"])
     return digest[:20]
 
 
+def select_release(digest, metadata, config=None):
+    return regions.resolve(digest, metadata, config, profiles=profile_paths())
+
+
 def wiiu_profile(digest, config=None, title_id=None):
-    # Explicit title profiles must match the pinned revision and any available
-    # title metadata. Other explicit configs retain their existing override behavior.
-    if config is None or is_splash_profile(config):
-        target = splash_target()
-        if digest == target["sha256"]:
-            if title_id is not None and base_title_id(title_id) != target["title_id"]:
-                raise ValueError(f"Color Splash EU does not match title ID {title_id}")
-            return COLOR_SPLASH
-        if config is not None or (title_id is not None and base_title_id(title_id) == target["title_id"]):
-            raise ValueError("Color Splash EU requires the pinned v0 RPX revision for its LZ11 hook. "
-                             "Use a custom --config for other revisions.")
-    if config is not None:
-        resolved = config.resolve()
-        if resolved == MP10.resolve():
-            if digest != profile_target(MP10)["sha256"]:
-                raise ValueError("The Mario Party 10 USA profile requires the matching RPX revision")
-            return MP10
-        for profile in tphd_profiles():
-            if resolved == profile.resolve():
-                target = tphd_target(profile)
-                if digest != target["sha256"]:
-                    raise ValueError(f"The Twilight Princess HD profile {profile.name} requires its pinned RPX revision")
-                if title_id is not None and base_title_id(title_id) != target["title_id"]:
-                    raise ValueError(f"The Twilight Princess HD profile {profile.name} does not match title ID {title_id}")
-                return profile
-        return config
+    metadata = regions.Metadata(title_id=base_title_id(title_id) if title_id else None)
+    return select_release(digest, metadata, config).profile
 
-    if digest == profile_target(MP10)["sha256"]:
-        return MP10
 
-    # The EU and USA v81 releases share one RPX byte-for-byte. Only the base
-    # title ID (metadata or the selected WUA layer) safely identifies the region.
-    matching = []
-    known_ids = set()
-    for profile in tphd_profiles():
-        if not profile.is_file():
-            continue
-        target = tphd_target(profile)
-        known_ids.add(target["title_id"])
-        if digest == target["sha256"]:
-            matching.append((profile, target))
-    if matching:
-        if title_id is None:
-            raise ValueError("This Twilight Princess HD RPX is shared by USA and EU; supply metadata or an explicit regional --config")
-        title = base_title_id(title_id)
-        for profile, target in matching:
-            if title == target["title_id"]:
-                return profile
-        if title not in known_ids:
-            raise ValueError(f"Twilight Princess HD v81 has no profile for title ID {title_id}; "
-                             "provide matching title metadata or use a custom --config")
-    return ROOT / "configs/generic.toml"
+def folder_metadata(source, *, strict):
+    if source.parent.name.lower() != "code":
+        return regions.Metadata()
+    return regions.read_metadata(source.parent.parent, strict=strict)
+
+
+CONSOLES = {"jpn": 1, "usa": 2, "eur": 4}
+LANGUAGES = ("ja", "en", "fr", "de", "it", "es", "zh-Hans", "ko", "nl", "pt", "ru", "zh-Hant")
+
+
+def with_console_defaults(selection, args):
+    """Console overrides affect settings only, never profile or save selection."""
+    region = CONSOLES[args.system_region] if args.system_region else selection.region
+    language = selection.language
+    if args.system_region:
+        language = 0 if region == 1 else 1
+    if args.language:
+        language = LANGUAGES.index(args.language)
+    return replace(selection, region=region, language=language,
+                   country=args.country_id if args.country_id is not None else selection.country)
+
+
+def describe_release(selection, metadata, digest, compatibility):
+    key = wiiu_save_key(digest, selection.title_id, selection.profile)
+    mask = metadata.region_mask
+    print(f"Profile {selection.profile.name}, runtime {'MP10' if compatibility else 'shared'}")
+    print(f"Base title {selection.title_id or 'unknown'}, product {metadata.product_code or 'unknown'}, "
+          f"mask {hex(mask) if mask is not None else 'unknown'}")
+    base_version = metadata.base_version
+    print("Base version", base_version if base_version is not None else "unknown",
+          "effective version", metadata.version if metadata.version is not None else "unknown")
+    print(f"RPX SHA-256 {digest}")
+    name = next(key for key, value in CONSOLES.items() if value == selection.region)
+    print(f"Console defaults {name.upper()} ({selection.region}), language {LANGUAGES[selection.language]} ({selection.language}), "
+          f"country {selection.country}, saves WiiU/{key}")
+    print(f"Selection: {selection.reason}")
+    return key
 
 
 def resolve_wua(source, config, jobs, brew, functions=None):
@@ -302,8 +342,9 @@ def resolve_wua(source, config, jobs, brew, functions=None):
              f"-DOPENSSL_ROOT_DIR={brew}/opt/openssl@3", "-DNWIIU_WUA=ON"])
         run(["cmake", "--build", work, "--target", "nwiiu_wua", "-j", str(jobs)])
 
-        layer = selected_layer(source)
-        env = dict(os.environ, NWIIU_WUA_TITLE=layer)
+        layers, metadata, digest = native_archive.inspect(archive_tool(), source)
+        profile = select_release(digest, metadata, config).profile
+        env = native_archive.environment(layers, digest)
 
         def extract(command):
             line = subprocess.check_output(
@@ -314,9 +355,11 @@ def resolve_wua(source, config, jobs, brew, functions=None):
             return result
 
         rpx = extract("extract-rpx")
-        if functions is None and wiiu_profile(sha256(rpx), config, layer[:16]) == MP10:
+        if functions is None and profile == MP10:
             rpx = extract("extract-code")
-        return rpx, layer
+        if sha256(rpx) != digest:
+            raise ValueError("WUA executable changed during extraction")
+        return rpx, layers, metadata, digest
 
 
 def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
@@ -478,7 +521,7 @@ exec "$bin/wii-recomp" "$bin/../Resources/@ID@.wrd" > "$data/latest.log" 2>&1
 
 # These are shared-runtime switches. The MP10 renderer has its own defaults.
 # Keep app-specific saves, inputs, mute state and any FPS override independent.
-DR_LUIGI_US = "04389300db14206433572e0e06384f0b03d57706679fda49a5192449ed2d3990"
+DR_LUIGI_US = regions.DR_LUIGI_US
 FAST_DEFAULTS = {
     **dict.fromkeys("""
         BLOCK_CHAIN LEAN_IMPORT GMEM_FAST CORE_BUDGET SWAP_PACE PACE_VSYNC_SLEEP
@@ -532,6 +575,9 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     if compatibility:
         return "\n".join(f'export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
                          for key, value in COMPAT_FAST_DEFAULTS.items())
+    if profile and profile.resolve() == WWHD:
+        # WWHD supplies its own shader and performance gates via its profile.
+        return ""
     defaults = FAST_DEFAULTS.copy()
     lines = []
     if is_tphd_profile(profile):
@@ -637,7 +683,20 @@ if [[ -f "$bin/../Resources/meta.sha256" ]]; then
         exit 1
     fi
 fi
-for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX; do
+for xml in app.xml meta.xml; do
+    stamp="$bin/../Resources/$xml.sha256"
+    if [[ -f "$stamp" ]]; then
+        IFS= read -r expected < "$stamp"
+        meta="$(dirname "$rpx")/$xml"
+        if [[ "$xml" == meta.xml ]]; then meta="$(dirname "$rpx")/../meta/$xml"; fi
+        if [[ "$expected" == absent && ! -e "$meta" ]]; then continue; fi
+        if [[ ! -f "$meta" || "$(/usr/bin/shasum -a 256 < "$meta" | cut -d' ' -f1)" != "$expected" ]]; then
+            echo "Wii U metadata changed. Rebuild the app before opening this save." >&2
+            exit 1
+        fi
+    fi
+done
+for key in NWIIU_WUA_TITLE NWIIU_WUA_RPX NWIIU_WUA_UPDATE NWIIU_WUA_RPX_SHA256; do
     if [[ -f "$bin/../Resources/$key" ]]; then
         IFS= read -r value < "$bin/../Resources/$key"
         if [[ -n "$value" ]]; then export "$key=$value"; else unset "$key"; fi
@@ -703,9 +762,42 @@ def package_title_config(title_config, resources):
     return resources / "configs" / title_config.name
 
 
+def metadata_stamps(source):
+    if source.parent.name.lower() != "code":
+        return {}
+    paths = (source.parent / "app.xml", source.parent.parent / "meta/meta.xml")
+    return {path.name: sha256(path) if path.is_file() else "absent" for path in paths}
+
+
+def release_record(selection, metadata, digest, source):
+    return {**asdict(metadata), "title_id": selection.title_id,
+            "rpx_sha256": digest, "profile": selection.profile.name,
+            "system_region": selection.region, "system_language": selection.language,
+            "country_id": selection.country, "reason": selection.reason,
+            "xml": {} if source.suffix.lower() == ".wua" else metadata_stamps(source)}
+
+
+def locale_settings(record):
+    # Environment overrides at launch remain authoritative. Only numeric constants
+    # and the verified executable digest from the release enter the shell script.
+    lines = []
+    for name, pattern in (("SYSTEM_REGION", "[124]"), ("SYSTEM_LANGUAGE", "([0-9]|1[01])"),
+                          ("COUNTRY_ID", "([1-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])")):
+        default = int(record[name.lower()])
+        lines.append(f'if [[ ! "${{NWIIU_{name}-}}" =~ ^{pattern}$ ]]; then '
+                     f'export NWIIU_{name}={default}; fi')
+    digest = record["rpx_sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Invalid executable digest")
+    revision = "unknown" if record["version"] is None else str(int(record["version"]))
+    title = base_title_id(record["title_id"]) if record["title_id"] else "unknown"
+    lines.append(f'export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{title}/{digest}/v{revision}}}"')
+    return "\n".join(lines)
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
-            title_config=None, fast_profile=None):
+            title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -721,6 +813,14 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
         if platform == "wii":
             binary = mac / "wii-recomp"
             launcher = LAUNCH
+            if disc:
+                if disc["disc_id"] != code:
+                    raise ValueError("Wii disc changed during build")
+                (res / "release.json").write_text(json.dumps(disc, indent=2) + "\n")
+                # Saves stay keyed by disc ID. Native code and shader caches follow the revision.
+                revision = f"rev{disc['revision']}-{disc['dol_sha256']}"
+                launcher = launcher.replace("$data/native-cache", "$data/native-cache/" + revision)
+                launcher = launcher.replace("$data/shader-cache", "$data/shader-cache/" + revision)
             shutil.copy2(source, res)
             shutil.copy2(WII / "LICENSE", res / "Wii-Recomp-LICENSE.txt")
             shutil.copy2(WII / "CREDITS.md", res / "Wii-Recomp-CREDITS.md")
@@ -728,6 +828,11 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
             binary = mac / "wiiu-native"
             settings = (fast_launch_settings(fast_digest, compatibility=compatibility,
                                              profile=title_config or fast_profile) if fast_digest else "")
+            if release:
+                if release["title_id"] and title_save_key(release["title_id"]) != code:
+                    raise ValueError("Wii U release does not match save directory")
+                (res / "release.json").write_text(json.dumps(release, indent=2) + "\n")
+                settings = locale_settings(release) + "\n" + settings
             launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
             profile_settings = ""
             if title_config is not None:
@@ -736,7 +841,8 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                 config_name = bundled_config.name
                 profile_digest = bundled_target(title_config)["sha256"]
                 splash = is_splash_profile(title_config)
-                preset = "color-splash-fast" if splash else "tphd"
+                variant = packaged_variant(title_config)
+                preset = variant.fast_preset if fast_digest and variant.fast_preset else variant.preset
                 profile_settings = f'''if [[ "${{NWIIU_PROFILE+x}}" != x ]]; then
     export NWIIU_PROFILE={preset}
 fi
@@ -746,7 +852,7 @@ fi
 export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_digest}}}"'''
                 if splash:
                     profile_settings += "\n" + SPLASH_SETTINGS
-                    if source.suffix.lower() != ".wua":
+                    if not release and source.suffix.lower() != ".wua":
                         if sha256(source) != profile_digest:
                             raise ValueError("Color Splash RPX changed while building")
                         (res / "rpx.sha256").write_text(profile_digest + "\n")
@@ -757,15 +863,22 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
             if source.suffix.lower() == ".wua":
                 # Pin even implicit selections. The archive reader rejects a missing
                 # base layer instead of picking another title at the same path.
-                layer = selected_layer(source)
-                if layer != identity or title_save_key(layer[:16]) != code:
+                if release:
+                    selected, meta, digest = native_archive.inspect(archive_tool(), source)
+                    if digest != release["rpx_sha256"] or any(
+                            release[k] != v for k, v in asdict(meta).items()):
+                        raise ValueError("WUA release changed while building")
+                else:
+                    selected = native_archive.layers(archive_tool(), source)
+                    digest = ""
+                if (selected[0] != identity or title_save_key(selected[0][:16]) != code
+                        or (wua_layers and selected != wua_layers)):
                     raise ValueError("WUA title changed while building")
-                for key, value in (("NWIIU_WUA_TITLE", layer),
-                                   ("NWIIU_WUA_RPX", os.getenv("NWIIU_WUA_RPX", ""))):
+                for key, value in native_archive.settings(selected, digest).items():
                     if "\n" in value or "\r" in value:
                         raise ValueError(f"Invalid newline in {key}")
                     (res / key).write_text(value + "\n")
-            elif code.startswith("title-"):
+            elif not release and code.startswith("title-"):
                 if identity is not None:
                     source_digest = sha256(source.resolve())
                     metadata = rpx_metadata(source.resolve(), source_digest, strict=True)
@@ -785,6 +898,16 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
                     if metadata is not None:
                         (res / "meta.sha256").write_text(metadata[1] + "\n")
                         (res / "meta.source").write_text(metadata[2] + "\n")
+            if release and source.suffix.lower() != ".wua":
+                if sha256(source) != release["rpx_sha256"]:
+                    raise ValueError("Wii U executable changed while building")
+                (res / "rpx.sha256").write_text(release["rpx_sha256"] + "\n")
+                if (metadata_stamps(source) != release["xml"]
+                        or (identity_path and release["xml"].get(identity_path) != identity)):
+                    raise ValueError("Wii U metadata changed while building")
+                # Pin both XML files, including their absence on metadata-free inputs.
+                for xml, stamp in release["xml"].items():
+                    (res / (xml + ".sha256")).write_text(stamp + "\n")
         shutil.copy2(runner, binary)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
@@ -838,6 +961,8 @@ def wii(source, args, brew):
                 with locked(BUILD / "wii"):
                     run([sys.executable, tools / "extract_disc.py", source, "--into", disc], env=env)
         code = disc_id(disc)
+        release = wii_release(disc)
+        report_disc(release)
         run([sys.executable, tools / "add_game.py", disc, "--jobs", str(args.jobs)],
             cwd=work, env=env)
         image = work / "games" / (code + ".wrd")
@@ -845,7 +970,7 @@ def wii(source, args, brew):
         if not image.is_file() or not runner.is_file():
             raise ValueError("Wii backend did not produce both the runner and packed disc")
         if args.app:
-            return package(args.app, "wii", code, runner, image, brew, args.sideways)
+            return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release)
         print(f"Wii runner: {runner}")
         return image
 
@@ -869,6 +994,9 @@ def main():
                         help="opt in to ThinLTO for Wii U targets")
     parser.add_argument("--only-functions", type=Path, help="Wii U partial build from a list of guest addresses")
     parser.add_argument("--config", type=Path, help="Wii U TOML profile")
+    parser.add_argument("--system-region", choices=CONSOLES, help="Wii U console default (game profile stays automatic)")
+    parser.add_argument("--language", choices=LANGUAGES, help="Wii U console language default")
+    parser.add_argument("--country-id", type=int, help="Wii U console country default (1-255)")
     parser.add_argument("--jobs", type=int, default=5)
     parser.add_argument("--app", type=Path, help="new local macOS app to create")
     parser.add_argument("--sideways", action="store_true", help="start a new Wii app profile with a sideways remote")
@@ -876,6 +1004,11 @@ def main():
     os.umask(0o077)
     try:
         platform, source = identify(args.input.expanduser().resolve(strict=True))
+        if args.country_id is not None and not 1 <= args.country_id <= 255:
+            parser.error("--country-id must be between 1 and 255")
+        if args.system_region or args.language or args.country_id:
+            if platform == "wii" or not (args.app or args.inspect):
+                parser.error("Wii U console settings require a Wii U input and --app or --inspect")
         view = None
         if args.update:
             if platform != "wiiu" or source.suffix.lower() != ".rpx":
@@ -889,15 +1022,25 @@ def main():
             print(f"Update v{view.version} over title {view.title}", flush=True)
         print(f"{platform} builder selected for {source}", flush=True)
         if args.inspect:
-            if platform == "wiiu" and source.suffix.lower() == ".wua":
-                print("WUA footer recognized. The build selects the profile from the archived RPX.")
-            elif platform == "wiiu":
+            if platform == "wii":
+                report_disc(wii_release(source))
+                return
+            if source.suffix.lower() == ".wua":
+                tool = Path(os.getenv("WUA_TOOL") or archive_tool())
+                if not tool.is_file():
+                    print("WUA footer recognized. Set WUA_TOOL to a built nwiiu_wua to inspect "
+                          "release metadata without compiling.")
+                    return
+                layers, meta, digest = native_archive.inspect(tool, source)
+                print("Archive layers", *layers)
+            else:
                 digest = sha256(source)
-                metadata = None if view else rpx_metadata(source, digest)
-                title_id = view.title if view else (metadata[0] if metadata else None)
-                profile = wiiu_profile(digest, args.config, title_id)
-                compat = profile.resolve() == MP10.resolve() and args.only_functions is None
-                print(f"Profile {profile.name}, runtime {'MP10' if compat else 'shared'}")
+                if not view:
+                    rpx_metadata(source, digest)  # Reject standalone update-only inputs.
+                meta = view.metadata if view else folder_metadata(source, strict=False)
+            selection = with_console_defaults(select_release(digest, meta, args.config), args)
+            describe_release(selection, meta, digest,
+                             selection.profile == MP10 and args.only_functions is None)
             return
         if args.jobs < 1 or (args.sideways and not args.app):
             parser.error("Use positive --jobs and supply --app with --sideways")
@@ -919,35 +1062,38 @@ def main():
         if platform == "wii":
             result = wii(source, args, brew)
         else:
+            layers = None
             if source.suffix.lower() == ".wua":
-                executable, identity = resolve_wua(
+                executable, layers, meta, digest = resolve_wua(
                     source, args.config, args.jobs, brew, args.only_functions)
-                title_id = identity[:16]
-                identity_path = None
-                digest = sha256(executable)
+                identity, identity_path = layers[0], None
             else:
                 executable = source
                 digest = sha256(executable)
+                before = metadata_stamps(executable)
                 metadata = rpx_metadata(executable, digest, strict=bool(args.app))
-                title_id = metadata[0] if metadata else None
-                identity_path = metadata[2] if metadata else None
-                if args.app:
-                    identity = metadata[1] if metadata else None
-            selected_config = wiiu_profile(digest, args.config, title_id)
+                identity, identity_path = metadata[1:] if metadata else (None, None)
+                meta = view.metadata if view else folder_metadata(source, strict=True)
+            selection = with_console_defaults(select_release(digest, meta, args.config), args)
+            selected_config, title_id = selection.profile, selection.title_id
+            mp10 = args.only_functions is None and selected_config == MP10
+            key = describe_release(selection, meta, digest, mp10)
+            release = release_record(selection, meta, digest, source)
+            if not layers and release["xml"] != before:
+                raise ValueError("Wii U metadata changed during inspection")
             result = wiiu(executable, selected_config, args.jobs, brew, args.only_functions,
                           fast=args.wiiu_fast, train=args.wiiu_train,
                           profile=args.wiiu_profile, thin=args.wiiu_thinlto,
                           title_id=title_id, edge_sources=args.edge_sources,
                           edge_profile=args.edge_profile)
             if args.app:
-                key = wiiu_save_key(digest, title_id, selected_config)
                 if key != digest[:20]:
                     print(f"Default Wii U user folder: WiiU/{key}. Existing hash-based saves "
                           "stay in place. Set NWIIU_USER_DIR to select an existing user folder.")
-                mp10 = args.only_functions is None and selected_config.resolve() == MP10.resolve()
-                bundled = is_tphd_profile(selected_config) or is_splash_profile(selected_config)
+                variant = packaged_variant(selected_config)
+                bundled = variant and variant.preset
                 result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
-                                 identity_path=identity_path,
+                                 identity_path=identity_path, release=release, wua_layers=layers,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
                                  fast_profile=selected_config,
                                  title_config=selected_config if bundled else None)

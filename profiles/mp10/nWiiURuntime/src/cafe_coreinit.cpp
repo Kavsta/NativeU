@@ -2,8 +2,7 @@
 #include "runtime/cafe_capture_policy.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_cores.h"
-#include "runtime/cafe_country.h"
-#include "runtime/cafe_sysapp.h"
+#include "runtime/cafe_locale.h"
 #include "runtime/cafe_time.h"
 #include "runtime/cafe_mp_tasks.h"
 #include "runtime/env_cache.h"
@@ -16,7 +15,6 @@
 #include <atomic>
 #include <array>
 #include <bit>
-#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -137,53 +135,6 @@ CafeCalendarTime cafe_calendar_time_from_ticks(int64_t ticks) {
         static_cast<int32_t>(elapsed_microseconds % 1000)};
 }
 
-uint32_t read_title_region(const std::filesystem::path& title_root) {
-    constexpr uint32_t europe = 0x04;
-    constexpr std::array supported{europe, 0x02u, 0x01u, 0x10u, 0x20u, 0x40u};
-    if (title_root.empty()) {
-        return europe;
-    }
-    std::ifstream metadata(title_root / "meta/meta.xml",
-                           std::ios::binary | std::ios::ate);
-    const auto size = metadata.tellg();
-    if (size <= 0 || size > 512 * 1024) {
-        return europe;
-    }
-    std::string xml(static_cast<size_t>(size), '\0');
-    metadata.seekg(0);
-    if (!metadata.read(xml.data(), static_cast<std::streamsize>(xml.size()))) {
-        return europe;
-    }
-
-    auto tag = xml.find("<region ");
-    if (tag == std::string::npos) {
-        tag = xml.find("<region>");
-    }
-    const auto first = xml.find('>', tag);
-    const auto last = xml.find("</region>", first);
-    if (first == std::string::npos || last == std::string::npos) {
-        return europe;
-    }
-    const auto digits_begin = xml.find_first_not_of(" \r\n\t", first + 1);
-    if (digits_begin == std::string::npos || digits_begin >= last) {
-        return europe;
-    }
-    const auto digits_end = xml.find_last_not_of(" \r\n\t", last - 1) + 1;
-    uint32_t mask = 0;
-    const auto [end, error] = std::from_chars(
-        xml.data() + digits_begin, xml.data() + digits_end, mask, 16);
-    if (error != std::errc{} || end != xml.data() + digits_end) {
-        return europe;
-    }
-    for (const uint32_t candidate : supported) {
-        if ((mask & candidate) != 0) {
-            return candidate;
-        }
-    }
-    return europe;
-}
-
-
 template <size_t Size>
 bool guest_string_equals(GuestMemory& memory, uint32_t address,
                          const char (&expected)[Size], uint32_t pc) {
@@ -224,7 +175,6 @@ CafeCoreinit::CafeCoreinit(
         !std::getenv("NWIIU_MATRIX_TRACE") && !std::getenv("NWIIU_COLOR_TABLE_TRACE");
     const char* wait_abi = std::getenv("NWIIU_WAIT_TIMEOUT_ABI");
     wait_timeout_abi_ = wait_abi == nullptr || std::string_view(wait_abi) != "0";
-    system_region_ = read_title_region(title_root);
     if (!title_root.empty()) {
         title_code_ = title_root / "code";
     }
@@ -2416,7 +2366,7 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
     return HleAction::return_to_lr;
 }
 
-void CafeCoreinit::register_handlers(CafeRuntime& runtime) {
+void CafeCoreinit::register_handlers(CafeRuntime& runtime, CafeLocale locale) {
 runtime.register_handler(
     "coreinit", "MCP_Open",
     [](CPUContext& cpu, GuestMemory&) {
@@ -2435,16 +2385,16 @@ image_.imports.try_emplace(
         });
     runtime.register_handler(
         "sysapp", "_SYSGetSystemApplicationTitleId",
-        [this](CPUContext& cpu, GuestMemory&) {
+        [locale](CPUContext& cpu, GuestMemory&) {
             const uint64_t title =
-                cafe_system_application_title_id(cpu.gpr[3], system_region_);
+                cafe_system_application_title_id(cpu.gpr[3], locale.region);
             cpu.gpr[3] = static_cast<uint32_t>(title >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(title);
             return HleAction::return_to_lr;
         });
 runtime.register_handler(
     "coreinit", "MCP_GetSysProdSettings",
-    [this](CPUContext& cpu, GuestMemory& memory) {
+    [locale](CPUContext& cpu, GuestMemory& memory) {
         constexpr uint32_t settings_size = 0x46;
         const uint32_t output = cpu.gpr[4];
 
@@ -2460,11 +2410,11 @@ runtime.register_handler(
             memory.write8(output + i, 0, cpu.pc);
         }
 
-        memory.write32(output + 0x00, system_region_, cpu.pc);
-        memory.write32(output + 0x08, system_region_, cpu.pc);
+        memory.write32(output + 0x00, locale.region, cpu.pc);
+        memory.write32(output + 0x08, locale.region, cpu.pc);
 
         const std::string_view video_standard =
-            system_region_ == 0x04 ? "PAL" : "NTSC";
+            locale.region == 0x04 ? "PAL" : "NTSC";
         for (size_t index = 0; index < video_standard.size(); ++index) {
             memory.write8(output + 0x10 + static_cast<uint32_t>(index),
                           static_cast<uint8_t>(video_standard[index]), cpu.pc);
@@ -2915,7 +2865,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "coreinit", "UCReadSysConfig",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [locale](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t setting_size = 0x54;
             constexpr char language_key[] = "cafe.language";
             constexpr char country_key[] = "cafe.cntry_reg";
@@ -2973,10 +2923,9 @@ runtime.register_handler(
                     memory.read32(setting + 0x50, cpu.pc);
                 memory.write32(setting + 0x48, 0, cpu.pc);
                 if (is_language) {
-                    memory.write32(output, 1, cpu.pc);
+                    memory.write32(output, locale.language, cpu.pc);
                 } else if (matches(setting, country_key, sizeof(country_key))) {
-                    memory.write32(output, cafe_country_id(std::getenv("NWIIU_COUNTRY_ID")),
-                                   cpu.pc);
+                    memory.write32(output, locale.country, cpu.pc);
                 } else {
                     memory.write8(output, 0, cpu.pc);
                 }

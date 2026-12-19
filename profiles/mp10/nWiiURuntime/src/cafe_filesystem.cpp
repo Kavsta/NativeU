@@ -1,5 +1,6 @@
 #include "runtime/cafe_shared_path.h"
 #include "runtime/cafe_filesystem.h"
+#include "runtime/cafe_title_locale.h"
 #include "runtime/fs_read_bulk.h"
 #include "runtime/env_cache.h"
 
@@ -227,6 +228,9 @@ CafeFilesystem::CafeFilesystem(
         }
         content_root_ = canonical_root(title_root) / "content";
     }
+    const auto metadata = cafe_title_metadata(title_root, wua_.get());
+    locale_ = cafe_title_locale(metadata);
+    title_id_ = cafe_base_title_id(metadata);
     if (save_root) {
         save_root_ = canonical_root(*save_root);
         // Transactional saves are opt-in so older user roots keep their
@@ -495,31 +499,27 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     while (!relative.empty() && relative.front() == '/') {
         relative.remove_prefix(1);
     }
-    const auto resolve = [&](std::string_view name, int32_t& result) -> std::optional<ResolvedPath> {
+    const auto resolve = [&](std::string_view name) -> std::optional<ResolvedPath> {
         if (wua_) {
-            return resolve_wua(name, result);
+            return resolve_wua(name, detail);
         }
-        if (auto path = resolve_under(content_root_, name, allow_missing, result)) {
+        if (auto path = resolve_under(content_root_, name, allow_missing, detail)) {
             return ResolvedPath{std::move(*path), false};
         }
         return std::nullopt;
     };
-    // Color Splash's EU boot loader opens its language-prefixed BootBg path
-    // before adding the language and BFRES suffix. The runtime's configured
-    // UC language is English, so resolve that incomplete key to the matching
-    // English asset when the exact path is absent.
     try {
-        auto path = resolve(relative, detail);
-        if (!path && !allow_missing && detail == kErrorNotFound &&
-            relative.ends_with("EUR_")) {
-            std::string localized{relative};
-            localized += "en.bfres.lz";
-            path = resolve(localized, detail);
-            if (path && NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
-                std::fprintf(stderr,
-                             "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
-                             static_cast<int>(relative.size()),
-                             relative.data(), path->path.string().c_str());
+        auto path = resolve(relative);
+        if (!path && !allow_missing && detail == kErrorNotFound) {
+            const auto alias = cafe_localized_alias(title_id_, relative, locale_);
+            if (!alias.empty()) {
+                path = resolve(alias);
+                if (path && NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
+                                 static_cast<int>(relative.size()),
+                                 relative.data(), path->path.string().c_str());
+                }
             }
         }
         return path;

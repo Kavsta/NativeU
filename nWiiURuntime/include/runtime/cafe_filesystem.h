@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/cafe_locale.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/save_journal.h"
@@ -58,6 +59,8 @@ public:
 
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
+
+    CafeLocale locale() const { return locale_; }
 
     // True when the title root is a .wua archive served in place.
     bool wua_backed() const { return static_cast<bool>(wua_); }
@@ -175,6 +178,8 @@ private:
     GuestMemory& memory_;
     std::filesystem::path content_root_;
     std::shared_ptr<wua::Archive> wua_;
+    CafeLocale locale_;
+    uint64_t title_id_{};
     std::optional<std::filesystem::path> save_root_;
     std::unique_ptr<SaveJournal> save_journal_;
     bool fs_initialized_{};

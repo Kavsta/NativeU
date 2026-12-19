@@ -4,6 +4,7 @@
 #include "runtime/fs_read_bulk.h"
 #include "runtime/fs_read_ahead.h"
 #include "runtime/cafe_filesystem.h"
+#include "runtime/cafe_title_locale.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
 
@@ -66,9 +67,6 @@ constexpr std::string_view kLanguageDirectory =
     "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
 constexpr std::string_view kLanguageFile =
     "/vol/storage_mlc01/sys/title/0005001b/1005c000/content/language.txt";
-constexpr std::string_view kLanguageCodes =
-    "\"ja\",\n\"en\",\n\"fr\",\n\"de\",\n\"it\",\n\"es\",\n"
-    "\"zh\",\n\"ko\",\n\"nl\",\n\"pt\",\n\"ru\",\n\"zh\",\n";
 
 size_t copy_buffered_read(GuestMemory& memory, uint32_t destination,
                           const std::vector<uint8_t>& contents, uint64_t position,
@@ -257,6 +255,9 @@ CafeFilesystem::CafeFilesystem(
     if (!title_root.empty()) {
         titlecfg::set_title_root(content_root_.parent_path());
     }
+    const auto metadata = cafe_title_metadata(title_root, wua_.get());
+    locale_ = cafe_title_locale(metadata);
+    title_id_ = cafe_base_title_id(metadata);
     if (save_root) {
         save_root_ = canonical_root(*save_root);
         // Transactional saves are deliberately opt-in. Existing user roots
@@ -507,46 +508,34 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     while (!relative.empty() && relative.front() == '/') {
         relative.remove_prefix(1);
     }
-    if (wua_) {
-        auto found = resolve_wua(relative, detail);
-        // Same Color Splash EUR_ fallback as the folder backend below.
-        if (!found && detail == kErrorNotFound && relative.ends_with("EUR_")) {
-            std::string localized{relative};
-            localized += "en.bfres.lz";
-            int32_t localized_detail{};
-            found = resolve_wua(localized, localized_detail);
-            detail = found ? kErrorOk : localized_detail;
+    const auto resolve = [&](std::string_view name) -> std::optional<ResolvedPath> {
+        if (wua_) {
+            return resolve_wua(name, detail);
         }
-        return found;
-    }
-    auto path = resolve_under(content_root_, relative, allow_missing, detail);
-    // Color Splash's EU boot loader opens its language-prefixed BootBg path
-    // before adding the language and BFRES suffix. The runtime's configured
-    // UC language is English, so resolve that incomplete key to the matching
-    // English asset when the exact path is absent.
-    if (!path && !allow_missing && detail == kErrorNotFound &&
-        relative.ends_with("EUR_")) {
-        std::string localized{relative};
-        localized += "en.bfres.lz";
-        int32_t localized_detail{};
-        path = resolve_under(content_root_, localized, false,
-                             localized_detail);
-        if (path) {
-            detail = kErrorOk;
-            if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
-                std::fprintf(stderr,
-                             "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
-                             static_cast<int>(relative.size()),
-                             relative.data(), path->string().c_str());
+        if (auto path = resolve_under(content_root_, name, allow_missing, detail)) {
+            return ResolvedPath{std::move(*path), false};
+        }
+        return std::nullopt;
+    };
+    try {
+        auto path = resolve(relative);
+        if (!path && !allow_missing && detail == kErrorNotFound) {
+            const auto alias = cafe_localized_alias(title_id_, relative, locale_);
+            if (!alias.empty()) {
+                path = resolve(alias);
+                if (path && NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
+                                 static_cast<int>(relative.size()),
+                                 relative.data(), path->path.string().c_str());
+                }
             }
-        } else {
-            detail = localized_detail;
         }
-    }
-    if (!path) {
+        return path;
+    } catch (...) {
+        detail = kErrorInvalidPath;
         return std::nullopt;
     }
-    return ResolvedPath{*path, false};
 }
 
 std::optional<std::string> CafeFilesystem::wua_relative(

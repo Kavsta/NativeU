@@ -10,9 +10,11 @@ import tempfile
 import unicodedata
 
 if __package__:
-    from .wiiu_title_layer import read_layer
+    from .wiiu_title_layer import read_fields
+    from .wiiu_region import Metadata, merge_metadata
 else:
-    from wiiu_title_layer import read_layer
+    from wiiu_title_layer import read_fields
+    from wiiu_region import Metadata, merge_metadata
 
 
 def _contents(root):
@@ -90,6 +92,7 @@ class UpdateView:
     entries: dict[Path, Path | None]
     sources: tuple[Path, Path]
     source_fingerprint: str
+    metadata: Metadata
 
     @property
     def executable(self):
@@ -142,9 +145,10 @@ def select_update(base_rpx, updates):
             path = root / part
             if not path.is_file() or path.is_symlink() or path.parent.is_symlink():
                 raise ValueError(f"Missing or linked Wii U metadata: {path}")
-        return read_layer(root)
+        fields = read_fields(root, require_layer=True)
+        return fields[0], Metadata(*fields)
 
-    title, base_version = layer(base)
+    title, base_metadata = layer(base)
     if not title.startswith("00050000"):
         raise ValueError("Expected a base game before --update")
     choices = {}
@@ -155,14 +159,15 @@ def select_update(base_rpx, updates):
         folder = folder.resolve(strict=True)
         if not folder.is_dir():
             raise ValueError(f"Update folder is not a directory: {folder}")
-        update_id, version = layer(folder)
+        update_id, update_metadata = layer(folder)
+        version = update_metadata.version
         if update_id != "0005000e" + title[8:]:
             raise ValueError(f"Update {update_id} does not match base {title}")
-        if version < base_version or version in choices:
-            raise ValueError(f"Older or ambiguous update version {version} for {title}")
-        choices[version] = folder
+        if version in choices:
+            raise ValueError(f"Ambiguous update version {version} for {title}")
+        choices[version] = folder, merge_metadata(base_metadata, update_metadata)
     version = max(choices)
-    update = choices[version]
+    update, metadata = choices[version]
     base_files, update_files = dict(_contents(base)), dict(_contents(update))
     if not any(p.parts[0] == "content" and source is not None
                for p, source in base_files.items()):
@@ -189,4 +194,4 @@ def select_update(base_rpx, updates):
     sources = (base, update)
     source_fingerprint = _source_fingerprint((base_files, update_files))
     return UpdateView(title, version, base_rpx.relative_to(base), entries,
-                      sources, source_fingerprint)
+                      sources, source_fingerprint, metadata)

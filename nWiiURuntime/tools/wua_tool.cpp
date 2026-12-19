@@ -2,9 +2,12 @@
 // the runtime uses. Generic tool, no game content.
 //
 //   nwiiu_wua info   <file.wua>                 titles, layers, integrity hash
+//   nwiiu_wua layers <file.wua>                 base then optional update, one per line
+//   nwiiu_wua layer-cat <file.wua> <dir> <path> raw file from one layer, exit 3 if absent
 //   nwiiu_wua verify <file.wua>                 whole-archive SHA-256 check
 //   nwiiu_wua ls     <file.wua> [path]          merged (update over base) listing
 //   nwiiu_wua cat    <file.wua> <path>          file bytes to stdout
+//   nwiiu_wua rpx-sha256 <file.wua>            inspect the selected RPX without extraction
 //   nwiiu_wua extract-rpx <file.wua>           cache the selected RPX and print its path
 //   nwiiu_wua extract-code <file.wua>          cache the RPX, RPLs and metadata
 //   nwiiu_wua sha256 <file.wua> <title-dir>     "<sha256>  ./<rel>" per file of ONE
@@ -60,19 +63,16 @@ int fail(const std::string& message) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        return fail("usage: nwiiu_wua info|base-id|base-layer|verify|ls|cat|sha256|extract-rpx|extract-code <file.wua> [arg]");
+        return fail("usage: nwiiu_wua info|base-id|base-layer|layers|layer-cat|verify|ls|cat|sha256|rpx-sha256|extract-rpx|extract-code <file.wua> [arg]");
     }
     const std::string cmd = argv[1];
     const std::filesystem::path file = argv[2];
     std::string error;
-    if (cmd == "base-id" || cmd == "base-layer") {
-        const char* requested = std::getenv("NWIIU_WUA_TITLE");
-        auto archive = Archive::open(file, requested ? requested : "", &error);
-        if (!archive) return fail(error);
-        if (archive->layers().empty()) return fail("No title selected");
-        // The optional update is first, the selected base is last.
-        const auto& base = archive->layers().back();
-        std::cout << (cmd == "base-id" ? base.substr(0, 16) : base) << '\n';
+    if (cmd == "rpx-sha256") {
+        if (argc != 3) return fail("usage: nwiiu_wua rpx-sha256 <file.wua>");
+        const auto digest = nwii::runtime::wua::main_rpx_sha256(file, &error);
+        if (!digest) return fail(error);
+        std::cout << *digest << '\n';
         return 0;
     }
     if (cmd == "extract-rpx" || cmd == "extract-code") {
@@ -96,9 +96,20 @@ int main(int argc, char** argv) {
         return 0;
     }
     const std::string arg = argc > 3 ? argv[3] : "";
-    auto archive = Archive::open(file, cmd == "sha256" ? arg : "", &error, cmd != "sha256");
-    if (!archive) {
-        return fail(error);
+    const bool raw = cmd == "sha256" || cmd == "layer-cat";
+    if (cmd == "layer-cat" && (argc != 5 || arg.empty())) {
+        return fail("usage: nwiiu_wua layer-cat <file.wua> <title-dir> <path>");
+    }
+    const char* requested = std::getenv("NWIIU_WUA_TITLE");
+    auto archive = Archive::open(file, raw ? arg : (requested ? requested : ""), &error, !raw);
+    if (!archive) return fail(error);
+    if (cmd == "base-id" || cmd == "base-layer" || cmd == "layers") {
+        // Internally layers are in lookup order, update before base.
+        const auto& layers = archive->layers();
+        const auto& base = layers.back();
+        std::cout << (cmd == "base-id" ? base.substr(0, 16) : base) << '\n';
+        if (cmd == "layers" && layers.size() == 2) std::cout << layers.front() << '\n';
+        return 0;
     }
     if (cmd == "info") {
         std::cout << "file " << file.string() << " bytes " << std::filesystem::file_size(file) << '\n';
@@ -123,12 +134,16 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (cmd == "cat") {
-        const auto data = archive->read_all(arg);
-        if (!data) {
-            return fail("cannot read " + arg);
+    if (cmd == "cat" || cmd == "layer-cat") {
+        const std::string path = raw ? argv[4] : arg;
+        if (raw && !archive->find(path)) {
+            if (archive->read_errors()) return fail("cannot look up " + path);
+            return 3;
         }
-        std::fwrite(data->data(), 1, data->size(), stdout);
+        const auto data = archive->read_all(path);
+        if (!data || std::fwrite(data->data(), 1, data->size(), stdout) != data->size()) {
+            return fail("cannot read " + path);
+        }
         return 0;
     }
     if (cmd == "sha256") {

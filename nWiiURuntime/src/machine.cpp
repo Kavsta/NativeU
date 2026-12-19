@@ -77,7 +77,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     }
     coreinit_.attach_machine(*this);
     cafe_runtime_.attach_machine(*this);
-    coreinit_.register_handlers(cafe_runtime_);
+    coreinit_.register_handlers(cafe_runtime_, filesystem_.locale());
     filesystem_.register_handlers(cafe_runtime_);
     olv_.register_handlers(cafe_runtime_);
     nfp_.register_handlers(cafe_runtime_);

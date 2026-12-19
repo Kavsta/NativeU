@@ -52,16 +52,21 @@ class NativeBuildTest(unittest.TestCase):
             build.identify(self.file("bad.wua", bytes(160)))
         source = self.file("private/code/game.rpx", b"\x7fELF")
         digest = build.tomllib.loads(build.MP10.read_text())["target"]["sha256"]
+        layers = ("0005000010162D00_v0", "0005000e10162D00_v32")
+        metadata = build.regions.Metadata(layers[0][:16], version=32, base_version=0)
         for key, expected in [(digest, ["extract-rpx", "extract-code"]), ("0" * 64, ["extract-rpx"])]:
             with patch.object(build, "run"), patch.object(build, "sha256", return_value=key), \
-                 patch.object(build.subprocess, "check_output", side_effect=[
-                     "000500001234abcd_v32\n", *[f"{source}\n" for _ in expected]]) as invoke:
+                 patch.object(build.native_archive, "inspect", return_value=(layers, metadata, key)), \
+                 patch.object(build.subprocess, "check_output", return_value=f"{source}\n") as invoke:
                 self.assertEqual(build.resolve_wua(archive, None, 2, Path("/opt/homebrew")),
-                                 (source, "000500001234abcd_v32"))
+                                 (source, layers, metadata, key))
                 calls = invoke.call_args_list
-                self.assertEqual([c.args[0][1] for c in calls], ["base-layer", *expected])
-                for call in calls[1:]:
-                    self.assertEqual(call.kwargs["env"]["NWIIU_WUA_TITLE"], "000500001234abcd_v32")
+                self.assertEqual([c.args[0][1] for c in calls], expected)
+                for call in calls:
+                    env = call.kwargs["env"]
+                    self.assertEqual(env["NWIIU_WUA_TITLE"], layers[0])
+                    self.assertEqual(env["NWIIU_WUA_UPDATE"], layers[1])
+                    self.assertEqual(env["NWIIU_WUA_RPX_SHA256"], key)
 
     def test_wiiu_save_key(self):
         rpx = self.file("local/code/game.rpx", b"version one")
@@ -447,7 +452,12 @@ class NativeBuildTest(unittest.TestCase):
         data = self.root / "private data"
         app = self.root / "Splash Trial.app"
         target = dict(sha256=digest, title_id=title)
-        with patch.object(build, "splash_target", return_value=target), patch.object(build, "run"):
+        original = build.regions._bundled
+        def fixture_target(path):
+            variant, expected = original(path)
+            return variant, digest if path == build.COLOR_SPLASH else expected
+        with patch.object(build, "splash_target", return_value=target), patch.object(build, "run"), \
+             patch.object(build.regions, "_bundled", side_effect=fixture_target):
             self.assertEqual(build.rpx_metadata(source), (title, build.sha256(source.parent / "app.xml"), "app.xml"))
             config = build.wiiu_profile(digest, title_id=title)
             build.package(app, "wiiu", "title-" + title, runner, source, Path("/opt/homebrew"),

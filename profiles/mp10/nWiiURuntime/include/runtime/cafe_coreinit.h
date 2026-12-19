@@ -14,6 +14,7 @@
 
 namespace nwii::runtime {
 class CafeRuntime;
+struct CafeLocale;
 class Machine;
 
 class CafeCoreinit {
@@ -29,7 +30,7 @@ public:
 
     void attach_machine(Machine& machine);
     void preload_cafe_libs(const std::filesystem::path& directory);
-    void register_handlers(CafeRuntime& runtime);
+    void register_handlers(CafeRuntime& runtime, CafeLocale locale);
 
     uint32_t base_heap(uint32_t type, uint32_t pc = 0) const;
     uint32_t create_expanded_heap(uint32_t base, uint32_t size,
@@ -286,7 +287,6 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     std::map<uint32_t, SemaphoreState> semaphores_;
     uint64_t wait_sequence_{};
     bool home_button_menu_enabled_{true};
-    uint32_t system_region_{0x04};
     bool dim_enabled_{true};
     // ponytail: models the mask only; dispatch pending IRQs when devices emit
     // guest interrupts.

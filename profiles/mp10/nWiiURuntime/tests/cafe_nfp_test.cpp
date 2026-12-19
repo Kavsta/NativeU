@@ -196,6 +196,7 @@ int main() {
     test_real_library_state_values();
     test_mario_party_10_poll_yield("0005000010162D00");
     test_mario_party_10_poll_yield("0005000010162E00");
+    test_mario_party_10_poll_yield("0005000E10162D00");
     test_other_titles_do_not_get_poll_delay();
     test_nfp_registration_initializes_unsignaled_coreinit_events();
 }

@@ -42,6 +42,10 @@ The shared renderer uses RGBA8 placeholders for inactive color attachments. Olde
 
 An earlier integration build also completed a New Game preview through swap 1,880 without live compiles. A separate, completed-save Ruddy Road fixture verified selection, brown hammer card paint, flick and attack. That diagnostic run added six live translations and 24 pipelines and exposed duplicate warm records before the journal fix. Its cache and save were isolated and excluded from the catalog. The final build has not been verified through that entire battle, a full playthrough, a WUA launch, physical controller input or audible playback.
 
+### Regional settings check
+
+The EU v0 release opened the English title assets for a New Game preview through swap 1,880. The same app launched with `NWIIU_SYSTEM_LANGUAGE=2` opened the French assets and loaded a private Blue District checkpoint through swap 1,960. Both runs prepared all 1,337 first-visit pipelines with zero unresolved records and zero live compiles. The French run reused the English cache. Both runs were muted. These checks establish language switching within EU v0. US and Japanese editions still need independent verification. See [regional settings](../dual-native-build.md#regional-releases).
+
 ## Optional modules and attribution
 
 `NWIIU_CAFE_LIBS` points to a local directory of compatible Wii U RPL modules. They are linked in filename order. The game or a compatible bootstrap must acquire each module by name. Module loading alone does not convert US code patches or content packs for this EU executable. Leave the variable unset for normal play.

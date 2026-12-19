@@ -132,13 +132,13 @@ void check_title(const std::filesystem::path& title, bool archived, const std::s
     test::require(fs.call("FSCloseFile", {kClient, kCmd, handle, kAllErrors}) == 0,
                   "close content file");
 
-    test::require(fs.stat("/vol/content/Alias/EUR_en.bfres.lz") == 0 &&
+    test::require(fs.stat("/vol/content/Graphics/BootBg.EUR_en.bfres.lz") == 0 &&
                       fs.image.memory.read32(kStat + 0x10, 0) == sizeof(kBfresLz),
                   "explicit compressed paths expose raw bytes in stat");
-    test::require(fs.stat("/vol/content/Alias/EUR_") == 0 &&
+    test::require(fs.stat("/vol/content/Graphics/BootBg.EUR_") == 0 &&
                       fs.image.memory.read32(kStat + 0x10, 0) == 4,
                   "localized alias exposes decoded size");
-    const auto localized = fs.open("/vol/content/Alias/EUR_");
+    const auto localized = fs.open("/vol/content/Graphics/BootBg.EUR_");
     test::require(fs.call("FSReadFile", {kClient, kCmd, kBuffer, 1, 8, localized, 0, kAllErrors}) == 4 &&
                       fs.read_string(kBuffer, 4) == "FRES",
                   "localized alias reads decoded content");
@@ -179,19 +179,24 @@ int main() {
     const auto archive = tree.root / "title.wua";
     const auto big = wua_test::pattern(66000, 7);
     std::filesystem::create_directories(folder / "content/Common");
-    std::filesystem::create_directories(folder / "content/Alias");
+    std::filesystem::create_directories(folder / "content/Graphics");
     std::ofstream(folder / "content/Common/base.bin", std::ios::binary) << "base";
     std::ofstream(folder / "content/Common/big.bin", std::ios::binary) << big;
     std::ofstream(folder / "content/Common/update.bin", std::ios::binary) << "update";
-    std::ofstream(folder / "content/Alias/EUR_en.bfres.lz", std::ios::binary)
+    std::ofstream(folder / "content/Graphics/BootBg.EUR_en.bfres.lz", std::ios::binary)
         .write(kBfresLz, sizeof(kBfresLz));
+    std::filesystem::create_directories(folder / "meta");
+    const std::string metadata = "<menu><region>4</region><title_id>000500001F600B00</title_id></menu>";
+    std::ofstream(folder / "meta/meta.xml") << metadata;
     wua_test::build(archive, {
-        {"0005000010123456_v0/content/Alias/EUR_en.bfres.lz", {kBfresLz, sizeof(kBfresLz)}},
-        {"0005000010123456_v0/content/Common/base.bin", "base"},
-        {"0005000010123456_v0/content/Common/big.bin", "superseded"},
-        {"0005000e10123456_v1/content/Common/big.bin", big},
-        {"0005000e10123456_v1/content/Common/update.bin", "update"},
+        {"000500001f600b00_v0/meta/meta.xml", metadata},
+        {"000500001f600b00_v0/content/Graphics/BootBg.EUR_en.bfres.lz", {kBfresLz, sizeof(kBfresLz)}},
+        {"000500001f600b00_v0/content/Common/base.bin", "base"},
+        {"000500001f600b00_v0/content/Common/big.bin", "superseded"},
+        {"0005000e1f600b00_v1/content/Common/big.bin", big},
+        {"0005000e1f600b00_v1/content/Common/update.bin", "update"},
     });
+    unsetenv("NWIIU_SYSTEM_LANGUAGE");
     check_title(folder, false, big);
     check_title(archive, true, big);
 }

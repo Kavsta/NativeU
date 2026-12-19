@@ -18,6 +18,7 @@
 
 namespace nwii::runtime {
 class CafeRuntime;
+struct CafeLocale;
 class Machine;
 
 class CafeCoreinit {
@@ -63,7 +64,7 @@ public:
     // Returns guest function bindings by import slot for dispatch setup.
     std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
     HleAction release_cafe_library(CPUContext& cpu);
-    void register_handlers(CafeRuntime& runtime);
+    void register_handlers(CafeRuntime& runtime, CafeLocale locale);
     // tphd-hle: non-blocking OSSendMessage from the host (FS async results).
     // False when the queue is full. Faults on a queue that was never inited.
     bool post_message(uint32_t queue, uint32_t message, uint32_t pc);

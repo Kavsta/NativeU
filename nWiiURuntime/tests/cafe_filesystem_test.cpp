@@ -875,6 +875,53 @@ void test_bulk_read_multi_chunk() {
     test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
 }
 
+void test_title_locale() {
+    using nwii::runtime::cafe_locale;
+    const auto defaults = cafe_locale(0, nullptr, nullptr, nullptr);
+    test::require(defaults.region == 4 && defaults.language == 1 && defaults.country == 49,
+                  "missing metadata preserves the original defaults");
+    test::require(cafe_locale(7, nullptr, nullptr, nullptr).region == 4 &&
+                      cafe_locale(3, nullptr, nullptr, nullptr).region == 2,
+                  "multi-region metadata resolves to a single console");
+    const auto invalid = cafe_locale(1, "3", "12", "0");
+    test::require(invalid.region == 1 && invalid.language_code() == "ja" &&
+                      invalid.country == 49 && cafe_locale(1, "2", "3x", "65").language == 1 &&
+                      cafe_locale(1, "4", "11", nullptr).language_code() == "zh",
+                  "invalid locale overrides fall back independently");
+
+    TempTree tree;
+    std::filesystem::create_directories(tree.title / "meta");
+    const auto meta = tree.title / "meta/meta.xml";
+    const auto dir = tree.content / "Graphics/UI/Title";
+    std::filesystem::create_directories(dir);
+    TempTree::write(dir / "BootBg.EUR_en.bfres.lz", "English");
+    TempTree::write(dir / "BootBg.EUR_fr.bfres.lz", "French");
+    constexpr std::string_view path = "/vol/content/Graphics/UI/Title/BootBg.EUR_";
+    unsetenv("NWIIU_SYSTEM_REGION");
+    unsetenv("NWIIU_SYSTEM_LANGUAGE");
+    TempTree::write(meta, "<menu><region type=\"hexBinary\"> 00000002 </region></menu>");
+    Fixture other(tree.title, tree.save);
+    test::require(other.filesystem.locale().region == 2 &&
+                      !other.filesystem.resolve_content_path(path),
+                  "the region is read from metadata without aliasing another title's files");
+    TempTree::write(meta, "<menu><product_code>WUP-P-ABCJ</product_code></menu>");
+    Fixture hinted(tree.title, tree.save);
+    test::require(hinted.filesystem.locale().region == 1 &&
+                      hinted.filesystem.locale().language_code() == "ja",
+                  "a product hint chooses the default locale when region is missing");
+    TempTree::write(meta, "<menu><region>04</region><title_id>000500001F600B00</title_id></menu>");
+    setenv("NWIIU_SYSTEM_LANGUAGE", "2", 1);
+    Fixture localized(tree.title, tree.save);
+    unsetenv("NWIIU_SYSTEM_LANGUAGE");
+    test::require(localized.filesystem.locale().language_code() == "fr" &&
+                      localized.filesystem.resolve_content_path(path).value_or("").filename() ==
+                          "BootBg.EUR_fr.bfres.lz",
+                  "legacy asset aliases use the same per-launch locale as UC");
+    TempTree::write(dir / "BootBg.EUR_", "exact");
+    test::require(localized.filesystem.resolve_content_path(path).value_or("").filename() == "BootBg.EUR_",
+                  "exact names win before any language fallback");
+}
+
 void test_system_language_resource() {
     TempTree tree;
     Fixture fixture(tree.title, tree.save);
@@ -1086,6 +1133,7 @@ void test_wua_backend_matches_folder() {
 #endif
 
 int main() {
+    test_title_locale();
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
     test_private_system_content();

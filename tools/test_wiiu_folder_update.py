@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import native_build as builder
 import wiiu_folder_update
+from wiiu_region import read_metadata
 from wiiu_folder_update import select_update
 
 
@@ -72,10 +73,52 @@ class FolderUpdateTest(unittest.TestCase):
             builder.main()
         self.assertFalse(self.cache.exists())
 
+    def test_content_only_retains_effective_release_after_staging(self):
+        (self.patch / "code/Test.rpx").unlink()
+        for root in (self.base, self.patch):
+            menu = root / "meta/meta.xml"
+            menu.write_text(menu.read_text().replace(
+                "</menu>", "<product_code>WUP-P-ABCE</product_code><region>2</region></menu>"))
+        view = select_update(self.rpx, [self.patch])
+        output = view.stage(self.cache)
+        self.assertEqual(output.read_bytes(), self.rpx.read_bytes())
+        self.assertEqual(view.metadata.base_version, 16)
+        self.assertEqual(view.metadata.version, 288)
+        # The merged directory carries the update's menu and app XML. Its
+        # original base version is available only on the original selection.
+        effective = read_metadata(output.parent.parent, strict=True)
+        self.assertEqual(effective.title_id, view.metadata.title_id)
+        self.assertEqual(effective.version, view.metadata.version)
+        self.assertEqual(effective.region_mask, view.metadata.region_mask)
+        self.assertEqual(effective.product_code, view.metadata.product_code)
+        self.assertEqual(builder.rpx_identity(output, builder.sha256(output))[0],
+                         "title-" + view.metadata.title_id)
+        self.assertEqual(read_metadata(self.base, strict=True).version, 16)
+
     def test_inspect_does_not_treat_update_as_standalone_title(self):
         with patch.object(builder, "rpx_metadata", side_effect=AssertionError("bare patch")), \
              patch.object(sys, "argv", ["builder", str(self.base), "--update", str(self.patch), "--inspect"]):
             builder.main()
+
+    def test_region_aware_overlay(self):
+        menu = self.base / "meta/meta.xml"
+        patch = self.patch / "meta/meta.xml"
+        base_xml = menu.read_text()
+        patch_xml = patch.read_text()
+        product = "<product_code>WUP-P-TEST</product_code>"
+        menu.write_text(base_xml.replace("</menu>", product + "<region>00000006</region></menu>"))
+        # Updates often provide only one of these metadata fields.
+        patch.write_text(patch_xml.replace("</menu>", "<region>2</region></menu>"))
+        view = select_update(self.rpx, [self.patch])
+        self.assertEqual(view.metadata.title_id, view.title)
+        self.assertEqual(view.metadata.base_version, 16)
+        self.assertEqual(view.metadata.version, 288)
+        self.assertEqual(view.metadata.product_code, "WUP-P-TEST")
+        self.assertEqual(view.metadata.region_mask, 2)
+        for field in ("<region>1</region>", "<product_code>WUP-P-FAKE</product_code>"):
+            patch.write_text(patch_xml.replace("</menu>", field + "</menu>"))
+            with self.assertRaisesRegex(ValueError, "region mask|product code"):
+                select_update(self.rpx, [self.patch])
 
     def test_foreign_duplicate_older_or_incomplete(self):
         foreign = self.layer("foreign", "0005000e12340000", 32)
@@ -131,7 +174,7 @@ class FolderUpdateTest(unittest.TestCase):
     def test_inspect_uses_base_tphd_rpx_when_update_has_no_rpx(self):
         title = "000500001019e500"
         base = self.layer("tphd-base", title, 16)
-        update = self.layer("tphd-update", "0005000e1019e500", 32)
+        update = self.layer("tphd-update", "0005000e1019e500", 81)
         (update / "code/Test.rpx").unlink()
         digest = builder.profile_target(builder.TPHD_US)["sha256"]
         output = StringIO()

@@ -1,5 +1,7 @@
 # Environment gates (`NWIIU_*`)
 
+For automatic release detection, see [regional releases](dual-native-build.md#regional-releases). Wii U apps accept independent numeric overrides for `NWIIU_SYSTEM_REGION`, `NWIIU_SYSTEM_LANGUAGE` and `NWIIU_COUNTRY_ID`. These affect guest settings only. The app retains its original game profile and save directory.
+
 The runtime is configured with environment variables. Almost every gate is
 **default off** in code. `NWIIU_PROFILE=<name>` exports a game's recommended set
 before any gate is read; variables you set yourself are never overridden, so an

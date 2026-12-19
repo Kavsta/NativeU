@@ -31,7 +31,7 @@ python3 tools/native_build.py "/path/to/Wii U dump" --app "$HOME/Applications/My
 - **Wii** accepts RVZ, ISO, WBFS or an extracted disc. The app includes a packed copy of the disc.
 - **Wii U** accepts an extracted game folder, RPX or [decrypted WUA](docs/dual-native-build.md#wii-u-archives). Keep the original files at the same path. Check the [game list](docs/compatibility.md#wii-u) for any extra dependencies or profile settings.
 
-Use `--inspect` in place of `--app` and its path to check the input without compiling. Both platforms use local Homebrew libraries. Keep your game files, keys, generated code, saves and app bundles private.
+Use `--inspect` in place of `--app` and its path to check the [detected region, revision and save folder](docs/dual-native-build.md#regional-releases) without compiling. Both platforms use local Homebrew libraries. Keep your game files, keys, generated code, saves and app bundles private.
 
 ## Controls
 
