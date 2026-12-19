@@ -1,10 +1,32 @@
 # Splatoon USA v288 firing performance
 
-18 December 2026 · Wii U · Apple silicon · Offline tutorial and Inkopolis Plaza
+18–19 December 2026 · Wii U · Apple silicon · Offline tutorial and Inkopolis Plaza
 
-**Moving and firing remains the largest gameplay problem in the measured route.** Across five focused runs, 16.1% of moving-fire frames exceeded 25 ms, compared with 5.1% during sustained fire. The last Plaza replay averaged 29.97 FPS during both the crossing and the stationary view. These measurements cover short sections of the offline game. They do not establish sustained 60 FPS, battle performance or online compatibility.
+**Moving and firing remains the slowest part of the measured route.** The latest comparison reached 49.43 FPS during heavy moving fire. An earlier Plaza replay averaged 29.97 FPS during both the crossing and stationary windows. These short offline tests leave sustained 60 FPS, battle performance and online compatibility unverified.
 
-## Results
+## Moving fire and guest CPU time
+
+On 19 December, a trial changed how generated PowerPC code sets integer condition fields. It covered 48 of 6,187 generated files, selected from CPU profiles. The remaining files and host runtime were reused. The trial covered about 26% of sampled cycles in generated blocks. A short integer loop ran 2.4–5.3% faster in isolation. The game results were mixed.
+
+| Focused scene | Swaps | Earlier control | Trial | Repeat control |
+|---|---|---:|---:|---:|
+| Stationary firing | 3200–3799 | 51.98 FPS | 57.36 FPS | 59.35 FPS |
+| Walking | 3820–3912 | 59.78 FPS | 58.66 FPS | 59.92 FPS |
+| Camera turn | 3950–3979 | 57.83 FPS | 57.97 FPS | 59.71 FPS |
+| Moving and firing | 3980–4097 | 49.43 FPS | 49.43 FPS | 48.70 FPS |
+| Recovery | 4098–4187 | 56.87 FPS | 56.31 FPS | 54.62 FPS |
+| Moving-fire p95 / p99 | 3980–4097 | 32.06 / 33.73 ms | 32.99 / 33.47 ms | 33.13 / 33.68 ms |
+| Missed refreshes | 3980–4097 | 25 | 26 | 28 |
+
+All three runs used identical scripted input, private saves, muted dummy audio, 1.000 guest speed, 128-operation batches, split idle sleep and shader spans. Each prepared 5,629 pipelines and recorded zero live shader compilations. The earlier control regained focus at swap 1256, before the first scored window. The other two runs stayed focused throughout. In the three complete 30-frame draw-count samples within the moving-fire window, the trial submitted 112,716 draws and the repeat control submitted 112,653. Two other controls reached 56.56 and 59.93 FPS with fewer than 97,000 draws each. They are excluded from the table. The trial did not establish a consistent FPS improvement.
+
+A separate [frame timing capture](wiiu-frame-timing.md) covered all 118 heavy frames. Guest thread CPU time averaged **17.26 ms** per flip interval against a 16.68 ms budget. GPU work averaged **10.88 ms** and overlapped CPU execution. On 19 of 20 late frames the guest reached the swap already late. The fence wait averaged 0.16 ms. Across three profiles, normally scheduled late frames took 1.05–1.55 ms more guest CPU time from dispatch to swap issue than timely frames. This includes generated code and system handlers. Profiling runs are excluded from FPS comparisons.
+
+Two snapshot experiments were discarded. Reusing byte-checked geometry avoided about 6.4 MiB of writes per frame but raised capture time from 1.684 to 2.015 ms. Planning directly in command storage raised it from 1.680 to 1.747 ms. Both measurements include planning and index scans across swaps 3901–4200. Neither experiment is available in the runtime.
+
+## Earlier five-run comparison
+
+Across these five runs, 16.1% of moving-fire frames and 5.1% of sustained-fire frames exceeded 25 ms.
 
 The runs used scripted input, a focused window, isolated saves, muted dummy audio, a guest clock ratio of 1.000 and private copies of the same cache. Each prepared 5,629 pipelines. The firing runs recorded no live translations or pipeline builds. The [renderer settings and earlier benchmarks](wiiu-performance.md#focused-splatoon-benchmarks) give the baseline. These follow-up runs used parallel Metal shader stages and disabled batch pass alignment.
 
@@ -51,8 +73,6 @@ The four expensive Plaza records averaged 246.56 ms parallel versus 275.39 ms se
 
 ## Next experiments
 
-1. Reproduce the earlier moving-fire result under matched focus, thermal conditions, cache and command counts. Isolate the regression before changing shared defaults.
-2. Keep at least eight swaps of in-memory history. Separate guest thread CPU time from elapsed time at wake, display-list replay, swap selection, queue publication and the wait request. Measure diagnostic overhead and flush data after capture.
-3. Rank native PowerPC regions, GX2 imports and snapshot work by measured cost. Investigate contention or descheduling when wall time diverges from CPU time. Preserve immutable snapshots, resource lifetimes and display-list barriers.
-4. Check the 35 cases near the wait boundary for avoidable reporting or housekeeping. Preserve the guest clock, swap interval, grace settings, draw order and input timing.
-5. Test pass-boundary batching independently if rendering still limits the frame. Repeat both workload groups and check ink, projectiles, TV and GamePad output, and the Plaza crossing and stationary views.
+1. Count simulation updates, generated block visits and draw submissions per frame. Compare work counts and cost per call on timely and late frames with matching wake deadlines.
+2. Separate descriptor planning, index scanning and payload copying. Verify snapshot reads and ticket lifetimes before comparing performance.
+3. Repeat both workload groups in alternating order with the same warm cache and comparable host conditions. Check ink, projectiles, TV and GamePad output, then retest the Plaza crossing and stationary views.

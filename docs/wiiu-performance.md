@@ -33,6 +33,10 @@ On 17 December 2026, the USA v16 game with the extracted v288 update completed t
 
 #### Focused Splatoon benchmarks
 
+The [19 December CPU comparison](splatoon-firing.md#moving-fire-and-guest-cpu-time) measured **48.70–49.43 FPS** on the heavier moving-fire route. Two replays with the same input reached 56.56 and 59.93 FPS on a lighter route. Matching draw counts matters when comparing runs. The PowerPC comparison change has no demonstrated game-wide speedup.
+
+For developer measurements, see [native execution and profile-guided builds](wiiu-cpu-architecture.md) and [guest, renderer and GPU timing](wiiu-frame-timing.md). Keep profiling disabled during final FPS runs.
+
 The [five-run follow-up](splatoon-firing.md) documents the moving-fire regression, refresh timing and remaining work. The following table preserves the original comparison.
 
 In the earlier 18 December 2026 comparison, the shared runtime averaged **57.76 FPS** during the balloon lesson’s firing sequence and **29.92 FPS** in the stationary Plaza view. These short offline tests used experimental settings. Sustained 60 FPS gameplay remains unverified.

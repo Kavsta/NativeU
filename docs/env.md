@@ -508,6 +508,8 @@ transition warmup. These modes are not a shipping performance fix.
 
 ## Comparing guest dispatch and draw submission
 
+See [native execution experiments](wiiu-cpu-architecture.md) for profile collection, training, integer memory regions, paired transfers and filesystem read-ahead. The [frame timing guide](wiiu-frame-timing.md) covers timeline capture, Metal measurements and optional GX2 replay, texture and snapshot switches. Changing a code generation switch requires regenerating the affected files. Use a separate output app for trials.
+
 For generated native blocks, `NWIIU_NATIVE_CHAIN=2` allows direct entry at
 the start of dispatch as well as on eligible successors. Rebuild the generated
 runner to include the runtime changes. Trace mode, patches or an insufficient

@@ -2,7 +2,7 @@
 
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 
-[Build guide](docs/dual-native-build.md) · [Game compatibility](docs/compatibility.md) · [Controls](#controls) · [Saves](docs/dual-native-build.md#build-output-and-saves) · [Performance](docs/wiiu-performance.md)
+[Build guide](docs/dual-native-build.md) · [Game compatibility](docs/compatibility.md) · [Controls](#controls) · [Saves](docs/dual-native-build.md#build-output-and-saves) · [Performance](docs/wiiu-performance.md) · [Developer profiling](docs/wiiu-frame-timing.md)
 
 ## Compatibility
 
@@ -12,7 +12,7 @@ Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in *
 
 [Twilight Princess HD USA v81](docs/games/tphd-bringup.md) is playable through the opening route to Ordon Spring. The game targets 30 FPS. The list covers tested revisions, known issues and games that still stop at startup. Full playthroughs remain unverified.
 
-[Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) cleared the offline tutorial and Inkopolis News with experimental Metal settings. A separate launch restored control in Inkopolis Plaza from a save. [Five focused tutorial runs](docs/splatoon-firing.md) averaged 54.31–59.45 FPS during sustained fire and 48.65–53.66 FPS while moving and firing. The latest Plaza run averaged 29.97 FPS. Visual issues, frame drops and loading hitches remain.
+[Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) cleared the offline tutorial and Inkopolis News with experimental Metal settings. A separate launch restored control in Inkopolis Plaza from a save. In the [latest focused comparison](docs/splatoon-firing.md#moving-fire-and-guest-cpu-time), the heavier moving-fire sequence ran at **48.70–49.43 FPS**. An earlier Plaza run averaged **29.97 FPS**. Visual defects, frame drops and loading hitches remain.
 
 For **Paper Mario: Color Splash**, use the dedicated [SplashComp project](https://github.com/Kavsta/SplashComp).
 
