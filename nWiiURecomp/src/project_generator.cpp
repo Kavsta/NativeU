@@ -715,6 +715,15 @@ ProjectSummary generate_native_project(
     if (options.blocks_per_shard == 0) {
         throw std::invalid_argument("blocks_per_shard must be positive");
     }
+    const bool train = !options.edge_sources.empty();
+    const bool fuse = !options.hot_successors.empty();
+    if (train && fuse)
+        throw std::invalid_argument("edge training and fusion require separate builds");
+    if ((train || fuse) &&
+        (!options.chain_blocks || !options.batch_accounting || options.interpreter_only))
+        throw std::invalid_argument("edge training and fusion require chained, batched native blocks");
+    if (options.hot_successors.size() > 4096)
+        throw std::invalid_argument("too many trace entries (maximum 4096)");
     const size_t blocks_per_shard = options.blocks_per_shard;
     if (output_directory.empty() || output_directory.filename().empty()) {
         throw std::invalid_argument("output directory must name a directory");
@@ -772,6 +781,50 @@ ProjectSummary generate_native_project(
         }
     }
 
+    uint64_t instrumented = 0, fused = 0;
+    if (train) {
+        block_options.edge_sources = options.edge_sources;
+        for (const auto& entry : execution_image.imports)
+            block_options.import_targets.insert(entry.first);
+        if (options.only_functions) {
+            for (const auto& entry : analysis.functions)
+                for (const auto& block : entry.second.basic_blocks)
+                    if (!block_options.chain_targets.contains(block.start) &&
+                        !hook_addresses.contains(block.start) &&
+                        !execution_image.imports.contains(block.start))
+                        block_options.interpreter_targets.insert(block.start);
+        }
+    }
+    if (fuse) {
+        // Predecode only the selected PCs, before emitting any shard. This
+        // keeps both forward and backward cross-shard edges available.
+        block_options.hot_successors = options.hot_successors;
+        std::set<uint32_t> selected, relocations;
+        for (const auto& [pc, target] : options.hot_successors) {
+            selected.insert(pc);
+            selected.insert(target);
+        }
+        for (const auto& relocation : image.relocations)
+            relocations.insert(relocation.source_address);
+        for (const auto& block : blocks) {
+            if (!selected.contains(block.start) || block.instruction_count > 16 ||
+                !block_options.chain_targets.contains(block.start)) continue;
+            const auto hook = hook_addresses.lower_bound(block.start);
+            const auto relocation = relocations.lower_bound(block.start);
+            const auto imported = execution_image.imports.lower_bound(block.start);
+            const auto override = execution_image.branch_overrides.lower_bound(block.start);
+            if ((hook != hook_addresses.end() && *hook < block.end) ||
+                (relocation != relocations.end() && *relocation < block.end) ||
+                (imported != execution_image.imports.end() && imported->first < block.end) ||
+                (override != execution_image.branch_overrides.end() && override->first < block.end))
+                continue;
+            block_options.trace_blocks.emplace(block.start,
+                extract_instructions(image, execution_image.memory, block));
+        }
+        for (const auto& edge : options.hot_successors)
+            fused += can_fuse_trace(edge.first, block_options);
+    }
+
     // --interpreter-only: no block is translated (all of them stay with the
     // interpreter); hook addresses all stay covered because no recompiled
     // block can run through them.
@@ -822,6 +875,7 @@ ProjectSummary generate_native_project(
                                              block_options)
                      : generate_native_block(symbol, block.start,
                                              instructions, overrides)});
+            if (train && options.edge_sources.contains(block.start)) ++instrumented;
             instruction_count += block.instruction_count;
         } catch (const std::exception& error) {
             diagnostics.emplace_back(block.start, error.what());
@@ -975,6 +1029,8 @@ ProjectSummary generate_native_project(
 
     ProjectSummary summary;
     summary.block_count = translated.size();
+    summary.instrumented_entries = instrumented;
+    summary.fused_entries = fused;
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;
     summary.uncovered_hooks = std::move(uncovered_hooks);

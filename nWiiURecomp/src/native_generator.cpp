@@ -3,11 +3,13 @@
 #include "nwiiu/recomp/native_generator.h"
 #include "nwiiu/recomp/paired_codegen.h"
 #include "nwiiu/recomp/region_codegen.h"
+#include "nwiiu/recomp/trace_codegen.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -463,11 +465,30 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
     throw std::invalid_argument("unsupported PowerPC instruction");
 }
 
+// Limit extra code to blocks with at least four ordinary two-lane transfers.
+// Existing dense loads, regions and their scalar fallbacks take precedence.
+std::vector<size_t> pair_span_indices(std::span<const uint32_t> code, bool paired,
+                                      const std::vector<NativeRegion>& regions) {
+    const char* setting = std::getenv("NWIIU_PAIR_SPANS");
+    if (!setting || std::string_view(setting) != "1" || code.size() < 4) return {};
+    std::vector<size_t> sites;
+    for (size_t i = 0; i < code.size(); ++i) {
+        const PpcInstruction op{code[i]};
+        if ((op.opcode() != 60 && (op.opcode() != 56 || paired)) ||
+            op.ps_w() || op.ps_i() != 0) continue;
+        if (std::none_of(regions.begin(), regions.end(), [i](const auto& r) {
+                return r.first <= i && i < r.end;
+            })) sites.push_back(i);
+    }
+    if (sites.size() < 4) sites.clear();
+    return sites;
+}
+
 void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
-                      bool batch_accounting = false) {
+                      bool batch_accounting = false, bool pair_span = false) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
@@ -496,6 +517,12 @@ void emit_instruction(std::ostringstream& output, bool paired,
         throw std::invalid_argument("branch must terminate function");
     }
 
+    if (pair_span) {
+        output << "    nwii::runtime::ppc::pair_span<" << opcode << ">(cpu, memory, "
+               << instruction.rt() << ", " << instruction.ra() << ", "
+               << instruction.ps_displacement() << ");\n";
+        return;
+    }
     switch (opcode) {
     case 4:
         if (xo == 528 || xo == 560 || xo == 592 || xo == 624) {
@@ -1202,6 +1229,26 @@ std::vector<uint32_t> chain_successors(
     return result;
 }
 
+// Reconstruct the actual condition from post-branch CTR and unchanged CR.
+// Comparing cpu.pc with fallthrough alone loses taken-to-next-instruction.
+void emit_outcome(std::ostream& out, PpcInstruction last) {
+    const bool indirect = last.is_branch_to_lr() || last.is_branch_to_ctr();
+    out << "    using nwii::runtime::edges::Kind;\n"
+           "    const Kind outcome = ";
+    if (last.opcode() == 16 || indirect) {
+        if (!(last.bo() & 4))
+            out << "(cpu.ctr " << ((last.bo() & 2) ? "==" : "!=") << " 0) && ";
+        if (!(last.bo() & 16))
+            out << "((cpu.cr[" << last.bi() / 4 << "] & "
+                << (8 >> (last.bi() % 4)) << ") "
+                << ((last.bo() & 8) ? "!=" : "==") << " 0) && ";
+        out << "true ? " << (indirect ? "Kind::indirect" : "Kind::taken")
+            << " : Kind::fallthrough;\n";
+    } else {
+        out << (last.opcode() == 18 ? "Kind::direct" : "Kind::fallthrough") << ";\n";
+    }
+}
+
 std::string generate_native(
     std::string_view name, uint32_t start_address,
     std::span<const uint32_t> instructions,
@@ -1236,19 +1283,27 @@ std::string generate_native(
             }
         }
     }
+    const bool collect = options && options->edge_sources.contains(start_address);
+    auto plan = options && branch_overrides.empty()
+        ? trace::plan_for(start_address, *options) : trace::Plan{};
+    if (!plan.steps.empty() &&
+        !std::ranges::equal(instructions, options->trace_blocks.at(start_address)))
+        plan = {};
     std::optional<uint32_t> resume;
-    if (chain.size() == 1) {
+    if (!collect && chain.size() == 1) {
         resume = leaf_resume(start_address, instructions, chain.front(),
                              options->leaf_targets, options->chain_targets);
     }
-    const auto copy_edge = std::find(chain.begin(), chain.end(), start_address) != chain.end()
+    const auto copy_edge = !collect && std::find(chain.begin(), chain.end(), start_address) != chain.end()
         ? counted_copy_edge(instructions) : std::string{};
     const bool batch = options != nullptr && options->batch_accounting;
     const bool paired = use_paired_loads(instructions);
-    const auto regions = emit_native_regions()
-        ? native_regions(instructions) : std::vector<NativeRegion>{};
+    const auto regions = selected_native_regions(instructions);
     std::ostringstream output;
-    if (!regions.empty()) output << "#include \"runtime/ppc_region.h\"\n";
+    emit_region_includes(output, regions);
+    const auto spans = pair_span_indices(instructions, paired, regions);
+    if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
+    if (collect) output << "#include \"runtime/native_edges.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
@@ -1266,7 +1321,14 @@ std::string generate_native(
                    << "(nwii::runtime::CPUContext&, "
                       "nwii::runtime::GuestMemory&);\n";
         }
-        for (const uint32_t successor : chain) {
+        auto declarations = chain;
+        for (const auto& step : plan.steps)
+            for (uint32_t exit : step.exits)
+                if (options->chain_targets.contains(exit) &&
+                    std::find(declarations.begin(), declarations.end(), exit) ==
+                        declarations.end())
+                    declarations.push_back(exit);
+        for (const uint32_t successor : declarations) {
             output << "extern \"C\" void "
                    << options->chain_targets.at(successor).symbol
                    << "(nwii::runtime::CPUContext&, "
@@ -1280,6 +1342,12 @@ std::string generate_native(
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
+    if (!plan.steps.empty()) {
+        trace::emit(output, plan, *options, hex32,
+            [&](uint32_t word, uint32_t pc, bool last) {
+                emit_instruction(output, false, PpcInstruction{word}, pc, last, {}, true);
+            });
+    }
     if (batch) {
         output << "    try {\n";
     }
@@ -1289,7 +1357,8 @@ std::string generate_native(
         try {
             emit_instruction(output, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides, batch);
+                             branch_overrides, batch,
+                             std::binary_search(spans.begin(), spans.end(), index));
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
@@ -1304,8 +1373,11 @@ std::string generate_native(
         output << "    } catch (...) {\n"
                   "        nwii::runtime::batch_fault(cpu, "
                << hex32(start_address)
-               << ");\n"
-                  "        throw;\n"
+               << ");\n";
+        if (collect)
+            output << "        nwii::runtime::edges::hit(" << hex32(start_address)
+                   << ", cpu.pc, nwii::runtime::edges::Kind::fault);\n";
+        output << "        throw;\n"
                   "    }\n"
                   "    cpu.instruction_count += "
                << instructions.size() << ";\n";
@@ -1317,6 +1389,7 @@ std::string generate_native(
                                             sizeof(uint32_t)))
                << ";\n";
     }
+    if (collect) emit_outcome(output, terminator);
     if (!chain.empty()) {
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
@@ -1332,6 +1405,9 @@ std::string generate_native(
                             : " && nwii::runtime::chain_ok(cpu, ")
                    << hex32(successor)
                    << ", " << target.instruction_count << ")) {\n";
+            if (collect)
+                output << "            nwii::runtime::edges::hit(" << hex32(start_address)
+                       << ", cpu.pc, outcome);\n";
             if (successor == start_address && !copy_edge.empty())
                 output << "            " << copy_edge << "\n";
             if (resume) {
@@ -1349,10 +1425,40 @@ std::string generate_native(
         }
         output << "    }\n#endif\n";
     }
+    if (collect) {
+        output << "    Kind reason = Kind::dispatch_exit;\n";
+        for (uint32_t pc : chain) {
+            output << "    if (cpu.pc == " << hex32(pc) << ")\n"
+                      "        reason = cpu.instruction_count >= cpu.native_instruction_endpoint ||\n"
+                      "                 cpu.native_instruction_endpoint - cpu.instruction_count < "
+                   << options->chain_targets.at(pc).instruction_count
+                   << " ? Kind::budget : Kind::guard;\n";
+        }
+        for (auto pc : chain_successors(start_address, instructions, branch_overrides)) {
+            if (options->interpreter_targets.contains(pc))
+                output << "    if (cpu.pc == " << hex32(pc)
+                       << ") reason = Kind::interpreter;\n";
+            if (options->import_targets.contains(pc))
+                output << "    if (cpu.pc == " << hex32(pc)
+                       << ") reason = Kind::import_exit;\n";
+        }
+        for (auto [pc, destination] : branch_overrides) {
+            (void)pc;
+            if (options->import_targets.contains(destination))
+                output << "    if (cpu.pc == " << hex32(destination)
+                       << ") reason = Kind::import_exit;\n";
+        }
+        output << "    nwii::runtime::edges::hit(" << hex32(start_address)
+               << ", cpu.pc, outcome | reason);\n";
+    }
     output << "}\n";
     return output.str();
 }
 } // namespace
+
+bool can_fuse_trace(uint32_t start, const NativeBlockOptions& options) {
+    return !trace::plan_for(start, options).steps.empty();
+}
 
 std::string generate_native_block(
     std::string_view name, uint32_t start_address,

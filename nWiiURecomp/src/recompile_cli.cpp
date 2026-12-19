@@ -7,6 +7,7 @@
 #include "nwiiu/recomp/shader_corpus.h"
 #include "nwiiu/recomp/shader_identity.h"
 
+#include <charconv>
 #include <cstdio>
 #include <exception>
 #include <filesystem>
@@ -26,10 +27,11 @@ namespace {
 // --only-functions: one guest address per line (hex, optional 0x), the first
 // token of the line; blank lines and '#' comments are skipped. An
 // NWIIU_EXEC_PROFILE file ("PC COUNT" lines) is accepted as it is.
-std::set<uint32_t> read_address_list(const std::filesystem::path& path) {
+std::set<uint32_t> read_address_list(const std::filesystem::path& path,
+                                     std::string option = "--only-functions") {
     std::ifstream input(path);
     if (!input) {
-        throw std::runtime_error("cannot read --only-functions file: " + path.string());
+        throw std::runtime_error("cannot read " + option + " file: " + path.string());
     }
     std::set<uint32_t> addresses;
     std::string line;
@@ -50,12 +52,44 @@ std::set<uint32_t> read_address_list(const std::filesystem::path& path) {
             used = 0;
         }
         if (used != token.size() || value > 0xFFFFFFFFul) {
-            throw std::runtime_error("--only-functions " + path.string() + ":" +
+            throw std::runtime_error(option + " " + path.string() + ":" +
                                      std::to_string(number) + ": not a hex address: " + token);
         }
         addresses.insert(static_cast<uint32_t>(value));
     }
     return addresses;
+}
+
+// A plan from tools/native_edges.py belongs to one exact execution image.
+// Raw edge dumps, stale plans and conflicting choices must fail closed.
+std::map<uint32_t, uint32_t> read_successors(const std::filesystem::path& path,
+                                             const std::string& sha256) {
+    std::ifstream input(path);
+    std::string line;
+    if (!std::getline(input, line) || sha256.size() != 64 ||
+        line != "# RPX-SHA256 " + sha256)
+        throw std::runtime_error("--hot-successors missing or mismatched RPX digest");
+    std::map<uint32_t, uint32_t> result;
+    const auto parse = [](std::string_view token, uint32_t& pc) {
+        const char* end = token.data() + token.size();
+        const auto parsed = std::from_chars(token.data(), end, pc, 16);
+        return token.size() == 8 && parsed.ec == std::errc{} && parsed.ptr == end && !(pc & 3);
+    };
+    size_t number = 1;
+    while (std::getline(input, line)) {
+        ++number;
+        std::istringstream row(line);
+        std::string from, to, extra;
+        uint32_t source = 0, target = 0;
+        if (!(row >> from >> to) || (row >> extra) || !parse(from, source) ||
+            !parse(to, target) || !result.emplace(source, target).second ||
+            result.size() > 4096)
+            throw std::runtime_error("--hot-successors invalid or duplicate edge, or "
+                                     "plan too large, line " + std::to_string(number));
+    }
+    if (!input.eof() || result.empty())
+        throw std::runtime_error("--hot-successors empty or unreadable plan");
+    return result;
 }
 
 const char* shader_stage_name(Stage stage) {
@@ -176,7 +210,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> lean_guard;
     std::string tar_path;
     bool interpreter_only = false;
-    std::string_view only_functions_path;
+    std::string_view only_functions_path, edge_path, successor_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -204,6 +238,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             tar_path = std::string(arguments[index]);
         } else if (arguments[index] == "--interpreter-only") {
             interpreter_only = true;
+        } else if (arguments[index] == "--edge-sources" ||
+                   arguments[index] == "--hot-successors") {
+            auto& path = arguments[index] == "--edge-sources" ? edge_path : successor_path;
+            if (++index == arguments.size() || arguments[index].empty() || !path.empty()) {
+                positional.clear();
+                break;
+            }
+            path = arguments[index];
         } else if (arguments[index] == "--only-functions") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -220,6 +262,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
                  "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] "
+                 "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -251,6 +294,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                          "--chain-blocks\n");
         }
         const auto image = analyzer::load_rpx(positional[0], config.target);
+        if (!edge_path.empty()) {
+            project_options.edge_sources = read_address_list(std::filesystem::path(edge_path), "--edge-sources");
+            if (project_options.edge_sources.empty())
+                throw std::runtime_error("--edge-sources requires a nonempty PC list");
+        }
+        if (!successor_path.empty())
+            project_options.hot_successors = read_successors(
+                std::filesystem::path(successor_path), image.sha256);
         const auto analysis = analyzer::analyze(image);
         const auto summary =
             generate_native_project(image, analysis, positional[1], config,
@@ -278,6 +329,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");
+        if (!edge_path.empty())
+            text << " edge-sources=" << summary.instrumented_entries << '/'
+                 << project_options.edge_sources.size();
+        if (!successor_path.empty())
+            text << " fused-entries=" << summary.fused_entries << '/'
+                 << project_options.hot_successors.size();
         if (project_options.only_functions) {
             text << " only-functions=" << summary.functions_kept << '/'
                  << summary.functions_total;

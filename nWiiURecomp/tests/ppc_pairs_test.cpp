@@ -5,6 +5,8 @@
 #include "runtime/ppc_region.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/ppc_pairs.h"
+#include "runtime/ppc_pair_span.h"
+#include "runtime/batch_accounting.h"
 #include "test_support.h"
 
 #include <random>
@@ -205,6 +207,107 @@ void regions() {
     }
 }
 
+void pair_spans() {
+    using nwiiu::recomp::generate_native_block;
+    const std::vector<uint32_t> code{0xe0430000, 0xf0430008, 0xe0830008, 0xf0830010};
+    const auto emit = [](const auto& words) {
+        return generate_native_block("pairs", 0x2000000, words, {});
+    };
+    setenv("NWIIU_NATIVE_REGIONS", "0", 1);
+    setenv("NWIIU_PAIR_SPANS", "0", 1);
+    require(emit(code).find("pair_span") == std::string::npos, "opt-in only");
+    setenv("NWIIU_PAIR_SPANS", "1", 1);
+    const auto body = emit(code);
+    require(body.find("pair_span<56>") != std::string::npos &&
+            body.find("pair_span<60>") != std::string::npos, "load and store");
+    for (uint32_t other : {0xe0438000u, 0xf0431000u, 0xe4430000u, 0xf4430008u}) {
+        auto sparse = code;
+        sparse[0] = other;
+        require(emit(sparse).find("pair_span") == std::string::npos,
+                "single, quantized or updating op excluded");
+    }
+    setenv("NWIIU_NATIVE_REGIONS", "1", 1);
+    require(emit(code).find("pair_span") == std::string::npos,
+            "existing region and its scalar fallback stay unchanged");
+
+    for (auto mode : {GmemMode::fast, GmemMode::arena, GmemMode::legacy}) {
+        GuestMemory mem(mode);
+        mem.map(0x1000, 0x2000, {true, true, false});
+        mem.map(0x3000, 0x1000, {true, false, false});
+        mem.map(0x4000, 0x1000, {false, true, false});
+        mem.write64(0x1101, 0, 0);  // A never-written page is not resident yet.
+        require((mem.region_span<true, true>(0x1101, 8) != nullptr) ==
+                (mode == GmemMode::fast), "exercise fast path and fallback");
+        std::mt19937_64 rng(701);
+        for (int i = 0; i < 1024; ++i) {
+            const uint64_t bits = i == 0 ? 0x7f81234580000000ull :
+                                  i == 1 ? 0x00000001ff800000ull : rng();
+            const auto a = i % 2 ? 0x1ffdu : 0x1101u;
+            mem.write64(a, bits, 0);
+            CPUContext ref{}, got{};
+            ref.gpr[3] = got.gpr[3] = a + 8;
+            ref.pc = got.pc = 0x8000;
+            ppc::psq_l(ref, mem, 2, 3, false, 0, -8);
+            ppc::pair_span<56>(got, mem, 2, 3, -8);
+            require(ref.fpr == got.fpr && ref.pc == got.pc, "load bits and lane order");
+            ref.fpr[4] = got.fpr[4] = {rng(), rng()};
+            ppc::psq_st(ref, mem, 4, 3, false, 0, -8);
+            const auto stored = mem.read64(a, 0);
+            mem.write64(a, bits, 0);
+            ppc::pair_span<60>(got, mem, 4, 3, -8);
+            require(stored == mem.read64(a, 0), "store bits");
+            ref.gqr[0] = got.gqr[0] = i % 3 ? 0x0207ff04u : 0u;
+            ppc::psq_l(ref, mem, 5, 3, false, 0, -8);
+            ppc::pair_span<56>(got, mem, 5, 3, -8);
+            require(ref.fpr == got.fpr && ref.pc == got.pc, "aliased reload after GQR change");
+        }
+
+        for (auto addr : {0x1101u, 0x1ffdu, 0x2ffcu, 0x3000u, 0x3ffcu,
+                          0x4000u, 0x5000u, 0xfffffffcu}) {
+            for (auto q : {0u, 0x0207ff04u}) for (bool store : {false, true}) {
+                auto run = [&](bool fast) {
+                    mem.write64(0x1101, 17, 0);
+                    mem.write64(0x1ffd, 23, 0);
+                    mem.write64(0x2ff8, 29, 0);
+                    CPUContext c{};
+                    c.gpr[3] = addr;
+                    c.gqr[0] = q;
+                    c.pc = 0x8008;
+                    c.instruction_count = 19;
+                    c.fpr[2] = {0x4010000000000000ull, 0x7ff0000000000001ull};
+                    auto state = [&](bool fault, uint32_t a, uint32_t w,
+                                     uint32_t pc, MemoryAccess access) {
+                        return std::tuple(c.pc, c.instruction_count, c.gpr, c.fpr,
+                                          fault, a, w, pc, access, mem.read64(0x1101, 0),
+                                          mem.read64(0x1ffd, 0), mem.read64(0x2ff8, 0));
+                    };
+                    try {
+                        if (store) {
+                            if (fast) ppc::pair_span<60>(c, mem, 2, 3, 0);
+                            else ppc::psq_st(c, mem, 2, 3, false, 0, 0);
+                        } else {
+                            if (fast) ppc::pair_span<56>(c, mem, 2, 3, 0);
+                            else ppc::psq_l(c, mem, 2, 3, false, 0, 0);
+                        }
+                        c.instruction_count += 3;
+                    } catch (const GuestFault& f) {
+                        batch_fault(c, 0x8000);
+                        return state(true, f.address, f.width, f.pc, f.access);
+                    }
+                    return state(false, 0, 0, 0, MemoryAccess::read);
+                };
+                const auto reference = run(false);
+                require(reference == run(true), "fault, PC, count and partial-store parity");
+                if (!q && store && addr == 0x2ffc) {
+                    require(std::get<4>(reference) && std::get<0>(reference) == 0x8008 &&
+                            std::get<1>(reference) == 22 && mem.read64(0x2ff8, 0) == 29,
+                            "read-only second page must fault before writing either lane");
+                }
+            }
+        }
+    }
+}
+
 void generation() {
     std::vector<uint32_t> words{0xe1810024, 0xe1818024, 0xe1812024};
     constexpr auto madd = (4u << 26) | (11 << 21) | (12 << 16) | (14 << 11) | (13 << 6) | (29 << 1);
@@ -231,4 +334,5 @@ int main() {
     leaf_chains();
     generation();
     regions();
+    pair_spans();
 }

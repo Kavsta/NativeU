@@ -29,6 +29,10 @@ endif()
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     if(UNIX AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
+        add_test(NAME frame_timeline_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_frame_timeline.py")
+        add_test(NAME native_edge_profile_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_edges.py")
         add_test(NAME native_build_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_build.py")
         add_test(NAME wiiu_folder_update_test
@@ -104,5 +108,18 @@ if(DEFINED NWIIU_GENERATED_PROGRAM
         message(FATAL_ERROR
             "generated program.cmake must define target "
             "${NWIIU_GENERATED_PREFIX}-native")
+    endif()
+    if(NWIIU_EDGE_TOKEN)
+        string(LENGTH "${NWIIU_EDGE_TOKEN}" token_length)
+        if(NOT token_length EQUAL 64 OR NOT NWIIU_EDGE_TOKEN MATCHES "^[0-9a-f]+$")
+            message(FATAL_ERROR "Invalid guest edge identity")
+        endif()
+        # Keep the object flags stable across collection and selective recompilation.
+        target_compile_definitions(${NWIIU_GENERATED_PREFIX}-recompiled PRIVATE
+            NWIIU_EDGE_TOKEN="${NWIIU_EDGE_TOKEN}")
+        if(NWIIU_EDGE_COLLECT)
+            target_compile_definitions(${NWIIU_GENERATED_PREFIX}-native PRIVATE
+                NWIIU_EDGE_TOKEN="${NWIIU_EDGE_TOKEN}")
+        endif()
     endif()
 endif()

@@ -294,7 +294,7 @@ def resolve_wua(source, config, jobs, brew, functions=None):
 
 
 def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
-         train=None, profile=None, thin=False, title_id=None):
+         train=None, profile=None, thin=False, title_id=None, edge_sources=None, edge_profile=None):
     digest = sha256(source)
     config = wiiu_profile(digest, config, title_id)
     fingerprint = [digest, sha256(config)]
@@ -308,10 +308,21 @@ def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
         fingerprint.append("wiiu-fast-v1")
     if fast or os.environ.get("NWIIU_NATIVE_REGIONS") == "1":
         fingerprint.append("native-regions-v1")
+    if os.environ.get("NWIIU_PAIR_SPANS") == "1":
+        fingerprint.append("pair-spans-v1")
     if os.environ.get("NWIIU_CHAIN_LEAVES") == "1":
         fingerprint.append("chain-leaves-v1")
     if os.environ.get("NWIIU_COPY_LOOPS") == "1":
         fingerprint.append("counted-copy-v1")
+    if os.environ.get("NWIIU_INTEGER_REGIONS") == "1":
+        fingerprint.append("integer-regions-v1")
+    if edge_profile and not edge_sources:
+        raise ValueError("--edge-profile requires the original --edge-sources")
+    if edge_sources:
+        if not fast or (config == MP10 and functions is None) or train or profile or thin:
+            raise ValueError("Use edge training with the shared --wiiu-fast ABI and without LLVM PGO/LTO")
+        # Collection and use share their own object cache, separate from normal builds.
+        fingerprint.extend(("native-edges-v1", sha256(edge_sources), title_id or ""))
     extra_flags = []
     if train and profile:
         raise ValueError("Choose either profile collection or profile use")
@@ -335,10 +346,24 @@ def wiiu(source, config, jobs, brew, functions=None, *, fast=False,
     work = BUILD / "wiiu" / hashlib.sha256("".join(fingerprint).encode()).hexdigest()
     with locked(work):
         return compile_wiiu(work, source, config, jobs, brew, functions,
-                            fast=fast, extra_flags=extra_flags)
+                            fast=fast, extra_flags=extra_flags, title_id=title_id,
+                            edge_sources=edge_sources, edge_profile=edge_profile)
 
 
-def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False, extra_flags=()):
+def generated_state(folder):
+    return {p.name: (p.stat().st_mtime_ns, sha256(p)) for p in folder.iterdir()
+            if p.is_file() and not p.is_symlink()} if folder.is_dir() else {}
+
+
+def restore_unchanged(folder, previous):
+    for name, (mtime, digest) in previous.items():
+        p = folder / name
+        if p.is_file() and not p.is_symlink() and digest == sha256(p):
+            os.utime(p, ns=(p.stat().st_atime_ns, mtime))
+
+
+def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False, extra_flags=(),
+                 title_id=None, edge_sources=None, edge_profile=None):
     # Give each game/profile pair a separate generator and object directory.
     cfg = tomllib.loads(config.read_text())
     prefix = cfg.get("target_prefix", "")
@@ -362,6 +387,30 @@ def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False, ext
     # Regeneration replaces the whole source directory, forcing every shard to rebuild.
     stamp = work / "generator.sha256"
     digest = sha256(generator)
+    edge_args = []
+    if edge_sources:
+        if __package__:
+            from . import native_edges
+        else:
+            import native_edges
+        identity = native_edges.identity(source, config, functions, generator, edge_sources,
+                                         fast=fast, title_id=title_id)
+        key = native_edges.token(identity)
+        sidecar = work / f"edge-{key}.json"
+        flags.extend([f"-DNWIIU_EDGE_TOKEN={key}",
+                      "-DNWIIU_EDGE_COLLECT=" + ("OFF" if edge_profile else "ON")])
+        if edge_profile:
+            native_edges.verify_sidecar(sidecar, identity)
+            plan = native_edges.plan(edge_profile, identity)
+            selected = work / "successors.txt"
+            selected.write_text(plan)
+            edge_args = ["--hot-successors", selected]
+            digest += ":use:" + key + ":" + sha256(selected)
+        else:
+            native_edges.write_sidecar(sidecar, identity)
+            print(f"Training metadata {sidecar}. Set NWIIU_NATIVE_EDGES to a new absolute file at launch.")
+            edge_args = ["--edge-sources", edge_sources]
+            digest += ":collect:" + key
     if not (generated / "program.cmake").is_file() or not stamp.exists() or stamp.read_text() != digest:
         extra = ["--only-functions", functions] if functions else []
         options = ["--chain-blocks"] if mp10 else []
@@ -370,7 +419,10 @@ def compile_wiiu(work, source, config, jobs, brew, functions, *, fast=False, ext
         if fast and not mp10:
             options = ["--chain-blocks", "--batch-accounting", "--lean-guard"]
         env = dict(os.environ, NWIIU_NATIVE_REGIONS="1") if fast else None
-        run([generator, *options, "--config", config, *extra, source, generated], env=env)
+        previous = generated_state(generated) if edge_sources else {}
+        stamp.unlink(missing_ok=True)
+        run([generator, *options, *edge_args, "--config", config, *extra, source, generated], env=env)
+        restore_unchanged(generated, previous)
         stamp.write_text(digest)
     run(["cmake", "-S", ROOT, "-B", work / "runner", *flags,
          f"-DNWIIU_GENERATED_PROGRAM={generated}", f"-DNWIIU_GENERATED_PREFIX={prefix}"])
@@ -719,6 +771,8 @@ def main():
     parser.add_argument("--update", type=Path, action="append", metavar="FOLDER",
                         help="overlay an extracted Wii U update (repeat to select the newest)")
     parser.add_argument("--inspect", action="store_true", help="identify the builder without compiling")
+    parser.add_argument("--edge-sources", type=Path, help="Collect static RPX edges at listed block PCs")
+    parser.add_argument("--edge-profile", type=Path, help="Use a matching raw edge file instead of collecting")
     parser.add_argument("--wiiu-fast", action="store_true",
                         help="opt in to native regions and shared Wii U app performance settings")
     profiles = parser.add_mutually_exclusive_group()
@@ -768,6 +822,8 @@ def main():
             parser.error("--config and --only-functions are for Wii U, --sideways is for Wii")
         if platform != "wiiu" and (args.wiiu_train or args.wiiu_profile or args.wiiu_thinlto):
             parser.error("Profile and ThinLTO options require a Wii U input")
+        if (args.edge_sources or args.edge_profile) and not args.wiiu_fast:
+            parser.error("Edge training requires --wiiu-fast")
         if args.wiiu_fast and (platform != "wiiu" or not args.app):
             parser.error("--wiiu-fast packages Wii U runtime settings and requires a Wii U input and --app")
         if view:
@@ -796,7 +852,8 @@ def main():
             result = wiiu(executable, selected_config, args.jobs, brew, args.only_functions,
                           fast=args.wiiu_fast, train=args.wiiu_train,
                           profile=args.wiiu_profile, thin=args.wiiu_thinlto,
-                          title_id=title_id)
+                          title_id=title_id, edge_sources=args.edge_sources,
+                          edge_profile=args.edge_profile)
             if args.app:
                 key = wiiu_save_key(digest, title_id, selected_config)
                 if key != digest[:20]:

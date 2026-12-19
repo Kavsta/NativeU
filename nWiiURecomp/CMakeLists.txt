@@ -127,3 +127,21 @@ add_executable(ppc_pairs_test "${PROJECT_SOURCE_DIR}/nWiiURecomp/tests/ppc_pairs
 target_link_libraries(ppc_pairs_test PRIVATE nwiiu_recomp)
 target_include_directories(ppc_pairs_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
 add_test(NAME ppc_pairs_test COMMAND ppc_pairs_test)
+# Synthetic kernels only. Compile the current emitter's scalar and region
+# output side by side, without a golden file or a game dependency.
+add_executable(integer_regions_fixture tests/integer_regions_fixture.cpp)
+target_link_libraries(integer_regions_fixture PRIVATE nwiiu_recomp)
+set(integer_regions_source "${CMAKE_CURRENT_BINARY_DIR}/integer_regions_generated.cpp")
+add_custom_command(OUTPUT "${integer_regions_source}"
+    COMMAND integer_regions_fixture "${integer_regions_source}"
+    DEPENDS integer_regions_fixture
+    VERBATIM)
+add_executable(integer_regions_test tests/integer_regions_test.cpp "${integer_regions_source}")
+target_link_libraries(integer_regions_test PRIVATE nwiiu_recomp)
+target_include_directories(integer_regions_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME integer_regions_test COMMAND integer_regions_test)
+add_test(NAME integer_regions_disabled_test COMMAND integer_regions_test disabled)
+set_tests_properties(integer_regions_disabled_test PROPERTIES ENVIRONMENT "NWIIU_INTEGER_REGIONS=0")
+add_test(NAME integer_regions_threaded_test COMMAND integer_regions_test disabled)
+set_tests_properties(integer_regions_threaded_test PROPERTIES ENVIRONMENT "NWIIU_HOST_THREADS=1")
+include(tests/trace.cmake)

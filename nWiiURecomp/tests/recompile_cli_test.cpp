@@ -22,6 +22,7 @@ constexpr std::string_view kUsage =
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
     "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] "
+    "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";

@@ -6,6 +6,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nwiiu::recomp {
 // A recompiled block another block may enter directly.
@@ -33,7 +34,17 @@ struct NativeBlockOptions {
     // host instructions per block edge. Only meaningful with `chain`.
     bool lean_guard{false};
     std::set<uint32_t> leaf_targets;
+    // Only supply decoded, unrelocated blocks without hooks/imports/overrides.
+    // Supplied targets still have to match the decoded CFG and chain_targets.
+    std::map<uint32_t, uint32_t> hot_successors;
+    std::map<uint32_t, std::vector<uint32_t>> trace_blocks;
+    // Training only. Mutually exclusive with fusion.
+    std::set<uint32_t> edge_sources;
+    std::set<uint32_t> import_targets;
+    std::set<uint32_t> interpreter_targets;
 };
+
+bool can_fuse_trace(uint32_t start, const NativeBlockOptions& options);
 
 std::string generate_native_block(
     std::string_view name, uint32_t start_address,

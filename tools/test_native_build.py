@@ -118,6 +118,38 @@ class NativeBuildTest(unittest.TestCase):
         self.assertIn("metadata changed", result.stderr)
         self.assertFalse(data.exists())
 
+    def test_training_shares_only_its_own_cache(self):
+        source = self.file("game.rpx", b"game")
+        config = self.file("game.toml", b'target_prefix="game"')
+        args = source, config, 2, self.root
+        scope = self.file("scope", b"02000000")
+        capture = self.file("capture", b"raw")
+        with patch.object(build, "compile_wiiu", side_effect=lambda path, *a, **kw: path):
+            normal = build.wiiu(*args, fast=True)
+            train = build.wiiu(*args, fast=True, edge_sources=scope)
+            self.assertNotEqual(normal, train)
+            self.assertEqual(train, build.wiiu(*args, fast=True, edge_sources=scope, edge_profile=capture))
+            scope.write_bytes(b"02000004")
+            self.assertNotEqual(train, build.wiiu(*args, fast=True, edge_sources=scope))
+            with self.assertRaises(ValueError):
+                build.wiiu(*args, fast=True, edge_profile=capture)
+            with self.assertRaises(ValueError):
+                build.wiiu(*args, fast=True, edge_sources=scope, thin=True)
+            with self.assertRaises(ValueError):
+                build.wiiu(*args, edge_sources=scope)
+
+    def test_incremental_mtimes_follow_bytes(self):
+        import os
+        stable, changed = self.file("block_a.cpp", b"a"), self.file("block_b.cpp", b"b")
+        for p in (stable, changed):
+            os.utime(p, (1, 1))
+        previous = build.generated_state(stable.parent)
+        stable.write_bytes(b"a")
+        changed.write_bytes(b"c")
+        build.restore_unchanged(stable.parent, previous)
+        self.assertEqual(stable.stat().st_mtime, 1)
+        self.assertGreater(changed.stat().st_mtime, 1)
+
     def test_wiiu(self):
         source = self.file("code/Example.RPX", b"\x7fELF")
         self.assertEqual(build.identify(self.root), ("wiiu", source))
@@ -201,6 +233,10 @@ class NativeBuildTest(unittest.TestCase):
         profile = self.file("game.profdata", b"version 1")
         args = source, config, 2, Path("/opt/homebrew")
         with patch.object(build, "compile_wiiu", side_effect=lambda path, *a, **kw: path) as compile:
+            with patch.dict(build.os.environ, {"NWIIU_PAIR_SPANS": "0"}):
+                plain = build.wiiu(*args)
+            with patch.dict(build.os.environ, {"NWIIU_PAIR_SPANS": "1"}):
+                self.assertNotEqual(plain, build.wiiu(*args))
             with patch.dict(build.os.environ, {"NWIIU_COPY_LOOPS": "0"}):
                 normal = build.wiiu(*args)
             with patch.dict(build.os.environ, {"NWIIU_COPY_LOOPS": "1"}):

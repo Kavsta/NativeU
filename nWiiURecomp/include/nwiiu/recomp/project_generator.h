@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <optional>
 #include <ostream>
 #include <set>
@@ -29,6 +30,8 @@ struct ProjectSummary {
     // With ProjectOptions::only_functions: functions kept / functions analysed.
     uint64_t functions_kept{};
     uint64_t functions_total{};
+    uint64_t fused_entries{};
+    uint64_t instrumented_entries{};
 };
 
 struct ProjectOptions {
@@ -64,6 +67,10 @@ struct ProjectOptions {
     // output directory. Lets a box without disk room for a ~1 GB export
     // stream it straight to the build machine (`... --tar - | zstd | ssh`).
     std::string tar_path;
+    // Absolute PCs in the current execution image. Training and fusion
+    // require native chaining and batched accounting, in separate builds.
+    std::map<uint32_t, uint32_t> hot_successors;
+    std::set<uint32_t> edge_sources;
 };
 
 // One generated file: path relative to the project directory, contents.
