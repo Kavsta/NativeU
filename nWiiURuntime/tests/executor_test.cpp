@@ -359,6 +359,40 @@ void test_unaligned_word_faults() {
                   "stwu stores before updating an unaligned base");
 }
 
+void test_integer_compare_fields() {
+    namespace ppc = nwii::runtime::ppc;
+    constexpr std::array<uint32_t, 10> values{
+        0, 1, 2, 0x7FFF, 0x8000, 0xFFFF, 0x7FFFFFFF, 0x80000000, 0xFFFF8000, 0xFFFFFFFF};
+    CPUContext cpu{};
+    for (uint32_t field = 0; field < 8; ++field) {
+        for (const uint32_t xer : {0x60000000u, 0xE0000000u}) {
+            cpu.xer = xer;
+            for (const auto a : values) for (const auto b : values) {
+                cpu.gpr[3] = a;
+                cpu.gpr[4] = b;
+                auto check = [&](auto run, int64_t lhs, int64_t rhs) {
+                    cpu.cr.fill(0xF);
+                    auto expected = cpu.cr;
+                    expected[field] = static_cast<uint8_t>((lhs < rhs) * 8 + (lhs > rhs) * 4 +
+                                                          (lhs == rhs) * 2 + (xer >> 31));
+                    cpu.pc = kCode;
+                    run();
+                    test::require(cpu.cr == expected && cpu.pc == kCode + 4 &&
+                                  cpu.xer == xer && cpu.gpr[3] == a && cpu.gpr[4] == b,
+                                  "integer compare updates only the selected field and PC");
+                };
+                const auto sa = std::bit_cast<int32_t>(a);
+                const auto sb = std::bit_cast<int32_t>(b);
+                const auto imm = std::bit_cast<int16_t>(static_cast<uint16_t>(b));
+                check([&] { ppc::cmp(cpu, field, 3, 4); }, sa, sb);
+                check([&] { ppc::cmpl(cpu, field, 3, 4); }, a, b);
+                check([&] { ppc::cmpi(cpu, field, 3, imm); }, sa, imm);
+                check([&] { ppc::cmpli(cpu, field, 3, b & 0xFFFF); }, a, b & 0xFFFF);
+            }
+        }
+    }
+}
+
 void test_direct_and_conditional_branches() {
     auto image = make_image({0});
     CPUContext cpu;
@@ -2411,6 +2445,7 @@ int main() {
     test_reserved_stwu();
     test_opcode31_low_bit();
     test_unaligned_word_faults();
+    test_integer_compare_fields();
     test_direct_and_conditional_branches();
     test_indirect_branches();
     test_crxor_condition_register_logic();

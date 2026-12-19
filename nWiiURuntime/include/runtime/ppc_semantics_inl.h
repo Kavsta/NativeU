@@ -186,10 +186,16 @@ inline void set_cr_field(CPUContext& cpu, uint32_t field, bool less, bool greate
                                          (low_bit ? 1 : 0));
 }
 
+// Integer comparisons are totally ordered. Pick the single result bit
+// directly and retain XER.SO. Floating comparisons still need unordered.
+template<class T>
+inline void compare_integer(CPUContext& cpu, uint32_t field, T lhs, T rhs) {
+    const uint32_t relation = lhs < rhs ? 8u : lhs == rhs ? 2u : 4u;
+    cpu.cr[field] = static_cast<uint8_t>(relation | (cpu.xer >> 31));
+}
+
 inline void set_integer_cr(CPUContext& cpu, uint32_t field, uint32_t value) {
-    set_cr_field(cpu, field, (value & 0x80000000) != 0,
-                 value != 0 && (value & 0x80000000) == 0, value == 0,
-                 (cpu.xer & kXerSo) != 0);
+    compare_integer(cpu, field, signed32(value), int32_t{0});
 }
 
 inline void set_ca(CPUContext& cpu, bool carry) {
@@ -254,15 +260,13 @@ inline void subfic(CPUContext& cpu, uint32_t rt, uint32_t ra, int32_t immediate)
 
 inline void cmpli(CPUContext& cpu, uint32_t bf, uint32_t ra, uint32_t immediate) {
     const uint32_t value = cpu.gpr[ra];
-    set_cr_field(cpu, bf, value < immediate, value > immediate,
-                 value == immediate, (cpu.xer & kXerSo) != 0);
+    compare_integer(cpu, bf, value, immediate);
     cpu.pc += 4;
 }
 
 inline void cmpi(CPUContext& cpu, uint32_t bf, uint32_t ra, int32_t immediate) {
     const int32_t value = signed32(cpu.gpr[ra]);
-    set_cr_field(cpu, bf, value < immediate, value > immediate,
-                 value == immediate, (cpu.xer & kXerSo) != 0);
+    compare_integer(cpu, bf, value, immediate);
     cpu.pc += 4;
 }
 
@@ -350,16 +354,14 @@ inline void andi_dot(CPUContext& cpu, uint32_t ra, uint32_t rs,
 inline void cmp(CPUContext& cpu, uint32_t bf, uint32_t ra, uint32_t rb) {
     const int32_t a = signed32(cpu.gpr[ra]);
     const int32_t b = signed32(cpu.gpr[rb]);
-    set_cr_field(cpu, bf, a < b, a > b, a == b,
-                 (cpu.xer & kXerSo) != 0);
+    compare_integer(cpu, bf, a, b);
     cpu.pc += 4;
 }
 
 inline void cmpl(CPUContext& cpu, uint32_t bf, uint32_t ra, uint32_t rb) {
     const uint32_t a = cpu.gpr[ra];
     const uint32_t b = cpu.gpr[rb];
-    set_cr_field(cpu, bf, a < b, a > b, a == b,
-                 (cpu.xer & kXerSo) != 0);
+    compare_integer(cpu, bf, a, b);
     cpu.pc += 4;
 }
 
