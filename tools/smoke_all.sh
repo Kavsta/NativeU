@@ -9,7 +9,8 @@
 # checkout AND a runner + game dump on this machine (else SKIP): optional warm-up run (shader cache of this build),
 # then the scored run: crash / EXIT-SWAP / ENV-PROFILE checks, the pm_shadergate live-compile gate (titles whose spec
 # names one), mean fps and game speed (PACE-STATS guest_time_ratio), and the frame diff of the fixed dump swaps vs the
-# goldens within golden-vs-golden noise (tools/smoke_check.py). --golden <label> records a golden run instead (make
+# goldens within golden-vs-golden noise (tools/smoke_check.py); every scored run also prints the HEALTH line of tools/run_health.py
+# (live compiles, stalls, list / prewarm, crash, frozen swap counter) and a HEALTH FAIL fails the title. --golden <label> records a golden run instead (make
 # two, g1 and g2: their difference is the noise). --no-warmup skips the warm-up when SMOKE_CACHE_SEED_K is already
 # this build's warm cache (e.g. the cache-run dir of an earlier smoke of the same binary). Exit 0 = all executed titles
 # PASS (other titles may SKIP), 1 = a FAIL, 2 = setup error, 3 = no runner ran or a run did not happen (disk below
@@ -158,11 +159,19 @@ for t in $ALL; do
   if [ -n "${SMOKE_SPEC_GATE:-}" ] && [ "$SMOKE_SPEC_GATE" != - ]; then
     bash "$HERE/tools/pm_shadergate.sh" game "$SMOKE_SPEC_GATE" "$out/$tag.log" > "$out/check-gate.txt" 2>&1; grc=$?
   fi
+  # HEALTH line (tools/run_health.py): live compiles, stalls, list/prewarm, crash, frozen swap counter (frame dumps are not used: a static scene repeats); a FAIL fails the title (a live compile is the gate's call)
+  hrc=0
+  if [ -f "$HERE/tools/run_health.py" ]; then
+    python3 -I "$HERE/tools/run_health.py" "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" > "$out/health.txt" 2>&1; hrc=$?
+    say "  $(head -1 "$out/health.txt" | cut -c1-240)"
+  else : > "$out/health.txt"; fi   # a checkout without the tool (older base): no health line, no verdict change
+  [ $hrc -eq 0 ] || { grep -E '^    FAIL' "$out/health.txt" | head -4 | cut -c1-200 | while read -r l; do say "    health: $l"; done; }
   if [ -n "$GOLDEN" ]; then
     check log "$out/$tag.log" --rc "$rc" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" --fps-from "${SMOKE_SPEC_FPS_FROM:-0}" \
       --fps-min 0.1 ${speed[@]+"${speed[@]}"} > "$out/$tag.check" 2>&1
     v=$(tail -1 "$out/$tag.check")
     [ $grc -eq 0 ] || v="gate FAIL"
+    [ $hrc -eq 0 ] || v="health FAIL"
     if [ "$v" = "VERDICT PASS" ] && [ ! -e "$G/$tag" ]; then
       mkdir -p "$G"; clone "$out/$tag" "$G/$tag" && cp "$out/$tag.log" "$G/$tag.log" && cp "$out/$tag.cmd" "$G/$tag.cmd"
       say "TITLE $t GOLDEN $tag recorded -> $G/$tag ($(ls "$G/$tag" | wc -l | tr -d ' ') frames) $(grep -E '^CHECK (fps|speed)' "$out/$tag.check" | cut -d' ' -f2- | tr '\n' ' ')"
@@ -184,7 +193,7 @@ for t in $ALL; do
       --k "${SMOKE_SPEC_NOISE_K:-1.5}" --pct "${SMOKE_SPEC_DIFF_PCT:-2.0}" --mad "${SMOKE_SPEC_DIFF_MAD:-3.0}" \
       --blk "${SMOKE_SPEC_DIFF_BLK:-8.0}" $([ "${SMOKE_SPEC_BLK_FAIL:-0}" = 1 ] && echo --blk-fail) > "$out/check-frames.txt" 2>&1; frc=$?
   fi
-  verdict=PASS; [ $lrc -eq 0 ] && [ $grc -eq 0 ] && [ $frc -eq 0 ] || { verdict=FAIL; FAILS=$((FAILS+1)); }
+  verdict=PASS; [ $lrc -eq 0 ] && [ $grc -eq 0 ] && [ $frc -eq 0 ] && [ $hrc -eq 0 ] || { verdict=FAIL; FAILS=$((FAILS+1)); }
   say "TITLE $t $verdict log=$(tail -1 "$out/check-log.txt" | cut -d' ' -f2) gate=$([ -n "${SMOKE_SPEC_GATE:-}" ] && [ "$SMOKE_SPEC_GATE" != - ] && { [ $grc -eq 0 ] && echo PASS || echo FAIL; } || echo -) frames=$(tail -1 "$out/check-frames.txt" | cut -d' ' -f2)"
   grep -E '^CHECK' "$out/check-log.txt" | sed 's/^/    /' | while read -r l; do say "$l"; done
   [ -s "$out/check-gate.txt" ] && grep -aE 'live compiles|PASS|FAIL' "$out/check-gate.txt" | head -2 | cut -c1-200 | sed 's/^/    gate: /' | while read -r l; do say "$l"; done

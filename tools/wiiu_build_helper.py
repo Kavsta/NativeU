@@ -49,7 +49,7 @@ LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 TEST_SETS = {
     "full": [],
     "none": None,
-    "quick": ["-R", r"^(env_profile_test|env_parse_test|shader_list_test|pipeline_list_test|pm_shadergate_test|launcher_env_test|"
+    "quick": ["-R", r"^(env_profile_test|env_parse_test|shader_list_test|pipeline_list_test|pm_shadergate_test|run_health_test|launcher_env_test|"
                     r"run_log_tools_test|nwiiu_pgo_flags_test)$"],
     "pm": ["-R", r"^(pm_|env_profile_test|env_parse_test|shader_list_test|shader_cache_test|pipeline_list_test|latte_shader_test|"
                  r"gx2_|gpu_stream_test|launcher_env_test|machine_test|msl_convert_test|cafe_|dsu_controller_test|sdl_|mac_menu_controls_test|"
