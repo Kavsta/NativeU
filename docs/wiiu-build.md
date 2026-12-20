@@ -78,7 +78,7 @@ Several build Macs can be used side by side; each has its own trees, lock and st
 
 ## How to build (for agent briefs)
 
-    export WB_HOST="-p PORT user@host" WB_ROOT=fast/nativeu/wb       # values are in the workspace notes, not in the repo
+    export WB_HOST="-p PORT user@host"                               # values are in the workspace notes, not in the repo (WB_ROOT is forwarded)
     tools/wiiu_build.sh status                                       # lock holder, disk, per-title tree/identity/last result
     tools/wiiu_build.sh register newgame --config configs/newgame-eu-v1.toml --rpx "/Users/me/Games/newgame/code/x.rpx"
     tools/wiiu_build.sh build newgame --tests quick --ship           # export (first time) + tools + native + strip + publish wiiu/bin/newgame-native-SHA8

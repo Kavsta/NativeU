@@ -247,11 +247,14 @@ SUB="$1"; shift
 V="$(cat "$SELF" "$HELPER" | shasum -a 256 | cut -c1-8)"
 WB_HOST="${WB_HOST:-${WB_B2:-}}"; WB_B2="$WB_HOST"
 need_b2() { [ -n "${WB_B2:-}" ] || die "set WB_HOST (ssh arguments of the build Mac)"; }
+# the build-Mac side must see the same root/settings as this side (before: a custom WB_ROOT installed the script there but built under wiiu/wb)
+RENV="WB_ROOT=$(printf '%q' "$WBR")"
+for k in WB_BIN WB_FLOOR_GB WB_JOBS WB_LOCK_WAIT WB_QUIET_WAIT; do [ -n "${!k:-}" ] && RENV="$RENV $k=$(printf '%q' "${!k}")"; done
 rcall() {   # one remote action per ssh call
   need_b2
   local a=""; for x in "$@"; do a="$a $(printf '%q' "$x")"; done
   # shellcheck disable=SC2086
-  ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r$a"
+  ssh $SSHO $WB_B2 "env $RENV bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r$a"
 }
 ensure_installed() {
   need_b2
@@ -310,7 +313,7 @@ build)
   [ "$DRY" = 1 ] && { echo "dry-run: stop before upload (overlay in $W)"; exit 0; }
   ensure_installed
   # shellcheck disable=SC2086
-  OUT="$(ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE $EXPORT_CURRENT $REGEN" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
+  OUT="$(ssh $SSHO $WB_B2 "env $RENV bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE $EXPORT_CURRENT $REGEN" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
   echo "$OUT"; JOB="$(echo "$OUT" | sed -n 's/^JOB \([^ ]*\).*/\1/p')"; [ -n "$JOB" ] || die "no job id"
   [ "$DETACH" = 1 ] && { echo "detached; follow with: tools/wiiu_build.sh wait $JOB"; exit 0; }
   follow "$JOB"; RC=$?
