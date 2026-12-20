@@ -146,6 +146,7 @@ void CafeNfp::register_handlers(CafeRuntime& runtime) {
              NeedsTag{"Mount__Q2_2nn3nfpFv", "Mount"},
              NeedsTag{"MountRom__Q2_2nn3nfpFv", "MountRom"},
              NeedsTag{"Flush__Q2_2nn3nfpFv", "Flush"},
+             NeedsTag{"Restore__Q2_2nn3nfpFv", "Restore"},
              NeedsTag{"GetTagInfo__Q2_2nn3nfpFPQ3_2nn3nfp7TagInfo", "GetTagInfo"},
              NeedsTag{"GetNfpCommonInfo__Q2_2nn3nfpFPQ3_2nn3nfp10CommonInfo",
                       "GetNfpCommonInfo"},

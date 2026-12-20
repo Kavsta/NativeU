@@ -341,6 +341,11 @@ target_link_libraries(cafe_mp_taskq_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_mp_taskq_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_mp_taskq_test COMMAND cafe_mp_taskq_test)
 
+add_executable(cafe_boot_gap_test tests/cafe_boot_gap_test.cpp)
+target_link_libraries(cafe_boot_gap_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_boot_gap_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_boot_gap_test COMMAND cafe_boot_gap_test)
+
 add_executable(cafe_heap_test tests/cafe_heap_test.cpp)
 target_link_libraries(cafe_heap_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_heap_test PRIVATE ../nWiiUAnalyzer/tests)
