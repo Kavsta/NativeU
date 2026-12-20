@@ -926,14 +926,16 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 58, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2) + 1 (wiimetal)");
+    test::require(v.size() == 59, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2) + 1 (wiimetal) + 1 (wp3)");
     test::require(has(v, "NWIIU_PIPELINE_RETRY", "1"), "tphd: a refused pipeline is tried again");
+    test::require(has(v, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd: the Metal fragment optimiser row (wp3, as the USA profile)");
     {
         // The USA v81 executable is the same binary: its profile carries the same retry row.
         const std::string us = std::string(NWIIU_CONFIGS_DIR) + "/tphd-us-v81.toml";
         auto r = title_profile_vars("tphd", us.c_str());
         test::require(r.error.empty(), "tphd-us-v81.toml parses: " + r.error);
         test::require(has(r.vars, "NWIIU_PIPELINE_RETRY", "1"), "tphd us: a refused pipeline is tried again");
+        test::require(has(r.vars, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd us: the Metal fragment optimiser row");
     }
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),

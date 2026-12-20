@@ -188,4 +188,8 @@ NWIIU_BLOCK_CHAIN = "1"
 # config without a list = no-op. Gate (pm_shadergate, empty allowlist): cold + warm PASS, 148/148.
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"
+# wp3 2026-12-20 (b2 M6, NativeU Metal default, smoke route): without the fragment optimiser the EU run fell to
+# 7.7 fps in gameplay and missed the exit swap (13.5 fps mean); with it 30.0 fps, frames = the old MoltenVK
+# goldens, 0 live compiles. Same row as the USA v81 profile (same executable).
+NWIIU_SHADER_OPTIMIZE = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"
