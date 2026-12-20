@@ -224,8 +224,84 @@ class T(unittest.TestCase):
         self.assertEqual(ta("bogus").returncode, 2)
         self.assertTrue(ta("pm").stdout.startswith("-R"))
 
+    def test_prefix_and_title_names(self):
+        cfg = os.path.join(self.td, "t.toml")
+        with open(cfg, "w") as fh:
+            fh.write('title = "x"\ntarget_prefix = "yoshi-eu"\n')
+        self.assertEqual(wbh.target_prefix(cfg), "yoshi-eu")
+        r = subprocess.run([sys.executable, "-I", HELPER, "prefix", "--config", cfg], capture_output=True, text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "yoshi-eu"))
+        with open(cfg, "w") as fh:
+            fh.write('target_prefix = "Bad Prefix"\n')
+        self.assertRaises(ValueError, wbh.target_prefix, cfg)
+        r = subprocess.run([sys.executable, "-I", HELPER, "prefix", "--config", cfg + ".missing"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2)
+        for good in ("wwhd", "tphd-us", "yoshi-eu-v16"):
+            self.assertEqual(subprocess.run([sys.executable, "-I", HELPER, "title", good]).returncode, 0)
+        for bad in ("", "Yoshi", "a b", "../x", "-x", "x;rm"):
+            self.assertEqual(subprocess.run([sys.executable, "-I", HELPER, "title", bad], capture_output=True).returncode, 2)
+
+    @unittest.skipUnless(shutil.which("shasum"), "publish needs shasum")
+    def test_build_mac_register_status_publish_any_title(self):
+        # the build-Mac side runs with a fake HOME: data-driven title, prefix from its profile, local sha-named publish
+        home = os.path.join(self.td, "home dir")
+        tools = os.path.join(self.td, "tools")
+        os.makedirs(tools)
+        for f in ("wiiu_build.sh", "wiiu_build_helper.py"):
+            shutil.copy(os.path.join(ROOT, "tools", f), os.path.join(tools, f))
+        wb = os.path.join(home, "wb")
+        write_tree(os.path.join(wb, "src"), {"configs/newgame-eu-v3.toml": b'target_prefix = "newgame"\n'})
+        rpx = os.path.join(self.td, "game", "code", "x.rpx")
+        os.makedirs(os.path.dirname(rpx))
+        with open(rpx, "wb") as fh:
+            fh.write(b"not a real rpx")
+        env = dict(os.environ, HOME=home, WB_ROOT="wb", WB_BIN="bin")
+
+        def r(*a):
+            return subprocess.run(["bash", os.path.join(tools, "wiiu_build.sh"), "__r", *a], capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r("register", "Bad", "", "", "", "").returncode, 2)
+        self.assertNotEqual(r("register", "newgame", "configs/newgame-eu-v3.toml", rpx + ".missing", "", "").returncode, 0)
+        out = r("register", "newgame", "configs/newgame-eu-v3.toml", rpx, "--chain-blocks --lean-guard", "NWIIU_NATIVE_REGIONS=1")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("prefix=newgame", out.stdout)
+        st = r("status")
+        self.assertIn("[newgame] config=configs/newgame-eu-v3.toml prefix=newgame", st.stdout)
+        self.assertIn("rpx=" + rpx, st.stdout)
+        self.assertIn("export=%s/export/newgame (missing)" % wb, st.stdout)
+        # re-register keeps the other keys, the conf stays one line per key
+        self.assertEqual(r("register", "newgame", "", "", "--chain-blocks", "").returncode, 0)
+        with open(os.path.join(wb, "state", "newgame.conf")) as fh:
+            conf = fh.read()
+        self.assertEqual(sorted(l.split("=")[0] for l in conf.splitlines()), ["CONFIG", "GENENV", "GENOPTS", "RPX"])
+        self.assertIn("GENOPTS=--chain-blocks\n", conf)
+        # publish: nothing built yet -> refused; then a recorded stripped binary is cloned as TITLE-native-SHA8
+        self.assertNotEqual(r("publish", "newgame").returncode, 0)
+        exe = os.path.join(wb, "build", "newgame", "newgame-native")
+        os.makedirs(os.path.dirname(exe))
+        with open(exe, "wb") as fh:
+            fh.write(b"binary")
+        sha = subprocess.run(["shasum", "-a", "256", exe], capture_output=True, text=True).stdout.split()[0]
+        with open(os.path.join(wb, "state", "newgame.last"), "w") as fh:
+            fh.write("EXE=%s\nSHA256=%s\n" % (exe, sha))
+        p = r("publish", "newgame")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        pub = os.path.join(home, "bin", "newgame-native-" + sha[:8])
+        with open(pub, "rb") as fh:
+            self.assertEqual(fh.read(), b"binary")
+        self.assertTrue(os.access(pub, os.X_OK))
+        self.assertIn("already published", r("publish", "newgame").stdout)
+        # a binary that changed after the build is refused (no .verified written)
+        os.remove(pub + ".verified")
+        os.remove(pub)
+        with open(exe, "wb") as fh:
+            fh.write(b"tampered")
+        self.assertEqual(r("publish", "newgame").returncode, 3)
+        self.assertFalse(os.path.exists(pub + ".verified"))
+
     @unittest.skipUnless(shutil.which("zstd") and shutil.which("shasum"),
                          "dry-run integration needs zstd and shasum")
+    @unittest.skipUnless(subprocess.run(["git", "-C", ROOT, "rev-parse", "--git-dir"], capture_output=True).returncode == 0,
+                         "dry-run integration builds a git ref (source tree is not a git checkout, e.g. a builder overlay tree)")
     def test_builder_dry_run_handles_paths_with_spaces(self):
         with tempfile.TemporaryDirectory(prefix="wiiu build tools ") as td:
             tools = os.path.join(td, "checkout with spaces", "tools")
@@ -241,7 +317,7 @@ class T(unittest.TestCase):
             env = dict(os.environ)
             env["WB_LOCAL_TMP"] = os.path.join(td, "local temporary files")
             result = subprocess.run(
-                ["bash", script, "build", "pm", "--repo", ROOT,
+                ["bash", script, "build", "newgame-eu", "--repo", ROOT,
                  "--old-manifest", old_manifest, "--dry-run"],
                 capture_output=True, text=True, env=env, timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
