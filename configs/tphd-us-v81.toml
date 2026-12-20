@@ -68,6 +68,8 @@ NWIIU_SI_MODEL = "1"
 NWIIU_FS_EARLY_INIT = "1"
 NWIIU_NFP_EVENT_INIT = "1"
 NWIIU_EVENT_LENIENT = "1"
+# wiimetal 2026-12-10 (EU v81, same executable): a pipeline the driver refuses is tried again instead of ending the game.
+NWIIU_PIPELINE_RETRY = "1"
 NWIIU_GPU_BATCH = "2"
 NWIIU_ROP_BLEND = "1"
 NWIIU_POLY_OFFSET = "2"
