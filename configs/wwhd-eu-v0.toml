@@ -195,6 +195,10 @@ NWIIU_RENDER_THREAD_YIELD = "1"
 # (JOURNAL_FIRST). Play profile only; the plain wwhd correctness profile has none of them.
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"
+# wp3 2026-12-20 (b2 M6, NativeU Metal default, play1 route): without the fragment optimiser 22.9 fps mean
+# (render thread busy 29 ms/frame, 20-25 fps through the storybook and Outset); with it 30.0 fps, 0 live compiles,
+# and the flyover no longer drops to 13 fps. Same row as the TPHD profiles.
+NWIIU_SHADER_OPTIMIZE = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"
 NWIIU_PREWARM_JOURNAL_FIRST = "1"
 # wwhdperf 2026-12-08 (box 3): the game keeps its own copy of the shader descriptors per model instance

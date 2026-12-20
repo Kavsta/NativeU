@@ -858,6 +858,8 @@ void test_wwhd_rows_moved_unchanged() {
     // 3e9c2ce: the shipped list switches (play profile only), same order as the toml
     fast.emplace_back("NWIIU_SHADER_LIST", "1");
     fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+    // wp3: the Metal fragment optimiser (NativeU renders on Metal by default)
+    fast.emplace_back("NWIIU_SHADER_OPTIMIZE", "1");
     fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
     fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
     // wwhdperf: translations shared by content (play profile only)
