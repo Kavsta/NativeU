@@ -768,6 +768,11 @@ def package_title_config(title_config, resources):
             raise ValueError(f"Cannot package missing shader-list metadata: {source}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+        if key == "list":
+            # tiered-prewarm sidecar (<list>.nwpr, NWIIU_SHADER_PREWARM_PRIORITY=auto): optional
+            priority = source.with_suffix(".nwpr")
+            if priority.is_file():
+                shutil.copy2(priority, destination.with_suffix(".nwpr"))
         if key == "signatures":
             variant_rules = source.with_suffix(".nwvr")
             if splash and not variant_rules.is_file():

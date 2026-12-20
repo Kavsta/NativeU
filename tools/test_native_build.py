@@ -425,15 +425,16 @@ class NativeBuildTest(unittest.TestCase):
                 build.wiiu_profile("1" * 64, selected, title)
         with self.assertRaisesRegex(ValueError, "pinned"):
             build.wiiu_profile("1" * 64, title_id="000500001f600a00")
-        # Only metadata from the first-visit release of SplashComp belongs in the app.
+        # The app bundles the shipped list union (SplashComp first-visit catalog + our harvests) and its sidecars.
         resources = self.root / "Resources"
         resources.mkdir()
         build.package_title_config(config, resources)
         directory = resources / "configs/color-splash"
         catalog = {
-            "color-splash.nwpl": "5457871588f19e80acc7ac5358c296b8fb936372d538cba7d77043b9f6f0caf8",
-            "color-splash.nwsg": "f5f1861bd91910f9e353ec14f55b5abcd0ed27fa8c76c282ed03ddd8d2833cf9",
-            "color-splash.nwvr": "e9017c43ef949305a2062a80fb1d795efc156d5a2fc3957a937ba44c790444a5",
+            "color-splash.nwpl": "42a5b9bca0eb49f4108b26fd4c3e0e2a8ad149ab7552e9eb39362e534fe841a8",
+            "color-splash.nwsg": "2c656d04b548e18b81f5a9d38e5a64a045a4e1d9328c5dbf7960659373bcfd96",
+            "color-splash.nwvr": "79a35278ef2f73332da7bc5fec477a512f5ea9f4d004fbd3ac4db6e760097e49",
+            "color-splash.nwpr": "9518130e1e1c6461386bf5ed57c9ac9bfce2639e56ade6263724cf1cdb1a6b16",
         }
         self.assertEqual({p.name for p in directory.iterdir()}, set(catalog) | {"live-allow.tsv"})
         for name, expected in catalog.items():
