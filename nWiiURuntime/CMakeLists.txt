@@ -19,7 +19,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp src/dsu_controller.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
-                                  src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp
+                                  src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
                                   src/cafe_libs.cpp src/dynamic_rpl.cpp
                                   src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/save_journal.cpp src/cafe_olv.cpp
@@ -335,6 +335,11 @@ add_executable(cafe_coreinit_test tests/cafe_coreinit_test.cpp)
 target_link_libraries(cafe_coreinit_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_coreinit_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_coreinit_test COMMAND cafe_coreinit_test)
+
+add_executable(cafe_mp_taskq_test tests/cafe_mp_taskq_test.cpp)
+target_link_libraries(cafe_mp_taskq_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_mp_taskq_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_mp_taskq_test COMMAND cafe_mp_taskq_test)
 
 add_executable(cafe_heap_test tests/cafe_heap_test.cpp)
 target_link_libraries(cafe_heap_test PRIVATE nwiiu_runtime)
