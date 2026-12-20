@@ -652,14 +652,17 @@ void S2_card_progress_monotonic() {
 
 }  // namespace
 
-// Color Splash ships the first-visit catalog without the older mixed-save priority sidecar.
+// Color Splash ships the union of upstream's first-visit catalog (53da7ab, 1,337 records) and every
+// harvest of our line (1,553): 1,729 records, nothing dropped (nwiiu_pipeline_merge, canonical form).
+// The tiered-prewarm sidecar (USER decision 2026-12-07, NWIIU_SHADER_PREWARM_PRIORITY=auto) is shipped
+// again; every id in it must still be a record of the list (a stale sidecar shows up here).
 void S5_shipped_prewarm_data_consistent() {
 #ifdef NWIIU_REPO_DIR
     const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 1337,
+              info.count == list.size() && list.size() == 1729,
           "S5 shipped list reads with this build's key/list version");
     bool ids = true;
     std::set<uint64_t> identities;
@@ -675,15 +678,19 @@ void S5_shipped_prewarm_data_consistent() {
     std::vector<shcache::PipelineRecord> half(list.begin(), list.begin() + list.size() / 2);
     check(plist::merge_canonical({}, {half, list}) == list && plist::merge_canonical({}, {list, half}) == list,
           "S5 union with a subset, either order: unchanged");
-    check(!std::filesystem::exists(dir / "color-splash.nwpr"),
-          "S5 no priority tags from the earlier mixed-save catalog");
+    plist::PriorityTags tags;
+    check(plist::read_priority(dir / "color-splash.nwpr", tags).empty() && !tags.empty(),
+          "S5 prewarm sidecar parses");
+    auto pruned = tags;
+    check(plist::prune_priority(pruned, list) == 0,
+          "S5 every sidecar id is a record of the shipped list (sidecar not stale)");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && sigs.size() == 337,
+    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && sigs.size() == 355,
           "S5 signature file parses");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S5 signature file is canonical (deduplicated by program + signature, sorted)");
     std::vector<plist::VariantRecord> variants;
-    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && variants.size() == 10,
+    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && variants.size() == 11,
           "S5 register-variant file parses");
 #endif
 }
