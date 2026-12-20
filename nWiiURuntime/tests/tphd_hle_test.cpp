@@ -632,6 +632,115 @@ void test_save_remove_and_rollback() {
                   "legacy unjournaled saves report rollback unsupported");
 }
 
+// More async twins (FS read/write/stat/seek/closedir, SAVE*Async): each is
+// its synchronous command with FSAsyncData* after the error mask.
+void test_more_fs_and_save_async_twins() {
+    Dirs dirs;
+    Rig rig({{"coreinit", "FSInit"}, {"coreinit", "FSAddClient"},
+             {"coreinit", "FSInitCmdBlock"}, {"coreinit", "FSGetAsyncResult"},
+             {"coreinit", "OSInitMessageQueue"}, {"coreinit", "OSReceiveMessage"},
+             {"coreinit", "FSOpenFile"}, {"coreinit", "FSCloseFile"},
+             {"coreinit", "FSReadFileAsync"}, {"coreinit", "FSWriteFileAsync"},
+             {"coreinit", "FSWriteFileWithPos"}, {"coreinit", "FSWriteFileWithPosAsync"},
+             {"coreinit", "FSSetPosFileAsync"}, {"coreinit", "FSGetStatFileAsync"},
+             {"coreinit", "FSOpenDir"}, {"coreinit", "FSCloseDirAsync"},
+             {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"},
+             {"nn_save", "SAVEOpenFileAsync"}, {"nn_save", "SAVEMakeDirAsync"},
+             {"nn_save", "SAVEGetStatAsync"}, {"nn_save", "SAVEOpenDirAsync"},
+             {"nn_save", "SAVERemoveAsync"}, {"nn_save", "SAVEFlushQuotaAsync"},
+             {"nn_save", "SAVERollbackQuotaAsync"}},
+            dirs.title, dirs.save);
+    constexpr uint32_t client = kData + 0x10000;
+    constexpr uint32_t block = kData + 0x12000;
+    constexpr uint32_t path = kData + 0x14000;
+    constexpr uint32_t mode = kData + 0x14100;
+    constexpr uint32_t handle_out = kData + 0x14200;
+    constexpr uint32_t buffer = kData + 0x14300;
+    constexpr uint32_t async_data = kData + 0x14400;
+    constexpr uint32_t queue = kData + 0x14500;
+    constexpr uint32_t slots = kData + 0x14600;
+    constexpr uint32_t msg = kData + 0x14700;
+    constexpr uint32_t stat = kData + 0x14800;
+    constexpr uint32_t mask = 0xFFFFFFFF;
+    rig.call("FSInit");
+    rig.call("FSAddClient", {client, 0});
+    rig.call("FSInitCmdBlock", {block});
+    rig.call("OSInitMessageQueue", {queue, slots, 4});
+    rig.call("SAVEInit");
+    rig.call("SAVEInitSaveDir", {3});
+    rig.wr(async_data, 0);
+    rig.wr(async_data + 4, 0);
+    rig.wr(async_data + 8, queue);
+    rig.machine->main_context().gpr[1] = kFakeSp;
+    auto completed = [&](const char* what) {
+        rig.call("OSReceiveMessage", {queue, msg, 0});
+        test::require(rig.r3() == 1, what);
+        rig.call("FSGetAsyncResult", {msg});
+        return static_cast<int32_t>(rig.rd(rig.r3() + 0x24));
+    };
+
+    rig.str(path, "dir");
+    rig.call("SAVEMakeDirAsync", {client, block, 3, path, mask, async_data});
+    test::require(rig.r3() == 0 && completed("SAVEMakeDirAsync posts") == 0 &&
+                      std::filesystem::is_directory(dirs.save / "slot-3" / "dir"),
+                  "SAVEMakeDirAsync creates the directory");
+    rig.str(path, "w.bin");
+    rig.str(mode, "w");
+    rig.call("SAVEOpenFileAsync", {client, block, 3, path, mode, handle_out, mask, async_data});
+    test::require(rig.r3() == 0 && completed("SAVEOpenFileAsync posts") == 0,
+                  "SAVEOpenFileAsync opens for writing");
+    const uint32_t handle = rig.rd(handle_out);
+    rig.str(buffer, "ABCD");
+    rig.wr(kFakeSp + 8, async_data);  // FSWriteFileAsync: mask in r10, data at sp+8
+    rig.call("FSWriteFileAsync", {client, block, buffer, 1, 4, handle, 0, mask});
+    test::require(rig.r3() == 0 && completed("FSWriteFileAsync posts") == 4,
+                  "FSWriteFileAsync writes 4 elements");
+    rig.str(buffer, "xy");
+    rig.wr(kFakeSp + 8, mask);        // FSWriteFileWithPos: mask at sp+8
+    rig.call("FSWriteFileWithPos", {client, block, buffer, 1, 2, 1, handle, 0});
+    test::require(rig.r3() == 2, "FSWriteFileWithPos writes at position 1");
+    rig.wr(kFakeSp + 0xC, async_data);
+    rig.str(buffer, "Z");
+    rig.call("FSWriteFileWithPosAsync", {client, block, buffer, 1, 1, 3, handle, 0});
+    test::require(completed("FSWriteFileWithPosAsync posts") == 1, "write at position 3");
+    rig.call("FSSetPosFileAsync", {client, block, handle, 0, mask, async_data});
+    test::require(completed("FSSetPosFileAsync posts") == 0, "seek completes");
+    rig.call("FSGetStatFileAsync", {client, block, handle, stat, mask, async_data});
+    test::require(completed("FSGetStatFileAsync posts") == 0, "stat completes");
+    rig.call("FSCloseFile", {client, block, handle, mask});
+    std::string disk;
+    std::getline(std::ifstream(dirs.save / "slot-3" / "w.bin", std::ios::binary), disk);
+    test::require(disk == "AxyZ", "async and positioned writes land in the file");
+
+    rig.call("SAVEGetStatAsync", {client, block, 3, path, stat, mask, async_data});
+    test::require(completed("SAVEGetStatAsync posts") == 0, "SAVEGetStatAsync finds the file");
+    rig.str(path, "dir");
+    rig.call("SAVEOpenDirAsync", {client, block, 3, path, handle_out, mask, async_data});
+    test::require(completed("SAVEOpenDirAsync posts") == 0, "SAVEOpenDirAsync opens");
+    rig.call("FSCloseDirAsync", {client, block, rig.rd(handle_out), mask, async_data});
+    test::require(completed("FSCloseDirAsync posts") == 0, "FSCloseDirAsync closes");
+    rig.str(path, "w.bin");
+    rig.call("SAVERemoveAsync", {client, block, 3, path, mask, async_data});
+    test::require(completed("SAVERemoveAsync posts") == 0 &&
+                      !std::filesystem::exists(dirs.save / "slot-3" / "w.bin"),
+                  "SAVERemoveAsync deletes");
+    rig.call("SAVEFlushQuotaAsync", {client, block, 3, mask, async_data});
+    test::require(completed("SAVEFlushQuotaAsync posts") == 0, "flush completes");
+    rig.call("SAVERollbackQuotaAsync", {client, block, 3, mask, async_data});
+    test::require(completed("SAVERollbackQuotaAsync posts") == -14,
+                  "rollback result matches the synchronous command");
+
+    rig.str(path, "/vol/content/data.bin");
+    rig.str(mode, "r");
+    rig.call("FSOpenFile", {client, block, path, mode, handle_out, mask});
+    const uint32_t reader = rig.rd(handle_out);
+    rig.wr(kFakeSp + 8, async_data);
+    rig.call("FSReadFileAsync", {client, block, buffer, 1, 6, reader, 0, mask});
+    test::require(completed("FSReadFileAsync posts") == 6 &&
+                      rig.image.memory.read8(buffer + 5, 0) == '5',
+                  "FSReadFileAsync reads from the current position");
+}
+
 // ------------------------------------------------------- padscore/vpad/misc
 void test_kpad_and_vpad_setters_record_state() {
     Rig rig({{"padscore", "KPADInit"}, {"padscore", "KPADShutdown"},
@@ -907,6 +1016,7 @@ void test_zlib_rejects_bad_streams_and_data() {
 } // namespace
 
 int main() {
+    test_more_fs_and_save_async_twins();
     test_every_new_import_is_bound();
     test_semaphore_counts_blocks_and_wakes();
     test_semaphore_rejects_uninitialised_object();
