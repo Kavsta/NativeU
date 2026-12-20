@@ -1,4 +1,4 @@
-# Nintendo Land on WiiURecompMac
+# Nintendo Land on NativeU
 
 [Compatibility](compatibility.md) · [Runtime settings](env.md) · [Wii U performance](wiiu-performance.md)
 

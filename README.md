@@ -1,4 +1,6 @@
-# WiiURecompMac
+# NativeU
+
+![NativeU banner for Wii and Wii U on Apple silicon](.github/branding/banner.png)
 
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 

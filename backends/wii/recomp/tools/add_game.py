@@ -42,7 +42,7 @@ import sys
 import time
 from pathlib import Path
 
-# WiiURecompMac builds each disc outside the source tree. Keep standalone defaults.
+# NativeU builds each disc outside the source tree. Keep standalone defaults.
 SOURCE = Path(__file__).resolve().parents[2]
 ROOT = Path(os.environ.get("WII_RECOMP_WORK_DIR", SOURCE))
 RECOMP = ROOT / "recomp"

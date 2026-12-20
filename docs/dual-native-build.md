@@ -1,6 +1,6 @@
 # Build Wii and Wii U games on macOS
 
-Run the same command from the WiiURecompMac root for either platform. The tool reads the input header and selects the in-tree Wii or Wii U compiler. Each backend supplies its own PowerPC translation, graphics, input and operating system code. There is no second repository to clone.
+Run the same command from the NativeU root for either platform. The tool reads the input header and selects the in-tree Wii or Wii U compiler. Each backend supplies its own PowerPC translation, graphics, input and operating system code. There is no second repository to clone.
 
 ## Build time
 
