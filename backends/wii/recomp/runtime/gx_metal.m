@@ -84,7 +84,8 @@ static struct { uint64_t key; int index; } sampler_slots[SAMPLER_SLOTS];
 static int sampler_count;
 
 // Our own pipelines: clears by color and alpha writes, copies by target format.
-static id<MTLRenderPipelineState> clear_pipelines[4], copy_color_pipelines[3], copy_depth_pipelines[3];
+static id<MTLRenderPipelineState> clear_pipelines[4], copy_color_pipelines[3], copy_depth_pipelines[3], copy_filtered_pipeline;
+static uint8_t copy_weights[3] = {0, 64, 0};  // The vertical filter for color copies (copy_filter).
 static id<MTLSamplerState> nearest_clamp, linear_clamp;
 enum { TARGET_RGBA8, TARGET_R32F, TARGET_BGRA8 };
 
@@ -257,6 +258,16 @@ static const char own_source[] =
   "  return out;\n"
   "}\n"
   "fragment float4 copy_color(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
+  // The copy filter: rows above, own and below, weighted in 64ths on 8-bit values and
+  // rounded down, as the chip does it (gx_encode.c's gx_copy_texel); alpha unfiltered.
+  "struct Filter { float4 weights; };\n"
+  "fragment float4 copy_filtered(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Filter& f [[buffer(0)]]) {\n"
+  "  float2 row = float2(0.0, f.weights.w);\n"
+  "  float4 own = t.sample(s, in.uv);\n"
+  "  float3 above = round(t.sample(s, in.uv - row).rgb * 255.0), below = round(t.sample(s, in.uv + row).rgb * 255.0);\n"
+  "  float3 sum = floor((above * f.weights.x + round(own.rgb * 255.0) * f.weights.y + below * f.weights.z) / 64.0);\n"
+  "  return float4(min(sum, 255.0) / 255.0, own.a);\n"
+  "}\n"
   "fragment float4 copy_depth(Corner in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
   "  float d = t.sample(s, in.uv);\n"
   "  return float4(d, d, d, 1.0);\n"
@@ -289,6 +300,7 @@ static void make_own_pipelines(void) {
     copy_color_pipelines[i] = own_pipeline(library, @"copy_vertex", @"copy_color", formats[i], MTLPixelFormatInvalid, MTLColorWriteMaskAll);
     copy_depth_pipelines[i] = own_pipeline(library, @"copy_vertex", @"copy_depth", formats[i], MTLPixelFormatInvalid, MTLColorWriteMaskAll);
   }
+  copy_filtered_pipeline = own_pipeline(library, @"copy_vertex", @"copy_filtered", MTLPixelFormatRGBA8Unorm, MTLPixelFormatInvalid, MTLColorWriteMaskAll);
   MTLSamplerDescriptor *s = [MTLSamplerDescriptor new];
   s.sAddressMode = s.tAddressMode = MTLSamplerAddressModeClampToEdge;
   nearest_clamp = [device newSamplerStateWithDescriptor:s];
@@ -820,7 +832,8 @@ static void prepare_copy(GxTexture *to, int width, int height, int depth, GxChan
 }
 
 // Draws `source` of `from` into `target` of `to`, shrinking or stretching it.
-static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture> to, MTLScissorRect target, int depth, int smooth, int format) {
+static void copy_pass_filtered(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture> to, MTLScissorRect target, int depth, int smooth, int format,
+                               const uint8_t *weights) {
   end_pass();
   MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
   pass.colorAttachments[0].texture = to;
@@ -828,7 +841,11 @@ static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture>
   pass.colorAttachments[0].loadAction = whole ? MTLLoadActionDontCare : MTLLoadActionLoad;
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
-  [e setRenderPipelineState:depth ? copy_depth_pipelines[format] : copy_color_pipelines[format]];
+  [e setRenderPipelineState:weights ? copy_filtered_pipeline : depth ? copy_depth_pipelines[format] : copy_color_pipelines[format]];
+  if (weights) {
+    float filter[4] = {weights[0], weights[1], weights[2], (float)EFB_SCALE / (float)from.height};  // One of the game's rows.
+    [e setFragmentBytes:filter length:sizeof filter atIndex:0];
+  }
   [e setViewport:(MTLViewport){target.x, target.y, target.width, target.height, 0, 1}];
   float w = (float)from.width, h = (float)from.height;
   float values[4] = {source.x / w, source.y / h, (source.x + source.width) / w, (source.y + source.height) / h};
@@ -839,12 +856,21 @@ static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture>
   [e endEncoding];
 }
 
+static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture> to, MTLScissorRect target, int depth, int smooth, int format) {
+  copy_pass_filtered(from, source, to, target, depth, smooth, format, 0);
+}
+
+static void copy_filter(const uint8_t weights[3]) { memcpy(copy_weights, weights, sizeof copy_weights); }
+
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {
   if (width <= 0 || height <= 0) return;
   MTLScissorRect source, target;
   prepare_copy(to, width, height, 0, channels);
   if (!copy_areas(from, width, height, &source, &target)) return;
-  if (source.width == target.width && source.height == target.height) {
+  int filtered = copy_weights[0] || copy_weights[2] || copy_weights[1] != 64;
+  if (filtered) {
+    copy_pass_filtered(efb_color, source, to->texture, target, 0, smooth, TARGET_RGBA8, copy_weights);
+  } else if (source.width == target.width && source.height == target.height) {
     end_pass();
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     [blit copyFromTexture:efb_color sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(source.x, source.y, 0) sourceSize:MTLSizeMake(source.width, source.height, 1)
@@ -1048,6 +1074,7 @@ const GxBackend gx_backend_metal = {
   .clear = clear,
   .copy_color = copy_color,
   .copy_depth = copy_depth,
+  .copy_filter = copy_filter,
   .present = present,
   .read_texture = read_texture,
   .read_picture = read_picture,

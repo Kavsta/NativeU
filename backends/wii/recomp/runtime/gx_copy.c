@@ -753,8 +753,16 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
   // cut-out picture with whatever color surrounds it.
   int width = (int)copy_width * EFB_SCALE, height = (int)copy_height * EFB_SCALE;
   copy->from_depth = from_depth;
-  if (from_depth) gx_backend->copy_depth(copy->depth_texture, &from, width, height);
-  else gx_backend->copy_color(copy->texture, &from, width, height, channels_for(control), half);
+  if (from_depth) {
+    gx_backend->copy_depth(copy->depth_texture, &from, width, height);
+  } else {
+    if (gx_backend->copy_filter) {
+      const uint8_t *f = copy->encoding.filter;
+      uint8_t weights[3] = {(uint8_t)(f[0] + f[1]), (uint8_t)(f[2] + f[3] + f[4]), (uint8_t)(f[5] + f[6])};
+      gx_backend->copy_filter(weights);
+    }
+    gx_backend->copy_color(copy->texture, &from, width, height, channels_for(control), half);
+  }
   copy->live = 1;
   copy->ticket = 0;
   copy->read_later = 0;
@@ -816,7 +824,7 @@ static Copy *usable_copy(int map) {
     // card to read it back here would stall every frame, so the card's copy is drawn.
     const CopyEncoding *e = &copy->encoding;
     int plain_filter = !e->filter[0] && !e->filter[1] && !e->filter[5] && !e->filter[6] && e->filter[2] + e->filter[3] + e->filter[4] == FILTER_WHOLE;
-    if (!plain_filter) debug_unsupported("pixel.copy_filter_aa_and_deflicker", "picture copy drawn without its vertical filter", e->filter[3]);
+    if (!plain_filter && (!gx_backend->copy_filter || copy->from_depth)) debug_unsupported("pixel.copy_filter_aa_and_deflicker", "picture copy drawn without its vertical filter", e->filter[3]);
     if (e->gamma) debug_unsupported("pixel.gamma_on_xfb_copy_1_0_1_7_2_2", "picture copy drawn without its gamma", e->gamma);
     if (e->intensity) debug_unsupported("pixel.copy_intensity_rgb_to_yuv", "picture copy drawn as red, not as YUV", e->format);
     return copy;

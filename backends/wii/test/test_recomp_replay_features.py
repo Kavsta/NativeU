@@ -1,4 +1,5 @@
 """Small scenes for what the graphics chip can do, each checked by the pixels it makes."""
+import os
 import struct
 import tempfile
 import shutil
@@ -200,6 +201,20 @@ class PictureCopies(Scene):
 
     def test_a_copy_shows_as_a_texture(self):
         self.assert_copy_shown(self.picture(textured_state(), self.scene()))
+
+    def test_the_vertical_copy_filter(self):
+        # Own row weighted 32 of 64, rows beside 0: the copy comes out at half brightness
+        # where the backend keeps the filter (Metal), and as it was, named, where it doesn't.
+        half = bp_command(0x53, (16 << 12) | (16 << 18)) + bp_command(0x54, 0)
+        whole = bp_command(0x53, (21 << 12) | (22 << 18)) + bp_command(0x54, 21)
+        made = flat_quad(self.RED, 0, 0, 64, 64) + half + copy_picture(self.TARGET, self.COPY_RGB565) + whole
+        commands = made + use_texture(self.TARGET, 64, 64, self.TEXTURE_RGB565) + textured_quad(200, 200, 300, 300)
+        picture = self.picture(textured_state(), commands)
+        if os.environ.get("WII_RECOMP_RENDERER") == "metal":
+            self.assert_pixel(picture, 250, 250, (100, 15, 30), tolerance=8)
+        else:
+            self.assert_copy_shown(picture)
+            self.assertIn("copy_filter_aa_and_deflicker", self.log)
 
     def test_memory_written_after_the_copy_wins(self):
         commands = self.scene()
