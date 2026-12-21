@@ -112,6 +112,8 @@ ctest --test-dir build --output-on-failure
 
 This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. See the [app build guide](docs/dual-native-build.md#setup) for graphics and controller dependencies.
 
+The [checked span planner](docs/checked-span-groups.md) is an experimental recompiler component with a standalone test. It does not change the code generated for games.
+
 The generic profile is a starting point for analyzing or recompiling an unidentified Wii U title.
 
 ```sh

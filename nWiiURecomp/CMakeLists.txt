@@ -127,6 +127,12 @@ add_executable(ppc_pairs_test "${PROJECT_SOURCE_DIR}/nWiiURecomp/tests/ppc_pairs
 target_link_libraries(ppc_pairs_test PRIVATE nwiiu_recomp)
 target_include_directories(ppc_pairs_test PRIVATE "${PROJECT_SOURCE_DIR}/nWiiUAnalyzer/tests")
 add_test(NAME ppc_pairs_test COMMAND ppc_pairs_test)
+
+# Title-independent planner fixture. Does not enable a generated fast path.
+add_executable(checked_span_group_test tests/checked_span_group_test.cpp)
+target_include_directories(checked_span_group_test PRIVATE include)
+add_test(NAME checked_span_group_test COMMAND checked_span_group_test)
+
 # Synthetic kernels only. Compile the current emitter's scalar and region
 # output side by side, without a golden file or a game dependency.
 add_executable(integer_regions_fixture tests/integer_regions_fixture.cpp)
