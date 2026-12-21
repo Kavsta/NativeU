@@ -5,6 +5,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -95,6 +96,13 @@ class Runtime(unittest.TestCase):
 
     def test_window_placement_settings(self):
         self.build_and_run([HERE / "c/test_window_place.c", RUNTIME / "window_place.c"])
+
+    @unittest.skipUnless(sys.platform == "darwin" and Path("/opt/homebrew/include/spirv_cross/spirv_cross_c.h").exists(),
+                         "needs macOS with Homebrew's shaderc and spirv-cross")
+    def test_metal_shader_translation(self):
+        libraries = ["-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-lshaderc_shared"]
+        libraries += [f"-lspirv-cross-{name}" for name in ["c", "msl", "glsl", "hlsl", "cpp", "reflect", "util", "core"]] + ["-lc++"]
+        self.build_and_run([HERE / "c/test_metal_shader.c", RUNTIME / "gx_metal_shader.c"], flags=libraries)
 
     def test_video_interface_timing(self):
         self.build_and_run([HERE / "c/test_vi.c", RUNTIME / "vi.c"])

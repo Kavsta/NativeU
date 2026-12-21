@@ -15,7 +15,36 @@
 #include "dff.h"
 #include "gx_backend.h"
 #include "gx_inspect.h"
+#ifdef GX_WITH_VULKAN
 #include "gx_vulkan.h"
+#endif
+#ifdef GX_WITH_METAL
+typedef void (*GxMetalPictureSink)(const uint8_t *rgba, int width, int height);
+extern GxMetalPictureSink gx_metal_picture_sink;
+#endif
+
+// The backend to play with: WII_RECOMP_RENDERER, as in the console, among those built in.
+static void picture_sink(void (*sink)(const uint8_t *, int, int)) {
+#ifdef GX_WITH_VULKAN
+  if (gx_backend == &gx_backend_vulkan) vk_picture_sink = sink;
+#endif
+#ifdef GX_WITH_METAL
+  if (gx_backend == &gx_backend_metal) gx_metal_picture_sink = sink;
+#endif
+}
+
+static void choose_backend(void) {
+  const char *wanted = getenv("WII_RECOMP_RENDERER");
+#ifdef GX_WITH_METAL
+  if (wanted && !strcmp(wanted, "metal")) { gx_backend = &gx_backend_metal; return; }
+#endif
+#ifdef GX_WITH_VULKAN
+  gx_backend = &gx_backend_vulkan;
+#else
+  gx_backend = &gx_backend_metal;
+#endif
+  (void)wanted;
+}
 
 enum {
   COMMAND_BP = 0x61, BP_COMMAND_BYTES = 5, XF_REGISTERS_START = 0x1000,
@@ -252,8 +281,8 @@ int main(int argc, char **argv) {
   guest_memory_init();
   if (!mem1 || !mem2) stop_because("no memory for the Wii's", strerror(errno));
 
-  gx_backend = &gx_backend_vulkan;
-  vk_picture_sink = keep_picture;
+  choose_backend();
+  picture_sink(keep_picture);
   gx_backend->window_ready(0);
   load_registers(dff);
   clear_whole_picture(dff);
@@ -289,7 +318,7 @@ int main(int argc, char **argv) {
   // Pictures aren't read back while timing, as a game never waits for that.
   double slowest = 0, total = 0, working = 0;
   uint32_t timed = 0;
-  vk_picture_sink = 0;
+  picture_sink(0);
   stage_sample_thread(1);  // WII_RECOMP_SLOW_SAMPLES=graphics: where the timed frames' time goes (debug.h).
   for (uint32_t turn = 1; turn < repeats; turn++) {
     load_registers(dff);

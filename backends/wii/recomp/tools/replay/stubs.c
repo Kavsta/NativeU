@@ -29,3 +29,8 @@ void window_size(int *width, int *height) { *width = *height = 0; }
 // The player has no title, so it keeps no shader recipes.
 void gx_recipe_note(GxShader shader, const GxRenderState *state) { (void)shader; (void)state; }
 void gx_recipes_start(void) {}
+
+// The player saves every picture itself, so the control pipe's shot is never asked for.
+#include "gx_shot.h"
+int gx_shot_wanted(void) { return 0; }
+void gx_shot_write(const uint8_t *rgba, int width, int height) { (void)rgba; (void)width; (void)height; }
