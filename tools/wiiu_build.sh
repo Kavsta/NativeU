@@ -85,22 +85,36 @@ if [ "${1:-}" = "__r" ]; then
     load_conf "$t"; echo "registered $t: config=$CONFIG rpx=${RPX:-unset} genopts=${GENOPTS:-none} genenv=${GENENV:-none} prefix=${PREFIX:-(resolved after the first source apply)}" ;;
   publish)    # TITLE: clone the last stripped binary to $WB_BIN/TITLE-native-SHA8 on this Mac (sha verified)
     t="$1"; load_conf "$t"; L_EXE=""; L_SHA256=""
-    eval "$(sed 's/^\([A-Z0-9_]*\)=\(.*\)$/L_\1="\2"/' "$WB/state/$t.last" 2>/dev/null)"
-    [ -n "$L_SHA256" ] && [ -f "$L_EXE" ] || die "no stripped binary recorded for $t (build with native first)"
-    BD="$HOME/${WB_BIN:-wiiu/bin}"; NAME="$t-native-${L_SHA256:0:8}"; mkdir -p "$BD"
-    if [ -f "$BD/$NAME.verified" ]; then echo "already published: $BD/$NAME (verified)"; exit 0; fi
-    cp -c "$L_EXE" "${BD:?}/${NAME:?}.tmp" 2>/dev/null || cp "$L_EXE" "${BD:?}/${NAME:?}.tmp" || die "copy failed"
-    GOT="$(shasum -a 256 "${BD:?}/${NAME:?}.tmp" | cut -d' ' -f1)"
-    [ "$GOT" = "$L_SHA256" ] || { rm -f "${BD:?}/${NAME:?}.tmp"; die "SHA MISMATCH ($GOT != $L_SHA256): $L_EXE changed since the build (rebuild)" 3; }
-    chmod +x "${BD:?}/${NAME:?}.tmp"; mv "${BD:?}/${NAME:?}.tmp" "$BD/$NAME"; echo "$L_SHA256" > "$BD/$NAME.verified"
-    echo "PUBLISHED $BD/$NAME sha verified" ;;
+    record="$WB/state/$t.last"
+    [ -f "$record" ] || die "no build recorded for $t"
+    while IFS= read -r field; do
+      case "$field" in EXE=*) L_EXE="${field#EXE=}";; SHA256=*) L_SHA256="${field#SHA256=}";; esac
+    done < "$record"
+    [[ "$L_SHA256" =~ ^[a-f0-9]{64}$ ]] && [ -f "$L_EXE" ] || die "no stripped binary recorded for $t (build with native first)"
+    BD="$HOME/${WB_BIN:-wiiu/bin}"; NAME="$t-native-${L_SHA256:0:8}"; mkdir -p "$BD" || die "cannot create publish directory"
+    dest="$BD/$NAME"
+    digest() { shasum -a 256 "$1" | cut -d' ' -f1; }
+    if [ -e "$dest.verified" ] || [ -L "$dest.verified" ]; then
+      [ -f "$dest.verified" ] && [ ! -L "$dest.verified" ] && [ ! -L "$dest" ] &&
+        [ -f "$dest" ] && [ -x "$dest" ] && [ "$(cat "$dest.verified")" = "$L_SHA256" ] &&
+        [ "$(digest "$dest")" = "$L_SHA256" ] || die "published binary or marker differs from build record" 3
+      echo "already published: $dest (verified)"; exit 0
+    fi
+    [ ! -e "$dest" ] && [ ! -L "$dest" ] || die "unverified file already exists: $dest" 3
+    tmp="$(mktemp -d "$BD/.publish.XXXXXXXX")" || die "cannot create temporary publish directory"
+    trap 'rm -f "$tmp/bin" "$tmp/hash"; rmdir "$tmp"' EXIT
+    cp -c "$L_EXE" "$tmp/bin" 2>/dev/null || cp "$L_EXE" "$tmp/bin" || die "copy failed"
+    [ "$(digest "$tmp/bin")" = "$L_SHA256" ] || die "SHA MISMATCH: $L_EXE changed since the build (rebuild)" 3
+    chmod +x "$tmp/bin" && printf '%s\n' "$L_SHA256" > "$tmp/hash" || die "cannot prepare published binary"
+    ln "$tmp/bin" "$dest" && ln "$tmp/hash" "$dest.verified" || die "could not publish $dest"
+    echo "PUBLISHED $dest sha verified" ;;
   manifest)   # print the stored source manifest of TITLE (for the overlay base)
     load_conf "$1"; cat "$SRC/.wb/manifest.tsv" 2>/dev/null || true ;;
   adopt)      # TITLE SRC [TOOLS NATIVE EXPORT]
     t="$1"; load_conf "$t"; SRC="${2:?}"; TOOLS="${3:-$SRC/build}"; NATIVE="${4:-$SRC/build/$EXPORT_NAME}"; EXPORT="${5:-$SRC/export/$EXPORT_NAME}"
     [ -f "$TOOLS/CMakeCache.txt" ] || die "no CMakeCache.txt in $TOOLS"
     [ -f "$NATIVE/CMakeCache.txt" ] || echo "note: $NATIVE not configured (first native build will configure it, a FULL shard build)"
-    printf 'SRC=%s\nTOOLS=%s\nNATIVE=%s\nEXPORT=%s\n' "$SRC" "$TOOLS" "$NATIVE" "$EXPORT" > "$WB/state/$t.conf"
+    printf 'SRC=%q\nTOOLS=%q\nNATIVE=%q\nEXPORT=%q\n' "$SRC" "$TOOLS" "$NATIVE" "$EXPORT" > "$WB/state/$t.conf"
     python3 -I "$HERE/wiiu_build_helper.py" adopt --src "$SRC"
     GJ="$(python3 -I "$HERE/wiiu_build_helper.py" genid --src "$SRC" --export "$EXPORT")"
     echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"

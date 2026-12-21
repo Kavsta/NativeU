@@ -276,7 +276,7 @@ class T(unittest.TestCase):
         self.assertIn("GENOPTS=--chain-blocks\n", conf)
         # publish: nothing built yet -> refused; then a recorded stripped binary is cloned as TITLE-native-SHA8
         self.assertNotEqual(r("publish", "newgame").returncode, 0)
-        exe = os.path.join(wb, "build", "newgame", "newgame-native")
+        exe = os.path.join(wb, "build", "newgame", "newgame $version-native")
         os.makedirs(os.path.dirname(exe))
         with open(exe, "wb") as fh:
             fh.write(b"binary")
@@ -290,6 +290,13 @@ class T(unittest.TestCase):
             self.assertEqual(fh.read(), b"binary")
         self.assertTrue(os.access(pub, os.X_OK))
         self.assertIn("already published", r("publish", "newgame").stdout)
+        with open(pub, "wb") as fh:
+            fh.write(b"changed after publish")
+        self.assertEqual(r("publish", "newgame").returncode, 3)
+        os.remove(pub)
+        self.assertEqual(r("publish", "newgame").returncode, 3)
+        with open(pub, "wb") as fh:
+            fh.write(b"unverified")
         # a binary that changed after the build is refused (no .verified written)
         os.remove(pub + ".verified")
         os.remove(pub)
