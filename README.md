@@ -12,11 +12,12 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi**, and a Mushroom Park board turn in **Mario Party 10**. In **Nintendo Land**, scripted GamePad input cleared the first two gates of Yoshi’s Fruit Cart. A [later graphics check](docs/nintendo-land.md#graphics-and-pipeline-verification) confirmed the Mii faces and entrance sign and measured **59.65 FPS** during part of Gate 1. The plaza ran more slowly.
 
+[Wind Waker HD EU v0](docs/games/wwhd-bringup.md) reached Outset Island and the Great Sea. [Twilight Princess HD EU v81](docs/games/tphd-bringup.md#european-v81-bring-up-notes) reached Ordon and loaded later saves. The contributor measured 30 FPS on those routes.
 [Twilight Princess HD USA v81](docs/games/tphd-bringup.md) is playable through the opening route to Ordon Spring. The game targets 30 FPS. The list covers tested revisions, known issues and games that still stop at startup. Full playthroughs remain unverified.
 
 [Splatoon USA v288](docs/wiiu-performance.md#splatoon-usa-v288) cleared the offline tutorial and Inkopolis News with experimental Metal settings. A separate launch restored control in Inkopolis Plaza from a save. In the [latest focused comparison](docs/splatoon-firing.md#moving-fire-and-guest-cpu-time), the heavier moving-fire sequence ran at **48.70–49.43 FPS**. An earlier Plaza run averaged **29.97 FPS**. Visual defects, frame drops and loading hitches remain.
 
-[Paper Mario: Color Splash](docs/games/color-splash.md) uses the shared Wii U runtime. EU v0 includes the first-visit shader catalog from [SplashComp](https://github.com/Kavsta/SplashComp). USA v16 compiles shaders on demand each session.
+[Paper Mario: Color Splash](docs/games/color-splash.md) uses the shared Wii U runtime. EU v0 includes the first-visit shader catalog from [SplashComp](https://github.com/Kavsta/SplashComp). For additional coverage, EU v0 builds can [opt into 1,729 pipelines and tiered prewarming](docs/games/color-splash.md#extended-eu-catalog). USA v16 compiles shaders on demand each session.
 
 ## Build either platform
 
@@ -85,7 +86,8 @@ The [Color Splash profile and CafeLibs support](docs/games/color-splash.md) inco
 ## Framework and Zelda profiles
 
 The Wind Waker HD and Twilight Princess HD European profiles come from
-[computerguy526’s fork](https://github.com/computerguy526/WiiURecompMac/branches).
+[computerguy526’s NativeU work](https://github.com/computerguy526/NativeU/pull/1).
+The [Color Splash contribution](https://github.com/computerguy526/NativeU/pull/2) adds the expanded EU catalog and a private save-copy tool.
 The USA v81 Twilight Princess profile shares the verified European pipeline list and uses a separate save directory.
 See [Choosing a Wii U build](docs/compatibility.md#choosing-a-wii-u-build) for
 matching revisions, configuration files and launch settings. The bundled pipeline

@@ -32,6 +32,10 @@ The private run produced nonzero 48 kHz stereo samples through a dummy audio dev
 
 ## European v81 bring-up notes
 
+[NativeU PR 1](https://github.com/computerguy526/NativeU/pull/1) reports control in Ordon from a New Game and short sessions from 23 community saves. With 1,831 pipeline records, the contributor reported zero live compiles and a steady 30 FPS on an M6 Mac with Metal. Some grass and light shafts are missing. Long sessions remain unverified. The [load sequence](../../tools/tphd-pad-load1.txt) is an input script and requires your own compatible save.
+
+Both v81 profiles enable pipeline retries. The shared list adds one record to the 1,830 used in the earlier US test. The US results above refer to that earlier list.
+
 The following observations and timings come from the earlier European profile work.
 
 ## Gates (`NWIIU_PROFILE=tphd`)

@@ -1,6 +1,6 @@
 # Paper Mario: Color Splash on Apple silicon
 
-Use the [shared app builder](../dual-native-build.md#paper-mario-color-splash) with your own extracted EU v0 or USA v16 game. Keep the game folder at its original location. If macOS signing reports Finder metadata in a synced directory, choose a new app path under a local folder such as `~/Applications`. The resulting app contains the recompiled runner, configuration and, for EU v0, shader metadata. Game assets stay in the original folder.
+Use the [shared app builder](../dual-native-build.md#paper-mario-color-splash) with your own extracted EU v0 or USA v16 game or [decrypted WUA](../dual-native-build.md#wii-u-archives). Keep the game folder at its original location. If macOS signing reports Finder metadata in a synced directory, choose a new app path under a local folder such as `~/Applications`. The resulting app contains the recompiled runner, configuration and, for EU v0, shader metadata. Game assets stay in the original folder.
 
 ## Revision and defaults
 
@@ -18,7 +18,30 @@ Each edition writes `latest.log` and `saves/` under `~/Library/Application Suppo
 
 The standalone SplashComp save stays in its original location. To test privately, set `NWIIU_USER_DIR` to a new absolute directory and `NWIIU_INPUT_CONFIG` to a private file before invoking `Contents/MacOS/Launch`. To continue an existing playthrough, quit both apps and copy the desired save’s `slot-1` into an empty `saves/` folder.
 
-The EU [catalog](../../configs/color-splash) comes from [SplashComp 21dc817](https://github.com/Kavsta/SplashComp/tree/21dc817/configs/color-splash). It preserves the first-visit release introduced in [53da7ab](https://github.com/Kavsta/SplashComp/commit/53da7ab). It contains 1,337 pipeline records, 337 shader signatures and 10 register variants. The earlier mixed-save list and priority file are excluded. First launch scans the local game files and compiles for the local GPU. Paint progress lives in the save. Unseen effects and routes may still compile additional pipelines.
+The default EU [catalog](../../configs/color-splash) comes from [SplashComp 21dc817](https://github.com/Kavsta/SplashComp/tree/21dc817/configs/color-splash). It preserves the first-visit release introduced in [53da7ab](https://github.com/Kavsta/SplashComp/commit/53da7ab). It contains 1,337 pipeline records, 337 shader signatures and 10 register variants. The earlier mixed-save list and priority file are excluded. First launch scans the local game files and compiles for the local GPU. Paint progress lives in the save. Unseen effects and routes may still compile additional pipelines.
+
+## Extended EU catalog
+
+For EU v0, you can opt into [computerguy526’s expanded catalog](https://github.com/computerguy526/NativeU/pull/2). It adds 392 records from earlier captures to the 1,337 first-visit records. This combined set has 355 signatures and 11 register variants. The accompanying `.nwpr` file prioritises a subset when a matching save is present. A New Game prepares the full list, so the first launch can take longer.
+
+```sh
+python3 tools/native_build.py "/path/to/Color Splash.wua" --splash-extended \
+  --app "$HOME/Applications/Color Splash Extended.app"
+```
+
+Omit `--splash-extended` for the first-visit build. The builder rejects the flag for other titles and revisions. The EU apps share saves. Their default shader caches are separate, with an `-extended` suffix for the larger catalog. An explicit `NWIIU_SHADER_CACHE_DIR` overrides this separation. Neither catalog changes paint progress.
+
+### Testing a private save copy
+
+With the game closed, work from a private copy of `data00.bin`. Run the checks below and replace `ROOM_FROM_LIST` with a room printed by `list`. Choose a new output path outside the live save folder.
+
+```sh
+python3 tools/pm_save_warp.py check /path/to/copy/data00.bin
+python3 tools/pm_save_warp.py list /path/to/copy/data00.bin
+python3 tools/pm_save_warp.py warp /path/to/copy/data00.bin --map ROOM_FROM_LIST --out /path/to/new/data00.bin
+```
+
+The editor verifies the checksum, checks the room table and refuses to overwrite existing files. A room entry alone cannot guarantee a valid entrance or matching story state.
 
 ## Verification
 
@@ -61,7 +84,7 @@ The Japanese edition remains unverified. See [regional settings](../dual-native-
 
 The profile, shader metadata, launcher settings, input behavior, smoke route and CafeLibs work draw on [SplashComp](https://github.com/Kavsta/SplashComp). Credit to Volodymyr Vovchok / BlackLine Interactive, computerguy526, Kavsta and contributors. The [upstream license](../../configs/color-splash/LICENSE) is included in the app as `Contents/Resources/SplashComp-LICENSE.txt`.
 
-### Checks on 20 December 2026 (NativeU, Mac mini M6, play from `.wua`)
+### Extended catalog checks reported by the contributor on 20 December 2026 (Mac mini M6)
 
 An EU v0 `.wua` (RPX SHA-256 matched the profile) ran the 1,729-record list with the tiered-prewarm sidecar. The New Game start matched the earlier line frame for frame (title screen, intro movie, rain scene, fireplace, Mario and Peach), and the title screen matched the reference title-loop video. The Port Prisma pad route from a private save reached the map through swap 1,960 with the same pictures as the previous line. Differences were animation phase only.
 

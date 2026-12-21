@@ -55,6 +55,7 @@ max_vs_signatures_per_program = 8
 # register-derived key words are kept, no shader data), converted by tools/shader_cemu_convert.py (legacy pipeline hash,
 # canonical fetch, depth-unit poly offset): 1830 records / 1217 vertex signatures, check 0 unresolved, 89 % of our
 # harvested identities reproduced exactly, gates 0 live compiles on route + 3 saves.
+# One later save capture brings the shipped v81 list to 1831 records.
 [shader_list]
 list       = "configs/tphd-eu-v81/tphd-eu-v81.nwpl"
 signatures = "configs/tphd-eu-v81/tphd-eu-v81.nwsg"

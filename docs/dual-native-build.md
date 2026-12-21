@@ -63,6 +63,8 @@ python3 tools/native_build.py "/path/to/Color Splash" --inspect
 python3 tools/native_build.py "/path/to/Color Splash" --app "$HOME/Applications/Color Splash.app"
 ```
 
+For EU v0 only, add `--splash-extended` to the app command to bundle the larger catalog and its matching prewarm priorities. Use a new app path. The [two catalog options](games/color-splash.md#extended-eu-catalog) share the EU save directory and have separate default shader cache directories.
+
 #### Twilight Princess HD
 
 Use the complete v81 game folder. The US opening test used the standard native build with the optional SPIRV-Tools optimiser available at configure time.

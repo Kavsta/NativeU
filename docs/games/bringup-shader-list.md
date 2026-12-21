@@ -13,15 +13,14 @@ S0-S5 are implemented, unit tested and env/profile-gated (default off), and
 Color Splash has a harvested list in `configs/color-splash/`. The rehearsal
 results (R) and the profile switch are recorded at the end of this file.
 
-This line ships that catalog as a union with the earlier harvests (1,729
-records, 355 signatures; `shader_list_test` S5 checks the union form), so a
-catalog from another save lineage is added with `--add`, not swapped in.
+The default EU app packages the 1,337-record first-visit catalog with 337 signatures and 10 register variants. The [extended option](color-splash.md#extended-eu-catalog) packages 1,729 records with 355 signatures, 11 variants and a matching priority file. The S5 test verifies that both lists are canonical, that the larger list includes the default set, and that all priority IDs resolve. Keep the two catalogs separate when updating them.
+
 For the current Color Splash source release, build the list from documented
 New Game and early-story captures. The 1,337-entry catalog combines normal
 story footage and shader journals from room landings on early saves. A
 room landing covers the draws seen during the visit. First-time encounters
 and cutscenes have their own verification. See the
-[Color Splash release notes](../release.md).
+[Color Splash verification notes](color-splash.md#verification).
 
 Goal: a player's first launch builds every shader pipeline the title is known to
 use behind the progress card. After that, play shows **zero live compiles**.

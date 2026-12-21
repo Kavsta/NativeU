@@ -39,7 +39,7 @@ Speed set (frame-identical, cutscene 13.8 -> ~21+ fps):
 
 ## Shader list
 
-The `wwhd-fast` profile includes 12,873 pipeline records and 3,862 vertex
+The `wwhd-fast` profile includes 12,875 pipeline records and 3,862 vertex
 signatures. The [profile](../../configs/wwhd-eu-v0.toml) records how they were
 collected. The smoke route checks live compiles against the title's allowlist.
 Use the [shader list guide](bringup-shader-list.md) when refreshing the list.
@@ -55,7 +55,13 @@ Use the [shader list guide](bringup-shader-list.md) when refreshing the list.
 
 (swkbd HLE, RT_MIP and POS_INVARIANT are already on the shared base.)
 
-## State
+## EU gameplay checks
+
+[NativeU PR 1](https://github.com/computerguy526/NativeU/pull/1) reports a scripted New Game through the Outset lookout and a chapter 3 save on the Great Sea. Both runs held the 30 FPS target on the contributor’s M6 Mac with Metal and recorded zero live shader compiles. Some cast shadows and glyphs are missing, and the sky is oversaturated. Later islands and dungeons still need verification.
+
+The profile now preserves pending depth clears when a draw is skipped and retries failed pipelines after a delay. It also enables shader optimisation. These settings are in the [EU profile](../../configs/wwhd-eu-v0.toml).
+
+## Earlier results
 
 Title -> file select -> name entry (SWKBD_TEXT) -> Outset cutscene renders
 correctly; HUD / control is reached at about swap 3450. 21-26 fps on an

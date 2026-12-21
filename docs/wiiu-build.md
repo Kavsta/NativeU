@@ -4,7 +4,7 @@ For local Wii or Wii U app builds, use the [dual-platform builder](dual-native-b
 
 For a clean local build, run `tools/fresh-build-check.sh <repository> <branch> <new-directory>`.
 Set `WWHD_RPX` or `TPHD_RPX` to the absolute path to a matching EU executable to also compile the corresponding runner.
-For Color Splash, set `PM_RPX` and `PM_CONFIG` to the executable and the companion project's profile.
+For Color Splash EU v0, set `PM_RPX` to the matching executable and `PM_CONFIG` to the absolute path of `configs/color-splash.toml`.
 Keep dumps and saves outside the source checkout.
 
 ## Generate a native runner locally
@@ -40,7 +40,7 @@ For USA v81, use the [dual-platform builder](dual-native-build.md#twilight-princ
    shard-identity check -> apply -> configure (first time only) -> tools build -> ctest (set below) -> native runner build -> `strip -x` in place ->
    sha256 -> `state/<title>.last` + `logs/index.tsv`.
 4. `--ship` (or `ship TITLE`) publishes the stripped binary on the build Mac itself (the build Mac is also the run Mac) as
-   `$HOME/wiiu/bin/<title>-native-<sha8>` (APFS clone, `WB_BIN` overrides the dir) and only writes `<name>.verified` after its sha256 matches the build record.
+   `$HOME/wiiu/bin/<title>-native-<sha8>` (APFS clone, `WB_BIN` overrides the dir) and only writes `<name>.verified` after its SHA-256 matches the build record. Running `ship` again checks both the existing binary and its marker. A mismatch stops publication. Inspect the build record and use a fresh `WB_BIN` directory if you need to preserve a previous output.
 5. Titles are data: `register TITLE --config configs/X.toml --rpx /path/on/build-mac/code/X.rpx` records the profile and the RPX (game data never
    leaves the build Mac). The CMake target is `<target_prefix>-native` from the profile. With an RPX registered, a native build generates the export
    on the build Mac when it is missing (or with `--regen-export`, e.g. after generator changes) and then runs the shard-identity checks against it.
@@ -92,3 +92,7 @@ Quiet window: while `$HOME/wiiu/QUIET` exists on the build Mac (a perf run owns 
 Exit codes: 0 ok, 3 STOP/refused paths, 4 lock busy, 5 disk guard, 6 shard identity changed, 7 overlay verify failed, 8 configure, 9 build, 10 tests,
 11 export missing, 12 native build, 13 quiet window did not end, 14 generated export needs refresh. Never build by hand in these trees; do not make private copies of the source or build trees; to stop a
 running job create `$HOME/wiiu/wb/STOP`.
+
+## Checking a run
+
+`tools/smoke_all.sh` prints a health summary for each runner log. To review a saved log separately, run `python3 tools/run_health.py /path/to/runner.log`. Compare the same revision, save and input route. Inspect warnings, live pipeline builds and missing calls before drawing conclusions from the FPS figure. A clean log alone cannot verify the picture or controls.

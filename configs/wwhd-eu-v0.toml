@@ -60,7 +60,8 @@ max_vs_signatures_per_program = 8
 # our renderer keys them (recall vs our harvests 83.9 %; prewarm builds all with 0 failed; the converted-only list cuts live
 # compiles 75-100 % on three saves). No Cemu code or cache file is shipped or read at run time. 12873 records,
 # 3862 vertex signatures, 0 register variants; all resolve on a fresh machine through the first-launch scan
-# (sarc_gfd included). Used when NWIIU_SHADER_LIST=1 (wwhd-fast).
+# (sarc_gfd included). Two later sea and walking captures bring the shipped list to 12875 records.
+# Used when NWIIU_SHADER_LIST=1 (wwhd-fast).
 [shader_list]
 list       = "configs/wwhd-eu-v0/wwhd-eu-v0.nwpl"
 signatures = "configs/wwhd-eu-v0/wwhd-eu-v0.nwsg"
