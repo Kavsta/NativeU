@@ -1705,13 +1705,21 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         return success(client,
                        static_cast<int32_t>(transferred / cpu.gpr[6]));
     });
-    bind("coreinit", "FSWriteFile", [this](CPUContext& cpu) {
+    // FSWriteFileWithPos adds position in r8 and moves the mask to sp+8.
+    // An explicit offset only affects the cursor once the write succeeds.
+    auto write_file = [this](CPUContext& cpu, bool positioned) {
         const auto client = cpu.gpr[3];
-        const auto mask = cpu.gpr[10];
+        uint32_t mask = cpu.gpr[10];
+        if (positioned) {
+            if (cpu.gpr[1] > std::numeric_limits<uint32_t>::max() - 8) {
+                return finish(client, kErrorInvalidBuffer, 0);
+            }
+            mask = memory_.read32(cpu.gpr[1] + 8, cpu.pc);
+        }
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
             return *failure;
         }
-        const auto found = files_.find(cpu.gpr[8]);
+        const auto found = files_.find(cpu.gpr[positioned ? 9 : 8]);
         if (found == files_.end() || found->second.client != client) {
             return finish(client, kErrorInvalidFile, mask);
         }
@@ -1732,11 +1740,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         for (uint64_t offset = 0; offset < total; ++offset) {
             memory_.read8(cpu.gpr[5] + static_cast<uint32_t>(offset), cpu.pc);
         }
+        const uint64_t offset = positioned && !file.append ? cpu.gpr[8] : file.position;
         file.stream.clear();
         if (file.append) {
             file.stream.seekp(0, std::ios::end);
         } else {
-            file.stream.seekp(static_cast<std::streamoff>(file.position),
+            file.stream.seekp(static_cast<std::streamoff>(offset),
                               std::ios::beg);
         }
         if (file.stream.fail()) {
@@ -1766,10 +1775,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                           mask);
         }
         const auto position = file.stream.tellp();
-        file.position = position < 0 ? file.position + transferred
+        file.position = position < 0 ? offset + transferred
                                      : static_cast<uint64_t>(position);
         return success(client,
                        static_cast<int32_t>(transferred / cpu.gpr[6]));
+    };
+    bind("coreinit", "FSWriteFile", [write_file](CPUContext& cpu) {
+        return write_file(cpu, false);
+    });
+    bind("coreinit", "FSWriteFileWithPos", [write_file](CPUContext& cpu) {
+        return write_file(cpu, true);
     });
     bind("coreinit", "FSFlushQuota", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
@@ -2241,21 +2256,6 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind_async("FSOpenFileAsync", "FSOpenFile", 9);
     bind_async("FSCloseFileAsync", "FSCloseFile", 7);
     bind_async("FSReadFileWithPosAsync", "FSReadFileWithPos", -1);
-    // FSWriteFileWithPos(client, block, src, size, count, pos, file, flag,
-    // mask): FSWriteFile at an explicit position (Cemu coreinit_FS.cpp).
-    bind("coreinit", "FSWriteFileWithPos", [this](CPUContext& cpu) {
-        const uint32_t mask = memory_.read32(cpu.gpr[1] + 8, cpu.pc);
-        if (const auto found = files_.find(cpu.gpr[9]);
-            found != files_.end() && found->second.client == cpu.gpr[3] &&
-            !found->second.append) {
-            found->second.position = cpu.gpr[8];
-        }
-        CPUContext shifted = cpu;
-        shifted.gpr[8] = cpu.gpr[9];
-        shifted.gpr[9] = cpu.gpr[10];
-        shifted.gpr[10] = mask;
-        return sync_ops_.at("FSWriteFile")(shifted);
-    });
     // Further async twins (Cemu: each is its synchronous command plus the
     // FSAsyncData* after the error mask).
     bind_async("FSCloseDirAsync", "FSCloseDir", 7);

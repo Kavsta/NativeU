@@ -2912,7 +2912,7 @@ private:
             }
             return pipeline;
         } catch (const std::exception& error) {
-            const uint64_t pause = pipeline_retry_.note_fail(pkey, now);
+            const uint64_t pause = pipeline_retry_.note_fail(pkey, shader_async::steady_ms());
             std::fprintf(stderr, "PIPELINE-RETRY failed vs=%08x ps=%08x next_ms=%llu: %s\n",
                          std::get<0>(base_key), std::get<1>(base_key),
                          static_cast<unsigned long long>(pause), error.what());

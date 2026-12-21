@@ -642,6 +642,7 @@ void test_more_fs_and_save_async_twins() {
              {"coreinit", "FSOpenFile"}, {"coreinit", "FSCloseFile"},
              {"coreinit", "FSReadFileAsync"}, {"coreinit", "FSWriteFileAsync"},
              {"coreinit", "FSWriteFileWithPos"}, {"coreinit", "FSWriteFileWithPosAsync"},
+             {"coreinit", "FSGetPosFile"},
              {"coreinit", "FSSetPosFileAsync"}, {"coreinit", "FSGetStatFileAsync"},
              {"coreinit", "FSOpenDir"}, {"coreinit", "FSCloseDirAsync"},
              {"nn_save", "SAVEInit"}, {"nn_save", "SAVEInitSaveDir"},
@@ -697,8 +698,20 @@ void test_more_fs_and_save_async_twins() {
                   "FSWriteFileAsync writes 4 elements");
     rig.str(buffer, "xy");
     rig.wr(kFakeSp + 8, mask);        // FSWriteFileWithPos: mask at sp+8
+    const auto cursor = [&] {
+        rig.call("FSGetPosFile", {client, block, handle, stat, mask});
+        test::require(rig.r3() == 0, "read file cursor");
+        return rig.rd(stat);
+    };
+    rig.call("FSWriteFileWithPos", {client, block, 0, 1, 2, 1, handle, 0});
+    test::require(static_cast<int32_t>(rig.r3()) < 0 && cursor() == 4,
+                  "rejected positioned write leaves file cursor unchanged");
+    rig.call("FSWriteFileWithPos", {client, block, buffer, 1, 0, 1, handle, 0});
+    test::require(rig.r3() == 0 && cursor() == 4,
+                  "empty positioned write leaves file cursor unchanged");
     rig.call("FSWriteFileWithPos", {client, block, buffer, 1, 2, 1, handle, 0});
-    test::require(rig.r3() == 2, "FSWriteFileWithPos writes at position 1");
+    test::require(rig.r3() == 2 && cursor() == 3,
+                  "FSWriteFileWithPos advances from position 1");
     rig.wr(kFakeSp + 0xC, async_data);
     rig.str(buffer, "Z");
     rig.call("FSWriteFileWithPosAsync", {client, block, buffer, 1, 1, 3, handle, 0});

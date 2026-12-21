@@ -175,17 +175,46 @@ void test_deque_and_timeout() {
     call(machine, "MPStartTaskQ", {kQueue});
     call(machine, "MPDequeTask", {kQueue});
     test::require(cpu.gpr[3] == task_at(0), "MPDequeTask returns the first task");
-    call(machine, "MPDequeTasks", {kQueue, kOut, 4});
+    call(machine, "MPDequeTasks", {kQueue, kOut, 0x7FFFFFFFu});
     test::require(cpu.gpr[3] == 1 && mem.read32(kOut, 0) == task_at(1),
-                  "MPDequeTasks returns the rest");
+                  "MPDequeTasks clamps INT_MAX to the remaining task");
     call(machine, "MPStopTaskQ", {kQueue});
     test::require(cpu.gpr[3] == 1 && mem.read32(kQueue + 4, 0) == 8,
                   "MPStopTaskQ with nothing running stops");
+
+    call(machine, "MPResetTaskQ", {kQueue});
+    call(machine, "MPStartTaskQ", {kQueue});
+    call(machine, "MPDequeTask", {kQueue});
+    call(machine, "MPRunTasksFromTaskQ", {kQueue, 0xFFFFFFFFu}, 100);
+    test::require(cpu.gpr[3] == 1 && mem.read32(task_at(0) + 8, 0) == 2 &&
+                      mem.read32(task_at(1) + 8, 0) == 8 && mem.read32(kQueue + 0x18, 0) == 1,
+                  "maximum granularity does not reclaim a previously dequeued task");
+}
+
+void test_long_timeout() {
+    namespace abi = nwii::runtime::abi;
+    auto image = make_image();
+    Machine machine(image);
+    call(machine, "MPInitTaskQ", {kQueue, kTaskArray, 2});
+    // The first duration whose product with the timebase wraps uint64_t.
+    // Run a lower-priority peer for one instruction once the caller sleeps.
+    constexpr uint64_t ns = UINT64_MAX / (abi::kBusClockSpeed / 4) + 1;
+    nwii::runtime::CPUContext peer;
+    peer.pc = kReturn;
+    const auto worker = machine.add_thread(peer, 17);
+    machine.set_thread_affinity(worker, 1);
+    machine.set_thread_affinity(machine.main_thread_address(), 1);
+    call(machine, "MPWaitTaskQWithTimeout",
+         {kQueue, 0x10, static_cast<uint32_t>(ns >> 32), static_cast<uint32_t>(ns)});
+    test::require(machine.main_context().pc == import("MPWaitTaskQWithTimeout") &&
+                      machine.context(worker).pc == kReturn + 4,
+                  "a long timeout still sleeps instead of expiring immediately");
 }
 } // namespace
 
 int main() {
     test_queue_runs_tasks_and_resets();
     test_deque_and_timeout();
+    test_long_timeout();
     return 0;
 }

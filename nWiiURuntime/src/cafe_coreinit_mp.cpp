@@ -59,7 +59,22 @@ constexpr uint32_t kQStop = 1u << 3;
 constexpr uint32_t kQDoneState = 1u << 4;
 
 // Cemu sleeps a waiting thread 0.05 ms between polls of the queue state.
-constexpr uint64_t kWaitPollTicks = abi::kBusClockSpeed / 4 / 20000;
+constexpr uint64_t kTicksPerSecond = abi::kBusClockSpeed / 4;
+constexpr uint64_t kWaitPollTicks = kTicksPerSecond / 20000;
+
+// Clamp the amount before adding it to the cursor. A caller can ask for
+// all remaining work even when another worker has claimed a prefix.
+constexpr uint32_t batch_end(uint32_t next, uint32_t end, uint32_t limit) {
+    return next < end ? next + std::min(end - next, limit) : next;
+}
+
+constexpr uint64_t timeout_ticks(int64_t ns) {
+    if (ns <= 0) return 0;
+    constexpr uint64_t billion = 1'000'000'000;
+    const auto duration = static_cast<uint64_t>(ns);
+    return (duration / billion) * kTicksPerSecond +
+           (duration % billion) * kTicksPerSecond / billion;
+}
 
 bool wait_satisfied(uint32_t state, uint32_t wait) {
     // Cemu MPWaitTaskQ: any requested state bit that is set ends the wait.
@@ -295,16 +310,15 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             if (r32(q, kQState, cpu.pc) != kQRunState || max <= 0) {
                 return HleAction::return_to_lr;
             }
-            const int32_t next = static_cast<int32_t>(r32(q, kQNext + kSlot, cpu.pc));
-            const int32_t end = static_cast<int32_t>(r32(q, kQEnd + kSlot, cpu.pc));
-            const int32_t stop = std::min(end, next + max);
+            const uint32_t next = r32(q, kQNext + kSlot, cpu.pc);
+            const uint32_t end = r32(q, kQEnd + kSlot, cpu.pc);
+            const uint32_t stop = batch_end(next, end, static_cast<uint32_t>(max));
             const uint32_t tasks = r32(q, kQTasks, cpu.pc);
-            for (int32_t i = next; i < stop; ++i) {
-                w32(out, static_cast<uint32_t>(i - next) * 4,
-                    r32(tasks, static_cast<uint32_t>(i) * 4, cpu.pc), cpu.pc);
+            for (uint32_t i = next; i < stop; ++i) {
+                w32(out, (i - next) * 4, r32(tasks, i * 4, cpu.pc), cpu.pc);
             }
-            w32(q, kQNext + kSlot, static_cast<uint32_t>(std::max(stop, next)), cpu.pc);
-            cpu.gpr[3] = static_cast<uint32_t>(std::max(0, stop - next));
+            w32(q, kQNext + kSlot, stop, cpu.pc);
+            cpu.gpr[3] = stop - next;
             return HleAction::return_to_lr;
         });
 
@@ -336,8 +350,7 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             }
             const int64_t ns = static_cast<int64_t>(
                 (uint64_t{cpu.gpr[5]} << 32) | cpu.gpr[6]);
-            const uint64_t ticks = ns <= 0 ? 0 :
-                static_cast<uint64_t>(ns) * (abi::kBusClockSpeed / 4) / 1'000'000'000ull;
+            const uint64_t ticks = timeout_ticks(ns);
             const auto [it, inserted] = deadlines->try_emplace(thread, now() + ticks);
             if (now() >= it->second) {
                 deadlines->erase(it);
@@ -384,11 +397,11 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
         }
         const uint32_t next = r32(q, kQNext + kSlot, cpu.pc);
         const uint32_t end = r32(q, kQEnd + kSlot, cpu.pc);
-        if (next == end) {
+        if (next >= end) {
             cpu.gpr[3] = job.last != 0 ? 1 : 0;
             return false;
         }
-        const uint32_t stop = std::min(end, next + std::max(job.granularity, 1u));
+        const uint32_t stop = batch_end(next, end, std::max(job.granularity, 1u));
         job.index = next;
         job.stop = stop;
         job.count = stop - next;
