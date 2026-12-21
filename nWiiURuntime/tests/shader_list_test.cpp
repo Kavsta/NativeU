@@ -652,39 +652,52 @@ void S2_card_progress_monotonic() {
 
 }  // namespace
 
-// Color Splash ships the first-visit catalog without the older mixed-save priority sidecar.
+// Test both EU catalogs. The priority sidecar belongs only to the extended list.
 void S5_shipped_prewarm_data_consistent() {
 #ifdef NWIIU_REPO_DIR
-    const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
-    std::vector<shcache::PipelineRecord> list;
-    plist::ListInfo info;
-    check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 1337,
-          "S5 shipped list reads with this build's key/list version");
-    bool ids = true;
-    std::set<uint64_t> identities;
-    for (const auto& r : list) {
-        ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
-               (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0;
-        identities.insert(plist::record_identity(r));
+    const auto root = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
+    std::vector<shcache::PipelineRecord> first_visit;
+    for (bool extended : {false, true}) {
+        const auto dir = extended ? root / "extended" : root;
+        std::vector<shcache::PipelineRecord> list;
+        plist::ListInfo info;
+        check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&
+                  info.count == list.size() && list.size() == (extended ? 1729u : 1337u),
+              "S5 shipped list reads with this build's key/list version");
+        bool ids = true;
+        std::set<uint64_t> identities;
+        for (const auto& r : list) {
+            ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
+                   (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0;
+            identities.insert(plist::record_identity(r));
+        }
+        check(ids, "S5 every shipped record carries vs/ps ids, ps_full and a raster word (no unresolved record)");
+        check(identities.size() == list.size(), "S5 no two shipped records share a merge identity");
+        check(plist::merge_canonical({}, {list}) == list,
+              "S5 the shipped list is in the merge tool's canonical form (a union with any subset reproduces it)");
+        std::vector<shcache::PipelineRecord> half(list.begin(), list.begin() + list.size() / 2);
+        check(plist::merge_canonical({}, {half, list}) == list && plist::merge_canonical({}, {list, half}) == list,
+              "S5 union with a subset, either order: unchanged");
+        if (!extended) {
+            first_visit = list;
+            check(!std::filesystem::exists(dir / "color-splash.nwpr"), "S5 first-visit priorities excluded");
+        } else {
+            check(plist::merge_canonical({}, {first_visit, list}) == list,
+                  "S5 extended list retains the first-visit pipelines");
+            plist::PriorityTags tags;
+            check(plist::read_priority(dir / "color-splash.nwpr", tags).empty() && !tags.empty(),
+                  "S5 prewarm sidecar parses");
+            check(plist::prune_priority(tags, list) == 0, "S5 every sidecar id belongs to the extended list");
+        }
+        std::vector<plist::SigRecord> sigs;
+        check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && sigs.size() == (extended ? 355u : 337u),
+              "S5 signature file parses");
+        check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
+              "S5 signature file is canonical (deduplicated by program + signature, sorted)");
+        std::vector<plist::VariantRecord> variants;
+        check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && variants.size() == (extended ? 11u : 10u),
+              "S5 register-variant file parses");
     }
-    check(ids, "S5 every shipped record carries vs/ps ids, ps_full and a raster word (no unresolved record)");
-    check(identities.size() == list.size(), "S5 no two shipped records share a merge identity");
-    check(plist::merge_canonical({}, {list}) == list,
-          "S5 the shipped list is in the merge tool's canonical form (a union with any subset reproduces it)");
-    std::vector<shcache::PipelineRecord> half(list.begin(), list.begin() + list.size() / 2);
-    check(plist::merge_canonical({}, {half, list}) == list && plist::merge_canonical({}, {list, half}) == list,
-          "S5 union with a subset, either order: unchanged");
-    check(!std::filesystem::exists(dir / "color-splash.nwpr"),
-          "S5 no priority tags from the earlier mixed-save catalog");
-    std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && sigs.size() == 337,
-          "S5 signature file parses");
-    check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
-          "S5 signature file is canonical (deduplicated by program + signature, sorted)");
-    std::vector<plist::VariantRecord> variants;
-    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && variants.size() == 10,
-          "S5 register-variant file parses");
 #endif
 }
 

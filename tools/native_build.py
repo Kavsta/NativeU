@@ -729,13 +729,15 @@ exec "$bin/wiiu-native" "$rpx" --save-root "$data/saves" --window --max-instruct
 '''
 
 
-def package_title_config(title_config, resources):
+def package_title_config(title_config, resources, *, splash_extended=False):
     """Bundle a pinned title config and its relative pipeline-list metadata."""
     title_config = title_config.resolve()
     if not title_config.is_file():
         raise ValueError(f"Cannot package missing Wii U title config: {title_config}")
     bundled_target(title_config)
     splash = is_splash_profile(title_config)
+    if splash_extended and title_config != COLOR_SPLASH.resolve():
+        raise ValueError("--splash-extended requires the EU v0 Color Splash profile")
     if splash:
         shutil.copy2(title_config.parent / "color-splash/LICENSE", resources / "SplashComp-LICENSE.txt")
     packaged = resources / "configs" / title_config.name
@@ -761,6 +763,8 @@ def package_title_config(title_config, resources):
         if source.is_absolute():
             raise ValueError(f"Absolute [shader_list].{key} paths cannot be bundled")
         source = source_root / source
+        if splash_extended and key in ("list", "signatures"):
+            source = source.parent / "extended" / source.name
         destination = resources / relative
         if not destination.resolve().is_relative_to(resources.resolve()):
             raise ValueError(f"Unsafe [shader_list].{key} path in {title_config}")
@@ -768,6 +772,13 @@ def package_title_config(title_config, resources):
             raise ValueError(f"Cannot package missing shader-list metadata: {source}")
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+        if key == "list" and (not splash or splash_extended):
+            # Do not mix prewarm priorities into the default first-visit catalog.
+            priority = source.with_suffix(".nwpr")
+            if splash_extended and not priority.is_file():
+                raise ValueError(f"Missing extended shader priorities: {priority}")
+            if priority.is_file():
+                shutil.copy2(priority, destination.with_suffix(".nwpr"))
         if key == "signatures":
             variant_rules = source.with_suffix(".nwvr")
             if splash and not variant_rules.is_file():
@@ -812,7 +823,8 @@ def locale_settings(record):
 
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
-            title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None):
+            title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None,
+            splash_extended=False):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -852,7 +864,7 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
             profile_settings = ""
             if title_config is not None:
                 title_config = title_config.expanduser().resolve()
-                bundled_config = package_title_config(title_config, res)
+                bundled_config = package_title_config(title_config, res, splash_extended=splash_extended)
                 config_name = bundled_config.name
                 profile_digest = bundled_target(title_config)["sha256"]
                 splash = is_splash_profile(title_config)
@@ -1012,6 +1024,8 @@ def main():
     parser.add_argument("--wiiu-thinlto", action="store_true",
                         help="opt in to ThinLTO for Wii U targets")
     parser.add_argument("--only-functions", type=Path, help="Wii U partial build from a list of guest addresses")
+    parser.add_argument("--splash-extended", action="store_true",
+                        help="bundle the expanded EU v0 Color Splash catalog and tiered prewarm priorities")
     parser.add_argument("--config", type=Path, help="Wii U TOML profile")
     parser.add_argument("--system-region", choices=CONSOLES, help="Wii U console default (game profile stays automatic)")
     parser.add_argument("--language", choices=LANGUAGES, help="Wii U console language default")
@@ -1023,6 +1037,8 @@ def main():
     os.umask(0o077)
     try:
         platform, source = identify(args.input.expanduser().resolve(strict=True))
+        if args.splash_extended and (platform != "wiiu" or not args.app or args.inspect):
+            parser.error("--splash-extended requires a Wii U app build")
         if args.country_id is not None and not 1 <= args.country_id <= 255:
             parser.error("--country-id must be between 1 and 255")
         if args.system_region or args.language or args.country_id:
@@ -1095,6 +1111,8 @@ def main():
                 meta = view.metadata if view else folder_metadata(source, strict=True)
             selection = with_console_defaults(select_release(digest, meta, args.config), args)
             selected_config, title_id = selection.profile, selection.title_id
+            if args.splash_extended and selected_config != COLOR_SPLASH:
+                parser.error("--splash-extended requires the EU v0 Color Splash profile")
             mp10 = args.only_functions is None and selected_config == MP10
             key = describe_release(selection, meta, digest, mp10)
             release = release_record(selection, meta, digest, source)
@@ -1114,7 +1132,7 @@ def main():
                 result = package(args.app, "wiiu", key, result, source, brew, identity=identity,
                                  identity_path=identity_path, release=release, wua_layers=layers,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
-                                 fast_profile=selected_config,
+                                 fast_profile=selected_config, splash_extended=args.splash_extended,
                                  title_config=selected_config if bundled else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

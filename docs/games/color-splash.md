@@ -60,3 +60,15 @@ The Japanese edition remains unverified. See [regional settings](../dual-native-
 `NWIIU_CAFE_LIBS` points to a local directory of compatible Wii U RPL modules. They are linked in filename order. The game or a compatible bootstrap must acquire each module by name. Code patches and content packs must match the selected region and executable revision. Leave the variable unset for normal play.
 
 The profile, shader metadata, launcher settings, input behavior, smoke route and CafeLibs work draw on [SplashComp](https://github.com/Kavsta/SplashComp). Credit to Volodymyr Vovchok / BlackLine Interactive, computerguy526, Kavsta and contributors. The [upstream license](../../configs/color-splash/LICENSE) is included in the app as `Contents/Resources/SplashComp-LICENSE.txt`.
+
+### Checks on 20 December 2026 (NativeU, Mac mini M6, play from `.wua`)
+
+An EU v0 `.wua` (RPX SHA-256 matched the profile) ran the 1,729-record list with the tiered-prewarm sidecar. The New Game start matched the earlier line frame for frame (title screen, intro movie, rain scene, fireplace, Mario and Peach), and the title screen matched the reference title-loop video. The Port Prisma pad route from a private save reached the map through swap 1,960 with the same pictures as the previous line. Differences were animation phase only.
+
+| Run | Prepare | Pipelines built / listed | Live (translate / pipeline / async) |
+| --- | ---: | ---: | ---: |
+| New Game, empty cache (no save: tiering off) | 19.1 s | 1,729 / 1,729 | 0 / 0 / 0 |
+| Route, empty cache (tiered: 142 first-tier pipelines ready after 0.9 s) | 1.6 s hold, 5.8 s total | 1,729 / 1,729 | 0 / 0 / 0 |
+| Route, warm cache | 0.06 s | 1,729 / 1,729 | 0 / 0 / 0 |
+
+Speed (route, swaps 600-1,960, warm, A-B-A against the previous line, same cache and save): previous line 34.61 and 34.63 ms mean frame time, 5.8 ms render thread busy, 132 live pipelines (66 stalls, 3.3 s); this line 33.86 ms mean, 3.3 ms render thread busy, 0 live. All three runs held the 30 FPS cap with p95 33.4 ms; the worst frame was the known 0.5 s load pause near swap 700. The previous line could not prepare a `.wua` (its first-launch scan needs a folder), so its live count is a property of that path, not of the list. Audio captured through the dummy output carried the same voice sources and comparable levels in both builds. Not covered here: a full playthrough, audible playback, a physical controller.
