@@ -229,10 +229,12 @@ void test_wwhd() {
     // depth-size passes, component selects on GPU targets, polygon offset), legacy MUL, disk-hit adoption.
     for (const char* name : {"wwhd", "wwhd-fast"}) {
         for (const char* k : {"NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW",
-                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE",
-                              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET"}) {
+                              "NWIIU_RT_COMP_MAP", "NWIIU_MUL_NONIEEE", "NWIIU_POLY_OFFSET"}) {
             test::require(has(profile_vars(name), k, "1"), std::string("wwhd: wwhd4 gate ") + k);
         }
+        // wiimetal: every cached stage of a swap, no dropped draws on a warm run
+        test::require(has(profile_vars(name), "NWIIU_SHADER_ASYNC_DISK_HIT", "4096"),
+                      "wwhd: disk-hit adoption covers a whole scene start");
     }
     for (size_t i = 0; i < v.size(); ++i) {
         for (size_t j = i + 1; j < v.size(); ++j) {
@@ -829,9 +831,10 @@ void test_wwhd_rows_moved_unchanged() {
           "NWIIU_SPI_MAP", "NWIIU_VTX_INT", "NWIIU_TEX_R16", "NWIIU_TEX_SAMPLE_C",
           "NWIIU_PACE_VSYNC_SLEEP", "NWIIU_EABI_STACK_ARGS", "NWIIU_TEX_ARRAY", "NWIIU_EXEC_STACK_FIT",
           "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_RT_COMP_MAP",
-          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_POLY_OFFSET",
+          "NWIIU_MUL_NONIEEE", "NWIIU_SHADER_ASYNC_DISK_HIT",
+          "NWIIU_SKIP_KEEPS_CLEAR", "NWIIU_PIPELINE_RETRY", "NWIIU_POLY_OFFSET",
           "NWIIU_DL_SAMPLER_VALUE", "NWIIU_BLEND_CONSTANT", "NWIIU_DOT_MODIFIERS"}) {
-        plain.emplace_back(k, "1");
+        plain.emplace_back(k, std::string_view(k) == "NWIIU_SHADER_ASYNC_DISK_HIT" ? "4096" : "1");
     }
     plain.emplace_back("NWIIU_GPU_BATCH", "2");
     Vars fast = plain;
@@ -855,6 +858,8 @@ void test_wwhd_rows_moved_unchanged() {
     // 3e9c2ce: the shipped list switches (play profile only), same order as the toml
     fast.emplace_back("NWIIU_SHADER_LIST", "1");
     fast.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+    // wp3: the Metal fragment optimiser (NativeU renders on Metal by default)
+    fast.emplace_back("NWIIU_SHADER_OPTIMIZE", "1");
     fast.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
     fast.emplace_back("NWIIU_PREWARM_JOURNAL_FIRST", "1");
     // wwhdperf: translations shared by content (play profile only)
@@ -921,7 +926,17 @@ Vars tphd_vars(const char* name) {
 
 void test_tphd() {
     const auto v = tphd_vars("tphd");
-    test::require(v.size() == 57, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2)");
+    test::require(v.size() == 59, "tphd: the 48 rows of the zelda line (73b0f06 + 6dbbccd) + 2 (099ea57) + 3 (tphdgfx) + 4 (zgfx2) + 1 (wiimetal) + 1 (wp3)");
+    test::require(has(v, "NWIIU_PIPELINE_RETRY", "1"), "tphd: a refused pipeline is tried again");
+    test::require(has(v, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd: the Metal fragment optimiser row (wp3, as the USA profile)");
+    {
+        // The USA v81 executable is the same binary: its profile carries the same retry row.
+        const std::string us = std::string(NWIIU_CONFIGS_DIR) + "/tphd-us-v81.toml";
+        auto r = title_profile_vars("tphd", us.c_str());
+        test::require(r.error.empty(), "tphd-us-v81.toml parses: " + r.error);
+        test::require(has(r.vars, "NWIIU_PIPELINE_RETRY", "1"), "tphd us: a refused pipeline is tried again");
+        test::require(has(r.vars, "NWIIU_SHADER_OPTIMIZE", "1"), "tphd us: the Metal fragment optimiser row");
+    }
     test::require(has(v, "NWIIU_PACE_VSYNC_SLEEP", "1") && has(v, "NWIIU_ALARM_FIRE", "1") &&
                       has(v, "NWIIU_EABI_STACK_ARGS", "1"),
                   "tphd: the three boot gates");

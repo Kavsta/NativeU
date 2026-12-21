@@ -1,6 +1,6 @@
 # Building the Wii U recompiler: `tools/wiiu_build.sh`
 
-For local Wii or Wii U app builds, use the [dual-platform builder](dual-native-build.md). This guide covers the dedicated Wii U build and deployment workflow for Color Splash, Twilight Princess HD and Wind Waker HD.
+For local Wii or Wii U app builds, use the [dual-platform builder](dual-native-build.md). This guide covers the dedicated incremental Wii U build workflow on a remote build Mac (any title with a `configs/<title>.toml` profile; Color Splash, Twilight Princess HD and Wind Waker HD keep the short names `pm`, `tphd`, `wwhd`).
 
 For a clean local build, run `tools/fresh-build-check.sh <repository> <branch> <new-directory>`.
 Set `WWHD_RPX` or `TPHD_RPX` to the absolute path to a matching EU executable to also compile the corresponding runner.
@@ -39,8 +39,13 @@ For USA v81, use the [dual-platform builder](dual-native-build.md#twilight-princ
 3. Runs, detached and under ONE flock (a second build is refused with the holder's name; a dead holder never leaves a stale lock):
    shard-identity check -> apply -> configure (first time only) -> tools build -> ctest (set below) -> native runner build -> `strip -x` in place ->
    sha256 -> `state/<title>.last` + `logs/index.tsv`.
-4. `--ship` (or `ship TITLE`) streams the stripped binary b2 -> laptop -> box 3 (gzip, box 3 has no zstd) as `bin/<title>-native-<sha8>` and only
-   writes `<name>.verified` after the sha256 on box 3 matches.
+4. `--ship` (or `ship TITLE`) publishes the stripped binary on the build Mac itself (the build Mac is also the run Mac) as
+   `$HOME/wiiu/bin/<title>-native-<sha8>` (APFS clone, `WB_BIN` overrides the dir) and only writes `<name>.verified` after its sha256 matches the build record.
+5. Titles are data: `register TITLE --config configs/X.toml --rpx /path/on/build-mac/code/X.rpx` records the profile and the RPX (game data never
+   leaves the build Mac). The CMake target is `<target_prefix>-native` from the profile. With an RPX registered, a native build generates the export
+   on the build Mac when it is missing (or with `--regen-export`, e.g. after generator changes) and then runs the shard-identity checks against it.
+   `--genopts` / `--genenv` pass generator flags (for example `"--chain-blocks --batch-accounting --lean-guard"` + `NWIIU_NATIVE_REGIONS=1`, which is
+   what `native_build.py --wiiu-fast` uses).
 
 ## Shard identity (the expensive thing)
 
@@ -67,15 +72,17 @@ configured tree (CMake build dirs cannot be moved, so adopt it where it is).
 
 ## Install on a new build Mac
 
-Needs `cmake`, `ninja`, `zstd`, `python3`, `openssl@3`, `shaderc` (Homebrew) and `git` is NOT needed there. Nothing to do by hand: set
-`WB_B2="-p PORT user@host"` on the laptop and run `tools/wiiu_build.sh install` (copies the two files into `$HOME/wiiu/wb/bin/<sha8>/`).
-Box 3 only needs `gzip`, `shasum` and free disk (its floor is `WB_FLOOR3_GB`, default 9).
+Needs `cmake`, `ninja`, `zstd`, `python3`, `openssl@3`, `shaderc`, `sdl3` (Homebrew); `git` is NOT needed there. Nothing to do by hand: set
+`WB_HOST="-p PORT user@host"` (or an ssh alias) on the laptop and run `tools/wiiu_build.sh install` (copies the two files into `$HOME/$WB_ROOT/bin/<sha8>/`).
+Several build Macs can be used side by side; each has its own trees, lock and state (`WB_HOST` picks one). The old `WB_B2` name still works.
 
 ## How to build (for agent briefs)
 
-    export WB_B2="-p PORT user@host" WB_BOX3="-p PORT user@host"     # values are in the workspace notes, not in the repo
+    export WB_HOST="-p PORT user@host"                               # values are in the workspace notes, not in the repo (WB_ROOT is forwarded)
     tools/wiiu_build.sh status                                       # lock holder, disk, per-title tree/identity/last result
-    tools/wiiu_build.sh build wwhd --ref HEAD --tests pm --ship      # overlay + incremental build + pm gates + strip + ship to box 3
+    tools/wiiu_build.sh register newgame --config configs/newgame-eu-v1.toml --rpx "/Users/me/Games/newgame/code/x.rpx"
+    tools/wiiu_build.sh build newgame --tests quick --ship           # export (first time) + tools + native + strip + publish wiiu/bin/newgame-native-SHA8
+    tools/wiiu_build.sh build wwhd --ref HEAD --tests pm --ship      # overlay + incremental build + pm gates + strip + publish
     tools/wiiu_build.sh build pm --ref <commit> --tests full         # full ctest before you report green
     tools/wiiu_build.sh build tphd --tests none --no-native          # tools only
     tools/wiiu_build.sh build wwhd --detach  &&  tools/wiiu_build.sh wait <JOB>   # when your own ssh may drop

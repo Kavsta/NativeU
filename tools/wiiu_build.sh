@@ -4,20 +4,23 @@
 #
 #   tools/wiiu_build.sh install                              push this script + wiiu_build_helper.py to the build Mac (content-addressed dir, never overwritten)
 #   tools/wiiu_build.sh status [TITLE]                       disk, lock holder, per-title tree / identity / last result
+#   tools/wiiu_build.sh register TITLE --config configs/X.toml --rpx /ABS/PATH/ON/BUILD-MAC/code/X.rpx [--genopts "..."] [--genenv "K=V ..."]
+#                                                            make any title buildable: its profile (target_prefix) + the RPX the export is generated from
+#                                                            (the RPX stays on the build Mac; pass the UPDATE's rpx for base+update dumps)
 #   tools/wiiu_build.sh adopt TITLE --src DIR [--tools DIR] [--native DIR] [--export DIR]
 #                                                            register an EXISTING configured tree (its objects are reused, nothing is moved or copied)
 #   tools/wiiu_build.sh build TITLE [--ref REF] [--repo DIR] [--tests SET] [--no-native] [--allow-shard-rebuild] [--export-current]
 #                                   [--ship] [--detach] [--prune] [--dry-run] [--old-manifest FILE]
-#         TITLE  pm | wwhd | tphd            REF  any commit of the repo (default HEAD; the COMMITTED tree is built, not the working tree)
+#                                   [--regen-export]
+#         TITLE  any registered title, configs/<TITLE>.toml, or the aliases pm | wwhd | tphd       REF  any commit of the repo (default HEAD; the COMMITTED tree is built, not the working tree)
 #         SET    full | pm | quick | none | re:REGEX   (default quick; run `full` before you report green)
 #   tools/wiiu_build.sh wait JOB                             follow a detached job's log to its end
-#   tools/wiiu_build.sh ship TITLE [--to box3]               send the last stripped binary to box 3 as bin/TITLE-native-SHA8 (sha verified)
+#   tools/wiiu_build.sh ship TITLE                           publish the last stripped binary ON the build Mac as $WB_BIN/TITLE-native-SHA8 (APFS clone, sha verified)
 #
 # Environment (no hosts are stored in the repo):
-#   WB_B2     ssh arguments of the build Mac,   e.g. "-p PORT user@host"        (required)
-#   WB_BOX3   ssh arguments of the run box,     e.g. "-p PORT user@host"        (for ship)
+#   WB_HOST   ssh arguments of the build Mac (= the run Mac), e.g. "-p PORT user@host" or an ssh alias   (required; WB_B2 is accepted too)
 #   WB_ROOT   build root on the build Mac, relative to $HOME   (default wiiu/wb)
-#   WB_BIN3   binary dir on box 3 relative to $HOME             (default wiiu/bin)
+#   WB_BIN    published-binary dir on the build Mac, relative to $HOME (default wiiu/bin)
 #   WB_FLOOR_GB  free-disk floor on the build Mac (default 10)   WB_JOBS  make/ninja jobs (default 6)
 #
 # Rules it enforces: ONE build at a time (flock, no stale locks); sources move by overlay of changed files only, every member and the whole
@@ -41,25 +44,56 @@ if [ "${1:-}" = "__r" ]; then
   WB="$HOME/$WBR"; mkdir -p "$WB/state" "$WB/logs" "$WB/in" "$WB/bin"
   FLOOR="${WB_FLOOR_GB:-10}"; JOBS="${WB_JOBS:-6}"
   free_gb() { df -k "$HOME" | awk 'NR==2{printf "%d", $4/1048576}'; }
-  title_defaults() {   # export dir name, cmake target prefix
-    case "$1" in pm) EXPORT_NAME=color-splash; PREFIX=paper-mario-color-splash;; wwhd) EXPORT_NAME=wwhd; PREFIX=wwhd;;
-      tphd) EXPORT_NAME=tphd; PREFIX=tphd;; *) die "unknown title $1 (pm|wwhd|tphd)";; esac
+  title_defaults() {   # data-driven: any title name; pm/wwhd/tphd keep their historical profile + export names
+    python3 -I "$HERE/wiiu_build_helper.py" title "$1" >&2 || die "bad title $1"
+    EXPORT_NAME="$1"; CONFIG="configs/$1.toml"; PREFIX=""; RPX=""; GENOPTS=""; GENENV=""
+    case "$1" in pm) EXPORT_NAME=color-splash; CONFIG=configs/color-splash.toml;; wwhd) CONFIG=configs/wwhd-eu-v0.toml;;
+      tphd) CONFIG=configs/tphd-eu-v81.toml;; esac
   }
-  load_conf() {        # sets SRC TOOLS NATIVE EXPORT EXPORT_NAME PREFIX
+  resolve_prefix() {   # PREFIX/EXE from the title profile in the (applied) source tree, unless the conf pins PREFIX
+    [ -n "$PREFIX" ] || PREFIX="$(python3 -I "$HERE/wiiu_build_helper.py" prefix --config "$SRC/$CONFIG" 2>/dev/null)" || PREFIX=""
+    EXE="$NATIVE/${PREFIX:-UNKNOWN}-native"
+  }
+  load_conf() {        # sets SRC TOOLS NATIVE EXPORT EXPORT_NAME CONFIG PREFIX RPX GENOPTS GENENV EXE
     title_defaults "$1"
     SRC="$WB/src"; TOOLS="$WB/build/tools"; NATIVE="$WB/build/$1"; EXPORT="$WB/export/$EXPORT_NAME"
     [ -f "$WB/state/$1.conf" ] && . "$WB/state/$1.conf"
-    EXE="$NATIVE/$PREFIX-native"
+    resolve_prefix
   }
+  setconf() {          # TITLE KEY VALUE: set one shell-quoted line in state/TITLE.conf
+    local f="$WB/state/$1.conf"; touch "$f"; grep -v "^$2=" "$f" > "$f.new" || true
+    printf '%s=%q\n' "$2" "$3" >> "$f.new"; mv "$f.new" "$f"
+  }
+  known_titles() { ls "$WB/state" 2>/dev/null | sed -n 's/\.conf$//p; s/\.last$//p' | sort -u | tr '\n' ' '; }
   case "$CMD" in
   status)
     echo "free_gb=$(free_gb) floor_gb=$FLOOR root=$WB script=$(basename "$HERE")"
     echo "lock=$(tr '\n' ' ' < "$WB/lock" 2>/dev/null)"; [ -e "$WB/STOP" ] && echo "STOP=present"
-    for t in ${1:-pm wwhd tphd}; do
+    TL="${1:-$(known_titles)}"; [ -n "$TL" ] || echo "no titles registered yet (tools/wiiu_build.sh register TITLE ...)"
+    for t in $TL; do
       load_conf "$t"
-      echo "[$t] src=$SRC tree=$(cat "$SRC/.wb/TREE" 2>/dev/null || echo none) native=$NATIVE export=$EXPORT"
+      echo "[$t] config=$CONFIG prefix=${PREFIX:-?} rpx=${RPX:-unset} export=$EXPORT ($([ -f "$EXPORT/program.cmake" ] && echo present || echo missing))"
+      echo "[$t] src=$SRC tree=$(cat "$SRC/.wb/TREE" 2>/dev/null || echo none) native=$NATIVE"
       echo "[$t] gen=$(cat "$WB/state/$t.gen" 2>/dev/null || echo none) last=$(tr '\n' ' ' < "$WB/state/$t.last" 2>/dev/null)"
     done ;;
+  register)   # TITLE CONFIG RPX GENOPTS GENENV (empty = keep)
+    t="$1"; title_defaults "$t"; mkdir -p "$WB/state"
+    [ -n "${2:-}" ] && setconf "$t" CONFIG "$2"
+    if [ -n "${3:-}" ]; then [ -f "$3" ] || die "rpx not found on the build Mac: $3"; setconf "$t" RPX "$3"; fi
+    [ -n "${4:-}" ] && setconf "$t" GENOPTS "$4"
+    [ -n "${5:-}" ] && setconf "$t" GENENV "$5"
+    load_conf "$t"; echo "registered $t: config=$CONFIG rpx=${RPX:-unset} genopts=${GENOPTS:-none} genenv=${GENENV:-none} prefix=${PREFIX:-(resolved after the first source apply)}" ;;
+  publish)    # TITLE: clone the last stripped binary to $WB_BIN/TITLE-native-SHA8 on this Mac (sha verified)
+    t="$1"; load_conf "$t"; L_EXE=""; L_SHA256=""
+    eval "$(sed 's/^\([A-Z0-9_]*\)=\(.*\)$/L_\1="\2"/' "$WB/state/$t.last" 2>/dev/null)"
+    [ -n "$L_SHA256" ] && [ -f "$L_EXE" ] || die "no stripped binary recorded for $t (build with native first)"
+    BD="$HOME/${WB_BIN:-wiiu/bin}"; NAME="$t-native-${L_SHA256:0:8}"; mkdir -p "$BD"
+    if [ -f "$BD/$NAME.verified" ]; then echo "already published: $BD/$NAME (verified)"; exit 0; fi
+    cp -c "$L_EXE" "${BD:?}/${NAME:?}.tmp" 2>/dev/null || cp "$L_EXE" "${BD:?}/${NAME:?}.tmp" || die "copy failed"
+    GOT="$(shasum -a 256 "${BD:?}/${NAME:?}.tmp" | cut -d' ' -f1)"
+    [ "$GOT" = "$L_SHA256" ] || { rm -f "${BD:?}/${NAME:?}.tmp"; die "SHA MISMATCH ($GOT != $L_SHA256): $L_EXE changed since the build (rebuild)" 3; }
+    chmod +x "${BD:?}/${NAME:?}.tmp"; mv "${BD:?}/${NAME:?}.tmp" "$BD/$NAME"; echo "$L_SHA256" > "$BD/$NAME.verified"
+    echo "PUBLISHED $BD/$NAME sha verified" ;;
   manifest)   # print the stored source manifest of TITLE (for the overlay base)
     load_conf "$1"; cat "$SRC/.wb/manifest.tsv" 2>/dev/null || true ;;
   adopt)      # TITLE SRC [TOOLS NATIVE EXPORT]
@@ -72,13 +106,13 @@ if [ "${1:-}" = "__r" ]; then
     echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])' > "$WB/state/$t.gen"
     echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])' > "$WB/state/$t.genhash"
     echo "adopted $t: gen=$(cat "$WB/state/$t.gen")" ;;
-  submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) EXPORT_CURRENT(0|1) (overlay tar.zst on stdin) -> detached job
-    t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"; export_current="$6"
+  submit)     # TITLE TESTS NATIVE(0|1) ALLOW(0|1) PRUNE(0|1) EXPORT_CURRENT(0|1) [REGEN(0|1)] (overlay tar.zst on stdin) -> detached job
+    t="$1"; tests="$2"; native="$3"; allow="$4"; prune="$5"; export_current="$6"; regen="${7:-0}"
     load_conf "$t"; [ -e "$WB/STOP" ] && die "STOP file present ($WB/STOP)" 3
     job="$(date +%Y%m%d-%H%M%S)-$t"; ov="$WB/in/$job.ov.tar"
     zstd -dc > "$ov" || die "overlay stream failed"
     log="$WB/logs/$job.log"; : > "$log"
-    pid="$(python3 -I "$HERE/wiiu_build_helper.py" spawn --log "$log" -- bash "$HERE/wiiu_build.sh" __r runlocked "$t" "$job" "$tests" "$native" "$allow" "$prune" "$export_current")"
+    pid="$(python3 -I "$HERE/wiiu_build_helper.py" spawn --log "$log" -- bash "$HERE/wiiu_build.sh" __r runlocked "$t" "$job" "$tests" "$native" "$allow" "$prune" "$export_current" "$regen")"
     echo "JOB $job pid=$pid" ;;
   tail)       # JOB OFFSET
     f="$WB/logs/$1.log"; off="${2:-0}"; size=$(stat -f %z "$f"); tail -c +$((off+1)) "$f"; echo "@@OFFSET $size"
@@ -89,7 +123,7 @@ if [ "${1:-}" = "__r" ]; then
     python3 -I "$HERE/wiiu_build_helper.py" lockrun --lock "$WB/lock" --wait "${WB_LOCK_WAIT:-600}" --info "$1 job=$2" -- bash "$HERE/wiiu_build.sh" __r run "$@"
     rc=$?; [ $rc = 4 ] && echo "WB-DONE rc=4 job=$2 (lock busy: another build holds $WB/lock)"; exit $rc ;;
   run)        # runs under the lock, detached
-    t="$1"; job="$2"; tests="$3"; native="$4"; allow="$5"; prune="$6"; export_current="$7"
+    t="$1"; job="$2"; tests="$3"; native="$4"; allow="$5"; prune="$6"; export_current="$7"; regen="${8:-0}"
     load_conf "$t"; ov="$WB/in/$job.ov.tar"; T0=$SECONDS; PH=""
     say() { echo "$(date +%T) wb[$t]: $*"; }
     phase() { PH="$1"; P0=$SECONDS; say "== $1"; }
@@ -106,9 +140,12 @@ if [ "${1:-}" = "__r" ]; then
       [ $(( (SECONDS-q0) % 60 )) -lt 5 ] && say "waiting: quiet window ($HOME/wiiu/QUIET: $(head -c 120 "$HOME/wiiu/QUIET" | tr '\n' ' '))"; sleep 5; done
     phase identity; guard 1
     mkdir -p "$SRC"; [ -f "$SRC/.wb/manifest.tsv" ] || { say "SRC has no manifest: fresh tree (or run adopt)"; }
-    GJ="$(hp genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"
-    NEWGEN="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
-    NEWGH="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])')"
+    # the export is generated HERE (from the registered RPX) when asked, or when it is missing and an RPX is registered
+    GENX=0; if [ "$native" = 1 ] && [ -n "$RPX" ] && { [ "$regen" = 1 ] || [ ! -f "$EXPORT/program.cmake" ]; }; then GENX=1; fi
+    [ "$regen" = 1 ] && [ -z "$RPX" ] && { say "REFUSED: --regen-export needs a registered RPX (tools/wiiu_build.sh register $t --rpx ...)"; fin 11; }
+    shard_guard() {   # GJ: export staleness + shard identity checks (sets NEWGEN NEWGH)
+    NEWGEN="$(echo "$1" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"
+    NEWGH="$(echo "$1" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])')"
     OLDGH="$(cat "$WB/state/$t.genhash" 2>/dev/null || echo none)"
     if [ "$native" = 1 ]; then
       if [ "$export_current" = 1 ]; then
@@ -128,10 +165,18 @@ if [ "${1:-}" = "__r" ]; then
       if [ "$allow" != 1 ]; then say "REFUSED: SHARD IDENTITY CHANGED (shard header closure / export): ALL shards would rebuild. Pass --allow-shard-rebuild if intended"; fin 6; fi
       say "shard rebuild allowed (in place, disk-neutral)"
     fi
+    }
+    GJ="$(hp genid --src "$SRC" --overlay "$ov" --export "$EXPORT")"
+    if [ "$GENX" = 1 ]; then say "export will be generated after the tools build (from $RPX); shard checks run then"
+      NEWGEN="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["genid"])')"; NEWGH="$(echo "$GJ" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["gen_hash"])')"
+    else shard_guard "$GJ"; fi
     pend
     # ---- sources
     phase apply; guard 1
     hp apply --src "$SRC" --overlay "$ov" $([ "$prune" = 1 ] && echo --prune) || { say "APPLY FAILED"; fin 7; }
+    PREFIX0="$PREFIX"; PREFIX=""; [ -f "$WB/state/$t.conf" ] && PREFIX="$(sed -n 's/^PREFIX=//p' "$WB/state/$t.conf")"; resolve_prefix
+    [ "$native" = 1 ] && [ -z "$PREFIX" ] && { say "no target_prefix: $SRC/$CONFIG missing or invalid (register $t --config ...)"; fin 11; }
+    [ -n "$PREFIX0" ] && [ "$PREFIX0" != "$PREFIX" ] && say "target prefix changed $PREFIX0 -> $PREFIX"
     pend
     # ---- tools + tests build
     phase configure-tools
@@ -156,9 +201,20 @@ if [ "${1:-}" = "__r" ]; then
       [ $rc = 0 ] || fin 10
     fi
     SHA=""; SIZE=""; TUS=""
+    if [ "$GENX" = 1 ]; then
+      phase export; guard 3
+      GEN="$TOOLS/nWiiURecomp/nwiiu-recompile"; [ -x "$GEN" ] || { say "generator missing: $GEN"; fin 11; }
+      [ -f "$RPX" ] || { say "registered RPX missing: $RPX"; fin 11; }
+      mkdir -p "$(dirname "$EXPORT")"
+      # shellcheck disable=SC2086
+      env $GENENV nice -n 10 "$GEN" $GENOPTS --config "$SRC/$CONFIG" "$RPX" "$EXPORT" > "$WB/logs/$job.export.log" 2>&1 || { tail -5 "$WB/logs/$job.export.log"; say "export generation failed"; fin 11; }
+      say "export generated: $(ls "$EXPORT" | wc -l | tr -d ' ') files"
+      export_current=1; shard_guard "$(hp genid --src "$SRC" --export "$EXPORT")"
+      pend
+    fi
     if [ "$native" = 1 ]; then
       phase native; guard $([ "$FRESH" = 1 ] && echo 6 || echo 1)
-      [ -f "$EXPORT/program.cmake" ] || { say "export missing: $EXPORT/program.cmake (stream the export first; see docs/wiiu-build.md)"; fin 11; }
+      [ -f "$EXPORT/program.cmake" ] || { say "export missing: $EXPORT/program.cmake (register an RPX, or stream the export; see docs/wiiu-build.md)"; fin 11; }
       if [ "$FRESH" = 1 ]; then
         say "FRESH native dir: full shard build"; mkdir -p "$NATIVE"
         cmake -S "$SRC" -B "$NATIVE" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
@@ -186,15 +242,19 @@ if [ "${1:-}" = "__r" ]; then
 fi
 
 # ============================================================ laptop side
-[ $# -ge 1 ] || { sed -n 2,28p "$SELF"; exit 2; }
+[ $# -ge 1 ] || { sed -n 2,32p "$SELF"; exit 2; }
 SUB="$1"; shift
 V="$(cat "$SELF" "$HELPER" | shasum -a 256 | cut -c1-8)"
-need_b2() { [ -n "${WB_B2:-}" ] || die "set WB_B2 (ssh arguments of the build Mac)"; }
+WB_HOST="${WB_HOST:-${WB_B2:-}}"; WB_B2="$WB_HOST"
+need_b2() { [ -n "${WB_B2:-}" ] || die "set WB_HOST (ssh arguments of the build Mac)"; }
+# the build-Mac side must see the same root/settings as this side (before: a custom WB_ROOT installed the script there but built under wiiu/wb)
+RENV="WB_ROOT=$(printf '%q' "$WBR")"
+for k in WB_BIN WB_FLOOR_GB WB_JOBS WB_LOCK_WAIT WB_QUIET_WAIT; do [ -n "${!k:-}" ] && RENV="$RENV $k=$(printf '%q' "${!k}")"; done
 rcall() {   # one remote action per ssh call
   need_b2
   local a=""; for x in "$@"; do a="$a $(printf '%q' "$x")"; done
   # shellcheck disable=SC2086
-  ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r$a"
+  ssh $SSHO $WB_B2 "env $RENV bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r$a"
 }
 ensure_installed() {
   need_b2
@@ -225,35 +285,19 @@ adopt) T="${1:?title}"; shift; SRC=""; TL=""; NT=""; EX=""
   while [ $# -gt 0 ]; do case "$1" in --src) SRC="$2";; --tools) TL="$2";; --native) NT="$2";; --export) EX="$2";; *) die "bad arg $1";; esac; shift 2; done
   [ -n "$SRC" ] || die "adopt needs --src"; ensure_installed; rcall adopt "$T" "$SRC" "$TL" "$NT" "$EX" ;;
 wait) ensure_installed; follow "${1:?job}"; exit $? ;;
-ship)
-  T="${1:?title}"; shift; [ -n "${WB_BOX3:-}" ] || die "set WB_BOX3"; ensure_installed
-  BIN3="${WB_BIN3:-wiiu/bin}"
-  eval "$(rcall last "$T" | sed 's/^\([A-Z0-9_]*\)=\(.*\)$/L_\1="\2"/')"
-  [ -n "${L_SHA256:-}" ] || die "no stripped binary recorded for $T (build with native first)"
-  NAME="$T-native-${L_SHA256:0:8}"
-  # shellcheck disable=SC2086
-  if ssh $SSHO $WB_BOX3 "test -f \$HOME/$BIN3/$NAME.verified"; then echo "box 3 already has $BIN3/$NAME (verified)"; exit 0; fi
-  # shellcheck disable=SC2086
-  FREE3="$(ssh $SSHO $WB_BOX3 "df -k \$HOME | awk 'NR==2{printf \"%d\", \$4/1048576}'")"
-  NEEDG=$(( (L_SIZE / 1073741824) + 1 )); [ "$FREE3" -ge $(( ${WB_FLOOR3_GB:-9} + NEEDG )) ] || die "box 3 disk guard: free ${FREE3} GB < floor ${WB_FLOOR3_GB:-9} + $NEEDG GB"
-  T0=$SECONDS; mkdir -p "${WB_LOCAL_TMP:-${TMPDIR:-/tmp}/wiiu_build}"; CNT="${WB_LOCAL_TMP:-${TMPDIR:-/tmp}/wiiu_build}/ship-$T.bytes"
-  echo "wiiu_build: shipping $NAME ($L_SIZE bytes) b2 -> laptop -> box 3 (gzip)"
-  # shellcheck disable=SC2086
-  ssh $SSHO $WB_B2 "gzip -1 -c $(printf '%q' "$L_EXE")" | tee >(wc -c > "$CNT") | ssh $SSHO $WB_BOX3 "mkdir -p \$HOME/$BIN3 && gzip -dc > \$HOME/$BIN3/$NAME" || die "transfer failed"
-  # shellcheck disable=SC2086
-  sleep 1
-  GOT="$(ssh $SSHO $WB_BOX3 "shasum -a 256 \$HOME/$BIN3/$NAME" | cut -d' ' -f1)"
-  if [ "$GOT" = "$L_SHA256" ]; then
-    # shellcheck disable=SC2086
-    ssh $SSHO $WB_BOX3 "chmod +x \$HOME/$BIN3/$NAME && echo $L_SHA256 > \$HOME/$BIN3/$NAME.verified"
-    echo "SHIPPED $BIN3/$NAME sha verified, wire bytes $(tr -d ' ' < "$CNT"), $((SECONDS-T0))s"
-  else die "SHA MISMATCH on box 3 ($GOT != $L_SHA256): $BIN3/$NAME is NOT trustworthy (no .verified marker written)" 3; fi ;;
+ship) T="${1:?title}"; ensure_installed; rcall publish "$T" ;;
+register) T="${1:?title}"; shift; CF=""; RX=""; GO=""; GE=""
+  hp title "$T" || exit 2
+  while [ $# -gt 0 ]; do case "$1" in --config) CF="$2";; --rpx) RX="$2";; --genopts) GO="$2";; --genenv) GE="$2";; *) die "bad arg $1";; esac; shift 2; done
+  [ -z "$CF" ] || [ -f "$(git rev-parse --show-toplevel 2>/dev/null)/$CF" ] || echo "wiiu_build: note: $CF is not in this checkout (it must be in the built ref)"
+  ensure_installed; rcall register "$T" "$CF" "$RX" "$GO" "$GE" ;;
 build)
   T="${1:?title}"; shift
-  REF=HEAD; REPO=""; TESTS=quick; NATIVE=1; ALLOW=0; EXPORT_CURRENT=0; SHIP=0; DETACH=0; PRUNE=0; DRY=0; OLDM=""
+  hp title "$T" || exit 2
+  REF=HEAD; REPO=""; TESTS=quick; NATIVE=1; ALLOW=0; EXPORT_CURRENT=0; SHIP=0; DETACH=0; PRUNE=0; DRY=0; OLDM=""; REGEN=0
   while [ $# -gt 0 ]; do case "$1" in
     --ref) REF="$2"; shift 2;; --repo) REPO="$2"; shift 2;; --tests) TESTS="$2"; shift 2;; --no-native) NATIVE=0; shift;;
-    --allow-shard-rebuild) ALLOW=1; shift;; --export-current) EXPORT_CURRENT=1; shift;; --ship) SHIP=1; shift;; --detach) DETACH=1; shift;; --prune) PRUNE=1; shift;;
+    --allow-shard-rebuild) ALLOW=1; shift;; --export-current) EXPORT_CURRENT=1; shift;; --regen-export) REGEN=1; shift;; --ship) SHIP=1; shift;; --detach) DETACH=1; shift;; --prune) PRUNE=1; shift;;
     --dry-run) DRY=1; shift;; --old-manifest) OLDM="$2"; shift 2;; *) die "bad arg $1";; esac; done
   [ -n "$REPO" ] || REPO="$(git rev-parse --show-toplevel)"
   COMMIT="$(git -C "$REPO" rev-parse --verify "$REF^{commit}")" || die "bad ref"
@@ -269,11 +313,11 @@ build)
   [ "$DRY" = 1 ] && { echo "dry-run: stop before upload (overlay in $W)"; exit 0; }
   ensure_installed
   # shellcheck disable=SC2086
-  OUT="$(ssh $SSHO $WB_B2 "bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE $EXPORT_CURRENT" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
+  OUT="$(ssh $SSHO $WB_B2 "env $RENV bash \$HOME/$WBR/bin/$V/wiiu_build.sh __r submit $T $(printf '%q' "$TESTS") $NATIVE $ALLOW $PRUNE $EXPORT_CURRENT $REGEN" < "$W/ov.tar.zst")" || die "submit failed: $OUT"
   echo "$OUT"; JOB="$(echo "$OUT" | sed -n 's/^JOB \([^ ]*\).*/\1/p')"; [ -n "$JOB" ] || die "no job id"
   [ "$DETACH" = 1 ] && { echo "detached; follow with: tools/wiiu_build.sh wait $JOB"; exit 0; }
   follow "$JOB"; RC=$?
   [ $RC = 0 ] && [ "$SHIP" = 1 ] && [ "$NATIVE" = 1 ] && exec "$SELF" ship "$T"
   exit $RC ;;
-*) sed -n 2,28p "$SELF"; exit 2 ;;
+*) sed -n 2,32p "$SELF"; exit 2 ;;
 esac

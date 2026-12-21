@@ -5584,5 +5584,6 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         });
     register_extra_handlers(runtime);
+    register_mp_handlers(runtime);
 }
 } // namespace nwii::runtime

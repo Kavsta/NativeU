@@ -21,6 +21,7 @@
 #include "runtime/mac_play_activity.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/latte_rgba8.h"
+#include "runtime/draw_census.h"
 #include "runtime/frame_cost.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -3954,6 +3955,11 @@ private:
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
         if (shader_memo_on_) {
+            // zdeep NWIIU_SHADER_MEMO_RECHECK=N (default 1 = once per swap): keep a
+            // program's full hash for N swaps; fingerprint + GX2Invalidate still drop it.
+            static const size_t recheck = envparse::count_at_least(
+                std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+            if (shader_memo_.recheck() != recheck) shader_memo_.set_recheck(recheck);
             const auto t0 = prep_clock();
             const uint64_t hash = shader_memo_.resolve(
                 mem_,
@@ -9096,6 +9102,13 @@ private:
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
         auto& self = *static_cast<WiiURenderer*>(context);
+        if (self.census_on_) {  // zdeep NWIIU_DRAW_RUN_CENSUS=1 (diag, guest thread, in order)
+            self.census_.on_event(event, state);
+            if (event == Gx2Event::swap_scan_buffers && state.swap_count % 150 == 0) {
+                std::fprintf(stderr, "%s\n",
+                             drawcensus::Census::format(self.census_.take(), state.swap_count).c_str());
+            }
+        }
         if (self.live_) {
             self.live_record(event, state);
             return;
@@ -11156,6 +11169,8 @@ private:
         return on;
     }
     drawprep::ShaderMemo shader_memo_;
+    drawcensus::Census census_;
+    bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};

@@ -4,6 +4,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
+#include "runtime/cafe_snd_user_fx.h"
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
 #include "runtime/machine.h"
@@ -22,6 +23,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <initializer_list>
 #include <utility>
 #include <zlib.h>
 #include "runtime/pad_script.h"
@@ -481,6 +483,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     }
+    register_snd_user_fx(*this);
     // snduser2 (MIX / AXFX effects) accepted as no-ops. There is no
     // mixer yet; the guest only needs the calls to succeed. GetMemSize reports
     // a small buffer so the guest allocates something non-null.
@@ -1621,6 +1624,154 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0xFFFFFFFFu;
             return HleAction::return_to_lr;
         });
+    // Setup, query and offline calls a title can make during boot that have
+    // no other handler (Cemu semantics where it has one; offline answers for
+    // network services). Generic: none depends on a title.
+    for (const auto& [module, symbol] :
+         std::initializer_list<std::pair<const char*, const char*>>{
+             {"vpad", "VPADInit"}, {"vpad", "VPADShutdown"},
+             {"vpad", "VPADSetStickOrigin"},
+             {"vpad", "VPADSetCrossStickEmulationParamsL"},
+             {"padscore", "KPADReset"}, {"padscore", "WPADRegisterAllocator"},
+             {"proc_ui", "ProcUISetBucketStorage"},
+             {"gx2", "GX2SetDebugMode"}, {"gx2", "GX2RInvalidateSurface"}}) {
+        register_handler(module, symbol, [](CPUContext&, GuestMemory&) {
+            return HleAction::return_to_lr;
+        });
+    }
+    // OSGetForegroundBucket(area*, size*) / ...FreeArea: the foreground
+    // bucket is the mapped FG range (the title is always in the foreground).
+    for (const char* symbol :
+         {"OSGetForegroundBucket", "OSGetForegroundBucketFreeArea"}) {
+        register_handler(
+            "coreinit", symbol, [](CPUContext& cpu, GuestMemory& memory) {
+                if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], abi::kFgHeap, cpu.pc);
+                if (cpu.gpr[4] != 0) {
+                    memory.write32(cpu.gpr[4], abi::kFgEnd - abi::kFgHeap, cpu.pc);
+                }
+                cpu.gpr[3] = 1;
+                return HleAction::return_to_lr;
+            });
+    }
+    register_handler(
+        "coreinit", "OSIsThreadSuspended",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t thread = cpu.gpr[3];
+            cpu.gpr[3] = static_cast<int32_t>(memory.read32(
+                             thread + abi::kOsThreadSuspendOffset, cpu.pc)) > 0;
+            return HleAction::return_to_lr;
+        });
+    // errno lives at one shared address here (see __gh_set_errno).
+    register_handler("coreinit", "__gh_errno_ptr",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = abi::kGhsErrno;
+                         return HleAction::return_to_lr;
+                     });
+    // WPADGetInfoAsync(chan, info*, callback): no Wii remote; the
+    // NWIIU_KPAD_PRO controller on channel 0 reports a full battery.
+    register_handler(
+        "padscore", "WPADGetInfoAsync",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t channel = cpu.gpr[3];
+            if (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
+                padscore_.state().kpad_pro_disconnected) {
+                cpu.gpr[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
+                return HleAction::return_to_lr;
+            }
+            if (cpu.gpr[4] != 0) {
+                memory.validate_range(cpu.gpr[4], 0x18, cpu.pc, MemoryAccess::write);
+                for (uint32_t offset = 0; offset < 0x18; offset += 4) {
+                    memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
+                }
+                memory.write8(cpu.gpr[4] + 0x0D, 4, cpu.pc);  // batteryLevel FULL
+            }
+            if (cpu.gpr[5] != 0 && machine_ != nullptr) {
+                machine_->queue_callback_args(cpu.gpr[5], channel, 0);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // AXGetDeviceFinalOutput(device, buffer, bytes, info*): the host owns the
+    // final mix; report one silent stereo frame.
+    register_handler(
+        "snd_core", "AXGetDeviceFinalOutput",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] > 1) {
+                cpu.gpr[3] = 0xFFFFFFFFu;
+                return HleAction::return_to_lr;
+            }
+            const uint32_t bytes = 2u * audio_renderer_samples_ * 2u;
+            if (cpu.gpr[5] < bytes) {
+                cpu.gpr[3] = static_cast<uint32_t>(-11);
+                return HleAction::return_to_lr;
+            }
+            for (uint32_t offset = 0; offset < bytes; offset += 4) {
+                memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
+            }
+            if (cpu.gpr[6] != 0) {
+                memory.write32(cpu.gpr[6], 2, cpu.pc);
+                memory.write32(cpu.gpr[6] + 0x10, bytes, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // nn_ac offline: the connect request succeeds as a call, but the
+    // application is never connected and the status reports a failure.
+    register_handler("nn_ac", "ConnectAsync__Q2_2nn2acFv",
+                     [](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_ac", "IsApplicationConnected__Q2_2nn2acFPb",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write8(cpu.gpr[3], 0, cpu.pc);
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    register_handler("nn_ac", "GetStatus__Q2_2nn2acFPQ3_2nn2ac6Status",
+                     [](CPUContext& cpu, GuestMemory& memory) {
+                         if (cpu.gpr[3] != 0) memory.write32(cpu.gpr[3], 0xFFFFFFFFu, cpu.pc);
+                         cpu.gpr[3] = 0;
+                         return HleAction::return_to_lr;
+                     });
+    // GX2RCreateSurfaceUserMemory(surface, image, mip, flags) (Cemu
+    // GX2_Resource.cpp): flags without LOCKED/ALLOCATED_BY_GX2R, sizes from
+    // GX2CalcSurfaceSizeAndAlignment, then the caller's pointers.
+    register_handler(
+        "gx2", "GX2RCreateSurfaceUserMemory",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t surface = cpu.gpr[3];
+            const uint32_t image = cpu.gpr[4];
+            const uint32_t mip = cpu.gpr[5];
+            memory.validate_range(surface, 0x74, cpu.pc, MemoryAccess::write);
+            memory.write32(surface + 0x1C, cpu.gpr[6] & ~((1u << 29) | (1u << 30)), cpu.pc);
+            const auto& calc = handlers_.at("gx2").at("GX2CalcSurfaceSizeAndAlignment");
+            const uint32_t lr = cpu.lr;
+            calc(cpu, memory);
+            cpu.lr = lr;
+            memory.write32(surface + 0x24, image, cpu.pc);
+            memory.write32(surface + 0x2C, mip, cpu.pc);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    // GX2ResolveAAColorBuffer(colorBuffer, dst, dstMip, dstSlice) (Cemu
+    // GX2_Surface_Copy.cpp): a surface copy from the colour buffer's view
+    // (viewMip +0x74, viewFirstSlice +0x78). Delegates to GX2CopySurface,
+    // display-list recording included.
+    register_handler(
+        "gx2", "GX2ResolveAAColorBuffer",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t color = cpu.gpr[3];
+            const uint32_t dst = cpu.gpr[4];
+            const uint32_t dst_mip = cpu.gpr[5];
+            const uint32_t dst_slice = cpu.gpr[6];
+            cpu.gpr[4] = memory.read32(color + 0x74, cpu.pc);
+            cpu.gpr[5] = memory.read32(color + 0x78, cpu.pc);
+            cpu.gpr[6] = dst;
+            cpu.gpr[7] = dst_mip;
+            cpu.gpr[8] = dst_slice;
+            return handlers_.at("gx2").at("GX2CopySurface")(cpu, memory);
+        });
     register_handler("coreinit", "OSDynLoad_Release",
                      [this](CPUContext& cpu, GuestMemory&) {
                          return machine_ ? machine_->coreinit().release_cafe_library(cpu)
@@ -2219,6 +2370,9 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" ||
         symbol == "GX2PrintGPUStatus" || symbol == "GX2RSetAllocator" ||
         symbol == "GX2RGetDebugOptions" ||
+        symbol == "GX2SetDebugMode" || symbol == "GX2RInvalidateSurface" ||
+        symbol == "GX2RCreateSurfaceUserMemory" ||
+        symbol == "GX2ResolveAAColorBuffer" ||
         symbol == "GX2AllocateTilingApertureEx" ||
         symbol == "GX2FreeTilingAperture";
     const bool records_display_command =

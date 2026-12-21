@@ -16,6 +16,8 @@ Generic tooling, no game content. Standard library only. Subcommands:
                                             content fingerprint; gen_hash = generator + analyzer sources
   exportcheck --old HASH --new HASH [--export-current]
                                             refuse a native build after generator changes until export refresh is affirmed
+  prefix    --config FILE                   the target_prefix of a title profile (configs/<title>.toml); validates it
+  title     NAME                             validate a title name (exit 2 if bad)
   testargs  NAME                             ctest selection (full | pm | quick | none | re:<regex>) -> ctest arguments
   spawn     --log FILE -- CMD...             start CMD detached (own session, output appended to FILE), print its pid
   lockrun   --lock FILE [--wait S] --info TXT -- CMD...
@@ -47,7 +49,7 @@ LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
 TEST_SETS = {
     "full": [],
     "none": None,
-    "quick": ["-R", r"^(env_profile_test|env_parse_test|shader_list_test|pipeline_list_test|pm_shadergate_test|launcher_env_test|"
+    "quick": ["-R", r"^(env_profile_test|env_parse_test|shader_list_test|pipeline_list_test|pm_shadergate_test|run_health_test|launcher_env_test|"
                     r"run_log_tools_test|nwiiu_pgo_flags_test)$"],
     "pm": ["-R", r"^(pm_|env_profile_test|env_parse_test|shader_list_test|shader_cache_test|pipeline_list_test|latte_shader_test|"
                  r"gx2_|gpu_stream_test|launcher_env_test|machine_test|msl_convert_test|cafe_|dsu_controller_test|sdl_|mac_menu_controls_test|"
@@ -105,6 +107,25 @@ def norm(name):
 
 def open_in(path):
     return sys.stdin.buffer if path == "-" else open(path, "rb")
+
+
+TITLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+PREFIX_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def target_prefix(config_path):
+    """target_prefix of a title profile (the CMake target is <prefix>-native). Raises ValueError if missing/invalid."""
+    with open(config_path, "rb") as fh:
+        data = fh.read()
+    try:
+        import tomllib
+        val = tomllib.loads(data.decode()).get("target_prefix")
+    except ImportError:   # pragma: no cover (python < 3.11)
+        m = re.search(r'^target_prefix\s*=\s*"([^"]*)"', data.decode(), re.M)
+        val = m.group(1) if m else None
+    if not isinstance(val, str) or not PREFIX_RE.match(val):
+        raise ValueError("%s: set an explicit lower-case, hyphenated target_prefix" % config_path)
+    return val
 
 
 def manifest_text(man):
@@ -362,6 +383,10 @@ def main(argv=None):
     g.add_argument("--src", required=True)
     g.add_argument("--overlay")
     g.add_argument("--export")
+    px = sp.add_parser("prefix")
+    px.add_argument("--config", required=True)
+    tv = sp.add_parser("title")
+    tv.add_argument("name")
     t = sp.add_parser("testargs")
     t.add_argument("name")
     ec = sp.add_parser("exportcheck")
@@ -412,6 +437,16 @@ def main(argv=None):
                             ovm[ti.name] = data
         r = genid(ns.src, ovm, ns.export, manifest)
         print(json.dumps(r))
+    elif ns.sub == "prefix":
+        try:
+            print(target_prefix(ns.config))
+        except (OSError, ValueError) as exc:
+            sys.stderr.write("prefix: %s\n" % exc)
+            return 2
+    elif ns.sub == "title":
+        if not TITLE_RE.match(ns.name):
+            sys.stderr.write("bad title name %r (lower-case letters, digits, '-'; e.g. wwhd, tphd-us, yoshi-eu-v16)\n" % ns.name)
+            return 2
     elif ns.sub == "testargs":
         name = ns.name
         if name.startswith("re:"):

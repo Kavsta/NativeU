@@ -448,6 +448,9 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
         std::vector<uint32_t> woken;
     };
     void register_extra_handlers(CafeRuntime& runtime);
+    // cafe_coreinit_mp.cpp: MP task queues (MPInitTaskQ, MPRunTasksFromTaskQ...).
+    void register_mp_handlers(CafeRuntime& runtime);
+    std::shared_ptr<void> mp_step_keepalive_;
     void init_message_queue(uint32_t queue, uint32_t buffer, uint32_t count,
                             uint32_t name, uint32_t pc);
     HleAction wait_semaphore(CPUContext& cpu);

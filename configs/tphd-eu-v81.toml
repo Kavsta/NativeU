@@ -128,6 +128,8 @@ NWIIU_FS_EARLY_INIT = "1"
 # EVENT_LENIENT (Cemu's tag-free event semantics, logged) is the net for other untagged events.
 NWIIU_NFP_EVENT_INIT = "1"
 NWIIU_EVENT_LENIENT = "1"
+# wiimetal 2026-12-10: a pipeline the driver refuses is tried again instead of ending the game.
+NWIIU_PIPELINE_RETRY = "1"
 NWIIU_GPU_BATCH = "2"
 # tphdgfx 2026-12-08: real-time character shadows. The game ORs its shadow casters into one
 # texture (CB ROP3 0xEE, one colour channel per caster group) and re-draws the ground under
@@ -186,4 +188,8 @@ NWIIU_BLOCK_CHAIN = "1"
 # config without a list = no-op. Gate (pm_shadergate, empty allowlist): cold + warm PASS, 148/148.
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"
+# wp3 2026-12-20 (b2 M6, NativeU Metal default, smoke route): without the fragment optimiser the EU run fell to
+# 7.7 fps in gameplay and missed the exit swap (13.5 fps mean); with it 30.0 fps, frames = the old MoltenVK
+# goldens, 0 live compiles. Same row as the USA v81 profile (same executable).
+NWIIU_SHADER_OPTIMIZE = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"

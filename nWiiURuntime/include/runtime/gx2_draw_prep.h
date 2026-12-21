@@ -1235,8 +1235,13 @@ struct ShaderMemoStats {
 // Memo of per-program content hashes keyed by descriptor address. Every draw
 // re-checks a cheap fingerprint; a full hash is taken at most once per
 // program per swap (and again after an overlapping GX2Invalidate).
+// zdeep: set_recheck(N) keeps an entry for N swaps before the full hash is
+// taken again (default 1 = once per swap, the legacy behaviour); the cheap
+// fingerprint and GX2Invalidate still drop an entry at any time.
 class ShaderMemo {
 public:
+    void set_recheck(uint64_t swaps) { recheck_ = swaps == 0 ? 1 : swaps; }
+    uint64_t recheck() const { return recheck_; }
     template <class Mem>
     uint64_t resolve(const Mem& mem, const ShaderTriple& t, uint64_t swap) {
         return combine_shader_hashes(component(mem, t.vs, vs_layout, 0, swap),
@@ -1282,8 +1287,8 @@ private:
         const uint64_t fp = shader_fingerprint(mem, descriptor, l);
         const auto key = std::pair{descriptor, kind};
         const auto it = map_.find(key);
-        if (it != map_.end() && it->second.swap == swap &&
-            it->second.fingerprint == fp) {
+        if (it != map_.end() && swap >= it->second.swap &&
+            swap - it->second.swap < recheck_ && it->second.fingerprint == fp) {
             ++stats_.hits;
             return it->second.hash;
         }
@@ -1302,6 +1307,7 @@ private:
     }
     std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
     ShaderMemoStats stats_;
+    uint64_t recheck_{1};
 };
 
 // NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or

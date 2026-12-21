@@ -94,7 +94,7 @@ def write_exe(path, text):
 def setup(tmp):
     root = os.path.join(tmp, "repo")
     os.makedirs(os.path.join(root, "tools"))
-    for f in ("smoke_all.sh", "smoke_check.py", "pm_shadergate.sh", "pm_shadergate.py"):
+    for f in ("smoke_all.sh", "smoke_check.py", "pm_shadergate.sh", "pm_shadergate.py", "run_health.py"):
         shutil.copy(os.path.join(ROOT, "tools", f), os.path.join(root, "tools", f))
     for t, gate in (("fake-a", "fake-a"), ("fake-b", "-")):
         d = os.path.join(root, "configs", t)
@@ -143,6 +143,7 @@ def test_end_to_end():
         expect(rc == 1 and "not recorded" in o, "an existing golden is never overwritten", o)
         rc, o = smoke(root, local, "--label", "ok")
         expect(rc == 0 and "TITLE fake-a PASS" in o and "SMOKE PASS" in o, "unchanged build passes", o)
+        expect("  HEALTH OK live=0/0/0" in o, "the SUMMARY carries the HEALTH line of the scored run", o)
         expect(open(os.path.join(save, "data00.bin")).read() == "x" and
                os.path.isdir(os.path.join(tmp, "out", "ok", "fake-a", "save-run")),
                "the save master is copied, never run in place")
@@ -172,6 +173,10 @@ def test_end_to_end():
             rc, o = smoke(root, local, "--label", label, "--env", env)
             expect(rc == 1 and "TITLE fake-a FAIL" in o and want in o and "SMOKE FAIL" in o,
                    "regression %s is caught (%s)" % (env, want), o)
+        rc, o = smoke(root, local, "--label", "crashh", "--env", "FAKE_CRASH=1")
+        expect("HEALTH FAIL" in o, "a crash shows as HEALTH FAIL in the SUMMARY", o)
+        rc, o = smoke(root, local, "--label", "livehealth", "--env", "FAKE_LIVE=1")
+        expect("HEALTH WARN live=" in o, "a live compile shows as HEALTH WARN (the gate decides)", o)
         # blk_fail 0 (default): the same local change is a WARN, the title passes.
         spec_a = os.path.join(root, "configs", "fake-a", "smoke.tsv")
         txt = open(spec_a).read()

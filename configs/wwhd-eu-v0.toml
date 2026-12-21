@@ -136,7 +136,14 @@ NWIIU_DEPTH_ONLY_PASS = "1"
 NWIIU_DL_DEPTH_VIEW = "1"
 NWIIU_RT_COMP_MAP = "1"
 NWIIU_MUL_NONIEEE = "1"
-NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+# wiimetal 2026-12-10 (b2, start + sea route, A-B-A): "1" = at most 64 cached stages per swap; the rest were
+# queued and their draws dropped although everything was on disk (585-782 draws in every warm session, in
+# bursts at scene changes). All of them at once: 0 dropped, 0 queued, no more frames over 50 ms at the starts.
+NWIIU_SHADER_ASYNC_DISK_HIT = "4096"
+# wiimetal 2026-12-10: a draw skipped while its pipeline builds keeps the depth clear it carried; a
+# pipeline the driver refuses is tried again instead of ending the game. No effect on a warm run.
+NWIIU_SKIP_KEEPS_CLEAR = "1"
+NWIIU_PIPELINE_RETRY = "1"
 # POLY_OFFSET: the shadow pass's polygon offset as depth bias (no self-shadowed, over-dark receivers;
 # box-3 r20 = Cemu at 2048-3584).
 NWIIU_POLY_OFFSET = "1"
@@ -188,6 +195,10 @@ NWIIU_RENDER_THREAD_YIELD = "1"
 # (JOURNAL_FIRST). Play profile only; the plain wwhd correctness profile has none of them.
 NWIIU_SHADER_LIST = "1"
 NWIIU_SHADER_OPT_CACHE = "1"
+# wp3 2026-12-20 (b2 M6, NativeU Metal default, play1 route): without the fragment optimiser 22.9 fps mean
+# (render thread busy 29 ms/frame, 20-25 fps through the storybook and Outset); with it 30.0 fps, 0 live compiles,
+# and the flyover no longer drops to 13 fps. Same row as the TPHD profiles.
+NWIIU_SHADER_OPTIMIZE = "1"
 NWIIU_SHADER_PREWARM_THREADS = "auto"
 NWIIU_PREWARM_JOURNAL_FIRST = "1"
 # wwhdperf 2026-12-08 (box 3): the game keeps its own copy of the shader descriptors per model instance

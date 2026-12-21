@@ -19,4 +19,4 @@ speed_tol	-
 diff_pct	2.0
 diff_mad	3.0
 noise_k	1.5
-note	box 3 (M5), one game window under ~/nps5val/LOCK; ~150 s per run
+note	any Mac with the game (WP3 2026-12-20: b2, M6 Mac mini), one game window under the machine game lock; ~150 s per run

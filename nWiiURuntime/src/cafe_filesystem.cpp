@@ -2208,10 +2208,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     // more argument (FSAsyncData* in the next register / stack slot, after
     // the error mask). The command completes immediately; the result goes to
     // the ioMsgQueue of the FSAsyncData (see complete_async).
+    // data_register: the GPR that holds FSAsyncData*, or -1 / -2 when it is
+    // the second / first stack argument (sp+0xC / sp+8).
     auto bind_async = [this, &runtime](const char* name, const char* twin,
-                                       int data_register) {
+                                       int data_register,
+                                       const char* module = "coreinit") {
         runtime.register_handler(
-            "coreinit", name,
+            module, name,
             [this, twin, data_register](CPUContext& cpu, GuestMemory&) {
                 const uint32_t client = cpu.gpr[3];
                 const uint32_t block = cpu.gpr[4];
@@ -2219,7 +2222,8 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                 if (data_register >= 0) {
                     async_data = cpu.gpr[data_register];
                 } else {
-                    async_data = memory_.read32(cpu.gpr[1] + 0xC, cpu.pc);
+                    const uint32_t slot = data_register == -2 ? 0x8 : 0xC;
+                    async_data = memory_.read32(cpu.gpr[1] + slot, cpu.pc);
                 }
                 int32_t result{};
                 try {
@@ -2237,6 +2241,37 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     bind_async("FSOpenFileAsync", "FSOpenFile", 9);
     bind_async("FSCloseFileAsync", "FSCloseFile", 7);
     bind_async("FSReadFileWithPosAsync", "FSReadFileWithPos", -1);
+    // FSWriteFileWithPos(client, block, src, size, count, pos, file, flag,
+    // mask): FSWriteFile at an explicit position (Cemu coreinit_FS.cpp).
+    bind("coreinit", "FSWriteFileWithPos", [this](CPUContext& cpu) {
+        const uint32_t mask = memory_.read32(cpu.gpr[1] + 8, cpu.pc);
+        if (const auto found = files_.find(cpu.gpr[9]);
+            found != files_.end() && found->second.client == cpu.gpr[3] &&
+            !found->second.append) {
+            found->second.position = cpu.gpr[8];
+        }
+        CPUContext shifted = cpu;
+        shifted.gpr[8] = cpu.gpr[9];
+        shifted.gpr[9] = cpu.gpr[10];
+        shifted.gpr[10] = mask;
+        return sync_ops_.at("FSWriteFile")(shifted);
+    });
+    // Further async twins (Cemu: each is its synchronous command plus the
+    // FSAsyncData* after the error mask).
+    bind_async("FSCloseDirAsync", "FSCloseDir", 7);
+    bind_async("FSGetStatFileAsync", "FSGetStatFile", 8);
+    bind_async("FSSetPosFileAsync", "FSSetPosFile", 8);
+    bind_async("FSReadFileAsync", "FSReadFile", -2);
+    bind_async("FSWriteFileAsync", "FSWriteFile", -2);
+    bind_async("FSWriteFileWithPosAsync", "FSWriteFileWithPos", -1);
+    // nn_save async twins: same FSAsyncData completion as the FS commands.
+    bind_async("SAVEFlushQuotaAsync", "SAVEFlushQuota", 7, "nn_save");
+    bind_async("SAVERollbackQuotaAsync", "SAVERollbackQuota", 7, "nn_save");
+    bind_async("SAVEMakeDirAsync", "SAVEMakeDir", 8, "nn_save");
+    bind_async("SAVERemoveAsync", "SAVERemove", 8, "nn_save");
+    bind_async("SAVEGetStatAsync", "SAVEGetStat", 9, "nn_save");
+    bind_async("SAVEOpenDirAsync", "SAVEOpenDir", 9, "nn_save");
+    bind_async("SAVEOpenFileAsync", "SAVEOpenFile", 10, "nn_save");
     // FSGetAsyncResult(OSMessage*) -> FSAsyncResult* (the message payload).
     runtime.register_handler(
         "coreinit", "FSGetAsyncResult",

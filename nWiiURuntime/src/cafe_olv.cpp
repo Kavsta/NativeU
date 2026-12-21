@@ -168,6 +168,26 @@ void CafeOlv::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // Search keys and topic tags only parameterise requests that never run
+    // offline: accept them (Cemu: success).
+    for (const char* symbol :
+         {"SetSearchKey__Q3_2nn3olv19UploadPostDataParamFPCwUc",
+          "SetSearchKey__Q3_2nn3olv25DownloadPostDataListParamFPCw",
+          "SetTopicTag__Q3_2nn3olv19UploadPostDataParamFPCw"}) {
+        runtime.register_handler("nn_olv", symbol,
+                                 [](CPUContext& cpu, GuestMemory&) {
+                                     cpu.gpr[3] = 0;
+                                     return HleAction::return_to_lr;
+                                 });
+    }
+    // A downloaded post never carries a Mii here: OLV_RESULT_MISSING_DATA
+    // (Cemu nn_olv_Common.h: level 6, module 17, code 208), output untouched.
+    runtime.register_handler(
+        "nn_olv", "GetMiiData__Q3_2nn3olv18DownloadedDataBaseCFP12FFLStoreData",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = (6u << 29) | (17u << 20) | (208u << 7);
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "nn_olv", "__dt__Q3_2nn3olv28UploadPostDataByPostAppParamFv",
         [](CPUContext& cpu, GuestMemory&) {
