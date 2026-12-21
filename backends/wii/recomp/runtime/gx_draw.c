@@ -1,3 +1,4 @@
+#include <pthread.h>
 // Turns the game's drawing registers into what a backend needs. Colors are worked out
 // in gx_tev.c, and nothing here knows which graphics API is doing the work.
 #include <math.h>
@@ -570,8 +571,30 @@ static void log_frame_rate(void) {
   second_began = now;
 }
 
+// With WII_RECOMP_PACE_LOG set, the gap in ms since the last event of the same kind, one line each:
+// g = the game finished a picture, v = Vulkan's present call returned, p = Metal queued a present,
+// m = Metal's picture reached the display (the drawable's presented time, from Metal's own handler).
+void gx_pace_note(char kind, double host_seconds) {
+  static int wanted = -1;
+  static double last[256];
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  if (wanted < 0) wanted = getenv("WII_RECOMP_PACE_LOG") != 0;
+  if (!wanted) return;
+  if (host_seconds <= 0) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    host_seconds = (double)now.tv_sec + now.tv_nsec / 1e9;
+  }
+  pthread_mutex_lock(&lock);
+  double before = last[(unsigned char)kind];
+  last[(unsigned char)kind] = host_seconds;
+  if (before > 0) fprintf(stderr, "pace %c %.2f\n", kind, (host_seconds - before) * 1000.0);
+  pthread_mutex_unlock(&lock);
+}
+
 void gx_present(void) {
   if (!started) start();
+  gx_pace_note('g', 0);
   gx_inspect_frame();
   GxRectangle from;
   gx_copy_rectangle(&from.x, &from.y, &from.width, &from.height);

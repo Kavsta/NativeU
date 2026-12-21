@@ -1689,6 +1689,7 @@ static void show_now(uint64_t when) {
   TIMELINE_BEGIN("to the display");
   VkResult presented = vkQueuePresentKHR(vk.queue, &info);
   TIMELINE_END("to the display");
+  gx_pace_note('v', 0);
   shown_outdated |= presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
   last_shown = when ? when : host_nanoseconds();
   stage_shown();

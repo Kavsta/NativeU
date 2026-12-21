@@ -1105,6 +1105,10 @@ static void present(const GxRectangle *from) {
       if (drawable) {
         copy_pass(efb_color, source, drawable.texture, (MTLScissorRect){0, 0, (NSUInteger)window_width, (NSUInteger)window_height}, 0, 1, TARGET_BGRA8);
         [commands presentDrawable:drawable];
+        gx_pace_note('p', 0);
+        [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+          if (shown.presentedTime > 0) gx_pace_note('m', shown.presentedTime);
+        }];
       }
     }
   }
