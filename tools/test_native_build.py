@@ -444,6 +444,10 @@ class NativeBuildTest(unittest.TestCase):
 
     def test_color_splash_extended_catalog_is_opt_in(self):
         config = build.COLOR_SPLASH
+        release = dict(system_region=4, system_language=1, country_id=110,
+                       title_id="000500001F600B00", rpx_sha256=build.splash_target()["sha256"], version=0)
+        self.assertIn("/v0-extended}", build.locale_settings(release, splash_extended=True))
+        self.assertIn("/v0}", build.locale_settings(release))
         resources = self.root / "Resources"
         resources.mkdir()
         build.package_title_config(config, resources, splash_extended=True)

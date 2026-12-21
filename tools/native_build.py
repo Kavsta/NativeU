@@ -803,7 +803,7 @@ def release_record(selection, metadata, digest, source):
             "xml": {} if source.suffix.lower() == ".wua" else metadata_stamps(source)}
 
 
-def locale_settings(record):
+def locale_settings(record, *, splash_extended=False):
     # Environment overrides at launch remain authoritative. Only numeric constants
     # and the verified executable digest from the release enter the shell script.
     lines = []
@@ -817,6 +817,8 @@ def locale_settings(record):
         raise ValueError("Invalid executable digest")
     revision = "unknown" if record["version"] is None else str(int(record["version"]))
     title = base_title_id(record["title_id"]) if record["title_id"] else "unknown"
+    if splash_extended:
+        revision += "-extended"
     lines.append(f'export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{title}/{digest}/v{revision}}}"')
     return "\n".join(lines)
 
@@ -859,7 +861,11 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                 if release["title_id"] and title_save_key(release["title_id"]) != code:
                     raise ValueError("Wii U release does not match save directory")
                 (res / "release.json").write_text(json.dumps(release, indent=2) + "\n")
-                settings = locale_settings(release) + "\n" + settings
+                settings = locale_settings(release, splash_extended=splash_extended) + "\n" + settings
+            elif splash_extended:
+                digest = splash_target()["sha256"]
+                settings = (f'export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{digest}-extended}}"\n'
+                            + settings)
             launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
             profile_settings = ""
             if title_config is not None:
