@@ -14,7 +14,9 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -312,6 +314,7 @@ static void make_own_pipelines(void) {
 
 static void upload_pixels(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba);
 static GxTexture *texture_create(void) { return (GxTexture *)calloc(1, sizeof(GxTexture)); }
+static void msl_cache_open(void);
 
 static void start(const GxAttribute *attributes, int attribute_count, size_t bytes) {
   make_device();
@@ -358,6 +361,7 @@ static void start(const GxAttribute *attributes, int attribute_count, size_t byt
     }
   }
   make_own_pipelines();
+  msl_cache_open();
   bounding_box = [device newBufferWithLength:4 * sizeof(int32_t) options:MTLResourceStorageModeShared];
   frames_free = dispatch_semaphore_create(FRAMES);
   viewport_wanted = (MTLViewport){0, 0, EFB_PIXEL_WIDTH, EFB_PIXEL_HEIGHT, 0, 1};
@@ -374,6 +378,69 @@ static void start(const GxAttribute *attributes, int attribute_count, size_t byt
 static int stage_find(uint64_t hash) {
   for (int i = stage_count; i > 0; i--) if (stage_hashes[i] == hash) return i;
   return 0;
+}
+
+// The MSL made from each stage's text, kept in WII_RECOMP_SHADER_CACHE as metal-msl.bin
+// (records: hash, length, text), so a later run skips GLSL to SPIR-V to MSL. Metal keeps
+// its own cache of what it compiles from MSL.
+enum { MSL_SLOTS = 1 << 15 };
+static struct { uint64_t hash; char *msl; } msl_slots[MSL_SLOTS];
+static FILE *msl_file;
+static pthread_mutex_t msl_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static uint32_t msl_slot(uint64_t hash) {
+  uint32_t slot = (uint32_t)(hash * 0x9e3779b97f4a7c15ull >> 40) & (MSL_SLOTS - 1);
+  while (msl_slots[slot].hash && msl_slots[slot].hash != hash) slot = (slot + 1) & (MSL_SLOTS - 1);
+  return slot;
+}
+
+static void msl_cache_open(void) {
+  const char *folder = getenv("WII_RECOMP_SHADER_CACHE"), *off = getenv("WII_RECOMP_NO_SHADER_CACHE");
+  if (!folder || !*folder || (off && *off && strcmp(off, "0"))) return;
+  mkdir(folder, 0755);
+  char path[4096];
+  snprintf(path, sizeof path, "%s/metal-msl.bin", folder);
+  FILE *in = fopen(path, "rb");
+  int loaded = 0;
+  if (in) {
+    uint64_t hash;
+    uint32_t bytes;
+    while (fread(&hash, sizeof hash, 1, in) == 1 && fread(&bytes, sizeof bytes, 1, in) == 1 && bytes < (1u << 22) && loaded < MSL_SLOTS / 2) {
+      char *msl = malloc(bytes + 1);
+      if (fread(msl, 1, bytes, in) != bytes) { free(msl); break; }
+      msl[bytes] = 0;
+      uint32_t slot = msl_slot(hash);
+      if (msl_slots[slot].hash) { free(msl); continue; }
+      msl_slots[slot].hash = hash, msl_slots[slot].msl = msl;
+      loaded++;
+    }
+    fclose(in);
+  }
+  msl_file = fopen(path, "ab");
+  if (loaded) fprintf(stderr, "shader cache: %d metal stages kept from earlier runs\n", loaded);
+}
+
+// The MSL for a stage's full text, from the cache or made now. The caller frees it.
+static char *msl_for(int kind, const char *source, size_t bytes, uint64_t hash, char *error, size_t error_size) {
+  pthread_mutex_lock(&msl_lock);
+  uint32_t slot = msl_slot(hash);
+  char *kept = msl_slots[slot].hash ? strdup(msl_slots[slot].msl) : 0;
+  pthread_mutex_unlock(&msl_lock);
+  if (kept) return kept;
+  char *msl = gx_metal_translate(kind, source, bytes, 0, error, error_size);
+  if (!msl) return 0;
+  pthread_mutex_lock(&msl_lock);
+  slot = msl_slot(hash);
+  if (!msl_slots[slot].hash && msl_file) {
+    uint32_t length = (uint32_t)strlen(msl);
+    msl_slots[slot].hash = hash, msl_slots[slot].msl = strdup(msl);
+    fwrite(&hash, sizeof hash, 1, msl_file);
+    fwrite(&length, sizeof length, 1, msl_file);
+    fwrite(msl, 1, length, msl_file);
+    fflush(msl_file);
+  }
+  pthread_mutex_unlock(&msl_lock);
+  return msl;
 }
 
 // MSL to a function, or nil with the reason printed.
@@ -404,7 +471,7 @@ static GxStage stage_compile(int kind, const char *text) {
   int found = stage_find(hash);
   if (found) return (GxStage)found;
   char error[4096];
-  char *msl = gx_metal_translate(kind, source, bytes, 0, error, sizeof error);
+  char *msl = msl_for(kind, source, bytes, hash, error, sizeof error);
   if (!msl) { fprintf(stderr, "shader: %s\n%s\n", error, source); exit(9); }
   id<MTLFunction> function = function_from(msl);
   free(msl);
@@ -426,7 +493,7 @@ static void stages_prepare(int count, const int *kinds, const char *const *texts
   dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
     if (stage_find(hashes[i])) return;
     char error[1024];
-    char *msl = gx_metal_translate(kinds[i], sources[i], lengths[i], 0, error, sizeof error);
+    char *msl = msl_for(kinds[i], sources[i], lengths[i], hashes[i], error, sizeof error);
     if (!msl) return;
     made[i] = function_from(msl);
     free(msl);
