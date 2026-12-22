@@ -2,6 +2,8 @@
 
 Use the [shared app builder](../dual-native-build.md#paper-mario-color-splash) with your own extracted EU v0 or USA v16 game or [decrypted WUA](../dual-native-build.md#wii-u-archives). Keep the game folder at its original location. If macOS signing reports Finder metadata in a synced directory, choose a new app path under a local folder such as `~/Applications`. The resulting app contains the recompiled runner, configuration and, for EU v0, shader metadata. Game assets stay in the original folder.
 
+The [Switch 1 experiment](../switch.md) uses separate files and tests. The Mac results below apply only to Apple silicon.
+
 ## Revision and defaults
 
 - [EU v0](../../configs/color-splash.toml) uses title ID `000500001F600B00`. [USA v16](../../configs/color-splash-us-v16.toml) uses `000500001F600A00`. Both profiles pin the SHA-256 of `code/main.rpx`. The same LZ11 loop starts at `0x0233C76C` in EU and `0x0233C690` in USA. The app checks the extracted RPX again on launch.

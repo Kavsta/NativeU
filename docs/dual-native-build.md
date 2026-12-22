@@ -37,6 +37,12 @@ Supply a Wii RVZ, ISO or WBFS file, or an extracted disc with `sys/main.dol`, `s
 
 The [Wii backend](../backends/wii/INTEGRATION.md) includes the World 1 texture matrix fix. It retains upstream's [licence](../backends/wii/LICENSE) and [credits](../backends/wii/CREDITS.md).
 
+### Wii Metal
+
+Install `shaderc` and `spirv-cross` with Homebrew before building. Launch the generated executable with `WII_RECOMP_RENDERER=metal` to opt in. Vulkan remains the default where available. A new app creates its cache directories on first launch and keeps translated shaders in `metal-msl.bin`. Set `WII_RECOMP_PACE_LOG=1` to compare guest, queued and displayed frames. The [Wii runtime guide](../backends/wii/recomp/README.md) covers window placement and replay testing.
+
+For the separate Horizon cross-build, see [Switch 1](switch.md).
+
 ### Wii U
 
 Supply an extracted game folder with one RPX in `code/`, or explicitly select that RPX. Keep the original game directory in place. The app reads it from the recorded absolute path on launch. If you move the dump, repackage with the new path. The builder recognises the listed Mario Party 10, Paper Mario: Color Splash, Wind Waker HD and Twilight Princess HD revisions automatically. Other games use the generic profile unless you specify `--config`. Profiles can require an exact title and revision. The [existing Wii U tools](wiiu-build.md) remain available.

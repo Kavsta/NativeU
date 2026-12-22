@@ -2,9 +2,9 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 22 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 23 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
-Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
+These results cover macOS. [Switch 1 development](switch.md) has separate validation requirements. Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
 ## Wii
 
@@ -30,6 +30,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | **The Legend of Zelda: The Wind Waker HD** · EU v0 | Gameplay | The [contributor’s route](games/wwhd-bringup.md#eu-gameplay-checks) went from New Game, name entry and the storybook through the Outset cutscenes to Link under control on the lookout. A chapter-3 save sailed the Great Sea. Both ran with **zero live shader compiles** using the 12,875-pipeline list. The route averaged **30.0 FPS** and the sea held the 30 FPS cap (Apple M6, Metal, `wwhd-fast` profile). Missing cast shadows, a more saturated sky and some placeholder glyphs remain. Later islands and dungeons are unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · EU v81 | Gameplay | The [EU profile author](games/tphd-bringup.md#european-v81-bring-up-notes) reached first control in Ordon. In addition, 23 community saves loaded and played about two minutes each. Every run had **zero live shader compiles** with the 1,831-pipeline list and held the 30 FPS cap (Apple M6, Metal). Some tall grass and light shafts are missing. Long play sessions are unverified. |
 | **The Legend of Zelda: Twilight Princess HD** · USA v81 | **Playable** | [Opening through Ordon Spring](games/tphd-bringup.md). Scripted Pro Controller input moved Link, rotated the camera, opened items and started dialogue. Sampled gameplay ran near the native 30 FPS target on M4. Ordon Village entry, save reload and later progression remain unverified. |
+| **[Yoshi’s Woolly World](games/yoshi.md)** · EU v16 | Gameplay | Contributor tests reached Craft Island and World 1-1 with stick movement. Map seams and respawn stalls remain. Physical controller and full progression checks are pending. |
 
 ### Choosing a Wii U build
 

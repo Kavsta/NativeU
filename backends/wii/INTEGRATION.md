@@ -11,3 +11,9 @@ NativeU modifications on 12 December 2026
 - `recomp/translate/build_file.py` handles spaces in the Python and embed script paths and checks the Apple silicon Homebrew location for SDL3.
 
 When updating, compare against the recorded revision, keep the licence and credits, and reapply these changes if still needed. Check disc extraction and packing tests, then build a local RVZ and compare the World 1 terrain and level entrance.
+
+## Metal on Apple silicon
+
+The [Metal option](../../docs/dual-native-build.md#wii-metal) shares the GX front end and keeps a persistent MSL cache. Vulkan remains the default when available. Build the replay player with `make -C recomp/tools/replay METAL=1`. Run the replay tests from `test/` with `WII_RECOMP_RENDERER=metal` in the environment.
+
+The vertical filter regression verifies that the guest reads half brightness after a half-strength filter. This passes on both backends. Three synthetic projection checks remain open in `test_recomp_replay_features.Coordinates` on both backends on Apple silicon. They cover a zero third coordinate, the input form that sets Z to one, and per-pixel division.

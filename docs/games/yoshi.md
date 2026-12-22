@@ -1,6 +1,6 @@
 # Yoshi's Woolly World (EU v16) on NativeU
 
-Work in progress on the `game/yoshi` branch. Numbers below were measured on an Apple silicon Mac
+The EU v16 profile is part of NativeU. See the [experimental Switch target](../switch.md) for separate console checks. The contributor measured these results on an Apple silicon Mac
 (Metal, 2026-12-20); nothing here is a release claim. No game data, saves or frames are in the repository.
 
 ## Status
@@ -39,6 +39,9 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 
 ## Open issues
 
+- A one- to two-pixel seam can appear along the centre of the world map during camera movement.
+- The contributor measured CPU bursts of about 110 ms during respawn and section resets. Work on those bursts, save states and newer yarn kernels remains outside this version.
+
 - Levels run at swap interval 1 (60 fps target). Level speed has not been measured on the speed set; the first
   seconds after a level load ran about 20 fps while shaders were still compiling (before the list existed).
 - The harvested list covers boot, intro, hub and the 1-1 start card only. Other worlds are not harvested.
@@ -49,6 +52,9 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 - Indexed, instanced and texture-sampling stream-out draws are skipped (logged).
 
 ## Tools
+
+Use a copy of your save and a fresh output directory. The profiling script targets its own launched process. The bulk driver is a contributor harness that also requires external local scripts and seeds. It is outside the normal Mac build.
+
 
 - `tools/yoshi_save.py`: reads and edits `savedata.dat` (clear-all, collectibles, `--at W6-3` resume point). Round
   trips are covered by `tools/tests/yoshi_save_test.py` on synthetic data.

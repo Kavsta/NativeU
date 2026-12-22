@@ -1,5 +1,7 @@
 # Environment gates (`NWIIU_*`)
 
+For Switch-specific settings, offline shaders and per-title paths, see [Switch 1](switch.md). Wii renderer selection and pacing are in [Wii Metal](dual-native-build.md#wii-metal).
+
 For automatic release detection, see [regional releases](dual-native-build.md#regional-releases). Wii U apps accept independent numeric overrides for `NWIIU_SYSTEM_REGION`, `NWIIU_SYSTEM_LANGUAGE` and `NWIIU_COUNTRY_ID`. These affect guest settings only. The app retains its original game profile and save directory.
 
 The runtime is configured with environment variables. Almost every gate is
