@@ -2,6 +2,7 @@
 #undef NDEBUG
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/executor.h"
+#include "runtime/exec_counters.h"
 #include "runtime/import_cache.h"
 #include "runtime/patch_guard.h"
 #include "runtime/ppc_semantics.h"
@@ -716,7 +717,10 @@ void test_slice_boundaries() {
         auto image = make_image({0x38630001});
         CPUContext cpu;
         cpu.pc = kCode;
+        auto& completed = nwii::runtime::execcount::global().exits[nwii::runtime::execcount::kSliceEnd];
+        const auto before = completed.load();
         const auto slice = Executor(image).run_slice(cpu, 1);
+        test::require(completed.load() == before + 1, "exact slice counted once");
         test::require(slice.category == SliceCategory::quantum &&
                           !slice.terminal.has_value() &&
                           cpu.instruction_count == 1 && cpu.gpr[3] == 1,

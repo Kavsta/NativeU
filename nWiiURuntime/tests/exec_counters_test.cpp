@@ -22,11 +22,18 @@ int main() {
     require(v.size() == 2, "zero adds create no slot");
     require(v[0].first == 0xB0 && v[0].second == 300 && v[1].first == 0xA0 && v[1].second == 150, "sorted totals");
     require(t.take().empty(), "take resets");
-    // overflow folds into the last slot, nothing is lost
+    t.add(0, 11);
+    t.add(0xF0, 7);
+    auto named = t.take();
+    require(named.size() == 2 && named[0].first == 0 && named[0].second == 11 &&
+            named[1].first == 0xF0 && named[1].second == 7, "anonymous count isolated");
+    // Overflow never inflates the last named thread.
     uint64_t total = 0;
     for (uint32_t i = 1; i <= ThreadInstr::kSlots + 10; ++i) { t.add(i, 7); total += 7; }
     uint64_t got = 0;
-    for (auto& p : t.take()) got += p.second;
+    auto bins = t.take();
+    require(bins.front().first == UINT32_MAX && bins.front().second > 7, "overflow has a separate label");
+    for (auto& p : bins) got += p.second;
     require(got == total, "overflow threads fold, total preserved");
 
     // flush_slice publishes and clears the thread-local counts

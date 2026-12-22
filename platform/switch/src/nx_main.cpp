@@ -1,9 +1,10 @@
+#include "title_paths.h"
 // nxm1: Switch (libnx) entry point of a NativeU title. Mirrors the generated runner (project_generator.cpp
 // runner_source) with the SDL window replaced by the deko3d presenter. Paths on the SD card:
-//   sdmc:/switch/nxport-yoshi/content/   the USER's own dump (code/ content/ meta/, update merged), never bundled
-//   sdmc:/switch/nxport-yoshi/env.txt    optional NWIIU_* settings, K=V per line
-//   sdmc:/switch/nxport-yoshi/save/      saves
-//   sdmc:/nxport/                        log, stdout, self-captured frames
+//   sdmc:/switch/<title>/content/   the USER's own dump (code/ content/ meta/, update merged), never bundled
+//   sdmc:/switch/<title>/env.txt    optional NWIIU_* settings, K=V per line
+//   sdmc:/switch/<title>/save/      saves
+//   sdmc:/switch/<title>/logs/                        log, stdout, self-captured frames
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/analyzer/target.h"
 #include "nwiiu/recomp/runner_cli.h"
@@ -50,7 +51,7 @@ using Clock = std::chrono::steady_clock;
 
 // POSIX-style absolute paths: libnx resolves "/..." on the default device (sdmc), and std::filesystem
 // treats them as absolute (a "sdmc:/" prefix would read as a relative first component).
-constexpr const char* kRoot = "/switch/nxport-yoshi";
+constexpr const char* kRoot = NX_GAME_ROOT;
 
 // Receives GX2 events on the guest thread; presents every swap of the TV scan buffer.
 class NxRenderer {
@@ -82,7 +83,7 @@ private:
         }
         if (have && (swap == 1 || swap == 60 || swap == 300 || swap % 1200 == 0)) {
             char path[96];
-            std::snprintf(path, sizeof path, "sdmc:/nxport/scan_%05llu.ppm", static_cast<unsigned long long>(swap));
+            std::snprintf(path, sizeof path, NX_GAME_LOG "/scan_%05llu.ppm", static_cast<unsigned long long>(swap));
             const bool ok = nx::write_ppm(path, pixels_.data(), scan.width, scan.height, 2);
             std::vector<uint8_t> back;
             const bool rb = presenter_.read_back(back);
@@ -153,7 +154,7 @@ public:
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
                 char path[96];
-                std::snprintf(path, sizeof path, "sdmc:/nxport/frame_%05llu.ppm", static_cast<unsigned long long>(n));
+                std::snprintf(path, sizeof path, NX_GAME_LOG "/frame_%05llu.ppm", static_cast<unsigned long long>(n));
                 const bool ok = nx::write_ppm(path, back.data(), 1280, 720, 1);
                 uint64_t sum = 0;
                 for (size_t i = 0; i < back.size(); i += 4) sum += back[i] + back[i + 1] + back[i + 2];
@@ -199,7 +200,7 @@ void run_title(void*) {
             nx::log("nxspeed: render thread %s", live ? "on (this thread renders, guest on its own thread)" : "off");
         }
         nwiiu::recomp::RunnerOptions options;
-        options.input = std::string(kRoot) + "/content/code/pj023.rpx";
+        options.input = std::string(kRoot) + "/content/code/" NX_GAME_RPX;
         if (const char* rpx = std::getenv("NWIIU_NX_RPX")) options.input = rpx;
         options.title_root = std::filesystem::path(options.input).parent_path().parent_path();
         options.save_root = std::string(kRoot) + "/save";
@@ -228,7 +229,7 @@ void run_title(void*) {
         }
         nx::log("nxm2: renderer=%s", gpu ? "gpu (wiiu_renderer + deko3d SDL_GPU shim)" : "scan (M1)");
         // nxm2b: the renderer's built-in GLSL (view/copy helpers, not game shaders) goes through the same offline
-        // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/nxport/glsl on the
+        // SPIR-V lookup as Latte stages. Ask for all of them once so a miss is dumped to sdmc:/switch/<title>/logs/glsl on the
         // first run (NWIIU_NX_BUILTINS=1 is a bring-up default; a miss is logged, never fatal).
         if (const char* b = std::getenv("NWIIU_NX_BUILTINS"); b != nullptr && b[0] == '1') {
             int ok = 0, missing = 0;
@@ -258,7 +259,7 @@ void run_title(void*) {
         runtime::ExecutionStop stop;
         uint64_t executed = 0;
         auto last_beat = Clock::now();
-        // nxperf: NWIIU_BENCH=<tag> -> sdmc:/nxport/bench.csv rows (see nx/bench.h); ticks are 19.2 MHz CNTPCT.
+        // nxperf: NWIIU_BENCH=<tag> -> sdmc:/switch/<title>/logs/bench.csv rows (see nx/bench.h); ticks are 19.2 MHz CNTPCT.
         const char* bench_tag = std::getenv("NWIIU_BENCH");
         const uint64_t bench_every = std::getenv("NWIIU_BENCH_EVERY") ? std::strtoull(std::getenv("NWIIU_BENCH_EVERY"), nullptr, 10) : 300;
         std::FILE* bench_file = nullptr;
@@ -272,7 +273,7 @@ void run_title(void*) {
                  bench_last_draws_gpu = 0, bench_last_pskip = 0;
         const auto ticks_ms = [](uint64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(armGetSystemTickFreq()); };
         if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
-            bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
+            bench_file = std::fopen(NX_GAME_LOG "/bench.csv", "a");
             if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
@@ -417,10 +418,11 @@ void run_title(void*) {
 }  // namespace
 
 int main(int, char**) {
-    mkdir("sdmc:/nxport", 0777);
-    std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
-    std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
-    nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    mkdir("sdmc:" NX_GAME_ROOT, 0777);
+    mkdir(NX_GAME_LOG, 0777);
+    std::freopen(NX_GAME_LOG "/stdout.txt", "w", stdout);
+    std::freopen(NX_GAME_LOG "/stderr.txt", "w", stderr);
+    nx::log_open(NX_GAME_LOG "/title_log.txt");
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
     if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {
         nx::log("nxperf: usb log channel %s", nx::log_usb_start() ? "started" : "FAILED (usbComms)");

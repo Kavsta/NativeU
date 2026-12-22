@@ -1001,3 +1001,11 @@ add_executable(so_batch_test tests/so_batch_test.cpp)
 target_link_libraries(so_batch_test PRIVATE nwiiu_runtime)
 target_include_directories(so_batch_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME so_batch_test COMMAND so_batch_test)
+
+add_test(NAME nx_paths_test COMMAND ${CMAKE_COMMAND} -P
+         ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_paths_test.cmake)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(UNIX AND Python3_Interpreter_FOUND)
+    add_test(NAME nx_dksh_input_test COMMAND "${Python3_EXECUTABLE}" -I -B
+             ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dksh_input_test.py $<TARGET_FILE:nx_dksh_build>)
+endif()

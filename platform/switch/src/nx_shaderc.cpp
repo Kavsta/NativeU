@@ -1,3 +1,4 @@
+#include "nx/paths.h"
 // nxm2: shaderc stand-in for Horizon (see include/shaderc/shaderc.hpp): GLSL -> offline-built SPIR-V by name.
 #include <shaderc/shaderc.hpp>
 
@@ -34,7 +35,7 @@ SpvCompilationResult Compiler::CompileGlslToSpv(const std::string& source, shade
     char hex[17];
     nwii::nx::hex16(key, hex);
     const char* dir = std::getenv("NWIIU_NX_SPV_DIR");
-    const std::string path = std::string(dir && dir[0] ? dir : "/switch/nxport-yoshi/spv") + "/" + hex + ".spv";
+    const std::string path = std::string(dir && dir[0] ? dir : NX_GAME_ROOT "/spv") + "/" + hex + ".spv";
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fseek(f, 0, SEEK_END);
         const long size = std::ftell(f);
@@ -54,8 +55,8 @@ SpvCompilationResult Compiler::CompileGlslToSpv(const std::string& source, shade
     {
         std::lock_guard lock(g_mutex);
         if (g_dumped.insert(key).second) {
-            mkdir("sdmc:/nxport/glsl", 0777);
-            const std::string out = std::string("sdmc:/nxport/glsl/") + hex + "." + stage_name(kind) + ".glsl";
+            mkdir(NX_GAME_LOG "/glsl", 0777);
+            const std::string out = std::string(NX_GAME_LOG "/glsl/") + hex + "." + stage_name(kind) + ".glsl";
             if (FILE* o = std::fopen(out.c_str(), "wb")) {
                 std::fwrite(source.data(), 1, source.size(), o);
                 std::fclose(o);

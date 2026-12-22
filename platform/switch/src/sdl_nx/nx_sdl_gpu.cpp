@@ -1,3 +1,4 @@
+#include "nx/paths.h"
 // nxm2: the SDL_GPU subset NativeU's renderer uses (wiiu_gpu.h), implemented on deko3d for Horizon.
 // The runtime keeps its SDL_GPU seam unchanged; only this file knows deko3d. Structure of the deko3d calls
 // after devkitPro's deko3d examples (Zlib licence). Functional first (M2):
@@ -8,7 +9,7 @@
 //   - full barriers around copy passes and at each render pass start (no hazard tracking yet);
 //   - shaders: SDL_CreateGPUShader gets the SPIR-V the renderer built; the DKSH compiled offline from those
 //     exact bytes (nx_dksh_build --spv) is loaded by the code's FNV-1a hash. A miss dumps the SPIR-V to
-//     sdmc:/nxport/spv/ (game-derived, stays on the USER's machine) and fails the shader, as a missing
+//     sdmc:/switch/<title>/logs/spv/ (game-derived, stays on the USER's machine) and fails the shader, as a missing
 //     translation does on the Mac.
 // Binding layout (SDL_GPU SPIR-V sets, dropped by dk_glsl): per stage, sampler binding N -> texture slot N,
 // uniform buffer binding N -> UBO slot N; vertex attribute location N -> attribute N.
@@ -556,8 +557,8 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     d->ring.set_depth(nwii::nx::submit::depth_from_env(std::getenv("NWIIU_NX_ASYNC_SUBMIT"), 0));
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
-    d->dksh_dir = dir && dir[0] ? dir : "/switch/nxport-yoshi/dksh";
-    mkdir("sdmc:/nxport/spv", 0777);
+    d->dksh_dir = dir && dir[0] ? dir : NX_GAME_ROOT "/dksh";
+    mkdir(NX_GAME_LOG "/spv", 0777);
     g_device = d;
     nwii::nx::log("nxgpu: deko3d SDL_GPU device up; DKSH dir %s", d->dksh_dir.c_str());
     return d;
@@ -808,7 +809,7 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     const bool vertex = kind == 0;
     if (code_size == 0) {
         ++d->stats.shader_misses;
-        set_error("nx: empty SPIR-V (GLSL not compiled offline yet, see sdmc:/nxport/glsl)");
+        set_error("nx: empty SPIR-V (GLSL not compiled offline yet, see sdmc:/switch/<title>/logs/glsl)");
         return nullptr;
     }
     const uint64_t hash = dkmap::code_hash({code, code_size});
@@ -826,7 +827,7 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
         ++d->stats.shader_misses;
         if (d->missing_dumped.insert(key).second) {
             char spv[96];
-            std::snprintf(spv, sizeof spv, "sdmc:/nxport/spv/%s.%s.spv", hex, stage);
+            std::snprintf(spv, sizeof spv, NX_GAME_LOG "/spv/%s.%s.spv", hex, stage);
             if (FILE* o = std::fopen(spv, "wb")) {
                 std::fwrite(code, 1, code_size, o);
                 std::fclose(o);

@@ -1,3 +1,4 @@
+#include "nx/paths.h"
 // nxm1: Horizon platform layer: logging, env file, <sys/mman.h> emulation and the guest window.
 // See include/sys/mman.h and include/nx/nx_platform.h. Memory recipe (probe: work/nx/probe_mem):
 //  * the guest's 4 GiB + 1 MiB arena is a reserved range in the alias region (39-bit address space);
@@ -206,7 +207,7 @@ int load_env_file(const char* path) {
 namespace {
 int g_early_env_lines = -2;
 __attribute__((constructor(101))) void nx_early_env() {
-    g_early_env_lines = load_env_file("/switch/nxport-yoshi/env.txt");
+    g_early_env_lines = load_env_file(NX_GAME_ROOT "/env.txt");
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
     apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
                        [](const char* n, const char* v) { setenv(n, v, 0); });

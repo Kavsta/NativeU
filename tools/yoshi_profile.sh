@@ -29,8 +29,8 @@ for kv in "$@"; do export "$kv"; done
 PID=$!; T0=$(date +%s); S=0
 while kill -0 $PID 2>/dev/null; do
   E=$(( $(date +%s) - T0 ))
-  if [ $S = 0 ] && [ $E -ge $SAMPLE_AT ]; then S=1; P=$(pgrep -f "$APP/Contents/MacOS/wiiu-native" | head -1); [ -n "$P" ] && /usr/bin/sample $P 8 -file "$OUT/sample.txt" >/dev/null 2>&1 & fi
-  [ $E -ge $SECS ] && { pkill -f "$APP/Contents/MacOS/wiiu-native"; kill $PID 2>/dev/null; break; }
+  if [ $S = 0 ] && [ $E -ge $SAMPLE_AT ]; then S=1; /usr/bin/sample "$PID" 8 -file "$OUT/sample.txt" >/dev/null 2>&1 & fi
+  [ $E -ge $SECS ] && { kill "$PID" 2>/dev/null; break; }
   sleep 2
 done
 wait 2>/dev/null

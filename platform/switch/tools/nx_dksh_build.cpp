@@ -12,6 +12,14 @@
 #include "../include/nx/code_hash.h"  // not the include dir: it holds the Switch shaderc stand-in
 #include "runtime/latte_shader.h"
 #include "runtime/shader_cache.h"
+#include "runtime/zcache.h"
+#include <algorithm>
+#include <cerrno>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
 
 #include <shaderc/shaderc.hpp>
 
@@ -46,13 +54,53 @@ std::vector<uint8_t> read_all(const fs::path& path) {
 
 // Cache record = 40-byte header (magic, version, key lo/hi, payload size, fnv64; shader_cache.cpp wrap())
 // + payload. The tool only reads, so a bad record is counted and left alone.
-std::span<const uint8_t> payload_of(const std::vector<uint8_t>& file) {
+std::span<const uint8_t> payload_of(const std::vector<uint8_t>& file, const fs::path& path, uint32_t magic) {
+    using namespace nwii::runtime::shcache;
     constexpr size_t kHeader = 40;
     if (file.size() < kHeader) return {};
-    uint64_t size = 0;
-    std::memcpy(&size, file.data() + 24, sizeof size);
-    if (size != file.size() - kHeader) return {};
+    uint32_t tag, version;
+    ShaderKey key;
+    uint64_t size, checksum;
+    std::memcpy(&tag, file.data(), 4);
+    std::memcpy(&version, file.data() + 4, 4);
+    std::memcpy(&key.lo, file.data() + 8, 8);
+    std::memcpy(&key.hi, file.data() + 16, 8);
+    std::memcpy(&size, file.data() + 24, 8);
+    std::memcpy(&checksum, file.data() + 32, 8);
+    if (tag != magic || version != kFormatVersion || key.hex() != path.stem().string() ||
+        size != file.size() - kHeader || fnv64(file.data() + kHeader, size) != checksum) return {};
     return std::span<const uint8_t>(file).subspan(kHeader);
+}
+
+bool valid_dksh(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    char sig[4];
+    return f.read(sig, 4) && std::memcmp(sig, "DKSH", 4) == 0 && fs::file_size(path) > 16;
+}
+
+// Pass the compiler and filenames as argv, including paths with quotes or spaces.
+bool run_uam(const std::string& uam, const char* stage, const fs::path& dksh, const fs::path& glsl, const fs::path& log) {
+    const auto tmp = dksh.string() + ".tmp";
+    fs::remove(tmp);
+    std::string args[]{uam, "-s", stage, "-o", tmp, glsl.string()};
+    char* argv[]{args[0].data(), args[1].data(), args[2].data(), args[3].data(), args[4].data(), args[5].data(), nullptr};
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions)) return false;
+    pid_t pid;
+    const bool launched = !posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, log.c_str(),
+                                                            O_CREAT | O_WRONLY | O_TRUNC, 0600) &&
+                          !posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO) &&
+                          !posix_spawnp(&pid, uam.c_str(), &actions, nullptr, argv, environ);
+    posix_spawn_file_actions_destroy(&actions);
+    int status = 0;
+    pid_t done = -1;
+    if (launched) do { done = waitpid(pid, &status, 0); } while (done < 0 && errno == EINTR);
+    if (done > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0 && valid_dksh(tmp)) {
+        fs::rename(tmp, dksh);
+        return true;
+    }
+    fs::remove(tmp);
+    return false;
 }
 
 std::string first_line(const fs::path& path) {
@@ -75,6 +123,7 @@ int main(int argc, char** argv) {
     // loads) instead of by cache key, duplicates built once.
     const bool hash_names = std::strcmp(argv[1], "--hash") == 0;
     if (hash_names) {
+        if (argc < 4) return 2;
         ++argv;
         --argc;
     }
@@ -100,7 +149,8 @@ int main(int argc, char** argv) {
     }
     const fs::path cache = argv[1], out = argv[2];
     const std::string uam = argc > 3 ? argv[3] : "uam";
-    const unsigned jobs = argc > 4 ? unsigned(std::atoi(argv[4])) : 4;
+    const int jobs = argc > 4 ? std::atoi(argv[4]) : 4;
+    if (jobs < 1 || jobs > 64 || !fs::is_directory(cache)) return 2;
     fs::create_directories(out);
 
     std::vector<Job> work;
@@ -111,7 +161,7 @@ int main(int argc, char** argv) {
             const std::string stem = entry.path().stem().string();  // <hash>.<stage>
             const std::string hash = stem.substr(0, stem.find('.'));
             const std::string stage = stem.substr(stem.find('.') + 1);
-            if (fs::exists(out / (hash + "." + stage + ".dksh"))) continue;
+
             const auto bytes = read_all(entry.path());
             if (bytes.size() < 20 || bytes.size() % 4 != 0) { ++unreadable; continue; }
             std::vector<uint32_t> words(bytes.size() / 4);
@@ -146,23 +196,27 @@ int main(int argc, char** argv) {
                 continue;
             }
             std::vector<uint32_t> words(r.cbegin(), r.cend());
-            std::ofstream(glsl_spv_out / (key + ".spv"), std::ios::binary)
-                .write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
+            std::ofstream spv(glsl_spv_out / (key + ".spv"), std::ios::binary);
+            spv.write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
+            spv.close();
+            if (!spv) { ++failed; continue; }
             char hex[17];
             nwii::nx::hex16(nwii::nx::fnv1a64(std::span<const uint8_t>(
                                 reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4)),
                             hex);
-            if (fs::exists(out / (std::string(hex) + "." + stage + ".dksh"))) continue;
+
             work.push_back({hex, std::move(words)});
         }
+        unreadable += failed;
         std::cerr << "nx_dksh_build --glsl: " << failed << " GLSL failed to compile\n";
     }
     if (!spv_mode && !glsl_mode && fs::exists(cache / "tr"))
         for (const auto& entry : fs::directory_iterator(cache / "tr")) {
             if (entry.path().extension() != ".nwtr") continue;
             nwii::runtime::LatteTranslation t;
-            const auto bytes = read_all(entry.path());
-            if (!nwii::runtime::shcache::deserialize_translation(payload_of(bytes), t)) { ++unreadable; continue; }
+            std::vector<uint8_t> bytes;
+            if (!nwii::runtime::zcache::read_entry(cache, entry.path(), bytes) ||
+                !nwii::runtime::shcache::deserialize_translation(payload_of(bytes, entry.path(), 0x43535754u), t)) { ++unreadable; continue; }
             const std::string key = entry.path().stem().string();
             if (!t.vertex_spirv.empty()) work.push_back({key + ".tr.vs", std::move(t.vertex_spirv)});
             if (!t.fragment_spirv.empty()) work.push_back({key + ".tr.ps", std::move(t.fragment_spirv)});
@@ -171,11 +225,12 @@ int main(int argc, char** argv) {
         for (const auto& entry : fs::directory_iterator(cache / "st")) {
             if (entry.path().extension() != ".nwst") continue;
             nwii::runtime::LatteStage s;
-            const auto bytes = read_all(entry.path());
-            if (!nwii::runtime::shcache::deserialize_stage(payload_of(bytes), s)) { ++unreadable; continue; }
+            std::vector<uint8_t> bytes;
+            if (!nwii::runtime::zcache::read_entry(cache, entry.path(), bytes) ||
+                !nwii::runtime::shcache::deserialize_stage(payload_of(bytes, entry.path(), 0x54535357u), s)) { ++unreadable; continue; }
             if (!s.spirv.empty()) work.push_back({entry.path().stem().string() + ".st", std::move(s.spirv)});
         }
-    if (hash_names) {
+    if (hash_names || spv_mode || glsl_mode) {
         std::vector<Job> named;
         std::set<std::string> seen;
         for (auto& job : work) {
@@ -207,10 +262,11 @@ int main(int argc, char** argv) {
                 const fs::path glsl = out / (job.key + "." + stage + ".glsl");
                 const fs::path dksh = out / (job.key + "." + stage + ".dksh");
                 const fs::path log = out / (job.key + "." + stage + ".uam.txt");
-                std::ofstream(glsl) << conv.glsl;
-                const std::string cmd = "'" + uam + "' -s " + stage + " -o '" + dksh.string() + "' '" +
-                                        glsl.string() + "' > '" + log.string() + "' 2>&1";
-                if (std::system(cmd.c_str()) == 0 && fs::exists(dksh)) {
+                std::ofstream source(glsl);
+                source << conv.glsl;
+                source.close();
+                if (source && stage && ((spv_mode || glsl_mode) && valid_dksh(dksh) ||
+                                        run_uam(uam, stage, dksh, glsl, log))) {
                     ++uam_ok;
                     bytes = fs::file_size(dksh);
                     dksh_bytes += bytes;
@@ -231,5 +287,6 @@ int main(int argc, char** argv) {
     for (auto& t : threads) t.join();
     std::printf("nx_dksh_build: stages=%zu glsl_ok=%zu uam_ok=%zu dksh_total=%.1f MB\n", work.size(),
                 glsl_ok.load(), uam_ok.load(), dksh_bytes.load() / 1e6);
-    return uam_ok == work.size() ? 0 : 1;
+    report.close();
+    return report && unreadable == 0 && !work.empty() && uam_ok == work.size() ? 0 : 1;
 }

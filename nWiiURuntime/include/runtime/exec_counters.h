@@ -37,12 +37,16 @@ inline Local& local() {
     return l;
 }
 
-// Per-guest-thread instruction totals. Fixed open table, lock free; more than kSlots threads fold into the last slot.
+// Per-guest-thread instruction totals. Fixed open table, lock free; anonymous and overflow counts have dedicated buckets.
 class ThreadInstr {
 public:
     static constexpr size_t kSlots = 24;
     void add(uint32_t thread, uint64_t n) {
         if (n == 0) return;
+        if (thread == 0) {
+            anonymous_.fetch_add(n, std::memory_order_relaxed);
+            return;
+        }
         for (size_t i = 0; i < kSlots; ++i) {
             uint32_t cur = key_[i].load(std::memory_order_relaxed);
             if (cur == 0) {
@@ -50,11 +54,12 @@ public:
                 if (!key_[i].compare_exchange_strong(expect, thread, std::memory_order_relaxed)) cur = expect;
                 else cur = thread;
             }
-            if (cur == thread || i + 1 == kSlots) {
+            if (cur == thread) {
                 ins_[i].fetch_add(n, std::memory_order_relaxed);
                 return;
             }
         }
+        overflow_.fetch_add(n, std::memory_order_relaxed);
     }
     // Totals since the last take(), largest first (thread, instructions); resets.
     std::vector<std::pair<uint32_t, uint64_t>> take() {
@@ -63,12 +68,16 @@ public:
             const uint64_t n = ins_[i].exchange(0, std::memory_order_relaxed);
             if (n != 0) v.emplace_back(key_[i].load(std::memory_order_relaxed), n);
         }
+        if (auto n = anonymous_.exchange(0, std::memory_order_relaxed)) v.emplace_back(0, n);
+        // 0xffffffff is not an aligned OSThread address.
+        if (auto n = overflow_.exchange(0, std::memory_order_relaxed)) v.emplace_back(UINT32_MAX, n);
         for (size_t a = 1; a < v.size(); ++a)
             for (size_t b = a; b > 0 && v[b].second > v[b - 1].second; --b) std::swap(v[b], v[b - 1]);
         return v;
     }
 
 private:
+    std::atomic<uint64_t> anonymous_{}, overflow_{};
     std::array<std::atomic<uint32_t>, kSlots> key_{};
     std::array<std::atomic<uint64_t>, kSlots> ins_{};
 };
