@@ -112,7 +112,7 @@ ctest --test-dir build --output-on-failure
 
 This builds the analyzer, recompiler, runtime library, and test executables. It does not include a game executable or game data. See the [app build guide](docs/dual-native-build.md#setup) for graphics and controller dependencies.
 
-The [checked span planner](docs/checked-span-groups.md) is an experimental recompiler component with a standalone test. It does not change the code generated for games. A separate [Switch 1 homebrew probe](backends/switch/probe/README.md) compares synthetic memory workloads on a computer and on hardware. It does not build or launch games.
+The [checked span planner](docs/checked-span-groups.md) is an experimental recompiler component with a standalone test. It does not change the code generated for games. A separate [Switch 1 homebrew probe](backends/switch/probe/README.md) compares synthetic memory workloads on a computer and on hardware. It does not build or launch games. See the [Switch replay helpers and Stage 64 results](backends/switch/replay/README.md) for portable CPU, memory dependency and display ownership tests.
 
 The generic profile is a starting point for analyzing or recompiling an unidentified Wii U title.
 
