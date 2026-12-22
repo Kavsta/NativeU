@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -37,6 +38,11 @@ struct SDL_Renderer {
     float sx{1}, sy{1};
     std::unique_ptr<nwii::nx::Presenter> presenter;
     uint64_t presents{0};
+    // nxspeed lazy clear (NWIIU_NX_LAZY_CLEAR, default on): SDL_RenderClear only records the colour; the next
+    // operation materialises it, unless that operation is an opaque copy covering the whole canvas (the scan
+    // picture after the per-swap black clear), which makes the clear dead. Same pixels either way.
+    soft::Image* pending_clear{nullptr};
+    soft::Color pending_color{};
 };
 
 namespace {
@@ -57,6 +63,22 @@ soft::Blend blend_of(SDL_BlendMode m) {
 }
 
 soft::Image& canvas(SDL_Renderer* r) { return r->target ? r->target->image : r->window; }
+
+bool lazy_clear_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_NX_LAZY_CLEAR");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
+// Materialise a recorded clear before anything reads or partly writes that canvas.
+void flush_clear(SDL_Renderer* r) {
+    if (r && r->pending_clear) {
+        soft::clear(*r->pending_clear, r->pending_color);
+        r->pending_clear = nullptr;
+    }
+}
 
 soft::Clip clip_of(SDL_Renderer* r) {
     soft::Image& c = canvas(r);
@@ -86,11 +108,13 @@ uint64_t nx_sdl_presents() { return g_renderer ? g_renderer->presents : 0; }
 
 bool nx_sdl_read_back(std::vector<uint8_t>& out) {
     std::lock_guard lock(g_present_mutex);
+    flush_clear(g_renderer);
     return g_renderer && g_renderer->presenter && g_renderer->presenter->read_back(out);
 }
 
 bool nx_sdl_window_pixels(std::vector<uint8_t>& out, int& w, int& h) {
     if (!g_renderer) return false;
+    flush_clear(g_renderer);
     out = g_renderer->window.px;
     w = g_renderer->window.w;
     h = g_renderer->window.h;
@@ -148,16 +172,24 @@ bool SDL_SetRenderDrawBlendMode(SDL_Renderer* r, SDL_BlendMode mode) {
 }
 
 bool SDL_RenderClear(SDL_Renderer* r) {
+    flush_clear(r);
+    if (lazy_clear_on()) {
+        r->pending_clear = &canvas(r);
+        r->pending_color = r->draw;
+        return true;
+    }
     soft::clear(canvas(r), r->draw);
     return true;
 }
 
 bool SDL_RenderFillRect(SDL_Renderer* r, const SDL_FRect* rect) {
+    flush_clear(r);
     soft::fill_rect(canvas(r), to_dst(r, rect), r->draw, blend_of(r->draw_blend), clip_of(r));
     return true;
 }
 
 bool SDL_RenderRect(SDL_Renderer* r, const SDL_FRect* rect) {
+    flush_clear(r);
     const soft::Rect d = to_dst(r, rect);
     const auto mode = blend_of(r->draw_blend);
     const auto clip = clip_of(r);
@@ -174,12 +206,21 @@ bool SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, co
     const soft::Rect s = src ? soft::Rect{src->x, src->y, src->w, src->h}
                              : soft::Rect{0, 0, float(x->image.w), float(x->image.h)};
     if (&x->image == &canvas(r)) return true;  // self-draw: SDL would read the old contents; skip
-    soft::draw_texture(canvas(r), x->image, s, to_dst(r, dst), x->linear, x->mod, blend_of(x->blend), clip_of(r));
+    const soft::Rect d = to_dst(r, dst);
+    if (r->pending_clear == &canvas(r) && &x->image != r->pending_clear &&
+        soft::full_cover_copy(canvas(r), x->image, s, d, x->linear, x->mod, blend_of(x->blend), clip_of(r))) {
+        soft::g_stats.clear_skipped_px += uint64_t(canvas(r).px.size() / 4);
+        r->pending_clear = nullptr;
+    } else {
+        flush_clear(r);
+    }
+    soft::draw_texture(canvas(r), x->image, s, d, x->linear, x->mod, blend_of(x->blend), clip_of(r));
     return true;
 }
 
 bool SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex* vertices, int num_vertices,
                         const int* indices, int num_indices) {
+    flush_clear(r);
     std::vector<soft::Vertex> v(size_t(std::max(0, num_vertices)));
     const float ox = r->has_viewport ? float(r->viewport.x) : 0.f;
     const float oy = r->has_viewport ? float(r->viewport.y) : 0.f;
@@ -199,6 +240,7 @@ bool SDL_RenderDebugText(SDL_Renderer*, float, float, const char*) { return true
 
 bool SDL_RenderPresent(SDL_Renderer* r) {
     std::lock_guard lock(g_present_mutex);
+    flush_clear(r);
     if (!r->presenter) r->presenter = std::make_unique<nwii::nx::Presenter>();
     r->presenter->present_rgba(r->window.px.data(), uint32_t(r->window.w), uint32_t(r->window.h));
     ++r->presents;
@@ -206,6 +248,7 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
 }
 
 bool SDL_SetRenderTarget(SDL_Renderer* r, SDL_Texture* t) {
+    flush_clear(r);
     r->target = t ? tex(t) : nullptr;
     r->has_viewport = false;
     return true;
@@ -231,6 +274,7 @@ bool SDL_SetRenderVSync(SDL_Renderer*, int) { return true; }
 bool SDL_FlushRenderer(SDL_Renderer*) { return true; }
 
 SDL_Surface* SDL_RenderReadPixels(SDL_Renderer* r, const SDL_Rect* rect) {
+    flush_clear(r);
     soft::Image& c = canvas(r);
     SDL_Rect a = rect ? *rect : SDL_Rect{0, 0, c.w, c.h};
     a.x = std::clamp(a.x, 0, c.w);
@@ -276,6 +320,7 @@ SDL_Texture* SDL_CreateTextureWithProperties(SDL_Renderer*, SDL_PropertiesID pro
 
 void SDL_DestroyTexture(SDL_Texture* t) {
     if (!t) return;
+    if (g_renderer && g_renderer->pending_clear == &tex(t)->image) g_renderer->pending_clear = nullptr;
     if (g_renderer && g_renderer->target == tex(t)) g_renderer->target = nullptr;
     if (tex(t)->props) SDL_DestroyProperties(tex(t)->props);
     delete tex(t);
@@ -288,6 +333,7 @@ SDL_PropertiesID SDL_GetTextureProperties(SDL_Texture* t) {
 
 bool SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels, int pitch) {
     NxTexture* x = tex(t);
+    if (g_renderer && g_renderer->pending_clear == &x->image) flush_clear(g_renderer);
     const SDL_Rect a = rect ? *rect : SDL_Rect{0, 0, x->image.w, x->image.h};
     for (int y = 0; y < a.h; ++y) {
         if (a.y + y < 0 || a.y + y >= x->image.h) continue;
@@ -301,6 +347,7 @@ bool SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels,
 
 bool SDL_LockTexture(SDL_Texture* t, const SDL_Rect* rect, void** pixels, int* pitch) {
     NxTexture* x = tex(t);
+    if (g_renderer && g_renderer->pending_clear == &x->image) flush_clear(g_renderer);
     const int px = rect ? rect->x : 0, py = rect ? rect->y : 0;
     *pixels = x->image.at(px, py);
     *pitch = x->image.w * 4;

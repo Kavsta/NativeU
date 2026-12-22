@@ -177,6 +177,8 @@ public:
     }
     uint64_t submitted() const { return head_.load(std::memory_order_acquire); }
     uint64_t completed() const { return tail_.load(std::memory_order_acquire); }
+    // Ticket a producer is parked on (0 = none). yoshidraw NWIIU_SO_BATCH.
+    uint64_t waiting_ticket() const { return waiting_ticket_.load(std::memory_order_seq_cst); }
     // Blocks until `ticket` commands are completed. False = the ring failed
     // (the consumer reported an error); the caller must not rely on order.
     bool wait(uint64_t ticket) {

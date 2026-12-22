@@ -170,6 +170,11 @@ Executor::Executor(ExecutionImage& image)
         const long value = std::strtol(mode, nullptr, 10);
         native_chain_ = value < 0 ? 0 : (value > 2 ? 2 : static_cast<int>(value));
     }
+    // nxspeed: NWIIU_SLICE_SLACK=<n> back (nxperf removed it after the livelock, fixed above in run_slice).
+    if (const char* slack = std::getenv("NWIIU_SLICE_SLACK"); slack != nullptr) {
+        const long value = std::strtol(slack, nullptr, 10);
+        slice_slack_ = value < 0 ? 0 : (value > 1024 ? 1024 : static_cast<uint32_t>(value));
+    }
 }
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
@@ -1714,13 +1719,20 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
             native = nullptr;  // a hook handed this dispatch to the guest code
         }
+        const uint64_t slice_left = absolute_instruction_endpoint - cpu.instruction_count;
         if (native != nullptr &&
-            native->instruction_count <=
-                absolute_instruction_endpoint - cpu.instruction_count +
-                    slice_slack_) {
+            native->instruction_count <= slice_left + slice_slack_) {
             ++counts.dispatches;
             cpu.current_instruction.reset();
-            cpu.native_instruction_endpoint = absolute_instruction_endpoint;
+            // nxspeed: a block admitted by NWIIU_SLICE_SLACK gets an endpoint that covers exactly that block.
+            // The plain generator's shard dispatcher re-tests `size > endpoint - count` and returned without
+            // running anything when only the executor knew about the slack: same pc, same count, dispatched
+            // again, for ever (the nxperf start-up livelock). Ending at count + size also stops chained tails
+            // and the dispatcher loop right after that one block.
+            cpu.native_instruction_endpoint =
+                native->instruction_count > slice_left
+                    ? cpu.instruction_count + native->instruction_count
+                    : absolute_instruction_endpoint;
             cpu.native_executor = this;
             try {
                 // Apply the same guard at slice entry as at every successor.

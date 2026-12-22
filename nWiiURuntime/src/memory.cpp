@@ -263,8 +263,13 @@ void GuestMemory::map(uint32_t address, uint32_t size,
                                  std::memory_order_relaxed);
             if (!full && arena_active()) {
                 __atomic_fetch_and(&arena_[pg],
-                                   static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute)),
+                                   static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute |
+                                                          kSpanRead | kSpanWrite)),
                                    __ATOMIC_RELAXED);
+                if (pg > 0) {  // nxspeed: the page before no longer spans into this one
+                    __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)),
+                                       __ATOMIC_RELAXED);
+                }
             }
         }
     }
@@ -441,6 +446,22 @@ void GuestMemory::touch_page(uint32_t page_index) {
                                           __ATOMIC_RELEASE);
     if ((old & kTouched) == 0) {
         resident_pages_.fetch_add(1, std::memory_order_relaxed);
+    }
+    // nxspeed: span bits (memory.h fast_ok): page p gets kSpanRead/kSpanWrite once p and p+1 are both fast.
+    if ((bits & (kFastRead | kFastWrite)) != 0) {
+        const auto span_of = [](uint8_t lo, uint8_t hi) {
+            return static_cast<uint8_t>(((lo & hi & kFastRead) ? kSpanRead : 0) |
+                                        ((lo & hi & kFastWrite) ? kSpanWrite : 0));
+        };
+        const uint8_t self = static_cast<uint8_t>(old | bits);
+        if (page_index + 1u < (1u << 20)) {
+            const uint8_t next = __atomic_load_n(&arena_[page_index + 1], __ATOMIC_ACQUIRE);
+            if (const uint8_t sp = span_of(self, next)) __atomic_fetch_or(&arena_[page_index], sp, __ATOMIC_RELEASE);
+        }
+        if (page_index > 0) {
+            const uint8_t prev = __atomic_load_n(&arena_[page_index - 1], __ATOMIC_ACQUIRE);
+            if (const uint8_t sp = span_of(prev, self)) __atomic_fetch_or(&arena_[page_index - 1], sp, __ATOMIC_RELEASE);
+        }
     }
 }
 

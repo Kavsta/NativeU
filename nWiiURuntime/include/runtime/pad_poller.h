@@ -6,6 +6,7 @@
 // that the guest reads at its own read time. Idles at a slow rate while no pad
 // is connected. No per-sample allocation; stop() joins.
 
+#include "runtime/thread_role.h"
 #include "runtime/pad_latch.h"
 
 #include <atomic>
@@ -36,7 +37,7 @@ public:
         period_ = std::chrono::microseconds(period_us == 0 ? 1000 : period_us);
         idle_ = std::chrono::microseconds(idle_us);
         quit_.store(false, std::memory_order_relaxed);
-        thread_ = std::thread([this] { run(); });
+        thread_ = std::thread([this] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); run(); });
     }
 
     void stop() {

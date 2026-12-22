@@ -40,9 +40,11 @@ inline constexpr std::array<const char*, kPhases> kPhaseNames{
     "shader", "prep", "geom", "plan", "tex", "uni", "tgt", "smp", "raster",
     "align", "pipe", "rec", "flush", "tail"};
 
-enum Event : uint32_t { EvIntake, EvDraw, EvSwap, EvClear, EvCopy, EvOther, EvFlushOut, kEvents };
+// EvSo (yoshidraw): stream-out GPU round trips (upload, dispatch, fence wait,
+// readback, guest write). Nested: it is also inside the draw (or other) event.
+enum Event : uint32_t { EvIntake, EvDraw, EvSwap, EvClear, EvCopy, EvOther, EvFlushOut, EvSo, kEvents };
 inline constexpr std::array<const char*, kEvents> kEventNames{
-    "intake", "draw", "swap", "clear", "copy", "other", "flush_out"};
+    "intake", "draw", "swap", "clear", "copy", "other", "flush_out", "so"};
 
 enum Count : uint32_t {
     Draws,          // gpu_draw entries
@@ -57,11 +59,14 @@ enum Count : uint32_t {
     PipeSkips,      // pipeline pending: draw skipped
     UniSkips,       // NWIIU_UNIFORM_DIRECT: pushes skipped (same image as bound)
     IndexMemoHits,  // NWIIU_PREP_INDEX_MEMO: index hashes served from the memo
+    SoDraws,        // yoshidraw: stream-out draws run (records written)
+    SoWaits,        // yoshidraw: stream-out fence waits (1 per draw, or 1 per NWIIU_SO_BATCH flush)
     kCounts
 };
 inline constexpr std::array<const char*, kCounts> kCountNames{
     "draws", "recorded", "fetch_draws", "vs_uni_kb", "ps_uni_kb", "sampled",
-    "samplers", "prep_reused", "legacy_geom", "pipe_skips", "uni_skips", "idx_memo"};
+    "samplers", "prep_reused", "legacy_geom", "pipe_skips", "uni_skips", "idx_memo",
+    "so_draws", "so_waits"};
 
 inline uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

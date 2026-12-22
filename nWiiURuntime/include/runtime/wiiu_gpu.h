@@ -26,6 +26,7 @@
 #include "runtime/resident_geometry.h"
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
+#include "runtime/so_batch.h"
 #include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
@@ -475,6 +476,10 @@ public:
             SDL_ReleaseGPUComputePipeline(device_, pipeline);
         }
         if (so_in_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_in_);
+        for (auto& [buffer, cap] : so_in_pool_)
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+        if (so_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_up_);
+        if (so_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_down_);
         if (so_out_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_out_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
@@ -2156,11 +2161,7 @@ public:
     // words of soOut. Synchronous (submit + fence wait): the caller writes the
     // words to guest memory before the next draw reads them. `key` names the
     // kernel (pipelines are cached by it). Throws on an SDL failure.
-    std::vector<uint32_t> run_stream_out(uint64_t key, const std::vector<uint32_t>& spirv,
-                                         std::span<const uint32_t> vs_uniforms,
-                                         std::span<const uint32_t, 12> params,
-                                         std::span<const uint8_t> input,
-                                         uint32_t vertex_count, uint32_t out_dwords) {
+    SDL_GPUComputePipeline* so_pipeline(uint64_t key, const std::vector<uint32_t>& spirv) {
         auto it = so_pipelines_.find(key);
         if (it == so_pipelines_.end()) {
             const bool metal = backend_ == msl::Backend::metal;
@@ -2185,6 +2186,111 @@ public:
             }
             it = so_pipelines_.emplace(key, pipeline).first;
         }
+        return it->second;
+    }
+
+    // yoshidraw NWIIU_SO_BATCH (so_batch.h): the queued stream-out jobs in ONE
+    // command buffer with ONE fence wait. Each job's inputs go to its own
+    // pooled storage buffer (SDL storage bindings have no offset); all jobs
+    // write one shared output buffer at the batch-absolute bases already in
+    // their params (the kernel text is unchanged). Returns the first
+    // `out_dwords` words of the output. Synchronous; throws on an SDL failure.
+    std::vector<uint32_t> run_stream_out_batch(std::span<const sobatch::Job> jobs,
+                                               uint32_t out_dwords) {
+        std::vector<uint32_t> out(out_dwords);
+        if (jobs.empty()) return out;
+        std::vector<SDL_GPUComputePipeline*> pipes(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) pipes[i] = so_pipeline(jobs[i].key, *jobs[i].spirv);
+        std::vector<uint32_t> in_off(jobs.size()), in_len(jobs.size());
+        uint64_t up_total = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            in_off[i] = static_cast<uint32_t>(up_total);
+            in_len[i] = std::max<uint32_t>(16u, static_cast<uint32_t>(jobs[i].input.size()));
+            up_total += (uint64_t{in_len[i]} + 255u) & ~uint64_t{255u};
+        }
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        const auto grow_buf = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
+                                  SDL_GPUBufferUsageFlags usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            cap = std::max<uint32_t>(need, 64u * 1024u);
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = cap;
+            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out batch");
+        };
+        const auto grow_xfer = [&](SDL_GPUTransferBuffer*& buffer, uint32_t& cap, uint64_t need,
+                                   SDL_GPUTransferBufferUsage usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUTransferBuffer(device_, buffer);
+            cap = static_cast<uint32_t>(std::max<uint64_t>(need + need / 2, 256u * 1024u));
+            buffer = transfer_buffer(usage, cap);
+        };
+        if (so_in_pool_.size() < jobs.size()) so_in_pool_.resize(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i)
+            grow_buf(so_in_pool_[i].first, so_in_pool_[i].second, in_len[i],
+                     SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow_buf(so_out_, so_out_cap_, out_bytes,
+                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        grow_xfer(so_up_, so_up_cap_, up_total, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
+        grow_xfer(so_down_, so_down_cap_, out_bytes, SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD);
+        // The previous batch waited for its fence: both transfer buffers are idle.
+        if (auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, so_up_, false))) {
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                std::memset(mapped + in_off[i], 0, in_len[i]);
+                if (!jobs[i].input.empty())
+                    std::memcpy(mapped + in_off[i], jobs[i].input.data(), jobs[i].input.size());
+            }
+            SDL_UnmapGPUTransferBuffer(device_, so_up_);
+        } else {
+            fail("SDL_MapGPUTransferBuffer stream-out batch");
+        }
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const SDL_GPUTransferBufferLocation from{so_up_, in_off[i]};
+            const SDL_GPUBufferRegion to{so_in_pool_[i].first, 0, in_len[i]};
+            SDL_UploadToGPUBuffer(copy, &from, &to, false);
+        }
+        SDL_EndGPUCopyPass(copy);
+        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, false, 0, 0, 0};
+        auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const auto& job = jobs[i];
+            SDL_BindGPUComputePipeline(pass, pipes[i]);
+            SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_pool_[i].first, 1);
+            SDL_PushGPUComputeUniformData(command, 0, job.uniforms.data(),
+                                          static_cast<uint32_t>(job.uniforms.size() * 4u));
+            SDL_PushGPUComputeUniformData(command, 1, job.params.data(),
+                                          static_cast<uint32_t>(sizeof job.params));
+            SDL_DispatchGPUCompute(pass, (job.vertices + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
+                                   1, 1);
+        }
+        SDL_EndGPUComputePass(pass);
+        copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{so_down_, 0};
+        SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out batch");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out batch");
+        const void* mapped = SDL_MapGPUTransferBuffer(device_, so_down_, false);
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out batch download");
+        if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+        SDL_UnmapGPUTransferBuffer(device_, so_down_);
+        return out;
+    }
+
+    std::vector<uint32_t> run_stream_out(uint64_t key, const std::vector<uint32_t>& spirv,
+                                         std::span<const uint32_t> vs_uniforms,
+                                         std::span<const uint32_t, 12> params,
+                                         std::span<const uint8_t> input,
+                                         uint32_t vertex_count, uint32_t out_dwords) {
+        SDL_GPUComputePipeline* const so_pipe = so_pipeline(key, spirv);
         const auto grow = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
                               SDL_GPUBufferUsageFlags usage) {
             if (buffer != nullptr && cap >= need) return;
@@ -2226,7 +2332,7 @@ public:
                                       static_cast<uint32_t>(params.size_bytes()));
         const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, true, 0, 0, 0};
         auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
-        SDL_BindGPUComputePipeline(pass, it->second);
+        SDL_BindGPUComputePipeline(pass, so_pipe);
         SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_, 1);
         SDL_DispatchGPUCompute(pass, (vertex_count + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
                                1, 1);
@@ -3596,6 +3702,11 @@ private:
     SDL_GPUBuffer* so_out_{};
     uint32_t so_in_cap_{};
     uint32_t so_out_cap_{};
+    std::vector<std::pair<SDL_GPUBuffer*, uint32_t>> so_in_pool_;  // yoshidraw SO batch inputs
+    SDL_GPUTransferBuffer* so_up_{};
+    SDL_GPUTransferBuffer* so_down_{};
+    uint32_t so_up_cap_{};
+    uint32_t so_down_cap_{};
     SDL_GPUDevice* device_{};
     void* metal_device_{};
     void* metal_queue_{};

@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
@@ -383,6 +384,11 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (const int gpr = latte_ps_debug_in(); gpr >= 0) {
         field("ps-debug-in", 12);
         field(&gpr, sizeof gpr);
+    }
+    // yoshiroll2 NWIIU_FETCH_CLAUSES: salted per shader, only for fetch programs with more
+    // than one VTX clause (the only ones whose translation changes); other keys unchanged.
+    if (latte_fetch_clauses_enabled() && latte_fetch_clause_count(in.fetch_program) > 1) {
+        field("fetch-clauses", 14);
     }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
@@ -1503,6 +1509,7 @@ ShaderCache* ShaderCache::instance() {
                     c->disk().set_page_in_journal(journal);
                 }
                 std::thread([dir = default_dir(), cap, mode, listed = std::move(listed), journal] {
+                    ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                     const auto t0 = std::chrono::steady_clock::now();
                     uint64_t files = 0;
                     std::vector<std::string> missing;
@@ -2158,7 +2165,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const unsigned n = std::max(1u, threads != 0 ? threads : default_threads());
     std::vector<std::thread> pool;
     for (unsigned i = 1; i < n; ++i) {
-        pool.emplace_back(worker);
+        pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     }
     worker();
     for (auto& t : pool) {

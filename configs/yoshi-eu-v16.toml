@@ -53,6 +53,17 @@ lean_guard       = true
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
 [env_profile.yoshi]
 NWIIU_IDLE_SKIP = "1"
+# yoshistall 2026-12-21: with the wall-clock tie IDLE_SKIP slept the host until the next 8-16 ms
+# poller (NFP tagDetect / ErrorViewer) while game threads were still runnable: ~80 ms per frame in
+# the 1-4 yarn-wall section (10 fps; sample: 84 % in the IDLE_SKIP sleep). 0 = never sleep while a
+# thread is runnable; untied (boot before pacing) keeps the legacy jump. runtime/idle_skip.h.
+NWIIU_IDLE_SKIP_TIED_US = "0"
+# yoshiroll2 2026-12-21: the paper-roll stream-out passes fetch 16 attributes in one VTX clause and
+# 2 more (the 8th blend key) in a second clause; only the first clause was parsed, so the 8th key of
+# each pass never loaded and the frame whose whole weight sat on it collapsed the sheet (one frame
+# every 12). 1 = parse every VTX clause up to RETURN; cache keys change only for multi-clause fetch
+# shaders. runtime/latte_shader.h latte_fetch_clauses_enabled.
+NWIIU_FETCH_CLAUSES = "1"
 # Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
 # (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
 # SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid
@@ -159,3 +170,20 @@ NWIIU_LOAD_BLOCK_LINGER_MS = "1500"
 # 7.9-9.0 ms, GPU busy 9.1-9.5 ms, 18-19 command buffers); TV frames identical (aligned dumps).
 [env_profile.yoshi-fast]
 base = "nativeu-fast, nativeu-threaded, yoshi"
+
+# nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
+# Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:
+#  - SHADER_OPTIMIZE / MSL_SCALAR_REGS off: Switch shaders are the offline DKSH of the plain SPIR-V (keyed by
+#    its hash); an optimised module would miss. METAL_PARALLEL_STAGES is Metal-only.
+#  - RENDER_THREAD on (CP + deko3d recording on core 1, guest on core 0, pools on core 2: NWIIU_NX_CORES),
+#    ring 256 slots (~3 MiB) instead of 2048 (~25 MiB); one texture preload thread.
+#  - SCAN_SKIP_DRC: the GamePad picture is never shown on the Switch, its per-swap readback is dead work.
+# Needs a runner generated with the chained flavour ([generator] above) for NATIVE_CHAIN=2 / BLOCK_CHAIN.
+[env_profile.yoshi-nx]
+base = "nativeu-fast, nativeu-threaded, yoshi"
+NWIIU_SHADER_OPTIMIZE = "0"
+NWIIU_MSL_SCALAR_REGS = "0"
+NWIIU_METAL_PARALLEL_STAGES = "0"
+NWIIU_RENDER_THREAD_RING = "256"
+NWIIU_TEX_PRELOAD_THREADS = "1"
+NWIIU_SCAN_SKIP_DRC = "1"

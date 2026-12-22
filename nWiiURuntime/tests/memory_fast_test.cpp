@@ -274,6 +274,48 @@ void test_cross_page() {
     test::require(f1 == f2 && f1.faulted, "write crossing into read-only page faults the same");
 }
 
+// nxspeed span bits: a multi-byte access that crosses into the next page takes the inline path only while
+// both pages are fast. Touch order both ways, a partial re-map of the right page (span must drop), and a
+// read-only right page; every outcome must equal the legacy store.
+void test_span_bits() {
+    GuestMemory legacy(GmemMode::legacy);
+    GuestMemory fast(GmemMode::fast);
+    for (auto* m : {&legacy, &fast}) {
+        m->map(0x40000000, 0x3000, {true, true, false});
+        m->map(0x40003000, 0x1000, {true, false, false});
+        m->write8(0x40001000, 1, 0);  // right page first: the left page gets its span bit from the prev update
+        m->write8(0x40000000, 1, 0);
+        m->write8(0x40002000, 1, 0);
+    }
+    const auto same = [&](uint32_t a, const char* what) {
+        test::require(run([&] { return uint64_t{legacy.read32(a, 3)}; }) ==
+                          run([&] { return uint64_t{fast.read32(a, 3)}; }), what);
+        test::require(run([&] { return legacy.read64(a, 3); }) == run([&] { return fast.read64(a, 3); }), what);
+        test::require(run([&] { legacy.write32(a, 0xCAFEF00D, 4); return 0ull; }) ==
+                          run([&] { fast.write32(a, 0xCAFEF00D, 4); return 0ull; }), what);
+        test::require(run([&] { legacy.write64(a, 0x1122334455667788ull, 4); return 0ull; }) ==
+                          run([&] { fast.write64(a, 0x1122334455667788ull, 4); return 0ull; }), what);
+        test::require(run([&] { return uint64_t{legacy.read16(a + 1, 3)}; }) ==
+                          run([&] { return uint64_t{fast.read16(a + 1, 3)}; }), what);
+    };
+    for (uint32_t off = 0xFF8; off <= 0xFFF; ++off) {
+        same(0x40000000 + off, "span: RW|RW crossing");
+        same(0x40002000 + off, "span: RW|RO crossing");
+    }
+    // a page holding only part of a mapping is a slow page; the crossing from a fast left page must follow
+    for (auto* m : {&legacy, &fast}) {
+        m->map(0x40005000, 0x1000, {true, true, false});
+        m->map(0x40006000, 0x800, {true, true, false});
+        m->write8(0x40005000, 1, 0);
+        m->write8(0x40006000, 1, 0);
+    }
+    for (uint32_t off = 0xFF8; off <= 0xFFF; ++off) same(0x40005000 + off, "span: crossing into a partial page");
+    std::vector<uint8_t> a(0x4000), b(0x4000);
+    legacy.read_bytes(0x40000000, a, 0);
+    fast.read_bytes(0x40000000, b, 0);
+    test::require(a == b, "span: bytes identical");
+}
+
 void test_trace_env_disables_bits() {
     setenv("NWIIU_FS_TRACE", "1", 1);
     GuestMemory traced(GmemMode::fast);
@@ -414,6 +456,7 @@ int main() {
     });
     test_untouched_and_first_write();
     test_cross_page();
+    test_span_bits();
     test_trace_env_disables_bits();
     test_fetch_permissions();
     test_atomics_patch_fetch_move();

@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/frame_timeline.h"
 // Host-thread execution mode for the Cafe scheduler (NWIIU_HOST_THREADS).
 //
@@ -245,7 +246,12 @@ struct Machine::CoopAsync {
     uint64_t quantum{};
     ExecutionStop result;
     std::exception_ptr error;
+    std::atomic<uint64_t> guest_ns{0};  // nxspeed: time inside run() on the guest thread
 };
+
+uint64_t Machine::coop_guest_ns() const {
+    return coop_async_ ? coop_async_->guest_ns.load(std::memory_order_relaxed) : 0;
+}
 
 void Machine::CoopAsyncDeleter::operator()(CoopAsync* coop) const {
     delete coop;
@@ -263,6 +269,8 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
         auto* coop = coop_async_.get();
         coop->thread = std::thread([this, coop] {
             coop_guest_thread_ = true;
+            // nxspeed: the guest runs on the guest core, the caller (render ring consumer) stays where it is
+            ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::guest);
 #if defined(__APPLE__)
             // csrender: with a live-read render thread the guest thread is
             // the frame's critical path; keep it on the performance cores.
@@ -283,11 +291,16 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
                 lock.unlock();
                 ExecutionStop result;
                 std::exception_ptr error;
+                const auto guest_t0 = std::chrono::steady_clock::now();
                 try {
                     result = run(budget, slice);
                 } catch (...) {
                     error = std::current_exception();
                 }
+                coop->guest_ns.fetch_add(static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - guest_t0).count()),
+                    std::memory_order_relaxed);
                 lock.lock();
                 coop->result = std::move(result);
                 coop->error = error;

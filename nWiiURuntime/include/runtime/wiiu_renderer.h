@@ -1,4 +1,6 @@
 #pragma once
+#include "runtime/thread_role.h"
+#include "runtime/pad_script.h"
 #include "runtime/window_placement.h"
 #include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
@@ -27,6 +29,7 @@
 #include "runtime/draw_census.h"
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
+#include "runtime/so_batch.h"
 #include "runtime/uniform_direct.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
@@ -2385,6 +2388,7 @@ private:
                 std::vector<std::exception_ptr> errors(bands);
                 for (uint32_t t = 1; t < bands; ++t) {
                     workers.emplace_back([&, t] {
+                        ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                         const auto [lo, hi] = bcn_band(t, bands, value.height);
                         Use use(value.image, value.image_size, bulk.data(), lo, hi);
                         try {
@@ -7846,8 +7850,32 @@ private:
             params[8 + b] = so.draw_stride[b] / 4u;
             out_dwords += vertices * (so.draw_stride[b] / 4u);
         }
+        if (so_batching()) {
+            // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
+            // reader, a non-draw command or render-thread idle needs them.
+            if (so_batch_.full_for(input.size(), out_dwords)) so_flush(sobatch::Cap);
+            const uint32_t base = so_batch_.reserve_out(out_dwords);
+            sobatch::Job job;
+            job.key = k.key;
+            job.spirv = &k.program.spirv;
+            job.uniforms = std::move(uniforms);
+            job.params = params;
+            job.input = std::move(input);
+            job.vertices = vertices;
+            job.vs = state.vertex_shader_address;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                job.params[4 + b] += base;
+                if (so.draw_bytes[b] == 0) continue;
+                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b]};
+            }
+            so_batch_.add(std::move(job));
+            return;
+        }
         std::vector<uint32_t> out;
         try {
+            cpprof::EventScope cp_so(cpprof::EvSo);
+            cpprof::count(cpprof::SoWaits);
             out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
                                        std::span<const uint32_t, 12>(params), input,
                                        vertices, out_dwords);
@@ -7857,6 +7885,7 @@ private:
             so_kernels_[key].error = e.what();
             return;
         }
+        cpprof::count(cpprof::SoDraws);
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
             const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
@@ -7878,8 +7907,62 @@ private:
         }
     }
 
+    // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
+    // batches; synchronous mode keeps one round trip per stream-out draw.
+    bool so_batching() const { return so_batch_mode_ != 0 && current_live_ != nullptr && gpu_; }
+    void so_flush(sobatch::Reason why) {
+        if (so_batch_.empty()) return;
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        cpprof::count(cpprof::SoWaits);
+        const uint64_t t0 = cpprof::now_ns();
+        std::vector<uint32_t> out;
+        bool ok = true;
+        try {
+            out = gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
+            ok = false;
+        }
+        if (ok) {
+            for (const auto& job : so_batch_.jobs()) {
+                for (uint32_t i = 0; i < job.write_count; ++i) {
+                    const auto& w = job.writes[i];
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
+                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0);
+                    stream_cache_.invalidate_range(w.address, w.address + w.bytes);
+                }
+                ++so_draws_;
+                cpprof::count(cpprof::SoDraws);
+            }
+        }
+        so_stats_.jobs += so_batch_.size();
+        ++so_stats_.flushes;
+        ++so_stats_.reasons[why];
+        so_stats_.wait_ns += cpprof::now_ns() - t0;
+        so_batch_.clear();
+    }
+    void so_report(unsigned long long swap) {
+        if (so_batch_mode_ == 0 || so_stats_.flushes == 0) return;
+        std::string reasons;
+        for (uint32_t i = 0; i < sobatch::kReasons; ++i) {
+            char text[48];
+            std::snprintf(text, sizeof text, " %s=%llu", sobatch::kReasonNames[i],
+                          static_cast<unsigned long long>(so_stats_.reasons[i]));
+            reasons += text;
+        }
+        framelog::print("SO-BATCH swap=%llu jobs=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
+                        swap, static_cast<unsigned long long>(so_stats_.jobs),
+                        static_cast<unsigned long long>(so_stats_.flushes),
+                        static_cast<double>(so_stats_.jobs) / static_cast<double>(so_stats_.flushes),
+                        so_stats_.wait_ns / 1e6 / static_cast<double>(so_stats_.flushes), reasons.c_str());
+        so_stats_ = {};
+    }
+
     void draw(const Gx2State& state) {
         framecost::Scope draw_cost(framecost::Draw);
+        // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
+        // this stream-out draw's own inputs) read must be in memory first.
+        if (!so_batch_.empty() && so_batch_.reads_pending(state)) so_flush(sobatch::Read);
         if (state.stream_out.draw_mask != 0) run_stream_out(state);
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
@@ -8187,6 +8270,10 @@ private:
     // skip-to-swap region otherwise dumps thousands of empty frames), and
     // NWIIU_FRAME_DUMP_CROP=x,y,w,h writes only that rectangle of the scan frame.
     static bool frame_dump_window_open(uint64_t swap) {
+        // nxspeed2 NWIIU_FRAME_DUMP_SCRIPT=1: dump only at the pad script's CAPTURE points (progress-relative,
+        // pad_script.h); use with NWIIU_FRAME_DUMP_INTERVAL=1.
+        static const bool script = envparse::flag(NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_SCRIPT"));
+        if (script) return pad_script_capture_at(static_cast<uint32_t>(swap)) >= 0;
         static const uint64_t from = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_FROM");
             return v ? std::strtoull(v, nullptr, 10) : uint64_t{0};
@@ -9670,6 +9757,8 @@ private:
             : event == Gx2Event::clear_color || event == Gx2Event::clear_depth_stencil ? cpprof::EvClear
             : event == Gx2Event::copy_scan_buffer ? cpprof::EvCopy : cpprof::EvOther);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
+        // yoshidraw NWIIU_SO_BATCH: clears, copies and swaps see every record.
+        if (!so_batch_.empty() && event != Gx2Event::draw) so_flush(sobatch::NonDraw);
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -9734,6 +9823,7 @@ private:
                     if (const auto line = cpprof::prof().swap(state.swap_count); !line.empty())
                         framelog::print("%s\n", line.c_str());
                 }
+                if (so_batch_mode_ != 0 && state.swap_count % 300 == 0) so_report(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     report_live_caches();
@@ -11148,6 +11238,7 @@ private:
             if (!live_ring_->failed()) {
                 try {
                     if (command->surface) {
+                        if (!so_batch_.empty()) so_flush(sobatch::NonDraw);
                         live_execute_surface(*command);
                     } else {
                         const rthread::SnapView view(
@@ -11196,6 +11287,7 @@ private:
                     }
                 } catch (...) {
                     current_live_ = nullptr;
+                    so_batch_.clear();
                     mem_.overlay(nullptr);
                     mem_.check(nullptr);
                     if (live_check_.active()) live_check_.end();
@@ -11231,6 +11323,16 @@ private:
             }
             if (timeline::enabled() && (swap || (tag.ticket & 127) == 0))
                 timeline::log(swap ? "presentReturn" : "complete", tag, live_busy_ns_);
+            // yoshidraw NWIIU_SO_BATCH: the guest never sees a completed command
+            // whose stream-out records are still pending (Idle rule).
+            if (sobatch::flush_before_complete(!so_batch_.empty(), live_ring_->submitted(),
+                                               live_ring_->completed(), live_ring_->waiting_ticket())) {
+                try {
+                    so_flush(sobatch::Idle);
+                } catch (...) {
+                    so_batch_.clear();
+                }
+            }
             live_ring_->complete();
             if (swap && ++live_swaps_ % 300 == 0) live_stats();
             // wwhd5 NWIIU_RENDER_THREAD_YIELD: a pending interrupt (the guest
@@ -11726,6 +11828,9 @@ private:
     std::set<std::string> so_notes_;
     uint64_t so_draws_{};
     uint32_t so_traced_{};
+    int so_batch_mode_{sobatch::parse_mode(std::getenv("NWIIU_SO_BATCH"))};
+    sobatch::Batch so_batch_;
+    sobatch::Stats so_stats_;
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};

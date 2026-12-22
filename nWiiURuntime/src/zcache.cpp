@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/zcache.h"
 
 #include <zdict.h>
@@ -311,7 +312,7 @@ PackStats pack_tree(const std::filesystem::path& dir, int level, bool unpack, un
         total.failed += s.failed; total.bytes_in += s.bytes_in; total.bytes_out += s.bytes_out;
     };
     std::vector<std::thread> pool;
-    for (unsigned t = 0; t < threads; ++t) pool.emplace_back(worker);
+    for (unsigned t = 0; t < threads; ++t) pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     for (auto& t : pool) t.join();
     return total;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/thread_role.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -32,7 +33,7 @@ public:
     explicit Writer(Sink sink) : sink_(std::move(sink)) {
         pending_.reserve(kCapacity);
         batch_.reserve(kCapacity);
-        worker_ = std::thread([this] { run(); });
+        worker_ = std::thread([this] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); run(); });
     }
 
     ~Writer() {

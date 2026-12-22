@@ -4,6 +4,7 @@
 #include "runtime/cafe_cores.h"
 #include "runtime/frame_cost.h"
 #include "runtime/idle_census.h"
+#include "runtime/idle_skip.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
 #include <map>
@@ -1379,19 +1380,27 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                                 earliest = &t;
                             }
                         }
+                        const bool tied =
+                            clock_tie_ != nullptr && clock_tie_->started();
                         const uint64_t now =
-                            clock_tie_ != nullptr && clock_tie_->started()
-                                ? clock_tie_->target_ticks()
-                                : coreinit_.ticks();
-                        uint64_t target = earliest != nullptr
-                                              ? earliest->wake_tick
-                                              : 0;
-                        if (const auto alarm = coreinit_.next_alarm_tick();
-                            alarm && (target == 0 || *alarm < target)) {
-                            target = *alarm;  // NWIIU_ALARM_FIRE spin-waits
-                        }
-                        if (target > now) {
+                            tied ? clock_tie_->target_ticks() : coreinit_.ticks();
+                        // yoshistall: bound the jump while the clock is tied
+                        // to wall time (runtime/idle_skip.h).
+                        static const int64_t tied_us = idleskip::parse_tied_us(
+                            NWII_CACHED_GETENV("NWIIU_IDLE_SKIP_TIED_US"));
+                        const int64_t tied_cap =
+                            tied_us < 0 ? -1
+                                        : tied_us * static_cast<int64_t>(
+                                                        abi::kBusClockSpeed / 4) /
+                                              1'000'000;
+                        // NWIIU_ALARM_FIRE spin-waits use the alarm tick.
+                        const uint64_t target = idleskip::jump_target(
+                            now, earliest != nullptr ? earliest->wake_tick : 0,
+                            coreinit_.next_alarm_tick(), tied, tied_cap);
+                        if (target != 0) {
+                            idle_skip_jump_ = true;
                             advance_idle_to(target);
+                            idle_skip_jump_ = false;
                         }
                     }
                 } else {
@@ -1507,6 +1516,9 @@ void Machine::advance_idle_to(uint64_t target) {
                     census.add('b', t.address, t.wait_object, ns);
                 }
             }
+            // k:0@1 = host sleep charged to an IDLE_SKIP jump (threads were
+            // still runnable), k:0@0 = every thread waiting.
+            census.add('k', 0, idle_skip_jump_ ? 1u : 0u, ns);
             if (earliest != nullptr) {
                 census.add('s', earliest->address, earliest->cpu.lr, ns);
                 // w:THREAD@BUCKET, bucket = log2 of the remaining guest sleep in us.
@@ -1536,7 +1548,7 @@ void Machine::advance_idle_to(uint64_t target) {
                                  image_.memory.read32(t.address + abi::kOsThreadEntryOffset, 0),
                                  name[0] != '\0' ? name : "-");
                 }
-                std::fprintf(stderr, "%s\n", census.report(12).c_str());
+                std::fprintf(stderr, "%s\n", census.report(14).c_str());
                 census.clear();
                 last = t1;
             }

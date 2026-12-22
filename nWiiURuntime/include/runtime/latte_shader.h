@@ -274,6 +274,18 @@ inline constexpr uint32_t kLatteKcacheRelWindow = 32;
 bool latte_kcache_rel_enabled();
 void latte_set_kcache_rel_for_test(int value);  // -1 = follow the env gate
 
+// yoshiroll2 NWIIU_FETCH_CLAUSES=1 (default off; yoshi row 1): a fetch shader with more than
+// 16 attributes holds one VTX clause per 16 fetches (GX2InitFetchShaderEx: VTX, VTX, ...,
+// RETURN). Without the gate only the first clause is read (legacy: attributes 17+ are lost,
+// e.g. a stream-out pass whose 8th blend key never loads). With it every VTX clause up to
+// RETURN is read. The shader-cache content key is salted only for fetch shaders with more
+// than one clause, so every other cached translation keeps its key.
+bool latte_fetch_clauses_enabled();
+void latte_set_fetch_clauses_for_test(int value);  // -1 = follow the env gate
+// Number of VTX clauses before RETURN (0 for an attribute-less fetch shader; 1 when the
+// program cannot be walked further). Pure; independent of the gate.
+uint32_t latte_fetch_clause_count(std::span<const uint8_t> fetch_program);
+
 // pm-silhouette NWIIU_DISCARD_FRAGDEPTH=1 (default off, salted): pixel shaders
 // that can discard (alpha test or KILL*) and do not export depth write
 // gl_FragDepth = gl_FragCoord.z. On Metal (MoltenVK and the MSL backend) the

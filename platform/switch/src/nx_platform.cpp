@@ -7,10 +7,12 @@
 #include "nx/env_defaults.h"
 #include "nx/granule_map.h"
 #include "nx/usb_log.h"
+#include "runtime/thread_role.h"
 
 #include <switch.h>
 #include <sys/mman.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -142,6 +144,7 @@ bool log_usb_start() {
     auto* queue = new UsbLogQueue(256 * 1024);
     queue->push("NXUSB1 nxperf log channel; build " __DATE__ " " __TIME__);
     std::thread([queue] {
+        nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::worker);
         for (;;) {
             const std::string chunk = queue->wait_chunk(4096);
             if (chunk.empty()) break;
@@ -252,6 +255,41 @@ MemoryTotals memory_totals() {
     return totals;
 }
 
+
+// ---- nxspeed: thread roles -> cores (svcSetThreadCoreMask). The application owns cores 0-2 (NPDM
+// lowest/highest_cpu_id); a libnx thread starts on the default core 0 with an affinity of that core only, so
+// without this every pool thread competes with the guest on core 0.
+namespace {
+nwii::runtime::threadrole::Cores g_cores;
+std::atomic<int> g_role_logs[nwii::runtime::threadrole::kRoles];
+
+void role_hook(nwii::runtime::threadrole::Role role) {
+    using nwii::runtime::threadrole::Role;
+    const int core = g_cores.core[static_cast<size_t>(role)];
+    uint32_t mask = 1u << core;
+    if (role == Role::worker) {
+        // workers may use every application core but the guest's (ideal core = the worker core)
+        mask = 0x7u & ~(1u << g_cores.core[static_cast<size_t>(Role::guest)]);
+        mask |= 1u << core;
+    }
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, mask);
+    if (g_role_logs[static_cast<size_t>(role)].fetch_add(1) < 2) {
+        log("nxspeed: thread role %s -> core %d mask 0x%x rc=0x%x", nwii::runtime::threadrole::name(role), core,
+            mask, rc);
+    }
+}
+}  // namespace
+
+bool install_thread_roles() {
+    const char* v = std::getenv("NWIIU_NX_CORES");
+    if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {
+        log("nxspeed: NWIIU_NX_CORES=%s: no thread pinning (every thread on the default core)", v ? v : "");
+        return false;
+    }
+    nwii::runtime::threadrole::set_hook(&role_hook);
+    log("nxspeed: thread roles guest=%d render=%d worker=%d", g_cores.core[0], g_cores.core[1], g_cores.core[2]);
+    return true;
+}
 }  // namespace nwii::nx
 
 using namespace nwii::nx;

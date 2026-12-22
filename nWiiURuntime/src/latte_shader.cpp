@@ -96,25 +96,44 @@ std::string selected(const std::string& value, uint32_t selection) {
                              std::to_string(selection));
 }
 
+// yoshiroll2: the VTX clauses of a fetch program, {address (8-byte units), fetch count}.
+// Legacy (NWIIU_FETCH_CLAUSES off): the first CF only. With the gate: every VTX CF up to
+// RETURN (at most 32 CFs, never past the program).
+std::vector<std::pair<uint32_t, uint32_t>> fetch_clauses(std::span<const uint8_t> program,
+                                                         bool all) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const size_t at = size_t{i} * 8;
+        if (i != 0 && at + 8 > program.size()) break;
+        const uint32_t address = word(program, at, "fetch");
+        const uint32_t cf = word(program, at + 4, "fetch");
+        const uint32_t op = (cf >> 23) & 0x7Fu;
+        if (op != 3) {
+            // the first CF must be a VTX clause (legacy; the attribute-less RETURN-only
+            // shader is handled by the caller); later, RETURN or anything else ends the list
+            if (i == 0) throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
+            break;
+        }
+        out.emplace_back(address, ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1);
+        if (!all) break;
+    }
+    return out;
+}
+
 std::vector<LatteVertexInput>
 parse_fetch(std::span<const uint8_t> program) {
     if (program.size() < 16) {
         throw std::runtime_error("truncated Latte fetch shader");
     }
-    const uint32_t address = word(program, 0, "fetch");
-    const uint32_t cf = word(program, 4, "fetch");
+    const uint32_t address0 = word(program, 0, "fetch");
+    const uint32_t cf0 = word(program, 4, "fetch");
     // GX2InitFetchShader emits a lone RETURN for a shader with no vertex
     // attributes. Such shaders can generate their vertices from VertexID.
-    if (address == 0 && ((cf >> 23) & 0x7Fu) == 0x14u) {
+    if (address0 == 0 && ((cf0 >> 23) & 0x7Fu) == 0x14u) {
         return {};
     }
-    if (((cf >> 23) & 0x7Fu) != 3) {
-        throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
-    }
-    const uint32_t count = ((cf >> 10) & 7u) +
-                           (((cf >> 19) & 1u) << 3) + 1;
     std::vector<LatteVertexInput> inputs;
-    inputs.reserve(count);
+    for (const auto& [address, count] : fetch_clauses(program, latte_fetch_clauses_enabled()))
     for (uint32_t i = 0; i < count; ++i) {
         const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
         const uint32_t w0 = word(program, offset, "fetch");
@@ -1571,19 +1590,29 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
 std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) {
     std::vector<LatteFetchRate> out;
     if (program.size() < 16) return out;
-    const uint32_t address = word(program, 0, "fetch");
     const uint32_t cf = word(program, 4, "fetch");
     if (((cf >> 23) & 0x7Fu) != 3) return out;
-    const uint32_t count = ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1;
-    for (uint32_t i = 0; i < count; ++i) {
-        const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
-        if (offset + 8 > program.size()) break;
-        const uint32_t w0 = word(program, offset, "fetch");
-        const uint32_t w1 = word(program, offset + 4, "fetch");
-        if ((w0 & 0x1Fu) != 1) break;
-        out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
+    for (const auto& [address, count] : fetch_clauses(program, latte_fetch_clauses_enabled())) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
+            if (offset + 8 > program.size()) return out;
+            const uint32_t w0 = word(program, offset, "fetch");
+            const uint32_t w1 = word(program, offset + 4, "fetch");
+            if ((w0 & 0x1Fu) != 1) return out;
+            out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
+        }
     }
     return out;
+}
+
+uint32_t latte_fetch_clause_count(std::span<const uint8_t> program) {
+    if (program.size() < 16) return 0;
+    if (((word(program, 4, "fetch") >> 23) & 0x7Fu) == 0x14u) return 0;  // RETURN only
+    try {
+        return static_cast<uint32_t>(fetch_clauses(program, true).size());
+    } catch (const std::exception&) {
+        return 1;
+    }
 }
 
 std::vector<LatteVertexInput> latte_vertex_inputs(
@@ -1847,6 +1876,19 @@ std::atomic<int> g_kcache_rel_override{-1};
 }
 
 void latte_set_kcache_rel_for_test(int value) { g_kcache_rel_override = value; }
+
+namespace {
+std::atomic<int> g_fetch_clauses_override{-1};
+}
+void latte_set_fetch_clauses_for_test(int value) { g_fetch_clauses_override = value; }
+bool latte_fetch_clauses_enabled() {
+    static const bool env_on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_FETCH_CLAUSES");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int o = g_fetch_clauses_override.load();
+    return o >= 0 ? o != 0 : env_on;
+}
 
 bool latte_kcache_rel_enabled() {
     static const bool env_on = [] {

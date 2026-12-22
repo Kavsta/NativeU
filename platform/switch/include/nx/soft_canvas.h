@@ -24,6 +24,15 @@ struct Image {
     const uint8_t* at(int x, int y) const { return px.data() + (size_t(y) * size_t(w) + size_t(x)) * 4; }
 };
 
+// nxspeed: per-process pixel counters (one render thread draws; read by the beat/bench line). sampled_px =
+// pixels that went through sample()+put() in draw_texture, copy_px = pixels moved by the row-copy path,
+// cleared_px = pixels written by clear(), clear_skipped_px = clears dropped because an opaque full-cover copy
+// replaced them (nx_sdl_render.cpp lazy clear).
+struct Stats {
+    uint64_t sampled_px{0}, copy_px{0}, cleared_px{0}, clear_skipped_px{0};
+};
+inline Stats g_stats;
+
 enum class Blend : uint8_t { none, blend, blend_premultiplied, add, mod, mul };
 
 struct Color {
@@ -76,7 +85,28 @@ inline Clip full_clip(const Image& dst) { return {0, 0, dst.w, dst.h}; }
 
 inline void clear(Image& dst, Color c) {
     const uint8_t v[4] = {to8(c.r), to8(c.g), to8(c.b), to8(c.a)};
-    for (size_t i = 0; i < dst.px.size(); i += 4) std::memcpy(&dst.px[i], v, 4);
+    uint32_t word;
+    std::memcpy(&word, v, 4);
+    const size_t n = dst.px.size() / 4;
+    uint8_t* p = dst.px.data();
+    for (size_t i = 0; i < n; ++i) std::memcpy(p + i * 4, &word, 4);
+    g_stats.cleared_px += n;
+}
+
+// nxspeed: true when draw_texture(dst, src, s, d, linear, mod, mode, clip) overwrites every pixel of dst with the
+// row-copy path (opaque 1:1, aligned grid, whole canvas inside the source). A pending clear of dst is then dead.
+inline bool full_cover_copy(const Image& dst, const Image& src, const Rect& s, const Rect& d, bool linear, Color mod,
+                            Blend mode, Clip clip) {
+    if (mode != Blend::none || mod.r != 1.f || mod.g != 1.f || mod.b != 1.f || mod.a != 1.f) return false;
+    if (d.w <= 0 || d.h <= 0 || s.w != d.w || s.h != d.h) return false;
+    if (clip.x0 > 0 || clip.y0 > 0 || clip.x1 < dst.w || clip.y1 < dst.h) return false;
+    if (std::floor(d.x + 0.5f) > 0.f || std::floor(d.y + 0.5f) > 0.f) return false;
+    if (std::floor(d.x + d.w + 0.5f) < float(dst.w) || std::floor(d.y + d.h + 0.5f) < float(dst.h)) return false;
+    if (linear && (std::floor(s.x - d.x) != s.x - d.x || std::floor(s.y - d.y) != s.y - d.y)) return false;
+    // every destination pixel must map inside the source (otherwise the copy path falls back per row)
+    const float u0 = s.x + (0.5f - d.x), u1 = s.x + (float(dst.w) - 0.5f - d.x);
+    const float v0 = s.y + (0.5f - d.y), v1 = s.y + (float(dst.h) - 0.5f - d.y);
+    return u0 >= 0.5f && v0 >= 0.5f && u1 <= float(src.w) - 0.5f && v1 <= float(src.h) - 0.5f;
 }
 
 inline void fill_rect(Image& dst, const Rect& r, Color c, Blend mode, Clip clip) {
@@ -123,18 +153,26 @@ inline void draw_texture(Image& dst, const Image& src, const Rect& s, const Rect
     const int x1 = std::min(clip.x1, int(std::floor(d.x + d.w + 0.5f)));
     const int y1 = std::min(clip.y1, int(std::floor(d.y + d.h + 0.5f)));
     const float sx = s.w / d.w, sy = s.h / d.h;
-    const bool copy = mode == Blend::none && !linear && sx == 1.f && sy == 1.f && mod.r == 1.f && mod.g == 1.f &&
+    // nxspeed: a 1:1 opaque draw is a row copy. With nearest sampling that holds for any offset; with linear
+    // sampling only when the source and destination grids line up (integer s - d): every sample then sits
+    // exactly on a texel centre, the bilinear weights are 0 and the result is that texel, bit for bit
+    // (n/255*255 rounds back to n). The scan picture (1280x720 TV frame on the 1280x720 window, LINEAR,
+    // BLENDMODE_NONE) takes this path every swap instead of ~0.9 M float bilinear samples.
+    const bool aligned = !linear || (std::floor(s.x - d.x) == s.x - d.x && std::floor(s.y - d.y) == s.y - d.y);
+    const bool copy = mode == Blend::none && aligned && sx == 1.f && sy == 1.f && mod.r == 1.f && mod.g == 1.f &&
                       mod.b == 1.f && mod.a == 1.f;
     for (int y = y0; y < y1; ++y) {
         const float v = s.y + (y + 0.5f - d.y) * sy;
         if (copy) {
             const int sy0 = std::clamp(int(std::floor(v)), 0, src.h - 1);
             const int sx0 = int(std::floor(s.x + (x0 + 0.5f - d.x)));
-            if (sx0 >= 0 && sx0 + (x1 - x0) <= src.w) {
+            if (sx0 >= 0 && sx0 + (x1 - x0) <= src.w && (!linear || (v >= 0.5f && v <= src.h - 0.5f))) {
                 std::memcpy(dst.at(x0, y), src.at(sx0, sy0), size_t(x1 - x0) * 4);
+                g_stats.copy_px += uint64_t(x1 - x0);
                 continue;
             }
         }
+        g_stats.sampled_px += uint64_t(std::max(0, x1 - x0));
         for (int x = x0; x < x1; ++x) {
             float t[4];
             sample(src, s.x + (x + 0.5f - d.x) * sx, v, linear, t);

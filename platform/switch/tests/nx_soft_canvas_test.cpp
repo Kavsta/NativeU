@@ -87,6 +87,72 @@ int main() {
     draw_triangles(none, nullptr, d, 3, nullptr, 0, false, Blend::none, full_clip(none));
     CHECK(px(none, 0, 0, 0, 0, 0, 0) && px(none, 1, 1, 0, 0, 0, 0));
 
+    // nxspeed: linear 1:1 on an aligned grid = row copy, bit-identical to the per-pixel bilinear reference
+    // (every byte value 0..255 in every channel, alpha included); non-aligned offsets keep sampling.
+    {
+        Image pic;
+        pic.resize(37, 23);
+        uint32_t seed = 12345;
+        for (auto& b : pic.px) { seed = seed * 1664525u + 1013904223u; b = uint8_t(seed >> 24); }
+        for (int i = 0; i < 256; ++i) pic.px[size_t(i) * 4 % pic.px.size()] = uint8_t(i);
+        const auto reference = [&](Image& out, const Rect& sr, const Rect& dr) {
+            for (int y = 0; y < out.h; ++y)
+                for (int x = 0; x < out.w; ++x) {
+                    const int xi = x, yi = y;
+                    if (xi + 0.5f < dr.x || yi + 0.5f < dr.y || xi + 0.5f > dr.x + dr.w || yi + 0.5f > dr.y + dr.h) continue;
+                    float t[4];
+                    sample(pic, sr.x + (xi + 0.5f - dr.x), sr.y + (yi + 0.5f - dr.y), true, t);
+                    put(out.at(xi, yi), t[0], t[1], t[2], t[3], Blend::none);
+                }
+        };
+        Image fast, slow;
+        fast.resize(37, 23);
+        slow.resize(37, 23);
+        g_stats = {};
+        draw_texture(fast, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(fast));
+        reference(slow, {0, 0, 37, 23}, {0, 0, 37, 23});
+        CHECK(fast.px == slow.px);
+        CHECK(g_stats.copy_px == 37u * 23u && g_stats.sampled_px == 0);
+        // integer source offset (sub-rect) still copies
+        Image f2, s2;
+        f2.resize(10, 8);
+        s2.resize(10, 8);
+        g_stats = {};
+        draw_texture(f2, pic, {5, 3, 10, 8}, {0, 0, 10, 8}, true, {}, Blend::none, full_clip(f2));
+        reference(s2, {5, 3, 10, 8}, {0, 0, 10, 8});
+        CHECK(f2.px == s2.px && g_stats.sampled_px == 0);
+        // half-pixel offset: a real filter, not a copy
+        g_stats = {};
+        draw_texture(f2, pic, {5.5f, 3, 10, 8}, {0, 0, 10, 8}, true, {}, Blend::none, full_clip(f2));
+        CHECK(g_stats.sampled_px > 0);
+        // blend mode or colour mod: sampled
+        g_stats = {};
+        draw_texture(f2, pic, {5, 3, 10, 8}, {0, 0, 10, 8}, true, {}, Blend::blend, full_clip(f2));
+        CHECK(g_stats.sampled_px == 80u && g_stats.copy_px == 0);
+        // full_cover_copy: exact window cover yes; letterboxed / clipped / blended / too small source no
+        CHECK(full_cover_copy(fast, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(fast)));
+        CHECK(!full_cover_copy(fast, pic, {0, 0, 36, 23}, {1, 0, 36, 23}, true, {}, Blend::none, full_clip(fast)));
+        CHECK(!full_cover_copy(fast, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::blend, full_clip(fast)));
+        CHECK(!full_cover_copy(fast, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {0.5f, 1, 1, 1}, Blend::none,
+                               full_clip(fast)));
+        CHECK(!full_cover_copy(fast, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, Clip{0, 1, 37, 23}));
+        CHECK(!full_cover_copy(fast, pic, {0.5f, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(fast)));
+        Image wide;
+        wide.resize(40, 23);
+        CHECK(!full_cover_copy(wide, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(wide)));
+        // a dropped clear is exactly overwritten: clear + cover copy == cover copy alone
+        Image a, b;
+        a.resize(37, 23);
+        b.resize(37, 23);
+        clear(a, {0, 0, 0, 1});
+        draw_texture(a, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(a));
+        draw_texture(b, pic, {0, 0, 37, 23}, {0, 0, 37, 23}, true, {}, Blend::none, full_clip(b));
+        CHECK(a.px == b.px);
+        g_stats = {};
+        clear(a, {0, 0, 0, 1});
+        CHECK(g_stats.cleared_px == 37u * 23u && px(a, 36, 22, 0, 0, 0, 255, 0));
+    }
+
     if (g_failures == 0) std::printf("nx_soft_canvas_test: all passed\n");
     return g_failures == 0 ? 0 : 1;
 }

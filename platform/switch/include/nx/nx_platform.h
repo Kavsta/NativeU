@@ -50,6 +50,10 @@ MemoryTotals memory_totals();
 
 // nxm4: track live operator-new blocks >= 64 KiB by call site (NWIIU_NX_ALLOCTRACK=1) and log the top sites.
 void alloc_track_enable();
+
+// nxspeed: pin host threads by role (runtime/thread_role.h) from NWIIU_NX_CORES ("G,R,W", default "0,1,2",
+// "off" = leave every thread on the default core 0). Installs the hook; returns false when pinning is off.
+bool install_thread_roles();
 void alloc_track_dump(int top_sites);
 
 }  // namespace nwii::nx

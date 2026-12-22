@@ -41,6 +41,8 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | --- | --- | --- | --- |
 | `NWIIU_DL_PATCH_SHADERS` | `1` | `color-splash`, `color-splash-fast` | Decode the game's PM4 display-list shaders. Required for Color Splash to render UI; off = garbled title. |
 | `NWIIU_IDLE_SKIP` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Skip idle sleeps in virtual (guest) time. |
+| `NWIIU_IDLE_SKIP_TIED_US` | `0` | `yoshi`, `yoshi-fast` | IDLE_SKIP jump bound (us) while the guest clock is tied to wall time; 0 = no host sleep while threads are runnable. Unset = unbounded (legacy). |
+| `NWIIU_FETCH_CLAUSES` | `1` | `yoshi`, `yoshi-fast` | Fetch shaders: parse every VTX clause up to RETURN (GX2InitFetchShaderEx splits more than 16 attributes into clauses of 16), not only the first; attributes 17+ were lost. Salts the shader-cache content key only for multi-clause fetch shaders (every other key unchanged). Unset = legacy (first clause). |
 | `NWIIU_SWAP_PACE` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Wall-clock vblank pacing (59.94 Hz grid; GX2SetSwapInterval(n) flips every n-th vblank) and guest clock tied to wall time. `0` = uncapped benchmarking. |
 | `NWIIU_RT_DIRECT_SAMPLE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Sample a live GPU render target without leaving the GPU (the target itself, or a GPU copy when it is also this draw's colour output); the legacy CPU snapshot is the fallback. |
 | `NWIIU_SURFACE_CACHE` | `1` | `color-splash`, `color-splash-fast`, `tphd` | Track which GPU surface backs a sample. With `NWIIU_RT_FORMATS`, synchronise matching RGBA8 UNORM and sRGB views after writes. |

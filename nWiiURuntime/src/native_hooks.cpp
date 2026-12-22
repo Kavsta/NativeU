@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/native_hooks.h"
 #include "runtime/env_cache.h"
 #include "runtime/lz.h"
@@ -370,6 +371,7 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         // raw job pointer so the worker cannot become the last owner and join
         // itself when it finishes.
         job->worker = std::thread([work = job.get(), mem, hook] {
+            ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
             auto* job = work;
             try {
                 lz11_decode(*mem, job->src, job->dst, job->len, hook, job->decode);

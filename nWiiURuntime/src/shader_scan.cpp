@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/shader_scan.h"
 #include "runtime/pipeline_list.h"
 
@@ -110,7 +111,7 @@ void parallel_for(size_t count, unsigned threads, Fn&& fn) {
     };
     const unsigned n = std::max(1u, std::min<unsigned>(threads, 64));
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back(worker);
+    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     worker();
     for (auto& t : pool) t.join();
 }

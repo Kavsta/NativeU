@@ -271,6 +271,59 @@ void test_fetch_rates_mark_instance_inputs() {
             "truncated program reports nothing");
 }
 
+// yoshiroll2 NWIIU_FETCH_CLAUSES: 18 attributes = VTX clause of 16 + VTX clause of 2 + RETURN
+// (GX2InitFetchShaderEx layout). Synthetic fetch words only.
+std::vector<uint8_t> two_clause_fetch_program(uint32_t second = 2) {
+    const auto vtx_cf = [](uint32_t count) {
+        return (3u << 23) | (((count - 1) & 7u) << 10) | ((((count - 1) >> 3) & 1u) << 19) |
+               0x80000000u;
+    };
+    std::vector<uint8_t> bytes(32 + (16 + second) * 16);
+    put_word(bytes, 0, 4);  // clause 1 at byte 32
+    put_word(bytes, 4, vtx_cf(16));
+    put_word(bytes, 8, (32 + 16 * 16) / 8);  // clause 2 right behind it
+    put_word(bytes, 12, vtx_cf(second));
+    put_word(bytes, 16, 0);
+    put_word(bytes, 20, cf_normal(0, 0x14, 1));  // RETURN
+    for (uint32_t i = 0; i < 16 + second; ++i) {
+        const size_t at = 32 + size_t{i} * 16;
+        put_word(bytes, at, 0x1C00A001u);              // VTX fetch, buffer 0
+        put_word(bytes, at + 4, 0x27961000u | i);      // semantic i
+        put_word(bytes, at + 8, 0x000A0000u | (i * 16)); // offset i * 16
+    }
+    return bytes;
+}
+
+void test_fetch_clauses_gate() {
+    const auto fs = two_clause_fetch_program();
+    test::require(nwii::runtime::latte_fetch_clause_count(fs) == 2, "two VTX clauses counted");
+    test::require(nwii::runtime::latte_fetch_clause_count(fetch_program()) == 1, "one clause");
+    nwii::runtime::latte_set_fetch_clauses_for_test(0);
+    const auto legacy = nwii::runtime::latte_vertex_inputs(fs, {});
+    test::require(legacy.size() == 16 && legacy.back().semantic == 15,
+                  "gate off: first clause only (legacy, attributes 17+ lost)");
+    test::require(nwii::runtime::latte_fetch_rates(fs).size() == 16, "gate off: 16 rates");
+    const auto one_off = nwii::runtime::latte_vertex_inputs(fetch_program(), {});
+    nwii::runtime::latte_set_fetch_clauses_for_test(1);
+    const auto all = nwii::runtime::latte_vertex_inputs(fs, {});
+    test::require(all.size() == 18, "gate on: every clause up to RETURN");
+    for (uint32_t i = 0; i < 18; ++i)
+        test::require(all[i].semantic == i && all[i].offset == i * 16 && all[i].buffer == 0,
+                      "gate on: clause order, semantics and offsets kept");
+    test::require(nwii::runtime::latte_fetch_rates(fs).size() == 18, "gate on: 18 rates");
+    test::require(nwii::runtime::latte_vertex_inputs(fetch_program(), {}) == one_off,
+                  "single-clause fetch shader unchanged by the gate");
+    // a 32-attribute shader (2 full clauses) and the attribute-less RETURN-only shader
+    test::require(nwii::runtime::latte_vertex_inputs(two_clause_fetch_program(16), {}).size() == 32,
+                  "two full clauses");
+    std::vector<uint8_t> empty(16);
+    put_word(empty, 4, cf_normal(0, 0x14, 1));
+    test::require(nwii::runtime::latte_vertex_inputs(empty, {}).empty() &&
+                      nwii::runtime::latte_fetch_clause_count(empty) == 0,
+                  "RETURN-only fetch shader has no inputs");
+    nwii::runtime::latte_set_fetch_clauses_for_test(-1);
+}
+
 uint32_t tex_dst_word1(uint32_t destination, uint32_t sx, uint32_t sy,
                        uint32_t sz, uint32_t sw) {
     return 0xF0000000u | destination | (sx << 9) | (sy << 12) |
@@ -2032,6 +2085,7 @@ void test_pos_invariant_gate() {
 
 int main() {
     test_fetch_rates_mark_instance_inputs();
+    test_fetch_clauses_gate();
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
     setenv("NWIIU_SPI_MAP", "1", 1);

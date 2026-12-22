@@ -12,6 +12,7 @@
 // counters); it knows nothing about SDL or Latte, so it is unit-testable with
 // synthetic jobs. With the gate off nothing here is ever called.
 
+#include "runtime/thread_role.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -107,6 +108,7 @@ public:
         const unsigned n = std::max(1u, config_.threads);
         for (unsigned i = 0; i < n; ++i) {
             workers_.emplace_back([this] {
+                ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);  // nxspeed: off the guest core
                 apply_worker_qos(config_.qos);
                 run();
             });

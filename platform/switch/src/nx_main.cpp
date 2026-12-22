@@ -9,14 +9,17 @@
 #include "nwiiu/recomp/runner_cli.h"
 #include "runtime/latte_shader.h"
 #include "runtime/machine.h"
+#include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 
 #include "nx/bench.h"
 #include "nx/nx_platform.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
+#include "runtime/thread_role.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
+#include "nx/soft_canvas.h"
 #include "nx/sdl_nx.h"
 
 #include <switch.h>
@@ -131,7 +134,9 @@ public:
                     static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
                     static_cast<unsigned long long>(g.queue_errors), static_cast<unsigned long long>(g.dispatches));
         }
-        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n)) {
+        // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
+        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
+            runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
                 char path[96];
@@ -169,6 +174,17 @@ std::atomic<int> g_exit_code{0};
 
 void run_title(void*) {
     try {
+        {
+            // nxspeed: with the live render thread (NWIIU_RENDER_THREAD=1, NWIIU_HOST_THREADS=0) this thread consumes
+            // the render ring and Machine::run starts the guest on its own (guest-role) thread; otherwise this
+            // thread runs the guest itself.
+            const char* rt = std::getenv("NWIIU_RENDER_THREAD");
+            const char* ht = std::getenv("NWIIU_HOST_THREADS");
+            const bool live = rt != nullptr && (std::strcmp(rt, "1") == 0 || std::strcmp(rt, "on") == 0) &&
+                              (ht == nullptr || std::atoi(ht) == 0);
+            runtime::threadrole::apply(live ? runtime::threadrole::Role::render : runtime::threadrole::Role::guest);
+            nx::log("nxspeed: render thread %s", live ? "on (this thread renders, guest on its own thread)" : "off");
+        }
         nwiiu::recomp::RunnerOptions options;
         options.input = std::string(kRoot) + "/content/code/pj023.rpx";
         if (const char* rpx = std::getenv("NWIIU_NX_RPX")) options.input = rpx;
@@ -263,6 +279,13 @@ void run_title(void*) {
                     bw.frames = sw - bench_last_swap;
                     bw.wall_ms = ticks_ms(now_tick - bench_start_tick);
                     bw.guest_ms = ticks_ms(bench_t_run);
+                    // nxspeed: live render thread: guest_ms = the guest thread's own time in run(); the caller's
+                    // wall time in run() (guest and render overlapped) goes to the nxspeed line as run_wall_ms
+                    static uint64_t last_coop_ns = 0;
+                    const uint64_t coop_ns = machine.coop_guest_ns();
+                    const double run_wall_ms = bw.guest_ms;
+                    if (coop_ns != 0) bw.guest_ms = static_cast<double>(coop_ns - last_coop_ns) / 1e6;
+                    last_coop_ns = coop_ns;
                     bw.present_ms = ticks_ms(bench_t_present);
                     bw.draw_ms = static_cast<double>(draw_ns - bench_last_draw_ns) / 1e6;
                     bw.instructions = executed - bench_last_exec;
@@ -272,6 +295,38 @@ void run_title(void*) {
                     std::fprintf(bench_file, "%s\n", line.c_str());
                     std::fflush(bench_file);
                     nx::log("nxperf: %s", line.c_str());
+                    {
+                        // nxspeed: host-independent present/composite counters per frame of this window
+                        static nx::soft::Stats last_soft{};
+                        static uint64_t last_downloads = 0, last_draws = 0;
+                        const nx::soft::Stats now = nx::soft::g_stats;
+                        const auto gst = nx_sdl_gpu_stats();
+                        const double fr = bw.frames ? double(bw.frames) : 1.0;
+                        nx::log("nxspeed: %s swap=%llu soft_kpx_f sampled=%.1f copy=%.1f cleared=%.1f clear_skipped=%.1f "
+                                "downloads_f=%.2f gpu_draws_f=%.1f run_wall_ms_f=%.2f coop=%d",
+                                bench_tag, static_cast<unsigned long long>(sw),
+                                double(now.sampled_px - last_soft.sampled_px) / fr / 1000.0,
+                                double(now.copy_px - last_soft.copy_px) / fr / 1000.0,
+                                double(now.cleared_px - last_soft.cleared_px) / fr / 1000.0,
+                                double(now.clear_skipped_px - last_soft.clear_skipped_px) / fr / 1000.0,
+                                double(gst.downloads - last_downloads) / fr, double(gst.draws - last_draws) / fr,
+                                run_wall_ms / fr, coop_ns != 0 ? 1 : 0);
+                        // nxspeed2: GPU round trips per frame (NWIIU_NX_ASYNC_SUBMIT)
+                        static NxGpuStats last_w{};
+                        nx::log("nxspeed2: %s swap=%llu submits_f=%.1f idle_waits_f=%.2f fence_waits_f=%.2f "
+                                "sdl_fence_waits_f=%.2f map_waits_f=%.2f inflight_max=%llu cycle_allocs=%llu",
+                                bench_tag, static_cast<unsigned long long>(sw),
+                                double(gst.submits - last_w.submits) / fr, double(gst.idle_waits - last_w.idle_waits) / fr,
+                                double(gst.fence_waits - last_w.fence_waits) / fr,
+                                double(gst.sdl_fence_waits - last_w.sdl_fence_waits) / fr,
+                                double(gst.map_waits - last_w.map_waits) / fr,
+                                static_cast<unsigned long long>(gst.inflight_max),
+                                static_cast<unsigned long long>(gst.cycle_allocs));
+                        last_w = gst;
+                        last_soft = now;
+                        last_downloads = gst.downloads;
+                        last_draws = gst.draws;
+                    }
                     bench_last_swap = sw; bench_start_tick = now_tick; bench_t_run = bench_t_present = 0;
                     bench_last_exec = executed; bench_last_draw_ns = draw_ns;
                     bench_last_disp = machine.executor().native_dispatch_count();
@@ -346,6 +401,7 @@ int main(int, char**) {
             env, static_cast<unsigned long long>(m.total >> 20), static_cast<unsigned long long>(m.used >> 20),
             static_cast<unsigned long long>(m.alias_region >> 20),
             static_cast<unsigned long long>(m.system_resource >> 10));
+    nx::install_thread_roles();  // nxspeed: NWIIU_NX_CORES
     // The guest runs on its own thread with a large stack: recompiled code nests host calls deeply.
     Thread thread;
     const size_t stack = size_t{16} << 20;

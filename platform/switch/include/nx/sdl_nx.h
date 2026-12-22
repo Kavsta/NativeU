@@ -20,6 +20,11 @@ struct NxGpuStats {
     uint64_t queue_errors{0};
     int64_t textures{0};
     uint64_t compute_passes{0}, dispatches{0};
+    // nxspeed2 (NWIIU_NX_ASYNC_SUBMIT): blocking waits. idle = dkQueueWaitIdle (legacy: one per submit), fence =
+    // ring waits (throttle + SDL fences + maps), sdl_fence = SDL_WaitForGPUFences that blocked, map = transfer maps
+    // that waited for their submit; inflight_max = peak submits in flight.
+    uint64_t idle_waits{0}, fence_waits{0}, sdl_fence_waits{0}, map_waits{0}, inflight_max{0};
+    uint64_t cycle_allocs{0};  // transfer-buffer cycles that needed new memory (spares exhausted)
     // deko3d memory blocks come from the libnx (malloc) heap: reserved = blocks, live = allocated inside them.
     uint64_t image_reserved_mib{0}, image_live_mib{0}, buffer_reserved_mib{0}, buffer_live_mib{0};
     uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};

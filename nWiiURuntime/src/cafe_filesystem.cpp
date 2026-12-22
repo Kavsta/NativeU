@@ -1,3 +1,4 @@
+#include "runtime/pad_script.h"
 #include "runtime/cafe_shared_path.h"
 #include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
@@ -1486,6 +1487,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
+        pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,
