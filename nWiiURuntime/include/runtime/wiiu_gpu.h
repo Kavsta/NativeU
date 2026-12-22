@@ -52,6 +52,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include "runtime/uniform_range.h"
 #include <tuple>
 #include <vector>
 
@@ -1067,9 +1068,9 @@ public:
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()};
         rec.index_offset = stage(index_bytes);
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform(vertex_uniforms),
+        subs_.push_back({stage_uniform(vertex_uniforms, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance});
         rec.sub_count = 1;
         rec.has_vertex_uniform = true;
@@ -1118,7 +1119,7 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(quad_indices.data()),
             sizeof(quad_indices)});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
                                               base_vertex_uniforms.end());
@@ -1131,7 +1132,7 @@ public:
                           rect[vertex].varying.end(),
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
-            subs_.push_back({stage_uniform(vertex_uniforms),
+            subs_.push_back({stage_uniform(vertex_uniforms, 0),
                              static_cast<uint32_t>(quad_indices.size()), extras.first_instance});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
@@ -1285,9 +1286,9 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1328,7 +1329,7 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(quad_indices.data()),
             sizeof(quad_indices)});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
                                               base_vertex_uniforms.end());
@@ -1341,7 +1342,7 @@ public:
                           rect[vertex].varying.end(),
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
-            subs_.push_back({stage_uniform(vertex_uniforms),
+            subs_.push_back({stage_uniform(vertex_uniforms, 0),
                              static_cast<uint32_t>(quad_indices.size()), extras.first_instance, query_});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
@@ -1567,6 +1568,9 @@ public:
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
                 if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
+                    const unirange::PushScope range_scope(uniforms_[rec.fragment_uniform].holes,
+                                                          uniforms_[rec.fragment_uniform].nholes,
+                                                          uni_size(rec.fragment_uniform));
                     SDL_PushGPUFragmentUniformData(
                         command, 0, uni_bytes(rec.fragment_uniform),
                         uni_size(rec.fragment_uniform));
@@ -1574,6 +1578,9 @@ public:
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
                     if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
+                        const unirange::PushScope range_scope(uniforms_[sub.uniform].holes,
+                                                              uniforms_[sub.uniform].nholes,
+                                                              uni_size(sub.uniform));
                         SDL_PushGPUVertexUniformData(command, 0,
                                                      uni_bytes(sub.uniform),
                                                      uni_size(sub.uniform));
@@ -2388,6 +2395,8 @@ private:
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
         uint32_t bytes{};
+        const unirange::Hole* holes{nullptr};  // unisize: unread byte ranges of the image (renderer-owned storage)
+        uint32_t nholes{0};
     };
 
     using Clock = std::chrono::steady_clock;
@@ -2566,11 +2575,18 @@ private:
                 }
                 SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
             }
-            SDL_PushGPUFragmentUniformData(
-                command, 0, uniform_data(rec.fragment_uniform),
-                uniform_size(rec.fragment_uniform));
+            {
+                const unirange::PushScope range_scope(slots[rec.fragment_uniform].holes,
+                                                      slots[rec.fragment_uniform].nholes,
+                                                      uniform_size(rec.fragment_uniform));
+                SDL_PushGPUFragmentUniformData(
+                    command, 0, uniform_data(rec.fragment_uniform),
+                    uniform_size(rec.fragment_uniform));
+            }
             for (uint32_t i = 0; i < rec.sub_count; ++i) {
                 const auto& sub = subs[rec.sub_first + i];
+                const unirange::PushScope range_scope(slots[sub.uniform].holes, slots[sub.uniform].nholes,
+                                                      uniform_size(sub.uniform));
                 SDL_PushGPUVertexUniformData(command, 0,
                                              uniform_data(sub.uniform),
                                              uniform_size(sub.uniform));
@@ -2637,18 +2653,35 @@ private:
 
     // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
     // just before for that stage reuses its slot (the push is then skipped).
-    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d) {
-        if (!uniform_direct_) return stage_uniform(words);
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d, int stage = -1) {
+        if (!uniform_direct_) return stage_uniform(words, stage);
         return d.pick(words, uniform_words_, uniforms_,
                       [this](std::span<const uint32_t> w) { return stage_uniform(w); });
     }
-    uint32_t stage_uniform(std::span<const uint32_t> words) {
+    uint32_t stage_uniform(std::span<const uint32_t> words, int stage = -1) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
         uniform_words_.insert(uniform_words_.end(), words.begin(), words.end());
         uniforms_.push_back({first,
                              static_cast<uint32_t>(words.size_bytes())});
+        // unisize NWIIU_UNIFORM_RANGE: the renderer announced the c[] vectors this stage's shader never reads,
+        // for exactly this image (pointer + size); dedupe by image bytes is off in that mode.
+        if (stage >= 0 && stage < 2 && !uniform_direct_ && pend_holes_[stage].n != 0 &&
+            pend_holes_[stage].data == words.data() && pend_holes_[stage].bytes == words.size_bytes()) {
+            uniforms_.back().holes = pend_holes_[stage].holes;
+            uniforms_.back().nholes = pend_holes_[stage].n;
+        }
         return static_cast<uint32_t>(uniforms_.size() - 1);
     }
+    // unisize NWIIU_UNIFORM_RANGE: set by the renderer right before gpu draw()/draw_rects() for the image it
+    // passes (stage 0 vertex, 1 fragment); clear_holes() right after.
+public:
+    void set_holes(int stage, const void* data, uint32_t bytes, const unirange::Hole* h, uint32_t n) {
+        if (stage >= 0 && stage < 2) pend_holes_[stage] = {data, bytes, h, n};
+    }
+    void clear_holes() { pend_holes_[0] = {}; pend_holes_[1] = {}; }
+private:
+    struct PendHoles { const void* data{nullptr}; uint32_t bytes{0}; const unirange::Hole* holes{nullptr}; uint32_t n{0}; };
+    PendHoles pend_holes_[2];
     const void* uni_bytes(uint32_t slot) const {
         return uniform_words_.data() + uniforms_[slot].first;
     }

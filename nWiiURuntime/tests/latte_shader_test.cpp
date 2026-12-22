@@ -1,9 +1,12 @@
 #include <array>
+#include <bitset>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
+#include "runtime/uniform_range.h"
 #include "test_support.h"
 
 #include <cstdint>
@@ -522,6 +525,38 @@ void test_reached_alu_nop_continues_to_program_end() {
     test::require(result.vertex_glsl.find("gl_Position") != std::string::npos &&
                       result.vertex_spirv.front() == 0x07230203u,
                   "reached ALU NOP preserves later exports and compiles");
+}
+
+// unisize: the c[] extent read off real translator SPIR-V equals the c[N] indices in the GLSL text.
+void test_uniform_range_extent_matches_glsl() {
+    const auto vs = arithmetic_vertex_program();
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    const auto ext = nwii::runtime::unirange::scan_c_extent(result.vertex_spirv, 1);
+    test::require(ext.valid, "unirange: real vertex SPIR-V recognised");
+    std::bitset<256> from_glsl;
+    const std::string& g = result.vertex_glsl;
+    for (size_t at = g.find("c["); at != std::string::npos; at = g.find("c[", at + 2)) {
+        if (at > 0 && (std::isalnum(static_cast<unsigned char>(g[at - 1])) || g[at - 1] == '_')) continue;
+        if (at >= 5 && g.compare(at - 5, 5, "vec4 ") == 0) continue;  // the declaration c[256]
+        size_t e = at + 2;
+        uint32_t v = 0;
+        bool digits = false;
+        while (e < g.size() && std::isdigit(static_cast<unsigned char>(g[e]))) { v = v * 10 + (g[e] - '0'); ++e; digits = true; }
+        test::require(digits && e < g.size() && g[e] == ']', "unirange: arithmetic program indexes c[] with constants");
+        from_glsl.set(v);
+    }
+    test::require(from_glsl.any(), "unirange: program reads c[]");
+    test::require(ext.used == from_glsl, "unirange: SPIR-V extent equals the c[N] reads of the GLSL");
+    const auto fext = nwii::runtime::unirange::scan_c_extent(result.fragment_spirv, 3);
+    test::require(fext.valid, "unirange: real fragment SPIR-V recognised");
+    // holes of the used set, then wrong set id => unknown
+    for (const auto& h : ext.holes())
+        for (uint32_t v = h.off / 16; v < (h.off + h.len) / 16; ++v)
+            test::require(!from_glsl[v], "unirange: no hole covers a read vector");
+    test::require(!nwii::runtime::unirange::scan_c_extent(result.vertex_spirv, 3).valid, "unirange: wrong set = unknown");
 }
 
 void test_reached_title_arithmetic_and_fetch4_translate() {
@@ -2139,6 +2174,7 @@ int main() {
     test_dot_modifiers_gate();
     test_ps_debug_in_gate();
     test_pos_invariant_gate();
+    test_uniform_range_extent_matches_glsl();
     test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();

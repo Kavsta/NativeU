@@ -103,6 +103,13 @@ static void test_bytes() {
     require(!b.same_as_last(7, 0, a, 8) && !b.same_as_last(0, 9, a, 8), "bad index never equal");
     b.record(0, 0, c, 8);
     require(!b.same_as_last(0, 0, a, 8) && b.same_as_last(0, 0, c, 8), "record replaces");
+    // unisize: a push copied with a hole set only matches a later push with the same hole set
+    b.record(0, 2, a, 8, 0x1000);
+    require(b.same_as_last(0, 2, a, 8, 0x1000), "same bytes + same hole set");
+    require(!b.same_as_last(0, 2, a, 8, 0x2000), "other hole set is a different push");
+    require(!b.same_as_last(0, 2, a, 8), "full push after a holed one is a different push");
+    b.record(0, 2, a, 8);
+    require(!b.same_as_last(0, 2, a, 8, 0x1000) && b.same_as_last(0, 2, a, 8), "holed push after a full one differs");
     b.reset();
     require(!b.same_as_last(0, 0, c, 8), "reset");
     require(zero_fill_to(20, 256, false) == 256 && zero_fill_to(20, 256, true) == 32 && zero_fill_to(256, 256, true) == 256 &&

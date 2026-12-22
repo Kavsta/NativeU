@@ -105,18 +105,19 @@ public:
             for (auto& e : s) e.valid = false;
     }
     // True when `data[0..len)` equals the previous recorded push of this binding (the push may be dropped).
-    bool same_as_last(uint32_t stage, uint32_t slot, const void* data, uint32_t len) const {
+    bool same_as_last(uint32_t stage, uint32_t slot, const void* data, uint32_t len, uintptr_t tag = 0) const {
         if (stage >= 3 || slot >= 4) return false;
         const auto& e = slot_[stage][slot];
-        return e.valid && e.len == len && std::memcmp(e.bytes.data(), data, len) == 0;
+        return e.valid && e.len == len && e.tag == tag && std::memcmp(e.bytes.data(), data, len) == 0;
     }
     // Call after the push actually succeeded (a failed push leaves the old binding bound).
-    void record(uint32_t stage, uint32_t slot, const void* data, uint32_t len) {
+    void record(uint32_t stage, uint32_t slot, const void* data, uint32_t len, uintptr_t tag = 0) {
         if (stage >= 3 || slot >= 4) return;
         auto& e = slot_[stage][slot];
         e.bytes.resize(len);
         std::memcpy(e.bytes.data(), data, len);
         e.len = len;
+        e.tag = tag;  // unisize: identity of the hole set the push was copied with (0 = full copy)
         e.valid = true;
     }
     // A binding rewritten some other way (never today); forget it.
@@ -125,7 +126,7 @@ public:
     }
 
 private:
-    struct Entry { bool valid{false}; uint32_t len{0}; std::vector<uint8_t> bytes; };
+    struct Entry { bool valid{false}; uint32_t len{0}; uintptr_t tag{0}; std::vector<uint8_t> bytes; };
     Entry slot_[3][4];
 };
 

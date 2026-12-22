@@ -26,6 +26,7 @@
 #define NX_DK_COUNT_MACROS
 #include "nx/dk_count.h"
 #include "nx/bind_shadow.h"
+#include "runtime/uniform_range.h"
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -430,7 +431,14 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
     // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
     // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
-    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length)) {
+    // unisize NWIIU_UNIFORM_RANGE: the renderer named c[] vectors this shader never reads: they are not copied
+    // (the ring keeps stale bytes there; the bound size stays the full image). The byte shadow is tagged with the
+    // hole set: a push is dropped only when bytes AND hole set equal the previous one (same bytes outside the
+    // holes were copied then).
+    const auto& holes = nwii::runtime::unirange::tl_push_holes();
+    const bool holed = stage < 2 && holes.n != 0;
+    const uintptr_t hole_tag = holed ? reinterpret_cast<uintptr_t>(holes.holes) : 0;
+    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length, hole_tag)) {
         auto& c = nwii::nx::dkcount::counters();
         c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
         c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
@@ -449,10 +457,16 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
         cb->uniform_mem.push_back(a);
     }
     const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
-    std::memcpy(chunk.cpu() + cb->uniform_cursor, data, length);
+    if (holed) {
+        const uint32_t copied = nwii::runtime::unirange::copy_skipping(
+            chunk.cpu() + cb->uniform_cursor, static_cast<const uint8_t*>(data), length, holes.holes, holes.n);
+        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(length - copied, std::memory_order_relaxed);
+    } else {
+        std::memcpy(chunk.cpu() + cb->uniform_cursor, data, length);
+    }
     const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip);
     if (zero_to > length) std::memset(chunk.cpu() + cb->uniform_cursor + length, 0, zero_to - length);
-    if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
+    if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length, hole_tag);
     auto& u = cb->ubo[stage][slot];
     u.set = true;
     u.addr = chunk.gpu() + cb->uniform_cursor;

@@ -31,6 +31,7 @@
 #include "runtime/cp_prof.h"
 #include "runtime/so_batch.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/uniform_range.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -3452,6 +3453,39 @@ private:
             std::fprintf(stderr, "GPU texture refresh failed image=%08X: %s\n",
                          value.image, error.what());
         }
+    }
+    // unisize NWIIU_UNIFORM_RANGE: c[] vectors the pair's shaders never read (SPIR-V scan, memoised per
+    // translation content key; unknown or a key collision = no holes). Storage is never erased: queued uniform
+    // slots point into it.
+    struct UniformHoleEntry {
+        size_t vs_words{}, fs_words{};
+        std::vector<unirange::Hole> vs, fs;
+    };
+    struct KeyHash {
+        size_t operator()(const std::array<uint64_t, 2>& k) const { return size_t(k[0] * 0x9E3779B97F4A7C15ull ^ k[1]); }
+    };
+    std::unordered_map<std::array<uint64_t, 2>, UniformHoleEntry, KeyHash> uniform_holes_;
+    void announce_uniform_holes(const LatteTranslation& t, const std::vector<uint32_t>& vs_image,
+                                const std::vector<uint32_t>& ps_image) {
+        if (!unirange::enabled() || !gpu_ || uniform_direct_mode_ != unidirect::Mode::Off) return;
+        gpu_->clear_holes();
+        if (t.cache_key[0] == 0 && t.cache_key[1] == 0) return;
+        auto it = uniform_holes_.find(t.cache_key);
+        if (it == uniform_holes_.end()) {
+            UniformHoleEntry e;
+            e.vs_words = t.vertex_spirv.size();
+            e.fs_words = t.fragment_spirv.size();
+            e.vs = unirange::scan_c_extent(t.vertex_spirv, 1).holes();
+            e.fs = unirange::scan_c_extent(t.fragment_spirv, 3).holes();
+            it = uniform_holes_.emplace(t.cache_key, std::move(e)).first;
+        }
+        const auto& e = it->second;
+        if (e.vs_words != t.vertex_spirv.size() || e.fs_words != t.fragment_spirv.size()) return;  // lean/collision
+        // images shorter than the c[] bank are not the known layout
+        if (!e.vs.empty() && vs_image.size() >= 1024)
+            gpu_->set_holes(0, vs_image.data(), uint32_t(vs_image.size() * 4), e.vs.data(), uint32_t(e.vs.size()));
+        if (!e.fs.empty() && ps_image.size() >= 1024)
+            gpu_->set_holes(1, ps_image.data(), uint32_t(ps_image.size() * 4), e.fs.data(), uint32_t(e.fs.size()));
     }
     std::vector<uint32_t> gpu_uniforms(
         std::span<const uint32_t> registers,
@@ -6887,9 +6921,11 @@ private:
                              source_indices.size(), rects->size());
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            announce_uniform_holes(translated, vertex_uniforms, pixel_uniforms);
             gpu_->draw_rects(pipeline_key, translated, pass_output, streams, *rects,
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
+            if (unirange::enabled()) gpu_->clear_holes();
         } else {
             std::span<const WiiUGpu::VertexStream> streams_use = streams;
             std::span<const uint32_t> indices_use = indices;
@@ -6929,9 +6965,11 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
+            announce_uniform_holes(translated, vertex_uniforms, pixel_uniforms);
             gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
+            if (unirange::enabled()) gpu_->clear_holes();
             // Miss path: build the record from what was just drawn (admitted
             // digests only; every stream came through the vertex cache).
             if (prep_build && range_mode && !streams.empty() &&
@@ -9081,6 +9119,14 @@ private:
                     ms = {};
                 }
             }
+        }
+        if (swap_count_ % 150 == 0 && unirange::stats_on()) {
+            auto& c = unirange::counters();
+            const uint64_t n = c.pushes.exchange(0), img = c.image_bytes.exchange(0), hole = c.hole_bytes.exchange(0),
+                           rp = c.range_pushes.exchange(0);
+            framelog::print("UNIFORM-RANGE swap=%llu pushes=%llu range_pushes=%llu image_B/push=%llu read_B/push=%llu\n",
+                            static_cast<unsigned long long>(swap_count_), (unsigned long long)n, (unsigned long long)rp,
+                            (unsigned long long)(n ? img / n : 0), (unsigned long long)(n ? (img - hole) / n : 0));
         }
         if (swap_count_ % 150 == 0 && uniform_direct_mode_ != unidirect::Mode::Off && gpu_) {
             const auto u = gpu_->uniform_direct_stats();
