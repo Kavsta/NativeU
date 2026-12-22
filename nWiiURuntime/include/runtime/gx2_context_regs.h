@@ -33,6 +33,13 @@ namespace nwii::runtime::gx2ctx {
 inline bool enabled_from(const char* v) {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
+// NWIIU_CONTEXT_REGS=2 also shadows the render-target bindings (CB_COLORn /
+// DB_DEPTH registers are context registers on Latte, so GX2SetContextState
+// restores them: Yoshi's Woolly World clears each MRT slot through slot 0 in
+// the NULL context and relies on the switch back to restore slot 0).
+inline bool targets_from(const char* v) {
+    return v != nullptr && v[0] == '2';
+}
 
 struct Regs {
     Gx2ScalarState<13> depth_stencil;
@@ -56,19 +63,32 @@ struct Regs {
     uint32_t vertex_shader{};
     uint32_t pixel_shader{};
     uint32_t fetch_shader{};
+    bool has_targets{};
+    std::array<Gx2ScalarState<2>, 8> color_buffers{};
+    uint32_t depth_buffer_address{};
     bool operator==(const Regs&) const = default;
 };
 
-inline Regs capture(const Gx2State& s) {
-    return {s.depth_stencil, s.stencil_mask, s.polygon_control, s.color_control,
-            s.blend_controls, s.polygon_offset, s.stencil_mask_reg, s.blend_constant,
-            s.alpha_test, s.cb_blend0_control, s.cb_blend_words, s.cb_blend_set,
-            s.cb_color_control, s.cb_target_mask, s.target_channel_masks, s.alpha_to_mask,
-            s.viewport, s.scissor, s.vertex_shader_address, s.pixel_shader_address,
-            s.fetch_shader_address};
+inline Regs capture(const Gx2State& s, bool targets = false) {
+    Regs r{s.depth_stencil, s.stencil_mask, s.polygon_control, s.color_control,
+           s.blend_controls, s.polygon_offset, s.stencil_mask_reg, s.blend_constant,
+           s.alpha_test, s.cb_blend0_control, s.cb_blend_words, s.cb_blend_set,
+           s.cb_color_control, s.cb_target_mask, s.target_channel_masks, s.alpha_to_mask,
+           s.viewport, s.scissor, s.vertex_shader_address, s.pixel_shader_address,
+           s.fetch_shader_address};
+    if (targets) {
+        r.has_targets = true;
+        r.color_buffers = s.color_buffers;
+        r.depth_buffer_address = s.depth_buffer_address;
+    }
+    return r;
 }
 
 inline void restore(Gx2State& s, const Regs& r) {
+    if (r.has_targets) {
+        s.color_buffers = r.color_buffers;
+        s.depth_buffer_address = r.depth_buffer_address;
+    }
     s.depth_stencil = r.depth_stencil;
     s.stencil_mask = r.stencil_mask;
     s.polygon_control = r.polygon_control;
@@ -104,10 +124,11 @@ class Shadow {
 public:
     // GX2SetupContextStateEx(ctx): ctx becomes current (its contents are the
     // default state the caller just applied; captured when it is left).
+    void set_targets(bool on) { targets_ = on; }
     void setup(uint32_t ctx, const Gx2State& s) {
         leave(s);
         current_ = ctx;
-        saved_[ctx] = capture(s);
+        saved_[ctx] = capture(s, targets_);
     }
     // GX2SetContextState(ctx): returns true if `s` was reloaded from ctx.
     bool activate(uint32_t ctx, Gx2State& s) {
@@ -129,9 +150,10 @@ public:
 private:
     void leave(const Gx2State& s) {
         if (current_ != 0) {
-            saved_[current_] = capture(s);
+            saved_[current_] = capture(s, targets_);
         }
     }
+    bool targets_{};
     uint32_t current_{};
     std::map<uint32_t, Regs> saved_;
 };

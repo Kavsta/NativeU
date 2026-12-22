@@ -57,6 +57,13 @@ struct LatteUniformBlockRef {
 // block get the first kLatteFetchBlockVectors vec4 of that block copied into
 // the uniform buffer (GLSL fbN[]), after c[] and b[].
 constexpr uint32_t kLatteFetchBlockVectors = 1536;
+// A shader that fetches from several blocks splits the same budget (the
+// stage's uniform buffer must stay under SDL_GPU's 32 KiB push size):
+// 1 block = 1536 vectors, 2 = 768 each, 3 = 512 each.
+constexpr uint32_t latte_fetch_block_vectors(size_t blocks) {
+    return blocks <= 1 ? kLatteFetchBlockVectors
+                       : kLatteFetchBlockVectors / static_cast<uint32_t>(blocks);
+}
 
 struct LatteTranslation {
     std::vector<uint32_t> vertex_spirv;
@@ -86,6 +93,32 @@ struct LatteStage {
     std::vector<uint32_t> fetch_blocks;
     std::string glsl;  // diagnostics / tests
 };
+
+// Stream-out (transform feedback, GX2SetStreamOutEnable): a vertex shader's
+// MEM_STREAM0..3_WRITE exports are run as a compute shader, one invocation per
+// vertex (Cemu: LatteStreamout + the decompiler's sb[] writes). Bindings
+// (SDL_GPU compute convention): set 0 binding 0 = readonly `vec4 soIn[]`
+// holding, per vertex, one vec4 per vertex input in `vertex_inputs` order
+// (the renderer's decoded vertex streams, padded to 4 components); set 1
+// binding 0 = `uint soOut[]`; set 2 binding 0 = the graphics VsRegs words;
+// set 2 binding 1 = uvec4 so (vertex count, inputs per vertex, first vertex),
+// uvec4 soBaseIn (per buffer: first dword in soOut), uvec4 soStride (per
+// buffer: dwords per vertex). Dwords are the raw 32-bit register values, as
+// the GPU writes them (little endian in guest memory).
+inline constexpr uint32_t kLatteStreamOutGroup = 64;
+struct LatteStreamOutProgram {
+    std::vector<uint32_t> spirv;
+    std::string glsl;
+    uint32_t write_mask{};  // bit b: MEM_STREAMb_WRITE present
+    std::vector<uint32_t> sampler_slots;
+    std::vector<LatteUniformBlockRef> uniform_blocks;
+    std::vector<uint32_t> fetch_blocks;
+};
+// Bit b set when the vertex program has a MEM_STREAMb_WRITE CF instruction.
+uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program);
+LatteStreamOutProgram translate_streamout_compute(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs);
 
 // Fetch-shader inputs that survive the VS semantic table filter (parse_fetch +
 // erase). Throws like translate_latte on a malformed fetch program.
@@ -240,6 +273,18 @@ bool latte_alpha_test_enabled();
 inline constexpr uint32_t kLatteKcacheRelWindow = 32;
 bool latte_kcache_rel_enabled();
 void latte_set_kcache_rel_for_test(int value);  // -1 = follow the env gate
+
+// yoshiroll2 NWIIU_FETCH_CLAUSES=1 (default off; yoshi row 1): a fetch shader with more than
+// 16 attributes holds one VTX clause per 16 fetches (GX2InitFetchShaderEx: VTX, VTX, ...,
+// RETURN). Without the gate only the first clause is read (legacy: attributes 17+ are lost,
+// e.g. a stream-out pass whose 8th blend key never loads). With it every VTX clause up to
+// RETURN is read. The shader-cache content key is salted only for fetch shaders with more
+// than one clause, so every other cached translation keeps its key.
+bool latte_fetch_clauses_enabled();
+void latte_set_fetch_clauses_for_test(int value);  // -1 = follow the env gate
+// Number of VTX clauses before RETURN (0 for an attribute-less fetch shader; 1 when the
+// program cannot be walked further). Pure; independent of the gate.
+uint32_t latte_fetch_clause_count(std::span<const uint8_t> fetch_program);
 
 // pm-silhouette NWIIU_DISCARD_FRAGDEPTH=1 (default off, salted): pixel shaders
 // that can discard (alpha test or KILL*) and do not export depth write

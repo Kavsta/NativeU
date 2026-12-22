@@ -96,104 +96,108 @@ public:
     uint64_t resident_bytes() const;
     // Hot paths are inline: the module is built without LTO, so an
     // out-of-line call here would defeat the point of the flat mapping.
+    // nxspeed (A64 fast path): the attribute test comes first and the flat-mapping test only on its miss
+    // (flat_base_ is set only for external callback hosts, whose fast_attr_ is the all-zero table, so the
+    // order cannot change a result). Multi-byte accesses test one "span" bit = this page and the next are
+    // both fast, which makes the in-page offset test unnecessary; without it (last fast page of a run) the
+    // old offset test is the second chance. Saves the flat load/branch and and/cmp/branch per access.
+    template <class T>
+    bool fast_ok(uint32_t address, uint8_t one, uint8_t span) const {
+        const uint8_t attr = fast_attr_[address >> 12];
+        return (attr & span) || ((attr & one) && (address & (kPageSize - 1)) <= kPageSize - sizeof(T));
+    }
     uint8_t read8(uint32_t address, uint32_t pc) const {
+        if (fast_attr_[address >> 12] & kFastRead) [[likely]]
+            return (fast_attr_ + kAttrBytes)[address];
         if (flat_base_ != nullptr)
             return flat_base_[address];
-        if (fast_attr_[address >> 12] & kFastRead)
-            return (fast_attr_ + kAttrBytes)[address];
         return read8_slow(address, pc);
     }
     uint16_t read16(uint32_t address, uint32_t pc) const {
+        if (fast_ok<uint16_t>(address, kFastRead, kSpanRead)) [[likely]] {
+            uint16_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return NWII_BSWAP16(raw);
+        }
         if (flat_base_ != nullptr) {
             uint16_t raw;
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
-            return NWII_BSWAP16(raw);
-        }
-        if ((fast_attr_[address >> 12] & kFastRead) &&
-            (address & (kPageSize - 1)) <= kPageSize - 2) {
-            uint16_t raw;
-            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
             return NWII_BSWAP16(raw);
         }
         return read16_slow(address, pc);
     }
     uint32_t read32(uint32_t address, uint32_t pc) const {
+        if (fast_ok<uint32_t>(address, kFastRead, kSpanRead)) [[likely]] {
+            uint32_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return NWII_BSWAP32(raw);
+        }
         if (flat_base_ != nullptr) {
             uint32_t raw;
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
-            return NWII_BSWAP32(raw);
-        }
-        if ((fast_attr_[address >> 12] & kFastRead) &&
-            (address & (kPageSize - 1)) <= kPageSize - 4) {
-            uint32_t raw;
-            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
             return NWII_BSWAP32(raw);
         }
         return read32_slow(address, pc);
     }
     uint64_t read64(uint32_t address, uint32_t pc) const {
+        if (fast_ok<uint64_t>(address, kFastRead, kSpanRead)) [[likely]] {
+            uint64_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return NWII_BSWAP64(raw);
+        }
         if (flat_base_ != nullptr) {
             uint64_t raw;
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
             return NWII_BSWAP64(raw);
         }
-        if ((fast_attr_[address >> 12] & kFastRead) &&
-            (address & (kPageSize - 1)) <= kPageSize - 8) {
-            uint64_t raw;
-            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
-            return NWII_BSWAP64(raw);
-        }
         return read64_slow(address, pc);
     }
     void write8(uint32_t address, uint8_t value, uint32_t pc) {
-        if (flat_base_ != nullptr) {
-            mutable_flat()[address] = value;
+        if (fast_attr_[address >> 12] & kFastWrite) [[likely]] {
+            (fast_attr_ + kAttrBytes)[address] = value;
             return;
         }
-        if (fast_attr_[address >> 12] & kFastWrite) {
-            (fast_attr_ + kAttrBytes)[address] = value;
+        if (flat_base_ != nullptr) {
+            mutable_flat()[address] = value;
             return;
         }
         write8_slow(address, value, pc);
     }
     void write16(uint32_t address, uint16_t value, uint32_t pc) {
+        if (fast_ok<uint16_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
+            const uint16_t raw = NWII_BSWAP16(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         if (flat_base_ != nullptr) {
             const uint16_t raw = NWII_BSWAP16(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
-            return;
-        }
-        if ((fast_attr_[address >> 12] & kFastWrite) &&
-            (address & (kPageSize - 1)) <= kPageSize - 2) {
-            const uint16_t raw = NWII_BSWAP16(value);
-            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
             return;
         }
         write16_slow(address, value, pc);
     }
     void write32(uint32_t address, uint32_t value, uint32_t pc) {
+        if (fast_ok<uint32_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
+            const uint32_t raw = NWII_BSWAP32(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         if (flat_base_ != nullptr) {
             const uint32_t raw = NWII_BSWAP32(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
-            return;
-        }
-        if ((fast_attr_[address >> 12] & kFastWrite) &&
-            (address & (kPageSize - 1)) <= kPageSize - 4) {
-            const uint32_t raw = NWII_BSWAP32(value);
-            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
             return;
         }
         write32_slow(address, value, pc);
     }
     void write64(uint32_t address, uint64_t value, uint32_t pc) {
+        if (fast_ok<uint64_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
+            const uint64_t raw = NWII_BSWAP64(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         if (flat_base_ != nullptr) {
             const uint64_t raw = NWII_BSWAP64(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
-            return;
-        }
-        if ((fast_attr_[address >> 12] & kFastWrite) &&
-            (address & (kPageSize - 1)) <= kPageSize - 8) {
-            const uint64_t raw = NWII_BSWAP64(value);
-            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
             return;
         }
         write64_slow(address, value, pc);
@@ -363,6 +367,10 @@ private:
     static constexpr uint8_t kFastRead = 1;
     static constexpr uint8_t kFastWrite = 2;
     static constexpr uint8_t kTouched = 4;
+    // nxspeed: page and the next page both carry kFastRead / kFastWrite (touch_page keeps them, the partial-map
+    // clear drops them with the page bits). 8 = kFastExecute (memory.cpp).
+    static constexpr uint8_t kSpanRead = 0x10;
+    static constexpr uint8_t kSpanWrite = 0x20;
 
     bool arena_active() const { return arena_ != nullptr; }
     void touch_page(uint32_t page_index);

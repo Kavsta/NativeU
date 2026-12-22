@@ -1281,6 +1281,20 @@ void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
                      destination_swizzle, destination_pitch);
     }
 
+    // A multisampled surface that is not GPU-resident (the renderer copies
+    // resident ones on the GPU before reaching here) holds nothing the
+    // renderer drew: it draws AA targets single-sampled on the host. There is
+    // no meaningful guest-memory resolve/copy, so skip it instead of faulting.
+    if (source_aa != 0 || destination_aa != 0) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::fprintf(stderr,
+                         "GX2-COPYSURFACE skipped: multisampled guest copy "
+                         "src=%08X aa=%u dst=%08X aa=%u\n",
+                         source, source_aa, destination, destination_aa);
+        }
+        return;
+    }
     const auto supported_mode = supported_surface_mode;
     if (args[0] != 0 || args[1] != 0 || args[2] != 0 ||
         args[3] != 0 || bytes_per_element == 0 ||
@@ -1845,7 +1859,25 @@ void init_sampler_border_type(GuestMemory& memory, CPUContext& cpu) {
     write_be32(memory, sampler + 0x00, word0, pc);
 }
 
-Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
+// GX2Init attribute value for id, or nullopt (list ends at id 0).
+std::optional<uint32_t> init_attribute(GuestMemory& memory, uint32_t attributes,
+                                       uint32_t wanted, uint32_t pc) {
+    for (uint32_t cursor = attributes; cursor != 0; cursor += 8) {
+        const auto id = memory.read32(cursor, pc);
+        if (id == 0) {
+            break;
+        }
+        if (id == wanted) {
+            return memory.read32(cursor + 4, pc);
+        }
+    }
+    return std::nullopt;
+}
+
+// fallback_pool: command buffer pool allocated for a list without
+// GX2_INIT_CMD_BUF_BASE (Cemu GX2Init_commandBufferPool).
+Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc,
+                    uint32_t fallback_pool = 0) {
     Gx2State pending;
     pending.command_buffer_size = kDefaultCommandBufferSize;
     pending.app_io_stack_size = kDefaultAppIoStackSize;
@@ -1884,6 +1916,9 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
         cursor += 8;
     }
 
+    if (pending.command_buffer_base == 0) {
+        pending.command_buffer_base = fallback_pool;
+    }
     if (pending.command_buffer_size < kMinimumCommandBufferSize) {
         pending.command_buffer_size = kMinimumCommandBufferSize;
     }
@@ -2006,6 +2041,37 @@ bool Gx2Runtime::copy_scan_buffer(uint32_t target,
             0);
     }
     return true;
+}
+
+
+// NWIIU_CB_TRACE=<swap>: render-target binding calls of that swap (diag).
+static bool cb_trace_on(uint64_t swap) {
+    static const long long want = [] {
+        const char* v = std::getenv("NWIIU_CB_TRACE");
+        return v != nullptr ? std::atoll(v) : -1LL;
+    }();
+    return want >= 0 && static_cast<long long>(swap) == want;
+}
+
+void Gx2Runtime::plan_stream_out(uint32_t count, uint32_t instances) {
+    auto& so = state_.stream_out;
+    so.draw_mask = 0;
+    if (!so.enabled || state_.vertex_shader_address == 0) return;
+    const uint32_t vs = state_.vertex_shader_address;
+    // GX2VertexShader: +0xD0 size, +0xD4 program, +0x110 usesStreamOut,
+    // +0x114 streamOutVertexStride[4], +0x124 GX2RBuffer (+0x0C ptr).
+    if (memory_.read32(vs + 0x110, 0) == 0) return;
+    uint32_t program = memory_.read32(vs + 0xD4, 0);
+    if (program == 0) program = memory_.read32(vs + 0x130, 0);
+    const uint32_t size = std::min<uint32_t>(memory_.read32(vs + 0xD0, 0), 0x40000u);
+    if (program == 0 || size == 0) return;
+    std::vector<uint8_t> bytes(size);
+    memory_.read_bytes(program, bytes, 0);
+    std::array<uint32_t, kGx2StreamOutBuffers> strides{};
+    for (uint32_t i = 0; i < kGx2StreamOutBuffers; ++i) {
+        strides[i] = memory_.read32(vs + 0x114 + 4 * i, 0);
+    }
+    gx2_stream_out_plan(so, latte_streamout_write_mask(bytes), strides, count, instances);
 }
 
 void Gx2Runtime::copy_color_buffer_to_scan(
@@ -2306,6 +2372,9 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         : name == "GX2SetPolygonControl"    ? 1
                                              : 0);
     display_list_payload_bytes_.push_back(
+        // stream-out: the GX2StreamOutBuffer (r4) as recorded; games build it
+        // on the stack (Yoshi's Woolly World)
+        stream_out_payload_command(name) ? kGx2StreamOutBufferSize :
         name == "GX2SetPixelTexture" ||
                 name == "GX2SetColorBuffer" ||
                 name == "GX2SetColorBufferRegs"
@@ -2341,6 +2410,7 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
             ? PayloadArg::uniforms_r5
         : name == "GX2CopySurface" ? PayloadArg::surface_pair_r3_r6
         : name == "GX2ConvertDepthBufferToTextureSurface" ? PayloadArg::depth_pair_r3_r4
+        : stream_out_payload_command(name) ? PayloadArg::r4
             : PayloadArg::r3);
     display_list_handler_names_.push_back(std::move(name));
     display_list_handlers_.push_back(std::move(handler));
@@ -2458,6 +2528,11 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
                          "VS-RECORD pc=%08X lr=%08X data=%08X "
                          "offset=%u count=%u\n",
                          cpu.pc, cpu.lr, cpu.gpr[5], cpu.gpr[3], cpu.gpr[4]);
+        }
+    } else if (payload_arg == PayloadArg::r4) {
+        if (cpu.gpr[4] != 0) {
+            data_source = cpu.gpr[4];
+            data_size = payload;
         }
     } else if (payload != 0 && cpu.gpr[3] != 0) {
         data_source = cpu.gpr[3];
@@ -3216,9 +3291,15 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const std::vector<std::string>* names;
         double threshold;
         static uint64_t cpu_ns() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+            // newlib on Horizon has no per-thread CPU clock; wall time is close enough for this diagnostic.
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+#else
             timespec ts{};
             clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
             return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#endif
         }
         static std::chrono::steady_clock::time_point now() {
             return std::chrono::steady_clock::now();
@@ -3438,6 +3519,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                         replay.gpr[6] = data_address + kCopySurfaceReplayStride;
                         break;
                     case PayloadArg::r3: replay.gpr[3] = data_address; break;
+                    case PayloadArg::r4: replay.gpr[4] = data_address; break;
                     }
                 }
                 const auto action = display_list_handlers_[command - 1](replay, memory_);
@@ -3465,6 +3547,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                         replay.gpr[6] = data_address + kCopySurfaceReplayStride;
                     } else if (indexed_draw_command(name)) {
                         replay.gpr[6] = data_address;
+                    } else if (stream_out_payload_command(name)) {
+                        replay.gpr[4] = data_address;
                     }
                     else if (name == "GX2SetVertexUniformReg" ||
                              name == "GX2SetPixelUniformReg") {
@@ -3788,6 +3872,7 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         "gx2", "GX2SetStreamOutEnable",
         [this](CPUContext& cpu, GuestMemory&) {
             state_.stream_out_enable = {true, integer_arguments<8>(cpu, memory_)};
+            state_.stream_out.enabled = (cpu.gpr[3] & 1u) != 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3879,6 +3964,16 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         [this](CPUContext& cpu, GuestMemory&) {
             state_.stream_out_buffer =
                 {true, integer_arguments<8>(cpu, memory_)};
+            const uint32_t index = cpu.gpr[3];
+            const uint32_t buffer = cpu.gpr[4];
+            if (index < kGx2StreamOutBuffers && buffer != 0) {
+                const auto desc = gx2_stream_out_buffer(
+                    memory_.read32(buffer, cpu.pc), memory_.read32(buffer + 4, cpu.pc),
+                    memory_.read32(buffer + 0x10, cpu.pc), memory_.read32(buffer + 0x14, cpu.pc),
+                    memory_.read32(buffer + 0x18, cpu.pc));
+                state_.stream_out.base[index] = desc.address;
+                state_.stream_out.size[index] = desc.size;
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3886,18 +3981,45 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         [this](CPUContext& cpu, GuestMemory&) {
             state_.stream_out_context =
                 {true, integer_arguments<8>(cpu, memory_)};
+            // mode 1 = start from the beginning; mode 0 keeps the offset (Cemu).
+            if (cpu.gpr[3] < kGx2StreamOutBuffers && cpu.gpr[5] != 0) {
+                state_.stream_out.offset[cpu.gpr[3]] = 0;
+            }
             return HleAction::return_to_lr;
         });
     // Cemu GX2_Streamout.cpp GX2SaveStreamOutContext emits a
     // STRMOUT_BUFFER_UPDATE packet that stores the write offset into the
-    // buffer's context; stream-out is state-only in this renderer (nothing
-    // writes through it), so the call is recorded like GX2SetStreamOutContext.
+    // buffer's context (GX2StreamOutBuffer +0x1C ctxPtr).
     runtime.register_handler(
         "gx2", "GX2SaveStreamOutContext",
         [this](CPUContext& cpu, GuestMemory&) {
             if (cpu.gpr[3] < 4) {  // GX2_MAX_STREAMOUT_BUFFERS
                 state_.stream_out_save =
                     {true, integer_arguments<8>(cpu, memory_)};
+                if (cpu.gpr[4] != 0) {
+                    const uint32_t ctx = memory_.read32(cpu.gpr[4] + 0x1C, cpu.pc);
+                    static uint32_t traced = 0;
+                    if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && traced < 16) {
+                        ++traced;
+                        std::fprintf(stderr, "STREAM-OUT save idx=%u buf=%08X lr=%08X words",
+                                     cpu.gpr[3], cpu.gpr[4], cpu.lr);
+                        for (uint32_t i = 0; i < 8; ++i)
+                            std::fprintf(stderr, " %08X", memory_.read32(cpu.gpr[4] + 4 * i, cpu.pc));
+                        std::fputc('\n', stderr);
+                    }
+                    if (ctx != 0) {
+                        try {
+                            memory_.write32(ctx, state_.stream_out.offset[cpu.gpr[3]], cpu.pc);
+                        } catch (const GuestFault&) {
+                            static bool noted = false;
+                            if (!noted) {
+                                noted = true;
+                                std::fprintf(stderr, "STREAM-OUT save: context %08X not writable, "
+                                             "offset not stored\n", ctx);
+                            }
+                        }
+                    }
+                }
             }
             return HleAction::return_to_lr;
         });
@@ -4215,15 +4337,40 @@ runtime.register_handler(
                                       MemoryAccess::read);
             }
             state_.context_state_address = cpu.gpr[3];
+            if (cb_trace_on(state_.swap_count))
+                std::fprintf(stderr, "CBT draw=%llu SetContextState ctx=%08X lr=%08X\n",
+                             static_cast<unsigned long long>(state_.draw_count), cpu.gpr[3], cpu.lr);
             // tphdgfx NWIIU_CONTEXT_REGS: reload the context's shadowed render state.
             if (context_regs_enabled()) {
+                context_shadow_.set_targets(context_regs_targets());
                 context_shadow_.activate(cpu.gpr[3], state_);
             }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2Init", [this](CPUContext& cpu, GuestMemory&) {
-            auto pending = parse_init(memory_, cpu.gpr[3], cpu.pc);
+            const uint32_t attributes = cpu.gpr[3];
+            const auto base = init_attribute(memory_, attributes, 1, cpu.pc);
+            if ((!base || *base == 0) && machine_ != nullptr) {
+                // No pool given: coreinit allocates 4 MB (or the given size)
+                // from the default heap, 0x100 aligned (Cemu GX2_Command.cpp).
+                const auto size = init_attribute(memory_, attributes, 2, cpu.pc);
+                // parse_init raises a small size to the minimum; allocate that much.
+                const uint32_t pool_size = std::max(
+                    size && *size != 0 ? *size : kDefaultCommandBufferSize,
+                    kMinimumCommandBufferSize);
+                return machine_->coreinit().allocate_default_heap(
+                    cpu, pool_size, 0x100,
+                    [this, attributes, pool_size](CPUContext& caller, uint32_t pool) {
+                        if (pool == 0) {
+                            throw GuestFault("GX2 command buffer pool allocation failed",
+                                             attributes, pool_size, caller.pc,
+                                             MemoryAccess::write);
+                        }
+                        state_ = parse_init(memory_, attributes, caller.pc, pool);
+                    });
+            }
+            auto pending = parse_init(memory_, attributes, cpu.pc);
             state_ = pending;
             return HleAction::return_to_lr;
         });
@@ -4757,13 +4904,15 @@ runtime.register_handler(
     const auto call_display_list = [this, apply_patched_shader_list](CPUContext& cpu, GuestMemory&) {
         memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                MemoryAccess::read);
-        if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
-            std::fprintf(stderr, "DLCALL address=%08X size=%u\n", cpu.gpr[3],
-                         cpu.gpr[4]);
-        }
         // Never cache misses. A patched list may change the recording table,
         // so replay resolves a miss again after applying patches.
         auto* list = find_list(cpu.gpr[3]);
+        if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
+            std::fprintf(stderr, "DLCALL address=%08X size=%u recorded=%u lr=%08X w0=%08X w1=%08X\n",
+                         cpu.gpr[3], cpu.gpr[4], list != nullptr ? 1u : 0u, cpu.lr,
+                         cpu.gpr[4] >= 8 ? memory_.read32(cpu.gpr[3], cpu.pc) : 0u,
+                         cpu.gpr[4] >= 8 ? memory_.read32(cpu.gpr[3] + 4, cpu.pc) : 0u);
+        }
         if (!list) {
             CPUContext issue = cpu;
             apply_patched_shader_list(issue);
@@ -4784,9 +4933,36 @@ runtime.register_handler(
                 CPUContext issue = cpu;
                 apply_patched_shader_list(issue);
             }
+            // NWIIU_DL_COPY_REPLAY=1: GX2CopyDisplayList copies the list's
+            // commands into the current command stream (Cemu GX2_Command.cpp),
+            // so a list we recorded from GX2 calls runs like GX2CallDisplayList.
+            static const bool copy_replay = [] {
+                const char* v = NWII_CACHED_GETENV("NWIIU_DL_COPY_REPLAY");
+                return v != nullptr && v[0] == '1';
+            }();
+            auto* list = copy_replay ? find_list(cpu.gpr[3]) : nullptr;
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
-                std::fprintf(stderr, "DLCOPY address=%08X size=%u\n",
-                             cpu.gpr[3], cpu.gpr[4]);
+                std::fprintf(stderr, "DLCOPY address=%08X size=%u recorded=%u recording=%u\n",
+                             cpu.gpr[3], cpu.gpr[4], list != nullptr ? 1u : 0u,
+                             current_display_list().active ? 1u : 0u);
+            }
+            if (list != nullptr) {
+                auto& recording = current_display_list();
+                if (recording.active) {
+                    // Copy into the list being recorded: its commands become
+                    // part of that list (snapshot now; the source buffer is
+                    // often scratch that is re-recorded right after).
+                    const uint32_t core =
+                        machine_ == nullptr ? 0 : machine_->current_core_id();
+                    auto& commands = recording_display_lists_[core];
+                    commands.insert(commands.end(), list->commands.begin(),
+                                    list->commands.end());
+                    recording.size += static_cast<uint32_t>(
+                        list->commands.size() * kDisplayListCommandTokenSize);
+                } else {
+                    ++stat_display_list_calls_;
+                    replay_display_list(cpu.gpr[3], cpu.gpr[4], cpu.pc, list);
+                }
             }
             return HleAction::return_to_lr;
         });
@@ -5471,8 +5647,15 @@ runtime.register_handler(
             // request validates only the exact range the guest asked to be
             // made coherent (0x100 alignment is an internal cache detail).
             if (size != 0xFFFFFFFFu && size != 0) {
-                memory_.validate_range(buffer, size, cpu.pc,
-                                       MemoryAccess::read);
+                // The GPU only syncs caches for the range; hardware (and Cemu)
+                // accept a range that is not mapped, e.g. a texture whose
+                // image pointer is still null. Nothing to make coherent then.
+                try {
+                    memory_.validate_range(buffer, size, cpu.pc,
+                                           MemoryAccess::read);
+                } catch (const GuestFault&) {
+                    return HleAction::return_to_lr;
+                }
             }
             const uint32_t aligned = (size == 0xFFFFFFFFu)
                                          ? size
@@ -5779,7 +5962,13 @@ runtime.register_handler(
                                 cpu.gpr[5], cpu.gpr[6]};
             ++state_.draw_count;
             if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
+            plan_stream_out(cpu.gpr[4], cpu.gpr[6]);
+            if (cb_trace_on(state_.swap_count))
+                std::fprintf(stderr, "CBT draw=%llu DrawEx mode=%u count=%u cb0=%08X lr=%08X\n",
+                             static_cast<unsigned long long>(state_.draw_count), cpu.gpr[3], cpu.gpr[4],
+                             state_.color_buffers[0].args[0], cpu.lr);
             notify(Gx2Event::draw);
+            gx2_stream_out_advance(state_.stream_out);
             return HleAction::return_to_lr;
         });
     for (const bool extended : {false, true}) {
@@ -5821,7 +6010,13 @@ runtime.register_handler(
                                     extended ? cpu.gpr[9] : 0u};
                 ++state_.draw_count;
                 if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
+                plan_stream_out(count, cpu.gpr[8]);
+                if (cb_trace_on(state_.swap_count))
+                    std::fprintf(stderr, "CBT draw=%llu DrawIndexed mode=%u count=%u cb0=%08X lr=%08X\n",
+                                 static_cast<unsigned long long>(state_.draw_count), cpu.gpr[3], count,
+                                 state_.color_buffers[0].args[0], cpu.lr);
                 notify(Gx2Event::draw);
+                gx2_stream_out_advance(state_.stream_out);
                 return HleAction::return_to_lr;
             });
     }
@@ -5924,7 +6119,9 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (depth_format == 0 || surface.aa != 0 || view_mip != 0 ||
+            // Multisampled targets keep per-pixel register sizes: the sample
+            // count only scales the image size (AddrLib numSamples).
+            if (depth_format == 0 || surface.aa > 3 || view_mip != 0 ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
                                  address, kDepthBufferSize, cpu.pc,
@@ -5940,7 +6137,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                bytes_per_element;
+                bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
@@ -5989,6 +6186,10 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], kDepthBufferSize, cpu.pc,
                                    MemoryAccess::read);
             state_.depth_buffer_address = cpu.gpr[3];
+            if (cb_trace_on(state_.swap_count))
+                std::fprintf(stderr, "CBT draw=%llu SetDepthBuffer desc=%08X image=%08X lr=%08X\n",
+                             static_cast<unsigned long long>(state_.draw_count), cpu.gpr[3],
+                             memory_.read32(cpu.gpr[3] + 0x24, cpu.pc), cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -6101,7 +6302,7 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (!format || surface.aa != 0 ||
+            if (!format || surface.aa > 3 ||
                 view_mip >= std::max(surface.mip_levels, 1u) ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",
@@ -6136,7 +6337,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                format->bytes_per_element;
+                format->bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",
@@ -6201,6 +6402,10 @@ runtime.register_handler(
             memory_.validate_range(address, kColorBufferSize, cpu.pc,
                                    MemoryAccess::read);
             state_.color_buffers[target] = {true, {address, target}};
+            if (cb_trace_on(state_.swap_count))
+                std::fprintf(stderr, "CBT draw=%llu SetColorBuffer t=%u desc=%08X image=%08X lr=%08X\n",
+                             static_cast<unsigned long long>(state_.draw_count), target, address,
+                             memory_.read32(address + 0x24, cpu.pc), cpu.lr);
             return HleAction::return_to_lr;
         };
     runtime.register_handler(
@@ -6420,6 +6625,7 @@ runtime.register_handler(
                            cpu.pc);
             }
             if (context_regs_enabled()) {
+                context_shadow_.set_targets(context_regs_targets());
                 context_shadow_.setup(address, state_);  // leave the old context first
                 state_ = pending;
                 context_shadow_.setup(address, state_);  // the new one holds the defaults
@@ -6839,6 +7045,7 @@ namespace nwii::runtime {
 
 // NWIIU_SWAP_PACE=1 enables wall-clock vblank pacing (default off);
 // NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.
+// NWIIU_HARVEST_UNPACED=1 (harvest only) forces unpaced over SWAP_PACE=1.
 // NWIIU_FPS_CAP=<n> additionally hard-caps the flip rate to n per second.
 SwapPacer* Gx2Runtime::resolve_pacer() {
     if (!pacer_resolved_ &&
@@ -6848,8 +7055,12 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
     }
     if (!pacer_resolved_) {
         pacer_resolved_ = true;
-        const char* on = NWII_CACHED_GETENV("NWIIU_SWAP_PACE");
-        if (on != nullptr && on[0] == '1') {
+        const char* harvest = NWII_CACHED_GETENV("NWIIU_HARVEST_UNPACED");
+        if (harvest != nullptr && harvest[0] == '1') {
+            std::fprintf(stderr, "HARVEST-UNPACED: swaps not paced (shader harvest only; game runs faster "
+                                 "than real time; never in a play profile)\n");
+        }
+        if (swap_pace_requested(NWII_CACHED_GETENV("NWIIU_SWAP_PACE"), harvest)) {
             double cap = 0.0;
             if (const char* c = NWII_CACHED_GETENV("NWIIU_FPS_CAP")) {
                 cap = std::atof(c);
@@ -6877,6 +7088,9 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                 SwapPacer::kNtscVblankNs, cap);
             const char* grace = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US");
             pacer_->set_vsync_grace_ns(parse_vsync_grace_ns(grace));
+            if (const char* gi = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_INTERVAL")) {
+                pacer_->set_grace_max_interval(static_cast<uint32_t>(std::strtoul(gi, nullptr, 10)));
+            }
             const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
             pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
             if (!grace && !phase)

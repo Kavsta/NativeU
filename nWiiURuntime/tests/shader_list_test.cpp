@@ -701,6 +701,48 @@ void S5_shipped_prewarm_data_consistent() {
 #endif
 }
 
+// Yoshi's Woolly World EU v16 ships the union of every harvested run (wp7 2026-12-20) with a tiered-prewarm
+// sidecar. Counts are pinned: a re-harvest (tools/yoshi_carry.sh) updates them with the files.
+void S7_yoshi_shipped_list_consistent() {
+#ifdef NWIIU_REPO_DIR
+    const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/yoshi-eu-v16";
+    std::vector<shcache::PipelineRecord> list;
+    plist::ListInfo info;
+    check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
+              info.count == list.size() && list.size() == 2747,
+          "S7 yoshi list reads with this build's key/list version (2747 records)");
+    bool ids = true;
+    std::set<uint64_t> identities;
+    for (const auto& r : list) {
+        ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
+               (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0;
+        identities.insert(plist::record_identity(r));
+    }
+    check(ids, "S7 every yoshi record carries vs/ps ids, ps_full and a raster word");
+    check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
+    check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
+    std::vector<plist::SigRecord> sigs;
+    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 353,
+          "S7 yoshi signature file parses (353)");
+    check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
+          "S7 yoshi signature file is canonical");
+    plist::PriorityTags tags;
+    check(plist::read_priority(dir / "yoshi-eu-v16.nwpr", tags).empty() && tags.size() == 1,
+          "S7 yoshi prewarm sidecar parses, one tier");
+    check(tags.count(plist::room_tag("intro")) == 1 && tags.begin()->second.size() == 246,
+          "S7 the tier is room_tag(\"intro\") with 246 ids (the tag the profile row names)");
+    std::set<uint64_t> known(identities);
+    bool all_in = true;
+    for (const auto id : tags.begin()->second) all_in &= known.count(id) != 0;
+    check(all_in, "S7 every sidecar id is a list record");
+    // the profile row must name the shipped tier
+    std::ifstream toml(std::filesystem::path(NWIIU_REPO_DIR) / "configs/yoshi-eu-v16.toml");
+    const std::string text((std::istreambuf_iterator<char>(toml)), std::istreambuf_iterator<char>());
+    check(text.find("NWIIU_SHADER_PREWARM_PRIORITY = \"" + plist::room_tag("intro") + "\"") != std::string::npos,
+          "S7 the yoshi profile names the shipped tier tag");
+#endif
+}
+
 int main() {
     S1_profile_section_and_precedence();
     X1_record_tail_sidecar_index();
@@ -711,6 +753,7 @@ int main() {
     S2_card_progress_monotonic();
     S3_staged_pair_key();
     S5_shipped_prewarm_data_consistent();
+    S7_yoshi_shipped_list_consistent();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

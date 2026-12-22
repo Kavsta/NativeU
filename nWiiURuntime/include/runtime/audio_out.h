@@ -1,0 +1,180 @@
+// Host audio output: underrun accounting and a jitter cushion (wp12).
+//
+// The runtime produces Cafe audio on the guest/render side and hands it to the
+// host stream once per swap (or once per recorded frame on the render thread).
+// The host device pulls on its own thread at a fixed rate. Without headroom in
+// the stream, any frame longer than one device period (a shader build burst,
+// a hitch, a load) leaves the device with nothing to play: an audible gap
+// ("judder"). Small production/consumption rate mismatches (800 samples per
+// 59.94 Hz vblank = 47952 Hz against a 48000 Hz device) drain the stream the
+// same way, a little at a time.
+//
+// NWIIU_AUDIO_CUSHION_MS=<ms> (default off): keep about <ms> of audio queued in
+// the host stream. Policy (pure, unit-tested in audio_out_test):
+//   * first put, and the first put after the device starved: pad silence in
+//     front so the stream holds at least the cushion afterwards (one gap at
+//     most per starvation, never a run of tiny gaps);
+//   * drift: playback rate is nudged by at most +-0.5 % (inaudible) while the
+//     queue is above 2x / below 1/2 of the cushion, so the cushion holds
+//     against small rate mismatches and catch-up bursts drain away;
+//   * the queue never grows past a hard ceiling (4x cushion + one put): a put
+//     that would exceed it is dropped (bounded latency).
+// NWIIU_AUDIO_STATS=1 (diagnostic) prints one AUDIO-OUT line per wall second:
+// device underruns/starved ms (from the stream's get callback), queued ms
+// min/max, longest gap between puts, padded/dropped ms and the rate ratio.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+namespace nwii::runtime::audioout {
+
+// 48 kHz, stereo, s16.
+constexpr uint32_t kBytesPerMs = 48 * 2 * 2;
+constexpr uint32_t kFrameBytes = 4;
+
+inline uint32_t parse_cushion_ms(const char* value) {
+    if (value == nullptr || *value == 0) return 0;
+    char* end = nullptr;
+    const unsigned long ms = std::strtoul(value, &end, 10);
+    if (end == value || *end != 0) return 0;
+    return static_cast<uint32_t>(std::min<unsigned long>(ms, 500));
+}
+
+struct PutPlan {
+    uint32_t pad_bytes = 0;   // silence to put before the data
+    bool drop = false;        // skip this put (hard ceiling)
+    float ratio = 1.0f;       // playback frequency ratio to set
+};
+
+class Meter {
+public:
+    explicit Meter(uint32_t cushion_ms = 0) : cushion_(cushion_ms * kBytesPerMs) {}
+
+    uint32_t cushion_bytes() const { return cushion_; }
+    uint32_t ceiling_bytes(uint32_t put_bytes) const { return cushion_ * 4 + put_bytes; }
+
+    // Device side (host audio thread): `additional` = bytes the stream lacked
+    // for this pull, `total` = bytes pulled. Pulls before the first put are
+    // the device starting up, not underruns.
+    void on_pull(int additional, int total) {
+        if (!started_.load(std::memory_order_acquire) || total <= 0) return;
+        pulled_bytes_.fetch_add(static_cast<uint64_t>(total), std::memory_order_relaxed);
+        if (additional <= 0) return;
+        starved_bytes_.fetch_add(static_cast<uint64_t>(additional), std::memory_order_relaxed);
+        // A resampling stream (ratio != 1) may ask for a few look-ahead frames
+        // beyond what it consumes; more than 16 frames short is a real gap.
+        if (additional > 64) {
+            underruns_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    // Producer side: called before putting `bytes` with `queued` bytes still
+    // in the stream at `now_ns`.
+    PutPlan plan_put(uint32_t bytes, uint32_t queued, int64_t now_ns) {
+        PutPlan plan;
+        if (last_put_ns_ != 0 && now_ns > last_put_ns_) {
+            max_gap_ns_ = std::max<int64_t>(max_gap_ns_, now_ns - last_put_ns_);
+        }
+        last_put_ns_ = now_ns;
+        min_queued_ = std::min(min_queued_, queued);
+        max_queued_ = std::max(max_queued_, queued);
+        const uint64_t underruns = underruns_.load(std::memory_order_relaxed);
+        const bool starved = underruns != underruns_seen_;
+        underruns_seen_ = underruns;
+        const bool first = !started_.load(std::memory_order_relaxed);
+        started_.store(true, std::memory_order_release);
+        if (cushion_ == 0) {
+            put_bytes_ += bytes;
+            return plan;
+        }
+        if (queued + bytes > ceiling_bytes(bytes)) {
+            plan.drop = true;
+            dropped_bytes_ += bytes;
+        } else {
+            if ((first || starved) && queued + bytes < cushion_) {
+                plan.pad_bytes = (cushion_ - queued - bytes) / kFrameBytes * kFrameBytes;
+                padded_bytes_ += plan.pad_bytes;
+            }
+            put_bytes_ += bytes;
+        }
+        const uint32_t after = plan.drop ? queued : queued + plan.pad_bytes + bytes;
+        if (after > cushion_ * 2) {
+            ratio_ = 1.005f;
+        } else if (after < cushion_ / 2) {
+            ratio_ = 0.995f;
+        } else if ((ratio_ > 1.0f && after <= cushion_) || (ratio_ < 1.0f && after >= cushion_)) {
+            ratio_ = 1.0f;  // back at the target: stop nudging (hysteresis)
+        }
+        plan.ratio = ratio_;
+        return plan;
+    }
+
+    // One stats line per wall second (or `force`); empty when not yet due.
+    std::string stats_line(int64_t now_ns, bool force = false) {
+        if (stat_ns_ == 0) {
+            stat_ns_ = now_ns;
+            return {};
+        }
+        if (!force && now_ns - stat_ns_ < 1'000'000'000) return {};
+        const double secs = static_cast<double>(now_ns - stat_ns_) / 1e9;
+        stat_ns_ = now_ns;
+        const uint64_t underruns = underruns_.load(std::memory_order_relaxed);
+        const uint64_t starved = starved_bytes_.load(std::memory_order_relaxed);
+        const uint64_t pulled = pulled_bytes_.load(std::memory_order_relaxed);
+        char line[512];
+        std::snprintf(line, sizeof line,
+            "AUDIO-OUT underruns=%llu (+%llu) starved_ms=%.1f (+%.1f) queued_ms=%.1f..%.1f "
+            "put_gap_max_ms=%.1f put_ms/s=%.0f pulled_ms/s=%.0f pad_ms=%.1f drop_ms=%.1f ratio=%.3f "
+            "cushion_ms=%u",
+            static_cast<unsigned long long>(underruns),
+            static_cast<unsigned long long>(underruns - stat_underruns_),
+            ms(starved), ms(starved - stat_starved_),
+            min_queued_ == UINT32_MAX ? 0.0 : ms(min_queued_), ms(max_queued_),
+            static_cast<double>(max_gap_ns_) / 1e6,
+            ms(put_bytes_ - stat_put_) / secs, ms(pulled - stat_pulled_) / secs,
+            ms(padded_bytes_), ms(dropped_bytes_), static_cast<double>(ratio_),
+            cushion_ / kBytesPerMs);
+        stat_underruns_ = underruns;
+        stat_starved_ = starved;
+        stat_put_ = put_bytes_;
+        stat_pulled_ = pulled;
+        min_queued_ = UINT32_MAX;
+        max_queued_ = 0;
+        max_gap_ns_ = 0;
+        return line;
+    }
+
+    uint64_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
+    uint64_t padded_bytes() const { return padded_bytes_; }
+    uint64_t dropped_bytes() const { return dropped_bytes_; }
+
+private:
+    static double ms(uint64_t bytes) { return static_cast<double>(bytes) / kBytesPerMs; }
+
+    uint32_t cushion_;
+    std::atomic<bool> started_{false};
+    std::atomic<uint64_t> underruns_{0};
+    std::atomic<uint64_t> starved_bytes_{0};
+    std::atomic<uint64_t> pulled_bytes_{0};
+    uint64_t underruns_seen_ = 0;
+    uint64_t put_bytes_ = 0;
+    uint64_t padded_bytes_ = 0;
+    uint64_t dropped_bytes_ = 0;
+    float ratio_ = 1.0f;
+    int64_t last_put_ns_ = 0;
+    int64_t max_gap_ns_ = 0;
+    uint32_t min_queued_ = UINT32_MAX;
+    uint32_t max_queued_ = 0;
+    int64_t stat_ns_ = 0;
+    uint64_t stat_underruns_ = 0;
+    uint64_t stat_starved_ = 0;
+    uint64_t stat_put_ = 0;
+    uint64_t stat_pulled_ = 0;
+};
+
+}  // namespace nwii::runtime::audioout

@@ -27,6 +27,12 @@
 #define NWII_CAN_CHAIN 1
 #define NWII_MUSTTAIL [[clang::musttail]]
 #endif
+#elif defined(__GNUC__) && defined(__has_cpp_attribute)
+// nxspeed: GCC 15+ (devkitA64 for the Switch) has the same guarantee as [[gnu::musttail]].
+#if __has_cpp_attribute(gnu::musttail)
+#define NWII_CAN_CHAIN 1
+#define NWII_MUSTTAIL [[gnu::musttail]]
+#endif
 #endif
 #ifndef NWII_CAN_CHAIN
 #define NWII_CAN_CHAIN 0

@@ -61,6 +61,10 @@ if(Python3_Interpreter_FOUND)
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_build_test.py")
     add_test(NAME cemu_cache_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cemu_cache_test.py")
+    add_test(NAME yoshi_save_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/yoshi_save_test.py")
+    add_test(NAME yoshi_route_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/yoshi_route_test.py")
     # wiiusplit: tools/smoke_all.sh + tools/smoke_check.py end to end with a fake runner (synthetic frames/logs).
     add_test(NAME smoke_all_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/smoke_all_test.py")

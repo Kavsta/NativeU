@@ -50,6 +50,22 @@ double rate(const std::vector<int64_t>& flips) {
     return (flips.size() - 1) * 1e9 / (flips.back() - flips.front());
 }
 
+// Pacing follows the game's swap interval in wall time, whatever the host display
+// refreshes at: frames that cost one 120 Hz (or 60 Hz) refresh of CPU time still land
+// on the 59.94 / 29.97 grid, never at 2x speed.
+void test_display_refresh_independent() {
+    for (const int64_t work_ns : {int64_t{8333333}, int64_t{16666667}, int64_t{4166667}}) {
+        Fake a;
+        auto p1 = a.make();
+        auto f1 = run_frames(a, *p1, 1, 600, work_ns);
+        test::require(rate(f1) > 59.8 && rate(f1) < 60.1, "interval 1 stays 59.94/s on any display rate");
+        Fake b;
+        auto p2 = b.make();
+        auto f2 = run_frames(b, *p2, 2, 600, work_ns);
+        test::require(rate(f2) > 29.9 && rate(f2) < 30.05, "interval 2 stays 29.97/s on any display rate");
+    }
+}
+
 void test_interval_rates() {
     Fake a;
     auto p1 = a.make();
@@ -326,6 +342,16 @@ void test_pace_deferred_for_skip() {
     test::require(!pace_deferred_for_skip(4150, "4150", "1") && !pace_deferred_for_skip(9000, "4150", "1"),
                   "from the skip swap on: paced");
 }
+// wp12: NWIIU_HARVEST_UNPACED=1 is the explicit harvest-only switch; it implies unpaced and wins
+// over SWAP_PACE=1; nothing else changes.
+void test_harvest_unpaced_switch() {
+    using nwii::runtime::swap_pace_requested;
+    test::require(swap_pace_requested("1", nullptr) && swap_pace_requested("1", "0"), "SWAP_PACE=1: paced");
+    test::require(!swap_pace_requested("1", "1"), "HARVEST_UNPACED=1 wins over SWAP_PACE=1");
+    test::require(!swap_pace_requested(nullptr, "1") && !swap_pace_requested("0", "1"), "harvest: unpaced");
+    test::require(!swap_pace_requested(nullptr, nullptr) && !swap_pace_requested("0", nullptr),
+                  "SWAP_PACE unset/0: unpaced (benchmark default unchanged)");
+}
 void test_ns_to_next_vblank_and_tie_ticks() {
     // The relative wait remains available as a diagnostic control.
     Fake f;
@@ -472,6 +498,38 @@ void test_vsync_grace() {
                       nwii::runtime::parse_vsync_grace_ns("12x") == 0 &&
                       nwii::runtime::parse_vsync_grace_ns("9000") == 0,
                   "grace parser strict 1..8000 us");
+}
+
+// wp12: NWIIU_VSYNC_GRACE_INTERVAL=1 keeps grace for interval-1 phases (a 17-20 ms frame holds
+// ~55-60 fps instead of dropping a whole vblank) and leaves interval-2 phases on the exact grid
+// (29.97/s; grace there shifted the grid every frame: 29.2/s).
+void test_vsync_grace_interval_limit() {
+    auto run = [](uint32_t interval, uint32_t max_interval, int64_t work) {
+        Fake a;
+        auto p = a.make();
+        p->set_vsync_grace_ns(4000000);
+        p->set_grace_max_interval(max_interval);
+        std::vector<int64_t> flips;
+        for (int i = 0; i < 600; ++i) {
+            p->wait_vsync();
+            a.now += work;
+            p->swap(interval);
+            flips.push_back(a.now);
+        }
+        return std::make_pair(rate(flips), p->grace_hits());
+    };
+    // Interval 1, frames that overrun the vblank by ~2 ms: grace on (limit 1) beats strict.
+    const auto strict1 = run(1, 0, 18700000);
+    test::require(strict1.second > 0, "interval 1 overrun: grace used without a limit");
+    const auto lim1 = run(1, 1, 18700000);
+    test::require(lim1.second == strict1.second && lim1.first == strict1.first,
+                  "limit 1: interval-1 phases keep grace unchanged");
+    // Interval 2 with a late vsync wait inside the grace window.
+    const auto any2 = run(2, 0, 34500000);
+    const auto lim2 = run(2, 1, 34500000);
+    test::require(any2.second > 0, "interval 2: grace hits without a limit");
+    test::require(lim2.second == 0, "limit 1: no grace at interval 2");
+    test::require(lim2.first > 19.0 && lim2.first <= 29.98, "limit 1: interval 2 stays on the vblank grid");
 }
 
 // review-runtime 2026-12-06: grace may count a vblank only once. A vsync wait
@@ -669,6 +727,7 @@ int main() {
     test_queued_vsync();
     test_phase_grace();
     test_cafe_timebase();
+    test_display_refresh_independent();
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
     test_explicit_30fps_cap_does_not_add_a_vblank();
@@ -684,11 +743,13 @@ int main() {
     test_clock_tie_idle_heavy_ratio_10s();
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
+    test_harvest_unpaced_switch();
     test_ns_to_next_vblank_and_tie_ticks();
     test_vsync_accounting_crosses_boundary();
     test_absolute_guest_deadlines();
     test_swap_wait_ns_matches_host_sleep_path();
     test_vsync_grace();
     test_vsync_grace_counts_each_vblank_once();
+    test_vsync_grace_interval_limit();
     return 0;
 }

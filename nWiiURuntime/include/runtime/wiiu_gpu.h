@@ -4,6 +4,8 @@
 #include "runtime/frame_log.h"
 #include "runtime/pipeline_use_log.h"
 #include "runtime/frame_cost.h"
+#include "runtime/cp_prof.h"
+#include "runtime/uniform_direct.h"
 #include "runtime/gpu_time.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
@@ -24,10 +26,13 @@
 #include "runtime/resident_geometry.h"
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
+#include "runtime/so_batch.h"
+#include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
 #include "runtime/shader_optimizer.h"
 
 #include <memory>
@@ -47,6 +52,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include "runtime/uniform_range.h"
 #include <tuple>
 #include <vector>
 
@@ -54,6 +60,14 @@ namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
+    struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
+    UniformDirectStats uniform_direct_stats() {
+        UniformDirectStats s{uni_dedupe_vs_.hits + uni_dedupe_fs_.hits, uni_push_.skipped};
+        uni_dedupe_vs_.hits = uni_dedupe_fs_.hits = 0;
+        uni_push_.skipped = 0;
+        return s;
+    }
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
@@ -458,6 +472,16 @@ public:
             static_cast<void>(key);
             SDL_ReleaseGPUSampler(device_, sampler);
         }
+        for (const auto& [key, pipeline] : so_pipelines_) {
+            static_cast<void>(key);
+            SDL_ReleaseGPUComputePipeline(device_, pipeline);
+        }
+        if (so_in_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_in_);
+        for (auto& [buffer, cap] : so_in_pool_)
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+        if (so_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_up_);
+        if (so_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_down_);
+        if (so_out_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_out_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
     }
@@ -1044,9 +1068,9 @@ public:
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()};
         rec.index_offset = stage(index_bytes);
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform(vertex_uniforms),
+        subs_.push_back({stage_uniform(vertex_uniforms, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance});
         rec.sub_count = 1;
         rec.has_vertex_uniform = true;
@@ -1095,7 +1119,7 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(quad_indices.data()),
             sizeof(quad_indices)});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
                                               base_vertex_uniforms.end());
@@ -1108,7 +1132,7 @@ public:
                           rect[vertex].varying.end(),
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
-            subs_.push_back({stage_uniform(vertex_uniforms),
+            subs_.push_back({stage_uniform(vertex_uniforms, 0),
                              static_cast<uint32_t>(quad_indices.size()), extras.first_instance});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
@@ -1167,6 +1191,8 @@ private:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        uni_dedupe_vs_.reset();
+        uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
         arena_.reset();
         timing_note(t0, true);
@@ -1242,13 +1268,16 @@ public:
                      std::span<const Texture> sampled,
                      const DrawExtras& extras, const Raster* raster) {
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
+        cpprof::mark(cpprof::Align);
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
+        cpprof::mark(cpprof::Pipeline);
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            cpprof::count(cpprof::PipeSkips);
             note_skipped_draw(raster);
             return;
         }
@@ -1257,13 +1286,17 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform(vertex_uniforms),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
         stream_.add_draw(rec);
+        cpprof::count(cpprof::Recorded);
+        cpprof::count(cpprof::VsUniBytes, vertex_uniforms.size_bytes());
+        cpprof::count(cpprof::PsUniBytes, fragment_uniforms.size_bytes());
+        cpprof::mark(cpprof::Record);
         maybe_full();
     }
 
@@ -1296,7 +1329,7 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(quad_indices.data()),
             sizeof(quad_indices)});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform(fragment_uniforms, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
         std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
                                               base_vertex_uniforms.end());
@@ -1309,7 +1342,7 @@ public:
                           rect[vertex].varying.end(),
                           vertex_uniforms.begin() + (4 + vertex) * 4);
             }
-            subs_.push_back({stage_uniform(vertex_uniforms),
+            subs_.push_back({stage_uniform(vertex_uniforms, 0),
                              static_cast<uint32_t>(quad_indices.size()), extras.first_instance, query_});
         }
         rec.sub_count = static_cast<uint32_t>(rects.size());
@@ -1322,6 +1355,7 @@ public:
         if (stream_.empty()) {
             return;
         }
+        cpprof::FlushScope cp_flush;
         const auto t0 = timing_now();
         const auto phase_now = [&] {
             return stage_trace_ ? std::chrono::steady_clock::now()
@@ -1408,7 +1442,10 @@ public:
                 nullptr, 0, 0, false, false, 0, 0};
         };
         bool counting = false;
+        uni_push_.reset();
         for (const auto& step : plan) {
+            // nucp S1: uniform push shadow lives within one render pass.
+            if (step.kind != stream::StepKind::draw) uni_push_.reset();
             switch (step.kind) {
             case stream::StepKind::begin_pass: {
                 if (has_queries_) {
@@ -1530,14 +1567,24 @@ public:
                     }
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
-                SDL_PushGPUFragmentUniformData(
-                    command, 0, uni_bytes(rec.fragment_uniform),
-                    uni_size(rec.fragment_uniform));
+                if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
+                    const unirange::PushScope range_scope(uniforms_[rec.fragment_uniform].holes,
+                                                          uniforms_[rec.fragment_uniform].nholes,
+                                                          uni_size(rec.fragment_uniform));
+                    SDL_PushGPUFragmentUniformData(
+                        command, 0, uni_bytes(rec.fragment_uniform),
+                        uni_size(rec.fragment_uniform));
+                }
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
-                    SDL_PushGPUVertexUniformData(command, 0,
-                                                 uni_bytes(sub.uniform),
-                                                 uni_size(sub.uniform));
+                    if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
+                        const unirange::PushScope range_scope(uniforms_[sub.uniform].holes,
+                                                              uniforms_[sub.uniform].nholes,
+                                                              uni_size(sub.uniform));
+                        SDL_PushGPUVertexUniformData(command, 0,
+                                                     uni_bytes(sub.uniform),
+                                                     uni_size(sub.uniform));
+                    }
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
                                                  0, sub.first_instance);
@@ -1619,6 +1666,8 @@ public:
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        uni_dedupe_vs_.reset();
+        uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
         arena_.reset();
         gate_.flushed();
@@ -2114,6 +2163,205 @@ public:
         return pixels;
     }
 
+    // Stream-out (latte_shader.h translate_streamout_compute): runs the
+    // kernel over `vertex_count` vertices and returns the first `out_dwords`
+    // words of soOut. Synchronous (submit + fence wait): the caller writes the
+    // words to guest memory before the next draw reads them. `key` names the
+    // kernel (pipelines are cached by it). Throws on an SDL failure.
+    SDL_GPUComputePipeline* so_pipeline(uint64_t key, const std::vector<uint32_t>& spirv) {
+        auto it = so_pipelines_.find(key);
+        if (it == so_pipelines_.end()) {
+            const bool metal = backend_ == msl::Backend::metal;
+            std::string text;
+            if (metal) text = msl::spirv_to_msl(spirv, msl::Stage::compute, 0);
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.code_size = metal ? text.size() : spirv.size() * sizeof(uint32_t);
+            info.code = metal ? reinterpret_cast<const uint8_t*>(text.data())
+                              : reinterpret_cast<const uint8_t*>(spirv.data());
+            info.entrypoint = metal ? msl::kEntryPoint : "main";
+            info.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
+            info.num_readonly_storage_buffers = 1;
+            info.num_readwrite_storage_buffers = 1;
+            info.num_uniform_buffers = 2;
+            info.threadcount_x = kLatteStreamOutGroup;
+            info.threadcount_y = 1;
+            info.threadcount_z = 1;
+            auto* pipeline = SDL_CreateGPUComputePipeline(device_, &info);
+            if (pipeline == nullptr) {
+                throw std::runtime_error(std::string("SDL_CreateGPUComputePipeline: ") +
+                                         SDL_GetError());
+            }
+            it = so_pipelines_.emplace(key, pipeline).first;
+        }
+        return it->second;
+    }
+
+    // yoshidraw NWIIU_SO_BATCH (so_batch.h): the queued stream-out jobs in ONE
+    // command buffer with ONE fence wait. Each job's inputs go to its own
+    // pooled storage buffer (SDL storage bindings have no offset); all jobs
+    // write one shared output buffer at the batch-absolute bases already in
+    // their params (the kernel text is unchanged). Returns the first
+    // `out_dwords` words of the output. Synchronous; throws on an SDL failure.
+    std::vector<uint32_t> run_stream_out_batch(std::span<const sobatch::Job> jobs,
+                                               uint32_t out_dwords) {
+        std::vector<uint32_t> out(out_dwords);
+        if (jobs.empty()) return out;
+        std::vector<SDL_GPUComputePipeline*> pipes(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i) pipes[i] = so_pipeline(jobs[i].key, *jobs[i].spirv);
+        std::vector<uint32_t> in_off(jobs.size()), in_len(jobs.size());
+        uint64_t up_total = 0;
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            in_off[i] = static_cast<uint32_t>(up_total);
+            in_len[i] = std::max<uint32_t>(16u, static_cast<uint32_t>(jobs[i].input.size()));
+            up_total += (uint64_t{in_len[i]} + 255u) & ~uint64_t{255u};
+        }
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        const auto grow_buf = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
+                                  SDL_GPUBufferUsageFlags usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            cap = std::max<uint32_t>(need, 64u * 1024u);
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = cap;
+            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out batch");
+        };
+        const auto grow_xfer = [&](SDL_GPUTransferBuffer*& buffer, uint32_t& cap, uint64_t need,
+                                   SDL_GPUTransferBufferUsage usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUTransferBuffer(device_, buffer);
+            cap = static_cast<uint32_t>(std::max<uint64_t>(need + need / 2, 256u * 1024u));
+            buffer = transfer_buffer(usage, cap);
+        };
+        if (so_in_pool_.size() < jobs.size()) so_in_pool_.resize(jobs.size());
+        for (size_t i = 0; i < jobs.size(); ++i)
+            grow_buf(so_in_pool_[i].first, so_in_pool_[i].second, in_len[i],
+                     SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow_buf(so_out_, so_out_cap_, out_bytes,
+                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        grow_xfer(so_up_, so_up_cap_, up_total, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
+        grow_xfer(so_down_, so_down_cap_, out_bytes, SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD);
+        // The previous batch waited for its fence: both transfer buffers are idle.
+        if (auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, so_up_, false))) {
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                std::memset(mapped + in_off[i], 0, in_len[i]);
+                if (!jobs[i].input.empty())
+                    std::memcpy(mapped + in_off[i], jobs[i].input.data(), jobs[i].input.size());
+            }
+            SDL_UnmapGPUTransferBuffer(device_, so_up_);
+        } else {
+            fail("SDL_MapGPUTransferBuffer stream-out batch");
+        }
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const SDL_GPUTransferBufferLocation from{so_up_, in_off[i]};
+            const SDL_GPUBufferRegion to{so_in_pool_[i].first, 0, in_len[i]};
+            SDL_UploadToGPUBuffer(copy, &from, &to, false);
+        }
+        SDL_EndGPUCopyPass(copy);
+        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, false, 0, 0, 0};
+        auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+        for (size_t i = 0; i < jobs.size(); ++i) {
+            const auto& job = jobs[i];
+            SDL_BindGPUComputePipeline(pass, pipes[i]);
+            SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_pool_[i].first, 1);
+            SDL_PushGPUComputeUniformData(command, 0, job.uniforms.data(),
+                                          static_cast<uint32_t>(job.uniforms.size() * 4u));
+            SDL_PushGPUComputeUniformData(command, 1, job.params.data(),
+                                          static_cast<uint32_t>(sizeof job.params));
+            SDL_DispatchGPUCompute(pass, (job.vertices + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
+                                   1, 1);
+        }
+        SDL_EndGPUComputePass(pass);
+        copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{so_down_, 0};
+        SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out batch");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out batch");
+        const void* mapped = SDL_MapGPUTransferBuffer(device_, so_down_, false);
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out batch download");
+        if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+        SDL_UnmapGPUTransferBuffer(device_, so_down_);
+        return out;
+    }
+
+    std::vector<uint32_t> run_stream_out(uint64_t key, const std::vector<uint32_t>& spirv,
+                                         std::span<const uint32_t> vs_uniforms,
+                                         std::span<const uint32_t, 12> params,
+                                         std::span<const uint8_t> input,
+                                         uint32_t vertex_count, uint32_t out_dwords) {
+        SDL_GPUComputePipeline* const so_pipe = so_pipeline(key, spirv);
+        const auto grow = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
+                              SDL_GPUBufferUsageFlags usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            cap = std::max<uint32_t>(need, 64u * 1024u);
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = cap;
+            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out");
+        };
+        const uint32_t in_bytes = std::max<uint32_t>(16u, static_cast<uint32_t>(input.size()));
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        grow(so_in_, so_in_cap_, in_bytes, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow(so_out_, so_out_cap_, out_bytes,
+             SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        auto* up = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, in_bytes);
+        auto* down = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, out_bytes);
+        struct Release {
+            SDL_GPUDevice* d; SDL_GPUTransferBuffer* a; SDL_GPUTransferBuffer* b;
+            ~Release() { SDL_ReleaseGPUTransferBuffer(d, a); SDL_ReleaseGPUTransferBuffer(d, b); }
+        } release{device_, up, down};
+        if (void* mapped = SDL_MapGPUTransferBuffer(device_, up, false)) {
+            std::memset(mapped, 0, in_bytes);
+            if (!input.empty()) std::memcpy(mapped, input.data(), input.size());
+            SDL_UnmapGPUTransferBuffer(device_, up);
+        } else {
+            fail("SDL_MapGPUTransferBuffer stream-out");
+        }
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTransferBufferLocation from{up, 0};
+        const SDL_GPUBufferRegion to{so_in_, 0, in_bytes};
+        SDL_UploadToGPUBuffer(copy, &from, &to, true);
+        SDL_EndGPUCopyPass(copy);
+        SDL_PushGPUComputeUniformData(command, 0, vs_uniforms.data(),
+                                      static_cast<uint32_t>(vs_uniforms.size_bytes()));
+        SDL_PushGPUComputeUniformData(command, 1, params.data(),
+                                      static_cast<uint32_t>(params.size_bytes()));
+        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, true, 0, 0, 0};
+        auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+        SDL_BindGPUComputePipeline(pass, so_pipe);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_, 1);
+        SDL_DispatchGPUCompute(pass, (vertex_count + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
+                               1, 1);
+        SDL_EndGPUComputePass(pass);
+        copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{down, 0};
+        SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out");
+        std::vector<uint32_t> out(out_dwords);
+        const void* mapped = SDL_MapGPUTransferBuffer(device_, down, false);
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out download");
+        if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+        SDL_UnmapGPUTransferBuffer(device_, down);
+        return out;
+    }
+
     // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
     // borrowed MTLDevice / MTLCommandQueue and the current MTLTexture of a target.
     void* metal_device() const { return metal_device_; }
@@ -2147,6 +2395,8 @@ private:
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
         uint32_t bytes{};
+        const unirange::Hole* holes{nullptr};  // unisize: unread byte ranges of the image (renderer-owned storage)
+        uint32_t nholes{0};
     };
 
     using Clock = std::chrono::steady_clock;
@@ -2325,11 +2575,18 @@ private:
                 }
                 SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
             }
-            SDL_PushGPUFragmentUniformData(
-                command, 0, uniform_data(rec.fragment_uniform),
-                uniform_size(rec.fragment_uniform));
+            {
+                const unirange::PushScope range_scope(slots[rec.fragment_uniform].holes,
+                                                      slots[rec.fragment_uniform].nholes,
+                                                      uniform_size(rec.fragment_uniform));
+                SDL_PushGPUFragmentUniformData(
+                    command, 0, uniform_data(rec.fragment_uniform),
+                    uniform_size(rec.fragment_uniform));
+            }
             for (uint32_t i = 0; i < rec.sub_count; ++i) {
                 const auto& sub = subs[rec.sub_first + i];
+                const unirange::PushScope range_scope(slots[sub.uniform].holes, slots[sub.uniform].nholes,
+                                                      uniform_size(sub.uniform));
                 SDL_PushGPUVertexUniformData(command, 0,
                                              uniform_data(sub.uniform),
                                              uniform_size(sub.uniform));
@@ -2394,13 +2651,37 @@ private:
         return static_cast<uint32_t>(offset);
     }
 
-    uint32_t stage_uniform(std::span<const uint32_t> words) {
+    // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
+    // just before for that stage reuses its slot (the push is then skipped).
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d, int stage = -1) {
+        if (!uniform_direct_) return stage_uniform(words, stage);
+        return d.pick(words, uniform_words_, uniforms_,
+                      [this](std::span<const uint32_t> w) { return stage_uniform(w); });
+    }
+    uint32_t stage_uniform(std::span<const uint32_t> words, int stage = -1) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
         uniform_words_.insert(uniform_words_.end(), words.begin(), words.end());
         uniforms_.push_back({first,
                              static_cast<uint32_t>(words.size_bytes())});
+        // unisize NWIIU_UNIFORM_RANGE: the renderer announced the c[] vectors this stage's shader never reads,
+        // for exactly this image (pointer + size); dedupe by image bytes is off in that mode.
+        if (stage >= 0 && stage < 2 && !uniform_direct_ && pend_holes_[stage].n != 0 &&
+            pend_holes_[stage].data == words.data() && pend_holes_[stage].bytes == words.size_bytes()) {
+            uniforms_.back().holes = pend_holes_[stage].holes;
+            uniforms_.back().nholes = pend_holes_[stage].n;
+        }
         return static_cast<uint32_t>(uniforms_.size() - 1);
     }
+    // unisize NWIIU_UNIFORM_RANGE: set by the renderer right before gpu draw()/draw_rects() for the image it
+    // passes (stage 0 vertex, 1 fragment); clear_holes() right after.
+public:
+    void set_holes(int stage, const void* data, uint32_t bytes, const unirange::Hole* h, uint32_t n) {
+        if (stage >= 0 && stage < 2) pend_holes_[stage] = {data, bytes, h, n};
+    }
+    void clear_holes() { pend_holes_[0] = {}; pend_holes_[1] = {}; }
+private:
+    struct PendHoles { const void* data{nullptr}; uint32_t bytes{0}; const unirange::Hole* holes{nullptr}; uint32_t n{0}; };
+    PendHoles pend_holes_[2];
     const void* uni_bytes(uint32_t slot) const {
         return uniform_words_.data() + uniforms_[slot].first;
     }
@@ -2563,6 +2844,10 @@ private:
     std::vector<SDL_GPUTexture*> tex_pool_;
     std::vector<UniformSlot> uniforms_;
     std::vector<uint32_t> uniform_words_;
+    bool uniform_direct_{unidirect::parse_mode(std::getenv("NWIIU_UNIFORM_DIRECT")) !=
+                         unidirect::Mode::Off};
+    unidirect::StageDedupe uni_dedupe_vs_, uni_dedupe_fs_;
+    unidirect::PushShadow uni_push_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
@@ -2978,6 +3263,24 @@ private:
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile(progress::LiveKind::pipeline);
+        // NWIIU_SPIRV_LEASE=1 (Switch default): the translation's SPIR-V lives only while this pipeline builds.
+        static const bool spirv_lease_on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        const spirvlease::Lease spirv_lease(
+            translated,
+            [](const std::array<uint64_t, 2>& k, LatteTranslation& out) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr &&
+                       cache->disk().load(shcache::ShaderKey{k[0], k[1]}, out) ==
+                           shcache::ShaderDiskCache::Load::hit;
+            },
+            [](const std::array<uint64_t, 2>& k) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+            },
+            spirv_lease_on);
         const bool metal = backend_ == msl::Backend::metal;
         const auto card_fragment = metal ? msl::color_splash_card_fragment(translated.fragment_spirv)
                                          : msl::ColorSplashCardFragment::none;
@@ -3427,6 +3730,16 @@ private:
     // cannot alias optimized and original entries in this device's PSO map.
     const bool optimize_fragments_;
     msl::Backend backend_{msl::Backend::vulkan};
+    std::unordered_map<uint64_t, SDL_GPUComputePipeline*> so_pipelines_;
+    SDL_GPUBuffer* so_in_{};
+    SDL_GPUBuffer* so_out_{};
+    uint32_t so_in_cap_{};
+    uint32_t so_out_cap_{};
+    std::vector<std::pair<SDL_GPUBuffer*, uint32_t>> so_in_pool_;  // yoshidraw SO batch inputs
+    SDL_GPUTransferBuffer* so_up_{};
+    SDL_GPUTransferBuffer* so_down_{};
+    uint32_t so_up_cap_{};
+    uint32_t so_down_cap_{};
     SDL_GPUDevice* device_{};
     void* metal_device_{};
     void* metal_queue_{};

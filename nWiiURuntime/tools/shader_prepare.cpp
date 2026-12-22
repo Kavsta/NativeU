@@ -8,7 +8,9 @@
 // DIR defaults to the runtime's default (NWIIU_SHADER_CACHE_DIR, else
 // $HOME/.cache/nwiiu/shaders/<NWIIU_SHADER_PROFILE|default>).
 #include "runtime/compile_progress.h"
+#include "runtime/env_profile.h"
 #include "runtime/shader_cache.h"
+#include "runtime/title_config.h"
 #include "runtime/wiiu_gpu.h"
 
 #include <chrono>
@@ -21,6 +23,17 @@
 
 int main(int argc, char** argv) {
     using namespace nwii::runtime;
+    // nxspeed2: apply NWIIU_PROFILE (+ the NWIIU_TITLE_CONFIG shader list) as the game binary's constructor does
+    // (gx2_runtime.cpp is not linked into this tool). Without it the pipeline gates (NWIIU_RASTER_STATE /
+    // NWIIU_RT_FORMATS) and translator words of the profile are unset and the journal filter keeps almost nothing.
+    if (const char* profile = std::getenv("NWIIU_PROFILE"); profile != nullptr && profile[0] != '\0') {
+        const size_t set = envprofile::apply(
+            profile, [](const char* k) { return std::getenv(k); },
+            [](const char* k, const char* v) { setenv(k, v, 0); });
+        std::fprintf(stderr, "ENV-PROFILE name=%s source=%s set=%zu\n", profile,
+                     envprofile::describe(profile).c_str(), set);
+    }
+    titlecfg::apply_env();
     std::filesystem::path dir = shcache::ShaderCache::default_dir();
     unsigned threads = 0;
     uint64_t max_ms = 0;

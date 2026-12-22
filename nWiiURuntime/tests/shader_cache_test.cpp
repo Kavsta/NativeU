@@ -118,6 +118,39 @@ void test_spi_alias_cache_switch() {
     test::require(content_key(input, stamp) == legacy, "SPI mode 1 keeps its original key");
 }
 
+// yoshiroll2 NWIIU_FETCH_CLAUSES: the gate salts only fetch programs with several VTX clauses.
+void test_fetch_clauses_key() {
+    Fixture f;
+    f.vs_regs.assign(52, 0);
+    f.vs = latte_fx::vertex_program();
+    f.ps = latte_fx::pixel_program();
+    f.fs = latte_fx::fetch_program();
+    const auto stamp = std::string("stampFC");
+    latte_set_fetch_clauses_for_test(0);
+    const auto single_off = content_key(f.input(), stamp);
+    std::vector<uint8_t> multi(32 + 18 * 16, 0);
+    latte_fx::put_word(multi, 0, 4);
+    latte_fx::put_word(multi, 4, (3u << 23) | (7u << 10) | (1u << 19) | 0x80000000u);  // 16
+    latte_fx::put_word(multi, 8, (32 + 256) / 8);
+    latte_fx::put_word(multi, 12, (3u << 23) | (1u << 10) | 0x80000000u);              // 2
+    latte_fx::put_word(multi, 20, latte_fx::cf_normal(0x14, 1));
+    for (uint32_t i = 0; i < 18; ++i) {
+        latte_fx::put_word(multi, 32 + i * 16, 1u | (0xA0u << 8));
+        latte_fx::put_word(multi, 36 + i * 16, i | (30u << 22) | (2u << 28));
+        latte_fx::put_word(multi, 40 + i * 16, (i * 16) | (2u << 16));
+    }
+    Fixture g = f;
+    g.fs = multi;
+    const auto multi_off = content_key(g.input(), stamp);
+    latte_set_fetch_clauses_for_test(1);
+    test::require(content_key(f.input(), stamp) == single_off,
+                  "FETCH_CLAUSES keeps the key of a single-clause fetch shader");
+    test::require(!(content_key(g.input(), stamp) == multi_off),
+                  "FETCH_CLAUSES salts a multi-clause fetch shader");
+    latte_set_fetch_clauses_for_test(-1);
+    test::require(content_key(g.input(), stamp) == multi_off, "gate off restores the legacy key");
+}
+
 void test_hash_stability() {
     Fixture f;
     const auto k1 = content_key(f.input(), "stampA");
@@ -1003,6 +1036,7 @@ void test_live_counter_split() {
 int main() {
     setenv("NWIIU_SPI_MAP", "1", 1);  // cached at first use, alias toggled by the test hook
     test_spi_alias_cache_switch();
+    test_fetch_clauses_key();
     test_page_in_dir();
     test_page_in_journal();
     test_live_counter_split();

@@ -699,6 +699,13 @@ static void test_effective_surf_async() {
                   "serial mode: always fenced");
 }
 
+static void test_flips_make_full() {
+    test::require(!rt::flips_make_full(5, 0), "threshold 0 is off");
+    test::require(!rt::flips_make_full(1, 2), "below the threshold");
+    test::require(rt::flips_make_full(2, 2), "at the threshold");
+    test::require(rt::flips_make_full(9, 2), "above the threshold");
+}
+
 static void test_parse_snap() {
     test::require(rt::parse_snap(nullptr) == 0, "unset is off");
     test::require(rt::parse_snap("") == 0, "empty is off");
@@ -1782,6 +1789,7 @@ int main() {
     test_surface_async_stream(0, true);
     test_surface_async_stream(2000, true);
     test_parse_snap();
+    test_flips_make_full();
     test_effective_surf_async();
     test_snap_view();
     test_snap_page_mask();

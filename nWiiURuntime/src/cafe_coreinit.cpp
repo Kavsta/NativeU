@@ -203,6 +203,17 @@ CafeCoreinit::CafeCoreinit(
         if (import.module != "coreinit") {
             continue;
         }
+        // Data imports are bound to their own slot address (execution_image).
+        bool data_slot = false;
+        try {
+            data_slot = memory_.read32(address, 0) == address;
+        } catch (const GuestFault&) {
+        }
+        if (data_slot && import.symbol == "MEMAllocFromDefaultHeapEx") {
+            default_alloc_slot_ = address;
+        } else if (data_slot && import.symbol == "MEMFreeToDefaultHeap") {
+            default_free_slot_ = address;
+        }
         if (import.symbol == "environ" ||
             import.symbol == "__cpp_exception_init_ptr" ||
             import.symbol == "__cpp_exception_cleanup_ptr") {
@@ -256,6 +267,29 @@ memory_.patch32(address, abi::kGhsIob);
                                         shared_font->string());
         }
     }
+}
+
+uint32_t CafeCoreinit::default_heap_hook(uint32_t slot) const {
+    if (slot == 0) {
+        return 0;
+    }
+    const uint32_t target = memory_.read32(slot, 0);
+    return target == slot || target == 0 ? 0 : target;
+}
+
+HleAction CafeCoreinit::allocate_default_heap(
+    CPUContext& cpu, uint32_t size, int32_t alignment,
+    std::function<void(CPUContext&, uint32_t)> done) {
+    const uint32_t hook = default_heap_hook(default_alloc_slot_);
+    if (hook != 0 && machine_ != nullptr) {
+        cpu.pc = cpu.lr;
+        machine_->call_module_entry(cpu, hook, size,
+                                    static_cast<uint32_t>(alignment),
+                                    std::move(done));
+        return HleAction::reschedule;
+    }
+    done(cpu, allocate_expanded(image_.mem2_heap_base, size, alignment, cpu.pc));
+    return HleAction::return_to_lr;
 }
 
 bool CafeCoreinit::alarm_fire_enabled() {
@@ -4531,13 +4565,11 @@ runtime.register_handler(
             const uint32_t thread = cpu.gpr[3];
             memory.validate_range(thread, abi::kOsThreadSize, cpu.pc,
                                   MemoryAccess::read);
-            if (abi::read_u32(memory_, thread, abi::kOsThreadTagOffset,
-                              cpu.pc) != abi::kOsThreadTag) {
-                fault("invalid thread", thread, abi::kOsThreadSize, cpu.pc,
-                      MemoryAccess::read);
-            }
-            cpu.gpr[3] = memory.read8(thread + abi::kOsThreadStateOffset,
-                                      cpu.pc) == abi::kThreadMoribund;
+            // Cemu: terminated when MORIBUND or NONE. No tag check: a thread
+            // object that was never created (zeroed, state NONE) counts as
+            // terminated; titles poll a worker slot before first creating it.
+            const uint8_t state = memory.read8(thread + abi::kOsThreadStateOffset, cpu.pc);
+            cpu.gpr[3] = state == abi::kThreadMoribund || state == 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4874,15 +4906,36 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t thread = cpu.gpr[3];
             const uint32_t entry = cpu.gpr[4];
+            // Cemu OSRunThread: a thread in state NONE or MORIBUND runs the
+            // new entry; a default thread whose previous run ended (an engine
+            // giving each core a series of jobs) is reused.
+            const uint8_t state =
+                machine_ == nullptr ? 0xFF
+                                    : abi::read_u8(memory_, thread,
+                                                   abi::kOsThreadStateOffset, cpu.pc);
+            const bool fresh =
+                state == 0 && abi::read_u32(memory_, thread, abi::kOsThreadEntryOffset,
+                                            cpu.pc) == 0;
+            if (NWII_CACHED_GETENV("NWIIU_THREAD_TRACE") != nullptr && machine_ != nullptr)
+                std::fprintf(stderr, "RUN-THREAD thread=%08X entry=%08X lr=%08X state=%u fresh=%d\n",
+                             thread, entry, cpu.lr, state, fresh ? 1 : 0);
+            // The previous job already ran to its end on its own core on
+            // hardware (e.g. it was only released from a rendezvous). The
+            // cooperative scheduler has not run it yet: let it finish, then
+            // retry this call.
+            if (machine_ != nullptr && !fresh && state == abi::kThreadReady &&
+                (thread == abi::kDefaultThreadCore0 || thread == abi::kDefaultThreadCore2) &&
+                machine_->host_thread_count() == 0 && machine_->runnable_elsewhere(thread)) {
+                machine_->block_current(thread + abi::kOsThreadExitValueOffset);
+                return HleAction::reschedule;
+            }
             if (machine_ == nullptr ||
                 (thread != abi::kDefaultThreadCore0 &&
                  thread != abi::kDefaultThreadCore2) ||
                 !machine_->has_thread(thread) || entry == 0 ||
                 (entry & 3) != 0 ||
-                abi::read_u8(memory_, thread, abi::kOsThreadStateOffset,
-                             cpu.pc) != 0 ||
-                abi::read_u32(memory_, thread, abi::kOsThreadEntryOffset,
-                              cpu.pc) != 0) {
+                !(fresh || (state == abi::kThreadMoribund &&
+                            machine_->revive_thread(thread)))) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
@@ -5475,9 +5528,22 @@ runtime.register_handler(
                       abi::kOsMutexSize, cpu.pc);
             }
             mutexes_.erase(address);
-            free_expanded(image_.mem2_heap_base, address, cpu.pc);
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
             memory.write32(pointer, 0, cpu.pc);
+            if (ghs_guest_heap_mutexes_.erase(address) != 0) {
+                // Allocated by the title's default-heap allocator: give it back
+                // to that allocator (Cemu _weak_MEMFreeToDefaultHeap).
+                const uint32_t free_hook = default_heap_hook(default_free_slot_);
+                if (free_hook != 0 && machine_ != nullptr) {
+                    cpu.pc = cpu.lr;
+                    machine_->call_module_entry(
+                        cpu, free_hook, address, 0,
+                        [](CPUContext&, uint32_t) {});
+                    return HleAction::reschedule;
+                }
+                return HleAction::return_to_lr;
+            }
+            free_expanded(image_.mem2_heap_base, address, cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5489,6 +5555,21 @@ runtime.register_handler(
                       cpu.pc);
             }
             validate_range(pointer, 4, cpu.pc, MemoryAccess::write);
+            // Cemu __ghs_mtx_init: the mutex comes from the default heap via
+            // the (possibly title-replaced) MEMAllocFromDefaultHeapEx pointer.
+            if (default_heap_hook(default_alloc_slot_) != 0 && machine_ != nullptr) {
+                return allocate_default_heap(
+                    cpu, abi::kOsMutexSize, 8,
+                    [this, pointer](CPUContext& caller, uint32_t address) {
+                        if (address == 0) {
+                            fault("GHS mutex heap exhausted", pointer, 4,
+                                  caller.pc);
+                        }
+                        init_mutex(address, caller.pc);
+                        ghs_guest_heap_mutexes_.insert(address);
+                        memory_.write32(pointer, address, caller.pc);
+                    });
+            }
             const uint32_t address = allocate_expanded(
                 image_.mem2_heap_base, abi::kOsMutexSize, 8, cpu.pc);
             if (address == 0) {

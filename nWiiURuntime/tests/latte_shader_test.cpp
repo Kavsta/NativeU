@@ -1,9 +1,12 @@
 #include <array>
+#include <bitset>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
+#include "runtime/uniform_range.h"
 #include "test_support.h"
 
 #include <cstdint>
@@ -271,6 +274,59 @@ void test_fetch_rates_mark_instance_inputs() {
             "truncated program reports nothing");
 }
 
+// yoshiroll2 NWIIU_FETCH_CLAUSES: 18 attributes = VTX clause of 16 + VTX clause of 2 + RETURN
+// (GX2InitFetchShaderEx layout). Synthetic fetch words only.
+std::vector<uint8_t> two_clause_fetch_program(uint32_t second = 2) {
+    const auto vtx_cf = [](uint32_t count) {
+        return (3u << 23) | (((count - 1) & 7u) << 10) | ((((count - 1) >> 3) & 1u) << 19) |
+               0x80000000u;
+    };
+    std::vector<uint8_t> bytes(32 + (16 + second) * 16);
+    put_word(bytes, 0, 4);  // clause 1 at byte 32
+    put_word(bytes, 4, vtx_cf(16));
+    put_word(bytes, 8, (32 + 16 * 16) / 8);  // clause 2 right behind it
+    put_word(bytes, 12, vtx_cf(second));
+    put_word(bytes, 16, 0);
+    put_word(bytes, 20, cf_normal(0, 0x14, 1));  // RETURN
+    for (uint32_t i = 0; i < 16 + second; ++i) {
+        const size_t at = 32 + size_t{i} * 16;
+        put_word(bytes, at, 0x1C00A001u);              // VTX fetch, buffer 0
+        put_word(bytes, at + 4, 0x27961000u | i);      // semantic i
+        put_word(bytes, at + 8, 0x000A0000u | (i * 16)); // offset i * 16
+    }
+    return bytes;
+}
+
+void test_fetch_clauses_gate() {
+    const auto fs = two_clause_fetch_program();
+    test::require(nwii::runtime::latte_fetch_clause_count(fs) == 2, "two VTX clauses counted");
+    test::require(nwii::runtime::latte_fetch_clause_count(fetch_program()) == 1, "one clause");
+    nwii::runtime::latte_set_fetch_clauses_for_test(0);
+    const auto legacy = nwii::runtime::latte_vertex_inputs(fs, {});
+    test::require(legacy.size() == 16 && legacy.back().semantic == 15,
+                  "gate off: first clause only (legacy, attributes 17+ lost)");
+    test::require(nwii::runtime::latte_fetch_rates(fs).size() == 16, "gate off: 16 rates");
+    const auto one_off = nwii::runtime::latte_vertex_inputs(fetch_program(), {});
+    nwii::runtime::latte_set_fetch_clauses_for_test(1);
+    const auto all = nwii::runtime::latte_vertex_inputs(fs, {});
+    test::require(all.size() == 18, "gate on: every clause up to RETURN");
+    for (uint32_t i = 0; i < 18; ++i)
+        test::require(all[i].semantic == i && all[i].offset == i * 16 && all[i].buffer == 0,
+                      "gate on: clause order, semantics and offsets kept");
+    test::require(nwii::runtime::latte_fetch_rates(fs).size() == 18, "gate on: 18 rates");
+    test::require(nwii::runtime::latte_vertex_inputs(fetch_program(), {}) == one_off,
+                  "single-clause fetch shader unchanged by the gate");
+    // a 32-attribute shader (2 full clauses) and the attribute-less RETURN-only shader
+    test::require(nwii::runtime::latte_vertex_inputs(two_clause_fetch_program(16), {}).size() == 32,
+                  "two full clauses");
+    std::vector<uint8_t> empty(16);
+    put_word(empty, 4, cf_normal(0, 0x14, 1));
+    test::require(nwii::runtime::latte_vertex_inputs(empty, {}).empty() &&
+                      nwii::runtime::latte_fetch_clause_count(empty) == 0,
+                  "RETURN-only fetch shader has no inputs");
+    nwii::runtime::latte_set_fetch_clauses_for_test(-1);
+}
+
 uint32_t tex_dst_word1(uint32_t destination, uint32_t sx, uint32_t sy,
                        uint32_t sz, uint32_t sw) {
     return 0xF0000000u | destination | (sx << 9) | (sy << 12) |
@@ -469,6 +525,38 @@ void test_reached_alu_nop_continues_to_program_end() {
     test::require(result.vertex_glsl.find("gl_Position") != std::string::npos &&
                       result.vertex_spirv.front() == 0x07230203u,
                   "reached ALU NOP preserves later exports and compiles");
+}
+
+// unisize: the c[] extent read off real translator SPIR-V equals the c[N] indices in the GLSL text.
+void test_uniform_range_extent_matches_glsl() {
+    const auto vs = arithmetic_vertex_program();
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    const auto ext = nwii::runtime::unirange::scan_c_extent(result.vertex_spirv, 1);
+    test::require(ext.valid, "unirange: real vertex SPIR-V recognised");
+    std::bitset<256> from_glsl;
+    const std::string& g = result.vertex_glsl;
+    for (size_t at = g.find("c["); at != std::string::npos; at = g.find("c[", at + 2)) {
+        if (at > 0 && (std::isalnum(static_cast<unsigned char>(g[at - 1])) || g[at - 1] == '_')) continue;
+        if (at >= 5 && g.compare(at - 5, 5, "vec4 ") == 0) continue;  // the declaration c[256]
+        size_t e = at + 2;
+        uint32_t v = 0;
+        bool digits = false;
+        while (e < g.size() && std::isdigit(static_cast<unsigned char>(g[e]))) { v = v * 10 + (g[e] - '0'); ++e; digits = true; }
+        test::require(digits && e < g.size() && g[e] == ']', "unirange: arithmetic program indexes c[] with constants");
+        from_glsl.set(v);
+    }
+    test::require(from_glsl.any(), "unirange: program reads c[]");
+    test::require(ext.used == from_glsl, "unirange: SPIR-V extent equals the c[N] reads of the GLSL");
+    const auto fext = nwii::runtime::unirange::scan_c_extent(result.fragment_spirv, 3);
+    test::require(fext.valid, "unirange: real fragment SPIR-V recognised");
+    // holes of the used set, then wrong set id => unknown
+    for (const auto& h : ext.holes())
+        for (uint32_t v = h.off / 16; v < (h.off + h.len) / 16; ++v)
+            test::require(!from_glsl[v], "unirange: no hole covers a read vector");
+    test::require(!nwii::runtime::unirange::scan_c_extent(result.vertex_spirv, 3).valid, "unirange: wrong set = unknown");
 }
 
 void test_reached_title_arithmetic_and_fetch4_translate() {
@@ -2032,6 +2120,7 @@ void test_pos_invariant_gate() {
 
 int main() {
     test_fetch_rates_mark_instance_inputs();
+    test_fetch_clauses_gate();
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
     setenv("NWIIU_SPI_MAP", "1", 1);
@@ -2085,6 +2174,7 @@ int main() {
     test_dot_modifiers_gate();
     test_ps_debug_in_gate();
     test_pos_invariant_gate();
+    test_uniform_range_extent_matches_glsl();
     test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();

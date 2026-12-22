@@ -1,3 +1,4 @@
+#include "runtime/thread_role.h"
 #include "runtime/pretranslate.h"
 
 #include "runtime/latte_shader.h"
@@ -209,7 +210,7 @@ Result run(const Options& o) {
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
     const unsigned n = std::max(1u, o.threads != 0 ? o.threads : std::min(4u, hw > 2 ? hw - 2 : 1u));
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back(worker);
+    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
     worker();
     for (auto& t : pool) t.join();
 

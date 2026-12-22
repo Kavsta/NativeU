@@ -1,0 +1,189 @@
+# Yoshi's Woolly World (Wii U, EU, WUP-P-AYCP) game profile, update v16.
+#
+# Built from the update's executable (code/pj023.rpx of title 0005000e10184e00 v16)
+# with the base title as the content layer:
+#   python3 tools/native_build.py <base>/code/pj023.rpx --update <update> --config configs/yoshi-eu-v16.toml
+# or straight from a .wua holding base v1 + update v16 (tools/wiiu_pack_wua.sh).
+# Bring-up notes: docs/games/yoshi-bringup.md. Game-specific behaviour belongs here or
+# in the runtime environment, not hard-coded in the runtime.
+project_name  = "Yoshi's Woolly World"
+target_prefix = "yoshi"
+
+[target]
+product_code = "WUP-P-AYCP"
+title_id     = "0005000010184E00"
+sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
+
+[hle_hooks]
+
+# Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
+# Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and
+# content/layout; display-list titles key by PM4 (key_path pm4_dl). Dump scan (EU v16): 56 GFD files + 10
+# bfsha archives, 781 VS / 3405 PS unique stages in ~10 s. 686 of the 764 list records resolve from it; the
+# other 78 (vertex programs the game builds from model archives, not found in these containers) stay in
+# the list for the journal-first path and compile once on a first visit.
+[shader_scan]
+containers = ["nw4f_bfsha", "gfd"]
+roots = ["content/shader", "content/layout", "content/shader_library"]
+compression = ["none"]
+extensions = ["gsh", "bfsha"]
+key_path = "pm4_dl"
+skip_streamout = true
+max_vs_signatures_per_program = 8
+
+# Shipped pipeline list: keys + pipeline state only, no shader data. Union of every harvested Yoshi run
+# (cutscene to swap 4200, boot to the 1-1 start card, cold and warm); grows with tools/yoshi_carry.sh.
+# The .nwpr sidecar (tier "intro" = the opening cutscene's pipelines) lets the card close early.
+[shader_list]
+list       = "configs/yoshi-eu-v16/yoshi-eu-v16.nwpl"
+signatures = "configs/yoshi-eu-v16/yoshi-eu-v16.nwsg"
+gates      = "raster,formats"
+
+[generator]
+# Chained code flavour (wp6 2026-12-20, as Color Splash / WWHD / TPHD): guarded block-to-block tail
+# calls, per-block pc/instruction accounting, one-global lean chain guard. Used with
+# NWIIU_NATIVE_CHAIN=2 + NWIIU_BLOCK_CHAIN=1 (nativeu-fast, i.e. NWIIU_PROFILE=yoshi-fast); on the plain
+# profile the switches are off and the chained runner behaves as the plain one.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Runtime environment: NWIIU_PROFILE=yoshi with NWIIU_TITLE_CONFIG=<this file>.
+# The generic rendering gates validated on the other titles (Wind Waker HD set,
+# configs/wwhd-eu-v0.toml), no title-specific rows yet.
+[env_profile.yoshi]
+NWIIU_IDLE_SKIP = "1"
+# yoshistall 2026-12-21: with the wall-clock tie IDLE_SKIP slept the host until the next 8-16 ms
+# poller (NFP tagDetect / ErrorViewer) while game threads were still runnable: ~80 ms per frame in
+# the 1-4 yarn-wall section (10 fps; sample: 84 % in the IDLE_SKIP sleep). 0 = never sleep while a
+# thread is runnable; untied (boot before pacing) keeps the legacy jump. runtime/idle_skip.h.
+NWIIU_IDLE_SKIP_TIED_US = "0"
+# yoshiroll2 2026-12-21: the paper-roll stream-out passes fetch 16 attributes in one VTX clause and
+# 2 more (the 8th blend key) in a second clause; only the first clause was parsed, so the 8th key of
+# each pass never loaded and the frame whose whole weight sat on it collapsed the sheet (one frame
+# every 12). 1 = parse every VTX clause up to RETURN; cache keys change only for multi-clause fetch
+# shaders. runtime/latte_shader.h latte_fetch_clauses_enabled.
+NWIIU_FETCH_CLAUSES = "1"
+# Pacing: the console runs levels at 60 fps and the world map/hub at 30 fps
+# (Digital Foundry); forcing 60 on the hub doubles game speed (Cemu reports).
+# SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid
+# (interval 1 = 60, 2 = 30); FPS_CAP=60 is a hard ceiling. Never uncapped play.
+NWIIU_SWAP_PACE = "1"
+NWIIU_FPS_CAP = "60"
+# wp12 2026-12-21: audio follows wall time, not the swap count. With swap-clock audio (800 samples
+# per swap) every frame under 60 fps in a level starves the host device: b1 1-1 (level-cold cache,
+# real CoreAudio device, NWIIU_AUDIO_STATS) 11-19 underruns/s, ~1150 in the level = the USER's
+# judder. WALL_CLOCK + a 60 ms cushion: 0 underruns in the same level (only load-screen hitches
+# of 260-650 ms remain). Latency +60 ms.
+NWIIU_AUDIO_WALL_CLOCK = "1"
+NWIIU_AUDIO_CUSHION_MS = "60"
+# wp12 2026-12-21: 1-1 frames that overrun the vblank by 1-3 ms (timeline: same guest CPU, later
+# issue) paid a whole extra vblank. Grace 4 ms at swap interval 1 only (interval 2 = map/hub keeps the
+# exact 29.97 grid): b1 warm 1-1 fps 54.6 -> 55.3, p95 24.5 -> 20.7 ms, >25 ms frames 117 -> 52,
+# map 30.0 unchanged.
+NWIIU_VSYNC_GRACE_US = "4000"
+NWIIU_VSYNC_GRACE_INTERVAL = "1"
+NWIIU_SWKBD = "1"
+NWIIU_POS_INVARIANT = "1"
+NWIIU_TEX_SRGB = "1"
+NWIIU_SCAN_SRGB = "1"
+NWIIU_RT_MIP = "1"
+NWIIU_SHADER_MASK = "1"
+NWIIU_CUBE = "1"
+NWIIU_FETCH4 = "1"
+NWIIU_COMP_REPLICATE = "1"
+NWIIU_RT_DIRECT_SAMPLE = "1"
+NWIIU_SURFACE_CACHE = "1"
+NWIIU_GPU_COPY = "1"
+NWIIU_SHADER_ASYNC = "1"
+NWIIU_STATE_REGS = "1"
+NWIIU_RASTER_STATE = "1"
+NWIIU_ALPHA_TEST = "1"
+NWIIU_SAMPLER_STATE = "1"
+NWIIU_RT_FORMATS = "1"
+NWIIU_TEX_SNORM = "1"
+NWIIU_TEX_MIPS = "1"
+NWIIU_MRT_ACTIVE = "1"
+NWIIU_DEPTH_SAMPLE_FIX = "1"
+NWIIU_DEPTH_COPY = "1"
+NWIIU_EXPORT_BURST = "1"
+NWIIU_SPI_MAP = "1"
+NWIIU_VTX_INT = "1"
+NWIIU_TEX_R16 = "1"
+NWIIU_TEX_SAMPLE_C = "1"
+NWIIU_PACE_VSYNC_SLEEP = "1"
+NWIIU_EABI_STACK_ARGS = "1"
+NWIIU_TEX_ARRAY = "1"
+NWIIU_EXEC_STACK_FIT = "1"
+NWIIU_DEPTH_ARRAY = "1"
+NWIIU_DEPTH_ONLY_PASS = "1"
+NWIIU_DL_DEPTH_VIEW = "1"
+NWIIU_RT_COMP_MAP = "1"
+NWIIU_MUL_NONIEEE = "1"
+NWIIU_SHADER_ASYNC_DISK_HIT = "1"
+NWIIU_POLY_OFFSET = "1"
+NWIIU_DL_SAMPLER_VALUE = "1"
+NWIIU_BLEND_CONSTANT = "1"
+NWIIU_DOT_MODIFIERS = "1"
+NWIIU_DL_PATCH_SHADERS = "1"
+# GX2CopyDisplayList of a GX2-recorded list (material lists copied into the
+# frame list while it records): without this every 3D mesh draw is lost.
+NWIIU_DL_COPY_REPLAY = "1"
+# Context switches restore the render-target bindings (MRT slot clears go
+# through slot 0 in the NULL context).
+NWIIU_CONTEXT_REGS = "2"
+# wp11 2026-12-20: instanced particle quads. The effect system draws its sprites (sparkles, glow
+# puffs, confetti: Kamek's spell + sack in the intro, yarn-ball hits) as GX2 quad-list draws with
+# numInstances > 1 and per-instance fetches (fetch shader src_sel W = instance id). Without these
+# rows the per-instance stream was read per vertex: every quad took its 4 corners from 4 different
+# particles -> long thin screen-wide shards ("vertex explosions"). INSTANCE_FETCH = instance element
+# for every vertex, INSTANCING = CPU de-instancing of every instance (needs VTX_RANGE), same rows
+# as tphd. b1 run y3 vs y1 at swap 2780: shards gone, glow balls + triangle confetti as on hardware.
+NWIIU_INSTANCE_FETCH = "1"
+NWIIU_INSTANCING = "1"
+NWIIU_VTX_RANGE = "1"
+# Shipped list + startup prewarm behind the compile card (wp7): needs NWIIU_TITLE_CONFIG (the launcher
+# sets it). Rows only select the shader path; they do not change rendering. =0 opts out.
+NWIIU_SHADER_LIST = "1"
+NWIIU_SHADER_OPT_CACHE = "1"
+NWIIU_SHADER_PREWARM = "1"
+NWIIU_SHADER_PREWARM_THREADS = "auto"
+# Tiered prewarm: tier "intro" (opening cutscene) first, the card closes when it is built, the rest of the
+# list finishes behind the game. Literal tag = plist::room_tag("intro"); Yoshi saves have no map_name key.
+NWIIU_SHADER_PREWARM_PRIORITY = "rfab7f38f4347ba71"
+# yoshiseam 2026-12-21: transitions. A swap whose draws were skipped for pending async shader builds does not
+# reach the window; the last complete frame stays (cap 3 s per episode, then frames present again).
+# Off with NWIIU_PRESENT_HOLD=0. Logs PRESENT-HOLD on/off lines.
+NWIIU_PRESENT_HOLD = "1"
+NWIIU_PRESENT_HOLD_MAX_MS = "3000"
+# yoshitrans: loading windows (card showing / swap gap >= 100 ms) build shaders in-line, not async.
+# Off with NWIIU_LOAD_BLOCK=0.
+NWIIU_LOAD_BLOCK = "1"
+NWIIU_LOAD_BLOCK_SLOW_MS = "100"
+NWIIU_LOAD_BLOCK_LINGER_MS = "1500"
+
+# Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
+# nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,
+# b1 (Mac mini, 12 cores), opening storybook cutscene (swap interval 2 = 30 fps target), warm shader
+# cache, plain runner, same binary: yoshi 7.5-9.5 fps (guest main thread 77 ms/frame, GPU busy
+# 51-63 ms, 650-865 Metal command buffers/frame) -> 29.4-29.8 fps at the 30 cap (main thread
+# 7.9-9.0 ms, GPU busy 9.1-9.5 ms, 18-19 command buffers); TV frames identical (aligned dumps).
+[env_profile.yoshi-fast]
+base = "nativeu-fast, nativeu-threaded, yoshi"
+
+# nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
+# Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:
+#  - SHADER_OPTIMIZE / MSL_SCALAR_REGS off: Switch shaders are the offline DKSH of the plain SPIR-V (keyed by
+#    its hash); an optimised module would miss. METAL_PARALLEL_STAGES is Metal-only.
+#  - RENDER_THREAD on (CP + deko3d recording on core 1, guest on core 0, pools on core 2: NWIIU_NX_CORES),
+#    ring 256 slots (~3 MiB) instead of 2048 (~25 MiB); one texture preload thread.
+#  - SCAN_SKIP_DRC: the GamePad picture is never shown on the Switch, its per-swap readback is dead work.
+# Needs a runner generated with the chained flavour ([generator] above) for NATIVE_CHAIN=2 / BLOCK_CHAIN.
+[env_profile.yoshi-nx]
+base = "nativeu-fast, nativeu-threaded, yoshi"
+NWIIU_SHADER_OPTIMIZE = "0"
+NWIIU_MSL_SCALAR_REGS = "0"
+NWIIU_METAL_PARALLEL_STAGES = "0"
+NWIIU_RENDER_THREAD_RING = "256"
+NWIIU_TEX_PRELOAD_THREADS = "1"
+NWIIU_SCAN_SKIP_DRC = "1"

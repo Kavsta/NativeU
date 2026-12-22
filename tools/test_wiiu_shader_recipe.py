@@ -120,6 +120,19 @@ class RecipeTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "graphics environment"):
                 recipe.verify(self.game, self.out)
 
+    def test_comma_list_base_with_shared_speed_sets(self):
+        config = self.game / "title.toml"
+        config.write_text(
+            '[env_profile.t]\n'
+            'NWIIU_FETCH4 = "1"\n'
+            '[env_profile.t-fast]\n'
+            'base = "nativeu-fast, nativeu-threaded, t"\n'
+        )
+        env = {"NWIIU_PROFILE": "t-fast", "NWIIU_TITLE_CONFIG": str(config)}
+        self.assertEqual(recipe._title_profile_gates(env), {"FETCH4": "1"})
+        config.write_text('[env_profile.t-fast]\nbase = "nativeu-fast, missing"\n')
+        self.assertEqual(recipe._title_profile_gates(env), {})
+
     def test_failed_scan_cannot_publish(self):
         with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, "merge")):
             with self.assertRaises(subprocess.CalledProcessError):

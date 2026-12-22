@@ -154,11 +154,36 @@ void test_handlers_off() {
                   "gate off (before): GX2SetContextState only records the address, the last mask stays");
     Gx2Runtime::context_regs_override() = -1;
 }
+// NWIIU_CONTEXT_REGS=2: the render-target bindings are context registers too.
+void test_shadow_targets() {
+    test::require(ctx::targets_from("2") && !ctx::targets_from("1") && !ctx::targets_from(nullptr),
+                  "2 = also shadow render targets; 1 keeps them out");
+    Gx2State s;
+    ctx::Shadow shadow;
+    shadow.set_targets(true);
+    s.color_buffers[0] = {true, {0x1000u, 0u}};
+    s.color_buffers[2] = {true, {0x3000u, 2u}};
+    s.depth_buffer_address = 0x4000u;
+    shadow.setup(kCtxA, s);
+    shadow.activate(0, s);  // NULL context: clear slot 2's surface through slot 0
+    s.color_buffers[0] = {true, {0x3000u, 0u}};
+    s.depth_buffer_address = 0;
+    test::require(shadow.activate(kCtxA, s) && s.color_buffers[0].args[0] == 0x1000u &&
+                      s.color_buffers[2].args[0] == 0x3000u && s.depth_buffer_address == 0x4000u,
+                  "switching back restores slot 0 and the depth buffer");
+    ctx::Shadow plain;  // targets off (=1): bindings stay as the NULL context left them
+    plain.setup(kCtxA, s);
+    plain.activate(0, s);
+    s.color_buffers[0] = {true, {0x3000u, 0u}};
+    test::require(plain.activate(kCtxA, s) && s.color_buffers[0].args[0] == 0x3000u,
+                  "without targets the binding is not part of the shadow");
+}
 }  // namespace
 
 int main() {
     test_gate_parse();
     test_shadow_pure();
+    test_shadow_targets();
     test_handlers_on();
     test_handlers_off();
     return 0;

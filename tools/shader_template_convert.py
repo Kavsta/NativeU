@@ -277,6 +277,22 @@ def parse_src_payload(p):
     return out if pos == len(p) else None
 
 
+def read_entry_file(path):
+    """An entry file's bytes; an NWZ1 container (nWiiURuntime/include/runtime/zcache.h) is decoded
+    (dictionary-less frames only: a trained dictionary needs nwiiu_cache_pack unpack first)."""
+    b = open(path, 'rb').read()
+    if b[:4] != b'NWZ1':
+        return b
+    import struct, subprocess
+    if len(b) < 24 or struct.unpack_from('<I', b, 8)[0] != 0:
+        return b''
+    try:
+        raw = subprocess.run(['zstd', '-dc', '-q'], input=b[24:], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return b''
+    return raw if len(raw) == struct.unpack_from('<Q', b, 16)[0] else b''
+
+
 def read_src_dir(cache):
     """key hex -> src dict (+ 'cube': mask or None) of a cache dir's src/ blobs."""
     out, d = {}, os.path.join(cache, 'src')
@@ -285,7 +301,7 @@ def read_src_dir(cache):
     for name in sorted(os.listdir(d)):
         if not name.endswith('.nwsrc'):
             continue
-        u = _unwrap(SRC_MAGIC, open(os.path.join(d, name), 'rb').read())
+        u = _unwrap(SRC_MAGIC, read_entry_file(os.path.join(d, name)))
         s = parse_src_payload(u[1]) if u else None
         if s is None:
             continue

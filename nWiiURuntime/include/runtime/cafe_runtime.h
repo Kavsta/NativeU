@@ -5,6 +5,8 @@
 #include "runtime/cafe_padscore.h"
 #include "runtime/cafe_act.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/pad_latch.h"
+#include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
 
 #include <array>
@@ -51,6 +53,19 @@ public:
     void set_vpad_input(VpadInput input);
     void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
+    // nu-pad fast path: a second, independently published pad sample (the pad
+    // poll thread). VPADRead / KPAD read merge it with the main-thread sample
+    // at read time, lock-free. nullptr = off (the main sample only).
+    void set_fast_pad(const SeqLatch<VpadInput>* latch) { fast_pad_ = latch; }
+    // The host pad as the guest sees it now (main sample merged with the fast one).
+    VpadInput host_pad_sample() const;
+    // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
+    // always; the d-pad bits when NWIIU_STICK_DPAD names the GamePad).
+    uint32_t stick_hold_bits(float lx, float ly, float rx, float ry);
+    // Stick emulation parameters the guest set (VPADSetCrossStickEmulationParamsL).
+    struct CrossStickParams { float rotation{}, range{}, radius{}; bool set{}; };
+    const CrossStickParams& cross_stick_params_l() const { return cross_stick_l_; }
+    void set_stick_dpad_modes(stick_dpad::Modes modes) { stick_modes_ = modes; }
     void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
                           uint64_t arrival_us = 0);
     void cancel_vpad_touch();
@@ -132,8 +147,17 @@ private:
     size_t audio_read_{};
     size_t audio_write_{};
     size_t audio_count_{};
+    // Writers (SDL main thread, tests) serialise on the mutex and publish the
+    // shadow into the latch; guest reads are lock-free (SeqLatch).
     std::mutex vpad_input_mutex_;
     VpadInput vpad_input_{};
+    SeqLatch<VpadInput> vpad_latch_;
+    const SeqLatch<VpadInput>* fast_pad_{};
+    stick_dpad::Pair stick_state_;
+    stick_dpad::State kpad_pro_dpad_state_;
+    stick_dpad::Modes stick_modes_;
+    bool stick_emulation_{true};
+    CrossStickParams cross_stick_l_{};
     uint32_t vpad_last_buttons_{};
     struct VpadTouch {
         uint16_t x{}, y{};

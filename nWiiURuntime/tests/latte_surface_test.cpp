@@ -322,9 +322,33 @@ void test_single_sample_msaa_views() {
     }
 }
 
+// Multisampled colour target (AddrLib numSamples = 1 << aa): 1280x720 RGBA8
+// 2X, default tiling -> 2D thin1; pitch align 32, base align 4096 (two
+// samples per macro tile), size doubles.
+void test_surface_msaa_2x_color_target() {
+    const auto result = calculate_surface_size_and_alignment(
+        {1, 1280, 720, 1, 1, 0x1A, 1, 0x80000003u, 0, 0});
+    test::require(std::holds_alternative<LatteSurfaceLayout>(result),
+                  "2X colour target is supported");
+    test::require(
+        std::get<LatteSurfaceLayout>(result) ==
+            LatteSurfaceLayout{4, 0xD0000, 1280u * 720u * 4u * 2u, 0, 4096, 1280, 1, {}},
+        "2X colour target: 2D thin1, doubled size, AddrLib alignment");
+    const auto x4 = calculate_surface_size_and_alignment(
+        {1, 1280, 720, 1, 1, 0x1A, 2, 0x80000003u, 0, 0});
+    test::require(std::get<LatteSurfaceLayout>(x4).image_size == 1280u * 720u * 4u * 4u &&
+                      std::get<LatteSurfaceLayout>(x4).alignment == 8192,
+                  "4X colour target quadruples size and base alignment");
+    const auto bad = calculate_surface_size_and_alignment(
+        {1, 64, 64, 1, 1, 0x1A, 4, 2, 0, 0});
+    test::require(std::get<LatteSurfaceComputeError>(bad).code ==
+                      LatteSurfaceComputeErrorCode::unsupported_aa,
+                  "AA mode above 8X is rejected");
+}
+
 void test_surface_rejects_unreached_combos() {
     const auto aa = calculate_surface_size_and_alignment(
-        {1, 4, 4, 1, 1, 0x1A, 1, 1, 0, 0});
+        {1, 4, 4, 1, 2, 0x1A, 1, 1, 0, 0});  // multisampled mip chain
     const auto tile = calculate_surface_size_and_alignment(
         {1, 4, 4, 1, 1, 0x1A, 0, 1, 5, 0});
     const auto format = calculate_surface_size_and_alignment(
@@ -381,6 +405,7 @@ void test_mip_level_layout_degrades_2d_to_1d() {
 }
 
 int main() {
+    test_surface_msaa_2x_color_target();
     test_wide_1080p_rgba8_double_scan_buffer();
     test_double_drc_rgba8_scan_buffer();
     test_scan_buffer_rejects_unobserved_layout_enums();

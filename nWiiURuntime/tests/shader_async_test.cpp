@@ -262,9 +262,34 @@ void test_disk_hit_budget() {
                   "disk hits are counted and appended to the summary");
 }
 
+// Build workers run below the guest/audio/render threads (QoS utility by default).
+void test_worker_qos() {
+    test::require(Config{}.qos == 1, "default build QoS is utility");
+#if defined(__APPLE__)
+    auto run_with = [](int qos) {
+        Config c = cfg(1);
+        c.qos = qos;
+        Queue q(c);
+        std::atomic<int> seen{-1};
+        q.request(kA, [&] {
+            qos_class_t cls{};
+            int rel = 0;
+            pthread_get_qos_class_np(pthread_self(), &cls, &rel);
+            seen = static_cast<int>(cls);
+        });
+        q.drain();
+        return seen.load();
+    };
+    test::require(run_with(1) == static_cast<int>(QOS_CLASS_UTILITY), "qos 1 = utility");
+    test::require(run_with(2) == static_cast<int>(QOS_CLASS_BACKGROUND), "qos 2 = background");
+    test::require(run_with(0) != static_cast<int>(QOS_CLASS_UTILITY), "qos 0 inherits");
+#endif
+}
+
 }  // namespace
 
 int main() {
+    test_worker_qos();
     test_disk_hit_budget();
     test_gate_off_default();
     test_inflight_dedupe();

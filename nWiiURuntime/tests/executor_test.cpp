@@ -118,6 +118,22 @@ void native_exit(CPUContext& cpu, nwii::runtime::GuestMemory&) {
     cpu.running = false;
 }
 uint32_t patch_hits;
+// nxspeed: the plain generator's shard dispatcher (project_generator.cpp): it re-tests the block size against
+// cpu.native_instruction_endpoint and returns without running when the block does not fit.
+uint32_t dispatcher_calls;
+void dispatcher_two(CPUContext& cpu, nwii::runtime::GuestMemory&) {
+    if (++dispatcher_calls > 1000) {  // livelock guard: the bug re-entered this forever
+        cpu.running = false;
+        return;
+    }
+    while (cpu.instruction_count < cpu.native_instruction_endpoint) {
+        if (cpu.pc != kCode) return;
+        if (2 > cpu.native_instruction_endpoint - cpu.instruction_count) return;
+        cpu.gpr[3] += 2;
+        cpu.instruction_count += 2;
+        cpu.pc += 8;
+    }
+}
 
 void patched_exit(CPUContext& cpu, nwii::runtime::GuestMemory&) {
     ++patch_hits;
@@ -853,6 +869,64 @@ void test_dispatch_precedence_and_native_thunks() {
         test::require(executor.native_dispatch_count() == 0 &&
                           executor.native_fallback_count() == 1,
                       "oversized native thunk records interpreter fallback");
+    }
+
+    {   // nxperf NWIIU_SLICE_SLACK: an oversized block within the slack runs natively; beyond it, still interpreted
+        auto image = make_image({0x38630001, 0x38630001, 0x38630001});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.set_slice_slack(1);
+        executor.register_native(kCode, 2, native_exit);
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::guest_exit && cpu.gpr[4] == 0xDEADBEEF &&
+                          executor.native_dispatch_count() == 1 && executor.native_fallback_count() == 0,
+                      "slack 1: a block 1 over the budget runs natively");
+        auto image2 = make_image({0x38630001, 0x38630001, 0x38630001});
+        CPUContext cpu2;
+        cpu2.pc = kCode;
+        Executor executor2(image2);
+        executor2.set_slice_slack(1);
+        executor2.register_native(kCode, 3, native_exit);
+        const auto stop2 = executor2.run(cpu2, 1);
+        test::require(stop2.category == StopCategory::instruction_budget && cpu2.gpr[3] == 1 &&
+                          executor2.native_dispatch_count() == 0 && executor2.native_fallback_count() == 1,
+                      "slack 1: a block 2 over the budget is still interpreted (exact tail)");
+    }
+    {   // nxspeed: slack through a dispatcher-style thunk makes progress (nxperf livelock) and overshoots by
+        // exactly the admitted block
+        auto image = make_image({0x38630001, 0x38630001, 0x48000000});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.set_slice_slack(1);
+        dispatcher_calls = 0;
+        executor.register_native(kCode, 2, dispatcher_two);
+        const auto stop = executor.run(cpu, 1);
+        test::require(dispatcher_calls == 1 && cpu.running && cpu.gpr[3] == 2 && cpu.pc == kCode + 8 &&
+                          cpu.instruction_count == 2 && stop.category == StopCategory::instruction_budget,
+                      "slack 1: the dispatcher runs the admitted block once, slice ends 1 late");
+        // without slack the same block is interpreted exactly to the budget
+        auto image2 = make_image({0x38630001, 0x38630001, 0x48000000});
+        CPUContext cpu2;
+        cpu2.pc = kCode;
+        Executor executor2(image2);
+        dispatcher_calls = 0;
+        executor2.register_native(kCode, 2, dispatcher_two);
+        executor2.run(cpu2, 1);
+        test::require(dispatcher_calls == 0 && cpu2.gpr[3] == 1 && cpu2.instruction_count == 1,
+                      "no slack: exact interpreted tail");
+        // a block that fits keeps the slice endpoint (the dispatcher may run on to it)
+        auto image3 = make_image({0x38630001, 0x38630001, 0x38630001, 0x38630001, 0x48000000});
+        CPUContext cpu3;
+        cpu3.pc = kCode;
+        Executor executor3(image3);
+        executor3.set_slice_slack(8);
+        dispatcher_calls = 0;
+        executor3.register_native(kCode, 2, dispatcher_two);
+        executor3.run(cpu3, 4);
+        test::require(dispatcher_calls == 1 && cpu3.gpr[3] == 4 && cpu3.instruction_count == 4,
+                      "fitting block: normal endpoint, rest of the slice interpreted");
     }
 
     {

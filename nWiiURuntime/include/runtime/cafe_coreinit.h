@@ -10,8 +10,10 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -61,6 +63,13 @@ public:
     CafeCoreinit& operator=(CafeCoreinit&&) = delete;
 
     void attach_machine(Machine& machine);
+    // Allocate from the default heap as coreinit-internal code does: through
+    // the title's MEMAllocFromDefaultHeapEx replacement when it installed one
+    // (a guest call; returns reschedule with pc = lr), else from the built-in
+    // MEM2 heap (done runs at once; returns return_to_lr).
+    HleAction allocate_default_heap(
+        CPUContext& cpu, uint32_t size, int32_t alignment,
+        std::function<void(CPUContext&, uint32_t)> done);
     // Returns guest function bindings by import slot for dispatch setup.
     std::map<uint32_t, uint32_t> mount_cafe_libs(const std::filesystem::path& directory);
     HleAction release_cafe_library(CPUContext& cpu);
@@ -451,6 +460,16 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     // cafe_coreinit_mp.cpp: MP task queues (MPInitTaskQ, MPRunTasksFromTaskQ...).
     void register_mp_handlers(CafeRuntime& runtime);
     std::shared_ptr<void> mp_step_keepalive_;
+    // Data-import slots of the default-heap function pointers
+    // (MEMAllocFromDefaultHeapEx, MEMFreeToDefaultHeap). A title may replace
+    // them with its own allocator; coreinit-internal allocations then go
+    // through the replacement (Cemu _weak_MEMAllocFromDefaultHeapEx).
+    uint32_t default_alloc_slot_{};
+    uint32_t default_free_slot_{};
+    std::set<uint32_t> ghs_guest_heap_mutexes_;
+    // Returns the guest function installed in a default-heap slot, or 0
+    // while the slot still points at the built-in HLE import.
+    uint32_t default_heap_hook(uint32_t slot) const;
     void init_message_queue(uint32_t queue, uint32_t buffer, uint32_t count,
                             uint32_t name, uint32_t pc);
     HleAction wait_semaphore(CPUContext& cpu);

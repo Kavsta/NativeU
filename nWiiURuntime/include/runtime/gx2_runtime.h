@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include "runtime/gx2_stream_out.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_visibility.h"
@@ -250,6 +251,7 @@ struct Gx2State {
     Gx2ScalarState<8> stream_out_buffer;
     Gx2ScalarState<8> stream_out_context;
     Gx2ScalarState<8> stream_out_save;
+    Gx2StreamOutState stream_out;  // gx2_stream_out.h
     Gx2ScalarState<5> last_color_clear;
     uint64_t color_clear_count{};
     Gx2ScalarState<4> last_depth_stencil_clear;
@@ -382,6 +384,10 @@ public:
         attach_clock_tie();
     }
     SwapPacer* swap_pacer() { return pacer_.get(); }
+    // nxcount: host time the guest spent in pacing sleeps (vsync/swap sleeps + idle jumps), ns since start.
+    int64_t pace_wait_ns_total() const {
+        return pace_sleep_ns_ + (clock_tie_ ? clock_tie_->idle_sleep_ns() : 0);
+    }
     void attach_event_callback(void* context, Gx2EventCallback callback) {
         event_context_ = context;
         event_callback_ = callback;
@@ -493,6 +499,10 @@ public:
         static const bool on = gx2ctx::enabled_from(std::getenv("NWIIU_CONTEXT_REGS"));
         return on;
     }
+    static bool context_regs_targets() {
+        static const bool on = gx2ctx::targets_from(std::getenv("NWIIU_CONTEXT_REGS"));
+        return on;
+    }
     static int& context_regs_override() {
         static int value = -1;
         return value;
@@ -553,6 +563,9 @@ private:
                                 const RecordedDisplayListCommand& recorded,
                                 uint32_t data_address, uint32_t pc);
     void refresh_prepared_replay();
+    // Stream-out: plans the current draw's writes (gx2_stream_out.h) from the
+    // bound vertex shader's MEM_STREAM writes and stream-out strides.
+    void plan_stream_out(uint32_t count, uint32_t instances);
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
             if (event_dispatch_ && !async_render_) {
@@ -709,7 +722,7 @@ private:
     std::vector<std::string> display_list_handler_names_;
     // gx2lean: which argument register carries the recorded payload address
     // (precomputed from the name; replaces per-command string compares).
-    enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5, surface_pair_r3_r6, depth_pair_r3_r4 };
+    enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5, surface_pair_r3_r6, depth_pair_r3_r4, r4 };
     std::vector<PayloadArg> display_list_payload_arg_;
     // gx2lean replay: one scratch context per nesting depth (replays nest
     // through GX2CallDisplayList), reset per command instead of rebuilt.

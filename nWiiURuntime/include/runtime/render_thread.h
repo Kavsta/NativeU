@@ -177,6 +177,8 @@ public:
     }
     uint64_t submitted() const { return head_.load(std::memory_order_acquire); }
     uint64_t completed() const { return tail_.load(std::memory_order_acquire); }
+    // Ticket a producer is parked on (0 = none). yoshidraw NWIIU_SO_BATCH.
+    uint64_t waiting_ticket() const { return waiting_ticket_.load(std::memory_order_seq_cst); }
     // Blocks until `ticket` commands are completed. False = the ring failed
     // (the consumer reported an error); the caller must not rely on order.
     bool wait(uint64_t ticket) {
@@ -920,6 +922,8 @@ struct SnapshotAudit {
 
 // NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound
 // range (stage 2c), 2 only what the shaders read (stage 2d, snap_plan.h).
+// NWIIU_SNAP_FLIP_FULL=<n>: a shader address triple whose program content changed n times is planned as a full copy.
+inline bool flips_make_full(uint32_t flips, uint32_t threshold) { return threshold != 0 && flips >= threshold; }
 inline uint32_t parse_snap(const char* value) {
     if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;

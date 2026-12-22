@@ -1,3 +1,4 @@
+#include "runtime/pad_script.h"
 #include "runtime/cafe_shared_path.h"
 #include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
@@ -473,7 +474,11 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
             detail = kErrorInvalidPath;
             return std::nullopt;
         }
-        absolute = cwd->second + "/" + std::string(guest_path);
+        absolute = cwd->second;
+        if (absolute.empty() || absolute.back() != '/') {
+            absolute += '/';
+        }
+        absolute += guest_path;
         guest_path = absolute;
     }
     if (guest_path.starts_with(kSharedSavePrefix) && save_root_ &&
@@ -1306,7 +1311,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorAlreadyOpen, mask);
         }
         clients_.insert(client);
-        current_directories_[client] = "/vol/content";
+        // Cemu iosu_fsa.cpp FSAClient: a new client's working directory is
+        // "/", so "vol/content/..." opens content without FSChangeDir.
+        current_directories_[client] = "/";
         last_errors_[client] = kErrorOk;
         return kStatusOk;
     });
@@ -1396,7 +1403,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         const auto found = current_directories_.find(client);
         const std::string_view cwd = found == current_directories_.end()
-                                         ? std::string_view{"/vol/content"}
+                                         ? std::string_view{"/"}
                                          : std::string_view{found->second};
         if (cpu.gpr[5] == 0 || cpu.gpr[6] <= cwd.size()) {
             return finish(client, kErrorInvalidBuffer, mask);
@@ -1480,6 +1487,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
+        pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,

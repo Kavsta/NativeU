@@ -210,7 +210,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> lean_guard;
     std::string tar_path;
     bool interpreter_only = false;
-    std::string_view only_functions_path, edge_path, successor_path;
+    std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -246,6 +246,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                 break;
             }
             path = arguments[index];
+        } else if (arguments[index] == "--extra-roots") {
+            if (++index == arguments.size() || arguments[index].empty() || !extra_roots_path.empty()) {
+                positional.clear();
+                break;
+            }
+            extra_roots_path = arguments[index];
         } else if (arguments[index] == "--only-functions") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -261,7 +267,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
                  "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
-                 "[--only-functions <pcs.txt>] "
+                 "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
@@ -302,7 +308,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         if (!successor_path.empty())
             project_options.hot_successors = read_successors(
                 std::filesystem::path(successor_path), image.sha256);
-        const auto analysis = analyzer::analyze(image);
+        std::set<uint32_t> extra_roots;
+        if (!extra_roots_path.empty())
+            extra_roots = read_address_list(std::filesystem::path(extra_roots_path), "--extra-roots");
+        const auto analysis = analyzer::analyze(image, extra_roots);
         const auto summary =
             generate_native_project(image, analysis, positional[1], config,
                                     project_options);

@@ -264,8 +264,8 @@ void test_exact_imports_and_end_to_end_io() {
                   "initialized client sees ready volume");
     test::require(fixture.call("FSGetCwd", {kClientA, kCmdA, kBuffer, 32,
                                             kAllErrors}) == kOk &&
-                      fixture.guest_string(kBuffer) == "/vol/content",
-                  "content cwd returned");
+                      fixture.guest_string(kBuffer) == "/",
+                  "new client cwd is the root (Cemu FSAClient)");
 
     fixture.string(kPath, "/vol/content//Common/./test.bin");
     fixture.image.memory.write32(kStat + 0x60, 0xAAAAAAAA, 0);
@@ -326,6 +326,20 @@ void test_exact_imports_and_end_to_end_io() {
                                                kAllErrors}) == kOk,
                   "case-insensitive content handle closes");
 
+    // A new client's cwd is "/" (Cemu FSAClient): relative paths that
+    // spell out vol/content open content, bare content-relative ones do not.
+    fixture.string(kPath, "vol/content/Common/test.bin");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                               kHandle, kAllErrors}) == kOk,
+                  "relative vol/content path opens against the root cwd");
+    fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+    fixture.string(kPath, "Common/test.bin");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                               kHandle, kAllErrors}) != kOk,
+                  "content-relative path needs a chdir first");
+    fixture.string(kPath, "/vol/content");
+    test::require(fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors}) == kOk,
+                  "chdir to content root");
     fixture.string(kPath, "Common/test.bin");
     test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
                                                kHandle, kAllErrors}) == kOk,
