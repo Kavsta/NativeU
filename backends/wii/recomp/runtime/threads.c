@@ -3,7 +3,7 @@
 #define _XOPEN_SOURCE 700
 #include <stdio.h>
 #include <stdlib.h>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 #include <ucontext.h>
 #endif
 
@@ -53,6 +53,32 @@ __attribute__((noreturn)) void context_resume(const CallerRegisters *context);
 typedef struct {
   uint64_t x19_to_x30[12], stack, d8_to_d15[8], padding;
 } CallerRegisters;
+#ifdef __SWITCH__
+// Horizon's C library has no ucontext either: the same record serves both ways of saving,
+// as on Windows (platform/switch). A capture keeps what a function must keep for its
+// caller, which is all a resumed save_context needs. devkitA64's GCC ignores `naked` on
+// aarch64, so these are written as whole functions in assembly.
+#define NX_FUNCTION(name, body) \
+  __asm__(".text\n.p2align 2\n.global " #name "\n.type " #name ", %function\n" #name ":\n" body ".size " #name ", . - " #name "\n");
+#define NX_SAVE_CALLEE(base) \
+  "stp x19, x20, [" base ", #0]\n" "stp x21, x22, [" base ", #16]\n" "stp x23, x24, [" base ", #32]\n" \
+  "stp x25, x26, [" base ", #48]\n" "stp x27, x28, [" base ", #64]\n" "stp x29, x30, [" base ", #80]\n" \
+  "stp d8, d9, [" base ", #104]\n" "stp d10, d11, [" base ", #120]\n" "stp d12, d13, [" base ", #136]\n" \
+  "stp d14, d15, [" base ", #152]\n"
+NX_FUNCTION(wii_nx_context_capture, NX_SAVE_CALLEE("x0") "mov x9, sp\n" "str x9, [x0, #96]\n" "mov w0, #0\n" "ret\n")
+NX_FUNCTION(wii_nx_context_resume,
+            "ldp x19, x20, [x0, #0]\n" "ldp x21, x22, [x0, #16]\n" "ldp x23, x24, [x0, #32]\n" "ldp x25, x26, [x0, #48]\n"
+            "ldp x27, x28, [x0, #64]\n" "ldp x29, x30, [x0, #80]\n" "ldr x9, [x0, #96]\n" "mov sp, x9\n"
+            "ldp d8, d9, [x0, #104]\n" "ldp d10, d11, [x0, #120]\n" "ldp d12, d13, [x0, #136]\n" "ldp d14, d15, [x0, #152]\n"
+            "mov w0, #1\n" "ret\n")
+__attribute__((returns_twice)) int wii_nx_context_capture(CallerRegisters *context);  // 0, then 1 once resumed.
+__attribute__((noreturn)) void wii_nx_context_resume(const CallerRegisters *context);
+typedef CallerRegisters ucontext_t;
+#define context_capture wii_nx_context_capture
+#define context_resume wii_nx_context_resume
+#define getcontext(context) context_capture(context)
+#define setcontext(context) context_resume(context)
+#endif
 #elif defined(__x86_64__)
 #define RECORDS_CALLER 1
 typedef struct {
@@ -230,6 +256,8 @@ __attribute__((naked, noreturn)) static void return_to_caller(const CallerRegist
       "movq 56(%rdi), %rsp\n"
       "jmpq *%rax\n");
 }
+#elif defined(__SWITCH__)
+#define return_to_caller(caller) context_resume(caller)
 #else
 __attribute__((naked, noreturn)) static void return_to_caller(const CallerRegisters *caller) {
   __asm__(
@@ -336,6 +364,42 @@ static void start_fresh(Slot *slot, uint32_t pc) {
   running = slot;
   start_on_stack(top, top - FIRST_COMMIT, stack);
 }
+#elif defined(__SWITCH__)
+// Each guest thread's host stack comes from the heap. Horizon commits it at once, so it is
+// far smaller than the 32 MiB elsewhere: WII_RECOMP_HOST_STACK_KIB, 4 MiB by default.
+// TODO(switch): measure the deepest host stack a title reaches and size this from it.
+NX_FUNCTION(wii_nx_start_on_stack, "and x0, x0, #~15\n" "mov sp, x0\n" "mov x29, #0\n" "mov x30, #0\n" "b thread_start\n")
+__attribute__((noreturn)) void wii_nx_start_on_stack(void *top);
+#define start_on_stack wii_nx_start_on_stack
+
+static size_t host_stack_bytes(void) {
+  static size_t bytes;
+  if (!bytes) {
+    const char *wanted = getenv("WII_RECOMP_HOST_STACK_KIB");
+    bytes = (wanted && atoi(wanted) >= 256 ? (size_t)atoi(wanted) : 4096u) * 1024u;
+  }
+  return bytes;
+}
+
+static void free_stack(Slot *slot) {
+  if (slot->stack && !stack_in_use(slot)) free(slot->stack);
+  slot->stack = 0;
+}
+
+static void start_fresh(Slot *slot, uint32_t pc) {
+  free_stack(slot);  // From an earlier thread with its context here.
+  size_t bytes = host_stack_bytes();
+  uint8_t *stack = aligned_alloc(4096, bytes);
+  if (!stack) {
+    fprintf(stderr, "stop: no memory for a thread's stack (%zu KiB)\n", bytes >> 10);
+    exit(5);
+  }
+  start_pc = pc;
+  slot->resume_pc = 0;
+  slot->stack = stack;
+  running = slot;
+  start_on_stack(stack + bytes);
+}
 #else
 static void free_stack(Slot *slot) {
   if (slot->stack && !stack_in_use(slot)) free(slot->stack);
@@ -438,6 +502,12 @@ __attribute__((naked)) void name(void) { \
       "addq $72, %rsp\n" \
       "ret\n"); \
 }
+#elif defined(__SWITCH__)
+// The same stub as below, as a whole function in assembly (GCC ignores naked here).
+#define RECORDING_STUB(name, recorded) \
+NX_FUNCTION(name, "sub sp, sp, #176\n" NX_SAVE_CALLEE("sp") "add x9, sp, #176\n" "str x9, [sp, #96]\n" "mov x0, sp\n" \
+            "bl " #recorded "\n" "ldp x29, x30, [sp, #80]\n" "add sp, sp, #176\n" "ret\n") \
+void name(void);
 #else
 #define RECORDING_STUB(name, recorded) \
 __attribute__((naked)) void name(void) { \

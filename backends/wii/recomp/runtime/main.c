@@ -35,7 +35,12 @@
 Cpu cpu;
 #endif
 
+#ifdef __SWITCH__
+// Horizon commits a thread's stack when it starts. TODO(switch): size from the deepest run measured.
+#define STACK_BYTES (16u * 1024u * 1024u)
+#else
 #define STACK_BYTES (1024u * 1024u * 1024u)
+#endif
 
 // PC builds are compiled for x86-64-v3 (build_file.py): AVX2, FMA and BMI, which Intel's
 // Haswell, AMD's Zen and later have. On an older processor the first such instruction would

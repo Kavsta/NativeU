@@ -16,9 +16,16 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef __SWITCH__
 #include <sys/mman.h>
+#endif
 
-#if defined(__x86_64__)
+#if defined(__SWITCH__)
+// Horizon (backends/wii/platform/switch): the window's place is found at run time, as the
+// address space is laid out per process, so translated code reaches it through a pointer.
+extern uint8_t *guest_window;
+#define GUEST_BASE_ADDRESS ((unsigned long long)(uintptr_t)guest_window)
+#elif defined(__x86_64__)
 #define GUEST_BASE_ADDRESS 0x100000000000ull  // 16 TiB, clear of where macOS and Linux place programs.
 #elif defined(__aarch64__) && defined(__APPLE__)
 #define GUEST_BASE_ADDRESS 0x8000000000ull    // 512 GiB, above Darwin's shared cache.
@@ -28,7 +35,11 @@
 #error "no guest memory address chosen for this processor"
 #endif
 
+#ifdef __SWITCH__
+#define GUEST_BASE guest_window
+#else
 #define GUEST_BASE ((uint8_t *)GUEST_BASE_ADDRESS)
+#endif
 #ifdef _WIN32
 // On Windows a title's library can't name a variable in the console directly, so the
 // processor state and the interrupt count sit at a fixed address too, 256 MiB past the
@@ -52,7 +63,9 @@ extern uint8_t *mem2;
 // Reserves the window and opens its three memories, all zero. Calling it again starts
 // them over at zero, which tests use. Stops the program if the address is taken. Files
 // that ask for strict POSIX (threads.c) don't see MAP_ANON on macOS, and don't need this.
-#if defined(MAP_ANON) || defined(MAP_ANONYMOUS)
+#if defined(__SWITCH__)
+void guest_memory_reserve(void);  // platform/switch/src/nx_guest_memory.c
+#elif defined(MAP_ANON) || defined(MAP_ANONYMOUS)
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif

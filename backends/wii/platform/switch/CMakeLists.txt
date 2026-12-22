@@ -1,0 +1,90 @@
+# Switch: the Wii runtime (backends/wii/recomp) as a Nintendo Switch homebrew program (libnx),
+# built with devkitA64:
+#   cmake -S backends/wii/platform/switch -B build-nx -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \
+#         [-DNX_WII_GENERATED=<a title's recomp/build-<ID>/generated>] [-DNX_WII_NAME=wii_recomp_nx]
+# Without NX_WII_GENERATED only the runtime library and a title-less NRO are built (it stops with "no title").
+# With it, the title's translated C is compiled for the A57 and linked in: one NRO, no dynamic loading.
+# Generated code and disc files are the owner's own and never go into the repository.
+cmake_minimum_required(VERSION 3.20)
+project(wii_recomp_switch LANGUAGES C)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "NintendoSwitch")
+    message(FATAL_ERROR "backends/wii/platform/switch needs the devkitPro Switch toolchain (Switch.cmake)")
+endif()
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_EXTENSIONS ON)
+get_filename_component(R "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/runtime" ABSOLUTE)
+get_filename_component(T "${CMAKE_CURRENT_SOURCE_DIR}/../../recomp/translate" ABSOLUTE)
+set(NX_WII_NAME "wii_recomp_nx" CACHE STRING "NRO name")
+
+# The same interface stamp build_file.py gives the Mac build, so a title built against other headers is refused.
+set(_digest "")
+foreach(h cpu.h guest_memory.h title.h modules.h)
+    file(READ ${R}/${h} _bytes HEX)
+    string(APPEND _digest "${_bytes}")
+endforeach()
+string(SHA256 _sha "${_digest}")  # over the hex text; only consistency within this build matters
+string(SUBSTRING "${_sha}" 0 16 _sha16)
+set(TITLE_INTERFACE "-DTITLE_INTERFACE=0x${_sha16}ull")
+
+# As build_file.py's FLAGS: the PowerPC's arithmetic, not C's undefined behaviour.
+set(WII_FLAGS -w -fno-strict-aliasing -fwrapv -fsigned-char -ffp-contract=off -ffunction-sections -fdata-sections)
+
+# ---- the runtime ----
+file(GLOB RUNTIME_SOURCES ${R}/*.c)
+set(LEFT_OUT audio_output_linux.c audio_output_mac.c audio_output_win.c remote_link_mac.c remote_link_linux.c
+    remote_link_hidraw.c remote_link_win.c gx_vulkan.c gx_vulkan_device.c gx_vulkan_pipeline.c gx_vulkan_window.c
+    gx_metal_shader.c gx_gl.c win_compat.c guest_memory.c pads.c net_ip.c net_ssl.c net_routes.c)
+foreach(name ${LEFT_OUT})
+    list(REMOVE_ITEM RUNTIME_SOURCES ${R}/${name})
+endforeach()
+set_source_files_properties(${R}/main.c PROPERTIES COMPILE_DEFINITIONS main=wii_console_main)
+
+# The data the console carries inside (embed.py, as the Mac build does).
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+file(GLOB DATA_FILES ${R}/data/*.bin)
+set(DATA_SOURCES)
+foreach(data ${DATA_FILES})
+    get_filename_component(stem ${data} NAME_WE)
+    set(out ${CMAKE_CURRENT_BINARY_DIR}/data_${stem}.c)
+    add_custom_command(OUTPUT ${out} COMMAND ${Python3_EXECUTABLE} ${T}/embed.py ${data} ${out} data_${stem} DEPENDS ${data})
+    list(APPEND DATA_SOURCES ${out})
+endforeach()
+
+set(S ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
+    ${S}/nx_wii_main.c ${S}/nx_guest_memory.c ${S}/nx_glfw.c ${S}/nx_title_link.c ${S}/nx_remote_link.c
+    ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/nx_posix.c ${S}/nx_portable.c)
+target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} -O2)
+target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_NX GX_FIRST_NX)
+string(REPLACE "-D" "" _ti "${TITLE_INTERFACE}")
+target_compile_definitions(wii_runtime_nx PRIVATE ${_ti})
+
+# ---- the title ----
+set(TITLE_SOURCES)
+if(NX_WII_GENERATED)
+    # The generated files include "../../runtime/title.h", found beside the file first. So they are copied
+    # to gen/title/generated, where ../../runtime is this checkout's runtime (gen/runtime).
+    set(GEN ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    file(MAKE_DIRECTORY ${GEN}/title)
+    file(CREATE_LINK ${R} ${GEN}/runtime SYMBOLIC)
+    file(COPY ${NX_WII_GENERATED}/ DESTINATION ${GEN}/title/generated FILES_MATCHING PATTERN "*.c" PATTERN "*.h")
+    file(GLOB TITLE_SOURCES ${GEN}/title/generated/*.c)
+    list(LENGTH TITLE_SOURCES _n)
+    message(STATUS "switch: ${_n} translated files from ${NX_WII_GENERATED}")
+    add_library(wii_title_nx OBJECT ${TITLE_SOURCES})
+    target_include_directories(wii_title_nx BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(wii_title_nx PRIVATE ${WII_FLAGS} -O2)
+    target_compile_definitions(wii_title_nx PRIVATE ${_ti})
+endif()
+
+# ---- the program ----
+if(TITLE_SOURCES)
+    add_executable(${NX_WII_NAME} $<TARGET_OBJECTS:wii_title_nx>)
+else()
+    add_executable(${NX_WII_NAME} ${S}/nx_no_title.c)
+endif()
+target_link_libraries(${NX_WII_NAME} PRIVATE -Wl,--whole-archive wii_runtime_nx -Wl,--no-whole-archive)
+target_link_options(${NX_WII_NAME} PRIVATE -Wl,--gc-sections -Wl,-Map,${NX_WII_NAME}.map)
+nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_NAME}" AUTHOR "Wii Recomp" VERSION "0.1-switch1")
+nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)

@@ -415,7 +415,7 @@ static void write_pair(uint32_t low_address, uint32_t value) {
 // WII_RECOMP_GX_INLINE=1.
 static int threaded = -1;
 static uint64_t ring_added;  // Every byte handed to the commands thread, for the stream report.
-#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32)
+#if defined(__linux__) || defined(__APPLE__) || defined(_WIN32) || defined(__SWITCH__)
 #define RING_BYTES (16u * 1024u * 1024u)
 #define EMPTY_TURNS_BEFORE_SLEEP 200
 #define EMPTY_SLEEP_NANOSECONDS 50000
@@ -544,7 +544,7 @@ static void *commands_thread(void *unused) {
 
 // Memory with no name in the file system, to map twice. macOS has no memfd_create, so it
 // takes shared memory under a name, and drops the name at once.
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__SWITCH__)
 static int ring_file(void) {
 #ifdef __APPLE__
   char name[32];
@@ -587,9 +587,17 @@ static uint8_t *map_ring_twice(void) {
 #endif
 
 static int start_commands_thread(void) {
+#ifdef __SWITCH__
+  // Horizon can't map the same memory twice in a row, so for now the commands run on the
+  // game's thread. TODO(switch): a ring that copies a command crossing its end into a
+  // spare tail, so the commands get the console's third core.
+  return 0;
+#endif
 #ifdef _WIN32
   uint8_t *both = map_ring_twice();
   if (!both) return 0;
+#elif defined(__SWITCH__)
+  uint8_t *both = 0;
 #else
   int file = ring_file();
   if (file < 0 || ftruncate(file, RING_BYTES)) return 0;

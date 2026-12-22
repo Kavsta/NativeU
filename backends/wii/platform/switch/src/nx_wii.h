@@ -1,0 +1,18 @@
+// Switch: what the Horizon platform files share.
+#pragma once
+#include <stdint.h>
+
+// The folder on the SD card that holds everything (env.txt, disc/, saves, logs).
+#define NX_WII_ROOT "sdmc:/wii_recomp"
+
+void nx_wii_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+// The screen the backend draws into, made once (src/gx_nx.c), and whether the HOME menu asked to close.
+int nx_wii_should_close(void);
+void nx_wii_request_close(void);
+
+// nx_portable.c, tested on the host:
+// 32 kHz stereo to 48 kHz: `in_frames` (even) in, in_frames * 3 / 2 out; `last` carries the frame before.
+void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);
+int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.
+uint64_t nx_glsl_key(int kind, const char *text);    // A shader text's key (FNV-1a 64, salted by stage).
+char *nx_dirname(char *path);                        // POSIX dirname.

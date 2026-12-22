@@ -19,6 +19,12 @@
 #include <unistd.h>
 #endif
 
+#ifdef __SWITCH__
+#define RUSAGE_SWITCHES(usage) 0L  // Horizon keeps no count of preemptions.
+#else
+#define RUSAGE_SWITCHES(usage) (usage).ru_nivcsw
+#endif
+
 #include "audio.h"
 #include "cpu.h"
 #include "debug.h"
@@ -330,7 +336,7 @@ void stage_frame(float gap_ms) {
     fprintf(stderr, "slow frame %.1f ms: stream %.1f, present %.1f, disc %.1f, audio %.1f, idle %.1f (longest %.1f), preempted %ld, "
             "waited for graphics %.1f (%u peeks, %u pokes, %u box reads, %u copies touched)\n",
             (double)gap_ms, stage_ticks[STAGE_STREAM] * ms, stage_ticks[STAGE_PRESENT] * ms, stage_ticks[STAGE_DISC] * ms,
-            stage_ticks[STAGE_AUDIO] * ms, stage_ticks[STAGE_IDLE] * ms, longest_idle * ms, usage.ru_nivcsw - switches_before,
+            stage_ticks[STAGE_AUDIO] * ms, stage_ticks[STAGE_IDLE] * ms, longest_idle * ms, RUSAGE_SWITCHES(usage) - switches_before,
             stage_ticks[STAGE_HANDED] * ms, notes[NOTE_PEEK], notes[NOTE_POKE], notes[NOTE_BOX], notes[NOTE_TOUCH]);
   }
   if (slow_samples < 0) slow_samples = getenv("WII_RECOMP_SLOW_SAMPLES") != 0;
@@ -348,7 +354,7 @@ void stage_frame(float gap_ms) {
   }
   memset(notes, 0, sizeof notes);
   samples_frame(gap_ms > 20);
-  switches_before = usage.ru_nivcsw;
+  switches_before = RUSAGE_SWITCHES(usage);
   memset(stage_ticks, 0, sizeof stage_ticks);
   longest_idle = 0;
 }

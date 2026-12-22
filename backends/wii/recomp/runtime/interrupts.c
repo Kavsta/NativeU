@@ -85,7 +85,12 @@ void time_start(void) {
 #else
   struct tm local;
   localtime_r(&now, &local);
-  time_base_offset = wii_ticks_at(now, local.tm_gmtoff) - monotonic_ticks();
+#ifdef __SWITCH__
+  long utc_offset = 0;  // TODO(switch): the console's time zone (timeGetCurrentTimeZone...); newlib's tm has no tm_gmtoff.
+#else
+  long utc_offset = local.tm_gmtoff;
+#endif
+  time_base_offset = wii_ticks_at(now, utc_offset) - monotonic_ticks();
 #endif
 }
 
