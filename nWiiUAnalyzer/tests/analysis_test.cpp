@@ -380,6 +380,21 @@ void test_unexplained_ctr_values_stay_unresolved() {
 }
 }
 
+// nxperf: a seed list roots extra entries (indirect-transfer targets the static walk did not reach).
+void test_extra_roots_become_function_entries() {
+    // Entry: blr; then 0x02000004 is only reachable by an indirect transfer: nop; nop; blr.
+    const auto image = code_image({0x4E800020, 0x60000000, 0x60000000, 0x4E800020});
+    const auto plain = nwiiu::analyzer::analyze(image);
+    test::require(plain.functions.size() == 1 && !plain.functions.contains(0x02000004),
+                  "unseeded: no function at the indirect target");
+    const auto seeded = nwiiu::analyzer::analyze(image, {0x02000004, 0x02000006, 0x0F000000});
+    test::require(seeded.functions.contains(0x02000004), "seeded entry becomes a function");
+    test::require(seeded.functions.at(0x02000004).discovery_reasons == std::set<std::string>{"seed"},
+                  "seed discovery reason");
+    test::require(seeded.functions.at(0x02000004).instruction_count == 3, "seeded function decodes to blr");
+    test::require(seeded.functions.size() == 2, "unaligned and out-of-code seeds are ignored");
+}
+
 int main() {
     test::TempDir temp;
     const auto path = temp.path() / "fixture.rpx";
@@ -390,6 +405,7 @@ int main() {
                                            0x02000000};
     const auto image = nwiiu::analyzer::load_rpx(path, target);
 
+    test_extra_roots_become_function_entries();
     const auto analysis = nwiiu::analyzer::analyze(image);
     test::require(analysis.functions.size() == 2, "function count");
 

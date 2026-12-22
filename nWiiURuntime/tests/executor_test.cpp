@@ -855,6 +855,29 @@ void test_dispatch_precedence_and_native_thunks() {
                       "oversized native thunk records interpreter fallback");
     }
 
+    {   // nxperf NWIIU_SLICE_SLACK: an oversized block within the slack runs natively; beyond it, still interpreted
+        auto image = make_image({0x38630001, 0x38630001, 0x38630001});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.set_slice_slack(1);
+        executor.register_native(kCode, 2, native_exit);
+        const auto stop = executor.run(cpu, 1);
+        test::require(stop.category == StopCategory::guest_exit && cpu.gpr[4] == 0xDEADBEEF &&
+                          executor.native_dispatch_count() == 1 && executor.native_fallback_count() == 0,
+                      "slack 1: a block 1 over the budget runs natively");
+        auto image2 = make_image({0x38630001, 0x38630001, 0x38630001});
+        CPUContext cpu2;
+        cpu2.pc = kCode;
+        Executor executor2(image2);
+        executor2.set_slice_slack(1);
+        executor2.register_native(kCode, 3, native_exit);
+        const auto stop2 = executor2.run(cpu2, 1);
+        test::require(stop2.category == StopCategory::instruction_budget && cpu2.gpr[3] == 1 &&
+                          executor2.native_dispatch_count() == 0 && executor2.native_fallback_count() == 1,
+                      "slack 1: a block 2 over the budget is still interpreted (exact tail)");
+    }
+
     {
         ExecutionImage image;
         Executor executor(image);

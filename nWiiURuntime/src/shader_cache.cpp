@@ -1145,6 +1145,10 @@ bool ShaderDiskCache::store_stage(const ShaderKey& key, const LatteStage& s) {
     return ok;
 }
 
+bool ShaderDiskCache::has_translation(const ShaderKey& key) const {
+    return std::filesystem::exists(path("tr", key, ".nwtr"));
+}
+
 bool ShaderDiskCache::has_stage(const ShaderKey& key) const {
     return std::filesystem::exists(path("st", key, ".nwst"));
 }

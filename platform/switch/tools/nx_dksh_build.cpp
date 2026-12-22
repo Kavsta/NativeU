@@ -148,7 +148,6 @@ int main(int argc, char** argv) {
             std::vector<uint32_t> words(r.cbegin(), r.cend());
             std::ofstream(glsl_spv_out / (key + ".spv"), std::ios::binary)
                 .write(reinterpret_cast<const char*>(words.data()), std::streamsize(words.size() * 4));
-            if (stage == "comp") continue;  // compute has no deko3d route yet
             char hex[17];
             nwii::nx::hex16(nwii::nx::fnv1a64(std::span<const uint8_t>(
                                 reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4)),

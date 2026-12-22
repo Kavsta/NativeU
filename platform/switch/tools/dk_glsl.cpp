@@ -18,6 +18,20 @@ void drop_sets(spvc_compiler compiler, spvc_resources resources, spvc_resource_t
         spvc_compiler_unset_decoration(compiler, list[i].id, SpvDecorationDescriptorSet);
     }
 }
+// SDL_GPU compute: set 0 = read-only storage buffers, set 1 = read-write ones; deko3d has one SSBO namespace per
+// stage, so (set, binding) -> set * kDkSsboSetStride + binding (the shim's kComputeRwBase must equal the stride).
+void remap_storage_bindings(spvc_compiler compiler, spvc_resources resources) {
+    const spvc_reflected_resource* list = nullptr;
+    size_t count = 0;
+    if (spvc_resources_get_resource_list_for_type(resources, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &list, &count) !=
+        SPVC_SUCCESS)
+        return;
+    for (size_t i = 0; i < count; ++i) {
+        const unsigned set = spvc_compiler_get_decoration(compiler, list[i].id, SpvDecorationDescriptorSet);
+        const unsigned binding = spvc_compiler_get_decoration(compiler, list[i].id, SpvDecorationBinding);
+        spvc_compiler_set_decoration(compiler, list[i].id, SpvDecorationBinding, set * kDkSsboSetStride + binding);
+    }
+}
 }  // namespace
 
 const char* uam_stage_name(DkGlslStage stage) {
@@ -55,6 +69,7 @@ DkGlslResult spirv_to_deko_glsl(std::span<const uint32_t> spirv) {
     }
     spvc_resources resources = nullptr;
     if (spvc_compiler_create_shader_resources(compiler, &resources) == SPVC_SUCCESS) {
+        if (result.stage == DkGlslStage::compute) remap_storage_bindings(compiler, resources);
         for (auto type : {SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, SPVC_RESOURCE_TYPE_STORAGE_BUFFER,
                           SPVC_RESOURCE_TYPE_SAMPLED_IMAGE, SPVC_RESOURCE_TYPE_SEPARATE_IMAGE,
                           SPVC_RESOURCE_TYPE_SEPARATE_SAMPLERS, SPVC_RESOURCE_TYPE_STORAGE_IMAGE}) {

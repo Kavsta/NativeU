@@ -137,6 +137,16 @@ int main() {
     CHECK(r.used() == 0 && r.free_ranges() == 1);
     CHECK(r.allocate(4096, 4096) == 0);
 
+    // best fit: a small request takes the smallest hole that fits, the big hole stays whole
+    RangeAllocator bf(10000);
+    const uint64_t a0 = bf.allocate(1000, 1), a1 = bf.allocate(100, 1), a2 = bf.allocate(2000, 1), a3 = bf.allocate(100, 1);
+    CHECK(a0 == 0 && a1 == 1000 && a2 == 1100 && a3 == 3100);
+    bf.release(a0, 1000);  // hole 1000 at 0
+    bf.release(a2, 2000);  // hole [1100,3100) = 2000 (not adjacent to a0's hole: a1 still live)
+    CHECK(bf.allocate(900, 1) == 0);      // the 1000 hole, not the 2000 one nor the 6800 tail
+    CHECK(bf.allocate(1900, 1) == 1100);  // then the 2000 hole
+    CHECK(bf.allocate(5000, 1) == 3200);  // the tail
+
     if (g_failures == 0) std::printf("nx_dk_map_test: all passed\n");
     return g_failures == 0 ? 0 : 1;
 }

@@ -31,6 +31,7 @@
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
 #include "runtime/shader_optimizer.h"
 
 #include <memory>
@@ -3123,6 +3124,24 @@ private:
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile(progress::LiveKind::pipeline);
+        // NWIIU_SPIRV_LEASE=1 (Switch default): the translation's SPIR-V lives only while this pipeline builds.
+        static const bool spirv_lease_on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        const spirvlease::Lease spirv_lease(
+            translated,
+            [](const std::array<uint64_t, 2>& k, LatteTranslation& out) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr &&
+                       cache->disk().load(shcache::ShaderKey{k[0], k[1]}, out) ==
+                           shcache::ShaderDiskCache::Load::hit;
+            },
+            [](const std::array<uint64_t, 2>& k) {
+                auto* cache = shcache::ShaderCache::instance();
+                return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+            },
+            spirv_lease_on);
         const bool metal = backend_ == msl::Backend::metal;
         const auto card_fragment = metal ? msl::color_splash_card_fragment(translated.fragment_spirv)
                                          : msl::ColorSplashCardFragment::none;

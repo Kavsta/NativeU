@@ -11,6 +11,7 @@
 #include "runtime/lean_import.h"
 #include "runtime/patch_bypass.h"
 #include "runtime/pc_log.h"
+#include "runtime/fallback_log.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -1715,7 +1716,8 @@ ExecutionSlice Executor::run_slice(
         }
         if (native != nullptr &&
             native->instruction_count <=
-                absolute_instruction_endpoint - cpu.instruction_count) {
+                absolute_instruction_endpoint - cpu.instruction_count +
+                    slice_slack_) {
             ++counts.dispatches;
             cpu.current_instruction.reset();
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
@@ -1942,6 +1944,7 @@ ExecutionSlice Executor::run_slice(
 
 
         ++counts.interp_steps;
+        if (fallback_log::on()) fallback_log::step(cpu.pc, native != nullptr);  // nxperf
         try {
             step(cpu);
         } catch (const GuestFault& fault) {

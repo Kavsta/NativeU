@@ -19,15 +19,23 @@ int main() {
     };
     auto set = [&](const char* n, const char* v) { env[n] = v; };
 
-    CHECK(apply_env_defaults(get, set) == 2);
+    const int total = static_cast<int>(sizeof(nwii::nx::kBringupEnvDefaults) / sizeof(nwii::nx::kBringupEnvDefaults[0]));
+    CHECK(apply_env_defaults(get, set) == total);
+    CHECK(env["NWIIU_SPIRV_LEASE"] == "1");
+    CHECK(env["NWIIU_TEX_BC_NATIVE"] == "1");      // nxkit2 defaults
+    CHECK(env["NWIIU_TEX_BUDGET_MB"] == "256");
     CHECK(env["NWIIU_PIPELINE_RETRY"] == "1");
     CHECK(env["NWIIU_NX_BUILTINS"] == "1");
     CHECK(apply_env_defaults(get, set) == 0);  // idempotent
 
     env.clear();
     env["NWIIU_PIPELINE_RETRY"] = "0";  // env.txt turned it off: kept
-    CHECK(apply_env_defaults(get, set) == 1);
+    env["NWIIU_TEX_BUDGET_MB"] = "0";   // env can still turn the budget off
+    env["NWIIU_TEX_BC_NATIVE"] = "0";   // ... and BC native
+    CHECK(apply_env_defaults(get, set) == total - 3);
     CHECK(env["NWIIU_PIPELINE_RETRY"] == "0");
+    CHECK(env["NWIIU_TEX_BUDGET_MB"] == "0");
+    CHECK(env["NWIIU_TEX_BC_NATIVE"] == "0");
     CHECK(env["NWIIU_NX_BUILTINS"] == "1");
 
     if (g_failures == 0) std::printf("nx_env_defaults_test: PASS\n");

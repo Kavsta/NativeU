@@ -11,12 +11,16 @@
 #include "runtime/machine.h"
 #include "runtime/wiiu_renderer.h"
 
+#include "nx/bench.h"
 #include "nx/nx_platform.h"
+#include "runtime/fallback_log.h"
+#include "runtime/frame_cost.h"
 #include <malloc.h>
 #include "nx/nx_present.h"
 #include "nx/sdl_nx.h"
 
 #include <switch.h>
+#include <arpa/inet.h>
 #include <sys/stat.h>
 
 #include <atomic>
@@ -119,13 +123,13 @@ public:
             last_draws_ = g.draws;
             last_n_ = n;
             nx::log("nxm2: present=%llu t=%.1fs fps=%.1f draws/frame=%.1f passes=%llu pipelines=%llu failed=%llu "
-                    "shaders=%llu misses=%llu textures=%lld submits=%llu qerr=%llu",
+                    "shaders=%llu misses=%llu textures=%lld submits=%llu qerr=%llu dispatches=%llu",
                     static_cast<unsigned long long>(n), s, s > 0 ? double(n) / s : 0.0,
                     frames ? double(draws) / double(frames) : 0.0, static_cast<unsigned long long>(g.passes),
                     static_cast<unsigned long long>(g.pipelines), static_cast<unsigned long long>(g.pipelines_failed),
                     static_cast<unsigned long long>(g.shaders_loaded), static_cast<unsigned long long>(g.shader_misses),
                     static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
-                    static_cast<unsigned long long>(g.queue_errors));
+                    static_cast<unsigned long long>(g.queue_errors), static_cast<unsigned long long>(g.dispatches));
         }
         if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n)) {
             std::vector<uint8_t> back;
@@ -218,23 +222,81 @@ void run_title(void*) {
 #ifdef NWIIU_NX_TRANSLATOR_STAMP
         nx::log("nxm2b: translator stamp %s (must equal the Mac cache's)", NWIIU_NX_TRANSLATOR_STAMP);
 #endif
+        if (const char* t = std::getenv("NWIIU_NX_ALLOCTRACK"); t != nullptr && t[0] == '1') nx::alloc_track_enable();
         auto swaps = [&]() -> uint64_t { return gpu ? nx_sdl_presents() : scan_display->swaps(); };
         GpuCapture capture;
 
         runtime::ExecutionStop stop;
         uint64_t executed = 0;
         auto last_beat = Clock::now();
+        // nxperf: NWIIU_BENCH=<tag> -> sdmc:/nxport/bench.csv rows (see nx/bench.h); ticks are 19.2 MHz CNTPCT.
+        const char* bench_tag = std::getenv("NWIIU_BENCH");
+        const uint64_t bench_every = std::getenv("NWIIU_BENCH_EVERY") ? std::strtoull(std::getenv("NWIIU_BENCH_EVERY"), nullptr, 10) : 300;
+        std::FILE* bench_file = nullptr;
+        nx::bench::Window bw;
+        uint64_t bench_fp = nx::bench::kFnvOffset, bench_last_swap = 0, bench_t_run = 0, bench_t_present = 0;
+        uint64_t bench_start_tick = armGetSystemTick(), bench_last_exec = 0, bench_last_disp = 0, bench_last_fb = 0;
+        uint64_t bench_last_draw_ns = runtime::framecost::draw_ns_monotonic().load();
+        const auto ticks_ms = [](uint64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(armGetSystemTickFreq()); };
+        if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
+            bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
+            if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
+            nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
+        }
         while (appletMainLoop()) {
+            const uint64_t tk0 = armGetSystemTick();
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
+            const uint64_t tk1 = armGetSystemTick();
             executed += stop.instruction_count;
             if (gpu) {
                 if (!gpu_display->pump_events()) break;
                 capture.step();
             }
+            if (bench_file) {
+                bench_t_run += tk1 - tk0;
+                bench_t_present += armGetSystemTick() - tk1;
+                const uint64_t sw = swaps();
+                if (sw >= bench_last_swap + bench_every) {
+                    const uint64_t now_tick = armGetSystemTick();
+                    const uint64_t draw_ns = runtime::framecost::draw_ns_monotonic().load();
+                    bw.swap_end = sw;
+                    bw.frames = sw - bench_last_swap;
+                    bw.wall_ms = ticks_ms(now_tick - bench_start_tick);
+                    bw.guest_ms = ticks_ms(bench_t_run);
+                    bw.present_ms = ticks_ms(bench_t_present);
+                    bw.draw_ms = static_cast<double>(draw_ns - bench_last_draw_ns) / 1e6;
+                    bw.instructions = executed - bench_last_exec;
+                    bw.dispatches = machine.executor().native_dispatch_count() - bench_last_disp;
+                    bw.fallbacks = machine.executor().native_fallback_count() - bench_last_fb;
+                    const std::string line = nx::bench::row(bench_tag, bw, bench_fp);
+                    std::fprintf(bench_file, "%s\n", line.c_str());
+                    std::fflush(bench_file);
+                    nx::log("nxperf: %s", line.c_str());
+                    bench_last_swap = sw; bench_start_tick = now_tick; bench_t_run = bench_t_present = 0;
+                    bench_last_exec = executed; bench_last_draw_ns = draw_ns;
+                    bench_last_disp = machine.executor().native_dispatch_count();
+                    bench_last_fb = machine.executor().native_fallback_count();
+                }
+            }
             if (Clock::now() - last_beat > std::chrono::seconds(5)) {
                 last_beat = Clock::now();
+                runtime::fallback_log::dump_now();  // nxperf: NWIIU_FALLBACK_LOG, rewritten every beat (a crash keeps it)
                 m = nx::memory_totals();
                 const struct mallinfo mi = mallinfo();
+                static unsigned long long last_dump_heap = 0;
+                const auto gs = nx_sdl_gpu_stats();
+                nx::log("nxm4: heap arena=%u MiB free_in_arena=%u MiB window_committed=%llu MiB",
+                        static_cast<unsigned>(mi.arena) >> 20, static_cast<unsigned>(mi.fordblks) >> 20,
+                        static_cast<unsigned long long>(nx::window_stats().committed_bytes >> 20));
+                nx::log("nxm4: pools MiB reserved/live img=%llu/%llu buf=%llu/%llu host=%llu/%llu code=%llu",
+                        (unsigned long long)gs.image_reserved_mib, (unsigned long long)gs.image_live_mib,
+                        (unsigned long long)gs.buffer_reserved_mib, (unsigned long long)gs.buffer_live_mib,
+                        (unsigned long long)gs.host_reserved_mib, (unsigned long long)gs.host_live_mib,
+                        (unsigned long long)gs.code_reserved_mib);
+                if (static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20 >= last_dump_heap + 24) {
+                    last_dump_heap = static_cast<unsigned long long>(static_cast<unsigned>(mi.uordblks)) >> 20;
+                    nx::alloc_track_dump(8);
+                }
                 nx::log("nxm1: beat instr=%llu swaps=%llu native=%llu fallback=%llu used=%llu MiB heap_in_use=%llu MiB",
                         static_cast<unsigned long long>(executed), static_cast<unsigned long long>(swaps()),
                         static_cast<unsigned long long>(machine.executor().native_dispatch_count()),
@@ -263,6 +325,15 @@ int main(int, char**) {
     std::freopen("sdmc:/nxport/stdout.txt", "w", stdout);
     std::freopen("sdmc:/nxport/stderr.txt", "w", stderr);
     nx::log_open("sdmc:/nxport/yoshi_log.txt");
+    // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
+    if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {
+        nx::log("nxperf: usb log channel %s", nx::log_usb_start() ? "started" : "FAILED (usbComms)");
+    }
+    // nxperf: launched by `nxlink -s <nro>` (hbmenu netloader): stdout/stderr go to the laptop over Wi-Fi and every
+    // log line is echoed there; the log file on the SD card is written either way.
+    if (__nxlink_host.s_addr != 0 && __nxlink_host.s_addr != INADDR_NONE && R_SUCCEEDED(socketInitializeDefault())) {
+        if (nxlinkStdio() >= 0) nx::log_echo(true);
+    }
     // env.txt was read by the priority-101 constructor (nx_platform.cpp), before the profile constructor.
     const int env = nx::early_env_lines();
     if (const char* p = std::getenv("NWIIU_PROFILE")) {

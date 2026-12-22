@@ -10,6 +10,12 @@ namespace nwii::nx {
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_open(const char* path);
 void log_close();
+// nxperf: also print every log line to stderr (set when stdout/stderr are an nxlink socket: `nxlink -s`).
+void log_echo(bool on);
+// nxperf: USB-C log channel (libnx usbComms bulk, VID 057E PID 3000, vendor-class interface 0). Every log line is also
+// queued (bounded, oldest dropped) for a writer thread; the laptop side is tools/nxusb_log.py. Never blocks the game
+// when no host is attached. NWIIU_NX_USBLOG=1 in env.txt enables it (nx_main). Returns false if usbComms failed.
+bool log_usb_start();
 
 // K=V lines from a text file into the process environment (the runtime reads NWIIU_* via getenv).
 int load_env_file(const char* path);
@@ -41,5 +47,9 @@ struct MemoryTotals {
     uint64_t total{}, used{}, heap_region{}, alias_region{}, system_resource{};
 };
 MemoryTotals memory_totals();
+
+// nxm4: track live operator-new blocks >= 64 KiB by call site (NWIIU_NX_ALLOCTRACK=1) and log the top sites.
+void alloc_track_enable();
+void alloc_track_dump(int top_sites);
 
 }  // namespace nwii::nx

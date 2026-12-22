@@ -19,6 +19,10 @@ struct NxGpuStats {
     uint64_t shader_misses{0};
     uint64_t queue_errors{0};
     int64_t textures{0};
+    uint64_t compute_passes{0}, dispatches{0};
+    // deko3d memory blocks come from the libnx (malloc) heap: reserved = blocks, live = allocated inside them.
+    uint64_t image_reserved_mib{0}, image_live_mib{0}, buffer_reserved_mib{0}, buffer_live_mib{0};
+    uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};
 };
 
 NxGpuStats nx_sdl_gpu_stats();

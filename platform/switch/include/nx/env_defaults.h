@@ -18,6 +18,9 @@ struct EnvDefault {
 inline constexpr EnvDefault kBringupEnvDefaults[] = {
     {"NWIIU_PIPELINE_RETRY", "1"},
     {"NWIIU_NX_BUILTINS", "1"},
+    {"NWIIU_SPIRV_LEASE", "1"},  // nxm4: translation SPIR-V only while a pipeline builds (330 MiB of host heap)
+    {"NWIIU_TEX_BC_NATIVE", "1"},   // nxkit2: BC1-5 stay compressed on the GPU (about -330 MiB with the budget below)
+    {"NWIIU_TEX_BUDGET_MB", "256"},  // nxkit2: LRU byte budget for decoded static textures (0 in env.txt = off)
 };
 
 // Get: const char*(const char* name); Set: void(const char* name, const char* value). Returns how many were set.

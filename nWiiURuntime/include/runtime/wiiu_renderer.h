@@ -62,6 +62,8 @@
 #include "runtime/gx2_stream_pool.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
+#include "runtime/tex_budget.h"
 #include "runtime/first_launch.h"
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
@@ -2265,6 +2267,34 @@ private:
         guest_mips_.erase(key);
         gpu_texture_sigs_.erase(key);
     }
+    // nxm4 NWIIU_TEX_BUDGET_MB: release the least recently used decoded textures beyond the byte budget
+    // (they are re-decoded from guest memory on the next use, like any miss). Every 30 swaps.
+    void tex_budget_sweep() {
+        static const uint64_t budget = texbudget::budget_bytes_from_env();
+        static const uint64_t min_age = [] {
+            const char* v = std::getenv("NWIIU_TEX_BUDGET_AGE");
+            return v != nullptr && v[0] != '\0' ? std::strtoull(v, nullptr, 10) : uint64_t{120};
+        }();
+        if (budget == 0 || swap_count_ % 30 != 0) return;
+        std::vector<texbudget::Entry> entries;
+        std::vector<TextureKey> keys;
+        entries.reserve(gpu_textures_.size());
+        keys.reserve(gpu_textures_.size());
+        for (const auto& [key, tex] : gpu_textures_) {
+            const auto used = gpu_texture_used_.find(key);
+            const uint64_t scale = tex.scale ? tex.scale : 1u;
+            uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+            if (tex.levels > 1) bytes += bytes / 3;
+            entries.push_back({used != gpu_texture_used_.end() ? used->second : 0, bytes, keys.size()});
+            keys.push_back(key);
+        }
+        const auto victims = texbudget::pick_victims(std::move(entries), budget, swap_count_, min_age);
+        for (const uint64_t id : victims) {
+            tex_preload_release(keys[id]);
+            gpu_texture_used_.erase(keys[id]);
+            ++tex_budget_evicted_;
+        }
+    }
     void tex_preload_sweep() {
         if (tex_preload_adopted_.empty() || swap_count_ % texpreload::kAdoptedSweepEvery != 0) return;
         static const uint64_t max_age = texpreload::parse_adopted_age(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_AGE"));
@@ -2948,6 +2978,7 @@ private:
                                : TexSource::static_upload;
         if (value.image == 0) return gpu_null_texture();
         const auto key = texture_key(value);
+        gpu_texture_used_[key] = swap_count_;  // nxm4 NWIIU_TEX_BUDGET_MB LRU stamp
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
             bool use_cached = true;
@@ -3537,11 +3568,27 @@ private:
         return in;
     }
 
+    // nxm4 NWIIU_SPIRV_LEASE=1: the memos keep a translation without its SPIR-V when the disk cache can give it
+    // back (wiiu_gpu.h build_pipeline reloads it for a pipeline that is not built yet).
+    static void lean_translation(LatteTranslation& t) {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (!on) return;
+        spirvlease::make_lean(t, [](const std::array<uint64_t, 2>& k) {
+            auto* cache = shcache::ShaderCache::instance();
+            return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+        });
+    }
+
     static LatteTranslation translate_input(const LatteShaderInput& input,
                                               bool bypass_cache = false) {
         if (auto* cache = shcache::ShaderCache::instance();
             cache != nullptr && !bypass_cache) {
-            return cache->translate(input);  // disk cache, else translate
+            LatteTranslation t = cache->translate(input);  // disk cache, else translate
+            lean_translation(t);
+            return t;
         }
         return translate_latte(input);
     }
@@ -5137,6 +5184,7 @@ private:
                 LatteTranslation loaded;
                 if (cache->load_hit(owned.view(), loaded)) {
                     shader_async::queue().note_disk_hit();
+                    lean_translation(loaded);
                     auto shared = std::make_shared<const LatteTranslation>(std::move(loaded));
                     if (content_first_on()) {
                         drawprep::memo_note_content(shader_content_memo_, content, shared,
@@ -9665,6 +9713,7 @@ private:
                 }
                 if (texpreload::mode() != 0) tex_preload_swap();
                 if (gpu_) gpu_->stage_frame_end();
+                tex_budget_sweep();
                 if (render_timing_ && ++render_cost_.swaps == 30) {
                     std::fprintf(stderr,
                         "RENDER-COST swap=%u frames=%llu draws=%llu draw_ms=%.3f "
@@ -11586,6 +11635,8 @@ private:
     WiiUGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
     std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
+    std::map<TextureKey, uint64_t> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
+    uint64_t tex_budget_evicted_{};
     std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};

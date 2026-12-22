@@ -10,6 +10,8 @@
 
 namespace nwii::nx {
 
+constexpr unsigned kDkSsboSetStride = 8;  // compute SSBO slot = set * 8 + binding
+
 enum class DkGlslStage { unknown, vertex, fragment, compute };
 
 struct DkGlslResult {

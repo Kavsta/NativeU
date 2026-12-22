@@ -288,30 +288,38 @@ constexpr DkViewport viewport(const SDL_GPUViewport& v) {
 constexpr uint64_t code_hash(std::span<const uint8_t> code) { return fnv1a64(code); }
 using nwii::nx::hex16;
 
-// First-fit range allocator over one arena (offsets only; the shim backs arenas with DkMemBlocks).
+// Best-fit range allocator over one arena (offsets only; the shim backs arenas with DkMemBlocks).
+// nxm4: best fit (smallest free range that fits) keeps big holes for big images; first fit split them up.
 class RangeAllocator {
 public:
     explicit RangeAllocator(uint64_t size = 0) { reset(size); }
     void reset(uint64_t size) {
         size_ = size;
         free_count_ = 0;
+        used_ = 0;
         if (size) push_free(0, size);
     }
     // Returns UINT64_MAX when no range fits.
     uint64_t allocate(uint64_t bytes, uint64_t align) {
         if (bytes == 0) bytes = 1;
+        size_t best = free_count_;
+        uint64_t best_size = UINT64_MAX;
         for (size_t i = 0; i < free_count_; ++i) {
             const uint64_t start = (free_[i].offset + align - 1) / align * align;
             const uint64_t end = free_[i].offset + free_[i].size;
-            if (start + bytes > end) continue;
-            const Range r = free_[i];
-            erase(i);
-            if (start > r.offset) push_free(r.offset, start - r.offset);
-            if (start + bytes < end) push_free(start + bytes, end - (start + bytes));
-            used_ += bytes;
-            return start;
+            if (start + bytes > end || free_[i].size >= best_size) continue;
+            best = i;
+            best_size = free_[i].size;
         }
-        return UINT64_MAX;
+        if (best == free_count_) return UINT64_MAX;
+        const Range r = free_[best];
+        const uint64_t start = (r.offset + align - 1) / align * align;
+        const uint64_t end = r.offset + r.size;
+        erase(best);
+        if (start > r.offset) push_free(r.offset, start - r.offset);
+        if (start + bytes < end) push_free(start + bytes, end - (start + bytes));
+        used_ += bytes;
+        return start;
     }
     void release(uint64_t offset, uint64_t bytes) {
         if (bytes == 0) bytes = 1;

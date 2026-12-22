@@ -291,6 +291,7 @@ public:
     Load load_stage(const ShaderKey& key, LatteStage& out);
     bool store_stage(const ShaderKey& key, const LatteStage& s);
     bool has_stage(const ShaderKey& key) const;
+    bool has_translation(const ShaderKey& key) const;  // tr/<key>.nwtr exists
     CacheStats stage_stats() const;
     bool has_source(const ShaderKey& key) const;
     bool has_source_cube(const ShaderKey& key) const;  // the src/ cube sidecar exists

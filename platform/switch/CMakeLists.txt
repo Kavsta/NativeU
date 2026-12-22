@@ -61,7 +61,7 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
     ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/flightrec.cpp
-    ${R}/shader_cache.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
+    ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
@@ -85,7 +85,26 @@ set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
 # every cache record was re-keyed and re-translated with no SPIR-V) is visible in the first lines of the log.
 set(NX_TRANSLATOR_STAMP "${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}")
 message(STATUS "nx translator stamp ${NX_TRANSLATOR_STAMP}")
-target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB})
+# nxkit2: libnx heap size in MiB (default 1024 in nx_platform.cpp). The NRO kit is built with 2304: an NRO has no
+# system resource, so no guest window; the guest memory falls back to the heap (heap_in_use ~600 MiB at start, ~900+ at
+# swap 2700 with the 1024 MiB heap -> bad_alloc). Under hbmenu the loader's heap override ignores it (all memory).
+set(NWIIU_NX_HEAP_MB "" CACHE STRING "libnx heap MiB (empty = source default 1024)")
+if(NWIIU_NX_HEAP_MB)
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp PROPERTIES COMPILE_DEFINITIONS
+        "NWIIU_NX_HEAP_MB=${NWIIU_NX_HEAP_MB}")
+endif()
+# nxperf: nu/yoshi-best compresses shader cache entries with zstd (runtime/zcache.cpp). devkitPro's switch-zstd package
+# could not be installed without root on b1, so: -DNWIIU_NX_ZSTD_ROOT=<dir with include/zstd.h zdict.h and lib/libzstd.a>
+# (zstd 1.5.7 built with devkitA64; or the portlib when it is installed).
+if(NWIIU_NX_ZSTD_ROOT)
+    set(NX_ZSTD_INCLUDE ${NWIIU_NX_ZSTD_ROOT}/include)
+    set(NX_ZSTD_LIB ${NWIIU_NX_ZSTD_ROOT}/lib/libzstd.a)
+else()
+    find_path(NX_ZSTD_INCLUDE zstd.h PATHS ${DEVKITPRO}/portlibs/switch/include REQUIRED)
+    find_library(NX_ZSTD_LIB NAMES zstd PATHS ${DEVKITPRO}/portlibs/switch/lib REQUIRED)
+endif()
+target_include_directories(nwiiu_runtime PRIVATE ${NX_ZSTD_INCLUDE})
+target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB} ${NX_ZSTD_LIB})
 
 if(NWIIU_NX_SDL3_INCLUDE)
     add_library(nwiiu_sdl_nx STATIC

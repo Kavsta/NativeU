@@ -84,24 +84,38 @@ public:
             const uint64_t off = b->alloc.allocate(bytes, align);
             Block* raw = b.get();
             blocks_.push_back(std::move(b));
+            live_ += bytes;
             return {raw, off, bytes};
         }
         for (auto& b : blocks_) {
             if (b->dedicated) continue;
             const uint64_t off = b->alloc.allocate(bytes, align);
-            if (off != UINT64_MAX) return {b.get(), off, bytes};
+            if (off != UINT64_MAX) {
+                live_ += bytes;
+                return {b.get(), off, bytes};
+            }
         }
         auto b = make_block(dev, arena_, false);
         if (!b) return {};
         const uint64_t off = b->alloc.allocate(bytes, align);
         Block* raw = b.get();
         blocks_.push_back(std::move(b));
+        live_ += bytes;
         return {raw, off, bytes};
     }
     void release(const Alloc& a) {
         if (!a.block) return;
+        live_ -= std::min<uint64_t>(live_, a.size);
         a.block->alloc.release(a.offset, a.size);
-        if (a.block->dedicated) {
+        // nxm4: an emptied arena goes back to the heap (blocks live in the libnx malloc heap) unless it is the
+        // pool's only arena, so a level's textures do not leave reserved-but-empty arenas behind.
+        bool destroy = a.block->dedicated;
+        if (!destroy && a.block->alloc.used() == 0) {
+            size_t shared = 0;
+            for (auto& b : blocks_) shared += b->dedicated ? 0 : 1;
+            destroy = shared > 1;
+        }
+        if (destroy) {
             for (auto it = blocks_.begin(); it != blocks_.end(); ++it) {
                 if (it->get() == a.block) {
                     reserved_ -= (*it)->size;
@@ -113,6 +127,7 @@ public:
         }
     }
     uint64_t reserved() const { return reserved_; }
+    uint64_t live() const { return live_; }
     const char* name() const { return name_; }
 
 private:
@@ -142,6 +157,7 @@ private:
     uint32_t tail_;
     std::vector<std::unique_ptr<Block>> blocks_;
     uint64_t reserved_{0};
+    uint64_t live_{0};
 };
 
 class IndexPool {
@@ -170,6 +186,7 @@ constexpr uint32_t kImageDescriptors = 16384;
 constexpr uint32_t kSamplerDescriptors = 2048;
 constexpr uint32_t kUniformChunk = 1u << 20;
 constexpr uint32_t kCmdChunk = 256u << 10;
+constexpr uint32_t kComputeRwBase = 8;  // SSBO slot of read-write set 1 binding 0 (dk_glsl: set*8+binding)
 
 }  // namespace
 
@@ -177,10 +194,10 @@ constexpr uint32_t kCmdChunk = 256u << 10;
 struct SDL_GPUDevice {
     DkDevice dev{};
     DkQueue queue{};
-    Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 64u << 20};
-    Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 32u << 20};
-    Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 32u << 20};
-    Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 16u << 20,
+    Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 16u << 20};
+    Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 4u << 20};
+    Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 4u << 20};
+    Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 4u << 20,
               DK_SHADER_CODE_UNUSABLE_SIZE};
     Alloc image_desc, sampler_desc;
     IndexPool image_ids{kImageDescriptors}, sampler_ids{kSamplerDescriptors};
@@ -245,7 +262,7 @@ struct SDL_GPUGraphicsPipeline {
 };
 
 struct SDL_GPUComputePipeline {
-    int unused;
+    SDL_GPUShader* shader{};
 };
 
 struct SDL_GPUFence {
@@ -267,7 +284,7 @@ struct SDL_GPUCommandBuffer {
         bool set{false};
         DkGpuAddr addr{};
         uint32_t size{};
-    } ubo[2][4];  // [vertex, fragment][slot]
+    } ubo[3][4];  // [vertex, fragment, compute][slot]
     std::vector<SDL_GPUTransferBuffer*> transfers;
     uint32_t draws{0};
 };
@@ -355,7 +372,7 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     u.addr = chunk.gpu() + cb->uniform_cursor;
     u.size = size;
     cb->uniform_cursor += size;
-    if (cb->in_pass)
+    if (cb->in_pass && stage < 2)
         dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : DkStage_Fragment, slot, u.addr, u.size);
     return true;
 }
@@ -384,7 +401,16 @@ void release_texture_now(SDL_GPUDevice* d, SDL_GPUTexture* t) {
 // ---------------------------------------------------------------- stats
 NxGpuStats nx_sdl_gpu_stats() {
     NX_LOCK;
-    return g_device ? g_device->stats : NxGpuStats{};
+    if (!g_device) return NxGpuStats{};
+    NxGpuStats s = g_device->stats;
+    s.image_reserved_mib = g_device->images.reserved() >> 20;
+    s.image_live_mib = g_device->images.live() >> 20;
+    s.buffer_reserved_mib = g_device->buffers.reserved() >> 20;
+    s.buffer_live_mib = g_device->buffers.live() >> 20;
+    s.host_reserved_mib = g_device->host.reserved() >> 20;
+    s.host_live_mib = g_device->host.live() >> 20;
+    s.code_reserved_mib = g_device->code.reserved() >> 20;
+    return s;
 }
 
 // ---------------------------------------------------------------- device
@@ -606,23 +632,23 @@ void* SDL_MapGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t, bool 
 void SDL_UnmapGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*) {}
 
 // ---------------------------------------------------------------- shaders / pipelines
-SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateInfo* info) {
-    NX_LOCK;
-    const bool vertex = info->stage == SDL_GPU_SHADERSTAGE_VERTEX;
-    if (info->code_size == 0) {
+// kind: 0 vertex, 1 fragment, 2 compute. The DKSH is <fnv1a64(SPIR-V)>.<vert|frag|comp>.dksh.
+static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t code_size, int kind) {
+    const bool vertex = kind == 0;
+    if (code_size == 0) {
         ++d->stats.shader_misses;
         set_error("nx: empty SPIR-V (GLSL not compiled offline yet, see sdmc:/nxport/glsl)");
         return nullptr;
     }
-    const uint64_t hash = dkmap::code_hash({info->code, info->code_size});
-    const uint64_t key = hash ^ (vertex ? 0 : 0x9e3779b97f4a7c15ull);
+    const uint64_t hash = dkmap::code_hash({code, code_size});
+    const uint64_t key = hash ^ (kind == 0 ? 0 : kind == 1 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full);
     if (auto it = d->shaders.find(key); it != d->shaders.end()) {
         ++it->second->refs;
         return it->second;
     }
     char hex[17];
     dkmap::hex16(hash, hex);
-    const char* stage = vertex ? "vert" : "frag";
+    const char* stage = kind == 0 ? "vert" : kind == 1 ? "frag" : "comp";
     const std::string path = d->dksh_dir + "/" + hex + "." + stage + ".dksh";
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) {
@@ -631,7 +657,7 @@ SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateIn
             char spv[96];
             std::snprintf(spv, sizeof spv, "sdmc:/nxport/spv/%s.%s.spv", hex, stage);
             if (FILE* o = std::fopen(spv, "wb")) {
-                std::fwrite(info->code, 1, info->code_size, o);
+                std::fwrite(code, 1, code_size, o);
                 std::fclose(o);
             }
             if (d->stats.shader_misses <= 20 || d->stats.shader_misses % 100 == 0)
@@ -660,7 +686,7 @@ SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateIn
         return nullptr;
     }
     auto* s = new SDL_GPUShader;
-    s->stage = info->stage;
+    s->stage = kind == 0 ? SDL_GPU_SHADERSTAGE_VERTEX : SDL_GPU_SHADERSTAGE_FRAGMENT;
     s->key = key;
     s->code = d->code.allocate(d->dev, hdr.code_sz, DK_SHADER_CODE_ALIGNMENT);
     if (!s->code) {
@@ -683,6 +709,11 @@ SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateIn
     d->shaders[key] = s;
     ++d->stats.shaders_loaded;
     return s;
+}
+
+SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateInfo* info) {
+    NX_LOCK;
+    return load_shader(d, info->code, info->code_size, info->stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0 : 1);
 }
 
 void SDL_ReleaseGPUShader(SDL_GPUDevice*, SDL_GPUShader* s) {
@@ -803,11 +834,22 @@ void SDL_ReleaseGPUGraphicsPipeline(SDL_GPUDevice* d, SDL_GPUGraphicsPipeline* p
     run_deferred(d);
 }
 
-SDL_GPUComputePipeline* SDL_CreateGPUComputePipeline(SDL_GPUDevice*, const SDL_GPUComputePipelineCreateInfo*) {
-    set_error("nx: compute pipelines are not implemented on deko3d yet");
-    return nullptr;
+SDL_GPUComputePipeline* SDL_CreateGPUComputePipeline(SDL_GPUDevice* d, const SDL_GPUComputePipelineCreateInfo* info) {
+    NX_LOCK;
+    if (info->code_size == 0 || info->format != SDL_GPU_SHADERFORMAT_SPIRV) {
+        set_error("nx: compute pipeline needs SPIR-V");
+        return nullptr;
+    }
+    SDL_GPUShader* sh = load_shader(d, info->code, info->code_size, 2);
+    if (!sh) return nullptr;
+    auto* p = new SDL_GPUComputePipeline;
+    p->shader = sh;
+    return p;
 }
-void SDL_ReleaseGPUComputePipeline(SDL_GPUDevice*, SDL_GPUComputePipeline* p) { delete p; }
+void SDL_ReleaseGPUComputePipeline(SDL_GPUDevice*, SDL_GPUComputePipeline* p) {
+    NX_LOCK;
+    delete p;  // the DKSH stays resident in the shader cache, as for graphics pipelines
+}
 
 // ---------------------------------------------------------------- command buffers
 SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
@@ -898,7 +940,10 @@ void SDL_PushGPUFragmentUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const
     NX_LOCK;
     uniform_push(cb, 1, slot, data, length);
 }
-void SDL_PushGPUComputeUniformData(SDL_GPUCommandBuffer*, Uint32, const void*, Uint32) {}
+void SDL_PushGPUComputeUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const void* data, Uint32 length) {
+    NX_LOCK;
+    uniform_push(cb, 2, slot, data, length);
+}
 void SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*) {}
 void SDL_PopGPUDebugGroup(SDL_GPUCommandBuffer*) {}
 
@@ -1069,15 +1114,49 @@ void SDL_DrawGPUPrimitives(SDL_GPURenderPass* pass, Uint32 num_vertices, Uint32 
     ++cb->draws;
 }
 
-// ---------------------------------------------------------------- compute (not yet)
+// ---------------------------------------------------------------- compute
+// SDL_GPU compute SPIR-V sets: 0 = read-only storage, 1 = read-write storage, 2 = uniform buffers. dk_glsl maps
+// storage buffer (set, binding) -> deko3d SSBO slot set*8+binding (kComputeRwBase), uniform binding N -> UBO slot N.
+// Storage texture bindings are not used by this title's kernels (stream-out only) and are refused.
 SDL_GPUComputePass* SDL_BeginGPUComputePass(SDL_GPUCommandBuffer* cb, const SDL_GPUStorageTextureReadWriteBinding*,
-                                            Uint32, const SDL_GPUStorageBufferReadWriteBinding*, Uint32) {
+                                            Uint32 num_tex, const SDL_GPUStorageBufferReadWriteBinding* rw,
+                                            Uint32 num_rw) {
+    NX_LOCK;
+    full_barrier(cb);
+    if (num_tex != 0) set_error("nx: compute storage textures are not supported");
+    for (Uint32 i = 0; i < num_rw; ++i) {
+        SDL_GPUBuffer* b = rw[i].buffer;
+        dkCmdBufBindStorageBuffer(cb->cmd, DkStage_Compute, kComputeRwBase + i, b->mem.gpu(), align_up32(b->size, 4));
+    }
+    for (uint32_t slot = 0; slot < 4; ++slot)
+        if (cb->ubo[2][slot].set)
+            dkCmdBufBindUniformBuffer(cb->cmd, DkStage_Compute, slot, cb->ubo[2][slot].addr, cb->ubo[2][slot].size);
+    ++cb->device->stats.compute_passes;
     return reinterpret_cast<SDL_GPUComputePass*>(cb);
 }
-void SDL_BindGPUComputePipeline(SDL_GPUComputePass*, SDL_GPUComputePipeline*) {}
-void SDL_BindGPUComputeStorageBuffers(SDL_GPUComputePass*, Uint32, SDL_GPUBuffer* const*, Uint32) {}
-void SDL_DispatchGPUCompute(SDL_GPUComputePass*, Uint32, Uint32, Uint32) {}
-void SDL_EndGPUComputePass(SDL_GPUComputePass*) {}
+void SDL_BindGPUComputePipeline(SDL_GPUComputePass* pass, SDL_GPUComputePipeline* p) {
+    NX_LOCK;
+    auto* cb = cb_of(pass);
+    const DkShader* sh = &p->shader->shader;
+    dkCmdBufBindShaders(cb->cmd, DkStageFlag_Compute, &sh, 1);
+}
+void SDL_BindGPUComputeStorageBuffers(SDL_GPUComputePass* pass, Uint32 first, SDL_GPUBuffer* const* bufs, Uint32 n) {
+    NX_LOCK;
+    auto* cb = cb_of(pass);
+    for (Uint32 i = 0; i < n; ++i)
+        dkCmdBufBindStorageBuffer(cb->cmd, DkStage_Compute, first + i, bufs[i]->mem.gpu(), align_up32(bufs[i]->size, 4));
+}
+void SDL_DispatchGPUCompute(SDL_GPUComputePass* pass, Uint32 x, Uint32 y, Uint32 z) {
+    NX_LOCK;
+    auto* cb = cb_of(pass);
+    if (x == 0 || y == 0 || z == 0) return;
+    dkCmdBufDispatchCompute(cb->cmd, x, y, z);
+    ++cb->device->stats.dispatches;
+}
+void SDL_EndGPUComputePass(SDL_GPUComputePass* pass) {
+    NX_LOCK;
+    full_barrier(cb_of(pass));  // the next copy pass reads the storage writes
+}
 
 // ---------------------------------------------------------------- copy pass
 SDL_GPUCopyPass* SDL_BeginGPUCopyPass(SDL_GPUCommandBuffer* cb) {

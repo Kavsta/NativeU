@@ -48,6 +48,22 @@ int main() {
     CHECK(r.glsl.find("set =") == std::string::npos);
     CHECK(r.glsl.find("gl_VertexID") != std::string::npos);
 
+    // SDL_GPU compute: set 0 readonly SSBO b0, set 1 rw SSBO b0, set 2 UBO b1 -> SSBO slots 0 and 8, UBO slot 1
+    const char* cs = "#version 450\n"
+                     "layout(local_size_x = 64) in;\n"
+                     "layout(std430, set = 0, binding = 0) readonly buffer In { vec4 v[]; } src;\n"
+                     "layout(std430, set = 1, binding = 0) buffer Out { uint w[]; } dst;\n"
+                     "layout(std140, set = 2, binding = 1) uniform P { uvec4 so; } p;\n"
+                     "void main() { uint i = gl_GlobalInvocationID.x; dst.w[i] = uint(src.v[i].x) + p.so.x; }\n";
+    r = nwii::nx::spirv_to_deko_glsl(spv(cs, shaderc_glsl_compute_shader));
+    CHECK(r.ok && r.stage == nwii::nx::DkGlslStage::compute);
+    CHECK(std::string(nwii::nx::uam_stage_name(r.stage)) == "comp");
+    CHECK(r.glsl.find("set =") == std::string::npos);
+    CHECK(r.glsl.find("binding = 8") != std::string::npos);  // read-write storage
+    CHECK(r.glsl.find("binding = 0") != std::string::npos);  // read-only storage
+    CHECK(r.glsl.find("binding = 1") != std::string::npos);  // uniform buffer keeps its binding
+    CHECK(r.glsl.find("local_size_x = 64") != std::string::npos);
+
     // garbage in -> error, no crash
     std::vector<uint32_t> junk{1, 2, 3, 4, 5};
     r = nwii::nx::spirv_to_deko_glsl(junk);
