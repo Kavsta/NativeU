@@ -1,0 +1,11 @@
+[shader_scan]
+containers = ["resource_gx2", "gfd"]
+roots = ["content/shader", "content/resident/Resident.tbn", "content/g3d/bg/BgGrassland.bfres.cmp", "content/g3d/map/Map00I03.bfres.cmp", "content/g3d/gimmick/GateStep.bfres.cmp", "content/g3d/demo/TutorialCursor.bfres.cmp"]
+extensions = ["gsh"]
+compression = ["none"]
+key_path = "gx2_struct"
+
+[shader_list]
+list = "recipe.nwpl"
+signatures = "recipe.nwsg"
+gates = "all"

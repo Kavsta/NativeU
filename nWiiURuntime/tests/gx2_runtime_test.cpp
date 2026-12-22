@@ -5132,6 +5132,9 @@ void test_set_color_buffer_regs_tracks_bound_target() {
 
 void test_flush_submits_pending_command_state() {
     auto image = make_image();
+    constexpr uint32_t get = 0xc0ffee00, wait = get + 4;
+    image.imports.emplace(get, nwii::runtime::ImportTarget{"gx2", "GX2GetLastSubmittedTimeStamp"});
+    image.imports.emplace(wait, nwii::runtime::ImportTarget{"gx2", "GX2WaitTimeStamp"});
     image.imports.emplace(
         kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2Flush"});
     CafeRuntime runtime(image);
@@ -5145,6 +5148,18 @@ void test_flush_submits_pending_command_state() {
     test::require(stop.category == StopCategory::instruction_budget &&
                       runtime.gx2().state().flush_count == 1,
                   "GX2Flush records one submitted command batch");
+    auto invoke = [&](uint32_t pc) {
+        cpu.pc = pc;
+        const auto result = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(result.category == StopCategory::instruction_budget && cpu.pc == kReturn,
+                      "timestamp operation returns");
+    };
+    invoke(get);
+    test::require(!cpu.gpr[3] && cpu.gpr[4] == 1, "first token is returned in r3:r4");
+    invoke(wait);
+    test::require(cpu.gpr[3] && runtime.gx2().state().retired_timestamp == 1, "retired token");
+    invoke(wait);
+    test::require(!cpu.gpr[3], "future 64-bit token cannot retire");
 }
 
 void test_draw_done_flushes_and_reports_completion() {

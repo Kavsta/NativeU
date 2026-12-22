@@ -67,4 +67,7 @@ std::vector<Region> rpx_data_regions(std::span<const uint8_t> rpx);
 // Results are in address order; identical (words, program) pairs are kept once.
 std::vector<Shader> find_struct_shaders(std::span<const Region> regions);
 
+// GX2 structs in ZCMP-wrapped FRES files and embedded GFDs in tar bundles.
+std::vector<Shader> find_resource_shaders(std::span<const uint8_t> file, bool tar);
+
 }  // namespace nwii::runtime::gfd

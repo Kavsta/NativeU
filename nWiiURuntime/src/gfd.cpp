@@ -126,7 +126,7 @@ std::vector<Region> rpx_data_regions(std::span<const uint8_t> rpx) {
     return out;
 }
 
-std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
+static std::vector<Shader> scan_structs(std::span<const Region> regions, bool relative) {
     std::vector<Shader> out;
     std::set<std::pair<std::vector<uint32_t>, std::vector<uint8_t>>> seen;
     const auto program_at = [&](uint32_t ptr, uint32_t size) -> const uint8_t* {
@@ -161,7 +161,12 @@ std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
             const uint32_t ptr_word = vs ? kVsPtrWord : kPsPtrWord;
             const size_t span_bytes = (ptr_word + 1) * 4;
             for (size_t at = 0; at + span_bytes <= b.size(); at += 4) {
-                const uint32_t ptr = be32(b, at + ptr_word * 4);
+                const size_t field = at + ptr_word * 4;
+                const uint32_t raw = be32(b, field);
+                if (!raw) continue;
+                const int64_t address = relative ? int64_t(field) + static_cast<int32_t>(raw) : int64_t(raw);
+                if (address <= 0 || address > UINT32_MAX) continue;
+                const uint32_t ptr = static_cast<uint32_t>(address);
                 if (ptr == 0 || (ptr & 0xFF) != 0) continue;
                 const uint32_t psize = be32(b, at + size_word * 4);
                 if (psize < 8 || psize > 0x10000 || (psize & 7) != 0) continue;
@@ -170,7 +175,7 @@ std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
                 } else {
                     if (be32(b, at + 4 * 4) > 32) continue;
                     // the same words read as a vertex struct 11 words earlier: that reading wins
-                    if (at >= 11 * 4 && vs_shape(at - 11 * 4) && be32(b, at - 11 * 4 + 53 * 4) == ptr) continue;
+                    if (at >= 11 * 4 && vs_shape(at - 11 * 4) && be32(b, at - 11 * 4 + 53 * 4) == raw) continue;
                 }
                 const uint8_t* prog = program_at(ptr, psize);
                 if (prog == nullptr) continue;
@@ -186,6 +191,74 @@ std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
                 out.push_back(std::move(s));
             }
         }
+    }
+    return out;
+}
+
+std::vector<Shader> find_struct_shaders(std::span<const Region> regions) {
+    return scan_structs(regions, false);
+}
+
+// FSHA 3.5 resources can store GX2 structs instead of PM4 display lists.
+// Their program offsets are relative to the pointer word in the archive.
+std::vector<Shader> find_resource_shaders(std::span<const uint8_t> file, bool tar) {
+    std::vector<Shader> out;
+    size_t budget = 1024u << 20;
+    auto collect = [&](std::span<const uint8_t> bytes) {
+        std::vector<uint8_t> storage;
+        if (bytes.size() >= 128 && std::memcmp(bytes.data(), "ZCMP", 4) == 0) {
+            if (be32(bytes, 4) != 0xffee3412 || be32(bytes, 8) != 0x01000000) return;
+            const uint32_t size = bytes[16] | (uint32_t{bytes[17]} << 8) |
+                                  (uint32_t{bytes[18]} << 16) | (uint32_t{bytes[19]} << 24);
+            if (!size || size > (128u << 20) || size > budget) return;
+            budget -= size;
+            storage.resize(size);
+            uLongf n = size;
+            if (uncompress(storage.data(), &n, bytes.data() + 128, bytes.size() - 128) != Z_OK ||
+                n != size) return;
+            bytes = storage;
+        }
+        if (bytes.size() < 16) return;
+        if (std::memcmp(bytes.data(), "FRES", 4) != 0) {
+            auto stages = find_shaders(bytes);
+            for (auto& s : stages) out.push_back(std::move(s));
+            return;
+        }
+        for (size_t off = 0; off + 16 <= bytes.size(); off += 4) {
+            if (be32(bytes, off) != 0x46534841 || bytes[off+4] != 3 || bytes[off+5] != 5 ||
+                bytes[off+8] != 0xfe || bytes[off+9] != 0xff) continue;
+            const uint32_t size = be32(bytes, off + 12);
+            if (size < 0x40 || size > bytes.size() - off || size > (16u << 20) || size % 4) continue;
+            Region archive{0, {bytes.begin() + off, bytes.begin() + off + size}};
+            auto stages = scan_structs(std::span<const Region>(&archive, 1), true);
+            for (auto& s : stages) out.push_back(std::move(s));
+            off += size - 4;
+        }
+    };
+    if (!tar) {
+        collect(file);
+        return out;
+    }
+    // A TBN is a sequence of tar members. Visit only regular members in
+    // memory, never materialise paths or follow archive links.
+    while (file.size() >= 512 && file[0] != 0) {
+        const auto octal = [&](size_t pos, size_t width) {
+            uint64_t value = 0;
+            for (auto c : file.subspan(pos, width)) {
+                if (c == ' ' || c == 0) continue;
+                if (c < '0' || c > '7') return UINT64_MAX;
+                value = value * 8 + (c - '0');
+            }
+            return value;
+        };
+        uint32_t sum = 0;
+        for (size_t i = 0; i < 512; ++i) sum += i >= 148 && i < 156 ? 32 : file[i];
+        const uint64_t size = octal(124, 12);
+        if (octal(148, 8) != sum || size > file.size() - 512) break;
+        if (file[156] == '0' || file[156] == 0) collect(file.subspan(512, size));
+        const size_t step = 512 + ((size + 511) & ~size_t{511});
+        if (step > file.size()) break;
+        file = file.subspan(step);
     }
     return out;
 }

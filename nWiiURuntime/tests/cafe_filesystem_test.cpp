@@ -65,9 +65,12 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 31>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 34>
     kImports{{
         {"coreinit", "FSAddClient"},
+        {"coreinit", "FSGetMountSource"},
+        {"coreinit", "FSMount"},
+        {"coreinit", "FSCancelCommand"},
         {"coreinit", "FSChangeDir"},
         {"coreinit", "FSCloseDir"},
         {"coreinit", "FSCloseFile"},
@@ -328,6 +331,11 @@ void test_exact_imports_and_end_to_end_io() {
                                                kHandle, kAllErrors}) == kOk,
                   "relative content path opens against client cwd");
     fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+    test::require(fixture.call("FSGetMountSource", {kClientA, kCmdA, 0, kBuffer, kAllErrors}) == kEnd,
+                  "the host exposes no external SD source");
+    test::require(fixture.call("FSMount", {kClientA, kCmdA, kBuffer, kPath, 128, kAllErrors}) == kNotFound,
+                  "unknown external source cannot mount");
+    fixture.call("FSCancelCommand", {kClientA, kCmdA});
     fixture.string(kPath, "Common");
     test::require(fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors}) == kOk,
                   "relative chdir resolves against client cwd");

@@ -225,6 +225,8 @@ struct Gx2State {
     bool command_buffer_pool_initialized{};
     bool default_state_initialized{};
     uint32_t flush_count{};
+    uint64_t submitted_timestamp{};
+    uint64_t retired_timestamp{};
     Gx2ScalarState<13> depth_stencil;
     Gx2ScalarState<6> stencil_mask;
     Gx2ScalarState<9> polygon_control;

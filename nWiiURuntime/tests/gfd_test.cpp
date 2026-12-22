@@ -3,6 +3,8 @@
 #include "support/gfd_builder.h"
 #include "support/rpx_builder.h"
 #include "test_support.h"
+#include <cstring>
+#include <zlib.h>
 
 namespace {
 using namespace nwii::runtime;
@@ -81,6 +83,43 @@ void F4_program_size_larger_than_block() {
 }
 
 // rpx_gfd: static GX2 shader structs in an RPX's data sections.
+void resource_shaders() {
+    // One FRES member containing a GX2 pixel shader with a field-relative
+    // pointer. The offset is based on the embedded FSHA, not the outer file.
+    std::vector<uint8_t> b(0x320);
+    std::memcpy(b.data(), "FRES", 4);
+    std::memcpy(b.data()+0x20, "FSHA\3\5\0\2\xfe\xff", 10);
+    b[0x20+14] = 3;
+    const auto ps = rpx_fx::struct_bytes({3, 4, 5, 6, 2}, 41, 8, 0x200 - 0x40 - 42*4, 50);
+    std::copy(ps.begin(), ps.end(), b.begin()+0x60);
+    std::copy(kProg8.begin(), kProg8.end(), b.begin()+0x220);
+    auto shaders = gfd::find_resource_shaders(b, false);
+    check(shaders.size() == 1 && shaders[0].pixel && shaders[0].program == kProg8,
+          "resolve archive-relative program");
+    std::vector<uint8_t> compressed(128 + compressBound(b.size()));
+    std::memcpy(compressed.data(), "ZCMP\xff\xee\x34\x12\1\0\0\0", 12);
+    compressed[16] = 0x20;
+    compressed[17] = 3;
+    uLongf n = compressed.size()-128;
+    check(compress(compressed.data()+128, &n, b.data(), b.size()) == Z_OK, "compress resource");
+    compressed.resize(128+n);
+    check(gfd::find_resource_shaders(compressed, false).size() == 1, "wrapped model");
+    std::vector<uint8_t> tar(1024);
+    tar[0] = 'x';
+    std::snprintf(reinterpret_cast<char*>(tar.data()+124), 12, "%011o", unsigned(compressed.size()));
+    unsigned sum = 8*32;
+    for (auto c : tar) sum += c;
+    std::snprintf(reinterpret_cast<char*>(tar.data()+148), 8, "%07o", sum);
+    std::copy(compressed.begin(), compressed.end(), tar.begin()+512);
+    check(gfd::find_resource_shaders(tar, true).size() == 1, "archive member");
+    tar[0] ^= 1;
+    check(gfd::find_resource_shaders(tar, true).empty(), "bad tar checksum");
+    compressed[19] = 0xff;
+    check(gfd::find_resource_shaders(compressed, false).empty(), "invalid inflation size");
+    b[0x20+14] = 1;
+    check(gfd::find_resource_shaders(b, false).empty(), "offset cannot escape FSHA");
+}
+
 void R1_rpx_static_structs() {
     // data section at 0x10000000: programs at 0x100 and 0x200 (256-aligned), structs after them
     std::vector<uint8_t> data(0x400, 0);
@@ -156,6 +195,7 @@ int main() {
     F3_damage_never_crashes();
     F4_program_size_larger_than_block();
     R1_rpx_static_structs();
+    resource_shaders();
     std::printf("gfd_test: %d checks passed\n", g_checks);
     return 0;
 }

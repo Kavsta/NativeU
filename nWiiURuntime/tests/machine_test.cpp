@@ -847,8 +847,10 @@ void test_aux_audio_frame_pipeline() {
     std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 20> reference;
     std::array<std::vector<uint8_t>, 20> reference_guest;
     for (bool bulk : {false, true}) {
-    for (uint32_t scenario = 0; scenario < 20; ++scenario) {
-        const uint32_t expected_frames = scenario == 18 ? 38 : scenario == 15 ? 22 :
+    for (uint32_t scenario = 0; scenario < 22; ++scenario) {
+        // 800 priming samples plus 64 ms on restart or a full 80 ms slow frame.
+        const uint32_t expected_frames = scenario == 20 ? 26 : scenario == 21 ? 32 :
+                                         scenario == 18 ? 38 : scenario == 15 ? 22 :
                                          scenario == 16 || scenario == 19 ? 5 : 11;
         const bool renderer32 = scenario == 11 || scenario == 12;
         const uint32_t renderer_samples = renderer32 ? 96 : 144;
@@ -973,10 +975,12 @@ void test_aux_audio_frame_pipeline() {
         if (no_aux) cafe.set_audio_aux_enabled(false);
         if (scenario >= 14) {
             cafe.service_audio_clock(1'000'000'000);
-            cafe.service_audio_clock(scenario == 18 ? 11'000'000'000 :
+            cafe.service_audio_clock(scenario == 18 || scenario == 20 ? 11'000'000'000 :
+                                     scenario == 21 ? 1'080'000'000 :
                                      scenario == 19 ? 500'000'000 :
                                      scenario == 15 ? 1'050'000'000 :
-                                     scenario == 16 ? 1'000'000'000 : 1'016'666'667);
+                                     scenario == 16 ? 1'000'000'000 : 1'016'666'667,
+                                     scenario >= 20 ? 64 : 100);
         } else {
             cafe.service_audio_frame();
             cafe.service_audio_frame(); // 11 x 144 samples, with carried phase.

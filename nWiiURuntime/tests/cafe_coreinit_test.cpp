@@ -3166,7 +3166,37 @@ void test_wwhd_yaz0_decompressor() {
 
 } // namespace
 
+void test_os_test_thread_cancel_honors_pending_request() {
+    constexpr uint32_t test_cancel = kImportBase;
+    auto image = make_image();
+    image.imports.emplace(
+        test_cancel, nwii::runtime::ImportTarget{"coreinit", "OSTestThreadCancel"});
+    Machine machine(image);
+    const uint32_t thread = machine.main_thread_address();
+    const uint32_t request = thread + abi::kOsThreadRequestOffset;
+    const uint32_t enabled = thread + abi::kOsThreadCancelStateOffset;
+    const uint32_t state = thread + abi::kOsThreadStateOffset;
+
+    test::require(invoke(machine, test_cancel, {}).category ==
+                      StopCategory::instruction_budget,
+                  "a cancellation check returns without a pending request");
+    image.memory.write32(enabled, 0, 0);
+    image.memory.write32(request, abi::kThreadRequestCancel, 0);
+    test::require(invoke(machine, test_cancel, {}).category ==
+                          StopCategory::instruction_budget &&
+                      image.memory.read32(request, 0) == abi::kThreadRequestCancel,
+                  "a disabled thread leaves the cancellation pending");
+    image.memory.write32(enabled, 1, 0);
+    static_cast<void>(invoke(machine, test_cancel, {}));
+    test::require(image.memory.read8(state, 0) == abi::kThreadMoribund &&
+                      image.memory.read32(request, 0) == 0 &&
+                      image.memory.read32(thread + abi::kOsThreadExitValueOffset,
+                                          0) == UINT32_MAX,
+                  "a cancellation check consumes the request and exits the thread");
+}
+
 int main() {
+    test_os_test_thread_cancel_honors_pending_request();
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);

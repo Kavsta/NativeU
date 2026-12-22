@@ -1605,6 +1605,13 @@ uint32_t pixel_layer_bits(std::span<const uint32_t> slots) {
     return arrays ? used | (used << 16) : used;
 }
 
+// Shaderc drops process-wide glslang state with its last compiler. Share
+// the lifetime across list prewarm and live misses, never a compilation
+// handle between workers. A disk-only hit never enters this path.
+void keep_shaderc_warm() {
+    [[maybe_unused]] static const shaderc::Compiler lifetime;
+}
+
 bool reuse_pixel_stages() {
     return envparse::flag(std::getenv("NWIIU_PS_STAGE_REUSE")) &&
            (latte_cube_enabled() || latte_tex_array_enabled());
@@ -1695,12 +1702,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
     }
     if (!vhit || !phit) {
         progress::LiveScope live(progress::LiveKind::translate);  // counted only when a stage is translated
-        // Shaderc releases process-wide glslang state when its last compiler
-        // dies. Keep that state warm across stage and pipeline misses. Never
-        // compile through this handle: each translator keeps its own compiler
-        // and options, including on concurrent prewarm workers. A disk-only
-        // launch does not initialize shaderc.
-        [[maybe_unused]] static const shaderc::Compiler compiler_lifetime;
+        keep_shaderc_warm();
         if (!vhit) {
             vs = stages_.vertex(input.vs_program, input.vs_regs, inputs);
             if (!read_only_) {
@@ -2050,6 +2052,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                                     const ShaderKey key =
                                         ps_stage_key(v->program, stamp_, v->regs, r.ps_cube);
                                     if (disk_.load_stage(key, ps) != ShaderDiskCache::Load::hit) {
+                                        keep_shaderc_warm();
                                         ps = stages_.pixel(v->program, v->regs, r.ps_cube);
                                         if (!read_only_) disk_.store_stage(key, ps);
                                     }

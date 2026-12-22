@@ -2725,7 +2725,12 @@ private:
                                             size_t size) {
         SDL_GPUTransferBufferCreateInfo info{};
         info.usage = usage;
-        info.size = static_cast<uint32_t>(size);
+        // SDL requires four bytes even for a single R8 or R16 probe.
+        // Only pad the allocation, keeping the transfer extent and host copy exact.
+        if (size == 0 || size > UINT32_MAX) {
+            throw std::invalid_argument("invalid GPU transfer buffer size");
+        }
+        info.size = std::max(4u, static_cast<uint32_t>(size));
         auto* transfer = SDL_CreateGPUTransferBuffer(device_, &info);
         if (transfer == nullptr) {
             fail("SDL_CreateGPUTransferBuffer");

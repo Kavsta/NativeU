@@ -624,7 +624,49 @@ void test_phase_grace() {
     test::require(capped.now - start >= 33'333'333, "phase does not bypass frame cap");
 }
 
+void test_queued_vsync() {
+    Fake f;
+    const auto start = f.now;
+    auto p = f.make();
+    p->set_queued_wait_ns(2'000'000);
+    test::require(p->tracks_owner(), "queued waits require an owner");
+    p->swap(1, 7);
+    p->wait_vsync(7);
+    for (int i = 2; i <= 101; ++i) {
+        f.now += 10'000'000;
+        p->swap(1, 7);
+        f.now = start + i * kP + (i % 3) * 1'000'000;
+        if (i % 2)
+            test::require(p->vsync_wait(7).remaining_ns() == 1, "guest claims its flip");
+        else
+            test::require(p->wait_vsync(7) == static_cast<uint64_t>(i), "host claims its flip");
+    }
+    test::require(p->phase_hits() == 100 && !p->grace_shift_ns(), "no accumulated delay");
+    p->wait_vsync(7);
+    test::require(f.now == start + 102*kP, "second wait goes to next absolute boundary");
+
+    for (int test_case = 0; test_case < 11; ++test_case) {
+        Fake g;
+        auto q = g.make(test_case == 0 ? 60 : 0);
+        q->set_queued_wait_ns(test_case == 1 ? 0 : 2'000'000);
+        const unsigned owner = test_case == 2 ? 0 : 7;
+        q->swap(test_case == 3 ? 0 : 1, owner);
+        q->wait_vsync(test_case == 4 ? 8 : owner);
+        g.now += 10'000'000;
+        q->swap(test_case == 5 ? 2 : 1, owner);
+        if (test_case == 6) q->reset_phase();
+        if (test_case == 7) q->swap(1, owner);
+        g.now = q->vblank_time(q->last_flip_vblank()) + 1'000'000;
+        if (test_case == 8) g.now += 1'000'001;
+        if (test_case == 9) g.now += kP;
+        const auto wait = q->vsync_wait(test_case == 10 ? 8 : owner);
+        test::require(wait.remaining_ns() > 1 && !q->grace_hits(),
+                      "ineligible wait retains normal pacing");
+    }
+}
+
 int main() {
+    test_queued_vsync();
     test_phase_grace();
     test_cafe_timebase();
     test_interval_rates();

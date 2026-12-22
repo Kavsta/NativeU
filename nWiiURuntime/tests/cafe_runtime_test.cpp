@@ -1025,6 +1025,8 @@ void test_vpad_touch_calibration_matches_drc_resolution() {
 
 void test_final_mix_capture_interleaves_guest_stereo() {
     auto image = make_image();
+    constexpr uint32_t volume = 0xc0ffee00;
+    image.imports.emplace(volume, nwii::runtime::ImportTarget{"snd_core", "AXSetDeviceVolume"});
     image.memory.map(0x0101D000, 0x3000, {true, true, false});
     CafeRuntime cafe(image);
     image.memory.write32(0x0101D100, 0xFFFF8000, 0);
@@ -1039,6 +1041,18 @@ void test_final_mix_capture_interleaves_guest_stereo() {
             image.memory.read32(0x0101D100 + 144 * 4, 0) == 0 &&
             !cafe.pop_audio_frame(samples),
         "AX final mix capture interleaves stereo and clears guest buffers");
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = volume;
+    cpu.lr = kReturn;
+    cpu.gpr[5] = 0x4000;
+    const auto stop = executor.run(cpu, 1);
+    image.memory.write32(0x0101D100, 0xFFFF8000, 0);
+    cafe.capture_audio_frame(0x0101D000);
+    test::require(stop.category == StopCategory::instruction_budget && !cpu.gpr[3] &&
+                  cafe.pop_audio_frame(samples) && samples[0] == -16384,
+                  "Q15 television volume scales signed samples");
 }
 
 void test_ax_voice_mixes_pcm16_into_final_output() {

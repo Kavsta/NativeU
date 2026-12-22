@@ -387,6 +387,50 @@ void CafeCoreinit::register_mp_handlers(CafeRuntime& runtime) {
             w32(q, kQState, kQDoneState, pc);
         }
     };
+    // A single dequeued task already owns its queue slot. Do not claim
+    // another entry or advance the queue cursor when invoking its callback.
+    runtime.register_handler(
+        "coreinit", "MPRunTask",
+        [this, r32, w32, now, core, finish_batch](CPUContext& cpu, GuestMemory&) {
+            const uint32_t task = cpu.gpr[3];
+            validate_range(task, kTaskBytes, cpu.pc, MemoryAccess::write);
+            const auto state = r32(task, kTaskState, cpu.pc);
+            if (state != kTaskReady && state != kTaskInit) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            if (!machine_) fault("MP task requires the Cafe scheduler", cpu.pc, 4, cpu.pc);
+            RunJob job{};
+            job.q = r32(task, kTaskQueue, cpu.pc);
+            job.count = 1;
+            const auto fn = r32(task, kTaskFunc, cpu.pc);
+            const auto data = r32(task, kTaskData, cpu.pc);
+            const auto size = r32(task, kTaskSize, cpu.pc);
+            if (job.q) {
+                const auto ready = r32(job.q, kQReady, cpu.pc);
+                if (!ready) {
+                    cpu.gpr[3] = 0;
+                    return HleAction::return_to_lr;
+                }
+                w32(job.q, kQReady, ready - 1, cpu.pc);
+                w32(job.q, kQRun, r32(job.q, kQRun, cpu.pc) + 1, cpu.pc);
+            }
+            w32(task, kTaskState, kTaskRun, cpu.pc);
+            w32(task, kTaskCore, core(), cpu.pc);
+            job.start = now();
+            cpu.pc = cpu.lr;
+            machine_->call_module_entry(cpu, fn, data, size,
+                [w32, now, job, task, finish_batch](CPUContext& caller, uint32_t result) {
+                    const auto elapsed = now() - job.start;
+                    w32(task, kTaskResult, result, caller.pc);
+                    w32(task, kTaskRuntime, static_cast<uint32_t>(elapsed >> 32), caller.pc);
+                    w32(task, kTaskRuntime + 4, static_cast<uint32_t>(elapsed), caller.pc);
+                    w32(task, kTaskState, kTaskDone, caller.pc);
+                    if (job.q) finish_batch(job, caller.pc);
+                    caller.gpr[3] = result != 0;
+                });
+            return HleAction::reschedule;
+        });
     // Claims the next batch; false (and r3 set) when the call is over.
     auto claim = [r32, w32](RunJob& job, CPUContext& cpu) {
         const uint32_t q = job.q;

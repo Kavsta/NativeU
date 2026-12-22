@@ -3980,9 +3980,28 @@ runtime.register_handler(
             guest_events_[index] = {cpu.gpr[4], cpu.gpr[5]};
             return HleAction::return_to_lr;
         });
+    // Guest tokens identify submitted command buffers. Retire conservatively
+    // through the same live-render fence as GX2DrawDone.
+    runtime.register_handler(
+        "gx2", "GX2GetLastSubmittedTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = static_cast<uint32_t>(state_.submitted_timestamp >> 32);
+            cpu.gpr[4] = static_cast<uint32_t>(state_.submitted_timestamp);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2WaitTimeStamp", [this](CPUContext& cpu, GuestMemory&) {
+            const uint64_t value = (uint64_t{cpu.gpr[3]} << 32) | cpu.gpr[4];
+            if (value > state_.retired_timestamp && value <= state_.submitted_timestamp) {
+                live_frame_fence(rthread::kFenceDrawDone, false);
+                state_.retired_timestamp = state_.submitted_timestamp;
+            }
+            cpu.gpr[3] = value <= state_.retired_timestamp;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2Flush", [this](CPUContext&, GuestMemory&) {
             ++state_.flush_count;
+            ++state_.submitted_timestamp;
             if (guest_events_[1].function) {
                 live_frame_fence(rthread::kFenceDrawDone, false);
                 signal_guest_event(1); // Bottom-of-pipe command completion.
@@ -3995,6 +4014,7 @@ runtime.register_handler(
             // timestamp to retire): everything queued is executed on return.
             live_frame_fence(rthread::kFenceDrawDone, false);
             ++state_.flush_count;
+            state_.retired_timestamp = ++state_.submitted_timestamp;
             signal_guest_event(1);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
@@ -4015,7 +4035,7 @@ runtime.register_handler(
                 // Sample once at wait entry. Accounting can cross the requested
                 // vblank if the host is preempted. Keep the original absolute
                 // deadline and still yield. A second call selects its own slot.
-                const auto owner = pacer->phase_enabled() ? machine_->current_thread_address() : 0;
+                const auto owner = pacer->tracks_owner() ? machine_->current_thread_address() : 0;
                 const auto deadline = pacer->vsync_wait(owner);
                 machine_->clamp_clock_to_wall();
                 ++state_.vsync_wait_count;
@@ -4033,7 +4053,7 @@ runtime.register_handler(
             }
             if (pacer != nullptr) {
                 const auto t_sleep = std::chrono::steady_clock::now();
-                pacer->wait_vsync(pacer->phase_enabled() && machine_
+                pacer->wait_vsync(pacer->tracks_owner() && machine_
                                       ? machine_->current_thread_address() : 0);
                 pace_sleep_ns_ += std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -4102,7 +4122,7 @@ runtime.register_handler(
             }
             if (SwapPacer* pacer = resolve_pacer()) {
                 const auto t_sleep = std::chrono::steady_clock::now();
-                pacer->swap(state_.swap_interval, pacer->phase_enabled() && machine_
+                pacer->swap(state_.swap_interval, pacer->tracks_owner() && machine_
                                                        ? machine_->current_thread_address() : 0);
                 pace_sleep_ns_ += std::chrono::duration_cast<
                                       std::chrono::nanoseconds>(
@@ -4124,6 +4144,7 @@ runtime.register_handler(
             }
             // Stats also run unpaced (NWIIU_SWAP_PACE=0) as the control.
             pace_stats(static_cast<uint64_t>(state_.swap_count) + 1);
+            ++state_.submitted_timestamp;
             ++state_.swap_count;
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.
@@ -6854,10 +6875,13 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                     }
                 },
                 SwapPacer::kNtscVblankNs, cap);
-            pacer_->set_vsync_grace_ns(
-                parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US")));
+            const char* grace = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US");
+            pacer_->set_vsync_grace_ns(parse_vsync_grace_ns(grace));
             const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
             pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
+            if (!grace && !phase)
+                pacer_->set_queued_wait_ns(
+                    parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_QUEUED_VSYNC_US")));
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.
             const char* ck = NWII_CACHED_GETENV("NWIIU_SWAP_PACE_CLOCK");
             if (ck == nullptr || ck[0] != '0')

@@ -20,11 +20,11 @@ constexpr uint32_t kCode = 0x02001000;
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kImportBase = 0xC0001000;
 
-constexpr std::array<std::string_view, 14> kImports{
+constexpr std::array<std::string_view, 15> kImports{
     "MPInitTask",    "MPInitTaskQ",   "MPEnqueTask",       "MPStartTaskQ",
     "MPGetTaskQInfo", "MPRunTasksFromTaskQ", "MPWaitTaskQ", "MPResetTaskQ",
     "MPTermTaskQ",   "MPWaitTaskQWithTimeout", "MPDequeTask", "MPDequeTasks",
-    "MPGetTaskInfo", "MPStopTaskQ"};
+    "MPGetTaskInfo", "MPStopTaskQ", "MPRunTask"};
 
 uint32_t import(std::string_view name) {
     for (size_t i = 0; i < kImports.size(); ++i) {
@@ -189,6 +189,17 @@ void test_deque_and_timeout() {
     test::require(cpu.gpr[3] == 1 && mem.read32(task_at(0) + 8, 0) == 2 &&
                       mem.read32(task_at(1) + 8, 0) == 8 && mem.read32(kQueue + 0x18, 0) == 1,
                   "maximum granularity does not reclaim a previously dequeued task");
+    call(machine, "MPRunTask", {task_at(0)}, 40);
+    test::require(in_return(cpu.pc) && !cpu.gpr[3] && mem.read32(task_at(0) + 8, 0) == 8 &&
+                  mem.read32(kQueue + 4, 0) == 0x10 && !mem.read32(kQueue + 0x0C, 0) &&
+                  !mem.read32(kQueue + 0x10, 0) && mem.read32(kQueue + 0x18, 0) == 2,
+                  "dequeued task returns false and completes the queue");
+    call(machine, "MPInitTask", {task_at(2), kCode, 12, 15});
+    call(machine, "MPRunTask", {task_at(2)}, 40);
+    test::require(cpu.gpr[3] == 1 && mem.read32(task_at(2) + 0x18, 0) == 27,
+                  "standalone task keeps the raw result and reports success");
+    call(machine, "MPRunTask", {task_at(2)});
+    test::require(cpu.gpr[3] == 0, "completed task cannot be run twice");
 }
 
 void test_long_timeout() {

@@ -250,6 +250,30 @@ void test_process_messages_stays_in_foreground() {
 } // namespace
 
 int main() {
+    {
+        auto image = make_image();
+        constexpr auto pinned = kRegister + 4;
+        image.imports.emplace(pinned, nwii::runtime::ImportTarget{
+            "proc_ui", "ProcUIRegisterCallbackCore"});
+        CafeRuntime cafe(image);
+        Executor executor(image);
+        cafe.register_imports(executor);
+        CPUContext cpu;
+        invoke_register(executor, cpu, 0, kCallbackA, 0, 5);
+        cpu.pc = pinned;
+        cpu.gpr[6] = UINT32_MAX;
+        cpu.gpr[7] = 2;
+        auto stop = executor.run(cpu, cpu.instruction_count + 1);
+        const auto& slot = cafe.proc_ui().state().callbacks[0];
+        test::require(stop.category == StopCategory::instruction_budget &&
+                      slot.size() == 2 && slot[0].core == 2 && slot[1].core == UINT32_MAX,
+                      "pinned callbacks preserve core and signed priority");
+        cpu.pc = pinned;
+        cpu.gpr[7] = 3;
+        stop = executor.run(cpu, cpu.instruction_count + 1);
+        test::require(stop.category == StopCategory::guest_fault && slot.size() == 2,
+                      "out-of-range core leaves the list alone");
+    }
     test_init_and_repeat_replace_callback();
     test_invalid_callback_faults_without_mutating_state();
     test_register_stores_per_type_registrations();

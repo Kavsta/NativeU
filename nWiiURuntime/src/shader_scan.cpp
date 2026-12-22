@@ -254,7 +254,8 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
-        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "sharcfb" && c != "sarc_gfd") {
+        if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" &&
+            c != "sharcfb" && c != "sarc_gfd") {
             return "unknown container kind '" + c + "'";
         }
     }
@@ -451,6 +452,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     std::vector<std::filesystem::path> files, gfd_files;
     const bool want_gfd = contains(opt.profile.containers, "gfd");
     const bool want_bfsha = contains(opt.profile.containers, "nw4f_bfsha");
+    const bool resources = contains(opt.profile.containers, "resource_gx2");
     const bool want_rpx = contains(opt.profile.containers, "rpx_gfd");
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
@@ -463,6 +465,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     // One pass body for both sources: `path` is the real file or the archive-relative virtual one.
     const auto visit = [&](const std::filesystem::path& path) {
         const std::string name = path.filename().string();
+        if (resources && (name.ends_with(".bfres.cmp") || name.ends_with(".tbn"))) {
+            gfd_files.push_back(path);
+            return;
+        }
         const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
         const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
         if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
@@ -494,11 +500,16 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         std::error_code ec;
         if (opt.archive) {
             std::vector<std::filesystem::path> listed;
+            if (resources) {
+                const auto node = opt.archive->find(root);
+                if (node && !node->is_dir) { visit(root); continue; }
+            }
             archive_walk(*opt.archive, root, listed);
             for (const auto& path : listed) visit(path);
             continue;
         }
         const auto dir = opt.title_root / root;
+        if (resources && std::filesystem::is_regular_file(dir, ec)) { visit(dir); continue; }
         if (!std::filesystem::is_directory(dir, ec)) continue;
         for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end;
              it.increment(ec)) {
@@ -699,6 +710,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             g.name = f.filename().string();
             std::vector<uint8_t> bytes;
             if (!read_source(opt, f, bytes)) { g.failed = true; return; }
+            if (resources && (f.extension() == ".cmp" || f.extension() == ".tbn")) {
+                g.key = bytes_key(bytes);
+                g.shaders = gfd::find_resource_shaders(bytes, f.extension() == ".tbn");
+                return;
+            }
             if (rpx_set.count(f) != 0) {
                 g.key = bytes_key(bytes);
                 const auto regions = gfd::rpx_data_regions(bytes);

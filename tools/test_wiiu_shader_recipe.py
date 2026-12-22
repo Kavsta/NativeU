@@ -81,7 +81,7 @@ class RecipeTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "graphics environment"):
                         recipe.verify(self.game, self.out)
             for gate in ("DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
-                         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS"):
+                         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS", "TEX_OFFSETS"):
                 with self.subTest(gate=gate), patch.dict(os.environ, {"NWIIU_" + gate: "different"}):
                     with self.assertRaisesRegex(ValueError, "graphics environment"):
                         recipe.verify(self.game, self.out)

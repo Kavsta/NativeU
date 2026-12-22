@@ -604,8 +604,19 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
             '    export NWIIU_LATTE_TRIG_TURNS="${NWIIU_LATTE_TRIG_TURNS-1}"',
             'fi',
         ))
+        # Explicit full heap mirroring remains available for diagnostics.
+        lines.extend((
+            'if [[ "${NWIIU_HEAP_MIRROR_FULL-0}" != 1* ]]; then',
+            '    export NWIIU_HEAP_MIRROR_DELTA="${NWIIU_HEAP_MIRROR_DELTA-1}"',
+            'fi',
+        ))
         defaults.update(STARVE_GUARD_MS="24", TEX_SAMPLE_C="2",
-                        TEX_ARRAY="1", RT_MIP="1", CUBE="1", TEX_SNORM="1", TEX_OFFSETS="1",
+                        QUEUED_VSYNC_US="4000",
+                        # The first blur after a shadow pass needs the current GPU depth.
+                        DEPTH_SAMPLE_FIX="1",
+                        # A missing UNORM_R16 sampler can drop a whole 3D pass.
+                        TEX_R16="1", TEX_ARRAY="1", RT_MIP="1", CUBE="1",
+                        TEX_SNORM="1", TEX_OFFSETS="1",
                         SCAN_RGB10_TABLE="1", MSL_SCALAR_REGS="1",
                         TEX_SIG_FAST="1")
     if digest == DR_LUIGI_US:
@@ -823,6 +834,57 @@ def locale_settings(record, *, splash_extended=False):
     return "\n".join(lines)
 
 
+# Package pipeline descriptors and vertex signatures only. The player
+# supplies the shader programs at first launch.
+FAST_RECIPES = {
+    ("00050000101abc00", 16, "6a75a3a5d468409d68265956b0627dc0a5a5aa1d4715201c3eadaf02226b7c50"):
+        "kirby-us-v16",
+}
+
+
+def package_fast_recipe(resources, release, digest):
+    if not release or not digest or release.get("profile") != "generic.toml":
+        return ""
+    if digest != release.get("rpx_sha256"):
+        return ""
+    folder = FAST_RECIPES.get((release.get("title_id"), release.get("version"), digest))
+    if not folder:
+        return ""
+    target = resources / "recipes" / folder
+    target.mkdir(parents=True)
+    for name in ("profile.toml", "recipe.nwpl", "recipe.nwsg"):
+        shutil.copy2(ROOT / "configs" / folder / name, target / name)
+    # Keep presentation and audio tuning separate from the shader gates.
+    # This release drops to 1024x576 during gameplay. Only the TV scan is
+    # upscaled, leaving GamePad touch coordinates and render targets alone.
+    tuning = ""
+    if folder == "kirby-us-v16":
+        tuning = r'''export NWIIU_AUDIO_WALL_CLOCK="${NWIIU_AUDIO_WALL_CLOCK-1}"
+export NWIIU_AUDIO_BUFFER_MS="${NWIIU_AUDIO_BUFFER_MS-64}"
+export NWIIU_UPSCALE="${NWIIU_UPSCALE-metalfx}"
+export NWIIU_UPSCALE_SCALE="${NWIIU_UPSCALE_SCALE-2}"
+export NWIIU_UPSCALE_SHARPEN="${NWIIU_UPSCALE_SHARPEN-0.4}"
+export NWIIU_UPSCALE_ZEROCOPY="${NWIIU_UPSCALE_ZEROCOPY-1}"
+export NWIIU_UPSCALE_DEFER="${NWIIU_UPSCALE_DEFER-1}"
+'''
+    # Existing lists, user overrides and older shader-ID settings take priority.
+    return tuning + r'''if [[ -z "${NWIIU_PROFILE-}" && -z "${NWIIU_TITLE_CONFIG-}" &&
+      -z "${NWIIU_SHADER_RECIPE+x}" && -z "${NWIIU_PREWARM_LIST+x}" &&
+      -z "${NWIIU_PREWARM_SIGS+x}" && -z "${NWIIU_SHADER_LIST+x}" &&
+      "${NWIIU_LATTE_TRIG_TURNS-}" == 1 && "${NWIIU_DOT_MODIFIERS-}" == 1 &&
+      "${NWIIU_SPI_MAP-}" == 1 && "${NWIIU_SHADER_PREWARM-}" == 1 &&
+      "${NWIIU_TEX_OFFSETS-}" == 1 && "${NWIIU_TEX_SAMPLE_C-}" == 2 &&
+      "${NWIIU_TEX_ARRAY-}" == 1 && "${NWIIU_CUBE-}" == 1 &&
+      "${NWIIU_SHADER_MASK-}" == 1 && "${NWIIU_RASTER_STATE-}" == 1 &&
+      "${NWIIU_RT_FORMATS-}" == 1 && -z "${NWIIU_MUL_NONIEEE-}" &&
+      -z "${NWIIU_FETCH4-}" && -z "${NWIIU_EXEC_STACK_FIT-}" && -z "${NWIIU_RT_COMP_MAP-}" &&
+      "${NWIIU_SHADER_SCAN-1}" == 1 && "${NWIIU_SHADER_CACHE-1}" == 1 ]]; then
+    export NWIIU_SHADER_RECIPE="$bin/../Resources/recipes/@folder@/profile.toml"
+    export NWIIU_SHADER_LIST=1
+    export NWIIU_SHADER_SCAN_THREADS="${NWIIU_SHADER_SCAN_THREADS-2}"
+fi'''.replace("@folder@", folder)
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
             title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None,
@@ -866,6 +928,8 @@ def package(app, platform, code, runner, source, brew, sideways=False, *,
                 digest = splash_target()["sha256"]
                 settings = (f'export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{digest}-extended}}"\n'
                             + settings)
+            if title_config is None and not compatibility:
+                settings += "\n" + package_fast_recipe(res, release, fast_digest)
             launcher = WIIU_LAUNCH.replace("# @WIIU_SETTINGS@", settings)
             profile_settings = ""
             if title_config is not None:

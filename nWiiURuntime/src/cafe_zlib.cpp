@@ -33,11 +33,12 @@ CafeZlib::~CafeZlib() {
 }
 
 void CafeZlib::register_handlers(CafeRuntime& runtime) {
-    // inflateInit2_(strm, windowBits, version, stream_size)
-    runtime.register_handler(
-        "zlib125", "inflateInit2_", [this](CPUContext& cpu, GuestMemory&) {
+    // The three-argument entry uses zlib's default window. Do not shift
+    // the guest's argument registers to call the four-argument form.
+    auto init = [this](bool explicit_window) {
+        return [this, explicit_window](CPUContext& cpu, GuestMemory&) {
             const uint32_t address = cpu.gpr[3];
-            if (address == 0 || cpu.gpr[6] != kStreamSize) {
+            if (address == 0 || cpu.gpr[explicit_window ? 6 : 5] != kStreamSize) {
                 cpu.gpr[3] = static_cast<uint32_t>(Z_VERSION_ERROR);
                 return HleAction::return_to_lr;
             }
@@ -49,7 +50,7 @@ void CafeZlib::register_handlers(CafeRuntime& runtime) {
             }
             auto stream = std::make_unique<Stream>();
             const int status =
-                inflateInit2(&stream->z, static_cast<int>(cpu.gpr[4]));
+                inflateInit2(&stream->z, explicit_window ? static_cast<int>(cpu.gpr[4]) : MAX_WBITS);
             if (status != Z_OK) {
                 cpu.gpr[3] = static_cast<uint32_t>(status);
                 return HleAction::return_to_lr;
@@ -62,7 +63,10 @@ void CafeZlib::register_handlers(CafeRuntime& runtime) {
             streams_.emplace(address, std::move(stream));
             cpu.gpr[3] = static_cast<uint32_t>(Z_OK);
             return HleAction::return_to_lr;
-        });
+        };
+    };
+    runtime.register_handler("zlib125", "inflateInit2_", init(true));
+    runtime.register_handler("zlib125", "inflateInit_", init(false));
     // inflate(strm, flush)
     runtime.register_handler(
         "zlib125", "inflate", [this](CPUContext& cpu, GuestMemory&) {

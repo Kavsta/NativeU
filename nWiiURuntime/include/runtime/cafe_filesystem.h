@@ -52,6 +52,9 @@ public:
     using AsyncPost = std::function<bool(uint32_t queue, uint32_t message,
                                          uint32_t pc)>;
     void set_async_post(AsyncPost post) { async_post_ = std::move(post); }
+    using AsyncCallback = std::function<void(uint32_t function, uint32_t client,
+                                              uint32_t block, uint32_t status, uint32_t context)>;
+    void set_async_callback(AsyncCallback callback) { async_callback_ = std::move(callback); }
     // Guest layout of the FSAsyncResult kept inside the caller's FSCmdBlock.
     static constexpr uint32_t kAsyncResultOffset = 0x900;
     static constexpr uint32_t kAsyncResultSize = 0x30;
@@ -171,8 +174,12 @@ private:
     uint32_t allocate_handle();
     int32_t flush_save_quota(uint32_t client, uint8_t slot,
                              uint32_t error_mask);
+    struct Completion {
+        uint32_t callback, context, queue, record;
+    };
+    Completion prepare_async(CPUContext& cpu, uint32_t block, uint32_t async_data);
     int32_t complete_async(CPUContext& cpu, uint32_t client, uint32_t block,
-                           uint32_t async_data, int32_t result);
+                           Completion dispatch, int32_t result);
 
     ExecutionImage& image_;
     GuestMemory& memory_;
@@ -195,5 +202,6 @@ private:
     std::map<uint32_t, Directory> directories_;
     std::map<std::string, std::function<int32_t(CPUContext&)>> sync_ops_;
     AsyncPost async_post_;
+    AsyncCallback async_callback_;
 };
 } // namespace nwii::runtime

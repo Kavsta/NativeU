@@ -97,7 +97,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_VTX_CACHE` | `1` | `color-splash-fast`, `wwhd-fast` | Cache decoded vertex streams across draws and swaps. |
 | `NWIIU_SYNTH_FAST` | `1` | `color-splash-fast`, `wwhd-fast` | Front cache for the PM4 display-list shader synthesis. |
 | `NWIIU_SCAN_COPY_TABLE` | `1` | `color-splash-fast`, `wwhd-fast`, `tphd` | Per-surface tiled offset table for the guest scan copy. |
-| `NWIIU_HEAP_MIRROR_DELTA` | `1` | `color-splash-fast` | Expanded-heap mirror rewrites only the touched block headers. |
+| `NWIIU_HEAP_MIRROR_DELTA` | `1` | `color-splash-fast`, generic Wii U fast launcher | Rewrite only touched heap headers. The generic launcher skips this default when full mirroring is requested. Set to `0` to disable. |
 | `NWIIU_VTX_CACHE_FAST` | `1` | `color-splash-fast` | Vertex-stream signature = zero-copy hash of the interleaved span, shared per swap. |
 | `NWIIU_GMEM_FAST` | `1` | `color-splash-fast`, `wwhd-fast`, `tphd` | 4 GiB guest arena + per-page attribute table with inline loads/stores; partial, untouched, permission and watched pages keep the slow path. About +10 % (Color Splash) to +50 % (WWHD) swaps, frames identical. |
 | `NWIIU_GPU_BATCH` | `2` | `color-splash-fast`, `wwhd`, `wwhd-fast`, `tphd` | Batches draws into a staging arena and submits them together (`2` = pass-run planner). |
@@ -206,6 +206,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_SPLIT_IDLE_SLEEP=1` | macOS only. For paced guest idle waits of 1–20 ms, sleep to the three-quarter point and then to the original deadline. Enabled by the optional generic threaded fast preset. Set to 0 for one sleep. |
 | `NWIIU_ABSOLUTE_VSYNC=0` | Diagnostic control for paced guest sleeps. The default schedules GX2 vsync waits and swap retries against their original wall-clock deadlines. Set to 0 to compare the former relative sleeps. The swap interval and grace policy stay unchanged. |
 | `NWIIU_VSYNC_GRACE_US=<us>` | Accept a frame that finishes this many microseconds after its scheduled vsync without losing another interval. `color-splash-fast` uses `4000`; `0` restores strict deadlines. Guest clock rate remains unchanged. |
+| `NWIIU_QUEUED_VSYNC_US=<us>` | Generic Wii U fast launcher default `4000`. For uncapped interval 1, the same thread may acknowledge its queued flip once within this window if it follows the previous wait by exactly one refresh. The clock origin stays fixed. Zero disables it. An explicit `NWIIU_VSYNC_GRACE_US` or `NWIIU_VSYNC_PHASE` takes precedence. The window cannot exceed one quarter of a refresh period. |
 | `NWIIU_VSYNC_PHASE=1` | Experimental. Requires swap pacing and a nonzero `NWIIU_VSYNC_GRACE_US`. For interval 1, the same guest thread can consume one late vsync after a paced swap with more than 1 ms of slack without shifting the refresh grid. Other accepted waits still move the grid. `NWIIU_SWAP_PACE_STATS=1` reports cumulative phase hits, grid shift in ns, flips and vblank index. |
 | `NWIIU_DESKTOP_ONLY=1` | macOS unattended testing. Start hidden, then show below the desktop icons without taking focus or mouse clicks. Exclude the window from cycling and full-screen Spaces. Use scripted input, `NWIIU_MUTE=1` and `SDL_AUDIO_DRIVER=dummy` for silent runs. |
 | `NWIIU_PLAY_ACTIVITY=0` | Disable the macOS user-initiated activity held while an interactive game window is open. By default the activity remains active across focus changes and permits idle system sleep. Frame timing diagnostics log activity state and focus transitions. |
@@ -487,12 +488,23 @@ callback setup is limited to 128 lines, routes to the existing first 64 mix call
 It changes no playback or callback behavior and writes no audio assets.
 
 `NWIIU_AUDIO_WALL_CLOCK=1` opts the native renderer into elapsed-host-time audio
-supply. Default off; `0` disables it. It primes one swap interval, retains
-fractional samples and caps catch-up after pauses at 100 ms per service call.
+supply. The Kirby USA v16 fast build and Color Splash enable it. Set `0` to
+restore swap-based audio. The clock primes one swap interval and retains
+fractional samples. After a gap over 100 ms it restarts with up to 100 ms
+of audio, using the configured initial reserve when present.
 It does not change guest timing/render pacing or introduce an audio thread.
 The saved-game test supplied ~11.88 audio seconds in 12.001 host seconds versus
 7.56 seconds using swap-based supply; user hears correct gameplay music speed,
 but glitches/deep notes remain. Movie and long-play acceptance is pending.
+
+`NWIIU_AUDIO_BUFFER_MS` delays initial SDL playback until the stream holds
+that much real audio. The maximum is 100 ms. Zero starts immediately.
+The Kirby USA v16 fast app uses 64 ms. This setting also determines the
+restart amount after a long gap when the host clock is enabled. It does
+not cap queue length. `NWIIU_AUDIO_QUEUE_TRACE=1` logs queued input bytes
+before and after each swap, plus the priming state. Divide by 192 for
+milliseconds at 48 kHz stereo S16. An empty queue indicates risk of a
+dropout. It cannot measure the hardware output buffer.
 
 The native window now has a top-right **Mute / Unmute** button. It controls SDL
 stream gain only, leaves guest processing active, and starts unmuted each launch.

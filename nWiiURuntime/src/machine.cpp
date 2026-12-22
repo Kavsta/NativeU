@@ -83,6 +83,14 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     nfp_.register_handlers(cafe_runtime_);
     zlib_.register_handlers(cafe_runtime_);
     misc_.register_handlers(cafe_runtime_);
+    filesystem_.set_async_callback(
+        [this](uint32_t function, uint32_t client, uint32_t block, uint32_t status, uint32_t context) {
+            queue_callback(function, client, true);
+            auto& completion = pending_callbacks_.back();
+            completion.extra_arguments = {block, status};
+            completion.extra_arguments_set = true;
+            completion.fourth_argument = context;
+        });
     filesystem_.set_async_post(
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
             return coreinit_.post_message(queue, message, pc);
@@ -864,6 +872,7 @@ void Machine::begin_callback(Thread& candidate) {
         callback.extra_arguments_set) {
         candidate.cpu.gpr[4] = callback.extra_arguments[0];
         candidate.cpu.gpr[5] = callback.extra_arguments[1];
+        if (callback.fourth_argument) candidate.cpu.gpr[6] = *callback.fourth_argument;
     }
 }
 

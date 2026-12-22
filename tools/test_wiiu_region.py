@@ -66,6 +66,19 @@ class MetadataTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     read_metadata(self.root)
 
+    def test_matching_update_product_namespace(self):
+        base = Metadata("000500001234abcd", 16, "WUP-P-ABCE", 2)
+        patch = Metadata("0005000e1234abcd", 16, "WUP-U-ABCE", 2)
+        self.assertEqual(merge_metadata(base, patch),
+                         Metadata(base.title_id, 16, base.product_code, 2, 16))
+        for bad in (Metadata(None, 16, patch.product_code, 2),
+                    Metadata("0005000e1234abce", 16, patch.product_code, 2),
+                    Metadata(base.title_id, 16, "WUP-U-ABCP", 2),
+                    Metadata(base.title_id, 16, "WUP-X-ABCE", 2),
+                    Metadata(base.title_id, 16, patch.product_code, 4)):
+            with self.assertRaises(ValueError):
+                merge_metadata(base, bad)
+
     def test_merged_identity(self):
         base = Metadata("000500001234abcd", 16, region_mask=6)
         update = Metadata("0005000E1234ABCD", 32, region_mask=2)

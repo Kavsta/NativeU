@@ -197,7 +197,10 @@ public:
         audio_spec.freq = 48000;
         audio_ = SDL_OpenAudioDeviceStream(
             SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &audio_spec, nullptr, nullptr);
-        if (audio_ == nullptr || !SDL_ResumeAudioStreamDevice(audio_)) {
+        // SDL opens the device paused. Accumulate actual AX samples before
+        // starting playback so a slow presentation cannot immediately starve it.
+        audio_priming_ = audio_buffer_ms_ != 0;
+        if (audio_ == nullptr || (!audio_priming_ && !SDL_ResumeAudioStreamDevice(audio_))) {
             SDL_DestroyAudioStream(audio_);
             audio_ = nullptr;
             SDL_DestroyRenderer(renderer_);
@@ -9082,9 +9085,26 @@ private:
         cafe_.set_audio_aux_enabled(mode != "no-aux");
         const char* clock = NWII_CACHED_GETENV("NWIIU_AUDIO_WALL_CLOCK");
         if (clock != nullptr && clock[0] == '1' && mode != "swap-clock") {
-            cafe_.service_audio_clock(SDL_GetTicksNS());
+            cafe_.service_audio_clock(SDL_GetTicksNS(), audio_buffer_ms_ ? audio_buffer_ms_ : 100);
         } else {
             cafe_.service_audio_frame();
+        }
+    }
+
+    // Renderer thread only. All submission paths use 48 kHz stereo S16.
+    static constexpr int kAudioBytesPerMs = 48 * 2 * sizeof(int16_t);
+
+    void finish_audio_submit(uint32_t swap, int before) {
+        if (!audio_priming_ && !audio_queue_trace_) return;
+        const int queued = SDL_GetAudioStreamQueued(audio_);
+        if (queued < 0) fail("SDL_GetAudioStreamQueued");
+        if (audio_priming_ && queued >= audio_buffer_ms_ * kAudioBytesPerMs) {
+            if (!SDL_ResumeAudioStreamDevice(audio_)) fail("SDL_ResumeAudioStreamDevice");
+            audio_priming_ = false;
+        }
+        if (audio_queue_trace_) {
+            std::fprintf(stderr, "AUDIO-QUEUE swap=%u before=%d after=%d priming=%d\n",
+                         swap, before, queued, static_cast<int>(audio_priming_));
         }
     }
 
@@ -9233,6 +9253,7 @@ private:
 #endif
                     std::_Exit(0);
                 }
+                const int audio_before = audio_queue_trace_ ? SDL_GetAudioStreamQueued(audio_) : 0;
                 if (current_live_ != nullptr) {
                     // csrender: taken on the guest thread at record time.
                     evict_invalidated_textures(current_live_->invalidates,
@@ -9262,6 +9283,7 @@ private:
                         fail("SDL_PutAudioStreamData");
                     }
                 }
+                finish_audio_submit(state.swap_count, audio_before);
                 break;
             }
         } catch (const std::exception& error) {
@@ -11079,6 +11101,10 @@ private:
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
+    const int audio_buffer_ms_{static_cast<int>(std::min<size_t>(100,
+        envparse::count_at_least(std::getenv("NWIIU_AUDIO_BUFFER_MS"), 0, 0)))};
+    const bool audio_queue_trace_{envparse::flag(std::getenv("NWIIU_AUDIO_QUEUE_TRACE"))};
+    bool audio_priming_{};
     bool audio_muted_{};
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;

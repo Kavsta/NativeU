@@ -301,6 +301,27 @@ void test_surface_reached_explicit_2d_mip_chain() {
                   "explicit Tiled2DThin1 level zero matches AddrLib");
 }
 
+void test_single_sample_msaa_views() {
+    for (bool array : {false, true}) {
+        LatteSurfaceDescriptor d{array ? 7u : 6u, 1280, 720, array ? 3u : 0u,
+                                 0, 0x05, 0, 1, 0, 0};
+        const auto view = calculate_surface_size_and_alignment(d);
+        const auto& layout = std::get<LatteSurfaceLayout>(view);
+        test::require(layout.pitch >= 1280 && layout.mip_levels == 1 &&
+                          layout.image_size >= 1280 * 720 * 2 * (array ? 3u : 1u),
+                      "single sample views retain all rows and slices");
+        d.aa = 1;
+        test::require(std::get<LatteSurfaceComputeError>(
+                          calculate_surface_size_and_alignment(d)).code ==
+                          LatteSurfaceComputeErrorCode::unsupported_aa,
+                      "multisample storage still requires dedicated sizing");
+        d.aa = 0;
+        d.dim = array ? 5 : 1;
+        test::require(view == calculate_surface_size_and_alignment(d),
+                      "single sample view matches 2D backing layout");
+    }
+}
+
 void test_surface_rejects_unreached_combos() {
     const auto aa = calculate_surface_size_and_alignment(
         {1, 4, 4, 1, 1, 0x1A, 1, 1, 0, 0});
@@ -309,7 +330,7 @@ void test_surface_rejects_unreached_combos() {
     const auto format = calculate_surface_size_and_alignment(
         {1, 4, 4, 1, 1, 0x24, 0, 1, 0, 0});
     const auto dim = calculate_surface_size_and_alignment(
-        {6, 4, 4, 1, 1, 0x1A, 0, 1, 0, 0});  // Texture2DMSAA (unreached)
+        {8, 4, 4, 1, 1, 0x1A, 0, 1, 0, 0});  // outside the GX2 dimension range
     test::require(
         std::get<LatteSurfaceComputeError>(aa).code ==
                 LatteSurfaceComputeErrorCode::unsupported_aa &&
@@ -379,6 +400,7 @@ int main() {
     test_surface_reached_explicit_1d_thin_16x8();
     test_surface_reached_linear_special_16x8_is_tightly_packed();
     test_surface_reached_explicit_2d_mip_chain();
+    test_single_sample_msaa_views();
     test_surface_rejects_unreached_combos();
     test_mip_level_layout_degrades_2d_to_1d();
     return 0;

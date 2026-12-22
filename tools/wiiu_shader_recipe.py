@@ -28,7 +28,7 @@ import tomllib
 GATES = ("PROFILE", "RASTER_STATE", "RT_FORMATS", "CUBE", "TEX_ARRAY",
          "SHADER_MASK", "SPI_MAP", "TEX_SAMPLE_C", "POS_INVARIANT",
          "DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
-         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS")
+         "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS", "TEX_OFFSETS")
 FILES = ("profile.toml", "recipe.nwpl", "recipe.nwsg")
 BUILTIN_PROFILES = {"color-splash", "color-splash-fast"}
 # Stage-key gate projection for built-in profiles when a title TOML profile
@@ -178,6 +178,11 @@ def verify(root, folder):
     roots = tomllib.loads(config).get("shader_scan", {}).get("roots")
     if not isinstance(roots, list) or not roots or not all(isinstance(r, str) for r in roots):
         raise ValueError("invalid recipe scan roots")
+    # Older manifests omitted the texture-offset switch. They only match
+    # an unset switch, never a build which enables the extra key salt.
+    previous = manifest.get("identity")
+    if isinstance(previous, dict) and isinstance(previous.get("gates"), dict):
+        previous["gates"].setdefault("TEX_OFFSETS", None)
     if config != profile(roots) or manifest.get("identity") != identity(root, roots):
         raise ValueError("RPX revision, modules, shader assets or graphics environment differs from the recipe")
     return folder.resolve() / "profile.toml"

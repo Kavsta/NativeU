@@ -167,6 +167,7 @@ private:
         uint32_t owner_thread;
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
+        std::optional<uint32_t> fourth_argument{};
         bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};

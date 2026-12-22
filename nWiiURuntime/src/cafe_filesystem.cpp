@@ -1203,25 +1203,36 @@ int32_t CafeFilesystem::open_directory(
     return success(client);
 }
 
-int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
-                                       uint32_t block, uint32_t async_data,
-                                       int32_t result) {
-    if (!fs_initialized_ || block == 0 || async_data == 0) {
-        return result < 0 ? result : kStatusFatal;
-    }
+CafeFilesystem::Completion CafeFilesystem::prepare_async(
+    CPUContext& cpu, uint32_t block, uint32_t async_data) {
+    // Snapshot the caller's descriptors before any output pointer or
+    // filesystem mutation can change them.
+    memory_.validate_range(async_data, 12, cpu.pc, MemoryAccess::read);
     const uint32_t callback = memory_.read32(async_data, cpu.pc);
     const uint32_t param = memory_.read32(async_data + 4, cpu.pc);
     const uint32_t queue = memory_.read32(async_data + 8, cpu.pc);
     if (queue == 0) {
-        // Callback completion needs a four-argument guest call from the
-        // scheduler; no title has needed it yet, so fail loudly.
-        throw GuestFault(callback != 0 ? "FS async callback completion is not supported"
-                                        : "FS async command without callback or queue",
-                         async_data, 12, cpu.pc, MemoryAccess::read);
+        if (!callback || !async_callback_ || (callback & 3u)) {
+            throw GuestFault("invalid FS async callback", callback, 4,
+                             cpu.pc, MemoryAccess::execute);
+        }
+        if (!image_.imports.contains(callback)) {
+            memory_.validate(callback, 4, cpu.pc, MemoryAccess::execute);
+        }
+    }
+    if (block > UINT32_MAX - kAsyncResultOffset) {
+        throw GuestFault("wrapped async result", block, kAsyncResultSize, cpu.pc, MemoryAccess::write);
     }
     const uint32_t record = block + kAsyncResultOffset;
     memory_.validate_range(record, kAsyncResultSize, cpu.pc,
                            MemoryAccess::write);
+    return {callback, param, queue, record};
+}
+
+int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
+                                       uint32_t block, Completion dispatch,
+                                       int32_t result) {
+    const auto [callback, param, queue, record] = dispatch;
     abi::write_u32(memory_, record, 0x00, callback, cpu.pc);
     abi::write_u32(memory_, record, 0x04, param, cpu.pc);
     abi::write_u32(memory_, record, 0x08, queue, cpu.pc);
@@ -1233,7 +1244,9 @@ int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
     abi::write_u32(memory_, record, 0x1C, client, cpu.pc);
     abi::write_u32(memory_, record, 0x20, block, cpu.pc);
     abi::write_u32(memory_, record, 0x24, as_guest(result), cpu.pc);
-    if (async_post_) {
+    if (!queue) {
+        async_callback_(callback, client, block, as_guest(result), param);
+    } else if (async_post_) {
         async_post_(queue, record + 0x0C, cpu.pc);
     }
     return kStatusOk;
@@ -1954,6 +1967,23 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return success(client);
     });
+    // No removable volumes are exposed to the guest. Keep the existing
+    // content and save roots private even if a title asks to mount an SD card.
+    bind("coreinit", "FSGetMountSource", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        return finish(client, kErrorEndDir, mask);
+    });
+    bind("coreinit", "FSMount", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3], mask = cpu.gpr[8];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) return *failure;
+        return finish(client, kErrorNotFound, mask);
+    });
+    // Commands execute synchronously before async notifications. Once
+    // completed the command is no longer eligible for cancellation.
+    runtime.register_handler("coreinit", "FSCancelCommand", [](CPUContext&, GuestMemory&) {
+        return HleAction::return_to_lr;
+    });
     // FSUnmount has no Cemu implementation; the volume is always
     // mounted in this runtime, so a valid command succeeds.
     bind("coreinit", "FSUnmount", [this](CPUContext& cpu) {
@@ -2222,7 +2252,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     // tphd-hle: FS*Async. Each async command is its synchronous twin with one
     // more argument (FSAsyncData* in the next register / stack slot, after
     // the error mask). The command completes immediately; the result goes to
-    // the ioMsgQueue of the FSAsyncData (see complete_async).
+    // the message queue or scheduler callback selected in FSAsyncData.
     // data_register: the GPR that holds FSAsyncData*, or -1 / -2 when it is
     // the second / first stack argument (sp+0xC / sp+8).
     auto bind_async = [this, &runtime](const char* name, const char* twin,
@@ -2240,6 +2270,11 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                     const uint32_t slot = data_register == -2 ? 0x8 : 0xC;
                     async_data = memory_.read32(cpu.gpr[1] + slot, cpu.pc);
                 }
+                if (!fs_initialized_ || !block || !async_data) {
+                    cpu.gpr[3] = as_guest(kStatusFatal);
+                    return HleAction::return_to_lr;
+                }
+                const auto dispatch = prepare_async(cpu, block, async_data);
                 int32_t result{};
                 try {
                     result = sync_ops_.at(twin)(cpu);
@@ -2249,7 +2284,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                     result = kStatusFatal;
                 }
                 cpu.gpr[3] = as_guest(complete_async(cpu, client, block,
-                                                     async_data, result));
+                                                     dispatch, result));
                 return HleAction::return_to_lr;
             });
     };

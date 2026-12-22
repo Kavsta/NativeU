@@ -2591,6 +2591,8 @@ void CafeCoreinit::initialize_thread(uint32_t address, uint16_t id,
     validate_range(address, abi::kOsThreadSize, 0, MemoryAccess::write);
     abi::write_u64(memory_, address, abi::kOsContextTagOffset,
                    abi::kOsContextTag, 0);
+    abi::write_u32(memory_, address, abi::kOsThreadCancelStateOffset, 1, 0);
+    abi::write_u32(memory_, address, abi::kOsThreadRequestOffset, 0, 0);
     abi::write_u32(memory_, address, abi::kOsThreadTagOffset,
                    abi::kOsThreadTag, 0);
     abi::write_u8(memory_, address, abi::kOsThreadStateOffset,
@@ -4310,7 +4312,8 @@ runtime.register_handler(
                            cpu.pc);
             abi::write_u32(memory_, thread, abi::kOsThreadTypeOffset, 2,
                            cpu.pc);
-            abi::write_u32(memory_, thread, 0x5D4, 1, cpu.pc);
+            abi::write_u32(memory_, thread, abi::kOsThreadCancelStateOffset, 1, cpu.pc);
+            abi::write_u32(memory_, thread, abi::kOsThreadRequestOffset, 0, cpu.pc);
             abi::write_u32(memory_, thread, 0x5E0, 0xFFFFFFFF, cpu.pc);
             abi::write_u32(memory_, thread, 0x5EC, thread, cpu.pc);
             abi::write_u64(memory_, thread, 0x620,
@@ -4456,6 +4459,25 @@ runtime.register_handler(
             arm_alarm(alarm, start, interval, cpu.gpr[9]);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSTestThreadCancel",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (machine_ == nullptr) {
+                fault("thread cancellation requires Cafe scheduler", cpu.pc,
+                      4, cpu.pc);
+            }
+            const uint32_t thread = machine_->current_thread_address();
+            if (abi::read_u32(memory_, thread, abi::kOsThreadRequestOffset,
+                              cpu.pc) != abi::kThreadRequestCancel ||
+                abi::read_u32(memory_, thread, abi::kOsThreadCancelStateOffset,
+                              cpu.pc) == 0) {
+                return HleAction::return_to_lr;
+            }
+            abi::write_u32(memory_, thread, abi::kOsThreadRequestOffset, 0,
+                           cpu.pc);
+            machine_->exit_current(-1);
+            return HleAction::reschedule;
         });
     runtime.register_handler(
         "coreinit", "OSYieldThread",

@@ -118,6 +118,8 @@ constexpr uint32_t kDimTexture3D = 2;
 constexpr uint32_t kDimTextureCube = 3;
 constexpr uint32_t kDimTexture1DArray = 4;
 constexpr uint32_t kDimTexture2DArray = 5;
+constexpr uint32_t kDimTexture2DMSAA = 6;
+constexpr uint32_t kDimTexture2DMSAAArray = 7;
 constexpr uint32_t kCubeMinSlices = 6;
 constexpr uint32_t kUseColorBuffer = 1u << 1;
 constexpr uint32_t kUseDepthBuffer = 1u << 2;
@@ -261,7 +263,9 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
     if (surface.dim != kDimTexture1D && surface.dim != kDimTexture2D &&
         surface.dim != kDimTexture3D && surface.dim != kDimTextureCube &&
         surface.dim != kDimTexture1DArray &&
-        surface.dim != kDimTexture2DArray) {
+        surface.dim != kDimTexture2DArray &&
+        surface.dim != kDimTexture2DMSAA &&
+        surface.dim != kDimTexture2DMSAAArray) {
         return surface_error(LatteSurfaceComputeErrorCode::unsupported_dim,
                              surface);
     }
@@ -333,6 +337,9 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
         switch (surface.dim) {
         case kDimTexture1D:
             break;
+        // AA mode zero means one sample even for MSAA view dimensions.
+        // The guard above rejects layouts with extra samples.
+        case kDimTexture2DMSAA:
         case kDimTexture2D:
             height = std::max<uint32_t>(1u, surface.height >> level);
             break;
@@ -347,6 +354,7 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
         case kDimTexture1DArray:
             num_slices = std::max<uint32_t>(1u, surface.depth);
             break;
+        case kDimTexture2DMSAAArray:
         case kDimTexture2DArray:
             height = std::max<uint32_t>(1u, surface.height >> level);
             num_slices = std::max<uint32_t>(1u, surface.depth);

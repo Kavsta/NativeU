@@ -312,7 +312,7 @@ class NativeBuildTest(unittest.TestCase):
             self.assertEqual("NWIIU_SYSTEM_REGION" in values, digest == build.DR_LUIGI_US)
             self.assertEqual(values.get("NWIIU_STARVE_GUARD_MS"), "24" if digest else None)
             self.assertEqual(values.get("NWIIU_TEX_SAMPLE_C"), "2" if digest else None)
-            for option in ("NWIIU_TEX_ARRAY", "NWIIU_RT_MIP", "NWIIU_CUBE", "NWIIU_TEX_SNORM", "NWIIU_TEX_OFFSETS", "NWIIU_SCAN_RGB10_TABLE",
+            for option in ("NWIIU_TEX_R16", "NWIIU_TEX_ARRAY", "NWIIU_RT_MIP", "NWIIU_CUBE", "NWIIU_TEX_SNORM", "NWIIU_TEX_OFFSETS", "NWIIU_SCAN_RGB10_TABLE",
                            "NWIIU_MSL_SCALAR_REGS", "NWIIU_TEX_SIG_FAST", "NWIIU_LATTE_TRIG_TURNS"):
                 self.assertEqual(values.get(option), "1" if digest else None)
             if digest:
@@ -330,6 +330,17 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertNotIn("NWIIU_RT_COLOR_ARRAY", threaded)
                 self.assertNotIn("NWIIU_FPS_CAP", threaded)
                 self.assertEqual(values["NWIIU_SCAN_ASYNC"], "1")
+                self.assertEqual(values["NWIIU_DEPTH_SAMPLE_FIX"], "1")
+                self.assertEqual(values["NWIIU_QUEUED_VSYNC_US"], "4000")
+                self.assertEqual(values["NWIIU_HEAP_MIRROR_DELTA"], "1")
+                full = launch(app, NWIIU_HEAP_MIRROR_FULL="1")
+                self.assertNotIn("NWIIU_HEAP_MIRROR_DELTA", full)
+                original = launch(app, NWIIU_DEPTH_SAMPLE_FIX="0", NWIIU_QUEUED_VSYNC_US="0", NWIIU_HEAP_MIRROR_DELTA="0",
+                                  NWIIU_SCAN_ASYNC="1")
+                self.assertEqual(original["NWIIU_DEPTH_SAMPLE_FIX"], "0")
+                self.assertEqual(original["NWIIU_QUEUED_VSYNC_US"], "0")
+                self.assertEqual(original["NWIIU_HEAP_MIRROR_DELTA"], "0")
+                self.assertEqual(original["NWIIU_SCAN_ASYNC"], "1")
                 self.assertEqual(values["NWIIU_SHADER_CACHE_DIR"], str(data / "shaders" / digest))
                 self.assertEqual(values["NWIIU_SWAP_PACE"], "1")
                 self.assertEqual(values["NWIIU_TEX_COMP_FAST"], "1")
@@ -340,7 +351,7 @@ class NativeBuildTest(unittest.TestCase):
                                 NWIIU_DOT_MODIFIERS="0", NWIIU_TEX_SAMPLE_C="1",
                                 NWIIU_LATTE_TRIG_TURNS="0",
                                 NWIIU_CUBE="0", NWIIU_TEX_SNORM="0",
-                                NWIIU_STARVE_GUARD_MS="0", NWIIU_TEX_ARRAY="0", NWIIU_RT_MIP="0",
+                                NWIIU_STARVE_GUARD_MS="0", NWIIU_TEX_R16="0", NWIIU_TEX_ARRAY="0", NWIIU_RT_MIP="0",
                                 NWIIU_SCAN_RGB10_TABLE="0", NWIIU_MSL_SCALAR_REGS="0",
                                 NWIIU_TEX_SIG_FAST="0", NWIIU_RENDER_THREAD_YIELD="0",
                                 NWIIU_THREADED_FAST="1", NWIIU_SCAN_ASYNC="0",
@@ -348,6 +359,7 @@ class NativeBuildTest(unittest.TestCase):
                 self.assertEqual(custom["NWIIU_CUBE"], "0")
                 self.assertEqual(custom["NWIIU_TEX_SNORM"], "0")
                 self.assertEqual(custom["NWIIU_RT_MIP"], "0")
+                self.assertEqual(custom["NWIIU_TEX_R16"], "0")
                 self.assertEqual(custom["NWIIU_TEX_ARRAY"], "0")
                 self.assertEqual(custom["NWIIU_STARVE_GUARD_MS"], "0")
                 self.assertEqual(custom["NWIIU_SCAN_RGB10_TABLE"], "0")
@@ -381,11 +393,51 @@ class NativeBuildTest(unittest.TestCase):
             self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
             self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")
         custom_profile = build.fast_launch_settings("a" * 64, profile=self.root / "custom.toml")
-        for option in ("STARVE_GUARD_MS", "TEX_SAMPLE_C", "TEX_ARRAY", "RT_MIP", "CUBE", "TEX_SNORM", "TEX_OFFSETS", "SCAN_RGB10_TABLE",
+        for option in ("DEPTH_SAMPLE_FIX", "QUEUED_VSYNC_US", "HEAP_MIRROR_DELTA", "STARVE_GUARD_MS", "TEX_SAMPLE_C", "TEX_R16", "TEX_ARRAY", "RT_MIP", "CUBE", "TEX_SNORM", "TEX_OFFSETS", "SCAN_RGB10_TABLE",
                        "MSL_SCALAR_REGS", "TEX_SIG_FAST", "RENDER_THREAD_YIELD", "LATTE_TRIG_TURNS"):
             self.assertNotIn("NWIIU_" + option, custom_profile)
         with self.assertRaises(ValueError):
             build.fast_launch_settings("not-a-digest")
+
+    def test_fast_recipe_is_revision_bound_and_respects_overrides(self):
+        title, revision, digest = next(k for k, v in build.FAST_RECIPES.items()
+                                       if v == "kirby-us-v16")
+        record = dict(profile="generic.toml", title_id=title, version=revision,
+                      rpx_sha256=digest)
+        res = self.root / "app bundle" / "Resources"
+        for changes in (dict(title_id="00050000101abc01"), dict(version=15),
+                        dict(profile="other.toml"), dict(rpx_sha256="a"*64)):
+            self.assertFalse(build.package_fast_recipe(res, {**record, **changes}, digest))
+        self.assertFalse(res.exists())
+        settings = build.fast_launch_settings(digest) + "\n" + build.package_fast_recipe(res, record, digest)
+        directory = res / "recipes/kirby-us-v16"
+        self.assertEqual({p.name for p in directory.iterdir()},
+                         {"profile.toml", "recipe.nwpl", "recipe.nwsg"})
+        def launch(**extra):
+            env = dict(PATH="/usr/bin:/bin", bin=str(res.parent / "MacOS"),
+                       data=str(self.root), **extra)
+            return build.subprocess.check_output(
+                ["/bin/bash", "-eu", "-c", settings + '\nprintf "%s" "${NWIIU_SHADER_RECIPE-}"'],
+                env=env, text=True)
+        self.assertEqual(Path(launch()).resolve(), (directory / "profile.toml").resolve())
+        self.assertEqual(launch(NWIIU_SHADER_RECIPE="mine"), "mine")
+        def presentation(**overrides):
+            env = dict(PATH="/usr/bin:/bin", bin=str(res.parent / "MacOS"),
+                       data=str(self.root), **overrides)
+            return build.subprocess.check_output(
+                ["/bin/bash", "-eu", "-c", settings +
+                 '\nprintf "%s " "$NWIIU_UPSCALE" "$NWIIU_UPSCALE_SCALE" '
+                 '"$NWIIU_AUDIO_WALL_CLOCK" "$NWIIU_AUDIO_BUFFER_MS"'],
+                env=env, text=True).split()
+        self.assertEqual(presentation(), ["metalfx", "2", "1", "64"])
+        self.assertEqual(presentation(NWIIU_UPSCALE="off", NWIIU_UPSCALE_SCALE="3",
+                                      NWIIU_AUDIO_WALL_CLOCK="0", NWIIU_AUDIO_BUFFER_MS="0"),
+                         ["off", "3", "0", "0"])
+        for key, value in (("SHADER_LIST", "0"), ("PREWARM_LIST", "custom"),
+                           ("SHADER_SCAN", "0"), ("TEX_OFFSETS", "0"), ("SPI_MAP", "2"),
+                           ("TITLE_CONFIG", "custom"), ("SHADER_PREWARM", "0")):
+            with self.subTest(key=key):
+                self.assertEqual(launch(**{"NWIIU_" + key: value}), "")
 
     def test_mp10_routing(self):
         source = self.file("code/tenst.rpx", b"synthetic")

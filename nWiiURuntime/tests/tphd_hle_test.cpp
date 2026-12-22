@@ -581,12 +581,26 @@ void test_fs_async_failure_and_callback_paths() {
     test::require(static_cast<int32_t>(rig.rd(rig.r3() + 0x24)) == -6,
                   "opening a missing file reports not-found in the result");
 
-    rig.wr(async_data, 0x02001000);  // a callback and no queue
+    // Store all four arguments through the context pointer, then return.
+    constexpr uint8_t code[]{0x90,0x66,0,0, 0x90,0x86,0,4, 0x90,0xa6,0,8,
+                             0x90,0xc6,0,12, 0x4e,0x80,0,0x20};
+    rig.image.memory.map(0x02002000, sizeof(code), {true,false,true}, {code, sizeof(code)});
+    rig.wr(async_data, 0x02002000);
+    rig.wr(async_data + 4, msg);
+    rig.wr(async_data + 8, 0);
+    rig.machine->main_context().gpr[1] = kFakeSp;
+    rig.call("FSOpenFileAsync", {client, block, path, mode, handle_out, 0xFFFFFFFF, async_data});
+    test::require(!rig.r3(), "async launch accepted");
+    rig.machine->run(7, 1);
+    test::require(rig.rd(msg) == client && rig.rd(msg + 4) == block &&
+                  rig.rd(msg + 8) == uint32_t(-6) && rig.rd(msg + 12) == msg,
+                  "scheduler delivers client, block, result and context");
+    rig.wr(async_data, 0x02001000);  // unmapped callback
     rig.wr(async_data + 8, 0);
     const auto stop = rig.call("FSOpenFileAsync",
         {client, block, path, mode, handle_out, 0xFFFFFFFF, async_data});
     test::require(stop.category == StopCategory::guest_fault,
-                  "a callback completion is refused loudly, not dropped");
+                  "an unmapped callback faults");
 }
 
 void test_save_remove_and_rollback() {
@@ -948,8 +962,8 @@ void test_olv_upload_stubs_and_act_uuid() {
 }
 
 // --------------------------------------------------------------------- zlib
-void test_zlib_inflate_roundtrip_and_chunking() {
-    Rig rig({{"zlib125", "inflateInit2_"}, {"zlib125", "inflate"},
+void test_zlib_inflate_roundtrip_and_chunking(bool defaults) {
+    Rig rig({{"zlib125", "inflateInit_"}, {"zlib125", "inflateInit2_"}, {"zlib125", "inflate"},
              {"zlib125", "inflateEnd"}});
     std::vector<uint8_t> plain(20000);
     for (size_t i = 0; i < plain.size(); ++i) {
@@ -966,7 +980,8 @@ void test_zlib_inflate_roundtrip_and_chunking() {
         rig.image.memory.write8(in + static_cast<uint32_t>(i), packed[i], 0);
     }
     for (uint32_t i = 0; i < 0x38; i += 4) rig.wr(strm + i, 0xFFFFFFFF);
-    rig.call("inflateInit2_", {strm, 15, kData, 0x38});
+    if (defaults) rig.call("inflateInit_", {strm, kData, 0x38});
+    else rig.call("inflateInit2_", {strm, 15, kData, 0x38});
     test::require(rig.r3() == 0 && rig.rd(strm + 0x1C) != 0,
                   "inflateInit2_ returns Z_OK and sets state");
     rig.wr(strm + 0x00, in);
@@ -1049,7 +1064,8 @@ int main() {
     test_nfp_without_a_tag();
     test_nfp_event_init_gate();
     test_olv_upload_stubs_and_act_uuid();
-    test_zlib_inflate_roundtrip_and_chunking();
+    test_zlib_inflate_roundtrip_and_chunking(false);
+    test_zlib_inflate_roundtrip_and_chunking(true);
     test_zlib_rejects_bad_streams_and_data();
     return 0;
 }

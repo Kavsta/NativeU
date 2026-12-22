@@ -31,7 +31,7 @@ public:
     void register_imports(Executor& executor,
                           const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
-    void service_audio_clock(uint64_t monotonic_ns);
+    void service_audio_clock(uint64_t monotonic_ns, uint32_t restart_ms = 100);
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
@@ -110,6 +110,7 @@ private:
     std::map<uint32_t, uint32_t> device_upsample_stages_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
              std::pair<uint32_t, uint32_t>> aux_callbacks_;
+    std::array<uint16_t, 3> device_volume_{};
     std::array<std::array<uint16_t, 3>, 3> aux_return_volume_{};
     std::array<std::array<bool, 3>, 3> aux_processed_{};
     uint64_t audio_generation_{};

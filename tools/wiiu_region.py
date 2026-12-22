@@ -48,7 +48,13 @@ def merge_metadata(base, update):
     if base.title_id and update.title_id and base.title_id != update.title_id:
         raise ValueError("Update does not match base title ID")
     if base.product_code and update.product_code and base.product_code != update.product_code:
-        raise ValueError("Update product code does not match base game")
+        # Update metadata can use WUP-U for the same WUP-P release.
+        # Require independent title identity and the complete regional SKU.
+        if not (base.title_id and base.title_id == update.title_id
+                and base.title_id.startswith("00050000")
+                and re.fullmatch(r"WUP-P-[A-Z0-9]{4}", base.product_code)
+                and update.product_code == "WUP-U-" + base.product_code[6:]):
+            raise ValueError("Update product code does not match base game")
     if base.version is not None and update.version is not None and update.version < base.version:
         raise ValueError("Older update version than base game")
     mask = base.region_mask or update.region_mask
@@ -58,7 +64,7 @@ def merge_metadata(base, update):
             raise ValueError("Update region mask does not overlap base game")
     return Metadata(base.title_id or update.title_id,
                     update.version if update.version is not None else base.version,
-                    update.product_code or base.product_code, mask, base.version)
+                    base.product_code or update.product_code, mask, base.version)
 
 
 @dataclass(frozen=True)

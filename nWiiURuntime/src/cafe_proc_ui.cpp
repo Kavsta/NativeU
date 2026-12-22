@@ -61,9 +61,12 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             state_.running = false;
             return HleAction::return_to_lr;
         });
-    runtime.register_handler(
-        "proc_ui", "ProcUIRegisterCallback",
-        [this](CPUContext& cpu, GuestMemory&) {
+    auto register_callback = [this](bool pinned) {
+        return [this, pinned](CPUContext& cpu, GuestMemory&) {
+            const uint32_t core = pinned ? cpu.gpr[7] : UINT32_MAX;
+            if (pinned && core >= 3) {
+                throw GuestFault("invalid ProcUI core", core, 4, cpu.pc, MemoryAccess::read);
+            }
             const uint32_t type = cpu.gpr[3];
             const uint32_t callback = cpu.gpr[4];
             const uint32_t param = cpu.gpr[5];
@@ -83,10 +86,13 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             const auto position =
                 std::find_if(slot.begin(), slot.end(),
                              [priority](const ProcUiCallbackRegistration& r) {
-                                 return r.priority > priority;
+                                 return static_cast<int32_t>(r.priority) > static_cast<int32_t>(priority);
                              });
-            slot.insert(position, {callback, param, priority});
+            slot.insert(position, {callback, param, priority, core});
             return HleAction::return_to_lr;
-        });
+        };
+    };
+    runtime.register_handler("proc_ui", "ProcUIRegisterCallback", register_callback(false));
+    runtime.register_handler("proc_ui", "ProcUIRegisterCallbackCore", register_callback(true));
 }
 } // namespace nwii::runtime

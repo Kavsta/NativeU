@@ -10,6 +10,8 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 **[See the full game compatibility list →](docs/compatibility.md)**
 
+[Kirby and the Rainbow Curse USA v16](docs/wiiu-performance.md#kirby-and-the-rainbow-curse-usa-v16) reached Green Valley 1-1. Scripted GamePad taps and drags moved Kirby and drew rainbow ropes. The fast build prepares known pipelines from your game on first launch.
+
 Local tests reached World 1-1 in **New Super Mario Bros. Wii**, Operation L in **Dr. Luigi**, and a Mushroom Park board turn in **Mario Party 10**. In **Nintendo Land**, scripted GamePad input cleared the first two gates of Yoshi’s Fruit Cart. A [later graphics check](docs/nintendo-land.md#graphics-and-pipeline-verification) confirmed the Mii faces and entrance sign and measured **59.65 FPS** during part of Gate 1. The plaza ran more slowly.
 
 [Wind Waker HD EU v0](docs/games/wwhd-bringup.md) reached Outset Island and the Great Sea. [Twilight Princess HD EU v81](docs/games/tphd-bringup.md#european-v81-bring-up-notes) reached Ordon and loaded later saves. The contributor measured 30 FPS on those routes.

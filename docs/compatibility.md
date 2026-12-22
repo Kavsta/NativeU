@@ -2,7 +2,7 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 21 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 22 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
@@ -21,6 +21,7 @@ The builder also accepts ISO, WBFS and extracted discs. ISO and WBFS have passed
 | Game and edition | Status | What worked and what remains |
 | --- | --- | --- |
 | **Dr. Luigi** · USA v0 | Gameplay | Operation L, one player, Classic reached Game Over. TV and GamePad images matched. A warm 720p sample averaged **59.94 FPS** over 290 frame intervals. Audio, save reload and other modes remain unverified. |
+| **Kirby and the Rainbow Curse** · USA v16 | Gameplay | A private save reloaded in Green Valley. Scripted GamePad taps moved Kirby and continuous drags drew rainbow ropes in 1-1. The [fast build](wiiu-performance.md#kirby-and-the-rainbow-curse-usa-v16) prepares 163 known pipelines locally and uses MetalFX for the TV image. Loading can pause audio. Later levels and post-level saves remain unverified. |
 | **Mario Party 10** · USA · `WUP-P-ABAE` | Gameplay | Virtual Wii Remote input worked in Mushroom Park. A replay verified the dice roll, train movement, Mini Star pickup and handoff to the CPU. Loading hitches and dips below 60 FPS remain. Full matches and the complete minigame roster remain unverified. |
 | **Nintendo Land** · USA v32 | Gameplay | Scripted touch input cleared two gates in Yoshi’s Fruit Cart. [Follow-up tests](nintendo-land.md#graphics-and-pipeline-verification) verified the Mii faces and measured **59.65 FPS** in a Gate 1 sample. The plaza and picker ran more slowly. Hitches and jagged shadows remain. Other attractions are unverified. |
 | **[Paper Mario: Color Splash](games/color-splash.md)** · EU v0 | Gameplay | The shared app reached Port Prisma and the Blue District. Cold and warm early-save runs prepared 1,337 pipelines with zero live compiles. A separate Ruddy Road replay verified a GamePad card attack. With the [optional expanded list](games/color-splash.md#extended-eu-catalog) (1,729 pipelines, tiered prewarm), the contributor’s EU `.wua` test showed the title screen, the New Game intro movie, and the Port Prisma map route with 0 live compiles cold and warm (average 29.5 FPS under the 30 FPS cap). Full playthrough unverified. |

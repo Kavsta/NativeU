@@ -64,6 +64,11 @@ public:
         // A guest sleep may retry this HLE. Only the same guest may
         // consume the blocked flip, and only at its original deadline.
         bool slack = pending_block_ && owner == phase_owner_;
+        // A single wait -> swap -> wait sequence may claim the queued
+        // refresh. Another swap or a different guest breaks the sequence.
+        const bool queued = queued_window_ns_ && !grace_ns_ && !cap_period_ns_ &&
+                            interval == 1 && last_interval_ == 1 &&
+                            owner && owner == wait_owner_;
         reset_phase();
         const bool eligible = phase_enabled_ && interval == 1 && last_interval_ == 1;
         last_interval_ = interval;
@@ -92,6 +97,8 @@ public:
         if (flips_ != 0 && target < last_flip_vblank_ + gap) {
             target = last_flip_vblank_ + gap;
         }
+        if (queued && taken_ >= 0 && target == static_cast<uint64_t>(taken_) + 1)
+            queued_owner_ = owner;
         last_flip_vblank_ = target;
         last_flip_ns_ = vblank_time(target);
         ++flips_;
@@ -138,7 +145,15 @@ public:
         phase_enabled_ = enabled;
     }
     bool phase_enabled() const { return phase_enabled_; }
+    // Allow a short scheduling delay between a queued flip and its wait.
+    // Never move the grid, use a future flip, or forgive a full missed frame.
+    void set_queued_wait_ns(int64_t ns) {
+        reset_phase();
+        queued_window_ns_ = ns > 0 && ns <= period_ns_ / 4 ? ns : 0;
+    }
+    bool tracks_owner() const { return phase_enabled_ || queued_window_ns_ > 0; }
     void reset_phase() {
+        wait_owner_ = queued_owner_ = 0;
         pending_block_ = false;
         phase_vblank_ = 0;
     }
@@ -200,7 +215,15 @@ private:
     // not slide forward on every call).
     bool take_grace(int64_t now, uint32_t owner) {
         const uint64_t eligible = owner == phase_owner_ ? phase_vblank_ : 0;
+        const bool queued = owner && owner == queued_owner_;
         reset_phase();
+        wait_owner_ = owner;
+        if (queued && now >= last_flip_ns_ && now - last_flip_ns_ <= queued_window_ns_) {
+            taken_ = static_cast<int64_t>(last_flip_vblank_);
+            ++grace_hits_;
+            ++phase_hits_;
+            return true;
+        }
         if (grace_ns_ <= 0 || now <= t0_) return false;
         const int64_t since = (now - t0_) % period_ns_;
         if (since == 0 || since > grace_ns_) return false;
@@ -233,7 +256,8 @@ private:
     uint64_t last_flip_vblank_{};
     int64_t last_flip_ns_{};
     int64_t last_present_ns_{};
-    int64_t grace_ns_{};
+    int64_t grace_ns_{}, queued_window_ns_{};
+    uint32_t wait_owner_{}, queued_owner_{};
     uint64_t grace_hits_{};
     uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
     uint32_t phase_owner_{}, last_interval_{};

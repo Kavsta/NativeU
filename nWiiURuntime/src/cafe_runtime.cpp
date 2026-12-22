@@ -348,6 +348,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
         aux_callbacks_.clear();
+        device_volume_.fill(0x8000);
         for (auto& volumes : aux_return_volume_) volumes.fill(0x8000);
         ++audio_generation_;
         audio_sample_phase_ = 0;
@@ -355,6 +356,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         audio_read_ = audio_write_ = audio_count_ = 0;
         return HleAction::return_to_lr;
     };
+    device_volume_.fill(0x8000);
     for (auto& volumes : aux_return_volume_) volumes.fill(0x8000);
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
@@ -398,6 +400,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             ax_voices_.fill({});
             exceed_callback_ = 0;
             aux_callbacks_.clear();
+            device_volume_.fill(0x8000);
             ++audio_generation_;
             audio_read_ = audio_write_ = audio_count_ = 0;
             return HleAction::return_to_lr;
@@ -1090,6 +1093,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    register_handler(
+        "snd_core", "AXSetDeviceVolume",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto type = cpu.gpr[3], id = cpu.gpr[4];
+            const auto volume = static_cast<uint16_t>(cpu.gpr[5]);
+            if (!ax_valid_device(type, id) || volume > 0x8000) {
+                cpu.gpr[3] = UINT32_MAX;
+            } else {
+                device_volume_[ax_slot(type, id)] = volume;
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "snd_core", "AXSetDeviceUpsampleStage",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -2210,8 +2226,10 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
                 const uint32_t next = std::min(first + 1, input_count - 1);
                 const int32_t a = static_cast<int16_t>(planes[channel][first]);
                 const int32_t b = static_cast<int16_t>(planes[channel][next]);
-                const auto sample = static_cast<int16_t>((static_cast<int64_t>(a) * (kAxSamples - position % kAxSamples) +
+                const auto mixed = static_cast<int16_t>((static_cast<int64_t>(a) * (kAxSamples - position % kAxSamples) +
                     static_cast<int64_t>(b) * (position % kAxSamples)) / kAxSamples);
+                const auto sample = static_cast<int16_t>(
+                    (int32_t{mixed} * device_volume_[ax_slot(0, 0)]) / 0x8000);
                 frame[index * 2 + channel] = sample;
                 nonzero_samples += sample != 0;
                 peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
@@ -2290,7 +2308,7 @@ void CafeRuntime::service_audio_frame() {
     queue_audio_samples(800 * interval);
 }
 
-void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
+void CafeRuntime::service_audio_clock(uint64_t monotonic_ns, uint32_t restart_ms) {
     if (machine_ == nullptr) return;
     if (audio_host_ns_ == 0) {
         audio_host_ns_ = monotonic_ns;
@@ -2300,8 +2318,10 @@ void CafeRuntime::service_audio_clock(uint64_t monotonic_ns) {
     }
     const uint64_t elapsed = monotonic_ns >= audio_host_ns_ ? monotonic_ns - audio_host_ns_ : 0;
     audio_host_ns_ = monotonic_ns;
-    // Do not replay seconds of old sound after a paused/debugged process.
-    const uint64_t bounded = std::min<uint64_t>(elapsed, 100'000'000);
+    // Preserve elapsed time across slow frames. After a long load or pause
+    // refill the initial reserve without carrying extra latency into gameplay.
+    const uint64_t bounded = elapsed > 100'000'000
+        ? std::clamp(restart_ms, 1u, 100u) * 1'000'000ULL : elapsed;
     const uint64_t numerator = bounded * 48000 + audio_host_fraction_;
     audio_host_fraction_ = numerator % 1'000'000'000;
     queue_audio_samples(static_cast<uint32_t>(numerator / 1'000'000'000));

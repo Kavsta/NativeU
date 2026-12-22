@@ -13,6 +13,8 @@ struct ProcUiCallbackRegistration {
     uint32_t callback{};
     uint32_t param{};
     uint32_t priority{};
+    // Unpinned registrations use the ordinary process callback path.
+    uint32_t core{UINT32_MAX};
 
     bool operator==(const ProcUiCallbackRegistration&) const = default;
 };
