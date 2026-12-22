@@ -45,11 +45,15 @@ COMMON_LINK_FLAGS = "-L/usr/local/lib -lglfw -lm -lpthread"
 VULKAN_LINK_FLAGS = (f"-L{VULKAN_SDK}/lib -Wl,-rpath,{VULKAN_SDK}/lib " if VULKAN_SDK else "") + "-lvulkan"
 SHADERC = "shaderc" if sys.platform == "linux" else "shaderc_shared"  # Debian's name for it.
 VULKAN_LINK_FLAGS += f" -l{SHADERC}"
+# Metal (macOS only): shader text goes GLSL to SPIR-V by shaderc, then to MSL by SPIRV-Cross's
+# static libraries (Homebrew's spirv-cross). See runtime/gx_metal.m.
+SPIRV_CROSS = " ".join(f"-lspirv-cross-{name}" for name in ["c", "msl", "glsl", "hlsl", "cpp", "reflect", "util", "core"])
+METAL_LINK_FLAGS = f"-framework Metal -framework QuartzCore -framework Cocoa -l{SHADERC} {SPIRV_CROSS} -lc++"
 
 # For each platform, what it always links, and what each backend adds. Every platform
 # draws at twice the Wii's size unless WII_RECOMP_SCALE asks otherwise (gx.h).
 PLATFORMS = {
-    "darwin": {"system": "-framework AudioToolbox -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan", "opengl"]},
+    "darwin": {"system": "-framework AudioToolbox -framework IOKit -framework CoreFoundation -lobjc", "opengl": "-framework OpenGL", "vulkan": VULKAN_LINK_FLAGS, "metal": METAL_LINK_FLAGS, "default": ["vulkan", "opengl", "metal"]},
     "linux": {"system": "-lasound", "opengl": "-lGL", "vulkan": VULKAN_LINK_FLAGS, "default": ["vulkan"]},
     "win32": {"system": "-lws2_32 -lwinmm", "opengl": "-lopengl32", "vulkan": "-lvulkan-1.dll -lshaderc_shared", "default": ["vulkan"]},
 }
@@ -70,8 +74,9 @@ NETWORK_SOURCES = {"win32": ["net_win.c"]}
 POSIX_NETWORK_SOURCES = ["net_ip.c", "net_ssl.c", "net_routes.c"]
 # Real Wii Remotes: IOKit's HID on the Mac, Bluetooth sockets and the kernel's HID on Linux (remote_link.h).
 REMOTE_SOURCES = {"darwin": ["remote_link_mac.c"], "linux": ["remote_link_linux.c", "remote_link_hidraw.c"], "win32": ["remote_link_win.c"]}
-BACKEND_SOURCES = {"opengl": ["gx_gl.c"], "vulkan": ["gx_vulkan.c", "gx_vulkan_device.c", "gx_vulkan_pipeline.c", "gx_vulkan_window.c"]}
-LIBRARY_FOLDERS = ["/usr/local/lib", "/usr/lib", "/usr/lib/aarch64-linux-gnu"] + ([f"{VULKAN_SDK}/lib"] if VULKAN_SDK else [])
+BACKEND_SOURCES = {"opengl": ["gx_gl.c"], "vulkan": ["gx_vulkan.c", "gx_vulkan_device.c", "gx_vulkan_pipeline.c", "gx_vulkan_window.c"],
+                   "metal": ["gx_metal.m", "gx_metal_shader.c"]}
+LIBRARY_FOLDERS = ["/usr/local/lib", "/opt/homebrew/lib", "/usr/lib", "/usr/lib/aarch64-linux-gnu"] + ([f"{VULKAN_SDK}/lib"] if VULKAN_SDK else [])
 # SDL3 reads Switch and other controllers (runtime/pads.c). On a Mac it's Homebrew's; on
 # Linux, recomp/tools/sdl3_setup.sh builds it into /usr/local, or ~/.local without root.
 SDL3_PREFIXES = [os.environ.get("SDL3_PREFIX"), "/opt/homebrew" if sys.platform == "darwin" else None, "/usr/local", str(Path.home() / ".local"), "/usr"]
@@ -93,6 +98,7 @@ def sdl3_flags():
     install = "brew install sdl3" if sys.platform == "darwin" else "recomp/tools/sdl3_setup.sh"
     sys.exit(f"stop: SDL3 isn't installed, and the console reads controllers through it. Install it with {install}.")
 VULKAN_LIBRARIES = ["vulkan", SHADERC]
+METAL_LIBRARIES = [SHADERC, "spirv-cross-c", "spirv-cross-msl"]
 
 
 def has_library(name):
@@ -103,6 +109,9 @@ def has_library(name):
 
 def default_backends(platform):
     wanted = platform["default"]
+    if "metal" in wanted and any(not has_library(name) for name in METAL_LIBRARIES):
+        print("leaving Metal out, as shaderc or spirv-cross isn't installed")
+        wanted = [backend for backend in wanted if backend != "metal"]
     missing = [name for name in VULKAN_LIBRARIES if not has_library(name)]
     if "vulkan" in wanted and missing and len(wanted) > 1:
         print("leaving Vulkan out, as these aren't installed:", ", ".join(missing))
@@ -157,11 +166,13 @@ def main():
         optimization = QUICK_OPTIMIZATION if re.match(r"(m\d+_)?cold", source.name) else GAME_OPTIMIZATION
         lines.append(f"build {target}: cc generated/{source.name}\n  cflags = {optimization} {FLAGS} -fPIC -fvisibility=hidden {interface}")
         title_objects.append(target)
-    for source in sorted(Path(build / "../runtime").glob("*.c")):
+    runtime_sources = sorted(Path(build / "../runtime").glob("*.c")) + (sorted(Path(build / "../runtime").glob("*.m")) if sys.platform == "darwin" else [])
+    for source in runtime_sources:
         if source.name in left_out:
             continue
-        target = f"obj/runtime_{source.stem}.o"
-        lines.append(f"build {target}: runtime_cc ../runtime/{source.name}\n  cflags = {RUNTIME_OPTIMIZATION} {FLAGS} {runtime_flags} {sdl_compile} {defines} {interface}")
+        target = f"obj/runtime_{source.stem}{'_m' if source.suffix == '.m' else ''}.o"
+        objc = " -fobjc-arc" if source.suffix == ".m" else ""
+        lines.append(f"build {target}: runtime_cc ../runtime/{source.name}\n  cflags = {RUNTIME_OPTIMIZATION} {FLAGS}{objc} {runtime_flags} {sdl_compile} {defines} {interface}")
         objects.append(target)
     for data in sorted(Path(build / "../runtime/data").glob("*.bin")):
         symbol = f"data_{data.stem}"

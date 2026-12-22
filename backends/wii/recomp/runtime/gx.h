@@ -307,6 +307,7 @@ void gx_draw(int primitive, int count);
 int gx_draw_expanded(int primitive, int format, const uint8_t *data, int count);
 void gx_clear(void);
 void gx_present(void);
+void gx_pace_note(char kind, double host_seconds);  // WII_RECOMP_PACE_LOG: frame pacing probe.
 
 
 struct GLFWwindow;

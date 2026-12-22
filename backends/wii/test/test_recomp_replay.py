@@ -218,7 +218,13 @@ def has_vulkan():
 
 
 def program():
-    """Builds the player once. Make skips what's already done."""
+    """Builds the player once. Make skips what's already done.
+
+    With WII_RECOMP_RENDERER=metal (macOS) the player is built with the Metal backend as
+    well, in its own folder, and plays with it: every scene here then checks Metal."""
+    if os.environ.get("WII_RECOMP_RENDERER") == "metal":
+        subprocess.run(["make", "-C", str(REPLAY), "METAL=1", "BUILD=build-metal"], check=True, capture_output=True, text=True)
+        return REPLAY / "build-metal/replay"
     if not has_vulkan():
         raise unittest.SkipTest("needs the Vulkan and shaderc headers: set VULKAN_SDK")
     make = ["make", "-C", str(REPLAY), f"VULKAN_SDK={VULKAN_SDK}"] if Path(VULKAN_SDK).exists() else ["make", "-C", str(REPLAY)]

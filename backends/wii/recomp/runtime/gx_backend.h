@@ -117,6 +117,11 @@ typedef struct {
   void (*copy_color)(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth);
   // The result reads as depth, depth, depth, 1.
   void (*copy_depth)(GxTexture *to, const GxRectangle *from, int width, int height);
+  // Optional. The vertical filter for the color copies that follow: weights in 64ths for the
+  // game's row above, its own row and the row below (the chip's anti-aliasing and
+  // deflicker filter). 0, 64, 0 is none. Where a backend has this, copies drawn as
+  // textures keep the filter; otherwise it is left out and named as unsupported.
+  void (*copy_filter)(const uint8_t weights[3]);
 
   void (*present)(const GxRectangle *from);
   // A backend may hold a finished picture back until the screen's field is over. Then the
@@ -179,9 +184,9 @@ void gx_recipes_start(void);
 
 extern const GxBackend *gx_backend;
 extern int gx_shows_held;  // Set once something calls show_held between commands, so a backend may hold pictures.
-extern const GxBackend gx_backend_opengl, gx_backend_vulkan;
+extern const GxBackend gx_backend_opengl, gx_backend_vulkan, gx_backend_metal;
 // Writes the Vulkan driver's pipeline cache now, if one is kept (gx_vulkan_pipeline.c).
 void gx_vulkan_save_cache(void);
 
-// Picks from WII_RECOMP_RENDERER (opengl or vulkan), once GLFW has started.
+// Picks from WII_RECOMP_RENDERER (opengl, vulkan or metal), once GLFW has started.
 void gx_backend_choose(void);

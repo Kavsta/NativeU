@@ -174,6 +174,7 @@ int vk_window_show(int slot_index, const VkOffset3D from[2], const VkOffset3D to
   VkPresentInfoKHR present = {.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &vk.swap_done[image_index],
                               .swapchainCount = 1, .pSwapchains = &vk.swapchain, .pImageIndices = &image_index};
   VkResult presented = vkQueuePresentKHR(vk.show_queue, &present);
+  gx_pace_note('v', 0);
   note_shown();
   return outdated || presented == VK_SUBOPTIMAL_KHR || presented == VK_ERROR_OUT_OF_DATE_KHR;
 }

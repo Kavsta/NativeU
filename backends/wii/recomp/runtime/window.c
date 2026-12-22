@@ -14,6 +14,10 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
 
 #include "console.h"
 #include "controllers.h"
@@ -22,6 +26,7 @@
 #include "pads.h"
 #include "input.h"
 #include "ios.h"
+#include "window_place.h"
 
 enum { WINDOW_HEIGHT = 720, POWER_OFF_SECONDS = 5 };
 
@@ -151,6 +156,60 @@ static void stay_awake(void) {
 #endif
 }
 
+// The laptop's own panel among GLFW's monitors, found through CoreGraphics without
+// linking it: the monitor whose corner is that display's. 0 where there is none.
+static GLFWmonitor *builtin_monitor(void) {
+#ifdef __APPLE__
+  typedef struct { double x, y, width, height; } Bounds;
+  int32_t (*active)(uint32_t, uint32_t *, uint32_t *) = (int32_t (*)(uint32_t, uint32_t *, uint32_t *))dlsym(RTLD_DEFAULT, "CGGetActiveDisplayList");
+  uint32_t (*is_builtin)(uint32_t) = (uint32_t (*)(uint32_t))dlsym(RTLD_DEFAULT, "CGDisplayIsBuiltin");
+  Bounds (*bounds)(uint32_t) = (Bounds (*)(uint32_t))dlsym(RTLD_DEFAULT, "CGDisplayBounds");
+  if (!active || !is_builtin || !bounds) return 0;
+  uint32_t ids[16], count = 0;
+  if (active(16, ids, &count)) return 0;
+  int monitor_count = 0;
+  GLFWmonitor **monitors = glfwGetMonitors(&monitor_count);
+  for (uint32_t i = 0; i < count; i++) {
+    if (!is_builtin(ids[i])) continue;
+    Bounds b = bounds(ids[i]);
+    for (int m = 0; m < monitor_count; m++) {
+      int x, y;
+      glfwGetMonitorPos(monitors[m], &x, &y);
+      if (x == (int)b.x && y == (int)b.y) return monitors[m];
+    }
+  }
+#endif
+  return 0;
+}
+
+// WII_RECOMP_WINDOW_SCREEN and _PERCENT (window_place.h), for test runs.
+static void place_window(int aspect_width, int aspect_height) {
+  WindowPlace place;
+  if (!window_place_parse(getenv("WII_RECOMP_WINDOW_SCREEN"), getenv("WII_RECOMP_WINDOW_PERCENT"), &place)) return;
+  int count = 0;
+  GLFWmonitor **monitors = glfwGetMonitors(&count), *monitor = 0;
+  const char *kind = "main";
+  if (!strcmp(place.screen, "builtin")) {
+    monitor = builtin_monitor();
+    kind = monitor ? "builtin" : "main (no builtin)";
+  } else if (strcmp(place.screen, "main")) {
+    char *end;
+    long index = strtol(place.screen, &end, 10);
+    if (end != place.screen && !*end && index >= 0 && index < count) monitor = monitors[index], kind = "index";
+  }
+  if (!monitor) monitor = glfwGetPrimaryMonitor();
+  if (!monitor) return;
+  WindowArea usable;
+  glfwGetMonitorWorkarea(monitor, &usable.x, &usable.y, &usable.width, &usable.height);
+  if (usable.width <= 0 || usable.height <= 0) return;
+  WindowArea area = window_place_compute(usable, place.percent, place.corner, aspect_width, aspect_height, 28);
+  glfwSetWindowSize(window, area.width, area.height);
+  glfwSetWindowPos(window, area.x, area.y);
+  int number = 0;
+  for (int i = 0; i < count; i++) if (monitors[i] == monitor) number = i;
+  fprintf(stderr, "[window] display %d (%s) at %d,%d size %dx%d\n", number, kind, area.x, area.y, area.width, area.height);
+}
+
 void window_create(void) {
 #ifdef GX_WITH_VULKAN
   // GLFW looks for the Vulkan loader on its own, and on the Mac it doesn't find
@@ -173,6 +232,7 @@ void window_create(void) {
   window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, "Wii Recomp", 0, 0);
   if (!window) { fprintf(stderr, "stop: no window\n"); exit(10); }
   glfwSetWindowAspectRatio(window, aspect_width, aspect_height);
+  place_window(aspect_width, aspect_height);
   glfwSetKeyCallback(window, on_key);
   glfwSetCursorPosCallback(window, on_mouse_move);
   glfwSetMouseButtonCallback(window, on_mouse_button);
