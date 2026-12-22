@@ -18,9 +18,10 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
   bug: draws skipped by `NWIIU_SHADER_ASYNC` until their pipelines are built. The cure is list coverage of every level.
 - Shader async build workers run at QoS utility (`NWIIU_SHADER_ASYNC_QOS`, default 1) so first-visit builds do not take
   cores from the game threads; an in-game A/B of the level dips is still owed.
-- Analog stick: Yoshi reads the stick through the VPAD cross-stick emulation hold bits, which NativeU did not set. The fix
-  is the separate pad PR (computerguy526/NativeU#4, `pr/pad-nativeu`), not in this branch: functional run passed (map cursor
-  and in-level movement by stick only); the before/after control and a real-controller test are still owed.
+- Analog stick: Yoshi reads the stick through the VPAD cross-stick emulation hold bits. The stick now drives Yoshi (map
+  cursor and in-level movement) through NativeU's VPAD stick emulation (pad PR computerguy526/NativeU#4, merged into this
+  branch); the control run passed. A real-controller test and the PM smoke run are still pending.
+- Vsync grace at swap interval 1: a 4 ms grace in the yoshi profile (1-1 p95 24.5 -> 20.7 ms, world map stays 30 fps).
 - New switches from the pacing/audio work: `NWIIU_HARVEST_UNPACED=1` (harvest runs only; no shipped profile sets it) and
   the audio underrun meter / jitter cushion (`NWIIU_AUDIO_STATS`, `NWIIU_AUDIO_CUSHION_MS`, both off by default).
 - Frame dumps are written as RGB. The game's final composite has alpha near 0 over the 3D area, which made raw dumps
@@ -32,7 +33,7 @@ Work in progress on the `game/yoshi` branch. Numbers below were measured on an A
 |---|---|
 | Intro cutscene, profile `yoshi` alone | 7.5-9.5 fps, about 650-865 Metal command buffers per frame |
 | Intro cutscene, `yoshi-fast` (`nativeu-fast` + `nativeu-threaded`) | 29.4-29.8 fps (the game's own 30 fps target), 18 command buffers per frame, about 8 ms guest main thread, about 9 ms GPU per frame |
-| Shader list | 1624 pipeline records (keyed with the INSTANCE_FETCH/INSTANCING/VTX_RANGE rows, yoshi-fast; intro, 1-1 to 1-4, 2-1, 3-1, 4-1, 5-1, 6-1), 281 vertex signatures, 1 prewarm tier (246 records) |
+| Shader list | 2747 pipeline records (keyed with the INSTANCE_FETCH/INSTANCING/VTX_RANGE rows, yoshi-fast; intro, 1-1 to 1-8 partly, x-1, x-2 and a wander route in a later course of worlds 2-5, 6-1; wp16 added trace-confirmed W2-1/2-2/2-4/2-6/2-7/2-S, W3-1/3-5/3-7/3-S, W4-1/4-2/4-7), 353 vertex signatures, 1 prewarm tier (246 records) |
 | Fresh empty cache, route to 1-1 with the list | live compiles: translate 0, pipeline 0, stalls 0; 26 async background builds (about 1,300-1,700 without the list) |
 | ctest on the earlier base | 216/216 passed |
 

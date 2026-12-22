@@ -905,6 +905,9 @@ void test_yoshi_fast_profile() {
         // wp12: wall-clock audio + host cushion (swap-clock audio starved the device below 60 fps).
         test::require(has(*vars, "NWIIU_AUDIO_WALL_CLOCK", "1") && has(*vars, "NWIIU_AUDIO_CUSHION_MS", "60"),
                       "yoshi profiles: wall-clock audio with a 60 ms host cushion");
+        // wp12: vsync grace for 60 fps phases only (interval 2 stays on the grid).
+        test::require(has(*vars, "NWIIU_VSYNC_GRACE_US", "4000") && has(*vars, "NWIIU_VSYNC_GRACE_INTERVAL", "1"),
+                      "yoshi profiles: 4 ms vsync grace at swap interval 1 only");
     }
 }
 

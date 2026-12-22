@@ -10,6 +10,11 @@ foreach(lib spirv-cross-c spirv-cross-msl spirv-cross-glsl spirv-cross-hlsl spir
     list(APPEND SPIRV_CROSS_LIBS ${SPVX_${lib}})
 endforeach()
 
+# zstd (BSD-3-Clause): compressed shader cache entries (zcache.h). Static when a
+# libzstd.a is installed, so a built app has no extra dylib to ship.
+find_path(ZSTD_INCLUDE_DIR zstd.h REQUIRED)
+find_library(ZSTD_LIBRARY NAMES libzstd.a zstd REQUIRED)
+
 # Public-domain LZMA SDK 9.20, matching the guest lzma920 import ABI.
 set(lzma920_sources third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c)
 set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
@@ -27,7 +32,7 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/zcache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp src/sharc.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
@@ -55,7 +60,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_source_files_properties(src/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NWIIU_LATTE_CPP_SHA}-${NWIIU_LATTE_H_SHA}\"")
 target_include_directories(nwiiu_runtime PUBLIC include)
-target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR} third_party/lzma920)
+target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR} ${ZSTD_INCLUDE_DIR} third_party/lzma920)
+target_link_libraries(nwiiu_runtime PUBLIC ${ZSTD_LIBRARY})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
 # Optional: shader optimization stays opt-in and has an identity fallback on
@@ -437,6 +443,10 @@ add_executable(native_movie_test tests/native_movie_test.cpp)
 target_link_libraries(native_movie_test PRIVATE nwiiu_runtime)
 target_include_directories(native_movie_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME native_movie_test COMMAND native_movie_test)
+add_executable(zcache_test tests/zcache_test.cpp)
+target_link_libraries(zcache_test PRIVATE nwiiu_runtime)
+target_include_directories(zcache_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME zcache_test COMMAND zcache_test)
 add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_cache_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -557,6 +567,10 @@ add_executable(gx2_draw_prep_test tests/gx2_draw_prep_test.cpp)
 target_link_libraries(gx2_draw_prep_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_draw_prep_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_draw_prep_test COMMAND gx2_draw_prep_test)
+add_executable(nucp_s1_test tests/nucp_s1_test.cpp)
+target_link_libraries(nucp_s1_test PRIVATE nwiiu_runtime)
+target_include_directories(nucp_s1_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME nucp_s1_test COMMAND nucp_s1_test)
 add_executable(gx2_prep_draw_test tests/gx2_prep_draw_test.cpp)
 target_link_libraries(gx2_prep_draw_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_prep_draw_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -722,6 +736,13 @@ if(TARGET SDL3::SDL3)
     add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
     set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
 
+    # nu-pad: stick emulation bits through VPADRead, SDL virtual pad -> pad thread -> guest
+    add_executable(pad_stick_e2e_test tests/pad_stick_e2e_test.cpp)
+    target_link_libraries(pad_stick_e2e_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(pad_stick_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME pad_stick_e2e_test COMMAND pad_stick_e2e_test)
+    set_tests_properties(pad_stick_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(sdl_present_geometry_test tests/sdl_present_geometry_test.cpp)
     target_link_libraries(sdl_present_geometry_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(sdl_present_geometry_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -775,6 +796,8 @@ add_executable(heap_replay tools/heap_replay.cpp)
 target_link_libraries(heap_replay PRIVATE nwiiu_runtime)
 add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
+add_executable(nwiiu_cache_pack tools/cache_pack.cpp)
+target_link_libraries(nwiiu_cache_pack PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
 target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
 
@@ -807,10 +830,27 @@ add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
 
+# nu-pad: stick -> four directions, and the lock-free pad thread / latch
+add_executable(stick_dpad_test tests/stick_dpad_test.cpp)
+target_include_directories(stick_dpad_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(stick_dpad_test PRIVATE ZLIB::ZLIB)
+add_test(NAME stick_dpad_test COMMAND stick_dpad_test)
+
+add_executable(pad_fast_test tests/pad_fast_test.cpp)
+target_include_directories(pad_fast_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(pad_fast_test PRIVATE ZLIB::ZLIB Threads::Threads)
+add_test(NAME pad_fast_test COMMAND pad_fast_test)
+
 add_executable(load_overlay_test tests/load_overlay_test.cpp)
 target_link_libraries(load_overlay_test PRIVATE nwiiu_runtime)
 target_include_directories(load_overlay_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME load_overlay_test COMMAND load_overlay_test)
+add_executable(present_hold_test tests/present_hold_test.cpp)
+target_include_directories(present_hold_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME present_hold_test COMMAND present_hold_test)
+add_executable(load_block_test tests/load_block_test.cpp)
+target_include_directories(load_block_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME load_block_test COMMAND load_block_test)
 add_executable(res_scale_test tests/res_scale_test.cpp)
 target_link_libraries(res_scale_test PRIVATE nwiiu_runtime)
 target_include_directories(res_scale_test PRIVATE ../nWiiUAnalyzer/tests)

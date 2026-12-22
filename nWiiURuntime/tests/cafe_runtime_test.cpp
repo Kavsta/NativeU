@@ -1,5 +1,6 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/stick_dpad.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -16,6 +17,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string_view>
+
+namespace {
+// nu-pad: VPADRead fills the stick-emulation hold bits from the final stick
+// (as the console does), so button checks compare the hold word without them
+// and check the emulation bits separately.
+constexpr uint32_t kStickEmuMask =
+    nwii::runtime::stick_dpad::kEmulationMaskL | nwii::runtime::stick_dpad::kEmulationMaskR;
+}  // namespace
 
 namespace {
 using nwii::runtime::CPUContext;
@@ -465,7 +474,7 @@ void test_vpad_host_input_motion_and_partial_setters() {
     in.gyro = {0.125f, -0.0625f, 0.5f};
     cafe.set_vpad_input(in);
     read();
-    test::require(image.memory.read32(kData, 0) == 0x8040 && f32(0x0C) == 0.25f && f32(0x10) == -0.5f &&
+    test::require((image.memory.read32(kData, 0) & ~kStickEmuMask) == 0x8040 && f32(0x0C) == 0.25f && f32(0x10) == -0.5f &&
                       f32(0x14) == 0.75f && f32(0x18) == 0.0f,
                   "host buttons and sticks reach VPADStatus");
     test::require(f32(0x1C) == 0.5f && f32(0x20) == -1.0f && f32(0x24) == 0.25f &&
@@ -473,17 +482,17 @@ void test_vpad_host_input_motion_and_partial_setters() {
                   "host acceleration (+0x1C) and gyro (+0x38) reach VPADStatus");
     cafe.set_vpad_buttons(0x4000);
     read();
-    test::require(image.memory.read32(kData, 0) == 0x4000 && f32(0x14) == 0.75f && f32(0x20) == -1.0f &&
+    test::require((image.memory.read32(kData, 0) & ~kStickEmuMask) == 0x4000 && f32(0x14) == 0.75f && f32(0x20) == -1.0f &&
                       f32(0x3C) == -0.0625f,
                   "set_vpad_buttons changes the buttons only");
     cafe.set_vpad_sticks(0, 0);
     read();
     test::require(f32(0x0C) == 0 && f32(0x14) == 0 && f32(0x1C) == 0.5f && f32(0x40) == 0.5f &&
-                      image.memory.read32(kData, 0) == 0x4000,
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == 0x4000,
                   "set_vpad_sticks changes the sticks only");
     cafe.set_vpad_input({});
     read();
-    bool zero = image.memory.read32(kData, 0) == 0;
+    bool zero = (image.memory.read32(kData, 0) & ~kStickEmuMask) == 0;
     for (uint32_t o : {0x0Cu, 0x10u, 0x14u, 0x18u, 0x1Cu, 0x20u, 0x24u, 0x38u, 0x3Cu, 0x40u}) zero &= f32(o) == 0;
     test::require(zero, "a neutral host input clears buttons, sticks and motion");
 }
@@ -521,7 +530,7 @@ void test_vpad_host_input_snapshot_under_concurrent_updates() {
         cpu.gpr[4] = kData;
         cpu.gpr[5] = 1;
         executor.run(cpu, 1);
-        const uint32_t b = image.memory.read32(kData, 0);
+        const uint32_t b = (image.memory.read32(kData, 0) & ~kStickEmuMask);
         const auto f32 = [&](uint32_t o) { return std::bit_cast<float>(image.memory.read32(kData + o, 0)); };
         if (b == 0) continue;  // before the first update
         test::require(f32(0x0C) == float(b) / 4096.0f && f32(0x10) == -float(b) / 4096.0f &&
@@ -779,7 +788,7 @@ void test_vpad_read_reports_disconnected_controller() {
     auto stop = executor.run(cpu, 1);
     test::require(stop.category == StopCategory::instruction_budget &&
                       cpu.pc == kReturn && cpu.gpr[3] == 1 &&
-                      image.memory.read32(kData, 0) == 0 &&
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == 0 &&
                       image.memory.read32(kData + 0xA8, 0) == 0 &&
                       image.memory.read32(kData + 0x100, 0) == 0,
                   "VPADRead channel 0 clears one sample (pad 0 connected)");
@@ -812,9 +821,9 @@ void test_vpad_read_reports_host_button_transitions() {
     auto stop = executor.run(cpu, 1);
     test::require(stop.category == StopCategory::instruction_budget &&
                       cpu.gpr[3] == 1 &&
-                      image.memory.read32(kData, 0) == (1u << 15) &&
-                      image.memory.read32(kData + 4, 0) == (1u << 15) &&
-                      image.memory.read32(kData + 8, 0) == 0 &&
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == (1u << 15) &&
+                      (image.memory.read32(kData + 4, 0) & ~kStickEmuMask) == (1u << 15) &&
+                      (image.memory.read32(kData + 8, 0) & ~kStickEmuMask) == 0 &&
                       image.memory.read16(kData + 0x58, 0) == 3 &&
                       image.memory.read16(kData + 0x60, 0) == 3 &&
                       image.memory.read16(kData + 0x68, 0) == 3 &&
@@ -825,8 +834,8 @@ void test_vpad_read_reports_host_button_transitions() {
     cpu.gpr[3] = 0;
     stop = executor.run(cpu, 2);
     test::require(stop.category == StopCategory::instruction_budget &&
-                      image.memory.read32(kData, 0) == (1u << 15) &&
-                      image.memory.read32(kData + 4, 0) == 0,
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == (1u << 15) &&
+                      (image.memory.read32(kData + 4, 0) & ~kStickEmuMask) == 0,
                   "VPAD trigger is reported once");
 
     cafe.set_vpad_buttons(0);
@@ -834,8 +843,8 @@ void test_vpad_read_reports_host_button_transitions() {
     cpu.pc = kVpadRead;
     stop = executor.run(cpu, 3);
     test::require(stop.category == StopCategory::instruction_budget &&
-                      image.memory.read32(kData, 0) == 0 &&
-                      image.memory.read32(kData + 8, 0) == (1u << 15),
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == 0 &&
+                      (image.memory.read32(kData + 8, 0) & ~kStickEmuMask) == (1u << 15),
                   "VPADRead exposes a released host A button");
 }
 
@@ -875,7 +884,7 @@ void test_vpad_read_reports_live_sticks_and_release() {
     test::require(std::abs(axis(0x0C) - 0.70710678f) < 0.000001f &&
                       std::abs(axis(0x10) - 0.70710678f) < 0.000001f &&
                       axis(0x14) == -0.5f && axis(0x18) == 0.25f &&
-                      image.memory.read32(kData, 0) == 0x8000,
+                      (image.memory.read32(kData, 0) & ~kStickEmuMask) == 0x8000,
                   "live sticks reach VPAD without a script and normalize diagonals");
     cafe.set_vpad_sticks(0, 0);
     read();
@@ -1249,8 +1258,11 @@ void test_vpad_scripted_left_stick() {
     test::require(image.memory.read32(kData + 0x0C, 0) == 0x3F000000u &&
                       image.memory.read32(kData + 0x10, 0) == 0xBF800000u,
                   "scripted LS:0.5:-1 sets lStick (0.5, -1.0), no buttons");
-    test::require(image.memory.read32(kData, 0) == 0,
+    test::require((image.memory.read32(kData, 0) & ~kStickEmuMask) == 0,
                   "stick line does not press buttons; later button line not yet active");
+    test::require((image.memory.read32(kData, 0) & nwii::runtime::stick_dpad::kEmulationMaskL) != 0 &&
+                      (image.memory.read32(kData, 0) & nwii::runtime::stick_dpad::kEmulationMaskR) == 0,
+                  "scripted left stick sets only the L stick-emulation hold bits");
 }
 
 void test_vpad_script_only(bool active) {
@@ -1269,8 +1281,12 @@ void test_vpad_script_only(bool active) {
     cpu.gpr[5] = 1;
     cpu.gpr[6] = kData + 0x100;
     executor.run(cpu, 1);
-    test::require(image.memory.read32(kData, 0) == (active ? 0x8000u : 0u),
+    const uint32_t hold = image.memory.read32(kData, 0);
+    test::require((hold & ~kStickEmuMask) == (active ? 0x8000u : 0u),
                   "script-only input excludes live buttons and preserves scripted buttons");
+    test::require((hold & nwii::runtime::stick_dpad::kEmulationMaskR) == 0 &&
+                      ((hold & nwii::runtime::stick_dpad::kEmulationMaskL) != 0) == active,
+                  "script-only: emulation bits follow the scripted stick, never the live sticks");
     test::require(image.memory.read32(kData + 0x0C, 0) == (active ? 0x3F000000u : 0u) &&
                       image.memory.read32(kData + 0x10, 0) == (active ? 0xBF800000u : 0u) &&
                       image.memory.read32(kData + 0x14, 0) == 0 &&

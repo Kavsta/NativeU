@@ -2,6 +2,7 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
 #include "runtime/cafe_snd_user_fx.h"
@@ -186,11 +187,34 @@ void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& sample
 void CafeRuntime::set_vpad_input(VpadInput input) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_ = input;
+    vpad_latch_.publish(vpad_input_);
 }
 
 void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.buttons = buttons;
+    vpad_latch_.publish(vpad_input_);
+}
+
+VpadInput CafeRuntime::host_pad_sample() const {
+    VpadInput host = vpad_latch_.load();
+    if (fast_pad_ != nullptr) host = merge_pad_samples(host, fast_pad_->load());
+    return host;
+}
+
+// nu-pad: the console fills the stick-emulation hold bits from the stick; the
+// title may read them instead of the analog value. Also the opt-in GamePad
+// d-pad mirror (NWIIU_STICK_DPAD=gamepad). Called once per VPADRead (guest thread).
+uint32_t CafeRuntime::stick_hold_bits(float lx, float ly, float rx, float ry) {
+    uint32_t bits = 0;
+    if (stick_emulation_) {
+        bits |= stick_dpad::vpad_emulation_bits(stick_dpad::update(stick_state_.left_stick, lx, ly), false);
+        bits |= stick_dpad::vpad_emulation_bits(stick_dpad::update(stick_state_.right_stick, rx, ry), true);
+    }
+    if (stick_modes_.gamepad) {
+        bits |= stick_dpad::vpad_dpad_bits(stick_dpad::update(stick_state_.dpad, lx, ly));
+    }
+    return bits;
 }
 
 void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
@@ -198,6 +222,7 @@ void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
     normalize_vpad_sticks(sticks);
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.sticks = sticks;
+    vpad_latch_.publish(vpad_input_);
 }
 
 void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
@@ -254,10 +279,7 @@ bool CafeRuntime::next_vpad_touch() {
 kpad_pro::Input CafeRuntime::kpad_pro_input() {
     const bool script_only = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
     VpadInput host;
-    if (!script_only) {
-        std::lock_guard lock(vpad_input_mutex_);
-        host = vpad_input_;
-    }
+    if (!script_only) host = host_pad_sample();
     const uint32_t swap = gx2_.state().swap_count;
     kpad_pro::Input input;
     input.vpad_buttons = host.buttons | scripted_pad_buttons(swap);
@@ -274,6 +296,11 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
         ry = sry;
     }
     scripted_pad().left_stick(swap, lx, ly);
+    // nu-pad NWIIU_STICK_DPAD=pro: the left stick also presses the Pro d-pad.
+    if (stick_modes_.pro) {
+        input.vpad_buttons |= stick_dpad::vpad_dpad_bits(
+            stick_dpad::update(kpad_pro_dpad_state_, lx, ly));
+    }
     input.lx = lx;
     input.ly = ly;
     input.rx = rx;
@@ -283,6 +310,12 @@ kpad_pro::Input CafeRuntime::kpad_pro_input() {
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
+    // nu-pad: NWIIU_STICK_DPAD (opt-in d-pad from the stick per controller
+    // type), NWIIU_STICK_EMU=0 (turn the stick-emulation hold bits off).
+    stick_modes_ = stick_dpad::parse_modes(NWII_CACHED_GETENV("NWIIU_STICK_DPAD"));
+    if (const char* emu = NWII_CACHED_GETENV("NWIIU_STICK_EMU"); emu != nullptr && emu[0] == '0') {
+        stick_emulation_ = false;
+    }
     if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
         audio_capture_ = std::make_shared<AxCapture>(path);
     image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
@@ -1171,8 +1204,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
             VpadInput host;
             if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
-                std::lock_guard lock(vpad_input_mutex_);
-                host = vpad_input_;
+                host = host_pad_sample();  // lock-free: main sample + fast pad thread
             }
             uint32_t samples = 0;
             uint32_t error = 0xFFFFFFFF;
@@ -1199,8 +1231,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                               padscore_.state().kpad_pro_samples != 0;
                         const uint32_t scripted = pro_only ? 0u : scripted_pad_buttons(input_swap);
                         const uint32_t host_buttons = pro_only ? 0u : host.buttons;
-                        const uint32_t held = host_buttons | scripted;
-                        memory.write32(cpu.gpr[4], held, cpu.pc);
+                        uint32_t held = host_buttons | scripted;
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
                             float lx = host.sticks[0];
@@ -1222,6 +1253,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             if (pro_only) {
                                 lx = ly = rx = ry = 0.0f;
                             }
+                            // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
+                            // final stick values (host pad, fast pad, script, keyboard).
+                            held |= stick_hold_bits(lx, ly, rx, ry);
+                            memory.write32(cpu.gpr[4], held, cpu.pc);
                             const float axes[4] = {lx, ly, rx, ry};
                             if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
                                 static std::array<float, 4> previous_axes{};
@@ -1640,6 +1675,23 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0xFFFFFFFFu;
             return HleAction::return_to_lr;
         });
+    // VPADSetCrossStickEmulationParamsL(chan, rotation, range, radius): the
+    // title's own stick-emulation shape. Recorded and traced (Cemu also only
+    // stores it); the emulation bits use the shared defaults of stick_dpad.h
+    // (the SDK's value semantics are not public, so a title's numbers are not
+    // applied blind; read them from the PAD trace first).
+    register_handler("vpad", "VPADSetCrossStickEmulationParamsL",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] == 0) {
+                cross_stick_l_ = {cafe_input::fpr_f32(cpu, 1), cafe_input::fpr_f32(cpu, 2),
+                                  cafe_input::fpr_f32(cpu, 3), true};
+                if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
+                    std::fprintf(stderr, "VPAD-CROSS-STICK-L rot=%.2f range=%.2f radius=%.2f\n",
+                                 cross_stick_l_.rotation, cross_stick_l_.range, cross_stick_l_.radius);
+                }
+            }
+            return HleAction::return_to_lr;
+        });
     // Setup, query and offline calls a title can make during boot that have
     // no other handler (Cemu semantics where it has one; offline answers for
     // network services). Generic: none depends on a title.
@@ -1647,7 +1699,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
          std::initializer_list<std::pair<const char*, const char*>>{
              {"vpad", "VPADInit"}, {"vpad", "VPADShutdown"},
              {"vpad", "VPADSetStickOrigin"},
-             {"vpad", "VPADSetCrossStickEmulationParamsL"},
              {"padscore", "KPADReset"}, {"padscore", "WPADRegisterAllocator"},
              {"proc_ui", "ProcUISetBucketStorage"},
              {"gx2", "GX2SetDebugMode"}, {"gx2", "GX2RInvalidateSurface"}}) {

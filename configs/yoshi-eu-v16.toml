@@ -66,6 +66,12 @@ NWIIU_FPS_CAP = "60"
 # of 260-650 ms remain). Latency +60 ms.
 NWIIU_AUDIO_WALL_CLOCK = "1"
 NWIIU_AUDIO_CUSHION_MS = "60"
+# wp12 2026-12-21: 1-1 frames that overrun the vblank by 1-3 ms (timeline: same guest CPU, later
+# issue) paid a whole extra vblank. Grace 4 ms at swap interval 1 only (interval 2 = map/hub keeps the
+# exact 29.97 grid): b1 warm 1-1 fps 54.6 -> 55.3, p95 24.5 -> 20.7 ms, >25 ms frames 117 -> 52,
+# map 30.0 unchanged.
+NWIIU_VSYNC_GRACE_US = "4000"
+NWIIU_VSYNC_GRACE_INTERVAL = "1"
 NWIIU_SWKBD = "1"
 NWIIU_POS_INVARIANT = "1"
 NWIIU_TEX_SRGB = "1"
@@ -134,6 +140,16 @@ NWIIU_SHADER_PREWARM_THREADS = "auto"
 # Tiered prewarm: tier "intro" (opening cutscene) first, the card closes when it is built, the rest of the
 # list finishes behind the game. Literal tag = plist::room_tag("intro"); Yoshi saves have no map_name key.
 NWIIU_SHADER_PREWARM_PRIORITY = "rfab7f38f4347ba71"
+# yoshiseam 2026-12-21: transitions. A swap whose draws were skipped for pending async shader builds does not
+# reach the window; the last complete frame stays (cap 3 s per episode, then frames present again).
+# Off with NWIIU_PRESENT_HOLD=0. Logs PRESENT-HOLD on/off lines.
+NWIIU_PRESENT_HOLD = "1"
+NWIIU_PRESENT_HOLD_MAX_MS = "3000"
+# yoshitrans: loading windows (card showing / swap gap >= 100 ms) build shaders in-line, not async.
+# Off with NWIIU_LOAD_BLOCK=0.
+NWIIU_LOAD_BLOCK = "1"
+NWIIU_LOAD_BLOCK_SLOW_MS = "100"
+NWIIU_LOAD_BLOCK_LINGER_MS = "1500"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
 # nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,

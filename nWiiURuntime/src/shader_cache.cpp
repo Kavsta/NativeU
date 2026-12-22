@@ -1,5 +1,6 @@
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
+#include "runtime/zcache.h"
 #include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
@@ -1057,6 +1058,18 @@ void ShaderDiskCache::record_hit(const char* sub, const ShaderKey& key, const ch
 ShaderDiskCache::ShaderDiskCache(std::filesystem::path dir)
     : dir_(std::move(dir)) {}
 
+// Entry files may be NWZ1 containers (zcache.h); reads decode both forms, writes
+// compress when NWIIU_SHADER_CACHE_ZSTD=1. An undecodable container reads as a
+// miss/corrupt entry (the caller re-translates).
+bool ShaderDiskCache::read_entry(const std::filesystem::path& file,
+                                 std::vector<uint8_t>& out) const {
+    return zcache::read_entry(dir_, file, out);
+}
+bool ShaderDiskCache::write_entry(const std::filesystem::path& file,
+                                  const std::vector<uint8_t>& raw) const {
+    return zcache::write_entry(dir_, file, raw);
+}
+
 std::filesystem::path ShaderDiskCache::path(const char* sub, const ShaderKey& key,
                                             const char* ext) const {
     return dir_ / sub / (key.hex() + ext);
@@ -1069,7 +1082,7 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
     Load result = Load::miss;
     if (std::filesystem::exists(file)) {
         std::span<const uint8_t> payload;
-        if (read_file(file, bytes) && unwrap(kTrMagic, key, bytes, payload) &&
+        if (read_entry(file, bytes) && unwrap(kTrMagic, key, bytes, payload) &&
             deserialize_translation(payload, out)) {
             out.cache_key = {key.lo, key.hi};
             result = Load::hit;
@@ -1088,7 +1101,7 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
 }
 
 bool ShaderDiskCache::store(const ShaderKey& key, const LatteTranslation& t) {
-    const bool ok = write_file_atomic(
+    const bool ok = write_entry(
         path("tr", key, ".nwtr"),
         wrap(kTrMagic, key, serialize_translation(t)));
     if (ok) {
@@ -1105,7 +1118,7 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
     Load result = Load::miss;
     if (std::filesystem::exists(file)) {
         std::span<const uint8_t> payload;
-        if (read_file(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
+        if (read_entry(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
             deserialize_stage(payload, out)) {
             result = Load::hit;
             record_hit("st", key, ".nwst");
@@ -1123,7 +1136,7 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
 }
 
 bool ShaderDiskCache::store_stage(const ShaderKey& key, const LatteStage& s) {
-    const bool ok = write_file_atomic(path("st", key, ".nwst"),
+    const bool ok = write_entry(path("st", key, ".nwst"),
                                       wrap(kStMagic, key, serialize_stage(s)));
     if (ok) {
         std::lock_guard lock(mutex_);
@@ -1149,9 +1162,9 @@ bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) 
     if (s.has_cube) {
         std::vector<uint8_t> cube(4);
         std::memcpy(cube.data(), &s.ps_cube_mask, 4);
-        write_file_atomic(path("src", key, ".nwcm"), wrap(kCubeMagic, key, cube));
+        write_entry(path("src", key, ".nwcm"), wrap(kCubeMagic, key, cube));
     }
-    return write_file_atomic(path("src", key, ".nwsrc"),
+    return write_entry(path("src", key, ".nwsrc"),
                              wrap(kSrcMagic, key, serialize_source(s)));
 }
 
@@ -1163,7 +1176,7 @@ bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
     const auto file = path("src", key, ".nwsrc");
     std::vector<uint8_t> bytes;
     std::span<const uint8_t> payload;
-    if (!read_file(file, bytes)) {
+    if (!read_entry(file, bytes)) {
         return false;
     }
     if (unwrap(kSrcMagic, key, bytes, payload) &&
@@ -1172,7 +1185,7 @@ bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
         std::span<const uint8_t> cube;
         out.has_cube = false;
         out.ps_cube_mask = 0;
-        if (read_file(path("src", key, ".nwcm"), cube_bytes) &&
+        if (read_entry(path("src", key, ".nwcm"), cube_bytes) &&
             unwrap(kCubeMagic, key, cube_bytes, cube) && cube.size() == 4) {
             std::memcpy(&out.ps_cube_mask, cube.data(), 4);
             out.has_cube = true;

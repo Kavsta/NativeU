@@ -4,8 +4,10 @@
 #include "runtime/env_cache.h"
 #include "runtime/input_bindings.h"
 #include "runtime/mac_menu_controls.h"
+#include "runtime/pad_poller.h"
 #include "runtime/sdl_controller.h"
 
+#include <mutex>
 #include <optional>
 
 namespace nwii::runtime {
@@ -41,9 +43,33 @@ public:
         }
         controller_.select(bindings_.device);
         dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
+        start_fast_pad();
     }
 
-    void shutdown() { controller_.shutdown(); }
+    void shutdown() {
+        poller_.stop();  // before the controller closes under it
+        std::lock_guard lock(mu_);
+        controller_.shutdown();
+    }
+
+    // nu-pad fast path (NWIIU_PAD_THREAD, default on; =0 off; =<us> the poll
+    // period, default 1000): the physical gamepad is polled on its own thread
+    // and published lock-free; the guest merges it at read time. Returns
+    // nullptr when off (the main thread then reads the gamepad itself).
+    const SeqLatch<VpadInput>* fast_latch() const { return poller_.running() ? &poller_.latch() : nullptr; }
+    const PadPoller& poller() const { return poller_; }
+
+    void start_fast_pad() {
+        const char* v = NWII_CACHED_GETENV("NWIIU_PAD_THREAD");
+        uint32_t period_us = 1000;
+        if (v != nullptr && v[0] != '\0') {
+            if (v[0] == '0' && v[1] == '\0') return;
+            const auto n = std::strtoul(v, nullptr, 10);
+            if (n >= 100 && n <= 20000) period_us = static_cast<uint32_t>(n);
+        }
+        poller_.start([this](VpadInput& out) { return sample_gamepad(out); }, period_us);
+        std::fprintf(stderr, "PAD-FAST thread started period_us=%u\n", period_us);
+    }
 
     void update_capture(const MacMenuControls& menu) {
         const bool capture = menu.wants_gamepad_capture();
@@ -62,7 +88,10 @@ public:
     }
 
     void handle(const SDL_Event& event, MacMenuControls& menu) {
-        controller_.handle(event);
+        {
+            std::lock_guard lock(mu_);
+            controller_.handle(event);
+        }
         if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
             event.type == SDL_EVENT_GAMEPAD_REMAPPED ||
             event.type == SDL_EVENT_GAMEPAD_REMOVED) {
@@ -86,6 +115,7 @@ public:
     }
 
     VpadInput read(const MacMenuControls& menu) {
+        std::lock_guard lock(mu_);
         const bool editing = menu.editing_input();
         const auto source = bindings_.source;
         const auto enabled = [source, editing](InputSource type) {
@@ -117,7 +147,9 @@ public:
         // Read DSU each pump so switching sources does not leave old samples queued.
         VpadInput input = dsu_.read();
         if (!enabled(InputSource::dsu)) input = {};
-        const auto local = enabled(InputSource::gamepad)
+        // With the pad thread the gamepad reaches the guest through the fast
+        // latch (merged at read time); the main sample carries keyboard + DSU.
+        const auto local = enabled(InputSource::gamepad) && !poller_.running()
             ? bindings_.gamepad_input(controller_.gamepad()) : VpadInput{};
         input.buttons |= buttons | local.buttons;
         for (size_t i = 0; i < input.sticks.size(); i += 2) {
@@ -137,6 +169,7 @@ public:
     }
 
     void configure(InputControlAction action, int index, const char* value, InputControlsView& view) {
+        std::lock_guard lock(mu_);
         auto candidate = bindings_;
         const auto devices = controller_.devices();
         view.status.clear();
@@ -211,7 +244,21 @@ public:
         }
     }
 
+    // The pad thread's sample: pump the gamepad driver, then read the pad through
+    // the current bindings. false = no pad (or the pad source is disabled).
+    bool sample_gamepad(VpadInput& out) {
+        SDL_UpdateGamepads();  // thread-safe; keeps state fresh while the main thread is busy rendering
+        std::lock_guard lock(mu_);
+        if (bindings_.source != InputSource::automatic && bindings_.source != InputSource::gamepad) return false;
+        SDL_Gamepad* pad = controller_.gamepad();
+        if (pad == nullptr || !SDL_GamepadConnected(pad)) return false;
+        out = bindings_.gamepad_input(pad);
+        return true;
+    }
+
 private:
+    mutable std::mutex mu_;  // controller_ + bindings_: main thread vs the pad thread
+    PadPoller poller_;
     SdlController controller_;
     DsuController dsu_;
     InputBindings bindings_{input_bindings_for_profile(std::getenv("NWIIU_PROFILE"))};

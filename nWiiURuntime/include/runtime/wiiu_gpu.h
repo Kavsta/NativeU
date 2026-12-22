@@ -4,6 +4,8 @@
 #include "runtime/frame_log.h"
 #include "runtime/pipeline_use_log.h"
 #include "runtime/frame_cost.h"
+#include "runtime/cp_prof.h"
+#include "runtime/uniform_direct.h"
 #include "runtime/gpu_time.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
@@ -55,6 +57,14 @@ namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
+    struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
+    UniformDirectStats uniform_direct_stats() {
+        UniformDirectStats s{uni_dedupe_vs_.hits + uni_dedupe_fs_.hits, uni_push_.skipped};
+        uni_dedupe_vs_.hits = uni_dedupe_fs_.hits = 0;
+        uni_push_.skipped = 0;
+        return s;
+    }
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
@@ -1174,6 +1184,8 @@ private:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        uni_dedupe_vs_.reset();
+        uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
         arena_.reset();
         timing_note(t0, true);
@@ -1249,13 +1261,16 @@ public:
                      std::span<const Texture> sampled,
                      const DrawExtras& extras, const Raster* raster) {
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
+        cpprof::mark(cpprof::Align);
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
                                                   : std::array<uint32_t, 7>{});
+        cpprof::mark(cpprof::Pipeline);
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            cpprof::count(cpprof::PipeSkips);
             note_skipped_draw(raster);
             return;
         }
@@ -1264,13 +1279,17 @@ public:
         rec.index_offset = stage(std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()),
             indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform(vertex_uniforms),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
         stream_.add_draw(rec);
+        cpprof::count(cpprof::Recorded);
+        cpprof::count(cpprof::VsUniBytes, vertex_uniforms.size_bytes());
+        cpprof::count(cpprof::PsUniBytes, fragment_uniforms.size_bytes());
+        cpprof::mark(cpprof::Record);
         maybe_full();
     }
 
@@ -1329,6 +1348,7 @@ public:
         if (stream_.empty()) {
             return;
         }
+        cpprof::FlushScope cp_flush;
         const auto t0 = timing_now();
         const auto phase_now = [&] {
             return stage_trace_ ? std::chrono::steady_clock::now()
@@ -1415,7 +1435,10 @@ public:
                 nullptr, 0, 0, false, false, 0, 0};
         };
         bool counting = false;
+        uni_push_.reset();
         for (const auto& step : plan) {
+            // nucp S1: uniform push shadow lives within one render pass.
+            if (step.kind != stream::StepKind::draw) uni_push_.reset();
             switch (step.kind) {
             case stream::StepKind::begin_pass: {
                 if (has_queries_) {
@@ -1537,14 +1560,18 @@ public:
                     }
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
-                SDL_PushGPUFragmentUniformData(
-                    command, 0, uni_bytes(rec.fragment_uniform),
-                    uni_size(rec.fragment_uniform));
+                if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
+                    SDL_PushGPUFragmentUniformData(
+                        command, 0, uni_bytes(rec.fragment_uniform),
+                        uni_size(rec.fragment_uniform));
+                }
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
-                    SDL_PushGPUVertexUniformData(command, 0,
-                                                 uni_bytes(sub.uniform),
-                                                 uni_size(sub.uniform));
+                    if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
+                        SDL_PushGPUVertexUniformData(command, 0,
+                                                     uni_bytes(sub.uniform),
+                                                     uni_size(sub.uniform));
+                    }
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
                                                  0, sub.first_instance);
@@ -1626,6 +1653,8 @@ public:
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        uni_dedupe_vs_.reset();
+        uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
         arena_.reset();
         gate_.flushed();
@@ -2499,6 +2528,13 @@ private:
         return static_cast<uint32_t>(offset);
     }
 
+    // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
+    // just before for that stage reuses its slot (the push is then skipped).
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d) {
+        if (!uniform_direct_) return stage_uniform(words);
+        return d.pick(words, uniform_words_, uniforms_,
+                      [this](std::span<const uint32_t> w) { return stage_uniform(w); });
+    }
     uint32_t stage_uniform(std::span<const uint32_t> words) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
         uniform_words_.insert(uniform_words_.end(), words.begin(), words.end());
@@ -2668,6 +2704,10 @@ private:
     std::vector<SDL_GPUTexture*> tex_pool_;
     std::vector<UniformSlot> uniforms_;
     std::vector<uint32_t> uniform_words_;
+    bool uniform_direct_{unidirect::parse_mode(std::getenv("NWIIU_UNIFORM_DIRECT")) !=
+                         unidirect::Mode::Off};
+    unidirect::StageDedupe uni_dedupe_vs_, uni_dedupe_fs_;
+    unidirect::PushShadow uni_push_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;

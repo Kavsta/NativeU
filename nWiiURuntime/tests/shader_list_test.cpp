@@ -709,8 +709,8 @@ void S7_yoshi_shipped_list_consistent() {
     std::vector<shcache::PipelineRecord> list;
     plist::ListInfo info;
     check(plist::read_list(dir / "yoshi-eu-v16.nwpl", list, &info).empty() && !list.empty() &&
-              info.count == list.size() && list.size() == 1624,
-          "S7 yoshi list reads with this build's key/list version (1624 records)");
+              info.count == list.size() && list.size() == 2747,
+          "S7 yoshi list reads with this build's key/list version (2747 records)");
     bool ids = true;
     std::set<uint64_t> identities;
     for (const auto& r : list) {
@@ -722,8 +722,8 @@ void S7_yoshi_shipped_list_consistent() {
     check(identities.size() == list.size(), "S7 no two yoshi records share a merge identity");
     check(plist::merge_canonical({}, {list}) == list, "S7 the yoshi list is in the merge tool's canonical form");
     std::vector<plist::SigRecord> sigs;
-    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 281,
-          "S7 yoshi signature file parses (281)");
+    check(plist::read_signatures(dir / "yoshi-eu-v16.nwsg", sigs).empty() && sigs.size() == 353,
+          "S7 yoshi signature file parses (353)");
     check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
           "S7 yoshi signature file is canonical");
     plist::PriorityTags tags;

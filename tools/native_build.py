@@ -18,9 +18,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, replace
 
 if __package__:
-    from . import native_archive, wiiu_region as regions
+    from . import native_archive, native_icon, wiiu_region as regions
 else:
-    import native_archive, wiiu_region as regions
+    import native_archive, native_icon, wiiu_region as regions
 
 ROOT = Path(__file__).resolve().parents[1]
 WII = ROOT / "backends/wii"
@@ -516,6 +516,11 @@ export VK_ICD_FILENAMES="@BREW@/etc/vulkan/icd.d/MoltenVK_icd.json"
 if [[ -f "$bin/../Resources/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
     cp -n "$bin/../Resources/controls.ini" "$WII_RECOMP_CONTROLLERS"
 fi
+# Dock icon from the game's own banner (extracted at build time from the user's disc).
+if [[ -f "$bin/../Resources/icon.png" ]]; then
+    [[ -f "$data/icon.png" ]] || cp "$bin/../Resources/icon.png" "$data/icon.png" 2>/dev/null || true
+    [[ -f "$data/icon.png" ]] && export NWII_APP_ICON="$data/icon.png"
+fi
 exec "$bin/wii-recomp" "$bin/../Resources/@ID@.wrd" > "$data/latest.log" 2>&1
 '''
 
@@ -738,6 +743,16 @@ fi
 data="${NWIIU_USER_DIR:-$HOME/Library/Application Support/nWiiURecomp/WiiU/@ID@}"
 mkdir -p "$data/saves"
 cd "$data"
+# Dock icon: extract the title's iconTex.tga once and cache the PNG in the user dir.
+if [[ ! -s "$data/icon.png" ]]; then
+    if [[ -f "$bin/../Resources/native_icon.py" ]]; then
+        /usr/bin/python3 "$bin/../Resources/native_icon.py" wiiu "$rpx" "$data/icon.png" 2>/dev/null || rm -f "$data/icon.png"
+    fi
+    if [[ ! -s "$data/icon.png" && -f "$bin/../Resources/icon.png" ]]; then
+        cp "$bin/../Resources/icon.png" "$data/icon.png" 2>/dev/null || true
+    fi
+fi
+if [[ -s "$data/icon.png" ]]; then export NWII_APP_ICON="$data/icon.png"; fi
 exec > "$data/latest.log" 2>&1
 set --
 # @WIIU_SETTINGS@
@@ -891,10 +906,28 @@ export NWIIU_UPSCALE_DEFER="${NWIIU_UPSCALE_DEFER-1}"
 fi'''.replace("@folder@", folder)
 
 
+def add_icon(res, platform, icon_source):
+    """Write icon.png, AppIcon.icns and the extractor into Resources from the user's own
+    game files (never shipped). Returns the CFBundleIconFile name, or None."""
+    if platform == "wiiu":
+        shutil.copy2(Path(__file__).with_name("native_icon.py"), res / "native_icon.py")
+    if icon_source is None:
+        return None
+    try:
+        image = (native_icon.wiiu_icon_rgba if platform == "wiiu" else
+                 lambda src: native_icon.wii_banner_rgba(Path(src).read_bytes()))(icon_source)
+        (res / "icon.png").write_bytes(native_icon.png_encode(*image))
+        (res / "AppIcon.icns").write_bytes(native_icon.icns_encode(*image))
+    except (native_icon.IconError, OSError, ValueError, IndexError) as error:
+        print(f"No app icon: {error}", file=sys.stderr)
+        return None
+    return "AppIcon"
+
+
 def package(app, platform, code, runner, source, brew, sideways=False, *,
             identity=None, identity_path=None, fast_digest=None, compatibility=False,
             title_config=None, fast_profile=None, disc=None, release=None, wua_layers=None,
-            splash_extended=False):
+            splash_extended=False, icon_source=None):
     if app.suffix != ".app" or app.exists() or app.is_symlink():
         raise ValueError("Choose a new local .app path")
     if not re.fullmatch(r"/[a-zA-Z0-9_./-]+", str(brew)):
@@ -1016,6 +1049,7 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
                 for xml, stamp in release["xml"].items():
                     (res / (xml + ".sha256")).write_text(stamp + "\n")
         shutil.copy2(runner, binary)
+        icon_file = add_icon(res, platform, icon_source)
         if sideways:
             # SDL rotates the gamepad, while GLFW keyboard mappings are raw Wii buttons.
             (res / "controls.ini").write_text(
@@ -1025,7 +1059,8 @@ export NWIIU_SHADER_CACHE_DIR="${{NWIIU_SHADER_CACHE_DIR-$data/shaders/{profile_
         (contents / "Info.plist").write_bytes(plistlib.dumps(dict(
             CFBundleExecutable="Launch", CFBundleIdentifier=f"local.nwiiurecomp.{platform}.{code}",
             CFBundleName=app.stem, CFBundlePackageType="APPL", CFBundleVersion="1",
-            NSHighResolutionCapable=True, NSBluetoothAlwaysUsageDescription="Connect Wii Remotes.")))
+            NSHighResolutionCapable=True, NSBluetoothAlwaysUsageDescription="Connect Wii Remotes.",
+            **({"CFBundleIconFile": icon_file} if icon_file else {}))))
         script = mac / "Launch"
         script.write_text(launcher.replace("@ID@", code).replace("@BREW@", str(brew)))
         script.chmod(0o755)
@@ -1077,7 +1112,8 @@ def wii(source, args, brew):
         if not image.is_file() or not runner.is_file():
             raise ValueError("Wii backend did not produce both the runner and packed disc")
         if args.app:
-            return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release)
+            return package(args.app, "wii", code, runner, image, brew, args.sideways, disc=release,
+                           icon_source=disc / "files/opening.bnr")
         print(f"Wii runner: {runner}")
         return image
 
@@ -1209,6 +1245,7 @@ def main():
                                  identity_path=identity_path, release=release, wua_layers=layers,
                                  fast_digest=digest if args.wiiu_fast else None, compatibility=mp10,
                                  fast_profile=selected_config, splash_extended=args.splash_extended,
+                                 icon_source=source,
                                  title_config=selected_config if bundled else None)
         print(f"Local output: {result}")
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:

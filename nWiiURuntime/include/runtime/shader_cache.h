@@ -312,6 +312,8 @@ private:
     std::filesystem::path path(const char* sub, const ShaderKey& key,
                                const char* ext) const;
     void record_hit(const char* sub, const ShaderKey& key, const char* ext);
+    bool read_entry(const std::filesystem::path& file, std::vector<uint8_t>& out) const;
+    bool write_entry(const std::filesystem::path& file, const std::vector<uint8_t>& raw) const;
     std::filesystem::path dir_;
     mutable std::mutex mutex_;
     CacheStats stats_;

@@ -1,5 +1,6 @@
 #include "runtime/msl_registers.h"
 #include "runtime/msl_convert.h"
+#include "runtime/zcache.h"
 
 #include "nwiiu/analyzer/hash.h"
 
@@ -652,19 +653,18 @@ static std::filesystem::path msl_path(const std::filesystem::path& dir,
 
 std::optional<std::string> load_cached(const std::filesystem::path& dir,
                                        const std::string& key) {
-    std::ifstream in(msl_path(dir, key), std::ios::binary);
-    if (!in) return std::nullopt;
-    char magic[8];
+    std::vector<uint8_t> file;
+    if (!zcache::read_entry(dir, msl_path(dir, key), file)) return std::nullopt;
+    if (file.size() < 24) return std::nullopt;
     uint64_t sum = 0, size = 0;
-    in.read(magic, 8);
-    in.read(reinterpret_cast<char*>(&sum), 8);
-    in.read(reinterpret_cast<char*>(&size), 8);
-    if (!in || std::memcmp(magic, kMagic, 8) != 0 || size > (64u << 20)) {
+    std::memcpy(&sum, file.data() + 8, 8);
+    std::memcpy(&size, file.data() + 16, 8);
+    if (std::memcmp(file.data(), kMagic, 8) != 0 || size > (64u << 20) ||
+        size != file.size() - 24) {
         return std::nullopt;
     }
-    std::string text(size, '\0');
-    in.read(text.data(), static_cast<std::streamsize>(size));
-    if (!in || fnv(text.data(), text.size()) != sum) return std::nullopt;
+    std::string text(reinterpret_cast<const char*>(file.data()) + 24, size);
+    if (fnv(text.data(), text.size()) != sum) return std::nullopt;
     return text;
 }
 
@@ -672,21 +672,14 @@ bool store_cached(const std::filesystem::path& dir, const std::string& key,
                   const std::string& msl) {
     std::error_code ec;
     std::filesystem::create_directories(dir / "msl", ec);
-    const auto path = msl_path(dir, key);
-    auto tmp = path;
-    tmp += ".tmp" + std::to_string(reinterpret_cast<uintptr_t>(&ec));
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        const uint64_t sum = fnv(msl.data(), msl.size());
-        const uint64_t size = msl.size();
-        out.write(kMagic, 8);
-        out.write(reinterpret_cast<const char*>(&sum), 8);
-        out.write(reinterpret_cast<const char*>(&size), 8);
-        out.write(msl.data(), static_cast<std::streamsize>(msl.size()));
-        if (!out) return false;
-    }
-    std::filesystem::rename(tmp, path, ec);
-    return !ec;
+    std::vector<uint8_t> file(24 + msl.size());
+    const uint64_t sum = fnv(msl.data(), msl.size());
+    const uint64_t size = msl.size();
+    std::memcpy(file.data(), kMagic, 8);
+    std::memcpy(file.data() + 8, &sum, 8);
+    std::memcpy(file.data() + 16, &size, 8);
+    std::memcpy(file.data() + 24, msl.data(), msl.size());
+    return zcache::write_entry(dir, msl_path(dir, key), file);
 }
 
 std::string convert_cached(const std::filesystem::path& dir,
