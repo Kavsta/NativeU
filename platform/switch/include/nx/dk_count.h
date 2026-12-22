@@ -9,6 +9,8 @@ namespace nwii::nx::dkcount {
 
 struct Counters {
     std::atomic<uint64_t> cmds{0}, uniform_bytes{0}, uniform_pushes{0}, ubo_binds{0}, pipeline_skips{0};
+    // nxdraw: shadow-cache drops (binds not emitted), pushes skipped as byte-equal, their bytes, and draw-path lock-free entries
+    std::atomic<uint64_t> bind_skips{0}, uniform_skips{0}, uniform_bytes_saved{0}, nolock_entries{0}, nolock_fallbacks{0}, uniform_trim_saved{0};
 };
 inline Counters& counters() {
     static Counters c;

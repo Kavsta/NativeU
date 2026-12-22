@@ -25,6 +25,7 @@
 #include <deko3d.h>
 #define NX_DK_COUNT_MACROS
 #include "nx/dk_count.h"
+#include "nx/bind_shadow.h"
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -37,6 +38,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -50,6 +52,20 @@ constexpr uint64_t align_up64(uint64_t v, uint64_t a) { return (v + a - 1) / a *
 
 std::recursive_mutex g_mutex;  // every entry point: shader workers create shaders/pipelines concurrently
 #define NX_LOCK std::lock_guard<std::recursive_mutex> nx_lock_(g_mutex)
+
+// nxdraw (all default off, proof first): NWIIU_NX_BIND_SHADOW=1 drops binds that repeat the value deko3d already holds
+// (vertex/index buffers, texture handles, viewport, scissor, blend constants; reset at every pass begin);
+// NWIIU_NX_UNIFORM_SKIP=1 drops a uniform push whose bytes equal the previous push of that (stage, slot) in the
+// command buffer and zero-fills only to the next vec4; NWIIU_NX_NOLOCK=1 records draw-path calls without the global
+// mutex (the command buffer is single-owner: the first draw-path thread owns it, a different thread falls back to the lock).
+bool nx_env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] == '1';
+}
+const bool g_bind_shadow = nx_env_on("NWIIU_NX_BIND_SHADOW");
+const bool g_uniform_skip = nx_env_on("NWIIU_NX_UNIFORM_SKIP");
+const bool g_uniform_trim = nx_env_on("NWIIU_NX_UNIFORM_TRIM");
+const bool g_nolock = nx_env_on("NWIIU_NX_NOLOCK");
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_error(const char* fmt, ...) {
@@ -304,6 +320,9 @@ struct SDL_GPUCommandBuffer {
     } ubo[3][4];  // [vertex, fragment, compute][slot]
     std::vector<SDL_GPUTransferBuffer*> transfers;
     uint32_t draws{0};
+    nwii::nx::shadow::BindShadow shadow;     // nxdraw: per pass
+    nwii::nx::shadow::ByteShadow uni_shadow; // nxdraw: per command buffer
+    std::atomic<std::thread::id> owner{};    // nxdraw: draw-path thread (NWIIU_NX_NOLOCK)
     DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
 };
 
@@ -314,7 +333,24 @@ namespace {
 
 SDL_GPUDevice* g_device = nullptr;
 
+// nxdraw: lock for a draw-path entry (a call that only touches its own command buffer). With NWIIU_NX_NOLOCK=1 the
+// owner thread of the command buffer records without the global mutex; any other thread takes it (and is counted).
+// Everything shared (allocators, stats, pools) is taken under the lock by its own code path (cmd_add_mem, the
+// uniform ring growth, pass begin/end, create/release).
+struct DrawLock {
+    std::unique_lock<std::recursive_mutex> l;
+    explicit DrawLock(SDL_GPUCommandBuffer* cb) : l(g_mutex, std::defer_lock) {
+        if (g_nolock && cb->owner.load(std::memory_order_relaxed) == std::this_thread::get_id()) {
+            nwii::nx::dkcount::counters().nolock_entries.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (g_nolock) nwii::nx::dkcount::counters().nolock_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        l.lock();
+    }
+};
+
 void cmd_add_mem(void* user, DkCmdBuf cmd, size_t min_size) {
+    NX_LOCK;  // nxdraw: shared allocator; recursive, so a locked caller is fine
     auto* cb = static_cast<SDL_GPUCommandBuffer*>(user);
     const uint32_t size = std::max<uint32_t>(kCmdChunk, align_up32(uint32_t(min_size), DK_MEMBLOCK_ALIGNMENT));
     Alloc a;
@@ -383,8 +419,23 @@ void full_barrier(SDL_GPUCommandBuffer* cb) {
 
 bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
     if (slot >= 4) return false;
+    if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
+        const uint32_t t = nwii::nx::shadow::trimmed_length(data, length);
+        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(
+            align_up32(length, DK_UNIFORM_BUF_ALIGNMENT) - align_up32(std::max<uint32_t>(t, 16), DK_UNIFORM_BUF_ALIGNMENT),
+            std::memory_order_relaxed);
+        length = t;
+    }
     const uint32_t size = align_up32(std::max<uint32_t>(length, 16), DK_UNIFORM_BUF_ALIGNMENT);
     if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
+    // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
+    // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
+    if (g_uniform_skip && cb->ubo[stage][slot].set && cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length)) {
+        auto& c = nwii::nx::dkcount::counters();
+        c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
+        c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        return true;
+    }
     for (;;) {
         if (cb->uniform_index < cb->uniform_mem.size() && cb->uniform_cursor + size <= kUniformChunk) break;
         if (cb->uniform_index < cb->uniform_mem.size()) {
@@ -392,13 +443,16 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
             cb->uniform_cursor = 0;
             continue;
         }
+        NX_LOCK;  // shared host allocator (only on ring growth)
         Alloc a = cb->device->host.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
         if (!a) return false;
         cb->uniform_mem.push_back(a);
     }
     const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
     std::memcpy(chunk.cpu() + cb->uniform_cursor, data, length);
-    if (size > length) std::memset(chunk.cpu() + cb->uniform_cursor + length, 0, size - length);
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, g_uniform_skip);
+    if (zero_to > length) std::memset(chunk.cpu() + cb->uniform_cursor + length, 0, zero_to - length);
+    if (g_uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length);
     auto& u = cb->ubo[stage][slot];
     u.set = true;
     u.addr = chunk.gpu() + cb->uniform_cursor;
@@ -981,6 +1035,9 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     cb->in_pass = false;
     cb->in_compute = false;
     cb->stencil_ref = 0;
+    cb->shadow.reset();
+    cb->uni_shadow.reset();
+    cb->owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (auto& s : cb->ubo)
         for (auto& u : s) u = {};
     cb->transfers.clear();
@@ -1075,15 +1132,15 @@ bool SDL_WaitForGPUFences(SDL_GPUDevice* d, bool wait_all, SDL_GPUFence* const* 
 void SDL_ReleaseGPUFence(SDL_GPUDevice*, SDL_GPUFence* f) { delete f; }
 
 void SDL_PushGPUVertexUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const void* data, Uint32 length) {
-    NX_LOCK;
+    DrawLock nx_lock_(cb);
     uniform_push(cb, 0, slot, data, length);
 }
 void SDL_PushGPUFragmentUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const void* data, Uint32 length) {
-    NX_LOCK;
+    DrawLock nx_lock_(cb);
     uniform_push(cb, 1, slot, data, length);
 }
 void SDL_PushGPUComputeUniformData(SDL_GPUCommandBuffer* cb, Uint32 slot, const void* data, Uint32 length) {
-    NX_LOCK;
+    DrawLock nx_lock_(cb);
     uniform_push(cb, 2, slot, data, length);
 }
 void SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*) {}
@@ -1146,6 +1203,11 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
     }
     cb->in_pass = true;
     cb->pipeline = nullptr;
+    cb->shadow.reset();  // nxdraw: nothing bound before this pass is assumed
+    if (g_bind_shadow) {
+        const float vpf[6] = {0, 0, float(w), float(h), 0.0f, 1.0f};
+        cb->shadow.note_pass_viewport(vpf, w, h);
+    }
     bind_uniforms(cb);
     ++cb->device->stats.passes;
     return reinterpret_cast<SDL_GPURenderPass*>(cb);
@@ -1157,8 +1219,8 @@ void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
 }
 
 void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* p) {
-    NX_LOCK;
     auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     if (cb->pipeline == p) { nwii::nx::dkcount::pipeline_skip(); return; }  // shadow: same pipeline in this pass, all its state is already bound
     cb->pipeline = p;
     const DkShader* shaders[2] = {&p->vs->shader, &p->fs->shader};
@@ -1175,26 +1237,41 @@ void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipelin
 }
 
 void SDL_SetGPUViewport(SDL_GPURenderPass* pass, const SDL_GPUViewport* v) {
-    NX_LOCK;
+    auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     const DkViewport vp = dkmap::viewport(*v);
-    dkCmdBufSetViewports(cb_of(pass)->cmd, 0, &vp, 1);
+    if (g_bind_shadow) {
+        const float f[6] = {vp.x, vp.y, vp.width, vp.height, vp.near, vp.far};
+        if (!cb->shadow.viewport(f)) { nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed); return; }
+    }
+    dkCmdBufSetViewports(cb->cmd, 0, &vp, 1);
 }
 
 void SDL_SetGPUScissor(SDL_GPURenderPass* pass, const SDL_Rect* r) {
-    NX_LOCK;
+    auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     const DkScissor sc{uint32_t(std::max(0, r->x)), uint32_t(std::max(0, r->y)), uint32_t(std::max(0, r->w)),
                        uint32_t(std::max(0, r->h))};
-    dkCmdBufSetScissors(cb_of(pass)->cmd, 0, &sc, 1);
+    if (g_bind_shadow && !cb->shadow.scissor(sc.x, sc.y, sc.width, sc.height)) {
+        nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    dkCmdBufSetScissors(cb->cmd, 0, &sc, 1);
 }
 
 void SDL_SetGPUBlendConstants(SDL_GPURenderPass* pass, SDL_FColor c) {
-    NX_LOCK;
-    dkCmdBufSetBlendConst(cb_of(pass)->cmd, c.r, c.g, c.b, c.a);
+    auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
+    if (g_bind_shadow) {
+        const float f[4] = {c.r, c.g, c.b, c.a};
+        if (!cb->shadow.blend_const(f)) { nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed); return; }
+    }
+    dkCmdBufSetBlendConst(cb->cmd, c.r, c.g, c.b, c.a);
 }
 
 void SDL_SetGPUStencilReference(SDL_GPURenderPass* pass, Uint8 ref) {
-    NX_LOCK;
     auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     cb->stencil_ref = ref;
     if (cb->pipeline)
         dkCmdBufSetStencil(cb->cmd, DkFace_FrontAndBack, cb->pipeline->stencil_write_mask, ref,
@@ -1202,19 +1279,30 @@ void SDL_SetGPUStencilReference(SDL_GPURenderPass* pass, Uint8 ref) {
 }
 
 void SDL_BindGPUVertexBuffers(SDL_GPURenderPass* pass, Uint32 first, const SDL_GPUBufferBinding* b, Uint32 n) {
-    NX_LOCK;
     auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     for (Uint32 i = 0; i < n; ++i) {
         const auto* buf = b[i].buffer;
-        dkCmdBufBindVtxBuffer(cb->cmd, first + i, buf->mem.gpu() + b[i].offset,
-                              buf->size > b[i].offset ? buf->size - b[i].offset : 0);
+        const uint64_t addr = buf->mem.gpu() + b[i].offset;
+        const uint32_t size = buf->size > b[i].offset ? buf->size - b[i].offset : 0;
+        if (g_bind_shadow && !cb->shadow.vtx(first + i, addr, size)) {
+            nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        dkCmdBufBindVtxBuffer(cb->cmd, first + i, addr, size);
     }
 }
 
 void SDL_BindGPUIndexBuffer(SDL_GPURenderPass* pass, const SDL_GPUBufferBinding* b, SDL_GPUIndexElementSize size) {
-    NX_LOCK;
-    dkCmdBufBindIdxBuffer(cb_of(pass)->cmd, size == SDL_GPU_INDEXELEMENTSIZE_32BIT ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16,
-                          b->buffer->mem.gpu() + b->offset);
+    auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
+    const DkIdxFormat fmt = size == SDL_GPU_INDEXELEMENTSIZE_32BIT ? DkIdxFormat_Uint32 : DkIdxFormat_Uint16;
+    const uint64_t addr = b->buffer->mem.gpu() + b->offset;
+    if (g_bind_shadow && !cb->shadow.idx(uint32_t(fmt), addr)) {
+        nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    dkCmdBufBindIdxBuffer(cb->cmd, fmt, addr);
 }
 
 static void bind_samplers(SDL_GPURenderPass* pass, DkStage stage, Uint32 first, const SDL_GPUTextureSamplerBinding* b,
@@ -1223,24 +1311,34 @@ static void bind_samplers(SDL_GPURenderPass* pass, DkStage stage, Uint32 first, 
     n = std::min<Uint32>(n, DK_NUM_TEXTURE_BINDINGS);
     for (Uint32 i = 0; i < n; ++i)
         handles[i] = dkMakeTextureHandle(uint32_t(b[i].texture->desc), uint32_t(b[i].sampler->desc));
-    dkCmdBufBindTextures(cb_of(pass)->cmd, stage, first, handles, n);
+    auto* cb = cb_of(pass);
+    if (g_bind_shadow) {
+        const auto w = cb->shadow.tex(stage == DkStage_Vertex ? 0 : 1, first, handles, n);
+        if (w.count == 0) {
+            nwii::nx::dkcount::counters().bind_skips.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        dkCmdBufBindTextures(cb->cmd, stage, w.first, handles + (w.first - first), w.count);
+        return;
+    }
+    dkCmdBufBindTextures(cb->cmd, stage, first, handles, n);
 }
 
 void SDL_BindGPUVertexSamplers(SDL_GPURenderPass* pass, Uint32 first, const SDL_GPUTextureSamplerBinding* b, Uint32 n) {
-    NX_LOCK;
+    DrawLock nx_lock_(cb_of(pass));
     bind_samplers(pass, DkStage_Vertex, first, b, n);
 }
 
 void SDL_BindGPUFragmentSamplers(SDL_GPURenderPass* pass, Uint32 first, const SDL_GPUTextureSamplerBinding* b,
                                  Uint32 n) {
-    NX_LOCK;
+    DrawLock nx_lock_(cb_of(pass));
     bind_samplers(pass, DkStage_Fragment, first, b, n);
 }
 
 void SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass* pass, Uint32 num_indices, Uint32 num_instances, Uint32 first_index,
                                   Sint32 vertex_offset, Uint32 first_instance) {
-    NX_LOCK;
     auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     if (!cb->pipeline) return;
     dkCmdBufDrawIndexed(cb->cmd, cb->pipeline->prim, num_indices, num_instances, first_index, vertex_offset,
                         first_instance);
@@ -1249,8 +1347,8 @@ void SDL_DrawGPUIndexedPrimitives(SDL_GPURenderPass* pass, Uint32 num_indices, U
 
 void SDL_DrawGPUPrimitives(SDL_GPURenderPass* pass, Uint32 num_vertices, Uint32 num_instances, Uint32 first_vertex,
                            Uint32 first_instance) {
-    NX_LOCK;
     auto* cb = cb_of(pass);
+    DrawLock nx_lock_(cb);
     if (!cb->pipeline) return;
     dkCmdBufDraw(cb->cmd, cb->pipeline->prim, num_vertices, num_instances, first_vertex, first_instance);
     ++cb->draws;
