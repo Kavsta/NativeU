@@ -15,6 +15,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <pthread.h>
+
 #include <switch.h>
 
 #include "nx_wii.h"
@@ -33,6 +35,18 @@ void nx_wii_log(const char *format, ...) {
   fflush(stderr);
 }
 
+
+// Ryujinx (and a killed program on hardware) keeps file writes until the file is flushed, so
+// the log is pushed out every second: a run stopped from outside still leaves its log.
+static void *flush_log(void *unused) {
+  (void)unused;
+  for (;;) {
+    svcSleepThread(1000000000ll);
+    fflush(stderr);
+    if (log_file) fsync(fileno(log_file));
+  }
+  return 0;
+}
 
 static void set_defaults(void) {
   static const char *const pairs[][2] = {
@@ -59,6 +73,8 @@ int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
   log_file = freopen(NX_WII_ROOT "/log.txt", "w", stderr);
   setvbuf(stderr, 0, _IOLBF, 0);
+  pthread_t flusher;
+  pthread_create(&flusher, 0, flush_log, 0);
   int read = nx_wii_load_env(NX_WII_ROOT "/env.txt");
   set_defaults();
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
