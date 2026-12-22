@@ -1,0 +1,156 @@
+// nxm1: deko3d presenter (see nx/nx_present.h). Structure after devkitPro's deko3d examples (Zlib).
+#include "nx/nx_present.h"
+
+#include <deko3d.h>
+#include <switch.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+namespace nwii::nx {
+namespace {
+constexpr unsigned kSlots = 2;
+constexpr uint32_t kFrameBytes = Presenter::kWidth * Presenter::kHeight * 4;
+constexpr uint32_t align_up(uint32_t value, uint32_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+}  // namespace
+
+struct Presenter::Impl {
+    DkDevice device{};
+    DkMemBlock framebuffer_block{};
+    DkImage framebuffers[kSlots]{};
+    DkSwapchain swapchain{};
+    DkMemBlock cmd_block{};
+    DkCmdBuf cmdbuf{};
+    DkQueue queue{};
+    DkMemBlock staging{};
+    DkMemBlock readback{};
+    int last_slot{-1};
+};
+
+Presenter::Presenter() : impl_(new Impl) {
+    auto& s = *impl_;
+    DkDeviceMaker device_maker;
+    dkDeviceMakerDefaults(&device_maker);
+    s.device = dkDeviceCreate(&device_maker);
+
+    DkImageLayoutMaker layout_maker;
+    dkImageLayoutMakerDefaults(&layout_maker, s.device);
+    layout_maker.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent;
+    layout_maker.format = DkImageFormat_RGBA8_Unorm;
+    layout_maker.dimensions[0] = kWidth;
+    layout_maker.dimensions[1] = kHeight;
+    DkImageLayout layout;
+    dkImageLayoutInitialize(&layout, &layout_maker);
+    const uint32_t fb_size = align_up(dkImageLayoutGetSize(&layout), dkImageLayoutGetAlignment(&layout));
+
+    DkMemBlockMaker block_maker;
+    dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kSlots * fb_size, DK_MEMBLOCK_ALIGNMENT));
+    block_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    s.framebuffer_block = dkMemBlockCreate(&block_maker);
+    const DkImage* images[kSlots];
+    for (unsigned i = 0; i < kSlots; ++i) {
+        dkImageInitialize(&s.framebuffers[i], &layout, s.framebuffer_block, i * fb_size);
+        images[i] = &s.framebuffers[i];
+    }
+    DkSwapchainMaker swapchain_maker;
+    dkSwapchainMakerDefaults(&swapchain_maker, s.device, nwindowGetDefault(), images, kSlots);
+    s.swapchain = dkSwapchainCreate(&swapchain_maker);
+
+    constexpr uint32_t kCmdBytes = 64 * 1024;
+    dkMemBlockMakerDefaults(&block_maker, s.device, kCmdBytes);
+    block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    s.cmd_block = dkMemBlockCreate(&block_maker);
+    DkCmdBufMaker cmdbuf_maker;
+    dkCmdBufMakerDefaults(&cmdbuf_maker, s.device);
+    s.cmdbuf = dkCmdBufCreate(&cmdbuf_maker);
+    dkCmdBufAddMemory(s.cmdbuf, s.cmd_block, 0, kCmdBytes);
+
+    dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
+    block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    s.staging = dkMemBlockCreate(&block_maker);
+
+    DkQueueMaker queue_maker;
+    dkQueueMakerDefaults(&queue_maker, s.device);
+    queue_maker.flags = DkQueueFlags_Graphics;
+    s.queue = dkQueueCreate(&queue_maker);
+}
+
+Presenter::~Presenter() {
+    auto& s = *impl_;
+    dkQueueWaitIdle(s.queue);
+    dkQueueDestroy(s.queue);
+    if (s.readback) dkMemBlockDestroy(s.readback);
+    dkMemBlockDestroy(s.staging);
+    dkCmdBufDestroy(s.cmdbuf);
+    dkMemBlockDestroy(s.cmd_block);
+    dkSwapchainDestroy(s.swapchain);
+    dkMemBlockDestroy(s.framebuffer_block);
+    dkDeviceDestroy(s.device);
+    delete impl_;
+}
+
+int Presenter::present_rgba(const uint8_t* pixels, uint32_t width, uint32_t height) {
+    auto& s = *impl_;
+    dkQueueWaitIdle(s.queue);  // the staging block is reused every frame (M1: no pipelining)
+    auto* staging = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(s.staging));
+    const uint32_t w = std::min(width, kWidth), h = std::min(height, kHeight);
+    if (w != kWidth || h != kHeight || pixels == nullptr) std::memset(staging, 0, kFrameBytes);
+    if (pixels != nullptr) {
+        for (uint32_t y = 0; y < h; ++y) {
+            std::memcpy(staging + size_t{y} * kWidth * 4, pixels + size_t{y} * width * 4, size_t{w} * 4);
+        }
+    }
+    const int slot = dkQueueAcquireImage(s.queue, s.swapchain);
+    DkImageView view;
+    dkImageViewDefaults(&view, &s.framebuffers[slot]);
+    const DkCopyBuf source{dkMemBlockGetGpuAddr(s.staging), 0, 0};
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    dkCmdBufCopyBufferToImage(s.cmdbuf, &source, &view, &rect, 0);
+    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(s.cmdbuf));
+    dkQueuePresentImage(s.queue, s.swapchain, slot);
+    dkCmdBufClear(s.cmdbuf);
+    s.last_slot = slot;
+    ++presents_;
+    return slot;
+}
+
+bool Presenter::read_back(std::vector<uint8_t>& out) {
+    auto& s = *impl_;
+    if (s.last_slot < 0) return false;
+    if (!s.readback) {
+        DkMemBlockMaker maker;
+        dkMemBlockMakerDefaults(&maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
+        maker.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
+        s.readback = dkMemBlockCreate(&maker);
+    }
+    DkImageView view;
+    dkImageViewDefaults(&view, &s.framebuffers[s.last_slot]);
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    const DkCopyBuf target{dkMemBlockGetGpuAddr(s.readback), 0, 0};
+    dkCmdBufCopyImageToBuffer(s.cmdbuf, &view, &rect, &target, 0);
+    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(s.cmdbuf));
+    dkQueueWaitIdle(s.queue);
+    dkCmdBufClear(s.cmdbuf);
+    dkMemBlockFlushCpuCache(s.readback, 0, kFrameBytes);
+    const auto* bytes = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(s.readback));
+    out.assign(bytes, bytes + kFrameBytes);
+    return true;
+}
+
+bool write_ppm(const char* path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
+    if (step == 0) step = 1;
+    FILE* file = std::fopen(path, "wb");
+    if (file == nullptr) return false;
+    std::fprintf(file, "P6\n%u %u\n255\n", width / step, height / step);
+    for (uint32_t y = 0; y + step <= height; y += step) {
+        for (uint32_t x = 0; x + step <= width; x += step) {
+            std::fwrite(rgba + (size_t{y} * width + x) * 4, 3, 1, file);
+        }
+    }
+    return std::fclose(file) == 0;
+}
+
+}  // namespace nwii::nx

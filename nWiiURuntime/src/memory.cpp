@@ -11,6 +11,12 @@
 
 #include <sys/mman.h>
 
+#if defined(NWIIU_PLATFORM_SWITCH)
+// nxm1: Horizon has no overcommit. The platform layer backs the window range of each guest mapping
+// before it can be touched (platform/switch/src/nx_platform.cpp).
+extern "C" bool nwiiu_platform_commit(void* address, uint64_t size);
+#endif
+
 namespace nwii::runtime {
 namespace {
 // Separate from the read/write flags. A touched, wholly executable page
@@ -240,6 +246,12 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     }
 
     mappings_.insert(next, Mapping{address, size, permissions});
+#if defined(NWIIU_PLATFORM_SWITCH)
+    if (arena_ != nullptr &&
+        !nwiiu_platform_commit(arena_ + (uint64_t{1} << 20) + address, size)) {
+        throw std::runtime_error("guest memory commit failed (out of memory)");
+    }
+#endif
     if (page_perm_ != nullptr) {
         const uint8_t bits = (permissions.readable ? 1u : 0u) |
                              (permissions.writable ? 2u : 0u) |

@@ -3291,9 +3291,15 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         const std::vector<std::string>* names;
         double threshold;
         static uint64_t cpu_ns() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+            // newlib on Horizon has no per-thread CPU clock; wall time is close enough for this diagnostic.
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+#else
             timespec ts{};
             clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
             return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#endif
         }
         static std::chrono::steady_clock::time_point now() {
             return std::chrono::steady_clock::now();

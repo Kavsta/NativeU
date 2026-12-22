@@ -489,6 +489,10 @@ private:
     }
 
     void handle_audio_button(const SDL_Event& event) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)event;
+        return;  // nxm3: the Mac window's Mute button is not part of the console picture (no mouse either)
+#endif
         if (menu_controls_.attached()) return;
         if (event.type != SDL_EVENT_MOUSE_BUTTON_UP || event.button.button != SDL_BUTTON_LEFT ||
             event.button.windowID != SDL_GetWindowID(window_)) return;
@@ -502,6 +506,9 @@ private:
     }
 
     bool draw_audio_button() {
+#ifdef NWIIU_PLATFORM_SWITCH
+        return true;  // nxm3: this was the dark 96x30 box top-right on Switch (Mac hides it via the native menu)
+#endif
         if (menu_controls_.attached()) return true;
         int width = 0, height = 0, output_width = 0, output_height = 0;
         if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||

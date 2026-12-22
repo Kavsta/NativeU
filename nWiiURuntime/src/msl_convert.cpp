@@ -4,7 +4,9 @@
 
 #include "nwiiu/analyzer/hash.h"
 
+#if !defined(NWIIU_NO_SPIRV_CROSS)
 #include <spirv_cross_c.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -36,11 +38,13 @@ std::string hex64(uint64_t v) {
 }
 constexpr char kMagic[8] = {'N', 'W', 'M', 'S', 'L', '0', '0', '1'};
 
+#if !defined(NWIIU_NO_SPIRV_CROSS)
 struct Ctx {
     spvc_context ctx{};
     Ctx() { spvc_context_create(&ctx); }
     ~Ctx() { spvc_context_destroy(ctx); }
 };
+#endif
 }  // namespace
 
 Backend parse_backend(const char* value) {
@@ -581,6 +585,11 @@ std::string bias_paper_fragment_depth(std::string source) {
 
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count, bool frag_depth) {
+#if defined(NWIIU_NO_SPIRV_CROSS)
+    // nxm2 (Switch): no MSL; the SPIR-V helpers above still run (the deko3d route consumes SPIR-V).
+    (void)spirv; (void)stage; (void)sampler_count; (void)frag_depth;
+    throw std::runtime_error("spirv_to_msl: no SPIRV-Cross in this build");
+#else
     Ctx c;
     spvc_parsed_ir ir{};
     if (spvc_context_parse_spirv(c.ctx, spirv.data(), spirv.size(), &ir) !=
@@ -632,6 +641,7 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                                  spvc_context_get_last_error_string(c.ctx));
     }
     return with_safe_math(source, safe_math_enabled());
+#endif
 }
 
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
