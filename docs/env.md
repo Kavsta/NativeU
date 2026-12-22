@@ -110,6 +110,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_RESIDENT_SLAB` | `1` | `color-splash-fast`, MP10 Metal | Resident vertex vectors in 4 MB slab buffers instead of one GPU buffer each (pm30 2026-12-07): render-thread busy route -0.65 ms, fountain -1.25 ms on b2. See the optional-gate row below. |
 | `NWIIU_UPSCALE_DEFER` | `1` | `color-splash-fast` | Present the previous MetalFX image; +1 frame of present latency (USER-approved 2026-12-03). |
 | `NWIIU_VSYNC_GRACE_US` | `4000` | `color-splash-fast` | A vsync wait within 4 ms after a vblank counts that vblank (csperf R3). |
+| `NWIIU_VSYNC_GRACE_INTERVAL=<n>` | Limits `NWIIU_VSYNC_GRACE_US` to swap intervals <= n (default 0 = all). `1` keeps grace in 60 fps phases and leaves 30 fps phases on the exact grid (Yoshi map: grace at interval 2 drops 30.0 to 29.2 fps). |
 | `NWIIU_SHADER_LIST` | `1` | `color-splash-fast` | Shipped pipeline list + first-launch scan of the player's dump (csshaderlist round 3): cold first launch 82 / 190 live translates / pipelines -> 0 / 0 on the measured route; card ~6.9 s cold, ~0.07 s warm. Needs `NWIIU_TITLE_CONFIG`. Details in the optional-gate row below. |
 | `NWIIU_SHADER_OPT_CACHE` | `1` | `color-splash-fast` | Optimizer result cached on the pre-optimizer SPIR-V (warm prewarm skips the optimizer). |
 | `NWIIU_MSL_SCALAR_REGS` | `1` | `color-splash-fast` | Register file as plain scalars in every translated shader (see the `NWIIU_MSL_SCALAR_REGS=1` row below). Fountain GPU busy 22.4 -> 9.7 ms/frame; also fixes shaders the Metal compiler miscompiles with the array (audience silhouettes, port railing band). `=0` opts out. |
@@ -199,6 +200,7 @@ Value is what the profile sets (`env_profile.h` for the built-in profiles, the t
 | `NWIIU_RES_SCALE=2` | Native 2x scene targets (colour, G-buffer, depth); viewport/scissor scaled, guest readbacks reduced to 1x. `NWIIU_RES_SCALE_TARGETS` lists the guest sizes scaled (default `1280x720`); the GamePad target, shadow maps and half-res effect targets stay 1x. Heavy: use on Pro/Max-class chips. |
 | `NWIIU_UPSCALE=metalfx`, `NWIIU_UPSCALE_SCALE=2` | MetalFX spatial upscale of the presented TV frame (about 9 ms CPU round trip). Mutually exclusive with `NWIIU_RES_SCALE` (RES_SCALE wins). |
 | `NWIIU_SWAP_PACE=0` | Uncapped (benchmarking). Default in code is also off; the game profiles turn pacing on. |
+| `NWIIU_HARVEST_UNPACED=1` | Shader-list harvest only: swaps unpaced (the game runs faster than real time), wins over `SWAP_PACE=1`, prints a `HARVEST-UNPACED` line. No shipped profile/config may set it or `SWAP_PACE=0` (env_profile_test). |
 | `NWIIU_FPS_CAP=<n>` | Extra hard cap on wall-clock flip spacing. The Color Splash macOS launcher defaults to 30 FPS when pacing is enabled. Changing upscaling from the menu bar leaves the cap intact. |
 | `NWIIU_SWAP_PACE_STATS=1` | Once per second: flips/s, vsync waits/s, swap interval, guest-time ratio, flip-interval histogram. |
 | `NWIIU_SWAP_PACE_CLOCK=0` | Debug: pace without the guest-clock tie. |
@@ -490,6 +492,18 @@ With `NWIIU_AUDIO_TRACE=1`, it also prints `MUSIC-ROUTE` raw mix-table words
 are limited to 128 lines (first eight voice observations, then every 1000);
 callback setup is limited to 128 lines, routes to the existing first 64 mix calls.
 It changes no playback or callback behavior and writes no audio assets.
+
+`NWIIU_AUDIO_CUSHION_MS=<ms>` (default off, max 500) keeps about that much audio
+queued in the host stream: silence is padded in front of the first put and of the
+first put after a device underrun, the playback rate is nudged by at most
++-0.5 % while the queue is above 2x / below 1/2 of the cushion, and puts past
+4x the cushion are dropped (bounded latency). Long frames (shader builds,
+loads) shorter than the cushion then play through without a gap.
+`NWIIU_AUDIO_STATS=1` (diagnostic) prints one `AUDIO-OUT` line per wall second:
+device underruns and starved ms (from the stream's get callback), queued ms
+min..max, the longest gap between puts, put/pulled ms per second, padded and
+dropped ms and the rate ratio. Pure policy in `runtime/audio_out.h`, tests in
+`audio_out_test`.
 
 `NWIIU_AUDIO_WALL_CLOCK=1` opts the native renderer into elapsed-host-time audio
 supply. The Kirby USA v16 fast build and Color Splash enable it. Set `0` to

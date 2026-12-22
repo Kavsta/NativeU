@@ -579,6 +579,12 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
     if profile and profile.resolve() == WWHD:
         # WWHD supplies its own shader and performance gates via its profile.
         return ""
+    variant = packaged_variant(profile)
+    if variant is not None and variant.fast_preset:
+        # The fast preset is a runtime profile built on the shared speed sets
+        # (env_profile.h nativeu-fast / nativeu-threaded) with the title's rows
+        # last. Launcher exports would shadow those title rows.
+        return ""
     defaults = FAST_DEFAULTS.copy()
     lines = []
     if is_tphd_profile(profile):

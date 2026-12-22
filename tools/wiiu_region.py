@@ -100,6 +100,8 @@ VARIANTS = {
     "color-splash.toml": Variant("Color Splash EU", "000500001f600b00", "WUP-P-CNFP", 4, 0, require_hook=True,
                                 preset="color-splash-fast"),
     "mario-party-10-us.toml": Variant("Mario Party 10 USA", "0005000010162d00", "WUP-P-ABAE", 2, None),
+    "yoshi-eu-v16.toml": Variant("Yoshi's Woolly World EU", "0005000010184e00", "WUP-P-AYCP", 4, 16,
+                                 preset="yoshi", fast_preset="yoshi-fast"),
     "wwhd-eu-v0.toml": Variant("Wind Waker HD EU", "0005000010143600", "WUP-P-BCZP", 4, 0, require_hook=True,
                                preset="wwhd", fast_preset="wwhd-fast"),
 }

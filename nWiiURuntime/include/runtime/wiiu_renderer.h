@@ -1,5 +1,6 @@
 #pragma once
 #include "runtime/window_placement.h"
+#include "runtime/audio_out.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -213,6 +214,17 @@ public:
             window_ = nullptr;
             SDL_Quit();
             fail("SDL audio");
+        }
+        // wp12: device-side underrun accounting + the optional jitter cushion
+        // (NWIIU_AUDIO_STATS / NWIIU_AUDIO_CUSHION_MS; both off = no callback).
+        audio_stats_ = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (audio_stats_ || audio_meter_.cushion_bytes() != 0) {
+            SDL_SetAudioStreamGetCallback(
+                audio_,
+                [](void* meter, SDL_AudioStream*, int additional, int total) {
+                    static_cast<audioout::Meter*>(meter)->on_pull(additional, total);
+                },
+                &audio_meter_);
         }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
@@ -8656,7 +8668,11 @@ private:
                         const auto path =
                             std::filesystem::path(dir) /
                             ("frame_" + std::to_string(swap_count_) + ".bmp");
-                        SDL_SaveBMP(shot, path.string().c_str());
+                        present_geometry::save_scan_bmp(
+                            shot,
+                            present_geometry::frame_dump_keep_alpha(
+                                NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA")),
+                            path.string().c_str());
                         SDL_DestroySurface(shot);
                     }
                 }
@@ -8855,7 +8871,9 @@ private:
                     const auto path =
                         std::filesystem::path(dir) /
                         (name + "_" + std::to_string(swap_count_) + ".bmp");
-                    SDL_SaveBMP(shot, path.string().c_str());
+                    static const bool keep_alpha = present_geometry::frame_dump_keep_alpha(
+                        NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA"));
+                    present_geometry::save_scan_bmp(shot, keep_alpha, path.string().c_str());
                     SDL_DestroySurface(shot);
                 }
             };
@@ -9253,12 +9271,37 @@ private:
         }
     }
 
+    // wp12: every host audio put goes through here (stats + cushion policy).
+    bool put_audio(const int16_t* data, size_t bytes) {
+        if (bytes == 0) return true;
+        if (!audio_stats_ && audio_meter_.cushion_bytes() == 0) {
+            return SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        }
+        const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+        const int64_t now = static_cast<int64_t>(SDL_GetTicksNS());
+        const auto plan = audio_meter_.plan_put(static_cast<uint32_t>(bytes),
+                                                static_cast<uint32_t>(queued), now);
+        if (audio_meter_.cushion_bytes() != 0 && plan.ratio != audio_ratio_) {
+            if (SDL_SetAudioStreamFrequencyRatio(audio_, plan.ratio)) audio_ratio_ = plan.ratio;
+        }
+        bool ok = true;
+        if (plan.pad_bytes != 0) {
+            audio_silence_.assign(plan.pad_bytes / sizeof(int16_t), 0);
+            ok = SDL_PutAudioStreamData(audio_, audio_silence_.data(), static_cast<int>(plan.pad_bytes));
+        }
+        if (ok && !plan.drop) ok = SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        if (audio_stats_) {
+            const std::string line = audio_meter_.stats_line(now);
+            if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
+                                            static_cast<unsigned long long>(swap_count_));
+        }
+        return ok;
+    }
+
     void queue_audio() {
         std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
         while (cafe_.pop_audio_frame(samples)) {
-            if (!SDL_PutAudioStreamData(
-                    audio_, samples.data(),
-                    static_cast<int>(samples.size() * sizeof(samples[0])))) {
+            if (!put_audio(samples.data(), samples.size() * sizeof(samples[0]))) {
                 fail("SDL_PutAudioStreamData");
             }
         }
@@ -9404,10 +9447,7 @@ private:
                     evict_invalidated_textures(current_live_->invalidates,
                                                current_live_->recheck);
                     if (!current_live_->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, current_live_->audio.data(),
-                            static_cast<int>(current_live_->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(current_live_->audio.data(), current_live_->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
                 } else if (async == nullptr) {
@@ -9421,10 +9461,7 @@ private:
                 } else {
                     evict_invalidated_textures(async->invalidates);
                     if (!async->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, async->audio.data(),
-                            static_cast<int>(async->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(async->audio.data(), async->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
                 }
@@ -11250,6 +11287,10 @@ private:
         envparse::count_at_least(std::getenv("NWIIU_AUDIO_BUFFER_MS"), 0, 0)))};
     const bool audio_queue_trace_{envparse::flag(std::getenv("NWIIU_AUDIO_QUEUE_TRACE"))};
     bool audio_priming_{};
+    audioout::Meter audio_meter_{audioout::parse_cushion_ms(NWII_CACHED_GETENV("NWIIU_AUDIO_CUSHION_MS"))};
+    bool audio_stats_ = false;
+    float audio_ratio_ = 1.0f;
+    std::vector<int16_t> audio_silence_;
     bool audio_muted_{};
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;

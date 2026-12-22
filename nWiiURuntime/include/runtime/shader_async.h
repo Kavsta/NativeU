@@ -31,6 +31,11 @@
 #include <thread>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+
 namespace nwii::runtime::shader_async {
 
 // kind (1 = pipeline, 2 = translation) + up to four payload words.
@@ -40,6 +45,10 @@ inline constexpr uint64_t kKindTranslate = 2;
 
 struct Config {
     unsigned threads{2};
+    // QoS of the build workers (macOS): 0 = inherit, 1 = utility (default), 2 = background.
+    // The guest, audio and render threads run above these, so a burst of live builds
+    // (each a Metal compile) cannot take their cores (NWIIU_SHADER_ASYNC_QOS).
+    int qos{1};
     uint64_t max_skip_ms{2000};
     bool log{true};
 };
@@ -69,6 +78,21 @@ inline uint64_t steady_ms() {
             .count());
 }
 
+// Lowers the calling thread to the build QoS; true when it was applied (macOS only).
+inline bool apply_worker_qos(int qos) {
+#if defined(__APPLE__)
+    if (qos == 1) {
+        return pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0;
+    }
+    if (qos == 2) {
+        return pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0) == 0;
+    }
+#else
+    (void)qos;
+#endif
+    return false;
+}
+
 inline bool& on_worker_flag() {
     static thread_local bool flag = false;
     return flag;
@@ -82,7 +106,10 @@ public:
         : config_(config), clock_(std::move(clock)) {
         const unsigned n = std::max(1u, config_.threads);
         for (unsigned i = 0; i < n; ++i) {
-            workers_.emplace_back([this] { run(); });
+            workers_.emplace_back([this] {
+                apply_worker_qos(config_.qos);
+                run();
+            });
         }
     }
     ~Queue() { shutdown(); }
@@ -362,6 +389,10 @@ inline Config config_from_env() {
         v != nullptr && v[0] != '\0') {
         c.threads = static_cast<unsigned>(
             std::clamp<long>(std::strtol(v, nullptr, 10), 1, 8));
+    }
+    if (const char* v = std::getenv("NWIIU_SHADER_ASYNC_QOS");
+        v != nullptr && v[0] != '\0') {
+        c.qos = static_cast<int>(std::clamp<long>(std::strtol(v, nullptr, 10), 0, 2));
     }
     if (const char* v = std::getenv("NWIIU_SHADER_ASYNC_MAX_SKIP_MS");
         v != nullptr && v[0] != '\0') {

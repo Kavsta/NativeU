@@ -152,6 +152,12 @@ public:
         queued_window_ns_ = ns > 0 && ns <= period_ns_ / 4 ? ns : 0;
     }
     bool tracks_owner() const { return phase_enabled_ || queued_window_ns_ > 0; }
+    // NWIIU_VSYNC_GRACE_INTERVAL=<n> (wp12, default 0 = every interval):
+    // grace applies only while the game's swap interval is <= n. At interval 1
+    // a missed vblank costs a whole extra 16.7 ms; at interval 2+ the grid
+    // shift of every grace hit slows the 30 fps phases instead (Yoshi world
+    // map 29.97 -> 29.2 fps with grace on at interval 2).
+    void set_grace_max_interval(uint32_t n) { grace_max_interval_ = n; }
     void reset_phase() {
         wait_owner_ = queued_owner_ = 0;
         pending_block_ = false;
@@ -225,6 +231,7 @@ private:
             return true;
         }
         if (grace_ns_ <= 0 || now <= t0_) return false;
+        if (grace_max_interval_ != 0 && last_interval_ > grace_max_interval_) return false;
         const int64_t since = (now - t0_) % period_ns_;
         if (since == 0 || since > grace_ns_) return false;
         const int64_t index = (now - t0_) / period_ns_;
@@ -260,7 +267,7 @@ private:
     uint32_t wait_owner_{}, queued_owner_{};
     uint64_t grace_hits_{};
     uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
-    uint32_t phase_owner_{}, last_interval_{};
+    uint32_t phase_owner_{}, last_interval_{}, grace_max_interval_{};
     bool phase_enabled_{}, pending_block_{};
     int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
@@ -286,6 +293,16 @@ inline bool pace_deferred_for_skip(uint64_t swap_count, const char* skip_to_swap
     char* end = nullptr;
     const unsigned long long n = std::strtoull(skip_to_swap, &end, 10);
     return end != skip_to_swap && swap_count < n;
+}
+
+// Whether swaps are paced. NWIIU_SWAP_PACE=1 turns pacing on (the play
+// profiles set it). NWIIU_HARVEST_UNPACED=1 is the explicit harvest-only
+// switch: shader-list harvest runs may run the game unpaced (faster than
+// real time) to see more content per wall minute; it wins over SWAP_PACE.
+// No shipped profile/config sets it or SWAP_PACE=0 (env_profile_test).
+inline bool swap_pace_requested(const char* swap_pace, const char* harvest_unpaced) {
+    if (harvest_unpaced != nullptr && harvest_unpaced[0] == '1') return false;
+    return swap_pace != nullptr && swap_pace[0] == '1';
 }
 
 // Diagnostic: number of guest reads of OSGetTime / OSGetSystemTime /

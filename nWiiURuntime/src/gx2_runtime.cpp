@@ -7039,6 +7039,7 @@ namespace nwii::runtime {
 
 // NWIIU_SWAP_PACE=1 enables wall-clock vblank pacing (default off);
 // NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.
+// NWIIU_HARVEST_UNPACED=1 (harvest only) forces unpaced over SWAP_PACE=1.
 // NWIIU_FPS_CAP=<n> additionally hard-caps the flip rate to n per second.
 SwapPacer* Gx2Runtime::resolve_pacer() {
     if (!pacer_resolved_ &&
@@ -7048,8 +7049,12 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
     }
     if (!pacer_resolved_) {
         pacer_resolved_ = true;
-        const char* on = NWII_CACHED_GETENV("NWIIU_SWAP_PACE");
-        if (on != nullptr && on[0] == '1') {
+        const char* harvest = NWII_CACHED_GETENV("NWIIU_HARVEST_UNPACED");
+        if (harvest != nullptr && harvest[0] == '1') {
+            std::fprintf(stderr, "HARVEST-UNPACED: swaps not paced (shader harvest only; game runs faster "
+                                 "than real time; never in a play profile)\n");
+        }
+        if (swap_pace_requested(NWII_CACHED_GETENV("NWIIU_SWAP_PACE"), harvest)) {
             double cap = 0.0;
             if (const char* c = NWII_CACHED_GETENV("NWIIU_FPS_CAP")) {
                 cap = std::atof(c);
@@ -7077,6 +7082,9 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                 SwapPacer::kNtscVblankNs, cap);
             const char* grace = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US");
             pacer_->set_vsync_grace_ns(parse_vsync_grace_ns(grace));
+            if (const char* gi = NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_INTERVAL")) {
+                pacer_->set_grace_max_interval(static_cast<uint32_t>(std::strtoul(gi, nullptr, 10)));
+            }
             const char* phase = NWII_CACHED_GETENV("NWIIU_VSYNC_PHASE");
             pacer_->set_phase_grace(phase && phase[0] == '1' && phase[1] == 0);
             if (!grace && !phase)

@@ -2,10 +2,12 @@
 #include "runtime/gx2_raster_state.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1389,6 +1391,39 @@ void test_deinstance_helpers() {
     test::require(!deinstance_fits(2, 1u << 20, 6), "vertex cap");
 }
 
+// wp11 (Yoshi particle sprites): a quad-list draw (mode 0x13, 4 corners) with numInstances = 3 and a
+// per-instance centre (src_sel W). De-instanced, every triangle of instance k uses only instance k's
+// centre, so each quad stays a small sprite; reading the instance stream per vertex (the old path)
+// gives one quad four different centres = a screen-wide shard.
+void test_deinstance_particle_quads() {
+    using namespace nwii::runtime::drawprep;
+    const uint32_t corners = 4, instances = 3;
+    const std::vector<uint8_t> corner{0, 0, 1, 0, 1, 1, 0, 1};               // pitch 2: unit square
+    const std::vector<uint8_t> centre{10, 10, 50, 90, 200, 20};              // pitch 2: 3 particles
+    std::vector<uint32_t> idx{0, 1, 2, 0, 2, 3};                             // one quad as 2 triangles
+    const auto c = repeat_stream(corner, instances);
+    const auto p = spread_instance_stream(centre, 2, instances, corners);
+    repeat_indices(idx, corners, instances);
+    test::require(idx.size() == 18 && c.size() == p.size(), "3 quads, one vertex per corner per instance");
+    for (size_t t = 0; t < idx.size(); t += 3) {
+        int lo_x = 255, hi_x = 0, lo_y = 255, hi_y = 0;
+        const uint32_t k = idx[t] / corners;
+        for (size_t j = 0; j < 3; ++j) {
+            const uint32_t v = idx[t + j];
+            test::require(v / corners == k, "a triangle never mixes instances");
+            const int x = p[v * 2] + c[v * 2], y = p[v * 2 + 1] + c[v * 2 + 1];
+            lo_x = std::min(lo_x, x); hi_x = std::max(hi_x, x);
+            lo_y = std::min(lo_y, y); hi_y = std::max(hi_y, y);
+        }
+        test::require(hi_x - lo_x <= 1 && hi_y - lo_y <= 1 && lo_x == centre[k * 2] && lo_y == centre[k * 2 + 1],
+                      "each sprite triangle spans one unit square at its own particle centre");
+    }
+    // The broken read (instance stream indexed by vertex): corners 0..2 of quad 0 land on 3 particles.
+    int span = 0;
+    for (uint32_t v = 0; v < 3; ++v) span = std::max(span, std::abs(int(centre[v * 2]) - int(centre[0])));
+    test::require(span > 100, "per-vertex read of the instance stream stretches the quad (shard)");
+}
+
 int main() {
     test::require(!software_triangle_candidate(true, 16, 4, 681) &&
                   !software_triangle_candidate(false, 32, 4, 3) &&
@@ -1404,6 +1439,7 @@ int main() {
     test_content_memo_get();
     test_content_memo_get_shared();
     test_deinstance_helpers();
+    test_deinstance_particle_quads();
     test_stream_cache_view();
     test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
