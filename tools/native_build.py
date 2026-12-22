@@ -512,6 +512,7 @@ export WII_RECOMP_TITLE_DATA="$data/title-data" WII_RECOMP_CACHE="$data/native-c
 export WII_RECOMP_GAPS="$data/gaps.txt" WII_RECOMP_REMOTE_SLOTS="$data/remotes.txt"
 export WII_RECOMP_CONTROLLERS="$data/controllers.ini" WII_RECOMP_CERTIFICATES="$data/certificates"
 export WII_RECOMP_SHOP_SERVER=off
+mkdir -p "$WII_RECOMP_CACHE" "$WII_RECOMP_SHADER_CACHE"
 export VK_ICD_FILENAMES="@BREW@/etc/vulkan/icd.d/MoltenVK_icd.json"
 if [[ -f "$bin/../Resources/controls.ini" && ! -e "$WII_RECOMP_CONTROLLERS" ]]; then
     cp -n "$bin/../Resources/controls.ini" "$WII_RECOMP_CONTROLLERS"

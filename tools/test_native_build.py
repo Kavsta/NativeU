@@ -25,6 +25,12 @@ class NativeBuildTest(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+    def test_wii_launcher_creates_cache_dirs(self):
+        # The launcher must create the native-code and shader cache folders before the runtime opens them.
+        mk = build.LAUNCH.index('mkdir -p "$WII_RECOMP_CACHE" "$WII_RECOMP_SHADER_CACHE"')
+        self.assertGreater(mk, build.LAUNCH.index('WII_RECOMP_CACHE='))
+        self.assertLess(mk, build.LAUNCH.index('exec "$bin/wii-recomp"'))
+
     def test_wii_containers(self):
         for name, data in [
             ("test.RVZ", b"RVZ\x01".ljust(112, b"\0") + build.WII_MAGIC),
