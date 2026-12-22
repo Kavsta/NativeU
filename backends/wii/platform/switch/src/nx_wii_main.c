@@ -3,7 +3,7 @@
 //
 // Everything lives in NX_WII_ROOT on the SD card:
 //   env.txt      KEY=VALUE lines, set before the console starts (# starts a comment)
-//   disc/        the extracted disc: sys/ (main.dol, boot.bin, fst.bin, ...) and files/,
+//   disc/        the extracted disc: sys/ (main.dol, boot.bin, fst.bin, ...), files/ and disc/,
 //                as recomp/tools/extract_disc.py writes it from the owner's own image
 //   log.txt      everything the console prints
 //   saves/, shader-cache/, title-data/, gaps.txt, controllers.ini   as beside the Mac program
@@ -63,7 +63,7 @@ int main(int count, char **arguments) {
   set_defaults();
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   const char *disc = getenv("NX_WII_DISC");
-  if (!disc) disc = NX_WII_ROOT "/disc";
+  if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   struct stat info;
   if (stat(disc, &info)) {
     nx_wii_log("stop: no disc at %s (extract your own disc there: see env.txt notes)", disc);
