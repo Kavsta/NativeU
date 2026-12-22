@@ -55,6 +55,14 @@ public:
     bool has_thread(uint32_t address) const;
     void set_thread_affinity(uint32_t thread_address, uint8_t affinity);
     void resume_thread(uint32_t thread_address);
+    // OSRunThread on a default thread whose previous run ended (Cemu: a
+    // MORIBUND thread goes back to NONE): make it runnable again. Returns
+    // false unless the thread is moribund and not being waited on.
+    bool revive_thread(uint32_t thread_address);
+    // True when the thread is runnable but not running: not waiting, not
+    // asleep, not the current thread. Used where another core would already
+    // have run it to its end on hardware.
+    bool runnable_elsewhere(uint32_t thread_address) const;
     // tphd-hle: OSSuspendThread / OSSetThreadPriority / OSCancelThread /
     // OSCheckActiveThreads support. suspend_thread takes a ready or running
     // thread out of dispatch (resume_thread brings it back) and returns true;

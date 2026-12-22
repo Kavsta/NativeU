@@ -1415,6 +1415,21 @@ void test_texture_invalidate_ranges_and_recheck_flag() {
                       ranges[0].second == 0x200 &&
                       !runtime.gx2().take_texture_recheck(),
                   "ranged TEXTURE invalidate is recorded as a range");
+
+    // An unmapped range (null image pointer) is a no-op, not a fault.
+    {
+        CPUContext cpu;
+        cpu.pc = kInvalidateImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0x42;
+        cpu.gpr[4] = 0;
+        cpu.gpr[5] = 0x3C000;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "unmapped-range invalidate returns");
+        test::require(runtime.gx2().take_texture_invalidates().empty() &&
+                          !runtime.gx2().take_texture_recheck(),
+                      "unmapped-range invalidate records nothing");
+    }
 }
 
 void test_invalidate_none_mode_skips_validation() {
@@ -1440,7 +1455,7 @@ void test_invalidate_none_mode_skips_validation() {
                   "GX2Invalidate with mode NONE returns without touching state");
 }
 
-void test_invalidate_unmapped_buffer_faults_atomically() {
+void test_invalidate_unmapped_buffer_is_noop() {
     auto image = make_image();
     image.imports.emplace(
         kInvalidateImport,
@@ -1458,12 +1473,11 @@ void test_invalidate_unmapped_buffer_faults_atomically() {
     cpu.gpr[5] = 0x270;
     const auto stop = executor.run(cpu, 1);
 
-    test::require(stop.category == StopCategory::guest_fault &&
-                      stop.fault_access == MemoryAccess::read &&
-                      stop.fault_address == kInvalBuffer &&
-                      stop.fault_width == 0x270 &&
+    // Hardware and Cemu only sync caches for the range: an unmapped range
+    // is a no-op and leaves the GX2 state untouched.
+    test::require(stop.category == StopCategory::instruction_budget &&
                       runtime.gx2().state() == before,
-                  "GX2Invalidate faults on unmapped buffer before state change");
+                  "GX2Invalidate of an unmapped buffer is a no-op");
 }
 
 void test_calc_fetch_shader_size_matches_latte_formula() {
@@ -3924,6 +3938,50 @@ void test_copy_surface_bc1_linear_special_to_tiled() {
     }
 }
 
+// A multisampled source that is not GPU-resident has no guest-memory content
+// to resolve: GX2CopySurface returns without touching the destination.
+void test_copy_surface_msaa_source_is_skipped() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x174, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(
+        kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+    for (const auto [surface, pixels, aa] :
+         std::array{std::array<uint32_t, 3>{kSurface, kCopySource, 1},
+                    std::array<uint32_t, 3>{destination_surface, kCopyDestination, 0}}) {
+        image.memory.write32(surface + 0x00, 1, 0);
+        image.memory.write32(surface + 0x04, 8, 0);
+        image.memory.write32(surface + 0x08, 8, 0);
+        image.memory.write32(surface + 0x0C, 1, 0);
+        image.memory.write32(surface + 0x10, 1, 0);
+        image.memory.write32(surface + 0x14, 0x1A, 0);
+        image.memory.write32(surface + 0x18, aa, 0);
+        image.memory.write32(surface + 0x1C, 1, 0);
+        image.memory.write32(surface + 0x20, 0x100, 0);
+        image.memory.write32(surface + 0x24, pixels, 0);
+        image.memory.write32(surface + 0x30, 2, 0);
+        image.memory.write32(surface + 0x3C, 8, 0);
+    }
+    image.memory.write32(kCopySource, 0x11223344, 0);
+    image.memory.write32(kCopyDestination, 0x55667788, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      image.memory.read32(kCopyDestination, 0) == 0x55667788,
+                  "GX2CopySurface skips a non-resident multisampled source");
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -5097,6 +5155,42 @@ void test_init_color_buffer_regs_supports_rgba8() {
         "GX2InitColorBufferRegs derives registers for RGBA8");
 }
 
+// Multisampled 1280x720 RGBA8 2X target: registers stay per-pixel (pitch
+// 1280, 720 rows); only the image size carries the sample count.
+void test_init_color_buffer_regs_msaa_2x() {
+    auto image = make_image();
+    image.memory.map(kColorBuffer, 0x9C, {true, true, false});
+    image.imports.emplace(
+        kInitColorBufferImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2InitColorBufferRegs"});
+    image.memory.write32(kColorBuffer + 0x00, 1, 0);
+    image.memory.write32(kColorBuffer + 0x04, 1280, 0);
+    image.memory.write32(kColorBuffer + 0x08, 720, 0);
+    image.memory.write32(kColorBuffer + 0x0C, 1, 0);
+    image.memory.write32(kColorBuffer + 0x10, 1, 0);
+    image.memory.write32(kColorBuffer + 0x14, 0x1A, 0);
+    image.memory.write32(kColorBuffer + 0x18, 1, 0);
+    image.memory.write32(kColorBuffer + 0x1C, 0x80000003u, 0);
+    image.memory.write32(kColorBuffer + 0x30, 4, 0);
+    image.memory.write32(kColorBuffer + 0x34, 0xD0000, 0);
+    image.memory.write32(kColorBuffer + 0x7C, 1, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kInitColorBufferImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kColorBuffer;
+    const auto stop = executor.run(cpu, 1);
+    test::require(
+        stop.category == StopCategory::instruction_budget &&
+            image.memory.read32(kColorBuffer + 0x88, 0) ==
+                ((1280u / 8u - 1u) | ((1280u * 720u / 64u - 1u) << 10)) &&
+            image.memory.read32(kColorBuffer + 0x8C, 0) == 0x08000468,
+        "GX2InitColorBufferRegs sizes a 2X target per pixel");
+}
+
 void test_set_color_buffer_regs_tracks_bound_target() {
     auto image = make_image();
     image.memory.map(kColorBuffer, 0x9C, {true, true, false});
@@ -5391,7 +5485,7 @@ int main() {
     test_invalidate_records_aligned_range();
     test_texture_invalidate_ranges_and_recheck_flag();
     test_invalidate_none_mode_skips_validation();
-    test_invalidate_unmapped_buffer_faults_atomically();
+    test_invalidate_unmapped_buffer_is_noop();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
     test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
@@ -5419,6 +5513,7 @@ int main() {
     test_depth_copy_captures_temporary_descriptors();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
+    test_copy_surface_msaa_source_is_skipped();
     test_copy_surface_bc1_linear_special_to_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();
@@ -5477,6 +5572,7 @@ int main() {
     test_init_color_buffer_regs_uses_selected_mip_layout();
     test_init_color_buffer_regs_writes_reached_latte_words();
     test_init_color_buffer_regs_supports_rgba8();
+    test_init_color_buffer_regs_msaa_2x();
     test_set_color_buffer_regs_tracks_bound_target();
     test_gpu_cycle_queries_return_retirable_values();
     test_wait_for_vsync_completes_host_frame_interval();

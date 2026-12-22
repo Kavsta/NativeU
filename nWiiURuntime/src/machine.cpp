@@ -234,6 +234,29 @@ void Machine::resume_thread(uint32_t thread_address) {
     }
 }
 
+bool Machine::revive_thread(uint32_t thread_address) {
+    if (!has_thread(thread_address)) {
+        return false;
+    }
+    auto& target = thread(thread_address);
+    if (target.state != ThreadState::moribund || current_ == &target) {
+        return false;
+    }
+    target.state = ThreadState::suspended;
+    target.sleeping = false;
+    target.wait_object = 0;
+    return true;
+}
+
+bool Machine::runnable_elsewhere(uint32_t thread_address) const {
+    if (!has_thread(thread_address)) {
+        return false;
+    }
+    const Thread& target = *live_threads_.at(thread_address);
+    return target.state == ThreadState::ready && !target.sleeping &&
+           target.wait_object == 0 && current_ != &target;
+}
+
 bool Machine::suspend_thread(uint32_t thread_address) {
     auto& target = thread(thread_address);
     if (target.state != ThreadState::ready &&

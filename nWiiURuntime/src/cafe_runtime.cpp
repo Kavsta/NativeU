@@ -361,7 +361,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
     register_handler(
-        "sndcore2", "AXInitWithParams",
+        "snd_core", "AXInitWithParams",
         [this, init_audio](CPUContext& cpu, GuestMemory& memory) {
             constexpr int32_t kInitInvalidRenderer = -2;
             constexpr int32_t kInitInvalidFrameSize = -3;
@@ -546,7 +546,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXVoiceIsProtected",
+        "snd_core", "AXVoiceIsProtected",
         [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = ax_voice(cpu.gpr[3]).protected_state;
             return HleAction::return_to_lr;
@@ -600,7 +600,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXCheckVoiceOffsets",
+        "snd_core", "AXCheckVoiceOffsets",
         [](CPUContext& cpu, GuestMemory& memory) {
             memory.validate_range(cpu.gpr[3], 0x14, cpu.pc,
                                   MemoryAccess::read);

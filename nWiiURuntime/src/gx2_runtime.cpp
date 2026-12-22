@@ -1281,6 +1281,20 @@ void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
                      destination_swizzle, destination_pitch);
     }
 
+    // A multisampled surface that is not GPU-resident (the renderer copies
+    // resident ones on the GPU before reaching here) holds nothing the
+    // renderer drew: it draws AA targets single-sampled on the host. There is
+    // no meaningful guest-memory resolve/copy, so skip it instead of faulting.
+    if (source_aa != 0 || destination_aa != 0) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
+            std::fprintf(stderr,
+                         "GX2-COPYSURFACE skipped: multisampled guest copy "
+                         "src=%08X aa=%u dst=%08X aa=%u\n",
+                         source, source_aa, destination, destination_aa);
+        }
+        return;
+    }
     const auto supported_mode = supported_surface_mode;
     if (args[0] != 0 || args[1] != 0 || args[2] != 0 ||
         args[3] != 0 || bytes_per_element == 0 ||
@@ -1845,7 +1859,25 @@ void init_sampler_border_type(GuestMemory& memory, CPUContext& cpu) {
     write_be32(memory, sampler + 0x00, word0, pc);
 }
 
-Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
+// GX2Init attribute value for id, or nullopt (list ends at id 0).
+std::optional<uint32_t> init_attribute(GuestMemory& memory, uint32_t attributes,
+                                       uint32_t wanted, uint32_t pc) {
+    for (uint32_t cursor = attributes; cursor != 0; cursor += 8) {
+        const auto id = memory.read32(cursor, pc);
+        if (id == 0) {
+            break;
+        }
+        if (id == wanted) {
+            return memory.read32(cursor + 4, pc);
+        }
+    }
+    return std::nullopt;
+}
+
+// fallback_pool: command buffer pool allocated for a list without
+// GX2_INIT_CMD_BUF_BASE (Cemu GX2Init_commandBufferPool).
+Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc,
+                    uint32_t fallback_pool = 0) {
     Gx2State pending;
     pending.command_buffer_size = kDefaultCommandBufferSize;
     pending.app_io_stack_size = kDefaultAppIoStackSize;
@@ -1884,6 +1916,9 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
         cursor += 8;
     }
 
+    if (pending.command_buffer_base == 0) {
+        pending.command_buffer_base = fallback_pool;
+    }
     if (pending.command_buffer_size < kMinimumCommandBufferSize) {
         pending.command_buffer_size = kMinimumCommandBufferSize;
     }
@@ -4223,7 +4258,28 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2Init", [this](CPUContext& cpu, GuestMemory&) {
-            auto pending = parse_init(memory_, cpu.gpr[3], cpu.pc);
+            const uint32_t attributes = cpu.gpr[3];
+            const auto base = init_attribute(memory_, attributes, 1, cpu.pc);
+            if ((!base || *base == 0) && machine_ != nullptr) {
+                // No pool given: coreinit allocates 4 MB (or the given size)
+                // from the default heap, 0x100 aligned (Cemu GX2_Command.cpp).
+                const auto size = init_attribute(memory_, attributes, 2, cpu.pc);
+                // parse_init raises a small size to the minimum; allocate that much.
+                const uint32_t pool_size = std::max(
+                    size && *size != 0 ? *size : kDefaultCommandBufferSize,
+                    kMinimumCommandBufferSize);
+                return machine_->coreinit().allocate_default_heap(
+                    cpu, pool_size, 0x100,
+                    [this, attributes, pool_size](CPUContext& caller, uint32_t pool) {
+                        if (pool == 0) {
+                            throw GuestFault("GX2 command buffer pool allocation failed",
+                                             attributes, pool_size, caller.pc,
+                                             MemoryAccess::write);
+                        }
+                        state_ = parse_init(memory_, attributes, caller.pc, pool);
+                    });
+            }
+            auto pending = parse_init(memory_, attributes, cpu.pc);
             state_ = pending;
             return HleAction::return_to_lr;
         });
@@ -5471,8 +5527,15 @@ runtime.register_handler(
             // request validates only the exact range the guest asked to be
             // made coherent (0x100 alignment is an internal cache detail).
             if (size != 0xFFFFFFFFu && size != 0) {
-                memory_.validate_range(buffer, size, cpu.pc,
-                                       MemoryAccess::read);
+                // The GPU only syncs caches for the range; hardware (and Cemu)
+                // accept a range that is not mapped, e.g. a texture whose
+                // image pointer is still null. Nothing to make coherent then.
+                try {
+                    memory_.validate_range(buffer, size, cpu.pc,
+                                           MemoryAccess::read);
+                } catch (const GuestFault&) {
+                    return HleAction::return_to_lr;
+                }
             }
             const uint32_t aligned = (size == 0xFFFFFFFFu)
                                          ? size
@@ -5924,7 +5987,9 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (depth_format == 0 || surface.aa != 0 || view_mip != 0 ||
+            // Multisampled targets keep per-pixel register sizes: the sample
+            // count only scales the image size (AddrLib numSamples).
+            if (depth_format == 0 || surface.aa > 3 || view_mip != 0 ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
                                  address, kDepthBufferSize, cpu.pc,
@@ -5940,7 +6005,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                bytes_per_element;
+                bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 depth buffer layout",
@@ -6101,7 +6166,7 @@ runtime.register_handler(
             case 3: slices = std::max(6u, surface.depth); break;
             default: slices = 0; break;
             }
-            if (!format || surface.aa != 0 ||
+            if (!format || surface.aa > 3 ||
                 view_mip >= std::max(surface.mip_levels, 1u) ||
                 num_slices == 0 || slices == 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",
@@ -6136,7 +6201,7 @@ runtime.register_handler(
             }
             const uint64_t height_denominator =
                 static_cast<uint64_t>(layout->pitch) * slices *
-                format->bytes_per_element;
+                format->bytes_per_element * (1u << surface.aa);
             if (height_denominator == 0 ||
                 layout->image_size % height_denominator != 0) {
                 throw GuestFault("unsupported GX2 color buffer layout",

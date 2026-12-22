@@ -196,7 +196,19 @@ void test_boot_setup_and_offline_stubs() {
 }
 } // namespace
 
+// snd_core and sndcore2 are the same library to a title: handlers first
+// written for sndcore2 imports serve snd_core imports too.
+void test_snd_core_aliases() {
+    Rig rig({{"snd_core", "AXCheckVoiceOffsets"}, {"sndcore2", "AXCheckVoiceOffsets"},
+             {"snd_core", "AXVoiceIsProtected"}});
+    rig.call("snd_core", "AXCheckVoiceOffsets", {kData});
+    test::require(rig.r3() == 1, "snd_core AXCheckVoiceOffsets");
+    rig.call("sndcore2", "AXCheckVoiceOffsets", {kData});
+    test::require(rig.r3() == 1, "sndcore2 AXCheckVoiceOffsets");
+}
+
 int main() {
+    test_snd_core_aliases();
     test_snd_user_fx();
     test_boot_setup_and_offline_stubs();
     return 0;

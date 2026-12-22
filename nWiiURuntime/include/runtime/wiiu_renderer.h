@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/window_placement.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -147,6 +148,8 @@ public:
             throw std::runtime_error("Desktop-only presentation unavailable");
         }
 #endif
+        // NWIIU_WINDOW_SCREEN/PERCENT/FULLSCREEN/TOP (window_placement.h).
+        window_placement::apply_from_env(window_, 1280, 720);
         play_activity_.begin();
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
