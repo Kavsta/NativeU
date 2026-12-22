@@ -2,6 +2,7 @@
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
 #include "runtime/exec_profile.h"
+#include "runtime/exec_counters.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
 #include "runtime/gx2_lean.h"
@@ -1411,12 +1412,14 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     while (cpu.running) {
         const uint64_t count = cpu.instruction_count;
         const uint32_t pc = cpu.pc;
+        auto& ec = execcount::local().exits;
+        // Exits that return to run_slice (slice end, no fit, unknown pc, bypass) are counted there once.
         if (count >= endpoint || (pc & 3) != 0) {
             return;
         }
         const auto* entry = aligned_native(native_pages_, pc);
         if (!entry) {
-            if (imports && lean_import_call(cpu)) continue;
+            if (imports && lean_import_call(cpu)) { ++ec[execcount::kImport]; continue; }
             return;
         }
         const auto& next = *entry;
@@ -1424,6 +1427,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
             bypass.cpu != nullptr) {
             return;
         }
+        ++ec[execcount::classify_arrival(pc, cpu.lr, cpu.ctr)];
         ++dispatches;
         cpu.current_instruction.reset();
         // The shard dispatcher's own entry tests for this block: a runtime
@@ -1487,6 +1491,7 @@ ExecutionSlice Executor::run_slice(
                                                   std::memory_order_relaxed);
             self.native_fallback_count_.fetch_add(fallbacks,
                                                   std::memory_order_relaxed);
+            execcount::flush_slice(thread, cpu.instruction_count - start_instructions, interp_steps);
             if (framecost::guest_census_on()) {
                 framecost::guest_census().add(
                     thread, {cpu.instruction_count - start_instructions,
@@ -1723,6 +1728,7 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr &&
             native->instruction_count <= slice_left + slice_slack_) {
             ++counts.dispatches;
+            ++execcount::local().exits[execcount::classify_arrival(cpu.pc, cpu.lr, cpu.ctr)];
             cpu.current_instruction.reset();
             // nxspeed: a block admitted by NWIIU_SLICE_SLACK gets an endpoint that covers exactly that block.
             // The plain generator's shard dispatcher re-tests `size > endpoint - count` and returned without
@@ -1815,6 +1821,7 @@ ExecutionSlice Executor::run_slice(
         }
         if (native != nullptr) {
             ++counts.fallbacks;
+            ++execcount::local().exits[slice_left == 0 ? execcount::kSliceEnd : execcount::kNoFit];
         }
 
         const ImportTarget* import_target = nullptr;
@@ -1871,6 +1878,7 @@ ExecutionSlice Executor::run_slice(
                 }
             } gate_scope{hle_gate_, cpu.pc, active_thread, (*import_target)};
             ++counts.hle_calls;
+            ++execcount::local().exits[execcount::kImport];
             framecost::census_hit(cpu.lr);  // NWIIU_IMPORT_CENSUS (off: one compare)
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
@@ -1956,6 +1964,7 @@ ExecutionSlice Executor::run_slice(
 
 
         ++counts.interp_steps;
+        ++execcount::local().exits[execcount::kOther];
         if (fallback_log::on()) fallback_log::step(cpu.pc, native != nullptr);  // nxperf
         try {
             step(cpu);

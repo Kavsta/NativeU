@@ -27,6 +27,9 @@ struct NxGpuStats {
     uint64_t cycle_allocs{0};  // transfer-buffer cycles that needed new memory (spares exhausted)
     // deko3d memory blocks come from the libnx (malloc) heap: reserved = blocks, live = allocated inside them.
     uint64_t image_reserved_mib{0}, image_live_mib{0}, buffer_reserved_mib{0}, buffer_live_mib{0};
+    // nxcount: deko3d commands recorded (every dkCmdBuf* record call), uniform bytes pushed (padded) and pushes,
+    // uniform-buffer binds recorded, graphics pipeline binds skipped by the shadow.
+    uint64_t dk_cmds{0}, uniform_bytes{0}, uniform_pushes{0}, ubo_binds{0}, pipeline_skips{0};
     uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};
 };
 

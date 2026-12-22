@@ -384,6 +384,10 @@ public:
         attach_clock_tie();
     }
     SwapPacer* swap_pacer() { return pacer_.get(); }
+    // nxcount: host time the guest spent in pacing sleeps (vsync/swap sleeps + idle jumps), ns since start.
+    int64_t pace_wait_ns_total() const {
+        return pace_sleep_ns_ + (clock_tie_ ? clock_tie_->idle_sleep_ns() : 0);
+    }
     void attach_event_callback(void* context, Gx2EventCallback callback) {
         event_context_ = context;
         event_callback_ = callback;

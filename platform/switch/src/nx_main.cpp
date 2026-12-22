@@ -12,7 +12,9 @@
 #include "runtime/pad_script.h"
 #include "runtime/wiiu_renderer.h"
 
+#include <array>
 #include "nx/bench.h"
+#include "runtime/exec_counters.h"
 #include "nx/nx_platform.h"
 #include "runtime/fallback_log.h"
 #include "runtime/frame_cost.h"
@@ -264,6 +266,10 @@ void run_title(void*) {
         uint64_t bench_fp = nx::bench::kFnvOffset, bench_last_swap = 0, bench_t_run = 0, bench_t_present = 0;
         uint64_t bench_start_tick = armGetSystemTick(), bench_last_exec = 0, bench_last_disp = 0, bench_last_fb = 0;
         uint64_t bench_last_draw_ns = runtime::framecost::draw_ns_monotonic().load();
+        int64_t bench_last_wait_ns = 0;
+        std::array<uint64_t, runtime::execcount::kExitCount> bench_last_exits{};
+        uint64_t bench_last_dk_cmds = 0, bench_last_ubytes = 0, bench_last_upush = 0, bench_last_ubind = 0,
+                 bench_last_draws_gpu = 0, bench_last_pskip = 0;
         const auto ticks_ms = [](uint64_t t) { return static_cast<double>(t) * 1000.0 / static_cast<double>(armGetSystemTickFreq()); };
         if (bench_tag != nullptr && bench_tag[0] != '\0' && bench_every > 0) {
             bench_file = std::fopen("sdmc:/nxport/bench.csv", "a");
@@ -302,6 +308,30 @@ void run_title(void*) {
                     bw.instructions = executed - bench_last_exec;
                     bw.dispatches = machine.executor().native_dispatch_count() - bench_last_disp;
                     bw.fallbacks = machine.executor().native_fallback_count() - bench_last_fb;
+                    {  // nxcount
+                        const int64_t wns = machine.cafe_runtime().gx2().pace_wait_ns_total();
+                        bw.wait_ms = static_cast<double>(wns - bench_last_wait_ns) / 1e6;
+                        bench_last_wait_ns = wns;
+                        auto& g = runtime::execcount::global();
+                        for (unsigned i = 0; i < 6; ++i) {
+                            const uint64_t v = g.exits[i].load(std::memory_order_relaxed);
+                            bw.exits[i] = v - bench_last_exits[i];
+                            bench_last_exits[i] = v;
+                        }
+                        {   // interp steps = the kOther bucket
+                            const uint64_t v = g.exits[runtime::execcount::kOther].load(std::memory_order_relaxed);
+                            bw.exits[6] = v - bench_last_exits[runtime::execcount::kOther];
+                            bench_last_exits[runtime::execcount::kOther] = v;
+                        }
+                        bw.threads = nx::bench::format_threads(g.threads.take(), bw.frames);
+                        const auto gs = nx_sdl_gpu_stats();
+                        bw.dk_cmds = gs.dk_cmds - bench_last_dk_cmds; bench_last_dk_cmds = gs.dk_cmds;
+                        bw.uniform_bytes = gs.uniform_bytes - bench_last_ubytes; bench_last_ubytes = gs.uniform_bytes;
+                        bw.uniform_pushes = gs.uniform_pushes - bench_last_upush; bench_last_upush = gs.uniform_pushes;
+                        bw.ubo_binds = gs.ubo_binds - bench_last_ubind; bench_last_ubind = gs.ubo_binds;
+                        bw.draws = gs.draws - bench_last_draws_gpu; bench_last_draws_gpu = gs.draws;
+                        bw.pipeline_skips = gs.pipeline_skips - bench_last_pskip; bench_last_pskip = gs.pipeline_skips;
+                    }
                     const std::string line = nx::bench::row(bench_tag, bw, bench_fp);
                     std::fprintf(bench_file, "%s\n", line.c_str());
                     std::fflush(bench_file);

@@ -23,6 +23,8 @@
 
 #include <SDL3/SDL.h>
 #include <deko3d.h>
+#define NX_DK_COUNT_MACROS
+#include "nx/dk_count.h"
 #include <switch.h>
 #include <sys/stat.h>
 
@@ -402,6 +404,7 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     u.addr = chunk.gpu() + cb->uniform_cursor;
     u.size = size;
     cb->uniform_cursor += size;
+    nwii::nx::dkcount::uniform_push(size);
     // nxpic (nx/uniform_bind.h): a push inside an open pass of its stage reaches the next draw/dispatch.
     const auto pass = cb->in_pass ? nwii::nx::ubo::Pass::render
                                   : cb->in_compute ? nwii::nx::ubo::Pass::compute : nwii::nx::ubo::Pass::none;
@@ -437,6 +440,14 @@ NxGpuStats nx_sdl_gpu_stats() {
     NX_LOCK;
     if (!g_device) return NxGpuStats{};
     NxGpuStats s = g_device->stats;
+    {
+        auto& c = nwii::nx::dkcount::counters();
+        s.dk_cmds = c.cmds.load(std::memory_order_relaxed);
+        s.uniform_bytes = c.uniform_bytes.load(std::memory_order_relaxed);
+        s.uniform_pushes = c.uniform_pushes.load(std::memory_order_relaxed);
+        s.ubo_binds = c.ubo_binds.load(std::memory_order_relaxed);
+        s.pipeline_skips = c.pipeline_skips.load(std::memory_order_relaxed);
+    }
     s.image_reserved_mib = g_device->images.reserved() >> 20;
     s.image_live_mib = g_device->images.live() >> 20;
     s.buffer_reserved_mib = g_device->buffers.reserved() >> 20;
@@ -1148,7 +1159,7 @@ void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
 void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipeline* p) {
     NX_LOCK;
     auto* cb = cb_of(pass);
-    if (cb->pipeline == p) return;  // shadow: same pipeline in this pass, all its state is already bound
+    if (cb->pipeline == p) { nwii::nx::dkcount::pipeline_skip(); return; }  // shadow: same pipeline in this pass, all its state is already bound
     cb->pipeline = p;
     const DkShader* shaders[2] = {&p->vs->shader, &p->fs->shader};
     dkCmdBufBindShaders(cb->cmd, DkStageFlag_GraphicsMask, shaders, 2);
