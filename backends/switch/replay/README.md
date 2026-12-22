@@ -11,13 +11,36 @@ c++ -std=c++20 -Wall -Wextra -Werror -O2 -pthread test.cpp -o /tmp/nativeu-repla
 /tmp/nativeu-replay-test
 ```
 
-For a second pass, use Clang with `-O1 -fsanitize=address,undefined -fno-sanitize-recover=all`. The fixture covers 10,000 signed and unsigned comparisons and register round trips, including unaligned buffers, short spans, wraparound, deferred references and exceptions. It uses synthetic data and a worker thread in place of a GPU. It cannot certify a target GPU fence or cache policy.
+For a second pass, use Clang with `-O1 -fsanitize=address,undefined -fno-sanitize-recover=all`. The fixture covers 10,000 signed and unsigned comparisons and register round trips, including unaligned buffers, short spans, wraparound, deferred references, stale snapshot invalidation and exceptions. It uses synthetic data and a worker thread in place of a GPU. It cannot certify a target GPU fence or cache policy.
 
 ## Reuse in another title
 
 * [PowerPC operations](powerpc.hpp) consume a CPU state with 32-bit pc, ctr, xer and gpr, plus eight CR fields. Decode only the supported no-link BO forms. Pass the current LR on a return. Keep the original instruction budget, fault PC, patches and scheduler exits. Before grouping a register transfer, check the entire live range using the [span planner contract](../../../docs/checked-span-groups.md). Fall back at the original instruction on any doubt.
 * [Memory observation](dependencies.hpp) takes ordered byte ranges from two logical roles. Use one instance per trace, serialize calls and reset at the same boundary in both builds. Each line counts once per conflicting access type per call. Masks track any earlier access in the window. Overwrites can overstate dependencies and omitted helpers can hide them. Never use this observer as a concurrency permission check.
 * [Surface ownership](surfaces.hpp) gives the producer two reusable pages. Fill every word, submit the GPU copy, then call submit with the deferred flag. Release all mutable spans on submission. Check the pending page after its fence and before the next submission, then call verified. For a synchronous submission finish and compare before submit(false). Call complete at shutdown. The caller must serialize state changes. Use while_in_flight only after flushing commands and only for independent CPU inputs. It attempts the finish callback even if CPU work fails. A failed fence invalidates the run.
+* [Immutable snapshots](snapshot_cache.hpp) keeps a bounded, two-way cache of byte copies keyed by source address and extent. The caller provides the mapping/watch check, content comparison and copy operation. The copy callback must be synchronous and must not retain a mutable alias to its destination. A changed entry is retired and causes a miss; collisions, limits and failed checks also use the caller's fallback. Entries are shared as const bytes. Serialize access and synchronize mapping changes with the complete check/copy call. Never treat a cache hit as a memory permission check.
+
+## Paired timing analysis
+
+[`tools/paired_runs.py`](../../../tools/paired_runs.py) extracts matched deltas from a CSV with `pair,condition,sample,value` columns. It rejects duplicate or incomplete samples and nonfinite values, then reports each pair's mean and median candidate-minus-control delta and a pair-level win/tie/loss count. It averages pair means equally. The tool reports arithmetic summaries only; it does not estimate significance or make a performance claim.
+
+For example, with a CSV named `paired.csv` containing the required columns:
+
+```sh
+python3 tools/paired_runs.py paired.csv --control baseline --candidate change
+```
+
+Run its synthetic tests with:
+
+```sh
+python3 -m unittest tools/test_paired_runs.py
+```
+
+The pair and sample keys are supplied by the caller. Use the same sample boundaries for both conditions and define pairs before inspecting the result. If the order matters, make each order a separate pair and report both.
+
+## Source audit
+
+The exact source scope and exclusions are recorded in the [Switch replay provenance review](../../../docs/switch-replay-provenance.md). The runtime stays opt-in: the new cache is not wired into the default generated code, and neither it nor the timing tool claims a speedup.
 
 ## Handheld findings through Stage 64
 

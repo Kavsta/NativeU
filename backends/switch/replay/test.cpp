@@ -1,6 +1,9 @@
 #include "dependencies.hpp"
 #include "powerpc.hpp"
+#include "snapshot_cache.hpp"
 #include "surfaces.hpp"
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <limits>
@@ -67,6 +70,54 @@ void access_trace() {
     assert(d.counts().raw == 1 && d.counts().accesses == 2 && !d.counts().war);
 }
 
+void snapshots() {
+    SnapshotCache cache(1, 8); // one two-way set, eight-byte budget
+    SnapshotCache::Snapshot a, again, rejected;
+    std::array<std::uint8_t, 4> memory{1, 2, 3, 4};
+    unsigned copies = 0;
+    auto safe = [] { return true; };
+    auto unchanged = [&](const auto& bytes) {
+        return std::equal(bytes.begin(), bytes.end(), memory.begin(), memory.end());
+    };
+    auto copy = [&](auto& bytes) { ++copies; std::copy(memory.begin(), memory.end(), bytes.begin()); return true; };
+    assert(cache.capture({0x1000, 4}, a, safe, unchanged, copy));
+    assert(a && *a == std::vector<std::uint8_t>({1, 2, 3, 4}) && copies == 1);
+    assert(cache.capture({0x1000, 4}, again, safe, unchanged, copy));
+    assert(again == a && copies == 1);
+
+    memory[0] = 9;
+    assert(!cache.capture({0x1000, 4}, rejected, safe, unchanged, copy));
+    assert(!rejected && *a == std::vector<std::uint8_t>({1, 2, 3, 4}));
+    assert(cache.capture({0x1000, 4}, a, safe, unchanged, copy));
+    assert(*a == std::vector<std::uint8_t>({9, 2, 3, 4}) && copies == 2);
+
+    unsigned comparisons = 0;
+    assert(!cache.capture({0x1000, 4}, rejected, [] { return false; },
+                          [&](const auto&) { ++comparisons; return true; }, copy));
+    assert(!rejected && comparisons == 0 && cache.counts().live_bytes == 0);
+
+    auto incomplete = [](auto& bytes) { bytes[0] = 7; return false; };
+    assert(!cache.capture({0x2000, 4}, rejected, safe, [](const auto&) { return false; }, incomplete));
+    assert(!rejected);
+    assert(!cache.capture({0x3000, 5}, rejected, [] { return false; },
+                          [](const auto&) { return false; }, copy));
+    assert(!rejected);
+    const auto before = cache.counts();
+    assert(before.live_bytes == 0 && before.hit_bytes == 4 && before.filled_bytes == 8 &&
+           before.changed_bytes == 8 && before.bypassed_bytes == 9);
+    cache.clear();
+    assert(cache.counts().live_bytes == 0);
+
+    SnapshotCache collision(1, 16);
+    SnapshotCache::Snapshot x, y;
+    auto four = [](auto& bytes) { std::fill(bytes.begin(), bytes.end(), 4); return true; };
+    auto any = [](const auto&) { return true; };
+    assert(collision.capture({1, 4}, x, safe, any, four));
+    assert(collision.capture({2, 4}, y, safe, any, four));
+    assert(!collision.capture({3, 4}, rejected, safe, any, four));
+    assert(collision.counts().live_bytes == 8 && collision.counts().bypassed_bytes == 4);
+}
+
 void cpu() {
     struct State {
         std::uint32_t pc{}, ctr{}, xer{};
@@ -111,6 +162,7 @@ void cpu() {
 int main() {
     cpu();
     access_trace();
+    snapshots();
     surfaces();
-    std::puts("PASS CPU state, access history, surface ownership and fences");
+    std::puts("PASS CPU state, access history, snapshot cache, surface ownership and fences");
 }
