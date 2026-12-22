@@ -851,3 +851,8 @@ add_executable(draw_census_test tests/draw_census_test.cpp)
 target_link_libraries(draw_census_test PRIVATE nwiiu_runtime)
 target_include_directories(draw_census_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME draw_census_test COMMAND draw_census_test)
+
+add_executable(gx2_stream_out_test tests/gx2_stream_out_test.cpp)
+target_link_libraries(gx2_stream_out_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_stream_out_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_stream_out_test COMMAND gx2_stream_out_test)

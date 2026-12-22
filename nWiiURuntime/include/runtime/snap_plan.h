@@ -271,11 +271,13 @@ void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&&
     }
     for (uint32_t stage = 0; stage < 2; ++stage) {
         const auto& blocks = stage == 0 ? s.vertex_uniform_blocks : s.pixel_uniform_blocks;
+        const uint32_t fetch_vectors = latte_fetch_block_vectors(
+            static_cast<size_t>(std::popcount(use.fetch_blocks[stage])));
         for (uint32_t m = use.fetch_blocks[stage]; m != 0; m &= m - 1) {
             const uint32_t block = static_cast<uint32_t>(std::countr_zero(m));
             if (block >= blocks.size() || !blocks[block].valid) continue;
             const uint32_t words = std::min<uint32_t>(blocks[block].size / 4,
-                                                      kLatteFetchBlockVectors * 4);
+                                                      fetch_vectors * 4);
             if (words != 0) add(kSnapBlock, blocks[block].address, uint64_t{words} * 4);
         }
     }

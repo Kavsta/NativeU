@@ -24,6 +24,7 @@
 #include "runtime/resident_geometry.h"
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
+#include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
@@ -458,6 +459,12 @@ public:
             static_cast<void>(key);
             SDL_ReleaseGPUSampler(device_, sampler);
         }
+        for (const auto& [key, pipeline] : so_pipelines_) {
+            static_cast<void>(key);
+            SDL_ReleaseGPUComputePipeline(device_, pipeline);
+        }
+        if (so_in_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_in_);
+        if (so_out_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_out_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
     }
@@ -2114,6 +2121,104 @@ public:
         return pixels;
     }
 
+    // Stream-out (latte_shader.h translate_streamout_compute): runs the
+    // kernel over `vertex_count` vertices and returns the first `out_dwords`
+    // words of soOut. Synchronous (submit + fence wait): the caller writes the
+    // words to guest memory before the next draw reads them. `key` names the
+    // kernel (pipelines are cached by it). Throws on an SDL failure.
+    std::vector<uint32_t> run_stream_out(uint64_t key, const std::vector<uint32_t>& spirv,
+                                         std::span<const uint32_t> vs_uniforms,
+                                         std::span<const uint32_t, 12> params,
+                                         std::span<const uint8_t> input,
+                                         uint32_t vertex_count, uint32_t out_dwords) {
+        auto it = so_pipelines_.find(key);
+        if (it == so_pipelines_.end()) {
+            const bool metal = backend_ == msl::Backend::metal;
+            std::string text;
+            if (metal) text = msl::spirv_to_msl(spirv, msl::Stage::compute, 0);
+            SDL_GPUComputePipelineCreateInfo info{};
+            info.code_size = metal ? text.size() : spirv.size() * sizeof(uint32_t);
+            info.code = metal ? reinterpret_cast<const uint8_t*>(text.data())
+                              : reinterpret_cast<const uint8_t*>(spirv.data());
+            info.entrypoint = metal ? msl::kEntryPoint : "main";
+            info.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
+            info.num_readonly_storage_buffers = 1;
+            info.num_readwrite_storage_buffers = 1;
+            info.num_uniform_buffers = 2;
+            info.threadcount_x = kLatteStreamOutGroup;
+            info.threadcount_y = 1;
+            info.threadcount_z = 1;
+            auto* pipeline = SDL_CreateGPUComputePipeline(device_, &info);
+            if (pipeline == nullptr) {
+                throw std::runtime_error(std::string("SDL_CreateGPUComputePipeline: ") +
+                                         SDL_GetError());
+            }
+            it = so_pipelines_.emplace(key, pipeline).first;
+        }
+        const auto grow = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
+                              SDL_GPUBufferUsageFlags usage) {
+            if (buffer != nullptr && cap >= need) return;
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            cap = std::max<uint32_t>(need, 64u * 1024u);
+            SDL_GPUBufferCreateInfo bi{};
+            bi.usage = usage;
+            bi.size = cap;
+            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out");
+        };
+        const uint32_t in_bytes = std::max<uint32_t>(16u, static_cast<uint32_t>(input.size()));
+        const uint32_t out_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        grow(so_in_, so_in_cap_, in_bytes, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        grow(so_out_, so_out_cap_, out_bytes,
+             SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        auto* up = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, in_bytes);
+        auto* down = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, out_bytes);
+        struct Release {
+            SDL_GPUDevice* d; SDL_GPUTransferBuffer* a; SDL_GPUTransferBuffer* b;
+            ~Release() { SDL_ReleaseGPUTransferBuffer(d, a); SDL_ReleaseGPUTransferBuffer(d, b); }
+        } release{device_, up, down};
+        if (void* mapped = SDL_MapGPUTransferBuffer(device_, up, false)) {
+            std::memset(mapped, 0, in_bytes);
+            if (!input.empty()) std::memcpy(mapped, input.data(), input.size());
+            SDL_UnmapGPUTransferBuffer(device_, up);
+        } else {
+            fail("SDL_MapGPUTransferBuffer stream-out");
+        }
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTransferBufferLocation from{up, 0};
+        const SDL_GPUBufferRegion to{so_in_, 0, in_bytes};
+        SDL_UploadToGPUBuffer(copy, &from, &to, true);
+        SDL_EndGPUCopyPass(copy);
+        SDL_PushGPUComputeUniformData(command, 0, vs_uniforms.data(),
+                                      static_cast<uint32_t>(vs_uniforms.size_bytes()));
+        SDL_PushGPUComputeUniformData(command, 1, params.data(),
+                                      static_cast<uint32_t>(params.size_bytes()));
+        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, true, 0, 0, 0};
+        auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+        SDL_BindGPUComputePipeline(pass, it->second);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_, 1);
+        SDL_DispatchGPUCompute(pass, (vertex_count + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup,
+                               1, 1);
+        SDL_EndGPUComputePass(pass);
+        copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{down, 0};
+        SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out");
+        std::vector<uint32_t> out(out_dwords);
+        const void* mapped = SDL_MapGPUTransferBuffer(device_, down, false);
+        if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out download");
+        if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+        SDL_UnmapGPUTransferBuffer(device_, down);
+        return out;
+    }
+
     // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
     // borrowed MTLDevice / MTLCommandQueue and the current MTLTexture of a target.
     void* metal_device() const { return metal_device_; }
@@ -3427,6 +3532,11 @@ private:
     // cannot alias optimized and original entries in this device's PSO map.
     const bool optimize_fragments_;
     msl::Backend backend_{msl::Backend::vulkan};
+    std::unordered_map<uint64_t, SDL_GPUComputePipeline*> so_pipelines_;
+    SDL_GPUBuffer* so_in_{};
+    SDL_GPUBuffer* so_out_{};
+    uint32_t so_in_cap_{};
+    uint32_t so_out_cap_{};
     SDL_GPUDevice* device_{};
     void* metal_device_{};
     void* metal_queue_{};

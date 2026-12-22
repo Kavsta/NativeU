@@ -26,6 +26,8 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -252,6 +254,15 @@ private:
             bool ok = true;
             try {
                 job.fn();
+            } catch (const std::exception& error) {
+                ok = false;
+                // distinct failure reasons, first 24 (diag)
+                static std::mutex seen_m;
+                static std::set<std::string> seen;
+                std::lock_guard seen_lock(seen_m);
+                if (seen.size() < 24 && seen.insert(error.what()).second) {
+                    std::fprintf(stderr, "SHADER-ASYNC failed: %s\n", error.what());
+                }
             } catch (...) {
                 ok = false;
             }

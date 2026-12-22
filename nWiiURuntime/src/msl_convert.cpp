@@ -64,6 +64,13 @@ const char* backend_name(Backend b) {
 
 std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count) {
     std::vector<Binding> t;
+    if (stage == Stage::compute) {
+        t.push_back({2, 0, true, 0, 0, 0});
+        t.push_back({2, 1, true, 1, 0, 0});
+        t.push_back({0, 0, false, 2, 0, 0});
+        t.push_back({1, 0, false, 3, 0, 0});
+        return t;
+    }
     t.push_back({stage == Stage::vertex ? 1u : 3u, 0, true, 0, 0, 0});
     for (uint32_t i = 0; i < sampler_count; ++i) {
         t.push_back({2, i, false, 0, i, i});
@@ -602,8 +609,9 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
             opts, SPVC_COMPILER_OPTION_MSL_ENABLE_FRAG_DEPTH_BUILTIN, SPVC_FALSE);
     }
     spvc_compiler_install_compiler_options(comp, opts);
-    const auto model = stage == Stage::vertex ? SpvExecutionModelVertex
-                                              : SpvExecutionModelFragment;
+    const auto model = stage == Stage::vertex    ? SpvExecutionModelVertex
+                       : stage == Stage::compute ? SpvExecutionModelGLCompute
+                                                 : SpvExecutionModelFragment;
     for (const auto& b : binding_table(stage, sampler_count)) {
         spvc_msl_resource_binding rb;
         spvc_msl_resource_binding_init(&rb);
