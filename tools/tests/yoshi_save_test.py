@@ -214,5 +214,24 @@ class LocalSave(unittest.TestCase):
         self.assertTrue(all(lo <= i < hi or nodes <= i < nodes + Y.NCOURSES for i in range(len(raw)) if raw[i] != b[i]))
 
 
+class OutOfRangeCourseTest(unittest.TestCase):
+    def test_only_out_of_range_is_refused_and_leaves_buffer_untouched(self):
+        for bad in (55, 60, 99, -1):
+            b = Y.new_file()
+            before = bytes(b)
+            with self.assertRaises(Y.SaveError):
+                Y.edit(b, 0, clear=True, only=[bad])
+            self.assertEqual(bytes(b), before, bad)
+
+    def test_cli_unknown_course_name_is_a_clean_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = os.path.join(d, "in"), os.path.join(d, "out")
+            open(src, "wb").write(bytes(Y.new_file()))
+            for flag in ("--only", "--at"):
+                with self.assertRaises(Y.SaveError):
+                    Y.main(["edit", src, out, "--clear-all", flag, "W9-9"])
+            self.assertFalse(os.path.exists(out))
+
+
 if __name__ == "__main__":
     unittest.main()

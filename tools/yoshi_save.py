@@ -223,8 +223,11 @@ def edit(buf, slot=0, clear=False, collectibles=False, beads=None, events_seen=F
         open_nodes = clear or collectibles
     if not (clear or collectibles or beads is not None or events_seen or at is not None or open_nodes):
         return buf
-    ensure_courses(buf, slot)
     ids = range(NCOURSES) if only is None else sorted(set(only))
+    for i in ids:
+        if not 0 <= i < NCOURSES:  # the record / node-flag tables are NCOURSES long; beyond them is other save data
+            raise SaveError("course id %d out of range (0..%d)" % (i, NCOURSES - 1))
+    ensure_courses(buf, slot)
     for i in ids:
         r = rec_off(slot, i)
         if open_nodes:
@@ -294,11 +297,17 @@ def main(argv=None):
     only = None
     if a.only:
         names = {x["name"]: x["id"] for x in warp_list()}
-        only = [names[t] if t in names else int(t) for t in a.only.split(",")]
+        try:
+            only = [names[t] if t in names else int(t) for t in a.only.split(",")]
+        except ValueError:
+            raise SaveError("--only: unknown course in %r (use ids or names like W3-4, W1-S, W0-S)" % a.only)
     at = None
     if a.at:
         names = {x["name"]: x["id"] for x in warp_list()}
-        at = names[a.at] if a.at in names else int(a.at)
+        try:
+            at = names[a.at] if a.at in names else int(a.at)
+        except ValueError:
+            raise SaveError("--at: unknown course %r (use an id or a name like W6-3)" % a.at)
     if a.out == a.save:
         raise SaveError("refusing to overwrite the input; write a copy")
     edit(buf, a.slot, a.clear_all, a.collectibles, a.beads, a.events_seen, only, at)
