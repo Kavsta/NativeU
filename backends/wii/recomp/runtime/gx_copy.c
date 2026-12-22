@@ -263,6 +263,11 @@ static const uint8_t *encode(Copy *copy, const char *why) {
               copy->height, why, gx_frame_number());
     }
     read = ticket ? gx_backend->read_finish(ticket, &width, &height) : 0;
+    // A bounded backend ring may have recycled an old ticket. The copy still owns its texture.
+    if (!read && ticket) {
+      ticket = read_copy(copy);
+      if (ticket) read = gx_backend->read_finish(ticket, &width, &height);
+    }
   }
   if (!read || !width || !height) return 0;
   // The texture keeps the picture's full detail. Each texel takes the pixel at its middle,
@@ -302,6 +307,12 @@ static const uint8_t *encode(Copy *copy, const char *why) {
     }
   }
   CopyEncoding encoding = copy->encoding;
+  // The Metal texture already contains the vertical filter. Keep the guest state
+  // intact and bypass just this step when encoding its pixels into guest RAM.
+  if (!copy->from_depth && gx_backend->copy_filter) {
+    const uint8_t identity[7] = {0, 0, 21, 22, 21, 0, 0};
+    memcpy(encoding.filter, identity, sizeof identity);
+  }
   encoding.half = 0;
   encoding.stride = copy->row_bytes;
   // Read back at the copy's size, it's taken into the processor's own memory in one go
@@ -759,7 +770,7 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
     if (gx_backend->copy_filter) {
       const uint8_t *f = copy->encoding.filter;
       uint8_t weights[3] = {(uint8_t)(f[0] + f[1]), (uint8_t)(f[2] + f[3] + f[4]), (uint8_t)(f[5] + f[6])};
-      gx_backend->copy_filter(weights);
+      gx_backend->copy_filter(weights, copy->encoding.clamp_top, copy->encoding.clamp_bottom);
     }
     gx_backend->copy_color(copy->texture, &from, width, height, channels_for(control), half);
   }

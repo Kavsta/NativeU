@@ -43,7 +43,10 @@ static void choose_backend(void) {
 #else
   gx_backend = &gx_backend_metal;
 #endif
-  (void)wanted;
+  if (wanted && *wanted && strcmp(wanted, gx_backend->name)) {
+    fprintf(stderr, "stop: renderer %s unavailable in this replay build\n", wanted);
+    exit(10);
+  }
 }
 
 enum {

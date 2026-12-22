@@ -12,6 +12,9 @@ int gx_shows_held;
 // unless asked otherwise. OpenGL stays as a fallback for machines with no working Vulkan,
 // and as a second opinion: a picture wrong in both is wrong above the line.
 static const GxBackend *const backends[] = {
+#if defined(GX_WITH_METAL) && defined(GX_FIRST_METAL)
+  &gx_backend_metal,
+#endif
 #if defined(GX_WITH_OPENGL) && defined(GX_FIRST_OPENGL)
   &gx_backend_opengl,
 #endif
@@ -21,7 +24,7 @@ static const GxBackend *const backends[] = {
 #if defined(GX_WITH_OPENGL) && !defined(GX_FIRST_OPENGL)
   &gx_backend_opengl,
 #endif
-#ifdef GX_WITH_METAL
+#if defined(GX_WITH_METAL) && !defined(GX_FIRST_METAL)
   &gx_backend_metal,  // Apple's own API, WII_RECOMP_RENDERER=metal; see gx_metal.m.
 #endif
 };

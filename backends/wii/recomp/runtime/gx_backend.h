@@ -121,7 +121,7 @@ typedef struct {
   // game's row above, its own row and the row below (the chip's anti-aliasing and
   // deflicker filter). 0, 64, 0 is none. Where a backend has this, copies drawn as
   // textures keep the filter; otherwise it is left out and named as unsupported.
-  void (*copy_filter)(const uint8_t weights[3]);
+  void (*copy_filter)(const uint8_t weights[3], int clamp_top, int clamp_bottom);
 
   void (*present)(const GxRectangle *from);
   // A backend may hold a finished picture back until the screen's field is over. Then the

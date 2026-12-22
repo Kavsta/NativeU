@@ -55,6 +55,11 @@ class Played(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("clang") and shutil.which("make"), "needs clang and make")
 class CopiesInMemory(Played):
+    def test_vertical_filter_reaches_guest_ram_once(self):
+        half = bp_command(0x53, (16 << 12) | (16 << 18)) + bp_command(0x54, 0)
+        made = flat_quad(RED, 0, 0, 64, 64) + half + copy_picture(TARGET, COPY_R8, stride=8 * 32)
+        self.assertEqual(self.memory([made], TARGET, 64), bytes([100]) * 64)
+
     def test_rgb565_lands_as_its_bytes(self):
         made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(TARGET, COPY_RGB565)
         self.assertEqual(self.memory([made], TARGET, 64 * 64 * 2), bytes([0xc8, 0xe7]) * (64 * 64))

@@ -87,6 +87,7 @@ static int sampler_count;
 
 // Our own pipelines: clears by color and alpha writes, copies by target format.
 static id<MTLRenderPipelineState> clear_pipelines[4], copy_color_pipelines[3], copy_depth_pipelines[3], copy_filtered_pipeline;
+static int filter_top, filter_bottom;
 static uint8_t copy_weights[3] = {0, 64, 0};  // The vertical filter for color copies (copy_filter).
 static id<MTLSamplerState> nearest_clamp, linear_clamp;
 enum { TARGET_RGBA8, TARGET_R32F, TARGET_BGRA8 };
@@ -262,13 +263,13 @@ static const char own_source[] =
   "fragment float4 copy_color(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) { return t.sample(s, in.uv); }\n"
   // The copy filter: rows above, own and below, weighted in 64ths on 8-bit values and
   // rounded down, as the chip does it (gx_encode.c's gx_copy_texel); alpha unfiltered.
-  "struct Filter { float4 weights; };\n"
+  "struct Filter { float4 weights; float4 limits; };\n"
   "fragment float4 copy_filtered(Corner in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Filter& f [[buffer(0)]]) {\n"
   "  float2 row = float2(0.0, f.weights.w);\n"
   "  float4 own = t.sample(s, in.uv);\n"
-  "  float3 above = round(t.sample(s, in.uv - row).rgb * 255.0), below = round(t.sample(s, in.uv + row).rgb * 255.0);\n"
+  "  float3 above = round(t.sample(s, float2(in.uv.x, max(f.limits.x, in.uv.y - row.y))).rgb * 255.0), below = round(t.sample(s, float2(in.uv.x, min(f.limits.y, in.uv.y + row.y))).rgb * 255.0);\n"
   "  float3 sum = floor((above * f.weights.x + round(own.rgb * 255.0) * f.weights.y + below * f.weights.z) / 64.0);\n"
-  "  return float4(min(sum, 255.0) / 255.0, own.a);\n"
+  "  return float4(min(fmod(sum, 512.0), 255.0) / 255.0, own.a);\n"
   "}\n"
   "fragment float4 copy_depth(Corner in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
   "  float d = t.sample(s, in.uv);\n"
@@ -910,7 +911,10 @@ static void copy_pass_filtered(id<MTLTexture> from, MTLScissorRect source, id<MT
   id<MTLRenderCommandEncoder> e = [commands renderCommandEncoderWithDescriptor:pass];
   [e setRenderPipelineState:weights ? copy_filtered_pipeline : depth ? copy_depth_pipelines[format] : copy_color_pipelines[format]];
   if (weights) {
-    float filter[4] = {weights[0], weights[1], weights[2], (float)EFB_SCALE / (float)from.height};  // One of the game's rows.
+    float step = (smooth ? 2.f : 1.f) * EFB_SCALE / (float)from.height;
+    float lo = filter_top ? source.y / (float)from.height : 0.f;
+    float hi = filter_bottom ? (source.y + source.height) / (float)from.height : 1.f;
+    float filter[8] = {weights[0], weights[1], weights[2], step, lo + step * 0.5f, hi - step * 0.5f, 0, 0};
     [e setFragmentBytes:filter length:sizeof filter atIndex:0];
   }
   [e setViewport:(MTLViewport){target.x, target.y, target.width, target.height, 0, 1}];
@@ -927,7 +931,11 @@ static void copy_pass(id<MTLTexture> from, MTLScissorRect source, id<MTLTexture>
   copy_pass_filtered(from, source, to, target, depth, smooth, format, 0);
 }
 
-static void copy_filter(const uint8_t weights[3]) { memcpy(copy_weights, weights, sizeof copy_weights); }
+static void copy_filter(const uint8_t weights[3], int clamp_top, int clamp_bottom) {
+  memcpy(copy_weights, weights, sizeof copy_weights);
+  filter_top = clamp_top;
+  filter_bottom = clamp_bottom;
+}
 
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {
   if (width <= 0 || height <= 0) return;
@@ -1082,7 +1090,7 @@ static void bounding_box_get(int values[4]) {
 
 static id<MTLBuffer> picture_buffer;
 
-static void present(const GxRectangle *from) {
+static void present_frame(const GxRectangle *from) {
   end_pass();
   MTLScissorRect source = clip_to_efb(from);
   int wants_picture = (gx_metal_picture_sink || gx_shot_wanted()) && source.width && source.height;
@@ -1120,6 +1128,10 @@ static void present(const GxRectangle *from) {
     if (gx_metal_picture_sink) gx_metal_picture_sink(picture_buffer.contents, (int)source.width, (int)source.height);
     if (gx_shot_wanted()) gx_shot_write(picture_buffer.contents, (int)source.width, (int)source.height);
   }
+}
+
+static void present(const GxRectangle *from) {
+  @autoreleasepool { present_frame(from); }
 }
 
 const GxBackend gx_backend_metal = {

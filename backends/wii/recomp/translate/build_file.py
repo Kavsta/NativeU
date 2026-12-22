@@ -98,7 +98,8 @@ def sdl3_flags():
     install = "brew install sdl3" if sys.platform == "darwin" else "recomp/tools/sdl3_setup.sh"
     sys.exit(f"stop: SDL3 isn't installed, and the console reads controllers through it. Install it with {install}.")
 VULKAN_LIBRARIES = ["vulkan", SHADERC]
-METAL_LIBRARIES = [SHADERC, "spirv-cross-c", "spirv-cross-msl"]
+METAL_LIBRARIES = [SHADERC, *(flag[2:] for flag in SPIRV_CROSS.split())]
+METAL_HEADERS = ("shaderc/shaderc.h", "spirv_cross/spirv_cross_c.h")
 
 
 def has_library(name):
@@ -109,7 +110,9 @@ def has_library(name):
 
 def default_backends(platform):
     wanted = platform["default"]
-    if "metal" in wanted and any(not has_library(name) for name in METAL_LIBRARIES):
+    if "metal" in wanted and (any(not has_library(name) for name in METAL_LIBRARIES) or
+                              any(not any((Path(folder).parent / "include" / header).is_file()
+                                          for folder in LIBRARY_FOLDERS) for header in METAL_HEADERS)):
         print("leaving Metal out, as shaderc or spirv-cross isn't installed")
         wanted = [backend for backend in wanted if backend != "metal"]
     missing = [name for name in VULKAN_LIBRARIES if not has_library(name)]
