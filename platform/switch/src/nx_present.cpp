@@ -28,13 +28,34 @@ struct Presenter::Impl {
     DkMemBlock staging{};
     DkMemBlock readback{};
     int last_slot{-1};
+    // nxpresent: shared mode (device + queue belong to the SDL_GPU shim). One command buffer per swapchain slot:
+    // acquiring slot i means its previous copy finished, so its commands can be rewritten without a fence.
+    bool shared{false};
+    DkMemBlock slot_cmd_block{};
+    DkCmdBuf slot_cmd[kSlots]{};
+    DkCmdBuf rb_cmd{};
 };
+
+static void build_swapchain(Presenter::Impl& s, bool shared);
 
 Presenter::Presenter() : impl_(new Impl) {
     auto& s = *impl_;
     DkDeviceMaker device_maker;
     dkDeviceMakerDefaults(&device_maker);
     s.device = dkDeviceCreate(&device_maker);
+    build_swapchain(s, false);
+}
+
+Presenter::Presenter(void* dk_device, void* dk_queue) : impl_(new Impl) {
+    auto& s = *impl_;
+    s.shared = true;
+    s.device = static_cast<DkDevice>(dk_device);
+    s.queue = static_cast<DkQueue>(dk_queue);
+    build_swapchain(s, true);
+}
+
+static void build_swapchain(Presenter::Impl& s, bool shared) {
+    constexpr uint32_t kWidth = Presenter::kWidth, kHeight = Presenter::kHeight;
 
     DkImageLayoutMaker layout_maker;
     dkImageLayoutMakerDefaults(&layout_maker, s.device);
@@ -68,9 +89,21 @@ Presenter::Presenter() : impl_(new Impl) {
     s.cmdbuf = dkCmdBufCreate(&cmdbuf_maker);
     dkCmdBufAddMemory(s.cmdbuf, s.cmd_block, 0, kCmdBytes);
 
+    if (shared) {
+        constexpr uint32_t kSlotCmd = 16 * 1024;
+        dkMemBlockMakerDefaults(&block_maker, s.device, align_up((kSlots + 1) * kSlotCmd, DK_MEMBLOCK_ALIGNMENT));
+        block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        s.slot_cmd_block = dkMemBlockCreate(&block_maker);
+        for (unsigned i = 0; i < kSlots + 1; ++i) {
+            DkCmdBuf& c = i < kSlots ? s.slot_cmd[i] : s.rb_cmd;
+            c = dkCmdBufCreate(&cmdbuf_maker);
+            dkCmdBufAddMemory(c, s.slot_cmd_block, i * kSlotCmd, kSlotCmd);
+        }
+    }
     dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
     block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     s.staging = dkMemBlockCreate(&block_maker);
+    if (shared) return;
 
     DkQueueMaker queue_maker;
     dkQueueMakerDefaults(&queue_maker, s.device);
@@ -80,6 +113,20 @@ Presenter::Presenter() : impl_(new Impl) {
 
 Presenter::~Presenter() {
     auto& s = *impl_;
+    if (s.shared) {
+        dkQueueWaitIdle(s.queue);
+        if (s.readback) dkMemBlockDestroy(s.readback);
+        for (auto c : s.slot_cmd) if (c) dkCmdBufDestroy(c);
+        if (s.rb_cmd) dkCmdBufDestroy(s.rb_cmd);
+        if (s.slot_cmd_block) dkMemBlockDestroy(s.slot_cmd_block);
+        dkMemBlockDestroy(s.staging);
+        dkCmdBufDestroy(s.cmdbuf);
+        dkMemBlockDestroy(s.cmd_block);
+        dkSwapchainDestroy(s.swapchain);
+        dkMemBlockDestroy(s.framebuffer_block);
+        delete impl_;
+        return;
+    }
     dkQueueWaitIdle(s.queue);
     dkQueueDestroy(s.queue);
     if (s.readback) dkMemBlockDestroy(s.readback);
@@ -104,14 +151,34 @@ int Presenter::present_rgba(const uint8_t* pixels, uint32_t width, uint32_t heig
         }
     }
     const int slot = dkQueueAcquireImage(s.queue, s.swapchain);
+    DkCmdBuf cmd = s.shared ? s.slot_cmd[slot] : s.cmdbuf;
+    if (s.shared) dkCmdBufClear(cmd);
     DkImageView view;
     dkImageViewDefaults(&view, &s.framebuffers[slot]);
     const DkCopyBuf source{dkMemBlockGetGpuAddr(s.staging), 0, 0};
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
-    dkCmdBufCopyBufferToImage(s.cmdbuf, &source, &view, &rect, 0);
-    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(s.cmdbuf));
+    dkCmdBufCopyBufferToImage(cmd, &source, &view, &rect, 0);
+    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(cmd));
     dkQueuePresentImage(s.queue, s.swapchain, slot);
-    dkCmdBufClear(s.cmdbuf);
+    if (!s.shared) dkCmdBufClear(s.cmdbuf);
+    s.last_slot = slot;
+    ++presents_;
+    return slot;
+}
+
+int Presenter::present_gpu_image(const void* dk_image) {
+    auto& s = *impl_;
+    const int slot = dkQueueAcquireImage(s.queue, s.swapchain);
+    DkCmdBuf c = s.slot_cmd[slot];
+    dkCmdBufClear(c);
+    dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    DkImageView src, dst;
+    dkImageViewDefaults(&src, static_cast<const DkImage*>(dk_image));
+    dkImageViewDefaults(&dst, &s.framebuffers[slot]);
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    dkCmdBufCopyImage(c, &src, &rect, &dst, &rect, 0);
+    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(c));
+    dkQueuePresentImage(s.queue, s.swapchain, slot);
     s.last_slot = slot;
     ++presents_;
     return slot;
@@ -130,10 +197,12 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
     dkImageViewDefaults(&view, &s.framebuffers[s.last_slot]);
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     const DkCopyBuf target{dkMemBlockGetGpuAddr(s.readback), 0, 0};
-    dkCmdBufCopyImageToBuffer(s.cmdbuf, &view, &rect, &target, 0);
-    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(s.cmdbuf));
+    DkCmdBuf rc = s.shared ? s.rb_cmd : s.cmdbuf;
+    if (s.shared) dkCmdBufBarrier(rc, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    dkCmdBufCopyImageToBuffer(rc, &view, &rect, &target, 0);
+    dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(rc));
     dkQueueWaitIdle(s.queue);
-    dkCmdBufClear(s.cmdbuf);
+    dkCmdBufClear(rc);
     dkMemBlockFlushCpuCache(s.readback, 0, kFrameBytes);
     const auto* bytes = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(s.readback));
     out.assign(bytes, bytes + kFrameBytes);

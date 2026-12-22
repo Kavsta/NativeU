@@ -134,6 +134,17 @@ public:
                     static_cast<long long>(g.textures), static_cast<unsigned long long>(g.submits),
                     static_cast<unsigned long long>(g.queue_errors), static_cast<unsigned long long>(g.dispatches));
         }
+        if (n % 60 == 0) {
+            uint64_t deferred = 0, flushed = 0, direct = 0, readbacks = 0;
+            nx_sdl_present_counts(&deferred, &flushed, &direct, &readbacks);
+            const auto g = nx_sdl_gpu_stats();
+            nx::log("nxpresent: present=%llu scan_deferred=%llu flushed=%llu direct_presents=%llu scan_readbacks=%llu "
+                    "gpu_downloads=%llu idle_waits=%llu",
+                    static_cast<unsigned long long>(n), static_cast<unsigned long long>(deferred),
+                    static_cast<unsigned long long>(flushed), static_cast<unsigned long long>(direct),
+                    static_cast<unsigned long long>(readbacks), static_cast<unsigned long long>(g.downloads),
+                    static_cast<unsigned long long>(g.idle_waits));
+        }
         // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
         if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
             runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {

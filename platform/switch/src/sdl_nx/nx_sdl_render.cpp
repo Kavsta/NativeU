@@ -2,6 +2,7 @@
 // SDL_Renderer only for the per-swap 2D composite (scan picture, loading card, overlays), a handful of calls
 // per frame; the guest's GX2 draws go through SDL_GPU (nx_sdl_gpu.cpp).
 #include "nx/nx_present.h"
+#include "nx/scan_defer.h"
 #include "nx/sdl_nx.h"
 #include "nx/soft_canvas.h"
 
@@ -26,6 +27,10 @@ struct NxTexture {
     bool linear{true};
     soft::Color mod{};
     SDL_PropertiesID props{0};
+    // nxpresent: GPU backing (lazy, created when the runtime asks for SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER). While
+    // gpu_live the GPU holds the content and `image` is stale (read it back first); a CPU write clears it.
+    SDL_GPUTexture* gpu{nullptr};
+    bool gpu_live{false};
 };
 
 struct SDL_Renderer {
@@ -43,6 +48,11 @@ struct SDL_Renderer {
     // picture after the per-swap black clear), which makes the clear dead. Same pixels either way.
     soft::Image* pending_clear{nullptr};
     soft::Color pending_color{};
+    // nxpresent (NWIIU_NX_GPU_PRESENT=1 + NWIIU_SCAN_DIRECT=1): the shared SDL_GPU device, and the scan copy that
+    // is still only recorded (scan_defer.h); SDL_RenderPresent hands a still-pending GPU texture to the swapchain.
+    SDL_GPUDevice* gpu_dev{nullptr};
+    nwii::nx::scandefer::Defer defer;
+    uint64_t readbacks{0};
 };
 
 namespace {
@@ -80,6 +90,41 @@ void flush_clear(SDL_Renderer* r) {
     }
 }
 
+// nxpresent: GPU -> CPU copy of a GPU-backed texture (the fallback when something other than the direct present
+// needs its pixels). One download + idle wait; counted in readbacks.
+void gpu_to_cpu(SDL_Renderer* r, NxTexture* x) {
+    if (!r || !r->gpu_dev || !x || !x->gpu || !x->gpu_live) return;
+    const Uint32 size = Uint32(x->image.w) * Uint32(x->image.h) * 4u;
+    SDL_GPUTransferBufferCreateInfo ti{};
+    ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+    ti.size = size;
+    SDL_GPUTransferBuffer* tb = SDL_CreateGPUTransferBuffer(r->gpu_dev, &ti);
+    SDL_GPUCommandBuffer* cb = SDL_AcquireGPUCommandBuffer(r->gpu_dev);
+    SDL_GPUCopyPass* pass = SDL_BeginGPUCopyPass(cb);
+    const SDL_GPUTextureRegion src{x->gpu, 0, 0, 0, 0, 0, Uint32(x->image.w), Uint32(x->image.h), 1};
+    const SDL_GPUTextureTransferInfo dst{tb, 0, Uint32(x->image.w), Uint32(x->image.h)};
+    SDL_DownloadFromGPUTexture(pass, &src, &dst);
+    SDL_EndGPUCopyPass(pass);
+    SDL_SubmitGPUCommandBuffer(cb);
+    SDL_WaitForGPUIdle(r->gpu_dev);
+    if (void* m = SDL_MapGPUTransferBuffer(r->gpu_dev, tb, false)) {
+        std::memcpy(x->image.px.data(), m, size);
+        SDL_UnmapGPUTransferBuffer(r->gpu_dev, tb);
+    }
+    SDL_ReleaseGPUTransferBuffer(r->gpu_dev, tb);
+    ++r->readbacks;
+}
+
+// Materialise a pending (deferred) scan copy onto the window before anything else reads or partly writes it.
+void flush_scan(SDL_Renderer* r) {
+    nwii::nx::scandefer::Pending p;
+    if (!r || !r->defer.take(p)) return;
+    auto* x = static_cast<NxTexture*>(const_cast<void*>(p.tex));
+    gpu_to_cpu(r, x);
+    flush_clear(r);
+    soft::draw_texture(r->window, x->image, p.s, p.d, p.linear, p.mod, p.mode, soft::Clip{0, 0, r->window.w, r->window.h});
+}
+
 soft::Clip clip_of(SDL_Renderer* r) {
     soft::Image& c = canvas(r);
     soft::Clip clip{0, 0, c.w, c.h};
@@ -108,12 +153,28 @@ uint64_t nx_sdl_presents() { return g_renderer ? g_renderer->presents : 0; }
 
 bool nx_sdl_read_back(std::vector<uint8_t>& out) {
     std::lock_guard lock(g_present_mutex);
+    if (!g_renderer) return false;
+    if (g_renderer->gpu_dev) {  // shared queue: serialise with the SDL_GPU shim
+        nx_gpu_lock();
+        const bool ok = g_renderer->presenter && g_renderer->presenter->read_back(out);
+        nx_gpu_unlock();
+        return ok;
+    }
     flush_clear(g_renderer);
-    return g_renderer && g_renderer->presenter && g_renderer->presenter->read_back(out);
+    return g_renderer->presenter && g_renderer->presenter->read_back(out);
+}
+
+void nx_sdl_present_counts(uint64_t* deferred, uint64_t* flushed, uint64_t* direct, uint64_t* readbacks) {
+    if (!g_renderer) return;
+    *deferred = g_renderer->defer.deferred();
+    *flushed = g_renderer->defer.flushed();
+    *direct = g_renderer->defer.direct_presents();
+    *readbacks = g_renderer->readbacks;
 }
 
 bool nx_sdl_window_pixels(std::vector<uint8_t>& out, int& w, int& h) {
     if (!g_renderer) return false;
+    flush_scan(g_renderer);
     flush_clear(g_renderer);
     out = g_renderer->window.px;
     w = g_renderer->window.w;
@@ -131,11 +192,22 @@ SDL_Renderer* SDL_CreateRenderer(SDL_Window*, const char*) {
     return r;
 }
 
-SDL_Renderer* SDL_CreateGPURenderer(SDL_GPUDevice*, SDL_Window*) {
-    SDL_SetError("nx: no GPU renderer (software composite)");
-    return nullptr;
+// nxpresent: with NWIIU_NX_GPU_PRESENT=1 the runtime's NWIIU_SCAN_DIRECT path gets a "GPU renderer": the same CPU
+// canvas composite, but scan textures can be GPU-backed and a whole-window scan copy is presented straight from
+// the GPU image. Without the word SDL says no and the runtime keeps the CPU copies.
+SDL_Renderer* SDL_CreateGPURenderer(SDL_GPUDevice* device, SDL_Window*) {
+    if (!nwii::nx::scandefer::enabled_from_env(std::getenv("NWIIU_NX_GPU_PRESENT")) || !device) {
+        SDL_SetError("nx: no GPU renderer (software composite)");
+        return nullptr;
+    }
+    if (g_renderer) return nullptr;
+    auto* r = new SDL_Renderer;
+    r->window.resize(1280, 720);
+    r->gpu_dev = device;
+    g_renderer = r;
+    return r;
 }
-SDL_GPUDevice* SDL_GetGPURendererDevice(SDL_Renderer*) { return nullptr; }
+SDL_GPUDevice* SDL_GetGPURendererDevice(SDL_Renderer* r) { return r ? r->gpu_dev : nullptr; }
 void SDL_DestroyRenderer(SDL_Renderer*) {}
 const char* SDL_GetRendererName(SDL_Renderer*) { return "nx-soft"; }
 
@@ -173,6 +245,10 @@ bool SDL_SetRenderDrawBlendMode(SDL_Renderer* r, SDL_BlendMode mode) {
 
 bool SDL_RenderClear(SDL_Renderer* r) {
     flush_clear(r);
+    if (&canvas(r) == &r->window) {  // the clear overwrites the whole window: a pending scan copy is dead
+        nwii::nx::scandefer::Pending dead;
+        r->defer.take(dead);
+    }
     if (lazy_clear_on()) {
         r->pending_clear = &canvas(r);
         r->pending_color = r->draw;
@@ -183,12 +259,14 @@ bool SDL_RenderClear(SDL_Renderer* r) {
 }
 
 bool SDL_RenderFillRect(SDL_Renderer* r, const SDL_FRect* rect) {
+    if (&canvas(r) == &r->window) flush_scan(r);
     flush_clear(r);
     soft::fill_rect(canvas(r), to_dst(r, rect), r->draw, blend_of(r->draw_blend), clip_of(r));
     return true;
 }
 
 bool SDL_RenderRect(SDL_Renderer* r, const SDL_FRect* rect) {
+    if (&canvas(r) == &r->window) flush_scan(r);
     flush_clear(r);
     const soft::Rect d = to_dst(r, rect);
     const auto mode = blend_of(r->draw_blend);
@@ -207,6 +285,18 @@ bool SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, co
                              : soft::Rect{0, 0, float(x->image.w), float(x->image.h)};
     if (&x->image == &canvas(r)) return true;  // self-draw: SDL would read the old contents; skip
     const soft::Rect d = to_dst(r, dst);
+    const bool to_window = &canvas(r) == &r->window;
+    if (x->gpu && x->gpu_live && r->gpu_dev) {
+        if (nwii::nx::scandefer::deferrable(r->window.w, r->window.h, x->image.w, x->image.h, s, d, x->mod,
+                                            blend_of(x->blend), clip_of(r), to_window)) {
+            // opaque whole-window copy of a GPU image: record it; the clear it overwrites is dead
+            r->pending_clear = nullptr;
+            r->defer.set({x, s, d, x->linear, x->mod, blend_of(x->blend)});
+            return true;
+        }
+        gpu_to_cpu(r, x);
+    }
+    if (to_window) flush_scan(r);
     if (r->pending_clear == &canvas(r) && &x->image != r->pending_clear &&
         soft::full_cover_copy(canvas(r), x->image, s, d, x->linear, x->mod, blend_of(x->blend), clip_of(r))) {
         soft::g_stats.clear_skipped_px += uint64_t(canvas(r).px.size() / 4);
@@ -220,6 +310,8 @@ bool SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, co
 
 bool SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex* vertices, int num_vertices,
                         const int* indices, int num_indices) {
+    if (&canvas(r) == &r->window) flush_scan(r);
+    if (t && tex(t)->gpu_live) gpu_to_cpu(r, tex(t));
     flush_clear(r);
     std::vector<soft::Vertex> v(size_t(std::max(0, num_vertices)));
     const float ox = r->has_viewport ? float(r->viewport.x) : 0.f;
@@ -240,9 +332,26 @@ bool SDL_RenderDebugText(SDL_Renderer*, float, float, const char*) { return true
 
 bool SDL_RenderPresent(SDL_Renderer* r) {
     std::lock_guard lock(g_present_mutex);
+    if (r->gpu_dev && !r->presenter) {
+        void *dk_dev = nullptr, *dk_queue = nullptr;
+        nx_gpu_native(r->gpu_dev, &dk_dev, &dk_queue);
+        nx_gpu_lock();
+        r->presenter = std::make_unique<nwii::nx::Presenter>(dk_dev, dk_queue);
+        nx_gpu_unlock();
+    }
+    if (const void* t = r->defer.take_for_present()) {
+        // nxpresent: the frame is still just the scan texture: GPU image -> swapchain, no readback, no CPU copy
+        nx_gpu_lock();
+        r->presenter->present_gpu_image(nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu));
+        nx_gpu_unlock();
+        ++r->presents;
+        return true;
+    }
     flush_clear(r);
     if (!r->presenter) r->presenter = std::make_unique<nwii::nx::Presenter>();
+    if (r->gpu_dev) nx_gpu_lock();
     r->presenter->present_rgba(r->window.px.data(), uint32_t(r->window.w), uint32_t(r->window.h));
+    if (r->gpu_dev) nx_gpu_unlock();
     ++r->presents;
     return true;
 }
@@ -274,6 +383,7 @@ bool SDL_SetRenderVSync(SDL_Renderer*, int) { return true; }
 bool SDL_FlushRenderer(SDL_Renderer*) { return true; }
 
 SDL_Surface* SDL_RenderReadPixels(SDL_Renderer* r, const SDL_Rect* rect) {
+    if (&canvas(r) == &r->window) flush_scan(r);
     flush_clear(r);
     soft::Image& c = canvas(r);
     SDL_Rect a = rect ? *rect : SDL_Rect{0, 0, c.w, c.h};
@@ -320,6 +430,8 @@ SDL_Texture* SDL_CreateTextureWithProperties(SDL_Renderer*, SDL_PropertiesID pro
 
 void SDL_DestroyTexture(SDL_Texture* t) {
     if (!t) return;
+    if (g_renderer) g_renderer->defer.drop_if(tex(t));
+    if (tex(t)->gpu && g_renderer && g_renderer->gpu_dev) SDL_ReleaseGPUTexture(g_renderer->gpu_dev, tex(t)->gpu);
     if (g_renderer && g_renderer->pending_clear == &tex(t)->image) g_renderer->pending_clear = nullptr;
     if (g_renderer && g_renderer->target == tex(t)) g_renderer->target = nullptr;
     if (tex(t)->props) SDL_DestroyProperties(tex(t)->props);
@@ -327,12 +439,34 @@ void SDL_DestroyTexture(SDL_Texture* t) {
 }
 
 SDL_PropertiesID SDL_GetTextureProperties(SDL_Texture* t) {
-    if (!tex(t)->props) tex(t)->props = SDL_CreateProperties();
-    return tex(t)->props;
+    NxTexture* x = tex(t);
+    if (!x->props) {
+        x->props = SDL_CreateProperties();
+        SDL_SetNumberProperty(x->props, SDL_PROP_TEXTURE_COLORSPACE_NUMBER, SDL_COLORSPACE_SRGB);
+        SDL_SetNumberProperty(x->props, SDL_PROP_TEXTURE_ACCESS_NUMBER, x->access);
+    }
+    // nxpresent: the runtime's direct scan path asks for the SDL_GPUTexture behind the texture; create it on demand
+    // (RGBA8 only) so it can copy the frame into it on the GPU.
+    if (g_renderer && g_renderer->gpu_dev && !x->gpu && x->pub.format == SDL_PIXELFORMAT_RGBA32) {
+        SDL_GPUTextureCreateInfo ci{};
+        ci.type = SDL_GPU_TEXTURETYPE_2D;
+        ci.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        ci.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+        ci.width = Uint32(x->image.w);
+        ci.height = Uint32(x->image.h);
+        ci.layer_count_or_depth = 1;
+        ci.num_levels = 1;
+        if ((x->gpu = SDL_CreateGPUTexture(g_renderer->gpu_dev, &ci)) != nullptr) {
+            x->gpu_live = true;
+            SDL_SetPointerProperty(x->props, SDL_PROP_TEXTURE_GPU_TEXTURE_POINTER, x->gpu);
+        }
+    }
+    return x->props;
 }
 
 bool SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels, int pitch) {
     NxTexture* x = tex(t);
+    if (x->gpu_live && g_renderer) { g_renderer->defer.drop_if(x); x->gpu_live = false; }  // CPU write: CPU is the truth
     if (g_renderer && g_renderer->pending_clear == &x->image) flush_clear(g_renderer);
     const SDL_Rect a = rect ? *rect : SDL_Rect{0, 0, x->image.w, x->image.h};
     for (int y = 0; y < a.h; ++y) {
@@ -347,6 +481,7 @@ bool SDL_UpdateTexture(SDL_Texture* t, const SDL_Rect* rect, const void* pixels,
 
 bool SDL_LockTexture(SDL_Texture* t, const SDL_Rect* rect, void** pixels, int* pitch) {
     NxTexture* x = tex(t);
+    if (x->gpu_live && g_renderer) { g_renderer->defer.drop_if(x); x->gpu_live = false; }
     if (g_renderer && g_renderer->pending_clear == &x->image) flush_clear(g_renderer);
     const int px = rect ? rect->x : 0, py = rect ? rect->y : 0;
     *pixels = x->image.at(px, py);

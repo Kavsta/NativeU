@@ -21,7 +21,7 @@ constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
     "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
-    "[--only-functions <pcs.txt>] "
+    "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"

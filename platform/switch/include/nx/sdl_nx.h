@@ -35,5 +35,14 @@ NxGpuStats nx_sdl_gpu_stats();
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
 bool nx_sdl_read_back(std::vector<uint8_t>& out);
+// nxpresent counters: scan copies recorded, flushed (readback + soft draw), presented straight from the GPU, readbacks.
+void nx_sdl_present_counts(uint64_t* deferred, uint64_t* flushed, uint64_t* direct, uint64_t* readbacks);
 // The window canvas as last composited (before present), RGBA8.
 bool nx_sdl_window_pixels(std::vector<uint8_t>& out, int& w, int& h);
+
+// nxpresent: bridge between the SDL_GPU shim (nx_sdl_gpu.cpp) and the SDL_Renderer shim (nx_sdl_render.cpp) for the
+// GPU-direct present. Handles are opaque (SDL_GPUDevice*, SDL_GPUTexture*, DkDevice, DkQueue, DkImage*).
+void nx_gpu_native(void* sdl_gpu_device, void** dk_device, void** dk_queue);
+const void* nx_gpu_texture_image(void* sdl_gpu_texture);
+void nx_gpu_lock();    // the shim's recursive entry-point mutex, for queue work done outside the shim
+void nx_gpu_unlock();

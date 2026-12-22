@@ -1406,3 +1406,13 @@ void SDL_GenerateMipmapsForGPUTexture(SDL_GPUCommandBuffer* cb, SDL_GPUTexture* 
 }
 
 }  // extern "C"
+
+// nxpresent bridge (see nx/sdl_nx.h).
+void nx_gpu_native(void* device, void** dk_device, void** dk_queue) {
+    auto* d = static_cast<SDL_GPUDevice*>(device);
+    *dk_device = d->dev;
+    *dk_queue = d->queue;
+}
+const void* nx_gpu_texture_image(void* texture) { return &static_cast<SDL_GPUTexture*>(texture)->image; }
+void nx_gpu_lock() { g_mutex.lock(); }
+void nx_gpu_unlock() { g_mutex.unlock(); }
