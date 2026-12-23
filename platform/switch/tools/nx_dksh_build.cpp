@@ -11,6 +11,7 @@
 #include "dk_glsl.h"
 #include "../include/nx/code_hash.h"  // not the include dir: it holds the Switch shaderc stand-in
 #include "runtime/latte_shader.h"
+#include "runtime/msl_convert.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
 #include <algorithm>
@@ -116,8 +117,20 @@ std::string first_line(const fs::path& path) {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::cerr << "usage: nx_dksh_build <cache dir> <out dir> [uam] [jobs]\n";
+        std::cerr << "usage: nx_dksh_build <cache dir> <out dir> [uam] [jobs]\n"
+                     "       nx_dksh_build [--variants] --hash <cache dir> <out dir> [uam] [jobs]\n"
+                     "       nx_dksh_build [--variants] --spv <spv dir> <out dir> [uam] [jobs]\n"
+                     "       nx_dksh_build [--variants] --glsl <glsl dir> <spv out dir> <out dir> [uam] [jobs]\n";
         return 2;
+    }
+    // Optional offline expansion of the exact post-translation variants used
+    // by WiiUGpu. On Horizon there is no runtime compiler to catch a new hash.
+    const bool variants = std::strcmp(argv[1], "--variants") == 0;
+    if (variants) {
+        if (argc < 5 || (std::strcmp(argv[2], "--hash") && std::strcmp(argv[2], "--spv") &&
+                         std::strcmp(argv[2], "--glsl"))) return 2;
+        ++argv;
+        --argc;
     }
     // --hash <cache dir> <out>: the cache's tr/st SPIR-V, named by SPIR-V hash (what the Switch SDL_GPU shim
     // loads) instead of by cache key, duplicates built once.
@@ -230,6 +243,39 @@ int main(int argc, char** argv) {
                 !nwii::runtime::shcache::deserialize_stage(payload_of(bytes, entry.path(), 0x54535357u), s)) { ++unreadable; continue; }
             if (!s.spirv.empty()) work.push_back({entry.path().stem().string() + ".st", std::move(s.spirv)});
         }
+    if (variants) {
+        using namespace nwii::runtime;
+        std::vector<Job> extra;
+        for (const auto& job : work) {
+            const auto& words = job.spirv;
+            bool fragment = false;
+            for (size_t i = 5; i < words.size();) {
+                const size_t n = words[i] >> 16;
+                if (!n || n > words.size() - i) break;
+                if ((words[i] & 65535u) == 15 && n >= 4 && words[i + 1] == 4) {
+                    fragment = true; // OpEntryPoint Fragment
+                    break;
+                }
+                i += n;
+            }
+            if (!fragment) continue;
+            auto add_alpha = [&](const auto& input) {
+                for (bool on : {false, true}) {
+                    auto folded = msl::fold_alpha_test(input, on, kLatteAlphaFoldSpecId);
+                    if (folded != input) extra.push_back({{}, std::move(folded)});
+                }
+            };
+            add_alpha(words);
+            if (msl::fragdepth_is_fragcoord_z_only(words)) {
+                auto stripped = msl::strip_injected_fragdepth(words);
+                if (stripped != words) {
+                    add_alpha(stripped);
+                    extra.push_back({{}, std::move(stripped)});
+                }
+            }
+        }
+        for (auto& job : extra) work.push_back(std::move(job));
+    }
     if (hash_names || spv_mode || glsl_mode) {
         std::vector<Job> named;
         std::set<std::string> seen;

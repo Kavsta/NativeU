@@ -8283,8 +8283,14 @@ private:
         return on;
     }
     static uint64_t exit_swap_target() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+        // nx_main owns this boundary. A renderer-side _Exit would tear
+        // down libnx under the worker threads and lose the last samples.
+        return 0;
+#else
         static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
         return value;
+#endif
     }
     // NWIIU_COMP_REPLICATE=<hex mask>: 1 = R8/BC4 replicate R (also "1"), bit1 = BC5 alpha reads G.
     static uint32_t comp_replicate_mask() {
@@ -8426,7 +8432,7 @@ private:
         destination.texture = nullptr;
     }
 
-    // The sampled attachment is linear UNORM. Reuse the existing shader
+    // The sampled attachment is linear UNORM or packed float. Reuse the existing shader
     // which writes sRGB-encoded bytes to an RGBA8 UNORM target. Both the TV
     // and the GamePad must snapshot at copy time, on the shared SDL queue.
     void encode_direct_scan(const WiiUGpu::Texture& source, WiiUGpu::Texture output) {
@@ -8444,10 +8450,10 @@ private:
 #if SDL_VERSION_ATLEAST(3, 4, 0)
         if (!scan.eligible() || !source.handle) return false;
         if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height) ||
-            (scan.encode_rgb10 && SDL_GetNumberProperty(
+            (scan.encode_linear && SDL_GetNumberProperty(
                 SDL_GetTextureProperties(destination.texture), SDL_PROP_TEXTURE_ACCESS_NUMBER,
                 SDL_TEXTUREACCESS_STATIC) != SDL_TEXTUREACCESS_TARGET)) {
-            SDL_Texture* texture = scan.encode_rgb10
+            SDL_Texture* texture = scan.encode_linear
                 ? SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
                                     static_cast<int>(scan.width), static_cast<int>(scan.height))
                 : create_scan_texture(renderer_, static_cast<int>(scan.width),
@@ -8480,7 +8486,7 @@ private:
         {
             CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
             WiiUGpu::Texture output{destination.direct, scan.width, scan.height, HostFormat::rgba8};
-            if (scan.encode_rgb10) encode_direct_scan(source, output);
+            if (scan.encode_linear) encode_direct_scan(source, output);
             else gpu_->copy(source, output);
             gpu_->flush();
         }
@@ -8558,10 +8564,10 @@ private:
                     movie_active() || movie_present_.has_value(),
                     NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
                         NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr,
-                    value.format == 0x19 && t.format == HostFormat::rgb10a2 &&
-                        t.width == scan_w && t.height == scan_h &&
-                        scan_xfer == ScanTransfer::encode && !shader_async::enabled() &&
-                        prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+                    DirectScan::encode_packed(value.format, t.format == HostFormat::rgb10a2,
+                        t.format == HostFormat::r11g11b10f, t.width == scan_w && t.height == scan_h,
+                        scan_xfer == ScanTransfer::encode, shader_async::enabled(),
+                        prep_gate("NWIIU_SCAN_DIRECT_RGB10"), prep_gate("NWIIU_SCAN_DIRECT_R11"))};
                 if (direct_scan(destination, t, scan)) return;
             }
             if (destination.direct || destination.texture == nullptr ||

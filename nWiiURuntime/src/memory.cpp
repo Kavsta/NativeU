@@ -162,6 +162,10 @@ void GuestMemory::init_store(GmemMode mode) {
     }
     if (arena_ == nullptr) {
         mode_ = GmemMode::legacy;
+        // A homebrew loader need not expose a physical-map resource. Preserve
+        // the paged store and allow a single checked scalar access on a hit.
+        const char* sparse = std::getenv("NWIIU_SPARSE_FAST");
+        fast_bits_ = !trace_on_ && sparse && std::strcmp(sparse, "1") == 0;
         page_table_.reset(new std::atomic<uint8_t*>[uint64_t{1} << 20]());
     }
 }
@@ -584,7 +588,38 @@ void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
     }
 }
 
+namespace {
+// No pointer survives this access. Match check()'s full-page permission
+// rule. Partial and crossing accesses, first writes, callbacks and tracing
+// retain the normal path with the original guest PC and fault information.
+template <typename T, uint8_t Need>
+inline uint8_t* sparse_cell(std::atomic<uint8_t*>* pages, std::atomic<uint8_t>* perm,
+                            uint32_t address) {
+    const auto offset = address & 4095u;
+    if (offset > 4096 - sizeof(T)) return nullptr;
+    const auto page = address >> 12;
+    if ((perm[page].load(std::memory_order_relaxed) & (0x80u | Need)) != Need) return nullptr;
+    auto* ptr = pages[page].load(std::memory_order_acquire);
+    return ptr ? ptr + offset : nullptr;
+}
+
+template <typename T>
+inline T sparse_endian(T value) {
+    if constexpr (sizeof(T) == 8) return NWII_BSWAP64(value);
+    if constexpr (sizeof(T) == 4) return NWII_BSWAP32(value);
+    if constexpr (sizeof(T) == 2) return NWII_BSWAP16(value);
+    return value;
+}
+} // namespace
+
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint8_t, 1>(page_table_.get(), page_perm_.get(), address)) {
+            uint8_t raw;
+            std::memcpy(&raw, ptr, sizeof raw);
+            return sparse_endian(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read8(callbacks_.context, address);
     }
@@ -594,6 +629,13 @@ uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint16_t, 1>(page_table_.get(), page_perm_.get(), address)) {
+            uint16_t raw;
+            std::memcpy(&raw, ptr, sizeof raw);
+            return sparse_endian(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read16(callbacks_.context, address);
     }
@@ -615,6 +657,13 @@ uint16_t GuestMemory::read16_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint32_t, 1>(page_table_.get(), page_perm_.get(), address)) {
+            uint32_t raw;
+            std::memcpy(&raw, ptr, sizeof raw);
+            return sparse_endian(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read32(callbacks_.context, address);
     }
@@ -637,6 +686,13 @@ uint32_t GuestMemory::read32_slow(uint32_t address, uint32_t pc) const {
 }
 
 uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint64_t, 1>(page_table_.get(), page_perm_.get(), address)) {
+            uint64_t raw;
+            std::memcpy(&raw, ptr, sizeof raw);
+            return sparse_endian(raw);
+        }
+    }
     if (external()) {
         return callbacks_.read64(callbacks_.context, address);
     }
@@ -662,6 +718,13 @@ uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
 }
 
 void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint8_t, 2>(page_table_.get(), page_perm_.get(), address)) {
+            const auto raw = sparse_endian(value);
+            std::memcpy(ptr, &raw, sizeof raw);
+            return;
+        }
+    }
     trace_sync_write(address, 1, value, pc);
     if (external()) {
         callbacks_.write8(callbacks_.context, address, value);
@@ -691,6 +754,13 @@ void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
 }
 
 void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint16_t, 2>(page_table_.get(), page_perm_.get(), address)) {
+            const auto raw = sparse_endian(value);
+            std::memcpy(ptr, &raw, sizeof raw);
+            return;
+        }
+    }
     trace_sync_write(address, 2, value, pc);
     if (external()) {
         callbacks_.write16(callbacks_.context, address, value);
@@ -721,6 +791,13 @@ void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
 }
 
 void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint32_t, 2>(page_table_.get(), page_perm_.get(), address)) {
+            const auto raw = sparse_endian(value);
+            std::memcpy(ptr, &raw, sizeof raw);
+            return;
+        }
+    }
     trace_sync_write(address, 4, value, pc);
     if (external()) {
         callbacks_.write32(callbacks_.context, address, value);
@@ -764,6 +841,13 @@ void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
 }
 
 void GuestMemory::write64_slow(uint32_t address, uint64_t value, uint32_t pc) {
+    if (fast_bits_ && page_table_) {
+        if (auto* ptr = sparse_cell<uint64_t, 2>(page_table_.get(), page_perm_.get(), address)) {
+            const auto raw = sparse_endian(value);
+            std::memcpy(ptr, &raw, sizeof raw);
+            return;
+        }
+    }
     trace_sync_write(address, 8, value, pc);
     if (external()) {
         callbacks_.write64(callbacks_.context, address, value);

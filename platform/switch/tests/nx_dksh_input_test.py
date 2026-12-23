@@ -49,3 +49,21 @@ with tempfile.TemporaryDirectory(prefix="nx user's ") as folder:
         run(0, '--hash', root, out, compiler)
     stage.write_bytes(raw[:-1] + b'X')
     run(1, '--hash', root, out, compiler)
+
+    # A redundant depth write may be removed by the renderer. Prepare its
+    # alternate hash, then verify that repeated inputs still yield one pair.
+    run(2, '--variants', root, out, compiler)
+    (root / 'depth.frag.glsl').write_text(
+        '#version 450\nlayout(location=0) out vec4 c;\n'
+        'void main(){c=vec4(1);gl_FragDepth=gl_FragCoord.z;}')
+    run(0, '--variants', '--glsl', root, spv, out, compiler)
+    expected = set(out.glob('*.frag.dksh'))
+    if len(expected) != 2:
+        raise AssertionError(('expected original and stripped fragment stages', expected))
+    shutil.copyfile(spv / 'depth.spv', spv / 'duplicate.spv')
+    replay = root / 'replay'
+    run(0, '--variants', '--spv', spv, replay, compiler)
+    if {p.name for p in replay.glob('*.frag.dksh')} != {p.name for p in expected}:
+        raise AssertionError('SPIR-V and GLSL variant hashes differ')
+    if len((replay / 'report.tsv').read_text().splitlines()) != 4:
+        raise AssertionError('expected header, vertex and two unique fragment stages')

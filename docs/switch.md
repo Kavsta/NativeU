@@ -7,20 +7,38 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 ## What has been checked
 
 - **Yoshi’s Woolly World EU v16** is the initial live runner configuration. The contributor compared frames in Ryujinx at the same phase with four draw settings enabled and disabled. They reported 20–40% fewer uniform bytes per draw, 30% fewer binds per draw and 3–9% fewer deko3d commands per draw. These are workload counts. They do not establish performance on a Switch. [Mac results and limitations](games/yoshi.md) are tracked separately.
-- **Color Splash EU v0** has a separate private, bounded Port Prisma replay. It uses a sparse executor and a two-pass renderer. Its hardware measurements apply only to that replay. The shared target can derive an isolated SD root from the EU profile. A live game boot, controller-driven progression and a sustained 30 FPS on the shared target remain unverified.
-- The SDL audio shim currently discards output. Some graphics paths require offline shaders, and a missing pipeline can skip a draw when retry is enabled. A clean exit alone cannot verify the picture.
+- **Color Splash EU v0** now links and boots through the shared runtime. In Ryujinx the scripted Stage 66 run reached Port Prisma dialogue and movement. The rear sign appeared painted on the first visit, water differed and dark shapes remained. Hardware progression is still unverified.
+- The Switch SDL shim discards audio. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
 
-## Integration checks on 23 December 2026
+## Stage 66 results and next hardware check
 
-The host test suite passed all 252 registered checks across the main run and an opt-in GPU run. The deko3d format map also passed against the pinned headers. With the generated Color Splash EU profile, devkitA64 compiled the platform layer, offline shader adapter, three SDL shim sources and title entry point to object files. The host converter translated 561 distinct local shader stages and all 561 compiled with `uam`. Linking and playing the full shared title runner remain separate milestones.
+The EU build used 394,365 recompiled blocks in 3,081 source files. All 1,067 offline shader stages compiled, including potential variants. That count measures conversion coverage. It cannot establish that every scene has a working pipeline.
 
-The private EU replay integrated the HID mapping and dispatch counters. In handheld-mode Ryujinx, 14 trials completed with 1,134 frames and both captured dialogue screens matching the previous replay. This comparison covers two images and a fixed route. Hardware input and performance require a separate run.
+| Check | Result |
+| --- | --- |
+| Ryujinx | 7,540 scripted presentations through the opening sequence, dialogue and movement |
+| Switch 1 handheld | 7,550 presentations over 255.05 s, averaging 29.60 presentations/s. Median interval 33.37 ms, p95 34.92 ms, worst 101.76 ms |
+| Hardware workload | All 118 windows averaged only three draws per frame. Three pipelines appeared. No returned images confirmed the movie or Port Prisma |
+| Hardware diagnostics | Clean exit, no reported missing imports, shader misses, pipeline failures or queue errors. Two shader stalls totalled 115 ms |
+
+**Gameplay FPS on hardware is unknown.** The controller connected, but the logs do not establish that the guest consumed the first input. The large guest memory window was unavailable and the heap ended with 10 MiB free. Neither observation establishes the cause.
+
+For the next hardware comparison, use the same NRO, shader set, save state and input timing in both environments. Capture the title before and after the first A input (swap 477 in the EU script). Check the first guest-consumed sample, startup prompts and file reads. Confirm movie frames and changing geometry at the dock before measuring gameplay. If the scene stays static, investigate the first divergent transition. Keep the earlier Stage 65 bounded replay separate from these measurements.
 
 ## Toolchain and build
 
 Use the devkitPro Switch toolchain, CMake, Ninja, Switch builds of zlib and zstd, and SDL3 headers. For the SDL GPU shim use matching deko3d headers and library with `dkImageFormatGetFlags` and `DkImageFormatFlags_IsInt`. The older packaged headers tested here omit both. The [blend patch](../platform/switch/third_party/deko3d-blend-dst-alpha.patch) applies to [deko3d 373bfd4](https://github.com/devkitPro/deko3d/tree/373bfd43d8b2d805fa2eb7d406dbb823032df958). Apply it in a separate checkout and rebuild deko3d to preserve separate destination alpha factors.
 
-Generate the title on the host with the RPX and profile for the same revision. The generated directory must contain `main.cpp`, `registry.cpp` and the compiled title's `block_*.cpp` sources. The generated profile needs a nonzero 16-digit title ID. Keep one build directory per title. A typical cross-build uses the following command.
+Generate the title on the host with the RPX and profile for the same revision. The generated directory must contain `main.cpp`, `registry.cpp` and the compiled title's `block_*.cpp` sources. The generated profile needs a nonzero 16-digit title ID. Keep one build directory per title. From the repository root, set `PROFILE` and `RPX` to the matching profile and executable, and `GENERATED` to a fresh absolute directory outside the checkout. For EU v0 use `configs/color-splash.toml` and the dump's `code/main.rpx`. For a different title use its own profile, RPX, save directory and shader inputs.
+
+```sh
+cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Release -DNWIIU_BUILD_STUDIO=OFF
+cmake --build build/host --target nwiiu-recompile nx_dksh_build
+build/host/nWiiURecomp/nwiiu-recompile --config "$PROFILE" \
+  --chain-blocks --batch-accounting --lean-guard "$RPX" "$GENERATED"
+```
+
+Then configure the separate Switch build. Replace the dependency paths with your installed Switch libraries and headers.
 
 ```sh
 cmake -S platform/switch -B build/nx-title -G Ninja \
@@ -28,11 +46,21 @@ cmake -S platform/switch -B build/nx-title -G Ninja \
   -DNWIIU_NX_DEKO3D_ROOT="/path/to/built/deko3d" \
   -DNWIIU_NX_ZSTD_ROOT="/path/to/switch-zstd" \
   -DNWIIU_NX_SDL3_INCLUDE="/path/to/include" \
-  -DNWIIU_NX_GENERATED="/path/to/generated"
+  -DCMAKE_BUILD_TYPE=Release \
+  -DNWIIU_NX_GENERATED="$GENERATED"
 cmake --build build/nx-title
 ```
 
 Omit `NWIIU_NX_GENERATED` to build only the libraries and platform self-test. A successful self-test exercises the platform, without loading a game. The optional `NWIIU_NX_ICON` takes a local 256×256 JPEG. The [icon helper](../tools/title_icon.py) reads the icon from your own dump.
+
+Use the compiled `nativeu_<title ID>.nro` (or `yoshi_nx.nro`) for measurements. The `_interp` binary is a diagnostic runner. The following optional CMake settings reproduce individual parts of the EU setup.
+
+| Setting | When to use it |
+| --- | --- |
+| `-DNWIIU_NX_FFMPEG_ROOT=/path/to/switch-ffmpeg` | Titles using Cafe H264DEC. Supply Switch headers in `include/` with `AV_CODEC_FLAG_COPY_OPAQUE` and matching static archives `libavcodec.a`, `libswresample.a`, `libavutil.a` and `libdav1d.a` in `lib/`. Use Switch zlib. Desktop libraries cannot link into this NRO. |
+| `-DNWIIU_NX_COMPACT_SHARDS=ON` | Use precompiled headers and `-O1` on generated code only. The EU test also used `-DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG"` and `-DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG"` for the rest of the build. |
+| `-DNWIIU_NX_HEAP_MB=2304` | EU test heap in MiB. The default is 1,024. Check the memory budget for your title in application mode. |
+| `-DNWIIU_NX_VERSION=S66-EU-05` | Example Homebrew Menu label. Pick a distinct label for each build and record its checksum. |
 
 ## Files on the SD card
 
@@ -42,21 +70,38 @@ Omit `NWIIU_NX_GENERATED` to build only the libraries and platform self-test. A 
 | Color Splash EU v0 | `/switch/nxport-000500001f600b00` | `content/code/main.rpx` |
 | Other profiles | `/switch/nxport-<lowercase title ID>` | `content/code/main.rpx` |
 
-The outer `content/` holds the merged dump with `code/`, `content/` and `meta/` beneath it. Set `NWIIU_NX_RPX` in the title’s `env.txt` if the file name differs. This override does not change the compiled profile or save namespace. The early environment loader, `save/`, `spv/`, `dksh/` and `logs/` use the same title directory. Use application mode and an isolated save for experiments. The standalone self-test writes logs to `/nxport/`.
+The outer `content/` holds the merged dump with `code/`, `content/` and `meta/` beneath it. If the file name differs, set the full path in the title’s `env.txt`, for example `NWIIU_NX_RPX=/switch/nxport-<id>/content/code/other.rpx`. This override does not change the compiled profile or save namespace. The early environment loader, `save/`, `spv/`, `dksh/` and `logs/` use the same title directory. Use application mode and an isolated save for experiments. The standalone self-test writes logs to `/nxport/`.
 
 ## Offline shader preparation
 
-Build the host target `nx_dksh_build` and use a matching translator revision and the devkitPro `uam` compiler. Run the host converter from its build directory.
+Build the host target `nx_dksh_build` and use a matching translator revision and the devkitPro `uam` compiler. Set `CACHE` to your own matching translation cache, `KIT` to a private staging directory and `UAM` to the host compiler executable. Use absolute paths. For Color Splash EU use first-visit inputs only. Keep other regions and completed saves separate.
 
 ```sh
-./nx_dksh_build --hash "$CACHE" "$KIT/dksh" "$UAM"
-./nx_dksh_build --glsl "$KIT/logs/glsl" "$KIT/spv" "$KIT/dksh" "$UAM"
-./nx_dksh_build --spv "$KIT/logs/spv" "$KIT/dksh" "$UAM"
+build/host/nWiiURuntime/nx_dksh_build --variants --hash "$CACHE" "$KIT/dksh" "$UAM"
+build/host/nWiiURuntime/nx_dksh_build --variants --glsl "$KIT/logs/glsl" "$KIT/spv" "$KIT/dksh" "$UAM"
+build/host/nWiiURuntime/nx_dksh_build --variants --spv "$KIT/logs/spv" "$KIT/dksh" "$UAM"
 ```
 
-Run only the modes for which you have inputs. The first command reads plain or zstd-compressed stage and translation records, including their dictionaries, and names DKSH files by SPIR-V hash. The other modes process missing shaders captured locally. Review `report.tsv` after each command. Empty inputs, unreadable records and compilation failures produce a nonzero exit. Verify the full output before replacing an existing kit.
+Run only the modes for which you have inputs. Place `--variants` before the mode to expand alpha-test and depth-write variants offline. Omit it for baseline conversion. Horizon has no runtime shader compiler. The first command reads plain or zstd-compressed stage and translation records, including their dictionaries, and names DKSH files by SPIR-V hash. The other modes process missing shaders captured locally. Review `report.tsv` after each command. Empty inputs, unreadable records and compilation failures produce a nonzero exit. Verify the full output before replacing an existing kit.
 
-## Measurement
+## First run and measurement
+
+In the title directory, write one assignment per line in `env.txt`. Start with a short observation run. Adjust capture points to the title and check that files actually appeared.
+
+```ini
+NWIIU_BENCH=first-boot
+NWIIU_BENCH_EVERY=64
+NWIIU_NX_PRESENT_TRACE=1
+NWIIU_NX_DEFAULT_CAPTURE=0
+NWIIU_NX_CAPTURE=60,450,510,900
+```
+
+Hold **Plus and Minus** together to exit cleanly. For bounded runs `NWIIU_EXIT_SWAP` is checked between execution batches and can overshoot. Archive `logs/` after each run. The trace writes up to 8,192 samples to `logs/presents.csv` on exit. Compute interval milliseconds as `1000 * (end_tick[i] - end_tick[i-1]) / hz`. The difference between begin and end within one row measures the present call alone. Difference cumulative counters between samples.
+
+- The Switch defaults disable desktop decoder prewarming and the dedicated pad thread. HID samples are shared across polls within 4 ms.
+- `NWIIU_SPARSE_FAST=1` enables checked resident-page access when the large memory window is unavailable. Compare with the same route and tracing off.
+- `NWIIU_SCAN_DIRECT_R11=1` additionally enables eligible packed R11G11B10 scan surfaces on the direct presentation path. Compare output against the normal conversion before timing it.
+- After the scene is verified, `NWIIU_NX_DRAW_AB=600:120` starts eight 120-presentation windows after 600 presentations. The order is `C B C U U C B C`. C disables both optimisations, B skips redundant binds and U skips duplicate uniform uploads. Changes apply to newly acquired command buffers. Outside these windows the configured settings resume. Keep other flags fixed, check the trace's trial column and exclude transition frames.
 
 Use `NWIIU_BENCH` to label rows in `logs/bench.csv`. Compare the same scene in both run orders. Verify the fingerprint, pictures, skipped pipelines and timing separately. Arrival categories infer branch type from PC, LR and CTR. Counts represent guest operations. Thread ID zero denotes anonymous work and `ffffffff` groups overflow.
 

@@ -12,7 +12,7 @@
 namespace nwii::runtime {
 
 // Direct copies need like-for-like UNORM data. An explicitly requested
-// linear RGB10A2 scan can use a GPU sRGB conversion pass instead.
+// linear RGB10A2 or R11G11B10 float scan can use a GPU sRGB conversion pass instead.
 // A renderer-owned texture may only be reused by the same kind of writer.
 // In particular, a delayed SDL texture upload must not overwrite a GPU copy.
 struct DirectScan {
@@ -21,12 +21,21 @@ struct DirectScan {
     uint32_t scale, upscale;
     bool plain_rgba8, transfer, popup, movie, capture;
 
-    bool encode_rgb10{};
+    bool encode_linear{};
+    // A packed floating-point source needs a real sRGB conversion, never
+    // a byte copy. Its implicit alpha is one. Only use the existing texel
+    // fetch shader when the source and snapshot have matching extents.
+    static constexpr bool encode_packed(uint32_t gx2, bool rgb10, bool r11,
+        bool same_extent, bool srgb_encode, bool pending, bool allow10, bool allow11) {
+        return same_extent && srgb_encode && !pending &&
+            ((allow10 && gx2 == 0x19 && rgb10) ||
+             (allow11 && gx2 == 0x816 && r11));
+    }
     constexpr bool eligible() const {
         return (target == 1 || target == 4) && width && height &&
                scale == 1 && upscale == 1 &&
-               ((plain_rgba8 && !transfer && !encode_rgb10) ||
-                (!plain_rgba8 && transfer && encode_rgb10)) &&
+               ((plain_rgba8 && !transfer && !encode_linear) ||
+                (!plain_rgba8 && transfer && encode_linear)) &&
                !popup && !movie && !capture;
     }
     constexpr bool reuse_gpu(bool owned, uint32_t old_w, uint32_t old_h) const {

@@ -31,7 +31,16 @@ void test_direct_scan() {
     test::require(!scan.eligible(), "non-UNORM or mismatched format");
     scan = tv;
     scan.plain_rgba8 = false;
-    scan.encode_rgb10 = true;
+    for (unsigned mask = 0; mask != 128; ++mask) {
+        for (unsigned fmt : {0x19u, 0x816u, 0x41au, 0x16u}) {
+            bool enabled = DirectScan::encode_packed(fmt, mask & 1, mask & 2, mask & 4,
+                mask & 8, mask & 16, mask & 32, mask & 64);
+            bool expected = (mask & 28) == 12 &&
+                ((fmt == 0x19 && (mask & 33) == 33) || (fmt == 0x816 && (mask & 66) == 66));
+            test::require(enabled == expected, "packed scan eligibility");
+        }
+    }
+    scan.encode_linear = true;
     test::require(!scan.eligible(), "RGB10 requires encode");
     scan.transfer = true;
     test::require(scan.eligible(), "RGB10 TV conversion");

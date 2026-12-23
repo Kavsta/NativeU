@@ -16,6 +16,11 @@ struct EnvDefault {
 };
 
 inline constexpr EnvDefault kBringupEnvDefaults[] = {
+    // The VideoToolbox prewarm worker cannot warm Horizon's decoder.
+    // Sample HID on the update path. The 1 kHz poller can exhaust libnx's
+    // retry limit when a host is publishing a new controller state.
+    {"NWIIU_H264_PREWARM", "0"},
+    {"NWIIU_PAD_THREAD", "0"},
     {"NWIIU_PIPELINE_RETRY", "1"},
     {"NWIIU_NX_BUILTINS", "1"},
     {"NWIIU_SPIRV_LEASE", "1"},  // nxm4: translation SPIR-V only while a pipeline builds (330 MiB of host heap)

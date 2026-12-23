@@ -22,6 +22,8 @@
 #include <vector>
 #if defined(__APPLE__)
 #include <VideoToolbox/VideoToolbox.h>
+#elif defined(NWIIU_H264_FFMPEG)
+#include "h264_ffmpeg.h"
 #endif
 
 namespace nwii::runtime {
@@ -213,6 +215,18 @@ struct Decoder {
         if (status) std::fprintf(stderr, "H264-ERROR decode status=%d\n", static_cast<int>(status));
         return status ? kBadStream : 0;
     }
+#elif defined(NWIIU_H264_FFMPEG)
+    h264::SoftwareDecoder software;
+    std::vector<DecodedFrame> ready;
+    uint32_t decode(std::span<const uint8_t> bytes, uint32_t destination) {
+        const bool opening = !software.active();
+        if (!software.submit(bytes, destination, timestamp, ready)) return kBadStream;
+        if (opening) {
+            ++h264_stats::sessions;
+            std::fprintf(stderr, "H264-SESSION decoder=ffmpeg hardware=0\n");
+        }
+        return 0;
+    }
 #endif
 };
 }
@@ -262,7 +276,12 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     };
     bind("H264DECOpen", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { return find(cpu, decoders) ? 0 : kInvalid; });
     bind("H264DECBegin", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
-        if (!find(cpu, decoders)) return kInvalid;
+        auto* d = find(cpu, decoders);
+        if (!d) return kInvalid;
+#if defined(NWIIU_H264_FFMPEG)
+        d->software.reset();
+        d->ready.clear();
+#endif
         if (native_movie::enabled()) native_movie::store().begin_session();
         return 0;
     });
@@ -297,7 +316,7 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     });
     const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host,
                             uint32_t pc, bool flush = false) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(NWIIU_H264_FFMPEG)
         // Cemu H264DECExecute retains five frames in buffered mode. Cafe
         // supplies B-frames in decode order; VideoToolbox's immediate output
         // must be reordered before the guest sees the presentation queue.
@@ -308,7 +327,13 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                                  return a.timestamp < b.timestamp;
                              });
         }
+#if defined(NWIIU_H264_FFMPEG)
+        // libavcodec already queues pictures for display order. Do not
+        // hold those same slots a second time in the guest callback pool.
+        constexpr size_t kBufferedFrames = 0;
+#else
         constexpr size_t kBufferedFrames = 5;
+#endif
         const size_t count = flush || d.per_frame
             ? d.ready.size()
             : (d.ready.size() > kBufferedFrames
@@ -392,7 +417,7 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     };
     bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d || !host || !d->length || d->length > 32*1024*1024) return kInvalid;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(NWIIU_H264_FFMPEG)
         host->watch_movie_thread();
         if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") != nullptr) {
             const uint64_t now = static_cast<uint64_t>(
@@ -419,6 +444,8 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
         auto* d = find(cpu, decoders); if (!d) return kInvalid;
 #if defined(__APPLE__)
         if (d->session) { VTDecompressionSessionFinishDelayedFrames(d->session); VTDecompressionSessionWaitForAsynchronousFrames(d->session); }
+#elif defined(NWIIU_H264_FFMPEG)
+        if (!d->software.submit({}, 0, 0, d->ready)) return kBadStream;
 #endif
         deliver(*d, memory, host, cpu.pc, true); return 0;
     });

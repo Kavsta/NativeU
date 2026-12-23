@@ -129,6 +129,17 @@ add_library(nwiiu_recomp STATIC ${NU}/nWiiURecomp/src/runner_cli.cpp)
 target_include_directories(nwiiu_recomp PUBLIC ${NU}/nWiiURecomp/include)
 target_link_libraries(nwiiu_recomp PUBLIC nwiiu_runtime)
 
+# Optional target-built FFmpeg for titles which use Cafe H264DEC.
+set(NWIIU_NX_FFMPEG_ROOT "" CACHE PATH "Switch portlibs with libavcodec and libavutil")
+if(NWIIU_NX_FFMPEG_ROOT)
+    set_property(SOURCE ${R}/h264_runtime.cpp APPEND PROPERTY COMPILE_DEFINITIONS NWIIU_H264_FFMPEG=1)
+    set_property(SOURCE ${R}/h264_runtime.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${NWIIU_NX_FFMPEG_ROOT}/include")
+    foreach(codec_lib avcodec swresample avutil dav1d)
+        target_link_libraries(nwiiu_runtime PRIVATE "${NWIIU_NX_FFMPEG_ROOT}/lib/lib${codec_lib}.a")
+    endforeach()
+    target_link_libraries(nwiiu_runtime PRIVATE ZLIB::ZLIB)
+endif()
+
 # ---- NROs ----
 include(${CMAKE_CURRENT_SOURCE_DIR}/nx_nro.cmake)
 nwiiu_nx_nro(nxm1_selftest ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_selftest_main.cpp)
@@ -163,6 +174,13 @@ if(NWIIU_NX_GENERATED)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_profile.inc "${nx_profile}")
     add_library(nx_recompiled OBJECT ${NWIIU_NX_GENERATED}/registry.cpp ${nx_shards})
     target_link_libraries(nx_recompiled PRIVATE nwiiu_runtime)
+    option(NWIIU_NX_COMPACT_SHARDS "Use the Stage 66 PCH and -O1 settings for generated code" OFF)
+    if(NWIIU_NX_COMPACT_SHARDS)
+        target_precompile_headers(nx_recompiled PRIVATE
+            <runtime/executor.h> <runtime/patch_guard.h> <runtime/ppc_semantics.h>
+            <runtime/batch_accounting.h> <runtime/block_chain.h>)
+        target_compile_options(nx_recompiled PRIVATE -O1)
+    endif()
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()

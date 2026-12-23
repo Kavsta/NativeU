@@ -149,7 +149,11 @@ public:
                     static_cast<unsigned long long>(g.idle_waits));
         }
         // nxspeed2: + the pad script's progress-relative CAPTURE points (logged PAD-CAPTURE id=.. swap=n)
-        if (n == 1 || n == 60 || n == 300 || n % 600 == 0 || is_listed(n) ||
+        static const bool default_capture = [] {
+            const char* v = std::getenv("NWIIU_NX_DEFAULT_CAPTURE");
+            return !v || v[0] != '0';
+        }();
+        if ((default_capture && (n == 1 || n == 60 || n == 300 || n % 600 == 0)) || is_listed(n) ||
             runtime::pad_script_capture_at(static_cast<uint32_t>(n)) >= 0) {
             std::vector<uint8_t> back;
             if (nx_sdl_read_back(back) && back.size() >= size_t{1280} * 720 * 4) {
@@ -208,14 +212,17 @@ void run_title(void*) {
         const uint64_t exit_swap = std::getenv("NWIIU_EXIT_SWAP") ? std::strtoull(std::getenv("NWIIU_EXIT_SWAP"), nullptr, 10) : 0;
 
         nx::log("nxm1: loading %s", options.input.c_str());
-        auto rpx = nwiiu::analyzer::load_rpx(options.input, profile_target());
+        const auto target = profile_target();
+        nx::log("nx: target=%s v%u expected_rpx=%s", target.title_id.c_str(),
+                unsigned(target.title_version), target.sha256.c_str());
+        auto rpx = nwiiu::analyzer::load_rpx(options.input, target);
         nx::log("nxm1: rpx loaded; making execution image");
         auto image = runtime::make_execution_image(rpx);
         runtime::Machine machine(image, options.title_root, options.save_root, options.shared_font, profile_hooks());
         register_recompiled_blocks(machine.executor());
         auto m = nx::memory_totals();
-        nx::log("nxm1: machine ready, %llu blocks registered path; mem used=%llu/%llu MiB",
-                0ull, static_cast<unsigned long long>(m.used >> 20), static_cast<unsigned long long>(m.total >> 20));
+        nx::log("nxm1: machine ready, registration complete; mem used=%llu/%llu MiB",
+                static_cast<unsigned long long>(m.used >> 20), static_cast<unsigned long long>(m.total >> 20));
         // nxm2: NWIIU_NX_RENDER=gpu (default) runs NativeU's own renderer (wiiu_renderer.h) on the SDL3 shim
         // (SDL_GPU -> deko3d); =scan keeps the M1 path (guest scan buffer copied to the presenter).
         const char* render_mode = std::getenv("NWIIU_NX_RENDER");
@@ -277,7 +284,29 @@ void run_title(void*) {
             if (bench_file) { std::fprintf(bench_file, "%s\n", nx::bench::csv_header()); std::fflush(bench_file); }
             nx::log("nxperf: bench tag=%s every=%llu swaps", bench_tag, static_cast<unsigned long long>(bench_every));
         }
+        padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+        PadState exit_pad{};
+        padInitializeDefault(&exit_pad);
+        uint64_t last_buttons = 0;
+        unsigned input_lines = 0;
+        auto next_poll = Clock::now();
         while (appletMainLoop()) {
+            if (Clock::now() >= next_poll) {
+                next_poll = Clock::now() + std::chrono::milliseconds(50);
+                padUpdate(&exit_pad);
+                constexpr uint64_t quit = HidNpadButton_Plus | HidNpadButton_Minus;
+                const uint64_t held = padGetButtons(&exit_pad);
+                if (held != last_buttons && input_lines++ < 32)
+                    nx::log("nx: HID tick=%llu present=%llu buttons=%llx",
+                            (unsigned long long)armGetSystemTick(), (unsigned long long)swaps(),
+                            (unsigned long long)held);
+                last_buttons = held;
+                if ((held & quit) == quit) {
+                    nx::log("nx: exit chord");
+                    stop.category = runtime::StopCategory::guest_exit;
+                    break;
+                }
+            }
             const uint64_t tk0 = armGetSystemTick();
             stop = machine.run(1'000'000, runtime::kSchedulerQuantum);
             const uint64_t tk1 = armGetSystemTick();
@@ -409,7 +438,27 @@ void run_title(void*) {
         }
         stop.instruction_count = executed;
         nx::log("nxm1: stop: %s", nwiiu::recomp::format_stop(stop).c_str());
-        g_exit_code = 0;
+        if (bench_file) std::fclose(bench_file);
+        const auto samples = nx_sdl_take_samples();
+        if (!samples.empty()) {
+            if (FILE* f = std::fopen(NX_GAME_LOG "/presents.csv", "w")) {
+                std::fprintf(f, "present,begin_tick,end_tick,direct,hz,trial,cmds,binds_saved,pushes_saved,bytes_saved,bytes_written\n");
+                for (const auto& row : samples)
+                    std::fprintf(f, "%llu,%llu,%llu,%u,%llu,%c,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)row.ordinal,
+                            (unsigned long long)row.begin_tick, (unsigned long long)row.end_tick,
+                            unsigned(row.direct), (unsigned long long)armGetSystemTickFreq(), row.trial,
+                            (unsigned long long)row.commands, (unsigned long long)row.binds_saved,
+                            (unsigned long long)row.pushes_saved, (unsigned long long)row.bytes_saved,
+                            (unsigned long long)row.bytes_written);
+                std::fclose(f);
+            }
+        }
+        const auto stats = nx_sdl_gpu_stats();
+        nx::log("nx: present=%llu sampled=%zu failed_pipelines=%llu shader_misses=%llu queue_errors=%llu",
+                (unsigned long long)swaps(), samples.size(), (unsigned long long)stats.pipelines_failed,
+                (unsigned long long)stats.shader_misses, (unsigned long long)stats.queue_errors);
+        g_exit_code = (stop.category == runtime::StopCategory::guest_exit ||
+                       stop.category == runtime::StopCategory::instruction_budget) ? 0 : 3;
     } catch (const std::exception& error) {
         nx::log("nxm1: ERROR %s", error.what());
         g_exit_code = 2;
@@ -423,6 +472,8 @@ int main(int, char**) {
     std::freopen(NX_GAME_LOG "/stdout.txt", "w", stdout);
     std::freopen(NX_GAME_LOG "/stderr.txt", "w", stderr);
     nx::log_open(NX_GAME_LOG "/title_log.txt");
+    nx::log("nx: run=%016llx tick_hz=%llu", (unsigned long long)armGetSystemTick(),
+            (unsigned long long)armGetSystemTickFreq());
     // nxperf: USB-C log stream for a Switch that is never on a network (laptop reader: tools/nxusb_log.py).
     if (const char* u = std::getenv("NWIIU_NX_USBLOG"); u != nullptr && u[0] == '1') {
         nx::log("nxperf: usb log channel %s", nx::log_usb_start() ? "started" : "FAILED (usbComms)");

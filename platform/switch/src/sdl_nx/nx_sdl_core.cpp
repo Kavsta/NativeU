@@ -186,8 +186,10 @@ bool SDL_GetDisplayUsableBounds(SDL_DisplayID, SDL_Rect* rect) {
 }
 
 // ---------------------------------------------------------------- events / keyboard / mouse
-bool SDL_PollEvent(SDL_Event*) { return false; }
-void SDL_PumpEvents(void) {}
+// SDL normally refreshes controller state while pumping events. The input
+// reader consumes this cached state when the separate polling thread is off.
+bool SDL_PollEvent(SDL_Event*) { SDL_PumpEvents(); return false; }
+void SDL_PumpEvents(void) { SDL_UpdateGamepads(); }
 bool SDL_PushEvent(SDL_Event*) { return true; }
 bool SDL_HasEvent(Uint32) { return false; }
 bool SDL_HasEvents(Uint32, Uint32) { return false; }
@@ -279,6 +281,11 @@ bool SDL_GamepadConnected(SDL_Gamepad*) { return true; }
 void SDL_UpdateGamepads(void) {
     std::lock_guard<std::mutex> lock(g_pad_mutex);
     pad_init_once();
+    // Multiple pumps per frame share a coherent button and stick sample.
+    static Uint64 next_sample{};
+    const auto now = SDL_GetTicksNS();
+    if (now < next_sample) return;
+    next_sample = now + 4000000;
     padUpdate(&g_pad);
     nwii::nx::HidPad in;
     in.buttons = padGetButtons(&g_pad);

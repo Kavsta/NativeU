@@ -1,9 +1,10 @@
 # nwiiu_nx_nro(name sources...): an executable linked against the runtime, libnx and deko3d, plus <name>.nro.
+set(NWIIU_NX_VERSION "0.1-nxm1" CACHE STRING "Homebrew menu build identifier")
 function(nwiiu_nx_nro name)
     add_executable(${name} ${ARGN})
     target_link_libraries(${name} PRIVATE nwiiu_recomp ${DEKO3D_LIB})
     target_link_options(${name} PRIVATE -Wl,--gc-sections -Wl,-Map,${name}.map)
-    nx_generate_nacp(${name}.nacp NAME "${name}" AUTHOR "NativeU" VERSION "0.1-nxm1")
+    nx_generate_nacp(${name}.nacp NAME "${name}" AUTHOR "NativeU" VERSION "${NWIIU_NX_VERSION}")
     # -DNWIIU_NX_ICON=<256x256 jpg from tools/title_icon.py make>: the game icon in hbmenu (local build output, never committed)
     if(NWIIU_NX_ICON)
         nx_create_nro(${name} NACP ${name}.nacp ICON ${NWIIU_NX_ICON})

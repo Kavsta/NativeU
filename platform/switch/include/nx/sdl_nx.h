@@ -49,3 +49,12 @@ void nx_gpu_native(void* sdl_gpu_device, void** dk_device, void** dk_queue);
 const void* nx_gpu_texture_image(void* sdl_gpu_texture);
 void nx_gpu_lock();    // the shim's recursive entry-point mutex, for queue work done outside the shim
 void nx_gpu_unlock();
+
+// A sample ends after a presenter call, not at a physical scan-out.
+struct NxPresentSample {
+    uint64_t ordinal, begin_tick, end_tick;
+    bool direct;
+    char trial;
+    uint64_t commands, binds_saved, pushes_saved, bytes_saved, bytes_written;
+};
+std::vector<NxPresentSample> nx_sdl_take_samples();

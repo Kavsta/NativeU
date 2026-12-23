@@ -4,9 +4,12 @@
 #include "nx/nx_present.h"
 #include "nx/scan_defer.h"
 #include "nx/sdl_nx.h"
+#include "nx/draw_trial.h"
+#include "nx/dk_count.h"
 #include "nx/soft_canvas.h"
 
 #include <SDL3/SDL.h>
+#include <switch.h>
 
 #include <algorithm>
 #include <cmath>
@@ -182,6 +185,15 @@ bool nx_sdl_window_pixels(std::vector<uint8_t>& out, int& w, int& h) {
     return true;
 }
 
+namespace {
+std::vector<NxPresentSample> present_samples;
+constexpr size_t kSampleCap = 8192;
+}
+std::vector<NxPresentSample> nx_sdl_take_samples() {
+    std::lock_guard lock(g_present_mutex);
+    return std::move(present_samples);
+}
+
 extern "C" {
 
 SDL_Renderer* SDL_CreateRenderer(SDL_Window*, const char*) {
@@ -332,6 +344,26 @@ bool SDL_RenderDebugText(SDL_Renderer*, float, float, const char*) { return true
 
 bool SDL_RenderPresent(SDL_Renderer* r) {
     std::lock_guard lock(g_present_mutex);
+    static const bool timed = [] {
+        const auto* opt = std::getenv("NWIIU_NX_PRESENT_TRACE");
+        if (!opt || opt[0] != '1') return false;
+        present_samples.reserve(kSampleCap);
+        return true;
+    }();
+    const auto start = timed ? armGetSystemTick() : 0;
+    auto completed = [&](bool direct) {
+        ++r->presents;
+        const auto& plan = nwii::nx::trial::plan();
+        if (plan.length) nwii::nx::trial::ordinal.store(r->presents, std::memory_order_release);
+        if (timed && present_samples.size() < kSampleCap) {
+            auto& c = nwii::nx::dkcount::counters();
+            present_samples.push_back({r->presents, start, armGetSystemTick(), direct, plan.at(r->presents - 1),
+                c.cmds.load(std::memory_order_relaxed), c.bind_skips.load(std::memory_order_relaxed),
+                c.uniform_skips.load(std::memory_order_relaxed), c.uniform_bytes_saved.load(std::memory_order_relaxed),
+                c.uniform_bytes.load(std::memory_order_relaxed)});
+        }
+        return true;
+    };
     if (r->gpu_dev && !r->presenter) {
         void *dk_dev = nullptr, *dk_queue = nullptr;
         nx_gpu_native(r->gpu_dev, &dk_dev, &dk_queue);
@@ -344,16 +376,14 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
         nx_gpu_lock();
         r->presenter->present_gpu_image(nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu));
         nx_gpu_unlock();
-        ++r->presents;
-        return true;
+        return completed(true);
     }
     flush_clear(r);
     if (!r->presenter) r->presenter = std::make_unique<nwii::nx::Presenter>();
     if (r->gpu_dev) nx_gpu_lock();
     r->presenter->present_rgba(r->window.px.data(), uint32_t(r->window.w), uint32_t(r->window.h));
     if (r->gpu_dev) nx_gpu_unlock();
-    ++r->presents;
-    return true;
+    return completed(false);
 }
 
 bool SDL_SetRenderTarget(SDL_Renderer* r, SDL_Texture* t) {

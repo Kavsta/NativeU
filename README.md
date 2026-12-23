@@ -10,7 +10,7 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 - **Wii on Mac** now offers [native Metal rendering](docs/dual-native-build.md#wii-metal), a persistent shader cache and a frame pacing log. Vulkan remains the default when available.
 - **[Yoshi’s Woolly World EU v16](docs/games/yoshi.md)** reached World 1-1 in contributor testing. The profile includes stick input and 2,747 pipeline records.
-- **[Switch 1 development](docs/switch.md)** has a separate experimental Wii U target. The Mac app builder and compatibility ratings still describe macOS.
+- **[Switch 1 development](docs/switch.md)** now includes the Stage 66 shared runner, optional H.264 decoding and offline shader variants. Color Splash EU reached Port Prisma in Ryujinx. Gameplay on hardware remains unverified.
 
 ## Compatibility
 
