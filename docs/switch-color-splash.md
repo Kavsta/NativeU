@@ -28,9 +28,9 @@ cmake -S platform/switch -B build/nx-pmcs67 -G Ninja \
   -DNWIIU_NX_SDL3_INCLUDE="$SDL_INCLUDE" -DNWIIU_NX_FFMPEG_ROOT="$FFMPEG" \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" \
   -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DNWIIU_NX_GENERATED="$GENERATED" \
-  -DNWIIU_NX_COMPACT_SHARDS=ON -DNWIIU_NX_HOT_O2=ON -DNWIIU_NX_HEAP_MB=2304 \
+  -DNWIIU_NX_COMPACT_SHARDS=ON -DNWIIU_NX_HOT_O2=ON -DNWIIU_NX_HEAP_MB=2560 \
   -DNWIIU_NX_CODEGEN_TAG=leanpc2-safe -DNWIIU_NX_TITLE=pmcs67 -DNWIIU_NX_RPX=main.rpx \
-  -DNWIIU_NX_APP_TITLE="Color Splash EU - Play" -DNWIIU_NX_VERSION=S67-EU-01
+  -DNWIIU_NX_APP_TITLE="Color Splash EU - Play" -DNWIIU_NX_VERSION=S67-EU-03
 cmake --build build/nx-pmcs67 --target pmcs67_nx_nro
 ```
 
@@ -66,13 +66,32 @@ NWIIU_NX_AUDIO=0
 NWIIU_NATIVE_MOVIE=0
 NWIIU_FPS_CAP=30
 NWIIU_NX_PRESENT_TRACE=1
+NWIIU_MEMBUDGET=census
 NWIIU_BENCH=play67
 NWIIU_BENCH_EVERY=120
 ```
 
-The optional FFmpeg libraries provide the opening movie on Switch. The Mac movie backend is disabled. Check that the picture actually advances after pressing A. At the dock inspect both signs, the water, the characters and the dialogue. The rear sign should start unpainted. Verify movement separately from cutscene animation and test a normal save and relaunch before relying on it.
+To hear the game, set both `NWIIU_NX_AUDIO=1` and `NWIIU_AUDIO=1`. Check the `audout` counters for nonzero PCM, underruns and concealed time. The emulator opened a 48 kHz stereo stream, but long frames can still interrupt audio.
+
+The optional FFmpeg libraries provide the opening movie on Switch. The Mac movie backend is disabled. Check that the picture actually advances after pressing A. At the dock inspect both signs, the water, the characters and the dialogue. The rear sign should start unpainted. Verify movement separately from cutscene animation and test a normal save and relaunch before relying on it. The Switch input shim maps A to the east button and B to the south button. GamePad touch input is still missing, which can block progression.
 
 Read `/nxport/pmcs67_log.txt` and `/switch/nxport-pmcs67/logs/`. Compare guest input samples, scene transitions, draw counts, shader misses and frame intervals in the same scene. A 33.33 ms presentation interval alone cannot prove gameplay speed. Keep game files, generated code, private shader data, captures, logs, saves and NROs out of Git.
+
+## Validation and memory limits
+
+The first test failed after 4,800 presentations in Ryujinx. The stack reached deko3d memory allocation from a transfer-buffer cycle during a depth copy. The 2,304 MiB heap still had 409 MiB of aggregate headroom on the last sample, but its arena had grown to 2,270 MiB. The memory governor had discarded idle transfer buffers 143 times (2,336.6 MiB cumulatively) and the renderer had allocated 152 replacements or initial spares. Aggregate free bytes do not guarantee a contiguous allocation.
+
+Revision 02 requests a 2,560 MiB heap and runs the memory budget in measurement-only mode. Homebrew Menu can override the requested heap size. Read the actual capacity from the run log. Both settings changed together, so this comparison cannot attribute the result to either one alone.
+
+In Ryujinx the second revision reached the requested stop after 7,540 presentations. It reported 2,869 MiB used out of a 3,285 MiB guest process budget. The lowest recorded headroom inside the heap was 429 MiB. These counters cover different levels of allocation. The memory shown for the whole emulator on the host includes emulator overhead. Check both guest counters again on hardware and in later scenes.
+
+## Checking the first visit
+
+Both the Stage 66 live run and the first Stage 67 builds showed retained paint and dark silhouettes in Port Prisma. The older two-frame playtest used a separate renderer. Passing those two comparisons did not validate the shared live pipeline.
+
+Revision 03 resets the Switch stencil reference at the start of each render pass. The shared command stream assumes a fresh reference of zero, so a pass starting with zero may never issue a setter. Retaining the previous pass’s reference could prevent the lighting mask from being cleared. A diagnostic readback between draws also reset the state and could hide the bug.
+
+For regression checks use the normal batched renderer with no per-draw readbacks. Wait for the first dialogue, advance until all three characters are present, then walk left. Check the white sign beyond the water, orange letters on the near sign, blue water below the dock, and clear visibility across the boat, stairs and crates as the camera moves. The revision 03 emulator run passed these checks. Small dark speckles remained. No physical result is implied.
 
 ## Tuning groups for the EU test
 
@@ -84,6 +103,6 @@ Use one group at a time when comparing against the baseline. These switches are 
 | Uniform staging | `NWIIU_GPU_BATCH=2`, `NWIIU_UNIFORM_DIRECT=1`, `NWIIU_NX_UNIFORM_INPLACE=1`, `NWIIU_NX_UNIFORM_ZERO_RING=1`, `NWIIU_NX_UNIFORM_SKIP=1`, `NWIIU_NX_BIND_SHADOW=1` | Text, characters and lighting across consecutive draws. |
 | Display lists | `NWIIU_NX_GEN=1`, `NWIIU_NX_GEN_KINDS=all,shader`, `NWIIU_NX_GEN_INVAL=narrow`, `NWIIU_NX_DL_MEMO=1`, `NWIIU_DL_FRONT_INDEX=1`, `NWIIU_SHADER_SPANS=1`, `NWIIU_DL_RERECORD_ORPHAN=1` | Texture changes and draw order after revisiting a scene. |
 | Queue overlap | `NWIIU_RENDER_THREAD_SNAP=2`, `NWIIU_RENDER_THREAD_SURF_ASYNC=2`, `NWIIU_NX_ASYNC_SUBMIT=2` | Flicker, dropped draws and stale data. Test the more aggressive `NWIIU_DD_FAST=3`, `NWIIU_DD_PIPE=1` and `NWIIU_DD_SURFACE_TRUST=8` separately. These can change when a draw or surface copy becomes visible to the guest. |
-| Memory | `NWIIU_MEMBUDGET=census` for measurement, `NWIIU_MEMBUDGET=1` to trim under pressure | Track the minimum headroom and any allocation failures during loading and long play. |
+| Memory | `NWIIU_MEMBUDGET=census` for measurement. Avoid automatic trimming on this route until spare-buffer churn is addressed | Track the minimum headroom and any allocation failures during loading and long play. |
 
 When comparing against the earlier EU kit, check that the cache and build both use translator stamp `1f1c364a6951a591-edf67fbd5a38dec1`. The local build reused this stamp after checking the translator changes. Use the default source-derived stamp with a fresh translation cache.

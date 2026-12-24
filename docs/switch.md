@@ -8,7 +8,7 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 
 - **Yoshi’s Woolly World EU v16** is the initial live runner configuration. The contributor compared frames in Ryujinx at the same phase with four draw settings enabled and disabled. They reported 20–40% fewer uniform bytes per draw, 30% fewer binds per draw and 3–9% fewer deko3d commands per draw. These are workload counts. They do not establish performance on a Switch. [Mac results and limitations](games/yoshi.md) are tracked separately.
 - **Color Splash EU v0** now links and boots through the shared runtime. In Ryujinx the scripted Stage 66 run reached Port Prisma dialogue and movement. The rear sign appeared painted on the first visit, water differed and dark shapes remained. Hardware progression is still unverified.
-- [Stage 67 and the EU build recipe](switch-color-splash.md) cover the new scheduler, display-list and uniform optimisations. Switch audio via audout is opt-in with `NWIIU_NX_AUDIO=1`. The EU tests use muted output. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
+- [Stage 67 and the EU build recipe](switch-color-splash.md) cover the new scheduler, display-list and uniform optimisations. Switch audio via audout is opt-in with `NWIIU_NX_AUDIO=1`. The EU baseline is muted. The audio-enabled run produced stereo samples with underruns. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
 
 ## Stage 66 baseline and hardware limits
 
