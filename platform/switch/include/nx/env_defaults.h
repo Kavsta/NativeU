@@ -1,4 +1,4 @@
-// nxm2b: environment defaults for the Switch bring-up build, applied after sdmc:/switch/nxport-yoshi/env.txt.
+// nxm2b: environment defaults for the Switch bring-up build, applied after sdmc:/switch/nxport-<slug>/env.txt.
 // A value from env.txt always wins (a default only fills a name that is unset), so a run can turn any of them off.
 //  - NWIIU_PIPELINE_RETRY=1: a pipeline the shim cannot build (no offline SPIR-V/DKSH yet) drops that draw and is
 //    retried later, instead of the exception ending the title (wiiu_gpu.h build_pipeline_or_skip).

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "runtime/env_cache.h"
+#include "runtime/hot_inline.h"
+#include "runtime/hot_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -106,14 +108,123 @@ public:
         const uint8_t attr = fast_attr_[address >> 12];
         return (attr & span) || ((attr & one) && (address & (kPageSize - 1)) <= kPageSize - sizeof(T));
     }
-    uint8_t read8(uint32_t address, uint32_t pc) const {
+    // nxguest: split accessors. *_hot is the inline part (one attribute load, one bit test, the access);
+    // everything else (the in-page second chance on the last fast page of a run, the flat mapping, the
+    // slow path) is in one cold out-of-line *_miss per width. Same result as the legacy accessors for every
+    // address (memory_fast_test fuzzes both); GCC builds (NWII_HOT_INLINE) route read*/write* through them.
+    template <class T>
+    static constexpr uint8_t span_bit(bool write) {
+        // A byte never crosses a page: the plain fast bit is enough.
+        return sizeof(T) == 1 ? (write ? kFastWrite : kFastRead) : (write ? kSpanWrite : kSpanRead);
+    }
+    template <class T>
+    static T swap_bytes(T raw) {
+        if constexpr (sizeof(T) == 1) return raw;
+        else if constexpr (sizeof(T) == 2) return NWII_BSWAP16(raw);
+        else if constexpr (sizeof(T) == 4) return NWII_BSWAP32(raw);
+        else return NWII_BSWAP64(raw);
+    }
+    // The guest arena is accessed through an alignment-1 alias of T itself, not through memcpy on a byte
+    // pointer: a byte store may alias every object (GCC then reloads fast_attr_ and every CPUContext field
+    // after each guest store), a T store only aliases T. Guest bytes are only ever accessed as these
+    // integer types or as raw bytes, never as host pointers or the CPUContext.
+#if defined(__GNUC__) || defined(__clang__)
+    template <class T>
+    using unaligned_t [[gnu::aligned(1)]] = T;
+#else
+    template <class T>
+    using unaligned_t = T;
+#endif
+    // nxguest --bail-miss: the inline page test of load_hot/store_hot alone. Generated code tests it before
+    // an access and leaves the block on a miss (the access then folds to the plain fast path: no call, no frame).
+    // nxguest: why an inline access of `width` bytes at address misses (bail diagnostics, NWIIU_EXIT_CAUSES):
+    // 0 inline path would take it, 1 page never touched, 2 touched but no fast bit (permissions / partial page),
+    // 3 unused since the in-page fallback (was: fast page without the span bit), 4 crosses into the next page.
+    int miss_class(uint32_t address, uint32_t width, bool write) const;
+    // nxguest --bail-miss: bail only where the inline table can say yes at all (fast arena with fast bits). Without
+    // the arena (an NRO under Ryujinx: no svcMapPhysicalMemory) every test misses; the block then keeps going through
+    // the out-of-line accessor instead of leaving it for the interpreter at every access (nxgB1/nxgD1: ~90k bails/f).
+    bool bail_on() const { return arena_ != nullptr && fast_bits_; }
+    // The span bit (page and next page fast) alone, or (only tested when it is clear) a fast page with the access
+    // inside it: the last fast page of a mapping (stack tops, heap ends) stays on the inline path.
+    template <class T>
+    NWII_FORCE_INLINE bool fast_span_ok(uint32_t address, bool write) const {
+        const uint8_t attr = fast_attr_[address >> 12];
+        if (attr & span_bit<T>(write)) [[likely]] return true;
+        if constexpr (sizeof(T) == 1) {
+            return false;
+        } else {
+            return (attr & (write ? kFastWrite : kFastRead)) != 0 && (address & 0xFFFu) <= 0x1000u - sizeof(T);
+        }
+    }
+    template <class T>
+    NWII_FORCE_INLINE T load_hot(uint32_t address, uint32_t pc) const {
+        if (fast_span_ok<T>(address, false)) [[likely]] {
+            return swap_bytes<T>(*reinterpret_cast<const unaligned_t<T>*>(fast_attr_ + kAttrBytes + address));
+        }
+        return load_miss<T>(address, pc);
+    }
+    template <class T>
+    NWII_FORCE_INLINE void store_hot(uint32_t address, T value, uint32_t pc) {
+        if (fast_span_ok<T>(address, true)) [[likely]] {
+            *reinterpret_cast<unaligned_t<T>*>(fast_attr_ + kAttrBytes + address) = swap_bytes<T>(value);
+            return;
+        }
+        store_miss<T>(address, value, pc);
+    }
+    template <class T>
+    NWII_COLD_PATH T load_miss(uint32_t address, uint32_t pc) const {
+        const bool fast = sizeof(T) == 1 ? (fast_attr_[address >> 12] & kFastRead) != 0
+                                         : fast_ok<T>(address, kFastRead, kSpanRead);
+        if (fast) {
+            T raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return swap_bytes<T>(raw);
+        }
+        if (flat_base_ != nullptr) {
+            T raw;
+            std::memcpy(&raw, flat_base_ + address, sizeof raw);
+            return swap_bytes<T>(raw);
+        }
+        if constexpr (sizeof(T) == 1) return read8_slow(address, pc);
+        else if constexpr (sizeof(T) == 2) return read16_slow(address, pc);
+        else if constexpr (sizeof(T) == 4) return read32_slow(address, pc);
+        else return read64_slow(address, pc);
+    }
+    template <class T>
+    NWII_COLD_PATH void store_miss(uint32_t address, T value, uint32_t pc) {
+        const bool fast = sizeof(T) == 1 ? (fast_attr_[address >> 12] & kFastWrite) != 0
+                                         : fast_ok<T>(address, kFastWrite, kSpanWrite);
+        if (fast) {
+            const T raw = swap_bytes<T>(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
+        if (flat_base_ != nullptr) {
+            const T raw = swap_bytes<T>(value);
+            std::memcpy(mutable_flat() + address, &raw, sizeof raw);
+            return;
+        }
+        if constexpr (sizeof(T) == 1) write8_slow(address, value, pc);
+        else if constexpr (sizeof(T) == 2) write16_slow(address, value, pc);
+        else if constexpr (sizeof(T) == 4) write32_slow(address, value, pc);
+        else write64_slow(address, value, pc);
+    }
+    NWII_HOT_ATTR uint8_t read8(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint8_t>(address, pc);
+#else
         if (fast_attr_[address >> 12] & kFastRead) [[likely]]
             return (fast_attr_ + kAttrBytes)[address];
         if (flat_base_ != nullptr)
             return flat_base_[address];
         return read8_slow(address, pc);
+#endif
     }
-    uint16_t read16(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint16_t read16(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint16_t>(address, pc);
+#else
         if (fast_ok<uint16_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint16_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -125,8 +236,12 @@ public:
             return NWII_BSWAP16(raw);
         }
         return read16_slow(address, pc);
+#endif
     }
-    uint32_t read32(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint32_t read32(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint32_t>(address, pc);
+#else
         if (fast_ok<uint32_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint32_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -138,8 +253,12 @@ public:
             return NWII_BSWAP32(raw);
         }
         return read32_slow(address, pc);
+#endif
     }
-    uint64_t read64(uint32_t address, uint32_t pc) const {
+    NWII_HOT_ATTR uint64_t read64(uint32_t address, uint32_t pc) const {
+#if NWII_HOT_INLINE
+        return load_hot<uint64_t>(address, pc);
+#else
         if (fast_ok<uint64_t>(address, kFastRead, kSpanRead)) [[likely]] {
             uint64_t raw;
             std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
@@ -151,8 +270,12 @@ public:
             return NWII_BSWAP64(raw);
         }
         return read64_slow(address, pc);
+#endif
     }
-    void write8(uint32_t address, uint8_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write8(uint32_t address, uint8_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint8_t>(address, value, pc);
+#else
         if (fast_attr_[address >> 12] & kFastWrite) [[likely]] {
             (fast_attr_ + kAttrBytes)[address] = value;
             return;
@@ -162,8 +285,12 @@ public:
             return;
         }
         write8_slow(address, value, pc);
+#endif
     }
-    void write16(uint32_t address, uint16_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write16(uint32_t address, uint16_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint16_t>(address, value, pc);
+#else
         if (fast_ok<uint16_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint16_t raw = NWII_BSWAP16(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -175,8 +302,12 @@ public:
             return;
         }
         write16_slow(address, value, pc);
+#endif
     }
-    void write32(uint32_t address, uint32_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write32(uint32_t address, uint32_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint32_t>(address, value, pc);
+#else
         if (fast_ok<uint32_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint32_t raw = NWII_BSWAP32(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -188,8 +319,12 @@ public:
             return;
         }
         write32_slow(address, value, pc);
+#endif
     }
-    void write64(uint32_t address, uint64_t value, uint32_t pc) {
+    NWII_HOT_ATTR void write64(uint32_t address, uint64_t value, uint32_t pc) {
+#if NWII_HOT_INLINE
+        return store_hot<uint64_t>(address, value, pc);
+#else
         if (fast_ok<uint64_t>(address, kFastWrite, kSpanWrite)) [[likely]] {
             const uint64_t raw = NWII_BSWAP64(value);
             std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
@@ -201,6 +336,7 @@ public:
             return;
         }
         write64_slow(address, value, pc);
+#endif
     }
     // Non-faulting probe for a straight-line native region. Borrow only
     // until the next mapping change or callback. The same full-page flags
@@ -244,6 +380,8 @@ public:
     }
     // Marks the pages of a span written through checked_span as resident.
     void mark_written(uint32_t address, uint32_t size);
+    // mark_written without the nxgen bump: for the bulk writers, whose GenNoteWrite bumps once after the bytes land.
+    void mark_pages_written(uint32_t address, uint32_t size);
     // pmspeed3: direct view of `size` guest bytes (raw big-endian bytes) when
     // the flat mapping is active, else null. Same bytes read_bytes copies,
     // without the copy; the caller must not write through it.
@@ -360,6 +498,14 @@ public:
     bool compare_exchange32(uint32_t address, uint32_t expected,
                             uint32_t desired, uint32_t pc);
 
+    // pinregs: the per-page attribute table for runtime/pinned_args.h (blocks
+    // generated with --pinned-args carry it, and table + kPinnedAttrBytes as
+    // the arena base, in registers). Always valid: the shared all-zero table
+    // when there is no arena, so the inline test fails and every access takes
+    // the ordinary accessor.
+    static constexpr uint32_t kPinnedAttrBytes = uint32_t{1} << 20;
+    uint8_t* pinned_attr() const { return fast_attr_; }
+
 private:
     static constexpr uint32_t kPageSize = 0x1000;
 
@@ -371,9 +517,17 @@ private:
     // clear drops them with the page bits). 8 = kFastExecute (memory.cpp).
     static constexpr uint8_t kSpanRead = 0x10;
     static constexpr uint8_t kSpanWrite = 0x20;
+    static_assert(kAttrBytes == kPinnedAttrBytes && kPageSize == 0x1000 &&
+                  kFastRead == 1 && kFastWrite == 2,
+                  "runtime/pinned_args.h repeats these values");
 
     bool arena_active() const { return arena_ != nullptr; }
     void touch_page(uint32_t page_index);
+    // nxguest NWIIU_GMEM_READ_TOUCH=1: a slow-path read of a mapped readable page nobody has written yet marks it
+    // touched (fast) instead of returning zero through the slow path on every later read.
+    void read_touch(uint32_t address) const;
+    // nxguest: permission bits of a page that mappings_ cover completely with one permission set, else 0x80.
+    uint8_t page_covered_bits(uint32_t page_index) const;
     void validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                        MemoryAccess access) const;
     void validate_range_slow(uint32_t address, uint32_t size, uint32_t pc,
@@ -403,6 +557,18 @@ private:
     // flat_base_ is only set from a host mapping the guest may write through.
     uint8_t* mutable_flat() { return const_cast<uint8_t*>(flat_base_); }
 
+    // NWII_HOT_LAYOUT miss side: flat mapping first, then the *_slow path.
+    // Always built, so one runtime library serves both kinds of shard.
+public:
+    NWII_HL_COLD uint8_t read8_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint16_t read16_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint32_t read32_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD uint64_t read64_cold(uint32_t address, uint32_t pc) const;
+    NWII_HL_COLD void write8_cold(uint32_t address, uint8_t value, uint32_t pc);
+    NWII_HL_COLD void write16_cold(uint32_t address, uint16_t value, uint32_t pc);
+    NWII_HL_COLD void write32_cold(uint32_t address, uint32_t value, uint32_t pc);
+    NWII_HL_COLD void write64_cold(uint32_t address, uint64_t value, uint32_t pc);
+private:
     uint8_t read8_slow(uint32_t address, uint32_t pc) const;
     uint16_t read16_slow(uint32_t address, uint32_t pc) const;
     uint32_t read32_slow(uint32_t address, uint32_t pc) const;
@@ -419,6 +585,9 @@ private:
     uint8_t* arena_{};  // base of the mapping (attribute table), or null
     GmemMode mode_{GmemMode::legacy};
     bool fast_bits_{};
+    bool sparse_bits_{};
+    bool read_touch_{};  // nxguest NWIIU_GMEM_READ_TOUCH
+    bool merge_pages_{};  // nxguest NWIIU_GMEM_MERGE_PAGES
     bool trace_on_{};  // a memory trace env was set at construction
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};

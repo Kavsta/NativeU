@@ -83,6 +83,27 @@ inline size_t parse_ring_slots(const char* value, size_t fallback = 256) {
     return slots < 64 ? 64 : slots > kMaxRingSlots ? kMaxRingSlots : slots;
 }
 
+// nxrender R1b NWIIU_RENDER_THREAD_REFILL (default off = 1 slot): how many
+// slots must be free again before a producer that found the ring full goes
+// on. Off, a full ring hands the guest one slot per completed command: one
+// condition-variable round trip on both threads per command (Switch menu,
+// hw17: 801 commands/frame, full=153820, ~557 waits/frame). "1" / "half" =
+// capacity/2 (one park per half ring), a number = that many slots (clamped
+// to 1..capacity). Order and fences are unchanged: the producer only waits
+// longer before reusing slots that the consumer has already completed.
+inline size_t parse_refill(const char* value, size_t capacity) {
+    if (value == nullptr || *value == 0 || capacity == 0) return 1;
+    const std::string_view text{value};
+    if (text == "1" || text == "half") return capacity / 2 > 0 ? capacity / 2 : 1;
+    size_t slots = 0;
+    for (const char c : text) {
+        if (c < '0' || c > '9') return 1;
+        slots = slots * 10 + static_cast<size_t>(c - '0');
+        if (slots > capacity) return capacity;
+    }
+    return slots == 0 ? 1 : slots;
+}
+
 inline void cpu_relax() {
 #if defined(__aarch64__)
     __asm__ __volatile__("isb");
@@ -140,6 +161,11 @@ public:
     Ring& operator=(const Ring&) = delete;
 
     size_t capacity() const { return mask_ + 1; }
+    // nxrender R1b: free slots a full ring waits for (parse_refill); 1 = legacy.
+    void set_refill(size_t slots) {
+        refill_ = slots < 1 ? 1 : slots > capacity() ? capacity() : slots;
+    }
+    size_t refill() const { return refill_; }
 
     // ---- producer ----
     // Slot for the next command. Blocks while the ring is full (back
@@ -148,7 +174,7 @@ public:
         const uint64_t head = head_.load(std::memory_order_relaxed);
         if (head - tail_.load(std::memory_order_acquire) >= capacity()) {
             full_waits_.fetch_add(1, std::memory_order_relaxed);
-            if (!wait(head - capacity() + 1)) {
+            if (!wait(head - capacity() + refill_)) {
                 // Failed and still full: the command is dropped, the caller
                 // gets a private slot so it never touches one in use.
                 if (overflow_ == nullptr) overflow_ = std::make_unique<T>();
@@ -199,6 +225,28 @@ public:
         return tail_.load(std::memory_order_seq_cst) >= ticket;
     }
     bool drain() { return wait(submitted()); }
+    // ddcemu NWIIU_DD_FAST=3: commands the consumer has dequeued (taken
+    // ownership of with take(); every completed command counts as taken).
+    uint64_t taken() const {
+        return std::max(taken_.load(std::memory_order_seq_cst), tail_.load(std::memory_order_seq_cst));
+    }
+    // Blocks until `ticket` commands are dequeued (not executed). Does not
+    // publish waiting_ticket(): a producer parked here must not make the
+    // consumer finish deferred work early (yoshidraw SO_BATCH Idle rule).
+    bool wait_taken(uint64_t ticket) {
+        for (uint32_t i = 0;; ++i) {
+            if (taken() >= ticket) return true;
+            if (failed_.load(std::memory_order_acquire)) return false;
+            if (i >= spin_) break;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        ++producer_parks_;
+        waiting_taken_.store(ticket, std::memory_order_seq_cst);
+        done_cv_.wait(lock, [&] { return taken() >= ticket || failed_.load(std::memory_order_acquire); });
+        waiting_taken_.store(0, std::memory_order_seq_cst);
+        return taken() >= ticket;
+    }
 
     // ---- consumer ----
     // Oldest unfinished command, or nullptr when the ring is empty.
@@ -207,10 +255,34 @@ public:
         if (tail == head_.load(std::memory_order_seq_cst)) return nullptr;
         return &slots_[tail & mask_];
     }
+    // yoshidraw NWIIU_SO_HOIST: the i-th queued command after the oldest
+    // (i = 0 is peek()), or nullptr past the newest published one. Consumer only;
+    // the producer never writes a published slot before it is completed.
+    T* peek_ahead(size_t i) {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail + i >= head_.load(std::memory_order_seq_cst)) return nullptr;
+        return &slots_[(tail + i) & mask_];
+    }
+    // ddcemu: the command from peek() is dequeued (the consumer owns it and
+    // will execute it). Releases a wait_taken() for its ticket.
+    void take() {
+        const auto t = tail_.load(std::memory_order_relaxed) + 1;
+        if (taken_.load(std::memory_order_relaxed) >= t) return;
+        taken_.store(t, std::memory_order_seq_cst);
+        if (waiting_taken_.load(std::memory_order_seq_cst) == t) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
+    }
     // Marks the command from peek() finished and releases its fence.
     void complete() {
         const auto completed = tail_.load(std::memory_order_relaxed) + 1;
         tail_.store(completed, std::memory_order_seq_cst);
+        // ddcemu: a completion also counts as taken (take() skipped)
+        if (const auto wt = waiting_taken_.load(std::memory_order_seq_cst); wt != 0 && wt <= completed) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_one();
+        }
         // A single producer waits for one exact ticket. Earlier completions
         // cannot satisfy it. The producer rechecks tail_ after publishing
         // its ticket so a completion racing with parking cannot be lost.
@@ -283,12 +355,15 @@ private:
     alignas(128) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
     alignas(128) std::atomic<bool> consumer_parked_{false};
     std::atomic<uint64_t> waiting_ticket_{0};
+    std::atomic<uint64_t> taken_{0};          // ddcemu: dequeued (consumer writes)
+    std::atomic<uint64_t> waiting_taken_{0};  // ddcemu: ticket a producer waits to be dequeued
     std::atomic<bool> interrupt_{false};
     std::atomic<bool> failed_{false};
     std::atomic<uint64_t> max_depth_{0};
     std::atomic<uint64_t> full_waits_{0};  // written by producer, sampled by consumer
     std::unique_ptr<T> overflow_;  // producer only
     bool dropping_{};              // producer only
+    size_t refill_{1};             // producer only (set before use)
     std::atomic<uint64_t> producer_parks_{0};
     std::atomic<uint64_t> consumer_parks_{0};
     std::mutex mutex_;
@@ -314,6 +389,16 @@ public:
         const auto it = find(key);
         return it != nullptr && it->handled;
     }
+    // nxtitle: the same prediction plus the number of consecutive "handled"
+    // answers the render thread has published for `key` (0 when unknown or
+    // the last answer was "not handled"; saturates at kStreakCap).
+    bool predict_handled(uint64_t key, uint32_t& streak) {
+        std::lock_guard lock(mutex_);
+        const auto it = find(key);
+        streak = it != nullptr && it->handled ? it->streak : 0u;
+        return it != nullptr && it->handled;
+    }
+    static constexpr uint32_t kStreakCap = 1u << 20;
     // Render thread: the answer for one executed request. Returns true when
     // the request was queued without a wait and was not handled (the caller
     // must run the fallback).
@@ -325,7 +410,10 @@ public:
                 entry = &entries_[next_];
                 next_ = (next_ + 1) % kEntries;
                 entry->key = key;
+                entry->streak = 0;  // a replaced slot starts a new streak
             }
+            if (!handled) entry->streak = 0;
+            else if (entry->streak < kStreakCap) ++entry->streak;
             entry->handled = handled;
         }
         if (queued_async && !handled) {
@@ -348,6 +436,7 @@ private:
     struct Entry {
         uint64_t key{};
         bool handled{};
+        uint32_t streak{};  // consecutive handled answers (nxtitle surface trust)
     };
     // Small fixed table (a title issues a handful of distinct requests per
     // frame); round-robin replacement, so memory stays bounded.
@@ -819,6 +908,12 @@ public:
                 return true;
         }
         return false;
+    }
+    // True when no captured range covers any byte of [address, address + size).
+    // nxF3a: a range inside the cached gap is answered without the linear scan.
+    bool clear_of(uint32_t address, uint64_t size) const {
+        if (size && address >= gap_begin_ && address + size <= gap_end_) return true;
+        return !overlaps(address, size);
     }
     // index of the range that served the last successful find()
     size_t last() const { return last_; }

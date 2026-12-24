@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/key_less.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -6,6 +7,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/cp_prof.h"
 #include "runtime/uniform_direct.h"
+#include "runtime/uniform_pool.h"
 #include "runtime/gpu_time.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
@@ -29,6 +31,7 @@
 #include "runtime/so_batch.h"
 #include <unordered_map>
 #include "runtime/latte_shader.h"
+#include "runtime/latte_so_gather.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
@@ -56,22 +59,67 @@
 #include <tuple>
 #include <vector>
 
+#if defined(__SWITCH__)
+// nxrender R2b: Switch SDL_GPU shim (platform/switch nx_sdl_gpu.cpp) push of an
+// image whose zero hole is not stored: head bytes, hole bytes, tail bytes.
+// zero_hole = write zeros into the hole, else leave it unwritten.
+bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot,
+                                const void* head, uint32_t head_bytes, uint32_t hole_bytes,
+                                const void* tail, uint32_t tail_bytes, bool zero_hole);
+#endif
+
 namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    // nxrender R2b NWIIU_NX_UNIFORM_SPARSE (Switch only): the renderer names
+    // the zero hole of the next draw's stage images (unidirect::fetch_hole);
+    // consumed by that draw (stream path) and cleared by every draw().
+    bool uniform_sparse() const { return uni_sparse_ != unidirect::Sparse::Off; }
+    void set_uniform_holes(unidirect::Hole vertex, unidirect::Hole fragment) {
+        pending_hole_vs_ = vertex;
+        pending_hole_fs_ = fragment;
+    }
+    // nxrender R3 NWIIU_RESIDENT_INDEX=1 (default off, stream path): the next
+    // draw's indices are this PREP-DRAW record's vector; they get one resident
+    // GPU index buffer instead of a staging copy + upload every frame.
+    bool resident_index() const { return resident_index_; }
+    void set_index_owner(std::shared_ptr<const std::vector<uint32_t>> owner) {
+        pending_index_owner_ = std::move(owner);
+    }
+    uint64_t uniform_sparse_saved_bytes() {
+        const uint64_t v = uni_sparse_saved_;
+        uni_sparse_saved_ = 0;
+        return v;
+    }
     // nucp S1 NWIIU_UNIFORM_DIRECT counters (render thread).
-    struct UniformDirectStats { uint64_t dedup{}, skipped{}; };
+    struct UniformDirectStats {
+        uint64_t dedup{}, skipped{};
+        unipool::Stats pool{};  // nxL1A NWIIU_NX_UNIFORM_INPLACE
+        size_t pool_kb{};
+    };
     UniformDirectStats uniform_direct_stats() {
         UniformDirectStats s{uni_dedupe_vs_.hits + uni_dedupe_fs_.hits, uni_push_.skipped};
         uni_dedupe_vs_.hits = uni_dedupe_fs_.hits = 0;
         uni_push_.skipped = 0;
+        if (uni_pool_) {
+            s.pool = std::exchange(uni_pool_->stats(), unipool::Stats{});
+            s.pool_kb = uni_pool_->bytes() >> 10;
+        }
         return s;
+    }
+    // nxL1A NWIIU_NX_UNIFORM_INPLACE=1 (stream path + UNIFORM_DIRECT): the
+    // renderer builds stage images in pooled buffers the batch keeps as they
+    // are (no staging copy). nullptr = build into your own scratch.
+    bool uniform_inplace() const { return uni_pool_ != nullptr; }
+    unipool::Buf* uniform_scratch(int stage) {
+        return uni_pool_ ? uni_pool_->scratch(stage) : nullptr;
     }
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
         if (resident_reuse_ != resident) resident_vertices_.clear();
+        if (resident_reuse_ != resident) resident_indices_.clear();
         if (trace && !stage_trace_) stage_trace_batches_ = 0;
         stage_reuse_ = reuse; stage_trace_ = trace; stage_swap_ = swap;
         resident_reuse_ = resident;
@@ -158,6 +206,12 @@ public:
         // pmload NWIIU_RES_SCALE: the GPU texture is width*scale x height*scale;
         // width/height stay the GUEST size everywhere else in the renderer.
         uint8_t scale{1};
+        // NWIIU_RT_SCALE (rt_scale.h): the GPU texture is width/down x height/down
+        // (a render-side downscale such as a 1024 shadow map at 512). Never
+        // combined with scale > 1.
+        uint8_t down{1};
+        uint32_t gw() const { return resscale::gpu_dim(width, scale, down); }
+        uint32_t gh() const { return resscale::gpu_dim(height, scale, down); }
     };
 
     // Optional per-draw extras (pmfmt): colour targets 1..N for MRT passes
@@ -271,6 +325,11 @@ public:
             return view != nullptr ? std::span<const uint8_t>(*view)
                                    : std::span<const uint8_t>(data);
         }
+        // yoshidraw2 NWIIU_SO_GPU: the decoded stream already lives in a GPU
+        // buffer (stream-out gather); `data`/`view` stay empty.
+        SDL_GPUBuffer* gpu_buffer{};
+        uint32_t gpu_offset{};
+        std::shared_ptr<SDL_GPUBuffer> gpu_hold;
     };
 
     struct RectVertex {
@@ -449,8 +508,14 @@ public:
         SDL_WaitForGPUIdle(device_);
         // Resource deleters capture device_: release owners before destroying it.
         vb_pool_.clear();
+        sog_jobs_.clear(); sog_gathers_.clear(); sog_segs_.clear(); sog_dst_.reset(); sog_pool_.clear();
+        if (sog_gather_pipe_ != nullptr) SDL_ReleaseGPUComputePipeline(device_, sog_gather_pipe_);
+        if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
+        if (sog_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_down_);
         resident_uploads_.clear();
+        index_holds_.clear();
         resident_vertices_.clear();
+        resident_indices_.clear();
         // pm30: slab buffers go before the device; regions still held elsewhere
         // only return to the allocator afterwards.
         if (slab_pool_) slab_pool_->release_all();
@@ -477,10 +542,9 @@ public:
             SDL_ReleaseGPUComputePipeline(device_, pipeline);
         }
         if (so_in_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_in_);
-        for (auto& [buffer, cap] : so_in_pool_)
-            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
-        if (so_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_up_);
-        if (so_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, so_down_);
+        so_main_.device = device_;
+        so_main_.release(false);
+        so_own_.release(true);
         if (so_out_ != nullptr) SDL_ReleaseGPUBuffer(device_, so_out_);
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
@@ -492,14 +556,14 @@ public:
     Texture create_target(uint32_t width, uint32_t height,
                           std::span<const uint8_t> pixels = {},
                           HostFormat format = HostFormat::rgba8,
-                          uint32_t scale = 1) {
+                          uint32_t scale = 1, uint32_t down = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -508,7 +572,7 @@ public:
             fail("SDL_CreateGPUTexture target");
         }
         Texture result{texture, width, height, format, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -516,7 +580,7 @@ public:
     }
 
     Texture create_depth_target(uint32_t width, uint32_t height,
-                                uint32_t scale = 1) {
+                                uint32_t scale = 1, uint32_t down = 1) {
         if (!depth_supported()) {
             fail("no depth format");
         }
@@ -525,8 +589,8 @@ public:
         info.format = depth_format_;
         info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -535,7 +599,7 @@ public:
             fail("SDL_CreateGPUTexture depth");
         }
         return Texture{texture, width, height, HostFormat::rgba8, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
     }
 
     // wwhd4 NWIIU_DEPTH_ARRAY: a depth 2D array texture that is only sampled
@@ -598,13 +662,13 @@ public:
     Texture create_texture(uint32_t width, uint32_t height,
                            std::span<const uint8_t> pixels,
                            HostFormat format = HostFormat::rgba8,
-                           uint32_t levels = 1, uint32_t scale = 1) {
+                           uint32_t levels = 1, uint32_t scale = 1, uint32_t down = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         if (levels > 1 && is_rgba8_family(format) &&
@@ -626,7 +690,8 @@ public:
             fail("SDL_CreateGPUTexture sampled");
         }
         Texture result{texture, width, height, format,
-                       static_cast<uint8_t>(levels), static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(levels), static_cast<uint8_t>(scale),
+                       static_cast<uint8_t>(down)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -704,20 +769,20 @@ public:
     void copy(Texture source, Texture destination,
               stream::CopyWhy why = stream::CopyWhy::unknown,
               uint32_t dst_layer = 0, uint32_t dst_mip = 0) {
-        if (source.scale != destination.scale) {
+        if (source.scale != destination.scale || source.down != destination.down) {
             // pmload: a scaled and an unscaled target never share a region copy
             // (the allowlist is by size, so same-size copies match).
-            std::fprintf(stderr, "RES-SCALE copy skipped: scale %u -> %u\n",
-                         source.scale, destination.scale);
+            std::fprintf(stderr, "RES-SCALE copy skipped: scale %u/%u -> %u/%u\n",
+                         source.scale, source.down, destination.scale, destination.down);
             return;
         }
         if (dst_mip >= destination.levels || dst_mip >= 32) {
             throw std::runtime_error("GPU copy destination mip out of range");
         }
-        const uint32_t cw = std::min(source.width * source.scale,
-                                     std::max(1u, (destination.width * destination.scale) >> dst_mip));
-        const uint32_t ch = std::min(source.height * source.scale,
-                                     std::max(1u, (destination.height * destination.scale) >> dst_mip));
+        const uint32_t cw = std::min(source.gw(),
+                                     std::max(1u, destination.gw() >> dst_mip));
+        const uint32_t ch = std::min(source.gh(),
+                                     std::max(1u, destination.gh() >> dst_mip));
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
             if (dst_layer == 0 && dst_mip == 0 && copy_dedup_on() &&
@@ -857,7 +922,7 @@ public:
     // so the given levels are uploaded after it to replace the generated ones).
     void upload_levels(Texture texture, std::span<const uint8_t> level0,
                        const std::vector<std::vector<uint8_t>>& levels) {
-        if (texture.scale > 1 || levels.empty() || texture.levels <= 1) {
+        if (texture.scale > 1 || texture.down > 1 || levels.empty() || texture.levels <= 1) {
             upload(texture, level0);
             return;
         }
@@ -954,6 +1019,14 @@ public:
                                       (static_cast<size_t>(texture.width) * texture.height)),
                 texture.scale);
             pixels = scaled_pixels;
+        } else if (texture.down > 1) {
+            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
+            scaled_pixels = resscale::reduce_point(
+                pixels_in.data(), texture.gw(), texture.gh(),
+                static_cast<uint32_t>(pixels_in.size() /
+                                      (static_cast<size_t>(texture.width) * texture.height)),
+                texture.down);
+            pixels = scaled_pixels;
         }
         if ((gpu_sync_bits() & 2u) != 0) {
             flush();
@@ -963,8 +1036,8 @@ public:
                     pixels.size());
         if (upl_begin(texture.handle, texbatch::align_up(pixels.size()))) {
             const size_t at = upl_put(pixels.data(), pixels.size());
-            upl_.add_copy(texture.handle, 0, texture.width * texture.scale,
-                          texture.height * texture.scale, at);
+            upl_.add_copy(texture.handle, 0, texture.gw(),
+                          texture.gh(), at);
             if (texture.levels > 1) {
                 upl_.add_generate(texture.handle);
             }
@@ -982,10 +1055,10 @@ public:
         auto* command = command_buffer();
         auto* copy = SDL_BeginGPUCopyPass(command);
         const SDL_GPUTextureTransferInfo source{
-            transfer, 0, texture.width * texture.scale, texture.height * texture.scale};
+            transfer, 0, texture.gw(), texture.gh()};
         const SDL_GPUTextureRegion destination{
-            texture.handle, 0, 0, 0, 0, 0, texture.width * texture.scale,
-            texture.height * texture.scale, 1};
+            texture.handle, 0, 0, 0, 0, 0, texture.gw(),
+            texture.gh(), 1};
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
         if (texture.levels > 1) {
@@ -1047,9 +1120,13 @@ public:
             stream_draw(key, translated, target, streams, indices,
                         vertex_uniforms, fragment_uniforms, vertex_sampled,
                         sampled, extras, raster);
+            pending_hole_vs_ = pending_hole_fs_ = {};
+            pending_index_owner_.reset();
             timing_note(t0, false);
             return;
         }
+        pending_hole_vs_ = pending_hole_fs_ = {};  // only the stream path stores compact images
+        pending_index_owner_.reset();
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_immediate(key, translated, target, streams, indices,
@@ -1191,6 +1268,7 @@ private:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
@@ -1228,15 +1306,25 @@ public:
         }
         if (raster != nullptr && raster->depth.handle != nullptr) {
             rec.depth = raster->depth.handle;
+            if ((raster->depth.gw() != target.gw() || raster->depth.gh() != target.gh()) &&
+                (raster->depth.down > 1 || target.down > 1)) {
+                static bool warned = false;  // NWIIU_RT_SCALE rule hit only one of colour / depth
+                if (!warned) {
+                    warned = true;
+                    std::fprintf(stderr, "RT-SCALE colour %ux%u vs depth %ux%u differ (rule too narrow)\n",
+                                 target.gw(), target.gh(), raster->depth.gw(), raster->depth.gh());
+                }
+            }
             rec.depth_clear = raster->clear;
             if (const auto info = unpack_raster_key(raster->key); info && (raster->key >> 63) != 0) {
                 rec.ds_writes = stream::raster_writes_ds(*info);
             }
         }
         rec.dyn = dyn_state(raster);
-        rec.width = target.width * target.scale;
-        rec.height = target.height * target.scale;
+        rec.width = target.gw();
+        rec.height = target.gh();
         rec.scale = target.scale;
+        rec.down = target.down;
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& s : streams) {
@@ -1270,7 +1358,7 @@ public:
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
         cpprof::mark(cpprof::Align);
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1283,12 +1371,14 @@ public:
         }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
-        rec.index_offset = stage(std::span<const uint8_t>{
-            reinterpret_cast<const uint8_t*>(indices.data()),
-            indices.size_bytes()});
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, 1);
+        if (!stage_resident_index(rec, indices)) {
+            rec.index_offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()),
+                indices.size_bytes()});
+        }
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_, 1);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, 0),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_, 0),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1314,7 +1404,7 @@ public:
         }
         align_before_draw(target, extras, raster, vertex_sampled, sampled);
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1382,6 +1472,7 @@ public:
         }
         const auto upload_start = phase_now();
         auto* command = command_buffer();
+        encode_so_gpu(command);  // yoshidraw2: gathers before the draws that bind them
         const size_t bytes = arena_.used();
         if (ptrace_range_.contains(stage_swap_)) {
             std::fprintf(stderr, "PT swap=%u b=%u why=%s ent=%zu draws=%u bytes=%zu res=%zu\n",
@@ -1487,7 +1578,10 @@ public:
                     pass = SDL_BeginGPURenderPass(command, color.data(),
                                                   rec.color_count, nullptr);
                 }
-                bound = stream::BindState{};
+                if (nxmalloc::on())
+                    bound.reset();  // nxmalloc: keep the vectors' capacity
+                else
+                    bound = stream::BindState{};
                 ++stat_passes_;
                 break;
             }
@@ -1508,8 +1602,8 @@ public:
                                              0.0f, 1.0f};
                     if (rec.dyn.viewport) {
                         const auto& v = *rec.dyn.viewport;
-                        const auto r = resscale::scale_rect(
-                            {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, rec.scale);
+                        const auto r = resscale::scale_rect_f(
+                            {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, rec.scale, rec.down);
                         viewport = {r.x, r.y, r.w, r.h, v.min_depth, v.max_depth};
                     }
                     SDL_SetGPUViewport(pass, &viewport);
@@ -1519,8 +1613,8 @@ public:
                                   static_cast<int>(rec.height)};
                     if (rec.dyn.scissor) {
                         const auto& r = *rec.dyn.scissor;
-                        const auto q = resscale::scale_scissor(
-                            {r.x, r.y, r.w, r.h}, rec.scale);
+                        const auto q = resscale::scale_scissor_f(
+                            {r.x, r.y, r.w, r.h}, rec.scale, rec.down);
                         rect = {q.x, q.y, q.w, q.h};
                     }
                     SDL_SetGPUScissor(pass, &rect);
@@ -1538,7 +1632,10 @@ public:
                     vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
                                   binding.offset});
                 }
-                draw_bindings.geometry(pass, vb, {batch_buffer_, rec.index_offset});
+                draw_bindings.geometry(pass, vb,
+                                       {rec.index_buffer ? static_cast<SDL_GPUBuffer*>(rec.index_buffer)
+                                                         : batch_buffer_,
+                                        rec.index_offset});
                 const auto& tex = stream_.tex_pool();
                 const auto& smp = stream_.smp_pool();
                 if (decision.vs_samplers) {
@@ -1568,22 +1665,12 @@ public:
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
                 if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
-                    const unirange::PushScope range_scope(uniforms_[rec.fragment_uniform].holes,
-                                                          uniforms_[rec.fragment_uniform].nholes,
-                                                          uni_size(rec.fragment_uniform));
-                    SDL_PushGPUFragmentUniformData(
-                        command, 0, uni_bytes(rec.fragment_uniform),
-                        uni_size(rec.fragment_uniform));
+                    push_uniform(command, 1, rec.fragment_uniform);
                 }
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
                     if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
-                        const unirange::PushScope range_scope(uniforms_[sub.uniform].holes,
-                                                              uniforms_[sub.uniform].nholes,
-                                                              uni_size(sub.uniform));
-                        SDL_PushGPUVertexUniformData(command, 0,
-                                                     uni_bytes(sub.uniform),
-                                                     uni_size(sub.uniform));
+                        push_uniform(command, 0, sub.uniform);
                     }
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
@@ -1663,9 +1750,11 @@ public:
         has_queries_ = false;
         subs_.clear();
         vb_pool_.clear();
+        index_holds_.clear();
         resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
         vertex_stage_cache_.clear();
@@ -1769,7 +1858,7 @@ public:
               const DrawExtras& extras = {},
               const Raster* raster = nullptr) {
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1813,7 +1902,7 @@ public:
         const uint32_t color_count = fill_color_targets(color, target, extras);
         auto* pass = begin_draw_pass(command, color.data(), color_count, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
-        apply_raster_dynamic(pass, raster, target.scale);
+        apply_raster_dynamic(pass, raster, target.scale, target.down);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                      vertex_bindings.size());
@@ -1868,7 +1957,7 @@ public:
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
         auto* pipeline = graphics_pipeline(key, translated, streams,
-                                           target_formats(target, extras),
+                                           target_formats_list(target, extras).span(),
                                            raster ? raster->key : 0,
                                            raster ? raster->mrt_masks : 0,
                                            raster ? raster->mrt_blend
@@ -1910,7 +1999,7 @@ public:
         const uint32_t color_count = fill_color_targets(color, target, extras);
         auto* pass = begin_draw_pass(command, color.data(), color_count, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
-        apply_raster_dynamic(pass, raster, target.scale);
+        apply_raster_dynamic(pass, raster, target.scale, target.down);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                      vertex_bindings.size());
@@ -1974,8 +2063,8 @@ public:
     std::vector<uint8_t> download_raw(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download", texture.handle, 0);
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         const size_t size = static_cast<size_t>(iw) * ih *
                             texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
@@ -2007,6 +2096,13 @@ public:
                                           texel_bytes(texture.format),
                                           texture.scale);
         }
+        if (texture.down > 1 && !full) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(bytes.data(), iw, ih,
+                                           texel_bytes(texture.format), texture.down),
+                iw * texture.down, texture.width, texture.height,
+                texel_bytes(texture.format));
+        }
         return bytes;
     }
 
@@ -2020,18 +2116,27 @@ public:
         size_t size{};
         // pmload: reduce a scaled target to guest size on finish (scale > 1)
         uint32_t guest_w{}, guest_h{}, bpt{}, scale{1};
+        uint32_t down{1}, gpu_w{}, gpu_h{};  // NWIIU_RT_SCALE: expand on finish
     };
     AsyncRead begin_download_raw_async(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download_async", texture.handle, 0);
         AsyncRead read;
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         if (texture.scale > 1 && !full) {
             read.guest_w = texture.width;
             read.guest_h = texture.height;
             read.bpt = texel_bytes(texture.format);
             read.scale = texture.scale;
+        }
+        if (texture.down > 1 && !full) {
+            read.guest_w = texture.width;
+            read.guest_h = texture.height;
+            read.bpt = texel_bytes(texture.format);
+            read.down = texture.down;
+            read.gpu_w = iw;
+            read.gpu_h = ih;
         }
         read.size = static_cast<size_t>(iw) * ih *
                     texel_bytes(texture.format);
@@ -2065,7 +2170,13 @@ public:
         if (mapped == nullptr) {
             fail("SDL_MapGPUTransferBuffer async");
         }
-        if (read.scale > 1) {
+        if (read.down > 1) {
+            const auto expanded = resscale::crop_rows(
+                resscale::upsample_nearest(static_cast<const uint8_t*>(mapped),
+                                           read.gpu_w, read.gpu_h, read.bpt, read.down),
+                read.gpu_w * read.down, read.guest_w, read.guest_h, read.bpt);
+            consume(expanded.data(), expanded.size());
+        } else if (read.scale > 1) {
             const auto reduced = resscale::reduce_point(
                 static_cast<const uint8_t*>(mapped), read.guest_w, read.guest_h,
                 read.bpt, read.scale);
@@ -2085,11 +2196,18 @@ public:
         flush("download");
         ptrace_blit("download_region", texture.handle, 0);
         const uint32_t k = texture.scale;
+        const uint32_t dn = texture.down;
         const uint32_t gw = w, gh = h;
         x *= k;
         y *= k;
         w *= k;
         h *= k;
+        if (dn > 1) {
+            x /= dn;
+            y /= dn;
+            w = std::max(1u, w / dn);
+            h = std::max(1u, h / dn);
+        }
         const size_t size = static_cast<size_t>(w) * h * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
         auto* command = command_buffer();
@@ -2116,14 +2234,20 @@ public:
             return resscale::reduce_point(bytes.data(), gw, gh,
                                           texel_bytes(texture.format), k);
         }
+        if (dn > 1) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(bytes.data(), w, h,
+                                           texel_bytes(texture.format), dn),
+                w * dn, gw, gh, texel_bytes(texture.format));
+        }
         return bytes;
     }
 
     std::vector<uint8_t> download(Texture texture, bool full = false) {
         flush("download");
         ptrace_blit("download", texture.handle, 0);
-        const uint32_t iw = texture.width * texture.scale;
-        const uint32_t ih = texture.height * texture.scale;
+        const uint32_t iw = texture.gw();
+        const uint32_t ih = texture.gh();
         const size_t texels = static_cast<size_t>(iw) * ih;
         const size_t size = texels * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
@@ -2160,6 +2284,11 @@ public:
             return resscale::reduce_box_rgba8(pixels.data(), texture.width,
                                               texture.height, texture.scale);
         }
+        if (texture.down > 1 && !full) {
+            return resscale::crop_rows(
+                resscale::upsample_nearest(pixels.data(), iw, ih, 4, texture.down),
+                iw * texture.down, texture.width, texture.height, 4);
+        }
         return pixels;
     }
 
@@ -2169,8 +2298,13 @@ public:
     // words to guest memory before the next draw reads them. `key` names the
     // kernel (pipelines are cached by it). Throws on an SDL failure.
     SDL_GPUComputePipeline* so_pipeline(uint64_t key, const std::vector<uint32_t>& spirv) {
-        auto it = so_pipelines_.find(key);
-        if (it == so_pipelines_.end()) {
+        return so_pipeline_on(device_, so_pipelines_, key, spirv);
+    }
+    SDL_GPUComputePipeline* so_pipeline_on(SDL_GPUDevice* dev,
+                                           std::unordered_map<uint64_t, SDL_GPUComputePipeline*>& pipes,
+                                           uint64_t key, const std::vector<uint32_t>& spirv) {
+        auto it = pipes.find(key);
+        if (it == pipes.end()) {
             const bool metal = backend_ == msl::Backend::metal;
             std::string text;
             if (metal) text = msl::spirv_to_msl(spirv, msl::Stage::compute, 0);
@@ -2186,12 +2320,12 @@ public:
             info.threadcount_x = kLatteStreamOutGroup;
             info.threadcount_y = 1;
             info.threadcount_z = 1;
-            auto* pipeline = SDL_CreateGPUComputePipeline(device_, &info);
+            auto* pipeline = SDL_CreateGPUComputePipeline(dev, &info);
             if (pipeline == nullptr) {
                 throw std::runtime_error(std::string("SDL_CreateGPUComputePipeline: ") +
                                          SDL_GetError());
             }
-            it = so_pipelines_.emplace(key, pipeline).first;
+            it = pipes.emplace(key, pipeline).first;
         }
         return it->second;
     }
@@ -2202,12 +2336,19 @@ public:
     // write one shared output buffer at the batch-absolute bases already in
     // their params (the kernel text is unchanged). Returns the first
     // `out_dwords` words of the output. Synchronous; throws on an SDL failure.
+    // own_queue (NWIIU_SO_BATCH=2): on a second SDL_GPU device = its own
+    // command queue, so the fence wait does not queue behind the frame's
+    // render command buffers. Safe: stream-out reads only CPU-made inputs and
+    // its results go back through the CPU.
     std::vector<uint32_t> run_stream_out_batch(std::span<const sobatch::Job> jobs,
-                                               uint32_t out_dwords) {
+                                               uint32_t out_dwords, bool own_queue = false) {
+        if (so_main_.device == nullptr) so_main_.device = device_;
+        SoRes& r = own_queue ? so_own_res() : so_main_;
+        SDL_GPUDevice* const dev = r.device;
         std::vector<uint32_t> out(out_dwords);
         if (jobs.empty()) return out;
         std::vector<SDL_GPUComputePipeline*> pipes(jobs.size());
-        for (size_t i = 0; i < jobs.size(); ++i) pipes[i] = so_pipeline(jobs[i].key, *jobs[i].spirv);
+        for (size_t i = 0; i < jobs.size(); ++i) pipes[i] = so_pipeline_on(dev, r.pipelines, jobs[i].key, *jobs[i].spirv);
         std::vector<uint32_t> in_off(jobs.size()), in_len(jobs.size());
         uint64_t up_total = 0;
         for (size_t i = 0; i < jobs.size(); ++i) {
@@ -2219,54 +2360,59 @@ public:
         const auto grow_buf = [&](SDL_GPUBuffer*& buffer, uint32_t& cap, uint32_t need,
                                   SDL_GPUBufferUsageFlags usage) {
             if (buffer != nullptr && cap >= need) return;
-            if (buffer != nullptr) SDL_ReleaseGPUBuffer(device_, buffer);
+            if (buffer != nullptr) SDL_ReleaseGPUBuffer(dev, buffer);
             cap = std::max<uint32_t>(need, 64u * 1024u);
             SDL_GPUBufferCreateInfo bi{};
             bi.usage = usage;
             bi.size = cap;
-            buffer = SDL_CreateGPUBuffer(device_, &bi);
+            buffer = SDL_CreateGPUBuffer(dev, &bi);
             if (buffer == nullptr) fail("SDL_CreateGPUBuffer stream-out batch");
         };
         const auto grow_xfer = [&](SDL_GPUTransferBuffer*& buffer, uint32_t& cap, uint64_t need,
                                    SDL_GPUTransferBufferUsage usage) {
             if (buffer != nullptr && cap >= need) return;
-            if (buffer != nullptr) SDL_ReleaseGPUTransferBuffer(device_, buffer);
+            if (buffer != nullptr) SDL_ReleaseGPUTransferBuffer(dev, buffer);
             cap = static_cast<uint32_t>(std::max<uint64_t>(need + need / 2, 256u * 1024u));
-            buffer = transfer_buffer(usage, cap);
+            SDL_GPUTransferBufferCreateInfo ti{};
+            ti.usage = usage;
+            ti.size = cap;
+            buffer = SDL_CreateGPUTransferBuffer(dev, &ti);
+            if (buffer == nullptr) fail("SDL_CreateGPUTransferBuffer stream-out batch");
         };
-        if (so_in_pool_.size() < jobs.size()) so_in_pool_.resize(jobs.size());
+        if (r.in_pool.size() < jobs.size()) r.in_pool.resize(jobs.size());
         for (size_t i = 0; i < jobs.size(); ++i)
-            grow_buf(so_in_pool_[i].first, so_in_pool_[i].second, in_len[i],
+            grow_buf(r.in_pool[i].first, r.in_pool[i].second, in_len[i],
                      SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
-        grow_buf(so_out_, so_out_cap_, out_bytes,
+        grow_buf(r.out, r.out_cap, out_bytes,
                  SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
-        grow_xfer(so_up_, so_up_cap_, up_total, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
-        grow_xfer(so_down_, so_down_cap_, out_bytes, SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD);
+        grow_xfer(r.up, r.up_cap, up_total, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD);
+        grow_xfer(r.down, r.down_cap, out_bytes, SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD);
         // The previous batch waited for its fence: both transfer buffers are idle.
-        if (auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, so_up_, false))) {
+        if (auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(dev, r.up, false))) {
             for (size_t i = 0; i < jobs.size(); ++i) {
                 std::memset(mapped + in_off[i], 0, in_len[i]);
                 if (!jobs[i].input.empty())
                     std::memcpy(mapped + in_off[i], jobs[i].input.data(), jobs[i].input.size());
             }
-            SDL_UnmapGPUTransferBuffer(device_, so_up_);
+            SDL_UnmapGPUTransferBuffer(dev, r.up);
         } else {
             fail("SDL_MapGPUTransferBuffer stream-out batch");
         }
-        auto* command = command_buffer();
+        auto* command = own_queue ? SDL_AcquireGPUCommandBuffer(dev) : command_buffer();
+        if (command == nullptr) fail("SDL_AcquireGPUCommandBuffer stream-out batch");
         auto* copy = SDL_BeginGPUCopyPass(command);
         for (size_t i = 0; i < jobs.size(); ++i) {
-            const SDL_GPUTransferBufferLocation from{so_up_, in_off[i]};
-            const SDL_GPUBufferRegion to{so_in_pool_[i].first, 0, in_len[i]};
+            const SDL_GPUTransferBufferLocation from{r.up, in_off[i]};
+            const SDL_GPUBufferRegion to{r.in_pool[i].first, 0, in_len[i]};
             SDL_UploadToGPUBuffer(copy, &from, &to, false);
         }
         SDL_EndGPUCopyPass(copy);
-        const SDL_GPUStorageBufferReadWriteBinding rw{so_out_, false, 0, 0, 0};
+        const SDL_GPUStorageBufferReadWriteBinding rw{r.out, false, 0, 0, 0};
         auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
         for (size_t i = 0; i < jobs.size(); ++i) {
             const auto& job = jobs[i];
             SDL_BindGPUComputePipeline(pass, pipes[i]);
-            SDL_BindGPUComputeStorageBuffers(pass, 0, &so_in_pool_[i].first, 1);
+            SDL_BindGPUComputeStorageBuffers(pass, 0, &r.in_pool[i].first, 1);
             SDL_PushGPUComputeUniformData(command, 0, job.uniforms.data(),
                                           static_cast<uint32_t>(job.uniforms.size() * 4u));
             SDL_PushGPUComputeUniformData(command, 1, job.params.data(),
@@ -2276,19 +2422,19 @@ public:
         }
         SDL_EndGPUComputePass(pass);
         copy = SDL_BeginGPUCopyPass(command);
-        const SDL_GPUBufferRegion src{so_out_, 0, out_bytes};
-        const SDL_GPUTransferBufferLocation dst{so_down_, 0};
+        const SDL_GPUBufferRegion src{r.out, 0, out_bytes};
+        const SDL_GPUTransferBufferLocation dst{r.down, 0};
         SDL_DownloadFromGPUBuffer(copy, &src, &dst);
         SDL_EndGPUCopyPass(copy);
         auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
         if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out batch");
-        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
-        SDL_ReleaseGPUFence(device_, fence);
+        const bool waited = SDL_WaitForGPUFences(dev, true, &fence, 1);
+        SDL_ReleaseGPUFence(dev, fence);
         if (!waited) fail("SDL_WaitForGPUFences stream-out batch");
-        const void* mapped = SDL_MapGPUTransferBuffer(device_, so_down_, false);
+        const void* mapped = SDL_MapGPUTransferBuffer(dev, r.down, false);
         if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out batch download");
         if (out_dwords != 0) std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
-        SDL_UnmapGPUTransferBuffer(device_, so_down_);
+        SDL_UnmapGPUTransferBuffer(dev, r.down);
         return out;
     }
 
@@ -2362,6 +2508,94 @@ public:
         return out;
     }
 
+
+    // ---- yoshidraw2 NWIIU_SO_GPU (so_batch.h): GPU-resident stream-out ----
+    // Queued jobs and gathers are encoded at the start of the next render
+    // batch command buffer (flush_stream) or in the collect command buffer,
+    // whichever comes first: both are ahead, on the one queue, of the draws
+    // that bind the gathered streams. Nothing waits until so_gpu_collect
+    // (the renderer's batch flush points), which downloads every segment's
+    // records in one command buffer with one fence wait. Buffers come from a
+    // pool and are reused only after a collect wait saw no holder left, so no
+    // SDL cycling is needed (the deko3d shim has none for buffers).
+    bool so_gpu_supported() const { return gpu_batch_mode() == 2; }
+    void so_gpu_add(uint64_t key, const std::vector<uint32_t>* spirv, std::vector<uint32_t>&& uniforms,
+                    const std::array<uint32_t, 12>& params, uint32_t rebased_mask,
+                    std::vector<uint8_t>&& input, uint32_t vertices, uint32_t out_base,
+                    uint32_t out_dwords, std::vector<sobatch::Gather>&& chain = {}) {
+        sog_jobs_.push_back({key, spirv, std::move(uniforms), params, rebased_mask, std::move(input),
+                             vertices, out_base, out_dwords, std::move(chain)});
+    }
+    // Reserves the decoded stream in a destination buffer, points `stream`
+    // at it and queues the gather (g.src_dword batch-absolute).
+    void so_gpu_gather(sobatch::Gather g, VertexStream& stream) {
+        const uint32_t bytes = std::max<uint32_t>(4u, g.count * g.comps * 4u);
+        const uint32_t need = (bytes + 255u) & ~255u;
+        if (!sog_dst_ || sog_dst_used_ + need > sog_dst_cap_) {
+            sog_dst_ = so_take(std::max<uint32_t>(need, 1u << 20),
+                               SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
+                               sog_dst_cap_);
+            sog_dst_used_ = 0;
+        }
+        g.dst_dword = sog_dst_used_ / 4u;
+        stream.gpu_buffer = sog_dst_.get();
+        stream.gpu_offset = sog_dst_used_;
+        stream.gpu_hold = sog_dst_;
+        sog_dst_used_ += need;
+        sog_gathers_.push_back({g, sog_dst_});
+    }
+    // The batch's records (out_dwords, batch-absolute), after one fence wait.
+    std::vector<uint32_t> so_gpu_collect(uint32_t out_dwords) {
+        std::vector<uint32_t> out(out_dwords);
+        auto* command = command_buffer();
+        encode_so_gpu(command);
+        const uint32_t down_bytes = std::max<uint32_t>(16u, out_dwords * 4u);
+        if (sog_down_ == nullptr || sog_down_cap_ < down_bytes) {
+            if (sog_down_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_down_);
+            sog_down_cap_ = std::max<uint32_t>(down_bytes + down_bytes / 2, 256u * 1024u);
+            SDL_GPUTransferBufferCreateInfo ti{};
+            ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD;
+            ti.size = sog_down_cap_;
+            sog_down_ = SDL_CreateGPUTransferBuffer(device_, &ti);
+            if (sog_down_ == nullptr) fail("SDL_CreateGPUTransferBuffer stream-out collect");
+        }
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        for (const auto& seg : sog_segs_) {
+            const uint32_t end = std::min(seg.base + seg.dwords, out_dwords);
+            if (end <= seg.base) continue;
+            const SDL_GPUBufferRegion src{seg.out.get(), 0, (end - seg.base) * 4u};
+            const SDL_GPUTransferBufferLocation dst{sog_down_, seg.base * 4u};
+            SDL_DownloadFromGPUBuffer(copy, &src, &dst);
+        }
+        SDL_EndGPUCopyPass(copy);
+        auto* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (fence == nullptr) fail("SDL_SubmitGPUCommandBufferAndAcquireFence stream-out collect");
+        const bool waited = SDL_WaitForGPUFences(device_, true, &fence, 1);
+        SDL_ReleaseGPUFence(device_, fence);
+        if (!waited) fail("SDL_WaitForGPUFences stream-out collect");
+        if (out_dwords != 0 && !sog_segs_.empty()) {
+            const void* mapped = SDL_MapGPUTransferBuffer(device_, sog_down_, false);
+            if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out collect");
+            std::memcpy(out.data(), mapped, size_t{out_dwords} * 4u);
+            SDL_UnmapGPUTransferBuffer(device_, sog_down_);
+        }
+        sog_segs_.clear();
+        // Everything submitted before this wait is done: a buffer nobody
+        // holds any more may be reused.
+        for (auto& e : sog_pool_) e.idle = e.buf.use_count() == 1;
+        return out;
+    }
+    // Error path: forget the queued work (the renderer dropped its batch).
+    void so_gpu_drop() { sog_jobs_.clear(); sog_gathers_.clear(); sog_segs_.clear(); }
+    struct SoGpuStats { uint64_t segments{}, gathers{}, pool{}, pool_bytes{}, chained{}, chain_gathers{}; };
+    SoGpuStats so_gpu_stats() {
+        SoGpuStats s = sog_stats_;
+        s.pool = sog_pool_.size();
+        for (const auto& e : sog_pool_) s.pool_bytes += e.cap;
+        sog_stats_ = {};
+        return s;
+    }
+
     // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
     // borrowed MTLDevice / MTLCommandQueue and the current MTLTexture of a target.
     void* metal_device() const { return metal_device_; }
@@ -2394,7 +2628,10 @@ private:
     };
     struct UniformSlot {
         uint32_t first{};  // into uniform_words_
-        uint32_t bytes{};
+        uint32_t bytes{};  // full image bytes
+        uint32_t hole_at{};     // nxrender R2b: words stored before the hole
+        uint32_t hole_words{};  // 0 = stored whole
+        uint32_t owner{unipool::kNone};  // nxL1A: pooled image (stored whole, hole included)
         const unirange::Hole* holes{nullptr};  // unisize: unread byte ranges of the image (renderer-owned storage)
         uint32_t nholes{0};
     };
@@ -2481,6 +2718,7 @@ private:
         SDL_GPUBuffer* buffer{}; // null selects the transient batch buffer
         uint32_t offset{};
         ResidentGeometryCache<ResidentVertexBuffer>::EntryPtr owner;
+        std::shared_ptr<SDL_GPUBuffer> hold;  // yoshidraw2 NWIIU_SO_GPU gathered stream
     };
     struct RecordedBatch {
         size_t bytes{};
@@ -2601,7 +2839,39 @@ private:
         submit(command);
     }
 
+    // nxrender R3: true = rec draws from a resident index buffer (created and
+    // uploaded once per PREP-DRAW index vector, through resident_uploads_).
+    bool stage_resident_index(stream::DrawRec& rec, std::span<const uint32_t> indices) {
+        auto owner = std::move(pending_index_owner_);
+        pending_index_owner_.reset();
+        if (!resident_index_ || !owner || owner->empty() || owner->data() != indices.data() ||
+            owner->size() != indices.size())
+            return false;
+        auto entry = resident_indices_.get(owner, [&] {
+            const auto size = static_cast<uint32_t>(indices.size_bytes());
+            ResidentVertexBuffer resource;
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_INDEX;
+            info.size = size;
+            auto* raw = SDL_CreateGPUBuffer(device_, &info);
+            if (!raw) return ResidentVertexBuffer{};
+            resource.keep = std::shared_ptr<SDL_GPUBuffer>(raw, [device = device_](SDL_GPUBuffer* buffer) {
+                SDL_ReleaseGPUBuffer(device, buffer);
+            });
+            resource.buffer = raw;
+            const auto offset = stage(std::span<const uint8_t>{
+                reinterpret_cast<const uint8_t*>(indices.data()), indices.size_bytes()});
+            resident_uploads_.push_back({resource.keep, resource.buffer, offset, 0, size});
+            return resource;
+        });
+        if (!entry) return false;
+        rec.index_buffer = entry->resource.buffer;
+        rec.index_offset = entry->resource.offset;
+        index_holds_.push_back(std::move(entry));
+        return true;
+    }
     VertexBinding stage_vertex(const VertexStream& stream) {
+        if (stream.gpu_buffer != nullptr) return {stream.gpu_buffer, stream.gpu_offset, {}, stream.gpu_hold};
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
             !stream.view->empty() && stream.view->size() % 4 == 0) {
             auto entry = resident_vertices_.get(stream.view, [&] {
@@ -2653,10 +2923,16 @@ private:
 
     // nucp S1 NWIIU_UNIFORM_DIRECT: a stage image byte-equal to the one staged
     // just before for that stage reuses its slot (the push is then skipped).
-    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d, int stage = -1) {
-        if (!uniform_direct_) return stage_uniform(words, stage);
-        return d.pick(words, uniform_words_, uniforms_,
-                      [this](std::span<const uint32_t> w) { return stage_uniform(w); });
+    // nxL1A: `stage` (0 vertex, 1 fragment) names the pooled scratch an
+    // image built in place would be in (-1 = never pooled). Pool off = the
+    // nucp S1 / nxrender R2b staging as before (unipool::stage_image).
+    uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d,
+                                  unidirect::Hole hole = {}, int stage = -1) {
+        if (!uni_pool_ && uni_sparse_ == unidirect::Sparse::Off && !uniform_direct_)
+            return stage_uniform(words, stage);
+        return unipool::stage_image(uni_pool_.get(), stage, words, hole,
+                                    uni_sparse_ != unidirect::Sparse::Off, uniform_direct_, d,
+                                    uniforms_, uniform_words_, uni_sparse_saved_);
     }
     uint32_t stage_uniform(std::span<const uint32_t> words, int stage = -1) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
@@ -2682,8 +2958,45 @@ public:
 private:
     struct PendHoles { const void* data{nullptr}; uint32_t bytes{0}; const unirange::Hole* holes{nullptr}; uint32_t n{0}; };
     PendHoles pend_holes_[2];
+    // stage 0 = vertex, 1 = fragment. A compact slot goes to the Switch shim
+    // as head + hole + tail; anywhere else it is expanded first.
+    void push_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
+        const auto& u = uniforms_[slot];
+        const bool whole = u.owner != unipool::kNone;  // nxL1A: pooled, stored with its hole
+        if (u.hole_words == 0) {
+            const unirange::PushScope range_scope(u.holes, u.nholes, uni_size(slot));
+            if (stage == 0)
+                SDL_PushGPUVertexUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            else
+                SDL_PushGPUFragmentUniformData(command, 0, uni_bytes(slot), uni_size(slot));
+            return;
+        }
+        const uint32_t* base = static_cast<const uint32_t*>(uni_bytes(slot));
+        const uint32_t tail_words = u.bytes / 4 - u.hole_at - u.hole_words;
+#if defined(__SWITCH__)
+        if (nx_gpu_push_uniform_sparse(command, stage, 0, base, u.hole_at * 4, u.hole_words * 4,
+                                       unipool::tail_of(base, u.hole_at, u.hole_words, whole), tail_words * 4,
+                                       uni_sparse_ == unidirect::Sparse::Zero))
+            return;
+#endif
+        if (whole) {  // the pooled image is complete (zero hole): push it as it is
+            if (stage == 0)
+                SDL_PushGPUVertexUniformData(command, 0, base, u.bytes);
+            else
+                SDL_PushGPUFragmentUniformData(command, 0, base, u.bytes);
+            return;
+        }
+        unidirect::expand_compact(uni_expand_, {base, size_t{u.hole_at} + tail_words},
+                                  {u.hole_at, u.hole_words});
+        if (stage == 0)
+            SDL_PushGPUVertexUniformData(command, 0, uni_expand_.data(),
+                                         static_cast<uint32_t>(uni_expand_.size() * 4));
+        else
+            SDL_PushGPUFragmentUniformData(command, 0, uni_expand_.data(),
+                                           static_cast<uint32_t>(uni_expand_.size() * 4));
+    }
     const void* uni_bytes(uint32_t slot) const {
-        return uniform_words_.data() + uniforms_[slot].first;
+        return unipool::slot_data(uni_pool_.get(), uniforms_, uniform_words_, slot);
     }
     uint32_t uni_size(uint32_t slot) const { return uniforms_[slot].bytes; }
 
@@ -2848,6 +3161,21 @@ private:
                          unidirect::Mode::Off};
     unidirect::StageDedupe uni_dedupe_vs_, uni_dedupe_fs_;
     unidirect::PushShadow uni_push_;
+    // nxrender R2b: Switch only (the Metal / Vulkan push needs the whole image).
+#if defined(__SWITCH__)
+    unidirect::Sparse uni_sparse_{unidirect::parse_sparse(std::getenv("NWIIU_NX_UNIFORM_SPARSE"))};
+#else
+    unidirect::Sparse uni_sparse_{unidirect::Sparse::Off};
+#endif
+    unidirect::Hole pending_hole_vs_{}, pending_hole_fs_{};
+    uint64_t uni_sparse_saved_{};
+    // nxL1A NWIIU_NX_UNIFORM_INPLACE=1: only with UNIFORM_DIRECT on the stream batch path
+    // (the legacy prepared batch hands its words to another thread).
+    std::unique_ptr<unipool::Pool> uni_pool_{
+        unipool::env_on() && uniform_direct_ && gpu_batch_mode() == 2
+            ? std::make_unique<unipool::Pool>(unipool::env_budget_bytes())
+            : nullptr};
+    std::vector<uint32_t> uni_expand_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
@@ -2875,6 +3203,11 @@ private:
     // below 10 MiB. Keep two frames' identities while retaining the byte bound.
     ResidentGeometryCache<ResidentVertexBuffer> resident_vertices_{64u << 20, 8192};
     std::vector<ResidentUpload> resident_uploads_;
+    // nxrender R3 NWIIU_RESIDENT_INDEX
+    bool resident_index_{[] { const char* v = std::getenv("NWIIU_RESIDENT_INDEX"); return v && v[0] == '1'; }()};
+    ResidentGeometryCache<ResidentVertexBuffer, uint32_t> resident_indices_{32u << 20, 8192};
+    std::shared_ptr<const std::vector<uint32_t>> pending_index_owner_;
+    std::vector<ResidentGeometryCache<ResidentVertexBuffer, uint32_t>::EntryPtr> index_holds_;
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
     bool stage_reuse_{},stage_trace_{};
@@ -2916,6 +3249,30 @@ private:
             formats.push_back(t.format);
         }
         return formats;
+    }
+
+    // nxmalloc NWIIU_NX_MALLOC=1: the same formats without a heap vector per draw (inline up to 8 colours).
+    struct TargetFormats {
+        std::array<HostFormat, 8> inline_formats{};
+        size_t count{};
+        std::vector<HostFormat> heap;
+        bool on_heap{};
+        std::span<const HostFormat> span() const {
+            return on_heap ? std::span<const HostFormat>{heap}
+                           : std::span<const HostFormat>{inline_formats.data(), count};
+        }
+    };
+    static TargetFormats target_formats_list(const Texture& target,
+                                             const DrawExtras& extras) {
+        TargetFormats f;
+        if (!nxmalloc::on() || extras.mrt.size() + 1 > f.inline_formats.size()) {
+            f.heap = target_formats(target, extras);
+            f.on_heap = true;
+            return f;
+        }
+        f.inline_formats[f.count++] = target.format;
+        for (const auto& t : extras.mrt) f.inline_formats[f.count++] = t.format;
+        return f;
     }
 
     static uint32_t fill_color_targets(std::array<SDL_GPUColorTargetInfo, 8>& out,
@@ -2963,21 +3320,21 @@ private:
     }
 
     void apply_raster_dynamic(SDL_GPURenderPass* pass, const Raster* raster,
-                              uint32_t scale = 1) {
+                              uint32_t scale = 1, uint32_t down = 1) {
         if (raster == nullptr || (raster->key >> 63) == 0) {
             return;
         }
         if (raster->viewport) {
             const auto& v = *raster->viewport;
-            const auto q = resscale::scale_rect(
-                {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, scale);
+            const auto q = resscale::scale_rect_f(
+                {v.rect.x, v.rect.y, v.rect.w, v.rect.h}, scale, down);
             const SDL_GPUViewport viewport{q.x, q.y, q.w, q.h, v.min_depth,
                                            v.max_depth};
             SDL_SetGPUViewport(pass, &viewport);
         }
         if (raster->scissor) {
             const auto& r = *raster->scissor;
-            const auto q = resscale::scale_scissor({r.x, r.y, r.w, r.h}, scale);
+            const auto q = resscale::scale_scissor_f({r.x, r.y, r.w, r.h}, scale, down);
             const SDL_Rect rect{q.x, q.y, q.w, q.h};
             SDL_SetGPUScissor(pass, &rect);
         }
@@ -3735,11 +4092,259 @@ private:
     SDL_GPUBuffer* so_out_{};
     uint32_t so_in_cap_{};
     uint32_t so_out_cap_{};
-    std::vector<std::pair<SDL_GPUBuffer*, uint32_t>> so_in_pool_;  // yoshidraw SO batch inputs
-    SDL_GPUTransferBuffer* so_up_{};
-    SDL_GPUTransferBuffer* so_down_{};
-    uint32_t so_up_cap_{};
-    uint32_t so_down_cap_{};
+    // yoshidraw2 NWIIU_SO_GPU state (see so_gpu_add).
+    struct SoGpuJob {
+        uint64_t key{};
+        const std::vector<uint32_t>* spirv{};
+        std::vector<uint32_t> uniforms;
+        std::array<uint32_t, 12> params{};
+        uint32_t rebased_mask{};  // params[4 + b] holding a batch-absolute base
+        std::vector<uint8_t> input;
+        uint32_t vertices{};
+        uint32_t out_base{}, out_dwords{};
+        // NWIIU_SO_GPU chain: inputs gathered on the GPU from earlier jobs'
+        // records (batch-absolute src, dst = dwords of this job's input buffer)
+        std::vector<sobatch::Gather> chain;
+    };
+    struct SoGpuGather { sobatch::Gather g; std::shared_ptr<SDL_GPUBuffer> dst; };
+    struct SoGpuSeg {
+        std::shared_ptr<SDL_GPUBuffer> out;
+        uint32_t base{}, dwords{};
+        std::vector<std::shared_ptr<SDL_GPUBuffer>> inputs;
+    };
+    struct SoGpuPooled {
+        std::shared_ptr<SDL_GPUBuffer> buf;
+        uint32_t cap{};
+        SDL_GPUBufferUsageFlags usage{};
+        bool idle{};
+    };
+    std::vector<SoGpuJob> sog_jobs_;
+    std::vector<SoGpuGather> sog_gathers_;
+    std::vector<SoGpuSeg> sog_segs_;
+    std::vector<SoGpuPooled> sog_pool_;
+    std::shared_ptr<SDL_GPUBuffer> sog_dst_;
+    uint32_t sog_dst_used_{}, sog_dst_cap_{};
+    SDL_GPUTransferBuffer* sog_up_{};
+    SDL_GPUTransferBuffer* sog_down_{};
+    uint32_t sog_up_cap_{}, sog_down_cap_{};
+    SDL_GPUComputePipeline* sog_gather_pipe_{};
+    SoGpuStats sog_stats_;
+
+    std::shared_ptr<SDL_GPUBuffer> so_take(uint32_t size, SDL_GPUBufferUsageFlags usage, uint32_t& cap) {
+        for (auto& e : sog_pool_) {
+            if (e.idle && e.usage == usage && e.cap >= size && e.buf.use_count() == 1) {
+                e.idle = false;
+                cap = e.cap;
+                return e.buf;
+            }
+        }
+        if (sog_pool_.size() >= 96) {  // drop idle extras (released once unused)
+            std::erase_if(sog_pool_, [](const SoGpuPooled& e) { return e.idle && e.buf.use_count() == 1; });
+        }
+        SDL_GPUBufferCreateInfo bi{};
+        bi.usage = usage;
+        bi.size = std::max<uint32_t>(size, 4096u);
+        auto* raw = SDL_CreateGPUBuffer(device_, &bi);
+        if (raw == nullptr) fail("SDL_CreateGPUBuffer stream-out gpu");
+        std::shared_ptr<SDL_GPUBuffer> buf(raw, [dev = device_](SDL_GPUBuffer* b) { SDL_ReleaseGPUBuffer(dev, b); });
+        sog_pool_.push_back({buf, bi.size, usage, false});
+        cap = bi.size;
+        return buf;
+    }
+    SDL_GPUComputePipeline* so_gather_pipeline() {
+        if (sog_gather_pipe_ != nullptr) return sog_gather_pipe_;
+        const auto& spirv = latte_so_gather_spirv();
+        const bool metal = backend_ == msl::Backend::metal;
+        std::string text;
+        if (metal) text = msl::spirv_to_msl(spirv, msl::Stage::compute, 0);
+        SDL_GPUComputePipelineCreateInfo info{};
+        info.code_size = metal ? text.size() : spirv.size() * sizeof(uint32_t);
+        info.code = metal ? reinterpret_cast<const uint8_t*>(text.data())
+                          : reinterpret_cast<const uint8_t*>(spirv.data());
+        info.entrypoint = metal ? msl::kEntryPoint : "main";
+        info.format = metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV;
+        info.num_readonly_storage_buffers = 1;
+        info.num_readwrite_storage_buffers = 1;
+        // 2 like the stream-out kernels: msl::spirv_to_msl numbers compute
+        // buffers as [[buffer(0..1)]] uniforms (set 2), then set 0, then set 1.
+        // With 1 the Metal kernel read its source from the destination and
+        // wrote nowhere (Metal validation: missing buffer binding 3).
+        info.num_uniform_buffers = 2;
+        info.threadcount_x = kLatteSoGatherGroup;
+        info.threadcount_y = 1;
+        info.threadcount_z = 1;
+        sog_gather_pipe_ = SDL_CreateGPUComputePipeline(device_, &info);
+        if (sog_gather_pipe_ == nullptr)
+            throw std::runtime_error(std::string("SDL_CreateGPUComputePipeline gather: ") + SDL_GetError());
+        return sog_gather_pipe_;
+    }
+    // Encodes the queued jobs (one segment: own output buffer, the batch
+    // range [base, base + dwords)) and then the queued gathers.
+    void encode_so_gpu(SDL_GPUCommandBuffer* command) {
+        if (!sog_jobs_.empty()) {
+            SoGpuSeg seg;
+            seg.base = sog_jobs_.front().out_base;
+            const auto& last = sog_jobs_.back();
+            seg.dwords = last.out_base + last.out_dwords - seg.base;
+            uint32_t cap = 0;
+            seg.out = so_take(std::max<uint32_t>(16u, seg.dwords * 4u),
+                              SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, cap);
+            std::vector<uint32_t> in_off(sog_jobs_.size()), in_len(sog_jobs_.size());
+            uint64_t total = 0;
+            for (size_t i = 0; i < sog_jobs_.size(); ++i) {
+                in_off[i] = static_cast<uint32_t>(total);
+                in_len[i] = std::max<uint32_t>(16u, static_cast<uint32_t>(sog_jobs_[i].input.size()));
+                total += (uint64_t{in_len[i]} + 255u) & ~uint64_t{255u};
+                const SDL_GPUBufferUsageFlags in_usage =
+                    sog_jobs_[i].chain.empty()
+                        ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ
+                        : (SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+                seg.inputs.push_back(so_take(in_len[i], in_usage, cap));
+            }
+            if (sog_up_ == nullptr || sog_up_cap_ < total) {
+                if (sog_up_ != nullptr) SDL_ReleaseGPUTransferBuffer(device_, sog_up_);
+                sog_up_cap_ = static_cast<uint32_t>(std::max<uint64_t>(total + total / 2, 256u * 1024u));
+                SDL_GPUTransferBufferCreateInfo ti{};
+                ti.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                ti.size = sog_up_cap_;
+                sog_up_ = SDL_CreateGPUTransferBuffer(device_, &ti);
+                if (sog_up_ == nullptr) fail("SDL_CreateGPUTransferBuffer stream-out gpu");
+            }
+            // cycle: an earlier segment's upload may still be in flight (no wait since)
+            auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, sog_up_, true));
+            if (mapped == nullptr) fail("SDL_MapGPUTransferBuffer stream-out gpu");
+            for (size_t i = 0; i < sog_jobs_.size(); ++i) {
+                std::memset(mapped + in_off[i], 0, in_len[i]);
+                if (!sog_jobs_[i].input.empty())
+                    std::memcpy(mapped + in_off[i], sog_jobs_[i].input.data(), sog_jobs_[i].input.size());
+            }
+            SDL_UnmapGPUTransferBuffer(device_, sog_up_);
+            auto* copy = SDL_BeginGPUCopyPass(command);
+            for (size_t i = 0; i < sog_jobs_.size(); ++i) {
+                const SDL_GPUTransferBufferLocation from{sog_up_, in_off[i]};
+                const SDL_GPUBufferRegion to{seg.inputs[i].get(), 0, in_len[i]};
+                SDL_UploadToGPUBuffer(copy, &from, &to, false);
+            }
+            SDL_EndGPUCopyPass(copy);
+            const SDL_GPUStorageBufferReadWriteBinding rw{seg.out.get(), false, 0, 0, 0};
+            SDL_GPUComputePass* pass = nullptr;
+            for (size_t i = 0; i < sog_jobs_.size(); ++i) {
+                auto& job = sog_jobs_[i];
+                if (!job.chain.empty()) {
+                    // chained inputs: gather from the producers' records (this
+                    // segment's out, earlier in this command buffer, or an
+                    // earlier segment) into this job's input buffer. A pass
+                    // boundary orders it after the producers' dispatches.
+                    if (pass != nullptr) { SDL_EndGPUComputePass(pass); pass = nullptr; }
+                    const SDL_GPUStorageBufferReadWriteBinding rwi{seg.inputs[i].get(), false, 0, 0, 0};
+                    auto* gpass = SDL_BeginGPUComputePass(command, nullptr, 0, &rwi, 1);
+                    SDL_BindGPUComputePipeline(gpass, so_gather_pipeline());
+                    for (const auto& g : job.chain) {
+                        SDL_GPUBuffer* src = nullptr;
+                        uint32_t src_base = 0;
+                        if (g.src_dword >= seg.base && g.src_dword < seg.base + seg.dwords) {
+                            src = seg.out.get();
+                            src_base = seg.base;
+                        } else {
+                            for (const auto& s : sog_segs_)
+                                if (g.src_dword >= s.base && g.src_dword < s.base + s.dwords) {
+                                    src = s.out.get();
+                                    src_base = s.base;
+                                }
+                        }
+                        if (src == nullptr) throw std::runtime_error("stream-out chain source not encoded");
+                        SDL_BindGPUComputeStorageBuffers(gpass, 0, &src, 1);
+                        const std::array<uint32_t, 8> u{g.count, g.valid, g.src_dword - src_base, g.stride_dw,
+                                                        g.comps, g.dst_dword, g.endian, g.dst_stride_dw};
+                        SDL_PushGPUComputeUniformData(command, 0, u.data(), static_cast<uint32_t>(sizeof u));
+                        SDL_DispatchGPUCompute(gpass, (g.count + kLatteSoGatherGroup - 1) / kLatteSoGatherGroup, 1, 1);
+                        ++sog_stats_.chain_gathers;
+                    }
+                    SDL_EndGPUComputePass(gpass);
+                    ++sog_stats_.chained;
+                }
+                if (pass == nullptr) pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+                auto params = job.params;
+                for (uint32_t b = 0; b < 4; ++b)
+                    if ((job.rebased_mask & (1u << b)) != 0) params[4 + b] -= seg.base;
+                SDL_BindGPUComputePipeline(pass, so_pipeline(job.key, *job.spirv));
+                SDL_GPUBuffer* in = seg.inputs[i].get();
+                SDL_BindGPUComputeStorageBuffers(pass, 0, &in, 1);
+                SDL_PushGPUComputeUniformData(command, 0, job.uniforms.data(),
+                                              static_cast<uint32_t>(job.uniforms.size() * 4u));
+                SDL_PushGPUComputeUniformData(command, 1, params.data(), static_cast<uint32_t>(sizeof params));
+                SDL_DispatchGPUCompute(pass, (job.vertices + kLatteStreamOutGroup - 1) / kLatteStreamOutGroup, 1, 1);
+            }
+            if (pass != nullptr) SDL_EndGPUComputePass(pass);
+            sog_segs_.push_back(std::move(seg));
+            sog_jobs_.clear();
+            ++sog_stats_.segments;
+        }
+        if (sog_gathers_.empty()) return;
+        auto* pipe = so_gather_pipeline();
+        size_t i = 0;
+        while (i < sog_gathers_.size()) {
+            SDL_GPUBuffer* dst = sog_gathers_[i].dst.get();
+            const SDL_GPUStorageBufferReadWriteBinding rw{dst, false, 0, 0, 0};
+            auto* pass = SDL_BeginGPUComputePass(command, nullptr, 0, &rw, 1);
+            SDL_BindGPUComputePipeline(pass, pipe);
+            for (; i < sog_gathers_.size() && sog_gathers_[i].dst.get() == dst; ++i) {
+                const auto& g = sog_gathers_[i].g;
+                const SoGpuSeg* seg = nullptr;
+                for (const auto& s : sog_segs_)
+                    if (g.src_dword >= s.base && g.src_dword < s.base + s.dwords) seg = &s;
+                if (seg == nullptr) throw std::runtime_error("stream-out gather source not encoded");
+                SDL_GPUBuffer* src = seg->out.get();
+                SDL_BindGPUComputeStorageBuffers(pass, 0, &src, 1);
+                const std::array<uint32_t, 8> u{g.count, g.valid, g.src_dword - seg->base, g.stride_dw,
+                                                g.comps, g.dst_dword, g.endian, g.dst_stride_dw};
+                SDL_PushGPUComputeUniformData(command, 0, u.data(), static_cast<uint32_t>(sizeof u));
+                SDL_DispatchGPUCompute(pass, (g.count + kLatteSoGatherGroup - 1) / kLatteSoGatherGroup, 1, 1);
+                ++sog_stats_.gathers;
+            }
+            SDL_EndGPUComputePass(pass);
+        }
+        sog_gathers_.clear();
+    }
+    // yoshidraw SO batch resources, per device (main, or the own-queue device).
+    struct SoRes {
+        SDL_GPUDevice* device{};
+        std::unordered_map<uint64_t, SDL_GPUComputePipeline*> pipelines;
+        std::vector<std::pair<SDL_GPUBuffer*, uint32_t>> in_pool;
+        SDL_GPUBuffer* out{};
+        uint32_t out_cap{};
+        SDL_GPUTransferBuffer* up{};
+        SDL_GPUTransferBuffer* down{};
+        uint32_t up_cap{};
+        uint32_t down_cap{};
+        void release(bool destroy_device) {
+            if (device == nullptr) return;
+            for (auto& [k, p] : pipelines) SDL_ReleaseGPUComputePipeline(device, p);
+            for (auto& [b, c] : in_pool)
+                if (b != nullptr) SDL_ReleaseGPUBuffer(device, b);
+            if (out != nullptr) SDL_ReleaseGPUBuffer(device, out);
+            if (up != nullptr) SDL_ReleaseGPUTransferBuffer(device, up);
+            if (down != nullptr) SDL_ReleaseGPUTransferBuffer(device, down);
+            *this = SoRes{device};
+            if (destroy_device) {
+                SDL_DestroyGPUDevice(device);
+                device = nullptr;
+            }
+        }
+    };
+    SoRes so_main_;
+    SoRes so_own_;
+    SoRes& so_own_res() {
+        if (so_own_.device == nullptr) {
+            const bool metal = backend_ == msl::Backend::metal;
+            so_own_.device = SDL_CreateGPUDevice(metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
+                                                 false, metal ? "metal" : "vulkan");
+            if (so_own_.device == nullptr) fail("SDL_CreateGPUDevice stream-out queue");
+            std::fprintf(stderr, "SO-BATCH own-queue device driver=%s\n",
+                         SDL_GetGPUDeviceDriver(so_own_.device));
+        }
+        return so_own_;
+    }
     SDL_GPUDevice* device_{};
     void* metal_device_{};
     void* metal_queue_{};
@@ -3750,7 +4355,7 @@ private:
     using PipelineKey =
         std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
                    std::array<uint32_t, 7>>;
-    std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
+    std::map<PipelineKey, SDL_GPUGraphicsPipeline*, KeyLess> pipelines_;
     drawskip::PipelineRetry<PipelineKey> pipeline_retry_;  // NWIIU_PIPELINE_RETRY
     uint32_t skipped_clears_{};  // dropped draws that carried a depth clear
     std::mutex sampler_mutex_;

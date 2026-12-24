@@ -4,7 +4,15 @@
 #include <cassert>
 #include <cstdio>
 using nwii::runtime::PadScript;
+using nwii::runtime::pad_script_only_value;
 int main() {
+    // nxslow: NWIIU_PAD_SCRIPT_ONLY is a flag (=0 merges the real pad with the script)
+    assert(!pad_script_only_value(nullptr));
+    assert(!pad_script_only_value(""));
+    assert(!pad_script_only_value("0"));
+    assert(pad_script_only_value("1"));
+    assert(pad_script_only_value("yes"));
+    assert(pad_script_only_value("01"));
     PadScript p;
     assert(p.add_line("100 A 6\n"));
     assert(!p.add_line("# comment\n"));

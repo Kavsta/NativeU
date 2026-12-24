@@ -35,6 +35,14 @@
 //   NWIIU_LOAD_OVERLAY_GOOD=N        clean swaps needed to leave (default 3)
 //   NWIIU_LOAD_OVERLAY_FADE_MS=N     fade-out time (default 200)
 //   NWIIU_LOAD_TITLE=text            heading on the card (default LOADING)
+//
+// nxslow boot gate (NWIIU_BOOT_CARD=N, N >= 1; default off): the card is up from the first swap
+// until the first swap that issued at least N GPU draws (the game's first real picture; boot-time
+// swaps of a cleared window have 0 draws), then leaves by the usual exit_good / hold / fade rules.
+// While the gate is open and no swap arrives for NWIIU_BOOT_CARD_IDLE_MS (default 250) the
+// render thread redraws the card on its own (idle_card_due), so the spinner keeps moving through a
+// long blocking load with no swaps at all. Without NWIIU_LOAD_OVERLAY the boot gate is the only
+// reason (fallback / skipped / unpatched / no-scan / stall are off), so in-game behaviour is unchanged.
 
 #include <algorithm>
 #include <atomic>
@@ -62,6 +70,8 @@ struct Config {
     uint64_t hold_ms{500};
     uint32_t exit_good{3};
     uint64_t fade_ms{200};
+    uint32_t boot_draws{0};     // nxslow NWIIU_BOOT_CARD: 0 = no boot gate
+    uint64_t boot_idle_ms{250}; // nxslow NWIIU_BOOT_CARD_IDLE_MS
 };
 
 // Strict unsigned parse; garbage / negative / overflow / empty keeps `fallback`.
@@ -101,10 +111,18 @@ inline Config config_from_env(Getenv&& get) {
         1, std::min<uint64_t>(
                parse_count(get("NWIIU_LOAD_OVERLAY_GOOD"), c.exit_good), 1u << 30)));
     c.fade_ms = parse_count(get("NWIIU_LOAD_OVERLAY_FADE_MS"), c.fade_ms);
+    c.boot_draws = static_cast<uint32_t>(std::min<uint64_t>(parse_count(get("NWIIU_BOOT_CARD"), 0), 1u << 30));
+    c.boot_idle_ms = std::max<uint64_t>(16, parse_count(get("NWIIU_BOOT_CARD_IDLE_MS"), c.boot_idle_ms));
+    if (c.boot_draws != 0 && !c.enabled) {
+        // boot gate alone: no other reason may raise the card
+        c.enabled = true;
+        c.fallback_draws = c.skipped_draws = c.unpatched_binds = c.no_scan_swaps = 0;
+        c.stall_ms = 0;
+    }
     return c;
 }
 
-enum class Reason : uint8_t { None, Fallback, Skipped, Unpatched, NoScan, Stall };
+enum class Reason : uint8_t { None, Fallback, Skipped, Unpatched, NoScan, Stall, Boot };
 
 inline const char* reason_name(Reason r) {
     switch (r) {
@@ -113,6 +131,7 @@ inline const char* reason_name(Reason r) {
     case Reason::Unpatched: return "dl-shaders-unpatched";
     case Reason::NoScan: return "no-tv-scanout";
     case Reason::Stall: return "stall";
+    case Reason::Boot: return "starting";
     default: return "none";
     }
 }
@@ -124,6 +143,7 @@ struct SwapEvidence {
     uint32_t skipped_draws{};   // draws dropped while a build was pending
     bool tv_scan_copied{true};  // a colour buffer was copied to the TV scan target
     uint32_t unpatched_binds{}; // display-list shader binds skipped (gate unset)
+    uint32_t draws{};           // GPU draws issued since the previous swap (boot gate)
 };
 
 struct View {
@@ -136,7 +156,14 @@ struct View {
 
 class Detector {
 public:
-    explicit Detector(Config c = {}) : cfg_(c) {}
+    explicit Detector(Config c = {}) : cfg_(c), boot_open_(c.enabled && c.boot_draws != 0) {}
+    // nxslow: the boot gate is still waiting for the first real picture.
+    bool boot_open() const { return boot_open_; }
+    uint64_t boot_closed_swaps() const { return boot_swaps_; }
+    // Render-thread idle redraw while the boot gate is open: no swap/redraw for boot_idle_ms.
+    bool idle_card_due(uint64_t now_ms, uint64_t last_present_ms) const {
+        return boot_open_ && now_ms >= last_present_ms + cfg_.boot_idle_ms;
+    }
 
     const Config& config() const { return cfg_; }
     uint64_t episodes() const { return episodes_; }
@@ -148,7 +175,16 @@ public:
             return v;
         }
         Reason bad = Reason::None;
-        if (cfg_.fallback_draws != 0 && e.fallback_draws >= cfg_.fallback_draws) {
+        if (boot_open_) {
+            ++boot_swaps_;
+            if (e.draws >= cfg_.boot_draws) {
+                boot_open_ = false;  // first real picture: leave by the normal exit rules
+            } else {
+                bad = Reason::Boot;
+            }
+        }
+        if (bad != Reason::None) {
+        } else if (cfg_.fallback_draws != 0 && e.fallback_draws >= cfg_.fallback_draws) {
             bad = Reason::Fallback;
         } else if (cfg_.skipped_draws != 0 && e.skipped_draws >= cfg_.skipped_draws) {
             bad = Reason::Skipped;
@@ -211,6 +247,8 @@ public:
 
 private:
     Config cfg_;
+    bool boot_open_{false};
+    uint64_t boot_swaps_{0};
     bool showing_{false};
     Reason reason_{Reason::None};
     uint64_t shown_since_{0}, fade_start_{0}, fade_from_{0}, last_now_{0};

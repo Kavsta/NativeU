@@ -344,6 +344,9 @@ public:
     // csrender stage 2d VERIFY: every read made while an overlay is set is
     // reported (bytes as returned, served by the copies or not); nullptr = off.
     void check(rthread::ReadCheck* c) { check_ = c; }
+    // nxrender NWIIU_UNIFORM_BULK: no overlay, no verify, no snapshot: every read goes to live memory, so one
+    // read_bytes of a range equals the per-word reads of it.
+    bool plain_live() const { return overlay_ == nullptr && check_ == nullptr && snapshot_ == nullptr; }
 
     // Borrow only a complete range from the current immutable command.
     // During verification retain the original individual read reports.
@@ -438,6 +441,16 @@ public:
         if (const auto* p = flat_span(address, size)) return p;
         if (!shader_spans_ || snapshot_ || check_ ||
             (overlay_ && overlay_->overlaps(address, size)))
+            return nullptr;
+        return live_.fast_read_span(address, size);
+    }
+    // nxF3a (NWIIU_NX_SHADER_BULK): the live bytes of a whole range, only when
+    // every read32 of it would come from live memory too: no snapshot, no
+    // verify, no captured byte in the range, every page fast-readable. Null
+    // otherwise (the caller reads word by word). Borrow for one compare / copy.
+    const uint8_t* live_span(uint32_t address, uint64_t size) const {
+        if (size == 0 || snapshot_ != nullptr || check_ != nullptr ||
+            (overlay_ != nullptr && !overlay_->clear_of(address, size)))
             return nullptr;
         return live_.fast_read_span(address, size);
     }

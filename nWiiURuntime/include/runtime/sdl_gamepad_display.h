@@ -2,6 +2,7 @@
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
+#include "runtime/pad_script.h"
 #include "runtime/sdl_present_geometry.h"
 
 #include <SDL3/SDL.h>
@@ -251,7 +252,7 @@ private:
 
     bool pointer(SDL_WindowID window, float x, float y, bool release, bool motion,
                  uint64_t timestamp_ns) {
-        if (NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr) return false;
+        if (pad_script_only_value(NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY"))) return false;
         if (!visible_window_ || window != SDL_GetWindowID(visible_window_)) return false;
         const bool dragging = drag_window_ == window;
         if (!dragging && (release || motion)) return false;

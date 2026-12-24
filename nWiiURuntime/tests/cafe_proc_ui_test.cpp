@@ -269,6 +269,18 @@ int main() {
                       slot.size() == 2 && slot[0].core == 2 && slot[1].core == UINT32_MAX,
                       "pinned callbacks preserve core and signed priority");
         cpu.pc = pinned;
+        for (const auto version : {3u, 4u, 5u}) {
+            nwii::runtime::state::Archive out;
+            out.set_version(version);
+            cafe.proc_ui().state_io(out);
+            nwii::runtime::state::Archive in(out.buffer());
+            in.set_version(version);
+            nwii::runtime::CafeProcUi restored(image);
+            restored.state_io(in);
+            auto expected = cafe.proc_ui().state();
+            if (version < 5) expected.callbacks[0][0].core = UINT32_MAX;
+            test::require(in.at_end() && restored.state() == expected, "callback migration preserves arguments and priority");
+        }
         cpu.gpr[7] = 3;
         stop = executor.run(cpu, cpu.instruction_count + 1);
         test::require(stop.category == StopCategory::guest_fault && slot.size() == 2,

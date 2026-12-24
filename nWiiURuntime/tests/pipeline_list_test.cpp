@@ -707,6 +707,28 @@ void test_priority_file_and_identity() {
                       std::count(ids.begin(), ids.end(), plist::record_identity(rec(9))) == 0,
                   "journal records the list lacks are dropped; key differences do not matter");
 
+    {   // nxprewarm: tier ids from a PIPELINE-USED log, in first-use order, cut by max_distinct
+        const auto line = [](const PipelineRecord& r) {
+            char b[300];
+            std::snprintf(b, sizeof b,
+                          "PIPELINE-USED hash=%016llx blend=%08x fmt=%016llx raster=%016llx mrt=%08x b=%08x%08x%08x%08x%08x%08x%08x\n",
+                          static_cast<unsigned long long>(r.pipeline_hash), r.blend_word,
+                          static_cast<unsigned long long>(r.format_pack), static_cast<unsigned long long>(r.raster_key),
+                          r.mrt_masks, r.mrt_blend[0], r.mrt_blend[1], r.mrt_blend[2], r.mrt_blend[3], r.mrt_blend[4],
+                          r.mrt_blend[5], r.mrt_blend[6]);
+            return std::string(b);
+        };
+        const std::vector<PipelineRecord> recs = {rec(1), rec(2), rec(3)};
+        const std::string log = "noise\n" + line(rec(2)) + line(rec(2)) + line(rec(9)) + line(rec(1)) + "PIPELINE-USED broken\n";
+        const auto all_ids = plist::priority_ids_from_use_log(recs, log);
+        test::require(all_ids.size() == 2 && std::is_sorted(all_ids.begin(), all_ids.end()) &&
+                          std::count(all_ids.begin(), all_ids.end(), plist::record_identity(rec(2))) == 1 &&
+                          std::count(all_ids.begin(), all_ids.end(), plist::record_identity(rec(1))) == 1,
+                      "use log: matched records only, duplicates and unknown lines ignored");
+        const auto first = plist::priority_ids_from_use_log(recs, log, 1);
+        test::require(first.size() == 1 && first[0] == plist::record_identity(rec(2)), "use log: max_distinct cuts at the first N distinct lines");
+        test::require(plist::priority_ids_from_use_log(recs, "").empty(), "use log: empty log");
+    }
     test::require(plist::save_key_value("a=1\r\nmap_name=Room_X \r\nmap_name_2=zz\n", "map_name") == "Room_X",
                   "save key value, trimmed, exact key");
     test::require(plist::save_key_value("xmap_name=1\n", "map_name").empty(), "key must start the line");

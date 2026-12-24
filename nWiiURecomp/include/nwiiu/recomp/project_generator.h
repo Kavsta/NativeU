@@ -31,6 +31,8 @@ struct ProjectSummary {
     uint64_t functions_kept{};
     uint64_t functions_total{};
     uint64_t fused_entries{};
+    // With ProjectOptions::hot_order: listed PCs that are recompiled blocks.
+    uint64_t hot_blocks{};
     uint64_t instrumented_entries{};
 };
 
@@ -47,6 +49,53 @@ struct ProjectOptions {
     // --lean-guard (pm19): the chain tails use the one-global lean guard
     // (block_chain.h chain_ok_lean); only with chain_blocks. Off = unchanged.
     bool lean_guard{false};
+    // --fast-guard (nxguest): the chain tails test one per-thread bound,
+    // `instruction_count + n <= cpu.chain_endpoint` (block_chain.h chain_fast);
+    // the executor folds the gate, the executor test and the patch state into
+    // that bound when it starts a native dispatch. Only with chain_blocks;
+    // replaces the lean/full guard. Off = unchanged output.
+    bool fast_guard{false};
+    // --indirect-chain (nxguest): blocks ending in bclr/bcctr look the target
+    // up in the executor's native table (block_chain.h indirect_target) and
+    // tail-call it instead of returning to the dispatcher; at runtime only with
+    // NWIIU_INDIRECT_CHAIN=1. Needs fast_guard. Off = unchanged output.
+    bool indirect_chain{false};
+    // --lean-pc (nxguest, batch accounting only): instructions whose code only
+    // touches registers and guest memory skip their `cpu.pc = literal` store
+    // (the memory call gets the literal); a GuestFault restores cpu.pc from
+    // the fault's pc in the block's handler. Other exceptions are fatal to the
+    // executor (it catches GuestFault only), so their pc is not needed.
+    bool lean_pc{false};
+    // --lean-pc2 (nxpc2, fable-nxcg T2; implies --lean-pc): helper-form
+    // instructions run their helpers over a pc view (runtime/ppc_nopc.h), so
+    // no instruction stores cpu.pc; the block keeps its exit pc in a local and
+    // writes cpu.pc only where it leaves chained code (return, indirect tail,
+    // counted copy), the GuestFault arm takes it from the fault. Off =
+    // unchanged output.
+    bool lean_pc2{false};
+    // --bail-miss (nxguest, batch accounting only): every D-form load/store
+    // (lwz..sthu, lfs..stfdu; not lmw/stmw) first tests its page inline; a miss
+    // stores the pc and the instructions done, sets cpu.native_bail and returns,
+    // and the executor interprets that instruction. The access itself then folds
+    // to the fast path: blocks without other calls lose their frame and the
+    // register reloads after cold calls.
+    bool bail_miss{false};
+    // --psq-gqr0 (nxpsq0): psq_l/psq_lu/psq_st/psq_stu with GQR index 0 test
+    // GQR0's type and the access's fast page inline and then move the float
+    // lanes as one plain 64-bit (32-bit with W) access; any other case runs
+    // the generic helper at the same address (ppc_semantics_inl.h
+    // psq_l_gqr0 / psq_l_miss). With --lean-pc the pc store moves into the
+    // helper arm; with --pinned-args such blocks can take the pinned form.
+    // Off = unchanged output.
+    bool psq_gqr0{false};
+    // --pinned-args (pinregs): blocks pass the memory table, the budget and
+    // five hot GPRs to each other as tail-call arguments
+    // (runtime/pinned_args.h). Needs the three options above. Off = unchanged.
+    bool pinned_args{false};
+    // --fault-access (nxfault): pinned-form blocks run their guest loads and
+    // stores unchecked (runtime/fault_access.h). Needs --pinned-args. Off =
+    // unchanged.
+    bool fault_access{false};
     // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
     // module and program.cmake but no recompiled blocks, so `<prefix>-native`
     // builds in about a minute and runs the whole game through the
@@ -71,6 +120,25 @@ struct ProjectOptions {
     // require native chaining and batched accounting, in separate builds.
     std::map<uint32_t, uint32_t> hot_successors;
     std::set<uint32_t> edge_sources;
+    // --hot-layout (hotcold): program.cmake builds the shard objects with
+    // NWII_HOT_LAYOUT=1 (runtime/hot_layout.h: one-test inline memory
+    // accessors, cold miss calls). The generated sources do not change.
+    bool hot_layout{false};
+    // --hot-order <file> (hotcold): guest PCs in the wanted link order,
+    // hottest group first (tools/wiiu_hot_order.py from NWIIU_EXEC_PROFILE
+    // runs). PCs that are not recompiled block starts are dropped. The export
+    // gains hot_order.txt (Mach-O `ld -order_file`, wired in program.cmake)
+    // and hot_order.elf.txt (the same order as ELF symbol names), and the
+    // listed blocks carry NWII_HOT_BLOCK. Empty = unchanged output.
+    std::vector<uint32_t> hot_order;
+    // --hot-tiers (nxcode): hot_order_tiers[i] = tier of hot_order[i] (the
+    // third column of wiiu_hot_order.py output). Tiers 0 and 1 carry
+    // NWII_HOT_BLOCK (O2 + block partition on GCC) and are listed, in order,
+    // in hot_sections.ld (an ELF `ld --section-ordering-file` body that packs
+    // them at the start of .text); tier 2+ carry NWII_WARM_BLOCK (attribute
+    // hot only: .text.hot.*, size-optimised as before). Empty = every listed
+    // block is tier 0 and no hot_sections.ld is written (the hotcold output).
+    std::vector<uint8_t> hot_order_tiers;
 };
 
 // One generated file: path relative to the project directory, contents.

@@ -28,7 +28,20 @@ public:
     int present_gpu_image(const void* dk_image);
     // Reads the last presented image back (RGBA8, 1280x720), for the self-capture.
     bool read_back(std::vector<uint8_t>& out);
+    // nxsplash: reads any 1280x720 RGBA8 DkImage of the shared device back to the CPU (waits for the queue).
+    bool read_gpu_image(const void* dk_image, std::vector<uint8_t>& out);
     uint64_t presents() const { return presents_; }
+
+    // best6b nxspin (shared mode): the stall spinner's own queue on the shared device. None of these wait on the CPU:
+    // aux_free_staging polls the two staging fences (-1 = both spinner frames still in flight), aux_present submits
+    // the staging copy + present on the aux queue, aux_readback_start copies the last presented image to the readback
+    // block on the aux queue after a GPU-side wait for that present's fence, aux_readback_poll copies it out once its
+    // fence signalled. False / -1 when the aux queue could not be made (the caller skips the frame).
+    int aux_free_staging();
+    uint8_t* aux_staging(int i);
+    int aux_present(int i);
+    bool aux_readback_start();
+    bool aux_readback_poll(std::vector<uint8_t>& out);
 
     struct Impl;
 

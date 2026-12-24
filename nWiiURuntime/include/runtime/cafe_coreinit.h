@@ -1,11 +1,15 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/cafe_abi.h"
 #include "runtime/dynamic_rpl.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
 #include "runtime/legacy_si.h"
+#include "runtime/task_wait.h"
+#include "runtime/suspend_wait.h"
 
 #include <array>
 #include <cstdint>
@@ -22,6 +26,7 @@ namespace nwii::runtime {
 class CafeRuntime;
 struct CafeLocale;
 class Machine;
+struct TaskRow;
 
 class CafeCoreinit {
 public:
@@ -78,6 +83,20 @@ public:
     // False when the queue is full. Faults on a queue that was never inited.
     bool post_message(uint32_t queue, uint32_t message, uint32_t pc);
 
+    // nxpark (runtime/yield_park.h event mode, runtime/suspend_wait.h). A guest event that may end a parked
+    // poll; `thread` != 0: that thread's suspend / run state may have changed (also wakes OSIsThreadSuspended
+    // waiters on it). Called with the HLE gate held.
+    void park_event(uint32_t thread);
+    // Shutdown: wake every parked poller (yield park + suspend wait); nothing parks afterwards.
+    void park_release_all();
+    // OSIsThreadSuspended(target) answered `suspended` (already in r3): true = the caller was parked
+    // (pc = lr, the HLE reschedules). Always false with NWIIU_SUSPEND_WAIT off.
+    bool suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended);
+    // NWIIU_YIELD_PARK_EVENT or NWIIU_SUSPEND_WAIT set (read at handler registration).
+    static bool park_events_wanted();
+    // The process-wide NWIIU_SUSPEND_WAIT policy (null = off; read once per process, like NWIIU_YIELD_PARK).
+    static SuspendWait* suspend_wait();
+
     void install_base_heaps(uint32_t mem1, uint32_t fg, uint32_t mem2) {
         mem1_base_ = mem1;
         fg_base_ = fg;
@@ -125,6 +144,16 @@ uint32_t block_allocatable(uint32_t handle, int32_t alignment,
     void flush_deferred_heap_mirrors(uint32_t pc);
 
     void init_mutex(uint32_t address, uint32_t pc);
+    // nxtaskwait (runtime/task_wait.h): the trampoline HLEs of TaskWait /
+    // TaskSignal rows. task_wait_park parks the current thread while the row's
+    // idle words read 0 (re-checked after every wake); task_signal wakes the
+    // row's key and hands the hooked block back to the guest code.
+    HleAction task_wait_park(CPUContext& cpu, const TaskRow& row);
+    HleAction task_signal(CPUContext& cpu, const TaskRow& row);
+    // Wakes every parked worker (shutdown). They re-check and park again
+    // unless their idle words changed.
+    void task_wait_release_all();
+    const taskwait::Registry::Stats& task_wait_stats() const { return task_wait_.stats(); }
 void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     void initialize_thread(uint32_t address, uint16_t id, int32_t priority,
                            uint32_t stack_start, uint32_t stack_end);
@@ -175,6 +204,10 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
 
     friend struct CafeCoreinitTestAccess;
 
+    // nustate (savestate.h): every coreinit object (heaps, sync objects,
+    // alarms, OSTime base, dynload, exception callbacks).
+    void state_io(state::Archive& ar);
+
 private:
     struct FrameHeap {
         uint32_t handle;
@@ -216,6 +249,7 @@ private:
     struct FastLists {
         FastFree free;
         FastUsed used;
+        NWII_STATE_FIELDS(free, used)
     };
 
     struct ExpandedHeap {
@@ -260,6 +294,10 @@ private:
         mutable uint32_t defer_run{};
         mutable std::array<uint32_t, 4> lists_written{};
         mutable bool lists_valid{false};
+        NWII_STATE_FIELDS(handle, start, end, free, allocated, flags, mirror_blocks,
+                          mirror_shadow, mirror_generation, mirror_dirty, mirror_primed,
+                          fast, defer_pending, defer_dead, defer_walk, defer_swap,
+                          defer_run, lists_written, lists_valid)
     };
     struct UnitHeap {
         uint32_t handle;
@@ -269,6 +307,7 @@ private:
         uint32_t free_head;
         uint32_t flags;
         std::map<uint32_t, bool> allocated;
+        NWII_STATE_FIELDS(handle, start, end, block_size, free_head, flags, allocated)
     };
     struct BlockHeap {
         uint32_t handle;
@@ -291,24 +330,28 @@ struct DynloadNotifyCallback {
         uint32_t recursion{};
         uint32_t granted{};
         std::vector<MutexWaiter> waiters;
+        NWII_STATE_FIELDS(owner, recursion, granted, waiters)
     };
 struct FastMutexState {
     uint32_t owner{};
     uint32_t recursion{};
     uint32_t granted{};
     std::vector<MutexWaiter> waiters;
+    NWII_STATE_FIELDS(owner, recursion, granted, waiters)
 };
     struct MessageQueueState {
         // ponytail: ring first/used/size live only in the guest-mirrored
         // OSMessageQueue fields; host state is the waiter bookkeeping.
         std::vector<MutexWaiter> send_waiters;
         std::vector<MutexWaiter> recv_waiters;
+        NWII_STATE_FIELDS(send_waiters, recv_waiters)
     };
 
     struct EventState {
         std::vector<MutexWaiter> waiters;
         std::vector<uint32_t> granted;
         std::map<uint32_t, uint64_t> timed_wait_deadlines;
+        NWII_STATE_FIELDS(waiters, granted, timed_wait_deadlines)
     };
 
     // heapscan: the public expanded-heap entry points wrap these with the
@@ -353,7 +396,8 @@ struct FastMutexState {
     ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc);
     const ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc) const;
     MutexState& mutex(uint32_t address, uint32_t pc);
-FastMutexState& fast_mutex(uint32_t address, uint32_t pc);
+FastMutexState& fast_mutex(uint32_t address, uint32_t pc);  // caller holds fm_spin_
+void init_fast_mutex_locked(uint32_t address, uint32_t name, uint32_t pc);
 void mirror_fast_mutex(uint32_t address, const FastMutexState& state,
                        uint32_t pc);
 HleAction lock_fast_mutex(uint32_t address, CPUContext& cpu);
@@ -364,6 +408,8 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
                       const ExpandedHeap::MirrorRec& rec, uint32_t pc);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
     HleAction lock_mutex(uint32_t address, CPUContext& cpu);
+    void yield_park_wake(uint32_t mutex_address);
+    void task_wait_wake(uint32_t key, bool unlock);  // unlock of `key` / TaskSignal
     HleAction unlock_mutex(uint32_t address, CPUContext& cpu);
     HleAction try_lock_mutex(uint32_t address, CPUContext& cpu);
     uint32_t pointer_to_mutex(CPUContext& cpu, GuestMemory& memory) const;
@@ -390,6 +436,17 @@ HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     ExecutionImage& image_;
     GuestMemory& memory_;
     Machine* machine_{};
+    taskwait::Registry task_wait_;
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): fast_mutexes_ and task_wait_'s registry are guarded by this spin
+    // (as well as the HLE gate), so OSFastMutex_Lock / _Unlock may run gate-free when uncontended.
+    TinySpin fm_spin_;
+    CafeRuntime* hot_runtime_ = nullptr;
+public:
+    // Gate-free fast paths (true = completed, false = declined, nothing touched). Tests call them directly.
+    bool hot_fast_lock(CPUContext& cpu);
+    bool hot_fast_unlock(CPUContext& cpu);
+    bool hot_copy(CPUContext& cpu, GuestMemory& memory);
+private:
     std::map<uint32_t, FrameHeap> frame_heaps_;
     uint32_t mem1_base_{abi::kMem1Heap};
     uint32_t fg_base_{abi::kFgHeap};
@@ -422,6 +479,7 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
         RplExports exports;
         uint32_t references{};
         bool calling_entry{};
+        NWII_STATE_FIELDS(name, entry, exports, references, calling_entry)
     };
     std::map<uint32_t, CafeLibrary> cafe_libraries_;
     std::optional<HleAction> acquire_cafe_library(CPUContext& cpu);
@@ -442,6 +500,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     // thread sleep queues, locked cache, calendar time and thread control.
     struct SemaphoreState {
         std::vector<MutexWaiter> waiters;
+        NWII_STATE_FIELDS(waiters)
     };
     struct CondRelock {
         uint32_t mutex{};
@@ -451,10 +510,12 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     struct CondState {
         std::vector<MutexWaiter> waiters;
         std::map<uint32_t, CondRelock> relock;  // by waiting thread
+        NWII_STATE_FIELDS(waiters, relock)
     };
     struct SleepQueueState {
         std::vector<uint32_t> sleepers;
         std::vector<uint32_t> woken;
+        NWII_STATE_FIELDS(sleepers, woken)
     };
     void register_extra_handlers(CafeRuntime& runtime);
     // cafe_coreinit_mp.cpp: MP task queues (MPInitTaskQ, MPRunTasksFromTaskQ...).

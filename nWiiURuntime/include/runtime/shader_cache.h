@@ -473,6 +473,8 @@ public:
     // waits for the whole job). Takes effect for the next prewarm.
     void set_prewarm_priority(std::vector<uint64_t> identities);
     bool prewarm_priority_done() const { return prio_finished_.load(std::memory_order_acquire); }
+    // nxslow: true while the renderer holds the start (guest not running): prewarm threads use every core.
+    void set_prewarm_loader(bool on) { prewarm_loader_.store(on, std::memory_order_release); }
     uint64_t prewarm_priority_count() const { return prio_total_.load(std::memory_order_relaxed); }
     // Tier-2 tail guard (default on with the tiered prewarm; NWIIU_PREWARM_TAIL_HOLD=0 opts out):
     // between "tier 1 built" and "whole list built" prewarm_tail_pending() is true. An on-demand
@@ -531,6 +533,7 @@ private:
     std::vector<uint64_t> prio_ids_;  // sorted
     std::atomic<uint64_t> prio_total_{0};
     std::atomic<bool> prio_finished_{false};
+    std::atomic<bool> prewarm_loader_{false};
     std::atomic<bool> tail_pending_{false};
     std::atomic<uint64_t> tail_holds_{0};
     std::atomic<int> tail_holders_{0};

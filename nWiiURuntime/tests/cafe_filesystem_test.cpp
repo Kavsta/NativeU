@@ -3,6 +3,7 @@
 #include "runtime/executor.h"
 #include "runtime/fs_read_bulk.h"
 #include "test_support.h"
+#include "cpak_test_util.h"
 #ifdef NWIIU_HAVE_ZSTD
 #include "wua_test_util.h"
 #endif
@@ -897,6 +898,115 @@ void test_bulk_read_multi_chunk() {
     test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
 }
 
+// nxload: a content open costs one lstat per path component (no exists +
+// symlink_status pair per component, no weakly_canonical, no second status).
+void test_content_open_probe_count() {
+    TempTree tree;
+    const auto deep = tree.content / "Model" / "Common" / "Mario" / "Tex";
+    std::filesystem::create_directories(deep);
+    TempTree::write(deep / "Body.bfres", "0123456789");
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    const auto before = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Model/Common/Mario/Tex/Body.bfres") == kOk,
+                  "deep content file opens");
+    const auto after = fixture.filesystem.resolve_stats();
+    test::require(after.fast - before.fast == 1 && after.slow == before.slow,
+                  "plain content path resolves without weakly_canonical");
+    test::require(after.probes - before.probes == 5,
+                  "five components cost five lstat calls, nothing else");
+
+    // Case-mismatched names still resolve (directory scan, then the slow-free path).
+    test::require(open_close("/vol/content/model/COMMON/mario/tex/body.BFRES") == kOk,
+                  "case-insensitive deep path opens");
+    // Missing files still report not found.
+    test::require(open_close("/vol/content/Model/Common/Mario/Tex/Nope.bfres") == kNotFound,
+                  "missing content file is not found");
+    test::require(open_close("/vol/content/Model/Nope/Mario/Tex/Body.bfres") == kNotFound,
+                  "missing directory is not found");
+    {
+        const auto m0 = fixture.filesystem.resolve_stats();
+        test::require(open_close("/vol/content/Model/Common/Mario/Tex/Other.bfres") == kNotFound,
+                      "second miss is not found");
+        const auto m1 = fixture.filesystem.resolve_stats();
+        test::require(m1.slow == m0.slow, "a miss skips weakly_canonical");
+    }
+    // A directory is not a file.
+    test::require(open_close("/vol/content/Model/Common") == kFatal ||
+                      open_close("/vol/content/Model/Common") != kOk,
+                  "directory does not open as a file");
+    // File symlink inside content: still resolved (slow path), same bytes.
+    std::error_code link_error;
+    std::filesystem::create_symlink(deep / "Body.bfres", deep / "Alias.bfres", link_error);
+    if (!link_error) {
+        const auto slow_before = fixture.filesystem.resolve_stats().slow;
+        test::require(open_close("/vol/content/Model/Common/Mario/Tex/Alias.bfres") == kOk,
+                      "file symlink inside content opens");
+        test::require(fixture.filesystem.resolve_stats().slow == slow_before + 1,
+                      "symlinked path takes the full check");
+    }
+}
+
+// nxload: repeat opens / stats of read-only content come from the caches
+// (zero filesystem probes) and give the same results as the first time.
+void test_content_resolve_and_stat_cache() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    test::require(open_close("/vol/content/Common/test.bin") == kOk, "first open");
+    const auto first = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Common/test.bin") == kOk, "second open");
+    const auto second = fixture.filesystem.resolve_stats();
+    test::require(second.cache_hits == first.cache_hits + 1 && second.probes == first.probes,
+                  "second open of the same path makes no filesystem probe");
+
+    // not found is remembered too, and still not found
+    test::require(open_close("/vol/content/Common/none.bin") == kNotFound, "miss");
+    const auto miss1 = fixture.filesystem.resolve_stats();
+    test::require(open_close("/vol/content/Common/none.bin") == kNotFound, "miss again");
+    const auto miss2 = fixture.filesystem.resolve_stats();
+    test::require(miss2.cache_hits == miss1.cache_hits + 1 && miss2.probes == miss1.probes,
+                  "repeat miss is served from the cache");
+
+    // FSGetStat: first call computes, second is a stat-cache hit with identical bytes
+    fixture.string(kPath, "/vol/content/Common/test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "stat 1");
+    require_stat(fixture, kStat, 0x01000000, 0444, 6, "stat 1 values");
+    const auto before = fixture.filesystem.resolve_stats();
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "stat 2");
+    require_stat(fixture, kStat, 0x01000000, 0444, 6, "stat 2 values equal stat 1");
+    const auto after = fixture.filesystem.resolve_stats();
+    test::require(after.stat_hits == before.stat_hits + 1 && after.probes == before.probes,
+                  "second stat is a cache hit");
+
+    // directory stat is cached with the directory flag and 0555
+    fixture.string(kPath, "/vol/content/Common");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "dir stat 1");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "dir stat 1");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}) == kOk, "dir stat 2");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "dir stat 2 (cached)");
+}
+
 void test_title_locale() {
     using nwii::runtime::cafe_locale;
     const auto defaults = cafe_locale(0, nullptr, nullptr, nullptr);
@@ -949,6 +1059,7 @@ void test_title_locale() {
                       !localized.filesystem.resolve_content_path(us_path),
                   "Color Splash language aliases never cross regional editions");
     TempTree::write(dir / "BootBg.EUR_", "exact");
+    localized.filesystem.invalidate_content_cache();  // nxload: content changed under a live fs
     test::require(localized.filesystem.resolve_content_path(path).value_or("").filename() == "BootBg.EUR_",
                   "exact names win before any language fallback");
 }
@@ -1048,9 +1159,8 @@ void test_early_init_gate() {
                   "FSInit after shutdown initialises again");
 }
 
-#ifdef NWIIU_HAVE_ZSTD
-// Runs the same guest-visible operations on a folder title and on a .wua of the
-// same files and returns a transcript; the two must be identical.
+// Runs the same guest-visible operations on a folder title and on a .wua (or a
+// content pack) of the same files and returns a transcript; the two must be identical.
 std::string fs_transcript(const std::filesystem::path& title, const TempTree& tree) {
     std::string log;
     Fixture fixture(title, tree.save);
@@ -1126,6 +1236,45 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
     return log;
 }
 
+// nxcpak: a title whose content/ is a content pack (content.cpak + parts, no loose content/) is guest-visible
+// identical to the folder, including reads across the 64 KiB window, seeks, listings, chdir, misses, NotDir.
+std::string cpak_pattern(size_t n, uint32_t seed) {
+    std::string s(n, '\0');
+    for (size_t i = 0; i < n; ++i) { seed = seed * 1103515245u + 12345u; s[i] = char(seed >> 16); }
+    return s;
+}
+void test_cpak_backend_matches_folder() {
+    TempTree tree;
+    TempTree::write(tree.content / "Common" / "big.bin", cpak_pattern(150000, 7));
+    const auto packed = tree.root / "packed";
+    std::filesystem::create_directories(packed);
+    test::require(cpak_test::pack(tree.content, packed / "content.cpak", 100000) >= 2, "pack spans several parts");
+    const auto folder_log = fs_transcript(tree.title, tree);
+    const auto pack_log = fs_transcript(packed, tree);
+    test::require(folder_log.find("read total=150000") != std::string::npos, "transcript really reads the big file");
+    test::require(folder_log == pack_log, "content pack is guest-visible identical to a folder\nFOLDER:\n" +
+                                              folder_log + "PACK:\n" + pack_log);
+    {
+        Fixture fixture(packed, tree.save);
+        const auto s = fixture.filesystem.resolve_stats();
+        test::require(s.probes == 0 && s.dir_listings == 0, "no host metadata calls for packed content");
+    }
+    // negative control: one byte differs -> the transcript differs
+    auto bytes = cpak_pattern(150000, 7);
+    bytes[100000] = static_cast<char>(bytes[100000] ^ 1);
+    TempTree::write(tree.content / "Common" / "big.bin", bytes);
+    cpak_test::pack(tree.content, packed / "content.cpak", 100000);
+    test::require(fs_transcript(packed, tree) != folder_log, "transcript detects a one-byte difference");
+    // a pack beside loose content wins; NWIIU_FS_CPAK=0 serves the loose files again
+    cpak_test::pack(tree.content, tree.title / "content.cpak", 100000);
+    TempTree::write(tree.content / "Common" / "big.bin", cpak_pattern(150000, 7));
+    test::require(fs_transcript(tree.title, tree) != folder_log, "pack wins over loose files");
+    setenv("NWIIU_FS_CPAK", "0", 1);
+    test::require(fs_transcript(tree.title, tree) == folder_log, "NWIIU_FS_CPAK=0 falls back to loose files");
+    unsetenv("NWIIU_FS_CPAK");
+}
+
+#ifdef NWIIU_HAVE_ZSTD
 void test_wua_backend_matches_folder() {
     TempTree tree;
     TempTree::write(tree.content / "Common" / "big.bin", wua_test::pattern(150000, 7));
@@ -1163,7 +1312,61 @@ void test_wua_backend_matches_folder() {
 }
 #endif
 
+// nxboot3: case-insensitive miss lookups list each content directory once; guest directory snapshots of content
+// are reused; results are the same as the uncached path.
+void test_content_dir_listing_cache() {
+    TempTree tree;
+    const auto deep = tree.content / "Model" / "Tex";
+    std::filesystem::create_directories(deep);
+    for (int i = 0; i < 20; ++i) TempTree::write(deep / ("f" + std::to_string(i) + ".bin"), "x");
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    fixture.string(kMode, "rb");
+    const auto open_close = [&](std::string_view path) {
+        fixture.string(kPath, path);
+        const auto result = fixture.call(
+            "FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        if (result == kOk) {
+            fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+        }
+        return result;
+    };
+    const auto s0 = fixture.filesystem.resolve_stats();
+    for (int i = 0; i < 5; ++i) {
+        const auto p = "/vol/content/Model/Tex/missing" + std::to_string(i) + ".bin";
+        test::require(open_close(p) == kNotFound, "distinct misses are not found");
+    }
+    const auto s1 = fixture.filesystem.resolve_stats();
+    test::require(s1.dir_listings - s0.dir_listings == 1 && s1.dir_hits - s0.dir_hits == 4,
+                  "five misses in one directory list it once");
+    test::require(open_close("/vol/content/Model/NoDir/missing.bin") == kNotFound,
+                  "missing directory component is not found");
+    test::require(open_close("/vol/content/Model/Tex/f7.bin") == kOk, "present file still opens");
+
+    // guest directory snapshot: second FSOpenDir of the same content dir is a cache hit with identical entries
+    const auto read_all = [&]() {
+        fixture.string(kPath, "/vol/content/Model/Tex");
+        test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle, kAllErrors}) == kOk,
+                      "content directory opens");
+        const auto directory = fixture.handle();
+        std::vector<std::string> names;
+        while (fixture.call("FSReadDir", {kClientA, kCmdA, directory, kEntry, kAllErrors}) == kOk) {
+            names.push_back(fixture.guest_string(kEntry + 0x64));
+        }
+        fixture.call("FSCloseDir", {kClientA, kCmdA, directory, kAllErrors});
+        return names;
+    };
+    const auto first = read_all();
+    const auto h0 = fixture.filesystem.resolve_stats().snapshot_hits;
+    const auto second = read_all();
+    test::require(first.size() == 20 && first == second, "cached snapshot lists the same 20 entries");
+    test::require(fixture.filesystem.resolve_stats().snapshot_hits == h0 + 1, "second FSOpenDir is a snapshot hit");
+}
+
 int main() {
+    test_content_dir_listing_cache();
+    test_content_open_probe_count();
+    test_content_resolve_and_stat_cache();
     test_title_locale();
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
@@ -1182,6 +1385,7 @@ int main() {
     test_exact_imports_and_end_to_end_io();
     nwii::runtime::fsbulk::override_mode() = -1;
     test_bulk_read_multi_chunk();
+    test_cpak_backend_matches_folder();
 #ifdef NWIIU_HAVE_ZSTD
     test_wua_backend_matches_folder();
 #endif

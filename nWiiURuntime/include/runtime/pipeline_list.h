@@ -122,6 +122,14 @@ PrioritySelection select_priority(std::string_view spec, const std::filesystem::
 std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
                                    const std::vector<PipelineRecord>& list);
 
+// nxprewarm: tier ids from a PIPELINE-USED log (NWIIU_PIPELINE_USE_LOG=1, one line per pipeline in first-use order).
+// Every distinct line is matched to the `records` entry with the same pipeline_hash / blend_word / format_pack /
+// raster_key / mrt_masks / mrt_blend (several records may match: all of them count); lines no record has are
+// ignored. `max_distinct` (0 = all) stops after that many distinct log lines, so a long run's log can be cut at the
+// point the tier must cover (title card, title). Result ascending and unique, like priority_ids.
+std::vector<uint64_t> priority_ids_from_use_log(const std::vector<PipelineRecord>& records,
+                                                std::string_view log_text, size_t max_distinct = 0);
+
 // --- list file ---
 struct ListInfo {
     uint32_t list_version = 0, key_version = 0, format_version = 0;

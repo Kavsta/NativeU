@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <random>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace {
@@ -208,9 +209,68 @@ void test_memo_digest_gives_the_same_key() {
 }
 }  // namespace
 
+// -------------------------------------------- NWIIU_NX_ZFILL_SKIP (nxzfill)
+// assemble_reuse() on one persistent vector against a fresh assemble(), over
+// random layouts and sizes, with the caller's tail appends / pads in between
+// and the occasional in-image write followed by reset().
+void test_assemble_reuse_matches_assemble() {
+    std::mt19937 rng(0x2f11);
+    const auto upload = [](uint32_t address, std::span<uint32_t> out) {
+        for (size_t i = 0; i < out.size(); ++i) out[i] = (address + uint32_t(i)) | 0x80000000u;
+    };
+    std::vector<uint32_t> reused, fresh;
+    unidirect::ZeroTails zero;
+    std::array<Gx2UniformBlockState, 16> blocks{};
+    for (int draw = 0; draw < 20000; ++draw) {
+        const bool sticky = (draw / 500) % 2 != 0;  // runs of one layout too
+        const size_t registers = sticky ? 1024 : std::array<size_t, 4>{0, 8, 256, 1024}[rng() % 4];
+        std::vector<uint32_t> regs(registers);
+        for (auto& w : regs) w = rng() | 1u;
+        std::vector<LatteUniformBlockRef> refs(sticky ? 2 : rng() % 5);
+        for (auto& r : refs) r = {static_cast<uint32_t>(rng() % 18), static_cast<uint32_t>(rng() % 64)};
+        std::vector<uint32_t> fetch(sticky ? 1 : rng() % 4);
+        for (auto& b : fetch) b = rng() % 18;  // past the block table = unbound
+        for (auto& b : blocks) {
+            b.valid = rng() % 8 != 0;
+            b.address = (rng() % 4096) * 256;
+            b.size = rng() % 3 == 0 ? (rng() % 8000) * 4 : (rng() % 64) * 16;
+        }
+        unidirect::assemble(fresh, regs, blocks, refs, fetch, 24, upload);
+        unidirect::assemble_reuse(reused, zero, regs, blocks, refs, fetch, 24, upload);
+        test::require(reused == fresh, "image differs at draw " + std::to_string(draw));
+        // What the renderer does afterwards.
+        if (rng() % 3 == 0) reused.resize(reused.size() + rng() % 2000, 0u);
+        if (rng() % 2 == 0) reused.insert(reused.end(), {7u, 8u, 9u, 10u});
+        if (rng() % 3 == 0 && reused.size() > fresh.size()) reused.back() = 0xDEADBEEFu;
+        if (rng() % 97 == 0) {
+            for (size_t i = 0; i < std::min<size_t>(16, reused.size()); ++i) reused[i] = 0xFFFFFFFFu;
+            zero.reset();
+        }
+    }
+    // Steady layout and shrinking / equal uploads: only the difference is cleared.
+    zero.reset();
+    reused.clear();
+    const std::vector<uint32_t> fetch{0};
+    blocks[0] = {};
+    blocks[0].valid = true;
+    blocks[0].size = 256;
+    blocks[0].address = 4;
+    unidirect::assemble_reuse(reused, zero, {}, blocks, {}, fetch, 0, upload);
+    const uint64_t first = zero.cleared_words;
+    for (int i = 0; i < 100; ++i)
+        unidirect::assemble_reuse(reused, zero, {}, blocks, {}, fetch, 0, upload);
+    test::require(zero.cleared_words == first, "steady draws clear nothing");
+    blocks[0].size = 128;
+    unidirect::assemble_reuse(reused, zero, {}, blocks, {}, fetch, 0, upload);
+    test::require(zero.cleared_words == first + 32, "only the words the longer upload left");
+    unidirect::assemble(fresh, {}, blocks, {}, fetch, 0, upload);
+    test::require(reused == fresh, "steady image");
+}
+
 int main() {
     test_prof_phases_and_report();
     test_assemble_matches_legacy_with_reused_scratch();
+    test_assemble_reuse_matches_assemble();
     test_stage_dedupe_and_push_shadow();
     test_index_memo();
     test_memo_digest_gives_the_same_key();

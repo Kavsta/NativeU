@@ -14,6 +14,28 @@ lean_guard      = true
 
 [hle_hooks]
 "0233C76C" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CB44)"
+# pmload 2026-12-23: the single-file .lz loader (function 0233B774, fs::Manager loadDoneManager thread: data/*.elf.lz,
+# *.bfres.lz, Effect/*.ptcl.lz, messages) inlines the same LZ11 loop twice behind the byte flag at 100B5180 (fast-copy
+# variant 0233B7E4, byte-copy variant 0233BA8C). In place: stream at dst + [obj+28C]. Both exit to 0233B7A0 (re-loads
+# dst/len from the object, DCFlushRange, optional delay loop, return), so dst may be left in r3 (the fast variant
+# advances r30 instead, so NWIIU_HLE_LZ11=verify reports r3 on 0233B7E4; output bytes are what it checks).
+"0233B7E4" = "Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=0233B7A0)"
+"0233BA8C" = "Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=0233B7A0)"
+# nxtaskwait 2026-12-23: sys::task::Manager workers (loop 025E20D0: run_queued_task(mgr); while (!mgr->quit@77)
+# { OSYieldThread(); run_queued_task(mgr); }) poll the queue head [[mgr+14]] all the time; pushes run under the
+# manager's OSFastMutex at mgr+3C (submit 025E2A24/2A74/2A8C). Same idea as Cemu's "Improve Performance" pack
+# (semaphore at submit, wait before each poll) without changing the object: at the return site of the loop's
+# run_queued_task the worker parks while the queue head and the quit byte read 0, and wakes on any unlock of
+# mgr+3C; the manager's destructor (025E2640) sets quit without the mutex, so a TaskSignal on its worker loop
+# (025E2684, after the quit store, before each worker join) wakes them. NWIIU_REWRITES=taskmgr_wait.
+"025E210C" = "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],key=[r31]+3C,timeout_us=50000,expect=819F0000)"
+"025E2684" = "TaskSignal(rewrite=taskmgr_wait,key=r29+3C,expect=847F0004)"
+# pmbest7 2026-12-23: NW4F leaf hooks (runtime/leaf_hooks.h, installed only with NWIIU_HLE_LEAF=1; =verify compares
+# every register at the exit). Rows printed by leaf::scan() over the EU main.rpx .text (base 02000020): the string
+# dictionary (Patricia trie) lookup and the g3d u16 index copy; both install only when the guest words match the
+# NW4F pattern (else `LEAF-HLE NOT installed`). The 783 strlen loops in this executable are not listed (no profile yet).
+"026A1178" = "ResDicFind(tail=026A1244)"
+"026A253C" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)"
 
 [shader_scan]
 containers = ["nw4f_bfsha", "gfd", "rpx_gfd"]
@@ -29,3 +51,33 @@ list       = "configs/color-splash/color-splash.nwpl"
 signatures = "configs/color-splash/color-splash.nwsg"
 gates      = "raster,formats"
 allow      = "configs/color-splash/live-allow.tsv"
+
+# pmnx 2026-12-22: Switch (NX) play profile, NWIIU_PROFILE=color-splash-nx in
+# sdmc:/switch/nxport-pmcs/env.txt. The Mac-validated sets (shared speed sets + the Color Splash correctness and
+# speed rows) minus what has no deko3d meaning, as the Yoshi Switch profile does:
+#  - GPU_BACKEND vulkan: the Switch SDL_GPU shim takes SPIR-V (offline DKSH keyed by its hash); metal would ask
+#    for MSL. UPSCALE off (MetalFX), SHADER_OPTIMIZE / MSL_SCALAR_REGS / MSL_STATIC_VS_REGS /
+#    METAL_PARALLEL_STAGES off (Metal or optimiser only; an optimised module would miss its DKSH).
+#  - RENDER_THREAD ring 256 slots, one texture preload thread, SCAN_SKIP_DRC (GamePad picture never shown).
+#  - INDIRECT_CHAIN / SLICE_SLACK: the NX export is built --fast-guard --indirect-chain --lean-pc.
+#  - AUDIO_WALL_CLOCK 0 + SCAN_GUEST_SKIP 1: the two Switch hardware amplifiers found on Yoshi (nxbest3).
+#  - H264_PREWARM off: VideoToolbox only.
+# The shader keys follow this row set: the Switch shader set (nwiiu_shader_scan/prepare -> nx_dksh_build -> nxpak)
+# must be prepared with NWIIU_PROFILE=color-splash-nx and this file as NWIIU_TITLE_CONFIG.
+[env_profile.color-splash-nx]
+base = "nativeu-fast, nativeu-threaded, color-splash-fast"
+NWIIU_GPU_BACKEND = "vulkan"
+NWIIU_UPSCALE = "off"
+NWIIU_UPSCALE_ZEROCOPY = "0"
+NWIIU_SHADER_OPTIMIZE = "0"
+NWIIU_MSL_SCALAR_REGS = "0"
+NWIIU_MSL_STATIC_VS_REGS = "0"
+NWIIU_METAL_PARALLEL_STAGES = "0"
+NWIIU_RENDER_THREAD_RING = "256"
+NWIIU_TEX_PRELOAD_THREADS = "1"
+NWIIU_SCAN_SKIP_DRC = "1"
+NWIIU_INDIRECT_CHAIN = "1"
+NWIIU_SLICE_SLACK = "64"
+NWIIU_AUDIO_WALL_CLOCK = "0"
+NWIIU_SCAN_GUEST_SKIP = "1"
+NWIIU_H264_PREWARM = "0"

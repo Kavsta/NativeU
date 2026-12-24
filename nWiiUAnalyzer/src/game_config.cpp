@@ -308,6 +308,20 @@ GameConfig parse_game_config(std::string_view text,
                 config.generator_batch_accounting = decode_bool(value, number);
             } else if (key == "lean_guard") {
                 config.generator_lean_guard = decode_bool(value, number);
+            } else if (key == "fast_guard") {
+                config.generator_fast_guard = decode_bool(value, number);
+            } else if (key == "indirect_chain") {
+                config.generator_indirect_chain = decode_bool(value, number);
+            } else if (key == "lean_pc") {
+                config.generator_lean_pc = decode_bool(value, number);
+            } else if (key == "lean_pc2") {
+                config.generator_lean_pc2 = decode_bool(value, number);
+            } else if (key == "bail_miss") {
+                config.generator_bail_miss = decode_bool(value, number);
+            } else if (key == "psq_gqr0") {
+                config.generator_psq_gqr0 = decode_bool(value, number);
+            } else if (key == "hot_layout") {
+                config.generator_hot_layout = decode_bool(value, number);
             } else {
                 config_error(number, "unknown [generator] key '" + key + "'");
             }

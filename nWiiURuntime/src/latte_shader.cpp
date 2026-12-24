@@ -1781,7 +1781,7 @@ uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program) {
 
 LatteStreamOutProgram translate_streamout_compute(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
-    std::span<const LatteVertexInput> vertex_inputs) {
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv) {
     LatteStreamOutProgram result;
     Emitter emitter("vertex", vs_program);
     emitter.set_stream_compute(true);
@@ -1867,8 +1867,12 @@ LatteStreamOutProgram translate_streamout_compute(
     }
     cs << body.str() << "}\n";
     result.glsl = cs.str();
-    result.spirv = compile(result.glsl, shaderc_glsl_compute_shader, "Latte stream-out");
+    if (with_spirv) result.spirv = latte_streamout_spirv(result.glsl);
     return result;
+}
+
+std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl) {
+    return compile(glsl, shaderc_glsl_compute_shader, "Latte stream-out");
 }
 
 namespace {

@@ -15,21 +15,35 @@ using namespace nwii::runtime;
 using namespace std::chrono_literals;
 
 namespace {
-// A pattern where every field derives from one counter, so a torn read is visible.
+// A pattern where every field derives from one counter, so a torn read is visible. Floats use the low 23 bits so
+// they stay exact (the stress writer passes 2^24 publishes in well under a second; float(n) and float(n + 1) are the
+// same float above that, which hid tears between neighbouring publishes).
+float pf(uint32_t n) { return float(n & 0x7FFFFFu); }
 VpadInput pattern(uint32_t n) {
     VpadInput v;
     v.buttons = n;
-    v.sticks = {float(n), float(n) + 1, float(n) + 2, float(n) + 3};
-    v.acceleration = {float(n), float(n), float(n)};
-    v.gyro = {float(n), float(n), float(n)};
-    v.touch = {uint16_t(n), uint16_t(n), (n & 1) != 0};
+    v.sticks = {pf(n), pf(n) + 1, pf(n) + 2, pf(n) + 3};
+    v.acceleration = {pf(n), pf(n), pf(n)};
+    v.gyro = {pf(n), pf(n), pf(n)};
+    v.touch = {uint16_t(n), uint16_t(n >> 16), (n & 1) != 0};
     return v;
 }
 bool consistent(const VpadInput& v) {
-    const float n = float(v.buttons);
+    const float n = pf(v.buttons);
     return v.sticks[0] == n && v.sticks[1] == n + 1 && v.sticks[2] == n + 2 && v.sticks[3] == n + 3 &&
-           v.acceleration[2] == n && v.gyro[0] == n && v.touch.x == uint16_t(v.buttons);
+           v.acceleration[0] == n && v.acceleration[1] == n && v.acceleration[2] == n && v.gyro[0] == n &&
+           v.gyro[1] == n && v.gyro[2] == n && v.touch.x == uint16_t(v.buttons) &&
+           v.touch.y == uint16_t(v.buttons >> 16) && v.touch.down == ((v.buttons & 1) != 0);
 }
+bool is_neutral(const VpadInput& v) {
+    const VpadInput z{};
+    return v.buttons == 0 && v.sticks == z.sticks && v.acceleration == z.acceleration && v.gyro == z.gyro &&
+           v.touch.x == 0 && v.touch.y == 0 && !v.touch.down;
+}
+// nxseqlock: what the stress reader may legally see -- the empty latch's neutral state (the reader can run before
+// the writer's first publish; a loaded machine starts the writer thread late) or one whole publish. The old check
+// called the neutral state torn: pad_fast_test 'no torn reads' flaked under load (laptop PM ctest, nxpc2).
+bool whole_read(const VpadInput& v) { return v.buttons == 0 ? is_neutral(v) : consistent(v); }
 }  // namespace
 
 int main() {
@@ -45,6 +59,13 @@ int main() {
     // --- SeqLatch: a hammering writer never yields a torn read ---
     {
         SeqLatch<VpadInput> latch;
+        // nxseqlock regression: a read before the first publish is not a torn read (deterministic; the race that
+        // hit it is only the reader thread starting before the writer).
+        test::require(whole_read(latch.load()), "pre-publish neutral read is whole");
+        test::require(!whole_read([] { VpadInput t = pattern(5); t.sticks[2] = pattern(6).sticks[2]; return t; }()),
+                      "a mixed read is caught");
+        test::require(!whole_read([] { VpadInput t = pattern(1u << 24); t.gyro[1] = pf((1u << 24) + 1); return t; }()),
+                      "a tear above 2^24 publishes is caught");
         std::atomic<bool> stop{false};
         std::atomic<uint64_t> torn{0}, reads{0}, backwards{0};
         std::thread writer([&] {
@@ -54,7 +75,7 @@ int main() {
             uint32_t last = 0;
             while (!stop.load()) {
                 const VpadInput v = latch.load();
-                if (!consistent(v)) torn.fetch_add(1);
+                if (!whole_read(v)) torn.fetch_add(1);
                 if (v.buttons < last) backwards.fetch_add(1);
                 last = v.buttons;
                 reads.fetch_add(1);

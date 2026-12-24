@@ -58,6 +58,8 @@ public:
     // nullptr when off (the main thread then reads the gamepad itself).
     const SeqLatch<VpadInput>* fast_latch() const { return poller_.running() ? &poller_.latch() : nullptr; }
     const PadPoller& poller() const { return poller_; }
+    std::atomic<uint8_t>* fast_down_counts() { return poller_.running() ? poller_.down_counts() : nullptr; }
+    std::atomic<uint32_t>* fast_downs() { return poller_.running() ? &poller_.downs() : nullptr; }
 
     void start_fast_pad() {
         const char* v = NWII_CACHED_GETENV("NWIIU_PAD_THREAD");

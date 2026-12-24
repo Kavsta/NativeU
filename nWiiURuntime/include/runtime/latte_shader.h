@@ -116,9 +116,13 @@ struct LatteStreamOutProgram {
 };
 // Bit b set when the vertex program has a MEM_STREAMb_WRITE CF instruction.
 uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program);
+// with_spirv=false (lock60c NWIIU_SO_SPIRV_LAZY): only the GLSL text and the binding lists; `spirv` stays
+// empty until latte_streamout_spirv(glsl) (the CPU kernel path needs only the text).
 LatteStreamOutProgram translate_streamout_compute(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
-    std::span<const LatteVertexInput> vertex_inputs);
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv = true);
+// The SPIR-V of a stream-out kernel text (shaderc, as translate_streamout_compute does).
+std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl);
 
 // Fetch-shader inputs that survive the VS semantic table filter (parse_fetch +
 // erase). Throws like translate_latte on a malformed fetch program.

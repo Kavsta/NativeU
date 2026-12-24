@@ -59,6 +59,27 @@ void test_direct_scan() {
     test::require(!scan.eligible(), "empty scan");
 }
 
+// pmbest7 NWIIU_SCAN_DIRECT_FLOAT: R11G11B10F TV buffers (Color Splash) take the GPU encode pass only with their
+// own word; RGB10A2 keeps the upstream word; plain RGBA8 and other formats never take it.
+void test_gpu_encode_kind() {
+    static_assert(scan_gpu_encode_kind(0x19) == ScanEncodeKind::rgb10a2);
+    static_assert(scan_gpu_encode_kind(0x816) == ScanEncodeKind::r11g11b10f);
+    for (uint32_t f : {0x1Au, 0x41Au, 0x81Fu, 0x823u, 0x0u, 0x16u, 0x419u})
+        test::require(scan_gpu_encode_kind(f) == ScanEncodeKind::none, "only RGB10A2 / R11G11B10F encode on the GPU");
+    test::require(!scan_gpu_encode_allowed(ScanEncodeKind::r11g11b10f, false, false), "float off by default");
+    test::require(!scan_gpu_encode_allowed(ScanEncodeKind::r11g11b10f, true, false), "RGB10 word does not take float");
+    test::require(scan_gpu_encode_allowed(ScanEncodeKind::r11g11b10f, false, true), "float word");
+    test::require(scan_gpu_encode_allowed(ScanEncodeKind::rgb10a2, true, false), "RGB10 word unchanged");
+    test::require(!scan_gpu_encode_allowed(ScanEncodeKind::rgb10a2, false, true), "float word does not take RGB10");
+    test::require(!scan_gpu_encode_allowed(ScanEncodeKind::none, true, true), "other formats never");
+    // The PM TV copy as the renderer builds it (1280x720, scale 1, sRGB transfer, not plain RGBA8).
+    DirectScan pm{1, 1280, 720, 1, 1, false, true, false, false, false};
+    pm.encode_linear = scan_gpu_encode_allowed(scan_gpu_encode_kind(0x816), false, true);
+    test::require(pm.eligible() && pm.reuse_gpu(true, 1280, 720), "PM TV copy goes GPU-direct with the word");
+    pm.encode_linear = scan_gpu_encode_allowed(scan_gpu_encode_kind(0x816), false, false);
+    test::require(!pm.eligible(), "PM TV copy keeps the CPU path without the word");
+}
+
 void test_paired_swaps() {
     test::require(scan_async_level("4") == 4 && scan_async_level("40") == 1 &&
                       scan_async_plain(4, 4, false, true), "opt into paired presentation");
@@ -349,6 +370,7 @@ void test_malformed_gate_values() {
 int main() {
     test_parse();
     test_direct_scan();
+    test_gpu_encode_kind();
     test_paired_swaps();
     test_pair_fence_timing();
     test_present_sequence();

@@ -1,4 +1,5 @@
 #include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/shader_scan.h"
 #include "runtime/pipeline_list.h"
 
@@ -80,7 +81,7 @@ bool write_text_atomic(const std::filesystem::path& p, const std::string& text) 
         out << text;
         if (!out) return false;
     }
-    std::filesystem::rename(tmp, p, ec);
+    ::nwii::runtime::fsx::replace(tmp, p, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;

@@ -3,6 +3,7 @@
 // bases, and a CPU model showing that a batched schedule leaves every reader
 // and the final memory exactly as one-round-trip-per-draw does.
 #include "runtime/so_batch.h"
+#include "runtime/render_thread.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -28,6 +29,10 @@ void test_parse() {
     test::require(sobatch::parse_mode(nullptr) == 0, "unset = off");
     test::require(sobatch::parse_mode("") == 0 && sobatch::parse_mode("0") == 0, "0 / empty = off");
     test::require(sobatch::parse_mode("1") == 1, "1 = on");
+    test::require(sobatch::parse_mode("2") == 2, "2 = own queue");
+    test::require(sobatch::parse_hoist(nullptr) == 0 && sobatch::parse_hoist("0") == 0, "hoist off");
+    test::require(sobatch::parse_hoist("1") == 256 && sobatch::parse_hoist("64") == 64, "hoist depth");
+    test::require(sobatch::parse_hoist("99999") == 2048, "hoist depth capped at the ring");
 }
 
 void test_ranges() {
@@ -186,9 +191,49 @@ void test_equivalence() {
     test::require(rb[1][0] == value(1, 8) && rb[1][15] == value(2, 7), "read spans two jobs");
     test::require(rb[2][0] == value(5, 0) && rb[2][4] == value(4, 4), "overlapping later job wins");
 }
+// Ring::peek_ahead (hoist look-ahead) and waiting_ticket (Idle rule input).
+void test_ring_peek_ahead() {
+    rthread::Ring<int> ring(8, 0);
+    test::require(ring.peek_ahead(0) == nullptr, "empty ring");
+    for (int i = 0; i < 3; ++i) {
+        ring.begin() = 10 + i;
+        ring.commit();
+    }
+    test::require(ring.peek_ahead(0) == ring.peek() && *ring.peek_ahead(0) == 10, "0 = oldest");
+    test::require(*ring.peek_ahead(2) == 12 && ring.peek_ahead(3) == nullptr, "newest published");
+    ring.complete();
+    test::require(*ring.peek_ahead(0) == 11 && *ring.peek_ahead(1) == 12 && ring.peek_ahead(2) == nullptr,
+                  "moves with the tail");
+    test::require(ring.waiting_ticket() == 0, "nobody parked");
+    test::require(sobatch::flush_before_complete(true, ring.submitted(), ring.completed(),
+                                                 ring.waiting_ticket()) == false,
+                  "two commands queued: keep batching");
+}
+void test_hoist_war_guard() {
+    std::vector<sobatch::Range> reads;
+    Gx2State d{};
+    d.attribute_buffers[2] = {true, 0x5000, 0x600, 24};  // the yarn draw reads the records
+    d.pixel_texture_addresses[0] = 0x9000;
+    sobatch::add_draw_reads(d, reads);
+    test::require(reads.size() == 2, "attribute + texture reads");
+    Gx2StreamOutState so{};
+    so.draw_mask = 1;
+    so.draw_address[0] = 0x5000;
+    so.draw_bytes[0] = 0x600;
+    test::require(sobatch::writes_overlap(so, reads), "next object's records reuse the read buffer: no hoist");
+    so.draw_address[0] = 0x5600;
+    test::require(!sobatch::writes_overlap(so, reads), "records after the read range: hoist ok");
+    so.draw_address[0] = 0x8FFF;
+    so.draw_bytes[0] = 2;
+    test::require(sobatch::writes_overlap(so, reads), "touches a texture base");
+    so.draw_mask = 0;
+    test::require(!sobatch::writes_overlap(so, reads), "no buffer written");
+}
 }  // namespace
 
 int main() {
+    test_hoist_war_guard();
+    test_ring_peek_ahead();
     test_parse();
     test_ranges();
     test_reserve();

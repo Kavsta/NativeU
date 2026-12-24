@@ -183,6 +183,82 @@ void test_env_parse() {
     test::require(c.exit_good == 1, "GOOD=0 clamps to 1");
     test::require(c.skipped_draws == 1, "overflow keeps default");
 }
+
+// nxslow NWIIU_BOOT_CARD: card from the first swap until the first swap with >= N draws.
+SwapEvidence drawn(uint64_t t, uint32_t draws) {
+    SwapEvidence e = good(t);
+    e.draws = draws;
+    return e;
+}
+
+void test_boot_gate_env() {
+    std::map<std::string, std::string> env;
+    auto get = [&](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    test::require(config_from_env(get).boot_draws == 0, "boot gate default off");
+    env["NWIIU_BOOT_CARD"] = "2";
+    auto c = config_from_env(get);
+    test::require(c.enabled && c.boot_draws == 2, "BOOT_CARD alone enables the detector");
+    test::require(c.fallback_draws == 0 && c.skipped_draws == 0 && c.unpatched_binds == 0 &&
+                      c.no_scan_swaps == 0 && c.stall_ms == 0,
+                  "BOOT_CARD alone: every other reason off");
+    test::require(c.boot_idle_ms == 250, "idle redraw default 250 ms");
+    env["NWIIU_BOOT_CARD_IDLE_MS"] = "1";
+    test::require(config_from_env(get).boot_idle_ms == 16, "idle redraw clamps to 16 ms");
+    env["NWIIU_LOAD_OVERLAY"] = "1";
+    c = config_from_env(get);
+    test::require(c.boot_draws == 2 && c.fallback_draws == 1 && c.stall_ms == 1500,
+                  "with LOAD_OVERLAY the other reasons keep their defaults");
+    env["NWIIU_BOOT_CARD"] = "x";
+    test::require(config_from_env(get).boot_draws == 0, "malformed BOOT_CARD = off");
+}
+
+void test_boot_gate_covers_until_first_picture() {
+    Config c = make();
+    c.boot_draws = 1;
+    c.fallback_draws = c.skipped_draws = c.unpatched_binds = c.no_scan_swaps = 0;
+    c.stall_ms = 0;
+    c.hold_ms = 0;
+    c.exit_good = 2;
+    c.fade_ms = 100;
+    Detector d(c);
+    test::require(d.boot_open(), "gate open before any swap");
+    for (uint64_t t = 1000; t < 1400; t += 16) {
+        const auto v = d.step(drawn(t, 0));
+        test::require(v.show && v.alpha == 1.0f && v.reason == Reason::Boot, "0-draw boot swaps show the card");
+    }
+    test::require(d.episodes() == 1, "one boot episode");
+    // first real picture closes the gate; the usual exit rules still apply (exit_good clean swaps)
+    auto v = d.step(drawn(2000, 9));
+    test::require(!d.boot_open(), "first swap with draws closes the gate");
+    test::require(v.show && v.alpha == 1.0f, "card stays for the exit_good streak");
+    v = d.step(drawn(2016, 9));
+    test::require(v.show, "exit streak reached: fade starts");
+    v = d.step(drawn(2066, 9));
+    test::require(v.show && v.alpha < 1.0f && v.alpha > 0.0f, "then fades out");
+    v = d.step(drawn(2200, 9));
+    test::require(!v.show, "then the game frame shows");
+    // later swaps without draws (a loading sheet in game) do not re-arm the boot gate
+    v = d.step(drawn(2216, 0));
+    test::require(!v.show && !d.boot_open(), "boot gate is one-shot");
+}
+
+void test_boot_gate_threshold_and_idle() {
+    Config c = make();
+    c.boot_draws = 3;
+    c.boot_idle_ms = 250;
+    Detector d(c);
+    test::require(d.idle_card_due(1000, 0), "idle redraw due before the first swap");
+    test::require(!d.idle_card_due(1100, 1000), "not due inside the idle window");
+    test::require(d.idle_card_due(1250, 1000), "due after idle_ms without a present");
+    test::require(d.step(drawn(1000, 2)).reason == Reason::Boot, "2 draws < 3 keeps the gate");
+    d.step(drawn(1016, 3));
+    test::require(!d.boot_open() && !d.idle_card_due(5000, 1000), "closed gate: no idle redraws");
+    Detector off(make());
+    test::require(!off.boot_open() && !off.idle_card_due(5000, 0), "no boot gate without BOOT_CARD");
+}
 }  // namespace
 
 int main() {
@@ -198,5 +274,8 @@ int main() {
     test_fade_out_then_hidden();
     test_shown_ms_and_counts();
     test_env_parse();
+    test_boot_gate_env();
+    test_boot_gate_covers_until_first_picture();
+    test_boot_gate_threshold_and_idle();
     return 0;
 }

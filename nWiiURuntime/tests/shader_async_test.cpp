@@ -288,7 +288,23 @@ void test_worker_qos() {
 
 }  // namespace
 
+void test_async_thread_count() {
+    test::require(async_thread_count(nullptr, 10) == 2, "unset keeps the legacy 2");
+    test::require(async_thread_count("", 10) == 2, "empty keeps the legacy 2");
+    test::require(async_thread_count("4", 10) == 4, "number");
+    test::require(async_thread_count("99", 10) == 8, "number capped at 8");
+    test::require(async_thread_count("0", 10) == 1, "number floored at 1");
+    test::require(async_thread_count("auto", 1) == 1, "auto 1 core");
+    test::require(async_thread_count("auto", 2) == 1, "auto 2 cores");
+    test::require(async_thread_count("auto", 3) == 2, "auto 3 cores");
+    test::require(async_thread_count("auto", 4) == 3, "auto 4 cores");
+    test::require(async_thread_count("auto", 10) == 8, "auto 10 cores capped at 8");
+    test::require(async_thread_count("auto", 64) == 8, "auto cap");
+    test::require(performance_core_count() >= 1, "core count");
+}
+
 int main() {
+    test_async_thread_count();
     test_worker_qos();
     test_disk_hit_budget();
     test_gate_off_default();

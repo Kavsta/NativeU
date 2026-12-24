@@ -148,6 +148,94 @@ static void test_order_and_backpressure(uint32_t spin) {
     test::require(ring.stats().max_depth <= 16, "max depth bounded");
 }
 
+// nxrender R1b NWIIU_RENDER_THREAD_REFILL
+static void test_parse_refill() {
+    test::require(rt::parse_refill(nullptr, 1024) == 1 && rt::parse_refill("", 1024) == 1,
+                  "unset / empty = legacy one slot");
+    test::require(rt::parse_refill("1", 1024) == 512 && rt::parse_refill("half", 256) == 128,
+                  "1 / half = half the ring");
+    test::require(rt::parse_refill("100", 1024) == 100, "a number of slots");
+    test::require(rt::parse_refill("5000", 1024) == 1024, "clamped to capacity");
+    test::require(rt::parse_refill("0", 1024) == 1 && rt::parse_refill("x", 1024) == 1,
+                  "zero / junk = legacy");
+    Ring r(64, 0);
+    r.set_refill(0);
+    test::require(r.refill() == 1, "set_refill clamps up to 1");
+    r.set_refill(1000);
+    test::require(r.refill() == 64, "set_refill clamps down to capacity");
+}
+
+// Same stream as test_order_and_backpressure with a half-ring refill: order,
+// depth bound and completion are unchanged; the producer parks far less.
+static void test_refill_order_and_parks(uint32_t spin) {
+    std::vector<std::atomic<uint32_t>> memory(1);
+    constexpr uint32_t kCount = 20000;
+    uint64_t parks[2]{};
+    // nxbest4: park counts depend on host scheduling; one pass each flaked ~1 in 10 on a loaded laptop (ctest -j14),
+    // so the comparison uses the sum of 5 passes per arm plus a 2 % tolerance (loosened, see below).
+    constexpr int kPasses = 5;
+    for (int pass = 0; pass < kPasses * 2; ++pass) {
+        const int arm = pass % 2;
+        Ring ring(16, spin);
+        if (arm == 1) ring.set_refill(8);
+        Consumer consumer{ring, memory};
+        consumer.start();
+        for (uint32_t i = 0; i < kCount; ++i) {
+            submit(ring, i, 0);
+            test::require(ring.submitted() - ring.completed() <= 16, "refill: depth never exceeds capacity");
+        }
+        test::require(ring.drain(), "refill: drain");
+        consumer.stop_and_join(ring);
+        test::require(consumer.order.size() == kCount, "refill: each command executed once");
+        for (uint32_t i = 0; i < kCount; ++i)
+            test::require(consumer.order[i] == i, "refill: execution order equals submit order");
+        parks[arm] += ring.stats().producer_parks;
+    }
+    if (spin == 0)
+        // nxbest4: with spin 0 the consumer keeps up and both arms park ~6250 times per 5 passes; a strict <= failed
+        // on 6250 vs 6247 (scheduling noise). Tolerance 2 % = "refill never parks meaningfully more".
+        test::require(parks[1] <= parks[0] + parks[0] / 50, "refill: no more producer parks than one-slot wakes");
+}
+
+// A full ring with refill: the producer resumes only once `refill` slots
+// are free, and a failed ring still never blocks it.
+static void test_refill_wakes_at_threshold() {
+    Ring ring(8, 0);
+    ring.set_refill(4);
+    for (int i = 0; i < 8; ++i) {
+        ring.begin() = Command{};
+        ring.commit();
+    }
+    std::atomic<bool> resumed{false};
+    std::thread producer([&] {
+        ring.begin();  // full: waits until 4 slots are free
+        resumed = true;
+        ring.commit();
+    });
+    while (ring.waiting_ticket() == 0) std::this_thread::yield();  // parked on the full ring
+    test::require(ring.waiting_ticket() == 4, "refill: the parked producer waits for ticket 4");
+    for (int done = 0; done < 3; ++done) {
+        test::require(ring.peek() != nullptr, "queued");
+        ring.complete();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        test::require(!resumed.load(), "refill: producer waits while fewer than 4 slots are free");
+    }
+    ring.complete();
+    producer.join();
+    test::require(resumed.load() && ring.submitted() == 9, "refill: producer resumes at 4 free slots");
+    Ring failing(8, 0);
+    failing.set_refill(8);
+    for (int i = 0; i < 8; ++i) {
+        failing.begin() = Command{};
+        failing.commit();
+    }
+    std::thread p2([&] { failing.begin(); failing.commit(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    failing.fail();
+    p2.join();
+    test::require(failing.submitted() == 8, "refill: a failed ring drops instead of blocking");
+}
+
 // The fence rule: a guest write after wait(ticket) is never seen by the
 // commands at or before that ticket; without the wait it can be.
 static void test_ticket_fence() {
@@ -432,6 +520,14 @@ static void test_surface_predictor() {
     for (uint64_t k = 100; k < 100 + 1000; ++k) p.resolve(k, false, true);
     test::require(p.predict_handled(100 + 999), "recent key kept");
     test::require(!p.predict_handled(100), "oldest key replaced (bounded table)");
+    // nxtitle streak: a slot reused for another key starts from 0
+    uint32_t streak = 0;
+    test::require(p.predict_handled(100 + 999, streak) && streak == 1, "one handled answer = streak 1");
+    for (int i = 0; i < 5; ++i) p.resolve(100 + 999, true, true);
+    test::require(p.predict_handled(100 + 999, streak) && streak == 6, "streak grows per handled answer");
+    for (uint64_t k = 5000; k < 5000 + 1000; ++k) p.resolve(k, false, true);
+    p.resolve(100 + 999, false, true);
+    test::require(p.predict_handled(100 + 999, streak) && streak == 1, "an aged-out key does not keep its streak");
 }
 
 static void test_parse_surf_async() {
@@ -1771,6 +1867,10 @@ int main() {
     test_ring_single_thread();
     test_order_and_backpressure(0);     // park immediately on both sides
     test_order_and_backpressure(2000);  // spin first (the runtime setting)
+    test_parse_refill();
+    test_refill_order_and_parks(0);
+    test_refill_order_and_parks(2000);
+    test_refill_wakes_at_threshold();
     test_ticket_fence();
     test_partial_ticket();
     test_serial_mode();

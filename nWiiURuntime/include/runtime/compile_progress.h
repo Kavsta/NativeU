@@ -13,6 +13,11 @@
 //
 //   NWIIU_PROGRESS_CARD=0   turns the card/badge off (default on, always on
 //                           when something compiles)
+//   NWIIU_COMPILE_OVERLAY=0 yoshiload: no corner badge for ASYNC builds (default on). Async
+//                           shader/pipeline builds run on worker threads (not live compiles,
+//                           no stall), so the badge above never showed for them; with this
+//                           word the badge shows "COMPILING n" + a bar while the async queue
+//                           has work (kAsyncHoldMs minimum so one quick build does not flash).
 
 #include <algorithm>
 #include <atomic>
@@ -26,7 +31,8 @@ namespace nwii::runtime::progress {
 
 inline constexpr uint64_t kStallMs = 16;        // a live compile longer than this stalls a frame
 inline constexpr uint64_t kBadgeHoldMs = 1200;  // minimum time the badge stays after a stall
-inline constexpr uint64_t kCardHoldMs = 250;    // card lingers after the work ends
+inline constexpr uint64_t kCardHoldMs = 250;
+inline constexpr uint64_t kAsyncHoldMs = 400;   // async badge stays this long after the queue empties    // card lingers after the work ends
 inline constexpr uint64_t kSpinnerMs = 900;     // one spinner revolution
 
 // csshaderlist R diag NWIIU_SHADER_LIVE_ALL=1 (default off): log every live
@@ -75,6 +81,13 @@ struct Counters {
 
 inline constexpr uint32_t kPhaseNone = 0, kPhaseScan = 1, kPhaseBuild = 2, kPhasePretranslate = 3;
 inline constexpr uint32_t kPhaseBackground = 4;  // View only: tiered prewarm finishing behind the game
+inline constexpr uint32_t kPhaseAsync = 5;       // View only: async shader/pipeline builds pending
+
+inline bool async_overlay_enabled(const char* v) { return v == nullptr || v[0] != '0'; }
+inline bool async_overlay_enabled() {
+    static const bool on = async_overlay_enabled(std::getenv("NWIIU_COMPILE_OVERLAY"));
+    return on;
+}
 
 // What a LiveScope compiles (S0 split of the total live counter).
 enum class LiveKind : uint8_t { other, translate, pipeline };
@@ -155,6 +168,8 @@ struct Snapshot {
     uint32_t phase = 0;
     uint64_t scan_done = 0, scan_total = 0;
     uint64_t pretr_done = 0, pretr_total = 0;
+    // Filled by the caller from shader_async::queue().stats() (not a progress counter).
+    uint64_t async_queued = 0, async_finished = 0;  // finished = built + failed
 };
 
 inline Snapshot read(const Counters& c = counters()) {
@@ -220,6 +235,8 @@ struct View {
 // known (0 = unknown, the badge then waits for the stall to end).
 class Overlay {
 public:
+    explicit Overlay(bool async_badge = false) : async_badge_(async_badge) {}
+
     View step(const Snapshot& s, uint64_t now) {
         View v;
         v.done = s.replay_done;
@@ -282,6 +299,31 @@ public:
             seen_stall_end_ = s.last_stall_end_ms;
             badge_until_ = std::max(badge_until_, now + kBadgeHoldMs);
         }
+        if (async_badge_) {
+            // Episode = from the first pending async build until the queue is empty again;
+            // the bar is built/queued within the episode.
+            const uint64_t pending =
+                s.async_queued > s.async_finished ? s.async_queued - s.async_finished : 0;
+            if (pending > 0) {
+                if (!async_open_) {
+                    async_open_ = true;
+                    async_q0_ = s.async_queued - pending;
+                    async_f0_ = s.async_finished;
+                }
+                async_until_ = now + kAsyncHoldMs;
+            }
+            if (async_open_ && (pending > 0 || now < async_until_)) {
+                v.mode = Mode::Badge;
+                v.phase = kPhaseAsync;
+                v.total = s.async_queued - async_q0_;
+                v.done = std::min(s.async_finished - async_f0_, v.total);
+                v.live = static_cast<int32_t>(std::min<uint64_t>(pending, 1u << 30));
+                v.fraction = v.total == 0 ? 1.0f
+                                          : static_cast<float>(v.done) / static_cast<float>(v.total);
+                return v;
+            }
+            async_open_ = false;
+        }
         if (s.live > 0 || now < badge_until_) {
             v.mode = Mode::Badge;
         }
@@ -289,6 +331,8 @@ public:
     }
 
 private:
+    bool async_badge_ = false, async_open_ = false;
+    uint64_t async_until_ = 0, async_q0_ = 0, async_f0_ = 0;
     uint64_t card_until_ = 0, badge_until_ = 0, seen_stall_end_ = 0;
     float scan_fraction_ = 0.0f, pretr_fraction_ = 0.0f;
 };
@@ -300,6 +344,10 @@ inline std::string format_status(const View& v) {
                            : v.phase == kPhasePretranslate ? "translating shaders "
                                                            : "compiling shaders ") +
                std::to_string(v.done) + "/" + std::to_string(v.total);
+    }
+    if (v.mode == Mode::Badge && v.phase == kPhaseAsync) {
+        return "compiling " + std::to_string(v.live) + " (" + std::to_string(v.done) + "/" +
+               std::to_string(v.total) + ")";
     }
     if (v.mode == Mode::Badge && v.phase == kPhaseBackground) {
         return "compiling shaders (background) " + std::to_string(v.done) + "/" + std::to_string(v.total);

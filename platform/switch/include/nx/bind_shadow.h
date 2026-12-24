@@ -148,8 +148,11 @@ inline uint32_t trimmed_length(const void* data, uint32_t len) {
 
 // Bytes of the padded ring slot actually written: the legacy rule zero-fills up to the 256 byte alignment; the
 // short rule only to the next vec4 (a shader never reads past its declared block).
-constexpr uint32_t zero_fill_to(uint32_t length, uint32_t padded, bool short_pad) {
-    if (!short_pad) return padded;
+// nxface: a TRIMMED push (length cut by trimmed_length) must still zero the whole bound range: the bound size is the
+// 256-byte padded one, so the shader can read the trimmed (all-zero) vec4s and the ring slot would hold stale bytes of an
+// earlier frame there.
+constexpr uint32_t zero_fill_to(uint32_t length, uint32_t padded, bool short_pad, bool trimmed = false) {
+    if (!short_pad || trimmed) return padded;
     const uint32_t v4 = (length + 15u) & ~15u;
     return v4 < padded ? v4 : padded;
 }

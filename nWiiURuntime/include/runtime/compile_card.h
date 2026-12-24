@@ -199,8 +199,20 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
         const float x = W - bw - 16 * scale, y = H - bh - 16 * scale;
         detail::fill(r, x, y, bw, bh, 16, 16, 20, 215);
         detail::spinner(r, x + 17 * scale, y + bh / 2, 8 * scale, 3 * scale, now);
-        detail::text(r, x + 34 * scale, y + bh / 2 - 4 * scale, scale,
-                     "COMPILING SHADERS", 245, 245, 250);
+        if (v.phase == kPhaseAsync) {
+            // yoshiload NWIIU_COMPILE_OVERLAY: pending async builds + a thin bar (episode).
+            char label[48];
+            std::snprintf(label, sizeof label, "COMPILING %d", v.live);
+            detail::text(r, x + 34 * scale, y + bh / 2 - 8 * scale, scale, label, 245, 245, 250);
+            const float bx = x + 34 * scale, by = y + bh / 2 + 6 * scale;
+            const float bwid = bw - 34 * scale - 12 * scale, bht = 4 * scale;
+            detail::fill(r, bx, by, bwid, bht, 60, 60, 70, 230);
+            detail::fill(r, bx, by, bwid * std::clamp(v.fraction, 0.0f, 1.0f), bht, 120, 200, 255,
+                         240);
+        } else {
+            detail::text(r, x + 34 * scale, y + bh / 2 - 4 * scale, scale,
+                         "COMPILING SHADERS", 245, 245, 250);
+        }
     }
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }

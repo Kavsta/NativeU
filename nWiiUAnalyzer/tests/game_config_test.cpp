@@ -230,14 +230,35 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash title id");
     test::require(config.target.verifies_hash(),
                   "color splash must verify the executable before applying the loop hook");
-    // One opt-in hook (NWIIU_HLE_LZ11): the inlined LZ11 loop of the resource
-    // loader. Its parameter list must survive the TOML string intact.
-    test::require(config.hle_hooks.size() == 1 &&
+    // Opt-in hooks: the inlined LZ11 loops of the resource loaders
+    // (NWIIU_HLE_LZ11; pmload added the single-file .lz loader's two copies) and
+    // the task-manager worker rows (nxtaskwait, NWIIU_REWRITES=taskmgr_wait).
+    // Parameter lists survive the TOML intact.
+    // pmbest7: + the two NW4F leaf rows (NWIIU_HLE_LEAF), found by leaf::scan over the EU .text.
+    test::require(config.hle_hooks.size() == 7 &&
+                      config.hle_hooks.at(0x026A1178u) == "ResDicFind(tail=026A1244)" &&
+                      config.hle_hooks.at(0x026A253Cu) ==
+                          "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)",
+                  "color splash names the NW4F leaf rows");
+    test::require(config.hle_hooks.at(0x025E210Cu) ==
+                          "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],"
+                          "key=[r31]+3C,timeout_us=50000,expect=819F0000)" &&
+                      config.hle_hooks.at(0x025E2684u) ==
+                          "TaskSignal(rewrite=taskmgr_wait,key=r29+3C,expect=847F0004)",
+                  "color splash names the task-manager TaskWait / TaskSignal rows");
+    test::require(
                       config.hle_hooks.count(0x0233C76Cu) == 1 &&
                       config.hle_hooks.at(0x0233C76Cu) ==
                           "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"
                           "exit=0233CB44)",
                   "color splash names the LZ11 loop hook with its parameters");
+    // pmload 2026-12-23: the single-file .lz loader's two inlined copies of the loop.
+    test::require(config.hle_hooks.count(0x0233B7E4u) == 1 && config.hle_hooks.count(0x0233BA8Cu) == 1 &&
+                      config.hle_hooks.at(0x0233B7E4u) ==
+                          "Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=0233B7A0)" &&
+                      config.hle_hooks.at(0x0233BA8Cu) ==
+                          "Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=0233B7A0)",
+                  "color splash names the single-file .lz loader hooks");
     // The standard generate command builds the chained, batch-accounted
     // flavour the color-splash-fast profile uses (cscombo 2026-12-05).
     test::require(config.generator_chain_blocks &&
@@ -261,6 +282,16 @@ void test_generator_table_sets_option_defaults() {
                                     "lean_guard = true\n")
                       .generator_lean_guard,
                   "lean_guard parses");
+    test::require(!plain.generator_hot_layout && !on.generator_hot_layout &&
+                      parse_game_config("project_name = \"p\"\n[generator]\n"
+                                        "hot_layout = true\n")
+                          .generator_hot_layout,
+                  "hot_layout defaults off and parses");
+    test::require(!plain.generator_lean_pc2 &&
+                      parse_game_config("project_name = \"p\"\n[generator]\n"
+                                        "lean_pc2 = true\n")
+                          .generator_lean_pc2,
+                  "lean_pc2 defaults off and parses");
     test::require_throws(
         [] {
             parse_game_config(

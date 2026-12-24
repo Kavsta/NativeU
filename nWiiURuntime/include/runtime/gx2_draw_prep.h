@@ -1,4 +1,8 @@
 #pragma once
+#include "runtime/key_less.h"
+#include "runtime/write_gen.h"
+#include "runtime/flat_table.h"
+#include "runtime/nx_malloc_mode.h"
 #include "runtime/env_parse.h"
 // Pure draw-preparation helpers for the GX2 -> SDL_GPU path (pmrender2
 // package B). Nothing here touches SDL, the GPU or renderer state; guest
@@ -19,8 +23,11 @@
 
 #include <memory>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -607,7 +614,7 @@ struct StreamKey {
         return std::tuple{address, stride, offset, data_format, endian,
                           num_format, is_signed, first, count, available};
     }
-    bool operator<(const StreamKey& o) const { return tuple() < o.tuple(); }
+    bool operator<(const StreamKey& o) const { return KeyLess{}(tuple(), o.tuple()); }
 };
 
 inline uint64_t mix64(uint64_t h, uint64_t v) {
@@ -894,13 +901,64 @@ public:
         if (!stream_span(key, lo, hi)) {
             return raw_stream_signature(mem, key);
         }
+        // nxgen (write_gen.h): a span whose write generation did not move
+        // since its last signature, and whose bytes are the ones at that
+        // generation (gen <= the command's capture epoch), reuses it.
+        // revA: only a span inside the 32-bit space. One that crosses 2^32 is read
+        // wrapped (raw_stream_signature) while range_gen stops at 2^32, so a write to
+        // the wrapped low pages would not move the generation.
+        if (gen_map_ != nullptr && hi <= (uint64_t{1} << 32) && hi - lo <= 0xFFFFFFFFull &&
+            gen_map_->usable()) {
+            const auto address = static_cast<uint32_t>(lo);
+            const auto size = static_cast<uint32_t>(hi - lo);
+            const uint32_t gen = gen_map_->range_gen(address, size);
+            bool bad = false;
+            const uint64_t sig = wgen::gen_signature(
+                gen_memo_, address, size, gen, gen <= gen_epoch_, gen_fast_, gen_verify_,
+                wgen::kSpan, *gen_counters_,
+                // verify compares with a true re-hash (no per-swap memo)
+                [&] { return span_signature_plain(mem, key, lo, hi, swap, fresh || gen_verify_); },
+                &bad);
+            if (bad && wgen::mismatch_log_slot()) {
+                std::fprintf(stderr, "nxgen-mismatch kind=span addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             address, size, gen, wgen::address_class(address),
+                             static_cast<unsigned long long>(swap));
+            }
+            return sig;
+        }
+        return span_signature_plain(mem, key, lo, hi, swap, fresh);
+    }
+
+    // nxgen: generation-keyed span signatures. `fast` reuses, `verify`
+    // compares every possible reuse with a fresh hash (counters shared with
+    // the renderer's nxgen line). Off when map is null (default).
+    void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        gen_map_ = counters != nullptr ? map : nullptr;
+        gen_fast_ = fast;
+        gen_verify_ = verify;
+        gen_counters_ = counters;
+    }
+    // Render thread, per command: generation clock at the command's capture
+    // (~0u = bytes are read now: sync mode).
+    void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+
+private:
+    template <class Mem>
+    uint64_t span_signature_plain(const Mem& mem, const StreamKey& key, uint64_t lo, uint64_t hi,
+                                  uint64_t swap, bool fresh) {
         if (memo_swap_ != swap) {
             memo_.clear();
+            flat_memo_.clear();
             memo_swap_ = swap;
         }
         const auto id = std::make_pair(lo, hi);
         if (!fresh) {
-            if (const auto it = memo_.find(id); it != memo_.end()) {
+            if (flat_memo_on_) {
+                if (const auto* hit = flat_memo_.find(id)) {
+                    ++stats_.span_memo_hits;
+                    return *hit;
+                }
+            } else if (const auto it = memo_.find(id); it != memo_.end()) {
                 ++stats_.span_memo_hits;
                 return it->second;
             }
@@ -910,9 +968,14 @@ public:
             return raw_stream_signature(mem, key);
         }
         ++stats_.span_hashes;
-        memo_[id] = *sig;
+        if (flat_memo_on_)
+            flat_memo_.insert_or_assign(id, *sig);
+        else
+            memo_[id] = *sig;
         return *sig;
     }
+
+public:
 
     void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
                 uint64_t swap) {
@@ -937,8 +1000,17 @@ public:
 
     // Guest wrote [begin, end): drops every stream decoded from an overlapping
     // byte range (GX2Invalidate attribute-buffer mode).
+    // nxrcpu NWIIU_RCPU_INVAL=1: the same set of entries is found through a
+    // source-range index (narrow ranges by begin address, wide/wrapped ones in
+    // a side set) instead of walking the whole map per invalidate (HW hw22
+    // hub: invalidate_range + map iteration ~15 % of the render thread).
     void invalidate_range(uint32_t begin, uint32_t end) {
         memo_.clear();
+        flat_memo_.clear();
+        if (indexed_) {
+            invalidate_indexed(begin, end);
+            return;
+        }
         for (auto it = map_.begin(); it != map_.end();) {
             const ByteRange r = source_range(it->first);
             if (r.begin < end && begin < r.end) {
@@ -984,6 +1056,7 @@ private:
         e.tick = ++tick_;
         const auto ins = map_.emplace(key, std::move(e)).first;
         ins->second.pos = lru_.insert(lru_.end(), &ins->first);
+        if (indexed_) index_add(ins->first, ins->second);
         while (map_.size() > max_entries_ || bytes_ > max_bytes_) {
             evict_one();
         }
@@ -992,11 +1065,21 @@ private:
 public:
     void invalidate_all() {
         memo_.clear();
+        flat_memo_.clear();
         stats_.invalidated += map_.size();
         map_.clear();
         lru_.clear();
         bytes_ = 0;
+        by_begin_.clear();
+        wide_.clear();
+        max_span_ = 0;
     }
+    // nxrcpu: index on/off (tests / A-B; set before the first insert).
+    void set_indexed(bool on) { indexed_ = on; }
+    bool indexed() const { return indexed_; }
+    // Ranges longer than this (or wrapping the address space) are kept in the
+    // linear side set so the begin-address window stays short.
+    static constexpr uint32_t kNarrowSpanMax = 1u << 20;
     // Test / A-B hook: false = the legacy O(n) scan for the victim.
     void set_lru(bool on) { lru_on_ = on; }
     bool contains(const StreamKey& key) const { return map_.count(key) != 0; }
@@ -1013,11 +1096,54 @@ private:
         uint64_t used_swap{};
         uint64_t tick{};
         std::list<const StreamKey*>::iterator pos;  // node in lru_
+        // nxrcpu NWIIU_RCPU_INVAL: node in by_begin_ (narrow) or member of wide_
+        std::multimap<uint32_t, const StreamKey*>::iterator ipos{};
+        bool wide{};
     };
     void drop(std::map<StreamKey, Entry>::iterator it) {
         bytes_ -= it->second.data->size();
         lru_.erase(it->second.pos);
+        if (indexed_) index_remove(it->first, it->second);
         map_.erase(it);
+    }
+    void index_add(const StreamKey& key, Entry& e) {
+        const ByteRange r = source_range(key);
+        if (r.end < r.begin || r.end - r.begin > kNarrowSpanMax) {
+            e.wide = true;
+            wide_.insert(&key);
+            return;
+        }
+        e.wide = false;
+        max_span_ = std::max(max_span_, r.end - r.begin);
+        e.ipos = by_begin_.emplace(r.begin, &key);
+    }
+    void index_remove(const StreamKey& key, Entry& e) {
+        if (e.wide) {
+            wide_.erase(&key);
+        } else {
+            by_begin_.erase(e.ipos);
+        }
+        if (by_begin_.empty()) max_span_ = 0;
+    }
+    // Every narrow entry overlapping [begin, end) has r.begin in
+    // [begin - max_span_, end); wide ones are checked one by one.
+    void invalidate_indexed(uint32_t begin, uint32_t end) {
+        inval_hits_.clear();
+        const uint32_t lo = begin > max_span_ ? begin - max_span_ : 0;
+        for (auto i = by_begin_.lower_bound(lo); i != by_begin_.end() && i->first < end; ++i) {
+            const ByteRange r = source_range(*i->second);
+            if (r.begin < end && begin < r.end) inval_hits_.push_back(i->second);
+        }
+        for (const StreamKey* k : wide_) {
+            const ByteRange r = source_range(*k);
+            if (r.begin < end && begin < r.end) inval_hits_.push_back(k);
+        }
+        for (const StreamKey* k : inval_hits_) {
+            const auto it = map_.find(*k);
+            if (it == map_.end()) continue;
+            drop(it);
+            ++stats_.invalidated;
+        }
     }
     // Victim = least (used_swap, tick). Both are set together on every touch
     // and the swap argument never decreases, so that order is the touch order:
@@ -1048,9 +1174,26 @@ private:
         return !(v != nullptr && v[0] == '0');
     }();
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
-    std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t, KeyLess> memo_;
+    // nxmalloc NWIIU_NX_MALLOC=1: the span memo without a tree node per insert (capacity kept across clears).
+    bool flat_memo_on_{nxmalloc::on()};
+    flat::FlatMap<std::pair<uint64_t, uint64_t>, uint64_t> flat_memo_;
     uint64_t memo_swap_{~uint64_t{0}};
     StreamCacheStats stats_;
+    // nxgen (write_gen.h), render thread only
+    const wgen::Map* gen_map_{};
+    wgen::KindCounters* gen_counters_{};
+    wgen::SigMemo gen_memo_{4096};
+    uint32_t gen_epoch_{~0u};
+    bool gen_fast_{}, gen_verify_{};
+    bool indexed_ = [] {  // nxrcpu NWIIU_RCPU_INVAL=1 (default off)
+        const char* v = std::getenv("NWIIU_RCPU_INVAL");
+        return v != nullptr && v[0] == '1';
+    }();
+    std::multimap<uint32_t, const StreamKey*> by_begin_;
+    std::set<const StreamKey*> wide_;
+    uint32_t max_span_{};
+    std::vector<const StreamKey*> inval_hits_;
 };
 
 // ------------------------------------------------------- invalidate log
@@ -1226,6 +1369,55 @@ uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
     return h;
 }
 
+// The renderer's parsed fetch rates per fetch shader. Every byte of the
+// program is compared on lookup; no guest pointer is retained.
+struct FetchRateEntry {
+    std::vector<uint8_t> program;
+    std::vector<LatteFetchRate> rates;
+};
+using FetchRateCache = std::map<uint32_t, FetchRateEntry>;
+
+// `size` (1..0x10000) program bytes at `address`. nxF3a `bulk`
+// (NWIIU_NX_SHADER_BULK): compare the live span with the stored copy instead
+// of copying the program out first; a refused span takes the copy path.
+template <class Mem>
+const std::vector<LatteFetchRate>& cached_fetch_rates(const Mem& mem, FetchRateCache& cache,
+                                                      std::vector<uint8_t>& scratch, uint32_t fs,
+                                                      uint32_t address, uint32_t size, bool bulk) {
+    if constexpr (requires { mem.live_span(address, uint64_t{size}); }) {
+        if (bulk) {
+            const uint8_t* live = mem.live_span(address, uint64_t{size});
+            const auto it = live != nullptr ? cache.find(fs) : cache.end();
+            if (it != cache.end() && it->second.program.size() == size &&
+                std::memcmp(it->second.program.data(), live, size) == 0)
+                return it->second.rates;
+        }
+    }
+    scratch.resize(size);
+    mem.read_bytes(address, scratch, 0);
+    if (cache.size() > 4096) cache.clear();
+    auto& e = cache[fs];
+    if (e.program != scratch) {
+        e.rates = latte_fetch_rates(scratch);
+        e.program.swap(scratch);
+    }
+    return e.rates;
+}
+
+// nxF3a: a program's descriptor and code as private copies, so a stored hash
+// is the hash of exactly the stored bytes (the guest may write live memory).
+struct ShaderCopyMem {
+    uint32_t descriptor{};
+    const uint8_t* desc{};
+    uint32_t desc_bytes{};
+    uint32_t data{};
+    const uint8_t* program{};
+    uint32_t read32(uint32_t a, uint32_t) const {
+        const uint8_t* q = a - descriptor < desc_bytes ? desc + (a - descriptor) : program + (a - data);
+        return (uint32_t{q[0]} << 24) | (uint32_t{q[1]} << 16) | (uint32_t{q[2]} << 8) | uint32_t{q[3]};
+    }
+};
+
 struct ShaderMemoStats {
     uint64_t hits{};      // component lookups answered from the memo
     uint64_t rehashes{};  // component hashes computed
@@ -1274,16 +1466,263 @@ public:
     size_t size() const { return map_.size(); }
     const ShaderMemoStats& stats() const { return stats_; }
 
+    // nxL1 (nxgen kind "shader", write_gen.h; off when map is null = default).
+    // Today every draw reads 14 guest words per program for the fingerprint
+    // and every swap re-hashes every program in use, word by word through the
+    // render thread's snapshot overlay. With the kind on, an entry also keeps
+    // the write generation of its program bytes and a copy of the descriptor
+    // bytes it hashed (registers, size, data pointer). A later draw reuses the
+    // stored hash without reading one program word when
+    //   - the descriptor bytes are the stored ones (compared, never assumed:
+    //     a descriptor is a CPU-side struct the GPU does not read, so a title
+    //     owes no flush for it), and
+    //   - the program range's generation is the stored one and is known for
+    //     the bytes this command reads (generation <= the command's capture
+    //     epoch, as for spans). The GPU reads programs from RAM, so the nxgen
+    //     contract covers them (GX2Invalidate / DCFlush / host bulk writers).
+    // Generations are read before the bytes they label. `fast` reuses;
+    // `verify` re-hashes every possible reuse and counts a mismatch (the
+    // fresh hash is returned). Fetch shaders (kind 2) stay on the old path:
+    // their programs are written by the GX2InitFetchShaderEx HLE with scalar
+    // host writes that bump nothing, and they are a few dozen words.
+    void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        gen_map_ = counters != nullptr && (fast || verify) ? map : nullptr;
+        gen_fast_ = fast;
+        gen_verify_ = verify;
+        gen_counters_ = counters;
+    }
+    // nxF3a NWIIU_NX_SHADER_BULK (default off), needs `mem.live_span`:
+    //  - the descriptor compare / copy above use the live span;
+    //  - fetch shaders (kind 2) keep their descriptor and program bytes, and
+    //    equal live bytes = the stored hash, on every draw, without nxgen.
+    // Anything the span refuses, and a program above kFetchProgramCap, takes
+    // the word path. `verify` re-hashes every fetch reuse (counted in the
+    // shader kind's checked / bad).
+    void set_bulk(bool on, bool verify = false, wgen::KindCounters* counters = nullptr) {
+        bulk_ = on;
+        bulk_verify_ = verify;
+        bulk_counters_ = counters;
+    }
+    bool bulk() const { return bulk_; }
+    // Fetch-shader byte memo (read by the guest thread for the nxgen line).
+    uint64_t fetch_hits() const { return fetch_hits_.load(std::memory_order_relaxed); }
+    uint64_t fetch_fresh() const { return fetch_fresh_.load(std::memory_order_relaxed); }
+    static constexpr uint32_t kFetchProgramCap = 1024;
+    // Render thread, per command (~0u = bytes are read now: sync mode).
+    void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+    // Descriptor bytes an entry covers: registers, size word, data word.
+    static constexpr uint32_t descriptor_bytes(const ShaderLayout& l) {
+        return std::max({l.regs_bytes, l.size_offset + 4, l.data_offset + 4});
+    }
+
 private:
+    static constexpr uint32_t kDescBytes = 0xD8;  // the largest descriptor (VS)
     struct Entry {
         uint64_t fingerprint{};
         uint64_t hash{};
         uint64_t swap{};
         ByteRange ranges[2]{};
+        // nxL1: label of `hash`, valid while gen_known
+        bool gen_known{};
+        uint32_t gen_prog{};
+        uint32_t desc_bytes{};
+        std::array<uint8_t, kDescBytes> desc{};  // raw (big-endian) descriptor bytes
+        // nxF3a fetch byte memo: the program bytes `hash` was taken from
+        // (empty = not a byte-memo entry); `desc` holds its descriptor.
+        std::vector<uint8_t> program;
     };
+    // The descriptor's first `bytes` bytes, raw, the way the hash reads them.
+    template <class Mem>
+    const uint8_t* descriptor_span(const Mem& mem, uint32_t descriptor, uint32_t bytes) const {
+        if constexpr (requires { mem.live_span(descriptor, uint64_t{bytes}); }) {
+            if (bulk_)
+                if (const uint8_t* p = mem.live_span(descriptor, uint64_t{bytes})) return p;
+        }
+        return shader_span(mem, descriptor, bytes);
+    }
+    template <class Mem>
+    bool descriptor_equal(const Mem& mem, uint32_t descriptor, uint32_t bytes,
+                                 const uint8_t* stored) const {
+        if (const auto* object = descriptor_span(mem, descriptor, bytes))
+            return std::memcmp(object, stored, bytes) == 0;
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
+            const uint32_t v = (uint32_t{stored[i]} << 24) | (uint32_t{stored[i + 1]} << 16) |
+                               (uint32_t{stored[i + 2]} << 8) | uint32_t{stored[i + 3]};
+            if (mem.read32(descriptor + i, 0) != v) return false;
+        }
+        return true;
+    }
+    template <class Mem>
+    void descriptor_copy(const Mem& mem, uint32_t descriptor, uint32_t bytes, uint8_t* out) const {
+        if (const auto* object = descriptor_span(mem, descriptor, bytes)) {
+            std::memcpy(out, object, bytes);
+            return;
+        }
+        for (uint32_t i = 0; i + 4 <= bytes; i += 4) {
+            const uint32_t v = mem.read32(descriptor + i, 0);
+            out[i] = static_cast<uint8_t>(v >> 24);
+            out[i + 1] = static_cast<uint8_t>(v >> 16);
+            out[i + 2] = static_cast<uint8_t>(v >> 8);
+            out[i + 3] = static_cast<uint8_t>(v);
+        }
+    }
     template <class Mem>
     uint64_t component(const Mem& mem, uint32_t descriptor,
                        const ShaderLayout& l, uint32_t kind, uint64_t swap) {
+        if constexpr (requires { mem.live_span(descriptor, uint64_t{4}); }) {
+            uint64_t bytes_hash = 0;
+            if (kind == 2 && bulk_ && fetch_by_bytes(mem, descriptor, l, swap, bytes_hash)) return bytes_hash;
+        }
+        const uint32_t desc_bytes = descriptor_bytes(l);
+        if (gen_map_ == nullptr || kind == 2 || desc_bytes > kDescBytes || (desc_bytes & 3) != 0 ||
+            !gen_map_->usable())
+            return component_plain(mem, descriptor, l, kind, swap);
+        const auto key = std::pair{descriptor, kind};
+        auto it = map_.find(key);
+        bool can_reuse = false, moved = false;
+        uint32_t reuse_bytes = 0;
+        if (it != map_.end() && it->second.gen_known && it->second.desc_bytes == desc_bytes) {
+            const Entry& e = it->second;
+            const uint32_t prog_bytes = e.ranges[1].end - e.ranges[1].begin;
+            // generation first, bytes after
+            const uint32_t gen_prog = gen_map_->range_gen(e.ranges[1].begin, prog_bytes);
+            // a notified write since the label: hash again now, whatever the swap
+            moved = gen_prog != e.gen_prog;
+            can_reuse = !moved && gen_prog <= gen_epoch_ &&
+                        descriptor_equal(mem, descriptor, desc_bytes, e.desc.data());
+            reuse_bytes = prog_bytes;
+        }
+        if (can_reuse && gen_fast_ && !gen_verify_) {
+            wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes);
+            ++stats_.hits;
+            return it->second.hash;
+        }
+        const uint64_t stored = can_reuse ? it->second.hash : 0;
+        // The program range of the bytes about to be hashed, and its generation.
+        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        const ByteRange program{data, data + std::min<uint32_t>(size, 0x10000)};
+        const uint32_t gen_prog = gen_map_->range_gen(program.begin, program.end - program.begin);
+        const uint64_t rehashes = stats_.rehashes;
+        // The descriptor as it is before the hash reads it (compared with the
+        // copy taken after: a live descriptor written in between is not labelled).
+        std::array<uint8_t, kDescBytes> before;
+        descriptor_copy(mem, descriptor, desc_bytes, before.data());
+        // verify compares with a true re-hash (no per-swap memo)
+        const uint64_t hash = moved || (can_reuse && gen_verify_)
+                                  ? rehash(mem, descriptor, l, key, swap)
+                                  : component_plain(mem, descriptor, l, kind, swap);
+        if (can_reuse) {
+            wgen::KindCounters::inc(gen_counters_->checked[wgen::kShader]);
+            if (hash != stored) {
+                wgen::KindCounters::inc(gen_counters_->bad[wgen::kShader]);
+                if (wgen::mismatch_log_slot())
+                    std::fprintf(stderr,
+                                 "nxgen-mismatch kind=shader addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                                 program.begin, program.end - program.begin, gen_prog,
+                                 wgen::address_class(program.begin),
+                                 static_cast<unsigned long long>(swap));
+            } else if (gen_fast_) {
+                wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+                wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes);
+            }
+        } else {
+            wgen::KindCounters::inc(gen_counters_->fresh[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->fresh_bytes[wgen::kShader],
+                                    program.end - program.begin);
+        }
+        // Label the entry only when its hash was taken in this call (a
+        // fingerprint hit returns an older hash: its old label, if any, stays)
+        // and the hashed program bytes are the ones at gen_prog: known for
+        // this command, the range that was hashed, nothing bumped meanwhile.
+        if (stats_.rehashes == rehashes) return hash;
+        Entry& e = map_[key];
+        e.gen_known = false;
+        if (gen_prog <= gen_epoch_ && e.ranges[1] == program) {
+            descriptor_copy(mem, descriptor, desc_bytes, e.desc.data());
+            e.desc_bytes = desc_bytes;
+            // The copy must be the descriptor that was hashed: unchanged
+            // around the hash, and naming the program range the entry hashed.
+            if (copy_matches(e, l) && std::memcmp(before.data(), e.desc.data(), desc_bytes) == 0 &&
+                gen_map_->range_gen(program.begin, program.end - program.begin) == gen_prog) {
+                e.gen_prog = gen_prog;
+                e.gen_known = true;
+            }
+        }
+        return hash;
+    }
+    // nxF3a: false = not handled (a span refused, or the program is empty or
+    // above the cap): the caller takes the word path.
+    template <class Mem>
+    bool fetch_by_bytes(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                        uint64_t swap, uint64_t& out) {
+        const uint32_t desc_bytes = descriptor_bytes(l);
+        const uint8_t* desc = mem.live_span(descriptor, uint64_t{desc_bytes});
+        if (desc == nullptr || desc_bytes > kDescBytes) return false;
+        const auto key = std::pair{descriptor, uint32_t{2}};
+        const auto it = map_.find(key);
+        if (it != map_.end() && !it->second.program.empty() && it->second.desc_bytes == desc_bytes &&
+            std::memcmp(desc, it->second.desc.data(), desc_bytes) == 0) {
+            const Entry& e = it->second;
+            const uint8_t* program = mem.live_span(e.ranges[1].begin, uint64_t{e.program.size()});
+            if (program != nullptr && std::memcmp(program, e.program.data(), e.program.size()) == 0) {
+                if (bulk_verify_ && bulk_counters_ != nullptr) {
+                    wgen::KindCounters::inc(bulk_counters_->checked[wgen::kShader]);
+                    const uint64_t fresh = shader_component_hash(mem, descriptor, l);
+                    if (fresh != e.hash) {
+                        wgen::KindCounters::inc(bulk_counters_->bad[wgen::kShader]);
+                        if (wgen::mismatch_log_slot())
+                            std::fprintf(stderr, "nxgen-mismatch kind=shader addr=%08X size=%zu fetch-bytes swap=%llu\n",
+                                         e.ranges[1].begin, e.program.size(), static_cast<unsigned long long>(swap));
+                        map_.erase(key);
+                        out = fresh;
+                        return true;
+                    }
+                }
+                ++stats_.hits;
+                fetch_hits_.fetch_add(1, std::memory_order_relaxed);
+                out = e.hash;
+                return true;
+            }
+        }
+        Entry e;
+        std::memcpy(e.desc.data(), desc, desc_bytes);
+        e.desc_bytes = desc_bytes;
+        const uint32_t size = be32(e.desc.data() + l.size_offset);
+        const uint32_t data = be32(e.desc.data() + l.data_offset);
+        if (size > kFetchProgramCap || size < 4) return false;
+        const uint32_t words = size & ~3u;
+        const uint8_t* program = mem.live_span(data, uint64_t{words});
+        if (program == nullptr) return false;
+        e.program.assign(program, program + words);
+        e.hash = shader_component_hash(
+            ShaderCopyMem{descriptor, e.desc.data(), desc_bytes, data, e.program.data()}, descriptor, l);
+        // never a fingerprint hit: if a later draw has to take the word path,
+        // it hashes again instead of trusting an unfingerprinted entry
+        e.swap = ~uint64_t{0};
+        e.ranges[0] = {descriptor, descriptor + desc_bytes};
+        e.ranges[1] = {data, data + size};
+        ++stats_.rehashes;
+        fetch_fresh_.fetch_add(1, std::memory_order_relaxed);
+        out = e.hash;
+        map_[key] = std::move(e);
+        return true;
+    }
+    static uint32_t be32(const uint8_t* p) {
+        return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) | (uint32_t{p[2]} << 8) | uint32_t{p[3]};
+    }
+    // The descriptor copy names the program range the entry hashed.
+    static bool copy_matches(const Entry& e, const ShaderLayout& l) {
+        const uint32_t size = be32(e.desc.data() + l.size_offset);
+        const uint32_t data = be32(e.desc.data() + l.data_offset);
+        return e.ranges[1] == ByteRange{data, data + std::min<uint32_t>(size, 0x10000)};
+    }
+    // The pre-nxL1 lookup: fingerprint per draw, one full hash per program
+    // per recheck window.
+    template <class Mem>
+    uint64_t component_plain(const Mem& mem, uint32_t descriptor,
+                             const ShaderLayout& l, uint32_t kind, uint64_t swap) {
         const uint64_t fp = shader_fingerprint(mem, descriptor, l);
         const auto key = std::pair{descriptor, kind};
         const auto it = map_.find(key);
@@ -1292,6 +1731,16 @@ private:
             ++stats_.hits;
             return it->second.hash;
         }
+        return rehash(mem, descriptor, l, key, swap, fp);
+    }
+    template <class Mem>
+    uint64_t rehash(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                    std::pair<uint32_t, uint32_t> key, uint64_t swap) {
+        return rehash(mem, descriptor, l, key, swap, shader_fingerprint(mem, descriptor, l));
+    }
+    template <class Mem>
+    uint64_t rehash(const Mem& mem, uint32_t descriptor, const ShaderLayout& l,
+                    std::pair<uint32_t, uint32_t> key, uint64_t swap, uint64_t fp) {
         Entry e;
         e.fingerprint = fp;
         e.hash = shader_component_hash(mem, descriptor, l);
@@ -1305,9 +1754,16 @@ private:
         map_[key] = e;
         return e.hash;
     }
-    std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
+    std::map<std::pair<uint32_t, uint32_t>, Entry, KeyLess> map_;
     ShaderMemoStats stats_;
     uint64_t recheck_{1};
+    const wgen::Map* gen_map_{};
+    bool gen_fast_{}, gen_verify_{};
+    wgen::KindCounters* gen_counters_{};
+    uint32_t gen_epoch_{~0u};
+    bool bulk_{}, bulk_verify_{};
+    wgen::KindCounters* bulk_counters_{};
+    std::atomic<uint64_t> fetch_hits_{}, fetch_fresh_{};
 };
 
 // NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or

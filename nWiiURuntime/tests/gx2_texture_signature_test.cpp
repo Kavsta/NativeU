@@ -86,6 +86,26 @@ void test_once_per_swap_gate() {
                       TextureValidation::changed && computes == 4,
                   "invalidate bypasses the once-per-swap gate");
 }
+
+// textfix2: a layered upload (2D array font sheet) rewritten in place at the
+// same address must be reported stale once per swap; off = never stale.
+void test_upload_stale_on_in_place_rewrite() {
+    auto sheet = image(0x100000);  // 1024x1024 BC3 sheet size
+    TextureSignatureState state;
+    const auto sig = [&] { return texture_signature(sheet); };
+    test::require(!texture_upload_stale(true, state, 10, sig), "first use records, not stale");
+    test::require(!texture_upload_stale(true, state, 11, sig), "same content next swap is kept");
+    // the next banner's glyphs: rewrite the middle third of the sheet
+    for (size_t i = 0x50000; i < 0xA0000; ++i) sheet[i] = static_cast<uint8_t>(sheet[i] * 7 + 1);
+    test::require(!texture_upload_stale(true, state, 11, sig), "same swap: gate skips");
+    test::require(texture_upload_stale(true, state, 12, sig), "next swap: rewrite is stale");
+    test::require(!texture_upload_stale(true, state, 13, sig), "after re-upload: kept again");
+    TextureSignatureState off;
+    test::require(!texture_upload_stale(false, off, 1, sig), "revalidate off: never stale");
+    sheet[0] ^= 0xFF;
+    test::require(!texture_upload_stale(false, off, 2, sig), "revalidate off: rewrite ignored");
+    test::require(!off.valid, "revalidate off: no signature recorded");
+}
 }  // namespace
 
 // pmspeed3: sampled signature straight from paged guest memory (no copy) is
@@ -230,4 +250,5 @@ int main() {
     test_change_in_first_middle_last_word_is_detected();
     test_small_and_empty_images();
     test_once_per_swap_gate();
+    test_upload_stale_on_in_place_rewrite();
 }

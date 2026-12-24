@@ -17,11 +17,16 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string_view>
+#include <thread>
 
 namespace nwii::runtime::threadrole {
 
-enum class Role : uint8_t { guest = 0, render = 1, worker = 2 };
-inline constexpr size_t kRoles = 3;
+//   loader  (nxslow) load-time pools while the guest does not run yet (startup shader prewarm with the hold
+//           card): every application core, the guest's included. A loader thread that outlives the hold
+//           re-announces itself as worker. Pinned like a worker (ideal core = the worker core), wider mask.
+//   audio   (nxbest3) the host audio output pump: the worker core only, above the workers (Switch 0x2B).
+enum class Role : uint8_t { guest = 0, render = 1, worker = 2, loader = 3, audio = 4 };
+inline constexpr size_t kRoles = 3;  // roles with their own core in NWIIU_NX_CORES (loader uses the worker's)
 
 using Hook = void (*)(Role);
 inline std::atomic<Hook> g_hook{nullptr};
@@ -38,6 +43,8 @@ inline const char* name(Role role) {
     case Role::guest: return "guest";
     case Role::render: return "render";
     case Role::worker: return "worker";
+    case Role::loader: return "loader";
+    case Role::audio: return "audio";
     }
     return "?";
 }
@@ -76,6 +83,27 @@ inline bool parse_cores(const char* value, int max_core, Cores& out) {
     if (i != text.size()) return false;
     out = c;
     return true;
+}
+
+// nxslow: host core count for default pool sizes. std::thread::hardware_concurrency() is 0 on the Switch
+// (devkitA64's libstdc++ has no CPU count), which made every "auto"/default pool single-threaded there.
+// NWIIU_HOST_CORES=n (1..64) wins; then the library's count; then the platform's (3 application cores on the
+// Switch, else 1). Pure function + a thin wrapper.
+inline unsigned host_cores_from(const char* env, unsigned hw, unsigned platform_default) {
+    if (env != nullptr && env[0] != '\0') {
+        const long n = std::strtol(env, nullptr, 10);
+        if (n >= 1 && n <= 64) return static_cast<unsigned>(n);
+    }
+    if (hw != 0) return hw;
+    return platform_default != 0 ? platform_default : 1u;
+}
+inline unsigned host_cores() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+    constexpr unsigned kPlatform = 3;
+#else
+    constexpr unsigned kPlatform = 1;
+#endif
+    return host_cores_from(std::getenv("NWIIU_HOST_CORES"), std::thread::hardware_concurrency(), kPlatform);
 }
 
 }  // namespace nwii::runtime::threadrole

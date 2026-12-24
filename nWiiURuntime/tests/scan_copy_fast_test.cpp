@@ -8,6 +8,7 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/latte_tiling.h"
+#include "runtime/write_gen.h"
 #include "test_support.h"
 
 #include <array>
@@ -245,6 +246,37 @@ void test_guest_scan_copy() {
                   "read-only scan buffer: same guest stop on both paths");
     nwii::runtime::scan_copy_fast_override() = -1;
 }
+
+// revA: with nxgen on, the in-place copy bumps the scan buffer's write
+// generation only after its bytes landed (a reader reads the generation before
+// it copies, so a bump before the write would label the old bytes as new).
+struct BumpWatch {
+    Rig* rig{};
+    std::vector<uint8_t> at_last_bump;
+    int bumps{};
+};
+void test_scan_copy_bump_after_write() {
+    namespace wgen = nwii::runtime::wgen;
+    wgen::Map* map = wgen::activate();
+    nwii::runtime::scan_copy_fast_override() = 1;
+    Rig fast(4, 0x1A, 0, kColorImage, 21);
+    BumpWatch watch{&fast, {}, 0};
+    map->set_observer_for_test(
+        [](void* ctx, uint32_t address, uint64_t size, wgen::Source) {
+            auto* w = static_cast<BumpWatch*>(ctx);
+            if (uint64_t{address} < uint64_t{kTv} + kTvSize && uint64_t{address} + size > kTv) {
+                ++w->bumps;
+                w->at_last_bump = w->rig->tv();
+            }
+        },
+        &watch);
+    fast.call(kCopy, kColorBuffer, 1);
+    map->set_observer_for_test(nullptr, nullptr);
+    nwii::runtime::scan_copy_fast_override() = -1;
+    test::require(fast.runtime->gx2().scan_copy_fast_count() == 1, "fast path taken");
+    test::require(watch.bumps == 1, "one bump per scan copy (no double bump)");
+    test::require(watch.at_last_bump == fast.tv(), "the bump came after the copied bytes landed");
+}
 }  // namespace
 
 int main() {
@@ -255,6 +287,7 @@ int main() {
     test_offsets_parallel();
     test_scan_quads();
     test_guest_scan_copy();
+    test_scan_copy_bump_after_write();
     std::puts("scan_copy_fast_test OK");
     return 0;
 }

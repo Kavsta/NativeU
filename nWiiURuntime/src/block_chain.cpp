@@ -19,7 +19,8 @@ bool dispatch_diagnostics_enabled() {
     static const bool any =
         env_set("NWIIU_DISPATCH_RING") || env_set("NWIIU_WATCH_RANGE") ||
         env_set("NWIIU_OPEN_TRACE") || env_set("NWIIU_OPEN_PROFILE") ||
-        env_on("NWIIU_PC_SAMPLE") || env_set("NWIIU_PC_LOG");
+        env_on("NWIIU_PC_SAMPLE") || env_set("NWIIU_PC_LOG") ||
+        env_on("NWIIU_EXEC_PROFILE_BLOCKS");
     return any;
 }
 

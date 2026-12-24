@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include <cstdint>
 
 namespace nwii::runtime {
@@ -9,6 +11,8 @@ class GuestMemory;
 
 class CafeOlv {
 public:
+    // nustate (savestate.h).
+    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(initialized_); }
     static constexpr uint32_t kDownloadedPostDataVtable = 0x20000F00;
 
     explicit CafeOlv(ExecutionImage& image);

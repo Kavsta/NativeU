@@ -14,6 +14,16 @@ static std::vector<Role> g_seen;
 static void record(Role r) { g_seen.push_back(r); }
 
 int main() {
+    // nxslow: host core count (hardware_concurrency() is 0 on the Switch)
+    CHECK(host_cores_from(nullptr, 0, 3) == 3);
+    CHECK(host_cores_from(nullptr, 8, 3) == 8);
+    CHECK(host_cores_from("2", 8, 3) == 2);
+    CHECK(host_cores_from("", 0, 3) == 3);
+    CHECK(host_cores_from("0", 0, 3) == 3);
+    CHECK(host_cores_from("x", 4, 3) == 4);
+    CHECK(host_cores_from("99", 0, 0) == 1);
+    CHECK(host_cores() >= 1);
+    CHECK(std::string_view(name(Role::loader)) == "loader");
     Cores c;
     // default: unset -> 0,1,2
     CHECK(parse_cores(nullptr, 2, c) && c.core[0] == 0 && c.core[1] == 1 && c.core[2] == 2);

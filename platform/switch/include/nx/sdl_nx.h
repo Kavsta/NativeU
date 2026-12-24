@@ -3,6 +3,7 @@
 // everything else (window, events, audio, gamepad, properties) -> nx_sdl_core.cpp.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -31,12 +32,51 @@ struct NxGpuStats {
     // uniform-buffer binds recorded, graphics pipeline binds skipped by the shadow.
     uint64_t dk_cmds{0}, uniform_bytes{0}, uniform_pushes{0}, ubo_binds{0}, pipeline_skips{0};
     uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};
+    uint64_t gpu_busy_ns{0}, gpu_busy_spans{0};  // nxsync NWIIU_NX_GPU_BUSY: union of submit timestamp spans
 };
 
 NxGpuStats nx_sdl_gpu_stats();
+// nxgpu NWIIU_NX_GPU_PASS=1: per-pass GPU cost report text for the passes since the last call (resets); false = off / none.
+bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap);
+// nxprewarm: one "nxprewarm:" log line (lock wait/hold, prefetch, pack reader) when NWIIU_NX_PREWARM_STATS=1, else nothing.
+void nx_sdl_gpu_prewarm_stats(const char* why);
+
+// nxmembudget: memory the shim holds outside the texture/buffer objects the renderer asked for (host pool):
+// command buffers (open + idle) with their command memory and uniform ring chunks, transfer buffers and the
+// spare memories kept for cycling. Bytes; separate struct so NxGpuStats' layout is unchanged.
+struct NxGpuMemStats {
+    uint64_t cmdbufs{0}, idle_cmdbufs{0};
+    uint64_t cmd_bytes{0}, uniform_bytes{0};            // all command buffers
+    uint64_t idle_cmd_bytes{0}, idle_uniform_bytes{0};  // idle (retired) ones only: trimmable
+    uint64_t transfers{0}, transfer_bytes{0}, spares{0}, spare_bytes{0}, idle_spare_bytes{0};
+    uint64_t image_reserved{0}, buffer_reserved{0}, host_reserved{0}, code_reserved{0};
+};
+NxGpuMemStats nx_sdl_gpu_mem_stats();
+// nxmembudget trims (any thread; take the shim lock). Release only memory no submit in flight and no open command
+// buffer can name. Return the host-pool bytes actually returned to the heap (reserved before - after).
+// spares: transfer-buffer spare memories whose submit completed. rings: idle command buffers keep one command
+// chunk and `keep_uniform_chunks` uniform chunks.
+uint64_t nx_sdl_trim_spares(uint64_t want);
+uint64_t nx_sdl_trim_rings(uint64_t want, unsigned keep_uniform_chunks);
+
+// nxslow: HID pad activity seen by the shim (SDL_UpdateGamepads): samples, button-set changes, first real input.
+struct NxPadActivity {
+    uint64_t samples{0}, changes{0}, buttons{0};
+    bool seen{false}, first_handheld{false};
+    uint64_t first_buttons{0};
+    int32_t first_lx{0}, first_ly{0};
+    uint32_t first_style{0};
+    uint64_t fake_samples{0};  // nxinput: samples with NWIIU_NX_FAKE_HID bits (0 on a real play run)
+};
+NxPadActivity nx_sdl_pad_activity();
 
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
+// best5: the guest's own swap count (runtime cards excluded); the splash holds until the first guest frame.
+void nx_sdl_note_guest_swaps(uint64_t guest_swaps);
+// nxfix2: audout pump counters (the pump thread must not log: log() from it faulted in _write_r on hardware-like Ryujinx).
+// Writes one log-ready line into out and returns true when the pump is live; false = audio off.
+bool nx_sdl_audio_line(char* out, unsigned n);
 bool nx_sdl_read_back(std::vector<uint8_t>& out);
 // nxpresent counters: scan copies recorded, flushed (readback + soft draw), presented straight from the GPU, readbacks.
 void nx_sdl_present_counts(uint64_t* deferred, uint64_t* flushed, uint64_t* direct, uint64_t* readbacks);

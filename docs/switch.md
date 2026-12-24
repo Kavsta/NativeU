@@ -8,9 +8,9 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 
 - **Yoshi’s Woolly World EU v16** is the initial live runner configuration. The contributor compared frames in Ryujinx at the same phase with four draw settings enabled and disabled. They reported 20–40% fewer uniform bytes per draw, 30% fewer binds per draw and 3–9% fewer deko3d commands per draw. These are workload counts. They do not establish performance on a Switch. [Mac results and limitations](games/yoshi.md) are tracked separately.
 - **Color Splash EU v0** now links and boots through the shared runtime. In Ryujinx the scripted Stage 66 run reached Port Prisma dialogue and movement. The rear sign appeared painted on the first visit, water differed and dark shapes remained. Hardware progression is still unverified.
-- The Switch SDL shim discards audio. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
+- [Stage 67 and the EU build recipe](switch-color-splash.md) cover the new scheduler, display-list and uniform optimisations. Switch audio via audout is opt-in with `NWIIU_NX_AUDIO=1`. The EU tests use muted output. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
 
-## Stage 66 results and next hardware check
+## Stage 66 baseline and hardware limits
 
 The EU build used 394,365 recompiled blocks in 3,081 source files. All 1,067 offline shader stages compiled, including potential variants. That count measures conversion coverage. It cannot establish that every scene has a working pipeline.
 
@@ -70,7 +70,7 @@ Use the compiled `nativeu_<title ID>.nro` (or `yoshi_nx.nro`) for measurements. 
 | Color Splash EU v0 | `/switch/nxport-000500001f600b00` | `content/code/main.rpx` |
 | Other profiles | `/switch/nxport-<lowercase title ID>` | `content/code/main.rpx` |
 
-The outer `content/` holds the merged dump with `code/`, `content/` and `meta/` beneath it. If the file name differs, set the full path in the title’s `env.txt`, for example `NWIIU_NX_RPX=/switch/nxport-<id>/content/code/other.rpx`. This override does not change the compiled profile or save namespace. The early environment loader, `save/`, `spv/`, `dksh/` and `logs/` use the same title directory. Use application mode and an isolated save for experiments. The standalone self-test writes logs to `/nxport/`.
+The outer `content/` holds the merged dump with `code/`, `content/` and `meta/` beneath it. If the file name differs, set the full path in the title’s `env.txt`, for example `NWIIU_NX_RPX=/switch/nxport-<id>/content/code/other.rpx`. This override does not change the compiled profile or save namespace. The early environment loader, `save/`, `spv/`, `dksh/` and `logs/` use the same title directory. Use application mode and an isolated save for experiments. The runner writes boot and runtime logs to `/nxport/<slug>_boot.txt` and `/nxport/<slug>_log.txt`. Look under the title’s `logs/` for benchmark tables, frame traces and requested captures. An `env.txt` beside the NRO overrides the title settings, so check both locations when comparing builds.
 
 ## Offline shader preparation
 
@@ -92,7 +92,7 @@ In the title directory, write one assignment per line in `env.txt`. Start with a
 NWIIU_BENCH=first-boot
 NWIIU_BENCH_EVERY=64
 NWIIU_NX_PRESENT_TRACE=1
-NWIIU_NX_DEFAULT_CAPTURE=0
+NWIIU_NX_FRAME_DUMP=0
 NWIIU_NX_CAPTURE=60,450,510,900
 ```
 

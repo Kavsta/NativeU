@@ -68,6 +68,44 @@ int main() {
         CHECK(s.axes[static_cast<int>(PadAxis::LeftX)] == 32767);
         CHECK(s.axes[static_cast<int>(PadAxis::LeftY)] == 32767);
     }
+    // nxslow: the binding names the input layer resolves through the shim (before: all INVALID on the Switch)
+    {
+        const char* buttons[] = {"start", "back", "dpup", "dpdown", "dpleft", "dpright", "leftshoulder",
+                                 "rightshoulder", "leftstick", "rightstick", "guide"};
+        for (const char* n : buttons) CHECK(pad_button_from_name(n) >= 0);
+        CHECK(pad_button_from_name("start") == int(PadButton::Start));
+        CHECK(pad_button_from_name("DPUP") == int(PadButton::DpadUp));
+        CHECK(pad_button_from_name("a") == int(PadButton::South));
+        CHECK(pad_button_from_name("bogus") == -1);
+        CHECK(pad_button_from_name(nullptr) == -1);
+        CHECK(pad_button_from_name("star") == -1);
+        CHECK(pad_axis_from_name("lefttrigger") == int(PadAxis::LeftTrigger));
+        CHECK(pad_axis_from_name("righty") == int(PadAxis::RightY));
+        CHECK(pad_axis_from_name("leftx") == int(PadAxis::LeftX));
+        CHECK(pad_axis_from_name("left") == -1);
+        for (int i = 0; i < int(PadButton::Count); ++i) CHECK(pad_button_from_name(kPadButtonNames[i]) == i);
+        for (int i = 0; i < int(PadAxis::Count); ++i) CHECK(pad_axis_from_name(kPadAxisNames[i]) == i);
+    }
+    // nxslow: pad activity (first input fires once; button changes counted; small stick noise ignored)
+    {
+        PadActivity a;
+        HidPad idle;
+        CHECK(!a.step(idle));
+        HidPad drift; drift.lx = 3000;
+        CHECK(!a.step(drift));
+        HidPad press; press.buttons = hid_bit::A;
+        CHECK(a.step(press));
+        CHECK(!a.step(press));
+        CHECK(!a.step(idle));
+        CHECK(a.changes == 2);
+        HidPad stick; stick.ly = -20000;
+        PadActivity b;
+        CHECK(b.step(stick));
+        CHECK(b.changes == 0 && b.samples == 1);
+        HidPad high; high.buttons = 1ull << 20;  // stick-direction bits: no button change, no input
+        PadActivity c;
+        CHECK(!c.step(high));
+    }
     if (g_failures == 0) std::printf("nx_hid_map_test: PASS\n");
     return g_failures == 0 ? 0 : 1;
 }

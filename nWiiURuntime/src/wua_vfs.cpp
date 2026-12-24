@@ -1,4 +1,5 @@
 #include "runtime/wua_vfs.h"
+#include "runtime/fs_replace.h"
 
 #include <algorithm>
 #include <array>
@@ -670,7 +671,7 @@ bool publish_cache_member(Archive& archive, const CacheMember& member,
     if (!output) {
         return false;
     }
-    fs::rename(temporary, destination, ec);
+    ::nwii::runtime::fsx::replace(temporary, destination, ec);
     return !ec || cached_member_matches(destination, member);
 }
 

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 // tphdgfx NWIIU_CONTEXT_REGS=1 (default off): GX2 context-state register
 // shadowing for the render state the runtime mirrors (Cemu GX2_ContextState:
 // GX2SetupContextStateEx makes a context current and applies the default
@@ -146,6 +148,8 @@ public:
     }
     uint32_t current() const { return current_; }
     size_t contexts() const { return saved_.size(); }
+    // nustate (savestate.h).
+    NWII_STATE_FIELDS(targets_, current_, saved_)
 
 private:
     void leave(const Gx2State& s) {

@@ -27,6 +27,13 @@ namespace nwiiu::analyzer {
 //     chain_blocks     = true      # default for --chain-blocks
 //     batch_accounting = true      # default for --batch-accounting
 //     lean_guard       = true      # default for --lean-guard (needs chain_blocks)
+//     fast_guard       = true      # default for --fast-guard (needs chain_blocks)
+//     indirect_chain   = true      # default for --indirect-chain (needs fast_guard)
+//     lean_pc          = true      # default for --lean-pc (needs batch accounting)
+//     lean_pc2         = true      # default for --lean-pc2 (pc only at exits; implies lean_pc)
+//     bail_miss        = true      # default for --bail-miss (needs batch accounting)
+//     psq_gqr0         = true      # default for --psq-gqr0 (GQR0 psq_* inline)
+//     hot_layout       = true      # default for --hot-layout (NWII_HOT_LAYOUT shards)
 //
 // Only `project_name` is required. Anything absent keeps the default below,
 // which is the loosest profile that still parses an RPX.
@@ -61,6 +68,13 @@ struct GameConfig {
     bool generator_chain_blocks{false};
     bool generator_batch_accounting{false};
     bool generator_lean_guard{false};  // pm19 --lean-guard
+    bool generator_fast_guard{false};      // nxguest --fast-guard
+    bool generator_indirect_chain{false};  // nxguest --indirect-chain
+    bool generator_lean_pc{false};         // nxguest --lean-pc
+    bool generator_lean_pc2{false};        // nxpc2 --lean-pc2
+    bool generator_bail_miss{false};       // nxguest --bail-miss
+    bool generator_psq_gqr0{false};        // nxpsq0 --psq-gqr0
+    bool generator_hot_layout{false};  // hotcold --hot-layout
 
     // `target_prefix_override` if set, else `project_name` reduced to the
     // characters CMake targets and C++ prefixes tolerate: lowercase

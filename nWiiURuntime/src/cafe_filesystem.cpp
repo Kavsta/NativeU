@@ -3,8 +3,11 @@
 #include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
 #include "runtime/fs_read_bulk.h"
+#include "runtime/movie_skip.h"
 #include "runtime/fs_read_ahead.h"
+#include "runtime/load_block.h"
 #include "runtime/cafe_filesystem.h"
+#include "runtime/content_pack.h"
 #include "runtime/cafe_title_locale.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
@@ -25,6 +28,57 @@
 
 namespace nwii::runtime {
 namespace {
+
+// pmnx3 NWIIU_MOVIE_SKIP: find the top-level moov through the stream (a .wua member has no host path), build the shortened
+// moov + free padding once per open file. Declines (leaves the file untouched) on anything unexpected.
+template <class F>
+void movie_prepare(F& file) {
+    if (file.movie_tail_tried) return;
+    file.movie_tail_tried = true;
+    auto& in = file.stream;
+    in.clear();
+    in.seekg(0, std::ios::end);
+    const auto end_pos = in.tellg();
+    if (end_pos <= 16) { in.clear(); return; }
+    const uint64_t size = static_cast<uint64_t>(end_pos);
+    uint64_t off = 0;
+    while (off + 8 <= size) {
+        uint8_t h[8];
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+        in.read(reinterpret_cast<char*>(h), 8);
+        if (in.gcount() != 8) break;
+        const uint64_t box = (uint64_t(h[0]) << 24) | (uint64_t(h[1]) << 16) | (uint64_t(h[2]) << 8) | h[3];
+        if (box < 8 || off + box > size) break;
+        if (h[4] == 'm' && h[5] == 'o' && h[6] == 'o' && h[7] == 'v') {
+            if (box > (64u << 20)) break;
+            std::vector<uint8_t> moov(box);
+            in.clear();
+            in.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+            in.read(reinterpret_cast<char*>(moov.data()), static_cast<std::streamsize>(box));
+            if (static_cast<uint64_t>(in.gcount()) != box) break;
+            file.movie_tail = movie_skip::build_tail(moov.data(), moov.size(), size, off, movie_skip::keep_seconds());
+            file.movie_tail_off = off;
+            std::fprintf(stderr, "MOVIE-SKIP path=%s keep=%us moov@%llu %s tail=%zu bytes\n", file.path.string().c_str(),
+                         movie_skip::keep_seconds(), static_cast<unsigned long long>(off),
+                         file.movie_tail.empty() ? "DECLINED" : "shortened", file.movie_tail.size());
+            break;
+        }
+        off += box;
+    }
+    in.clear();
+}
+
+// Overwrite the part of a just-read range [position, position + transferred) that lies in the shortened tail.
+template <class F>
+void movie_patch(F& file, GuestMemory& memory, uint64_t position, uint32_t dest, uint64_t transferred, uint32_t pc) {
+    const uint64_t lo = std::max<uint64_t>(position, file.movie_tail_off);
+    const uint64_t hi = std::min<uint64_t>(position + transferred, file.movie_tail_off + file.movie_tail.size());
+    if (lo >= hi) return;
+    fsbulk::copy_to_guest(memory, dest + static_cast<uint32_t>(lo - position),
+                          file.movie_tail.data() + (lo - file.movie_tail_off), static_cast<size_t>(hi - lo), pc,
+                          fsbulk::on());
+}
 constexpr int32_t kStatusOk = 0;
 constexpr int32_t kStatusEnd = -2;
 constexpr int32_t kStatusAlreadyOpen = -4;
@@ -227,6 +281,20 @@ constexpr uint32_t kDirectoryEntrySize = 0x164;
 
 uint32_t as_guest(int32_t value) { return static_cast<uint32_t>(value); }
 
+// nxcpak: content served from a content pack (runtime/content_pack.h) instead of loose files. The pack is keyed by
+// the filesystem's content root; nullptr = loose files. cpak_relative: the pack path of a host path under the root.
+cpak::Pack* content_pack(const std::filesystem::path& content_root) {
+    return cpak::for_root(content_root.native());
+}
+std::optional<std::string> cpak_relative(const std::filesystem::path& content_root,
+                                         const std::filesystem::path& path) {
+    const auto relative = path.lexically_relative(content_root);
+    if (relative.empty() || *relative.begin() == "..") {
+        return std::nullopt;
+    }
+    return relative == "." ? std::string{} : relative.generic_string();
+}
+
 bool is_drive_path(std::string_view path) {
     return path.size() >= 2 &&
            ((path[0] >= 'A' && path[0] <= 'Z') ||
@@ -251,6 +319,10 @@ CafeFilesystem::CafeFilesystem(
             throw std::runtime_error("cannot open .wua: " + error);
         }
         content_root_ = canonical_root(title_root) / "content";
+    }
+    // nxcpak: <title>/content.cpak (+ .000 parts) serves content/ from a few big files (NWIIU_FS_CPAK=0 off).
+    if (!wua_ && !title_root.empty()) {
+        cpak::attach(content_root_.native(), content_root_.parent_path());
     }
     // csshaderlist S2: the renderer's first-launch scan reads the dump's shaders.
     if (!title_root.empty()) {
@@ -375,8 +447,11 @@ int32_t CafeFilesystem::error_from_code(const std::error_code& error) {
 
 std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
     const std::filesystem::path& root, std::string_view relative,
-    bool allow_missing, int32_t& detail) const noexcept {
+    bool allow_missing, int32_t& detail, bool* regular) const noexcept {
     detail = kErrorInvalidPath;
+    if (regular) {
+        *regular = false;
+    }
     if (root.empty() || invalid_relative(relative)) {
         return std::nullopt;
     }
@@ -384,47 +459,101 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
         const std::filesystem::path lexical_relative{std::string{relative}};
         std::error_code error;
         auto resolved = root;
+        // nxload: one lstat per component (was exists + symlink_status), and
+        // when every component exists and none is a link the lexical path IS
+        // the canonical one (root is canonical, ".." is rejected above), so
+        // weakly_canonical + the final exists() are skipped. On the Switch SD
+        // each of those calls is a ~0.5 ms FAT directory walk.
+        bool missing = false;
+        bool linked = false;
+        bool last_regular = false;
         for (const auto& component : lexical_relative) {
             if (component.empty() || component == ".") {
                 continue;
             }
             auto next = resolved / component;
-            if (!std::filesystem::exists(next, error)) {
-                error.clear();
-                const auto requested = component.string();
-                for (std::filesystem::directory_iterator entry{resolved, error},
-                     end;
-                     !error && entry != end; entry.increment(error)) {
-                    const auto actual = entry->path().filename().string();
-                    if (requested.size() == actual.size() &&
-                        std::equal(
-                            requested.begin(), requested.end(), actual.begin(),
-                            [](unsigned char lhs, unsigned char rhs) {
-                                return std::tolower(lhs) == std::tolower(rhs);
-                            })) {
-                        next = entry->path();
-                        break;
-                    }
-                }
-                if (error == std::errc::no_such_file_or_directory) {
+            std::filesystem::file_status link_status;
+            if (!missing) {
+                ++stats_.probes;
+                link_status = std::filesystem::symlink_status(next, error);
+                if (error || link_status.type() == std::filesystem::file_type::not_found) {
                     error.clear();
-                } else if (error) {
-                    detail = error_from_code(error);
-                    return std::nullopt;
+                    const auto requested = component.string();
+                    bool cached_dir = dir_cache_on() && root == content_root_;
+                    if (cached_dir) {
+                        const auto before = content_dirs_.stats().listings;
+                        const auto actual = content_dirs_.find_ci(
+                            resolved.string(), requested,
+                            [](const std::string& dir) -> std::optional<std::vector<std::string>> {
+                                std::error_code list_error;
+                                std::vector<std::string> names;
+                                for (std::filesystem::directory_iterator it{dir, list_error}, end;
+                                     !list_error && it != end; it.increment(list_error)) {
+                                    names.push_back(it->path().filename().string());
+                                }
+                                if (list_error) return std::nullopt;
+                                return names;
+                            });
+                        if (content_dirs_.stats().listings != before) {
+                            ++stats_.dir_listings;
+                        } else {
+                            ++stats_.dir_hits;
+                        }
+                        if (!actual && !content_dirs_.listable(resolved.string())) {
+                            cached_dir = false;  // parent not a listable directory: the uncached path reports why
+                        } else if (!actual) {
+                            // nothing under any case: the component (and the rest of the path) is missing
+                            missing = true;
+                            resolved = std::move(next);
+                            continue;
+                        } else {
+                            next = resolved / *actual;
+                        }
+                    }
+                    if (!cached_dir)  // nxboot3: the cached path must not even open the directory
+                    for (std::filesystem::directory_iterator entry{resolved, error},
+                         end;
+                         !error && entry != end; entry.increment(error)) {
+                        const auto actual = entry->path().filename().string();
+                        if (requested.size() == actual.size() &&
+                            std::equal(
+                                requested.begin(), requested.end(), actual.begin(),
+                                [](unsigned char lhs, unsigned char rhs) {
+                                    return std::tolower(lhs) == std::tolower(rhs);
+                                })) {
+                            next = entry->path();
+                            break;
+                        }
+                    }
+                    ++stats_.probes;
+                    if (error == std::errc::no_such_file_or_directory) {
+                        error.clear();
+                    } else if (error) {
+                        detail = error_from_code(error);
+                        return std::nullopt;
+                    }
+                    link_status = std::filesystem::symlink_status(next, error);
+                    ++stats_.probes;
+                    if (error == std::errc::no_such_file_or_directory) {
+                        error.clear();
+                        missing = true;
+                    } else if (error) {
+                        detail = error_from_code(error);
+                        return std::nullopt;
+                    } else if (link_status.type() == std::filesystem::file_type::not_found) {
+                        missing = true;
+                    }
                 }
             }
             resolved = std::move(next);
-            const auto link_status =
-                std::filesystem::symlink_status(resolved, error);
-            if (error == std::errc::no_such_file_or_directory) {
-                error.clear();
+            if (missing) {
                 continue;
             }
-            if (error) {
-                detail = error_from_code(error);
-                return std::nullopt;
-            }
+            last_regular = link_status.type() == std::filesystem::file_type::regular;
             if (std::filesystem::is_symlink(link_status)) {
+                linked = true;
+                last_regular = false;
+                ++stats_.probes;
                 const auto target_status =
                     std::filesystem::status(resolved, error);
                 if (error) {
@@ -437,6 +566,25 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
             }
         }
 
+        if (!missing && !linked) {
+            if (!contains(root, resolved)) {
+                return std::nullopt;
+            }
+            ++stats_.fast;
+            if (regular) {
+                *regular = last_regular;
+            }
+            detail = kErrorOk;
+            return resolved;
+        }
+        if (missing && !linked && !allow_missing) {
+            // nxload: a probe for a file that is not there (locale aliases,
+            // optional assets) needs no canonicalisation to say so.
+            ++stats_.fast;
+            detail = kErrorNotFound;
+            return std::nullopt;
+        }
+        ++stats_.slow;
         const auto candidate =
             std::filesystem::weakly_canonical(resolved, error);
         if (error) {
@@ -517,12 +665,62 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
         if (wua_) {
             return resolve_wua(name, detail);
         }
-        if (auto path = resolve_under(content_root_, name, allow_missing, detail)) {
-            return ResolvedPath{std::move(*path), false};
+        if (auto* pack = content_pack(content_root_)) {
+            if (invalid_relative(name)) {
+                detail = kErrorInvalidPath;
+                return std::nullopt;
+            }
+            std::string canonical;
+            const auto node = pack->find(name, &canonical);
+            if (!node) {
+                detail = pack->miss_reason(name) == cpak::Miss::NotDir ? kErrorNotDir : kErrorNotFound;
+                return std::nullopt;
+            }
+            detail = kErrorOk;
+            return ResolvedPath{canonical.empty() ? content_root_ : content_root_ / canonical, false,
+                                !node->is_dir};
+        }
+        bool regular = false;
+        if (auto path = resolve_under(content_root_, name, allow_missing, detail, &regular)) {
+            return ResolvedPath{std::move(*path), false, regular};
         }
         return std::nullopt;
     };
     try {
+        // nxload: second and later opens/stats of the same content path.
+        static const bool cache_on = []() {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FS_RESOLVE_CACHE");
+            return !(v && v[0] == '0');
+        }();
+        const bool cacheable = cache_on && !wua_ && !allow_missing;
+        std::string cache_key;
+        if (cacheable) {
+            cache_key.assign(relative);
+            const auto hit = resolve_cache_.find(cache_key);
+            if (hit != resolve_cache_.end()) {
+                ++stats_.cache_hits;
+                detail = hit->second.detail;
+                if (hit->second.ok) {
+                    return hit->second.resolved;
+                }
+                return std::nullopt;
+            }
+        }
+        const auto remember = [&](const std::optional<ResolvedPath>& value) {
+            if (!cacheable || (!value && detail != kErrorNotFound)) {
+                return;
+            }
+            if (resolve_cache_.size() >= kResolveCacheMax) {
+                resolve_cache_.clear();
+            }
+            ResolveEntry entry;
+            entry.detail = detail;
+            entry.ok = value.has_value();
+            if (value) {
+                entry.resolved = *value;
+            }
+            resolve_cache_.emplace(std::move(cache_key), std::move(entry));
+        };
         auto path = resolve(relative);
         if (!path && !allow_missing && detail == kErrorNotFound) {
             const auto alias = cafe_localized_alias(title_id_, relative, locale_);
@@ -536,6 +734,7 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
                 }
             }
         }
+        remember(path);
         return path;
     } catch (...) {
         detail = kErrorInvalidPath;
@@ -730,11 +929,59 @@ void CafeFilesystem::write_stat(uint32_t address,
             abi::write_u32(memory_, address, 0x14, wua_size, pc);
             return;
         }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, path)) {
+                const auto node = pack->find(*relative);
+                uint32_t flags = 0;
+                uint32_t size = 0;
+                if (node) {
+                    flags = node->is_dir ? kStatDirectory : kStatFile;
+                    size = static_cast<uint32_t>(std::min<uint64_t>(
+                        node->size, std::numeric_limits<uint32_t>::max()));
+                    if (!node->is_dir && !g_stat_raw_lz && path.extension() == ".lz" &&
+                        path.filename().string().ends_with(".bfres.lz")) {
+                        if (auto buf = pack->open_stream(node->file)) {
+                            std::istream in(buf.get());
+                            if (const auto decoded = pmcs_bfres_lz_size(in)) {
+                                size = *decoded;
+                            }
+                        }
+                    }
+                }
+                abi::write_u32(memory_, address, 0x00, flags, pc);
+                abi::write_u32(memory_, address, 0x04, node && node->is_dir ? 0555U : 0444U, pc);
+                abi::write_u32(memory_, address, 0x10, size, pc);
+                abi::write_u32(memory_, address, 0x14, size, pc);
+                return;
+            }
+        }
     }
     std::error_code error;
+    // nxload: read-only content stats repeat (FSGetStat then FSGetStatFile,
+    // reopen); each is up to four FAT lookups plus a header read on the SD.
+    std::string stat_key;
+    const bool stat_cacheable = !writable && !wua_;
+    if (stat_cacheable) {
+        stat_key.reserve(path.native().size() + 2);
+        stat_key += g_stat_raw_lz ? 'r' : 'd';
+        stat_key += path.native();
+        const auto hit = stat_cache_.find(stat_key);
+        if (hit != stat_cache_.end()) {
+            ++stats_.stat_hits;
+            abi::write_u32(memory_, address, 0x00, hit->second.flags, pc);
+            abi::write_u32(memory_, address, 0x04,
+                           (hit->second.flags & kStatDirectory) ? 0555U : 0444U, pc);
+            abi::write_u32(memory_, address, 0x10, hit->second.size, pc);
+            abi::write_u32(memory_, address, 0x14, hit->second.size, pc);
+            return;
+        }
+    }
+    ++stats_.probes;
     const auto link_status = std::filesystem::symlink_status(path, error);
     const bool link = !error && std::filesystem::is_symlink(link_status);
-    const auto status = std::filesystem::status(path, error);
+    // not a link: status() would return the same answer, skip the second lookup
+    const auto status = (!error && !link) ? link_status
+                                          : std::filesystem::status(path, error);
     const bool directory = !error && std::filesystem::is_directory(status);
     const bool file = !error && std::filesystem::is_regular_file(status);
     uint32_t flags = directory ? kStatDirectory : (file ? kStatFile : 0);
@@ -752,6 +999,12 @@ void CafeFilesystem::write_stat(uint32_t address,
                     host_size, std::numeric_limits<uint32_t>::max()));
             }
         }
+    }
+    if (stat_cacheable && (directory || file)) {
+        if (stat_cache_.size() >= kResolveCacheMax) {
+            stat_cache_.clear();
+        }
+        stat_cache_.emplace(std::move(stat_key), StatEntry{flags, size});
     }
     abi::write_u32(memory_, address, 0x00, flags, pc);
     abi::write_u32(memory_, address, 0x04,
@@ -787,9 +1040,37 @@ void CafeFilesystem::write_directory_entry(uint32_t address,
     }
 }
 
+bool CafeFilesystem::dir_cache_on() {
+    static const bool on = []() {
+        const char* v = std::getenv("NWIIU_FS_DIR_CACHE");
+        return !(v && v[0] == '0');
+    }();
+    return on;
+}
+
 std::optional<std::vector<CafeFilesystem::DirectoryEntry>>
 CafeFilesystem::snapshot_directory(const std::filesystem::path& path,
                                    bool writable, int32_t& detail) const {
+    if (!writable && !wua_ && dir_cache_on()) {
+        const auto key = path.string();
+        if (const auto hit = content_snapshots_.find(key); hit != content_snapshots_.end()) {
+            ++stats_.snapshot_hits;
+            detail = kErrorOk;
+            return hit->second;
+        }
+        auto fresh = snapshot_directory_uncached(path, writable, detail);
+        if (fresh) {
+            if (content_snapshots_.size() >= kSnapshotCacheMax) content_snapshots_.clear();
+            content_snapshots_.emplace(key, *fresh);
+        }
+        return fresh;
+    }
+    return snapshot_directory_uncached(path, writable, detail);
+}
+
+std::optional<std::vector<CafeFilesystem::DirectoryEntry>>
+CafeFilesystem::snapshot_directory_uncached(const std::filesystem::path& path,
+                                            bool writable, int32_t& detail) const {
     if (!writable) {
         if (const auto relative = wua_relative(path)) {
             const auto listing = wua_->list(*relative);
@@ -809,6 +1090,28 @@ CafeFilesystem::snapshot_directory(const std::filesystem::path& path,
             }
             detail = kErrorOk;
             return entries;
+        }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, path)) {
+                const auto* listing = pack->list(*relative);
+                if (!listing) {
+                    detail = pack->find(*relative) ? kErrorNotDir : kErrorNotFound;
+                    return std::nullopt;
+                }
+                std::vector<DirectoryEntry> entries;
+                entries.reserve(listing->size());
+                for (const auto& item : *listing) {
+                    DirectoryEntry entry;
+                    entry.name = item.name.substr(0, 255);
+                    entry.flags = item.is_dir ? kStatDirectory : kStatFile;
+                    entry.mode = item.is_dir ? 0555U : 0444U;
+                    entry.size = static_cast<uint32_t>(std::min<uint64_t>(
+                        item.size, std::numeric_limits<uint32_t>::max()));
+                    entries.push_back(std::move(entry));
+                }
+                detail = kErrorOk;
+                return entries;
+            }
         }
     }
     std::error_code error;
@@ -1093,17 +1396,58 @@ int32_t CafeFilesystem::open_file(
             static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
             return success(client);
         }
+        if (auto* pack = content_pack(content_root_)) {
+            if (const auto relative = cpak_relative(content_root_, resolved->path)) {
+                const auto node = pack->find(*relative);
+                if (!node) {
+                    return finish(client, kErrorNotFound, error_mask);
+                }
+                if (node->is_dir) {
+                    return finish(client, kErrorNotFile, error_mask);
+                }
+                File file;
+                file.client = client;
+                file.path = resolved->path;
+                file.read = true;
+                file.wua_buf = pack->open_stream(node->file);  // the pack's buffer rides in the .wua slot
+                if (!file.wua_buf) {
+                    return finish(client, kErrorNotFound, error_mask);
+                }
+                if (!guest_path.ends_with(".lz") &&
+                    file.path.filename().string().ends_with(".bfres.lz")) {
+                    std::istream in(file.wua_buf.get());
+                    if (auto decoded = decode_pmcs_bfres_lz(in)) {
+                        file.decoded_contents = std::move(*decoded);
+                    }
+                    in.clear();
+                    in.seekg(0);
+                }
+                const auto pack_handle = allocate_handle();
+                if (pack_handle == 0) {
+                    return finish(client, kErrorOutOfResources, error_mask);
+                }
+                abi::write_u32(memory_, output_handle, 0, pack_handle, pc);
+                const auto stored = files_.emplace(pack_handle, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                return success(client);
+            }
+        }
     }
     std::error_code error;
-    const auto status = std::filesystem::status(resolved->path, error);
-    if (error && error != std::errc::no_such_file_or_directory) {
-        return finish(client, error_from_code(error), error_mask);
-    }
-    if (!error && std::filesystem::is_directory(status)) {
-        return finish(client, kErrorNotFile, error_mask);
-    }
-    if (!parsed->create && (error || !std::filesystem::exists(status))) {
-        return finish(client, kErrorNotFound, error_mask);
+    // nxload: resolve_under already lstat'ed the final component (plain file,
+    // not a link): no second status() per open.
+    if (!resolved->regular) {
+        ++stats_.probes;
+        const auto status = std::filesystem::status(resolved->path, error);
+        if (error && error != std::errc::no_such_file_or_directory) {
+            return finish(client, error_from_code(error), error_mask);
+        }
+        if (!error && std::filesystem::is_directory(status)) {
+            return finish(client, kErrorNotFile, error_mask);
+        }
+        if (!parsed->create && (error || !std::filesystem::exists(status))) {
+            return finish(client, kErrorNotFound, error_mask);
+        }
     }
     if (parsed->create) {
         const auto parent = resolved->path.parent_path();
@@ -1376,6 +1720,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             if (!node || !node->is_dir) {
                 return finish(client, kErrorNotDir, mask);
             }
+        } else if (auto* pack = content_pack(content_root_);
+                   pack && cpak_relative(content_root_, resolved->path)) {
+            const auto node = pack->find(*cpak_relative(content_root_, resolved->path));
+            if (!node || !node->is_dir) {
+                return finish(client, kErrorNotDir, mask);
+            }
         } else if (!std::filesystem::is_directory(resolved->path, error)) {
             return finish(client, error ? error_from_code(error)
                                         : kErrorNotDir,
@@ -1487,7 +1837,24 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_STATS") != nullptr) {
+            static uint64_t opens = 0;
+            if ((++opens & 63) == 0) {
+                std::fprintf(stderr,
+                             "FS-RESOLVE-STATS opens=%llu probes=%llu fast=%llu slow=%llu cache_hits=%llu stat_hits=%llu dir_listings=%llu dir_hits=%llu snapshot_hits=%llu\n",
+                             static_cast<unsigned long long>(opens),
+                             static_cast<unsigned long long>(stats_.probes),
+                             static_cast<unsigned long long>(stats_.fast),
+                             static_cast<unsigned long long>(stats_.slow),
+                             static_cast<unsigned long long>(stats_.cache_hits),
+                             static_cast<unsigned long long>(stats_.stat_hits),
+                             static_cast<unsigned long long>(stats_.dir_listings),
+                             static_cast<unsigned long long>(stats_.dir_hits),
+                             static_cast<unsigned long long>(stats_.snapshot_hits));
+            }
+        }
         pad_script_marker("file", path->c_str());  // nxspeed2 progress markers (no-op without @ lines)
+        loadblock::note_fs_open(*path, *mode, result);  // yoshiload load signal
         if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,
@@ -1579,6 +1946,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (cpu.gpr[5] == 0 || total > std::numeric_limits<uint32_t>::max()) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
+        if (movie_read && movie_skip::keep_seconds() != 0) movie_prepare(file);  // pmnx3 NWIIU_MOVIE_SKIP
         uint64_t transferred{};
         // hitches NWIIU_FS_READ_BULK: one validated memcpy per chunk
         const bool bulk = fsbulk::on();
@@ -1592,14 +1960,17 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             if (file.stream.fail()) {
                 return finish(client, kErrorOutOfRange, mask);
             }
-            transferred = fsbulk::read_stream(
-                file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
-                [&](const uint8_t* data, size_t n, uint64_t offset) {
-                    fsbulk::copy_to_guest(memory_,
-                                          cpu.gpr[5] + static_cast<uint32_t>(offset),
-                                          data, n, cpu.pc, bulk);
-                });
+            if (!fsbulk::read_direct(memory_, file.stream, cpu.gpr[5], total, cpu.pc, transferred)) {
+                transferred = fsbulk::read_stream(
+                    file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+                    [&](const uint8_t* data, size_t n, uint64_t offset) {
+                        fsbulk::copy_to_guest(memory_,
+                                              cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                              data, n, cpu.pc, bulk);
+                    });
+            }
         }
+        if (!file.movie_tail.empty()) movie_patch(file, memory_, file.position, cpu.gpr[5], transferred, cpu.pc);
         file.position += transferred;
         file.stream.clear();
         if (transferred >= 65536 && transferred == total && fsbulk::read_ahead_enabled() &&
@@ -1667,6 +2038,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         const uint64_t position = cpu.gpr[8];
+        if (movie_read && movie_skip::keep_seconds() != 0) movie_prepare(file);  // pmnx3 NWIIU_MOVIE_SKIP
         const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
         if (file.system_language) {
             const auto count = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
@@ -1684,12 +2056,15 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, mask);
         }
-        transferred = fsbulk::read_stream(
-            file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
-            [&](const uint8_t* data, size_t n, uint64_t offset) {
-                fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
-                                      data, n, cpu.pc, bulk);
-            });
+        if (!fsbulk::read_direct(memory_, file.stream, cpu.gpr[5], total, cpu.pc, transferred)) {
+            transferred = fsbulk::read_stream(
+                file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
+                [&](const uint8_t* data, size_t n, uint64_t offset) {
+                    fsbulk::copy_to_guest(memory_, cpu.gpr[5] + static_cast<uint32_t>(offset),
+                                          data, n, cpu.pc, bulk);
+                });
+        }
+        if (!file.movie_tail.empty()) movie_patch(file, memory_, position, cpu.gpr[5], transferred, cpu.pc);
         file.position = position + transferred;
         file.stream.clear();
         if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
@@ -2348,5 +2723,103 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         return clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
     });
+}
+// nustate (savestate.h). Open files are stored by kind + root-relative path
+// (0 content, 1 save, 2 absolute, 3 the system language file) and re-opened on
+// load against this process's roots (a state taken on one Mac loads on another).
+void CafeFilesystem::state_io(state::Archive& ar) {
+    ar.fields(fs_initialized_, save_initialized_, next_handle_, clients_,
+              current_directories_, commands_, command_priorities_, last_errors_,
+              notifications_, directories_);
+    const auto under = [](const std::filesystem::path& root,
+                          const std::filesystem::path& path) -> std::optional<std::string> {
+        if (root.empty()) return std::nullopt;
+        const auto rel = path.lexically_relative(root);
+        if (rel.empty() || *rel.begin() == "..") return std::nullopt;
+        return rel.generic_string();
+    };
+    uint64_t n = ar.count(files_.size());
+    if (ar.schema()) {
+        // nustate2: one open-file record stands for the list.
+        uint32_t h{};
+        uint8_t kind{};
+        std::string where;
+        File file;
+        ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                  file.write, file.append, file.namespace_writable, file.system_language,
+                  file.save_quota);
+        return;
+    }
+    if (ar.saving()) {
+        for (auto& [handle, file] : files_) {
+            if (file.write) file.stream.flush();
+            uint32_t h = handle;
+            uint8_t kind = 2;
+            std::string where = file.path.generic_string();
+            if (file.system_language) {
+                kind = 3;
+            } else if (auto c = under(content_root_, file.path)) {
+                kind = 0;
+                where = *c;
+            } else if (auto sv = save_root_ ? under(*save_root_, file.path) : std::nullopt) {
+                kind = 1;
+                where = *sv;
+            }
+            ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                      file.write, file.append, file.namespace_writable, file.system_language,
+                      file.save_quota);
+        }
+        return;
+    }
+    files_.clear();
+    for (uint64_t i = 0; i < n; ++i) {
+        uint32_t h{};
+        uint8_t kind{};
+        std::string where;
+        File file;
+        ar.fields(h, kind, where, file.client, file.decoded_contents, file.position, file.read,
+                  file.write, file.append, file.namespace_writable, file.system_language,
+                  file.save_quota);
+        if (kind == 3) {
+            file.path = where;
+            files_.emplace(h, std::move(file));
+            continue;
+        }
+        if (kind == 0) file.path = content_root_ / where;
+        else if (kind == 1 && save_root_) file.path = *save_root_ / where;
+        else file.path = where;
+        if (kind == 0 && !file.write) {
+            if (const auto relative = wua_relative(file.path)) {
+                file.wua_buf = wua_->open_file(*relative);
+                if (!file.wua_buf)
+                    throw state::StateError("save state: cannot re-open " + *relative +
+                                            " in the title archive (another title?)");
+                auto stored = files_.emplace(h, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                continue;
+            }
+            if (auto* pack = content_pack(content_root_)) {
+                const auto node = pack->find(where);
+                if (!node || node->is_dir || !(file.wua_buf = pack->open_stream(node->file)))
+                    throw state::StateError("save state: cannot re-open " + where + " in the content pack");
+                auto stored = files_.emplace(h, std::move(file)).first;
+                static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+                continue;
+            }
+        }
+        auto flags = std::ios::binary;
+        if (file.read) flags |= std::ios::in;
+        if (file.write) flags |= std::ios::out;
+        if (file.append) flags |= std::ios::app;
+        file.stream.open(file.path, flags);
+        if (!file.stream.is_open() && file.write) {
+            // A save file the state's machine had created: create it here.
+            file.stream.open(file.path, (flags & ~std::ios::in) | std::ios::out);
+        }
+        if (!file.stream.is_open() && file.decoded_contents.empty()) {
+            throw state::StateError("save state: cannot re-open " + file.path.string());
+        }
+        files_.emplace(h, std::move(file));
+    }
 }
 } // namespace nwii::runtime

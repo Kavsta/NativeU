@@ -128,6 +128,20 @@ static void test_trim() {
     require(trimmed_length(a, sizeof a) == 176, "last non-zero vec4 10 -> 11 vec4");
     require(trimmed_length(a, 24) == 24, "ragged length untouched");
     require(trimmed_length(a, 16) == 16, "one vec4");
+    // nxface: trimmed push zero-fills the whole bound (padded) range, never only to the next vec4.
+    require(zero_fill_to(32, 256, true, true) == 256 && zero_fill_to(32, 256, true, false) == 32 &&
+                zero_fill_to(32, 256, false, true) == 256,
+            "trimmed push zero-fills to the bound size");
+    {   // ring slot holding stale bytes of an earlier frame: what the shader reads in [0, bound size)
+        uint8_t ring[256]; std::memset(ring, 0xAB, sizeof ring);
+        uint32_t big[64 * 4] = {}; big[0] = 7; big[1] = 8;  // 1 KiB push, live in vec4 0 only
+        const uint32_t len = trimmed_length(big, sizeof big), size = 256;
+        std::memcpy(ring, big, len);
+        std::memset(ring + len, 0, zero_fill_to(len, size, true, true) - len);
+        bool stale = false;
+        for (uint32_t i = 16; i < size; ++i) stale |= ring[i] != 0;
+        require(!stale, "no stale ring bytes visible inside the bound range after a trimmed push");
+    }
     // equal trimmed pushes are byte-equal pushes
     ByteShadow b;
     b.record(0, 0, a, trimmed_length(a, sizeof a));

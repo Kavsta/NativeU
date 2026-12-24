@@ -1,6 +1,9 @@
+#include <cctype>
 #include "nwiiu/recomp/copy_codegen.h"
 #include "nwiiu/recomp/leaf_chaining.h"
 #include "nwiiu/recomp/native_generator.h"
+#include "nwiiu/recomp/nopc_codegen.h"
+#include "nwiiu/recomp/pinned_codegen.h"
 #include "nwiiu/recomp/paired_codegen.h"
 #include "nwiiu/recomp/region_codegen.h"
 #include "nwiiu/recomp/trace_codegen.h"
@@ -484,15 +487,142 @@ std::vector<size_t> pair_span_indices(std::span<const uint32_t> code, bool paire
     return sites;
 }
 
+// nxguest --lean-pc: drop an instruction's `cpu.pc = literal` store (and its
+// `cpu.pc += 4`) when its code reads nothing of the context but registers and
+// guest memory: the memory calls get the literal as their pc. The text test is
+// conservative: any other use of cpu.pc or of the whole context (`cpu` passed
+// to a helper) keeps the instruction as emitted.
+std::string lean_pc_text(const std::string& text, const std::string& pc) {
+    const std::string store = "    cpu.pc = " + pc + ";\n";
+    const auto at = text.find(store);
+    if (at == std::string::npos) return text;
+    std::string body = text.substr(0, at) + text.substr(at + store.size());
+    for (std::string::size_type p; (p = body.find("    cpu.pc += 4;\n")) != std::string::npos;)
+        body.erase(p, 17);
+    for (std::string::size_type p; (p = body.find(", cpu.pc)")) != std::string::npos;)
+        body.replace(p, 9, ", " + pc + ")");
+    if (body.find("cpu.pc") != std::string::npos ||
+        body.find("cpu.instruction_count") != std::string::npos)
+        return text;
+    // Any `cpu` not followed by '.' (the whole context passed on) keeps it.
+    for (std::string::size_type p = 0; (p = body.find("cpu", p)) != std::string::npos; p += 3) {
+        const bool word_start = p == 0 || !(std::isalnum(static_cast<unsigned char>(body[p - 1])) || body[p - 1] == '_');
+        const bool word_end = p + 3 >= body.size() || !(std::isalnum(static_cast<unsigned char>(body[p + 3])) || body[p + 3] == '_');
+        if (word_start && word_end && (p + 3 >= body.size() || body[p + 3] != '.')) return text;
+    }
+    return body;
+}
+
+// nxguest --bail-miss: the inline page test emitted in front of a D-form
+// load/store (after its comment line). Empty for every other instruction.
+std::string bail_test(const std::string& type, const std::string& ea, bool write,
+                      const std::string& pc, size_t done) {
+    const int bytes = type == "uint8_t" ? 1 : type == "uint16_t" ? 2 : type == "uint32_t" ? 4 : 8;
+    std::ostringstream line;
+    line << "    if (!memory.fast_span_ok<" << type << ">(" << ea << ", "
+         << (write ? "true" : "false") << ") && memory.bail_on()) [[unlikely]]\n"
+         << "        return nwii::runtime::native_bail(cpu, " << pc << ", " << done << ", " << ea << ", "
+         << (bytes | (write ? 0x80 : 0)) << ");\n";
+    return line.str();
+}
+
+std::string bail_miss_line(uint32_t word, const std::string& pc, size_t done) {
+    const PpcInstruction instruction{word};
+    const uint32_t op = instruction.opcode();
+    if (op == 31) {
+        // X-form indexed loads/stores (EA = (ra|0) + rb), byte-reversed too.
+        struct Form { uint32_t xo; const char* type; bool write; };
+        static constexpr Form forms[]{
+            {23, "uint32_t", false},  {55, "uint32_t", false},  {87, "uint8_t", false},
+            {119, "uint8_t", false},  {151, "uint32_t", true},  {183, "uint32_t", true},
+            {215, "uint8_t", true},   {247, "uint8_t", true},   {279, "uint16_t", false},
+            {311, "uint16_t", false}, {343, "uint16_t", false}, {375, "uint16_t", false},
+            {407, "uint16_t", true},  {439, "uint16_t", true},  {534, "uint32_t", false},
+            {662, "uint32_t", true},  {790, "uint16_t", false}, {918, "uint16_t", true},
+            {535, "uint32_t", false}, {567, "uint32_t", false}, {599, "uint64_t", false},
+            {631, "uint64_t", false}, {663, "uint32_t", true},  {695, "uint32_t", true},
+            {727, "uint64_t", true},  {759, "uint64_t", true}};
+        const uint32_t xo = instruction.extended_opcode();
+        for (const Form& form : forms) {
+            if (form.xo != xo) continue;
+            std::string ea = instruction.ra() != 0
+                                 ? "cpu.gpr[" + std::to_string(instruction.ra()) + "] + " : std::string{};
+            ea += "cpu.gpr[" + std::to_string(instruction.rb()) + "]";
+            return bail_test(form.type, ea, form.write, pc, done);
+        }
+        return {};
+    }
+    if (op < 32 || op > 55 || op == 46 || op == 47) return {};
+    const char* type = (op >= 50 && op <= 51) || op >= 54 ? "uint64_t"
+                       : op == 34 || op == 35 || op == 38 || op == 39 ? "uint8_t"
+                       : op >= 40 && op <= 45 ? "uint16_t" : "uint32_t";
+    const bool write = (op >= 36 && op <= 39) || op == 44 || op == 45 || op >= 52;
+    std::string ea = instruction.ra() != 0
+                         ? "cpu.gpr[" + std::to_string(instruction.ra()) + "] + " : std::string{};
+    ea += "static_cast<uint32_t>(" + std::to_string(instruction.simm()) + ")";
+    return bail_test(type, ea, write, pc, done);
+}
+
+// nxpsq0 --psq-gqr0: psq_l / psq_lu / psq_st / psq_stu naming GQR0 (99.8 %
+// of the psq sites in the Yoshi export).
+bool psq_gqr0_site(const PpcInstruction& instruction) {
+    const uint32_t op = instruction.opcode();
+    return (op == 56 || op == 57 || op == 60 || op == 61) && instruction.ps_i() == 0;
+}
+
+// The inline GQR0 form (ppc_semantics_inl.h psq_l_gqr0 / psq_st_gqr0): a fast
+// arm with plain float lanes, else the generic helper at the same address
+// (psq_*_miss). The effective address is computed once, before either arm,
+// from the same rA value the helper would read; the update forms write rA
+// after the access, as psq_lu / psq_stu do. `lean` (--lean-pc): the caller
+// emitted no pc store, so only the helper arm stores the literal pc (the fast
+// arm cannot fault and reads no pc); otherwise the fast arm advances the pc
+// like the helper. `pc` is the pc expression the fast arm's accessors get.
+std::string psq_gqr0_text(const PpcInstruction& instruction, const std::string& pc_literal,
+                          bool batch, bool lean) {
+    const uint32_t op = instruction.opcode();
+    const bool load = op == 56 || op == 57;
+    const bool update = op == 57 || op == 61;
+    const std::string w = instruction.ps_w() ? "true" : "false";
+    const std::string reg = std::to_string(instruction.rt());
+    const std::string ra = std::to_string(instruction.ra());
+    std::ostringstream text;
+    text << "    {\n"
+         << "        const uint32_t nwii_ea = "
+         << (instruction.ra() == 0 ? std::string("0u") : "cpu.gpr[" + ra + "]")
+         << " + static_cast<uint32_t>(" << instruction.ps_displacement() << ");\n"
+         << "        if (!nwii::runtime::ppc::" << (load ? "psq_l_gqr0<" : "psq_st_gqr0<") << w
+         << ">(cpu, memory, " << reg << ", nwii_ea, " << (batch ? pc_literal : std::string("cpu.pc"))
+         << ")) [[unlikely]] {\n";
+    if (lean) text << "            cpu.pc = " << pc_literal << ";\n";
+    text << "            nwii::runtime::ppc::" << (load ? "psq_l_miss<" : "psq_st_miss<") << w
+         << ">(cpu, memory, " << reg << ", nwii_ea);\n";
+    if (lean) {
+        text << "        }\n";
+    } else {
+        text << "        } else {\n"
+                "            cpu.pc += 4;\n"
+                "        }\n";
+    }
+    if (update) text << "        cpu.gpr[" << ra << "] = nwii_ea;\n";
+    text << "    }\n";
+    return text.str();
+}
+
+// `psq_gqr0`: 0 = off, 1 = --psq-gqr0, 2 = --psq-gqr0 with --lean-pc.
 void emit_instruction(std::ostringstream& output, bool paired,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
-                      bool batch_accounting = false, bool pair_span = false) {
+                      bool batch_accounting = false, bool pair_span = false,
+                      int psq_gqr0 = 0) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
-    if (batch_accounting) {
+    const bool psq_inline = psq_gqr0 != 0 && !pair_span && psq_gqr0_site(instruction);
+    if (psq_inline && batch_accounting && psq_gqr0 == 2) {
+        // --lean-pc: the pc literal is stored in the helper arm only.
+    } else if (batch_accounting) {
         // --batch-accounting (cschain F3): the block adds its instruction
         // count once at its end, and the pc becomes a literal here, so every
         // helper (memory slow paths, faults, branch targets) sees the exact
@@ -521,6 +651,11 @@ void emit_instruction(std::ostringstream& output, bool paired,
         output << "    nwii::runtime::ppc::pair_span<" << opcode << ">(cpu, memory, "
                << instruction.rt() << ", " << instruction.ra() << ", "
                << instruction.ps_displacement() << ");\n";
+        return;
+    }
+    if (psq_inline) {
+        output << psq_gqr0_text(instruction, hex32(address), batch_accounting,
+                                batch_accounting && psq_gqr0 == 2);
         return;
     }
     switch (opcode) {
@@ -1297,22 +1432,61 @@ std::string generate_native(
     const auto copy_edge = !collect && std::find(chain.begin(), chain.end(), start_address) != chain.end()
         ? counted_copy_edge(instructions) : std::string{};
     const bool batch = options != nullptr && options->batch_accounting;
-    const bool paired = use_paired_loads(instructions);
+    // nxguest --indirect-chain: a block ending in bclr / bcctr (no static taken
+    // target) tail-calls the executor's registered block for cpu.pc when the
+    // runtime publishes the table (NWIIU_INDIRECT_CHAIN=1), instead of
+    // returning to the dispatcher that would make the same lookup.
+    const bool indirect_tail = options != nullptr && options->chain &&
+        options->fast_guard && options->indirect_chain && !collect &&
+        terminator.opcode() == 19 &&
+        (terminator.extended_opcode() == 16 || terminator.extended_opcode() == 528);
+    const bool fast = options != nullptr && options->fast_guard;
+    // nxpsq0 --psq-gqr0: the inline GQR0 form replaces paired::load_pair (same
+    // lanes; no try/catch, and the block can take the pinned form).
+    const bool psq_gqr0 = options != nullptr && options->psq_gqr0;
+    const bool paired = !psq_gqr0 && use_paired_loads(instructions);
     const auto regions = selected_native_regions(instructions);
     std::ostringstream output;
     emit_region_includes(output, regions);
     const auto spans = pair_span_indices(instructions, paired, regions);
+    // --pinned-args (pinregs): every block takes the pinned convention; the
+    // body is compiled over the register views when nothing in it needs the
+    // real context ("pinned form"), else it spills and reloads ("fallback").
+    const bool pin_abi = options != nullptr && options->pinned_args;
+    if (pin_abi && (!options->chain || !batch || !options->lean_guard ||
+                    !plan.steps.empty() || collect || resume || options->bail_miss))
+        throw std::invalid_argument(
+            "--pinned-args needs --chain-blocks --batch-accounting --lean-guard "
+            "and excludes trace fusion, edge training, --bail-miss and NWIIU_CHAIN_LEAVES");
+    const bool pin_form = pin_abi && !paired && regions.empty() &&
+                          spans.empty() && copy_edge.empty() &&
+                          pinned::pin_safe(instructions, psq_gqr0);
+    if (options != nullptr && options->fault_access && !pin_abi)
+        throw std::invalid_argument("--fault-access needs --pinned-args");
+    // nxfault --fault-access: pinned-form bodies over the unchecked memory view.
+    const bool fault_form = pin_form && options->fault_access;
+    if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
+    if (fault_form) output << "#include \"runtime/fault_access.h\"\n";
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
+    const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
+    const bool warm_block = options != nullptr && !hot_block &&
+                            options->warm_blocks.contains(start_address);
+    if (hot_block || warm_block) output << "#include \"runtime/hot_layout.h\"\n";
     if (paired) output << "#include \"runtime/ppc_pairs.h\"\n";
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
               "#include \"runtime/ppc_semantics.h\"\n";
+    // nxpc2 --lean-pc2: after pinned_args.h, so the pinned set is built too.
+    const bool pc2 = batch && !collect && options != nullptr && options->lean_pc2 &&
+                     plan.steps.empty();
+    if (pc2) output << "#include \"runtime/ppc_nopc.h\"\n";
     if (!copy_edge.empty()) output << "#include \"runtime/counted_copy.h\"\n";
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
-    if (!chain.empty()) {
+    if (!chain.empty() || indirect_tail ||
+        (batch && !collect && options != nullptr && options->bail_miss)) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
         if (resume) {
@@ -1329,6 +1503,11 @@ std::string generate_native(
                         declarations.end())
                     declarations.push_back(exit);
         for (const uint32_t successor : declarations) {
+            if (pin_abi) {
+                output << pinned::declaration(
+                    options->chain_targets.at(successor).symbol);
+                continue;
+            }
             output << "extern \"C\" void "
                    << options->chain_targets.at(successor).symbol
                    << "(nwii::runtime::CPUContext&, "
@@ -1336,9 +1515,23 @@ std::string generate_native(
         }
         output << "#endif\n";
     }
+    // --hot-tiers: tier 0/1 bodies carry a tier-prefixed name; `name` is an
+    // alias (or, without ELF aliases, a forwarding entry) emitted after it.
+    const auto tier = options != nullptr ? options->tier_names.find(start_address)
+                                         : std::map<uint32_t, uint8_t>::const_iterator{};
+    const bool tiered = options != nullptr && tier != options->tier_names.end();
+    const std::string body_name =
+        tiered ? "nwii_t" + std::to_string(tier->second) + "_" + std::string(name)
+               : std::string(name);
+    if (pin_abi)
+        output << pinned::head(name, pin_form,
+                               hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "",
+                               tiered ? body_name + "_p" : std::string{}, fault_form);
+    else
     output << "\n"
-              "extern \"C\" void "
-           << name
+              "extern \"C\" "
+           << (hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "") << "void "
+           << body_name
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
@@ -1348,30 +1541,96 @@ std::string generate_native(
                 emit_instruction(output, false, PpcInstruction{word}, pc, last, {}, true);
             });
     }
+    // nxpc2: the pc the block leaves with (nopc_codegen.h kNext).
+    if (pc2) output << "    uint32_t " << nopc::kNext << " = 0;\n";
     if (batch) {
         output << "    try {\n";
     }
-    emit_regions(output, instructions, regions, batch, [&](size_t index) {
+    const bool lean_pc = batch && !collect && options != nullptr &&
+                         (options->lean_pc || pc2);
+    bool pc2_final = false;  // the last instruction wrote the exit variable
+    const bool bail = batch && !collect && options != nullptr && options->bail_miss;
+    std::ostringstream body;
+    emit_regions(body, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
-            emit_instruction(output, paired, PpcInstruction{instructions[index]},
+            if (pin_form && pinned::is_multiword(instructions[index])) {
+                // Validation and the comment / pc literal as usual; the loop
+                // of the helper is written out (pinned_codegen.h).
+                std::ostringstream plain;
+                emit_instruction(plain, paired,
+                                 PpcInstruction{instructions[index]}, address,
+                                 index + 1 == instructions.size(),
+                                 branch_overrides, batch);
+                const std::string text = plain.str();
+                if (pc2) {
+                    // nxpc2: the written-out loop with the literal pc.
+                    const std::string head = text.substr(0, text.find('\n') + 1);
+                    const auto words = nopc::literal_multiword(
+                        pinned::multiword(instructions[index]), hex32(address));
+                    if (!words.empty()) {
+                        body << head << words;
+                        return;
+                    }
+                }
+                body << text.substr(0, text.find("    nwii::runtime::ppc::"))
+                     << pinned::multiword(instructions[index]);
+                return;
+            }
+            std::ostringstream one;
+            const bool span = std::binary_search(spans.begin(), spans.end(), index);
+            const bool psq_site = psq_gqr0 && !span &&
+                                  psq_gqr0_site(PpcInstruction{instructions[index]});
+            emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides, batch,
-                             std::binary_search(spans.begin(), spans.end(), index));
+                             branch_overrides, batch, span,
+                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0);
+            std::string text;
+            const bool last = index + 1 == instructions.size();
+            // A psq site is already in its --lean-pc form (pc in the helper
+            // arm), also under --lean-pc2, which keeps psq as emitted.
+            if (pc2 && !psq_site) {
+                text = nopc::convert(one.str(), hex32(address), last && valid_terminator);
+                if (!text.empty() && last && valid_terminator) pc2_final = true;
+            }
+            if (text.empty())
+                text = lean_pc && !psq_site ? lean_pc_text(one.str(), hex32(address)) : one.str();
+            if (bail) {
+                const auto line = bail_miss_line(instructions[index], hex32(address), index);
+                if (!line.empty()) text.insert(text.find('\n') + 1, line);
+            }
+            body << text;
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
     });
+    output << (pin_form ? pinned::retarget(body.str(), fault_form) : body.str());
     if (batch) {
         // Anything thrown inside the body (GuestFault from a memory slow path,
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
         // the instruction that threw; the handler adds the instructions up to
         // and including it, exactly what the per-instruction count held.
+        // nxcode: in pinned form the fault arm flushes the pinned registers
+        // and the count first (cpu.pc is the real context's either way).
+        if (lean_pc)
+            output << "    } catch (const nwii::runtime::GuestFault& fault) {\n"
+                   << (pin_form ? "        cpu.flush_fault();\n" : "")
+                   << (pc2 ? "        cpu.pc = fault.pc;\n"
+                           : "        if (fault.pc != 0) cpu.pc = fault.pc;\n")
+                   << (pin_form ? "        nwii::runtime::batch_fault(cpu.real, "
+                                : "        nwii::runtime::batch_fault(cpu, ")
+                   << hex32(start_address) << ");\n"
+                      "        throw;\n";
         output << "    } catch (...) {\n"
-                  "        nwii::runtime::batch_fault(cpu, "
+               // nxpc2: cpu.pc may still be an earlier block's; a host
+               // exception gets the block start (one instruction counted).
+               << (pc2 ? "        cpu.pc = " + hex32(start_address) + ";\n" : std::string{})
+               << (pin_form ? "        cpu.flush_fault();\n"
+                              "        nwii::runtime::batch_fault(cpu.real, "
+                            : "        nwii::runtime::batch_fault(cpu, ")
                << hex32(start_address)
                << ");\n";
         if (collect)
@@ -1379,50 +1638,105 @@ std::string generate_native(
                    << ", cpu.pc, nwii::runtime::edges::Kind::fault);\n";
         output << "        throw;\n"
                   "    }\n"
-                  "    cpu.instruction_count += "
-               << instructions.size() << ";\n";
+               << (pin_form ? "    cpu.account(" : "    cpu.instruction_count += ")
+               << instructions.size() << (pin_form ? ");\n" : ";\n");
     }
     if (!valid_terminator) {
-        output << "    cpu.pc = "
+        output << (pc2 ? "    " + std::string(nopc::kNext) + " = " : std::string("    cpu.pc = "))
                << hex32(start_address + static_cast<uint32_t>(
                                             instructions.size() *
                                             sizeof(uint32_t)))
                << ";\n";
+    } else if (pc2 && !pc2_final) {
+        // An unconverted last instruction (relocated branch) wrote cpu.pc.
+        output << "    " << nopc::kNext << " = cpu.pc;\n";
     }
+    // nxpc2: the tails test the exit variable; cpu.pc is written where the
+    // block leaves chained code (below), not on a taken tail.
+    const std::string next_pc = pc2 ? std::string(nopc::kNext) : std::string("cpu.pc");
+    const std::string store_next =
+        pc2 ? "    cpu.pc = " + std::string(nopc::kNext) + ";\n" : std::string{};
     if (collect) emit_outcome(output, terminator);
-    if (!chain.empty()) {
+    if (!chain.empty() || indirect_tail) {
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
         // pre-emption points do not move (block_chain.h).
         const bool lean = options->lean_guard;
+        // nxguest --fast-guard: one bound per edge (chain_fast); the gate,
+        // executor and patch tests are folded into cpu.chain_endpoint.
+        const auto guard = [&](uint32_t pc, uint64_t n) {
+            std::ostringstream text;
+            if (fast)
+                text << "nwii::runtime::chain_fast(cpu, " << n << ")";
+            else
+                text << (lean ? "nwii::runtime::chain_ok_lean(cpu, "
+                              : "nwii::runtime::chain_ok(cpu, ")
+                     << hex32(pc) << ", " << n << ")";
+            return text.str();
+        };
         output << "#if NWII_CAN_CHAIN\n"
-               << (lean ? "    if (nwii::runtime::g_chain_gate.enabled) {\n"
-                        : "    if (nwii::runtime::g_block_chain) {\n");
+               << (pin_form || fast ? "    {\n"
+                   : lean ? "    if (nwii::runtime::g_chain_gate.enabled) {\n"
+                          : "    if (nwii::runtime::g_block_chain) {\n");
         for (const uint32_t successor : chain) {
             const auto& target = options->chain_targets.at(successor);
-            output << "        if (cpu.pc == " << hex32(successor)
-                   << (lean ? " && nwii::runtime::chain_ok_lean(cpu, "
-                            : " && nwii::runtime::chain_ok(cpu, ")
-                   << hex32(successor)
-                   << ", " << target.instruction_count << ")) {\n";
+            if (pin_abi) {
+                // Pinned form: the gate, the executor and the budget are one
+                // compare on the pinned counter (pin::chain_ok). Fallback
+                // form: the plain guard (fast or lean), then the arguments
+                // are reloaded.
+                output << "        if (" << next_pc << " == " << hex32(successor) << " && "
+                       << (pin_form ? "nwii::runtime::pin::chain_ok(cpu.budget, " +
+                                          hex32(successor) + ", " +
+                                          std::to_string(target.instruction_count) + ")"
+                                    : guard(successor, target.instruction_count))
+                       << ") {\n";
+                if (successor == start_address && !copy_edge.empty())
+                    output << "        " << store_next << "            " << copy_edge << "\n";
+                output << "            NWII_MUSTTAIL return "
+                       << pinned::symbol(target.symbol)
+                       << (pin_form ? "(NWII_PIN_PASS);\n" : "(NWII_PIN_RELOAD);\n")
+                       << "        }\n";
+                continue;
+            }
+            output << "        if (" << next_pc << " == " << hex32(successor) << " && "
+                   << guard(successor, target.instruction_count) << ") {\n";
             if (collect)
                 output << "            nwii::runtime::edges::hit(" << hex32(start_address)
                        << ", cpu.pc, outcome);\n";
             if (successor == start_address && !copy_edge.empty())
-                output << "            " << copy_edge << "\n";
+                output << "        " << store_next << "            " << copy_edge << "\n";
             if (resume) {
                 const auto& next = options->chain_targets.at(*resume);
                 output << "            " << target.symbol << "(cpu, memory);\n"
-                       << "            if (cpu.running && cpu.pc == " << hex32(*resume)
-                       << (lean ? " && nwii::runtime::g_chain_gate.enabled && nwii::runtime::chain_ok_lean(cpu, "
-                                : " && nwii::runtime::g_block_chain && nwii::runtime::chain_ok(cpu, ")
-                       << hex32(*resume) << ", " << next.instruction_count << "))\n"
+                       << "            if (cpu.running && cpu.pc == " << hex32(*resume);
+                if (fast)
+                    output << " && " << guard(*resume, next.instruction_count) << ")\n";
+                else
+                    output << (lean ? " && nwii::runtime::g_chain_gate.enabled && nwii::runtime::chain_ok_lean(cpu, "
+                                    : " && nwii::runtime::g_block_chain && nwii::runtime::chain_ok(cpu, ")
+                           << hex32(*resume) << ", " << next.instruction_count << "))\n";
+                output
                        << "                NWII_MUSTTAIL return " << next.symbol << "(cpu, memory);\n";
             } else {
                 output << "            NWII_MUSTTAIL return " << target.symbol << "(cpu, memory);\n";
             }
             output << "        }\n";
         }
+        // nxcode: pinned blocks chain indirectly only into pinned bodies
+        // (pin::indirect_target: the table holds them with
+        // NWIIU_PINNED_ENTRY=1, else it answers nullptr).
+        if (indirect_tail && pc2) output << "    " << store_next;
+        if (indirect_tail && pin_form)
+            output << "        if (const auto next = nwii::runtime::pin::indirect_target(cpu.real, cpu.budget))\n"
+                      "            NWII_MUSTTAIL return next(NWII_PIN_PASS);\n";
+        else if (indirect_tail && pin_abi)
+            output << "        if (const auto next = nwii::runtime::pin::indirect_target(cpu, "
+                      "nwii::runtime::pin::entry_budget(cpu)))\n"
+                      "            NWII_MUSTTAIL return next(NWII_PIN_RELOAD);\n";
+        else if (indirect_tail)
+            output << "        if (const auto next = nwii::runtime::indirect_target(cpu))\n"
+                      "            NWII_MUSTTAIL return next(cpu, memory);\n";
         output << "    }\n#endif\n";
     }
     if (collect) {
@@ -1451,7 +1765,15 @@ std::string generate_native(
         output << "    nwii::runtime::edges::hit(" << hex32(start_address)
                << ", cpu.pc, outcome | reason);\n";
     }
+    output << store_next;
+    if (pin_form)
+        output << "    cpu.flush_exit(" << instructions.size() << ");\n";
     output << "}\n";
+    if (tiered && pin_abi)
+        output << "NWII_TIER_ALIAS_PIN(" << pinned::symbol(name) << ", " << body_name << "_p)\n";
+    else if (tiered)
+        output << "NWII_TIER_ALIAS(" << name << ", " << body_name << ")\n";
+    if (pin_abi) output << pinned::entry(name);
     return output.str();
 }
 } // namespace

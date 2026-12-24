@@ -50,6 +50,7 @@ int usage() {
                  "usage: nwiiu_pipeline_merge merge --out LIST [--gates G] [--add LIST]... [--keep-unresolved] SRC...\n"
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...\n"
+                 "       nwiiu_pipeline_merge tiers-use --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--max N] [--hash-tags] TAG=USE_LOG...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
                  "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
@@ -373,6 +374,48 @@ int main(int argc, char** argv) {
         }
         if (!plist::write_priority(out, all)) { std::fprintf(stderr, "write failed\n"); return 1; }
         std::printf("tiers=%zu list=%zu -> %s\n", all.size(), list.size(), out.c_str());
+        return 0;
+    }
+    if (cmd == "tiers-use") {  // nxprewarm: a tier from a PIPELINE-USED log (first N distinct pipelines in use order)
+        std::filesystem::path list_file, out, keep;
+        bool hash_tags = false;
+        size_t max_n = 0;
+        std::vector<std::pair<std::string, std::filesystem::path>> tags;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--list" && i + 1 < argc) list_file = argv[++i];
+            else if (a == "--out" && i + 1 < argc) out = argv[++i];
+            else if (a == "--keep" && i + 1 < argc) keep = argv[++i];
+            else if (a == "--max" && i + 1 < argc) max_n = std::strtoull(argv[++i], nullptr, 10);
+            else if (a == "--hash-tags") hash_tags = true;
+            else if (const auto eq = a.find('='); eq != std::string::npos && eq > 0) {
+                tags.emplace_back(a.substr(0, eq), a.substr(eq + 1));
+            } else return usage();
+        }
+        if (list_file.empty() || out.empty() || tags.empty()) return usage();
+        std::vector<shcache::PipelineRecord> list;
+        if (const auto why = plist::read_list(list_file, list); !why.empty()) {
+            std::fprintf(stderr, "%s: %s\n", list_file.c_str(), why.c_str());
+            return 1;
+        }
+        plist::PriorityTags all;
+        if (!keep.empty()) {
+            if (const auto why = plist::read_priority(keep, all); !why.empty()) {
+                std::fprintf(stderr, "%s: %s\n", keep.c_str(), why.c_str());
+                return 1;
+            }
+            plist::prune_priority(all, list);
+        }
+        for (const auto& [tag, logf] : tags) {
+            std::ifstream in(logf, std::ios::binary);
+            if (!in) { std::fprintf(stderr, "%s: cannot open\n", logf.c_str()); return 1; }
+            const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string stored = hash_tags ? plist::room_tag(tag) : tag;
+            all[stored] = plist::priority_ids_from_use_log(list, text, max_n);
+            std::printf("tier %s: %zu ids of %zu list records (max %zu)\n", stored.c_str(), all[stored].size(),
+                        list.size(), max_n);
+        }
+        if (!plist::write_priority(out, all)) { std::fprintf(stderr, "write failed\n"); return 1; }
         return 0;
     }
     if (cmd == "info" && argc == 3) {

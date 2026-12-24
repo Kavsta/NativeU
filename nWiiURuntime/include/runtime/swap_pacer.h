@@ -14,6 +14,7 @@
 // clock. All times are nanoseconds on an arbitrary monotonic epoch.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -81,6 +82,7 @@ public:
         }
         const uint64_t gap = interval;
         if (flips_ != 0) {
+            recover_grid(now, interval);
             const int64_t when = flip_due(interval);
             if (when > now) {
                 slack |= when - now > kSlackNs;
@@ -121,6 +123,7 @@ public:
         const int64_t now = now_();
         start(now);
         if (interval == 0 || flips_ == 0) return {now, now};
+        recover_grid(now, interval);
         const int64_t when = flip_due(interval);
         return {now, when > now ? when : now};
     }
@@ -158,6 +161,15 @@ public:
     // shift of every grace hit slows the 30 fps phases instead (Yoshi world
     // map 29.97 -> 29.2 fps with grace on at interval 2).
     void set_grace_max_interval(uint32_t n) { grace_max_interval_ = n; }
+    // NWIIU_VSYNC_GRACE_RECOVER_US=<step> (smooth2, default 0 = off): every accepted late wait
+    // moves the grid forward by its lateness (a wake overshoot of ~0.5 ms per frame adds up to
+    // 57.7 fps = game speed 0.96 in the USER 1-4 log with zero >20 ms frames). With recovery a
+    // frame that has slack (it must sleep > 1 ms to its flip) pulls the grid back by up to `step`
+    // (never more than half the sleep, never more than the outstanding shift), once per flip, so
+    // the long-run rate is the vblank rate again while a single late frame still costs nothing.
+    void set_grace_recover_ns(int64_t ns) { recover_ns_ = ns > 0 ? ns : 0; }
+    int64_t grace_offset_ns() const { return grace_offset_ns_; }
+    uint64_t grace_recovered_ns() const { return grace_recovered_ns_; }
     void reset_phase() {
         wait_owner_ = queued_owner_ = 0;
         pending_block_ = false;
@@ -201,6 +213,17 @@ public:
     int64_t period_ns() const { return period_ns_; }
 
 private:
+    void recover_grid(int64_t now, uint32_t interval) {
+        if (recover_ns_ <= 0 || grace_offset_ns_ <= 0 || recover_flip_ == flips_ + 1) return;
+        const int64_t slack = flip_due(interval) - now;
+        if (slack <= kSlackNs) return;
+        int64_t step = std::min<int64_t>({recover_ns_, grace_offset_ns_, slack / 2});
+        if (step <= 0) return;
+        t0_ -= step;
+        grace_offset_ns_ -= step;
+        grace_recovered_ns_ += static_cast<uint64_t>(step);
+        recover_flip_ = flips_ + 1;
+    }
     // Earliest time the next flip may be presented (queue depth one): the
     // previous flip's vblank, spaced >= interval vblanks minus half a vblank
     // from the last present (wake jitter must not accumulate into the grid),
@@ -241,6 +264,7 @@ private:
         } else {
             t0_ += since;
             grace_shift_ns_ += since;
+            grace_offset_ns_ += since;
         }
         taken_ = index;
         ++grace_hits_;
@@ -269,6 +293,8 @@ private:
     uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
     uint32_t phase_owner_{}, last_interval_{}, grace_max_interval_{};
     bool phase_enabled_{}, pending_block_{};
+    int64_t recover_ns_{}, grace_offset_ns_{};
+    uint64_t grace_recovered_ns_{}, recover_flip_{};
     int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
 
@@ -332,6 +358,12 @@ public:
 
     bool started() const { return started_; }
     int64_t idle_sleep_ns() const { return idle_sleep_ns_; }
+    // nustate: guest time was replaced (a save state loaded): tie it again.
+    void rebase(uint64_t guest_ticks) {
+        started_ = true;
+        wall0_ = now_();
+        ticks0_ = guest_ticks;
+    }
     void start(uint64_t guest_ticks) {
         if (!started_) {
             started_ = true;

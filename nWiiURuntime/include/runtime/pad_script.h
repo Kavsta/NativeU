@@ -35,6 +35,12 @@
 
 namespace nwii::runtime {
 
+// nxslow: NWIIU_PAD_SCRIPT_ONLY is a flag: unset, empty or "0" = the host pad still reaches the game (merged with
+// the script); anything else = script only. (It used to be a presence test, so =0 also ignored the real pad.)
+inline bool pad_script_only_value(const char* v) {
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
 // nxspeed2: defined in cafe_runtime.cpp on the process's NWIIU_PAD_SCRIPT. marker: game event (kind "file":
 // path opened); capture_at: frame dump requested by a CAPTURE line at this swap (-1 none, else its id).
 void pad_script_marker(const char* kind, const char* text);

@@ -4,7 +4,9 @@
 #include "runtime/gx2_stream_out.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
+#include "runtime/so_spirv.h"
 #include "test_support.h"
+#include <filesystem>
 
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +84,37 @@ void test_translation() {
                       msl.find("[[buffer(3)]]") != std::string::npos &&
                       msl.find("[[buffer(2)]]") != std::string::npos,
                   "MSL kernel: readonly input buffer(2), soOut buffer(3)");
+    // lock60c NWIIU_SO_SPIRV_LAZY: the text-only form has the same text and bindings, no SPIR-V; compiling the
+    // text later gives the same words; the disk copy round-trips and a different text is a miss.
+    const auto lazy = translate_streamout_compute(program, {}, inputs, false);
+    test::require(lazy.spirv.empty() && lazy.glsl == so.glsl && lazy.write_mask == so.write_mask &&
+                      lazy.fetch_blocks == so.fetch_blocks,
+                  "lazy form: text only");
+    test::require(latte_streamout_spirv(lazy.glsl) == so.spirv, "late compile == in-line compile");
+    namespace zs = nwii::runtime::sospirv;
+    test::require(zs::parse_mode(nullptr) == 0 && zs::parse_mode("1") == 1 && zs::parse_mode("verify") == 2,
+                  "SO_SPIRV_LAZY parse");
+    const std::string dir = (std::filesystem::temp_directory_path() / "nwiiu_so_spirv_test").string();
+    std::filesystem::remove_all(dir);
+    zs::Stats st;
+    int compiles = 0;
+    const auto comp = [&](const std::string& t) { ++compiles; return latte_streamout_spirv(t); };
+    test::require(zs::get(so.glsl, dir, comp, st) == so.spirv && compiles == 1 && st.disk_stores == 1,
+                  "first get compiles and stores");
+    test::require(zs::get(so.glsl, dir, comp, st) == so.spirv && compiles == 1 && st.disk_hits == 1,
+                  "second get loads the stored words");
+    std::vector<uint32_t> none;
+    test::require(!zs::load(zs::path_for(dir, so.glsl), so.glsl + " ", none), "stored text must match exactly");
+    zs::verify(so.glsl, so.spirv, dir, st);
+    test::require(st.verified == 1 && st.mismatches == 0, "verify: equal");
+    auto bad = so.spirv;
+    bad.back() ^= 1;
+    zs::verify(so.glsl, bad, dir, st);
+    test::require(st.verified == 2 && st.mismatches == 1, "verify: a different compile is counted");
+    zs::Stats nodisk;
+    test::require(zs::get(so.glsl, "", comp, nodisk) == so.spirv && nodisk.compiled == 1 && nodisk.disk_stores == 0,
+                  "no cache dir: compile only");
+    std::filesystem::remove_all(dir);
 }
 
 // CF: VTX clause (2 fetches at byte 16) + end; fetches from uniform blocks

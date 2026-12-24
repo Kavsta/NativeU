@@ -1,16 +1,24 @@
 // nxm2: SDL3 core subset for NativeU on Horizon: init, one fixed 1280x720 "window", properties, hints, errors,
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
+#include "nx/audio_ring.h"
+#include "nx/fake_hid.h"
+#include "runtime/pad_read_stats.h"
 #include "nx/hid_map.h"
+#include "runtime/thread_role.h"
 #include "nx/nx_platform.h"
+#include "nx/sdl_nx.h"
 
 #include <SDL3/SDL.h>
 #include <switch.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include "nx/pcm_level.h"
+
 #include <map>
 #include <mutex>
 #include <string>
@@ -38,9 +46,73 @@ const auto g_t0 = std::chrono::steady_clock::now();
 bool g_keys[SDL_SCANCODE_COUNT]{};
 }  // namespace
 
+// nxbest3 NWIIU_NX_AUDIO=1: audout output pump (default off: the stream stays inert, as before). 48 kHz s16 stereo,
+// three 1024-frame buffers (21.3 ms each, ~64 ms queued), on its own thread (role audio: core 2, priority 0x2B), paced
+// by audout buffer release: each released buffer is refilled from the ring at once, silence for what is missing.
 struct SDL_AudioStream {
-    int unused;
+    nwii::nx::audio::Ring ring{65536};  // nxaudio3: ~1365 ms, 256 KiB (was 8192 = 170 ms; adaptive pacing queues up to 800 ms)
+    std::atomic<float> gain{1.0f};
+    std::atomic<bool> running{false};
+    std::atomic<bool> pump_done{true};   // nxfix2: DestroyAudioStream waits for the pump to leave
+    std::atomic<uint64_t> buffers_played{0};
+    nwii::nx::pcm::Level level;          // best7 nxpcm: is the PCM sound or zeros
+    bool live{false};
 };
+namespace {
+constexpr uint32_t kOutFrames = 1024;
+constexpr uint32_t kOutBuffers = 3;
+void audio_pump(SDL_AudioStream* s) {
+    struct Done { SDL_AudioStream* s; ~Done() { s->pump_done.store(true, std::memory_order_release); } } done{s};
+    nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::audio);
+    constexpr size_t bytes = kOutFrames * 4;  // already 0x1000 aligned
+    AudioOutBuffer bufs[kOutBuffers]{};
+    for (uint32_t i = 0; i < kOutBuffers; ++i) {
+        void* mem = std::aligned_alloc(0x1000, bytes);
+        bufs[i].buffer = mem;
+        bufs[i].buffer_size = bytes;
+        bufs[i].data_size = bytes;
+        bufs[i].data_offset = 0;
+        s->ring.pop_fill(static_cast<int16_t*>(mem), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        armDCacheFlush(mem, bytes);
+        audoutAppendAudioOutBuffer(&bufs[i]);
+    }
+    while (s->running.load(std::memory_order_relaxed)) {
+        AudioOutBuffer* released = nullptr;
+        u32 count = 0;
+        if (R_FAILED(audoutWaitPlayFinish(&released, &count, 100'000'000ull)) || released == nullptr) continue;
+        s->ring.pop_fill(static_cast<int16_t*>(released->buffer), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        s->level.add(static_cast<const int16_t*>(released->buffer), kOutFrames * 2);
+        armDCacheFlush(released->buffer, bytes);
+        audoutAppendAudioOutBuffer(released);
+        s->buffers_played.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+SDL_AudioStream* g_audio_stream = nullptr;  // the pump's stream (static in SDL_OpenAudioDeviceStream)
+// nxaudio: the pump is a libnx Thread, not a std::thread. With std::thread(...).detach() the process hit
+// std::terminate (no active exception) ~15 ms after the pump started (Ryujinx, every NWIIU_NX_AUDIO=1 run since nxbest3;
+// the title never reached the first guest run). A libnx thread with an explicit stack, priority and core is also what
+// the devkitPro audout examples and SDL's Switch backend use.
+constexpr size_t kPumpStack = 64 * 1024;
+constexpr int kPumpPrio = 0x2B;
+Thread g_pump_thread{};
+bool g_pump_thread_open = false;
+void audio_pump_entry(void* arg) { audio_pump(static_cast<SDL_AudioStream*>(arg)); }
+}  // namespace
+
+bool nx_sdl_audio_line(char* out, unsigned n) {
+    SDL_AudioStream* s = g_audio_stream;
+    if (s == nullptr || !s->live) return false;
+    std::snprintf(out, n, "nxbest3: audout buffers=%llu underruns=%llu silent_ms=%llu concealed_ms=%llu dropped_ms=%llu queued_ms=%u"
+                  " pcm_loud=%llu/%llu pcm_peak=%d",
+                  static_cast<unsigned long long>(s->buffers_played.load()),
+                  static_cast<unsigned long long>(s->ring.underruns()),
+                  static_cast<unsigned long long>(s->ring.silent_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.concealed_frames() / 48),
+                  static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48,
+                  static_cast<unsigned long long>(s->level.loud.load()),
+                  static_cast<unsigned long long>(s->level.buffers.load()), s->level.take_peak());
+    return true;
+}
 
 extern "C" {
 
@@ -201,20 +273,78 @@ const bool* SDL_GetKeyboardState(int* numkeys) {
 SDL_Scancode SDL_GetScancodeFromName(const char*) { return SDL_SCANCODE_UNKNOWN; }
 bool SDL_CaptureMouse(bool) { return true; }
 
-// ---------------------------------------------------------------- audio (inert in M2)
-SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpec*, SDL_AudioStreamCallback, void*) {
+// ---------------------------------------------------------------- audio (inert unless NWIIU_NX_AUDIO=1)
+SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpec* spec, SDL_AudioStreamCallback, void*) {
     static SDL_AudioStream stream{};
+    const char* on = std::getenv("NWIIU_NX_AUDIO");
+    if (on == nullptr || on[0] != '1' || stream.live) return &stream;
+    if (spec != nullptr && (spec->freq != 48000 || spec->channels != 2 || spec->format != SDL_AUDIO_S16)) {
+        nwii::nx::log("nxbest3: audout needs 48 kHz s16 stereo (got %d Hz, %d ch): audio stays off", spec->freq,
+                      spec->channels);
+        return &stream;
+    }
+    Result rc = audoutInitialize();
+    if (R_SUCCEEDED(rc)) rc = audoutStartAudioOut();
+    nwii::nx::log("nxbest3: audout init rc=0x%x rate=%u channels=%u format=%d", rc, audoutGetSampleRate(),
+                  audoutGetChannelCount(), static_cast<int>(audoutGetPcmFormat()));
+    if (R_FAILED(rc)) return &stream;
+    {   // nxaudio2: underrun concealment (repeat recent audio instead of silence); NWIIU_NX_AUDIO_CONCEAL=0 turns it off
+        const char* cv = std::getenv("NWIIU_NX_AUDIO_CONCEAL");
+        stream.ring.set_conceal(cv == nullptr || cv[0] != '0');
+        nwii::nx::log("nxaudio2: underrun concealment %s", stream.ring.conceal() ? "on" : "off");
+    }
+    stream.running = true;
+    stream.pump_done = false;
+    rc = threadCreate(&g_pump_thread, audio_pump_entry, &stream, nullptr, kPumpStack, kPumpPrio, -2);
+    if (R_SUCCEEDED(rc)) {
+        g_pump_thread_open = true;
+        rc = threadStart(&g_pump_thread);
+    }
+    if (R_FAILED(rc)) {
+        nwii::nx::log("nxaudio: audout pump thread failed rc=0x%x: audio stays off", rc);
+        if (g_pump_thread_open) threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        stream.running = false;
+        stream.pump_done = true;
+        audoutStopAudioOut();
+        audoutExit();
+        return &stream;
+    }
+    g_audio_stream = &stream;
+    stream.live = true;
     return &stream;
 }
-void SDL_DestroyAudioStream(SDL_AudioStream*) {}
+void SDL_DestroyAudioStream(SDL_AudioStream* s) {
+    if (s == nullptr) return;
+    s->running = false;  // the pump ends at its next release (<= 100 ms); wait for it, bounded
+    for (int i = 0; i < 60 && !s->pump_done.load(std::memory_order_acquire); ++i) svcSleepThread(50'000'000ll);
+    if (g_pump_thread_open && s->pump_done.load(std::memory_order_acquire)) {
+        threadWaitForExit(&g_pump_thread);
+        threadClose(&g_pump_thread);
+        g_pump_thread_open = false;
+        audoutStopAudioOut();
+        audoutExit();
+        s->live = false;
+    }
+}
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
-bool SDL_PutAudioStreamData(SDL_AudioStream*, const void*, int) { return true; }
-int SDL_GetAudioStreamQueued(SDL_AudioStream*) { return 0; }
-float SDL_GetAudioStreamGain(SDL_AudioStream*) { return 1.0f; }
-bool SDL_SetAudioStreamGain(SDL_AudioStream*, float) { return true; }
+bool SDL_PutAudioStreamData(SDL_AudioStream* s, const void* data, int bytes) {
+    if (s != nullptr && s->live && data != nullptr && bytes > 0)
+        s->ring.push(static_cast<const int16_t*>(data), static_cast<uint32_t>(bytes) / 4);
+    return true;
+}
+// queued = the ring plus about two of the three audout buffers (the device's own queue)
+int SDL_GetAudioStreamQueued(SDL_AudioStream* s) {
+    return s != nullptr && s->live ? static_cast<int>((s->ring.queued() + 2 * kOutFrames) * 4) : 0;
+}
+float SDL_GetAudioStreamGain(SDL_AudioStream* s) { return s != nullptr ? s->gain.load() : 1.0f; }
+bool SDL_SetAudioStreamGain(SDL_AudioStream* s, float g) {
+    if (s != nullptr) s->gain = g;
+    return true;
+}
 bool SDL_SetAudioStreamFrequencyRatio(SDL_AudioStream*, float) { return true; }
 bool SDL_SetAudioStreamGetCallback(SDL_AudioStream*, SDL_AudioStreamCallback, void*) { return true; }
-const char* SDL_GetCurrentAudioDriver(void) { return "nx-null"; }
+const char* SDL_GetCurrentAudioDriver(void) { return std::getenv("NWIIU_NX_AUDIO") && std::getenv("NWIIU_NX_AUDIO")[0] == '1' ? "nx-audout" : "nx-null"; }
 
 }  // extern "C"
 
@@ -238,10 +368,19 @@ bool g_pad_ready = false;
 nwii::nx::SdlPadState g_pad_state;
 std::mutex g_pad_mutex;  // SDL_UpdateGamepads is called from the render and the fast pad threads
 
+nwii::nx::PadActivity g_pad_activity;      // under g_pad_mutex
+nwii::nx::FakeHidRoute g_fake_hid;         // nxinput: NWIIU_NX_FAKE_HID (test only)
+uint64_t g_fake_samples = 0;               // under g_pad_mutex
+nwii::nx::HidPad g_pad_first;              // the first sample with input (for the boot log)
+uint32_t g_pad_first_style = 0, g_pad_first_handheld = 0;
+
 void pad_init_once() {
     if (g_pad_ready) return;
+    // Player 1 + handheld (padInitializeDefault), every standard style: Pro Controller / handheld / Joy-Con pair /
+    // single left or right Joy-Con. Touch is initialised too (harmless; the GamePad touch screen has no source yet).
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&g_pad);
+    hidInitializeTouchScreen();
     g_pad_ready = true;
 }
 
@@ -291,7 +430,40 @@ void SDL_UpdateGamepads(void) {
     in.buttons = padGetButtons(&g_pad);
     const HidAnalogStickState l = padGetStickPos(&g_pad, 0), r = padGetStickPos(&g_pad, 1);
     in.lx = l.x; in.ly = l.y; in.rx = r.x; in.ry = r.y;
+    // nxinput: NWIIU_NX_FAKE_HID (test only, nx/fake_hid.h) ORs scripted HID bits in here, below SDL, so Ryujinx
+    // (no pad) exercises the same path a physical pad takes.
+    static const bool fake_on = [] {
+        const char* v = std::getenv("NWIIU_NX_FAKE_HID");
+        if (v == nullptr || *v == '\0') return false;
+        g_fake_hid.parse(v);
+        std::fprintf(stderr, "NX-FAKE-HID presses=%d segments=%d rejected=%d value=%s\n", g_fake_hid.presses,
+                     g_fake_hid.segs, g_fake_hid.rejected, v);
+        if (g_fake_hid.segs > 1) {
+            nwii::runtime::pad_stats::file_event_hook().store(+[](const char* path) {
+                std::lock_guard<std::mutex> lock(g_pad_mutex);
+                const uint64_t now = g_fake_hid.swap_clock
+                    ? nwii::runtime::pad_stats::counters().swap.load(std::memory_order_relaxed)
+                    : armTicksToNs(armGetSystemTick()) / 1000000ull;
+                if (g_fake_hid.on_file(path, now))
+                    std::fprintf(stderr, "NX-FAKE-HID segment=%d file=%s\n", g_fake_hid.active, path);
+            });
+        }
+        return g_fake_hid.presses > 0;
+    }();
+    if (fake_on) {
+        const uint64_t now = g_fake_hid.swap_clock
+            ? nwii::runtime::pad_stats::counters().swap.load(std::memory_order_relaxed)
+            : armTicksToNs(armGetSystemTick()) / 1000000ull;
+        const uint64_t fake = g_fake_hid.buttons_at(now);
+        if (fake != 0) ++g_fake_samples;
+        in.buttons |= fake;
+    }
     g_pad_state = nwii::nx::map_hid_to_sdl(in);
+    if (g_pad_activity.step(in)) {
+        g_pad_first = in;
+        g_pad_first_style = padGetStyleSet(&g_pad);
+        g_pad_first_handheld = padIsHandheld(&g_pad) ? 1u : 0u;
+    }
 }
 Sint16 SDL_GetGamepadAxis(SDL_Gamepad*, SDL_GamepadAxis axis) {
     std::lock_guard<std::mutex> lock(g_pad_mutex);
@@ -307,10 +479,26 @@ bool SDL_GetGamepadButton(SDL_Gamepad*, SDL_GamepadButton button) {
     }
     return false;
 }
-SDL_GamepadAxis SDL_GetGamepadAxisFromString(const char*) { return SDL_GAMEPAD_AXIS_INVALID; }
-SDL_GamepadButton SDL_GetGamepadButtonFromString(const char*) { return SDL_GAMEPAD_BUTTON_INVALID; }
-const char* SDL_GetGamepadStringForAxis(SDL_GamepadAxis) { return nullptr; }
-const char* SDL_GetGamepadStringForButton(SDL_GamepadButton) { return nullptr; }
+// nxslow: real names. The input bindings resolve their defaults ("start", "dpup", "+lefttrigger", "-leftx" ...)
+// through these; returning INVALID left only A/B/X/Y bound on the Switch (no d-pad, +/-, L/R, ZL/ZR, sticks).
+SDL_GamepadAxis SDL_GetGamepadAxisFromString(const char* name) {
+    const int i = nwii::nx::pad_axis_from_name(name);
+    return i < 0 ? SDL_GAMEPAD_AXIS_INVALID : kAxisOrder[i];
+}
+SDL_GamepadButton SDL_GetGamepadButtonFromString(const char* name) {
+    const int i = nwii::nx::pad_button_from_name(name);
+    return i < 0 ? SDL_GAMEPAD_BUTTON_INVALID : kButtonOrder[i];
+}
+const char* SDL_GetGamepadStringForAxis(SDL_GamepadAxis axis) {
+    for (int i = 0; i < int(nwii::nx::PadAxis::Count); ++i)
+        if (kAxisOrder[i] == axis) return nwii::nx::kPadAxisNames[i];
+    return nullptr;
+}
+const char* SDL_GetGamepadStringForButton(SDL_GamepadButton button) {
+    for (int i = 0; i < int(nwii::nx::PadButton::Count); ++i)
+        if (kButtonOrder[i] == button) return nwii::nx::kPadButtonNames[i];
+    return nullptr;
+}
 const char* SDL_GetGamepadName(SDL_Gamepad*) { return "Switch HID pad"; }
 const char* SDL_GetGamepadNameForID(SDL_JoystickID) { return "Switch HID pad"; }
 SDL_GUID SDL_GetGamepadGUIDForID(SDL_JoystickID) { return SDL_GUID{}; }
@@ -319,3 +507,18 @@ void SDL_GUIDToString(SDL_GUID, char* out, int cb) {
 }
 
 }  // extern "C"
+
+NxPadActivity nx_sdl_pad_activity() {
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    NxPadActivity a;
+    a.samples = g_pad_activity.samples;
+    a.changes = g_pad_activity.changes;
+    a.buttons = g_pad_activity.last_buttons;
+    a.seen = g_pad_activity.seen_input;
+    a.first_buttons = g_pad_first.buttons & 0xFFFFull;
+    a.first_lx = g_pad_first.lx; a.first_ly = g_pad_first.ly;
+    a.first_style = g_pad_first_style;
+    a.first_handheld = g_pad_first_handheld != 0;
+    a.fake_samples = g_fake_samples;
+    return a;
+}

@@ -1,5 +1,7 @@
 #include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/zcache.h"
+#include "runtime/nxpak.h"
 
 #include <zdict.h>
 #include <zstd.h>
@@ -217,7 +219,7 @@ bool write_atomic(const std::filesystem::path& p, const std::vector<uint8_t>& by
         }
     }
     if (ok) {
-        std::filesystem::rename(tmp, p, ec);
+        ::nwii::runtime::fsx::replace(tmp, p, ec);
         ok = !ec;
     }
     if (!ok) std::filesystem::remove(tmp, ec);
@@ -227,7 +229,8 @@ bool write_atomic(const std::filesystem::path& p, const std::vector<uint8_t>& by
 bool read_entry(const std::filesystem::path& cache_dir, const std::filesystem::path& file,
                 std::vector<uint8_t>& out) {
     std::vector<uint8_t> bytes;
-    if (!read_all(file, bytes)) return false;
+    // nxpak (shaders.nxpak next to the cache dir): shipped read-only set first, loose files are the fallback.
+    if (!nxpak::read_path(file, bytes) && !read_all(file, bytes)) return false;
     if (!is_packed(bytes)) {
         out = std::move(bytes);
         return true;
@@ -273,7 +276,7 @@ PackStats pack_tree(const std::filesystem::path& dir, int level, bool unpack, un
     PackStats total;
     std::mutex mu;
     std::atomic<size_t> next{0};
-    if (threads == 0) threads = std::max(1u, std::thread::hardware_concurrency());
+    if (threads == 0) threads = ::nwii::runtime::threadrole::host_cores();  // nxslow: 0 on the Switch
     const auto worker = [&] {
         PackStats s;
         for (size_t i; (i = next.fetch_add(1)) < files.size();) {

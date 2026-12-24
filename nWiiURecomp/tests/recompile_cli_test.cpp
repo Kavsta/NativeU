@@ -20,8 +20,10 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
+    "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+    "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
@@ -280,6 +282,66 @@ int main() {
                                         "batch-accounting=on lean-guard=on\n") !=
                               std::string::npos,
                       "--lean-guard reported: " + lean_out);
+        // pinregs --pinned-args: reported only when on; needs the three
+        // flavour options (the generator refuses it otherwise).
+        const auto [pin_code, pin_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args"},
+            temp.path() / "pinned");
+        test::require(pin_code == 0 &&
+                          pin_out.find("lean-guard=on pinned-args=on\n") !=
+                              std::string::npos &&
+                          lean_out.find("pinned-args") == std::string::npos,
+                      "--pinned-args reported: " + pin_out);
+        // nxpc2 --lean-pc2: reported only when on (implies --lean-pc); the
+        // registry names it for the NX boot log; off = the lean-pc bytes.
+        const auto [pc2_code, pc2_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--fast-guard",
+             "--lean-pc", "--lean-pc2"},
+            temp.path() / "pc2");
+        const auto [pc1_code, pc1_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--fast-guard",
+             "--lean-pc", "--no-lean-pc2"},
+            temp.path() / "pc1");
+        test::require(pc2_code == 0 && pc1_code == 0 &&
+                          pc2_out.find(" lean-pc=on lean-pc2=on") != std::string::npos &&
+                          pc1_out.find("lean-pc2") == std::string::npos,
+                      "--lean-pc2 reported: " + pc2_out);
+        {
+            std::ifstream reg(temp.path() / "pc2" / "registry.cpp");
+            const std::string text{std::istreambuf_iterator<char>(reg), {}};
+            std::ifstream reg1(temp.path() / "pc1" / "registry.cpp");
+            const std::string text1{std::istreambuf_iterator<char>(reg1), {}};
+            test::require(text.find("nwiiu_export_codegen() { return \"lean_pc2\"; }") != std::string::npos &&
+                              text1.find("nwiiu_export_codegen") == std::string::npos,
+                          "registry names lean_pc2 only when on");
+        }
+        const auto [pin_bad_code, pin_bad_out] = run(
+            fixture_profile, {"--chain-blocks", "--pinned-args"},
+            temp.path() / "pinned-bad");
+        test::require(pin_bad_code != 0,
+                      "--pinned-args alone is refused: " + pin_bad_out);
+        // nxfault --fault-access: reported only when on; needs --pinned-args.
+        const auto [fa_code, fa_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access"},
+            temp.path() / "fault");
+        test::require(fa_code == 0 &&
+                          fa_out.find("pinned-args=on fault-access=on\n") !=
+                              std::string::npos &&
+                          pin_out.find("fault-access") == std::string::npos,
+                      "--fault-access reported: " + fa_out);
+        const auto [fa_bad_code, fa_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--fault-access"},
+            temp.path() / "fault-bad");
+        test::require(fa_bad_code != 0,
+                      "--fault-access without --pinned-args is refused: " + fa_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =
@@ -295,6 +357,161 @@ int main() {
         test::require(tree_bytes(temp.path() / "lean-no") ==
                           tree_bytes(by_flags),
                       "--no-lean-guard generates the unflagged bytes");
+
+        // hotcold --hot-layout: only program.cmake changes (the shard objects
+        // get NWII_HOT_LAYOUT=1); the profile key and --no-hot-layout follow
+        // the override rules.
+        {
+            const auto hl = temp.path() / "hot-layout";
+            const auto [hl_code, hl_out] =
+                run(fixture_profile, {"--chain-blocks", "--batch-accounting", "--hot-layout"}, hl);
+            test::require(hl_code == 0 &&
+                              hl_out.find("batch-accounting=on hot-layout=on\n") != std::string::npos,
+                          "--hot-layout reported: " + hl_out);
+            auto hl_tree = tree_bytes(hl);
+            auto plain_tree = tree_bytes(by_flags);
+            const std::string hl_cmake = hl_tree.at("program.cmake");
+            test::require(hl_cmake == plain_tree.at("program.cmake") +
+                                          "target_compile_definitions(wwhd-recompiled PRIVATE "
+                                          "NWII_HOT_LAYOUT=1)\n",
+                          "--hot-layout adds one compile definition for the shard objects");
+            hl_tree.erase("program.cmake");
+            plain_tree.erase("program.cmake");
+            test::require(hl_tree == plain_tree, "--hot-layout leaves every generated source alone");
+            nwiiu::analyzer::GameConfig hl_profile = chained_profile;
+            hl_profile.generator_hot_layout = true;
+            const auto [hp_code, hp_out] = run(hl_profile, {}, temp.path() / "hl-profile");
+            test::require(hp_code == 0 && tree_bytes(temp.path() / "hl-profile") == tree_bytes(hl),
+                          "profile hot_layout generates the flag's bytes");
+            const auto [hn_code, hn_out] =
+                run(hl_profile, {"--no-hot-layout"}, temp.path() / "hl-no");
+            test::require(hn_code == 0 && hn_out.find("hot-layout") == std::string::npos &&
+                              tree_bytes(temp.path() / "hl-no") == tree_bytes(by_flags),
+                          "--no-hot-layout overrides the profile back to the unflagged bytes");
+        }
+        // hotcold --hot-order: the listed order, reduced to recompiled block
+        // starts (first mention wins), as Mach-O and ELF symbol lists; the
+        // listed blocks carry NWII_HOT_BLOCK and program.cmake wires the
+        // Mach-O order file. The fixture's blocks are 02000000..02000014.
+        {
+            const auto list = temp.path() / "hot.txt";
+            {
+                std::ofstream out(list);
+                out << "# profile order\n0200000C 91\n02000000 7\n0200000C 3\n"
+                       "02000002 1\n0FFFFFF0 5\n02000014\n";
+            }
+            const std::string list_argument = list.string();
+            const auto ho = temp.path() / "hot-order";
+            const auto [ho_code, ho_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", list_argument}, ho);
+            test::require(ho_code == 0 && ho_out.find(" hot-order=3/6\n") != std::string::npos,
+                          "--hot-order reports blocks kept / PCs listed: " + ho_out);
+            const auto ho_tree = tree_bytes(ho);
+            test::require(ho_tree.at("hot_order.txt") ==
+                              "_recomp_0200000C\n_recomp_02000000\n_recomp_02000014\n",
+                          "Mach-O order file: listed order, blocks only, no repeats: " +
+                              ho_tree.at("hot_order.txt"));
+            test::require(ho_tree.at("hot_order.elf.txt") ==
+                              "recomp_0200000C\nrecomp_02000000\nrecomp_02000014\n",
+                          "ELF symbol list in the same order");
+            const std::string& cmake = ho_tree.at("program.cmake");
+            test::require(cmake.find("LINKER:-order_file,${CMAKE_CURRENT_LIST_DIR}/hot_order.txt") !=
+                                  std::string::npos &&
+                              cmake.find("if(APPLE)") != std::string::npos &&
+                              cmake.find("NWII_HOT_LAYOUT") == std::string::npos,
+                          "program.cmake links with the order file on Apple only");
+            const std::string& shard = ho_tree.at("block_0000.cpp");
+            size_t marks = 0;
+            for (size_t at = shard.find("NWII_HOT_BLOCK void recomp_"); at != std::string::npos;
+                 at = shard.find("NWII_HOT_BLOCK void recomp_", at + 1))
+                ++marks;
+            test::require(marks == 3 &&
+                              shard.find("extern \"C\" NWII_HOT_BLOCK void recomp_0200000C(") !=
+                                  std::string::npos &&
+                              shard.find("extern \"C\" void recomp_02000004(") != std::string::npos &&
+                              shard.find("#include \"runtime/hot_layout.h\"") != std::string::npos,
+                          "exactly the listed blocks carry NWII_HOT_BLOCK");
+            const auto none = temp.path() / "hot-none.txt";
+            {
+                std::ofstream out(none);
+                out << "0FFFFFF0\n";
+            }
+            const std::string none_argument = none.string();
+            const auto [hz_code, hz_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", none_argument},
+                    temp.path() / "hot-zero");
+            test::require(hz_code == 0 && hz_out.find(" hot-order=0/1\n") != std::string::npos &&
+                              tree_bytes(temp.path() / "hot-zero") == tree_bytes(by_flags),
+                          "a list without recompiled blocks leaves the output unchanged");
+            // nxcode --hot-tiers: the third column picks the mark (tiers 0/1
+            // NWII_HOT_BLOCK, 2+ NWII_WARM_BLOCK) and hot_sections.ld lists
+            // tiers 0/1 in file order; tier 2 stays out of it. Without the
+            // flag the same file gives the untiered hotcold output.
+            const auto tiered = temp.path() / "hot-tiers.txt";
+            {
+                std::ofstream out(tiered);
+                out << "# PC ppm tier\n02000014 500000 0\n0FFFFFF0 1 0\n02000000 300000 1\n"
+                       "0200000C 10 2\n02000014 9 2\n";
+            }
+            const std::string tiered_argument = tiered.string();
+            const auto ht = temp.path() / "hot-tiered";
+            const auto [ht_code, ht_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", tiered_argument,
+                     "--hot-tiers"},
+                    ht);
+            test::require(ht_code == 0 &&
+                              ht_out.find(" hot-order=3/5 hot-tiers=on\n") != std::string::npos,
+                          "--hot-tiers reported: " + ht_out);
+            const auto ht_tree = tree_bytes(ht);
+            test::require(ht_tree.at("hot_sections.ld") ==
+                              "  *(SORT_BY_NAME(.text.hot.nwii_t0_*))\n"
+                              "  *(SORT_BY_NAME(.text.hot.nwii_t1_*))\n",
+                          "hot_sections.ld = one sorted statement per tier: " +
+                              ht_tree.at("hot_sections.ld"));
+            test::require(ht_tree.at("hot_order.elf.txt") ==
+                              "recomp_02000014\nrecomp_02000000\nrecomp_0200000C\n",
+                          "ELF order keeps every tier");
+            const std::string& tshard = ht_tree.at("block_0000.cpp");
+            test::require(
+                tshard.find("extern \"C\" NWII_HOT_BLOCK void nwii_t0_recomp_02000014(") != std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_02000014, nwii_t0_recomp_02000014)") !=
+                        std::string::npos &&
+                    tshard.find("extern \"C\" NWII_HOT_BLOCK void nwii_t1_recomp_02000000(") !=
+                        std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_02000000, nwii_t1_recomp_02000000)") !=
+                        std::string::npos &&
+                    tshard.find("NWII_TIER_ALIAS(recomp_0200000C") == std::string::npos &&
+                    tshard.find("extern \"C\" NWII_WARM_BLOCK void recomp_0200000C(") !=
+                        std::string::npos &&
+                    tshard.find("extern \"C\" void recomp_02000004(") != std::string::npos,
+                "tiers 0/1 hot, tier 2 warm, unlisted plain");
+            const auto [hu_code, hu_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--batch-accounting", "--hot-order", tiered_argument},
+                    temp.path() / "hot-untiered");
+            const auto hu_tree = tree_bytes(temp.path() / "hot-untiered");
+            test::require(hu_code == 0 && hu_tree.count("hot_sections.ld") == 0 &&
+                              hu_tree.at("block_0000.cpp").find("NWII_WARM_BLOCK") ==
+                                  std::string::npos,
+                          "without --hot-tiers the tier column is ignored");
+            const auto bad = temp.path() / "hot-bad.txt";
+            {
+                std::ofstream out(bad);
+                out << "02000000\n";
+            }
+            const std::string bad_argument = bad.string();
+            const auto [hb_code, hb_out] =
+                run(fixture_profile,
+                    {"--chain-blocks", "--hot-order", bad_argument, "--hot-tiers"},
+                    temp.path() / "hot-bad");
+            test::require(hb_code != 0, "--hot-tiers refuses a list without the tier column");
+            const auto [hn2_code, hn2_out] =
+                run(fixture_profile, {"--chain-blocks", "--hot-tiers"}, temp.path() / "hot-noorder");
+            test::require(hn2_code != 0, "--hot-tiers needs --hot-order");
+        }
 
         // wwhd2 --interpreter-only: reported, no shard emitted, the rest of
         // the project (runner, registry, module, program.cmake) is.

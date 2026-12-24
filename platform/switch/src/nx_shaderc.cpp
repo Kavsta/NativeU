@@ -1,15 +1,19 @@
+#include "nx/title_paths.h"
 #include "nx/paths.h"
 // nxm2: shaderc stand-in for Horizon (see include/shaderc/shaderc.hpp): GLSL -> offline-built SPIR-V by name.
 #include <shaderc/shaderc.hpp>
 
 #include "nx/code_hash.h"
 #include "nx/nx_platform.h"
+#include "runtime/nxpak.h"
 
 #include <sys/stat.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <vector>
 #include <mutex>
 #include <set>
 #include <string>
@@ -35,7 +39,19 @@ SpvCompilationResult Compiler::CompileGlslToSpv(const std::string& source, shade
     char hex[17];
     nwii::nx::hex16(key, hex);
     const char* dir = std::getenv("NWIIU_NX_SPV_DIR");
-    const std::string path = std::string(dir && dir[0] ? dir : NX_GAME_ROOT "/spv") + "/" + hex + ".spv";
+    const std::string path = (dir && dir[0] ? std::string(dir) : nwii::nx::title::path("spv")) + "/" + hex + ".spv";
+    // nxcpak: spare SPIR-V packed into shaders.nxpak (key spv/<hex>.spv) -> no per-shader SD open; loose file fallback.
+    {
+        // the renderer opened the pack (nxpak::init_for(dksh dir)) before any shader is compiled; no pack -> loose
+        std::vector<uint8_t> bytes;
+        if (nwii::runtime::nxpak::read_path(path, bytes) && !bytes.empty() && bytes.size() % 4 == 0) {
+            r.words_.resize(bytes.size() / 4);
+            std::memcpy(r.words_.data(), bytes.data(), bytes.size());
+            r.status_ = shaderc_compilation_status_success;
+            ++g_hits;
+            return r;
+        }
+    }
     if (FILE* f = std::fopen(path.c_str(), "rb")) {
         std::fseek(f, 0, SEEK_END);
         const long size = std::ftell(f);

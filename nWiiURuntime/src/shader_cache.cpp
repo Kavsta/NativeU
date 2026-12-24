@@ -1,7 +1,9 @@
 #include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
 #include "runtime/zcache.h"
+#include "runtime/nxpak.h"
 #include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
@@ -144,7 +146,7 @@ bool write_file_atomic(const std::filesystem::path& p,
         }
     }
     if (ok) {
-        std::filesystem::rename(tmp, p, ec);
+        ::nwii::runtime::fsx::replace(tmp, p, ec);
         ok = !ec;
     }
     if (!ok) {
@@ -205,8 +207,9 @@ const char* unreadable_source_reason(uint32_t magic, const ShaderKey& key,
 }
 
 unsigned default_threads() {
+    // nxslow: host_cores(), not hardware_concurrency() (0 on the Switch: "auto" meant one thread there)
     return prewarm_thread_count(std::getenv("NWIIU_SHADER_PREWARM_THREADS"),
-                                std::thread::hardware_concurrency());
+                                ::nwii::runtime::threadrole::host_cores());
 }
 
 std::vector<uint8_t> record_bytes(const PipelineRecord& r) {
@@ -1007,7 +1010,7 @@ size_t PageInJournal::prune(const std::vector<std::string>& gone) {
         const bool ok = std::fflush(f) == 0;
         std::fclose(f);
         std::error_code ec;
-        if (ok) std::filesystem::rename(tmp, file_, ec);
+        if (ok) ::nwii::runtime::fsx::replace(tmp, file_, ec);
         if (!ok || ec) std::filesystem::remove(tmp, ec);
     }
     cut_line_ = false;
@@ -1062,7 +1065,14 @@ void ShaderDiskCache::record_hit(const char* sub, const ShaderKey& key, const ch
 }
 
 ShaderDiskCache::ShaderDiskCache(std::filesystem::path dir)
-    : dir_(std::move(dir)) {}
+    : dir_(std::move(dir)) {
+    nxpak::init_for(dir_);
+}
+
+// A shipped entry in shaders.nxpak counts as present (nxpak.h); otherwise the loose file.
+static bool entry_exists(const std::filesystem::path& file) {
+    return nxpak::has_path(file) || std::filesystem::exists(file);
+}
 
 // Entry files may be NWZ1 containers (zcache.h); reads decode both forms, writes
 // compress when NWIIU_SHADER_CACHE_ZSTD=1. An undecodable container reads as a
@@ -1086,7 +1096,7 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
     const auto file = path("tr", key, ".nwtr");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
-    if (std::filesystem::exists(file)) {
+    if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kTrMagic, key, bytes, payload) &&
             deserialize_translation(payload, out)) {
@@ -1122,7 +1132,7 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
     const auto file = path("st", key, ".nwst");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
-    if (std::filesystem::exists(file)) {
+    if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
             deserialize_stage(payload, out)) {
@@ -1152,11 +1162,11 @@ bool ShaderDiskCache::store_stage(const ShaderKey& key, const LatteStage& s) {
 }
 
 bool ShaderDiskCache::has_translation(const ShaderKey& key) const {
-    return std::filesystem::exists(path("tr", key, ".nwtr"));
+    return entry_exists(path("tr", key, ".nwtr"));
 }
 
 bool ShaderDiskCache::has_stage(const ShaderKey& key) const {
-    return std::filesystem::exists(path("st", key, ".nwst"));
+    return entry_exists(path("st", key, ".nwst"));
 }
 
 CacheStats ShaderDiskCache::stage_stats() const {
@@ -1165,7 +1175,7 @@ CacheStats ShaderDiskCache::stage_stats() const {
 }
 
 bool ShaderDiskCache::has_source(const ShaderKey& key) const {
-    return std::filesystem::exists(path("src", key, ".nwsrc"));
+    return entry_exists(path("src", key, ".nwsrc"));
 }
 
 bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) {
@@ -1179,7 +1189,7 @@ bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) 
 }
 
 bool ShaderDiskCache::has_source_cube(const ShaderKey& key) const {
-    return std::filesystem::exists(path("src", key, ".nwcm"));
+    return entry_exists(path("src", key, ".nwcm"));
 }
 
 bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
@@ -1407,12 +1417,16 @@ size_t PipelineJournal::known() const {
 
 PrewarmJob::PrewarmJob(std::function<PrewarmResult()> fn)
     : thread_([this, fn = std::move(fn)] {
+          // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
+          ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn();
           done_.store(true, std::memory_order_release);
       }) {}
 
 PrewarmJob::PrewarmJob(std::function<PrewarmResult(const std::atomic<bool>*)> fn)
     : thread_([this, fn = std::move(fn)] {
+          // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
+          ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn(&cancel_);
           done_.store(true, std::memory_order_release);
       }) {}
@@ -1955,7 +1969,16 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const auto worker = [&] {
         const bool was_replay = progress::t_replay_thread;
         progress::t_replay_thread = true;
+        // nxslow: while the renderer holds the start behind the card (guest not running) the pool may use every
+        // core (Role::loader); once the hold ends each thread drops back to a worker before its next record.
+        bool loader = false;
         for (;;) {
+            const bool want_loader = prewarm_loader_.load(std::memory_order_acquire);
+            if (want_loader != loader) {
+                ::nwii::runtime::threadrole::apply(want_loader ? ::nwii::runtime::threadrole::Role::loader
+                                                               : ::nwii::runtime::threadrole::Role::worker);
+                loader = want_loader;
+            }
             const size_t i = next.fetch_add(1);
             if (i >= records.size()) {
                 progress::t_replay_thread = was_replay;

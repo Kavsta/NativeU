@@ -1064,6 +1064,50 @@ void test_final_mix_capture_interleaves_guest_stereo() {
                   "Q15 television volume scales signed samples");
 }
 
+// best5d regression (HW 12-23 Yoshi 5c: title A press -> "invalid AX voice" at address 0): AX voice calls with a
+// NULL voice return 0 and do not stop the guest; real voices keep working; a bogus non-NULL voice still faults.
+void test_ax_null_voice_calls_are_ignored() {
+    constexpr uint32_t acquire = 0xC0001040, set_state = 0xC0001044, loop_count = 0xC0001048,
+                       free_voice = 0xC000104C, set_ve = 0xC0001050, count = 0xC0001054;
+    auto image = make_image();
+    image.memory.map(0x01000000, 0x20000, {true, true, false});
+    image.imports.emplace(acquire, nwii::runtime::ImportTarget{"snd_core", "AXAcquireVoiceEx"});
+    image.imports.emplace(set_state, nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceState"});
+    image.imports.emplace(loop_count, nwii::runtime::ImportTarget{"snd_core", "AXGetVoiceLoopCount"});
+    image.imports.emplace(free_voice, nwii::runtime::ImportTarget{"snd_core", "AXFreeVoice"});
+    image.imports.emplace(set_ve, nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceVe"});
+    image.imports.emplace(count, nwii::runtime::ImportTarget{"snd_core", "AXGetNumVoices"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    const auto call = [&](uint32_t function, std::initializer_list<uint32_t> arguments, StopCategory* out = nullptr) {
+        std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+        std::copy(arguments.begin(), arguments.end(), cpu.gpr.begin() + 3);
+        cpu.pc = function;
+        const auto stop = executor.run(cpu, cpu.instruction_count + 1);
+        if (out) *out = stop.category;
+        else test::require(stop.category == StopCategory::instruction_budget, "AX call returns");
+        return cpu.gpr[3];
+    };
+    test::require(call(set_state, {0, 0}) == 0 && call(loop_count, {0}) == 0 && call(free_voice, {0}) == 0 &&
+                      call(set_ve, {0, kData}) == 0,
+                  "AX voice calls on a NULL voice return 0 without stopping");
+    test::require(cafe.ax_null_voice_calls() == 4, "NULL voice calls are counted");
+    const uint32_t voice = call(acquire, {31, 0, 0});
+    test::require(voice != 0, "a real voice still comes back");
+    call(set_state, {voice, 1});
+    test::require(call(count, {}) == 1, "the real voice plays");
+    StopCategory bogus{};
+    call(set_state, {voice + 4, 1}, &bogus);
+    test::require(bogus != StopCategory::instruction_budget, "a non-NULL invalid voice still faults");
+    test::require(CafeRuntime::is_ax_voice_call("AXSetVoiceState") && CafeRuntime::is_ax_voice_call("AXFreeVoice") &&
+                      !CafeRuntime::is_ax_voice_call("AXAcquireVoiceEx") &&
+                      !CafeRuntime::is_ax_voice_call("AXGetNumVoices"),
+                  "voice-call classification");
+}
+
 void test_ax_voice_mixes_pcm16_into_final_output() {
     for (bool bulk : {false, true}) {
     constexpr uint32_t acquire = 0xC0001040;
@@ -1238,6 +1282,93 @@ void test_ax_streaming_loop_preserves_current_buffer() {
     }
 }
 
+
+// nxbest3 NWIIU_AX_SILENT: a silent frame moves every voice exactly as the mix does (current offset, playing flag,
+// loop count, written to the guest voice block), for PCM16, PCM8 and ADPCM, looping and one-shot, across a
+// queued stream handoff; and no host frame is produced.
+void test_ax_silent_advances_like_mix() {
+    test::require(CafeRuntime::audio_silent_from_env("1", nullptr) && CafeRuntime::audio_silent_from_env(nullptr, "1") &&
+                      !CafeRuntime::audio_silent_from_env("0", "1") && !CafeRuntime::audio_silent_from_env(nullptr, nullptr) &&
+                      !CafeRuntime::audio_silent_from_env(nullptr, "0"),
+                  "NWIIU_AX_SILENT wins, else NWIIU_MUTE=1");
+    for (uint16_t format : {uint16_t{10}, uint16_t{25}, uint16_t{0}}) {
+        for (uint16_t looping : {uint16_t{1}, uint16_t{0}}) {
+            struct World {
+                ExecutionImage image = make_image();
+                std::unique_ptr<CafeRuntime> cafe;
+                std::unique_ptr<Executor> executor;
+                CPUContext cpu;
+                uint32_t voice{};
+            };
+            constexpr uint32_t a = kData + 0x1000, b = kData + 0x2000, api = 0xC0001100;
+            const char* names[] = {"AXAcquireVoiceEx", "AXSetVoiceOffsets", "AXSetVoiceDeviceMix", "AXSetVoiceVe",
+                                   "AXSetVoiceState", "AXSetVoiceLoopOffsetEx", "AXGetVoiceLoopCount"};
+            const auto call = [&](World& w, uint32_t index, std::initializer_list<uint32_t> arguments) {
+                std::fill(w.cpu.gpr.begin() + 3, w.cpu.gpr.end(), 0);
+                std::copy(arguments.begin(), arguments.end(), w.cpu.gpr.begin() + 3);
+                w.cpu.pc = api + index * 4;
+                const auto stop = w.executor->run(w.cpu, w.cpu.instruction_count + 1);
+                test::require(stop.category == StopCategory::instruction_budget, "silent AX API returns");
+                return w.cpu.gpr[3];
+            };
+            const auto make = [&](World& w, bool silent) {
+                w.image.memory.map(0x01000000, 0x20000, {true, true, false});
+                w.image.memory.map(a, 0x2000, {true, true, false});
+                for (uint32_t i = 0; i < std::size(names); ++i)
+                    w.image.imports.emplace(api + i * 4, nwii::runtime::ImportTarget{"snd_core", names[i]});
+                w.cafe = std::make_unique<CafeRuntime>(w.image);
+                w.cafe->set_audio_silent(silent);
+                w.executor = std::make_unique<Executor>(w.image);
+                w.cafe->register_imports(*w.executor);
+                w.cpu.lr = kReturn;
+                for (uint32_t i = 0; i < 0x800; ++i) {
+                    w.image.memory.write8(a + i, static_cast<uint8_t>(i * 7), 0);
+                    w.image.memory.write8(b + i, static_cast<uint8_t>(i * 3), 0);
+                }
+                const uint32_t start = format == 0 ? 2 : 0, end = format == 0 ? 447 : 391;
+                constexpr uint32_t offsets = kData, mix = kData + 0x40, ve = kData + 0xB0;
+                w.image.memory.write16(offsets, format, 0);
+                w.image.memory.write16(offsets + 2, looping, 0);
+                w.image.memory.write32(offsets + 4, start, 0);
+                w.image.memory.write32(offsets + 8, end, 0);
+                w.image.memory.write32(offsets + 12, start, 0);
+                w.image.memory.write32(offsets + 16, a, 0);
+                w.image.memory.write16(mix, 0x8000, 0);
+                w.image.memory.write16(ve, 0x8000, 0);
+                w.image.memory.write16(ve + 2, static_cast<uint16_t>(-3), 0);
+                w.voice = call(w, 0, {31, 0, 0});
+                call(w, 1, {w.voice, offsets});
+                call(w, 2, {w.voice, 0, 0, mix});
+                call(w, 3, {w.voice, ve});
+                call(w, 4, {w.voice, 1});
+            };
+            World mixed, silent;
+            make(mixed, false);
+            make(silent, true);
+            for (int frame = 0; frame < 9; ++frame) {
+                if (frame == 1) {
+                    call(mixed, 5, {mixed.voice, format == 0 ? 2u : 0u, b});
+                    call(silent, 5, {silent.voice, format == 0 ? 2u : 0u, b});
+                }
+                for (World* w : {&mixed, &silent}) {
+                    w->cafe->prepare_audio_frame(0x0101D000);
+                    w->cafe->capture_audio_frame(0x0101D000);
+                }
+                std::array<int16_t, CafeRuntime::kAudioFrameSamples> out{};
+                test::require(mixed.cafe->pop_audio_frame(out) && !silent.cafe->pop_audio_frame(out),
+                              "the mix produces a host frame, silent mode none");
+                test::require(mixed.image.memory.read32(mixed.voice + 4, 0) == silent.image.memory.read32(silent.voice + 4, 0) &&
+                                  mixed.image.memory.read32(mixed.voice + 0x40, 0) ==
+                                      silent.image.memory.read32(silent.voice + 0x40, 0) &&
+                                  call(mixed, 6, {mixed.voice}) == call(silent, 6, {silent.voice}),
+                              "silent AX frame: same offset, playing flag and loop count as the mix");
+            }
+            test::require(silent.cafe->audio_silent_frames() == 9, "nine silent frames counted");
+            if (looping == 0)
+                test::require(silent.image.memory.read32(silent.voice + 4, 0) == 0, "a one-shot voice stops in silent mode");
+        }
+    }
+}
 } // namespace
 
 // wwhd8: NWIIU_PAD_SCRIPT "LS:<x>:<y>" lines drive the VPAD left stick (the
@@ -1340,5 +1471,7 @@ int main(int argc, char** argv) {
     test_vpad_stick_normalization();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();
+    test_ax_null_voice_calls_are_ignored();
     test_ax_streaming_loop_preserves_current_buffer();
+    test_ax_silent_advances_like_mix();
 }

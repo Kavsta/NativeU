@@ -51,10 +51,14 @@ if(Python3_Interpreter_FOUND)
     endif()
     add_test(NAME run_log_tools_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
+    add_test(NAME wiiu_hot_order_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_hot_order_test.py")
     add_test(NAME pm_shadergate_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
     add_test(NAME run_health_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_health_test.py")
+    add_test(NAME taskwait_find_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/taskwait_find_test.py")
     add_test(NAME pm_harvest_pipelines_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
     add_test(NAME wiiu_build_test

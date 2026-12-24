@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/call_queue.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_olv.h"
 #include "runtime/cafe_nfp.h"
@@ -9,6 +10,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/native_hooks.h"
+#include "runtime/state_archive.h"
 
 #include <array>
 #include <cstdint>
@@ -110,6 +112,12 @@ public:
     // External callback with two arguments (r3, r4), e.g. padscore connect
     // callbacks (channel, reason).
     void queue_callback_args(uint32_t function, uint32_t r3, uint32_t r4);
+    // External callback with four arguments (r3..r6), e.g. FS*Async
+    // completion callbacks (client, block, status, context).
+    void queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
+                              uint32_t r5, uint32_t r6);
+    // nxaudio3: AX frames queued but not begun yet (pending begin-stage callbacks; O(pending), once per swap).
+    uint32_t pending_audio_frames() const;
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -153,6 +161,19 @@ public:
     // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
     uint64_t starve_guard_grants() const { return starve_guard_grants_; }
 
+    // nustate (savestate.h): the whole guest machine (memory, threads,
+    // scheduler, every HLE object) at a run boundary. state_refusal() names
+    // what blocks a save right now (empty = safe); state_io() then writes or
+    // reads; loading ends with the host-side fix-ups (thread index, clocks).
+    std::optional<std::string> state_refusal() const;
+    void state_io(state::Archive& ar);
+    // nustate2 (NWIIU_STATE_STREAM): the "memory" section read straight from a byte source
+    // (the decompression stream) into guest pages; state_io then gets an archive with
+    // memory_streamed() set, holding the rest.
+    void state_load_memory(const std::function<void(void*, size_t)>& read);
+    // Hash of the executable guest mappings + entry point (savestate.h layout key).
+    std::string guest_layout() const;
+
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
 
@@ -171,6 +192,9 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
+        NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
+                          enqueue_sequence, wake_tick, sleeping, pinned_core,
+                          ready_tick, detached_at_exit)
     };
     void finish_thread(Thread& target);
     struct PendingCallback {
@@ -179,8 +203,9 @@ private:
         uint32_t owner_thread;
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
+        // Earlier snapshots store this flag before the optional r6 argument.
+        bool extra_arguments_set{};
         std::optional<uint32_t> fourth_argument{};
-        bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};
@@ -196,7 +221,7 @@ private:
     bool callback_cost_enabled_{};
     struct SynchronousCallbacks {
         CPUContext saved;
-        std::deque<std::pair<uint32_t, uint32_t>> calls;
+        CallQueue calls;  // nxmalloc: inline for 1-2 calls (was a std::deque)
         std::optional<uint32_t> second_argument;
         std::function<void(CPUContext&, uint32_t)> complete;
     };
@@ -219,6 +244,9 @@ private:
 
     // Host-thread mode (machine_host_threads.cpp).
     struct HostThreads;
+    // multicore: true when no host worker can be inside a slice (not started, or all parked at the run
+    // boundary): the save-state safe point of the parallel scheduler.
+    bool host_threads_parked() const;
     struct HostThreadsDeleter {
         void operator()(HostThreads* host) const;
     };

@@ -1,5 +1,7 @@
 // nxm1: deko3d presenter (see nx/nx_present.h). Structure after devkitPro's deko3d examples (Zlib).
 #include "nx/nx_present.h"
+#include "nx/nx_platform.h"
+#include "nx/overlay_text.h"
 
 #include <deko3d.h>
 #include <switch.h>
@@ -7,6 +9,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 namespace nwii::nx {
 namespace {
@@ -34,7 +37,46 @@ struct Presenter::Impl {
     DkMemBlock slot_cmd_block{};
     DkCmdBuf slot_cmd[kSlots]{};
     DkCmdBuf rb_cmd{};
+    // nxpadref: diagnostic text strip (overlay_text.h), one CPU-uncached buffer per swapchain slot (acquiring slot i
+    // means its previous copy finished, so its strip can be rewritten), re-rendered only when the text changed.
+    DkMemBlock strip_block{};
+    uint64_t strip_version[kSlots]{~0ull, ~0ull};
+    std::vector<uint8_t> strip_cpu;
+    uint64_t strip_cpu_version{~0ull};
+    // best6b nxspin: fence per slot signalled on the shared queue right before each game present (the aux readback
+    // waits on it GPU-side), and the spinner's own queue / staging / fences (made on first use).
+    DkFence slot_fence[kSlots]{};
+    bool slot_fence_set[kSlots]{};
+    bool aux_tried{false};
+    DkQueue aux_queue{};
+    DkMemBlock aux_block{};      // 2 staging frames
+    DkMemBlock aux_cmd_block{};
+    DkCmdBuf aux_cmd[3]{};       // 2 staging copies + readback
+    DkFence aux_fence[3]{};
+    bool aux_used[3]{};
+    DkMemBlock aux_readback{};
 };
+
+namespace {
+constexpr uint32_t kStripBytes = Presenter::kWidth * overlay::kStripH * 4;
+constexpr uint32_t kStripY = Presenter::kHeight - overlay::kStripH;
+// Renders the current overlay text into strip_cpu when it changed since this slot last saw it; returns the bytes or
+// nullptr (overlay off / unchanged for a target that keeps its own copy).
+const uint8_t* overlay_pixels(Presenter::Impl& s, int slot, bool force) {
+    if (!overlay::enabled()) return nullptr;
+    char lines[overlay::kLines][overlay::kCols + 1];
+    const uint64_t v = overlay::store().copy(lines);
+    if (!force && s.strip_version[slot] == v) return nullptr;
+    s.strip_version[slot] = v;
+    if (s.strip_cpu_version != v || s.strip_cpu.size() != kStripBytes) {
+        s.strip_cpu.resize(kStripBytes);
+        overlay::render(s.strip_cpu.data(), Presenter::kWidth, Presenter::kWidth, overlay::kStripH, lines,
+                        overlay::kLines);
+        s.strip_cpu_version = v;
+    }
+    return s.strip_cpu.data();
+}
+}  // namespace
 
 static void build_swapchain(Presenter::Impl& s, bool shared);
 
@@ -70,6 +112,7 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     DkMemBlockMaker block_maker;
     dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kSlots * fb_size, DK_MEMBLOCK_ALIGNMENT));
     block_maker.flags = DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image;
+    nwii::nx::boot_markf("present: framebuffer memblock %u KiB ...", align_up(kSlots * fb_size, DK_MEMBLOCK_ALIGNMENT) >> 10);
     s.framebuffer_block = dkMemBlockCreate(&block_maker);
     const DkImage* images[kSlots];
     for (unsigned i = 0; i < kSlots; ++i) {
@@ -78,7 +121,9 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     }
     DkSwapchainMaker swapchain_maker;
     dkSwapchainMakerDefaults(&swapchain_maker, s.device, nwindowGetDefault(), images, kSlots);
+    nwii::nx::boot_mark("present: dkSwapchainCreate (nwindow default) ...");
     s.swapchain = dkSwapchainCreate(&swapchain_maker);
+    nwii::nx::boot_mark("present: swapchain created");
 
     constexpr uint32_t kCmdBytes = 64 * 1024;
     dkMemBlockMakerDefaults(&block_maker, s.device, kCmdBytes);
@@ -103,6 +148,11 @@ static void build_swapchain(Presenter::Impl& s, bool shared) {
     dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
     block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
     s.staging = dkMemBlockCreate(&block_maker);
+    if (overlay::enabled()) {
+        dkMemBlockMakerDefaults(&block_maker, s.device, align_up(kSlots * kStripBytes, DK_MEMBLOCK_ALIGNMENT));
+        block_maker.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+        s.strip_block = dkMemBlockCreate(&block_maker);
+    }
     if (shared) return;
 
     DkQueueMaker queue_maker;
@@ -115,10 +165,19 @@ Presenter::~Presenter() {
     auto& s = *impl_;
     if (s.shared) {
         dkQueueWaitIdle(s.queue);
+        if (s.aux_queue) {
+            dkQueueWaitIdle(s.aux_queue);
+            dkQueueDestroy(s.aux_queue);
+            for (auto c : s.aux_cmd) if (c) dkCmdBufDestroy(c);
+            if (s.aux_cmd_block) dkMemBlockDestroy(s.aux_cmd_block);
+            if (s.aux_block) dkMemBlockDestroy(s.aux_block);
+            if (s.aux_readback) dkMemBlockDestroy(s.aux_readback);
+        }
         if (s.readback) dkMemBlockDestroy(s.readback);
         for (auto c : s.slot_cmd) if (c) dkCmdBufDestroy(c);
         if (s.rb_cmd) dkCmdBufDestroy(s.rb_cmd);
         if (s.slot_cmd_block) dkMemBlockDestroy(s.slot_cmd_block);
+        if (s.strip_block) dkMemBlockDestroy(s.strip_block);
         dkMemBlockDestroy(s.staging);
         dkCmdBufDestroy(s.cmdbuf);
         dkMemBlockDestroy(s.cmd_block);
@@ -130,6 +189,7 @@ Presenter::~Presenter() {
     dkQueueWaitIdle(s.queue);
     dkQueueDestroy(s.queue);
     if (s.readback) dkMemBlockDestroy(s.readback);
+    if (s.strip_block) dkMemBlockDestroy(s.strip_block);
     dkMemBlockDestroy(s.staging);
     dkCmdBufDestroy(s.cmdbuf);
     dkMemBlockDestroy(s.cmd_block);
@@ -150,6 +210,8 @@ int Presenter::present_rgba(const uint8_t* pixels, uint32_t width, uint32_t heig
             std::memcpy(staging + size_t{y} * kWidth * 4, pixels + size_t{y} * width * 4, size_t{w} * 4);
         }
     }
+    if (const uint8_t* strip = overlay_pixels(s, 0, true))  // staging is rewritten every frame: always draw
+        std::memcpy(staging + size_t{kStripY} * kWidth * 4, strip, kStripBytes);
     const int slot = dkQueueAcquireImage(s.queue, s.swapchain);
     DkCmdBuf cmd = s.shared ? s.slot_cmd[slot] : s.cmdbuf;
     if (s.shared) dkCmdBufClear(cmd);
@@ -159,6 +221,8 @@ int Presenter::present_rgba(const uint8_t* pixels, uint32_t width, uint32_t heig
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     dkCmdBufCopyBufferToImage(cmd, &source, &view, &rect, 0);
     dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(cmd));
+    dkQueueSignalFence(s.queue, &s.slot_fence[slot], false);
+    s.slot_fence_set[slot] = true;
     dkQueuePresentImage(s.queue, s.swapchain, slot);
     if (!s.shared) dkCmdBufClear(s.cmdbuf);
     s.last_slot = slot;
@@ -177,16 +241,25 @@ int Presenter::present_gpu_image(const void* dk_image) {
     dkImageViewDefaults(&dst, &s.framebuffers[slot]);
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     dkCmdBufCopyImage(c, &src, &rect, &dst, &rect, 0);
+    if (s.strip_block) {
+        auto* strip = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(s.strip_block)) + size_t(slot) * kStripBytes;
+        if (const uint8_t* px = overlay_pixels(s, slot, false)) std::memcpy(strip, px, kStripBytes);
+        dkCmdBufBarrier(c, DkBarrier_Full, 0);
+        const DkCopyBuf source{dkMemBlockGetGpuAddr(s.strip_block) + uint64_t(slot) * kStripBytes, 0, 0};
+        const DkImageRect srect{0, kStripY, 0, kWidth, overlay::kStripH, 1};
+        dkCmdBufCopyBufferToImage(c, &source, &dst, &srect, 0);
+    }
     dkQueueSubmitCommands(s.queue, dkCmdBufFinishList(c));
+    dkQueueSignalFence(s.queue, &s.slot_fence[slot], false);  // nxspin: the aux readback waits on it GPU-side
+    s.slot_fence_set[slot] = true;
     dkQueuePresentImage(s.queue, s.swapchain, slot);
     s.last_slot = slot;
     ++presents_;
     return slot;
 }
 
-bool Presenter::read_back(std::vector<uint8_t>& out) {
-    auto& s = *impl_;
-    if (s.last_slot < 0) return false;
+static bool readback_image(Presenter::Impl& s, const DkImage* img, std::vector<uint8_t>& out) {
+    constexpr uint32_t kWidth = Presenter::kWidth, kHeight = Presenter::kHeight;
     if (!s.readback) {
         DkMemBlockMaker maker;
         dkMemBlockMakerDefaults(&maker, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
@@ -194,7 +267,7 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
         s.readback = dkMemBlockCreate(&maker);
     }
     DkImageView view;
-    dkImageViewDefaults(&view, &s.framebuffers[s.last_slot]);
+    dkImageViewDefaults(&view, img);
     const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
     const DkCopyBuf target{dkMemBlockGetGpuAddr(s.readback), 0, 0};
     DkCmdBuf rc = s.shared ? s.rb_cmd : s.cmdbuf;
@@ -209,17 +282,136 @@ bool Presenter::read_back(std::vector<uint8_t>& out) {
     return true;
 }
 
+bool Presenter::read_back(std::vector<uint8_t>& out) {
+    auto& s = *impl_;
+    if (s.last_slot < 0) return false;
+    return readback_image(s, &s.framebuffers[s.last_slot], out);
+}
+
+// ---- best6b nxspin: the spinner's own queue (shared mode). Never waits on the CPU. ----
+static bool aux_ensure(Presenter::Impl& s) {
+    if (s.aux_queue) return true;
+    if (s.aux_tried || !s.shared) return false;
+    s.aux_tried = true;
+    DkQueueMaker qm;
+    dkQueueMakerDefaults(&qm, s.device);
+    qm.flags = DkQueueFlags_Graphics;
+    s.aux_queue = dkQueueCreate(&qm);
+    if (!s.aux_queue) return false;
+    DkMemBlockMaker bm;
+    dkMemBlockMakerDefaults(&bm, s.device, align_up(2 * kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
+    bm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    s.aux_block = dkMemBlockCreate(&bm);
+    dkMemBlockMakerDefaults(&bm, s.device, align_up(kFrameBytes, DK_MEMBLOCK_ALIGNMENT));
+    bm.flags = DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuCached;
+    s.aux_readback = dkMemBlockCreate(&bm);
+    constexpr uint32_t kCmd = 4 * 1024;
+    dkMemBlockMakerDefaults(&bm, s.device, align_up(3 * kCmd, DK_MEMBLOCK_ALIGNMENT));
+    bm.flags = DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached;
+    s.aux_cmd_block = dkMemBlockCreate(&bm);
+    DkCmdBufMaker cm;
+    dkCmdBufMakerDefaults(&cm, s.device);
+    for (unsigned i = 0; i < 3; ++i) {
+        s.aux_cmd[i] = dkCmdBufCreate(&cm);
+        dkCmdBufAddMemory(s.aux_cmd[i], s.aux_cmd_block, i * kCmd, kCmd);
+    }
+    nwii::nx::log("nxspin: spinner aux queue on (2 staging frames, skip when in flight)");
+    return true;
+}
+static bool aux_fence_free(Presenter::Impl& s, int i) {
+    return !s.aux_used[i] || dkFenceWait(&s.aux_fence[i], 0) == DkResult_Success;
+}
+
+int Presenter::aux_free_staging() {
+    auto& s = *impl_;
+    if (!aux_ensure(s)) return -1;
+    for (int i = 0; i < 2; ++i) if (aux_fence_free(s, i)) return i;
+    return -1;
+}
+
+uint8_t* Presenter::aux_staging(int i) {
+    auto& s = *impl_;
+    return s.aux_block ? static_cast<uint8_t*>(dkMemBlockGetCpuAddr(s.aux_block)) + size_t(i) * kFrameBytes : nullptr;
+}
+
+int Presenter::aux_present(int i) {
+    auto& s = *impl_;
+    if (!s.aux_queue || i < 0 || i > 1) return -1;
+    if (const uint8_t* strip = overlay_pixels(s, 0, true))
+        std::memcpy(aux_staging(i) + size_t{kStripY} * kWidth * 4, strip, kStripBytes);
+    const int slot = dkQueueAcquireImage(s.aux_queue, s.swapchain);
+    DkCmdBuf c = s.aux_cmd[i];
+    dkCmdBufClear(c);
+    DkImageView view;
+    dkImageViewDefaults(&view, &s.framebuffers[slot]);
+    const DkCopyBuf source{dkMemBlockGetGpuAddr(s.aux_block) + uint64_t(i) * kFrameBytes, 0, 0};
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    dkCmdBufCopyBufferToImage(c, &source, &view, &rect, 0);
+    dkQueueSubmitCommands(s.aux_queue, dkCmdBufFinishList(c));
+    dkQueueSignalFence(s.aux_queue, &s.aux_fence[i], false);
+    s.aux_used[i] = true;
+    s.slot_fence_set[slot] = false;  // this slot now holds a spinner frame, not a game frame
+    dkQueuePresentImage(s.aux_queue, s.swapchain, slot);
+    s.last_slot = slot;
+    ++presents_;
+    return slot;
+}
+
+bool Presenter::aux_readback_start() {
+    auto& s = *impl_;
+    if (!aux_ensure(s) || s.last_slot < 0 || !s.slot_fence_set[s.last_slot]) return false;
+    if (!aux_fence_free(s, 2)) return false;  // previous readback still in flight
+    DkCmdBuf c = s.aux_cmd[2];
+    dkCmdBufClear(c);
+    dkQueueWaitFence(s.aux_queue, &s.slot_fence[s.last_slot]);  // GPU-side: after that game present's copy
+    dkCmdBufBarrier(c, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
+    DkImageView view;
+    dkImageViewDefaults(&view, &s.framebuffers[s.last_slot]);
+    const DkImageRect rect{0, 0, 0, kWidth, kHeight, 1};
+    const DkCopyBuf target{dkMemBlockGetGpuAddr(s.aux_readback), 0, 0};
+    dkCmdBufCopyImageToBuffer(c, &view, &rect, &target, 0);
+    dkQueueSubmitCommands(s.aux_queue, dkCmdBufFinishList(c));
+    dkQueueSignalFence(s.aux_queue, &s.aux_fence[2], true);
+    s.aux_used[2] = true;
+    return true;
+}
+
+bool Presenter::aux_readback_poll(std::vector<uint8_t>& out) {
+    auto& s = *impl_;
+    if (!s.aux_queue || !s.aux_used[2] || dkFenceWait(&s.aux_fence[2], 0) != DkResult_Success) return false;
+    dkMemBlockFlushCpuCache(s.aux_readback, 0, kFrameBytes);
+    const auto* bytes = static_cast<const uint8_t*>(dkMemBlockGetCpuAddr(s.aux_readback));
+    out.assign(bytes, bytes + kFrameBytes);
+    return true;
+}
+
+bool Presenter::read_gpu_image(const void* dk_image, std::vector<uint8_t>& out) {
+    return dk_image != nullptr && readback_image(*impl_, static_cast<const DkImage*>(dk_image), out);
+}
+
 bool write_ppm(const char* path, const uint8_t* rgba, uint32_t width, uint32_t height, uint32_t step) {
+    // nxpadref: hw11 froze the guest thread inside the old writer (921,600 three-byte fwrites to the card at present
+    // 300; file cut at 1.8 MB). Now: build the picture in memory, one fwrite to <path>.tmp, close, rename.
     if (step == 0) step = 1;
-    FILE* file = std::fopen(path, "wb");
-    if (file == nullptr) return false;
-    std::fprintf(file, "P6\n%u %u\n255\n", width / step, height / step);
+    char head[48];
+    const int hn = std::snprintf(head, sizeof head, "P6\n%u %u\n255\n", width / step, height / step);
+    std::vector<uint8_t> out;
+    out.reserve(size_t(hn) + size_t{width / step} * (height / step) * 3);
+    out.insert(out.end(), head, head + hn);
     for (uint32_t y = 0; y + step <= height; y += step) {
         for (uint32_t x = 0; x + step <= width; x += step) {
-            std::fwrite(rgba + (size_t{y} * width + x) * 4, 3, 1, file);
+            const uint8_t* p = rgba + (size_t{y} * width + x) * 4;
+            out.push_back(p[0]); out.push_back(p[1]); out.push_back(p[2]);
         }
     }
-    return std::fclose(file) == 0;
+    char tmp[256];
+    std::snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE* file = std::fopen(tmp, "wb");
+    if (file == nullptr) return false;
+    const bool wrote = std::fwrite(out.data(), 1, out.size(), file) == out.size();
+    if (std::fclose(file) != 0 || !wrote) { std::remove(tmp); return false; }
+    std::remove(path);
+    return std::rename(tmp, path) == 0;
 }
 
 }  // namespace nwii::nx

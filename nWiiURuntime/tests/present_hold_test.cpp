@@ -3,6 +3,7 @@
 
 #include <map>
 #include <string>
+#include <vector>
 
 namespace {
 using namespace nwii::runtime::presenthold;
@@ -104,6 +105,52 @@ void test_env_parse() {
     env["NWIIU_PRESENT_HOLD"] = "0";
     test::require(!config_from_env(get).enabled, "0 is off");
 }
+
+// nucps2/yoshiload: NWIIU_SCAN_DIRECT=1 copies the scan buffer on the shared GPU queue at copy
+// time (scan lag 0: the picture of swap N is the frame drawn in swap N); the async scan ring
+// shows the frame drawn in swap N-1 (lag 1). A held swap keeps the last presented picture. Model
+// both: every picture that reaches the window must be a complete frame.
+bool every_shown_complete(uint32_t lag, uint32_t tail, uint64_t* held_out = nullptr) {
+    Gate g(make(tail, 100000));
+    // frames drawn per swap: true = complete; bursts of partial frames like a scene change
+    std::vector<bool> drawn;
+    for (int i = 0; i < 400; ++i) {
+        const bool partial = (i >= 50 && i < 53) || i == 120 || (i >= 200 && i < 230) ||
+                             i == 231 || i == 300;
+        drawn.push_back(!partial);
+    }
+    bool shown_any = false;
+    bool ok = true;
+    for (size_t n = 0; n < drawn.size(); ++n) {
+        const uint32_t skipped = drawn[n] ? 0 : 7;  // the swap's own skipped draws
+        const bool hold = g.step(n * 16, skipped, shown_any);
+        if (hold) {
+            continue;  // window keeps the last presented picture (complete by induction)
+        }
+        if (n < lag) {
+            continue;  // nothing in the ring yet
+        }
+        const size_t picture = n - lag;
+        if (!drawn[picture]) {
+            ok = false;
+        }
+        shown_any = true;
+    }
+    if (held_out != nullptr) *held_out = g.held_swaps();
+    return ok;
+}
+
+void test_scan_direct_and_ring_lag() {
+    uint64_t held_direct = 0, held_ring = 0;
+    test::require(every_shown_complete(0, 1, &held_direct),
+                  "SCAN_DIRECT (lag 0) + default tail: only complete pictures shown");
+    test::require(every_shown_complete(0, 0), "SCAN_DIRECT (lag 0) needs no tail");
+    test::require(every_shown_complete(1, 1, &held_ring),
+                  "async scan ring (lag 1) + default tail: only complete pictures shown");
+    test::require(!every_shown_complete(1, 0),
+                  "async scan ring without a tail leaks the late partial picture");
+    test::require(held_direct == held_ring, "same holds for both scan paths at tail 1");
+}
 }  // namespace
 
 int main() {
@@ -116,5 +163,6 @@ int main() {
     test_nothing_to_hold_before_first_frame();
     test_threshold();
     test_env_parse();
+    test_scan_direct_and_ring_lag();
     return 0;
 }

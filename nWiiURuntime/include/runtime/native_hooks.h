@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/executor.h"
+#include "runtime/task_wait.h"
 
 #include <cstdint>
 #include <map>
@@ -32,6 +33,18 @@ namespace nwii::runtime {
 // find_native_hook looks up the bare name (parameters are ignored there).
 NativeThunk find_native_hook(std::string_view name);
 
+// nxtaskwait: an installed TaskWait / TaskSignal row (runtime/task_wait.h).
+// The hook at `hook` hands an idle worker (TaskWait) or a signal (TaskSignal)
+// to the HLE at `trampoline`, which the Machine registers: Cafe waits and
+// wakes need the scheduler and its gate, which a native thunk does not hold.
+struct TaskRow {
+    uint32_t hook = 0;
+    uint32_t trampoline = 0;
+    bool signal = false;
+    taskwait::WaitRow wait;
+    taskwait::SignalRow sig;
+};
+
 // Owns hook parameters and asynchronous jobs for one guest address space. The
 // destructor waits for workers before the Machine's image can be destroyed.
 class NativeHookSession {
@@ -43,6 +56,8 @@ public:
     std::vector<std::pair<uint32_t, NativeThunk>> patches(uint32_t address,
                                                          std::string_view spec);
     size_t pending_jobs() const;
+    // Installed TaskWait / TaskSignal rows, in installation order.
+    std::vector<TaskRow> task_rows() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "nwiiu/analyzer/rpx.h"
 #include "runtime/memory.h"
 
@@ -17,6 +19,7 @@ namespace nwii::runtime {
 struct RplExports {
     std::map<std::string, uint32_t, std::less<>> functions;
     std::map<std::string, uint32_t, std::less<>> data;
+    NWII_STATE_FIELDS(functions, data)
 };
 
 using RplProviderMap =

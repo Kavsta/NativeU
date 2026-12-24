@@ -19,6 +19,7 @@
 // with Gx2State's field names (tests use small structs).
 
 #include "runtime/gx2_draw_prep.h"
+#include "runtime/nx_malloc_mode.h"
 #include "runtime/latte_shader.h"
 
 #include <algorithm>
@@ -85,6 +86,11 @@ inline DrawUse make_draw_use(uint64_t content, std::span<const LatteVertexInput>
                              std::span<const uint32_t> pixel_fetch_blocks) {
     DrawUse use;
     use.content = content;
+    const bool lean = nxmalloc::on();  // nxmalloc: reserve once, sort the refs in a kept per-thread buffer
+    if (lean) {
+        use.inputs.reserve(inputs.size());
+        use.blocks.reserve(vertex_refs.size() + pixel_refs.size());
+    }
     for (size_t i = 0; i < inputs.size(); ++i) {
         use.inputs.push_back({inputs[i].buffer, inputs[i].offset,
                               drawprep::element_bytes(inputs[i].data_format),
@@ -99,9 +105,11 @@ inline DrawUse make_draw_use(uint64_t content, std::span<const LatteVertexInput>
     for (const uint32_t b : pixel_fetch_blocks)
         if (b < 32) use.fetch_blocks[1] |= 1u << b;
     for (uint32_t stage = 0; stage < 2; ++stage) {
-        std::vector<LatteUniformBlockRef> refs(
-            stage == 0 ? vertex_refs.begin() : pixel_refs.begin(),
-            stage == 0 ? vertex_refs.end() : pixel_refs.end());
+        thread_local std::vector<LatteUniformBlockRef> t_refs;
+        std::vector<LatteUniformBlockRef> local_refs;
+        std::vector<LatteUniformBlockRef>& refs = lean ? t_refs : local_refs;
+        refs.assign(stage == 0 ? vertex_refs.begin() : pixel_refs.begin(),
+                    stage == 0 ? vertex_refs.end() : pixel_refs.end());
         std::sort(refs.begin(), refs.end(), [](const auto& a, const auto& b) {
             return a.block != b.block ? a.block < b.block : a.vector < b.vector;
         });

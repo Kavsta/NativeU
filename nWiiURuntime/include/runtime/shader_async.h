@@ -35,6 +35,7 @@
 #if defined(__APPLE__)
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 #endif
 
 namespace nwii::runtime::shader_async {
@@ -385,12 +386,38 @@ struct SwapBudget {
     }
 };
 
+// shaderfanout (2026-12-22): worker count of the async pool. `env` is
+// NWIIU_SHADER_ASYNC_THREADS (nullptr/empty = the legacy 2): a number (1..8), or
+// `auto` = Cemu's rule (2 plus one per core above 3, cap 8) over `cores`
+// (performance cores; the pool runs at utility QoS beside the render thread).
+inline unsigned async_thread_count(const char* env, unsigned cores) {
+    if (env == nullptr || env[0] == '\0') {
+        return 2;
+    }
+    if (std::strcmp(env, "auto") == 0) {
+        const unsigned n = cores <= 2 ? 1u : 2u + (cores - 3u);
+        return std::clamp(n, 1u, 8u);
+    }
+    return static_cast<unsigned>(std::clamp<long>(std::strtol(env, nullptr, 10), 1, 8));
+}
+
+inline unsigned performance_core_count() {
+    unsigned n = std::thread::hardware_concurrency();
+#ifdef __APPLE__
+    int p = 0;
+    size_t len = sizeof(p);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &p, &len, nullptr, 0) == 0 && p > 0) {
+        return static_cast<unsigned>(p);
+    }
+#endif
+    return n != 0 ? n : 2;
+}
+
 inline Config config_from_env() {
     Config c;
     if (const char* v = std::getenv("NWIIU_SHADER_ASYNC_THREADS");
         v != nullptr && v[0] != '\0') {
-        c.threads = static_cast<unsigned>(
-            std::clamp<long>(std::strtol(v, nullptr, 10), 1, 8));
+        c.threads = async_thread_count(v, performance_core_count());
     }
     if (const char* v = std::getenv("NWIIU_SHADER_ASYNC_QOS");
         v != nullptr && v[0] != '\0') {

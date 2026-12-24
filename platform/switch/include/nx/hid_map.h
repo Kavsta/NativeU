@@ -69,4 +69,57 @@ inline SdlPadState map_hid_to_sdl(const HidPad& in) {
     return out;
 }
 
+// nxslow: SDL's gamepad string names for the shim's SDL_GetGamepadButtonFromString / ...AxisFromString (the input
+// bindings resolve their default table "start", "dpup", "+lefttrigger", "-leftx" ... through them). Before this the
+// shim returned INVALID for every name, so on the Switch only A/B/X/Y (bound by face name) reached the game:
+// no d-pad, Plus/Minus, L/R, ZL/ZR, stick clicks or sticks. Index = PadButton / PadAxis; -1 = unknown.
+inline constexpr const char* kPadButtonNames[] = {"a", "b", "x", "y", "back", "guide", "start", "leftstick",
+                                                  "rightstick", "leftshoulder", "rightshoulder", "dpup", "dpdown",
+                                                  "dpleft", "dpright"};
+inline constexpr const char* kPadAxisNames[] = {"leftx", "lefty", "rightx", "righty", "lefttrigger", "righttrigger"};
+static_assert(sizeof(kPadButtonNames) / sizeof(kPadButtonNames[0]) == static_cast<int>(PadButton::Count));
+static_assert(sizeof(kPadAxisNames) / sizeof(kPadAxisNames[0]) == static_cast<int>(PadAxis::Count));
+
+inline bool pad_name_eq(const char* a, const char* b) {
+    if (a == nullptr || b == nullptr) return false;
+    for (; *a != '\0' && *b != '\0'; ++a, ++b) {
+        const char ca = (*a >= 'A' && *a <= 'Z') ? char(*a - 'A' + 'a') : *a;
+        if (ca != *b) return false;
+    }
+    return *a == *b;
+}
+inline int pad_button_from_name(const char* name) {
+    for (int i = 0; i < static_cast<int>(PadButton::Count); ++i) {
+        if (pad_name_eq(name, kPadButtonNames[i])) return i;
+    }
+    return -1;
+}
+inline int pad_axis_from_name(const char* name) {
+    for (int i = 0; i < static_cast<int>(PadAxis::Count); ++i) {
+        if (pad_name_eq(name, kPadAxisNames[i])) return i;
+    }
+    return -1;
+}
+
+// nxslow: pad activity for the hardware logs (first real input, button changes per window). Pure, unit tested.
+struct PadActivity {
+    uint64_t samples{0}, changes{0};  // samples seen; samples whose button set differs from the previous one
+    uint64_t last_buttons{0};
+    bool seen_input{false};           // a button or a stick past the dead zone was seen at least once
+    // Feeds one sample; true exactly once: on the first sample with input.
+    bool step(const HidPad& p, int32_t dead_zone = 8000) {
+        ++samples;
+        const uint64_t b = p.buttons & 0xFFFFull;  // the 16 buttons hid_map uses (stick-direction bits ignored)
+        if (samples > 1 && b != last_buttons) ++changes;
+        last_buttons = b;
+        const auto past = [dead_zone](int32_t v) { return v > dead_zone || v < -dead_zone; };
+        const bool input = b != 0 || past(p.lx) || past(p.ly) || past(p.rx) || past(p.ry);
+        if (input && !seen_input) {
+            seen_input = true;
+            return true;
+        }
+        return false;
+    }
+};
+
 }  // namespace nwii::nx

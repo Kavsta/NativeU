@@ -1,6 +1,9 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/cafe_locale.h"
+#include "runtime/dir_listing_cache.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/save_journal.h"
@@ -17,6 +20,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace nwii::runtime {
@@ -63,6 +67,28 @@ public:
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
 
+    // nxload: path-resolution cost counters (tests + FRAME-COST style logs).
+    // probes = std::filesystem metadata calls made while resolving/opening.
+    struct ResolveStats {
+        uint64_t probes{};
+        uint64_t fast{};        // resolved without weakly_canonical
+        uint64_t slow{};        // symlink / missing component: full check
+        uint64_t cache_hits{};  // content resolve served from the cache
+        uint64_t stat_hits{};   // FSGetStat(File) served from the cache
+        uint64_t dir_listings{};   // content directories read for a case-insensitive lookup
+        uint64_t dir_hits{};       // case-insensitive lookups served from the listing cache
+        uint64_t snapshot_hits{};  // guest FSOpenDir of content served from the snapshot cache
+    };
+    const ResolveStats& resolve_stats() const { return stats_; }
+    // Content is read-only at run time; call this if something changes the
+    // content tree under a live filesystem (tests, mod tools).
+    void invalidate_content_cache() {
+        resolve_cache_.clear();
+        stat_cache_.clear();
+        content_dirs_.clear();
+        content_snapshots_.clear();
+    }
+
     CafeLocale locale() const { return locale_; }
 
     // True when the title root is a .wua archive served in place.
@@ -70,6 +96,9 @@ public:
 
     // The save root the launch was given (--save-root), canonical; nullopt without one.
     const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
+    // nustate (savestate.h): clients, handles, open files (re-opened on load
+    // by root-relative path: a state moves between machines), directories.
+    void state_io(state::Archive& ar);
 
 private:
     struct OpenMode {
@@ -95,6 +124,10 @@ private:
         bool namespace_writable{};
         bool system_language{};
         std::string save_quota;
+        // pmnx3 NWIIU_MOVIE_SKIP: the shortened moov (+ free padding) the guest sees from movie_tail_off to the end.
+        std::vector<uint8_t> movie_tail;
+        uint64_t movie_tail_off{};
+        bool movie_tail_tried{};
     };
 
     struct DirectoryEntry {
@@ -102,6 +135,7 @@ private:
         uint32_t flags{};
         uint32_t mode{};
         uint32_t size{};
+        NWII_STATE_FIELDS(name, flags, mode, size)
     };
 
     struct Directory {
@@ -109,11 +143,13 @@ private:
         std::vector<DirectoryEntry> entries;
         size_t position{};
         std::string save_quota;
+        NWII_STATE_FIELDS(client, entries, position, save_quota)
     };
 
     struct ResolvedPath {
         std::filesystem::path path;
         bool writable{};
+        bool regular{};  // lstat of the final component said: plain file, no link
     };
 
     static bool contains(const std::filesystem::path& root,
@@ -126,7 +162,8 @@ private:
 
     std::optional<std::filesystem::path> resolve_under(
         const std::filesystem::path& root, std::string_view relative,
-        bool allow_missing, int32_t& detail) const noexcept;
+        bool allow_missing, int32_t& detail,
+        bool* regular = nullptr) const noexcept;
     std::optional<ResolvedPath> resolve_content(
         std::string_view guest_path, bool allow_missing,
         int32_t& detail, uint32_t client = 0) const noexcept;
@@ -155,6 +192,9 @@ private:
     std::optional<ResolvedPath> resolve_wua(std::string_view relative,
                                             int32_t& detail) const;
     std::optional<std::vector<DirectoryEntry>> snapshot_directory(
+        const std::filesystem::path& path, bool writable,
+        int32_t& detail) const;
+    std::optional<std::vector<DirectoryEntry>> snapshot_directory_uncached(
         const std::filesystem::path& path, bool writable,
         int32_t& detail) const;
 
@@ -203,5 +243,26 @@ private:
     std::map<std::string, std::function<int32_t(CPUContext&)>> sync_ops_;
     AsyncPost async_post_;
     AsyncCallback async_callback_;
+    mutable ResolveStats stats_;
+    // nxload: content is read-only, so a successful (or definitively
+    // not-found) content resolve is reusable; capped, cleared when full.
+    struct ResolveEntry {
+        int32_t detail{};
+        ResolvedPath resolved;
+        bool ok{};
+    };
+    mutable std::unordered_map<std::string, ResolveEntry> resolve_cache_;
+    struct StatEntry {
+        uint32_t flags{};
+        uint32_t size{};
+    };
+    std::unordered_map<std::string, StatEntry> stat_cache_;
+    static constexpr size_t kResolveCacheMax = 4096;
+    // nxboot3: content directory listings (case-insensitive miss lookups) and guest directory snapshots of
+    // content (read-only; NWIIU_FS_DIR_CACHE=0 off).
+    mutable DirListingCache content_dirs_;
+    mutable std::unordered_map<std::string, std::vector<DirectoryEntry>> content_snapshots_;
+    static constexpr size_t kSnapshotCacheMax = 256;
+    static bool dir_cache_on();
 };
 } // namespace nwii::runtime

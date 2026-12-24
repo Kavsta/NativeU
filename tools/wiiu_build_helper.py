@@ -180,6 +180,56 @@ def apply_overlay(src, ov_fileobj, prune=False):
     stale = []
     changed = []
     nbytes = 0
+    # A failed apply must leave SRC as it was: the files it wrote are restored
+    # (a half-applied SRC no longer matches its manifest, so every later build
+    # computed a wrong shard identity and was refused; b1 2026-12-22).
+    undo = {}  # path -> (bytes, mode, (atime, mtime)) of the original, or None when the file was new
+
+    def rollback():
+        for p, orig in undo.items():
+            fp = os.path.join(src, p)
+            try:
+                if orig is None:
+                    os.unlink(fp)
+                else:
+                    with open(fp, "wb") as fh:
+                        fh.write(orig[0])
+                    os.chmod(fp, orig[1])
+                    os.utime(fp, orig[2])  # same mtime: ninja must not rebuild for a rolled-back apply
+            except OSError:
+                pass
+
+    try:
+        return _apply_overlay(src, ov_fileobj, prune, undo)
+    except BaseException:
+        rollback()
+        raise
+
+
+def _snapshot(fp):
+    st = os.stat(fp)
+    with open(fp, "rb") as fh:
+        return (fh.read(), st.st_mode & 0o777, (st.st_atime, st.st_mtime))
+
+
+def _apply_overlay(src, ov_fileobj, prune, undo):
+    # SRC's recorded tree (last verified apply) and when it was recorded: a
+    # member that puts a drifted file back to its recorded bytes gets that
+    # time, so ninja does not rebuild objects built from exactly those bytes.
+    recorded, recorded_t = {}, None
+    try:
+        mp = os.path.join(src, ".wb", "manifest.tsv")
+        with open(mp) as fh:
+            recorded = parse_manifest(fh.read())
+        recorded_t = os.stat(mp).st_mtime
+    except OSError:
+        pass
+    unchanged = repaired = 0
+    new = None
+    tree = ""
+    stale = []
+    changed = []
+    nbytes = 0
     with tarfile.open(fileobj=ov_fileobj, mode="r|*") as tf:
         for ti in tf:
             if not ti.isreg():
@@ -203,9 +253,21 @@ def apply_overlay(src, ov_fileobj, prune=False):
                 raise SystemExit("overlay: unsafe path %s" % name)
             dst = os.path.join(src, name)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
+            try:
+                cur = _snapshot(dst)
+            except OSError:
+                cur = None
+            if cur is not None and cur[0] == data:
+                unchanged += 1  # same bytes: keep the file and its mtime
+                continue
+            if name not in undo:
+                undo[name] = cur
             with open(dst, "wb") as fh:
                 fh.write(data)
             os.chmod(dst, ti.mode & 0o777 or 0o644)
+            if cur is not None and recorded_t is not None and recorded.get(name) == new.get(name):
+                os.utime(dst, (recorded_t, recorded_t))  # drift repair: back to the recorded bytes
+                repaired += 1
             changed.append(name)
             nbytes += len(data)
     if new is None:
@@ -215,6 +277,8 @@ def apply_overlay(src, ov_fileobj, prune=False):
         for p in stale:
             fp = os.path.join(src, p)
             if os.path.isfile(fp):
+                if p not in undo:
+                    undo[p] = _snapshot(fp)
                 os.unlink(fp)
                 pruned += 1
     # full verification of the resulting tree against the manifest
@@ -234,7 +298,8 @@ def apply_overlay(src, ov_fileobj, prune=False):
     with open(os.path.join(src, ".wb", "TREE"), "w") as fh:
         fh.write(tree or manifest_id(new))
     return {"changed": len(changed), "bytes": nbytes, "stale": len([p for p in stale if os.path.exists(os.path.join(src, p))]),
-            "pruned": pruned, "verified": len(new), "tree": tree, "manifest_id": manifest_id(new)}
+            "pruned": pruned, "verified": len(new), "tree": tree, "manifest_id": manifest_id(new),
+            "unchanged": unchanged, "repaired": repaired}
 
 
 # ---------- shard / generator identity ----------
@@ -338,7 +403,24 @@ def genid(src, ov_members=None, export_dir=None, manifest=None):
     # The generator / analyzer sources only matter when the export is regenerated: reported separately (gen_hash), never a rebuild trigger.
     fp = export_fingerprint(export_dir)
     gid = hashlib.sha256((digest(closure) + fp).encode()).hexdigest()[:12]
-    return {"genid": gid, "gen_hash": digest(files)[:12], "closure": closure, "gen_files": len(files), "export": fp}
+    # SRC drift: a closure file read from SRC (not from the overlay) whose bytes
+    # differ from SRC's own recorded manifest (e.g. left by a failed apply). The
+    # identity is then not that of any real tree; the caller must not report a
+    # shard change for it.
+    drift = []
+    try:
+        with open(os.path.join(src, ".wb", "manifest.tsv")) as fh:
+            recorded = parse_manifest(fh.read())
+    except OSError:
+        recorded = {}
+    for p in closure:
+        if p in (ov_members or {}) or p not in recorded:
+            continue
+        data = view.read(p)
+        if data is not None and sha256_bytes(data) != recorded[p]:
+            drift.append(p)
+    return {"genid": gid, "gen_hash": digest(files)[:12], "closure": closure, "gen_files": len(files), "export": fp,
+            "drift": drift}
 
 
 # ---------- lock ----------

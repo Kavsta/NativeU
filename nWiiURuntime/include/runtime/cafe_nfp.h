@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -64,6 +66,8 @@ uint32_t nfp_error_code(uint32_t result);
 
 class CafeNfp {
 public:
+    // nustate (savestate.h).
+    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(event_init_, state_); }
     // SetActivateEvent / SetDeactivateEvent initialise the event like the
     // console library (Cemu: OSInitEvent(e, not signalled, auto reset))
     // before recording it: titles hand over an event they never initialise

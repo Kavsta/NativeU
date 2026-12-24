@@ -867,8 +867,9 @@ void test_shared_fast_profiles() {
         const auto b = parse_title_profile(bad, "x");
         test::require(!b.error.empty() && b.vars.empty(), "bad comma-list base / shadowing fails closed");
     }
-    // Opt-in only: no shipped title config except the one validated title names a shared set.
-    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml", "color-splash.toml",
+    // Opt-in only: no shipped title config except the validated titles names a shared set (Yoshi; Color Splash EU
+    // since pmnx 2b4a505f: its color-splash-nx Switch profile runs on hardware, pmhw1).
+    for (const char* file : {"wwhd-eu-v0.toml", "tphd-eu-v81.toml", "tphd-us-v81.toml",
                              "color-splash-us-v16.toml", "generic.toml", "mario-party-10-us.toml"}) {
         const auto path = std::filesystem::path(NWIIU_CONFIGS_DIR) / file;
         if (!std::filesystem::exists(path)) continue;
@@ -921,11 +922,18 @@ void test_yoshi_nx_profile() {
     const auto nx = title_profile_vars("yoshi-nx", path.c_str());
     test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
     for (const auto& [k, v] : plain.vars) {
+        if (k == "NWIIU_AUDIO_WALL_CLOCK") continue;  // nxbest3: the one Switch exception, checked below
         test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps every yoshi row: " + k);
     }
+    // nxbest3: swap-clock audio (wall clock = 91 AX callbacks per slow Switch frame) and no guest scan-buffer copy
+    test::require(has(nx.vars, "NWIIU_AUDIO_WALL_CLOCK", "0") && has(nx.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "yoshi-nx: swap-clock audio, guest scan copy skipped");
+    test::require(!has(plain.vars, "NWIIU_SCAN_GUEST_SKIP", "1") && !has(fast.vars, "NWIIU_SCAN_GUEST_SKIP", "1"),
+                  "the Mac yoshi profiles keep the guest scan copy");
     // the speed rows of yoshi-fast carry over unless the Switch profile names them
     static const char* const kSwitchRows[] = {"NWIIU_SHADER_OPTIMIZE", "NWIIU_MSL_SCALAR_REGS",
-        "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC"};
+        "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC",
+        "NWIIU_AUDIO_WALL_CLOCK"};
     for (const auto& [k, v] : fast.vars) {
         bool switch_row = false;
         for (const char* r : kSwitchRows) switch_row = switch_row || k == r;
@@ -940,6 +948,33 @@ void test_yoshi_nx_profile() {
                       has(nx.vars, "NWIIU_GPU_BATCH", "2") && has(nx.vars, "NWIIU_SCAN_SKIP_DRC", "1"),
                   "yoshi-nx: chained runner rows, batched GPU submits, no GamePad readback");
     test::require(has(nx.vars, "NWIIU_SWAP_PACE", "1"), "yoshi-nx is paced");
+}
+
+// pmnx: color-splash-nx (Switch) = color-splash-fast + the shared speed sets, minus the Metal-only / optimiser
+// rows; every Color Splash correctness row (shader-key salts) is kept, so the offline Switch shader set matches.
+void test_color_splash_nx_profile() {
+    if (!title_config_present("color-splash.toml")) return;
+    const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/color-splash.toml";
+    const auto nx = title_profile_vars("color-splash-nx", path.c_str());
+    test::require(nx.found && nx.error.empty(), "color-splash-nx parses");
+    static const char* const kSwitchRows[] = {"NWIIU_GPU_BACKEND", "NWIIU_UPSCALE", "NWIIU_UPSCALE_ZEROCOPY",
+        "NWIIU_SHADER_OPTIMIZE", "NWIIU_MSL_SCALAR_REGS", "NWIIU_MSL_STATIC_VS_REGS", "NWIIU_METAL_PARALLEL_STAGES",
+        "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_AUDIO_WALL_CLOCK", "NWIIU_H264_PREWARM"};
+    for (const auto& [k, v] : builtin_profile_vars("color-splash-fast")) {
+        bool switch_row = false;
+        for (const char* r : kSwitchRows) switch_row = switch_row || k == r;
+        if (!switch_row) test::require(has(nx.vars, k.c_str(), v.c_str()), "color-splash-nx keeps row: " + k);
+    }
+    test::require(has(nx.vars, "NWIIU_GPU_BACKEND", "vulkan") && has(nx.vars, "NWIIU_UPSCALE", "off") &&
+                      has(nx.vars, "NWIIU_SHADER_OPTIMIZE", "0") && has(nx.vars, "NWIIU_MSL_SCALAR_REGS", "0"),
+                  "color-splash-nx: SPIR-V device, no MetalFX, plain SPIR-V modules");
+    test::require(has(nx.vars, "NWIIU_RENDER_THREAD", "1") && has(nx.vars, "NWIIU_HOST_THREADS", "0") &&
+                      has(nx.vars, "NWIIU_RENDER_THREAD_RING", "256"),
+                  "color-splash-nx: live render thread with a small ring");
+    test::require(has(nx.vars, "NWIIU_AUDIO_WALL_CLOCK", "0") && has(nx.vars, "NWIIU_SCAN_GUEST_SKIP", "1") &&
+                      has(nx.vars, "NWIIU_INDIRECT_CHAIN", "1"),
+                  "color-splash-nx: Switch amplifier rows (swap-clock audio, no guest scan copy, indirect chain)");
+    test::require(has(nx.vars, "NWIIU_SWAP_PACE", "1"), "color-splash-nx is paced");
 }
 
 // wp12: unpaced play is harvest-only. No built-in profile and no shipped title config (every
@@ -1242,6 +1277,7 @@ int main() {
     test_shared_fast_profiles();
     test_yoshi_fast_profile();
     test_yoshi_nx_profile();
+    test_color_splash_nx_profile();
     test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();

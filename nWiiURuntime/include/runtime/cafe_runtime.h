@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/executor.h"
 #include "runtime/cafe_proc_ui.h"
 #include "runtime/cafe_padscore.h"
@@ -8,9 +10,12 @@
 #include "runtime/pad_latch.h"
 #include "runtime/stick_dpad.h"
 #include "runtime/vpad_input.h"
+#include "runtime/ax_offload.h"
 
 #include <array>
+#include <exception>
 #include <atomic>
+#include <string_view>
 #include <mutex>
 #include <map>
 #include <memory>
@@ -24,20 +29,54 @@ struct AxCapture;
 class CafeRuntime {
 public:
     explicit CafeRuntime(ExecutionImage& image);
+    ~CafeRuntime();
     void attach_machine(Machine& machine) {
         machine_ = &machine;
         gx2_.attach_machine(machine);
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
+    // pmstall NWIIU_HOT_IMPORT: a gate-free fast path for module::symbol, bound next to its handler by
+    // register_imports (never for guest redirects or missing-import stubs).
+    void register_fast_handler(const std::string& module, const std::string& symbol, FastHleBinding binding) {
+        fast_handlers_[module + "::" + symbol] = binding;
+    }
+    // The registered (wrapped) handler, nullptr if none (tests bind late-registered imports with it).
+    const HleHandler* find_handler(const std::string& module, const std::string& symbol) const {
+        const auto m = handlers_.find(module);
+        if (m == handlers_.end()) return nullptr;
+        const auto h = m->second.find(symbol);
+        return h == m->second.end() ? nullptr : &h->second;
+    }
+    // best5d: AX voice calls made with a NULL voice (ignored, return 0) - see is_ax_voice_call.
+    uint64_t ax_null_voice_calls() const { return ax_null_voice_calls_.load(std::memory_order_relaxed); }
+    // snd_core functions whose first argument is an AXVoice* (not acquire / global queries).
+    static bool is_ax_voice_call(std::string_view symbol) {
+        return symbol.starts_with("AXSetVoice") || symbol.starts_with("AXGetVoice") ||
+               symbol.starts_with("AXCheckVoice") || symbol.starts_with("AXIsVoice") ||
+               symbol == "AXVoiceBegin" || symbol == "AXVoiceEnd" || symbol == "AXVoiceIsProtected" ||
+               symbol == "AXFreeVoice";
+    }
     void register_imports(Executor& executor,
                           const std::map<uint32_t, uint32_t>& guest_imports = {}) const;
     void service_audio_frame();
     void service_audio_clock(uint64_t monotonic_ns, uint32_t restart_ms = 100);
+    // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK (runtime/audio_pace.h): queue exactly `frames` AX frames.
+    void service_audio_frames(uint32_t frames);
+    // nxaudio3: AX frames queued by service_audio_* whose callbacks have not begun (still to be produced)
+    uint32_t audio_frames_pending() const;
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
     void set_audio_aux_enabled(bool enabled) { audio_aux_enabled_ = enabled; }
+    // nxbest3 NWIIU_AX_SILENT (default = NWIIU_MUTE): nobody hears the AX output, so per AX frame only the
+    // guest frame callbacks run and the voices advance (offset / playing / loop state the guest reads, exactly as
+    // the mix would move them); no sample decode, bus mix, aux/final-mix callbacks, final-mix upsample or host
+    // capture. pop_audio_frame() then never returns a frame.
+    void set_audio_silent(bool silent) { audio_silent_ = silent; }
+    bool audio_silent() const { return audio_silent_; }
+    static bool audio_silent_from_env(const char* ax_silent, const char* mute);
+    uint64_t audio_silent_frames() const { return audio_silent_frames_; }
     void reset_audio_host_clock() { audio_host_ns_ = audio_host_fraction_ = 0; }
     static constexpr size_t kAudioFrameSamples = 144 * 2;
     void capture_audio_frame(uint32_t data);
@@ -50,6 +89,31 @@ public:
                                 uint32_t function, uint32_t user_data) const;
     void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
     void end_audio_callback(AudioCallbackStage stage, uint32_t data);
+    // fable-L2 NWIIU_NX_AUDIO_OFFLOAD (default off; runtime/ax_offload.h). Per AX frame the guest thread only
+    // snapshots the playing voices, moves their positions / ramps in closed form and copies finished planes; the
+    // sample decode and the bus mix run on a worker thread (mode thread: the mix of frame n is carried by frame
+    // n + delay) or on the guest thread (mode lean: same frame, same guest memory as the stock mix). Planes that
+    // are silent and already zero in guest memory are not rewritten. Guest callbacks and their order are untouched.
+    // Call before the first AX frame (tests); the constructor reads the env words.
+    void set_ax_offload(axoff::Mode mode, uint32_t delay_frames = axoff::kDefaultDelay, bool verify = false);
+    axoff::Mode ax_offload_mode() const;
+    struct AxOffloadStats {
+        uint64_t frames{};          // AX frames through the offload path
+        uint64_t waits{};           // frames where the guest thread blocked for the worker
+        uint64_t wait_ns{};         // guest-thread time inside the worker join (spin + block)
+        uint64_t mix_ns{};          // decode + bus mix time (worker thread, or guest thread in mode lean)
+        uint64_t planes_written{};  // guest-memory plane writes
+        uint64_t planes_skipped{};  // silent planes left as they were
+        uint64_t fast_voices{};     // voice frames advanced in closed form
+        uint64_t slow_voices{};     // voice frames advanced sample by sample (near an end / loop point)
+        uint64_t verify_failures{}; // NWIIU_NX_AUDIO_OFFLOAD_VERIFY: a skipped plane was not zero in guest memory
+        uint64_t syncs{};           // ax_offload_sync drains (thread mode: savestate save / load only)
+    };
+    AxOffloadStats ax_offload_stats() const;
+    // Finishes every posted mix job and folds the worker's ADPCM history back into the voices (savestate, tests).
+    void ax_offload_sync();
+    // Hash of every AX voice's host state (tests; `decode_state` adds the ADPCM history / predictor).
+    uint64_t ax_voice_digest(bool decode_state) const;
     void set_vpad_input(VpadInput input);
     void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
@@ -57,6 +121,8 @@ public:
     // poll thread). VPADRead / KPAD read merge it with the main-thread sample
     // at read time, lock-free. nullptr = off (the main sample only).
     void set_fast_pad(const SeqLatch<VpadInput>* latch) { fast_pad_ = latch; }
+    void set_fast_pad_downs(std::atomic<uint32_t>* downs) { fast_pad_downs_ = downs; }
+    void set_fast_pad_down_counts(std::atomic<uint8_t>* counts) { fast_pad_down_counts_ = counts; }
     // The host pad as the guest sees it now (main sample merged with the fast one).
     VpadInput host_pad_sample() const;
     // nu-pad: stick -> hold bits for one VPADRead (VPAD_STICK_{L,R}_EMULATION_*
@@ -69,6 +135,9 @@ public:
     void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
                           uint64_t arrival_us = 0);
     void cancel_vpad_touch();
+    // nustate (savestate.h): AX voices + callbacks, pad edge state, proc_ui,
+    // padscore, act, GX2. The host audio ring restarts empty.
+    void state_io(state::Archive& ar);
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }
@@ -115,7 +184,27 @@ private:
     AxVoice& ax_voice(uint32_t address);
     void trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice);
     int16_t decode_audio_sample(AxVoice& voice);
+    static int16_t ax_decode_sample(const GuestMemory& memory, AxVoice& voice);
+    static bool ax_advance_voice(const GuestMemory& memory, AxVoice& voice);
+    struct AxMixJob;
+    struct AxOffloadState;
+    static void ax_run_mix_job(const GuestMemory& memory, AxMixJob& job, AxOffloadState& state);
+    bool ax_advance_voice_params(AxVoice& voice);
+    void ax_offload_begin();
+    void ax_offload_finish(size_t device);
+    void ax_offload_clear(size_t device);
+    void ax_offload_restart();
+    void ax_offload_guest_aux(uint32_t data);
+    void ax_offload_verify_zero(uint32_t samples);
+    bool ax_offload_host_final() const;
+    uint32_t ax_offload_final_count() const;
+    const std::array<std::array<int32_t, 144>, 2>& ax_offload_final_planes() const;
+    uint32_t ax_off_delay() const;
+    bool ax_off_verify() const;
     bool advance_audio_voice(AxVoice& voice);
+    void skip_audio_header(AxVoice& voice);
+    bool advance_audio_voice_silent(AxVoice& voice);
+    void advance_audio_frame_silent();
     void mix_audio_frame();
     void finish_audio_device(size_t device);
     void queue_audio_samples(uint32_t samples);
@@ -140,10 +229,16 @@ private:
     uint64_t audio_host_fraction_{};
     bool audio_aux_enabled_{true};
     bool audio_bulk_{};
+    bool audio_silent_{};
+    uint64_t audio_silent_frames_{};
     std::atomic<bool> audio_profile_{};
     std::shared_ptr<AxCapture> audio_capture_;
+    std::atomic<uint64_t> ax_null_voice_calls_{0};  // best5d
     std::array<AxVoice, 96> ax_voices_{};
-    std::array<std::array<int16_t, kAudioFrameSamples>, 64> audio_frames_{};
+    // fable-L2: the guest (re)set this voice's ADPCM history / predictor since the last mix snapshot.
+    std::array<bool, 96> ax_decode_reset_{};
+    std::unique_ptr<AxOffloadState> ax_off_;
+    std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
     size_t audio_write_{};
     size_t audio_count_{};
@@ -153,6 +248,10 @@ private:
     VpadInput vpad_input_{};
     SeqLatch<VpadInput> vpad_latch_;
     const SeqLatch<VpadInput>* fast_pad_{};
+    std::atomic<uint32_t>* fast_pad_downs_{};  // nxinput: pad-thread press edges
+    std::atomic<uint8_t>* fast_pad_down_counts_{};  // nxlatch: pad-thread press counts per button
+    FrameLatch frame_latch_;                   // nxlatch: NWIIU_PAD_LATCH_FRAMES (guest thread)
+    PressStretch press_stretch_;               // nxinput: NWIIU_PAD_MIN_READS (guest thread)
     stick_dpad::Pair stick_state_;
     stick_dpad::State kpad_pro_dpad_state_;
     stick_dpad::Modes stick_modes_;
@@ -184,5 +283,6 @@ private:
     CafeAct act_;
     Gx2Runtime gx2_;
     std::map<std::string, std::map<std::string, HleHandler>> handlers_;
+    std::map<std::string, FastHleBinding> fast_handlers_;  // "module::symbol"
 };
 } // namespace nwii::runtime

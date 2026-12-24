@@ -532,6 +532,58 @@ void test_vsync_grace_interval_limit() {
     test::require(lim2.first > 19.0 && lim2.first <= 29.98, "limit 1: interval 2 stays on the vblank grid");
 }
 
+
+// smooth2: NWIIU_VSYNC_GRACE_RECOVER_US. A wake overshoot of 0.5 ms per frame, absorbed by grace,
+// slides the grid every frame (rate < 59.94). With recovery the long-run rate returns to the
+// vblank rate; a single 3 ms late frame is still absorbed (one flip, no lost vblank).
+void test_vsync_grace_recover() {
+    auto run = [](int64_t recover, int64_t late_every, int64_t late_ns, uint64_t* rec) {
+        Fake a;
+        auto p = a.make();
+        p->set_vsync_grace_ns(4000000);
+        p->set_grace_max_interval(1);
+        p->set_grace_recover_ns(recover);
+        std::vector<int64_t> flips;
+        for (int i = 0; i < 1200; ++i) {
+            a.now += 6000000 + ((late_every && i % late_every == late_every - 1) ? late_ns : 0);
+            p->swap(1);
+            a.now += 500000;  // timer wake overshoot
+            p->wait_vsync();
+            flips.push_back(a.now);
+        }
+        if (rec) *rec = p->grace_recovered_ns();
+        return rate(flips);
+    };
+    uint64_t rec = 0;
+    const double off = run(0, 0, 0, nullptr);
+    test::require(off < 59.5, "grace slides the grid under wake overshoot (rate below 59.94)");
+    const double on = run(1000000, 0, 0, &rec);
+    test::require(on > 59.7 && on < 60.2 && rec > 0, "grace recover restores the vblank rate");
+    // Late frames (3 ms over budget every 10th frame): no frame costs a whole extra vblank.
+    Fake a;
+    auto p = a.make();
+    p->set_vsync_grace_ns(4000000);
+    p->set_grace_max_interval(1);
+    p->set_grace_recover_ns(1000000);
+    std::vector<int64_t> flips;
+    for (int i = 0; i < 600; ++i) {
+        a.now += 6000000 + (i % 10 == 9 ? 12500000 : 0);
+        p->swap(1);
+        a.now += 100000;
+        p->wait_vsync();
+        flips.push_back(a.now);
+    }
+    int over = 0;
+    for (size_t i = 1; i < flips.size(); ++i) over += (flips[i] - flips[i - 1]) > 25000000;
+    test::require(over == 0, "grace recover: 3 ms late frames never cost a whole vblank");
+    test::require(p->grace_offset_ns() >= 0 && p->grace_offset_ns() <= 4000000 * 2,
+                  "grace recover: outstanding shift bounded");
+    // Off by default: no recovery counters move.
+    uint64_t r0 = 1;
+    run(0, 0, 0, &r0);
+    test::require(r0 == 0, "grace recover default off");
+}
+
 // review-runtime 2026-12-06: grace may count a vblank only once. A vsync wait
 // right after an earlier wait returned (back-to-back GX2WaitForVsync, or a
 // wait loop) must wait a whole vblank again, as on hardware; before, every
@@ -751,5 +803,6 @@ int main() {
     test_vsync_grace();
     test_vsync_grace_counts_each_vblank_once();
     test_vsync_grace_interval_limit();
+    test_vsync_grace_recover();
     return 0;
 }

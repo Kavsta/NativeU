@@ -1,3 +1,4 @@
+#include "nx/title_paths.h"
 #include "nx/paths.h"
 // nxm2: the SDL_GPU subset NativeU's renderer uses (wiiu_gpu.h), implemented on deko3d for Horizon.
 // The runtime keeps its SDL_GPU seam unchanged; only this file knows deko3d. Structure of the deko3d calls
@@ -16,12 +17,16 @@
 // Clip/depth: deko3d's default device (OriginUpperLeft, NDC +Y up, depth 0..1) is SDL_GPU's convention.
 #include "nx/bc_mask.h"
 #include "nx/dk_map.h"
+#include "nx/file_diag.h"
+#include "nx/gpu_busy.h"
+#include "nx/gpu_pass.h"
 #include "nx/nx_platform.h"
 #include "nx/sdl_nx.h"
 #include "nx/draw_trial.h"
 #include "nx/submit_ring.h"
 #include "nx/tile_pick.h"
 #include "nx/uniform_bind.h"
+#include "runtime/nxpak.h"
 
 #include <SDL3/SDL.h>
 #include <deko3d.h>
@@ -29,11 +34,15 @@
 #include "nx/dk_count.h"
 #include "nx/bind_shadow.h"
 #include "runtime/uniform_range.h"
+#include "nx/uniform_hash.h"
+#include "nx/uniform_zero_ring.h"
 #include <switch.h>
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,6 +78,28 @@ const bool g_bind_shadow = nx_env_on("NWIIU_NX_BIND_SHADOW");
 const bool g_uniform_skip = nx_env_on("NWIIU_NX_UNIFORM_SKIP");
 const bool g_uniform_trim = nx_env_on("NWIIU_NX_UNIFORM_TRIM");
 const bool g_nolock = nx_env_on("NWIIU_NX_NOLOCK");
+// nxrender R2c (default off): NWIIU_NX_UNIFORM_HASH=1 = the UNIFORM_SKIP "same bytes as the last push" test by one
+// 64-bit content hash per binding (nx/uniform_hash.h) instead of a byte compare with a shadow copy + a second copy
+// into the shadow; NWIIU_NX_UNIFORM_CACHED=1 = uniform ring chunks in CPU-cached memory (writes at cache speed, not
+// uncached stores), each chunk's written range cleaned to memory (dkMemBlockFlushCpuCache) before the submit.
+const bool g_uniform_hash = nx_env_on("NWIIU_NX_UNIFORM_HASH");
+const bool g_uniform_cached = nx_env_on("NWIIU_NX_UNIFORM_CACHED");
+// nxrcpu2 (default off): NWIIU_NX_UNIFORM_ZERO_RING=1 = uniform chunks kept zero outside what the CPU wrote since the
+// command buffer's last acquire (nx/uniform_zero_ring.h): pushes skip the sparse hole and the zero padding, acquire
+// re-zeroes the recorded ranges. Counters in the 'nxrcpu2: zring' log line (every 4096 acquires).
+const bool g_zero_ring = nx_env_on("NWIIU_NX_UNIFORM_ZERO_RING");
+struct ZringStats {
+    std::atomic<uint64_t> acquires{0}, zeroed{0}, hole_skipped{0}, pad_skipped{0}, hole_written{0}, fresh_chunks{0};
+};
+ZringStats g_zring;
+// nxL1A (default off): NWIIU_NX_UNIFORM_SPARSE_NOHASH=1 = a sparse push is never hashed (no UNIFORM_SKIP test for it,
+// the binding's hash is forgotten so a later plain push cannot match it). Only pays when sparse skips are rare; the
+// 'nxL1A: uni' line (every 1024 acquires) gives plain / sparse pushes and their skips either way.
+const bool g_sparse_nohash = nx_env_on("NWIIU_NX_UNIFORM_SPARSE_NOHASH");
+struct UniPushStats {
+    std::atomic<uint64_t> plain{0}, plain_skip{0}, sparse{0}, sparse_skip{0}, sparse_unhashed{0};
+};
+UniPushStats g_unipush;
 
 void set_error(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 void set_error(const char* fmt, ...) {
@@ -224,6 +255,7 @@ struct SDL_GPUDevice {
     Pool images{"image", DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, 16u << 20};
     Pool buffers{"buffer", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, 4u << 20};
     Pool host{"host", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuUncached, 4u << 20};
+    Pool host_cached{"hostc", DkMemBlockFlags_CpuCached | DkMemBlockFlags_GpuUncached, 4u << 20};  // nxrender R2c
     Pool code{"code", DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code, 4u << 20,
               DK_SHADER_CODE_UNUSABLE_SIZE};
     Alloc image_desc, sampler_desc;
@@ -233,11 +265,23 @@ struct SDL_GPUDevice {
     nwii::nx::submit::Ring<SDL_GPUCommandBuffer*> ring;
     int open_cmdbufs{0};
     std::vector<SDL_GPUCommandBuffer*> idle_cmdbufs;
+    std::vector<SDL_GPUCommandBuffer*> all_cmdbufs;               // nxmembudget census
+    std::vector<SDL_GPUTransferBuffer*> live_transfers;           // nxmembudget census + spare trim
     std::unordered_map<uint64_t, SDL_GPUShader*> shaders;  // by code hash + stage
     std::string dksh_dir;
+    filediag::OpenStats dksh_opens;  // nxshade: loose DKSH open times (hardware FAT lookups)
     SDL_PropertiesID props{0};
     NxGpuStats stats{};
     std::unordered_set<uint64_t> missing_dumped;
+    // nxsync NWIIU_NX_GPU_BUSY=1 (diag): timestamp reports, 32 B per command buffer (begin top-of-pipe, end)
+    Alloc busy_mem;
+    uint32_t busy_slots{0}, busy_next{0};
+    nwii::nx::gpubusy::Merge busy;
+    // nxgpu NWIIU_NX_GPU_PASS=1 (diag): per-pass timestamp pairs (32 B per pass: begin, end), ring of slots
+    Alloc pass_mem;
+    uint32_t pass_slots{0}, pass_next{0};
+    nwii::nx::gpupass::Agg pass_agg;
+    uint64_t pass_overrun{0};
 };
 
 struct SDL_GPUTexture {
@@ -311,8 +355,10 @@ struct SDL_GPUCommandBuffer {
     std::vector<Alloc> cmd_mem;
     size_t cmd_used{0};
     std::vector<Alloc> uniform_mem;
+    std::vector<uint32_t> uniform_used;  // nxrender R2c: bytes written per chunk since acquire (cache clean range)
     size_t uniform_index{0};
     uint32_t uniform_cursor{0};
+    nwii::nx::zring::Dirty uni_dirty;  // nxrcpu2 NWIIU_NX_UNIFORM_ZERO_RING: ranges written since acquire
     SDL_GPUGraphicsPipeline* pipeline{};
     bool in_pass{false};
     bool in_compute{false};  // nxpic: a compute pass is open (compute pushes bind at once)
@@ -326,8 +372,18 @@ struct SDL_GPUCommandBuffer {
     uint32_t draws{0};
     nwii::nx::shadow::BindShadow shadow;     // nxdraw: per pass
     nwii::nx::shadow::ByteShadow uni_shadow; // nxdraw: per command buffer
+    nwii::nx::uhash::HashShadow uni_hash;    // nxrender: per command buffer (sparse pushes; R2c all pushes)
     std::atomic<std::thread::id> owner{};    // nxdraw: draw-path thread (NWIIU_NX_NOLOCK)
     DkFence fence{};  // nxspeed2: signalled when this submit has executed (async submit)
+    int busy_slot{-1};    // nxsync NWIIU_NX_GPU_BUSY: report slot (-1 = none)
+    bool busy_armed{false};
+    struct PassRec {  // nxgpu NWIIU_NX_GPU_PASS: one timestamped pass of this submit
+        uint32_t slot{0};
+        uint32_t draws0{0}, draws{0};
+        nwii::nx::gpupass::Key key{};
+    };
+    std::vector<PassRec> pass_recs;
+    int cur_pass{-1};  // index into pass_recs of the open pass (-1 = none / not timestamped)
 };
 
 // Passes are views of their command buffer.
@@ -374,6 +430,26 @@ void cmd_add_mem(void* user, DkCmdBuf cmd, size_t min_size) {
 
 // nxspeed2: a finished command buffer goes back to the idle list (its command memory and uniform chunks are reused).
 void retire_cmdbuf(SDL_GPUCommandBuffer* cb) {
+    if (cb->busy_armed) {  // nxsync NWIIU_NX_GPU_BUSY: the submit executed, its two timestamps are written
+        SDL_GPUDevice* d = cb->device;
+        auto* r = reinterpret_cast<volatile uint64_t*>(d->busy_mem.cpu() + size_t(cb->busy_slot) * 32);
+        const uint64_t b = r[1], e = r[3];  // four-word reports: {value, timestamp}
+        d->busy.add(b ? dkTimestampToNs(b) : 0, e ? dkTimestampToNs(e) : 0);
+        r[1] = 0;
+        r[3] = 0;
+        cb->busy_armed = false;
+    }
+    if (!cb->pass_recs.empty()) {  // nxgpu NWIIU_NX_GPU_PASS: every pass of this submit executed
+        SDL_GPUDevice* d = cb->device;
+        for (const auto& pr : cb->pass_recs) {
+            auto* r = reinterpret_cast<volatile uint64_t*>(d->pass_mem.cpu() + size_t(pr.slot) * 32);
+            const uint64_t b = r[1], e = r[3];
+            d->pass_agg.add(pr.key, b ? dkTimestampToNs(b) : 0, e ? dkTimestampToNs(e) : 0, pr.draws);
+            r[1] = 0;
+            r[3] = 0;
+        }
+        cb->pass_recs.clear();
+    }
     dkCmdBufClear(cb->cmd);
     cb->device->idle_cmdbufs.push_back(cb);
 }
@@ -421,60 +497,39 @@ void full_barrier(SDL_GPUCommandBuffer* cb) {
                     DkInvalidateFlags_Image | DkInvalidateFlags_Shader | DkInvalidateFlags_Descriptors);
 }
 
-bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
-    if (slot >= 4) return false;
-    if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
-        const uint32_t t = nwii::nx::shadow::trimmed_length(data, length);
-        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(
-            align_up32(length, DK_UNIFORM_BUF_ALIGNMENT) - align_up32(std::max<uint32_t>(t, 16), DK_UNIFORM_BUF_ALIGNMENT),
-            std::memory_order_relaxed);
-        length = t;
-    }
-    const uint32_t size = align_up32(std::max<uint32_t>(length, 16), DK_UNIFORM_BUF_ALIGNMENT);
-    if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
-    // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
-    // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
-    // unisize NWIIU_UNIFORM_RANGE: the renderer named c[] vectors this shader never reads: they are not copied
-    // (the ring keeps stale bytes there; the bound size stays the full image). The byte shadow is tagged with the
-    // hole set: a push is dropped only when bytes AND hole set equal the previous one (same bytes outside the
-    // holes were copied then).
-    const auto& holes = nwii::runtime::unirange::tl_push_holes();
-    const bool holed = stage < 2 && holes.n != 0;
-    const uintptr_t hole_tag = holed ? reinterpret_cast<uintptr_t>(holes.holes) : 0;
-    if (cb->uniform_skip && cb->ubo[stage][slot].set && cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length, hole_tag)) {
-        auto& c = nwii::nx::dkcount::counters();
-        c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
-        c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
-        return true;
-    }
+// Room for `size` bytes (aligned) in the command buffer's uniform ring; nullptr when the host pool is exhausted.
+uint8_t* uniform_alloc(SDL_GPUCommandBuffer* cb, uint32_t size, DkGpuAddr& gpu) {
     for (;;) {
         if (cb->uniform_index < cb->uniform_mem.size() && cb->uniform_cursor + size <= kUniformChunk) break;
         if (cb->uniform_index < cb->uniform_mem.size()) {
+            if (g_uniform_cached) cb->uniform_used[cb->uniform_index] = cb->uniform_cursor;
             ++cb->uniform_index;
             cb->uniform_cursor = 0;
             continue;
         }
         NX_LOCK;  // shared host allocator (only on ring growth)
-        Alloc a = cb->device->host.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
-        if (!a) return false;
+        Pool& pool = g_uniform_cached ? cb->device->host_cached : cb->device->host;
+        Alloc a = pool.allocate(cb->device->dev, kUniformChunk, DK_UNIFORM_BUF_ALIGNMENT);
+        if (!a) return nullptr;
+        if (g_zero_ring) {  // nxrcpu2: a new chunk starts all zero (pool memory may hold an earlier owner's bytes)
+            std::memset(a.cpu(), 0, kUniformChunk);
+            g_zring.fresh_chunks.fetch_add(1, std::memory_order_relaxed);
+        }
         cb->uniform_mem.push_back(a);
+        cb->uniform_used.push_back(0);
     }
     const Alloc& chunk = cb->uniform_mem[cb->uniform_index];
-    if (holed) {
-        const uint32_t copied = nwii::runtime::unirange::copy_skipping(
-            chunk.cpu() + cb->uniform_cursor, static_cast<const uint8_t*>(data), length, holes.holes, holes.n);
-        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(length - copied, std::memory_order_relaxed);
-    } else {
-        std::memcpy(chunk.cpu() + cb->uniform_cursor, data, length);
-    }
-    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, false);
-    if (zero_to > length) std::memset(chunk.cpu() + cb->uniform_cursor + length, 0, zero_to - length);
-    if (cb->uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length, hole_tag);
+    uint8_t* cpu = chunk.cpu() + cb->uniform_cursor;
+    gpu = chunk.gpu() + cb->uniform_cursor;
+    cb->uniform_cursor += size;
+    return cpu;
+}
+
+void uniform_bind(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, DkGpuAddr addr, uint32_t size) {
     auto& u = cb->ubo[stage][slot];
     u.set = true;
-    u.addr = chunk.gpu() + cb->uniform_cursor;
+    u.addr = addr;
     u.size = size;
-    cb->uniform_cursor += size;
     nwii::nx::dkcount::uniform_push(size);
     // nxpic (nx/uniform_bind.h): a push inside an open pass of its stage reaches the next draw/dispatch.
     const auto pass = cb->in_pass ? nwii::nx::ubo::Pass::render
@@ -482,8 +537,118 @@ bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void
     if (nwii::nx::ubo::bind_on_push(pass, stage))
         dkCmdBufBindUniformBuffer(cb->cmd, stage == 0 ? DkStage_Vertex : stage == 1 ? DkStage_Fragment : DkStage_Compute,
                                   slot, u.addr, u.size);
+}
+
+bool uniform_push(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* data, uint32_t length) {
+    if (slot >= 4) return false;
+    bool trimmed = false;
+    if (g_uniform_trim && stage < 2 && length > 16) {  // nxdraw: graphics stages only (see trimmed_length)
+        const uint32_t t = nwii::nx::shadow::trimmed_length(data, length);
+        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(
+            align_up32(length, DK_UNIFORM_BUF_ALIGNMENT) - align_up32(std::max<uint32_t>(t, 16), DK_UNIFORM_BUF_ALIGNMENT),
+            std::memory_order_relaxed);
+        trimmed = t < length;
+        length = t;
+    }
+    const uint32_t size = align_up32(std::max<uint32_t>(length, 16), DK_UNIFORM_BUF_ALIGNMENT);
+    if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
+    // nxdraw: byte-equal to the previous push of this binding: the old address still holds these bytes and is still
+    // the bound one (bind_uniforms rebinds the stored one at every pass begin), so nothing to do.
+    const auto& holes = nwii::runtime::unirange::tl_push_holes();
+    const bool holed = stage < 2 && holes.n != 0 && !g_zero_ring && !g_uniform_hash;
+    const uintptr_t hole_tag = holed ? reinterpret_cast<uintptr_t>(holes.holes) : 0;
+    uint64_t h = 0;
+    if (cb->uniform_skip && g_uniform_hash) h = nwii::nx::uhash::hash(data, length);
+    if (cb->uniform_skip && cb->ubo[stage][slot].set &&
+        (g_uniform_hash ? cb->uni_hash.same(uint32_t(stage), slot, h, length)
+                        : cb->uni_shadow.same_as_last(uint32_t(stage), slot, data, length, hole_tag))) {
+        auto& c = nwii::nx::dkcount::counters();
+        c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
+        c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        g_unipush.plain_skip.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    g_unipush.plain.fetch_add(1, std::memory_order_relaxed);
+    DkGpuAddr gpu{};
+    uint8_t* cpu = uniform_alloc(cb, size, gpu);
+    if (cpu == nullptr) return false;
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(length, size, cb->uniform_skip, trimmed);
+    if (holed) {
+        const auto copied = nwii::runtime::unirange::copy_skipping(
+            cpu, static_cast<const uint8_t*>(data), length, holes.holes, holes.n);
+        nwii::nx::dkcount::counters().uniform_trim_saved.fetch_add(length - copied, std::memory_order_relaxed);
+        if (zero_to > length) std::memset(cpu + length, 0, zero_to - length);
+    } else {
+        const auto saved = nwii::nx::zring::write_plain(cpu, uint32_t(cb->uniform_index), cb->uniform_cursor - size, data,
+                                                        length, zero_to, g_zero_ring, &cb->uni_dirty);
+        if (saved.pad != 0) g_zring.pad_skipped.fetch_add(saved.pad, std::memory_order_relaxed);
+    }
+    if (cb->uniform_skip && g_uniform_hash) {
+        cb->uni_hash.record(uint32_t(stage), slot, h, length);
+    } else {
+        if (cb->uniform_skip) cb->uni_shadow.record(uint32_t(stage), slot, data, length, hole_tag);
+        cb->uni_hash.forget(uint32_t(stage), slot);
+    }
+    uniform_bind(cb, stage, slot, gpu, size);
     return true;
 }
+
+}  // namespace
+
+// nxrender R2b NWIIU_NX_UNIFORM_SPARSE (runtime/wiiu_gpu.h push_uniform): head + hole + tail, the hole never read
+// from the CPU side; zero_hole writes it as zeros (exact), else it keeps what the ring slot held.
+bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, const void* head,
+                                uint32_t head_bytes, uint32_t hole_bytes, const void* tail, uint32_t tail_bytes,
+                                bool zero_hole) {
+    DrawLock nx_lock_(cb);
+    if (slot >= 4 || stage < 0 || stage > 1) return false;
+    const auto l = nwii::nx::uhash::sparse_layout(head_bytes, hole_bytes, tail, tail_bytes, zero_hole, g_uniform_trim);
+    const uint32_t size = align_up32(std::max<uint32_t>(l.length, 16), DK_UNIFORM_BUF_ALIGNMENT);
+    if (size > DK_UNIFORM_BUF_MAX_SIZE) return false;
+    auto& c = nwii::nx::dkcount::counters();
+    if (g_uniform_trim)
+        c.uniform_trim_saved.fetch_add(align_up32(head_bytes + hole_bytes + tail_bytes, DK_UNIFORM_BUF_ALIGNMENT) - size,
+                                       std::memory_order_relaxed);
+    const uint64_t h = g_sparse_nohash ? 0
+                                       : nwii::nx::uhash::sparse_hash(head, head_bytes,
+                                                                      l.length > head_bytes ? hole_bytes : 0, tail,
+                                                                      l.tail_len);
+    if (!g_sparse_nohash && cb->uniform_skip && cb->ubo[stage][slot].set &&
+        cb->uni_hash.same(uint32_t(stage), slot, h, l.length)) {
+        c.uniform_skips.fetch_add(1, std::memory_order_relaxed);
+        c.uniform_bytes_saved.fetch_add(size, std::memory_order_relaxed);
+        g_unipush.sparse_skip.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    g_unipush.sparse.fetch_add(1, std::memory_order_relaxed);
+    DkGpuAddr gpu{};
+    uint8_t* cpu = uniform_alloc(cb, size, gpu);
+    if (cpu == nullptr) return false;
+    const uint32_t end = l.tail_len != 0 ? l.tail_at + l.tail_len : head_bytes;
+    // nxface (best4 merge): a trimmed sparse push also zeroes the whole bound range (same stale-ring rule as uniform_push).
+    const bool trimmed = g_uniform_trim && l.length < head_bytes + hole_bytes + tail_bytes;
+    const uint32_t zero_to = nwii::nx::shadow::zero_fill_to(std::max(end, l.length), size, cb->uniform_skip, trimmed);
+    // nxrcpu2: head, hole zeros, tail, padding zeros (or, NWIIU_NX_UNIFORM_ZERO_RING, head + tail into a zero slot)
+    const auto saved = nwii::nx::zring::write_sparse(cpu, uint32_t(cb->uniform_index), cb->uniform_cursor - size, l,
+                                                     head, head_bytes, tail, end, zero_to, g_zero_ring, &cb->uni_dirty);
+    if (g_zero_ring) {
+        g_zring.hole_skipped.fetch_add(saved.hole, std::memory_order_relaxed);
+        g_zring.pad_skipped.fetch_add(saved.pad, std::memory_order_relaxed);
+    } else {
+        g_zring.hole_written.fetch_add(l.zero_to - l.zero_from, std::memory_order_relaxed);
+    }
+    cb->uni_shadow.forget(uint32_t(stage), slot);
+    if (g_sparse_nohash) {  // nxL1A: no hash = nothing a later push may match
+        cb->uni_hash.forget(uint32_t(stage), slot);
+        g_unipush.sparse_unhashed.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        cb->uni_hash.record(uint32_t(stage), slot, h, l.length);
+    }
+    uniform_bind(cb, stage, slot, gpu, size);
+    return true;
+}
+
+namespace {
 
 void bind_uniforms(SDL_GPUCommandBuffer* cb) {
     for (int s = 0; s < 2; ++s)
@@ -511,6 +676,8 @@ NxGpuStats nx_sdl_gpu_stats() {
     NX_LOCK;
     if (!g_device) return NxGpuStats{};
     NxGpuStats s = g_device->stats;
+    s.gpu_busy_ns = g_device->busy.busy_ns();  // nxsync NWIIU_NX_GPU_BUSY
+    s.gpu_busy_spans = g_device->busy.spans();
     {
         auto& c = nwii::nx::dkcount::counters();
         s.dk_cmds = c.cmds.load(std::memory_order_relaxed);
@@ -529,6 +696,90 @@ NxGpuStats nx_sdl_gpu_stats() {
     return s;
 }
 
+NxGpuMemStats nx_sdl_gpu_mem_stats() {
+    NX_LOCK;
+    NxGpuMemStats m;
+    if (!g_device) return m;
+    auto* d = g_device;
+    m.cmdbufs = d->all_cmdbufs.size();
+    m.idle_cmdbufs = d->idle_cmdbufs.size();
+    const auto sum = [](const std::vector<Alloc>& v) {
+        uint64_t b = 0;
+        for (const auto& a : v) b += a.size;
+        return b;
+    };
+    for (auto* cb : d->all_cmdbufs) {
+        m.cmd_bytes += sum(cb->cmd_mem);
+        m.uniform_bytes += sum(cb->uniform_mem);
+    }
+    for (auto* cb : d->idle_cmdbufs) {
+        m.idle_cmd_bytes += sum(cb->cmd_mem);
+        m.idle_uniform_bytes += sum(cb->uniform_mem);
+    }
+    m.transfers = d->live_transfers.size();
+    for (auto* t : d->live_transfers) {
+        m.transfer_bytes += t->mem.size;
+        m.spares += t->spares.size();
+        for (const auto& sp : t->spares) {
+            m.spare_bytes += sp.mem.size;
+            if (d->ring.done(sp.serial)) m.idle_spare_bytes += sp.mem.size;
+        }
+    }
+    m.image_reserved = d->images.reserved();
+    m.buffer_reserved = d->buffers.reserved();
+    m.host_reserved = d->host.reserved();
+    m.code_reserved = d->code.reserved();
+    return m;
+}
+
+uint64_t nx_sdl_trim_spares(uint64_t want) {
+    NX_LOCK;
+    if (!g_device) return 0;
+    auto* d = g_device;
+    run_deferred(d);  // retire finished submits first so their serials count as done
+    const uint64_t before = d->host.reserved();
+    uint64_t picked = 0;
+    for (auto* t : d->live_transfers) {
+        if (picked >= want) break;
+        auto& sp = t->spares;
+        for (size_t i = 0; i < sp.size() && picked < want;) {
+            if (d->ring.done(sp[i].serial)) {  // no submit in flight reads it; spares are never named by open cmdbufs
+                picked += sp[i].mem.size;
+                d->host.release(sp[i].mem);
+                sp.erase(sp.begin() + long(i));
+            } else {
+                ++i;
+            }
+        }
+    }
+    const uint64_t after = d->host.reserved();
+    return before > after ? before - after : 0;
+}
+
+uint64_t nx_sdl_trim_rings(uint64_t want, unsigned keep_uniform_chunks) {
+    NX_LOCK;
+    if (!g_device) return 0;
+    auto* d = g_device;
+    run_deferred(d);
+    const uint64_t before = d->host.reserved();
+    uint64_t picked = 0;
+    for (auto* cb : d->idle_cmdbufs) {  // retired (fence passed) or cancelled: nothing reads their memory
+        if (picked >= want) break;
+        while (cb->uniform_mem.size() > keep_uniform_chunks) {
+            picked += cb->uniform_mem.back().size;
+            d->host.release(cb->uniform_mem.back());
+            cb->uniform_mem.pop_back();
+        }
+        while (cb->cmd_mem.size() > 1) {  // dkCmdBufClear dropped them; acquire re-adds chunk 0 and grows again
+            picked += cb->cmd_mem.back().size;
+            d->host.release(cb->cmd_mem.back());
+            cb->cmd_mem.pop_back();
+        }
+    }
+    const uint64_t after = d->host.reserved();
+    return before > after ? before - after : 0;
+}
+
 // ---------------------------------------------------------------- device
 extern "C" {
 
@@ -544,23 +795,47 @@ SDL_GPUDevice* SDL_CreateGPUDevice(SDL_GPUShaderFormat format_flags, bool debug_
     auto* d = new SDL_GPUDevice;
     DkDeviceMaker maker;
     dkDeviceMakerDefaults(&maker);  // OriginUpperLeft, NDC +Y up, depth 0..1 = SDL_GPU convention
+    nwii::nx::boot_mark("gpu: dkDeviceCreate ...");
     d->dev = dkDeviceCreate(&maker);
+    nwii::nx::boot_mark("gpu: device created; dkQueueCreate (4 MiB cmd memory) ...");
     DkQueueMaker qmaker;
     dkQueueMakerDefaults(&qmaker, d->dev);
     qmaker.flags = DkQueueFlags_Graphics | DkQueueFlags_Compute;
     qmaker.commandMemorySize = 4u << 20;
     qmaker.flushThreshold = 512u << 10;
     d->queue = dkQueueCreate(&qmaker);
+    nwii::nx::boot_mark("gpu: queue created", true);
     d->image_desc = d->host.allocate(d->dev, kImageDescriptors * sizeof(DkImageDescriptor), DK_IMAGE_DESCRIPTOR_ALIGNMENT);
     d->sampler_desc =
         d->host.allocate(d->dev, kSamplerDescriptors * sizeof(DkSamplerDescriptor), DK_SAMPLER_DESCRIPTOR_ALIGNMENT);
     std::memset(d->image_desc.cpu(), 0, d->image_desc.size);
     std::memset(d->sampler_desc.cpu(), 0, d->sampler_desc.size);
     d->ring.set_depth(nwii::nx::submit::depth_from_env(std::getenv("NWIIU_NX_ASYNC_SUBMIT"), 0));
+    if (nwii::nx::gpubusy::enabled_from_env(std::getenv("NWIIU_NX_GPU_BUSY"))) {
+        d->busy_mem = d->host.allocate(d->dev, 32u * 1024u, 32);
+        if (d->busy_mem && d->busy_mem.cpu()) {
+            std::memset(d->busy_mem.cpu(), 0, d->busy_mem.size);
+            d->busy_slots = 1024;
+            nwii::nx::log("nxsync: GPU busy timestamps on (NWIIU_NX_GPU_BUSY, %u slots)", d->busy_slots);
+        }
+    }
+    if (nwii::nx::gpupass::enabled_from_env(std::getenv("NWIIU_NX_GPU_PASS"))) {
+        d->pass_mem = d->host.allocate(d->dev, 4096u * 32u, 32);
+        if (d->pass_mem && d->pass_mem.cpu()) {
+            std::memset(d->pass_mem.cpu(), 0, d->pass_mem.size);
+            d->pass_slots = 4096;
+            nwii::nx::log("nxgpu: per-pass GPU timestamps on (NWIIU_NX_GPU_PASS, %u slots)", d->pass_slots);
+        }
+    }
     nwii::nx::log("nxspeed2: async submit depth=%u (NWIIU_NX_ASYNC_SUBMIT, 0 = wait idle per submit)", d->ring.depth());
     const char* dir = std::getenv("NWIIU_NX_DKSH_DIR");
-    d->dksh_dir = dir && dir[0] ? dir : NX_GAME_ROOT "/dksh";
-    mkdir(NX_GAME_LOG "/spv", 0777);
+    d->dksh_dir = dir && dir[0] ? std::string(dir) : nwii::nx::title::path("dksh");
+    mkdir("sdmc:/nxport/spv", 0777);
+    if (const auto* pk = nwii::runtime::nxpak::init_for(d->dksh_dir))  // shaders.nxpak next to the DKSH folder (NWIIU_NX_PAK=0 disables)
+        nwii::nx::log("nxpak: %s/shaders.nxpak open, %zu entries, %llu bytes", pk->root().string().c_str(), pk->count(),
+                      static_cast<unsigned long long>(pk->file_size()));
+    else
+        nwii::nx::log("nxpak: no pack (loose files only)");
     g_device = d;
     nwii::nx::log("nxgpu: deko3d SDL_GPU device up; DKSH dir %s", d->dksh_dir.c_str());
     return d;
@@ -744,12 +1019,17 @@ SDL_GPUTransferBuffer* SDL_CreateGPUTransferBuffer(SDL_GPUDevice* d, const SDL_G
         delete t;
         return nullptr;
     }
+    d->live_transfers.push_back(t);
     return t;
 }
 
 void SDL_ReleaseGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t) {
     NX_LOCK;
     if (!t) return;
+    if (auto it = std::find(d->live_transfers.begin(), d->live_transfers.end(), t); it != d->live_transfers.end()) {
+        *it = d->live_transfers.back();
+        d->live_transfers.pop_back();
+    }
     d->ring.defer([d, t] {
         d->host.release(t->mem);
         for (auto& sp : t->spares) d->host.release(sp.mem);
@@ -806,56 +1086,168 @@ void* SDL_MapGPUTransferBuffer(SDL_GPUDevice* d, SDL_GPUTransferBuffer* t, bool 
 void SDL_UnmapGPUTransferBuffer(SDL_GPUDevice*, SDL_GPUTransferBuffer*) {}
 
 // ---------------------------------------------------------------- shaders / pipelines
+// nxprewarm (default off): NWIIU_NX_SHADER_PREFETCH=1 hashes the SPIR-V and reads the packed DKSH BEFORE the global
+// lock (SDL_CreateGPUShader from the prewarm threads), so the SD read of one worker no longer blocks the others' pipeline
+// creation; the lock only covers the code allocation + dkShaderInitialize. NWIIU_NX_PREWARM_STATS=1 logs the lock wait /
+// hold, the unlocked prefetch time and the pack reader counters ("nxprewarm:" lines).
+namespace {
+const bool g_shader_prefetch = nx_env_on("NWIIU_NX_SHADER_PREFETCH");
+const bool g_prewarm_stats = nx_env_on("NWIIU_NX_PREWARM_STATS");
+struct PrewarmStats {
+    std::atomic<uint64_t> calls{0}, lock_wait_us{0}, lock_hold_us{0}, prefetch_us{0}, prefetched{0}, dup{0};
+};
+PrewarmStats g_pws;
+struct ShaderPrefetch {  // the packed DKSH read ahead of the lock (whole entry decoded, control + code)
+    bool have = false;
+    uint64_t hash = 0, key = 0;
+    std::vector<uint8_t> file;
+    size_t total = 0;
+};
+uint64_t pws_us() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
+
+static uint64_t shader_key_of(uint64_t hash, int kind) {
+    return hash ^ (kind == 0 ? 0 : kind == 1 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full);
+}
+
 // kind: 0 vertex, 1 fragment, 2 compute. The DKSH is <fnv1a64(SPIR-V)>.<vert|frag|comp>.dksh.
-static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t code_size, int kind) {
+static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t code_size, int kind,
+                                  ShaderPrefetch* pre = nullptr) {
     const bool vertex = kind == 0;
     if (code_size == 0) {
         ++d->stats.shader_misses;
         set_error("nx: empty SPIR-V (GLSL not compiled offline yet, see sdmc:/switch/<title>/logs/glsl)");
         return nullptr;
     }
-    const uint64_t hash = dkmap::code_hash({code, code_size});
-    const uint64_t key = hash ^ (kind == 0 ? 0 : kind == 1 ? 0x9e3779b97f4a7c15ull : 0xc2b2ae3d27d4eb4full);
+    const uint64_t hash = pre ? pre->hash : dkmap::code_hash({code, code_size});
+    const uint64_t key = shader_key_of(hash, kind);
     if (auto it = d->shaders.find(key); it != d->shaders.end()) {
         ++it->second->refs;
+        if (pre) g_pws.dup.fetch_add(1, std::memory_order_relaxed);
         return it->second;
     }
     char hex[17];
     dkmap::hex16(hash, hex);
     const char* stage = kind == 0 ? "vert" : kind == 1 ? "frag" : "comp";
     const std::string path = d->dksh_dir + "/" + hex + "." + stage + ".dksh";
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) {
-        ++d->stats.shader_misses;
-        if (d->missing_dumped.insert(key).second) {
-            char spv[96];
-            std::snprintf(spv, sizeof spv, NX_GAME_LOG "/spv/%s.%s.spv", hex, stage);
-            if (FILE* o = std::fopen(spv, "wb")) {
-                std::fwrite(code, 1, code_size, o);
-                std::fclose(o);
-            }
-            if (d->stats.shader_misses <= 20 || d->stats.shader_misses % 100 == 0)
-                nwii::nx::log("nxgpu: no DKSH %s (miss %llu), SPIR-V dumped", path.c_str(),
-                              static_cast<unsigned long long>(d->stats.shader_misses));
-        }
-        set_error("nx: no DKSH for %s.%s", hex, stage);
-        return nullptr;
+    // nxpak: shaders.nxpak next to the DKSH folder (nxpak.h). Raw entries are read by range straight into the deko3d
+    // code block; zstd entries are decoded into `file`. A missing pack / key falls back to the loose file below.
+    namespace pk = nwii::runtime::nxpak;
+    const pk::Reader* pak = pk::global();
+    const pk::Entry* pe = nullptr;
+    const bool prefetched = pre != nullptr && pre->have;
+    if (prefetched) {
+        // read ahead of the lock: whole decoded entry, handled like a zstd / loose file below
+    } else if (pak) {
+        const std::string k = pak->key_for(path);
+        if (!k.empty()) pe = pak->find(k);
+        if (!pe) pak->note_miss();
     }
-    std::vector<uint8_t> file;
-    std::fseek(f, 0, SEEK_END);
-    file.resize(size_t(std::ftell(f)));
-    std::fseek(f, 0, SEEK_SET);
-    const size_t got = std::fread(file.data(), 1, file.size(), f);
-    std::fclose(f);
+    std::vector<uint8_t> file;       // whole DKSH (loose / zstd) or just header+control (raw pack entry)
+    size_t total = 0;                // full DKSH size
+    bool raw_pack = false;
+    if (prefetched) {
+        file = std::move(pre->file);
+        total = pre->total;
+    } else if (pe) {
+        raw_pack = pk::Reader::is_raw(*pe);
+        total = pe->raw_len;
+        if (raw_pack) {
+            uint32_t h[6] = {};
+            if (total < sizeof h || !pak->read_range(*pe, 0, sizeof h, reinterpret_cast<uint8_t*>(h)) ||
+                h[2] > total) {
+                set_error("nx: bad packed DKSH %s", path.c_str());
+                return nullptr;
+            }
+            file.resize(h[2]);  // control section
+            if (!pak->read_range(*pe, 0, file.size(), file.data())) {
+                set_error("nx: short packed DKSH %s", path.c_str());
+                return nullptr;
+            }
+        } else if (!pak->read(*pe, file)) {
+            set_error("nx: damaged packed DKSH %s", path.c_str());
+            return nullptr;
+        }
+    } else {
+        // nxshade: time every loose open; on a failure log errno + the raw FS Result and retry once (first hardware
+        // run: files present on the FAT32 card failed fopen, see platform/switch/include/nx/file_diag.h).
+        const uint64_t t0 = armGetSystemTick();
+        FILE* f = std::fopen(path.c_str(), "rb");
+        const int open_errno = f ? 0 : errno;
+        if (!f) {
+            svcSleepThread(2'000'000);
+            f = std::fopen(path.c_str(), "rb");
+            if (f) ++d->dksh_opens.retries_ok;
+        }
+        const uint64_t open_us = armTicksToNs(armGetSystemTick() - t0) / 1000;
+        if (d->dksh_opens.note(open_us, f != nullptr))
+            nwii::nx::log("nxgpu: slow DKSH open %llu us (%s, slow #%llu, opens=%llu mean=%llu us max=%llu us)",
+                          static_cast<unsigned long long>(open_us), f ? "ok" : "failed",
+                          static_cast<unsigned long long>(d->dksh_opens.slow),
+                          static_cast<unsigned long long>(d->dksh_opens.opens),
+                          static_cast<unsigned long long>(d->dksh_opens.mean_us()),
+                          static_cast<unsigned long long>(d->dksh_opens.max_us));
+        if (f && open_errno != 0)
+            nwii::nx::log("nxgpu: DKSH %s opened on the retry (first errno %d)", path.c_str(), open_errno);
+        if (!f && d->dksh_opens.fails <= 20) {
+            char res[40] = "n/a";
+            if (FsFileSystem* fs = fsdevGetDeviceFileSystem("sdmc")) {
+                char fp[FS_MAX_PATH];
+                std::snprintf(fp, sizeof fp, "%s", filediag::device_path(path.c_str()));
+                FsFile ff;
+                const Result rc = fsFsOpenFile(fs, fp, FsOpenMode_Read, &ff);
+                if (R_SUCCEEDED(rc)) {
+                    fsFileClose(&ff);
+                    std::snprintf(res, sizeof res, "fsFsOpenFile OK");
+                } else {
+                    filediag::format_result(rc, res, sizeof res);
+                }
+            }
+            struct stat st{};
+            const int sr = ::stat(path.c_str(), &st);
+            nwii::nx::log("nxgpu: DKSH open failed %s errno=%d (%s) retry errno=%d fs=%s stat=%d size=%lld",
+                          path.c_str(), open_errno, std::strerror(open_errno), errno, res, sr,
+                          sr == 0 ? static_cast<long long>(st.st_size) : -1LL);
+        }
+        if (!f) {
+            ++d->stats.shader_misses;
+            if (d->missing_dumped.insert(key).second) {
+                char spv[96];
+                std::snprintf(spv, sizeof spv, "sdmc:/nxport/spv/%s.%s.spv", hex, stage);
+                if (FILE* o = std::fopen(spv, "wb")) {
+                    std::fwrite(code, 1, code_size, o);
+                    std::fclose(o);
+                }
+                if (d->stats.shader_misses <= 20 || d->stats.shader_misses % 100 == 0)
+                    nwii::nx::log("nxgpu: no DKSH %s (miss %llu), SPIR-V dumped", path.c_str(),
+                                  static_cast<unsigned long long>(d->stats.shader_misses));
+            }
+            set_error("nx: no DKSH for %s.%s", hex, stage);
+            return nullptr;
+        }
+        std::fseek(f, 0, SEEK_END);
+        file.resize(size_t(std::ftell(f)));
+        std::fseek(f, 0, SEEK_SET);
+        const size_t got = std::fread(file.data(), 1, file.size(), f);
+        std::fclose(f);
+        if (got != file.size()) {
+            set_error("nx: short DKSH %s", path.c_str());
+            return nullptr;
+        }
+        total = file.size();
+    }
     struct DkshHeader {
         uint32_t magic, header_sz, control_sz, code_sz, programs_off, num_programs;
     } hdr{};
-    if (got != file.size() || file.size() < sizeof hdr) {
+    if (file.size() < sizeof hdr) {
         set_error("nx: short DKSH %s", path.c_str());
         return nullptr;
     }
     std::memcpy(&hdr, file.data(), sizeof hdr);
-    if (hdr.control_sz + uint64_t(hdr.code_sz) > file.size()) {
+    if (hdr.control_sz + uint64_t(hdr.code_sz) > total) {
         set_error("nx: bad DKSH %s", path.c_str());
         return nullptr;
     }
@@ -868,7 +1260,17 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
         set_error("nx: out of code memory");
         return nullptr;
     }
-    std::memcpy(s->code.cpu(), file.data() + hdr.control_sz, hdr.code_sz);
+    if (raw_pack) {
+        // no extra copy, no decode: the code section goes from the pack file into the GPU-visible block
+        if (!pak->read_range(*pe, hdr.control_sz, hdr.code_sz, static_cast<uint8_t*>(s->code.cpu()))) {
+            d->code.release(s->code);
+            delete s;
+            set_error("nx: short packed DKSH code %s", path.c_str());
+            return nullptr;
+        }
+    } else {
+        std::memcpy(s->code.cpu(), file.data() + hdr.control_sz, hdr.code_sz);
+    }
     DkShaderMaker maker;
     dkShaderMakerDefaults(&maker, s->code.block->mem, uint32_t(s->code.offset));
     maker.control = file.data();
@@ -882,12 +1284,83 @@ static SDL_GPUShader* load_shader(SDL_GPUDevice* d, const uint8_t* code, size_t 
     }
     d->shaders[key] = s;
     ++d->stats.shaders_loaded;
+    if (d->stats.shaders_loaded % 500 == 0) {
+        const auto st = pak ? pak->stats() : pk::Reader::Stats{};
+        nwii::nx::log("nxpak: shaders_loaded=%llu pack hits=%llu misses=%llu bytes=%llu loose_opens=%llu fails=%llu "
+                      "retry_ok=%llu mean=%llu us max=%llu us",
+                      static_cast<unsigned long long>(d->stats.shaders_loaded), static_cast<unsigned long long>(st.hits),
+                      static_cast<unsigned long long>(st.misses), static_cast<unsigned long long>(st.bytes),
+                      static_cast<unsigned long long>(d->dksh_opens.opens),
+                      static_cast<unsigned long long>(d->dksh_opens.fails),
+                      static_cast<unsigned long long>(d->dksh_opens.retries_ok),
+                      static_cast<unsigned long long>(d->dksh_opens.mean_us()),
+                      static_cast<unsigned long long>(d->dksh_opens.max_us));
+    }
     return s;
 }
 
+static void pws_log(const char* why) {
+    const auto st = nwii::runtime::nxpak::global() ? nwii::runtime::nxpak::global()->stats()
+                                                  : nwii::runtime::nxpak::Reader::Stats{};
+    nwii::nx::log("nxprewarm: %s calls=%llu prefetched=%llu dup=%llu lock_wait_ms=%llu lock_hold_ms=%llu prefetch_ms=%llu "
+                  "pack reads=%llu read_ms=%llu read_max_ms=%llu reader_wait_ms=%llu bytes=%llu",
+                  why, static_cast<unsigned long long>(g_pws.calls.load()),
+                  static_cast<unsigned long long>(g_pws.prefetched.load()), static_cast<unsigned long long>(g_pws.dup.load()),
+                  static_cast<unsigned long long>(g_pws.lock_wait_us.load() / 1000),
+                  static_cast<unsigned long long>(g_pws.lock_hold_us.load() / 1000),
+                  static_cast<unsigned long long>(g_pws.prefetch_us.load() / 1000),
+                  static_cast<unsigned long long>(st.reads), static_cast<unsigned long long>(st.read_us / 1000),
+                  static_cast<unsigned long long>(st.read_max_us / 1000),
+                  static_cast<unsigned long long>(st.wait_us / 1000), static_cast<unsigned long long>(st.bytes));
+}
+
+extern "C++" void nx_sdl_gpu_prewarm_stats(const char* why) {
+    if (g_prewarm_stats) pws_log(why);
+}
+
 SDL_GPUShader* SDL_CreateGPUShader(SDL_GPUDevice* d, const SDL_GPUShaderCreateInfo* info) {
+    const int kind = info->stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0 : 1;
+    if (!g_shader_prefetch && !g_prewarm_stats) {
+        NX_LOCK;
+        return load_shader(d, info->code, info->code_size, kind);
+    }
+    ShaderPrefetch pre;
+    const uint64_t t0 = pws_us();
+    if (g_shader_prefetch && info->code_size != 0) {
+        pre.hash = dkmap::code_hash({info->code, info->code_size});
+        pre.key = shader_key_of(pre.hash, kind);
+        bool known;
+        {
+            NX_LOCK;
+            known = d->shaders.count(pre.key) != 0;
+        }
+        namespace pk = nwii::runtime::nxpak;
+        if (!known) {
+            if (const pk::Reader* pak = pk::global()) {
+                char hex[17];
+                dkmap::hex16(pre.hash, hex);
+                const std::string path = d->dksh_dir + "/" + hex + "." + (kind == 0 ? "vert" : "frag") + ".dksh";
+                const std::string k = pak->key_for(path);
+                if (const pk::Entry* pe = k.empty() ? nullptr : pak->find(k)) {
+                    if (pak->read(*pe, pre.file)) {
+                        pre.total = pe->raw_len;
+                        pre.have = true;
+                        g_pws.prefetched.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        }
+    }
+    const uint64_t t1 = pws_us();
+    g_pws.prefetch_us.fetch_add(t1 - t0, std::memory_order_relaxed);
     NX_LOCK;
-    return load_shader(d, info->code, info->code_size, info->stage == SDL_GPU_SHADERSTAGE_VERTEX ? 0 : 1);
+    const uint64_t t2 = pws_us();
+    SDL_GPUShader* s = load_shader(d, info->code, info->code_size, kind, pre.hash != 0 ? &pre : nullptr);
+    const uint64_t t3 = pws_us();
+    g_pws.lock_wait_us.fetch_add(t2 - t1, std::memory_order_relaxed);
+    g_pws.lock_hold_us.fetch_add(t3 - t2, std::memory_order_relaxed);
+    if (g_prewarm_stats && g_pws.calls.fetch_add(1, std::memory_order_relaxed) % 2000 == 1999) pws_log("progress");
+    return s;
 }
 
 void SDL_ReleaseGPUShader(SDL_GPUDevice*, SDL_GPUShader* s) {
@@ -1044,10 +1517,34 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
         maker.userData = cb;
         maker.cbAddMem = cmd_add_mem;
         cb->cmd = dkCmdBufCreate(&maker);
+        d->all_cmdbufs.push_back(cb);
     }
     cb->cmd_used = 0;
     cb->uniform_index = 0;
     cb->uniform_cursor = 0;
+    std::fill(cb->uniform_used.begin(), cb->uniform_used.end(), 0u);
+    if (g_zero_ring) {  // nxrcpu2: this buffer's fence has passed (or it was never submitted): zero what it wrote
+        const uint64_t z = cb->uni_dirty.clear(cb->uniform_mem.size(), [cb](uint32_t chunk, uint32_t off, uint32_t len) {
+            std::memset(cb->uniform_mem[chunk].cpu() + off, 0, len);
+        });
+        g_zring.zeroed.fetch_add(z, std::memory_order_relaxed);
+    }
+    if (const uint64_t n = g_zring.acquires.fetch_add(1, std::memory_order_relaxed) + 1; n % 4096 == 0)
+        nwii::nx::log("nxrcpu2: zring on=%d acquires=%llu zeroed_kb=%llu hole_skipped_kb=%llu pad_skipped_kb=%llu "
+                      "hole_written_kb=%llu fresh_chunks=%llu",
+                      g_zero_ring ? 1 : 0, (unsigned long long)n, (unsigned long long)(g_zring.zeroed.load() >> 10),
+                      (unsigned long long)(g_zring.hole_skipped.load() >> 10),
+                      (unsigned long long)(g_zring.pad_skipped.load() >> 10),
+                      (unsigned long long)(g_zring.hole_written.load() >> 10),
+                      (unsigned long long)g_zring.fresh_chunks.load());
+    if (const uint64_t n = g_zring.acquires.load(std::memory_order_relaxed); n % 1024 == 0)
+        nwii::nx::log("nxL1A: uni acquires=%llu plain=%llu plain_skip=%llu sparse=%llu sparse_skip=%llu "
+                      "sparse_unhashed=%llu nohash=%d zring=%d",
+                      (unsigned long long)n, (unsigned long long)g_unipush.plain.load(),
+                      (unsigned long long)g_unipush.plain_skip.load(), (unsigned long long)g_unipush.sparse.load(),
+                      (unsigned long long)g_unipush.sparse_skip.load(),
+                      (unsigned long long)g_unipush.sparse_unhashed.load(), g_sparse_nohash ? 1 : 0,
+                      g_zero_ring ? 1 : 0);
     cb->pipeline = nullptr;
     cb->in_pass = false;
     cb->in_compute = false;
@@ -1058,13 +1555,22 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
     const char test = plan.length ? plan.at(nwii::nx::trial::ordinal.load(std::memory_order_acquire)) : '-';
     cb->bind_shadow = test == '-' ? g_bind_shadow : test == 'B';
     cb->uniform_skip = test == '-' ? g_uniform_skip : test == 'U';
+    cb->uni_hash.reset();
     cb->owner.store(std::this_thread::get_id(), std::memory_order_relaxed);
     for (auto& s : cb->ubo)
         for (auto& u : s) u = {};
     cb->transfers.clear();
     cb->draws = 0;
+    cb->pass_recs.clear();
+    cb->cur_pass = -1;
     ++d->open_cmdbufs;
     cmd_add_mem(cb, cb->cmd, kCmdChunk);
+    if (d->busy_slots != 0) {  // nxsync NWIIU_NX_GPU_BUSY: top-of-pipe timestamp at the start of the buffer
+        if (cb->busy_slot < 0 && d->busy_next < d->busy_slots) cb->busy_slot = int(d->busy_next++);
+        if (cb->busy_slot >= 0)
+            dkCmdBufReportCounter(cb->cmd, DkCounter_TimestampPipelineTop,
+                                  d->busy_mem.gpu() + uint64_t(cb->busy_slot) * 32);
+    }
     dkCmdBufBindImageDescriptorSet(cb->cmd, d->image_desc.gpu(), kImageDescriptors);
     dkCmdBufBindSamplerDescriptorSet(cb->cmd, d->sampler_desc.gpu(), kSamplerDescriptors);
     return cb;
@@ -1073,6 +1579,21 @@ SDL_GPUCommandBuffer* SDL_AcquireGPUCommandBuffer(SDL_GPUDevice* d) {
 // Returns the submit's serial (SDL fences wait for it).
 static uint64_t finish(SDL_GPUCommandBuffer* cb) {
     SDL_GPUDevice* d = cb->device;
+    if (g_uniform_cached && !cb->uniform_mem.empty()) {  // nxrender R2c: CPU-cached uniform chunks to memory first
+        const size_t last = std::min(cb->uniform_index, cb->uniform_mem.size() - 1);
+        cb->uniform_used[last] = std::max(cb->uniform_used[last], cb->uniform_index < cb->uniform_mem.size()
+                                                                     ? cb->uniform_cursor : 0u);
+        for (size_t i = 0; i <= last; ++i) {
+            const Alloc& a = cb->uniform_mem[i];
+            if (cb->uniform_used[i] != 0)
+                dkMemBlockFlushCpuCache(a.block->mem, uint32_t(a.offset), cb->uniform_used[i]);
+            cb->uniform_used[i] = 0;
+        }
+    }
+    if (d->busy_slots != 0 && cb->busy_slot >= 0) {  // nxsync NWIIU_NX_GPU_BUSY: end-of-pipe timestamp
+        dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, d->busy_mem.gpu() + uint64_t(cb->busy_slot) * 32 + 16);
+        cb->busy_armed = true;
+    }
     const DkCmdList list = dkCmdBufFinishList(cb->cmd);
     dkQueueSubmitCommands(d->queue, list);
     const bool async = d->ring.async();
@@ -1168,6 +1689,28 @@ void SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*) {}
 void SDL_PopGPUDebugGroup(SDL_GPUCommandBuffer*) {}
 
 // ---------------------------------------------------------------- render pass
+// nxgpu NWIIU_NX_GPU_PASS: open a timestamped pass record (begin end-of-pipe report). Caller holds the shim lock.
+static void pass_begin_ts(SDL_GPUCommandBuffer* cb, const nwii::nx::gpupass::Key& key) {
+    SDL_GPUDevice* d = cb->device;
+    cb->cur_pass = -1;
+    if (d->pass_slots == 0) return;
+    const uint32_t slot = d->pass_next++ % d->pass_slots;
+    SDL_GPUCommandBuffer::PassRec pr;
+    pr.slot = slot;
+    pr.draws0 = cb->draws;
+    pr.key = key;
+    cb->pass_recs.push_back(pr);
+    cb->cur_pass = int(cb->pass_recs.size()) - 1;
+    dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, d->pass_mem.gpu() + uint64_t(slot) * 32);
+}
+static void pass_end_ts(SDL_GPUCommandBuffer* cb) {
+    if (cb->cur_pass < 0) return;
+    auto& pr = cb->pass_recs[size_t(cb->cur_pass)];
+    pr.draws = cb->draws - pr.draws0;
+    dkCmdBufReportCounter(cb->cmd, DkCounter_Timestamp, cb->device->pass_mem.gpu() + uint64_t(pr.slot) * 32 + 16);
+    cb->cur_pass = -1;
+}
+
 SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GPUColorTargetInfo* colors,
                                           Uint32 num_colors, const SDL_GPUDepthStencilTargetInfo* depth) {
     NX_LOCK;
@@ -1222,6 +1765,16 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
             dkCmdBufClearDepthStencil(cb->cmd, cd, depth->clear_depth, cs ? 0xFF : 0, depth->clear_stencil);
         }
     }
+    if (cb->device->pass_slots != 0) {
+        nwii::nx::gpupass::Key k;
+        k.w = w;
+        k.h = h;
+        k.ncolors = uint8_t(num_colors);
+        k.depth = depth && depth->texture;
+        k.fmt = num_colors != 0 ? int32_t(colors[0].texture->info.format)
+                                : (k.depth ? int32_t(depth->texture->info.format) : 0);
+        pass_begin_ts(cb, k);
+    }
     cb->in_pass = true;
     cb->pipeline = nullptr;
     cb->shadow.reset();  // nxdraw: nothing bound before this pass is assumed
@@ -1236,6 +1789,7 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
 
 void SDL_EndGPURenderPass(SDL_GPURenderPass* pass) {
     NX_LOCK;
+    pass_end_ts(cb_of(pass));
     cb_of(pass)->in_pass = false;
 }
 
@@ -1244,6 +1798,8 @@ void SDL_BindGPUGraphicsPipeline(SDL_GPURenderPass* pass, SDL_GPUGraphicsPipelin
     DrawLock nx_lock_(cb);
     if (cb->pipeline == p) { nwii::nx::dkcount::pipeline_skip(); return; }  // shadow: same pipeline in this pass, all its state is already bound
     cb->pipeline = p;
+    if (cb->cur_pass >= 0 && p->fs && cb->pass_recs[size_t(cb->cur_pass)].key.fs == 0)  // nxgpu: first fragment shader labels the pass
+        cb->pass_recs[size_t(cb->cur_pass)].key.fs = p->fs->key;
     const DkShader* shaders[2] = {&p->vs->shader, &p->fs->shader};
     dkCmdBufBindShaders(cb->cmd, DkStageFlag_GraphicsMask, shaders, 2);
     dkCmdBufBindRasterizerState(cb->cmd, &p->raster);
@@ -1392,6 +1948,11 @@ SDL_GPUComputePass* SDL_BeginGPUComputePass(SDL_GPUCommandBuffer* cb, const SDL_
     for (uint32_t slot = 0; slot < 4; ++slot)
         if (cb->ubo[2][slot].set)
             dkCmdBufBindUniformBuffer(cb->cmd, DkStage_Compute, slot, cb->ubo[2][slot].addr, cb->ubo[2][slot].size);
+    if (cb->device->pass_slots != 0) {
+        nwii::nx::gpupass::Key k;
+        k.compute = true;
+        pass_begin_ts(cb, k);
+    }
     cb->in_compute = true;
     ++cb->device->stats.compute_passes;
     return reinterpret_cast<SDL_GPUComputePass*>(cb);
@@ -1417,6 +1978,7 @@ void SDL_DispatchGPUCompute(SDL_GPUComputePass* pass, Uint32 x, Uint32 y, Uint32
 }
 void SDL_EndGPUComputePass(SDL_GPUComputePass* pass) {
     NX_LOCK;
+    pass_end_ts(cb_of(pass));
     cb_of(pass)->in_compute = false;
     full_barrier(cb_of(pass));  // the next copy pass reads the storage writes
 }
@@ -1546,3 +2108,14 @@ void nx_gpu_native(void* device, void** dk_device, void** dk_queue) {
 const void* nx_gpu_texture_image(void* texture) { return &static_cast<SDL_GPUTexture*>(texture)->image; }
 void nx_gpu_lock() { g_mutex.lock(); }
 void nx_gpu_unlock() { g_mutex.unlock(); }
+
+// nxgpu NWIIU_NX_GPU_PASS=1: "pass_ms_f=.. | 1: <label> | .." for the passes retired since the last call, then reset.
+// Returns false when the word is off or no pass retired. Any thread.
+bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap) {
+    NX_LOCK;
+    if (!g_device || g_device->pass_slots == 0 || g_device->pass_agg.passes() == 0) return false;
+    const std::string r = nwii::nx::gpupass::report(g_device->pass_agg, frames, top_n);
+    std::snprintf(out, cap, "%s", r.c_str());
+    g_device->pass_agg.reset();
+    return true;
+}

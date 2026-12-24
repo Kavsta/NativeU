@@ -14,3 +14,12 @@ function(check_title id folder filename)
 endfunction()
 check_title(0005000010184e00 nxport-yoshi pj023.rpx)
 check_title(000500001F600B00 nxport-000500001f600b00 main.rpx)
+
+# A separate experiment can reuse the same RPX while keeping its own saves and logs.
+set(NWIIU_NX_TITLE pmcs-test)
+set(NWIIU_NX_RPX local.rpx)
+check_title(000500001F600B00 nxport-pmcs-test local.rpx)
+nativeu_title_paths("${temp}/main.cpp" "${temp}/title_paths.h")
+if(NOT nx_title STREQUAL "pmcs_test_nx" OR NOT nx_slug STREQUAL "pmcs-test" OR NOT nx_rpx STREQUAL "local.rpx")
+    message(FATAL_ERROR "Title overrides disagree between the runner and the platform constructor")
+endif()

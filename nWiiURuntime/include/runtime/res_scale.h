@@ -15,6 +15,9 @@
 //   NWIIU_RES_SCALE=2                   on (1 / unset / junk = off)
 //   NWIIU_RES_SCALE_TARGETS=1280x720    comma list of guest WxH to scale
 //                                       (default 1280x720; WWHD 1920x1080)
+//
+// NWIIU_RT_SCALE (render-target redefine rule, the downscale side): see
+// rt_scale.h. A Texture then carries `down` (GPU size = guest / down).
 
 #include <algorithm>
 #include <cerrno>
@@ -103,6 +106,13 @@ inline uint32_t scale_for(const Config& c, uint32_t w, uint32_t h) {
     return 1;
 }
 
+// GPU texture extent of a guest extent: *up / down (never below 1).
+inline uint32_t gpu_dim(uint32_t guest, uint32_t up, uint32_t down) {
+    const uint32_t u = up == 0 ? 1 : up;
+    const uint32_t d = down == 0 ? 1 : down;
+    return std::max<uint32_t>(1, guest * u / d);
+}
+
 // Viewport / scissor rectangles are given in guest pixels.
 struct RectF {
     float x{}, y{}, w{}, h{};
@@ -119,6 +129,38 @@ struct RectI {
 inline RectI scale_scissor(RectI r, uint32_t s) {
     const int k = static_cast<int>(s);
     return {r.x * k, r.y * k, r.w * k, r.h * k};
+}
+
+inline RectF scale_rect_f(RectF r, uint32_t up, uint32_t down) {
+    const float f = static_cast<float>(up == 0 ? 1 : up) /
+                    static_cast<float>(down == 0 ? 1 : down);
+    return {r.x * f, r.y * f, r.w * f, r.h * f};
+}
+// Scissor edges: floor the origin, ceil the far edge (never loses a pixel row).
+inline RectI scale_scissor_f(RectI r, uint32_t up, uint32_t down) {
+    const uint32_t u = up == 0 ? 1 : up;
+    const uint32_t d = down == 0 ? 1 : down;
+    const int x0 = static_cast<int>(static_cast<int64_t>(r.x) * u / d);
+    const int y0 = static_cast<int>(static_cast<int64_t>(r.y) * u / d);
+    const int x1 = static_cast<int>((static_cast<int64_t>(r.x + r.w) * u + d - 1) / d);
+    const int y1 = static_cast<int>((static_cast<int64_t>(r.y + r.h) * u + d - 1) / d);
+    return {x0, y0, x1 - x0, y1 - y0};
+}
+
+// Keep the top-left w x h texels of a wider image (row pitch src_w texels).
+inline std::vector<uint8_t> crop_rows(const std::vector<uint8_t>& src, uint32_t src_w,
+                                      uint32_t w, uint32_t h, uint32_t bpt) {
+    if (src_w == w) {
+        return std::vector<uint8_t>(src.begin(),
+                                    src.begin() + static_cast<size_t>(w) * h * bpt);
+    }
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h * bpt);
+    for (uint32_t y = 0; y < h; ++y) {
+        std::memcpy(out.data() + static_cast<size_t>(y) * w * bpt,
+                    src.data() + static_cast<size_t>(y) * src_w * bpt,
+                    static_cast<size_t>(w) * bpt);
+    }
+    return out;
 }
 
 // Nearest-neighbour upload: w*h texels of `bpt` bytes -> (w*s)*(h*s).

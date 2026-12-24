@@ -1,5 +1,8 @@
+#include "runtime/memory_watch.h"
 #include "runtime/cafe_capture_policy.h"
+#include "runtime/yield_park.h"
 #include "runtime/cafe_coreinit.h"
+#include "runtime/memory_commit.h"
 #include "runtime/cafe_cores.h"
 #include "runtime/cafe_locale.h"
 #include "runtime/cafe_time.h"
@@ -11,7 +14,9 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/cafe_swkbd.h"
 #include "runtime/machine.h"
+#include "runtime/patch_bypass.h"
 #include "runtime/cafe_thread_join.h"
+#include "runtime/write_gen.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,7 +29,9 @@
 #include <stdexcept>
 #include <iterator>
 #include <set>
+#include <span>
 #include <string>
+#include <vector>
 
 namespace nwii::runtime {
 namespace {
@@ -45,6 +52,45 @@ bool memcpy_fast_on() {
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     return on;
+}
+
+// nxbest3: the paged store (no arena: a Switch NRO) did OSBlockSet / OSBlockMove byte by byte through the checked
+// write8 path: OSBlockSet alone was 1.26 s per frame in the hardware load window (hw7). These copy page-sized chunks
+// through GuestMemory::write_bytes_bulk, which refuses (-> the byte loop) for traced/external/flat memories. Callers
+// validate the whole range first, so no partial-write fault differs from the byte loop.
+bool paged_bulk_fill(GuestMemory& memory, uint32_t destination, uint32_t count, uint8_t value, uint32_t pc) {
+    if (!memcpy_fast_on() || count == 0) return false;
+    std::array<uint8_t, 4096> chunk;
+    chunk.fill(value);
+    for (uint32_t done = 0; done < count;) {
+        const uint32_t n = std::min<uint32_t>(chunk.size(), count - done);
+        if (!memory.write_bytes_bulk(destination + done, std::span(chunk.data(), n), pc)) {
+            if (done == 0) return false;
+            for (uint32_t i = done; i < count; ++i) memory.write8(destination + i, value, pc);
+            return true;
+        }
+        done += n;
+    }
+    return true;
+}
+
+// memmove semantics for any overlap: the source is read whole before anything is written.
+bool paged_bulk_move(GuestMemory& memory, uint32_t destination, uint32_t source, uint32_t count, uint32_t pc) {
+    if (!memcpy_fast_on() || count == 0) return false;
+    // nxover: the title's ~142 OSBlockMove calls per frame are small; a stack buffer up to 1 KiB saves a heap
+    // allocation + zero fill per call (same bytes, same memmove order: the whole source is read first).
+    std::array<uint8_t, 1024> small;
+    std::vector<uint8_t> large;
+    std::span<uint8_t> bytes;
+    if (count <= small.size()) {
+        bytes = std::span(small.data(), count);
+    } else {
+        large.resize(count);
+        bytes = large;
+    }
+    memory.read_bytes(source, bytes, pc);
+    if (!memory.write_bytes_bulk(destination, bytes, pc)) return false;
+    return true;
 }
 
 // Opt-in queue provenance, including the original LR before an HLE reschedule.
@@ -132,6 +178,122 @@ bool guest_string_equals(GuestMemory& memory, uint32_t address,
     return true;
 }
 } // namespace
+
+namespace {
+// lock60 NWIIU_YIELD_PARK=<us> (default off): yield back-off for empty guest
+// poll loops (see runtime/yield_park.h). _STREAK / _MAX_INS tune the policy.
+// pmstall: the policy's tables are also touched by the gate-free OSFastMutex_Lock (NWIIU_HOT_IMPORT), so every
+// call into the YieldPark object holds this spin (the HLE gate alone no longer makes it single-writer).
+TinySpin& park_spin() {
+    static TinySpin spin;
+    return spin;
+}
+YieldPark* yield_park() {
+    static YieldPark* park = []() -> YieldPark* {
+        const char* us = std::getenv("NWIIU_YIELD_PARK");
+        // nxpark NWIIU_YIELD_PARK_EVENT=1: event-driven park (yield_park.h), timeout NWIIU_YIELD_PARK_EVENT_MS
+        // (default 3 ms); turns the policy on by itself.
+        const bool event = envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT"));
+        if (!event && (us == nullptr || std::atoi(us) <= 0)) return nullptr;
+        YieldPark::Config config;
+        config.event = event;
+        if (event) {
+            double ms = 3.0;
+            if (const char* v = std::getenv("NWIIU_YIELD_PARK_EVENT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+            config.park_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+            us = "event";
+        } else {
+            config.park_ticks = static_cast<uint64_t>(std::atoi(us)) *
+                                (abi::kBusClockSpeed / 4) / 1'000'000ull;
+        }
+        if (const char* v = std::getenv("NWIIU_YIELD_PARK_STREAK")) config.streak = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("NWIIU_YIELD_PARK_MAX_INS")) config.max_instructions = std::strtoull(v, nullptr, 10);
+        std::fprintf(stderr, "YIELD-PARK on us=%s ticks=%llu streak=%u max_ins=%llu\n", us,
+                     static_cast<unsigned long long>(config.park_ticks), config.streak,
+                     static_cast<unsigned long long>(config.max_instructions));
+        return new YieldPark(config);
+    }();
+    return park;
+}
+}  // namespace
+
+YieldPark::Stats yield_park_global_stats() {
+    const YieldPark* park = yield_park();
+    return park != nullptr ? park->stats() : YieldPark::Stats{};
+}
+
+// nxpark NWIIU_SUSPEND_WAIT=1 (runtime/suspend_wait.h): _MS fallback timeout (default 2), _STREAK.
+SuspendWait* CafeCoreinit::suspend_wait() {
+    static SuspendWait* wait = []() -> SuspendWait* {
+        if (!envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"))) return nullptr;
+        SuspendWait::Config config;
+        double ms = 2.0;
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_MS"); v != nullptr && std::atof(v) > 0) ms = std::atof(v);
+        config.timeout_ticks = static_cast<uint64_t>(ms * static_cast<double>(abi::kBusClockSpeed / 4) / 1000.0);
+        if (const char* v = std::getenv("NWIIU_SUSPEND_WAIT_STREAK")) config.streak = std::max(1, std::atoi(v));
+        std::fprintf(stderr, "SUSPEND-WAIT on ms=%.2f ticks=%llu streak=%u\n", ms,
+                     static_cast<unsigned long long>(config.timeout_ticks), config.streak);
+        return new SuspendWait(config);
+    }();
+    return wait;
+}
+
+bool CafeCoreinit::park_events_wanted() {
+    return envparse::flag(std::getenv("NWIIU_YIELD_PARK_EVENT")) ||
+           envparse::flag(std::getenv("NWIIU_SUSPEND_WAIT"));
+}
+
+void CafeCoreinit::park_event(uint32_t thread) {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr && park->config().event) {
+        for (const uint32_t t : park->on_event()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); thread != 0 && wait != nullptr) {
+        for (const uint32_t t : wait->on_change(thread)) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+void CafeCoreinit::park_release_all() {
+    if (machine_ == nullptr) return;
+    if (auto* park = yield_park(); park != nullptr) {
+        for (const uint32_t t : park->release_all()) {
+            if (machine_->is_waiting_on(t, YieldPark::kWaitObject)) {
+                machine_->wake_thread(t);
+                park->count_event_wake();
+            }
+        }
+    }
+    if (auto* wait = suspend_wait(); wait != nullptr) {
+        for (const uint32_t t : wait->release_all()) {
+            if (machine_->is_waiting_on(t, SuspendWait::kWaitObject)) machine_->wake_thread(t);
+        }
+    }
+}
+
+bool CafeCoreinit::suspend_wait_poll(CPUContext& cpu, uint32_t target, bool suspended) {
+    auto* wait = suspend_wait();
+    if (wait == nullptr || machine_ == nullptr) return false;
+    if (!wait->on_poll(machine_->current_thread_address(), target, cpu.lr, cpu.instruction_count,
+                                suspended)) {
+        return false;
+    }
+    cpu.pc = cpu.lr;
+    machine_->sleep_current_on(SuspendWait::kWaitObject, wait->config().timeout_ticks);
+    if ((wait->stats().parks & 0x3FFFu) == 0) {
+        const auto& st = wait->stats();
+        std::fprintf(stderr, "SUSPEND-WAIT polls=%llu parks=%llu change_wakes=%llu timeouts=%llu\n",
+                     static_cast<unsigned long long>(st.polls), static_cast<unsigned long long>(st.parks),
+                     static_cast<unsigned long long>(st.change_wakes), static_cast<unsigned long long>(st.timeouts));
+    }
+    return true;
+}
 
 CafeCoreinit::CafeCoreinit(
     ExecutionImage& image,
@@ -761,7 +923,8 @@ uint32_t CafeCoreinit::create_expanded_heap_impl(uint32_t base, uint32_t size,
         expanded_heaps_.contains(handle)) {
         return 0;
     }
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const uint32_t start = handle + abi::kExpandedHeapSize;
     const auto [found, inserted] = expanded_heaps_.try_emplace(
@@ -831,7 +994,8 @@ uint32_t CafeCoreinit::create_frame_heap(uint32_t base, uint32_t size,
         frame_heaps_.contains(handle)) {
         return 0;
     }
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const auto [found, inserted] = frame_heaps_.try_emplace(
         handle, FrameHeap{handle, handle + abi::kFrameHeapSize, end,
@@ -891,7 +1055,8 @@ uint32_t CafeCoreinit::create_unit_heap(uint32_t base, uint32_t size,
         return 0;
     }
 
-    validate_range(handle, end - handle, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin: heap creation checks the arena; headers back themselves
+      validate_range(handle, end - handle, pc, MemoryAccess::write); }
 
     const uint32_t block_count = (end - start) / aligned_block_size;
     const uint32_t actual_end = start + block_count * aligned_block_size;
@@ -1021,7 +1186,8 @@ uint32_t CafeCoreinit::init_block_heap(
 
     validate_range(handle, abi::kBlockHeapSize, pc,
                    MemoryAccess::write);
-    validate_range(start, end - start, pc, MemoryAccess::write);
+    { const ArenaCheckOnly check_only;  // pmwin
+      validate_range(start, end - start, pc, MemoryAccess::write); }
 
     for (uint32_t offset = 0; offset < abi::kBlockHeapSize; offset += 4) {
         abi::write_u32(memory_, handle, offset, 0, pc);
@@ -2662,6 +2828,11 @@ void CafeCoreinit::init_mutex(uint32_t address, uint32_t pc) {
 }
 void CafeCoreinit::init_fast_mutex(uint32_t address, uint32_t name,
                                    uint32_t pc) {
+    std::lock_guard<TinySpin> guard(fm_spin_);
+    init_fast_mutex_locked(address, name, pc);
+}
+void CafeCoreinit::init_fast_mutex_locked(uint32_t address, uint32_t name,
+                                          uint32_t pc) {
     if (NWII_CACHED_GETENV("NWIIU_MUTEX_TRACE") != nullptr) {
         static uint32_t traces = 0;
         if (traces++ < 256) {
@@ -2707,7 +2878,7 @@ CafeCoreinit::FastMutexState& CafeCoreinit::fast_mutex(
     // Some Cafe libraries use statically zero-initialized fast mutexes and
     // acquire them before their explicit init path has run.
     if (found == fast_mutexes_.end() && tag == 0) {
-        init_fast_mutex(address, 0, pc);
+        init_fast_mutex_locked(address, 0, pc);
         found = fast_mutexes_.find(address);
         tag = abi::read_u32(memory_, address, abi::kMutexTagOffset, pc);
     }
@@ -2838,6 +3009,111 @@ HleAction CafeCoreinit::try_lock_mutex(uint32_t address, CPUContext& cpu) {
     return HleAction::return_to_lr;
 }
 
+// lock60: wake threads YieldPark parked on this mutex's poll loop.
+void CafeCoreinit::yield_park_wake(uint32_t mutex_address) {
+    auto* park = yield_park();
+    if (park == nullptr || machine_ == nullptr) return;
+    std::vector<uint32_t> woken;
+    {
+        std::lock_guard<TinySpin> guard(park_spin());
+        if (park->parked_count() == 0) return;
+        woken = park->on_unlock(machine_->current_thread_address(), mutex_address);
+    }
+    for (const uint32_t thread : woken) {
+        if (machine_->is_waiting_on(thread, YieldPark::kWaitObject)) {
+            machine_->wake_thread(thread);
+        }
+    }
+}
+
+// nxtaskwait: wake workers a TaskWait row parked on this key (runtime/task_wait.h).
+void CafeCoreinit::task_wait_wake(uint32_t key, bool unlock) {
+    if (machine_ == nullptr) return;
+    std::vector<uint32_t> woken;
+    {
+        std::lock_guard<TinySpin> guard(fm_spin_);
+        if (task_wait_.parked_count() == 0) return;
+        woken = task_wait_.wake(key);
+    }
+    for (const uint32_t thread : woken) {
+        if (unlock) ++task_wait_.stats().unlock_wakes;
+        if (machine_->is_waiting_on(thread, taskwait::kWaitObject)) machine_->wake_thread(thread);
+    }
+}
+
+void CafeCoreinit::task_wait_release_all() {
+    if (machine_ == nullptr) return;
+    {
+        std::lock_guard<TinySpin> guard(fm_spin_);
+        (void)task_wait_.wake_all();
+    }
+    // Every thread on the wait object, registered or not (a restored save
+    // state brings parked threads back without the host-side registry).
+    machine_->wake_waiters(taskwait::kWaitObject);
+}
+
+namespace {
+void task_wait_log(const taskwait::Registry::Stats& s, const char* why) {
+    std::fprintf(stderr,
+                 "TASK-WAIT %s parks=%llu wakes=%llu unlock_wakes=%llu signals=%llu busy=%llu rechecks=%llu releases=%llu "
+                 "timeouts=%llu late=%llu\n",
+                 why, static_cast<unsigned long long>(s.parks), static_cast<unsigned long long>(s.wakes),
+                 static_cast<unsigned long long>(s.unlock_wakes), static_cast<unsigned long long>(s.signals),
+                 static_cast<unsigned long long>(s.busy), static_cast<unsigned long long>(s.rechecks),
+                 static_cast<unsigned long long>(s.releases), static_cast<unsigned long long>(s.timeouts),
+                 static_cast<unsigned long long>(s.late));
+}
+}  // namespace
+
+HleAction CafeCoreinit::task_wait_park(CPUContext& cpu, const TaskRow& row) {
+    if (machine_ == nullptr) fault("TaskWait requires Cafe scheduler", cpu.pc, 4, cpu.pc);
+    const uint32_t current = machine_->current_thread_address();
+    auto& stats = task_wait_.stats();
+    // pmstall: the idle check and the registration are one step for a gate-free OSFastMutex_Unlock of the key
+    // (hot_fast_unlock reads the registry under the same spin): either the unlock (and the push before it) comes
+    // first and the check sees the work, or the registration does and the unlock takes the gated path that wakes.
+    std::unique_lock<TinySpin> guard(fm_spin_);
+    // Still registered = nobody woke it: a timed park ran out.
+    const bool timed_out = task_wait_.parked(current);
+    task_wait_.forget(current);
+    ++stats.rechecks;
+    if (timed_out) ++stats.timeouts;
+    const auto key = taskwait::eval(row.wait.key, cpu, memory_);
+    if (!key || taskwait::check(row.wait, cpu, memory_) != taskwait::State::idle) {
+        // Work arrived (or the expressions fault): back to the hooked block,
+        // whose thunk sees the same words and runs the guest code.
+        ++stats.busy;
+        if (timed_out) {
+            // Work that no unlock / signal announced: a producer this row does
+            // not know about (the timeout caught it). Visible in the log.
+            if (++stats.late <= 8 || (stats.late & (stats.late - 1)) == 0) task_wait_log(stats, "LATE");
+        }
+        cpu.pc = row.hook;
+        return HleAction::reschedule;
+    }
+    task_wait_.park(current, *key);
+    guard.unlock();
+    if (row.wait.timeout_us != 0) {
+        machine_->sleep_current_on(taskwait::kWaitObject,
+                                   row.wait.timeout_us * (abi::kBusClockSpeed / 4) / 1'000'000ull);
+    } else {
+        machine_->block_current(taskwait::kWaitObject);
+    }
+    if ((stats.parks & (stats.parks - 1)) == 0 || (stats.parks & 0xFFFFu) == 0) task_wait_log(stats, "park");
+    return HleAction::reschedule;  // pc stays on the trampoline: the check re-runs after a wake
+}
+
+HleAction CafeCoreinit::task_signal(CPUContext& cpu, const TaskRow& row) {
+    if (const auto key = taskwait::eval(row.sig.key, cpu, memory_)) {
+        ++task_wait_.stats().signals;
+        task_wait_wake(*key, false);
+        task_wait_log(task_wait_.stats(), "signal");
+    }
+    request_patch_bypass(cpu, row.hook);  // now run the guest block
+    cpu.pc = row.hook;
+    return HleAction::reschedule;
+}
+
 HleAction CafeCoreinit::unlock_mutex(uint32_t address, CPUContext& cpu) {
     auto& state = mutex(address, cpu.pc);
     if (machine_ == nullptr ||
@@ -2871,6 +3147,7 @@ HleAction CafeCoreinit::unlock_mutex(uint32_t address, CPUContext& cpu) {
 }
 HleAction CafeCoreinit::lock_fast_mutex(uint32_t address,
                                         CPUContext& cpu) {
+    std::unique_lock<TinySpin> guard(fm_spin_);
     auto& state = fast_mutex(address, cpu.pc);
     if (machine_ == nullptr) {
         fault("fast mutex requires Cafe scheduler", address,
@@ -2914,11 +3191,13 @@ HleAction CafeCoreinit::lock_fast_mutex(uint32_t address,
     }
 
     mirror_fast_mutex(address, state, cpu.pc);
+    guard.unlock();
     machine_->block_current(address);
     return HleAction::reschedule;
 }
 HleAction CafeCoreinit::unlock_fast_mutex(uint32_t address,
                                           CPUContext& cpu) {
+    std::unique_lock<TinySpin> guard(fm_spin_);
     auto& state = fast_mutex(address, cpu.pc);
 
     if (machine_ == nullptr) {
@@ -2953,10 +3232,123 @@ HleAction CafeCoreinit::unlock_fast_mutex(uint32_t address,
     state.granted = woken;
 
     mirror_fast_mutex(address, state, cpu.pc);
+    guard.unlock();
     machine_->wake_thread(woken);
 
     return HleAction::return_to_lr;
 }
+// pmstall NWIIU_HOT_IMPORT=fastmutex (hot_imports.h): OSFastMutex_Lock / _Unlock without the HLE gate when
+// nothing but the table entry changes. Every test the gated handler makes is made first (entry known, tag, read +
+// write access of the object); any other case declines before touching anything.
+bool CafeCoreinit::hot_fast_lock(CPUContext& cpu) {
+    const uint32_t address = cpu.gpr[3];
+    if (machine_ == nullptr || (address & 3) != 0) return false;
+    const uint32_t current = machine_->current_thread_address();
+    {
+        std::lock_guard<TinySpin> guard(fm_spin_);
+        const auto found = fast_mutexes_.find(address);
+        if (found == fast_mutexes_.end()) return false;  // lazy init / unknown: gated path
+        auto& state = found->second;
+        if (!state.waiters.empty() || state.granted != 0) return false;
+        if (state.owner != 0 && (state.owner != current ||
+                                 state.recursion == std::numeric_limits<uint32_t>::max()))
+            return false;
+        try {
+            validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::read);
+            if (abi::read_u32(memory_, address, abi::kMutexTagOffset, cpu.pc) != abi::kOsFastMutexTag)
+                return false;
+            validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::write);
+        } catch (const GuestFault&) {
+            return false;
+        }
+        if (state.owner == 0) {
+            state.owner = current;
+            state.recursion = 1;
+            state.granted = 0;
+        } else {
+            ++state.recursion;
+        }
+        mirror_fast_mutex(address, state, cpu.pc);
+    }
+    if (auto* park = yield_park(); park != nullptr) {
+        std::lock_guard<TinySpin> guard(park_spin());
+        park->on_lock(current, address);
+    }
+    return true;
+}
+
+bool CafeCoreinit::hot_fast_unlock(CPUContext& cpu) {
+    const uint32_t address = cpu.gpr[3];
+    if (machine_ == nullptr || (address & 3) != 0) return false;
+    const uint32_t current = machine_->current_thread_address();
+    if (auto* park = yield_park(); park != nullptr) {
+        // A thread YieldPark parked on this mutex wakes on its unlock: gated path (wake_thread).
+        std::lock_guard<TinySpin> guard(park_spin());
+        if (park->parked_on(address, current)) return false;
+    }
+    std::lock_guard<TinySpin> guard(fm_spin_);
+    const auto found = fast_mutexes_.find(address);
+    if (found == fast_mutexes_.end()) return false;
+    auto& state = found->second;
+    if (state.owner != current || !state.waiters.empty() || state.granted != 0) return false;
+    // A TaskWait row parked on this key: gated path (its unlock wakes). Same spin as the row's check + park.
+    if (task_wait_.parked_count() != 0 && task_wait_.has_key(address)) return false;
+    try {
+        validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::read);
+        if (abi::read_u32(memory_, address, abi::kMutexTagOffset, cpu.pc) != abi::kOsFastMutexTag) return false;
+        validate_range(address, abi::kOsMutexSize, cpu.pc, MemoryAccess::write);
+    } catch (const GuestFault&) {
+        return false;
+    }
+    if (state.recursion > 1) {
+        --state.recursion;
+    } else {
+        state.owner = 0;
+        state.recursion = 0;
+        state.granted = 0;
+    }
+    mirror_fast_mutex(address, state, cpu.pc);
+    return true;
+}
+
+// pmstall NWIIU_HOT_IMPORT=copy: memcpy / memmove / OSBlockMove (r3 dst, r4 src, r5 count, r3 = dst on return)
+// without the gate when no recorded display list is on a page of either range (on_guest_copy would do nothing).
+// Up to 1 KiB: the whole source is read before the first byte is written, as the bounce copy of the gated handler
+// does for any count up to 4 KiB, so overlapping copies give the same bytes. Faults: source validated, then
+// destination, both before anything is written (the gated handlers' order).
+bool CafeCoreinit::hot_copy(CPUContext& cpu, GuestMemory& memory) {
+    const uint32_t destination = cpu.gpr[3];
+    const uint32_t source = cpu.gpr[4];
+    const uint32_t count = cpu.gpr[5];
+    if (count > 1024 || hot_runtime_ == nullptr || !memcpy_fast_on()) return false;
+    if (!hot_runtime_->gx2().dl_copy_clear(destination, source, count)) return false;
+    if (memory.move_bytes(destination, source, count, cpu.pc)) {  // arena memory (validates first)
+        cpu.gpr[3] = destination;
+        return true;
+    }
+    memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
+    memory.validate_range(destination, count, cpu.pc, MemoryAccess::write);
+    if (count == 0 || paged_bulk_move(memory, destination, source, count, cpu.pc)) {
+        // pmcs13: the gated handler bumps the write generation after its paged move (nxgen); so does the fast path.
+        if (count != 0) wgen::note_write(destination, count, wgen::kSrcMemWrite);
+        cpu.gpr[3] = destination;
+        return true;
+    }
+    return false;  // traced / external memory: the gated handler's byte path (nothing written yet)
+}
+
+namespace {
+bool hot_lock_thunk(void* self, CPUContext& cpu, GuestMemory&) {
+    return static_cast<CafeCoreinit*>(self)->hot_fast_lock(cpu);
+}
+bool hot_unlock_thunk(void* self, CPUContext& cpu, GuestMemory&) {
+    return static_cast<CafeCoreinit*>(self)->hot_fast_unlock(cpu);
+}
+bool hot_copy_thunk(void* self, CPUContext& cpu, GuestMemory& memory) {
+    return static_cast<CafeCoreinit*>(self)->hot_copy(cpu, memory);
+}
+}  // namespace
+
 uint32_t CafeCoreinit::pointer_to_mutex(CPUContext& cpu,
                                         GuestMemory& memory) const {
     const uint32_t pointer = cpu.gpr[3];
@@ -3472,6 +3864,18 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
 }
 
 void CafeCoreinit::register_handlers(CafeRuntime& runtime, CafeLocale locale) {
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): gate-free fast paths, bound by register_imports next to the
+    // handlers below (lean import path only).
+    hot_runtime_ = &runtime;
+    if (hotimport::on(hotimport::kCopy)) {
+        runtime.gx2().enable_dl_page_map();
+        for (const char* symbol : {"memcpy", "memmove", "OSBlockMove"})
+            runtime.register_fast_handler("coreinit", symbol, {&hot_copy_thunk, this});
+    }
+    if (hotimport::on(hotimport::kFastMutex)) {
+        runtime.register_fast_handler("coreinit", "OSFastMutex_Lock", {&hot_lock_thunk, this});
+        runtime.register_fast_handler("coreinit", "OSFastMutex_Unlock", {&hot_unlock_thunk, this});
+    }
 runtime.register_handler(
     "coreinit", "MCP_Open",
     [](CPUContext& cpu, GuestMemory&) {
@@ -3857,7 +4261,8 @@ runtime.register_handler(
             const uint32_t end = (base + bytes) & ~3u;
             if (end - handle <= header || expanded_heaps_.contains(handle) ||
                 frame_heaps_.contains(handle)) return HleAction::return_to_lr;
-            validate_range(handle, end - handle, cpu.pc, MemoryAccess::write);
+            { const ArenaCheckOnly check_only;  // pmwin
+              validate_range(handle, end - handle, cpu.pc, MemoryAccess::write); }
             for (uint32_t i = 0; i < header; i += 4)
                 memory.write32(handle + i, 0, cpu.pc);
             memory.write32(handle, 0x55535248u, cpu.pc); // USRH
@@ -3893,7 +4298,9 @@ runtime.register_handler(
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
-            if (destination > source && destination - source < count) {
+            if (paged_bulk_move(memory, destination, source, count, cpu.pc)) {
+                // nxbest3: paged store, page-sized chunks
+            } else if (destination > source && destination - source < count) {
                 for (uint32_t remaining = count; remaining != 0; --remaining) {
                     memory.write8(
                         destination + remaining - 1,
@@ -3905,6 +4312,7 @@ runtime.register_handler(
                                   memory.read8(source + index, cpu.pc), cpu.pc);
                 }
             }
+            wgen::note_write(destination, count, wgen::kSrcMemWrite);  // nxgen: byte-loop paths
             runtime.gx2().on_guest_copy(destination, source, count);
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
@@ -3919,11 +4327,12 @@ runtime.register_handler(
                                   MemoryAccess::write);
             if (memcpy_fast_on() && memory.bulk_write_allowed()) {
                 memory.fill(destination, count, std::span{&value, 1}, cpu.pc);
-            } else {
+            } else if (!paged_bulk_fill(memory, destination, count, value, cpu.pc)) {
                 for (uint32_t index = 0; index < count; ++index) {
                     memory.write8(destination + index, value, cpu.pc);
                 }
             }
+            wgen::note_write(destination, count, wgen::kSrcMemWrite);  // nxgen: byte-loop paths
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });
@@ -3943,23 +4352,33 @@ runtime.register_handler(
                     memory.write8(cpu.gpr[3] + index, 0, cpu.pc);
                 }
             }
+            wgen::note_write(cpu.gpr[3], cpu.gpr[4], wgen::kSrcDcZero);  // nxgen
             return HleAction::return_to_lr;
         });
-    const auto flush_range = [](CPUContext& cpu, GuestMemory& memory) {
-        // The host runtime has unified CPU/GPU memory and no emulated data
-        // cache, so Cafe cache range operations only preflight their source.
-        memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
-                              MemoryAccess::read);
-        return HleAction::return_to_lr;
+    // nxgen (write_gen.h): a cache range operation is the title's "the GPU may
+    // read this now" notification, so it bumps the range's write generation
+    // (lock-free: these are gate-free leaf imports).
+    const auto flush_range_as = [](wgen::Source source) {
+        return [source](CPUContext& cpu, GuestMemory& memory) {
+            // The host runtime has unified CPU/GPU memory and no emulated data
+            // cache, so Cafe cache range operations only preflight their source.
+            const WatchQuiet quiet;  // sogpu: no data moves (memory_watch.h)
+            const ArenaCheckOnly check_only;  // pmwin: a cache hint dereferences nothing
+            memory.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
+                                  MemoryAccess::read);
+            wgen::note_write(cpu.gpr[3], cpu.gpr[4], source);
+            return HleAction::return_to_lr;
+        };
     };
+    const auto flush_range = flush_range_as(wgen::kSrcDcFlush);
     // AXPrepareEfxData publishes the same guest sample range to the
     // audio hardware. The mixer reads the unified guest memory directly.
-    runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range);
+    runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range_as(wgen::kSrcOther));
     runtime.register_handler("coreinit", "DCFlushRange", flush_range);
     runtime.register_handler("coreinit", "DCFlushRangeNoSync", flush_range);
-    runtime.register_handler("coreinit", "DCStoreRange", flush_range);
-    runtime.register_handler("coreinit", "DCStoreRangeNoSync", flush_range);
-    runtime.register_handler("coreinit", "DCInvalidateRange", flush_range);
+    runtime.register_handler("coreinit", "DCStoreRange", flush_range_as(wgen::kSrcDcStore));
+    runtime.register_handler("coreinit", "DCStoreRangeNoSync", flush_range_as(wgen::kSrcDcStore));
+    runtime.register_handler("coreinit", "DCInvalidateRange", flush_range_as(wgen::kSrcDcInval));
     runtime.register_handler(
         "coreinit", "OSIsAddressRangeDCValid",
         [](CPUContext& cpu, GuestMemory&) {
@@ -4521,6 +4940,25 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            // multicore2: also with parallel guest cores (NWIIU_GUEST_CORES=2|3): every HLE handler runs under the
+            // one HLE gate, so the policy's tables stay single-writer, and the host scheduler honours timed sleeps
+            // and wake_thread from any core. Without it a poll thread spins its whole quantum on the main core.
+            auto* park = yield_park();
+            const bool park_now = park != nullptr && [&] {
+                std::lock_guard<TinySpin> guard(park_spin());
+                return park->on_yield(machine_->current_thread_address(), cpu.lr, cpu.instruction_count);
+            }();
+            if (park_now) {
+                machine_->sleep_current_on(YieldPark::kWaitObject,
+                                           park->config().park_ticks);
+                if ((park->stats().parks & 0x3FFFu) == 0) {
+                    std::fprintf(stderr, "YIELD-PARK parks=%llu early_wakes=%llu yields=%llu\n",
+                                 static_cast<unsigned long long>(park->stats().parks),
+                                 static_cast<unsigned long long>(park->stats().early_wakes),
+                                 static_cast<unsigned long long>(park->stats().yields));
+                }
+                return HleAction::reschedule;
+            }
             // Host-thread mode: when no other thread could take this core,
             // a yield is a no-op; skip the slice exit and scheduler round.
             if (machine_->host_thread_count() != 0 &&
@@ -5256,18 +5694,29 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSLockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
+            if (auto* park = yield_park(); park != nullptr && machine_ != nullptr) {
+                std::lock_guard<TinySpin> guard(park_spin());
+                park->on_lock(machine_->current_thread_address(), cpu.gpr[3]);
+            }
             return lock_mutex(cpu.gpr[3], cpu);
         });
 runtime.register_handler(
     "coreinit", "OSFastMutex_Lock",
     [this](CPUContext& cpu, GuestMemory&) {
+        if (auto* park = yield_park(); park != nullptr && machine_ != nullptr) {
+            std::lock_guard<TinySpin> guard(park_spin());
+            park->on_lock(machine_->current_thread_address(), cpu.gpr[3]);
+        }
         return lock_fast_mutex(cpu.gpr[3], cpu);
     });
     runtime.register_handler(
         "coreinit", "OSFastMutex_TryLock",
         [this](CPUContext& cpu, GuestMemory&) {
             const auto address = cpu.gpr[3];
-            const auto owner = fast_mutex(address, cpu.pc).owner;
+            const auto owner = [&] {
+                std::lock_guard<TinySpin> guard(fm_spin_);
+                return fast_mutex(address, cpu.pc).owner;
+            }();
             if (owner && machine_ && owner != machine_->current_thread_address()) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
@@ -5311,12 +5760,20 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSUnlockMutex",
         [this](CPUContext& cpu, GuestMemory&) {
-            return unlock_mutex(cpu.gpr[3], cpu);
+            const uint32_t address = cpu.gpr[3];
+            const auto action = unlock_mutex(address, cpu);
+            yield_park_wake(address);
+            task_wait_wake(address, true);
+            return action;
         });
 runtime.register_handler(
     "coreinit", "OSFastMutex_Unlock",
     [this](CPUContext& cpu, GuestMemory&) {
-        return unlock_fast_mutex(cpu.gpr[3], cpu);
+        const uint32_t address = cpu.gpr[3];
+        const auto action = unlock_fast_mutex(address, cpu);
+        yield_park_wake(address);
+        task_wait_wake(address, true);
+        return action;
     });
     runtime.register_handler(
         "coreinit", "__gh_set_errno",

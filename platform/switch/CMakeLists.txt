@@ -68,17 +68,31 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
     ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
-    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/flightrec.cpp
-    ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
+    ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
+    ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
     ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
     ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
     ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
+    ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_sd_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# nxbest: SO_CPU kernels must match the GPU path bit for bit (no fused multiply-add contraction), as on the Mac.
+set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+# nxrcpu: -DNWIIU_NX_HOT_O2=ON builds the render-thread TUs at -O2 instead of the tree's -Os (hw22 hub samples:
+# BulkView::read32 and other one-line helpers are out-of-line calls at -Os). Code size stays dominated by the
+# generated shards (still -Os). Default OFF.
+option(NWIIU_NX_HOT_O2 "build the render-thread TUs (nx_main, nx_sdl_gpu, nx_sdl_render, so_cpu) at -O2" OFF)
+if(NWIIU_NX_HOT_O2)
+    set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math;-O2")
+    message(STATUS "nxrcpu: render-thread TUs at -O2")
+endif()
 target_include_directories(nwiiu_runtime PRIVATE ${NU}/nWiiURuntime/third_party/lzma920)
 target_include_directories(nwiiu_runtime BEFORE PRIVATE ${DEKO3D_INCLUDE})
 # Same translator stamp as the Mac build (nWiiURuntime/CMakeLists.txt), so the USER's harvested shader cache
@@ -87,8 +101,24 @@ file(SHA256 ${NU}/nWiiURuntime/src/latte_shader.cpp NX_LATTE_CPP_SHA)
 file(SHA256 ${NU}/nWiiURuntime/include/runtime/latte_shader.h NX_LATTE_H_SHA)
 string(SUBSTRING "${NX_LATTE_CPP_SHA}" 0 16 NX_LATTE_CPP_SHA)
 string(SUBSTRING "${NX_LATTE_H_SHA}" 0 16 NX_LATTE_H_SHA)
+# nxbootmc: -DNWIIU_NX_TRANSLATOR_STAMP=<cpp16>-<h16> keeps a harvested cache's stamp when a latte_shader edit leaves
+# every translation output unchanged (e.g. the lazy stream-out SPIR-V pick: new entry point only). A wrong override
+# serves stale SPIR-V: only with a byte-equal translation proof.
+set(NWIIU_NX_TRANSLATOR_STAMP "" CACHE STRING "override the translator stamp (empty = hash of latte_shader.*)")
+if(NWIIU_NX_TRANSLATOR_STAMP)
+    string(REGEX MATCH "^[0-9a-f]+-[0-9a-f]+$" NX_STAMP_OK "${NWIIU_NX_TRANSLATOR_STAMP}")
+    if(NOT NX_STAMP_OK)
+        message(FATAL_ERROR "NWIIU_NX_TRANSLATOR_STAMP must look like <hex>-<hex>")
+    endif()
+    string(REGEX REPLACE "-.*" "" NX_LATTE_CPP_SHA "${NWIIU_NX_TRANSLATOR_STAMP}")
+    string(REGEX REPLACE ".*-" "" NX_LATTE_H_SHA "${NWIIU_NX_TRANSLATOR_STAMP}")
+endif()
 set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}\"")
+# best6b: build tag shown at the start of the overlay's first line (e.g. "6b 3c443c4f"); empty = none.
+set(NWIIU_NX_BUILD_TAG "" CACHE STRING "build tag for the on-screen overlay (name + short sha)")
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp PROPERTIES COMPILE_DEFINITIONS
+    "NWIIU_NX_BUILD_TAG=\"${NWIIU_NX_BUILD_TAG}\"")
 # nxm2b: logged at start-up (nx_main) so a stale b1 source sync (m2f1: an old latte_shader.cpp gave another stamp,
 # every cache record was re-keyed and re-translated with no SPIR-V) is visible in the first lines of the log.
 set(NX_TRANSLATOR_STAMP "${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}")
@@ -113,6 +143,16 @@ else()
 endif()
 target_include_directories(nwiiu_runtime PRIVATE ${NX_ZSTD_INCLUDE})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer nwiiu_wua_vfs ${DEKO3D_LIB} ${NX_ZSTD_LIB})
+# pmnx: .wua titles read in place on the Switch too (zarchive over the same libzstd): exFAT cards and Ryujinx runs
+# keep one archive instead of 8000+ loose files (FAT32 still needs the loose dump: files > 4 GiB). Same PUBLIC define
+# as the Mac build (cmake/NwiiuWua.cmake): wua_vfs.h's Archive layout depends on it.
+set(NX_ZA ${NU}/nWiiURuntime/third_party/zarchive)
+add_library(nwiiu_zarchive STATIC ${NX_ZA}/src/zarchivereader.cpp ${NX_ZA}/src/sha_256.c)
+target_include_directories(nwiiu_zarchive SYSTEM PUBLIC ${NX_ZA}/include ${NX_ZA}/src)
+target_include_directories(nwiiu_zarchive SYSTEM PRIVATE ${NX_ZSTD_INCLUDE})
+target_link_libraries(nwiiu_zarchive PUBLIC ${NX_ZSTD_LIB})
+target_link_libraries(nwiiu_wua_vfs PUBLIC nwiiu_zarchive)
+target_compile_definitions(nwiiu_wua_vfs PUBLIC NWIIU_HAVE_ZSTD=1)
 
 if(NWIIU_NX_SDL3_INCLUDE)
     add_library(nwiiu_sdl_nx STATIC
@@ -123,6 +163,10 @@ if(NWIIU_NX_SDL3_INCLUDE)
     target_include_directories(nwiiu_sdl_nx PUBLIC ${NWIIU_NX_SDL3_INCLUDE})
     target_include_directories(nwiiu_sdl_nx BEFORE PRIVATE ${DEKO3D_INCLUDE})
     target_link_libraries(nwiiu_sdl_nx PUBLIC nwiiu_runtime)
+    if(NWIIU_NX_HOT_O2)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_gpu.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/sdl_nx/nx_sdl_render.cpp PROPERTIES COMPILE_OPTIONS "-O2")
+    endif()
 endif()
 
 add_library(nwiiu_recomp STATIC ${NU}/nWiiURecomp/src/runner_cli.cpp)
@@ -139,6 +183,19 @@ if(NWIIU_NX_FFMPEG_ROOT)
     endforeach()
     target_link_libraries(nwiiu_runtime PRIVATE ZLIB::ZLIB)
 endif()
+# ---- per-title build (pmnx) ----
+# NWIIU_NX_TITLE: slug of the SD folder sdmc:/switch/nxport-<slug>/ and of the NRO (<slug>_nx.nro); NWIIU_NX_RPX:
+# default executable name in <root>/content/code (see include/nx/title_paths.h). Yoshi (the defaults) keeps its paths.
+set(NWIIU_NX_TITLE "" CACHE STRING "title slug: SD folder switch/nxport-<slug>, NRO <slug>_nx")
+set(NWIIU_NX_RPX "" CACHE STRING "default RPX name under content/code")
+set(NWIIU_NX_APP_TITLE "" CACHE STRING "hbmenu title of the title NRO (empty = target name)")
+set(NWIIU_NX_ICON "" CACHE FILEPATH "256x256 JPEG icon of the title NRO (empty = libnx default)")
+if(NOT "${NWIIU_NX_TITLE}" STREQUAL "" AND NOT NWIIU_NX_TITLE MATCHES "^[a-z0-9][a-z0-9-]*$")
+    message(FATAL_ERROR "NWIIU_NX_TITLE must be lower-case letters, digits and '-' (got '${NWIIU_NX_TITLE}')")
+endif()
+if(NWIIU_NX_RPX AND NOT NWIIU_NX_RPX MATCHES "^[a-zA-Z0-9_.-]+[.][rR][pP][xX]$")
+    message(FATAL_ERROR "NWIIU_NX_RPX must be an executable file name")
+endif()
 
 # ---- NROs ----
 include(${CMAKE_CURRENT_SOURCE_DIR}/nx_nro.cmake)
@@ -148,6 +205,10 @@ if(NWIIU_NX_GENERATED)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${NWIIU_NX_GENERATED}/main.cpp")
     include("${CMAKE_CURRENT_SOURCE_DIR}/title_paths.cmake")
     nativeu_title_paths("${NWIIU_NX_GENERATED}/main.cpp" "${CMAKE_CURRENT_BINARY_DIR}/gen/title_paths.h")
+    set(NX_TITLE_NRO "${nx_title}")
+    set(NWIIU_NX_RPX "${nx_rpx}")
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "NWIIU_NX_TITLE_SLUG=\"${nx_slug}\"")
     foreach(lib nwiiu_runtime nwiiu_sdl_nx)
         if(TARGET ${lib})
             target_include_directories(${lib} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/gen")
@@ -184,12 +245,57 @@ if(NWIIU_NX_GENERATED)
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()
-    nwiiu_nx_nro(${nx_title} ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
-    target_include_directories(${nx_title} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
-    target_link_libraries(${nx_title} PRIVATE nwiiu_sdl_nx)
-    nwiiu_nx_nro(${nx_title}_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
-    target_include_directories(${nx_title}_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
-    target_link_libraries(${nx_title}_interp PRIVATE nwiiu_sdl_nx)
-    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"")
+    nwiiu_nx_nro(${NX_TITLE_NRO} ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp $<TARGET_OBJECTS:nx_recompiled>)
+    target_include_directories(${NX_TITLE_NRO} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(${NX_TITLE_NRO} PRIVATE nwiiu_sdl_nx)
+    # nxfault: crt0's jump to libnx's exception entry goes through nx_fault_entry.cpp first (data aborts at fault
+    # sites of a --fault-access export resume at their slow path; everything else reaches libnx unchanged). Linked
+    # into every title NRO: without fault sites the table is empty and the wrapper only forwards.
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(${NX_TITLE_NRO} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
+    target_link_options(${NX_TITLE_NRO} PRIVATE -Wl,--wrap=__libnx_exception_entry)
+    # nxcode: an export made with `--hot-order ... --hot-tiers` carries hot_sections.ld (the hot parts of the profile's
+    # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
+    # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
+    option(NWIIU_NX_HOT_SECTIONS "pack the export's hot_sections.ld tiers at the start of .text" ON)
+    if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n${nx_hot_sections}"
+            # The runtime goes right after the tiers: a recompiled block calls it on every guest access (no
+            # arena in an NRO), and from the front of a ~400 MB .text it would be out of CALL26 range at the end
+            # (every call through a long-branch stub: A run 1, ~1.7 MB of stubs, slower than the base).
+            "  *libnwiiu_runtime.a:*(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n}\n")
+        # The hot/cold split moves every partitioned block's cold part (.text.unlikely) and every tier body to the
+        # front of a ~400 MB .text, so far more CALL26/JUMP26 branches need long-branch stubs. With the default stub
+        # group (~127 MB) GNU ld 2.46 placed some stubs out of reach ("relocation truncated to fit"); 32 MB groups
+        # link (17 min on the laptop vs 38 s for the base layout).
+        target_link_options(${NX_TITLE_NRO} PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld"
+            "-Wl,--stub-group-size=0x2000000")
+        set_property(TARGET ${NX_TITLE_NRO} APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        message(STATUS "nxcode: hot sections packed from ${NWIIU_NX_GENERATED}/hot_sections.ld")
+    else()
+        # nxfault: the exception-entry wrapper right after crt0 (see nx_fault_entry.cpp: no range veneer).
+        file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
+            ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n}\n")
+        target_link_options(${NX_TITLE_NRO} PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld")
+    endif()
+    nwiiu_nx_nro(${NX_TITLE_NRO}_interp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_no_blocks.cpp)
+    target_include_directories(${NX_TITLE_NRO}_interp PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/gen)
+    target_link_libraries(${NX_TITLE_NRO}_interp PRIVATE nwiiu_sdl_nx)
+    # linked as an object of the executable: ld does not pull an archive member for a __wrap_ symbol (12-23 b1 link)
+    target_sources(${NX_TITLE_NRO}_interp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp)
+    target_link_options(${NX_TITLE_NRO}_interp PRIVATE -Wl,--wrap=__libnx_exception_entry)
+    # nxpin5: -DNWIIU_NX_CODEGEN_TAG=<tag> (the export's codegen flavour, e.g. tiers+pinned) goes on the boot features: line.
+    set(NWIIU_NX_CODEGEN_TAG "" CACHE STRING "codegen flavour named on the boot features: line (empty = not printed)")
+    set(nx_main_defs "NWIIU_NX_TRANSLATOR_STAMP=\"${NX_TRANSLATOR_STAMP}\"" "NWIIU_NX_RPX_NAME=\"${NWIIU_NX_RPX}\"")
+    if(NWIIU_NX_CODEGEN_TAG)
+        list(APPEND nx_main_defs "NWIIU_NX_CODEGEN_TAG=\"${NWIIU_NX_CODEGEN_TAG}\"")
+    endif()
+    set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_DEFINITIONS ${nx_main_defs})
+    if(NWIIU_NX_HOT_O2)  # nxrcpu: WiiURenderer (header-only) is compiled here
+        set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_OPTIONS "-O2")
+    endif()
 endif()

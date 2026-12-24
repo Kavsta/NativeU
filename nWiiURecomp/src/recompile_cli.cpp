@@ -27,6 +27,61 @@ namespace {
 // --only-functions: one guest address per line (hex, optional 0x), the first
 // token of the line; blank lines and '#' comments are skipped. An
 // NWIIU_EXEC_PROFILE file ("PC COUNT" lines) is accepted as it is.
+// --hot-order: "PC [anything]" lines (hex PC first), kept in file order.
+// tiers != nullptr (--hot-tiers): the third column of each line (decimal
+// 0..255, wiiu_hot_order.py "PC ppm tier") goes to *tiers; a line without it
+// is an error.
+std::vector<uint32_t> read_ordered_addresses(const std::filesystem::path& path,
+                                             const std::string& option,
+                                             std::vector<uint8_t>* tiers = nullptr) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("cannot read " + option + " file: " + path.string());
+    }
+    std::vector<uint32_t> addresses;
+    std::string line;
+    size_t number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') continue;
+        const size_t end = line.find_first_of(" \t\r#", first);
+        const std::string token =
+            line.substr(first, end == std::string::npos ? std::string::npos : end - first);
+        size_t used = 0;
+        unsigned long value = 0;
+        try {
+            value = std::stoul(token, &used, 16);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used != token.size() || value > 0xFFFFFFFFul) {
+            throw std::runtime_error(option + " " + path.string() + ":" +
+                                     std::to_string(number) + ": not a hex address: " + token);
+        }
+        addresses.push_back(static_cast<uint32_t>(value));
+        if (tiers != nullptr) {
+            std::istringstream fields(line);
+            std::string pc, share, tier;
+            fields >> pc >> share >> tier;
+            unsigned long parsed = 256;
+            size_t tier_used = 0;
+            try {
+                parsed = std::stoul(tier, &tier_used, 10);
+            } catch (const std::exception&) {
+                tier_used = 0;
+            }
+            if (tier.empty() || tier_used != tier.size() || parsed > 255) {
+                throw std::runtime_error(option + " " + path.string() + ":" +
+                                         std::to_string(number) +
+                                         ": --hot-tiers needs \"PC share tier\" lines");
+            }
+            tiers->push_back(static_cast<uint8_t>(parsed));
+        }
+    }
+    return addresses;
+}
+
 std::set<uint32_t> read_address_list(const std::filesystem::path& path,
                                      std::string option = "--only-functions") {
     std::ifstream input(path);
@@ -208,6 +263,17 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> chain_blocks;
     std::optional<bool> batch_accounting;
     std::optional<bool> lean_guard;
+    std::optional<bool> fast_guard;
+    std::optional<bool> indirect_chain;
+    std::optional<bool> lean_pc;
+    std::optional<bool> lean_pc2;
+    std::optional<bool> bail_miss;
+    std::optional<bool> psq_gqr0;
+    std::optional<bool> hot_layout;
+    std::string_view hot_order_path;
+    bool hot_tiers = false;
+    bool pinned_args = false;
+    bool fault_access = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
@@ -230,6 +296,47 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             lean_guard = true;
         } else if (arguments[index] == "--no-lean-guard") {
             lean_guard = false;
+        } else if (arguments[index] == "--fast-guard") {
+            fast_guard = true;
+        } else if (arguments[index] == "--no-fast-guard") {
+            fast_guard = false;
+        } else if (arguments[index] == "--indirect-chain") {
+            indirect_chain = true;
+        } else if (arguments[index] == "--no-indirect-chain") {
+            indirect_chain = false;
+        } else if (arguments[index] == "--lean-pc") {
+            lean_pc = true;
+        } else if (arguments[index] == "--no-lean-pc") {
+            lean_pc = false;
+        } else if (arguments[index] == "--lean-pc2") {
+            lean_pc2 = true;
+        } else if (arguments[index] == "--no-lean-pc2") {
+            lean_pc2 = false;
+        } else if (arguments[index] == "--bail-miss") {
+            bail_miss = true;
+        } else if (arguments[index] == "--no-bail-miss") {
+            bail_miss = false;
+        } else if (arguments[index] == "--psq-gqr0") {
+            psq_gqr0 = true;
+        } else if (arguments[index] == "--no-psq-gqr0") {
+            psq_gqr0 = false;
+        } else if (arguments[index] == "--hot-layout") {
+            hot_layout = true;
+        } else if (arguments[index] == "--no-hot-layout") {
+            hot_layout = false;
+        } else if (arguments[index] == "--hot-tiers") {
+            hot_tiers = true;
+        } else if (arguments[index] == "--hot-order") {
+            if (++index == arguments.size() || arguments[index].empty() ||
+                !hot_order_path.empty()) {
+                positional.clear();
+                break;
+            }
+            hot_order_path = arguments[index];
+        } else if (arguments[index] == "--pinned-args") {
+            pinned_args = true;
+        } else if (arguments[index] == "--fault-access") {
+            fault_access = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -266,8 +373,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
+                 "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+                 "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
@@ -288,6 +397,27 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting.value_or(config.generator_batch_accounting);
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
+        project_options.fast_guard =
+            fast_guard.value_or(config.generator_fast_guard);
+        project_options.indirect_chain =
+            indirect_chain.value_or(config.generator_indirect_chain);
+        project_options.lean_pc = lean_pc.value_or(config.generator_lean_pc);
+        project_options.lean_pc2 = lean_pc2.value_or(config.generator_lean_pc2);
+        project_options.bail_miss = bail_miss.value_or(config.generator_bail_miss);
+        project_options.psq_gqr0 = psq_gqr0.value_or(config.generator_psq_gqr0);
+        project_options.hot_layout =
+            hot_layout.value_or(config.generator_hot_layout);
+        if (!hot_order_path.empty()) {
+            project_options.hot_order = read_ordered_addresses(
+                std::filesystem::path(hot_order_path), "--hot-order",
+                hot_tiers ? &project_options.hot_order_tiers : nullptr);
+            if (project_options.hot_order.empty())
+                throw std::runtime_error("--hot-order requires a nonempty PC list");
+        } else if (hot_tiers) {
+            throw std::runtime_error("--hot-tiers needs --hot-order");
+        }
+        project_options.pinned_args = pinned_args;
+        project_options.fault_access = fault_access;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -298,6 +428,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             std::fprintf(stderr,
                          "warning: --lean-guard has no effect without "
                          "--chain-blocks\n");
+        }
+        if ((project_options.fast_guard && !project_options.chain_blocks) ||
+            (project_options.indirect_chain && !project_options.fast_guard)) {
+            std::fprintf(stderr,
+                         "warning: --fast-guard needs --chain-blocks and "
+                         "--indirect-chain needs --fast-guard\n");
         }
         const auto image = analyzer::load_rpx(positional[0], config.target);
         if (!edge_path.empty()) {
@@ -335,9 +471,28 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                     ? (project_options.chain_blocks ? " lean-guard=on"
                                                     : " lean-guard=on (inactive)")
                     : "")
+             << (project_options.fast_guard && project_options.chain_blocks
+                     ? " fast-guard=on" : "")
+             << (project_options.indirect_chain && project_options.fast_guard &&
+                         project_options.chain_blocks
+                     ? " indirect-chain=on" : "")
+             << (project_options.lean_pc && project_options.batch_accounting
+                     ? " lean-pc=on" : "")
+             << (project_options.lean_pc2 && project_options.batch_accounting
+                     ? " lean-pc2=on" : "")
+             << (project_options.bail_miss && project_options.batch_accounting
+                     ? " bail-miss=on" : "")
+             << (project_options.psq_gqr0 ? " psq-gqr0=on" : "")
+             << (project_options.hot_layout ? " hot-layout=on" : "")
+             << (project_options.pinned_args ? " pinned-args=on" : "")
+             << (project_options.fault_access ? " fault-access=on" : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");
+        if (!hot_order_path.empty())
+            text << " hot-order=" << summary.hot_blocks << '/'
+                 << project_options.hot_order.size()
+                 << (hot_tiers ? " hot-tiers=on" : "");
         if (!edge_path.empty())
             text << " edge-sources=" << summary.instrumented_entries << '/'
                  << project_options.edge_sources.size();

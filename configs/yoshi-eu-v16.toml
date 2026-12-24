@@ -15,6 +15,34 @@ title_id     = "0005000010184E00"
 sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
 
 [hle_hooks]
+# heaphook 2026-12-22: native leaf-loop hooks (runtime/leaf_hooks.h), installed only with
+# NWIIU_HLE_LEAF=1 (=verify runs the guest code too and compares every register / CR / XER / LR /
+# stack word at the exit). Default off: these rows only make the generated code test for a patch at
+# these block starts. 1-4 respawn bursts (~110 ms of guest CPU): expanded-heap first-fit scan,
+# address-ordered free-list insertion scan, the string dictionary (trie) lookup and two strlen loops.
+"02BBFD30" = "ExpHeapFitLoop(node=r27,req=r29,tmp=r0,found=02BBFD3C,end=02BBFEB8)"
+"02BC00A0" = "ExpHeapAddrLoop(node=r7,blk=r29,tmp=r0,below=02BC00A8,end=02BC0110)"
+"02C44910" = "ResDicFind(tail=02C449DC)"
+"02C44A0C" = "StrlenLoop(cur=r12,tmp=r0,exit=02C44A18)"
+"02C44A7C" = "StrlenLoop(cur=r12,tmp=r11,exit=02C44A88)"
+# nxleaf 2026-12-23: NW4F g3d u16 index-table copy (lhzx/sthx/addi/bdnz; ctr = count), called from 02C46E4C
+# at scene init. ResDicFind and this row install only when the guest words match the NW4F pattern.
+"02C46E38" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=02C46E48)"
+# nxboot 2026-12-23: the archive loader's byte-pair (BPE) expansion loop head (job worker, the whole boot load
+# on Switch hardware: ~50 ns per guest instruction). Installed only with NWIIU_HLE_BPE=1 (runtime/bpe_hook.h).
+"02BBBB04" = "BpeLoop(ctx=r27,count=r30,stack=r23,left=8,right=264)"
+# Cheats (yoshicheat 2026-12-22), off unless named in NWIIU_CHEATS (runtime/cheats.h). invuln: the player
+# health setter (this = player, health word at +0x5C4, clamped 0..20) stores its new value at this block;
+# raising r0 to the stored value first means damage never lowers health while hearts/healing still raise
+# it. Same site as the public "infinite hearts" ELF patch (nop of this stw). expect = the stw instruction,
+# so another version installs nothing.
+"02929750" = "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)"
+# nxtaskwait 2026-12-23: the job worker (thread entry 02C30E84: `for (;;) { run_one_job(); OSYieldThread(); }`)
+# polls an empty queue all the time (map: ~456 lock/unlock/yield calls per frame). Its job list sits at 102FE848
+# (+8 = count) and every push/pop runs under mutex 102FE81C (02C2E924..02C2F7C4). At the return site of run_one_job
+# the worker parks while the count reads 0 and wakes on any other thread's unlock of that mutex (TaskWait,
+# runtime/task_wait.h). Installed only with NWIIU_REWRITES=taskmgr_wait; the timeout is a safety net (LATE log).
+"02C30E94" = "TaskWait(rewrite=taskmgr_wait,idle=[102FE850],key=102FE81C,timeout_us=50000,expect=4BFA83F9)"
 
 # Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
 # Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and
@@ -47,6 +75,10 @@ gates      = "raster,formats"
 chain_blocks     = true
 batch_accounting = true
 lean_guard       = true
+# nxguest (12-22): the Switch (NX) export adds fast_guard / indirect_chain / lean_pc (CLI --fast-guard
+# --indirect-chain --lean-pc): Ryujinx ABBA boot 4.1 -> 3.3 ms/Minstr, map 6.1-7.2 -> 5.4-5.8, level equal
+# (pacing). Not set here: they change the Mac output, whose clang build already inlines the hot path.
+# bail_miss stays off (it only pays with the fast arena, which an NRO in Ryujinx never has).
 
 # Runtime environment: NWIIU_PROFILE=yoshi with NWIIU_TITLE_CONFIG=<this file>.
 # The generic rendering gates validated on the other titles (Wind Waker HD set,
@@ -58,6 +90,22 @@ NWIIU_IDLE_SKIP = "1"
 # the 1-4 yarn-wall section (10 fps; sample: 84 % in the IDLE_SKIP sleep). 0 = never sleep while a
 # thread is runnable; untied (boot before pacing) keeps the legacy jump. runtime/idle_skip.h.
 NWIIU_IDLE_SKIP_TIED_US = "0"
+# yoshicolour 2026-12-21: the game clears its post-effect targets with GX2 special state 8 ("clear colour as
+# depth": colour memory bound as depth, one rect, clear value in pixel uniform register 0). Ignored, the glow
+# chain head was never cleared and stale content was blurred over the frame (washed-out picture). 1 = treat
+# a state-8 draw as a full-surface clear of the colour targets at that base. runtime/special_state.h.
+NWIIU_SPECIAL_STATE = "1"
+# seamfable 2026-12-22: special state 0 (fast clear) rects are in window coordinates (pixels). Drawn as clip
+# space, the helper's full-target rect cleared only the top-right quarter: the post chain's R8G8 offset map kept
+# stale values in three quarters and the composite shifted them (jagged joins at x=640 / y=360 on the title and
+# the world map). 1 = convert the corner registers to clip space. Needs NWIIU_SPECIAL_STATE. runtime/special_state.h.
+NWIIU_SPECIAL_WINDOW = "1"
+# yoshiroll2 2026-12-21: the map -> level paper roll is a chain of 7 stream-out passes per frame (each
+# reads the previous pass's buffer). The render thread copied each queued pass's input at queue time,
+# before the producing pass had run: one frame of lag per hop, and when the chain's active pass moved
+# the final buffer collapsed (the whole sheet vanished for 1-2 frames every ~13). 1 = stream-out
+# targets are read live at execute time, in order. runtime/gpu_written.h.
+NWIIU_STREAM_OUT_LIVE = "1"
 # yoshiroll2 2026-12-21: the paper-roll stream-out passes fetch 16 attributes in one VTX clause and
 # 2 more (the 8th blend key) in a second clause; only the first clause was parsed, so the 8th key of
 # each pass never loaded and the frame whose whole weight sat on it collapsed the sheet (one frame
@@ -156,11 +204,17 @@ NWIIU_SHADER_PREWARM_PRIORITY = "rfab7f38f4347ba71"
 # Off with NWIIU_PRESENT_HOLD=0. Logs PRESENT-HOLD on/off lines.
 NWIIU_PRESENT_HOLD = "1"
 NWIIU_PRESENT_HOLD_MAX_MS = "3000"
-# yoshitrans: loading windows (card showing / swap gap >= 100 ms) build shaders in-line, not async.
+# yoshiload: loading windows build shaders in-line, not async. A window opens on a burst of
+# >= 4 distinct content-file opens within 1 s (FSOpenFile, read) or the load card, closes 750 ms
+# after the last open + 30 presented swaps. Slow frames never open it (gap trigger off).
 # Off with NWIIU_LOAD_BLOCK=0.
 NWIIU_LOAD_BLOCK = "1"
-NWIIU_LOAD_BLOCK_SLOW_MS = "100"
-NWIIU_LOAD_BLOCK_LINGER_MS = "1500"
+NWIIU_LOAD_BLOCK_BURST_OPENS = "4"
+NWIIU_LOAD_BLOCK_QUIET_MS = "750"
+NWIIU_LOAD_BLOCK_TAIL_FRAMES = "30"
+# yoshiload: corner badge "COMPILING n" + bar while async shader/pipeline builds are pending
+# (code default on; =0 hides it).
+NWIIU_COMPILE_OVERLAY = "1"
 
 # Play profile (wp6 2026-12-20): the shared NativeU speed sets (env_profile.h nativeu-fast /
 # nativeu-threaded) under the correctness set above (title rows listed last win). wp6 2026-12-20,
@@ -181,9 +235,36 @@ base = "nativeu-fast, nativeu-threaded, yoshi"
 # Needs a runner generated with the chained flavour ([generator] above) for NATIVE_CHAIN=2 / BLOCK_CHAIN.
 [env_profile.yoshi-nx]
 base = "nativeu-fast, nativeu-threaded, yoshi"
+# nx30 (12-23): the game's own 30-fps frame mode everywhere (world map mode, levels too) at full game speed:
+# NWIIU_NX_TARGET_FPS=30 (default off) pins setFrameMode's words (0x02BD98FC) to mode 1 at every swap and floors the
+# swap interval at 2. Words: mode, fps x2, step 60/fps, 1/fps (0x102C2074-84); requestFrameMode's ints + 1/fps
+# (0x1026FC20-28). Row = definition only.
+NWIIU_FRAME_PIN_30 = "102C2074:0>1;102C2078:42700000>41F00000;102C207C:42700000>41F00000;102C2080:3F800000>40000000;102C2084:3C888889>3D088889;1026FC20:3C>1E;1026FC24:3C>1E;1026FC28:3C888889>3D088889"
 NWIIU_SHADER_OPTIMIZE = "0"
 NWIIU_MSL_SCALAR_REGS = "0"
 NWIIU_METAL_PARALLEL_STAGES = "0"
 NWIIU_RENDER_THREAD_RING = "256"
 NWIIU_TEX_PRELOAD_THREADS = "1"
 NWIIU_SCAN_SKIP_DRC = "1"
+# nxguest (12-22): with an export built --indirect-chain (blr/bctr chain through the page directory; ret/ctr
+# re-dispatches 0) and a wider slice (fewer budget exits). Proven only together (ABBA nxgA/nxgB).
+NWIIU_INDIRECT_CHAIN = "1"
+NWIIU_SLICE_SLACK = "64"
+# nxbest3 (12-22): Switch hardware census (hw5/hw6): the wall-clock audio queued 33 AX frames = 91 callbacks per
+# 125 ms frame (11.4 ms in the capture alone); the swap clock is 5.6 per frame. The guest scan-buffer copy is
+# 19.6 ms/frame without the arena and nothing on the Switch reads it (the picture comes from the GPU target;
+# GX2GetLastFrame makes the copy on demand). Both overridable in env.txt.
+NWIIU_AUDIO_WALL_CLOCK = "0"
+NWIIU_SCAN_GUEST_SKIP = "1"
+
+# nximport 2026-12-23 (opt-in, NWIIU_PROFILE=yoshi-nx-snd; not validated on hardware): the NintendoWare sound thread
+# (nw::snd::SoundThread, Cafe core 2, 0.4-0.5 M instr/frame at the map) gets its own host worker (GUEST_CORES=3)
+# instead of sharing the Cafe 0+2 worker with the gfl job poller 14753FA8. With NWIIU_NX_WORKER_CORE=14753FA8:2 both
+# workers sit on host core 2 (Horizon time-slices them at 0x3B); main keeps core 0, the render thread core 1. The name
+# rule pins the thread to Cafe core 2 even if a title creates it with "any core" affinity. LEAF_IMPORT: gate-free
+# leaf imports (leaf_imports.h), fewer HLE-gate round trips with three workers.
+[env_profile.yoshi-nx-snd]
+base = "yoshi-nx"
+NWIIU_GUEST_CORES = "3"
+NWIIU_THREAD_CORE = "name=nw::snd::SoundThread:2"
+NWIIU_LEAF_IMPORT = "1"

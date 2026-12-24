@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/state_archive.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/cafe_runtime.h"
@@ -126,6 +127,8 @@ constexpr uint32_t kDrawDoneImport = 0xC0006168;
 constexpr uint32_t kWaitForVsyncImport = 0xC0006AE8;
 constexpr uint32_t kSwapScanBuffersImport = 0xC0006A90;
 constexpr uint32_t kGetSwapStatusImport = 0xC0006348;
+constexpr uint32_t kGetSwapIntervalImportNx30 = 0xC0007F10;
+constexpr uint32_t kFramePinWords = 0x22100000;
 constexpr uint32_t kVertexShader = 0x2B000001;
 constexpr uint32_t kInitTextureImport = 0xC0006498;
 constexpr uint32_t kTexture = 0x27000000;
@@ -5440,6 +5443,119 @@ void test_swap_scan_buffers_advances_status() {
         "GX2SwapScanBuffers advances completed headless presentation");
 }
 
+// nx30: NWIIU_NX_TARGET_FPS=30 + NWIIU_FRAME_PIN_30 pin a synthetic 60-fps frame-mode block to its 30-fps values at
+// every swap and floor the swap interval at 2 while pinned; GX2GetSwapInterval still returns the game's value.
+// nxreview: a restored save state brings its swap interval; GX2GetSwapInterval (nx30 guest copy) answers it, not the
+// interval of the session that loaded the state.
+void test_get_swap_interval_after_state_load() {
+    auto make = [] {
+        auto image = make_image();
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        return image;
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    nwii::runtime::state::Archive out;
+    {
+        auto image = make();
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 2);
+        runtime.gx2().state_io(out);
+    }
+    auto image = make();
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    call(executor, kSetSwapIntervalImport, 1);
+    nwii::runtime::state::Archive in(out.buffer());
+    runtime.gx2().state_io(in);
+    test::require(runtime.gx2().state().swap_interval == 2, "state load: interval restored");
+    test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 2, "state load: GX2GetSwapInterval answers the restored interval");
+}
+
+void test_frame_target_pins_mode_and_interval() {
+    auto make = [] {
+        auto image = make_image();
+        image.memory.map(kFramePinWords, 16, {true, true, false});
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        image.imports.emplace(kSwapScanBuffersImport, nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+        return image;
+    };
+    auto set_mode60 = [](ExecutionImage& image) {
+        image.memory.write32(kFramePinWords, 0, 0);
+        image.memory.write32(kFramePinWords + 4, 0x42700000, 0);  // 60.0f
+        image.memory.write32(kFramePinWords + 8, 0x3F800000, 0);  // step 1.0f
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    setenv("NWIIU_NX_TARGET_FPS", "30", 1);
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    {
+        auto image = make();
+        set_mode60(image);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        test::require(runtime.gx2().state().swap_interval == 1, "nx30: interval 1 before the first pinned swap");
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 1 &&
+                          image.memory.read32(kFramePinWords + 4, 0) == 0x41F00000 &&
+                          image.memory.read32(kFramePinWords + 8, 0) == 0x40000000,
+                      "nx30: swap pins the 30-fps mode words");
+        test::require(runtime.gx2().state().swap_interval == 2, "nx30: pinned -> interval floor 2");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 1, "nx30: the game reads back its own interval");
+        call(executor, kSetSwapIntervalImport, 1);
+        test::require(runtime.gx2().state().swap_interval == 2, "nx30: SetSwapInterval(1) while pinned -> 2");
+        // the game switches to its 60 mode again (scene init): next swap re-pins
+        set_mode60(image);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 8, 0) == 0x40000000 &&
+                          runtime.gx2().state().swap_interval == 2,
+                      "nx30: re-pinned after the game's switch");
+        // foreign value (another mode / version): untouched, the game's interval rules again
+        image.memory.write32(kFramePinWords + 4, 0x41A00000, 0);  // 20.0f
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 4, 0) == 0x41A00000 &&
+                          runtime.gx2().state().swap_interval == 1,
+                      "nx30: foreign words untouched, floor released");
+    }
+    auto untouched = [&](const char* what) {
+        auto image = make();
+        set_mode60(image);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 0 && runtime.gx2().state().swap_interval == 1, what);
+    };
+    // target without a pin row: ignored (an interval floor alone would be slow motion)
+    unsetenv("NWIIU_FRAME_PIN_30");
+    untouched("nx30: no pin row = no floor, no write");
+    // word off
+    unsetenv("NWIIU_NX_TARGET_FPS");
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    untouched("nx30: off = untouched");
+    unsetenv("NWIIU_FRAME_PIN_30");
+}
+
 } // namespace
 
 int main() {
@@ -5481,6 +5597,8 @@ int main() {
     test_set_tv_scale_records_observed_dimensions();
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
+    test_frame_target_pins_mode_and_interval();
+    test_get_swap_interval_after_state_load();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();
     test_texture_invalidate_ranges_and_recheck_flag();

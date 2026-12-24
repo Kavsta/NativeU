@@ -1,6 +1,8 @@
 #include "runtime/executor.h"
+#include "runtime/fault_table.h"
 #include "runtime/native_lookup.h"
 #include "runtime/import_cache.h"
+#include "runtime/gx2_gate.h"
 #include "runtime/exec_profile.h"
 #include "runtime/exec_counters.h"
 #include "runtime/block_chain.h"
@@ -10,12 +12,16 @@
 #include "runtime/host_pc_sample.h"
 #include "runtime/hle_time_profile.h"
 #include "runtime/lean_import.h"
+#include "runtime/leaf_imports.h"
+#include "runtime/gate_cost.h"
+#include "runtime/startup_trace.h"
 #include "runtime/patch_bypass.h"
 #include "runtime/pc_log.h"
 #include "runtime/fallback_log.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
+#include "runtime/pinned_args.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -164,8 +170,31 @@ void set_lean_import_override(int mode) {
     g_lean_import_override.store(mode, std::memory_order_relaxed);
 }
 
+namespace {
+// pinregs NWIIU_PINNED_ENTRY: pin::enter inlined into the dispatch loops. The
+// loop function saves the host registers once; a dispatch is then the argument
+// loads and an indirect call.
+inline void call_pinned(NativeThunk block, CPUContext& cpu,
+                        GuestMemory& memory) {
+    ::nwii::runtime::fault::ensure(memory);  // nxfault (fault_table.h)
+    pin::g_memory.store(&memory, std::memory_order_relaxed);
+    uint8_t* const attr = memory.pinned_attr();
+    reinterpret_cast<pin::BlockPointer>(block)(
+        cpu, attr, attr + GuestMemory::kPinnedAttrBytes,
+        pin::entry_budget(cpu), pin::load_gpr(cpu, 0), pin::load_gpr(cpu, 1),
+        pin::load_gpr(cpu, 2), pin::load_gpr(cpu, 3), pin::load_gpr(cpu, 4));
+}
+} // namespace
+
 Executor::Executor(ExecutionImage& image)
-    : image_(image), native_pages_(0x10000) {
+    : image_(image), native_pages_(0x10000), chain_directory_(0x10000, nullptr) {
+    if (const char* indirect = std::getenv("NWIIU_INDIRECT_CHAIN");
+        indirect != nullptr && indirect[0] == '1' && !dispatch_diagnostics_enabled()) {
+        indirect_chain_ = true;
+    }
+    if (const char* causes = std::getenv("NWIIU_EXIT_CAUSES"); causes != nullptr && causes[0] == '1') {
+        set_exit_causes(true);
+    }
     if (const char* mode = std::getenv("NWIIU_NATIVE_CHAIN");
         mode != nullptr && !dispatch_diagnostics_enabled()) {
         const long value = std::strtol(mode, nullptr, 10);
@@ -176,6 +205,29 @@ Executor::Executor(ExecutionImage& image)
         const long value = std::strtol(slack, nullptr, 10);
         slice_slack_ = value < 0 ? 0 : (value > 1024 ? 1024 : static_cast<uint32_t>(value));
     }
+    if (const char* word = std::getenv("NWIIU_PINNED_ENTRY");
+        word != nullptr && word[0] == '1' && word[1] == '\0') {
+        pinned_entry_ = true;
+    }
+}
+
+void Executor::register_native_pinned(uint32_t address,
+                                      uint64_t instruction_count,
+                                      NativeThunk thunk, NativeThunk block,
+                                      PinnedBlock pinned) {
+    if (!pinned_entry_ || pinned == nullptr || block == nullptr) {
+        register_native(address, instruction_count, thunk, block);
+        return;
+    }
+    if (plain_blocks_) {
+        throw std::logic_error(
+            "NWIIU_PINNED_ENTRY: plain and pinned blocks in one module");
+    }
+    pinned_blocks_ = false;  // the plain overload refuses mixing
+    register_native(address, instruction_count, thunk,
+                    reinterpret_cast<NativeThunk>(pinned));
+    plain_blocks_ = false;
+    pinned_blocks_ = true;
 }
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
@@ -183,6 +235,10 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     if (instruction_count == 0) {
         throw std::invalid_argument(
             "native thunk instruction count must be positive");
+    }
+    if (block != nullptr && pinned_blocks_) {
+        throw std::logic_error(
+            "NWIIU_PINNED_ENTRY: plain and pinned blocks in one module");
     }
     if (image_.imports.contains(address) ||
         patched_addresses_.contains(address)) {
@@ -193,9 +249,11 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
             address, RegisteredNative{instruction_count, thunk, nullptr});
         return;
     }
+    if (block != nullptr) plain_blocks_ = true;
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
+        chain_directory_[address >> 16] = page->data();
     }
     (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk, block};
 }
@@ -255,6 +313,7 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
+        chain_directory_[address >> 16] = page->data();
     }
     (*page)[(address & 0xFFFF) >> 2] = {1, thunk, nullptr};
 }
@@ -265,16 +324,36 @@ void Executor::register_hle(uint32_t address, HleHandler handler) {
     }
 }
 
+void Executor::register_fast_hle(uint32_t address, FastHleBinding binding) {
+    if (binding.fn == nullptr) return;
+    fast_hle_.insert_or_assign(address, binding);
+}
+
 // gx2lean NWIIU_GX2_LEAN=import: direct-mapped, per host thread cache of the
 // two map lookups. Both maps only grow (entries are never erased, std::map
 // nodes never move), so a slot stays valid while both sizes are unchanged;
 // any registration invalidates every slot, misses included.
+namespace {
+// One per host thread, shared by lookup_import_cached and the lean import path
+// (which also reads the binding's leaf class).
+thread_local ImportCache<1024, 2> t_import_cache;
+thread_local uint64_t t_leaf_import_calls = 0;
+thread_local uint64_t t_hot_fast_calls = 0;
+thread_local uint64_t t_hot_fast_declines = 0;
+} // namespace
+
+uint64_t leaf_import_calls() { return t_leaf_import_calls; }
+uint64_t hotimport::fast_calls() { return t_hot_fast_calls; }
+uint64_t hotimport::fast_declines() { return t_hot_fast_declines; }
+
 void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
                                     const HleHandler*& handler) const {
-    static thread_local ImportCache<1024, 2> cache;
-    const auto* binding = cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_);
+    const auto* binding = t_import_cache.lookup(pc, image_.imports, hle_handlers_, import_cache_id_, &fast_hle_);
     import = binding ? binding->target : nullptr;
     handler = binding ? binding->handler : nullptr;
+    // nxgate: the import's GX2 gate kind for the HleGate::enter() that follows (gx2_gate.h)
+    gx2gate::t_kind = binding ? binding->gx2 : gx2gate::kNone;
+    gx2gate::t_pc = pc;
 }
 
 size_t Executor::trace_enter(uint32_t address, uint32_t thread_id,
@@ -1342,6 +1421,16 @@ ExecutionStop Executor::run(CPUContext& cpu, uint64_t max_instructions) {
     return stop;
 }
 
+namespace {
+// nxguest NWIIU_EXIT_CAUSES: plain counters (the guest runs on one host thread
+// in the Switch build; with host threads the numbers are approximate).
+bool g_exit_causes_on = false;
+Executor::ExitCauses g_exit_causes{};
+} // namespace
+
+void Executor::set_exit_causes(bool enabled) { g_exit_causes_on = enabled; }
+Executor::ExitCauses Executor::exit_causes() { return g_exit_causes; }
+
 // cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
 // without the diagnostic preamble of a full run_slice iteration. Every test the
 // full iteration makes before a native dispatch is made here in the same order
@@ -1354,6 +1443,7 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                              uint64_t& dispatches) {
     const PatchBypass& bypass = t_patch_bypass;
     const bool direct = native_chain_ >= 2;
+    const bool pinned_direct = pinned_blocks_;
     GuestMemory& memory = image_.memory;
     // pm19 NWIIU_LEAN_IMPORT: an import call is handled in this loop with the
     // same steps, in the same order, as the full run_slice iteration makes for
@@ -1363,11 +1453,44 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     // One import call. True = handled and returned through lr (keep going);
     // false = not handled here (nothing was touched) or the action ends the
     // slice (t_lean_import_pending set, cpu.pc still the import).
-    const auto lean_import_call = [this](CPUContext& cpu) -> bool {
+    const bool imports = lean_import_enabled() && !trace_enabled_ &&
+                         lean_import_diag_clear();
+    // nximport: gate-free leaf imports need the import cache (the binding
+    // carries the class) and no handler wrapper that records shared state.
+    const bool leaf_imports = imports && leafimport::enabled() &&
+                              !startup_trace::enabled();
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): gate-free fast handlers, same
+    // preconditions as the leaf imports (they bypass the handler wrappers).
+    const bool hot_imports = imports && hotimport::any() &&
+                             !startup_trace::enabled();
+    const auto lean_import_call = [this, leaf_imports, hot_imports](CPUContext& cpu) -> bool {
         const ImportTarget* import_target = nullptr;
         const HleHandler* import_handler = nullptr;
+        bool gate_free = false;
+        uint8_t import_kind = gx2gate::kNone;
         if (gx2lean::on(gx2lean::kImport)) {
-            lookup_import_cached(cpu.pc, import_target, import_handler);
+            const auto* binding = t_import_cache.lookup(
+                cpu.pc, image_.imports, hle_handlers_, import_cache_id_, &fast_hle_);
+            if (binding != nullptr) {
+                import_target = binding->target;
+                import_handler = binding->handler;
+                import_kind = binding->gx2;
+                gate_free = binding->leaf == leafimport::Kind::gate_free &&
+                            leaf_imports;
+                if (hot_imports && binding->fast.fn != nullptr && import_handler != nullptr) {
+                    // Completed: the same return through lr as return_to_lr;
+                    // declined: nothing was touched, the gated handler runs.
+                    if (binding->fast.fn(binding->fast.context, cpu, image_.memory)) {
+                        cpu.current_instruction.reset();
+                        ++t_lean_import_calls;
+                        ++t_hot_fast_calls;
+                        framecost::census_hit(cpu.lr);
+                        cpu.pc = cpu.lr;
+                        return true;
+                    }
+                    ++t_hot_fast_declines;
+                }
+            }
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {
             import_target = &import->second;
@@ -1382,7 +1505,13 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         cpu.current_instruction.reset();
         ++t_lean_import_calls;
         HleAction action;
-        {
+        if (gate_free) {
+            // nximport NWIIU_LEAF_IMPORT (leaf_imports.h): no gate-protected
+            // state, never blocks or reschedules: call it without the HLE gate.
+            ++t_leaf_import_calls;
+            if (gatecost::on()) gatecost::note_leaf();
+            action = (*import_handler)(cpu, image_.memory);
+        } else {
             struct Gate {
                 HleGate* gate;
                 explicit Gate(HleGate* g) : gate(g) {
@@ -1391,7 +1520,11 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                 ~Gate() {
                     if (gate != nullptr) gate->leave();
                 }
-            } gate{hle_gate_};
+            };
+            // nxgate: the GX2 gate kind of this import (cached per slot) for HleGate::enter()
+            gx2gate::t_kind = import_kind;
+            gx2gate::t_pc = cpu.pc;
+            Gate gate{hle_gate_};
             framecost::census_hit(cpu.lr);
             action = (*import_handler)(cpu, image_.memory);
         }
@@ -1407,28 +1540,44 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         cpu.pc = cpu.lr;
         return true;
     };
-    const bool imports = lean_import_enabled() && !trace_enabled_ &&
-                         lean_import_diag_clear();
+    const bool causes = g_exit_causes_on;
+    bool after_import = false;
     while (cpu.running) {
         const uint64_t count = cpu.instruction_count;
         const uint32_t pc = cpu.pc;
         auto& ec = execcount::local().exits;
         // Exits that return to run_slice (slice end, no fit, unknown pc, bypass) are counted there once.
-        if (count >= endpoint || (pc & 3) != 0) {
+        // nxguest --bail-miss: the last block left before an access it could
+        // not do inline; run_slice interprets that instruction.
+        if (count >= endpoint || (pc & 3) != 0 || cpu.native_bail) {
+            if (causes) ++(count >= endpoint ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
         }
         const auto* entry = aligned_native(native_pages_, pc);
         if (!entry) {
-            if (imports && lean_import_call(cpu)) { ++ec[execcount::kImport]; continue; }
+            if (imports && lean_import_call(cpu)) {
+                ++ec[execcount::kImport];
+                if (causes) ++g_exit_causes.imports;
+                after_import = true;
+                continue;
+            }
+            if (causes) ++g_exit_causes.end_other;
             return;
         }
         const auto& next = *entry;
         if (next.instruction_count > endpoint - count ||
             bypass.cpu != nullptr) {
+            if (causes) ++(bypass.cpu == nullptr ? g_exit_causes.end_budget : g_exit_causes.end_other);
             return;
         }
         ++ec[execcount::classify_arrival(pc, cpu.lr, cpu.ctr)];
         ++dispatches;
+        if (causes) {
+            ++(after_import ? g_exit_causes.after_import
+               : pc == cpu.lr ? g_exit_causes.ret
+               : pc == cpu.ctr ? g_exit_causes.ctr : g_exit_causes.other);
+            after_import = false;
+        }
         cpu.current_instruction.reset();
         // The shard dispatcher's own entry tests for this block: a runtime
         // patch in its range sends it back (the dispatcher returns), a hook
@@ -1437,7 +1586,10 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         const auto target = select_native_entry(
             direct && !trace_enabled_, pc, next.instruction_count, next.block,
             native_patch_overlap, [&] { return next.thunk; });
-        target(cpu, memory);
+        if (pinned_direct && target == next.block)
+            call_pinned(target, cpu, memory);
+        else
+            target(cpu, memory);
         if (cpu.pc == pc && cpu.instruction_count == count) {
             return;
         }
@@ -1512,6 +1664,8 @@ ExecutionSlice Executor::run_slice(
     } host_pc_thread{active_thread};
     // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts (runtime/exec_profile.h).
     static execprofile::ExecProfile* const exec_profile = execprofile::global();
+    // hotcold NWIIU_EXEC_PROFILE_BLOCKS: one block per dispatch (complete counts).
+    static const bool profile_blocks = execprofile::per_block();
     // cschain F1: per-slice, so a test can flip the mode between slices.
     const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
                       !profile_opening && exec_profile == nullptr;
@@ -1725,6 +1879,26 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
             native = nullptr;  // a hook handed this dispatch to the guest code
         }
+        if (cpu.native_bail) {  // nxguest --bail-miss: this instruction goes to the interpreter
+            cpu.native_bail = 0;
+            if (g_exit_causes_on) {
+                ++g_exit_causes.bails;
+                const int cls = image_.memory.miss_class(cpu.bail_address, cpu.bail_access & 0x7Fu,
+                                                         (cpu.bail_access & 0x80u) != 0);
+                ++g_exit_causes.bail_class[cls];
+                static uint32_t page_votes[64]{};
+                static uint32_t page_keys[64]{};
+                if ((g_exit_causes.bails & 15) == 0) {
+                    const uint32_t page = cpu.bail_address >> 12;
+                    auto& key = page_keys[page & 63];
+                    if (key != page) { key = page; page_votes[page & 63] = 0; }
+                    if (++page_votes[page & 63] > page_votes[g_exit_causes.bail_page & 63] ||
+                        page_keys[g_exit_causes.bail_page & 63] != g_exit_causes.bail_page)
+                        g_exit_causes.bail_page = page;
+                }
+            }
+            native = nullptr;
+        }
         const uint64_t slice_left = absolute_instruction_endpoint - cpu.instruction_count;
         if (native != nullptr &&
             native->instruction_count <= slice_left + slice_slack_) {
@@ -1741,14 +1915,28 @@ ExecutionSlice Executor::run_slice(
                     ? cpu.instruction_count + native->instruction_count
                     : absolute_instruction_endpoint;
             cpu.native_executor = this;
+            // nxguest: --fast-guard bound and --indirect-chain table for this
+            // dispatch (block_chain.h chain_fast / indirect_target).
+            publish_chain_bound(cpu);
+            cpu.chain_pages = indirect_chain_ && lean && native_chain_ >= 2 &&
+                                      !trace_enabled_ && cpu.chain_endpoint != 0
+                                  ? static_cast<const void*>(chain_directory_.data())
+                                  : nullptr;
+            // nxcode: the directory holds pinned bodies exactly when this
+            // executor registered them (NWIIU_PINNED_ENTRY=1, pinned build).
+            pin::g_table_pinned = pinned_blocks_;
             try {
                 // Apply the same guard at slice entry as at every successor.
                 const auto target = select_native_entry(
-                    lean && native_chain_ >= 2 && !trace_enabled_ &&
+                    ((lean && native_chain_ >= 2) || profile_blocks) &&
+                        !trace_enabled_ &&
                         !(cpu.pc & 3) && t_patch_bypass.cpu == nullptr,
                     cpu.pc, native->instruction_count, native->block,
                     native_patch_overlap, [&] { return native->thunk; });
-                target(cpu, image_.memory);
+                if (pinned_blocks_ && target == native->block)
+                    call_pinned(target, cpu, image_.memory);
+                else
+                    target(cpu, image_.memory);
                 if (lean) {
                     lean_dispatch(cpu, absolute_instruction_endpoint,
                                   counts.dispatches);
@@ -1831,6 +2019,7 @@ ExecutionSlice Executor::run_slice(
             lookup_import_cached(cpu.pc, import_target, import_handler);
         } else if (const auto import = image_.imports.find(cpu.pc);
                    import != image_.imports.end()) {
+            gx2gate::t_kind = gx2gate::kNone;
             import_target = &import->second;
             if (const auto handler = hle_handlers_.find(cpu.pc);
                 handler != hle_handlers_.end()) {
