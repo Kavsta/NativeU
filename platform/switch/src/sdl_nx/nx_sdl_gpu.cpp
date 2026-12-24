@@ -1777,6 +1777,10 @@ SDL_GPURenderPass* SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* cb, const SDL_GP
     }
     cb->in_pass = true;
     cb->pipeline = nullptr;
+    // A fresh SDL pass starts with reference zero. The stream's BindState
+    // omits SetGPUStencilReference for a first draw that wants zero, so
+    // carrying the previous pass's value here can skip a masked clear.
+    cb->stencil_ref = 0;
     cb->shadow.reset();  // nxdraw: nothing bound before this pass is assumed
     if (cb->bind_shadow) {
         const float vpf[6] = {0, 0, float(w), float(h), 0.0f, 1.0f};
