@@ -13,6 +13,33 @@ static int g_failures = 0;
 using namespace nwii::nx::dkmap;
 
 int main() {
+    {
+        SDL_GPUGraphicsPipelineCreateInfo info{};
+        SDL_GPUColorTargetDescription colors[2]{};
+        auto& z = info.depth_stencil_state;
+        auto& t = info.target_info;
+        z.enable_depth_test = z.enable_depth_write = z.enable_stencil_test = true;
+        z.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        t.has_depth_stencil_target = true;
+        t.color_target_descriptions = colors;
+        CHECK(!masked_prepass(info));
+        t.num_color_targets = 2;
+        colors[0].blend_state.enable_color_write_mask = true;
+        CHECK(!masked_prepass(info));
+        colors[1].blend_state.enable_color_write_mask = true;
+        CHECK(masked_prepass(info));
+        colors[1].blend_state.color_write_mask = SDL_GPU_COLORCOMPONENT_R;
+        CHECK(!masked_prepass(info));
+        colors[1].blend_state.color_write_mask = 0;
+        z.compare_op = SDL_GPU_COMPAREOP_EQUAL;
+        CHECK(!masked_prepass(info));
+        z.compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
+        info.rasterizer_state.enable_depth_bias = true;
+        CHECK(!masked_prepass(info));
+        info.rasterizer_state.enable_depth_bias = false;
+        z.enable_depth_write = false;
+        CHECK(!masked_prepass(info));
+    }
     // formats used by the NativeU renderer (wiiu_gpu.h sdl_format / depth candidates)
     CHECK(format(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM).dk == DkImageFormat_RGBA8_Unorm);
     CHECK(format(SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB).dk == DkImageFormat_RGBA8_Unorm_sRGB);

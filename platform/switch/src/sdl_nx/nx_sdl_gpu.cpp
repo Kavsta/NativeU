@@ -1428,6 +1428,20 @@ SDL_GPUGraphicsPipeline* SDL_CreateGPUGraphicsPipeline(SDL_GPUDevice* d, const S
         p->ds.stencilTestEnable = 0;
     }
 
+    static const float prepass_units = [] {
+        const char* value = std::getenv("NWIIU_NX_PREPASS_UNITS");
+        if (!value) return 0.0f;
+        char* end = nullptr;
+        long units = std::strtol(value, &end, 10);
+        return end != value && !*end && units > 0 && units <= 32 ? float(units) : 0.0f;
+    }();
+    if (prepass_units && dkmap::masked_prepass(*info)) {
+        p->raster.depthBiasEnableMask = DkPolygonFlag_All;
+        p->depth_bias = true;
+        p->bias_constant = prepass_units;
+        p->bias_clamp = p->bias_slope = 0.0f;
+    }
+
     const auto& vi = info->vertex_input_state;
     uint32_t max_slot = 0;
     for (uint32_t i = 0; i < vi.num_vertex_buffers; ++i) max_slot = std::max(max_slot, vi.vertex_buffer_descriptions[i].slot + 1);

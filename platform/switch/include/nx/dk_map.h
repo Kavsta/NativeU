@@ -165,6 +165,21 @@ constexpr uint32_t color_mask(const SDL_GPUColorTargetBlendState& b) {
     return b.enable_color_write_mask ? (b.color_write_mask & 0xFu) : uint32_t{DkColorMask_RGBA};
 }
 
+// Opt-in tolerance for masked LEQUAL prepasses whose following colour
+// shaders recompute the same geometry with different floating-point rounding.
+// Do not change a guest bias, EQUAL comparisons, or depth-only shadow maps.
+inline bool masked_prepass(const SDL_GPUGraphicsPipelineCreateInfo& info) {
+    const auto& z = info.depth_stencil_state;
+    const auto& t = info.target_info;
+    if (!t.has_depth_stencil_target || info.rasterizer_state.enable_depth_bias ||
+        !z.enable_depth_test || !z.enable_depth_write || !z.enable_stencil_test ||
+        z.compare_op != SDL_GPU_COMPAREOP_LESS_OR_EQUAL ||
+        !t.num_color_targets || !t.color_target_descriptions) return false;
+    for (Uint32 i = 0; i < t.num_color_targets; ++i)
+        if (color_mask(t.color_target_descriptions[i].blend_state)) return false;
+    return true;
+}
+
 constexpr DkBlendState blend_state(const SDL_GPUColorTargetBlendState& b) {
     DkBlendState s{};
     s.colorBlendOp = blend_op(b.color_blend_op);

@@ -30,7 +30,7 @@ cmake -S platform/switch -B build/nx-pmcs67 -G Ninja \
   -DCMAKE_C_FLAGS_RELEASE="-O2 -DNDEBUG" -DNWIIU_NX_GENERATED="$GENERATED" \
   -DNWIIU_NX_COMPACT_SHARDS=ON -DNWIIU_NX_HOT_O2=ON -DNWIIU_NX_HEAP_MB=2560 \
   -DNWIIU_NX_CODEGEN_TAG=leanpc2-safe -DNWIIU_NX_TITLE=pmcs67 -DNWIIU_NX_RPX=main.rpx \
-  -DNWIIU_NX_APP_TITLE="Color Splash EU - Play" -DNWIIU_NX_VERSION=S67-EU-03
+  -DNWIIU_NX_APP_TITLE="Color Splash EU - Play" -DNWIIU_NX_VERSION=S67-EU-04
 cmake --build build/nx-pmcs67 --target pmcs67_nx_nro
 ```
 
@@ -92,6 +92,16 @@ Both the Stage 66 live run and the first Stage 67 builds showed retained paint a
 Revision 03 resets the Switch stencil reference at the start of each render pass. The shared command stream assumes a fresh reference of zero, so a pass starting with zero may never issue a setter. Retaining the previous pass’s reference could prevent the lighting mask from being cleared. A diagnostic readback between draws also reset the state and could hide the bug.
 
 For regression checks use the normal batched renderer with no per-draw readbacks. Wait for the first dialogue, advance until all three characters are present, then walk left. Check the white sign beyond the water, orange letters on the near sign, blue water below the dock, and clear visibility across the boat, stairs and crates as the camera moves. The revision 03 emulator run passed these checks. Small dark speckles remained. No physical result is implied.
+
+### Boat trim and depth precision
+
+In the EU harbour scene the game writes depth before drawing the visible materials. The two passes can round the depth of the same surface differently. Thin dark lines and pinholes on the cabin and characters were visible before the paint lighting pass. On Switch, try `NWIIU_NX_PREPASS_UNITS=8` with this profile. The optional adjustment moves the depth of the first pass slightly farther away. It leaves the visible pass and its depth comparison intact.
+
+This switch defaults to off. It accepts integer values from 1 to 32. It applies only to LEQUAL draws with depth testing, depth writes and stencil testing enabled, at least one colour target, all colour components masked and no explicit guest bias. Avoid enabling it globally. Check thin overlapping objects and occlusion, especially where a later draw requires exact equality. To compare, remove the setting and replay the same camera movement.
+
+Revision 04 was checked in Ryujinx at four dock views. The rear sign stayed white and the large dark overlay and diagonal stripes across the boat were absent. On the 1280×720 output, count a dark outlier when each of its four direct neighbours is more than 38 luma units brighter, weighting R, G and B by 0.25, 0.625 and 0.125. Across the interiors of the boat crops (x 827–1249 and y 325–678) at presentations 3786, 4450, 5200 and 5950, the total fell from 470 to 52. This measure also includes real texture details. Animation timing and audio pacing also differed between runs.
+
+For slow scenes, the tested audio configuration adds `NWIIU_AUDIO_DEVICE_CLOCK=1` and `NWIIU_AUDIO_DEVICE_ADAPT=1` to the two audio switches. It uses the device queue and measured intervals between frames to schedule audio work. This can reduce gaps but adds buffering and runs more guest audio callbacks. Verify timing on hardware.
 
 ## Tuning groups for the EU test
 
