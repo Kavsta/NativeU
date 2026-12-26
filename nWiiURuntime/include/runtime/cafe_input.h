@@ -60,6 +60,19 @@ struct KpadInputSettings {
     bool operator==(const KpadInputSettings&) const = default;
 };
 
+// Keep these separate from the raw PadscoreState used in v1-v5 archives.
+struct KpadParameters {
+    FilterParameters acceleration_filter{};
+    FilterParameters distance_filter{};
+    FilterParameters horizontal_filter{};
+    std::array<float, 2> button_repeat{};
+};
+
+struct VpadParameters {
+    FilterParameters acceleration_filter{};
+    std::array<float, 2> button_repeat{};
+};
+
 struct VpadGyroSettings {
     // VPAD_GYRO_ZERODRIFT_STANDARD.
     uint32_t zero_drift_mode{1};

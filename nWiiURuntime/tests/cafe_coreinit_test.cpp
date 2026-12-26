@@ -22,6 +22,18 @@
 
 namespace nwii::runtime {
 struct CafeCoreinitTestAccess {
+    static void check_manual_poll() {
+        CafeCoreinit::ManualEventPoll p;
+        for (uint64_t i = 1; i < 8; ++i)
+            test::require(!p.observe(1, 4, i * 40), "sparse waits do not preempt");
+        test::require(p.observe(1, 4, 320), "eighth tight manual poll yields");
+        for (uint64_t i = 1; i <= 24; ++i) {
+            test::require(!p.observe(1, 4, i * 500), "long gaps reset poll streak");
+            test::require(!p.observe(1, 8, i * 500 + 10), "different wait site");
+            test::require(!p.observe(2, 8, i * 500 + 20), "different worker");
+        }
+    }
+
     static void seed_mutex(CafeCoreinit& coreinit, uint32_t address,
                            uint32_t owner, uint32_t recursion) {
         coreinit.mutexes_.insert_or_assign(
@@ -73,7 +85,7 @@ constexpr uint32_t kReturn = 0x02000000;
 constexpr uint32_t kData = 0x10000000;
 constexpr uint32_t kImportBase = 0xC0001000;
 
-constexpr std::array<std::string_view, 90> kCoreinitImports{
+constexpr std::array<std::string_view, 91> kCoreinitImports{
     "IMEnableDim",
     "IMIsDimEnabled",
     "OSEnableHomeButtonMenu",
@@ -90,6 +102,7 @@ constexpr std::array<std::string_view, 90> kCoreinitImports{
     "MEMDestroyExpHeap",
     "MEMAllocFromExpHeapEx",
     "MEMFreeToExpHeap",
+    "MEMGetSizeForMBlockExpHeap",
     "MEMCreateFrmHeapEx",
     "MEMDestroyFrmHeap",
     "MEMGetAllocatableSizeForExpHeapEx",
@@ -188,6 +201,49 @@ ExecutionStop invoke(Machine& machine, uint32_t address,
         cpu.gpr[index + 3] = args[index];
     }
     return machine.run(1, 1);
+}
+
+void test_atomic64_and_nonblocking_semaphore() {
+    auto image = make_image();
+    image.memory.map(kData, 0x100, {true, true, false});
+    uint32_t address = kImportBase;
+    for (auto name : {"OSAddAtomic64", "OSCompareAndSwapAtomicEx64", "OSInitSemaphore", "OSTryWaitSemaphore"}) {
+        image.imports.emplace(address, nwii::runtime::ImportTarget{"coreinit", name});
+        address += 4;
+    }
+    Machine machine(image);
+    auto& cpu = machine.main_context();
+    image.memory.write64(kData, 0x1ffffffffULL, 0);
+    invoke(machine, kImportBase, {kData, 0xbad, 0, 1});
+    test::require(cpu.gpr[3] == 1 && cpu.gpr[4] == 0xffffffff &&
+                      image.memory.read64(kData, 0) == 0x200000000ULL, "atomic add carries and returns old value");
+    invoke(machine, kImportBase + 4, {kData, 0xbad, 1, 0, 3, 9, kData + 8});
+    test::require(!cpu.gpr[3] && image.memory.read64(kData, 0) == 0x200000000ULL &&
+                      image.memory.read64(kData + 8, 0) == 0x200000000ULL, "compare miss reports observed value");
+    invoke(machine, kImportBase + 4, {kData, 0xbad, 2, 0, 3, 9, kData + 8});
+    test::require(cpu.gpr[3] && image.memory.read64(kData, 0) == 0x300000009ULL &&
+                      image.memory.read64(kData + 8, 0) == 0x200000000ULL, "compare hit stores replacement");
+    invoke(machine, kImportBase + 8, {kData, 1});
+    for (auto expected : {1u, 0u, 0u})
+        test::require(invoke(machine, kImportBase + 12, {kData}).category == StopCategory::instruction_budget &&
+                          cpu.gpr[3] == expected, "semaphore poll returns previous count without sleeping");
+}
+
+void test_expanded_block_size() {
+    auto image = make_image();
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{"coreinit", "MEMAllocFromExpHeapEx"});
+    image.imports.emplace(kImportBase + 4, nwii::runtime::ImportTarget{"coreinit", "MEMGetSizeForMBlockExpHeap"});
+    image.imports.emplace(kImportBase + 8, nwii::runtime::ImportTarget{"coreinit", "MEMFreeToExpHeap"});
+    Machine machine(image);
+    invoke(machine, kImportBase, {abi::kMem2Heap, 0x80, 0x20});
+    const auto ptr = machine.main_context().gpr[3];
+    invoke(machine, kImportBase + 4, {ptr});
+    test::require(ptr && machine.main_context().gpr[3] == 0x80, "size of live expanded allocation");
+    invoke(machine, kImportBase + 4, {ptr + 4});
+    test::require(!machine.main_context().gpr[3], "interior pointer has no block size");
+    invoke(machine, kImportBase + 8, {abi::kMem2Heap, ptr});
+    invoke(machine, kImportBase + 4, {ptr});
+    test::require(!machine.main_context().gpr[3], "freed allocation has no size");
 }
 
 void test_abi_constants_and_guest_fields() {
@@ -1810,6 +1866,32 @@ void test_os_init_event_initializes_guest_object() {
         "OSInitEvent writes the Cafe event fields and preserves padding");
 }
 
+void test_manual_event_poll_yield() {
+    CafeCoreinitTestAccess::check_manual_poll();
+    setenv("NWIIU_EVENT_POLL_YIELD", "1", 1);
+    auto image = make_image();
+    image.memory.map(kData, abi::kOsEventSize, {true, true, false});
+    image.imports.emplace(kImportBase, nwii::runtime::ImportTarget{"coreinit", "OSInitEvent"});
+    image.imports.emplace(kImportBase + 4, nwii::runtime::ImportTarget{"coreinit", "OSWaitEvent"});
+    image.imports.emplace(kImportBase + 8, nwii::runtime::ImportTarget{"coreinit", "OSResetEvent"});
+    Machine machine(image);
+    unsetenv("NWIIU_EVENT_POLL_YIELD");
+    invoke(machine, kImportBase, {kData, 1, 0});
+    for (int i = 0; i < 18; ++i) {
+        invoke(machine, kImportBase + 4, {kData});
+        // The import itself is free. The single-instruction budget executes
+        // the NOP at the return address, even across a reschedule.
+        test::require(machine.main_context().pc == kReturn + 4 &&
+                      image.memory.read32(kData + abi::kEventValueOffset, 0) == 1,
+                      "yield after a successful wait preserves signal and returns to caller");
+    }
+    invoke(machine, kImportBase + 8, {kData});
+    invoke(machine, kImportBase + 4, {kData});
+    test::require(image.memory.read8(machine.main_thread_address() +
+                      abi::kOsThreadStateOffset, 0) == abi::kThreadWaiting,
+                  "manual wait blocks immediately after reset");
+}
+
 void test_auto_reset_event_wakes_one_waiter() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t wait = kImportBase + 4;
@@ -2676,6 +2758,19 @@ void test_os_create_thread_abi_and_atomic_validation() {
                 thread + abi::kOsThreadStackStartOffset, 0) == stack + 4,
         "OSCreateThread aligns a four-byte-aligned stack down for the context");
 
+    auto byte_stack = make_image();
+    byte_stack.imports.emplace(create, nwii::runtime::ImportTarget{"coreinit", "OSCreateThread"});
+    Machine byte_machine(byte_stack);
+    const uint32_t bottom = stack + 2 - stack_size;
+    byte_stack.memory.write8(bottom - 1, 0x55, 0);
+    test::require(invoke(byte_machine, create, {thread, entry, 0, argv, stack + 2, stack_size, 17, 0})
+                          .category == StopCategory::instruction_budget &&
+                      byte_machine.context(thread).gpr[1] == stack - 8 &&
+                      byte_stack.memory.read8(bottom - 1, 0) == 0x55 &&
+                      byte_stack.memory.read8(bottom, 0) == 0xde &&
+                      byte_stack.memory.read8(bottom + 3, 0) == 0xbe,
+                  "OSCreateThread keeps byte-array stack bounds and aligns the ABI frame");
+
     auto bad_priority = make_image();
     bad_priority.imports.emplace(
         create, nwii::runtime::ImportTarget{"coreinit", "OSCreateThread"});
@@ -3200,6 +3295,8 @@ int main() {
     // Gate read once per process: on for every memcpy test below (legacy
     // memories keep the bounce path, so the older tests are unaffected).
     setenv("NWIIU_MEMCPY_FAST", "1", 1);
+    test_atomic64_and_nonblocking_semaphore();
+    test_expanded_block_size();
     test_abi_constants_and_guest_fields();
     test_sparse_cafe_memory_and_collision();
     test_frame_and_expanded_heaps();
@@ -3246,6 +3343,7 @@ int main() {
     test_os_send_message_ring_flags_and_atomicity();
     test_interrupt_enable_state_round_trip();
     test_os_receive_message_fifo_wrap_and_atomicity();
+    test_manual_event_poll_yield();
     test_auto_reset_event_wakes_one_waiter();
     test_event_lenient_untagged_events();
     test_wait_timeout_and_swap64_use_the_r5_r6_pair();

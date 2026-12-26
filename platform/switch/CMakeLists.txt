@@ -63,7 +63,7 @@ set_source_files_properties(${lzma} PROPERTIES LANGUAGE CXX)
 add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_lzma.cpp ${R}/memory.cpp ${R}/execution_image.cpp ${R}/ppc_semantics.cpp ${R}/executor.cpp
     ${R}/cafe_runtime.cpp ${R}/cafe_proc_ui.cpp
-    ${R}/gx2_runtime.cpp ${R}/h264_runtime.cpp ${R}/latte_surface.cpp ${R}/latte_shader.cpp
+    ${R}/gx2_runtime.cpp ${R}/gx2r_resources.cpp ${R}/h264_runtime.cpp ${R}/latte_surface.cpp ${R}/latte_shader.cpp
     ${R}/cafe_coreinit.cpp ${R}/cafe_coreinit_extra.cpp ${R}/cafe_coreinit_mp.cpp
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp

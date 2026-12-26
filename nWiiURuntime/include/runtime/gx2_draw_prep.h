@@ -19,6 +19,7 @@
 // the renderer decodes exactly these ranges in VTX_RANGE mode and pmrt's render
 // thread capture calls the same function (see NOTES "pmr2b:").
 #include "runtime/latte_shader.h"
+#include "runtime/gx2_shader_program.h"
 #include "runtime/gx2_vertex_window.h"
 
 #include <memory>
@@ -1262,7 +1263,8 @@ uint64_t shader_content_hash(const Mem& mem, const ShaderTriple& t) {
             mix(mem.read32(descriptor + i * 4, 0));
         }
         const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        const uint32_t data = gx2_shader_program(mem, descriptor, l.data_offset,
+            mem.read32(descriptor + l.data_offset, 0), size);
         mix(size);
         for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
             mix(mem.read32(data + i, 0));
@@ -1311,7 +1313,8 @@ uint64_t shader_component_hash(const Mem& mem, uint32_t descriptor,
     for (uint32_t i = 0; i < l.regs_bytes / 4; ++i)
         mix(shader_word(mem, object, descriptor, i * 4));
     const uint32_t size = shader_word(mem, object, descriptor, l.size_offset);
-    const uint32_t data = shader_word(mem, object, descriptor, l.data_offset);
+    const uint32_t data = gx2_shader_program(mem, descriptor, l.data_offset,
+        shader_word(mem, object, descriptor, l.data_offset), size);
     const auto* program = shader_span(mem, data, (std::min(size, 0x10000u) / 4) * 4);
     mix(size);
     for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
@@ -1350,7 +1353,8 @@ uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
         std::max({uint64_t{l.regs_bytes}, uint64_t{l.size_offset} + 4,
                   uint64_t{l.data_offset} + 4}));
     const uint32_t size = shader_word(mem, object, descriptor, l.size_offset);
-    const uint32_t data = shader_word(mem, object, descriptor, l.data_offset);
+    const uint32_t data = gx2_shader_program(mem, descriptor, l.data_offset,
+        shader_word(mem, object, descriptor, l.data_offset), size);
     h = mix64(h, size);
     h = mix64(h, data);
     const uint32_t regs = l.regs_bytes / 4;
@@ -1747,7 +1751,8 @@ private:
         e.swap = swap;
         ++stats_.rehashes;
         const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        const uint32_t data = gx2_shader_program(mem, descriptor, l.data_offset,
+            mem.read32(descriptor + l.data_offset, 0), size);
         e.ranges[0] = {descriptor, descriptor + l.regs_bytes +
                                        std::max(l.size_offset, l.data_offset) + 4};
         e.ranges[1] = {data, data + std::min<uint32_t>(size, 0x10000)};

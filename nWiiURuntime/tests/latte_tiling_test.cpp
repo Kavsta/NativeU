@@ -1,3 +1,4 @@
+#include "runtime/gx2_tile_copy.h"
 // pmgrain: latte::tiled_offset against an addrlib-structured reference
 // (ComputePixelIndexWithinMicroTile bit tables + ComputeSurfaceAddrFromCoord
 // Micro/MacroTiled for thin1, 1 sample, slice 0), on synthetic surfaces only.
@@ -101,7 +102,34 @@ static void check_rgba8_tiles() {
     require(dst == before, "rejected layout left output intact");
 }
 
+static void check_r8_expansion() {
+    constexpr uint32_t pitch = 96, height = 37;
+    std::vector<uint8_t> raw(pitch * 64);
+    for (size_t i = 0; i < raw.size(); ++i)
+        raw[i] = static_cast<uint8_t>((i * 73) ^ (i >> 7));
+    for (uint32_t mode : {1u, 2u, 4u, 16u})
+        for (uint32_t swizzle = 0; swizzle <= 0x700; swizzle += 0x100)
+            for (uint32_t width : {1u, 7u, 8u, 11u, 65u, 96u}) {
+                std::vector<uint8_t> dst(width * height * 4 + 1, 0xcc);
+                require(latte::expand_r8(raw, dst, width, height, pitch, mode, swizzle),
+                        "valid R8 expansion");
+                for (uint32_t y = 0; y < height; ++y)
+                    for (uint32_t x = 0; x < width; ++x) {
+                        const auto at = latte::tiled_offset(x, y, pitch, mode, swizzle, 1);
+                        const auto i = (y * width + x) * 4;
+                        require(dst[i] == raw.at(at) && !dst[i+1] && !dst[i+2] &&
+                                dst[i+3] == 255, "R8 expansion matches scalar decoder");
+                    }
+                require(dst.back() == 0xcc, "partial span stayed in bounds");
+            }
+    std::vector<uint8_t> dst(64);
+    require(!latte::expand_r8({raw.data(), 7}, dst, 8, 1, 8, 2, 0), "short R8 source");
+    require(!latte::expand_r8(raw, dst, 9, 2, 16, 2, 0), "short R8 target");
+    require(!latte::expand_r8(raw, dst, 8, 1, 16, 3, 0), "thick tile fallback");
+}
+
 int main() {
+    check_r8_expansion();
     check_rgba8_tiles();
     // 1) every element size, modes 2 / 4, several pitches and swizzles: equal
     //    to the reference, and a permutation (no two elements collide).
@@ -186,6 +214,32 @@ int main() {
                 wrong += tiled[latte::legacy_renderer_offset(x, y, w, 4, 0, 1)] !=
                          source[y * w + x];
         require(wrong > w * h / 2, "legacy R8 decode scrambles most texels");
+    }
+
+    {
+        constexpr uint32_t w = 96, h = 64, bytes = w*h*4;
+        std::vector<uint8_t> src(bytes+17);
+        for (uint32_t i=0; i<src.size(); ++i) src[i] = uint8_t((i*37u) ^ (i>>8));
+        for (unsigned a=0; a<8; ++a) for (unsigned b=0; b<8; ++b) {
+            std::vector<uint8_t> dst(bytes+17, 99), ref = dst;
+            for (unsigned y=0; y<h; ++y) for (unsigned x=0; x<w; ++x) {
+                const auto so = latte::tiled_offset(x,y,w,4,a<<8,4);
+                const auto d = latte::tiled_offset(x,y,w,4,b<<8,4);
+                std::memcpy(ref.data()+d,src.data()+so,4);
+            }
+            require(latte::copy_full_tiles32(src,dst,w,h,w,w,a<<8,b<<8) && dst == ref,
+                    "full-tile bit copies preserve bytes for all bank/pipe permutations");
+        }
+        std::vector<uint8_t> dst(bytes, 99);
+        const auto old = dst;
+        require(!latte::copy_full_tiles32(src,dst,w-1,h,w-1,w-1,0,0) &&
+                !latte::copy_full_tiles32(src,dst,w,h-1,w,w,0,0) &&
+                !latte::copy_full_tiles32(src,dst,w,h,w,w+32,0,0) &&
+                !latte::copy_full_tiles32(src,dst,w,h,w+32,w,0,0) &&
+                !latte::copy_full_tiles32(src,std::span(dst).first(bytes-1),w,h,w,w,0,0) &&
+                !latte::copy_full_tiles32(std::span(src).first(bytes-1),dst,w,h,w,w,0,0) &&
+                !latte::copy_full_tiles32(src,dst,1u<<30,16,1u<<30,1u<<30,0,0) && old==dst,
+                "unsafe tile layouts fall back without partial writes");
     }
 
     std::puts("latte_tiling_test: PASS");

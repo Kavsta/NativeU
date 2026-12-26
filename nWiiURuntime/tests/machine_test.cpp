@@ -177,6 +177,37 @@ void test_host_context_ownership() {
                   "a woken context is only reacquired after the releasing slice returns");
 }
 
+void test_host_ax_frame_worker() {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    setenv("NWIIU_AX_WORKER", "1", 1);
+    auto image = make_image();
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    image.imports.emplace(kSleep, nwii::runtime::ImportTarget{"test", "CheckAx"});
+    constexpr uint32_t spin = 0x02000600;
+    map_words(image, spin, {0x48000000, 0, 0, 0, 0, 0, 0, 0});
+    Machine machine(image);
+    auto& main = machine.main_context();
+    main.pc = spin;
+    main.gpr[3] = 0x12345678;
+    const auto sp = main.gpr[1];
+    std::vector<uint32_t> cores;
+    machine.executor().register_hle(kSleep, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(machine.current_thread_address() == abi::kAxFrameThread &&
+                      cpu.gpr[1] >= abi::kAxFrameStackBottom &&
+                      cpu.gpr[1] < abi::kAxFrameStackTop, "independent AX identity and stack");
+        cores.push_back(machine.current_core_id());
+        cpu.gpr[3] = 42;
+        return HleAction::return_to_lr;
+    });
+    for (uint8_t core : {2, 1, 0, 1}) machine.queue_ax_frame(kSleep, core);
+    const auto result = machine.run(1000000, 128);
+    test::require(result.category == StopCategory::instruction_budget &&
+                      cores == std::vector<uint32_t>{2, 1, 0, 1} &&
+                      main.gpr[1] == sp && main.gpr[3] == 0x12345678 &&
+                      machine.context(abi::kAxFrameThread).pc == 0,
+                  "AX registration cores, order, parked return and preserved main state");
+}
+
 void test_host_sleep_with_callback() {
     setenv("NWIIU_HOST_THREADS", "3", 1);
     auto image = make_image();
@@ -1155,6 +1186,82 @@ void test_ax_offload_thread_keeps_callback_order() {
     }
 }
 
+void test_detached_thread_deallocator() {
+    auto image = make_image();
+    constexpr uint32_t stack_end = 0x41000000;
+    map_words(image, kCallback, {0x4e800020});
+    image.memory.map(image.stack_base, image.stack_top - image.stack_base, {true, true, false});
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    image.imports.emplace(kCallback, nwii::runtime::ImportTarget{"test", "Deallocator"});
+    Machine machine(image);
+    machine.main_context().pc = kReturnA;
+    const auto worker = machine.add_thread(CPUContext{}, 10);
+    image.memory.write8(worker + abi::kOsThreadAttrOffset, 9, 0);
+    image.memory.write32(worker + abi::kOsThreadStackEndOffset, stack_end, 0);
+    unsigned calls = 0;
+    machine.executor().register_hle(kCallback, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(machine.current_thread_address() != worker && cpu.gpr[3] == worker &&
+                          cpu.gpr[4] == stack_end, "deallocator borrows a surviving thread's stack");
+        ++calls;
+        return HleAction::return_to_lr;
+    });
+    test::require(!machine.set_thread_deallocator(worker, kCallback) &&
+                      machine.set_thread_deallocator(worker, kCallback) == kCallback,
+                  "setting a deallocator returns the previous callback");
+    machine.terminate_thread(worker);
+    machine.terminate_thread(worker);
+    machine.run(4, 1);
+    test::require(calls == 1, "termination queues the deallocator only once");
+}
+
+void test_gx2r_guest_allocator_roundtrip() {
+    auto image = make_image();
+    constexpr uint32_t set = 0xc0002080, create = set + 4, destroy = set + 8;
+    constexpr uint32_t desc = kCallbackMarker, data = desc + 0x100;
+    map_words(image, kCallback, {0x4e800020, 0x4e800020});
+    image.memory.map(desc, 0x200, {true, true, false});
+    image.memory.map(image.stack_base, image.stack_top - image.stack_base, {true, true, false});
+    image.memory.write32(desc, 16, 0);
+    image.memory.write32(desc + 4, 12, 0);
+    image.memory.write32(desc + 8, 6, 0);
+    image.imports.emplace(kCallback, nwii::runtime::ImportTarget{"test", "Allocate"});
+    image.imports.emplace(kCallback + 4, nwii::runtime::ImportTarget{"test", "Free"});
+    image.imports.emplace(set, nwii::runtime::ImportTarget{"gx2", "GX2RSetAllocator"});
+    image.imports.emplace(create, nwii::runtime::ImportTarget{"gx2", "GX2RCreateBuffer"});
+    image.imports.emplace(destroy, nwii::runtime::ImportTarget{"gx2", "GX2RDestroyBufferEx"});
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    Machine machine(image);
+    unsigned allocations = 0, frees = 0;
+    machine.executor().register_hle(kCallback, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(cpu.gpr[4] == 128 && cpu.gpr[5] == 64, "GX2R allocator receives rounded size and alignment");
+        cpu.gpr[3] = data;
+        ++allocations;
+        return HleAction::return_to_lr;
+    });
+    machine.executor().register_hle(kCallback + 4, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(cpu.gpr[4] == data, "GX2R releases the original allocation");
+        ++frees;
+        return HleAction::return_to_lr;
+    });
+    auto& cpu = machine.main_context();
+    cpu.pc = set;
+    cpu.lr = kReturnA;
+    cpu.gpr[3] = kCallback;
+    cpu.gpr[4] = kCallback + 4;
+    machine.run(1, 1);
+    for (auto op : {create, destroy}) {
+        cpu.pc = op;
+        cpu.lr = kReturnA;
+        cpu.gpr[3] = desc;
+        cpu.gpr[4] = 0;
+        cpu.gpr[5] = 0xbadd;
+        test::require(machine.run(4, 1).category == StopCategory::instruction_budget &&
+                          cpu.gpr[5] == 0xbadd && image.memory.read32(desc + 12, 0) == (op == create ? data : 0),
+                      "GX2R updates the descriptor and restores the caller");
+    }
+    test::require(allocations == 1 && frees == 1, "one guest allocation and one release");
+}
+
 void test_synchronous_callbacks_preserve_caller_and_complete_batch() {
     auto image = make_image();
     constexpr uint32_t invoke = 0xC0002040;
@@ -1386,6 +1493,8 @@ void test_hooks_land_at_the_address_the_profile_names() {
     auto bare = make_image();
     Machine empty(bare, {}, std::nullopt, std::nullopt,
                   std::map<uint32_t, std::string>{});
+    test::require(!bare.imports.contains(0x0275F480u),
+                  "a generic profile must not redirect guest code to a title-specific import");
     test::require(!empty.executor().is_patched(0x0275F480u),
                   "an empty hook table leaves the WWHD address alone");
 }
@@ -2031,6 +2140,15 @@ void test_lz11_loop_hook_bad_parameters() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--host-ax") {
+        test_host_ax_frame_worker();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--host-starve") {
+        setenv("NWIIU_HOST_THREADS", "3", 1);
+        test_starve_guard();
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--host-sleep-callback") {
         test_host_context_ownership();
         test_host_sleep_with_callback();
@@ -2079,6 +2197,8 @@ int main(int argc, char** argv) {
     test_ax_offload_thread_keeps_callback_order();
     test_aux_audio_frame_pipeline();
     test_multiple_app_audio_callbacks_survive_movie_registration();
+    test_detached_thread_deallocator();
+    test_gx2r_guest_allocator_roundtrip();
     test_synchronous_callbacks_preserve_caller_and_complete_batch();
     test_vsync_wait_advances_one_sixtieth_second();
     test_machine_binds_owned_filesystem_handlers();

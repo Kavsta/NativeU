@@ -73,6 +73,7 @@ public:
     void set_thread_priority(uint32_t thread_address, int32_t priority);
     // Ends any non-current thread now (state moribund); no-op if already so.
     void terminate_thread(uint32_t thread_address);
+    uint32_t set_thread_deallocator(uint32_t address, uint32_t callback);
     bool retire_terminated_thread(uint32_t thread_address, bool detached_only = false);
     uint32_t active_thread_count() const;
     CPUContext& context(uint32_t thread_address);
@@ -118,6 +119,8 @@ public:
                               uint32_t r5, uint32_t r6);
     // nxaudio3: AX frames queued but not begun yet (pending begin-stage callbacks; O(pending), once per swap).
     uint32_t pending_audio_frames() const;
+    uint8_t frame_registration_core() const;
+    void queue_ax_frame(uint32_t function, uint8_t core);
     void queue_audio_callback(uint32_t function,
                               std::array<uint32_t, 3> arguments,
                               CafeRuntime::AudioCallbackStage stage);
@@ -125,6 +128,10 @@ public:
     // Suspend the HLE return while callbacks run on its calling guest thread.
     bool call_guest_callbacks(CPUContext& cpu,
                              std::vector<std::pair<uint32_t, uint32_t>> calls);
+    // Synchronous guest resource callbacks use r3-r5 and return a word in r3.
+    void call_guest_function(CPUContext& cpu, uint32_t function, uint32_t arg0,
+                             uint32_t arg1, std::function<void(CPUContext&, uint32_t)> complete,
+                             std::optional<uint32_t> arg2 = std::nullopt);
     // Run a two-argument guest lifecycle callback and report its result to
     // the suspended HLE before returning to the caller.
     void call_module_entry(CPUContext& cpu, uint32_t function,
@@ -192,11 +199,18 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
-        NWII_STATE_FIELDS(cpu, address, priority, state, affinity, wait_object,
-                          enqueue_sequence, wake_tick, sleeping, pinned_core,
-                          ready_tick, detached_at_exit)
+        uint32_t deallocator{};
+        void state_io(state::Archive& ar) {
+            ar.fields_named("cpu, address, priority, state, affinity, wait_object, enqueue_sequence, "
+                            "wake_tick, sleeping, pinned_core, ready_tick, detached_at_exit",
+                            cpu, address, priority, state, affinity, wait_object, enqueue_sequence,
+                            wake_tick, sleeping, pinned_core, ready_tick, detached_at_exit);
+            if (ar.version() >= 6) ar.io(deallocator);
+            else if (ar.loading()) deallocator = 0;
+        }
     };
     void finish_thread(Thread& target);
+    void queue_deallocator(Thread& target);
     struct PendingCallback {
         uint32_t function;
         uint32_t argument;
@@ -209,6 +223,7 @@ private:
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};
+        uint8_t ax_frame_core{3};  // 0..2 request the dedicated AX worker
         uint64_t profile_start_instruction{};
         uint64_t profile_start_ns{};
     };
@@ -302,6 +317,7 @@ private:
     std::set<uint32_t> watched_movie_threads_;
     uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};
+    bool ax_worker_{};
     // NWIIU_STARVE_GUARD_MS (0 = off): see select_ready.
     uint64_t starve_guard_ticks_{};
     uint64_t starve_guard_grants_{};

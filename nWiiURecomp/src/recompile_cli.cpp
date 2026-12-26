@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/profile_extension.h"
 #include "nwiiu/recomp/recompile_cli.h"
 
 #include "nwiiu/analyzer/analysis.h"
@@ -276,7 +277,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool fault_access = false;
     std::string tar_path;
     bool interpreter_only = false;
-    std::string_view only_functions_path, edge_path, successor_path, extra_roots_path;
+    std::string_view only_functions_path, edge_path, successor_path, extra_roots_path, extension;
+    size_t extra_blocks = 0;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -359,6 +361,19 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                 break;
             }
             extra_roots_path = arguments[index];
+        } else if (arguments[index] == "--extend-profile") {
+            if (index + 2 >= arguments.size() || !extension.empty() || arguments[index + 1].empty()) {
+                positional.clear();
+                break;
+            }
+            extension = arguments[++index];
+            const auto text = arguments[++index];
+            const auto* end = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), end, extra_blocks);
+            if (result.ec != std::errc{} || result.ptr != end || !extra_blocks) {
+                positional.clear();
+                break;
+            }
         } else if (arguments[index] == "--only-functions") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -370,12 +385,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         }
     }
 
-    if (positional.size() != 2) {
+    if (positional.size() != 2 || (!extension.empty() && (only_functions_path.empty() || interpreter_only))) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
                  "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
                  "[--tar <file|->] [--interpreter-only] "
-                 "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+                 "[--only-functions <pcs.txt> [--extend-profile <counts.txt> <blocks>]] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
                  "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
                  "<game.rpx> <output-directory>\n"
@@ -448,6 +463,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         if (!extra_roots_path.empty())
             extra_roots = read_address_list(std::filesystem::path(extra_roots_path), "--extra-roots");
         const auto analysis = analyzer::analyze(image, extra_roots);
+        if (!extension.empty()) {
+            std::ifstream counts{std::filesystem::path(extension)};
+            if (!counts) throw std::runtime_error("cannot open --extend-profile input");
+            extend_profile(analysis, counts, extra_blocks, *project_options.only_functions);
+        }
         const auto summary =
             generate_native_project(image, analysis, positional[1], config,
                                     project_options);

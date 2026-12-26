@@ -351,8 +351,10 @@ public:
             // NWIIU_HOST_THREADS word keeps its old rule.
             if (async_) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: NWIIU_ASYNC_RENDER is set\n");
-            } else if (!guestcores::render_thread_allowed()) {
-                std::fprintf(stderr, "RENDER-THREAD ignored: needs NWIIU_HOST_THREADS=0\n");
+            } else if (!guestcores::render_thread_allowed() && !rthread::host_compatible(
+                           NWII_CACHED_GETENV("NWIIU_HOST_THREADS"), NWII_CACHED_GETENV("NWIIU_PARALLEL_RENDER"),
+                           NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP"))) {
+                std::fprintf(stderr, "RENDER-THREAD ignored: use cooperative scheduling or NWIIU_PARALLEL_RENDER=1 with SNAP=2\n");
             } else {
                 async_ = true;
                 live_ = true;
@@ -1303,6 +1305,12 @@ private:
 
     void decode_r8(const Surface& surface,
                    std::vector<uint8_t>& pixels) const {
+        const auto& snapshot = decode_src();
+        if (snapshot.data && snapshot.base == surface.image &&
+            snapshot.size == surface.image_size && !latte::tile_legacy() &&
+            latte::expand_r8({snapshot.data, snapshot.size}, pixels,
+                             surface.width, surface.height, surface.pitch,
+                             surface.mode, surface.swizzle)) return;
         for (uint32_t y = 0; y < surface.height; ++y) {
             for (uint32_t x = 0; x < surface.width; ++x) {
                 const uint32_t source = tiled_offset(
@@ -1647,7 +1655,7 @@ private:
             const uint32_t size =
                 mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                gx2_shader_address(mem_, descriptor, data_offset);
             std::vector<uint8_t> values(size);
             mem_.read_bytes(data, values, 0);
             return values;
@@ -1714,9 +1722,9 @@ private:
                          state.pixel_shader_address,
                          state.fetch_shader_address, error.what(),
                          mem_.read32(state.vertex_shader_address + 0xD0, 0),
-                         mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                         gx2_shader_address(mem_, state.vertex_shader_address, 0xD4),
                          mem_.read32(state.pixel_shader_address + 0xA4, 0),
-                         mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                         gx2_shader_address(mem_, state.pixel_shader_address, 0xA8),
                          mem_.read32(state.fetch_shader_address + 8, 0),
                          mem_.read32(state.fetch_shader_address + 0xC, 0));
         }
@@ -3867,7 +3875,7 @@ private:
             const uint32_t size =
                 mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                gx2_shader_address(mem_, descriptor, data_offset);
             std::vector<uint8_t> values(size);
             mem_.read_bytes(data, values, 0);
             return values;
@@ -4436,7 +4444,7 @@ private:
             const uint32_t size =
                 mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                gx2_shader_address(mem_, descriptor, data_offset);
             mix(size);
             for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
                 mix(mem_.read32(data + i, 0));
@@ -5076,7 +5084,13 @@ private:
                                     : lo;
             return std::pair{lo, hi};
         }();
-        return swap_count_ >= range.first && swap_count_ <= range.second;
+        if (swap_count_ < range.first || swap_count_ > range.second) return false;
+        // Sample whole swaps so long traces retain complete producer/consumer chains.
+        static const uint64_t step = []() -> uint64_t {
+            const char* v = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE_STEP");
+            return v ? std::max<uint64_t>(1, std::strtoull(v, nullptr, 10)) : 1;
+        }();
+        return (swap_count_ - range.first) % step == 0;
     }
 
     // Colour outputs the current pixel program exports (bit i = colour i),
@@ -5088,7 +5102,7 @@ private:
             return found->second;
         }
         const uint32_t size = mem_.read32(state.pixel_shader_address + 0xA4, 0);
-        const uint32_t data = mem_.read32(state.pixel_shader_address + 0xA8, 0);
+        const uint32_t data = gx2_shader_address(mem_, state.pixel_shader_address, 0xA8);
         uint32_t mask = 0xFFu;  // unknown program: treat every output as exported
         if (size != 0 && size <= (1u << 20)) {
             std::vector<uint8_t> program(size);
@@ -5882,7 +5896,7 @@ private:
                              error.what());
                 const uint32_t address = state.vertex_shader_address;
                 const uint32_t size = mem_.read32(address + 0xD0, 0);
-                const uint32_t data = mem_.read32(address + 0xD4, 0);
+                const uint32_t data = gx2_shader_address(mem_, address, 0xD4);
                 std::fprintf(stderr,
                              "GPU-VS-DATA shader=%08X size=%08X data=%08X bytes=",
                              address, size, data);
@@ -6926,25 +6940,16 @@ private:
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
         // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
         // every sampled texture with format, mips, tile mode, sampler words).
-        if (const char* vt = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE")) {
-            static const std::pair<uint64_t, uint64_t> range = [vt] {
-                char* end = nullptr;
-                const uint64_t lo = std::strtoull(vt, &end, 0);
-                const uint64_t hi = (end && *end == '-')
-                                        ? std::strtoull(end + 1, nullptr, 0)
-                                        : lo;
-                return std::pair{lo, hi};
-            }();
+        if (collect_tags) {
             // pmgrain NWIIU_VISUAL_TRACE_FMT=<hex>: only draws whose colour
             // output 0 has this GX2 format (long windows stay small).
             static const long trace_fmt = [] {
                 const char* v = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE_FMT");
                 return v != nullptr ? std::strtol(v, nullptr, 16) : -1L;
             }();
-            if (swap_count_ >= range.first && swap_count_ <= range.second &&
-                (trace_fmt < 0 ||
+            if (trace_fmt < 0 ||
                  static_cast<long>(color_surface(state.color_buffers[0].args[0]).format) ==
-                     trace_fmt)) {
+                     trace_fmt) {
                 // pmfix: shaders loaded from the shader cache carry no GLSL
                 // (diagnostics only, never cached): re-translate once, bypassing
                 // the cache, for the dump. Keyed by content hash, file name has
@@ -7112,8 +7117,8 @@ private:
                             // pmfix2: raw CF words of the PS (first sight)
                             const uint32_t sz = mem_.read32(
                                 state.pixel_shader_address + 0xA4, 0);
-                            const uint32_t pd = mem_.read32(
-                                state.pixel_shader_address + 0xA8, 0);
+                            const uint32_t pd = gx2_shader_address(
+                                mem_, state.pixel_shader_address, 0xA8);
                             std::fprintf(stderr, " pcf=");
                             for (uint32_t o = 0; o < std::min<uint32_t>(sz, 256);
                                  o += 4) {
@@ -10092,6 +10097,19 @@ private:
         if (gpu_copy_on_) {
             flush_gpu_clear(target_key(value));
         }
+        if (visual_trace_on_ && visual_trace_active()) {
+            const auto stamp = gpu_write_stamps_.find(value.image);
+            const auto last = stamp == gpu_write_stamps_.end()
+                                  ? std::pair<uint64_t, uint64_t>{} : stamp->second;
+            std::fprintf(stderr,
+                         "VISSCAN swap=%llu scan=%u image=%08X %ux%u fmt=%X pitch=%u "
+                         "mode=%u gpu=%u last=%llu/%llu\n",
+                         static_cast<unsigned long long>(swap_count_), scan_target,
+                         value.image, value.width, value.height, value.format, value.pitch,
+                         value.mode, unsigned(gpu_targets_.contains(target_key(value))),
+                         static_cast<unsigned long long>(last.first),
+                         static_cast<unsigned long long>(last.second));
+        }
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
             auto& destination = scan_targets_[scan_target];
@@ -11210,7 +11228,7 @@ private:
                 return std::string{"none"};
             }
             const uint32_t size = memory.read32(shader + size_offset, 0);
-            const uint32_t data = memory.read32(shader + data_offset, 0);
+            const uint32_t data = gx2_shader_address(memory, shader, data_offset);
             char name[64];
             std::snprintf(name, sizeof(name), "%s_%08X_%u.bin", kind, data,
                           size);
@@ -11937,13 +11955,13 @@ private:
             capture(address, object_size);
             try {
                 const uint32_t size = memory.read32(address + size_offset, 0);
-                const uint32_t data = memory.read32(address + data_offset, 0);
+                const uint32_t data = gx2_shader_address(memory, address, data_offset);
                 capture(data, std::min<uint32_t>(size, 0x100000u));
             } catch (...) {
             }
         };
-        program(state.vertex_shader_address, 0x120, 0xD0, 0xD4);
-        program(state.pixel_shader_address, 0xC0, 0xA4, 0xA8);
+        program(state.vertex_shader_address, 0x134, 0xD0, 0xD4);
+        program(state.pixel_shader_address, 0xE8, 0xA4, 0xA8);
         program(state.fetch_shader_address, 0x20, 0x08, 0x0C);
         for (const auto* blocks :
              {&state.vertex_uniform_blocks, &state.pixel_uniform_blocks}) {

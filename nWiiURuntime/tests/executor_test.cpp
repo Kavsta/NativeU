@@ -713,6 +713,34 @@ void test_missing_and_registered_hle_dispatch() {
 }
 
 void test_slice_boundaries() {
+    for (int mode : {0, 2}) {
+        auto image = make_image({0x38630001, 0x38630001, 0x38630001, 0x60000000});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor executor(image);
+        executor.set_native_chain(mode);
+        executor.register_native(kCode + 12, 1, native_exit);
+        const auto a = executor.run_slice(cpu, 2);
+        test::require(a.category == SliceCategory::quantum && cpu.pc == kCode + 8 &&
+                      cpu.gpr[3] == 2 && cpu.instruction_count == 2,
+                      "interpreter stops at exact slice boundary");
+        const auto b = executor.run_slice(cpu, 6);
+        test::require(b.category == SliceCategory::terminal && cpu.gpr[4] == 0xDEADBEEF &&
+                      cpu.gpr[3] == 3 && cpu.instruction_count == 4,
+                      "interpreter yields to the next registered native entry");
+
+        auto imported = make_image({0x38630001, 0x38630001, 0x60000000});
+        imported.imports.emplace(kCode + 8, nwii::runtime::ImportTarget{"coreinit","Wait"});
+        Executor calls(imported);
+        calls.set_native_chain(mode);
+        calls.register_hle(kCode + 8, rescheduling_hle);
+        CPUContext waiting;
+        waiting.pc = kCode;
+        const auto c = calls.run_slice(waiting, 5);
+        test::require(c.category == SliceCategory::reschedule && waiting.pc == kCode + 8 &&
+                      waiting.gpr[3] == 2 && waiting.instruction_count == 2,
+                      "interpreter yields to an import without retiring an extra instruction");
+    }
     {
         auto image = make_image({0x38630001});
         CPUContext cpu;
@@ -1871,6 +1899,21 @@ void test_startup_float_forms() {
     test::require(lane0(cpu, 7) == 1.25 &&
                       std::bit_cast<double>(cpu.fpr[7][1]) == -4.5,
                   "psq_l loads a float32 pair into both paired-single lanes");
+    cpu.gpr[27] = kData + 0x60;
+    cpu.gpr[30] = static_cast<uint32_t>(-16);
+    cpu.fpr[7] = {};
+    step_word(0x10FBF00C, cpu, image); // psq_lx f7,r27,r30,0,0
+    test::require(lane0(cpu, 7) == 1.25 && std::bit_cast<double>(cpu.fpr[7][1]) == -4.5 &&
+                      cpu.gpr[27] == kData + 0x60, "indexed pair load uses signed displacement");
+    cpu.gpr[30] = 8;
+    step_word(0x10FBF04E, cpu, image);
+    test::require(cpu.gpr[27] == kData + 0x68 &&
+                      image.memory.read32(kData + 0x6c, 0) == std::bit_cast<uint32_t>(-4.5F),
+                  "indexed store updates base after both lanes");
+    cpu.gpr[30] = static_cast<uint32_t>(-24);
+    step_word(0x10FBF44C, cpu, image);
+    test::require(cpu.gpr[27] == kData + 0x50 && std::bit_cast<double>(cpu.fpr[7][1]) == 1.0,
+                  "indexed load with update honours W");
     step_word(0xE0E78000, cpu, image); // psq_l f7,0(r7),W=1,GQR0
     test::require(lane0(cpu, 7) == 1.25 &&
                       std::bit_cast<double>(cpu.fpr[7][1]) == 1.0,
@@ -2250,6 +2293,15 @@ void test_startup_float_forms() {
 }
 
 void test_startup_control_and_faults() {
+    for (const auto word : {0x7C0004ACu, 0x7C2004ACu, 0x7C0006ACu}) {
+        auto image = make_image({word});
+        CPUContext cpu{};
+        cpu.pc = kCode;
+        cpu.gpr[3] = 123;
+        Executor(image).step(cpu);
+        test::require(cpu.pc == kCode + 4 && cpu.gpr[3] == 123,
+                      "sync, lwsync and eieio advance without modifying registers");
+    }
     {
         auto image = make_image({xl_form(0, 0, 150)});
         CPUContext cpu;

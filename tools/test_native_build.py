@@ -398,6 +398,20 @@ class NativeBuildTest(unittest.TestCase):
             debug = launch(app, NWIIU_KEEP_DIAGNOSTICS="1", NWIIU_SHADER_CACHE_DIR="/private")
             self.assertEqual(debug["NWIIU_SHADER_TRACE"], "0")
             self.assertEqual(debug["NWIIU_SHADER_CACHE_DIR"], "/private")
+        with patch.object(build, "run"):
+            app = build.package(self.root / "multipass.app", "wiiu", "demo", runner,
+                                source, Path("/opt/homebrew"), fast_digest=build.SONIC_BOOM_US_V16)
+        preset = {"NWIIU_CONTEXT_REGS": "1", "NWIIU_POS_INVARIANT": "2", "NWIIU_FETCH4": "1"}
+        self.assertLessEqual(preset.items(), launch(app).items())
+        off = dict.fromkeys(preset, "0")
+        self.assertLessEqual(off.items(), launch(app, **off).items())
+        for selector in ("NWIIU_PROFILE", "NWIIU_TITLE_CONFIG", "NWIIU_SHADER_RECIPE",
+                         "NWIIU_PREWARM_LIST", "NWIIU_SHADER_LIST"):
+            self.assertFalse(preset.keys() & launch(app, **{selector: "1"}).keys())
+        for key in preset:
+            self.assertNotIn(key, build.fast_launch_settings("a" * 64))
+            self.assertNotIn(key, build.fast_launch_settings(build.SONIC_BOOM_US_V16,
+                                                              profile=self.root / "custom.toml"))
         custom_profile = build.fast_launch_settings("a" * 64, profile=self.root / "custom.toml")
         for option in ("DEPTH_SAMPLE_FIX", "QUEUED_VSYNC_US", "HEAP_MIRROR_DELTA", "STARVE_GUARD_MS", "TEX_SAMPLE_C", "TEX_R16", "TEX_ARRAY", "RT_MIP", "CUBE", "TEX_SNORM", "TEX_OFFSETS", "SCAN_RGB10_TABLE",
                        "MSL_SCALAR_REGS", "TEX_SIG_FAST", "RENDER_THREAD_YIELD", "LATTE_TRIG_TURNS"):

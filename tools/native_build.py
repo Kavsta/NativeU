@@ -529,6 +529,11 @@ exec "$bin/wii-recomp" "$bin/../Resources/@ID@.wrd" > "$data/latest.log" 2>&1
 # These are shared-runtime switches. The MP10 renderer has its own defaults.
 # Keep app-specific saves, inputs, mute state and any FPS override independent.
 DR_LUIGI_US = regions.DR_LUIGI_US
+# Select only validated generic GX2 features per executable revision. A
+# changed RPX, renderer profile or pinned shader catalog keeps its own gates.
+SONIC_BOOM_US_V16 = "d7dbb1bf263e3c0623a9024516650c54d9cc92d354e825e588a4df58a45393b1"
+MULTIPASS_GX2 = {"CONTEXT_REGS": "1", "POS_INVARIANT": "2", "FETCH4": "1"}
+GX2_LAUNCH_PRESETS = {SONIC_BOOM_US_V16: MULTIPASS_GX2}
 FAST_DEFAULTS = {
     **dict.fromkeys("""
         BLOCK_CHAIN LEAN_IMPORT GMEM_FAST CORE_BUDGET SWAP_PACE PACE_VSYNC_SLEEP
@@ -614,6 +619,8 @@ def fast_launch_settings(digest, *, compatibility=False, profile=None):
             '      ( -z "${NWIIU_PREWARM_LIST-}" || "${NWIIU_PREWARM_LIST-}" == 0 ) &&',
             '      "${NWIIU_SHADER_LIST-0}" != 1* ]]; then',
             '    export NWIIU_LATTE_TRIG_TURNS="${NWIIU_LATTE_TRIG_TURNS-1}"',
+            *(f'    export NWIIU_{key}="${{NWIIU_{key}-{value}}}"'
+              for key, value in GX2_LAUNCH_PRESETS.get(digest, {}).items()),
             'fi',
         ))
         # Explicit full heap mirroring remains available for diagnostics.

@@ -108,6 +108,10 @@ void validate_instruction(const PpcInstruction& instruction) {
         if (instruction.rc()) {
             break;
         }
+        if (instruction.xo5() == 6 || instruction.xo5() == 7) {
+            if ((xo & 32u) && !instruction.ra()) break;
+            return;
+        }
         if (xo == 528 || xo == 560 || xo == 592 || xo == 624) {
             return;
         }
@@ -357,6 +361,13 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
         case 247:
         case 439:
             if (!instruction.rc() && instruction.ra() != 0) {
+                return;
+            }
+            break;
+        case 598:
+        case 854:
+            if (instruction.rt() <= (xo == 598 ? 1u : 0u) &&
+                !instruction.ra() && !instruction.rb() && !instruction.rc()) {
                 return;
             }
             break;
@@ -660,6 +671,15 @@ void emit_instruction(std::ostringstream& output, bool paired,
     }
     switch (opcode) {
     case 4:
+        if (instruction.xo5() == 6 || instruction.xo5() == 7) {
+            const char* op = (xo & 1u) ? ((xo & 32u) ? "psq_stu" : "psq_st")
+                                       : ((xo & 32u) ? "psq_lu" : "psq_l");
+            output << "    nwii::runtime::ppc::" << op << "(cpu, memory, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << ((instruction.raw() >> 10) & 1u) << ", " << ((instruction.raw() >> 7) & 7u)
+                   << ", static_cast<int32_t>(cpu.gpr[" << instruction.rb() << "]));\n";
+            return;
+        }
         if (xo == 528 || xo == 560 || xo == 592 || xo == 624) {
             const char* name = xo == 528   ? "ps_merge00"
                                : xo == 560 ? "ps_merge01"
@@ -943,6 +963,10 @@ void emit_instruction(std::ostringstream& output, bool paired,
             output << "    nwii::runtime::ppc::dcbz(cpu, memory, "
                    << instruction.ra() << ", " << instruction.rb()
                    << ");\n";
+            return;
+        case 598:
+        case 854:
+            output << "    nwii::runtime::ppc::memory_barrier(cpu);\n";
             return;
         case 54:
         case 86:

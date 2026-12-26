@@ -320,6 +320,12 @@ void Machine::state_io(state::Archive& ar) {
               borrowed_sync_depth_, watched_movie_threads_, movie_thread_trace_count_,
               starve_guard_grants_);
     if (ar.loading()) {
+        // This byte used to be padding. Never interpret it as a worker
+        // selection for old archives or when no AX worker was created.
+        if (ar.version() < 6 || !ax_worker_) {
+            for (auto& cb : pending_callbacks_) cb.ax_frame_core = 3;
+            if (active_callback_) active_callback_->ax_frame_core = 3;
+        }
         live_threads_.clear();
         for (auto& t : threads_) live_threads_[t.address] = &t;
         current_ = nullptr;
@@ -379,8 +385,18 @@ void CafeRuntime::state_io(state::Archive& ar) {
               audio_renderer_samples_, audio_aux_enabled_, audio_bulk_, ax_voices_,
               stick_state_, kpad_pro_dpad_state_, vpad_last_buttons_);
     if (ar.loading()) {
+        vpad_repeat_at_ = 0;  // host monotonic deadline
         audio_read_ = audio_write_ = audio_count_ = 0;
         ax_offload_restart();
+    }
+    if (ar.version() >= 6) {
+        ar.fields(frame_core_, app_frame_cores_, audio_initialized_, remix_matrices_, keyboard_initialized_);
+    } else if (ar.loading()) {
+        frame_core_ = 3;
+        app_frame_cores_.fill(3);
+        audio_initialized_ = audio_generation_ != 0;
+        remix_matrices_.clear();
+        keyboard_initialized_ = false;
     }
     ar.section("proc_ui");
     proc_ui_.state_io(ar);
@@ -613,8 +629,9 @@ std::pair<Header, std::vector<uint8_t>> decode(const std::vector<uint8_t>& file)
 namespace {
 constexpr std::string_view kLegacySchema = "cf03b3e96b0df4e8";
 constexpr std::string_view kFlagsSchema = "9fed5b303185d589";
-constexpr std::string_view kWireSchema = "13b6dbc0c2a4fa20";
-constexpr std::string_view kReadableSchemas[] = {kWireSchema, kFlagsSchema, kLegacySchema};
+constexpr std::string_view kVolumeSchema = "13b6dbc0c2a4fa20";
+constexpr std::string_view kWireSchema = "7031f0a9a942d0c7";
+constexpr std::string_view kReadableSchemas[] = {kWireSchema, kVolumeSchema, kFlagsSchema, kLegacySchema};
 constexpr bool kV2Wire = true;  // a v2 payload has kLegacySchema's layout
 std::string g_schema_override;
 }  // namespace
@@ -668,6 +685,7 @@ std::optional<std::string> refusal(const Header& header, const Identity& mine) {
         const bool wrong_version = mine.schema == kWireSchema &&
             ((writer == kLegacySchema && header.version >= 4) ||
              (writer == kFlagsSchema && header.version != 4) ||
+             (writer == kVolumeSchema && header.version != 5) ||
              (writer == kWireSchema && header.version != kFormatVersion));
         if ((!wrong_version && schema_reads(writer, mine.schema)) || env("NWIIU_STATE_FORCE") != nullptr)
             return std::nullopt;

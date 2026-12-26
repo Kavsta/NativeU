@@ -9,6 +9,7 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_format.h"
 #include "runtime/latte_shader.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/async_render.h"
@@ -610,8 +611,8 @@ void test_blend_constant_uses_floating_argument_channel() {
 void test_register_viewport_and_scissor() {
     auto image = make_image();
     const char* names[]{"GX2InitViewportReg", "GX2SetViewportReg",
-                        "GX2InitScissorReg", "GX2SetScissorReg"};
-    for (unsigned i = 0; i < 4; ++i)
+                        "GX2InitScissorReg", "GX2SetScissorReg", "GX2GetScissorReg"};
+    for (unsigned i = 0; i < 5; ++i)
         image.imports.emplace(kImport+4+4*i, nwii::runtime::ImportTarget{"gx2", names[i]});
     CafeRuntime runtime(image);
     Executor executor(image);
@@ -634,6 +635,19 @@ void test_register_viewport_and_scissor() {
                       "viewport register round trip");
     test::require(state.scissor.args == std::array<uint32_t,4>{7,8,222,111},
                   "scissor register round trip");
+    auto cpu = init_cpu();
+    cpu.pc = kImport + 20;
+    image.memory.write32(kAttributes, 0x80040003u, 0);
+    image.memory.write32(kAttributes + 4, 0x00120002u, 0);
+    for (unsigned i = 0; i < 4; ++i) cpu.gpr[4 + i] = kAttributes + 32 + 4 * i;
+    test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                  "get stored scissor");
+    constexpr std::array<uint32_t, 4> expected{3, 4, 0, 14};
+    for (unsigned i = 0; i < 4; ++i)
+        test::require(image.memory.read32(kAttributes + 32 + 4 * i, 0) == expected[i],
+                      "getter masks offset flag and clamps inverted extents");
+    test::require(state.scissor.args == std::array<uint32_t, 4>{7, 8, 222, 111},
+                  "query leaves the active scissor alone");
 }
 
 void test_viewport_uses_six_floating_arguments() {
@@ -3870,13 +3884,60 @@ void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
 // zlists: GX2CopySurface of a BC1 texture from LINEAR_SPECIAL (tile mode 16, no padding) into 2D thin1 and 1D thin1
 // (Twilight Princess HD, Gerudo Desert: BC1 128x128 mode 16 -> mode 4 faulted "unsupported GX2CopySurface layout").
 // Every 4x4 block (8 bytes) lands where the shared addrlib order puts it; the copy back restores the source.
+void test_copy_r8_thin_partial_rows() {
+    if (nwii::runtime::latte::tile_legacy()) return;
+    for (const uint32_t mode : {2u, 4u}) {
+        auto image = make_image();
+        constexpr uint32_t dest = kSurface + 0x100;
+        image.memory.map(kSurface, 0x174, {true, true, false});
+        image.memory.map(kCopySource, 0x1000, {true, true, false});
+        image.memory.map(kCopyDestination, 0x1000, {true, true, false});
+        image.imports.emplace(kCopySurfaceImport, nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+        for (const auto addr : {kSurface, dest}) {
+            image.memory.write32(addr, 1, 0);
+            image.memory.write32(addr + 4, 35, 0);
+            image.memory.write32(addr + 8, 18, 0);
+            image.memory.write32(addr + 12, 1, 0);
+            image.memory.write32(addr + 16, 1, 0);
+            image.memory.write32(addr + 20, 1, 0);
+            image.memory.write32(addr + 0x20, 0x1000, 0);
+            image.memory.write32(addr + 0x24, addr == dest ? kCopyDestination : kCopySource, 0);
+            image.memory.write32(addr + 0x30, addr == dest ? mode : 16, 0);
+            image.memory.write32(addr + 0x34, 0x300, 0);
+            image.memory.write32(addr + 0x3c, addr == dest ? 64 : 37, 0);
+        }
+        std::array<uint8_t, 4096> expected{};
+        expected.fill(0x57);
+        image.memory.write_bytes(kCopyDestination, expected, 0);
+        for (uint32_t y = 0; y < 18; ++y) {
+            for (uint32_t x = 0; x < 35; ++x) {
+                const uint8_t value = static_cast<uint8_t>(37 * y + x);
+                image.memory.write8(kCopySource + y * 37 + x, value, 0);
+                expected[nwii::runtime::latte::tiled_offset(x, y, 64, mode, 0x300, 1)] = value;
+            }
+        }
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        CPUContext cpu{};
+        cpu.pc = kCopySurfaceImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kSurface;
+        cpu.gpr[6] = dest;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget, "R8 copy completes");
+        std::array<uint8_t, 4096> actual{};
+        image.memory.read_bytes(kCopyDestination, actual, 0);
+        test::require(actual == expected, "R8 tiled pixels and untouched padding match scalar reference");
+    }
+}
+
 void test_copy_surface_bc1_linear_special_to_tiled() {
     for (const uint32_t dst_mode : {4u, 2u}) {
         auto image = make_image();
         constexpr uint32_t destination_surface = kSurface + 0x100;
         image.memory.map(kSurface, 0x174, {true, true, false});
         image.memory.map(kCopySource, 0x1000, {true, true, false});
-        image.memory.map(kCopyDestination, 0x1000, {true, true, false});
+        image.memory.map(kCopyDestination, 0x6000, {true, true, false});
         image.imports.emplace(kCopySurfaceImport, nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
         // 32x32 BC1 = 8x8 blocks of 8 bytes; destination 2D thin1: pitch 32 blocks, 16 rows = 4096 bytes
         const uint32_t dst_pitch = dst_mode == 4 ? 32 : 8, dst_size = dst_mode == 4 ? 4096 : 512;
@@ -3909,12 +3970,13 @@ void test_copy_surface_bc1_linear_special_to_tiled() {
         CafeRuntime runtime(image);
         Executor executor(image);
         runtime.register_imports(executor);
-        const auto copy = [&](uint32_t from, uint32_t to) {
+        const auto copy = [&](uint32_t from, uint32_t to, uint32_t face = 0) {
             CPUContext cpu;
             cpu.pc = kCopySurfaceImport;
             cpu.lr = kReturn;
             cpu.gpr[3] = from;
             cpu.gpr[6] = to;
+            cpu.gpr[8] = face;
             return executor.run(cpu, 1);
         };
         test::require(copy(kSurface, destination_surface).category == StopCategory::instruction_budget,
@@ -3938,6 +4000,20 @@ void test_copy_surface_bc1_linear_special_to_tiled() {
             }
         }
         test::require(back, "GX2CopySurface BC1 copy back restores the LINEAR_SPECIAL source");
+
+        image.memory.write32(destination_surface, 3, 0);
+        image.memory.write32(destination_surface + 0x0c, 6, 0);
+        image.memory.write32(destination_surface + 0x20, 6 * dst_size, 0);
+        image.memory.write32(kCopyDestination + dst_size * 4, 0xfeedface, 0);
+        test::require(copy(kSurface, destination_surface, 5).category == StopCategory::instruction_budget,
+                      "BC1 copy into last cube face");
+        const auto swizzle = nwii::runtime::gx2_array_slice_swizzle(dst_swizzle, 5);
+        const auto at = nwii::runtime::latte::tiled_offset(1, 2, dst_pitch, dst_mode, swizzle, 8);
+        test::require(image.memory.read32(kCopyDestination + dst_size * 5 + at, 0) == 0xb1000201 &&
+                      image.memory.read32(kCopyDestination + dst_size * 4, 0) == 0xfeedface,
+                      "cube bank rotation and neighbouring face preservation");
+        test::require(copy(kSurface, destination_surface, 6).category == StopCategory::guest_fault,
+                      "out of bounds cube face faults");
     }
 }
 
@@ -5632,6 +5708,7 @@ int main() {
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
     test_copy_surface_msaa_source_is_skipped();
+    test_copy_r8_thin_partial_rows();
     test_copy_surface_bc1_linear_special_to_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();

@@ -1,9 +1,9 @@
 #pragma once
 // csrender NWIIU_RENDER_THREAD (default off): live-read render thread.
 //
-// The guest host thread (single producer: all guest cores are cooperative)
+// A single producer (cooperative scheduler or HLE-gate owner)
 // hands each GX2 event to the render thread through a fixed ring of recycled
-// slots. Nothing the renderer reads from guest memory is copied; ordering
+// slots. For inputs outside the configured snapshots, ordering
 // against guest writes is kept by ticket fences instead:
 //
 //   ticket = ring.commit()      number of commands submitted so far
@@ -1022,6 +1022,15 @@ inline bool flips_make_full(uint32_t flips, uint32_t threshold) { return thresho
 inline uint32_t parse_snap(const char* value) {
     if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
+}
+
+// Multiple guest workers can hand off the producer role only inside the
+// machine HLE gate. Require explicit opt-in and draw input snapshots.
+// Keep the cooperative path available without any extra settings.
+inline bool host_compatible(const char* host, const char* parallel, const char* snap) {
+    if (!host || !*host || std::string_view(host) == "0") return true;
+    return std::string_view(host).size() == 1 && host[0] >= '1' && host[0] <= '3' &&
+           parallel && std::string_view(parallel) == "1" && parse_snap(snap) == 2;
 }
 
 // csrender stage 2d VERIFY (NWIIU_RENDER_THREAD_VERIFY=1 with SNAP=2): every

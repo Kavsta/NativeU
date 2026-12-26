@@ -347,10 +347,30 @@ struct FastMutexState {
         NWII_STATE_FIELDS(send_waiters, recv_waiters)
     };
 
+    // A repeated successful wait can be part of a tight producer/consumer
+    // poll. A hint to end a cooperative slice never consumes a manual signal.
+    struct ManualEventPoll {
+        uint32_t thread{}, caller{};
+        uint64_t last{};
+        unsigned hits{};
+
+        bool observe(uint32_t id, uint32_t lr, uint64_t now) {
+            if (thread != id || caller != lr || now <= last || now - last > 128)
+                hits = 0;
+            thread = id;
+            caller = lr;
+            last = now;
+            if (++hits < 8) return false;
+            hits = 0;
+            return true;
+        }
+    };
+
     struct EventState {
         std::vector<MutexWaiter> waiters;
         std::vector<uint32_t> granted;
         std::map<uint32_t, uint64_t> timed_wait_deadlines;
+        ManualEventPoll poll{};
         NWII_STATE_FIELDS(waiters, granted, timed_wait_deadlines)
     };
 
@@ -494,6 +514,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
     bool event_lenient_{};
+    bool event_poll_yield_{};
     bool pair_abi_{true};
     uint64_t lenient_event_uses_{};
     // tphd-hle (cafe_coreinit_extra.cpp): semaphores, condition variables,

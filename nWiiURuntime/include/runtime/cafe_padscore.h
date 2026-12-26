@@ -78,7 +78,19 @@ void kpad_pro_set_mode_for_test(int mode);  // -1 = environment
 class CafePadscore {
 public:
     // nustate (savestate.h).
-    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(state_); }
+    void state_io(state::Archive& ar) {
+        ar.fields(state_);
+        if (ar.version() >= 6) {
+            ar.fields(kpad_params_, vpad_params_);
+        } else if (ar.loading()) {
+            kpad_params_ = {};
+            vpad_params_ = {};
+        }
+    }
+    std::array<float, 2> vpad_repeat(uint32_t channel) const {
+        return channel < vpad_params_.size() ? vpad_params_[channel].button_repeat
+                                             : std::array<float, 2>{};
+    }
     CafePadscore() = default;
     CafePadscore(const CafePadscore&) = delete;
     CafePadscore& operator=(const CafePadscore&) = delete;
@@ -103,6 +115,8 @@ private:
     uint32_t read_pro(GuestMemory& memory, uint32_t pc, uint32_t buffer,
                       uint32_t length, uint32_t error_out);
     PadscoreState state_;
+    std::array<cafe_input::KpadParameters, 4> kpad_params_{};
+    std::array<cafe_input::VpadParameters, 2> vpad_params_{};
     KpadProHooks pro_hooks_;
     kpad_pro::Reader pro_reader_;
 };

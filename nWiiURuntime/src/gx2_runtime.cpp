@@ -25,6 +25,9 @@
 #include "runtime/gx2_context_regs.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_format.h"
+#include "runtime/gx2r_resources.h"
+#include "runtime/gx2_shader_program.h"
+#include "runtime/gx2_tile_copy.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/gx2_poly_offset.h"
@@ -1091,10 +1094,13 @@ std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surfa
     const uint32_t swizzle = read_be32(memory, surface + 0x34, pc);
     const auto bits = gx2_surface_format_bits(format);
     if (aa != 0 || slice != 0 || level >= levels || level > 13 || !bits || *bits < 8 ||
-        (*bits % 8) != 0 || width == 0 || height == 0) {
+        (*bits % 8) != 0 || (!width && !height) ||
+        ((!width || !height) && !(linear_special && tile_mode == 16 && !level && image_size))) {
         return std::nullopt;
     }
     std::optional<LatteMipLevelLayout> layout;
+    // A staging descriptor for a narrow mip may carry a shifted-down
+    // extent of zero on one axis. It still stores one row/column.
     if (tile_mode == 16 && linear_special) {
         uint32_t w = std::max<uint32_t>(1u, width >> level), h = std::max<uint32_t>(1u, height >> level);
         if ((format & 0x3Fu) >= 0x31 && (format & 0x3Fu) <= 0x35) {  // BC: elements are 4x4 blocks
@@ -1146,6 +1152,28 @@ std::optional<CopyPlane> copy_plane(Memory& memory, uint32_t surface, uint32_t l
                                     uint32_t slice, uint32_t pc) {
     const auto field = [&](uint32_t offset) { return read_be32(memory, surface + offset, pc); };
     const uint32_t mode = field(0x30);
+    // Cube faces and 2D array layers keep their depth at each mip. Tiled
+    // layers rotate banks like the corresponding renderer texture views.
+    const auto dim = field(0);
+    if ((dim == 3 || dim == 5) && (mode == 16 || mode == 1 || mode == 2 || mode == 4)) {
+        const uint32_t layers = std::max(dim == 3 ? 6u : 1u, field(0x0c));
+        auto g = aperture_geometry(memory, surface, level, 0, pc, true);
+        if (!g || layers > 2048 || slice >= layers) return std::nullopt;
+        uint32_t size = g->image_size;
+        if (level) {
+            const uint32_t offset = level == 1 ? 0 : field(0x40 + (level - 1) * 4);
+            const uint64_t total = uint64_t{size} * layers;
+            if (!field(0x2c) || g->image < field(0x2c) ||
+                total + offset > field(0x28)) return std::nullopt;
+            size = static_cast<uint32_t>(total);
+        }
+        const auto view = gx2_array_view(g->image, size, layers, g->swizzle, slice, 1);
+        if (!view) return std::nullopt;
+        g->image = view->image;
+        g->image_size = view->size;
+        g->swizzle = view->swizzle;
+        return CopyPlane{*g};
+    }
     if (mode != 3 && slice == 0) {
         auto g = aperture_geometry(memory, surface, level, 0, pc, true);
         if (!g) return std::nullopt;
@@ -1204,6 +1232,34 @@ bool copy_surface_generic(Memory& memory, uint32_t source, uint32_t destination,
     memory.read_bytes(src->image, src_bytes, pc);
     memory.read_bytes(dst->image, dst_bytes, pc);
     const uint32_t bpe = src->bytes_per_element;
+    if (bpe == 4 && src->mode == 4 && dst->mode == 4 && !latte::tile_legacy() &&
+        src->width == dst->width && src->height == dst->height &&
+        latte::copy_full_tiles32(src_bytes, dst_bytes, src->width, src->height,
+                                 src->pitch, dst->pitch, src->swizzle, dst->swizzle)) {
+        memory.write_bytes(dst->image, dst_bytes, pc);
+        return true;
+    }
+    // In thin 8-bit tiles the three low address bits are x[2:0].
+    // Walk contiguous spans without allocating a per-pixel address table.
+    // The final short span must leave row padding and neighbouring tiles alone.
+    if (bpe == 1 && !latte::tile_legacy() && src->width == dst->width &&
+        src->height == dst->height && supported_surface_mode(src->mode) &&
+        supported_surface_mode(dst->mode)) {
+        const auto width = dst->width;
+        for (uint32_t y = 0; y < dst->height; ++y) {
+            for (uint32_t x = 0; x < width;) {
+                const uint32_t length = std::min(8u, width - x);
+                const uint64_t so = latte::tiled_offset(x, y, src->pitch, src->mode, src->swizzle, 1);
+                const uint64_t d = latte::tiled_offset(x, y, dst->pitch, dst->mode, dst->swizzle, 1);
+                if (so + length > src_bytes.size() || d + length > dst_bytes.size()) return false;
+                if (length == 8) std::memcpy(dst_bytes.data() + d, src_bytes.data() + so, 8);
+                else std::memcpy(dst_bytes.data() + d, src_bytes.data() + so, length);
+                x += length;
+            }
+        }
+        memory.write_bytes(dst->image, dst_bytes, pc);
+        return true;
+    }
     for (uint32_t y = 0; y < dst->height; ++y) {
         const uint32_t sy = static_cast<uint32_t>(uint64_t{src->height} * y / dst->height);
         for (uint32_t x = 0; x < dst->width; ++x) {
@@ -1358,6 +1414,15 @@ void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
     std::vector<uint8_t> dst_bytes(destination_image_size);
     memory.read_bytes(source_image, src_bytes, pc);
     memory.read_bytes(destination_image, dst_bytes, pc);
+    if (bytes_per_element == 4 && source_mode == tiled_2d_thin1 &&
+        destination_mode == tiled_2d_thin1 && !latte::tile_legacy() &&
+        source_width == destination_width && source_height == destination_height &&
+        latte::copy_full_tiles32(src_bytes, dst_bytes, source_width, source_height,
+                                 source_pitch, destination_pitch, source_swizzle,
+                                 destination_swizzle)) {
+        memory.write_bytes(destination_image, dst_bytes, pc);
+        return;
+    }
     if (copy_surface_from_table<true>(
             {source_width, source_height, source_pitch, source_mode,
              source_swizzle, source_image_size, destination_width,
@@ -4865,7 +4930,7 @@ runtime.register_handler(
             const uint32_t target = static_cast<uint32_t>(patch_address);
             memory.validate_range(target, 4, cpu.pc, MemoryAccess::write);
             const uint32_t program =
-                memory.read32(shader + program_address_offset, cpu.pc);
+                gx2_shader_address(memory, shader, program_address_offset, cpu.pc);
             if (NWII_CACHED_GETENV("NWIIU_DL_NAMES") != nullptr) {
                 std::fprintf(stderr, "PATCHDL-DUMP type=%u prog=%08X obj:", patch_type, program);
                 for (uint32_t o = 0; o < shader_size; o += 4) {
@@ -6103,60 +6168,53 @@ runtime.register_handler(
             cpu.gpr[3] = 2;
             return HleAction::return_to_lr;
         });
+    const auto invalidate_range = [this](uint32_t mode, uint32_t buffer, uint32_t size, uint32_t pc) {
+        if (!mode) return;
+        // Full-range sentinel (-1) flushes everything in Decaf; a bounded
+        // request validates only the exact range the guest asked to be
+        // made coherent (0x100 alignment is an internal cache detail).
+        if (size != 0xFFFFFFFFu && size != 0) {
+            // The GPU only syncs caches for the range; hardware (and Cemu)
+            // accept a range that is not mapped, e.g. a texture whose
+            // image pointer is still null. Nothing to make coherent then.
+            try {
+                const WatchQuiet quiet;  // sogpu: coherency hint, no data (memory_watch.h)
+                const ArenaCheckOnly check_only;  // pmwin: nothing is dereferenced here
+                memory_.validate_range(buffer, size, pc,
+                                       MemoryAccess::read);
+            } catch (const GuestFault&) {
+                return;
+            }
+        }
+        // nxgen (write_gen.h): the title's "the GPU may read this now"
+        // notification. Policy all (default): no usable range = everything
+        // may have changed. nxgen2 NWIIU_NX_GEN_INVAL=narrow|cpu: only the
+        // CPU bit (0x40) means new CPU data (wgen::inval_action).
+        wgen::note_invalidate(mode, buffer, size);
+        const uint32_t aligned = (size == 0xFFFFFFFFu)
+                                     ? size
+                                     : ((size + 0xFFu) & ~0xFFu);
+        state_.last_invalidate = {
+            true, state_.last_invalidate.count + 1, mode, buffer, size,
+            aligned};
+        state_.invalidate_ring[state_.invalidate_seq %
+                               state_.invalidate_ring.size()] = {
+            mode, buffer, size};
+        ++state_.invalidate_seq;
+        // Let the renderer evict cached texture uploads covering this
+        // range; CPU-rendered layers (fonts, 2D UI) are re-uploaded on
+        // the next sample after the guest rewrites them.
+        surface_op({Gx2SurfaceOp::Kind::invalidate, buffer, size, mode, 0});
+        if (size != 0) {
+            pending_texture_invalidates_.emplace_back(buffer, size);
+        } else if ((mode & 0x2u) != 0) {  // TEXTURE, no usable range
+            pending_texture_recheck_ = true;
+        }
+    };
+    register_gx2r_resource_handlers(runtime, memory_, machine_, state_.gx2r_allocator, invalidate_range);
     runtime.register_handler(
-        "gx2", "GX2Invalidate", [this](CPUContext& cpu, GuestMemory&) {
-            // Decaf gx2_memory.cpp: mode 0 (NONE) returns immediately; other
-            // modes align the size up to 0x100 and issue CPU cache flush /
-            // GPU SurfaceSync. With a unified-memory HLE and no PM4 execution,
-            // this is a coherency hint: validate the buffer range and record
-            // the invalidation. No guest memory is written and no PM4 packet
-            // is emitted.
-            const uint32_t mode = cpu.gpr[3];
-            const uint32_t buffer = cpu.gpr[4];
-            const uint32_t size = cpu.gpr[5];
-            if (mode == 0) {
-                return HleAction::return_to_lr;
-            }
-            // Full-range sentinel (-1) flushes everything in Decaf; a bounded
-            // request validates only the exact range the guest asked to be
-            // made coherent (0x100 alignment is an internal cache detail).
-            if (size != 0xFFFFFFFFu && size != 0) {
-                // The GPU only syncs caches for the range; hardware (and Cemu)
-                // accept a range that is not mapped, e.g. a texture whose
-                // image pointer is still null. Nothing to make coherent then.
-                try {
-                    const WatchQuiet quiet;  // sogpu: coherency hint, no data (memory_watch.h)
-                    const ArenaCheckOnly check_only;  // pmwin: nothing is dereferenced here
-                    memory_.validate_range(buffer, size, cpu.pc,
-                                           MemoryAccess::read);
-                } catch (const GuestFault&) {
-                    return HleAction::return_to_lr;
-                }
-            }
-            // nxgen (write_gen.h): the title's "the GPU may read this now"
-            // notification. Policy all (default): no usable range = everything
-            // may have changed. nxgen2 NWIIU_NX_GEN_INVAL=narrow|cpu: only the
-            // CPU bit (0x40) means new CPU data (wgen::inval_action).
-            wgen::note_invalidate(mode, buffer, size);
-            const uint32_t aligned = (size == 0xFFFFFFFFu)
-                                         ? size
-                                         : ((size + 0xFFu) & ~0xFFu);
-            state_.last_invalidate = {
-                true, state_.last_invalidate.count + 1, mode, buffer, size,
-                aligned};
-            state_.invalidate_ring[state_.invalidate_seq %
-                                   state_.invalidate_ring.size()] = {
-                mode, buffer, size};
-            ++state_.invalidate_seq;
-            // Let the renderer evict cached texture uploads covering this
-            // range; CPU-rendered layers (fonts, 2D UI) are re-uploaded on
-            // the next sample after the guest rewrites them.
-            surface_op({Gx2SurfaceOp::Kind::invalidate, buffer, size, mode, 0});
-            if (size != 0) {
-                pending_texture_invalidates_.emplace_back(buffer, size);
-            } else if ((mode & 0x2u) != 0) {  // TEXTURE, no usable range
-                pending_texture_recheck_ = true;
-            }
+        "gx2", "GX2Invalidate", [invalidate_range](CPUContext& cpu, GuestMemory&) {
+            invalidate_range(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -6971,15 +7029,29 @@ runtime.register_handler(
             mem.write32(a[3]+4, ((a[4]+a[6])&0x7fffu) | (((a[5]+a[7])&0x7fffu)<<16), cpu.pc);
             return HleAction::return_to_lr;
         });
+    // Both APIs unpack the register block, including the top-left window
+    // offset flag. Getting a saved scissor must not change the active one.
+    const auto read_scissor = [](CPUContext& cpu, GuestMemory& mem) {
+        mem.validate_range(cpu.gpr[3], 8, cpu.pc, MemoryAccess::read);
+        const auto tl = mem.read32(cpu.gpr[3], cpu.pc);
+        const auto br = mem.read32(cpu.gpr[3]+4, cpu.pc);
+        const auto x = tl&0x7fffu, y = (tl>>16)&0x7fffu;
+        return std::array<uint32_t, 4>{x, y, std::max(x, br & 0x7fffu) - x,
+                                        std::max(y, (br >> 16) & 0x7fffu) - y};
+    };
+    runtime.register_handler(
+        "gx2", "GX2GetScissorReg",
+        [read_scissor](CPUContext& cpu, GuestMemory& mem) {
+            const auto values = read_scissor(cpu, mem);
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (const auto out = cpu.gpr[4 + i]) mem.write32(out, values[i], cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetScissorReg",
-        [this](CPUContext& cpu, GuestMemory& mem) {
-            mem.validate_range(cpu.gpr[3], 8, cpu.pc, MemoryAccess::read);
-            const auto tl = mem.read32(cpu.gpr[3], cpu.pc);
-            const auto br = mem.read32(cpu.gpr[3]+4, cpu.pc);
-            const auto x = tl&0x7fffu, y = (tl>>16)&0x7fffu;
-            state_.scissor = {true, {x, y, std::max(x, br&0x7fffu)-x,
-                                          std::max(y, (br>>16)&0x7fffu)-y}};
+        [this, read_scissor](CPUContext& cpu, GuestMemory& mem) {
+            state_.scissor = {true, read_scissor(cpu, mem)};
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -7312,8 +7384,7 @@ runtime.register_handler(
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
-    // Cemu GX2_Resource.cpp: the allocator pair is stored; no GX2R buffer API
-    // is bound, so nothing calls it yet.
+    // GX2R allocations run the registered callbacks on the requesting thread.
     runtime.register_handler(
         "gx2", "GX2RSetAllocator",
         [this](CPUContext& cpu, GuestMemory&) {

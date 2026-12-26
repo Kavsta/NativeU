@@ -53,6 +53,12 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "proc_ui", "ProcUIInShutdown",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = !state_.running;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "proc_ui", "ProcUIDrawDoneRelease",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     runtime.register_handler(

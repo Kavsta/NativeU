@@ -233,6 +233,27 @@ Add `--before /path/to/earlier-snapshot.txt` to the selector for a scene-specifi
 
 When profiling a partial build, pass `--keep build/selected.pcs` to the selector and write to a new output file. This retains previously compiled functions even when their bodies no longer appear in the interpreter histogram. The output counts cover only the current profile. Use selections from the same RPX revision. The tool checks function starts against the manifest, but the selection file itself has no game identity.
 
+### Profile the remaining interpreter work
+
+For a partial build, use a separate diagnostic run with the cooperative guest scheduler. A render thread is fine. Choose an absolute, writable output path and start with a private user directory. The optional window uses the most recently presented swap at slice entry, with an inclusive start and exclusive end.
+
+```sh
+NWIIU_USER_DIR="$(mktemp -d)" NWIIU_MUTE=1 NWIIU_HOST_THREADS=0 \
+  NWIIU_FALLBACK_PROFILE="$PWD/build/fallback.pcs" NWIIU_FALLBACK_WINDOW=500-650 \
+  "/path/to/Partial.app/Contents/MacOS/Launch"
+```
+
+The file records interpreter attempts, including short slice tails. Native dispatches and imports are excluded. Counts are written after the window or on normal process exit. Omit the window to cover the whole run. Reuse the selector above with `--keep` or give the recompiler an explicit additional block budget.
+
+```sh
+./build/nWiiURecomp/nwiiu-recompile --config configs/generic.toml \
+  --chain-blocks --batch-accounting --lean-guard \
+  --only-functions build/selected.pcs --extend-profile build/fallback.pcs 10000 \
+  "/path/to/code/game.rpx" build/expanded
+```
+
+The recompiler preserves the base selection. It ranks remaining functions by the sum of interpreted hits divided by basic block count raised to 0.65, a heuristic balancing frequency and compilation cost. Whole functions are added while they fit. Addresses outside the analysed image are ignored. Use the same executable revision for every input. This produces a combined source selection. Object reuse is a separate build step. Measure a fresh run with profiling disabled and compare matching scenes, focus, controls and shader cache state.
+
 ## Dr. Luigi US findings, 14 December 2026
 
 The test reached Operation L, one player, Classic with a private save, muted audio and Metal at 1280×720. The ARM64 build selected 1,841 of 19,224 functions. Results apply to this route and warm local cache. They do not establish cold-start performance on another Mac, sound, save reload or complete game compatibility.
@@ -403,3 +424,28 @@ comparison. Unsupported mappings, memory tracing, address wrap, host guest
 threads, forward overlap that reads its own writes, and validation failure
 use the original loop. Regenerate older shards before testing this setting.
 It does not change vertical blank timing or the speed of the guest clock.
+
+### Experimental parallel guest and live renderer
+
+For local testing with a compatible shared Wii U runtime, compare identical scene inputs with a cloned cache and a separate save directory for each run. Start with the cooperative threaded preset. Then add these settings together to the same invocation.
+
+```sh
+NWIIU_HOST_THREADS=3 NWIIU_PARALLEL_RENDER=1 NWIIU_RENDER_THREAD=1 NWIIU_RENDER_THREAD_SNAP=2
+```
+
+The first option runs three Cafe cores on separate workers. The scheduler lock also serialises HLE calls, so only one worker may own the graphics command producer at a time. SDL and the ring consumer stay on the main thread. Workers respect pinned contexts, affinity, borrowed callbacks and the configured `NWIIU_STARVE_GUARD_MS`. The guard remains disabled when unset. Apple workers request the same QoS as the existing cooperative live renderer.
+
+For this legacy `NWIIU_HOST_THREADS` comparison, leave `NWIIU_GUEST_CORES` unset. A valid `NWIIU_GUEST_CORES` setting takes precedence and retains its existing live renderer policy. The legacy path requires an explicit parallel opt-in and level 2 draw snapshots with multiple workers. Without these settings, the renderer retains its existing synchronous fallback for threaded guest execution. Leave `NWIIU_ASYNC_RENDER` off for this comparison. Return to `NWIIU_HOST_THREADS=0` for cooperative execution. Check the startup log for both HOSTTHREADS and RENDER-THREAD and compare actual motion, pacing, callback delivery and save reloads. A ticket fence orders submissions but cannot guarantee that independent guest code never mutates resources outside a snapshot. Use `NWIIU_RENDER_THREAD_VERIFY=1` only in separate diagnostics. This experimental combination is off by default.
+
+### Local renderer and worker checks
+
+For shadowed multipass scenes, verify the context restored after movie playback before changing textures. Missing register restoration can leave a valid blend equation disabled. Inspect the alpha channel used in lighting separately from the final TV RGB. The generic fast launcher uses a revision-bound preset for Sonic Boom USA v16, enabling `NWIIU_CONTEXT_REGS=1`, `NWIIU_POS_INVARIANT=2` and `NWIIU_FETCH4=1`. It preserves explicit overrides and leaves custom profiles and pinned catalogues alone. A writable pipeline journal rewrite now copies shader inputs and cube metadata when moving records to a new key. A warm pipeline still needs these inputs for later changes of shader settings.
+
+For local parallel performance tests, keep the render worker and input route fixed. Compare `NWIIU_HEAP_FAST=1` with `NWIIU_HEAP_FREE_FAST=1` against the normal expanded heap. The separate `NWIIU_AX_WORKER=1` switch runs frame callbacks on guest worker storage on the registered core. Test audio and save behaviour independently before promoting experimental options.
+
+Use `NWIIU_GPU_TIME=2` for a separate Metal diagnostic. Compare GPU busy time to full frame time, including CPU wait intervals. Avoid host sampling during timed comparisons. Match scene landmarks after cinematics since cutscene skips can become pause requests if load timing changes. Inspect motion, text, transparency and focus in addition to average FPS.
+
+
+### Diagnostic checkpoint compatibility
+
+The shared Wii U runtime writes v6 checkpoints to preserve controller calibration and repeat settings, thread deallocators and audio registration state. It still reads compatible older checkpoints, including v5. Older runtimes cannot load v6, so keep a copy before resaving. This format is independent of normal in-game saves.

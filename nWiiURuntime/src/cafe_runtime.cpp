@@ -502,6 +502,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         ax_voices_.fill({});
         ax_offload_restart();
         exceed_callback_ = 0;
+        audio_initialized_ = true;
+        remix_matrices_.clear();
         audio_renderer_samples_ = 96; // AXInit defaults to the 32 kHz renderer.
         device_upsample_stages_.clear();
         aux_callbacks_.clear();
@@ -515,8 +517,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     };
     device_volume_.fill(0x8000);
     for (auto& volumes : aux_return_volume_) volumes.fill(0x8000);
-    register_handler("snd_core", "AXInit", init_audio);
-    register_handler("snd_core", "AXInitProfile", init_audio);
+    // A movie player can initialise AX while the game's mixer still owns
+    // voices. Only a cold start or an explicit AXQuit releases those handles.
+    const auto ensure_audio = [this, init_audio](CPUContext& cpu, GuestMemory& memory) {
+        return audio_initialized_ ? HleAction::return_to_lr : init_audio(cpu, memory);
+    };
+    register_handler("snd_core", "AXInit", ensure_audio);
+    register_handler("snd_core", "AXInitProfile", ensure_audio);
     register_handler(
         "snd_core", "AXInitWithParams",
         [this, init_audio](CPUContext& cpu, GuestMemory& memory) {
@@ -554,6 +561,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
+            audio_initialized_ = false;
+            remix_matrices_.clear();
             ax_voices_.fill({});
             ax_offload_restart();
             exceed_callback_ = 0;
@@ -761,11 +770,46 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
+        "snd_core", "AXIsInit",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = audio_initialized_;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetDeviceRemixMatrix",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const auto device = cpu.gpr[3], inputs = cpu.gpr[4], outputs = cpu.gpr[5];
+            if (device >= kAxChannels.size() || !inputs || !outputs ||
+                inputs > kAxChannels[device] || outputs > kAxChannels[device]) {
+                cpu.gpr[3] = UINT32_MAX;
+                return HleAction::return_to_lr;
+            }
+            const auto key = std::make_tuple(device, inputs, outputs);
+            if (cpu.gpr[6]) {
+                memory.validate_range(cpu.gpr[6], inputs * outputs * 4, cpu.pc, MemoryAccess::read);
+                remix_matrices_[key] = cpu.gpr[6];
+            } else {
+                remix_matrices_.erase(key);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
         "snd_core", "AXCheckVoiceOffsets",
         [](CPUContext& cpu, GuestMemory& memory) {
-            memory.validate_range(cpu.gpr[3], 0x14, cpu.pc,
-                                  MemoryAccess::read);
-            cpu.gpr[3] = 1;
+            const uint32_t offsets = cpu.gpr[3];
+            memory.validate_range(offsets, 0x14, cpu.pc, MemoryAccess::read);
+            const uint16_t format = memory.read16(offsets, cpu.pc);
+            const uint64_t base = memory.read32(offsets + 16, cpu.pc);
+            // AX addresses samples within a single 512 MiB region. ADPCM
+            // offsets are nibbles, PCM16 offsets count two-byte samples.
+            const auto region = [&](uint32_t field) {
+                const uint64_t n = memory.read32(offsets + field, cpu.pc);
+                return (base + (format == 0 ? n / 2 : format == 10 ? n * 2 : n)) >> 29;
+            };
+            const auto current = region(12);
+            cpu.gpr[3] = current < 8 && current == region(8) &&
+                (!memory.read16(offsets + 2, cpu.pc) || current == region(4));
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -1061,6 +1105,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             // Cemu ax_ist.cpp keeps 64 independent app registrations. A movie
             // callback must not replace the sound engine's existing callback.
+            app_frame_cores_[free - app_frame_callbacks_.begin()] =
+                machine_ ? machine_->frame_registration_core() : 3;
             *free = callback;
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
@@ -1110,6 +1156,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.validate(callback, 4, cpu.pc,
                                 MemoryAccess::execute);
             }
+            frame_core_ = machine_ ? machine_->frame_registration_core() : 3;
             cpu.gpr[3] = std::exchange(frame_callback_, callback);
             return HleAction::return_to_lr;
         });
@@ -1417,7 +1464,6 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             // nu-pad: stick-emulation hold bits (+ opt-in d-pad) from the
                             // final stick values (host pad, fast pad, script, keyboard).
                             held |= stick_hold_bits(lx, ly, rx, ry);
-                            memory.write32(cpu.gpr[4], held, cpu.pc);
                             const float axes[4] = {lx, ly, rx, ry};
                             if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
                                 static std::array<float, 4> previous_axes{};
@@ -1443,6 +1489,21 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 memory.write32(cpu.gpr[4] + 0x0C + 4 * i, bits, cpu.pc);
                             }
                         }
+                        uint32_t reported = held;
+                        const auto [delay, pulse] = padscore_.vpad_repeat(channel);
+                        if (held && pulse > 0 && std::isfinite(pulse) && std::isfinite(delay)) {
+                            const double now = std::chrono::duration<double>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                            if (held != vpad_last_buttons_ || !vpad_repeat_at_) {
+                                vpad_repeat_at_ = now + std::max(0.f, delay);
+                            } else if (now >= vpad_repeat_at_) {
+                                reported |= 0x80000000u; // repeat is hold-only
+                                vpad_repeat_at_ = now + pulse;
+                            }
+                        } else {
+                            vpad_repeat_at_ = 0;
+                        }
+                        memory.write32(cpu.gpr[4], reported, cpu.pc);
                         pad_stats::on_vpad(held, held & ~vpad_last_buttons_);  // nxinput
                         pad_stats::set_swap(input_swap);
                         memory.write32(cpu.gpr[4] + 4,
@@ -1587,6 +1648,10 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // The offline host owns no guest UDS library globals. Its static
+    // initializer has no work, and actual wireless APIs remain independent.
+    register_handler("nn_uds", "__sti___11_uds_Api_cpp_f5d9abb2",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     for (const char* symbol : {"Initialize__Q2_2nn2acFv",
                                "Connect__Q2_2nn2acFv",
                                "Finalize__Q2_2nn2acFv",
@@ -1855,6 +1920,49 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             return HleAction::return_to_lr;
         });
+    // The standalone runtime mounts the base and update only. The empty
+    // add-on catalogue needs one count and no per-title scratch space.
+    for (const char* name : {"AOC_Initialize", "AOC_Finalize"})
+        register_handler("nn_aoc", name, [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler("nn_aoc", "AOC_CalculateWorkBufferSize", [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 0x40; // one aligned scratch block for the empty provider
+        return HleAction::return_to_lr;
+    });
+    register_handler("nn_aoc", "AOC_ListTitle", [](CPUContext& cpu, GuestMemory& memory) {
+        memory.write32(cpu.gpr[3], 0, cpu.pc);
+        cpu.gpr[3] = 0;
+        return HleAction::return_to_lr;
+    });
+    // No guest USB keyboard is attached. Host keyboard mappings feed VPAD,
+    // so never synthesize an attach callback or a second stream of key events.
+    register_handler("nsyskbd", "KBDInit", [this](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = keyboard_initialized_ ? 3 : 0;
+        keyboard_initialized_ = true;
+        return HleAction::return_to_lr;
+    });
+    register_handler("nsyskbd", "KBDExit", [this](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = keyboard_initialized_ ? 0 : 2;
+        keyboard_initialized_ = false;
+        return HleAction::return_to_lr;
+    });
+    for (const char* region : {"KBDInitRegionUS", "KBDInitRegionEU", "KBDInitRegionJP"})
+        register_handler("nsyskbd", region, [](CPUContext&, GuestMemory&) {
+            return HleAction::return_to_lr;
+        });
+    for (const std::string name : {"KBDGetKey", "KBDGetModState", "KBDSetLedsRetry"})
+        register_handler("nsyskbd", name, [this, name](CPUContext& cpu, GuestMemory& memory) {
+            if (!keyboard_initialized_) cpu.gpr[3] = 2;
+            else if (cpu.gpr[3] >= 4) cpu.gpr[3] = 4;
+            else if (name == "KBDGetKey") cpu.gpr[3] = 5; // disconnected
+            else {
+                if (name == "KBDGetModState") memory.write32(cpu.gpr[4], 0, cpu.pc);
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
     // Setup, query and offline calls a title can make during boot that have
     // no other handler (Cemu semantics where it has one; offline answers for
     // network services). Generic: none depends on a title.
@@ -1864,7 +1972,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
              {"vpad", "VPADSetStickOrigin"},
              {"padscore", "KPADReset"}, {"padscore", "WPADRegisterAllocator"},
              {"proc_ui", "ProcUISetBucketStorage"},
-             {"gx2", "GX2SetDebugMode"}, {"gx2", "GX2RInvalidateSurface"}}) {
+             {"gx2", "GX2LogSetMisc"}, {"gx2", "GX2SetDebugMode"}}) {
         register_handler(module, symbol, [](CPUContext&, GuestMemory&) {
             return HleAction::return_to_lr;
         });
@@ -3039,9 +3147,30 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
         const uint32_t input_count = count == 96 ? 96 : kAxSamples;
         if (audio_capture_)
             audio_capture_->planes("tv-postfinal", image_.memory, data + kAxSamplesOffset, input_count, input_count * 1000 / 3);
-        const std::array<AxPlane, 2> planes = host_final ? ax_offload_final_planes() : std::array<AxPlane, 2>{
+        std::array<AxPlane, 2> planes = host_final ? ax_offload_final_planes() : std::array<AxPlane, 2>{
             read_ax_plane(image_.memory, data + kAxSamplesOffset, audio_bulk_),
             read_ax_plane(image_.memory, data + kAxSamplesOffset + kAxSampleStride, audio_bulk_)};
+        if (!remix_matrices_.empty()) {
+            const uint32_t count_out = image_.memory.read16(data + 10, 0);
+            const auto channels = count_out ? count_out : kAxChannels[0];
+            if (auto it = remix_matrices_.find({0, channels, 2}); it != remix_matrices_.end()) {
+                std::array<std::array<double, kAxSamples>, 2> mixed{};
+                for (uint32_t ch = 0; ch < channels; ++ch) {
+                    const auto input = ch < 2 ? planes[ch] : read_ax_plane(
+                        image_.memory, data + kAxSamplesOffset + ch * kAxSampleStride, audio_bulk_);
+                    for (uint32_t out = 0; out < 2; ++out) {
+                        const double gain = std::bit_cast<float>(image_.memory.read32(
+                            it->second + 4 * (out * channels + ch), 0));
+                        if (!std::isfinite(gain) || gain == 0) continue;
+                        for (uint32_t n = 0; n < input_count; ++n)
+                            mixed[out][n] += gain * static_cast<int16_t>(input[n]);
+                    }
+                }
+                for (uint32_t out = 0; out < 2; ++out)
+                    for (uint32_t n = 0; n < input_count; ++n)
+                        planes[out][n] = static_cast<int32_t>(std::clamp(mixed[out][n], -32768., 32767.));
+            }
+        }
         for (uint32_t index = 0; index < kAxSamples; ++index) {
             for (uint32_t channel = 0; channel < 2; ++channel) {
                 const uint32_t position = index * input_count;
@@ -3167,9 +3296,10 @@ void CafeRuntime::queue_audio_samples(uint32_t samples) {
     audio_sample_phase_ += samples;
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
-        machine_->queue_callback(frame_callback_, 0, true);
-        for (const uint32_t callback : app_frame_callbacks_) {
-            machine_->queue_callback(callback, 0, true);
+        machine_->queue_ax_frame(frame_callback_, frame_core_);
+        for (size_t i = 0; i < app_frame_callbacks_.size(); ++i) {
+            if (app_frame_callbacks_[i])
+                machine_->queue_ax_frame(app_frame_callbacks_[i], app_frame_cores_[i]);
         }
         machine_->queue_audio_callback(0, {}, AudioCallbackStage::begin);
         if (audio_silent_) continue;  // nxbest3: no aux / final-mix callbacks (their only product is sound)

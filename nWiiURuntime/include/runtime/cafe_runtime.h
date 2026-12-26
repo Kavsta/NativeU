@@ -220,10 +220,14 @@ private:
     uint64_t audio_generation_{};
     std::array<uint32_t, 64> app_frame_callbacks_{};
     uint32_t frame_callback_{};
+    uint8_t frame_core_{3};
+    std::array<uint8_t, 64> app_frame_cores_{};
     uint32_t exceed_callback_{};
     uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};
+    bool audio_initialized_{};
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, uint32_t> remix_matrices_;
     uint16_t audio_renderer_samples_{144};
     uint64_t audio_host_ns_{};
     uint64_t audio_host_fraction_{};
@@ -257,6 +261,8 @@ private:
     stick_dpad::Modes stick_modes_;
     bool stick_emulation_{true};
     CrossStickParams cross_stick_l_{};
+    bool keyboard_initialized_{};
+    double vpad_repeat_at_{};
     uint32_t vpad_last_buttons_{};
     struct VpadTouch {
         uint16_t x{}, y{};

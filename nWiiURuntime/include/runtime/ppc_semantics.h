@@ -279,6 +279,7 @@ void bc(CPUContext& cpu, uint32_t target, uint32_t bo, uint32_t bi,
         bool link);
 void bclr(CPUContext& cpu, uint32_t bo, uint32_t bi, bool link);
 void bcctr(CPUContext& cpu, uint32_t bo, uint32_t bi, bool link);
+void memory_barrier(CPUContext& cpu);
 void isync(CPUContext& cpu);
 void crxor(CPUContext& cpu, uint32_t bt, uint32_t ba, uint32_t bb);
 void creqv(CPUContext& cpu, uint32_t bt, uint32_t ba, uint32_t bb);

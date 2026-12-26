@@ -1,3 +1,4 @@
+#include "nwiiu/recomp/profile_extension.h"
 #include "nwiiu/recomp/recompile_cli.h"
 
 #include "nwiiu/analyzer/hash.h"
@@ -22,7 +23,7 @@ constexpr std::string_view kUsage =
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
     "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
     "[--tar <file|->] [--interpreter-only] "
-    "[--only-functions <pcs.txt>] [--extra-roots <seeds.txt>] "
+    "[--only-functions <pcs.txt> [--extend-profile <counts.txt> <blocks>]] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
     "[--edge-sources <pcs.txt> | --hot-successors <plan.txt>] "
     "<game.rpx> <output-directory>\n"
@@ -538,6 +539,26 @@ int main() {
         test::require(of_code == 0 && of_out.find(" only-functions=") != std::string::npos &&
                           of_out.find("\nBlocks: 6\n") == std::string::npos,
                       "--only-functions reported and keeps fewer blocks: " + of_out);
+        const auto [same_code, same_out] =
+            run(fixture_profile, {"--only-functions", list_argument, "--extend-profile",
+                                  list_argument, "5"}, temp.path() / "extend");
+        test::require(same_code == 0 && same_out.find(" only-functions=") != std::string::npos,
+                      "accepted profile extension: " + same_out);
+        nwiiu::analyzer::Analysis mock;
+        for (uint32_t a : {0x100u, 0x200u, 0x300u, 0x400u}) {
+            auto& f = mock.functions[a];
+            f.start = a;
+            f.end = a + 32;
+            f.basic_blocks.resize(a == 0x400 ? 9 : 2);
+        }
+        std::set<uint32_t> keep{0x104};
+        std::istringstream counts("100 900\n200 12\n300 8\n304 6\n400 600\n500 200\n");
+        nwiiu::recomp::extend_profile(mock, counts, 2, keep);
+        test::require(keep == std::set<uint32_t>({0x104, 0x300}),
+                      "preserve base and aggregate by function under a hard block limit");
+        const auto [invalid_code, invalid_out] =
+            run(fixture_profile, {"--extend-profile", list_argument, "0"}, temp.path() / "no-base");
+        test::require(invalid_code == 2, "reject invalid profile extension budget");
         const auto bad = temp.path() / "bad.txt";
         std::ofstream(bad) << "nothex\n";
         const std::string bad_argument = bad.string();

@@ -100,7 +100,10 @@ inline bool is_query_or_setup(std::string_view symbol) {
            // tphd-gx2: setup / debug calls and the tiling aperture (returns values)
            symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" || symbol == "GX2PrintGPUStatus" ||
            symbol == "GX2RSetAllocator" || symbol == "GX2RGetDebugOptions" || symbol == "GX2SetDebugMode" ||
-           symbol == "GX2RInvalidateSurface" || symbol == "GX2RCreateSurfaceUserMemory" ||
+           symbol == "GX2LogSetMisc" || symbol == "GX2RInvalidateSurface" ||
+           symbol.starts_with("GX2RCreate") || symbol.starts_with("GX2RDestroy") ||
+           symbol.starts_with("GX2RLock") || symbol.starts_with("GX2RUnlock") ||
+           symbol.starts_with("GX2RGet") || symbol == "GX2RBufferExists" || symbol == "GX2RSurfaceExists" ||
            symbol == "GX2ResolveAAColorBuffer" || symbol == "GX2AllocateTilingApertureEx" ||
            symbol == "GX2FreeTilingAperture";
 }

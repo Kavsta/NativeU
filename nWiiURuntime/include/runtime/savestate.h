@@ -63,7 +63,8 @@ inline constexpr char kMagic[8] = {'N', 'W', 'U', 'S', 'T', 'A', 'T', '1'};
 // v2 adds title + layout (cross-build loading). v1 states still read; they
 // load only into the build that wrote them (build_id). v3 adds schema.
 // v4 adds GX2 special flags. v5 carries per-core ProcUI registrations, AX volumes and GX2 timestamps.
-inline constexpr uint32_t kFormatVersion = 5;
+// v6 adds thread deallocators, controller settings and AX registration state.
+inline constexpr uint32_t kFormatVersion = 6;
 
 struct Header {
     uint32_t version{kFormatVersion};

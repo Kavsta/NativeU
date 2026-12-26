@@ -102,7 +102,8 @@ struct Rig {
         image.memory.map(kData, kDataSize, {true, true, false});
         uint32_t next = kImportBase;
         for (const char* symbol : {"GX2SetupContextStateEx", "GX2SetContextState",
-                                   "GX2SetTargetChannelMasks", "GX2SetTargetChannelMasksReg"}) {
+                                   "GX2SetTargetChannelMasks", "GX2SetTargetChannelMasksReg",
+                                   "GX2SetColorControl", "GX2SetBlendControl"}) {
             address[symbol] = next;
             image.imports.emplace(next, ImportTarget{"gx2", symbol});
             next += 4;
@@ -139,6 +140,20 @@ void test_handlers_on() {
     run_sequence(rig);
     test::require(rig.mask() == 0x00000007u,
                   "gate on: switching back to the main context restores its CB_TARGET_MASK");
+    // A movie pass suspends shadowing, draws opaque YUV, then resumes the
+    // previous context without reissuing the UI's alpha blend state.
+    rig.call("GX2SetColorControl", {0xCC, 0xFF, 0, 1});
+    rig.call("GX2SetBlendControl", {0, 4, 5, 0, 0, 4, 5, 0});
+    rig.call("GX2SetContextState", {0});
+    rig.call("GX2SetColorControl", {0xCC, 0, 0, 1});
+    rig.call("GX2SetBlendControl", {0, 1, 0, 0, 0, 1, 0, 0});
+    const auto& state = rig.machine->cafe_runtime().gx2().state();
+    test::require(state.cb_color_control == 0x00CC0000u, "movie stays opaque");
+    rig.call("GX2SetContextState", {kCtxA});
+    test::require(state.cb_color_control == 0x00CCFF00u &&
+                      state.cb_blend0_control == 0x05040504u &&
+                      state.cb_blend_words[0] == state.cb_blend0_control,
+                  "resuming a shadowed context restores UI alpha blending");
     rig.call("GX2SetContextState", {kCtxB});
     test::require(rig.mask() == 0xFFFFFFFFu, "and the post context gets its own back");
     rig.call("GX2SetupContextStateEx", {kData + 0x24000, 0});

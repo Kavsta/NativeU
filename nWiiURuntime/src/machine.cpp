@@ -211,6 +211,16 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     add_default_thread(abi::kDefaultThreadCore2, 2,
                        abi::kDefaultThreadCore2StackBottom,
                        abi::kDefaultThreadCore2StackTop);
+    // AX frame callbacks must not re-enter the arbitrary interrupted thread's
+    // TLS, mutex ownership or stack. Reserve a distinct dormant OS context.
+    const auto* ax = std::getenv("NWIIU_AX_WORKER");
+    if (host_thread_count_ && ax && std::string_view(ax) == "1") {
+        image_.memory.map(abi::kAxFrameThread, abi::kAxFrameStackTop - abi::kAxFrameThread,
+                          {true, true, false});
+        add_default_thread(abi::kAxFrameThread, kCafeMainCore,
+                           abi::kAxFrameStackBottom, abi::kAxFrameStackTop);
+        ax_worker_ = true;
+    }
 }
 
 CPUContext& Machine::main_context() { return threads_.front().cpu; }
@@ -310,6 +320,20 @@ void Machine::terminate_thread(uint32_t thread_address) {
     finish_thread(target);
 }
 
+uint32_t Machine::set_thread_deallocator(uint32_t address, uint32_t callback) {
+    auto& target = thread(address);
+    return std::exchange(target.deallocator, callback);
+}
+
+void Machine::queue_deallocator(Thread& target) {
+    // The callback may free the stack itself. Run it as an external callback
+    // on a surviving thread and consume it once per thread generation.
+    if (!target.deallocator) return;
+    const auto bottom = image_.memory.read32(target.address + abi::kOsThreadStackEndOffset, 0);
+    queue_callback_args(target.deallocator, target.address, bottom);
+    target.deallocator = 0;
+}
+
 void Machine::finish_thread(Thread& target) {
     // A detached thread's storage may be recycled before the next create.
     // Remember the old generation's attribute before guest code can reuse it.
@@ -321,6 +345,7 @@ void Machine::finish_thread(Thread& target) {
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
     wake_waiters(target.address + abi::kOsThreadExitValueOffset);
     coreinit_.park_event(target.address);  // nxpark: a thread exit ends parked polls on it
+    if (target.detached_at_exit) queue_deallocator(target);
 }
 
 bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_only) {
@@ -345,6 +370,7 @@ bool Machine::retire_terminated_thread(uint32_t thread_address, bool detached_on
     // Keep the old deque element alive: a host worker can still hold its
     // address after the exit HLE returned. Leaving it moribund makes that
     // worker skip requeueing it; a subsequent create appends a new generation.
+    queue_deallocator(terminated);
     live_threads_.erase(thread_address);
     terminated.wait_object = 0;
     terminated.wake_tick = 0;
@@ -882,6 +908,16 @@ uint32_t Machine::pending_audio_frames() const {
     return n;
 }
 
+uint8_t Machine::frame_registration_core() const {
+    return current_ && ax_worker_ ? static_cast<uint8_t>(current_core_) : 3;
+}
+
+void Machine::queue_ax_frame(uint32_t function, uint8_t core) {
+    if (!function) return;
+    queue_callback(function, 0, true);
+    if (ax_worker_ && core < 3) pending_callbacks_.back().ax_frame_core = core;
+}
+
 void Machine::queue_audio_callback(uint32_t function,
                                     std::array<uint32_t, 3> arguments,
                                     CafeRuntime::AudioCallbackStage stage) {
@@ -936,16 +972,23 @@ bool Machine::call_guest_callbacks(
 void Machine::call_module_entry(
     CPUContext& cpu, uint32_t function, uint32_t handle, uint32_t reason,
     std::function<void(CPUContext&, uint32_t)> complete) {
+    call_guest_function(cpu, function, handle, reason, std::move(complete));
+}
+
+void Machine::call_guest_function(
+    CPUContext& cpu, uint32_t function, uint32_t arg0, uint32_t arg1,
+    std::function<void(CPUContext&, uint32_t)> complete, std::optional<uint32_t> arg2) {
     if (current_ == nullptr || &current_->cpu != &cpu) {
-        throw std::logic_error("module entry requires the calling guest thread");
+        throw std::logic_error("guest function requires the calling guest thread");
     }
     ensure_callback_return_address();
     image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
-    SynchronousCallbacks batch{cpu, {{function, handle}}, reason, std::move(complete)};
+    SynchronousCallbacks batch{cpu, {{function, arg0}}, arg1, std::move(complete)};
     batch.saved.pc = cpu.lr;
     auto& callbacks = synchronous_callbacks_[current_->address];
     callbacks.push_back(std::move(batch));
     begin_synchronous_callback(cpu, callbacks.back());
+    if (arg2) cpu.gpr[5] = *arg2;
 }
 
 uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
@@ -1125,7 +1168,12 @@ bool Machine::return_from_callback() {
     callback_saved_context_.reset();
     active_callback_.reset();
     callback_thread_address_ = 0;
-    enqueue(*current_);
+    if (ax_worker_ && current_->address == abi::kAxFrameThread) {
+        current_->state = ThreadState::suspended;
+        coreinit_.set_thread_state(current_->address, 0);
+    } else {
+        enqueue(*current_);
+    }
     if (fs_completion) coreinit_.park_event(0);
     return true;
 }

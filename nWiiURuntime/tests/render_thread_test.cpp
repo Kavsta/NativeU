@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <chrono>
+#include <mutex>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -83,6 +84,17 @@ uint64_t submit(Ring& ring, uint32_t id, uint32_t address) {
 } // namespace
 
 static void test_parse_mode() {
+    test::require(rt::host_compatible(nullptr, nullptr, nullptr) &&
+                  rt::host_compatible("0", nullptr, "0"), "cooperative unchanged");
+    for (const char* host : {"1", "2", "3"}) {
+        test::require(!rt::host_compatible(host, nullptr, "2") &&
+                      !rt::host_compatible(host, "0", "2") &&
+                      !rt::host_compatible(host, "1", "1") &&
+                      !rt::host_compatible(host, "1", nullptr) &&
+                      rt::host_compatible(host, "1", "2"), "parallel snapshot gate");
+    }
+    test::require(!rt::host_compatible("3x", "1", "2") &&
+                  !rt::host_compatible("4", "1", "2"), "reject invalid host setting");
     test::require(rt::parse_mode(nullptr) == rt::Mode::off, "unset is off");
     test::require(rt::parse_mode("") == rt::Mode::off, "empty is off");
     test::require(rt::parse_mode("0") == rt::Mode::off, "0 is off");
@@ -93,6 +105,34 @@ static void test_parse_mode() {
     test::require(rt::parse_mode("yes") == rt::Mode::off, "unknown value is off");
     test::require(std::string_view(rt::fence_name(rt::kFenceSwap)) == "swap", "fence name");
     test::require(std::string_view(rt::fence_name(99)) == "?", "fence name out of range");
+}
+
+// Different guest cores can own the same producer in succession. The HLE
+// gate serializes begin, commit and ticket waits, never the consumer.
+static void test_gated_producer_handoff() {
+    Ring ring(8, 0);
+    std::mutex gate;
+    std::vector<std::atomic<uint32_t>> words(3);
+    Consumer consumer{ring, words};
+    consumer.start();
+    std::array<std::thread, 3> workers;
+    std::vector<uint32_t> expected;
+    for (unsigned i = 0; i < workers.size(); ++i) {
+        workers[i] = std::thread([&, i] {
+            for (unsigned j = 0; j < 1000; ++j) {
+                std::lock_guard lock(gate);
+                const auto id = 1000 * i + j;
+                expected.push_back(id);
+                const auto ticket = submit(ring, id, i);
+                if ((j % 17) == 0)
+                    test::require(ring.wait(ticket), "fence after a change of producer");
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    consumer.stop_and_join(ring);
+    test::require(expected.size() == 3000 && consumer.order == expected,
+                  "serialized workers publish every command once in gate order");
 }
 
 // One thread: tickets, peek / complete, wrap-around of recycled slots.
@@ -1865,6 +1905,7 @@ int main() {
     test_parse_mode();
     test_parse_ring_slots();
     test_ring_single_thread();
+    test_gated_producer_handoff();
     test_order_and_backpressure(0);     // park immediately on both sides
     test_order_and_backpressure(2000);  // spin first (the runtime setting)
     test_parse_refill();

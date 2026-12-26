@@ -15,6 +15,10 @@ constexpr uint32_t kMem1Heap = 0xF4000000;
 constexpr uint32_t kMem2Heap = 0x10520000;
 constexpr uint32_t kFgHeap = 0xE0000000;
 constexpr uint32_t kMainThread = 0x01000000;
+// Optional AX frame worker, beyond the nine AX auxiliary pages.
+constexpr uint32_t kAxFrameThread = 0x01030000;
+constexpr uint32_t kAxFrameStackBottom = kAxFrameThread + 0x1000;
+constexpr uint32_t kAxFrameStackTop = kAxFrameStackBottom + 0x10000;
 constexpr uint32_t kSecondThread = 0x010006A0;
 constexpr uint32_t kDefaultThreadCore0 = 0x01002000;
 constexpr uint32_t kDefaultThreadCore2 = 0x010026A0;

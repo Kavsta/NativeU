@@ -3,6 +3,7 @@
 // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts and the file format that
 // `nwiiu-recompile --only-functions` reads. Synthetic addresses only.
 #include "runtime/exec_profile.h"
+#include "runtime/fallback_profile.h"
 #include "test_support.h"
 
 #include <chrono>
@@ -79,6 +80,21 @@ void test_periodic_write_waits_for_the_clock() {
     test::require(std::filesystem::exists(path), "written once the hit count reaches the check");
     std::filesystem::remove(path);
 }
+void test_fallback_window() {
+    using nwii::runtime::execprofile::FallbackProfile;
+    const auto out = std::filesystem::temp_directory_path() / "nwiiu_fallback_test.txt";
+    const auto path = out.string();
+    FallbackProfile p(path.c_str(), "10-12", "0");
+    test::require(!p.begin_slice(9), "before window");
+    p.begin_slice(10)->hit(0x02000000);
+    p.begin_slice(11)->hit(0x02000000);
+    test::require(!p.begin_slice(12) && !p.enabled(), "exclusive upper bound and flush");
+    test::require(read_text(out) == "02000000 2\n", "fallback counts");
+    std::filesystem::remove(out);
+    test::require(!FallbackProfile(path.c_str(), "1-1", nullptr).enabled(), "invalid window");
+    test::require(!FallbackProfile(path.c_str(), nullptr, "2").enabled(), "multiple writers");
+    test::require(!FallbackProfile(nullptr, nullptr, nullptr).enabled(), "default off");
+}
 }  // namespace
 
 // hotcold NWIIU_EXEC_PROFILE_BLOCKS: value parsing (the env gate itself is
@@ -93,6 +109,7 @@ void test_per_block_value() {
 
 int main() {
     test_per_block_value();
+    test_fallback_window();
     test_counts_and_entries();
     test_write_format();
     test_periodic_write_waits_for_the_clock();

@@ -22,7 +22,7 @@ set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
 add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp src/dsu_controller.cpp
-                                  src/gx2_runtime.cpp src/h264_runtime.cpp
+                                  src/gx2_runtime.cpp src/gx2r_resources.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp src/cafe_coreinit_mp.cpp
                                   src/cafe_libs.cpp src/dynamic_rpl.cpp
@@ -704,6 +704,8 @@ add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME machine_test COMMAND machine_test)
+add_test(NAME machine_host_ax_test COMMAND machine_test --host-ax)
+add_test(NAME machine_host_starve_test COMMAND machine_test --host-starve)
 add_test(NAME machine_host_sleep_test COMMAND machine_test --host-sleep)
 add_test(NAME machine_host_contention_park_test
          COMMAND machine_test --host-contention-park)

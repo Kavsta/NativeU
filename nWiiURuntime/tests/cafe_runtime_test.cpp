@@ -1032,6 +1032,54 @@ void test_vpad_touch_calibration_matches_drc_resolution() {
                   "VPAD touch calibration scales to 1280x720");
 }
 
+void test_ax_remix_and_offsets() {
+    auto image = make_image();
+    constexpr uint32_t api = 0xc0ffee00, data = 0x0101D000, params = data + 0x2000;
+    image.memory.map(data, 0x3000, {true, true, false});
+    uint32_t addr = api;
+    for (auto name : {"AXIsInit", "AXInit", "AXSetDeviceRemixMatrix", "AXCheckVoiceOffsets", "AXQuit"}) {
+        image.imports.emplace(addr, nwii::runtime::ImportTarget{"snd_core", name});
+        addr += 4;
+    }
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    const auto call = [&](uint32_t id, uint32_t a = 0, uint32_t b = 0, uint32_t c = 0, uint32_t d = 0) {
+        CPUContext cpu;
+        cpu.pc = api + id * 4;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = a;
+        cpu.gpr[4] = b;
+        cpu.gpr[5] = c;
+        cpu.gpr[6] = d;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget, "AX handler returns");
+        return cpu.gpr[3];
+    };
+    test::require(!call(0), "AX starts uninitialised");
+    call(1);
+    test::require(call(0) && call(2, 0, 6, 2, params) == 0, "register TV remix matrix");
+    const auto generation = cafe.audio_generation();
+    call(1);
+    test::require(cafe.audio_generation() == generation, "repeat AXInit preserves active mixer");
+    image.memory.write32(params + 8, 0x3f000000, 0);
+    image.memory.write32(params + 24, 0x3f800000, 0);
+    image.memory.write32(data + 0x100 + 2 * 144 * 4, 1200, 0);
+    image.memory.write32(data + 0x100, 300, 0);
+    cafe.capture_audio_frame(data);
+    std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples{};
+    test::require(cafe.pop_audio_frame(samples) && samples[0] == 600 && samples[1] == 300,
+                  "live matrix folds centre channel and routes left to right");
+    call(2, 0, 6, 2, 0);
+    image.memory.write32(params, 0x000a0000, 0);
+    image.memory.write32(params + 16, 0x1ffffff0, 0);
+    image.memory.write32(params + 8, 7, 0);
+    test::require(call(3, params), "PCM16 ends inside region");
+    image.memory.write32(params + 8, 8, 0);
+    test::require(!call(3, params), "PCM16 crosses AX region");
+    call(4);
+    test::require(!call(0), "AXQuit clears initialisation state");
+}
+
 void test_final_mix_capture_interleaves_guest_stereo() {
     auto image = make_image();
     constexpr uint32_t volume = 0xc0ffee00;
@@ -1469,6 +1517,7 @@ int main(int argc, char** argv) {
     test_vpad_host_input_motion_and_partial_setters();
     test_vpad_host_input_snapshot_under_concurrent_updates();
     test_vpad_stick_normalization();
+    test_ax_remix_and_offsets();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();
     test_ax_null_voice_calls_are_ignored();

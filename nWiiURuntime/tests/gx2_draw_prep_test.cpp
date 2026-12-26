@@ -549,6 +549,46 @@ void test_shader_memo() {
     setup(t.vs, vs_layout, 0x10000, 0x200);
     setup(t.ps, ps_layout, 0x11000, 0x300);
     setup(t.fs, fs_layout, 0x12000, 0x40);
+    {
+        FakeMem indirect = mem;
+        const auto base_hash = shader_combined_hash(mem, t);
+        for (auto [desc, layout, tail] : {std::tuple{t.vs, vs_layout, 0x124u},
+                                         std::tuple{t.ps, ps_layout, 0xD8u}}) {
+            auto ptr = mem.read32(desc + layout.data_offset, 0);
+            auto size = mem.read32(desc + layout.size_offset, 0);
+            indirect.write32(desc + tail + 4, size / 4);
+            indirect.write32(desc + tail + 8, 4);
+            indirect.write32(desc + tail + 12, 0x20000);
+            test::require(gx2_shader_address(indirect, desc, layout.data_offset) == ptr,
+                          "direct shader takes precedence over GX2R storage");
+            indirect.write32(desc + layout.data_offset, 0);
+            indirect.write32(desc + tail + 12, ptr);
+            test::require(gx2_shader_address(indirect, desc, layout.data_offset) == ptr,
+                          "GX2R shader resolves byte capacity");
+            indirect.write32(desc + tail + 8, 3);
+            test::require(!gx2_shader_address(indirect, desc, layout.data_offset),
+                          "short GX2R shader cannot supply its program");
+            indirect.write32(desc + tail + 8, 4);
+            indirect.write32(desc + tail + 12, 0xffffff00u);
+            test::require(!gx2_shader_address(indirect, desc, layout.data_offset),
+                          "GX2R shader cannot wrap the guest address space");
+            indirect.write32(desc + tail + 12, ptr);
+        }
+        ShaderMemo backed;
+        test::require(shader_content_hash(indirect,t) == shader_content_hash(mem,t) &&
+                      backed.resolve(indirect,t,1) == base_hash,
+                      "GX2R and direct shader bytes have identical content keys");
+        indirect.write32(0x11000 + 12, 0xdeadbeef);
+        backed.invalidate_range(0x11000 + 12, 0x11000 + 16);
+        test::require(backed.resolve(indirect,t,1) != base_hash,
+                      "shader invalidation follows GX2R storage");
+        indirect.write32(t.ps + 0xE4, 0x20000);
+        test::require(backed.resolve(indirect,t,1) == shader_combined_hash(indirect,t),
+                      "GX2R buffer rebinding updates the memo within a swap");
+        indirect.write32(t.fs + fs_layout.data_offset, 0);
+        test::require(!gx2_shader_address(indirect,t.fs,fs_layout.data_offset),
+                      "fetch shaders do not read a GX2R tail");
+    }
     ShaderMemo memo;
     const uint64_t h0 = memo.resolve(mem, t, 1);
     test::require(h0 == shader_combined_hash(mem, t), "memo value == uncached combined hash");

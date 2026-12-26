@@ -291,18 +291,25 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
 
-    // Nintendo Land's shared KPAD pointer filter. PPC places the f32 values in
-    // FPR1/FPR2; r4/r5 are unrelated and intentionally ignored.
-    runtime.register_handler(
-        "padscore", "KPADSetPosParam",
-        [this](CPUContext& cpu, GuestMemory&) {
-            const uint32_t channel = cpu.gpr[3];
-            if (channel < state_.kpad_input.size()) {
-                state_.kpad_input[channel].position_filter = {
-                    cafe_input::fpr_f32(cpu, 1), cafe_input::fpr_f32(cpu, 2)};
+    // The two floats are passed in FPR1/FPR2 even though r4/r5 may be live.
+    const auto register_pair = [&runtime](const char* module, const char* name, auto& pads, auto member) {
+        runtime.register_handler(module, name, [&pads, member](CPUContext& cpu, GuestMemory&) {
+            const auto channel = cpu.gpr[3];
+            if (channel < pads.size()) {
+                pads[channel].*member = {cafe_input::fpr_f32(cpu, 1), cafe_input::fpr_f32(cpu, 2)};
             }
             return HleAction::return_to_lr;
         });
+    };
+    using Kpad = cafe_input::KpadParameters;
+    using Vpad = cafe_input::VpadParameters;
+    register_pair("padscore", "KPADSetPosParam", state_.kpad_input, &cafe_input::KpadInputSettings::position_filter);
+    register_pair("padscore", "KPADSetHoriParam", kpad_params_, &Kpad::horizontal_filter);
+    register_pair("padscore", "KPADSetDistParam", kpad_params_, &Kpad::distance_filter);
+    register_pair("padscore", "KPADSetAccParam", kpad_params_, &Kpad::acceleration_filter);
+    register_pair("padscore", "KPADSetBtnRepeat", kpad_params_, &Kpad::button_repeat);
+    register_pair("vpad", "VPADSetAccParam", vpad_params_, &Vpad::acceleration_filter);
+    register_pair("vpad", "VPADSetBtnRepeat", vpad_params_, &Vpad::button_repeat);
     const auto stick_cross_clamp = [this](bool enabled) {
         return [this, enabled](CPUContext&, GuestMemory&) {
             state_.kpad_stick_cross_clamp_enabled = enabled;

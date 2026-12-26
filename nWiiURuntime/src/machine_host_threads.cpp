@@ -991,14 +991,16 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
         const auto& owners = host_->active;
         return std::find(owners.begin(), owners.end(), &candidate) == owners.end();
     };
+    const auto eligible = [&](const Thread& candidate) {
+        return candidate.state == ThreadState::ready &&
+               (candidate.affinity & (1u << core)) != 0 &&
+               (candidate.pinned_core >= 3 || candidate.pinned_core == core) &&
+               available(candidate) && core_available(candidate, core);
+    };
     const auto best = [&](uint32_t excluded) {
         Thread* selected = nullptr;
         for (auto& candidate : threads_) {
-            if (candidate.state != ThreadState::ready ||
-                (candidate.affinity & (1u << core)) == 0 ||
-                (candidate.pinned_core < 3 && candidate.pinned_core != core) ||
-                candidate.address == excluded || !available(candidate) ||
-                !core_available(candidate, core)) {
+            if (candidate.address == excluded || !eligible(candidate)) {
                 continue;
             }
             if (selected == nullptr ||
@@ -1032,36 +1034,41 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
             owner == 0 || !has_thread(owner) ||
             (thread(owner).state != ThreadState::ready &&
              thread(owner).state != ThreadState::running);
-        if (owner_blocked) {
+        const uint8_t ax_core = pending_callbacks_.front().ax_frame_core;
+        if (ax_core < 3) {
+            // Queue on the registration core. The regular scheduler handles
+            // affinity, pinning, priority, sleeping and wakeup. A returning
+            // callback may still own its context until run_slice unwinds.
+            auto& worker = thread(abi::kAxFrameThread);
+            if (worker.state == ThreadState::suspended && available(worker)) {
+                worker.affinity = static_cast<uint8_t>(1u << ax_core);
+                abi::write_u8(image_.memory, worker.address, abi::kOsThreadAttrOffset,
+                              worker.affinity, 0);
+                begin_callback(worker);
+                enqueue(worker);
+            }
+        } else if (owner_blocked) {
             if (Thread* borrowed = best(owner)) {
                 begin_callback(*borrowed);
                 return borrowed;
             }
         }
     }
-    Thread* selected = best(0);
-    // nxbootmc: NWIIU_STARVE_GUARD_MS also with parallel cores (same rule as the cooperative select_ready): a
-    // lower-priority thread ready on this core for <ms> of guest time while higher-priority work kept the core gets
-    // one quantum, oldest first. Without it a priority-15 yield loop on Cafe core 1 starved the priority-16 main
-    // thread for good (Switch boot, Ryujinx HW-speed rig: no present after swap 54).
-    if (selected != nullptr && starve_guard_ticks_ != 0) {
-        const uint64_t now = current_time_ticks();
-        Thread* starved = nullptr;
-        for (auto& candidate : threads_) {
-            if (candidate.state != ThreadState::ready || (candidate.affinity & (1u << core)) == 0 ||
-                (candidate.pinned_core < 3 && candidate.pinned_core != core) || !available(candidate) ||
-                !core_available(candidate, core) || candidate.priority <= selected->priority ||
-                now < candidate.ready_tick || now - candidate.ready_tick < starve_guard_ticks_) {
-                continue;
-            }
-            if (starved == nullptr || candidate.ready_tick < starved->ready_tick) starved = &candidate;
-        }
-        if (starved != nullptr) {
-            ++starve_guard_grants_;
-            selected = starved;
-        }
+    auto* selected = best(0);
+    // Match the cooperative guard only for ordinary picks. A borrowed
+    // callback and an active context still have exclusive ownership.
+    if (!selected || !starve_guard_ticks_) return selected;
+    const auto now = current_time_ticks();
+    Thread* oldest = nullptr;
+    for (auto& candidate : threads_) {
+        if (candidate.priority <= selected->priority || !eligible(candidate) ||
+            now < candidate.ready_tick || now - candidate.ready_tick < starve_guard_ticks_)
+            continue;
+        if (!oldest || candidate.ready_tick < oldest->ready_tick) oldest = &candidate;
     }
-    return selected;
+    if (!oldest) return selected;
+    ++starve_guard_grants_;
+    return oldest;
 }
 
 void Machine::host_worker(uint32_t worker) {

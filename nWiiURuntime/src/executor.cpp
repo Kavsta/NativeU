@@ -5,6 +5,9 @@
 #include "runtime/gx2_gate.h"
 #include "runtime/exec_profile.h"
 #include "runtime/exec_counters.h"
+#include "runtime/guest_cores.h"
+#include "runtime/fallback_profile.h"
+#include "runtime/heap_oplog.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
 #include "runtime/gx2_lean.h"
@@ -30,6 +33,7 @@
 #include <csignal>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <unordered_map>
 
@@ -409,6 +413,10 @@ void Executor::step(CPUContext& cpu) {
         if (instruction.rc()) {
             unsupported(pc, "reserved paired-single record bit");
         }
+        if (instruction.xo5() == 6 || instruction.xo5() == 7) {
+            if ((xo & 32u) && !instruction.ra()) unsupported(pc, "reserved indexed paired update");
+            break;
+        }
         switch (instruction.xo5()) {
         case 12: // ps_muls0
         case 13: // ps_muls1
@@ -627,6 +635,13 @@ void Executor::step(CPUContext& cpu) {
         case 922:
         case 954:
             break;
+        case 598:  // sync, lwsync
+        case 854:  // eieio
+            if (instruction.rt() > (xo == 598 ? 1u : 0u) ||
+                instruction.ra() || instruction.rb() || instruction.rc()) {
+                unsupported(pc, "reserved memory barrier bits");
+            }
+            break;
         case 150:
             if (!instruction.rc()) {
                 unsupported(pc, "stwcx. requires record bit");
@@ -762,6 +777,16 @@ void Executor::step(CPUContext& cpu) {
 
     switch (opcode) {
     case 4:
+        if (instruction.xo5() == 6 || instruction.xo5() == 7) {
+            // XW form: W and I are in bits 10 and 7..9. Read RB before
+            // writeback, including the case where RA and RB alias.
+            const auto op = (xo & 1u) ? ((xo & 32u) ? ppc::psq_stu : ppc::psq_st)
+                                     : ((xo & 32u) ? ppc::psq_lu : ppc::psq_l);
+            op(cpu, image_.memory, instruction.rt(), instruction.ra(),
+               (raw >> 10) & 1u, (raw >> 7) & 7u,
+               static_cast<int32_t>(cpu.gpr[instruction.rb()]));
+            return;
+        }
         if (xo == 528) {
             ppc::ps_merge00(cpu, instruction.rt(), instruction.ra(),
                             instruction.rb());
@@ -1038,6 +1063,10 @@ void Executor::step(CPUContext& cpu) {
             return;
         case 1014:
             ppc::dcbz(cpu, image_.memory, instruction.ra(), instruction.rb());
+            return;
+        case 598:
+        case 854:
+            ppc::memory_barrier(cpu);
             return;
         case 54:
             ppc::dcbst(cpu);
@@ -1666,9 +1695,23 @@ ExecutionSlice Executor::run_slice(
     static execprofile::ExecProfile* const exec_profile = execprofile::global();
     // hotcold NWIIU_EXEC_PROFILE_BLOCKS: one block per dispatch (complete counts).
     static const bool profile_blocks = execprofile::per_block();
+    static execprofile::FallbackProfile fallback(
+        std::getenv("NWIIU_FALLBACK_PROFILE"), std::getenv("NWIIU_FALLBACK_WINDOW"),
+        guestcores::parallel() ? "1" : "0");
+    auto* interpreted = fallback.enabled()
+        ? fallback.begin_slice(oplog::swap_counter().load(std::memory_order_relaxed))
+        : nullptr;
     // cschain F1: per-slice, so a test can flip the mode between slices.
     const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
                       !profile_opening && exec_profile == nullptr;
+    // Keep the existing interpreter and guest accounting. Skip the outer
+    // diagnostics/import dispatch only while each next PC is provably ordinary.
+    static const bool chain_fallback = [] {
+        const char* value = std::getenv("NWIIU_INTERP_CHAIN");
+        return value && std::string_view(value) == "1";
+    }();
+    const bool chain_steps = chain_fallback && lean && !trace_enabled_ &&
+                             lean_import_diag_clear() && !pclog::config().enabled();
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
@@ -2153,11 +2196,28 @@ ExecutionSlice Executor::run_slice(
         }
 
 
-        ++counts.interp_steps;
         ++execcount::local().exits[execcount::kOther];
         if (fallback_log::on()) fallback_log::step(cpu.pc, native != nullptr);  // nxperf
         try {
+            ++counts.interp_steps;
+            if (interpreted) [[unlikely]] interpreted->hit(cpu.pc);
             step(cpu);
+            if (chain_steps) {
+                // An import may change the table, so recompute its lower bound
+                // after each trip through the full dispatcher. Never fold a
+                // native boundary, even when its instruction budget is short.
+                const uint32_t first_import = image_.imports.empty()
+                    ? UINT32_MAX : image_.imports.begin()->first;
+                while (cpu.running && cpu.instruction_count < absolute_instruction_endpoint &&
+                       cpu.pc < first_import && !(cpu.pc & 3u) &&
+                       t_patch_bypass.cpu == nullptr && !aligned_native(native_pages_, cpu.pc)) {
+                    ++counts.interp_steps;
+                    ++execcount::local().exits[execcount::kOther];
+                    if (fallback_log::on()) fallback_log::step(cpu.pc, false);
+                    if (interpreted) [[unlikely]] interpreted->hit(cpu.pc);
+                    step(cpu);
+                }
+            }
         } catch (const GuestFault& fault) {
             return terminal(with_faulting_word(
                 make_guest_fault_stop(fault, cpu)));

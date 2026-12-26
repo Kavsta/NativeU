@@ -39,7 +39,6 @@ constexpr uint32_t kErreulaHandle = 0x45525245;
 constexpr uint32_t kSwkbdHandle = 0x53574B42;
 constexpr uint32_t kErreulaStub = 0xC1000000;
 constexpr uint32_t kOSExitThreadStub = 0xC1000004;
-constexpr uint32_t kYaz0Decompress = 0x0275F480;
 
 // pmspike2 NWIIU_MEMCPY_FAST=1: memcpy / memmove / OSBlockMove copy guest to
 // guest in place (GuestMemory::move_bytes) instead of a zero-filled 4 KiB
@@ -314,6 +313,7 @@ CafeCoreinit::CafeCoreinit(
                         {},
                         0,
                         false}}} {
+    event_poll_yield_ = envparse::flag(std::getenv("NWIIU_EVENT_POLL_YIELD"));
     event_lenient_ =
         envparse::flag(std::getenv("NWIIU_EVENT_LENIENT"));
     if (const char* abi_gate = std::getenv("NWIIU_WAIT_TIMEOUT_ABI");
@@ -3481,6 +3481,7 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
     const auto granted =
         std::find(state.granted.begin(), state.granted.end(), current);
     if (granted != state.granted.end()) {
+        state.poll = {};
         state.granted.erase(granted);
         return HleAction::return_to_lr;
     }
@@ -3488,9 +3489,16 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
         if (mode == 1) {
             abi::write_u32(memory_, address, abi::kEventValueOffset, 0,
                            cpu.pc);
+        } else if (event_poll_yield_ && machine_->host_thread_count() == 0 &&
+                   state.poll.observe(current, cpu.lr, cpu.instruction_count)) {
+            // The wait already succeeded. Let the next guest core run without
+            // creating a waiter, changing guest time or repeating the import.
+            cpu.pc = cpu.lr;
+            return HleAction::reschedule;
         }
         return HleAction::return_to_lr;
     }
+    state.poll = {};
     if (std::none_of(
             state.waiters.begin(), state.waiters.end(),
             [current](const MutexWaiter& waiter) {
@@ -3596,6 +3604,7 @@ HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
 HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
     const uint32_t address = cpu.gpr[3];
     auto& state = event(address, cpu.pc, cpu.lr);
+    state.poll = {};
     if (machine_ == nullptr) {
         fault("event requires Cafe scheduler", address, abi::kOsEventSize,
               cpu.pc);
@@ -3954,58 +3963,6 @@ runtime.register_handler(
         cpu.gpr[3] = 0;
         return HleAction::return_to_lr;
     });
-    image_.imports.try_emplace(
-        kYaz0Decompress, ImportTarget{"runtime", "Yaz0Decompress"});
-    runtime.register_handler(
-        "runtime", "Yaz0Decompress",
-        [](CPUContext& cpu, GuestMemory& memory) {
-            const uint32_t destination = cpu.gpr[3];
-            const uint32_t source = cpu.gpr[4];
-            if (memory.read32(source, cpu.pc) != 0x59617A30) {
-                throw GuestFault("invalid Yaz0 header", source, 4, cpu.pc,
-                                 MemoryAccess::read);
-            }
-            const uint32_t output_size = memory.read32(source + 4, cpu.pc);
-            memory.validate_range(destination, output_size, cpu.pc,
-                                  MemoryAccess::write);
-            uint32_t input = source + 16;
-            uint32_t output = destination;
-            uint32_t code = 0;
-            uint32_t bits = 0;
-            while (output - destination < output_size) {
-                if (bits == 0) {
-                    code = memory.read8(input++, cpu.pc);
-                    bits = 8;
-                }
-                if ((code & 0x80) != 0) {
-                    memory.write8(output++, memory.read8(input++, cpu.pc),
-                                  cpu.pc);
-                } else {
-                    const uint32_t first = memory.read8(input++, cpu.pc);
-                    const uint32_t second = memory.read8(input++, cpu.pc);
-                    uint32_t count = first >> 4;
-                    count = count == 0
-                                ? memory.read8(input++, cpu.pc) + 0x12
-                                : count + 2;
-                    const uint32_t distance =
-                        ((first & 0xF) << 8) | second;
-                    if (distance >= output - destination) {
-                        throw GuestFault("invalid Yaz0 back-reference", input,
-                                         1, cpu.pc, MemoryAccess::read);
-                    }
-                    uint32_t copy = output - distance - 1;
-                    while (count-- != 0 &&
-                           output - destination < output_size) {
-                        memory.write8(output++, memory.read8(copy++, cpu.pc),
-                                      cpu.pc);
-                    }
-                }
-                code <<= 1;
-                --bits;
-            }
-            cpu.gpr[3] = destination;
-            return HleAction::return_to_lr;
-        });
     runtime.register_handler(
         "coreinit", "MEMAllocFromDefaultHeap",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -4059,6 +4016,29 @@ runtime.register_handler(
                              "COLOR_OBJECT_ALLOC_CALL lr=%08X heap=%08X "
                              "size=%08X alignment=%d result=%08X\n",
                              cpu.lr, heap, size, alignment, cpu.gpr[3]);
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMGetSizeForMBlockExpHeap",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // The argument is the returned user pointer. Use the live
+            // allocation records even when guest headers are deferred.
+            const uint32_t ptr = cpu.gpr[3];
+            cpu.gpr[3] = 0;
+            for (const auto& [handle, heap] : expanded_heaps_) {
+                if (ptr < heap.start || ptr >= heap.end) continue;
+                if (heap.fast) {
+                    const auto& used = heap.fast->used;
+                    const auto pos = used.find(ptr);
+                    if (used.is_end(pos)) continue;
+                    cpu.gpr[3] = used.at(pos).a.size;
+                } else {
+                    const auto it = heap.allocated.find(ptr);
+                    if (it == heap.allocated.end()) continue;
+                    cpu.gpr[3] = it->second.size;
+                }
+                break;
             }
             return HleAction::return_to_lr;
         });
@@ -4374,6 +4354,7 @@ runtime.register_handler(
     // AXPrepareEfxData publishes the same guest sample range to the
     // audio hardware. The mixer reads the unified guest memory directly.
     runtime.register_handler("snd_core", "AXPrepareEfxData", flush_range_as(wgen::kSrcOther));
+    runtime.register_handler("coreinit", "DCTouchRange", flush_range_as(wgen::kSrcOther));
     runtime.register_handler("coreinit", "DCFlushRange", flush_range);
     runtime.register_handler("coreinit", "DCFlushRangeNoSync", flush_range);
     runtime.register_handler("coreinit", "DCStoreRange", flush_range_as(wgen::kSrcDcStore));
@@ -4643,8 +4624,9 @@ runtime.register_handler(
                 fault("invalid thread entry", entry, 4, cpu.pc,
                       MemoryAccess::execute);
             }
-            if ((stack & 3) != 0 || stack_size < 8 ||
-                (stack_size & 3) != 0 || stack < stack_size) {
+            // Callers may provide a byte array as stack storage. Keep the
+            // supplied bounds, aligning only the initial ABI frame inwards.
+            if (stack < stack_size || stack_size < (stack & 7u) + 12u) {
                 fault("invalid thread stack", stack, stack_size, cpu.pc,
                       MemoryAccess::write);
             }
@@ -4774,7 +4756,8 @@ runtime.register_handler(
 
             memory.write32(aligned_stack - 4, 0, cpu.pc);
             memory.write32(aligned_stack - 8, 0, cpu.pc);
-            memory.write32(stack_end, 0xDEADBABE, cpu.pc);
+            constexpr std::array<uint8_t, 4> sentinel{0xde, 0xad, 0xba, 0xbe};
+            memory.write_bytes(stack_end, sentinel, cpu.pc);
             static uint32_t create_trace_count = 0;
             if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 create_trace_count++ < 128) {
@@ -5092,6 +5075,30 @@ runtime.register_handler(
             memory.write32(cpu.gpr[4], base, cpu.pc);
             memory.write32(cpu.gpr[5], size, cpu.pc);
             cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // The shared HLE gate serializes these operations across guest cores.
+    // PPC EABI aligns the first 64-bit argument to r5:r6 after the pointer.
+    runtime.register_handler(
+        "coreinit", "OSAddAtomic64",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t address = cpu.gpr[3];
+            const auto old = memory.read64(address, cpu.pc);
+            memory.write64(address, old + pair_argument(cpu, 5), cpu.pc);
+            cpu.gpr[3] = static_cast<uint32_t>(old >> 32);
+            cpu.gpr[4] = static_cast<uint32_t>(old);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSCompareAndSwapAtomicEx64",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t address = cpu.gpr[3], result = cpu.gpr[9];
+            memory.validate(result, 8, cpu.pc, MemoryAccess::write);
+            const auto old = memory.read64(address, cpu.pc);
+            const bool match = old == pair_argument(cpu, 5);
+            if (match) memory.write64(address, pair_argument(cpu, 7), cpu.pc);
+            memory.write64(result, old, cpu.pc);
+            cpu.gpr[3] = match;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5457,6 +5464,27 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "coreinit", "OSSetThreadDeallocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (!machine_ || !machine_->has_thread(cpu.gpr[3]))
+                fault("unknown thread for deallocator", cpu.gpr[3], abi::kOsThreadSize, cpu.pc);
+            if (cpu.gpr[4]) memory.validate(cpu.gpr[4], 4, cpu.pc, MemoryAccess::execute);
+            cpu.gpr[3] = machine_->set_thread_deallocator(cpu.gpr[3], cpu.gpr[4]);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSGetThreadName",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = abi::read_u32(memory_, cpu.gpr[3], abi::kOsThreadNameOffset, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSGetThreadAffinity",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = abi::read_u8(memory_, cpu.gpr[3], abi::kOsThreadAttrOffset, cpu.pc) & 7u;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "OSSetThreadName",
         [this](CPUContext& cpu, GuestMemory&) {
             abi::write_u32(memory_, cpu.gpr[3], abi::kOsThreadNameOffset,
@@ -5484,7 +5512,7 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSResetEvent",
         [this](CPUContext& cpu, GuestMemory&) {
-            static_cast<void>(event(cpu.gpr[3], cpu.pc, cpu.lr));
+            event(cpu.gpr[3], cpu.pc, cpu.lr).poll = {};
             if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 cpu.gpr[3] == 0x4DEA643Cu) {
                 std::fprintf(stderr,

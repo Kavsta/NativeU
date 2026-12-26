@@ -1946,6 +1946,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     std::mutex index_mutex;
     bool index_dirty = false;
     std::vector<PipelineRecord> updates;  // S5 (under index_mutex)
+    const bool rewrite = !read_only_ && journal_rewrite_enabled();
     const plist::PsCatalog* catalog = ps_catalog_.get();
     const uint64_t start = progress::now_ms();
     // NWIIU_PREWARM_TAIL_HOLD=0 opts out of the tail guard (default on).
@@ -2020,7 +2021,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     PipelineRecord rec = r;
                     rec.key = plan.key;
                     if (plan.rekeyed) rekeyed.fetch_add(1);
-                    if (have_src && (plan.rekeyed || (rec.ps_full == ShaderKey{} && src.has_cube))) {
+                    if (rewrite && have_src && (plan.rekeyed || (rec.ps_full == ShaderKey{} && src.has_cube))) {
                         // S5: write the record back with its current key + ids
                         PipelineRecord fixed = rec;
                         bool filled = false;
@@ -2037,7 +2038,17 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                             fixed.vs_id = r.vs_id;  // ids unknown: keep the stored ones
                             fixed.ps_id = r.ps_id;
                         }
-                        if (plan.rekeyed || filled) {
+                        // A journal can be rewritten without this pipeline ever being
+                        // drawn. Keep its original inputs reachable under the new key
+                        // for a later gate change, including on a translation cache hit.
+                        // On a failed write retain the old, recoverable journal entry.
+                        bool ready = true;
+                        if (plan.rekeyed && (!disk_.has_source(rec.key) ||
+                                             (src.has_cube && !disk_.has_source_cube(rec.key)))) {
+                            ready = disk_.store_source(rec.key, src) &&
+                                    (!src.has_cube || disk_.has_source_cube(rec.key));
+                        }
+                        if (ready && (plan.rekeyed || filled)) {
                             std::lock_guard lock(index_mutex);
                             updates.push_back(std::move(fixed));
                         }
@@ -2241,7 +2252,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
     }
     result.rekeyed = rekeyed;
-    if (!updates.empty() && !read_only_ && journal_rewrite_enabled()) {
+    if (!updates.empty()) {
         journal_ext_.rewrite(updates);
         result.rewritten = updates.size();
         std::fprintf(stderr, "SHADER-JOURNAL-REWRITE records=%zu (re-keyed or ids filled)\n",

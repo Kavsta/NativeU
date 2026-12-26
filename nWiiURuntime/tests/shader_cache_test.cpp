@@ -643,6 +643,19 @@ void test_prewarm_rekeys_records_after_a_gate_change() {
         test::require(second.rekeyed == 0 && second.built == 2,
                       "S5 next launch: nothing to re-key, both still built");
         test::require(c3.journal_ext().read().size() == 2, "S5 journal holds one record per pipeline");
+        // Nothing was drawn after the first rewrite. The new key must still
+        // carry the original inputs so a second settings change is reversible.
+        ShaderSource moved;
+        test::require(c3.disk().load_source(new_key, moved) && moved.has_cube &&
+                          content_key(moved.input(), "s") == new_key,
+                      "journal rewrite retains shader inputs and cube sidecar");
+        latte_set_discard_fragdepth_for_test(0);
+        ShaderCache reverted(tmp2.path(), "s", &stub_translate);
+        const auto back = reverted.prewarm(nullptr, 2);
+        test::require(back.rekeyed == 2 && back.built == 2 &&
+                          reverted.journal_ext().read()[0].key == old_key,
+                      "switching graphics settings back restores original keys before play");
+        latte_set_discard_fragdepth_for_test(1);
         // rewrite replaces in place and dedupes
         auto recs = c3.journal_ext().read();
         recs[0].key = {7, 7};

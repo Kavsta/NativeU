@@ -1984,6 +1984,13 @@ NWII_PPC_INLINE void bcctr(CPUContext& cpu, uint32_t bo, uint32_t bi, bool link)
     conditional_branch(cpu, cpu.ctr & ~uint32_t{3}, bo, bi, link, false);
 }
 
+// sync orders guest memory on both sides. For eieio use the same
+// conservative fence since device and cached writes share the host mapping.
+NWII_PPC_INLINE void memory_barrier(CPUContext& cpu) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    cpu.pc += 4;
+}
+
 NWII_PPC_INLINE void isync(CPUContext& cpu) {
     // Acquire side of guest lock sequences (lwarx/stwcx./isync): a host
     // barrier keeps later loads behind the stwcx. CAS on weakly ordered arm64.

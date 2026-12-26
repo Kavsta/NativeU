@@ -705,6 +705,12 @@ void test_v2_header_migration() {
     old.version = 4;
     test::require(savestate::refusal(old, {"uuid-new-build", v2.layout, mine}).has_value(),
                   "reject a v3 payload mislabeled as v4");
+    old.schema = "13b6dbc0c2a4fa20";
+    old.version = 5;
+    test::require(!savestate::refusal(old, {"uuid-new-build", v2.layout, mine}), "read v5 writer");
+    old.version = 6;
+    test::require(savestate::refusal(old, {"uuid-new-build", v2.layout, mine}).has_value(),
+                  "reject v5 payload marked as v6");
     savestate::Header other = r3;
     other.schema = "fedcba9876543210";
     const auto why = savestate::refusal(other, {"uuid-new-build", v2.layout, mine});
@@ -968,6 +974,28 @@ void test_special_flags_round_trip_and_old_state() {
     test::require(v4_key.schema_hash() == 0x9fed5b303185d589ULL, "v4 writer matches the original schema");
     test::require(savestate::schema_reads("9fed5b303185d589", savestate::schema_key(a)), "v4 writer reads");
 
+    state::Archive v5_key(state::Archive::SchemaTag{});
+    v5_key.set_version(5);
+    v5_key.section("nwustate");
+    a.state_io(v5_key);
+    test::require(v5_key.schema_hash() == 0x13b6dbc0c2a4fa20ULL, "v5 keeps original raw pad layout");
+    state::Archive v5;
+    v5.set_version(5);
+    v5.section("nwustate");
+    a.state_io(v5);
+    const auto* repeat = a.cafe_runtime().find_handler("vpad", "VPADSetBtnRepeat");
+    test::require(repeat != nullptr, "repeat handler available");
+    nwii::runtime::CPUContext pad{};
+    pad.fpr[1][0] = 0x3fe0000000000000ULL;
+    pad.fpr[2][0] = 0x3fd0000000000000ULL;
+    (*repeat)(pad, image_a.memory);
+    a.set_thread_deallocator(ids[0], 0x2001000);
+    savestate::restore(c, savestate::capture(a));
+    test::require(c.cafe_runtime().padscore().vpad_repeat(0) == std::array<float, 2>{0.5f, 0.25f} &&
+                      c.set_thread_deallocator(ids[0], 0x2001000) == 0x2001000, "v6 restores callback and repeat");
+    savestate::restore(c, v5.buffer(), 5);
+    test::require(c.cafe_runtime().padscore().vpad_repeat(0) == std::array<float, 2>{} &&
+                      c.set_thread_deallocator(ids[0], 0) == 0, "v5 clears stale callback and repeat");
     // The layout of the v1..v3 writers stays readable.
     test::require(savestate::schema_reads("cf03b3e96b0df4e8", savestate::schema_key(a)), "v3 writers' key reads");
 }

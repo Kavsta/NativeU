@@ -318,6 +318,20 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "coreinit", "OSTryWaitSemaphore",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t address = cpu.gpr[3];
+            validate_range(address, kOsSemaphoreSize, cpu.pc, MemoryAccess::write);
+            if (!semaphores_.contains(address) ||
+                abi::read_u32(memory_, address, 0, cpu.pc) != kOsSemaphoreTag)
+                fault("invalid semaphore", address, kOsSemaphoreSize, cpu.pc);
+            const auto count = abi::read_u32(memory_, address, kSemaphoreCountOffset, cpu.pc);
+            if (static_cast<int32_t>(count) > 0)
+                abi::write_u32(memory_, address, kSemaphoreCountOffset, count - 1, cpu.pc);
+            cpu.gpr[3] = count;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "OSWaitSemaphore",
         [this](CPUContext& cpu, GuestMemory&) { return wait_semaphore(cpu); });
     runtime.register_handler(
