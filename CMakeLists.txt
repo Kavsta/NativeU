@@ -50,6 +50,8 @@ if(Python3_Interpreter_FOUND)
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spike_sample_report.py")
         add_test(NAME native_edge_profile_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_edges.py")
+        add_test(NAME native_window_title_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_window_title.py")
         add_test(NAME native_build_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_build.py")
         add_test(NAME wiiu_shader_recipe_test
