@@ -28,10 +28,10 @@ struct State {
     std::thread sampler;
     std::chrono::steady_clock::time_point last_swap{};
     bool have_swap = false;
+    bool rt = false;  // NWIIU_SPIKE_SAMPLE_RT (only set where the sampler exists; read by on_render_service everywhere)
 #if NWII_SPIKE_SAMPLE_MACH
     std::atomic<thread_act_t> target{MACH_PORT_NULL};
     std::atomic<thread_act_t> rt_target{MACH_PORT_NULL};
-    bool rt = false;
     uint64_t image_lo = 0, image_hi = 0;  // runner image __TEXT (slid)
 #endif
     State(uint32_t u, const char* f, double thresh) : us(u), acc(thresh) {
