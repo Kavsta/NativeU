@@ -89,6 +89,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME cemu_cache_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cemu_cache_test.py")
     # Title tool tests come with their title's data (a checkout without it simply has no such test).
+    # tools/nxdbg: Wi-Fi debug client and A/B tool against a fake console (synthetic data)
+    add_test(NAME nxdbg_tools_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B -m unittest discover -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/nxdbg" -p "test_*.py")
     foreach(title_test yoshi_save_test yoshi_route_test)
         if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/${title_test}.py")
             add_test(NAME ${title_test}
