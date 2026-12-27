@@ -8,6 +8,7 @@
 #include "runtime/card_text.h"
 #include "runtime/compile_progress.h"
 
+#include "runtime/card_layout.h"
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -21,13 +22,22 @@ namespace nwii::runtime::progress {
 
 namespace detail {
 
+// nxcard: the Switch draws the card on a CPU canvas; full-screen translucent decoration (drifting tiles) is
+// skipped there so the card keeps its frame rate; the 8x8 debug font (the shim's SDL_RenderDebugText) and square spinner
+// dots replace the CoreText text and the triangle-fan discs (no rasteriser, slow geometry there). Every other platform draws it as before.
+#if defined(__SWITCH__)
+inline constexpr bool kCpuCanvas = true;
+#else
+inline constexpr bool kCpuCanvas = false;
+#endif
+
 // pm-mfx2: crisp text (runtime/card_text.h): the string is rasterised at the
 // render OUTPUT pixel size (CoreText), cached as an SDL texture and tinted;
 // NWIIU_CARD_TEXT=debug or no rasteriser = SDL's 8x8 debug font scaled up.
 // Layout stays the debug-font grid: a line is 8*scale tall, the crisp glyphs
 // use a 10*scale line box centred on it.
 inline bool crisp_on() {
-    static const bool on = cardtext::use_crisp_text(std::getenv("NWIIU_CARD_TEXT"));
+    static const bool on = !kCpuCanvas && cardtext::use_crisp_text(std::getenv("NWIIU_CARD_TEXT"));
     return on;
 }
 
@@ -109,8 +119,17 @@ inline void fill(SDL_Renderer* r, float x, float y, float w, float h,
                  uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca) {
     SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
     const SDL_FRect rect{x, y, w, h};
+    // nxcard: an opaque rectangle needs no blend (same pixels; on the Switch CPU canvas it skips the read of
+    // the destination). The caller's blend mode is put back.
+    if (ca == 255) {
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+        SDL_RenderFillRect(r, &rect);
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        return;
+    }
     SDL_RenderFillRect(r, &rect);
 }
+
 
 // 12 dots on a circle, brightest one chasing around, one turn per kSpinnerMs.
 // filled circle as a triangle fan (SDL_RenderGeometry), 24 segments
@@ -162,7 +181,12 @@ inline void bar(SDL_Renderer* r, float x, float y, float w, float h, float frac)
 }  // namespace detail
 
 // Draws the view (nothing when Hidden). `now` is progress::now_ms().
-inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
+// nxcard `opaque_bg`: the caller already cleared the window to kCardBg (the hold loops do), so the full-screen
+// 238-alpha plate is not blended again (a whole-window blend per frame is the dominant cost on the Switch).
+inline constexpr uint8_t kCardBgR = 15, kCardBgG = 15, kCardBgB = 19;  // = (16,16,20) at alpha 238 over black
+// bootimg `bg_image`: the title's boot picture is already on the window; the card stays centred on it inside an inset,
+// semi-transparent panel (the picture stays visible around it).
+inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now, bool opaque_bg = false, bool bg_image = false) {
     if (r == nullptr || v.mode == Mode::Hidden) {
         return;
     }
@@ -173,11 +197,15 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
     SDL_SetRenderTarget(r, nullptr);
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
     const float W = static_cast<float>(w), H = static_cast<float>(h);
-    char line[96];
+    char line[112];
     if (v.mode == Mode::Card) {
-        detail::fill(r, 0, 0, W, H, 16, 16, 20, 238);
-        const float scale = std::max(1.0f, std::floor(H / 360.0f));
-        const float cx = W / 2, cy = H / 2;
+        if (!opaque_bg && !bg_image) detail::fill(r, 0, 0, W, H, 16, 16, 20, 238);
+        const CardLayout lay = card_layout(W, H, bg_image);
+        const float scale = lay.scale, cx = lay.cx, cy = lay.cy;
+        if (bg_image) {
+            detail::fill(r, lay.panel.x, lay.panel.y, lay.panel.w, lay.panel.h, 10, 12, 24, 175);
+            detail::fill(r, lay.panel.x, lay.panel.y, lay.panel.w, 2 * scale, 255, 176, 32, 220);
+        }
         detail::spinner(r, cx, cy - 70 * scale / 2, 22 * scale, 6 * scale, now);
         const char* title = v.phase == kPhaseScan          ? "SCANNING SHADERS"
                             : v.phase == kPhasePretranslate ? "TRANSLATING SHADERS"
@@ -186,10 +214,20 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
                      cy, 2 * scale, title, 245, 245, 250);
         const float bw = std::min(W * 0.6f, 520.0f * scale), bh = 10 * scale;
         detail::bar(r, cx - bw / 2, cy + 36 * scale, bw, bh, v.fraction);
-        std::snprintf(line, sizeof line, "%llu / %llu   %d%%",
-                      static_cast<unsigned long long>(v.done),
-                      static_cast<unsigned long long>(v.total),
-                      static_cast<int>(v.fraction * 100.0f + 0.5f));
+        const std::string eta = format_eta(v.eta_ms);
+        if (v.total == 0) {
+            std::snprintf(line, sizeof line, "preparing...");  // nxcard: the list is still being read
+        } else if (!eta.empty()) {
+            std::snprintf(line, sizeof line, "%llu / %llu   %d%%   ETA %s",
+                          static_cast<unsigned long long>(v.done),
+                          static_cast<unsigned long long>(v.total),
+                          static_cast<int>(v.fraction * 100.0f + 0.5f), eta.c_str());
+        } else {
+            std::snprintf(line, sizeof line, "%llu / %llu   %d%%",
+                          static_cast<unsigned long long>(v.done),
+                          static_cast<unsigned long long>(v.total),
+                          static_cast<int>(v.fraction * 100.0f + 0.5f));
+        }
         detail::text(r, cx - detail::text_width(scale, line) / 2,
                      cy + 36 * scale + bh + 10 * scale, scale, line, 190, 190, 200);
     } else {
@@ -199,8 +237,20 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
         const float x = W - bw - 16 * scale, y = H - bh - 16 * scale;
         detail::fill(r, x, y, bw, bh, 16, 16, 20, 215);
         detail::spinner(r, x + 17 * scale, y + bh / 2, 8 * scale, 3 * scale, now);
-        detail::text(r, x + 34 * scale, y + bh / 2 - 4 * scale, scale,
-                     "COMPILING SHADERS", 245, 245, 250);
+        if (v.phase == kPhaseAsync) {
+            // yoshiload NWIIU_COMPILE_OVERLAY: pending async builds + a thin bar (episode).
+            char label[48];
+            std::snprintf(label, sizeof label, "COMPILING %d", v.live);
+            detail::text(r, x + 34 * scale, y + bh / 2 - 8 * scale, scale, label, 245, 245, 250);
+            const float bx = x + 34 * scale, by = y + bh / 2 + 6 * scale;
+            const float bwid = bw - 34 * scale - 12 * scale, bht = 4 * scale;
+            detail::fill(r, bx, by, bwid, bht, 60, 60, 70, 230);
+            detail::fill(r, bx, by, bwid * std::clamp(v.fraction, 0.0f, 1.0f), bht, 120, 200, 255,
+                         240);
+        } else {
+            detail::text(r, x + 34 * scale, y + bh / 2 - 4 * scale, scale,
+                         "COMPILING SHADERS", 245, 245, 250);
+        }
     }
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
@@ -213,7 +263,7 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
 // heading text. `alpha` 0..1 fades the whole card (hand-back cross-fade).
 // `fraction` < 0 = indeterminate (sweeping bar), else a filled bar.
 inline void draw_loading(SDL_Renderer* r, const char* heading, const char* caption,
-                         float fraction, float alpha, uint64_t now) {
+                         float fraction, float alpha, uint64_t now, bool bg_image = false) {
     if (r == nullptr || alpha <= 0.0f) {
         return;
     }
@@ -229,7 +279,7 @@ inline void draw_loading(SDL_Renderer* r, const char* heading, const char* capti
     };
     // Gradient: 48 bands top (22,34,64) -> bottom (8,12,26).
     constexpr int kBands = 48;
-    for (int i = 0; i < kBands; ++i) {
+    for (int i = 0; !bg_image && i < kBands; ++i) {
         const float t = static_cast<float>(i) / (kBands - 1);
         const float y0 = H * static_cast<float>(i) / kBands;
         const float y1 = H * static_cast<float>(i + 1) / kBands;
@@ -241,14 +291,14 @@ inline void draw_loading(SDL_Renderer* r, const char* heading, const char* capti
     // Faint check tiles drifting slowly (paper look), clipped to the window.
     const float tile = 48.0f * scale;
     const float drift = std::fmod(static_cast<float>(now) * 0.012f * scale, tile * 2.0f);
-    for (float y = -tile; y < H; y += tile) {
+    for (float y = -tile; !bg_image && !detail::kCpuCanvas && y < H; y += tile) {
         for (float x = -tile * 2.0f; x < W; x += tile * 2.0f) {
             const int row = static_cast<int>(std::floor((y + tile) / tile));
             const float ox = x + drift + ((row & 1) != 0 ? tile : 0.0f);
             detail::fill(r, ox, y, tile, tile, 255, 255, 255, a8(0.035f));
         }
     }
-    const float cx = W / 2, cy = H / 2;
+    const float cx = W / 2, cy = card_anchor_y(H, bg_image);
     const char* title = heading != nullptr && heading[0] != '\0' ? heading : "LOADING";
     // Panel behind the text block.
     const float pw = std::min(W * 0.62f, 640.0f * scale), ph = 150.0f * scale;

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "runtime/state_archive.h"
+
 namespace nwii::runtime {
 
 // Traits: static uint32_t key(const T&); static uint32_t size(const T&) (used
@@ -222,11 +224,15 @@ public:
     }
     size_t chunk_count() const { return chunks_.size(); }
 
+    // nustate (savestate.h).
+    NWII_STATE_FIELDS(chunks_, count_)
+
 private:
     struct Chunk {
         std::vector<T> v;
         uint32_t first{};
         uint32_t max{};
+        NWII_STATE_FIELDS(v, first, max)
     };
     static uint32_t size_of(const T& t) {
         if constexpr (kTrackMax) return Traits::size(t);

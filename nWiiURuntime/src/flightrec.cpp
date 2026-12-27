@@ -302,6 +302,10 @@ void dump_now(const char* why, int sig) noexcept {
     g_recorder->dump(path, why, sig);
 }
 
+#if defined(NWIIU_PLATFORM_SWITCH)
+// nxm1: Horizon has no POSIX signals; crash dumps come from the libnx exception handler instead.
+void chain(const struct sigaction&, int, siginfo_t*, void*) {}
+#else
 void chain(const struct sigaction& old, int sig, siginfo_t* info, void* ctx) {
     if ((old.sa_flags & SA_SIGINFO) != 0 && old.sa_sigaction != nullptr) {
         old.sa_sigaction(sig, info, ctx);
@@ -310,6 +314,7 @@ void chain(const struct sigaction& old, int sig, siginfo_t* info, void* ctx) {
         old.sa_handler(sig);
     }
 }
+#endif
 
 void fatal_handler(int sig, siginfo_t* info, void* ctx) {
     dump_now(sig == SIGABRT ? "abort" : sig == SIGTERM ? "sigterm" : "crash", sig);
@@ -335,11 +340,17 @@ void info_handler(int sig, siginfo_t* info, void* ctx) {
 
 void install(int sig, void (*fn)(int, siginfo_t*, void*),
              struct sigaction& old) {
+#if defined(NWIIU_PLATFORM_SWITCH)
+    (void)sig; (void)fn; (void)old;
+    return;
+#endif
     struct sigaction sa {};
+#if !defined(NWIIU_PLATFORM_SWITCH)
     sa.sa_sigaction = fn;
     sa.sa_flags = SA_SIGINFO | SA_RESTART;
     sigemptyset(&sa.sa_mask);
     sigaction(sig, &sa, &old);
+#endif
 }
 
 void at_exit() { dump_now("exit", 0); }

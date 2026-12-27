@@ -15,4 +15,11 @@ bool lean_import_enabled();
 void set_lean_import_override(int mode);
 // Imports handled inside lean_dispatch on the calling thread (tests, stats).
 uint64_t lean_import_calls();
+// nximport NWIIU_LEAF_IMPORT: imports of them called without the HLE gate on
+// the calling thread (leaf_imports.h).
+uint64_t leaf_import_calls();
+// nxmemfree: copy imports this host thread ran without the gate (NWIIU_NX_MEM_UNGATED).
+uint64_t mem_ungated_calls();
+// nxmutex: thin mutex imports this host thread ran without the gate (NWIIU_NX_MUTEX_THIN).
+uint64_t mutex_thin_calls();
 } // namespace nwii::runtime

@@ -35,8 +35,11 @@ struct CopyRequest {
 // same-format, same-size, non-AA, level-0 copies of a GPU-resident source;
 // everything else keeps the CPU path (scaling, mips, slices, AA).
 constexpr CopyRoute route_copy(const CopyRequest& request) {
+    // A multisampled source copied to a single-sample destination is a
+    // resolve (GX2ResolveAAColorBuffer / GX2CopySurface): the renderer draws
+    // AA targets single-sampled, so it is a plain GPU copy.
     if (!request.enabled || !request.source_gpu_valid ||
-        request.sub_resource_args != 0 || request.source_aa != 0 ||
+        request.sub_resource_args != 0 ||
         request.destination_aa != 0 ||
         request.source_format != request.destination_format ||
         request.source_width != request.destination_width ||

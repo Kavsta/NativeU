@@ -4,6 +4,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/h264_callback_slots.h"
 #include "runtime/h264_stats.h"
+#include "runtime/h264_sps.h"
 #include "runtime/native_movie.h"
 #include "runtime/memory.h"
 
@@ -22,6 +23,8 @@
 #include <vector>
 #if defined(__APPLE__)
 #include <VideoToolbox/VideoToolbox.h>
+#elif defined(NWIIU_H264_FFMPEG)
+#include "h264_ffmpeg.h"
 #endif
 
 namespace nwii::runtime {
@@ -81,13 +84,40 @@ struct Decoder {
     bool per_frame{};
     std::vector<std::pair<uint32_t, uint32_t>> guest_calls;
     uint64_t last_submit_ms{};
+    std::vector<DecodedFrame> ready;
+#if !defined(__APPLE__) && !defined(NWIIU_H264_FFMPEG)
+    // pmnx: no H.264 decoder on this platform (Switch without NWIIU_NX_FFMPEG_ROOT). Every access unit becomes one blank (black, NV12) frame of
+    // the stream's SPS size, so a movie plays out in black at its own timestamps and the game continues (Color
+    // Splash waited forever on its opening movie). NWIIU_H264_BLANK=0 restores the old "invalid" answer.
+    h264sps::Size size{};
+    static bool blank_enabled() {
+        const char* raw = NWII_CACHED_GETENV("NWIIU_H264_BLANK");
+        return raw == nullptr || raw[0] != '0';
+    }
+    uint32_t decode(std::span<const uint8_t> bytes, uint32_t destination) {
+        if (auto s = h264sps::find_size(bytes)) {
+            if (size.width == 0) {
+                std::fprintf(stderr, "H264-BLANK stream %ux%u (no decoder on this platform: black frames)\n",
+                             s->width, s->height);
+                h264_stats::sessions.fetch_add(1);
+            }
+            size = *s;
+        }
+        if (size.width == 0 || destination == 0) return 0;  // nothing decodable yet (no SPS seen)
+        DecodedFrame frame{destination, size.width, size.height, h264sps::output_pitch(size.width), timestamp, {}};
+        const size_t luma = static_cast<size_t>(frame.pitch) * frame.height;
+        frame.pixels.assign(luma + luma / 2, 128);
+        std::fill_n(frame.pixels.begin(), luma, uint8_t{16});
+        ready.push_back(std::move(frame));
+        return 0;
+    }
+#endif
 #if defined(__APPLE__)
     CMVideoFormatDescriptionRef format{};
     VTDecompressionSessionRef session{};
     struct Request { uint32_t output; double timestamp; };
     std::deque<Request> requests;
     std::vector<uint8_t> sps, pps;
-    std::vector<DecodedFrame> ready;
     uint32_t timing_trace_count{};
     ~Decoder() {
         if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
@@ -213,6 +243,17 @@ struct Decoder {
         if (status) std::fprintf(stderr, "H264-ERROR decode status=%d\n", static_cast<int>(status));
         return status ? kBadStream : 0;
     }
+#elif defined(NWIIU_H264_FFMPEG)
+    h264::SoftwareDecoder software;
+    uint32_t decode(std::span<const uint8_t> bytes, uint32_t destination) {
+        const bool opening = !software.active();
+        if (!software.submit(bytes, destination, timestamp, ready)) return kBadStream;
+        if (opening) {
+            ++h264_stats::sessions;
+            std::fprintf(stderr, "H264-SESSION decoder=ffmpeg hardware=0\n");
+        }
+        return 0;
+    }
 #endif
 };
 }
@@ -262,7 +303,12 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     };
     bind("H264DECOpen", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { return find(cpu, decoders) ? 0 : kInvalid; });
     bind("H264DECBegin", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
-        if (!find(cpu, decoders)) return kInvalid;
+        auto* d = find(cpu, decoders);
+        if (!d) return kInvalid;
+#if defined(NWIIU_H264_FFMPEG)
+        d->software.reset();
+        d->ready.clear();
+#endif
         if (native_movie::enabled()) native_movie::store().begin_session();
         return 0;
     });
@@ -297,7 +343,6 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     });
     const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host,
                             uint32_t pc, bool flush = false) {
-#if defined(__APPLE__)
         // Cemu H264DECExecute retains five frames in buffered mode. Cafe
         // supplies B-frames in decode order; VideoToolbox's immediate output
         // must be reordered before the guest sees the presentation queue.
@@ -308,7 +353,13 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                                  return a.timestamp < b.timestamp;
                              });
         }
+#if defined(NWIIU_H264_FFMPEG)
+        // libavcodec already queues pictures for display order. Do not
+        // hold those same slots a second time in the guest callback pool.
+        constexpr size_t kBufferedFrames = 0;
+#else
         constexpr size_t kBufferedFrames = 5;
+#endif
         const size_t count = flush || d.per_frame
             ? d.ready.size()
             : (d.ready.size() > kBufferedFrames
@@ -386,13 +437,10 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
             }
         }
         d.ready.erase(d.ready.begin(), d.ready.begin() + count);
-#else
-        (void)d; (void)memory; (void)host; (void)pc; (void)flush;
-#endif
     };
     bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d || !host || !d->length || d->length > 32*1024*1024) return kInvalid;
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(NWIIU_H264_FFMPEG)
         host->watch_movie_thread();
         if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") != nullptr) {
             const uint64_t now = static_cast<uint64_t>(
@@ -411,14 +459,20 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
         deliver(*d, memory, host, cpu.pc);
         return status ? status : 0xE4;
 #else
-        (void)memory; (void)deliver;
-        return kInvalid;
+        if (!Decoder::blank_enabled()) return kInvalid;
+        std::vector<uint8_t> bytes(d->length);
+        memory.read_bytes(d->stream, bytes, cpu.pc);
+        d->decode(bytes, cpu.gpr[4]);
+        deliver(*d, memory, host, cpu.pc);
+        return 0xE4;
 #endif
     });
     bind("H264DECEnd", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d) return kInvalid;
 #if defined(__APPLE__)
         if (d->session) { VTDecompressionSessionFinishDelayedFrames(d->session); VTDecompressionSessionWaitForAsynchronousFrames(d->session); }
+#elif defined(NWIIU_H264_FFMPEG)
+        if (!d->software.submit({}, 0, 0, d->ready)) return kBadStream;
 #endif
         deliver(*d, memory, host, cpu.pc, true); return 0;
     });

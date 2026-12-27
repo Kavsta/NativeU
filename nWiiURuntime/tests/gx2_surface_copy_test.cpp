@@ -34,7 +34,10 @@ void test_routes() {
     test::require(route_copy(r) == CopyRoute::cpu, "height change likewise");
     r = scene_copy();
     r.source_aa = 1;
-    test::require(route_copy(r) == CopyRoute::cpu, "AA source");
+    test::require(route_copy(r) == CopyRoute::gpu_copy,
+                  "AA source to a single-sample destination is a GPU resolve copy");
+    r.destination_aa = 1;
+    test::require(route_copy(r) == CopyRoute::cpu, "AA to AA stays on the CPU path");
     r = scene_copy();
     r.destination_aa = 2;
     test::require(route_copy(r) == CopyRoute::cpu, "AA destination");

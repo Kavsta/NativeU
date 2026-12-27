@@ -26,15 +26,18 @@ struct CafeCoreinitTestAccess {
                            uint32_t owner, uint32_t recursion) {
         coreinit.mutexes_.insert_or_assign(
             address, CafeCoreinit::MutexState{owner, recursion, 0, {}});
+        coreinit.thin_rebuild();  // nxmutex: a seeded state is a loaded state (thin words follow it)
     }
 
     static uint32_t mutex_owner(const CafeCoreinit& coreinit,
                                 uint32_t address) {
+        const_cast<CafeCoreinit&>(coreinit).thin_save_sync();  // nxmutex: thin words into the MutexStates
         return coreinit.mutexes_.at(address).owner;
     }
 
     static uint32_t mutex_recursion(const CafeCoreinit& coreinit,
                                     uint32_t address) {
+        const_cast<CafeCoreinit&>(coreinit).thin_save_sync();
         return coreinit.mutexes_.at(address).recursion;
     }
 

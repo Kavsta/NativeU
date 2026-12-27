@@ -41,5 +41,8 @@ struct Analysis {
     std::vector<Unresolved> unresolved;
 };
 
-Analysis analyze(const RpxImage& image);
+// `extra_roots`: additional function entries (a per-game seed list: addresses the running game reached through
+// indirect transfers that static analysis did not root). Addresses outside code sections or not word-aligned
+// are ignored. Discovery reason "seed".
+Analysis analyze(const RpxImage& image, const std::set<uint32_t>& extra_roots = {});
 }

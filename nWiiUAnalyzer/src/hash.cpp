@@ -3,11 +3,36 @@
 #include <array>
 #include <fstream>
 #include <memory>
+#if defined(NWIIU_PLATFORM_SWITCH)
+#include <switch.h>  // C linkage for libnx's sha256*
+#else
 #include <openssl/evp.h>
+#endif
 #include <stdexcept>
 
 namespace nwiiu::analyzer {
 namespace {
+#if defined(NWIIU_PLATFORM_SWITCH)
+// nxm1: libnx's SHA-256 (hardware-accelerated on the A57) instead of OpenSSL.
+using EVP_MD_CTX = Sha256Context;
+using DigestContext = std::unique_ptr<Sha256Context>;
+
+DigestContext start_sha256() {
+    auto context = std::make_unique<Sha256Context>();
+    sha256ContextCreate(context.get());
+    return context;
+}
+
+void update_sha256(Sha256Context* context, std::span<const uint8_t> bytes) {
+    if (!bytes.empty()) {
+        sha256ContextUpdate(context, bytes.data(), bytes.size());
+    }
+}
+
+std::string finish_sha256(Sha256Context* context) {
+    std::array<unsigned char, 32> digest{};
+    sha256ContextGetHash(context, digest.data());
+#else
 using DigestContext =
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
 
@@ -34,6 +59,7 @@ std::string finish_sha256(EVP_MD_CTX* context) {
         digest_size != digest.size()) {
         throw std::runtime_error("SHA-256 failure");
     }
+#endif
 
     constexpr char hex[] = "0123456789abcdef";
     std::string result;

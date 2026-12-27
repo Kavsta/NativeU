@@ -172,6 +172,12 @@ if [ "${1:-}" = "__r" ]; then
       say "NOTE: generator/analyzer sources changed ($OLDGH -> $NEWGH); a native build requires a regenerated export and --export-current"
     fi
     OLDGEN="$(cat "$WB/state/$t.gen" 2>/dev/null || echo none)"
+    DRIFT="$(echo "$1" | python3 -I -c 'import json,sys; print(" ".join(json.load(sys.stdin).get("drift", [])[:8]))')"
+    if [ -n "$DRIFT" ]; then   # SRC differs from its own manifest (failed apply / edit on the box): the identity is not a real tree's
+      say "REFUSED: SRC DRIFT - shard-closure files differ from $SRC/.wb/manifest.tsv (a failed apply or an edit on the box): $DRIFT"
+      say "  (not a shard change. Repair: build with --old-manifest EMPTYFILE (full overlay: drifted files go back to their recorded"
+      say "   bytes and time, identical files are not touched, so nothing extra rebuilds)"; fin 15
+    fi
     say "shard identity: recorded=$OLDGEN new=$NEWGEN"
     FRESH=0; [ -f "$NATIVE/CMakeCache.txt" ] || FRESH=1
     if [ "$native" = 1 ] && [ "$FRESH" = 0 ] && [ "$OLDGEN" != "$NEWGEN" ]; then

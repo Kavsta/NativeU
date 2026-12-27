@@ -344,7 +344,11 @@ void CafeCoreinit::register_extra_handlers(CafeRuntime& runtime) {
         });
     runtime.register_handler(
         "coreinit", "OSWaitCond",
-        [this](CPUContext& cpu, GuestMemory&) { return wait_cond(cpu); });
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto action = wait_cond(cpu);
+            thin_flush();  // nxmutex: the mutex released / re-taken under the gate goes back to thin
+            return action;
+        });
     runtime.register_handler(
         "coreinit", "OSSignalCond",
         [this](CPUContext& cpu, GuestMemory&) { return signal_cond(cpu); });

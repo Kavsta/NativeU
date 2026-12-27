@@ -10,6 +10,15 @@
 // the GamePad screen from its top-left corner (0..1); released after the last frame.
 // ROT:pitch:yaw:roll interpolates to absolute degrees over <frames> swaps.
 // The last pose holds. Use increasing, non-overlapping intervals for rotation.
+//
+// nxspeed2 progress markers (route = game state, not host speed): a line "@<kind>:<text>" starts a segment;
+// the swaps of the lines after it count from the swap at which that marker fired (the first pad read after the
+// event). Markers fire in order: segment k is armed only once segment k-1 has fired, and a segment's lines stop
+// once the next marker has fired (so "A every 60" can wait for the next screen). Kinds: "file" = the game
+// opened a file whose path contains <text> (FSOpenFile, pad_script_marker). Lines before the first marker are
+// absolute. "<swap> CAPTURE <id>" asks the frame dumpers (Switch NWIIU_NX_CAPTURE path, Mac NWIIU_FRAME_DUMP with
+// NWIIU_FRAME_DUMP_SCRIPT=1) for a frame at that (relative) swap, logged as PAD-CAPTURE id=<id> swap=<abs>, so
+// builds/hosts with different load times dump the same game moment. ROT lines stay absolute (segment 0 only).
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -17,11 +26,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 namespace nwii::runtime {
+
+// nxslow: NWIIU_PAD_SCRIPT_ONLY is a flag: unset, empty or "0" = the host pad still reaches the game (merged with
+// the script); anything else = script only. (It used to be a presence test, so =0 also ignored the real pad.)
+inline bool pad_script_only_value(const char* v) {
+    return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+}
+
+// nxspeed2: defined in cafe_runtime.cpp on the process's NWIIU_PAD_SCRIPT. marker: game event (kind "file":
+// path opened); capture_at: frame dump requested by a CAPTURE line at this swap (-1 none, else its id).
+void pad_script_marker(const char* kind, const char* text);
+int pad_script_capture_at(uint32_t swap);
 
 class PadScript {
 public:
@@ -32,11 +55,20 @@ public:
     // Returns false for a comment/blank/malformed line.
     bool add_line(const char* line) {
         if (line == nullptr || line[0] == '#') return false;
+        if (line[0] == '@') return add_marker(line + 1);
         char names[128];
         unsigned s = 0, frames = 0;
         if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) return false;
         uint32_t mask = 0;
+        if (std::strcmp(names, "CAPTURE") == 0) {
+            captures_.push_back({seg(), s, frames});
+            auto fired = std::make_unique<std::atomic<bool>[]>(captures_.size());
+            for (size_t i = 0; i < captures_.size(); ++i) fired[i].store(false);
+            state_->fired = std::move(fired);  // load time only
+            return true;
+        }
         if (std::strncmp(names, "ROT:", 4) == 0) {
+            if (seg() != 0) return false;  // rotations are absolute
             Rotation next{s, frames, {}};
             auto& a = next.degrees;
             char extra;
@@ -52,7 +84,7 @@ public:
         if (std::strncmp(names, "LS:", 3) == 0) {
             float sx = 0.f, sy = 0.f;
             if (std::sscanf(names + 3, "%f:%f", &sx, &sy) != 2) return false;
-            entries_.push_back({s, 0, frames, sx, sy, true});
+            entries_.push_back({s, 0, frames, sx, sy, true, false, seg()});
             return true;
         }
         if (std::strncmp(names, "TOUCH:", 6) == 0) {
@@ -61,7 +93,7 @@ public:
                 !(ty >= 0.f && ty <= 1.f)) {
                 return false;
             }
-            entries_.push_back({s, 0, frames, tx, ty, false, true});
+            entries_.push_back({s, 0, frames, tx, ty, false, true, seg()});
             return true;
         }
         if (names[0] >= '0' && names[0] <= '9') {
@@ -86,9 +118,66 @@ public:
                 at = plus + 1;
             }
         }
-        entries_.push_back({s, mask, frames, 0.f, 0.f, false});
+        entries_.push_back({s, mask, frames, 0.f, 0.f, false, false, seg()});
         return true;
     }
+
+    // ---- nxspeed2 progress markers
+    size_t markers() const { return markers_.size(); }
+    // A game event. Fires the next armed marker when kind matches and `text` contains its text; returns its
+    // segment (1-based) or 0. The segment's base swap is taken at the next pad read (resolve).
+    uint32_t note(std::string_view kind, std::string_view text) const {
+        if (markers_.empty()) return 0;
+        const uint32_t k = state_->next.load(std::memory_order_acquire);
+        if (k > markers_.size()) return 0;
+        const Marker& m = markers_[k - 1];
+        if (kind != m.kind || text.find(m.text) == std::string_view::npos) return 0;
+        uint32_t expect = k;
+        if (!state_->next.compare_exchange_strong(expect, k + 1, std::memory_order_acq_rel)) return 0;
+        state_->base[k].store(kPending, std::memory_order_release);
+        state_->any_pending.store(true, std::memory_order_release);
+        return k;
+    }
+    // Pending markers take `swap` as their base; returns how many did. mask() and friends call it.
+    uint32_t resolve(uint32_t swap) const {
+        if (markers_.empty() || !state_->any_pending.load(std::memory_order_acquire)) return 0;
+        state_->any_pending.store(false, std::memory_order_release);
+        uint32_t n = 0;
+        for (size_t k = 1; k <= markers_.size(); ++k) {
+            int64_t expect = kPending;
+            if (state_->base[k].compare_exchange_strong(expect, int64_t{swap}, std::memory_order_acq_rel)) {
+                std::fprintf(stderr, "PAD-MARKER-BASE seg=%zu %s:%s swap=%u\n", k, markers_[k - 1].kind.c_str(),
+                             markers_[k - 1].text.c_str(), swap);
+                ++n;
+            }
+        }
+        return n;
+    }
+    // Base swap of a segment (segment 0 = 0); false while its marker has not fired + resolved.
+    bool segment_base(uint32_t seg, uint32_t& base) const {
+        if (seg == 0) {
+            base = 0;
+            return true;
+        }
+        if (seg > markers_.size()) return false;
+        const int64_t b = state_->base[seg].load(std::memory_order_acquire);
+        if (b < 0) return false;
+        base = static_cast<uint32_t>(b);
+        return true;
+    }
+    // CAPTURE id due at `swap` (-1 none): each capture fires once, at the first query at or after its swap (a
+    // dumper that skips a swap still gets it).
+    int capture_at(uint32_t swap) const {
+        resolve(swap);
+        for (size_t i = 0; i < captures_.size(); ++i) {
+            const auto& c = captures_[i];
+            uint32_t base = 0;
+            if (!segment_base(c.seg, base) || uint64_t{base} + c.swap > swap) continue;
+            if (!state_->fired[i].exchange(true, std::memory_order_acq_rel)) return static_cast<int>(c.id);
+        }
+        return -1;
+    }
+    size_t captures() const { return captures_.size(); }
     void load_file(const char* path) {
         std::FILE* f = std::fopen(path, "r");
         if (f == nullptr) return;
@@ -98,9 +187,10 @@ public:
     }
     // All mask bits (buttons + stick bits) held at `swap`.
     uint32_t mask(uint32_t swap) const {
+        resolve(swap);
         uint32_t held = 0;
         for (const auto& e : entries_)
-            if (!e.stick && !e.touch && swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
+            if (!e.stick && !e.touch && active(e, swap)) held |= e.buttons;
         return held;
     }
     // VPAD button word (stick bits stripped).
@@ -115,8 +205,9 @@ public:
     // Analog LS:x:y override active at `swap`; false when none.
     bool left_stick(uint32_t swap, float& lx, float& ly) const {
         bool any = false;
+        resolve(swap);
         for (const auto& e : entries_)
-            if (e.stick && swap >= e.swap && swap < e.swap + e.frames) {
+            if (e.stick && active(e, swap)) {
                 lx = e.sx;
                 ly = e.sy;
                 any = true;
@@ -126,8 +217,9 @@ public:
     // Scripted GamePad touch active at `swap` (screen fractions); false when none.
     bool touch_point(uint32_t swap, float& x, float& y) const {
         bool any = false;
+        resolve(swap);
         for (const auto& e : entries_)
-            if (e.touch && swap >= e.swap && swap < e.swap + e.frames) {
+            if (e.touch && active(e, swap)) {
                 x = e.sx;
                 y = e.sy;
                 any = true;
@@ -178,8 +270,49 @@ public:
 private:
     struct Rotation { uint32_t swap, frames; std::array<float, 3> degrees; };
     std::vector<Rotation> rotations_;
-    struct Entry { uint32_t swap, buttons, frames; float sx, sy; bool stick; bool touch = false; };
+    struct Entry {
+        uint32_t swap, buttons, frames;
+        float sx, sy;
+        bool stick;
+        bool touch = false;
+        uint32_t seg = 0;  // nxspeed2: 0 = absolute, k = relative to marker k
+    };
     std::vector<Entry> entries_;
+
+    // ---- nxspeed2 progress markers
+    static constexpr int64_t kUnset = -1, kPending = -2;
+    struct Marker { std::string kind, text; };
+    struct Capture { uint32_t seg, swap, id; };
+    struct State {
+        std::atomic<uint32_t> next{1};  // next marker to arm (1-based)
+        std::atomic<bool> any_pending{false};
+        std::unique_ptr<std::atomic<int64_t>[]> base;  // [0..markers]
+        std::unique_ptr<std::atomic<bool>[]> fired;    // [captures]
+    };
+    std::vector<Marker> markers_;
+    std::vector<Capture> captures_;
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    uint32_t seg() const { return static_cast<uint32_t>(markers_.size()); }
+    bool add_marker(const char* text) {
+        char buf[200];
+        if (std::sscanf(text, "%199s", buf) != 1) return false;
+        const char* colon = std::strchr(buf, ':');
+        if (colon == nullptr || colon == buf || colon[1] == '\0') return false;
+        markers_.push_back({std::string(buf, static_cast<size_t>(colon - buf)), std::string(colon + 1)});
+        auto base = std::make_unique<std::atomic<int64_t>[]>(markers_.size() + 1);
+        for (size_t i = 0; i <= markers_.size(); ++i) base[i].store(kUnset);
+        state_->base = std::move(base);  // load time only (before any note/resolve)
+        return true;
+    }
+    // A segment's lines stop once the next marker has fired ("press A every 60 until the next screen loads").
+    bool active(const Entry& e, uint32_t swap) const {
+        uint32_t base = 0;
+        if (!segment_base(e.seg, base)) return false;
+        uint32_t next = 0;
+        if (e.seg < markers_.size() && segment_base(e.seg + 1, next) && swap >= next) return false;
+        const uint64_t at = uint64_t{base} + e.swap;
+        return swap >= at && swap < at + e.frames;
+    }
 };
 
 }  // namespace nwii::runtime

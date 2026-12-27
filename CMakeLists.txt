@@ -9,13 +9,28 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 include(cmake/NwiiuPgo.cmake)
 nwiiu_pgo_apply()
 
+# ThreadSanitizer for the whole tree. Must come before every add_subdirectory / add_executable.
+option(NWIIU_TSAN "Build the tree with -fsanitize=thread and add the TSan-only controls" OFF)
+if(NWIIU_TSAN)
+    add_compile_options(-g -fsanitize=thread)
+    add_link_options(-fsanitize=thread)
+endif()
+
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
 enable_testing()
+include(cmake/NwiiuGenerated.cmake)
 include(cmake/NwiiuWua.cmake)
 add_test(NAME nwiiu_pgo_flags_test
          COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_pgo_test.cmake")
+# buildsplit: the shard ABI header list equals the include closure of generated shards (no executor.h)
+add_test(NAME nwiiu_shard_abi_list_test
+         COMMAND "${CMAKE_COMMAND}" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_shard_abi_test.cmake")
+add_test(NAME nwiiu_nx_runtime_opt_test
+         COMMAND "${CMAKE_COMMAND}" "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/nx-runtime-opt-test"
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_nx_runtime_opt_test.cmake")
 option(NWIIU_MP10_COMPAT "Use the Mario Party 10 compatibility profile" OFF)
 if(NWIIU_MP10_COMPAT)
     add_subdirectory(profiles/mp10)
@@ -31,6 +46,8 @@ if(Python3_Interpreter_FOUND)
     if(UNIX AND Python3_VERSION VERSION_GREATER_EQUAL "3.11")
         add_test(NAME frame_timeline_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_frame_timeline.py")
+        add_test(NAME spike_sample_report_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_spike_sample_report.py")
         add_test(NAME native_edge_profile_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_edges.py")
         add_test(NAME native_build_test
@@ -49,18 +66,35 @@ if(Python3_Interpreter_FOUND)
                  COMMAND "${Python3_EXECUTABLE}" -B -m unittest test_recomp_extract_disc test_recomp_decode
                  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/backends/wii/test")
     endif()
+    # nxsrccheck: a host runtime source missing from platform/switch/CMakeLists.txt fails here, not at the NRO link.
+    add_test(NAME nx_sources_check
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/nx_sources_check.py")
     add_test(NAME run_log_tools_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
+    add_test(NAME wiiu_hot_order_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_hot_order_test.py")
+    # nxlayout: HW-sample .text layout of the Switch NRO (link part runs only where devkitA64 is found)
+    add_test(NAME nx_hw_layout_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/nx_hw_layout_test.py")
     add_test(NAME pm_shadergate_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
     add_test(NAME run_health_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_health_test.py")
+    add_test(NAME taskwait_find_test
+             COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/taskwait_find_test.py")
     add_test(NAME pm_harvest_pipelines_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
     add_test(NAME wiiu_build_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/wiiu_build_test.py")
     add_test(NAME cemu_cache_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/cemu_cache_test.py")
+    # Title tool tests come with their title's data (a checkout without it simply has no such test).
+    foreach(title_test yoshi_save_test yoshi_route_test)
+        if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/${title_test}.py")
+            add_test(NAME ${title_test}
+                     COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/${title_test}.py")
+        endif()
+    endforeach()
     # wiiusplit: tools/smoke_all.sh + tools/smoke_check.py end to end with a fake runner (synthetic frames/logs).
     add_test(NAME smoke_all_test
              COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/smoke_all_test.py")

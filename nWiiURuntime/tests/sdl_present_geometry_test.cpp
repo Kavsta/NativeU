@@ -38,6 +38,40 @@ static void test_present_capture() {
     SDL_DestroySurface(frame);
 }
 
+// wp6b: a guest scan buffer whose 3D area carries alpha 0 (synthetic 2x1:
+// one zero-alpha scene pixel, one opaque UI pixel) must dump as the scanout
+// shows it (RGB, opaque); NWIIU_FRAME_DUMP_ALPHA=1 keeps the raw alpha.
+static void test_scan_dump_alpha() {
+    test::require(!frame_dump_keep_alpha(nullptr) && !frame_dump_keep_alpha("") &&
+                      !frame_dump_keep_alpha("0") && !frame_dump_keep_alpha("10") &&
+                      frame_dump_keep_alpha("1"),
+                  "NWIIU_FRAME_DUMP_ALPHA: only an exact 1 keeps the alpha");
+    auto* frame = SDL_CreateSurface(2, 1, SDL_PIXELFORMAT_RGBA32);
+    test::require(frame && SDL_WriteSurfacePixel(frame, 0, 0, 70, 160, 40, 0) &&
+                      SDL_WriteSurfacePixel(frame, 1, 0, 20, 20, 30, 255),
+                  "synthetic scan buffer");
+    const auto file = "scan-dump-" + std::to_string(SDL_GetTicksNS()) + ".bmp";
+    for (const bool keep : {false, true}) {
+        test::require(save_scan_bmp(frame, keep, file.c_str()), "save scan dump");
+        auto* saved = SDL_LoadBMP(file.c_str());
+        SDL_RemovePath(file.c_str());
+        Uint8 r{}, g{}, b{}, a{}, r1{}, g1{}, b1{}, a1{};
+        test::require(saved && SDL_ReadSurfacePixel(saved, 0, 0, &r, &g, &b, &a) &&
+                          SDL_ReadSurfacePixel(saved, 1, 0, &r1, &g1, &b1, &a1),
+                      "read the dump back");
+        test::require(r == 70 && g == 160 && b == 40 && a == (keep ? 0 : 255),
+                      "zero-alpha scene pixel: RGB kept, opaque unless raw alpha is asked for");
+        test::require(r1 == 20 && g1 == 20 && b1 == 30 && a1 == 255, "opaque UI pixel unchanged");
+        test::require(keep == SDL_ISPIXELFORMAT_ALPHA(saved->format),
+                      "default dump has no alpha channel a viewer could honour");
+        SDL_DestroySurface(saved);
+    }
+    Uint8 r{}, g{}, b{}, a{};
+    test::require(SDL_ReadSurfacePixel(frame, 0, 0, &r, &g, &b, &a) && a == 0,
+                  "the guest pixels are not modified");
+    SDL_DestroySurface(frame);
+}
+
 // Opt in on a host with a real GPU and window server. On SDL 3.4.20
 // the first grow asserted in SDL_SetGPUViewport before synchronization.
 #if SDL_VERSION_ATLEAST(3, 4, 0)
@@ -90,6 +124,7 @@ int main() {
     if (SDL_GetHintBoolean("NWIIU_TEST_GPU_RESIZE", false)) test_gpu_resize();
 #endif
     test_present_capture();
+    test_scan_dump_alpha();
     test::require(window_presentable(SDL_WINDOW_INPUT_FOCUS),
                   "focused window can present");
     test::require(window_presentable(SDL_WINDOW_FULLSCREEN),

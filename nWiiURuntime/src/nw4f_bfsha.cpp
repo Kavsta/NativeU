@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <map>
+#include <optional>
+#include <set>
 
 namespace nwii::runtime::nw4f {
 
@@ -99,25 +101,51 @@ ParseResult parse_bfsha(std::span<const uint8_t> file) {
     archive.source_path = read_string(be, 0x20, out.warnings, "source path");
 
     std::map<size_t, size_t> by_record;  // record offset -> stage index
-    for (size_t p = kHeaderSize; p + 0x18 <= file.size(); p += 4) {
+    // A record's display list can sit back to back with the next record's (no padding between them): the packet
+    // walk would run on into the neighbour and the stage would carry two shaders' registers (YsShader PS#20:
+    // 272 bytes = 128 own + 144 of the next, program size 1728 vs registers 11024). Every walk therefore stops at
+    // the next candidate list's start. Candidates use the same cheap record filters as the main pass.
+    const auto candidate = [&](size_t p, size_t& program_at, size_t& dl_at, uint32_t& size_out) {
         const uint8_t tag = file[p];
         if (tag == 0 || tag > 15 || file[p + 1] > 1 || file[p + 2] != 0 ||
             file[p + 3] != 0 || be.u32(p + 4) != 0) {
-            continue;
+            return false;
         }
         const uint32_t size = be.u32(p + 8);
         if (size == 0 || size % 8 != 0 || size > kMaxProgramBytes) {
-            continue;
+            return false;
         }
         const auto program = be.rel(p + 0x10);
         const auto dl = be.rel(p + 0x14);
         if (!program || !dl || !be.in(*program, size) || !be.in(*dl, 4) ||
             (file[*dl] >> 6) != 3) {
+            return false;
+        }
+        program_at = *program;
+        dl_at = *dl;
+        size_out = size;
+        return true;
+    };
+    std::set<size_t> dl_starts;
+    for (size_t p = kHeaderSize; p + 0x18 <= file.size(); p += 4) {
+        size_t pa = 0, da = 0;
+        uint32_t sz = 0;
+        if (candidate(p, pa, da, sz)) dl_starts.insert(da);
+    }
+    for (size_t p = kHeaderSize; p + 0x18 <= file.size(); p += 4) {
+        const uint8_t tag = file[p];
+        size_t program_at = 0, dl_at = 0;
+        uint32_t size = 0;
+        if (!candidate(p, program_at, dl_at, size)) {
             continue;
         }
+        const std::optional<size_t> program = program_at;
+        const std::optional<size_t> dl = dl_at;
+        const auto next_dl = dl_starts.upper_bound(*dl);
+        const size_t dl_limit = next_dl == dl_starts.end() ? file.size() : *next_dl;
         // walk the display list's type-3 packets; padding/others end it
         size_t q = *dl;
-        while (be.in(q, 4) && (file[q] >> 6) == 3) {
+        while (be.in(q, 4) && q < dl_limit && (file[q] >> 6) == 3) {
             const size_t packet = 4 + (static_cast<size_t>((be.u32(q) >> 16) & 0x3FFF) + 1) * 4;
             if (!be.in(q, packet)) {
                 break;
@@ -127,7 +155,17 @@ ParseResult parse_bfsha(std::span<const uint8_t> file) {
         if (q == *dl) {
             continue;
         }
+        // the unbounded walk (what older scans used): kept as an alternate when it runs past the next list
+        size_t q_full = q;
+        while (be.in(q_full, 4) && (file[q_full] >> 6) == 3) {
+            const size_t packet = 4 + (static_cast<size_t>((be.u32(q_full) >> 16) & 0x3FFF) + 1) * 4;
+            if (!be.in(q_full, packet)) {
+                break;
+            }
+            q_full += packet;
+        }
         Stage stage;
+        if (q_full > q) stage.dl_words_overrun = pm4::words_from_be_bytes(file.subspan(*dl, q_full - *dl));
         stage.tag = tag;
         stage.kind = tag == 2 ? StageKind::vertex
                               : tag == 5 ? StageKind::pixel : StageKind::other;

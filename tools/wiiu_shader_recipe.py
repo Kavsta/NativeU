@@ -30,7 +30,7 @@ GATES = ("PROFILE", "RASTER_STATE", "RT_FORMATS", "CUBE", "TEX_ARRAY",
          "DOT_MODIFIERS", "MUL_NONIEEE", "MUL_NONIEEE_OPS", "FETCH4",
          "EXEC_STACK_FIT", "RT_COMP_MAP", "LATTE_TRIG_TURNS", "TEX_OFFSETS")
 FILES = ("profile.toml", "recipe.nwpl", "recipe.nwsg")
-BUILTIN_PROFILES = {"color-splash", "color-splash-fast"}
+BUILTIN_PROFILES = {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded"}
 # Stage-key gate projection for built-in profiles when a title TOML profile
 # inherits one. Keep unrelated profile settings out of the recipe identity.
 BUILTIN_PROFILE_GATES = {
@@ -44,6 +44,9 @@ BUILTIN_PROFILE_GATES = {
         "SHADER_MASK": "1", "SPI_MAP": "1", "POS_INVARIANT": "2",
         "MUL_NONIEEE": "1", "FETCH4": "1", "LATTE_TRIG_TURNS": "1",
     },
+    # Shared speed sets (env_profile.h): speed rows only, no stage-key gate.
+    "nativeu-fast": {},
+    "nativeu-threaded": {},
 }
 
 
@@ -84,10 +87,12 @@ def _title_profile_gates(environ):
         if base is not None:
             if not isinstance(base, str):
                 return None
-            inherited = resolve(base, depth + 1, seen | {profile_name})
-            if inherited is None:
-                return None
-            values.update(inherited)
+            # `base = "a, b"`: bases applied in order (env_profile.h).
+            for one in base.split(","):
+                inherited = resolve(one.strip(), depth + 1, seen | {profile_name})
+                if inherited is None:
+                    return None
+                values.update(inherited)
         for gate in GATES:
             if gate == "PROFILE":
                 continue

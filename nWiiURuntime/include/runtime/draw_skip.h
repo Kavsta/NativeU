@@ -9,6 +9,8 @@
 // NWIIU_PIPELINE_RETRY=1    a pipeline the driver refuses (the Metal compiler
 //   service dropped its connection, out of memory) drops the draw and is tried
 //   again after a growing pause, instead of ending the game.
+#include "runtime/key_less.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <map>
@@ -65,7 +67,7 @@ private:
         uint64_t next_ms{};
     };
     mutable std::mutex m_;
-    std::map<Key, Entry> failed_;
+    std::map<Key, Entry, KeyLess> failed_;
 };
 
 // NWIIU_PIPELINE_FAIL_TEST=n (diagnostic): every n-th build attempt fails.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include <array>
 #include <cstdint>
 
@@ -57,6 +59,8 @@ inline constexpr std::array<uint8_t, kActUuidSize> kActDefaultUuid{
 
 class CafeAct {
 public:
+    // nustate (savestate.h).
+    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(state_); }
     CafeAct() = default;
     CafeAct(const CafeAct&) = delete;
     CafeAct& operator=(const CafeAct&) = delete;

@@ -7,7 +7,9 @@
 // the same attachment set, colour/depth clears folded into the load op of the
 // next pass that attaches the target, copies closing the open pass.
 
+#include "runtime/flat_table.h"
 #include "runtime/gx2_raster_state.h"
+#include "runtime/nx_malloc_mode.h"
 
 #include <algorithm>
 #include <array>
@@ -183,9 +185,11 @@ struct DrawRec {
     DynState dyn;
     uint32_t width{}, height{};  // first attachment (default viewport), GPU pixels
     uint32_t scale{1};           // pmload NWIIU_RES_SCALE: viewport/scissor rect factor
+    uint32_t down{1};            // NWIIU_RT_SCALE: viewport/scissor rect divisor
     // backend payload (arena offsets etc.), opaque to the planner
     uint32_t vb_first{}, vb_count{};
     uint32_t index_offset{};
+    void* index_buffer{};            // nxrender R3: resident index buffer (null = transient batch buffer)
     uint32_t fragment_uniform{};
     uint32_t sub_first{}, sub_count{};
 };
@@ -235,25 +239,25 @@ public:
     uint32_t push_tex(Handle texture, Handle sampler) {
         tex_pool_.push_back(texture);
         smp_pool_.push_back(sampler);
-        refs_.insert(texture);
+        add_ref(texture);
         return static_cast<uint32_t>(tex_pool_.size() - 1);
     }
 
     void add_draw(const DrawRec& rec) {
-        for (uint32_t i = 0; i < rec.color_count; ++i) refs_.insert(rec.colors[i]);
-        if (rec.depth != nullptr) refs_.insert(rec.depth);
+        for (uint32_t i = 0; i < rec.color_count; ++i) add_ref(rec.colors[i]);
+        if (rec.depth != nullptr) add_ref(rec.depth);
         draws_.push_back(rec);
         entries_.push_back({EntryKind::draw,
                             static_cast<uint32_t>(draws_.size() - 1)});
     }
     void add_clear(Handle target, const std::array<float, 4>& color) {
-        refs_.insert(target);
+        add_ref(target);
         clears_.push_back({target, color});
         entries_.push_back({EntryKind::clear,
                             static_cast<uint32_t>(clears_.size() - 1)});
     }
     void add_clear_depth(Handle depth, const DepthClear& clear) {
-        refs_.insert(depth);
+        add_ref(depth);
         dclears_.push_back({depth, clear});
         entries_.push_back({EntryKind::clear_depth,
                             static_cast<uint32_t>(dclears_.size() - 1)});
@@ -261,8 +265,8 @@ public:
     void add_copy(Handle source, Handle destination, uint32_t width = 0,
                   uint32_t height = 0, CopyWhy why = CopyWhy::unknown,
                   uint32_t dst_layer = 0, uint32_t dst_mip = 0) {
-        refs_.insert(source);
-        refs_.insert(destination);
+        add_ref(source);
+        add_ref(destination);
         copies_.push_back({source, destination, width, height, why, dst_mip, dst_layer});
         entries_.push_back({EntryKind::copy,
                             static_cast<uint32_t>(copies_.size() - 1)});
@@ -271,7 +275,8 @@ public:
     // True when the pending stream reads, writes or clears `handle`:
     // upload/release/readback of it must flush first.
     bool references(Handle handle) const {
-        return handle != nullptr && refs_.count(handle) != 0;
+        return handle != nullptr &&
+               (flat_refs_on_ ? flat_refs_.count(handle) : refs_.count(handle)) != 0;
     }
 
     void clear() {
@@ -283,6 +288,7 @@ public:
         tex_pool_.clear();
         smp_pool_.clear();
         refs_.clear();
+        flat_refs_.clear();
     }
 
     // gbuf NWIIU_BATCH_PASS_ALIGN: true when a draw with these attachments
@@ -380,6 +386,15 @@ private:
     std::vector<Handle> tex_pool_;
     std::vector<Handle> smp_pool_;
     std::unordered_set<Handle> refs_;
+    // nxmalloc NWIIU_NX_MALLOC=1: the same set without a node per insert (capacity kept across clear()).
+    bool flat_refs_on_{nxmalloc::on()};
+    flat::FlatSet<Handle> flat_refs_;
+    void add_ref(Handle h) {
+        if (flat_refs_on_)
+            flat_refs_.insert(h);
+        else
+            refs_.insert(h);
+    }
 };
 
 enum class StepKind : uint8_t {
@@ -714,6 +729,14 @@ struct BindState {
     bool have_vs{}, have_ps{};
     std::vector<std::pair<Handle, Handle>> vs, ps;
     DynState dyn;
+    // nxmalloc: the same as `*this = BindState{}` but the vectors keep their capacity.
+    void reset() {
+        pipeline = {};
+        have_vs = have_ps = false;
+        vs.clear();
+        ps.clear();
+        dyn = DynState{};
+    }
 };
 
 struct BindDecision {
@@ -732,6 +755,27 @@ inline BindDecision decide_binds(BindState& state, const Stream& s,
     if (state.pipeline != rec.pipeline) {
         out.pipeline = true;
         state.pipeline = rec.pipeline;
+    }
+    if (nxmalloc::on()) {
+        // nxmalloc: compare the pool slice in place, refill the kept vector only on a change (no temporary).
+        const auto& tex = s.tex_pool();
+        const auto& smp = s.smp_pool();
+        const auto update = [&](bool& have, std::vector<std::pair<Handle, Handle>>& cur, uint32_t first,
+                                uint32_t count) {
+            bool same = have && cur.size() == count;
+            for (uint32_t i = 0; same && i < count; ++i)
+                same = cur[i].first == tex[first + i] && cur[i].second == smp[first + i];
+            if (same) return false;
+            cur.clear();
+            for (uint32_t i = 0; i < count; ++i) cur.emplace_back(tex[first + i], smp[first + i]);
+            have = true;
+            return true;
+        };
+        if (rec.vs_count != 0) out.vs_samplers = update(state.have_vs, state.vs, rec.vs_first, rec.vs_count);
+        if (rec.ps_count != 0) out.ps_samplers = update(state.have_ps, state.ps, rec.ps_first, rec.ps_count);
+        out.dyn = dyn_changes(state.dyn, rec.dyn);
+        state.dyn = rec.dyn;
+        return out;
     }
     auto gather = [&](uint32_t first, uint32_t count) {
         std::vector<std::pair<Handle, Handle>> v;

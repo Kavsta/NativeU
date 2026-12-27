@@ -38,6 +38,8 @@
 // This header holds the policy parts (env, eligibility, feed, worker pool,
 // budget, counters); the renderer holds the decode and GPU parts.
 
+#include "runtime/thread_cpu.h"
+#include "runtime/thread_role.h"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -207,7 +209,7 @@ template <class Result>
 class Pool {
 public:
     explicit Pool(uint32_t threads) {
-        for (uint32_t i = 0; i < threads; ++i) workers_.emplace_back([this] { loop(); });
+        for (uint32_t i = 0; i < threads; ++i) workers_.emplace_back([this] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); loop(); });
     }
     ~Pool() {
         {
@@ -254,6 +256,7 @@ private:
                 queue_.pop_front();
             }
             Result r = job();
+            ::nwii::runtime::thrcensus::beat();
             {
                 std::lock_guard lock(mutex_);
                 ready_.push_back(std::move(r));

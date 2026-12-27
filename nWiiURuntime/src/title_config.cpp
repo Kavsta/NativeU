@@ -93,7 +93,19 @@ ParseResult load_shader_list(const std::filesystem::path& toml_file) {
     }
     std::ostringstream ss;
     ss << in.rdbuf();
-    return parse_shader_list(ss.str(), repo_base(toml_file));
+    const std::string text = ss.str();
+    auto r = parse_shader_list(text, repo_base(toml_file));
+    // Robustness: a config whose parent dir is not named "configs" resolves relative paths against that
+    // parent (repo layout), which silently loses the list for ad-hoc launcher dirs (yoshi 2026-12-21).
+    // When the list is missing there but exists next to the toml, use the toml's own directory.
+    std::error_code ec;
+    if (r.shader_list && !std::filesystem::exists(r.shader_list->list, ec)) {
+        const auto alt = parse_shader_list(text, toml_file.parent_path());
+        if (alt.shader_list && std::filesystem::exists(alt.shader_list->list, ec)) {
+            return alt;
+        }
+    }
+    return r;
 }
 
 std::filesystem::path shader_config_path(const char* shader_recipe_env,

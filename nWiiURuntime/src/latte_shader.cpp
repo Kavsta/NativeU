@@ -3,6 +3,7 @@
 #include "runtime/env_parse.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gx2_raster_state.h"
+#include "runtime/ublock_glsl.h"
 
 #include <shaderc/shaderc.hpp>
 
@@ -96,25 +97,44 @@ std::string selected(const std::string& value, uint32_t selection) {
                              std::to_string(selection));
 }
 
+// yoshiroll2: the VTX clauses of a fetch program, {address (8-byte units), fetch count}.
+// Legacy (NWIIU_FETCH_CLAUSES off): the first CF only. With the gate: every VTX CF up to
+// RETURN (at most 32 CFs, never past the program).
+std::vector<std::pair<uint32_t, uint32_t>> fetch_clauses(std::span<const uint8_t> program,
+                                                         bool all) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const size_t at = size_t{i} * 8;
+        if (i != 0 && at + 8 > program.size()) break;
+        const uint32_t address = word(program, at, "fetch");
+        const uint32_t cf = word(program, at + 4, "fetch");
+        const uint32_t op = (cf >> 23) & 0x7Fu;
+        if (op != 3) {
+            // the first CF must be a VTX clause (legacy; the attribute-less RETURN-only
+            // shader is handled by the caller); later, RETURN or anything else ends the list
+            if (i == 0) throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
+            break;
+        }
+        out.emplace_back(address, ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1);
+        if (!all) break;
+    }
+    return out;
+}
+
 std::vector<LatteVertexInput>
 parse_fetch(std::span<const uint8_t> program) {
     if (program.size() < 16) {
         throw std::runtime_error("truncated Latte fetch shader");
     }
-    const uint32_t address = word(program, 0, "fetch");
-    const uint32_t cf = word(program, 4, "fetch");
+    const uint32_t address0 = word(program, 0, "fetch");
+    const uint32_t cf0 = word(program, 4, "fetch");
     // GX2InitFetchShader emits a lone RETURN for a shader with no vertex
     // attributes. Such shaders can generate their vertices from VertexID.
-    if (address == 0 && ((cf >> 23) & 0x7Fu) == 0x14u) {
+    if (address0 == 0 && ((cf0 >> 23) & 0x7Fu) == 0x14u) {
         return {};
     }
-    if (((cf >> 23) & 0x7Fu) != 3) {
-        throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
-    }
-    const uint32_t count = ((cf >> 10) & 7u) +
-                           (((cf >> 19) & 1u) << 3) + 1;
     std::vector<LatteVertexInput> inputs;
-    inputs.reserve(count);
+    for (const auto& [address, count] : fetch_clauses(program, latte_fetch_clauses_enabled()))
     for (uint32_t i = 0; i < count; ++i) {
         const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
         const uint32_t w0 = word(program, offset, "fetch");
@@ -309,7 +329,12 @@ public:
             if (type == 2 || type == 3) {
                 emit_alu(output, w0, w1);
             } else if (type == 1) {
-                emit_export(output, w0, w1);
+                const uint32_t cf_inst = (w1 >> 23) & 0x7Fu;
+                if (cf_inst >= 0x20u && cf_inst <= 0x23u) {
+                    emit_stream_write(output, w0, w1, cf_inst - 0x20u);
+                } else {
+                    emit_export(output, w0, w1);
+                }
             } else {
                 const uint32_t opcode = (w1 >> 23) & 0x7Fu;
                 if (opcode == 0 || opcode == 0x0A || opcode == 0x13 ||
@@ -1090,9 +1115,9 @@ private:
                 auto found = std::find(fetch_blocks_.begin(),
                                        fetch_blocks_.end(), block);
                 if (found == fetch_blocks_.end()) {
-                    if (!fetch_blocks_.empty()) {
+                    if (fetch_blocks_.size() >= 3) {
                         throw std::runtime_error(
-                            "more than one Latte uniform-block fetch");
+                            "more than three Latte uniform-block fetches");
                     }
                     found = fetch_blocks_.insert(fetch_blocks_.end(), block);
                 }
@@ -1103,7 +1128,7 @@ private:
                 const uint32_t offset_vec = (w2 & 0xFFFFu) / 16u;
                 output << "  { vec4 f = fb" << fb << "[clamp(floatBitsToInt(R["
                        << src << "]." << kChannel[(w0 >> 24) & 3u] << ") + "
-                       << offset_vec << ", 0, " << (kLatteFetchBlockVectors - 1)
+                       << offset_vec << ", 0, fb" << fb << ".length() - 1"
                        << ")];\n";
                 output << "    if (execActive) {\n";
                 for (uint32_t i = 0; i < 4; ++i) {
@@ -1279,6 +1304,33 @@ private:
                << (resource & 3u) << "]);\n";
     }
 
+    // MEM_STREAM0..3_WRITE (stream-out / transform feedback), Cemu
+    // LatteDecompiler: array base = w0[0:12], source GPR = w0[15:21],
+    // array size - 1 = w1[0:11], component mask = w1[12:15]; component i of
+    // the GPR goes to dword (base + i) of this vertex's record in buffer
+    // `buffer`. Graphics translations omit the write (Cemu does the same when
+    // stream-out is off); the stream-out compute form stores it.
+    void emit_stream_write(std::ostringstream& output, uint32_t w0, uint32_t w1,
+                           uint32_t buffer) {
+        if (position_compute_) return;  // nxcull position slice: no stream-out records
+        stream_mask_ |= 1u << buffer;
+        if (!stream_compute_) {
+            return;
+        }
+        const uint32_t base = w0 & 0x1FFFu;
+        const uint32_t gpr = (w0 >> 15) & 0x7Fu;
+        const uint32_t array_size = (w1 & 0xFFFu) + 1u;
+        const uint32_t mask = (w1 >> 12) & 0xFu;
+        for (uint32_t i = 0; i < 4 && i < array_size; ++i) {
+            if ((mask & (1u << i)) == 0) {
+                continue;
+            }
+            output << "  soOut[soBase" << buffer << " + " << (base + i)
+                   << "u] = floatBitsToUint(R[" << gpr << "]."
+                   << kChannel[i] << ");\n";
+        }
+    }
+
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
         const uint32_t base0 = w0 & 0x1FFFu;
         const uint32_t type = (w0 >> 13) & 3u;
@@ -1305,6 +1357,18 @@ private:
         }
         value += ")";
         if (std::string{stage_} == "vertex") {
+            if (stream_compute_) {
+                // stream-out compute form: no rasteriser outputs. nxcull position slice: POS0
+                // x, y, w go to record words 0, 1, 2 (z is not used by the x/y plane test).
+                if (position_compute_ && type == 1 && base == 60) {
+                    const std::string reg = "R[" + std::to_string(gpr) + "]";
+                    const uint32_t comps[3] = {0, 1, 3};
+                    for (uint32_t k = 0; k < 3; ++k)
+                        output << "  soOut[soBase0 + " << k << "u] = floatBitsToUint("
+                               << selected(reg, (w1 >> (comps[k] * 3)) & 7u) << ");\n";
+                }
+                return;
+            }
             if (type == 1 && base == 60) {
                 output << "  gl_Position = " << value << ";\n";
             } else if (type == 1 && base >= 61 && base <= 63) {
@@ -1332,8 +1396,17 @@ private:
         }
     }
 
+public:
+    void set_stream_compute(bool on) { stream_compute_ = on; }
+    void set_position_compute(bool on) { position_compute_ = stream_compute_ = on; }
+    uint32_t stream_mask() const { return stream_mask_; }
+
+private:
     const char* stage_;
     std::span<const uint8_t> program_;
+    bool stream_compute_{};
+    bool position_compute_{};  // nxcull: the position slice form (stream_compute_ too)
+    uint32_t stream_mask_{};
     uint8_t color_slot_[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     uint32_t cube_mask_{};
     uint32_t cube_index_slots_{};
@@ -1350,6 +1423,15 @@ private:
 constexpr const char* kMulHiHelpers =
     "uint mulhi_u(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n"
     "int mulhi_i(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n";
+
+// nxublock step 1 NWIIU_NX_UBLOCK_BIND=1: the block-bound variant of a stage when it fits (ublock_glsl.h).
+void ublock_variant(LatteStage& stage, int set) {
+    if (!ublock::bind_requested()) return;
+    if (auto text = ublock::rewrite_glsl(stage.glsl, stage.uniform_blocks, stage.fetch_blocks, set)) {
+        stage.glsl = std::move(*text);
+        stage.ubind = true;
+    }
+}
 
 std::vector<uint32_t> compile(const std::string& source,
                               shaderc_shader_kind kind, const char* name) {
@@ -1529,19 +1611,29 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
 std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) {
     std::vector<LatteFetchRate> out;
     if (program.size() < 16) return out;
-    const uint32_t address = word(program, 0, "fetch");
     const uint32_t cf = word(program, 4, "fetch");
     if (((cf >> 23) & 0x7Fu) != 3) return out;
-    const uint32_t count = ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1;
-    for (uint32_t i = 0; i < count; ++i) {
-        const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
-        if (offset + 8 > program.size()) break;
-        const uint32_t w0 = word(program, offset, "fetch");
-        const uint32_t w1 = word(program, offset + 4, "fetch");
-        if ((w0 & 0x1Fu) != 1) break;
-        out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
+    for (const auto& [address, count] : fetch_clauses(program, latte_fetch_clauses_enabled())) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
+            if (offset + 8 > program.size()) return out;
+            const uint32_t w0 = word(program, offset, "fetch");
+            const uint32_t w1 = word(program, offset + 4, "fetch");
+            if ((w0 & 0x1Fu) != 1) return out;
+            out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
+        }
     }
     return out;
+}
+
+uint32_t latte_fetch_clause_count(std::span<const uint8_t> program) {
+    if (program.size() < 16) return 0;
+    if (((word(program, 4, "fetch") >> 23) & 0x7Fu) == 0x14u) return 0;  // RETURN only
+    try {
+        return static_cast<uint32_t>(fetch_clauses(program, true).size());
+    } catch (const std::exception&) {
+        return 1;
+    }
 }
 
 std::vector<LatteVertexInput> latte_vertex_inputs(
@@ -1619,7 +1711,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
            << std::max<size_t>(1, result.uniform_blocks.size())
            << "]; ";
     for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
-        vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+        vertex << "vec4 fb" << i << "[" << latte_fetch_block_vectors(result.fetch_blocks.size()) << "]; ";
     }
     // NWIIU_RASTER_STATE: last vector zm.x = 1 remaps Latte GL-style clip z
     // [-w,w] to SDL_GPU's [0,w] (0 when the guest set half-Z clip).
@@ -1687,8 +1779,143 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
     }
     vertex << "}\n";
     result.glsl = vertex.str();
+    ublock_variant(result, 1);
     result.spirv = compile(result.glsl, shaderc_glsl_vertex_shader, "Latte vertex");
     return result;
+}
+
+uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program) {
+    uint32_t mask = 0;
+    for (size_t cf = 0; cf + 8 <= vs_program.size(); cf += 8) {
+        const uint32_t w1 = word(vs_program, cf + 4, "vertex");
+        const uint32_t type = (w1 >> 28) & 3u;
+        const uint32_t opcode = (w1 >> 23) & 0x7Fu;
+        if (type == 1 && opcode >= 0x20u && opcode <= 0x23u) {
+            mask |= 1u << (opcode - 0x20u);
+        }
+        if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) ||
+            (opcode == 0x14 && type == 0)) {
+            break;
+        }
+    }
+    return mask;
+}
+
+namespace {
+LatteStreamOutProgram translate_compute_form(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv, bool position);
+}
+
+LatteStreamOutProgram translate_streamout_compute(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv) {
+    return translate_compute_form(vs_program, vs_regs, vertex_inputs, with_spirv, false);
+}
+
+LatteStreamOutProgram translate_position_slice(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs) {
+    return translate_compute_form(vs_program, vs_regs, vertex_inputs, false, true);
+}
+
+namespace {
+LatteStreamOutProgram translate_compute_form(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv, bool position) {
+    LatteStreamOutProgram result;
+    Emitter emitter("vertex", vs_program);
+    if (position) emitter.set_position_compute(true);
+    else emitter.set_stream_compute(true);
+    std::ostringstream body;
+    emitter.emit(body);
+    result.write_mask = position ? 1u : emitter.stream_mask();
+    result.sampler_slots = emitter.samplers();
+    result.uniform_blocks = emitter.uniform_blocks();
+    result.fetch_blocks = emitter.fetch_blocks();
+    if (!position && !result.sampler_slots.empty()) {
+        // Vertex texture fetches would need compute sampler bindings.
+        throw std::runtime_error("stream-out vertex shader samples textures");
+    }
+    std::ostringstream cs;
+    cs << "#version 450\n"
+          "layout(local_size_x=" << kLatteStreamOutGroup << ") in;\n"
+          "layout(std430, set=0, binding=0) readonly buffer SoIn { vec4 soIn[]; };\n"
+          "layout(std430, set=1, binding=0) buffer SoOut { uint soOut[]; };\n";
+    // Same block as the graphics VsRegs (set=1 there), so the renderer's
+    // vertex uniform words feed it unchanged (a trailing zm vector, if any,
+    // is simply not declared here).
+    cs << "layout(std140, set=2, binding=0) uniform VsRegs { vec4 c[256]; vec4 b["
+       << std::max<size_t>(1, result.uniform_blocks.size()) << "]; ";
+    for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
+        cs << "vec4 fb" << i << "[" << latte_fetch_block_vectors(result.fetch_blocks.size()) << "]; ";
+    }
+    cs << "};\n"
+          "layout(std140, set=2, binding=1) uniform SoParams { uvec4 so; uvec4 soBaseIn; "
+          "uvec4 soStride; };\n";
+    cs << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "")
+       << "void main() {\n"
+          "  uint gid = gl_GlobalInvocationID.x;\n"
+          "  if (gid >= so.x) return;\n"
+          "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
+          "  vec4 AR=vec4(0.0);\n"
+          "  bool execActive=true, predicateState=false; "
+          "bool execStack[" << latte_exec_stack_size(emitter.max_exec_depth())
+       << "]; int execStackIndex=0;\n"
+          "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
+          "  R[0] = vec4(intBitsToFloat(int(so.z + gid)), 0.0, 0.0, intBitsToFloat(0));\n";
+    for (uint32_t b = 0; b < 4; ++b) {
+        if ((result.write_mask & (1u << b)) != 0) {
+            cs << "  uint soBase" << b << " = soBaseIn[" << b << "] + gid * soStride["
+               << b << "];\n";
+        }
+    }
+    for (size_t k = 0; k < vertex_inputs.size(); ++k) {
+        const auto& value = vertex_inputs[k];
+        uint32_t gpr = value.semantic + 1;
+        if (vs_regs.size() > 17) {
+            const size_t semantic_count =
+                std::min<size_t>({vs_regs[16], 32, vs_regs.size() - 17});
+            bool found = false;
+            for (size_t index = 0; index < semantic_count; ++index) {
+                if ((vs_regs[17 + index] & 0xFFu) == value.semantic) {
+                    gpr = static_cast<uint32_t>(index + 1);
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                throw std::runtime_error("unmapped Latte vertex semantic " +
+                                         std::to_string(value.semantic));
+            }
+        }
+        const std::string name = "a" + std::to_string(value.semantic);
+        cs << "  vec4 " << name << " = soIn[gid * so.y + " << k << "u];\n";
+        cs << "  R[" << gpr << "] = vec4(";
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i != 0) {
+                cs << ", ";
+            }
+            // a component the input format does not have reads as the
+            // vertex fetch default (0, 0, 0, 1), like the graphics path
+            const uint32_t sel = value.dst_sel[i];
+            if (sel < 4 && sel >= components(value.data_format)) {
+                cs << (sel == 3 ? "1.0" : "0.0");
+            } else {
+                cs << selected(name, sel);
+            }
+        }
+        cs << ");\n";
+    }
+    cs << body.str() << "}\n";
+    result.glsl = cs.str();
+    if (with_spirv) result.spirv = latte_streamout_spirv(result.glsl);
+    return result;
+}
+}  // namespace
+
+std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl) {
+    return compile(glsl, shaderc_glsl_compute_shader, "Latte stream-out");
 }
 
 namespace {
@@ -1696,6 +1923,19 @@ std::atomic<int> g_kcache_rel_override{-1};
 }
 
 void latte_set_kcache_rel_for_test(int value) { g_kcache_rel_override = value; }
+
+namespace {
+std::atomic<int> g_fetch_clauses_override{-1};
+}
+void latte_set_fetch_clauses_for_test(int value) { g_fetch_clauses_override = value; }
+bool latte_fetch_clauses_enabled() {
+    static const bool env_on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_FETCH_CLAUSES");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int o = g_fetch_clauses_override.load();
+    return o >= 0 ? o != 0 : env_on;
+}
 
 bool latte_kcache_rel_enabled() {
     static const bool env_on = [] {
@@ -2193,7 +2433,7 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
              << std::max<size_t>(1, result.uniform_blocks.size())
              << "]; ";
     for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
-        fragment << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+        fragment << "vec4 fb" << i << "[" << latte_fetch_block_vectors(result.fetch_blocks.size()) << "]; ";
     }
     // pmvisual NWIIU_ALPHA_TEST: last vector `at` = (func+1 or 0 = off, ref).
     const bool alpha_test = latte_alpha_test_enabled();
@@ -2344,6 +2584,7 @@ float latte_shadow(vec4 d, vec2 px, float refZ, uint state) {
     }
     fragment << "}\n";
     result.glsl = latte_discard_fragdepth_declare(fragment.str());
+    ublock_variant(result, 3);
     result.spirv = compile(result.glsl, shaderc_glsl_fragment_shader, "Latte pixel");
     return result;
 }
@@ -2357,11 +2598,13 @@ LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
     result.vertex_uniform_blocks = std::move(vertex.uniform_blocks);
     result.vertex_fetch_blocks = std::move(vertex.fetch_blocks);
     result.vertex_glsl = std::move(vertex.glsl);
+    result.vertex_ubind = vertex.ubind;
     result.fragment_spirv = std::move(pixel.spirv);
     result.ps_sampler_slots = std::move(pixel.sampler_slots);
     result.fragment_uniform_blocks = std::move(pixel.uniform_blocks);
     result.fragment_fetch_blocks = std::move(pixel.fetch_blocks);
     result.fragment_glsl = std::move(pixel.glsl);
+    result.fragment_ubind = pixel.ubind;
     return result;
 }
 

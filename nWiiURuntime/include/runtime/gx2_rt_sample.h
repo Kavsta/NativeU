@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/key_less.h"
+
 #include <array>
 #include <cstdint>
 #include <span>
@@ -34,7 +36,7 @@ template<class Targets>
 auto rt_first_layer(const Targets& targets, Gx2RtKey base, uint32_t layers) {
     if (layers == 0 || layers > 2048) return targets.end();
     const auto it = targets.lower_bound(rt_face_key(base, 0));
-    if (it == targets.end() || it->first > rt_face_key(base, layers - 1))
+    if (it == targets.end() || KeyLess{}(rt_face_key(base, layers - 1), it->first))
         return targets.end();
     return it;
 }

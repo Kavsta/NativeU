@@ -52,6 +52,11 @@ struct Gx2RuntimeTestAccess {
     static uint32_t block(Gx2Runtime& gx2, uint32_t list) {
         return gx2.recorded_display_lists_.at(list).replay_address;
     }
+    static uint32_t capacity(Gx2Runtime& gx2, uint32_t list) {
+        return gx2.recorded_display_lists_.at(list).replay_capacity;
+    }
+    static void set_rerecord_orphan(Gx2Runtime& gx2, bool on) { gx2.rerecord_orphan_ = on; }
+    static uint64_t orphans(Gx2Runtime& gx2) { return gx2.stat_rerecord_orphans_; }
 };
 }
 
@@ -85,6 +90,7 @@ struct Fixture {
     std::vector<Gx2SurfaceOp> requests;
     bool lag{};             // true: the renderer has executed only `executed`
     uint64_t executed{};
+    bool wait_catches_up{};  // a wait advances `executed` to its ticket (blocking model)
 
     explicit Fixture(bool live) {
         const std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -112,6 +118,7 @@ struct Fixture {
                     } catch (...) {
                     }
                     waits.push_back({ticket, kind, submitted, std::move(bytes)});
+                    if (wait_catches_up) executed = std::max(executed, ticket);
                 },
                 [this](const Gx2SurfaceOp& op) {
                     requests.push_back(op);
@@ -235,6 +242,40 @@ void test_one_frame_in_flight() {
     test::require(f.waits.back().ticket == f.submitted, "frames 0 drains");
 }
 
+// gx2async NWIIU_DD_SWAP: with a swap fence installed (DD_FAST=3 only), the
+// swap calls it instead of draining through live_wait; DrawDone is untouched
+// (no DrawDone hook here: it still drains), and frames 1 ignores the hook.
+void test_dd_swap_hook() {
+    Fixture f(true);
+    auto& gx2 = f.runtime->gx2();
+    size_t swap_hook = 0;
+    uint64_t submitted_at_hook = 0;
+    gx2.set_render_live_dd_swap([&] { ++swap_hook; submitted_at_hook = f.submitted; });
+    test::require(gx2.render_live_dd_swap(), "hook installed");
+    const uint32_t size = f.record(kListA, 4);
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(swap_hook == 1 && f.count(rt::kFenceSwap) == 0,
+                  "swap goes through the DD-SWAP fence, no drain");
+    test::require(submitted_at_hook == 1 && f.events.back() == Gx2Event::swap_scan_buffers && f.submitted == 2,
+                  "hook runs before the swap event is queued");
+    f.issue(Call, {kListA, size});
+    f.issue(DrawDone, {});
+    test::require(f.count(rt::kFenceDrawDone) == 1 && f.waits.back().ticket == 3,
+                  "DrawDone without its own hook still drains");
+    f.issue(Swap, {});
+    test::require(swap_hook == 2 && f.count(rt::kFenceSwap) == 0, "second swap: hook again");
+    gx2.set_render_live_frames(1);
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(swap_hook == 2 && f.count(rt::kFenceSwap) == 1, "frames 1 keeps its own fence rule");
+    gx2.set_render_live_frames(0);
+    gx2.set_render_live_dd_swap({});
+    f.issue(Swap, {});
+    test::require(f.count(rt::kFenceSwap) == 2 && f.waits.back().ticket == f.submitted - 1,
+                  "hook removed: swap drains again");
+}
+
 // F4: a list re-recorded with different payload over its replay block waits
 // for the draws queued before the re-record, BEFORE the block is rewritten.
 void test_rerecord_barrier() {
@@ -262,6 +303,120 @@ void test_rerecord_barrier() {
                   "the replay then writes the new payload");
     f.issue(Call, {kListA, size});
     test::require(f.count(rt::kFenceListRerecord) == 1, "barrier is consumed once");
+}
+
+// nxrerec NWIIU_DL_RERECORD_ORPHAN=1: a list re-recorded while the renderer
+// is still behind its old block moves to a fresh block without a fence; the
+// old block keeps its bytes for the queued draws and is reused only after
+// they are executed. Renderer already past the barrier: same block (the wait
+// is then immediate). Off: unchanged F4 fence.
+void test_rerecord_orphan() {
+    using Access = Gx2RuntimeTestAccess;
+    for (const bool on : {false, true}) {
+        Fixture f(true);
+        auto& gx2 = f.runtime->gx2();
+        Access::set_rerecord_orphan(gx2, on);
+        f.fill(kData + 0x400, 0x40, 0x11110000);
+        uint32_t size = f.record(kListA, 4);
+        f.issue(Call, {kListA, size});
+        const uint32_t block_a = Access::block(gx2, kListA);
+        const auto old_payload = Access::payload(gx2, kListA);
+        f.lag = true;
+        f.executed = 0;  // the draw of A is still queued
+        f.fill(kData + 0x400, 0x40, 0x22220000);
+        size = f.record(kListA, 4);  // same size: F4 would reuse the block
+        f.issue(Call, {kListA, size});
+        test::require(gx2.state().uniforms.vertex()[0] == 0x22220000, "new payload replayed");
+        if (!on) {
+            test::require(f.count(rt::kFenceListRerecord) == 1 && Access::block(gx2, kListA) == block_a,
+                          "off: F4 fence, same block");
+            continue;
+        }
+        test::require(f.count(rt::kFenceListRerecord) == 0, "on: no rerecord fence while behind");
+        test::require(Access::orphans(gx2) == 1, "one orphan counted");
+        const uint32_t block_new = Access::block(gx2, kListA);
+        test::require(block_new != block_a, "re-recorded list moved to a fresh block");
+        std::vector<uint8_t> still(old_payload.size());
+        f.image.memory.read_bytes(block_a, still, 0);
+        test::require(still == old_payload, "old block keeps the bytes the queued draw reads");
+        test::require(Access::payload(gx2, kListA) != old_payload, "fresh block holds the new bytes");
+        // Another list of that size must not get the old block while the
+        // renderer is behind; it may once the queued draws are executed.
+        const uint32_t b = f.record(kListB, 4);
+        f.issue(Call, {kListB, b});
+        test::require(Access::block(gx2, kListB) != block_a, "old block quarantined while behind");
+        f.executed = f.submitted;
+        const uint32_t c = f.record(kListA + 0x800, 4);
+        f.issue(Call, {kListA + 0x800, c});
+        test::require(Access::block(gx2, kListA + 0x800) == block_a,
+                      "old block reusable after the renderer caught up");
+        // Caught up: a re-record keeps its block (no churn), wait is immediate.
+        f.fill(kData + 0x400, 0x40, 0x33330000);
+        size = f.record(kListA, 4);
+        f.executed = f.submitted;  // everything before the re-record is executed
+        f.issue(Call, {kListA, size});
+        test::require(Access::block(gx2, kListA) == block_new && Access::orphans(gx2) == 1,
+                      "renderer past the barrier: block reused, no orphan");
+        test::require(f.count(rt::kFenceListRerecord) == 1 &&
+                          f.waits.back().ticket <= f.executed, "that wait is already satisfied");
+        test::require(f.count(rt::kFenceBlockReuse) == 0, "no block-reuse fence either");
+    }
+}
+
+// nxrerec: random schedules of re-records / replays / renderer progress over
+// three lists. Invariant (both modes): bytes of a replay block that a queued,
+// not yet executed draw still reads are never changed. On: no rerecord fence
+// is ever issued while the renderer is behind the barrier.
+void test_rerecord_orphan_random() {
+    using Access = Gx2RuntimeTestAccess;
+    const std::array<uint32_t, 3> lists{kListA, kListA + 0x800, kListB};
+    for (const bool on : {false, true}) {
+        for (uint32_t seed = 1; seed <= 40; ++seed) {
+            Fixture f(true);
+            auto& gx2 = f.runtime->gx2();
+            Access::set_rerecord_orphan(gx2, on);
+            f.lag = true;
+            f.wait_catches_up = true;
+            uint32_t rng = seed * 2654435761u;
+            const auto next = [&] { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; };
+            struct Ref { uint32_t address, capacity; uint64_t ticket; std::vector<uint8_t> bytes; };
+            std::vector<Ref> refs;  // block contents each queued draw reads
+            std::array<uint32_t, 3> sizes{};
+            uint32_t fill_seed = 0x10000000;
+            for (int step = 0; step < 120; ++step) {
+                const uint32_t i = next() % 3;
+                const uint32_t op = next() % 8;
+                if (op < 3 || sizes[i] == 0) {
+                    fill_seed += 0x01000000;
+                    f.fill(kData + 0x400, 0x80, fill_seed);
+                    sizes[i] = f.record(lists[i], (next() % 2) ? 4 : 8);
+                } else if (op < 7) {
+                    const auto waits_before = f.count(rt::kFenceListRerecord);
+                    const uint64_t behind = f.executed;
+                    f.issue(Call, {lists[i], sizes[i]});
+                    if (on && f.count(rt::kFenceListRerecord) != waits_before)
+                        test::require(f.waits.back().ticket <= behind,
+                                      "on: a rerecord fence only when already satisfied");
+                    for (const auto& r : refs) {
+                        if (r.ticket <= f.executed) continue;
+                        std::vector<uint8_t> now(r.capacity);
+                        f.image.memory.read_bytes(r.address, now, 0);
+                        test::require(now == r.bytes, "in-flight block bytes never change");
+                    }
+                    const uint32_t cap = Access::capacity(gx2, lists[i]);
+                    if (cap != 0) {
+                        Ref r{Access::block(gx2, lists[i]), cap, f.submitted, {}};
+                        r.bytes.resize(cap);
+                        f.image.memory.read_bytes(r.address, r.bytes, 0);
+                        refs.push_back(std::move(r));
+                    }
+                } else {
+                    f.executed += (f.submitted - f.executed + 1) / 2;  // renderer progresses
+                }
+                std::erase_if(refs, [&](const Ref& r) { return r.ticket <= f.executed; });
+            }
+        }
+    }
 }
 
 // F5: a released replay block is quarantined until the commands submitted
@@ -552,7 +707,10 @@ int main() {
 #endif
     test_drawdone_and_swap();
     test_one_frame_in_flight();
+    test_dd_swap_hook();
     test_rerecord_barrier();
+    test_rerecord_orphan();
+    test_rerecord_orphan_random();
     test_block_quarantine();
     test_surface_request();
     test_surface_request_carries_fallback_args();

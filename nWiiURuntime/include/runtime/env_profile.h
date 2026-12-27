@@ -11,6 +11,8 @@
 //
 //   NWIIU_PROFILE=color-splash        correctness set (built in)
 //   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...) (built in)
+//   nativeu-fast / nativeu-threaded   shared speed sets for any title (built in, see
+//                                     shared_fast_vars); a title opts in with `base`
 //
 // Title profiles (wiiusplit 2026-12-08): every other profile is data in its
 // title config, read from NWIIU_TITLE_CONFIG=<configs/<title>.toml> (the
@@ -20,8 +22,9 @@
 //   base = "wwhd"                  # optional: that profile's rows first
 //   NWIIU_GMEM_FAST = "1"          # one quoted value per variable
 //
-// `base` names a profile in the same file or a built-in one; a row of the
-// section replaces the base row of the same variable. Built-in names are never
+// `base` names a profile in the same file or a built-in one, or a comma list
+// of them applied in order (`base = "yoshi, nativeu-fast"`: later bases and
+// then the section's own rows replace earlier rows of the same variable). Built-in names are never
 // read from a file. A malformed section exports nothing (fail closed) and
 // `describe()` says why. Wind Waker HD's `wwhd` / `wwhd-fast` are in
 // configs/wwhd-eu-v0.toml; Twilight Princess HD's `tphd` is on its game branch.
@@ -38,12 +41,80 @@ namespace nwii::runtime::envprofile {
 
 using Vars = std::vector<std::pair<std::string, std::string>>;
 
-inline bool is_builtin(std::string_view name) {
-    return name == "color-splash" || name == "color-splash-fast";
+inline bool is_shared_fast(std::string_view name) {
+    return name == "nativeu-fast" || name == "nativeu-threaded";
 }
 
-// The built-in (Color Splash) rows; empty for any other name.
+inline bool is_builtin(std::string_view name) {
+    return name == "color-splash" || name == "color-splash-fast" || is_shared_fast(name);
+}
+
+// wp6 2026-12-20: the shared NativeU speed sets. Only speed rows: no shader-key
+// salts (RASTER_STATE, RT_FORMATS, MUL_NONIEEE, FETCH4, ...), no correctness
+// gates, no pacing/FPS rows; those stay per title. Every row is env-overridable
+// (=0) and a title's own rows win over them. Nothing changes for a title until
+// its config names one of them in `base` (validated per title).
+//   nativeu-fast      = the speed subset of the generic --wiiu-fast launcher
+//                       (tools/native_build.py FAST_DEFAULTS, parity test in
+//                       tools/test_native_build.py) + the rows every validated
+//                       NativeU title needed on Metal: SHADER_OPTIMIZE (WWHD
+//                       22.9 -> 30 fps, TPHD 7.7 -> 30 fps, PM launcher),
+//                       SHADER_LIST / SHADER_OPT_CACHE (no-op without a list),
+//                       MSL_SCALAR_REGS + TEX_SIG_FAST (generic launcher, PM fast).
+//                       NATIVE_CHAIN=2 / BLOCK_CHAIN need a chained runner
+//                       ([generator] chain_blocks); on a plain runner they act as
+//                       =1 / nothing.
+//   nativeu-threaded  = the launcher's NWIIU_THREADED_FAST preset (Splatoon
+//                       tutorial 37.8 -> 55.8-59.3 fps; WWHD-fast, PM-fast use the
+//                       same render-thread rows).
+inline Vars shared_fast_vars(std::string_view name) {
+    Vars v;
+    if (name == "nativeu-fast") {
+        // BEGIN nativeu-fast launcher rows (keep in step with FAST_DEFAULTS)
+        for (const char* k :
+             {"BLOCK_CHAIN", "LEAN_IMPORT", "GMEM_FAST", "CORE_BUDGET", "VTX_RANGE", "VTX_CACHE",
+              "VTX_CACHE_FAST", "SYNTH_FAST", "PREP_DRAW", "PREP_INDEX_HASH", "TEX_FAST_DECODE",
+              "SHADER_MEMO", "SHADER_CONTENT_MEMO", "SCAN_COPY_TABLE", "SCAN_ASYNC", "SCAN_COPY_FAST",
+              "GX2_LEAN", "DL_ARENA_FAST", "TEX_COMP_FAST", "TEX_UPLOAD_BATCH", "TEX_PRELOAD",
+              "FS_READ_BULK", "MEMCPY_FAST", "SHADER_PREWARM"}) {
+            v.emplace_back(std::string("NWIIU_") + k, "1");
+        }
+        v.emplace_back("NWIIU_NATIVE_CHAIN", "2");
+        v.emplace_back("NWIIU_GPU_BATCH", "2");
+        v.emplace_back("NWIIU_BATCH_FLUSH", "128");
+        v.emplace_back("NWIIU_TEX_PRELOAD_MB", "8");
+        v.emplace_back("NWIIU_TEX_PRELOAD_THREADS", "4");
+        v.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
+        // END nativeu-fast launcher rows
+        v.emplace_back("NWIIU_SHADER_OPTIMIZE", "1");
+        v.emplace_back("NWIIU_SHADER_LIST", "1");
+        v.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+        v.emplace_back("NWIIU_MSL_SCALAR_REGS", "1");
+        v.emplace_back("NWIIU_TEX_SIG_FAST", "1");
+    } else if (name == "nativeu-threaded") {
+        // BEGIN nativeu-threaded launcher rows (keep in step with THREADED_FAST_DEFAULTS)
+        v.emplace_back("NWIIU_HOST_THREADS", "0");
+        v.emplace_back("NWIIU_RENDER_THREAD", "1");
+        v.emplace_back("NWIIU_RENDER_THREAD_SNAP", "2");
+        v.emplace_back("NWIIU_RENDER_THREAD_RING", "2048");
+        v.emplace_back("NWIIU_RENDER_THREAD_SURF_ASYNC", "2");
+        v.emplace_back("NWIIU_RENDER_THREAD_YIELD", "1");
+        v.emplace_back("NWIIU_PREP_INDEX_VIEW", "1");
+        v.emplace_back("NWIIU_SPLIT_IDLE_SLEEP", "1");
+        v.emplace_back("NWIIU_METAL_PARALLEL_STAGES", "1");
+        v.emplace_back("NWIIU_RESIDENT_GEOMETRY", "1");
+        v.emplace_back("NWIIU_RESIDENT_SLAB", "1");
+        v.emplace_back("NWIIU_SCAN_ASYNC", "4");
+        // END nativeu-threaded launcher rows
+    }
+    return v;
+}
+
+// The built-in rows (Color Splash, shared speed sets); empty for any other name.
 inline Vars builtin_profile_vars(std::string_view name) {
+    if (is_shared_fast(name)) {
+        return shared_fast_vars(name);
+    }
     Vars v;
     const bool fast = name == "color-splash-fast";
     if (name != "color-splash" && !fast) {
@@ -304,7 +375,8 @@ inline bool env_name(std::string_view k) {
 }
 
 struct Section {
-    std::string name, base;
+    std::string name;
+    std::vector<std::string> bases;  // `base = "a, b"`: applied in order
     Vars rows;
 };
 
@@ -356,9 +428,17 @@ inline std::vector<Section> parse_sections(std::string_view text, std::string& e
         }
         const std::string v = val.substr(1, val.size() - 2);
         if (key == "base") {
-            if (!cur->base.empty()) return fail("base set twice");
-            if (!bare_key(v)) return fail("bad base '" + v + "'");
-            cur->base = v;
+            if (!cur->bases.empty()) return fail("base set twice");
+            size_t at = 0;
+            while (true) {
+                const size_t comma = v.find(',', at);
+                const std::string one = trim(std::string_view(v).substr(
+                    at, comma == std::string::npos ? std::string::npos : comma - at));
+                if (!bare_key(one)) return fail("bad base '" + v + "'");
+                cur->bases.push_back(one);
+                if (comma == std::string::npos) break;
+                at = comma + 1;
+            }
             continue;
         }
         if (!env_name(key)) return fail("'" + key + "' is not an environment variable name");
@@ -387,19 +467,26 @@ inline TitleProfile resolve(const std::vector<Section>& sections, std::string_vi
         r.error = "base chain deeper than 8 (a cycle?) at '" + std::string(name) + "'";
         return r;
     }
-    if (!sec->base.empty()) {
-        TitleProfile b = resolve(sections, sec->base, depth + 1);
-        if (!b.error.empty()) { r.error = b.error; return r; }
-        if (!b.found) { r.error = "base '" + sec->base + "' of '" + sec->name + "' not found"; return r; }
-        r.vars = std::move(b.vars);
-    }
-    for (const auto& [k, v] : sec->rows) {
-        bool replaced = false;
-        for (auto& [bk, bv] : r.vars) {
-            if (bk == k) { bv = v; replaced = true; }
+    auto overlay = [&r](const Vars& rows) {
+        for (const auto& [k, v] : rows) {
+            bool replaced = false;
+            for (auto& [bk, bv] : r.vars) {
+                if (bk == k) { bv = v; replaced = true; }
+            }
+            if (!replaced) r.vars.emplace_back(k, v);
         }
-        if (!replaced) r.vars.emplace_back(k, v);
+    };
+    for (const auto& base : sec->bases) {
+        TitleProfile b = resolve(sections, base, depth + 1);
+        if (!b.error.empty()) { r.error = b.error; r.vars.clear(); return r; }
+        if (!b.found) {
+            r.error = "base '" + base + "' of '" + sec->name + "' not found";
+            r.vars.clear();
+            return r;
+        }
+        overlay(b.vars);
     }
+    overlay(sec->rows);
     return r;
 }
 

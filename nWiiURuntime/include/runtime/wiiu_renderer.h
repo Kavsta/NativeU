@@ -1,10 +1,34 @@
 #pragma once
+#include "runtime/window_title.h"
+#include "runtime/dynres.h"
+#include "runtime/feat_registry.h"
+#include "runtime/nxpak.h"
+#include "runtime/thread_cpu.h"
+#include "runtime/key_less.h"
+#include "runtime/render_bound.h"
+#include "runtime/disk_memo.h"
+#include "runtime/cap_census.h"
+#include "runtime/draw_packet.h"
+#include "runtime/guest_cores.h"
+#include "runtime/thread_role.h"
+#include "runtime/render_arena.h"
+#include "runtime/alloc_line_hook.h"
+#include "runtime/pad_script.h"
+#include "runtime/savestate.h"
+#include "runtime/window_placement.h"
+#include "runtime/audio_out.h"
+#include "runtime/audio_pace.h"
 #include "runtime/frame_timeline.h"
+#include "runtime/dock_icon.h"
 
 #include "runtime/frame_log.h"
+#include "runtime/draw_input_extra.h"
+#include "runtime/gpu_written.h"
 #include "runtime/native_movie.h"
 #include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
+#include "runtime/hinted_map.h"
+#include "runtime/render_diet.h"
 #include "runtime/env_parse.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
@@ -22,7 +46,25 @@
 #include "runtime/latte_tiling.h"
 #include "runtime/latte_rgba8.h"
 #include "runtime/draw_census.h"
+#include "runtime/draw_cull.h"
 #include "runtime/frame_cost.h"
+#include "runtime/cp_prof.h"
+#include "runtime/draw_direct.h"
+#include "runtime/render_resolve_profile.h"
+#include "runtime/render_resolve.h"
+#include "runtime/draw_delta.h"
+#include "runtime/draw_delta_tex.h"
+#include "runtime/draw_delta_state.h"
+#include "runtime/ublock_bind.h"
+#include "runtime/nx_alpha_fold.h"
+#include "runtime/so_batch.h"
+#include "runtime/so_cpu.h"
+#include "runtime/so_spirv.h"
+#include "runtime/dd_fast.h"
+#include "runtime/so_guest.h"
+#include "runtime/memory_watch.h"
+#include "runtime/uniform_direct.h"
+#include "runtime/draw_memo.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
@@ -38,13 +80,21 @@
 #include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/special_state.h"
 #include "runtime/gx2_texture_extent.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/tex_preload.h"
+#include "runtime/boot_image_title.h"
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
+#include "runtime/present_hold.h"
+#include "runtime/frame_spike.h"
+#include "runtime/load_block.h"
+#include "runtime/inline_why.h"
+#include "runtime/translate_dedupe.h"
 #include "runtime/res_scale.h"
+#include "runtime/rt_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/sdl_gamepad_display.h"
@@ -55,14 +105,23 @@
 #include "runtime/gx2_stream_pool.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/spirv_lease.h"
+#include "runtime/tex_budget.h"
+#include "runtime/mem_budget.h"
 #include "runtime/first_launch.h"
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wiiu_gpu.h"
 #include "runtime/async_render.h"
+#include "runtime/snap_span.h"
 #include "runtime/render_thread.h"
 #include "runtime/snap_plan.h"
+#include "runtime/snap_targets.h"
+#if defined(NWIIU_PLATFORM_SWITCH)
+#include "nx/live_read.h"  // nxlive NWIIU_NX_LIVE_READ
+#endif
+#include "runtime/live_words.h"  // nxlive49 LIVE words (render domain, applied at swap; inert off the Switch)
 
 #include <thread>
 #include <exception>
@@ -75,6 +134,7 @@
 #if defined(__APPLE__)
 #include <mach/mach_time.h>
 #endif
+#include "runtime/nx_count.h"
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -112,8 +172,15 @@ namespace nwii::runtime {
 
 class WiiURenderer {
 public:
+    // best5: guest (GX2) swaps so far; runtime cards (prewarm/boot) are not counted. Any thread.
+    uint64_t guest_swaps() const { return guest_swaps_pub_.load(std::memory_order_relaxed); }
+
     WiiURenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
+        diet_setup();  // nxrdiet
+#if defined(__APPLE__) && !defined(NWIIU_PLATFORM_SWITCH)
+        membudget::start_host_governor();  // nxmembudget NWIIU_MEMBUDGET (off by default; no-op then)
+#endif
         SDL_WindowFlags launch_flags = SDL_WINDOW_RESIZABLE;
 #if defined(__APPLE__)
         const auto* desktop_setting = NWII_CACHED_GETENV("NWIIU_DESKTOP_ONLY");
@@ -128,7 +195,8 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
+        nwii_set_dock_icon_from_env();
+        window_ = SDL_CreateWindow(::nwii::runtime::window_title_or_default(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE")), 1280, 720,
                                    launch_flags |
                                        // pm-mfx2 NWIIU_WINDOW_HIDPI (default on): real
                                        // pixels on Retina for the card and the present
@@ -147,6 +215,8 @@ public:
             throw std::runtime_error("Desktop-only presentation unavailable");
         }
 #endif
+        // NWIIU_WINDOW_SCREEN/PERCENT/FULLSCREEN/TOP (window_placement.h).
+        window_placement::apply_from_env(window_, 1280, 720);
         play_activity_.begin();
         const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
@@ -211,6 +281,61 @@ public:
             SDL_Quit();
             fail("SDL audio");
         }
+        // wp12: device-side underrun accounting + the optional jitter cushion
+        // (NWIIU_AUDIO_STATS / NWIIU_AUDIO_CUSHION_MS; both off = no callback).
+        audio_stats_ = NWII_CACHED_GETENV("NWIIU_AUDIO_STATS") != nullptr;
+        if (audio_stats_ || audio_meter_.cushion_bytes() != 0) {
+            SDL_SetAudioStreamGetCallback(
+                audio_,
+                [](void* meter, SDL_AudioStream*, int additional, int total) {
+                    static_cast<audioout::Meter*>(meter)->on_pull(additional, total);
+                },
+                &audio_meter_);
+        }
+        {
+            // nxbest3 NWIIU_AX_SILENT=1: AX voices advance, nothing is mixed (see CafeRuntime::set_audio_silent).
+            // On the Switch NWIIU_MUTE=1 implies it (NWIIU_AX_SILENT=0 overrides); elsewhere only the explicit word.
+#if defined(NWIIU_PLATFORM_SWITCH)
+            const char* mute_word = NWII_CACHED_GETENV("NWIIU_MUTE");
+#else
+            const char* mute_word = nullptr;
+#endif
+            const bool silent = CafeRuntime::audio_silent_from_env(NWII_CACHED_GETENV("NWIIU_AX_SILENT"), mute_word);
+            cafe_.set_audio_silent(silent);
+            if (silent) std::fprintf(stderr, "AX-SILENT on: voices advance, no mix/aux/final-mix/capture\n");
+        }
+        {   // nxaudio4 NWIIU_AUDIO_DIRECT=1 (with DEVICE_CLOCK=1): AX service points between swaps (audio_pace.h, Direct)
+            const audiopace::Config pace = audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"), nullptr, nullptr);
+            audio_direct_cfg_ = audiopace::parse_direct(
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT"), NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_PERIOD_MS"),
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_CAP"), NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_FLOOR_MS"),
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_LOAD_MS"));
+            {   // nxaudio5: with the pump's transition fade / stall loop a load-length gap is a transition, not a
+                // reason to hold ~800 ms of latency: gaps count at most 250 ms unless NWIIU_AUDIO_DIRECT_GAP_CAP_MS says
+                const char* gc = NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_GAP_CAP_MS");
+                const char* tf = NWII_CACHED_GETENV("NWIIU_AUDIO_TRANSITION_FADE");
+                const char* sl = NWII_CACHED_GETENV("NWIIU_AUDIO_STALL_LOOP");
+                const bool trans = (tf != nullptr && tf[0] == '1') || (sl != nullptr && sl[0] == '1');
+                audiopace::parse_direct_gap_cap(audio_direct_cfg_, gc != nullptr ? gc : trans ? "250" : nullptr);
+            }
+            audio_direct_ = audio_direct_cfg_.on && pace.on && !cafe_.audio_silent() && audio_ != nullptr;
+            if (audio_direct_) {
+                cafe_.set_audio_point([](void* self, uint64_t now) {
+                    static_cast<WiiURenderer*>(self)->service_audio_direct(now);
+                }, this, audio_direct_cfg_.period_ns);
+                const char* slow = NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_SLOW");
+                std::fprintf(stderr, "nxaudio4: AUDIO-DIRECT on period_ms=%llu cap=%u floor_ms=%u load_ms=%u gap_cap_ms=%llu"
+                             " point=cafe0-worker+swap guard=owed<cap slow=%s\n",
+                             static_cast<unsigned long long>(audio_direct_cfg_.period_ns / 1'000'000ull),
+                             audio_direct_cfg_.cap_frames, audio_direct_cfg_.floor_samples / 48,
+                             audio_direct_cfg_.load_floor_samples / 48,
+                             static_cast<unsigned long long>(audio_direct_cfg_.gap_cap_ns / 1'000'000ull),
+                             audiopace::parse_guard(slow).slow_on ? "on" : "off");
+            } else if (audio_direct_cfg_.on) {  // nxaudiodirect: say why the word did nothing
+                std::fprintf(stderr, "nxaudio4: AUDIO-DIRECT requested but off (needs NWIIU_AUDIO_DEVICE_CLOCK=1: %d,"
+                             " silent=%d, stream=%d)\n", pace.on ? 1 : 0, cafe_.audio_silent() ? 1 : 0, audio_ != nullptr ? 1 : 0);
+            }
+        }
         if (!gpu_) gpu_ = std::make_unique<WiiUGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
@@ -225,6 +350,11 @@ public:
 #endif
         run_startup_prewarm();
         input_controls_.initialize();
+        // nu-pad: the gamepad is sampled on its own thread, the guest reads the
+        // latest state lock-free (NWIIU_PAD_THREAD=0 = sample on this thread).
+        cafe_.set_fast_pad(input_controls_.fast_latch());
+        cafe_.set_fast_pad_downs(input_controls_.fast_downs());  // nxinput (NWIIU_PAD_MIN_READS)
+        cafe_.set_fast_pad_down_counts(input_controls_.fast_down_counts());  // nxlatch (NWIIU_PAD_LATCH_FRAMES)
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
@@ -244,6 +374,71 @@ public:
                          "ASYNC-RENDER on: ring, <= %u frames in flight\n",
                          async_frames_);
         }
+        // nxgen (write_gen.h) NWIIU_NX_GEN / NWIIU_NX_GEN_VERIFY (default off):
+        // write generations per guest page; unchanged ranges are neither
+        // copied (guest side, retained store) nor re-hashed (render side).
+        gen_cfg_ = wgen::config_from_env();
+        // nxrendergrow NWIIU_NX_RENDER_BOUND=1|verify (default off, render_bound.h).
+        if (rbound::mode() != rbound::Mode::Off) {
+            stream_cache_.set_dynamic_bound(rbound::kDynamicCap, rbound::mode() == rbound::Mode::Verify);
+            std::fprintf(stderr, "nxrbound: mode=%s dyn_cap=%zu stale_cap=%zu sweep_frames=%u\n",
+                         rbound::name(rbound::mode()), rbound::kDynamicCap, rbound::kStaleCountCap,
+                         rbound::kSweepFrames);
+        }
+        // nxscanmemo NWIIU_NX_SCAN_MEMO=2 (default off): 2-way index scan memo (write_gen.h).
+        if (const char* m = std::getenv("NWIIU_NX_SCAN_MEMO"); m != nullptr && m[0] == '2' && m[1] == '\0') {
+            gen_scan_memo_.set_two_way(true);
+            std::fprintf(stderr, "nxscanmemo: NWIIU_NX_SCAN_MEMO=2 (4096 sets x 2 ways)%s\n",
+                         gen_cfg_.on() ? "" : " - needs NWIIU_NX_GEN, unused");
+        }
+        if (const char* f = std::getenv("NWIIU_NX_SCAN_MEMO_FAULT"); f != nullptr && std::strcmp(f, "nogen") == 0)
+            gen_scan_memo_.ignore_gen_for_test();
+        // nxF3a NWIIU_NX_SHADER_BULK=1 (default off): descriptor and fetch
+        // program compares on live spans instead of word reads.
+        nx_shader_bulk_ = envparse::flag(NWII_CACHED_GETENV("NWIIU_NX_SHADER_BULK"));
+        shader_memo_.set_bulk(nx_shader_bulk_, gen_cfg_.verify, &gen_render_);
+        if (gen_cfg_.on()) {
+            gen_map_ = wgen::activate();
+            gen_map_->set_inval_policy(gen_cfg_.inval);  // nxgen2 NWIIU_NX_GEN_INVAL
+            if (gen_cfg_.has(wgen::kSpan))
+                stream_cache_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
+            gen_tex_on_ = gen_cfg_.has(wgen::kTexture);
+            if (wgen::parse_flag(std::getenv("NWIIU_NX_GEN_WHO"))) gen_map_->enable_who();  // nxL1 diag
+            if (gen_cfg_.has(wgen::kShader))  // nxL1: only with NWIIU_SHADER_MEMO (resolve is its only caller)
+                shader_memo_.set_gen(gen_map_, gen_cfg_.fast, gen_cfg_.verify, &gen_render_);
+            char kinds[96] = "";
+            for (uint32_t k = wgen::kUblock; k < wgen::kKinds; ++k) {
+                if ((gen_cfg_.kinds & (1u << k)) == 0) continue;
+                if (kinds[0] != '\0') std::strncat(kinds, ",", sizeof kinds - std::strlen(kinds) - 1);
+                std::strncat(kinds, wgen::kKindNames[k], sizeof kinds - std::strlen(kinds) - 1);
+            }
+            std::fprintf(stderr, "nxgen: on mode=%s kinds=%s inval=%s stats=%s\n",
+                         gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify", kinds,
+                         wgen::kInvalPolicyNames[static_cast<int>(gen_cfg_.inval)],
+                         gen_map_->stats_atomic() ? "atomic" : "per-thread");  // nxcapdiet
+        }
+        // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
+        if (pkt_mode_ != drawpkt::Mode::off) {
+            pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
+            pkt_table_.set_recycle(rarena_on_);  // nxdrawalloc: swept packets keep their buffers
+            std::fprintf(stderr, "drawpkt: mode=%s cap=%zu tex=on pipe=on shader=%s geom=%s\n",
+                         drawpkt::mode_name(pkt_mode_), pkt_table_.capacity(),
+                         shader_memo_.handle_mode() ? "on"
+                                                    : "idle (needs NWIIU_SHADER_MEMO + NX_GEN kind shader + "
+                                                      "NX_SHADER_BULK, no NX_GEN_VERIFY)",
+                         pkt_geom_mode() ? (prep_draw_mode_ == prepdraw::Mode::Reuse ||
+                                                    prep_draw_mode_ == prepdraw::Mode::Verify
+                                                ? "on"
+                                                : "idle (needs NWIIU_PREP_DRAW=1|verify)")
+                                         : "idle (needs NX_GEN kind span, fast, no NX_GEN_VERIFY, VTX_CACHE_FAST)");
+            std::fprintf(stderr, "nxtexkey: NWIIU_NX_TEX_BYTEKEY=%s (tex slot keyed on descriptor bytes%s)\n",
+                         drawpkt::bytekey_name(pkt_bytekey_),
+                         pkt_bytekey_ == drawpkt::ByteKey::off
+                             ? ""
+                             : depth_fix_on_ ? " + sampled depth" : "; sampled depth idle (needs NWIIU_DEPTH_SAMPLE_FIX)");
+            std::fprintf(stderr, "pktstable: site=%s shader=%s\n", (pkt_stable_ & drawpkt::kStableSite) ? "on" : "off",
+                         (pkt_stable_ & drawpkt::kStableShader) ? "on" : "off");
+        }
         // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
         // render thread (render_thread.h). The guest thread queues events
         // without snapshots; this (SDL main) thread reads guest memory when
@@ -251,10 +446,12 @@ public:
         if (const auto mode = rthread::parse_mode(
                 NWII_CACHED_GETENV("NWIIU_RENDER_THREAD"));
             mode != rthread::Mode::off) {
-            const char* host = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+            // multicore: the parallel scheduler from NWIIU_GUEST_CORES=2|3 keeps the live render thread (GX2
+            // handlers run under the HLE gate, so the ring still has one producer at a time); the legacy
+            // NWIIU_HOST_THREADS word keeps its old rule.
             if (async_) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: NWIIU_ASYNC_RENDER is set\n");
-            } else if (host != nullptr && std::atoi(host) != 0) {
+            } else if (!guestcores::render_thread_allowed()) {
                 std::fprintf(stderr, "RENDER-THREAD ignored: needs NWIIU_HOST_THREADS=0\n");
             } else {
                 async_ = true;
@@ -269,6 +466,53 @@ public:
                 // only makes the guest wait for one slot (back pressure).
                 live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
                     rthread::parse_ring_slots(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_RING")));
+                // nxrender R1b: a full ring wakes the guest at half-empty (default off).
+                live_ring_->set_refill(rthread::parse_refill(
+                    NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_REFILL"), live_ring_->capacity()));
+                if (live_ring_->refill() > 1)
+                    std::fprintf(stderr, "RENDER-THREAD ring=%zu refill=%zu\n", live_ring_->capacity(),
+                                 live_ring_->refill());
+                // nxresolve0: S1 / S2 counters only (render_resolve_profile.h)
+                if (resolveprof::parse_profile(std::getenv("NWIIU_NX_RESOLVE_AHEAD"))) {
+                    resolve_prof_ = std::make_unique<resolveprof::Profile>();
+                    std::fprintf(stderr, "nxresolve: mode=profile (counters only, no helper thread)\n");
+                }
+                // nxresolve1: =1|verify starts the helper at the first live_service (ra_start: refusals there)
+                ra_mode_ = resolve::parse_mode(std::getenv("NWIIU_NX_RESOLVE_AHEAD"));
+                ra_pending_ = ra_mode_ != resolve::Mode::off;
+                if (const char* v = std::getenv("NWIIU_NX_RESOLVE_S2"); !ra_pending_ && v != nullptr && v[0] != '\0' &&
+                                                                        std::strcmp(v, "0") != 0) {
+                    std::fprintf(stderr, "nxs2: NWIIU_NX_RESOLVE_S2=%s refused (needs NWIIU_NX_RESOLVE_AHEAD=1|verify), "
+                                         "word off\n", v);
+                    feat::ignore("NWIIU_NX_RESOLVE_S2", "needs NWIIU_NX_RESOLVE_AHEAD=1|verify");  // featlog
+                }
+                // nxdelta step 0: delta-draw counters only (draw_delta.h)
+                if (const auto dm = drawdelta::parse(std::getenv("NWIIU_NX_DRAW_DELTA")); dm != drawdelta::Mode::off) {
+                    delta_prof_ = std::make_unique<drawdelta::Profile>(dm);
+                    std::fprintf(stderr, "nxdelta: mode=%s (counters only, state_bytes=%u)\n",
+                                 dm == drawdelta::Mode::verify ? "verify" : "profile",
+                                 static_cast<unsigned>(sizeof(Gx2State)));
+                }
+                // nxdelta1: state copy of dirty chunks (draw_delta_state.h); refused with readers of queued slots
+                if (const auto sm = dstate::parse(std::getenv("NWIIU_NX_DRAW_DELTA_STATE")); sm != dstate::Mode::off) {
+                    const char* why = ra_mode_ != resolve::Mode::off ? "NWIIU_NX_RESOLVE_AHEAD reads queued slots"
+                                      : so_hoist_depth_ != 0      ? "NWIIU_SO_HOIST reads queued slots"
+                                                                  : nullptr;
+                    if (why != nullptr) {
+                        std::fprintf(stderr, "nxdelta1: NWIIU_NX_DRAW_DELTA_STATE=%s refused (%s), word off\n",
+                                     dstate::mode_name(sm), why);
+                        feat::ignore("NWIIU_NX_DRAW_DELTA_STATE", why);  // featlog
+                    } else {
+                        dstate_mode_ = sm;
+                        dstate_fault_ = dstate::parse_fault(std::getenv("NWIIU_NX_DRAW_DELTA_STATE_FAULT"));
+                        dstate_enc_ = std::make_unique<dstate::StateEncoder>(dstate::state_plan());
+                        dstate_shadow_ = std::make_unique<Gx2State>();
+                        std::fprintf(stderr, "nxdelta1: NWIIU_NX_DRAW_DELTA_STATE=%s (state_bytes=%u chunks=%u%s)\n",
+                                     dstate::mode_name(sm), static_cast<unsigned>(sizeof(Gx2State)),
+                                     static_cast<unsigned>(dstate::StatePlan::kChunks),
+                                     dstate_fault_ ? " TEST FAULT dropchunk" : "");
+                    }
+                }
                 gx2_.set_async_render(
                     [this](int timeout_us) { live_service(timeout_us); },
                     [this] { live_ring_->interrupt(); });
@@ -293,6 +537,8 @@ public:
                 // (default off).
                 // stage 2d (=2): only the bytes the shaders read (snap_plan.h).
                 live_snap_level_ = rthread::parse_snap(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP"));
+                if (const char* ff = NWII_CACHED_GETENV("NWIIU_SNAP_FLIP_FULL"))
+                    live_snap_flip_full_ = static_cast<uint32_t>(std::strtoul(ff, nullptr, 10));
                 // level 2 is only correct with by-value draw inputs
                 if (const uint32_t level = rthread::effective_surf_async(
                         live_surf_async_, live_snap_level_, live_serial_);
@@ -321,17 +567,121 @@ public:
                     const char* dedup = NWII_CACHED_GETENV("NWIIU_SNAP_UNIQUE_TEXTURES");
                     unique_textures_ = !desc_on && dedup && std::string_view(dedup) == "1";
                     constexpr uint32_t kDescSlots = 16384;
-                    live_snap_ = std::make_unique<rthread::SnapArena>(
-                        mb << 20, desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0);
+                    // nxgen (write_gen.h): retained copies after the descriptor slots
+                    const size_t desc_bytes = desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0;
+                    const bool gen_store_on = gen_cfg_.on() &&
+                        (gen_cfg_.kinds & (wgen::bit(wgen::kUblock) | wgen::bit(wgen::kIndex) |
+                                           wgen::bit(wgen::kVertex))) != 0;
+                    const size_t gen_bytes = gen_store_on ? size_t{gen_cfg_.store_mb} << 20 : 0;
+                    // NWIIU_NX_SNAP_TARGETS=1|verify (snap_targets.h): own slots after the retained copies
+                    const char* targets = std::getenv("NWIIU_NX_SNAP_TARGETS");
+                    const int targets_mode = targets == nullptr ? 0 : std::string_view(targets) == "1" ? 1
+                                             : std::string_view(targets) == "verify" ? 2 : 0;
+                    const size_t target_bytes =
+                        targets_mode ? rthread::DescCache::storage_bytes(SnapTargets::kSlots) : 0;
+                    size_t arena_mb = mb;
+                    if (gen_store_on && gen_cfg_.fast &&
+                        NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB") == nullptr)
+                        arena_mb = std::max<size_t>(16, mb > gen_cfg_.store_mb ? mb - gen_cfg_.store_mb : 16);
+                    live_snap_ = std::make_unique<rthread::SnapArena>(arena_mb << 20, desc_bytes + gen_bytes + target_bytes);
+                    if (targets_mode) {
+                        snap_targets_ = std::make_unique<SnapTargets>(
+                            live_snap_->extra() + desc_bytes + gen_bytes,
+                            live_snap_->extra_offset() + desc_bytes + gen_bytes);
+                        snap_targets_verify_ = targets_mode == 2;
+                        std::fprintf(stderr, "snap-targets: mode=%s\n", targets_mode == 2 ? "verify" : "1");
+                    }
                     if (desc_on)
                         live_desc_ = std::make_unique<rthread::DescCache>(
                             live_snap_->extra(), live_snap_->extra_offset(), kDescSlots);
+                    if (gen_store_on) {
+                        gen_store_ = std::make_unique<wgen::Store>(
+                            live_snap_->extra() + desc_bytes, gen_bytes,
+                            live_snap_->extra_offset() + desc_bytes);
+                        gen_store_->set_compare(gen_cfg_.compare_max);  // nxL1 NWIIU_NX_GEN_COMPARE
+                        gen_store_->set_shift_erase(gen_cfg_.shift_erase);  // nximport NWIIU_NX_GEN_SHIFT
+                        std::fprintf(stderr, "nxgen: store %zu MiB, snapshot arena %zu MiB, min %u B, compare %u B\n",
+                                     gen_bytes >> 20, arena_mb, gen_cfg_.min_bytes, gen_cfg_.compare_max);
+                    }
                     // VERIFY with level 2: a record-time copy of the stage 2c
                     // ranges (vertex buffers up to 8 MB) that every renderer
                     // read is compared with (rthread::ReadCheck).
                     if (live_snap_level_ >= 2 && live_verify_)
                         live_shadow_ = std::make_unique<rthread::SnapArena>(size_t{256} << 20);
                 }
+                // ddfast NWIIU_DD_FAST=1|2 (default off): DrawDone waits only for
+                // the newest queued command the guest could observe (dd_fast.h)
+                dd_mode_ = ddfast::parse_mode(NWII_CACHED_GETENV("NWIIU_DD_FAST"));
+#if defined(NWIIU_PLATFORM_SWITCH)
+                // nxlive NWIIU_NX_LIVE_READ=off|verify|on (nx/live_read.h)
+                nxlive_mode_ = nx::live::parse_mode(std::getenv("NWIIU_NX_LIVE_READ"));
+                nxlive_kinds_mask_ = nx::live::parse_kinds(
+                    std::getenv("NWIIU_NX_LIVE_READ_KINDS"),
+                    nxlive_mode_ == nx::live::Mode::gen ? nx::live::kDefaultGenKinds : nx::live::kDefaultOnKinds);
+                nxlive_cost_on_ = envparse::flag(std::getenv("NWIIU_NX_LIVE_COST"));
+                if (nxlive_mode_ == nx::live::Mode::gen && (gen_map_ == nullptr || !gen_cfg_.fast)) {
+                    std::fprintf(stderr, "nxlive: gen off (needs NWIIU_NX_GEN=1, write generations)\n");
+                    nxlive_mode_ = nx::live::Mode::off;
+                }
+                if (nxlive_cost_on_)
+                    std::fprintf(stderr, "nxcopy: NWIIU_NX_LIVE_COST=1 (guest copy cost line per 300 swaps)\n");
+                if (nxlive_mode_ != nx::live::Mode::off && !live_snap_) {
+                    std::fprintf(stderr, "nxlive: off (needs the render thread with NWIIU_RENDER_THREAD_SNAP>=1)\n");
+                    nxlive_mode_ = nx::live::Mode::off;
+                }
+                if (nxlive_mode_ != nx::live::Mode::off)
+                    std::fprintf(stderr, "nxlive: mode=%s kinds=0x%x (on: classes read live on the render thread, "
+                                         "DrawDone waits for them)\n",
+                                 nx::live::mode_name(nxlive_mode_), nxlive_kinds_mask_);
+#endif
+                if (dd_mode_ != 0 && (live_serial_ || frames != 0 || !live_snap_)) {
+                    std::fprintf(stderr, "DD-FAST off: needs the threaded render thread, FRAMES=0 and "
+                                         "NWIIU_RENDER_THREAD_SNAP>=1 (serial=%d frames=%u snap=%u)\n",
+                                 live_serial_ ? 1 : 0, frames, live_snap_level_);
+                    dd_mode_ = 0;
+                }
+                if (dd_mode_ == 2 && !so_guest_sync_) {
+                    std::fprintf(stderr, "DD-FAST=2 needs NWIIU_SO_GUEST_SYNC=1 (safety net): using 1\n");
+                    dd_mode_ = 1;
+                }
+                // ddcemu NWIIU_DD_SO_SYNC=1 (debug, =3 only): stream-out waits for execution again
+                dd_so_sync_ = dd_mode_ == 3 && NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC") != nullptr &&
+                              NWII_CACHED_GETENV("NWIIU_DD_SO_SYNC")[0] == '1';
+                // nxtitle NWIIU_DD_SURFACE_TRUST=N: a surface request the GPU handled
+                // N times in a row is not a DrawDone blocker (dd_fast.h)
+                dd_surface_trust_ = dd_mode_ != 0 && live_surf_async_ >= 2
+                    ? ddfast::parse_surface_trust(NWII_CACHED_GETENV("NWIIU_DD_SURFACE_TRUST")) : 0u;
+                if (dd_surface_trust_ != 0)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST on: streak=%u (handled copies/clears are GPU-only)\n",
+                                 dd_surface_trust_);
+                else if (ddfast::parse_surface_trust(NWII_CACHED_GETENV("NWIIU_DD_SURFACE_TRUST")) != 0)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST off: needs NWIIU_DD_FAST>=1 and "
+                                         "NWIIU_RENDER_THREAD_SURF_ASYNC=2 (dd=%d surf_async=%u)\n",
+                                 dd_mode_, static_cast<unsigned>(live_surf_async_));
+                gx2_.set_render_live_dd([this] { dd_fence(); }, dd_mode_ != 0);
+                // gx2async NWIIU_DD_SWAP=1 (=3 only): the swap fence keeps one frame in flight
+                // nxsync NWIIU_DD_PIPE=1 (=3 only, switches DD_SWAP on): no dequeue wait at DrawDone
+                dd_pipe_ = dd_mode_ == 3 && ddfast::parse_pipe(NWII_CACHED_GETENV("NWIIU_DD_PIPE"));
+                if (dd_pipe_)
+                    std::fprintf(stderr, "DD-PIPE on: DrawDone waits only for guest-visible commands, swap keeps one frame in flight\n");
+                else if (ddfast::parse_pipe(NWII_CACHED_GETENV("NWIIU_DD_PIPE")))
+                    std::fprintf(stderr, "DD-PIPE off: needs NWIIU_DD_FAST=3 in effect (mode=%d)\n", dd_mode_);
+                if (const char* d = NWII_CACHED_GETENV("NWIIU_RT_DELAY_US")) {
+                    rt_delay_us_ = static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(d, nullptr, 10), 100000));
+                    if (rt_delay_us_ != 0) std::fprintf(stderr, "RT-DELAY on: %u us per draw on the render thread (diag)\n", rt_delay_us_);
+                }
+                dd_swap_ = dd_mode_ == 3 && (dd_pipe_ || ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP")));
+                if (dd_swap_) {
+                    gx2_.set_render_live_dd_swap([this] { dd_swap_fence(); });
+                    std::fprintf(stderr, "DD-SWAP on: swap waits for the previous frame + guest-visible commands\n");
+                } else if (NWII_CACHED_GETENV("NWIIU_DD_SWAP") != nullptr && ddfast::parse_swap(NWII_CACHED_GETENV("NWIIU_DD_SWAP"))) {
+                    std::fprintf(stderr, "DD-SWAP off: needs NWIIU_DD_FAST=3 in effect (mode=%d)\n", dd_mode_);
+                }
+                if (dd_mode_ != 0)
+                    std::fprintf(stderr, "DD-FAST on: mode=%d (%s)\n", dd_mode_,
+                                 dd_mode_ == 3 ? (dd_so_sync_ ? "Cemu dequeue-ack, stream-out synced (DD_SO_SYNC)"
+                                                              : "Cemu dequeue-ack, stream-out GPU-only")
+                                 : dd_mode_ == 2 ? "stream-out writes exempt" : "strict");
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
@@ -346,8 +696,10 @@ public:
     }
 
     ~WiiURenderer() {
+        ra_stop();  // nxresolve1: the helper runs stage 1 on this renderer
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
+            gx2_.set_render_live_dd({});
             gx2_.set_render_live({}, {}, {});
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -363,6 +715,7 @@ public:
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
                          .c_str());
+        inline_why_report();
         if (const auto snap = progress::read(); snap.stalls != 0) {
             std::fprintf(stderr, "SHADER-LIVE-SUMMARY stalls=%llu stall_ms=%llu\n",
                          static_cast<unsigned long long>(snap.stalls),
@@ -396,6 +749,28 @@ public:
         SDL_Quit();
     }
 
+    // nxrdiet NWIIU_NX_RENDER_DIET (render_diet.h), default off.
+    void diet_setup() {
+        diet_ = renderdiet::parse(std::getenv("NWIIU_NX_RENDER_DIET"));
+        const bool maps = (diet_ & renderdiet::kMaps) != 0;
+        gpu_targets_.set_hints(maps);
+        gpu_textures_.set_hints(maps);
+        gpu_texture_used_.set_hints(maps);
+        gpu_texture_sigs_.set_hints(maps);
+        gpu_layered_sigs_.set_hints(maps);
+        targets_.set_hints(maps);
+        depth_targets_.set_hints(maps);
+        gpu_sample_copies_.set_hints(maps);
+        diet_cube_ = latte_cube_enabled();
+        diet_array_ = latte_tex_array_enabled();
+        diet_atest_ = latte_alpha_test_enabled();
+        if (diet_ != 0) std::fprintf(stderr, "nxrdiet: bits=%u (hash=1 maps=2 use=4 flags=8)\n", diet_);
+    }
+    bool diet_flags() const { return (diet_ & renderdiet::kFlags) != 0; }
+    bool cube_on() const { return diet_flags() ? diet_cube_ : latte_cube_enabled(); }
+    bool tex_array_on() const { return diet_flags() ? diet_array_ : latte_tex_array_enabled(); }
+    bool alpha_test_on() const { return diet_flags() ? diet_atest_ : latte_alpha_test_enabled(); }
+
     WiiURenderer(const WiiURenderer&) = delete;
     WiiURenderer& operator=(const WiiURenderer&) = delete;
 
@@ -422,6 +797,27 @@ public:
                 event.key.scancode == SDL_SCANCODE_F1 && !menu_controls_.attached() &&
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
+            }
+            // nustate (savestate.h, NWIIU_STATE=1): Shift+= (or F10) saves a state,
+            // Shift+- (or F11 / Shift+F10) relaunches into the latest one. Mac F-keys
+            // are often media keys, hence the Shift+= / Shift+- pair. Not passed to the pad.
+            if (event.type == SDL_EVENT_KEY_DOWN && savestate::enabled()) {
+                const SDL_Scancode sc = event.key.scancode;
+                const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+                const bool save_key = sc == SDL_SCANCODE_F10 && !shift;
+                const bool load_key = sc == SDL_SCANCODE_F11 || (sc == SDL_SCANCODE_F10 && shift);
+                const bool save_eq = sc == SDL_SCANCODE_EQUALS && shift;
+                const bool load_minus = sc == SDL_SCANCODE_MINUS && shift;
+                if (save_key || load_key || save_eq || load_minus) {
+                    if (!event.key.repeat) {
+                        if (load_key || load_minus) {
+                            savestate::request_relaunch_latest();
+                        } else {
+                            savestate::request_save(save_eq ? "Shift+=" : "F10");
+                        }
+                    }
+                    continue;
+                }
             }
             input_controls_.handle(event, menu_controls_);
             if (!gamepad_display_.handle(event)) {
@@ -463,6 +859,10 @@ private:
     }
 
     void handle_audio_button(const SDL_Event& event) {
+#ifdef NWIIU_PLATFORM_SWITCH
+        (void)event;
+        return;  // nxm3: the Mac window's Mute button is not part of the console picture (no mouse either)
+#endif
         if (menu_controls_.attached()) return;
         if (event.type != SDL_EVENT_MOUSE_BUTTON_UP || event.button.button != SDL_BUTTON_LEFT ||
             event.button.windowID != SDL_GetWindowID(window_)) return;
@@ -476,6 +876,9 @@ private:
     }
 
     bool draw_audio_button() {
+#ifdef NWIIU_PLATFORM_SWITCH
+        return true;  // nxm3: this was the dark 96x30 box top-right on Switch (Mac hides it via the native menu)
+#endif
         if (menu_controls_.attached()) return true;
         int width = 0, height = 0, output_width = 0, output_height = 0;
         if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
@@ -545,7 +948,32 @@ private:
             : active(view), previous(std::exchange(active, copy)) {}
         ~TextureView() { active = previous; }
     };
+    // nxresolves2 desc: stage 2's captured_span. With the helper's span memo for this draw (s2_memo_), the pointer
+    // it found in the same command's snapshot view; else (and for keys it does not hold) the snapshot search.
+    const uint8_t* cap_span(uint32_t address, uint32_t bytes) const {
+        if (s2_memo_ != nullptr) [[unlikely]] return cap_span_memo(address, bytes);
+        return mem_.captured_span(address, bytes);
+    }
+    const uint8_t* cap_span_memo(uint32_t address, uint32_t bytes) const {
+        const uint8_t* p = nullptr;
+        const bool hit = s2_memo_->find(address, bytes, p);
+        if (!s2_.verify) {
+            if (hit) {
+                ++s2k_.r_span_hits;
+                return p;
+            }
+            ++s2k_.r_span_miss;
+            return mem_.captured_span(address, bytes);
+        }
+        const uint8_t* q = mem_.captured_span(address, bytes);  // verify: today's answer, drawn with
+        if (hit) {
+            ++s2k_.r_verified;
+            if (p != q) s2_bad("desc", address);
+        }
+        return q;
+    }
     uint32_t desc_read32(uint32_t address) const {
+        rd32census::DescScope rd32_scope;  // nxsnapspan census tag
         if (texture_view_ && texture_view_->covers(address, 4))
             return texture_view_->be32(address);
         if (desc_overlay_ != nullptr) [[unlikely]] {
@@ -554,12 +982,39 @@ private:
         }
         return mem_.read32(address, 0);
     }
+    // nxsnapspan NWIIU_NX_SNAPSPAN: the words of one descriptor from ONE lookup (RenderMemory::struct_span), as
+    // surface() does, when no bound / per-operation copy has precedence. Else (and for the check in verify) the
+    // per-word desc_read32.
+    struct DescWords {
+        const WiiURenderer* r;
+        uint32_t base;
+        const uint8_t* p;
+        bool verify;
+        uint32_t operator()(uint32_t offset) const {
+            if (p == nullptr) return r->desc_read32(base + offset);
+            const uint32_t v = snapspan::be32(p + offset);
+            if (!verify) return v;
+            const uint32_t w = r->desc_read32(base + offset);
+            if (w != v) snapspan::note_bad(1);
+            return w;
+        }
+    };
+    DescWords desc_words(uint32_t descriptor, uint32_t bytes) const {
+        const uint8_t* p = nullptr;
+        if (snapspan::on() && !texture_view_ && !desc_overlay_) [[unlikely]] {
+            p = mem_.struct_span(descriptor, bytes);
+            if (p != nullptr) snapspan::note_used(bytes / 4);
+            else snapspan::note_fallback();
+        }
+        return {this, descriptor, p, p != nullptr && snapspan::verify()};
+    }
     Surface surface(uint32_t descriptor, bool texture = true) const {
+        rd32census::DescScope rd32_scope;  // nxsnapspan census tag
         // A GX2 surface reads eight or nine words of the same queued
         // descriptor. Resolve its range once while the command owns it.
         // Bound and per-operation copies still have precedence over it.
         if (!texture_view_ && !desc_overlay_) {
-            if (const auto* data = mem_.captured_span(descriptor, texture ? 0x88 : 0x40)) {
+            if (const auto* data = cap_span(descriptor, texture ? 0x88 : 0x40)) {  // nxresolves2 desc
                 const auto word = [data](size_t offset) -> uint32_t {
                     const auto* p = data + offset;
                     return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
@@ -567,6 +1022,13 @@ private:
                 };
                 return {word(0x04), word(0x08), word(0x14), word(0x20), word(0x24),
                         word(0x30), word(0x34), word(0x3C), texture ? word(0x84) : 0u};
+            }
+            // nxsnapspan: not captured whole; live in one lookup when no captured range touches it
+            if (snapspan::on()) [[unlikely]] {
+                const auto dw = desc_words(descriptor, texture ? 0x88 : 0x40);
+                if (dw.p != nullptr)
+                    return {dw(0x04), dw(0x08), dw(0x14), dw(0x20), dw(0x24),
+                            dw(0x30), dw(0x34), dw(0x3C), texture ? dw(0x84) : 0u};
             }
         }
         return {
@@ -590,14 +1052,15 @@ private:
     // wwhd6 NWIIU_RT_MIP: the surface a descriptor describes at mip `level`
     // (smaller size, the level's own key address). Level 0 = surface().
     Surface surface_level(uint32_t descriptor, uint32_t level) const {
+        rd32census::DescScope rd32_scope;  // nxsnapspan census tag
         Surface value = surface(descriptor);
         if (level == 0) {
             return value;
         }
-        const uint32_t mip_ptr = desc_read32(descriptor + 0x2C);
-        const uint32_t offset0 = desc_read32(descriptor + 0x40);
-        const uint32_t offset_n =
-            desc_read32(descriptor + 0x40 + 4u * std::min(level - 1u, 12u));
+        const auto dw = desc_words(descriptor, 0x74);  // nxsnapspan: mip pointer + offsets in one lookup
+        const uint32_t mip_ptr = dw(0x2C);
+        const uint32_t offset0 = dw(0x40);
+        const uint32_t offset_n = dw(0x40 + 4u * std::min(level - 1u, 12u));
         value.image = rt_mip_image(value.image, value.image_size, mip_ptr, level,
                                    offset0, offset_n);
         value.width = rt_mip_dim(value.width, level);
@@ -607,17 +1070,18 @@ private:
     // The six MRT outputs of a cubemap pass can all share an address.
     // GX2ColorBuffer selects the face and mip independently.
     Surface color_surface(uint32_t descriptor) const {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         if (!descriptor) return {};
-        auto value = surface_level(descriptor, rt_mip_on_ ? desc_read32(descriptor + 0x74) : 0);
-        const auto dim = desc_read32(descriptor);
+        const auto dw = desc_words(descriptor, 0x80);  // nxsnapspan: view words in one lookup
+        auto value = surface_level(descriptor, rt_mip_on_ ? dw(0x74) : 0);
+        const auto dim = dw(0);
         if (color_array_on_ && dim == kGx2SurfaceDim2DArray) {
-            const auto slice = desc_read32(descriptor + 0x78);
-            if (rt_color_array_view(dim, desc_read32(descriptor + 0x0C), slice,
-                                    desc_read32(descriptor + 0x7C)))
+            const auto slice = dw(0x78);
+            if (rt_color_array_view(dim, dw(0x0C), slice, dw(0x7C)))
                 value.color_slice = slice + 1;
-        } else if ((latte_cube_enabled() && dim == 3u) || (latte_tex_array_enabled() && dim == 2u)) {
-            const auto layers = desc_read32(descriptor + 0x0C);
-            const auto slice = desc_read32(descriptor + 0x78);
+        } else if ((cube_on() && dim == 3u) || (tex_array_on() && dim == 2u)) {
+            const auto layers = dw(0x0C);
+            const auto slice = dw(0x78);
             if (slice < layers && (dim == 2u || gx2_cube_faces(layers))) value.color_slice = slice + 1;
         }
         return value;
@@ -851,29 +1315,18 @@ private:
             if (r.semantic == semantic) return r.instance;
         return false;
     }
-    // Compare every byte on lookup. Reuse storage without retaining a guest
-    // pointer or sharing mutable entries across renderer instances.
-    struct FetchRateEntry {
-        std::vector<uint8_t> program;
-        std::vector<LatteFetchRate> rates;
-    };
-    std::map<uint32_t, FetchRateEntry> fetch_rate_cache_;
+    drawprep::FetchRateCache fetch_rate_cache_;
     std::vector<uint8_t> fetch_program_;
     const std::vector<LatteFetchRate>& fetch_rates(const Gx2State& state) {
+        rd32census::Scope rd32_scope(rd32census::kFetch);  // nxsnapspan census tag
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
         const uint32_t fs = state.fetch_shader_address;
         if (fs == 0) return no_fetch_rates();
-        const uint32_t size = mem_.read32(fs + 8, 0);
-        const uint32_t address = mem_.read32(fs + 12, 0);
+        const uint32_t size = m1.read32(fs + 8, 0);
+        const uint32_t address = m1.read32(fs + 12, 0);
         if (size == 0 || size > 0x10000) return no_fetch_rates();
-        fetch_program_.resize(size);
-        mem_.read_bytes(address, fetch_program_, 0);
-        if (fetch_rate_cache_.size() > 4096) fetch_rate_cache_.clear();
-        auto& e = fetch_rate_cache_[fs];
-        if (e.program != fetch_program_) {
-            e.rates = latte_fetch_rates(fetch_program_);
-            e.program.swap(fetch_program_);
-        }
-        return e.rates;
+        return drawprep::cached_fetch_rates(m1, fetch_rate_cache_, fetch_program_, fs, address, size,
+                                            nx_shader_bulk_);
     }
 
     // pmspike NWIIU_TEX_FAST_DECODE=1: decoders read the surface from one bulk
@@ -1561,38 +2014,51 @@ private:
     }
 
     std::vector<uint32_t> draw_indices(const Gx2DrawState& draw) {
-        std::vector<uint32_t> indices(draw.count);
+        std::vector<uint32_t> indices;
+        draw_indices_into(draw, indices, mem_);
+        return indices;
+    }
+    // nxdrawalloc NWIIU_NX_RENDER_ARENA=1: the same values into a reused vector.
+    void draw_indices_into(const Gx2DrawState& draw, std::vector<uint32_t>& indices, const RenderMemory& m1) {
+        rd32census::Scope rd32_scope(rd32census::kIndex);  // nxsnapspan census tag
+        indices.assign(draw.count, 0u);
         if (!draw.indexed) {
             for (uint32_t index = 0; index < draw.count; ++index) {
                 indices[index] = index + draw.offset;
             }
-            return indices;
+            return;
         }
         const uint32_t size =
             draw.index_type == 0 || draw.index_type == 4 ? 2u : 4u;
         for (uint32_t index = 0; index < draw.count; ++index) {
             const uint32_t address = draw.indices + index * size;
             if (draw.index_type == 0) {
-                indices[index] = mem_.read8(address, 0) |
-                                 (mem_.read8(address + 1, 0) << 8);
+                indices[index] = m1.read8(address, 0) |
+                                 (m1.read8(address + 1, 0) << 8);
             } else if (draw.index_type == 4) {
-                indices[index] = mem_.read16(address, 0);
+                indices[index] = m1.read16(address, 0);
             } else if (draw.index_type == 1) {
-                indices[index] = mem_.read8(address, 0) |
-                                 (mem_.read8(address + 1, 0) << 8) |
-                                 (mem_.read8(address + 2, 0) << 16) |
-                                 (mem_.read8(address + 3, 0) << 24);
+                indices[index] = m1.read8(address, 0) |
+                                 (m1.read8(address + 1, 0) << 8) |
+                                 (m1.read8(address + 2, 0) << 16) |
+                                 (m1.read8(address + 3, 0) << 24);
             } else {
-                indices[index] = mem_.read32(address, 0);
+                indices[index] = m1.read32(address, 0);
             }
             indices[index] += draw.offset;
         }
-        return indices;
     }
 
     static std::vector<int>
     triangle_indices(uint32_t mode, const std::vector<uint32_t>& source) {
         std::vector<int> triangles;
+        triangle_indices_into(mode, source, triangles);
+        return triangles;
+    }
+    // nxdrawalloc NWIIU_NX_RENDER_ARENA=1: the same values into a reused vector (cleared first).
+    static void triangle_indices_into(uint32_t mode, const std::vector<uint32_t>& source,
+                                      std::vector<int>& triangles) {
+        triangles.clear();
         if (mode == 4) {
             triangles.reserve(source.size());
             for (uint32_t index : source) {
@@ -1630,7 +2096,6 @@ private:
             throw std::runtime_error("unsupported GX2 primitive mode " +
                                      std::to_string(mode));
         }
-        return triangles;
     }
 
     static bool uses_constant_indexed_rect_shader(
@@ -1759,9 +2224,12 @@ private:
             return found->second;
         }
         return gpu_targets_
-            .emplace(key, gpu_->create_target(value.width, value.height, {},
-                                              host_format_of(value),
-                                              rs(value.width, value.height)))
+            .emplace(key, [&] {
+                const auto k = rts(value.width, value.height, value.format,
+                                   rtscale::Usage::color);
+                return gpu_->create_target(value.width, value.height, {},
+                                           host_format_of(value), k.up, k.down);
+            }())
             .first->second;
     }
 
@@ -1802,9 +2270,12 @@ private:
         }
         SDL_DestroySurface(rgba);
         return gpu_targets_
-            .emplace(key, gpu_->create_target(value.width, value.height, pixels,
-                                              host_format_of(value),
-                                              rs(value.width, value.height)))
+            .emplace(key, [&] {
+                const auto k = rts(value.width, value.height, value.format,
+                                   rtscale::Usage::color);
+                return gpu_->create_target(value.width, value.height, pixels,
+                                           host_format_of(value), k.up, k.down);
+            }())
             .first->second;
     }
 
@@ -2232,6 +2703,78 @@ private:
         guest_mips_.erase(key);
         gpu_texture_sigs_.erase(key);
     }
+    // nxm4 NWIIU_TEX_BUDGET_MB: release the least recently used decoded textures beyond the byte budget
+    // (they are re-decoded from guest memory on the next use, like any miss). Every 30 swaps.
+    void tex_budget_sweep() {
+        static const uint64_t budget = texbudget::budget_bytes_from_env();
+        static const uint64_t min_age = [] {
+            const char* v = std::getenv("NWIIU_TEX_BUDGET_AGE");
+            return v != nullptr && v[0] != '\0' ? std::strtoull(v, nullptr, 10) : uint64_t{120};
+        }();
+        // nxmembudget NWIIU_MEMBUDGET: publish the decoded-texture bytes every 30 swaps and serve the governor's
+        // trim request at the next swap (render thread; releases go through the GPU's deferred release, so a
+        // texture a submit in flight still reads is freed after its fence).
+        if (membudget::env_mode() != membudget::Mode::off) membudget_sweep();
+        if (budget == 0 || swap_count_ % 30 != 0) return;
+        std::vector<texbudget::Entry> entries;
+        std::vector<TextureKey> keys;
+        entries.reserve(gpu_textures_.size());
+        keys.reserve(gpu_textures_.size());
+        for (const auto& [key, tex] : gpu_textures_) {
+            const auto used = gpu_texture_used_.find(key);
+            const uint64_t scale = tex.scale ? tex.scale : 1u;
+            uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+            if (tex.levels > 1) bytes += bytes / 3;
+            entries.push_back({used != gpu_texture_used_.end() ? used->second : 0, bytes, keys.size()});
+            keys.push_back(key);
+        }
+        const auto victims = texbudget::pick_victims(std::move(entries), budget, swap_count_, min_age);
+        for (const uint64_t id : victims) {
+            tex_preload_release(keys[id]);
+            gpu_texture_used_.erase(keys[id]);
+            ++tex_budget_evicted_;
+        }
+    }
+    uint64_t gpu_texture_bytes(const WiiUGpu::Texture& tex) const {
+        const uint64_t scale = tex.scale ? tex.scale : 1u;
+        uint64_t bytes = uint64_t{tex.width} * tex.height * scale * scale * WiiUGpu::texel_bytes(tex.format);
+        if (tex.levels > 1) bytes += bytes / 3;
+        return bytes;
+    }
+    void membudget_sweep() {
+        auto& req = membudget::textures();
+        if (!req.pending() && swap_count_ % 30 != 0) return;
+        uint64_t total = 0;
+        for (const auto& [key, tex] : gpu_textures_) total += gpu_texture_bytes(tex);
+        uint64_t want = 0;
+        membudget::Level level = membudget::Level::ok;
+        if (req.take(want, level)) {
+            std::vector<membudget::Candidate> cands;
+            std::vector<TextureKey> keys;
+            cands.reserve(gpu_textures_.size());
+            keys.reserve(gpu_textures_.size());
+            for (const auto& [key, tex] : gpu_textures_) {
+                const auto used = gpu_texture_used_.find(key);
+                // textures sampled this swap or last are excluded by min_age (>= 2); fences are the GPU's job
+                cands.push_back({keys.size(), gpu_texture_bytes(tex),
+                                 used != gpu_texture_used_.end() ? used->second : 0, 0, false});
+                keys.push_back(key);
+            }
+            const auto victims =
+                membudget::pick_lru(std::move(cands), want, swap_count_, membudget::min_age_for(level, 120), 0);
+            uint64_t released = 0;
+            for (const uint64_t id : victims) {
+                if (const auto f = gpu_textures_.find(keys[id]); f != gpu_textures_.end())
+                    released += gpu_texture_bytes(f->second);
+                tex_preload_release(keys[id]);
+                gpu_texture_used_.erase(keys[id]);
+                ++tex_budget_evicted_;
+            }
+            req.report_released(released);
+            total -= std::min(total, released);
+        }
+        req.publish_bytes(total);
+    }
     void tex_preload_sweep() {
         if (tex_preload_adopted_.empty() || swap_count_ % texpreload::kAdoptedSweepEvery != 0) return;
         static const uint64_t max_age = texpreload::parse_adopted_age(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_AGE"));
@@ -2291,6 +2834,7 @@ private:
     }
 
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
+        rd32census::Scope rd32_scope(rd32census::kTexData);  // nxsnapspan census tag
         if (!valid_gx2_texture_extent(value.width, value.height))
             throw std::invalid_argument("invalid GX2 decode dimensions");
         framecost::Scope dec_cost(framecost::TexDecode);
@@ -2322,6 +2866,7 @@ private:
                 std::vector<std::exception_ptr> errors(bands);
                 for (uint32_t t = 1; t < bands; ++t) {
                     workers.emplace_back([&, t] {
+                        ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
                         const auto [lo, hi] = bcn_band(t, bands, value.height);
                         Use use(value.image, value.image_size, bulk.data(), lo, hi);
                         try {
@@ -2329,6 +2874,7 @@ private:
                         } catch (...) {
                             errors[t] = std::current_exception();
                         }
+                        ::nwii::runtime::thrcensus::beat(true);
                     });
                 }
                 {
@@ -2392,14 +2938,15 @@ private:
             return std::nullopt;
         }
         const RtSnapshotShape target{source.format == HostFormat::rgba8,
-                                     source.width, source.height, source.scale,
-                                     source.levels};
+                                     source.width, source.height,
+                                     // NWIIU_RT_SCALE: a downscaled target is "scaled": CPU path
+                                     static_cast<uint32_t>(source.scale * source.down), source.levels};
         auto snapshot = gpu_sample_copies_.find(key);
         std::optional<RtSnapshotShape> existing;
         if (snapshot != gpu_sample_copies_.end()) {
             const auto& t = snapshot->second;
             existing = RtSnapshotShape{t.format == HostFormat::rgba8, t.width,
-                                       t.height, t.scale, t.levels};
+                                       t.height, static_cast<uint32_t>(t.scale * t.down), t.levels};
         }
         if (!rt_snapshot_gpu_exact(true, target,
                                    existing ? &*existing : nullptr)) {
@@ -2467,6 +3014,7 @@ private:
             (snapshot->second.width != live.width ||
              snapshot->second.height != live.height ||
              snapshot->second.scale != live.scale ||
+             snapshot->second.down != live.down ||
              snapshot->second.format != live.format)) {
             gpu_->release(snapshot->second);
             gpu_sample_copies_.erase(snapshot);
@@ -2478,7 +3026,7 @@ private:
                                     gpu_->create_texture(live.width,
                                                          live.height, {},
                                                          live.format, 1,
-                                                         live.scale))
+                                                         live.scale, live.down))
                            .first;
         }
         gpu_->copy(live, snapshot->second, stream::CopyWhy::rt_snapshot);
@@ -2500,9 +3048,10 @@ private:
         auto dest = gpu_targets_.find(key);
         if (dest == gpu_targets_.end()) {
             dest = gpu_targets_.emplace(key, gpu_->create_target(
-                source.width, source.height, {}, format, source.scale)).first;
+                source.width, source.height, {}, format, source.scale, source.down)).first;
         }
-        if (source.scale != dest->second.scale || dest->second.format != format) return;
+        if (source.scale != dest->second.scale || source.down != dest->second.down ||
+            dest->second.format != format) return;
         const auto& view = from_srgb ? rgba8_view_shader<true>() : rgba8_view_shader<false>();
         WiiUGpu::Raster raster;
         raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
@@ -2523,7 +3072,7 @@ private:
         WiiUGpu::Texture texture;
         std::vector<uint64_t> versions;
     };
-    std::map<std::tuple<TargetKey, uint32_t, bool>, LayeredTarget> layered_targets_;
+    std::map<std::tuple<TargetKey, uint32_t, bool>, LayeredTarget, KeyLess> layered_targets_;
 
     // Assemble GPU-written colour slices into a 3D texture or cube face array.
     // The host attachments stay 2D. Each face/mip is copied once per write.
@@ -2537,12 +3086,13 @@ private:
         if (!array.texture.handle) {
             const auto& target = first->second;
             const uint32_t levels = !volume && rt_mip_on_ ? std::max(1u, desc_read32(descriptor + 0x10)) : 1u;
-            const uint32_t w = target.width * target.scale;
-            const uint32_t h = target.height * target.scale;
+            const uint32_t w = target.gw();
+            const uint32_t h = target.gh();
             array.texture = gpu_->create_texture_array(w, h, layers, {}, levels, target.format, volume);
             array.texture.width = target.width;
             array.texture.height = target.height;
             array.texture.scale = target.scale;
+            array.texture.down = target.down;
             array.versions.resize(layers * array.texture.levels);
         }
         for (uint32_t level = 0; level < array.texture.levels; ++level) {
@@ -2554,7 +3104,8 @@ private:
                 if (!state || !state->gpu_valid || version == state->write_order) continue;
                 const auto it = gpu_targets_.find(face_key);
                 if (it == gpu_targets_.end() || it->second.format != array.texture.format ||
-                    it->second.scale != array.texture.scale) continue;
+                    it->second.scale != array.texture.scale ||
+                    it->second.down != array.texture.down) continue;
                 gpu_->copy(it->second, array.texture,
                            volume ? stream::CopyWhy::volume_slice : stream::CopyWhy::color_array,
                            face, level);
@@ -2582,12 +3133,13 @@ private:
         uint64_t generation{};
         WiiUGpu::Texture texture{};
     };
-    std::map<TextureKey, BlockView> block_views_;
+    std::map<TextureKey, BlockView, KeyLess> block_views_;
 
     // Resolve an integer render target reinterpreted as a compressed texture.
     // Do this only for a live GPU write with matching block geometry. RAM
     // contains the previous image until the guest explicitly reads it back.
     std::optional<WiiUGpu::Texture> block_view(const Surface& value, uint32_t descriptor) {
+        rd32census::Scope rd32_scope(rd32census::kTexData);  // nxsnapspan census tag
         const uint32_t fmt = bc_export_format(value.format);
         if (!fmt || !value.image || !surface_cache_on_ || !rt_formats_on_) return {};
         const uint32_t nx = (value.width + 3) / 4, ny = (value.height + 3) / 4;
@@ -2645,8 +3197,8 @@ private:
             return gpu_null_texture();
         }
         const auto dim = desc_read32(descriptor);
-        if ((latte_cube_enabled() && dim == 3u && gx2_cube_faces(desc_read32(descriptor + 0x0C))) ||
-            (latte_tex_array_enabled() && dim == 2u) ||
+        if ((cube_on() && dim == 3u && gx2_cube_faces(desc_read32(descriptor + 0x0C))) ||
+            (tex_array_on() && dim == 2u) ||
             (color_array_on_ && dim == kGx2SurfaceDim2DArray)) {
             if (auto array = layered_target(descriptor, value, dim == 2u)) return *array;
         }
@@ -2786,7 +3338,7 @@ private:
                 std::fputc('\n', stderr);
             }
         }
-        if (latte_cube_enabled() && desc_read32(descriptor) == 3u &&
+        if (cube_on() && desc_read32(descriptor) == 3u &&
             gx2_cube_faces(desc_read32(descriptor + 0x0C)) && value.image != 0) {
             const auto layers = desc_read32(descriptor + 0x0C);
             if (!valid_layered_upload(value.width, value.height, layers, 4, false) ||
@@ -2797,8 +3349,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             const uint32_t slice = value.image_size / layers;
             std::vector<uint8_t> all;
@@ -2872,8 +3430,14 @@ private:
                                              desc_read32(descriptor + 0x10));
             if (const auto found = gpu_cube_textures_.find(key);
                 found != gpu_cube_textures_.end()) {
-                last_sample_src_ = TexSource::static_upload;
-                return found->second;
+                if (!layered_upload_stale(value)) {
+                    last_sample_src_ = TexSource::static_upload;
+                    return found->second;
+                }
+                gpu_->release(found->second);  // rewritten in place: upload again
+                gpu_cube_textures_.erase(found);
+            } else {
+                layered_upload_stale(value);  // record the first signature
             }
             auto slices = gx2_array_slices(value.image, value.image_size,
                                            desc_read32(descriptor + 0x0C),
@@ -2915,6 +3479,7 @@ private:
                                : TexSource::static_upload;
         if (value.image == 0) return gpu_null_texture();
         const auto key = texture_key(value);
+        gpu_texture_used_[key] = swap_count_;  // nxm4 NWIIU_TEX_BUDGET_MB LRU stamp
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
             bool use_cached = true;
@@ -2931,6 +3496,8 @@ private:
                 }
             }
             if (use_cached) {
+                if (pkt_probe_ != nullptr) [[unlikely]]  // nxdrawpkt slot 2: the static path, for the packet
+                    *pkt_probe_ = {true, &found->second, key, value, last_sample_src_};
                 refresh_gpu_texture(key, value, found->second);
                 if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                     std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
@@ -3076,6 +3643,27 @@ private:
                          guest_mips, created.levels);
         }
         return created;
+    }
+
+    // textfix2: cube maps and 2D arrays (NWIIU_CUBE / NWIIU_TEX_ARRAY) are
+    // uploaded once and were cached by key with no content check, so an image
+    // the guest rewrites in place (a font sheet reused for the next banner:
+    // Yoshi "TIME'S UP!" sampled the previous text's glyphs) kept the first
+    // upload. Same once-per-swap sampled signature as 2D textures
+    // (refresh_gpu_texture); NWIIU_TEX_REVALIDATE=0 or
+    // NWIIU_TEX_LAYERED_REVALIDATE=0 restores the old behaviour.
+    bool layered_upload_stale(const Surface& value) {
+        static const bool layered_on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_LAYERED_REVALIDATE");
+            return v == nullptr || std::string_view(v) != "0";
+        }();
+        const auto key = texture_key(value);
+        if (snapshot_async()) {
+            return texture_revalidate_ && layered_on && current_async_ != nullptr &&
+                   current_async_->refresh.count(key) != 0;
+        }
+        return texture_upload_stale(texture_revalidate_ && layered_on, gpu_layered_sigs_[key],
+                                    swap_count_, [&] { return content_signature(mem_, value); });
     }
 
     // Content signature of a guest-memory image (bounded read, one span).
@@ -3342,6 +3930,23 @@ private:
         if (snapshot_async()) {
             changed = current_async_ != nullptr &&
                       current_async_->refresh.count(key) != 0;
+        } else if (gen_tex_on_ && gen_map_->usable()) {
+            // nxgen: the image range's write generation, read before hashing
+            const uint32_t bytes = std::min<uint32_t>(
+                value.image_size != 0 ? value.image_size : value.pitch * value.height, 16u << 20);
+            const uint32_t gen = gen_map_->range_gen(value.image, bytes);
+            bool bad = false;
+            changed = validate_texture_signature_gen(
+                          gpu_texture_sigs_[key], swap_count_, gen, gen_cfg_.fast, gen_cfg_.verify,
+                          gen_render_,
+                          [&] {
+                              return content_signature(mem_, value, nullptr, live_tex_memo_.get());
+                          },
+                          &bad) == TextureValidation::changed;
+            if (bad && wgen::mismatch_log_slot())
+                std::fprintf(stderr, "nxgen-mismatch kind=tex addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             value.image, bytes, gen, wgen::address_class(value.image),
+                             static_cast<unsigned long long>(swap_count_));
         } else {
             changed = validate_texture_signature(
                           gpu_texture_sigs_[key], swap_count_,
@@ -3397,29 +4002,48 @@ private:
             // Growing for block/fetch data otherwise reallocates and recopies
             // register words. Include any pixel alpha and component-map suffix.
             values.reserve(registers.size() + std::max<size_t>(1, refs.size()) * 4 +
-                           fetch_blocks.size() * kLatteFetchBlockVectors * 4 + suffix_words);
+                           fetch_blocks.size() * latte_fetch_block_vectors(fetch_blocks.size()) * 4 +
+                           suffix_words);
         }
         values.insert(values.end(), registers.begin(), registers.end());
         // Each SDL_Swap32(read32(...)) restores the guest byte order on
         // little-endian hosts. Only a complete immutable span can bypass
         // the scalar path, including its per-word live fallback and audit.
         const auto upload = [this](uint32_t address, std::span<uint32_t> out) {
+            rd32census::Scope rd32_scope(rd32census::kUniform);  // nxsnapspan census tag
             if constexpr (std::endian::native == std::endian::little) {
                 if (const auto* bytes = mem_.captured_span(address, out.size_bytes())) {
                     std::memcpy(out.data(), bytes, out.size_bytes());
+                    uni_up_words_[0] += out.size();
                     return;
                 }
+                // nxrender NWIIU_UNIFORM_BULK: plain live memory = one bulk copy of the guest bytes
+                if (uniform_bulk_ && mem_.plain_live()) {
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data()), out.size_bytes()), 0);
+                    uni_up_words_[1] += out.size();
+                    return;
+                }
+            }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += out.size();
+            if (snapspan::on()) [[unlikely]] {  // nxsnapspan: an uncaptured vector run from live memory in one lookup
+                snapspan::read_words(
+                    address, static_cast<uint32_t>(out.size()), out.data(),
+                    [&](uint32_t x, uint64_t n) { return mem_.struct_span(x, n); },
+                    [&](uint32_t x) { return mem_.read32(x, 0); });
+                for (auto& w : out) w = SDL_Swap32(w);
+                return;
             }
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
         };
+        const uint32_t fetch_vectors = latte_fetch_block_vectors(fetch_blocks.size());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
-                values.resize(first + kLatteFetchBlockVectors * 4);
+                values.resize(first + fetch_vectors * 4);
                 if (block < blocks.size() && blocks[block].valid) {
                     const uint32_t words = std::min<uint32_t>(
-                        blocks[block].size / 4, kLatteFetchBlockVectors * 4);
+                        blocks[block].size / 4, fetch_vectors * 4);
                     upload(blocks[block].address, std::span(values).subspan(first, words));
                 }
             }
@@ -3439,6 +4063,322 @@ private:
         append_fetch_blocks();
         return values;
     }
+    // nxublock (ublock_bind.h): raw guest bytes of a block range, read the way the packed image reads them
+    // (whole captured span, else word by word through the snapshot; never a live bulk read of a partly captured range).
+    void ublock_read_raw(uint32_t address, uint32_t bytes, uint8_t* out) {
+        rd32census::Scope rd32_scope(rd32census::kUniform);  // nxsnapspan census tag
+        ublock::read_block_like_packed(
+            address, bytes, out, [this](uint32_t a, uint32_t n) { return mem_.captured_span(a, n); },
+            [this](uint32_t a) { return mem_.read32(a, 0); });
+    }
+    // nxublock: after the stage images are assembled. Counts what a block-bound draw would bind / copy and, in
+    // verify, compares every referenced vector of the packed images with the slot model. Reads only the snapshot.
+    void ublock_draw(const Gx2State& state, const LatteTranslation& translated,
+                     std::span<const uint32_t> vertex_uniforms, std::span<const uint32_t> pixel_uniforms,
+                     uint64_t t0) {
+        auto& u = *ublock_;
+        u.census.add_assemble_ns(ublock::now_ns() - t0);
+        const bool gen_key = gen_map_ != nullptr && gen_map_->usable();
+        // a generation names the snapshot bytes only if it moved before this command's capture (the nxgen
+        // gen_epoch rule); a later bump means the snapshot may predate it: key by content (bit 63 set)
+        const uint32_t epoch = current_live_ != nullptr ? current_live_->gen_epoch : ~0u;
+        const auto key_of = [&](uint32_t address, uint32_t size) -> uint64_t {
+            if (gen_key) {
+                const uint32_t gen = gen_map_->range_gen(address, size);
+                if (gen <= epoch) return gen;
+            }
+            u.raw.resize(size);
+            ublock_read_raw(address, size, u.raw.data());
+            return ublock::content_key(u.raw.data(), size) | (gen_key ? 1ull << 63 : 0);
+        };
+        const auto vs_plan = ublock::plan_stage(translated.vertex_uniform_blocks, translated.vertex_fetch_blocks);
+        const auto ps_plan = ublock::plan_stage(translated.fragment_uniform_blocks, translated.fragment_fetch_blocks);
+        u.uses.clear();
+        const auto collect = [&](const ublock::StagePlan& plan, std::span<const Gx2UniformBlockState> blocks) {
+            for (uint32_t i = 0; i < plan.count; ++i) {
+                const uint32_t b = plan.blocks[i];
+                if (b >= blocks.size() || !blocks[b].valid || blocks[b].address == 0 || blocks[b].size == 0) continue;
+                u.uses.push_back({blocks[b].address, blocks[b].size, key_of(blocks[b].address, blocks[b].size)});
+            }
+        };
+        collect(vs_plan, state.vertex_uniform_blocks);
+        collect(ps_plan, state.pixel_uniform_blocks);
+        ublock::DrawSample d;
+        d.packed_bytes = vertex_uniforms.size_bytes() + pixel_uniforms.size_bytes();
+        d.fetch_bytes = (translated.vertex_fetch_blocks.size() *
+                             latte_fetch_block_vectors(translated.vertex_fetch_blocks.size()) +
+                         translated.fragment_fetch_blocks.size() *
+                             latte_fetch_block_vectors(translated.fragment_fetch_blocks.size())) * 16ull;
+        d.regs = !state.uniforms.vertex().empty() || !state.uniforms.pixel().empty();
+        d.blocks = vs_plan.count + ps_plan.count != 0;
+        d.vs = vs_plan;
+        d.ps = ps_plan;
+        d.uses = u.uses;
+        u.census.draw(d);
+        if (!u.mirror) return;
+        // verify (step 0b, fableublk spec): keys and bytes come from the command (capture time), never from a
+        // render-time generation read or live memory
+        const bool oor = ub_oor_read_enabled();
+        const auto* cmd = current_live_;
+        bool unkeyed = false;
+        const auto stage = [&](int stage_id, std::span<const uint32_t> packed, size_t reg_words,
+                               std::span<const Gx2UniformBlockState> blocks,
+                               std::span<const LatteUniformBlockRef> refs, std::span<const uint32_t> fetch) {
+            const auto captured_for = [&](uint32_t b) -> ublock::Captured {
+                ublock::Captured c;
+                if (cmd == nullptr) return c;
+                const auto& blk = blocks[b];
+                const uint32_t n = std::min<uint32_t>(ublock::floor16(blk.size), ublock::kMaxBindBytes);
+                for (const auto& r : cmd->ublock_refs)
+                    if (r.address == blk.address && r.size >= n) {
+                        c.keyed = true;
+                        c.gen = u.test_stale ? 0 : r.gen;  // negative control: the key never moves
+                        break;
+                    }
+                if (!c.keyed) return c;
+                if (const uint8_t* p = mem_.captured_span(blk.address, n)) c.bytes = {p, n};
+                else c.keyed = false;
+                return c;
+            };
+            const auto r = ublock::check_stage(*u.mirror, packed, reg_words, blocks, refs, fetch, oor, captured_for);
+            if (r.unkeyed) {
+                unkeyed = true;
+                return;
+            }
+            const auto log = [&](const char* what, uint32_t block, uint32_t off, int& budget) {
+                if (budget <= 0) return;
+                --budget;
+                const bool ok = block < blocks.size();
+                const uint32_t addr = ok ? blocks[block].address : 0, size = ok ? blocks[block].size : 0;
+                const ublock::Captured c = ok ? captured_for(block) : ublock::Captured{};
+                const char* who = "-";
+                if (gen_map_ != nullptr && gen_map_->who_enabled() && ok) {
+                    const uint32_t w = gen_map_->range_who(addr, size);
+                    who = w < wgen::kSources ? wgen::kSourceNames[w] : "never";
+                }
+                std::fprintf(stderr,
+                             "nxublock-mismatch kind=%s swap=%llu draw#=%llu stage=%s block=%u addr=%08X size=%u "
+                             "gen=%llu off=%u class=%s who=%s bad=%u stale=%u\n",
+                             what, static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count), stage_id == 0 ? "vs" : "ps", block,
+                             addr, size, static_cast<unsigned long long>(c.gen), off, wgen::address_class(addr), who,
+                             r.v.bad, r.stale);
+            };
+            if (r.v.bad != 0) log("bad", r.v.first_bad_block, r.v.first_bad_off, ublock_log_budget_);
+            if (r.stale != 0)
+                log("stale", static_cast<uint32_t>(std::countr_zero(r.stale_blocks)), r.stale_off, ublock_stale_budget_);
+            u.census.add_verify(r.v, r.stale);
+        };
+        stage(0, vertex_uniforms, state.uniforms.vertex().size(), state.vertex_uniform_blocks,
+              translated.vertex_uniform_blocks, translated.vertex_fetch_blocks);
+        stage(1, pixel_uniforms, state.uniforms.pixel().size(), state.pixel_uniform_blocks,
+              translated.fragment_uniform_blocks, translated.fragment_fetch_blocks);
+        if (unkeyed) u.census.add_unkeyed();
+    }
+    // nxublock step 1 (=1): bind every block a block-bound stage reads. Slot key = the generation the command's
+    // snapshot captured the block at (ublock_refs, the step-0b rule), bytes = that snapshot; a block without a
+    // capture key is read the way the packed image reads it and keyed by its content. A new key takes a new GPU
+    // slot (Mirror + ChunkBacking), an unchanged one binds the slot it already has: no bytes move.
+    static bool ublock_chunk_cb(void* ctx, uint32_t bytes, uint8_t*& cpu, uint64_t& gpu) {
+        auto* self = static_cast<WiiURenderer*>(ctx);
+        return self->gpu_ != nullptr && self->gpu_->ublock_chunk(bytes, cpu, gpu);
+    }
+    void ublock_bind_init() {
+        auto& u = *ublock_;
+        u.backing = std::make_unique<ublock::ChunkBacking>(&WiiURenderer::ublock_chunk_cb, this);
+        u.bind_mirror = std::make_unique<ublock::Mirror>(8u << 20, u.backing.get(), u.retire_swaps);
+        uint64_t handle = 0;
+        if (!u.backing->alloc(ublock::kMaxBindBytes, u.zero_cpu, u.zero_gpu, handle)) {
+            u.bind_broken = true;
+            std::fprintf(stderr, "nxublock: no GPU memory for block slots: blocks read zero (fail counted)\n");
+            return;
+        }
+        std::memset(u.zero_cpu, 0, ublock::kMaxBindBytes);
+    }
+    // False: a block of a bound stage has no GPU copy and no zero slot to stand in (no GPU memory at all); the
+    // draw must not bind GPU address 0 (a fault on the first read), so the caller takes the fallback.
+    bool ublock_bind_draw(const Gx2State& state, const LatteTranslation& translated,
+                          std::span<const uint32_t> vertex_uniforms, std::span<const uint32_t> pixel_uniforms,
+                          uint64_t t0) {
+        auto& u = *ublock_;
+        if (!u.bind_mirror) ublock_bind_init();
+        bool no_memory = false;  // nxreview1225
+        u.census.add_assemble_ns(ublock::now_ns() - t0);
+        const auto* cmd = current_live_;
+        u.uses.clear();
+        bool any_blocks = false;
+        const auto stage = [&](int sid, bool bound, std::span<const Gx2UniformBlockState> blocks,
+                               std::span<const LatteUniformBlockRef> refs, std::span<const uint32_t> fetch,
+                               std::span<const uint32_t> regs, ublock::StagePlan& plan_out) {
+            auto& binds = u.binds[sid];
+            binds.clear();
+            plan_out = ublock::plan_stage(refs, fetch);
+            if (plan_out.count != 0) any_blocks = true;
+            if (!bound) {
+                if (plan_out.count != 0) u.census.add_packed_draw();
+                return;
+            }
+            const ublock::StagePlan& plan = plan_out;
+            std::array<const ublock::Mirror::Slot*, ublock::kGuestBlocks> slot_of{};
+            std::array<std::span<const uint8_t>, ublock::kGuestBlocks> cap{};
+            uint32_t zero = 0, stale = 0;
+            for (uint32_t i = 0; i < plan.count; ++i) {
+                const uint32_t b = plan.blocks[i];
+                const uint32_t need = plan.vectors[i] * 16u;
+                const bool valid = b < blocks.size() && blocks[b].valid && blocks[b].address != 0 && blocks[b].size != 0;
+                if (!valid || u.bind_broken) {
+                    if (u.zero_gpu == 0) {  // nxreview1225: no zero slot either
+                        no_memory = true;
+                        u.census.add_fail();
+                        continue;
+                    }
+                    binds.push_back({1 + i, ublock::slot_bytes(0, need), u.zero_gpu});
+                    ++zero;
+                    if (valid) u.census.add_fail();
+                    continue;
+                }
+                const auto& blk = blocks[b];
+                const uint32_t n = std::min<uint32_t>(ublock::floor16(blk.size), ublock::kMaxBindBytes);
+                uint64_t key = 0;
+                bool keyed = false;
+                if (cmd != nullptr) {
+                    for (const auto& r : cmd->ublock_refs)
+                        if (r.address == blk.address && r.size >= n) {
+                            if (const uint8_t* p = mem_.captured_span(blk.address, n)) {
+                                keyed = true;
+                                key = u.test_stale ? 0 : r.gen;  // negative control: the key never moves
+                                cap[b] = {p, n};
+                            }
+                            break;
+                        }
+                }
+                if (!keyed) {  // read like the packed image, key by content (bit 63: never equal to a generation)
+                    u.raw.resize(n);
+                    ublock_read_raw(blk.address, n, u.raw.data());
+                    key = ublock::content_key(u.raw.data(), n) | (1ull << 63);
+                    cap[b] = {u.raw.data(), n};
+                    u.census.add_unkeyed();
+                }
+                bool fresh = false;
+                const auto fill = [&](uint8_t* d, uint32_t m) { std::memcpy(d, cap[b].data(), std::min<uint32_t>(m, n)); };
+                const ublock::Mirror::Slot* slot = u.bind_mirror->use_ptr(blk.address, blk.size, key, need, fill, &fresh);
+                if (slot != nullptr && u.bind_verify && !fresh && n != 0 &&
+                    std::memcmp(slot->data.data(), cap[b].data(), n) != 0) {
+                    ++stale;  // same key, other bytes: a generation the map missed
+                    u.bind_mirror->refill(blk.address, blk.size, fill);
+                    slot = u.bind_mirror->find(blk.address, blk.size);
+                }
+                if (slot == nullptr) {
+                    if (u.zero_gpu == 0) no_memory = true;  // nxreview1225 (bind_broken covers it; kept local)
+                    else binds.push_back({1 + i, ublock::slot_bytes(0, need), u.zero_gpu});
+                    ++zero;
+                    u.census.add_fail();
+                    continue;
+                }
+                if (u.test_nozero && fresh && slot->data.size() > n)  // negative control: garbage tail
+                    std::memset(slot->cpu + n, 0xA5, slot->data.size() - n);
+                slot_of[b] = slot;
+                if (!keyed) cap[b] = {};  // u.raw is reused by the next block
+                binds.push_back({1 + i, static_cast<uint32_t>(slot->data.size()), slot->gpu});
+                u.uses.push_back({blk.address, blk.size, key});
+            }
+            u.census.add_bound_draw(static_cast<uint32_t>(binds.size()), zero);
+            if (!u.bind_verify) return;
+            // verify: the packed image this stage would have pushed vs the bound GPU copies, every referenced vector
+            gpu_uniforms_direct(u.packed, regs, blocks, refs, fetch, 0, ublock_zero_scratch_);
+            const auto r = ublock::verify_stage(
+                u.packed, regs.size(), blocks, refs, fetch, false, [&](uint32_t b) -> std::span<const uint8_t> {
+                    if (b >= slot_of.size() || slot_of[b] == nullptr) return {};
+                    return {slot_of[b]->cpu, slot_of[b]->data.size()};
+                });
+            if ((r.bad != 0 || stale != 0) && ublock_log_budget_ > 0) {
+                --ublock_log_budget_;
+                std::fprintf(stderr,
+                             "nxublock-mismatch kind=%s swap=%llu draw#=%llu stage=%s block=%u off=%u bad=%u stale=%u\n",
+                             r.bad != 0 ? "bad" : "stale", static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count), sid == 0 ? "vs" : "ps",
+                             r.first_bad_block, r.first_bad_off, r.bad, stale);
+            }
+            u.census.add_verify(r, stale);
+        };
+        ublock::DrawSample d;
+        stage(0, translated.vertex_ubind, state.vertex_uniform_blocks, translated.vertex_uniform_blocks,
+              translated.vertex_fetch_blocks, state.uniforms.vertex(), d.vs);
+        stage(1, translated.fragment_ubind, state.pixel_uniform_blocks, translated.fragment_uniform_blocks,
+              translated.fragment_fetch_blocks, state.uniforms.pixel(), d.ps);
+        if (no_memory) {  // nxreview1225: nothing of this draw is bound
+            u.binds[0].clear();
+            u.binds[1].clear();
+        }
+        if (gpu_ != nullptr) {
+            gpu_->set_ublock_binds(0, u.binds[0]);
+            gpu_->set_ublock_binds(1, u.binds[1]);
+        }
+        d.packed_bytes = vertex_uniforms.size_bytes() + pixel_uniforms.size_bytes();
+        d.regs = !state.uniforms.vertex().empty() || !state.uniforms.pixel().empty();
+        d.blocks = any_blocks;
+        d.uses = u.uses;
+        u.census.draw(d);
+        return !no_memory;
+    }
+    unidirect::ZeroTails ublock_zero_scratch_;
+    void ublock_swap(unsigned long long swap) {
+        auto& u = *ublock_;
+        ublock::Mirror::Stats ms{};
+        ublock::Mirror* m = u.mode == ublock::Mode::On ? u.bind_mirror.get() : u.mirror.get();
+        if (m) m->end_frame();
+        if (m && u.census.reports_next()) ms = m->take_stats();  // the window's slot traffic
+        const auto line = u.census.end_frame(swap, u.mode,
+                                             gen_map_ != nullptr && gen_map_->usable() ? "gen" : "hash",
+                                             m, m ? &ms : nullptr);
+        if (!line.empty()) framelog::print("%s\n", line.c_str());
+    }
+    int ublock_log_budget_{16}, ublock_stale_budget_{16};
+    // nxublock step 0b: verify captures whole blocks and keys slots by capture-time generation (any thread)
+    bool ublock_whole() const {
+        return ublock_ != nullptr && (ublock_->mode == ublock::Mode::Verify || ublock_->mode == ublock::Mode::On);
+    }
+    // nucp S1 NWIIU_UNIFORM_DIRECT: the gpu_uniforms image into a reused
+    // vector with room for `tail_words` appended later (no reallocation).
+    void gpu_uniforms_direct(std::vector<uint32_t>& out,
+                             std::span<const uint32_t> registers,
+                             std::span<const Gx2UniformBlockState> blocks,
+                             std::span<const LatteUniformBlockRef> refs,
+                             std::span<const uint32_t> fetch_blocks, size_t tail_words,
+                             unidirect::ZeroTails& zero, size_t reg_words = SIZE_MAX) {
+        CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
+        const auto upload = [this](uint32_t address, std::span<uint32_t> words) {
+            rd32census::Scope rd32_scope(rd32census::kUniform);  // nxsnapspan census tag
+            if constexpr (std::endian::native == std::endian::little) {
+                if (const auto* bytes = mem_.captured_span(address, words.size_bytes())) {
+                    std::memcpy(words.data(), bytes, words.size_bytes());
+                    uni_up_words_[0] += words.size();
+                    return;
+                }
+                if (uniform_bulk_ && mem_.plain_live()) {  // nxrender NWIIU_UNIFORM_BULK
+                    mem_.read_bytes(address, std::span<uint8_t>(reinterpret_cast<uint8_t*>(words.data()), words.size_bytes()), 0);
+                    uni_up_words_[1] += words.size();
+                    return;
+                }
+            }
+            uni_up_words_[mem_.plain_live() ? 2 : 3] += words.size();
+            if (snapspan::on()) [[unlikely]] {  // nxsnapspan: an uncaptured vector run from live memory in one lookup
+                snapspan::read_words(
+                    address, static_cast<uint32_t>(words.size()), words.data(),
+                    [&](uint32_t x, uint64_t n) { return mem_.struct_span(x, n); },
+                    [&](uint32_t x) { return mem_.read32(x, 0); });
+                for (auto& w : words) w = SDL_Swap32(w);
+                return;
+            }
+            for (size_t i = 0; i < words.size(); ++i)
+                words[i] = SDL_Swap32(mem_.read32(address + uint32_t(i * 4), 0));
+        };
+        // nxregspan: a register extent needs the buffer-state tracking of assemble_reuse (same image)
+        if (zfill_skip_ || reg_words != SIZE_MAX)
+            unidirect::assemble_reuse(out, zero, registers, blocks, refs, fetch_blocks, tail_words, upload, reg_words);
+        else
+            unidirect::assemble(out, registers, blocks, refs, fetch_blocks, tail_words, upload);
+    }
 
 
     // Guest shader program bytes copied out, so a translation can run on a
@@ -3447,6 +4387,7 @@ private:
         std::vector<uint32_t> vs_regs, ps_regs;
         std::vector<uint8_t> vs, ps, fs;
         uint32_t ps_cube_mask{};
+        bool operator==(const OwnedShaderInput&) const = default;  // inltrans2 dedupe
         LatteShaderInput view() const {
             LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
             input.ps_cube_mask = ps_cube_mask;
@@ -3455,21 +4396,23 @@ private:
     };
 
     OwnedShaderInput read_shader_input(const Gx2State& state) {
-        const auto words = [this](uint32_t address, uint32_t count) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
+        const auto words = [&m1](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
-                values[i] = mem_.read32(address + i * 4, 0);
+                values[i] = m1.read32(address + i * 4, 0);
             }
             return values;
         };
-        const auto bytes = [this](uint32_t descriptor, uint32_t size_offset,
+        const auto bytes = [&m1](uint32_t descriptor, uint32_t size_offset,
                                   uint32_t data_offset) {
             const uint32_t size =
-                mem_.read32(descriptor + size_offset, 0);
+                m1.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                m1.read32(descriptor + data_offset, 0);
             std::vector<uint8_t> values(size);
-            mem_.read_bytes(data, values, 0);
+            m1.read_bytes(data, values, 0);
             return values;
         };
         OwnedShaderInput in;
@@ -3482,11 +4425,28 @@ private:
         return in;
     }
 
+    // nxm4 NWIIU_SPIRV_LEASE=1: the memos keep a translation without its SPIR-V when the disk cache can give it
+    // back (wiiu_gpu.h build_pipeline reloads it for a pipeline that is not built yet).
+    static void lean_translation(LatteTranslation& t) {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_SPIRV_LEASE");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (!on) return;
+        drawdirect::note_before_lean(t);  // nxdrawdirect: keep the c[] extents the SPIR-V gives
+        spirvlease::make_lean(t, [](const std::array<uint64_t, 2>& k) {
+            auto* cache = shcache::ShaderCache::instance();
+            return cache != nullptr && cache->disk().has_translation(shcache::ShaderKey{k[0], k[1]});
+        });
+    }
+
     static LatteTranslation translate_input(const LatteShaderInput& input,
                                               bool bypass_cache = false) {
         if (auto* cache = shcache::ShaderCache::instance();
             cache != nullptr && !bypass_cache) {
-            return cache->translate(input);  // disk cache, else translate
+            LatteTranslation t = cache->translate(input);  // disk cache, else translate
+            lean_translation(t);
+            return t;
         }
         return translate_latte(input);
     }
@@ -3530,9 +4490,144 @@ private:
         return translate_input(owned.view(), bypass_cache);
     }
 
+    // nxcard: one compile-card frame (window cleared to the card colour, card drawn without the full-screen
+    // blend, audio button, present) and the time it took, for the steady pacing below. Stamps the frame as a
+    // runtime card so the Switch splash layer lets it through.
+    uint64_t present_compile_card(const progress::View& view, uint64_t dump_n = 0) {
+        const uint64_t t0 = progress::now_ms();
+        begin_progress_frame();
+        const bool card_on = progress::card_enabled();
+        const bool boot_bg = draw_boot_background();  // bootimg: the title's own boot picture under the card
+        if (!boot_bg) {
+            if (card_on) {
+                SDL_SetRenderDrawColor(renderer_, progress::kCardBgR, progress::kCardBgG, progress::kCardBgB, 255);
+            } else {
+                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+            }
+            SDL_RenderClear(renderer_);
+        }
+        if (card_on) {
+            progress::draw_card(renderer_, view, progress::now_ms(), true, boot_bg);
+        }
+        if (!draw_audio_button()) fail("SDL audio button");
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
+            dir != nullptr && dump_n != 0 && (dump_n == 1 || dump_n == 30 || dump_n == 90)) {
+            std::filesystem::create_directories(dir);
+            if (SDL_Surface* shot = SDL_RenderReadPixels(renderer_, nullptr)) {
+                SDL_SaveBMP(shot, (std::filesystem::path(dir) / ("tailcard_" + std::to_string(dump_n) + ".bmp")).string().c_str());
+                SDL_DestroySurface(shot);
+            }
+        }
+        loadblock::runtime_card_ms().store(progress::now_ms(), std::memory_order_relaxed);
+        card_frame_dump(view);
+        SDL_RenderPresent(renderer_);
+        return progress::now_ms() - t0;
+    }
+
+    // bootimg (NWIIU_BOOT_IMAGE, default ON; 0 = off): the title's meta/bootTvTex.tga, the picture the console shows
+    // while the game loads. Read from the player's own title (folder or .wua) on first use, uploaded once as a texture.
+    // Returns false (nothing drawn, caller keeps its old background) when off / missing / unreadable.
+    bool boot_image_ready() {
+        if (boot_img_state_ == 2) return true;
+        if (boot_img_state_ == 3) return false;
+        if (!bootimg::enabled(NWII_CACHED_GETENV("NWIIU_BOOT_IMAGE"))) { boot_img_state_ = 3; return false; }
+        const auto root = titlecfg::title_root();
+        const char* file = NWII_CACHED_GETENV("NWIIU_BOOT_IMAGE_FILE");
+        if (root.empty() && (file == nullptr || file[0] == '\0')) return false;  // title not mounted yet: retry later
+        bootimg::Image im;
+        const bool ok = bootimg::load_title(root, im, file, NWII_CACHED_GETENV("NWIIU_WUA_TITLE"));
+        if (!ok || !im.valid()) {
+            std::fprintf(stderr, "BOOT-IMAGE none (root=%s)\n", root.string().c_str());
+            boot_img_state_ = 3;
+            return false;
+        }
+        SDL_Texture* t = SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC,
+                                           static_cast<int>(im.w), static_cast<int>(im.h));
+        if (t == nullptr || !SDL_UpdateTexture(t, nullptr, im.rgba.data(), static_cast<int>(im.w * 4))) {
+            if (t != nullptr) SDL_DestroyTexture(t);
+            boot_img_state_ = 3;
+            return false;
+        }
+        SDL_SetTextureBlendMode(t, SDL_BLENDMODE_NONE);
+        boot_tex_ = t;
+        boot_w_ = im.w;
+        boot_h_ = im.h;
+        boot_img_state_ = 2;
+        std::fprintf(stderr, "BOOT-IMAGE loaded %ux%u\n", im.w, im.h);
+        return true;
+    }
+    // Black window + the boot picture fitted (letterboxed) to the render output. True when drawn.
+    bool draw_boot_background() {
+        if (!boot_image_ready()) return false;
+        int w = 0, h = 0;
+        if (!SDL_GetRenderOutputSize(renderer_, &w, &h) || w <= 0 || h <= 0) return false;
+        SDL_SetRenderTarget(renderer_, nullptr);
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+        SDL_RenderClear(renderer_);
+        const auto r = bootimg::fit_rect(boot_w_, boot_h_, static_cast<float>(w), static_cast<float>(h));
+        const SDL_FRect dst{r.x, r.y, r.w, r.h};
+        SDL_RenderTexture(renderer_, boot_tex_, nullptr, &dst);
+        return true;
+    }
+    // The very first frame: the boot picture alone, before the scan / journal / list work (the card follows on top).
+    void present_boot_image_first() {
+        if (boot_first_done_ || !present_geometry::window_presentable(SDL_GetWindowFlags(window_))) return;
+        if (!boot_image_ready()) return;
+        boot_first_done_ = true;
+        begin_progress_frame();
+        if (!draw_boot_background()) return;
+        loadblock::runtime_card_ms().store(progress::now_ms(), std::memory_order_relaxed);
+        card_frame_dump(progress::View{});
+        SDL_RenderPresent(renderer_);
+    }
+    int boot_img_state_{0};  // 0 not tried yet, 2 loaded, 3 off / none
+    bool boot_first_done_{false};
+    SDL_Texture* boot_tex_{nullptr};
+    uint32_t boot_w_{}, boot_h_{};
+
+    // nxcard NWIIU_CARD_DUMP=<dir> (default off, test aid): CARD-FRAME log lines (n, ms since the first card frame,
+    // fraction) for the first 8 card frames and every 15th, and card_<n>.ppm for frames 1-4 and every 30th (max 24),
+    // so a rig run proves the card is up from frame 1 and moves at the intended rate (no desktop screenshots).
+    void card_frame_dump(const progress::View& view) {
+        const char* dir = NWII_CACHED_GETENV("NWIIU_CARD_DUMP");
+        if (dir == nullptr || dir[0] == '\0') return;
+        const uint64_t n = ++card_dump_n_;
+        const uint64_t now = progress::now_ms();
+        if (n == 1) card_dump_t0_ = now;
+        if (n <= 8 || n % 15 == 0) {
+            std::fprintf(stderr, "CARD-FRAME n=%llu t_ms=%llu mode=%s phase=%u done=%llu total=%llu eta_ms=%llu\n",
+                         static_cast<unsigned long long>(n), static_cast<unsigned long long>(now - card_dump_t0_),
+                         progress::mode_name(view.mode), view.phase, static_cast<unsigned long long>(view.done),
+                         static_cast<unsigned long long>(view.total), static_cast<unsigned long long>(view.eta_ms));
+        }
+        if ((n <= 4 || n % 30 == 0) && card_dump_files_ < 24) {
+            if (SDL_Surface* shot = SDL_RenderReadPixels(renderer_, nullptr)) {
+                char name[48];
+                std::snprintf(name, sizeof name, "card_%05llu.ppm", static_cast<unsigned long long>(n));
+                const std::string path = std::string(dir) + "/" + name;
+                if (std::FILE* f = std::fopen(path.c_str(), "wb")) {
+                    std::fprintf(f, "P6\n%d %d\n255\n", shot->w, shot->h);
+                    std::vector<uint8_t> row(static_cast<size_t>(shot->w) * 3);
+                    for (int y = 0; y < shot->h; ++y) {
+                        const uint8_t* src = static_cast<const uint8_t*>(shot->pixels) + static_cast<size_t>(y) * shot->pitch;
+                        for (int x = 0; x < shot->w; ++x) {
+                            row[x * 3] = src[x * 4]; row[x * 3 + 1] = src[x * 4 + 1]; row[x * 3 + 2] = src[x * 4 + 2];
+                        }
+                        std::fwrite(row.data(), 1, row.size(), f);
+                    }
+                    std::fclose(f);
+                    ++card_dump_files_;
+                }
+                SDL_DestroySurface(shot);
+            }
+        }
+    }
+    uint64_t card_dump_n_{}, card_dump_t0_{}, card_dump_files_{};
+
     // Startup prewarm: replay the pipeline journal on worker threads and hold
     // the game behind the progress card until it is done (or the time cap).
     void run_startup_prewarm() {
+        present_boot_image_first();
         auto* cache = shcache::ShaderCache::instance();
         const char* enable = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM");
         if (cache == nullptr || (enable != nullptr && enable[0] == '0')) {
@@ -3546,6 +4641,13 @@ private:
             1000;
         const uint64_t start = SDL_GetTicks();
         progress::Overlay overlay;
+        // nxcard: the card is up from the very first frame, before the first-launch scan check, the priority
+        // sidecar read and the job start (those run before the hold loop below). 0 / 0 shows "preparing...".
+        if (hold && present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            progress::View first;
+            first.mode = progress::Mode::Card;
+            present_compile_card(first);
+        }
         // Card loop: draws the card until done() (window events stay pumped).
         const auto hold_card = [&](const auto& done, const auto& wait) {
             while (!done()) {
@@ -3566,15 +4668,8 @@ private:
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
                 }
-                begin_progress_frame();
-                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
-                SDL_RenderClear(renderer_);
-                if (progress::card_enabled()) {
-                    progress::draw_card(renderer_, view, progress::now_ms());
-                }
-                if (!draw_audio_button()) fail("SDL audio button");
-                SDL_RenderPresent(renderer_);
-                SDL_Delay(16);
+                const uint64_t cost = present_compile_card(view);
+                SDL_Delay(static_cast<uint32_t>(progress::card_delay_ms(cost, progress::card_period_ms())));
             }
         };
         // csshaderlist S2: first launch with a shipped list = scan the
@@ -3662,11 +4757,14 @@ private:
         if (hold && !pretr_on && !cache->read_only()) {
             const char* spec = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_PRIORITY");
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
-            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
-                list[0] != '\0' && list[0] != '0') {
-                const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+            // nxprewarm: an explicit sidecar (NWIIU_PREWARM_PRIORITY_FILE) is enough, the journal-only Switch packs
+            // have no NWIIU_PREWARM_LIST (the sidecar default path <list>.nwpr needs one).
+            const bool have_list = list != nullptr && list[0] != '\0' && list[0] != '0';
+            const bool have_file = f != nullptr && f[0] != '\0';
+            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && (have_list || have_file)) {
                 const char* save_root = NWII_CACHED_GETENV("NWIIU_SAVE_ROOT");  // set by the runner (--save-root)
-                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "",
+                const auto sel = plist::select_priority(spec, have_list ? list : "", f != nullptr ? f : "",
                                                         save_root != nullptr ? save_root : "");
                 if (sel.on) {
                     prio_tag = sel.tag;
@@ -3683,17 +4781,27 @@ private:
             }
         }
         const bool prio_mode = !prio_tag.empty();
-        const auto log_prewarm = [hold, start](const shcache::PrewarmResult& done) {
+        const auto log_prewarm = [this, hold, start](const shcache::PrewarmResult& done) {
             std::fprintf(stderr,
                          "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
-                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
+                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d "
+                         "unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu pipelines=%zu "
+                         "deadline_skipped=%llu cancelled=%llu tier1_ms=%llu tail_threads=%llu hold_extended=%d\n",
                          static_cast<unsigned long long>(done.entries),
                          static_cast<unsigned long long>(done.built),
                          static_cast<unsigned long long>(done.skipped),
                          static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
                          static_cast<unsigned long long>(SDL_GetTicks() - start),
                          static_cast<unsigned long long>(spirvopt::runs()),
-                         msl::opt_cache_enabled() ? 1 : 0);
+                         msl::opt_cache_enabled() ? 1 : 0,
+                         static_cast<unsigned long long>(done.unresolved_vs),
+                         static_cast<unsigned long long>(done.unresolved_ps),
+                         static_cast<unsigned long long>(done.unresolved_legacy),
+                         gpu_ ? gpu_->pipeline_count() : size_t{0},
+                         static_cast<unsigned long long>(done.deadline_skipped),  // nxprewarm2: why records were skipped
+                         static_cast<unsigned long long>(done.cancelled),
+                         static_cast<unsigned long long>(done.tier1_ms),
+                         static_cast<unsigned long long>(done.tail_threads), done.hold_extended ? 1 : 0);
         };
         const auto commit_scan_marker = [pending = scan_marker_pending,
                                          dir = cache->disk().dir()](const shcache::PrewarmResult& r) {
@@ -3704,6 +4812,17 @@ private:
                             : (r.complete() ? "write failed"
                                             : "deferred (prewarm cut short: the next launch scans again)"));
         };
+        // nxslow NWIIU_PREWARM_ALL_CORES (default on; =0 off): during the hold nothing else runs (the guest
+        // starts after it), so the prewarm threads may use every host core (Switch: the guest's core 0 too).
+        {
+            const char* all = NWII_CACHED_GETENV("NWIIU_PREWARM_ALL_CORES");
+            const bool loader = hold && !(all != nullptr && all[0] == '0');
+            cache->set_prewarm_loader(loader);
+            std::fprintf(stderr, "SHADER-PREWARM-THREADS n=%u host_cores=%u all_cores=%d\n",
+                         shcache::prewarm_thread_count(NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_THREADS"),
+                                                       threadrole::host_cores()),
+                         threadrole::host_cores(), loader ? 1 : 0);
+        }
         if (prio_mode) {
             // The job logs its own SHADER-PREWARM line: this function returns before it ends.
             prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
@@ -3744,17 +4863,13 @@ private:
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
                 }
-                begin_progress_frame();
-                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
-                SDL_RenderClear(renderer_);
-                if (progress::card_enabled()) {
-                    progress::draw_card(renderer_, view, progress::now_ms());
-                }
-                if (!draw_audio_button()) fail("SDL audio button");
-                SDL_RenderPresent(renderer_);
-                SDL_Delay(16);
+                // nxcard: steady ~30 Hz (NWIIU_CARD_HZ); a slow draw (Switch CPU canvas) still leaves the
+                // prewarm threads half a core (card_delay_ms: duty <= 50 %), and the draw itself got cheaper.
+                const uint64_t card_cost = present_compile_card(view);
+                SDL_Delay(static_cast<uint32_t>(progress::card_delay_ms(card_cost, progress::card_period_ms())));
             }
         }
+        cache->set_prewarm_loader(false);  // the hold is over: background tail threads go back to worker cores
         if (!prio_mode) {
             const auto r = prewarm_job_->wait();
             log_prewarm(r);
@@ -3821,31 +4936,16 @@ private:
         }
         auto view = progress_overlay_.step(progress::read(), progress::now_ms());
         view.mode = progress::Mode::Card;
-        begin_progress_frame();
-        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
-        SDL_RenderClear(renderer_);
-        if (progress::card_enabled()) {
-            progress::draw_card(renderer_, view, progress::now_ms());
-        }
-        draw_audio_button();
         // Evidence for the leave gates: the card frames really are drawn (not a frozen frame).
         // SHADER-TAIL-CARD n=<frames> on the 1st and every 30th card frame; with NWIIU_PRESENT_DUMP
-        // the 1st, 30th and 90th card frames are saved as tailcard_<n>.bmp.
+        // the 1st, 30th and 90th card frames are saved as tailcard_<n>.bmp (before the present).
         const uint64_t n = ++tail_card_frames_;
         if (n == 1 || n % 30 == 0) {
             std::fprintf(stderr, "SHADER-TAIL-CARD n=%llu frac=%.3f\n", static_cast<unsigned long long>(n),
                          static_cast<double>(view.fraction));
         }
-        if (const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
-            dir != nullptr && (n == 1 || n == 30 || n == 90)) {
-            std::filesystem::create_directories(dir);
-            if (SDL_Surface* shot = SDL_RenderReadPixels(renderer_, nullptr)) {
-                SDL_SaveBMP(shot, (std::filesystem::path(dir) / ("tailcard_" + std::to_string(n) + ".bmp")).string().c_str());
-                SDL_DestroySurface(shot);
-            }
-        }
-        SDL_RenderPresent(renderer_);
-        SDL_Delay(16);
+        const uint64_t cost = present_compile_card(view, n);
+        SDL_Delay(static_cast<uint32_t>(progress::card_delay_ms(cost, progress::card_period_ms())));
         return true;
     }
     uint64_t tail_card_frames_{};
@@ -3860,8 +4960,13 @@ private:
         }
         if (progress::card_enabled()) {
             const uint64_t now = progress::now_ms();
-            progress::draw_card(
-                renderer_, progress_overlay_.step(progress::read(), now), now);
+            auto snap = progress::read();
+            if (shader_async::enabled()) {  // yoshiload NWIIU_COMPILE_OVERLAY corner badge
+                const auto st = shader_async::queue().stats();
+                snap.async_queued = st.queued;
+                snap.async_finished = st.built + st.failed;
+            }
+            progress::draw_card(renderer_, progress_overlay_.step(snap, now), now);
         }
         return true;
     }
@@ -3888,7 +4993,7 @@ private:
     // single-slice path, and its slot stays a sampler2D: the mask and the
     // bound texture are decided by this one test.
     bool static_array_texture(uint32_t descriptor) const {
-        if (!latte_tex_array_enabled() || descriptor == 0 ||
+        if (!tex_array_on() || descriptor == 0 ||
             desc_read32(descriptor) != 5u) {
             return false;
         }
@@ -3914,14 +5019,15 @@ private:
     }
 
     uint32_t ps_cube_mask(const Gx2State& state) const {
-        const bool array_on = latte_tex_array_enabled();
-        if (!latte_cube_enabled() && !array_on) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
+        const bool array_on = tex_array_on();
+        if (!cube_on() && !array_on) {
             return 0;
         }
         // csrender stage 2d: taken by value when the draw was queued
-        if (current_live_ != nullptr && current_live_->cube_valid &&
-            &state == &current_live_->state)
-            return current_live_->cube_mask;
+        if (s1_live() != nullptr && s1_live()->cube_valid &&
+            &state == live_state_of(s1_live()))
+            return s1_live()->cube_mask;
         // wwhd2: cube slots (dim 3) and, with NWIIU_TEX_ARRAY, 2D array slots
         // (dim 5) in bits 16+ (latte_layer_mask); gate off = the old mask.
         // The packed array key reserves its upper half for the low
@@ -3951,12 +5057,17 @@ private:
                 return gx2_slot_layer_dim(dim, is_static,
                                           !is_static && gpu_depth_array_slot(d));
             },
-            latte_cube_enabled(), array_on);
+            cube_on(), array_on);
     }
 
+    static uint64_t mix_cube(uint64_t hash, uint32_t cube) {
+        return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+    }
     // NWIIU_SHADER_MEMO=1: at most one full hash per (vs, ps, fs) per swap
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
         if (shader_memo_on_) {
             // zdeep NWIIU_SHADER_MEMO_RECHECK=N (default 1 = once per swap): keep a
             // program's full hash for N swaps; fingerprint + GX2Invalidate still drop it.
@@ -3965,7 +5076,7 @@ private:
             if (shader_memo_.recheck() != recheck) shader_memo_.set_recheck(recheck);
             const auto t0 = prep_clock();
             const uint64_t hash = shader_memo_.resolve(
-                mem_,
+                m1,
                 drawprep::ShaderTriple{state.vertex_shader_address,
                                        state.pixel_shader_address,
                                        state.fetch_shader_address},
@@ -3973,8 +5084,7 @@ private:
             prep_ns_shader_ += prep_since(t0);
             // pmspeed: the memo hashes program bytes only; the cube mask
             // changes the translation (NWIIU_CUBE), so mix it in.
-            const uint32_t cube = ps_cube_mask(state);
-            return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+            return mix_cube(hash, ps_cube_mask(state));
         }
         uint64_t h = 1469598103934665603ull;
         h ^= ps_cube_mask(state);
@@ -3986,15 +5096,15 @@ private:
         const auto program = [&](uint32_t descriptor, uint32_t size_offset,
                                  uint32_t data_offset, uint32_t regs_bytes) {
             for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
-                mix(mem_.read32(descriptor + i * 4, 0));
+                mix(m1.read32(descriptor + i * 4, 0));
             }
             const uint32_t size =
-                mem_.read32(descriptor + size_offset, 0);
+                m1.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                m1.read32(descriptor + data_offset, 0);
             mix(size);
             for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
-                mix(mem_.read32(data + i, 0));
+                mix(m1.read32(data + i, 0));
             }
         };
         program(state.vertex_shader_address, 0xD0, 0xD4, 0xD0);
@@ -4541,6 +5651,49 @@ private:
             }
         }
         line += "]";
+        // yoshiroll2 (runtime/draw_input_extra.h): fetch shader + its inputs (cached translation
+        // vs parsed live), vertex fetch blocks, stream-out state.
+        try {
+            const auto owned = read_shader_input(state);
+            line += ",\"fs\":" + inputextra::fetch_shader_json(
+                                     state.fetch_shader_address,
+                                     static_cast<uint32_t>(owned.fs.size()),
+                                     fnv1a64(owned.fs.data(), owned.fs.size()));
+            line += ",\"fetch\":" + inputextra::inputs_json(translated.vertex_inputs);
+            try {
+                line += ",\"fetch_live\":" +
+                        inputextra::inputs_json(latte_vertex_inputs(owned.fs, owned.vs_regs));
+            } catch (const std::exception&) {
+                line += ",\"fetch_live\":\"error\"";
+            }
+        } catch (const std::exception&) {
+            line += ",\"fs\":\"unreadable\"";
+        }
+        {
+            std::vector<inputextra::FetchBlockInfo> fbs;
+            const uint32_t vectors = latte_fetch_block_vectors(translated.vertex_fetch_blocks.size());
+            for (const uint32_t block : translated.vertex_fetch_blocks) {
+                inputextra::FetchBlockInfo fb{};
+                fb.block = block;
+                if (block < state.vertex_uniform_blocks.size() &&
+                    state.vertex_uniform_blocks[block].valid) {
+                    const auto& b = state.vertex_uniform_blocks[block];
+                    fb.valid = true;
+                    fb.address = b.address;
+                    fb.size = b.size;
+                    fb.copied_vectors = std::min<uint32_t>(b.size / 16, vectors);
+                    try {
+                        std::vector<uint8_t> bytes(std::min<uint32_t>(b.size, 1u << 20));
+                        mem_.read_bytes(b.address, bytes, 0);
+                        fb.fnv = fnv1a64(bytes.data(), bytes.size());
+                    } catch (const std::exception&) {
+                    }
+                }
+                fbs.push_back(fb);
+            }
+            line += ",\"vfb\":" + inputextra::fetch_blocks_json(fbs);
+        }
+        line += ",\"so\":" + inputextra::stream_out_json(state.stream_out);
         if (state.last_draw.indexed) {
             const uint32_t isz = state.last_draw.index_type == 0 || state.last_draw.index_type == 4 ? 2u : 4u;
             char part[160];
@@ -4595,6 +5748,7 @@ private:
     // memoised by shader content hash. Read from guest memory, not from the
     // translation: cache hits carry no program.
     uint32_t pixel_export_mask(const Gx2State& state) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
         if (const auto found = ps_export_masks_.find(current_shader_hash_);
             found != ps_export_masks_.end()) {
             return found->second;
@@ -4635,8 +5789,11 @@ private:
         auto found = depth_only_placeholders_.find(key);
         if (found == depth_only_placeholders_.end()) {
             found = depth_only_placeholders_
-                        .emplace(key, gpu_->create_target(width, height, {}, format,
-                                                          rs(width, height)))
+                        .emplace(key, [&] {
+                            const auto k = rts(width, height, -1, rtscale::Usage::depth);
+                            return gpu_->create_target(width, height, {}, format, k.up,
+                                                       k.down);
+                        }())
                         .first;
         }
         return found->second;
@@ -4647,9 +5804,11 @@ private:
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
             found = mrt_placeholders_
-                        .emplace(key, gpu_->create_target(
-                                          width, height, {}, kMrtPlaceholderFormat,
-                                          rs(width, height)))
+                        .emplace(key, [&] {
+                            const auto k = rts(width, height, -1, rtscale::Usage::depth);
+                            return gpu_->create_target(width, height, {},
+                                                       kMrtPlaceholderFormat, k.up, k.down);
+                        }())
                         .first;
         }
         return found->second;
@@ -4666,6 +5825,7 @@ private:
     // Returns false when the draw is not eligible; else fills `out`.
     bool prep_draw_key(const Gx2State& state, const LatteTranslation& translated,
                        prepdraw::Digest& out) {
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
         auto& st = prep_draw_.stats();
         ++st.draws;
         const auto& d = state.last_draw;
@@ -4694,9 +5854,50 @@ private:
         k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
-        if (d.indexed) {
+        if (uint64_t sw = 0; specialstate::prep_key_word(special_state_on_, state.special_flags, sw)) {
+            k.word(sw);  // yoshicolour: a reused plan never crosses a special-state change
+        }
+        if (d.indexed && index_memo_mode_ != prepdraw::MemoMode::Off &&
+            prepdraw::fast_index_hash_enabled()) {
+            // nucp S1 NWIIU_PREP_INDEX_MEMO: same key words, digest memoised per swap.
+            const uint64_t isz = uint64_t{d.count} * index_size;
+            index_memo_.swap(swap_count_);
+            const prepdraw::IndexDigest* memo = index_memo_.find(d.indices, isz);
+            if (memo != nullptr && index_memo_mode_ == prepdraw::MemoMode::On) {
+                prepdraw::add_index_digest(k, static_cast<size_t>(isz), *memo);
+                cpprof::count(cpprof::IndexMemoHits);
+            } else {
+                prepdraw::IndexDigest fresh;
+                size_t fresh_size = 0;
+                const bool available = prepdraw::with_index_bytes(
+                    m1, d.indices, isz, prep_index_view_on_, prep_draw_index_copy_,
+                    st.index_copied, [&](const uint8_t* bytes, size_t size) {
+                        fresh = prepdraw::index_digest(bytes, size);
+                        fresh_size = size;
+                    });
+                if (!available) {
+                    ++st.no_span;
+                    return false;
+                }
+                if (memo != nullptr) {
+                    const bool same = *memo == fresh;
+                    index_memo_.note_verify(same);
+                    if (!same && index_memo_.stats().mismatched <= 16) {
+                        std::fprintf(stderr,
+                                     "PREP-INDEX-MEMO-MISMATCH swap=%llu draw#=%llu addr=%08X bytes=%llu\n",
+                                     static_cast<unsigned long long>(swap_count_),
+                                     static_cast<unsigned long long>(state.draw_count), d.indices,
+                                     static_cast<unsigned long long>(isz));
+                    }
+                    if (!same) index_memo_.put(d.indices, isz, fresh);
+                } else {
+                    index_memo_.put(d.indices, isz, fresh);
+                }
+                prepdraw::add_index_digest(k, fresh_size, fresh);
+            }
+        } else if (d.indexed) {
             const bool available = prepdraw::with_index_bytes(
-                mem_, d.indices, uint64_t{d.count} * index_size, prep_index_view_on_,
+                m1, d.indices, uint64_t{d.count} * index_size, prep_index_view_on_,
                 prep_draw_index_copy_, st.index_copied,
                 [&](const uint8_t* bytes, size_t size) {
                     if (prepdraw::fast_index_hash_enabled()) prepdraw::add_index_hash(k, bytes, size);
@@ -4720,7 +5921,7 @@ private:
                 return;
             }
             for (const uint32_t off : {0x04u, 0x08u, 0x14u, 0x24u, 0x84u}) {
-                k.word(mem_.read32(descriptor + off, 0));
+                k.word(m1.read32(descriptor + off, 0));
             }
         };
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -4742,6 +5943,7 @@ private:
     // decoded from. Never uniforms, targets or state.
     struct PrepRecord {
         bool built{};
+        uint64_t serial{};  // nxdrawpkt slot 3: unique per build (a packet's record is still this one)
         uint8_t stale{};
         uint32_t max_index{}, range_first{};
         std::vector<WiiUGpu::VertexStream> streams;  // view set, data empty
@@ -4775,11 +5977,56 @@ private:
         return ok;
     }
     bool prep_spans_current(const PrepRecord& r) {
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
         for (const auto& [key, sig] : r.spans) {
             const bool fresh = stream_cache_.is_dynamic(key);
-            if (stream_cache_.span_signature(mem_, key, swap_count_, fresh) != sig) return false;
+            if (stream_cache_.span_signature(m1, key, swap_count_, fresh) != sig) return false;
         }
         return true;
+    }
+    // pm-prepdraw stage 1 lookup of one draw: content key, blacklist, table probe, span check (a stale record is
+    // dropped and rebuilt by this draw). rec = a current record to reuse; build = build one after the draw.
+    struct PrepLookup {
+        PrepRecord* rec{};
+        prepdraw::Table<PrepRecord>::Entry* entry{};
+        bool build{};
+        bool operator==(const PrepLookup&) const = default;
+    };
+    PrepLookup prep_lookup(const Gx2State& state, const LatteTranslation& translated) {
+        rd32census::Scope rd32_scope(rd32census::kVertex);  // nxsnapspan census tag
+        PrepLookup out;
+        auto& st = prep_draw_.stats();
+        prepdraw::Digest prep_digest;
+        if (prep_draw_key(state, translated, prep_digest) &&
+            prep_blacklist_.count(prep_digest.a ^ prep_digest.b) == 0) {
+            prepdraw::Table<PrepRecord>::Entry* entry = nullptr;
+            const auto probe = prep_draw_.probe(prep_digest, swap_count_, &entry);
+            out.entry = entry;
+            if (entry != nullptr && entry->payload.built) {
+                if (prep_spans_current(entry->payload)) {
+                    out.rec = &entry->payload;
+                } else {
+                    ++st.stale;
+                    const uint64_t tag = prep_digest.a ^ prep_digest.b;
+                    // nxrendergrow: the stale counters were never cleared.
+                    if (rbound::mode() != rbound::Mode::Off && prep_stale_counts_.count(tag) == 0 &&
+                        rbound::cap_reset(prep_stale_counts_, rbound::kStaleCountCap,
+                                          rbound::mode() == rbound::Mode::Verify))
+                        ++rbound_stale_resets_;
+                    if (++prep_stale_counts_[tag] >= 3) {
+                        if (prep_blacklist_.size() >= 4096) prep_blacklist_.clear();
+                        prep_blacklist_.insert(tag);
+                        ++prep_blacklist_epoch_;  // nxdrawpkt slot 3
+                    }
+                    prep_draw_bytes_ -= entry->payload.bytes;
+                    entry->payload = PrepRecord{};  // rebuilt below from the legacy path
+                    out.build = true;
+                }
+            } else if (entry != nullptr && probe != decltype(probe)::Miss) {
+                out.build = prep_draw_bytes_ < prep_draw_budget_;
+            }
+        }
+        return out;
     }
 
     // NWIIU_PREP_STATS=1: one stderr line per 150 swaps with the B gates'
@@ -4845,23 +6092,28 @@ private:
             [&](uint32_t mode, uint32_t begin, uint32_t end) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_range(begin, end);
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_range(begin, end);
+                    index_memo_.invalidate_range(begin, end);
                 }
             },
             [&](uint32_t mode) {
                 if ((mode & 0x8u) != 0) {
                     shader_memo_.invalidate_all();
+                    ++shader_memo_gen_;  // nxrender R4
                 }
                 if ((mode & 0x1u) != 0) {
                     stream_cache_.invalidate_all();
+                    index_memo_.invalidate_all();
                 }
             },
             [&](uint32_t mode) {
                 if ((mode & 0x9u) != 0) {
                     ++prep_unbounded_invalidates_;
                 }
+                if ((mode & 0x1u) != 0) index_memo_.invalidate_all();
             });
     }
 
@@ -4941,8 +6193,70 @@ private:
                     return t;
                 }
                 framecost::Scope disk_cost(framecost::XlateDisk);
-                return std::make_shared<const LatteTranslation>(translate_shader(state));
+                return translate_shader_memo(state);
             });
+    }
+    // ---- nxshcache: disk memo (disk_memo.h), render thread ----------------------------------------------------
+    // The stored translation of `owned` like ShaderCache::load_hit (+ lean_translation), but a key already loaded
+    // (or adopted) is answered from memory and a key the disk does not have is not probed again.
+    std::shared_ptr<const LatteTranslation> memo_load_hit(const OwnedShaderInput& owned, shcache::ShaderCache& cache) {
+        const auto in = owned.view();
+        const shcache::ShaderKey key = cache.key_of(in);
+        const diskmemo::Key mk{key.lo, key.hi};
+        const auto load = [&](const diskmemo::Key&) -> std::shared_ptr<const LatteTranslation> {
+            disk_census_.note_load(mk);
+            LatteTranslation t;
+            if (cache.disk().load(key, t) != shcache::ShaderDiskCache::Load::hit) return nullptr;
+            lean_translation(t);
+            return std::make_shared<const LatteTranslation>(std::move(t));
+        };
+        return disk_memo_on_ ? disk_memo_.get_or_load(mk, load) : load(mk);
+    }
+    // Sync path (cached_shader without the content memo): a key in the disk memo skips translate_shader's disk load.
+    std::shared_ptr<const LatteTranslation> translate_shader_memo(const Gx2State& state) {
+        auto* cache = shcache::ShaderCache::instance();
+        if (!disk_memo_on_ || cache == nullptr) {
+            return std::make_shared<const LatteTranslation>(translate_shader(state));
+        }
+        const auto owned = read_shader_input(state);
+        const shcache::ShaderKey key = cache->key_of(owned.view());
+        if (auto hit = disk_memo_.find({key.lo, key.hi})) return hit;
+        disk_census_.note_load({key.lo, key.hi});
+        auto t = std::make_shared<const LatteTranslation>(translate_shader(state));
+        disk_memo_remember(t);
+        return t;
+    }
+    void disk_memo_remember(const std::shared_ptr<const LatteTranslation>& t) {
+        if (disk_memo_on_ && t != nullptr) disk_memo_.remember({t->cache_key[0], t->cache_key[1]}, t);
+    }
+    // One "shdisk:" line per 300 swaps: disk-cache reads made by this (render) thread per frame, the memo's
+    // answers, and the most repeated keys of the period (a key read twice = a cache that does not hold).
+    void disk_memo_report() {
+        const auto now = shcache::thread_disk_reads();
+        const auto& m = disk_memo_.stats();
+        const double f = static_cast<double>(swap_count_ - disk_report_swap_ ? swap_count_ - disk_report_swap_ : 1);
+        std::string top;
+        disk_census_.top(3, [&](const diskmemo::Key& k, uint64_t n) {
+            char b[48];
+            std::snprintf(b, sizeof b, "%s%016llx:%llu", top.empty() ? "" : ",",
+                          static_cast<unsigned long long>(k.hi), static_cast<unsigned long long>(n));
+            top += b;
+        });
+        std::fprintf(stderr,
+                     "shdisk: swap=%llu memo=%d probes/f=%.2f hits/f=%.2f kb/f=%.1f | memo look/f=%.2f hit/f=%.2f "
+                     "neg/f=%.2f load/f=%.2f entries=%zu neg=%zu full=%llu | repeated=%llu top=%s\n",
+                     static_cast<unsigned long long>(swap_count_), disk_memo_on_ ? 1 : 0,
+                     double(now.probes - disk_reads_base_.probes) / f, double(now.hits - disk_reads_base_.hits) / f,
+                     double(now.bytes - disk_reads_base_.bytes) / 1024.0 / f,
+                     double(m.lookups - disk_memo_base_.lookups) / f, double(m.hits - disk_memo_base_.hits) / f,
+                     double(m.neg_hits - disk_memo_base_.neg_hits) / f, double(m.loads - disk_memo_base_.loads) / f,
+                     disk_memo_.size(), disk_memo_.negatives(), static_cast<unsigned long long>(m.full),
+                     static_cast<unsigned long long>(disk_census_.repeated()), top.empty() ? "-" : top.c_str());
+        disk_reads_base_ = now;
+        disk_memo_base_ = m;
+        disk_report_swap_ = swap_count_;
+        disk_census_.reset();
+        disk_memo_.forget_negatives();
     }
     static bool shader_content_memo_on() {
         static const bool on = [] {
@@ -4976,6 +6290,8 @@ private:
     // finished translation is adopted into the memo on a later call. Gate off
     // = cached_shader() unchanged, never nullptr.
     const LatteTranslation* cached_shader_or_null(const Gx2State& state) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
         // The sync path caps the memo at 512 and re-translates beyond it; a
         // cold run passes that, so async keeps a larger memo (no in-line
         // translate at the cap).
@@ -4984,8 +6300,31 @@ private:
         static const size_t kAsyncMemoCap =
             drawprep::async_translation_cap(content_first_on(), translation_cap());
         if (!shader_async::enabled()) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::async_off);
         }
+        // nxrender R4 NWIIU_SHADER_DRAW_MEMO: repeats inside one swap skip the fingerprints and map lookups.
+        drawmemo::ShaderKey memo_key;
+        if (shader_draw_memo_on_) {
+            memo_key = {state.vertex_shader_address, state.pixel_shader_address, state.fetch_shader_address,
+                        m1.read32(state.vertex_shader_address + 0xD4, 0),
+                        m1.read32(state.vertex_shader_address + 0xD0, 0),
+                        m1.read32(state.pixel_shader_address + 0xA8, 0),
+                        m1.read32(state.pixel_shader_address + 0xA4, 0),
+                        m1.read32(state.fetch_shader_address + 0x0C, 0),
+                        m1.read32(state.fetch_shader_address + 0x08, 0),
+                        ps_cube_mask(state)};
+            if (const auto* hit = shader_draw_memo_.find(memo_key, swap_count_, shader_memo_gen_)) {
+                current_shader_hash_ = hit->content;
+                return hit->value;
+            }
+            const auto* found = cached_shader_or_null_full(state, kAsyncMemoCap);
+            if (found != nullptr && found != uncached_shader_.get())
+                shader_draw_memo_.store(memo_key, swap_count_, shader_memo_gen_, found, current_shader_hash_);
+            return found;
+        }
+        return cached_shader_or_null_full(state, kAsyncMemoCap);
+    }
+    const LatteTranslation* cached_shader_or_null_full(const Gx2State& state, size_t kAsyncMemoCap) {
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -5013,6 +6352,7 @@ private:
             }
             const LatteTranslation* result;
             auto adopted = std::make_shared<const LatteTranslation>(std::move(ready->second));
+            disk_memo_remember(adopted);  // nxshcache
             if (content_first_on()) {
                 drawprep::memo_note_content(shader_content_memo_, content, adopted,
                                             kShaderContentMemoCap);
@@ -5026,22 +6366,53 @@ private:
             ready_translations_.erase(ready);
             return result;
         };
+        // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: one job per content; this address
+        // adopts the shared result once its own input is byte-identical.
+        bool dedupe = async_dedupe_on() && !translate_dedupe_.collided(content);
+        const auto adopt_deduped = [&]() -> const LatteTranslation* {
+            if (!dedupe || !translate_dedupe_.ready(content)) {
+                return nullptr;
+            }
+            const auto hit = translate_dedupe_.find(content, read_shader_input(state));
+            if (hit.what == transdedupe::Find::collision) {
+                dedupe = false;  // this content keys per address from now on
+                return nullptr;
+            }
+            if (hit.what != transdedupe::Find::match) {
+                return nullptr;
+            }
+            disk_memo_remember(hit.result);  // nxshcache
+            if (content_first_on()) {
+                drawprep::memo_note_content(shader_content_memo_, content, hit.result,
+                                            kShaderContentMemoCap);
+            }
+            if (shader_translations_.size() >= kAsyncMemoCap) {
+                uncached_shader_ = hit.result;
+                return uncached_shader_.get();
+            }
+            return shader_translations_.emplace(key, hit.result).first->second.get();
+        };
+        if (const auto* hit = adopt_deduped()) {
+            return hit;
+        }
         if (const auto* hit = adopt()) {
             return hit;
         }
         if (shader_translations_.size() >= kAsyncMemoCap) {
-            return &cached_shader(state);
+            return inline_translate(state, inlinewhy::Reason::memo_cap);
         }
         // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: a disk-cache hit is adopted in-line
         // (bounded per swap); a miss falls through to the queue unchanged.
-        if (async_disk_hit_budget_ != 0 &&
-            async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_)) {
+        // inltrans: with NWIIU_LOAD_BLOCK_ASYNC a load-window disk hit is adopted in-line
+        // without budget (cheap; keeps warm loads free of skipped draws), a miss is queued.
+        const bool window_async = load_block_.active() && load_block_async_on();
+        if (window_async || (async_disk_hit_budget_ != 0 &&
+                             async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_))) {
             if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
                 const auto owned = read_shader_input(state);
-                LatteTranslation loaded;
-                if (cache->load_hit(owned.view(), loaded)) {
+                // nxshcache: through the disk memo (a repeat of a loaded key is answered from memory).
+                if (auto shared = memo_load_hit(owned, *cache)) {
                     shader_async::queue().note_disk_hit();
-                    auto shared = std::make_shared<const LatteTranslation>(std::move(loaded));
                     if (content_first_on()) {
                         drawprep::memo_note_content(shader_content_memo_, content, shared,
                                                     kShaderContentMemoCap);
@@ -5051,36 +6422,124 @@ private:
                 }
             }
         }
-        const shader_async::Key akey{
-            shader_async::kKindTranslate,
-            static_cast<uint64_t>(state.vertex_shader_address) |
-                static_cast<uint64_t>(state.pixel_shader_address) << 32,
-            state.fetch_shader_address, content, 0};
+        // yoshitrans NWIIU_LOAD_BLOCK: inside a loading window build in-line so the level
+        // appears complete (the async skip is for gameplay).
+        // inltrans NWIIU_LOAD_BLOCK_ASYNC=1: the window's misses go to the pool too
+        // (skipped + held like the window's pipeline misses already are).
+        const shader_async::Key akey = transdedupe::job_key(
+            shader_async::kKindTranslate, dedupe, state.vertex_shader_address,
+            state.pixel_shader_address, state.fetch_shader_address, content);
+        // plantfix negative cache: a translation that failed before (no offline SPIR-V on NX) is not retried per
+        // draw, in a load window either; the draw is skipped (NWIIU_SHADER_ASYNC_NEGCACHE=0: old behaviour).
+        if (shader_async::queue().config().negative_cache && shader_async::queue().is_failed(akey)) {
+            return nullptr;
+        }
+        if (inlinewhy::load_window_inline(load_block_.active(), load_block_async_on())) {
+            ++load_block_inline_;
+            return inline_translate_noting(state, inlinewhy::Reason::load_block, akey);
+        }
+        if (load_block_.active()) {
+            ++load_block_async_;
+        }
         auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
         const uint32_t pixel_address = state.pixel_shader_address;
-        auto job = [this, key, owned, pixel_address] {
-            progress::t_replay_thread = true;  // not a render-thread stall
-            glsl_dump_ps(pixel_address, owned->view());
-            auto translated = translate_input(owned->view());
-            std::lock_guard lock(ready_translations_mutex_);
-            ready_translations_.emplace(key, std::move(translated));
-        };
+        std::function<void()> job;
+        if (dedupe) {
+            job = [this, content, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated =
+                    std::make_shared<const LatteTranslation>(translate_input(owned->view()));
+                translate_dedupe_.publish(content, owned, std::move(translated));
+            };
+        } else {
+            job = [this, key, owned, pixel_address] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                glsl_dump_ps(pixel_address, owned->view());
+                auto translated = translate_input(owned->view());
+                std::lock_guard lock(ready_translations_mutex_);
+                ready_translations_.emplace(key, std::move(translated));
+            };
+        }
         const auto probe = [&] {
+            if (dedupe) {
+                return translate_dedupe_.ready(content);
+            }
             std::lock_guard lock(ready_translations_mutex_);
             return ready_translations_.count(key) != 0;
         };
         switch (shader_async::queue().request(akey, std::move(job), probe)) {
         case shader_async::Verdict::skip:
+        case shader_async::Verdict::failed:  // plantfix negative cache
             return nullptr;
         case shader_async::Verdict::ready:
-            if (const auto* hit = adopt()) {
+            if (const auto* hit = dedupe ? adopt_deduped() : adopt()) {
                 return hit;
             }
-            break;
+            return inline_translate(state, inlinewhy::Reason::ready_lost);
         case shader_async::Verdict::inline_build:
             break;
         }
-        return &cached_shader(state);  // skip cap: translate in-line
+        return inline_translate_noting(state, inlinewhy::Reason::skip_cap, akey);  // skip cap: translate in-line
+    }
+
+    // plantfix: an in-line translate that throws is remembered by the queue's negative cache (then rethrown, so
+    // the first failure behaves as before: the draw is dropped and the error is visible).
+    const LatteTranslation* inline_translate_noting(const Gx2State& state, inlinewhy::Reason why,
+                                                    const shader_async::Key& akey) {
+        try {
+            return inline_translate(state, why);
+        } catch (...) {
+            if (shader_async::queue().config().negative_cache) shader_async::queue().note_failed(akey);
+            throw;
+        }
+    }
+
+    // inltrans NWIIU_SHADER_INLINE_WHY=1: per-reason in-line census (off = plain cached_shader).
+    static bool inline_why_on() {
+        static const bool on = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_INLINE_WHY"));
+        return on;
+    }
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE=1 (default off): see runtime/translate_dedupe.h.
+    static bool async_dedupe_on() {
+        static const bool on = [] {
+            const bool v = transdedupe::flag_on(NWII_CACHED_GETENV("NWIIU_SHADER_ASYNC_DEDUPE"));
+            if (v) std::fprintf(stderr, "SHADER-ASYNC-DEDUPE on (one translate job per content)\n");
+            return v;
+        }();
+        return on;
+    }
+    static bool load_block_async_on() {
+        static const bool on = [] {
+            const bool v = inlinewhy::flag_on(NWII_CACHED_GETENV("NWIIU_LOAD_BLOCK_ASYNC"));
+            if (v) std::fprintf(stderr, "LOAD-BLOCK-ASYNC on (load-window translates go to the pool)\n");
+            return v;
+        }();
+        return on;
+    }
+    const LatteTranslation* inline_translate(const Gx2State& state, inlinewhy::Reason why) {
+        if (!inline_why_on()) {
+            return &cached_shader(state);
+        }
+        const uint64_t before = progress::counters().live_translate.load(std::memory_order_relaxed);
+        const LatteTranslation* t = &cached_shader(state);
+        inline_why_.note(why, progress::counters().live_translate.load(std::memory_order_relaxed) -
+                                  before);
+        return t;
+    }
+    void inline_why_report() {
+        if (async_dedupe_on()) {
+            std::fprintf(stderr,
+                         "SHADER-ASYNC-DEDUPE swap=%llu entries=%zu fanned=%llu collisions=%llu evicted=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), translate_dedupe_.size(),
+                         static_cast<unsigned long long>(translate_dedupe_.fanned()),
+                         static_cast<unsigned long long>(translate_dedupe_.collisions()),
+                         static_cast<unsigned long long>(translate_dedupe_.evicted()));
+        }
+        if (inline_why_on()) {
+            std::fprintf(stderr, "%s load_async=%llu\n", inline_why_.line(swap_count_).c_str(),
+                         static_cast<unsigned long long>(load_block_async_));
+        }
     }
 
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
@@ -5110,8 +6569,1068 @@ private:
         }
     }
 
+    // ---- nxresolve1 NWIIU_NX_RESOLVE_AHEAD=1|verify (render_resolve.h) -------------------------------------------
+    struct LiveCommand;
+    // nxresolves2: one per lead slot (ra_s2_slots_), next to Resolved; written by the helper under the baton for its
+    // ticket, read / swapped by stage 2 of that ticket (the helper reuses the slot only after the ticket completed).
+    struct S2Slot {
+        std::vector<uint32_t> vs, ps;     // packed images (kept capacity; swapped with stage 2's image buffers)
+        unidirect::ZeroTails zvs, zps;    // what is known zero in vs / ps (NWIIU_NX_ZFILL_SKIP)
+        uint64_t up_words{};              // captured words uploaded (uni_up_words_[0], added by stage 2)
+        resolve::SpanMemo spans;          // desc: captured spans of the draw's descriptors / samplers
+    };
+    // Stage 1's result for stage 2 (gpu_draw_resolve -> gpu_draw_emit). Word off: a local of gpu_draw (its vectors
+    // are the old function's locals). With the helper: one per lead slot (ra_slots_, ticket % lead), reused, so its
+    // vectors keep their capacity (no per-draw heap traffic beyond today's).
+    struct Resolved {
+        uint64_t ticket{};             // helper slot: the ticket resolved into it
+        std::optional<bool> ret;       // gpu_draw returns this at once (early out, fallback, async skip)
+        std::exception_ptr error;      // helper: stage 1 threw; stage 2 rethrows at the command's own place
+        const LatteTranslation* translated{};
+        std::shared_ptr<const LatteTranslation> keep;  // helper: holds the translation when it is the uncached one
+        uint64_t shader_hash{};
+        PrepRecord* prep_rec{};        // word off only (a pointer into S1's table)
+        prepdraw::Table<PrepRecord>::Entry* prep_entry{};
+        bool prep_build{}, prep_skip{}, range_mode{};
+        uint32_t max_index{}, range_first{};
+        std::vector<WiiUGpu::VertexStream>* streams{};
+        std::vector<uint32_t>* indices{};
+        const std::vector<uint32_t>* source_indices{};
+        uint64_t pkt_key{};            // the display-list site stage 1 claimed (0 = none)
+        std::vector<WiiUGpu::VertexStream> streams_own;
+        std::vector<uint32_t> indices_own, legacy_own, source_own;
+        std::vector<int> triangles_own;
+        std::vector<WiiUGpu::VertexStream> rec_streams;  // helper: the reused record's views (copied in stage 1)
+        std::shared_ptr<const std::vector<uint32_t>> rec_indices;
+        // nxresolves2 (NWIIU_NX_RESOLVE_S2): stage-2 parts the helper prepared for this ticket. s2 = the slot's
+        // own S2Slot (helper slots only; null for gpu_draw's local, redo and verify results: word off costs nothing)
+        S2Slot* s2{};
+        bool s2_uni{}, s2_desc{};
+        void reset_result() {
+            ret.reset();
+            error = nullptr;
+            translated = nullptr;
+            keep.reset();
+            shader_hash = 0;
+            prep_rec = nullptr;
+            prep_entry = nullptr;
+            prep_build = prep_skip = range_mode = false;
+            max_index = range_first = 0;
+            streams = nullptr;
+            indices = nullptr;
+            source_indices = nullptr;
+            pkt_key = 0;
+            rec_streams.clear();
+            rec_indices.reset();
+            s2_uni = s2_desc = false;
+        }
+    };
+    // S1 code reads guest memory and the queued command through these: word off = today's (mem_, current_live_);
+    // with the helper = the command stage 1 is resolving (bound under the baton by ra_bind).
+    const RenderMemory& s1mem() const { return ra_ != nullptr ? ra_mem_ : mem_; }
+    const LiveCommand* s1_live() const { return ra_ != nullptr ? ra_s1_live_ : current_live_; }
+    // Render thread: the baton, or nothing when this thread already holds it (a barrier command runs under it).
+    struct RaLock {
+        WiiURenderer& r;
+        bool locked;
+        explicit RaLock(WiiURenderer& self) : r(self), locked(!self.ra_held_) {
+            if (!locked) return;
+            feat::use(feat::resolve_batons);  // featlog evidence
+            if (!r.ra_->baton().try_lock()) {
+                const waitsite::TagScope tag(waitsite::kBaton);  // yoshiwaits
+                const uint64_t t0 = resolve::now_ns();
+                r.ra_->baton().lock();
+                r.ra_->counters().baton_wait_ns += resolve::now_ns() - t0;
+            }
+            r.ra_held_ = true;
+        }
+        ~RaLock() {
+            if (!locked) return;
+            r.ra_held_ = false;
+            r.ra_->baton().unlock();
+        }
+        RaLock(const RaLock&) = delete;
+        RaLock& operator=(const RaLock&) = delete;
+    };
+    // Under the baton: point stage 1 at queued command c (its copies view and generation epoch). c == nullptr: a
+    // command without draw inputs (surface op).
+    void ra_bind(const LiveCommand* c, const rthread::SnapView* view) {
+        ra_s1_live_ = c;
+        ra_mem_.overlay(view);
+        if (c != nullptr) {
+            stream_cache_.set_gen_epoch(c->gen_epoch);  // nxgen (live_service sets them with the word off)
+            shader_memo_.set_gen_epoch(c->gen_epoch);   // nxL1
+        }
+    }
+    Resolved& ra_slot(uint64_t ticket) { return ra_slots_[ticket & (ra_slots_.size() - 1)]; }
+    // A queued command whose stage 1 the helper may run: a plain draw whose stage 1 reads nothing stage 2 writes.
+    // Everything else is a barrier: it runs whole on the render thread under the baton.
+    bool ra_ahead(const LiveCommand& c) const {
+        if (c.surface || c.event != Gx2Event::draw) return false;
+        const Gx2State& s = c.state;
+        if (s.stream_out.draw_mask != 0 || !s.color_buffers[0].valid) return false;
+        if (special_state_on_ && specialstate::draw_action(true, s.special_flags) != specialstate::DrawAction::normal)
+            return false;
+        // ps_cube_mask reads render targets unless the guest took the mask by value
+        if ((cube_on() || tex_array_on()) && !c.cube_valid) return false;
+        if (so_test_ && so_test_marks(s)) return false;  // tests: a pretend stream-out draw (queues a job)
+        return true;
+    }
+    // NWIIU_SO_BATCH=1 with the helper: a draw that reads memory a pending stream-out job writes is a barrier (the
+    // render thread flushes, then runs it whole). Under the baton (so_batch_ changes only under it with the helper:
+    // stream-out draws and non-draw commands are barriers, the read / idle flushes take the baton). Jobs are added
+    // only by barriers before the ticket and flushes only remove them, so "not pending" stays true until it runs.
+    bool ra_so_pending(const LiveCommand& c) const {
+        if (ra_test_ == 6) return false;  // NWIIU_NX_RESOLVE_TEST=nosopend: BUG on purpose (negative control)
+        return !so_batch_.empty() && so_batch_.reads_pending(c.state);
+    }
+    // End of stage 1 with the helper on: what stage 2 needs from S1 tables is copied, the record is built now.
+    void ra_seal(const Gx2State& state, Resolved& R) {
+        if (R.translated == uncached_shader_.get()) R.keep = uncached_shader_;
+        if (R.prep_skip) {
+            R.rec_streams.assign(R.prep_rec->streams.begin(), R.prep_rec->streams.end());
+            R.rec_indices = R.prep_rec->indices;
+            ++prep_draw_.stats().reused;
+        }
+        const bool rects = state.last_draw.mode == 0x13 && uses_constant_indexed_rect_shader(*R.translated);
+        if (rects) R.source_own.assign(R.source_indices->begin(), R.source_indices->end());
+        else R.source_own.clear();
+        R.source_indices = &R.source_own;
+        if (!rects) prep_build_record(R, s1mem());  // the rectangle path never builds one
+        R.prep_rec = nullptr;
+        R.prep_entry = nullptr;
+        R.prep_build = false;
+    }
+    // Helper thread, under the baton: stage 1 of ticket t into its slot.
+    void ra_helper_resolve(uint64_t t) {
+        LiveCommand* c = live_ring_->peek_ticket(t);
+        Resolved& R = ra_slot(t);
+        R.reset_result();
+        R.ticket = t;
+        const rthread::SnapView view(c->snaps.data(), c->snaps.size(), live_snap_ ? live_snap_->base() : nullptr,
+                                     &ra_snap_sorted_, c->targets.data(), c->target_count);
+        if (ra_test_ == 3) std::this_thread::sleep_for(std::chrono::microseconds((t * 37) % 200));
+        ra_bind(c, &view);
+        try {
+            R.ret = gpu_draw_resolve(c->state, R, false);
+        } catch (...) {
+            R.error = std::current_exception();
+        }
+        pkt_cur_ = nullptr;  // S1's packet ends with its stage 1
+        if (s2_.parts() && R.s2 != nullptr && !R.error && !R.ret.has_value()) ra_s2_ahead(c->state, R);  // nxresolves2
+        ra_mem_.overlay(nullptr);
+        if (ra_test_ == 4 && !R.ret.has_value() && !R.error) R.shader_hash ^= 0x5A5A5A5Aull;
+    }
+    // ---- nxresolves2 NWIIU_NX_RESOLVE_S2 (render_resolve.h S2Config) ------------------------------------------
+    // Helper, under the baton, after a successful stage 1 of ticket R.ticket (ra_mem_ bound to its view). Reads only
+    // the queued command (state by value), its captured bytes and fixed configuration; writes only R's S2Slot.
+    void ra_s2_ahead(const Gx2State& state, Resolved& R) {
+        const uint64_t t0 = resolve::now_ns();
+        S2Slot& S = *R.s2;
+        const RenderMemory& m = ra_mem_;
+        const LatteTranslation& tr = *R.translated;
+        if (s2_.desc) {
+            S.spans.clear();
+            const auto put = [&](uint32_t a, uint32_t n) {
+                if (a != 0) S.spans.put(a, n, m.captured_span(a, n));
+            };
+            for (const uint32_t slot : tr.vs_sampler_slots) {
+                if (slot >= state.vertex_texture_addresses.size()) continue;
+                const uint32_t d = state.vertex_texture_addresses[slot];
+                put(d, 0x88);
+                put(d, kPktDescBytes);
+            }
+            for (const uint32_t slot : tr.ps_sampler_slots) {
+                if (slot >= state.pixel_texture_addresses.size()) continue;
+                const uint32_t d = state.pixel_texture_addresses[slot];
+                put(d, 0x88);
+                put(d, kPktDescBytes);
+                if (slot < state.pixel_sampler_addresses.size()) {
+                    const uint32_t a = state.pixel_sampler_addresses[slot];
+                    put(a, 8);
+                    put(a, drawdeltatex::kSampBytes);
+                }
+            }
+            for (const auto& cb : state.color_buffers)
+                if (cb.valid) put(cb.args[0], 0x88);
+            put(state.depth_buffer_address, 0x88);
+            put(state.depth_buffer_address, 0x40);
+            if (ra_test_ == 8) S.spans.corrupt_first(4);  // NWIIU_NX_RESOLVE_TEST=s2desc: BUG on purpose
+            R.s2_desc = true;
+            ++s2k_.h_desc;
+        }
+        if (s2_.uni) {
+            // the images gpu_uniforms_direct builds, but only from captured bytes: a range that is not captured would
+            // be read live at stage 2's time, so stage 2 builds that draw's images itself (h_uni_refused)
+            bool ok = true;
+            S.up_words = 0;
+            const auto upload = [&](uint32_t address, std::span<uint32_t> words) {
+                if constexpr (std::endian::native == std::endian::little) {
+                    if (const auto* bytes = m.captured_span(address, static_cast<uint32_t>(words.size_bytes()))) {
+                        std::memcpy(words.data(), bytes, words.size_bytes());
+                        S.up_words += words.size();
+                        return;
+                    }
+                }
+                ok = false;
+            };
+            static const std::vector<LatteUniformBlockRef> kNoRefs;
+            static const std::vector<uint32_t> kNoFetch;
+            const auto& vrefs = tr.vertex_ubind ? kNoRefs : tr.vertex_uniform_blocks;
+            const auto& vfetch = tr.vertex_ubind ? kNoFetch : tr.vertex_fetch_blocks;
+            const auto& prefs = tr.fragment_ubind ? kNoRefs : tr.fragment_uniform_blocks;
+            const auto& pfetch = tr.fragment_ubind ? kNoFetch : tr.fragment_fetch_blocks;
+            try {
+                const auto build = [&](std::vector<uint32_t>& out, unidirect::ZeroTails& zero,
+                                       std::span<const uint32_t> regs, std::span<const Gx2UniformBlockState> blocks,
+                                       const std::vector<LatteUniformBlockRef>& refs,
+                                       const std::vector<uint32_t>& fetch, size_t tail) {
+                    if (zfill_skip_) unidirect::assemble_reuse(out, zero, regs, blocks, refs, fetch, tail, upload);
+                    else unidirect::assemble(out, regs, blocks, refs, fetch, tail, upload);
+                };
+                build(S.vs, S.zvs, state.uniforms.vertex(), state.vertex_uniform_blocks, vrefs, vfetch, 4u);
+                if (ok)
+                    build(S.ps, S.zps, state.uniforms.pixel(), state.pixel_uniform_blocks, prefs, pfetch,
+                          4u + kLatteRtCompMapSlots + kLatteShadowSlots);
+            } catch (...) {
+                ok = false;
+                S.zvs.reset();
+                S.zps.reset();
+            }
+            if (ok) {
+                if (ra_test_ == 7 && !S.vs.empty()) S.vs[0] ^= 0x00800000u;  // NWIIU_NX_RESOLVE_TEST=s2uni: BUG on purpose
+                R.s2_uni = true;
+                ++s2k_.h_uni;
+            } else {
+                ++s2k_.h_uni_refused;
+            }
+        }
+        if (ra_test_ == 9) {  // NWIIU_NX_RESOLVE_TEST=s2race: BUG on purpose (TSan control), stage-2 state, no baton
+            static volatile uint32_t sink;
+            sink = cur_depth_image_;
+        }
+        s2k_.h_ns += resolve::now_ns() - t0;
+    }
+    void s2_bad(const char* what, uint32_t address) const {
+        if (s2k_.bad++ < 16)
+            std::fprintf(stderr, "nxs2-bad swap=%llu ticket=%llu what=%s address=%08X\n",
+                         static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(current_ticket_),
+                         what, address);
+    }
+    // Stage 2, uni: the helper's images become this draw's (buffers and their zero records swapped, no copy). The
+    // slot keeps the old buffers for its next ticket; capacity never shrinks (the uniform pool counts it).
+    void s2_adopt_uniforms(S2Slot& S, std::vector<uint32_t>& vs, unidirect::ZeroTails& zvs, std::vector<uint32_t>& ps,
+                           unidirect::ZeroTails& zps) {
+        if (S.vs.capacity() < vs.capacity()) S.vs.reserve(vs.capacity());
+        if (S.ps.capacity() < ps.capacity()) S.ps.reserve(ps.capacity());
+        vs.swap(S.vs);
+        ps.swap(S.ps);
+        std::swap(zvs, S.zvs);
+        std::swap(zps, S.zps);
+        uni_up_words_[0] += S.up_words;
+        ++s2k_.r_uni_used;
+    }
+    void s2_check_uniforms(const S2Slot& S, const std::vector<uint32_t>& vs, const std::vector<uint32_t>& ps) {
+        ++s2k_.r_verified;
+        if (S.vs != vs) s2_bad("uni-vs", 0);
+        else if (S.ps != ps) s2_bad("uni-ps", 0);
+    }
+    // gpu_draw_emit's span memo for one draw (desc), reset when the draw ends
+    struct S2MemoScope {
+        WiiURenderer& r;
+        S2MemoScope(WiiURenderer& self, const Resolved& R) : r(self) {
+            if (R.s2_desc && R.s2 != nullptr) {
+                r.s2_memo_ = &R.s2->spans;
+                if (!r.s2_.verify) ++r.s2k_.r_desc_used;
+            }
+        }
+        ~S2MemoScope() { r.s2_memo_ = nullptr; }
+        S2MemoScope(const S2MemoScope&) = delete;
+        S2MemoScope& operator=(const S2MemoScope&) = delete;
+    };
+    struct RaSource {
+        WiiURenderer& r;
+        uint64_t submitted() const { return r.live_ring_->submitted(); }
+        uint64_t completed() const { return r.live_ring_->completed(); }
+        bool failed() const { return r.live_ring_->failed(); }
+        resolve::Kind kind(uint64_t t) const {
+            const LiveCommand* c = r.live_ring_->peek_ticket(t);
+            return c != nullptr && r.ra_ahead(*c) && !r.ra_so_pending(*c) ? resolve::Kind::ahead : resolve::Kind::barrier;
+        }
+        void resolve(uint64_t t) { r.ra_helper_resolve(t); }
+    };
+    // Render thread, gpu_draw with the helper on: the helper's result for this draw, or stage 1 here.
+    Resolved& ra_resolved(const Gx2State& state) {
+        if ((ra_test_ == 1 || ra_test_ == 6) && !ra_held_ && current_live_ != nullptr && &state == live_state_of(current_live_))
+            while (ra_->resolved() < current_ticket_ && !live_ring_->failed()) std::this_thread::yield();
+        RaLock lock(*this);
+        auto& k = ra_->counters();
+        const uint64_t t = current_ticket_;
+        const bool queued = current_live_ != nullptr && &state == live_state_of(current_live_);
+        Resolved* R = nullptr;
+        if (queued && ra_->resolved() >= t) {
+            R = &ra_slot(t);
+            if (R->ticket != t) throw std::logic_error("nxresolve: result slot holds another ticket");
+            if (ra_mode_ == resolve::Mode::verify) ra_verify(state, *R);
+        } else {
+            // not reached by the helper yet (or a state that is not the queued one: redo, counted)
+            R = queued ? &ra_slot(t) : &ra_redo_;
+            R->reset_result();
+            R->ticket = queued ? t : 0;
+            ra_bind(current_live_, current_view_);
+            const uint64_t t0 = resolve::now_ns();
+            try {
+                R->ret = gpu_draw_resolve(state, *R, false);
+            } catch (...) {
+                pkt_cur_ = nullptr;
+                if (queued) ra_->mark(t);  // the ticket is done (stage 2 rethrows at its place)
+                throw;
+            }
+            pkt_cur_ = nullptr;
+            k.s1_self_ns += resolve::now_ns() - t0;
+            if (queued) {
+                ra_->mark(t);
+                ++k.self;
+            } else {
+                ++k.redo;
+            }
+        }
+        if (queued && R->pkt_key != 0) {
+            bool fresh = false;
+            pkt2_cur_ = pkt2_table_.find_or_claim(R->pkt_key, swap_count_, fresh);
+        }
+        return *R;
+    }
+    // NWIIU_NX_RESOLVE_AHEAD=verify: stage 1 again here (under the baton) and the same result or bad=.
+    void ra_verify(const Gx2State& state, const Resolved& got) {
+        auto& k = ra_->counters();
+        Resolved& V = ra_verify_;
+        V.reset_result();
+        ra_bind(current_live_, current_view_);
+        std::exception_ptr error;
+        try {
+            V.ret = gpu_draw_resolve(state, V, false);
+        } catch (...) {
+            error = std::current_exception();
+        }
+        pkt_cur_ = nullptr;
+        ++k.verified;
+        const char* why = nullptr;
+        const auto streams_of = [](const Resolved& r) -> std::span<const WiiUGpu::VertexStream> {
+            return r.prep_skip ? std::span<const WiiUGpu::VertexStream>(r.rec_streams)
+                               : std::span<const WiiUGpu::VertexStream>(*r.streams);
+        };
+        const auto indices_of = [](const Resolved& r) -> std::span<const uint32_t> {
+            return r.prep_skip ? std::span<const uint32_t>(*r.rec_indices) : std::span<const uint32_t>(*r.indices);
+        };
+        if ((error != nullptr) != (got.error != nullptr)) why = "error";
+        else if (error != nullptr) why = nullptr;
+        else if (V.ret != got.ret) why = "ret";
+        else if (!V.ret.has_value()) {
+            if (V.shader_hash != got.shader_hash || V.translated == nullptr || got.translated == nullptr)
+                why = "shader";
+            else if (V.max_index != got.max_index || V.range_first != got.range_first) why = "range";
+            else {
+                const auto a = streams_of(V), b = streams_of(got);
+                const auto ia = indices_of(V), ib = indices_of(got);
+                if (a.size() != b.size()) why = "streams";
+                for (size_t i = 0; why == nullptr && i < a.size(); ++i) {
+                    const auto ab = a[i].bytes(), bb = b[i].bytes();
+                    if (a[i].location != b[i].location || a[i].format != b[i].format || a[i].pitch != b[i].pitch ||
+                        ab.size() != bb.size() || !std::equal(ab.begin(), ab.end(), bb.begin()))
+                        why = "stream bytes";
+                }
+                if (why == nullptr && (ia.size() != ib.size() || !std::equal(ia.begin(), ia.end(), ib.begin())))
+                    why = "indices";
+            }
+        }
+        if (why != nullptr && k.bad++ < 16)
+            std::fprintf(stderr, "nxresolve-bad swap=%llu ticket=%llu draw#=%llu what=%s vs=%08X ps=%08X\n",
+                         static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(current_ticket_),
+                         static_cast<unsigned long long>(state.draw_count), why, state.vertex_shader_address,
+                         state.pixel_shader_address);
+    }
+    // First live_service call (render thread, every word parsed): refusals, then the helper.
+    void ra_start() {
+        ra_pending_ = false;
+        const char* why = nullptr;
+        if (!live_ || live_serial_) why = "needs NWIIU_RENDER_THREAD=1";
+        else if (live_verify_ || live_shadow_) why = "NWIIU_RENDER_THREAD_VERIFY / read check";
+        else if (so_batch_mode_ == 2 || so_gpu_on_ || so_guest_sync_ || so_audit_ || so_hoist_depth_ != 0)
+            why = "stream-out GPU batching (NWIIU_SO_BATCH=2 / SO_GPU / SO_HOIST / SO_GUEST_SYNC / SO_AUDIT)";
+        else if (prep_draw_mode_ == prepdraw::Mode::Verify || prep_draw_mode_ == prepdraw::Mode::Profile)
+            why = "NWIIU_PREP_DRAW=verify|profile";
+        else if (pkt_mode_ == drawpkt::Mode::verify) why = "NWIIU_NX_DRAW_PACKET=verify";
+        else if (cpprof::on()) why = "NWIIU_CP_PROF / NWIIU_NX_DRAW_STAGES (single-thread profile)";
+        else {
+            for (const char* k : {"NWIIU_VISUAL_TRACE", "NWIIU_GPU_DRAW_TRACE", "NWIIU_RENDER_TRACE", "NWIIU_TARGET_DUMP",
+                                  "NWIIU_DRAW_INPUT_DUMP", "NWIIU_VTX_CACHE_VERIFY", "NWIIU_RECT_DUMP", "NWIIU_FRAG_DUMP",
+                                  "NWIIU_SHADER_DUMP", "NWIIU_VISUAL_GLSL", "NWIIU_GPU_RENDER_SWAP",
+                                  "NWIIU_GPU_SKIP_TO_SWAP", "NWIIU_CAPTURE_EXPERIMENT_FILE",
+                                  "NWIIU_SHADER_CONTENT_MEMO_VERIFY"}) {
+                if (std::getenv(k) != nullptr) {
+                    why = k;
+                    break;
+                }
+            }
+        }
+        if (why != nullptr) {
+            std::fprintf(stderr, "nxresolve: mode=%s refused (%s), word off\n", resolve::mode_name(ra_mode_), why);
+            if (const char* v = std::getenv("NWIIU_NX_RESOLVE_S2"); resolve::parse_s2(v).on() || (v && v[0]))
+                std::fprintf(stderr, "nxs2: NWIIU_NX_RESOLVE_S2=%s refused (needs the resolve helper), word off\n", v);
+            return;
+        }
+        if (const char* t = std::getenv("NWIIU_NX_RESOLVE_TEST")) {
+            const std::string_view v{t};
+            ra_test_ = v == "first" ? 1 : v == "never" ? 2 : v == "slow" ? 3 : v == "scramble" ? 4 : v == "race" ? 5 : v == "nosopend" ? 6 : v == "s2uni" ? 7 : v == "s2desc" ? 8 : v == "s2race" ? 9 : 0;
+        }
+        const uint32_t lead = resolve::parse_lead(std::getenv("NWIIU_NX_RESOLVE_LEAD"));
+        ra_slots_.resize(lead);
+        s2_start(lead);  // nxresolves2 (before the helper starts: it reads s2_ and the slots)
+        if (pkt_table_.on()) {
+            pkt2_table_.configure(pkt_table_.capacity());
+            pkt2_table_.set_recycle(pkt_table_.recycle());
+        }
+        ra_ = std::make_unique<resolve::Coordinator>(lead);
+        ra_->rebase(live_ring_->completed());
+        ra_prev_render_ns_ = resolveprof::thread_cpu_ns();
+        if (ra_test_ != 2) {
+            ra_thread_ = std::thread([this] {
+                threadrole::apply(threadrole::Role::resolve);  // Switch: core 2, below the Cafe worker
+                RaSource source{*this};
+                resolve::helper_loop(*ra_, source);
+            });
+        }
+        ra_kick_.store(ra_.get(), std::memory_order_release);
+        std::fprintf(stderr, "nxresolve: mode=%s lead=%u helper=on (stage 1 on the resolve thread)\n",
+                     resolve::mode_name(ra_mode_), lead);
+    }
+    // nxresolves2: NWIIU_NX_RESOLVE_S2 (render thread, ra_start, before the helper exists)
+    void s2_start(uint32_t lead) {
+        const char* v = std::getenv("NWIIU_NX_RESOLVE_S2");
+        resolve::S2Config c = resolve::parse_s2(v);
+        if (!c.on()) {
+            if (v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0)
+                std::fprintf(stderr, "nxs2: NWIIU_NX_RESOLVE_S2=%s not understood, word off\n", v);
+            return;
+        }
+        if (c.so) std::fprintf(stderr, "nxs2: part so not built (stream-out compute is not in stage 2), ignored\n");
+        c.so = false;
+        if (c.uni && uniform_direct_mode_ != unidirect::Mode::On) {
+            std::fprintf(stderr, "nxs2: part uni off (needs NWIIU_UNIFORM_DIRECT=1)\n");
+            c.uni = false;
+        }
+        if (!c.on()) {
+            std::fprintf(stderr, "nxs2: NWIIU_NX_RESOLVE_S2=%s leaves no part, word off\n", v);
+            return;
+        }
+        if (ra_test_ == 7 || ra_test_ == 8 || ra_test_ == 9)
+            std::fprintf(stderr, "nxs2: TEST FAULT %s\n", ra_test_ == 7 ? "s2uni" : ra_test_ == 8 ? "s2desc" : "s2race");
+        s2_ = c;
+        ra_s2_slots_.clear();
+        ra_s2_slots_.resize(lead);
+        for (uint32_t i = 0; i < lead; ++i) ra_slots_[i].s2 = s2_.parts() ? &ra_s2_slots_[i] : nullptr;
+        std::fprintf(stderr, "nxs2: NWIIU_NX_RESOLVE_S2=%s (stage-2 parts on the resolve helper)\n",
+                     resolve::s2_name(s2_).c_str());
+    }
+    void ra_stop() {
+        if (ra_ == nullptr) return;
+        ra_kick_.store(nullptr, std::memory_order_release);
+        ra_->stop();
+        if (ra_thread_.joinable()) ra_thread_.join();
+    }
+    // live_stats, under the baton: the resolve: line.
+    void ra_window() {
+        const uint64_t render_now = resolveprof::thread_cpu_ns();
+        const uint64_t main_now = ra_main_cpu_.load(std::memory_order_relaxed);
+        const auto cpu = [](uint64_t now, uint64_t prev) {
+            return prev != 0 && now >= prev ? static_cast<double>(now - prev) / 300.0 / 1e6 : -1.0;
+        };
+        auto& k = ra_->counters();
+        framelog::print("%s%s\n",
+                        resolve::window_line(swap_count_, ra_mode_, live_commands_, k.helper + k.self + k.redo,
+                                             live_busy_ns_, cpu(render_now, ra_prev_render_ns_),
+                                             cpu(main_now, ra_prev_main_ns_), k)
+                            .c_str(),
+                        s2_.on() ? resolve::s2_line(s2_, s2k_).c_str() : "");  // nxresolves2
+        ra_prev_render_ns_ = render_now;
+        ra_prev_main_ns_ = main_now;
+    }
+
+    // ---- nxdrawpkt NWIIU_NX_DRAW_PACKET (draw_packet.h) ----------------------------------------------------------
+    // Stage 1 (S1 state). The packet of the queued draw being executed (by its display-list site), for the length of
+    // one gpu_draw (gpu_draw resets pkt_cur_ / pkt2_cur_ at its end). Sync / async modes and immediate draws have no
+    // site: no packet. Word off, stage 2 uses the same entry (pkt2_cur_ = pkt_cur_); nxresolve1 with the helper,
+    // stage 2 claims the same key in its own table (pkt2_table_: same keys in the same order and swaps, so the two
+    // tables sweep alike), because a later stage 1 may move or sweep pkt_table_ entries while stage 2 still runs.
+    void pkt_claim(const Gx2State& state, Resolved& R) {
+        pkt_cur_ = nullptr;
+        R.pkt_key = 0;
+        const LiveCommand* live = s1_live();
+        if (pkt_mode_ == drawpkt::Mode::off || live == nullptr || &state != live_state_of(live)) return;
+        ++pkt_stats_.draws;
+        const uint64_t key = live->site.key();
+        if (key == 0) return;
+        ++pkt_stats_.site;
+        bool fresh = false;
+        pkt_cur_ = pkt_table_.find_or_claim(key, swap_count_, fresh);
+        pkt_stats_.claims += fresh;  // nxpktcache
+        R.pkt_key = key;
+    }
+    void pkt_mismatch(const char* slot, const char* what, uint32_t a, uint32_t b) {
+        if (pkt_stats_.bad_logged >= 24) return;
+        ++pkt_stats_.bad_logged;
+        const auto& site = current_live_->site;
+        std::fprintf(stderr, "pkt-mismatch slot=%s site=%llu:%u what=%s a=%08X b=%08X swap=%llu\n", slot,
+                     static_cast<unsigned long long>(site.rec_id), site.index, what, a, b,
+                     static_cast<unsigned long long>(swap_count_));
+    }
+    // Slot 1, shader: the translation of (vs, ps, fs, content) without the three ShaderMemo map lookups, the
+    // combine and the translation map lookup. Hit = same addresses and cube mask, and the memo handle still holds
+    // (same entries, program generations, descriptor and fetch bytes). The translation map is append-only (no
+    // erase anywhere), so a stored pointer into it stays valid.
+    const LatteTranslation* pkt_shader(const Gx2State& state) {
+        rd32census::Scope rd32_scope(rd32census::kShader);  // nxsnapspan census tag
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
+        auto& p = pkt_cur_->p;
+        auto& st = pkt_stats_.shader;
+        ++st.lookups;
+        const drawprep::ShaderTriple triple{state.vertex_shader_address, state.pixel_shader_address,
+                                            state.fetch_shader_address};
+        const uint32_t cube = ps_cube_mask(state);
+        const LatteTranslation* hit = nullptr;
+        if (!p.s1) ++st.miss_new;
+        else if (p.vs != triple.vs || p.ps != triple.ps || p.fs != triple.fs || p.cube != cube) ++st.miss_key;
+        else if (pkt_stable_ & drawpkt::kStableShader) {
+            // nxpktcache: the three entries' own serials + erase epoch (another program's rehash does not count)
+            if (p.h.struct_epoch != shader_memo_.struct_epoch()) ++st.miss_epoch;
+            else if (!shader_memo_.handle_hit_stable(m1, p.h)) ++st.miss_check;
+            else hit = p.translation;
+        } else if (p.h.epoch != shader_memo_.epoch()) ++st.miss_epoch;
+        else if (!shader_memo_.handle_hit(m1, p.h)) ++st.miss_check;
+        else hit = p.translation;
+        if (hit != nullptr) {
+            ++st.hit;
+            if (pkt_mode_ == drawpkt::Mode::fast) {
+                current_shader_hash_ = p.content;
+                return hit;
+            }
+            ++st.checked;
+            const LatteTranslation* fresh = cached_shader_or_null(state);
+            if (fresh != hit || current_shader_hash_ != p.content) {
+                ++st.bad;
+                pkt_mismatch("shader", fresh != hit ? "translation" : "content", triple.vs, triple.ps);
+                p.s1 = false;
+            }
+            return fresh;
+        }
+        p.s1 = false;
+        const LatteTranslation* t = cached_shader_or_null(state);
+        uint64_t combined = 0;
+        drawprep::ShaderMemo::Handle h;
+        if (t == nullptr || !shader_memo_on_ || !shader_memo_.make_handle(triple, h, combined) ||
+            mix_cube(combined, cube) != current_shader_hash_) {
+            ++st.uncache;
+            return t;
+        }
+        const auto found = shader_translations_.find(std::tuple{triple.vs, triple.ps, triple.fs, current_shader_hash_});
+        if (found == shader_translations_.end() || found->second.get() != t) {  // the over-cap / in-line copy
+            ++st.uncache;
+            return t;
+        }
+        p.s1 = true;
+        p.vs = triple.vs;
+        p.ps = triple.ps;
+        p.fs = triple.fs;
+        p.cube = cube;
+        p.content = current_shader_hash_;
+        p.translation = t;
+        p.h = h;
+        return t;
+    }
+    // Slot 2, textures: the static-upload outcome of gpu_sampled_texture per (site, stage slot), without its
+    // lookups (target / alias / surface-cache / depth walks, layered and mip checks, the texture map). Kept only
+    // when the slow path ended in the decoded-texture map and no colour target, surface-cache entry or depth
+    // target names the image (then every earlier branch of that function needs a key that does not exist yet:
+    // the insert counters of those maps are the epoch; erasing cannot create one). Hit = same descriptor and
+    // sampler addresses, same effective descriptor bytes (binding copy / captured / live, as desc_read32 reads
+    // them) and sampler bytes (RT_MIP reads them), same epoch, not this draw's depth image. A hit still runs
+    // refresh_gpu_texture (content generation / signature / movie serial) and the LRU stamp (once per swap).
+    static constexpr uint32_t kPktDescBytes = drawpkt::kTexDescBytes;
+    using PktTexProbe = drawpkt::TexProbe<WiiUGpu::Texture, TextureKey, Surface, TexSource>;
+    using PktTex = drawpkt::TexEntry<WiiUGpu::Texture, TextureKey, Surface, TexSource>;
+    uint64_t pkt_tex_epoch() const {
+        return gpu_targets_.inserts() + depth_targets_.inserts() + depth_targets_.erases() + surface_cache_.inserts() +
+               gpu_textures_.erases() + tex_preload_adopted_.inserts() + dres_retargets_;
+    }
+    // The descriptor's bytes as every desc_read32 of this draw would read them, when one source covers all.
+    const uint8_t* pkt_desc_bytes(uint32_t d) const {
+        rd32census::DescScope rd32_scope;  // nxsnapspan census tag
+        if (texture_view_ != nullptr) {
+            if (texture_view_->covers(d, kPktDescBytes)) return texture_view_->bytes.data() + (d - texture_view_->address);
+            if (texture_view_->size != 0 && d < texture_view_->address + texture_view_->size &&
+                texture_view_->address < d + kPktDescBytes)
+                return nullptr;  // partly from the copy
+        }
+        if (desc_overlay_ != nullptr) return nullptr;
+        if (const uint8_t* p = cap_span(d, kPktDescBytes)) return p;  // nxresolves2 desc
+        return mem_.live_span(d, kPktDescBytes);
+    }
+    bool pkt_image_shared(uint32_t image, bool depth = false) const {
+        if (const auto it = gpu_targets_.lower_bound(TargetKey{image}); it != gpu_targets_.end() && it->first[0] == image)
+            return true;
+        if (surface_cache_.has_image(image)) return true;
+        if (depth) return false;  // nxtexkey: a sampled-depth outcome is a depth target by definition
+        for (const auto& [key, entry] : depth_targets_)
+            if (std::get<0>(key)[0] == image) return true;
+        return false;
+    }
+    // drawpkt::tex_slot's view of this renderer.
+    struct PktTexSide {
+        WiiURenderer& r;
+        const TargetKey* output_key;
+        const uint8_t* desc_bytes(uint32_t d) const { return r.pkt_desc_bytes(d); }
+        const uint8_t* sampler_bytes(uint32_t a) const {
+            if (const uint8_t* p = r.cap_span(a, 8)) return p;  // nxresolves2 desc
+            return r.mem_.live_span(a, 8);
+        }
+        bool need_sampler(uint32_t a) const { return r.rt_mip_on_ && a != 0; }
+        uint64_t tex_epoch() const { return r.pkt_tex_epoch(); }
+        uint32_t depth_image() const { return r.cur_depth_image_; }
+        bool image_shared(uint32_t image, bool depth) const { return r.pkt_image_shared(image, depth); }
+        static uint32_t image_of(const Surface& v) { return v.image; }
+        uint64_t swap() const { return r.swap_count_; }
+        TexSource last_src() const { return r.last_sample_src_; }
+        static bool same(const WiiUGpu::Texture& a, const WiiUGpu::Texture& b) { return a.handle == b.handle; }
+        WiiUGpu::Texture slow(uint32_t d, uint32_t sampler, PktTexProbe& probe) {
+            r.pkt_probe_ = &probe;
+            struct Clear { PktTexProbe*& p; ~Clear() { p = nullptr; } } clear{r.pkt_probe_};
+            return r.gpu_sampled_texture(d, output_key, sampler);
+        }
+        WiiUGpu::Texture hit(PktTex& e) {
+            if (e.depth) [[unlikely]] {  // nxtexkey: gpu_sampled_depth's gpu_bind path without the walks
+                auto& entry = *static_cast<DepthEntry*>(e.aux);
+                if (entry.pending.pending()) {
+                    r.gpu_->clear_depth(entry.texture, entry.pending);
+                    entry.pending = {};
+                    ++entry.writes;
+                }
+                r.last_sample_src_ = TexSource::depth_gpu;
+                return entry.texture;
+            }
+            if (e.stamp != r.swap_count_) {
+                r.gpu_texture_used_[e.key] = r.swap_count_;  // nxm4 LRU stamp, as the slow path
+                e.stamp = r.swap_count_;
+            }
+            r.refresh_gpu_texture(e.key, e.value, *e.tex);
+            r.last_sample_src_ = e.src;
+            return *e.tex;
+        }
+        void mismatch(uint32_t d, uint32_t slot, bool texture) { r.pkt_mismatch("tex", texture ? "texture" : "source", d, slot); }
+    };
+    WiiUGpu::Texture pkt_texture(uint32_t slot, uint32_t descriptor, const TargetKey* output_key, uint32_t sampler) {
+        PktTexSide side{*this, output_key};
+        return drawpkt::tex_slot<PktTexSide, PktTex, PktTexProbe>(side, pkt2_cur_->p.tex, slot, descriptor, sampler,
+                                                                  pkt_stats_.tex, pkt_mode_ == drawpkt::Mode::verify, 0,
+                                                                  pkt_bytekey_);
+    }
+    // nxdeltatex NWIIU_NX_DRAW_DELTA_TEX=1|verify (draw_delta_tex.h): the texture and sampler units of the previous
+    // draws, per stage slot, under the texture packet slot's rules. Render thread (or the synchronous renderer).
+    drawdeltatex::Mode dtex_mode_{drawdeltatex::parse(std::getenv("NWIIU_NX_DRAW_DELTA_TEX"))};
+    std::unique_ptr<drawdeltatex::State<PktTex>> dtex_{[this]() -> std::unique_ptr<drawdeltatex::State<PktTex>> {
+        if (dtex_mode_ == drawdeltatex::Mode::off) return nullptr;
+        const char* fault_word = std::getenv("NWIIU_NX_DRAW_DELTA_TEX_FAULT");  // tests only
+        const uint32_t faults = drawdeltatex::parse_faults(fault_word);
+        std::fprintf(stderr, "nxdeltatex: NWIIU_NX_DRAW_DELTA_TEX=%s (texture + sampler units per stage slot%s%s)\n",
+                     dtex_mode_ == drawdeltatex::Mode::verify ? "verify" : "1", faults ? ", TEST FAULTS " : "",
+                     faults ? fault_word : "");
+        return std::make_unique<drawdeltatex::State<PktTex>>(faults);
+    }()};
+    uint64_t dtex_swaps_{};
+    uint32_t dtex_logged_{};
+    // tex_slot's view for the kept units: a miss asks the packet slot when packets are on (and takes the outcome
+    // it stored for this call), else today's lookup; verify always checks against today's lookup.
+    struct DtTexSide : PktTexSide {
+        uint32_t stage_slot;
+        bool direct;
+        WiiUGpu::Texture slow(uint32_t d, uint32_t sampler, PktTexProbe& probe) {
+            if (direct || r.pkt2_cur_ == nullptr) return PktTexSide::slow(d, sampler, probe);  // nxresolve1: S2 packet
+            const WiiUGpu::Texture t = r.pkt_texture(stage_slot, d, output_key, sampler);
+            for (const auto& e : r.pkt2_cur_->p.tex) {
+                if (e.slot == stage_slot) {
+                    if (e.valid) probe = {true, e.tex, e.key, e.value, e.src};  // refilled or hit for this call
+                    break;
+                }
+            }
+            return t;
+        }
+        WiiUGpu::Texture hit(PktTex& e) {
+            if (r.dtex_->faults() & drawdeltatex::kFaultNoRefresh) {  // negative control only
+                r.last_sample_src_ = e.src;
+                return *e.tex;
+            }
+            return PktTexSide::hit(e);
+        }
+        void mismatch(uint32_t d, uint32_t slot, bool texture) {
+            if (r.dtex_logged_ >= 24) return;
+            ++r.dtex_logged_;
+            std::fprintf(stderr, "dtex-mismatch kind=%s slot=%u descriptor=%08X swap=%llu\n",
+                         texture ? "texture" : "source", slot, d, static_cast<unsigned long long>(r.swap_count_));
+        }
+    };
+    // The texture of one stage slot (vertex: slot, pixel: 32 + slot), as gpu_draw binds it.
+    WiiUGpu::Texture draw_texture(uint32_t stage_slot, uint32_t descriptor, const TargetKey* output_key,
+                                  uint32_t sampler) {
+        if (dtex_) {
+            const bool verify = dtex_mode_ == drawdeltatex::Mode::verify;
+            DtTexSide side{{*this, output_key}, stage_slot, verify};
+            return dtex_->texture<DtTexSide, PktTexProbe>(side, stage_slot, descriptor, sampler, verify);
+        }
+        return pkt2_cur_ != nullptr ? pkt_texture(stage_slot, descriptor, output_key, sampler)
+                                   : gpu_sampled_texture(descriptor, output_key, sampler);
+    }
+    void dtex_command() {  // a non-draw command ends the sequence
+        if (dtex_) dtex_->reset();
+    }
+    void dtex_swap() {
+        if (!dtex_ || ++dtex_swaps_ % 300 != 0) return;
+        std::fprintf(stderr, "%s\n",
+                     drawdeltatex::State<PktTex>::format(dtex_->take(), dtex_swaps_, 300.0, dtex_mode_,
+                                                         dtex_->checked(), dtex_->bad()).c_str());
+    }
+    // Slot 3, geometry: the PREP-DRAW lookup (prep_lookup: content key with the index digest, blacklist, table
+    // probe, span check) per site. Hit = every key input except the index bytes equal (compared as a word image,
+    // no hashing), index bytes and every span of the record unchanged by write generation (known for this
+    // command), no table erase or blacklist change since, and the table entry still holds the same record
+    // (serial). Needs PREP_DRAW=1|verify reuse and NX_GEN span kind fast without verify (boot line).
+    bool pkt_geom_mode() const {
+        return gen_map_ != nullptr && gen_cfg_.fast && !gen_cfg_.verify && gen_cfg_.has(wgen::kSpan) &&
+               vtx_cache_fast_on_ && gen_map_->usable();
+    }
+    // Every input of prep_draw_key except the index bytes (and the translation / flags it depends on), unhashed.
+    bool pkt_geom_image(const Gx2State& state, const LatteTranslation& translated, std::vector<uint64_t>& k,
+                        drawpkt::GeomSpan& index) {
+        const RenderMemory& m1 = s1mem();  // nxresolve1: S1 reads the resolving command's memory
+        const auto& d = state.last_draw;
+        k.push_back(reinterpret_cast<uintptr_t>(&translated));
+        k.push_back(current_shader_hash_);
+        k.push_back(uint64_t{vtx_int_on_} | uint64_t{instance_fetch_on()} << 1 | uint64_t{instancing_on()} << 2 |
+                    uint64_t{special_state_on_} << 3);
+        k.push_back((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
+        k.push_back((uint64_t{d.index_type} << 32) ^ d.offset);
+        k.push_back((uint64_t{d.instances} << 32) ^ d.base_instance);
+        uint64_t sw = 0;
+        k.push_back(specialstate::prep_key_word(special_state_on_, state.special_flags, sw));
+        k.push_back(sw);
+        if (d.indexed) {
+            const uint32_t index_size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
+            const uint64_t isz = uint64_t{d.count} * index_size;
+            if (isz == 0 || isz > (4u << 20) || uint64_t{d.indices} + isz > (uint64_t{1} << 32)) return false;
+            index = {d.indices, static_cast<uint32_t>(isz), 0};
+        }
+        for (const auto& input : translated.vertex_inputs) {
+            if (input.buffer >= state.attribute_buffers.size()) return false;
+            const auto& b = state.attribute_buffers[input.buffer];
+            k.push_back((uint64_t{b.valid} << 63) ^ (uint64_t{input.buffer} << 56) ^ b.address);
+            k.push_back((uint64_t{b.size} << 32) ^ b.stride);
+        }
+        const auto tex = [&](uint32_t descriptor) {
+            k.push_back(descriptor);
+            if (descriptor == 0) return;
+            for (const uint32_t off : {0x04u, 0x08u, 0x14u, 0x24u, 0x84u}) k.push_back(m1.read32(descriptor + off, 0));
+        };
+        for (const uint32_t slot : translated.vs_sampler_slots)
+            tex(slot < state.vertex_texture_addresses.size() ? state.vertex_texture_addresses[slot] : 0);
+        for (const uint32_t slot : translated.ps_sampler_slots)
+            tex(slot < state.pixel_texture_addresses.size() ? state.pixel_texture_addresses[slot] : 0);
+        return true;
+    }
+    using PktGeomEntry = prepdraw::Table<PrepRecord>::Entry;
+    struct PktGeomSide {
+        WiiURenderer& r;
+        const Gx2State& state;
+        const LatteTranslation& translated;
+        bool mode() const { return r.pkt_geom_mode(); }
+        bool image(std::vector<uint64_t>& out, drawpkt::GeomSpan& index) {
+            return r.pkt_geom_image(state, translated, out, index);
+        }
+        uint32_t range_gen(uint32_t a, uint32_t n) const { return r.gen_map_->range_gen(a, n); }
+        uint32_t gen_epoch() const { return r.s1_live()->gen_epoch; }
+        uint64_t epoch() const { return r.prep_draw_.erases() + r.prep_blacklist_epoch_; }
+        PrepLookup slow(drawpkt::GeomProbe<PktGeomEntry>& probe) {
+            const PrepLookup look = r.prep_lookup(state, translated);
+            if (look.rec == nullptr) return look;
+            probe.ok = true;
+            probe.entry = look.entry;
+            probe.serial = look.rec->serial;
+            probe.spans_ok = true;
+            for (const auto& [key, sig] : look.rec->spans) {
+                uint64_t lo = 0, hi = 0;
+                // span_signature's generation path covers exactly these spans (else it hashes: not kept)
+                if (!drawprep::stream_span(key, lo, hi) || hi > (uint64_t{1} << 32) || hi - lo > 0xFFFFFFFFull) {
+                    probe.spans_ok = false;
+                    break;
+                }
+                probe.spans.push_back({static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo), 0});
+            }
+            return look;
+        }
+        bool alive(const drawpkt::GeomEntry<PktGeomEntry>& e) const {
+            return e.entry->payload.built && e.entry->payload.serial == e.serial;
+        }
+        PrepLookup stored(const drawpkt::GeomEntry<PktGeomEntry>& e) const { return {&e.entry->payload, e.entry, false}; }
+        PrepLookup hit(drawpkt::GeomEntry<PktGeomEntry>& e) {
+            auto& st = r.prep_draw_.stats();  // as prep_draw_key + probe count a hit
+            ++st.draws;
+            ++st.eligible;
+            r.prep_draw_.touch(*e.entry, r.swap_count_);
+            return stored(e);
+        }
+        static bool same(const PrepLookup& a, const PrepLookup& b) { return a == b; }
+        void mismatch(const char* what) { r.pkt_mismatch("geom", what, state.vertex_shader_address, state.last_draw.indices); }
+    };
+    PrepLookup pkt_geom(const Gx2State& state, const LatteTranslation& translated) {
+        rd32census::Scope rd32_scope(rd32census::kVertex);  // nxsnapspan census tag
+        PktGeomSide side{*this, state, translated};
+        return drawpkt::geom_slot(side, pkt_cur_->p.geom, pkt_geom_scratch_, pkt_stats_.geom,
+                                  pkt_mode_ == drawpkt::Mode::verify, 0, rarena_on_ ? &pkt_geom_reuse_ : nullptr);
+    }
+    // ---- nxcull NWIIU_NX_DRAW_CULL=profile|verify|1 (draw_cull.h), render thread only ----
+    drawcull::Mode cull_mode_{[] {
+        const auto m = drawcull::parse_mode(std::getenv("NWIIU_NX_DRAW_CULL"));
+        if (m != drawcull::Mode::off) std::fprintf(stderr, "nxcull: mode=%s\n", drawcull::mode_name(m));
+        return m;
+    }()};
+    struct CullSlice {
+        drawcull::Slice slice;
+        LatteStreamOutProgram blocks;  // uniform / fetch block lists only (text dropped)
+    };
+    std::map<std::array<uint64_t, 2>, std::unique_ptr<CullSlice>> cull_slices_;
+    const LatteTranslation* cull_last_t_{};
+    std::array<uint64_t, 2> cull_last_key_{};
+    CullSlice* cull_last_{};
+    drawcull::Stats cull_stats_;
+    std::vector<uint32_t> cull_uni_;
+    uint64_t cull_bad_logged_{};
+    uint64_t cull_prev_swap_{};
+    // The slice of a translation (translated once per content key, on this thread).
+    // A translation without a disk-cache content key: the slice key is the content of its VS input
+    // (program bytes, register words, vertex inputs), memoised per translation for one swap.
+    std::unordered_map<const LatteTranslation*, std::array<uint64_t, 2>> cull_keymemo_;
+    std::array<uint64_t, 2> cull_content_key(const Gx2State& state, const LatteTranslation& translated) {
+        if (translated.cache_key != std::array<uint64_t, 2>{}) return translated.cache_key;
+        if (auto it = cull_keymemo_.find(&translated); it != cull_keymemo_.end()) return it->second;
+        std::array<uint64_t, 2> k{0xcbf29ce484222325ull, 0x84222325cbf29ce4ull};
+        try {
+            std::vector<uint32_t> regs(0xD0 / 4);
+            for (uint32_t i = 0; i < regs.size(); ++i) regs[i] = mem_.read32(state.vertex_shader_address + i * 4, 0);
+            std::vector<uint8_t> vs(mem_.read32(state.vertex_shader_address + 0xD0, 0));
+            mem_.read_bytes(mem_.read32(state.vertex_shader_address + 0xD4, 0), vs, 0);
+            k[0] = so_fnv(vs.data(), vs.size(), k[0]);
+            k[0] = so_fnv(regs.data(), regs.size() * 4, k[0]);
+            for (const auto& in : translated.vertex_inputs) k[1] = so_fnv(&in, sizeof in, k[1]);
+            k[1] = so_fnv(&k[0], sizeof k[0], k[1] ^ vs.size());
+        } catch (const std::exception&) {
+            k = {};
+        }
+        if (cull_keymemo_.size() > 4096) cull_keymemo_.clear();
+        cull_keymemo_[&translated] = k;
+        return k;
+    }
+    CullSlice* cull_slice(const Gx2State& state, const LatteTranslation& translated,
+                          const std::array<uint64_t, 2>& key) {
+        if (cull_last_t_ == &translated && cull_last_key_ == key) return cull_last_;
+        auto& slot = cull_slices_[key];
+        if (!slot) {
+            slot = std::make_unique<CullSlice>();
+            ++cull_stats_.slices;
+            try {
+                const auto words = [this](uint32_t address, uint32_t count) {
+                    std::vector<uint32_t> v(count);
+                    for (uint32_t i = 0; i < count; ++i) v[i] = mem_.read32(address + i * 4, 0);
+                    return v;
+                };
+                const std::vector<uint32_t> vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+                std::vector<uint8_t> vs(mem_.read32(state.vertex_shader_address + 0xD0, 0));
+                mem_.read_bytes(mem_.read32(state.vertex_shader_address + 0xD4, 0), vs, 0);
+                slot->blocks = translate_position_slice(vs, vs_regs, translated.vertex_inputs);
+                slot->slice = drawcull::prove_text(slot->blocks.glsl);
+            } catch (const std::exception&) {
+                slot->slice.why = drawcull::kTranslate;
+            }
+            std::string().swap(slot->blocks.glsl);
+            if (!slot->slice.ok()) slot->slice.program = socpu::Program{};  // memory: keep only the verdict
+        }
+        cull_last_t_ = &translated;
+        cull_last_key_ = key;
+        cull_last_ = slot.get();
+        return cull_last_;
+    }
+    // Returns true when the GPU call is to be skipped (mode 1 only).
+    bool cull_draw(const Gx2State& state, const LatteTranslation& translated,
+                   std::span<const WiiUGpu::VertexStream> streams, std::span<const uint32_t> indices,
+                   const WiiUGpu::Raster* raster, const WiiUGpu::Texture& target) {
+        const uint64_t t0 = cpprof::now_ns();
+        auto& st = cull_stats_;
+        ++st.draws;
+        struct Done {
+            drawcull::Stats& st;
+            uint64_t t0;
+            ~Done() { st.slice_ns += cpprof::now_ns() - t0; }
+        } done{st, t0};
+        static const bool debug_pos = NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+                                      NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_VERTEX") != nullptr;
+        if (debug_pos || !drawprep::triangle_expandable(state.last_draw.mode) || state.last_draw.instances > 1 ||
+            state.stream_out.draw_mask != 0 || indices.empty())
+            return false;
+        ++st.eligible;
+        const auto why = [&](drawcull::Why w) {
+            ++st.why[w];
+            return false;
+        };
+        const auto key = cull_content_key(state, translated);
+        if (key == std::array<uint64_t, 2>{}) return why(drawcull::kNoKey);
+        CullSlice* cs = cull_slice(state, translated, key);
+        const drawcull::Slice& sl = cs->slice;
+        if (!sl.ok()) return why(sl.why);
+        ++st.proven;
+        // bounds over the decoded stream the GPU reads
+        drawcull::Box box;
+        std::span<const uint8_t> data;
+        uint32_t pitch = 16;
+        std::span<const uint32_t> idx;
+        static const float kZero[4] = {};
+        if (sl.slot >= 0) {
+            if (static_cast<size_t>(sl.slot) >= translated.vertex_inputs.size()) return why(drawcull::kNoStream);
+            const uint32_t sem = translated.vertex_inputs[sl.slot].semantic;
+            const WiiUGpu::VertexStream* vs = nullptr;
+            for (const auto& s : streams)
+                if (s.location == sem) vs = &s;
+            if (vs == nullptr || vs->gpu_buffer != nullptr || vs->pitch == 0) return why(drawcull::kNoStream);
+            data = vs->bytes();
+            pitch = vs->pitch;
+            const size_t verts = data.size() / pitch;
+            if (verts == 0) return why(drawcull::kNoStream);
+            if (verts > indices.size()) idx = indices;  // fewer listed vertices than the stream holds
+            if (!drawcull::bounds(data, pitch, sl.comps, idx, box)) return why(drawcull::kNonFinite);
+        } else {
+            data = {reinterpret_cast<const uint8_t*>(kZero), sizeof kZero};
+        }
+        size_t image_words = 0;
+        try {
+            image_words = so_fill_uniforms(mem_, state, cs->blocks, sl.program, cull_uni_);
+        } catch (const std::exception&) {
+            return why(drawcull::kUniforms);
+        }
+        if (sl.program.uniform_words > image_words) return why(drawcull::kUniforms);
+        drawcull::Map map;
+        drawcull::Why rw{};
+        if (!drawcull::reconstruct(sl, cull_uni_.data(), cull_uni_.size(), map, &rw)) return why(rw);
+        ++st.bounded;
+        const int plane = drawcull::test_box(map, box);
+        st.note_class((target.width << 16) | (target.height & 0xFFFFu), plane >= 0);
+        if (plane < 0) return false;
+        ++st.would;
+        if (cull_mode_ == drawcull::Mode::verify) {
+            ++st.verified;
+            const uint64_t bad = drawcull::verify_outside(sl, cull_uni_.data(), cull_uni_.size(), data, pitch, plane, idx);
+            if (bad != 0) {
+                ++st.cullbad;
+                if (cull_bad_logged_++ < 16)
+                    std::fprintf(stderr, "cullbad swap=%llu draw#=%llu vs=%08X plane=%d bad=%lld\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), state.vertex_shader_address,
+                                 plane, bad == UINT64_MAX ? -1ll : static_cast<long long>(bad));
+            }
+            return false;
+        }
+        if (cull_mode_ != drawcull::Mode::on) return false;
+        if (raster != nullptr && (raster->clear.depth || raster->clear.stencil)) {
+            ++st.kept_clear;  // the pass applies this draw's clear as its load op
+            return false;
+        }
+        if (gpu_->query_active()) {
+            ++st.kept_query;
+            return false;
+        }
+        ++st.dropped;
+        return true;
+    }
+    void cull_report() {
+        const double frames = static_cast<double>(swap_count_ - cull_prev_swap_);
+        std::fprintf(stderr, "%s\n", drawcull::format_line(cull_stats_, cull_mode_, swap_count_, frames).c_str());
+        cull_stats_ = drawcull::Stats{};
+        cull_prev_swap_ = swap_count_;
+    }
+    void cull_swap() {
+        if (cull_mode_ == drawcull::Mode::off) return;
+        cull_keymemo_.clear();  // translations may be replaced between swaps
+        cull_last_t_ = nullptr;
+        if (swap_count_ % 300 == 0) cull_report();
+    }
+    void pkt_report() {
+        std::fputs(drawpkt::report(pkt_stats_, pkt_last_, swap_count_,
+                                   static_cast<double>(swap_count_ - pkt_last_swap_), pkt_table_.size(),
+                                   pkt_table_.capacity(), pkt_table_.sweeps())
+                       .c_str(),
+                   stderr);
+        if (pkt_bytekey_ != drawpkt::ByteKey::off) {  // featlog evidence (nxtexkey)
+            feat::use(feat::tex_bytekey_hits, (pkt_stats_.tex.bk_hit - pkt_last_.tex.bk_hit) +
+                                                  (pkt_stats_.tex.depth_hit - pkt_last_.tex.depth_hit));
+            feat::use(feat::tex_bytekey_bad, pkt_stats_.tex.bk_bad - pkt_last_.tex.bk_bad);
+        }
+        pkt_last_ = pkt_stats_;
+        pkt_last_swap_ = swap_count_;
+    }
+
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
+        cpprof::DrawScope cp_draw;  // nucp S0 NWIIU_CP_PROF: phase marks below
+        resolveprof::DrawScope resolve_draw(resolve_prof_.get());  // nxresolve0: S1 until split()
+        struct PktReset {  // nxdrawpkt: this draw's packets end with the draw (was PktScope)
+            WiiURenderer& r;
+            ~PktReset() {
+                if (r.ra_ == nullptr) r.pkt_cur_ = nullptr;  // nxresolve1: with the helper, S1 state (reset under the baton)
+                r.pkt2_cur_ = nullptr;
+            }
+        } pkt_reset{*this};
+        Resolved local;  // word off: today's per-draw locals
+        Resolved* rp = &local;
+        if (ra_ == nullptr) {
+            local.ret = gpu_draw_resolve(state, local, cp_draw.active);
+            pkt2_cur_ = pkt_cur_;
+        } else {
+            rp = &ra_resolved(state);  // nxresolve1: the helper's result, or stage 1 here under the baton
+        }
+        Resolved& R = *rp;
+        if (R.error) std::rethrow_exception(R.error);
+        if (R.ret.has_value()) return *R.ret;
+        resolve_draw.split();  // nxresolve0: S2 from here (targets, textures, uniforms, raster, draw)
+        if (s2_.profile) [[unlikely]] {  // nxresolves2: s2 split into tex / uni / emit
+            s2_t_tex_ = s2_t_uni_ = 0;
+            const uint64_t t0 = resolve::now_ns();
+            struct Mark {
+                WiiURenderer& r;
+                uint64_t t0;
+                ~Mark() {
+                    const uint64_t t1 = resolve::now_ns();
+                    const uint64_t tex = r.s2_t_tex_ != 0 ? r.s2_t_tex_ : t1;
+                    const uint64_t uni = r.s2_t_uni_ != 0 ? r.s2_t_uni_ : tex;
+                    r.s2k_.r_tex_ns += tex - t0;
+                    r.s2k_.r_uni_ns += uni - tex;
+                    r.s2k_.r_emit_ns += t1 - uni;
+                }
+            } mark{*this, t0};
+            return gpu_draw_emit(state, R, software_target, cp_draw);
+        }
+        return gpu_draw_emit(state, R, software_target, cp_draw);
+    }
+    // nxresolve1: stage 1 of a draw (shader + geometry lookup, vertex decode, index expansion, every early-out
+    // before them). Returns a value = gpu_draw returns it now; nullopt = R holds what stage 2 reads. Runs on the
+    // render thread (word off, or a draw the helper has not reached) or on the helper (NWIIU_NX_RESOLVE_AHEAD), always
+    // under the baton with the word on; touches only S1 state (render_resolve.h).
+    std::optional<bool> gpu_draw_resolve(const Gx2State& state, Resolved& R, bool cp_active) {
+        const RenderMemory& m1 = s1mem();
         const bool color_writes = gx2_color_writes_enabled(state.cb_color_control);
         const uint32_t target_mask = color_writes ? state.cb_target_mask : 0;
         if (!color_writes && (!raster_on_ || !gpu_->depth_supported())) {
@@ -5136,60 +7655,17 @@ private:
             note_primitive_skip(state.last_draw.mode);
             return true;
         }
-        const auto fallback = [&](std::string_view reason,
-                                  uint32_t input_buffer = UINT32_MAX) {
-            // stage 2d: the software path reads whole buffers; this pair's
-            // later draws are copied as stage 2c
-            if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_mark_full(state);
-            if (flightrec::on()) {
-                flightrec::note_fallback(std::string(reason).c_str(),
-                                         state.draw_count);
-            }
-            if (const char* trace = NWII_CACHED_GETENV("NWIIU_GPU_FALLBACK_TRACE")) {
-                // Repeated failures in a loading screen can exhaust the trace
-                // before the first interactive scene. Keep diagnostics bounded.
-                static thread_local uint32_t reports = 0;
-                static thread_local std::set<std::tuple<uint32_t, uint32_t, std::string>> seen;
-                if (reports < 128 && (std::string_view(trace) != "unique" ||
-                        seen.emplace(state.vertex_shader_address, state.pixel_shader_address,
-                                     reason).second)) {
-                    ++reports;
-                    std::fprintf(
-                        stderr,
-                        "GPU-FALLBACK-REASON draw#%llu reason=%.*s "
-                        "vs=%08X ps=%08X fs=%08X mode=%u count=%u "
-                        "input=%u source=%u/%08X+%u/%u attr0=%u/%08X+%u/%u\n",
-                        static_cast<unsigned long long>(state.draw_count),
-                        static_cast<int>(reason.size()), reason.data(),
-                        state.vertex_shader_address,
-                        state.pixel_shader_address,
-                        state.fetch_shader_address, state.last_draw.mode,
-                        state.last_draw.count, input_buffer,
-                        input_buffer < state.attribute_buffers.size()
-                            ? state.attribute_buffers[input_buffer].valid
-                            : 0,
-                        input_buffer < state.attribute_buffers.size()
-                            ? state.attribute_buffers[input_buffer].address
-                            : 0,
-                        input_buffer < state.attribute_buffers.size()
-                            ? state.attribute_buffers[input_buffer].size
-                            : 0,
-                        input_buffer < state.attribute_buffers.size()
-                            ? state.attribute_buffers[input_buffer].stride
-                            : 0,
-                        state.attribute_buffers[0].valid,
-                        state.attribute_buffers[0].address,
-                        state.attribute_buffers[0].size,
-                        state.attribute_buffers[0].stride);
-                }
-            }
-            return false;
+        bool so_gpu_none = false;  // nxresolve1: the helper never sees stream-out batching (refused with the word)
+        bool& so_gpu_draw = ra_ != nullptr ? so_gpu_none : so_gpu_draw_;
+        const auto fallback = [&](std::string_view reason, uint32_t input_buffer = UINT32_MAX) {
+            return draw_fallback(state, reason, input_buffer, so_gpu_draw, s1_live(), current_shader_hash_, false);
         };
         if (state.vertex_shader_address == 0 ||
             state.pixel_shader_address == 0 ||
             state.fetch_shader_address == 0) {
             return fallback("missing-shader-address");
         }
+        pkt_claim(state, R);  // nxdrawpkt: this draw's packet (pkt_cur_), null = today's path; reset in gpu_draw
         if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_SHADER");
             skip != nullptr) {
             const uint32_t address =
@@ -5203,7 +7679,7 @@ private:
         try {
             {
                 framecost::Scope cost(framecost::Translate);
-                translated_ptr = cached_shader_or_null(state);
+                translated_ptr = pkt_cur_ != nullptr ? pkt_shader(state) : cached_shader_or_null(state);
             }
             if (translated_ptr == nullptr) {
                 return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
@@ -5215,21 +7691,21 @@ private:
                              static_cast<unsigned long long>(state.draw_count),
                              error.what());
                 const uint32_t address = state.vertex_shader_address;
-                const uint32_t size = mem_.read32(address + 0xD0, 0);
-                const uint32_t data = mem_.read32(address + 0xD4, 0);
+                const uint32_t size = m1.read32(address + 0xD0, 0);
+                const uint32_t data = m1.read32(address + 0xD4, 0);
                 std::fprintf(stderr,
                              "GPU-VS-DATA shader=%08X size=%08X data=%08X bytes=",
                              address, size, data);
                 for (uint32_t i = 0; i < 16 && i < size; ++i) {
                     std::fprintf(stderr, "%02X",
-                                 mem_.read8(data + i, 0));
+                                 m1.read8(data + i, 0));
                 }
                 std::fputc('\n', stderr);
                 static bool shader_dumped = false;
                 if (!shader_dumped) {
                     shader_dumped = true;
                     std::vector<uint8_t> bytes(size);
-                    mem_.read_bytes(data, bytes, 0);
+                    m1.read_bytes(data, bytes, 0);
                     std::ofstream dump("/tmp/colorsplash-vs.bin",
                                        std::ios::binary);
                     dump.write(reinterpret_cast<const char*>(bytes.data()),
@@ -5239,7 +7715,12 @@ private:
             return fallback(error.what());
         }
         const LatteTranslation& translated = *translated_ptr;
-        if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_publish(state, translated);
+        if (live_snap_level_ >= 2 && s1_live() != nullptr) live_use_publish(state, translated);
+        if (cp_active) {
+            cpprof::mark(cpprof::Shader);
+            if (!translated.vertex_fetch_blocks.empty() || !translated.fragment_fetch_blocks.empty())
+                cpprof::count(cpprof::FetchDraws);
+        }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
@@ -5262,44 +7743,32 @@ private:
         PrepRecord* prep_rec = nullptr;
         prepdraw::Table<PrepRecord>::Entry* prep_entry = nullptr;
         bool prep_build = false;
-        prepdraw::Digest prep_digest;
         const bool prep_reuse = (prep_draw_mode_ == prepdraw::Mode::Reuse ||
                                  prep_draw_mode_ == prepdraw::Mode::Verify) &&
-                                prep_reuse_allowed();
+                                prep_reuse_allowed() &&
+                                !so_gpu_draw;  // yoshidraw2: memory under pending records is stale
         if (prep_reuse) {
-            auto& st = prep_draw_.stats();
-            if (prep_draw_key(state, translated, prep_digest) &&
-                prep_blacklist_.count(prep_digest.a ^ prep_digest.b) == 0) {
-                prepdraw::Table<PrepRecord>::Entry* entry = nullptr;
-                const auto probe = prep_draw_.probe(prep_digest, swap_count_, &entry);
-                prep_entry = entry;
-                if (entry != nullptr && entry->payload.built) {
-                    if (prep_spans_current(entry->payload)) {
-                        prep_rec = &entry->payload;
-                    } else {
-                        ++st.stale;
-                        const uint64_t tag = prep_digest.a ^ prep_digest.b;
-                        if (++prep_stale_counts_[tag] >= 3) {
-                            if (prep_blacklist_.size() >= 4096) prep_blacklist_.clear();
-                            prep_blacklist_.insert(tag);
-                        }
-                        prep_draw_bytes_ -= entry->payload.bytes;
-                        entry->payload = PrepRecord{};  // rebuilt below from the legacy path
-                        prep_build = true;
-                    }
-                } else if (entry != nullptr && probe != decltype(probe)::Miss) {
-                    prep_build = prep_draw_bytes_ < prep_draw_budget_;
-                }
-            }
+            // nxdrawpkt slot 3: the same lookup through this site's packet
+            const PrepLookup look = pkt_cur_ != nullptr ? pkt_geom(state, translated) : prep_lookup(state, translated);
+            prep_rec = look.rec;
+            prep_entry = look.entry;
+            prep_build = look.build;
         }
         const bool prep_skip = prep_rec != nullptr && prep_draw_mode_ == prepdraw::Mode::Reuse;
+        if (cp_active) {
+            cpprof::mark(cpprof::Prep);
+            cpprof::count(prep_skip ? cpprof::PrepReused : cpprof::LegacyGeom);
+        }
         prep_keys_.clear();
-        std::vector<uint32_t> legacy_source_indices;
+        std::vector<uint32_t>& legacy_source_indices =  // nxdrawalloc: reused member when the word is on
+            rarena_on_ ? rarena_legacy_indices_ : R.legacy_own;
+        legacy_source_indices.clear();
         drawprep::IndexRange index_range;
         bool range_mode = false;
         if (vtx_range_on_ && !prep_skip) {
+            rd32census::Scope rd32_scope(rd32census::kIndex);  // nxsnapspan census tag
             index_range = drawprep::read_indices(
-                mem_, drawprep_desc(state.last_draw), prep_source_indices_);
+                m1, drawprep_desc(state.last_draw), prep_source_indices_);
             range_mode = !index_range.empty &&
                          index_range.max_index - index_range.min_index <
                              drawprep::max_range_vertices;
@@ -5307,11 +7776,18 @@ private:
         if (range_mode || vtx_cache_on_ || shader_memo_on_) {
             prep_stats_tick(state);
         }
+        if (so_gpu_draw && !range_mode) {  // yoshidraw2: gathers need the index range
+            so_gpu_draw = false;
+            ++so_stats_.read_sites[3];
+            so_flush(sobatch::Read);
+        }
+        bool so_gpu_served = false;
         if (prep_draw_mode_ == prepdraw::Mode::Profile) {
             prep_draw_profile(state, translated);
         }
         if (!range_mode && !prep_skip) {
-            legacy_source_indices = draw_indices(state.last_draw);
+            if (rarena_on_) draw_indices_into(state.last_draw, legacy_source_indices, m1);
+            else draw_indices_into(state.last_draw, legacy_source_indices, m1);
             if (vtx_range_on_) {
                 ++prep_fallback_draws_;
             }
@@ -5330,13 +7806,21 @@ private:
             max_index = prep_rec->max_index;
             range_first = prep_rec->range_first;
         }
-        std::vector<WiiUGpu::VertexStream> streams;
+        // nucp S1 NWIIU_DRAW_SCRATCH=1: per-draw vectors are reused members.
+        // nxresolve1: with the helper every queued draw keeps its own (slot) vectors until stage 2 is done
+        std::vector<WiiUGpu::VertexStream>& streams =
+            draw_scratch_on_ && ra_ == nullptr ? draw_scratch_.streams : R.streams_own;
+        const bool stream_pool = rarena_on_ && (draw_scratch_on_ || ra_ != nullptr);  // nxdrawalloc: last draw's byte buffers back
+        if (stream_pool)
+            for (auto& old_stream : streams) rarena_stream_bufs_.give(std::move(old_stream.data));
+        streams.clear();
         // A prepared hit already checked the fetch program and owns the
         // decoded streams. Verification and instanced draws still decode.
         if (!prep_skip) streams.reserve(translated.vertex_inputs.size());
         const auto& rates = !prep_skip && instance_fetch_on()
                                 ? fetch_rates(state) : no_fetch_rates();
         for (const auto& input : prep_skip ? no_vertex_inputs() : translated.vertex_inputs) {
+            rd32census::Scope rd32_scope(rd32census::kVertex);  // nxsnapspan census tag
             if (input.buffer >= state.attribute_buffers.size()) {
                 return fallback("vertex-input-buffer-index-out-of-range");
             }
@@ -5397,6 +7881,7 @@ private:
                                           : source.size / source.stride;
             WiiUGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
+            if (stream_pool) stream.data = rarena_stream_bufs_.take();  // empty, capacity of an earlier stream
             if (!source.valid) {
                 // A shared fetch shader can declare extra inputs for lighting
                 // even on unlit quads. Keep the same pipeline layout and supply
@@ -5412,6 +7897,28 @@ private:
                 }
                 streams.push_back(std::move(stream));
                 continue;
+            }
+            if (so_gpu_draw && !so_batch_.empty() && so_batch_.overlaps(source.address, source.size)) {
+                // yoshidraw2 NWIIU_SO_GPU: pending records -> gather on the GPU
+                sobatch::Gather g;
+                const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+                const auto serve = sobatch::plan_gather(
+                    so_batch_.jobs(), source.address, source.stride, input.offset,
+                    drawprep::wide_components(input.data_format),
+                    drawprep::element_bytes(input.data_format), input.endian, range_first,
+                    max_index - range_first + 1, available, g);
+                ++so_stats_.serves[serve];
+                if (serve == sobatch::ServeOk && !narrow) {
+                    gpu_->so_gpu_gather(g, stream);
+                    so_gpu_served = true;
+                    streams.push_back(std::move(stream));
+                    continue;
+                }
+                if (serve != sobatch::ServeNotPending) {
+                    so_gpu_draw = false;
+                    ++so_stats_.read_sites[4];
+                    so_flush(sobatch::Read);  // the rest of this draw reads memory
+                }
             }
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
@@ -5437,7 +7944,7 @@ private:
                 const auto decode_into = [&](std::vector<uint8_t>& out) {
                     out.assign(static_cast<size_t>(range_count) * stream.pitch,
                                0);
-                    drawprep::decode_vertices(mem_, fmt, source.address,
+                    drawprep::decode_vertices(m1, fmt, source.address,
                                               source.stride, available,
                                               stream_first, range_count,
                                               out.data());
@@ -5452,9 +7959,9 @@ private:
                     const auto signature = [&](bool fresh = true) {
                         if (vtx_cache_fast_on_) {
                             return stream_cache_.span_signature(
-                                mem_, key, swap_count_, fresh);
+                                m1, key, swap_count_, fresh);
                         }
-                        return drawprep::raw_stream_signature(mem_, key);
+                        return drawprep::raw_stream_signature(m1, key);
                     };
                     if (vtx_view_on_) {
                         if (auto hit = stream_cache_.find_shared(
@@ -5514,7 +8021,7 @@ private:
                         if (component >= narrow_n) {
                         } else if (input.data_format == 25) {
                             const uint32_t packed = decode_latte_vertex_word(
-                                mem_.read32(base, 0), input.endian);
+                                m1.read32(base, 0), input.endian);
                             const uint32_t bits = component == 3 ? 2u : 10u;
                             const uint32_t shift = component * 10u;
                             const uint32_t mask = (1u << bits) - 1u;
@@ -5533,11 +8040,11 @@ private:
                         } else if (input.data_format == 32 ||
                                    input.data_format == 16) {
                             value = half_to_float(
-                                mem_.read16(base + component * 2, 0));
+                                m1.read16(base + component * 2, 0));
                         } else if (input.data_format == 15 ||
                                    input.data_format == 31) {
                             const uint16_t raw =
-                                mem_.read16(base + component * 2, 0);
+                                m1.read16(base + component * 2, 0);
                             if (input.num_format == 0) {
                                 value = input.is_signed
                                             ? std::max(-1.0f,
@@ -5550,7 +8057,7 @@ private:
                             }
                         } else {
                             const uint8_t b =
-                                mem_.read8(base + component, 0);
+                                m1.read8(base + component, 0);
                             value = input.num_format == 0
                                         ? (input.is_signed
                                                ? std::max(-1.0f,
@@ -5580,7 +8087,7 @@ private:
                 for (uint32_t component = 0; component < components;
                      ++component) {
                     const uint32_t value = decode_latte_vertex_word(
-                        mem_.read32(
+                        m1.read32(
                             source.address + vertex * source.stride +
                                 input.offset + component * 4,
                             0),
@@ -5593,6 +8100,7 @@ private:
             }
             streams.push_back(std::move(stream));
         }
+        if (so_gpu_served) ++so_stats_.served_draws;
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count <= 20) {
             for (size_t stream_index = 0; stream_index < streams.size();
@@ -5619,7 +8127,9 @@ private:
             }
         }
 
-        std::vector<uint32_t> indices;
+        std::vector<uint32_t>& indices =
+            draw_scratch_on_ && ra_ == nullptr ? draw_scratch_.indices : R.indices_own;
+        indices.clear();
         if (prep_skip) {
             // indices come from the record (indices_use below)
         } else if (range_mode) {
@@ -5629,8 +8139,8 @@ private:
         } else if (drawprep::line_expandable(state.last_draw.mode)) {
             drawprep::expand_lines(state.last_draw.mode, source_indices, 0, indices);
         } else {
-            const auto triangles =
-                triangle_indices(state.last_draw.mode, source_indices);
+            std::vector<int>& triangles = rarena_on_ ? rarena_triangles_ : R.triangles_own;
+            triangle_indices_into(state.last_draw.mode, source_indices, triangles);
             indices.reserve(triangles.size());
             for (const int index : triangles) {
                 indices.push_back(static_cast<uint32_t>(index));
@@ -5646,10 +8156,10 @@ private:
             for (const auto& input : translated.vertex_inputs)
                 any |= instance_rate_input(rates, input.semantic);
             if (any && drawprep::deinstance_fits(n, vcount, indices.size())) {
-                const uint32_t count = mem_.read32(state.fetch_shader_address + 0x14, 0);
+                const uint32_t count = m1.read32(state.fetch_shader_address + 0x14, 0);
                 const std::array<uint32_t, 2> custom{
-                    mem_.read32(state.fetch_shader_address + 0x18, 0),
-                    mem_.read32(state.fetch_shader_address + 0x1C, 0)};
+                    m1.read32(state.fetch_shader_address + 0x18, 0),
+                    m1.read32(state.fetch_shader_address + 0x1C, 0)};
                 std::vector<uint32_t> divisors(streams.size(), 1);
                 for (size_t i = 0; i < streams.size(); ++i) {
                     for (const auto& rate : rates) {
@@ -5675,7 +8185,7 @@ private:
                         if (first > UINT32_MAX - element_count)
                             return fallback("instance-count-overflow", input.buffer);
                         std::vector<uint8_t> elements(size_t{element_count} * stream.pitch, 0);
-                        drawprep::decode_vertices(mem_, fmt, src.address, src.stride,
+                        drawprep::decode_vertices(m1, fmt, src.address, src.stride,
                                                   available, first, element_count, elements.data());
                         stream.data = drawprep::spread_instance_stream(
                             elements, stream.pitch, n, vcount, divisors[i]);
@@ -5692,6 +8202,46 @@ private:
                 }
             }
         }
+        cpprof::mark(cpprof::Geometry);
+        // nxresolve1: what stage 2 reads (gpu_draw_emit)
+        R.translated = &translated;
+        R.shader_hash = current_shader_hash_;
+        R.prep_rec = prep_rec;
+        R.prep_entry = prep_entry;
+        R.prep_build = prep_build;
+        R.prep_skip = prep_skip;
+        R.range_mode = range_mode;
+        R.max_index = max_index;
+        R.range_first = range_first;
+        R.streams = &streams;
+        R.indices = &indices;
+        R.source_indices = &source_indices;
+        if (ra_ != nullptr) ra_seal(state, R);  // the helper may be ahead: copy what lives in S1 tables
+        return std::nullopt;
+    }
+    // nxresolve1: stage 2 of a draw (targets, textures, uniforms, raster, GPU calls) from stage 1's result. Render
+    // thread only; reads nothing of S1 state but R (the word on: R may come from the helper).
+    bool gpu_draw_emit(const Gx2State& state, Resolved& R, SDL_Texture* software_target,
+                       cpprof::DrawScope& cp_draw) {
+        const LatteTranslation& translated = *R.translated;
+        S2MemoScope s2_memo(*this, R);  // nxresolves2 desc
+        if (ra_test_ == 5) {  // NWIIU_NX_RESOLVE_TEST=race: BUG on purpose (TSan control), S1 state without the baton
+            static volatile uint64_t sink;
+            sink = current_shader_hash_;
+        }
+        const bool color_writes = gx2_color_writes_enabled(state.cb_color_control);  // as stage 1 computed them
+        const uint32_t target_mask = color_writes ? state.cb_target_mask : 0;
+        PrepRecord* const prep_rec = R.prep_rec;  // word off only (null with the helper)
+        const bool prep_skip = R.prep_skip;
+        [[maybe_unused]] const bool range_mode = R.range_mode;
+        [[maybe_unused]] uint32_t max_index = R.max_index;
+        [[maybe_unused]] uint32_t range_first = R.range_first;
+        std::vector<WiiUGpu::VertexStream>& streams = *R.streams;
+        std::vector<uint32_t>& indices = *R.indices;
+        const std::vector<uint32_t>& source_indices = *R.source_indices;
+        const auto fallback = [&](std::string_view reason, uint32_t input_buffer = UINT32_MAX) {
+            return draw_fallback(state, reason, input_buffer, so_gpu_draw_, current_live_, R.shader_hash, true);
+        };
         const TargetKey output_key =
             target_key(color_surface(state.color_buffers[0].args[0]));
         // pmfix: this draw's depth attachment and active colour set, decided
@@ -5742,13 +8292,20 @@ private:
         } else if (visual_trace_active()) {
             ps_exports = pixel_export_mask(state);
         }
+        cpprof::mark(cpprof::Plan);
         const bool component_map = latte_rt_comp_map_enabled();
         std::array<uint32_t, kLatteRtCompMapSlots> component_maps;
         if (component_map) component_maps.fill(kLatteCompMapIdentity);
         const bool collect_tags = visual_trace_on_ && visual_trace_active();
-        std::vector<SampleTag> sample_tags;
+        std::vector<SampleTag> sample_tags_local;
+        std::vector<SampleTag>& sample_tags =
+            draw_scratch_on_ ? draw_scratch_.sample_tags : sample_tags_local;
+        sample_tags.clear();
         if (collect_tags) sample_tags.reserve(translated.ps_sampler_slots.size());
-        std::vector<WiiUGpu::Texture> vertex_sampled;
+        std::vector<WiiUGpu::Texture> vertex_sampled_local;
+        std::vector<WiiUGpu::Texture>& vertex_sampled =
+            draw_scratch_on_ ? draw_scratch_.vertex_sampled : vertex_sampled_local;
+        vertex_sampled.clear();
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
             if (slot >= state.vertex_texture_addresses.size()) {
@@ -5763,8 +8320,7 @@ private:
             TextureView view(texture_view_, state.vertex_bindings.get(
                 slot, state.vertex_texture_addresses[slot]));
             try {
-                vertex_sampled.push_back(gpu_sampled_texture(
-                    state.vertex_texture_addresses[slot], &output_key));
+                vertex_sampled.push_back(draw_texture(slot, state.vertex_texture_addresses[slot], &output_key, 0u));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     std::fprintf(stderr,
@@ -5775,7 +8331,10 @@ private:
                 return fallback(error.what());
             }
         }
-        std::vector<WiiUGpu::Texture> sampled;
+        std::vector<WiiUGpu::Texture> sampled_local;
+        std::vector<WiiUGpu::Texture>& sampled =
+            draw_scratch_on_ ? draw_scratch_.sampled : sampled_local;
+        sampled.clear();
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
             if (slot >= state.pixel_texture_addresses.size()) {
@@ -5792,15 +8351,16 @@ private:
             TextureView view(texture_view_, state.pixel_bindings.get(
                 slot, state.pixel_texture_addresses[slot]));
             try {
-                sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot], &output_key,
-                    slot < state.pixel_sampler_addresses.size()
-                        ? state.pixel_sampler_addresses[slot]
-                        : 0u));
+                const uint32_t sampler_address = slot < state.pixel_sampler_addresses.size()
+                                                     ? state.pixel_sampler_addresses[slot]
+                                                     : 0u;
+                sampled.push_back(draw_texture(32 + slot, state.pixel_texture_addresses[slot], &output_key,
+                                               sampler_address));
                 if (component_map) {
                     capture_rt_component_map(component_maps, slot, last_sample_src_, [&] {
                         return desc_read32(state.pixel_texture_addresses[slot] + 0x84);
                     });
+                    rsw_bind(component_maps, slot, sampled.back());  // nxrswview
                 }
                 if (collect_tags) {
                     sample_tags.push_back({slot, last_sample_src_,
@@ -5855,21 +8415,123 @@ private:
                     pixels[0], pixels[1], pixels[2], pixels[3]);
             }
         }
-        std::vector<uint32_t> vertex_uniforms;
-        std::vector<uint32_t> pixel_uniforms;
+        if (s2_.profile) s2_t_tex_ = resolve::now_ns();  // nxresolves2 profile
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Textures);
+            cpprof::count(cpprof::SampledSlots, vertex_sampled.size() + sampled.size());
+        }
+        std::vector<uint32_t> vertex_uniforms_local;
+        std::vector<uint32_t> pixel_uniforms_local;
+        // nucp S1 NWIIU_UNIFORM_DIRECT: =1 draws from the reused images, =verify
+        // builds both, counts differences and draws from the legacy ones.
+        const bool uni_direct = uniform_direct_mode_ == unidirect::Mode::On;
+        // nxL1A NWIIU_NX_UNIFORM_INPLACE=1: =1 builds into the GPU batch's pooled buffers
+        // (kept as the staged copy); own scratch when the pool says no.
+        std::vector<uint32_t>* uni_vs_buf = &uni_scratch_vs_;
+        std::vector<uint32_t>* uni_ps_buf = &uni_scratch_ps_;
+        uni_zero_cur_vs_ = &uni_zero_vs_;
+        unidirect::ZeroTails* uni_zero_cur_ps = &uni_zero_ps_;
+        if (uni_direct && gpu_ && gpu_->uniform_inplace()) {
+            if (auto* b = gpu_->uniform_scratch(0)) { uni_vs_buf = &b->words; uni_zero_cur_vs_ = &b->zero; }
+            if (auto* b = gpu_->uniform_scratch(1)) { uni_ps_buf = &b->words; uni_zero_cur_ps = &b->zero; }
+        }
+        std::vector<uint32_t>& vertex_uniforms = uni_direct ? *uni_vs_buf : vertex_uniforms_local;
+        std::vector<uint32_t>& pixel_uniforms = uni_direct ? *uni_ps_buf : pixel_uniforms_local;
+        // nxregspan NWIIU_NX_UNIFORM_REGSPAN: register extents of this draw's two banks
+        uint32_t regs_vs = regspan::kWhole, regs_ps = regspan::kWhole;
+        if (regspan_mode_ != regspan::Mode::Off) {
+            const uint32_t vs = regspan::extent(state.uniforms.vertex_words(), regspan_fault_);
+            const uint32_t ps = regspan::extent(state.uniforms.pixel_words(), regspan_fault_);
+            regspan_census_.add(0, vs);
+            regspan_census_.add(1, ps);
+            if (regspan_mode_ != regspan::Mode::Profile) regs_vs = vs, regs_ps = ps;
+        }
+        // nxdrawdirect NWIIU_NX_DD_USED: assemble the register bank only up to the highest c[] vector the shaders read
+        size_t asm_vs = regs_vs == regspan::kWhole ? SIZE_MAX : size_t{regs_vs};
+        size_t asm_ps = regs_ps == regspan::kWhole ? SIZE_MAX : size_t{regs_ps};
+        if (dx_used_on_ && uniform_direct_mode_ == unidirect::Mode::On && regspan_mode_ != regspan::Mode::Verify &&
+            (translated.cache_key[0] | translated.cache_key[1]) != 0) [[unlikely]] {
+            drawdirect::PairExtent pe = dx_memo_.get(translated.cache_key[0], translated.cache_key[1], [&] {
+                return drawdirect::extents_of(translated);
+            });
+            if (state.stream_out.draw_mask != 0) pe.vs = drawdirect::kBankWords;  // the SO kernel reads the VS image
+            asm_vs = drawdirect::assemble_words(asm_vs, pe.vs);
+            asm_ps = drawdirect::assemble_words(asm_ps, pe.ps);
+            dx_stats_.note(pe.vs, drawdirect::kBankWords, pe.vs == drawdirect::kBankWords);
+            dx_stats_.note(pe.ps, drawdirect::kBankWords, pe.ps == drawdirect::kBankWords);
+            if (regspan_mode_ == regspan::Mode::On) {  // the ring write follows the shorter extent too
+                if (regs_vs != regspan::kWhole) regs_vs = uint32_t(std::min<size_t>(regs_vs, asm_vs));
+                if (regs_ps != regspan::kWhole) regs_ps = uint32_t(std::min<size_t>(regs_ps, asm_ps));
+            }
+        }
+        const uint64_t ublock_t0 = ublock_ ? ublock::now_ns() : 0;  // nxublock
+        // nxublock step 1: a block-bound stage (ublock_glsl.h) has the layout of a stage without block reads
+        // (b[1], no fbN[]): every image / suffix offset below follows it; the blocks are bound instead
+        static const std::vector<LatteUniformBlockRef> kUbNoRefs;
+        static const std::vector<uint32_t> kUbNoFetch;
+        const auto& ub_vrefs = translated.vertex_ubind ? kUbNoRefs : translated.vertex_uniform_blocks;
+        const auto& ub_vfetch = translated.vertex_ubind ? kUbNoFetch : translated.vertex_fetch_blocks;
+        const auto& ub_prefs = translated.fragment_ubind ? kUbNoRefs : translated.fragment_uniform_blocks;
+        const auto& ub_pfetch = translated.fragment_ubind ? kUbNoFetch : translated.fragment_fetch_blocks;
         try {
-            vertex_uniforms =
-                gpu_uniforms(state.uniforms.vertex(),
-                             state.vertex_uniform_blocks,
-                             translated.vertex_uniform_blocks,
-                             translated.vertex_fetch_blocks);
-            pixel_uniforms =
-                gpu_uniforms(state.uniforms.pixel(),
-                             state.pixel_uniform_blocks,
-                             translated.fragment_uniform_blocks,
-                             translated.fragment_fetch_blocks,
-                             (latte_alpha_test_enabled() ? 4u : 0u) +
-                                 (component_map ? kLatteRtCompMapSlots : 0u));
+            if (uniform_direct_mode_ != unidirect::Mode::On) {
+                vertex_uniforms_local =
+                    gpu_uniforms(state.uniforms.vertex(),
+                                 state.vertex_uniform_blocks,
+                                 ub_vrefs,
+                                 ub_vfetch);
+                pixel_uniforms_local =
+                    gpu_uniforms(state.uniforms.pixel(),
+                                 state.pixel_uniform_blocks,
+                                 ub_prefs,
+                                 ub_pfetch,
+                                 (alpha_test_on() ? 4u : 0u) +
+                                     (component_map ? kLatteRtCompMapSlots : 0u));
+            }
+            if (uniform_direct_mode_ != unidirect::Mode::Off && R.s2_uni && !s2_.verify) {
+                // nxresolves2 uni: the helper built both images from this command's captured bytes
+                s2_adopt_uniforms(*R.s2, *uni_vs_buf, *uni_zero_cur_vs_, *uni_ps_buf, *uni_zero_cur_ps);
+            } else if (uniform_direct_mode_ != unidirect::Mode::Off) {
+                gpu_uniforms_direct(*uni_vs_buf, state.uniforms.vertex(),
+                                    state.vertex_uniform_blocks,
+                                    ub_vrefs,
+                                    ub_vfetch, 4u, *uni_zero_cur_vs_, asm_vs);
+                gpu_uniforms_direct(*uni_ps_buf, state.uniforms.pixel(),
+                                    state.pixel_uniform_blocks,
+                                    ub_prefs,
+                                    ub_pfetch,
+                                    4u + kLatteRtCompMapSlots + kLatteShadowSlots, *uni_zero_cur_ps, asm_ps);
+                if (regspan_mode_ == regspan::Mode::Verify) {
+                    // the images against the ones built without the word
+                    const auto check = [&](const std::vector<uint32_t>& image, std::span<const uint32_t> registers,
+                                           std::span<const Gx2UniformBlockState> blocks,
+                                           std::span<const LatteUniformBlockRef> refs,
+                                           std::span<const uint32_t> fetch) {
+                        unidirect::ZeroTails fresh;
+                        regspan_ref_.clear();
+                        gpu_uniforms_direct(regspan_ref_, registers, blocks, refs, fetch, 0, fresh, registers.size());
+                        ++regspan_census_.checked;
+                        regspan_census_.bad += image != regspan_ref_;
+                    };
+                    check(*uni_vs_buf, state.uniforms.vertex(), state.vertex_uniform_blocks, ub_vrefs, ub_vfetch);
+                    check(*uni_ps_buf, state.uniforms.pixel(), state.pixel_uniform_blocks, ub_prefs, ub_pfetch);
+                }
+                if (uniform_direct_mode_ == unidirect::Mode::Verify) {
+                    ++uni_verify_draws_;
+                    if (uni_scratch_vs_ != vertex_uniforms_local ||
+                        uni_scratch_ps_ != pixel_uniforms_local) {
+                        if (++uni_verify_bad_ <= 16) {
+                            std::fprintf(stderr,
+                                         "UNIFORM-DIRECT-MISMATCH swap=%llu draw#=%llu vs=%zu/%zu ps=%zu/%zu\n",
+                                         static_cast<unsigned long long>(swap_count_),
+                                         static_cast<unsigned long long>(state.draw_count),
+                                         uni_scratch_vs_.size(), vertex_uniforms_local.size(),
+                                         uni_scratch_ps_.size(), pixel_uniforms_local.size());
+                        }
+                    }
+                }
+                if (s2_.verify && R.s2_uni) s2_check_uniforms(*R.s2, *uni_vs_buf, *uni_ps_buf);  // nxresolves2
+            }
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
@@ -5878,7 +8540,15 @@ private:
             }
             return fallback(error.what());
         }
-        if (latte_alpha_test_enabled()) {
+        if (ublock_) {  // nxublock
+            if (ublock_->mode == ublock::Mode::On) {
+                if (!ublock_bind_draw(state, translated, vertex_uniforms, pixel_uniforms, ublock_t0))
+                    return fallback("ublock-no-gpu-memory");  // nxreview1225
+            } else
+                ublock_draw(state, translated, vertex_uniforms, pixel_uniforms, ublock_t0);
+        }
+        if (s2_.profile) s2_t_uni_ = resolve::now_ns();  // nxresolves2 profile
+        if (alpha_test_on()) {
             // pmvisual: trailing `at` vector the alpha-test shaders read.
             const bool on = state.alpha_test.valid &&
                             state.alpha_test.args[0] != 0 &&
@@ -5907,9 +8577,10 @@ private:
             // pad to exactly that declared offset first.
             pixel_uniforms.resize(
                 4u * (256u +
-                      std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                      static_cast<size_t>(kLatteFetchBlockVectors) *
-                          translated.fragment_fetch_blocks.size()),
+                      std::max<size_t>(1, ub_prefs.size()) +
+                      static_cast<size_t>(latte_fetch_block_vectors(
+                          ub_pfetch.size())) *
+                          ub_pfetch.size()),
                 0u);
             pixel_uniforms.insert(
                 pixel_uniforms.end(),
@@ -5924,10 +8595,11 @@ private:
             // texture is bound straight from the GPU (render target / depth),
             // identity where the upload already applied it.
             const size_t base =
-                4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                      static_cast<size_t>(kLatteFetchBlockVectors) *
-                          translated.fragment_fetch_blocks.size()) +
-                (latte_alpha_test_enabled() ? 4u : 0u);
+                4u * (256u + std::max<size_t>(1, ub_prefs.size()) +
+                      static_cast<size_t>(latte_fetch_block_vectors(
+                          ub_pfetch.size())) *
+                          ub_pfetch.size()) +
+                (alpha_test_on() ? 4u : 0u);
             pixel_uniforms.resize(base, 0u);  // gpu_uniforms never exceeds the declared prefix
             pixel_uniforms.insert(pixel_uniforms.end(), component_maps.begin(),
                                   component_maps.end());
@@ -6032,6 +8704,7 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        cpprof::mark(cpprof::Uniforms);
         if (!pending_clears_.contains(software_target)) resolve_rgba8_view(output_key);
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
@@ -6050,7 +8723,10 @@ private:
             pending_clears_.erase(clear);
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
-        std::vector<WiiUGpu::Texture> mrt_targets;
+        std::vector<WiiUGpu::Texture> mrt_targets_local;
+        std::vector<WiiUGpu::Texture>& mrt_targets =
+            draw_scratch_on_ ? draw_scratch_.mrt_targets : mrt_targets_local;
+        mrt_targets.clear();
         if (rt_formats_on_ && mrt_active_on_) {
             // SDL limits the pass to its smallest attachment. Preserve slot
             // indices with distinct, output-sized targets for masked holes.
@@ -6096,16 +8772,21 @@ private:
                 }
             }
         }
-        std::vector<SDL_GPUSampler*> ps_samplers;
+        cpprof::mark(cpprof::Targets);
+        std::vector<SDL_GPUSampler*> ps_samplers_local;
+        std::vector<SDL_GPUSampler*>& ps_samplers =
+            draw_scratch_on_ ? draw_scratch_.ps_samplers : ps_samplers_local;
+        ps_samplers.clear();
         // Keep the sampler word in draw data. A display list can bind the
         // same shader with different depth comparisons or filter modes.
         static const bool filtered_shadow = latte_sample_c_filtered();
         const bool shadow_state = filtered_shadow && !translated.ps_sampler_slots.empty();
         size_t shadow_base = 0;
         if (shadow_state) {
-            shadow_base = 4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
-                                kLatteFetchBlockVectors * translated.fragment_fetch_blocks.size()) +
-                          (latte_alpha_test_enabled() ? 4u : 0u) +
+            shadow_base = 4u * (256u + std::max<size_t>(1, ub_prefs.size()) +
+                                latte_fetch_block_vectors(ub_pfetch.size()) *
+                                    ub_pfetch.size()) +
+                          (alpha_test_on() ? 4u : 0u) +
                           (latte_rt_comp_map_enabled() ? kLatteRtCompMapSlots : 0u);
             pixel_uniforms.resize(shadow_base, 0u);
             // No sampler bound: retain the point LEQUAL fallback.
@@ -6123,20 +8804,41 @@ private:
                 if (slot < state.pixel_sampler_addresses.size() &&
                     state.pixel_sampler_addresses[slot] != 0) {
                     const uint32_t at = state.pixel_sampler_addresses[slot];
-                    const uint32_t word0 = mem_.read32(at, 0);
+                    const auto full = [&](uint32_t a) -> std::pair<uint32_t, SDL_GPUSampler*> {
+                        rd32census::Scope rd32_scope(rd32census::kSampler);  // nxsnapspan census tag
+                        uint32_t sw[3];  // nxsnapspan: the three sampler words from one lookup
+                        snapspan::read_words(
+                            a, 3, sw, [&](uint32_t x, uint64_t n) { return mem_.struct_span(x, n); },
+                            [&](uint32_t x) { return mem_.read32(x, 0); });
+                        const uint32_t w0 = sw[0];
+                        auto desc = decode_gx2_sampler(w0, sw[1], sw[2]);
+                        clamp_lod_to_levels(desc, tex_levels);  // level 0 (+ GPU mips)
+                        // pm-mfx NWIIU_UPSCALE_LOD_BIAS: output-resolution texture detail
+                        desc.lod_bias = metalfx::biased_lod(desc.lod_bias, mfx_lod_bias_,
+                                                            desc.mip_filter);
+                        return {w0, gpu_->sampler_for(desc)};
+                    };
+                    // nxdeltatex: the 12 sampler bytes from the one source every read32 above uses
+                    const auto bytes = [&](uint32_t a) -> const uint8_t* {
+                        rd32census::Scope rd32_scope(rd32census::kSampler);  // nxsnapspan census tag
+                        if (const uint8_t* p = cap_span(a, drawdeltatex::kSampBytes)) return p;
+                        return mem_.live_span(a, drawdeltatex::kSampBytes);
+                    };
+                    const auto [word0, chosen] = dtex_
+                        ? dtex_->sampler<SDL_GPUSampler>(static_cast<uint32_t>(slot), at, tex_levels,
+                                                         std::bit_cast<uint32_t>(mfx_lod_bias_), gpu_.get(), bytes,
+                                                         full, dtex_mode_ == drawdeltatex::Mode::verify)
+                        : full(at);
                     if (shadow_state && slot < kLatteShadowSlots)
                         pixel_uniforms[shadow_base + slot] = word0;
-                    auto desc = decode_gx2_sampler(word0,
-                                                   mem_.read32(at + 4, 0),
-                                                   mem_.read32(at + 8, 0));
-                    clamp_lod_to_levels(desc, tex_levels);  // level 0 (+ GPU mips)
-                    // pm-mfx NWIIU_UPSCALE_LOD_BIAS: output-resolution texture detail
-                    desc.lod_bias = metalfx::biased_lod(desc.lod_bias, mfx_lod_bias_,
-                                                        desc.mip_filter);
-                    sampler = gpu_->sampler_for(desc);
+                    sampler = chosen;
                 }
                 ps_samplers.push_back(sampler);
             }
+        }
+        if (cp_draw.active) {
+            cpprof::mark(cpprof::Samplers);
+            cpprof::count(cpprof::SamplerSlots, ps_samplers.size());
         }
         const WiiUGpu::DrawExtras extras{mrt_targets, ps_samplers, state.last_draw.base_instance};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
@@ -6167,7 +8869,7 @@ private:
                 // the guest addresses.
                 if (const char* dir = NWII_CACHED_GETENV("NWIIU_VISUAL_GLSL");
                     dir != nullptr &&
-                    dumped_.insert("vg" + std::to_string(current_shader_hash_))
+                    dumped_.insert("vg" + std::to_string(R.shader_hash))
                         .second) {
                     std::filesystem::create_directories(dir);
                     LatteTranslation fresh;
@@ -6526,16 +9228,48 @@ private:
         }
         // pmrender step 6 (NWIIU_RASTER_STATE=1): depth attachment, depth /
         // stencil / cull / colour-mask pipeline state, viewport, scissor.
+        // seamfable NWIIU_SPECIAL_WINDOW=1: a special-state-0 (fast clear) rect is in
+        // window coordinates; move the helper's corner registers to clip space
+        // (runtime/special_state.h). Full-target viewport, half-Z (DX clip space).
+        bool window_rect = false;
+        if (special_window_on_ &&
+            specialstate::window_rect_draw(true, state.special_flags, state.last_draw.mode,
+                                           state.last_draw.count, state.last_draw.indexed,
+                                           state.last_draw.offset, translated.vertex_inputs.size(),
+                                           translated.vs_sampler_slots.size())) {
+            float in[16]{};
+            if (vertex_uniforms.size() >= 16) std::memcpy(in, vertex_uniforms.data(), sizeof in);
+            uni_zero_cur_vs_->reset();  // nxzfill: writes inside the image (nxL1A: the pooled one)
+            window_rect = specialstate::window_rect_to_clip(
+                vertex_uniforms.data(), vertex_uniforms.size(),
+                static_cast<float>(pass_output.width), static_cast<float>(pass_output.height));
+            if (window_rect && regs_vs != regspan::kWhole) regs_vs = std::max(regs_vs, 16u);  // registers 0..3
+            ++(window_rect ? special_window_done_ : special_window_refused_);
+            if (unsigned& logged = window_rect ? special_window_logged_[0] : special_window_logged_[1];
+                logged < 6) {
+                ++logged;
+                std::fprintf(stderr,
+                             "SPECIAL-STATE 0 window rect %s swap=%llu d=%llu vs=%08X target=%ux%u "
+                             "v0=%g,%g,%g,%g v1=%g,%g,%g,%g v2=%g,%g,%g,%g v3=%g,%g,%g,%g\n",
+                             window_rect ? "clip" : "refused",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.vertex_shader_address, pass_output.width, pass_output.height,
+                             in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], in[8], in[9],
+                             in[10], in[11], in[12], in[13], in[14], in[15]);
+            }
+        }
         WiiUGpu::Raster raster_storage;
         const WiiUGpu::Raster* raster = nullptr;
         if (raster_on_ && gpu_->depth_supported()) {
             vertex_uniforms.insert(
                 vertex_uniforms.end(),
-                {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z)),
+                {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z || window_rect)),
                  0u, 0u, 0u});
             if (!build_raster(state, pass_output, target_mask, raster_storage)) {
                 return true;  // culled both faces / empty scissor: nothing to draw
             }
+            if (window_rect) raster_storage.viewport.reset();  // window coords: whole target
             if (mrt_active_on_) {
                 raster_storage.mrt_masks = pack_mrt_write_masks(mrt_plan);
                 if (mrt_blend_on()) {  // pmfix3 NWIIU_MRT_BLEND
@@ -6585,9 +9319,10 @@ private:
             raster = &raster_storage;
         }
         const auto pipeline_key =
-            std::tuple{static_cast<uint32_t>(current_shader_hash_),
-                       static_cast<uint32_t>(current_shader_hash_ >> 32),
+            std::tuple{static_cast<uint32_t>(R.shader_hash),
+                       static_cast<uint32_t>(R.shader_hash >> 32),
                        blend_word};
+        cpprof::mark(cpprof::Raster);
         TargetDumpGroup dump_group;
         const bool dumping =
             target_dump_begin(state, pass_output, mrt_targets, raster, dump_group);
@@ -6660,9 +9395,11 @@ private:
             std::span<const WiiUGpu::VertexStream> streams_use = streams;
             std::span<const uint32_t> indices_use = indices;
             if (prep_skip) {
-                streams_use = prep_rec->streams;
-                indices_use = *prep_rec->indices;
-                ++prep_draw_.stats().reused;
+                // nxresolve1: with the helper, copies taken in stage 1 (the table entry may be gone by now)
+                streams_use = ra_ != nullptr ? std::span<const WiiUGpu::VertexStream>(R.rec_streams)
+                                             : std::span<const WiiUGpu::VertexStream>(prep_rec->streams);
+                indices_use = ra_ != nullptr ? *R.rec_indices : *prep_rec->indices;
+                if (ra_ == nullptr) ++prep_draw_.stats().reused;  // else counted in ra_seal
             } else if (prep_rec != nullptr) {
                 // verify: the record must equal what the legacy path built.
                 bool same = prep_rec->max_index == max_index &&
@@ -6695,40 +9432,43 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
-            gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
-                       vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
-                       extras, raster);
+            // nxrender R3 NWIIU_RESIDENT_INDEX: a reused PREP-DRAW record's indices stay resident on the GPU.
+            if (prep_skip && gpu_->resident_index()) gpu_->set_index_owner(ra_ != nullptr ? R.rec_indices : prep_rec->indices);
+            if (gpu_->uniform_sparse()) {
+                // nxrender R2b (Switch): the zero past each fetch block's bound bytes is not staged / pushed.
+                auto hole_of = [](unidirect::Hole h, size_t image_words) {
+                    return size_t{h.at} + h.words <= image_words ? h : unidirect::Hole{};
+                };
+                gpu_->set_uniform_holes(
+                    hole_of(unidirect::fetch_hole(state.uniforms.vertex().size(),
+                                                  ub_vrefs.size(),
+                                                  ub_vfetch,
+                                                  state.vertex_uniform_blocks),
+                            vertex_uniforms.size()),
+                    hole_of(unidirect::fetch_hole(state.uniforms.pixel().size(),
+                                                  ub_prefs.size(),
+                                                  ub_pfetch,
+                                                  state.pixel_uniform_blocks),
+                            pixel_uniforms.size()));
+            }
+            if (regs_vs != regspan::kWhole)
+                gpu_->set_uniform_regs(regs_vs, regs_ps, regspan_mode_ == regspan::Mode::Verify);
+            if (pkt2_cur_ != nullptr)  // nxdrawpkt slot 4: this site's pipeline, for the draw's first lookup
+                gpu_->set_pipe_hint({&pkt2_cur_->p.pipe, &pkt_stats_.pipe, pkt_mode_ == drawpkt::Mode::verify});
+            // nxcull NWIIU_NX_DRAW_CULL (draw_cull.h): every target mark above is already done; mode 1
+            // skips only the GPU call of a draw proven outside the clip volume.
+            if (cull_mode_ != drawcull::Mode::off &&
+                cull_draw(state, translated, streams_use, indices_use, raster, pass_output)) {
+                gpu_->skip_draw();
+            } else {
+                gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
+                           vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
+                           extras, raster);
+            }
             // Miss path: build the record from what was just drawn (admitted
             // digests only; every stream came through the vertex cache).
-            if (prep_build && range_mode && !streams.empty() &&
-                prep_keys_.size() == streams.size() &&
-                streams.size() == translated.vertex_inputs.size()) {
-                prepdraw::Table<PrepRecord>::Entry* entry = prep_entry;
-                if (entry != nullptr && !entry->payload.built) {
-                    PrepRecord r;
-                    r.max_index = max_index;
-                    r.range_first = range_first;
-                    r.streams.reserve(streams.size());
-                    for (size_t i = 0; i < streams.size(); ++i) {
-                        WiiUGpu::VertexStream v{streams[i].location, streams[i].format,
-                                                streams[i].pitch, {}, streams[i].view};
-                        if (v.view == nullptr) {
-                            v.view = std::make_shared<const std::vector<uint8_t>>(streams[i].data);
-                        }
-                        r.bytes += v.view->size();
-                        r.streams.push_back(std::move(v));
-                        r.spans.emplace_back(prep_keys_[i],
-                                             stream_cache_.span_signature(mem_, prep_keys_[i],
-                                                                          swap_count_, false));
-                    }
-                    r.indices = std::make_shared<const std::vector<uint32_t>>(indices);
-                    r.bytes += indices.size() * 4 + sizeof(PrepRecord);
-                    r.built = true;
-                    prep_draw_bytes_ += r.bytes;
-                    entry->payload = std::move(r);
-                    ++prep_draw_.stats().built;
-                }
-            }
+            // nxresolve1: with the helper it was built at the end of stage 1 (ra_seal).
+            if (ra_ == nullptr) prep_build_record(R, mem_);
         }
         if (dumping) {
             target_dump_end(state, dump_group);
@@ -6760,6 +9500,105 @@ private:
                 max_rgb, max_alpha, visible);
         }
         return true;
+    }    // The software-path verdict of a draw stage 1 or 2 cannot draw (was gpu_draw's fallback lambda). s2 = called
+    // by stage 2: with the helper on, the use table is S1 state, so it is updated under the baton.
+    bool draw_fallback(const Gx2State& state, std::string_view reason, uint32_t input_buffer, bool& so_gpu,
+                   const LiveCommand* live, uint64_t content, bool s2) {
+        if (so_gpu) { so_gpu = false; ++so_stats_.read_sites[2]; so_flush(sobatch::Read); }  // yoshidraw2
+        // stage 2d: the software path reads whole buffers; this pair's
+        // later draws are copied as stage 2c
+        if (live_snap_level_ >= 2 && live != nullptr) {
+            if (s2 && ra_ != nullptr) {
+                RaLock lock(*this);
+                live_use_mark_full(state, content);
+            } else {
+                live_use_mark_full(state, content);
+            }
+        }
+        if (flightrec::on()) {
+            flightrec::note_fallback(std::string(reason).c_str(),
+                                     state.draw_count);
+        }
+        if (const char* trace = NWII_CACHED_GETENV("NWIIU_GPU_FALLBACK_TRACE")) {
+            // Repeated failures in a loading screen can exhaust the trace
+            // before the first interactive scene. Keep diagnostics bounded.
+            static thread_local uint32_t reports = 0;
+            static thread_local std::set<std::tuple<uint32_t, uint32_t, std::string>> seen;
+            if (reports < 128 && (std::string_view(trace) != "unique" ||
+                    seen.emplace(state.vertex_shader_address, state.pixel_shader_address,
+                                 reason).second)) {
+                ++reports;
+                std::fprintf(
+                    stderr,
+                    "GPU-FALLBACK-REASON draw#%llu reason=%.*s "
+                    "vs=%08X ps=%08X fs=%08X mode=%u count=%u "
+                    "input=%u source=%u/%08X+%u/%u attr0=%u/%08X+%u/%u\n",
+                    static_cast<unsigned long long>(state.draw_count),
+                    static_cast<int>(reason.size()), reason.data(),
+                    state.vertex_shader_address,
+                    state.pixel_shader_address,
+                    state.fetch_shader_address, state.last_draw.mode,
+                    state.last_draw.count, input_buffer,
+                    input_buffer < state.attribute_buffers.size()
+                        ? state.attribute_buffers[input_buffer].valid
+                        : 0,
+                    input_buffer < state.attribute_buffers.size()
+                        ? state.attribute_buffers[input_buffer].address
+                        : 0,
+                    input_buffer < state.attribute_buffers.size()
+                        ? state.attribute_buffers[input_buffer].size
+                        : 0,
+                    input_buffer < state.attribute_buffers.size()
+                        ? state.attribute_buffers[input_buffer].stride
+                        : 0,
+                    state.attribute_buffers[0].valid,
+                    state.attribute_buffers[0].address,
+                    state.attribute_buffers[0].size,
+                    state.attribute_buffers[0].stride);
+            }
+        }
+        return false;
+    }
+    // pm-prepdraw miss path: build the record from what this draw decoded (admitted digests only; every stream came
+    // through the vertex cache). Word off: after the GPU draw (as before); nxresolve1 with the helper: at the end of
+    // stage 1, so the table (S1 state) is never written by stage 2.
+    void prep_build_record(Resolved& R, const RenderMemory& m) {
+        const LatteTranslation& translated = *R.translated;
+        const bool prep_build = R.prep_build, range_mode = R.range_mode;
+        const uint32_t max_index = R.max_index, range_first = R.range_first;
+        const std::vector<WiiUGpu::VertexStream>& streams = *R.streams;
+        const std::vector<uint32_t>& indices = *R.indices;
+        prepdraw::Table<PrepRecord>::Entry* const prep_entry = R.prep_entry;
+        if (prep_build && range_mode && !streams.empty() &&
+            prep_keys_.size() == streams.size() &&
+            streams.size() == translated.vertex_inputs.size()) {
+            prepdraw::Table<PrepRecord>::Entry* entry = prep_entry;
+            if (entry != nullptr && !entry->payload.built) {
+                PrepRecord r;
+                r.max_index = max_index;
+                r.range_first = range_first;
+                r.streams.reserve(streams.size());
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    WiiUGpu::VertexStream v{streams[i].location, streams[i].format,
+                                            streams[i].pitch, {}, streams[i].view};
+                    if (v.view == nullptr) {
+                        v.view = std::make_shared<const std::vector<uint8_t>>(streams[i].data);
+                    }
+                    r.bytes += v.view->size();
+                    r.streams.push_back(std::move(v));
+                    r.spans.emplace_back(prep_keys_[i],
+                                         stream_cache_.span_signature(m, prep_keys_[i],
+                                                                      swap_count_, false));
+                }
+                r.indices = std::make_shared<const std::vector<uint32_t>>(indices);
+                r.bytes += indices.size() * 4 + sizeof(PrepRecord);
+                r.built = true;
+                r.serial = ++prep_serial_;
+                prep_draw_bytes_ += r.bytes;
+                entry->payload = std::move(r);
+                ++prep_draw_.stats().built;
+            }
+        }
     }
 
     // pmsurf: surface operations the runtime offers before touching guest
@@ -6772,6 +9611,8 @@ private:
     }
 
     bool surface_hook(const Gx2SurfaceOp& op) {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
+        dtex_command();  // nxdeltatex: a surface op ends the sequence
         // wwhd4: with NWIIU_VISUAL_TRACE, surface copies / depth converts in
         // the traced swaps (image, format, size, dim / depth, mip / slice args).
         if (op.kind == Gx2SurfaceOp::Kind::copy || op.kind == Gx2SurfaceOp::Kind::copy_depth) {
@@ -6833,6 +9674,7 @@ private:
     // TextureSurface with a GPU-resident depth source copies GPU depth to the
     // destination's GPU depth entry (sampled later by the post effects).
     bool gpu_copy_depth(const Gx2SurfaceOp& op) {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         if (!depth_copy_on_ || !raster_on_ || op.a == 0 || op.b == 0) {
             return false;
         }
@@ -6923,6 +9765,7 @@ private:
     // GX2CopySurface with a GPU-resident source: copy GPU texture to GPU
     // texture, create / refresh the destination entry, skip the RAM copy.
     bool gpu_copy_surface(const Gx2SurfaceOp& op) {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         // pmfix NWIIU_DEPTH_COPY: GX2CopySurface of a depth surface (Cemu
         // reference: scene depth -> the texture the lighting pass samples).
         if (depth_copy_on_ && op.a != 0 && op.b != 0 &&
@@ -6962,12 +9805,13 @@ private:
         if (destination_texture == gpu_targets_.end()) {
             destination_texture =
                 gpu_targets_
-                    .emplace(destination_key,
-                             gpu_->create_target(destination.width,
-                                                 destination.height, {},
-                                                 host_format_of(destination),
-                                                 rs(destination.width,
-                                                    destination.height)))
+                    .emplace(destination_key, [&] {
+                        const auto k = rts(destination.width, destination.height,
+                                           destination.format, rtscale::Usage::color);
+                        return gpu_->create_target(destination.width, destination.height,
+                                                   {}, host_format_of(destination), k.up,
+                                                   k.down);
+                    }())
                     .first;
         }
         // The copy overwrites everything a deferred clear would have cleared.
@@ -6987,6 +9831,7 @@ private:
     }
 
     void mark_color_write(const TargetKey& key, uint32_t descriptor) {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         uint32_t layers = 0;
         if (key[8] && color_array_on_ && readback_policy_ != ReadbackPolicy::never &&
             desc_read32(descriptor) == kGx2SurfaceDim2DArray &&
@@ -7072,7 +9917,7 @@ private:
     // that samples depth 2D arrays).
     std::vector<const DepthEntry*> gpu_depth_array_sources(uint32_t descriptor) const {
         std::vector<const DepthEntry*> found;
-        if (!depth_array_enabled() || !latte_tex_array_enabled() || !raster_on_ ||
+        if (!depth_array_enabled() || !tex_array_on() || !raster_on_ ||
             descriptor == 0 || desc_read32(descriptor) != kGx2SurfaceDim2DArray ||
             depth_targets_.empty() || !gpu_->depth_array_supported()) {
             return found;
@@ -7221,6 +10066,7 @@ private:
     // wwhd4 NWIIU_DEPTH_ARRAY: the slices a GX2DepthBuffer view covers
     // (viewFirstSlice 0x78, viewNumSlices 0x7C of a dim-5 surface).
     Gx2ViewSlices depth_view_slices(uint32_t descriptor) const {
+        rd32census::Scope rd32_scope(rd32census::kTarget);  // nxsnapspan census tag
         if (descriptor == 0 || !depth_array_enabled()) {
             return {};
         }
@@ -7258,8 +10104,12 @@ private:
         if (found == depth_targets_.end()) {
             found = depth_targets_
                         .emplace(map_key,
-                                 DepthEntry{gpu_->create_depth_target(width, height,
-                                                                      rs(width, height)),
+                                 DepthEntry{[&] {
+                                                const auto k = rts(width, height, std::get<3>(key),
+                                                                   rtscale::Usage::depth);
+                                                return gpu_->create_depth_target(
+                                                    width, height, k.up, k.down);
+                                            }(),
                                             fresh_depth_clear()})
                         .first;
         }
@@ -7281,6 +10131,61 @@ private:
             return v != nullptr && v[0] == '1';
         }();
         return on && (state.cb_target_mask & 0xFu) == 0;
+    }
+
+    // nxalphafold step 0 NWIIU_NX_EZ_CENSUS=1 (counters only, default off) and NWIIU_NX_ALPHA_FOLD=verify: per
+    // 300-swap window, draws with a depth target split by depth test / write and alpha-off (bit 56, or would be
+    // with the word on), and `ez_bad` (verify: alpha-off pipeline but a live alpha compare pushed). Line `nxez:`.
+    static bool ez_census_on() {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_NX_EZ_CENSUS");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on;
+    }
+    struct EzCensus {
+        uint64_t window = 0, draws = 0, depth = 0, dtest = 0, dwrite = 0, af = 0, af_depth = 0, af_dtw = 0,
+                 ez_bad = 0, ez_bad_total = 0;
+    } ez_;
+    void ez_census(const Gx2State& state, const RasterState& decoded, uint64_t key, bool masked, nxaf::Mode afm) {
+        const uint64_t w = swap_count_ / 300;
+        if (w != ez_.window) {
+            if (ez_.draws != 0)
+                std::fprintf(stderr,
+                             "nxez: swap=%llu draws=%llu depth=%llu dtest=%llu dwrite=%llu alpha_off=%llu "
+                             "alpha_off_depth=%llu alpha_off_test_write=%llu word=%d ez_bad=%llu ez_bad_total=%llu\n",
+                             static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(ez_.draws),
+                             static_cast<unsigned long long>(ez_.depth), static_cast<unsigned long long>(ez_.dtest),
+                             static_cast<unsigned long long>(ez_.dwrite), static_cast<unsigned long long>(ez_.af),
+                             static_cast<unsigned long long>(ez_.af_depth),
+                             static_cast<unsigned long long>(ez_.af_dtw), static_cast<int>(afm),
+                             static_cast<unsigned long long>(ez_.ez_bad),
+                             static_cast<unsigned long long>(ez_.ez_bad_total));
+            const uint64_t total = ez_.ez_bad_total;
+            ez_ = EzCensus{};
+            ez_.window = w;
+            ez_.ez_bad_total = total;
+        }
+        ++ez_.draws;
+        // census without the word: count what the word WOULD fold
+        const bool af = afm != nxaf::Mode::off
+                            ? (key & kRasterKeyAlphaOff) != 0
+                            : nxaf::sets_alpha_off(nxaf::Mode::on, latte_alpha_test_enabled(),
+                                                   alpha_test_folds(state.alpha_test.valid, state.alpha_test.args[0],
+                                                                    state.alpha_test.args[1]),
+                                                   masked);
+        ez_.depth += decoded.has_depth;
+        ez_.dtest += decoded.has_depth && decoded.depth_test;
+        ez_.dwrite += decoded.has_depth && decoded.depth_write;
+        ez_.af += af;
+        ez_.af_depth += af && decoded.has_depth;
+        ez_.af_dtw += af && decoded.has_depth && decoded.depth_test && decoded.depth_write;
+        if (afm == nxaf::Mode::verify &&
+            nxaf::ez_bad(key | (uint64_t{1} << 63), state.alpha_test.valid, state.alpha_test.args[0],
+                         state.alpha_test.args[1], masked)) {
+            ++ez_.ez_bad;
+            ++ez_.ez_bad_total;
+        }
     }
 
     // Fills `out`; false = the draw rasterises nothing.
@@ -7307,11 +10212,24 @@ private:
         if (lines) {
             out.key |= kRasterKeyLines;
         }
-        if (latte_alpha_test_enabled() && latte_alpha_fold_enabled() &&
+        if (alpha_test_on() && latte_alpha_fold_enabled() &&
             (alpha_test_folds(state.alpha_test.valid, state.alpha_test.args[0],
                               state.alpha_test.args[1]) ||
              alpha_off_masked(state))) {
             out.key |= kRasterKeyAlphaOff;
+        }
+        // nxalphafold NWIIU_NX_ALPHA_FOLD=1|verify (Switch early-Z, default off): the same bit, without changing the
+        // GLSL; the pipeline then asks the shim for the `.af` DKSH variant (wiiu_gpu.h). Off: the key is untouched.
+        if (const auto afm = nxaf::mode(); afm != nxaf::Mode::off) {
+            const bool masked = alpha_off_masked(state);
+            if (nxaf::sets_alpha_off(afm, latte_alpha_test_enabled(),
+                                     alpha_test_folds(state.alpha_test.valid, state.alpha_test.args[0],
+                                                      state.alpha_test.args[1]),
+                                     masked))
+                out.key |= kRasterKeyAlphaOff;
+            ez_census(state, decoded, out.key, masked, afm);
+        } else if (ez_census_on()) {
+            ez_census(state, decoded, out.key, alpha_off_masked(state), afm);
         }
         if (NWII_CACHED_GETENV("NWIIU_RASTER_TRACE") != nullptr) {
             ++rt_.draws;
@@ -7411,6 +10329,11 @@ private:
                 ++entry.writes;
             }
             if (path == DepthSamplePath::gpu_bind) {
+                // nxtexkey: offer the outcome to the packet slot. Only with the fix on (then gpu_bind depends on
+                // nothing but cur_depth_image_ != image, which the slot checks per draw), never for feedback.
+                if (pkt_probe_ != nullptr && pkt_bytekey_ != drawpkt::ByteKey::off && depth_fix_on_ && !feedback)
+                    [[unlikely]]
+                    *pkt_probe_ = {true, &entry.texture, {}, value, TexSource::depth_gpu, true, &entry};
                 return entry.texture;
             }
             auto snapshot = depth_snapshots_.find(key);
@@ -7426,7 +10349,8 @@ private:
                                .emplace(key, gpu_->create_depth_target(
                                                  entry.texture.width,
                                                  entry.texture.height,
-                                                 entry.texture.scale))
+                                                 entry.texture.scale,
+                                                 entry.texture.down))
                                .first;
             }
             gpu_->copy(entry.texture, snapshot->second, stream::CopyWhy::depth_snapshot);
@@ -7449,6 +10373,117 @@ private:
             gpu_->clear(gpu->second, clear->second);
             pending_clears_.erase(clear);
         }
+    }
+
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h): census of
+    // draws under special states; a state-8 (clear colour as depth) draw is a
+    // full-surface clear of every host colour target at the bound depth image
+    // to pixel uniform register 0. Returns true when the draw was consumed.
+    bool special_state_draw(const Gx2State& state) {
+        special_census_.add(state.special_flags);
+        if (const auto lines = special_census_.lines(swap_count_); !lines.empty()) {
+            for (const auto& line : lines) std::fprintf(stderr, "%s\n", line.c_str());
+            std::fprintf(stderr,
+                         "SPECIAL-STATE 8 totals swap=%llu draws=%llu targets_cleared=%llu created=%llu "
+                         "alias_depth_dropped=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(special_clears_),
+                         static_cast<unsigned long long>(special_targets_cleared_),
+                         static_cast<unsigned long long>(special_created_),
+                         static_cast<unsigned long long>(special_unaliased_));
+            if (special_window_on_) {
+                std::fprintf(stderr, "SPECIAL-STATE 0 window totals swap=%llu clip=%llu refused=%llu\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(special_window_done_),
+                             static_cast<unsigned long long>(special_window_refused_));
+            }
+        }
+        if (specialstate::draw_action(true, state.special_flags) !=
+            specialstate::DrawAction::clear_as_depth) {
+            return false;
+        }
+        const uint32_t depth_image = state.depth_buffer_address != 0
+            ? depth_view_surface(state.depth_buffer_address).image : 0u;
+        const auto value = specialstate::clear_value(state.uniforms.pixel().data(),
+                                                     state.uniforms.pixel_valid());
+        target_dump_event(DumpEvent::clear);
+        std::vector<specialstate::TargetRef> refs;
+        std::vector<TargetKey> keys;
+        for (const auto& [key, texture] : gpu_targets_) {
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        for (const auto& [key, software] : targets_) {
+            if (gpu_targets_.contains(key)) continue;
+            refs.push_back({key[0], key[1], key[2], key[8]});
+            keys.push_back(key);
+        }
+        auto picks = specialstate::clear_targets(depth_image, refs);
+        // No host target at that base yet: the legacy path would have created
+        // one from the bound alias colour buffer (its draw); create it and clear.
+        const uint32_t cb0 = state.color_buffers[0].valid ? state.color_buffers[0].args[0] : 0u;
+        const auto bound = cb0 != 0 ? color_surface(cb0) : Surface{};
+        if (picks.empty() && gpu_ &&
+            specialstate::create_from_bound(depth_image, bound.image, bound.color_slice,
+                                            bound.width, bound.height)) {
+            gpu_target_unseeded(cb0);
+            keys.push_back(target_key(bound));
+            picks.push_back(keys.size() - 1);
+            ++special_created_;
+        }
+        ++special_clears_;
+        for (const size_t i : picks) {
+            const auto& key = keys[i];
+            const auto software = targets_.find(key);
+            if (const auto gpu = gpu_targets_.find(key); gpu != gpu_targets_.end() && gpu_) {
+                if (software != targets_.end()) pending_clears_.erase(software->second.texture);
+                gpu_->clear(gpu->second, value);
+                mark_color_write(key, 0);
+            } else if (software != targets_.end()) {
+                pending_clears_[software->second.texture] = value;
+            }
+            ++rt_.clears;
+            ++special_targets_cleared_;
+            if (special_logged_ < 4) {
+                ++special_logged_;
+                std::fprintf(stderr, "SPECIAL-STATE 8 clear image=%08X %ux%u value=%g,%g,%g,%g\n",
+                             key[0], key[1], key[2], value[0], value[1], value[2], value[3]);
+            }
+        }
+        if (picks.empty() && special_noop_logged_ < 4) {
+            ++special_noop_logged_;
+            std::fprintf(stderr, "SPECIAL-STATE 8 no colour target image=%08X (no-op)\n",
+                         depth_image);
+        }
+        if (visual_trace_active()) {
+            std::fprintf(stderr, "VISSPECIAL8 swap=%llu d=%llu image=%08X targets=%zu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(state.draw_count), depth_image,
+                         picks.size());
+        }
+        return true;
+    }
+    // The helper leaves its colour-as-depth alias bound: a later draw whose
+    // depth image is also one of its colour images gets no depth attachment
+    // (it would depth-test against a stale host depth texture). Returns the
+    // unaliased copy, or nullptr when the draw is not aliased.
+    const Gx2State* special_state_unalias(const Gx2State& state) {
+        if (state.depth_buffer_address == 0) return nullptr;
+        std::array<uint32_t, 8> images{};
+        size_t count = 0;
+        for (const auto& buffer : state.color_buffers) {
+            if (buffer.valid && buffer.args[0] != 0) images[count++] = color_surface(buffer.args[0]).image;
+        }
+        const uint32_t depth_image = depth_view_surface(state.depth_buffer_address).image;
+        if (!specialstate::depth_aliases_color(true, depth_image, images.data(), count)) return nullptr;
+        if (!special_unalias_) special_unalias_ = std::make_unique<Gx2State>();
+        *special_unalias_ = state;
+        special_unalias_->depth_buffer_address = 0;
+        if (++special_unaliased_ <= 4) {
+            std::fprintf(stderr, "SPECIAL-STATE alias depth dropped image=%08X d=%llu\n",
+                         depth_image, static_cast<unsigned long long>(state.draw_count));
+        }
+        return special_unalias_.get();
     }
 
     void clear(const Gx2State& state) {
@@ -7512,8 +10547,1170 @@ private:
         gpu_targets_.erase(found);
     }
 
+    // Stream-out (transform feedback): a draw with GX2SetStreamOutEnable on
+    // and a vertex shader with MEM_STREAM writes runs that shader as a compute
+    // kernel over the draw's vertices and writes the records to the stream-out
+    // buffers in guest memory (gx2_stream_out.h plans base/offset/size), where
+    // the later draws of the frame fetch them as vertex data (Cemu copies them
+    // into its GPU-side buffer cache instead). Synchronous: one fence wait per
+    // stream-out draw. NWIIU_STREAM_OUT=0 turns it off (old behaviour: the
+    // writes are dropped). Indexed and instanced stream-out draws, and vertex
+    // shaders that sample textures, are not handled (logged once).
+    struct StreamOutKernel {
+        LatteStreamOutProgram program;
+        std::vector<LatteVertexInput> inputs;
+        std::string error;
+        std::string spirv_error;  // eatcrash: SO_SPIRV_LAZY late compile failed (kept: no retry per job)
+        uint64_t key{};
+        socpu::Program cpu;  // socpu NWIIU_SO_CPU: accepted when cpu.ok()
+        mutable socpu::SpecCache spec;  // yarn2 NWIIU_SO_SPEC variants of cpu
+    };
+    static uint64_t so_fnv(const void* data, size_t bytes, uint64_t h) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < bytes; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+        return h;
+    }
+    void note_stream_out(const char* what, const Gx2State& state) {
+        if (so_notes_.insert(what).second) {
+            std::fprintf(stderr, "STREAM-OUT %s vs=%08X mode=%u count=%u indexed=%u inst=%u\n",
+                         what, state.vertex_shader_address, state.last_draw.mode,
+                         state.last_draw.count, state.last_draw.indexed ? 1u : 0u,
+                         state.last_draw.instances);
+        }
+    }
+    static bool so_trace_ranged() {
+        const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+        return v != nullptr && std::strchr(v, '-') != nullptr;
+    }
+    static bool so_trace_window(uint64_t swap) {
+        static const std::pair<uint64_t, uint64_t> range = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }();
+        return swap >= range.first && swap <= range.second;
+    }
+    // Returns true when the stream-out ran or was queued. hoisting (yoshidraw
+    // NWIIU_SO_HOIST): return false instead of flushing when its inputs read a
+    // pending record, so the look-ahead stops there.
+    bool run_stream_out(const Gx2State& state, bool hoisting = false) {
+        rd32census::Scope rd32_scope(rd32census::kStreamOut);  // nxsnapspan census tag
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
+            return v == nullptr || v[0] != '0';
+        }();
+        const auto& so = state.stream_out;
+        // yoshiroll2: NWIIU_STREAM_OUT_TRACE=<lo>-<hi> traces every stream-out draw of those
+        // swaps (skips included) with its inputs and checksums; =1 keeps the first-32 trace.
+        const bool swap_trace = so.draw_mask != 0 && so_trace_window(swap_count_);
+        const auto skip = [&](const char* why) {
+            if (swap_trace)
+                std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X skip=%s\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.vertex_shader_address, why);
+        };
+        const uint64_t so_t0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;  // socpu: whole-job cost
+        if (current_live_ != nullptr && current_live_->so_inline && so.draw_mask != 0) {
+            // yarn2 NWIIU_SO_INLINE: the guest thread wrote the records at the
+            // draw call; here, in program order, only the caches learn of it.
+            if (hoisting) return false;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+            }
+            cpprof::count(cpprof::SoDraws);
+            ++so_draws_;
+            ++so_yarn_.inline_seen;
+            return true;
+        }
+        if (!on || so.draw_mask == 0 || !gpu_ || state.fetch_shader_address == 0) {
+            skip("off-or-no-fetch-shader");
+            return false;
+        }
+        if (state.last_draw.indexed) { skip("indexed"); note_stream_out("indexed-draw-unsupported", state); return false; }
+        if (state.last_draw.instances > 1) { skip("instanced"); note_stream_out("instanced-draw-unsupported", state); return false; }
+        const uint32_t vertices = so.draw_vertices;
+        if (vertices == 0) { skip("no-room-or-vertices"); return false; }
+        // yarn2 NWIIU_SO_FAST: the kernel key from a per-(vs, fs) memo (cheap
+        // fingerprint per draw, full key once per swap, GX2Invalidate shader
+        // mode drops it: the trust of NWIIU_SHADER_MEMO); =2 checks it.
+        const uint64_t ph_key0 = so_fast_mode_ != 0 ? cpprof::now_ns() : 0;
+        std::optional<OwnedShaderInput> owned_in;
+        uint64_t key = 0;
+        const bool key_hit = so_fast_mode_ != 0 && so_fast_key(state, key);
+        if (!key_hit || so_fast_mode_ == 2) {
+            owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
+            uint64_t full = so_fnv(owned.vs.data(), owned.vs.size(), 0xcbf29ce484222325ull);
+            full = so_fnv(owned.fs.data(), owned.fs.size(), full);
+            full = so_fnv(owned.vs_regs.data(), owned.vs_regs.size() * 4, full);
+            if (key_hit && full != key) ++so_yarn_.key_mismatch;
+            key = full;
+            if (so_fast_mode_ != 0 && !key_hit) so_fast_note(state, key);
+        }
+        if (so_fast_mode_ != 0) {
+            ++(key_hit ? so_yarn_.key_hits : so_yarn_.key_misses);
+            so_yarn_.ph_key_ns += cpprof::now_ns() - ph_key0;
+        }
+        auto it = so_kernels_.find(key);
+        if (it == so_kernels_.end()) {
+            if (!owned_in) owned_in.emplace(read_shader_input(state));
+            const auto& owned = *owned_in;
+            StreamOutKernel k;
+            k.key = key;
+            try {
+                k.inputs = latte_vertex_inputs(owned.fs, owned.vs_regs);
+                k.program = translate_streamout_compute(owned.vs, owned.vs_regs, k.inputs, so_spirv_mode_ != 1);
+                for (const auto& in : k.inputs) {
+                    if (!drawprep::supported_format(in.data_format)) {
+                        throw std::runtime_error("unsupported vertex format " +
+                                                 std::to_string(in.data_format));
+                    }
+                }
+            } catch (const std::exception& e) {
+                k.error = e.what();
+                std::fprintf(stderr, "STREAM-OUT translate vs=%08X failed: %s\n",
+                             state.vertex_shader_address, e.what());
+            }
+            // yoshiroll2 diagnostic: NWIIU_STREAM_OUT_DUMP=<dir> writes each translated kernel once
+            if (const char* dir = NWII_CACHED_GETENV("NWIIU_STREAM_OUT_DUMP"); dir != nullptr && k.error.empty()) {
+                try {
+                    std::filesystem::create_directories(dir);
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "so_%08X_%016llx.comp", state.vertex_shader_address,
+                                  static_cast<unsigned long long>(key));
+                    std::ofstream(std::filesystem::path(dir) / name) << k.program.glsl;
+                } catch (const std::exception&) {
+                }
+            }
+            // socpu NWIIU_SO_CPU: the same kernel text as a CPU program; any
+            // unmatched line keeps this kernel on the GPU path (logged once).
+            if (so_cpu_mode_ != 0 && k.error.empty()) {
+                k.cpu = socpu::compile(k.program.glsl);
+                if (k.cpu.ok()) {
+                    ++so_cpu_stats_.kernels_ok;
+                } else {
+                    ++so_cpu_stats_.kernels_rejected;
+                    std::fprintf(stderr, "SO-CPU reject vs=%08X key=%016llx: %s\n", state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), k.cpu.error.c_str());
+                }
+            }
+            // lock60c NWIIU_SO_SPIRV_LAZY: a kernel the CPU runs keeps only its text; others get their
+            // SPIR-V now (disk or compile), verify compares the in-line compile with the stored copy.
+            // eatcrash: a failed late compile is the kernel's error, as the in-line compile's was (kernel skipped).
+            if (so_spirv_mode_ == 1 && k.error.empty() && !(so_cpu_mode_ == 1 && k.cpu.ok()) && !so_spirv_ensure(k))
+                k.error = k.spirv_error;
+            else if (so_spirv_mode_ == 2 && k.error.empty())
+                sospirv::verify(k.program.glsl, k.program.spirv, so_spirv_dir(), so_spirv_stats_);
+            if (so_spirv_mode_ == 1 && k.program.spirv.empty()) ++so_spirv_stats_.lazy_skipped;
+            it = so_kernels_.emplace(key, std::move(k)).first;
+        }
+        const StreamOutKernel& k = it->second;
+        if (!k.error.empty()) { skip("kernel-error"); return false; }
+        // socpu: CPU kernels land synchronously in program order, so they are
+        // never hoisted ahead of their draw and never chained on the GPU.
+        const bool cpu_kernel = so_cpu_mode_ != 0 && k.cpu.ok();
+        if (cpu_kernel && hoisting) return false;
+        if (so_cpu_mode_ != 0 && !cpu_kernel) ++so_cpu_stats_.gpu_jobs;
+        // Inputs: per vertex one vec4 per vertex input, decoded like the draw path.
+        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
+        const uint32_t first = state.last_draw.offset;
+        // yoshidraw2 NWIIU_SO_GPU chain: inputs read from pending records of
+        // this (GPU-resident) batch are gathered on the GPU (per slot).
+        std::vector<sobatch::Gather> chain;
+        if (!so_batch_.empty()) {
+            // yoshidraw: only the buffers and blocks this kernel really reads
+            // (stale attribute bindings of the yarn draws point at the records).
+            bool dep = false;
+            for (const auto& in : k.inputs) {
+                if (in.buffer >= state.attribute_buffers.size()) continue;
+                const auto& ab = state.attribute_buffers[in.buffer];
+                dep = dep || (ab.valid && so_batch_.overlaps(ab.address, ab.size));
+            }
+            const auto block_dep = [&](uint32_t block) {
+                if (block >= state.vertex_uniform_blocks.size()) return false;
+                const auto& ub = state.vertex_uniform_blocks[block];
+                return ub.valid && so_batch_.overlaps(ub.address, ub.size);
+            };
+            const bool dep_attr = dep;
+            bool dep_block = false;
+            for (const auto& ref : k.program.uniform_blocks) dep_block = dep_block || block_dep(ref.block);
+            for (const uint32_t fb : k.program.fetch_blocks) dep_block = dep_block || block_dep(fb);
+            dep = dep || dep_block;
+            if (dep && !hoisting && !dep_block && !cpu_kernel && so_batch_gpu_ && so_gpu_active() &&
+                !so_batch_.full_for(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u,
+                                    so_out_dwords(so, vertices))) {
+                dep = !so_chain_plan(state, k, first, vertices, slots, chain);
+                if (dep) chain.clear();
+                else ++so_stats_.chained_jobs;
+            }
+            if (dep) {
+                if (hoisting) return false;
+                ++so_stats_.read_sites[0];
+                ++so_stats_.read_sites[dep_attr ? 6 : 7];
+                so_flush(sobatch::Read);
+            }
+        }
+        if (cpu_kernel && !so_batch_.empty()) {
+            // a pending (GPU) job writing this job's targets must land first
+            bool hit = false;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+                if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0)
+                    hit = hit || so_batch_.overlaps(so.draw_address[b], so.draw_bytes[b]);
+            if (hit) {
+                ++so_stats_.read_sites[0];
+                so_flush(sobatch::Read);
+            }
+        }
+        // yarn2 NWIIU_SO_FAST=1: referenced uniform words only, live input
+        // slots only (one bulk copy per attribute buffer), straight to planes.
+        std::vector<uint32_t> out;
+        bool cpu_landed = false;
+        if (cpu_kernel && so_cpu_mode_ == 1 && so_fast_mode_ != 0) {
+            std::array<uint32_t, 12> fparams{vertices, slots, first, 0};
+            uint32_t fout_dwords = 0;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                fparams[4 + b] = fout_dwords;
+                fparams[8 + b] = so.draw_stride[b] / 4u;
+                fout_dwords += vertices * (so.draw_stride[b] / 4u);
+            }
+            const int r = so_cpu_fast(k, state, slots, first, vertices, fparams, fout_dwords, out);
+            if (r < 0) { skip("uniforms-failed"); note_stream_out("uniforms-failed", state); return false; }
+            if (r > 0 && so_fast_mode_ == 1) {
+                cpu_landed = true;
+                const uint64_t ph_land0 = cpprof::now_ns();
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + fparams[4 + b]);
+                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
+                    stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+                }
+                cpprof::count(cpprof::SoDraws);
+                ++so_draws_;
+                so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+                so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+                ++so_yarn_.fast_jobs;
+                feat::use(feat::so_fast_jobs);  // featlog evidence
+                so_inline_compare(k, out, vertices, fparams);
+                if (swap_trace)
+                    std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u fast out_fnv=%016llx\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), vertices, first,
+                                 static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+                return true;
+            }
+            if (r > 0) so_fast_out_ = std::move(out);  // =2: compared with the legacy result below
+            out.clear();
+        }
+        const uint64_t ph_in0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
+        std::vector<uint8_t> input(size_t{vertices} * std::max<uint32_t>(1u, slots) * 16u, 0);
+        {
+            // nxsofast NWIIU_SO_GATHER_ONCE (default 1): one bulk copy per attribute
+            // buffer instead of one per slot (byte-identical rows; =0 legacy per
+            // slot, =2 build both, count diffs, the per-slot rows land).
+            auto& gs = so_gather_slots_;
+            gs.resize(slots);
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                const auto& in = k.inputs[slot];
+                if (in.buffer >= state.attribute_buffers.size()) return false;
+                bool chained = false;
+                for (const auto& g : chain) chained = chained || g.dst_dword == slot * 4u;
+                gs[slot] = drawprep::SoSlot{in.buffer,
+                                            drawprep::InputFmt{in.data_format, in.offset, in.endian, in.num_format,
+                                                               in.is_signed,
+                                                               vtx_int_on_ && vertex_attr_is_int(true, in.num_format)},
+                                            chained};
+            }
+            auto& gb = so_gather_bufs_;
+            gb.resize(state.attribute_buffers.size());
+            for (size_t b = 0; b < gb.size(); ++b) {
+                const auto& src = state.attribute_buffers[b];
+                gb[b] = drawprep::SoBuffer{src.address, src.stride, src.size, src.valid};
+            }
+            const std::span<const drawprep::SoSlot> sl(gs);
+            const std::span<const drawprep::SoBuffer> sb(gb);
+            const uint64_t reads0 = so_gather_scratch_.bulk_reads;
+            drawprep::gather_so_input(mem_, sl, sb, first, vertices, input.data(), so_gather_scratch_,
+                                      so_gather_mode_ == 1);
+            ++so_yarn_.gather_jobs;
+            feat::use(feat::so_gather_jobs);  // featlog evidence
+            so_yarn_.gather_reads += so_gather_scratch_.bulk_reads - reads0;
+            if (so_gather_mode_ == 2) {
+                std::vector<uint8_t> once(input.size(), 0);
+                const uint64_t reads1 = so_gather_scratch_.bulk_reads;
+                drawprep::gather_so_input(mem_, sl, sb, first, vertices, once.data(), so_gather_scratch_, true);
+                so_yarn_.gather_reads += so_gather_scratch_.bulk_reads - reads1;
+                if (once != input) ++so_yarn_.gather_diff;
+            }
+        }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        const uint64_t ph_uni0 = so_cpu_mode_ != 0 ? cpprof::now_ns() : 0;
+        std::vector<uint32_t> uniforms;
+        try {
+            uniforms = gpu_uniforms(state.uniforms.vertex(), state.vertex_uniform_blocks,
+                                    k.program.uniform_blocks, k.program.fetch_blocks);
+        } catch (const std::exception& e) {
+            skip("uniforms-failed");
+            note_stream_out("uniforms-failed", state);
+            return false;
+        }
+        if (so_cpu_mode_ != 0) so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
+        std::array<uint32_t, 12> params{vertices, slots, first, 0};
+        uint32_t out_dwords = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            params[4 + b] = out_dwords;
+            params[8 + b] = so.draw_stride[b] / 4u;
+            out_dwords += vertices * (so.draw_stride[b] / 4u);
+        }
+        if (cpu_kernel && so_cpu_mode_ == 1)
+            cpu_landed = so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
+        if (cpu_landed && so_fast_mode_ == 2) so_fast_compare(k, out, vertices, params);
+        if (cpu_landed) so_inline_compare(k, out, vertices, params);
+        // lock60c: GPU fallback. eatcrash: no SPIR-V (NX pack miss) = skip this job (the CPU path keeps the others);
+        // before, the compile's throw escaped the render thread (std::terminate).
+        if (!cpu_landed && k.program.spirv.empty() && !so_spirv_ensure(it->second)) {
+            skip("spirv-missing");
+            note_stream_out("spirv-missing", state);
+            return false;
+        }
+        if (!cpu_landed && so_batching() && !(cpu_kernel && so_cpu_mode_ == 2)) {
+            // yoshidraw NWIIU_SO_BATCH: queue; the results are written when a
+            // reader, a non-draw command or render-thread idle needs them.
+            if (so_batch_.full_for(input.size(), out_dwords)) so_flush(sobatch::Cap);
+            const uint32_t base = so_batch_.reserve_out(out_dwords);
+            sobatch::Job job;
+            job.key = k.key;
+            job.spirv = &k.program.spirv;
+            job.uniforms = std::move(uniforms);
+            job.params = params;
+            job.input = std::move(input);
+            job.vertices = vertices;
+            job.vs = state.vertex_shader_address;
+            job.ticket = current_ticket_;
+            if (so_audit_) job.uni_fnv = so_fnv(job.uniforms.data(), job.uniforms.size() * 4, 0xcbf29ce484222325ull);
+            uint32_t rebased = 0;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                job.params[4 + b] += base;
+                rebased |= 1u << b;
+                if (so.draw_bytes[b] == 0) continue;
+                job.writes[job.write_count++] = {so.draw_address[b], so.draw_bytes[b], job.params[4 + b],
+                                                 vertices * (so.draw_stride[b] / 4u) * 4u};
+            }
+            if (so_batch_.empty()) {
+                so_batch_gpu_ = so_gpu_active();
+                so_pending_min_.store(std::max<uint64_t>(1, current_ticket_), std::memory_order_seq_cst);  // sogpu
+            }
+            so_batch_.add(std::move(job));
+            if (so_batch_gpu_) {
+                // yoshidraw2 NWIIU_SO_GPU: the GPU side owns inputs and uniforms now
+                auto& j = so_batch_.jobs().back();
+                gpu_->so_gpu_add(j.key, j.spirv, std::move(j.uniforms), j.params, rebased,
+                                 std::move(j.input), j.vertices, base, out_dwords, std::move(chain));
+            }
+            return true;
+        }
+        if (!cpu_landed) {
+            const uint64_t rt0 = cpprof::now_ns();
+            try {
+                cpprof::EventScope cp_so(cpprof::EvSo);
+                cpprof::count(cpprof::SoWaits);
+                out = gpu_->run_stream_out(k.key, k.program.spirv, uniforms,
+                                           std::span<const uint32_t, 12>(params), input,
+                                           vertices, out_dwords);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "STREAM-OUT run vs=%08X failed: %s\n",
+                             state.vertex_shader_address, e.what());
+                so_kernels_[key].error = e.what();
+                skip("run-failed");
+                return false;
+            }
+            so_spike_ns_ += cpprof::now_ns() - rt0;
+            if (cpu_kernel && so_cpu_mode_ == 2)
+                so_cpu_verify(k, state, input, slots, uniforms, params, vertices, first, out_dwords, out);
+        }
+        cpprof::count(cpprof::SoDraws);
+        const uint64_t ph_land0 = cpu_landed ? cpprof::now_ns() : 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
+            image_.memory.write_bytes(so.draw_address[b],
+                                      std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            stream_cache_.invalidate_range(so.draw_address[b],
+                                           so.draw_address[b] + so.draw_bytes[b]);
+            if (so_audit_) so_audit_land(state.vertex_shader_address, current_ticket_, so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull),
+                                         so.draw_address[b], bytes, so.draw_bytes[b]);
+        }
+        ++so_draws_;
+        if (cpu_landed) so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+        if (cpu_landed) so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+        if (swap_trace) {
+            std::string t;
+            char part[192];
+            std::snprintf(part, sizeof(part),
+                          "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u mode=%u",
+                          static_cast<unsigned long long>(swap_count_),
+                          static_cast<unsigned long long>(state.draw_count),
+                          state.vertex_shader_address, static_cast<unsigned long long>(key),
+                          vertices, first, state.last_draw.mode);
+            t += part;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0) continue;
+                std::snprintf(part, sizeof(part), " so%u=%08X+%u(base=%08X size=%u off=%u stride=%u)", b,
+                              so.draw_address[b], so.draw_bytes[b], so.base[b], so.size[b],
+                              so.offset[b], so.draw_stride[b]);
+                t += part;
+            }
+            for (uint32_t slot = 0; slot < slots; ++slot) {
+                const auto& in = k.inputs[slot];
+                const bool okb = in.buffer < state.attribute_buffers.size();
+                const auto* src = okb ? &state.attribute_buffers[in.buffer] : nullptr;
+                std::snprintf(part, sizeof(part), " in%u=b%u@%08X/%u/s%u+%u f%X e%u v%u", slot, in.buffer,
+                              src ? src->address : 0u, src ? src->size : 0u, src ? src->stride : 0u,
+                              in.offset, in.data_format, in.endian, src && src->valid ? 1u : 0u);
+                t += part;
+            }
+            std::snprintf(part, sizeof(part), " in_fnv=%016llx uni_fnv=%016llx uni_words=%zu out_fnv=%016llx out=",
+                          static_cast<unsigned long long>(so_fnv(input.data(), input.size(), 0xcbf29ce484222325ull)),
+                          static_cast<unsigned long long>(so_fnv(uniforms.data(), uniforms.size() * 4, 0xcbf29ce484222325ull)),
+                          uniforms.size(),
+                          static_cast<unsigned long long>(so_fnv(out.data(), out.size() * 4, 0xcbf29ce484222325ull)));
+            t += part;
+            for (uint32_t i = 0; i < 6 && i < out.size(); ++i) {
+                std::snprintf(part, sizeof(part), "%s%08X", i ? "," : "", out[i]);
+                t += part;
+            }
+            // the referenced uniform vectors (they follow the register words) + block addresses
+            const size_t refs = k.program.uniform_blocks.size();
+            t += " ub=";
+            for (size_t r = 0; r < refs; ++r) {
+                const auto& ref = k.program.uniform_blocks[r];
+                const bool vb = ref.block < state.vertex_uniform_blocks.size() &&
+                                state.vertex_uniform_blocks[ref.block].valid;
+                std::snprintf(part, sizeof(part), "%s%u.%u@%08X", r ? "," : "", ref.block, ref.vector,
+                              vb ? state.vertex_uniform_blocks[ref.block].address : 0u);
+                t += part;
+            }
+            t += " vec=";
+            const size_t first_ref = uniforms.size() >= refs * 4 ? uniforms.size() - refs * 4 : 0;
+            for (size_t w = first_ref; w < uniforms.size() && w < first_ref + 16; ++w) {
+                float f;
+                std::memcpy(&f, &uniforms[w], 4);
+                std::snprintf(part, sizeof(part), "%s%.4g", w != first_ref ? "," : "", f);
+                t += part;
+            }
+            std::fprintf(stderr, "%s fb=%zu\n", t.c_str(), k.program.fetch_blocks.size());
+        }
+        if (NWII_CACHED_GETENV("NWIIU_STREAM_OUT_TRACE") != nullptr && !so_trace_ranged() && so_traced_ < 32) {
+            ++so_traced_;
+            std::fprintf(stderr, "STREAM-OUT draw#%llu vs=%08X verts=%u mask=%X buf0=%08X+%u",
+                         static_cast<unsigned long long>(state.draw_count),
+                         state.vertex_shader_address, vertices, so.draw_mask,
+                         so.draw_address[0], so.draw_bytes[0]);
+            for (uint32_t i = 0; i < 6 && i < out.size(); ++i)
+                std::fprintf(stderr, " %08X", out[i]);
+            std::fputc('\n', stderr);
+        }
+        return true;
+    }
+
+    // socpu NWIIU_SO_CPU (so_cpu.h): run an accepted kernel on the CPU into
+    // `out` (same layout as the GPU path's soOut). A record word the kernel
+    // does not write keeps the target's current bytes (hardware component
+    // mask; the GPU path leaves stale buffer words there). False = the job
+    // does not fit the program (counted, the caller takes the GPU path).
+    bool so_cpu_exec(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                     uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                     uint32_t vertices, uint32_t first, uint32_t out_dwords, std::vector<uint32_t>& out) {
+        socpu::Job job;
+        job.input = reinterpret_cast<const uint32_t*>(input.data());
+        job.slots = slots;
+        job.uniforms = uniforms.data();
+        job.uniform_words = uniforms.size();
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return false;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return true;
+    }
+    // Runs program p (k.cpu or a variant of it) for job into out; false = refused.
+    bool so_cpu_land(const socpu::Program& p, const StreamOutKernel& k, const Gx2State& state, socpu::Job job,
+                     const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                     std::vector<uint32_t>& out) {
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        const uint64_t t0 = cpprof::now_ns();
+        const auto& so = state.stream_out;
+        out.assign(out_dwords, 0);
+        for (uint32_t b = 0; b < 4; ++b) {
+            job.base[b] = params[4 + b];
+            job.stride[b] = params[8 + b];
+        }
+        job.out = out.data();
+        job.out_words = out.size();
+        std::string why;
+        if (!socpu::run(p, job, &why)) {
+            ++so_cpu_stats_.refused_jobs;
+            if (so_notes_.insert("socpu-refused-" + why).second)
+                std::fprintf(stderr, "SO-CPU refused vs=%08X key=%016llx: %s (GPU path)\n",
+                             state.vertex_shader_address, static_cast<unsigned long long>(k.key), why.c_str());
+            out.clear();
+            return false;
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            if (socpu::covers(p, b, params[8 + b])) continue;
+            // keep the words the kernel does not export: copy the target in, then overlay
+            std::vector<uint32_t> keep(out.begin() + params[4 + b],
+                                       out.begin() + params[4 + b] + so.draw_bytes[b] / 4u);
+            image_.memory.read_bytes(so.draw_address[b],
+                                     std::span<uint8_t>(reinterpret_cast<uint8_t*>(out.data() + params[4 + b]),
+                                                        so.draw_bytes[b]), 0);
+            for (const auto& st : p.stores) {
+                if (st.buffer != b) continue;
+                for (uint32_t v = 0; v < vertices; ++v) {
+                    const size_t w = size_t{v} * params[8 + b] + st.offset;
+                    if (w < keep.size()) out[params[4 + b] + w] = keep[w];
+                }
+            }
+            ++so_cpu_stats_.partial_jobs;
+        }
+        ++so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices += vertices;
+        so_cpu_stats_.ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
+        return true;
+    }
+
+    // ---- yarn2 NWIIU_SO_SPEC / NWIIU_SO_FAST (so_cpu.h) ------------------------
+    // The variant of k.cpu for this job's scalar classes (generic past the cache cap).
+    const socpu::Program* so_spec_pick(const StreamOutKernel& k, const socpu::Job& job) {
+        if (k.cpu.spec_slots.empty()) return &k.cpu;
+        if (!socpu::eval_scalars(k.cpu, job.uniforms, job.uniform_words, so_scalars_)) return &k.cpu;
+        bool built = false;
+        const socpu::Program* p = k.spec.get(k.cpu, socpu::spec_key(k.cpu, so_scalars_.data()), &built);
+        ++so_yarn_.spec_jobs;
+        feat::use(feat::so_spec_jobs);  // featlog evidence
+        so_yarn_.spec_built += built ? 1 : 0;
+        so_yarn_.spec_generic += p == &k.cpu ? 1 : 0;
+        so_yarn_.ops_generic += k.cpu.code.size();
+        so_yarn_.ops_run += p->code.size();
+        so_yarn_.slots_generic += static_cast<uint64_t>(std::popcount(k.cpu.live_slots));
+        so_yarn_.slots_run += static_cast<uint64_t>(std::popcount(p->live_slots));
+        return p;
+    }
+    // NWIIU_SO_SPEC=2: the generic result landed in out; run the variant and compare.
+    void so_spec_verify(const StreamOutKernel& k, const Gx2State& state, const socpu::Job& job,
+                        const std::array<uint32_t, 12>& params, uint32_t vertices, uint32_t out_dwords,
+                        const std::vector<uint32_t>& out) {
+        const socpu::Program* p = so_spec_pick(k, job);
+        if (p == &k.cpu) return;
+        std::vector<uint32_t> alt;
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, alt)) {
+            ++so_yarn_.verify_refused;
+            return;
+        }
+        // undo the double count of the second run
+        --so_cpu_stats_.jobs;
+        so_cpu_stats_.vertices -= vertices;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= alt.size()) break;
+                ++so_yarn_.verify_words;
+                if (out[w] != alt[w]) {
+                    feat::use(feat::so_spec_diff);  // featlog
+                    if (so_yarn_.verify_diff++ == 0)
+                        std::fprintf(stderr, "SO-SPEC differ key=%016llx v%u b%u+%u generic=%08X variant=%08X\n",
+                                     static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w], alt[w]);
+                }
+            }
+        }
+    }
+    // SO_FAST=2: the fast result (so_fast_out_) against the legacy CPU result that landed.
+    void so_fast_compare(const StreamOutKernel& k, const std::vector<uint32_t>& out, uint32_t vertices,
+                         const std::array<uint32_t, 12>& params) {
+        if (so_fast_out_.empty()) return;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size() || w >= so_fast_out_.size()) break;
+                ++so_yarn_.fast_words;
+                if (out[w] != so_fast_out_[w]) feat::use(feat::so_fast_diff);  // featlog
+                if (out[w] != so_fast_out_[w] && so_yarn_.fast_diff++ == 0)
+                    std::fprintf(stderr, "SO-FAST differ key=%016llx v%u b%u+%u legacy=%08X fast=%08X\n",
+                                 static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w],
+                                 so_fast_out_[w]);
+            }
+        }
+        so_fast_out_.clear();
+    }
+    // NWIIU_SO_INLINE=2: the records the guest thread computed for this queued
+    // draw (after draining the queue, so it saw every earlier landing) against
+    // the render thread's CPU result that landed.
+    void so_inline_compare(const StreamOutKernel& k, const std::vector<uint32_t>& out, uint32_t vertices,
+                           const std::array<uint32_t, 12>& params) {
+        if (current_live_ == nullptr || !current_live_->so_check) return;
+        const auto& g = *current_live_->so_check;
+        ++so_yarn_.inline_checked;
+        for (const auto& st : k.cpu.stores) {
+            for (uint32_t v = 0; v < vertices; ++v) {
+                const size_t w = params[4 + st.buffer] + size_t{v} * params[8 + st.buffer] + st.offset;
+                if (w >= out.size()) break;
+                ++so_yarn_.inline_words;
+                if (w >= g.size() || out[w] != g[w]) {
+                    if (so_yarn_.inline_diff++ == 0)
+                        std::fprintf(stderr, "SO-INLINE differ key=%016llx v%u b%u+%u render=%08X guest=%08X\n",
+                                     static_cast<unsigned long long>(k.key), v, st.buffer, st.offset, out[w],
+                                     w < g.size() ? g[w] : 0u);
+                }
+            }
+        }
+    }
+    // Kernel-key memo per (vs, fs) descriptor: fingerprint equal, same swap
+    // window (NWIIU_SHADER_MEMO_RECHECK, default 1), no GX2Invalidate shader
+    // mode since it was stored.
+    bool so_fast_key(const Gx2State& state, uint64_t& key) {
+        drawprep::drain_invalidates(
+            so_fast_seen_inv_, state.invalidate_seq, state.invalidate_ring,
+            [&](uint32_t mode, uint32_t, uint32_t) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); },
+            [&](uint32_t) { so_fast_memo_.clear(); },
+            [&](uint32_t mode) { if ((mode & 0x8u) != 0) so_fast_memo_.clear(); });
+        static const size_t recheck = envparse::count_at_least(std::getenv("NWIIU_SHADER_MEMO_RECHECK"), 1, 1);
+        const auto it = so_fast_memo_.find({state.vertex_shader_address, state.fetch_shader_address});
+        if (it == so_fast_memo_.end() || swap_count_ < it->second.swap || swap_count_ - it->second.swap >= recheck)
+            return false;
+        if (drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout) != it->second.fp_vs ||
+            drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout) != it->second.fp_fs)
+            return false;
+        key = it->second.key;
+        return true;
+    }
+    void so_fast_note(const Gx2State& state, uint64_t key) {
+        auto& e = so_fast_memo_[{state.vertex_shader_address, state.fetch_shader_address}];
+        e.fp_vs = drawprep::shader_fingerprint(mem_, state.vertex_shader_address, drawprep::vs_layout);
+        e.fp_fs = drawprep::shader_fingerprint(mem_, state.fetch_shader_address, drawprep::fs_layout);
+        e.swap = swap_count_;
+        e.key = key;
+    }
+    // yarn2: one uniform image word range read the way gpu_uniforms reads it
+    // (captured copy when the render thread has one, else big-endian words).
+    template <class Mem>
+    static void so_upload(const Mem& mem, uint32_t address, std::span<uint32_t> words) {
+        if constexpr (std::endian::native == std::endian::little &&
+                      requires { mem.captured_span(address, uint32_t{}); }) {
+            if (const auto* bytes = mem.captured_span(address, static_cast<uint32_t>(words.size_bytes()))) {
+                std::memcpy(words.data(), bytes, words.size_bytes());
+                return;
+            }
+        }
+        for (size_t i = 0; i < words.size(); ++i) words[i] = SDL_Swap32(mem.read32(address + uint32_t(i * 4), 0));
+    }
+    // The words of the gpu_uniforms image the program reads (others stay 0);
+    // returns the image size the legacy path would build (run() refuses a
+    // program needing more, exactly as before). Throws like gpu_uniforms.
+    template <class Mem>
+    static size_t so_fill_uniforms(const Mem& mem, const Gx2State& state, const LatteStreamOutProgram& program,
+                                   const socpu::Program& cpu, std::vector<uint32_t>& uni) {
+        const auto& refs = program.uniform_blocks;
+        const auto& fbs = program.fetch_blocks;
+        const uint32_t fv = latte_fetch_block_vectors(fbs.size());
+        const size_t ref_words = refs.empty() ? 4u : refs.size() * 4u;
+        const size_t image_words = 1024u + ref_words + fbs.size() * size_t{fv} * 4u;
+        uni.assign(std::max<uint32_t>(1u, cpu.uniform_words), 0u);
+        const auto upload = [&mem](uint32_t address, std::span<uint32_t> words) { so_upload(mem, address, words); };
+        const auto& regs = state.uniforms.vertex();
+        int64_t loaded_ref = -1;
+        std::array<uint32_t, 4> vec{};
+        for (const auto& u : cpu.uniform_loads) {
+            const uint32_t w = u.word;
+            if (w >= image_words) continue;  // run() refuses (uniform words) before reading
+            uint32_t value = 0;
+            if (w < 1024u) {
+                value = regs[w];
+            } else if (w < 1024u + ref_words) {
+                const uint32_t r = (w - 1024u) / 4u;
+                if (!refs.empty()) {
+                    if (loaded_ref != r) {
+                        vec = load_uniform_vector(state.vertex_uniform_blocks, refs[r], upload);
+                        loaded_ref = r;
+                    }
+                    value = vec[(w - 1024u) % 4u];
+                }
+            } else {
+                const size_t f = w - 1024u - ref_words;
+                const size_t j = f / (size_t{fv} * 4u), o = f % (size_t{fv} * 4u);
+                const uint32_t block = fbs[j];
+                if (block < state.vertex_uniform_blocks.size() && state.vertex_uniform_blocks[block].valid &&
+                    o < std::min<size_t>(state.vertex_uniform_blocks[block].size / 4u, size_t{fv} * 4u)) {
+                    uint32_t one = 0;
+                    upload(state.vertex_uniform_blocks[block].address + static_cast<uint32_t>(o * 4u),
+                           std::span<uint32_t>(&one, 1));
+                    value = one;
+                }
+            }
+            uni[w] = value;
+        }
+        return image_words;
+    }
+    struct SoPlanes {
+        std::vector<std::vector<uint32_t>> planes;
+        std::vector<const uint32_t*> ptr;
+        std::vector<uint32_t> words;
+        std::vector<uint8_t> bulk;
+    };
+    // The live input slots of p, decoded exactly like the legacy soIn rows
+    // (drawprep::decode_vertices), one bulk copy per attribute buffer range,
+    // into planes. False = a slot names a buffer past the table (legacy: skip).
+    template <class Mem>
+    bool so_fill_planes(const Mem& mem, const Gx2State& state, const std::vector<LatteVertexInput>& inputs,
+                        const socpu::Program& p, uint32_t first, uint32_t vertices, SoPlanes& sp) const {
+        const uint32_t slots = static_cast<uint32_t>(inputs.size());
+        sp.planes.resize(slots);
+        sp.ptr.assign(slots, nullptr);
+        sp.words.assign(slots, 0);
+        for (uint32_t slot = 0; slot < slots; ++slot)
+            if (inputs[slot].buffer >= state.attribute_buffers.size()) return false;
+        std::vector<bool> done(slots, false);
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            if (!p.slot_live(slot) || done[slot]) continue;
+            const auto& in0 = inputs[slot];
+            const auto& source = state.attribute_buffers[in0.buffer];
+            if (!source.valid) continue;  // zero, like an unbound input
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            const uint32_t limit = source.stride == 0 ? first + vertices : std::min(first + vertices, available);
+            uint64_t lo = ~uint64_t{0}, hi = 0;
+            bool bulk = limit > first;
+            for (uint32_t s2 = slot; s2 < slots && bulk; ++s2) {
+                const auto& in = inputs[s2];
+                if (!p.slot_live(s2) || in.buffer != in0.buffer) continue;
+                const uint32_t eb = drawprep::element_bytes(in.data_format);
+                if (eb == 0) { bulk = false; break; }
+                const uint64_t a = uint64_t{source.address} + in.offset +
+                                   (source.stride == 0 ? 0 : uint64_t{first} * source.stride);
+                const uint64_t z = source.stride == 0
+                                       ? a + eb
+                                       : uint64_t{source.address} + in.offset + uint64_t{limit - 1} * source.stride + eb;
+                lo = std::min(lo, a);
+                hi = std::max(hi, z);
+            }
+            bulk = bulk && hi > lo && drawprep::bulk_read(mem, lo, hi - lo, sp.bulk);
+            for (uint32_t s2 = slot; s2 < slots; ++s2) {
+                const auto& in = inputs[s2];
+                if (!p.slot_live(s2) || in.buffer != in0.buffer) continue;
+                done[s2] = true;
+                const uint32_t pitch = drawprep::stream_pitch(in.data_format);
+                const drawprep::InputFmt fmt{in.data_format, in.offset, in.endian, in.num_format, in.is_signed,
+                                             vtx_int_on_ && vertex_attr_is_int(true, in.num_format)};
+                auto& plane = sp.planes[s2];
+                plane.assign(size_t{vertices} * (pitch / 4u), 0u);
+                auto* dst = reinterpret_cast<uint8_t*>(plane.data());
+                if (bulk)
+                    drawprep::decode_vertices_impl(drawprep::BulkView{sp.bulk.data(), static_cast<uint32_t>(lo)}, fmt,
+                                                   source.address, source.stride, available, first, vertices, dst);
+                else
+                    drawprep::decode_vertices(mem, fmt, source.address, source.stride, available, first, vertices,
+                                              dst);
+                sp.ptr[s2] = plane.data();
+                sp.words[s2] = std::min<uint32_t>(pitch / 4u, 4u);
+            }
+        }
+        return true;
+    }
+    // One CPU job the fast way. 1 = ran (out holds the records), 0 = refused
+    // (caller takes the legacy path), -1 = the uniform read failed (caller skips,
+    // like the legacy path).
+    int so_cpu_fast(const StreamOutKernel& k, const Gx2State& state, uint32_t slots, uint32_t first,
+                    uint32_t vertices, const std::array<uint32_t, 12>& params, uint32_t out_dwords,
+                    std::vector<uint32_t>& out) {
+        const uint64_t ph_uni0 = cpprof::now_ns();
+        size_t image_words = 0;
+        try {
+            image_words = so_fill_uniforms(mem_, state, k.program, k.cpu, so_uni_);
+        } catch (const std::exception&) {
+            return -1;
+        }
+        so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
+        socpu::Job job;
+        job.slots = slots;
+        job.uniforms = so_uni_.data();
+        job.uniform_words = image_words;
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = so_spec_mode_ == 1 ? so_spec_pick(k, job) : &k.cpu;
+        const uint64_t ph_in0 = cpprof::now_ns();
+        if (!so_fill_planes(mem_, state, k.inputs, *p, first, vertices, so_planes_)) return 0;
+        so_yarn_.ph_in_ns += cpprof::now_ns() - ph_in0;
+        job.planes = so_planes_.ptr.data();
+        job.plane_words = so_planes_.words.data();
+        // the planes hold only the program's live slots: a variant must not read others
+        if (!so_cpu_land(*p, k, state, job, params, vertices, out_dwords, out)) return 0;
+        if (so_spec_mode_ == 2) so_spec_verify(k, state, job, params, vertices, out_dwords, out);
+        return 1;
+    }
+    // NWIIU_SO_CPU=2: the GPU result landed; compare the CPU result on the
+    // words the kernel writes, per kernel key (SO-CPU-VERIFY lines).
+    void so_cpu_verify(const StreamOutKernel& k, const Gx2State& state, const std::vector<uint8_t>& input,
+                       uint32_t slots, const std::vector<uint32_t>& uniforms, const std::array<uint32_t, 12>& params,
+                       uint32_t vertices, uint32_t first, uint32_t out_dwords, const std::vector<uint32_t>& gpu_out) {
+        std::vector<uint32_t> cpu_out;
+        if (!so_cpu_exec(k, state, input, slots, uniforms, params, vertices, first, out_dwords, cpu_out)) return;
+        auto& v = so_cpu_verify_[k.key];
+        v.vs = state.vertex_shader_address;
+        ++v.jobs;
+        const auto& so = state.stream_out;
+        for (const auto& st : k.cpu.stores) {
+            const uint32_t b = st.buffer;
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            for (uint32_t vtx = 0; vtx < vertices; ++vtx) {
+                const size_t rel = size_t{vtx} * params[8 + b] + st.offset;
+                if (rel * 4u >= so.draw_bytes[b]) break;
+                const size_t w = params[4 + b] + rel;
+                if (w >= gpu_out.size() || w >= cpu_out.size()) break;
+                ++v.words;
+                if (gpu_out[w] == cpu_out[w]) continue;
+                const uint32_t ulp = socpu::ulp_distance(gpu_out[w], cpu_out[w]);
+                if (ulp == 0) {
+                    ++v.zero_sign;  // +0 vs -0
+                    continue;
+                }
+                ++v.diff;
+                if (ulp > v.max_ulp) {
+                    v.max_ulp = ulp;
+                    v.first_vertex = vtx;
+                    v.first_offset = st.offset | (b << 16);
+                    v.gpu = gpu_out[w];
+                    v.cpu = cpu_out[w];
+                }
+            }
+        }
+    }
+    // lock60c NWIIU_SO_SPIRV_LAZY (runtime/so_spirv.h)
+    std::string so_spirv_dir() const {
+        const char* d = std::getenv("NWIIU_SHADER_CACHE_DIR");
+        return d != nullptr ? std::string(d) : std::string();
+    }
+    // false = no SPIR-V (never throws; eatcrash): k.spirv_error says why, logged once per kernel.
+    bool so_spirv_ensure(StreamOutKernel& k) {
+        if (!k.program.spirv.empty()) return true;
+        if (!k.error.empty()) return false;
+        const bool fresh = k.spirv_error.empty();
+        if (sospirv::ensure(k.program.spirv, k.spirv_error, k.program.glsl, so_spirv_dir(), latte_streamout_spirv,
+                            so_spirv_stats_))
+            return true;
+        if (fresh)
+            std::fprintf(stderr, "SO-SPIRV failed key=%016llx: %.200s (job skipped)\n",
+                         static_cast<unsigned long long>(k.key), k.spirv_error.c_str());
+        return false;
+    }
+    void so_cpu_report(unsigned long long swap) {
+        if (so_spirv_mode_ != 0) {
+            const auto& z = so_spirv_stats_;
+            framelog::print("SO-SPIRV swap=%llu mode=%d lazy_skipped=%llu compiled=%llu disk_hits=%llu disk_stores=%llu "
+                            "verified=%llu mismatches=%llu failed=%llu\n",
+                            swap, so_spirv_mode_, static_cast<unsigned long long>(z.lazy_skipped),
+                            static_cast<unsigned long long>(z.compiled), static_cast<unsigned long long>(z.disk_hits),
+                            static_cast<unsigned long long>(z.disk_stores), static_cast<unsigned long long>(z.verified),
+                            static_cast<unsigned long long>(z.mismatches), static_cast<unsigned long long>(z.failed));
+        }
+        auto& s = so_cpu_stats_;
+        framelog::print("SO-CPU swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f us_per_job=%.2f job_total_us=%.0f gpu_jobs=%llu "
+                        "refused=%llu partial=%llu kernels_ok=%llu kernels_rejected=%llu\n",
+                        swap, so_cpu_mode_, static_cast<unsigned long long>(s.jobs),
+                        static_cast<unsigned long long>(s.vertices), s.ns / 1e3,
+                        s.jobs ? s.ns / 1e3 / static_cast<double>(s.jobs) : 0.0, s.total_ns / 1e3,
+                        static_cast<unsigned long long>(s.gpu_jobs), static_cast<unsigned long long>(s.refused_jobs),
+                        static_cast<unsigned long long>(s.partial_jobs), static_cast<unsigned long long>(s.kernels_ok),
+                        static_cast<unsigned long long>(s.kernels_rejected));
+        for (const auto& [key, v] : so_cpu_verify_) {
+            framelog::print("SO-CPU-VERIFY swap=%llu key=%016llx vs=%08X jobs=%llu words=%llu diff=%llu zero_sign=%llu "
+                            "max_ulp=%u first=v%u/b%u+%u gpu=%08X cpu=%08X\n",
+                            swap, static_cast<unsigned long long>(key), v.vs, static_cast<unsigned long long>(v.jobs),
+                            static_cast<unsigned long long>(v.words), static_cast<unsigned long long>(v.diff),
+                            static_cast<unsigned long long>(v.zero_sign), v.max_ulp, v.first_vertex,
+                            v.first_offset >> 16, v.first_offset & 0xFFFFu, v.gpu, v.cpu);
+        }
+        so_cpu_verify_.clear();
+        if (so_fast_mode_ != 0 || so_spec_mode_ != 0 || so_cpu_mode_ != 0 || so_gather_mode_ == 2) {
+            const auto& y = so_yarn_;
+            framelog::print("SO-YARN swap=%llu fast=%d spec=%d ph_key_us=%.0f ph_in_us=%.0f ph_uni_us=%.0f ph_land_us=%.0f "
+                            "key_hits=%llu key_misses=%llu key_mismatch=%llu fast_jobs=%llu fast_words=%llu fast_diff=%llu "
+                            "spec_jobs=%llu built=%llu generic=%llu ops=%llu/%llu slots=%llu/%llu verify_words=%llu "
+                            "verify_diff=%llu verify_refused=%llu inline_seen=%llu inline_checked=%llu inline_words=%llu "
+                            "inline_diff=%llu gather=%d gather_jobs=%llu gather_reads=%llu gather_diff=%llu\n",
+                            swap, so_fast_mode_, so_spec_mode_, y.ph_key_ns / 1e3, y.ph_in_ns / 1e3, y.ph_uni_ns / 1e3,
+                            y.ph_land_ns / 1e3, (unsigned long long)y.key_hits, (unsigned long long)y.key_misses,
+                            (unsigned long long)y.key_mismatch, (unsigned long long)y.fast_jobs,
+                            (unsigned long long)y.fast_words, (unsigned long long)y.fast_diff,
+                            (unsigned long long)y.spec_jobs, (unsigned long long)y.spec_built,
+                            (unsigned long long)y.spec_generic, (unsigned long long)y.ops_run,
+                            (unsigned long long)y.ops_generic, (unsigned long long)y.slots_run,
+                            (unsigned long long)y.slots_generic, (unsigned long long)y.verify_words,
+                            (unsigned long long)y.verify_diff, (unsigned long long)y.verify_refused,
+                            (unsigned long long)y.inline_seen, (unsigned long long)y.inline_checked,
+                            (unsigned long long)y.inline_words, (unsigned long long)y.inline_diff, so_gather_mode_,
+                            (unsigned long long)y.gather_jobs, (unsigned long long)y.gather_reads,
+                            (unsigned long long)y.gather_diff);
+            so_yarn_ = {};
+        }
+        const uint64_t ok = s.kernels_ok, rejected = s.kernels_rejected;
+        s = {};
+        s.kernels_ok = ok;
+        s.kernels_rejected = rejected;
+    }
+
+    // yoshidraw NWIIU_SO_BATCH (so_batch.h): only the live render thread
+    // batches; synchronous mode keeps one round trip per stream-out draw.
+    bool so_batching() const { return so_batch_mode_ != 0 && current_live_ != nullptr && gpu_; }
+    bool so_gpu_active() const {
+        return so_gpu_on_ && so_batch_mode_ == 1 && so_hoist_depth_ == 0 && so_batching() &&
+               gpu_->so_gpu_supported();
+    }
+    static uint32_t so_out_dwords(const Gx2StreamOutState& so, uint32_t vertices) {
+        uint32_t out = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+            if ((so.draw_mask & (1u << b)) != 0) out += vertices * (so.draw_stride[b] / 4u);
+        return out;
+    }
+    // yoshidraw2 NWIIU_SO_GPU chain: every input slot that reads pending
+    // records must be one gather (sobatch::plan_gather Ok) into its slot of
+    // the job's input (vertices x slots vec4); false = flush as before.
+    bool so_chain_plan(const Gx2State& state, const StreamOutKernel& k, uint32_t first, uint32_t vertices,
+                       uint32_t slots, std::vector<sobatch::Gather>& chain) {
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return false;
+            const auto& source = state.attribute_buffers[in.buffer];
+            if (!source.valid || !so_batch_.overlaps(source.address, source.size)) continue;
+            const uint32_t available = source.stride == 0 ? 0u : source.size / source.stride;
+            sobatch::Gather g;
+            const auto serve = sobatch::plan_gather(
+                so_batch_.jobs(), source.address, source.stride, in.offset,
+                drawprep::wide_components(in.data_format), drawprep::element_bytes(in.data_format),
+                in.endian, first, vertices, available, g);
+            ++so_stats_.chain_serves[serve];
+            if (serve == sobatch::ServeNotPending) continue;
+            if (serve != sobatch::ServeOk) return false;
+            g.dst_dword = slot * 4u;
+            g.dst_stride_dw = slots * 4u;
+            chain.push_back(g);
+        }
+        return true;
+    }
+    void so_batch_reset() {
+        so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);
+        if (so_batch_gpu_ && gpu_) gpu_->so_gpu_drop();
+        so_gpu_draw_ = false;
+    }
+    void so_flush(sobatch::Reason why) {
+        if (so_batch_.empty()) return;
+        // nxresolves2 profile: stream-out flush wall on the render thread (s2_so_ms/f)
+        struct S2SoMark {
+            WiiURenderer& r;
+            uint64_t t0;
+            ~S2SoMark() {
+                if (t0 != 0) r.s2k_.r_so_ns += resolve::now_ns() - t0;
+            }
+        } s2_so_mark{*this, s2_.profile && ra_thread_.get_id() != std::this_thread::get_id() ? resolve::now_ns() : 0};
+        cpprof::EventScope cp_so(cpprof::EvSo);
+        cpprof::count(cpprof::SoWaits);
+        const uint64_t t0 = cpprof::now_ns();
+        std::vector<uint32_t> out;
+        bool ok = true;
+        try {
+            if (so_test_) {  // NWIIU_RFG_SOJOB (tests): records from a fixed pattern, no kernel
+                out.resize(so_batch_.out_dwords());
+                ++so_test_flushes_;  // each flush writes other records (a stale read changes the draw)
+                for (size_t i = 0; i < out.size(); ++i)
+                    out[i] = 0x3F800000u + static_cast<uint32_t>(((i + so_test_flushes_ * 7u) * 2654435761u) & 0xFFFFu);
+            } else
+            out = so_batch_gpu_ ? gpu_->so_gpu_collect(so_batch_.out_dwords())
+                                : gpu_->run_stream_out_batch(so_batch_.jobs(), so_batch_.out_dwords(), so_batch_mode_ == 2);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "STREAM-OUT batch of %zu failed: %s\n", so_batch_.size(), e.what());
+            ok = false;
+            if (so_batch_gpu_) gpu_->so_gpu_drop();
+        }
+        if (ok) {
+            for (const auto& job : so_batch_.jobs()) {
+                for (uint32_t i = 0; i < job.write_count; ++i) {
+                    const auto& w = job.writes[i];
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + w.out_dword);
+                    image_.memory.write_bytes(w.address, std::span<const uint8_t>(bytes, w.bytes), 0); wgen::note_write(w.address, w.bytes, wgen::kSrcStreamOut);
+                    stream_cache_.invalidate_range(w.address, w.address + w.bytes);
+                    if (so_audit_) so_audit_land(job.vs, job.ticket, job.uni_fnv, w.address, bytes, w.bytes);
+                }
+                ++so_draws_;
+                cpprof::count(cpprof::SoDraws);
+            }
+        }
+        so_stats_.jobs += so_batch_.size();
+        ++so_stats_.flushes;
+        ++so_stats_.reasons[why];
+        so_stats_.wait_ns += cpprof::now_ns() - t0;
+        so_spike_ns_ += cpprof::now_ns() - t0;
+        so_batch_.clear();
+        so_pending_min_.store(0, std::memory_order_seq_cst);  // sogpu: records are in guest memory
+        so_gpu_draw_ = false;
+    }
+    // sogpu NWIIU_SO_AUDIT: landed records, in landing (= job) order.
+    void so_audit_land(uint32_t vs, uint64_t ticket, uint64_t uni, uint32_t address, const uint8_t* bytes,
+                       uint32_t size) {
+        const uint64_t out = so_fnv(bytes, size, 0xcbf29ce484222325ull);
+        so_audit_hash_ = so_fnv(&address, 4, so_audit_hash_);
+        so_audit_hash_ = so_fnv(&out, 8, so_audit_hash_);
+        ++so_audit_jobs_;
+        so_audit_bytes_ += size;
+        if (swap_count_ >= so_audit_jobs_window_.first && swap_count_ <= so_audit_jobs_window_.second)
+            std::fprintf(stderr, "SO-AJ swap=%llu t=%llu vs=%08X at=%08X+%u uni=%016llx out=%016llx\n",
+                         static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(ticket), vs,
+                         address, size, static_cast<unsigned long long>(uni), static_cast<unsigned long long>(out));
+    }
+    void so_audit_swap() {
+        std::fprintf(stderr, "SO-AUDIT swap=%llu landed=%llu bytes=%llu out=%016llx\n",
+                     static_cast<unsigned long long>(swap_count_), static_cast<unsigned long long>(so_audit_jobs_),
+                     static_cast<unsigned long long>(so_audit_bytes_), static_cast<unsigned long long>(so_audit_hash_));
+        so_audit_hash_ = 0xcbf29ce484222325ull;
+        so_audit_jobs_ = so_audit_bytes_ = 0;
+    }
+    // yoshidraw NWIIU_SO_HOIST=<depth> (needs NWIIU_SO_BATCH): after queueing a
+    // stream-out draw, queue the stream-out of the following queued draw
+    // commands too (in order, each under its own snapshot view), so the yarn
+    // draws in between find all their records in ONE flush. Stops at the first
+    // non-draw command (clears, copies, surface ops, swaps may move memory),
+    // at a stream-out draw that reads a pending record, or after `depth`.
+    void so_hoist() {
+        if (current_view_ == nullptr || live_shadow_ || movie_active()) return;
+        uint64_t next = so_hoisted_.empty() ? current_ticket_ : so_hoisted_.back();
+        const uint8_t* base = live_snap_ ? live_snap_->base() : nullptr;
+        so_hoist_reads_.clear();
+        for (size_t i = 1; i <= so_hoist_depth_; ++i) {
+            auto* c = live_ring_->peek_ahead(i);
+            if (c == nullptr || c->surface || c->event != Gx2Event::draw) break;
+            const uint64_t ticket = current_ticket_ + i;
+            const auto& st = c->state;
+            if (ticket <= next) continue;  // queued by an earlier hoist (no draw reads)
+            if (st.stream_out.draw_mask == 0) {
+                // a draw the hoisted records must not overtake (write-after-read)
+                sobatch::add_draw_reads(st, so_hoist_reads_);
+                continue;
+            }
+            if (!st.color_buffers[0].valid) break;
+            if (sobatch::writes_overlap(st.stream_out, so_hoist_reads_)) break;
+            const rthread::SnapView v(c->snaps.data(), c->snaps.size(), base, &so_hoist_sorted_,
+                                      c->targets.data(), c->target_count);
+            const auto* saved_live = current_live_;
+            current_live_ = c;
+            mem_.overlay(&v);
+            bool queued = false;
+            try {
+                queued = run_stream_out(st, true);
+            } catch (...) {
+                mem_.overlay(current_view_);
+                current_live_ = saved_live;
+                throw;
+            }
+            mem_.overlay(current_view_);
+            current_live_ = saved_live;
+            if (!queued) break;
+            so_hoisted_.push_back(ticket);
+            next = ticket;
+            ++so_stats_.hoisted;
+        }
+    }
+    void so_report(unsigned long long swap) {
+        if (so_batch_mode_ == 0 || so_stats_.flushes == 0) return;
+        std::string reasons;
+        for (uint32_t i = 0; i < sobatch::kReasons; ++i) {
+            char text[48];
+            std::snprintf(text, sizeof text, " %s=%llu", sobatch::kReasonNames[i],
+                          static_cast<unsigned long long>(so_stats_.reasons[i]));
+            reasons += text;
+        }
+        if (so_gpu_on_) {
+            reasons += " gpu_draws=" + std::to_string(so_stats_.served_draws);
+            static const char* const kCls[8] = {"attr", "index", "vuni", "puni", "vtex", "ptex", "inst", "sodraw"};
+            reasons += " flushed_by";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kCls[i] + "=" + std::to_string(so_stats_.read_classes[i]);
+            static const char* const kSite[8] = {"kdep", "draw", "fallback", "norange", "plan", "soft", "kdep_attr", "kdep_block"};
+            reasons += " chained=" + std::to_string(so_stats_.chained_jobs) + " chain_in";
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" ") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.chain_serves[i]);
+            reasons += " read_at";
+            for (uint32_t i = 0; i < 8; ++i)
+                reasons += std::string(" ") + kSite[i] + "=" + std::to_string(so_stats_.read_sites[i]);
+            for (uint32_t i = 0; i < sobatch::kServes; ++i)
+                reasons += std::string(" in_") + sobatch::kServeNames[i] + "=" + std::to_string(so_stats_.serves[i]);
+            if (gpu_) {
+                const auto g = gpu_->so_gpu_stats();
+                reasons += " segs=" + std::to_string(g.segments) + " gathers=" + std::to_string(g.gathers) +
+                           " chain_jobs=" + std::to_string(g.chained) + " chain_gathers=" + std::to_string(g.chain_gathers) +
+                           " pool=" + std::to_string(g.pool) + "/" + std::to_string(g.pool_bytes >> 10) + "k";
+            }
+        }
+        framelog::print("SO-BATCH swap=%llu jobs=%llu hoisted=%llu flushes=%llu jobs_per_flush=%.2f ms_per_flush=%.3f%s\n",
+                        swap, static_cast<unsigned long long>(so_stats_.jobs),
+                        static_cast<unsigned long long>(so_stats_.hoisted),
+                        static_cast<unsigned long long>(so_stats_.flushes),
+                        static_cast<double>(so_stats_.jobs) / static_cast<double>(so_stats_.flushes),
+                        so_stats_.wait_ns / 1e6 / static_cast<double>(so_stats_.flushes), reasons.c_str());
+        so_stats_ = {};
+    }
+
     void draw(const Gx2State& state) {
+        ++load_draws_;  // nxslow NWIIU_BOOT_CARD: draws since the previous swap
         framecost::Scope draw_cost(framecost::Draw);
+        // yoshidraw NWIIU_SO_BATCH: pending stream-out records this draw (or
+        // this stream-out draw's own inputs) read must be in memory first.
+        bool so_hoisted = false;
+        while (!so_hoisted_.empty() && so_hoisted_.front() < current_ticket_) so_hoisted_.pop_front();
+        if (current_live_ != nullptr && !so_hoisted_.empty() && so_hoisted_.front() == current_ticket_) {
+            so_hoisted_.pop_front();
+            so_hoisted = true;  // yoshidraw NWIIU_SO_HOIST: its stream-out already queued
+        }
+        // A primitive the GPU path skips (stream-out point lists) reads nothing
+        // here; a stream-out draw's own inputs are checked in run_stream_out.
+        const bool reads = drawprep::triangle_expandable(state.last_draw.mode) ||
+                           draws_lines(state.last_draw.mode);
+        so_gpu_draw_ = false;
+        if (reads && !so_batch_.empty() && so_batch_.reads_pending(state)) {
+            // yoshidraw2 NWIIU_SO_GPU: attribute reads may be served by gathers
+            // (decided per input in gpu_draw); anything else still flushes.
+            if (so_gpu_draws_ && so_batch_gpu_ && so_gpu_active() && state.last_draw.instances <= 1 &&
+                state.stream_out.draw_mask == 0 &&
+                !so_batch_.reads_pending_nonattr(state)) {
+                so_gpu_draw_ = true;
+            } else {
+                if (so_gpu_on_) {
+                    const uint32_t m = so_batch_.pending_classes(state);
+                    for (uint32_t i = 0; i < 6; ++i) so_stats_.read_classes[i] += (m >> i) & 1u;
+                    so_stats_.read_classes[6] += state.last_draw.instances > 1;
+                    so_stats_.read_classes[7] += state.stream_out.draw_mask != 0;
+                }
+                ++so_stats_.read_sites[1];
+                std::optional<RaLock> so_lock;
+                if (ra_ != nullptr) {  // nxresolve1: a barrier (ra_so_pending); a resolved ticket here would be stale
+                    if (!ra_held_ && ra_->resolved() >= current_ticket_ && ra_->counters().bad++ < 16)
+                        std::fprintf(stderr, "nxresolve-bad swap=%llu ticket=%llu what=so-flush-after-resolve\n",
+                                     static_cast<unsigned long long>(swap_count_),
+                                     static_cast<unsigned long long>(current_ticket_));
+                    so_lock.emplace(*this);
+                }
+                so_flush(sobatch::Read);
+            }
+        }
+        if (state.stream_out.draw_mask != 0 && !so_hoisted) {
+            run_stream_out(state);
+            if (so_hoist_depth_ != 0 && so_batching()) so_hoist();
+        }
+        if (so_test_) so_test_draw(state);  // tests: pretend stream-out jobs
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
@@ -7556,8 +11753,11 @@ private:
         auto& output = target(state.color_buffers[0].args[0]);
         if (gpu_draw(state, output.texture) ||
             !gx2_color_writes_enabled(state.cb_color_control)) {
+            so_gpu_draw_ = false;
             return;
         }
+        // yoshidraw2: the software path reads guest memory
+        if (so_gpu_draw_) { so_gpu_draw_ = false; ++so_stats_.read_sites[5]; so_flush(sobatch::Read); }
         const auto& attribute = state.attribute_buffers[0];
         if (!drawprep::software_triangle_candidate(
                 attribute.valid, attribute.stride, state.last_draw.mode,
@@ -7795,8 +11995,14 @@ private:
         return on;
     }
     static uint64_t exit_swap_target() {
+#if defined(NWIIU_PLATFORM_SWITCH)
+        // nx_main owns this boundary. A renderer-side _Exit would tear
+        // down libnx under the worker threads and lose the last samples.
+        return 0;
+#else
         static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
         return value;
+#endif
     }
     // NWIIU_COMP_REPLICATE=<hex mask>: 1 = R8/BC4 replicate R (also "1"), bit1 = BC5 alpha reads G.
     static uint32_t comp_replicate_mask() {
@@ -7820,6 +12026,10 @@ private:
     // skip-to-swap region otherwise dumps thousands of empty frames), and
     // NWIIU_FRAME_DUMP_CROP=x,y,w,h writes only that rectangle of the scan frame.
     static bool frame_dump_window_open(uint64_t swap) {
+        // nxspeed2 NWIIU_FRAME_DUMP_SCRIPT=1: dump only at the pad script's CAPTURE points (progress-relative,
+        // pad_script.h); use with NWIIU_FRAME_DUMP_INTERVAL=1.
+        static const bool script = envparse::flag(NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_SCRIPT"));
+        if (script) return pad_script_capture_at(static_cast<uint32_t>(swap)) >= 0;
         static const uint64_t from = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_FROM");
             return v ? std::strtoull(v, nullptr, 10) : uint64_t{0};
@@ -7934,7 +12144,7 @@ private:
         destination.texture = nullptr;
     }
 
-    // The sampled attachment is linear UNORM. Reuse the existing shader
+    // The sampled attachment is linear UNORM or packed float. Reuse the existing shader
     // which writes sRGB-encoded bytes to an RGBA8 UNORM target. Both the TV
     // and the GamePad must snapshot at copy time, on the shared SDL queue.
     void encode_direct_scan(const WiiUGpu::Texture& source, WiiUGpu::Texture output) {
@@ -7951,11 +12161,16 @@ private:
                      const DirectScan& scan) {
 #if SDL_VERSION_ATLEAST(3, 4, 0)
         if (!scan.eligible() || !source.handle) return false;
+#if !defined(__SWITCH__)
+        // A downscaled source needs a stretch blit; only the Switch shim's scan
+        // textures are known to take one. Elsewhere use the readback path.
+        if (source.down > 1) return false;
+#endif
         if (!scan.reuse_gpu(destination.direct != nullptr, destination.width, destination.height) ||
-            (scan.encode_rgb10 && SDL_GetNumberProperty(
+            (scan.encode_linear && SDL_GetNumberProperty(
                 SDL_GetTextureProperties(destination.texture), SDL_PROP_TEXTURE_ACCESS_NUMBER,
                 SDL_TEXTUREACCESS_STATIC) != SDL_TEXTUREACCESS_TARGET)) {
-            SDL_Texture* texture = scan.encode_rgb10
+            SDL_Texture* texture = scan.encode_linear
                 ? SDL_CreateTexture(renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
                                     static_cast<int>(scan.width), static_cast<int>(scan.height))
                 : create_scan_texture(renderer_, static_cast<int>(scan.width),
@@ -7988,7 +12203,8 @@ private:
         {
             CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
             WiiUGpu::Texture output{destination.direct, scan.width, scan.height, HostFormat::rgba8};
-            if (scan.encode_rgb10) encode_direct_scan(source, output);
+            if (scan.encode_linear) encode_direct_scan(source, output);
+            else if (source.down > 1) gpu_->blit_stretch(source, output);
             else gpu_->copy(source, output);
             gpu_->flush();
         }
@@ -8029,13 +12245,18 @@ private:
         }
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
+            if (ui_native_on_ && scan_target == 1) {
+                gpu_->ui_census = &ui_;  // from the first scan copy on
+                ui_native_scan(gpu_source->first, gpu_source->second);
+            }
             auto& destination = scan_targets_[scan_target];
             // pmload NWIIU_RES_SCALE: the presented scan texture keeps the GPU
             // size of the target (2x), the guest-size scan buffer is separate.
             // hitches review: one pure sizing function (gx2_scan_convert.h)
             const ScanSyncSize scan_size = scan_sync_size(
-                value.width, value.height, gpu_source->second.scale,
-                present_up(scan_target, gpu_source->second.scale));
+                value.width, value.height, gpu_source->second.supersample(),
+                present_up(scan_target, gpu_source->second.supersample()));
+            const bool source_downscaled = gpu_source->second.down > 1;
             const uint32_t scan_up = scan_size.up;
             const uint32_t scan_w = scan_size.present_w;
             const uint32_t scan_h = scan_size.present_h;
@@ -8058,7 +12279,9 @@ private:
             }
             if (scan_direct_) {
                 const auto& t = gpu_source->second;
-                const DirectScan scan{scan_target, scan_w, scan_h, t.scale, scan_up,
+                // pmbest7: RGB10A2 (NWIIU_SCAN_DIRECT_RGB10) or R11G11B10F (NWIIU_SCAN_DIRECT_FLOAT / _R11)
+                // sources are sRGB-encoded on the GPU into the presented texture (scan_async.h encode_packed).
+                const DirectScan scan{scan_target, scan_w, scan_h, t.supersample(), scan_up,
                     t.format == HostFormat::rgba8 && value.format == 0x1Au &&
                         t.width == scan_w && t.height == scan_h,
                     scan_xfer != ScanTransfer::none,
@@ -8066,11 +12289,26 @@ private:
                     movie_active() || movie_present_.has_value(),
                     NWII_CACHED_GETENV("NWIIU_FRAME_DUMP") != nullptr ||
                         NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr,
-                    value.format == 0x19 && t.format == HostFormat::rgb10a2 &&
-                        t.width == scan_w && t.height == scan_h &&
-                        scan_xfer == ScanTransfer::encode && !shader_async::enabled() &&
-                        prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+                    !source_downscaled &&
+                        DirectScan::encode_packed(value.format, t.format == HostFormat::rgb10a2,
+                        t.format == HostFormat::r11g11b10f, t.width == scan_w && t.height == scan_h,
+                        scan_xfer == ScanTransfer::encode, shader_async::enabled(),
+                        scan_direct_rgb10_on_,
+                        // pmbest7 NWIIU_SCAN_DIRECT_FLOAT = upstream NWIIU_SCAN_DIRECT_R11
+                        scan_direct_float_on_ || prep_gate("NWIIU_SCAN_DIRECT_R11"))};
                 if (direct_scan(destination, t, scan)) return;
+                // pmbest7: say once per target why the GPU-direct scan copy was not taken (the
+                // fallback is a GPU idle wait + readback + CPU encode/copy every frame).
+                if (scan_direct_declines_logged_ < 4 && !(scan_direct_declined_mask_ & (1u << (scan_target & 7)))) {
+                    scan_direct_declined_mask_ |= 1u << (scan_target & 7);
+                    ++scan_direct_declines_logged_;
+                    std::fprintf(stderr,
+                                 "SCAN-DIRECT declined target=%u fmt=%X host=%u src=%ux%u scan=%ux%u scale=%u up=%u "
+                                 "plain=%d xfer=%d encode_gpu=%d popup=%d movie=%d capture=%d\n",
+                                 scan_target, value.format, unsigned(t.format), t.width, t.height, scan_w,
+                                 scan_h, t.scale, scan_up, int(scan.plain_rgba8), int(scan.transfer),
+                                 int(scan.encode_linear), int(scan.popup), int(scan.movie), int(scan.capture));
+                }
             }
             if (destination.direct || destination.texture == nullptr ||
                 destination.width != scan_w ||
@@ -8130,15 +12368,15 @@ private:
                 if (scan_timing_) scan_cost_.acquire_ns += framecost::now_ns() - start;
                 {
                     CostScope cost(scan_timing_ ? &scan_cost_.submit_ns : nullptr);
-                    slot.read = gpu_->begin_download_raw_async(t, true);
+                    slot.read = gpu_->begin_download_raw_async(t, !source_downscaled);
                 }
                 slot.source_swap = swap_count_ + 1;
                 slot.format = t.format;
                 slot.bytes_per_texel = WiiUGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
                 slot.plain = async_plain;
-                slot.width = t.width * t.scale;
-                slot.height = t.height * t.scale;
+                slot.width = t.width * t.supersample();
+                slot.height = t.height * t.supersample();
                 slot.up = scan_up;
                 scan_ring_.submitted();
                 if (scan_async_level_on() == 4) scan_pair_.submitted(scan_target);
@@ -8152,13 +12390,13 @@ private:
             if (scan_xfer == ScanTransfer::encode &&
                 !WiiUGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
-                const auto raw = gpu_->download_raw(t, true);
+                const auto raw = gpu_->download_raw(t, !source_downscaled);
                 // hitches: the readback holds the target's texels (in_w x
                 // in_h); scan_w x scan_h also carries the present factor.
                 pixels = scan_sync_encode(t.format, WiiUGpu::texel_bytes(t.format), raw,
                                           scan_size);
             } else {
-                pixels = gpu_->download(gpu_source->second, true);
+                pixels = gpu_->download(gpu_source->second, !source_downscaled);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
             }
             destination.present =
@@ -8511,7 +12749,11 @@ private:
                         const auto path =
                             std::filesystem::path(dir) /
                             ("frame_" + std::to_string(swap_count_) + ".bmp");
-                        SDL_SaveBMP(shot, path.string().c_str());
+                        present_geometry::save_scan_bmp(
+                            shot,
+                            present_geometry::frame_dump_keep_alpha(
+                                NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA")),
+                            path.string().c_str());
                         SDL_DestroySurface(shot);
                     }
                 }
@@ -8585,12 +12827,42 @@ private:
                          static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
         }
         ++swap_count_;
+        guest_swaps_pub_.store(swap_count_, std::memory_order_relaxed);  // best5: readable from other threads
+        loadblock::guest_swap_count().store(swap_count_, std::memory_order_relaxed);  // best5d: load boost
         event_pump_.presented();
+        spike_step();  // yoshismooth NWIIU_SPIKE_LOG
         swap_base_draw_ = state.draw_count;
+        if (pkt_mode_ != drawpkt::Mode::off) {
+            drawpkt::publish_bench(pkt_stats_);  // nxpktcache: bench row hit rates
+            if (swap_count_ % 300 == 0) pkt_report();  // nxdrawpkt
+        }
+        if (swap_count_ % 300 == 0 && shcache::ShaderCache::instance() != nullptr) disk_memo_report();  // nxshcache
+        if (rarena_on_ && swap_count_ % 300 == 0) rarena_report();  // nxdrawalloc
+        if (swap_count_ % 300 == 0) scanneon::report(swap_count_);  // nxcapdiet NWIIU_NX_SCAN_NEON
+        cull_swap();  // nxcull
+        live_watch_.poll(livew::Dom::render, [this] { live_apply(); });  // nxlive49: one relaxed load per swap
+        if (swap_count_ % 300 == 0 && rbound::mode() != rbound::Mode::Off) {  // nxrendergrow
+            const auto& c = stream_cache_.stats();
+            std::fprintf(stderr,
+                         "nxrbound-r: swap=%llu mode=%s dyn=%zu dyn_rot=%llu dyn_disagree=%llu dyn_unsafe=%llu "
+                         "stale_counts=%zu stale_resets=%llu prep_entries=%zu stream_entries=%zu\n",
+                         static_cast<unsigned long long>(swap_count_), rbound::name(rbound::mode()),
+                         stream_cache_.dynamic_size(),
+                         static_cast<unsigned long long>(stream_cache_.dynamic_rotations()),
+                         static_cast<unsigned long long>(c.dyn_disagree),
+                         static_cast<unsigned long long>(c.dyn_unsafe), prep_stale_counts_.size(),
+                         static_cast<unsigned long long>(rbound_stale_resets_), prep_draw_.size(),
+                         stream_cache_.size());
+        }
+        if (swap_count_ % 300 == 0) {  // nxfastmalloc: "fmalloc:" line (NX, word on)
+            if (alloclines::LineFn fn = alloclines::line()) std::fputs(fn(swap_count_).c_str(), stderr);
+            if (alloclines::LineFn fn = alloclines::census_line()) std::fputs(fn(swap_count_).c_str(), stderr);  // nxcensus2
+        }
         if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
             framelog::print("%s\n",
                          progress::live_count_line(progress::read(), swap_count_,
                                                    "periodic").c_str());
+            inline_why_report();
             if (content_first_on()) {  // wwhdperf
                 std::fprintf(stderr,
                              "SHADER-CONTENT-FIRST swap=%llu shared=%llu addr_keys=%zu contents=%zu\n",
@@ -8611,7 +12883,52 @@ private:
                              prepdraw::stats_line(swap_count_, prep_draw_.stats(),
                                                   prep_draw_.size()).c_str());
                 prep_draw_.stats() = {};
+                if (index_memo_mode_ != prepdraw::MemoMode::Off) {
+                    auto& ms = index_memo_.stats();
+                    framelog::print("PREP-INDEX-MEMO swap=%llu mode=%s hits=%llu misses=%llu drops=%llu "
+                                    "verified=%llu mismatched=%llu entries=%zu\n",
+                                    static_cast<unsigned long long>(swap_count_),
+                                    index_memo_mode_ == prepdraw::MemoMode::Verify ? "verify" : "1",
+                                    (unsigned long long)ms.hits, (unsigned long long)ms.misses,
+                                    (unsigned long long)ms.drops, (unsigned long long)ms.verified,
+                                    (unsigned long long)ms.mismatched, index_memo_.size());
+                    ms = {};
+                }
             }
+        }
+        if (dx_used_on_ && swap_count_ % 300 == 0) {  // nxdrawdirect
+            const auto& d = dx_stats_;
+            framelog::print("nxdrawdirect: swap=%llu images=%llu used_words_avg=%.1f bank_kb_saved/f=%.1f whole_pct=%.1f "
+                            "memo_hits=%llu memo_misses=%llu\n",
+                            static_cast<unsigned long long>(swap_count_), (unsigned long long)d.images,
+                            d.images ? double(d.used_words) / double(d.images) : 0.0,
+                            double(d.bank_words - d.used_words) * 4.0 / 1024.0 / 300.0,
+                            d.images ? 100.0 * double(d.whole) / double(d.images) : 0.0,
+                            (unsigned long long)dx_memo_.hits, (unsigned long long)dx_memo_.misses);
+            dx_stats_ = {};
+        }
+        if (regspan_mode_ != regspan::Mode::Off && swap_count_ % 300 == 0 && gpu_) {
+            const auto [checked, bad] = gpu_->take_regspan_checks();
+            regspan_census_.checked += checked;
+            regspan_census_.bad += bad;
+            char line[320];
+            regspan_census_.line(line, sizeof line, swap_count_, regspan_mode_, 300.0);
+            framelog::print("%s\n", line);
+            regspan_census_ = {};
+        }
+        if (swap_count_ % 150 == 0 && uniform_direct_mode_ != unidirect::Mode::Off && gpu_) {
+            const auto u = gpu_->uniform_direct_stats();
+            framelog::print("UNIFORM-DIRECT swap=%llu mode=%s stage_dedup=%llu push_skipped=%llu "
+                            "verify_draws=%llu verify_bad=%llu inplace=%d adopted=%llu copied=%llu "
+                            "over_budget=%llu pool_kb=%zu\n",
+                            static_cast<unsigned long long>(swap_count_),
+                            uniform_direct_mode_ == unidirect::Mode::Verify ? "verify" : "1",
+                            (unsigned long long)u.dedup, (unsigned long long)u.skipped,
+                            (unsigned long long)uni_verify_draws_, (unsigned long long)uni_verify_bad_,
+                            gpu_->uniform_inplace() ? 1 : 0, (unsigned long long)u.pool.adopted,
+                            (unsigned long long)u.pool.refused, (unsigned long long)u.pool.over_budget,
+                            u.pool_kb);
+            uni_verify_draws_ = uni_verify_bad_ = 0;
         }
         flightrec::note_swap(state.draw_count);
         // Group both readbacks, but never display mismatched swaps. Resolve
@@ -8710,7 +13027,9 @@ private:
                     const auto path =
                         std::filesystem::path(dir) /
                         (name + "_" + std::to_string(swap_count_) + ".bmp");
-                    SDL_SaveBMP(shot, path.string().c_str());
+                    static const bool keep_alpha = present_geometry::frame_dump_keep_alpha(
+                        NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_ALPHA"));
+                    present_geometry::save_scan_bmp(shot, keep_alpha, path.string().c_str());
                     SDL_DestroySurface(shot);
                 }
             };
@@ -8732,6 +13051,39 @@ private:
         }
         const loadscreen::View load_view = load_overlay_step();
         if (source.texture == nullptr && !load_view.show) {
+            return;
+        }
+        // yoshiseam NWIIU_PRESENT_HOLD: a swap whose draws were skipped for pending shader builds
+        // keeps the last complete frame on screen (the load card, when on, takes precedence).
+        // yoshiload: the window follows the game's content opens (FS HLE) and the card.
+        if (load_block_.config().enabled) {
+            const uint64_t opens = loadblock::open_feed().distinct();
+            loadblock::Evidence ev;
+            ev.now_ms = progress::now_ms();
+            ev.opens = opens - load_block_opens_base_;
+            ev.card = load_view.show;
+            load_block_opens_base_ = opens;
+            load_block_.step(ev);
+            if (load_block_.active() != load_block_logged_active_) {
+                load_block_logged_active_ = load_block_.active();
+                loadblock::episode_open_flag().store(load_block_logged_active_, std::memory_order_relaxed);
+                std::fprintf(stderr,
+                             "LOAD-BLOCK %s reason=%s swap=%llu episodes=%llu expired=%llu "
+                             "episode_opens=%llu opens_total=%llu inline_builds=%llu async_sent=%llu\n",
+                             load_block_logged_active_ ? "open" : "closed",
+                             loadblock::reason_name(load_block_logged_active_
+                                                        ? load_block_.open_reason()
+                                                        : load_block_.close_reason()),
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_block_.episodes()),
+                             static_cast<unsigned long long>(load_block_.expired()),
+                             static_cast<unsigned long long>(load_block_.episode_opens()),
+                             static_cast<unsigned long long>(opens),
+                             static_cast<unsigned long long>(load_block_inline_),
+                             static_cast<unsigned long long>(load_block_async_));
+            }
+        }
+        if (present_hold_step(load_view.show)) {
             return;
         }
         const char* dump_dir = present_dump_directory();
@@ -8768,6 +13120,9 @@ private:
         }
         if (load_view.show) {
             draw_load_card(load_view);
+        } else {
+            loadblock::card_in_frame_flag().store(false, std::memory_order_relaxed);  // a plain game picture
+            loadblock::runtime_card_ms().store(0, std::memory_order_relaxed);
         }
         if (!draw_progress_overlay()) {
             fail("SDL GX2 present");
@@ -8780,6 +13135,7 @@ private:
                 fail("SDL GX2 present");
             }
         }
+        present_hold_shown_ = true;
         gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
                                        drc.pixels, drc.revision);
     }
@@ -8836,6 +13192,8 @@ private:
         e.now_ms = progress::now_ms();
         e.fallback_draws = std::exchange(load_fallback_draws_, 0u);
         e.tv_scan_copied = std::exchange(load_tv_copied_, false);
+        e.draws = std::exchange(load_draws_, 0u);
+        const bool boot_was_open = load_det_.boot_open();
         {
             const uint64_t unpatched =
                 loadscreen::unpatched_binds().load(std::memory_order_relaxed);
@@ -8864,10 +13222,150 @@ private:
                          static_cast<unsigned long long>(load_det_.covered_swaps()));
         }
         load_was_shown_ = view.show;
+        if (boot_was_open && !load_det_.boot_open()) {
+            std::fprintf(stderr, "BOOT-CARD first picture swap=%llu draws=%u card_ms=%llu idle_redraws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), e.draws,
+                         static_cast<unsigned long long>(load_boot_since_ms_ != 0 ? e.now_ms - load_boot_since_ms_ : 0),
+                         static_cast<unsigned long long>(load_boot_idle_frames_));
+        }
+        if (view.show) load_last_present_ms_ = e.now_ms;
         return view;
     }
 
+    // nxslow NWIIU_BOOT_CARD: while the boot gate waits for the first real picture and no swap came for
+    // boot_idle_ms, redraw the card from the render thread (a blocking load with no swaps must not look
+    // like a frozen screen). Returns the service timeout, capped so the next redraw is on time.
+    int service_boot_card(int timeout_us) {
+        if (!load_det_.boot_open()) return timeout_us;
+        const uint64_t now = progress::now_ms();
+        if (load_boot_since_ms_ == 0) load_boot_since_ms_ = now;
+        if (load_det_.idle_card_due(now, load_last_present_ms_) &&
+            present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            begin_progress_frame();
+            const bool boot_bg = draw_boot_background();
+            if (!boot_bg) {
+                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+                SDL_RenderClear(renderer_);
+            }
+            boot_bg_for_card_ = boot_bg;
+            loadscreen::View view;
+            view.show = true;
+            view.alpha = 1.0f;
+            view.reason = loadscreen::Reason::Boot;
+            view.shown_ms = now - load_boot_since_ms_;
+            draw_load_card(view);
+            loadblock::runtime_card_ms().store(progress::now_ms(), std::memory_order_relaxed);
+            SDL_RenderPresent(renderer_);
+            // nxcard: next redraw `delay` after this one ended (steady ~30 Hz, duty <= 50 % where the draw is slow)
+            const uint64_t end = progress::now_ms();
+            idle_delay_ms_ = progress::card_delay_ms(end - now, progress::card_period_ms());
+            const uint64_t idle = load_det_.config().boot_idle_ms;
+            load_last_present_ms_ = end + idle_delay_ms_ >= idle ? end + idle_delay_ms_ - idle : 0;
+            if (load_boot_idle_frames_++ == 0) {
+                std::fprintf(stderr, "BOOT-CARD idle redraw on (swap=%llu idle_ms=%llu)\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(load_det_.config().boot_idle_ms));
+            }
+        }
+        return std::min<int>(timeout_us, static_cast<int>(load_det_.config().boot_idle_ms * 1000));
+    }
+    uint64_t idle_delay_ms_{};
+    bool boot_bg_for_card_{false};
+
+    // yoshiseam NWIIU_PRESENT_HOLD: true = skip this swap's present (window keeps the previous frame).
+    // yoshismooth: per-flip spike log (NWIIU_SPIKE_LOG=1, threshold NWIIU_SPIKE_MS, default 20).
+    void spike_step() {
+        static const bool on = framespike::parse_enabled(NWII_CACHED_GETENV("NWIIU_SPIKE_LOG"));
+        if (!on) return;
+        if (!spike_log_.on()) {
+            // yoshislow: vblank of the flip cap (NWIIU_FPS_CAP, default 60) for the vsync-quantisation rule.
+            const uint64_t cap = framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_FPS_CAP"), 60);
+            spike_log_ = framespike::Log(true, framespike::parse_ms(NWII_CACHED_GETENV("NWIIU_SPIKE_MS"), 20),
+                                         1000.0 / static_cast<double>(cap));
+        }
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - spike_last_).count();
+        spike_last_ = now;
+        framespike::Sample c;
+        if (shader_async::enabled()) c.async_skipped = shader_async::queue().stats().skipped_draws;
+        const auto pc = progress::read();
+        c.async_built = pc.live_async;
+        c.live_pipeline = pc.live_pipeline;
+        c.live_translate = pc.live_translate;
+        if (gpu_) c.pipelines = gpu_->pipeline_count();
+        c.tex_late = tex_preload_stats_.miss_announced + tex_preload_stats_.miss_unknown;
+        c.tex_adopt_ns = tex_preload_stats_.ns_adopt;
+        c.holds = spike_holds_;
+        c.rt_busy_ns = live_busy_total_ns_.load(std::memory_order_relaxed);
+        c.guest_wait_ns = live_fence_total_ns_.load(std::memory_order_relaxed);
+        c.cmds = live_cmds_total_.load(std::memory_order_relaxed);
+        c.pace_ns = framespike::g_pace_sleep_ns.load(std::memory_order_relaxed);
+        c.idle_ns = framespike::g_idle_sleep_ns.load(std::memory_order_relaxed);
+        c.swap_ns = last_swap_ns_;
+        c.so_wait_ns = so_spike_ns_;  // yoshislow + socpu: monotonic SO ns (batch flush waits, unbatched round trips, CPU jobs)
+        const std::string line = spike_log_.step(swap_count_, ms, c);
+        if (!line.empty()) framelog::print("%s\n", line.c_str());
+    }
+
+    bool present_hold_step(bool card_showing) {
+        static const bool swap_log = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_SWAP_SKIP_LOG");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if ((!hold_gate_.config().enabled && !swap_log) || !shader_async::enabled()) {
+            return false;
+        }
+        const uint64_t skipped = shader_async::queue().stats().skipped_draws;
+        const uint32_t delta = static_cast<uint32_t>(
+            std::min<uint64_t>(skipped - hold_skipped_base_, 1u << 30));
+        hold_skipped_base_ = skipped;
+        if (!hold_gate_.config().enabled) {
+            // yoshitrans NWIIU_SWAP_SKIP_LOG=1: per-swap evidence with the hold off (A arm).
+            if (delta != 0) {
+                std::fprintf(stderr, "SWAPSKIP swap=%llu skipped=%u held=0 ms=%llu\n",
+                             static_cast<unsigned long long>(swap_count_), delta,
+                             static_cast<unsigned long long>(progress::now_ms()));
+            }
+            return false;
+        }
+        const bool was = hold_gate_.holding();
+        const bool hold = hold_gate_.step(progress::now_ms(), delta,
+                                          present_hold_shown_ && !card_showing);
+        if (hold) ++spike_holds_;
+        const uint64_t built = shader_async::queue().stats().built;
+        const uint64_t now = progress::now_ms();
+        if (swap_log && (delta != 0 || hold)) {
+            std::fprintf(stderr, "SWAPSKIP swap=%llu skipped=%u held=%d ms=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), delta, hold ? 1 : 0,
+                         static_cast<unsigned long long>(now));
+        }
+        if (!hold && delta != 0) {
+            hold_leaked_ += delta;  // a frame with skipped draws was presented after all
+        }
+        if (hold && !was) {
+            hold_on_swap_ = swap_count_;
+            hold_on_ms_ = now;
+            hold_built_base_ = built;
+            std::fprintf(stderr, "PRESENT-HOLD on swap=%llu skipped=%u\n",
+                         static_cast<unsigned long long>(swap_count_), delta);
+        } else if (was && !hold) {
+            std::fprintf(stderr,
+                         "PRESENT-HOLD off swap=%llu held_swaps=%llu ms=%llu built_during=%llu "
+                         "episodes=%llu held_total=%llu expired=%llu leaked_skipped=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(swap_count_ - hold_on_swap_),
+                         static_cast<unsigned long long>(now - hold_on_ms_),
+                         static_cast<unsigned long long>(built - hold_built_base_),
+                         static_cast<unsigned long long>(hold_gate_.episodes()),
+                         static_cast<unsigned long long>(hold_gate_.held_swaps()),
+                         static_cast<unsigned long long>(hold_gate_.expired()),
+                         static_cast<unsigned long long>(hold_leaked_));
+        }
+        return hold;
+    }
+
     void draw_load_card(const loadscreen::View& view) {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);
         static const char* title = [] {
             const char* t = NWII_CACHED_GETENV("NWIIU_LOAD_TITLE");
             return t != nullptr && t[0] != '\0' ? t : "LOADING";
@@ -8882,7 +13380,7 @@ private:
                       loadscreen::reason_name(view.reason),
                       static_cast<double>(view.shown_ms) / 1000.0);
         progress::draw_loading(renderer_, title, caption, fraction, view.alpha,
-                               progress::now_ms());
+                               progress::now_ms(), std::exchange(boot_bg_for_card_, false));
     }
 
     void dump_draw(const Gx2State& state) {
@@ -9038,6 +13536,7 @@ private:
         bool recheck_all = false) {
         if (!snapshot_async()) {
             invalidate_signatures(gpu_texture_sigs_, ranges, recheck_all);
+            invalidate_signatures(gpu_layered_sigs_, ranges, recheck_all);
         }
         if (ranges.empty()) {
             return;
@@ -9067,6 +13566,86 @@ private:
         }
     }
 
+    audiopace::Adaptive audio_adapt_{};   // nxaudio3
+    // nxaudio4 NWIIU_AUDIO_DIRECT: guest-side service point (scheduler interrupt boundary or swap; one producer).
+    // Pops every mixed AX frame straight into the device, then queues at most cap AX frames toward the target.
+    bool audio_direct_{false};
+    audiopace::DirectConfig audio_direct_cfg_{};
+    audiopace::Direct audio_direct_ctl_{};
+    audiopace::DirectGuard audio_direct_guard_{};  // nxaudiodirect
+    audiopace::Tick audio_direct_tick_{};          // nxaudiofix NWIIU_AUDIO_DIRECT_TICK
+    uint64_t audio_direct_last_ns_{0};
+    void service_audio_direct(uint64_t now_ns) {
+        struct CostTimer {  // nxaudio5: host cost of one service (beat line svc_us/point)
+            uint64_t t0 = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            ~CostTimer() {
+                const uint64_t t1 = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+                audiopace::adapt_stats().service_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+            }
+        } cost_timer;
+        uint32_t made = 0;  // nxaudiodirect: mixed AX frames the guest finished since the last point
+        {
+            std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
+            while (cafe_.pop_audio_frame(samples)) {
+                if (!put_audio(samples.data(), samples.size() * sizeof(samples[0]))) fail("SDL_PutAudioStreamData");
+                ++made;
+            }
+        }
+        static const audiopace::AdaptConfig adapt = audiopace::parse_adapt(
+            "1", NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MAX_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MARGIN_MS"), nullptr);
+        static const audiopace::GuardConfig guard = audiopace::parse_guard(NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_SLOW"));
+        const uint64_t gap = audio_direct_last_ns_ != 0 && now_ns > audio_direct_last_ns_ ? now_ns - audio_direct_last_ns_ : 0;
+        audio_direct_last_ns_ = now_ns;
+        const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+        const uint32_t owed_frames = cafe_.audio_frames_pending();
+        const uint32_t owed = owed_frames * audiopace::kAxFrameSamples;
+        const bool loading = loadblock::episode_open_flag().load(std::memory_order_relaxed);
+        // nxaudiofix NWIIU_AUDIO_DIRECT_TICK=1: real-time tick, fixed target (FLOOR_MS), no load floor / gap hold
+        static const bool tick_on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_AUDIO_DIRECT_TICK");
+            const bool on = v != nullptr && v[0] == '1';
+            if (on) std::fprintf(stderr, "nxaudiofix: AUDIO-DIRECT-TICK on (real time, 3 ms ticks, fixed target)\n");
+            return on;
+        }();
+        const uint32_t have = static_cast<uint32_t>(queued) / 4 + owed;
+        const uint32_t want = tick_on ? audio_direct_tick_.frames(now_ns, have, audio_direct_cfg_.floor_samples)
+                                      : audio_direct_ctl_.frames(audio_direct_cfg_, adapt, gap, have, loading);
+        // nxaudiodirect: backlog guard (owed >= cap: nothing; a guest under 90 % of real time for 1 s: 25 %).
+        // With the tick the slow-guest rate is not used: a missed tick is skipped by the tick itself.
+        static const audiopace::GuardConfig tick_guard = [] { audiopace::GuardConfig g; g.slow_on = false; return g; }();
+        const uint32_t frames = audio_direct_guard_.limit(tick_on ? tick_guard : guard, audio_direct_cfg_, now_ns, gap,
+                                                          made, owed_frames, want);
+        if (tick_on) {
+            audio_direct_tick_.commit(frames);
+            audiopace::adapt_stats().tick_skipped_ms.store(audio_direct_tick_.skipped_frames() * 3,
+                                                           std::memory_order_relaxed);
+        }
+        cafe_.service_audio_frames(frames);
+        auto& st = audiopace::adapt_stats();
+        st.backlog_skips.store(audio_direct_guard_.backlog_skips(), std::memory_order_relaxed);
+        st.slow_entries.store(audio_direct_guard_.slow_entries(), std::memory_order_relaxed);
+        st.points.fetch_add(1, std::memory_order_relaxed);
+        st.point_frames.fetch_add(frames, std::memory_order_relaxed);
+        const uint32_t gap_ms = static_cast<uint32_t>(gap / 1'000'000ull);
+        if (gap_ms > st.max_gap_ms.load(std::memory_order_relaxed)) st.max_gap_ms.store(gap_ms, std::memory_order_relaxed);
+        st.target_ms.store(tick_on ? audio_direct_cfg_.floor_samples / 48 : audio_direct_ctl_.target_samples() / 48,
+                           std::memory_order_relaxed);
+        st.estimate_ms.store(tick_on ? 0 : audio_direct_ctl_.estimate_samples() / 48, std::memory_order_relaxed);
+        st.queued_ms.store(static_cast<uint32_t>(queued) / 192, std::memory_order_relaxed);
+        st.meter_drop_ms.store(audio_meter_.dropped_bytes() / audioout::kBytesPerMs, std::memory_order_relaxed);
+    }
+    uint64_t audio_adapt_last_ns_{0};
+    audiopace::Transit audio_transit_{};  // kavintake NWIIU_AUDIO_ADAPT_BOUND: audio in render-thread commands
+    static const audiopace::BoundConfig& audio_bound() {
+        static const audiopace::BoundConfig b = audiopace::parse_bound(NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_BOUND"),
+            NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_BOUND_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_CATCHUP"),
+            NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_TRANSIT"));
+        return b;
+    }
+    // interleaved stereo int16 in a command -> samples per channel
+    static uint32_t audio_command_samples(size_t values) { return static_cast<uint32_t>(values / 2); }
     void service_audio() {
         std::string mode = "audio";
         if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE")) {
@@ -9083,12 +13662,89 @@ private:
         cafe_.set_audio_profile(mode == "profile");
         cafe_.set_audio_bulk(mode == "host-bulk");
         cafe_.set_audio_aux_enabled(mode != "no-aux");
+        // nxbest3 NWIIU_AUDIO_DEVICE_CLOCK=1: the host device's queue paces AX production (runtime/audio_pace.h);
+        // wins over the wall clock. Not with silent AX (no device output to measure): swap clock then.
+        static const audiopace::Config device_pace = audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"),
+            NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_TARGET_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CAP"));
+        if (audio_direct_ && mode != "swap-clock") {  // nxaudio4: the swap is one more service point
+            const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+            cafe_.note_audio_point(now);
+            service_audio_direct(now);
+            return;
+        }
+        if (device_pace.on && !cafe_.audio_silent() && audio_ != nullptr && mode != "swap-clock") {
+            const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+            // nxaudio3 NWIIU_AUDIO_DEVICE_ADAPT=1: the target follows the swap interval (audio_pace.h, Adaptive)
+            static const audiopace::AdaptConfig adapt = audiopace::parse_adapt(
+                NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_ADAPT"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MAX_MS"),
+                NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_MARGIN_MS"), NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_CAP"));
+            uint32_t frames = 0;
+            if (adapt.on) {
+                const uint64_t now_ns = SDL_GetTicksNS();
+                const uint64_t interval = audio_adapt_last_ns_ != 0 && now_ns > audio_adapt_last_ns_
+                                              ? now_ns - audio_adapt_last_ns_ : 0;
+                audio_adapt_last_ns_ = now_ns;
+                // frames still owed by the guest (callbacks not begun) count as queued: no pile-up when the
+                // callbacks lag behind a busy main thread
+                const uint32_t owed = cafe_.audio_frames_pending() * audiopace::kAxFrameSamples;
+                const auto& bound = audio_bound();
+                // kavintake NWIIU_AUDIO_ADAPT_BOUND=1: cap per-swap catch-up; ADAPT_TRANSIT=1 also counts transit + ready audio
+                const uint32_t have = bound.transit
+                    ? audiopace::in_flight_samples(static_cast<uint32_t>(queued) / 4, audio_transit_.get(),
+                                                   cafe_.audio_frames_ready(), cafe_.audio_frames_pending())
+                    : static_cast<uint32_t>(queued) / 4 + owed;
+                frames = audiopace::bound_frames(bound, interval, audio_adapt_.frames(device_pace, adapt, interval, have));
+                auto& st = audiopace::adapt_stats();
+                st.swaps.fetch_add(1, std::memory_order_relaxed);
+                st.frames.fetch_add(frames, std::memory_order_relaxed);
+                st.target_ms.store(audio_adapt_.target_samples() / 48, std::memory_order_relaxed);
+                st.estimate_ms.store(audio_adapt_.estimate_samples() / 48, std::memory_order_relaxed);
+                st.queued_ms.store(static_cast<uint32_t>(queued) / 192, std::memory_order_relaxed);
+                st.meter_drop_ms.store(audio_meter_.dropped_bytes() / audioout::kBytesPerMs, std::memory_order_relaxed);
+                if (bound.on) st.transit_ms.store(audio_transit_.get() / 48, std::memory_order_relaxed);
+            } else {
+                frames = audiopace::frames_to_queue(device_pace, static_cast<uint32_t>(queued) / 4);
+            }
+            cafe_.service_audio_frames(frames);
+            if (audio_stats_ && swap_count_ % 300 == 0)
+                std::fprintf(stderr, "AUDIO-DEVICE-CLOCK swap=%llu queued_ms=%d frames=%u\n",
+                             static_cast<unsigned long long>(swap_count_), queued / 192, frames);
+            return;
+        }
         const char* clock = NWII_CACHED_GETENV("NWIIU_AUDIO_WALL_CLOCK");
         if (clock != nullptr && clock[0] == '1' && mode != "swap-clock") {
             cafe_.service_audio_clock(SDL_GetTicksNS(), audio_buffer_ms_ ? audio_buffer_ms_ : 100);
         } else {
             cafe_.service_audio_frame();
         }
+    }
+
+    // wp12: every host audio put goes through here (stats + cushion policy).
+    bool put_audio(const int16_t* data, size_t bytes) {
+        if (bytes == 0) return true;
+        if (!audio_stats_ && audio_meter_.cushion_bytes() == 0) {
+            return SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        }
+        const int queued = std::max(0, SDL_GetAudioStreamQueued(audio_));
+        const int64_t now = static_cast<int64_t>(SDL_GetTicksNS());
+        const auto plan = audio_meter_.plan_put(static_cast<uint32_t>(bytes),
+                                                static_cast<uint32_t>(queued), now);
+        if (audio_meter_.cushion_bytes() != 0 && plan.ratio != audio_ratio_) {
+            if (SDL_SetAudioStreamFrequencyRatio(audio_, plan.ratio)) audio_ratio_ = plan.ratio;
+        }
+        bool ok = true;
+        if (plan.pad_bytes != 0) {
+            audio_silence_.assign(plan.pad_bytes / sizeof(int16_t), 0);
+            ok = SDL_PutAudioStreamData(audio_, audio_silence_.data(), static_cast<int>(plan.pad_bytes));
+        }
+        if (ok && !plan.drop) ok = SDL_PutAudioStreamData(audio_, data, static_cast<int>(bytes));
+        if (audio_stats_) {
+            const std::string line = audio_meter_.stats_line(now);
+            if (!line.empty()) std::fprintf(stderr, "%s swap=%llu\n", line.c_str(),
+                                            static_cast<unsigned long long>(swap_count_));
+        }
+        return ok;
     }
 
     // Renderer thread only. All submission paths use 48 kHz stereo S16.
@@ -9111,9 +13767,7 @@ private:
     void queue_audio() {
         std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
         while (cafe_.pop_audio_frame(samples)) {
-            if (!SDL_PutAudioStreamData(
-                    audio_, samples.data(),
-                    static_cast<int>(samples.size() * sizeof(samples[0])))) {
+            if (!put_audio(samples.data(), samples.size() * sizeof(samples[0]))) {
                 fail("SDL_PutAudioStreamData");
             }
         }
@@ -9171,7 +13825,23 @@ private:
                                                 sync_experiment == CaptureExperiment::resident_geometry));
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
+        cpprof::EventScope cp_event(
+            event == Gx2Event::draw ? cpprof::EvDraw
+            : event == Gx2Event::swap_scan_buffers ? cpprof::EvSwap
+            : event == Gx2Event::clear_color || event == Gx2Event::clear_depth_stencil ? cpprof::EvClear
+            : event == Gx2Event::copy_scan_buffer ? cpprof::EvCopy : cpprof::EvOther);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
+        // yoshidraw NWIIU_SO_BATCH: clears, copies and swaps see every record.
+        if (!so_batch_.empty() && event != Gx2Event::draw) so_flush(sobatch::NonDraw);
+        if (event == Gx2Event::swap_scan_buffers) rsw_swap();  // nxrswview
+        if (dtex_ && event != Gx2Event::draw) {  // nxdeltatex: a non-draw command ends the sequence
+            dtex_command();
+            if (event == Gx2Event::swap_scan_buffers) dtex_swap();
+        }
+        if (so_audit_ && event == Gx2Event::swap_scan_buffers) so_audit_swap();  // sogpu
+#if defined(__SWITCH__)
+        if (event == Gx2Event::swap_scan_buffers) nx_gpu_vis_swap();  // nxvis: frame boundary of the draw census
+#endif
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -9188,10 +13858,25 @@ private:
                 depth_clear(state);
                 break;
             case Gx2Event::draw:
-                if (movie_active() && movie_on_draw(state)) {
-                    break;
+                if (movie_active()) {
+                    bool covered = false;
+                    if (ra_ != nullptr) {  // nxresolve1: movie_on_draw looks shaders up (S1 state)
+                        RaLock lock(*this);
+                        ra_bind(current_live_, current_view_);
+                        covered = movie_on_draw(state);
+                    } else {
+                        covered = movie_on_draw(state);
+                    }
+                    if (covered) break;
                 }
                 dump_draw(state);
+                if (special_state_on_) {  // yoshicolour NWIIU_SPECIAL_STATE
+                    if (special_state_draw(state)) break;
+                    if (const Gx2State* unaliased = special_state_unalias(state)) {
+                        draw(*unaliased);
+                        break;
+                    }
+                }
                 draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
@@ -9210,11 +13895,13 @@ private:
                         static_cast<size_t>(Gx2Event::swap_scan_buffers)] : nullptr);
                     const uint64_t swap_t0 = framecost::now_ns();
                     swap(state);
+                    dynres_swap();  // nxscalectl
                     last_swap_ns_ = framecost::now_ns() - swap_t0;  // csgpu FTR
                     if (scan_timing_) report_scan_cost();
                 }
                 if (texpreload::mode() != 0) tex_preload_swap();
                 if (gpu_) gpu_->stage_frame_end();
+                tex_budget_sweep();
                 if (render_timing_ && ++render_cost_.swaps == 30) {
                     std::fprintf(stderr,
                         "RENDER-COST swap=%u frames=%llu draws=%llu draw_ms=%.3f "
@@ -9231,6 +13918,13 @@ private:
                     render_cost_ = {};
                 }
                 fps_tick(state.swap_count);
+                if (cpprof::on()) {
+                    if (const auto line = cpprof::prof().swap(state.swap_count); !line.empty())
+                        framelog::print("%s\n", line.c_str());
+                }
+                if (ublock_) ublock_swap(state.swap_count);  // nxublock
+                if (so_batch_mode_ != 0 && state.swap_count % 300 == 0) so_report(state.swap_count);
+                if (so_cpu_mode_ != 0 && state.swap_count % 300 == 0) so_cpu_report(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     report_live_caches();
@@ -9240,6 +13934,7 @@ private:
                     std::fprintf(stderr, "%s\n",
                                  progress::live_count_line(progress::read(), swap_count_,
                                                            "exit-swap").c_str());
+                    inline_why_report();
                     std::fprintf(stderr, "EXIT-SWAP swap=%llu reached\n",
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);
@@ -9259,12 +13954,10 @@ private:
                     evict_invalidated_textures(current_live_->invalidates,
                                                current_live_->recheck);
                     if (!current_live_->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, current_live_->audio.data(),
-                            static_cast<int>(current_live_->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(current_live_->audio.data(), current_live_->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
+                    if (audio_bound().on) audio_transit_.remove(audio_command_samples(current_live_->audio.size()));
                 } else if (async == nullptr) {
                     {
                         auto invalidates = gx2_.take_texture_invalidates();
@@ -9276,12 +13969,10 @@ private:
                 } else {
                     evict_invalidated_textures(async->invalidates);
                     if (!async->audio.empty() &&
-                        !SDL_PutAudioStreamData(
-                            audio_, async->audio.data(),
-                            static_cast<int>(async->audio.size() *
-                                             sizeof(int16_t)))) {
+                        !put_audio(async->audio.data(), async->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
+                    if (audio_bound().on) audio_transit_.remove(audio_command_samples(async->audio.size()));
                 }
                 finish_audio_submit(state.swap_count, audio_before);
                 break;
@@ -9330,12 +14021,13 @@ private:
         RenderSnapshot snapshot;
         bool timing{}, uniform_reserve{}, stage_reuse{}, resident_geometry{};
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
-        std::set<TextureKey> refresh;  // cached GPU textures to re-upload
+        std::set<TextureKey, KeyLess> refresh;  // cached GPU textures to re-upload
         std::vector<int16_t> audio;
     };
 
     // Guest-thread read of a surface descriptor (live memory, not mem_).
     Surface surface_live(uint32_t descriptor) const {
+        rd32census::DescScope rd32_scope;  // nxsnapspan census tag
         auto& memory = image_.memory;
         return {
             memory.read32(descriptor + 0x04, 0),
@@ -9357,7 +14049,7 @@ private:
     };
     // Guest-thread only. Validate contents on every use so rewritten shaders
     // at the same address cannot reuse an obsolete vertex layout.
-    std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout> capture_vertex_layouts_;
+    std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout, KeyLess> capture_vertex_layouts_;
 
     bool capture_vertex_ranges(const Gx2State& state, RenderSnapshot& snapshot,
                                SnapshotTraffic* traffic = nullptr) {
@@ -9413,6 +14105,7 @@ private:
             if (first.valid && (first.stride == 8 || first.stride == 32))
                 ranges.emplace_back(first.address, first.size);
             for (const auto& [begin, bytes] : ranges) {
+                if (so_live_range(begin, bytes)) continue;  // NWIIU_STREAM_OUT_LIVE
                 snapshot.add(begin, bytes);
                 if (traffic) traffic->add(SnapshotTraffic::vertices, begin, bytes,
                                           snapshot.page_shift);
@@ -9424,6 +14117,36 @@ private:
     }
 
     SharedShaderCaptures shared_shader_captures_; // guest thread only
+
+    // yoshiroll2 NWIIU_STREAM_OUT_LIVE (runtime/gpu_written.h): stream-out targets of queued
+    // draws are read live at execute time, never copied at queue time. Guest thread only.
+    gpuwritten::GpuWrittenRanges so_written_;
+    const bool so_live_{envparse::flag(NWII_CACHED_GETENV("NWIIU_STREAM_OUT_LIVE"))};
+    uint64_t so_live_skipped_{};
+    uint64_t so_guest_swaps_{};
+    void note_stream_out_targets(Gx2Event event, const Gx2State& state) {
+        if (!so_live_) return;
+        if (event == Gx2Event::swap_scan_buffers) {
+            if (++so_guest_swaps_ % 600 == 0)
+                std::fprintf(stderr, "STREAM-OUT-LIVE swap=%llu ranges=%zu noted=%llu skipped=%llu\n",
+                             static_cast<unsigned long long>(so_guest_swaps_), so_written_.size(),
+                             static_cast<unsigned long long>(so_written_.noted()),
+                             static_cast<unsigned long long>(so_live_skipped_));
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        if (so_in_now_) return;  // yarn2 SO_INLINE: records already in memory, copy them by value
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0)
+                so_written_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b],
+                                 so_guest_swaps_);
+        }
+    }
+    bool so_live_range(uint32_t address, uint64_t size) {
+        if (!so_live_ || !so_written_.overlaps(address, size)) return false;
+        ++so_live_skipped_;
+        return true;
+    }
 
     SharedBufferCaptures shared_vertex_captures_{512, 64u << 20, 4u << 20};
 
@@ -9491,12 +14214,14 @@ private:
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
-                       RenderSnapshot& snap, std::set<TextureKey>& refresh,
+                       RenderSnapshot& snap, std::set<TextureKey, KeyLess>& refresh,
                        CaptureProfile* profile = nullptr,
                        SnapshotTraffic* traffic = nullptr) {
         auto& memory = image_.memory;
+        note_stream_out_targets(event, state);
         const auto capture_range = [&](SnapshotTraffic::Kind kind,
                                        uint32_t address, uint64_t bytes) {
+            if (so_live_range(address, bytes)) return;  // read live (NWIIU_STREAM_OUT_LIVE)
             snap.add(address, bytes);
             if (traffic) traffic->add(kind, address, bytes, snap.page_shift);
         };
@@ -9765,7 +14490,7 @@ private:
             // Only the software path's cache (textures_) is evicted by
             // invalidates; the GPU texture cache never is. Re-copy only keys
             // the software path has decoded.
-            std::set<TextureKey> software;
+            std::set<TextureKey, KeyLess> software;
             {
                 std::lock_guard lock(async_mutex_);
                 software = async_software_keys_;
@@ -9790,12 +14515,16 @@ private:
                 it = overlaps ? async_known_textures_.erase(it) : std::next(it);
             }
             std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
-            while (cafe_.pop_audio_frame(samples)) {
+            const size_t audio_before = command->audio.size();
+            // nxaudio4: with AUDIO_DIRECT the guest side is the only producer (service_audio pushes it now)
+            while (!audio_direct_ && cafe_.pop_audio_frame(samples)) {
                 command->audio.insert(command->audio.end(), samples.begin(),
                                       samples.end());
             }
+            if (audio_bound().on) audio_transit_.add(audio_command_samples(command->audio.size() - audio_before));
             service_audio();
         }
+        cnt::add(cnt::k_snap_b, command->snapshot.size_bytes());  // nxcnt
         async_snapshot_bytes_ += command->snapshot.size_bytes();
         {
             std::lock_guard lock(async_mutex_);
@@ -9867,6 +14596,10 @@ private:
     // predicate may have changed) or the timeout passes with nothing queued.
     // Threaded mode: a guest / host thread may be held behind the prewarm tail; this (presenting)
     // thread then draws the compile card from its idle service loop. Returns the timeout to use.
+    static bool tail_hold_now() {
+        auto* c = shcache::ShaderCache::instance();
+        return c != nullptr && c->tail_hold_active();
+    }
     int service_tail_hold_card(int timeout_us) {
         if (auto* c = shcache::ShaderCache::instance(); c != nullptr && c->tail_hold_active()) {
             c->service_tail_hold();
@@ -9877,6 +14610,7 @@ private:
 
     void async_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         std::unique_lock lock(async_mutex_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
@@ -9945,6 +14679,7 @@ private:
         Gx2Event event{};
         bool surface{};   // ordered surface request (op), not a GX2 event
         bool surface_async{};  // stage 2b: queued without a wait (predicted handled)
+        bool surface_trusted{};  // nxtitle: and not a DrawDone blocker (DD_SURFACE_TRUST)
         uint64_t surface_key{};
         std::array<Gx2DescriptorCopy, 2> descriptors{};
         bool verified{};
@@ -9955,6 +14690,9 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
         std::vector<int16_t> audio;
         std::vector<rthread::SnapRange> snaps;  // stage 2c by-value draw inputs
+        // NWIIU_NX_SNAP_TARGETS: the target descriptors, not in `snaps`
+        std::array<rthread::SnapRange, SnapTargets::kMax> targets{};
+        uint32_t target_count{};
         // stage 2d: content key of the DrawUse the copies were planned from
         // (0 = stage 2c set); VERIFY shadow (whole ranges, one kind each)
         uint64_t use_content{};
@@ -9962,6 +14700,27 @@ private:
         bool cube_valid{};
         std::vector<rthread::SnapRange> shadow;
         std::vector<uint8_t> shadow_kind;
+#if defined(NWIIU_PLATFORM_SWITCH)
+        // nxlive NWIIU_NX_LIVE_READ: kind of each `snaps` entry (only filled when the word is on) + capture position
+        std::vector<uint8_t> nxlive_kinds;
+        nx::live::CaptureTag nxlive_at{};
+        std::vector<nx::live::SkipRange> nxlive_skips;  // nxlive2 gen: ranges read live (generation at capture)
+#endif
+        // yarn2 NWIIU_SO_INLINE: the guest thread already wrote this stream-out
+        // draw's records (=1), or its records to compare with (=2, so_check)
+        bool so_inline{};
+        std::shared_ptr<std::vector<uint32_t>> so_check;
+        // nxgen: write-generation clock read before this command's copies
+        // (write_gen.h; ~0u when the map is off)
+        uint32_t gen_epoch{~0u};
+        // nxdrawpkt: the display-list command this draw came from (0 = immediate / packets off)
+        drawpkt::Site site{};
+        // nxublock step 0b: whole uniform-block ranges served by the gen store, with capture-time generation
+        std::vector<ublock::CapturedRef> ublock_refs;
+        // nxdelta1 NWIIU_NX_DRAW_DELTA_STATE: the chunks of `state` that differ from the previous command's (word
+        // 1: `state` itself is not written; the render thread executes its own shadow, draw_delta_state.h)
+        dstate::StateDelta dstate;
+        dstate::StateRefs dstate_refs;  // the descriptor-copy tables this command references (as `state` would)
     };
 
     // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
@@ -10051,6 +14810,107 @@ private:
         }
     }
 
+    // ---- sogpu (so_guest.h): guest CPU access to stream-out targets ----
+    // Guest thread. Installs the page watch once (live render thread only).
+    void so_guest_setup() {
+        so_watch_on_ = true;
+        so_guest_tid_ = std::this_thread::get_id();
+        set_guest_access_watch(&WiiURenderer::so_guest_watch, this);
+        std::fprintf(stderr, "SO-GUEST on sync=%d audit=%d\n", so_guest_sync_ ? 1 : 0, so_audit_ ? 1 : 0);
+    }
+    // Guest thread, after commit: the targets this draw writes; summary per 300 swaps.
+    void so_guest_note(Gx2Event event, const Gx2State& state, uint64_t ticket) {
+        if (event == Gx2Event::swap_scan_buffers) {
+            so_guest_swap_ = state.swap_count;
+            if (state.swap_count % 300 == 0) {
+                const auto& st = so_guest_stats_;
+                std::fprintf(stderr,
+                             "SO-GUEST-SUM swap=%llu reads=%llu writes=%llu pending_reads=%llu pending_writes=%llu "
+                             "host=%llu waits=%llu wait_ms=%.3f rounds=%llu stuck=%llu targets=%zu\n",
+                             static_cast<unsigned long long>(state.swap_count),
+                             static_cast<unsigned long long>(st.reads), static_cast<unsigned long long>(st.writes),
+                             static_cast<unsigned long long>(st.pending_reads),
+                             static_cast<unsigned long long>(st.pending_writes),
+                             static_cast<unsigned long long>(st.host), static_cast<unsigned long long>(st.waits),
+                             st.wait_ns / 1e6, static_cast<unsigned long long>(st.rounds),
+                             static_cast<unsigned long long>(st.stuck), so_targets_.size());
+                std::string pcs;
+                for (const auto& [pc, n] : so_guest_pcs_) {
+                    if (pcs.size() > 600) break;
+                    char t[64];
+                    std::snprintf(t, sizeof t, " %08X=%llu/%llu", pc, static_cast<unsigned long long>(n[0]),
+                                  static_cast<unsigned long long>(n[1]));
+                    pcs += t;
+                }
+                if (!pcs.empty()) std::fprintf(stderr, "SO-GUEST-PCS swap=%llu (accesses/pending)%s\n",
+                                               static_cast<unsigned long long>(state.swap_count), pcs.c_str());
+                so_guest_pcs_.clear();
+                so_guest_stats_ = {};
+            }
+            return;
+        }
+        if (event != Gx2Event::draw || state.stream_out.draw_mask == 0) return;
+        if (so_in_now_) return;  // yarn2 SO_INLINE: nothing pending
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((state.stream_out.draw_mask & (1u << b)) == 0 || state.stream_out.draw_bytes[b] == 0) continue;
+            so_targets_.note(state.stream_out.draw_address[b], state.stream_out.draw_bytes[b], ticket,
+                             state.swap_count);
+            watch_guest_pages(image_.memory, state.stream_out.draw_address[b], state.stream_out.draw_bytes[b]);
+        }
+    }
+    static void so_guest_watch(void* ctx, uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        auto* self = static_cast<WiiURenderer*>(ctx);
+        if (self->so_in_record_ || std::this_thread::get_id() != self->so_guest_tid_) return;
+        self->so_guest_access(address, size, pc, write);
+    }
+    void so_guest_access(uint32_t address, uint32_t size, uint32_t pc, bool write) {
+        const uint64_t t = so_targets_.newest(address, size);
+        if (t == 0) return;
+        auto& st = so_guest_stats_;
+        ++(write ? st.writes : st.reads);
+        if (pc == 0) ++st.host;
+        const uint64_t c = live_ring_->completed();
+        const uint64_t pm = so_pending_min_.load(std::memory_order_seq_cst);
+        const bool pending = !soguest::landed(t, c, pm);
+        if (pending) ++(write ? st.pending_writes : st.pending_reads);
+        if (so_guest_pcs_.size() < 64 || so_guest_pcs_.count(pc)) {
+            auto& n = so_guest_pcs_[pc];
+            ++n[0];
+            n[1] += pending;
+        }
+        if (so_guest_logged_ < 400 && (pending || so_guest_logged_ < 40)) {
+            ++so_guest_logged_;
+            const auto* r = so_targets_.find(address, size);
+            std::fprintf(stderr,
+                         "SO-GUEST %s pc=%08X at=%08X+%u range=%08llX+%llu t=%llu completed=%llu pmin=%llu "
+                         "submitted=%llu swap=%llu pending=%d\n",
+                         write ? "write" : "read", pc, address, size,
+                         static_cast<unsigned long long>(r ? r->begin : 0),
+                         static_cast<unsigned long long>(r ? r->end - r->begin : 0),
+                         static_cast<unsigned long long>(t), static_cast<unsigned long long>(c),
+                         static_cast<unsigned long long>(pm),
+                         static_cast<unsigned long long>(live_ring_->submitted()),
+                         static_cast<unsigned long long>(so_guest_swap_), pending ? 1 : 0);
+        }
+        if (!pending || !so_guest_sync_) return;
+        struct Ops {
+            WiiURenderer* r;
+            uint64_t completed() { return r->live_ring_->completed(); }
+            uint64_t submitted() { return r->live_ring_->submitted(); }
+            uint64_t pending_min() { return r->so_pending_min_.load(std::memory_order_seq_cst); }
+            void request() { r->so_flush_req_.store(true, std::memory_order_seq_cst); }
+            bool wait(uint64_t ticket) { r->live_wait(ticket, rthread::kFenceDrawDone); return true; }
+        } ops{this};
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t rounds = 0;
+        const bool ok = soguest::sync_until_landed(t, ops, &rounds);
+        ++st.waits;
+        st.rounds += rounds;
+        st.wait_ns += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count());
+        if (!ok) ++st.stuck;
+    }
+
     // Guest thread: block until `ticket` commands are executed.
     void live_wait(uint64_t ticket, int kind) {
         if (live_ring_->completed() >= ticket) return;
@@ -10067,26 +14927,447 @@ private:
                 std::chrono::steady_clock::now() - start).count());
         live_fence_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);
         live_fence_total_ns_.fetch_add(waited, std::memory_order_relaxed);  // csgpu FTR
+        live_fence_cum_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);  // ddfast
         if (!ok) live_rethrow();
+    }
+
+    // ---- yarn2 NWIIU_SO_INLINE (guest thread) ---------------------------------
+    // A stream-out draw whose kernel has a CPU program runs here, at the GX2
+    // draw call, on guest memory as it is now: exactly the bytes the queued
+    // draw's by-value copies would carry. The records are in memory when the
+    // call returns; the queued command is marked so_inline, its targets are not
+    // "GPU-written" (later draws copy the records by value at queue time) and
+    // the render thread only invalidates its stream cache, in order.
+    // Stays on the render thread (as before): no by-value copies
+    // (NWIIU_RENDER_THREAD_SNAP off), NWIIU_SO_CPU != 1, indexed / instanced,
+    // no CPU program, a refused job, or inputs / targets that a render-thread
+    // stream-out job wrote in the last 600 swaps (a chain stays together).
+    // =2 verify: the queue is drained first (every earlier landing is in
+    // memory), the records ride on the command and the render thread compares
+    // them with its own CPU result (SO-YARN inline_*); nothing is inlined.
+    struct SoInlineKernel {
+        std::vector<LatteVertexInput> inputs;
+        LatteStreamOutProgram program;
+        socpu::Program cpu;
+        socpu::SpecCache spec;
+        bool ok{};
+    };
+    int so_in_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_INLINE"))};
+    bool so_in_now_{};  // live_record of an inlined stream-out draw in progress
+    std::unordered_map<uint64_t, SoInlineKernel> so_in_kernels_;
+    struct SoInMemo { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
+    std::map<std::pair<uint32_t, uint32_t>, SoInMemo, KeyLess> so_in_memo_;
+    uint64_t so_in_seen_inv_{}, so_in_swaps_{};
+    gpuwritten::GpuWrittenRanges so_in_render_{4096, 600};
+    struct SoInlineStats {
+        uint64_t jobs{}, verts{}, ns{}, key_ns{}, uni_ns{}, in_ns{}, exec_ns{}, land_ns{}, waits{}, wait_ns{};
+        uint64_t fb_mode{}, fb_shape{}, fb_kernel{}, fb_render{}, fb_refused{}, fb_uni{}, spec_jobs{}, ops_run{},
+            ops_generic{};
+    } so_in_stats_;
+    SoPlanes so_in_planes_;
+    std::vector<uint32_t> so_in_uni_, so_in_scalars_;
+    void so_inline_swap() {
+        ++so_in_swaps_;
+        if (so_in_swaps_ % 300 != 0) return;
+        const auto& t = so_in_stats_;
+        std::fprintf(stderr,
+                     "SO-INLINE swap=%llu mode=%d jobs=%llu verts=%llu us=%.0f key_us=%.0f uni_us=%.0f in_us=%.0f "
+                     "exec_us=%.0f land_us=%.0f drain_waits=%llu drain_ms=%.2f fb_mode=%llu fb_shape=%llu "
+                     "fb_kernel=%llu fb_render=%llu fb_refused=%llu fb_uni=%llu spec_jobs=%llu ops=%llu/%llu "
+                     "kernels=%zu render_ranges=%zu\n",
+                     static_cast<unsigned long long>(so_in_swaps_), so_in_mode_,
+                     static_cast<unsigned long long>(t.jobs), static_cast<unsigned long long>(t.verts), t.ns / 1e3,
+                     t.key_ns / 1e3, t.uni_ns / 1e3, t.in_ns / 1e3, t.exec_ns / 1e3, t.land_ns / 1e3,
+                     static_cast<unsigned long long>(t.waits), t.wait_ns / 1e6,
+                     static_cast<unsigned long long>(t.fb_mode), static_cast<unsigned long long>(t.fb_shape),
+                     static_cast<unsigned long long>(t.fb_kernel), static_cast<unsigned long long>(t.fb_render),
+                     static_cast<unsigned long long>(t.fb_refused), static_cast<unsigned long long>(t.fb_uni),
+                     static_cast<unsigned long long>(t.spec_jobs), static_cast<unsigned long long>(t.ops_run),
+                     static_cast<unsigned long long>(t.ops_generic), so_in_kernels_.size(), so_in_render_.size());
+        so_in_stats_ = {};
+    }
+    // true = the records are in guest memory (the queued command is marked so_inline).
+    bool so_inline_job(const Gx2State& state, std::shared_ptr<std::vector<uint32_t>>& check) {
+        rd32census::Scope rd32_scope(rd32census::kStreamOut);  // nxsnapspan census tag
+        const auto& so = state.stream_out;
+        auto& memory = image_.memory;
+        const auto to_render = [&](uint64_t& reason) {
+            ++reason;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+                if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0)
+                    so_in_render_.note(so.draw_address[b], so.draw_bytes[b], so_in_swaps_);
+            return false;
+        };
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_STREAM_OUT");
+            return v == nullptr || v[0] != '0';
+        }();
+        if (!on || so_cpu_mode_ != 1 || !live_snap_ || !gpu_ || state.fetch_shader_address == 0)
+            return to_render(so_in_stats_.fb_mode);
+        if (state.last_draw.indexed || state.last_draw.instances > 1 || so.draw_vertices == 0)
+            return to_render(so_in_stats_.fb_shape);
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b)
+            if ((so.draw_mask & (1u << b)) != 0 && so.draw_bytes[b] != 0 &&
+                so_in_render_.overlaps(so.draw_address[b], so.draw_bytes[b]))
+                return to_render(so_in_stats_.fb_render);
+        if (so_in_mode_ == 2) {  // verify: every earlier queued landing first
+            const uint64_t w0 = cpprof::now_ns();
+            live_wait(live_ring_->submitted(), rthread::kFenceSerial);
+            ++so_in_stats_.waits;
+            so_in_stats_.wait_ns += cpprof::now_ns() - w0;
+        }
+        const uint64_t t0 = cpprof::now_ns();
+        // kernel: key memo per (vs, fs) like NWIIU_SO_FAST, full key once per swap
+        drawprep::drain_invalidates(
+            so_in_seen_inv_, state.invalidate_seq, state.invalidate_ring,
+            [&](uint32_t mode, uint32_t, uint32_t) { if ((mode & 0x8u) != 0) so_in_memo_.clear(); },
+            [&](uint32_t) { so_in_memo_.clear(); },
+            [&](uint32_t mode) { if ((mode & 0x8u) != 0) so_in_memo_.clear(); });
+        const std::pair<uint32_t, uint32_t> mkey{state.vertex_shader_address, state.fetch_shader_address};
+        const uint64_t fp_vs = drawprep::shader_fingerprint(memory, mkey.first, drawprep::vs_layout);
+        const uint64_t fp_fs = drawprep::shader_fingerprint(memory, mkey.second, drawprep::fs_layout);
+        uint64_t key = 0;
+        auto memo = so_in_memo_.find(mkey);
+        const bool hit = memo != so_in_memo_.end() && memo->second.swap == so_in_swaps_ &&
+                         memo->second.fp_vs == fp_vs && memo->second.fp_fs == fp_fs;
+        std::optional<OwnedShaderInput> owned;
+        const auto read_owned = [&] {
+            OwnedShaderInput in;
+            const auto words = [&](uint32_t address, uint32_t count) {
+                std::vector<uint32_t> v(count);
+                for (uint32_t i = 0; i < count; ++i) v[i] = memory.read32(address + i * 4, 0);
+                return v;
+            };
+            const auto bytes = [&](uint32_t descriptor, uint32_t size_offset, uint32_t data_offset) {
+                std::vector<uint8_t> v(memory.read32(descriptor + size_offset, 0));
+                memory.read_bytes(memory.read32(descriptor + data_offset, 0), v, 0);
+                return v;
+            };
+            in.vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+            in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
+            in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+            return in;
+        };
+        try {
+            if (hit) {
+                key = memo->second.key;
+            } else {
+                owned.emplace(read_owned());
+                key = so_fnv(owned->vs.data(), owned->vs.size(), 0xcbf29ce484222325ull);
+                key = so_fnv(owned->fs.data(), owned->fs.size(), key);
+                key = so_fnv(owned->vs_regs.data(), owned->vs_regs.size() * 4, key);
+                so_in_memo_[mkey] = {fp_vs, fp_fs, so_in_swaps_, key};
+            }
+        } catch (const std::exception&) {
+            return to_render(so_in_stats_.fb_kernel);
+        }
+        auto it = so_in_kernels_.find(key);
+        if (it == so_in_kernels_.end()) {
+            SoInlineKernel nk;
+            try {
+                if (!owned) owned.emplace(read_owned());
+                nk.inputs = latte_vertex_inputs(owned->fs, owned->vs_regs);
+                nk.program = translate_streamout_compute(owned->vs, owned->vs_regs, nk.inputs, so_spirv_mode_ != 1);
+                bool formats = true;
+                for (const auto& in : nk.inputs) formats = formats && drawprep::supported_format(in.data_format);
+                if (formats) {
+                    nk.cpu = socpu::compile(nk.program.glsl);
+                    nk.ok = nk.cpu.ok();
+                }
+            } catch (const std::exception&) {
+                nk.ok = false;
+            }
+            nk.program.spirv.clear();  // the guest side only needs the text's program
+            it = so_in_kernels_.emplace(key, std::move(nk)).first;
+        }
+        SoInlineKernel& k = it->second;
+        so_in_stats_.key_ns += cpprof::now_ns() - t0;
+        if (!k.ok) return to_render(so_in_stats_.fb_kernel);
+        const uint32_t vertices = so.draw_vertices;
+        const uint32_t first = state.last_draw.offset;
+        const uint32_t slots = static_cast<uint32_t>(k.inputs.size());
+        // inputs / uniform blocks a render-thread stream-out job may still write
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return to_render(so_in_stats_.fb_shape);
+            const auto& src = state.attribute_buffers[in.buffer];
+            if (src.valid && so_in_render_.overlaps(src.address, src.size)) return to_render(so_in_stats_.fb_render);
+        }
+        const auto block_pending = [&](uint32_t block) {
+            if (block >= state.vertex_uniform_blocks.size()) return false;
+            const auto& ub = state.vertex_uniform_blocks[block];
+            return ub.valid && so_in_render_.overlaps(ub.address, ub.size);
+        };
+        for (const auto& ref : k.program.uniform_blocks)
+            if (block_pending(ref.block)) return to_render(so_in_stats_.fb_render);
+        for (const uint32_t fb : k.program.fetch_blocks)
+            if (block_pending(fb)) return to_render(so_in_stats_.fb_render);
+        std::array<uint32_t, 12> params{vertices, slots, first, 0};
+        uint32_t out_dwords = 0;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0) continue;
+            params[4 + b] = out_dwords;
+            params[8 + b] = so.draw_stride[b] / 4u;
+            out_dwords += vertices * (so.draw_stride[b] / 4u);
+        }
+        const uint64_t t1 = cpprof::now_ns();
+        size_t image_words = 0;
+        try {
+            image_words = so_fill_uniforms(memory, state, k.program, k.cpu, so_in_uni_);
+        } catch (const std::exception&) {
+            return to_render(so_in_stats_.fb_uni);
+        }
+        socpu::Job job;
+        job.slots = slots;
+        job.uniforms = so_in_uni_.data();
+        job.uniform_words = image_words;
+        job.vertices = vertices;
+        job.first = first;
+        const socpu::Program* p = &k.cpu;
+        if (so_spec_mode_ == 1 && !k.cpu.spec_slots.empty() &&
+            socpu::eval_scalars(k.cpu, so_in_uni_.data(), image_words, so_in_scalars_)) {
+            p = k.spec.get(k.cpu, socpu::spec_key(k.cpu, so_in_scalars_.data()));
+            ++so_in_stats_.spec_jobs;
+        }
+        so_in_stats_.ops_generic += k.cpu.code.size();
+        so_in_stats_.ops_run += p->code.size();
+        const uint64_t t2 = cpprof::now_ns();
+        so_in_stats_.uni_ns += t2 - t1;
+        if (!so_fill_planes(memory, state, k.inputs, *p, first, vertices, so_in_planes_))
+            return to_render(so_in_stats_.fb_shape);
+        const uint64_t t3 = cpprof::now_ns();
+        so_in_stats_.in_ns += t3 - t2;
+        job.planes = so_in_planes_.ptr.data();
+        job.plane_words = so_in_planes_.words.data();
+        auto out = std::make_shared<std::vector<uint32_t>>(out_dwords, 0u);
+        for (uint32_t b = 0; b < 4; ++b) {
+            job.base[b] = params[4 + b];
+            job.stride[b] = params[8 + b];
+        }
+        job.out = out->data();
+        job.out_words = out->size();
+        if (!socpu::run(*p, job)) return to_render(so_in_stats_.fb_refused);
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            if (socpu::covers(*p, b, params[8 + b])) continue;
+            // words the kernel does not export keep the target's bytes (as so_cpu_land)
+            std::vector<uint32_t> keep(out->begin() + params[4 + b], out->begin() + params[4 + b] + so.draw_bytes[b] / 4u);
+            memory.read_bytes(so.draw_address[b],
+                              std::span<uint8_t>(reinterpret_cast<uint8_t*>(out->data() + params[4 + b]),
+                                                 so.draw_bytes[b]), 0);
+            for (const auto& st : p->stores) {
+                if (st.buffer != b) continue;
+                for (uint32_t v = 0; v < vertices; ++v) {
+                    const size_t w = size_t{v} * params[8 + b] + st.offset;
+                    if (w < keep.size()) (*out)[params[4 + b] + w] = keep[w];
+                }
+            }
+        }
+        const uint64_t t4 = cpprof::now_ns();
+        so_in_stats_.exec_ns += t4 - t3;
+        if (so_in_mode_ == 2) {
+            check = std::move(out);
+            return false;  // the render thread lands its own result and compares
+        }
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out->data() + params[4 + b]);
+            memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
+        }
+        const uint64_t t5 = cpprof::now_ns();
+        so_in_stats_.land_ns += t5 - t4;
+        so_in_stats_.ns += t5 - t0;
+        ++so_in_stats_.jobs;
+        so_in_stats_.verts += vertices;
+        return true;
+    }
+
+    // Guest thread (GX2DrawDone / GX2Flush with a callback): wait for the
+    // newest queued command the guest could observe (dd_mode_ 0: everything
+    // queued, as before). Counters print per 300 swaps (DD-FAST line).
+    void dd_fence() {
+        const uint64_t now = live_ring_->submitted();
+#if defined(NWIIU_PLATFORM_SWITCH)
+        if (nxlive_mode_ != nx::live::Mode::off) {  // nxlive: frame position of later captures
+            nxlive_clock_.on_drawdone();
+            nxlive_dd_.store(nxlive_clock_.dd, std::memory_order_relaxed);
+            if (nxlive_mode_ == nx::live::Mode::gen) nxlive_gate_.on_drawdone(gen_map_->now());  // nxlive2
+        }
+#endif
+        if (dd_surface_trust_ != 0) {
+            // nxtitle: a trusted request was not handled after all: its fallback
+            // wrote guest RAM after an earlier DrawDone returned. Drain once.
+            const uint64_t bad = dd_trusted_mispredicts_.load(std::memory_order_acquire);
+            if (bad != dd_trusted_seen_) {
+                dd_trusted_seen_ = bad;
+                live_wait(now, rthread::kFenceDrawDone);
+            }
+        }
+        const ddfast::Plan plan = dd_tracker_.plan(dd_mode_, now, dd_so_sync_, dd_pipe_);
+        const ddfast::Outcome outcome = ddfast::classify(plan, live_ring_->completed(), now,
+                                                         plan.take != 0 ? live_ring_->taken() : 0);
+        uint64_t waited = 0, take_waited = 0;
+        if (outcome != ddfast::Outcome::fast) {
+            const auto start = std::chrono::steady_clock::now();
+            if (live_ring_->completed() < plan.ticket) live_wait(plan.ticket, rthread::kFenceDrawDone);
+            // ddcemu =3: then only until the render thread has dequeued the rest
+            if (plan.take != 0 && live_ring_->taken() < plan.take) {
+                const auto t0 = std::chrono::steady_clock::now();
+                const bool ok = live_ring_->wait_taken(plan.take);
+                const auto t1 = std::chrono::steady_clock::now();
+                take_waited = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+                live_fence_n_[rthread::kFenceDrawDone].fetch_add(1, std::memory_order_relaxed);
+                live_fence_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_total_ns_.fetch_add(take_waited, std::memory_order_relaxed);
+                live_fence_cum_ns_[rthread::kFenceDrawDone].fetch_add(take_waited, std::memory_order_relaxed);
+                if (!ok) live_rethrow();
+            }
+            waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count());
+        }
+        const uint64_t done = live_ring_->completed();
+        dd_stats_.record(plan, outcome, waited, now > done ? now - done : 0, take_waited);
+    }
+    // gx2async NWIIU_DD_SWAP (guest thread, GX2SwapScanBuffers): wait for the
+    // previous frame and every guest-visible command, not for the whole ring
+    // (dd_fast.h swap_ticket). A pending save state drains as before.
+    void dd_swap_fence() {
+        const uint64_t now = live_ring_->submitted();
+        // A paced swap re-executes (same queue position): keep the same base.
+        if (now != dd_swap_last_now_) {
+            dd_swap_base_ = dd_prev_swap_ticket_;
+            dd_swap_last_now_ = now;
+        }
+        uint64_t ticket = now;
+        if (!savestate::armed())
+            ticket = ddfast::swap_ticket(dd_tracker_.plan(dd_mode_, now, dd_so_sync_, dd_pipe_), dd_swap_base_, now);
+        if (live_ring_->completed() < ticket) live_wait(ticket, rthread::kFenceSwap);
+        const uint64_t done = live_ring_->completed();
+        ++dd_swap_calls_;
+        if (done < now) {
+            ++dd_swap_overlap_;
+            dd_swap_inflight_ += now - done;
+        }
+        dd_prev_swap_ticket_ = now + 1;  // the swap command is queued right after this fence
+    }
+    void dd_note(int reason, uint64_t ticket) { dd_tracker_.note(reason, ticket); }
+    void dd_swap_line() {
+        const uint64_t total = live_fence_total_ns_.load(std::memory_order_relaxed);
+        const uint64_t swap_ns = live_fence_cum_ns_[rthread::kFenceSwap].load(std::memory_order_relaxed);
+        const auto& st = dd_stats_;
+        char text[768];
+        int n = std::snprintf(text, sizeof text,
+            "DD-FAST mode=%d swaps=%llu calls=%.2f/f fast=%.2f partial=%.2f full=%.2f take=%.2f,%.2fms dd_wait=%.2fms/f "
+            "swap_wait=%.2fms/f guest_wait_total=%.2fms/f inflight_avg=%.1f inflight_max=%llu blockers(n/f,ms/f):",
+            dd_mode_, static_cast<unsigned long long>(dd_swaps_), st.calls / 300.0, st.fast / 300.0,
+            st.partial / 300.0, st.full / 300.0, st.take / 300.0, st.take_ns / 300.0 / 1e6,
+            st.wait_ns / 300.0 / 1e6,
+            (swap_ns - dd_swap_ns_prev_) / 300.0 / 1e6, (total - dd_total_ns_prev_) / 300.0 / 1e6,
+            st.calls ? static_cast<double>(st.inflight_sum) / st.calls : 0.0,
+            static_cast<unsigned long long>(st.inflight_max));
+        for (int r = 0; r < ddfast::kReasons && n > 0 && static_cast<size_t>(n) < sizeof text; ++r)
+            n += std::snprintf(text + n, sizeof text - n, " %s=%.2f,%.2f", ddfast::reason_name(r),
+                               st.block_n[r] / 300.0, st.block_ns[r] / 300.0 / 1e6);
+        if (n > 0 && static_cast<size_t>(n) < sizeof text)
+            n += std::snprintf(text + n, sizeof text - n, " all=%.2f,%.2f", st.full_n / 300.0, st.full_ns / 300.0 / 1e6);
+        if (dd_surface_trust_ != 0 && n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m2 = std::snprintf(text + n, sizeof text - n, " trusted=%.2f/f trusted_mispredicts=%llu",
+                          dd_trusted_n_.exchange(0, std::memory_order_relaxed) / 300.0,
+                          static_cast<unsigned long long>(dd_trusted_mispredicts_.load(std::memory_order_relaxed)));
+            if (m2 > 0) n += m2;
+        }
+        if (n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m = std::snprintf(text + n, sizeof text - n, " ring_full=%.2f,%.2fms",
+                                        dd_ring_full_n_ / 300.0, dd_ring_full_ns_ / 300.0 / 1e6);
+            if (m > 0) n += m;
+            dd_ring_full_n_ = dd_ring_full_ns_ = 0;
+        }
+        if (dd_swap_ && n > 0 && static_cast<size_t>(n) < sizeof text) {
+            const int m = std::snprintf(text + n, sizeof text - n, " dd_swap%s: overlap=%.2f/f inflight_avg=%.1f",
+                                        dd_pipe_ ? "+pipe" : "",
+                                        dd_swap_calls_ ? static_cast<double>(dd_swap_overlap_) / dd_swap_calls_ : 0.0,
+                                        dd_swap_overlap_ ? static_cast<double>(dd_swap_inflight_) / dd_swap_overlap_ : 0.0);
+            if (m > 0) n += m;
+            dd_swap_calls_ = dd_swap_overlap_ = dd_swap_inflight_ = 0;
+        }
+        std::fprintf(stderr, "%s\n", text);
+        dd_swap_ns_prev_ = swap_ns;
+        dd_total_ns_prev_ = total;
+        dd_stats_ = {};
     }
 
     // Guest thread: queue one GX2 event. The state is by value (what the
     // console's command buffer carries); memory it points at is read live.
     void live_record(Gx2Event event, const Gx2State& state) {
         if (live_ring_->failed()) live_rethrow();
+        if ((so_guest_sync_ || so_audit_) && !so_watch_on_) so_guest_setup();  // sogpu
+        if (resolve_prof_ && event == Gx2Event::swap_scan_buffers)  // nxresolve0: main-thread CPU so far
+            resolve_prof_->sample_main(resolveprof::thread_cpu_ns(),
+                                       std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        if (event == Gx2Event::swap_scan_buffers) {  // nxsync28: the swapping thread is main
+            if (thrcensus::t_role == thrcensus::kNone) thrcensus::set_role(thrcensus::kMain);
+            thrcensus::beat(true);
+        }
+        so_in_record_ = true;
+        struct InRecord { bool& b; ~InRecord() { b = false; } } in_record{so_in_record_};
+        // yarn2 NWIIU_SO_INLINE: stream-out on the guest thread at the draw call
+        bool so_inline = false;
+        std::shared_ptr<std::vector<uint32_t>> so_check;
+        if (so_in_mode_ != 0) {
+            if (event == Gx2Event::swap_scan_buffers) so_inline_swap();
+            else if (event == Gx2Event::draw && state.stream_out.draw_mask != 0)
+                so_inline = so_inline_job(state, so_check);
+        }
+        // nxsync: guest time lost to a full ring (back pressure), DD-FAST line ring_full=
+        const bool ring_full = live_ring_->submitted() - live_ring_->completed() >= live_ring_->capacity();
+        const auto full_t0 = ring_full ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         LiveCommand& command = live_ring_->begin();
+        if (ring_full) {
+            ++dd_ring_full_n_;
+            dd_ring_full_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - full_t0).count());
+        }
+        // nxgen: the clock before any copy of this command (write_gen.h)
+        command.gen_epoch = gen_map_ != nullptr ? gen_map_->now() : ~0u;
         command.surface = false;
         command.event = event;
-        command.state = state;
+        if (dstate_mode_ == dstate::Mode::off) {
+            command.state = state;
+        } else {  // nxdelta1: only the chunks that changed since the last queued command
+            if (dstate_mode_ == dstate::Mode::verify) command.state = state;
+            dstate::encode_state(*dstate_enc_, state, command.dstate, command.dstate_refs, dstate_fault_);
+        }
+        command.so_inline = so_inline;
+        command.so_check = std::move(so_check);
+        command.site = pkt_mode_ != drawpkt::Mode::off && event == Gx2Event::draw ? drawpkt::t_site : drawpkt::Site{};
+        so_in_now_ = so_inline;
+        struct InlineNow { bool& b; ~InlineNow() { b = false; } } inline_now{so_in_now_};
         command.recheck = false;
         command.invalidates.clear();
         command.audio.clear();
         command.verified = live_verify_ && event == Gx2Event::draw;
         if (command.verified) command.verify = live_ranges_hash(state);
         command.snaps.clear();
+#if defined(NWIIU_PLATFORM_SWITCH)
+        if (nxlive_mode_ != nx::live::Mode::off) {
+            command.nxlive_kinds.clear();
+            command.nxlive_skips.clear();
+            if (event == Gx2Event::swap_scan_buffers) {
+                command.nxlive_at = nxlive_clock_.tag();
+                nxlive_clock_.on_swap();
+                nxlive_swap_.store(nxlive_clock_.swap, std::memory_order_relaxed);
+            } else {
+                command.nxlive_at = event == Gx2Event::draw ? nxlive_clock_.tag_draw() : nxlive_clock_.tag();
+            }
+        }
+#endif
+        command.ublock_refs.clear();  // nxublock
+        command.target_count = 0;
         command.use_content = 0;
         command.shadow.clear();
         command.shadow_kind.clear();
+        dd_hit_so_ = dd_hit_other_ = false;  // ddfast: live reads noted by the snapshot capture
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             if (snap_clock_off_) {
                 live_snap_capture(command, event, state);
@@ -10108,7 +15389,13 @@ private:
             }
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
+        if (event == Gx2Event::draw && ra_mode_ != resolve::Mode::off && latte_tex_array_enabled()) {
+            if (!live_snap_) command.cube_valid = false;  // the slot's previous command
+            ra_cube_by_value(command, state);
+        }
         if (event == Gx2Event::swap_scan_buffers) {
+            if (dres_word_.on) dynres::main_cpu_ns().store(resolveprof::thread_cpu_ns(), std::memory_order_relaxed);
+            note_stream_out_targets(event, state);  // swap count + periodic log
 #if defined(__APPLE__)
             if (live_snap_ticks_) {
                 const auto ticks = std::exchange(snap_elapsed_ticks_, 0);
@@ -10116,17 +15403,57 @@ private:
             }
 #endif
             if (live_snap_) command.snapshot_stats = std::exchange(snap_batch_, {});
+#if defined(NWIIU_PLATFORM_SWITCH)
+            if (nxlive_cost_on_ && ++nxcopy_swaps_ % 300 == 0) {  // nxlive2 NWIIU_NX_LIVE_COST
+                char text[1536];
+                nxlive_cost_.line(text, sizeof text, nxcopy_swaps_, 300, nxlive_mode_, nxlive_gate_.marks());
+                std::fprintf(stderr, "%s\n", text);
+            }
+#endif
             if (live_desc_) live_desc_end_frame();
+            if (snap_targets_) snap_targets_end_frame();
+            if (gen_map_ != nullptr) gen_end_frame();
+            if (capcensus::on() && ++capcensus_swaps_ % 300 == 0)
+                std::fprintf(stderr, "%s\n", capcensus_.take_line(capcensus_swaps_).c_str());
             command.invalidates = gx2_.take_texture_invalidates();
             command.recheck = gx2_.take_texture_recheck();
             std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
-            while (cafe_.pop_audio_frame(samples)) {
+            const size_t audio_before = command.audio.size();
+            // nxaudio4: with AUDIO_DIRECT the guest side is the only producer (service_audio pushes it now)
+            while (!audio_direct_ && cafe_.pop_audio_frame(samples)) {
                 command.audio.insert(command.audio.end(), samples.begin(),
                                      samples.end());
             }
+            if (audio_bound().on) audio_transit_.add(audio_command_samples(command.audio.size() - audio_before));
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();
+        if (auto* ra = ra_kick_.load(std::memory_order_acquire)) {  // nxresolve1: a parked helper has work
+            if (event == Gx2Event::swap_scan_buffers) ra_main_cpu_.store(resolveprof::thread_cpu_ns(), std::memory_order_relaxed);
+            ra->kick();
+        }
+        if (delta_prof_) delta_note(event, state);  // nxdelta step 0, in ring order
+        if (dstate_enc_ && event == Gx2Event::swap_scan_buffers && ++dstate_swaps_ % 300 == 0) {
+            char text[320];
+            dstate::format(text, sizeof text, dstate_swaps_, dstate_mode_, dstate_enc_->take(), 300.0, sizeof(Gx2State),
+                           dstate_checked_.load(std::memory_order_relaxed), dstate_bad_.load(std::memory_order_relaxed));
+            std::fprintf(stderr, "%s\n", text);
+        }
+        if (event != Gx2Event::swap_scan_buffers) {  // ddfast: what could the guest observe of this command
+            if (event == Gx2Event::draw && state.stream_out.draw_mask != 0) {
+                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                    if ((state.stream_out.draw_mask & (1u << b)) != 0 && state.stream_out.draw_bytes[b] != 0) {
+                        dd_note(ddfast::kSo, ticket);
+                        break;
+                    }
+                }
+            }
+            if (!live_snap_ || dd_hit_other_) dd_note(ddfast::kLiveRead, ticket);
+            else if (dd_hit_so_) dd_note(ddfast::kSoRead, ticket);
+        } else if (++dd_swaps_ % 300 == 0) {
+            dd_swap_line();
+        }
+        if (so_watch_on_) so_guest_note(event, state, ticket);  // sogpu
         if (timeline::enabled() && ((ticket & 127) == 0 || event == Gx2Event::swap_scan_buffers)) {
             const bool swap = event == Gx2Event::swap_scan_buffers;
             timeline::log(swap ? "publish" : "produce", {state.swap_count + !swap, ticket});
@@ -10140,14 +15467,35 @@ private:
     // now counts as stale. Different keys can still have identical reads.
     void live_use_publish(const Gx2State& state, const LatteTranslation& translated) {
         const uint64_t content = current_shader_hash_;
-        if (current_live_->use_content != 0 && current_live_->use_content != content)
+        if (s1_live()->use_content != 0 && s1_live()->use_content != content)
             live_use_stale_.fetch_add(1, std::memory_order_relaxed);
         const rthread::UseTable::Key key{state.vertex_shader_address,
                                          state.pixel_shader_address,
                                          state.fetch_shader_address};
-        auto& seen = live_use_seen_[key];
+        LiveUseSeen* found = nullptr;
+        if ((diet_ & renderdiet::kUse) != 0) {
+            UseHint& h = live_use_hints_[rthread::UseTable::KeyHash{}(key) & (live_use_hints_.size() - 1)];
+            if (h.seen == nullptr || !(h.key == key)) h = {key, &live_use_seen_[key]};
+            found = h.seen;
+        }
+        auto& seen = found != nullptr ? *found : live_use_seen_[key];
         if (seen.published && seen.content == content) return;
-        std::vector<uint8_t> instance(translated.vertex_inputs.size(), 0);
+        if (seen.published) ++seen.flips;
+        if (rthread::flips_make_full(seen.flips, live_snap_flip_full_)) {
+            // content keeps changing under one address triple: a plan from the last content is wrong for the
+            // next draw (its unplanned bytes are read live, racing the guest). Copy everything for this key.
+            seen.content = content;
+            seen.full = true;
+            seen.published = true;
+            auto use = std::make_shared<rthread::DrawUse>();
+            use->full = true;
+            use->content = content;
+            live_uses_.publish(key, std::move(use));
+            return;
+        }
+        std::vector<uint8_t> instance_local;
+        std::vector<uint8_t>& instance = nxmalloc::on() ? live_use_instance_ : instance_local;  // nxmalloc
+        instance.assign(translated.vertex_inputs.size(), 0);
         if (instance_fetch_on()) {
             const auto& rates = fetch_rates(state);
             for (size_t i = 0; i < instance.size(); ++i)
@@ -10161,16 +15509,16 @@ private:
         seen = {content, false, true};
         live_uses_.publish(key, std::move(use));
     }
-    void live_use_mark_full(const Gx2State& state) {
+    void live_use_mark_full(const Gx2State& state, uint64_t content) {
         const rthread::UseTable::Key key{state.vertex_shader_address,
                                          state.pixel_shader_address,
                                          state.fetch_shader_address};
         auto& seen = live_use_seen_[key];
-        if (seen.published && seen.full && seen.content == current_shader_hash_) return;
-        seen = {current_shader_hash_, true, true};
+        if (seen.published && seen.full && seen.content == content) return;
+        seen = {content, true, true};
         auto use = std::make_shared<rthread::DrawUse>();
         use->full = true;
-        use->content = current_shader_hash_;
+        use->content = content;
         live_uses_.publish(key, std::move(use));
     }
 
@@ -10181,6 +15529,10 @@ private:
     // draw the ranges NWIIU_RENDER_THREAD_VERIFY checks. Bytes are those the
     // synchronous renderer would read at this point.
     void live_snap_capture(LiveCommand& command, Gx2Event event, const Gx2State& state) {
+#if defined(NWIIU_PLATFORM_SWITCH)
+        const NxCopyTimer capture_timer(nxlive_cost_on_ ? &nxlive_cost_.capture_ns : nullptr);  // nxlive2 cost
+        if (nxlive_cost_on_) ++nxlive_cost_.captures;
+#endif
         const uint64_t ticket = live_ring_->submitted() + 1;
         auto& plan = live_snap_plan_;
         plan.clear();
@@ -10189,13 +15541,75 @@ private:
         const size_t desc_first = command.snaps.size();
         uint64_t planned_bytes = 0;
         // plan a range (copied at the next flush)
+        note_stream_out_targets(event, state);
+        // nxgen: one consumer-completed read per command for the store
+        gen_index_hit_ = {};
+        if (gen_store_) gen_completed_ = live_ring_->completed();
+        const bool census = capcensus::on();
+        if (census)
+            capcensus_.begin_command(capcensus::replay_id(), gen_map_ != nullptr ? gen_map_->now() : 0,
+                                     capcensus::other_entries(), gen_map_ != nullptr && gen_map_->usable(),
+                                     event == Gx2Event::draw);
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
+            if (dlsame::active()) [[unlikely]] {  // yoshiwaits NWIIU_NX_DL_SAME: captures of this replay
+                static thread_local uint64_t unread = 0;
+                const uint8_t* src = image_.memory.fast_read_span(address, size);
+                // bytes not readable in place: a fresh value, so the replay never counts as "same" (conservative)
+                dlsame::fold(kind, address, size,
+                             src != nullptr ? dlsame::hash_bytes(src, size) : (++unread | (uint64_t{1} << 63)));
+            }
+            if (so_live_range(address, size)) {  // read live (NWIIU_STREAM_OUT_LIVE)
+                dd_hit_so_ = true;
+                return;
+            }
+#if defined(NWIIU_PLATFORM_SWITCH)
+            if (nx::live::skip_copy(nxlive_mode_, nxlive_kinds_mask_, kind)) [[unlikely]] {
+                dd_hit_other_ = true;  // read live at execute time: GX2DrawDone waits for this command
+                nxlive_skip_[kind < nx::live::kKinds ? kind : 0].fetch_add(1, std::memory_order_relaxed);
+                nxlive_skip_bytes_[kind < nx::live::kKinds ? kind : 0].fetch_add(size, std::memory_order_relaxed);
+                return;
+            }
+            // nxlive2 gen: read live only when the range's write generation did not move since the last DrawDone
+            if (nx::live::gen_candidate(nxlive_mode_, nxlive_kinds_mask_, kind) && gen_map_->usable()) {
+                const uint32_t g = gen_map_->range_gen(address, size);
+                const auto why = nxlive_gate_.decide(address, size, g);
+                if (nxlive_cost_on_) nxlive_cost_.note_why(kind, why, static_cast<uint32_t>(size));
+                if (why == nx::live::GenGate::kSkip) {
+                    dd_hit_other_ = true;  // GX2DrawDone waits for this command
+                    command.nxlive_skips.push_back({address, static_cast<uint32_t>(size), g,
+                                                    static_cast<uint8_t>(kind)});
+                    nxlive_skip_[kind < nx::live::kKinds ? kind : 0].fetch_add(1, std::memory_order_relaxed);
+                    nxlive_skip_bytes_[kind < nx::live::kKinds ? kind : 0].fetch_add(size,
+                                                                                     std::memory_order_relaxed);
+                    return;
+                }
+            }
+            const size_t nxlive_before = command.snaps.size();
+            const auto nxlive_note = [&] {
+                if (nxlive_mode_ == nx::live::Mode::verify && command.snaps.size() > nxlive_before)
+                    nxlive_set_kind(command, command.snaps.size() - 1, kind);
+            };
+#else
+            const auto nxlive_note = [] {};
+#endif
+            const CapCensusTimer timer(capcensus_, census);
+            if (census) capcensus_.add(kind, address, size);
             if (live_desc_ && kind <= rthread::kSnapSampler &&
                 size <= rthread::DescCache::kStride &&
                 live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),
-                              ticket, desc_done))
+                              ticket, desc_done)) {
+                nxlive_note();
                 return;
+            }
+            // nxgen: an unchanged range is served from its retained copy
+            if (gen_store_ && kind >= wgen::kUblock && kind <= wgen::kVertex &&
+                (gen_cfg_.kinds & (1u << kind)) != 0 &&
+                size >= (kind == wgen::kUblock && ublock_whole() ? 16u : gen_cfg_.min_bytes) &&  // nxublock 0b
+                gen_add(command, kind, address, size, ticket)) {
+                nxlive_note();
+                return;
+            }
             if (!plan.empty() && plan.back().address == address && plan.back().size >= size)
                 return;  // same binding again
             plan.push_back({kind, address, static_cast<uint32_t>(size)});
@@ -10207,6 +15621,11 @@ private:
         // failure or fault on that range falls back to a live index read.
         const auto flush = [&]() -> uint8_t* {
             if (plan.empty()) return nullptr;
+            const CapCensusTimer timer(capcensus_, census);
+#if defined(NWIIU_PLATFORM_SWITCH)
+            const NxCopyTimer copy_timer(nxlive_cost_on_ ? &nxlive_cost_.flush_ns : nullptr);  // nxlive2 cost
+            if (nxlive_cost_on_) ++nxlive_cost_.flushes;
+#endif
             const uint64_t total = std::exchange(planned_bytes, 0);
             uint64_t offset = 0;
             uint8_t* to = total > live_snap_->capacity() ? nullptr : live_snap_->alloc(
@@ -10218,6 +15637,7 @@ private:
                 },
                 &offset);
             if (to == nullptr) {  // read live, as without the copy
+                dd_hit_other_ = true;
                 live_snap_overflow_.fetch_add(plan.size(), std::memory_order_relaxed);
                 plan.clear();
                 return nullptr;
@@ -10242,19 +15662,28 @@ private:
                     else std::memcpy(dest, src, size);
                 } catch (...) {
                     last = nullptr;  // unmapped: the renderer meets the fault live, as before
+                    dd_hit_other_ = true;
                     continue;
                 }
                 last = to + at;
                 const rthread::SnapRange range{r.address, r.size, offset + at};
+#if defined(NWIIU_PLATFORM_SWITCH)
+                if (nxlive_mode_ == nx::live::Mode::verify)
+                    nxlive_set_kind(command, snap_batch_ranges_ ? used : command.snaps.size(), r.kind);
+#endif
                 if (snap_batch_ranges_) command.snaps[used++] = range;
                 else command.snaps.push_back(range);
+#if defined(NWIIU_PLATFORM_SWITCH)
+                if (nxlive_cost_on_) nxlive_cost_.note_copy(r.kind, r.size);
+#endif
                 snap_batch_.bytes[r.kind] += r.size;
                 ++snap_batch_.ranges[r.kind];
             }
             if (snap_batch_ranges_ && used < command.snaps.size()) command.snaps.resize(used);
             return last;
         };
-        live_snap_descriptors(plan, state, add);
+        if (!snap_targets_ || !live_target_capture(command, state, ticket))
+            live_snap_descriptors(plan, state, add);
         command.cube_valid = false;
         if (event == Gx2Event::draw) {
             const rthread::DrawUse* use = nullptr;
@@ -10277,7 +15706,22 @@ private:
             flush();
         }
         plan.clear();
+        if (census) capcensus_.end_command();
     }
+
+    // nxscanmemo census: times its scope when the draw is the sampled one.
+    struct CapCensusTimer {
+        capcensus::Census* census;
+        std::chrono::steady_clock::time_point start{};
+        CapCensusTimer(capcensus::Census& c, bool on) : census(on && c.sampling() ? &c : nullptr) {
+            if (census) start = std::chrono::steady_clock::now();
+        }
+        ~CapCensusTimer() {
+            if (census)
+                census->add_time(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count());
+        }
+    };
 
     // Stage 2e (rthread::DescCache): serve one descriptor range of a command
     // from a shared slot whose bytes equal the live bytes now. false = not
@@ -10304,6 +15748,44 @@ private:
         command.snaps.push_back({address, size, offset});
         return true;
     }
+    // NWIIU_NX_SNAP_TARGETS (snap_targets.h): the command's target descriptors as shared slot references.
+    // false = not served: the caller captures them into `snaps` as without the word.
+    bool live_target_capture(LiveCommand& command, const Gx2State& state, uint64_t ticket) {
+        SnapTargets::Wants wants;
+        bool so_live = false;
+        live_snap_descriptors(std::array<LivePlanned, 0>{}, state,
+                              [&](uint32_t, uint32_t address, uint32_t size) {
+            so_live |= so_live_range(address, size);
+            wants.add(address, size);
+        });
+        if (so_live) return false;  // the plan path marks those ranges as read live
+        const auto live = [&](uint32_t address, uint32_t size, uint8_t* scratch) -> const uint8_t* {
+            if (const uint8_t* p = image_.memory.flat_span(address, size)) return p;
+            try {
+                image_.memory.read_bytes(address, std::span<uint8_t>(scratch, size), 0);
+            } catch (...) {
+                return nullptr;
+            }
+            return scratch;
+        };
+        if (!snap_targets_->capture(wants, live, ticket, live_ring_->completed(),
+                                    command.targets.data(), command.target_count))
+            return false;
+        if (snap_targets_verify_)
+            snap_targets_->verify(wants, live, command.targets.data(), command.target_count);
+        return true;
+    }
+    void snap_targets_end_frame() {
+        snap_targets_->end_frame();
+        if (++snap_targets_frames_ < 300) return;
+        const auto s = snap_targets_->take_stats();
+        const double f = snap_targets_frames_;
+        snap_targets_frames_ = 0;
+        std::fprintf(stderr, "snap-targets: reused/f=%.1f built/f=%.1f fallback/f=%.1f KB/f=%.1f checked=%llu bad=%llu\n",
+                     s.reused / f, s.built / f, s.fallback / f, s.bytes / 1024.0 / f,
+                     static_cast<unsigned long long>(s.checked), static_cast<unsigned long long>(s.bad));
+    }
+
     // Guest thread, at each swap: unmap descriptors unused in the frame and
     // fold the cache counters into the RT-STATS atomics.
     void live_desc_end_frame() {
@@ -10314,6 +15796,121 @@ private:
         live_desc_n_[2].fetch_add(st.rewrites, std::memory_order_relaxed);
         live_desc_n_[3].fetch_add(st.misses, std::memory_order_relaxed);
         live_desc_mapped_.store(live_desc_->mapped(), std::memory_order_relaxed);
+    }
+
+    // nxgen (write_gen.h), guest thread: serve one ublock / index / vertex
+    // range of the command with `ticket` from the retained store. true = the
+    // range is in command.snaps (fast mode); false = plan the copy as before
+    // (verify-only mode, store miss, fault).
+    bool gen_add(LiveCommand& command, uint32_t kind, uint32_t address, uint64_t size, uint64_t ticket) {
+        if (!gen_map_->usable()) return false;
+        const uint32_t gen = gen_map_->range_gen(address, size);  // before the copy
+        auto& memory = image_.memory;
+        const auto n = static_cast<uint32_t>(size);
+        const auto copy = [&](uint8_t* dest) {
+            if (const uint8_t* src = memory.fast_read_span(address, n)) std::memcpy(dest, src, n);
+            else memory.read_bytes(address, {dest, n}, 0);
+        };
+        bool hit = false, bad = false;
+        uint32_t content_gen = gen;  // nxL1: names the served bytes (older than gen after a compare hit)
+        const uint64_t off = gen_store_->get(address, n, gen, ticket, gen_completed_, gen_cfg_.verify,
+                                             copy, &hit, &bad, &content_gen);
+        if (gen_cfg_.verify && (hit || bad)) wgen::KindCounters::inc(gen_guest_.checked[kind]);
+        if (bad) {
+            wgen::KindCounters::inc(gen_guest_.bad[kind]);
+            if (wgen::mismatch_log_slot())
+                std::fprintf(stderr, "nxgen-mismatch kind=%s addr=%08X size=%u gen=%u class=%s swap=%llu\n",
+                             wgen::kKindNames[kind], address, n, gen, wgen::address_class(address),
+                             static_cast<unsigned long long>(state_swap_for_log()));
+        }
+        if (hit) {
+            wgen::KindCounters::inc(gen_guest_.reuse[kind]);
+            wgen::KindCounters::inc(gen_guest_.reuse_bytes[kind], n);
+        } else {
+            wgen::KindCounters::inc(gen_guest_.fresh[kind]);
+            wgen::KindCounters::inc(gen_guest_.fresh_bytes[kind], n);
+            if (gen_map_->who_enabled()) ++gen_who_[kind][gen_map_->range_who(address, size)];  // nxL1 diag
+        }
+        if (off == wgen::Store::kMiss || !gen_cfg_.fast) return false;
+        command.snaps.push_back({address, n, off});
+        if (kind == wgen::kUblock && ublock_whole()) command.ublock_refs.push_back({address, n, content_gen});  // nxublock 0b
+        if (kind == wgen::kIndex) gen_index_hit_ = {address, n, content_gen, gen_store_->bytes_at(off)};
+        return true;
+    }
+    uint64_t state_swap_for_log() const { return dd_swaps_; }
+    // Guest thread, at each swap: store housekeeping; every 300 swaps one
+    // "nxgen:" line (per frame: bumps by source, reuse vs fresh per kind,
+    // store traffic; cumulative: verify checks and mismatches per kind).
+    void gen_end_frame() {
+        if (gen_store_) gen_store_->end_frame(live_ring_->completed());
+        if (++gen_swaps_ % 300 != 0) return;
+        constexpr double kF = 300.0;
+        char text[1800];
+        int n = std::snprintf(text, sizeof text, "nxgen: swap=%llu mode=%s clock=%u bumps/f",
+                              static_cast<unsigned long long>(gen_swaps_),
+                              gen_cfg_.fast ? (gen_cfg_.verify ? "fast+verify" : "fast") : "verify",
+                              gen_map_->now());
+        // room left in `text` (0 once full or after an encoding error)
+        const auto room = [&]() -> size_t {
+            return n > 0 && static_cast<size_t>(n) < sizeof text ? sizeof text - n : 0;
+        };
+        for (uint32_t i = 0; i < wgen::kSources; ++i) {
+            const uint64_t v = gen_map_->bumps(static_cast<wgen::Source>(i));
+            if (v != gen_bumps_prev_[i] && room()) n += std::snprintf(text + n, room(), " %s=%.1f", wgen::kSourceNames[i], (v - gen_bumps_prev_[i]) / kF);
+            gen_bumps_prev_[i] = v;
+        }
+        if (room()) n += wgen::format_inval_modes(*gen_map_, gen_inv_prev_, kF, text + n, room());  // nxgen2
+        // reuse / fresh: count and KB per frame since the last line
+        auto& prev = gen_prev_;
+        if (room()) n += std::snprintf(text + n, room(), " | kind(reuse/f,KB/f fresh/f,KB/f checked bad):");
+        for (uint32_t k = wgen::kUblock; k < wgen::kKinds; ++k) {
+            if ((gen_cfg_.kinds & (1u << k)) == 0) continue;
+            auto& c = k >= wgen::kTexture ? gen_render_ : gen_guest_;
+            const std::array<uint64_t, 4> now{c.reuse[k].load(std::memory_order_relaxed),
+                                              c.reuse_bytes[k].load(std::memory_order_relaxed),
+                                              c.fresh[k].load(std::memory_order_relaxed),
+                                              c.fresh_bytes[k].load(std::memory_order_relaxed)};
+            if (room()) n += std::snprintf(text + n, room(), " %s=%.1f,%.1f %.1f,%.1f %llu %llu", wgen::kKindNames[k], (now[0] - prev[k][0]) / kF,
+                (now[1] - prev[k][1]) / kF / 1024.0, (now[2] - prev[k][2]) / kF,
+                (now[3] - prev[k][3]) / kF / 1024.0,
+                static_cast<unsigned long long>(c.checked[k].load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(c.bad[k].load(std::memory_order_relaxed)));
+            prev[k] = now;
+        }
+        if (gen_map_->who_enabled()) {  // nxL1 diag: fresh guest-side ranges by the source of their newest bump
+            if (room()) n += std::snprintf(text + n, room(), " | who(fresh/f by source):");
+            for (uint32_t k = wgen::kUblock; k <= wgen::kVertex; ++k) {
+                if (room()) n += std::snprintf(text + n, room(), " %s", wgen::kKindNames[k]);
+                for (uint32_t i = 0; i <= wgen::kSources; ++i) {
+                    if (gen_who_[k][i] != 0 && room())
+                        n += std::snprintf(text + n, room(), ":%s=%.1f",
+                                           i < wgen::kSources ? wgen::kSourceNames[i] : "never", gen_who_[k][i] / kF);
+                    gen_who_[k][i] = 0;
+                }
+            }
+        }
+        if (gen_store_) {
+            const auto st = gen_store_->take_stats();
+            const auto why = gen_scan_memo_.take_why();
+            if (room()) n += std::snprintf(text + n, room(), " | store mapped=%zu used_mb=%.1f fills/f=%.1f refills/f=%.1f misses/f=%.1f faults=%llu resets=%llu"
+                " scan(hit/fill per f)=%.1f/%.1f scanwhy(new/collide/gen/base)=%.1f/%.1f/%.1f/%.1f",
+                gen_store_->mapped(), gen_store_->used_bytes() / 1048576.0, st.fills / kF, st.refills / kF,
+                st.misses / kF, static_cast<unsigned long long>(st.faults),
+                static_cast<unsigned long long>(st.resets), gen_scan_hits_ / kF, gen_scan_fills_ / kF,
+                why.fresh / kF, why.collide / kF, why.gen / kF, why.base / kF);
+            gen_scan_hits_ = gen_scan_fills_ = 0;
+            if (gen_cfg_.compare_max != 0 && room())  // nxL1
+                n += std::snprintf(text + n, room(), " cmp(same/f,KB/f)=%.1f,%.1f", st.same / kF,
+                                   st.same_bytes / kF / 1024.0);
+        }
+        if (nx_shader_bulk_ && room()) {  // nxF3a: fetch byte memo
+            const uint64_t hits = shader_memo_.fetch_hits(), fresh = shader_memo_.fetch_fresh();
+            n += std::snprintf(text + n, room(), " | bulk fetch_hits/f=%.1f fetch_fresh/f=%.1f",
+                               (hits - gen_fetch_prev_[0]) / kF, (fresh - gen_fetch_prev_[1]) / kF);
+            gen_fetch_prev_[0] = hits;
+            gen_fetch_prev_[1] = fresh;
+        }
+        std::fprintf(stderr, "%s\n", text);
     }
 
     // colour / depth buffer descriptors (GX2ColorBuffer 0x9C, GX2DepthBuffer
@@ -10357,6 +15954,7 @@ private:
         for (const auto& b : state.attribute_buffers) {
             if (!b.valid || b.size == 0) continue;
             if (b.size > vtx_max) {
+                dd_hit_other_ = true;
                 ++snap_batch_.skipped;
                 snap_batch_.skipped_bytes += b.size;
                 continue;  // too large to copy per draw: read live
@@ -10365,6 +15963,38 @@ private:
         }
     }
 
+    // nxresolve1 fix (nxresolves2): with NWIIU_TEX_ARRAY the cube / layer mask was never taken by value, so with the
+    // resolve helper every draw was a barrier (Yoshi: helper/f=0). Only 3D (2) and 2D-array (5) slots depend on the
+    // renderer's target maps; a draw without them gets ps_cube_mask's value here, from the descriptor words the
+    // render thread would read (bound copy first, as TextureView does; else guest memory now, which is what the
+    // snapshot captures at this point). Guest thread, at queue time, helper word on only (word off: unchanged).
+    void ra_cube_by_value(LiveCommand& command, const Gx2State& state) {
+        command.cube_valid = false;
+        try {
+            const size_t count = std::min<size_t>(state.pixel_texture_addresses.size(), 16);
+            std::array<uint32_t, 16> dims{};
+            bool by_value = true;
+            for (size_t slot = 0; slot < count; ++slot) {
+                const uint32_t d = state.pixel_texture_addresses[slot];
+                if (d == 0) continue;
+                const Gx2DescriptorCopy* copy = state.pixel_bindings.get(slot, d);
+                dims[slot] = copy != nullptr && copy->covers(d, 4) ? copy->be32(d) : image_.memory.read32(d, 0);
+                if (dims[slot] == 2u || dims[slot] == kGx2SurfaceDim2DArray) by_value = false;
+            }
+            static const bool nocube = [] {  // NWIIU_NX_RESOLVE_TEST=nocube: the old behaviour (control)
+                const char* t = std::getenv("NWIIU_NX_RESOLVE_TEST");
+                return t != nullptr && std::strcmp(t, "nocube") == 0;
+            }();
+            if (by_value && !nocube) {
+                command.cube_mask = latte_layer_mask(count, [&](size_t slot) { return dims[slot]; },
+                                                     latte_cube_enabled(), true);
+                command.cube_valid = true;
+            }
+        } catch (...) {
+            command.cube_valid = false;
+            dd_hit_other_ = true;
+        }
+    }
     // stage 2d set: only what the pair's shaders read (snap_plan.h). Two
     // flushes: descriptors, textures, blocks and indices first (the drawn
     // vertex range comes from the copied indices), then the vertex spans.
@@ -10377,10 +16007,11 @@ private:
         // time, not snapped. wwhd5: its guest inputs (every bound pixel
         // descriptor) are copied, so a descriptor the guest rewrites after
         // queueing the draw no longer changes the key (VERIFY cover_miss).
-        const bool cube = latte_cube_enabled() && !latte_tex_array_enabled();
-        const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false,
-                                           latte_tex_array_enabled(), state.last_draw.base_instance,
-                                           instancing_on() ? state.last_draw.instances : 1u};
+        const bool cube = cube_on() && !tex_array_on();
+        rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false,
+                                     tex_array_on(), state.last_draw.base_instance,
+                                     instancing_on() ? state.last_draw.instances : 1u};
+        options.ublock_whole = ublock_whole();  // nxublock step 0b: verify captures whole blocks
         if (cube) {
             uint32_t mask = 0;
             try {
@@ -10392,6 +16023,7 @@ private:
                 command.cube_valid = true;
             } catch (...) {
                 command.cube_valid = false;  // the renderer reads it live, as before
+                dd_hit_other_ = true;
             }
         }
         if (unique_textures_) rthread::plan_unique_textures(state, use, options, add);
@@ -10408,12 +16040,31 @@ private:
                                    live_snap_plan_.back().size >= index_bytes;
         const auto* indices = flush();
         drawprep::IndexRange range;
+        // nxgen: indices served from the retained store (same bytes); the scan
+        // result is memoised per (indices, count, type, base, generation)
+        const bool gen_index = copy_indices && !index_planned && gen_index_hit_.bytes != nullptr &&
+                               gen_index_hit_.address == draw.indices && gen_index_hit_.size >= index_bytes;
+        // revA: a block no generation names (verify refill) is scanned, never memoised
+        const bool gen_index_memo = gen_index && gen_index_hit_.gen != wgen::Store::kNoLabel;
         if (draw.indexed) {
             if (index_planned && indices) {
                 range = rthread::scan_index_range(desc, indices);
+            } else if (gen_index && !gen_index_memo) {
+                range = rthread::scan_index_range(desc, gen_index_hit_.bytes);
+            } else if (gen_index) {
+                if (gen_scan_memo_.find(draw.indices, draw.count, desc.index_type, desc.offset,
+                                        gen_index_hit_.gen, range)) {
+                    ++gen_scan_hits_;
+                } else {
+                    range = rthread::scan_index_range(desc, gen_index_hit_.bytes);
+                    gen_scan_memo_.put(draw.indices, draw.count, desc.index_type, desc.offset,
+                                       gen_index_hit_.gen, range);
+                    ++gen_scan_fills_;
+                }
             } else if (draw.count != 0) {
                 // not copied (too large / overflow): the range from live bytes,
                 // as the renderer will read them
+                dd_hit_other_ = true;
                 try {
                     range = drawprep::read_indices(image_.memory, desc, live_snap_index_scratch_);
                 } catch (...) {
@@ -10435,6 +16086,7 @@ private:
         rthread::plan_vertices(state, use, options, range,
             [&](uint32_t kind, uint32_t address, uint64_t size) {
                 if (size > live_snap_vtx_max_) {
+                    dd_hit_other_ = true;
                     ++snap_batch_.skipped;
                     snap_batch_.skipped_bytes += size;
                     return;
@@ -10551,17 +16203,31 @@ private:
         if (op.kind == Gx2SurfaceOp::Kind::copy_depth && op.sub_resource_args) key = 0;
         const bool kind_async = live_surf_async_ >= 2 ||
                                 (live_surf_async_ == 1 && op.kind == Gx2SurfaceOp::Kind::clear);
+        uint32_t streak = 0;
         const bool queue_async = op.kind == Gx2SurfaceOp::Kind::query ||
-                                 (kind_async && key != 0 && live_predictor_.predict_handled(key));
+                                 (kind_async && key != 0 && live_predictor_.predict_handled(key, streak));
+        // nxtitle NWIIU_DD_SURFACE_TRUST: GPU-only once handled `trust` times in a row
+        const bool trusted = queue_async &&
+            ddfast::surface_trusted(dd_surface_trust_, streak, op.kind == Gx2SurfaceOp::Kind::query);
         LiveCommand& command = live_ring_->begin();
+        command.gen_epoch = gen_map_ != nullptr ? gen_map_->now() : ~0u;  // nxgen
         command.surface = true;
+        command.target_count = 0;
+        command.so_inline = false;  // yarn2
+        command.so_check.reset();
         command.surface_async = queue_async;
+        command.surface_trusted = trusted;
         command.surface_key = key;
         command.descriptors = descriptors;
         command.verified = false;
         command.op = op;
         const uint64_t ticket = live_ring_->commit();
+        if (auto* ra = ra_kick_.load(std::memory_order_acquire)) ra->kick();  // nxresolve1
+        if (delta_prof_) delta_prof_->other();  // nxdelta: a surface op ends the delta sequence
         if (queue_async) {
+            // ddfast: a queued surface op may write guest RAM on the render thread (fallback / query result)
+            if (trusted) dd_trusted_n_.fetch_add(1, std::memory_order_relaxed);
+            else dd_note(op.kind == Gx2SurfaceOp::Kind::query ? ddfast::kQuery : ddfast::kSurface, ticket);
             live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -10606,6 +16272,18 @@ private:
                              static_cast<unsigned long long>(command.surface_key),
                              static_cast<unsigned long long>(swap_count_));
             }
+            if (command.surface_trusted) {
+                // nxtitle: a DrawDone may already have returned past this request;
+                // the next DrawDone drains (dd_fence) so the guest sees the fallback.
+                dd_trusted_mispredicts_.fetch_add(1, std::memory_order_release);
+                static int trusted_logged = 0;
+                if (trusted_logged++ < 16)
+                    std::fprintf(stderr, "DD-SURFACE-TRUST mispredict kind=%u key=%016llX swap=%llu: late "
+                                         "guest-RAM fallback, key back to sync\n",
+                                 static_cast<unsigned>(command.op.kind),
+                                 static_cast<unsigned long long>(command.surface_key),
+                                 static_cast<unsigned long long>(swap_count_));
+            }
             gx2_.apply_surface_fallback(command.op, command.descriptors);
         }
     }
@@ -10615,6 +16293,7 @@ private:
     // timeout passes with nothing queued.
     void live_service(int timeout_us) {
         timeout_us = service_tail_hold_card(timeout_us);
+        if (!tail_hold_now()) timeout_us = service_boot_card(timeout_us);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
         for (;;) {
@@ -10625,6 +16304,19 @@ private:
                     return;
                 }
                 continue;
+            }
+            live_ring_->take();  // ddcemu NWIIU_DD_FAST=3: dequeued (a DrawDone may return now)
+            if (ra_pending_) ra_start();
+            // nxresolve1: a barrier command runs whole under the baton (the helper waits in front of it)
+            const uint64_t ra_ticket = live_ring_->completed() + 1;
+            std::optional<RaLock> ra_lock;
+            if (ra_ != nullptr) {
+                if (!ra_ahead(*command)) {
+                    ra_lock.emplace(*this);
+                } else if (so_batch_mode_ != 0) {  // a pending stream-out read makes it a barrier (unless resolved)
+                    ra_lock.emplace(*this);
+                    if (ra_->resolved() >= ra_ticket || !ra_so_pending(*command)) ra_lock.reset();
+                }
             }
             const auto start = std::chrono::steady_clock::now();
             const timeline::Tag tag = timeline::enabled() ?
@@ -10638,23 +16330,32 @@ private:
             if (!live_ring_->failed()) {
                 try {
                     if (command->surface) {
+                        if (!so_batch_.empty()) so_flush(sobatch::NonDraw);
+                        if (ra_lock) ra_bind(nullptr, nullptr);
                         live_execute_surface(*command);
                     } else {
+                        const Gx2State& cstate = dstate_take(*command);  // nxdelta1 (word off: command->state)
                         const rthread::SnapView view(
                             command->snaps.data(), command->snaps.size(),
-                            live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_);
+                            live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_,
+                            command->targets.data(), command->target_count);
                         const rthread::SnapView shadow(
                             command->shadow.data(), command->shadow.size(),
                             live_shadow_ ? live_shadow_->base() : nullptr, &live_shadow_sorted_);
                         const bool checked = live_shadow_ && command->verified && !shadow.empty();
+#if defined(NWIIU_PLATFORM_SWITCH)
+                        if (nxlive_mode_ != nx::live::Mode::off) nxlive_check(*command);
+#endif
                         if (command->verified) {
                             live_audit_.live_mask = 0;
                             if (checked) {
                                 for (const auto& r : command->snaps)
                                     live_audit_.compare_copy(shadow, r, live_snap_->base());
+                                for (uint32_t t = 0; t < command->target_count; ++t)
+                                    live_audit_.compare_copy(shadow, command->targets[t], live_snap_->base());
                             }
                             const auto now_hash = live_ranges_hash(
-                                command->state, view.empty() ? nullptr : &view,
+                                cstate, view.empty() ? nullptr : &view,
                                 checked ? &shadow : nullptr, &live_audit_);
                             ++live_verify_draws_;
                             for (size_t i = 0; i < now_hash.size(); ++i) {
@@ -10669,11 +16370,32 @@ private:
                             mem_.check(&live_check_);
                         }
                         swap = command->event == Gx2Event::swap_scan_buffers;
+                        if (ra_ == nullptr) {  // nxresolve1: with the helper, S1 state is set per command by ra_bind
+                            stream_cache_.set_gen_epoch(command->gen_epoch);  // nxgen
+                            shader_memo_.set_gen_epoch(command->gen_epoch);  // nxL1
+                        }
                         current_live_ = command;
+                        current_live_state_ = &cstate;
+                        current_view_ = &view;
+                        current_ticket_ = live_ring_->completed() + 1;
                         mem_.overlay(&view);
-                        execute(command->event, command->state, nullptr);
+                        if (ra_lock) ra_bind(command, &view);
+                        if (cpprof::on()) {
+                            cpprof::prof().event(cpprof::EvIntake, static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count()));
+                        }
+                        execute(command->event, cstate, nullptr);
+                        // nxsync NWIIU_RT_DELAY_US (diag, rig only): a slower render thread per draw, to model
+                        // the Switch's render/guest ratio on a fast host (Ryujinx rig: take waits ~0)
+                        if (rt_delay_us_ != 0 && command->event == Gx2Event::draw) {
+                            const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(rt_delay_us_);
+                            while (std::chrono::steady_clock::now() < until) rthread::cpu_relax();
+                        }
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
+                        current_live_state_ = nullptr;
+                        current_view_ = nullptr;
                         if (checked) {
                             mem_.check(nullptr);
                             live_check_.end();
@@ -10681,6 +16403,10 @@ private:
                     }
                 } catch (...) {
                     current_live_ = nullptr;
+                    current_live_state_ = nullptr;
+                    current_view_ = nullptr;
+                    so_batch_reset();
+                    so_hoisted_.clear();
                     mem_.overlay(nullptr);
                     mem_.check(nullptr);
                     if (live_check_.active()) live_check_.end();
@@ -10716,8 +16442,38 @@ private:
             }
             if (timeline::enabled() && (swap || (tag.ticket & 127) == 0))
                 timeline::log(swap ? "presentReturn" : "complete", tag, live_busy_ns_);
+            // yoshidraw NWIIU_SO_BATCH: the guest never sees a completed command
+            // whose stream-out records are still pending (Idle rule).
+            // sogpu NWIIU_SO_GUEST_SYNC: a guest access to a pending target asked for a flush.
+            if (sobatch::flush_before_complete(!so_batch_.empty(), live_ring_->submitted(),
+                                               live_ring_->completed(), live_ring_->waiting_ticket()) ||
+                (!so_batch_.empty() && so_flush_req_.load(std::memory_order_seq_cst) &&
+                 so_flush_req_.exchange(false, std::memory_order_seq_cst))) {
+                std::optional<RaLock> so_lock;  // nxresolve1: so_batch_ / memory / stream cache are S1-visible
+                if (ra_ != nullptr) so_lock.emplace(*this);
+                try {
+                    so_flush(sobatch::Idle);
+                } catch (...) {
+                    so_batch_reset();
+                }
+            }
+            if (ra_ != nullptr) {  // nxresolve1: every ticket is resolved (or ran here) before it completes
+                if (ra_lock) {
+                    ra_->mark(ra_ticket);
+                    ++ra_->counters().pass;
+                    ra_lock.reset();
+                } else if (ra_->resolved() < ra_ticket) {
+                    RaLock lock(*this);
+                    if (ra_->resolved() < ra_ticket) ra_->mark(ra_ticket);
+                }
+            }
             live_ring_->complete();
-            if (swap && ++live_swaps_ % 300 == 0) live_stats();
+            if (ra_ != nullptr) ra_->kick();
+            if (swap && ++live_swaps_ % 300 == 0) {
+                std::optional<RaLock> stats_lock;  // nxresolve1: the reports read S1 state
+                if (ra_ != nullptr) stats_lock.emplace(*this);
+                live_stats();
+            }
             // wwhd5 NWIIU_RENDER_THREAD_YIELD: a pending interrupt (the guest
             // budget finished, or a main-thread wait predicate changed) ends
             // this service call now; the queued rest stays in order for the
@@ -10727,6 +16483,11 @@ private:
     }
 
     void live_stats() {
+        // nxrender: where uniform block words came from (captured span / bulk live / per-word live / per-word overlay)
+        std::fprintf(stderr, "UNI-UPLOAD swap=%llu kw/f span=%.1f bulk=%.1f word_live=%.1f word_overlay=%.1f\n",
+                     static_cast<unsigned long long>(swap_count_), uni_up_words_[0] / 300e3,
+                     uni_up_words_[1] / 300e3, uni_up_words_[2] / 300e3, uni_up_words_[3] / 300e3);
+        uni_up_words_ = {};
         const auto ring = live_ring_->stats();
         std::string fences;
         for (int kind = 0; kind < rthread::kFenceKinds; ++kind) {
@@ -10881,6 +16642,10 @@ private:
             live_verify_draws_ = 0;
             live_verify_bad_ = {};
         }
+        if (ra_ != nullptr) ra_window();  // nxresolve1, before RT-STATS resets the window's commands / busy time
+        if (resolve_prof_)  // nxresolve0: reads the window's commands / busy time before RT-STATS resets them
+            framelog::print("%s\n", resolve_prof_->window(swap_count_, live_commands_, live_busy_ns_,
+                                                          resolveprof::thread_cpu_ns()).c_str());
         // per frame over the last 300 swaps: commands, render-thread busy
         // time, fence waits as count/ms; ring totals since start.
         framelog::print("RT-STATS swap=%llu cmds=%.0f busy_ms=%.2f fences(n/ms per frame):%s "
@@ -10894,11 +16659,297 @@ private:
                      verify.c_str());
         live_busy_ns_ = 0;
         live_ring_->reset_max_depth();
+        thr_census_window();
+        rd32_census_window();
+        if (snapspan::on()) {  // nxsnapspan: "sspan:" every 300 swaps
+            const auto now = snapspan::snapshot();
+            framelog::print("%s\n", snapspan::line(swap_count_, swap_count_ - sspan_swap_, now, sspan_prev_).c_str());
+            sspan_prev_ = now;
+            sspan_swap_ = swap_count_;
+        }
+    }
+    snapspan::Snapshot sspan_prev_{};
+    uint64_t sspan_swap_{};
+
+    // nxsnapspan step 0: "rd32:" (NWIIU_NX_READ32_CENSUS), render thread, every 300 swaps (the first window counts
+    // from process start: the totals start at zero).
+    void rd32_census_window() {
+        if (!rd32census::on()) return;
+        rd32census::flush_this_thread();
+        const auto now = rd32census::snapshot();
+        framelog::print("%s\n", rd32census::line(swap_count_, swap_count_ - rd32_swap_, now, rd32_prev_).c_str());
+        rd32_prev_ = now;
+        rd32_swap_ = swap_count_;
+    }
+    rd32census::Snapshot rd32_prev_{};
+    uint64_t rd32_swap_{};
+
+    // nxsync28: "thr:" (NWIIU_NX_THREAD_CPU) and "blk:" (NWIIU_NX_BLOCK_CENSUS), render thread, every 300 swaps.
+    // The first call only takes the baseline.
+    void thr_census_window() {
+        if (!thrcensus::cpu_on() && !thrcensus::block_on() && !tpcensus::on()) return;
+        if (thrcensus::t_role == thrcensus::kNone) thrcensus::set_role(thrcensus::kRender);
+        thrcensus::beat(true);
+        const auto now = thrcensus::snapshot();
+        const auto tp_now = tpcensus::snapshot();
+        const uint64_t wall = thrcensus::wall_ns();
+        if (thr_wall_ != 0) {
+            const uint64_t frames = swap_count_ - thr_swap_;
+            if (thrcensus::cpu_on())
+                framelog::print("%s\n",
+                                thrcensus::thr_line(swap_count_, frames, wall - thr_wall_, now, thr_prev_).c_str());
+            if (thrcensus::block_on())
+                framelog::print("%s\n", thrcensus::blk_line(swap_count_, frames, now, thr_prev_).c_str());
+            if (tpcensus::on())  // nxswhd49 NWIIU_NX_TP_CENSUS
+                framelog::print("%s\n", tpcensus::line(swap_count_, frames, tp_now, tp_prev_, tp_anchor()).c_str());
+        }
+        tp_prev_ = tp_now;
+        thr_prev_ = now;
+        thr_wall_ = wall;
+        thr_swap_ = swap_count_;
+    }
+    thrcensus::Snapshot thr_prev_{};
+    uint64_t thr_wall_{}, thr_swap_{};
+    tpcensus::Snapshot tp_prev_{};
+    static uint64_t tp_anchor() {
+#if defined(__SWITCH__)
+        return reinterpret_cast<uint64_t>(&tpcensus::nwii_tpc_sample);
+#else
+        return 0;
+#endif
     }
 
+    std::unique_ptr<resolveprof::Profile> resolve_prof_;  // nxresolve0: null = word off
+    // nxresolve1 NWIIU_NX_RESOLVE_AHEAD=1|verify: null = word off (or refused). Everything below is render thread /
+    // baton owned except ra_kick_ and ra_main_cpu_ (guest thread).
+    std::unique_ptr<resolve::Coordinator> ra_;
+    resolve::Mode ra_mode_{resolve::Mode::off};
+    bool ra_pending_{};  // the word is on: ra_start() at the first live_service
+    bool ra_held_{};     // the render thread holds the baton (barrier command)
+    const LiveCommand* ra_s1_live_{};
+    std::vector<rthread::SnapView::Sorted> ra_snap_sorted_;  // the helper's SnapView scratch
+    std::vector<Resolved> ra_slots_;
+    Resolved ra_redo_, ra_verify_;
+    // nxresolves2 NWIIU_NX_RESOLVE_S2: config (set in ra_start before the helper), per-slot parts, counters (helper
+    // h_ fields under the baton, render r_ fields render thread only), the span memo of the draw stage 2 runs, and
+    // the profile clock marks (render thread).
+    resolve::S2Config s2_{};
+    std::vector<S2Slot> ra_s2_slots_;
+    mutable resolve::S2Counters s2k_;
+    const resolve::SpanMemo* s2_memo_{};
+    uint64_t s2_t_tex_{}, s2_t_uni_{};
+    std::thread ra_thread_;
+    std::atomic<resolve::Coordinator*> ra_kick_{nullptr};
+    std::atomic<uint64_t> ra_main_cpu_{0};
+    // NWIIU_NX_RESOLVE_TEST (tests only): 1 first = stage 2 waits for the helper, 2 never = no helper thread,
+    // 3 slow = the helper sleeps before each draw, 4 scramble = the helper corrupts its result (negative control),
+    // 5 race = stage 2 reads S1 state without the baton (TSan negative control), 6 nosopend = "first" with pending
+    // stream-out reads resolved ahead (negative control).
+    uint8_t ra_test_{};
+    uint64_t ra_prev_render_ns_{}, ra_prev_main_ns_{};
+    // nxdelta step 0 (draw_delta.h): guest thread, in ring order; null = word off
+    std::unique_ptr<drawdelta::Profile> delta_prof_;
+    uint64_t delta_swaps_{};
+    // nxdelta1 (draw_delta_state.h): encoder = guest thread (in ring order), shadow = render thread
+    dstate::Mode dstate_mode_{dstate::Mode::off};
+    bool dstate_fault_{};
+    std::unique_ptr<dstate::StateEncoder> dstate_enc_;
+    std::unique_ptr<Gx2State> dstate_shadow_;
+    uint64_t dstate_swaps_{};
+    std::atomic<uint64_t> dstate_checked_{0}, dstate_bad_{0};
+    const Gx2State* current_live_state_{};  // render thread: the state current_live_ executes (shadow or slot)
+    // The state a queued command executes: the render shadow under word 1 for the command being consumed.
+    const Gx2State* live_state_of(const LiveCommand* c) const {
+        if (c == nullptr) return nullptr;
+        return dstate_mode_ == dstate::Mode::on && c == current_live_ && current_live_state_ != nullptr ? current_live_state_
+                                                                                                    : &c->state;
+    }
+    // Render thread, in ticket order, once per non-surface command: apply its chunks to the shadow.
+    const Gx2State& dstate_take(LiveCommand& command) {
+        if (dstate_mode_ == dstate::Mode::off) return command.state;
+        dstate::apply_state(*dstate_shadow_, command.dstate, command.dstate_refs);
+        if (dstate_mode_ == dstate::Mode::on) return *dstate_shadow_;
+        dstate_checked_.fetch_add(1, std::memory_order_relaxed);
+        if (!(*dstate_shadow_ == command.state)) {
+            const uint64_t bad = dstate_bad_.fetch_add(1, std::memory_order_relaxed);
+            if (bad < 16) {
+                const auto* a = reinterpret_cast<const uint8_t*>(dstate_shadow_.get());
+                const auto* b = reinterpret_cast<const uint8_t*>(&command.state);
+                size_t chunk = 0;
+                while (chunk < dstate::StatePlan::kChunks && dstate::chunk_equal(dstate::state_plan(), chunk, a, b)) ++chunk;
+                std::fprintf(stderr, "dstate-mismatch ticket=%llu event=%u chunk=%zu\n",
+                             static_cast<unsigned long long>(live_ring_->completed() + 1),
+                             static_cast<unsigned>(command.event), chunk);
+            }
+            *dstate_shadow_ = command.state;  // resync (value copy)
+        }
+        return command.state;
+    }
+    // nxrswview NWIIU_NX_RSW_VIEW=1|verify (rsw_view.h): a GPU-backed texture with a non-identity component map is
+    // bound through a swizzled view and its rsw[] word stays identity (right for folded and unfolded shaders).
+    void rsw_bind(std::array<uint32_t, kLatteRtCompMapSlots>& maps, uint32_t slot, WiiUGpu::Texture& texture) {
+        if (slot >= maps.size()) return;
+        if (!rsw_choice_) {
+            const auto* pack = nxpak::global();  // opened with the device
+            const char* word = std::getenv("NWIIU_NX_RSW_VIEW");
+            rsw_choice_ = rsw::decide(word, pack != nullptr && nxpak::pack_rsw_fold(*pack));
+            if (rsw_choice_->apply || rsw_choice_->count || rsw_choice_->note)
+                std::fprintf(stderr, "nxrswview: NWIIU_NX_RSW_VIEW=%s apply=%d%s%s\n", word ? word : "(unset)",
+                             rsw_choice_->apply ? 1 : 0, rsw_choice_->note ? ": " : "",
+                             rsw_choice_->note ? rsw_choice_->note : "");
+        }
+        const uint32_t map = maps[slot];
+        if (rsw_choice_->count) rsw_stats_.bind(map);
+        if (!rsw_choice_->apply || map == rsw::kIdentity) return;
+        if (SDL_GPUTexture* view = gpu_->swizzled(texture.handle, map)) {
+            if (rsw_choice_->verify && gpu_->swizzled_map(texture.handle, view) != map) ++rsw_stats_.bad;
+            texture.handle = view;
+            maps[slot] = kLatteCompMapIdentity;
+        } else {
+            ++rsw_stats_.bad;  // out of descriptors: the uniform keeps the map (wrong under a folded shader)
+        }
+    }
+    void rsw_swap() {
+        if (!rsw_choice_ || !rsw_choice_->count || ++rsw_swaps_ % 300 != 0) return;
+        std::fprintf(stderr, "%s\n", rsw_stats_.take_line(rsw_swaps_, 300).c_str());
+    }
+    std::optional<rsw::Choice> rsw_choice_;
+    rsw::Stats rsw_stats_;
+    uint64_t rsw_swaps_{};
+    void delta_note(Gx2Event event, const Gx2State& state) {
+        if (event != Gx2Event::draw) {
+            delta_prof_->other();
+            if (event == Gx2Event::swap_scan_buffers && ++delta_swaps_ % 300 == 0)
+                std::fprintf(stderr, "%s\n",
+                             drawdelta::Profile::format(delta_prof_->take(), delta_swaps_, 300.0,
+                                                        delta_prof_->verify()).c_str());
+            return;
+        }
+        delta_prof_->draw(state, [this](uint32_t address, uint32_t size, uint8_t* out) {
+            if (const uint8_t* p = image_.memory.flat_span(address, size)) {
+                std::memcpy(out, p, size);
+                return true;
+            }
+            try {
+                image_.memory.read_bytes(address, std::span<uint8_t>(out, size), 0);
+            } catch (...) {
+                return false;
+            }
+            return true;
+        });
+    }
     bool live_{};
     bool live_serial_{};
     bool live_verify_{};
+    // ddfast (dd_fast.h): guest-thread state
+    int dd_mode_{};
+    bool dd_so_sync_{};  // ddcemu NWIIU_DD_SO_SYNC
+    bool dd_swap_{};     // gx2async NWIIU_DD_SWAP
+    bool dd_pipe_{};     // nxsync NWIIU_DD_PIPE
+    uint32_t rt_delay_us_{};  // nxsync NWIIU_RT_DELAY_US (diag)
+    uint64_t dd_ring_full_n_{}, dd_ring_full_ns_{};  // nxsync: guest waits on a full ring
+    uint64_t dd_swap_base_{}, dd_swap_last_now_{~uint64_t{0}};
+    uint64_t dd_prev_swap_ticket_{}, dd_swap_calls_{}, dd_swap_overlap_{}, dd_swap_inflight_{};
+    ddfast::Tracker dd_tracker_;
+    uint32_t dd_surface_trust_{};                        // nxtitle NWIIU_DD_SURFACE_TRUST (0 off)
+    std::atomic<uint64_t> dd_trusted_n_{};               // trusted requests queued (per DD-FAST line)
+    std::atomic<uint64_t> dd_trusted_mispredicts_{};     // render thread: trusted request not handled
+    uint64_t dd_trusted_seen_{};                         // guest thread: mispredicts already drained
+    ddfast::Stats dd_stats_;
+    bool dd_hit_so_{}, dd_hit_other_{};
+#if defined(NWIIU_PLATFORM_SWITCH)
+    // nxlive NWIIU_NX_LIVE_READ (nx/live_read.h)
+    nx::live::Mode nxlive_mode_{nx::live::Mode::off};
+    uint32_t nxlive_kinds_mask_{nx::live::kDefaultOnKinds};
+    nx::live::FrameClock nxlive_clock_;                     // guest thread
+    std::atomic<uint32_t> nxlive_dd_{}, nxlive_swap_{};     // guest -> render: DrawDone / swap counts
+    std::array<std::atomic<uint64_t>, nx::live::kKinds> nxlive_skip_{}, nxlive_skip_bytes_{};  // on: ranges not copied
+    nx::live::Stats nxlive_stats_;                          // render thread
+    // nxlive2: generation gate (gen mode) + NWIIU_NX_LIVE_COST counters
+    nx::live::GenGate nxlive_gate_;
+    nx::live::CopyCost nxlive_cost_;
+    bool nxlive_cost_on_{};
+    uint64_t nxcopy_swaps_{};                               // guest thread
+    std::atomic<uint64_t> nxlive_late_{};                   // render thread -> nxlive line
+    struct NxCopyTimer {
+        uint64_t* sink;
+        std::chrono::steady_clock::time_point start{};
+        explicit NxCopyTimer(uint64_t* s) : sink(s) {
+            if (sink) start = std::chrono::steady_clock::now();
+        }
+        ~NxCopyTimer() {
+            if (sink)
+                *sink += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                   std::chrono::steady_clock::now() - start).count());
+        }
+    };
+    uint64_t nxlive_swaps_{};                               // render thread
+    std::vector<uint8_t> nxlive_scratch_;                   // render thread
+    static void nxlive_set_kind(LiveCommand& command, size_t index, uint32_t kind) {
+        if (command.nxlive_kinds.size() <= index) command.nxlive_kinds.resize(index + 1, nx::live::kUnknown);
+        command.nxlive_kinds[index] = static_cast<uint8_t>(kind);
+    }
+    // Render thread, at the start of a queued command: compare its captured ranges with live guest memory.
+    void nxlive_check(const LiveCommand& command) {
+        const uint8_t* base = live_snap_ ? live_snap_->base() : nullptr;
+        const uint32_t dd_now = nxlive_dd_.load(std::memory_order_relaxed);
+        const uint32_t swap_now = nxlive_swap_.load(std::memory_order_relaxed);
+        nxlive_stats_.command();
+        bool differ = false;
+        const auto one = [&](const rthread::SnapRange& r, uint32_t kind) {
+            if (base == nullptr || r.size == 0) return;
+            const uint8_t* live = image_.memory.flat_span(r.address, r.size);
+            if (live == nullptr) {
+                if (nxlive_scratch_.size() < r.size) nxlive_scratch_.resize(r.size);
+                try {
+                    image_.memory.read_bytes(r.address, std::span<uint8_t>(nxlive_scratch_.data(), r.size), 0);
+                } catch (...) {
+                    nxlive_stats_.unreadable(kind);
+                    return;
+                }
+                live = nxlive_scratch_.data();
+            }
+            const nx::live::Diff d = nx::live::compare(base + r.offset, live, r.size);
+            differ |= !d.same;
+            nxlive_stats_.note(kind, r.address, r.size, d, command.nxlive_at, dd_now, swap_now);
+        };
+        if (nxlive_mode_ == nx::live::Mode::verify) {  // on: no compare (timing runs), counters only
+            for (size_t i = 0; i < command.snaps.size(); ++i)
+                one(command.snaps[i], i < command.nxlive_kinds.size() ? command.nxlive_kinds[i] : nx::live::kUnknown);
+            for (uint32_t t = 0; t < command.target_count; ++t) one(command.targets[t], nx::live::kTarget);
+        }
+        if (nxlive_mode_ == nx::live::Mode::gen) {  // nxlive2: written between capture and now = a late write
+            for (const auto& r : command.nxlive_skips) {
+                if (!nx::live::GenGate::late(r, gen_map_->range_gen(r.address, r.size))) continue;
+                nxlive_gate_.mark_range_bytes(r.address, r.size);  // keep its copy from now on
+                nxlive_cost_.note_late(r.kind);
+                nxlive_late_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        if (differ && command.event == Gx2Event::draw) nxlive_stats_.draw_differs();
+        if (command.event != Gx2Event::swap_scan_buffers || ++nxlive_swaps_ % 300 != 0) return;
+        std::array<uint64_t, nx::live::kKinds> sk{}, skb{};
+        for (int k = 0; k < nx::live::kKinds; ++k) {
+            sk[k] = nxlive_skip_[k].exchange(0, std::memory_order_relaxed);
+            skb[k] = nxlive_skip_bytes_[k].exchange(0, std::memory_order_relaxed);
+        }
+        char text[2048];
+        nxlive_stats_.line(text, sizeof text, nxlive_swaps_, 300, nxlive_mode_, nxlive_kinds_mask_, sk, skb);
+        std::fprintf(stderr, "%s\n", text);
+        if (nxlive_mode_ == nx::live::Mode::gen)
+            std::fprintf(stderr, "nxlive-gen: swap=%llu late=%llu hot_marks=%llu drawdones=%u\n",
+                         static_cast<unsigned long long>(nxlive_swaps_),
+                         static_cast<unsigned long long>(nxlive_late_.exchange(0, std::memory_order_relaxed)),
+                         static_cast<unsigned long long>(nxlive_gate_.marks()), nxlive_gate_.drawdones());
+        for (int i = 0; i < nxlive_stats_.samples(); ++i) {
+            nxlive_stats_.sample_line(text, sizeof text, i);
+            std::fprintf(stderr, "%s\n", text);
+        }
+        nxlive_stats_.reset();
+    }
+#endif
+    uint64_t dd_swaps_{}, dd_swap_ns_prev_{}, dd_total_ns_prev_{};
+    std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_cum_ns_{};
     bool live_yield_{};  // wwhd5 NWIIU_RENDER_THREAD_YIELD
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
@@ -10920,6 +16971,87 @@ private:
     // stage 2c (NWIIU_RENDER_THREAD_SNAP=1): arena of by-value draw inputs
     // (allocated by the guest thread, read by the render thread).
     std::unique_ptr<rthread::SnapArena> live_snap_;
+    // nxgen (write_gen.h, NWIIU_NX_GEN / NWIIU_NX_GEN_VERIFY): write generations
+    wgen::Config gen_cfg_{};
+    wgen::Map* gen_map_{};
+    bool gen_tex_on_{};
+    bool nx_shader_bulk_{};  // nxF3a NWIIU_NX_SHADER_BULK
+    // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (draw_packet.h; render thread only, mode read at construction)
+    drawpkt::Mode pkt_mode_{drawpkt::parse_mode(std::getenv("NWIIU_NX_DRAW_PACKET"))};
+    // nxtexkey NWIIU_NX_TEX_BYTEKEY=0|1|verify (draw_packet.h; tex slot byte key + sampled-depth outcomes)
+    drawpkt::ByteKey pkt_bytekey_{drawpkt::parse_bytekey(std::getenv("NWIIU_NX_TEX_BYTEKEY"))};
+    // nxpktcache NWIIU_NX_PKT_STABLE (draw_packet.h; the site part lives in Gx2Runtime)
+    uint8_t pkt_stable_{drawpkt::parse_stable(std::getenv("NWIIU_NX_PKT_STABLE"))};
+    PktTexProbe* pkt_probe_{};
+    struct PktPayload {
+        // slot 1, shader
+        bool s1{};
+        uint32_t vs{}, ps{}, fs{}, cube{};
+        uint64_t content{};
+        const LatteTranslation* translation{};
+        drawprep::ShaderMemo::Handle h{};
+        // slot 2, textures (vertex slots 0-31, pixel slots 32-63)
+        std::vector<PktTex> tex;
+        // slot 3, geometry (the PREP-DRAW lookup)
+        drawpkt::GeomEntry<prepdraw::Table<PrepRecord>::Entry> geom;
+        // slot 4, pipeline (consumed by WiiUGpu::graphics_pipeline)
+        drawpkt::PipeEntry<WiiUGpu::PipelineKey, SDL_GPUGraphicsPipeline> pipe;
+        // nxdrawalloc (Table::set_recycle): PktPayload{} in value, the three buffers emptied with their capacity.
+        void reset_keep() {
+            auto t = std::move(tex);
+            auto image = std::move(geom.image);
+            auto spans = std::move(geom.spans);
+            *this = PktPayload{};
+            t.clear();
+            image.clear();
+            spans.clear();
+            tex = std::move(t);
+            geom.image = std::move(image);
+            geom.spans = std::move(spans);
+        }
+    };
+    drawpkt::Table<PktPayload> pkt_table_;
+    drawpkt::Table<PktPayload>::Entry* pkt_cur_{};   // stage 1: shader + geometry slots
+    drawpkt::Table<PktPayload>::Entry* pkt2_cur_{};  // stage 2: texture + pipeline slots (word off: = pkt_cur_)
+    drawpkt::Table<PktPayload> pkt2_table_;           // nxresolve1 with the helper: stage 2's own table
+    std::vector<uint64_t> pkt_geom_scratch_;  // slot 3 input image of the current draw
+    // nxdrawalloc NWIIU_NX_RENDER_ARENA=1 (render_arena.h; render thread only, read at construction)
+    bool rarena_on_{rarena::on()};
+    drawpkt::GeomReuse pkt_geom_reuse_;
+    rarena::BufPool<uint8_t> rarena_stream_bufs_{64, size_t{256} << 10};
+    std::vector<uint32_t> rarena_legacy_indices_;
+    std::vector<int> rarena_triangles_;
+    uint64_t rarena_last_swap_{}, rarena_last_locks_{}, rarena_last_news_{}, rarena_last_recycled_{},
+        rarena_last_recycle_drop_{};
+    void rarena_report() {
+        auto& c = rarena::counters();
+        c.recycled += pkt_table_.recycled() - rarena_last_recycled_;
+        c.recycle_dropped += pkt_table_.recycle_dropped() - rarena_last_recycle_drop_;
+        rarena_last_recycled_ = pkt_table_.recycled();
+        rarena_last_recycle_drop_ = pkt_table_.recycle_dropped();
+        std::fputs(rarena::report(swap_count_, static_cast<double>(swap_count_ - rarena_last_swap_),
+                                  rarena_last_locks_, rarena_last_news_)
+                       .c_str(),
+                   stderr);
+        rarena_last_swap_ = swap_count_;
+    }
+    drawpkt::Stats pkt_stats_, pkt_last_;
+    uint64_t pkt_last_swap_{};
+    std::unique_ptr<wgen::Store> gen_store_;            // guest thread only
+    wgen::ScanMemo<drawprep::IndexRange> gen_scan_memo_;  // guest thread only
+    struct GenIndexHit {
+        uint32_t address{}, size{}, gen{};
+        const uint8_t* bytes{};
+    } gen_index_hit_{};                                 // guest thread only
+    uint64_t gen_completed_{}, gen_scan_hits_{}, gen_scan_fills_{}, gen_swaps_{};  // guest thread only
+    capcensus::Census capcensus_;  // guest thread only (NWIIU_NX_CAP_CENSUS)
+    uint64_t capcensus_swaps_{};   // guest thread only
+    std::array<uint64_t, wgen::kSources> gen_bumps_prev_{};  // guest thread only
+    std::array<uint64_t, wgen::kInvModeMask + 1> gen_inv_prev_{};  // guest thread only (nxgen2)
+    std::array<std::array<uint64_t, 4>, wgen::kKinds> gen_prev_{};  // guest thread only
+    std::array<std::array<uint64_t, wgen::kSources + 1>, wgen::kKinds> gen_who_{};  // guest thread only (nxL1 diag)
+    wgen::KindCounters gen_guest_;   // guest side (ublock / index / vertex)
+    wgen::KindCounters gen_render_;  // render side (tex / span)
     std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only
     uint32_t live_snap_vtx_max_{1u << 20};
     bool snap_clock_off_{}, snap_batch_ranges_{};
@@ -10934,6 +17066,9 @@ private:
     // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): guest thread only
     bool unique_textures_{};
     std::unique_ptr<rthread::DescCache> live_desc_;
+    std::unique_ptr<SnapTargets> snap_targets_;  // guest thread (NWIIU_NX_SNAP_TARGETS)
+    bool snap_targets_verify_{};
+    uint32_t snap_targets_frames_{};
     std::array<std::atomic<uint64_t>, 4> live_desc_n_{};  // hit, fill, rewrite, miss
     std::atomic<uint64_t> live_desc_mapped_{};
     // narrowed draws by vertex read: drawn range, whole buffer (range empty /
@@ -10942,9 +17077,17 @@ private:
     // stage 2d (NWIIU_RENDER_THREAD_SNAP=2)
     uint32_t live_snap_level_{};
     rthread::UseTable live_uses_;               // render thread publishes, guest reads
-    struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; };
+    struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; uint32_t flips{}; };
+    // NWIIU_SNAP_FLIP_FULL=<n> (yoshiperf 2026-12-21, default 0 = off): a shader address triple whose program
+    // content changed n times (shared fetch-shader / material scratch) is published as a full-copy plan.
+    uint32_t live_snap_flip_full_{};
     std::unordered_map<rthread::UseTable::Key, LiveUseSeen, rthread::UseTable::KeyHash>
         live_use_seen_;                         // render thread only
+    // nxrdiet "use": last-hit cache in front of live_use_seen_ (node pointers are stable; nothing is ever erased).
+    struct UseHint { rthread::UseTable::Key key{}; LiveUseSeen* seen{}; };
+    std::array<UseHint, 256> live_use_hints_{};
+    unsigned diet_{0};
+    bool diet_cube_{false}, diet_array_{false}, diet_atest_{false};
     std::vector<LivePlanned> live_snap_plan_;   // guest thread only
     std::atomic<uint64_t> live_use_stale_{};
     std::vector<uint32_t> live_snap_index_scratch_;  // guest thread only
@@ -10963,6 +17106,7 @@ private:
     // all renderer guest reads go through mem_ (live in sync mode,
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
+    RenderMemory ra_mem_{image_.memory};  // nxresolve1: stage 1's view of guest memory with the helper on
     bool async_{};
     uint64_t event_pump_ms_{};
     uint32_t async_frames_{2};
@@ -10975,15 +17119,15 @@ private:
     uint64_t async_swaps_done_{};
     std::atomic<uint64_t> async_commands_{};
     std::exception_ptr async_error_;
-    std::set<TextureKey> async_known_textures_;    // guest thread only
-    std::set<std::pair<uint32_t, uint32_t>> async_capture_reported_;
+    std::set<TextureKey, KeyLess> async_known_textures_;    // guest thread only
+    std::set<std::pair<uint32_t, uint32_t>, KeyLess> async_capture_reported_;
     std::atomic<uint64_t> async_texture_copies_{}; // written by guest thread
     std::atomic<uint64_t> async_snapshot_bytes_{};
     std::atomic<uint64_t> async_guest_wait_us_{};
     std::atomic<uint64_t> async_render_us_{};
     std::atomic<bool> async_software_used_{};
     std::atomic<uint64_t> async_texture_bytes_{};
-    std::set<TextureKey> async_software_keys_; // guarded by async_mutex_
+    std::set<TextureKey, KeyLess> async_software_keys_; // guarded by async_mutex_
     // Generic FPS counter: window title once a second (NWIIU_TITLE_FPS=0 off),
     // same line on stderr every 5 s.
     void fps_tick(uint32_t swap) {
@@ -11057,10 +17201,17 @@ private:
         }
         const double seconds = (now - fps_last_) / 1000.0;
         const double fps = fps_frames_ / seconds;
-        char line[160];
+        char line[288];
         std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
-                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
+                      ::nwii::runtime::window_title_or_default(base_env), fps,
                       fps > 0 ? 1000.0 / fps : 0.0, swap);
+        if (savestate::enabled()) {  // nustate: "SAVED <file>" etc. for 4 s
+            const std::string status = savestate::status_text();
+            if (!status.empty()) {
+                const size_t used = std::strlen(line);
+                std::snprintf(line + used, sizeof line - used, " | %s", status.c_str());
+            }
+        }
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
             SDL_SetWindowTitle(window_, line);
         }
@@ -11101,6 +17252,12 @@ private:
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
+    audioout::Meter audio_meter_{audioout::effective_cushion_ms(  // nxaudiofix: no cushion under the device clock
+        audioout::parse_cushion_ms(NWII_CACHED_GETENV("NWIIU_AUDIO_CUSHION_MS")),
+        audiopace::parse(NWII_CACHED_GETENV("NWIIU_AUDIO_DEVICE_CLOCK"), nullptr, nullptr).on)};
+    bool audio_stats_ = false;
+    float audio_ratio_ = 1.0f;
+    std::vector<int16_t> audio_silence_;
     const int audio_buffer_ms_{static_cast<int>(std::min<size_t>(100,
         envparse::count_at_least(std::getenv("NWIIU_AUDIO_BUFFER_MS"), 0, 0)))};
     const bool audio_queue_trace_{envparse::flag(std::getenv("NWIIU_AUDIO_QUEUE_TRACE"))};
@@ -11109,32 +17266,36 @@ private:
     std::string audio_experiment_mode_;
     std::unique_ptr<WiiUGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
-    progress::Overlay progress_overlay_;
+    progress::Overlay progress_overlay_{progress::async_overlay_enabled()};
     WiiUGpu::Texture gpu_null_texture_;
-    std::map<TargetKey, WiiUGpu::Texture> gpu_targets_;
-    std::map<TextureKey, WiiUGpu::Texture> gpu_textures_;
-    std::map<TextureKey, GuestMips> guest_mips_;
-    std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
+    HintedMap<drawpkt::CountedMap<std::map<TargetKey, WiiUGpu::Texture, KeyLess>>> gpu_targets_;  // nxdrawpkt: counts inserts
+    HintedMap<drawpkt::CountedMap<std::map<TextureKey, WiiUGpu::Texture, KeyLess>>> gpu_textures_;  // nxdrawpkt: counts erases
+    HintedMap<std::map<TextureKey, uint64_t, KeyLess>> gpu_texture_used_;  // swap of last use (tex_budget_sweep)
+    uint64_t tex_budget_evicted_{};
+    std::map<TextureKey, GuestMips, KeyLess> guest_mips_;
+    std::map<TextureKey, BcNative, KeyLess> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
-    std::map<std::tuple<TextureKey, uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture> gpu_cube_textures_;
+    std::map<std::tuple<TextureKey, uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture, KeyLess> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
-    std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    HintedMap<std::map<TextureKey, TextureSignatureState, KeyLess>> gpu_texture_sigs_;
+    // textfix2: content signatures of the layered (cube / 2D array) uploads
+    HintedMap<std::map<TextureKey, TextureSignatureState, KeyLess>> gpu_layered_sigs_;
     std::unique_ptr<TextureSampleMemo> live_tex_memo_{
         tex_sig_fast_sample() && prep_gate("NWIIU_TEX_LIVE_MEMO")
             ? std::make_unique<TextureSampleMemo>() : nullptr};
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
-    std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
-    std::map<TextureKey, TexPreloadAdopted> tex_preload_adopted_;  // preloaded, not yet sampled
+    std::map<TextureKey, uint64_t, KeyLess> tex_preload_seen_;   // announced, not yet used/adopted
+    drawpkt::CountedMap<std::map<TextureKey, TexPreloadAdopted, KeyLess>> tex_preload_adopted_;  // preloaded, not yet sampled
     uint64_t tex_preload_adopted_bytes_{};              // texpre-fix: their decoded bytes
     uint64_t tex_preload_queued_raw_{};                 // texpre-fix: raw snapshots in the pool
     std::vector<uint8_t> tex_preload_verify_buf_;
     texpreload::UnlistedCache tex_preload_unlisted_;    // texpre: failed the list check lately
     std::deque<TexPreloadJob> tex_preload_ready_;
     texpreload::Stats tex_preload_stats_, tex_preload_logged_;
-    std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
-    std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
-    std::map<TextureKey, TextureSampleSignature> async_sample_sigs_;
+    std::map<TextureKey, uint32_t, KeyLess> movie_tex_serials_;  // last tagged serial uploaded
+    std::map<TextureKey, TextureSignatureState, KeyLess> async_guest_sigs_;
+    std::map<TextureKey, TextureSampleSignature, KeyLess> async_sample_sigs_;
     const AsyncCommand* current_async_{};
     // NWIIU_RT_DIRECT_SAMPLE=1: sample live render targets on the GPU
     // (gx2_rt_sample.h). Default off until validated on more scenes/titles.
@@ -11168,15 +17329,21 @@ private:
         parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
     bool surface_cache_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
-    std::map<TargetKey, WiiUGpu::Texture> gpu_sample_copies_;
-    std::map<TargetKey, Target> targets_;
-    std::map<TextureKey, SDL_Texture*> textures_;
+    HintedMap<std::map<TargetKey, WiiUGpu::Texture, KeyLess>> gpu_sample_copies_;
+    HintedMap<std::map<TargetKey, Target, KeyLess>> targets_;
+    std::map<TextureKey, SDL_Texture*, KeyLess> textures_;
     // csshaderlist task 4: translations are immutable once built and shared between
     // this map and the content memo (a memo hit shares, it does not deep-copy).
     using SharedTranslation = std::shared_ptr<const LatteTranslation>;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    std::array<uint64_t, 4> uni_up_words_{};  // nxrender UNI-UPLOAD counters (render thread)
+    const bool uniform_bulk_{drawmemo::parse_on(std::getenv("NWIIU_UNIFORM_BULK"))};  // nxrender
+    // nxrender R4 NWIIU_SHADER_DRAW_MEMO (draw_memo.h)
+    const bool shader_draw_memo_on_{drawmemo::parse_on(std::getenv("NWIIU_SHADER_DRAW_MEMO"))};
+    drawmemo::ShaderDrawMemo<const LatteTranslation*> shader_draw_memo_;
+    uint64_t shader_memo_gen_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
     static bool prep_gate(const char* name) {
         const char* v = std::getenv(name);
@@ -11195,9 +17362,112 @@ private:
         return on;
     }
     drawprep::ShaderMemo shader_memo_;
+    std::array<uint64_t, 2> gen_fetch_prev_{};  // nxF3a: guest thread
     drawcensus::Census census_;
     bool census_on_{drawcensus::Census::env_enabled(std::getenv("NWIIU_DRAW_RUN_CENSUS"))};
     drawprep::StreamCache stream_cache_;
+    std::unordered_map<uint64_t, StreamOutKernel> so_kernels_;
+    // socpu NWIIU_SO_CPU=1 (CPU result lands) / =2 (verify against the GPU path)
+    int so_cpu_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_CPU"))};
+    int so_spirv_mode_{sospirv::parse_mode(std::getenv("NWIIU_SO_SPIRV_LAZY"))};
+    sospirv::Stats so_spirv_stats_;
+    struct SoCpuStats {
+        uint64_t jobs{}, vertices{}, ns{}, total_ns{}, gpu_jobs{}, refused_jobs{}, partial_jobs{};
+        uint64_t kernels_ok{}, kernels_rejected{};  // cumulative
+    } so_cpu_stats_;
+    struct SoCpuVerify {
+        uint32_t vs{};
+        uint64_t jobs{}, words{}, diff{}, zero_sign{};
+        uint32_t max_ulp{}, first_vertex{}, first_offset{}, gpu{}, cpu{};
+    };
+    std::map<uint64_t, SoCpuVerify> so_cpu_verify_;
+    // yarn2 NWIIU_SO_FAST (=1 on, =2 verify against the legacy CPU job) + NWIIU_SO_SPEC (=1 on, =2 verify)
+    int so_fast_mode_{socpu::parse_mode(std::getenv("NWIIU_SO_FAST"))};
+    int so_spec_mode_{socpu::parse_spec_mode(std::getenv("NWIIU_SO_SPEC"))};
+    struct SoFastEntry { uint64_t fp_vs{}, fp_fs{}, swap{}, key{}; };
+    std::map<std::pair<uint32_t, uint32_t>, SoFastEntry, KeyLess> so_fast_memo_;
+    uint64_t so_fast_seen_inv_{};
+    struct SoYarnStats {
+        uint64_t key_hits{}, key_misses{}, key_mismatch{}, fast_jobs{}, fast_words{}, fast_diff{};
+        uint64_t ph_key_ns{}, ph_in_ns{}, ph_uni_ns{}, ph_land_ns{};
+        uint64_t spec_jobs{}, spec_built{}, spec_generic{}, ops_generic{}, ops_run{}, slots_generic{}, slots_run{};
+        uint64_t verify_words{}, verify_diff{}, verify_refused{};
+        uint64_t inline_seen{}, inline_words{}, inline_diff{}, inline_checked{};
+        uint64_t gather_jobs{}, gather_reads{}, gather_diff{};  // nxsofast
+    } so_yarn_;
+    // nxsofast NWIIU_SO_GATHER_ONCE: 1 (default) one bulk copy per attribute buffer, 0 per slot, 2 verify
+    int so_gather_mode_{[] {
+        const char* v = std::getenv("NWIIU_SO_GATHER_ONCE");
+        if (v == nullptr || v[0] == '\0') return 1;
+        return v[0] == '0' ? 0 : (v[0] == '2' ? 2 : 1);
+    }()};
+    std::vector<drawprep::SoSlot> so_gather_slots_;
+    std::vector<drawprep::SoBuffer> so_gather_bufs_;
+    drawprep::SoGatherScratch so_gather_scratch_;
+    SoPlanes so_planes_;
+    std::vector<uint32_t> so_uni_, so_scalars_, so_fast_out_;
+    uint64_t so_spike_ns_{};  // monotonic stream-out ns on the render thread (SPIKE so=)
+    std::set<std::string> so_notes_;
+    uint64_t so_draws_{};
+    uint32_t so_traced_{};
+    int so_batch_mode_{sobatch::parse_mode(std::getenv("NWIIU_SO_BATCH"))};
+    // NWIIU_RFG_SOJOB (renderer_fake_gpu_test only): every 5th draw (by draw_count) acts as a stream-out draw: a
+    // barrier for the resolve helper that queues a job writing 64 bytes of the first vertex buffer seen, so later
+    // draws read a pending record (read flush) like Yoshi's stream-out draws; flush records = a fixed pattern.
+    bool so_test_{std::getenv("NWIIU_RFG_SOJOB") != nullptr};
+    uint32_t so_test_addr_{};
+    uint32_t so_test_flushes_{};
+    static bool so_test_marks(const Gx2State& s) { return s.draw_count % 5 == 0; }
+    void so_test_draw(const Gx2State& state) {
+        if (so_test_addr_ == 0) {
+            for (const auto& ab : state.attribute_buffers)
+                if (ab.valid && ab.size >= 64) {
+                    so_test_addr_ = ab.address;
+                    break;
+                }
+        }
+        if (so_test_addr_ == 0 || !so_test_marks(state)) return;
+        sobatch::Job job;
+        job.write_count = 1;
+        job.writes[0] = {so_test_addr_, 64u, so_batch_.reserve_out(16), 64u};
+        job.ticket = current_ticket_;
+        so_batch_.add(std::move(job));
+    }
+    sobatch::Batch so_batch_;
+    sobatch::Stats so_stats_;
+    size_t so_hoist_depth_{sobatch::parse_hoist(std::getenv("NWIIU_SO_HOIST"))};
+    // yoshidraw2 NWIIU_SO_GPU=1: GPU-resident stream-out (so_batch.h plan_gather).
+    bool so_gpu_on_{sobatch::parse_gpu(std::getenv("NWIIU_SO_GPU"))};
+    bool so_gpu_draws_{sobatch::parse_gpu_draws(std::getenv("NWIIU_SO_GPU"))};
+    bool so_batch_gpu_{};  // the pending batch's jobs went to the GPU side
+    bool so_gpu_draw_{};   // this draw may read pending records through gathers
+    std::deque<uint64_t> so_hoisted_;  // tickets whose stream-out is already queued
+    std::vector<rthread::SnapView::Sorted> so_hoist_sorted_;
+    std::vector<sobatch::Range> so_hoist_reads_;
+    const rthread::SnapView* current_view_{};  // render thread only
+    uint64_t current_ticket_{};
+    // sogpu (so_guest.h): guest CPU access to stream-out targets.
+    // NWIIU_SO_GUEST_SYNC=1 waits for pending records; NWIIU_SO_AUDIT=1 counts/logs.
+    const bool so_guest_sync_{soguest::parse_sync(std::getenv("NWIIU_SO_GUEST_SYNC"))};
+    const bool so_audit_{soguest::parse_sync(std::getenv("NWIIU_SO_AUDIT"))};
+    bool so_watch_on_{};                       // guest watch installed
+    soguest::Targets so_targets_;              // guest thread only
+    soguest::Stats so_guest_stats_;            // guest thread only
+    uint32_t so_guest_logged_{};
+    uint64_t so_guest_swap_{};                 // guest thread
+    std::map<uint32_t, std::array<uint64_t, 2>> so_guest_pcs_;  // guest thread: pc -> {accesses, pending}
+    std::thread::id so_guest_tid_{};
+    bool so_in_record_{};                      // guest thread: inside live_record
+    std::atomic<uint64_t> so_pending_min_{0};  // render: ticket of the oldest pending job
+    std::atomic<bool> so_flush_req_{false};    // guest -> render: flush before the next completion
+    uint64_t so_audit_hash_{0xcbf29ce484222325ull}, so_audit_jobs_{}, so_audit_bytes_{};  // render thread
+    std::pair<uint64_t, uint64_t> so_audit_jobs_window_{
+        [] {
+            const char* v = std::getenv("NWIIU_SO_AUDIT_JOBS");
+            if (v == nullptr || std::strchr(v, '-') == nullptr) return std::pair<uint64_t, uint64_t>{1, 0};
+            return std::pair<uint64_t, uint64_t>{std::strtoull(v, nullptr, 10),
+                                                 std::strtoull(std::strchr(v, '-') + 1, nullptr, 10)};
+        }()};
     std::unique_ptr<Gx2StreamPool> stream_pool_{prep_gate("NWIIU_VTX_INTERN")
         ? std::make_unique<Gx2StreamPool>() : nullptr};
     uint64_t prep_seen_invalidates_{};
@@ -11227,8 +17497,17 @@ private:
     const uint32_t async_disk_hit_budget_{
         shader_async::disk_hit_budget(NWII_CACHED_GETENV("NWIIU_SHADER_ASYNC_DISK_HIT"))};
     shader_async::SwapBudget async_disk_hit_swap_;
+    // nxshcache NWIIU_SHADER_DISK_MEMO (default on, =0 off): render-thread memo in front of the shader disk cache.
+    const bool disk_memo_on_{diskmemo::enabled_from(NWII_CACHED_GETENV("NWIIU_SHADER_DISK_MEMO"))};
+    diskmemo::Memo<LatteTranslation> disk_memo_;
+    diskmemo::Census disk_census_;
+    shcache::ThreadDiskReads disk_reads_base_{};
+    diskmemo::Stats disk_memo_base_{};
+    uint64_t disk_report_swap_{};
     std::unordered_map<uint64_t, SharedTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    // inltrans2 NWIIU_SHADER_ASYNC_DEDUPE: content -> (input, translation), own lock.
+    transdedupe::Table<OwnedShaderInput, LatteTranslation> translate_dedupe_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>
         ready_translations_;
@@ -11236,6 +17515,147 @@ private:
     // pmload NWIIU_RES_SCALE: scene targets at N x guest size (res_scale.h).
     resscale::Config res_cfg_{resscale::config_from_env(
         [](const char* name) { return std::getenv(name); })};
+    // NWIIU_RT_SCALE (rt_scale.h): per-target redefine rules (size + guest
+    // format + usage); a hit wins over the NWIIU_RES_SCALE size allowlist.
+    std::vector<rtscale::Rule> rt_rules_{[] {
+        auto rules = rtscale::parse_rules(std::getenv("NWIIU_RT_SCALE"));
+        rtscale::add_render_scale(rules, std::getenv("NWIIU_NX_RENDER_SCALE"));
+        if (const auto w = dynres::parse(std::getenv("NWIIU_NX_RENDER_SCALE")); w.on)
+            dynres::set_scene_rule(rules, dynres::Controller(w.min, w.max).scale());
+        return rules;
+    }()};
+    // nxscalectl: NWIIU_NX_RENDER_SCALE=auto controller and NWIIU_NX_UI_NATIVE (dynres.h).
+    dynres::Word dres_word_{dynres::parse(std::getenv("NWIIU_NX_RENDER_SCALE"))};
+    dynres::Controller dres_{dres_word_.min, dres_word_.max};
+    bool ui_native_on_{[on = dynres::parse(std::getenv("NWIIU_NX_RENDER_SCALE")).on] {
+        const char* v = std::getenv("NWIIU_NX_UI_NATIVE");
+        return v != nullptr ? v[0] == '1' : on;
+    }()};
+    dynres::UiNative ui_;
+    bool dres_primed_{false};
+    uint64_t dres_busy_ns_{0}, dres_main_ns_{0}, dres_wall_ns_{0}, dres_swaps_{0}, dres_retargets_{0};
+
+    static bool scene_sized(uint32_t w, uint32_t h) { return w == 1280 && h == 720; }
+
+    // Re-creates one colour target at factor k, keeping its picture (filtered stretch).
+    void retarget_color(WiiUGpu::Texture& t, rtscale::Result k) {
+        if (t.scale == k.up && t.down == k.down) return;
+        auto next = gpu_->create_target(t.width, t.height, {}, t.format, k.up, k.down);
+        gpu_->blit_stretch(t, next);
+        ui_.rekey(t.handle, next.handle);
+        gpu_->release(t);
+        t = next;
+        ++dres_retargets_;  // moves pkt_tex_epoch: cached Texture copies are dropped
+    }
+
+    // The notch moved: every scene-sized target follows. Only at a swap.
+    void dynres_apply() {
+        const auto t0 = std::chrono::steady_clock::now();
+        dynres::set_scene_rule(rt_rules_, dres_.scale());
+        gpu_->flush();
+        for (auto& [key, t] : gpu_targets_) {
+            if (!scene_sized(t.width, t.height) || ui_.is_native(t.handle)) continue;
+            retarget_color(t, rts(t.width, t.height, std::get<3>(key), rtscale::Usage::color));
+        }
+        for (auto& [key, entry] : depth_targets_) {
+            const uint32_t w = std::get<1>(key), h = std::get<2>(key);
+            if (!scene_sized(w, h)) continue;
+            const auto k = rts(w, h, std::get<3>(std::get<0>(key)), rtscale::Usage::depth);
+            if (entry.texture.scale == k.up && entry.texture.down == k.down) continue;
+            auto next = gpu_->create_depth_target(w, h, k.up, k.down);
+            gpu_->release(entry.texture);  // depth is cleared by the next frame before use
+            entry.texture = next;
+            if (!entry.pending.pending()) entry.pending = fresh_depth_clear();
+            ++entry.writes;
+            ++dres_retargets_;
+        }
+        const auto drop = [&](auto& map, auto scene) {
+            for (auto it = map.begin(); it != map.end();) {
+                if (scene(*it)) {
+                    gpu_->release(it->second);
+                    it = map.erase(it);
+                    ++dres_retargets_;
+                } else {
+                    ++it;
+                }
+            }
+        };
+        drop(gpu_sample_copies_, [](const auto& e) { return scene_sized(e.second.width, e.second.height); });
+        drop(depth_snapshots_, [](const auto& e) { return scene_sized(e.second.width, e.second.height); });
+        drop(mrt_placeholders_, [](const auto& e) { return scene_sized(std::get<0>(e.first), std::get<1>(e.first)); });
+        drop(depth_only_placeholders_,
+             [](const auto& e) { return scene_sized(std::get<0>(e.first), std::get<1>(e.first)); });
+        for (auto it = layered_targets_.begin(); it != layered_targets_.end();) {
+            if (scene_sized(it->second.texture.width, it->second.texture.height)) {
+                gpu_->release(it->second.texture);
+                it = layered_targets_.erase(it);
+                ++dres_retargets_;
+            } else {
+                ++it;
+            }
+        }
+        std::fprintf(stderr, "dynres: step swap=%llu scale=%.3f busy%%=%.1f main_ms=%.1f hitch_ms=%.1f\n",
+                     static_cast<unsigned long long>(swap_count_), dres_.scale(), dres_.busy_pct(), dres_.main_ms(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
+
+    // One presented frame: feed the controller.
+    void dynres_swap() {
+        if (!dres_word_.on || !gpu_) return;
+        const auto busy_fn = dynres::busy_source().load(std::memory_order_relaxed);
+        const uint64_t busy = busy_fn != nullptr ? busy_fn() : 0;
+        const uint64_t main = dynres::main_cpu_ns().load(std::memory_order_relaxed);
+        const uint64_t wall = framecost::now_ns();
+        if (dres_primed_) {
+            dynres::Sample s;
+            s.wall_ms = double(wall - dres_wall_ns_) / 1e6;
+            s.gpu_ms = double(busy - dres_busy_ns_) / 1e6;
+            s.main_ms = main >= dres_main_ns_ ? double(main - dres_main_ns_) / 1e6 : 0.0;
+            const uint32_t iv = dynres::intervals().load(std::memory_order_relaxed);
+            s.interval_now = iv & 0xFF;
+            s.interval_base = (iv >> 8) & 0xFF;
+            if (dres_.on_swap(s)) dynres_apply();
+        }
+        dres_primed_ = true;
+        dres_busy_ns_ = busy;
+        dres_main_ns_ = main;
+        dres_wall_ns_ = wall;
+        if (++dres_swaps_ % 300 == 0) {
+            std::fprintf(stderr, "dynres: swap=%llu scale=%.3f busy%%=%.1f main_ms=%.1f steps=%llu retargets=%llu\n",
+                         static_cast<unsigned long long>(swap_count_), dres_.scale(), dres_.busy_pct(),
+                         dres_.main_ms(), static_cast<unsigned long long>(dres_.steps()),
+                         static_cast<unsigned long long>(dres_retargets_));
+        }
+    }
+
+    // UI at native: at each TV scan copy of a GPU target.
+    void ui_native_scan(const TargetKey& key, WiiUGpu::Texture& t) {
+        if (!scene_sized(t.width, t.height)) return;
+        const auto change = ui_.on_scan(t.handle);
+        if (change == dynres::UiNative::Change::none) return;
+        const bool native = change == dynres::UiNative::Change::native;
+        gpu_->flush();
+        retarget_color(t, native ? rtscale::Result{1, 1}
+                                 : rts(t.width, t.height, std::get<3>(key), rtscale::Usage::color));
+        std::fprintf(stderr, "dynres-ui: scan buffer %08X %ux%u -> %s\n", std::get<0>(key), t.width, t.height,
+                     native ? "native (no scaled depth, no size-bound copy)" : "scaled (scene depth or copy)");
+    }
+    rtscale::Result rts(uint32_t w, uint32_t h, int64_t fmt, rtscale::Usage usage) const {
+        if (!rt_rules_.empty()) {
+            const auto r = rtscale::match(rt_rules_, w, h, fmt, usage);
+            if (r.changed()) {
+                static std::set<std::tuple<uint32_t, uint32_t, int64_t, int>> seen;
+                if (seen.insert({w, h, fmt, static_cast<int>(usage)}).second) {
+                    std::fprintf(stderr, "RT-SCALE target %ux%u fmt %lld %s -> up %u down %u\n",
+                                 w, h, static_cast<long long>(fmt),
+                                 usage == rtscale::Usage::depth ? "depth" : "color",
+                                 r.up, r.down);
+                }
+                return r;
+            }
+        }
+        return {rs(w, h), 1};
+    }
     uint32_t rs(uint32_t w, uint32_t h) const {
         const uint32_t k = resscale::scale_for(res_cfg_, w, h);
         if (res_cfg_.on()) {
@@ -11462,7 +17882,7 @@ private:
     // metalfx::gpu_input_eligible). nullptr = not taken (caller reads back).
     SDL_Texture* present_upscale_gpu(const WiiUGpu::Texture& source, uint32_t in_w,
                                      uint32_t in_h, uint32_t up, ScanTransfer xfer) {
-        if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ ||
+        if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ || source.down > 1 ||
             (xfer != ScanTransfer::none && xfer != ScanTransfer::encode)) {
             return nullptr;
         }
@@ -11509,10 +17929,31 @@ private:
         pixels = resscale::upsample_nearest(pixels.data(), in_w, in_h, 4, up);
         return nullptr;
     }
+    // yoshiseam NWIIU_PRESENT_HOLD
+    presenthold::Gate hold_gate_{presenthold::config_from_env(
+        [](const char* name) { return std::getenv(name); })};
+    uint64_t hold_skipped_base_{};
+    bool present_hold_shown_{};
+    framespike::Log spike_log_;
+    std::chrono::steady_clock::time_point spike_last_{};
+    uint64_t spike_holds_{};
+    // yoshitrans NWIIU_LOAD_BLOCK
+    loadblock::Window load_block_{loadblock::config_from_env(
+        [](const char* k) { return std::getenv(k); })};
+    uint64_t load_block_inline_{};
+    uint64_t load_block_async_{};      // inltrans: window misses sent to the pool
+    inlinewhy::Counts inline_why_;     // inltrans NWIIU_SHADER_INLINE_WHY
+    uint64_t load_block_opens_base_{};
+    bool load_block_logged_active_{};
+    uint64_t hold_on_swap_{}, hold_on_ms_{}, hold_built_base_{}, hold_leaked_{};
     // pmload NWIIU_LOAD_OVERLAY
     loadscreen::Detector load_det_{loadscreen::config_from_env(
         [](const char* name) { return std::getenv(name); })};
     uint32_t load_fallback_draws_{};
+    uint32_t load_draws_{};               // nxslow boot gate
+    uint64_t load_last_present_ms_{};     // last swap/card present (boot idle redraw)
+    uint64_t load_boot_since_ms_{};
+    uint64_t load_boot_idle_frames_{};
     bool load_tv_copied_{};
     bool load_was_shown_{};
     uint64_t load_async_skipped_base_{};
@@ -11538,6 +17979,7 @@ private:
     }
 
     void begin_progress_frame() {
+        loadblock::card_in_frame_flag().store(true, std::memory_order_relaxed);  // prewarm / boot card frame
         int w = 0, h = 0;
         if ((shared_renderer_ && !SDL_GetRenderOutputSize(renderer_, &w, &h)) ||
             !begin_window_frame(w, h)) {
@@ -11545,6 +17987,11 @@ private:
         }
     }
     bool scan_direct_{};
+    // pmbest7: GPU sRGB encode words for the direct scan copy (scan_async.h scan_gpu_encode_allowed)
+    bool scan_direct_rgb10_on_{prep_gate("NWIIU_SCAN_DIRECT_RGB10")};
+    bool scan_direct_float_on_{prep_gate("NWIIU_SCAN_DIRECT_FLOAT")};
+    uint32_t scan_direct_declines_logged_{};
+    uint32_t scan_direct_declined_mask_{};
     bool scan_timing_{scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_TIMING"))};
     struct ScanCost {
         uint64_t copy_ns{}, acquire_ns{}, submit_ns{}, fence_ns{}, present_ns{};
@@ -11583,6 +18030,7 @@ private:
     std::set<std::string> dumped_;
     SdlEventPump event_pump_;
     uint64_t swap_count_{};
+    std::atomic<uint64_t> guest_swaps_pub_{0};  // best5: = swap_count_, for other threads (Switch splash)
     native_movie::FrameClassifier movie_cls_;
     std::vector<uint32_t> movie_sampled_;
     std::optional<uint32_t> movie_present_;
@@ -11608,8 +18056,18 @@ private:
     std::map<SDL_Texture*, std::array<float, 4>> pending_clears_;
     // pmrender: NWIIU_RASTER_STATE=1 (default off) - depth + raster state.
     bool raster_on_{raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))};
-    std::map<DepthMapKey, DepthEntry> depth_targets_;
-    std::map<TargetKey, DepthClear> pending_depth_clears_;
+    // yoshicolour NWIIU_SPECIAL_STATE=1 (runtime/special_state.h); off = legacy.
+    bool special_state_on_{envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_STATE"))};
+    specialstate::Census special_census_;
+    // seamfable NWIIU_SPECIAL_WINDOW=1: state-0 window-space rects (needs NWIIU_SPECIAL_STATE).
+    bool special_window_on_{special_state_on_ && envparse::flag(NWII_CACHED_GETENV("NWIIU_SPECIAL_WINDOW"))};
+    uint64_t special_window_done_{}, special_window_refused_{};
+    unsigned special_window_logged_[2]{};
+    uint64_t special_clears_{}, special_unaliased_{}, special_targets_cleared_{}, special_created_{};
+    unsigned special_logged_{}, special_noop_logged_{};
+    std::unique_ptr<Gx2State> special_unalias_;
+    HintedMap<drawpkt::CountedMap<std::map<DepthMapKey, DepthEntry, KeyLess>>> depth_targets_;  // nxdrawpkt: counts inserts
+    std::map<TargetKey, DepthClear, KeyLess> pending_depth_clears_;
     struct RasterTrace {
         uint64_t draws{}, depth{}, test{}, write{}, stencil{}, cull{},
             mask_partial{}, half_z{}, viewport{}, scissor{}, clears{};
@@ -11638,7 +18096,10 @@ private:
     prepdraw::Table<PrepRecord> prep_draw_;
     std::vector<drawprep::StreamKey> prep_keys_;
     std::unordered_map<uint64_t, uint8_t> prep_stale_counts_;
+    uint64_t rbound_stale_resets_{};  // nxrendergrow (verify: would-be resets)
     std::unordered_set<uint64_t> prep_blacklist_;
+    uint64_t prep_blacklist_epoch_{};  // nxdrawpkt slot 3: moves on every blacklist insert / clear
+    uint64_t prep_serial_{};           // nxdrawpkt slot 3: PrepRecord::serial source
     size_t prep_draw_bytes_{};
     size_t prep_draw_budget_{[] {
         const char* v = NWII_CACHED_GETENV("NWIIU_PREP_DRAW_MB");
@@ -11646,6 +18107,145 @@ private:
         return static_cast<size_t>(mb == 0 ? 64 : mb) << 20;
     }()};
     std::vector<uint8_t> prep_draw_index_copy_;
+    // nucp S1 NWIIU_PREP_INDEX_MEMO=1|verify: index digest once per swap.
+    prepdraw::MemoMode index_memo_mode_{
+        prepdraw::parse_memo_mode(NWII_CACHED_GETENV("NWIIU_PREP_INDEX_MEMO"))};
+    prepdraw::IndexMemo index_memo_;
+    // nucp S1 NWIIU_UNIFORM_DIRECT=1|verify: reused per-stage uniform images.
+    unidirect::Mode uniform_direct_mode_{
+        unidirect::parse_mode(NWII_CACHED_GETENV("NWIIU_UNIFORM_DIRECT"))};
+    std::vector<uint32_t> uni_scratch_vs_, uni_scratch_ps_;
+    // nxublock NWIIU_NX_UBLOCK_BIND=profile|verify (ublock_bind.h): step-0 counters + CPU slot model; null = off.
+    struct UblockState {
+        ublock::Mode mode{};
+        ublock::Census census;
+        std::unique_ptr<ublock::Mirror> mirror;  // verify only (CPU model)
+        std::vector<ublock::Use> uses;
+        std::vector<uint8_t> raw;
+        bool test_stale{};  // negative control: the mirror never sees a key change
+        // step 1 (=1): GPU-backed slots, bound by the stream path (WiiUGpu::set_ublock_binds)
+        bool bind_verify{};   // NWIIU_NX_UBLOCK_VERIFY=1: compare every referenced vector with the bound GPU copy
+        bool test_nozero{};   // negative control: slot tails past the block are not zero
+        uint64_t retire_swaps{4};
+        std::unique_ptr<ublock::ChunkBacking> backing;
+        std::unique_ptr<ublock::Mirror> bind_mirror;
+        uint64_t zero_gpu{};
+        uint8_t* zero_cpu{};
+        bool bind_broken{};  // no GPU memory at all: every block binds the zero slot (counted as fail)
+        std::array<std::vector<ublock::UBind>, 2> binds;
+        std::vector<uint32_t> packed;  // verify: the packed image of a bound stage
+    };
+    std::unique_ptr<UblockState> ublock_{[]() -> std::unique_ptr<UblockState> {
+        const ublock::Mode word = ublock::parse_mode(std::getenv("NWIIU_NX_UBLOCK_BIND"));
+        // step 1: "1" runs the bind path when the backend, the stream path and the read rules allow it (the
+        // translator asks the same question: ublock_glsl.h bind_requested); otherwise it runs as profile
+        const char* refusal = word != ublock::Mode::On ? nullptr
+                              : !WiiUGpu::ublock_range_api() ? "no range-binding backend in this build"
+                                                             : ublock::bind_refusal();
+        const ublock::Mode mode = word == ublock::Mode::On && refusal != nullptr ? ublock::Mode::Profile : word;
+        if (mode == ublock::Mode::Off) return nullptr;
+        auto u = std::make_unique<UblockState>();
+        u->mode = mode;
+        if (mode == ublock::Mode::Verify) u->mirror = std::make_unique<ublock::Mirror>();
+        const auto flag = [](const char* name) {
+            const char* v = std::getenv(name);
+            return v != nullptr && v[0] == '1';
+        };
+        u->test_stale = flag("NWIIU_NX_UBLOCK_TEST_STALE");
+        u->bind_verify = mode == ublock::Mode::On && flag("NWIIU_NX_UBLOCK_VERIFY");
+        u->test_nozero = flag("NWIIU_NX_UBLOCK_TEST_NOZERO");
+        if (const char* r = std::getenv("NWIIU_NX_UBLOCK_RETIRE"); r != nullptr && r[0] >= '2' && r[0] <= '9')
+            u->retire_swaps = static_cast<uint64_t>(r[0] - '0');
+        ublock::push_counters().on.store(true, std::memory_order_relaxed);
+        if (mode == ublock::Mode::On)
+            std::fprintf(stderr, "nxublock: mode=1 bind path (blocks at bindings 1..%u, slots retire after %llu swaps%s)\n",
+                         ublock::kMaxBlocksPerStage, static_cast<unsigned long long>(u->retire_swaps),
+                         u->bind_verify ? ", verify every referenced vector" : "");
+        else
+            std::fprintf(stderr, "nxublock: mode=%s%s%s%s bindings/stage=%u max_blocks=%u (counters%s, no behaviour change)\n",
+                         ublock::mode_name(mode), refusal ? " (word 1 refused: " : "", refusal ? refusal : "",
+                         refusal ? ")" : "", ublock::kDkUniformBindings, ublock::kMaxBlocksPerStage,
+                         mode == ublock::Mode::Verify ? " + slot model compare" : "");
+        return u;
+    }()};
+    // nxzfill NWIIU_NX_ZFILL_SKIP=1: what of each scratch image is already zero.
+    unidirect::ZeroTails uni_zero_vs_, uni_zero_ps_;
+    unidirect::ZeroTails* uni_zero_cur_vs_ = &uni_zero_vs_;  // nxL1A: this draw's vertex ZeroTails
+    const bool zfill_skip_{[] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_NX_ZFILL_SKIP");
+        return v != nullptr && v[0] == '1';
+    }()};
+    uint64_t uni_verify_draws_{}, uni_verify_bad_{};
+    // nxregspan NWIIU_NX_UNIFORM_REGSPAN=profile|verify|1 (uniform_regspan.h). verify / 1 need the direct images,
+    // the stream batch path and the zero ring; otherwise the word is refused (boot line) and runs as profile.
+    const regspan::Mode regspan_mode_{[] {
+        const regspan::Mode word = regspan::parse_mode(std::getenv("NWIIU_NX_UNIFORM_REGSPAN"));
+        if (word == regspan::Mode::Off) return word;
+        const char* refused = word == regspan::Mode::Profile
+                                  ? nullptr
+                                  : regspan::refusal(unidirect::parse_mode(std::getenv("NWIIU_UNIFORM_DIRECT")) ==
+                                                         unidirect::Mode::On,
+                                                     gpu_batch_mode());
+        std::fprintf(stderr, "nxregspan: mode=%s%s%s%s\n", regspan::mode_name(refused ? regspan::Mode::Profile : word),
+                     refused ? " (word refused: " : "", refused ? refused : "", refused ? ")" : "");
+        return refused ? regspan::Mode::Profile : word;
+    }()};
+    const bool regspan_fault_{regspan::env_is("NWIIU_NX_UNIFORM_REGSPAN_FAULT", "short")};
+    // nxdrawdirect NWIIU_NX_DD_USED (draw_direct.h; Switch only, off elsewhere)
+    bool dx_used_on_{[] {
+        const auto& w = drawdirect::words();
+        if (w.any() || w.umbrella) std::fprintf(stderr, "%s\n", drawdirect::boot_line(w).c_str());
+        return w.used;
+    }()};
+    drawdirect::Memo dx_memo_;
+    // nxlive49 (runtime/live_words.h): render-domain live words, re-read at a swap after a SET (render thread).
+    livew::Watch live_watch_;
+    void live_apply() {
+        const livew::Registry& r = livew::registry();
+        const auto cm = drawcull::parse_mode(r.value("NWIIU_NX_DRAW_CULL").c_str());
+        if (cm != cull_mode_) {  // memo / last-slice pointers may be stale from before: start over
+            cull_keymemo_.clear();
+            cull_last_t_ = nullptr;
+            cull_last_ = nullptr;
+            cull_mode_ = cm;
+        }
+        const auto tm = drawdeltatex::parse(r.value("NWIIU_NX_DRAW_DELTA_TEX").c_str());
+        if (tm != dtex_mode_) {
+            dtex_mode_ = tm;
+            if (tm == drawdeltatex::Mode::off) dtex_.reset();
+            else if (!dtex_) dtex_ = std::make_unique<drawdeltatex::State<PktTex>>(0u);
+            else dtex_->reset();
+        }
+        bool used = false;
+#if defined(__SWITCH__)
+        const std::string u = r.value("NWIIU_NX_DD_USED");
+        used = drawdirect::parse(std::getenv("NWIIU_NX_DRAW_DIRECT"), u.empty() ? nullptr : u.c_str(), nullptr, nullptr).used;
+#endif
+        if (used != dx_used_on_) {
+            dx_used_on_ = used;
+            uni_zero_vs_.reset();  // what is known zero in the scratch images: forget, the next assembly rewrites
+            uni_zero_ps_.reset();
+        }
+        std::fprintf(stderr, "nxlive: render words swap=%llu draw_cull=%s draw_delta_tex=%d dd_used=%d\n",
+                     static_cast<unsigned long long>(swap_count_), drawcull::mode_name(cull_mode_), int(dtex_mode_),
+                     dx_used_on_ ? 1 : 0);
+    }
+    drawdirect::Stats dx_stats_;
+    regspan::Census regspan_census_;
+    std::vector<uint32_t> regspan_ref_;
+    // nucp S1 NWIIU_DRAW_SCRATCH=1: gpu_draw's per-draw vectors reused.
+    bool draw_scratch_on_{[] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_SCRATCH");
+        return (v != nullptr && v[0] == '1') || nxmalloc::on();  // nxmalloc NWIIU_NX_MALLOC=1 implies it
+    }()};
+    struct DrawScratch {
+        std::vector<WiiUGpu::VertexStream> streams;
+        std::vector<uint32_t> indices;
+        std::vector<SampleTag> sample_tags;
+        std::vector<WiiUGpu::Texture> vertex_sampled, sampled, mrt_targets;
+        std::vector<SDL_GPUSampler*> ps_samplers;
+    } draw_scratch_;
+    std::vector<uint8_t> live_use_instance_;  // nxmalloc NWIIU_NX_MALLOC=1: live_use_publish's instance flags
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||
@@ -11662,8 +18262,8 @@ private:
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WiiUGpu::Texture>
         depth_only_placeholders_;  // wwhd4 NWIIU_DEPTH_ONLY_PASS
     uint64_t depth_only_passes_{};
-    std::map<DepthMapKey, WiiUGpu::Texture> depth_snapshots_;
-    std::map<TargetKey, DepthArrayEntry> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
+    std::map<DepthMapKey, WiiUGpu::Texture, KeyLess> depth_snapshots_;
+    std::map<TargetKey, DepthArrayEntry, KeyLess> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
     uint64_t depth_array_copies_{};
     uint32_t depth_array_logs_{};
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;

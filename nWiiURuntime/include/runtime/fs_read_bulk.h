@@ -11,6 +11,7 @@
 // memory without an arena, a memory trace env, or a range that would fault
 // takes the byte loop (same partial write and fault as before).
 
+#include "runtime/write_gen.h"
 #include "runtime/memory.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ inline void copy_to_guest(GuestMemory& memory, uint32_t dest, const uint8_t* dat
     for (size_t i = 0; i < n; ++i) {
         memory.write8(dest + static_cast<uint32_t>(i), data[i], pc);
     }
+    wgen::note_write(dest, n, wgen::kSrcFs);  // nxgen: the byte loop is not a bulk writer
 }
 
 // Reads up to `total` bytes from the stream's current position in chunks of
@@ -76,6 +78,41 @@ uint64_t read_stream(std::istream& in, uint64_t total, size_t chunk, Sink&& sink
         if (read != amount) break;
     }
     return transferred;
+}
+
+// nxmembudget NWIIU_FS_READ_DIRECT=1 (default off): with a guest arena (Mac, the Switch memory window) the stream
+// reads straight into the guest destination: no host bounce buffer, no second copy of the file bytes. Taken only
+// when the whole range validates as writable and bulk writes are allowed (no trace env, no watched pages); else
+// returns false and the caller runs the chunked path (same bytes, same partial write + fault as before). Same
+// short-read rule: stops at end of file, `transferred` = bytes read.
+inline int& direct_override() {
+    static int v = -1;
+    return v;
+}
+inline bool direct_on() {
+    if (direct_override() >= 0) return direct_override() == 1;
+    static const bool v = parse(std::getenv("NWIIU_FS_READ_DIRECT"));
+    return v;
+}
+inline std::atomic<uint64_t>& direct_reads() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
+inline bool read_direct(GuestMemory& memory, std::istream& in, uint32_t dest, uint64_t total, uint32_t pc,
+                        uint64_t& transferred) {
+    if (!direct_on() || total == 0 || total > (uint64_t{1} << 32) - dest || !memory.bulk_write_allowed()) return false;
+    uint8_t* p = nullptr;
+    try {
+        p = memory.checked_span(dest, static_cast<uint32_t>(total), pc, MemoryAccess::write);
+    } catch (const GuestFault&) {
+        return false;
+    }
+    if (p == nullptr) return false;
+    in.read(reinterpret_cast<char*>(p), static_cast<std::streamsize>(total));
+    transferred = static_cast<uint64_t>(in.gcount());
+    if (transferred != 0) memory.mark_written(dest, static_cast<uint32_t>(transferred));
+    direct_reads().fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 }  // namespace nwii::runtime::fsbulk

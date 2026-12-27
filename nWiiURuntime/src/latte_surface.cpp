@@ -175,12 +175,14 @@ struct AddrSurfaceInfo {
 // r600addrlib.cpp ComputeSurfaceInfo{Linear,MicroTiled,MacroTiled}, their
 // alignment helpers, and core addrlib.cpp PadDimensions/ComputeSurfaceThickness.
 // Restricted to the reached feature subset: one sample (numSamples 1), R7XX
-// config, no bank swap (only non-2B thin/thick modes are reached). Thick modes
+// config, no bank swap (only non-2B thin/thick modes are reached). Multisampled
+// surfaces (numSamples 2/4/8) are reached for thin 1D/2D level-0 only: the
+// sample count scales pitch/base alignment and the size. Thick modes
 // (1D/2D thick) use thickness 4 and pad the slice count to a multiple of it.
 AddrSurfaceInfo compute_addr_surface_info(uint32_t tile_mode, uint32_t bpp,
                                           uint32_t width, uint32_t height,
-                                          uint32_t num_slices) {
-    constexpr uint32_t num_samples = 1;
+                                          uint32_t num_slices,
+                                          uint32_t num_samples = 1) {
     const uint32_t thickness =
         (tile_mode == kTile1DThick || tile_mode == kTile2DThick) ? 4u : 1u;
     AddrSurfaceInfo info;
@@ -234,7 +236,7 @@ AddrSurfaceInfo compute_addr_surface_info(uint32_t tile_mode, uint32_t bpp,
     const uint32_t slices =
         (thickness > 1) ? pow2_align(num_slices, thickness) : num_slices;
     info.surf_size = static_cast<uint64_t>(info.height) * info.pitch * slices *
-                     bpp / 8u;
+                     bpp * num_samples / 8u;
     return info;
 }
 
@@ -256,7 +258,15 @@ std::optional<uint32_t> gx2_surface_format_bits(uint32_t format) {
 // implemented; anything else returns a structured unsupported result.
 LatteSurfaceComputeResult
 calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
-    if (surface.aa != 0) {
+    // GX2AAMode 1X/2X/4X/8X -> 1 << aa samples (Cemu GX2CalculateSurfaceInfo).
+    // Multisampled surfaces: single level, thin tiling, 2D (array) only.
+    const uint32_t num_samples = surface.aa <= 3 ? (1u << surface.aa) : 0u;
+    if (num_samples == 0 ||
+        (num_samples > 1 &&
+         (surface.mip_levels > 1 ||
+          (surface.dim != kDimTexture2D && surface.dim != kDimTexture2DArray) ||
+          (surface.tile_mode != kTileDefault && surface.tile_mode != kTile1DThin1 &&
+           surface.tile_mode != kTile2DThin1)))) {
         return surface_error(LatteSurfaceComputeErrorCode::unsupported_aa,
                              surface);
     }
@@ -316,7 +326,7 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
     bool tile_mode_changed = false;
     if (tile_mode == kTileDefault) {
         tile_mode = kTileLinearAligned;
-        if (surface.dim != kDimTexture1D || is_depth) {
+        if (surface.dim != kDimTexture1D || is_depth || num_samples > 1) {
             tile_mode = (surface.dim != kDimTexture3D || is_color)
                             ? kTile2DThin1
                             : kTile2DThick;
@@ -366,7 +376,7 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
         }
         if (level_tile_mode != kTileLinearSpecial) {
             return compute_addr_surface_info(level_tile_mode, bpp, width,
-                                             height, num_slices);
+                                             height, num_slices, num_samples);
         }
         AddrSurfaceInfo info;
         info.tile_mode = level_tile_mode;

@@ -274,6 +274,111 @@ void test_cross_page() {
     test::require(f1 == f2 && f1.faulted, "write crossing into read-only page faults the same");
 }
 
+// nxspeed span bits: a multi-byte access that crosses into the next page takes the inline path only while
+// both pages are fast. Touch order both ways, a partial re-map of the right page (span must drop), and a
+// read-only right page; every outcome must equal the legacy store.
+void test_span_bits() {
+    GuestMemory legacy(GmemMode::legacy);
+    GuestMemory fast(GmemMode::fast);
+    for (auto* m : {&legacy, &fast}) {
+        m->map(0x40000000, 0x3000, {true, true, false});
+        m->map(0x40003000, 0x1000, {true, false, false});
+        m->write8(0x40001000, 1, 0);  // right page first: the left page gets its span bit from the prev update
+        m->write8(0x40000000, 1, 0);
+        m->write8(0x40002000, 1, 0);
+    }
+    const auto same = [&](uint32_t a, const char* what) {
+        test::require(run([&] { return uint64_t{legacy.read32(a, 3)}; }) ==
+                          run([&] { return uint64_t{fast.read32(a, 3)}; }), what);
+        test::require(run([&] { return legacy.read64(a, 3); }) == run([&] { return fast.read64(a, 3); }), what);
+        test::require(run([&] { legacy.write32(a, 0xCAFEF00D, 4); return 0ull; }) ==
+                          run([&] { fast.write32(a, 0xCAFEF00D, 4); return 0ull; }), what);
+        test::require(run([&] { legacy.write64(a, 0x1122334455667788ull, 4); return 0ull; }) ==
+                          run([&] { fast.write64(a, 0x1122334455667788ull, 4); return 0ull; }), what);
+        test::require(run([&] { return uint64_t{legacy.read16(a + 1, 3)}; }) ==
+                          run([&] { return uint64_t{fast.read16(a + 1, 3)}; }), what);
+    };
+    for (uint32_t off = 0xFF8; off <= 0xFFF; ++off) {
+        same(0x40000000 + off, "span: RW|RW crossing");
+        same(0x40002000 + off, "span: RW|RO crossing");
+    }
+    // a page holding only part of a mapping is a slow page; the crossing from a fast left page must follow
+    for (auto* m : {&legacy, &fast}) {
+        m->map(0x40005000, 0x1000, {true, true, false});
+        m->map(0x40006000, 0x800, {true, true, false});
+        m->write8(0x40005000, 1, 0);
+        m->write8(0x40006000, 1, 0);
+    }
+    for (uint32_t off = 0xFF8; off <= 0xFFF; ++off) same(0x40005000 + off, "span: crossing into a partial page");
+    std::vector<uint8_t> a(0x4000), b(0x4000);
+    legacy.read_bytes(0x40000000, a, 0);
+    fast.read_bytes(0x40000000, b, 0);
+    test::require(a == b, "span: bytes identical");
+}
+
+// nxguest: the split accessors (load_hot/store_hot inline + one cold *_miss) that GCC builds route
+// read*/write* through must give the legacy accessors' result (value or fault) for every address and
+// width: run-end pages (span bit clear, second chance in the miss), page crossings into RW/RO/partial/
+// unmapped pages, read-only stores, and every store mode (legacy store = all-zero attribute table, so the
+// hot path always misses). Twin memories, one written through each path; bytes compared at the end.
+template <class T>
+void split_same(GuestMemory& a, GuestMemory& b, uint32_t address, uint64_t value, const char* what) {
+    test::require(run([&] { return uint64_t{a.read8(address, 7)}; }) ==
+                      run([&] { return uint64_t{b.template load_hot<uint8_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 2)
+        test::require(run([&] { return uint64_t{a.read16(address, 7)}; }) ==
+                          run([&] { return uint64_t{b.template load_hot<uint16_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 4)
+        test::require(run([&] { return uint64_t{a.read32(address, 7)}; }) ==
+                          run([&] { return uint64_t{b.template load_hot<uint32_t>(address, 7)}; }), what);
+    if constexpr (sizeof(T) == 8)
+        test::require(run([&] { return a.read64(address, 7); }) ==
+                          run([&] { return b.template load_hot<uint64_t>(address, 7); }), what);
+    const auto legacy_store = [&] {
+        if constexpr (sizeof(T) == 1) a.write8(address, static_cast<uint8_t>(value), 9);
+        else if constexpr (sizeof(T) == 2) a.write16(address, static_cast<uint16_t>(value), 9);
+        else if constexpr (sizeof(T) == 4) a.write32(address, static_cast<uint32_t>(value), 9);
+        else a.write64(address, value, 9);
+        return 0ull;
+    };
+    test::require(run(legacy_store) ==
+                      run([&] { b.template store_hot<T>(address, static_cast<T>(value), 9); return 0ull; }), what);
+}
+
+void test_split_hot_accessors() {
+    for (const GmemMode mode : {GmemMode::fast, GmemMode::arena, GmemMode::legacy}) {
+        GuestMemory a(mode), b(mode);
+        for (auto* m : {&a, &b}) {
+            m->map(0x50000000, 0x3000, {true, true, false});   // a run of 3 RW pages (last: no span bit)
+            m->map(0x50003000, 0x1000, {true, false, false});  // RO page after it
+            m->map(0x50005000, 0x1000, {true, true, false});
+            m->map(0x50006000, 0x800, {true, true, false});    // partial page
+            for (uint32_t page = 0x50000000; page < 0x50007000; page += 0x1000)
+                if (page != 0x50004000) try { m->write8(page, 1, 0); } catch (const GuestFault&) {}
+        }
+        uint64_t value = 0x0123456789ABCDEFull;
+        for (const uint32_t base : {0x50000000u, 0x50001000u, 0x50002000u, 0x50003000u, 0x50005000u, 0x50006000u}) {
+            for (uint32_t off = 0; off < 0x1000; off += (off < 8 || off > 0xFF0) ? 1 : 0x99) {
+                value = value * 6364136223846793005ull + 1442695040888963407ull;
+                split_same<uint8_t>(a, b, base + off, value, "split: 8-bit");
+                split_same<uint16_t>(a, b, base + off, value, "split: 16-bit");
+                split_same<uint32_t>(a, b, base + off, value, "split: 32-bit");
+                split_same<uint64_t>(a, b, base + off, value, "split: 64-bit");
+            }
+        }
+        for (const uint32_t address : {0x4FFFFFFCu, 0x50003FFEu, 0x50004000u, 0x50006FFCu, 0x50007000u})
+            split_same<uint32_t>(a, b, address, 0x55AA55AAu, "split: unmapped / crossing into unmapped");
+        std::vector<uint8_t> x(0x7000), y(0x7000);
+        for (uint32_t page = 0; page < 0x7000; page += 0x1000) {
+            if (page == 0x4000) continue;
+            const uint32_t size = page == 0x6000 ? 0x800 : 0x1000;
+            a.read_bytes(0x50000000 + page, std::span(x).subspan(page, size), 0);
+            b.read_bytes(0x50000000 + page, std::span(y).subspan(page, size), 0);
+        }
+        test::require(x == y, "split: bytes identical after the stores");
+    }
+}
+
 void test_trace_env_disables_bits() {
     setenv("NWIIU_FS_TRACE", "1", 1);
     GuestMemory traced(GmemMode::fast);
@@ -405,6 +510,70 @@ double bench(GmemMode mode, bool write, uint32_t size, uint32_t step) {
 }
 }  // namespace
 
+// nxguest: miss_class (bail diagnostics) and NWIIU_GMEM_READ_TOUCH (a slow read of an untouched mapped page
+// makes it fast; values unchanged, unmapped / unreadable pages still fault).
+void test_read_touch_and_miss_class() {
+    ::unsetenv("NWIIU_GMEM_READ_TOUCH");
+    GuestMemory plain(GmemMode::fast);
+    ::setenv("NWIIU_GMEM_READ_TOUCH", "1", 1);
+    GuestMemory touch(GmemMode::fast);
+    ::unsetenv("NWIIU_GMEM_READ_TOUCH");
+    for (auto* m : {&plain, &touch}) {
+        m->map(0x30000000, 0x2000, {true, true, false});
+        m->map(0x30002000, 0x1000, {false, false, false});  // no access
+        test::require(m->miss_class(0x30000000, 4, false) == 1, "untouched page");
+        test::require(m->miss_class(0x30000FFE, 4, false) == 4, "page crossing");
+        test::require(m->read32(0x30000010, 1) == 0, "untouched reads zero");
+        test::require(m->read32(0x30001010, 1) == 0, "untouched reads zero (2)");
+    }
+    test::require(plain.miss_class(0x30000010, 4, false) == 1, "reads do not touch without the word");
+    test::require(touch.miss_class(0x30000010, 4, false) == 0, "read-touched page pair takes the inline path");
+    test::require(touch.miss_class(0x30001010, 4, false) == 0 && touch.fast_span_ok<uint32_t>(0x30001010, false) &&
+                      !touch.fast_span_ok<uint32_t>(0x30001FFE, false),
+                  "last fast page: in-page accesses inline, crossing ones not");
+    test::require(touch.miss_class(0x30000010, 4, true) == 0, "read-touch sets the write bit of a writable page");
+    test::require(run([&] { return uint64_t{touch.read32(0x30002000, 1)}; }) ==
+                      run([&] { return uint64_t{plain.read32(0x30002000, 1)}; }), "no-access page still faults");
+    test::require(touch.miss_class(0x30002000, 4, false) == 1, "no-access page is not touched");
+    touch.write32(0x30000020, 0xAABBCCDD, 1);
+    test::require(touch.read32(0x30000020, 1) == 0xAABBCCDD, "values after read-touch");
+}
+
+// nxguest NWIIU_GMEM_MERGE_PAGES: a page completed by adjacent same-permission mappings becomes a full (fast) page;
+// mixed permissions or a gap keep it partial (slow path, exact faults).
+void test_merge_pages() {
+    ::unsetenv("NWIIU_GMEM_MERGE_PAGES");
+    GuestMemory plain(GmemMode::fast);
+    ::setenv("NWIIU_GMEM_MERGE_PAGES", "1", 1);
+    GuestMemory merge(GmemMode::fast);
+    ::unsetenv("NWIIU_GMEM_MERGE_PAGES");
+    for (auto* m : {&plain, &merge}) {
+        m->map(0x40000000, 0x800, {true, true, false});
+        m->map(0x40000800, 0x1800, {true, true, false});  // completes page 0x40000, half of 0x40001
+        m->map(0x40002000, 0x400, {true, true, false});
+        m->map(0x40002400, 0xC00, {true, false, false});   // page 0x40002: mixed permissions
+        m->map(0x40003000, 0x800, {true, true, false});    // page 0x40003: gap after 0x800
+        m->write32(0x40000100, 0x11223344, 1);
+        m->write32(0x40001100, 0x55667788, 1);
+        m->write32(0x40002100, 1, 1);
+        m->write32(0x40003100, 2, 1);
+    }
+    test::require(plain.miss_class(0x40000100, 4, false) == 2, "pieces stay partial without the word");
+    test::require(merge.bail_on() && !GuestMemory(GmemMode::legacy).bail_on(),
+                  "bail-miss bails only with the fast arena");
+    test::require(merge.miss_class(0x40000100, 4, false) == 0 && merge.miss_class(0x40000100, 4, true) == 0,
+                  "page completed by two same-permission mappings is fast");
+    test::require(merge.miss_class(0x40001100, 4, true) == 0, "mapping-interior page stays fast");
+    test::require(merge.miss_class(0x40002100, 4, true) == 2, "mixed permissions stay partial");
+    test::require(merge.miss_class(0x40003100, 4, false) == 2, "page with a gap stays partial");
+    test::require(merge.read32(0x40000100, 1) == 0x11223344 && merge.read32(0x40001100, 1) == 0x55667788,
+                  "values after merge");
+    test::require(run([&] { merge.write32(0x40002500, 3, 1); return uint64_t{0}; }) ==
+                      run([&] { plain.write32(0x40002500, 3, 1); return uint64_t{0}; }), "read-only piece still faults");
+    test::require(run([&] { return uint64_t{merge.read32(0x40003900, 1)}; }) ==
+                      run([&] { return uint64_t{plain.read32(0x40003900, 1)}; }), "gap still faults");
+}
+
 int main() {
     std::set_terminate([] {
         try { throw; } catch (const GuestFault& f) {
@@ -414,10 +583,14 @@ int main() {
     });
     test_untouched_and_first_write();
     test_cross_page();
+    test_span_bits();
+    test_split_hot_accessors();
     test_trace_env_disables_bits();
     test_fetch_permissions();
     test_atomics_patch_fetch_move();
     test_move_bytes();
+    test_read_touch_and_miss_class();
+    test_merge_pages();
     const uint32_t ops = 1000000;
     test_fuzz(GmemMode::fast, 1, ops);
     test_fuzz(GmemMode::fast, 2, ops);

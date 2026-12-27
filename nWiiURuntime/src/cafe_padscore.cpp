@@ -1,3 +1,4 @@
+#include "runtime/pad_read_stats.h"
 #include "runtime/cafe_padscore.h"
 
 #include "runtime/cafe_runtime.h"
@@ -207,6 +208,7 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "padscore", "KPADRead",
         [this](CPUContext& cpu, GuestMemory& memory) {
+            pad_stats::on_kpad();  // nxinput
             if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
                 cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], 0);
                 return HleAction::return_to_lr;
@@ -217,6 +219,7 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "padscore", "KPADReadEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
+            pad_stats::on_kpad();  // nxinput
             if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
                 cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
                 return HleAction::return_to_lr;

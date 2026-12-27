@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include <array>
 #include <cstdint>
 
@@ -30,6 +32,8 @@ inline constexpr uint32_t kSysNotAvailable = 0xFFFFFFFF;
 
 class CafeMisc {
 public:
+    // nustate (savestate.h).
+    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(state_); }
     CafeMisc() = default;
     CafeMisc(const CafeMisc&) = delete;
     CafeMisc& operator=(const CafeMisc&) = delete;

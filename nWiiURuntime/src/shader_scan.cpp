@@ -1,6 +1,10 @@
+#include "runtime/thread_cpu.h"
+#include "runtime/thread_role.h"
+#include "runtime/fs_replace.h"
 #include "runtime/shader_scan.h"
 #include "runtime/pipeline_list.h"
 
+#include "runtime/gfac.h"
 #include "runtime/gfd.h"
 #include "runtime/sharc.h"
 #include "runtime/lz.h"
@@ -79,7 +83,7 @@ bool write_text_atomic(const std::filesystem::path& p, const std::string& text) 
         out << text;
         if (!out) return false;
     }
-    std::filesystem::rename(tmp, p, ec);
+    ::nwii::runtime::fsx::replace(tmp, p, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;
@@ -110,7 +114,7 @@ void parallel_for(size_t count, unsigned threads, Fn&& fn) {
     };
     const unsigned n = std::max(1u, std::min<unsigned>(threads, 64));
     std::vector<std::thread> pool;
-    for (unsigned i = 1; i < n; ++i) pool.emplace_back(worker);
+    for (unsigned i = 1; i < n; ++i) pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); ::nwii::runtime::thrcensus::beat(true); });
     worker();
     for (auto& t : pool) t.join();
 }
@@ -214,6 +218,7 @@ ProfileResult parse_profile(std::string_view text) {
         else if (key == "compression") ok = parse_array(p.compression);
         else if (key == "extensions") ok = parse_array(p.extensions);
         else if (key == "sharc_extensions") ok = parse_array(p.sharc_extensions);
+        else if (key == "gfac_extensions") ok = parse_array(p.gfac_extensions);
         else if (key == "key_path") ok = parse_string(val, p.key_path);
         else if (key == "skip_streamout") {
             ok = val == "true" || val == "false";
@@ -255,7 +260,7 @@ ProfileResult load_profile(const std::filesystem::path& file) {
 std::string validate_profile(const Profile& p) {
     for (const auto& c : p.containers) {
         if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd" && c != "resource_gx2" &&
-            c != "sharcfb" && c != "sarc_gfd") {
+            c != "sharcfb" && c != "sarc_gfd" && c != "gfac") {
             return "unknown container kind '" + c + "'";
         }
     }
@@ -267,7 +272,7 @@ std::string validate_profile(const Profile& p) {
     if (p.key_path != "pm4_dl" && p.key_path != "gx2_struct") {
         return "unknown key_path '" + p.key_path + "'";
     }
-    if (p.key_path == "gx2_struct" && contains(p.containers, "nw4f_bfsha")) {
+    if (p.key_path == "gx2_struct" && (contains(p.containers, "nw4f_bfsha") || contains(p.containers, "gfac"))) {
         return "key_path gx2_struct does not match container nw4f_bfsha (display-list titles use pm4_dl)";
     }
     if (p.containers.empty()) {
@@ -351,9 +356,15 @@ std::string Report::text() const {
         o << "sarc_gfd files=" << sarc_gfd_files << " payloads=" << sarc_gfd_payloads
           << " shaders=" << sarc_gfd_shaders << "\n";
     }
+    if (gfac_files != 0 || gfac_failed != 0) {
+        o << "gfac files=" << gfac_files << " failed=" << gfac_failed << " members=" << gfac_members
+          << " bytes=" << gfac_bytes << " fsha=" << gfac_fsha << " gfd_members=" << gfac_gfd_members
+          << " gfd_shaders=" << gfac_gfd_shaders << "\n";
+    }
     o << "stages vs=" << vs_stages << " ps=" << ps_stages << " other=" << other_stages
       << " unique_vs=" << unique_vs << " unique_ps=" << unique_ps
-      << " programs=" << programs << "\n";
+      << " programs=" << programs << " vs_programs=" << vs_programs.size()
+      << " ps_programs=" << ps_programs.size() << "\n";
     o << "streamout archives=" << streamout_archives << " skipped_vs=" << streamout_skipped << "\n";
     o << "ps translated=" << ps_translated << " cached=" << ps_cached << "\n";
     o << "vs translated=" << vs_translated << " cached=" << vs_cached
@@ -368,7 +379,9 @@ std::string Report::text() const {
     }
     if (verify_blobs != 0) {
         o << "verify blobs=" << verify_blobs << " pair_hit=" << verify_pair_hit
-          << " vs_stage_hit=" << verify_vs_hit << " ps_stage_hit=" << verify_ps_hit << "\n";
+          << " vs_stage_hit=" << verify_vs_hit << " ps_stage_hit=" << verify_ps_hit
+          << " vs_programs=" << verify_vs_programs_hit << "/" << verify_vs_programs
+          << " ps_programs=" << verify_ps_programs_hit << "/" << verify_ps_programs << "\n";
         for (const auto& m : verify_misses) o << "  verify miss " << m << "\n";
     }
     o << "failures=" << failures.size() << "\n";
@@ -462,6 +475,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                                                     ? std::vector<std::string>{"sharcfb", "sarc", "szs", "pack"}
                                                     : opt.profile.sharc_extensions;
     std::set<std::filesystem::path> sharc_set, gfd_set;  // sharcfb files; files the gfd finder reads
+    const bool want_gfac = contains(opt.profile.containers, "gfac");
+    const std::vector<std::string> gfac_exts =
+        opt.profile.gfac_extensions.empty() ? std::vector<std::string>{"gfa"} : opt.profile.gfac_extensions;
+    std::vector<std::filesystem::path> gfac_files;
     // One pass body for both sources: `path` is the real file or the archive-relative virtual one.
     const auto visit = [&](const std::filesystem::path& path) {
         const std::string name = path.filename().string();
@@ -472,6 +489,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
         const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
         if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(path);
+        if (want_gfac) {
+            // GFAC carries its own framing (GFCP): no lz / gzip wrapper, no compression gate
+            const auto dot = name.rfind('.');
+            if (dot != std::string::npos && contains(gfac_exts, name.substr(dot + 1))) gfac_files.push_back(path);
+        }
         if (want_sharc || want_sarc_gfd) {
             // SHARCFB / Yaz0 / SARC carry their own framing: no lz / gzip wrapper, no compression gate
             const auto dot = name.rfind('.');
@@ -549,7 +571,97 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         if (opt.progress_total != nullptr && total != 0) opt.progress_total->fetch_add(total);
         if (opt.progress_done != nullptr && done != 0) opt.progress_done->fetch_add(done);
     };
-    progress_add(0, files.size() + gfd_files.size());
+    std::sort(gfac_files.begin(), gfac_files.end());
+    progress_add(0, files.size() + gfd_files.size() + gfac_files.size());
+
+    // ---- gfac container: decode every archive once (in parallel) and keep only the shader containers its
+    // members embed: FSHA archives (exact declared size, e.g. inside a BFRES) for the nw4f_bfsha path and the
+    // Gfx2 shaders of members holding GFD streams (gsh, effect ptcl) for the gfd path. The decoded image is
+    // dropped per archive, so memory stays at one image per thread.
+    struct GfacFsha {
+        std::string name;  // "<archive>:<member>@<offset hex>"
+        std::vector<uint8_t> bytes;
+    };
+    struct GfacGfd {
+        std::string name;  // "<archive>:<member>"
+        std::vector<gfd::Shader> shaders;
+        shcache::ShaderKey key;
+    };
+    struct GfacFile {
+        std::string name;
+        std::string error;  // non-empty = failed
+        size_t members = 0;
+        uint64_t bytes = 0;
+        std::vector<GfacFsha> fsha;
+        std::vector<GfacGfd> gfd;
+    };
+    std::vector<GfacFile> gfac_found(gfac_files.size());
+    parallel_for(gfac_files.size(), opt.threads, [&](size_t i) {
+        auto& g = gfac_found[i];
+        const auto& f = gfac_files[i];
+        g.name = f.filename().string();
+        std::vector<uint8_t> raw;
+        if (!read_source(opt, f, raw)) {
+            g.error = "cannot read file";
+            return;
+        }
+        auto parsed = gfac::parse(raw);
+        raw.clear();
+        raw.shrink_to_fit();
+        if (!parsed.archive) {
+            g.error = parsed.error.empty() ? "GFAC parse failed" : parsed.error;
+            return;
+        }
+        const auto& a = *parsed.archive;
+        g.members = a.members.size();
+        g.bytes = a.data.size();
+        for (size_t mi = 0; mi < a.members.size(); ++mi) {
+            const auto& m = a.members[mi];
+            const auto bytes = gfac::member_bytes(a, m);
+            if (bytes.size() < 4) continue;
+            const std::string mname = g.name + ":" + (m.name.empty() ? "#" + std::to_string(mi) : m.name);
+            for (size_t q = 0; q + 0x10 <= bytes.size();) {
+                if (bytes[q] != 'F' || bytes[q + 1] != 'S' || bytes[q + 2] != 'H' || bytes[q + 3] != 'A') {
+                    ++q;
+                    continue;
+                }
+                const size_t size = (static_cast<size_t>(bytes[q + 0xC]) << 24) |
+                                    (static_cast<size_t>(bytes[q + 0xD]) << 16) |
+                                    (static_cast<size_t>(bytes[q + 0xE]) << 8) | bytes[q + 0xF];
+                // an FSHA shader archive: major version 3 + big-endian BOM (BFRES v3 shape animations
+                // reuse the "FSHA" magic with a different header, so the magic alone is not enough)
+                if (size < 0x10 || size > bytes.size() - q || bytes[q + 4] != 3 || bytes[q + 8] != 0xFE ||
+                    bytes[q + 9] != 0xFF) {
+                    ++q;
+                    continue;
+                }
+                char at[16];
+                std::snprintf(at, sizeof at, "@%zx", q);
+                g.fsha.push_back({mname + at, std::vector<uint8_t>(bytes.begin() + static_cast<std::ptrdiff_t>(q),
+                                                                   bytes.begin() + static_cast<std::ptrdiff_t>(q + size))});
+                q += size;
+            }
+            static constexpr uint8_t kGfx2[4] = {'G', 'f', 'x', '2'};
+            if (std::search(bytes.begin(), bytes.end(), std::begin(kGfx2), std::end(kGfx2)) != bytes.end()) {
+                auto shaders = gfd::find_shaders(bytes);
+                if (!shaders.empty()) g.gfd.push_back({mname, std::move(shaders), bytes_key(bytes)});
+            }
+        }
+    });
+    for (const auto& g : gfac_found) {
+        if (!g.error.empty()) {
+            ++rep.gfac_failed;
+            ++rep.archives_failed;
+            rep.archive_errors.push_back(g.name + ": " + g.error);
+            continue;
+        }
+        ++rep.gfac_files;
+        rep.gfac_members += g.members;
+        rep.gfac_bytes += g.bytes;
+        rep.gfac_fsha += g.fsha.size();
+        rep.gfac_gfd_members += g.gfd.size();
+        for (const auto& m : g.gfd) rep.gfac_gfd_shaders += m.shaders.size();
+    }
 
     // ---- parse archives (dedupe by content)
     struct ArchiveInfo {
@@ -559,6 +671,22 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     };
     std::vector<ArchiveInfo> archives;
     std::map<shcache::ShaderKey, size_t> seen;
+    const auto add_archive = [&](const std::string& stem, const std::vector<uint8_t>& bytes) {
+        const auto key = bytes_key(bytes);
+        if (const auto it = seen.find(key); it != seen.end()) {
+            ++archives[it->second].sources;
+            ++rep.archives_duplicate;
+            return;
+        }
+        auto parsed = nw4f::parse_bfsha(bytes);
+        if (!parsed.archive) {
+            ++rep.archives_failed;
+            rep.archive_errors.push_back(stem + ": " + parsed.error);
+            return;
+        }
+        seen[key] = archives.size();
+        archives.push_back({stem, std::move(*parsed.archive), 1});
+    };
     for (const auto& f : files) {
         progress_add(1, 0);
         std::vector<uint8_t> bytes;
@@ -583,20 +711,14 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             }
             bytes = std::move(*d);
         }
-        const auto key = bytes_key(bytes);
-        if (const auto it = seen.find(key); it != seen.end()) {
-            ++archives[it->second].sources;
-            ++rep.archives_duplicate;
-            continue;
+        add_archive(stem, bytes);
+    }
+    for (auto& g : gfac_found) {
+        progress_add(1, 0);
+        for (auto& b : g.fsha) {
+            add_archive(b.name, b.bytes);
+            b.bytes = {};
         }
-        auto parsed = nw4f::parse_bfsha(bytes);
-        if (!parsed.archive) {
-            ++rep.archives_failed;
-            rep.archive_errors.push_back(stem + ": " + parsed.error);
-            continue;
-        }
-        seen[key] = archives.size();
-        archives.push_back({stem, std::move(*parsed.archive), 1});
     }
     rep.archives = archives.size();
 
@@ -683,6 +805,21 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 by_record.words[by_record.size_word] = record_size;
                 emit(std::move(by_record), record_size, false);
             }
+            if (!st.dl_words_overrun.empty()) {  // older scans' (neighbour-merged) view of this stage: pure addition
+                const auto alt_decoded = pm4::decode_list(st.dl_words_overrun);
+                auto alt = vertex ? pm4::synth_vertex(alt_decoded) : pm4::synth_pixel(alt_decoded);
+                if (alt) {
+                    const uint32_t alt_size = std::min(alt->program_size(), pm4::kMaxProgramBytes);
+                    if (alt_size != 0 && alt_size <= st.program.size() + st.tail.size()) {
+                        pm4::ShaderObject alt_by_record = *alt;
+                        emit(std::move(*alt), alt_size, false);
+                        if (record_size != alt_size && record_size >= 8 && record_size <= pm4::kMaxProgramBytes) {
+                            alt_by_record.words[alt_by_record.size_word] = record_size;
+                            emit(std::move(alt_by_record), record_size, false);
+                        }
+                    }
+                }
+            }
         }
         for (const auto& p : a.programs) {
             ++rep.programs;
@@ -693,7 +830,9 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     }
 
     // ---- gfd container: shaders embedded in other files (key words = the GX2 struct)
-    if (!gfd_files.empty()) {
+    bool gfac_gfd = false;
+    for (const auto& g : gfac_found) gfac_gfd = gfac_gfd || !g.gfd.empty();
+    if (!gfd_files.empty() || gfac_gfd) {
         struct GfdFile {
             std::string name;
             std::vector<gfd::Shader> shaders;
@@ -702,6 +841,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             bool sharc = false;
             size_t sharc_shaders = 0;
             sharc::Stats sharc_stats;
+            bool gfac = false;  // a gfac member (progress counted with its archive)
         };
         std::vector<GfdFile> found(gfd_files.size());
         parallel_for(gfd_files.size(), opt.threads, [&](size_t i) {
@@ -742,9 +882,20 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 g.sharc_shaders = g.shaders.size() - before;
             }
         });
+        // gfac members with Gfx2 streams join after the loose files (same dedupe, same keys)
+        for (auto& g : gfac_found) {
+            for (auto& m : g.gfd) {
+                GfdFile f;
+                f.name = std::move(m.name);
+                f.shaders = std::move(m.shaders);
+                f.key = m.key;
+                f.gfac = true;
+                found.push_back(std::move(f));
+            }
+        }
         std::set<shcache::ShaderKey> gfd_seen;
         for (auto& g : found) {
-            progress_add(1, 0);
+            if (!g.gfac) progress_add(1, 0);
             if (g.failed) {
                 ++rep.archives_failed;
                 rep.archive_errors.push_back(g.name + ": cannot read or decompress");
@@ -820,6 +971,12 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     }
     rep.unique_vs = vs_list.size();
     rep.unique_ps = ps_list.size();
+    for (const auto& u : vs_list) rep.vs_programs.push_back(shcache::program_id(u.program));
+    for (const auto& u : ps_list) rep.ps_programs.push_back(shcache::ps_stage_id(u.program));
+    for (auto* v : {&rep.vs_programs, &rep.ps_programs}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+    }
 
     // ---- harvest vertex inputs from journal sources
     const auto harvest = [&](const std::filesystem::path& dir,
@@ -911,6 +1068,15 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         std::map<std::vector<uint8_t>, std::vector<size_t>> vs_by_prog, ps_by_prog;
         for (size_t i = 0; i < vs_list.size(); ++i) vs_by_prog[vs_list[i].program].push_back(i);
         for (size_t i = 0; i < ps_list.size(); ++i) ps_by_prog[ps_list[i].program].push_back(i);
+        std::map<shcache::ShaderKey, bool> vs_seen, ps_seen;  // journal program -> held by the scan
+        for (const auto& blob : blobs) {
+            vs_seen[shcache::program_id(blob.vs_program)] = vs_by_prog.count(blob.vs_program) != 0;
+            ps_seen[shcache::program_id(blob.ps_program)] = ps_by_prog.count(blob.ps_program) != 0;
+        }
+        rep.verify_vs_programs = vs_seen.size();
+        rep.verify_ps_programs = ps_seen.size();
+        for (const auto& [k, hit] : vs_seen) rep.verify_vs_programs_hit += hit ? 1 : 0;
+        for (const auto& [k, hit] : ps_seen) rep.verify_ps_programs_hit += hit ? 1 : 0;
         for (const auto& blob : blobs) {
             ++rep.verify_blobs;
             const auto blob_key = shcache::content_key(blob.input(), stamp);

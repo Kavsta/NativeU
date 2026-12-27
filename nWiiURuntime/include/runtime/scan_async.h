@@ -11,8 +11,27 @@
 
 namespace nwii::runtime {
 
+// pmbest7: which guest scan-copy sources the GPU sRGB-encode pass (the
+// renderer's rgba8 view shader: texelFetch + linear->sRGB, alpha kept) may
+// convert straight into the presented RGBA8 texture. Only formats whose host
+// texture samples to the same linear values the CPU encode reads back:
+// RGB10A2 UNORM (GX2 0x19, upstream word NWIIU_SCAN_DIRECT_RGB10) and
+// R11G11B10 unsigned float (GX2 0x816, NWIIU_SCAN_DIRECT_FLOAT; the Color
+// Splash TV buffer, whose CPU path was a GPU idle wait + 720p readback + CPU
+// encode + window blit every frame). Both words default off.
+enum class ScanEncodeKind : uint8_t { none, rgb10a2, r11g11b10f };
+constexpr ScanEncodeKind scan_gpu_encode_kind(uint32_t gx2_format) {
+    return gx2_format == 0x19u    ? ScanEncodeKind::rgb10a2
+           : gx2_format == 0x816u ? ScanEncodeKind::r11g11b10f
+                                  : ScanEncodeKind::none;
+}
+constexpr bool scan_gpu_encode_allowed(ScanEncodeKind kind, bool rgb10_word, bool float_word) {
+    return (kind == ScanEncodeKind::rgb10a2 && rgb10_word) ||
+           (kind == ScanEncodeKind::r11g11b10f && float_word);
+}
+
 // Direct copies need like-for-like UNORM data. An explicitly requested
-// linear RGB10A2 scan can use a GPU sRGB conversion pass instead.
+// linear RGB10A2 or R11G11B10 float scan can use a GPU sRGB conversion pass instead.
 // A renderer-owned texture may only be reused by the same kind of writer.
 // In particular, a delayed SDL texture upload must not overwrite a GPU copy.
 struct DirectScan {
@@ -21,12 +40,21 @@ struct DirectScan {
     uint32_t scale, upscale;
     bool plain_rgba8, transfer, popup, movie, capture;
 
-    bool encode_rgb10{};
+    bool encode_linear{};
+    // A packed floating-point source needs a real sRGB conversion, never
+    // a byte copy. Its implicit alpha is one. Only use the existing texel
+    // fetch shader when the source and snapshot have matching extents.
+    static constexpr bool encode_packed(uint32_t gx2, bool rgb10, bool r11,
+        bool same_extent, bool srgb_encode, bool pending, bool allow10, bool allow11) {
+        return same_extent && srgb_encode && !pending &&
+            ((allow10 && gx2 == 0x19 && rgb10) ||
+             (allow11 && gx2 == 0x816 && r11));
+    }
     constexpr bool eligible() const {
         return (target == 1 || target == 4) && width && height &&
                scale == 1 && upscale == 1 &&
-               ((plain_rgba8 && !transfer && !encode_rgb10) ||
-                (!plain_rgba8 && transfer && encode_rgb10)) &&
+               ((plain_rgba8 && !transfer && !encode_linear) ||
+                (!plain_rgba8 && transfer && encode_linear)) &&
                !popup && !movie && !capture;
     }
     constexpr bool reuse_gpu(bool owned, uint32_t old_w, uint32_t old_h) const {

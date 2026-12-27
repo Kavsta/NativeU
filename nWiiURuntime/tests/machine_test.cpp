@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
+#include <string>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -846,7 +848,10 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
 void test_aux_audio_frame_pipeline() {
     std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 20> reference;
     std::array<std::vector<uint8_t>, 20> reference_guest;
-    for (bool bulk : {false, true}) {
+    // variant 2 (fable-L2): the lean offloaded mix (NWIIU_NX_AUDIO_OFFLOAD=lean) through the same scheduler path
+    // must meet every expectation of the stock mix and reproduce its PCM and guest buffers.
+    for (int variant = 0; variant < 3; ++variant) {
+    const bool bulk = variant >= 1;
     for (uint32_t scenario = 0; scenario < 22; ++scenario) {
         // 800 priming samples plus 64 ms on restart or a full 80 ms slow frame.
         const uint32_t expected_frames = scenario == 20 ? 26 : scenario == 21 ? 32 :
@@ -895,6 +900,7 @@ void test_aux_audio_frame_pipeline() {
         auto& cafe = machine.cafe_runtime();
         cafe.set_audio_bulk(bulk);
         cafe.set_audio_profile(bulk);
+        if (variant == 2) cafe.set_ax_offload(nwii::runtime::axoff::Mode::lean, 0, true);
         CPUContext cpu;
         cpu.lr = loop;
         const auto call = [&](uint32_t address,
@@ -1019,7 +1025,133 @@ void test_aux_audio_frame_pipeline() {
             "bulk audio preserves every final/auxiliary buffer and callback metadata byte");
         test::require(frames == (reset ? 0u : expected_frames),
             "each queued frame is captured exactly once and reset cancels old output");
+        if (variant == 2) test::require(cafe.ax_offload_stats().verify_failures == 0 &&
+                                        cafe.ax_offload_stats().frames == (reset ? 0u : expected_frames),
+            "lean offload ran and every skipped plane was zero in guest memory");
     }
+    }
+}
+
+// fable-L2 NWIIU_NX_AUDIO_OFFLOAD=1: through the real scheduler, the guest's AX callbacks run in the stock order
+// (frame, app frame, aux, final mix - per AX frame), see the same voice state, and get the samples of the frame
+// `delay` AX frames earlier.
+void test_ax_offload_thread_keeps_callback_order() {
+    struct Event {
+        char kind;
+        int32_t value;
+        bool operator==(const Event&) const = default;
+    };
+    constexpr uint32_t kFrames = 12, kDelay = 2;
+    std::array<std::vector<Event>, 2> events;
+    std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 2> pcm;
+    for (int threaded = 0; threaded < 2; ++threaded) {
+        auto image = make_image();
+        constexpr uint32_t loop = 0x02000800;
+        constexpr uint32_t aux_callback = kCallback, final_callback = kCallback + 0x40,
+                           frame_callback = kCallback + 0x80, app_callback = kCallback + 0xC0;
+        constexpr uint32_t api = 0xC0003000;
+        constexpr uint32_t data = kCallbackMarker, offsets = data + 0x100, mix = data + 0x120, samples = data + 0x1000;
+        map_words(image, loop, {0x48000000, 0, 0, 0, 0, 0, 0, 0});
+        for (const uint32_t callback : {aux_callback, final_callback, frame_callback, app_callback})
+            map_words(image, callback, {0x4E800020, 0, 0, 0, 0, 0, 0, 0});
+        image.memory.map(data, 0x8000, {true, true, false});
+        image.memory.map(0x4FFE0000, 0x10000, {true, true, false});
+        const std::array<const char*, 8> functions{
+            "AXAcquireVoiceEx", "AXSetVoiceOffsets", "AXSetVoiceDeviceMix", "AXSetVoiceState",
+            "AXRegisterAuxCallback", "AXSetAuxReturnVolume", "AXRegisterFrameCallback",
+            "AXRegisterAppFrameCallback"};
+        for (uint32_t i = 0; i < functions.size(); ++i)
+            image.imports.emplace(api + i * 4, nwii::runtime::ImportTarget{"sndcore2", functions[i]});
+        image.imports.emplace(kAudioRegister, nwii::runtime::ImportTarget{
+            "sndcore2", "AXRegisterDeviceFinalMixCallback"});
+        image.imports.emplace(aux_callback, nwii::runtime::ImportTarget{"test", "Aux"});
+        image.imports.emplace(final_callback, nwii::runtime::ImportTarget{"test", "Final"});
+        image.imports.emplace(frame_callback, nwii::runtime::ImportTarget{"test", "Frame"});
+        image.imports.emplace(app_callback, nwii::runtime::ImportTarget{"test", "App"});
+        Machine machine(image);
+        auto& cafe = machine.cafe_runtime();
+        cafe.set_audio_bulk(true);
+        if (threaded) cafe.set_ax_offload(nwii::runtime::axoff::Mode::thread, kDelay, true);
+        CPUContext cpu;
+        cpu.lr = loop;
+        const auto call = [&](uint32_t address, std::initializer_list<uint32_t> args) {
+            std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+            std::copy(args.begin(), args.end(), cpu.gpr.begin() + 3);
+            cpu.pc = address;
+            machine.executor().run(cpu, cpu.instruction_count + 1);
+            return cpu.gpr[3];
+        };
+        auto& log = events[threaded];
+        uint32_t voice = 0;
+        machine.executor().register_hle(frame_callback, [&](CPUContext&, GuestMemory& memory) {
+            log.push_back({'F', static_cast<int32_t>(memory.read32(voice + 0x40, 0))});
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(app_callback, [&](CPUContext&, GuestMemory& memory) {
+            log.push_back({'P', static_cast<int32_t>(memory.read32(voice + 0x40, 0))});
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(aux_callback, [&](CPUContext& callback, GuestMemory& memory) {
+            const uint32_t channel = memory.read32(callback.gpr[3], 0);
+            log.push_back({'A', static_cast<int32_t>(memory.read32(channel, 0))});
+            for (uint32_t i = 0; i < 144; ++i)
+                memory.write32(channel + i * 4, memory.read32(channel + i * 4, 0) * 2, 0);
+            return HleAction::return_to_lr;
+        });
+        machine.executor().register_hle(final_callback, [&](CPUContext& callback, GuestMemory& memory) {
+            log.push_back({'M', static_cast<int32_t>(memory.read32(callback.gpr[3] + 0x100, 0))});
+            return HleAction::return_to_lr;
+        });
+        for (uint32_t i = 0; i < 144 * 40; ++i)
+            image.memory.write16(samples + i * 2, static_cast<uint16_t>((i / 144 + 1) * 100), 0);
+        image.memory.write16(offsets, 0x0A, 0);
+        image.memory.write32(offsets + 8, 144 * 40 - 1, 0);
+        image.memory.write32(offsets + 0x10, samples, 0);
+        image.memory.write16(mix, 0x8000, 0);       // main
+        image.memory.write16(mix + 12, 0x8000, 0);  // Aux C
+        voice = call(api, {31, 0, 0});
+        call(api + 4, {voice, offsets});
+        call(api + 8, {voice, 0, 0, mix});
+        call(api + 12, {voice, 1});
+        call(api + 16, {0, 0, 2, aux_callback, 0});
+        call(api + 20, {0, 0, 2, 0x8000});
+        call(api + 24, {frame_callback});
+        call(api + 28, {app_callback});
+        call(kAudioRegister, {0, final_callback});
+        machine.clear_active_callback();
+        auto& main = machine.main_context();
+        main.pc = loop;
+        main.gpr[1] = 0x4FFF0000;
+        cafe.service_audio_frames(kFrames);
+        const auto stop = machine.run(4000, 1);
+        test::require(stop.category == StopCategory::instruction_budget, "the callbacks drain");
+        std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples> output{};
+        while (cafe.pop_audio_frame(output)) pcm[threaded].push_back(output);
+        if (threaded) {
+            const auto stats = cafe.ax_offload_stats();
+            test::require(stats.frames == kFrames && stats.verify_failures == 0, "every AX frame took the offload path");
+        }
+    }
+    const auto& stock = events[0];
+    const auto& offload = events[1];
+    test::require(stock.size() == kFrames * 4 && offload.size() == stock.size() &&
+                  pcm[0].size() == kFrames && pcm[1].size() == kFrames, "four callbacks and one host frame per AX frame");
+    for (uint32_t frame = 0; frame < kFrames; ++frame) {
+        const auto base = static_cast<int32_t>(frame + 1) * 100;
+        const Event* s = &stock[frame * 4];
+        const Event* o = &offload[frame * 4];
+        test::require(s[0] == Event{'F', static_cast<int32_t>(frame * 144)} && s[1] == Event{'P', static_cast<int32_t>(frame * 144)} &&
+                      s[2] == Event{'A', base} && s[3] == Event{'M', base * 3},
+                      "stock: frame, app frame, aux, final mix, each with this frame's data");
+        test::require(o[0] == s[0] && o[1] == s[1],
+                      "offload: the frame callbacks run first and see the voice exactly where the stock mix left it");
+        const Event* delayed = frame >= kDelay ? &stock[(frame - kDelay) * 4] : nullptr;
+        test::require(o[2] == Event{'A', delayed != nullptr ? delayed[2].value : 0} &&
+                      o[3] == Event{'M', delayed != nullptr ? delayed[3].value : 0},
+                      "offload: aux then final mix, with the samples of the frame `delay` earlier");
+        test::require(pcm[1][frame] == (delayed != nullptr ? pcm[0][frame - kDelay]
+                                                          : std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>{}),
+                      "offload: the host hears the stock stream, `delay` AX frames later");
     }
 }
 
@@ -1377,6 +1509,202 @@ void test_lz11_loop_hook_off_installs_nothing() {
                   "Lz11Loop off: the guest loop runs unchanged");
 }
 
+
+// ---- CheatReg (NWIIU_CHEATS): edit a register, then run the guest block ----
+// Guest stand-in for a health store: stw r0,0x5C4(r29), then b exit. The
+// invuln row raises r0 to the stored value first (op=max), so a lower value
+// (damage) never lands while a higher one (healing) still does.
+constexpr uint32_t kCheatHook = 0x02001800;
+constexpr uint32_t kCheatData = 0x10400000;
+constexpr const char* kCheatSpec =
+    "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C4)";
+
+ExecutionImage make_cheat_image() {
+    auto image = make_image();
+    image.memory.map(kCheatData, 0x1000, {true, true, false});
+    image.memory.write32(kCheatData + 0x5C4, 10, 0);
+    map_code(image, kCheatHook, {0x901D05C4u, branch_to(kCheatHook + 4, kReturnA)});
+    return image;
+}
+
+uint32_t run_cheat_store(const char* env, uint32_t value, const char* spec = kCheatSpec,
+                         bool* installed = nullptr) {
+    if (env == nullptr) unsetenv("NWIIU_CHEATS"); else setenv("NWIIU_CHEATS", env, 1);
+    auto image = make_cheat_image();
+    const std::map<uint32_t, std::string> hooks{{kCheatHook, spec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    if (installed) *installed = machine.executor().is_patched(kCheatHook);
+    CPUContext cpu;
+    cpu.pc = kCheatHook;
+    cpu.lr = kReturnB;
+    cpu.gpr[1] = 0x4FFF0000;
+    cpu.gpr[0] = value;
+    cpu.gpr[29] = kCheatData;
+    machine.executor().run(cpu, 4);
+    unsetenv("NWIIU_CHEATS");
+    return image.memory.read32(kCheatData + 0x5C4, 0);
+}
+
+void test_cheat_reg_hook() {
+    bool installed = true;
+    test::require(run_cheat_store(nullptr, 3, kCheatSpec, &installed) == 3 && !installed,
+                  "CheatReg off (NWIIU_CHEATS unset): not installed, the store lands");
+    test::require(run_cheat_store("other", 3, kCheatSpec, &installed) == 3 && !installed,
+                  "CheatReg: a cheat not named in NWIIU_CHEATS stays off");
+    test::require(run_cheat_store("invuln", 3, kCheatSpec, &installed) == 10 && installed,
+                  "CheatReg invuln: a lower value (damage) never lands");
+    test::require(run_cheat_store("speed,invuln", 15) == 15,
+                  "CheatReg invuln: a higher value (healing) still lands");
+    test::require(run_cheat_store("all", 0) == 10, "NWIIU_CHEATS=all enables the row");
+    test::require(
+        run_cheat_store("invuln", 3,
+                        "CheatReg(cheat=invuln,reg=r0,op=max,src=[r29+5C4],expect=901D05C8)",
+                        &installed) == 3 && !installed,
+        "CheatReg: a different instruction at the address (other version) installs nothing");
+    test::require(nwii::runtime::native_hook_addresses(kCheatHook, kCheatSpec) ==
+                      std::vector<uint32_t>{kCheatHook},
+                  "CheatReg covers its own address whatever NWIIU_CHEATS says");
+    test::require_throws(
+        [] { nwii::runtime::native_hook_addresses(kCheatHook, "CheatReg(cheat=x,reg=r40,op=max,src=#1)"); },
+        "register must be r0..r31", "a malformed CheatReg row fails at generation time");
+}
+
+// ---- TaskWait / TaskSignal (NWIIU_REWRITES=taskmgr_wait, runtime/task_wait.h) ----
+// A polling worker (count a round in r3, OSYieldThread, loop) and a main
+// thread that spins in r4. The worker's queue word is [r30], its shutdown flag
+// [r30+4], the queue mutex r29. With the row on, the idle worker parks on its
+// first round, an unlock of the mutex by main after a push wakes it, a flag
+// set without the mutex is delivered by the TaskSignal row, and a release
+// (shutdown / save-state load) makes it re-check without losing its park.
+constexpr uint32_t kTwHook = 0x02001A00;
+constexpr uint32_t kTwMain = 0x02001B00;
+constexpr uint32_t kTwProduce = 0x02001C00;
+constexpr uint32_t kTwSignal = 0x02001D00;
+constexpr uint32_t kTwData = 0x10500000;
+constexpr uint32_t kTwMutex = 0x10500100;
+constexpr uint32_t kTwYield = 0xC0002040;
+constexpr const char* kTwWaitSpec = "TaskWait(rewrite=taskmgr_wait,idle=[r30]&[r30+4],key=r29)";
+constexpr const char* kTwSignalSpec = "TaskSignal(rewrite=taskmgr_wait,key=r29,expect=38840001)";
+
+ExecutionImage make_task_wait_image() {
+    auto image = make_image();
+    image.imports.emplace(kLock, nwii::runtime::ImportTarget{"coreinit", "OSLockMutex"});
+    image.imports.emplace(kUnlock, nwii::runtime::ImportTarget{"coreinit", "OSUnlockMutex"});
+    image.imports.emplace(kTwYield, nwii::runtime::ImportTarget{"coreinit", "OSYieldThread"});
+    image.memory.map(kTwData, 0x1000, {true, true, false});
+    // worker: r3++, OSYieldThread (through ctr), loop
+    map_code(image, kTwHook, {0x38630001u, 0x3D80C000u, 0x618C2040u, 0x7D8903A6u, 0x4E800421u,
+                              branch_to(kTwHook + 0x14, kTwHook)});
+    // main: r4++ forever
+    map_code(image, kTwMain, {0x38840001u, branch_to(kTwMain + 4, kTwMain)});
+    // producer (entered with the mutex held): [r30] = 1, OSUnlockMutex(r29), back to main
+    map_code(image, kTwProduce, {0x38A00001u, 0x90BE0000u, 0x3D80C000u, 0x618C2004u, 0x7D8903A6u,
+                                 0x7FA3EB78u, 0x4E800421u, branch_to(kTwProduce + 0x1C, kTwMain)});
+    // shutdown request: [r30+4] = 1 without the mutex, then the TaskSignal row at +0xC
+    map_code(image, kTwSignal, {0x38A00001u, 0x90BE0004u, branch_to(kTwSignal + 8, kTwSignal + 0xC),
+                                0x38840001u, branch_to(kTwSignal + 0x10, kTwMain)});
+    return image;
+}
+
+void test_task_wait_rewrite() {
+    namespace tw = nwii::runtime::taskwait;
+    const std::map<uint32_t, std::string> hooks{{kTwHook, kTwWaitSpec}, {kTwSignal + 0xC, kTwSignalSpec}};
+    {
+        unsetenv("NWIIU_REWRITES");
+        auto image = make_task_wait_image();
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!machine.executor().is_patched(kTwHook), "TaskWait off unless NWIIU_REWRITES names it");
+        machine.coreinit().init_mutex(kTwMutex, 0);
+        machine.main_context().pc = kTwMain;
+        CPUContext worker;
+        worker.pc = kTwHook;
+        worker.gpr[30] = kTwData;
+        worker.gpr[29] = kTwMutex;
+        const uint32_t w = machine.add_thread(worker, 16);
+        machine.run(4000, 50);
+        test::require(machine.context(w).gpr[3] > 50, "rewrite off: the worker polls (baseline)");
+    }
+    setenv("NWIIU_REWRITES", "other,taskmgr_wait", 1);
+    auto image = make_task_wait_image();
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    test::require(machine.executor().is_patched(kTwHook) && machine.executor().is_patched(kTwSignal + 0xC),
+                  "TaskWait + TaskSignal installed with NWIIU_REWRITES=...,taskmgr_wait");
+    machine.coreinit().init_mutex(kTwMutex, 0);
+    auto& main = machine.main_context();
+    main.pc = kTwMain;
+    main.gpr[30] = kTwData;
+    main.gpr[29] = kTwMutex;
+    CPUContext worker;
+    worker.pc = kTwHook;
+    worker.gpr[30] = kTwData;
+    worker.gpr[29] = kTwMutex;
+    const uint32_t w = machine.add_thread(worker, 16);
+    const auto& stats = machine.coreinit().task_wait_stats();
+
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == 0 && machine.is_waiting_on(w, tw::kWaitObject) &&
+                      stats.parks >= 1 && main.gpr[4] > 1000,
+                  "idle worker parks on its first round; main gets the core");
+
+    main.pc = kLock;  // lock, push, unlock (another thread), back to main
+    main.lr = kTwProduce;
+    main.gpr[3] = kTwMutex;
+    machine.run(4000, 50);
+    const uint32_t after_push = machine.context(w).gpr[3];
+    test::require(after_push > 0 && stats.unlock_wakes >= 1,
+                  "a push under the mutex wakes the worker (no lost wakeup), its guest code runs");
+
+    image.memory.write32(kTwData, 0, 0);  // queue drained
+    machine.run(4000, 50);
+    const uint32_t drained = machine.context(w).gpr[3];
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == drained && machine.is_waiting_on(w, tw::kWaitObject),
+                  "an empty queue parks the worker again");
+
+    const uint64_t rechecks = stats.rechecks;
+    machine.coreinit().task_wait_release_all();
+    machine.run(4000, 50);
+    test::require(machine.context(w).gpr[3] == drained && stats.rechecks > rechecks &&
+                      machine.is_waiting_on(w, tw::kWaitObject),
+                  "release_all: the worker re-checks and parks again when still idle");
+
+    main.pc = kTwSignal;  // shutdown flag without the mutex + TaskSignal
+    const uint64_t main_before = main.gpr[4];
+    machine.run(4000, 50);
+    test::require(stats.signals >= 1 && machine.context(w).gpr[3] > drained && main.gpr[4] > main_before,
+                  "TaskSignal delivers a flag set without the mutex; the signalled block still runs");
+
+    // The trampoline re-checks under the gate: work queued there = no park.
+    image.memory.write32(kTwData + 4, 0, 0);
+    machine.run(4000, 50);
+    test::require(machine.is_waiting_on(w, tw::kWaitObject), "flag cleared: parked again");
+    unsetenv("NWIIU_REWRITES");
+
+    setenv("NWIIU_REWRITES", "all", 1);
+    {
+        auto other = make_task_wait_image();
+        const std::map<uint32_t, std::string> wrong{
+            {kTwHook, "TaskWait(rewrite=taskmgr_wait,idle=[r30],key=r29,expect=38630002)"}};
+        Machine m2(other, {}, std::nullopt, std::nullopt, wrong);
+        test::require(!m2.executor().is_patched(kTwHook),
+                      "TaskWait: another instruction at the address (other version) installs nothing");
+    }
+    setenv("NWIIU_TASK_WAIT", "0", 1);
+    {
+        auto other = make_task_wait_image();
+        Machine m3(other, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!m3.executor().is_patched(kTwHook), "NWIIU_TASK_WAIT=0 forces every row off");
+    }
+    unsetenv("NWIIU_TASK_WAIT");
+    unsetenv("NWIIU_REWRITES");
+    test::require(nwii::runtime::native_hook_addresses(kTwHook, kTwWaitSpec) == std::vector<uint32_t>{kTwHook},
+                  "TaskWait covers its own address whatever NWIIU_REWRITES says");
+    test::require_throws([] { nwii::runtime::native_hook_addresses(kTwHook, "TaskWait(rewrite=x,idle=[r40],key=r1)"); },
+                         "register must be r0..r31", "a malformed TaskWait row fails at generation time");
+    test::require_throws([] { nwii::runtime::native_hook_addresses(kTwHook, "TaskWait(rewrite=x,key=r1)"); },
+                         "missing parameter idle", "TaskWait needs idle=");
+}
+
 // The generator asks which addresses a profile entry can patch to place its
 // is_patched tests. The answer must not depend on the runtime gate: a module
 // generated with NWIIU_HLE_LZ11 unset still has to honour =verify later.
@@ -1484,6 +1812,113 @@ void test_lz11_loop_hook_in_place_streams() {
     unsetenv("NWIIU_HLE_LZ11");
 }
 
+
+// pmload 2026-12-23: the Color Splash single-file .lz loader rows (configs/color-splash.toml 0233B7E4 / 0233BA8C)
+// name the loop's registers before the loop sets its own (src=r7, dst=r3; the 8-byte LZ13/LZ11 wrapper skipped).
+// Differential check against the data the stream was made from: a synthetic 9 KB buffer (literals, short, 0x11+
+// and 0x111+ references) encoded here, decoded in place (stream at the end of the output buffer, as the loader
+// lays it out) and from a separate buffer, through both row specs. The guest stand-in writes nothing useful, so a
+// pass means the native decoder produced every byte and left the registers the exit block expects.
+namespace pmlz {
+std::vector<uint8_t> sample() {
+    std::vector<uint8_t> v;
+    uint32_t x = 0x12345678u;
+    auto rnd = [&x] { x = x * 1664525u + 1013904223u; return static_cast<uint8_t>(x >> 24); };
+    for (int i = 0; i < 700; ++i) v.push_back(rnd());                       // incompressible
+    for (int i = 0; i < 1500; ++i) v.push_back("PaperMario"[i % 10]);       // 0x111+ references
+    for (int i = 0; i < 2000; ++i) v.push_back(static_cast<uint8_t>((i % 7) == 0 ? rnd() : v[v.size() - 37]));
+    for (int i = 0; i < 600; ++i) v.push_back((i % 100) == 99 ? rnd() : v[v.size() - 200]);  // 0x11+ references
+    // every section after the first compresses, so the writer never overtakes an in-place reader
+    for (int i = 0; i < 4500; ++i) v.push_back((i % 16) == 0 ? rnd() : static_cast<uint8_t>(v[v.size() - 300] ^ 1));
+    return v;
+}
+// Greedy LZ11 encoder (window 4096, lengths up to 0x10110) with the 8-byte 0x13 / 0x11 wrapper.
+std::vector<uint8_t> encode(const std::vector<uint8_t>& in) {
+    std::vector<uint8_t> out{0x13, uint8_t(in.size()), uint8_t(in.size() >> 8), uint8_t(in.size() >> 16),
+                             0x11, uint8_t(in.size()), uint8_t(in.size() >> 8), uint8_t(in.size() >> 16)};
+    size_t pos = 0;
+    while (pos < in.size()) {
+        const size_t flag_at = out.size();
+        out.push_back(0);
+        for (int bit = 0; bit < 8 && pos < in.size(); ++bit) {
+            size_t best = 0, best_d = 0;
+            for (size_t d = 1; d <= 4096 && d <= pos; ++d) {
+                size_t n = 0;
+                while (pos + n < in.size() && n < 0x10110 && in[pos + n] == in[pos + n - d]) ++n;
+                if (n > best) { best = n; best_d = d; }
+            }
+            if (best < 3) { out.push_back(in[pos++]); continue; }
+            out[flag_at] |= static_cast<uint8_t>(0x80u >> bit);
+            const uint32_t d = static_cast<uint32_t>(best_d - 1);
+            if (best <= 16) {
+                out.push_back(static_cast<uint8_t>(((best - 1) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            } else if (best <= 0x110) {
+                const uint32_t l = static_cast<uint32_t>(best - 0x11);
+                out.push_back(static_cast<uint8_t>(l >> 4));
+                out.push_back(static_cast<uint8_t>(((l & 0xF) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            } else {
+                const uint32_t l = static_cast<uint32_t>(best - 0x111);
+                out.push_back(static_cast<uint8_t>(0x10 | (l >> 12)));
+                out.push_back(static_cast<uint8_t>(l >> 4));
+                out.push_back(static_cast<uint8_t>(((l & 0xF) << 4) | (d >> 8)));
+                out.push_back(static_cast<uint8_t>(d));
+            }
+            pos += best;
+        }
+    }
+    return out;
+}
+}  // namespace pmlz
+
+void test_lz11_loop_hook_color_splash_file_rows() {
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    setenv("NWIIU_HLE_LZ11_ASYNC_MIN", "1000000", 1);  // synchronous here; async is covered above
+    const auto data = pmlz::sample();
+    const auto stream = pmlz::encode(data);
+    const uint32_t n = static_cast<uint32_t>(data.size());
+    test::require(stream.size() < data.size() && stream.size() > 1000, "pm rows: synthetic stream compresses");
+    struct Row { const char* spec; uint32_t cur; };
+    const Row rows[] = {{"Lz11Loop(src=r7,skip=8,cur=r26,dst=r3,len=r31,exit=02000200)", 26},
+                        {"Lz11Loop(src=r7,skip=8,cur=r7,dst=r3,len=r31,exit=02000200)", 7}};
+    for (const auto& row : rows) {
+        for (const bool in_place : {true, false}) {
+            nwii::runtime::reset_lz11_hook_stats();
+            auto image = make_image();
+            constexpr uint32_t kBuf = 0x10300000, kSep = 0x10400000;
+            image.memory.map(kBuf, 0x4000, {true, true, false});
+            image.memory.map(kSep, 0x4000, {true, true, false});
+            // in place: the stream ends 16 bytes past the output (the loader's buffer is len + slack)
+            const uint32_t src = in_place ? kBuf + n + 16 - static_cast<uint32_t>(stream.size()) : kSep;
+            image.memory.write_bytes(src, std::span<const uint8_t>(stream.data(), stream.size()), 0);
+            map_code(image, kLzHook, {0x38A0005Au, 0x98A30000u, branch_to(kLzHook + 8, kReturnA)});  // stand-in: one 'Z'
+            const std::map<uint32_t, std::string> hooks{{kLzHook, row.spec}};
+            Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+            CPUContext cpu;
+            cpu.pc = kLzHook;
+            cpu.lr = kReturnB;
+            cpu.gpr[1] = 0x4FFF0000;
+            cpu.gpr[7] = src;
+            cpu.gpr[3] = kBuf;
+            cpu.gpr[31] = n;
+            machine.executor().run(cpu, 40);
+            std::vector<uint8_t> got(n);
+            image.memory.read_bytes(kBuf, std::span<uint8_t>(got.data(), n), 0);
+            const auto stats = nwii::runtime::lz11_hook_stats();
+            std::printf("pm rows: %s in_place=%d n=%u stream=%zu native=%llu declined=%llu\n", row.spec, in_place ? 1 : 0,
+                        n, stream.size(), static_cast<unsigned long long>(stats.native),
+                        static_cast<unsigned long long>(stats.declined));
+            test::require(got == data && stats.native == 1 && stats.declined == 0 && cpu.gpr[3] == kBuf + n &&
+                              cpu.gpr[row.cur] == src + static_cast<uint32_t>(stream.size()) && cpu.gpr[31] == 0 &&
+                              cpu.pc >= kReturnA && cpu.pc < kReturnA + 0x20,
+                          std::string("pm rows: native decode = source data, registers at the exit (") + row.spec +
+                              (in_place ? ", in place)" : ", separate)"));
+        }
+    }
+    unsetenv("NWIIU_HLE_LZ11");
+    unsetenv("NWIIU_HLE_LZ11_ASYNC_MIN");
+}
 
 void test_lz11_loop_hook_async_chunked() {
     // Large decodes go to a worker; the guest thread yields at the hook until
@@ -1616,10 +2051,13 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_native();
     test_lz11_loop_hook_off_installs_nothing();
     test_native_hook_addresses_gate_independent();
+    test_cheat_reg_hook();
+    test_task_wait_rewrite();
     test_uncovered_profile_hook_refused();
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
     test_lz11_loop_hook_in_place_streams();
+    test_lz11_loop_hook_color_splash_file_rows();
     test_lz11_loop_hook_async_chunked();
     test_lz11_jobs_are_scoped_and_joined();
     test_lz11_loop_hook_bad_parameters();
@@ -1638,6 +2076,7 @@ int main(int argc, char** argv) {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
+    test_ax_offload_thread_keeps_callback_order();
     test_aux_audio_frame_pipeline();
     test_multiple_app_audio_callbacks_survive_movie_registration();
     test_synchronous_callbacks_preserve_caller_and_complete_batch();

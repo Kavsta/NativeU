@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <map>
 #include <chrono>
 #include <thread>
 #include <cstdlib>
@@ -707,6 +708,28 @@ void test_priority_file_and_identity() {
                       std::count(ids.begin(), ids.end(), plist::record_identity(rec(9))) == 0,
                   "journal records the list lacks are dropped; key differences do not matter");
 
+    {   // nxprewarm: tier ids from a PIPELINE-USED log, in first-use order, cut by max_distinct
+        const auto line = [](const PipelineRecord& r) {
+            char b[300];
+            std::snprintf(b, sizeof b,
+                          "PIPELINE-USED hash=%016llx blend=%08x fmt=%016llx raster=%016llx mrt=%08x b=%08x%08x%08x%08x%08x%08x%08x\n",
+                          static_cast<unsigned long long>(r.pipeline_hash), r.blend_word,
+                          static_cast<unsigned long long>(r.format_pack), static_cast<unsigned long long>(r.raster_key),
+                          r.mrt_masks, r.mrt_blend[0], r.mrt_blend[1], r.mrt_blend[2], r.mrt_blend[3], r.mrt_blend[4],
+                          r.mrt_blend[5], r.mrt_blend[6]);
+            return std::string(b);
+        };
+        const std::vector<PipelineRecord> recs = {rec(1), rec(2), rec(3)};
+        const std::string log = "noise\n" + line(rec(2)) + line(rec(2)) + line(rec(9)) + line(rec(1)) + "PIPELINE-USED broken\n";
+        const auto all_ids = plist::priority_ids_from_use_log(recs, log);
+        test::require(all_ids.size() == 2 && std::is_sorted(all_ids.begin(), all_ids.end()) &&
+                          std::count(all_ids.begin(), all_ids.end(), plist::record_identity(rec(2))) == 1 &&
+                          std::count(all_ids.begin(), all_ids.end(), plist::record_identity(rec(1))) == 1,
+                      "use log: matched records only, duplicates and unknown lines ignored");
+        const auto first = plist::priority_ids_from_use_log(recs, log, 1);
+        test::require(first.size() == 1 && first[0] == plist::record_identity(rec(2)), "use log: max_distinct cuts at the first N distinct lines");
+        test::require(plist::priority_ids_from_use_log(recs, "").empty(), "use log: empty log");
+    }
     test::require(plist::save_key_value("a=1\r\nmap_name=Room_X \r\nmap_name_2=zz\n", "map_name") == "Room_X",
                   "save key value, trimmed, exact key");
     test::require(plist::save_key_value("xmap_name=1\n", "map_name").empty(), "key must start the line");
@@ -1064,6 +1087,159 @@ void test_tail_hold() {
                   "tail hold = card with the whole-list progress");
 }
 
+// nxprewarm2: tail threads, tail cap from the end of tier 1, card hold for a short tail (all default off)
+void test_prewarm_tail_words() {
+    test::require(shcache::prewarm_tail_threads(nullptr, 3) == 3 && shcache::prewarm_tail_threads("0", 3) == 3 &&
+                      shcache::prewarm_tail_threads("junk", 3) == 3 && shcache::prewarm_tail_threads("2x", 3) == 3,
+                  "tail threads: unset / 0 / junk = all");
+    test::require(shcache::prewarm_tail_threads("1", 3) == 1 && shcache::prewarm_tail_threads("2", 3) == 2 &&
+                      shcache::prewarm_tail_threads("9", 3) == 3 && shcache::prewarm_tail_threads("1", 0) == 1,
+                  "tail threads: 1..threads");
+    test::require(shcache::prewarm_tail_cap_ms(nullptr) == -1 && shcache::prewarm_tail_cap_ms("") == -1 &&
+                      shcache::prewarm_tail_cap_ms("x") == -1 && shcache::prewarm_tail_cap_ms("-3") == -1,
+                  "tail cap: unset / junk = old single cap");
+    test::require(shcache::prewarm_tail_cap_ms("0") == 0 && shcache::prewarm_tail_cap_ms("600") == 600000,
+                  "tail cap: 0 = none, s -> ms");
+    test::require(shcache::prewarm_tail_estimate_ms(0, 100, 50, 3, 3) == 0, "estimate: empty tier 1 = 0");
+    test::require(shcache::prewarm_tail_estimate_ms(3395, 21066, 9736, 3, 3) == 60412,
+                  "estimate: HW cg39 numbers (3395 in 21.1 s, 9736 left) ~ 60 s at the card rate");
+    test::require(shcache::prewarm_tail_estimate_ms(100, 1000, 100, 3, 1) == 3000, "estimate: 1 of 3 threads = 3x");
+
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    const ShaderKey vs_id{21, 22}, ps_id{23, 24}, vs_stage{31, 32}, ps_stage{33, 34};
+    std::vector<PipelineRecord> list;
+    for (uint64_t h = 100; h < 124; ++h) {  // 4 tier-1 records + 20 tail records
+        auto r = rec(h, 1, 0, 0, h);
+        r.vs_id = vs_id;
+        r.ps_id = ps_id;
+        list.push_back(r);
+    }
+    const auto list_file = listdir.path() / "pw.nwpl";
+    test::require(plist::write_list(list_file, list, {}), "write list");
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) && cache.disk().store_stage(ps_stage, stage(2)),
+                  "stages stored");
+    plist::StageIndex idx;
+    idx.set_vs(vs_id, vs_stage);
+    idx.set_ps(ps_id, ps_stage);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    unsetenv("NWIIU_PREWARM_TAIL_HOLD");
+    unsetenv("NWIIU_PREWARM_TAIL_THREADS");
+    unsetenv("NWIIU_PREWARM_TAIL_MAX_S");
+    unsetenv("NWIIU_PREWARM_HOLD_REMAIN_S");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    std::vector<uint64_t> tier1;
+    for (size_t k = 0; k < 4; ++k) tier1.push_back(plist::record_identity(list[k]));
+    const auto is_tier1 = [](const PipelineRecord& r) { return r.pipeline_hash < 104; };
+
+    // TAIL_THREADS=1: tier 1 on 4 threads, then one thread on the tail. A thread that claimed a record just
+    // before tier 1 ended finishes it, so per thread at most ONE record after "done" unless it is the tail thread.
+    {
+        setenv("NWIIU_PREWARM_TAIL_THREADS", "1", 1);
+        cache.set_prewarm_priority(tier1);
+        std::mutex m;
+        std::map<std::thread::id, int> after;  // records built after tier 1 was done, per thread
+        std::atomic<int> t1_active{0}, max_t1{0};
+        const auto res = cache.prewarm(
+            [&](const PipelineRecord& r, const LatteTranslation&) {
+                if (is_tier1(r)) {
+                    const int a = ++t1_active;
+                    for (int v = max_t1.load(); a > v && !max_t1.compare_exchange_weak(v, a);) {}
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    --t1_active;
+                    return true;
+                }
+                if (cache.prewarm_priority_done()) {
+                    std::lock_guard l(m);
+                    ++after[std::this_thread::get_id()];
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                return true;
+            },
+            4);
+        int busy = 0, total = 0;
+        for (const auto& [id, k] : after) {
+            total += k;
+            if (k >= 2) ++busy;
+        }
+        test::require(res.built == 24 && res.skipped == 0 && res.tail_threads == 1 && res.tier1_ms > 0,
+                      "tail threads 1: everything built, one tail thread reported");
+        test::require(max_t1.load() >= 2, "tier 1 still uses several threads");
+        test::require(total >= 10 && busy == 1, "after tier 1 only one thread keeps taking tail records");
+        unsetenv("NWIIU_PREWARM_TAIL_THREADS");
+    }
+
+    // old single cap (unset TAIL_MAX_S): a slow tail is cut by the job deadline -> deadline_skipped
+    const auto slow_tail = [&](const PipelineRecord& r, const LatteTranslation&) {
+        if (!is_tier1(r)) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        return true;
+    };
+    cache.set_prewarm_priority(tier1);
+    auto cut = cache.prewarm(slow_tail, 1, 60);
+    test::require(cut.built >= 4 && cut.deadline_skipped > 0 && cut.skipped == cut.deadline_skipped &&
+                      !cut.complete(),
+                  "unset: the 180-s style single cap cuts the tail (the HW 5488 skips)");
+    // TAIL_MAX_S=0: the same cap holds tier 1 only, the tail runs to the end
+    setenv("NWIIU_PREWARM_TAIL_MAX_S", "0", 1);
+    cache.set_prewarm_priority(tier1);
+    auto full = cache.prewarm(slow_tail, 1, 60);
+    test::require(full.built == 24 && full.deadline_skipped == 0 && full.complete(),
+                  "TAIL_MAX_S=0: no cap on the tail, everything built");
+    // tier 1 is still capped by the job deadline (a wedged tier 1 cannot hold the card forever)
+    cache.set_prewarm_priority(tier1);
+    auto t1cut = cache.prewarm(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            if (is_tier1(r)) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            return true;
+        },
+        1, 60);
+    test::require(t1cut.deadline_skipped >= 1 && t1cut.deadline_skipped <= 3,
+                  "TAIL_MAX_S set: tier 1 keeps the job cap");
+    // TAIL_MAX_S=1: the tail gets its own cap from the end of tier 1
+    setenv("NWIIU_PREWARM_TAIL_MAX_S", "1", 1);
+    cache.set_prewarm_priority(tier1);
+    auto tcap = cache.prewarm(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            if (!is_tier1(r)) std::this_thread::sleep_for(std::chrono::milliseconds(120));
+            return true;
+        },
+        1, 50);
+    test::require(tcap.built >= 4 + 8 && tcap.deadline_skipped > 0 && tcap.built + tcap.skipped == 24,
+                  "TAIL_MAX_S=1: tail runs past the 50-ms job cap, stops after ~1 s");
+    unsetenv("NWIIU_PREWARM_TAIL_MAX_S");
+
+    // HOLD_REMAIN_S: a tail estimated short keeps the card up (priority not done until the job ends)
+    {
+        setenv("NWIIU_PREWARM_HOLD_REMAIN_S", "600", 1);
+        cache.set_prewarm_priority(tier1);
+        std::atomic<bool> release{false};
+        auto job = cache.prewarm_async(
+            [&](const PipelineRecord& r, const LatteTranslation&) {
+                while (!is_tier1(r) && !release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            },
+            2);
+        for (int i = 0; i < 2500 && !cache.prewarm_hold_extended(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        test::require(cache.prewarm_hold_extended() && !cache.prewarm_priority_done() && !cache.prewarm_tail_pending(),
+                      "short tail: card held (no early close, no background tail)");
+        release.store(true);
+        const auto r = job->wait();
+        test::require(r.built == 24 && r.hold_extended && cache.prewarm_priority_done() && !cache.prewarm_hold_extended(),
+                      "held tail finished: done flag set at the end");
+        // a long estimate (1 ms budget) never extends: the usual early close
+        setenv("NWIIU_PREWARM_HOLD_REMAIN_S", "0", 1);
+        cache.set_prewarm_priority(tier1);
+        const auto r2 = cache.prewarm(slow_tail, 2);
+        test::require(!r2.hold_extended && r2.built == 24, "HOLD_REMAIN_S=0: off");
+        unsetenv("NWIIU_PREWARM_HOLD_REMAIN_S");
+    }
+    unsetenv("NWIIU_PREWARM_LIST");
+    cache.set_prewarm_priority({});
+}
+
 // review-shader: list / index / signature / variant / priority writes replace the file atomically, from several
 // threads at once, and leave no temp file behind when they fail
 void test_atomic_writes() {
@@ -1351,6 +1527,7 @@ int main() {
     test_thread_count_and_partition();
     test_tiered_prewarm();
     test_tail_hold();
+    test_prewarm_tail_words();
     test_prewarm_cancel_and_deadline();
     test_priority_selection();
     test_priority_auto_resume_room();

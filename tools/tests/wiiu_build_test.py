@@ -171,6 +171,79 @@ class T(unittest.TestCase):
         self.assertEqual(gen_with(gen), g0["genid"])
         self.assertNotEqual(gen_with(gen, True), g0["gen_hash"])
 
+    # ---- SRC drift (b1 2026-12-22: a failed apply left SRC half-applied; every later build of every
+    # title computed a shard identity of no real tree and was refused "SHARD IDENTITY CHANGED") ----
+    def _members(self, ov):
+        members, nm = {}, None
+        with tarfile.open(ov) as tf:
+            for ti in tf:
+                d = tf.extractfile(ti).read()
+                if ti.name == ".wb/NEW.manifest":
+                    nm = wbh.parse_manifest(d.decode())
+                elif not ti.name.startswith(".wb/"):
+                    members[ti.name] = d
+        return members, nm
+
+    def test_failed_apply_rolls_back_bytes_and_mtimes(self):
+        src = os.path.join(self.td, "s")
+        os.makedirs(src)
+        apply_overlay_file(src, self.overlay({}, BASE)[0])
+        man = saved_manifest(src)
+        hdr = os.path.join(src, "nWiiURuntime/include/runtime/execution_image.h")
+        for p in BASE:
+            os.utime(os.path.join(src, p), (1000, 1000))
+        with open(os.path.join(src, "CMakeLists.txt"), "wb") as fh:   # drift the overlay does not touch -> verify fails
+            fh.write(b"edited on the box\n")
+        os.utime(os.path.join(src, "CMakeLists.txt"), (1000, 1000))
+        new = dict(BASE)
+        new["nWiiURuntime/include/runtime/execution_image.h"] = b"// other branch\n"
+        new["docs/added.md"] = b"x\n"
+        ov, _ = self.overlay(man, new)
+        with open(ov, "rb") as fh, self.assertRaises(SystemExit):
+            wbh.apply_overlay(src, fh)
+        with open(hdr, "rb") as fh:
+            self.assertEqual(fh.read(), BASE["nWiiURuntime/include/runtime/execution_image.h"])
+        self.assertEqual(int(os.stat(hdr).st_mtime), 1000)
+        self.assertFalse(os.path.exists(os.path.join(src, "docs/added.md")))
+        self.assertEqual(saved_manifest(src), man)
+
+    def test_genid_reports_src_drift_in_the_shard_closure_only(self):
+        src = os.path.join(self.td, "s")
+        os.makedirs(src)
+        apply_overlay_file(src, self.overlay({}, BASE)[0])
+        self.assertEqual(wbh.genid(src)["drift"], [])
+        write_tree(src, {"nWiiURuntime/src/gx2_runtime.cpp": b"int drift;\n"})   # not in the closure
+        self.assertEqual(wbh.genid(src)["drift"], [])
+        hdr = "nWiiURuntime/include/runtime/execution_image.h"
+        write_tree(src, {hdr: b"// drifted\n"})
+        self.assertEqual(wbh.genid(src)["drift"], [hdr])
+        # the same file coming from an overlay is the overlay's content, not drift
+        members, nm = self._members(self.overlay({}, BASE)[0])
+        self.assertEqual(wbh.genid(src, members, None, nm)["drift"], [])
+
+    def test_full_overlay_repairs_drift_without_new_mtimes(self):
+        src = os.path.join(self.td, "s")
+        os.makedirs(src)
+        apply_overlay_file(src, self.overlay({}, BASE)[0])
+        g0 = wbh.genid(src)["genid"]
+        mt = os.path.join(src, ".wb", "manifest.tsv")
+        os.utime(mt, (2000, 2000))
+        for p in BASE:
+            os.utime(os.path.join(src, p), (1500, 1500))
+        hdr = "nWiiURuntime/include/runtime/execution_image.h"
+        write_tree(src, {hdr: b"// left by a failed apply\n"})          # new mtime (now)
+        self.assertNotEqual(wbh.genid(src)["genid"], g0)
+        ov, st = self.overlay({}, BASE)                                    # --old-manifest EMPTY: full overlay
+        self.assertEqual(st["added"], len(BASE))
+        members, nm = self._members(ov)
+        g = wbh.genid(src, members, None, nm)
+        self.assertEqual((g["genid"], g["drift"]), (g0, []))               # identity of the real tree: no refusal
+        r = apply_overlay_file(src, ov)
+        self.assertEqual((r["repaired"], r["unchanged"]), (1, len(BASE) - 1))
+        self.assertEqual(int(os.stat(os.path.join(src, hdr)).st_mtime), 2000)   # recorded time, not now
+        self.assertEqual(int(os.stat(os.path.join(src, "CMakeLists.txt")).st_mtime), 1500)  # untouched
+        self.assertEqual(wbh.genid(src)["genid"], g0)
+
     def test_export_fingerprint_changes_with_the_export(self):
         e = os.path.join(self.td, "e")
         write_tree(e, {"program.cmake": b"x", "shards/a.cpp": b"1"})

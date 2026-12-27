@@ -30,12 +30,17 @@ Backend parse_backend(const char* value);
 Backend selected_backend();
 const char* backend_name(Backend b);
 
-enum class Stage { vertex, fragment };
+// compute: the stream-out kernel (latte_shader.h translate_streamout_compute):
+// uniform buffers set 2 binding 0/1 -> [[buffer(0/1)]], the readonly storage
+// buffer set 0 binding 0 -> [[buffer(2)]], the read-write one set 1 binding 0
+// -> [[buffer(3)]] (SDL_GPU Metal compute order: uniform, readonly, readwrite).
+enum class Stage { vertex, fragment, compute };
 
 struct Binding {
     uint32_t set{};
     uint32_t binding{};
-    bool uniform_buffer{};   // else a combined image sampler
+    bool uniform_buffer{};   // else a combined image sampler (or, for
+                             // compute, a storage buffer at msl_buffer)
     uint32_t msl_buffer{};   // valid for uniform buffers
     uint32_t msl_texture{};  // valid for samplers
     uint32_t msl_sampler{};

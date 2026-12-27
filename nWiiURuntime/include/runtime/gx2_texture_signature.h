@@ -8,6 +8,8 @@
 #include <span>
 #include <vector>
 
+#include "runtime/write_gen.h"
+
 namespace nwii::runtime {
 
 // A guest may rewrite a sampled image in place (e.g. video planes), and
@@ -218,6 +220,9 @@ struct TextureSignatureState {
     uint64_t signature{};
     uint64_t checked_swap{};
     bool valid{};
+    // nxgen: image-range write generation the signature was taken at
+    bool gen_ok{};
+    uint32_t gen{};
 };
 
 inline constexpr uint64_t kTextureCheckForced = ~uint64_t{0};
@@ -252,6 +257,61 @@ TextureValidation validate_texture_signature(TextureSignatureState& state,
         return TextureValidation::first;
     }
     return same ? TextureValidation::unchanged : TextureValidation::changed;
+}
+
+// nxgen (write_gen.h): validate_texture_signature with the image range's
+// write generation `gen` read BEFORE compute(). Same once-per-swap gate. A
+// texture whose generation did not move since its last signature is
+// unchanged without hashing (fast); verify hashes anyway and counts a
+// different signature as a mismatch (then it is reported changed: correct).
+template <typename Compute>
+TextureValidation validate_texture_signature_gen(TextureSignatureState& state, uint64_t swap,
+                                                 uint32_t gen, bool fast, bool verify,
+                                                 wgen::KindCounters& counters, Compute&& compute,
+                                                 bool* mismatch = nullptr) {
+    if (!texture_check_due(state, swap)) {
+        return TextureValidation::skip;
+    }
+    const bool can_reuse = state.valid && state.gen_ok && state.gen == gen;
+    if (can_reuse && fast && !verify) {
+        state.checked_swap = swap;
+        wgen::KindCounters::inc(counters.reuse[wgen::kTexture]);
+        return TextureValidation::unchanged;
+    }
+    const uint64_t current = compute();
+    const bool had = state.valid;
+    const bool same = had && state.signature == current;
+    if (can_reuse) {
+        wgen::KindCounters::inc(counters.checked[wgen::kTexture]);
+        if (!same) {
+            wgen::KindCounters::inc(counters.bad[wgen::kTexture]);
+            if (mismatch) *mismatch = true;
+        } else if (fast) {
+            wgen::KindCounters::inc(counters.reuse[wgen::kTexture]);
+        }
+    } else {
+        wgen::KindCounters::inc(counters.fresh[wgen::kTexture]);
+    }
+    state.signature = current;
+    state.checked_swap = swap;
+    state.valid = true;
+    state.gen = gen;
+    state.gen_ok = true;
+    if (!had) {
+        return TextureValidation::first;
+    }
+    return same ? TextureValidation::unchanged : TextureValidation::changed;
+}
+
+// textfix2: is a cached upload stale? Off (revalidate false) = never; else
+// the once-per-swap gate above, stale only when the content changed since
+// the recorded signature (the first check records it).
+template <typename Compute>
+bool texture_upload_stale(bool revalidate, TextureSignatureState& state,
+                          uint64_t swap, Compute&& compute) {
+    if (!revalidate) return false;
+    return validate_texture_signature(state, swap, compute) ==
+           TextureValidation::changed;
 }
 
 }  // namespace nwii::runtime

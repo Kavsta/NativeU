@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 // hitch2 NWIIU_DL_ARENA_FAST (default off): free-block bookkeeping of the
 // display-list replay arena (pure, unit tested).
 //
@@ -133,6 +135,9 @@ public:
         }
         return true;
     }
+
+    // nustate (savestate.h).
+    NWII_STATE_FIELDS(by_addr_, by_cap_)
 
 private:
     void erase_by_cap(uint32_t capacity, uint32_t address) {

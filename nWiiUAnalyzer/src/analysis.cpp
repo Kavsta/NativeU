@@ -560,7 +560,7 @@ CtrSource ctr_source(const Section& section, uint32_t start,
 }
 }
 
-Analysis analyze(const RpxImage& image) {
+Analysis analyze(const RpxImage& image, const std::set<uint32_t>& extra_roots) {
     Analysis analysis;
     std::map<uint32_t, uint32_t> branch_targets;
     for (const auto& relocation : image.relocations) {
@@ -587,6 +587,11 @@ Analysis analyze(const RpxImage& image) {
     };
 
     add_root(image.entry_point, "entry_point");
+    for (const uint32_t seed : extra_roots) {
+        if ((seed & 3) == 0) {
+            add_root(seed, "seed");
+        }
+    }
     for (const auto& relocation : image.relocations) {
         if (relocation.target_address.has_value()) {
             add_root(*relocation.target_address, "relocation");

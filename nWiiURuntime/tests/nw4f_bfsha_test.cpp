@@ -259,6 +259,49 @@ void P17_display_list_walk() {
           "P17 parsed list feeds the shared synthesis");
 }
 
+
+// Display lists stored back to back (no padding): each stage keeps only its own list.
+void P19_adjacent_display_lists() {
+    Spec s;
+    s.pack_dls = true;
+    s.stages.push_back({5, ps_dl(216), program(216, 1)});   // like a 1728-byte PS followed by a bigger one
+    s.stages.push_back({5, ps_dl(1378), program(1378, 2)});
+    s.stages.push_back({2, vs_dl(4), program(4, 3)});
+    s.programs = {{2, 0}, {2, 1}};
+    const auto r = nw4f::parse_bfsha(build(s));
+    check(r.archive.has_value() && r.archive->stages.size() == 3, "P19 packed archive parses");
+    const auto& a = *r.archive;
+    check(a.stages[0].dl_words == ps_dl(216), "P19 first list stops at the next record's list");
+    check(a.stages[1].dl_words == ps_dl(1378), "P19 second list intact");
+    check(a.stages[0].dl_words_overrun.size() == ps_dl(216).size() + ps_dl(1378).size() + vs_dl(4).size(),
+          "P19 overrun view kept as the alternate");
+    check(a.stages[1].dl_words_overrun.size() > a.stages[1].dl_words.size(), "P19 second stage overruns into the vs list");
+    check(a.stages[2].dl_words_overrun.empty(), "P19 last stage has no alternate");
+    check(a.stages[2].dl_words == vs_dl(4), "P19 last list intact");
+    const auto d = pm4::decode_list(a.stages[0].dl_words);
+    check(pm4::synth_pixel(d).has_value() && pm4::synth_pixel(d)->program_size() == 216 * 8,
+          "P19 registers now agree with the record size");
+}
+
+// Two records pointing at the very same list both keep it whole (shared list, no truncation).
+void P20_shared_display_list() {
+    Spec s;
+    s.stages.push_back({5, ps_dl(2), program(2, 1)});
+    s.stages.push_back({5, ps_dl(3), program(3, 2)});
+    auto bytes = build(s);
+    const auto r0 = nw4f::parse_bfsha(bytes);
+    check(r0.archive.has_value(), "P20 base parses");
+    // point record 1's list at record 0's list
+    const size_t r0at = r0.archive->stages[0].record_offset, r1at = r0.archive->stages[1].record_offset;
+    const uint32_t rel0 = static_cast<uint32_t>(bytes[r0at + 0x14]) << 24 | static_cast<uint32_t>(bytes[r0at + 0x15]) << 16 |
+                          static_cast<uint32_t>(bytes[r0at + 0x16]) << 8 | bytes[r0at + 0x17];
+    put32(bytes, r1at + 0x14, static_cast<uint32_t>(static_cast<int64_t>(r0at + 0x14 + rel0) - static_cast<int64_t>(r1at + 0x14)));
+    const auto r = nw4f::parse_bfsha(bytes);
+    check(r.archive.has_value() && r.archive->stages[0].dl_words == ps_dl(2) &&
+              r.archive->stages[1].dl_words == ps_dl(2),
+          "P20 shared list stays whole for both records");
+}
+
 }  // namespace
 
 int main() {
@@ -280,6 +323,8 @@ int main() {
     P16_lz_wrapped_roundtrip();
     P17_display_list_walk();
     P18_program_tail();
+    P19_adjacent_display_lists();
+    P20_shared_display_list();
     std::printf("nw4f_bfsha_test: %d checks passed\n", g_checks);
     return 0;
 }

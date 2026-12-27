@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/state_archive.h"
+
 #include "runtime/cafe_input.h"
 #include "runtime/kpad_pro.h"
 
@@ -75,6 +77,8 @@ void kpad_pro_set_mode_for_test(int mode);  // -1 = environment
 
 class CafePadscore {
 public:
+    // nustate (savestate.h).
+    void state_io(state::Archive& nwii_ar) { nwii_ar.fields(state_); }
     CafePadscore() = default;
     CafePadscore(const CafePadscore&) = delete;
     CafePadscore& operator=(const CafePadscore&) = delete;

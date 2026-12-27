@@ -1,5 +1,6 @@
 // pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
 #undef NDEBUG
+#include "runtime/state_archive.h"
 #include "runtime/gx2_dl_sampler.h"
 #include "runtime/gx2_blend_constant.h"
 #include "runtime/cafe_runtime.h"
@@ -126,6 +127,8 @@ constexpr uint32_t kDrawDoneImport = 0xC0006168;
 constexpr uint32_t kWaitForVsyncImport = 0xC0006AE8;
 constexpr uint32_t kSwapScanBuffersImport = 0xC0006A90;
 constexpr uint32_t kGetSwapStatusImport = 0xC0006348;
+constexpr uint32_t kGetSwapIntervalImportNx30 = 0xC0007F10;
+constexpr uint32_t kFramePinWords = 0x22100000;
 constexpr uint32_t kVertexShader = 0x2B000001;
 constexpr uint32_t kInitTextureImport = 0xC0006498;
 constexpr uint32_t kTexture = 0x27000000;
@@ -1415,6 +1418,21 @@ void test_texture_invalidate_ranges_and_recheck_flag() {
                       ranges[0].second == 0x200 &&
                       !runtime.gx2().take_texture_recheck(),
                   "ranged TEXTURE invalidate is recorded as a range");
+
+    // An unmapped range (null image pointer) is a no-op, not a fault.
+    {
+        CPUContext cpu;
+        cpu.pc = kInvalidateImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0x42;
+        cpu.gpr[4] = 0;
+        cpu.gpr[5] = 0x3C000;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "unmapped-range invalidate returns");
+        test::require(runtime.gx2().take_texture_invalidates().empty() &&
+                          !runtime.gx2().take_texture_recheck(),
+                      "unmapped-range invalidate records nothing");
+    }
 }
 
 void test_invalidate_none_mode_skips_validation() {
@@ -1440,7 +1458,7 @@ void test_invalidate_none_mode_skips_validation() {
                   "GX2Invalidate with mode NONE returns without touching state");
 }
 
-void test_invalidate_unmapped_buffer_faults_atomically() {
+void test_invalidate_unmapped_buffer_is_noop() {
     auto image = make_image();
     image.imports.emplace(
         kInvalidateImport,
@@ -1458,12 +1476,11 @@ void test_invalidate_unmapped_buffer_faults_atomically() {
     cpu.gpr[5] = 0x270;
     const auto stop = executor.run(cpu, 1);
 
-    test::require(stop.category == StopCategory::guest_fault &&
-                      stop.fault_access == MemoryAccess::read &&
-                      stop.fault_address == kInvalBuffer &&
-                      stop.fault_width == 0x270 &&
+    // Hardware and Cemu only sync caches for the range: an unmapped range
+    // is a no-op and leaves the GX2 state untouched.
+    test::require(stop.category == StopCategory::instruction_budget &&
                       runtime.gx2().state() == before,
-                  "GX2Invalidate faults on unmapped buffer before state change");
+                  "GX2Invalidate of an unmapped buffer is a no-op");
 }
 
 void test_calc_fetch_shader_size_matches_latte_formula() {
@@ -3924,6 +3941,50 @@ void test_copy_surface_bc1_linear_special_to_tiled() {
     }
 }
 
+// A multisampled source that is not GPU-resident has no guest-memory content
+// to resolve: GX2CopySurface returns without touching the destination.
+void test_copy_surface_msaa_source_is_skipped() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x174, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(
+        kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+    for (const auto [surface, pixels, aa] :
+         std::array{std::array<uint32_t, 3>{kSurface, kCopySource, 1},
+                    std::array<uint32_t, 3>{destination_surface, kCopyDestination, 0}}) {
+        image.memory.write32(surface + 0x00, 1, 0);
+        image.memory.write32(surface + 0x04, 8, 0);
+        image.memory.write32(surface + 0x08, 8, 0);
+        image.memory.write32(surface + 0x0C, 1, 0);
+        image.memory.write32(surface + 0x10, 1, 0);
+        image.memory.write32(surface + 0x14, 0x1A, 0);
+        image.memory.write32(surface + 0x18, aa, 0);
+        image.memory.write32(surface + 0x1C, 1, 0);
+        image.memory.write32(surface + 0x20, 0x100, 0);
+        image.memory.write32(surface + 0x24, pixels, 0);
+        image.memory.write32(surface + 0x30, 2, 0);
+        image.memory.write32(surface + 0x3C, 8, 0);
+    }
+    image.memory.write32(kCopySource, 0x11223344, 0);
+    image.memory.write32(kCopyDestination, 0x55667788, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      image.memory.read32(kCopyDestination, 0) == 0x55667788,
+                  "GX2CopySurface skips a non-resident multisampled source");
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -5097,6 +5158,42 @@ void test_init_color_buffer_regs_supports_rgba8() {
         "GX2InitColorBufferRegs derives registers for RGBA8");
 }
 
+// Multisampled 1280x720 RGBA8 2X target: registers stay per-pixel (pitch
+// 1280, 720 rows); only the image size carries the sample count.
+void test_init_color_buffer_regs_msaa_2x() {
+    auto image = make_image();
+    image.memory.map(kColorBuffer, 0x9C, {true, true, false});
+    image.imports.emplace(
+        kInitColorBufferImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2InitColorBufferRegs"});
+    image.memory.write32(kColorBuffer + 0x00, 1, 0);
+    image.memory.write32(kColorBuffer + 0x04, 1280, 0);
+    image.memory.write32(kColorBuffer + 0x08, 720, 0);
+    image.memory.write32(kColorBuffer + 0x0C, 1, 0);
+    image.memory.write32(kColorBuffer + 0x10, 1, 0);
+    image.memory.write32(kColorBuffer + 0x14, 0x1A, 0);
+    image.memory.write32(kColorBuffer + 0x18, 1, 0);
+    image.memory.write32(kColorBuffer + 0x1C, 0x80000003u, 0);
+    image.memory.write32(kColorBuffer + 0x30, 4, 0);
+    image.memory.write32(kColorBuffer + 0x34, 0xD0000, 0);
+    image.memory.write32(kColorBuffer + 0x7C, 1, 0);
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = kInitColorBufferImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kColorBuffer;
+    const auto stop = executor.run(cpu, 1);
+    test::require(
+        stop.category == StopCategory::instruction_budget &&
+            image.memory.read32(kColorBuffer + 0x88, 0) ==
+                ((1280u / 8u - 1u) | ((1280u * 720u / 64u - 1u) << 10)) &&
+            image.memory.read32(kColorBuffer + 0x8C, 0) == 0x08000468,
+        "GX2InitColorBufferRegs sizes a 2X target per pixel");
+}
+
 void test_set_color_buffer_regs_tracks_bound_target() {
     auto image = make_image();
     image.memory.map(kColorBuffer, 0x9C, {true, true, false});
@@ -5346,6 +5443,181 @@ void test_swap_scan_buffers_advances_status() {
         "GX2SwapScanBuffers advances completed headless presentation");
 }
 
+// nx30: NWIIU_NX_TARGET_FPS=30 + NWIIU_FRAME_PIN_30 pin a synthetic 60-fps frame-mode block to its 30-fps values at
+// every swap and floor the swap interval at 2 while pinned; GX2GetSwapInterval still returns the game's value.
+// nxreview: a restored save state brings its swap interval; GX2GetSwapInterval (nx30 guest copy) answers it, not the
+// interval of the session that loaded the state.
+void test_get_swap_interval_after_state_load() {
+    auto make = [] {
+        auto image = make_image();
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        return image;
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    nwii::runtime::state::Archive out;
+    {
+        auto image = make();
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 2);
+        runtime.gx2().state_io(out);
+    }
+    auto image = make();
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    call(executor, kSetSwapIntervalImport, 1);
+    nwii::runtime::state::Archive in(out.buffer());
+    runtime.gx2().state_io(in);
+    test::require(runtime.gx2().state().swap_interval == 2, "state load: interval restored");
+    test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 2, "state load: GX2GetSwapInterval answers the restored interval");
+}
+
+void test_frame_target_pins_mode_and_interval() {
+    auto make = [] {
+        auto image = make_image();
+        image.memory.map(kFramePinWords, 16, {true, true, false});
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        image.imports.emplace(kSwapScanBuffersImport, nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+        return image;
+    };
+    auto set_mode60 = [](ExecutionImage& image) {
+        image.memory.write32(kFramePinWords, 0, 0);
+        image.memory.write32(kFramePinWords + 4, 0x42700000, 0);  // 60.0f
+        image.memory.write32(kFramePinWords + 8, 0x3F800000, 0);  // step 1.0f
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    setenv("NWIIU_NX_TARGET_FPS", "30", 1);
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    {
+        auto image = make();
+        set_mode60(image);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        test::require(runtime.gx2().state().swap_interval == 1, "nx30: interval 1 before the first pinned swap");
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 1 &&
+                          image.memory.read32(kFramePinWords + 4, 0) == 0x41F00000 &&
+                          image.memory.read32(kFramePinWords + 8, 0) == 0x40000000,
+                      "nx30: swap pins the 30-fps mode words");
+        test::require(runtime.gx2().state().swap_interval == 2, "nx30: pinned -> interval floor 2");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 1, "nx30: the game reads back its own interval");
+        call(executor, kSetSwapIntervalImport, 1);
+        test::require(runtime.gx2().state().swap_interval == 2, "nx30: SetSwapInterval(1) while pinned -> 2");
+        // the game switches to its 60 mode again (scene init): next swap re-pins
+        set_mode60(image);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 8, 0) == 0x40000000 &&
+                          runtime.gx2().state().swap_interval == 2,
+                      "nx30: re-pinned after the game's switch");
+        // foreign value (another mode / version): untouched, the game's interval rules again
+        image.memory.write32(kFramePinWords + 4, 0x41A00000, 0);  // 20.0f
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 4, 0) == 0x41A00000 &&
+                          runtime.gx2().state().swap_interval == 1,
+                      "nx30: foreign words untouched, floor released");
+    }
+    auto untouched = [&](const char* what) {
+        auto image = make();
+        set_mode60(image);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 0 && runtime.gx2().state().swap_interval == 1, what);
+    };
+    // target without a pin row: ignored (an interval floor alone would be slow motion)
+    unsetenv("NWIIU_FRAME_PIN_30");
+    untouched("nx30: no pin row = no floor, no write");
+    // word off
+    unsetenv("NWIIU_NX_TARGET_FPS");
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    untouched("nx30: off = untouched");
+    unsetenv("NWIIU_FRAME_PIN_30");
+}
+
+// nxcadence: NWIIU_NX_CADENCE=20 floors the interval at 3 and pins the 20 row, also over the game's own 30 mode;
+// GX2GetSwapInterval still returns the game's value. Without the 20 row the word does nothing.
+void test_cadence_pins_interval_and_row() {
+    auto make = [] {
+        auto image = make_image();
+        image.memory.map(kFramePinWords, 16, {true, true, false});
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        image.imports.emplace(kSwapScanBuffersImport, nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+        return image;
+    };
+    auto set = [](ExecutionImage& image, uint32_t mode, uint32_t fps, uint32_t step) {
+        image.memory.write32(kFramePinWords, mode, 0);
+        image.memory.write32(kFramePinWords + 4, fps, 0);
+        image.memory.write32(kFramePinWords + 8, step, 0);
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    setenv("NWIIU_NX_CADENCE", "20", 1);
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    setenv("NWIIU_FRAME_PIN_20", "22100000:0>2;22100004:42700000>41A00000;22100008:3F800000>40400000", 1);
+    {
+        auto image = make();
+        set(image, 0, 0x42700000, 0x3F800000);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 2 &&
+                          image.memory.read32(kFramePinWords + 8, 0) == 0x40400000 &&
+                          runtime.gx2().state().swap_interval == 3, "cadence 20: row and floor 3");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 1, "cadence: guest interval unchanged");
+        set(image, 1, 0x41F00000, 0x40000000);  // the game's own 30 mode (title / map)
+        call(executor, kSetSwapIntervalImport, 2);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 4, 0) == 0x41A00000 &&
+                          runtime.gx2().state().swap_interval == 3, "cadence: native 30 mode re-pinned to 20");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 2, "cadence: guest interval unchanged (30)");
+    }
+    unsetenv("NWIIU_FRAME_PIN_20");
+    {
+        auto image = make();
+        set(image, 0, 0x42700000, 0x3F800000);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 0 && runtime.gx2().state().swap_interval == 1,
+                      "cadence 20 without the 20 row: untouched");
+    }
+    unsetenv("NWIIU_FRAME_PIN_30");
+    unsetenv("NWIIU_NX_CADENCE");
+}
+
 } // namespace
 
 int main() {
@@ -5387,11 +5659,14 @@ int main() {
     test_set_tv_scale_records_observed_dimensions();
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
+    test_frame_target_pins_mode_and_interval();
+    test_cadence_pins_interval_and_row();
+    test_get_swap_interval_after_state_load();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();
     test_texture_invalidate_ranges_and_recheck_flag();
     test_invalidate_none_mode_skips_validation();
-    test_invalidate_unmapped_buffer_faults_atomically();
+    test_invalidate_unmapped_buffer_is_noop();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
     test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
@@ -5419,6 +5694,7 @@ int main() {
     test_depth_copy_captures_temporary_descriptors();
     test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
+    test_copy_surface_msaa_source_is_skipped();
     test_copy_surface_bc1_linear_special_to_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();
@@ -5477,6 +5753,7 @@ int main() {
     test_init_color_buffer_regs_uses_selected_mip_layout();
     test_init_color_buffer_regs_writes_reached_latte_words();
     test_init_color_buffer_regs_supports_rgba8();
+    test_init_color_buffer_regs_msaa_2x();
     test_set_color_buffer_regs_tracks_bound_target();
     test_gpu_cycle_queries_return_retirable_values();
     test_wait_for_vsync_completes_host_frame_interval();

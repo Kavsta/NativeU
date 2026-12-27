@@ -68,6 +68,7 @@ struct Spec {
     uint8_t version[4] = {3, 5, 0, 4};
     uint16_t bom = 0xFEFF;
     bool fix_size = true;
+    bool pack_dls = false;  // all display lists back to back (no padding between them), programs after
 };
 
 inline void put32(std::vector<uint8_t>& b, size_t at, uint32_t v) {
@@ -116,15 +117,32 @@ inline std::vector<uint8_t> build(const Spec& spec) {
         record_at.push_back(b.size());
         b.resize(b.size() + 0x18, 0);
     }
+    std::vector<size_t> packed_dl_at;
+    if (spec.pack_dls) {
+        align(b, 0x40);
+        for (const auto& s : spec.stages) {
+            packed_dl_at.push_back(b.size());
+            for (const uint32_t w : s.dl) {
+                b.resize(b.size() + 4);
+                put32(b, b.size() - 4, w);
+            }
+        }
+        b.resize(b.size() + 0x20, 0);
+    }
     for (size_t i = 0; i < spec.stages.size(); ++i) {
         const auto& s = spec.stages[i];
-        align(b, 0x40);
-        const size_t dl_at = b.size();
-        for (const uint32_t w : s.dl) {
-            b.resize(b.size() + 4);
-            put32(b, b.size() - 4, w);
+        size_t dl_at;
+        if (spec.pack_dls) {
+            dl_at = packed_dl_at[i];
+        } else {
+            align(b, 0x40);
+            dl_at = b.size();
+            for (const uint32_t w : s.dl) {
+                b.resize(b.size() + 4);
+                put32(b, b.size() - 4, w);
+            }
+            b.resize(b.size() + 0x20, 0);  // zero padding after the list
         }
-        b.resize(b.size() + 0x20, 0);  // zero padding after the list
         align(b, 0x100);
         const size_t prog_at = b.size();
         b.insert(b.end(), s.program.begin(), s.program.end());

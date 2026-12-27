@@ -181,6 +181,15 @@ with tempfile.TemporaryDirectory() as d:
     rd = stc.read_journal(cache)
     expect(len(rd) == 1 and stc.identity(rd[0]) == stc.identity(r), "journal roundtrip (damaged tail skipped)")
     expect(stc.read_src_dir(cache)[stc.key_hex(key)]["fetch_program"] == fetch_bytes, "src blob roundtrip")
+    # the same blob stored as an NWZ1 container (zcache.h) reads the same
+    sp = os.path.join(cache, "src", stc.key_hex(key) + ".nwsrc")
+    plain = open(sp, "rb").read()
+    frame = subprocess.run(["zstd", "-c", "-q", "-3"], input=plain, capture_output=True).stdout
+    open(sp, "wb").write(b"NWZ1" + struct.pack("<IIIQ", 1, 0, 0, len(plain)) + frame)
+    expect(stc.read_src_dir(cache)[stc.key_hex(key)]["fetch_program"] == fetch_bytes, "packed src blob roundtrip")
+    open(sp, "wb").write(b"NWZ1" + struct.pack("<IIIQ", 1, 0, 0, len(plain) + 1) + frame)
+    expect(stc.key_hex(key) not in stc.read_src_dir(cache), "bad packed size is skipped")
+    open(sp, "wb").write(plain)
 
     def run(*a):
         return subprocess.run([sys.executable, "-I", TOOL] + list(a), capture_output=True, text=True)

@@ -344,16 +344,39 @@ public:
     // csrender stage 2d VERIFY: every read made while an overlay is set is
     // reported (bytes as returned, served by the copies or not); nullptr = off.
     void check(rthread::ReadCheck* c) { check_ = c; }
+    // nxrender NWIIU_UNIFORM_BULK: no overlay, no verify, no snapshot: every read goes to live memory, so one
+    // read_bytes of a range equals the per-word reads of it.
+    bool plain_live() const { return overlay_ == nullptr && check_ == nullptr && snapshot_ == nullptr; }
 
     // Borrow only a complete range from the current immutable command.
     // During verification retain the original individual read reports.
     const uint8_t* captured_span(uint32_t address, uint32_t bytes) const {
         if (!overlay_ || check_ || !bytes || uint64_t{address} + bytes > 0x100000000ull)
             return nullptr;
+        if (rd32census::on()) [[unlikely]]
+            return rd32census::count_read([&] { return overlay_->find(address, bytes); });
         return overlay_->find(address, bytes);
     }
 
+    // nxsnapspan NWIIU_NX_SNAPSPAN: the bytes every read8/16/32 of [address, address + size) would return, from ONE
+    // lookup: the overlay copy holding the whole range (any copy covering an address holds its queue-time bytes),
+    // or live memory when no captured range touches the range. nullptr = read word by word (partly captured,
+    // snapshot bound, read check set, page not fast-readable).
+    const uint8_t* struct_span(uint32_t address, uint64_t size) const {
+        if (!size || check_ != nullptr || snapshot_ != nullptr || uint64_t{address} + size > 0x100000000ull)
+            return nullptr;
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, size)) return p;
+            if (!overlay_->clear_of(address, size)) return nullptr;
+        }
+        return live_.fast_read_span(address, size);
+    }
     uint8_t read8(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr && rd32census::on()) [[unlikely]]
+            return rd32census::count_read([&] { return read8_x(address, pc); });
+        return read8_x(address, pc);
+    }
+    uint8_t read8_x(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
             const uint8_t* p = overlay_->find(address, 1);
             if (check_ != nullptr) [[unlikely]] {
@@ -372,6 +395,11 @@ public:
         return live_.read8(address, pc);
     }
     uint16_t read16(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr && rd32census::on()) [[unlikely]]
+            return rd32census::count_read([&] { return read16_x(address, pc); });
+        return read16_x(address, pc);
+    }
+    uint16_t read16_x(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
             const uint8_t* p = overlay_->find(address, 2);
             if (check_ != nullptr) [[unlikely]] {
@@ -399,6 +427,11 @@ public:
         return live_.read16(address, pc);
     }
     uint32_t read32(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr && rd32census::on()) [[unlikely]]
+            return rd32census::count_read([&] { return read32_x(address, pc); });
+        return read32_x(address, pc);
+    }
+    uint32_t read32_x(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
             const uint8_t* p = overlay_->find(address, 4);
             if (check_ != nullptr) [[unlikely]] {
@@ -441,9 +474,24 @@ public:
             return nullptr;
         return live_.fast_read_span(address, size);
     }
+    // nxF3a (NWIIU_NX_SHADER_BULK): the live bytes of a whole range, only when
+    // every read32 of it would come from live memory too: no snapshot, no
+    // verify, no captured byte in the range, every page fast-readable. Null
+    // otherwise (the caller reads word by word). Borrow for one compare / copy.
+    const uint8_t* live_span(uint32_t address, uint64_t size) const {
+        if (size == 0 || snapshot_ != nullptr || check_ != nullptr ||
+            (overlay_ != nullptr && !overlay_->clear_of(address, size)))
+            return nullptr;
+        return live_.fast_read_span(address, size);
+    }
     // A captured contiguous span is immutable for this command's lifetime.
     // Signatures can hash it directly without copying the draw data again.
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+        if (overlay_ != nullptr && rd32census::on()) [[unlikely]]
+            return rd32census::count_read([&] { return flat_span_x(address, size); });
+        return flat_span_x(address, size);
+    }
+    const uint8_t* flat_span_x(uint32_t address, uint64_t size) const {
         if (overlay_ != nullptr) {
             const uint8_t* p = overlay_->find(address, size);
             if (check_ != nullptr) [[unlikely]] {
@@ -497,6 +545,14 @@ public:
     bool live_only() const { return snapshot_ == nullptr; }
     void read_bytes(uint32_t address, std::span<uint8_t> output,
                     uint32_t pc) const {
+        if (overlay_ != nullptr && rd32census::on()) [[unlikely]] {
+            rd32census::count_read([&] { read_bytes_x(address, output, pc); return 0; });
+            return;
+        }
+        read_bytes_x(address, output, pc);
+    }
+    void read_bytes_x(uint32_t address, std::span<uint8_t> output,
+                      uint32_t pc) const {
         if (overlay_ != nullptr && !output.empty()) {
             if (const uint8_t* p = overlay_->find(address, output.size())) {
                 std::copy_n(p, output.size(), output.data());

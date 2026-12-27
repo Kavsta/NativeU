@@ -1,4 +1,5 @@
 #include "runtime/save_journal.h"
+#include "runtime/fs_replace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -286,7 +287,7 @@ std::error_code replace_file(const fs::path& source,
     }
     return {};
 #else
-    if (::rename(source.c_str(), destination.c_str()) != 0) {
+    if (::nwii::runtime::fsx::replace_c(source.c_str(), destination.c_str()) != 0) {
         return system_error_code();
     }
     return {};

@@ -1,4 +1,5 @@
 #include "runtime/first_launch.h"
+#include "runtime/fs_replace.h"
 
 #include "runtime/compile_progress.h"
 #include "runtime/wua_vfs.h"
@@ -132,7 +133,7 @@ bool commit_marker(const std::filesystem::path& cache_dir, const std::string& te
             return false;
         }
     }
-    std::filesystem::rename(tmp, path, ec);
+    ::nwii::runtime::fsx::replace(tmp, path, ec);
     if (ec) {
         std::filesystem::remove(tmp, ec);
         return false;

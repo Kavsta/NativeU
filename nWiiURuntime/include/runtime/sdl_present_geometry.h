@@ -38,10 +38,10 @@ struct GpuWindowSize {
     }
 };
 
-// An opaque window displays RGB even where the guest left zero alpha.
-// Keep raw scan targets intact. Only the composited screenshot drops alpha.
-inline bool save_present_bmp(SDL_Surface* frame, SDL_WindowFlags flags, const char* path) {
-    if ((flags & SDL_WINDOW_TRANSPARENT) != 0 || !SDL_ISPIXELFORMAT_ALPHA(frame->format)) {
+// Writes RGB only (24-bit BMP) unless keep_alpha or the surface has no alpha.
+// The pixels of `frame` are never modified.
+inline bool save_bmp_rgb(SDL_Surface* frame, bool keep_alpha, const char* path) {
+    if (keep_alpha || !SDL_ISPIXELFORMAT_ALPHA(frame->format)) {
         return SDL_SaveBMP(frame, path);
     }
     SDL_Surface* rgb = SDL_ConvertSurface(frame, SDL_PIXELFORMAT_BGR24);
@@ -49,6 +49,26 @@ inline bool save_present_bmp(SDL_Surface* frame, SDL_WindowFlags flags, const ch
     const bool saved = SDL_SaveBMP(rgb, path);
     SDL_DestroySurface(rgb);
     return saved;
+}
+
+// An opaque window displays RGB even where the guest left zero alpha.
+// Keep raw scan targets intact. Only the composited screenshot drops alpha.
+inline bool save_present_bmp(SDL_Surface* frame, SDL_WindowFlags flags, const char* path) {
+    return save_bmp_rgb(frame, (flags & SDL_WINDOW_TRANSPARENT) != 0, path);
+}
+
+// wp6b: the TV/DRC scanout ignores alpha, but a guest scan buffer often holds
+// alpha 0 where the 3D scene was composited (Yoshi's Woolly World cutscene:
+// the final pass writes RGB with alpha 0). SDL_SaveBMP writes a 32-bit V5 BMP
+// with an alpha mask, and viewers that honour it show those areas as plain
+// white, which looked like a broken composite. Scan dumps (frame_/drc_<swap>.bmp)
+// are therefore written as the scanout shows them (RGB); NWIIU_FRAME_DUMP_ALPHA=1
+// keeps the raw guest alpha for scan-target alpha debugging.
+inline bool frame_dump_keep_alpha(const char* env_value) {
+    return env_value != nullptr && env_value[0] == '1' && env_value[1] == '\0';
+}
+inline bool save_scan_bmp(SDL_Surface* frame, bool keep_alpha, const char* path) {
+    return save_bmp_rgb(frame, keep_alpha, path);
 }
 
 inline SDL_FRect fit(int output_width, int output_height,

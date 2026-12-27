@@ -1,6 +1,10 @@
 #pragma once
+#include "runtime/hot_imports.h"
 
+#include "runtime/ppc_semantics.h"  // RelocSite (nxleafblk --reloc-static)
 #include "runtime/execution_image.h"
+#include "runtime/block_chain.h"
+#include "runtime/shard_abi.h"
 
 #include <array>
 #include <atomic>
@@ -14,6 +18,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace nwii::runtime {
@@ -57,7 +62,9 @@ struct ExecutionStop {
     bool hle_trace_truncated{};
 };
 
-enum class HleAction { return_to_lr, reschedule, exit };
+// resume (nxslice, slice_inline.h): the handler replaced the context (cpu.pc is where the thread goes on) and the
+// scheduler decided the thread keeps its core: continue at cpu.pc in the same slice, no slice end.
+enum class HleAction { return_to_lr, reschedule, exit, resume };
 enum class SliceCategory { quantum, reschedule, terminal };
 
 struct ExecutionSlice {
@@ -65,7 +72,7 @@ struct ExecutionSlice {
     std::optional<ExecutionStop> terminal;
 };
 
-using NativeThunk = void (*)(CPUContext&, GuestMemory&);
+// NativeThunk and PinnedBlock: runtime/shard_abi.h (buildsplit; generated shards include that header, not this one).
 
 // Host-thread mode (NWIIU_HOST_THREADS): every HLE call runs inside this gate
 // so Cafe OS state (scheduler, sync objects, heaps, FS, GX2) is only touched
@@ -77,6 +84,7 @@ public:
     virtual void leave() = 0;
 };
 using HleHandler = std::function<HleAction(CPUContext&, GuestMemory&)>;
+struct ImportTls;  // nximport: executor.cpp, the per-host-thread import state
 
 class Executor {
 public:
@@ -85,6 +93,23 @@ public:
     // dispatcher around it); NWIIU_NATIVE_CHAIN=2 enters it directly.
     void register_native(uint32_t address, uint64_t instruction_count,
                          NativeThunk thunk, NativeThunk block = nullptr);
+    // pinregs: blocks generated with --pinned-args also hand over their
+    // pinned-convention body. With NWIIU_PINNED_ENTRY=1 (default off) the
+    // direct-entry paths (NWIIU_NATIVE_CHAIN=2) call it from the dispatch loop
+    // instead of going through `block` (the standard entry, which pays
+    // pin::enter's register saves on every dispatch). Same decisions, same
+    // state at every return; without the word nothing changes.
+    template<class Pinned>
+    void register_native(uint32_t address, uint64_t instruction_count,
+                         NativeThunk thunk, NativeThunk block, Pinned* pinned) {
+        register_native_pinned(address, instruction_count, thunk, block,
+                               reinterpret_cast<PinnedBlock>(pinned));
+    }
+    void register_native_pinned(uint32_t address, uint64_t instruction_count,
+                                NativeThunk thunk, NativeThunk block,
+                                PinnedBlock pinned);
+    bool pinned_entry() const { return pinned_entry_; }
+    void set_pinned_entry(bool enabled) { pinned_entry_ = enabled; }  // tests, before registration
     void register_patch(uint32_t address, NativeThunk thunk);
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
@@ -99,6 +124,11 @@ public:
     // declaration (hand-written dispatchers, tests, older modules that tested
     // every transition) any address is accepted.
     void declare_patch_coverage(std::span<const uint32_t> addresses);
+    // nxleafblk --reloc-static: the generated registry hands over every
+    // relocated branch site; g_reloc_static_ok is set when each word in this
+    // image decodes to the baked target (relocated_branch_target), else the
+    // blocks keep reading their words. Returns the result.
+    bool arm_static_relocations(std::span<const RelocSite> sites);
     uint64_t native_dispatch_count() const {
         return native_dispatch_count_.load(std::memory_order_relaxed);
     }
@@ -113,7 +143,45 @@ public:
     // its shard dispatcher. Any per-dispatch diagnostic env keeps 0.
     int native_chain() const { return native_chain_; }
     void set_native_chain(int mode) { native_chain_ = mode; }  // tests
+    // nxperf (setter only, NO env word: NWIIU_SLICE_SLACK=64 livelocked the Yoshi title in Ryujinx at start-up, not
+    // root-caused; machine.cpp's budget bookkeeping (remaining = budget - executed) assumes exact slices). Default 0: a native block that is larger than the instructions
+    // left in the slice still runs natively when it overshoots the slice end by at most n instructions, instead of
+    // being interpreted one instruction at a time. The slice (and cpu.instruction_count) then ends up to n
+    // instructions late; thread interleaving changes, so it is a per-profile switch, off for reference runs.
+    void set_slice_slack(uint32_t instructions) { slice_slack_ = instructions; }
+    // nxguest NWIIU_INDIRECT_CHAIN=1 (default off; forced off by any
+    // per-dispatch diagnostic): publish the native table in cpu.chain_pages so
+    // blocks generated with --indirect-chain tail-call bclr/bcctr targets
+    // (block_chain.h indirect_target). Effective only with NWIIU_NATIVE_CHAIN=2.
+    void set_indirect_chain(bool enabled) { indirect_chain_ = enabled; }
+    bool indirect_chain() const { return indirect_chain_; }
+    // nxguest NWIIU_EXIT_CAUSES=1: why the lean loop was re-entered or left,
+    // per process (the bench prints them per window). Counting is off unless
+    // enabled (one predictable branch per dispatch).
+    struct ExitCauses {
+        uint64_t ret{};        // re-dispatch at cpu.lr: a bclr (blr) return
+        uint64_t ctr{};        // re-dispatch at cpu.ctr: a bcctr
+        uint64_t after_import{};  // re-dispatch right after a lean import call
+        uint64_t other{};      // any other unchained edge (non-target, guard)
+        uint64_t imports{};    // import calls handled in the lean loop
+        uint64_t end_budget{}; // loop left: slice end or block does not fit
+        uint64_t end_other{};  // loop left: no native block, unaligned, bypass, pending import
+        uint64_t bails{};      // nxguest --bail-miss: instructions handed to the interpreter
+        uint64_t bail_class[5]{};  // GuestMemory::miss_class of the bailed access
+        uint32_t bail_page{};      // most frequent bailed page in the window (sampled 1/16)
+        uint64_t direct_imports{};  // nximport --direct-imports: imports run in place from a block
+        uint64_t direct_misses{};   // pin::import_entry entered, import left to the executor
+        uint64_t stale_entries{};   // nxctxkeep: lean-loop arrivals with chaining off by a passed endpoint
+    };
+    static void set_exit_causes(bool enabled);
+    static ExitCauses exit_causes();
+    static bool exit_causes_on();      // nximport: pin::import_entry's miss count
+    static void note_direct_miss();
     void register_hle(uint32_t address, HleHandler handler);
+    // pmstall NWIIU_HOT_IMPORT (hot_imports.h): a gate-free fast handler tried before the registered handler on
+    // the lean import path; it completes the call (true) or declines without side effects (false).
+    void register_fast_hle(uint32_t address, FastHleBinding binding);
+    const std::map<uint32_t, FastHleBinding>& fast_hle_handlers() const { return fast_hle_; }
     void set_trace_enabled(bool enabled) { trace_enabled_ = enabled; }
     void snapshot_trace(ExecutionStop& stop, uint32_t active_thread) const;
     void step(CPUContext& cpu);
@@ -123,15 +191,21 @@ public:
     ExecutionSlice run_slice(CPUContext& cpu,
                              uint64_t absolute_instruction_endpoint,
                              uint32_t active_thread);
+    // nximport --direct-imports (runtime/direct_import.h): run the import at
+    // cpu.pc from inside a chain, as the lean loop would. Called by
+    // pin::import_entry with the context flushed and the slice not exhausted.
+    // True = handled and returned through lr (cpu.pc == cpu.lr), go on in
+    // place; false = left to the executor (cpu.import_pending says why, 0 =
+    // nothing was done).
+    bool direct_import(CPUContext& cpu);
 
 private:
+    bool lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin, ImportTls& tls);
     ExecutionStop with_faulting_word(ExecutionStop stop) const;
     [[noreturn]] void unsupported(uint32_t pc, const char* reason);
-    struct RegisteredNative {
-        uint64_t instruction_count{};
-        NativeThunk thunk{};
-        NativeThunk block{};
-    };
+    // nxguest: one layout with the generated code's view (block_chain.h).
+    using RegisteredNative = ChainSlot;
+    static_assert(std::is_same_v<NativeThunk, ChainThunk>);
     void lean_dispatch(CPUContext& cpu, uint64_t endpoint,
                        uint64_t& dispatches);
     using NativePage = std::array<RegisteredNative, 0x4000>;
@@ -142,6 +216,8 @@ private:
 
     ExecutionImage& image_;
     std::vector<std::unique_ptr<NativePage>> native_pages_;
+    // nxguest: raw page pointers (same pages) for cpu.chain_pages.
+    std::vector<const ChainSlot*> chain_directory_;
     std::map<uint32_t, RegisteredNative> unaligned_native_thunks_;
     std::set<uint32_t> patched_addresses_;
     std::optional<std::set<uint32_t>> patch_coverage_;
@@ -162,5 +238,15 @@ private:
     bool hle_trace_truncated_{};
     bool trace_enabled_{};
     int native_chain_{};
+    uint32_t slice_slack_{};
+    bool indirect_chain_{};
+    // pinregs NWIIU_PINNED_ENTRY: RegisteredNative::block holds the pinned
+    // body (bit-cast) for every block registered with one. A build is either
+    // all pinned or all plain, so one flag describes every `block`.
+    bool pinned_entry_{};
+    bool pinned_blocks_{};
+    bool plain_blocks_{};
+    // Last member: shard objects built against the previous header keep every other offset (runtime-only relinks).
+    std::map<uint32_t, FastHleBinding> fast_hle_;
 };
 } // namespace nwii::runtime
