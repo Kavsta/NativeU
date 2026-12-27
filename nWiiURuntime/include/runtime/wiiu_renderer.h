@@ -13828,23 +13828,6 @@ private:
         return ok;
     }
 
-    // Renderer thread only. All submission paths use 48 kHz stereo S16.
-    static constexpr int kAudioBytesPerMs = 48 * 2 * sizeof(int16_t);
-
-    void finish_audio_submit(uint32_t swap, int before) {
-        if (!audio_priming_ && !audio_queue_trace_) return;
-        const int queued = SDL_GetAudioStreamQueued(audio_);
-        if (queued < 0) fail("SDL_GetAudioStreamQueued");
-        if (audio_priming_ && queued >= audio_buffer_ms_ * kAudioBytesPerMs) {
-            if (!SDL_ResumeAudioStreamDevice(audio_)) fail("SDL_ResumeAudioStreamDevice");
-            audio_priming_ = false;
-        }
-        if (audio_queue_trace_) {
-            std::fprintf(stderr, "AUDIO-QUEUE swap=%u before=%d after=%d priming=%d\n",
-                         swap, before, queued, static_cast<int>(audio_priming_));
-        }
-    }
-
     void queue_audio() {
         std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
         while (cafe_.pop_audio_frame(samples)) {
