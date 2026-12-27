@@ -475,6 +475,51 @@ static void test_drain_stale_job() {
     fs::remove_all(root);
 }
 
+// cpak-drain review (12-27): a reader waiting for chunk K could lose it when another reader evicted K (the cache was
+// full of pending chunks) between the worker's finish() and the waiter taking the lock back: fetch() returned nullptr
+// and the read failed (short read + stats().errors) for a chunk that decoded fine. Tiny cache (3 slots), no
+// read-ahead, 2 workers, 6 readers on random chunks: every read must succeed with the right bytes.
+static void test_evict_while_waiting() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak5-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(64 * 4096, 51);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    setenv("NWIIU_FS_CPAK_THREAD", "2", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
+    setenv("NWIIU_FS_CPAK_CACHE_KB", "0", 1);  // slots_cap = 3
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    unsetenv("NWIIU_FS_CPAK_CACHE_KB");
+    require(pk != nullptr && pk->worker_thread(), "evict: open: " + error);
+    std::atomic<int> bad{0};
+    std::vector<std::thread> readers;
+    const auto until = steady_clock::now() + milliseconds(600);
+    for (uint32_t r = 0; r < 6; ++r)
+        readers.emplace_back([&, r] {
+            uint32_t seed = 77 + r;
+            std::string b(100, '\0');
+            while (steady_clock::now() < until && bad.load() == 0) {
+                seed = seed * 1103515245u + 12345u;
+                const uint64_t off = uint64_t((seed >> 8) % 64) * 4096 + 7;
+                if (pk->read(0, off, b.data(), 100) != 100 || b != text.substr(off, 100)) bad.fetch_add(1);
+            }
+        });
+    for (auto& t : readers) t.join();
+    pk->drain();
+    const auto st = pk->stats();
+    require(bad.load() == 0 && st.errors == 0, "evict: reads failed while their chunk was evicted (bad " +
+                                                   std::to_string(bad.load()) + ", errors " + std::to_string(st.errors) + ")");
+    require(st.reads > 100, "evict: enough reads (" + std::to_string(st.reads) + ")");
+    pk.reset();
+    fs::remove_all(root);
+}
+
 // relsize: content_pack_test --same <index A> <index B>: every file of pack B read through the runtime reader must
 // equal the same file of pack A (whole, in 8 MiB pieces, plus random ranges). Checks a re-packed (chunked) pack
 // against the pack it was made from without the loose files. --bench <index> [MiB] prints the cpakbench line.
@@ -677,6 +722,7 @@ int main(int argc, char** argv) {
     test_chunked(0, dict);
     test_chunked_words();
     test_drain_stale_job();
+    test_evict_while_waiting();
     std::puts("content_pack_test OK");
     return 0;
 }
