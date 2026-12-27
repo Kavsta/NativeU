@@ -85,6 +85,7 @@ inline bool store(const std::string& path, const std::string& text, const std::v
 
 struct Stats {
     uint64_t lazy_skipped = 0, compiled = 0, disk_hits = 0, disk_stores = 0, verified = 0, mismatches = 0;
+    uint64_t failed = 0;  // eatcrash: kernels whose late compile failed (NX: no offline SPIR-V in the pack)
 };
 
 // Mode 1: the SPIR-V for `text` from `dir` or compiled (and stored). dir "" = no disk.
@@ -100,6 +101,33 @@ inline std::vector<uint32_t> get(const std::string& text, const std::string& dir
     ++stats.compiled;
     if (!dir.empty() && store(path_for(dir, text), text, out)) ++stats.disk_stores;
     return out;
+}
+
+// eatcrash (2026-12-26): the late compile for mode 1, never throws. The in-line path compiled inside translate's
+// try (a failure became the kernel's error and the kernel was skipped); the late compile ran outside any try, so a
+// failure (NX: the shaderc stand-in throws when the pack has no spv for the kernel) escaped the render thread ->
+// std::terminate (card: crash when Yoshi gets eaten, a new CPU-rejected / refused stream-out kernel; rig b39 swap
+// 3190 "Latte stream-out: nx: no offline SPIR-V for 42509d2b6f96bb91"). false = no SPIR-V: `error` holds the reason
+// (kept, so a failed kernel is not recompiled on every job), stats.failed counts it; the caller skips the job.
+inline bool ensure(std::vector<uint32_t>& spirv, std::string& error, const std::string& text, const std::string& dir,
+                   const std::function<std::vector<uint32_t>(const std::string&)>& compile, Stats& stats) {
+    if (!spirv.empty()) return true;
+    if (!error.empty()) return false;
+    try {
+        spirv = get(text, dir, compile, stats);
+    } catch (const std::exception& e) {
+        spirv.clear();
+        error = e.what();
+    } catch (...) {
+        spirv.clear();
+        error = "stream-out SPIR-V compile failed";
+    }
+    if (spirv.empty() && error.empty()) error = "stream-out SPIR-V compile gave no words";
+    if (!error.empty()) {
+        ++stats.failed;
+        return false;
+    }
+    return true;
 }
 
 // Verify: `compiled` (in-line result) against the stored file; stores it when there is none.

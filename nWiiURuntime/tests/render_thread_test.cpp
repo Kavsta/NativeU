@@ -1901,8 +1901,33 @@ static void test_desc_cache_stream(uint32_t slots, size_t ring_slots, bool hold)
     if (slots <= 32) test::require(st.misses > 0 && arena_copies > 0, "few slots: misses fell back to copies");
 }
 
+// nxresolve1: peek_ticket addresses ticket t's slot only while t is published and not completed.
+void test_peek_ticket() {
+    rt::Ring<int> ring(4, 0);
+    test::require(ring.peek_ticket(1) == nullptr, "peek_ticket: nothing published");
+    for (int i = 1; i <= 3; ++i) {
+        ring.begin() = i * 10;
+        test::require(ring.commit() == static_cast<uint64_t>(i), "ticket numbers");
+    }
+    test::require(ring.peek_ticket(0) == nullptr && ring.peek_ticket(4) == nullptr, "peek_ticket: out of range");
+    for (uint64_t t = 1; t <= 3; ++t)
+        test::require(ring.peek_ticket(t) != nullptr && *ring.peek_ticket(t) == static_cast<int>(t) * 10,
+                      "peek_ticket: slot of ticket t");
+    test::require(ring.peek_ticket(1) == ring.peek(), "ticket completed()+1 is peek()");
+    ring.take();
+    ring.complete();
+    test::require(ring.peek_ticket(1) == nullptr && *ring.peek_ticket(2) == 20, "completed tickets are gone");
+    ring.begin() = 40;
+    ring.commit();
+    ring.begin() = 50;  // wraps onto ticket 1's slot
+    ring.commit();
+    test::require(*ring.peek_ticket(5) == 50 && *ring.peek_ticket(4) == 40 && *ring.peek_ticket(2) == 20,
+                  "peek_ticket after wrap");
+}
+
 int main() {
     test_parse_mode();
+    test_peek_ticket();
     test_parse_ring_slots();
     test_ring_single_thread();
     test_gated_producer_handoff();

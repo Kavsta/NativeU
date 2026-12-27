@@ -4,8 +4,11 @@
 //                                          written by tools/nx_cpak.py) must be byte-identical; listings must match
 #include "runtime/content_pack.h"
 
+#include <zstd.h>
+
 #include "cpak_test_util.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +19,8 @@
 #include <iterator>
 #include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace fs = std::filesystem;
 namespace cpak = nwii::runtime::cpak;
@@ -78,7 +83,382 @@ static int cross_check(const fs::path& index, const fs::path& content) {
     return 0;
 }
 
+
+// ---- relsize: version 2 (chunked zstd)
+static std::string texty(size_t n, uint32_t seed) {  // compressible: words from a small alphabet
+    std::string s;
+    s.reserve(n + 16);
+    while (s.size() < n) {
+        seed = seed * 1103515245u + 12345u;
+        const uint32_t w = (seed >> 16) % 61;
+        s += "yarn";
+        s += char('a' + w % 26);
+        s += char('0' + w % 10);
+        if (w % 7 == 0) s += "\n";
+    }
+    s.resize(n);
+    return s;
+}
+static void rewrite_sum(std::string& idx) {
+    const uint64_t sum = cpak::fnv1a64(idx.data() + cpak::kHeaderBytes, idx.size() - cpak::kHeaderBytes);
+    std::memcpy(idx.data() + 40, &sum, 8);
+}
+static void copy_pack(const fs::path& index, const fs::path& to, size_t parts) {
+    fs::create_directories(to.parent_path());
+    fs::copy_file(index, to, fs::copy_options::overwrite_existing);
+    for (size_t i = 0; i < parts; ++i) {
+        char s[8];
+        std::snprintf(s, sizeof s, ".%03zu", i);
+        fs::copy_file(index.string() + s, to.string() + s, fs::copy_options::overwrite_existing);
+    }
+}
+
+static void test_chunked(int threads, const std::string& dict) {
+    const bool threaded = threads > 0;
+    const std::string tag = std::string(threaded ? "threads " + std::to_string(threads) : "inline") + (dict.empty() ? "" : "+dict") + ": ";
+    setenv("NWIIU_FS_CPAK_THREAD", std::to_string(threads).c_str(), 1);
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak2-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const uint32_t C = 65536;
+    const std::string text = texty(1300000, 5), noise = pattern(300000, 9);
+    const std::string mixed = texty(200000, 6) + pattern(200000, 7) + texty(215000, 8);  // raw chunks inside
+    write(content / "Stage" / "Text.gfa", text);
+    write(content / "Stage" / "noise.bfstm", noise);
+    write(content / "Stage" / "Sub" / "Mixed.bin", mixed);
+    write(content / "a.txt", "hello");
+    write(content / "exact.bin", texty(2 * C, 11));  // size = a whole number of chunks
+    write(content / "empty.bin", "");
+    fs::create_directories(content / "EmptyDir");
+    const auto index = root / "title" / "content.cpak";
+    const size_t parts = cpak_test::pack_v2(content, index, C, 300000, 4096, 3, dict);
+    require(parts >= 2, tag + "two parts");
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    require(pk != nullptr, tag + "open v2: " + error);
+    require(pk->version() == 2 && pk->chunk_bytes() == C && pk->dict_bytes() == dict.size(), tag + "v2 header");
+    require(pk->worker_thread() == threaded, tag + "decode thread mode");
+    require(pk->stored_bytes() < pk->total_bytes() && pk->total_bytes() == text.size() + noise.size() + mixed.size() + 5 + 2 * C,
+            tag + "stored smaller than raw");
+    const auto id = [&](const char* name) { return pk->find(name)->file; };
+    require(pk->files()[id("stage/text.gfa")].chunked, tag + "compressible file is chunked");
+    require(!pk->files()[id("stage/noise.bfstm")].chunked, tag + "incompressible file stays raw (version-1 read path)");
+    require(!pk->files()[id("a.txt")].chunked && !pk->files()[id("empty.bin")].chunked, tag + "tiny/empty files raw");
+    require(pk->files()[id("stage/sub/mixed.bin")].chunked, tag + "mixed file chunked");
+    require(pk->find("emptydir") && pk->find("emptydir")->is_dir && pk->list("Stage")->size() == 3, tag + "listings");
+    // whole files + streams, every file
+    for (const auto& f : pk->files()) {
+        const auto src = slurp(content / f.name);
+        std::string back(src.size() + 10, '\1');
+        require(pk->read(id(f.name.c_str()), 0, back.data(), back.size()) == src.size(), tag + "whole read size: " + f.name);
+        back.resize(src.size());
+        require(back == src, tag + "whole read bytes: " + f.name);
+        require(read_stream(*pk, id(f.name.c_str())) == src, tag + "stream bytes: " + f.name);
+    }
+    // random access: any (offset, length), chunk edges included
+    uint32_t seed = 77;
+    const auto rnd = [&] { seed = seed * 1103515245u + 12345u; return seed >> 8; };
+    const std::pair<const char*, const std::string*> subjects[] = {
+        {"Stage/Text.gfa", &text}, {"Stage/Sub/Mixed.bin", &mixed}, {"Stage/noise.bfstm", &noise}};
+    std::string buf;
+    for (int i = 0; i < 1500; ++i) {
+        const auto& [name, src] = subjects[i % 3];
+        uint64_t off = rnd() % src->size();
+        size_t len = 1 + rnd() % (i % 10 == 0 ? 400000 : 9000);
+        if (i % 13 == 0) off = (off / C) * C;                      // chunk start
+        if (i % 17 == 0) len = size_t(C - off % C);                // ends on a chunk edge
+        if (i % 19 == 0) { off = (off / C) * C; len = 3 * C; }     // whole chunks only (direct path)
+        const size_t want = size_t(std::min<uint64_t>(len, src->size() - off));
+        buf.assign(len, '\2');
+        require(pk->read(id(name), off, buf.data(), len) == want && buf.compare(0, want, *src, off, want) == 0,
+                tag + "random read " + name + " @" + std::to_string(off) + "+" + std::to_string(len));
+    }
+    require(pk->read(id("Stage/Text.gfa"), text.size(), buf.data(), 10) == 0, tag + "read at EOF");
+    // sequential small reads through the stream: served by read-ahead when there is a worker
+    {
+        const auto mid = pk->stats();
+        require(mid.errors == 0 && mid.chunks > 0, tag + "random reads decoded chunks");
+        pk = cpak::Pack::open(index, &error);  // empty chunk cache: the stream below is served by read-ahead alone
+        require(pk != nullptr, tag + "reopen");
+        const auto before = pk->stats();
+        auto sb = pk->open_stream(id("Stage/Text.gfa"));
+        std::istream in(sb.get());
+        std::string piece(3000, '\0');
+        uint64_t pos = 0;
+        while (pos + 3000 <= text.size()) {
+            in.read(piece.data(), 3000);
+            require(in.gcount() == 3000 && piece == text.substr(pos, 3000), tag + "sequential read at " + std::to_string(pos));
+            pos += 3000;
+            if (threaded && pos % 60000 == 0) pk->drain();  // deterministic: the queued read-ahead lands first
+        }
+        in.seekg(-7, std::ios::end);
+        in.read(piece.data(), 100);
+        require(in.gcount() == 7 && piece.substr(0, 7) == text.substr(text.size() - 7), tag + "stream tail");
+        pk->drain();
+        const auto after = pk->stats();
+        if (threaded) require(after.ahead_hits > before.ahead_hits + 5, tag + "read-ahead chunks were used");
+        else require(after.ahead_chunks == 0, tag + "no read-ahead without a worker");
+    }
+    // concurrent readers
+    {
+        std::vector<std::thread> pool;
+        std::atomic<int> bad{0};
+        for (int t = 0; t < 4; ++t) {
+            pool.emplace_back([&, t] {
+                uint32_t s = 1000 + t;
+                std::string b;
+                for (int i = 0; i < 300; ++i) {
+                    s = s * 1103515245u + 12345u;
+                    const std::string& src = (i + t) % 2 ? text : mixed;
+                    const uint32_t file = (i + t) % 2 ? id("Stage/Text.gfa") : id("Stage/Sub/Mixed.bin");
+                    const uint64_t off = (s >> 8) % src.size();
+                    const size_t len = 1 + (s >> 4) % 150000;
+                    const size_t want = size_t(std::min<uint64_t>(len, src.size() - off));
+                    b.assign(len, '\3');
+                    if (pk->read(file, off, b.data(), len) != want || b.compare(0, want, src, off, want) != 0) ++bad;
+                }
+            });
+        }
+        for (auto& t : pool) t.join();
+        require(bad == 0, tag + "concurrent reads");
+    }
+    pk->drain();
+    const auto st = pk->stats();
+    require(st.errors == 0 && st.chunks > 0 && st.chunk_raw_bytes > 0 && st.stored_read > 0, tag + "decode stats");
+    {
+        // HW probe on the synthetic pack: runs, checks its own bytes, reports sizes
+        const auto b = pk->bench(1 << 20);
+        require(b.ok && b.files > 0 && b.chunks > 0 && b.raw > b.stored && b.decoded_raw > b.decoded_stored, tag + "bench");
+        require(b.line().find("cpakbench: ok=1") == 0 && b.line().find("decode_mb_s=") != std::string::npos, tag + "bench line");
+        require(pk->stats().errors == 0, tag + "bench leaves no errors");
+    }
+    if (threaded) require(st.worker_decodes == st.chunks && st.caller_decodes == 0, tag + "decode only on the worker thread");
+    else require(st.caller_decodes == st.chunks && st.worker_decodes == 0, tag + "inline decode");
+
+    // a damaged chunk fails its reads (short read + error), other chunks and files still read
+    {
+        const auto bad = root / "bad" / "content.cpak";
+        copy_pack(index, bad, parts);
+        const auto& fe = pk->files()[id("Stage/Text.gfa")];
+        require(fe.size > 6 * C, tag + "text spans chunks");
+        // chunk 3 of Text.gfa: flip one stored byte in its middle. Chunk offsets come from the index chunk table.
+        const std::string idx = slurp(index);
+        uint32_t nparts = 0, nfiles = 0, ndirs = 0, strtab = 0;
+        std::memcpy(&nfiles, idx.data() + 12, 4);
+        std::memcpy(&ndirs, idx.data() + 16, 4);
+        std::memcpy(&nparts, idx.data() + 20, 4);
+        std::memcpy(&strtab, idx.data() + 28, 4);
+        const size_t table = cpak::kHeaderBytes + nparts * cpak::kPartBytes + nfiles * cpak::kFileBytesV2 + ndirs * cpak::kDirBytes + strtab;
+        uint64_t at = fe.offset;
+        uint32_t len3 = 0;
+        for (uint32_t c = 0; c <= 3; ++c) {
+            uint32_t w = 0;
+            std::memcpy(&w, idx.data() + table + (fe.chunk_first + c) * 4, 4);
+            require((w & cpak::kChunkRawBit) == 0, tag + "text chunks are compressed");
+            if (c < 3) at += w;
+            else len3 = w;
+        }
+        char suffix[8];
+        std::snprintf(suffix, sizeof suffix, ".%03u", unsigned(fe.part));
+        {
+            std::fstream part(bad.string() + suffix, std::ios::in | std::ios::out | std::ios::binary);
+            part.seekg(std::streamoff(at + len3 / 2));
+            char b = 0;
+            part.get(b);
+            part.seekp(std::streamoff(at + len3 / 2));
+            part.put(char(b ^ 0x5a));
+        }
+        auto bp = cpak::Pack::open(bad, &error);
+        require(bp != nullptr, tag + "damaged-chunk pack still opens (index intact): " + error);
+        const uint32_t tf = bp->find("Stage/Text.gfa")->file;
+        std::string b(size_t(C), '\0');
+        require(bp->read(tf, 0, b.data(), C) == C && b == text.substr(0, C), tag + "chunk 0 of the damaged file reads");
+        require(bp->read(tf, 3 * uint64_t(C) + 100, b.data(), 50) == 0, tag + "partial read of the damaged chunk fails");
+        require(bp->read(tf, 3 * uint64_t(C) + 100, b.data(), 50) == 0, tag + "and fails again (not cached as good)");
+        std::string big2(size_t(4 * C), '\0');
+        require(bp->read(tf, 2 * uint64_t(C), big2.data(), big2.size()) == 0, tag + "direct read across the damaged chunk fails");
+        require(bp->read(tf, 4 * uint64_t(C), b.data(), C) == C && b == text.substr(4 * size_t(C), C), tag + "chunk after the damage reads");
+        require(read_stream(*bp, tf).size() < text.size(), tag + "stream stops at the damage");
+        require(read_stream(*bp, bp->find("Stage/Sub/Mixed.bin")->file) == mixed, tag + "other files unaffected");
+        require(bp->stats().errors >= 3, tag + "errors counted");
+    }
+    // damaged / inconsistent version-2 indexes are refused
+    {
+        const auto bad = root / "bad2" / "content.cpak";
+        copy_pack(index, bad, parts);
+        const std::string good = slurp(index);
+        uint32_t nparts = 0, nfiles = 0, ndirs = 0, strtab = 0, nchunks = 0;
+        std::memcpy(&nfiles, good.data() + 12, 4);
+        std::memcpy(&ndirs, good.data() + 16, 4);
+        std::memcpy(&nparts, good.data() + 20, 4);
+        std::memcpy(&strtab, good.data() + 28, 4);
+        std::memcpy(&nchunks, good.data() + 52, 4);
+        const size_t files_at = cpak::kHeaderBytes + nparts * cpak::kPartBytes;
+        const size_t table = files_at + nfiles * cpak::kFileBytesV2 + ndirs * cpak::kDirBytes + strtab;
+        const auto refuse = [&](std::string idx, const char* why, const char* what) {
+            rewrite_sum(idx);
+            write(bad, idx);
+            require(!cpak::Pack::open(bad, &error) && error.find(why) != std::string::npos,
+                    tag + what + " refused (" + error + ")");
+        };
+        {
+            std::string w = good;
+            const uint32_t chunk = 65536 + 4096;  // not a power of two
+            std::memcpy(w.data() + 48, &chunk, 4);
+            refuse(w, "chunk size", "odd chunk size");
+        }
+        {
+            std::string w = good;  // one chunk length off by one: the sum no longer matches stored_size
+            uint32_t v = 0;
+            std::memcpy(&v, w.data() + table, 4);
+            v += 1;
+            std::memcpy(w.data() + table, &v, 4);
+            refuse(w, "add up", "chunk length sum");
+        }
+        {
+            std::string w = good;  // zero-length chunk
+            const uint32_t v = 0;
+            std::memcpy(w.data() + table + 4, &v, 4);
+            refuse(w, "chunk length", "zero chunk");
+        }
+        size_t chunked_file = nfiles;
+        for (uint32_t i = 0; i < nfiles; ++i) {
+            uint32_t method = 0;
+            std::memcpy(&method, good.data() + files_at + i * cpak::kFileBytesV2 + 68, 4);
+            if (method == 1) { chunked_file = i; break; }
+        }
+        require(chunked_file < nfiles, tag + "found a chunked entry");
+        {
+            std::string w = good;  // chunk_first beyond the table
+            const uint32_t v = nchunks;
+            std::memcpy(w.data() + files_at + chunked_file * cpak::kFileBytesV2 + 64, &v, 4);
+            refuse(w, "chunk table range", "chunk_first out of range");
+        }
+        {
+            std::string w = good;  // unknown method
+            const uint32_t v = 7;
+            std::memcpy(w.data() + files_at + chunked_file * cpak::kFileBytesV2 + 68, &v, 4);
+            refuse(w, "bad method", "unknown method");
+        }
+        {
+            std::string w = good;  // stored range past the part
+            const uint64_t v = uint64_t(1) << 40;
+            std::memcpy(w.data() + files_at + chunked_file * cpak::kFileBytesV2 + 56, &v, 8);
+            refuse(w, "outside its part", "stored size past the part");
+        }
+        write(bad, good.substr(0, good.size() - 3));
+        require(!cpak::Pack::open(bad, &error), tag + "truncated v2 index refused");
+        write(bad, good);
+        require(cpak::Pack::open(bad, &error) != nullptr, tag + "intact copy opens");
+    }
+    pk.reset();
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    fs::remove_all(root);
+}
+
+static void test_chunked_words() {
+    // NWIIU_FS_CPAK_AHEAD_KB=0: no read-ahead; NWIIU_FS_CPAK_STEAL_MS=0: the caller may decode a chunk nobody started
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak3-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(900000, 21);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    std::string error;
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
+    {
+        auto pk = cpak::Pack::open(index, &error);
+        require(pk != nullptr, "words: open");
+        require(read_stream(*pk, 0) == text, "words: bytes without read-ahead");
+        pk->drain();
+        require(pk->stats().ahead_chunks == 0 && pk->stats().caller_decodes == 0, "AHEAD_KB=0: no read-ahead, worker decodes");
+    }
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    setenv("NWIIU_FS_CPAK_STEAL_MS", "0", 1);
+    {
+        auto pk = cpak::Pack::open(index, &error);
+        require(pk != nullptr, "words: open 2");
+        std::string b(100, '\0');
+        for (uint64_t off = 10; off + 100 < text.size(); off += 4096 * 5)
+            require(pk->read(0, off, b.data(), 100) == 100 && b == text.substr(off, 100), "STEAL_MS=0 bytes");
+        pk->drain();
+        const auto st = pk->stats();
+        require(st.errors == 0 && st.caller_decodes + st.worker_decodes == st.chunks, "STEAL_MS=0 stats");
+    }
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");
+    // 4 MiB chunks (the largest size) and a chunk-size-1 file
+    {
+        const auto c2 = root / "t2" / "content";
+        const std::string big = texty((4u << 20) + 12345, 31), edge = texty((4u << 20) - 1, 32);
+        write(c2 / "big.gfa", big);
+        write(c2 / "edge.gfa", edge);
+        cpak_test::pack_v2(c2, root / "t2" / "content.cpak", 4u << 20);
+        auto pk = cpak::Pack::open(root / "t2" / "content.cpak", &error);
+        require(pk != nullptr && pk->chunk_bytes() == (4u << 20), "4 MiB chunks open: " + error);
+        require(read_stream(*pk, pk->find("big.gfa")->file) == big && read_stream(*pk, pk->find("edge.gfa")->file) == edge,
+                "4 MiB chunk bytes");
+        std::string b(40000, '\0');
+        require(pk->read(pk->find("big.gfa")->file, (4u << 20) - 30000, b.data(), b.size()) == b.size() &&
+                    b == big.substr((4u << 20) - 30000, b.size()), "read across a 4 MiB chunk edge");
+    }
+    fs::remove_all(root);
+}
+
+// relsize: content_pack_test --same <index A> <index B>: every file of pack B read through the runtime reader must
+// equal the same file of pack A (whole, in 8 MiB pieces, plus random ranges). Checks a re-packed (chunked) pack
+// against the pack it was made from without the loose files. --bench <index> [MiB] prints the cpakbench line.
+static int same_packs(const fs::path& ia, const fs::path& ib) {
+    std::string error;
+    auto a = cpak::Pack::open(ia, &error);
+    require(a != nullptr, "open " + ia.string() + ": " + error);
+    auto b = cpak::Pack::open(ib, &error);
+    require(b != nullptr, "open " + ib.string() + ": " + error);
+    uint64_t bytes = 0, ranges = 0;
+    uint32_t seed = 99;
+    std::string x(8u << 20, '\0'), y(8u << 20, '\0');
+    for (uint32_t i = 0; i < b->files().size(); ++i) {
+        const auto& f = b->files()[i];
+        const auto na = a->find(f.name);
+        require(na && !na->is_dir && na->size == f.size, "in A with the same size: " + f.name);
+        require(a->files()[na->file].sha256 == f.sha256, "index sha256 equal: " + f.name);
+        for (uint64_t off = 0; off < f.size; off += x.size()) {
+            const size_t n = size_t(std::min<uint64_t>(x.size(), f.size - off));
+            require(a->read(na->file, off, x.data(), n) == n && b->read(i, off, y.data(), n) == n &&
+                        std::memcmp(x.data(), y.data(), n) == 0, "bytes of " + f.name + " @" + std::to_string(off));
+            bytes += n;
+        }
+        for (int k = 0; k < 4 && f.size > 1; ++k) {
+            seed = seed * 1103515245u + 12345u;
+            const uint64_t off = (uint64_t(seed) * 2654435761u) % f.size;
+            seed = seed * 1103515245u + 12345u;
+            const size_t n = size_t(std::min<uint64_t>(1 + (seed >> 8) % 700000, f.size - off));
+            require(a->read(na->file, off, x.data(), n) == n && b->read(i, off, y.data(), n) == n &&
+                        std::memcmp(x.data(), y.data(), n) == 0, "range of " + f.name + " @" + std::to_string(off));
+            ++ranges;
+        }
+    }
+    b->drain();
+    const auto st = b->stats();
+    require(st.errors == 0, "no read errors");
+    std::printf("content_pack same OK: %zu files, %llu bytes, %llu random ranges; B: version %u, chunk %u, stored %llu, "
+                "chunks decoded %llu (worker %llu, caller %llu), ahead hits %llu\n",
+                b->files().size(), (unsigned long long)bytes, (unsigned long long)ranges, b->version(), b->chunk_bytes(),
+                (unsigned long long)b->stored_bytes(), (unsigned long long)st.chunks, (unsigned long long)st.worker_decodes,
+                (unsigned long long)st.caller_decodes, (unsigned long long)st.ahead_hits);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 4 && std::string(argv[1]) == "--same") return same_packs(argv[2], argv[3]);
+    if (argc >= 3 && std::string(argv[1]) == "--bench") {
+        std::string error;
+        auto pk = cpak::Pack::open(argv[2], &error);
+        require(pk != nullptr, "open: " + error);
+        const auto b = pk->bench(uint64_t(argc > 3 ? std::atoi(argv[3]) : 64) << 20);
+        std::puts(b.line().c_str());
+        return b.ok ? 0 : 1;
+    }
     if (argc == 3) return cross_check(argv[1], argv[2]);
     const auto root = fs::temp_directory_path() /
                       ("nwiiu-cpak-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -214,7 +594,18 @@ int main(int argc, char** argv) {
         require(!cpak::Pack::open(root / "bad" / "content.cpak", &error), "short index refused");
     }
     require(cpak::fold("A/./b//C.BIN/") == "a/b/c.bin", "fold");
+    require(pk->version() == 1 && pk->chunk_bytes() == 0 && pk->stored_bytes() == pk->total_bytes() && !pk->worker_thread(),
+            "version 1 pack: no codec");
+    pk.reset();
     fs::remove_all(root);
+    // relsize: version 2
+    const std::string dict = texty(3000, 5);  // raw-content dictionary
+    test_chunked(1, {});
+    test_chunked(0, {});
+    test_chunked(3, {});
+    test_chunked(2, dict);
+    test_chunked(0, dict);
+    test_chunked_words();
     std::puts("content_pack_test OK");
     return 0;
 }

@@ -589,8 +589,12 @@ bool psq_gqr0_site(const PpcInstruction& instruction) {
 // emitted no pc store, so only the helper arm stores the literal pc (the fast
 // arm cannot fault and reads no pc); otherwise the fast arm advances the pc
 // like the helper. `pc` is the pc expression the fast arm's accessors get.
+// `leaf` (nxleafblk --leaf-blocks): the helper arm leaves the block instead
+// (pin::leaf::GuestMemoryView::bail_insn; the interpreter runs the psq with
+// its GQR), so the block keeps no call; hosts without unchecked accesses keep
+// the helper.
 std::string psq_gqr0_text(const PpcInstruction& instruction, const std::string& pc_literal,
-                          bool batch, bool lean) {
+                          bool batch, bool lean, bool leaf = false) {
     const uint32_t op = instruction.opcode();
     const bool load = op == 56 || op == 57;
     const bool update = op == 57 || op == 61;
@@ -606,8 +610,10 @@ std::string psq_gqr0_text(const PpcInstruction& instruction, const std::string& 
          << ">(cpu, memory, " << reg << ", nwii_ea, " << (batch ? pc_literal : std::string("cpu.pc"))
          << ")) [[unlikely]] {\n";
     if (lean) text << "            cpu.pc = " << pc_literal << ";\n";
+    if (leaf) text << "#if NWII_FAULT_UNCHECKED\n            memory.bail_insn(" << pc_literal << ");\n#else\n";
     text << "            nwii::runtime::ppc::" << (load ? "psq_l_miss<" : "psq_st_miss<") << w
          << ">(cpu, memory, " << reg << ", nwii_ea);\n";
+    if (leaf) text << "#endif\n";
     if (lean) {
         text << "        }\n";
     } else {
@@ -626,7 +632,7 @@ void emit_instruction(std::ostringstream& output, bool paired,
                       bool final,
                       const std::map<uint32_t, uint32_t>& branch_overrides,
                       bool batch_accounting = false, bool pair_span = false,
-                      int psq_gqr0 = 0) {
+                      int psq_gqr0 = 0, bool leaf = false, bool reloc_static = false) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
@@ -666,7 +672,7 @@ void emit_instruction(std::ostringstream& output, bool paired,
     }
     if (psq_inline) {
         output << psq_gqr0_text(instruction, hex32(address), batch_accounting,
-                                batch_accounting && psq_gqr0 == 2);
+                                batch_accounting && psq_gqr0 == 2, leaf);
         return;
     }
     switch (opcode) {
@@ -794,9 +800,14 @@ void emit_instruction(std::ostringstream& output, bool paired,
         if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
+            // nxleafblk --reloc-static: the loader's target once the executor
+            // has checked every relocated word (Executor::arm_static_relocations).
+            if (reloc_static)
+                output << "(nwii::runtime::g_reloc_static_ok ? " << hex32(override->second) << " : ";
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
                    << hex32(address) << ", " << hex32(instruction.raw()) << ", "
                    << hex32(override->second) << ')';
+            if (reloc_static) output << ')';
         }
         output << ", " << instruction.bo() << ", " << instruction.bi() << ", "
                << boolean(instruction.link()) << ");\n";
@@ -808,9 +819,14 @@ void emit_instruction(std::ostringstream& output, bool paired,
         if (override == branch_overrides.end()) {
             output << hex32(instruction.branch_target(address));
         } else {
+            // nxleafblk --reloc-static: the loader's target once the executor
+            // has checked every relocated word (Executor::arm_static_relocations).
+            if (reloc_static)
+                output << "(nwii::runtime::g_reloc_static_ok ? " << hex32(override->second) << " : ";
             output << "nwii::runtime::ppc::relocated_branch_target(memory, "
                    << hex32(address) << ", " << hex32(instruction.raw()) << ", "
                    << hex32(override->second) << ')';
+            if (reloc_static) output << ')';
         }
         output << ", " << boolean(instruction.link()) << ");\n";
         return;
@@ -1489,8 +1505,47 @@ std::string generate_native(
         throw std::invalid_argument("--fault-access needs --pinned-args");
     // nxfault --fault-access: pinned-form bodies over the unchecked memory view.
     const bool fault_form = pin_form && options->fault_access;
+    // nxleafblk --leaf-blocks: fault-form bodies over the leaf view (an access
+    // that faults leaves the block for the interpreter instead of calling a
+    // slow path and merging back). Restart-unsafe bodies and bodies with
+    // relocated branches keep the fault form.
+    if (options != nullptr && options->leaf_blocks && !options->fault_access)
+        throw std::invalid_argument("--leaf-blocks needs --fault-access");
+    const bool leaf_form = fault_form && options->leaf_blocks && branch_overrides.empty() &&
+                           pinned::leaf_safe(instructions);
+    // nxfpr --fpr-local: leaf bodies that touch an FPR run over the FPR-local
+    // view (runtime/fpr_local.h); other blocks keep the leaf text unchanged.
+    if (options != nullptr && options->fpr_local && !options->leaf_blocks)
+        throw std::invalid_argument("--fpr-local needs --leaf-blocks");
+    const bool fpr_form = leaf_form && options->fpr_local &&
+                          std::any_of(instructions.begin(), instructions.end(), ppc_touches_fpr);
+    if (options != nullptr && options->lean_chain && !pin_abi)
+        throw std::invalid_argument("--lean-chain needs --pinned-args");
+    // nxleafblk --lean-chain: pinned-form tails (fallback-form blocks keep theirs).
+    const bool lean_chain = pin_form && options->lean_chain;
+    // nximport --direct-imports: the static exit of the last instruction (its
+    // loader-relocated target when it has one) when that is an import.
+    if (options != nullptr && options->direct_imports && !pin_abi)
+        throw std::invalid_argument("--direct-imports needs --pinned-args");
+    std::optional<uint32_t> import_exit;
+    if (pin_abi && options->direct_imports && (terminator.opcode() == 18 || terminator.opcode() == 16)) {
+        const uint32_t last_address =
+            start_address + static_cast<uint32_t>((instructions.size() - 1) * sizeof(uint32_t));
+        const auto relocated = branch_overrides.find(last_address);
+        const uint32_t target = relocated != branch_overrides.end() ? relocated->second
+                                                                    : terminator.branch_target(last_address);
+        if (options->direct_import_targets.contains(target)) import_exit = target;
+    }
+    // nxleafblk --so-static: before the includes (runtime/ppc_semantics_inl.h).
+    if (options != nullptr && options->so_static) output << "#define NWII_SO_STATIC 1\n";
+    // nxbswap --bswap-elide: before the includes too (runtime/ppc_semantics_inl.h inline namespace bs1).
+    if (options != nullptr && options->bswap_elide && !options->leaf_blocks)
+        throw std::invalid_argument("--bswap-elide needs --leaf-blocks");
+    if (options != nullptr && options->bswap_elide) output << "#define NWII_BSWAP_ELIDE 1\n";
     if (pin_abi) output << "#include \"runtime/pinned_args.h\"\n";
     if (fault_form) output << "#include \"runtime/fault_access.h\"\n";
+    if (leaf_form) output << "#include \"runtime/leaf_access.h\"\n";
+    if (fpr_form) output << "#include \"runtime/fpr_local.h\"\n";
     if (!spans.empty()) output << "#include \"runtime/ppc_pair_span.h\"\n";
     if (collect) output << "#include \"runtime/native_edges.h\"\n";
     const bool hot_block = options != nullptr && options->hot_blocks.contains(start_address);
@@ -1509,7 +1564,7 @@ std::string generate_native(
     if (batch) {
         output << "#include \"runtime/batch_accounting.h\"\n";
     }
-    if (!chain.empty() || indirect_tail ||
+    if (!chain.empty() || indirect_tail || import_exit ||
         (batch && !collect && options != nullptr && options->bail_miss)) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
@@ -1550,7 +1605,8 @@ std::string generate_native(
     if (pin_abi)
         output << pinned::head(name, pin_form,
                                hot_block ? "NWII_HOT_BLOCK " : warm_block ? "NWII_WARM_BLOCK " : "",
-                               tiered ? body_name + "_p" : std::string{}, fault_form);
+                               tiered ? body_name + "_p" : std::string{}, fault_form,
+                               leaf_form ? hex32(start_address) : std::string{}, fpr_form);
     else
     output << "\n"
               "extern \"C\" "
@@ -1574,6 +1630,8 @@ std::string generate_native(
                          (options->lean_pc || pc2);
     bool pc2_final = false;  // the last instruction wrote the exit variable
     const bool bail = batch && !collect && options != nullptr && options->bail_miss;
+    // nxmainrt --multiword-pairs: pinned lmw / stmw two registers per access.
+    const bool mw_pairs = options != nullptr && options->multiword_pairs;
     std::ostringstream body;
     emit_regions(body, instructions, regions, batch, [&](size_t index) {
         const uint32_t address =
@@ -1586,20 +1644,21 @@ std::string generate_native(
                 emit_instruction(plain, paired,
                                  PpcInstruction{instructions[index]}, address,
                                  index + 1 == instructions.size(),
-                                 branch_overrides, batch);
+                                 branch_overrides, batch, false, 0, false,
+                                 options != nullptr && options->reloc_static);
                 const std::string text = plain.str();
                 if (pc2) {
                     // nxpc2: the written-out loop with the literal pc.
                     const std::string head = text.substr(0, text.find('\n') + 1);
                     const auto words = nopc::literal_multiword(
-                        pinned::multiword(instructions[index]), hex32(address));
+                        pinned::multiword(instructions[index], mw_pairs), hex32(address));
                     if (!words.empty()) {
                         body << head << words;
                         return;
                     }
                 }
                 body << text.substr(0, text.find("    nwii::runtime::ppc::"))
-                     << pinned::multiword(instructions[index]);
+                     << pinned::multiword(instructions[index], mw_pairs);
                 return;
             }
             std::ostringstream one;
@@ -1609,7 +1668,8 @@ std::string generate_native(
             emit_instruction(one, paired, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
                              branch_overrides, batch, span,
-                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0);
+                             psq_gqr0 ? (lean_pc ? 2 : 1) : 0, leaf_form,
+                             options != nullptr && options->reloc_static);
             std::string text;
             const bool last = index + 1 == instructions.size();
             // A psq site is already in its --lean-pc form (pc in the helper
@@ -1631,7 +1691,7 @@ std::string generate_native(
                                         "): " + error.what());
         }
     });
-    output << (pin_form ? pinned::retarget(body.str(), fault_form) : body.str());
+    output << (pin_form ? pinned::retarget(body.str(), fault_form, leaf_form, fpr_form) : body.str());
     if (batch) {
         // Anything thrown inside the body (GuestFault from a memory slow path,
         // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
@@ -1681,7 +1741,7 @@ std::string generate_native(
     const std::string store_next =
         pc2 ? "    cpu.pc = " + std::string(nopc::kNext) + ";\n" : std::string{};
     if (collect) emit_outcome(output, terminator);
-    if (!chain.empty() || indirect_tail) {
+    if (!chain.empty() || indirect_tail || import_exit) {
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
         // pre-emption points do not move (block_chain.h).
@@ -1709,8 +1769,10 @@ std::string generate_native(
                 // compare on the pinned counter (pin::chain_ok). Fallback
                 // form: the plain guard (fast or lean), then the arguments
                 // are reloaded.
+                // nxleafblk --lean-chain: pin::chain_lean (no out-of-line patch search).
                 output << "        if (" << next_pc << " == " << hex32(successor) << " && "
-                       << (pin_form ? "nwii::runtime::pin::chain_ok(cpu.budget, " +
+                       << (pin_form ? std::string(lean_chain ? "nwii::runtime::pin::chain_lean(cpu.budget, "
+                                                             : "nwii::runtime::pin::chain_ok(cpu.budget, ") +
                                           hex32(successor) + ", " +
                                           std::to_string(target.instruction_count) + ")"
                                     : guard(successor, target.instruction_count))
@@ -1747,13 +1809,25 @@ std::string generate_native(
             }
             output << "        }\n";
         }
+        // nximport --direct-imports: the import edge, with at least one
+        // instruction of budget left (else the slice ends before the import,
+        // as in the executor); pin::import_entry flushes like flush_exit.
+        if (import_exit) {
+            output << "        if (" << next_pc << " == " << hex32(*import_exit) << " && "
+                   << (pin_form ? "cpu.budget >= 2" : "nwii::runtime::pin::entry_budget(cpu) >= 2") << ") {\n";
+            if (pc2) output << "            cpu.pc = " << hex32(*import_exit) << ";\n";
+            output << "            NWII_MUSTTAIL return nwii::runtime::pin::import_entry("
+                   << (pin_form ? "NWII_PIN_PASS" : "NWII_PIN_RELOAD") << ");\n"
+                   << "        }\n";
+        }
         // nxcode: pinned blocks chain indirectly only into pinned bodies
         // (pin::indirect_target: the table holds them with
         // NWIIU_PINNED_ENTRY=1, else it answers nullptr).
         if (indirect_tail && pc2) output << "    " << store_next;
         if (indirect_tail && pin_form)
-            output << "        if (const auto next = nwii::runtime::pin::indirect_target(cpu.real, cpu.budget))\n"
-                      "            NWII_MUSTTAIL return next(NWII_PIN_PASS);\n";
+            output << (lean_chain ? "        if (const auto next = nwii::runtime::pin::indirect_lean(cpu.real, cpu.budget))\n"
+                                  : "        if (const auto next = nwii::runtime::pin::indirect_target(cpu.real, cpu.budget))\n")
+                   << "            NWII_MUSTTAIL return next(NWII_PIN_PASS);\n";
         else if (indirect_tail && pin_abi)
             output << "        if (const auto next = nwii::runtime::pin::indirect_target(cpu, "
                       "nwii::runtime::pin::entry_budget(cpu)))\n"

@@ -1,6 +1,11 @@
+#include "runtime/rdv_ring.h"
 #include "runtime/savestate.h"
+#include "runtime/code_patch.h"
 #include "runtime/frame_timeline.h"
 #include "runtime/machine.h"
+#include "runtime/audio_pace.h"  // nxaudiodirect: adapt_stats (skipped_cb)
+#include "runtime/slice_inline.h"
+#include "runtime/slice_probe.h"
 #include "runtime/guest_cores_policy.h"
 #include "runtime/host_notify.h"
 #include "runtime/guest_cores.h"
@@ -12,8 +17,10 @@
 #include "runtime/env_cache.h"
 #include "runtime/nx_malloc_mode.h"
 #include "runtime/sched_phase.h"
+#include "runtime/cb_ungated.h"
 #include "runtime/startup_trace.h"
 #include "runtime/thread_dump_request.h"
+#include "runtime/mp_census.h"
 #include <map>
 
 #include <algorithm>
@@ -36,7 +43,18 @@ namespace nwii::runtime {
 thread_local Machine::Thread* Machine::current_ = nullptr;
 thread_local uint64_t Machine::slice_start_instruction_count_ = 0;
 thread_local uint32_t Machine::current_core_ = 0;
+thread_local bool Machine::t_skip_now_set_ = false;  // yoshirounds verify
+thread_local uint64_t Machine::t_skip_now_ = 0;
 thread_local bool Machine::requeue_self_ = false;
+thread_local const std::vector<uint32_t>* Machine::t_worker_cores_ = nullptr;  // nxslice
+thread_local size_t* Machine::t_worker_next_core_ = nullptr;
+thread_local uint32_t Machine::t_worker_index_ = 0;
+thread_local bool Machine::t_last_return_sync_ = false;
+thread_local bool Machine::t_sync_direct_ = false;
+thread_local Machine::Thread* Machine::t_handoff_ = nullptr;  // nxrdvdirect
+thread_local bool Machine::t_handoff_ok_ = false;
+thread_local const Machine::Thread* Machine::t_handoff_from_ = nullptr;  // yoshirdv
+thread_local uint64_t Machine::t_handoff_count_ = 0;
 
 namespace {
 
@@ -55,6 +73,14 @@ bool callback_trace_enabled(uint32_t function) {
     return end != filter && *end == '\0' && address == function;
 }
 
+// nxmpcensus: the wait kind = the import the thread is in (pc stays on it while the handler blocks); object = r3.
+template <class Image, class Thread>
+void census_block(const Image& image, const Thread& blocked) {
+    const auto it = image.imports.find(blocked.cpu.pc);
+    mpcensus::note_block(blocked.address,
+                         it == image.imports.end() ? mpcensus::kOther : mpcensus::kind_of(it->second.symbol),
+                         blocked.cpu.gpr[3]);
+}
 }  // namespace
 
 Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
@@ -73,6 +99,20 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     current_core_ = 0;
     // multicore: NWIIU_GUEST_CORES=1 (default, cooperative reference) | 2 | 3 host threads for the Cafe cores;
     // the legacy NWIIU_HOST_THREADS (1 = 3 threads, 2/3, 0) only when GUEST_CORES is unset (guest_cores.h).
+    // maccores NWIIU_WORKER_THREAD (guest_cores_policy.h, default off): that guest thread on its own host worker;
+    // fills NWIIU_GUEST_CORES=2 (if unset) and a NWIIU_THREAD_CORE rule before either word is read.
+    if (const char* wt = std::getenv("NWIIU_WORKER_THREAD"); wt != nullptr && wt[0] != '\0') {
+        const auto w = guestcores::worker_thread_words(wt);
+        if (!w.ok) {
+            std::fprintf(stderr, "maccores: NWIIU_WORKER_THREAD=%s malformed: ignored\n", wt);
+        } else {
+            setenv("NWIIU_GUEST_CORES", "2", 0);
+            const std::string tc = guestcores::merge_thread_core(std::getenv("NWIIU_THREAD_CORE"), w.thread_core);
+            setenv("NWIIU_THREAD_CORE", tc.c_str(), 1);
+            std::fprintf(stderr, "maccores: worker thread %s -> GUEST_CORES=%s THREAD_CORE=%s\n", wt,
+                         std::getenv("NWIIU_GUEST_CORES"), tc.c_str());
+        }
+    }
     host_thread_count_ = guestcores::host_threads_from(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"),
                                                        NWII_CACHED_GETENV("NWIIU_HOST_THREADS"));
     if (guestcores::from_guest_cores_word(NWII_CACHED_GETENV("NWIIU_GUEST_CORES"))) {
@@ -103,19 +143,16 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     nfp_.register_handlers(cafe_runtime_);
     zlib_.register_handlers(cafe_runtime_);
     misc_.register_handlers(cafe_runtime_);
-    filesystem_.set_async_callback(
-        [this](uint32_t function, uint32_t client, uint32_t block, uint32_t status, uint32_t context) {
-            queue_callback(function, client, true);
-            auto& completion = pending_callbacks_.back();
-            completion.extra_arguments = {block, status};
-            completion.extra_arguments_set = true;
-            completion.fourth_argument = context;
-        });
     filesystem_.set_async_post(
         [this](uint32_t queue, uint32_t message, uint32_t pc) {
             const bool posted = coreinit_.post_message(queue, message, pc);
             coreinit_.park_event(0);  // nxpark: FS async completion
             return posted;
+        });
+    filesystem_.set_async_callback(
+        [this](uint32_t function, uint32_t client, uint32_t block,
+               uint32_t status, uint32_t context) {
+            queue_callback_args4(function, client, block, status, context);
         });
     std::map<uint32_t, uint32_t> guest_imports;
     if (const char* cafe_libs = std::getenv("NWIIU_CAFE_LIBS");
@@ -130,6 +167,9 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
             executor_.register_patch(at, thunk);
         }
     }
+    // map60: NWIIU_CODE_PATCH_<NAME> rows enabled by NWIIU_<NAME>=1 (runtime/code_patch.h);
+    // nothing without them. Before any guest thread runs.
+    code_patch::install_from_env(image_.memory);
     // nxtaskwait: TaskWait / TaskSignal rows hand idle workers and signals to
     // a per-row HLE trampoline (Cafe waits need the scheduler and its gate).
     for (const TaskRow& row : native_hooks_.task_rows()) {
@@ -178,6 +218,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         {main, coreinit_.main_thread_address(), 16, ThreadState::ready,
          kCafeMainAffinity, 0, enqueue_sequence_++});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
     coreinit_.initialize_thread(coreinit_.main_thread_address(), 1, 16,
                                 image_.stack_top, image_.stack_base);
     abi::write_u8(image_.memory, coreinit_.main_thread_address(),
@@ -242,6 +283,8 @@ uint32_t Machine::add_thread(CPUContext context, int32_t priority) {
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::ready, 7, 0, enqueue_sequence_++});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
+    sched_enqueued(threads_.back());  // nxmpexit: ready without enqueue()
     coreinit_.initialize_thread(address, 2, priority,
                                 threads_.back().cpu.gpr[1], 0);
     return address;
@@ -254,12 +297,14 @@ void Machine::add_suspended_thread(uint32_t address, CPUContext context,
     if (affinity == 0 || (affinity & ~uint8_t{7}) != 0) {
         throw std::invalid_argument("thread affinity must select a Cafe core");
     }
+    sliceprobe::note_thread_created(address, context.pc);  // nxprobes (before `context` is moved)
     if (has_thread(address)) {
         throw std::invalid_argument("duplicate Cafe thread");
     }
     threads_.push_back({std::move(context), address, priority,
                         ThreadState::suspended, affinity, 0, 0});
     live_threads_.emplace(threads_.back().address, &threads_.back());
+    track_new_thread();  // nxround
 }
 
 bool Machine::has_thread(uint32_t address) const {
@@ -267,6 +312,7 @@ bool Machine::has_thread(uint32_t address) const {
 }
 void Machine::set_thread_affinity(uint32_t thread_address, uint8_t affinity) {
     thread(thread_address).affinity = affinity & 7;
+    sched_changed();  // nxmpexit
 }
 void Machine::resume_thread(uint32_t thread_address) {
     auto& resumed = thread(thread_address);
@@ -286,6 +332,7 @@ bool Machine::revive_thread(uint32_t thread_address) {
     target.state = ThreadState::suspended;
     target.sleeping = false;
     target.wait_object = 0;
+    target.thin_lock_n = 0;  // nxmutex: the old incarnation's lock log (a new thread object starts empty)
     return true;
 }
 
@@ -305,11 +352,14 @@ bool Machine::suspend_thread(uint32_t thread_address) {
         return false;
     }
     target.state = ThreadState::suspended;
+    sched_pinned_changed(target);  // nxmpexit
+    if (roundskip::on()) skip_bump(7);  // yoshirounds: may be a running thread of another worker
     return true;
 }
 
 void Machine::set_thread_priority(uint32_t thread_address, int32_t priority) {
     thread(thread_address).priority = priority;
+    sched_changed();  // nxmpexit
 }
 
 void Machine::terminate_thread(uint32_t thread_address) {
@@ -318,6 +368,7 @@ void Machine::terminate_thread(uint32_t thread_address) {
         return;
     }
     finish_thread(target);
+    if (roundskip::on()) skip_bump(7);  // yoshirounds: may be a running thread of another worker
 }
 
 uint32_t Machine::set_thread_deallocator(uint32_t address, uint32_t callback) {
@@ -342,6 +393,7 @@ void Machine::finish_thread(Thread& target) {
     target.state = ThreadState::moribund;
     target.sleeping = false;
     target.wait_object = 0;
+    sched_pinned_changed(target);  // nxmpexit
     coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
     wake_waiters(target.address + abi::kOsThreadExitValueOffset);
     coreinit_.park_event(target.address);  // nxpark: a thread exit ends parked polls on it
@@ -452,6 +504,8 @@ void Machine::dump_threads(std::ostream& output) const {
     for (const auto& [function, count] : callbacks)
         output << " function=0x" << std::hex << function << " count=" << std::dec << count;
     output << std::dec << '\n';
+    static std::atomic<int> ring_dumps{0};  // yoshirdv diag: the ring once (the first dump of a stall)
+    if (rdvring::on() && ring_dumps.fetch_add(1) == 0) rdvring::dump(output);
 }
 
 Machine::Thread& Machine::thread(uint32_t address) {
@@ -692,6 +746,11 @@ void Machine::enqueue(Thread& candidate) {
     candidate.wait_object = 0;
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
+    note_ready(candidate);      // nxround
+    sched_enqueued(candidate);  // nxmpexit
+    // yoshirounds NWIIU_NX_ROUND_SKIP: a new candidate on these cores turns their quantum-end verdicts.
+    if (roundskip::on() && roundskip::fault_for_test().load(std::memory_order_relaxed) != 1)
+        skip_bump(hostnotify::cores_of(candidate.affinity, candidate.pinned_core));
     if (starve_guard_ticks_ != 0) {
         candidate.ready_tick = current_time_ticks();
     }
@@ -820,6 +879,7 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
     pending_callbacks_.push_back(
         {function, argument,
          external || current_ == nullptr ? 0 : current_->address, now});
+    sched_changed();  // nxmpexit: a queued callback turns every SYNC_DIRECT verdict
     if (callback_trace_enabled(function)) {
         std::fprintf(stderr,
                      "CALLBACK-TRACE queued function=%08X argument=%08X "
@@ -897,7 +957,7 @@ void Machine::queue_callback_args4(uint32_t function, uint32_t r3, uint32_t r4,
     auto& callback = pending_callbacks_.back();
     callback.extra_arguments = {r4, r5};
     callback.extra_arguments_set = true;
-    callback.fourth_argument = r6;
+    callback.r6_argument = r6;
 }
 
 uint32_t Machine::pending_audio_frames() const {
@@ -934,9 +994,7 @@ void Machine::queue_audio_callback(uint32_t function,
 
 void Machine::begin_synchronous_callback(CPUContext& cpu,
                                         const SynchronousCallbacks& batch) {
-    const uint64_t instructions = cpu.instruction_count;
-    cpu = batch.saved;
-    cpu.instruction_count = instructions;
+    restore_guest_context(cpu, batch.saved);  // nxreview24: keeps the count + this dispatch's host fields
     cpu.gpr[1] = (cpu.gpr[1] - 0x400u) & ~0xFu;
     image_.memory.write32(cpu.gpr[1], 0, cpu.pc);
     cpu.pc = batch.calls.front().first;
@@ -963,9 +1021,9 @@ bool Machine::call_guest_callbacks(
     }
     SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}, {}, {}};
     batch.saved.pc = cpu.lr;
-    synchronous_callbacks_[current_->address].push_back(std::move(batch));
-    begin_synchronous_callback(
-        cpu, synchronous_callbacks_.at(current_->address).back());
+    auto& batches = current_sync_batches();  // nxmpexit (word off: synchronous_callbacks_[address])
+    batches.push_back(std::move(batch));
+    begin_synchronous_callback(cpu, batches.back());
     return true;
 }
 
@@ -985,7 +1043,7 @@ void Machine::call_guest_function(
     image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
     SynchronousCallbacks batch{cpu, {{function, arg0}}, arg1, std::move(complete)};
     batch.saved.pc = cpu.lr;
-    auto& callbacks = synchronous_callbacks_[current_->address];
+    auto& callbacks = current_sync_batches();  // nxmpexit (word off: synchronous_callbacks_[address])
     callbacks.push_back(std::move(batch));
     begin_synchronous_callback(cpu, callbacks.back());
     if (arg2) cpu.gpr[5] = *arg2;
@@ -1016,6 +1074,26 @@ void Machine::begin_callback(Thread& candidate) {
     const schedphase::Nested phase(schedphase::kPick, schedphase::kCb);
     auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
+    // nxcbgate kind counter (armed with the phase timer): begin_callback time per callback kind, under the gate.
+    struct KindTimer {
+        uint64_t t0;
+        cbungated::Kind kind{cbungated::kOther};
+        explicit KindTimer(bool on) : t0(on ? schedphase::g_clock() : 0) {}
+        ~KindTimer() {
+            if (t0 != 0) cbungated::add(schedphase::t_slot, kind, schedphase::g_clock() - t0);
+        }
+    } kind_timer(schedphase::t_armed);
+    using Stage = CafeRuntime::AudioCallbackStage;
+    kind_timer.kind = callback.audio_stage == Stage::begin   ? cbungated::kBegin
+                      : callback.audio_stage == Stage::aux   ? cbungated::kAux
+                      : callback.audio_stage == Stage::final ? cbungated::kFinal
+                      : cafe_runtime_.is_audio_frame_callback(callback.function) ? cbungated::kAxFrame
+                                                                                 : cbungated::kOther;
+    // nxcbgate NWIIU_CB_UNGATED (runtime/cb_ungated.h): on a host worker, leave the AX stage work for the worker
+    // to run after it drops the gate and before this thread's slice. Everything else here stays under the gate.
+    const cbungated::Mode ungated = cbungated::t_worker && cafe_runtime_.ax_lock() ? cbungated::mode()
+                                                                                    : cbungated::Mode::off;
+    cbungated::t_job = {};
     if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
         if (callback.audio_generation != cafe_runtime_.audio_generation()) {
             return;
@@ -1026,7 +1104,14 @@ void Machine::begin_callback(Thread& candidate) {
             callback.function = callback_return_address_;
             callback.audio_callback_valid = false;
         }
-        cafe_runtime_.begin_audio_callback(callback.audio_stage, callback.argument);
+        if (ungated != cbungated::Mode::off) {
+            cbungated::t_job = {1, static_cast<uint8_t>(callback.audio_stage), callback.argument,
+                                callback.audio_generation};
+        } else {
+            cafe_runtime_.begin_audio_callback(callback.audio_stage, callback.argument);
+        }
+    } else if (ungated == cbungated::Mode::all && CafeRuntime::prepare_audio_frame_works(callback.argument)) {
+        cbungated::t_job = {2, 0, callback.argument, cafe_runtime_.audio_generation()};
     } else {
         cafe_runtime_.prepare_audio_frame(callback.argument);
     }
@@ -1062,6 +1147,7 @@ void Machine::begin_callback(Thread& candidate) {
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
     callback_thread_address_ = candidate.address;
+    borrowed_thread_.store(candidate.address, std::memory_order_release);  // nxmpexit
     // a callback borrows a guest thread at an arbitrary instruction,
     // possibly inside a function prologue (LR already stored in the caller
     // frame slot 4(r1), stwu not yet run). The callback prologue would
@@ -1081,7 +1167,9 @@ void Machine::begin_callback(Thread& candidate) {
         callback.extra_arguments_set) {
         candidate.cpu.gpr[4] = callback.extra_arguments[0];
         candidate.cpu.gpr[5] = callback.extra_arguments[1];
-        if (callback.fourth_argument) candidate.cpu.gpr[6] = *callback.fourth_argument;
+    }
+    if (callback.r6_argument) {
+        candidate.cpu.gpr[6] = *callback.r6_argument;
     }
 }
 
@@ -1093,20 +1181,24 @@ bool Machine::return_from_callback() {
     const bool borrowed = callback_saved_context_ &&
                           current_->address == callback_thread_address_;
     // nxmalloc: with NWIIU_NX_MALLOC=1 a thread's (empty) batch vector stays in the map, so test for a batch.
+    t_last_return_sync_ = false;
+    t_sync_direct_ = false;
     if (synchronous != synchronous_callbacks_.end() && !synchronous->second.empty() &&
         (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
+        t_last_return_sync_ = true;  // nxslice
         auto& batch = synchronous->second.back();
+        if (batch.fast != 0) exitfast::counters().gated.fetch_add(1, std::memory_order_relaxed);  // nxmpexit
+        if (sliceprobe::on() && !batch.calls.empty())
+            sliceprobe::note_exit_callback(sliceprobe::Cause::sync, batch.calls.front().first);
         batch.calls.pop_front();
         if (!batch.calls.empty()) {
             begin_synchronous_callback(current_->cpu, batch);
         } else {
-            const uint64_t instructions = current_->cpu.instruction_count;
             const uint32_t result = current_->cpu.gpr[3];
             auto complete = std::move(batch.complete);
-            current_->cpu = std::move(batch.saved);
-            current_->cpu.instruction_count = instructions;
+            restore_guest_context(current_->cpu, std::move(batch.saved));  // nxreview24
             synchronous->second.pop_back();
-            if (synchronous->second.empty() && !nxmalloc::on()) {
+            if (synchronous->second.empty() && !nxmalloc::on() && !exitfast::on()) {
                 // nxmalloc keeps the entry: no map node + vector allocation per default-heap hook / MP task.
                 synchronous_callbacks_.erase(synchronous);
             }
@@ -1114,12 +1206,26 @@ bool Machine::return_from_callback() {
                 complete(current_->cpu, result);
             }
         }
+        // nxsyncdirect: the next step / the caller goes on in this slice; no requeue, no wake-up, no round.
+        if (sliceinline::direct() != 0 && sync_direct_ok()) {
+            t_sync_direct_ = true;
+            return true;
+        }
         enqueue(*current_);
         return true;
     }
     if (current_ == nullptr || !callback_saved_context_ ||
         current_->address != callback_thread_address_) {
         return false;
+    }
+    if (sliceprobe::on()) {
+        using Stage = CafeRuntime::AudioCallbackStage;
+        const Stage stage = active_callback_->audio_stage;
+        sliceprobe::note_exit_callback(stage == Stage::begin   ? sliceprobe::Cause::cb_begin
+                                       : stage == Stage::aux   ? sliceprobe::Cause::cb_aux
+                                       : stage == Stage::final ? sliceprobe::Cause::cb_final
+                                                               : sliceprobe::Cause::cb_other,
+                                       active_callback_->function);
     }
     if (callback_trace_enabled(active_callback_->function)) {
         std::fprintf(stderr,
@@ -1161,13 +1267,12 @@ bool Machine::return_from_callback() {
     }
     // nxpark: an FS async completion callback (queue_callback_args4) has now run; what it published (request
     // state words, flags) may end a parked poll. Audio / alarm callbacks are not events (too frequent).
-    const bool fs_completion = active_callback_->fourth_argument.has_value();
-    const uint64_t instruction_count = current_->cpu.instruction_count;
-    current_->cpu = std::move(*callback_saved_context_);
-    current_->cpu.instruction_count = instruction_count;
+    const bool fs_completion = active_callback_->r6_argument.has_value();
+    restore_guest_context(current_->cpu, std::move(*callback_saved_context_));  // nxreview24
     callback_saved_context_.reset();
     active_callback_.reset();
     callback_thread_address_ = 0;
+    borrowed_thread_.store(0, std::memory_order_release);  // nxmpexit
     if (ax_worker_ && current_->address == abi::kAxFrameThread) {
         current_->state = ThreadState::suspended;
         coreinit_.set_thread_state(current_->address, 0);
@@ -1415,6 +1520,12 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         service_thread_dump_request(*this);  // nxreview: cross-thread dump requests (runtime/thread_dump_request.h)
         wake_elapsed_sleepers();
         fire_due_alarms();
+        // nxaudio4 NWIIU_AUDIO_DIRECT: AX service point (interrupt boundary); nxaudiodirect: not while a callback's
+        // saved context is live
+        if (cafe_runtime_.audio_point_installed()) {
+            if (!callback_saved_context_) cafe_runtime_.audio_point();
+            else audiopace::adapt_stats().skipped_cb.fetch_add(1, std::memory_order_relaxed);
+        }
         current_ = select_ready();
         if (current_ == nullptr) {
             if (wake_earliest_sleeper()) {
@@ -1622,11 +1733,29 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                           "global instruction budget exhausted", executed);
 }
 
+uint32_t Machine::thread_of_cpu(const CPUContext* cpu) const {
+    for (const auto& t : threads_)
+        if (&t.cpu == cpu) return t.address;
+    return 0;
+}
+
 uint32_t Machine::current_thread_address() const {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");
     }
     return current_->address;
+}
+
+uint32_t Machine::current_thread_address_or_zero() {
+    return current_ == nullptr ? 0 : current_->address;
+}
+
+void Machine::note_thin_lock(uint32_t mutex) {
+    if (current_ == nullptr) return;
+    auto& t = *current_;
+    for (uint8_t i = 0; i < t.thin_lock_n; ++i)
+        if (t.thin_locks[i] == mutex) return;
+    if (t.thin_lock_n < kThinLockLog) t.thin_locks[t.thin_lock_n++] = mutex;
 }
 
 uint32_t Machine::current_core_id() const {
@@ -1648,6 +1777,7 @@ void Machine::pin_current_core() {
     }
     current_->pinned_core = static_cast<uint8_t>(current_core_);
     pinned_threads_[current_core_] = current_->address;
+    sched_changed();  // nxmpexit
 }
 
 void Machine::unpin_current_core() {
@@ -1657,6 +1787,7 @@ void Machine::unpin_current_core() {
     }
     pinned_threads_[current_core_] = 0;
     current_->pinned_core = 0xFF;
+    sched_changed();  // nxmpexit
 }
 
 int32_t Machine::current_thread_priority() const {
@@ -1784,11 +1915,14 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
     current_->state = ThreadState::waiting;
     current_->wait_object = wait_object;
     current_->sleeping = true;
+    if (mpcensus::on()) census_block(image_, *current_);  // nxmpcensus
+    sched_pinned_changed(*current_);  // nxmpexit
     const uint64_t now = current_time_ticks();
     current_->wake_tick =
         delta_ticks > std::numeric_limits<uint64_t>::max() - now
             ? std::numeric_limits<uint64_t>::max()
             : now + delta_ticks;
+    note_sleep(current_->wake_tick);  // nxround
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep-on");
 }
@@ -1805,6 +1939,7 @@ void Machine::exit_current(int32_t value) {
     if (current_ == nullptr) {
         throw std::logic_error("no current Cafe thread");
     }
+    sliceprobe::note_thread_exit(current_->address);
     image_.memory.write32(
         current_->address + abi::kOsThreadExitValueOffset,
         static_cast<uint32_t>(value), current_->cpu.pc);
@@ -1824,6 +1959,9 @@ void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {
     }
     blocked.state = ThreadState::waiting;
     blocked.wait_object = wait_object;
+    if (mpcensus::on()) census_block(image_, blocked);  // nxmpcensus
+    sched_pinned_changed(blocked);  // nxmpexit
+    if (roundskip::on()) skip_bump(7);  // yoshirounds: may be a running thread of another worker
     coreinit_.set_thread_state(blocked.address, abi::kThreadWaiting);
     trace_movie_thread(blocked, "block");
 }
@@ -1860,6 +1998,8 @@ bool Machine::release_rendezvous(uint32_t address, uint32_t arrivals) {
         wake_thread(peer.address);
         released = true;
     }
+    // nxslice NWIIU_NX_RENDEZVOUS_SPIN: what a spinning (registered, blocked) waiter polls off the gate.
+    if (released) sliceinline::release_seq().fetch_add(1, std::memory_order_release);
     return released;
 }
 
@@ -1884,6 +2024,9 @@ void Machine::sleep_current_until(uint64_t wake_tick) {
     current_->wait_object = 0;
     current_->sleeping = true;
     current_->wake_tick = wake_tick;
+    note_sleep(wake_tick);  // nxround
+    if (mpcensus::on()) census_block(image_, *current_);  // nxmpcensus
+    sched_pinned_changed(*current_);  // nxmpexit
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep");
 }
@@ -1893,10 +2036,10 @@ void Machine::fire_due_alarms() {
         coreinit_.armed_alarm_count() == 0) {
         return;
     }
-    const uint64_t now =
-        clock_tie_ != nullptr && clock_tie_->started()
-            ? clock_tie_->target_ticks()
-            : coreinit_.ticks();
+    const uint64_t now = t_skip_now_set_ ? t_skip_now_  // yoshirounds verify
+                         : clock_tie_ != nullptr && clock_tie_->started()
+                             ? clock_tie_->target_ticks()
+                             : coreinit_.ticks();
     for (const auto& due : coreinit_.take_due_alarms(now)) {
         // Cafe runs alarm callbacks in interrupt context; borrow a ready
         // thread like the other external callbacks (r3 = the alarm).
@@ -1905,16 +2048,68 @@ void Machine::fire_due_alarms() {
 }
 
 void Machine::wake_elapsed_sleepers() {
-    const uint64_t now =
-        clock_tie_ != nullptr && clock_tie_->started()
-            ? clock_tie_->target_ticks()
-            : coreinit_.ticks();
+    // nxround NWIIU_NX_ROUND_FAST (round_fast.h): below sleep_floor_ no sleeper is due (no sleeper at all: no clock
+    // read either). verify: the old scan's verdict is checked, and it always runs.
+    const int rf = roundfast::word();
+    if (rf == 1 && sleep_floor_ == std::numeric_limits<uint64_t>::max()) {
+        roundfast::counters().sleep_skip.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t now = t_skip_now_set_ ? t_skip_now_  // yoshirounds verify
+                         : clock_tie_ != nullptr && clock_tie_->started()
+                             ? clock_tie_->target_ticks()
+                             : coreinit_.ticks();
+    const bool skip = now < sleep_floor_;
+    if (rf == 1 && skip) {
+        roundfast::counters().sleep_skip.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (rf != 0) roundfast::counters().sleep_scan.fetch_add(1, std::memory_order_relaxed);
+    uint64_t floor = std::numeric_limits<uint64_t>::max();
     for (auto& candidate : threads_) {
-        if (candidate.state == ThreadState::waiting && candidate.sleeping &&
-            candidate.wake_tick <= now) {
-            enqueue(candidate);
+        if (candidate.state == ThreadState::waiting && candidate.sleeping) {
+            if (candidate.wake_tick <= now) {
+                if (rf == 2 && skip) roundfast::note_mismatch("sleeper", 0, candidate.address, 0);
+                enqueue(candidate);
+            } else if (candidate.wake_tick < floor) {
+                floor = candidate.wake_tick;
+            }
         }
     }
+    sleep_floor_ = floor;
+}
+
+// ---- nxround (round_fast.h) ----
+void Machine::compact_ready_hint() {
+    size_t kept = 0;
+    for (Thread* t : ready_hint_) {
+        if (t->state == ThreadState::ready) {
+            ready_hint_[kept++] = t;
+        } else {
+            t->in_ready_hint = false;
+        }
+    }
+    ready_hint_.resize(kept);
+}
+
+void Machine::track_new_thread() {
+    Thread& t = threads_.back();
+    t.order = static_cast<uint32_t>(threads_.size() - 1);
+    t.in_ready_hint = false;
+    if (t.state == ThreadState::ready) note_ready(t);
+    if (roundskip::on()) skip_bump(7);  // yoshirounds: a new thread (maybe ready without enqueue)
+}
+
+void Machine::reindex_threads() {
+    ready_hint_.clear();
+    uint32_t order = 0;
+    for (auto& t : threads_) {
+        t.order = order++;
+        t.in_ready_hint = false;
+        if (t.state == ThreadState::ready) note_ready(t);
+    }
+    sleep_floor_ = 0;  // the next sleeper pass scans and recomputes it
+    if (roundskip::on()) skip_bump(7);  // yoshirounds: a load replaced the thread table
 }
 
 bool Machine::wake_earliest_sleeper() {

@@ -50,6 +50,13 @@ int main() {
     // nxrcpu NWIIU_RCPU_MALLINFO_S
     require(mallinfo_period_s(nullptr) == 0 && mallinfo_period_s("0") == 0 && mallinfo_period_s("-3") == 0 &&
                 mallinfo_period_s("30") == 30 && mallinfo_period_s("99999") == 3600, "mallinfo period parse");
+    {  // nxfmcover: a call before env.txt is known must not latch "every call" for the session
+        PeriodLatch l;
+        require(l.get(false, nullptr) == 0 && l.v == -1, "before env: walk, undecided");
+        require(l.get(true, "30") == 30 && l.get(true, "0") == 30 && l.get(false, nullptr) == 30, "latched after env");
+        PeriodLatch u;
+        require(u.get(true, nullptr) == 0 && u.v == 0, "env known, unset: legacy");
+    }
     {
         HeapInfoCache c;
         require(c.refresh(5, 0) && c.refresh(5, 0) && c.refresh(6, 0), "period 0: always walk (legacy)");

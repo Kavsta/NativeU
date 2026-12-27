@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "runtime/key_less.h"
+#include "runtime/draw_packet.h"
 #include "runtime/gx2_rt_sample.h"
 
 namespace nwii::runtime {
@@ -156,13 +157,20 @@ public:
     }
 
     size_t size() const { return entries_.size(); }
+    // nxdrawpkt slot 2: keys ever added (an epoch: an image with no entry gets one only through an insert) and
+    // whether any entry names `image`.
+    uint64_t inserts() const { return entries_.inserts(); }
+    bool has_image(uint32_t image) const {
+        const auto it = entries_.lower_bound(Gx2RtKey{image});
+        return it != entries_.end() && it->first[0] == image;
+    }
     const std::map<Gx2RtKey, SurfaceState, KeyLess>& entries() const {
         return entries_;
     }
 
 private:
     uint64_t write_order_{};
-    std::map<Gx2RtKey, SurfaceState, KeyLess> entries_;
+    drawpkt::CountedMap<std::map<Gx2RtKey, SurfaceState, KeyLess>> entries_;
 };
 
 }  // namespace nwii::runtime

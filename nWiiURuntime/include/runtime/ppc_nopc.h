@@ -124,3 +124,44 @@ using GuestMemory = ::nwii::runtime::pin::fault::GuestMemoryView;
 #undef NWII_PPC_NOPC_REINCLUDE
 } // namespace nwii::runtime::pin::fault::ppc::nopc
 #endif
+
+#if defined(NWII_LEAF_ACCESS_INCLUDED) && !defined(NWII_LEAF_NOPC_DEFINED)
+#define NWII_LEAF_NOPC_DEFINED 1
+// nxleafblk: --lean-pc2 over --leaf-blocks. pinned_codegen.h retargets leaf
+// bodies at nwii::runtime::pin::leaf::ppc::: pinned context through PcView,
+// the leaf memory view.
+namespace nwii::runtime::pin::leaf::ppc::nopc {
+using CPUContext = ::nwii::runtime::PcView<::nwii::runtime::pin::CPUContextView>;
+using Ctx = CPUContext;
+using GuestMemory = ::nwii::runtime::pin::leaf::GuestMemoryView;
+#define NWII_PPC_INL_REINCLUDE 1
+#define NWII_PPC_NOPC_REINCLUDE 1
+#pragma push_macro("inline")
+#define inline inline __attribute__((always_inline))
+#include "runtime/ppc_semantics_inl.h"
+#pragma pop_macro("inline")
+#undef NWII_PPC_INL_REINCLUDE
+#undef NWII_PPC_NOPC_REINCLUDE
+} // namespace nwii::runtime::pin::leaf::ppc::nopc
+#endif
+
+#if defined(NWII_FPR_LOCAL_INCLUDED) && !defined(NWII_FPR_NOPC_DEFINED)
+#define NWII_FPR_NOPC_DEFINED 1
+// nxfpr: --lean-pc2 over --fpr-local leaf bodies (pinned_codegen.h retargets
+// them at nwii::runtime::pin::leaff::ppc::): PcView over the FPR-local view.
+namespace nwii::runtime::pin::leaff::ppc::nopc {
+using CPUContext = ::nwii::runtime::PcView<::nwii::runtime::pin::CPUContextViewF>;
+using Ctx = CPUContext;
+using GuestMemory = ::nwii::runtime::pin::leaff::GuestMemoryView;
+#define NWII_PPC_INL_REINCLUDE 1
+#define NWII_PPC_NOPC_REINCLUDE 1
+#define NWII_PPC_FPR_LOCAL 1
+#pragma push_macro("inline")
+#define inline inline __attribute__((always_inline))
+#include "runtime/ppc_semantics_inl.h"
+#pragma pop_macro("inline")
+#undef NWII_PPC_FPR_LOCAL
+#undef NWII_PPC_INL_REINCLUDE
+#undef NWII_PPC_NOPC_REINCLUDE
+} // namespace nwii::runtime::pin::leaff::ppc::nopc
+#endif

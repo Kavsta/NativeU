@@ -53,6 +53,15 @@ public:
         return runs;
     }
 
+    // nxfaultheap: committed bytes of the granules that overlap [offset, offset + size) (whole granules).
+    uint64_t committed_in(uint64_t offset, uint64_t size) const {
+        if (size == 0 || granule_ == 0 || offset >= count_ * granule_) return 0;
+        const uint64_t last = std::min<uint64_t>((offset + size - 1) / granule_, count_ - 1);
+        uint64_t n = 0;
+        for (uint64_t g = offset / granule_; g <= last; ++g) n += committed(g) ? 1 : 0;
+        return n * granule_;
+    }
+
     // Marks a run committed; returns how many granules were newly set (0 if another thread won).
     uint64_t mark(GranuleRun run) {
         uint64_t fresh = 0;

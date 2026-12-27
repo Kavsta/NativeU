@@ -40,6 +40,15 @@
 //   NWIIU_SHADER_PREWARM_TRACE=1  (default off) one SHADER-PREWARM-TRACE line: threads, wall,
 //                                 worker utilisation, per-record load/build ms percentiles, tail
 //   NWIIU_SHADER_PREWARM_PRIORITY=<tag> (default off) tiered prewarm, see set_prewarm_priority
+//   nxprewarm2 (all default off = old behaviour; only with a priority tier):
+//   NWIIU_PREWARM_TAIL_THREADS=n  after tier 1 only n prewarm threads keep building the tail (the
+//                                 others end), so a slow machine (Switch A57) keeps cores for the game
+//   NWIIU_PREWARM_TAIL_MAX_S=s    the tail gets its own time cap, counted from the end of tier 1
+//                                 (0 = no cap); NWIIU_SHADER_PREWARM_MAX_S then caps tier 1 only.
+//                                 Unset: one cap from the start for both (the 180 s default cut the
+//                                 HW tail at 7643 of 13131 records, cg39-1226)
+//   NWIIU_PREWARM_HOLD_REMAIN_S=s when tier 1 is done and the rest is estimated to need <= s seconds
+//                                 at tier 1's rate, the card stays up until everything is built
 //   NWIIU_SHADER_CACHE_PAGEIN=1   csplazapre / hitches 12-06 (default off): at cache
 //                                 open, one background thread reads the files play
 //                                 loaded in earlier sessions (journal <dir>/pagein.nwpi,
@@ -230,6 +239,15 @@ struct CacheStats {
     uint64_t hits = 0, misses = 0, corrupt = 0, stores = 0;
 };
 
+// nxshcache: disk-cache entry reads made BY THE CALLING THREAD (translation, stage and source loads), for the
+// renderer's per-period "shdisk:" line. Thread-local, never reset by the cache (callers take deltas).
+struct ThreadDiskReads {
+    uint64_t probes = 0;  // load / load_stage / load_source calls
+    uint64_t hits = 0;    // entries read and accepted
+    uint64_t bytes = 0;   // decoded entry bytes read
+};
+ThreadDiskReads& thread_disk_reads();
+
 // csplazapre: reads every regular file under dir/<sub> for each sub (sorted
 // order, whole files) until max_bytes is reached; returns the bytes read.
 // Missing directories are skipped. Used by NWIIU_SHADER_CACHE_PAGEIN.
@@ -384,6 +402,11 @@ struct PrewarmResult {
     // with any is incomplete: the first-launch marker waits for one without (first_launch.h).
     uint64_t deadline_skipped = 0;
     uint64_t cancelled = 0;  // of `skipped`: never looked at because the job was cancelled (quit)
+    // nxprewarm2: tiered runs only (0 otherwise).
+    uint64_t tier1_ms = 0;        // job start -> last tier-1 record finished
+    uint64_t tail_threads = 0;    // threads left on the tail after tier 1 (NWIIU_PREWARM_TAIL_THREADS)
+    uint64_t est_remain_ms = 0;   // tail estimate at tier-1 end (tier-1 rate x tail records)
+    bool hold_extended = false;   // NWIIU_PREWARM_HOLD_REMAIN_S kept the card up for the tail
     bool complete() const { return deadline_skipped == 0 && cancelled == 0; }
     // csshaderlist task 3: worker-summed microseconds, where a prewarm spends its time.
     uint64_t us_load = 0;      // tr/ + src/ loads and the staged assembly (VS/PS stage loads)
@@ -437,6 +460,8 @@ public:
     // Never writes. Lets the async path adopt a disk hit in-line instead of
     // skipping the draw until a worker has loaded it.
     bool load_hit(const LatteShaderInput& input, LatteTranslation& out);
+    // nxshcache: the disk key of `input` (content_key under this cache's stamp), for the renderer's disk memo.
+    ShaderKey key_of(const LatteShaderInput& input) const { return content_key(input, stamp_); }
     // pmprep: journal a built pipeline with its full key (format pack, raster
     // word) and stamp-free shader ids (looked up from the src/ blob) into the
     // extended journal. Deduplicated.
@@ -473,6 +498,8 @@ public:
     // waits for the whole job). Takes effect for the next prewarm.
     void set_prewarm_priority(std::vector<uint64_t> identities);
     bool prewarm_priority_done() const { return prio_finished_.load(std::memory_order_acquire); }
+    // nxprewarm2: true while NWIIU_PREWARM_HOLD_REMAIN_S keeps the card up after tier 1 (short tail).
+    bool prewarm_hold_extended() const { return hold_extended_.load(std::memory_order_acquire); }
     // nxslow: true while the renderer holds the start (guest not running): prewarm threads use every core.
     void set_prewarm_loader(bool on) { prewarm_loader_.store(on, std::memory_order_release); }
     uint64_t prewarm_priority_count() const { return prio_total_.load(std::memory_order_relaxed); }
@@ -533,6 +560,7 @@ private:
     std::vector<uint64_t> prio_ids_;  // sorted
     std::atomic<uint64_t> prio_total_{0};
     std::atomic<bool> prio_finished_{false};
+    std::atomic<bool> hold_extended_{false};  // nxprewarm2 HOLD_REMAIN_S
     std::atomic<bool> prewarm_loader_{false};
     std::atomic<bool> tail_pending_{false};
     std::atomic<uint64_t> tail_holds_{0};
@@ -547,6 +575,16 @@ private:
 // Worker count of a prewarm: `env` is NWIIU_SHADER_PREWARM_THREADS (nullptr = unset): a number
 // (1..32), `auto` = every core (max 16), else the default min(4, cores-2) (at least 1).
 unsigned prewarm_thread_count(const char* env, unsigned cores);
+
+// nxprewarm2: threads that keep building after tier 1. `env` = NWIIU_PREWARM_TAIL_THREADS (nullptr = unset):
+// 1..threads; unset / 0 / junk = all `threads`.
+unsigned prewarm_tail_threads(const char* env, unsigned threads);
+// nxprewarm2: tail time cap in ms from NWIIU_PREWARM_TAIL_MAX_S: -1 = unset (old single cap), 0 = none, else s*1000.
+int64_t prewarm_tail_cap_ms(const char* env);
+// nxprewarm2: estimated ms for `tail` records at tier 1's rate (`tier1` records in `tier1_ms`), with
+// `threads` during tier 1 and `tail_threads` afterwards. 0 when tier 1 is empty.
+uint64_t prewarm_tail_estimate_ms(uint64_t tier1, uint64_t tier1_ms, uint64_t tail, unsigned threads,
+                                  unsigned tail_threads);
 
 // Order of prewarm records for a tier set: indices of records whose identity is in the sorted
 // `ids` come first (stable); returns how many. Pure helper behind set_prewarm_priority.

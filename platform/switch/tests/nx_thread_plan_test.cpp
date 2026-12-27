@@ -74,6 +74,16 @@ int main() {
     require(q.core == 1 && q.mask == 0x2 && q.prio == 0x2C, "c3bg: render untouched");
     q = place(Plan::c2prio, Kind::worker, true, base);
     require(q.prio == 0x30 && q.core == 2 && q.mask == 0x6, "c2prio: Cafe worker 0x30");
+    // nxresolve1: the resolve helper sits below everything on the worker core (takes idle time only)
+    require(role_priority(Kind::resolve, true) == 0x3C && role_priority(Kind::resolve, false) == 0x3C &&
+                role_priority(Kind::resolve, true) > role_priority(Kind::worker, true),
+            "resolve 0x3C, below the workers, also with NWIIU_NX_PRIO=0");
+    require(std::strcmp(kind_name(Kind::resolve), "resolve") == 0, "resolve kind name");
+    q = place(Plan::c2prio, Kind::resolve, false, {2, 1u << 2, -1});
+    require(q.prio == 0x31 && q.prio > kCafeWorkerCoop && q.core == 2 && q.mask == 0x4,
+            "c2prio: resolve 0x31, one below the Cafe worker, worker core only");
+    q = place(Plan::c3bg, Kind::resolve, false, {2, 1u << 2, -1});
+    require(q.core == 2 && q.mask == 0x4 && q.prio == -1, "c3bg: resolve stays on the worker core");
     q = place(Plan::c2prio, Kind::worker, false, base);
     require(q.prio == 0x3B, "c2prio: pools stay 0x3B");
     q = place(Plan::c2prio, Kind::guest, false, {0, 1, 0x3B});

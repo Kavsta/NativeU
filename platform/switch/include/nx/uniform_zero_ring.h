@@ -87,6 +87,33 @@ inline Saved write_sparse(uint8_t* cpu, uint32_t chunk, uint32_t at, const uhash
     return saved;
 }
 
+// nxregspan: the non-zero parts of one push into a fresh slot of a zero ring; `pieces` have data / offset / bytes.
+template <class Piece>
+inline void write_pieces(uint8_t* cpu, uint32_t chunk, uint32_t at, const Piece* pieces, int n, Dirty* dirty) {
+    for (int i = 0; i < n; ++i) {
+        std::memcpy(cpu + pieces[i].offset, pieces[i].data, pieces[i].bytes);
+        dirty->note(chunk, at + pieces[i].offset, pieces[i].bytes);
+    }
+}
+// Content hash of a span push: (offset, length, bytes) of each piece, in a domain of its own.
+template <class Piece>
+inline uint64_t pieces_hash(const Piece* pieces, int n) {
+    uint64_t h = 0x52454753'50414E31ull;
+    for (int i = 0; i < n; ++i) {
+        const uint32_t where[2] = {pieces[i].offset, pieces[i].bytes};
+        h = uhash::hash(where, sizeof where, h);
+        h = uhash::hash(pieces[i].data, pieces[i].bytes, h);
+    }
+    return h;
+}
+// Verify: the bound `size` bytes of a slot hold `ref` (ref_bytes <= size), zero after it.
+inline bool slot_matches(const uint8_t* cpu, const void* ref, uint32_t ref_bytes, uint32_t size) {
+    if (ref_bytes > size || std::memcmp(cpu, ref, ref_bytes) != 0) return false;
+    for (uint32_t i = ref_bytes; i < size; ++i)
+        if (cpu[i] != 0) return false;
+    return true;
+}
+
 // One plain push (uniform_push): `length` bytes of data, zeros up to `zero_to`.
 inline Saved write_plain(uint8_t* cpu, uint32_t chunk, uint32_t at, const void* data, uint32_t length,
                          uint32_t zero_to, bool zero_ring, Dirty* dirty) {

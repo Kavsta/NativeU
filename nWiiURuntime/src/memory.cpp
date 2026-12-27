@@ -1,6 +1,8 @@
 #include "runtime/memory.h"
 #include "runtime/memory_commit.h"
 #include "runtime/fault_table.h"
+#include "runtime/fault_census.h"
+#include "runtime/nx_count.h"
 #include "runtime/memory_watch.h"
 #include "runtime/gmem_census.h"
 #include "runtime/env_cache.h"
@@ -38,11 +40,72 @@ thread_local bool t_fault_marking = false;
 bool fault_on() { return fault::g_fault_mode.load(std::memory_order_relaxed); }
 // nxmem memory_commit.h: platform hook that backs arena ranges (Horizon). Default: none (Mac, Linux, tests).
 ArenaCommitHooks g_commit_hooks{};
-bool commit_on_touch() {
-    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::touch;
+// nxfaultheap: host-only ranges (memory_commit.h), sorted, non-overlapping. Written at start-up only; readers load
+// the count with acquire (entries are stored before the count is published).
+GuestRange g_host_only[kMaxHostOnlyRanges]{};
+std::atomic<size_t> g_host_only_n{0};
+bool overlaps_host_only(uint64_t address, uint64_t size) {
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t lo = g_host_only[i].address, hi = lo + g_host_only[i].size;
+        if (address < hi && lo < address + size) return true;
+    }
+    return false;
+}
+bool hybrid_policy() {
+    return g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::hybrid;
+}
+// Policy touch everywhere, or policy hybrid inside a host-only range: [address, address + size) is backed on use.
+bool commit_on_touch_policy(uint64_t address, uint64_t size) {
+    if (g_commit_hooks.commit == nullptr) return false;
+    if (g_commit_hooks.policy == ArenaCommitPolicy::touch) return true;
+    return g_commit_hooks.policy == ArenaCommitPolicy::hybrid && size != 0 && overlaps_host_only(address, size);
+}
+bool commit_on_touch(uint64_t address, uint64_t size) {
+    const bool yes = commit_on_touch_policy(address, size);
+    if (yes) cnt::add(cnt::k_cot_true);  // nxcnt
+    return yes;
+}
+// nxtouchfix (fault mode): narrows [address, address + size) to the part from its first to its last page without
+// kTouched; false = every page is touched. In fault mode a touched page is backed and its granule marked
+// (visit_bytes<FaultCommitted>), so there is nothing left to commit or mark: walking the granule again on every
+// access cost ~47 ms per frame on the console (GX2 display-list replay scratch under policy hybrid).
+bool narrow_to_untouched(const uint8_t* attr, uint8_t bit, uint32_t& address, uint32_t& size) {
+    if (size == 0) return false;
+    const uint64_t end = uint64_t{address} + size;
+    uint64_t first = address >> 12, last = (end - 1) >> 12;
+    const auto touched = [attr, bit](uint64_t pg) {
+        return (__atomic_load_n(&attr[pg], __ATOMIC_ACQUIRE) & bit) != 0;
+    };
+    while (first <= last && touched(first)) ++first;
+    if (first > last) return false;
+    while (touched(last) && last > first) --last;
+    const uint64_t lo = std::max<uint64_t>(address, first << 12);
+    size = static_cast<uint32_t>(std::min<uint64_t>(end, (last + 1) << 12) - lo);
+    address = static_cast<uint32_t>(lo);
+    return true;
+}
+// Calls fn(lo, size) for the parts of [address, address + size) outside (want_host_only = false) or inside (true)
+// the host-only ranges, in address order.
+template <class Fn>
+void split_host_only(uint64_t address, uint64_t size, bool want_host_only, Fn&& fn) {
+    const uint64_t end = address + size;
+    uint64_t at = address;
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n && at < end; ++i) {
+        const uint64_t lo = std::max<uint64_t>(g_host_only[i].address, at);
+        const uint64_t hi = std::min<uint64_t>(uint64_t{g_host_only[i].address} + g_host_only[i].size, end);
+        if (lo >= hi) continue;
+        if (!want_host_only && lo > at) fn(at, lo - at);
+        if (want_host_only) fn(lo, hi - lo);
+        at = hi;
+    }
+    if (!want_host_only && at < end) fn(at, end - at);
 }
 // Backs guest bytes [address, address + size) of the arena at `arena` (attribute table first) or throws.
 void commit_guest(uint8_t* arena, uint64_t address, uint64_t size) {
+    cnt::add(cnt::k_commit_guest);  // nxcnt
+    cnt::add(cnt::k_commit_b, size);
     if (size == 0) return;
     if (!g_commit_hooks.commit(arena + (uint64_t{1} << 20) + address, size)) {
         throw std::runtime_error("guest memory commit failed (out of memory)");
@@ -230,6 +293,44 @@ NWII_FORCE_INLINE bool legacy_fast(const std::atomic<uint8_t>* perms, const std:
 }  // namespace
 
 void set_arena_commit_hooks(const ArenaCommitHooks& hooks) { g_commit_hooks = hooks; }
+
+bool declare_host_only_range(uint32_t address, uint64_t size) {
+    const uint64_t end = uint64_t{address} + size;
+    if (size == 0 || end > (uint64_t{1} << 32)) return false;
+    size_t n = g_host_only_n.load(std::memory_order_acquire);
+    GuestRange next[kMaxHostOnlyRanges + 1];
+    size_t m = 0;
+    uint64_t lo = address, hi = end;
+    bool placed = false;
+    for (size_t i = 0; i < n; ++i) {
+        const uint64_t a = g_host_only[i].address, b = a + g_host_only[i].size;
+        if (b < lo || a > hi) {  // disjoint and not touching
+            if (!placed && a > hi) {
+                next[m++] = {static_cast<uint32_t>(lo), hi - lo};
+                placed = true;
+            }
+            next[m++] = g_host_only[i];
+        } else {  // overlapping or adjacent: merge into the new range
+            lo = std::min(lo, a);
+            hi = std::max(hi, b);
+        }
+    }
+    if (!placed) next[m++] = {static_cast<uint32_t>(lo), hi - lo};
+    if (m > kMaxHostOnlyRanges) return false;
+    for (size_t i = 0; i < m; ++i) g_host_only[i] = next[i];
+    g_host_only_n.store(m, std::memory_order_release);
+    return true;
+}
+
+bool host_only_overlaps(uint32_t address, uint64_t size) { return size != 0 && overlaps_host_only(address, size); }
+
+size_t host_only_ranges(GuestRange* out, size_t max) {
+    const size_t n = g_host_only_n.load(std::memory_order_acquire);
+    for (size_t i = 0; i < n && i < max; ++i) out[i] = g_host_only[i];
+    return n;
+}
+
+void clear_host_only_ranges() { g_host_only_n.store(0, std::memory_order_release); }
 const ArenaCommitHooks& arena_commit_hooks() { return g_commit_hooks; }
 
 ArenaCheckOnly::ArenaCheckOnly() : previous_(t_check_only) { t_check_only = true; }
@@ -376,6 +477,9 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     // nxm1/nxmem: policy map backs the whole mapping now (Horizon window); policy touch backs it on first use.
     if (arena_ != nullptr && g_commit_hooks.commit != nullptr && g_commit_hooks.policy == ArenaCommitPolicy::map) {
         commit_guest(arena_, address, size);
+    } else if (arena_ != nullptr && hybrid_policy()) {
+        // nxfaultheap: policy hybrid backs the mapping except its host-only parts (those follow policy touch).
+        split_host_only(address, size, false, [&](uint64_t lo, uint64_t bytes) { commit_guest(arena_, lo, bytes); });
     }
     // nxfault: the marking needs the permissions below; done after the permission loop (fault_marked).
     const bool fault_mark = fault_on() && arena_ != nullptr;
@@ -389,11 +493,13 @@ void GuestMemory::map(uint32_t address, uint32_t size,
             page_perm_[pg].store(full ? bits : uint8_t{0x80},
                                  std::memory_order_relaxed);
             if (!full && arena_active()) {
+                cnt::add(cnt::k_attr_atomic);
                 __atomic_fetch_and(&arena_[pg],
                                    static_cast<uint8_t>(~(kFastRead | kFastWrite | kFastExecute |
                                                           kSpanRead | kSpanWrite)),
                                    __ATOMIC_RELAXED);
                 if (pg > 0) {  // nxspeed: the page before no longer spans into this one
+                    cnt::add(cnt::k_attr_atomic);
                     __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)),
                                        __ATOMIC_RELAXED);
                 }
@@ -439,10 +545,22 @@ bool GuestMemory::visit_bytes<fault::FaultMapped>(uint32_t address, uint64_t siz
     if (g_commit_hooks.policy == ArenaCommitPolicy::map) {
         return visit_bytes(address, size, 0, fault::FaultCommitted{});
     }
-    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
-    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
-        if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0) self->touch_page(static_cast<uint32_t>(pg));
+    const auto touched_only = [&](uint64_t lo, uint64_t bytes) {
+        const uint64_t last = (lo + bytes - 1) >> 12;
+        for (uint64_t pg = lo >> 12; pg <= last; ++pg) {
+            if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) != 0)
+                self->touch_page(static_cast<uint32_t>(pg));
+        }
+    };
+    if (g_commit_hooks.policy == ArenaCommitPolicy::hybrid) {
+        // nxfaultheap: committed parts as policy map, host-only parts as policy touch.
+        split_host_only(address, size, false, [&](uint64_t lo, uint64_t bytes) {
+            visit_bytes(static_cast<uint32_t>(lo), bytes, 0, fault::FaultCommitted{});
+        });
+        split_host_only(address, size, true, touched_only);
+        return true;
     }
+    touched_only(address, size);
     return true;
 }
 
@@ -466,9 +584,11 @@ bool GuestMemory::visit_bytes<fault::FaultCommitted>(uint32_t address, uint64_t 
     const uint64_t hi = (kAttrBytes + uint64_t{address} + size + granule - 1) / granule * granule;
     const uint64_t first = lo < kAttrBytes ? 0 : lo - kAttrBytes;
     const uint64_t end = std::min<uint64_t>(hi - kAttrBytes, uint64_t{1} << 32);
+    faultcensus::g_mark_passes.fetch_add((hi - lo) / granule, std::memory_order_relaxed);
     const bool outer = t_fault_marking;
     t_fault_marking = true;
     for (uint64_t pg = first >> 12; pg < (end + kPageSize - 1) >> 12; ++pg) {
+        cnt::add(cnt::k_mark_pages);  // nxcnt
         // Mapped pages again too: map() may have set their permissions after an earlier marking (fast bits).
         if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) == 0 ||
             page_perm_[pg].load(std::memory_order_relaxed) != 0)
@@ -512,9 +632,20 @@ bool GuestMemory::visit_bytes<fault::FaultActivate>(uint32_t, uint64_t, uint32_t
         for (const Mapping& m : mappings) visit_bytes(m.address, m.size, 0, fault::FaultMapped{});
         return true;
     }
+    uint64_t pg_lo = 0, pg_hi = uint64_t{1} << 20;
+    if (g_commit_hooks.policy == ArenaCommitPolicy::hybrid) {
+        // nxfaultheap: the committed parts of every mapping as policy map; then the host-only ranges as policy
+        // touch below (granules already backed by an earlier first use are marked whole).
+        for (const Mapping& m : mappings) visit_bytes(m.address, m.size, 0, fault::FaultMapped{});
+        GuestRange r[kMaxHostOnlyRanges];
+        const size_t n = std::min(host_only_ranges(r, kMaxHostOnlyRanges), kMaxHostOnlyRanges);
+        if (n == 0) return true;
+        pg_lo = r[0].address >> 12;
+        pg_hi = (uint64_t{r[n - 1].address} + r[n - 1].size + kPageSize - 1) >> 12;
+    }
     // Policy touch: every granule holding a touched page is backed; mark the rest of it.
     uint64_t granule = g_commit_hooks.granule != 0 ? g_commit_hooks.granule : uint64_t{2} << 20;
-    for (uint64_t pg = 0; pg < (uint64_t{1} << 20); ++pg) {
+    for (uint64_t pg = pg_lo; pg < pg_hi; ++pg) {
         if ((__atomic_load_n(&arena_[pg], __ATOMIC_ACQUIRE) & kTouched) == 0) continue;
         visit_bytes(static_cast<uint32_t>(pg << 12), kPageSize, 0, fault::FaultCommitted{});
         const uint64_t next = ((kAttrBytes + (pg << 12)) / granule + 1) * granule;  // first page of the next granule
@@ -559,12 +690,46 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
     check_mapping(address, width, pc, access, check_permissions);
 }
 
+namespace {
+struct MapCache {
+    const GuestMemory* memory{};
+    size_t index{};
+};
+MapCache& map_cache_tls() {
+    static thread_local MapCache c;
+    return c;
+}
+[[gnu::noinline]] MapCache& map_cache_claim(int s) {
+    MapCache* c = &map_cache_tls();
+    fasttls::set(s, c);
+    return *c;
+}
+[[gnu::always_inline]] inline MapCache& map_cache() {
+    const int s = g_map_cache_slot.load(std::memory_order_relaxed);
+    if (s >= 0) {
+        if (void* p = fasttls::get(s)) return *static_cast<MapCache*>(p);
+        return map_cache_claim(s);
+    }
+    return map_cache_tls();
+}
+}  // namespace
+
+bool enable_fast_map_cache() {
+    if (g_map_cache_slot.load(std::memory_order_relaxed) >= 0) return true;
+    const int s = fasttls::alloc();
+    if (s < 0) return false;
+    g_map_cache_slot.store(s, std::memory_order_relaxed);
+    return true;
+}
+
 void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
                                 MemoryAccess access,
                                 bool check_permissions) const {
     const uint64_t end = static_cast<uint64_t>(address) + width;
-    static thread_local const GuestMemory* cached_memory{};
-    static thread_local size_t cached_index{};
+    // nxswhd49 NWIIU_NX_FAST_TLS2: the per-thread mapping cache through a libnx user TLS slot (no TLS call)
+    MapCache& mc = map_cache();
+    const GuestMemory*& cached_memory = mc.memory;
+    size_t& cached_index = mc.index;
     if (cached_memory == this && cached_index < mappings_.size()) {
         const auto& cached = mappings_[cached_index];
         const uint64_t cached_end =
@@ -607,16 +772,23 @@ void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
 
 void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
                                 MemoryAccess access) const {
+    if (fault_on()) faultcensus::g_validate_slow.fetch_add(1, std::memory_order_relaxed);
     check(address, width, pc, access);
     // nxmem: the caller dereferences the arena next; back the bytes first (policy touch).
-    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
-        if (commit_validated(arena_, address, width, pc) && fault_on())
-            visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
+    if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch(address, width)) {
+        if (!fault_on()) {
+            commit_validated(arena_, address, width, pc);  // pmwin accounting
+        } else if (narrow_to_untouched(arena_, kTouched, address, width)) {  // nxtouchfix
+            if (commit_validated(arena_, address, width, pc))  // pmwin: check-only scopes back nothing
+                visit_bytes(address, width, 0, fault::FaultCommitted{});  // nxfault
+        }
     }
 }
 
 void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
                                       uint32_t pc, MemoryAccess access) const {
+    cnt::add(cnt::k_vrange_slow);  // nxcnt
+    if (fault_on()) faultcensus::g_validate_slow.fetch_add(1, std::memory_order_relaxed);
     if (external()) {
         return;
     }
@@ -659,9 +831,13 @@ void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
         current = std::min(end, mapping_end);
         if (current == end) {
             // nxmem: the range is valid and the caller dereferences the arena next (policy touch: back it).
-            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch()) {
-                if (commit_validated(arena_, address, size, pc) && fault_on())
-                    visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
+            if (arena_ != nullptr && access != MemoryAccess::execute && commit_on_touch(address, size)) {
+                if (!fault_on()) {
+                    commit_validated(arena_, address, size, pc);  // pmwin accounting
+                } else if (narrow_to_untouched(arena_, kTouched, address, size)) {  // nxtouchfix
+                    if (commit_validated(arena_, address, size, pc))  // pmwin: check-only scopes back nothing
+                        visit_bytes(address, size, 0, fault::FaultCommitted{});  // nxfault
+                }
             }
             return;
         }
@@ -710,11 +886,14 @@ bool GuestMemory::visit_bytes<WatchPages>(uint32_t address, uint64_t size, uint3
     }
     const uint64_t last = (uint64_t{address} + size - 1) >> 12;
     for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        cnt::add(cnt::k_attr_atomic);
         __atomic_fetch_or(&arena_[pg], kWatchPage, __ATOMIC_RELAXED);
+        cnt::add(cnt::k_attr_atomic);
         __atomic_fetch_and(&arena_[pg], static_cast<uint8_t>(~(kFastRead | kFastWrite | kSpanRead | kSpanWrite)),
                            __ATOMIC_RELEASE);
         // nxbest: a span bit on the page before says "this page is fast too": drop it as well.
         if (pg > 0)
+            cnt::add(cnt::k_attr_atomic);
             __atomic_fetch_and(&arena_[pg - 1], static_cast<uint8_t>(~(kSpanRead | kSpanWrite)), __ATOMIC_RELEASE);
     }
     return true;
@@ -763,8 +942,10 @@ int GuestMemory::miss_class(uint32_t address, uint32_t width, bool write) const 
 }
 
 void GuestMemory::touch_page(uint32_t page_index) {
+    if (fault_on()) faultcensus::g_touch_pages.fetch_add(1, std::memory_order_relaxed);
     // nxmem: a touched page is dereferenced through the arena from now on (fast bits, page()): back it first.
-    if (commit_on_touch() && !t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0) {
+    if (!t_fault_marking && (__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & kTouched) == 0 &&
+        commit_on_touch(uint64_t{page_index} << 12, kPageSize)) {
         commit_guest(arena_, uint64_t{page_index} << 12, kPageSize);
         g_touch_commits.fetch_add(1, std::memory_order_relaxed);
         if (fault_on()) visit_bytes(page_index << 12, kPageSize, 0, fault::FaultCommitted{});  // nxfault
@@ -777,6 +958,12 @@ void GuestMemory::touch_page(uint32_t page_index) {
                     ((perm & 4u) ? kFastExecute : 0);
         }
     }
+    // nxresolves2: a page that already holds every bit (the steady state of render-thread writes: stream-out
+    // landing, readbacks) needs no store. The read-modify-write on a byte other threads read plainly in
+    // validate / fast paths was a TSan report (renderer_fake_gpu_test tsan_resolve SO case) and an atomic per
+    // write; span bits never change here (the later-touched page of a pair sets both).
+    if ((__atomic_load_n(&arena_[page_index], __ATOMIC_ACQUIRE) & bits) == bits) return;
+    cnt::add(cnt::k_attr_atomic);
     const uint8_t old = __atomic_fetch_or(&arena_[page_index], bits,
                                           __ATOMIC_RELEASE);
     if ((old & kTouched) == 0) {
@@ -791,11 +978,11 @@ void GuestMemory::touch_page(uint32_t page_index) {
         const uint8_t self = static_cast<uint8_t>(old | bits);
         if (page_index + 1u < (1u << 20)) {
             const uint8_t next = __atomic_load_n(&arena_[page_index + 1], __ATOMIC_ACQUIRE);
-            if (const uint8_t sp = span_of(self, next)) __atomic_fetch_or(&arena_[page_index], sp, __ATOMIC_RELEASE);
+            if (const uint8_t sp = span_of(self, next)) cnt::add(cnt::k_attr_atomic), __atomic_fetch_or(&arena_[page_index], sp, __ATOMIC_RELEASE);
         }
         if (page_index > 0) {
             const uint8_t prev = __atomic_load_n(&arena_[page_index - 1], __ATOMIC_ACQUIRE);
-            if (const uint8_t sp = span_of(prev, self)) __atomic_fetch_or(&arena_[page_index - 1], sp, __ATOMIC_RELEASE);
+            if (const uint8_t sp = span_of(prev, self)) cnt::add(cnt::k_attr_atomic), __atomic_fetch_or(&arena_[page_index - 1], sp, __ATOMIC_RELEASE);
         }
     }
 }
@@ -883,9 +1070,14 @@ GuestMemory& GuestMemory::operator=(GuestMemory&& other) noexcept {
 
 bool GuestMemory::compare_exchange32(uint32_t address, uint32_t expected,
                                      uint32_t desired, uint32_t pc) {
+    cnt::add(cnt::k_cas32);  // nxcnt: every guest stwcx.
+    const auto failed = [](bool ok) {
+        if (!ok) cnt::add(cnt::k_cas32_fail);
+        return ok;
+    };
     if (external()) {
         if (callbacks_.read32(callbacks_.context, address) != expected) {
-            return false;
+            return failed(false);
         }
         callbacks_.write32(callbacks_.context, address, desired);
         return true;
@@ -901,9 +1093,9 @@ bool GuestMemory::compare_exchange32(uint32_t address, uint32_t expected,
     // never straddles a page and the host atomic is naturally aligned.
     auto* word = reinterpret_cast<uint32_t*>(bytes);
     uint32_t want = NWII_BSWAP32(expected);
-    return __atomic_compare_exchange_n(word, &want, NWII_BSWAP32(desired),
-                                       false, __ATOMIC_SEQ_CST,
-                                       __ATOMIC_SEQ_CST);
+    return failed(__atomic_compare_exchange_n(word, &want, NWII_BSWAP32(desired),
+                                              false, __ATOMIC_SEQ_CST,
+                                              __ATOMIC_SEQ_CST));
 }
 
 void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
@@ -1531,3 +1723,26 @@ void GuestMemory::patch32(uint32_t address, uint32_t value) {
     }
 }
 }
+
+// nxtsantri: the TSan suppressions of the whole tree (every binary that links GuestMemory gets them; TSan builds
+// only). Each one is a race that is part of the emulated PPC program, not of the host runtime:
+//   ppc::   guest instruction semantics (lwz/stw/lwarx/stwcx./lfs/...). Guest RAM is plain host bytes shared by the
+//           emulated cores by design: guest code polls flags with plain loads/stores and pairs lwarx (a plain load)
+//           with stwcx. (a host CAS), as on the console. A race with one side in a guest instruction is the guest
+//           program's own memory model.
+//   taskwait::check  the TaskWait hook's advisory idle test reads the guest queue words without the guest's lock
+//           (the row is built on it; a missed push is covered by the wake after the guest unlock, task_wait_test).
+// Not suppressed: HLE handlers (abi::read_u32/write_u32 on guest structures, e.g. the MP task queue), page tables,
+// scheduler and every other host state; exit_fast_stress_nolock_tsan_test is the control that an HLE race on guest
+// RAM still reports.
+#if defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define NWII_MEMORY_TSAN 1
+#endif
+#endif
+#if defined(NWII_MEMORY_TSAN) || defined(__SANITIZE_THREAD__)
+extern "C" __attribute__((visibility("default"), used)) const char* __tsan_default_suppressions() {
+    return "race:nwii::runtime::ppc::\n"
+           "race:nwii::runtime::taskwait::check\n";
+}
+#endif

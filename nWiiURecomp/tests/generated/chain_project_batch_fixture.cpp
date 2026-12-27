@@ -1,4 +1,4 @@
-#include "runtime/executor.h"
+#include "runtime/shard_abi.h"
 #include "runtime/patch_guard.h"
 
 #include "runtime/cpu_context.h"
@@ -101,11 +101,12 @@ extern "C" void dispatch_recompiled_blocks_0000(nwii::runtime::CPUContext& cpu, 
     }
 }
 
-void register_recompiled_blocks_0000(nwii::runtime::Executor& executor) {
+void register_recompiled_blocks_0000(nwii::runtime::Executor& nwii_executor) {
+    const nwii::runtime::ShardRegistrar executor{nwii_executor};
     executor.register_native(0x02000000, 2, &dispatch_recompiled_blocks_0000, &recomp_02000000);
     executor.register_native(0x02000008, 3, &dispatch_recompiled_blocks_0000, &recomp_02000008);
 }
-#include "runtime/executor.h"
+#include "runtime/shard_abi.h"
 #include "runtime/patch_guard.h"
 
 #include "runtime/cpu_context.h"
@@ -175,11 +176,12 @@ extern "C" void dispatch_recompiled_blocks_0001(nwii::runtime::CPUContext& cpu, 
     }
 }
 
-void register_recompiled_blocks_0001(nwii::runtime::Executor& executor) {
+void register_recompiled_blocks_0001(nwii::runtime::Executor& nwii_executor) {
+    const nwii::runtime::ShardRegistrar executor{nwii_executor};
     executor.register_native(0x02000014, 1, &dispatch_recompiled_blocks_0001, &recomp_02000014);
     executor.register_native(0x02000018, 2, &dispatch_recompiled_blocks_0001, &recomp_02000018);
 }
-#include "runtime/executor.h"
+#include "runtime/shard_abi.h"
 #include "runtime/patch_guard.h"
 
 #include "runtime/cpu_context.h"
@@ -251,7 +253,7 @@ extern "C" void dispatch_recompiled_blocks_0002(nwii::runtime::CPUContext& cpu, 
         case 0x02000024:
             if (nwii::runtime::range_has_patch(0x02000024, 2)) return;
             if (cpu.native_executor != nullptr &&
-                cpu.native_executor->is_patched(0x02000024)) return;
+                nwii::runtime::shard_is_patched(*cpu.native_executor, 0x02000024)) return;
             // ponytail: one host read per block; add a code-patch generation callback if profiling warrants it.
             if (cpu.native_executor == nullptr &&
                 memory.read32(0x02000024, 0x02000024) != 0x80E80000) return;
@@ -264,11 +266,12 @@ extern "C" void dispatch_recompiled_blocks_0002(nwii::runtime::CPUContext& cpu, 
     }
 }
 
-void register_recompiled_blocks_0002(nwii::runtime::Executor& executor) {
+void register_recompiled_blocks_0002(nwii::runtime::Executor& nwii_executor) {
+    const nwii::runtime::ShardRegistrar executor{nwii_executor};
     executor.register_native(0x02000020, 1, &dispatch_recompiled_blocks_0002, &recomp_02000020);
     executor.register_native(0x02000024, 2, &dispatch_recompiled_blocks_0002, &recomp_02000024);
 }
-#include "runtime/executor.h"
+#include "runtime/shard_abi.h"
 #include "runtime/patch_guard.h"
 
 #include "runtime/cpu_context.h"
@@ -351,11 +354,12 @@ extern "C" void dispatch_recompiled_blocks_0003(nwii::runtime::CPUContext& cpu, 
     }
 }
 
-void register_recompiled_blocks_0003(nwii::runtime::Executor& executor) {
+void register_recompiled_blocks_0003(nwii::runtime::Executor& nwii_executor) {
+    const nwii::runtime::ShardRegistrar executor{nwii_executor};
     executor.register_native(0x0200002C, 1, &dispatch_recompiled_blocks_0003, &recomp_0200002C);
     executor.register_native(0x02000030, 2, &dispatch_recompiled_blocks_0003, &recomp_02000030);
 }
-#include "runtime/executor.h"
+#include "runtime/shard_abi.h"
 #include "runtime/patch_guard.h"
 
 #include "runtime/cpu_context.h"
@@ -441,7 +445,8 @@ extern "C" void dispatch_recompiled_blocks_0004(nwii::runtime::CPUContext& cpu, 
     }
 }
 
-void register_recompiled_blocks_0004(nwii::runtime::Executor& executor) {
+void register_recompiled_blocks_0004(nwii::runtime::Executor& nwii_executor) {
+    const nwii::runtime::ShardRegistrar executor{nwii_executor};
     executor.register_native(0x02000038, 2, &dispatch_recompiled_blocks_0004, &recomp_02000038);
     executor.register_native(0x02000040, 2, &dispatch_recompiled_blocks_0004, &recomp_02000040);
 }

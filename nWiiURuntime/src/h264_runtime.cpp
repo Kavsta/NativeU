@@ -86,7 +86,7 @@ struct Decoder {
     uint64_t last_submit_ms{};
     std::vector<DecodedFrame> ready;
 #if !defined(__APPLE__) && !defined(NWIIU_H264_FFMPEG)
-    // pmnx: no H.264 decoder on this platform (Switch). Every access unit becomes one blank (black, NV12) frame of
+    // pmnx: no H.264 decoder on this platform (Switch without NWIIU_NX_FFMPEG_ROOT). Every access unit becomes one blank (black, NV12) frame of
     // the stream's SPS size, so a movie plays out in black at its own timestamps and the game continues (Color
     // Splash waited forever on its opening movie). NWIIU_H264_BLANK=0 restores the old "invalid" answer.
     h264sps::Size size{};

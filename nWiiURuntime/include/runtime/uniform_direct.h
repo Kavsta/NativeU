@@ -89,7 +89,9 @@ struct ZeroTails {
     std::array<std::pair<size_t, size_t>, kMax> range{};  // [begin, end) known zero
     size_t count = 0;
     uint64_t cleared_words = 0;  // words this object had to clear (tests / counters)
-    void reset() { count = 0; }
+    // nxregspan: register words of the buffer that may be non-zero (all of them until an assembly says otherwise).
+    size_t reg_dirty = SIZE_MAX;
+    void reset() { count = 0, reg_dirty = SIZE_MAX; }
 };
 
 // Zero-fills [begin, end) of `words`, skipping what `zero` says is already zero.
@@ -130,11 +132,13 @@ void assemble_reuse(std::vector<uint32_t>& out, ZeroTails& state, std::span<cons
                     std::span<const Gx2UniformBlockState> blocks,
                     std::span<const LatteUniformBlockRef> refs,
                     std::span<const uint32_t> fetch_blocks, size_t tail_words,
-                    Upload&& upload) {
+                    Upload&& upload, size_t reg_words = SIZE_MAX) {
     // Taken over now: an upload that throws leaves nothing trusted.
     auto zero = state.range;
     size_t zero_count = state.count;
+    const size_t reg_dirty = state.reg_dirty;
     state.count = 0;
+    state.reg_dirty = SIZE_MAX;
     const size_t total = image_words(registers.size(), refs.size(), fetch_blocks.size());
     // Words past the old size are new (zero-filled below); ranges past it are void.
     const size_t old_size = out.size();
@@ -145,7 +149,14 @@ void assemble_reuse(std::vector<uint32_t>& out, ZeroTails& state, std::span<cons
     if (total > old_size) {
         if (zero_count < ZeroTails::kMax) zero[zero_count++] = {old_size, total};
     }
-    std::copy(registers.begin(), registers.end(), out.begin());
+    // nxregspan: only [0, reg_words) is copied (the rest of the bank is zero); what an earlier, longer extent left
+    // behind is cleared. Words the buffer grew by are already zero.
+    const size_t copy = std::min(reg_words, registers.size());
+    std::copy_n(registers.begin(), copy, out.begin());
+    if (const size_t stale = std::min({reg_dirty, old_size, registers.size()}); stale > copy) {
+        std::memset(out.data() + copy, 0, (stale - copy) * sizeof(uint32_t));
+        state.cleared_words += stale - copy;
+    }
     size_t at = registers.size();
     if (refs.empty()) {
         std::fill_n(out.begin() + at, 4, 0u);
@@ -171,6 +182,7 @@ void assemble_reuse(std::vector<uint32_t>& out, ZeroTails& state, std::span<cons
     }
     state.range = next.range;
     state.count = next.count;
+    state.reg_dirty = copy;
 }
 
 // Staging dedupe for one stage: `words` is the staging word store, `slots`

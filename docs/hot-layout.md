@@ -56,3 +56,25 @@ are just not packed. A stale or partial profile costs speed, never correctness.
 `chain_gate_hot_layout_test`, `chain_lean_hot_layout_test`, `native_hot_layout_test` (the existing
 suites compiled with the macro), `recompile_cli_test` (flags, output files, unchanged bytes when
 off), `game_config_test`, `exec_profile_test`, `wiiu_hot_order_test`.
+
+## Switch: layout from console samples (nxlayout, `-DNWIIU_NX_HW_LAYOUT`)
+
+`tools/nx_hw_layout.py build prof.tsv --nm <nm -n -S of the .elf that ran> -o hw_layout.txt` turns
+`NWIIU_NX_PROF` samples from the console into heat buckets of input-section names (blocks by
+symbol, so samples of one NRO lay out another build of the same export; wait stubs unranked,
+veneers dropped). `-DNWIIU_NX_HW_LAYOUT=hw_layout.txt` on the Switch configure makes the link put
+the buckets first (hottest first), then the export's tiers, `libnwiiu_runtime.a`, and every other
+non-shard input (newlib, libnx, libstdc++, renderer TUs), shards last: the runtime then reaches
+libc / libnx / svc stubs by BL instead of long-branch veneers. Link only (export and shard objects
+unchanged); empty = the old link. Horizon has no user-mode way to ask for larger code pages, so
+fewer 4 KB pages is the lever. Test: `nx_hw_layout_test` (mapping, buckets, order text; with
+devkitA64 also a real ld link: hot code front + contiguous + bucket order, negative control on the
+old order text, off text links byte-identically).
+
+O2+LTO builds (`-DNWIIU_NX_RUNTIME_OPT=O2lto`, nxpgo): the runtime's functions there carry LTO /
+clone names (`f.lto_priv.3`, `f.constprop.0`) that differ from the `-Os` build the samples came
+from. `build ... --target-nm <nm -n -S of an earlier build of the same source + flags>` rewrites
+each ranked function to every variant of it in that build (exact names, no linker wildcards; `.cold`
+parts stay out; blocks keep their names). ltrans units only get per-function sections because the
+NRO link line carries `-ffunction-sections` (CMAKE_CXX_FLAGS from the devkitPro toolchain); without
+it every LTO function sits in one `.text` per unit and no name can move it (`LtoLink` tests).

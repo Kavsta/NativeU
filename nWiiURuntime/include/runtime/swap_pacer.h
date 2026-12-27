@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <string_view>
 
 namespace nwii::runtime {
 
@@ -112,6 +113,9 @@ public:
     struct Wait {
         int64_t sampled_ns;
         int64_t deadline_ns;
+        // nxcore2free: the wait took NWIIU_PACE_LATE_SKIP (vsync_wait only). The guest path then arms no sleeper
+        // at all (paced_sleep.h), so the idle path never parks to a virtual vblank for a frame that is late.
+        bool late = false;
         int64_t remaining_ns() const { return deadline_ns - sampled_ns; }
     };
 
@@ -148,13 +152,6 @@ public:
         phase_enabled_ = enabled;
     }
     bool phase_enabled() const { return phase_enabled_; }
-    // Allow a short scheduling delay between a queued flip and its wait.
-    // Never move the grid, use a future flip, or forgive a full missed frame.
-    void set_queued_wait_ns(int64_t ns) {
-        reset_phase();
-        queued_window_ns_ = ns > 0 && ns <= period_ns_ / 4 ? ns : 0;
-    }
-    bool tracks_owner() const { return phase_enabled_ || queued_window_ns_ > 0; }
     // NWIIU_VSYNC_GRACE_INTERVAL=<n> (wp12, default 0 = every interval):
     // grace applies only while the game's swap interval is <= n. At interval 1
     // a missed vblank costs a whole extra 16.7 ms; at interval 2+ the grid
@@ -168,8 +165,42 @@ public:
     // (never more than half the sleep, never more than the outstanding shift), once per flip, so
     // the long-run rate is the vblank rate again while a single late frame still costs nothing.
     void set_grace_recover_ns(int64_t ns) { recover_ns_ = ns > 0 ? ns : 0; }
+    // NWIIU_VSYNC_GRID=fixed (pace60, default off = sliding grid): the vblank grid is free
+    // running, like Cemu's emulated vsync timer (LatteTiming: next vsync += period, never moved
+    // by a late frame). A vsync wait inside the grace window still counts the latest vblank as
+    // reached (no whole extra vblank for a frame that is a little late), but t0 never moves, so
+    // the next flip is due on the original grid and comes early: a late frame is followed by a
+    // short one and the long-run rate stays the vblank rate. The window on the fixed grid is
+    // max(grace, debt_ns) (NWIIU_VSYNC_GRID_DEBT_US, default 12 ms): each vblank is still taken
+    // once, so the debt is at most one vblank (Cemu re-bases only after 2 missed vsyncs); a wait
+    // later than the window sleeps to the next vblank as before. Without this every swap-block
+    // wake overshoot (~0.2 ms) was absorbed by grace and slid the grid each frame: Yoshi
+    // 58.0-58.5 fps with no frame over 20 ms.
+    static constexpr int64_t kFixedDebtNs = 12000000;
+    void set_fixed_grid(bool on, int64_t debt_ns = kFixedDebtNs) {
+        fixed_grid_ = on;
+        fixed_debt_ns_ = debt_ns > 0 ? std::min<int64_t>(debt_ns, period_ns_ - 1) : 0;
+    }
+    bool fixed_grid() const { return fixed_grid_; }
+    int64_t fixed_debt_ns() const { return fixed_debt_ns_; }
+    uint64_t fixed_grace_hits() const { return fixed_hits_; }
     int64_t grace_offset_ns() const { return grace_offset_ns_; }
     uint64_t grace_recovered_ns() const { return grace_recovered_ns_; }
+    // NWIIU_PACE_LATE_SKIP=1 (nxcadence, default off): a vsync wait of a frame that is already
+    // interval vblanks old returns at once and the grid moves so a vblank falls on "now". Once per
+    // flip, so wait loops still block.
+    // nxcore2free: "already interval vblanks old" is strict (>= interval * period since the last present,
+    // no 1 ms slack): a skipped frame is never shorter than its interval, so the game (one step per frame)
+    // never runs faster than real time (pace <= 1.0); only frames that are already slow stop being rounded up.
+    void set_late_skip(bool enabled) { late_skip_ = enabled; }
+    uint64_t late_skips() const { return late_skips_; }
+    // Allow a short scheduling delay between a queued flip and its wait.
+    // Never move the grid, use a future flip, or forgive a full missed frame.
+    void set_queued_wait_ns(int64_t ns) {
+        reset_phase();
+        queued_window_ns_ = ns > 0 && ns <= period_ns_ / 4 ? ns : 0;
+    }
+    bool tracks_owner() const { return phase_enabled_ || queued_window_ns_ > 0; }
     void reset_phase() {
         wait_owner_ = queued_owner_ = 0;
         pending_block_ = false;
@@ -189,7 +220,7 @@ public:
     uint64_t wait_vsync(uint32_t owner = 0) {
         const int64_t now = now_();
         start(now);
-        if (take_grace(now, owner)) return vblank_at(now);
+        if (take_late(now) || take_grace(now, owner)) return vblank_at(now);
         const uint64_t target = vblank_at(now) + 1;
         taken_ = static_cast<int64_t>(target);
         sleep_until_(vblank_time(target));
@@ -200,6 +231,7 @@ public:
     Wait vsync_wait(uint32_t owner = 0) {
         const int64_t now = now_();
         start(now);
+        if (take_late(now)) return {now, now + 1, true};
         if (take_grace(now, owner)) return {now, now + 1};
         const uint64_t target = vblank_at(now) + 1;
         taken_ = static_cast<int64_t>(target);
@@ -234,7 +266,11 @@ private:
                                static_cast<int64_t>(interval) * period_ns_ -
                                period_ns_ / 2;
         if (when < spaced) when = spaced;
-        if (cap_period_ns_ > 0 && when < last_present_ns_ + cap_period_ns_)
+        // On the fixed grid a cap at or above the vblank rate cannot bind in the long run, and
+        // spacing it from the last (late-woken) present would slide the presents off the grid
+        // again (wake overshoot accumulates until a wait misses the grace window).
+        const bool cap_on = cap_period_ns_ > 0 && !(fixed_grid_ && cap_period_ns_ <= period_ns_);
+        if (cap_on && when < last_present_ns_ + cap_period_ns_)
             when = last_present_ns_ + cap_period_ns_;
         return when;
     }
@@ -253,14 +289,17 @@ private:
             ++phase_hits_;
             return true;
         }
-        if (grace_ns_ <= 0 || now <= t0_) return false;
+        const int64_t window = fixed_grid_ ? std::max(grace_ns_, fixed_debt_ns_) : grace_ns_;
+        if (window <= 0 || now <= t0_) return false;
         if (grace_max_interval_ != 0 && last_interval_ > grace_max_interval_) return false;
         const int64_t since = (now - t0_) % period_ns_;
-        if (since == 0 || since > grace_ns_) return false;
+        if (since == 0 || since > window) return false;
         const int64_t index = (now - t0_) / period_ns_;
         if (index <= taken_) return false;
         if (eligible != 0 && static_cast<uint64_t>(index) == eligible) {
             ++phase_hits_;
+        } else if (fixed_grid_) {
+            ++fixed_hits_;
         } else {
             t0_ += since;
             grace_shift_ns_ += since;
@@ -268,6 +307,19 @@ private:
         }
         taken_ = index;
         ++grace_hits_;
+        return true;
+    }
+    bool take_late(int64_t now) {
+        if (!late_skip_ || flips_ == 0 || last_interval_ == 0 || skip_flip_ == flips_) return false;
+        if (now - last_present_ns_ < static_cast<int64_t>(last_interval_) * period_ns_) return false;
+        reset_phase();
+        const int64_t since = (now - t0_) % period_ns_;
+        t0_ += since;
+        grace_shift_ns_ += since;
+        grace_offset_ns_ += since;
+        taken_ = (now - t0_) / period_ns_;
+        skip_flip_ = flips_;
+        ++late_skips_;
         return true;
     }
     void start(int64_t now) {
@@ -292,9 +344,13 @@ private:
     uint64_t grace_hits_{};
     uint64_t grace_shift_ns_{}, phase_hits_{}, phase_vblank_{};
     uint32_t phase_owner_{}, last_interval_{}, grace_max_interval_{};
-    bool phase_enabled_{}, pending_block_{};
+    bool phase_enabled_{}, pending_block_{}, fixed_grid_{};
+    uint64_t fixed_hits_{};
+    int64_t fixed_debt_ns_{};
     int64_t recover_ns_{}, grace_offset_ns_{};
     uint64_t grace_recovered_ns_{}, recover_flip_{};
+    bool late_skip_{};
+    uint64_t late_skips_{}, skip_flip_{};
     int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
 
@@ -304,6 +360,20 @@ inline int64_t parse_vsync_grace_ns(const char* text) {
     char* end = nullptr;
     const unsigned long v = std::strtoul(text, &end, 10);
     if (end == text || *end != '\0' || v > 8000) return 0;
+    return static_cast<int64_t>(v) * 1000;
+}
+
+// NWIIU_VSYNC_GRID: "fixed" = free-running grid (SwapPacer::set_fixed_grid); anything else
+// (unset, "slide") = the sliding grace grid.
+inline bool parse_vsync_grid_fixed(const char* text) {
+    return text != nullptr && std::string_view(text) == "fixed";
+}
+// NWIIU_VSYNC_GRID_DEBT_US: fixed-grid window, 1..16000 us; anything else = default (12000).
+inline int64_t parse_vsync_grid_debt_ns(const char* text) {
+    if (text == nullptr || text[0] < '1' || text[0] > '9') return SwapPacer::kFixedDebtNs;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || v > 16000) return SwapPacer::kFixedDebtNs;
     return static_cast<int64_t>(v) * 1000;
 }
 
@@ -358,6 +428,8 @@ public:
 
     bool started() const { return started_; }
     int64_t idle_sleep_ns() const { return idle_sleep_ns_; }
+    // nxtimedpark (timed_park.h): the tied timebase, for wall-time deadlines of guest ticks.
+    double ticks_per_ns() const { return ticks_per_ns_; }
     // nustate: guest time was replaced (a save state loaded): tie it again.
     void rebase(uint64_t guest_ticks) {
         started_ = true;

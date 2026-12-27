@@ -291,6 +291,7 @@ void static_checks() {
 
 int main(int argc, char** argv) {
     const bool negative = argc > 1 && std::strcmp(argv[1], "negative") == 0;
+    g2::set_offgate_override(0);  // nxgx2cap: End/Copy keep their kGx2 kind here, whatever the env says
     setenv("NWIIU_GUEST_CORES", "3", 1);
     unsetenv("NWIIU_HOST_THREADS");
     unsetenv("NWIIU_YIELD_PARK");

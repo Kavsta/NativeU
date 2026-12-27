@@ -11,6 +11,7 @@
 // Kept out of machine.h (header closure of the generated shards).
 
 #include <array>
+#include "runtime/fast_clock.h"  // nxcapdiet
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -52,8 +53,7 @@ inline std::array<Slot, kSlots> g_slots{};
 
 using Clock = uint64_t (*)();
 inline uint64_t steady_ns() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
+    return fastclock::mono_ns();  // nxcapdiet NWIIU_NX_FAST_CLOCK (steady_clock when off)
 }
 inline Clock g_clock = &steady_ns;  // tests replace it before any thread runs
 

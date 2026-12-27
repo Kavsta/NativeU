@@ -64,6 +64,11 @@ inline bool render_thread_allowed() {
 using CoreHook = void (*)(uint32_t core);
 inline std::atomic<CoreHook> g_core_hook{nullptr};
 inline void set_core_hook(CoreHook hook) { g_core_hook.store(hook, std::memory_order_release); }
+// nxcore2free: the host core this worker was pinned to (set by the platform hook; -1 = not pinned / unknown).
+inline int& t_host_core() {
+    static thread_local int v = -1;
+    return v;
+}
 inline void apply_core(uint32_t core) {
     if (CoreHook hook = g_core_hook.load(std::memory_order_acquire)) hook(core);
 }

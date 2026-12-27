@@ -80,6 +80,10 @@ struct LatteTranslation {
     std::array<uint64_t, 2> cache_key{};
     std::string vertex_glsl;    // diagnostics / tests
     std::string fragment_glsl;  // diagnostics / tests
+    // nxublock step 1 (ublock_glsl.h): the stage reads its blocks from bindings 1.. (b[1], no fbN[] in the
+    // register block); the uniform/fetch lists above still name what it reads.
+    bool vertex_ubind{};
+    bool fragment_ubind{};
     bool operator==(const LatteTranslation&) const = default;  // pmspike content-memo verify
 };
 
@@ -92,6 +96,7 @@ struct LatteStage {
     std::vector<LatteUniformBlockRef> uniform_blocks;
     std::vector<uint32_t> fetch_blocks;
     std::string glsl;  // diagnostics / tests
+    bool ubind{};      // nxublock step 1: block-bound variant (ublock_glsl.h)
 };
 
 // Stream-out (transform feedback, GX2SetStreamOutEnable): a vertex shader's
@@ -121,6 +126,13 @@ uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program);
 LatteStreamOutProgram translate_streamout_compute(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
     std::span<const LatteVertexInput> vertex_inputs, bool with_spirv = true);
+// nxcull NWIIU_NX_DRAW_CULL: the same compute form with no stream-out records; the POS0 export's
+// x, y, w are stored to record words 0, 1, 2 of buffer 0 instead (z is not needed by the clip
+// plane test). Text only (never compiled to SPIR-V); vertex texture samples are emitted as text
+// (socpu::compile with poison_dead keeps them out of the slice or rejects it).
+LatteStreamOutProgram translate_position_slice(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs);
 // The SPIR-V of a stream-out kernel text (shaderc, as translate_streamout_compute does).
 std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl);
 

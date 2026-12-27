@@ -10,6 +10,7 @@
 //       needs no change. A depth-only pass (the Yoshi shadow map is a D16
 //       depth buffer) is matched on the depth surface; its placeholder colour
 //       target follows the depth size.
+//   factor 0.75: guest * 3 / 4 (1280x720 -> 960x540), sizes divisible by 4.
 //   factor 2..4 (integer): the existing NWIIU_RES_SCALE upscale for that target.
 //
 //   NWIIU_RT_SCALE="1024x1024:5:0.5"          one rule
@@ -37,8 +38,9 @@ struct Rule {
     uint32_t w{}, h{};
     int64_t fmt{-1};   // -1 = any guest format
     uint32_t up{1};    // 1..4
-    uint32_t down{1};  // 1..4 (never both > 1)
+    uint32_t down{1};  // 1..4 (up > 1 with down > 1 only for 3/4)
     Usage usage{Usage::all};
+    bool controller{false};  // nxscalectl: the NWIIU_NX_RENDER_SCALE=auto rule (dynres.h)
 };
 
 struct Result {
@@ -69,6 +71,16 @@ inline bool parse_factor(std::string_view t, uint32_t& up, uint32_t& down) {
         const double r = std::round(f);
         if (std::fabs(f - r) > 1e-3 || r < 2 || r > 4) return false;
         up = static_cast<uint32_t>(r);
+        return true;
+    }
+    if (std::fabs(f - 0.75) < 1e-3) {  // 720p -> 540p
+        up = 3;
+        down = 4;
+        return true;
+    }
+    if (std::fabs(f - 0.875) < 1e-3 || std::fabs(f - 0.625) < 1e-3) {  // nxscalectl: 630p / 450p notches
+        up = f > 0.75 ? 7u : 5u;
+        down = 8;
         return true;
     }
     const double inv = 1.0 / f;
@@ -145,10 +157,21 @@ inline Result match(const std::vector<Rule>& rules, uint32_t w, uint32_t h, int6
         // placeholder that follows its depth buffer) matches on size alone
         if (r.fmt >= 0 && fmt >= 0 && r.fmt != fmt) continue;
         if (usage == Usage::depth && r.usage == Usage::color) continue;
-        if (r.down > 1 && (w % r.down != 0 || h % r.down != 0)) continue;
+        if (r.down > 1 && (w * r.up % r.down != 0 || h * r.up % r.down != 0)) continue;
         return {r.up, r.down};
     }
     return {};
+}
+
+// NWIIU_NX_RENDER_SCALE=0.875|0.75|0.625|0.5: render the 1280x720 TV scene (colour and
+// depth, any format) at that factor; the scan copy upscales at present.
+// Any other value = off (auto[:min[:max]] is dynres.h). Appended after the NWIIU_RT_SCALE rules (those win).
+inline void add_render_scale(std::vector<Rule>& rules, const char* text) {
+    if (text == nullptr) return;
+    const std::string_view v(text);
+    if (v != "0.875" && v != "0.75" && v != "0.625" && v != "0.5") return;
+    Rule r;
+    if (parse_rule(std::string("1280x720:*:") + std::string(v), r)) rules.push_back(r);
 }
 
 }  // namespace nwii::runtime::rtscale

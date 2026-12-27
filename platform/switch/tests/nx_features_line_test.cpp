@@ -35,6 +35,8 @@ int main() {
     env["NWIIU_PINNED_ENTRY"] = "1";
     l = nwii::nx::features::line(get);
     req(l.find(" bench=BPEA pinned_entry |") != std::string::npos, "pinned_entry on, last word");
+    env["NWIIU_NX_CPU_TEST_MHZ"] = "1326";  // nxcpuclk
+    req(nwii::nx::features::line(get).find(" cpu_test_mhz=1326 |") != std::string::npos, "CPU test clock named");
     req(nwii::nx::features::codegen_suffix(nullptr).empty() && nwii::nx::features::codegen_suffix("").empty(),
         "no codegen words: nothing appended");
     req(nwii::nx::features::codegen_suffix("psq_gqr0") == " | codegen: psq_gqr0", "codegen words appended");

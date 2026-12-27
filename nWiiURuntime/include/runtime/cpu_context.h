@@ -51,5 +51,26 @@ struct CPUContext {
     uint8_t native_bail{};
     uint8_t bail_access{};  // bytes | 0x80 for a store (diagnostics)
     uint32_t bail_address{};
+    // nxleafblk --leaf-blocks: the jump buffer of the armed pinned entry
+    // (pin::leaf_call) while a chain runs, else null. nwii_leaf_bail longjmps
+    // to it; nothing else reads it.
+    void* leaf_jmp{};
+    // nxleafblk --lean-chain: chain_pages when the executor's table holds
+    // pinned bodies (NWIIU_PINNED_ENTRY=1, pinned build), else null. Lets a
+    // pinned block's indirect exit skip the g_table_pinned test.
+    const void* chain_pinned{};
+    // nximport --direct-imports: the executor while a block that calls an
+    // import may run it in place (pin::import_entry -> Executor::direct_import),
+    // i.e. exactly while the lean loop would handle that import itself
+    // (NWIIU_LEAN_IMPORT, direct entry, pinned table). Null otherwise and
+    // while an import handler runs. Set per native dispatch by run_slice.
+    Executor* import_direct{};
+    // Set by a direct import call whose outcome ends the chain the way the lean
+    // loop ends: 1 guest exit, 2 reschedule, 3 the handler threw (rethrown by
+    // the executor). The executor consumes it right after the block returns.
+    uint8_t import_pending{};
+    // nximport NWIIU_NX_TLS_CACHE=1: the running host thread's executor
+    // thread-local block, published once per slice (null = read TLS).
+    void* import_tls{};
 };
 }

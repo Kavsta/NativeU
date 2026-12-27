@@ -43,16 +43,32 @@ sha256       = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb
 # the worker parks while the count reads 0 and wakes on any other thread's unlock of that mutex (TaskWait,
 # runtime/task_wait.h). Installed only with NWIIU_REWRITES=taskmgr_wait; the timeout is a safety net (LATE log).
 "02C30E94" = "TaskWait(rewrite=taskmgr_wait,idle=[102FE850],key=102FE81C,timeout_us=50000,expect=4BFA83F9)"
+# nxrw 2026-12-23: rewrite library (runtime/rewrites.h), installed only when NWIIU_REWRITES names the rewrite (or
+# "all") and the guest words are the library pattern (rows printed by nwiiu_rewrite_scan). crc16_ccitt: bitwise
+# CRC-16 loop (3 calls over ~360 KB at boot/title, ~4 % of those guest instructions); g3d_*: NW4F g3d leaf kernels
+# (AABB from points at scene load; sphere-vs-view-volume per frame). g3d_plane_points has no row: the straight-line
+# generated block is faster than the call through the hook (host microbench 0.8x; rewrite + test stay in the library).
+"02CE0DC0" = "Rewrite(name=crc16_ccitt)"
+"02C3F470" = "Rewrite(name=g3d_aabb_points)"
+"02C3FE3C" = "Rewrite(name=g3d_sphere_frustum)"
+# nxdict 2026-12-23: NW4F g3d resource-dictionary lookups (ResDicPatricia::Find through its two C-string wrappers:
+# entry index / data pointer by name). 13-17 % of every Switch load stall (hw21) ran in this family; every Find
+# call in this executable comes through these two wrappers, so one native run covers strlen + trie walk + compare.
+# Find itself keeps its leaf row above (02C44910, NWIIU_HLE_LEAF); the library's g3d_resdic_find has no row here.
+"02C449F0" = "Rewrite(name=g3d_resdic_find_index)"
+"02C44A64" = "Rewrite(name=g3d_resdic_find_data)"
 
 # Static shader scanner (wp7 2026-12-20): the game's GX2 shaders sit in plain GFD (*.gsh) and Nintendo Web
 # Shader archives (*.bfsha, FSHA 3.5+; the 3.4 test archives are skipped) under content/shader and
-# content/layout; display-list titles key by PM4 (key_path pm4_dl). Dump scan (EU v16): 56 GFD files + 10
-# bfsha archives, 781 VS / 3405 PS unique stages in ~10 s. 686 of the 764 list records resolve from it; the
-# other 78 (vertex programs the game builds from model archives, not found in these containers) stay in
-# the list for the journal-first path and compile once on a first visit.
+# content/layout; display-list titles key by PM4 (key_path pm4_dl). Plus (wwscan 12-21) the GFAC archives
+# holding GFD streams (gfac: shader/keito/KeitoShader.gfa = yarn shaders, effect/particle/YsEffect.gfa =
+# particle ptcl) and the RPX's static GX2 shader structs (rpx_gfd). Whole-dump scan (EU v16, all 2,214 .gfa
+# decoded): 834 VS / 3402 PS distinct programs; these roots hold all but 4 VS / 7 PS of them (debug gsh).
+# Against the 2,506-record list: unresolved vs 8 / ps 8 (was vs 148 / ps 8 with bfsha + gfd only), every played program
+# of the laptop journal held (85 VS / 128 PS).
 [shader_scan]
-containers = ["nw4f_bfsha", "gfd"]
-roots = ["content/shader", "content/layout", "content/shader_library"]
+containers = ["nw4f_bfsha", "gfd", "gfac", "rpx_gfd"]
+roots = ["content/shader", "content/layout", "content/shader_library", "content/effect/particle"]
 compression = ["none"]
 extensions = ["gsh", "bfsha"]
 key_path = "pm4_dl"
@@ -84,6 +100,14 @@ lean_guard       = true
 # The generic rendering gates validated on the other titles (Wind Waker HD set,
 # configs/wwhd-eu-v0.toml), no title-specific rows yet.
 [env_profile.yoshi]
+# map60 2026-12-22: the title screen and world map ask for 30 fps (mode switch 0x02B38D54: r3=1 ->
+# setFrameMode(1) = GX2SetSwapInterval(2) + game step 60/30); levels use mode 0 (60). Same site and
+# word as Cemu's community "60fpsMap" pack (USA v32 0x02B38D7C `b .+0x20`; EUR v16 has the identical
+# code at the same address): blt -> b, so every request takes the mode-0 path (60 fps, step 1.0,
+# the 60-fps timer constants). The game scales its own per-frame step from the mode, so speed stays
+# right. Only a definition: installed with NWIIU_MAP60=1 (runtime/code_patch.h), and only when the
+# word at the address is the expected blt (other versions install nothing).
+NWIIU_CODE_PATCH_MAP60 = "02B38D7C:41800020>48000020"
 NWIIU_IDLE_SKIP = "1"
 # yoshistall 2026-12-21: with the wall-clock tie IDLE_SKIP slept the host until the next 8-16 ms
 # poller (NFP tagDetect / ErrorViewer) while game threads were still runnable: ~80 ms per frame in
@@ -222,8 +246,89 @@ NWIIU_COMPILE_OVERLAY = "1"
 # cache, plain runner, same binary: yoshi 7.5-9.5 fps (guest main thread 77 ms/frame, GPU busy
 # 51-63 ms, 650-865 Metal command buffers/frame) -> 29.4-29.8 fps at the 30 cap (main thread
 # 7.9-9.0 ms, GPU busy 9.1-9.5 ms, 18-19 command buffers); TV frames identical (aligned dumps).
+# macbest 2026-12-25: Mac play card. The shared NativeU runtime words of the Switch card (best31 env.txt: gate hand-off,
+# park/suspend wait, display-list memo, GEN, DD pipe, sync direct, callback inline, exit-fast, ungated memory, thin
+# mutex, ...; plain runtime C++, no deko3d) on the Mac. Laptop M4 Pro, 60 cap, 3 runs each, alternating, level
+# s6789 + W1 map s3300, pictures identical: main thread 8.5 -> 7.1 ms/f, render-ring consumer 8.8 -> 7.4 ms/f,
+# process CPU 167 -> 125 %, map Cafe-core-1 worker 21 -> 6.7 ms/f (parked poll worker); fps unchanged (cap).
+# NWIIU_VSYNC_GRACE_RECOVER_US: at the 60 cap ~every frame reaches its vsync wait just after the vblank, the 4 ms
+# grace moves the grid by that much each time and the level runs at 58.5 fps (p50 17.2 ms) in ~half the runs;
+# recovery pulls t0 back by <= 1 ms per flip: 58.53 -> 59.62 fps, p50 17.18 -> 16.74, p99 17.67 -> 17.01 (3 + 3 runs),
+# map (interval 2) unchanged, pictures bit-identical. The Switch gets its card from env.txt, not from here.
+[env_profile.yoshi-mac-card]
+NWIIU_CB_UNGATED = "audio"
+NWIIU_DD_PIPE = "1"
+NWIIU_DD_SURFACE_TRUST = "8"
+NWIIU_DL_FRONT_INDEX = "1"
+NWIIU_DL_RERECORD_ORPHAN = "1"
+NWIIU_GATE_HANDOFF = "1"
+NWIIU_GATE_WAKE_SPIN_US = "60"
+NWIIU_GX2_GATE = "own"
+NWIIU_GX2_LEAN = "import"
+NWIIU_LEAN_IMPORT = "1"
+NWIIU_AUDIO_OFFLOAD = "lean"
+NWIIU_DL_MEMO = "1"
+NWIIU_DL_XFER = "1"
+NWIIU_DRAW_PACKET = "1"
+NWIIU_EXIT_FAST = "1"
+NWIIU_GEN_INVAL = "narrow"
+NWIIU_GEN_KINDS = "all,shader"
+NWIIU_GEN_SHIFT = "1"
+NWIIU_GEN = "1"
+NWIIU_NX_MALLOC = "1"
+NWIIU_MEM_UNGATED = "1"
+NWIIU_MUTEX_THIN = "1"
+NWIIU_RENDER_ARENA = "1"
+NWIIU_RENDEZVOUS_SPIN = "50"
+NWIIU_SHADER_BULK = "1"
+NWIIU_SMALLCPY = "1"
+NWIIU_SNAP_TARGETS = "1"
+NWIIU_SYNC_CB_INLINE = "2"
+NWIIU_SYNC_DIRECT = "1"
+NWIIU_TLS_CACHE = "1"
+NWIIU_UNIFORM_INPLACE = "1"
+NWIIU_ZFILL_SKIP = "1"
+NWIIU_PREP_DRAW = "1"
+NWIIU_REWRITES = "taskmgr_wait"
+NWIIU_SHADER_MEMO = "1"
+NWIIU_SHADER_SPANS = "1"
+NWIIU_SUSPEND_WAIT = "1"
+NWIIU_VTX_CACHE_FAST = "1"
+NWIIU_VTX_CACHE = "1"
+NWIIU_YIELD_PARK_EVENT = "1"
+NWIIU_PKT_STABLE = "1"
+NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
+# macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
+# thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34
+# app, 3 + 3 runs: level 59.59 -> 59.92 fps, p50 16.75 -> 16.68, p99 17.04 -> 16.90 (frames on the 59.94 grid),
+# map p99 33.69 -> 33.49, CPU unchanged (124-128 %), pictures bit-identical.
+NWIIU_MAC_THREAD_RT = "rt"
+# macshgen 2026-12-26 NWIIU_MSL_FRAG_INLINE=1 (msl_shgen.h): the SPIRV-Cross invariant-math helpers of these fragment
+# shaders lose [[clang::optnone]] (same fma operations, inlinable). Each listed shader was bit-exact on every covered
+# real draw of two captured frames (level s6789 + W1 map s3300, tools/shcap shcap + shreplay) and faster in replay;
+# unlisted shaders stay stock. Laptop in-game (level, NWIIU_GPU_TIME): GPU busy 8.45 -> 6.22 ms/f, frames 900/1800
+# bit-identical, live 0. Metal-only text pass; no MSL cache key change.
+# macs7400 2026-12-25: +24 shaders verified the same way on 3 more captured frames (level s7400 x2, busy s27800;
+# 0 mismatches over all 5 captures). box8 (M2 8 GB) s7400: 61-list GPU busy 18.4 ms/f (54 fps) -> 85-list 7.5 ms/f
+# (59.94 = cap), the 2-target main pass fragment 10.5 -> 2.0 ms/f; frames 900/1800 identical, live 0.
+NWIIU_MSL_FRAG_INLINE = "1"
+NWIIU_MSL_FRAG_INLINE_LIST = "02b933dd12717dd0,052dc31ca4b1b4c7,058ee48aa5efe068,0677e0172c967773,0eb7f266812ce03f,1241e499e1e07a19,144442c9c8037ffe,1d008bf5ca8a12b6,1fe9a58480d8bc22,21c61cf6fd37789b,23b4527a84ee42bf,23c8fcbffcadee81,288daf41599fc806,2d9f08d4a7b7b596,2ff1d887997b7349,31135ce9de4d00d0,339298057a2cbafd,3726b98077a5aeb2,40257681545eab61,429f7faf9b4295d7,51b794110f0dbf31,529c38cba6c04a6b,5622023822f5b3fa,56fa6e9ff77dcb90,5eea24e59a0772af,6853044627e64a33,6b75634a71c543ad,6d5f3071e8f4bdd7,70574bbb14713d65,733ae7510f99100d,7662026bc594d675,76d657a29fa2d2da,7d1b2208dda6f0ed,7f1c6503e297bbe1,7fd235c0a027dfa5,8020fcd73a7bc9ad,8111da7540783de4,81eeccd32c7f0f9e,87137021fce70ee8,87d477dcfd6b21db,883be3bdf61086a5,8c1ca4a928c50ae4,90b8924d5e153112,99b412a7eab66997,9aa1b68022e3434d,9b14562ce97e3f6a,9cd0413f5950d465,9ecb12665b9b5e3a,9f7480e94cbbf45a,a11eaa13a1dc8071,a7e8aec229eba79d,a9352bd9d14a1385,ac09c45710bc9cf0,adacd9f8939837bf,adba104660d55a0a,b0357f5abe61dee4,b35c2d2bba832ea8,b3f8f3e107ee3d8d,b80a32bd5d437ceb,ba1348da32ed5fcd,bcdbe395143cf3ba,c44038f4318cb218,c5ce76d20f9a53c3,c6eca51978f4bccc,cd6691edfd3a18b7,d0733ab45b000889,d1b1d730a54f08a3,d2f9525186d50610,d6c433f02f0b49b4,d7e2d00135a1097b,dbe63a6802e8ac11,dd58fde18b130da3,e0fce4d3aad62388,e11ca9ccef456778,e141f64857a3e608,e654430ddc0bc59d,e8ca95d06fd12c72,ea843ee1588e8474,ec32a5a90e9d0354,f21ba62840ff03bf,f3b4d63b86187a3b,f7aa723e096efbfa,f7f2578d330deee8,f9fdb16ef3ebc5a4,fdb27265adb91221"
+# macvtx 2026-12-25 NWIIU_MSL_VERT_INLINE=1: the same inline pass on the VERTEX stage (positions!), list mode only. Each listed
+# vertex shader was bit-exact (colour + depth, shreplay v:inline) on every covered draw of 5 captured frames (1996 draws,
+# 0 mismatches, 121 shaders verified) and >= 5 pct faster in aggregate replay (29 shaders, 12.7 -> 11.1 ms isolated).
+NWIIU_MSL_VERT_INLINE = "1"
+NWIIU_MSL_VERT_INLINE_LIST = "068a169f2a097260,0d7c587d764d5da2,1bae96d820bd7cbc,24221c308eb1671d,24a60953c81bc309,24d1132d8150aff0,2c15a7258cf9d0e3,2d1ac4cea7ae8e2b,2dbd5b4042801845,3291c56c862fdc05,34d1358ffe689512,38ae6e06d66e6fff,418f20ea04038466,4648a39a044986a3,46f259a60bbd6088,581f4f5f8c22e085,674ac769b5b40331,715229c0d47fcdf6,72b9b4b534c63211,7367ba44a35af881,7bdd3960c168e8a5,9f2964f2929f3e96,a0146ca73f4e1ab3,b3f6d522f3cade6b,c9bbc5316e475ccd,cb7786afe2b28470,dc774d4902ad545b,e0d6ea02c8c7d3e5,f68ded6ff561bd22"
+
 [env_profile.yoshi-fast]
-base = "nativeu-fast, nativeu-threaded, yoshi"
+base = "nativeu-fast, nativeu-threaded, yoshi, yoshi-mac-card"
+
+# macdirect 2026-12-26 (NWIIU_PROFILE=yoshi-direct, macOS Metal; opt-in until play-tested): yoshi-fast + the stage
+# images built in reused scratch (NWIIU_UNIFORM_DIRECT, verify_bad=0 on 1-1) and bound from the persistent uniform
+# ring instead of pushed through SDL (NWIIU_MTL_DRAW_DIRECT: DD_UNI + DD_IDX). box8 (M2 8 GB): see nxslow "macdirect".
+[env_profile.yoshi-direct]
+base = "yoshi-fast"
+NWIIU_UNIFORM_DIRECT = "1"
+NWIIU_MTL_DRAW_DIRECT = "1"
 
 # nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
 # Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:
@@ -239,7 +344,24 @@ base = "nativeu-fast, nativeu-threaded, yoshi"
 # NWIIU_NX_TARGET_FPS=30 (default off) pins setFrameMode's words (0x02BD98FC) to mode 1 at every swap and floors the
 # swap interval at 2. Words: mode, fps x2, step 60/fps, 1/fps (0x102C2074-84); requestFrameMode's ints + 1/fps
 # (0x1026FC20-28). Row = definition only.
-NWIIU_FRAME_PIN_30 = "102C2074:0>1;102C2078:42700000>41F00000;102C207C:42700000>41F00000;102C2080:3F800000>40000000;102C2084:3C888889>3D088889;1026FC20:3C>1E;1026FC24:3C>1E;1026FC28:3C888889>3D088889"
+# nxbounce (12-26): + three launch gimmicks that turn their launch speed into Yoshi's per-frame velocity with a
+# literal 1/60 (rodata) instead of the game's 1/fps (0x1026FC28), so in the 30 mode they launched at half speed (1-2
+# leaves). 101EF910 GmkBranchTrampoline (1-2 leaves, loc_happa; loads 0x27E5A0C/0x27E6C00), 101E6478
+# GmkLeafyJumpPlatform (0x278E4F8), 101EAADC GmkSpoolCannon (0x27A93C8/0x27AAFF8). Each constant has no other reader.
+# Levels always run mode 0 on the Wii U, so these were never exercised in mode 1 until the pin. Same in the 20 row.
+# nxbounce2 (12-26): the 1-2 leaves actually launch through the player's "blow" action (GmkBranchTrampoline ->
+# player vtable 0x3DC -> state 0x1E -> 0x28A05CC / 0x28A072C): vy = BLOW_START_*_SPD * the leaf's speed, a per-frame
+# velocity the game never scales by its mode (box8 Mac WATCH on Yoshi vy: leaf launch 0.56 with and without the pin,
+# a normal jump 0.396 -> 0.817 with it; the leaf apex halves). Extra group after '|' (own all-or-nothing, applied
+# only while the mode is pinned; the params come from a param file): BLOW_START_GROUND_SPD_Y 0x102B7138 and
+# BLOW_START_AIR_SPD_Y 0x102B7140 (0.4). Factor MEASURED, not 60/fps: the game's own rise deceleration in the 30/20
+# modes is 3.7x / 8.3x per frame (not 4x / 9x), so x2 / x3 overshoots (apex 11.4 vs 8.4). Matching the 60-mode apex
+# (sum of vy over the rise, same state + pad, box8 Mac): x1.6 in the 30 row (0.64), x2.125 in the 20 row (0.85);
+# the rise time then also matches (0.35-0.38 s). X speeds left as is (the 1-2 leaves launch straight up; unmeasured).
+NWIIU_FRAME_PIN_30 = "102C2074:0>1;102C2078:42700000>41F00000;102C207C:42700000>41F00000;102C2080:3F800000>40000000;102C2084:3C888889>3D088889;1026FC20:3C>1E;1026FC24:3C>1E;1026FC28:3C888889>3D088889;101EF910:3C888889>3D088889;101E6478:3C888889>3D088889;101EAADC:3C888889>3D088889|102B7138:3ECCCCCD>3F23D70A;102B7140:3ECCCCCD>3F23D70A"
+# nxcadence (12-24): the 20-fps mode (setFrameMode mode 2: 20.0f, step 3.0, 1/20; requestFrameMode's ints 20), read
+# statically from 0x02BD98FC and the constants at 0x102731A0. Used by NWIIU_NX_CADENCE and NWIIU_NX_TARGET_FPS=20.
+NWIIU_FRAME_PIN_20 = "102C2074:0>2;102C2078:42700000>41A00000;102C207C:42700000>41A00000;102C2080:3F800000>40400000;102C2084:3C888889>3D4CCCCD;1026FC20:3C>14;1026FC24:3C>14;1026FC28:3C888889>3D4CCCCD;101EF910:3C888889>3D4CCCCD;101E6478:3C888889>3D4CCCCD;101EAADC:3C888889>3D4CCCCD|102B7138:3ECCCCCD>3F59999A;102B7140:3ECCCCCD>3F59999A"
 NWIIU_SHADER_OPTIMIZE = "0"
 NWIIU_MSL_SCALAR_REGS = "0"
 NWIIU_METAL_PARALLEL_STAGES = "0"
@@ -256,6 +378,10 @@ NWIIU_SLICE_SLACK = "64"
 # GX2GetLastFrame makes the copy on demand). Both overridable in env.txt.
 NWIIU_AUDIO_WALL_CLOCK = "0"
 NWIIU_SCAN_GUEST_SKIP = "1"
+# nxaudiofix (12-26): no wp12 cushion on the Switch. The Mac row (60 ms) made the Meter drop every put above 240 ms
+# queued, while device-paced audio (DEVICE_CLOCK + DIRECT) holds 160-800 ms: HW made up to 2.3x real-time audio and
+# lost the excess in 3 ms slices ("too fast / stuttery"). The runtime also ignores the cushion under DEVICE_CLOCK.
+NWIIU_AUDIO_CUSHION_MS = "0"
 
 # nximport 2026-12-23 (opt-in, NWIIU_PROFILE=yoshi-nx-snd; not validated on hardware): the NintendoWare sound thread
 # (nw::snd::SoundThread, Cafe core 2, 0.4-0.5 M instr/frame at the map) gets its own host worker (GUEST_CORES=3)

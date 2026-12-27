@@ -13,14 +13,18 @@
 // Pure C++ (no SDL, no GX2) so the queue / fence / ordering rules are unit
 // tested on synthetic command streams (tests/render_thread_test.cpp).
 
+#include "runtime/frame_phases.h"  // nxcore2free
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include "runtime/thr_census.h"
+#include "runtime/read32_census.h"
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -208,14 +212,17 @@ public:
     // Blocks until `ticket` commands are completed. False = the ring failed
     // (the consumer reported an error); the caller must not rely on order.
     bool wait(uint64_t ticket) {
+        waitsite::SpinTimer spin_t(thrcensus::t_role, waitsite::kRing);  // yoshiwaits
         for (uint32_t i = 0;; ++i) {
             if (tail_.load(std::memory_order_seq_cst) >= ticket) return true;
             if (failed_.load(std::memory_order_acquire)) return false;
             if (i >= spin_) break;
             cpu_relax();
         }
+        spin_t.stop();
         std::unique_lock lock(mutex_);
         ++producer_parks_;
+        const thrcensus::Scope census(thrcensus::kRing);
         waiting_ticket_.store(ticket, std::memory_order_seq_cst);
         done_cv_.wait(lock, [&] {
             return tail_.load(std::memory_order_seq_cst) >= ticket ||
@@ -234,14 +241,17 @@ public:
     // publish waiting_ticket(): a producer parked here must not make the
     // consumer finish deferred work early (yoshidraw SO_BATCH Idle rule).
     bool wait_taken(uint64_t ticket) {
+        waitsite::SpinTimer spin_t(thrcensus::t_role, waitsite::kRing);  // yoshiwaits
         for (uint32_t i = 0;; ++i) {
             if (taken() >= ticket) return true;
             if (failed_.load(std::memory_order_acquire)) return false;
             if (i >= spin_) break;
             cpu_relax();
         }
+        spin_t.stop();
         std::unique_lock lock(mutex_);
         ++producer_parks_;
+        const thrcensus::Scope census(thrcensus::kRing);
         waiting_taken_.store(ticket, std::memory_order_seq_cst);
         done_cv_.wait(lock, [&] { return taken() >= ticket || failed_.load(std::memory_order_acquire); });
         waiting_taken_.store(0, std::memory_order_seq_cst);
@@ -262,6 +272,14 @@ public:
         const uint64_t tail = tail_.load(std::memory_order_relaxed);
         if (tail + i >= head_.load(std::memory_order_seq_cst)) return nullptr;
         return &slots_[(tail + i) & mask_];
+    }
+    // nxresolve1 NWIIU_NX_RESOLVE_AHEAD: the queued command of `ticket` (1-based, as commit() returns it), or nullptr
+    // unless it is published and not completed. For the resolve helper, which reads a slot only under the baton the
+    // consumer must hold before it completes that ticket; the producer never rewrites a slot before it is completed.
+    T* peek_ticket(uint64_t ticket) {
+        if (ticket <= tail_.load(std::memory_order_seq_cst) || ticket > head_.load(std::memory_order_seq_cst))
+            return nullptr;
+        return &slots_[(ticket - 1) & mask_];
     }
     // ddcemu: the command from peek() is dequeued (the consumer owns it and
     // will execute it). Releases a wait_taken() for its ticket.
@@ -293,6 +311,7 @@ public:
     }
     // Waits for a command, an interrupt() or the deadline.
     Wake wait_work(std::chrono::steady_clock::time_point deadline) {
+        waitsite::SpinTimer spin_t(thrcensus::t_role, waitsite::kIdle);  // yoshiwaits
         for (uint32_t i = 0;; ++i) {
             if (take_interrupt())
                 return Wake::interrupted;
@@ -302,8 +321,11 @@ public:
             if (i >= spin_) break;
             cpu_relax();
         }
+        spin_t.stop();
         std::unique_lock lock(mutex_);
         ++consumer_parks_;
+        const thrcensus::Scope census(thrcensus::kIdle);
+        const framephases::RenderIdle fp_idle;  // nxcore2free NWIIU_NX_FRAME_PHASES: render idle vs main fork phases
         consumer_parked_.store(true, std::memory_order_seq_cst);
         const bool woke = work_cv_.wait_until(lock, deadline, [&] {
             return interrupt_.load(std::memory_order_seq_cst) ||
@@ -766,6 +788,18 @@ public:
     const uint8_t* slot_bytes_at(uint64_t view_offset) const {
         return storage_ + (view_offset - base_offset_);
     }
+    // NWIIU_NX_SNAP_TARGETS: reference the slot at `view_offset` again (from an earlier get()) without a
+    // lookup. True when the slot is not on the free list and its bytes equal `live` now: it is then pinned
+    // to `ticket` like a get() hit (not written before that ticket completes) and stays mapped this frame.
+    bool pin(uint64_t view_offset, const uint8_t* live, uint32_t size, uint64_t ticket) {
+        const uint64_t n = (view_offset - base_offset_) / kStride;
+        if (view_offset < base_offset_ || n >= meta_.size() || size > kStride) return false;
+        Meta& m = meta_[static_cast<size_t>(n)];
+        if (m.free || std::memcmp(slot(static_cast<uint32_t>(n)), live, size) != 0) return false;
+        m.last_ticket = ticket;
+        m.frame = frame_;
+        return true;
+    }
     size_t mapped() const { return used_; }
     size_t free_slots() const { return free_.size(); }
     size_t retired_slots() const { return retired_.size(); }
@@ -784,6 +818,7 @@ private:
     struct Meta {
         uint64_t last_ticket{};
         uint64_t frame{~uint64_t{0}};
+        bool free{true};
     };
     uint8_t* slot(uint32_t i) { return storage_ + size_t{i} * kStride; }
     uint64_t offset(uint32_t i) const { return base_offset_ + uint64_t{i} * kStride; }
@@ -819,6 +854,7 @@ private:
         if (free_.empty()) {
             for (size_t i = 0; i < retired_.size();) {
                 if (meta_[retired_[i]].last_ticket <= completed) {
+                    meta_[retired_[i]].free = true;
                     free_.push_back(retired_[i]);
                     retired_[i] = retired_.back();
                     retired_.pop_back();
@@ -830,6 +866,7 @@ private:
         if (free_.empty()) return kNone;
         const uint32_t n = free_.back();
         free_.pop_back();
+        meta_[n].free = false;
         return n;
     }
 
@@ -858,15 +895,32 @@ public:
     // Use a bit per range for ordinary draws. Reserve the interval sort
     // for draws with more than 64 ranges. Without scratch, keep the
     // linear reference path used by verification and tests.
+    // `extra` (NWIIU_NX_SNAP_TARGETS): a few more ranges over the same base, searched after `ranges` and
+    // kept out of the page bits / interval sort. Any range covering an address holds its queue-time bytes.
+    // nxsnapview NWIIU_NX_SNAPVIEW_FAST (default on, =0 off): the `extra` ranges join the page bits after
+    // `ranges` (bit count + j), so a miss no longer scans every extra range. Same order, same pointer.
+    static bool fast_default() {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_NX_SNAPVIEW_FAST");
+            return v == nullptr || *v == 0 || std::string_view(v) != "0";
+        }();
+        return on;
+    }
     SnapView(const SnapRange* ranges, size_t count, const uint8_t* base,
-             std::vector<Sorted>* scratch = nullptr)
-        : ranges_(ranges), count_(count), base_(base) {
+             std::vector<Sorted>* scratch = nullptr, const SnapRange* extra = nullptr, size_t extra_count = 0)
+        : SnapView(ranges, count, base, scratch, extra, extra_count, fast_default()) {}
+    // `fast` explicit: tests run both modes in one process.
+    SnapView(const SnapRange* ranges, size_t count, const uint8_t* base, std::vector<Sorted>* scratch,
+             const SnapRange* extra, size_t extra_count, bool fast)
+        : ranges_(ranges), count_(count), base_(base), extra_(extra), extra_count_(extra_count), fast_(fast) {
         if (scratch == nullptr || count <= 4) return;
         // Local to the consumer's pair of views. No per-ring-slot storage.
         if (count <= 64) {
             pages_.emplace();
-            for (size_t i = 0; i < count; ++i) {
-                const auto& r = ranges[i];
+            const size_t total = fast && count + extra_count <= 64 ? count + extra_count : count;
+            extra_in_bits_ = total > count;
+            for (size_t i = 0; i < total; ++i) {
+                const auto& r = i < count ? ranges[i] : extra[i - count];
                 if (!r.size) continue;
                 const auto first = r.address >> kPageShift;
                 const auto last = (uint64_t{r.address} + r.size - 1) >> kPageShift;
@@ -895,7 +949,7 @@ public:
         }
         sorted_ = scratch->data();
     }
-    bool empty() const { return count_ == 0; }
+    bool empty() const { return count_ == 0 && extra_count_ == 0; }
     // A failed find() only excludes full coverage. Even one captured
     // word in the middle of a program precludes a bulk live shader read.
     bool overlaps(uint32_t address, uint64_t size) const {
@@ -907,17 +961,107 @@ public:
             if (r.size && r.address < end && uint64_t{r.address} + r.size > address)
                 return true;
         }
-        return false;
+        return extra_overlaps(address, end);
     }
     // True when no captured range covers any byte of [address, address + size).
     // nxF3a: a range inside the cached gap is answered without the linear scan.
     bool clear_of(uint32_t address, uint64_t size) const {
-        if (size && address >= gap_begin_ && address + size <= gap_end_) return true;
+        // the cached gap is a gap of `ranges` only
+        if (size && address >= gap_begin_ && address + size <= gap_end_)
+            return !extra_overlaps(address, uint64_t{address} + size);
         return !overlaps(address, size);
     }
     // index of the range that served the last successful find()
     size_t last() const { return last_; }
     const uint8_t* find(uint32_t address, uint64_t size) const {
+        if (rd32census::on()) [[unlikely]] return find_counted(address, size);
+        return fast_ ? find_t<true>(address, size) : find_t<false>(address, size);
+    }
+    // nxsnapspan NWIIU_NX_READ32_CENSUS: count (and 1 in 64 time) every find per site tag.
+    const uint8_t* find_counted(uint32_t address, uint64_t size) const {
+        const bool sample = rd32census::find_sample();
+        const uint64_t t0 = sample ? rd32census::now_ns() : 0;
+        const uint8_t* p = fast_ ? find_t<true>(address, size) : find_t<false>(address, size);
+        rd32census::count_find(p != nullptr, sample ? (rd32census::now_ns() - t0) << rd32census::kSampleShift : 0);
+        return p;
+    }
+
+private:
+    // kFast = NWIIU_NX_SNAPVIEW_FAST. Off: the reference search (unchanged). On, in front of it, three shortcuts
+    // that only return what the reference search would return:
+    //  - the extra range that served last, when no range and no earlier extra overlaps it ("alone"): no range
+    //    can hold the read and no earlier extra either, so the reference also ends on this extra;
+    //  - a cached gap: an address covered by no range and no extra is a miss for every size;
+    //  - extras in the page bits after the ranges (same visiting order as the reference).
+    template <bool kFast>
+    const uint8_t* find_t(uint32_t address, uint64_t size) const {
+        if constexpr (kFast) {
+            if (last_extra_ >= 0)
+                if (const uint8_t* p = in(extra_[last_extra_], address, size)) return p;
+            if (address >= miss_lo_ && address < miss_hi_) return nullptr;
+        }
+        if (const uint8_t* p = find_ranges<kFast>(address, size)) return p;
+        if (!(kFast && extra_in_bits_)) {  // else find_ranges already tried them, in this order
+            for (size_t i = 0; i < extra_count_; ++i)
+                if (const uint8_t* p = in(extra_[i], address, size)) {
+                    if constexpr (kFast) note_extra(i);
+                    return p;
+                }
+        }
+        if constexpr (kFast) note_miss(address);
+        return nullptr;
+    }
+    static bool touches(const SnapRange& r, uint64_t lo, uint64_t hi) {
+        return r.size && r.address < hi && uint64_t{r.address} + r.size > lo;
+    }
+    // FAST: remember extra `j` for find()'s first check when it is alone (worked out once per extra per view).
+    void note_extra(size_t j) const {
+        if (j >= 64) return;
+        const uint64_t bit = uint64_t{1} << j;
+        if (!(alone_known_ & bit)) {
+            alone_known_ |= bit;
+            const auto& e = extra_[j];
+            const uint64_t lo = e.address, hi = lo + e.size;
+            bool alone = e.size != 0;
+            for (size_t i = 0; alone && i < count_; ++i) alone = !touches(ranges_[i], lo, hi);
+            for (size_t k = 0; alone && k < j; ++k) alone = !touches(extra_[k], lo, hi);
+            if (alone) alone_ |= bit;
+        }
+        last_extra_ = (alone_ & bit) ? static_cast<int32_t>(j) : -1;
+    }
+    // FAST: after the second miss in one 1 KiB page, cache the largest gap around the address that no range and
+    // no extra covers (one scan; isolated misses skip it). Covered address (miss only by size): nothing cached.
+    void note_miss(uint32_t address) const {
+        const uint32_t page = address >> kPageShift;
+        if (page != miss_page_) {
+            miss_page_ = page;
+            return;
+        }
+        uint64_t lo = 0, hi = uint64_t{1} << 32;
+        const auto fold = [&](const SnapRange& r) {
+            if (!r.size) return true;
+            const uint64_t b = r.address, e = b + r.size;
+            if (address >= b && address < e) return false;
+            if (e <= address) lo = std::max(lo, e);
+            else hi = std::min(hi, b);
+            return true;
+        };
+        for (size_t i = 0; i < count_; ++i)
+            if (!fold(ranges_[i])) return;
+        for (size_t i = 0; i < extra_count_; ++i)
+            if (!fold(extra_[i])) return;
+        miss_lo_ = lo;
+        miss_hi_ = hi;
+    }
+    bool extra_overlaps(uint64_t address, uint64_t end) const {
+        for (size_t i = 0; i < extra_count_; ++i) {
+            const auto& r = extra_[i];
+            if (r.size && r.address < end && uint64_t{r.address} + r.size > address) return true;
+        }
+        return false;
+    }
+    template <bool kFast>
+    const uint8_t* find_ranges(uint32_t address, uint64_t size) const {
         if (count_ == 0) return nullptr;
         // sequential word reads hit the same range: try the last hit first
         if (const uint8_t* p = in(ranges_[last_], address, size)) return p;
@@ -956,9 +1100,20 @@ public:
             // A whole read can only fit in a range covering its first
             // page. Hash collisions add candidates, never false hits.
             // Visit overlaps in capture order like the reference scan.
+            // FAST with extra_in_bits_: bits >= count_ are extras (no last_ update, as in find()).
             uint64_t bits = (*pages_)[bucket(address >> kPageShift)] | wide_;
             while (bits) {
                 const size_t i = std::countr_zero(bits);
+                if constexpr (kFast) {
+                    if (i >= count_) [[unlikely]] {
+                        if (const uint8_t* p = in(extra_[i - count_], address, size)) {
+                            note_extra(i - count_);
+                            return p;
+                        }
+                        bits &= bits - 1;
+                        continue;
+                    }
+                }
                 if (const uint8_t* p = in(ranges_[i], address, size)) {
                     last_ = i;
                     return p;
@@ -985,10 +1140,18 @@ private:
     const SnapRange* ranges_{};
     size_t count_{};
     const uint8_t* base_{};
+    const SnapRange* extra_{};
+    size_t extra_count_{};
     static constexpr unsigned kPageShift = 10;
     static size_t bucket(uint32_t page) { return (page ^ (page >> 6)) & 63u; }
     std::optional<std::array<uint64_t, 64>> pages_;
     uint64_t wide_{};
+    bool extra_in_bits_{};
+    bool fast_{};
+    mutable int32_t last_extra_{-1};
+    mutable uint64_t alone_known_{}, alone_{};
+    mutable uint64_t miss_lo_{}, miss_hi_{};
+    mutable uint32_t miss_page_{0xFFFFFFFFu};
     const Sorted* sorted_{};
     mutable size_t last_{};
     mutable uint64_t gap_begin_{}, gap_end_{};

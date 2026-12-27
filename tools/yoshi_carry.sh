@@ -1,7 +1,7 @@
 #!/bin/bash
 # yoshi_carry.sh [CACHE_DIR...]: carry the shaders a Yoshi run saw into the shipped list (wp7, like carry_ps4.sh).
 #
-# The persistent shader cache of the run scripts (b1 ~/fast/yoshi/persist/cache, laptop work/wiiu/yoshi/shcache)
+# The persistent shader cache of the run scripts (e.g. ~/fast/yoshi/persist/cache)
 # already keeps every translation + journal between runs; this folds the cache dirs' journals into
 # <tree>/configs/yoshi-eu-v16/yoshi-eu-v16.{nwpl,nwsg} (union, deduplicated, tier sidecar kept and re-pruned) so
 # the next app build ships them. Keys + pipeline state only (no shader data).

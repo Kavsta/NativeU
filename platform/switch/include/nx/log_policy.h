@@ -32,7 +32,7 @@ struct BootAction { bool keep_open; bool commit; };
 
 inline bool urgent_mark(const char* stage) {
     if (stage == nullptr) return true;
-    for (const char* key : {"NXDONE", "ERROR", "FATAL", "WATCHDOG stall", "abort"})
+    for (const char* key : {"NXDONE", "ERROR", "FATAL", "WATCHDOG stall", "abort", "nxabwifi:"})
         if (std::strstr(stage, key) != nullptr) return true;
     return false;
 }

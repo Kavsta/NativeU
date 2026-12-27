@@ -21,6 +21,7 @@
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/nx_malloc_mode.h"
 #include "runtime/latte_shader.h"
+#include "runtime/scan_neon.h"
 
 #include <algorithm>
 #include <array>
@@ -149,38 +150,10 @@ inline drawprep::IndexRange scan_index_range(const drawprep::DrawDesc& d, const 
     }
     if (p == nullptr) return r;
     const uint32_t n = d.count;
-    // raw min / max in branch-free loops (vectorised), then the base vertex
-    uint32_t lo = 0xFFFFFFFFu, hi = 0;
-    if (d.index_type == 0 || d.index_type == 4) {
-        uint16_t l16 = 0xFFFF, h16 = 0;
-        if (d.index_type == 4) {
-            for (uint32_t i = 0; i < n; ++i) {
-                uint16_t v;
-                std::memcpy(&v, p + 2 * i, 2);
-                v = static_cast<uint16_t>(v << 8 | v >> 8);  // big-endian
-                l16 = std::min(l16, v);
-                h16 = std::max(h16, v);
-            }
-        } else {
-            for (uint32_t i = 0; i < n; ++i) {
-                uint16_t v;
-                std::memcpy(&v, p + 2 * i, 2);  // little-endian (host)
-                l16 = std::min(l16, v);
-                h16 = std::max(h16, v);
-            }
-        }
-        lo = l16;
-        hi = h16;
-    } else {
-        const bool le = d.index_type == 1;
-        for (uint32_t i = 0; i < n; ++i) {
-            uint32_t v;
-            std::memcpy(&v, p + 4 * i, 4);
-            if (!le) v = __builtin_bswap32(v);
-            lo = std::min(lo, v);
-            hi = std::max(hi, v);
-        }
-    }
+    // raw min / max (scan_neon.h: scalar loop, or the NEON kernel with
+    // NWIIU_NX_SCAN_NEON=1|verify), then the base vertex
+    const scanneon::MinMax mm = scanneon::minmax(d.index_type, p, n);
+    uint32_t lo = mm.lo, hi = mm.hi;
     r.empty = false;
     if (uint64_t{hi} + d.offset <= 0xFFFFFFFFull) {
         r.min_index = lo + d.offset;
@@ -220,7 +193,14 @@ struct PlanOptions {
     bool array_descs{};
     uint32_t base_instance{};
     uint32_t instances{1};  // one when guest instancing expansion is disabled
+    // nxublock step 0b (NWIIU_NX_UBLOCK_BIND=verify): every block a stage uses is copied whole
+    // ([address, min(floor16(size), 64 KiB)), once per draw over both stages), so the render thread holds the
+    // exact capture-time bytes of each block; ranges that reach past it (fetch prefix with a partial vec4, OOR
+    // runs) are added as before. Off = the plan is unchanged.
+    bool ublock_whole{};
 };
+inline constexpr uint32_t kUblockWholeMax = 1u << 16;
+inline constexpr uint32_t ublock_whole_bytes(uint32_t size) { return std::min<uint32_t>(size & ~15u, kUblockWholeMax); }
 
 // Classes (RT-STATS / VERIFY order).
 enum SnapKind : uint32_t { kSnapTex = 0, kSnapSampler, kSnapBlock, kSnapIndex, kSnapVertex };
@@ -266,6 +246,37 @@ void plan_unique_textures(const State& state, const DrawUse& use, const PlanOpti
 // Referenced uniform-block bytes and fetch-block prefixes.
 template <class State, class Add>
 void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&& add) {
+    // nxublock step 0b: whole blocks first, deduplicated (address, bytes) over both stages
+    std::array<uint64_t, 32> whole{};
+    size_t whole_n = 0;
+    const auto covered = [&](uint32_t address, uint64_t lo, uint64_t hi) {
+        for (size_t i = 0; i < whole_n; ++i)
+            if (uint32_t(whole[i] >> 32) == address && hi <= uint32_t(whole[i])) return lo < hi;
+        return false;
+    };
+    if (o.ublock_whole) {
+        const auto add_whole = [&](const auto& b) {
+            if (!b.valid || b.address == 0) return;
+            const uint32_t n = ublock_whole_bytes(b.size);
+            if (n == 0 || uint64_t{b.address} + n > (uint64_t{1} << 32)) return;
+            const uint64_t key = uint64_t{b.address} << 32 | n;
+            for (size_t i = 0; i < whole_n; ++i)
+                if (whole[i] == key) return;
+            if (whole_n < whole.size()) whole[whole_n++] = key;
+            add(kSnapBlock, b.address, n);
+        };
+        for (const auto& u : use.blocks) {
+            const auto& blocks = u.stage == 0 ? s.vertex_uniform_blocks : s.pixel_uniform_blocks;
+            if (u.block < blocks.size()) add_whole(blocks[u.block]);
+        }
+        for (uint32_t stage = 0; stage < 2; ++stage) {
+            const auto& blocks = stage == 0 ? s.vertex_uniform_blocks : s.pixel_uniform_blocks;
+            for (uint32_t m = use.fetch_blocks[stage]; m != 0; m &= m - 1) {
+                const uint32_t block = static_cast<uint32_t>(std::countr_zero(m));
+                if (block < blocks.size()) add_whole(blocks[block]);
+            }
+        }
+    }
     for (const auto& u : use.blocks) {
         const auto& blocks = u.stage == 0 ? s.vertex_uniform_blocks : s.pixel_uniform_blocks;
         if (u.block >= blocks.size()) continue;
@@ -275,6 +286,7 @@ void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&&
         if (!o.ub_oor) hi = std::min<uint64_t>(hi, uint64_t{b.size / 16} * 16);  // read_uniform_vector
         if (hi <= lo) continue;
         if (uint64_t{b.address} + hi > (uint64_t{1} << 32)) continue;
+        if (covered(b.address, lo, hi)) continue;  // inside the whole-block copy
         add(kSnapBlock, b.address + static_cast<uint32_t>(lo), hi - lo);
     }
     for (uint32_t stage = 0; stage < 2; ++stage) {
@@ -286,7 +298,8 @@ void plan_blocks(const State& s, const DrawUse& use, const PlanOptions& o, Add&&
             if (block >= blocks.size() || !blocks[block].valid) continue;
             const uint32_t words = std::min<uint32_t>(blocks[block].size / 4,
                                                       fetch_vectors * 4);
-            if (words != 0) add(kSnapBlock, blocks[block].address, uint64_t{words} * 4);
+            if (words != 0 && !covered(blocks[block].address, 0, uint64_t{words} * 4))
+                add(kSnapBlock, blocks[block].address, uint64_t{words} * 4);
         }
     }
 }

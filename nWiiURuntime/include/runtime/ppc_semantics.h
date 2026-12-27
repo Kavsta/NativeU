@@ -5,6 +5,23 @@
 
 #include <cstdint>
 
+namespace nwii::runtime {
+// nxleafblk --so-static: set (by the generated registry) when the recompiled
+// code assumes XER[SO] == 0 for the whole run. Anything that would set SO
+// then stops the process (so_static_violation) instead of diverging.
+extern bool g_so_static;
+[[noreturn]] void so_static_violation(uint32_t pc);
+// nxleafblk --reloc-static: every relocated branch word of the module decodes
+// to the target the generator baked (Executor::arm_static_relocations checked
+// them once), so generated code may use that target as a constant.
+extern bool g_reloc_static_ok;
+struct RelocSite {
+    uint32_t address;
+    uint32_t original;  // the word before relocation
+    uint32_t target;    // the relocated target the generator baked
+};
+} // namespace nwii::runtime
+
 namespace nwii::runtime::ppc {
 constexpr bool valid_lswi_form(uint32_t rt, uint32_t ra,
                                uint32_t byte_count) {

@@ -141,7 +141,8 @@ public:
                            [thread](const Entry& e) { return e.thread == thread; });
     }
     size_t parked_count() const { return parked_.size(); }
-    // pmstall: some thread is parked on `key` (the gate-free fast unlock declines then).
+    // nxmutex: some parked thread waits on an unlock of `key` (mutex_thin.h pins it to the gated path).
+    // pmstall: the gate-free OSFastMutex unlock (hot_imports.h) declines then too.
     bool has_key(uint32_t key) const {
         return std::any_of(parked_.begin(), parked_.end(), [key](const Entry& e) { return e.key == key; });
     }

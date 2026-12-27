@@ -35,6 +35,53 @@ inline constexpr uint64_t kCardHoldMs = 250;
 inline constexpr uint64_t kAsyncHoldMs = 400;   // async badge stays this long after the queue empties    // card lingers after the work ends
 inline constexpr uint64_t kSpinnerMs = 900;     // one spinner revolution
 
+// nxcard: steady card animation. The card frames are drawn by the thread that holds the start behind the
+// card (or by the boot-card idle redraw); how often is decided here, not by how long the draw took.
+//   NWIIU_CARD_HZ=N  target card rate (default 30, 5..60). The thread sleeps period - cost, never less than
+//   `cost` (duty <= 50 %: where the draw is slow, e.g. the Switch CPU canvas, the prewarm threads keep half a
+//   core) and never more than kCardMaxDelayMs.
+inline constexpr uint64_t kCardDefaultHz = 30;
+inline constexpr uint64_t kCardMaxDelayMs = 100;
+inline uint64_t card_period_ms(const char* hz_env) {
+    uint64_t hz = kCardDefaultHz;
+    if (hz_env != nullptr && hz_env[0] != '\0') {
+        const uint64_t v = std::strtoull(hz_env, nullptr, 10);
+        if (v != 0) hz = std::min<uint64_t>(std::max<uint64_t>(v, 5), 60);
+    }
+    return 1000 / hz;
+}
+inline uint64_t card_period_ms() {
+    static const uint64_t p = card_period_ms(std::getenv("NWIIU_CARD_HZ"));
+    return p;
+}
+// Milliseconds to sleep after a card frame that took `cost_ms` to draw and present.
+inline uint64_t card_delay_ms(uint64_t cost_ms, uint64_t period_ms) {
+    const uint64_t d = cost_ms >= period_ms ? cost_ms : std::max(period_ms - cost_ms, cost_ms);
+    return std::min<uint64_t>(std::max<uint64_t>(d, 1), kCardMaxDelayMs);
+}
+// Remaining time of a counted job: linear in the work done so far, shown only once there is a measurement
+// (some work done and at least kEtaMinMs elapsed); 0 = unknown. Never grows when the job runs fast.
+inline constexpr uint64_t kEtaMinMs = 1500;
+inline uint64_t eta_ms(uint64_t done, uint64_t total, uint64_t elapsed_ms) {
+    if (total == 0 || done == 0 || done >= total || elapsed_ms < kEtaMinMs) return 0;
+    return static_cast<uint64_t>(static_cast<double>(elapsed_ms) * static_cast<double>(total - done) /
+                                 static_cast<double>(done));
+}
+// "0:42", "12:05", "1:02:09"; "" for 0 (unknown).
+inline std::string format_eta(uint64_t ms) {
+    if (ms == 0) return {};
+    const uint64_t s = (ms + 999) / 1000;
+    char b[32];
+    if (s >= 3600) {
+        std::snprintf(b, sizeof b, "%llu:%02llu:%02llu", static_cast<unsigned long long>(s / 3600),
+                      static_cast<unsigned long long>(s / 60 % 60), static_cast<unsigned long long>(s % 60));
+    } else {
+        std::snprintf(b, sizeof b, "%llu:%02llu", static_cast<unsigned long long>(s / 60),
+                      static_cast<unsigned long long>(s % 60));
+    }
+    return b;
+}
+
 // csshaderlist R diag NWIIU_SHADER_LIVE_ALL=1 (default off): log every live
 // compile as a SHADER-LIVE line, not only the stalls over kStallMs, so a
 // rehearsal names each record the shipped list missed.
@@ -226,6 +273,7 @@ struct View {
     int32_t live = 0;
     uint64_t stalls = 0;
     uint32_t phase = 0;  // kPhaseScan: "SCANNING SHADERS" card
+    uint64_t eta_ms = 0;  // nxcard: remaining time of the counted phase (0 = unknown)
 };
 
 // Pure decision: Card while the prewarm replay has work left (or finished
@@ -244,6 +292,11 @@ public:
         v.live = s.live;
         v.stalls = s.stalls;
         v.phase = s.phase;
+        // nxcard: the ETA clock of the phase on screen starts at its first frame (a phase change restarts it).
+        if (s.phase != eta_phase_ || eta_t0_ == 0) {
+            eta_phase_ = s.phase;
+            eta_t0_ = now;
+        }
         if (s.phase == kPhaseScan) {
             // The scan learns its total as it goes (files, then VS jobs), so
             // its raw fraction can step back: the bar never does.
@@ -255,6 +308,7 @@ public:
                                                     static_cast<float>(s.scan_total);
             scan_fraction_ = std::max(scan_fraction_, f);
             v.fraction = scan_fraction_;
+            v.eta_ms = eta_ms(v.done, v.total, now - eta_t0_);
             card_until_ = now + kCardHoldMs;
             return v;
         }
@@ -267,6 +321,7 @@ public:
                                                      static_cast<float>(s.pretr_total);
             pretr_fraction_ = std::max(pretr_fraction_, f);
             v.fraction = pretr_fraction_;
+            v.eta_ms = eta_ms(v.done, v.total, now - eta_t0_);
             card_until_ = now + kCardHoldMs;
             return v;
         }
@@ -275,6 +330,7 @@ public:
             // A draw (room load) is held until the tail is built: the full card, bar = whole list.
             v.mode = Mode::Card;
             v.fraction = static_cast<float>(s.replay_done) / static_cast<float>(s.replay_total);
+            v.eta_ms = eta_ms(s.replay_done, s.replay_total, now - eta_t0_);
             card_until_ = now + kCardHoldMs;
             return v;
         }
@@ -293,6 +349,7 @@ public:
                              ? 0.0f
                              : static_cast<float>(s.replay_done) /
                                    static_cast<float>(s.replay_total);
+            v.eta_ms = replaying ? eta_ms(s.replay_done, s.replay_total, now - eta_t0_) : 0;
             return v;
         }
         if (s.last_stall_end_ms != 0 && s.last_stall_end_ms != seen_stall_end_) {
@@ -335,6 +392,8 @@ private:
     uint64_t async_until_ = 0, async_q0_ = 0, async_f0_ = 0;
     uint64_t card_until_ = 0, badge_until_ = 0, seen_stall_end_ = 0;
     float scan_fraction_ = 0.0f, pretr_fraction_ = 0.0f;
+    uint32_t eta_phase_ = ~0u;
+    uint64_t eta_t0_ = 0;
 };
 
 // "compiling shaders 312/510", "compiling shader (live) 3", "" when idle.

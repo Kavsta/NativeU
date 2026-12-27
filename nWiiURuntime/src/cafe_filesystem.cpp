@@ -1593,7 +1593,7 @@ int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
     abi::write_u32(memory_, record, 0x1C, client, cpu.pc);
     abi::write_u32(memory_, record, 0x20, block, cpu.pc);
     abi::write_u32(memory_, record, 0x24, as_guest(result), cpu.pc);
-    if (!queue) {
+    if (queue == 0) {
         async_callback_(callback, client, block, as_guest(result), param);
     } else if (async_post_) {
         async_post_(queue, record + 0x0C, cpu.pc);

@@ -1,6 +1,6 @@
 // nxbest3 (2026-12-22): on-console sampling profiler (NWIIU_NX_PROF=1), the way the Xenon "-nx" ports find their hot
-// code: a high-priority thread on the worker core pauses the guest and render threads ~1000 times a second, reads
-// their PC (svcGetThreadContext3 needs the thread paused) and resumes them. Every NWIIU_NX_PROF_EVERY swaps the top
+// code: a high-priority thread on the worker core pauses the guest, render and c0 worker threads ~1000 times a second,
+// reads their PC (svcGetThreadContext3 needs the thread paused) and resumes them. Every NWIIU_NX_PROF_EVERY swaps the top
 // PCs and each thread's CPU time (InfoType_ThreadTickCount) go to sdmc:/nxport/prof.tsv (format: nx/prof_hist.h).
 // Symbolise on the host: tools/nx_prof_sym.py prof.tsv yoshi_nx.elf.
 #include "nx/nx_platform.h"
@@ -20,10 +20,12 @@ struct Profiler {
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> dump_swap{0};  // != 0: write a window for this swap
     prof::PcHist guest{16384}, render{16384}, guest_lr{16384}, render_lr{16384};
+    prof::PcHist c0{16384}, c0_lr{16384};  // nxc0prof
     size_t rows{1000};
     bool lr{false};
     bool lr_render{false};  // nxrcpu NWIIU_NX_PROF_LR=2
-    uint64_t guest_ticks{}, render_ticks{};
+    uint64_t guest_ticks{}, render_ticks{}, c0_ticks{};
+    uint64_t last_swap{};
     uint64_t last_dump_tick{};
     uint64_t pause_failures{};
     uint32_t period_ns{1'000'000};
@@ -42,22 +44,15 @@ uint64_t module_base() {
 }
 uint64_t g_base = 0;
 
-uint64_t sample(Handle h, prof::PcHist& hist, uint64_t& failures, prof::PcHist* lr_hist = nullptr) {
-    if (h == INVALID_HANDLE) return 0;
-    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) {
-        ++failures;
-        return 0;
-    }
+bool read_regs(Handle h, uint64_t& pc, uint64_t& lr) {
+    if (R_FAILED(svcSetThreadActivity(h, ThreadActivity_Paused))) return false;
     ThreadContext ctx;
     const Result rc = svcGetThreadContext3(&ctx, h);
     svcSetThreadActivity(h, ThreadActivity_Runnable);
-    if (R_FAILED(rc)) {
-        ++failures;
-        return 0;
-    }
-    hist.add(ctx.pc.x);
-    if (lr_hist != nullptr) lr_hist->add(ctx.lr);
-    return ctx.pc.x;
+    if (R_FAILED(rc)) return false;
+    pc = ctx.pc.x;
+    lr = ctx.lr;
+    return true;
 }
 
 uint64_t thread_ticks(Handle h) {
@@ -70,34 +65,50 @@ void write_window(Profiler& p, uint64_t swap) {
     const uint64_t now = armGetSystemTick();
     const uint64_t freq = armGetSystemTickFreq();
     const uint64_t gt = thread_ticks(guest_thread_handle()), rt = thread_ticks(render_thread_handle());
+    const uint64_t ct = thread_ticks(c0_thread_handle());
+    const uint64_t frames = swap > p.last_swap && p.last_dump_tick ? swap - p.last_swap : 0;
+    char cpu[64];
+    prof::cpu_extra(cpu, sizeof cpu, prof::cpu_ms_per_frame(p.guest_ticks, gt, freq, frames),
+                    prof::cpu_ms_per_frame(p.render_ticks, rt, freq, frames),
+                    prof::cpu_ms_per_frame(p.c0_ticks, ct, freq, frames));
     std::FILE* f = std::fopen("sdmc:/nxport/prof.tsv", "a");
     if (f != nullptr) {
         const auto ms = [&](uint64_t t) { return static_cast<unsigned long long>(t * 1000 / freq); };
         char extra[128];
         prof::window_extra(extra, sizeof extra, p.guest, p.render);
-        std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu%s\n", static_cast<unsigned long long>(swap),
+        std::fprintf(f, "#window %llu %llu %llu %llu base=0x%llx failures=%llu%s%s\n", static_cast<unsigned long long>(swap),
                      static_cast<unsigned long long>(p.guest.samples()), static_cast<unsigned long long>(p.render.samples()),
                      p.last_dump_tick ? ms(now - p.last_dump_tick) : 0ull,
                      static_cast<unsigned long long>(g_base),
-                     static_cast<unsigned long long>(p.pause_failures), extra);
+                     static_cast<unsigned long long>(p.pause_failures), extra, cpu);
         std::fprintf(f, "#ticks guest %llu\n#ticks render %llu\n", p.guest_ticks ? ms(gt - p.guest_ticks) : 0ull,
                      p.render_ticks ? ms(rt - p.render_ticks) : 0ull);
+        if (c0_thread_handle() != INVALID_HANDLE)
+            std::fprintf(f, "#ticks %s %llu\n", prof::kC0Rows, p.c0_ticks ? ms(ct - p.c0_ticks) : 0ull);
         const uint64_t base = g_base;
         prof::write_rows(f, "guest", p.guest, base, p.rows);
         prof::write_rows(f, "render", p.render, base, p.rows / 4);
         if (p.lr) prof::write_rows(f, "guest_lr", p.guest_lr, base, p.rows / 2);
         if (p.lr_render) prof::write_rows(f, "render_lr", p.render_lr, base, p.rows / 4);
+        prof::write_rows(f, prof::kC0Rows, p.c0, base, p.rows);
+        if (p.lr) prof::write_rows(f, prof::kC0LrRows, p.c0_lr, base, p.rows / 2);
         std::fclose(f);
     }
-    log("nxbest3: prof window swap=%llu guest_samples=%llu render_samples=%llu failures=%llu (sdmc:/nxport/prof.tsv)",
+    log("nxbest3: prof window swap=%llu guest_samples=%llu render_samples=%llu cafe0_samples=%llu failures=%llu%s (guest/render/cafe0; "
+        "sdmc:/nxport/prof.tsv)",
         static_cast<unsigned long long>(swap), static_cast<unsigned long long>(p.guest.samples()),
-        static_cast<unsigned long long>(p.render.samples()), static_cast<unsigned long long>(p.pause_failures));
+        static_cast<unsigned long long>(p.render.samples()), static_cast<unsigned long long>(p.c0.samples()),
+        static_cast<unsigned long long>(p.pause_failures), cpu);
     p.guest.clear();
     p.render.clear();
     p.guest_lr.clear();
     p.render_lr.clear();
+    p.c0.clear();
+    p.c0_lr.clear();
     p.guest_ticks = gt;
     p.render_ticks = rt;
+    p.c0_ticks = ct;
+    p.last_swap = swap;
     p.last_dump_tick = now;
 }
 
@@ -109,8 +120,10 @@ void prof_main(void* arg) {
     uint64_t next = armGetSystemTick();
     const uint64_t step = armGetSystemTickFreq() * p.period_ns / 1'000'000'000ull;
     while (!p.stop.load(std::memory_order_relaxed)) {
-        sample(guest_thread_handle(), p.guest, p.pause_failures, p.lr ? &p.guest_lr : nullptr);
-        sample(render_thread_handle(), p.render, p.pause_failures, p.lr_render ? &p.render_lr : nullptr);
+        prof::sample_thread(guest_thread_handle(), p.guest, p.lr ? &p.guest_lr : nullptr, p.pause_failures, read_regs);
+        prof::sample_thread(render_thread_handle(), p.render, p.lr_render ? &p.render_lr : nullptr, p.pause_failures,
+                            read_regs);
+        prof::sample_thread(c0_thread_handle(), p.c0, p.lr ? &p.c0_lr : nullptr, p.pause_failures, read_regs);
         if (const uint64_t s = p.dump_swap.exchange(0)) write_window(p, s);
         next += step;  // absolute deadlines: a late sample does not shift the grid
         const uint64_t now = armGetSystemTick();

@@ -235,11 +235,17 @@ void test_checked_in_color_splash_profile_loads() {
     // the task-manager worker rows (nxtaskwait, NWIIU_REWRITES=taskmgr_wait).
     // Parameter lists survive the TOML intact.
     // pmbest7: + the two NW4F leaf rows (NWIIU_HLE_LEAF), found by leaf::scan over the EU .text.
-    test::require(config.hle_hooks.size() == 7 &&
+    // nxrw/nxdict: + the NW4F g3d rewrite-library rows (Find keeps its leaf row).
+    // pmcsmain: + the sound-effect biquad loop head (BiquadS32Loop, NWIIU_HLE_LEAF).
+    test::require(config.hle_hooks.size() == 11 &&
+                      config.hle_hooks.at(0x025BD28Cu) == "BiquadS32Loop(exit=025BD330)" &&
                       config.hle_hooks.at(0x026A1178u) == "ResDicFind(tail=026A1244)" &&
                       config.hle_hooks.at(0x026A253Cu) ==
-                          "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)",
-                  "color splash names the NW4F leaf rows");
+                          "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)" &&
+                      config.hle_hooks.at(0x0269BF38u) == "Rewrite(name=g3d_aabb_points)" &&
+                      config.hle_hooks.at(0x026A1258u) == "Rewrite(name=g3d_resdic_find_index)" &&
+                      config.hle_hooks.at(0x026A12CCu) == "Rewrite(name=g3d_resdic_find_data)",
+                  "color splash names the NW4F leaf and rewrite rows");
     test::require(config.hle_hooks.at(0x025E210Cu) ==
                           "TaskWait(rewrite=taskmgr_wait,idle=[[[r31]+14]]&b[[r31]+77],"
                           "key=[r31]+3C,timeout_us=50000,expect=819F0000)" &&

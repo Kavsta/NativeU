@@ -275,6 +275,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     bool hot_tiers = false;
     bool pinned_args = false;
     bool fault_access = false;
+    bool leaf_blocks = false;
+    bool lean_chain = false;
+    bool so_static = false;
+    bool reloc_static = false;
+    bool fpr_local = false;
+    bool bswap_elide = false;
+    bool multiword_pairs = false;
+    bool direct_imports = false;
     std::string tar_path;
     bool interpreter_only = false;
     std::string_view only_functions_path, edge_path, successor_path, extra_roots_path, extension;
@@ -339,6 +347,22 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             pinned_args = true;
         } else if (arguments[index] == "--fault-access") {
             fault_access = true;
+        } else if (arguments[index] == "--leaf-blocks") {
+            leaf_blocks = true;
+        } else if (arguments[index] == "--lean-chain") {
+            lean_chain = true;
+        } else if (arguments[index] == "--so-static") {
+            so_static = true;
+        } else if (arguments[index] == "--reloc-static") {
+            reloc_static = true;
+        } else if (arguments[index] == "--fpr-local") {
+            fpr_local = true;
+        } else if (arguments[index] == "--bswap-elide") {
+            bswap_elide = true;
+        } else if (arguments[index] == "--direct-imports") {
+            direct_imports = true;
+        } else if (arguments[index] == "--multiword-pairs") {
+            multiword_pairs = true;
         } else if (arguments[index] == "--tar") {
             if (++index == arguments.size()) {
                 positional.clear();
@@ -388,7 +412,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2 || (!extension.empty() && (only_functions_path.empty() || interpreter_only))) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
+                 "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--bswap-elide] [--direct-imports] [--multiword-pairs] "
                  "[--tar <file|->] [--interpreter-only] "
                  "[--only-functions <pcs.txt> [--extend-profile <counts.txt> <blocks>]] [--extra-roots <seeds.txt>] "
                  "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -433,6 +457,14 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         }
         project_options.pinned_args = pinned_args;
         project_options.fault_access = fault_access;
+        project_options.leaf_blocks = leaf_blocks;
+        project_options.lean_chain = lean_chain;
+        project_options.so_static = so_static;
+        project_options.reloc_static = reloc_static;
+        project_options.fpr_local = fpr_local;
+        project_options.bswap_elide = bswap_elide;
+        project_options.direct_imports = direct_imports;
+        project_options.multiword_pairs = multiword_pairs;
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
         if (!only_functions_path.empty()) {
@@ -506,6 +538,16 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.hot_layout ? " hot-layout=on" : "")
              << (project_options.pinned_args ? " pinned-args=on" : "")
              << (project_options.fault_access ? " fault-access=on" : "")
+             << (project_options.leaf_blocks ? " leaf-blocks=on" : "")
+             << (project_options.lean_chain ? " lean-chain=on" : "")
+             << (project_options.so_static ? " so-static=on" : "")
+             << (project_options.reloc_static ? " reloc-static=on" : "")
+             << (project_options.fpr_local ? " fpr-local=on" : "")
+             << (project_options.bswap_elide ? " bswap-elide=on" : "")
+             << (project_options.multiword_pairs ? " multiword-pairs=on" : "")
+             << (project_options.direct_imports
+                     ? " direct-imports=" + std::to_string(summary.direct_import_sites) + " sites"
+                     : std::string{})
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
                      : "");

@@ -5,6 +5,8 @@
 //   - Mac/Linux: SIGSEGV/SIGBUS handler (the Horizon one is platform/switch/src/nx_fault_entry.S).
 #include "runtime/fault_access.h"
 #include "runtime/fault_table.h"
+#define NWII_LEAF_NO_MARKER 1
+#include "runtime/leaf_access.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -50,9 +52,31 @@ extern "C" char __stop_nwii_extab[] __attribute__((weak, visibility("hidden")));
 #define NWII_EXTAB_ABS 0
 #endif
 
+// nxleafblk: the nwii_leafx marker section (runtime/leaf_access.h): non-empty exactly when a leaf block is linked.
+#if defined(__APPLE__)
+extern "C" char nwii_leafx_begin[] __asm("section$start$__DATA$__nwii_leafx");
+extern "C" char nwii_leafx_end[] __asm("section$end$__DATA$__nwii_leafx");
+#define NWII_LEAFX_BEGIN nwii_leafx_begin
+#define NWII_LEAFX_END nwii_leafx_end
+#elif defined(__ELF__)
+extern "C" char __start_nwii_leafx[] __attribute__((weak, visibility("hidden")));
+extern "C" char __stop_nwii_leafx[] __attribute__((weak, visibility("hidden")));
+#define NWII_LEAFX_BEGIN __start_nwii_leafx
+#define NWII_LEAFX_END __stop_nwii_leafx
+#else
+#define NWII_LEAFX_BEGIN static_cast<char*>(nullptr)
+#define NWII_LEAFX_END static_cast<char*>(nullptr)
+#endif
+
 namespace nwii::runtime::fault {
 namespace {
-std::atomic<uint64_t> g_slow_reads{0}, g_slow_writes{0}, g_touched{0};
+std::atomic<uint64_t> g_slow_reads{0}, g_slow_writes{0}, g_touched{0}, g_bails{0};
+
+bool leaf_image() {
+    char* begin = NWII_LEAFX_BEGIN;
+    char* end = NWII_LEAFX_END;
+    return begin != nullptr && end != nullptr && end > begin;
+}
 std::mutex g_activate_mutex;
 bool g_table_built = false;
 bool g_table_ok = false;
@@ -205,8 +229,10 @@ void activate(GuestMemory& memory) {
             "(NWIIU_GMEM_FAST=1; Switch: NWIIU_NX_GUEST_WINDOW=1)");
     }
     install_host_handler();
-    std::fprintf(stderr, "nxfault: fault codegen active: %llu sites, unchecked pinned-form accesses\n",
-                 static_cast<unsigned long long>(nwii_fault_state.count));
+    ::nwii::runtime::pin::g_leaf_entry = leaf_image();
+    std::fprintf(stderr, "nxfault: fault codegen active: %llu sites, unchecked pinned-form accesses%s\n",
+                 static_cast<unsigned long long>(nwii_fault_state.count),
+                 ::nwii::runtime::pin::g_leaf_entry ? ", leaf blocks (armed entries)" : "");
     active_memory().store(&memory, std::memory_order_release);
 }
 
@@ -218,6 +244,8 @@ FaultStats stats() {
     s.slow_reads = g_slow_reads.load(std::memory_order_relaxed);
     s.slow_writes = g_slow_writes.load(std::memory_order_relaxed);
     s.touched = g_touched.load(std::memory_order_relaxed);
+    s.bails = g_bails.load(std::memory_order_relaxed);
+    s.leaf = ::nwii::runtime::pin::g_leaf_entry;
     return s;
 }
 }  // namespace nwii::runtime::fault
@@ -271,3 +299,45 @@ NWII_FAULT_COLD void fault_write64(uint32_t address, uint64_t value, uint32_t pc
     memory_object().write64(address, value, pc);
 }
 }  // namespace nwii::runtime::pin::fault
+
+// ---- nxleafblk --leaf-blocks: the bail of a leaf block's access (runtime/leaf_access.h) ----
+// Reached by a BRANCH from the block's slow label (not a call: sp / x30 / x29 are whatever the block had), with the
+// pinned GPRs already flushed and every other context write stored. Sets the context to the state before the
+// instruction at pc, backs the page of a read as fault_read* does, and longjmps to the armed entry (leaf_call).
+// Nothing here may throw: an exception could not unwind through the block's frame from this function.
+#if defined(__clang__) || !defined(__GNUC__)
+#include <setjmp.h>
+#endif
+extern "C" [[noreturn]] void nwii_leaf_bail(::nwii::runtime::CPUContext* real, uint64_t pc_access, int64_t budget,
+                                            uint32_t address) {
+    using namespace ::nwii::runtime;
+    const uint32_t pc = static_cast<uint32_t>(pc_access);
+    const uint32_t access = static_cast<uint32_t>(pc_access >> 32);
+    // budget = the block's entry budget - 2 * (instructions before pc): flush_count of a mid-block point.
+    if (budget >= pin::kNoChainLimit)
+        real->instruction_count = real->native_instruction_endpoint - static_cast<uint64_t>(budget >> 1);
+    else
+        real->instruction_count += static_cast<uint64_t>((pin::kNoChain - budget) >> 1);
+    real->pc = pc;
+    real->native_bail = 1;
+    real->bail_address = address;
+    real->bail_access = static_cast<uint8_t>(access);
+    fault::g_bails.fetch_add(1, std::memory_order_relaxed);
+    if ((access & pin::leaf::kLeafStore) == 0 && (access & 0x7Fu) != 0) {
+        try {
+            pin::fault::before_read(address, access & 0x7Fu);
+        } catch (...) {
+            // The interpreter's checked access decides (GuestFault, zero read); nothing to back here.
+        }
+    }
+    void* const buffer = real->leaf_jmp;
+    if (buffer == nullptr) {
+        std::fprintf(stderr, "nxleaf: bail at %08X with no armed entry\n", pc);
+        std::abort();
+    }
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_longjmp(static_cast<void**>(buffer), 1);
+#else
+    _longjmp(*static_cast<jmp_buf*>(buffer), 1);
+#endif
+}

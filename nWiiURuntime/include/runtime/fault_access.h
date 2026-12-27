@@ -184,6 +184,31 @@ public:
     slow:
         fault_write64(address, value, pc);
     }
+    // nxmainrt --multiword-pairs (pin::store2 / load2): one 8-byte access; when it faults (e.g. the second word on
+    // an unbacked page) the two checked 4-byte accesses in order, as the per-register form does.
+    NWII_PIN_ALWAYS_INLINE void write32x2(uint32_t address, uint32_t hi, uint32_t lo, uint32_t pc) {
+        asm goto("1:\tstr %x1, %0" NWII_FAULT_SITE
+                 : "=m"(*reinterpret_cast<U<uint64_t>*>(base + address))
+                 : NWII_FAULT_RZ(NWII_BSWAP64((uint64_t{hi} << 32) | lo))
+                 :
+                 : slow);
+        return;
+    slow:
+        fault_write32(address, hi, pc);
+        fault_write32(address + 4u, lo, pc);
+    }
+    NWII_PIN_ALWAYS_INLINE uint64_t read32x2(uint32_t address, uint32_t pc) const {
+        uint64_t value;
+        asm goto("1:\tldr %x0, %1" NWII_FAULT_SITE
+                 : "=r"(value)
+                 : "m"(*reinterpret_cast<const U<uint64_t>*>(base + address))
+                 :
+                 : slow);
+        return NWII_BSWAP64(value);
+    slow:
+        const uint64_t hi = fault_read32(address, pc);
+        return (hi << 32) | fault_read32(address + 4u, pc);
+    }
 #else
     // Checked: the pinned view's tests (non-AArch64 hosts, NWII_FAULT_FORCE_CHECKED).
     NWII_PIN_ALWAYS_INLINE uint8_t read8(uint32_t a, uint32_t pc) const { return view().read8(a, pc); }

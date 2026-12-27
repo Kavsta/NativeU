@@ -1,13 +1,16 @@
+#include "runtime/thread_cpu.h"
 #include "runtime/thread_role.h"
 #include "runtime/fs_replace.h"
 #include "runtime/frame_log.h"
 #include "runtime/shader_cache.h"
+#include "runtime/prewarm_skip.h"
 #include "runtime/zcache.h"
 #include "runtime/nxpak.h"
 #include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
+#include "runtime/ublock_glsl.h"
 #include "runtime/gx2_format.h"
 
 #include <shaderc/shaderc.hpp>
@@ -105,6 +108,7 @@ public:
     }
     bool ok() const { return !failed_; }
     bool at_end() const { return !failed_ && pos_ == b_.size(); }
+    size_t remaining() const { return failed_ ? 0 : b_.size() - pos_; }
 
 private:
     std::span<const uint8_t> b_;
@@ -254,6 +258,11 @@ std::string ShaderKey::hex() const {
                   static_cast<unsigned long long>(hi),
                   static_cast<unsigned long long>(lo));
     return buf;
+}
+
+ThreadDiskReads& thread_disk_reads() {
+    static thread_local ThreadDiskReads reads;
+    return reads;
 }
 
 uint64_t fnv64(const void* data, size_t size, uint64_t seed) {
@@ -768,6 +777,18 @@ bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r) {
     return false;
 }
 
+// nxublock step 1: bound-variant records end with this marker + one flag byte (any other trailing bytes are still
+// rejected by the at_end checks).
+constexpr uint32_t kUbindMarker = 0x444E4255u;  // "UBND"
+// -1 = a malformed tail (record rejected), else the flags (0 = packed record)
+template <typename R>
+int read_ubind_flags(R& r) {
+    if (!r.ok() || r.remaining() != 5) return 0;  // other tails stay unread: the at_end check rejects them
+    const uint32_t m = r.template get<uint32_t>();
+    const uint8_t f = r.template get<uint8_t>();
+    return m == kUbindMarker && f >= 1 && f <= 3 ? f : -1;
+}
+
 std::vector<uint8_t> serialize_stage(const LatteStage& st) {
     Writer w;
     w.vec(st.spirv);
@@ -778,6 +799,10 @@ std::vector<uint8_t> serialize_stage(const LatteStage& st) {
         w.put<uint32_t>(b.vector);
     }
     w.vec(st.fetch_blocks);
+    if (st.ubind) {  // nxublock step 1: trailing marker + flag, absent in packed records
+        w.put<uint32_t>(kUbindMarker);
+        w.put<uint8_t>(1);
+    }
     return std::move(w.out);
 }
 
@@ -796,6 +821,9 @@ bool deserialize_stage(std::span<const uint8_t> bytes, LatteStage& st) {
         b.vector = r.get<uint32_t>();
     }
     r.vec(out.fetch_blocks);
+    const int ub = read_ubind_flags(r);
+    if (ub < 0 || ub > 1) return false;
+    out.ubind = ub == 1;
     if (!r.at_end() || out.spirv.empty() || out.spirv[0] != 0x07230203u) {
         return false;
     }
@@ -831,6 +859,11 @@ std::vector<uint8_t> serialize_translation(const LatteTranslation& t) {
     }
     w.vec(t.vertex_fetch_blocks);
     w.vec(t.fragment_fetch_blocks);
+    // nxublock step 1: trailing flags (bit 0 vertex, bit 1 fragment bound variant), absent in packed records
+    if (t.vertex_ubind || t.fragment_ubind) {
+        w.put<uint32_t>(kUbindMarker);
+        w.put<uint8_t>(static_cast<uint8_t>((t.vertex_ubind ? 1 : 0) | (t.fragment_ubind ? 2 : 0)));
+    }
     // GLSL is diagnostics only and not cached; runs that print or dump it
     // (NWIIU_SHADER_DUMP, RECT_DUMP, ...) must run with the cache off.
     return std::move(w.out);
@@ -873,6 +906,12 @@ bool deserialize_translation(std::span<const uint8_t> bytes, LatteTranslation& t
     }
     r.vec(out.vertex_fetch_blocks);
     r.vec(out.fragment_fetch_blocks);
+    {
+        const int f = read_ubind_flags(r);
+        if (f < 0) return false;
+        out.vertex_ubind = (f & 1) != 0;
+        out.fragment_ubind = (f & 2) != 0;
+    }
     if (!r.at_end() || out.vertex_spirv.empty() || out.fragment_spirv.empty() ||
         out.vertex_spirv[0] != 0x07230203u || out.fragment_spirv[0] != 0x07230203u) {
         return false;  // truncated, trailing garbage, or not SPIR-V
@@ -1096,12 +1135,16 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
     const auto file = path("tr", key, ".nwtr");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
+    auto& reads = thread_disk_reads();
+    ++reads.probes;
     if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kTrMagic, key, bytes, payload) &&
             deserialize_translation(payload, out)) {
             out.cache_key = {key.lo, key.hi};
             result = Load::hit;
+            ++reads.hits;
+            reads.bytes += bytes.size();
             record_hit("tr", key, ".nwtr");
         } else {
             result = Load::corrupt;
@@ -1132,11 +1175,15 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
     const auto file = path("st", key, ".nwst");
     std::vector<uint8_t> bytes;
     Load result = Load::miss;
+    auto& reads = thread_disk_reads();
+    ++reads.probes;
     if (entry_exists(file)) {
         std::span<const uint8_t> payload;
         if (read_entry(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
             deserialize_stage(payload, out)) {
             result = Load::hit;
+            ++reads.hits;
+            reads.bytes += bytes.size();
             record_hit("st", key, ".nwst");
         } else {
             result = Load::corrupt;
@@ -1196,11 +1243,15 @@ bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
     const auto file = path("src", key, ".nwsrc");
     std::vector<uint8_t> bytes;
     std::span<const uint8_t> payload;
+    auto& reads = thread_disk_reads();
+    ++reads.probes;
     if (!read_entry(file, bytes)) {
         return false;
     }
     if (unwrap(kSrcMagic, key, bytes, payload) &&
         deserialize_source(payload, out)) {
+        ++reads.hits;
+        reads.bytes += bytes.size();
         std::vector<uint8_t> cube_bytes;
         std::span<const uint8_t> cube;
         out.has_cube = false;
@@ -1420,6 +1471,7 @@ PrewarmJob::PrewarmJob(std::function<PrewarmResult()> fn)
           // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
           ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn();
+          ::nwii::runtime::thrcensus::beat(true);
           done_.store(true, std::memory_order_release);
       }) {}
 
@@ -1428,6 +1480,7 @@ PrewarmJob::PrewarmJob(std::function<PrewarmResult(const std::atomic<bool>*)> fn
           // nxslow: off the guest's core (a Switch thread starts on core 0); prewarm() widens it during the hold
           ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);
           result_ = fn(&cancel_);
+          ::nwii::runtime::thrcensus::beat(true);
           done_.store(true, std::memory_order_release);
       }) {}
 
@@ -1451,6 +1504,31 @@ unsigned prewarm_thread_count(const char* env, unsigned cores) {
         }
     }
     return std::clamp<unsigned>(cores > 2 ? cores - 2 : 1, 1, 4);
+}
+
+unsigned prewarm_tail_threads(const char* env, unsigned threads) {
+    threads = std::max(1u, threads);
+    if (env == nullptr) return threads;
+    char* end = nullptr;
+    const long n = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0' || n <= 0) return threads;
+    return static_cast<unsigned>(std::min<long>(n, threads));
+}
+
+int64_t prewarm_tail_cap_ms(const char* env) {
+    if (env == nullptr || env[0] == '\0') return -1;
+    char* end = nullptr;
+    const long long n = std::strtoll(env, &end, 10);
+    if (end == env || *end != '\0' || n < 0) return -1;
+    return static_cast<int64_t>(std::min<long long>(n, 86400)) * 1000;
+}
+
+uint64_t prewarm_tail_estimate_ms(uint64_t tier1, uint64_t tier1_ms, uint64_t tail, unsigned threads,
+                                  unsigned tail_threads) {
+    if (tier1 == 0) return 0;
+    const double per = static_cast<double>(std::max<uint64_t>(tier1_ms, 1)) / static_cast<double>(tier1);
+    const double scale = static_cast<double>(std::max(1u, threads)) / static_cast<double>(std::max(1u, tail_threads));
+    return static_cast<uint64_t>(per * static_cast<double>(tail) * scale + 0.5);
 }
 
 size_t partition_priority(std::vector<PipelineRecord>& records, const std::vector<uint64_t>& ids,
@@ -1478,7 +1556,11 @@ std::unique_ptr<PrewarmJob> ShaderCache::prewarm_async(BuildFn build,
         });
 }
 
-std::string build_stamp() { return NWIIU_TRANSLATOR_STAMP; }
+// nxublock step 1: the block-bound variant is another translator output, so its records live under their own stamp
+// (the packed set is untouched; first start prepares the set of the active word).
+std::string build_stamp() {
+    return std::string(NWIIU_TRANSLATOR_STAMP) + (ublock::bind_requested() ? "+ublock1" : "");
+}
 
 ShaderCache::ShaderCache(std::filesystem::path dir, std::string stamp,
                          Translator translator, bool read_only)
@@ -1700,6 +1782,7 @@ struct PixelHints {
         out.sampler_slots = std::move(t.ps_sampler_slots);
         out.uniform_blocks = std::move(t.fragment_uniform_blocks);
         out.fetch_blocks = std::move(t.fragment_fetch_blocks);
+        out.ubind = t.fragment_ubind;
         return true;
     }
 };
@@ -1941,6 +2024,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     std::atomic<uint64_t> busy_us{0};
     std::atomic<uint64_t> rekeyed{0};
     std::atomic<uint64_t> staged_cached{0};
+    const bool skip_log = prewarm_skip_log_enabled(std::getenv("NWIIU_PREWARM_SKIP_LOG"));
     std::atomic<uint64_t> ps_exact{0}, unresolved_vs{0}, unresolved_ps{0},
         unresolved_legacy{0};
     std::mutex index_mutex;
@@ -1960,6 +2044,18 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         const char* v = std::getenv("NWIIU_PREWARM_TAIL_SLOW_MS");
         return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
     }();
+    // nxprewarm2: tail threads / tail cap / hold-if-short (all default off)
+    const unsigned n_threads = std::max(1u, threads != 0 ? threads : default_threads());
+    const unsigned tail_threads = prewarm_tail_threads(std::getenv("NWIIU_PREWARM_TAIL_THREADS"), n_threads);
+    const int64_t tail_cap_ms = prewarm_tail_cap_ms(std::getenv("NWIIU_PREWARM_TAIL_MAX_S"));
+    const uint64_t hold_remain_ms = [] {
+        const char* v = std::getenv("NWIIU_PREWARM_HOLD_REMAIN_S");
+        return v != nullptr ? std::strtoull(v, nullptr, 10) * 1000 : 0ull;
+    }();
+    hold_extended_.store(false, std::memory_order_release);
+    std::atomic<bool> tail_limit{false};          // set at tier-1 end unless the card holds for the tail
+    std::atomic<uint64_t> tier1_end_ms{0};         // ms since start when tier 1 finished (0 = not yet)
+    uint64_t est_remain_ms = 0;
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0}, deadline_skipped{0}, cancelled{0};
     std::atomic<uint64_t> us_load{0}, us_build{0}, us_staged{0};
@@ -1967,7 +2063,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                          std::chrono::steady_clock::now() - since).count());
     };
-    const auto worker = [&] {
+    const auto worker = [&](unsigned idx) {
         const bool was_replay = progress::t_replay_thread;
         progress::t_replay_thread = true;
         // nxslow: while the renderer holds the start behind the card (guest not running) the pool may use every
@@ -1979,6 +2075,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 ::nwii::runtime::threadrole::apply(want_loader ? ::nwii::runtime::threadrole::Role::loader
                                                                : ::nwii::runtime::threadrole::Role::worker);
                 loader = want_loader;
+            }
+            ::nwii::runtime::thrcensus::beat();
+            // nxprewarm2: after tier 1 only the first `tail_threads` threads stay on the tail
+            if (idx >= tail_threads && tail_limit.load(std::memory_order_acquire)) {
+                progress::t_replay_thread = was_replay;
+                return;
             }
             const size_t i = next.fetch_add(1);
             if (i >= records.size()) {
@@ -1994,7 +2096,16 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
             if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
                 skipped.fetch_add(1);
                 cancelled.fetch_add(1);
-            } else if (deadline_ms != 0 && progress::now_ms() - start > deadline_ms) {
+            } else if ([&] {
+                           const uint64_t now = progress::now_ms() - start;
+                           const uint64_t t1 = tier1_end_ms.load(std::memory_order_acquire);
+                           if (tail_cap_ms >= 0 && n_prio != 0 && i >= n_prio && t1 != 0) {
+                               // nxprewarm2: own tail cap from the end of tier 1 (0 = none)
+                               return tail_cap_ms != 0 && now > t1 + static_cast<uint64_t>(tail_cap_ms);  // t1 may be 1 ms ahead of now
+                           }
+                           if (tail_cap_ms >= 0 && n_prio != 0 && i >= n_prio) return false;  // tier 1 still running
+                           return deadline_ms != 0 && now > deadline_ms;
+                       }()) {
                 skipped.fetch_add(1);
                 deadline_skipped.fetch_add(1);
             } else {
@@ -2156,6 +2267,18 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     us_load.fetch_add(rec_load_us, std::memory_order_relaxed);
                     if (!have) {
                         skipped.fetch_add(1);
+                        if (skip_log) {  // NWIIU_PREWARM_SKIP_LOG=1: why this record was not built
+                            const char* why = prewarm_skip_reason(have_index, r.vs_id == ShaderKey{}, r.ps_id == ShaderKey{},
+                                                                 static_cast<bool>(stage_index.vs(r.vs_id)));
+                            std::fprintf(stderr,
+                                "PREWARM-SKIP idx=%zu why=%s key=%016llx%016llx vs_id=%016llx%016llx ps_id=%016llx%016llx ps_full=%016llx%016llx cube=%u have_src=%d\n",
+                                i, why,
+                                (unsigned long long)r.key.hi, (unsigned long long)r.key.lo,
+                                (unsigned long long)r.vs_id.hi, (unsigned long long)r.vs_id.lo,
+                                (unsigned long long)r.ps_id.hi, (unsigned long long)r.ps_id.lo,
+                                (unsigned long long)r.ps_full.hi, (unsigned long long)r.ps_full.lo,
+                                (unsigned)r.ps_cube, have_src ? 1 : 0);
+                        }
                     } else if (!build) {
                         built.fetch_add(1);
                     } else {
@@ -2183,25 +2306,38 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                              static_cast<uint32_t>(progress::now_ms() - start)};
             }
             if (i < n_prio && prio_done.fetch_add(1) + 1 == n_prio) {
-                c.replay_bg.store(true, std::memory_order_relaxed);
+                const uint64_t t1 = std::max<uint64_t>(progress::now_ms() - start, 1);
+                // nxprewarm2 HOLD_REMAIN_S: a short rest is built behind the card (all threads), the
+                // game starts with the whole list; otherwise the usual background tail
+                est_remain_ms = prewarm_tail_estimate_ms(n_prio, t1, records.size() - n_prio, n_threads, n_threads);
+                const bool extend = hold_remain_ms != 0 && est_remain_ms <= hold_remain_ms;
                 c.replay_total.fetch_add(records.size() - n_prio, std::memory_order_relaxed);
-                if (tail_hold_enabled) {
-                    tail_pending_.store(true, std::memory_order_release);
-                    c.tail_hold_possible.store(true, std::memory_order_relaxed);
+                if (extend) {
+                    hold_extended_.store(true, std::memory_order_release);
+                } else {
+                    tail_limit.store(true, std::memory_order_release);
+                    c.replay_bg.store(true, std::memory_order_relaxed);
+                    if (tail_hold_enabled) {
+                        tail_pending_.store(true, std::memory_order_release);
+                        c.tail_hold_possible.store(true, std::memory_order_relaxed);
+                    }
+                    prio_finished_.store(true, std::memory_order_release);
                 }
-                prio_finished_.store(true, std::memory_order_release);
-                std::fprintf(stderr, "SHADER-PREWARM-PRIORITY tier1=%zu of %zu done at %llu ms\n",
-                             n_prio, records.size(),
-                             static_cast<unsigned long long>(progress::now_ms() - start));
+                tier1_end_ms.store(t1, std::memory_order_release);
+                std::fprintf(stderr, "SHADER-PREWARM-PRIORITY tier1=%zu of %zu done at %llu ms tail_threads=%u "
+                             "tail_cap_ms=%lld est_remain_ms=%llu hold_extended=%d\n",
+                             n_prio, records.size(), static_cast<unsigned long long>(t1),
+                             extend ? n_threads : tail_threads, static_cast<long long>(tail_cap_ms),
+                             static_cast<unsigned long long>(est_remain_ms), extend ? 1 : 0);
             }
         }
     };
-    const unsigned n = std::max(1u, threads != 0 ? threads : default_threads());
+    const unsigned n = n_threads;
     std::vector<std::thread> pool;
     for (unsigned i = 1; i < n; ++i) {
-        pool.emplace_back([&worker] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(); });
+        pool.emplace_back([&worker, i] { ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker); worker(i); ::nwii::runtime::thrcensus::beat(true); });
     }
-    worker();
+    worker(0);
     for (auto& t : pool) {
         t.join();
     }
@@ -2245,6 +2381,14 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.unresolved_legacy = unresolved_legacy;
     result.deadline_skipped = deadline_skipped;
     result.cancelled = cancelled;
+    result.tier1_ms = tier1_end_ms.load();
+    result.tail_threads = n_prio != 0 ? (hold_extended_.load() ? n : tail_threads) : 0;
+    result.est_remain_ms = est_remain_ms;
+    result.hold_extended = hold_extended_.load();
+    if (result.hold_extended) {  // the card held for the tail: everything is built now
+        prio_finished_.store(true, std::memory_order_release);
+        hold_extended_.store(false, std::memory_order_release);
+    }
     result.us_load = us_load;
     result.us_build = us_build;
     result.us_staged = us_staged;

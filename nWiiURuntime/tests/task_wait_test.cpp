@@ -25,6 +25,16 @@
 #include <thread>
 #include <vector>
 
+// nxtsantri: the host threads of the protocol test stand in for guest threads, so their queue-word and shutdown-flag
+// accesses stand in for guest lwz / stw. They live in nwii::runtime::ppc so the tree-wide TSan suppression of guest
+// instruction semantics (memory.cpp __tsan_default_suppressions) covers them like the real instructions.
+namespace nwii::runtime::ppc::sim {
+__attribute__((noinline)) uint32_t guest_lwz(GuestMemory& m, uint32_t address) { return m.read32(address, 0); }
+__attribute__((noinline)) void guest_stw(GuestMemory& m, uint32_t address, uint32_t value) {
+    m.write32(address, value, 0);
+}
+}  // namespace nwii::runtime::ppc::sim
+
 namespace {
 namespace tw = nwii::runtime::taskwait;
 using nwii::runtime::CPUContext;
@@ -168,7 +178,7 @@ struct Rig {
     void push(uint32_t item) {
         queue_mutex.lock();
         queue.push_back(item);
-        m.write32(kBase, static_cast<uint32_t>(queue.size()), 0);
+        nwii::runtime::ppc::sim::guest_stw(m, kBase, static_cast<uint32_t>(queue.size()));
         unlock_queue();
     }
     bool pop(uint32_t& item) {
@@ -177,7 +187,7 @@ struct Rig {
         if (got) {
             item = queue.front();
             queue.pop_front();
-            m.write32(kBase, static_cast<uint32_t>(queue.size()), 0);
+            nwii::runtime::ppc::sim::guest_stw(m, kBase, static_cast<uint32_t>(queue.size()));
         }
         unlock_queue();
         return got;
@@ -207,7 +217,7 @@ void run_protocol(int consumers, int producers, int per_producer) {
                     consumed.push_back(item);
                     continue;
                 }
-                if (rig.m.read32(kBase + 4, 0) != 0) return;  // shutdown seen
+                if (nwii::runtime::ppc::sim::guest_lwz(rig.m, kBase + 4) != 0) return;  // shutdown seen
                 rig.idle_path(c);
             }
         });
@@ -238,7 +248,7 @@ void run_protocol(int consumers, int producers, int per_producer) {
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     // Shutdown: flag without the queue mutex, then a signal of the key (TaskSignal) / release.
-    rig.m.write32(kBase + 4, 1, 0);
+    nwii::runtime::ppc::sim::guest_stw(rig.m, kBase + 4, 1);
     {
         std::lock_guard g(rig.gate);
         for (const uint32_t t : rig.registry.wake_all()) {

@@ -342,7 +342,37 @@ void test_config_env() {
 }
 }  // namespace
 
+// nxsync28 NWIIU_GATE_SPIN_MAIN_US: the thread that set its own spin budget gets a lock held 5 ms by spinning;
+// a thread without it blocks as before; the GX2-tagged lock ignores the budget.
+void test_main_spin() {
+    gh::Config cfg;
+    cfg.spin_ns = 30'000;
+    cfg.starve_ns = 0;
+    const auto waits = [&](uint32_t spin_ns, nwii::runtime::thrcensus::Cause cause) {
+        gh::HandoffLock lock(cfg);
+        lock.set_cause(cause);
+        std::atomic<bool> ready{false};
+        lock.lock();
+        std::thread t([&] {
+            gh::t_gate_spin_ns = spin_ns;
+            ready = true;
+            lock.lock();
+            lock.unlock();
+        });
+        while (!ready) std::this_thread::yield();
+        busy_ns(5'000'000);
+        lock.unlock();
+        t.join();
+        return lock.stats().blocked.load();
+    };
+    namespace tc = nwii::runtime::thrcensus;
+    require(waits(0, tc::kGate) == 1, "main spin off: blocks");
+    require(waits(2'000'000'000u, tc::kGate) == 0, "main spin on: taken while spinning");
+    require(waits(2'000'000'000u, tc::kGx2) == 1, "main spin ignored by the GX2 lock");
+}
+
 int main() {
+    test_main_spin();
     test_try_lock();
     test_config_env();
     test_condition_variable_any();

@@ -20,6 +20,12 @@ inline constexpr Word kWords[] = {
     {"uni_sparse", "NWIIU_NX_UNIFORM_SPARSE"},
     {"uni_hash", "NWIIU_NX_UNIFORM_HASH"},
     {"uni_cached", "NWIIU_NX_UNIFORM_CACHED"},
+    {"xfer_cached", "NWIIU_NX_XFER_CACHED"},
+    {"cmd_cached", "NWIIU_NX_CMD_CACHED"},  // nxdrawfast
+    {"state_reuse", "NWIIU_NX_STATE_REUSE"},  // nxdrawfast
+    {"uni_reuse", "NWIIU_NX_UNIFORM_REUSE"},  // nxdrawfast
+    {"draw_stages", "NWIIU_NX_DRAW_STAGES"},  // nxdrawfast
+    {"membench", "NWIIU_NX_MEMBENCH"},  // nxdrawfast
     {"resident_index", "NWIIU_RESIDENT_INDEX"},
     {"draw_memo", "NWIIU_SHADER_DRAW_MEMO"},
     {"uni_bulk", "NWIIU_UNIFORM_BULK"},
@@ -33,15 +39,24 @@ inline constexpr Word kWords[] = {
     {"zfill_skip", "NWIIU_NX_ZFILL_SKIP"},  // nxzfill
     {"dl_memo", "NWIIU_NX_DL_MEMO"},  // nxL3
     {"zero_ring", "NWIIU_NX_UNIFORM_ZERO_RING"},  // nxrcpu2
+    {"regspan", "NWIIU_NX_UNIFORM_REGSPAN"},  // nxregspan
     {"uni_inplace", "NWIIU_NX_UNIFORM_INPLACE"},  // nxL1A
     {"sparse_nohash", "NWIIU_NX_UNIFORM_SPARSE_NOHASH"},  // nxL1A
     {"shader_bulk", "NWIIU_NX_SHADER_BULK"},  // nxF3a
+    {"dl_xfer", "NWIIU_NX_DL_XFER"},  // nxrbr0
+    {"draw_packet", "NWIIU_NX_DRAW_PACKET"},  // nxrbr0
+    {"snap_targets", "NWIIU_NX_SNAP_TARGETS"},  // nxrbr0
     {"splash", "NWIIU_SPLASH"},
     {"target_fps", "NWIIU_NX_TARGET_FPS"},
     {"audio", "NWIIU_NX_AUDIO"},
     {"plan", "NWIIU_NX_PLAN"},
     {"bench", "NWIIU_BENCH"},
     {"pinned_entry", "NWIIU_PINNED_ENTRY"},
+    {"cpu_test_mhz", "NWIIU_NX_CPU_TEST_MHZ"},  // nxcpuclk
+    {"gpu_boost", "NWIIU_NX_GPU_BOOST"},  // nxclocks
+    {"mem_boost", "NWIIU_NX_MEM_BOOST"},
+    {"gpu_mhz", "NWIIU_NX_GPU_MHZ"},
+    {"gpu_when", "NWIIU_NX_GPU_WHEN"},
 };
 
 // "features: bpe leaf_import ring=1024 ... | off: uni_hash ..." ; a word is on when set and not "0"/"".

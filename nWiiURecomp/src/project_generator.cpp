@@ -578,6 +578,7 @@ std::string program_cmake_source(size_t shard_count, const std::string& prefix,
            << " PROPERTIES POSITION_INDEPENDENT_CODE ON)\n"
            << "target_link_libraries(" << objects
            << " PRIVATE nwiiu_recomp)\n"
+           << "nwiiu_generated_compile_options(" << objects << ")\n"
            << "add_executable(" << native << "\n"
            << "    ${CMAKE_CURRENT_LIST_DIR}/main.cpp\n"
            << "    $<TARGET_OBJECTS:" << objects << ">\n"
@@ -818,8 +819,31 @@ ProjectSummary generate_native_project(
     }
     block_options.pinned_args = options.pinned_args;
     block_options.fault_access = options.fault_access;
+    block_options.leaf_blocks = options.leaf_blocks;
+    block_options.lean_chain = options.lean_chain;
+    block_options.so_static = options.so_static;
+    block_options.reloc_static = options.reloc_static;
+    block_options.fpr_local = options.fpr_local;
+    if (options.fpr_local && !options.leaf_blocks)
+        throw std::invalid_argument("--fpr-local needs --leaf-blocks");
+    block_options.bswap_elide = options.bswap_elide;
+    if (options.bswap_elide && !options.leaf_blocks)
+        throw std::invalid_argument("--bswap-elide needs --leaf-blocks");
+    block_options.direct_imports = options.direct_imports;
+    if (options.direct_imports && !options.pinned_args)
+        throw std::invalid_argument("--direct-imports needs --pinned-args");
+    block_options.multiword_pairs = options.multiword_pairs;
+    if (options.multiword_pairs && !options.pinned_args)
+        throw std::invalid_argument("--multiword-pairs needs --pinned-args");
+    if (options.direct_imports)
+        for (const auto& entry : execution_image.imports)
+            block_options.direct_import_targets.insert(entry.first);
     if (options.fault_access && !options.pinned_args)
         throw std::invalid_argument("--fault-access needs --pinned-args");
+    if (options.leaf_blocks && !options.fault_access)
+        throw std::invalid_argument("--leaf-blocks needs --fault-access");
+    if (options.lean_chain && !options.pinned_args)
+        throw std::invalid_argument("--lean-chain needs --pinned-args");
     if (options.pinned_args &&
         (!options.chain_blocks || !options.batch_accounting ||
          !options.lean_guard || options.bail_miss || train || fuse || emit_leaf_chains()))
@@ -889,6 +913,8 @@ ProjectSummary generate_native_project(
     // --interpreter-only: no block is translated (all of them stay with the
     // interpreter); hook addresses all stay covered because no recompiled
     // block can run through them.
+    std::vector<uint32_t> so_writers;  // nxleafblk --so-static
+    std::vector<std::array<uint32_t, 3>> reloc_sites;  // nxleafblk --reloc-static: address, word, target
     for (const auto& block : options.interpreter_only
                                  ? std::span<const analyzer::BasicBlock>{}
                                  : std::span<const analyzer::BasicBlock>{blocks}) {
@@ -897,6 +923,17 @@ ProjectSummary generate_native_project(
                 extract_instructions(image, execution_image.memory, block);
             auto overrides =
                 block_overrides(execution_image.branch_overrides, block);
+            // nxleafblk --so-static: refuse an image whose translated code can set XER[SO].
+            if (options.so_static)
+                for (size_t i = 0; i < instructions.size(); ++i)
+                    if (ppc_sets_so(instructions[i]))
+                        so_writers.push_back(block.start + static_cast<uint32_t>(i * 4));
+            if (options.reloc_static)
+                for (const auto& [address, target] : overrides) {
+                    const uint32_t word = instructions[(address - block.start) / 4];
+                    if ((word >> 26) == 16 || (word >> 26) == 18)
+                        reloc_sites.push_back({address, word, target});
+                }
             const auto symbol = symbol_name(block.start);
             const auto unsafe =
                 external_unsafe_relocations.lower_bound(block.start);
@@ -943,6 +980,13 @@ ProjectSummary generate_native_project(
         }
     }
 
+    if (!so_writers.empty()) {
+        std::ostringstream message;
+        message << "--so-static: " << so_writers.size()
+                << " translated instruction(s) can set XER[SO] (OE forms), first at "
+                << hex32(so_writers.front()) << "; generate without --so-static";
+        throw std::runtime_error(message.str());
+    }
     if (!diagnostics.empty()) {
         std::ostringstream message;
         message << "unsupported blocks:";
@@ -966,8 +1010,16 @@ ProjectSummary generate_native_project(
             }
             source += translated[index].source;
         }
-        source.insert(0, "#include \"runtime/executor.h\"\n"
+        // buildsplit: shards see runtime/shard_abi.h, not runtime/executor.h (an executor edit must not
+        // rebuild every shard). Same include order for the block code: ppc_semantics, block_chain, patch_guard.
+        source.insert(0, "#include \"runtime/shard_abi.h\"\n"
                       "#include \"runtime/patch_guard.h\"\n\n");
+        // nxleafblk --so-static: before every include, so each re-included helper copy sees it.
+        if (options.so_static) source.insert(0, "#define NWII_SO_STATIC 1\n");
+        // nxbswap --bswap-elide: likewise (runtime/ppc_semantics_inl.h inline namespace bs1).
+        if (options.bswap_elide) source.insert(0, "#define NWII_BSWAP_ELIDE 1\n");
+        // nxfpr --fpr-local relies on -ffp-contract=off for the shards (nxfpc, cmake/NwiiuGenerated.cmake):
+        // with FPRs in host registers GCC would otherwise fuse a guest fmul feeding a guest fadd.
         const std::string dispatcher = dispatch_name(shard);
         source += "\nextern \"C\" void " + dispatcher +
                   "(nwii::runtime::CPUContext& cpu, "
@@ -992,8 +1044,10 @@ ProjectSummary generate_native_project(
                 // A profile hook may be installed here; hand the transition
                 // back so the executor runs the patch (or the guest code when
                 // the hook's gate is off and nothing is registered).
+                // buildsplit: shards do not see the Executor class (runtime/shard_abi.h); the test is the same
+                // Executor::is_patched, reached through an out-of-line forwarder (hook addresses only).
                 source += "            if (cpu.native_executor != nullptr &&\n"
-                          "                cpu.native_executor->is_patched(" +
+                          "                nwii::runtime::shard_is_patched(*cpu.native_executor, " +
                           hex32(translated_block.block.start) +
                           ")) return;\n";
             }
@@ -1037,7 +1091,8 @@ ProjectSummary generate_native_project(
                   "}\n";
 
         source += "\nvoid " + registration_name(shard) +
-                  "(nwii::runtime::Executor& executor) {\n";
+                  "(nwii::runtime::Executor& nwii_executor) {\n"
+                  "    const nwii::runtime::ShardRegistrar executor{nwii_executor};\n";
         for (size_t index = begin; index < end; ++index) {
             // --chain-blocks also hands over the block function itself, which
             // NWIIU_NATIVE_CHAIN=2 enters without the dispatcher around it.
@@ -1067,6 +1122,39 @@ ProjectSummary generate_native_project(
         // emitted when such an option is on: off = unchanged output.
         std::string words;
         if (options.psq_gqr0) words += " psq_gqr0";
+        if (options.leaf_blocks) words += " leaf_blocks";
+        if (options.lean_chain) words += " lean_chain";
+        if (options.so_static) words += " so_static";
+        if (options.reloc_static) words += " reloc_static";
+        if (options.fpr_local) words += " fpr_local";
+        if (options.bswap_elide) words += " bswap_elide";
+        if (options.direct_imports) words += " direct_imports";
+        if (options.multiword_pairs) words += " multiword_pairs";
+        // nxleafblk --reloc-static: the relocated branch sites, checked once at registration.
+        if (options.reloc_static) {
+            std::string table = "namespace {\nconstexpr nwii::runtime::RelocSite kRelocSites[] = {\n";
+            for (const auto& site : reloc_sites)
+                table += "    {" + hex32(site[0]) + ", " + hex32(site[1]) + ", " + hex32(site[2]) + "},\n";
+            if (reloc_sites.empty()) table += "    {0, 0, 0},\n";
+            table += "};\n}\n\n";
+            const std::string head = "void register_recompiled_blocks(";
+            const std::string arm = "    executor.declare_patch_coverage(kPatchCoverage);\n";
+            registry.insert(registry.find(head), table);
+            registry.insert(registry.find(arm) + arm.size(),
+                            reloc_sites.empty()
+                                ? "    executor.arm_static_relocations({});\n"
+                                : "    executor.arm_static_relocations(kRelocSites);\n");
+        }
+        // nxleafblk --so-static: arm the runtime guard (anything setting XER[SO] stops the process).
+        if (options.so_static)
+            registry += "\nnamespace nwii::runtime { extern bool g_so_static; }\n"
+                        "namespace { [[maybe_unused]] const bool nwii_so_static_armed = "
+                        "(nwii::runtime::g_so_static = true); }\n";
+        // nximport --direct-imports: the runtime arms the direct path only with such a module linked.
+        if (options.direct_imports)
+            registry += "\nnamespace nwii::runtime { extern bool g_direct_imports; }\n"
+                        "namespace { [[maybe_unused]] const bool nwii_direct_imports_armed = "
+                        "(nwii::runtime::g_direct_imports = true); }\n";
         if (!words.empty())
             registry += "\nextern \"C\" const char nwiiu_codegen_words[] = \"" +
                         words.substr(1) + "\";\n";
@@ -1146,6 +1234,10 @@ ProjectSummary generate_native_project(
     summary.block_count = translated.size();
     summary.instrumented_entries = instrumented;
     summary.fused_entries = fused;
+    if (options.direct_imports)
+        for (const auto& block : translated)
+            summary.direct_import_sites +=
+                block.source.find("nwii::runtime::pin::import_entry(") != std::string::npos;
     summary.hot_blocks = hot_blocks;
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;

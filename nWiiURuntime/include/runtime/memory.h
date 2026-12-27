@@ -21,6 +21,10 @@
 #include <unordered_map>
 
 namespace nwii::runtime {
+// nxswhd49 NWIIU_NX_FAST_TLS2: GuestMemory::check_mapping's per-thread mapping cache through a libnx user TLS slot
+// (runtime/fast_tls.h) instead of a thread_local (HW census: render ~1.3k TLS calls/f there). -1 = thread_local.
+inline std::atomic<int> g_map_cache_slot{-1};
+bool enable_fast_map_cache();
 enum class MemoryAccess { read, write, execute };
 
 struct MemoryPermissions {

@@ -16,6 +16,26 @@
 //                         sorted by name (bytewise); name = path relative to content/, '/' separated, true case
 //   dirs   dirs * 8 B     u32 name_off, u16 name_len, u16 0 (every directory below content/, empty ones too)
 //   strtab
+//
+// relsize (2026-12-26) version 2 = chunked zstd, same file names, same lookups, same per-file random access:
+//   header +48  u32 chunk_bytes (power of two, 4 KiB .. 4 MiB), u32 chunks (chunk table entries), u32 dict_bytes, u32 0
+//   files  files * 72 B   the 56 B above (size = raw size, sha256 of the raw bytes) + u64 stored_size, u32 chunk_first,
+//                         u32 method: 0 = raw (stored exactly as in version 1: files that do not shrink, streams,
+//                         already-packed data: read path unchanged, no decode), 1 = chunked
+//   ... dirs, strtab as above, then
+//   chunks chunks * 4 B   per chunked file ceil(size / chunk_bytes) entries from chunk_first: low 31 bits = stored
+//                         bytes, bit 31 = the chunk is stored raw (it did not shrink). Chunks sit back to back from
+//                         the file's offset. A compressed chunk is one zstd frame WITH the frame checksum, so a
+//                         damaged chunk fails its read (short read + stats().errors) instead of returning bad bytes.
+//   dict   dict_bytes     optional zstd dictionary shared by every chunk
+// Version 1 packs load as before; a version-2 pack on a build without this reader is refused by its version check.
+// Decode never runs on the calling (guest) thread by default: pack-owned worker threads (threadrole worker: on the
+// Switch every application core but the guest's) decode; large reads are pipelined (the caller does the SD reads,
+// the worker decodes straight into the caller's buffer) and sequential readers get the next chunks read + decoded
+// ahead into a small chunk cache. NWIIU_FS_CPAK_THREAD=<n> decode threads (default 2; 0 = inline: tests, A/B),
+// NWIIU_FS_CPAK_BENCH=<MiB> prints the card/decode rates of this pack at boot (cpakbench: line), NWIIU_FS_CPAK_AHEAD_KB
+// (default 512; 0 = no read-ahead), NWIIU_FS_CPAK_CACHE_KB (default 2048), NWIIU_FS_CPAK_STEAL_MS=<n> lets a caller
+// that has waited n ms for a chunk the worker has not started decode it itself (default: never).
 // The runtime opens the index and every part once at boot and keeps the handles; lookups are case-insensitive (Wii U
 // FS semantics, like the loose path's listing fallback) and run from RAM; reads are seek+read on the held handle.
 // Writer: tools/nx_cpak.py (host). This header is not included by machine.h (no shard rebuild).
@@ -36,6 +56,11 @@ namespace nwii::runtime::cpak {
 
 inline constexpr char kMagic[8] = {'N', 'X', 'C', 'P', 'A', 'K', '0', '1'};
 inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersionChunked = 2;
+inline constexpr size_t kFileBytesV2 = 72;
+inline constexpr uint32_t kChunkRawBit = 0x80000000u;
+inline constexpr uint32_t kMinChunk = 4096, kMaxChunk = 4u << 20;
+enum Method : uint32_t { kRaw = 0, kChunked = 1 };
 inline constexpr size_t kHeaderBytes = 64;
 inline constexpr size_t kPartBytes = 16;
 inline constexpr size_t kFileBytes = 56;
@@ -53,6 +78,10 @@ struct FileEntry {
     uint64_t offset = 0;
     uint64_t size = 0;
     std::array<uint8_t, 32> sha256{};
+    // version 2 (chunked == false: stored_size == size, read as in version 1)
+    bool chunked = false;
+    uint64_t stored_size = 0;
+    uint32_t chunk_first = 0;
 };
 
 struct Child {
@@ -83,6 +112,23 @@ public:
     size_t dir_count() const { return dir_children_.size() - 1; }  // without content/ itself
     size_t part_count() const { return parts_.size(); }
     uint64_t total_bytes() const { return total_; }
+    // relsize: 1 or 2; chunk size (0 for version 1); bytes the files occupy in the parts; dictionary size
+    uint32_t version() const { return version_; }
+    uint32_t chunk_bytes() const { return chunk_bytes_; }
+    uint64_t stored_bytes() const { return stored_total_; }
+    size_t dict_bytes() const { return dict_.size(); }
+    bool worker_thread() const;  // decode runs on the pack's worker thread
+    // HW probe (NWIIU_FS_CPAK_BENCH=<MiB>): card read, decode and whole-path rates on this pack (content_pack.cpp).
+    struct Bench {
+        bool ok = false;
+        uint32_t files = 0, chunks = 0;
+        uint64_t raw = 0, stored = 0, decoded_raw = 0, decoded_stored = 0;
+        double e2e_s = 0, read_s = 0, decode_s = 0;
+        std::string line() const;
+    };
+    Bench bench(uint64_t budget_raw_bytes) const;
+    // Tests: blocks until queued read-ahead work is done.
+    void drain() const;
 
     // relative to content/ ("" = content/ itself, a directory). canonical gets the true-case path.
     std::optional<Node> find(std::string_view relative, std::string* canonical = nullptr) const;
@@ -99,11 +145,16 @@ public:
 
     struct Stats {
         uint64_t lookups = 0, reads = 0, bytes = 0, errors = 0;
+        // relsize (version 2): chunks decoded, their raw bytes and decode time; stored bytes read for chunked files;
+        // chunk requests served from the cache, of which read ahead; decodes done on the worker / on the caller
+        uint64_t chunks = 0, chunk_raw_bytes = 0, decode_us = 0, stored_read = 0;
+        uint64_t cache_hits = 0, ahead_hits = 0, ahead_chunks = 0, worker_decodes = 0, caller_decodes = 0;
     };
     Stats stats() const;
 
 private:
-    Pack() = default;
+    Pack();
+    bool read_part(uint16_t part, uint64_t off, void* dst, size_t len) const;  // lseek+read under mu_
     struct Part {
         int fd = -1;
         uint64_t size = 0;
@@ -112,6 +163,17 @@ private:
     std::vector<Part> parts_;
     std::vector<FileEntry> files_;
     uint64_t total_ = 0;
+    uint32_t version_ = kVersion;
+    uint32_t chunk_bytes_ = 0;
+    uint64_t stored_total_ = 0;
+    std::vector<uint32_t> chunk_len_;   // chunk table (stored bytes | kChunkRawBit)
+    std::vector<uint64_t> chunk_off_;   // offset of each chunk in its part
+    std::vector<uint8_t> dict_;
+    struct Codec;                       // worker thread, chunk cache, zstd state (content_pack.cpp)
+    std::unique_ptr<Codec> codec_;
+    friend struct Codec;
+    size_t read_raw(const FileEntry& e, uint64_t offset, void* dst, size_t len) const;
+    size_t read_chunked(uint32_t file, uint64_t offset, void* dst, size_t len) const;
     // folded path -> node; folded dir path -> children
     std::unordered_map<std::string, Node> nodes_;
     std::unordered_map<std::string, std::vector<Child>> dir_children_;

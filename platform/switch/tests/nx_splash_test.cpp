@@ -188,6 +188,18 @@ int main() {
         CHECK(!should_start(false, "0", false));
         CHECK(!should_start(false, "1", true));  // scripted rig run
     }
+    // nxcard: a runtime card presented within kCardOwnMs owns the screen; stale / cleared / never = splash rules
+    {
+        CHECK(!card_owns_screen(0, 5000));                 // never presented / cleared by a game picture
+        CHECK(card_owns_screen(5000, 5000));               // same ms
+        CHECK(card_owns_screen(5000, 5000 + kCardOwnMs - 1));
+        CHECK(!card_owns_screen(5000, 5000 + kCardOwnMs)); // card stopped: splash/spinner back
+        CHECK(!card_owns_screen(6000, 5000));              // stamp from the future (clock skew): not owned
+        // boot: splash holds, card frames keep the splash from replacing them, hold itself is untouched
+        Show s; s.begin(1000);
+        CHECK(s.holding());
+        CHECK(card_owns_screen(1200, 1300) && s.holding());
+    }
     if (g_failures) { std::fprintf(stderr, "%d failures\n", g_failures); return 1; }
     std::puts("nx_splash_test ok");
     return 0;

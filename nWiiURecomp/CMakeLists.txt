@@ -180,6 +180,46 @@ foreach(pc2 chain_fast_pc2 chain_fast_pinned_pc2)
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
     add_test(NAME ${pc2}_test COMMAND ${pc2}_test)
 endforeach()
+# nxleafblk --lean-chain: the fast pinned pc2 suite with the lean pinned tails (pin::chain_lean / indirect_lean).
+add_executable(chain_fast_pinned_pc2_lean_test tests/chain_test.cpp
+    tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp
+    tests/generated/pinned_fast_pc2_lean_fault_fixture.cpp)
+target_link_libraries(chain_fast_pinned_pc2_lean_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_pinned_pc2_lean_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_pinned_pc2_lean_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_PC2=1
+    NWIIU_CHAIN_LEANCHAIN=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fast_pc2_lean_fault_fixture.cpp")
+target_compile_options(chain_fast_pinned_pc2_lean_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_pinned_pc2_lean_test COMMAND chain_fast_pinned_pc2_lean_test)
+# nximport --direct-imports: the lean-chain suite with the import edges tail-calling pin::import_entry, plus
+# modes with the lean import path, direct imports and the TLS cache, import scenarios (reschedule, throw,
+# running cleared, missing handler) with save-state bytes at every boundary, and a save state at the import.
+add_executable(chain_fast_pinned_pc2_lean_dimport_test tests/chain_test.cpp
+    tests/generated/chain_fast_pinned_pc2_lean_dimport_fixture.cpp
+    tests/generated/pinned_fast_pc2_lean_dimport_fault_fixture.cpp)
+target_link_libraries(chain_fast_pinned_pc2_lean_dimport_test PRIVATE nwiiu_recomp)
+target_include_directories(chain_fast_pinned_pc2_lean_dimport_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(chain_fast_pinned_pc2_lean_dimport_test PRIVATE
+    NWIIU_CHAIN_BATCH=1
+    NWIIU_CHAIN_LEAN=1
+    NWIIU_CHAIN_FAST=1
+    NWIIU_CHAIN_PINNED=1
+    NWIIU_CHAIN_PC2=1
+    NWIIU_CHAIN_LEANCHAIN=1
+    NWIIU_CHAIN_DIMPORT=1
+    NWIIU_CHAIN_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_dimport_fixture.cpp"
+    NWIIU_CHAIN_BASE_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/chain_fast_pinned_pc2_lean_fixture.cpp"
+    NWIIU_BATCH_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/pinned_fast_pc2_lean_dimport_fault_fixture.cpp")
+target_compile_options(chain_fast_pinned_pc2_lean_dimport_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME chain_fast_pinned_pc2_lean_dimport_test COMMAND chain_fast_pinned_pc2_lean_dimport_test)
 # nxpc2: every converted helper form, plain batched vs --lean-pc2 vs the
 # interpreter (no fault, fault at the form, fault after it), plain and pinned.
 add_executable(lean_pc2_test tests/lean_pc2_test.cpp tests/generated/lean_pc2_fixture.cpp)
@@ -210,6 +250,52 @@ target_compile_definitions(fault_access_combo_test PRIVATE NWIIU_FAULT_COMBO=1
 target_compile_options(fault_access_combo_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME fault_access_combo_test COMMAND fault_access_combo_test)
+# nxmainrt --multiword-pairs: the fault-access suite (pinned / fault / leaf vs the interpreter) with pinned lmw / stmw
+# two registers per access, plus pairs crossing into an unmapped page.
+add_executable(fault_access_mwpairs_test tests/fault_access_test.cpp tests/generated/fault_access_mwpairs_fixture.cpp)
+target_link_libraries(fault_access_mwpairs_test PRIVATE nwiiu_recomp)
+target_include_directories(fault_access_mwpairs_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fault_access_mwpairs_test PRIVATE NWIIU_FAULT_MWPAIRS=1
+    NWIIU_FAULT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fault_access_mwpairs_fixture.cpp")
+target_compile_options(fault_access_mwpairs_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fault_access_mwpairs_test COMMAND fault_access_mwpairs_test)
+
+# nxleafblk --so-static / --reloc-static: two fixture TUs (without / with NWII_SO_STATIC) vs the interpreter.
+add_executable(so_static_test tests/so_static_test.cpp
+    tests/generated/so_static_off_fixture.cpp tests/generated/so_static_on_fixture.cpp)
+target_link_libraries(so_static_test PRIVATE nwiiu_recomp)
+target_include_directories(so_static_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(so_static_test PRIVATE
+    NWIIU_SO_OFF_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/so_static_off_fixture.cpp"
+    NWIIU_SO_ON_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/so_static_on_fixture.cpp")
+target_compile_options(so_static_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME so_static_test COMMAND so_static_test)
+
+# nxfpr --fpr-local: FP-heavy blocks, leaf form and leaf + block-local FPRs, vs the interpreter (bails with
+# dirty FPRs, edge values, paired singles).
+add_executable(fpr_local_test tests/fpr_local_test.cpp tests/generated/fpr_local_fixture.cpp)
+target_link_libraries(fpr_local_test PRIVATE nwiiu_recomp)
+target_include_directories(fpr_local_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(fpr_local_test PRIVATE
+    NWIIU_FPR_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/fpr_local_fixture.cpp")
+target_compile_options(fpr_local_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME fpr_local_test COMMAND fpr_local_test)
+
+# nxbswap --bswap-elide: three fixture TUs (without / with the word / with the word + the negative-control mutant).
+add_executable(bswap_elide_test tests/bswap_elide_test.cpp tests/generated/bswap_elide_off_fixture.cpp
+    tests/generated/bswap_elide_on_fixture.cpp tests/generated/bswap_elide_mut_fixture.cpp)
+target_link_libraries(bswap_elide_test PRIVATE nwiiu_recomp)
+target_include_directories(bswap_elide_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(bswap_elide_test PRIVATE
+    NWIIU_BS_OFF_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/bswap_elide_off_fixture.cpp"
+    NWIIU_BS_ON_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/bswap_elide_on_fixture.cpp"
+    NWIIU_BS_MUT_FIXTURE_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/generated/bswap_elide_mut_fixture.cpp")
+target_compile_options(bswap_elide_test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
+add_test(NAME bswap_elide_test COMMAND bswap_elide_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
@@ -217,6 +303,36 @@ target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWi
 target_compile_options(runner_cli_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME runner_cli_test COMMAND runner_cli_test)
+
+# nxfpc: built with the generated shards' options at -O2 (where an unguarded build would fuse).
+add_executable(fp_contract_test tests/fp_contract_test.cpp)
+target_link_libraries(fp_contract_test PRIVATE nwiiu_recomp)
+if(NOT MSVC)
+    target_compile_options(fp_contract_test PRIVATE -O2)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+        target_compile_options(fp_contract_test PRIVATE -mfma)
+    endif()
+endif()
+nwiiu_generated_compile_options(fp_contract_test)
+
+# buildsplit: generated shards compile against the shard ABI copies ALONE (no source-tree include path at all): a
+# header outside NWIIU_SHARD_ABI_HEADERS reached from shard code fails this build. One fixture per generator flavour.
+if(NWIIU_SHARD_ABI_COPY)
+    nwiiu_shard_abi_include(nwiiu_shard_abi_dir)
+    add_library(shard_abi_only_check OBJECT
+        tests/generated/chain_project_fixture.cpp
+        tests/generated/chain_project_lean_fixture.cpp
+        tests/generated/chain_project_fast_pinned_fixture.cpp
+        tests/generated/chain_fast_pinned_pc2_lean_dimport_fixture.cpp
+        tests/generated/fault_access_combo_fixture.cpp
+        tests/generated/fpr_local_fixture.cpp
+        tests/generated/bswap_elide_on_fixture.cpp
+        tests/generated/so_static_on_fixture.cpp)
+    set_target_properties(shard_abi_only_check PROPERTIES INCLUDE_DIRECTORIES "${nwiiu_shard_abi_dir}")
+    target_compile_options(shard_abi_only_check PRIVATE $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-ffp-contract=off>)
+    add_dependencies(shard_abi_only_check nwiiu_shard_abi)
+endif()
+add_test(NAME fp_contract_test COMMAND fp_contract_test)
 
 add_executable(project_generator_test tests/project_generator_test.cpp)
 target_link_libraries(project_generator_test PRIVATE nwiiu_recomp)

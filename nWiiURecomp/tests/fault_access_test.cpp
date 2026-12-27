@@ -22,6 +22,13 @@
 #ifndef NWIIU_FAULT_COMBO
 #define NWIIU_FAULT_COMBO 0
 #endif
+// nxmainrt (fault_access_mwpairs_test): the same cases with --multiword-pairs (pinned lmw / stmw two registers per
+// access, runtime/pinned_args.h pin::store2 / load2) in all three flavours, plus pairs that cross into the
+// unmapped page after kData (8-byte access faults; the per-register result must stand: first word written /
+// loaded, fault at the second word's address) and an odd tail at the page end.
+#ifndef NWIIU_FAULT_MWPAIRS
+#define NWIIU_FAULT_MWPAIRS 0
+#endif
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/execution_image.h"
@@ -51,8 +58,8 @@ using nwii::runtime::Executor;
 using nwii::runtime::GuestMemory;
 using Block = void (*)(CPUContext&, GuestMemory&);
 
-// Defined by tests/generated/fault_access_fixture.cpp.
-extern const Block fault_table[][2];
+// Defined by tests/generated/fault_access_fixture.cpp: {pinned, fault, leaf} per case.
+extern const Block fault_table[][3];
 extern const unsigned fault_table_size;
 
 namespace {
@@ -135,6 +142,19 @@ std::vector<Case> cases() {
     helper("stwcx.", x_form(3, 20, 21, 150, true));
     helper("lswi", x_form(5, 20, 7, 597));   // fallback block (not pin-safe)
     helper("psq_l", (56u << 26) | (1u << 21) | (20u << 16) | 8u);  // fallback block
+    if (NWIIU_FAULT_MWPAIRS) {
+        // base - 0x404 = 4 bytes before a granule start: kData - 4 (unmapped, uncommitted granule: the pair's
+        // first word faults) and, in the fresh scenario, the last word of the previous (committed) fresh granule
+        // with the second word in the new, uncommitted one (the 8-byte access aborts; the slow path writes /
+        // reads word 1 directly and backs the granule for word 2). An unmapped page inside a committed granule
+        // does not abort for any store (Cemu permission model), so the cases sit on granule boundaries.
+        mem("stmw(pair across granule start)", d_form(47, 30, 20, -0x404));
+        mem("lmw(pair across granule start)", d_form(46, 30, 20, -0x404));
+        mem("stmw(pairs + tail across granule start)", d_form(47, 27, 20, -0x40C));
+        mem("lmw(pairs + tail across granule start)", d_form(46, 27, 20, -0x40C));
+        mem("lmw(pairs, 6 words)", d_form(46, 26, 20, 0x40));
+        mem("stmw(pairs, 7 words)", d_form(47, 25, 20, 0x40));
+    }
     return c;
 }
 
@@ -144,14 +164,16 @@ std::vector<uint32_t> block(const Case& c, size_t index) {
 }
 uint32_t block_start(size_t index) { return kText + static_cast<uint32_t>(index) * kStride; }
 
-nwiiu::recomp::NativeBlockOptions pinned_options(bool fault) {
+nwiiu::recomp::NativeBlockOptions pinned_options(bool fault, bool leaf = false) {
     nwiiu::recomp::NativeBlockOptions o;
     o.batch_accounting = o.lean_pc = true;
     o.chain = o.lean_guard = o.fast_guard = o.pinned_args = true;
     o.fault_access = fault;
+    o.leaf_blocks = leaf;  // nxleafblk: the third flavour
     // best7p combo build (fault_access_combo_test): the same cases with --lean-pc2 and --psq-gqr0 on in both
     // the reference and the fault blocks (the options the best7p NRO ships together).
     o.lean_pc2 = o.psq_gqr0 = NWIIU_FAULT_COMBO != 0;
+    o.multiword_pairs = NWIIU_FAULT_MWPAIRS != 0;
     return o;
 }
 
@@ -159,14 +181,15 @@ std::string generate_fixture() {
     const auto all = cases();
     std::string text;
     std::string table = "\nusing FaultBlock = void (*)(nwii::runtime::CPUContext&, nwii::runtime::GuestMemory&);\n"
-                        "extern const FaultBlock fault_table[][2] = {\n";
+                        "extern const FaultBlock fault_table[][3] = {\n";
     for (size_t i = 0; i < all.size(); ++i) {
         const auto words = block(all[i], i);
         const std::string n = std::to_string(i);
         text += "// case " + n + ": " + all[i].name + "\n";
         text += nwiiu::recomp::generate_native_block("fa_pin_" + n, block_start(i), words, {}, pinned_options(false));
         text += nwiiu::recomp::generate_native_block("fa_fault_" + n, block_start(i), words, {}, pinned_options(true));
-        table += "    {&fa_pin_" + n + ", &fa_fault_" + n + "},\n";
+        text += nwiiu::recomp::generate_native_block("fa_leaf_" + n, block_start(i), words, {}, pinned_options(true, true));
+        table += "    {&fa_pin_" + n + ", &fa_fault_" + n + ", &fa_leaf_" + n + "},\n";
     }
     table += "};\nextern const unsigned fault_table_size = " + std::to_string(all.size()) + ";\n";
     return text + table;
@@ -197,6 +220,7 @@ void test_generator() {
     for (size_t i = 0; i < all.size(); ++i) {
         const std::string plain = function_text(generated, "fa_pin_" + std::to_string(i) + "_p");
         const std::string fault = function_text(generated, "fa_fault_" + std::to_string(i) + "_p");
+        const std::string leaf = function_text(generated, "fa_leaf_" + std::to_string(i) + "_p");
         test::require(plain.find("pin::fault::") == std::string::npos, "checked flavour names no fault view");
         const bool fallback = plain.find("pin::spill(") != std::string::npos;
         test::require(fallback == (std::string(all[i].name) == "lswi" || (!NWIIU_FAULT_COMBO && std::string(all[i].name) == "psq_l")),
@@ -209,7 +233,16 @@ void test_generator() {
                           std::string("fault flavour runs over the fault view: ") + all[i].name);
             test::require(fault.find("nwii::runtime::pin::ppc::") == std::string::npos,
                           std::string("fault flavour has no checked helper left: ") + all[i].name);
+            // nxleafblk: the leaf flavour = the fault text over the leaf view (+ the block start).
+            test::require(leaf.find("nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, " +
+                                    std::string("0x") + [&] { char b[16]; std::snprintf(b, sizeof b, "%08X", block_start(i)); return std::string(b); }() +
+                                    "};") != std::string::npos,
+                          std::string("leaf flavour runs over the leaf view: ") + all[i].name);
+            test::require(leaf.find("pin::fault::") == std::string::npos && leaf.find("nwii::runtime::pin::ppc::") == std::string::npos,
+                          std::string("leaf flavour names no fault / checked helper: ") + all[i].name);
         }
+        if (fallback)
+            test::require(leaf.find("pin::leaf::") == std::string::npos, "fallback blocks stay checked (leaf)");
     }
     // Option off: byte-identical to the pinned generator; on without --pinned-args: refused.
     auto off = pinned_options(false);
@@ -230,6 +263,60 @@ void test_generator() {
         refused = true;
     }
     test::require(refused, "--fault-access without --pinned-args is refused");
+    // nxmainrt --multiword-pairs: stmw / lmw texts go through pin::store2 / load2 only with the option; the option
+    // never touches a block without lmw / stmw; refused without --pinned-args.
+    {
+        const std::vector<uint32_t> mw{d_form(47, 27, 20, 32), d_form(32, 26, 25, 0),
+                                       branch(block_start(0) + 8, block_start(0) + 0x20, true)};
+        auto po = pinned_options(true), pf = pinned_options(true);
+        po.multiword_pairs = true;
+        pf.multiword_pairs = false;
+        const auto on = nwiiu::recomp::generate_native_block("x", block_start(0), mw, {}, po);
+        const auto offp = nwiiu::recomp::generate_native_block("x", block_start(0), mw, {}, pf);
+        test::require(on.find("nwii::runtime::pin::store2(memory, nwii_ea + 0u") != std::string::npos &&
+                          on.find("nwii::runtime::pin::store2(memory, nwii_ea + 8u") != std::string::npos &&
+                          on.find("memory.write32(nwii_ea + 16u") != std::string::npos,
+                      "pairs on: r27/r28, r29/r30 as pairs, r31 as the odd tail");
+        test::require(offp.find("pin::store2") == std::string::npos && offp.find("memory.write32(nwii_ea + 4u") != std::string::npos,
+                      "pairs off: per-register text");
+        test::require(nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, po) ==
+                          nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, pf),
+                      "pairs: a block without lmw / stmw is unchanged");
+        auto pbad = po;
+        pbad.pinned_args = pbad.fault_access = false;
+        test::require(nwiiu::recomp::generate_native_block("x", block_start(0), mw, {}, pbad).find("pin::store2") ==
+                          std::string::npos,
+                      "pairs without the pinned form: the plain helper text");
+    }
+    // nxleafblk: leaf off = the fault text; leaf without fault refused; lmw with rA in the loaded range and blocks
+    // with relocated branches keep the fault form.
+    test::require(nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, pinned_options(true, false)) ==
+                          nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, pinned_options(true)),
+                  "leaf off: fault output unchanged");
+    test::require(nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, pinned_options(true, true))
+                          .find("#include \"runtime/leaf_access.h\"") != std::string::npos,
+                  "leaf on: the leaf header is included");
+    auto leaf_bad = pinned_options(false, true);
+    refused = false;
+    try {
+        (void)nwiiu::recomp::generate_native_block("x", block_start(0), words, {}, leaf_bad);
+    } catch (const std::invalid_argument&) {
+        refused = true;
+    }
+    test::require(refused, "--leaf-blocks without --fault-access is refused");
+    const std::vector<uint32_t> lmw_in_range{d_form(46, 28, 29, 16), d_form(32, 26, 25, 0),
+                                             branch(block_start(0) + 8, block_start(0) + 0x20, true)};
+    const std::vector<uint32_t> lmw_below{d_form(46, 28, 20, 16), d_form(32, 26, 25, 0),
+                                          branch(block_start(0) + 8, block_start(0) + 0x20, true)};
+    const auto in_range = nwiiu::recomp::generate_native_block("x", block_start(0), lmw_in_range, {}, pinned_options(true, true));
+    const auto below = nwiiu::recomp::generate_native_block("x", block_start(0), lmw_below, {}, pinned_options(true, true));
+    test::require(in_range.find("pin::leaf::") == std::string::npos && in_range.find("pin::fault::GuestMemoryView") != std::string::npos,
+                  "lmw with rA in the loaded range keeps the fault form");
+    test::require(below.find("pin::leaf::GuestMemoryView") != std::string::npos, "lmw with rA below rT takes the leaf form");
+    const auto relocated = nwiiu::recomp::generate_native_block("x", block_start(0), words,
+                                                                {{block_start(0) + 8, block_start(0) + 0x20}},
+                                                                pinned_options(true, true));
+    test::require(relocated.find("pin::leaf::") == std::string::npos, "relocated branches keep the fault form");
 }
 
 // ---------------------------------------------------------------- Horizon-like arena
@@ -288,8 +375,12 @@ struct Inputs {
 
 Inputs make_inputs(int variant, size_t index) {
     Inputs in;
-    for (auto& g : in.gpr)
+    for (auto& g : in.gpr) {
         g = (variant & 1) ? kEdge32[next_random() % kEdge32.size()] : static_cast<uint32_t>(next_random());
+        // A random value inside the fresh range would be rewritten as a fresh-relative offset by save() for one
+        // flavour's granule and not another's (nxleafblk: seen once the third flavour shifted the granule order).
+        if (g >= kFresh && g < kFresh + kFreshSize) g ^= 0x40000000u;
+    }
     for (auto& f : in.fpr)
         for (auto& lane : f)
             lane = (variant & 2) ? kEdge64[next_random() % kEdge64.size()]
@@ -299,6 +390,9 @@ Inputs make_inputs(int variant, size_t index) {
     in.lr = block_start(index) + 0x30;
     in.ctr = block_start(index) + 0x20;
     in.gqr = {0, 0, 0x40004, 0x50005, 0x60006, 0x70007, 0, 0};
+    // nxleafblk: variant 3 quantizes GQR0 (u8 load / store, scale 3), so a GQR0 psq takes its helper arm (the
+    // leaf flavour bails there).
+    if (variant == 3) in.gqr[0] = 0x03040304u;
     for (size_t i = 0; i < in.data.size(); i += 4) {
         const uint32_t word = (variant & 2) ? kEdge32[next_random() % kEdge32.size()]
                                             : static_cast<uint32_t>(next_random());
@@ -406,6 +500,7 @@ State interpret(const Inputs& in, size_t index, Scenario scenario) {
     return s;
 }
 
+uint64_t g_leaf_continued = 0;
 State native(Block fn, const Inputs& in, size_t index, Scenario scenario, uint32_t fresh) {
     State s;
     load(s, in, index, scenario, fresh);
@@ -415,6 +510,20 @@ State native(Block fn, const Inputs& in, size_t index, Scenario scenario, uint32
         s.faulted = true;
         s.fault_pc = fault.pc;
         s.fault_address = fault.address;
+    }
+    // nxleafblk: a leaf block that bailed returned with the bailed instruction pending (native_bail); the executor
+    // interprets from there to the end of the reference's slice (3 instructions), as it would in a run.
+    if (!s.faulted && s.cpu.native_bail) {
+        ++g_leaf_continued;
+        test::require(s.cpu.leaf_jmp == nullptr, "leaf entry disarmed after a bail");
+        Executor executor(image());
+        const auto slice = executor.run_slice(s.cpu, 5003);
+        test::require(!s.cpu.native_bail, "the executor consumed the bail");
+        if (slice.terminal && slice.terminal->category == nwii::runtime::StopCategory::guest_fault) {
+            s.faulted = true;
+            s.fault_pc = slice.terminal->pc;
+            s.fault_address = slice.terminal->fault_address;
+        }
     }
     save(s, scenario, fresh);
     if (s.faulted && scenario == kFormFresh) s.fault_address = s.fault_address - fresh + 0xF0000000u;
@@ -430,17 +539,21 @@ void test_execution() {
     for (size_t i = 0; i < all.size(); ++i) {
         const Case& c = all[i];
         const bool fallback = std::string(c.name) == "lswi" || (!NWIIU_FAULT_COMBO && std::string(c.name) == "psq_l");
+        // nxmainrt mwpairs cases that start below kData: they fault in every scenario but the fresh one (there the
+        // pair straddles two mapped fresh granules).
+        const bool crosses = std::string(c.name).find("across granule start") != std::string::npos;
         for (const Scenario scenario : {kNone, kFormUnmapped, kProbeUnmapped, kFormFresh}) {
             for (int variant = 0; variant < 4; ++variant) {
                 const Inputs in = make_inputs(variant, i);
                 const State reference = interpret(in, i, scenario);
                 const std::string where = std::string(c.name) + " variant " + std::to_string(variant) +
                                           " scenario " + std::to_string(scenario);
-                test::require(reference.faulted == (scenario == kFormUnmapped || scenario == kProbeUnmapped) ||
+                test::require(reference.faulted == (crosses ? scenario != kFormFresh
+                                                            : (scenario == kFormUnmapped || scenario == kProbeUnmapped)) ||
                                   std::string(c.name) == "stwcx.",
                               "interpreter faults exactly with an unmapped base: " + where);
-                const char* flavours[2] = {"pinned", "pinned fault-access"};
-                for (int f = 0; f < 2; ++f) {
+                const char* flavours[3] = {"pinned", "pinned fault-access", "pinned leaf-blocks"};
+                for (int f = 0; f < 3; ++f) {
                     const uint32_t fresh = take_fresh();
                     const uint64_t before = hits();
                     const State got = native(fault_table[i][f], in, i, scenario, fresh);
@@ -459,8 +572,11 @@ void test_execution() {
                     test::require(got == reference, std::string(flavours[f]) + " equals the interpreter: " + where);
                     ++runs;
                     // The abort path must really carry the fault flavour's faulting accesses.
-                    const bool expect = f == 1 && !fallback &&
-                                        (scenario == kProbeUnmapped ||
+                    // nxleafblk: with GQR0 quantized (variant 3) the leaf psq leaves at its helper arm, before any
+                    // access: the interpreter then does the rest (no abort).
+                    const bool psq_arm = f == 2 && variant == 3 && std::string(c.name).rfind("psq", 0) == 0;
+                    const bool expect = f >= 1 && !fallback && !psq_arm &&
+                                        (scenario == kProbeUnmapped || (crosses && scenario == kNone) ||
                                          ((scenario == kFormUnmapped || scenario == kFormFresh) && c.direct));
                     if (f == 0) {
                         test::require(taken == 0, "checked flavour never aborts: " + where);
@@ -471,7 +587,7 @@ void test_execution() {
                         test::require(taken == 0, "no abort without a fault: " + where);
                     }
                     // Fresh: the slow path backed the page; the same block again is direct and equal.
-                    if (f == 1 && scenario == kFormFresh && !fallback) {
+                    if (f >= 1 && scenario == kFormFresh && !fallback) {
                         const uint64_t again = hits();
                         const State second = native(fault_table[i][f], in, i, scenario, fresh);
                         test::require(hits() == again, "second run on the backed page is direct: " + where);
@@ -489,6 +605,11 @@ void test_execution() {
                 all.size(), runs, aborts, static_cast<unsigned long long>(stats.sites),
                 static_cast<unsigned long long>(stats.misses));
     test::require(stats.misses == 0, "no abort outside the table");
+    std::printf("fault_access_test: leaf flavour: %llu bails, %llu continued by the executor, entries armed %d\n",
+                static_cast<unsigned long long>(stats.bails), static_cast<unsigned long long>(g_leaf_continued),
+                stats.leaf ? 1 : 0);
+    test::require(stats.leaf, "an image with leaf blocks arms the entries");
+    test::require(stats.bails > 0 && stats.bails == g_leaf_continued, "every leaf bail was continued by the executor");
 }
 }  // namespace
 

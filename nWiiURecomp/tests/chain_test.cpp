@@ -51,6 +51,9 @@
 #include "runtime/block_chain.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "runtime/direct_import.h"
+#include "runtime/lean_import.h"
+#include "runtime/savestate.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "test_support.h"
 
@@ -118,6 +121,20 @@ constexpr bool kPc2 = true;  // nxpc2 --lean-pc2 (on the fast flavour)
 #else
 constexpr bool kPc2 = false;
 #endif
+#if NWIIU_CHAIN_LEANCHAIN
+constexpr bool kLeanChain = true;  // nxleafblk --lean-chain (on the pinned pc2 flavour)
+#else
+constexpr bool kLeanChain = false;
+#endif
+#if NWIIU_CHAIN_DIMPORT
+// nximport --direct-imports (on the lean-chain flavour): B2's `bl IMPORT` and
+// B9's `bl EXIT` tail-call pin::import_entry; modes with the lean import path
+// on run them in place (runtime/direct_import.h).
+constexpr bool kDimport = true;
+#else
+constexpr bool kDimport = false;
+#endif
+bool g_gen_dimport = kDimport;  // generate_shards: --direct-imports (off = the base fixture)
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
 #else
@@ -205,6 +222,14 @@ nwiiu::analyzer::RpxImage make_rpx() {
     // check that only runs without an executor (external hosts).
     image.relocations.push_back(nwiiu::analyzer::Relocation{
         0, kText + 0x42, nwiiu::analyzer::kRppcAddr16Lo, 0, {}, 0, 0x00000002});
+    if (kDimport) {
+        // nximport: IMPORT and EXIT as RPL function imports, so the generator
+        // sees them (execution_image.imports) and --direct-imports finds the
+        // two edges. Without the option the output stays the base fixture.
+        image.symbols.push_back({0, "ChainTestImport", kImport, 0, 0x12, 0, 0});
+        image.symbols.push_back({1, "ChainTestExit", kExit, 0, 0x12, 0, 0});
+        image.imports.push_back({"coreinit", {0, 1}, {}});
+    }
     return image;
 }
 
@@ -258,6 +283,8 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
     options.lean_pc2 = fast && kPc2;
     options.bail_miss = fast && !kPinned;  // and --bail-miss (fault scenario: interpreter takes the access)
     options.pinned_args = kPinned && chain_blocks && batch && lean;
+    options.lean_chain = kLeanChain && options.pinned_args;
+    options.direct_imports = g_gen_dimport && options.pinned_args;
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -324,6 +351,11 @@ std::string generate_fault_fixture() {
         pinned.fast_guard = kFast;  // nxcode: the NX flavour under the pinned one
         pinned.lean_pc = kFast;
         pinned.lean_pc2 = kPc2;
+        pinned.lean_chain = kLeanChain;
+        // nximport: the block's `bl EXIT` is an import edge (not armed in the
+        // fault test: import_entry only flushes and returns).
+        pinned.direct_imports = kDimport;
+        if (kDimport) pinned.direct_import_targets.insert(kFaultExit);
         text += "\n" + nwiiu::recomp::generate_native_block(
                            "batch_fault_pinned", kFaultText, words, {}, pinned);
         // stmw / lmw are written out per register in pinned form.
@@ -396,6 +428,21 @@ void test_generator_output() {
                       "pinned bodies use the pinned pc view");
         const std::string without = generate_shards(true, kBatch, kLean, kFast);
         test::require(without == chained, "deterministic");
+        // nximport --direct-imports: exactly the two import edges (B2 bl
+        // IMPORT, B9 bl EXIT) tail-call import_entry, on the exit variable,
+        // with budget left; nothing else changes (base fixture).
+        test::require(count_of(chained, "nwii::runtime::pin::import_entry(NWII_PIN_PASS);") == (kDimport ? 2u : 0u) &&
+                          count_of(chained, "nwii_next == 0x02000100 && cpu.budget >= 2) {\n"
+                                            "            cpu.pc = 0x02000100;\n") == (kDimport ? 1u : 0u) &&
+                          count_of(chained, "nwii_next == 0x02000104 && cpu.budget >= 2) {\n"
+                                            "            cpu.pc = 0x02000104;\n") == (kDimport ? 1u : 0u),
+                      "direct import edges exactly with --direct-imports");
+#ifdef NWIIU_CHAIN_BASE_FIXTURE_PATH
+        g_gen_dimport = false;
+        test::require(generate_shards(true, kBatch, kLean, kFast) == read_file(NWIIU_CHAIN_BASE_FIXTURE_PATH),
+                      "without --direct-imports the output is the lean-chain fixture");
+        g_gen_dimport = kDimport;
+#endif
 #if NWIIU_CHAIN_BATCH
         test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) == generate_fault_fixture(),
                       "fault fixture matches the generator output");
@@ -629,12 +676,12 @@ struct Mode {
     bool block_chain;
     bool indirect{false};  // nxguest NWIIU_INDIRECT_CHAIN
     bool pinned_entry = false;  // pinregs NWIIU_PINNED_ENTRY
+    bool lean_import = false;   // pm19 NWIIU_LEAN_IMPORT (nximport modes)
+    int direct_import = -1;     // nximport set_direct_import_override
+    bool tls_cache = false;     // nximport NWIIU_NX_TLS_CACHE
+    bool armed = false;         // the direct path is expected to run
 };
-#if NWIIU_CHAIN_PINNED
-constexpr std::array<Mode, 15> kModes{{
-#else
-constexpr std::array<Mode, 11> kModes{{
-#endif
+constexpr Mode kModes[] = {
     {"interpreter", false, 0, false},
     {"plain", true, 0, false},
     {"lean", true, 1, false},
@@ -654,7 +701,19 @@ constexpr std::array<Mode, 11> kModes{{
     // nxcode: pinned bodies in the indirect table (pin::indirect_target).
     {"direct+chain+indirect+pinned entry", true, 2, true, true, true},
 #endif
-}};
+#if NWIIU_CHAIN_DIMPORT
+    // nximport: the lean import path without and with direct import calls
+    // (15 = the reference for the direct modes' states), the TLS cache, and
+    // configurations where the direct path must stay unarmed.
+    {"direct+chain+indirect+pinned entry+lean import", true, 2, true, true, true, true, 0},
+    {"...+direct import", true, 2, true, true, true, true, 1, false, true},
+    {"...+direct import+tls cache", true, 2, true, true, true, true, 1, true, true},
+    {"...+lean import, tls cache only", true, 2, true, true, true, true, 0, true},
+    {"lean(1)+chain+indirect+pinned+direct import (not armed)", true, 1, true, true, true, true, 1},
+    {"direct+chain+pinned+direct import, no indirect (not armed)", true, 2, true, false, true, true, 1},
+    {"direct+chain+indirect+pinned+direct import, no lean import (not armed)", true, 2, true, true, true, false, 1},
+#endif
+};
 
 struct Boundary {
     uint32_t pc{};
@@ -674,7 +733,17 @@ struct Outcome {
     uint64_t dispatches{};
     uint32_t import_calls{};
     uint32_t patch_calls{};
+    // nximport: the save-state bytes of the context at every slice boundary
+    // (state_io), imports run in place, handler calls that saw the gate state.
+    std::vector<std::vector<uint8_t>> states;
+    uint64_t direct_calls{};
 };
+
+std::vector<uint8_t> context_state(CPUContext& cpu) {
+    nwii::runtime::state::Archive archive;
+    nwii::runtime::state_io(archive, cpu);
+    return archive.buffer();
+}
 
 uint32_t g_patch_calls = 0;
 void patch_thunk(CPUContext& cpu, GuestMemory&) {
@@ -685,10 +754,14 @@ void patch_thunk(CPUContext& cpu, GuestMemory&) {
     cpu.pc += 4;
 }
 
-enum class Scenario { normal, patched, fault };
+// nximport scenarios (direct-import flavour): the import's first call
+// reschedules (and runs again after it), throws a GuestFault, clears
+// cpu.running while returning to lr, or has no handler at all.
+enum class Scenario { normal, patched, fault, import_reschedule, import_throw, import_running, import_missing };
 
+// `resume`: start from these save-state bytes of the context (nximport).
 Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
-            uint64_t limit) {
+            uint64_t limit, const std::vector<uint8_t>* resume = nullptr) {
     static ExecutionImage image = [] {
         auto made = nwii::runtime::make_execution_image(make_rpx());
         made.imports[kImport] = {"coreinit", "ChainTestImport"};
@@ -714,17 +787,39 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
         executor.register_patch(kHook, &patch_thunk);
     }
     Outcome outcome;
-    executor.register_hle(kImport, [&outcome](CPUContext& cpu, GuestMemory&) {
-        ++outcome.import_calls;
-        cpu.gpr[10] += 0x10;
-        return HleAction::return_to_lr;
-    });
+    if (kDimport) {
+        nwii::runtime::set_lean_import_override(mode.lean_import ? 1 : 0);
+        nwii::runtime::set_direct_import_override(mode.direct_import);
+        nwii::runtime::set_tls_cache_override(mode.tls_cache ? 1 : 0);
+    }
+    const uint64_t direct_before = nwii::runtime::direct_import_calls();
+    if (scenario != Scenario::import_missing)
+        executor.register_hle(kImport, [&outcome, scenario](CPUContext& cpu, GuestMemory&) {
+            ++outcome.import_calls;
+            if (outcome.import_calls == 1) {
+                if (scenario == Scenario::import_reschedule) return HleAction::reschedule;
+                if (scenario == Scenario::import_throw)
+                    throw nwii::runtime::GuestFault("synthetic", 0x10, 4, cpu.pc,
+                                                    nwii::runtime::MemoryAccess::read);
+                if (scenario == Scenario::import_running) {
+                    cpu.gpr[10] += 0x30;
+                    cpu.running = false;
+                    return HleAction::return_to_lr;
+                }
+            }
+            cpu.gpr[10] += 0x10;
+            return HleAction::return_to_lr;
+        });
     executor.register_hle(kExit, [](CPUContext&, GuestMemory&) {
         return HleAction::exit;
     });
     CPUContext cpu;
     cpu.pc = kText;
     cpu.gpr[8] = scenario == Scenario::fault ? kUnmapped : kData;
+    if (resume != nullptr) {
+        nwii::runtime::state::Archive archive(*resume);
+        nwii::runtime::state_io(archive, cpu);
+    }
     for (int slices = 0; slices < 4000; ++slices) {
         const uint64_t endpoint =
             std::min(cpu.instruction_count + quantum, limit);
@@ -742,6 +837,7 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
             boundary.stop_count = slice.terminal->instruction_count;
         }
         outcome.boundaries.push_back(boundary);
+        if (kDimport) outcome.states.push_back(context_state(cpu));
         if (slice.category == SliceCategory::terminal ||
             cpu.instruction_count >= limit) {
             break;
@@ -749,24 +845,52 @@ Outcome run(const Mode& mode, Scenario scenario, uint64_t quantum,
     }
     outcome.dispatches = executor.native_dispatch_count();
     outcome.patch_calls = g_patch_calls;
+    outcome.direct_calls = nwii::runtime::direct_import_calls() - direct_before;
     nwii::runtime::set_block_chain(false);
+    if (kDimport) {
+        nwii::runtime::set_lean_import_override(-1);
+        nwii::runtime::set_direct_import_override(-1);
+        nwii::runtime::set_tls_cache_override(-1);
+    }
     return outcome;
 }
 
 void test_parity() {
-    for (const Scenario scenario :
-         {Scenario::normal, Scenario::patched, Scenario::fault}) {
+    std::vector<Scenario> scenarios{Scenario::normal, Scenario::patched, Scenario::fault};
+    if (kDimport)
+        scenarios.insert(scenarios.end(), {Scenario::import_reschedule, Scenario::import_throw,
+                                           Scenario::import_running, Scenario::import_missing});
+    // nximport: imports run in place per mode over the whole sweep.
+    std::vector<uint64_t> direct_total(std::size(kModes));
+    for (const Scenario scenario : scenarios) {
         // Quantum sweep: many slices per run, every pre-emption point.
         for (uint64_t quantum = 1; quantum <= 12; ++quantum) {
             const Outcome reference = run(kModes[0], scenario, quantum, 100000);
             test::require(reference.boundaries.back().category ==
                               static_cast<int>(SliceCategory::terminal),
                           "reference run reaches its terminal stop");
-            for (const Mode& mode : kModes) {
+            const Outcome* lean_states = nullptr;
+            Outcome lean_reference;
+            for (size_t m = 0; m < std::size(kModes); ++m) {
+                const Mode& mode = kModes[m];
                 const Outcome outcome = run(mode, scenario, quantum, 100000);
+                direct_total[m] += outcome.direct_calls;
                 test::require(outcome.boundaries == reference.boundaries,
                               std::string("slice boundaries match the "
                                           "interpreter: ") + mode.name);
+                // nximport: every context field a save state holds is the
+                // same with direct imports as with the lean import path alone.
+                if (kDimport && mode.lean_import && mode.native_chain == 2 && mode.indirect &&
+                    mode.pinned_entry && mode.block_chain) {
+                    if (lean_states == nullptr) {
+                        lean_reference = outcome;
+                        lean_states = &lean_reference;
+                    } else {
+                        test::require(outcome.states == lean_states->states,
+                                      std::string("save-state bytes at every boundary match the lean import "
+                                                  "path: ") + mode.name);
+                    }
+                }
                 test::require(outcome.import_calls == reference.import_calls &&
                                   outcome.patch_calls == reference.patch_calls,
                               std::string("same HLE and patch calls: ") +
@@ -776,15 +900,57 @@ void test_parity() {
         // Single slices: every endpoint, one run_slice each.
         for (uint64_t endpoint = 1; endpoint <= 64; ++endpoint) {
             const Outcome reference = run(kModes[0], scenario, endpoint, endpoint);
-            for (const Mode& mode : kModes) {
+            for (size_t m = 0; m < std::size(kModes); ++m) {
+                const Mode& mode = kModes[m];
                 const Outcome outcome = run(mode, scenario, endpoint, endpoint);
+                direct_total[m] += outcome.direct_calls;
                 test::require(outcome.boundaries.front() ==
                                   reference.boundaries.front(),
                               std::string("endpoint parity: ") + mode.name);
             }
         }
     }
+    for (size_t m = 0; m < std::size(kModes); ++m)
+        test::require((direct_total[m] > 0) == kModes[m].armed,
+                      std::string("imports run in place exactly in the armed modes: ") + kModes[m].name +
+                          " (" + std::to_string(direct_total[m]) + ")");
 }
+
+#if NWIIU_CHAIN_DIMPORT
+// nximport: a save state taken where a direct import ended the slice (its
+// handler rescheduled: pc on the import, the chain unwound), loaded into a
+// fresh context and executor, runs on to exactly the interpreter's stop.
+void test_savestate_mid_import() {
+    const uint64_t big = 100000;
+    const Outcome reference = run(kModes[0], Scenario::import_reschedule, big, big);
+    for (size_t m = 0; m < std::size(kModes); ++m) {
+        if (!kModes[m].armed) continue;
+        // Both imports of the run reach import_entry armed and end the chain
+        // there (reschedule, then exit): two direct misses, none handled.
+        Executor::set_exit_causes(true);
+        const auto causes_before = Executor::exit_causes();
+        const Outcome first = run(kModes[m], Scenario::import_reschedule, big, big);
+        const auto causes_after = Executor::exit_causes();
+        Executor::set_exit_causes(false);
+        test::require(causes_after.direct_misses - causes_before.direct_misses == 2 &&
+                          causes_after.direct_imports == causes_before.direct_imports,
+                      std::string("the reschedule and the exit come back through the direct path: ") +
+                          kModes[m].name);
+        test::require(first.direct_calls == 0 && first.boundaries.size() == 2 &&
+                          first.boundaries[0].pc == kImport &&
+                          first.boundaries[0].category == static_cast<int>(SliceCategory::reschedule),
+                      std::string("the first slice ends on the import's reschedule: ") + kModes[m].name);
+        // Resume from the state at that boundary; the import runs again and returns.
+        const Outcome resumed = run(kModes[m], Scenario::normal, big, big, &first.states[0]);
+        test::require(resumed.boundaries.size() == 1 && resumed.boundaries[0] == reference.boundaries[1] &&
+                          resumed.import_calls == 1 && resumed.direct_calls == 0,
+                      std::string("a save state at the import resumes to the interpreter's stop: ") +
+                          kModes[m].name);
+        test::require(resumed.states.back() == first.states.back(),
+                      std::string("the resumed run ends in the same context state: ") + kModes[m].name);
+    }
+}
+#endif
 
 #if NWIIU_CHAIN_BATCH
 struct FaultRun {
@@ -1072,6 +1238,65 @@ void test_indirect_target_unit() {
 }
 #endif
 
+#if NWIIU_CHAIN_LEANCHAIN
+}  // namespace
+#include "runtime/pinned_args.h"
+namespace {
+// nxleafblk --lean-chain: pin::indirect_lean / chain_lean against pin::indirect_target / chain_ok on a hand-built
+// table, every budget around the fit, with and without the patch bracket, inside and outside it.
+NWII_PIN_CC void lean_unit_block(NWII_PIN_TYPES) {}
+void test_lean_chain_unit() {
+    using nwii::runtime::ChainSlot;
+    namespace pin = nwii::runtime::pin;
+    std::vector<ChainSlot> page(0x4000), empty(0x4000);
+    page[0x10 >> 2] = {4, &indirect_unit_thunk, reinterpret_cast<nwii::runtime::ChainThunk>(&lean_unit_block)};
+    page[0x20 >> 2] = {1, &indirect_unit_thunk, nullptr};  // hook patch
+    std::vector<const ChainSlot*> directory(0x10000, empty.data());
+    directory[0x0200] = page.data();
+    CPUContext cpu;
+    const auto saved_gate = nwii::runtime::g_chain_gate;
+    const bool saved_pinned = pin::g_table_pinned;
+    pin::g_table_pinned = true;
+    size_t checks = 0;
+    for (const uint32_t pc : {0x02000010u, 0x02000014u, 0x02000020u, 0x02000012u, 0x03000010u}) {
+        for (int bracket = 0; bracket < 3; ++bracket) {
+            // 0: no patches; 1: bracket elsewhere; 2: bracket over the block at 0x02000010
+            nwii::runtime::g_chain_gate.lo = bracket == 0 ? 0xFFFFFFFFu : bracket == 1 ? 0x02800000u : 0x02000018u;
+            nwii::runtime::g_chain_gate.hi = bracket == 0 ? 0u : bracket == 1 ? 0x02800010u : 0x0200001Cu;
+            for (int64_t left = 0; left < 12; ++left) {
+                const int64_t budget = left * 2 | (bracket != 0 ? 1 : 0);
+                cpu.pc = pc;
+                cpu.chain_pages = directory.data();
+                cpu.chain_pinned = nullptr;
+                test::require(pin::indirect_lean(cpu, budget) == nullptr, "lean: no pinned table, no tail");
+                cpu.chain_pinned = directory.data();
+                const auto lean = pin::indirect_lean(cpu, budget);
+                const auto old = pin::indirect_target(cpu, budget & ~int64_t{1});
+                // Outside the bracket (or none) the lean exit takes exactly the tails the old one took without
+                // the patch bit; inside it, none.
+                const bool inside = bracket == 2 && pc == 0x02000010u;
+                test::require(lean == (inside ? nullptr : old), "lean indirect == indirect_target outside the bracket");
+                if (pc == 0x02000010u && !inside && left >= 4)
+                    test::require(lean == &lean_unit_block, "lean indirect: the fitting block");
+                for (const uint32_t n : {1u, 4u, 6u}) {
+                    const bool chain_old = pin::chain_ok(budget, pc, n);
+                    const bool chain_new = pin::chain_lean(budget, pc, n);
+                    const bool overlaps = bracket != 0 &&
+                                          !(uint64_t{pc} + uint64_t{n} * 4 <= nwii::runtime::g_chain_gate.lo ||
+                                            pc > nwii::runtime::g_chain_gate.hi);
+                    // chain_lean refuses only where the old edge would have searched the patch list.
+                    test::require(chain_new == (overlaps ? false : chain_old), "chain_lean == chain_ok outside the bracket");
+                    ++checks;
+                }
+            }
+        }
+    }
+    nwii::runtime::g_chain_gate = saved_gate;
+    pin::g_table_pinned = saved_pinned;
+    std::printf("lean chain unit: %zu edge checks\n", checks);
+}
+#endif
+
 void test_counted_copy_generation() {
     const std::array<uint32_t, 3> words{0x8d5e0001, 0x9d430001, 0x4200fff8};
     nwiiu::recomp::NativeBlockOptions opt;
@@ -1182,6 +1407,12 @@ int main() {
     test_multiword();
     test_dispatch_accounting();
     test_tail_needs_executor_and_flag();
+#if NWIIU_CHAIN_LEANCHAIN
+    test_lean_chain_unit();
+#endif
+#if NWIIU_CHAIN_DIMPORT
+    test_savestate_mid_import();
+#endif
     std::puts("chain_pinned_test ok");
     return 0;
 #endif

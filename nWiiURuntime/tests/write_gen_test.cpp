@@ -81,6 +81,30 @@ void test_map_basic() {
     test::require(!m.usable(), "worn-out clock disables reuse");
 }
 
+void test_map_clock_never_wraps() {
+    // A worn clock stays worn: without the stop at kLimit, 2^28 more bumps wrap the u32 clock,
+    // usable() turns true again and pages keep generations no new bump can raise (stale reuse).
+    wgen::Map m;
+    m.set_clock_for_test(wgen::Map::kLimit - 2);
+    const uint32_t g1 = m.bump(0x10001000, 4, wgen::kSrcDcFlush);
+    test::require(g1 == wgen::Map::kLimit - 1 && m.usable(), "last usable generation");
+    for (int i = 0; i < 1000; ++i) {
+        const uint32_t g = (i & 1) ? m.bump_all(wgen::kSrcGx2InvalAll) : m.bump(0x10001000, 4, wgen::kSrcDcFlush);
+        test::require(g == wgen::Map::kLimit, "bumps past the limit return the limit");
+    }
+    test::require(m.now() == wgen::Map::kLimit && !m.usable(), "clock stops at the limit");
+    test::require(m.range_gen(0x10001000, 4) >= wgen::Map::kLimit, "pages hold the worn generation");
+    // concurrent bumps at the limit stay worn
+    wgen::Map c;
+    c.set_clock_for_test(wgen::Map::kLimit - 100);
+    std::vector<std::thread> ts;
+    for (int t = 0; t < 4; ++t)
+        ts.emplace_back([&c] { for (int i = 0; i < 50000; ++i) c.bump(0x10003000, 4, wgen::kSrcDcFlush); });
+    for (auto& t : ts) t.join();
+    test::require(!c.usable() && c.now() >= wgen::Map::kLimit && c.now() < wgen::Map::kLimit + 64,
+                  "concurrent bumps cannot push a worn clock toward the wrap");
+}
+
 void test_map_concurrent() {
     // concurrent bumps and readers: a page generation never goes backwards
     // and every reader sees a value <= the clock (TSan-clean: atomics only)
@@ -207,6 +231,76 @@ void test_store_drain_and_idle() {
     test::require(store.mapped() == 1, "a key used this frame stays mapped");
     for (uint32_t f = 0; f < wgen::Store::kIdleFrames; ++f) store.end_frame(30);
     test::require(store.mapped() == 0, "unused keys unmapped");
+}
+
+// nximport NWIIU_NX_GEN_SHIFT: in-place (backward-shift) deletion against the
+// rebuilding table. Random gets over a small, collision-heavy key set with
+// generation moves, faulting copies, drains and idle sweeps (small table: many
+// wrapped clusters). After every step: same hit / miss / bad, same served
+// bytes, same mapped count and stats, and every key reachable (no broken probe
+// chain). Offsets may differ (retire order follows slot order).
+void test_store_shift_erase() {
+    std::vector<uint8_t> guest(1 << 18);
+    for (size_t i = 0; i < guest.size(); ++i) guest[i] = static_cast<uint8_t>(i * 13 + (i >> 9));
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    const auto next = [&] {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    size_t steps = 0, sweeps = 0, erased_mid = 0;
+    for (int round = 0; round < 12; ++round) {
+        std::vector<uint8_t> sa(96 * 1024), sb(96 * 1024);
+        wgen::Store rebuild(sa.data(), sa.size(), 0, 64), shift(sb.data(), sb.size(), 0, 64);
+        shift.set_shift_erase(true);
+        std::vector<uint32_t> gens(48, 1);
+        uint64_t ticket = 1, completed = 0;
+        for (int i = 0; i < 3000; ++i, ++steps) {
+            const uint64_t r = next();
+            const uint32_t k = static_cast<uint32_t>(r % gens.size());
+            if ((r >> 8) % 23 == 0) {
+                completed = ticket - (r >> 16) % 4;
+                rebuild.end_frame(completed);
+                shift.end_frame(completed);
+                ++sweeps;
+            } else if ((r >> 8) % 11 == 0) {
+                ++gens[k];
+                guest[k * 0x1000 + 5] ^= 0x5A;
+            } else {
+                const uint32_t addr = 0x10000000 + k * 0x1000;
+                const uint32_t size = 200u << ((r >> 20) % 4);
+                const bool fault = (r >> 24) % 29 == 0;
+                const bool verify = (r >> 28) % 5 == 0;
+                const auto copy = [&](uint8_t* d) {
+                    if (fault) throw std::runtime_error("fault");
+                    std::memcpy(d, guest.data() + k * 0x1000, size);
+                };
+                bool h1 = false, b1 = false, h2 = false, b2 = false;
+                const uint64_t o1 = rebuild.get(addr, size, gens[k], ticket, completed, verify, copy, &h1, &b1);
+                const uint64_t o2 = shift.get(addr, size, gens[k], ticket, completed, verify, copy, &h2, &b2);
+                ++ticket;
+                test::require((o1 == wgen::Store::kMiss) == (o2 == wgen::Store::kMiss) && h1 == h2 && b1 == b2,
+                              "shift erase: same hit / miss / bad as the rebuilding table");
+                if (o1 != wgen::Store::kMiss)
+                    test::require(std::memcmp(rebuild.bytes_at(o1), shift.bytes_at(o2), size) == 0,
+                                  "shift erase: same served bytes");
+                if (fault) ++erased_mid;
+            }
+            test::require(rebuild.mapped() == shift.mapped() && rebuild.draining() == shift.draining() &&
+                              shift.table_consistent() && rebuild.table_consistent(),
+                          "shift erase: same mapped keys, every key reachable");
+            const auto& x = rebuild.stats();
+            const auto& y = shift.stats();
+            test::require(x.hits == y.hits && x.fills == y.fills && x.misses == y.misses && x.faults == y.faults &&
+                              x.refills == y.refills && x.resets == y.resets && x.bad == y.bad,
+                          "shift erase: same stats");
+        }
+    }
+    test::require(sweeps > 100 && erased_mid > 50, "shift erase: sweeps and mid-frame erases exercised");
+    test::require(wgen::parse(nullptr, nullptr, nullptr, nullptr, nullptr).shift_erase == false,
+                  "NWIIU_NX_GEN_SHIFT default off");
+    std::printf("write_gen shift erase: %zu steps, %zu sweeps, %zu faulting fills\n", steps, sweeps, erased_mid);
 }
 
 // The render thread reads block bytes through its SnapView exactly like
@@ -377,10 +471,12 @@ void test_snapshot_equivalence() {
 int main() {
     test_parse();
     test_map_basic();
+    test_map_clock_never_wraps();
     test_map_concurrent();
     test_store_rules();
     test_store_verify();
     test_store_drain_and_idle();
+    test_store_shift_erase();
     test_store_through_snapview();
     test_sig_memo_and_gen_signature();
     test_texture_gen_validation();

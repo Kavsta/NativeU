@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "runtime/block_chain_env.h"
 #include "runtime/env_profile.h"
 #include "runtime/env_parse.h"
@@ -6,7 +7,10 @@
 #include "runtime/msl_convert.h"
 #include "test_support.h"
 
+#include "runtime/frame_target.h"
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 
 #include <filesystem>
@@ -910,6 +914,49 @@ void test_yoshi_fast_profile() {
         test::require(has(*vars, "NWIIU_VSYNC_GRACE_US", "4000") && has(*vars, "NWIIU_VSYNC_GRACE_INTERVAL", "1"),
                       "yoshi profiles: 4 ms vsync grace at swap interval 1 only");
     }
+    // macdirect: yoshi-direct = yoshi-fast + the two direct words; yoshi-fast itself does not carry them.
+    const auto direct = title_profile_vars("yoshi-direct", path.c_str());
+    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 2, "yoshi-direct parses");
+    for (const auto& [k, v] : fast.vars)
+        test::require(has(direct.vars, k.c_str(), v.c_str()), "yoshi-direct keeps every yoshi-fast row: " + k);
+    test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
+                      !has(fast.vars, "NWIIU_UNIFORM_DIRECT", "1") && !has(fast.vars, "NWIIU_MTL_DRAW_DIRECT", "1"),
+                  "yoshi-direct adds UNIFORM_DIRECT + MTL_DRAW_DIRECT");
+    // macbest: the Mac play card (shared runtime words of the Switch card) + grid recovery, in yoshi-fast only.
+    const auto card = title_profile_vars("yoshi-mac-card", path.c_str());
+    test::require(card.found && card.error.empty() && card.vars.size() >= 40, "yoshi-mac-card parses");
+    for (const auto& [k, v] : card.vars) {
+        test::require(has(fast.vars, k.c_str(), v.c_str()), "yoshi-fast carries the Mac card row: " + k);
+        // the correctness set is not touched by the card (the card is speed only)
+        for (const auto& [pk, pv] : plain.vars)
+            test::require(pk != k || k == "NWIIU_GX2_LEAN", "Mac card row overrides a yoshi correctness row: " + k);
+    }
+    test::require(has(fast.vars, "NWIIU_VSYNC_GRACE_RECOVER_US", "1000") && has(fast.vars, "NWIIU_GATE_HANDOFF", "1") &&
+                      has(fast.vars, "NWIIU_SYNC_DIRECT", "1") && has(fast.vars, "NWIIU_GX2_LEAN", "import") &&
+                      has(fast.vars, "NWIIU_MAC_THREAD_RT", "rt"),
+                  "yoshi-fast: Mac card (gate hand-off, sync direct, lean import) + vsync grid recovery + Mac frame-thread RT");
+    // macshgen: the verified fragment-shader inline list (msl_shgen), list mode only (never "all": unseen shaders unverified)
+    {
+        std::string list;
+        for (const auto& [k, v] : fast.vars) if (k == "NWIIU_MSL_FRAG_INLINE_LIST") list = v;
+        test::require(has(fast.vars, "NWIIU_MSL_FRAG_INLINE", "1") && std::count(list.begin(), list.end(), ',') >= 84 &&
+                          list.find('/') == std::string::npos &&
+                          list.find("f9fdb16ef3ebc5a4") != std::string::npos,  // macs7400: s7400 main-pass shader
+                      "yoshi-fast: NWIIU_MSL_FRAG_INLINE=1 with the inline verified hash list");
+    }
+    // macvtx: vertex-stage inline, list mode only, never "all"
+    {
+        std::string vlist;
+        for (const auto& [k2, v] : fast.vars) if (k2 == "NWIIU_MSL_VERT_INLINE_LIST") vlist = v;
+        test::require(has(fast.vars, "NWIIU_MSL_VERT_INLINE", "1") && std::count(vlist.begin(), vlist.end(), ',') >= 20 &&
+                          vlist.find('/') == std::string::npos,
+                      "yoshi-fast: NWIIU_MSL_VERT_INLINE=1 with the verified vertex hash list");
+    }
+    // Measured losses on the Mac stay out (macbench / macbest): extra guest cores, the resolve helper.
+    test::require(!has(fast.vars, "NWIIU_GUEST_CORES", "2") && !has(fast.vars, "NWIIU_GUEST_CORES", "3") &&
+                      !has(fast.vars, "NWIIU_RESOLVE_AHEAD", "1") && !has(fast.vars, "NWIIU_NX_RESOLVE_AHEAD", "1"),
+                  "yoshi-fast: no guest cores 2/3, no resolve helper (Mac losses)");
+    test::require(!has(plain.vars, "NWIIU_VSYNC_GRACE_RECOVER_US", "1000"), "yoshi (correctness set) has no Mac card rows");
 }
 
 // nxspeed: yoshi-nx (Switch) = yoshi-fast minus the Metal-only / key-changing rows, with the Switch memory and
@@ -923,6 +970,7 @@ void test_yoshi_nx_profile() {
     test::require(nx.found && nx.error.empty(), "yoshi-nx parses");
     for (const auto& [k, v] : plain.vars) {
         if (k == "NWIIU_AUDIO_WALL_CLOCK") continue;  // nxbest3: the one Switch exception, checked below
+        if (k == "NWIIU_AUDIO_CUSHION_MS") continue;  // nxaudiofix: Switch exception, checked below
         test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps every yoshi row: " + k);
     }
     // nxbest3: swap-clock audio (wall clock = 91 AX callbacks per slow Switch frame) and no guest scan-buffer copy
@@ -933,10 +981,13 @@ void test_yoshi_nx_profile() {
     // the speed rows of yoshi-fast carry over unless the Switch profile names them
     static const char* const kSwitchRows[] = {"NWIIU_SHADER_OPTIMIZE", "NWIIU_MSL_SCALAR_REGS",
         "NWIIU_METAL_PARALLEL_STAGES", "NWIIU_RENDER_THREAD_RING", "NWIIU_TEX_PRELOAD_THREADS", "NWIIU_SCAN_SKIP_DRC",
-        "NWIIU_AUDIO_WALL_CLOCK"};
+        "NWIIU_AUDIO_WALL_CLOCK", "NWIIU_AUDIO_CUSHION_MS"};
+    // macbest: the Mac card rows (yoshi-mac-card) reach the Switch through its own env.txt card, not this profile.
+    const auto mac_card = title_profile_vars("yoshi-mac-card", path.c_str());
     for (const auto& [k, v] : fast.vars) {
         bool switch_row = false;
         for (const char* r : kSwitchRows) switch_row = switch_row || k == r;
+        for (const auto& [ck, cv] : mac_card.vars) switch_row = switch_row || k == ck;
         if (!switch_row) test::require(has(nx.vars, k.c_str(), v.c_str()), "yoshi-nx keeps yoshi-fast row: " + k);
     }
     test::require(has(nx.vars, "NWIIU_SHADER_OPTIMIZE", "0") && has(nx.vars, "NWIIU_MSL_SCALAR_REGS", "0"),
@@ -948,6 +999,12 @@ void test_yoshi_nx_profile() {
                       has(nx.vars, "NWIIU_GPU_BATCH", "2") && has(nx.vars, "NWIIU_SCAN_SKIP_DRC", "1"),
                   "yoshi-nx: chained runner rows, batched GPU submits, no GamePad readback");
     test::require(has(nx.vars, "NWIIU_SWAP_PACE", "1"), "yoshi-nx is paced");
+    // nxaudiofix (12-26): the Mac's 60 ms cushion (wp12 Meter) dropped every put above 240 ms queued; device-paced
+    // DIRECT targets 160-800 ms, so on HW ~half the produced AX frames were thrown away in 3 ms slices ("too fast").
+    bool cushion = false;
+    for (const auto& [k, v] : nx.vars)
+        if (k == "NWIIU_AUDIO_CUSHION_MS" && v != "0") cushion = true;
+    test::require(!cushion, "yoshi-nx: no audio cushion (the device clock owns the queue)");
 }
 
 // pmnx: color-splash-nx (Switch) = color-splash-fast + the shared speed sets, minus the Metal-only / optimiser
@@ -987,7 +1044,7 @@ void test_no_shipped_unpaced_profile() {
             test::require(!(k == "NWIIU_SWAP_PACE" && v != "1"), where + ": shipped profile is paced");
         }
     };
-    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded"}) {
+    for (const char* name : {"color-splash", "color-splash-fast", "nativeu-fast", "nativeu-threaded", "bringup-fast"}) {
         check(builtin_profile_vars(name), std::string("built-in ") + name);
     }
     size_t files = 0;
@@ -1013,6 +1070,107 @@ void test_no_shipped_unpaced_profile() {
     // Synthetic: the check itself trips on both forms.
     const auto bad = parse_title_profile("[env_profile.x]\nNWIIU_SWAP_PACE = \"0\"\n", "x");
     test::require(bad.error.empty() && has(bad.vars, "NWIIU_SWAP_PACE", "0"), "synthetic unpaced row parses");
+}
+
+// 2026-12-21 bringup-fast: the template a new Wii U title starts from.
+void test_bringup_fast_template() {
+    test::require(is_builtin("bringup-fast") && !builtin_profile_vars("bringup-fast").empty(),
+                  "bringup-fast is built in");
+    const auto v = builtin_profile_vars("bringup-fast");
+    for (size_t i = 0; i < v.size(); ++i) {
+        for (size_t j = i + 1; j < v.size(); ++j) {
+            test::require(v[i].first != v[j].first, "bringup-fast: each variable once: " + v[i].first);
+        }
+    }
+    // Superset of both shared speed sets (the threaded set replaces a shared row of the same name).
+    for (const char* set : {"nativeu-fast", "nativeu-threaded"}) {
+        const auto s = builtin_profile_vars(set);
+        const auto thr = builtin_profile_vars("nativeu-threaded");
+        for (const auto& [k, val] : s) {
+            const bool by_threaded = std::string(set) == "nativeu-fast" && [&] {
+                for (const auto& [tk, tv] : thr) if (tk == k) return true;
+                return false;
+            }();
+            test::require(by_threaded || has(v, k.c_str(), val.c_str()),
+                          std::string("bringup-fast carries ") + set + " row " + k);
+        }
+    }
+    test::require(has(v, "NWIIU_SWAP_PACE", "1") && has(v, "NWIIU_FPS_CAP", "60") &&
+                      has(v, "NWIIU_SHADER_OPTIMIZE", "1") && has(v, "NWIIU_RENDER_THREAD", "1") &&
+                      has(v, "NWIIU_DL_COPY_REPLAY", "1") && has(v, "NWIIU_CONTEXT_REGS", "2") &&
+                      has(v, "NWIIU_INSTANCE_FETCH", "1") && has(v, "NWIIU_INSTANCING", "1") &&
+                      has(v, "NWIIU_VTX_RANGE", "1") && has(v, "NWIIU_SHADER_ASYNC", "1"),
+                  "bringup-fast: pacing, speed sets, copied lists, context regs, instancing, async builds");
+    // No harvest/diag rows in a template: unpaced, dumps, flight recorder and stats are per run.
+    for (const auto& [k, val] : v) {
+        test::require(k.find("HARVEST") == std::string::npos && k.find("DUMP") == std::string::npos &&
+                          k.find("STATS") == std::string::npos && k.find("TRACE") == std::string::npos &&
+                          k.find("FRAME_TIMES") == std::string::npos,
+                      "bringup-fast carries no diagnostic row: " + k);
+    }
+    // Evidence: every correctness row is generic by design or on in >= 2 validated titles, and the claim
+    // matches the checked-in title profiles (w = wwhd, t = tphd, p = color-splash, y = yoshi).
+    struct Title { char id; const char* file; const char* profile; };
+    std::map<char, Vars> title_vars;
+    title_vars['p'] = builtin_profile_vars("color-splash");
+    for (const Title& t : {Title{'w', "wwhd-eu-v0.toml", "wwhd"}, Title{'t', "tphd-eu-v81.toml", "tphd"},
+                           Title{'y', "yoshi-eu-v16.toml", "yoshi"}}) {
+        if (!title_config_present(t.file)) continue;
+        const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/" + t.file;
+        const auto r = title_profile_vars(t.profile, path.c_str());
+        test::require(r.found && r.error.empty(), std::string("title profile parses: ") + t.profile);
+        title_vars[t.id] = r.vars;
+    }
+    // Documented value deviations: the title's own value differs but is subsumed by the template value
+    // (TPHD CONTEXT_REGS=1 is the register shadow without render-target bindings =2 adds; TPHD POLY_OFFSET=2).
+    const auto deviates_ok = [](char id, const std::string& k) {
+        return id == 't' && (k == "NWIIU_CONTEXT_REGS" || k == "NWIIU_POLY_OFFSET");
+    };
+    std::map<char, int> missing;
+    for (const auto& row : bringup_fast_rows()) {
+        const std::string claim = row.titles;
+        const bool generic = claim.find('g') != std::string::npos;
+        size_t validated = 0;
+        for (const char id : claim) {
+            if (id == 'g') continue;
+            ++validated;
+            const auto it = title_vars.find(id);
+            if (it == title_vars.end()) continue;  // title config not in this checkout
+            test::require(has(it->second, row.name, row.value) || deviates_ok(id, row.name),
+                          std::string("bringup-fast row ") + row.name + " claims title " + id +
+                              " but its profile lacks it");
+        }
+        test::require(generic || validated >= 2,
+                      std::string("bringup-fast row ") + row.name + ": on in >= 2 titles or generic by design");
+        // Deviation report: titles NOT in the claim that lack the row (documented in docs/bringup.md).
+        for (const auto& [id, vars] : title_vars) {
+            if (claim.find(id) == std::string::npos && !has(vars, row.name, row.value)) ++missing[id];
+        }
+    }
+    for (const auto& [id, n] : missing) {
+        std::printf("bringup-fast: title %c does not set %d template row(s) (documented deviations)\n", id, n);
+    }
+    // The template title config resolves to exactly the built-in plus nothing, and names the chained flavour.
+    if (title_config_present("_template-bringup.toml")) {
+        const std::string path = std::string(NWIIU_CONFIGS_DIR) + "/_template-bringup.toml";
+        const auto tpl = title_profile_vars("template", path.c_str());
+        test::require(tpl.found && tpl.error.empty() && tpl.vars == v,
+                      "template title resolves to bringup-fast");
+        std::ifstream in(path);
+        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        test::require(text.find("chain_blocks     = true") != std::string::npos &&
+                          text.find("batch_accounting = true") != std::string::npos &&
+                          text.find("lean_guard       = true") != std::string::npos,
+                      "template title config uses the chained generator flavour");
+    }
+    // Title rows win over the template; comma form.
+    const auto o = parse_title_profile(
+        "[env_profile.x]\nbase = \"bringup-fast\"\nNWIIU_FPS_CAP = \"30\"\nNWIIU_CUBE = \"0\"\n", "x");
+    test::require(o.error.empty() && has(o.vars, "NWIIU_FPS_CAP", "30") && has(o.vars, "NWIIU_CUBE", "0") &&
+                      has(o.vars, "NWIIU_SHADER_OPTIMIZE", "1"),
+                  "a title's own rows win over bringup-fast");
+    const auto d = parse_title_profile("[env_profile.bringup-fast]\nNWIIU_A = \"1\"\n", "bringup-fast");
+    test::require(!d.error.empty(), "a config may not shadow the built-in bringup-fast");
 }
 
 // The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
@@ -1247,6 +1405,68 @@ void test_tphd() {
     test::require(tphd_vars("tphd-fast").empty(), "no tphd-fast yet");
 }
 
+// nxcadence: the yoshi title's 20-fps frame-mode row pins the same words as its 30 row.
+void test_yoshi_frame_pin_rows() {
+    if (!title_config_present("yoshi-eu-v16.toml")) return;
+    const auto path = (std::filesystem::path(NWIIU_CONFIGS_DIR) / "yoshi-eu-v16.toml").string();
+    const auto r = nwii::runtime::envprofile::title_profile_vars("yoshi-nx", path.c_str());
+    std::string row30, row20;
+    for (const auto& [k, v] : r.vars) {
+        if (k == "NWIIU_FRAME_PIN_30") row30 = v;
+        if (k == "NWIIU_FRAME_PIN_20") row20 = v;
+    }
+    const auto a = nwii::runtime::frametarget::parse_pin(row30);
+    const auto b = nwii::runtime::frametarget::parse_pin(row20);
+    test::require(a.size() == b.size(), "yoshi 20 row: same word count");
+    for (size_t i = 0; i < a.size(); ++i)
+        test::require(a[i].address == b[i].address && a[i].old_value == b[i].old_value &&
+                          a[i].new_value != b[i].new_value,
+                      "yoshi 20 row: same 60-fps values, own 20 values");
+}
+
+// nxbounce: the launch gimmicks' literal 1/60 constants follow the frame mode with the game's own 1/fps word, in both
+// rows (otherwise the 1-2 leaves launch Yoshi at half speed under the 30 pin).
+void test_yoshi_frame_pin_gimmick_literals() {
+    if (!title_config_present("yoshi-eu-v16.toml")) return;
+    const auto path = (std::filesystem::path(NWIIU_CONFIGS_DIR) / "yoshi-eu-v16.toml").string();
+    const auto r = nwii::runtime::envprofile::title_profile_vars("yoshi-nx", path.c_str());
+    for (const char* key : {"NWIIU_FRAME_PIN_30", "NWIIU_FRAME_PIN_20"}) {
+        std::string row;
+        for (const auto& [k, v] : r.vars)
+            if (k == key) row = v;
+        const auto words = nwii::runtime::frametarget::parse_pin(row);
+        uint32_t inv_fps_new = 0;
+        for (const auto& w : words)
+            if (w.address == 0x1026FC28u) inv_fps_new = w.new_value;
+        test::require(inv_fps_new != 0, "yoshi pin row has the game's 1/fps word");
+        for (uint32_t lit : {0x101EF910u, 0x101E6478u, 0x101EAADCu}) {
+            bool found = false;
+            for (const auto& w : words)
+                if (w.address == lit) {
+                    found = true;
+                    test::require(w.old_value == 0x3C888889u && w.new_value == inv_fps_new,
+                                  "gimmick 1/60 literal pins to the row's 1/fps");
+                }
+            test::require(found, "gimmick 1/60 literal present in the pin row");
+        }
+        // nxbounce2: BLOW_START_*_SPD_Y launch speeds in an extra group at the measured apex-matching factor
+        // (30 row x1.6, 20 row x2.125)
+        const float k = std::string(key) == "NWIIU_FRAME_PIN_30" ? 1.6f : 2.125f;
+        for (uint32_t blow : {0x102B7138u, 0x102B7140u}) {
+            bool found = false;
+            for (const auto& w : words)
+                if (w.address == blow) {
+                    found = true;
+                    float o, n;
+                    std::memcpy(&o, &w.old_value, 4);
+                    std::memcpy(&n, &w.new_value, 4);
+                    test::require(w.group >= 1 && std::fabs(n - o * k) < 1e-3f, "BLOW_START word: extra group, measured factor");
+                }
+            test::require(found, "BLOW_START word present in the pin row");
+        }
+    }
+}
+
 int main() {
     // wiiusplit: the WWHD profiles are rows of configs/wwhd-eu-v0.toml now; every
     // profile_vars("wwhd*") below reads them through the title config.
@@ -1275,9 +1495,12 @@ int main() {
     test_dl_arena_fast_row();
     test_unknown_and_empty();
     test_shared_fast_profiles();
+    test_yoshi_frame_pin_rows();
+    test_yoshi_frame_pin_gimmick_literals();
     test_yoshi_fast_profile();
     test_yoshi_nx_profile();
     test_color_splash_nx_profile();
+    test_bringup_fast_template();
     test_no_shipped_unpaced_profile();
     test_color_splash();
     test_wwhd();

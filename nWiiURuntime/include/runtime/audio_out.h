@@ -45,6 +45,12 @@ inline uint32_t parse_cushion_ms(const char* value) {
     return static_cast<uint32_t>(std::min<unsigned long>(ms, 500));
 }
 
+// nxaudiofix (12-26): device-paced production (NWIIU_AUDIO_DEVICE_CLOCK=1, runtime/audio_pace.h) sizes the queue
+// itself (DIRECT: 160-800 ms). The cushion's hard ceiling (4x cushion + one put) would then drop most puts once the
+// queue passes 240 ms (cushion 60), so audio was made at up to 2.3x real time and thrown away in 3 ms slices: the
+// Switch "too fast / stuttery" sound. The cushion only applies without the device clock.
+inline uint32_t effective_cushion_ms(uint32_t cushion_ms, bool device_clock) { return device_clock ? 0 : cushion_ms; }
+
 struct PutPlan {
     uint32_t pad_bytes = 0;   // silence to put before the data
     bool drop = false;        // skip this put (hard ceiling)

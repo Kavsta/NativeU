@@ -9,6 +9,8 @@
 //    overwritten list and the page clears); a copy of a whole list marks the destination's pages.
 // 4. Fast mutex: lock / recursive lock / unlock sequences give the gated handler's guest words; contended, hand-off,
 //    unknown (lazy init) and misaligned mutexes decline untouched.
+// 6. pmcs25 one fast path per import: with NWIIU_NX_MEM_UNGATED on, memcpy takes the nx word's ungated path and
+//    never the HOT_IMPORT fast handler (bytes identical); with it off the fast handler takes it.
 // 5. Programs on three Cafe cores (argv[1] = NWIIU_GUEST_CORES 1/2/3), native blocks on the lean import path:
 //    locked non-atomic counter increments + an 8-byte memcpy per iteration + a yield poller (YieldPark) on the same
 //    fast mutex; counts exact with the word off and on, and the fast paths taken when on.
@@ -19,6 +21,7 @@
 #include "runtime/gx2_lean.h"
 #include "runtime/hot_imports.h"
 #include "runtime/lean_import.h"
+#include "runtime/mem_ungated.h"
 #include "runtime/machine.h"
 #include "runtime/task_wait.h"
 #include "runtime/yield_park.h"
@@ -301,6 +304,8 @@ void ops_block(CPUContext& cpu, GuestMemory& m) {
     cpu.lr = kOpsBase + 4 * (step + 1);
     cpu.pc = g_ops[step].import;
 }
+// MEM_UNGATED copies of the last run_ops, sampled like the fast-call count: the counters are per host thread.
+uint64_t g_ungated_run = 0;
 uint64_t run_ops(Machine& machine, ExecutionImage& image) {
     image.memory.map(kOpsBase, 0x1000, {true, false, true});
     image.imports.emplace(kOpsDone, ImportTarget{"test", "OpsDone"});
@@ -309,8 +314,11 @@ uint64_t run_ops(Machine& machine, ExecutionImage& image) {
     for (uint32_t i = 0; i <= g_ops.size(); ++i) ex.register_native(kOpsBase + 4 * i, 1, ops_block);
     uint64_t fast = 0;
     const uint64_t fast_before = hot::fast_calls();
+    g_ungated_run = 0;
+    const uint64_t ungated_before = nwii::runtime::mem_ungated_calls();
     ex.register_hle(kOpsDone, [&](CPUContext&, GuestMemory&) {
         fast = hot::fast_calls() - fast_before;
+        g_ungated_run = nwii::runtime::mem_ungated_calls() - ungated_before;
         machine.block_current(kRw + 0x3800);
         return HleAction::reschedule;
     });
@@ -607,6 +615,42 @@ void test_programs() {
     test::require(off.fast == 0 && on.fast > expect, "fast paths taken only with the word on");
     test::require(on.polls > 0 && off.polls > 0, "the poller ran and saw the flag");
 }
+// ---- 6. pmcs25: one fast path per import (MEM_UNGATED wins over HOT_IMPORT=copy) ----
+void test_word_precedence() {
+    namespace mf = nwii::runtime::memfree;
+    nwii::runtime::set_lean_import_override(1);
+    nwii::runtime::gx2lean::set_mask_for_test(nwii::runtime::gx2lean::kImport);
+    hot::set_mask_for_test(hot::kAll);
+    const uint32_t copy = imp("memcpy");
+    for (const int word : {1, 0}) {
+        mf::set_override(word);
+        auto image = make_image(GmemMode::legacy);
+        image.imports.emplace(kOpsDone, ImportTarget{"test", "OpsDone"});
+        Machine m(image);
+        for (uint32_t i = 0; i < 16; ++i) image.memory.write8(kRw + i, static_cast<uint8_t>(0xA0 + i), 0);
+        g_ops = {{copy, {kRw + 0x800, kRw, 8}}, {copy, {kRw + 0x900, kRw + 8, 8}}};
+        const uint64_t fast = run_ops(m, image);
+        const uint64_t ungated = g_ungated_run;
+        bool bytes = true;
+        for (uint32_t i = 0; i < 8; ++i) {
+            bytes = bytes && image.memory.read8(kRw + 0x800 + i, 0) == 0xA0 + i &&
+                    image.memory.read8(kRw + 0x900 + i, 0) == 0xA8 + i;
+        }
+        test::require(bytes && g_r3.size() == 2 && g_r3[0] == kRw + 0x800 && g_r3[1] == kRw + 0x900,
+                      "copies done, r3 = destination");
+        if (word == 1) {
+            test::require(fast == 0 && ungated == 2,
+                          "MEM_UNGATED on: the nx word takes memcpy, HOT_IMPORT does not (fast=" +
+                              std::to_string(fast) + " ungated=" + std::to_string(ungated) + ")");
+        } else {
+            test::require(fast == 2 && ungated == 0,
+                          "MEM_UNGATED off: HOT_IMPORT=copy takes memcpy (fast=" + std::to_string(fast) + ")");
+        }
+    }
+    mf::set_override(-1);
+    g_ops.clear();
+    std::printf("word precedence: MEM_UNGATED wins memcpy over HOT_IMPORT=copy\n");
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -627,6 +671,7 @@ int main(int argc, char** argv) {
     test_copy_write_gen(GmemMode::fast, "arena");
     test_display_lists();
     test_fast_mutex();
+    test_word_precedence();
     std::printf("hot_import_test mode %u: ok\n", g_mode);
     return 0;
 }

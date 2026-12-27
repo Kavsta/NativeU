@@ -38,6 +38,7 @@
 // This header holds the policy parts (env, eligibility, feed, worker pool,
 // budget, counters); the renderer holds the decode and GPU parts.
 
+#include "runtime/thread_cpu.h"
 #include "runtime/thread_role.h"
 #include <algorithm>
 #include <array>
@@ -255,6 +256,7 @@ private:
                 queue_.pop_front();
             }
             Result r = job();
+            ::nwii::runtime::thrcensus::beat();
             {
                 std::lock_guard lock(mutex_);
                 ready_.push_back(std::move(r));

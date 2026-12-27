@@ -3,6 +3,7 @@
 #include "runtime/submission_profile.h"
 #include "runtime/mp10_execution_profile.h"
 #include "runtime/env_cache.h"
+#include "runtime/window_title.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_bcn.h"
@@ -70,7 +71,7 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
+        window_ = SDL_CreateWindow(wintitle::base(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE")).c_str(), 1280, 720,
                                    SDL_WINDOW_RESIZABLE);
         if (window_ == nullptr) {
             SDL_Quit();
@@ -3922,10 +3923,9 @@ private:
         }
         const double seconds = (now - fps_last_) / 1000.0;
         const double fps = fps_frames_ / seconds;
-        char line[160];
-        std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
-                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
-                      fps > 0 ? 1000.0 / fps : 0.0, swap);
+        static const std::string base_title = wintitle::base(base_env);
+        const std::string line_str = wintitle::with_fps(base_title, fps, swap);
+        const char* line = line_str.c_str();
         if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
             SDL_SetWindowTitle(window_, line);
         }

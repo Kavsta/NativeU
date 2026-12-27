@@ -87,6 +87,62 @@ void test_readback() {
     const auto c = rs::crop_rows(wide, 6, 5, 5, 1);
     test::require(c.size() == 25 && c[4] == 9, "crop keeps the top-left guest area");
 }
+void test_render_scale() {
+    std::vector<Rule> r;
+    add_render_scale(r, nullptr);
+    add_render_scale(r, "1");
+    add_render_scale(r, "1.0");
+    add_render_scale(r, "0.6");
+    add_render_scale(r, "junk");
+    test::require(r.empty(), "off unless exactly 0.75 or 0.5");
+    add_render_scale(r, "0.75");
+    auto m = match(r, 1280, 720, 0x1A, Usage::color);
+    test::require(m.up == 3 && m.down == 4, "540p rule, colour");
+    test::require(match(r, 1280, 720, 0x816, Usage::color).down == 4 &&
+                      match(r, 1280, 720, -1, Usage::depth).down == 4,
+                  "any format, and the depth buffer");
+    test::require(!match(r, 854, 480, 0x1A, Usage::color).changed() &&
+                      !match(r, 640, 360, 0x816, Usage::color).changed() &&
+                      !match(r, 1024, 1024, 5, Usage::depth).changed(),
+                  "GamePad, half-size effects and shadow map untouched");
+    test::require(!match(parse_rules("1282x720:*:0.75"), 1282, 720, 1, Usage::color).changed(),
+                  "3/4 needs sizes divisible by 4");
+    r.clear();
+    add_render_scale(r, "0.5");
+    test::require(match(r, 1280, 720, 0x1A, Usage::color).down == 2, "360p rule");
+    r = parse_rules("1280x720:*:0.5");
+    add_render_scale(r, "0.75");
+    test::require(match(r, 1280, 720, 0x1A, Usage::color).down == 2, "NWIIU_RT_SCALE wins");
+    // copy / target extents and viewport at 3/4
+    test::require(rs::gpu_dim(1280, 3, 4) == 960 && rs::gpu_dim(720, 3, 4) == 540, "960x540");
+    const auto v = rs::scale_rect_f({0, 0, 1280, 720}, 3, 4);
+    test::require(v.w == 960 && v.h == 540, "full viewport");
+    test::require(rs::scale_scissor_f({0, 0, 1280, 720}, 3, 4) == rs::RectI{0, 0, 960, 540},
+                  "full scissor");
+    test::require(rs::scale_scissor_f({1, 3, 5, 7}, 3, 4) == rs::RectI{0, 2, 5, 6},
+                  "odd scissor edges widen");  // x .75..4.5 -> 0..5, y 2.25..7.5 -> 2..8
+}
+
+void test_resample() {
+    // 8x4 guest of 2-byte texels -> 6x3 -> back to 8x4
+    std::vector<uint8_t> g(8 * 4 * 2);
+    for (size_t i = 0; i < g.size(); ++i) g[i] = static_cast<uint8_t>(i);
+    const auto d = rs::resample_nearest(g.data(), 8, 4, 6, 3, 2);
+    test::require(d.size() == 6 * 3 * 2 && d[0] == g[0] && d[2] == g[2] && d[4] == g[4] &&
+                      d[6] == g[8] && d[12] == g[16],
+                  "3/4 point downsample");
+    const auto u = rs::resample_nearest(d.data(), 6, 3, 8, 4, 2);
+    test::require(u.size() == g.size() && u[0] == d[0] && u[14] == d[10], "expand to guest size");
+    // whole factors match the old expand
+    const std::vector<uint8_t> s{1, 2, 3, 4};
+    test::require(rs::resample_nearest(s.data(), 2, 2, 4, 4, 1) ==
+                      rs::upsample_nearest(s.data(), 2, 2, 1, 2),
+                  "2x equals upsample_nearest");
+    // odd guest sizes never read out of bounds
+    const std::vector<uint8_t> o(3 * 5, 9);
+    test::require(rs::resample_nearest(o.data(), 3, 5, 7, 11, 1) == std::vector<uint8_t>(77, 9),
+                  "odd sizes");
+}
 }  // namespace
 
 int main() {
@@ -94,5 +150,7 @@ int main() {
     test_match();
     test_geometry();
     test_readback();
+    test_render_scale();
+    test_resample();
     return 0;
 }

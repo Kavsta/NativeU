@@ -4,6 +4,10 @@
 #include <array>
 #include <atomic>
 #include "runtime/gx2_stream_out.h"
+#include "runtime/gx2_list_data.h"
+#include "runtime/rbr_profile.h"
+#include "runtime/dl_fastlane.h"  // nxcapdiet
+#include "runtime/draw_packet.h"
 #include "runtime/special_state.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
@@ -15,6 +19,8 @@
 #include "runtime/executor.h"
 #include "runtime/hot_imports.h"
 #include "runtime/gx2_sampler_value.h"
+#include "runtime/mem_ungated.h"
+#include "runtime/dl_same.h"  // yoshiwaits NWIIU_NX_DL_SAME
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -27,6 +33,7 @@
 #include <cstdlib>
 
 namespace nwii::runtime {
+namespace listxfer { struct Memo; }  // nxdlxfer (runtime/gx2_list_xfer.h)
 class CafeRuntime;
 class ExecutionImage;
 class GuestMemory;
@@ -162,6 +169,8 @@ public:
         else if (table_.use_count() > 1) table_ = std::make_shared<Table>(*table_);
         table_->at(slot) = value;
     }
+    // nxrbr0 state hash (gx2_state_regions.h): the bound copies; null = nothing ever bound.
+    const Table* table() const { return table_.get(); }
     // nustate (savestate.h).
     NWII_STATE_FIELDS(table_)
     bool operator==(const Gx2TextureBindings& other) const {
@@ -179,6 +188,9 @@ public:
     const Bank& vertex() const { return vertex_; }
     const Bank& pixel() const { return pixel_; }
     bool vertex_valid() const { return vertex_end_ != 0; }
+    // nxregspan: every word at or past these is zero.
+    uint32_t vertex_words() const { return vertex_end_ ? vertex_end_ - 1u : 0u; }
+    uint32_t pixel_words() const { return pixel_end_ ? pixel_end_ - 1u : 0u; }
     bool pixel_valid() const { return pixel_end_ != 0; }
     void set(bool vertex, GuestMemory& memory, uint32_t offset, uint32_t count,
              uint32_t data, uint32_t pc);
@@ -409,6 +421,8 @@ struct Gx2State {
 
 }  // namespace nwii::runtime
 #include "runtime/gx2_context_regs.h"  // tphdgfx: needs Gx2State (above)
+#include "runtime/rec_arena.h"  // nxrecalloc
+#include "runtime/gx2_stage.h"  // nxstage
 namespace nwii::runtime {
 
 enum class Gx2Event {
@@ -567,6 +581,11 @@ public:
     }
     uint32_t register_display_list_handler(std::string name,
                                            HleHandler handler);
+    // nxstage NWIIU_NX_GX2_STAGE (gx2_stage.h)
+    bool stage_active() const { return stage_mode_ != gx2stage::Mode::off; }
+    void stage_flush(uint32_t core);
+    void stage_mark(uint32_t core);
+    void stage_report();
     bool record_display_list_command(uint32_t command,
                                      const CPUContext& cpu);
     // Called only after a successful guest memory copy. A complete recorded
@@ -634,7 +653,9 @@ private:
         std::array<uint32_t, 8> gpr{};
         std::array<uint64_t, 8> fpr{};
         std::array<uint32_t, 5> stack{};
-        std::vector<uint8_t> data;
+        // nxrecalloc NWIIU_NX_GX2_REC_ARENA: allocated from the recording core's arena inside a recarena::Scope,
+        // from the heap otherwise (stateless allocator; same bytes and schema in save states).
+        std::vector<uint8_t, recarena::Alloc<uint8_t>> data;
         NWII_STATE_FIELDS(command, gpr, fpr, stack, data)
     };
     struct RecordedDisplayList {
@@ -672,6 +693,26 @@ private:
         std::vector<uint8_t> seg_run;
         bool seg_checked{};
         uint64_t seg_gen{};
+        // yoshiwaits NWIIU_NX_DL_SAME (not saved): the previous replay of this recording (dl_same.h).
+        dlsame::ListState dl_same;
+        // nxrbr0 profile counters (not saved): this recording's identity (0 = not named yet), whether its
+        // commands could be memoised at all (0 unknown, 1 yes, 2 no), and the bind state its last replay met.
+        uint64_t rec_id{};
+        // nxpktcache NWIIU_NX_PKT_STABLE=site (not saved): the packet identity of this address's list slot, kept
+        // over a re-recording at the same address and a guest copy onto an address that held a list (0 = not
+        // named yet). The renderer's slots compare their own inputs: an identity never decides a result.
+        uint64_t pkt_site{};
+        uint8_t xfer_static{};
+        bool xfer_seen{};
+        Gx2StateKey xfer_entry{};
+        // nxdlxfer NWIIU_NX_DL_XFER=1|verify (not saved): the list transfer memo of this recording
+        // (runtime/gx2_list_xfer.h) and whether it can have one (0 unknown, 1 yes, 2 no). Dies with the entry:
+        // a new recording replaces the whole entry, a guest copy / save-state load resets both.
+        std::shared_ptr<const listxfer::Memo> xfer_memo;
+        uint8_t xfer_ok{};
+        // nxrecarena2 NWIIU_NX_GX2_REC_ARENA (not saved): generation of this recording in the promotion FIFOs
+        // (0 = not queued: heap payloads, guest copy, save-state load).
+        uint64_t arena_gen{};
     };
     static constexpr uint8_t kSegOwn = 0, kSegBig = 1, kSegNested = 2;
     static constexpr uint32_t kSegMergeK = 8;      // own runs shorter than this join a neighbouring gated run
@@ -734,7 +775,10 @@ private:
     // Stream-out: plans the current draw's writes (gx2_stream_out.h) from the
     // bound vertex shader's MEM_STREAM writes and stream-out strides.
     void plan_stream_out(uint32_t count, uint32_t instances);
+    // nxrbr0 NWIIU_NX_DRAW_PACKET / DL_XFER=profile: per draw, under the caller's lock. Null = both off.
+    void rbr_draw() const;
     void notify(Gx2Event event) const {
+        if (rbr_ && event == Gx2Event::draw) rbr_draw();
         if (event_callback_ != nullptr) {
             if (event_dispatch_ && !async_render_) {
                 event_dispatch_([this, event] {
@@ -834,6 +878,10 @@ private:
     bool pacer_resolved_{};
     // nx30: NWIIU_NX_TARGET_FPS + NWIIU_FRAME_PIN_<fps> (runtime/frame_target.h). Off = one branch per swap.
     void frame_target_on_swap(GuestMemory& memory);
+    // nxcadence: once per completed flip (a blocked swap re-runs the handler, so not at entry).
+    void frame_target_on_flip(GuestMemory& memory);
+    void frame_target_apply(GuestMemory& memory);
+    bool cadence_setup(uint32_t n);
     uint32_t set_guest_swap_interval(uint32_t interval);
     int frame_target_state_{};  // 0 unresolved, 1 off, 2 on
     uint32_t frame_target_fps_{};
@@ -843,6 +891,18 @@ private:
     std::vector<frametarget::Word> frame_pin_;
     frametarget::Stats frame_pin_stats_{};
     frametarget::Pace frame_pace_{};
+    // nxcadence: rows for 30 / 20 / 15 fps (index N-2), the governor and its log window.
+    std::vector<frametarget::Word> cadence_rows_[3];
+    frametarget::KnownRows cadence_known_;
+    frametarget::Cadence cadence_;
+    frametarget::CadenceWindow cadence_window_;
+    int cadence_mode_{};
+    uint32_t cadence_row_n_{};  // interval whose row frame_pin_ holds
+    bool cadence_has15_{};
+    bool cadence_line_{};
+    double frame_step_s_{};  // game seconds per flip of the selected row (cadence)
+    int64_t cadence_wait_ns_{}, cadence_wait_seen_ns_{}, cadence_last_flip_ns_{};
+    uint64_t cadence_up_{}, cadence_down_{}, cadence_late_seen_{}, cadence_flips_{};
     int64_t frame_pace_t0_ns_{};
     uint64_t frame_pace_last_log_{};
     int64_t pace_stat_wall_{};
@@ -927,6 +987,12 @@ private:
     // (precomputed from the name; replaces per-command string compares).
     enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5, surface_pair_r3_r6, depth_pair_r3_r4, r4 };
     std::vector<PayloadArg> display_list_payload_arg_;
+    // nxpmlist NWIIU_NX_LIST_DATA=profile (runtime/gx2_list_data.h): command kind and write-back kind per command,
+    // set at registration; the last report's snapshot.
+    std::vector<uint8_t> display_list_ld_kind_;
+    std::vector<uint8_t> display_list_ld_wb_;
+    listdata::Snapshot listdata_last_{};
+    uint64_t listdata_last_swap_{};
     // gx2lean replay: one scratch context per nesting depth (replays nest
     // through GX2CallDisplayList), reset per command instead of rebuilt.
     std::vector<std::unique_ptr<CPUContext>> replay_scratch_;
@@ -955,9 +1021,47 @@ private:
         }
     };
     PerCoreLines<std::vector<RecordedDisplayListCommand>> recording_display_lists_;
+    // nxstage: per-core staging streams, their counters, the check-mode mark (old records already compared)
+    gx2stage::Mode stage_mode_{gx2stage::Mode::off};
+    PerCoreLines<gx2stage::Stream> stage_streams_;
+    PerCoreLines<gx2stage::Stats> stage_stats_;
+    PerCoreLines<size_t> stage_mark_;
+    gx2stage::Stats stage_prev_{};
+    uint64_t stage_prev_swap_{};
+    std::vector<gx2stage::Merge> display_list_stage_merge_;
     PerCoreLines<std::array<std::vector<RecordedDisplayListCommand>, 4>> recording_display_list_stack_;
+    // nxrecalloc NWIIU_NX_GX2_REC_ARENA: emptied command vectors of replaced / dropped recordings (capacity kept)
+    // and map nodes of dropped lists, so GX2EndDisplayList hands the recording buffer to the table, takes a grown
+    // one back and inserts a new list address without the heap. Touched exactly where the list table is touched
+    // (same lock: the GX2 lock with the GX2 gate, the big gate otherwise). Bounded; not saved.
+    static constexpr size_t kRecVecPool = 64;
+    static constexpr size_t kRecNodePool = 64;
+    std::vector<std::vector<RecordedDisplayListCommand>> rec_vec_pool_;
+    void rec_end_swap(std::vector<RecordedDisplayListCommand>& commands,
+                      std::vector<RecordedDisplayListCommand>& finished);
+    void rec_recycle(std::vector<RecordedDisplayListCommand>&& old);
     using RecordedLists = std::map<uint32_t, RecordedDisplayList>;
     RecordedLists recorded_display_lists_;
+    std::vector<RecordedLists::node_type> rec_node_pool_;  // nxrecalloc (see rec_vec_pool_)
+    RecordedDisplayList& rec_list_entry(uint32_t address);
+    // nxrecarena2: young / old promotion FIFOs (runtime/rec_arena.h pump), touched where the list table is.
+    recarena::AgeQueue rec_age_young_, rec_age_old_;
+    uint64_t rec_arena_gen_{};
+    void rec_age_stored(uint32_t address, RecordedDisplayList& entry);
+    // nxmemfree NWIIU_NX_MEM_UNGATED (mem_ungated.h): pages that may hold a recorded list, for ungated copies.
+    // Marked wherever a list enters the table; rebuilt from the table by retire + save-state load.
+    memfree::Publication list_pages_;
+    void mark_list_pages(uint32_t address, uint32_t size) {
+        if (auto* p = list_pages_.pages()) p->mark(address, size);
+    }
+    void rebuild_list_pages() {
+        if (auto* p = list_pages_.pages()) p->rebuild(recorded_display_lists_);
+    }
+public:
+    // tests: the page map (nullptr with the word off)
+    const memfree::ListPages* list_pages_for_test() const { return list_pages_.pages(); }
+    void rebuild_list_pages_for_test() { rebuild_list_pages(); }
+private:
     // Optional, producer-only lookup accelerator. The ordered map still owns
     // each list, including its payload and live barrier. Reassigning an existing
     // mapped value preserves its address. Erasure must go through erase_list.
@@ -987,7 +1091,18 @@ private:
             auto& slot = list_index_->slot(it->first);
             if (slot.address == it->first) slot = {};
         }
-        const uint32_t address = it->first;
+        const uint32_t address = it->first;  // pmstall: page map sync after the entry leaves the table
+        if (recarena::active() != 0 && rec_node_pool_.size() < kRecNodePool) {
+            // nxrecalloc: keep the node (and the commands buffer) for the next new list address
+            const auto next = std::next(it);
+            auto node = recorded_display_lists_.extract(it);
+            rec_recycle(std::move(node.mapped().commands));
+            node.mapped() = RecordedDisplayList{};
+            if (rec_node_pool_.capacity() < kRecNodePool) rec_node_pool_.reserve(kRecNodePool);
+            rec_node_pool_.push_back(std::move(node));
+            dl_page_sync(address);
+            return next;
+        }
         auto next = recorded_display_lists_.erase(it);
         dl_page_sync(address);
         return next;
@@ -1057,11 +1172,56 @@ private:
         uint64_t last_swap{};
         uint32_t logged{};
     } dl_memo_stats_;
+    dlsame::Stats dl_same_stats_;  // yoshiwaits NWIIU_NX_DL_SAME (counters only)
     std::vector<uint8_t> dl_memo_scratch_;
+    // nxdlxfer NWIIU_NX_DL_XFER=1|verify (default off; needs NWIIU_NX_DL_MEMO=1 or check).
+    enum : uint8_t { kXferOff = 0, kXferFast = 1, kXferVerify = 2 };
+    uint8_t xfer_mode_{kXferOff};
+    int64_t xfer_cap_bytes_{};
+    std::shared_ptr<std::atomic<int64_t>> xfer_bytes_;  // live memo memory
+    // per recordable handler (index = command - 1): kXferSkip setter (patched), kXferRun uniform registers /
+    // draws (run), kXferOther (list ineligible)
+    enum : uint8_t { kXferSkip = 0, kXferRun = 1, kXferOther = 2 };
+    std::vector<uint8_t> display_list_xfer_kind_;
+    std::vector<uint8_t> display_list_xfer_payload_only_;  // 1 = reads guest memory at r3 unless a payload is there
+    struct XferStats {
+        uint64_t lists{}, fast{}, built{}, fail_dep{}, fail_static{}, fail_cap{}, verified{}, moved{};
+        uint64_t skipped{}, ran{}, runs{};
+        uint64_t bad{};    // verify: predicted state != walked state (cumulative)
+        uint32_t logged{};
+        uint64_t last_swap{};
+    } xfer_stats_;
+    std::vector<uint8_t> xfer_pred_;  // verify: predicted state bytes (sizeof(Gx2State), spans only)
+    // nxcapdiet NWIIU_NX_DL_FASTLANE=profile (dl_fastlane.h; default off): what the list-call preamble does on an
+    // xfer fast hit, one call in dlfast_sample_mask_ + 1 timed with the raw tick; "dlfast:" every 300 swaps.
+    dlfast::Mode dlfast_mode_{dlfast::Mode::off};
+    dlfast::Profile dlfast_;
+    uint32_t dlfast_sample_mask_{63};
+    void dlfast_report();
+    bool xfer_list_ok(const RecordedDisplayList& list);
+    void xfer_report();
+    std::unique_ptr<RbrProfile> rbr_;                   // nxrbr0
+    mutable std::vector<uint8_t> rbr_scratch_;          // nxrbr0: bytes of the state hash
+    uint64_t rbr_last_swap_{};
+    // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify: publish the replayed command's site (drawpkt::t_site) for the
+    // renderer's packets. Recording ids come from one counter for both nxrbr0 and the packets (never reused).
+    bool site_on_{};
+    uint64_t next_rec_id_{1};
+    // nxpktcache NWIIU_NX_PKT_STABLE=site|1: sites by list slot (pkt_site), with counters for the pktsite line
+    bool pkt_stable_site_{};
+    uint64_t pkt_site_minted_{}, pkt_site_kept_rec_{}, pkt_site_kept_copy_{}, pkt_site_last_swap_{};
+    uint64_t pkt_rec_new_{}, pkt_rec_copy_{};  // recordings / copies seen (both modes)
+    void pkt_site_report();
+    bool query_suppress_{};                             // nxrbr0: conditional render is dropping draws
     void dl_memo_report();
+    void listdata_report();
     // nxL3: gx2gate kind per recordable handler (index = command - 1), for gate_big.
     std::vector<uint8_t> display_list_gate_kind_;
     bool list_needs_big_gate(const std::vector<RecordedDisplayListCommand>& commands);
+    // nxgx2cap OFFGATE: what GX2CopyDisplayList's PM4 shader patch (apply_patched_shader_list) would do with the
+    // guest buffer: 0 = nothing (the decode holds no uniform block and no context register: it returns before any
+    // effect), 1 = only the NWIIU_DL_PATCH_SHADERS-unset hint (no gate needed), 2 = issues commands (big gate).
+    int pm4_copy_would_issue(uint32_t list, uint32_t size, uint32_t pc);
     bool rerecord_orphan_{};
     uint64_t stat_rerecord_orphans_{0};
     uint64_t stat_rerecord_waits_{0};

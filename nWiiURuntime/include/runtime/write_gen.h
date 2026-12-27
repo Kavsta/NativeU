@@ -39,6 +39,11 @@
 //                          generation moved is compared with the live bytes; equal = the
 //                          block and its index scan are kept (index ranges were never
 //                          reused: every one was bumped each frame).
+//   NWIIU_NX_GEN_SHIFT=1   nximport (fablemain item 8, default off): the store's hash table
+//                          deletes in place (backward-shift, linear probing) instead of
+//                          rebuilding all 32 Ki slots after every erase and after each
+//                          swap's idle sweep (Store::rebuild, ~1 ms/f on the Switch). Same
+//                          set of mapped keys; only slot positions / retire order differ.
 //   NWIIU_NX_GEN_WHO=1     nxL1 diag: per kind, which bump source moved the ranges that
 //                          could not be reused ("who(fresh/f by source)" on the nxgen line).
 //   NWIIU_NX_GEN_INVAL     which GX2Invalidate calls bump (nxgen2, see inval_action):
@@ -53,12 +58,16 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include "runtime/nx_count.h"
+#include "runtime/fast_tls.h"  // nxswhd49: per-thread stat slot without a TLS call
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace nwii::runtime::wgen {
@@ -146,6 +155,7 @@ struct Config {
     uint32_t store_mb{16};
     uint32_t min_bytes{256};
     uint32_t compare_max{};  // nxL1 NWIIU_NX_GEN_COMPARE (bytes; 0 = off)
+    bool shift_erase{};      // nximport NWIIU_NX_GEN_SHIFT
     InvalPolicy inval{InvalPolicy::all};
     bool on() const { return fast || verify; }
     bool has(Kind k) const { return on() && (kinds & bit(k)) != 0; }
@@ -195,7 +205,18 @@ inline Config config_from_env() {
                      std::getenv("NWIIU_NX_GEN_MIN"));
     c.inval = parse_inval(std::getenv("NWIIU_NX_GEN_INVAL"));
     c.compare_max = parse_u32(std::getenv("NWIIU_NX_GEN_COMPARE"), 0, 0, 1u << 20);
+    c.shift_erase = parse_flag(std::getenv("NWIIU_NX_GEN_SHIFT"));
     return c;
+}
+
+// nxcapdiet commit 2: how Map counts its bump statistics (bumps per source, pages bumped; the "nxgen:" line).
+// per_thread (default): plain per-thread counters (relaxed load + store, no read-modify-write) summed when
+// read; on an ARMv8.0 core this drops two of the four atomic RMWs of every bump. atomic: the old shared
+// fetch_add counters, the way back (NWIIU_NX_GEN_STATS=atomic). Statistics only: the clock, page raises and
+// every generation are the same in both modes.
+enum class StatsMode : uint8_t { per_thread, atomic };
+inline StatsMode parse_stats_mode(const char* v) {
+    return v != nullptr && std::string_view(v) == "atomic" ? StatsMode::atomic : StatsMode::per_thread;
 }
 
 // ---------------------------------------------------------------- the map
@@ -204,30 +225,49 @@ inline Config config_from_env() {
 // fetch-max, so a page's generation only grows and the max over a range
 // changes whenever any page in it was bumped. Lock-free (DCFlushRange is a
 // gate-free leaf import; bumps come from every guest and host thread).
+// nxswhd49: the Map statistics' per-thread slot cache through a libnx user TLS slot (runtime/fast_tls.h).
+// -1 = thread_local path (default). Enabled once at boot by the platform (NWIIU_NX_FAST_TLS=1), before the
+// threads that bump exist; a thread that already bumped keeps counting into its old slot through find_slot.
+inline std::atomic<int>& fast_stat_slot() {
+    static std::atomic<int> s{-1};
+    return s;
+}
+inline bool enable_fast_stats() {
+    if (fast_stat_slot().load(std::memory_order_relaxed) >= 0) return true;
+    const int s = fasttls::alloc();
+    if (s < 0) return false;
+    fast_stat_slot().store(s, std::memory_order_relaxed);
+    return true;
+}
+
 class Map {
 public:
     static constexpr unsigned kPageShift = 12;
     static constexpr uint64_t kPages = uint64_t{1} << (32 - kPageShift);
     // Past this the clock is treated as worn out: nothing is reused any more
-    // (a u32 page generation could otherwise repeat after a wrap).
+    // (a u32 page generation could otherwise repeat after a wrap). The clock
+    // stops here for good (tick()): it must never wrap, or usable() would turn
+    // true again while pages still hold generations near 2^32 that no new bump
+    // can raise, and every generation-keyed cache would serve stale bytes.
     static constexpr uint32_t kLimit = 0xF0000000u;
 
-    Map() : pages_(new std::atomic<uint32_t>[kPages]()) {}
+    Map() : pages_(new std::atomic<uint32_t>[kPages]()), id_(next_id()) {
+        stats_atomic_ = parse_stats_mode(std::getenv("NWIIU_NX_GEN_STATS")) == StatsMode::atomic;
+    }
     Map(const Map&) = delete;
     Map& operator=(const Map&) = delete;
 
     // [address, address + size) was written (or made visible). Returns the new generation.
     uint32_t bump(uint32_t address, uint64_t size, Source src) {
         if (size == 0) return now();
-        const uint32_t g = clock_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const uint32_t g = tick();
         const uint64_t end = std::min<uint64_t>(uint64_t{address} + size, uint64_t{1} << 32);
         const uint64_t first = address >> kPageShift, last = (end - 1) >> kPageShift;
         for (uint64_t p = first; p <= last; ++p) raise(pages_[p], g);
         if (who_) {  // nxL1 diag: last source per page (racy by design, a census)
             for (uint64_t p = first; p <= last; ++p) who_[p].store(src, std::memory_order_relaxed);
         }
-        bumps_[src].fetch_add(1, std::memory_order_relaxed);
-        pages_bumped_.fetch_add(last - first + 1, std::memory_order_relaxed);
+        count_bump(src, last - first + 1);
         if (observer_ != nullptr) [[unlikely]] observer_(observer_ctx_, address, size, src);
         return g;
     }
@@ -267,9 +307,9 @@ public:
     }
     // Everything may have changed (GX2Invalidate with no usable range).
     uint32_t bump_all(Source src) {
-        const uint32_t g = clock_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        const uint32_t g = tick();
         raise(all_, g);
-        bumps_[src].fetch_add(1, std::memory_order_relaxed);
+        count_bump(src, 0);
         return g;
     }
     // Generation of a range: the newest bump that touched any of its pages.
@@ -288,7 +328,7 @@ public:
     bool usable() const { return now() < kLimit; }
 
     // Counted under `src`, nothing bumped (a GX2Invalidate the policy filtered out).
-    void count_only(Source src) { bumps_[src].fetch_add(1, std::memory_order_relaxed); }
+    void count_only(Source src) { count_bump(src, 0); }
     // nxgen2: GX2Invalidate per policy (set once by the renderer before any
     // entry is keyed; relaxed is enough, a policy change is not ordered with data).
     InvalAction invalidate(uint32_t mode, uint32_t buffer, uint32_t size) {
@@ -310,17 +350,102 @@ public:
     // GX2Invalidate calls without a usable range, per mode (bumped or skipped), cumulative.
     uint64_t inval_all_mode(uint32_t mode) const { return inv_all_mode_[mode & kInvModeMask].load(std::memory_order_relaxed); }
 
-    uint64_t bumps(Source s) const { return bumps_[s].load(std::memory_order_relaxed); }
-    uint64_t pages_bumped() const { return pages_bumped_.load(std::memory_order_relaxed); }
+    // Totals over both counter forms (exact on the bumping thread and after a join; a reader racing
+    // other threads' bumps sees each thread's count as of a moment, as with the atomic form).
+    uint64_t bumps(Source s) const {
+        uint64_t v = bumps_[s].load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(slots_mutex_);
+        for (const auto& slot : slots_) v += slot->bumps[s].load(std::memory_order_relaxed);
+        return v;
+    }
+    uint64_t pages_bumped() const {
+        uint64_t v = pages_bumped_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(slots_mutex_);
+        for (const auto& slot : slots_) v += slot->pages.load(std::memory_order_relaxed);
+        return v;
+    }
+    // tests: pick the counter form (sums stay correct across a switch)
+    void set_stats_mode_for_test(StatsMode m) { stats_atomic_ = m == StatsMode::atomic; }
+    bool stats_atomic() const { return stats_atomic_; }
 
     // tests only: start the clock near the limit
     void set_clock_for_test(uint32_t v) { clock_.store(v, std::memory_order_release); }
 
 private:
+    // one thread's counters (written by that thread only; summed under slots_mutex_)
+    struct StatSlot {
+        std::atomic<uint64_t> bumps[kSources]{};
+        std::atomic<uint64_t> pages{};
+        const void* thread_key{};
+    };
+    static void plain_add(std::atomic<uint64_t>& a, uint64_t v) {
+        a.store(a.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);  // single writer
+    }
+    static uint64_t next_id() {
+        static std::atomic<uint64_t> id{1};
+        return id.fetch_add(1, std::memory_order_relaxed);
+    }
+    struct SlotCache {
+        uint64_t map_id;
+        StatSlot* slot;
+    };
+    static SlotCache& slot_cache() {
+        // nxswhd49 (swhd row 10, NWIIU_NX_FAST_TLS=1): every bump (~6k/f on HW: memwrite, dcflush, dczero) read
+        // this through `bl __aarch64_read_tp`; with the fast slot it is one mrs + load (fast_tls.h).
+        const int fs = fast_stat_slot().load(std::memory_order_relaxed);
+        if (fs >= 0) {
+            if (void* p = fasttls::get(fs)) return *static_cast<SlotCache*>(p);
+            return claim_fast_cache(fs);
+        }
+        thread_local SlotCache c{0, nullptr};
+        return c;
+    }
+    // First bump of a thread with the fast slot: its cache lives on the heap (one per thread, never freed: a few
+    // dozen bytes per thread that ever bumped; its address stays the thread's key in slots_).
+    [[gnu::noinline]] static SlotCache& claim_fast_cache(int fs) {
+        auto* c = new SlotCache{0, nullptr};
+        fasttls::set(fs, c);
+        return *c;
+    }
+    // Slow path: this thread's slot in this map (found again if the thread alternates between maps).
+    StatSlot* find_slot(SlotCache& c) {
+        const void* key = &c;  // unique per live thread
+        std::lock_guard<std::mutex> lock(slots_mutex_);
+        StatSlot* slot = nullptr;
+        for (const auto& sl : slots_)
+            if (sl->thread_key == key) slot = sl.get();
+        if (slot == nullptr) {  // a reused key (exited thread) keeps its slot: the sums do not change
+            slots_.push_back(std::make_unique<StatSlot>());
+            slot = slots_.back().get();
+            slot->thread_key = key;
+        }
+        c = {id_, slot};
+        return slot;
+    }
+    void count_bump(Source src, uint64_t pages) {
+        if (stats_atomic_) {
+            bumps_[src].fetch_add(1, std::memory_order_relaxed);
+            if (pages != 0) pages_bumped_.fetch_add(pages, std::memory_order_relaxed);
+            return;
+        }
+        SlotCache& c = slot_cache();
+        StatSlot* slot = c.map_id == id_ ? c.slot : find_slot(c);
+        plain_add(slot->bumps[src], 1);
+        if (pages != 0) plain_add(slot->pages, pages);
+    }
+    // Next generation; saturates at kLimit. The store-back is racy on purpose: the 2^28 values
+    // between kLimit and the wrap are far more than concurrent bumps can overshoot by.
+    uint32_t tick() {
+        const uint32_t g = clock_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        if (g < kLimit) [[likely]] return g;
+        clock_.store(kLimit, std::memory_order_release);
+        return kLimit;
+    }
     static void raise(std::atomic<uint32_t>& a, uint32_t g) {
         uint32_t cur = a.load(std::memory_order_relaxed);
         while (cur < g && !a.compare_exchange_weak(cur, g, std::memory_order_release,
                                                    std::memory_order_relaxed)) {
+            cnt::add(cnt::k_cas_retry);  // nxcnt
         }
     }
     std::unique_ptr<std::atomic<uint32_t>[]> pages_;
@@ -333,6 +458,10 @@ private:
     std::atomic<uint64_t> inv_all_mode_[kInvModeMask + 1]{};
     Observer observer_{};
     void* observer_ctx_{};
+    const uint64_t id_;            // nxcapdiet: never reused (a new map at an old address starts at zero)
+    bool stats_atomic_{};          // NWIIU_NX_GEN_STATS=atomic
+    mutable std::mutex slots_mutex_;
+    std::vector<std::unique_ptr<StatSlot>> slots_;
 };
 
 // The process-wide map (null = off). Set once by the renderer before it
@@ -564,13 +693,29 @@ public:
     // Swap boundary (guest thread): unmap idle keys; finish a drain.
     void end_frame(uint64_t completed) {
         bool removed = false;
-        for (auto& e : table_) {
-            if (e.key == 0) continue;
-            const bool idle = e.block == kNone || frame_ - e.frame >= kIdleFrames;
-            if (draining_ || idle) {
-                if (e.block != kNone) retire(e.block, e.last_ticket);
-                e = Entry{};
-                removed = true;
+        if (shift_erase_) {
+            // nximport NWIIU_NX_GEN_SHIFT: delete in place. A backward shift can
+            // move a later entry into slot i (look at i again) or, at the end of
+            // the table, a wrapped entry from the front into a visited slot (it
+            // is looked at again, the same test).
+            for (size_t i = 0; i < table_.size();) {
+                Entry& e = table_[i];
+                if (e.key != 0 && (draining_ || e.block == kNone || frame_ - e.frame >= kIdleFrames)) {
+                    if (e.block != kNone) retire(e.block, e.last_ticket);
+                    erase_slot(i);
+                    continue;
+                }
+                ++i;
+            }
+        } else {
+            for (auto& e : table_) {
+                if (e.key == 0) continue;
+                const bool idle = e.block == kNone || frame_ - e.frame >= kIdleFrames;
+                if (draining_ || idle) {
+                    if (e.block != kNone) retire(e.block, e.last_ticket);
+                    e = Entry{};
+                    removed = true;
+                }
             }
         }
         if (removed) rebuild();
@@ -599,6 +744,22 @@ public:
     // nxL1: ranges up to `bytes` are compared with their retained block when
     // the generation moved (0 = off, the nxgen behaviour).
     void set_compare(uint32_t bytes) { compare_max_ = bytes; }
+    // nximport NWIIU_NX_GEN_SHIFT: in-place deletion instead of rebuilds.
+    void set_shift_erase(bool on) { shift_erase_ = on; }
+    // Tests: every mapped key is reachable from its home slot (no probe chain broken).
+    bool table_consistent() const {
+        size_t n = 0;
+        for (const auto& e : table_) {
+            if (e.key == 0) continue;
+            ++n;
+            const size_t mask = table_.size() - 1;
+            for (size_t i = mix(e.key) & mask;; i = (i + 1) & mask) {
+                if (table_[i].key == e.key) break;
+                if (table_[i].key == 0) return false;
+            }
+        }
+        return n == used_;
+    }
     Stats take_stats() {
         const Stats out = stats_;
         stats_ = {};
@@ -717,8 +878,30 @@ private:
     // Linear probing has no tombstones: an erased slot breaks the chains
     // behind it, so the table is rebuilt (cheap: <= 32 Ki slots, rare).
     void erase(Entry* e) {
+        if (shift_erase_) {
+            erase_slot(static_cast<size_t>(e - table_.data()));
+            return;
+        }
         *e = Entry{};
         rebuild();
+    }
+    // nximport NWIIU_NX_GEN_SHIFT: backward-shift deletion. Every entry after
+    // the hole in its cluster whose home slot is not cyclically in (hole, j]
+    // moves into the hole, which then moves to j; the cluster stays reachable.
+    void erase_slot(size_t i) {
+        const size_t mask = table_.size() - 1;
+        size_t j = i;
+        for (;;) {
+            j = (j + 1) & mask;
+            if (table_[j].key == 0) break;
+            const size_t home = mix(table_[j].key) & mask;
+            const bool stays = i <= j ? (i < home && home <= j) : (i < home || home <= j);
+            if (stays) continue;
+            table_[i] = table_[j];
+            i = j;
+        }
+        table_[i] = Entry{};
+        --used_;
     }
     void rebuild() {
         keep_.clear();
@@ -745,6 +928,7 @@ private:
     uint64_t frame_{};
     bool draining_{};
     uint32_t compare_max_{};  // nxL1
+    bool shift_erase_{};      // nximport NWIIU_NX_GEN_SHIFT
     Stats stats_;
 };
 
@@ -862,36 +1046,89 @@ uint64_t gen_signature(SigMemo& memo, uint32_t address, uint32_t size, uint32_t 
 
 // ---------------------------------------------------------------- index scan memo
 // Guest thread: min/max index scan result per (indices, count, type, base, generation).
+// Default: 1024 direct-mapped slots. NWIIU_NX_SCAN_MEMO=2 (set_two_way): 4096 sets x 2 ways, the way that was
+// not hit (or filled) last is replaced. A hit needs the same full key in both shapes. Misses are counted by
+// reason: fresh (the set has room and no entry of this range), collide (all ways hold other ranges),
+// gen (same range, other generation), base (same indices + count, other type / offset).
 template <class Range>
 class ScanMemo {
 public:
+    struct Why { uint64_t fresh{}, collide{}, gen{}, base{}; };
+    void set_two_way(bool on) {
+        two_way_ = on;
+        table_.assign(on ? kSets * 2 : kDirect, Slot{});
+        mru_.assign(on ? kSets : 0, 0);
+    }
+    // Negative control for tests (NWIIU_NX_SCAN_MEMO_FAULT=nogen): a memo that ignores the generation.
+    void ignore_gen_for_test() { ignore_gen_ = true; }
+    Why take_why() { return std::exchange(why_, {}); }
+    static size_t set_of(uint32_t indices, uint32_t count) { return mix(indices, count) >> 52; }
+
     bool find(uint32_t indices, uint32_t count, uint32_t type, uint32_t base, uint32_t gen,
-              Range& out) const {
-        const Slot& s = table_[slot(indices, count)];
-        if (!s.valid || s.indices != indices || s.count != count || s.type != type ||
-            s.base != base || s.gen != gen)
-            return false;
-        out = s.range;
-        return true;
+              Range& out) {
+        const size_t set = set_index(indices, count), ways = two_way_ ? 2 : 1;
+        bool same_key = false, same_range = false, room = false;
+        for (size_t w = 0; w < ways; ++w) {
+            const Slot& s = table_[set * ways + w];
+            if (!s.valid) {
+                room = true;
+            } else if (s.indices == indices && s.count == count) {
+                if (s.type != type || s.base != base) {
+                    same_range = true;
+                } else if (s.gen != gen && !ignore_gen_) {
+                    same_key = true;
+                } else {
+                    out = s.range;
+                    if (two_way_) mru_[set] = static_cast<uint8_t>(w);
+                    return true;
+                }
+            }
+        }
+        if (same_key) ++why_.gen;
+        else if (same_range) ++why_.base;
+        else if (room) ++why_.fresh;
+        else ++why_.collide;
+        return false;
     }
     void put(uint32_t indices, uint32_t count, uint32_t type, uint32_t base, uint32_t gen,
              const Range& r) {
-        table_[slot(indices, count)] = Slot{indices, count, type, base, gen, true, r};
+        const size_t set = set_index(indices, count);
+        size_t way = 0;
+        if (two_way_) {
+            Slot* s = &table_[set * 2];
+            const auto same = [&](const Slot& e) {
+                return e.valid && e.indices == indices && e.count == count && e.type == type && e.base == base;
+            };
+            if (same(s[0])) way = 0;
+            else if (same(s[1])) way = 1;
+            else if (!s[0].valid) way = 0;
+            else if (!s[1].valid) way = 1;
+            else way = mru_[set] ^ 1u;
+            mru_[set] = static_cast<uint8_t>(way);
+        }
+        table_[two_way_ ? set * 2 + way : set] = Slot{indices, count, type, base, gen, true, r};
     }
 
 private:
+    static constexpr size_t kDirect = 1024, kSets = 4096;
     struct Slot {
         uint32_t indices{}, count{}, type{}, base{}, gen{};
         bool valid{};
         Range range{};
     };
-    static size_t slot(uint32_t indices, uint32_t count) {
+    static uint64_t mix(uint32_t indices, uint32_t count) {
         uint64_t k = (uint64_t{count} << 32) | indices;
         k ^= k >> 29;
         k *= 0xBF58476D1CE4E5B9ull;
-        return static_cast<size_t>(k >> 54);  // 1024 slots
+        return k;
     }
-    std::vector<Slot> table_ = std::vector<Slot>(1024);
+    size_t set_index(uint32_t indices, uint32_t count) const {
+        return static_cast<size_t>(mix(indices, count) >> (two_way_ ? 52 : 54));
+    }
+    std::vector<Slot> table_ = std::vector<Slot>(kDirect);
+    std::vector<uint8_t> mru_;
+    bool two_way_{}, ignore_gen_{};
+    Why why_{};
 };
 
 }  // namespace nwii::runtime::wgen

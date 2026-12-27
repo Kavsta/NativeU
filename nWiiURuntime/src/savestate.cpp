@@ -2,6 +2,8 @@
 
 #include "runtime/savestate.h"
 #include "runtime/fs_replace.h"
+#include "runtime/code_patch.h"  // map60
+#define NWII_STATE_CODE_PATCH 1
 
 #include "runtime/machine.h"
 #include "runtime/state_archive.h"
@@ -269,6 +271,7 @@ std::string Machine::guest_layout() const {
                     std::memset(bytes + off, 0, n);
                 off += n;
             }
+            code_patch::restore_original(static_cast<uint32_t>(a), bytes);  // map60
             uint64_t w[512];
             std::memcpy(w, bytes, sizeof w);
             for (uint64_t v : w) mix(v);
@@ -310,10 +313,13 @@ void Machine::state_io(state::Archive& ar) {
         // The memory section was restored by state_load_memory().
     } else {
         ar.section("memory");
+        // Code pages are saved/restored with the original words (map60); the
+        // patch is re-applied when the guard leaves scope.
+        const code_patch::Unapplied original(image_.memory);
         memory_state_io(image_.memory, ar);
     }
     ar.section("machine");
-    ar.io(threads_);
+    ar.io(threads_);  // loading builds new Thread objects, so the host-only thin lock log starts empty
     ar.fields(last_active_thread_, cross_core_wake_, scheduled_threads_, pinned_threads_,
               scheduler_slot_, enqueue_sequence_, pending_callbacks_, callback_saved_context_,
               active_callback_, callback_thread_address_, callback_return_address_,
@@ -328,8 +334,11 @@ void Machine::state_io(state::Archive& ar) {
         }
         live_threads_.clear();
         for (auto& t : threads_) live_threads_[t.address] = &t;
+        reindex_threads();  // nxround: new Thread objects (order, ready hint, sleeper floor)
         current_ = nullptr;
         synchronous_callbacks_.clear();
+        borrowed_thread_.store(callback_thread_address_, std::memory_order_relaxed);  // nxmpexit
+        sched_changed();  // nxmpexit: new Thread objects (no cached verdicts / batch pointers)
     }
     ar.section("coreinit");
     coreinit_.state_io(ar);
@@ -360,6 +369,8 @@ void Machine::state_io(state::Archive& ar) {
 // ---- coreinit --------------------------------------------------------------
 
 void CafeCoreinit::state_io(state::Archive& ar) {
+    // nxmutex: owner / recursion of thin mutexes live in their words; the archive sees the MutexStates.
+    if (!ar.schema() && !ar.loading()) thin_save_sync();
     ar.fields(frame_heaps_, mem1_base_, fg_base_, mem2_base_, expanded_heaps_, unit_heaps_,
               block_heaps_, mutexes_, fast_mutexes_, message_queues_, armed_alarms_,
               alarm_check_tick_, dynload_alloc_, dynload_free_, cafe_libraries_,
@@ -369,6 +380,7 @@ void CafeCoreinit::state_io(state::Archive& ar) {
               default_free_slot_, ghs_guest_heap_mutexes_, semaphores_, conds_, sleep_queues_,
               locked_cache_, wait_sequence_, home_button_menu_enabled_, dim_enabled_,
               interrupts_enabled_);
+    if (!ar.schema() && ar.loading()) thin_rebuild();
 }
 
 // ---- Cafe runtime (AX, VPAD edges, proc_ui, padscore, act, GX2) -----------

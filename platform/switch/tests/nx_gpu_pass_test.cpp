@@ -77,6 +77,28 @@ int main() {
         for (const auto& r : a.top(1000)) s2 += r.ns;
         require(s2 == sum && a.total_ns() == sum && a.passes() == n, "random");
     }
+    {   // nxscalectl: rows merged without the shader key, top rows by draws, copy / blit rows
+        Agg a;
+        a.add(Key{960, 540, 4, 2, true, false, 0x11}, 1, 1000001, 10);
+        a.add(Key{960, 540, 4, 2, true, false, 0x22}, 1, 2000001, 5);
+        a.add(Key{512, 512, 4, 1, true, false, 0x33}, 1, 500001, 200);
+        Key copy{};
+        copy.op = 1;
+        a.add(copy, 1, 250001, 0);
+        Key blit{};
+        blit.w = 1280, blit.h = 720, blit.op = 2;
+        a.add(blit, 1, 125001, 0);
+        const std::string m = report_merged(a, 1.0, 8);
+        require(m.find("merged | 1: 960x540 f=4 c=2 D 3.00ms/f x2.0 d=15.0") != std::string::npos, "merged row");
+        require(m.find("by_draws | 1: 512x512 f=4 c=1 D 0.50ms/f x1.0 d=200.0 | 2: 960x540") != std::string::npos,
+                "most draws first");
+        require(m.find("COPY 0.25ms/f x1.0") != std::string::npos && m.find("BLIT 1280x720 0.12ms/f") != std::string::npos,
+                "copy and blit labels");
+        require(report(a, 1.0, 8).find("COPY ") != std::string::npos, "first line names copies too");
+        require(samplers_line({3, 0, 1, 0, 7}) == "live aniso1=3 aniso2=0 aniso4=1 aniso8=0 aniso16=7", "samplers");
+        require(aniso_slot(0.0f) == 0 && aniso_slot(1.0f) == 0 && aniso_slot(2.0f) == 1 && aniso_slot(16.0f) == 4,
+                "aniso buckets");
+    }
     std::puts("nx_gpu_pass_test OK");
     return 0;
 }

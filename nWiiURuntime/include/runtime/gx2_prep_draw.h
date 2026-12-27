@@ -190,8 +190,17 @@ public:
     void erase(const Digest& d) {
         if (map_.erase(d)) {
             ++stats_.evicted;
+            ++erases_;
             recount_ = true;
         }
+    }
+    // nxdrawpkt slot 3: entries are unordered_map nodes (stable across inserts and rehashes); this counter moves on
+    // every erase, so an Entry* taken from probe() is still that digest's entry while it is unchanged.
+    uint64_t erases() const { return erases_; }
+    // The side effects of a probe() Hit on an entry known to be present (draw packets skip the find).
+    void touch(Entry& e, uint64_t swap) {
+        e.last_used_swap = swap;
+        ++stats_.hit;
     }
 
     // At the swap: every 64 swaps drop entries idle for idle_swaps; over the cap
@@ -230,6 +239,7 @@ private:
         for (auto it = map_.begin(); it != map_.end();) {
             if (swap > it->second.last_used_swap && swap - it->second.last_used_swap > age) {
                 it = map_.erase(it);
+                ++erases_;
                 recount_ = true;
                 ++stats_.evicted;
             } else {
@@ -239,6 +249,7 @@ private:
     }
     size_t max_entries_;
     bool recount_{};  // independent of resettable reporting counters
+    uint64_t erases_{};
     std::unordered_map<Digest, Entry, DigestHash> map_;
     SeenFilter seen_;
     Stats stats_;

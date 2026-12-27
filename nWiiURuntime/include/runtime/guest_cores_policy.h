@@ -164,4 +164,35 @@ inline WorkerCoreWords worker_core_words(const char* text, int guest_host_core, 
     return w;
 }
 
+// maccores (2026-12-26) NWIIU_WORKER_THREAD=<thread hex>|@<entry hex>|name=<text> (default off, every platform):
+// the generic form of the Switch's NWIIU_NX_WORKER_CORE without the host-core pin. Gives that guest thread its own
+// host worker: expands (only words not already set) to NWIIU_GUEST_CORES=2 (host worker 0 = Cafe cores 0+2, worker
+// 1 = Cafe core 1 = the guest main thread) and adds <thread>:0 to NWIIU_THREAD_CORE (an existing rule for the same
+// thread wins). The thread comes from the title profile; nothing here knows a title. ok=false = malformed (ignored).
+struct WorkerThreadWords {
+    bool ok = false;
+    std::string thread_core;  // rule to merge into NWIIU_THREAD_CORE
+};
+inline WorkerThreadWords worker_thread_words(const char* text) {
+    WorkerThreadWords w;
+    if (text == nullptr || text[0] == '\0') return w;
+    if (std::strncmp(text, "name=", 5) == 0) {
+        const char* n = text + 5;
+        if (n[0] == '\0' || std::strchr(n, ',') != nullptr || std::strlen(n) > 63) return w;  // ':' ok (C++ names)
+        w.thread_core = std::string{"name="} + n + ":0";
+        w.ok = true;
+        return w;
+    }
+    const bool by_entry = text[0] == '@';
+    const char* s = by_entry ? text + 1 : text;
+    char* end = nullptr;
+    const unsigned long thread = std::strtoul(s, &end, 16);
+    if (end == s || *end != '\0' || thread == 0 || thread > 0xFFFFFFFFul) return w;
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%s%08lX:0", by_entry ? "entry=" : "", thread);
+    w.thread_core = buf;
+    w.ok = true;
+    return w;
+}
+
 }  // namespace nwii::runtime::guestcores

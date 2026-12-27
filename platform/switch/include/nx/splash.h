@@ -162,6 +162,17 @@ inline bool game_frame(uint64_t guest_swaps, bool non_black, bool card = false) 
     return guest_swaps > 0 && non_black && !card;
 }
 
+// ---- runtime card owns the screen (nxcard) ----
+// The shader compile card and the boot loading card are presented by the runtime itself (SDL presents that are not game
+// frames). Each stamps loadblock::runtime_card_ms() (steady_clock ms); a plain game picture clears it to 0. While the last
+// stamp is younger than kCardOwnMs the splash layer steps aside: the present passes through (no splash picture over the
+// card, which hid it for the whole boot prewarm) and the host thread draws no splash/spinner frame over it. A card that
+// stops being presented (a long blocking load) hands the screen back after kCardOwnMs.
+constexpr uint64_t kCardOwnMs = 1500;
+inline bool card_owns_screen(uint64_t card_stamp_ms, uint64_t now_ms) {
+    return card_stamp_ms != 0 && now_ms >= card_stamp_ms && now_ms - card_stamp_ms < kCardOwnMs;
+}
+
 // ---- start gate (sp_init in nx_sdl_render.cpp) ----
 // NWIIU_SPLASH=1, not a scripted rig run (scripted_run: EXIT_SWAP>0 / PAD_SCRIPT / NX_FAKE_HID; BENCH alone is passive),
 // and only once per process: SDL_CreateRenderer runs again for a second window (the GamePad popup), and a second start

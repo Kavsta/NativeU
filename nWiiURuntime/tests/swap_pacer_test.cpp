@@ -732,6 +732,243 @@ void test_phase_grace() {
     const auto start = capped.now;
     p->swap(1, 7);
     test::require(capped.now - start >= 33'333'333, "phase does not bypass frame cap");
+
+}
+
+// pace60: NWIIU_VSYNC_GRID=fixed. Guest loop as Yoshi runs it with NWIIU_PACE_VSYNC_SLEEP=1:
+// work, GX2SwapScanBuffers (swap_wait: block to the previous flip's vblank, wake late by
+// `wake_ns`; then swap = present), GX2WaitForVsync (vsync_wait, grace may return at once).
+struct LoopResult {
+    std::vector<int64_t> presents;
+    double fps{};
+    int over20{}, over34{}, under_half{};
+};
+template <class WorkFn>
+LoopResult run_guest_loop(bool fixed, double cap, int frames, int64_t wake_ns, WorkFn work,
+                          int64_t* t0_drift = nullptr, int64_t debt_ns = SwapPacer::kFixedDebtNs) {
+    Fake a;
+    auto p = a.make(cap);
+    p->set_vsync_grace_ns(4000000);
+    p->set_fixed_grid(fixed, debt_ns);
+    LoopResult r;
+    int64_t first_vblank1 = -1;
+    for (int i = 0; i < frames; ++i) {
+        a.now += work(i);
+        const auto s = p->swap_wait(1);
+        if (s.remaining_ns() > SwapPacer::kSlackNs) a.now = s.deadline_ns + wake_ns;
+        p->swap(1);
+        r.presents.push_back(a.now);
+        if (first_vblank1 < 0) first_vblank1 = p->vblank_time(1);
+        const auto v = p->vsync_wait(0);
+        if (v.remaining_ns() > 0) a.now = v.deadline_ns + wake_ns;
+    }
+    if (t0_drift) *t0_drift = p->vblank_time(1) - first_vblank1;
+    for (size_t i = 1; i < r.presents.size(); ++i) {
+        const int64_t d = r.presents[i] - r.presents[i - 1];
+        r.over20 += d > 20000000;
+        r.over34 += d > 34000000;
+        r.under_half += d < kP / 2;
+    }
+    r.fps = rate(r.presents);
+    return r;
+}
+
+void test_vsync_grid_fixed() {
+    using nwii::runtime::parse_vsync_grid_fixed;
+    test::require(parse_vsync_grid_fixed("fixed") && !parse_vsync_grid_fixed(nullptr) &&
+                      !parse_vsync_grid_fixed("") && !parse_vsync_grid_fixed("slide") &&
+                      !parse_vsync_grid_fixed("fixed2"),
+                  "VSYNC_GRID parser: only 'fixed'");
+    using nwii::runtime::parse_vsync_grid_debt_ns;
+    test::require(parse_vsync_grid_debt_ns(nullptr) == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("8000") == 8000000 &&
+                      parse_vsync_grid_debt_ns("20000") == SwapPacer::kFixedDebtNs &&
+                      parse_vsync_grid_debt_ns("x") == SwapPacer::kFixedDebtNs,
+                  "VSYNC_GRID_DEBT_US parser");
+    // 1. Steady 10 ms frames after one late frame, 0.3 ms wake overshoot, 60 fps cap (the
+    //    launcher words). The late frame puts the loop in the phase Yoshi runs in (the swap
+    //    blocks to the vblank every frame, the vsync wait after it is taken by grace): the
+    //    sliding grid then loses the overshoot every frame (PACE-STATS: swap_blocks and
+    //    grace_hits ~59/s); the fixed grid keeps the vblank rate.
+    auto steady = [](int i) { return int64_t{i == 1 ? 19500000 : 10000000}; };
+    const auto slide = run_guest_loop(false, 60.0, 1200, 300000, steady);
+    int64_t drift = -1;
+    const auto fixed = run_guest_loop(true, 60.0, 1200, 300000, steady, &drift);
+    test::require(slide.fps < 59.0, "sliding grid + cap: wake overshoot costs rate");
+    test::require(fixed.fps > 59.85 && fixed.fps < 59.95 && fixed.over20 <= 1,
+                  "fixed grid: steady frames hold 59.94");
+    test::require(drift == 0, "fixed grid: t0 never moves");
+    // 2. One 19.5 ms frame every 50: shown late, the next one comes early (catch-up), the rate holds.
+    auto late = [](int i) { return int64_t{i % 50 == 49 ? 19500000 : 10000000}; };
+    const auto fl = run_guest_loop(true, 60.0, 1200, 300000, late, &drift);
+    test::require(fl.fps > 59.8 && drift == 0, "fixed grid: single late frames keep the rate");
+    test::require(fl.over34 == 0 && fl.under_half == 0, "fixed grid: no lost vblank, no burst");
+    bool catch_up = false;
+    for (size_t i = 50; i + 1 < fl.presents.size(); ++i)
+        if (fl.presents[i] - fl.presents[i - 1] > kP + 1000000)
+            catch_up |= fl.presents[i + 1] - fl.presents[i] < kP - 1000000;
+    test::require(catch_up, "fixed grid: the frame after a late one is short");
+    // 3. Burst of 3 late frames every 100: the debt window (default 12 ms) carries the burst
+    //    (each frame ~19 ms, no lost vblank), never a present faster than half a vblank, grid
+    //    unmoved. With only the 4 ms grace as window the 2nd frame of a burst misses it.
+    auto burst = [](int i) { return int64_t{i % 100 >= 97 ? 19000000 : 10000000}; };
+    const auto fb = run_guest_loop(true, 60.0, 1200, 300000, burst, &drift);
+    test::require(fb.over34 == 0 && fb.under_half == 0 && drift == 0 && fb.fps > 59.85,
+                  "fixed grid: bursts of late frames keep the rate");
+    const auto fb4 = run_guest_loop(true, 60.0, 1200, 300000, burst, nullptr, 4000000);
+    test::require(fb4.fps < fb.fps && fb4.over34 == 0, "fixed grid: a 4 ms window loses vblanks in bursts");
+    // 3b. Debt stays bounded: frames of 30 ms (over a whole vblank late each) still flip at
+    //     most once per vblank and never faster than the grid.
+    auto slow = [](int) { return int64_t{30000000}; };
+    const auto fsl = run_guest_loop(true, 60.0, 600, 300000, slow, &drift);
+    test::require(fsl.fps <= 59.95 && fsl.under_half == 0 && drift == 0, "fixed grid: slow frames bounded");
+    // 4. 60 ms stall every 300: the frames after it are back on the original grid.
+    auto stall = [](int i) { return int64_t{i % 300 == 299 ? 60000000 : 10000000}; };
+    const auto fs = run_guest_loop(true, 60.0, 1200, 300000, stall, &drift);
+    test::require(drift == 0 && fs.under_half == 0 && fs.fps > 59.0,
+                  "fixed grid: long stall, no burst after it, grid unmoved");
+    // 5. A cap below the vblank rate still binds on the fixed grid.
+    const auto c30 = run_guest_loop(true, 30.0, 300, 300000, steady);
+    test::require(c30.fps < 30.05, "fixed grid: 30 fps cap still applies");
+    // Default (sliding) unchanged: the flag is off unless set.
+    Fake a;
+    auto p = a.make();
+    test::require(!p->fixed_grid() && p->fixed_grace_hits() == 0, "fixed grid default off");
+}
+
+// NWIIU_PACE_LATE_SKIP: a vsync wait of a frame that is already late returns at once. Yoshi's frame end is
+// work -> GX2WaitForVsync -> swap (guest 0x02BD9850), so the frame length is the work time once it exceeds the
+// interval. Negative control: word off rounds every late frame up to a whole vblank.
+std::vector<double> late_frame_lengths(int64_t work, bool late_skip, bool guest_path, uint64_t* skips = nullptr) {
+    Fake f;
+    auto p = f.make();
+    p->set_late_skip(late_skip);
+    p->swap(3);
+    std::vector<double> out;
+    int64_t last = f.now;
+    for (int i = 0; i < 40; ++i) {
+        f.now += work;
+        if (guest_path) f.now += std::max<int64_t>(0, p->vsync_wait().remaining_ns());
+        else p->wait_vsync();
+        p->swap(3);
+        if (i >= 4) out.push_back(static_cast<double>(f.now - last) / 1e6);
+        last = f.now;
+    }
+    if (skips) *skips = p->late_skips();
+    return out;
+}
+
+void test_late_skip_never_waits_when_late() {
+    const std::pair<int, double> cases[] = {{40, 50.05}, {49, 50.05}, {51, 51.0}, {57, 57.0}, {70, 70.0}};
+    for (bool guest_path : {false, true}) {
+        for (const auto& [work_ms, want] : cases) {
+            uint64_t skips = 0;
+            for (double got : late_frame_lengths(work_ms * 1000000LL, true, guest_path, &skips))
+                test::require(got > want - 0.2 && got < want + 0.2, "late skip: frame length");
+            test::require((work_ms > 50) == (skips > 0), "late skip: counted only for late frames");
+        }
+        // control: word off quantises 51 / 57 ms to 4 vblanks
+        for (double got : late_frame_lengths(57000000LL, false, guest_path))
+            test::require(got > 66.0, "control: late skip off rounds up to a vblank");
+    }
+}
+
+void test_late_skip_back_to_back_waits_block() {
+    Fake f;
+    auto p = f.make();
+    p->set_late_skip(true);
+    p->swap(3);
+    f.now += 70000000LL;
+    const int64_t start = f.now;
+    p->wait_vsync();
+    test::require(f.now == start, "late: first wait returns at once");
+    p->wait_vsync();
+    test::require(f.now - start == kP, "late: the next wait blocks one whole vblank");
+    p->wait_vsync();
+    test::require(f.now - start == 2 * kP, "late: one skip per flip only");
+    test::require(p->late_skips() == 1, "one skip counted");
+}
+
+void test_late_skip_off_is_identical() {
+    // Same irregular schedule with a default pacer and with the word explicitly off: same sleeps.
+    Fake a, b;
+    auto pa = a.make(), pb = b.make();
+    pb->set_late_skip(false);
+    pa->swap(2);
+    pb->swap(2);
+    const int64_t work[] = {10000000, 40000000, 33000000, 70000000, 1000000, 51000000};
+    for (int i = 0; i < 60; ++i) {
+        a.now += work[i % 6];
+        b.now += work[i % 6];
+        pa->wait_vsync();
+        pb->wait_vsync();
+        pa->swap(2);
+        pb->swap(2);
+    }
+    test::require(a.slept_to == b.slept_to && a.now == b.now && pb->late_skips() == 0, "off = unchanged");
+}
+
+// nxcore2free: the guest-sleeper path (NWIIU_PACE_VSYNC_SLEEP=1) arms no sleep when the wait took the late skip
+// (Wait::late). Frame = work -> vsync_wait (guest sleeps to deadline unless late) -> swap(interval).
+std::vector<double> guest_frames(int64_t work, uint32_t interval, bool late_skip, int n = 40,
+                                 uint64_t* late_waits = nullptr) {
+    Fake f;
+    auto p = f.make();
+    p->set_late_skip(late_skip);
+    p->set_vsync_grace_ns(8'000'000);  // the card's NWIIU_VSYNC_GRACE_US=8000
+    p->swap(interval);
+    std::vector<double> out;
+    int64_t last = f.now;
+    uint64_t lw = 0;
+    for (int i = 0; i < n; ++i) {
+        f.now += work;
+        const auto w = p->vsync_wait();
+        if (w.late) ++lw;
+        else if (w.deadline_ns > f.now) f.now = w.deadline_ns;  // the guest sleeper
+        p->swap(interval);
+        if (i >= 4) out.push_back(static_cast<double>(f.now - last) / 1e6);
+        last = f.now;
+    }
+    if (late_waits) *late_waits = lw;
+    return out;
+}
+
+void test_late_skip_guest_path_interval2() {
+    uint64_t lw = 0;
+    // word off rounds a 46 ms frame at interval 2 up to the next vblank (3 x 16.68 = 50.05)
+    for (double got : guest_frames(46'000'000, 2, false, 40, &lw))
+        test::require(got > 49.8 && got < 50.3, "guest path, word off: 46 ms -> 50.05 ms");
+    test::require(lw == 0, "word off: no late wait");
+    for (double got : guest_frames(46'000'000, 2, true, 40, &lw))
+        test::require(got > 45.8 && got < 46.2, "guest path, word on: 46 ms stays 46 ms");
+    test::require(lw >= 36, "word on: every late frame takes the skip (Wait::late, no sleeper armed)");
+    // a frame shorter than its interval still waits for its vblank
+    for (double got : guest_frames(30'000'000, 2, true, 40, &lw))
+        test::require(got > 33.1 && got < 33.6, "guest path, word on: 30 ms at interval 2 still waits to 33.37");
+    test::require(lw == 0, "short frames never skip");
+}
+
+void test_late_skip_never_faster_than_real_time() {
+    // Frames just under their interval (49.5 ms at interval 3 = 50.05) must not skip: a skip there would flip at
+    // 49.5 ms and the game (one step per frame) would run 1.1 % faster than real time. Old rule (1 ms slack) did.
+    for (const int64_t work : {49'200'000LL, 49'500'000LL, 50'000'000LL}) {
+        uint64_t lw = 0;
+        const auto fr = guest_frames(work, 3, true, 60, &lw);
+        double sum = 0;
+        for (double got : fr) {
+            test::require(got >= 3 * kP / 1e6 - 0.01, "late skip: no frame shorter than its interval");
+            sum += got;
+        }
+        test::require(sum / fr.size() >= 3 * kP / 1e6 - 0.01, "late skip: pace <= 1.0");
+    }
+    // and the grace window (GRACE_US) returns late = false (it is not a skip)
+    Fake f;
+    auto p = f.make();
+    p->set_vsync_grace_ns(8'000'000);
+    p->swap(1);
+    f.now += kP + 2'000'000;
+    const auto w = p->vsync_wait();
+    test::require(!w.late && p->grace_hits() == 1, "grace hit is not a late skip");
 }
 
 void test_queued_vsync() {
@@ -776,6 +1013,11 @@ void test_queued_vsync() {
 }
 
 int main() {
+    test_late_skip_guest_path_interval2();
+    test_late_skip_never_faster_than_real_time();
+    test_late_skip_never_waits_when_late();
+    test_late_skip_back_to_back_waits_block();
+    test_late_skip_off_is_identical();
     test_queued_vsync();
     test_phase_grace();
     test_cafe_timebase();
@@ -804,5 +1046,6 @@ int main() {
     test_vsync_grace_counts_each_vblank_once();
     test_vsync_grace_interval_limit();
     test_vsync_grace_recover();
+    test_vsync_grid_fixed();
     return 0;
 }

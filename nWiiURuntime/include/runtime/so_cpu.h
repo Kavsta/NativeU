@@ -81,6 +81,16 @@ struct Program {
 
 Program compile(std::string_view glsl);
 
+// nxcull (NWIIU_NX_DRAW_CULL): the position slice of a full vertex shader. With poison_dead a
+// line the front end cannot read is accepted when every location it writes can be named
+// syntactically: those become unknown ("poison"), an operation on poison is poison, and a store
+// of poison rejects the program. Lines that could make later code conditional (exec-mask writes,
+// loops, break, return, discard) still reject. Default: exactly compile(glsl).
+struct CompileOptions {
+    bool poison_dead{};
+};
+Program compile(std::string_view glsl, const CompileOptions& options);
+
 struct Job {
     const uint32_t* input{};   // vertices * slots * 4 words, host order (the GPU path's soIn)
     uint32_t slots{};

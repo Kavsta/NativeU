@@ -35,6 +35,31 @@ public:
         dropped_ += frames - n;
         return n;
     }
+    // nxaudio5: producer position (frames ever pushed); the consumer sees whether anything arrived since its last look.
+    uint64_t head() const { return head_.load(std::memory_order_acquire); }
+    // nxaudio5 consumer: pops up to `frames` real frames (no concealment, no fill, no gain), returns how many.
+    uint32_t pop_real(int16_t* out, uint32_t frames) {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        const uint64_t head = head_.load(std::memory_order_acquire);
+        const uint32_t have = static_cast<uint32_t>(head - tail);
+        const uint32_t n = frames < have ? frames : have;
+        for (uint32_t i = 0; i < n; ++i) {
+            const size_t at = static_cast<size_t>((tail + i) & mask_) * 2;
+            out[i * 2] = data_[at];
+            out[i * 2 + 1] = data_[at + 1];
+        }
+        tail_.store(tail + n, std::memory_order_release);
+        return n;
+    }
+    // nxaudio5 consumer: drops up to `frames` of the oldest queued frames, returns how many.
+    uint32_t discard(uint32_t frames) {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        const uint64_t head = head_.load(std::memory_order_acquire);
+        const uint32_t have = static_cast<uint32_t>(head - tail);
+        const uint32_t n = frames < have ? frames : have;
+        tail_.store(tail + n, std::memory_order_release);
+        return n;
+    }
     // Consumer: fills `frames` stereo frames, the part the ring cannot give with silence (or, with set_conceal(true),
     // with repeated recent audio, see conceal_*). `gain` scales (0..1). Returns the real frames.
     uint32_t pop_fill(int16_t* out, uint32_t frames, float gain = 1.0f) {

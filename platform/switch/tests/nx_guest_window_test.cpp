@@ -28,6 +28,13 @@ void test_words() {
     check(a.commit_on_touch, "on: touch by default");
     check(!parse_guest_window("1", "map").commit_on_touch, "NWIIU_NX_WINDOW_COMMIT=map");
     check(parse_guest_window("1", "touch").commit_on_touch, "NWIIU_NX_WINDOW_COMMIT=touch");
+    // nxfaultheap: hybrid = its own policy, never touch; only with the window word on.
+    check(parse_guest_window("1", "hybrid").commit_hybrid && !parse_guest_window("1", "hybrid").commit_on_touch,
+          "NWIIU_NX_WINDOW_COMMIT=hybrid");
+    check(!parse_guest_window("1", "map").commit_hybrid && !parse_guest_window("1", nullptr).commit_hybrid &&
+              !parse_guest_window("1", "touch").commit_hybrid,
+          "other commit words are not hybrid");
+    check(!parse_guest_window("0", "hybrid").commit_hybrid, "window off: hybrid ignored");
     const auto c = parse_guest_window("codemem", nullptr);
     check(c.try_codemem() && !c.try_physical(), "codemem only");
     const auto p = parse_guest_window("physical", nullptr);
@@ -100,6 +107,49 @@ void test_give_back() {
     s.give_back(a, G);  // not the last piece: ignored
     check(s.take(G) == b + G, "only the last piece can go back");
     check(s.taken_bytes() == 3 * G, "taken after give_back");
+}
+
+// nxfaultheap: take_some uses the tail of the current slab before opening a new one (no wasted tails).
+void test_take_some() {
+    FakeHeap::reset(size_t{1} << 30);
+    BackingSlab<void* (*)(size_t, size_t)> s(FakeHeap::alloc, G, 8 * G);
+    uint64_t got = 0;
+    uint8_t* a = s.take_some(3 * G, &got);
+    check(a != nullptr && got == 3 * G, "fits: whole request");
+    uint8_t* b = s.take_some(7 * G, &got);  // 5 left: the tail first
+    check(b == a + 3 * G && got == 5 * G && FakeHeap::calls.size() == 1, "tail first, no new slab yet");
+    uint8_t* c = s.take_some(2 * G, &got);  // slab empty: new slab
+    check(c != nullptr && got == 2 * G && FakeHeap::calls.size() == 2, "then a new slab for the rest");
+    check(s.wasted_bytes() == 0, "no wasted tail");
+    uint8_t* d = s.take_some(40 * G, &got);  // 6 left in slab 2, then an oversized request
+    check(d == c + 2 * G && got == 6 * G, "tail of slab 2");
+    uint8_t* e = s.take_some(34 * G, &got);
+    check(e != nullptr && got == 34 * G && FakeHeap::calls.back().second == 34 * G, "rest = own slab");
+    check(s.taken_bytes() == (3 + 5 + 2 + 6 + 34) * G && s.reserved_bytes() == (8 + 8 + 34) * G && s.wasted_bytes() == 0,
+          "taken == reserved, nothing wasted");
+    check(s.take_some(G + 1, &got) == nullptr && got == 0 && s.take_some(0, &got) == nullptr, "only granule multiples");
+    // A loop like map_codemem's: every request is served in pieces whose sizes add up, all granule aligned.
+    FakeHeap::reset(size_t{1} << 30);
+    BackingSlab<void* (*)(size_t, size_t)> t(FakeHeap::alloc, G, 8 * G);
+    uint64_t want_total = 0;
+    for (uint64_t req : {1, 3, 5, 2, 9, 1, 1, 12, 4, 7}) {
+        uint64_t done = 0;
+        while (done < req * G) {
+            uint8_t* p = t.take_some(req * G - done, &got);
+            check(p != nullptr && got != 0 && got % G == 0 && reinterpret_cast<uintptr_t>(p) % G == 0, "piece ok");
+            done += got;
+        }
+        check(done == req * G, "request served exactly");
+        want_total += req * G;
+    }
+    check(t.taken_bytes() == want_total && t.wasted_bytes() == 0, "loop: no waste");
+    check(t.reserved_bytes() - t.taken_bytes() < 8 * G, "only the open slab's tail is unused");
+    // Low memory: the tail is still usable when a new slab cannot be had.
+    FakeHeap::reset(8 * G);
+    BackingSlab<void* (*)(size_t, size_t)> u(FakeHeap::alloc, G, 8 * G);
+    check(u.take_some(6 * G, &got) != nullptr && got == 6 * G, "low: first");
+    check(u.take_some(4 * G, &got) != nullptr && got == 2 * G, "low: the tail");
+    check(u.take_some(2 * G, &got) == nullptr && got == 0, "low: then out of memory");
 }
 
 // nxwindow: NWIIU_NX_WINDOW_GRANULE_KB parsing.
@@ -193,6 +243,7 @@ int main() {
     test_slab_carving();
     test_slab_low_memory();
     test_give_back();
+    test_take_some();
     test_granule_word();
     test_guest_mapping();
     test_small_granule_slab();

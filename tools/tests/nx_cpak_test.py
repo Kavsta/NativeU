@@ -3,6 +3,7 @@
 Set CPAK_READER=<content_pack_test binary> to also read the pack back with the C++ runtime reader (cross-check)."""
 import os
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,143 @@ class CpakTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0)
             self.assertIn("clash", r.stdout + r.stderr)
             self.assertFalse((t / "o2" / "content.cpak").exists())
+
+
+def tree2(root):
+    """Compressible, incompressible and mixed files (relsize: chunked zstd packs)."""
+    rnd = random.Random(9)
+    words = [b"yarn", b"wool", b"stitch", b"bead", b"button", b"\n", b"0123"]
+    text = lambda n: b"".join(rnd.choice(words) for _ in range(n // 4))[:n]
+    noise = lambda n: bytes(rnd.getrandbits(8) for _ in range(n))
+    files = {"Stage/Text.gfa": text(700000), "Stage/noise.bfstm": noise(150000),
+             "Stage/Sub/Mixed.bin": text(90000) + noise(80000) + text(50000), "a.txt": b"hello", "empty.bin": b""}
+    for name, data in files.items():
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(data)
+    (root / "EmptyDir").mkdir()
+    return files
+
+
+class CpakZstdTest(unittest.TestCase):
+    Z = ("--zstd", "--level", "5", "--chunk-kb", "64", "--threads", "3")
+
+    def test_min_file_gain(self):
+        # a file that shrinks less than --min-file-gain stays raw (streams: no decode on their reads)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            rnd = random.Random(4)
+            (t / "content").mkdir()
+            # ~6 % compressible: 60 KiB of zeros in 1 MiB of noise
+            (t / "content" / "bgm.bfstm").write_bytes(bytes(rnd.getrandbits(8) for _ in range(1 << 20)) + bytes(60 << 10))
+            run("pack", t / "content", t / "a", *self.Z)
+            self.assertIn("0 chunked files", run("info", t / "a" / "content.cpak").stdout)
+            run("pack", t / "content", t / "b", *self.Z, "--min-file-gain", "3")
+            self.assertIn("1 chunked files", run("info", t / "b" / "content.cpak").stdout)
+            for d in "ab":
+                self.assertIn("OK", run("verify", t / d / "content.cpak", "--src", t / "content").stdout)
+
+    def test_only_prefix(self):
+        # --only PREFIX: a sub-tree pack holds exactly the files below the prefixes, and equals those files
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            rnd = random.Random(6)
+            for name in ("map/a.gfa", "map/deep/b.gfa", "snd/c.gfa", "top.txt"):
+                (t / "content" / name).parent.mkdir(parents=True, exist_ok=True)
+                (t / "content" / name).write_bytes(bytes(rnd.choice(b"abcd") for _ in range(90000)))
+            run("pack", t / "content", t / "full")
+            run("compress", t / "full" / "content.cpak", t / "sub", "--chunk-kb", 64, "--only", "map/")
+            info = run("info", t / "sub" / "content.cpak").stdout
+            self.assertIn("2 files", info)
+            sub = t / "subsrc"
+            shutil.copytree(t / "content" / "map", sub / "map")
+            self.assertIn("OK", run("verify", t / "sub" / "content.cpak", "--src", sub).stdout)
+
+    def test_zstd_pack_verify_determinism_reader(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            files = tree2(t / "content")
+            run("pack", t / "content", t / "p1", *self.Z, "--part-cap", 200000)
+            run("pack", t / "content", t / "p2", *self.Z, "--part-cap", 200000)
+            names = sorted(p.name for p in (t / "p1").iterdir())
+            self.assertGreaterEqual(len(names), 3)                       # index + at least 2 parts
+            for n in names:
+                self.assertEqual((t / "p1" / n).read_bytes(), (t / "p2" / n).read_bytes(), n)
+            self.assertFalse(list((t / "p1").glob("*.tmp")))
+            raw = sum(len(v) for v in files.values())
+            stored = sum(p.stat().st_size for p in (t / "p1").iterdir())
+            self.assertLess(stored, raw * 0.6)
+            info = run("info", t / "p1" / "content.cpak").stdout
+            self.assertIn("version 2: chunk 64 KiB", info)
+            self.assertIn("2 chunked files", info)                       # noise, a.txt and the empty file stay raw
+            self.assertIn("OK", run("verify", t / "p1" / "content.cpak", "--src", t / "content").stdout)
+            reader = os.environ.get("CPAK_READER")
+            if reader:
+                r = subprocess.run([reader, str(t / "p1" / "content.cpak"), str(t / "content")], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("cross-check OK", r.stdout)
+
+    def test_compress_from_pack_equals_pack_from_files(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            tree2(t / "content")
+            run("pack", t / "content", t / "v1")                         # version 1
+            run("pack", t / "content", t / "direct", *self.Z)
+            run("compress", t / "v1" / "content.cpak", t / "conv", *self.Z[1:])
+            for n in sorted(p.name for p in (t / "direct").iterdir()):
+                self.assertEqual((t / "direct" / n).read_bytes(), (t / "conv" / n).read_bytes(), n)
+            # version 2 -> version 2 with another chunk size: same content
+            run("compress", t / "conv" / "content.cpak", t / "again", "--level", "3", "--chunk-kb", "16", "--threads", "2")
+            self.assertIn("OK", run("verify", t / "again" / "content.cpak", "--src", t / "content").stdout)
+            self.assertIn("chunk 16 KiB", run("info", t / "again" / "content.cpak").stdout)
+            r = run("compress", t / "v1" / "content.cpak", t / "v1", ok=False)
+            self.assertNotEqual(r.returncode, 0)                          # never onto the source pack
+
+    def test_dry_run_and_corruption(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            tree2(t / "content")
+            out = run("pack", t / "content", t / "dry", *self.Z, "--dry-run").stdout
+            self.assertIn("dry run", out)
+            self.assertFalse((t / "dry").exists())
+            run("pack", t / "content", t / "p", *self.Z)
+            part = t / "p" / "content.cpak.000"
+            data = bytearray(part.read_bytes())
+            data[4096 + 30] ^= 0x40                                       # inside a chunk of an early file
+            part.write_bytes(bytes(data))
+            r = run("verify", t / "p" / "content.cpak", ok=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("BAD", r.stdout)
+            r = run("pack", t / "content", t / "q", "--zstd", "--chunk-kb", "100", ok=False)
+            self.assertNotEqual(r.returncode, 0)                          # not a power of two
+
+    def test_streamed_big_files(self):
+        # files above WHOLE_MAX are streamed in segments (decided on the first one): same content, reader agrees
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            tree2(t / "content")
+            env = dict(os.environ, NX_CPAK_WHOLE_MAX="100000", NX_CPAK_SEGMENT="131072")
+            r = subprocess.run([sys.executable, str(TOOL), "pack", str(t / "content"), str(t / "p"), *self.Z],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("OK", run("verify", t / "p" / "content.cpak", "--src", t / "content").stdout)
+            reader = os.environ.get("CPAK_READER")
+            if reader:
+                r = subprocess.run([reader, str(t / "p" / "content.cpak"), str(t / "content")], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_dictionary(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            files = tree2(t / "content")
+            (t / "dict.bin").write_bytes(files["Stage/Text.gfa"][:20000])
+            run("pack", t / "content", t / "p", *self.Z, "--dict", t / "dict.bin")
+            self.assertIn("dict 20000 B", run("info", t / "p" / "content.cpak").stdout)
+            self.assertIn("OK", run("verify", t / "p" / "content.cpak", "--src", t / "content").stdout)
+            reader = os.environ.get("CPAK_READER")
+            if reader:
+                r = subprocess.run([reader, str(t / "p" / "content.cpak"), str(t / "content")], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

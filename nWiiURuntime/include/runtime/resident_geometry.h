@@ -89,6 +89,31 @@ public:
         return entry;
     }
 
+    // nxrendergrow NWIIU_NX_RENDER_BOUND: entries nobody can reach any more.
+    // get() finds an entry by its owner pointer, so once the cache holds the
+    // only reference to the owner (its PREP-DRAW record / stream-cache entry
+    // is gone) the entry can never hit again. An entry a pending command
+    // still holds (EntryPtr use_count > 1) is kept. dry_run counts only.
+    struct SweepResult { size_t entries{}, bytes{}; };
+    SweepResult sweep_orphans(bool dry_run = false) {
+        SweepResult r;
+        for (auto it = lru_.begin(); it != lru_.end();) {
+            if (it->use_count() == 1 && (*it)->owner.use_count() == 1) {
+                const size_t n = bytes_of(*(*it)->owner);
+                ++r.entries;
+                r.bytes += n;
+                if (!dry_run) {
+                    bytes_ -= n;
+                    index_.erase((*it)->owner.get());
+                    it = lru_.erase(it);
+                    continue;
+                }
+            }
+            ++it;
+        }
+        return r;
+    }
+
     void clear() { index_.clear(); lru_.clear(); bytes_ = 0; }
     static size_t bytes_of(const std::vector<Elem>& v) { return v.size() * sizeof(Elem); }
     size_t bytes() const { return bytes_; }

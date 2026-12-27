@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include "nx/cpu_test_clock.h"
 #include "nx/gpu_test_clock.h"
 
 #include <cstdio>
@@ -146,6 +147,10 @@ void update_overlay(const watchdog::Detector& d, uint64_t t, uint64_t presents) 
             if (const uint32_t mhz = gputest::parse_mhz(std::getenv("NWIIU_NX_GPU_TEST_MHZ")); mhz != 0 && k > 0 &&
                 static_cast<size_t>(k) < sizeof tag)
                 std::snprintf(tag + k, sizeof tag - k, " GPU TEST %u MHz", static_cast<unsigned>(mhz));
+            k = static_cast<int>(std::strlen(tag));  // nxcpuclk
+            if (const uint32_t mhz = cputest::parse_mhz(std::getenv("NWIIU_NX_CPU_TEST_MHZ")); mhz != 0 && k > 0 &&
+                static_cast<size_t>(k) < sizeof tag)
+                std::snprintf(tag + k, sizeof tag - k, " CPU TEST %u MHz", static_cast<unsigned>(mhz));
             if (tag[0] == '\0') std::snprintf(tag, sizeof tag, "?");
         }
         char tl[overlay::kCols + 8];

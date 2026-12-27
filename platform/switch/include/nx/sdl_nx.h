@@ -3,8 +3,10 @@
 // everything else (window, events, audio, gamepad, properties) -> nx_sdl_core.cpp.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <vector>
 
 struct NxGpuStats {
@@ -25,6 +27,7 @@ struct NxGpuStats {
     // ring waits (throttle + SDL fences + maps), sdl_fence = SDL_WaitForGPUFences that blocked, map = transfer maps
     // that waited for their submit; inflight_max = peak submits in flight.
     uint64_t idle_waits{0}, fence_waits{0}, sdl_fence_waits{0}, map_waits{0}, inflight_max{0};
+    uint64_t xfer_flush_bytes{0}, xfer_flushes{0};  // nxxfer: cached upload ranges cleaned before submit
     uint64_t cycle_allocs{0};  // transfer-buffer cycles that needed new memory (spares exhausted)
     // deko3d memory blocks come from the libnx (malloc) heap: reserved = blocks, live = allocated inside them.
     uint64_t image_reserved_mib{0}, image_live_mib{0}, buffer_reserved_mib{0}, buffer_live_mib{0};
@@ -33,13 +36,19 @@ struct NxGpuStats {
     uint64_t dk_cmds{0}, uniform_bytes{0}, uniform_pushes{0}, ubo_binds{0}, pipeline_skips{0};
     uint64_t host_reserved_mib{0}, host_live_mib{0}, code_reserved_mib{0};
     uint64_t gpu_busy_ns{0}, gpu_busy_spans{0};  // nxsync NWIIU_NX_GPU_BUSY: union of submit timestamp spans
+    uint64_t barriers{0};                        // nxscalectl: full barriers recorded
+    std::array<uint64_t, 5> live_aniso{};        // nxscalectl: live samplers by max anisotropy 1/2/4/8/16
 };
 
 NxGpuStats nx_sdl_gpu_stats();
 // nxgpu NWIIU_NX_GPU_PASS=1: per-pass GPU cost report text for the passes since the last call (resets); false = off / none.
-bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap);
+bool nx_sdl_gpu_pass_report(double frames, unsigned top_n, char* out, size_t cap, char* merged = nullptr,
+                            size_t merged_cap = 0);
 // nxprewarm: one "nxprewarm:" log line (lock wait/hold, prefetch, pack reader) when NWIIU_NX_PREWARM_STATS=1, else nothing.
 void nx_sdl_gpu_prewarm_stats(const char* why);
+// nxpredgate NWIIU_NX_PRED_CENSUS=1: uniform-predicate census lines ('\n' separated; summary first, then the top
+// shaders by draws) for the draws since the last call (resets); false = off / no draws.
+bool nx_sdl_gpu_pred_report(unsigned top_shaders, char* out, size_t cap);
 
 // nxmembudget: memory the shim holds outside the texture/buffer objects the renderer asked for (host pool):
 // command buffers (open + idle) with their command memory and uniform ring chunks, transfer buffers and the
@@ -59,6 +68,10 @@ NxGpuMemStats nx_sdl_gpu_mem_stats();
 uint64_t nx_sdl_trim_spares(uint64_t want);
 uint64_t nx_sdl_trim_rings(uint64_t want, unsigned keep_uniform_chunks);
 
+// nxhandheldA: configure the npads (Player 1 + handheld, standard styles) and the touch screen, once per process.
+// Returns true for the call that configured. Used by the SDL pad shim and the profile picker (nx_profile_menu.cpp).
+bool nx_hid_setup();
+
 // nxslow: HID pad activity seen by the shim (SDL_UpdateGamepads): samples, button-set changes, first real input.
 struct NxPadActivity {
     uint64_t samples{0}, changes{0}, buttons{0};
@@ -69,11 +82,15 @@ struct NxPadActivity {
     uint64_t fake_samples{0};  // nxinput: samples with NWIIU_NX_FAKE_HID bits (0 on a real play run)
 };
 NxPadActivity nx_sdl_pad_activity();
+// nxbench: the NWIIU_NX_FAKE_HID route's active segment and segment count (0 before the first pad poll / no route).
+void nx_sdl_fake_route(int* active, int* segments, uint64_t* seg_t0 /* FakeHidRoute::kMaxSeg values */);
 
 // SDL_RenderPresent count and the last presented window picture (RGBA8 1280x720), for the self-capture.
 uint64_t nx_sdl_presents();
 // best5: the guest's own swap count (runtime cards excluded); the splash holds until the first guest frame.
 void nx_sdl_note_guest_swaps(uint64_t guest_swaps);
+// bootimg early: show the title boot picture on a standalone presenter at the earliest init step (see nx_sdl_render.cpp).
+void nx_boot_image_early(const std::filesystem::path& title_root);
 // nxfix2: audout pump counters (the pump thread must not log: log() from it faulted in _write_r on hardware-like Ryujinx).
 // Writes one log-ready line into out and returns true when the pump is live; false = audio off.
 bool nx_sdl_audio_line(char* out, unsigned n);

@@ -1,6 +1,9 @@
 // nxm2: SDL3 core subset for NativeU on Horizon: init, one fixed 1280x720 "window", properties, hints, errors,
 // time. Gamepad = libnx HID (nxm3, below); events and audio are inert here (audout comes later).
+#include "runtime/thread_cpu.h"
 #include "nx/audio_ring.h"
+#include "nx/audio_transition.h"
+#include "runtime/load_block.h"
 #include "nx/fake_hid.h"
 #include "runtime/pad_read_stats.h"
 #include "nx/hid_map.h"
@@ -21,6 +24,7 @@
 
 #include <map>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <variant>
@@ -57,10 +61,61 @@ struct SDL_AudioStream {
     std::atomic<uint64_t> buffers_played{0};
     nwii::nx::pcm::Level level;          // best7 nxpcm: is the PCM sound or zeros
     bool live{false};
+    // nxaudio5: transition fade / stall loop (nx/audio_transition.h; off = the ring's own fill + concealment)
+    std::unique_ptr<nwii::nx::audio::Transition> trans;
+    std::atomic<uint64_t> t_fades_out{0}, t_fades_in{0}, t_quiet_ms{0}, t_trimmed_ms{0}, t_loops{0}, t_aborts{0};
+    std::atomic<uint32_t> t_state{0};
+    // nxaudio5 NWIIU_NX_AUDIO_DUMP=<path>: the final PCM (s16 stereo 48 kHz, raw) + <path>.csv (one row per buffer:
+    // index, real frames, queued, transition state, weight, load hint). Diagnostics (rig) only; capped by
+    // NWIIU_NX_AUDIO_DUMP_S (default 600 s).
+    std::FILE* dump{nullptr};
+    std::FILE* dump_meta{nullptr};
+    uint64_t dump_left{0};
 };
 namespace {
 constexpr uint32_t kOutFrames = 1024;
 constexpr uint32_t kOutBuffers = 3;
+// one audout buffer: ring -> out (transition state machine when on), stats, dump
+void pump_fill(SDL_AudioStream* s, int16_t* out, uint32_t frames) {
+    const uint32_t q = s->ring.queued();
+    const bool hint = nwii::runtime::loadblock::episode_open_flag().load(std::memory_order_relaxed);
+    const float gain = s->gain.load(std::memory_order_relaxed);
+    uint32_t real;
+    if (s->trans) {
+        auto& t = *s->trans;
+        real = t.pop(s->ring, out, frames, hint);
+        if (gain < 1.0f)
+            for (uint32_t i = 0; i < frames * 2; ++i) out[i] = static_cast<int16_t>(static_cast<float>(out[i]) * (gain < 0 ? 0 : gain));
+        s->t_state.store(static_cast<uint32_t>(t.state()), std::memory_order_relaxed);
+        s->t_fades_out.store(t.fades_out(), std::memory_order_relaxed);
+        s->t_fades_in.store(t.fades_in(), std::memory_order_relaxed);
+        s->t_quiet_ms.store(t.quiet_frames() / 48, std::memory_order_relaxed);
+        s->t_trimmed_ms.store(t.trimmed() / 48, std::memory_order_relaxed);
+        s->t_loops.store(t.loops(), std::memory_order_relaxed);
+        s->t_aborts.store(t.aborts(), std::memory_order_relaxed);
+    } else {
+        real = s->ring.pop_fill(out, frames, gain);
+    }
+    s->level.add(out, frames * 2);  // best7 nxpcm
+    if (s->dump != nullptr && s->dump_left >= frames) {
+        std::fwrite(out, 4, frames, s->dump);
+        s->dump_left -= frames;
+        if (s->dump_meta != nullptr)
+            std::fprintf(s->dump_meta, "%llu,%u,%u,%u,%.3f,%d\n", static_cast<unsigned long long>(s->buffers_played.load()),
+                         real, q, s->trans ? static_cast<unsigned>(s->trans->state()) : 0u,
+                         s->trans ? static_cast<double>(s->trans->weight()) : 0.0, hint ? 1 : 0);
+        if (s->buffers_played.load(std::memory_order_relaxed) % 64 == 0) {
+            std::fflush(s->dump);
+            if (s->dump_meta != nullptr) std::fflush(s->dump_meta);
+        }
+        if (s->dump_left < frames) {
+            std::fclose(s->dump);
+            s->dump = nullptr;
+            if (s->dump_meta != nullptr) std::fclose(s->dump_meta);
+            s->dump_meta = nullptr;
+        }
+    }
+}
 void audio_pump(SDL_AudioStream* s) {
     struct Done { SDL_AudioStream* s; ~Done() { s->pump_done.store(true, std::memory_order_release); } } done{s};
     nwii::runtime::threadrole::apply(nwii::runtime::threadrole::Role::audio);
@@ -72,7 +127,7 @@ void audio_pump(SDL_AudioStream* s) {
         bufs[i].buffer_size = bytes;
         bufs[i].data_size = bytes;
         bufs[i].data_offset = 0;
-        s->ring.pop_fill(static_cast<int16_t*>(mem), kOutFrames, s->gain.load(std::memory_order_relaxed));
+        pump_fill(s, static_cast<int16_t*>(mem), kOutFrames);
         armDCacheFlush(mem, bytes);
         audoutAppendAudioOutBuffer(&bufs[i]);
     }
@@ -80,11 +135,11 @@ void audio_pump(SDL_AudioStream* s) {
         AudioOutBuffer* released = nullptr;
         u32 count = 0;
         if (R_FAILED(audoutWaitPlayFinish(&released, &count, 100'000'000ull)) || released == nullptr) continue;
-        s->ring.pop_fill(static_cast<int16_t*>(released->buffer), kOutFrames, s->gain.load(std::memory_order_relaxed));
-        s->level.add(static_cast<const int16_t*>(released->buffer), kOutFrames * 2);
+        pump_fill(s, static_cast<int16_t*>(released->buffer), kOutFrames);
         armDCacheFlush(released->buffer, bytes);
         audoutAppendAudioOutBuffer(released);
         s->buffers_played.fetch_add(1, std::memory_order_relaxed);
+        nwii::runtime::thrcensus::beat();
     }
 }
 SDL_AudioStream* g_audio_stream = nullptr;  // the pump's stream (static in SDL_OpenAudioDeviceStream)
@@ -111,6 +166,18 @@ bool nx_sdl_audio_line(char* out, unsigned n) {
                   static_cast<unsigned long long>(s->ring.dropped() / 48), s->ring.queued() / 48,
                   static_cast<unsigned long long>(s->level.loud.load()),
                   static_cast<unsigned long long>(s->level.buffers.load()), s->level.take_peak());
+    if (s->trans) {  // nxaudio5
+        const size_t used = std::strlen(out);
+        if (used < n)
+            std::snprintf(out + used, n - used, " | nxaudio5: %s state=%u fades_out=%llu fades_in=%llu aborts=%llu quiet_ms=%llu trimmed_ms=%llu loops=%llu",
+                          s->trans->config().mode == nwii::nx::audio::TransitionMode::loop ? "loop" : "fade",
+                          s->t_state.load(), static_cast<unsigned long long>(s->t_fades_out.load()),
+                          static_cast<unsigned long long>(s->t_fades_in.load()),
+                          static_cast<unsigned long long>(s->t_aborts.load()),
+                          static_cast<unsigned long long>(s->t_quiet_ms.load()),
+                          static_cast<unsigned long long>(s->t_trimmed_ms.load()),
+                          static_cast<unsigned long long>(s->t_loops.load()));
+    }
     return true;
 }
 
@@ -293,6 +360,31 @@ SDL_AudioStream* SDL_OpenAudioDeviceStream(SDL_AudioDeviceID, const SDL_AudioSpe
         stream.ring.set_conceal(cv == nullptr || cv[0] != '0');
         nwii::nx::log("nxaudio2: underrun concealment %s", stream.ring.conceal() ? "on" : "off");
     }
+    {   // nxaudio5: transition fade / stall loop (replaces the concealment when on)
+        const auto tc = nwii::nx::audio::parse_transition([](const char* k) { return static_cast<const char*>(std::getenv(k)); });
+        if (tc.mode != nwii::nx::audio::TransitionMode::off) {
+            stream.trans = std::make_unique<nwii::nx::audio::Transition>(tc);
+            nwii::nx::log("nxaudio5: transition %s fade_out_ms=%u fade_in_ms=%u low_ms=%u hint_low_ms=%u stall_ms=%u resume_ms=%u keep_ms=%u loop_ms=%u xfade_ms=%u out_load_ms=%u in_load_ms=%u quiet_drain_pct=%u probe_ms=%u/%u",
+                          tc.mode == nwii::nx::audio::TransitionMode::loop ? "stall-loop" : "fade", tc.fade_out / 48,
+                          tc.fade_in / 48, tc.low / 48, tc.hint_low / 48, tc.stall / 48, tc.resume_hold / 48,
+                          tc.keep / 48, tc.loop_len / 48, tc.loop_xfade / 48, tc.fade_out_load / 48, tc.fade_in_load / 48,
+                          tc.quiet_drain_pct, tc.probe / 48, tc.probe_every / 48);
+        }
+        if (const char* dp = std::getenv("NWIIU_NX_AUDIO_DUMP"); dp != nullptr && dp[0] != '\0' && dp[0] != '0') {
+            const char* ds = std::getenv("NWIIU_NX_AUDIO_DUMP_S");
+            long sec = ds != nullptr ? std::strtol(ds, nullptr, 10) : 600;
+            sec = sec < 1 ? 1 : sec > 3600 ? 3600 : sec;
+            stream.dump = std::fopen(dp, "wb");
+            if (stream.dump != nullptr) {
+                std::setvbuf(stream.dump, nullptr, _IOFBF, 256 * 1024);
+                stream.dump_left = static_cast<uint64_t>(sec) * 48000;
+                const std::string meta = std::string(dp) + ".csv";
+                stream.dump_meta = std::fopen(meta.c_str(), "w");
+                if (stream.dump_meta != nullptr) std::fprintf(stream.dump_meta, "buffer,real,queued,state,weight,hint\n");
+            }
+            nwii::nx::log("nxaudio5: AUDIO-DUMP %s %s (%ld s max)", dp, stream.dump != nullptr ? "open" : "FAILED", sec);
+        }
+    }
     stream.running = true;
     stream.pump_done = false;
     rc = threadCreate(&g_pump_thread, audio_pump_entry, &stream, nullptr, kPumpStack, kPumpPrio, -2);
@@ -325,6 +417,8 @@ void SDL_DestroyAudioStream(SDL_AudioStream* s) {
         audoutStopAudioOut();
         audoutExit();
         s->live = false;
+        if (s->dump != nullptr) { std::fclose(s->dump); s->dump = nullptr; }  // nxaudio5
+        if (s->dump_meta != nullptr) { std::fclose(s->dump_meta); s->dump_meta = nullptr; }
     }
 }
 bool SDL_ResumeAudioStreamDevice(SDL_AudioStream*) { return true; }
@@ -378,9 +472,9 @@ void pad_init_once() {
     if (g_pad_ready) return;
     // Player 1 + handheld (padInitializeDefault), every standard style: Pro Controller / handheld / Joy-Con pair /
     // single left or right Joy-Con. Touch is initialised too (harmless; the GamePad touch screen has no source yet).
-    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    // nxhandheldA: the npad configuration itself is shared with the profile picker (configured once per process).
+    nx_hid_setup();
     padInitializeDefault(&g_pad);
-    hidInitializeTouchScreen();
     g_pad_ready = true;
 }
 
@@ -507,6 +601,13 @@ void SDL_GUIDToString(SDL_GUID, char* out, int cb) {
 }
 
 }  // extern "C"
+
+void nx_sdl_fake_route(int* active, int* segments, uint64_t* seg_t0) {
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    *active = g_fake_hid.active;
+    *segments = g_fake_hid.segs;
+    std::memcpy(seg_t0, g_fake_hid.seg_t0, sizeof g_fake_hid.seg_t0);
+}
 
 NxPadActivity nx_sdl_pad_activity() {
     std::lock_guard<std::mutex> lock(g_pad_mutex);

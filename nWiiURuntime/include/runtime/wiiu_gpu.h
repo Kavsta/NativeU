@@ -1,5 +1,10 @@
 #pragma once
+#include "runtime/pipeline_key_log.h"
+#include "runtime/dynres.h"
+#include "runtime/feat_registry.h"
+#include "runtime/rsw_view.h"
 #include "runtime/key_less.h"
+#include "runtime/render_bound.h"
 #include "runtime/frame_timeline.h"
 
 #include "runtime/frame_log.h"
@@ -8,7 +13,11 @@
 #include "runtime/cp_prof.h"
 #include "runtime/uniform_direct.h"
 #include "runtime/uniform_pool.h"
+#include "runtime/uniform_regspan.h"
+#include "runtime/ublock_bind.h"
+#include "runtime/nx_alpha_fold.h"
 #include "runtime/gpu_time.h"
+#include "runtime/mtl_draw_direct.h"
 #include "runtime/gx2_visibility.h"
 #include "runtime/compile_progress.h"
 #include "runtime/draw_skip.h"
@@ -29,10 +38,12 @@
 #include "runtime/sdl_vertex_slab.h"
 #include "runtime/tex_upload_batch.h"
 #include "runtime/so_batch.h"
+#include "runtime/draw_packet.h"
 #include <unordered_map>
 #include "runtime/latte_shader.h"
 #include "runtime/latte_so_gather.h"
 #include "runtime/msl_convert.h"
+#include "runtime/msl_shgen.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/spirv_lease.h"
@@ -63,15 +74,48 @@
 // nxrender R2b: Switch SDL_GPU shim (platform/switch nx_sdl_gpu.cpp) push of an
 // image whose zero hole is not stored: head bytes, hole bytes, tail bytes.
 // zero_hole = write zeros into the hole, else leave it unwritten.
+void nx_gpu_vis_swap();  // nxvis NWIIU_NX_DRAW_VIS: a guest swap, from the recording thread
 bool nx_gpu_push_uniform_sparse(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot,
                                 const void* head, uint32_t head_bytes, uint32_t hole_bytes,
                                 const void* tail, uint32_t tail_bytes, bool zero_hole);
+// nxregspan: push only the non-zero parts of a stage image (0 = not pushed, 1 = ok, 2 / 3 = verify equal / differs).
+int nx_gpu_push_uniform_spans(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot,
+                              const nwii::runtime::regspan::Piece* pieces, int n, uint32_t length, const void* ref);
+#endif
+#if defined(__SWITCH__) || defined(NWIIU_UBLOCK_FAKE)
+// nxublock step 1 (ublock_bind.h): bind a GPU range as uniform buffer `slot` (1..15) of a graphics stage
+// (0 vertex, 1 fragment) for the following draws, and hand out GPU-visible memory for block slots. The Switch shim
+// (nx_sdl_gpu.cpp) implements them; renderer_fake_gpu_test.cpp defines NWIIU_UBLOCK_FAKE and its own.
+#define NWIIU_UBLOCK_RANGE_API 1
+bool nx_gpu_bind_uniform_range(SDL_GPUCommandBuffer* cb, int stage, uint32_t slot, uint64_t gpu, uint32_t size);
+uint8_t* nx_gpu_ublock_chunk(SDL_GPUDevice* device, uint32_t bytes, uint64_t* gpu);
+// nxalphafold NWIIU_NX_ALPHA_FOLD (nx_alpha_fold.h): the fragment shader of `info` in its DKSH variant `variant`
+// ("af" = alpha-test block folded, early_fragment_tests). A missing variant gives the plain shader, never an error.
+#define NWIIU_NX_SHADER_VARIANT_API 1
+SDL_GPUShader* nx_gpu_create_shader_variant(SDL_GPUDevice* device, const SDL_GPUShaderCreateInfo* info,
+                                            const char* variant);
+// nxrswview: a sampling-only view of `base` with a component swizzle (0-3 = R G B A, 4 = zero, 5 = one); released
+// with SDL_ReleaseGPUTexture. Null = out of descriptors.
+SDL_GPUTexture* nx_gpu_swizzle_view(SDL_GPUDevice* device, SDL_GPUTexture* base, const uint8_t swizzle[4]);
 #endif
 
 namespace nwii::runtime {
 
 class WiiUGpu {
 public:
+    using PipelineKey =
+        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
+                   std::array<uint32_t, 7>>;
+    // nxdrawpkt slot 4 NWIIU_NX_DRAW_PACKET (draw_packet.h pipe_slot): the draw site's stored pipeline. Set by the
+    // renderer right before draw(); draw() consumes it for its first graphics_pipeline lookup (render thread only:
+    // the active hint is thread-local, so prewarm / async workers never see it).
+    struct PipeHint {
+        drawpkt::PipeEntry<PipelineKey, SDL_GPUGraphicsPipeline>* entry{};
+        drawpkt::SlotStats* stats{};
+        bool verify{};
+        uint32_t faults{};
+    };
+    void set_pipe_hint(const PipeHint& hint) { pipe_hint_ = hint; }
     // nxrender R2b NWIIU_NX_UNIFORM_SPARSE (Switch only): the renderer names
     // the zero hole of the next draw's stage images (unidirect::fetch_hole);
     // consumed by that draw (stream path) and cleared by every draw().
@@ -80,6 +124,40 @@ public:
         pending_hole_vs_ = vertex;
         pending_hole_fs_ = fragment;
     }
+    // nxregspan NWIIU_NX_UNIFORM_REGSPAN: the register extent of the next draw's stage images (regspan::kWhole =
+    // push them whole); consumed by that draw (stream path) and cleared by every draw().
+    void set_uniform_regs(uint32_t vertex, uint32_t fragment, bool verify) {
+        pending_regs_vs_ = vertex;
+        pending_regs_fs_ = fragment;
+        regspan_verify_ = verify;
+    }
+    // Verify: slots compared / found different since the last call.
+    std::pair<uint64_t, uint64_t> take_regspan_checks() {
+        return {std::exchange(regspan_checked_, 0), std::exchange(regspan_bad_, 0)};
+    }
+    // nxublock step 1 NWIIU_NX_UBLOCK_BIND=1 (stream path): the block ranges the next draw binds per stage; they
+    // travel with that draw's staged uniform slot and are bound right after its push. Cleared by every draw().
+    void set_ublock_binds(int stage, std::span<const ublock::UBind> binds) {
+        pending_ubind_[stage & 1].assign(binds.begin(), binds.end());
+    }
+    static constexpr bool ublock_range_api() {
+#if defined(NWIIU_UBLOCK_RANGE_API)
+        return true;
+#else
+        return false;
+#endif
+    }
+    // GPU-visible memory for block slots (ublock::ChunkBacking's provider)
+    bool ublock_chunk(uint32_t bytes, uint8_t*& cpu, uint64_t& gpu) {
+#if defined(NWIIU_UBLOCK_RANGE_API)
+        cpu = nx_gpu_ublock_chunk(device_, bytes, &gpu);
+        return cpu != nullptr;
+#else
+        (void)bytes, (void)cpu, (void)gpu;
+        return false;
+#endif
+    }
+    uint64_t ublock_binds_sent() const { return ublock_binds_sent_; }
     // nxrender R3 NWIIU_RESIDENT_INDEX=1 (default off, stream path): the next
     // draw's indices are this PREP-DRAW record's vector; they get one resident
     // GPU index buffer instead of a staging copy + upload every frame.
@@ -127,6 +205,16 @@ public:
     void stage_frame_end() {
         // gbuf NWIIU_BATCH_PASS_ALIGN: a due batch never carries into the next frame.
         if (const char* why = gate_.at_frame_end()) flush(why);
+        if (ds_agg_.n != 0) {  // nxdrawfast NWIIU_NX_DRAW_STAGES: one line per 300 swaps
+            if (const auto line = ds_agg_.swap(stage_swap_); !line.empty()) framelog::print("%s\n", line.c_str());
+        }
+        rbound_sweep();  // nxrendergrow
+        if (dd_.any() && ++dd_frames_ >= dd_report_) {  // macdirect
+            dd_stats_.dropped += mtldd::metal::take_dropped();
+            framelog::print("%s\n", mtldd::report_line(stage_swap_, dd_frames_, dd_, dd_stats_, dd_ring_).c_str());
+            dd_stats_ = {};
+            dd_frames_ = 0;
+        }
         if (++gb_frames_ == 30) {
             if (copy_dedup_on()) {
                 framelog::print("COPY-DEDUP swap=%u frames=30 skipped=%llu\n", stage_swap_,
@@ -207,9 +295,11 @@ public:
         // width/height stay the GUEST size everywhere else in the renderer.
         uint8_t scale{1};
         // NWIIU_RT_SCALE (rt_scale.h): the GPU texture is width/down x height/down
-        // (a render-side downscale such as a 1024 shadow map at 512). Never
-        // combined with scale > 1.
+        // (a render-side downscale such as a 1024 shadow map at 512). A 3/4
+        // downscale has scale 3, down 4; `down > 1` always means downscaled.
         uint8_t down{1};
+        // Integer supersample factor (NWIIU_RES_SCALE); 1 when downscaled.
+        uint32_t supersample() const { return down > 1 ? 1u : scale; }
         uint32_t gw() const { return resscale::gpu_dim(width, scale, down); }
         uint32_t gh() const { return resscale::gpu_dim(height, scale, down); }
     };
@@ -403,6 +493,7 @@ public:
         }
         // cscombo3 NWIIU_GPU_TIME (diagnostic): per-frame Metal GPU time
         if (gputime::mode() != 0 || timeline::enabled()) gputime::install_metal_hook();
+        dd_init();  // macdirect NWIIU_MTL_DRAW_DIRECT
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_LINEAR;
         info.mag_filter = SDL_GPU_FILTER_LINEAR;
@@ -618,7 +709,7 @@ public:
         return depth_array_support_ == 1;
     }
     Texture create_depth_array(uint32_t width, uint32_t height, uint32_t layers,
-                               uint32_t scale = 1) {
+                               uint32_t scale = 1, uint32_t down = 1) {
         if (!depth_array_supported()) {
             fail("no depth array format");
         }
@@ -627,8 +718,8 @@ public:
         info.format = depth_format_;
         info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width * scale;
-        info.height = height * scale;
+        info.width = resscale::gpu_dim(width, scale, down);
+        info.height = resscale::gpu_dim(height, scale, down);
         info.layer_count_or_depth = layers;
         info.num_levels = 1;
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
@@ -637,7 +728,7 @@ public:
             fail("SDL_CreateGPUTexture depth array");
         }
         return Texture{texture, width, height, HostFormat::rgba8, 1,
-                       static_cast<uint8_t>(scale)};
+                       static_cast<uint8_t>(scale), static_cast<uint8_t>(down)};
     }
 
     // Standalone depth/stencil clear (a pending clear that must land before
@@ -646,6 +737,7 @@ public:
         if (!clear.pending() || depth.handle == nullptr) {
             return;
         }
+        dynres::renderer_counts().clears.fetch_add(1, std::memory_order_relaxed);
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
             stream_.add_clear_depth(depth.handle, clear);
@@ -774,8 +866,14 @@ public:
             // (the allowlist is by size, so same-size copies match).
             std::fprintf(stderr, "RES-SCALE copy skipped: scale %u/%u -> %u/%u\n",
                          source.scale, source.down, destination.scale, destination.down);
+            if (ui_census != nullptr) {
+                ui_census->note_conflict(source.handle);
+                ui_census->note_conflict(destination.handle);
+            }
             return;
         }
+        if (why == stream::CopyWhy::rt_snapshot) dynres::renderer_counts().rt_snapshot.fetch_add(1, std::memory_order_relaxed);
+        else if (why == stream::CopyWhy::depth_snapshot) dynres::renderer_counts().depth_snapshot.fetch_add(1, std::memory_order_relaxed);
         if (dst_mip >= destination.levels || dst_mip >= 32) {
             throw std::runtime_error("GPU copy destination mip out of range");
         }
@@ -1007,25 +1105,42 @@ public:
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
     }
 
+    // NWIIU_NX_RENDER_SCALE: filtered whole-image stretch (a downscaled scene
+    // target into the guest-size scan texture, which needs COLOR_TARGET usage).
+    void blit_stretch(Texture source, Texture destination) {
+        flush("blit");
+        auto* command = command_buffer();
+        SDL_GPUBlitInfo info{};
+        info.source.texture = source.handle;
+        info.source.w = source.gw();
+        info.source.h = source.gh();
+        info.destination.texture = destination.handle;
+        info.destination.w = destination.gw();
+        info.destination.h = destination.gh();
+        info.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        info.filter = SDL_GPU_FILTER_LINEAR;
+        SDL_BlitGPUTexture(command, &info);
+        submit(command);
+    }
+
     void upload(Texture texture, std::span<const uint8_t> pixels_in) {
         flush_if_used(texture.handle, "upload");
         // pmload: guest-size pixels into a scaled target (nearest).
         std::vector<uint8_t> scaled_pixels;
         std::span<const uint8_t> pixels = pixels_in;
-        if (texture.scale > 1) {
+        if (texture.down > 1) {
+            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
+            scaled_pixels = resscale::resample_nearest(
+                pixels_in.data(), texture.width, texture.height, texture.gw(), texture.gh(),
+                static_cast<uint32_t>(pixels_in.size() /
+                                      (static_cast<size_t>(texture.width) * texture.height)));
+            pixels = scaled_pixels;
+        } else if (texture.scale > 1) {
             scaled_pixels = resscale::upsample_nearest(
                 pixels_in.data(), texture.width, texture.height,
                 static_cast<uint32_t>(pixels_in.size() /
                                       (static_cast<size_t>(texture.width) * texture.height)),
                 texture.scale);
-            pixels = scaled_pixels;
-        } else if (texture.down > 1) {
-            // NWIIU_RT_SCALE: guest-size pixels into a downscaled target (point).
-            scaled_pixels = resscale::reduce_point(
-                pixels_in.data(), texture.gw(), texture.gh(),
-                static_cast<uint32_t>(pixels_in.size() /
-                                      (static_cast<size_t>(texture.width) * texture.height)),
-                texture.down);
             pixels = scaled_pixels;
         }
         if ((gpu_sync_bits() & 2u) != 0) {
@@ -1079,11 +1194,14 @@ public:
             flush_uploads();
         }
         if (texture.handle != nullptr) {
+            swizzle_views_.release(texture.handle,
+                                   [this](SDL_GPUTexture* view) { SDL_ReleaseGPUTexture(device_, view); });
             SDL_ReleaseGPUTexture(device_, texture.handle);
         }
     }
 
     void clear(Texture target, const std::array<float, 4>& color) {
+        dynres::renderer_counts().clears.fetch_add(1, std::memory_order_relaxed);
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
             stream_.add_clear(target.handle, color);
@@ -1103,8 +1221,25 @@ public:
     }
 
     void set_query(const visibility::Token& q) { query_ = q; }
+    // nxcull NWIIU_NX_DRAW_CULL=1: a guest query is open (its draws are never dropped).
+    bool query_active() const { return bool(query_); }
+    // nxcull: the renderer drops this draw's GPU call; the per-draw hints set for it are consumed
+    // exactly as draw() would (none may leak into the next draw).
+    void skip_draw() {
+        pipe_hint_ = PipeHint{};
+        pending_hole_vs_ = pending_hole_fs_ = {};
+        pending_ubind_[0].clear(), pending_ubind_[1].clear();
+        pending_index_owner_.reset();
+    }
 
     // ---- draw submission (NWIIU_GPU_BATCH=1 records, flush() submits) ----
+    dynres::UiNative* ui_census{};  // nxscalectl NWIIU_NX_UI_NATIVE (renderer-owned; null = off)
+    void note_ui_draw(const Texture& target, const DrawExtras& extras, const Raster* raster) {
+        const bool scaled_depth = raster != nullptr && raster->depth.handle != nullptr && raster->depth.down > 1;
+        ui_census->note_draw(target.handle, scaled_depth);
+        for (const auto& t : extras.mrt) ui_census->note_draw(t.handle, scaled_depth);
+    }
+
     void draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
               const LatteTranslation& translated, Texture target,
               std::span<const VertexStream> streams,
@@ -1115,17 +1250,23 @@ public:
               std::span<const Texture> sampled,
               const DrawExtras& extras = {},
               const Raster* raster = nullptr) {
+        const PipeHintScope pipe_scope(pipe_hint_);  // nxdrawpkt slot 4
+        if (ui_census != nullptr) note_ui_draw(target, extras, raster);
         const auto t0 = timing_now();
         if (gpu_batch_mode() == 2) {
             stream_draw(key, translated, target, streams, indices,
                         vertex_uniforms, fragment_uniforms, vertex_sampled,
                         sampled, extras, raster);
             pending_hole_vs_ = pending_hole_fs_ = {};
+            pending_regs_vs_ = pending_regs_fs_ = regspan::kWhole;
+            pending_ubind_[0].clear(), pending_ubind_[1].clear();
             pending_index_owner_.reset();
             timing_note(t0, false);
             return;
         }
         pending_hole_vs_ = pending_hole_fs_ = {};  // only the stream path stores compact images
+        pending_regs_vs_ = pending_regs_fs_ = regspan::kWhole;
+        pending_ubind_[0].clear(), pending_ubind_[1].clear();
         pending_index_owner_.reset();
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
@@ -1172,9 +1313,11 @@ public:
             stream_draw_rects(key, translated, target, streams, rects,
                               base_vertex_uniforms, fragment_uniforms,
                               vertex_sampled, sampled, extras, raster);
+            pending_ubind_[0].clear(), pending_ubind_[1].clear();
             timing_note(t0, false);
             return;
         }
+        pending_ubind_[0].clear(), pending_ubind_[1].clear();
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_rects_immediate(key, translated, target, streams, rects,
@@ -1268,6 +1411,7 @@ private:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        ubinds_.clear();  // nxublock
         if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
@@ -1375,10 +1519,13 @@ public:
             rec.index_offset = stage(std::span<const uint8_t>{
                 reinterpret_cast<const uint8_t*>(indices.data()),
                 indices.size_bytes()});
+            ++dd_stats_.idx_staged;
+        } else {
+            ++dd_stats_.idx_resident;
         }
-        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_, 1);
+        rec.fragment_uniform = stage_uniform_direct(fragment_uniforms, uni_dedupe_fs_, pending_hole_fs_, 1, pending_regs_fs_);
         rec.sub_first = static_cast<uint32_t>(subs_.size());
-        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_, 0),
+        subs_.push_back({stage_uniform_direct(vertex_uniforms, uni_dedupe_vs_, pending_hole_vs_, 0, pending_regs_vs_),
                          static_cast<uint32_t>(indices.size()), extras.first_instance, query_});
         rec.sub_count = 1;
         has_queries_ |= bool(query_);
@@ -1452,6 +1599,11 @@ public:
                                 : std::chrono::steady_clock::time_point{};
         };
         const auto plan_start = phase_now();
+        // nxdrawfast NWIIU_NX_DRAW_STAGES: flush phases + the encode split of 1 draw in n
+        const bool ds_on = ds_agg_.n != 0;
+        const auto ds_now = [ds_on] { return ds_on ? cpprof::now_ns() : uint64_t{0}; };
+        uint64_t ds_t[5]{};  // plan, upload, encode, submit starts, end
+        ds_t[0] = ds_now();
         stream::PlanStats stats;
         auto plan = stream::build_plan(stream_, &stats);
         if (loadstore_on()) {
@@ -1471,6 +1623,7 @@ public:
             ++flush_why_count_[flush_why_];
         }
         const auto upload_start = phase_now();
+        ds_t[1] = ds_now();
         auto* command = command_buffer();
         encode_so_gpu(command);  // yoshidraw2: gathers before the draws that bind them
         const size_t bytes = arena_.used();
@@ -1507,6 +1660,7 @@ public:
             SDL_EndGPUCopyPass(copy_pass);
         }
         const auto encode_start = phase_now();
+        ds_t[2] = ds_now();
         const bool trace_batch = stage_trace_ && stage_trace_batches_ < 256;
         char group[128]{};
         if (trace_batch) {
@@ -1578,6 +1732,7 @@ public:
                     pass = SDL_BeginGPURenderPass(command, color.data(),
                                                   rec.color_count, nullptr);
                 }
+                if (dd_uni_) dd_pass_begin();  // macdirect: this pass's encoder
                 if (nxmalloc::on())
                     bound.reset();  // nxmalloc: keep the vectors' capacity
                 else
@@ -1586,6 +1741,9 @@ public:
                 break;
             }
             case stream::StepKind::draw: {
+                const bool ds_smp = ds_on && ds_smp_.tick();  // nxdrawfast: this draw is timed
+                uint64_t ds_e[drawstages::kEnc]{};
+                uint64_t ds_c = ds_smp ? cpprof::now_ns() : 0;
                 const auto& rec = stream_.draws()[step.draw];
                 const auto decision = stream::decide_binds(bound, stream_, rec);
                 if (decision.pipeline) {
@@ -1664,21 +1822,37 @@ public:
                     }
                     SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
                 }
-                if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
+                const auto ds_lap = [&](drawstages::EncStage st) {
+                    if (!ds_smp) return;
+                    const uint64_t t = cpprof::now_ns();
+                    ds_e[st] += t - ds_c;
+                    ds_c = t;
+                };
+                ds_lap(drawstages::Bind);
+                if (dd_uni_) {  // macdirect: ring image bound by offset, else the push below
+                    dd_uniform(command, 1, rec.fragment_uniform, uni_push_.fragment);
+                } else if (!uniform_direct_ || uni_push_.need(uni_push_.fragment, rec.fragment_uniform)) {
                     push_uniform(command, 1, rec.fragment_uniform);
                 }
+                ds_lap(drawstages::Uniform);
                 for (uint32_t i = 0; i < rec.sub_count; ++i) {
                     const auto& sub = subs_[rec.sub_first + i];
-                    if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
+                    if (dd_uni_) {
+                        dd_uniform(command, 0, sub.uniform, uni_push_.vertex);
+                    } else if (!uniform_direct_ || uni_push_.need(uni_push_.vertex, sub.uniform)) {
                         push_uniform(command, 0, sub.uniform);
                     }
+                    ds_lap(drawstages::Uniform);
                     if (counting) visibility::select(sub.query);
                     SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
                                                  0, sub.first_instance);
+                    ds_lap(drawstages::Draw);
                 }
+                if (ds_smp) ds_agg_.enc(ds_e);
                 break;
             }
             case stream::StepKind::end_pass:
+                if (dd_pass_) dd_pass_end();
                 SDL_EndGPURenderPass(pass);
                 if (counting) { visibility::end_pass(); counting = false; }
                 pass = nullptr;
@@ -1725,7 +1899,14 @@ public:
         }
         if (trace_batch) SDL_PopGPUDebugGroup(command);
         const auto submit_start = phase_now();
+        ds_t[3] = ds_now();
         submit(command);
+        if (ds_on) {
+            ds_t[4] = cpprof::now_ns();
+            const uint64_t ph[drawstages::kFlush] = {ds_t[1] - ds_t[0], ds_t[2] - ds_t[1], ds_t[3] - ds_t[2],
+                                                     ds_t[4] - ds_t[3]};
+            ds_agg_.flush(ph, stats.draws, bytes);
+        }
         if (stage_trace_) {
             const auto ms = [](auto a, auto b) {
                 return std::chrono::duration<double, std::milli>(b - a).count();
@@ -1753,7 +1934,9 @@ public:
         index_holds_.clear();
         resident_uploads_.clear();
         uniforms_.clear();
+        dd_batch_end();  // macdirect
         uniform_words_.clear();
+        ubinds_.clear();  // nxublock
         if (uni_pool_) uni_pool_->recycle();  // nxL1A: the batch's pooled images are dead
         uni_dedupe_vs_.reset();
         uni_dedupe_fs_.reset();
@@ -1822,7 +2005,29 @@ public:
                      ptrace_ids_.id(handle), bytes);
     }
 
+    // nxrswview: the handle to bind for `base` sampled through `map` (cached; identity = base). Null = no view.
+    SDL_GPUTexture* swizzled(SDL_GPUTexture* base, uint32_t map) {
+#if defined(__SWITCH__) || defined(NWIIU_UBLOCK_FAKE)
+        return swizzle_views_.get(base, map, [this](SDL_GPUTexture* b, const std::array<uint8_t, 4>& sel) {
+            return nx_gpu_swizzle_view(device_, b, sel.data());
+        });
+#else
+        return map == rsw::kIdentity ? base : nullptr;
+#endif
+    }
+
+    // nxrswview verify: the map `view` of `base` was made for (identity when it is not one of its views).
+    uint32_t swizzled_map(SDL_GPUTexture* base, SDL_GPUTexture* view) const {
+        if (const auto* views = swizzle_views_.of(base))
+            for (const auto& [map, v] : *views)
+                if (v == view) return map;
+        return rsw::kIdentity;
+    }
+
     void flush_if_used(SDL_GPUTexture* handle, const char* why = "ref") {
+        // nxrswview: a recorded draw may sample the texture through one of its views
+        if (const auto* views = swizzle_views_.of(handle))
+            for (const auto& view : *views) flush_if_used(view.second, why);
         drain_prepared();
         if (gpu_batch_mode() == 2) {
             if (stream_.references(handle)) {
@@ -2090,18 +2295,15 @@ public:
         std::memcpy(bytes.data(), mapped, size);
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        if (texture.down > 1 && !full) {
+            return resscale::resample_nearest(bytes.data(), iw, ih, texture.width,
+                                              texture.height, texel_bytes(texture.format));
+        }
         if (texture.scale > 1 && !full) {
             return resscale::reduce_point(bytes.data(), texture.width,
                                           texture.height,
                                           texel_bytes(texture.format),
                                           texture.scale);
-        }
-        if (texture.down > 1 && !full) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(bytes.data(), iw, ih,
-                                           texel_bytes(texture.format), texture.down),
-                iw * texture.down, texture.width, texture.height,
-                texel_bytes(texture.format));
         }
         return bytes;
     }
@@ -2124,7 +2326,7 @@ public:
         AsyncRead read;
         const uint32_t iw = texture.gw();
         const uint32_t ih = texture.gh();
-        if (texture.scale > 1 && !full) {
+        if (texture.supersample() > 1 && !full) {
             read.guest_w = texture.width;
             read.guest_h = texture.height;
             read.bpt = texel_bytes(texture.format);
@@ -2171,10 +2373,9 @@ public:
             fail("SDL_MapGPUTransferBuffer async");
         }
         if (read.down > 1) {
-            const auto expanded = resscale::crop_rows(
-                resscale::upsample_nearest(static_cast<const uint8_t*>(mapped),
-                                           read.gpu_w, read.gpu_h, read.bpt, read.down),
-                read.gpu_w * read.down, read.guest_w, read.guest_h, read.bpt);
+            const auto expanded = resscale::resample_nearest(
+                static_cast<const uint8_t*>(mapped), read.gpu_w, read.gpu_h,
+                read.guest_w, read.guest_h, read.bpt);
             consume(expanded.data(), expanded.size());
         } else if (read.scale > 1) {
             const auto reduced = resscale::reduce_point(
@@ -2195,18 +2396,20 @@ public:
                                              uint32_t w, uint32_t h) {
         flush("download");
         ptrace_blit("download_region", texture.handle, 0);
-        const uint32_t k = texture.scale;
+        const uint32_t k = texture.supersample();
         const uint32_t dn = texture.down;
+        const uint32_t up = texture.scale;
         const uint32_t gw = w, gh = h;
-        x *= k;
-        y *= k;
-        w *= k;
-        h *= k;
         if (dn > 1) {
-            x /= dn;
-            y /= dn;
-            w = std::max(1u, w / dn);
-            h = std::max(1u, h / dn);
+            x = x * up / dn;
+            y = y * up / dn;
+            w = std::max(1u, w * up / dn);
+            h = std::max(1u, h * up / dn);
+        } else {
+            x *= k;
+            y *= k;
+            w *= k;
+            h *= k;
         }
         const size_t size = static_cast<size_t>(w) * h * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
@@ -2235,10 +2438,8 @@ public:
                                           texel_bytes(texture.format), k);
         }
         if (dn > 1) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(bytes.data(), w, h,
-                                           texel_bytes(texture.format), dn),
-                w * dn, gw, gh, texel_bytes(texture.format));
+            return resscale::resample_nearest(bytes.data(), w, h, gw, gh,
+                                              texel_bytes(texture.format));
         }
         return bytes;
     }
@@ -2280,14 +2481,13 @@ public:
         }
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        if (texture.down > 1 && !full) {
+            return resscale::resample_nearest(pixels.data(), iw, ih, texture.width,
+                                              texture.height, 4);
+        }
         if (texture.scale > 1 && !full) {
             return resscale::reduce_box_rgba8(pixels.data(), texture.width,
                                               texture.height, texture.scale);
-        }
-        if (texture.down > 1 && !full) {
-            return resscale::crop_rows(
-                resscale::upsample_nearest(pixels.data(), iw, ih, 4, texture.down),
-                iw * texture.down, texture.width, texture.height, 4);
         }
         return pixels;
     }
@@ -2632,6 +2832,8 @@ private:
         uint32_t hole_at{};     // nxrender R2b: words stored before the hole
         uint32_t hole_words{};  // 0 = stored whole
         uint32_t owner{unipool::kNone};  // nxL1A: pooled image (stored whole, hole included)
+        uint32_t bind_first{}, bind_count{};  // nxublock: into ubinds_
+        uint32_t reg_words{regspan::kWhole};  // nxregspan: the image's registers past this are zero
         const unirange::Hole* holes{nullptr};  // unisize: unread byte ranges of the image (renderer-owned storage)
         uint32_t nholes{0};
     };
@@ -2870,6 +3072,33 @@ private:
         index_holds_.push_back(std::move(entry));
         return true;
     }
+    // nxrendergrow NWIIU_NX_RENDER_BOUND=1|verify: every kSweepFrames frames drop
+    // resident entries whose owner vector only the cache still holds (verify
+    // counts them only). One "nxrbound:" line per 10 sweeps.
+    void rbound_sweep() {
+        const rbound::Mode m = rbound::mode();
+        if (m == rbound::Mode::Off || ++rbound_frames_ < rbound::kSweepFrames) return;
+        rbound_frames_ = 0;
+        const bool dry = m == rbound::Mode::Verify;
+        const auto v = resident_vertices_.sweep_orphans(dry);
+        const auto i = resident_indices_.sweep_orphans(dry);
+        rbound_v_ += v.entries; rbound_vb_ += v.bytes;
+        rbound_i_ += i.entries; rbound_ib_ += i.bytes;
+        feat::use(feat::render_bound_sweeps);  // featlog evidence
+        feat::use(feat::render_bound_trims, v.entries + i.entries);
+        if (++rbound_sweeps_ % 10 == 0) {
+            framelog::print("nxrbound: swap=%u mode=%s rv_swept=%llu rv_swept_kb=%llu ri_swept=%llu "
+                            "ri_swept_kb=%llu rv_entries=%zu rv_kb=%zu ri_entries=%zu ri_kb=%zu\n",
+                            stage_swap_, rbound::name(m), (unsigned long long)rbound_v_,
+                            (unsigned long long)(rbound_vb_ >> 10), (unsigned long long)rbound_i_,
+                            (unsigned long long)(rbound_ib_ >> 10), resident_vertices_.size(),
+                            resident_vertices_.bytes() >> 10, resident_indices_.size(),
+                            resident_indices_.bytes() >> 10);
+            rbound_v_ = rbound_vb_ = rbound_i_ = rbound_ib_ = 0;
+        }
+    }
+    uint32_t rbound_frames_{};
+    uint64_t rbound_sweeps_{}, rbound_v_{}, rbound_vb_{}, rbound_i_{}, rbound_ib_{};
     VertexBinding stage_vertex(const VertexStream& stream) {
         if (stream.gpu_buffer != nullptr) return {stream.gpu_buffer, stream.gpu_offset, {}, stream.gpu_hold};
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
@@ -2927,12 +3156,32 @@ private:
     // image built in place would be in (-1 = never pooled). Pool off = the
     // nucp S1 / nxrender R2b staging as before (unipool::stage_image).
     uint32_t stage_uniform_direct(std::span<const uint32_t> words, unidirect::StageDedupe& d,
-                                  unidirect::Hole hole = {}, int stage = -1) {
-        if (!uni_pool_ && uni_sparse_ == unidirect::Sparse::Off && !uniform_direct_)
+                                  unidirect::Hole hole = {}, int stage = -1,
+                                  uint32_t reg_words = regspan::kWhole) {
+        // Range hints describe the original full image. Never attach them to
+        // compact, pooled, direct or bind-backed uniforms.
+        if (stage >= 0 && stage < 2 && pend_holes_[stage].n && !uni_pool_ &&
+            uni_sparse_ == unidirect::Sparse::Off && !uniform_direct_ && !dd_uni_ &&
+            reg_words == regspan::kWhole && pending_ubind_[stage].empty())
             return stage_uniform(words, stage);
-        return unipool::stage_image(uni_pool_.get(), stage, words, hole,
-                                    uni_sparse_ != unidirect::Sparse::Off, uniform_direct_, d,
-                                    uniforms_, uniform_words_, uni_sparse_saved_);
+        // macdirect NWIIU_MTL_DD_UNI: the image goes straight into the uniform ring (no staged copy)
+        if (dd_uni_ && !dd_.verify && stage >= 0 && hole.words == 0 && reg_words == regspan::kWhole &&
+            pending_ubind_[stage & 1].empty()) {
+            if (const uint32_t slot = dd_stage(words, stage); slot != mtldd::Ref::kNone) return slot;
+        }
+        // nxublock: a byte-equal image is reused only with the same bind list
+        if (stage >= 0 && d.last >= 0 && static_cast<size_t>(d.last) < uniforms_.size() &&
+            !same_binds(uniforms_[static_cast<size_t>(d.last)], pending_ubind_[stage & 1]))
+            d.reset();
+        const size_t slots_before = uniforms_.size();
+        const uint32_t slot = unipool::stage_image(uni_pool_.get(), stage, words, hole,
+                                                   uni_sparse_ != unidirect::Sparse::Off, uniform_direct_, d,
+                                                   uniforms_, uniform_words_, uni_sparse_saved_);
+        // a reused slot keeps its own extent: the image is byte-equal, so that extent holds for it too
+        if (uniforms_.size() != slots_before) uniforms_[slot].reg_words = reg_words;
+        if (stage >= 0) attach_binds(slot, stage);
+        if (dd_uni_ && dd_.verify && stage >= 0 && uniforms_.size() != slots_before) dd_shadow(slot, words);
+        return slot;
     }
     uint32_t stage_uniform(std::span<const uint32_t> words, int stage = -1) {
         const uint32_t first = static_cast<uint32_t>(uniform_words_.size());
@@ -2946,7 +3195,36 @@ private:
             uniforms_.back().holes = pend_holes_[stage].holes;
             uniforms_.back().nholes = pend_holes_[stage].n;
         }
-        return static_cast<uint32_t>(uniforms_.size() - 1);
+        const auto slot = static_cast<uint32_t>(uniforms_.size() - 1);
+        if (stage >= 0) attach_binds(slot, stage);
+        return slot;
+    }
+    bool same_binds(const UniformSlot& u, std::span<const ublock::UBind> b) const {
+        if (u.bind_count != b.size()) return false;
+        return std::equal(b.begin(), b.end(), ubinds_.begin() + u.bind_first);
+    }
+    void attach_binds(uint32_t slot, int stage) {
+        const auto& p = pending_ubind_[stage & 1];
+        auto& u = uniforms_[slot];
+        if (p.empty() || u.bind_count != 0) return;  // a reused slot already carries the same list
+        u.bind_first = static_cast<uint32_t>(ubinds_.size());
+        u.bind_count = static_cast<uint32_t>(p.size());
+        ubinds_.insert(ubinds_.end(), p.begin(), p.end());
+    }
+    // nxublock: the slot's block ranges, right after its push (every push: a pass begin resets the push shadow, so
+    // the first draw of a pass rebinds them as well)
+    void bind_ublocks(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
+        const auto& u = uniforms_[slot];
+        if (u.bind_count == 0) return;
+#if defined(NWIIU_UBLOCK_RANGE_API)
+        for (uint32_t i = 0; i < u.bind_count; ++i) {
+            const auto& b = ubinds_[u.bind_first + i];
+            nx_gpu_bind_uniform_range(command, stage, b.binding, b.gpu, b.size);
+        }
+#else
+        (void)command, (void)stage;
+#endif
+        ublock_binds_sent_ += u.bind_count;
     }
     // unisize NWIIU_UNIFORM_RANGE: set by the renderer right before gpu draw()/draw_rects() for the image it
     // passes (stage 0 vertex, 1 fragment); clear_holes() right after.
@@ -2961,8 +3239,14 @@ private:
     // stage 0 = vertex, 1 = fragment. A compact slot goes to the Switch shim
     // as head + hole + tail; anywhere else it is expanded first.
     void push_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
+        push_uniform_image(command, stage, slot);
+        bind_ublocks(command, stage, slot);
+    }
+    void push_uniform_image(SDL_GPUCommandBuffer* command, int stage, uint32_t slot) {
         const auto& u = uniforms_[slot];
+        const ublock::PushScope ublock_push(u.bytes);  // nxublock: count + time while its census runs
         const bool whole = u.owner != unipool::kNone;  // nxL1A: pooled, stored with its hole
+        if (u.reg_words != regspan::kWhole && push_uniform_spans(command, stage, slot, whole)) return;
         if (u.hole_words == 0) {
             const unirange::PushScope range_scope(u.holes, u.nholes, uni_size(slot));
             if (stage == 0)
@@ -2995,9 +3279,176 @@ private:
             SDL_PushGPUFragmentUniformData(command, 0, uni_expand_.data(),
                                            static_cast<uint32_t>(uni_expand_.size() * 4));
     }
+    // nxregspan: the slot as registers [0, extent) + the words up to the hole + the tail. false = not pushed.
+    bool push_uniform_spans(SDL_GPUCommandBuffer* command, int stage, uint32_t slot, bool whole) {
+        const auto& u = uniforms_[slot];
+        const uint32_t* base = static_cast<const uint32_t*>(uni_bytes(slot));
+        regspan::Piece pieces[regspan::kMaxPieces];
+        const int n = regspan::make_pieces(base, u.bytes, u.hole_at, u.hole_words, whole, u.reg_words, pieces);
+        if (n < 0) return false;
+        const uint32_t* ref = nullptr;  // verify: the whole image
+        if (regspan_verify_) {
+            if (u.hole_words == 0 || whole) {
+                ref = base;
+            } else {
+                unidirect::expand_compact(uni_expand_, {base, u.bytes / 4 - u.hole_words}, {u.hole_at, u.hole_words});
+                ref = uni_expand_.data();
+            }
+        }
+#if defined(__SWITCH__)
+        const int r = nx_gpu_push_uniform_spans(command, stage, 0, pieces, n, u.bytes, ref);
+        if (r == 0) return false;
+        if (r >= 2) ++regspan_checked_, regspan_bad_ += r == 3;
+#else
+        // no Switch shim: the image the spans stand for, pushed whole
+        regspan::compose(pieces, n, u.bytes, regspan_image_);
+        if (ref != nullptr) {
+            ++regspan_checked_;
+            regspan_bad_ += std::memcmp(regspan_image_.data(), ref, u.bytes) != 0;
+        }
+        if (stage == 0)
+            SDL_PushGPUVertexUniformData(command, 0, regspan_image_.data(), u.bytes);
+        else
+            SDL_PushGPUFragmentUniformData(command, 0, regspan_image_.data(), u.bytes);
+#endif
+        return true;
+    }
     const void* uni_bytes(uint32_t slot) const {
+        if (!dd_.verify && slot < dd_refs_.size() && dd_refs_[slot].ok()) return dd_ring_.cpu(dd_refs_[slot]);
         return unipool::slot_data(uni_pool_.get(), uniforms_, uniform_words_, slot);
     }
+
+    // ---- macdirect NWIIU_MTL_DRAW_DIRECT (runtime/mtl_draw_direct.h) ----
+    void dd_init() {
+        if (!dd_.any() && dd_.mode == mtldd::Mode::Off) return;
+        const char* why = "";
+        bool metal = false;
+        if (dd_.uni) {
+            if (backend_ != msl::Backend::metal) why = "(uni off: backend is not metal)";
+            else if (gpu_batch_mode() != 2) why = "(uni off: needs NWIIU_GPU_BATCH=2)";
+            else if (!(metal = mtldd::metal::install())) why = "(uni off: no Metal hook)";
+        }
+        // tests (renderer_fake_gpu_test): heap segments on a device without Metal. No encoder is ever taken there,
+        // so every ring image is pushed through SDL from the ring's bytes (the staging half of the path).
+        const bool heap = dd_.uni && gpu_batch_mode() == 2 && std::getenv("NWIIU_MTL_DD_TEST_HEAP") != nullptr;
+        if (heap) why = "(test heap segments)";
+        dd_uni_ = dd_.uni && (metal || heap);
+        if (dd_.idx) resident_index_ = true;
+        mtldd::RingConfig cfg;
+        cfg.seg_bytes = static_cast<uint32_t>(envparse::count_at_least(std::getenv("NWIIU_MTL_DD_SEG_MB"), 1, 4)) << 20;
+        cfg.cap_bytes = uint64_t{envparse::count_at_least(std::getenv("NWIIU_MTL_DD_CAP_MB"), 8, 256)} << 20;
+        if (cfg.seg_bytes < (1u << 20) || cfg.seg_bytes > (64u << 20)) cfg.seg_bytes = 4u << 20;
+        dd_ring_ = mtldd::Ring(cfg, [this, heap](uint32_t bytes, void*& handle, uint8_t*& cpu) {
+            if (!heap) return mtldd::metal::create_segment(bytes, handle, cpu);
+            dd_heap_.push_back(std::make_unique<uint8_t[]>(bytes));
+            handle = cpu = dd_heap_.back().get();
+            return true;
+        });
+        std::fprintf(stderr, "%s seg_mb=%u cap_mb=%llu\n", mtldd::boot_line(dd_, metal, why).c_str(),
+                     cfg.seg_bytes >> 20, static_cast<unsigned long long>(cfg.cap_bytes >> 20));
+    }
+    // One stage image into the ring. kNone = not taken (the caller stages it the legacy way).
+    uint32_t dd_stage(std::span<const uint32_t> words, int stage) {
+        const auto bytes = static_cast<uint32_t>(words.size_bytes());
+        ++dd_stats_.images;
+        auto& last = dd_last_[stage & 1];
+        if (last.same(dd_ring_, words.data(), bytes)) {
+            ++dd_stats_.same;
+            return last.slot;
+        }
+        const mtldd::Ref ref = dd_ring_.alloc(bytes);
+        if (!ref.ok()) {
+            ++dd_stats_.declined;
+            return mtldd::Ref::kNone;
+        }
+        std::memcpy(dd_ring_.cpu(ref), words.data(), bytes);
+        uniforms_.push_back({0, bytes});
+        const auto slot = static_cast<uint32_t>(uniforms_.size() - 1);
+        dd_refs_.resize(uniforms_.size());
+        dd_refs_[slot] = ref;
+        last = {ref, bytes, slot};
+        ++dd_stats_.ring;
+        dd_stats_.ring_bytes += bytes;
+        return slot;
+    }
+    // verify: the ring copy of a slot the legacy path staged
+    void dd_shadow(uint32_t slot, std::span<const uint32_t> words) {
+        const auto bytes = static_cast<uint32_t>(words.size_bytes());
+        ++dd_stats_.images;
+        const mtldd::Ref ref = dd_ring_.alloc(bytes);
+        if (!ref.ok()) {
+            ++dd_stats_.declined;
+            return;
+        }
+        std::memcpy(dd_ring_.cpu(ref), words.data(), bytes);
+        dd_refs_.resize(uniforms_.size());
+        dd_refs_[slot] = ref;
+        ++dd_stats_.ring;
+        dd_stats_.ring_bytes += bytes;
+    }
+    void dd_pass_begin() {
+        dd_pass_ = false;
+        if (dd_.verify) return;
+        dd_pass_ = mtldd::metal::pass_begin();
+        if (!dd_pass_) ++dd_stats_.no_encoder;
+    }
+    void dd_pass_end() {
+        mtldd::metal::pass_end();
+        dd_pass_ = false;
+    }
+    // The draw's stage image: bound from the ring when the slot lives there, else pushed through SDL.
+    void dd_uniform(SDL_GPUCommandBuffer* command, int stage, uint32_t slot, uint32_t& shadow) {
+        const bool ringed = slot < dd_refs_.size() && dd_refs_[slot].ok();
+        if (dd_pass_ && ringed && (dd_attached_ || (dd_attached_ = mtldd::metal::attach_completion(dd_ring_.batch())))) {
+            const auto& ref = dd_refs_[slot];
+            switch (mtldd::metal::bind(stage, dd_ring_.handle(ref), ref.offset)) {
+            case mtldd::BindOp::Full: ++dd_stats_.bind_full; break;
+            case mtldd::BindOp::Offset: ++dd_stats_.bind_offset; break;
+            case mtldd::BindOp::None: ++dd_stats_.bind_none; break;
+            }
+            shadow = unidirect::PushShadow::kNone;  // a later SDL push of any slot is needed again
+            return;
+        }
+        // SDL's path. A stage the ring owned must be pushed again (SDL's bind was dropped meanwhile).
+        const bool retake = dd_pass_ && mtldd::metal::release(stage);
+        if (retake) shadow = unidirect::PushShadow::kNone;
+        if (!uniform_direct_ || uni_push_.need(shadow, slot)) {
+            if (dd_.verify && ringed) {  // per-draw binding equality: ring bytes == pushed bytes
+                const auto& u = uniforms_[slot];
+                ++dd_stats_.checked;
+                if (u.hole_words != 0 && u.owner == unipool::kNone) {
+                    unidirect::expand_compact(uni_expand_, {static_cast<const uint32_t*>(uni_bytes(slot)),
+                                                            size_t{u.bytes} / 4 - u.hole_words},
+                                              {u.hole_at, u.hole_words});
+                    dd_stats_.bad += std::memcmp(dd_ring_.cpu(dd_refs_[slot]), uni_expand_.data(), u.bytes) != 0;
+                } else {
+                    dd_stats_.bad += std::memcmp(dd_ring_.cpu(dd_refs_[slot]), uni_bytes(slot), u.bytes) != 0;
+                }
+            }
+            push_uniform(command, stage, slot);
+            ++dd_stats_.legacy_push;
+        }
+    }
+    void dd_batch_end() {
+        if (!dd_uni_) return;
+        dd_ring_.completed(mtldd::metal::completed_serial());
+        dd_ring_.end_batch(dd_attached_);
+        dd_attached_ = false;
+        dd_refs_.clear();
+        dd_last_[0].reset();
+        dd_last_[1].reset();
+    }
+    const mtldd::Words dd_{mtldd::words()};
+    bool dd_uni_{};       // the uniform ring is live (Metal backend, stream path, hook installed)
+    bool dd_pass_{};      // the pass being encoded has its encoder
+    bool dd_attached_{};  // this flush's command buffer reports its completion
+    std::vector<std::unique_ptr<uint8_t[]>> dd_heap_;  // NWIIU_MTL_DD_TEST_HEAP
+    mtldd::Ring dd_ring_;
+    std::vector<mtldd::Ref> dd_refs_;  // per uniforms_ slot: its ring image
+    mtldd::LastImage dd_last_[2];
+    mtldd::Stats dd_stats_;
+    uint32_t dd_frames_{};
+    const uint32_t dd_report_{static_cast<uint32_t>(envparse::count_at_least(std::getenv("NWIIU_MTL_DD_REPORT"), 1, 300))};
     uint32_t uni_size(uint32_t slot) const { return uniforms_[slot].bytes; }
 
     // pmspeed NWIIU_BATCH_FLUSH=<n> (BATCH=2 only, default 2048 = legacy): submit
@@ -3168,7 +3619,15 @@ private:
     unidirect::Sparse uni_sparse_{unidirect::Sparse::Off};
 #endif
     unidirect::Hole pending_hole_vs_{}, pending_hole_fs_{};
+    uint32_t pending_regs_vs_{regspan::kWhole}, pending_regs_fs_{regspan::kWhole};  // nxregspan
+    bool regspan_verify_{};
+    uint64_t regspan_checked_{}, regspan_bad_{};
+    std::vector<uint32_t> regspan_image_;
+    std::array<std::vector<ublock::UBind>, 2> pending_ubind_;  // nxublock step 1
+    std::vector<ublock::UBind> ubinds_;
+    uint64_t ublock_binds_sent_{};
     uint64_t uni_sparse_saved_{};
+    rsw::Views<SDL_GPUTexture*> swizzle_views_;  // nxrswview
     // nxL1A NWIIU_NX_UNIFORM_INPLACE=1: only with UNIFORM_DIRECT on the stream batch path
     // (the legacy prepared batch hands its words to another thread).
     std::unique_ptr<unipool::Pool> uni_pool_{
@@ -3210,6 +3669,8 @@ private:
     std::vector<ResidentGeometryCache<ResidentVertexBuffer, uint32_t>::EntryPtr> index_holds_;
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
+    drawstages::Agg ds_agg_{drawstages::every()};      // nxdrawfast NWIIU_NX_DRAW_STAGES (0 = off)
+    drawstages::Sampler ds_smp_{drawstages::every()};
     bool stage_reuse_{},stage_trace_{};
     passtrace::Range ptrace_range_{passtrace::parse_range(std::getenv("NWIIU_PASS_TRACE"))};
     passtrace::Ids ptrace_ids_;
@@ -3418,6 +3879,52 @@ private:
         uint32_t mrt_masks = 0,
         std::array<uint32_t, 7> mrt_blend = {},
         const shcache::PipelineRecord* replay = nullptr) {
+        PipeHint* hint = t_pipe_hint_;
+        if (hint == nullptr || replay != nullptr) [[likely]]
+            return graphics_pipeline_full(base_key, translated, streams, formats, raster_key, mrt_masks,
+                                          mrt_blend, replay);
+        t_pipe_hint_ = nullptr;  // the draw's first lookup only
+        std::array<uint32_t, 7> blend = mrt_blend;  // the key graphics_pipeline_full looks up
+        if (formats.size() > 1 && unpack_raster_key(raster_key)) {
+            normalize_mrt_blend(blend, mrt_masks, formats.size());
+        }
+        const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key), std::get<2>(base_key),
+                               host_format_pack(formats.data(), formats.size()), raster_key, mrt_masks, blend};
+        return drawpkt::pipe_slot(
+            *hint->entry, pkey, *hint->stats, hint->verify,
+            [&] {
+                return graphics_pipeline_full(base_key, translated, streams, formats, raster_key, mrt_masks,
+                                              mrt_blend, replay);
+            },
+            [&] { note_pipeline_use(pkey); },
+            [&] {
+                static int logged = 0;
+                if (logged++ < 24)
+                    std::fprintf(stderr, "pkt-mismatch slot=pipe what=pipeline shader=%08x%08x blend=%08x swap=%u\n",
+                                 std::get<1>(base_key), std::get<0>(base_key), std::get<2>(base_key), stage_swap_);
+            },
+            hint->faults);
+    }
+    // nxdrawpkt slot 4: the hint draw() activates for the length of the call (thread-local).
+    struct PipeHintScope {
+        PipeHint use;
+        explicit PipeHintScope(PipeHint& pending) : use(std::exchange(pending, PipeHint{})) {
+            t_pipe_hint_ = use.entry != nullptr && use.stats != nullptr ? &use : nullptr;
+        }
+        ~PipeHintScope() { t_pipe_hint_ = nullptr; }
+        PipeHintScope(const PipeHintScope&) = delete;
+        PipeHintScope& operator=(const PipeHintScope&) = delete;
+    };
+    static inline thread_local PipeHint* t_pipe_hint_ = nullptr;
+    PipeHint pipe_hint_{};  // render thread: set by the renderer, consumed by the next draw()
+    SDL_GPUGraphicsPipeline* graphics_pipeline_full(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
+        const LatteTranslation& translated,
+        std::span<const VertexStream> streams,
+        std::span<const HostFormat> formats, uint64_t raster_key,
+        uint32_t mrt_masks,
+        std::array<uint32_t, 7> mrt_blend,
+        const shcache::PipelineRecord* replay) {
         if (formats.size() > 1 && unpack_raster_key(raster_key)) {
             normalize_mrt_blend(mrt_blend, mrt_masks, formats.size());
         }
@@ -3469,8 +3976,10 @@ private:
                 progress::t_replay_thread = true;  // not a render-thread stall
                 const uint64_t t0 = progress::now_ms();
                 const size_t had = pipeline_count();
+                pkey_live_flag() = true;  // plantfix key log: a live draw's build, on a worker
                 build_pipeline(base_key, translated_copy, stream_copy,
                                format_copy, raster_key, mrt_masks, mrt_blend);
+                pkey_live_flag() = false;
                 const uint64_t ms = progress::now_ms() - t0;
                 if (pipeline_count() != had) {  // S0: a real build, not a hit
                     progress::counters().live_async.fetch_add(
@@ -3488,6 +3997,7 @@ private:
             switch (queue.request(akey, std::move(job),
                                   [&] { return lookup() != nullptr; })) {
             case shader_async::Verdict::skip:
+            case shader_async::Verdict::failed:  // plantfix negative cache: no per-draw rebuild of a failed key
                 return nullptr;
             case shader_async::Verdict::ready:
                 if (auto* hit = lookup()) {
@@ -3513,6 +4023,35 @@ private:
         } release{queue, akey, external};
         return build_pipeline_or_skip(base_key, translated, streams, formats,
                                       raster_key, mrt_masks, mrt_blend, replay);
+    }
+
+    static bool pipeline_key_log_on() {
+        static const bool on = pkeylog::enabled_from(std::getenv("NWIIU_PIPELINE_KEY_LOG"));
+        return on;
+    }
+    static bool& pkey_live_flag() {
+        static thread_local bool live = false;
+        return live;
+    }
+    static void note_pipeline_key(const PipelineKey& k, bool live) {
+        static std::mutex m;
+        static pkeylog::Log log;
+        pkeylog::Key key;
+        key.vs = std::get<0>(k);
+        key.ps = std::get<1>(k);
+        key.blend = std::get<2>(k);
+        key.fmt = std::get<3>(k);
+        key.raster = std::get<4>(k);
+        key.masks = std::get<5>(k);
+        key.mrt = std::get<6>(k);
+        std::string line, sum;
+        {
+            std::lock_guard lock(m);
+            line = log.note(key, live);
+            if (!line.empty() && (log.live() & 15) == 0) sum = log.summary();
+        }
+        if (!line.empty()) std::fprintf(stderr, "%s\n", line.c_str());
+        if (!sum.empty()) std::fprintf(stderr, "%s\n", sum.c_str());
     }
 
     static bool pipeline_retry_on() {
@@ -3616,6 +4155,10 @@ private:
                 note_pipeline_use(pkey);
                 return found->second;
             }
+        }
+        // plantfix NWIIU_PIPELINE_KEY_LOG=1: name the key field of each new live variant (diagnostics only).
+        if (pipeline_key_log_on()) {
+            note_pipeline_key(pkey, pkey_live_flag() || !progress::t_replay_thread);
         }
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
@@ -3784,6 +4327,18 @@ private:
                        raster_info->depth_func == 3) {
                 fragment_msl = msl::bias_paper_fragment_depth(std::move(fragment_msl));
             }
+            // macshgen NWIIU_MSL_FRAG_PLAIN / NWIIU_MSL_FRAG_INLINE (default off): per-shader verified MSL text
+            // passes, keyed by the hash of the text as it stands here (= the text SDL gets with the words off).
+            const uint64_t shgen_hash = msl::msl_source_hash(fragment_msl);
+            fragment_msl = msl::shgen::fragment_passes_env(std::move(fragment_msl), shgen_hash);
+            // macvtx NWIIU_MSL_VERT_INLINE (default off, list only): same text pass on the vertex stage, keyed by the
+            // hash of the vertex text as it stands here; the statically specialized VS has its own text and hash.
+            const uint64_t shgen_vhash = msl::msl_source_hash(vertex_msl);  // hash first: the argument is moved
+            vertex_msl = msl::shgen::vertex_passes_env(std::move(vertex_msl), shgen_vhash);
+            if (specialized_vs) {
+                const uint64_t shgen_shash = msl::msl_source_hash(*specialized_vs);
+                *specialized_vs = msl::shgen::vertex_passes_env(std::move(*specialized_vs), shgen_shash);
+            }
         }
         if (metal) {
             if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss, last
@@ -3847,8 +4402,18 @@ private:
         if (vertex == nullptr) vertex = SDL_CreateGPUShader(device_, &vertex_info);
         // Save the error before a serial or deferred call can overwrite it.
         const std::string vertex_error = vertex ? "" : SDL_GetError();
+        // nxalphafold: alpha-off pipelines (raster bit 56 set under NWIIU_NX_ALPHA_FOLD) take the shim's `af`
+        // DKSH variant of the SAME SPIR-V; the shim falls back to the plain DKSH when the variant is missing.
+        const auto create_fragment = [&]() -> SDL_GPUShader* {
+#if defined(NWIIU_NX_SHADER_VARIANT_API)
+            if (!metal && nxaf::mode() != nxaf::Mode::off && (raster_key >> 63) != 0 &&
+                (raster_key & kRasterKeyAlphaOff) != 0)
+                return nx_gpu_create_shader_variant(device_, &fragment_info, "af");
+#endif
+            return SDL_CreateGPUShader(device_, &fragment_info);
+        };
         const auto fragment_result = pending_fragment.valid() ? pending_fragment.get()
-            : StageResult{SDL_CreateGPUShader(device_, &fragment_info), {}};
+            : StageResult{create_fragment(), {}};
         auto* fragment = fragment_result.shader;
         if (vertex == nullptr || fragment == nullptr) {
             const std::string error = !vertex ? vertex_error :
@@ -4352,9 +4917,7 @@ private:
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     pipeuse::UseLog pipeline_use_;  // zlists4: NWIIU_PIPELINE_USE_LOG
-    using PipelineKey =
-        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
-                   std::array<uint32_t, 7>>;
+    // (PipelineKey: public, above) emplace only, never erased or replaced while the device lives (nxdrawpkt slot 4)
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*, KeyLess> pipelines_;
     drawskip::PipelineRetry<PipelineKey> pipeline_retry_;  // NWIIU_PIPELINE_RETRY
     uint32_t skipped_clears_{};  // dropped draws that carried a depth clear

@@ -62,6 +62,19 @@ inline uint32_t mallinfo_period_s(const char* v) {
     const long n = std::strtol(v, nullptr, 10);
     return n <= 0 ? 0u : n > 3600 ? 3600u : static_cast<uint32_t>(n);
 }
+// nxfmcover: the period is read once env.txt is known. heap_info()'s first call came from boot_mark before env.txt
+// was read, so a function-static getenv latched 0 ("walk every call") for the whole session despite
+// NWIIU_RCPU_MALLINFO_S=30 (hw55: __malloc_update_mallinfo still 1-3 ms/f).
+struct PeriodLatch {
+    int v = -1;  // -1 = not decided yet
+    uint32_t get(bool env_known, const char* value) {
+        if (v < 0) {
+            if (!env_known) return 0;  // boot: walk (rare), decide later
+            v = static_cast<int>(mallinfo_period_s(value));
+        }
+        return static_cast<uint32_t>(v);
+    }
+};
 struct HeapInfoCache {
     uint64_t last_tick = 0;
     bool valid = false;

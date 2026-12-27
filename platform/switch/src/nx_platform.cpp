@@ -5,7 +5,10 @@
 //  * the guest's 4 GiB + 1 MiB arena is a reserved range in the alias region (39-bit address space);
 //  * granules of 2 MiB are backed with svcMapPhysicalMemory, on first touch from the libnx exception
 //    handler (lazy) or on request (eager); the libnx heap is capped so physical memory stays free for this.
+#include "nx/alloc_census_hooks.h"
 #include "nx/env_overlay.h"
+#include "nx/profile_menu.h"
+#include "nx/selfbench.h"
 #include "nx/nx_platform.h"
 #include "nx/log_policy.h"
 #include "nx/boot_log.h"
@@ -15,10 +18,13 @@
 #include "runtime/memory_commit.h"
 #include "nx/usb_log.h"
 #include "nx/thread_plan.h"
+#include "nx/core3_words.h"
 #include "nx/lock_census.h"
+#include "nx/prof_hist.h"
 #include "runtime/thread_role.h"
 #include "runtime/guest_cores.h"
 #include "runtime/guest_cores_policy.h"
+#include "runtime/feat_registry.h"
 
 #ifndef NWIIU_NX_TITLE_SLUG
 #define NWIIU_NX_TITLE_SLUG "yoshi"
@@ -32,6 +38,7 @@ extern "C" char __start__;  // nxgate census offsets
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdarg>
@@ -47,6 +54,8 @@ extern "C" char __start__;  // nxgate census offsets
 #define NWIIU_NX_HEAP_MB 1024
 #endif
 // libnx sizes its heap from this before main(); the rest of the process pool backs the guest window.
+// nxfaultheap: 0 (cmake NWIIU_NX_HEAP_MB=all) = libnx takes all free process memory but 2 MiB (hbloader's override
+// does the same on hardware); the code-memory window is carved out of the heap, so it gets everything too.
 extern "C" {
 size_t __nx_heap_size = size_t{NWIIU_NX_HEAP_MB} << 20;
 alignas(16) u8 __nx_exception_stack[0x10000];
@@ -78,6 +87,7 @@ struct Window {
     // nxmem: code-memory backend (an NRO without a system resource)
     bool codemem{};
     bool on_touch{};
+    bool hybrid{};  // nxfaultheap: NWIIU_NX_WINDOW_COMMIT=hybrid
     Handle proc{INVALID_HANDLE};
     std::unique_ptr<Slab> slab;
     std::vector<CodeMemPiece> pieces;
@@ -102,8 +112,29 @@ bool map_physical(uintptr_t address, uint64_t size) {
 }
 
 // nxmem: back [address, address + size) (granule multiples) with zeroed heap memory aliased as code memory, RW.
+// nxfaultheap: in as many pieces as the slab hands out (take_some uses a slab's tail before opening a new slab). If a
+// later piece fails, the pieces of this call are unmapped again (their heap bytes stay with the slab), so the caller
+// sees all or nothing and may retry.
+bool map_codemem_piece(uintptr_t address, uint64_t size, uint64_t* got);
 bool map_codemem(uintptr_t address, uint64_t size) {
-    uint8_t* src = g_window.slab->take(size);
+    const size_t first_piece = g_window.pieces.size();
+    for (uint64_t done = 0; done < size;) {
+        uint64_t got = 0;
+        if (!map_codemem_piece(address + done, size - done, &got)) {
+            while (g_window.pieces.size() > first_piece) {
+                const CodeMemPiece p = g_window.pieces.back();
+                svcUnmapProcessCodeMemory(g_window.proc, p.dst, p.src, p.bytes);
+                g_window.pieces.pop_back();
+            }
+            return false;
+        }
+        done += got;
+    }
+    return true;
+}
+bool map_codemem_piece(uintptr_t address, uint64_t size, uint64_t* got) {
+    uint8_t* src = g_window.slab->take_some(size, got);
+    size = *got;
     if (src == nullptr) {
         g_window.last_rc = MAKERESULT(Module_Libnx, LibnxError_OutOfMemory);
         g_window.commit_failures.fetch_add(1, std::memory_order_relaxed);
@@ -187,7 +218,9 @@ bool arena_commit_hook(void* address, uint64_t bytes);
 void install_commit_hooks() {
     nwii::runtime::ArenaCommitHooks hooks;
     hooks.commit = arena_commit_hook;
-    hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch : nwii::runtime::ArenaCommitPolicy::map;
+    hooks.policy = g_window.on_touch ? nwii::runtime::ArenaCommitPolicy::touch
+                   : g_window.hybrid ? nwii::runtime::ArenaCommitPolicy::hybrid
+                                     : nwii::runtime::ArenaCommitPolicy::map;
     // nxfault: commit_range backs whole granules of the window (= arena base), read by fault mode only.
     hooks.granule = g_window.map ? g_window.map->granule_bytes() : kGranule;
     // pmwin: heap creation / cache hints back nothing at validate time; big validates are logged with their pc.
@@ -294,12 +327,13 @@ void* reserve_window(uint64_t size, WindowMode mode) {
         g_window.mode = mode;
     }
     g_window.on_touch = cfg.commit_on_touch;
+    g_window.hybrid = cfg.commit_hybrid;
     install_commit_hooks();
+    const char* commit_name = g_window.on_touch ? "touch" : g_window.hybrid ? "hybrid" : "map";
     boot_markf("window: guest window ON (%s, commit %s, granule %lu KiB) %p +%lu MiB",
-               g_window.codemem ? "code memory" : "physical", g_window.on_touch ? "touch" : "map",
-               g_window.granule >> 10, window, bytes >> 20);
+               g_window.codemem ? "code memory" : "physical", commit_name, g_window.granule >> 10, window, bytes >> 20);
     log("nxmem: guest window %p +%lu MiB backend=%s commit=%s granule=%luK", window, bytes >> 20,
-        g_window.codemem ? "codemem" : "physical", g_window.on_touch ? "touch" : "map", g_window.granule >> 10);
+        g_window.codemem ? "codemem" : "physical", commit_name, g_window.granule >> 10);
     return window;
 }
 
@@ -425,12 +459,13 @@ void log_close() {
 }
 
 void log(const char* fmt, ...) {
-    char buffer[512];
+    char buffer[2048];  // nxcnt: one "nxcnt:" line is ~1.3 KiB
     va_list args;
     va_start(args, fmt);
     std::vsnprintf(buffer, sizeof buffer, fmt, args);
     va_end(args);
     svcOutputDebugString(buffer, std::strlen(buffer));
+    netdbg_push(buffer);  // nxnetdbg: lock-free mirror (off = one relaxed load)
     if (g_echo) std::fprintf(stderr, "%s\n", buffer);
     if (g_usb_queue != nullptr) g_usb_queue->push(buffer);
     std::lock_guard lock(g_log_mutex);
@@ -480,11 +515,29 @@ uint64_t g_boot_t0 = 0;
 int g_boot_on = -1;  // -1 = not decided (before env.txt was read: on)
 }  // namespace
 
+namespace {
+std::atomic<uint64_t> g_hi_arena{0}, g_hi_uord{0}, g_hi_ford{0};
+HeapInfo remember(const HeapInfo& h) {
+    g_hi_arena.store(h.arena, std::memory_order_relaxed);
+    g_hi_uord.store(h.uordblks, std::memory_order_relaxed);
+    g_hi_ford.store(h.fordblks, std::memory_order_relaxed);
+    return h;
+}
+}  // namespace
+HeapInfo heap_info_cached() {
+    return {g_hi_arena.load(std::memory_order_relaxed), g_hi_uord.load(std::memory_order_relaxed),
+            g_hi_ford.load(std::memory_order_relaxed)};
+}
+
 HeapInfo heap_info() {
-    static const uint32_t period_s = bootlog::mallinfo_period_s(std::getenv("NWIIU_RCPU_MALLINFO_S"));
+    static std::atomic<int> latched{-1};  // nxfmcover: decided once env.txt is known (bootlog::PeriodLatch)
+    bootlog::PeriodLatch latch{latched.load(std::memory_order_relaxed)};
+    const uint32_t period_s = latch.get(g_early_env_lines_known(), std::getenv("NWIIU_RCPU_MALLINFO_S"));
+    if (latch.v >= 0) latched.store(latch.v, std::memory_order_relaxed);
     if (period_s == 0) {
         const struct mallinfo mi = mallinfo();
-        return {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)};
+        return remember(
+            {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)});
     }
     static std::mutex mu;
     static bootlog::HeapInfoCache cache;
@@ -492,7 +545,8 @@ HeapInfo heap_info() {
     std::lock_guard<std::mutex> lock(mu);
     if (cache.refresh(armGetSystemTick(), armGetSystemTickFreq() * period_s)) {
         const struct mallinfo mi = mallinfo();
-        value = {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)};
+        value = remember(
+            {static_cast<unsigned>(mi.arena), static_cast<unsigned>(mi.uordblks), static_cast<unsigned>(mi.fordblks)});
     }
     return value;
 }
@@ -566,12 +620,9 @@ int load_env_file(const char* path) {
     int count = 0;
     char line[1024];
     while (std::fgets(line, sizeof line, file) != nullptr) {
-        std::string text(line);
-        while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
-        if (text.empty() || text[0] == '#') continue;
-        const auto eq = text.find('=');
-        if (eq == std::string::npos || eq == 0) continue;
-        setenv(text.substr(0, eq).c_str(), text.substr(eq + 1).c_str(), 1);
+        std::string key, value;
+        if (!envov::parse_line(line, key, value)) continue;
+        setenv(key.c_str(), value.c_str(), 1);
         ++count;
     }
     std::fclose(file);
@@ -583,22 +634,65 @@ int load_env_file(const char* path) {
 // sdmc in __appInit, before __libc_init_array runs the constructors, so priority 101 (first) can read the card.
 namespace {
 int g_early_env_lines = -2;
+char g_profile_line[160];  // nxpicker: "" = plain env.txt
 __attribute__((constructor(101))) void nx_early_env() {
     boot_mark("ctor101: sdmc mounted, libnx init done (first user code)", true);
-    g_early_env_lines = load_env_file(nwii::nx::title::path("env.txt").c_str());
     // nxbest4: a variant NRO in its own folder (own hbmenu entry) adds <its folder>/env.txt on top (overlay keys win).
     // hbloader passes argv[0] = the NRO path; libnx builds __system_argv in __libnx_init before the constructors run.
+    // nxpicker: <NRO folder>/profiles/*.txt add a menu and a third layer (nx/profile_pick.h). The window is up here
+    // (__appInit) and no graphics code has run yet.
     {
         const char* argv0 = (__system_argc > 0 && __system_argv != nullptr) ? __system_argv[0] : nullptr;
-        const std::string ov = nwii::nx::envov::overlay_path(argv0, nwii::nx::title::root());
-        if (!ov.empty()) {
-            const int n = load_env_file(ov.c_str());
-            boot_markf("ctor101: env overlay %s keys=%d (argv0=%s)", ov.c_str(), n, argv0);
+        // nxbench chain (nx/selfbench.h): this process is arm N of a chain: its env file replaces <folder>/env.txt and
+        // no profile menu is shown (unattended).
+        std::string chain_env;
+        const auto arg = nwii::nx::selfbench::parse_args(__system_argc, __system_argv);
+        if (arg.present) {
+            nwii::nx::selfbench::Chain chain;
+            std::string text, error;
+            if (nwii::nx::selfbench::read_text(arg.chain, text) && nwii::nx::selfbench::parse_chain(text, chain, error) &&
+                arg.arm < chain.arms.size()) {
+                chain_env = chain.arms[arg.arm].env;
+                setenv("NWIIU_NX_BENCH", "1", 1);
+            }
+            boot_markf("ctor101: bench chain arm %u env %s", static_cast<unsigned>(arg.arm), chain_env.c_str());
+        }
+        // featlog: each layer's setenv calls are attributed to it (runtime/feat_registry.h)
+        const std::string base_env = std::string(nwii::nx::title::picker_root()) + "/env.txt";
+        const auto load_layer = [&](const char* path) {
+            namespace feat = nwii::runtime::feat;
+            const std::string p = path ? path : "";
+            const feat::Source src = p == base_env                         ? feat::Source::base
+                                     : !chain_env.empty() && p == chain_env ? feat::Source::bench
+                                     : p.find("/profiles/") != std::string::npos ? feat::Source::profile
+                                                                               : feat::Source::folder;
+            feat::SourceScope scope(src);
+            return load_env_file(path);
+        };
+        const auto r = nwii::nx::profiles::apply_layers(argv0, nwii::nx::title::picker_root(), load_layer,
+                                                        arg.present ? +[](const std::vector<nwii::nx::profiles::Profile>&, int) { return -1; }
+                                                                    : nwii::nx::profiles::console_menu,
+                                                        chain_env);
+        g_early_env_lines = r.base_keys;
+        if (!r.overlay.empty())
+            boot_markf("ctor101: env overlay %s keys=%d (argv0=%s)", r.overlay.c_str(), r.overlay_keys, argv0);
+        if (!r.name.empty()) {
+            std::snprintf(g_profile_line, sizeof g_profile_line, "profile %s sha=%s keys=%d", r.name.c_str(),
+                          r.sha.c_str(), r.profile_keys);
+            boot_markf("ctor101: %s", g_profile_line);
+        } else if (!r.missing.empty()) {
+            std::snprintf(g_profile_line, sizeof g_profile_line, "profile NWIIU_NX_PROFILE=%s not found: plain env.txt",
+                          r.missing.c_str());
+            boot_markf("ctor101: %s", g_profile_line);
         }
     }
     // nxm2b: bring-up defaults fill only names env.txt left unset (nx/env_defaults.h)
-    apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
-                       [](const char* n, const char* v) { setenv(n, v, 0); });
+    {
+        nwii::runtime::feat::SourceScope scope(nwii::runtime::feat::Source::defaults);  // featlog
+        nwii::runtime::feat::QuietScope quiet;  // the loader's own look-ups are not uses
+        apply_env_defaults([](const char* n) { return static_cast<const char*>(std::getenv(n)); },
+                           [](const char* n, const char* v) { setenv(n, v, 0); });
+    }
     // nxmem: the guest window needs the fast arena (memory.cpp mode) unless env.txt chose a mode itself.
     if (parse_guest_window(std::getenv("NWIIU_NX_GUEST_WINDOW"), nullptr).on()) setenv("NWIIU_GMEM_FAST", "1", 0);
     sd_model_install();  // nxproxy: no-op unless NWIIU_NX_SD_MODEL is set
@@ -611,6 +705,7 @@ __attribute__((constructor(101))) void nx_early_env() {
 bool g_early_env_lines_known() { return g_early_env_lines != -2; }
 
 int early_env_lines() { return g_early_env_lines; }
+const char* profile_line() { return g_profile_line; }
 
 WindowMode window_mode_from_env() {
     // eager (default): memory.cpp commits each guest mapping (nwiiu_platform_commit). lazy additionally
@@ -632,12 +727,34 @@ WindowStats window_stats() {
     stats.commit_failures = g_window.commit_failures.load(std::memory_order_relaxed);
     stats.codemem = g_window.codemem;
     stats.on_touch = g_window.on_touch;
+    stats.hybrid = g_window.hybrid;
     stats.granule = g_window.map ? g_window.map->granule_bytes() : 0;
+    // nxfaultheap: how much of the host-only ranges (memory_commit.h) is backed.
+    if (g_window.map) {
+        nwii::runtime::GuestRange r[nwii::runtime::kMaxHostOnlyRanges];
+        const size_t n = std::min(nwii::runtime::host_only_ranges(r, nwii::runtime::kMaxHostOnlyRanges),
+                                  nwii::runtime::kMaxHostOnlyRanges);
+        for (size_t i = 0; i < n; ++i) {
+            stats.host_only_bytes += r[i].size;
+            stats.host_only_committed += g_window.map->committed_in(window_offset_of_guest(r[i].address), r[i].size);
+        }
+    }
     mutexLock(&g_window.lock);
     stats.pieces = g_window.pieces.size();
     stats.backing_reserved = g_window.slab ? g_window.slab->reserved_bytes() : 0;
     mutexUnlock(&g_window.lock);
     return stats;
+}
+
+bool window_resident(const void* p, uint64_t n) {
+    const auto at = reinterpret_cast<uintptr_t>(p);
+    if (g_window.base == 0 || !g_window.map || at + n <= g_window.base || at >= g_window.base + g_window.size) return true;
+    if (at < g_window.base || at + n > g_window.base + g_window.size) return false;  // straddles the window edge
+    const uint64_t g_bytes = g_window.map->granule_bytes();
+    const uint64_t first = (at - g_window.base) / g_bytes, last = (at - g_window.base + (n ? n - 1 : 0)) / g_bytes;
+    for (uint64_t g = first; g <= last; ++g)
+        if (!g_window.map->committed(g)) return false;
+    return true;
 }
 
 bool window_commit(const void* address, uint64_t size) {
@@ -680,6 +797,23 @@ threadplan::Table<48> g_table;
 threadplan::Plan g_plan = threadplan::Plan::standard;  // nxcore3: applied placement plan (NWIIU_NX_PLAN)
 std::atomic<Handle> g_guest_handle{INVALID_HANDLE};
 std::atomic<Handle> g_render_handle{INVALID_HANDLE};
+std::atomic<Handle> g_c0_handle{INVALID_HANDLE};  // nxc0prof: the Cafe core 0 worker (profiler)
+std::atomic<Handle> g_audio_handle{INVALID_HANDLE};  // nxbench
+// nxcore3nsp: NWIIU_NX_CORE3 (nx/core3_words.h). Probe answer + applied uses; handles + normal placement of the
+// threads a live change may move (audio, resolve helper, non-main Cafe workers).
+std::atomic<uint8_t> g_core3_uses{0};
+bool g_core3_usable = false;
+struct LiveThread {
+    std::atomic<Handle> h{INVALID_HANDLE};
+    int core{-1};
+    uint32_t mask{};
+};
+LiveThread g_live_audio, g_live_helper, g_live_cafe[3];
+void live_remember(LiveThread& t, int core, uint32_t mask) {
+    t.core = core;
+    t.mask = mask;
+    t.h.store(threadGetCurHandle());
+}
 
 threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
@@ -689,6 +823,8 @@ threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
     case Role::worker: return threadplan::Kind::worker;
     case Role::loader: return threadplan::Kind::loader;
     case Role::audio: return threadplan::Kind::audio;
+    case Role::resolve: return threadplan::Kind::resolve;
+    case Role::shader: return threadplan::Kind::worker;  // plantfix: a worker with its own core mask
     }
     return threadplan::Kind::worker;
 }
@@ -696,6 +832,11 @@ threadplan::Kind kind_of(nwii::runtime::threadrole::Role role) {
 }  // namespace
 void lockcensus_set_role(uint8_t role);  // nx_malloc_wrap.cpp
 bool lockcensus_enable_from_env();
+bool render_alloc_count_enable();  // nx_malloc_wrap.cpp (nxdrawalloc)
+// nxfastmalloc: nx_fastmalloc.cpp, linked only with -DNWIIU_NX_FASTMALLOC=ON (weak: null otherwise).
+__attribute__((weak)) bool fastmalloc_enable_from_env();
+__attribute__((weak)) int fastmalloc_tls_slot();
+__attribute__((weak)) int fastmalloc_big_mb();  // nxbigcache
 namespace {
 void role_hook(nwii::runtime::threadrole::Role role) {
     using nwii::runtime::threadrole::Role;
@@ -708,10 +849,13 @@ void role_hook(nwii::runtime::threadrole::Role role) {
                                                              : lc::kPool);
     }
     const bool loader = role == Role::loader;
-    const bool pool_core = loader || role == Role::audio;
-    const int core = g_cores.core[static_cast<size_t>(pool_core ? Role::worker : role)];
+    const bool pool_core = loader || role == Role::audio || role == Role::resolve;  // resolve: worker core only
+    const bool shader = role == Role::shader;  // plantfix: the async shader pool (NWIIU_NX_SHADER_CORE)
+    static const uint32_t shader_mask = nwii::runtime::threadrole::shader_core_mask(
+        std::getenv("NWIIU_NX_SHADER_CORE"), g_cores.core[static_cast<size_t>(Role::guest)]);
+    int core = g_cores.core[static_cast<size_t>(pool_core || shader ? Role::worker : role)];
     uint32_t mask = 1u << core;
-    if (role == Role::worker) {
+    if (role == Role::worker || shader) {
         // workers may use every application core but the guest's (ideal core = the worker core)
         mask = 0x7u & ~(1u << g_cores.core[static_cast<size_t>(Role::guest)]);
         mask |= 1u << core;
@@ -726,6 +870,22 @@ void role_hook(nwii::runtime::threadrole::Role role) {
         core_final = pl.core;
         mask = pl.mask;
         plan_prio = pl.prio;
+    }
+    {  // nxcore3nsp: NWIIU_NX_CORE3 after the plan; the normal placement is kept for a live switch back
+        const uint8_t uses = g_core3_uses.load(std::memory_order_relaxed);
+        const core3::Who who = role == Role::worker  ? core3::Who::pool_worker
+                               : role == Role::audio ? core3::Who::audio
+                               : role == Role::resolve ? core3::Who::helper
+                                                       : core3::Who::other;
+        if (role == Role::audio) live_remember(g_live_audio, core_final, mask);
+        if (role == Role::resolve) live_remember(g_live_helper, core_final, mask);
+        const core3::Where w = core3::place(uses, who, {core_final, mask});
+        core_final = w.core;
+        mask = w.mask;
+    }
+    if (shader && shader_mask != 0) {  // plantfix: NWIIU_NX_SHADER_CORE, after any plan (ideal = lowest listed)
+        mask = shader_mask;
+        core_final = __builtin_ctz(shader_mask);
     }
     const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core_final, mask);
     // nxbest3: priority per role (nx/thread_plan.h). Without NWIIU_NX_PRIO=0 every role gets its fixed priority;
@@ -748,6 +908,7 @@ void role_hook(nwii::runtime::threadrole::Role role) {
     svcGetThreadPriority(&now_prio, CUR_THREAD_HANDLE);
     if (role == Role::guest) g_guest_handle.store(threadGetCurHandle());
     if (role == Role::render) g_render_handle.store(threadGetCurHandle());
+    if (role == Role::audio) g_audio_handle.store(threadGetCurHandle());
     u64 tid = 0;
     svcGetThreadId(&tid, CUR_THREAD_HANDLE);
     mutexLock(&g_table_mu);
@@ -796,6 +957,8 @@ void promote_guest_after_first_swap() {
 
 Handle guest_thread_handle() { return g_guest_handle.load(); }
 Handle render_thread_handle() { return g_render_handle.load(); }
+Handle c0_thread_handle() { return g_c0_handle.load(); }
+Handle audio_thread_handle() { return g_audio_handle.load(); }
 // multicore: NWIIU_GUEST_CORES=2|3 runs one host worker per Cafe core; pin it (guest_cores.h host_core_for). The
 // worker keeps the default libnx priority (0x3B, the only time-sliced level).
 namespace {
@@ -809,7 +972,14 @@ void guest_core_hook(uint32_t cafe_core) {
         return;
     }
     nwii::nx::lockcensus_set_role(cafe_core == 1 ? nwii::nx::lockcensus::kGuest : nwii::nx::lockcensus::kCafe);
-    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+    int core_final = core;  // nxcore3nsp: NWIIU_NX_CORE3=cafe2 moves every non-main Cafe worker to core 3
+    if (cafe_core != 1) {
+        live_remember(g_live_cafe[cafe_core], core, 1u << core);
+        core_final = core3::place(g_core3_uses.load(std::memory_order_relaxed), core3::Who::cafe_worker,
+                                  {core, 1u << core}).core;
+    }
+    const Result rc = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core_final, 1u << core_final);
+    if (R_SUCCEEDED(rc)) nwii::runtime::guestcores::t_host_core() = core_final;  // nxcore2free: IDLE_SPIN_W0=<us>@<cores>
     // nxbootmc: the worker of Cafe core 1 runs the guest main thread: guest role priority (thread_plan.h) and the
     // guest handle (promote_guest_after_first_swap); the other workers get the worker role priority.
     const threadplan::Kind kind = cafe_core == 1 ? threadplan::Kind::guest : threadplan::Kind::worker;
@@ -820,14 +990,15 @@ void guest_core_hook(uint32_t cafe_core) {
     }
     if (want >= 0) svcSetThreadPriority(CUR_THREAD_HANDLE, static_cast<u32>(want));
     if (cafe_core == 1) g_guest_handle.store(threadGetCurHandle());
+    if (prof::is_c0_worker(cafe_core)) g_c0_handle.store(threadGetCurHandle());
     s32 prio = -1;
     svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
     u64 tid = 0;
     svcGetThreadId(&tid, CUR_THREAD_HANDLE);
     mutexLock(&g_table_mu);
-    g_table.put({tid, kind, core, 1u << core, prio, rc});
+    g_table.put({tid, kind, core_final, 1u << core_final, prio, rc});
     mutexUnlock(&g_table_mu);
-    log("multicore: Cafe core %u worker -> core %d prio 0x%x rc=0x%x", cafe_core, core, prio, rc);
+    log("multicore: Cafe core %u worker -> core %d prio 0x%x rc=0x%x", cafe_core, core_final, prio, rc);
 }
 }  // namespace
 
@@ -857,13 +1028,84 @@ static void probe_cores_and_plan() {
     g_plan = choice.applied;
     threadplan::format_choice(choice, park, line, sizeof line);
     log("%s", line);
+    // nxcore3nsp: NWIIU_NX_CORE3 (default off); falls back to the normal placement without core 3
+    g_core3_usable = probe.core3_usable();
+    const core3::Choice c3 = core3::resolve(core3::parse(std::getenv("NWIIU_NX_CORE3")), g_core3_usable);
+    g_core3_uses.store(c3.applied, std::memory_order_relaxed);
+    core3::format_line(g_core3_usable, static_cast<int>(rc), probe.allowed, c3, line, sizeof line);
+    log("%s", line);
 }
 
+// nxabwifi: live words (nx/ab_proto.h kLiveWords). Only re-masks / re-prioritises threads that already exist.
+bool live_set_word(const char* key, const char* value, char* why, size_t n) {
+    if (std::strcmp(key, "NWIIU_NX_CORE3") == 0) {
+        const core3::Parse want = core3::parse(value);
+        const char* w = "";
+        const int next = core3::live_change(g_core3_uses.load(), want, g_core3_usable, &w);
+        if (next < 0) {
+            std::snprintf(why, n, "%s", w);
+            return false;
+        }
+        const uint8_t uses = static_cast<uint8_t>(next);
+        uint32_t moved = 0, failed = 0;
+        auto move = [&](LiveThread& t, core3::Who who) {
+            const Handle h = t.h.load();
+            if (h == INVALID_HANDLE || t.core < 0) return;
+            const core3::Where to = core3::place(uses, who, {t.core, t.mask});
+            if (R_SUCCEEDED(svcSetThreadCoreMask(h, to.core, to.mask))) ++moved; else ++failed;
+        };
+        move(g_live_audio, core3::Who::audio);
+        move(g_live_helper, core3::Who::helper);
+        for (auto& c : g_live_cafe) move(c, core3::Who::cafe_worker);
+        g_core3_uses.store(uses);
+        setenv("NWIIU_NX_CORE3", value, 1);
+        char nm[48];
+        core3::names(uses, nm, sizeof nm);
+        std::snprintf(why, n, "use=%s moved=%u failed=%u", nm, moved, failed);
+        log("nxcore3: live use=%s moved=%u failed=%u", nm, moved, failed);
+        return failed == 0;
+    }
+    if (std::strcmp(key, "NWIIU_NX_GUEST_PRIO") == 0) {
+        int prio = threadplan::guest_play_priority(value, true);
+        if (prio < 0) prio = threadplan::kGuestBoot;
+        const Handle h = g_guest_handle.load();
+        if (h == INVALID_HANDLE) {
+            std::snprintf(why, n, "no guest thread yet");
+            return false;
+        }
+        const Result rc = svcSetThreadPriority(h, static_cast<u32>(prio));
+        setenv("NWIIU_NX_GUEST_PRIO", value, 1);
+        std::snprintf(why, n, "prio=0x%X rc=0x%x", prio, rc);
+        log("nxbest3: live guest priority -> 0x%X rc=0x%x", prio, rc);
+        return R_SUCCEEDED(rc);
+    }
+    std::snprintf(why, n, "not a live word (boot only)");
+    return false;
+}
+
+bool core3_usable() { return g_core3_usable; }
+
 bool install_thread_roles() {
+    if (&fastmalloc_enable_from_env != nullptr) {  // nxfastmalloc (before the title's threads; safe at any time)
+        if (fastmalloc_enable_from_env()) {
+            log("nxfastmalloc: NWIIU_NX_FASTMALLOC=1 (thread caches, %u classes <= %u B, %u KiB chunks, tls slot %d; "
+                "fmalloc: line every 300 swaps)",
+                28u, 4096u, 256u, fastmalloc_tls_slot());
+            if (&fastmalloc_big_mb != nullptr && fastmalloc_big_mb() > 0)
+                log("nxbigcache: NWIIU_NX_FASTMALLOC_BIG=1 (32 classes 5 KiB..1 MiB, thread caches <= 64 KiB, bound %d "
+                    "MiB, bigc= on the fmalloc: line)",
+                    fastmalloc_big_mb());
+        } else
+            log("nxfastmalloc: linked, off (NWIIU_NX_FASTMALLOC unset)");
+    }
     probe_cores_and_plan();
     if (lockcensus_enable_from_env())
         log("nxgate: lock census on (malloc lock per role + operator new callers as .elf offsets; __start__=0x%llx)",
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&__start__)));
+    if (nwii::nx::acensus::enable_from_env())
+        log("nxcensus2: NWIIU_NX_ALLOC_CENSUS=2 (acensus: lines every 300 swaps; sites as .elf offsets)");
+    if (render_alloc_count_enable())
+        log("nxdrawalloc: NWIIU_NX_RENDER_ARENA=1 (render pools + packet recycling; ralloc: line every 300 swaps)");
     const char* v = std::getenv("NWIIU_NX_CORES");
     if (!nwii::runtime::threadrole::parse_cores(v, 2, g_cores)) {
         log("nxspeed: NWIIU_NX_CORES=%s: no thread pinning (every thread on the default core)", v ? v : "");

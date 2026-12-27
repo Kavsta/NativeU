@@ -9,6 +9,7 @@
 #include "runtime/shader_cache.h"
 #include "runtime/shader_scan.h"
 #include "support/fsha_builder.h"
+#include "support/gfac_builder.h"
 #include "support/sharc_builder.h"
 #include "support/latte_fixtures.h"
 #include "test_support.h"
@@ -1055,6 +1056,70 @@ void C7_sarc_gfd_container() {
     check(parsed.profile && validate_profile(*parsed.profile).empty(), "C7 [shader_scan] text with sarc_gfd");
 }
 
+// Good-Feel GFAC archives (*.gfa, GFCP byte-pair compressed): the scan decodes each archive and reads the shader
+// containers its members embed: an FSHA archive inside a model member (nw4f_bfsha path), Gfx2 streams (gfd path).
+// A BFRES-style shape animation reusing the "FSHA" magic is not a shader archive and is skipped silently; copies
+// dedupe by content; a damaged archive is reported and does not stop the scan.
+void C8_gfac_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto gsh = gfd_fx::container({vp}, {vregs}, {pp}, {pregs});
+    // model member: "FRES" header, a fake shape-animation "FSHA" (no shader-archive header), then a real FSHA archive
+    std::vector<uint8_t> model{'F', 'R', 'E', 'S', 0, 3, 0, 0};
+    model.resize(0x20, 0);
+    const std::vector<uint8_t> shape{'F', 'S', 'H', 'A', 0, 0, 1, 0x98, 0, 0, 0, 0x10, 0, 0, 0, 0x20};
+    model.insert(model.end(), shape.begin(), shape.end());
+    model.resize(0x80, 0);
+    const auto bfsha = fsha::build(archive_b());
+    model.insert(model.end(), bfsha.begin(), bfsha.end());
+    model.resize(model.size() + 0x30, 0x55);
+    const auto arc = gfac_fx::archive({{"chara.bfres", model}, {"chara_filelist.bson", {1, 2, 3}},
+                                       {"shader.gsh", gsh}});
+    write_bytes(tmp.path() / "content/chara/chara.gfa", arc);
+    write_bytes(tmp.path() / "content/stage/copy.gfa", arc);  // same members again
+    auto broken = arc;
+    broken.resize(broken.size() - 40);
+    write_bytes(tmp.path() / "content/stage/broken.gfa", broken);
+    write_bytes(tmp.path() / "content/stage/other.bin", arc);  // extension not listed
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"gfac"};
+    o.profile.roots = {"content"};
+    o.profile.compression = {"none"};
+    check(validate_profile(o.profile).empty(), "C8 gfac container accepted");
+    const auto r = run_scan(o);
+    std::fprintf(stderr, "C8 gfac files=%zu failed=%zu members=%zu fsha=%zu gfd=%zu/%zu archives=%zu dup=%zu vs=%zu ps=%zu\n",
+                 r.gfac_files, r.gfac_failed, r.gfac_members, r.gfac_fsha, r.gfac_gfd_members, r.gfac_gfd_shaders,
+                 r.archives, r.archives_duplicate, r.unique_vs, r.unique_ps);
+    check(!r.refused && r.failures.empty(), "C8 gfac scan succeeds");
+    check(r.gfac_files == 2 && r.gfac_failed == 1 && r.gfac_members == 6, "C8 two archives read, the damaged one reported");
+    check(r.archive_errors.size() == 1 && r.archive_errors[0].find("broken.gfa") == 0, "C8 error names the archive");
+    check(r.gfac_fsha == 2 && r.archives == 1, "C8 embedded FSHA found once per archive, shape animation skipped");
+    check(r.gfac_gfd_members == 2 && r.gfac_gfd_shaders == 4, "C8 Gfx2 member found in both archives");
+    check(r.archives_duplicate == 2, "C8 the copy's FSHA and Gfx2 member dedupe by content");
+    check(r.unique_vs == 2 && r.vs_programs.size() == 2, "C8 VS from the FSHA archive and the GFD stream");
+    check(r.unique_ps >= 1 && r.ps_programs.size() == 1, "C8 the shared PS program counted once by program id");
+    check(r.text().find("gfac files=2 failed=1 members=6") != std::string::npos, "C8 report line");
+    // gfac alone: no loose-file walk, so a raw .gsh next to it is not read
+    write_bytes(tmp.path() / "content/loose/x.gsh", gsh);
+    auto o2 = options(tmp.path(), tmp.path() / "c2");
+    o2.profile = o.profile;
+    check(run_scan(o2).gfd_files == 1, "C8 gfac does not walk loose gfd files");
+    o2.profile.gfac_extensions = {"bin"};
+    auto o3 = options(tmp.path(), tmp.path() / "c3");
+    o3.profile = o2.profile;
+    const auto r3 = run_scan(o3);
+    check(r3.gfac_files == 1 && r3.gfac_failed == 0, "C8 gfac_extensions picks the files");
+    const auto parsed = parse_profile("[shader_scan]\ncontainers = [\"gfac\", \"gfd\"]\nroots = [\"content\"]\n"
+                                      "gfac_extensions = [\"gfa\", \"pak\"]\n");
+    check(parsed.profile && validate_profile(*parsed.profile).empty() && parsed.profile->gfac_extensions.size() == 2,
+          "C8 [shader_scan] text with gfac + gfac_extensions");
+    auto bad = o.profile;
+    bad.key_path = "gx2_struct";
+    check(!validate_profile(bad).empty(), "C8 gfac needs pm4_dl keys (its FSHA archives are display-list keyed)");
+}
+
 // gzip-wrapped resource pack (`*.pack.gz`: a TMPK-style table, then GX2 shader files): found only when the
 // profile names the "gzip" compression; the decompressed bytes dedupe against a raw copy; damage is reported.
 std::vector<uint8_t> gzip_bytes(const std::vector<uint8_t>& raw) {
@@ -1954,6 +2019,7 @@ int main(int argc, char** argv) {
     C1_gfd_container();
     C2_rpx_gfd_container();
     C4_gzip_pack();
+    C8_gfac_container();
     C5_sharcfb_container();
     C7_sarc_gfd_container();
     C3_record_size_sibling();

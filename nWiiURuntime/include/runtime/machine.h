@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/ctx_host_keep.h"
 #include "runtime/call_queue.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_olv.h"
@@ -9,10 +10,14 @@
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/exit_fast.h"
 #include "runtime/native_hooks.h"
+#include "runtime/round_fast.h"
+#include "runtime/round_skip.h"
 #include "runtime/state_archive.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include "runtime/swap_pacer.h"
 #include <deque>
@@ -96,6 +101,24 @@ public:
     Executor& executor() { return executor_; }
 
     uint32_t current_thread_address() const;
+    uint32_t thread_of_cpu(const CPUContext* cpu) const;  // yoshirdv diag: the thread owning this context (0 = none)
+    // nxmutex (mutex_thin.h): 0 when no guest thread runs on this host thread (no throw).
+    static uint32_t current_thread_address_or_zero();
+    // nxmutex: the current guest thread's log of mutexes it locked without the gate since the log was last
+    // taken (YieldPark on_lock order; distinct, at most kThinLockLog). Only the host thread running the guest
+    // thread touches it.
+    static constexpr uint32_t kThinLockLog = 5;
+    static void note_thin_lock(uint32_t mutex);
+    // Tests: entries in a thread's thin lock log not yet taken.
+    uint8_t thin_lock_count(uint32_t thread_address) const { return thread(thread_address).thin_lock_n; }
+    // Calls f(mutex) for each logged entry in order, then clears the log.
+    template <class F>
+    static void take_thin_locks(F&& f) {
+        if (current_ == nullptr || current_->thin_lock_n == 0) return;
+        const uint8_t n = current_->thin_lock_n;
+        current_->thin_lock_n = 0;
+        for (uint8_t i = 0; i < n; ++i) f(current_->thin_locks[i]);
+    }
     uint32_t current_core_id() const;
     void pin_current_core();
     void unpin_current_core();
@@ -137,6 +160,11 @@ public:
     void call_module_entry(CPUContext& cpu, uint32_t function,
                            uint32_t handle, uint32_t reason,
                            std::function<void(CPUContext&, uint32_t)> complete);
+    // nxmpexit NWIIU_NX_EXIT_FAST (exit_fast.h): flag the current thread's newest sync batch (just started by the MP
+    // step) as completable without the big gate. No-op with the word off.
+    void mark_sync_fast();
+    // nxmpexit: the OSExitThread sync return without the gate (exit_fast.h). False = nothing changed.
+    bool exit_fast(CPUContext& cpu);
     void watch_movie_thread();
     bool return_from_callback();
     void clear_active_callback() {
@@ -146,7 +174,10 @@ public:
         callback_saved_context_.reset();
         active_callback_.reset();
         callback_thread_address_ = 0;
+        borrowed_thread_.store(0, std::memory_order_relaxed);  // nxmpexit
         synchronous_callbacks_.clear();
+        for (auto& t : threads_) t.sync_batches = nullptr;  // nxmpexit: cached map entries are gone
+        sched_changed();
     }
     void block_current(uint32_t wait_object);
     void sleep_current_on(uint32_t wait_object, uint64_t delta_ticks);
@@ -167,6 +198,26 @@ public:
     bool yield_would_switch() const;
     // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
     uint64_t starve_guard_grants() const { return starve_guard_grants_; }
+    // nxslice (runtime/slice_inline.h), NWIIU_NX_SYNC_CB_INLINE / NWIIU_NX_RENDEZVOUS_SPIN, default off. Called
+    // from a handler with the gate held, for the current thread:
+    //   inline_after_return  after return_from_callback() returned true (the thread is ready again): true = it goes
+    //                        on in this slice (the handler returns HleAction::resume).
+    //   resume_or_reschedule the thread is still running and its context was replaced (a sync callback started, pc
+    //                        set): resume when the round would pick it again, else reschedule (today's action).
+    //   rendezvous_spin      after block_current on a rendezvous: true = released meanwhile and goes on (resume).
+    bool inline_after_return();
+    HleAction resume_or_reschedule();
+    // nxsyncdirect NWIIU_NX_SYNC_DIRECT (slice_inline.h): true once after return_from_callback() kept a sync step
+    // running on this thread (no enqueue): the handler returns HleAction::resume. Clears the flag.
+    bool take_sync_direct();
+    bool inline_after_rendezvous_release();
+    bool rendezvous_spin(uint32_t missing_cores);
+    // nxrdvdirect NWIIU_NX_RDV_DIRECT (slice_inline.h): the OSWaitRendezvous handler's action once the current thread
+    // is blocked (incomplete; after a refused spin) or released the rendezvous (pc = lr already set). Does the
+    // round in place and hands this worker to the picked thread: resume (the releaser itself goes on), reschedule
+    // with a hand-off armed (the worker runs the picked thread's slice next, no round), or `fallback` (refused).
+    HleAction rendezvous_direct(HleAction fallback);
+    HleAction rendezvous_direct_impl(HleAction fallback);  // yoshirdv
 
     // nustate (savestate.h): the whole guest machine (memory, threads,
     // scheduler, every HLE object) at a run boundary. state_refusal() names
@@ -183,6 +234,7 @@ public:
 
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
+    struct SynchronousCallbacks;
 
     struct Thread {
         CPUContext cpu;
@@ -199,6 +251,17 @@ private:
         // ready (set by enqueue).
         uint64_t ready_tick{};
         bool detached_at_exit{};
+        // nxmutex: host-only (not saved), see note_thin_lock.
+        std::array<uint32_t, kThinLockLog> thin_locks{};
+        uint8_t thin_lock_n{};
+        // nxmpexit: host-only (not saved). The thread's synchronous_callbacks_ entry (set by the thread itself once it
+        // exists; never erased with the word on), and SYNC_DIRECT's last positive gated verdict: core_gen_ + core.
+        std::vector<SynchronousCallbacks>* sync_batches{};
+        uint64_t xf_gen{~uint64_t{0}};
+        uint32_t xf_core{0xFFFFFFFFu};
+        // nxround (round_fast.h): host-only. Deque position (the old scan's tie-break) and membership of ready_hint_.
+        uint32_t order{};
+        bool in_ready_hint{};
         uint32_t deallocator{};
         void state_io(state::Archive& ar) {
             ar.fields_named("cpu, address, priority, state, affinity, wait_object, enqueue_sequence, "
@@ -217,9 +280,8 @@ private:
         uint32_t owner_thread;
         uint64_t queued_ns{};
         std::array<uint32_t, 2> extra_arguments{};
-        // Earlier snapshots store this flag before the optional r6 argument.
-        bool extra_arguments_set{};
-        std::optional<uint32_t> fourth_argument{};
+        bool extra_arguments_set{};  // queue_callback_args: r4 / r5 from extra_arguments
+        std::optional<uint32_t> r6_argument;  // queue_callback_args4
         CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
         uint64_t audio_generation{};
         bool audio_callback_valid{true};
@@ -239,6 +301,7 @@ private:
         CallQueue calls;  // nxmalloc: inline for 1-2 calls (was a std::deque)
         std::optional<uint32_t> second_argument;
         std::function<void(CPUContext&, uint32_t)> complete;
+        uint8_t fast{};  // nxmpexit: started by the MP step, completion safe without the gate (mark_sync_fast)
     };
 
 
@@ -251,6 +314,35 @@ private:
     void trace_movie_thread(const Thread& thread, const char* event);
     void begin_synchronous_callback(CPUContext& cpu,
                                     const SynchronousCallbacks& batch);
+public:
+    // nxreview24: a saved guest context back into the live one (sync / async callback returns, the next call of a
+    // sync batch, EXIT_FAST). Keeps the live instruction count and the live per-dispatch host fields the executor
+    // published for THIS host worker (cpu.import_tls, NWIIU_NX_TLS_CACHE; cpu.import_direct, --direct-imports):
+    // the snapshot's copies belong to the dispatch it was taken in, possibly on another worker, and the lean loop /
+    // a direct import may go on in place after the restore. Both are null with those words off (no change).
+    // nxctxkeep NWIIU_NX_CTX_HOST_KEEP (ctx_host_keep.h): the six chain fields of the live dispatch are kept too.
+    static void restore_guest_context(CPUContext& live, CPUContext saved) {
+        if (const int keep = ctxkeep::mode(); keep == ctxkeep::kKeep) {
+            saved.native_instruction_endpoint = live.native_instruction_endpoint;
+            saved.native_executor = live.native_executor;
+            saved.chain_endpoint = live.chain_endpoint;
+            saved.chain_pages = live.chain_pages;
+            saved.chain_pinned = live.chain_pinned;
+            saved.leaf_jmp = live.leaf_jmp;
+        } else if (keep == ctxkeep::kVerify) {
+            ctxkeep::counters().restores.fetch_add(1, std::memory_order_relaxed);
+            if (saved.native_instruction_endpoint != live.native_instruction_endpoint)
+                ctxkeep::counters().stale.fetch_add(1, std::memory_order_relaxed);
+        }
+        const uint64_t instructions = live.instruction_count;
+        void* const tls = live.import_tls;
+        Executor* const direct = live.import_direct;
+        live = std::move(saved);
+        live.instruction_count = instructions;
+        live.import_tls = tls;
+        live.import_direct = direct;
+    }
+private:
     void wake_elapsed_sleepers();
     void fire_due_alarms();  // NWIIU_ALARM_FIRE
     bool wake_earliest_sleeper();
@@ -269,7 +361,45 @@ private:
                                    uint64_t quantum);
     void host_worker(uint32_t worker);
     Thread* select_for_core(uint32_t core);
+    // nxslice: select_for_core's pick; dry = no side effects (no callback begun, no starve grant counted), with
+    // `self` counted as available (it is this worker's active thread). *borrow = a callback would be begun.
+    Thread* pick_for_core(uint32_t core, const Thread* self, bool dry, bool* borrow, bool* starved_out);
+    // nxround (round_fast.h): the pick over threads_ (kFast false, today's code) or over the ready hint.
+    template <bool kFast>
+    Thread* pick_impl(uint32_t core, const Thread* self, bool dry, bool& borrowed, bool& starved);
+    void note_ready(Thread& t) {
+        if (t.in_ready_hint || roundfast::fault_for_test().load(std::memory_order_relaxed) == 2) return;
+        t.in_ready_hint = true;
+        ready_hint_.push_back(&t);
+    }
+    void compact_ready_hint();
+    void track_new_thread();   // after threads_.push_back: order + hint
+    void reindex_threads();    // after a load: order, hint, sleeper floor
+    bool higher_ready_may_take(uint32_t core, int32_t priority, bool fast);
+    void note_sleep(uint64_t wake_tick) {
+        if (roundskip::on()) skip_bump(7);  // yoshirounds: a new deadline may come before a snapshot's
+        if (wake_tick < sleep_floor_ && roundfast::fault_for_test().load(std::memory_order_relaxed) != 3)
+            sleep_floor_ = wake_tick;
+    }
+    // nxslice: the scheduler round in place for the current thread (state ready); true = it is running again.
+    bool continue_inline(uint32_t kind);
+    // nxslice / nxrdvdirect: the round's steps before its pick, in place (slice delta to the guest clock and the run
+    // budget, pause / budget / terminal check, thread-dump request, sleepers, alarms). false = the round must run.
+    bool round_prelude();
+    static thread_local Thread* t_handoff_;      // nxrdvdirect: the thread the worker runs next without a round
+    static thread_local bool t_handoff_ok_;      // nxrdvdirect: this worker allows hand-offs (no slice timers)
+    static thread_local const Thread* t_handoff_from_;  // yoshirdv: the thread that handed over (late check)
+    static thread_local uint64_t t_handoff_count_;      // yoshirdv: its instruction count at the hand-off
+    static thread_local const std::vector<uint32_t>* t_worker_cores_;  // this host worker's Cafe cores
+    static thread_local size_t* t_worker_next_core_;                    // and its rotation (host_worker locals)
+    static thread_local uint32_t t_worker_index_;
+    static thread_local bool t_last_return_sync_;                       // return_from_callback took the sync path
+    static thread_local bool t_sync_direct_;                            // nxsyncdirect: ... and kept it running
+    // nxsyncdirect: the current thread (running, on a host worker) may go on past a sync step with no round.
+    bool sync_direct_ok();
     void notify_host_threads();
+    // nxtimedpark mpq: kick every host worker without the gate (an ungated MP completion saw a blocked waiter).
+    void offgate_kick_workers();
     // cooperative scheduler on a dedicated guest host thread while
     // the main thread renders (only when the renderer enabled async mode).
     struct CoopAsync;
@@ -293,6 +423,11 @@ private:
     Executor executor_;
     NativeHookSession native_hooks_;
     std::deque<Thread> threads_;
+    // nxround (round_fast.h), under the gate: every thread that may be ready (superset), and a lower bound of the
+    // sleeping waiters' wake ticks (UINT64_MAX = none sleeps).
+    std::vector<Thread*> ready_hint_;
+    uint64_t sleep_floor_{0};
+    friend struct RoundFastTestAccess;  // round_fast_test
     // Appends preserve addresses. Scheduling still uses deque order.
     std::unordered_map<uint32_t, Thread*> live_threads_;
     // Per host thread: in host-thread mode each host core thread runs its
@@ -314,6 +449,51 @@ private:
     uint32_t callback_return_address_{};
     std::map<uint32_t, std::vector<SynchronousCallbacks>> synchronous_callbacks_;
     size_t borrowed_sync_depth_{};
+    // nxmpexit (exit_fast.h): bumped under the gate by every change that can turn a SYNC_DIRECT verdict; the borrowed
+    // thread's address mirrored for the ungated check; the current thread's batch vector (cached in Thread).
+    // Per Cafe core: core_gen_ bumped by an enqueue of a thread eligible there with a priority that outranks the
+    // watched one (the last thread whose positive verdict was cached on that core), by queued callbacks and by rare
+    // global changes (priority / affinity / pin, a pinned thread blocking / suspended / ended). Watch fields: gate.
+    std::array<std::atomic<uint64_t>, 3> core_gen_{};
+    std::array<uint32_t, 3> watch_thread_{};
+    std::array<int32_t, 3> watch_prio_{};
+    std::atomic<uint32_t> borrowed_thread_{0};
+    void sched_changed() {
+        if (roundskip::on()) skip_bump(7);  // yoshirounds
+        if (!exitfast::on()) return;
+        for (auto& g : core_gen_) g.fetch_add(1, std::memory_order_release);
+    }
+    void sched_enqueued(const Thread& t);
+    // yoshirounds NWIIU_NX_ROUND_SKIP (round_skip.h): per Cafe core, bumped under the gate by every change that can
+    // turn a quantum-end round's pick on that core; a worker skips the round only when its core's value (and the
+    // alarm generation) are the ones its last dispatch saw.
+    std::array<std::atomic<uint64_t>, 3> skip_gen_{};
+    // verify: the round checked against a verdict uses the verdict's guest time for its sleepers / alarms (one
+    // interleaving: the round ran at that instant), so a sleeper / alarm coming due in between is not a mismatch.
+    static thread_local bool t_skip_now_set_;
+    static thread_local uint64_t t_skip_now_;
+    void skip_bump(uint8_t cores) {
+        for (uint32_t c = 0; c < 3; ++c)
+            if ((cores >> c) & 1u) skip_gen_[c].fetch_add(1, std::memory_order_release);
+    }
+    struct SkipSnap {
+        bool valid{};
+        bool tied{};
+        uint32_t core{};
+        uint64_t gen{}, alarm_gen{}, deadline{};
+    };
+    // Under the gate, at a dispatch of `t` on `core` by a single-core worker.
+    SkipSnap skip_snapshot(const Thread& t, uint32_t core);
+    // Off the gate at a quantum end: true = the round is skipped (the slice's instructions are booked).
+    bool skip_round(const SkipSnap& snap, uint64_t delta);
+    // Under the gate: the same verdict without booking anything (verify).
+    bool skip_verdict_gated(const SkipSnap& snap, uint64_t delta);
+    void sched_pinned_changed(const Thread& t) {
+        if (t.pinned_core < 3) sched_changed();
+    }
+    std::vector<SynchronousCallbacks>& current_sync_batches();
+    void note_direct_verdict();  // under the gate, after a positive sync_direct_ok
+    void exit_fast_disarm();
     std::set<uint32_t> watched_movie_threads_;
     uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};

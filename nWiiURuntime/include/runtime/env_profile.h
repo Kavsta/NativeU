@@ -13,6 +13,9 @@
 //   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...) (built in)
 //   nativeu-fast / nativeu-threaded   shared speed sets for any title (built in, see
 //                                     shared_fast_vars); a title opts in with `base`
+//   bringup-fast                      the template a new Wii U title starts from: both speed
+//                                     sets + the generic correctness rows + pacing (built in,
+//                                     see bringup_fast_rows); `base = "bringup-fast, <title>"`
 //
 // Title profiles (wiiusplit 2026-12-08): every other profile is data in its
 // title config, read from NWIIU_TITLE_CONFIG=<configs/<title>.toml> (the
@@ -45,8 +48,11 @@ inline bool is_shared_fast(std::string_view name) {
     return name == "nativeu-fast" || name == "nativeu-threaded";
 }
 
+inline bool is_bringup_fast(std::string_view name) { return name == "bringup-fast"; }
+
 inline bool is_builtin(std::string_view name) {
-    return name == "color-splash" || name == "color-splash-fast" || is_shared_fast(name);
+    return name == "color-splash" || name == "color-splash-fast" || is_shared_fast(name) ||
+           is_bringup_fast(name);
 }
 
 // wp6 2026-12-20: the shared NativeU speed sets. Only speed rows: no shader-key
@@ -110,10 +116,111 @@ inline Vars shared_fast_vars(std::string_view name) {
     return v;
 }
 
-// The built-in rows (Color Splash, shared speed sets); empty for any other name.
+// 2026-12-21 bringup-fast: the template a new title starts with (configs/_template-bringup.toml,
+// docs/bringup.md "Start from the bringup-fast template"). = nativeu-fast + nativeu-threaded (speed
+// rows, all titles) + the correctness / pacing rows below. A row is here only if it is on in at least
+// two validated titles (WWHD, TPHD, Color Splash = built-in "color-splash", Yoshi) or is generic by
+// design (the GX2 behaviour matches Cemu and is a no-op for a title that never uses it). `titles`
+// records the evidence and the unit test checks it against the checked-in title profiles.
+// Titles: w = WWHD (wwhd), t = TPHD (tphd), p = Color Splash (built-in), y = Yoshi (yoshi);
+// g = generic by design. A new title copies the template, then drops or sets rows that misbehave
+// (its own rows win, or `NWIIU_X=0` in the environment).
+struct BringupRow {
+    const char* name;
+    const char* value;
+    const char* titles;
+};
+
+inline const std::vector<BringupRow>& bringup_fast_rows() {
+    static const std::vector<BringupRow> rows = {
+        // Pacing: SWAP_PACE paces to the game's own GX2 swap interval on the 59.94 Hz grid (interval 1 = 60,
+        // 2 = 30), FPS_CAP=60 is the hard ceiling. Never unpaced in a shipped/play profile (harvest runs
+        // pass NWIIU_SWAP_PACE=0 on the command line only).
+        {"NWIIU_SWAP_PACE", "1", "wtpy"},
+        {"NWIIU_FPS_CAP", "60", "gy"},  // generic: no Wii U title is played above 60
+        {"NWIIU_PACE_VSYNC_SLEEP", "1", "wtpy"},
+        {"NWIIU_IDLE_SKIP", "1", "wtpy"},
+        {"NWIIU_SWKBD", "1", "wty"},
+        // Shader-key / translation correctness (salts of the pipeline key; the shipped list is keyed with them).
+        {"NWIIU_POS_INVARIANT", "1", "wty"},
+        {"NWIIU_SHADER_MASK", "1", "wtpy"},
+        {"NWIIU_CUBE", "1", "wtpy"},
+        {"NWIIU_FETCH4", "1", "wtpy"},
+        {"NWIIU_COMP_REPLICATE", "1", "wtpy"},
+        {"NWIIU_SPI_MAP", "1", "wtpy"},
+        {"NWIIU_VTX_INT", "1", "wtpy"},
+        {"NWIIU_MUL_NONIEEE", "1", "wtpy"},
+        {"NWIIU_DOT_MODIFIERS", "1", "wy"},
+        {"NWIIU_EXEC_STACK_FIT", "1", "wy"},
+        {"NWIIU_EABI_STACK_ARGS", "1", "wtpy"},
+        {"NWIIU_TEX_SAMPLE_C", "1", "wty"},
+        {"NWIIU_DL_PATCH_SHADERS", "1", "py"},
+        {"NWIIU_DL_SAMPLER_VALUE", "1", "wy"},
+        {"NWIIU_DL_DEPTH_VIEW", "1", "wy"},
+        // Render state mirror, targets and formats.
+        {"NWIIU_STATE_REGS", "1", "wtpy"},
+        {"NWIIU_RASTER_STATE", "1", "wtpy"},
+        {"NWIIU_ALPHA_TEST", "1", "wtpy"},
+        {"NWIIU_SAMPLER_STATE", "1", "wtpy"},
+        {"NWIIU_BLEND_CONSTANT", "1", "wy"},
+        {"NWIIU_POLY_OFFSET", "1", "wty"},
+        {"NWIIU_MRT_ACTIVE", "1", "wtpy"},
+        {"NWIIU_RT_FORMATS", "1", "wtpy"},
+        {"NWIIU_RT_MIP", "1", "wty"},
+        {"NWIIU_RT_COMP_MAP", "1", "wy"},
+        {"NWIIU_RT_DIRECT_SAMPLE", "1", "wtpy"},
+        {"NWIIU_SURFACE_CACHE", "1", "wtpy"},
+        {"NWIIU_GPU_COPY", "1", "wtpy"},
+        {"NWIIU_DEPTH_SAMPLE_FIX", "1", "wtpy"},
+        {"NWIIU_DEPTH_COPY", "1", "wtpy"},
+        {"NWIIU_DEPTH_ARRAY", "1", "wy"},
+        {"NWIIU_DEPTH_ONLY_PASS", "1", "wy"},
+        {"NWIIU_EXPORT_BURST", "1", "wtpy"},
+        // Textures and scanout.
+        {"NWIIU_TEX_SRGB", "1", "wtpy"},
+        {"NWIIU_SCAN_SRGB", "1", "wtpy"},
+        {"NWIIU_TEX_SNORM", "1", "wtpy"},
+        {"NWIIU_TEX_MIPS", "1", "wtpy"},
+        {"NWIIU_TEX_R16", "1", "wty"},
+        {"NWIIU_TEX_ARRAY", "1", "wy"},
+        // Compile pipeline: async builds (workers at QoS utility by default, NWIIU_SHADER_ASYNC_QOS=1);
+        // a refused pipeline is retried instead of ending the game.
+        {"NWIIU_SHADER_ASYNC", "1", "wy"},
+        {"NWIIU_PIPELINE_RETRY", "1", "wt"},
+        // Instanced particle / sprite draws (per-instance vertex fetches); VTX_RANGE is in nativeu-fast.
+        {"NWIIU_INSTANCE_FETCH", "1", "typ"},
+        {"NWIIU_INSTANCING", "1", "ty"},
+        // GX2 behaviour that matches Cemu and only acts when a title uses it (generic by design):
+        // copied display lists replay (every Yoshi mesh draw; a no-op for a title that never copies
+        // lists) and the render-target restore of a context switch (=2 includes TPHD's =1 shadow).
+        {"NWIIU_DL_COPY_REPLAY", "1", "gy"},
+        {"NWIIU_CONTEXT_REGS", "2", "gty"},
+    };
+    return rows;
+}
+
+// bringup-fast = nativeu-fast, then nativeu-threaded, then the rows above (a later row replaces an
+// earlier one of the same variable in place).
+inline Vars bringup_fast_vars() {
+    Vars v = shared_fast_vars("nativeu-fast");
+    const auto put = [&v](const std::string& k, const std::string& val) {
+        for (auto& e : v) {
+            if (e.first == k) { e.second = val; return; }
+        }
+        v.emplace_back(k, val);
+    };
+    for (const auto& r : shared_fast_vars("nativeu-threaded")) put(r.first, r.second);
+    for (const auto& r : bringup_fast_rows()) put(r.name, r.value);
+    return v;
+}
+
+// The built-in rows (Color Splash, shared speed sets, bringup-fast); empty for any other name.
 inline Vars builtin_profile_vars(std::string_view name) {
     if (is_shared_fast(name)) {
         return shared_fast_vars(name);
+    }
+    if (is_bringup_fast(name)) {
+        return bringup_fast_vars();
     }
     Vars v;
     const bool fast = name == "color-splash-fast";

@@ -19,9 +19,11 @@
 #include "runtime/pipeline_list.h"
 #include "runtime/shader_scan.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <set>
 #include <iterator>
 #include <string>
 
@@ -137,6 +139,29 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "check: %s: %s: nothing changed\n", opt.variants_file.c_str(), why.c_str());
             return 1;
         }
+    }
+    {
+        // Coverage: how much of the scanned (static) program set the list's records name, by stamp-free
+        // program id (PS: ps_id; VS: the signature file's programs when given).
+        std::set<shcache::ShaderKey> list_ps, list_vs;
+        for (const auto& r : recs) {
+            if (r.ps_id != shcache::ShaderKey{}) list_ps.insert(r.ps_id);
+        }
+        if (!opt.signatures_file.empty()) {
+            std::vector<plist::SigRecord> sigs;
+            if (plist::read_signatures(opt.signatures_file, sigs).empty()) {
+                for (const auto& s : sigs) list_vs.insert(s.vs_program);
+            }
+        }
+        const auto hits = [](const std::set<shcache::ShaderKey>& want, const std::vector<shcache::ShaderKey>& have) {
+            size_t n = 0;
+            for (const auto& k : want) n += std::binary_search(have.begin(), have.end(), k) ? 1 : 0;
+            return n;
+        };
+        std::printf("check: coverage static vs_programs=%zu ps_programs=%zu; list vs_programs=%zu (static %zu) "
+                    "ps_programs=%zu (static %zu)\n",
+                    rep.vs_programs.size(), rep.ps_programs.size(), list_vs.size(), hits(list_vs, rep.vs_programs),
+                    list_ps.size(), hits(list_ps, rep.ps_programs));
     }
     const auto c = plist::check_variants(recs, variants, idx.vs_ids(), drop_unresolved, &catalog);
     for (const auto& l : c.lines) std::printf("check: %s\n", l.c_str());

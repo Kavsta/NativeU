@@ -28,6 +28,12 @@ inline std::string root() { return root_for(slug()); }
 inline std::string path(const char* sub) { return root() + "/" + sub; }
 inline std::string log_file_for(const std::string& s, const char* what) { return "sdmc:/nxport/" + s + "_" + what; }
 inline std::string log_file(const char* what) { return log_file_for(slug(), what); }
+// pmcsb31: the profile picker's title folder (env.txt base + profiles/, nx/profile_pick.h apply_layers) and the
+// boot splash picture (NWIIU_SPLASH) of the running title. Yoshi: /switch/nxport-yoshi[/splash.img] as before.
+inline std::string picker_root_for(const std::string& s) { return root_for(s); }
+inline std::string picker_root() { return picker_root_for(slug()); }
+inline std::string splash_file_for(const std::string& s) { return root_for(s) + "/splash.img"; }
+inline std::string splash_file() { return splash_file_for(slug()); }
 
 struct Input {
     std::string rpx;         // executable to load (for a .wua: the archive; the runner extracts its RPX)

@@ -167,6 +167,8 @@ def resolve(digest, metadata, config=None, *, profiles=None):
     a bundled config explicitly cannot bypass its release checks.
     """
     paths = tuple(profiles) if profiles is not None else tuple(CONFIGS / name for name in VARIANTS)
+    # Title configs come with their game data: a known variant whose config is not in this checkout is no candidate.
+    paths = tuple(p for p in paths if p.is_file())
     if config is not None:
         chosen = next((p for p in paths if p.resolve() == config.resolve()), None)
         if chosen is None:

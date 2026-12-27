@@ -38,6 +38,9 @@ struct Profile {
                                            // | "sharcfb" (AGL SHARCFB archives, also inside Yaz0 / SARC; runtime/sharc.h)
                                            // | "sarc_gfd" (GX2 GFD streams inside the Yaz0 / SARC archives of
                                            //   sharc_extensions, e.g. a BFRES's embedded .gsh files; gfd keys)
+                                           // | "gfac" (Good-Feel GFAC *.gfa archives, GFCP byte-pair compressed:
+                                           //   FSHA archives embedded in members (BFRES) as nw4f_bfsha, "Gfx2"
+                                           //   streams in members (gsh, effect ptcl) as gfd; runtime/gfac.h)
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's
@@ -46,6 +49,8 @@ struct Profile {
     // sharcfb: file extensions (without dot) opened as SHARCFB / Yaz0 / SARC
     // (default sharcfb, sarc, szs, pack). Keyed from the GX2 struct words.
     std::vector<std::string> sharc_extensions;
+    // gfac: file extensions (without dot) opened as GFAC archives (default gfa).
+    std::vector<std::string> gfac_extensions;
     std::vector<std::string> roots;        // relative to the title root
     std::vector<std::string> compression;  // "lz11_wrapped", "none", "gzip" (*.gz gfd files, only when named)
     std::string key_path = "pm4_dl";       // "pm4_dl" | "gx2_struct"
@@ -118,8 +123,14 @@ struct Report {
     size_t sharc_files = 0, sharc_shaders = 0;  // sharcfb container: files with shaders, shaders found
     size_t sharc_payloads = 0, sharc_yaz0 = 0, sharc_sarc = 0, sharc_errors = 0;  // BAHS payloads, archives opened, damage
     size_t sarc_gfd_files = 0, sarc_gfd_payloads = 0, sarc_gfd_shaders = 0;  // sarc_gfd container
+    // gfac container: archives read, members, bytes decompressed, embedded FSHA archives / Gfx2 shaders found
+    size_t gfac_files = 0, gfac_failed = 0, gfac_members = 0, gfac_fsha = 0, gfac_gfd_members = 0, gfac_gfd_shaders = 0;
+    uint64_t gfac_bytes = 0;
     size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
     size_t unique_vs = 0, unique_ps = 0, programs = 0;
+    // Distinct scanned programs (stamp-free ids, sorted): program_id of each VS program, ps_stage_id of each PS
+    // program, the ids pipeline lists and signature files name (coverage of a harvested list).
+    std::vector<shcache::ShaderKey> vs_programs, ps_programs;
     size_t streamout_archives = 0, streamout_skipped = 0;
     size_t ps_translated = 0, ps_cached = 0;
     size_t vs_translated = 0, vs_cached = 0, vs_conformance = 0, vs_no_signature = 0;
@@ -137,6 +148,8 @@ struct Report {
     std::vector<std::string> variant_misses;
     std::vector<std::string> verify_misses;  // journal blobs whose VS or PS program is not in the scanned containers (program ids)
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
+    // distinct journal programs (program_id) and how many of them the scan holds (static coverage of play)
+    size_t verify_vs_programs = 0, verify_ps_programs = 0, verify_vs_programs_hit = 0, verify_ps_programs_hit = 0;
     bool interrupted = false;  // test hook fired
     std::vector<Failure> failures;
     std::map<std::string, size_t> failure_groups;  // normalised message -> count

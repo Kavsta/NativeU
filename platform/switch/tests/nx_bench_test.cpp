@@ -55,6 +55,33 @@ int main() {
         const std::string ry = row("A", y, fpy);
         require(ry.find(",99.000,0.000,") != std::string::npos, "busy clamps at 0");
         require(ry.find(",0.0,0.0,0.00,0.00,0.0,") != std::string::npos, "no draws: zero ratios");
+        // nxpktcache: draw-packet hit rates, last 4 columns (0 when no lookups)
+        Window z = x;
+        z.pkt_look[0] = 400, z.pkt_hit[0] = 100, z.pkt_look[1] = 1000, z.pkt_hit[1] = 875, z.pkt_look[3] = 3,
+        z.pkt_hit[3] = 3;
+        uint64_t fpz = kFnvOffset;
+        const std::string rz = row("A", z, fpz);
+        require(fpz == fp, "pkt columns are outside the fingerprint");
+        const auto ends = [](const std::string& t, const std::string& e) {
+            return t.size() >= e.size() && t.compare(t.size() - e.size(), e.size(), e) == 0;
+        };
+        require(ends(rz, ",25.0,87.5,0.0,100.0,0.00"), rz.c_str());
+        require(ends(r, ",0.0,0.0,0.0,0.0,0.00"), "no lookups: zeros");
+        // nxctxkeep: nochain_k_f is the last fixed column
+        Window n = x;
+        n.nochain = 300ull * 15750;
+        uint64_t fpn = kFnvOffset;
+        require(ends(row("A", n, fpn), ",0.0,0.0,0.0,0.0,15.75"), "nochain_k_f column");
+        require(fpn == fp, "nochain_k_f is outside the fingerprint");
+        require(commas(rz) == commas(csv_header()), "pkt columns match the header");
+        // nxsync28: thr columns, only with the word
+        Window t = z;
+        t.thr = thr_columns(3000.0, 1500.0, 600.0, 30.0, 0.0, 300);
+        uint64_t fpt = kFnvOffset;
+        const std::string rt = row("A", t, fpt);
+        require(fpt == fp, "thr columns are outside the fingerprint");
+        require(ends(rt, ",10.000,5.000,2.000,0.100,0.000"), rt.c_str());
+        require(commas(rt) == commas(std::string(csv_header()) + csv_thr_header()), "thr columns match the header");
         // format_threads: top 4 only
         std::vector<std::pair<uint32_t, uint64_t>> many;
         for (uint32_t i = 0; i < 6; ++i) many.emplace_back(i + 1, 1000000);

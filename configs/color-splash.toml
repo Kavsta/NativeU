@@ -36,6 +36,18 @@ lean_guard      = true
 # NW4F pattern (else `LEAF-HLE NOT installed`). The 783 strlen loops in this executable are not listed (no profile yet).
 "026A1178" = "ResDicFind(tail=026A1244)"
 "026A253C" = "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=026A254C)"
+# nxrw 2026-12-23: NW4F g3d rewrites (runtime/rewrites.h, same library code as Yoshi; NWIIU_REWRITES gate + pattern check).
+"0269BF38" = "Rewrite(name=g3d_aabb_points)"
+# nxdict 2026-12-23: the two C-string wrappers of ResDicPatricia::Find (same code as Yoshi). Find itself keeps its
+# leaf row above (026A1178, NWIIU_HLE_LEAF), as on Yoshi; the library's g3d_resdic_find has no row here.
+"026A1258" = "Rewrite(name=g3d_resdic_find_index)"
+"026A12CC" = "Rewrite(name=g3d_resdic_find_data)"
+# pmcsmain 2026-12-26: the sound-effect EQ (function 025BD1xx: 6 channels x 4 biquad stages over the int32 mix
+# buffers, in place, clamped; run per audio frame between a lock and an unlock call) was 4.2 % of the main thread and
+# 11.2 % of core 0 on the Switch (hw min36 profile). Native loop at its head (leaf::run_biquad, the interpreter's
+# arithmetic step by step); NWIIU_HLE_LEAF=verify compares every register, FPR and stored sample at 025BD330.
+# Opt out alone with NWIIU_HLE_LEAF_OFF=BiquadS32Loop.
+"025BD28C" = "BiquadS32Loop(exit=025BD330)"
 
 [shader_scan]
 containers = ["nw4f_bfsha", "gfd", "rpx_gfd"]

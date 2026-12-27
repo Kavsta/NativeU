@@ -12,6 +12,7 @@ namespace {
 using nwii::runtime::audioout::kBytesPerMs;
 using nwii::runtime::audioout::Meter;
 using nwii::runtime::audioout::parse_cushion_ms;
+using nwii::runtime::audioout::effective_cushion_ms;
 
 struct SimResult {
     uint64_t underruns = 0;
@@ -150,9 +151,23 @@ void test_stats_line() {
                   "stats line: underruns, cushion");
     test::require(m.stats_line(1'500'000'000).empty(), "one line per wall second");
 }
+// nxaudiofix (12-26): with device-paced production (NWIIU_AUDIO_DEVICE_CLOCK=1) the producer keeps the queue at its
+// own 160-800 ms target; a cushion's 4x ceiling (240 ms at 60) then drops a large share of every put. The cushion is
+// off whenever the device clock is on; without it the cushion behaves as before.
+void test_cushion_off_with_device_clock() {
+    test::require(effective_cushion_ms(60, true) == 0, "device clock on: no cushion");
+    test::require(effective_cushion_ms(60, false) == 60, "device clock off: cushion kept");
+    test::require(effective_cushion_ms(0, false) == 0, "no cushion stays none");
+    // the old drop: 60 ms cushion, a producer holding 500 ms queued loses every put
+    Meter m(effective_cushion_ms(60, false));
+    test::require(m.plan_put(576, 500 * kBytesPerMs, 1).drop, "cushion 60: a 500 ms queue drops the put");
+    Meter d(effective_cushion_ms(60, true));
+    test::require(!d.plan_put(576, 500 * kBytesPerMs, 1).drop && d.dropped_bytes() == 0, "device clock: nothing dropped");
+}
 }  // namespace
 
 int main() {
+    test_cushion_off_with_device_clock();
     test_parse();
     test_off_changes_nothing();
     test_first_put_and_reprime();

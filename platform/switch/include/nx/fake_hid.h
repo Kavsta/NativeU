@@ -3,7 +3,7 @@
 // bindings -> VPADRead -> game) runs exactly as with a physical pad. Ryujinx has no pad, so this is how the real path
 // is proven there; on hardware leave it unset. Pure logic (no libnx), unit tested on the Mac (nx_hid_map_test).
 //
-// Value: comma-separated presses BUTTON:start_ms:period_ms:hold_ms (ms since the first pad poll; period 0 = once).
+// Value: comma-separated presses BUTTON:start_ms:period_ms:hold_ms[:until_ms] (ms since the first pad poll; period 0 = once).
 //   NWIIU_NX_FAKE_HID=A:20000:1200:120          A held 120 ms every 1.2 s from 20 s on
 //   NWIIU_NX_FAKE_HID=A:20000:1200:120,PLUS:90000:0:200
 // Buttons: A B X Y L R ZL ZR PLUS MINUS UP DOWN LEFT RIGHT LSTICK RSTICK (case-insensitive). Bad entries are skipped
@@ -26,6 +26,7 @@ namespace nwii::nx {
 struct FakeHidPress {
     uint64_t bits{0};
     uint64_t start_ms{0}, period_ms{0}, hold_ms{0};
+    uint64_t until_ms{~uint64_t{0}};  // optional 4th number: the press is off from this time on
 };
 
 struct FakeHid {
@@ -64,10 +65,10 @@ struct FakeHid {
             while (colon < end && *colon != ':') ++colon;
             FakeHidPress p;
             p.bits = button_bits(v, size_t(colon - v));
-            uint64_t nums[3]{};
+            uint64_t nums[4]{};
             int got = 0;
             const char* s = colon;
-            while (s < end && got < 3 && *s == ':') {
+            while (s < end && got < 4 && *s == ':') {
                 char* after = nullptr;
                 nums[got] = std::strtoull(s + 1, &after, 10);
                 if (after == s + 1) break;
@@ -77,7 +78,8 @@ struct FakeHid {
             p.start_ms = nums[0];
             p.period_ms = nums[1];
             p.hold_ms = nums[2];
-            const bool ok = p.bits != 0 && got == 3 && s == end && p.hold_ms > 0 &&
+            if (got == 4) p.until_ms = nums[3];
+            const bool ok = p.bits != 0 && got >= 3 && s == end && p.hold_ms > 0 &&
                             (p.period_ms == 0 || p.hold_ms < p.period_ms);
             if (ok && count < kMax) presses[count++] = p;
             else if (end != v) ++rejected;
@@ -91,7 +93,7 @@ struct FakeHid {
         uint64_t out = 0;
         for (int i = 0; i < count; ++i) {
             const FakeHidPress& p = presses[i];
-            if (ms < p.start_ms) continue;
+            if (ms < p.start_ms || ms >= p.until_ms) continue;
             const uint64_t t = ms - p.start_ms;
             const uint64_t phase = p.period_ms == 0 ? t : t % p.period_ms;
             if (phase < p.hold_ms) out |= p.bits;
@@ -106,6 +108,7 @@ struct FakeHidRoute {
     char marker[kMaxSeg][64]{};
     int segs{0}, active{0}, presses{0}, rejected{0};
     uint64_t t0{0};
+    uint64_t seg_t0[kMaxSeg]{};  // clock at which each segment started (nxbench scene anchors)
     bool started{false};
     bool swap_clock{false};  // "swap:" prefix: the clock is the game's swap count, not ms
 
@@ -113,6 +116,7 @@ struct FakeHidRoute {
         segs = active = presses = rejected = 0;
         started = false;
         swap_clock = false;
+        for (auto& v2 : seg_t0) v2 = 0;
         if (v == nullptr) return 0;
         if (std::strncmp(v, "swap:", 5) == 0) {
             swap_clock = true;
@@ -152,7 +156,7 @@ struct FakeHidRoute {
         const int k = active + 1;  // segments run in order, like the pad script's markers
         if (k >= segs || std::strstr(path, marker[k]) == nullptr) return false;
         active = k;
-        t0 = now_ms;
+        t0 = seg_t0[k] = now_ms;
         started = true;
         return true;
     }
@@ -161,7 +165,7 @@ struct FakeHidRoute {
         if (segs == 0) return 0;
         if (!started) {
             started = true;
-            t0 = now_ms;
+            t0 = seg_t0[0] = now_ms;
         }
         return seg[active].buttons_at(now_ms - t0);
     }

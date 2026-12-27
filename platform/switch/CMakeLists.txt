@@ -15,7 +15,8 @@ get_filename_component(NU "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 
 find_package(ZLIB REQUIRED)
 # nxm2: deko3d built from source with the blend dst-alpha fix (third_party/deko3d-blend-dst-alpha.patch);
-# Use matching headers and library. Older packages lack the format capability query.
+# -DNWIIU_NX_DEKO3D_ROOT=<deko3d checkout with lib/libdeko3d.a>. Without it the packaged 0.5.0 is used
+# (FuncAlphaDst then repeats the colour dst factor).
 if(NWIIU_NX_DEKO3D_ROOT)
     set(DEKO3D_LIB ${NWIIU_NX_DEKO3D_ROOT}/lib/libdeko3d.a)
     set(DEKO3D_INCLUDE ${NWIIU_NX_DEKO3D_ROOT}/include)
@@ -23,15 +24,6 @@ if(NWIIU_NX_DEKO3D_ROOT)
 else()
     find_library(DEKO3D_LIB NAMES deko3d PATHS ${DEVKITPRO}/libnx/lib REQUIRED)
     set(DEKO3D_INCLUDE ${DEVKITPRO}/libnx/include)
-endif()
-if(NWIIU_NX_SDL3_INCLUDE)
-    file(READ "${DEKO3D_INCLUDE}/deko3d.h" nx_deko_header)
-    if(NOT nx_deko_header MATCHES "dkImageFormatGetFlags" OR NOT nx_deko_header MATCHES "DkImageFormatFlags_IsInt")
-        message(FATAL_ERROR "SDL_GPU needs a recent deko3d. Set NWIIU_NX_DEKO3D_ROOT to a built checkout (see docs/switch.md).")
-    endif()
-    if(NOT EXISTS "${DEKO3D_LIB}")
-        message(FATAL_ERROR "Missing matching deko3d library at ${DEKO3D_LIB}")
-    endif()
 endif()
 # Private to the runtime and the shim: the recompiled shards' flags stay unchanged (no 40-min rebuild).
 # nxm2: the SDL3 headers (zlib licence, not vendored) for the renderer + shim: -DNWIIU_NX_SDL3_INCLUDE=<dir
@@ -67,27 +59,35 @@ add_library(nwiiu_runtime STATIC ${lzma}
     ${R}/cafe_coreinit.cpp ${R}/cafe_coreinit_extra.cpp ${R}/cafe_coreinit_mp.cpp
     ${R}/cafe_libs.cpp ${R}/dynamic_rpl.cpp ${R}/cafe_nfp.cpp ${R}/cafe_zlib.cpp ${R}/cafe_misc.cpp
     ${R}/cafe_filesystem.cpp ${R}/save_journal.cpp ${R}/cafe_olv.cpp ${R}/cafe_padscore.cpp ${R}/cafe_swkbd.cpp
-    ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/native_hooks.cpp
+    ${R}/cafe_act.cpp ${R}/machine.cpp ${R}/machine_host_threads.cpp ${R}/machine_exit_fast.cpp ${R}/native_hooks.cpp
     ${R}/patch_guard.cpp ${R}/block_chain.cpp ${R}/pinned_args.cpp ${R}/fault_access.cpp ${R}/flightrec.cpp
     ${R}/shader_cache.cpp ${R}/zcache.cpp ${R}/nxpak.cpp ${R}/content_pack.cpp ${R}/pipeline_list.cpp ${R}/lz.cpp ${R}/shader_optimizer.cpp
-    ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfd.cpp ${R}/sharc.cpp
+    ${R}/pm4_shader.cpp ${R}/nw4f_bfsha.cpp ${R}/gfac.cpp ${R}/gfd.cpp ${R}/sharc.cpp
     ${R}/title_config.cpp ${R}/first_launch.cpp ${R}/cemu_entries.cpp
-    ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp
-    ${R}/msl_convert.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
-    ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp
+    ${R}/metalfx_upscale.cpp ${R}/card_text.cpp ${R}/gpu_time_metal.cpp ${R}/mtl_draw_direct_metal.cpp
+    ${R}/msl_convert.cpp ${R}/msl_shgen.cpp ${R}/pretranslate.cpp ${R}/shader_scan.cpp
+    ${R}/feat_registry.cpp ${R}/savestate.cpp ${R}/cheats.cpp ${R}/leaf_hooks.cpp ${R}/rewrites.cpp ${R}/heap_index.cpp ${R}/spike_sample.cpp ${R}/code_patch.cpp ${R}/bpe_hook.cpp ${R}/task_wait.cpp ${R}/so_cpu.cpp ${R}/latte_so_gather.cpp ${R}/draw_cull.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_profile_menu.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_present.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_membench.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_prof.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_selfbench.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_absrv.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_sd_model.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_stubs.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_shaderc.cpp)
 target_include_directories(nwiiu_runtime PUBLIC ${NU}/nWiiURuntime/include ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # nxbest: SO_CPU kernels must match the GPU path bit for bit (no fused multiply-add contraction), as on the Mac.
 set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+set_source_files_properties(${R}/draw_cull.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math")
+# nxfpc: the interpreter's copies of the same semantics, no fused fmul+fadd either (cmake/NwiiuGenerated.cmake).
+set_source_files_properties(${R}/ppc_semantics.cpp ${R}/executor.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 # nxrcpu: -DNWIIU_NX_HOT_O2=ON builds the render-thread TUs at -O2 instead of the tree's -Os (hw22 hub samples:
 # BulkView::read32 and other one-line helpers are out-of-line calls at -Os). Code size stays dominated by the
 # generated shards (still -Os). Default OFF.
+option(NWIIU_NX_FASTMALLOC "nxfastmalloc: link the thread-caching allocator in front of newlib (run-time env NWIIU_NX_FASTMALLOC=1)" OFF)
 option(NWIIU_NX_HOT_O2 "build the render-thread TUs (nx_main, nx_sdl_gpu, nx_sdl_render, so_cpu) at -O2" OFF)
 if(NWIIU_NX_HOT_O2)
     set_source_files_properties(${R}/so_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-fno-fast-math;-O2")
@@ -119,6 +119,9 @@ set_source_files_properties(${R}/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
 set(NWIIU_NX_BUILD_TAG "" CACHE STRING "build tag for the on-screen overlay (name + short sha)")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_watchdog.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_NX_BUILD_TAG=\"${NWIIU_NX_BUILD_TAG}\"")
+# nxbench: the report names the build (tag + codegen tag).
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_selfbench.cpp PROPERTIES COMPILE_DEFINITIONS
+    "NWIIU_NX_BUILD_TAG=\"${NWIIU_NX_BUILD_TAG}\";NWIIU_NX_CODEGEN_TAG=\"${NWIIU_NX_CODEGEN_TAG}\"")
 # nxm2b: logged at start-up (nx_main) so a stale b1 source sync (m2f1: an old latte_shader.cpp gave another stamp,
 # every cache record was re-keyed and re-translated with no SPIR-V) is visible in the first lines of the log.
 set(NX_TRANSLATOR_STAMP "${NX_LATTE_CPP_SHA}-${NX_LATTE_H_SHA}")
@@ -126,10 +129,21 @@ message(STATUS "nx translator stamp ${NX_TRANSLATOR_STAMP}")
 # nxkit2: libnx heap size in MiB (default 1024 in nx_platform.cpp). The NRO kit is built with 2304: an NRO has no
 # system resource, so no guest window; the guest memory falls back to the heap (heap_in_use ~600 MiB at start, ~900+ at
 # swap 2700 with the 1024 MiB heap -> bad_alloc). Under hbmenu the loader's heap override ignores it (all memory).
-set(NWIIU_NX_HEAP_MB "" CACHE STRING "libnx heap MiB (empty = source default 1024)")
-if(NWIIU_NX_HEAP_MB)
+# nxfaultheap: "all" (or 0) = libnx sizes the heap itself from the free process memory (svcGetInfo total - used - 2 MiB,
+# libnx __libnx_initheap with __nx_heap_size 0), i.e. what hbloader's override gives on hardware. A fixed 2304 left
+# ~420 MiB of Ryujinx's 3285 MiB pool unused while the code-memory window (allocated from the heap) ran out of heap.
+set(NWIIU_NX_HEAP_MB "" CACHE STRING "libnx heap MiB (empty = source default 1024; all or 0 = all free memory)")
+if(NOT "${NWIIU_NX_HEAP_MB}" STREQUAL "")
+    set(NX_HEAP_MB_DEF "${NWIIU_NX_HEAP_MB}")
+    if(NX_HEAP_MB_DEF STREQUAL "all")
+        set(NX_HEAP_MB_DEF 0)
+    endif()
+    if(NOT NX_HEAP_MB_DEF MATCHES "^[0-9]+$")
+        message(FATAL_ERROR "NWIIU_NX_HEAP_MB must be a number of MiB or all, not '${NWIIU_NX_HEAP_MB}'")
+    endif()
+    message(STATUS "nx libnx heap MiB ${NX_HEAP_MB_DEF} (0 = all free memory)")
     set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp PROPERTIES COMPILE_DEFINITIONS
-        "NWIIU_NX_HEAP_MB=${NWIIU_NX_HEAP_MB}")
+        "NWIIU_NX_HEAP_MB=${NX_HEAP_MB_DEF}")
 endif()
 # nxperf: nu/yoshi-best compresses shader cache entries with zstd (runtime/zcache.cpp). devkitPro's switch-zstd package
 # could not be installed without root on b1, so: -DNWIIU_NX_ZSTD_ROOT=<dir with include/zstd.h zdict.h and lib/libzstd.a>
@@ -235,13 +249,8 @@ if(NWIIU_NX_GENERATED)
     file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_profile.inc "${nx_profile}")
     add_library(nx_recompiled OBJECT ${NWIIU_NX_GENERATED}/registry.cpp ${nx_shards})
     target_link_libraries(nx_recompiled PRIVATE nwiiu_runtime)
-    option(NWIIU_NX_COMPACT_SHARDS "Use the Stage 66 PCH and -O1 settings for generated code" OFF)
-    if(NWIIU_NX_COMPACT_SHARDS)
-        target_precompile_headers(nx_recompiled PRIVATE
-            <runtime/executor.h> <runtime/patch_guard.h> <runtime/ppc_semantics.h>
-            <runtime/batch_accounting.h> <runtime/block_chain.h>)
-        target_compile_options(nx_recompiled PRIVATE -O1)
-    endif()
+    include(${NU}/cmake/NwiiuGenerated.cmake)
+    nwiiu_generated_compile_options(nx_recompiled)
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()
@@ -258,7 +267,33 @@ if(NWIIU_NX_GENERATED)
     # tier 0/1 blocks, hottest tier first). GNU ld --section-ordering-file places them at the start of .text; the
     # NRO header (crt0) has to stay at offset 0, so it is listed first. -DNWIIU_NX_HOT_SECTIONS=OFF links without.
     option(NWIIU_NX_HOT_SECTIONS "pack the export's hot_sections.ld tiers at the start of .text" ON)
-    if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+    # nxlayout: -DNWIIU_NX_HW_LAYOUT=<hw_layout.txt> (tools/nx_hw_layout.py build, from console NWIIU_NX_PROF samples)
+    # puts the HW-hot blocks / runtime / libc functions first (heat buckets), then the tiers, the runtime, and every
+    # other non-shard input (newlib, libnx, libstdc++, renderer TUs: no long-branch veneers from the runtime), shards
+    # last. Link only: the export and the shard objects do not change. Empty (default) = the link below, unchanged.
+    set(NWIIU_NX_HW_LAYOUT "" CACHE FILEPATH "HW-sample .text layout (tools/nx_hw_layout.py build output); empty = off")
+    if(NWIIU_NX_HW_LAYOUT)
+        if(NOT EXISTS ${NWIIU_NX_HW_LAYOUT})
+            message(FATAL_ERROR "nxlayout: NWIIU_NX_HW_LAYOUT=${NWIIU_NX_HW_LAYOUT} does not exist")
+        endif()
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        set(nx_hw_args ${NU}/tools/nx_hw_layout.py order ${NWIIU_NX_HW_LAYOUT}
+            -o ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld)
+        if(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+            list(APPEND nx_hw_args --hot-sections ${NWIIU_NX_GENERATED}/hot_sections.ld)
+            set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_GENERATED}/hot_sections.ld)
+        endif()
+        file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gen)
+        execute_process(COMMAND ${Python3_EXECUTABLE} -I -B ${nx_hw_args} RESULT_VARIABLE nx_hw_rc)
+        if(NOT nx_hw_rc EQUAL 0)
+            message(FATAL_ERROR "nxlayout: nx_hw_layout.py order failed (${nx_hw_rc})")
+        endif()
+        target_link_options(yoshi_nx PRIVATE
+            "-Wl,--section-ordering-file,${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld"
+            "-Wl,--stub-group-size=0x2000000")
+        set_property(TARGET yoshi_nx APPEND PROPERTY LINK_DEPENDS ${NWIIU_NX_HW_LAYOUT})
+        message(STATUS "nxlayout: HW layout from ${NWIIU_NX_HW_LAYOUT}")
+    elseif(NWIIU_NX_HOT_SECTIONS AND EXISTS ${NWIIU_NX_GENERATED}/hot_sections.ld)
         file(READ ${NWIIU_NX_GENERATED}/hot_sections.ld nx_hot_sections)
         file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld
             ".text : {\n  KEEP (*(.crt0))\n  KEEP (*(.text.nwii_fault_entry))\n${nx_hot_sections}"
@@ -298,4 +333,33 @@ if(NWIIU_NX_GENERATED)
     if(NWIIU_NX_HOT_O2)  # nxrcpu: WiiURenderer (header-only) is compiled here
         set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_main.cpp PROPERTY COMPILE_OPTIONS "-O2")
     endif()
+endif()
+
+# nxo2: optimised hand-written code (cmake/NwiiuNxRuntimeOpt.cmake); nx_recompiled (the shards) is not listed.
+set(NWIIU_NX_RUNTIME_OPT "" CACHE STRING "runtime, renderer and shim optimisation: empty (-Os, default), O2, O2lto or O2pgo")
+set(NWIIU_NX_PGO_DIR "" CACHE PATH "O2pgo: .gcda tree (empty dir = instrumented gen build, .gcda inside = use build)")
+include(${NU}/cmake/NwiiuNxRuntimeOpt.cmake)
+nwiiu_nx_runtime_opt("${NWIIU_NX_RUNTIME_OPT}" nwiiu_analyzer nwiiu_wua_vfs nwiiu_runtime nwiiu_sdl_nx nwiiu_recomp
+    nxm1_selftest yoshi_nx yoshi_nx_interp)
+# The LTO output objects no longer match libnwiiu_runtime.a:* in the section order file written above: keep the runtime
+# at the front of .text (CALL26 range) by naming the ltrans units too.
+nwiiu_nx_runtime_opt_lto("${NWIIU_NX_RUNTIME_OPT}" "${NWIIU_NX_PGO_MODE}" nx_lto)
+if(nx_lto AND EXISTS ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld)
+    file(READ ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld nx_order)
+    string(REPLACE "  *libnwiiu_runtime.a:*(" "  *.ltrans*.o(.text.unlikely .text.unlikely.* .text.hot .text.hot.* .text .text.*)\n  *libnwiiu_runtime.a:*(" nx_order "${nx_order}")
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/gen/nx_section_order.ld "${nx_order}")
+endif()
+# LTO only sees C++ references. Symbols used from assembly or by libnx / newlib (the exception entry and its stack, the
+# fault table, libnx weak overrides, --wrap targets) are dropped or left undefined: those files stay plain objects.
+set(nx_early_srcs ${R}/fault_access.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_platform.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fault_entry.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_count_wrap.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_malloc_wrap.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_fastmalloc.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_feat_wrap.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/nx_tp_wrap.cpp)
+if(nx_lto)
+    set_property(SOURCE ${nx_early_srcs} APPEND PROPERTY COMPILE_OPTIONS -fno-lto)
+endif()
+# nxpgo gen: the same files run before libnx has set up thread-local storage (malloc / mutex wraps, the exception
+# entry). The instrumented function entry reads the TLS indirect-call slot of libgcov: keep them uninstrumented.
+if(NWIIU_NX_PGO_MODE STREQUAL "gen")
+    set_property(SOURCE ${nx_early_srcs} APPEND PROPERTY COMPILE_OPTIONS -fno-profile-arcs -fno-profile-values)
 endif()

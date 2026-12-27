@@ -21,9 +21,23 @@
 // Window: a mode switch the game makes mid-frame runs the rest of that frame with its own values; the next swap
 // pins again (one frame at the 60-fps step).
 //
+// nxcadence: NWIIU_NX_CADENCE=auto|20|15 (default off; wins over NWIIU_NX_TARGET_FPS). The present interval
+// N = 2 / 3 / 4 vblanks (30 / 20 / 15 fps) is chosen from the measured busy time (frame wall minus pace sleep)
+// with hysteresis, or fixed. N sets the interval floor and the pin row NWIIU_FRAME_PIN_30 / _20 / _15, so the
+// game step matches the interval. N=4 without a _15 row keeps the 20 step; without a _20 row N stays 2.
+//
+// nxbounce (12-26): a row may carry extra groups after '|': "MODE WORDS | GROUP | GROUP". The first group (the frame
+// mode) decides pinned / foreign exactly as before. Each extra group is its own all-or-nothing set, applied only on a
+// swap where the mode group is pinned; an extra group with a foreign word is skipped (stats.extra_foreign) and never
+// blocks the mode pin. Extra groups hold per-frame constants the game never scales with its mode (Yoshi: the
+// player's BLOW_START_* launch speeds, which are filled from a param file and may read 0 before it loads).
+//
 // Pure logic (no GuestMemory, no env): tested by frame_target_test with a synthetic word store.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
@@ -57,6 +71,7 @@ struct Word {
     uint32_t address = 0;
     uint32_t old_value = 0;
     uint32_t new_value = 0;
+    uint32_t group = 0;  // 0 = frame-mode words; 1.. = extra groups after '|'
 };
 
 namespace detail {
@@ -82,21 +97,34 @@ inline uint32_t hex32(std::string_view s, std::string_view row) {
 }
 }  // namespace detail
 
-// "ADDR:OLD>NEW;..." (hex, optional 0x, ';' or ',' separated, spaces ignored). Throws std::runtime_error when
-// malformed, a word is unaligned, OLD == NEW, or an address repeats.
+// "ADDR:OLD>NEW;..." (hex, optional 0x, ';' or ',' separated, spaces ignored; '|' starts an extra group). Throws
+// std::runtime_error when malformed, a word is unaligned, OLD == NEW, an address repeats, or a group is empty.
 inline std::vector<Word> parse_pin(std::string_view text) {
     std::vector<Word> out;
+    uint32_t group = 0;
+    size_t group_start = 0;
     while (!text.empty()) {
-        const size_t cut = text.find_first_of(";,");
+        const size_t cut = text.find_first_of(";,|");
+        const bool new_group = cut != std::string_view::npos && text[cut] == '|';
         const std::string_view item = detail::trim(text.substr(0, cut));
         text = cut == std::string_view::npos ? std::string_view{} : text.substr(cut + 1);
-        if (item.empty()) continue;
+        auto close_group = [&] {
+            if (new_group) {
+                if (out.size() == group_start) throw std::runtime_error("frame pin: empty group");
+                ++group;
+                group_start = out.size();
+            }
+        };
+        if (item.empty()) {
+            close_group();
+            continue;
+        }
         const size_t colon = item.find(':'), arrow = item.find('>');
         if (colon == std::string_view::npos || arrow == std::string_view::npos || arrow < colon)
             throw std::runtime_error("frame pin: want ADDR:OLD>NEW, got \"" + std::string(item) + "\"");
         Word w{detail::hex32(item.substr(0, colon), item),
                detail::hex32(item.substr(colon + 1, arrow - colon - 1), item),
-               detail::hex32(item.substr(arrow + 1), item)};
+               detail::hex32(item.substr(arrow + 1), item), group};
         if ((w.address & 3u) != 0) throw std::runtime_error("frame pin: unaligned word \"" + std::string(item) + "\"");
         if (w.old_value == w.new_value)
             throw std::runtime_error("frame pin: OLD == NEW in \"" + std::string(item) + "\"");
@@ -104,8 +132,10 @@ inline std::vector<Word> parse_pin(std::string_view text) {
             if (o.address == w.address)
                 throw std::runtime_error("frame pin: address repeats \"" + std::string(item) + "\"");
         out.push_back(w);
+        close_group();
     }
     if (out.empty()) throw std::runtime_error("frame pin: empty row");
+    if (out.size() == group_start && group > 0) throw std::runtime_error("frame pin: empty group");
     return out;
 }
 
@@ -120,21 +150,36 @@ struct Stats {
     uint64_t switched = 0; // swaps that had to rewrite at least one word (the game had switched to OLD)
     uint64_t writes = 0;   // words written
     uint64_t foreign = 0;
+    uint64_t extra_writes = 0;   // words written by extra groups
+    uint64_t extra_foreign = 0;  // extra-group checks skipped (a word read neither OLD nor NEW)
 };
+
+// Rows whose values are also acceptable for an address (the governor's loaded rows).
+using KnownRows = std::vector<const std::vector<Word>*>;
+
+inline bool known_value(const KnownRows& known, uint32_t address, uint32_t v) {
+    for (const auto* row : known)
+        for (const Word& w : *row)
+            if (w.address == address && (v == w.old_value || v == w.new_value)) return true;
+    return false;
+}
 
 // Read: bool(uint32_t address, uint32_t& value) (false = unreadable). Write: void(uint32_t address, uint32_t value).
 template <class Read, class Write>
-Outcome apply(const std::vector<Word>& words, Read&& read, Write&& write, Stats& stats) {
+Outcome apply(const std::vector<Word>& words, Read&& read, Write&& write, Stats& stats,
+              const KnownRows& known = {}) {
     ++stats.swaps;
     // check every word before writing any (all-or-nothing)
     uint64_t stale_mask = 0;
     for (size_t i = 0; i < words.size(); ++i) {
+        if (words[i].group != 0) continue;
         uint32_t v = 0;
-        if (!read(words[i].address, v) || (v != words[i].old_value && v != words[i].new_value)) {
+        if (!read(words[i].address, v) || (v != words[i].old_value && v != words[i].new_value &&
+                                           !known_value(known, words[i].address, v))) {
             ++stats.foreign;
             return Outcome::foreign;
         }
-        if (v == words[i].old_value && i < 64) stale_mask |= uint64_t{1} << i;
+        if (v != words[i].new_value && i < 64) stale_mask |= uint64_t{1} << i;
     }
     if (stale_mask != 0) {
         ++stats.switched;
@@ -145,6 +190,33 @@ Outcome apply(const std::vector<Word>& words, Read&& read, Write&& write, Stats&
             }
     }
     ++stats.pinned;
+    // extra groups: each all-or-nothing on its own, only while the mode is pinned
+    uint32_t max_group = 0;
+    for (const Word& w : words) max_group = std::max(max_group, w.group);
+    for (uint32_t g = 1; g <= max_group; ++g) {
+        bool ok = true;
+        for (const Word& w : words) {
+            if (w.group != g) continue;
+            uint32_t v = 0;
+            if (!read(w.address, v) || (v != w.old_value && v != w.new_value && !known_value(known, w.address, v))) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            ++stats.extra_foreign;
+            continue;
+        }
+        for (const Word& w : words) {
+            if (w.group != g) continue;
+            uint32_t v = 0;
+            read(w.address, v);
+            if (v != w.new_value) {
+                write(w.address, w.new_value);
+                ++stats.extra_writes;
+            }
+        }
+    }
     return Outcome::pinned;
 }
 
@@ -153,7 +225,97 @@ Outcome apply(const std::vector<Word>& words, Read&& read, Write&& write, Stats&
 struct Pace {
     double game_s = 0.0;
     void on_swap(uint32_t interval) { game_s += static_cast<double>(interval == 0 ? 1 : interval) / 60.0; }
+    void on_step(double seconds) { game_s += seconds; }
     double pace(double wall_s) const { return wall_s > 0.0 ? game_s / wall_s : 0.0; }
+};
+
+// NWIIU_NX_CADENCE: mode 0 off, 1 auto, 2 fixed at interval n.
+struct CadenceWord {
+    int mode = 0;
+    uint32_t n = 2;
+};
+inline CadenceWord parse_cadence(const char* text) {
+    const std::string_view s = text == nullptr ? std::string_view{} : std::string_view{text};
+    if (s == "auto") return {1, 2};
+    if (s == "20") return {2, 3};
+    if (s == "15") return {2, 4};
+    return {};
+}
+
+// Interval governor. Slower by one step when 3 of the last 12 frames were busier than N vblanks - 1 ms; faster by
+// one step after 180 frames in a row under (N-1) vblanks - 3 ms. At least 2 s between switches; frames over
+// 250 ms (loads) are ignored. min == max = fixed.
+class Cadence {
+public:
+    static constexpr double kVblankMs = 16.68335;
+    Cadence() = default;
+    Cadence(uint32_t min_n, uint32_t max_n, uint32_t start_n) : n_(start_n), min_(min_n), max_(max_n) {}
+    uint32_t n() const { return n_; }
+    // True when n() changed.
+    bool on_frame(double busy_ms, double wall_ms) {
+        if (wall_ms > 250.0) return false;
+        since_ms_ += wall_ms;
+        slow_ = ((slow_ << 1) | (busy_ms > n_ * kVblankMs - 1.0 ? 1u : 0u)) & 0xFFFu;
+        fast_ = n_ > min_ && busy_ms < (n_ - 1) * kVblankMs - 3.0 ? fast_ + 1 : 0;
+        if (since_ms_ < 2000.0) return false;
+        unsigned slow = 0;
+        for (uint32_t b = slow_; b != 0; b >>= 1) slow += b & 1u;
+        if (slow >= 3 && n_ < max_)
+            ++n_;
+        else if (fast_ >= 180)
+            --n_;
+        else
+            return false;
+        slow_ = 0;
+        fast_ = 0;
+        since_ms_ = 0.0;
+        return true;
+    }
+
+private:
+    uint32_t n_ = 2, min_ = 2, max_ = 4;
+    uint32_t slow_ = 0, fast_ = 0;
+    double since_ms_ = 0.0;
+};
+
+// The "cadence:" line: how many flips landed on 2 / 3 / 4 / 5+ vblanks in a window, busy percentiles and pace.
+class CadenceWindow {
+public:
+    void add(double wall_ms, double busy_ms, double game_s) {
+        const long v = std::lround(wall_ms / Cadence::kVblankMs);
+        ++flips_[v <= 2 ? 0 : v == 3 ? 1 : v == 4 ? 2 : 3];
+        busy_.push_back(busy_ms);
+        wall_s_ += wall_ms / 1000.0;
+        game_s_ += game_s;
+    }
+    size_t frames() const { return busy_.size(); }
+    // late_skip / up / down are counts inside the window ("up" = fps raised).
+    std::string line(uint64_t swap, uint32_t n, uint64_t late_skip, uint64_t up, uint64_t down) const {
+        std::vector<double> b = busy_;
+        std::sort(b.begin(), b.end());
+        const auto at = [&b](size_t pct) { return b.empty() ? 0.0 : b[(b.size() - 1) * pct / 100]; };
+        char out[256];
+        std::snprintf(out, sizeof out,
+                      "cadence: swap=%llu N=%u flips@2=%llu @3=%llu @4=%llu @5+=%llu late_skip=%llu up=%llu "
+                      "down=%llu busy_p50=%.1f busy_p95=%.1f pace=%.2f",
+                      static_cast<unsigned long long>(swap), n, static_cast<unsigned long long>(flips_[0]),
+                      static_cast<unsigned long long>(flips_[1]), static_cast<unsigned long long>(flips_[2]),
+                      static_cast<unsigned long long>(flips_[3]), static_cast<unsigned long long>(late_skip),
+                      static_cast<unsigned long long>(up), static_cast<unsigned long long>(down), at(50),
+                      static_cast<double>(b.empty() ? 0.0 : b[(b.size() * 95 + 99) / 100 - 1]),
+                      wall_s_ > 0.0 ? game_s_ / wall_s_ : 0.0);
+        return out;
+    }
+    void reset() {
+        busy_.clear();
+        flips_[0] = flips_[1] = flips_[2] = flips_[3] = 0;
+        wall_s_ = game_s_ = 0.0;
+    }
+
+private:
+    std::vector<double> busy_;
+    uint64_t flips_[4]{};
+    double wall_s_ = 0.0, game_s_ = 0.0;
 };
 
 }  // namespace nwii::runtime::frametarget

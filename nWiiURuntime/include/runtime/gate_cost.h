@@ -40,6 +40,9 @@ struct Totals {
     // gx2rec_cum is never reset (tests).
     std::array<std::atomic<uint64_t>, kSlots> gx2rec{};
     std::atomic<uint64_t> gx2rec_cum{};
+    // nxbench: hold time per slot and main wait that take_line never resets (deltas over a benchmark window).
+    std::array<std::atomic<uint64_t>, kSlots> hold_cum{};
+    std::atomic<uint64_t> main_wait_cum{};
 };
 
 // nxgate census: one holder sample each time the guest main thread finds the gate taken. Holder = guest thread of

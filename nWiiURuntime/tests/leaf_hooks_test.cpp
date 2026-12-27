@@ -14,7 +14,12 @@
 #include "support/ppc_asm.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <chrono>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -48,6 +53,7 @@ struct Snap {
     std::array<uint8_t, 8> cr{};
     uint32_t xer = 0, lr = 0, ctr = 0, pc = 0;
     uint64_t count = 0;
+    std::array<std::array<uint64_t, 2>, 32> fpr{};  // pmcsmain: BiquadS32Loop writes FPRs
     bool operator==(const Snap&) const = default;
 };
 Snap g_snap;
@@ -62,6 +68,7 @@ Snap snap_of(const CPUContext& cpu) {
     s.ctr = cpu.ctr;
     s.pc = cpu.pc;
     s.count = cpu.instruction_count;
+    s.fpr = cpu.fpr;
     return s;
 }
 
@@ -76,6 +83,16 @@ std::string describe(const Snap& a, const Snap& b) {
         if (a.gpr[i] != b.gpr[i]) {
             std::snprintf(text, sizeof text, "r%d %08X vs %08X", i, a.gpr[i], b.gpr[i]);
             return text;
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        for (int l = 0; l < 2; ++l) {
+            if (a.fpr[i][l] != b.fpr[i][l]) {
+                std::snprintf(text, sizeof text, "f%d.ps%d %016llX vs %016llX", i, l,
+                              static_cast<unsigned long long>(a.fpr[i][l]),
+                              static_cast<unsigned long long>(b.fpr[i][l]));
+                return text;
+            }
         }
     }
     std::snprintf(text, sizeof text,
@@ -160,6 +177,34 @@ Layout u16copy_code(bool wrong_step = false) {
     c.put(b(c.at(), kSink));
     char spec[128];
     std::snprintf(spec, sizeof spec, "U16CopyLoop(src=r9,dst=r4,i=r12,tmp=r0,exit=%08X)", exit);
+    return {c.bytes(), h, {exit}, spec};
+}
+
+// BiquadS32Loop (pmcsmain): the in-place biquad over int32 samples with a clamp, word for word as the compiler
+// emitted it in Color Splash (loop head 025BD28C). Words 0/1 (lis r5 / lfd f12) carry the address of the
+// int->double magic constant; here it points at kConst. `variant` 1 = a guest loop that differs (fmadds operand
+// order) for the pattern gate.
+constexpr uint32_t kConst = kData + 0x3000;
+Layout biquad_code(int variant = 0) {
+    static const uint32_t body[41] = {
+        0x3CA00000u, 0xC9850000u, 0x3C004330u, 0x84AC0004u, 0x90010008u, 0x6CA58000u, 0xED6506F2u, 0x90A1000Cu,
+        0xC8E10008u, 0xFD276028u, 0xFD204818u, 0xECE35A7Au, 0xED663F3Au, 0xED9F5F7Cu, 0xED6167BCu, 0xFC0B1000u,
+        0x40800030u, 0xFCE0101Eu, 0xFF80D890u, 0x38010008u, 0xFFC0E890u, 0x7CE007AEu, 0x80010008u, 0xFF604890u,
+        0xFFA01090u, 0x900C0000u, 0x4200FF98u, 0x48000038u, 0xFC0B2000u, 0x40810008u, 0xFD602090u, 0xFCE0581Eu,
+        0xFF80D890u, 0x38010008u, 0xFFC0E890u, 0x7CE007AEu, 0x80010008u, 0xFF604890u, 0xFFA05890u, 0x900C0000u,
+        0x4200FF60u};
+    Code c{kCode, {}};
+    const uint32_t h = c.at(), exit = h + 0xA4;
+    for (int i = 0; i < 41; ++i) {
+        uint32_t w = body[i];
+        if (i == 0) w |= (kConst + 0x8000) >> 16;  // lis r5,ha
+        if (i == 1) w |= kConst & 0xFFFF;          // lfd f12,lo(r5)
+        if (variant == 1 && i == 11) w = 0xECE3597Au;  // fmadds f7,f3,f5,f11 (another operand)
+        c.put(w);
+    }
+    c.put(b(c.at(), kSink));
+    char spec[64];
+    std::snprintf(spec, sizeof spec, "BiquadS32Loop(exit=%08X)", exit);
     return {c.bytes(), h, {exit}, spec};
 }
 
@@ -336,6 +381,16 @@ void check_case(const Layout& layout, const Setup& setup, const std::string& nam
                                                 describe(ref.snap, nat.snap));
     }
     test::require(ref.stack == nat.stack && ref.data == nat.data, name + ": memory identical");
+    // nxsched NWIIU_NX_LEAF_FAST=1: same result as the reference (one call per run: the fill path; the cache of the
+    // previous case, same hook address, other session, must never be used).
+    setenv("NWIIU_NX_LEAF_FAST", "1", 1);
+    leaf::reset_stats();
+    const Result fast = run_once(layout, setup, "1", budget);
+    unsetenv("NWIIU_NX_LEAF_FAST");
+    test::require(ref.faulted == fast.faulted, name + ": fast fault parity");
+    if (!ref.faulted)
+        test::require(ref.snap == fast.snap, name + ": fast == guest at the exit: " + describe(ref.snap, fast.snap));
+    test::require(ref.stack == fast.stack && ref.data == fast.data, name + ": fast memory identical");
     leaf::reset_stats();
     const Result ver = run_once(layout, setup, "verify", budget);
     const auto vs = leaf::stats();
@@ -655,6 +710,122 @@ void test_u16copy() {
     test::require(leaf::stats().calls == 0, "U16CopyLoop is not installed over different guest words");
 }
 
+// ---- BiquadS32Loop --------------------------------------------------------------
+void set_fpr(CPUContext& cpu, int r, double v, uint64_t ps1) {
+    cpu.fpr[r][0] = std::bit_cast<uint64_t>(v);
+    cpu.fpr[r][1] = ps1;
+}
+void test_biquad() {
+    const Layout layout = biquad_code();
+    Rng rng{21};
+    const auto frand = [&](double lo, double hi) {
+        return lo + (hi - lo) * (static_cast<double>(rng.next()) / 4294967296.0);
+    };
+    const auto single = [](double v) { return static_cast<double>(static_cast<float>(v)); };
+    for (int round = 0; round < 160; ++round) {
+        const uint32_t n = 1 + rng.below(round < 40 ? 6 : 200);
+        const uint32_t arr = kData + 0x1000 + 4 * rng.below(16);
+        std::vector<uint32_t> samples(n);
+        const uint32_t amp = round % 4 == 0 ? 0x7FFFFFFFu : round % 4 == 1 ? 40000u : 0x00FFFFFFu;
+        for (auto& v : samples) v = static_cast<uint32_t>(static_cast<int32_t>(rng.next() % (2ull * amp + 1)) - static_cast<int32_t>(amp));
+        if (round % 9 == 3) samples[0] = 0x80000000u;
+        const bool silent = round % 10 == 7;  // all-zero samples and state: the signs of exact zeros (rig PMM_V3)
+        if (silent) for (auto& v : samples) v = 0;
+        // coefficients (single values as the game's lfs leaves them), states, clamp range
+        double co[5];
+        for (double& x : co) x = single(frand(-2.0, 2.0));
+        double st[4];
+        for (double& x : st) x = single(frand(-40000.0, 40000.0));
+        double lo = -32768.0, hi = 32767.0;
+        if (round % 5 == 1) { lo = -8388608.0; hi = 8388607.0; }
+        if (round % 7 == 2) { lo = -3e9; hi = 3e9; }  // results beyond int32: fctiwz saturates
+        if (silent) for (double& x : st) x = round % 20 == 7 ? -0.0 : 0.0;
+        if (round % 11 == 4) st[2] = std::numeric_limits<double>::quiet_NaN();  // NaN state: the unordered paths
+        if (round % 13 == 5) co[0] = std::numeric_limits<double>::infinity();
+        const uint64_t magic = round % 17 == 6 ? 0x4330000000000000ull : 0x4330000080000000ull;  // another constant
+        const uint32_t xer = rng.below(2) ? 0x80000000u : 0;
+        const uint64_t ps1 = 0x1111222233334444ull + static_cast<uint64_t>(round);
+        const Setup setup = [=](GuestMemory& m, CPUContext& cpu) {
+            for (uint32_t k = 0; k < n; ++k) m.write32(arr + 4 * k, samples[k], 0);
+            m.write64(kConst, magic, 0);
+            m.write32(kR1 + 8, 0xDEADBEEF, 0);
+            m.write32(kR1 + 12, 0xFEEDFACE, 0);
+            cpu.gpr[12] = arr - 4;
+            cpu.ctr = n;
+            cpu.xer = xer;
+            cpu.cr = {1, 2, 3, 4, 5, 6, 7, 8};
+            for (int r = 0; r < 32; ++r) cpu.fpr[r] = {0xC0DE000000000000ull + static_cast<uint64_t>(r), ps1 + static_cast<uint64_t>(r)};
+            set_fpr(cpu, 3, co[0], ps1);   // b0
+            set_fpr(cpu, 5, co[1], ps1);   // b1
+            set_fpr(cpu, 6, co[2], ps1);   // b2
+            set_fpr(cpu, 31, co[3], ps1);  // a1
+            set_fpr(cpu, 1, co[4], ps1);   // a2
+            set_fpr(cpu, 27, st[0], ps1);  // x[n-1]
+            set_fpr(cpu, 28, st[1], ps1);  // x[n-2]
+            set_fpr(cpu, 29, st[2], ps1);  // y[n-1]
+            set_fpr(cpu, 30, st[3], ps1);  // y[n-2]
+            set_fpr(cpu, 2, lo, ps1);
+            set_fpr(cpu, 4, hi, ps1);
+        };
+        check_case(layout, setup, "biquad round " + std::to_string(round));
+        check_partial(layout, setup, "biquad partial " + std::to_string(round), 1 + rng.below(30 * n + 8));
+    }
+    // ctr 0 (bdnz would wrap), the sample array over the stack scratch words, over the constant, an unmapped
+    // array, a read-only array: the hook declines and the guest does (or faults) exactly what it does.
+    const auto base = [](GuestMemory& m, CPUContext& cpu) {
+        m.write64(kConst, 0x4330000080000000ull, 0);
+        for (int r = 0; r < 32; ++r) cpu.fpr[r] = {std::bit_cast<uint64_t>(0.5 * r), 7};
+        cpu.fpr[2][0] = std::bit_cast<uint64_t>(-32768.0);
+        cpu.fpr[4][0] = std::bit_cast<uint64_t>(32767.0);
+    };
+    check_case(layout, [=](GuestMemory& m, CPUContext& cpu) { base(m, cpu); cpu.gpr[12] = kData + kDataSize - 0x40; cpu.ctr = 0; },
+               "biquad ctr 0 (guest wraps, runs off the mapping)", 3000);
+    check_case(layout, [=](GuestMemory& m, CPUContext& cpu) { base(m, cpu); cpu.gpr[12] = kR1; cpu.ctr = 4; },
+               "biquad array over the stack scratch");
+    check_case(layout, [=](GuestMemory& m, CPUContext& cpu) { base(m, cpu); cpu.gpr[12] = kConst - 12; cpu.ctr = 6; },
+               "biquad array over the constant");
+    check_case(layout, [=](GuestMemory& m, CPUContext& cpu) { base(m, cpu); cpu.gpr[12] = kData + kDataSize - 12; cpu.ctr = 6; },
+               "biquad array runs off the mapping (fault parity)");
+    check_case(layout, [=](GuestMemory& m, CPUContext& cpu) { base(m, cpu); cpu.gpr[12] = kCode - 4; cpu.ctr = 3; },
+               "biquad read-only array (fault parity)");
+    // The pattern gate: a differing guest loop is not installed; scan finds the loop by its words.
+    leaf::reset_stats();
+    run_once(biquad_code(1), base, "1", 10000);
+    test::require(leaf::stats().calls == 0, "BiquadS32Loop is not installed over different guest words");
+    std::vector<uint8_t> text(0x400, 0);
+    std::copy(layout.code.begin(), layout.code.begin() + 0xA4, text.begin() + 0x40);
+    const auto hits = leaf::scan(text.data(), text.size(), 0x025BD000);
+    test::require(hits.size() == 1 && hits[0].address == 0x025BD040 &&
+                      hits[0].spec == "BiquadS32Loop(exit=025BD0E4)",
+                  "scan finds the biquad loop by its words");
+    test::require_throws([] { leaf::parse("BiquadS32Loop(exit=025BD0E4,x=r1)"); }, "unknown parameter",
+                         "biquad: unknown parameter rejected");
+    test::require(nwii::runtime::native_hook_addresses(layout.hook, layout.spec) ==
+                      std::vector<uint32_t>{layout.hook, layout.exits[0]},
+                  "BiquadS32Loop covers the loop head and its exit");
+    // NWIIU_HLE_LEAF_OFF names one hook: that row is not installed, the others are.
+    test::require(leaf::name_off("BiquadS32Loop", "U16CopyLoop,BiquadS32Loop") && !leaf::name_off("BiquadS32Loop", "U16CopyLoop") &&
+                      leaf::name_off("ResDicFind", "all") && !leaf::name_off("BiquadS32Loop", nullptr) &&
+                      !leaf::name_off("BiquadS32Loop", ""),
+                  "name_off list parse");
+    setenv("NWIIU_HLE_LEAF", "1", 1);
+    setenv("NWIIU_HLE_LEAF_OFF", "BiquadS32Loop", 1);
+    {
+        auto image = make_image(layout);
+        const std::map<uint32_t, std::string> hooks{{layout.hook, layout.spec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(!machine.executor().is_patched(layout.hook), "NWIIU_HLE_LEAF_OFF=BiquadS32Loop: not installed");
+    }
+    unsetenv("NWIIU_HLE_LEAF_OFF");
+    {
+        auto image = make_image(layout);
+        const std::map<uint32_t, std::string> hooks{{layout.hook, layout.spec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        test::require(machine.executor().is_patched(layout.hook), "BiquadS32Loop installs over its words");
+    }
+    unsetenv("NWIIU_HLE_LEAF");
+}
+
 // The byte-pattern gate and the scanner.
 void test_patterns() {
     const Layout rd = resdic_code();
@@ -742,6 +913,152 @@ void test_addresses_and_parse() {
     Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
     test::require(!machine.executor().is_patched(fit.hook), "NWIIU_HLE_LEAF unset installs nothing");
 }
+// ---- nxsched NWIIU_NX_LEAF_FAST: repeated calls on one host thread -------------------------------------------
+// OUTER: addi r12,r4,-1 / H: lbzu r11,1(r12); cmpwi r11,0; bne H / EXIT: bdnz OUTER / b sink. The StrlenLoop hook
+// at H runs CTR times; the end state (registers + count after the whole budget) must be identical with the word
+// off / 1 / verify, and the word must serve every call after the first from the per-thread copy.
+Layout strlen_repeat_code() {
+    Code c{kCode, {}};
+    const uint32_t outer = c.at();
+    c.put(addi(12, 4, -1));
+    const uint32_t h = c.at(), exit = h + 0x0C;
+    c.put(lbzu(11, 12, 1));
+    c.put(cmpwi(11, 0));
+    c.put(bne(c.at(), h));
+    c.put(bc(16, 0, c.at(), outer));  // bdnz OUTER
+    c.put(b(c.at(), kSink));
+    char spec[96];
+    std::snprintf(spec, sizeof spec, "StrlenLoop(cur=r12,tmp=r11,exit=%08X)", exit);
+    return {c.bytes(), h, {exit}, spec};
+}
+
+struct RepeatRun {
+    Result r;
+    leaf::Stats stats;
+    leaf::FastStats fast;
+    double ns_per_call = 0;
+};
+RepeatRun run_repeat(const char* fast_word, uint32_t calls, uint32_t len, uint64_t budget) {
+    if (fast_word == nullptr) unsetenv("NWIIU_NX_LEAF_FAST");
+    else setenv("NWIIU_NX_LEAF_FAST", fast_word, 1);
+    const Layout layout = strlen_repeat_code();
+    const Setup setup = [=](GuestMemory& m, CPUContext& cpu) {
+        for (uint32_t i = 0; i < len; ++i) m.write8(kData + 0x2000 + i, static_cast<uint8_t>(0x41 + i % 26), 0);
+        m.write8(kData + 0x2000 + len, 0, 0);
+        cpu.pc = kCode;
+        cpu.gpr[4] = kData + 0x2000;
+        cpu.ctr = calls;
+    };
+    leaf::reset_stats();
+    leaf::reset_fast_stats();
+    const auto t0 = std::chrono::steady_clock::now();
+    RepeatRun out;
+    out.r = run_once(layout, setup, "1", budget, false);
+    const auto t1 = std::chrono::steady_clock::now();
+    out.stats = leaf::stats();
+    out.fast = leaf::fast_stats();
+    out.ns_per_call = std::chrono::duration<double, std::nano>(t1 - t0).count() / calls;
+    unsetenv("NWIIU_NX_LEAF_FAST");
+    return out;
+}
+
+void test_fast_repeat() {
+    for (const uint32_t len : {0u, 3u, 40u}) {
+        const uint32_t calls = 200;
+        const uint64_t budget = 100000;
+        const RepeatRun off = run_repeat(nullptr, calls, len, budget);
+        const RepeatRun on = run_repeat("1", calls, len, budget);
+        const RepeatRun ver = run_repeat("verify", calls, len, budget);
+        const std::string name = "fast repeat len " + std::to_string(len);
+        test::require(off.stats.native == calls, name + ": every call native (word off)");
+        test::require(on.stats.native == calls && ver.stats.native == calls, name + ": every call native (word on)");
+        test::require(off.fast.hits == 0 && off.fast.fills == 0, name + ": word off never caches");
+        test::require(on.fast.fills == 1, name + ": one fill per thread and hook");
+        test::require(on.fast.hits == calls - 1, name + ": every later call is a hit");
+        test::require(ver.fast.verified == calls - 1 && ver.fast.mismatches == 0, name + ": verify compared every hit");
+        test::require(off.r.end == on.r.end && off.r.end == ver.r.end,
+                      name + ": end state identical: " + describe(off.r.end, on.r.end));
+        test::require(off.r.stack == on.r.stack && off.r.data == on.r.data, name + ": memory identical");
+        ++g_cases;
+    }
+    // Interpreter reference for the same program (hooks off): the whole run, not only the hooked parts.
+    {
+        const Layout layout = strlen_repeat_code();
+        const Setup setup = [](GuestMemory& m, CPUContext& cpu) {
+            for (uint32_t i = 0; i < 5; ++i) m.write8(kData + 0x2000 + i, 0x41, 0);
+            m.write8(kData + 0x2005, 0, 0);
+            cpu.pc = kCode;
+            cpu.gpr[4] = kData + 0x2000;
+            cpu.ctr = 50;
+        };
+        const Result ref = run_once(layout, setup, "", 20000, false);
+        setenv("NWIIU_NX_LEAF_FAST", "1", 1);
+        const Result fast = run_once(layout, setup, "1", 20000, false);
+        unsetenv("NWIIU_NX_LEAF_FAST");
+        test::require(ref.end == fast.end, "fast repeat == interpreter: " + describe(ref.end, fast.end));
+        ++g_cases;
+    }
+}
+
+// A cached copy must not outlive its session: same thread, same hook address, same GuestMemory slot, other
+// parameters (StrlenLoop registers -> ExpHeapFitLoop). Without the epoch test the fit run reads the strlen
+// parameters and diverges from the reference.
+void test_fast_stale() {
+    (void)run_repeat("1", 20, 3, 20000);  // leaves a strlen copy for kCode + 4 on this thread
+    const Layout fit = fit_code();
+    for (const uint32_t shift : {0u, 4u}) {
+        // fit_code's hook is kCode; the repeat program's hook is kCode + 4: try both slots with a shifted fit loop.
+        Layout l = fit;
+        if (shift != 0) {
+            Code c{kCode, {}};
+            c.put(0x60000000u);
+            const uint32_t h = c.at(), found = h + 0x0C, next = h + 0x10, end = h + 0x1C;
+            c.put(lwz(0, 27, 4));
+            c.put(cmplw(0, 29));
+            c.put(blt(c.at(), next));
+            c.put(b(c.at(), kSink));
+            c.put(lwz(27, 27, 0xC));
+            c.put(cmpwi(27, 0));
+            c.put(bne(c.at(), h));
+            c.put(b(c.at(), kSink));
+            char spec[128];
+            std::snprintf(spec, sizeof spec, "ExpHeapFitLoop(node=r27,req=r29,tmp=r0,found=%08X,end=%08X)", found,
+                          end);
+            l = {c.bytes(), h, {found, end}, spec};
+        }
+        const Setup setup = [](GuestMemory& m, CPUContext& cpu) {
+            m.write32(kData + 0x104, 0x10, 0);
+            m.write32(kData + 0x10C, kData + 0x140, 0);
+            m.write32(kData + 0x144, 0x80, 0);
+            m.write32(kData + 0x14C, 0, 0);
+            cpu.pc = kCode;
+            cpu.gpr[27] = kData + 0x100;
+            cpu.gpr[29] = 0x40;
+            cpu.gpr[12] = kData + 0x2000 - 1;
+        };
+        const Result ref = run_once(l, setup, "", 20000, false);
+        (void)run_repeat("1", 20, 3, 20000);
+        setenv("NWIIU_NX_LEAF_FAST", "1", 1);
+        leaf::reset_stats();
+        const Result fast = run_once(l, setup, "1", 20000, false);
+        unsetenv("NWIIU_NX_LEAF_FAST");
+        test::require(leaf::stats().native == 1, "stale: the fit hook ran natively");
+        test::require(ref.end == fast.end, "stale copy never used (shift " + std::to_string(shift) +
+                                               "): " + describe(ref.end, fast.end));
+        ++g_cases;
+    }
+}
+
+// Host cost per hooked call (len 0 = glue dominated). Printed, not asserted.
+void bench_fast() {
+    const uint32_t calls = 20000;
+    double off = 1e30, on = 1e30;
+    for (int i = 0; i < 3; ++i) {
+        off = std::min(off, run_repeat(nullptr, calls, 0, uint64_t{calls} * 8 + 64).ns_per_call);
+        on = std::min(on, run_repeat("1", calls, 0, uint64_t{calls} * 8 + 64).ns_per_call);
+    }
+    std::printf("leaf_hooks_test: bench strlen(0) per outer iteration: word off %.1f ns, word on %.1f ns\n", off, on);
+}
 } // namespace
 
 int main() {
@@ -751,8 +1068,12 @@ int main() {
     test_strlen();
     test_resdic();
     test_u16copy();
+    test_biquad();
     test_patterns();
     test_verify_catches_difference();
+    test_fast_repeat();
+    test_fast_stale();
+    if (std::getenv("LEAF_BENCH") != nullptr) bench_fast();
     std::printf("leaf_hooks_test: %d cases ok\n", g_cases);
     return 0;
 }

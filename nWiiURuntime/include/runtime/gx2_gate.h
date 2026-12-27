@@ -32,7 +32,45 @@
 
 namespace nwii::runtime::gx2gate {
 
-enum Kind : uint8_t { kNone = 0, kGx2 = 1, kOwn = 2, kOwnDraw = 3 };
+enum Kind : uint8_t { kNone = 0, kGx2 = 1, kOwn = 2, kOwnDraw = 3, kOffgate = 4 };
+
+// nxgx2cap NWIIU_NX_GX2_OFFGATE=1 (default off; needs the GX2 gate active: NWIIU_GX2_GATE=own|draw + import cache):
+// GX2EndDisplayList and GX2CopyDisplayList of ANY guest thread (not only the GX2 owner) enter on the GX2 lock alone.
+// Their work is the recorded-list table, the calling core's recorder, the replay arena and the list-page bits:
+// all guarded by the GX2 lock once the gate is active (on_guest_copy / list calls / swaps take it too). The parts
+// that need the big gate trade up with escalate_to_big() (GX2 lock released first, so lock order holds):
+//   End   the outermost End's unpin_current_core (scheduler state), after the table work;
+//   Copy  everything except "append a recorded list into this core's recording": the PM4 shader patch when the
+//         guest buffer decodes to anything (shader cache + allocator), and the copy-replay of a list.
+// Census: nxgate line gains " offgate=take:<n/f>,trade:<n/f>,pm4:<n/f>".
+// -1 = follow NWIIU_NX_GX2_OFFGATE, 0 = off, 1 = on (tests).
+inline std::atomic<int>& offgate_override_storage() {
+    static std::atomic<int> v{-1};
+    return v;
+}
+inline void set_offgate_override(int mode) { offgate_override_storage().store(mode, std::memory_order_relaxed); }
+inline bool offgate_word() {
+    const int forced = offgate_override_storage().load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_NX_GX2_OFFGATE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
+// The host threads accepted the word (GX2 gate active). Handlers read this, never the word.
+bool offgate_active();
+// Counters (census line, tests): GX2-lock-only entries, trade-ups to the big gate, PM4 decodes that traded up.
+uint64_t offgate_takes();
+uint64_t offgate_trades();
+uint64_t offgate_pm4();
+void note_offgate_trade();
+void note_offgate_pm4();
+// tests only (negative control): Copy skips the PM4 patch even when the buffer decodes to something.
+inline std::atomic<bool>& offgate_skip_pm4_for_test() {
+    static std::atomic<bool> v{false};
+    return v;
+}
 
 // NWIIU_GX2_GATE=draw (second tier, opt-in): also draws, display-list calls and clears of the owner thread take
 // only the GX2 lock, and only with the live render thread (render_live: their renderer event runs on the calling
@@ -77,6 +115,7 @@ inline Kind classify(std::string_view module, std::string_view symbol, bool samp
     for (const auto s : kOwnSetters)
         if (s == symbol) return kOwn;
     if (!sampler_value && symbol == "GX2SetPixelSampler") return kOwn;
+    if ((symbol == "GX2EndDisplayList" || symbol == "GX2CopyDisplayList") && offgate_word()) return kOffgate;
     for (const auto s : kDrawTier)
         if (s == symbol) return kOwnDraw;
     return kGx2;

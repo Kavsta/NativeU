@@ -12,6 +12,7 @@
 // counters); it knows nothing about SDL or Latte, so it is unit-testable with
 // synthetic jobs. With the gate off nothing here is ever called.
 
+#include "runtime/thread_cpu.h"
 #include "runtime/thread_role.h"
 #include <algorithm>
 #include <array>
@@ -53,7 +54,17 @@ struct Config {
     int qos{1};
     uint64_t max_skip_ms{2000};
     bool log{true};
+    // plantfix NWIIU_SHADER_ASYNC_NEGCACHE (default on, =0 = old behaviour): a key whose build threw is remembered
+    // and later requests get Verdict::failed (skip the draw) instead of inline_build, which re-ran the failing
+    // translate on every draw (HW best37 plant: ~1000 live translates, 519 ms of stalls for 8 no-SPIR-V shaders).
+    // The failure is logged once per key. clear_failed() forgets them (one more try, e.g. after a pack reload).
+    bool negative_cache{true};
 };
+
+inline bool negative_cache_from_env(const char* v) {
+    if (v == nullptr || v[0] == '\0') return true;
+    return !(v[0] == '0' || std::strcmp(v, "off") == 0);
+}
 
 struct Stats {
     uint64_t queued{0};          // jobs accepted into the queue
@@ -65,12 +76,14 @@ struct Stats {
     uint64_t max_queue{0};       // high-water mark of jobs waiting
     uint64_t build_ms{0};        // summed worker build time
     uint64_t disk_hits{0};       // wwhd3: translations adopted in-line from the disk cache
+    uint64_t neg_hits{0};        // plantfix: requests answered from the negative cache (draw skipped, no build)
 };
 
 enum class Verdict {
     skip,          // build pending: drop this draw
     inline_build,  // caller must build in-line now (cap hit or failed key)
     ready,         // the probe says the result is already published
+    failed,        // plantfix negative cache: the key failed before; skip the draw, do not rebuild
 };
 
 inline uint64_t steady_ms() {
@@ -109,7 +122,8 @@ public:
         const unsigned n = std::max(1u, config_.threads);
         for (unsigned i = 0; i < n; ++i) {
             workers_.emplace_back([this] {
-                ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::worker);  // nxspeed: off the guest core
+                // nxspeed: off the guest core; plantfix: Role::shader = a worker unless NWIIU_NX_SHADER_CORE narrows it
+                ::nwii::runtime::threadrole::apply(::nwii::runtime::threadrole::Role::shader);
                 apply_worker_qos(config_.qos);
                 run();
             });
@@ -130,6 +144,10 @@ public:
             return Verdict::ready;
         }
         if (failed_.count(key) != 0) {
+            if (config_.negative_cache) {
+                ++stats_.neg_hits;
+                return Verdict::failed;
+            }
             ++stats_.inline_fallback;
             return Verdict::inline_build;
         }
@@ -175,6 +193,25 @@ public:
         if (found != entries_.end() && found->second.external) {
             entries_.erase(found);
         }
+    }
+
+    // plantfix: a build outside the queue (in-line translate in a load window / at the skip cap) threw for `key`.
+    void note_failed(const Key& key) {
+        bool first = false;
+        {
+            std::lock_guard lock(m_);
+            first = failed_.insert(key).second;
+            if (first) ++stats_.failed;
+        }
+        if (first) log_failed_once(key);
+    }
+    bool is_failed(const Key& key) {
+        std::lock_guard lock(m_);
+        return failed_.count(key) != 0;
+    }
+    void clear_failed() {
+        std::lock_guard lock(m_);
+        failed_.clear();
     }
 
     bool in_flight(const Key& key) {
@@ -241,6 +278,11 @@ public:
             std::snprintf(buf + used, sizeof(buf) - used, " disk_hits=%llu",
                           static_cast<unsigned long long>(s.disk_hits));
         }
+        if (s.neg_hits != 0) {  // plantfix: only when the negative cache answered something
+            const size_t used = std::strlen(buf);
+            std::snprintf(buf + used, sizeof(buf) - used, " neg_hits=%llu",
+                          static_cast<unsigned long long>(s.neg_hits));
+        }
         return buf;
     }
     void log_summary(const char* tag) {
@@ -248,6 +290,15 @@ public:
     }
 
 private:
+    void log_failed_once(const Key& key) const {
+        if (!config_.log || !config_.negative_cache) return;
+        std::fprintf(stderr,
+                     "SHADER-ASYNC negcache: kind=%llu key=%016llx%016llx failed, its draws are skipped "
+                     "(logged once per key)\n",
+                     static_cast<unsigned long long>(key[0]), static_cast<unsigned long long>(key[1]),
+                     static_cast<unsigned long long>(key[2]));
+    }
+
     struct Entry {
         uint64_t first_skip{0};
         bool started{false};
@@ -284,6 +335,7 @@ private:
             bool ok = true;
             try {
                 job.fn();
+                ::nwii::runtime::thrcensus::beat();
             } catch (const std::exception& error) {
                 ok = false;
                 // distinct failure reasons, first 24 (diag)
@@ -298,6 +350,7 @@ private:
             }
             const uint64_t took = steady_ms() - t0;
             bool summarize = false;
+            bool newly_failed = false;
             {
                 std::lock_guard lock(m_);
                 // Publish happened inside fn(), so erasing the entry now
@@ -313,6 +366,7 @@ private:
                 } else {
                     ++stats_.failed;
                     failed_.insert(job.key);
+                    if (config_.negative_cache) newly_failed = true;
                 }
                 --running_;
                 const uint64_t now = steady_ms();
@@ -321,6 +375,9 @@ private:
                     summarize = true;
                 }
                 idle_cv_.notify_all();
+            }
+            if (newly_failed) {
+                log_failed_once(job.key);
             }
             if (summarize) {
                 log_summary("progress");
@@ -427,6 +484,7 @@ inline Config config_from_env() {
         v != nullptr && v[0] != '\0') {
         c.max_skip_ms = std::strtoull(v, nullptr, 10);
     }
+    c.negative_cache = negative_cache_from_env(std::getenv("NWIIU_SHADER_ASYNC_NEGCACHE"));
     return c;
 }
 

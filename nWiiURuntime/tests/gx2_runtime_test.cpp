@@ -5632,6 +5632,68 @@ void test_frame_target_pins_mode_and_interval() {
     unsetenv("NWIIU_FRAME_PIN_30");
 }
 
+// nxcadence: NWIIU_NX_CADENCE=20 floors the interval at 3 and pins the 20 row, also over the game's own 30 mode;
+// GX2GetSwapInterval still returns the game's value. Without the 20 row the word does nothing.
+void test_cadence_pins_interval_and_row() {
+    auto make = [] {
+        auto image = make_image();
+        image.memory.map(kFramePinWords, 16, {true, true, false});
+        image.imports.emplace(kSetSwapIntervalImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSwapInterval"});
+        image.imports.emplace(kGetSwapIntervalImportNx30, nwii::runtime::ImportTarget{"gx2", "GX2GetSwapInterval"});
+        image.imports.emplace(kSwapScanBuffersImport, nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+        return image;
+    };
+    auto set = [](ExecutionImage& image, uint32_t mode, uint32_t fps, uint32_t step) {
+        image.memory.write32(kFramePinWords, mode, 0);
+        image.memory.write32(kFramePinWords + 4, fps, 0);
+        image.memory.write32(kFramePinWords + 8, step, 0);
+    };
+    auto call = [](Executor& executor, uint32_t pc, uint32_t r3) {
+        CPUContext c;
+        c.pc = pc;
+        c.lr = kReturn;
+        c.gpr[3] = r3;
+        executor.run(c, 1);
+        return c.gpr[3];
+    };
+    setenv("NWIIU_NX_CADENCE", "20", 1);
+    setenv("NWIIU_FRAME_PIN_30", "22100000:0>1;22100004:42700000>41F00000;22100008:3F800000>40000000", 1);
+    setenv("NWIIU_FRAME_PIN_20", "22100000:0>2;22100004:42700000>41A00000;22100008:3F800000>40400000", 1);
+    {
+        auto image = make();
+        set(image, 0, 0x42700000, 0x3F800000);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 2 &&
+                          image.memory.read32(kFramePinWords + 8, 0) == 0x40400000 &&
+                          runtime.gx2().state().swap_interval == 3, "cadence 20: row and floor 3");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 1, "cadence: guest interval unchanged");
+        set(image, 1, 0x41F00000, 0x40000000);  // the game's own 30 mode (title / map)
+        call(executor, kSetSwapIntervalImport, 2);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords + 4, 0) == 0x41A00000 &&
+                          runtime.gx2().state().swap_interval == 3, "cadence: native 30 mode re-pinned to 20");
+        test::require(call(executor, kGetSwapIntervalImportNx30, 0) == 2, "cadence: guest interval unchanged (30)");
+    }
+    unsetenv("NWIIU_FRAME_PIN_20");
+    {
+        auto image = make();
+        set(image, 0, 0x42700000, 0x3F800000);
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        call(executor, kSetSwapIntervalImport, 1);
+        call(executor, kSwapScanBuffersImport, 0);
+        test::require(image.memory.read32(kFramePinWords, 0) == 0 && runtime.gx2().state().swap_interval == 1,
+                      "cadence 20 without the 20 row: untouched");
+    }
+    unsetenv("NWIIU_FRAME_PIN_30");
+    unsetenv("NWIIU_NX_CADENCE");
+}
+
 } // namespace
 
 int main() {
@@ -5674,6 +5736,7 @@ int main() {
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
     test_frame_target_pins_mode_and_interval();
+    test_cadence_pins_interval_and_row();
     test_get_swap_interval_after_state_load();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();

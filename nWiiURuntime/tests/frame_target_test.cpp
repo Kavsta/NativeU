@@ -2,7 +2,10 @@
 #include "runtime/frame_target.h"
 #include "test_support.h"
 
+#include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <string>
 #include <map>
 
 namespace {
@@ -125,11 +128,89 @@ void test_pace() {
 
 }  // namespace
 
+// nxbounce: a constant-pool word (a gimmick's literal 1/60, never rewritten by the game) pinned with the mode words:
+// written once, stays NEW while the game re-selects mode 0 / its own mode 1, and a launch computed from it after the
+// pin gives the same per-second speed as the 60-fps mode (speed * k per frame at 60 == speed * k' per frame at 30
+// over half the frames).
+void test_apply_pins_constant_pool_word() {
+    const auto pin = ft::parse_pin(std::string(kRow) + ";101EF910:3C888889>3D088889");
+    Store s;
+    ft::Stats st;
+    s.set_mode60();
+    s.words[0x101EF910] = 0x3C888889;
+    test::require(s.apply(pin, st) == ft::Outcome::pinned && s.is_mode30() && s.words[0x101EF910] == 0x3D088889,
+                  "literal pinned with the mode words");
+    test::require(st.writes == 5, "5 writes");
+    // level scene init: the game rewrites ONLY its mode words; the literal is not touched again
+    s.words[0x102C2074] = 0; s.words[0x102C2078] = 0x42700000; s.words[0x102C2084] = 0x3C888889; s.words[0x102C2080] = 0x3F800000;
+    s.written.clear();
+    test::require(s.apply(pin, st) == ft::Outcome::pinned && s.is_mode30() && s.written.count(0x101EF910) == 0 &&
+                      s.words[0x101EF910] == 0x3D088889,
+                  "re-pin rewrites the mode words only");
+    // per-second launch speed: 60 frames of v*(1/60) vs 30 frames of v*(1/30)
+    auto bits = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    const float v = 7.5f;
+    const float d60 = 60.0f * v * bits(0x3C888889), d30 = 30.0f * v * bits(s.words[0x101EF910]);
+    test::require(std::fabs(d60 - d30) < 1e-4f, "launch distance per game second unchanged by the pin");
+    // without the literal word the 30 mode moves half as far (the 1-2 leaf bug)
+    const float d30_bug = 30.0f * v * bits(0x3C888889);
+    test::require(std::fabs(d30_bug - 0.5f * d60) < 1e-4f, "unpinned literal = half launch speed");
+    // a foreign literal (other game version) keeps the whole row off
+    Store o;
+    ft::Stats so;
+    o.set_mode60();
+    o.words[0x101EF910] = 0x12345678;
+    test::require(o.apply(pin, so) == ft::Outcome::foreign && o.written.empty(), "foreign literal: nothing written");
+}
+
+// nxbounce2: extra groups after '|' are their own all-or-nothing sets, applied only while the mode group is pinned,
+// and a foreign extra group (a param not loaded yet) never blocks the mode pin. Per-frame launch speed restored:
+// height of a launch with per-frame velocity v and per-frame deceleration a is ~v^2/(2a); the 30 mode quadruples a,
+// so v must double.
+void test_apply_extra_groups() {
+    const auto pin = ft::parse_pin(std::string(kRow) + "|30000000:3ECCCCCD>3F4CCCCD;30000004:3E800000>3F000000|30000010:1>2");
+    test::require(pin.size() == 7 && pin[3].group == 0 && pin[4].group == 1 && pin[5].group == 1 && pin[6].group == 2,
+                  "groups parsed");
+    test::require_throws([] { ft::parse_pin("10000000:1>2||10000004:1>2"); }, "empty group", "empty group");
+    test::require_throws([] { ft::parse_pin("10000000:1>2|"); }, "empty group", "trailing empty group");
+    test::require_throws([] { ft::parse_pin("10000000:1>2|10000000:3>4"); }, "repeats", "address repeats across groups");
+    Store s;
+    ft::Stats st;
+    // params not loaded yet (0): mode still pins, the group is skipped
+    s.set_mode60();
+    s.words[0x30000000] = 0; s.words[0x30000004] = 0; s.words[0x30000010] = 1;
+    test::require(s.apply(pin, st) == ft::Outcome::pinned && s.is_mode30(), "mode pinned with a foreign extra group");
+    test::require(s.words[0x30000000] == 0 && st.extra_foreign == 1 && s.words[0x30000010] == 2 && st.extra_writes == 1,
+                  "foreign group untouched, the other group applied");
+    // param file loads (OLD values): next swap pins the group
+    s.words[0x30000000] = 0x3ECCCCCD; s.words[0x30000004] = 0x3E800000;
+    test::require(s.apply(pin, st) == ft::Outcome::pinned && s.words[0x30000000] == 0x3F4CCCCD &&
+                      s.words[0x30000004] == 0x3F000000 && st.extra_writes == 3,
+                  "group pinned once its words read OLD");
+    // a level reload rewrites one param to OLD: re-pinned
+    s.words[0x30000004] = 0x3E800000;
+    test::require(s.apply(pin, st) == ft::Outcome::pinned && s.words[0x30000004] == 0x3F000000, "group re-pinned");
+    // mode foreign (game in a third mode): no extra group is touched
+    s.words[0x102C2074] = 7; s.words[0x30000000] = 0x3ECCCCCD;
+    const uint64_t xw = st.extra_writes;
+    test::require(s.apply(pin, st) == ft::Outcome::foreign && s.words[0x30000000] == 0x3ECCCCCD && st.extra_writes == xw,
+                  "extras wait for the mode pin");
+    // launch height: v=0.56 decel a per frame at 60; at 30 decel 4a: unpinned v -> quarter-ish apex, doubled v -> same
+    auto bits = [](uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; };
+    const float a = 0.0005f, v60 = 0.56f * 1.0f, k60 = bits(0x3ECCCCCD), k30 = bits(0x3F4CCCCD);
+    auto apex = [](float v, float dec) { float h = 0; while (v > 0) { h += v; v -= dec; } return h; };
+    const float h60 = apex(v60 / k60 * k60, a), h30_bug = apex(v60, 4 * a), h30_fix = apex(v60 / k60 * k30, 4 * a);
+    test::require(h30_bug < 0.6f * h60, "unscaled launch speed loses height in the 30 mode");
+    test::require(std::fabs(h30_fix - h60) < 0.1f * h60, "doubled launch speed keeps the 60-mode apex");
+}
+
 int main() {
     test_parse_target_fps();
     test_effective_interval();
     test_parse_pin();
     test_apply_pins_60_mode();
+    test_apply_pins_constant_pool_word();
+    test_apply_extra_groups();
     test_apply_foreign_untouched();
     test_pace();
     return 0;

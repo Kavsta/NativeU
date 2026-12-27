@@ -52,6 +52,40 @@ int main() {
     require(std::strcmp(ex, want) == 0, "window extras: dropped and zero per thread");
     h.clear();
     require(h.samples() == 0 && h.top(5).empty(), "clear");
+    // nxc0prof: thread tag, synthetic sampler, cafe0 rows and on-CPU ms/f
+    require(is_c0_worker(0) && !is_c0_worker(1) && !is_c0_worker(2), "only Cafe core 0's worker is c0");
+    {
+        PcHist pcs(64), lrs(64);
+        uint64_t failures = 0;
+        int reads = 0;
+        const auto read = [&](uint32_t handle, uint64_t& pc, uint64_t& lr) {
+            ++reads;
+            pc = 0x8100;
+            lr = 0x8200;
+            return handle == 7;
+        };
+        sample_thread(0, pcs, &lrs, failures, read);
+        require(reads == 0 && failures == 0 && pcs.samples() == 0, "no c0 thread: not sampled, not a failure");
+        sample_thread(9, pcs, &lrs, failures, read);
+        require(failures == 1 && pcs.samples() == 0 && lrs.samples() == 0, "failed read counted, nothing added");
+        sample_thread(7, pcs, &lrs, failures, read);
+        sample_thread(7, pcs, nullptr, failures, read);
+        require(pcs.samples() == 2 && lrs.samples() == 1, "PC always, LR only when asked");
+        char out[256] = {};
+        std::FILE* o = fmemopen(out, sizeof out, "w");
+        require(o != nullptr, "fmemopen");
+        write_rows(o, kC0Rows, pcs, 0x8000, 10);
+        write_rows(o, kC0LrRows, lrs, 0x8000, 10);
+        std::fclose(o);
+        require(std::strcmp(out, "cafe0\t0x100\t2\t1000\ncafe0_lr\t0x200\t1\t1000\n") == 0, "cafe0 rows");
+    }
+    require(cpu_ms_per_frame(1000, 1000 + 192000 * 300, 19200000, 100) == 30.0, "on-CPU ms per frame");
+    require(cpu_ms_per_frame(0, 500, 19200000, 100) == 0 && cpu_ms_per_frame(500, 0, 19200000, 100) == 0 &&
+                cpu_ms_per_frame(1, 500, 19200000, 0) == 0,
+            "no baseline / thread gone / no frames: 0");
+    char cpu[64];
+    cpu_extra(cpu, sizeof cpu, 81.04, 74, 30.26);
+    require(std::strcmp(cpu, " cpu_ms_f=81.0/74.0/30.3") == 0, "cpu extra");
     std::puts("nx_prof_hist_test OK");
     return 0;
 }

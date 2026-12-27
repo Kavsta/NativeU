@@ -148,6 +148,13 @@ inline std::atomic<bool>& card_in_frame_flag() {
     static std::atomic<bool> flag{false};
     return flag;
 }
+// nxcard: steady_clock ms (progress::now_ms) of the last frame the runtime presented as its own card (shader
+// compile card, boot loading card). The Switch splash layer reads it: while cards are being presented the
+// card owns the screen (no splash picture over it, no stall spinner over it); a plain game picture clears it.
+inline std::atomic<uint64_t>& runtime_card_ms() {
+    static std::atomic<uint64_t> ms{0};
+    return ms;
+}
 inline std::atomic<bool>& episode_open_flag() {
     static std::atomic<bool> flag{false};
     return flag;

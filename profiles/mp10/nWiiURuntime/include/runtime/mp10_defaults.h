@@ -21,7 +21,7 @@ inline void configure_mp10() {
     setenv("NWIIU_SCAN_DEFER_LATEST", "1", 0);
     setenv("NWIIU_SCAN_SKIP_DRC", "1", 0);
     setenv("NWIIU_BATCH_FLUSH", "96", 0);
-    setenv("NWIIU_WINDOW_TITLE", "Mario Party 10", 0);
+    setenv("NWIIU_WINDOW_TITLE", "NativeU - Mario Party 10", 0);
 #ifdef NWIIU_ENABLE_METAL
     setenv("NWIIU_MSL_SCALAR_REGS", "1", 0);
     setenv("NWIIU_RESIDENT_SLAB", "1", 0);

@@ -99,6 +99,8 @@ struct FaultStats {
     uint64_t slow_reads{};
     uint64_t slow_writes{};
     uint64_t touched{};   // slow paths that backed a guest page (next access direct)
+    uint64_t bails{};     // nxleafblk: leaf-block accesses handed to the interpreter (nwii_leaf_bail)
+    bool leaf{};          // nxleafblk: the image has leaf blocks (entries armed)
 };
 FaultStats stats();
 // Test hook: install / remove the host signal handler explicitly (activate does it).

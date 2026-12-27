@@ -17,12 +17,17 @@
 
 #include <sys/mman.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <map>
 #include <random>
 #include <set>
 #include <vector>
+
+namespace nwii::runtime::fault {
+extern std::atomic<bool> g_fault_mode;  // memory.cpp; reset per scenario so each one activates from cold
+}
 
 namespace {
 using nwii::runtime::GuestFault;
@@ -156,6 +161,16 @@ bool faults(Fn&& fn, uint32_t* pc = nullptr, uint32_t* address = nullptr) {
 }
 
 void test_fault_path(nwii::runtime::ArenaCommitPolicy policy) {
+    using P = nwii::runtime::ArenaCommitPolicy;
+    // nxfaultheap: policy hybrid with kData + 0x70000.. host-only: that half behaves as policy touch (fresh /
+    // fresh2 below), the rest as policy map. lazy = the upper half is backed on first use.
+    const bool hybrid = policy == P::hybrid;
+    const bool lazy = policy == P::touch || hybrid;
+    nwii::runtime::clear_host_only_ranges();
+    // Each scenario starts before activation (as a boot does): the pre-activation writes below then take the
+    // non-fault paths and activate() has to mark their granules.
+    fault::g_fault_mode.store(false, std::memory_order_relaxed);
+    if (hybrid) test::require(nwii::runtime::declare_host_only_range(kData + 0x70000, 0x90000), "declare host-only");
     nwii::runtime::ArenaCommitHooks hooks;
     hooks.commit = on_commit;
     hooks.created = on_created;
@@ -168,6 +183,11 @@ void test_fault_path(nwii::runtime::ArenaCommitPolicy policy) {
         memory.map(kRom, 0x10000, {true, false, false});
         // Fill some data through the checked path (touches + commits) before activation, as a loader would.
         for (uint32_t i = 0; i < 0x2000; i += 4) memory.write32(kData + i, 0xA5000000u + i, 0);
+        // nxfaultheap: one checked write into the lazy half before activation (its granule is backed by touch):
+        // activation must mark that whole granule, so a direct access to another page of it does not abort.
+        memory.write32(kData + 0xE0000, 0x5EEDu, 0);
+        test::require(!hybrid || !committed_guest(kData + 0x90000), "hybrid: host-only granule not backed at map()");
+        test::require(!hybrid || committed_guest(kData + 0x40000), "hybrid: the rest of the mapping backed at map()");
         // The pinned entry would do this; here the view is used directly.
         nwii::runtime::pin::g_memory.store(&memory, std::memory_order_relaxed);
         fault::activate(memory);
@@ -194,16 +214,24 @@ void test_fault_path(nwii::runtime::ArenaCommitPolicy policy) {
                           memory.read32(kData + 0x110, 0) == 0,
                       "direct stores seen by the checked accessors");
         test::require(hits() == h, "no abort on committed memory");
+        h = hits();
+        test::require(view.read32(kData + 0xE0000, 1) == 0x5EEDu, "pre-activation write seen direct");
+        view.write32(kData + 0xE3000, 0x77u, 1);  // another page of the same 64 KiB granule
+        test::require(memory.read32(kData + 0xE3000, 0) == 0x77u, "its granule neighbour seen by the checked reader");
+        test::require(hits() == h, "activation marked the touched granule whole: no abort");
+        if (hybrid) {
+            test::require(view.read32(kData + 0x40000, 1) == 0, "hybrid: committed part reads zero direct");
+            view.write32(kData + 0x6fffc, 0xABCDu, 1);  // last word below the host-only range
+            test::require(hits() == h, "hybrid: no abort in the committed part");
+        }
 
         // A page of kData nobody wrote, in a granule nobody committed: the first access aborts, the slow path backs
         // it (policy touch), the second is direct. Policy map committed the whole mapping: no abort at all.
         const uint32_t fresh = kData + 0x80000;
-        test::require(policy == nwii::runtime::ArenaCommitPolicy::map || !committed_guest(fresh),
-                      "fresh page not committed yet (touch)");
+        test::require(!lazy || !committed_guest(fresh), "fresh page not committed yet (touch / hybrid host-only)");
         h = hits();
         test::require(view.read32(fresh + 4, 2) == 0, "fresh page reads zero");
-        test::require(hits() - h == (policy == nwii::runtime::ArenaCommitPolicy::touch ? 1u : 0u),
-                      "one abort on a fresh page (touch), none (map)");
+        test::require(hits() - h == (lazy ? 1u : 0u), "one abort on a fresh page (touch / hybrid host-only), none (map)");
         test::require(committed_guest(fresh), "slow read backed the fresh granule");
         h = hits();
         test::require(view.read32(fresh + 8, 2) == 0, "fresh page again");
@@ -218,8 +246,7 @@ void test_fault_path(nwii::runtime::ArenaCommitPolicy policy) {
         view.write64(fresh2, 0x0102030405060708ull, 3);
         test::require(memory.read64(fresh2, 0) == 0x0102030405060708ull, "slow store landed");
         test::require(view.read64(fresh2, 3) == 0x0102030405060708ull, "and reads back direct");
-        test::require(hits() - h == (policy == nwii::runtime::ArenaCommitPolicy::touch ? 1u : 0u),
-                      "one abort for the fresh store");
+        test::require(hits() - h == (lazy ? 1u : 0u), "one abort for the fresh store");
 
         // A straddling store from a committed page into an uncommitted granule: retried whole by the slow path.
         const uint32_t edge = kData + 0x30000 - 2;  // granule boundary at kData + 0x30000 (arena-aligned 64 KiB)
@@ -252,9 +279,19 @@ void test_fault_path(nwii::runtime::ArenaCommitPolicy policy) {
 
         const auto s = fault::stats();
         test::require(s.sites == fault::nwii_fault_state.count && s.hits >= 3 && s.misses == 0, "stats");
+        if (hybrid) {
+            // A straddling store from the committed part into an uncommitted host-only granule (boundary kData +
+            // 0x70000 is granule aligned on the arena): one abort, retried whole by the slow path.
+            const uint32_t cross = kData + 0x70000 - 2;
+            test::require(!committed_guest(kData + 0x70000), "host-only granule at the edge still unbacked");
+            h = hits();
+            view.write32(cross, 0x0BADF00Du, 5);
+            test::require(memory.read32(cross, 0) == 0x0BADF00Du && hits() - h == 1, "hybrid edge store");
+        }
         fault::active_memory().store(nullptr, std::memory_order_relaxed);
     }
     nwii::runtime::set_arena_commit_hooks({});
+    nwii::runtime::clear_host_only_ranges();
 }
 }  // namespace
 
@@ -262,6 +299,7 @@ int main() {
     test_table_core();
     test_fault_path(nwii::runtime::ArenaCommitPolicy::touch);
     test_fault_path(nwii::runtime::ArenaCommitPolicy::map);
+    test_fault_path(nwii::runtime::ArenaCommitPolicy::hybrid);
     std::puts("fault_table_test ok");
     return 0;
 }

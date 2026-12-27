@@ -1,14 +1,19 @@
+#include "runtime/nx_count.h"
 #include "runtime/pad_read_stats.h"
 #include "runtime/heap_oplog.h"
 #include "runtime/gx2_command_handler.h"
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/ax_ungated.h"
+#include "runtime/import_slots.h"
 #include "runtime/audio_cost.h"
+#include "runtime/bench_counters.h"
 #include "runtime/cafe_input.h"
 #include "runtime/cafe_camera.h"
 #include "runtime/cafe_boss_offline.h"
 #include "runtime/cafe_snd_user_fx.h"
+#include "runtime/cb_ungated.h"
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
 #include "runtime/machine.h"
@@ -441,6 +446,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             ax_off_->report_every = 2000;
         }
     }
+    // nxcbgate NWIIU_CB_UNGATED (runtime/cb_ungated.h): the AX lock guards the AX host state next to the gate.
+    if (const cbungated::Mode cb = cbungated::mode(); cb != cbungated::Mode::off) {
+        ax_lock_on_ = true;
+        std::fprintf(stderr, "nxcbgate: cb_ungated=%s (AX stage work after the gate is dropped, under the AX lock)\n",
+                     cbungated::mode_name(cb));
+    }
+    // nximports NWIIU_NX_AX_UNGATED (runtime/ax_ungated.h): voice calls run without the gate, so the AX lock is on.
+    if (axungated::enabled()) {
+        if (!axungated::no_lock_for_test().load(std::memory_order_relaxed)) ax_lock_on_ = true;
+        std::fprintf(stderr, "nxaxfree: ax_ungated=1 (reviewed voice calls under the AX lock, without the gate)\n");
+    }
+    if (const auto slots = importslots::mode(); slots != importslots::Mode::off)
+        std::fprintf(stderr, "nximport-slots: %s\n", slots == importslots::Mode::verify ? "verify" : "on");
     image_.memory.map(kAxAuxBase, 9 * kAxAuxStride, {true, true, false});
     proc_ui_.register_handlers(*this);
     padscore_.register_handlers(*this);
@@ -3064,7 +3082,42 @@ bool CafeRuntime::audio_callback_current(AudioCallbackStage stage, uint32_t data
     return true;
 }
 
+bool CafeRuntime::prepare_audio_frame_works(uint32_t data) { return data == kAxFinalMixData[0]; }
+
+bool CafeRuntime::is_audio_frame_callback(uint32_t function) const {
+    if (function == 0) return false;
+    if (function == frame_callback_) return true;
+    return std::find(app_frame_callbacks_.begin(), app_frame_callbacks_.end(), function) != app_frame_callbacks_.end();
+}
+
+std::unique_lock<std::recursive_mutex> CafeRuntime::ax_guard() {
+    std::unique_lock<std::recursive_mutex> guard(ax_mutex_, std::defer_lock);
+    if (ax_lock_on_ && !cbungated::t_skip_lock) guard.lock();
+    return guard;
+}
+
+bool CafeRuntime::begin_audio_callback_at(AudioCallbackStage stage, uint32_t data, uint64_t generation) {
+    // test negative control only (set_ax_lock_skip_in_job_for_test): this thread's guards are no-ops for the job
+    struct Skip {
+        bool on;
+        explicit Skip(bool s) : on(s) { if (on) cbungated::t_skip_lock = true; }
+        ~Skip() { if (on) cbungated::t_skip_lock = false; }
+    } skip(ax_lock_skip_job_);
+    const auto guard = ax_guard();
+    if (generation != audio_generation_) return false;
+    begin_audio_callback(stage, data);
+    return true;
+}
+
+bool CafeRuntime::prepare_audio_frame_at(uint32_t data, uint64_t generation) {
+    const auto guard = ax_guard();
+    if (generation != audio_generation_) return false;
+    prepare_audio_frame(data);
+    return true;
+}
+
 void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    const auto guard = ax_guard();
     if (stage == AudioCallbackStage::begin) {
         aux_processed_ = {};
         if (audio_silent_) {
@@ -3085,6 +3138,7 @@ void CafeRuntime::begin_audio_callback(AudioCallbackStage stage, uint32_t data) 
 }
 
 void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
+    const auto guard = ax_guard();
     if (stage == AudioCallbackStage::aux) {
         if (audio_capture_ && data == ax_aux_data(0, 0, 2))
             audio_capture_->planes("tv-auxc-after", image_.memory, data + kAxSamplesOffset, audio_renderer_samples_, audio_renderer_samples_ * 1000 / 3);
@@ -3109,7 +3163,9 @@ void CafeRuntime::end_audio_callback(AudioCallbackStage stage, uint32_t data) {
 
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
     if (data == kAxFinalMixData[0]) {
+        const auto guard = ax_guard();
         const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
+        benchcnt::ax_frames.fetch_add(1, std::memory_order_relaxed);
         aux_processed_ = {};
         if (audio_silent_) {
             advance_audio_frame_silent();
@@ -3127,6 +3183,7 @@ void CafeRuntime::prepare_audio_frame(uint32_t data) {
 
 void CafeRuntime::capture_audio_frame(uint32_t data) {
     if (audio_silent_) return;
+    const auto guard = ax_guard();
     const audiocost::Scope cost;  // nxaudio: host mix-path time (runtime/audio_cost.h)
     size_t device = 0;
     while (device < kAxFinalMixData.size() &&
@@ -3320,6 +3377,13 @@ void CafeRuntime::queue_audio_samples(uint32_t samples) {
 
 void CafeRuntime::register_handler(std::string module, std::string symbol,
                                    HleHandler handler) {
+    // nxcnt: guest heap calls, counted once here for every MEMAllocFrom* / MEMFreeTo* handler.
+    if (const auto id = cnt::heap_id(module, symbol); id != cnt::kCount) {
+        handler = [id, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+            cnt::add(id);
+            return inner(cpu, memory);
+        };
+    }
     // best5d (HW 12-23 crash on the title's first A press with sound on: "STOP guest_fault: invalid AX voice",
     // address 0): an AX voice call with a NULL voice is ignored and returns 0 instead of stopping the title. The game
     // keeps a NULL handle when a voice could not be had (our pool never steals a lower-priority voice as AX does).
@@ -3397,6 +3461,14 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     if (startup_trace::enabled()) {
         handler = [name = module + "::" + symbol, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
             startup_trace::Operation timing(name);
+            return inner(cpu, memory);
+        };
+    }
+    // nxcbgate: every AX import also takes the AX lock (a no-op unless NWIIU_CB_UNGATED is on), outermost, so the
+    // deferred stage work of a borrowed callback (no gate) never overlaps an import on another core.
+    if (module == "snd_core" || module == "sndcore2" || module == "snd_user" || module == "snduser2") {
+        handler = [this, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+            const auto guard = ax_guard();
             return inner(cpu, memory);
         };
     }

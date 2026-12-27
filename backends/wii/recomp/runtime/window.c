@@ -231,7 +231,10 @@ void window_create(void) {
   uint8_t widescreen = 0;
   files_system_setting("IPL.AR", &widescreen, 1);
   int aspect_width = widescreen ? 16 : 4, aspect_height = widescreen ? 9 : 3;
-  window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, "Wii Recomp", 0, 0);
+  // The launcher sets "NativeU - <Game>"; without it the title is just "NativeU".
+  const char *window_title = getenv("WII_RECOMP_WINDOW_TITLE");
+  if (!window_title || !window_title[0]) window_title = "NativeU";
+  window = glfwCreateWindow(WINDOW_HEIGHT * aspect_width / aspect_height, WINDOW_HEIGHT, window_title, 0, 0);
   if (!window) { fprintf(stderr, "stop: no window\n"); exit(10); }
   glfwSetWindowAspectRatio(window, aspect_width, aspect_height);
   place_window(aspect_width, aspect_height);

@@ -506,6 +506,121 @@ void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
                          out);
 }
 
+// ------------------------------------------------- stream-out input gather
+// nxsofast: the stream-out input rows (soIn: vertex v, slot s at
+// (v * slots + s) * 16, the first min(pitch, 16) bytes of the decoded element)
+// for the legacy and GPU-kernel stream-out path.
+struct SoSlot {
+    uint32_t buffer{};  // attribute buffer index (caller checked < buffers)
+    InputFmt fmt{};
+    bool skip{};        // gathered elsewhere (GPU chain): row stays zero
+};
+struct SoBuffer {
+    uint32_t address{};
+    uint32_t stride{};
+    uint32_t size{};
+    bool valid{};       // false: rows stay zero, like an unbound input
+};
+struct SoGatherScratch {
+    std::vector<uint8_t> bulk;
+    std::vector<uint8_t> decoded;
+    std::vector<uint8_t> done;
+    uint64_t bulk_reads{};   // union copies made (once = true)
+    uint64_t fallbacks{};    // buffers whose union could not be bulk-read
+};
+
+// `input` is vertices * max(1, slots) * 16 bytes, zeroed by the caller.
+// once = false: the legacy loop (decode_vertices per slot, one bulk copy of
+// the slot's span each). once = true: the live slots of one attribute buffer
+// share one bulk copy of the union of their spans and decode from it; a
+// buffer whose union cannot be copied (too big, faults) and slots of an
+// unsupported format take the per-slot call. Output is byte-identical: each
+// slot reads the same guest bytes either way.
+template <class Mem>
+void gather_so_input(const Mem& mem, std::span<const SoSlot> slots,
+                     std::span<const SoBuffer> buffers, uint32_t first,
+                     uint32_t vertices, uint8_t* input, SoGatherScratch& sc,
+                     bool once) {
+    const uint32_t n = static_cast<uint32_t>(slots.size());
+    const auto put = [&](uint32_t s, uint32_t pitch) {
+        const uint32_t w = std::min<uint32_t>(pitch, 16u);
+        for (uint32_t v = 0; v < vertices; ++v) {
+            std::memcpy(input + (size_t{v} * n + s) * 16u,
+                        sc.decoded.data() + size_t{v} * pitch, w);
+        }
+    };
+    const auto one = [&](uint32_t s) {
+        const SoSlot& in = slots[s];
+        const SoBuffer& src = buffers[in.buffer];
+        const uint32_t pitch = stream_pitch(in.fmt.data_format);
+        const uint32_t available = src.stride == 0 ? 0u : src.size / src.stride;
+        sc.decoded.assign(size_t{vertices} * pitch, 0);
+        decode_vertices(mem, in.fmt, src.address, src.stride, available, first,
+                        vertices, sc.decoded.data());
+        put(s, pitch);
+    };
+    if (!once) {
+        for (uint32_t s = 0; s < n; ++s) {
+            if (!slots[s].skip && buffers[slots[s].buffer].valid) one(s);
+        }
+        return;
+    }
+    sc.done.assign(n, 0);
+    for (uint32_t s = 0; s < n; ++s) {
+        if (sc.done[s] || slots[s].skip) continue;
+        const uint32_t b = slots[s].buffer;
+        const SoBuffer& src = buffers[b];
+        if (!src.valid) continue;
+        const uint32_t available = src.stride == 0 ? 0u : src.size / src.stride;
+        const uint32_t limit = src.stride == 0 ? first + vertices
+                                               : std::min(first + vertices, available);
+        // the union of the spans decode_vertices would copy per slot
+        uint64_t lo = ~uint64_t{0}, hi = 0;
+        uint32_t members = 0;
+        for (uint32_t s2 = s; s2 < n; ++s2) {
+            const SoSlot& in = slots[s2];
+            if (in.skip || in.buffer != b) continue;
+            const uint32_t eb = element_bytes(in.fmt.data_format);
+            if (eb == 0 || limit <= first) continue;
+            const uint64_t a = uint64_t{src.address} + in.fmt.offset +
+                               (src.stride == 0 ? 0 : uint64_t{first} * src.stride);
+            const uint64_t z = src.stride == 0
+                                   ? a + eb
+                                   : uint64_t{src.address} + in.fmt.offset +
+                                         uint64_t{limit - 1} * src.stride + eb;
+            if (z <= a) continue;
+            lo = std::min(lo, a);
+            hi = std::max(hi, z);
+            ++members;
+        }
+        const bool bulk = members > 1 && hi > lo && bulk_read(mem, lo, hi - lo, sc.bulk);
+        if (bulk) ++sc.bulk_reads;
+        else if (members > 1) ++sc.fallbacks;
+        for (uint32_t s2 = s; s2 < n; ++s2) {
+            const SoSlot& in = slots[s2];
+            if (in.skip || in.buffer != b) continue;
+            sc.done[s2] = 1;
+            const uint32_t eb = element_bytes(in.fmt.data_format);
+            const uint64_t a = uint64_t{src.address} + in.fmt.offset +
+                               (src.stride == 0 ? 0 : uint64_t{first} * src.stride);
+            const uint64_t z = src.stride == 0
+                                   ? a + eb
+                                   : uint64_t{src.address} + in.fmt.offset +
+                                         uint64_t{limit - 1} * src.stride + eb;
+            if (!bulk || eb == 0 || limit <= first || z <= a) {
+                one(s2);
+                continue;
+            }
+            const uint32_t pitch = stream_pitch(in.fmt.data_format);
+            sc.decoded.assign(size_t{vertices} * pitch, 0);
+            decode_vertices_impl(BulkView{sc.bulk.data(), static_cast<uint32_t>(lo)},
+                                 in.fmt, src.address, src.stride, available, first,
+                                 vertices, sc.decoded.data());
+            put(s2, pitch);
+        }
+    }
+}
+
 // ------------------------------------------------------------ read ranges
 struct ByteRange {
     uint32_t begin{};
@@ -824,6 +939,11 @@ struct StreamCacheStats {
     uint64_t invalidated{};
     uint64_t span_hashes{};     // pmspeed3 span signatures computed
     uint64_t span_memo_hits{};  // pmspeed3 span signatures reused in a swap
+    // nxrendergrow NWIIU_NX_RENDER_BOUND verify: lookups where the bounded set says "not dynamic" but the legacy
+    // set says "dynamic" (disagree), and of those the ones whose bytes really
+    // changed inside the swap, i.e. a stale decode the bound would have reused (unsafe).
+    uint64_t dyn_disagree{};
+    uint64_t dyn_unsafe{};
 };
 
 // Decoded vertex streams keyed by what they were decoded from. Each entry's
@@ -856,6 +976,10 @@ public:
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();  // diagnostic: re-verify every use
         const bool dynamic = verify_all || is_dynamic(key);
+        // nxrendergrow verify: would the bounded set have skipped this check?
+        const bool bound_skip = dyn_verify_ && !verify_all && dynamic &&
+                                e.verified_swap == swap && !bounded_dynamic(key);
+        if (bound_skip) ++stats_.dyn_disagree;
         if (dynamic || e.verified_swap != swap) {
             uint64_t current;
             if constexpr (std::is_invocable_v<SigFn, bool>) {
@@ -866,7 +990,8 @@ public:
             if (current != e.signature) {
                 ++stats_.stale;
                 ++stats_.misses;
-                dynamic_.insert(key);
+                if (bound_skip) ++stats_.dyn_unsafe;
+                mark_dynamic(key);
                 drop(it);
                 return nullptr;
             }
@@ -988,7 +1113,21 @@ public:
     // address in consecutive draws. Recheck their single element even on
     // the first reuse within a swap, including prepared-draw validation.
     bool is_dynamic(const StreamKey& key) const {
-        return key.stride == 0 || dynamic_.count(key) != 0;
+        if (key.stride == 0) return true;
+        if (dyn_cap_ != 0 && !dyn_verify_) return bounded_dynamic(key);
+        return dynamic_.count(key) != 0;
+    }
+    // nxrendergrow NWIIU_NX_RENDER_BOUND: cap = 0 keeps the legacy unbounded
+    // set (default). cap > 0: two generations of at most cap / 2 keys; a key
+    // found in the old one moves to the current one. verify: the legacy set
+    // still decides, the bounded one only counts (dyn_disagree / dyn_unsafe).
+    void set_dynamic_bound(size_t cap, bool verify) {
+        dyn_cap_ = cap < 2 ? cap * 2 : cap;
+        dyn_verify_ = cap != 0 && verify;
+    }
+    uint64_t dynamic_rotations() const { return dyn_rot_; }
+    size_t dynamic_size() const {
+        return dyn_cap_ != 0 && !dyn_verify_ ? dyn_cur_.size() + dyn_old_.size() : dynamic_.size();
     }
     // pmgmem: insert already-shared bytes (no copy); the caller keeps a
     // reference as the draw's view. Returns false when the cache refused it.
@@ -1175,6 +1314,33 @@ private:
         return !(v != nullptr && v[0] == '0');
     }();
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
+    // nxrendergrow: bounded twin of dynamic_ (see set_dynamic_bound).
+    size_t dyn_cap_{};
+    bool dyn_verify_{};
+    mutable std::set<StreamKey> dyn_cur_, dyn_old_;
+    mutable uint64_t dyn_rot_{};
+    void dyn_rotate_if_full() const {
+        if (dyn_cur_.size() < dyn_cap_ / 2) return;
+        dyn_old_.swap(dyn_cur_);
+        dyn_cur_.clear();
+        ++dyn_rot_;
+    }
+    bool bounded_dynamic(const StreamKey& key) const {
+        if (dyn_cur_.count(key) != 0) return true;
+        const auto it = dyn_old_.find(key);
+        if (it == dyn_old_.end()) return false;
+        dyn_old_.erase(it);
+        dyn_cur_.insert(key);
+        dyn_rotate_if_full();
+        return true;
+    }
+    void mark_dynamic(const StreamKey& key) {
+        if (dyn_cap_ == 0 || dyn_verify_) dynamic_.insert(key);
+        if (dyn_cap_ != 0 && dyn_cur_.insert(key).second) {
+            dyn_old_.erase(key);
+            dyn_rotate_if_full();
+        }
+    }
     std::map<std::pair<uint64_t, uint64_t>, uint64_t, KeyLess> memo_;
     // nxmalloc NWIIU_NX_MALLOC=1: the span memo without a tree node per insert (capacity kept across clears).
     bool flat_memo_on_{nxmalloc::on()};
@@ -1458,6 +1624,8 @@ public:
             if (hit) {
                 it = map_.erase(it);
                 ++stats_.invalidated;
+                ++epoch_;
+                ++struct_epoch_;
             } else {
                 ++it;
             }
@@ -1466,6 +1634,8 @@ public:
     void invalidate_all() {
         stats_.invalidated += map_.size();
         map_.clear();
+        ++epoch_;
+        ++struct_epoch_;
     }
     size_t size() const { return map_.size(); }
     const ShaderMemoStats& stats() const { return stats_; }
@@ -1490,6 +1660,8 @@ public:
     // their programs are written by the GX2InitFetchShaderEx HLE with scalar
     // host writes that bump nothing, and they are a few dozen words.
     void set_gen(const wgen::Map* map, bool fast, bool verify, wgen::KindCounters* counters) {
+        ++epoch_;
+        ++struct_epoch_;
         gen_map_ = counters != nullptr && (fast || verify) ? map : nullptr;
         gen_fast_ = fast;
         gen_verify_ = verify;
@@ -1503,6 +1675,8 @@ public:
     // the word path. `verify` re-hashes every fetch reuse (counted in the
     // shader kind's checked / bad).
     void set_bulk(bool on, bool verify = false, wgen::KindCounters* counters = nullptr) {
+        ++epoch_;
+        ++struct_epoch_;
         bulk_ = on;
         bulk_verify_ = verify;
         bulk_counters_ = counters;
@@ -1514,6 +1688,102 @@ public:
     static constexpr uint32_t kFetchProgramCap = 1024;
     // Render thread, per command (~0u = bytes are read now: sync mode).
     void set_gen_epoch(uint32_t epoch) { gen_epoch_ = epoch; }
+    // nxdrawpkt slot 1 (NWIIU_NX_DRAW_PACKET): the three entries a resolve() of `t` just used, so a draw packet can
+    // re-check them later without the map lookups. Only the fast reuse paths qualify: vs / ps on the nxgen
+    // shader kind (labelled entries), fs on the nxF3a byte memo, no verify word. Then handle_hit() is true exactly
+    // when resolve() would return these entries' stored hashes: same entries (epoch: any entry erased, replaced or
+    // relabelled moves it), program generations unchanged and known for this command, descriptor bytes (and the
+    // fetch program bytes) compared. `combined` = combine_shader_hashes of the three stored hashes.
+    struct Handle {
+        const void* e[3]{};
+        uint32_t addr[3]{};
+        uint64_t epoch{~uint64_t{0}};
+        // nxpktcache NWIIU_NX_PKT_STABLE (handle_hit_stable): the three entries' write serials and the structure
+        // epoch (erase / clear / config), instead of the map-wide epoch that any other entry's rehash moves.
+        uint64_t serial[3]{};
+        uint64_t struct_epoch{~uint64_t{0}};
+    };
+    bool handle_mode() const {
+        return gen_map_ != nullptr && gen_fast_ && !gen_verify_ && bulk_ && !bulk_verify_ && gen_map_->usable();
+    }
+    bool make_handle(const ShaderTriple& t, Handle& h, uint64_t& combined) const {
+        if (!handle_mode()) return false;
+        const uint32_t addr[3] = {t.vs, t.ps, t.fs};
+        const ShaderLayout* layout[3] = {&vs_layout, &ps_layout, &fs_layout};
+        uint64_t hash[3];
+        for (uint32_t k = 0; k < 3; ++k) {
+            const auto it = map_.find(std::pair{addr[k], k});
+            if (it == map_.end()) return false;
+            const Entry& e = it->second;
+            if (e.desc_bytes != descriptor_bytes(*layout[k]) || e.ranges[0].begin != addr[k]) return false;
+            if (k < 2 ? !e.gen_known : e.program.empty()) return false;
+            h.e[k] = &e;
+            h.addr[k] = addr[k];
+            h.serial[k] = e.serial;
+            hash[k] = e.hash;
+        }
+        h.epoch = epoch_;
+        h.struct_epoch = struct_epoch_;
+        combined = combine_shader_hashes(hash[0], hash[1], hash[2]);
+        return true;
+    }
+    template <class Mem>
+    bool handle_hit(const Mem& mem, const Handle& h) {
+        if ((h.epoch != epoch_ && !(handle_faults_ & kFaultEpoch)) || !handle_mode()) return false;
+        return handle_checks(mem, h);
+    }
+    // nxpktcache: the same answer as handle_hit when only OTHER entries changed since the handle was made. The
+    // entries are std::map nodes: no erase / clear (structure epoch) = the nodes live and the keys still map to
+    // them; each entry's serial moves on every write of it (rehash, relabel, fetch refill) = same contents.
+    // resolve() would find these same nodes, so the remaining checks are handle_hit's.
+    template <class Mem>
+    bool handle_hit_stable(const Mem& mem, const Handle& h) {
+        if ((h.struct_epoch != struct_epoch_ && !(handle_faults_ & kFaultEpoch)) || !handle_mode()) return false;
+        if (!(handle_faults_ & kFaultSerial))
+            for (uint32_t k = 0; k < 3; ++k)
+                if (static_cast<const Entry*>(h.e[k])->serial != h.serial[k]) return false;
+        return handle_checks(mem, h);
+    }
+    uint64_t struct_epoch() const { return struct_epoch_; }
+
+private:
+    template <class Mem>
+    bool handle_checks(const Mem& mem, const Handle& h) {
+        uint32_t reuse_bytes[2];
+        for (uint32_t k = 0; k < 2; ++k) {
+            const Entry& e = *static_cast<const Entry*>(h.e[k]);
+            const uint32_t prog_bytes = e.ranges[1].end - e.ranges[1].begin;
+            const uint32_t gen = gen_map_->range_gen(e.ranges[1].begin, prog_bytes);  // generation first
+            if (!(handle_faults_ & kFaultGen) && (gen != e.gen_prog || gen > gen_epoch_)) return false;
+            if (!(handle_faults_ & kFaultDesc) && !descriptor_equal(mem, h.addr[k], e.desc_bytes, e.desc.data()))
+                return false;
+            reuse_bytes[k] = prog_bytes;
+        }
+        if constexpr (requires { mem.live_span(uint32_t{}, uint64_t{4}); }) {
+            const Entry& f = *static_cast<const Entry*>(h.e[2]);
+            const uint8_t* desc = mem.live_span(h.addr[2], uint64_t{f.desc_bytes});
+            if (desc == nullptr || std::memcmp(desc, f.desc.data(), f.desc_bytes) != 0) return false;
+            const uint8_t* program = mem.live_span(f.ranges[1].begin, uint64_t{f.program.size()});
+            if (!(handle_faults_ & kFaultFetch) &&
+                (program == nullptr || std::memcmp(program, f.program.data(), f.program.size()) != 0))
+                return false;
+        } else {
+            return false;
+        }
+        for (uint32_t k = 0; k < 2; ++k) {
+            wgen::KindCounters::inc(gen_counters_->reuse[wgen::kShader]);
+            wgen::KindCounters::inc(gen_counters_->reuse_bytes[wgen::kShader], reuse_bytes[k]);
+        }
+        stats_.hits += 3;
+        fetch_hits_.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+public:
+    uint64_t epoch() const { return epoch_; }
+    // Negative controls of draw_packet_test only: each bit skips one check of handle_hit.
+    enum : uint32_t { kFaultEpoch = 1, kFaultGen = 2, kFaultDesc = 4, kFaultFetch = 8, kFaultSerial = 16 };
+    void set_handle_faults_for_test(uint32_t mask) { handle_faults_ = mask; }
     // Descriptor bytes an entry covers: registers, size word, data word.
     static constexpr uint32_t descriptor_bytes(const ShaderLayout& l) {
         return std::max({l.regs_bytes, l.size_offset + 4, l.data_offset + 4});
@@ -1529,6 +1799,7 @@ private:
         // nxL1: label of `hash`, valid while gen_known
         bool gen_known{};
         uint32_t gen_prog{};
+        uint64_t serial{};  // nxpktcache: write serial (serial_clock_), moves on every write of this entry
         uint32_t desc_bytes{};
         std::array<uint8_t, kDescBytes> desc{};  // raw (big-endian) descriptor bytes
         // nxF3a fetch byte memo: the program bytes `hash` was taken from
@@ -1641,7 +1912,9 @@ private:
         // and the hashed program bytes are the ones at gen_prog: known for
         // this command, the range that was hashed, nothing bumped meanwhile.
         if (stats_.rehashes == rehashes) return hash;
+        ++epoch_;
         Entry& e = map_[key];
+        e.serial = ++serial_clock_;
         e.gen_known = false;
         if (gen_prog <= gen_epoch_ && e.ranges[1] == program) {
             descriptor_copy(mem, descriptor, desc_bytes, e.desc.data());
@@ -1680,6 +1953,8 @@ private:
                             std::fprintf(stderr, "nxgen-mismatch kind=shader addr=%08X size=%zu fetch-bytes swap=%llu\n",
                                          e.ranges[1].begin, e.program.size(), static_cast<unsigned long long>(swap));
                         map_.erase(key);
+                        ++epoch_;
+                        ++struct_epoch_;
                         out = fresh;
                         return true;
                     }
@@ -1710,6 +1985,8 @@ private:
         ++stats_.rehashes;
         fetch_fresh_.fetch_add(1, std::memory_order_relaxed);
         out = e.hash;
+        ++epoch_;
+        e.serial = ++serial_clock_;
         map_[key] = std::move(e);
         return true;
     }
@@ -1756,10 +2033,16 @@ private:
         e.ranges[0] = {descriptor, descriptor + l.regs_bytes +
                                        std::max(l.size_offset, l.data_offset) + 4};
         e.ranges[1] = {data, data + std::min<uint32_t>(size, 0x10000)};
+        ++epoch_;
+        e.serial = ++serial_clock_;
         map_[key] = e;
         return e.hash;
     }
     std::map<std::pair<uint32_t, uint32_t>, Entry, KeyLess> map_;
+    uint64_t epoch_{};  // nxdrawpkt: moves on every change of map_ (handles go stale)
+    uint64_t struct_epoch_{};  // nxpktcache: moves on erase / clear / config only
+    uint64_t serial_clock_{};  // nxpktcache: Entry::serial source
+    uint32_t handle_faults_{};
     ShaderMemoStats stats_;
     uint64_t recheck_{1};
     const wgen::Map* gen_map_{};

@@ -142,12 +142,60 @@ void test_cap_cancels_unstarted_job() {
 }
 
 void test_failed_job_falls_back() {
-    Queue q(cfg(1));
+    Config c = cfg(1);
+    c.negative_cache = false;  // NWIIU_SHADER_ASYNC_NEGCACHE=0: the old behaviour
+    Queue q(c);
     q.request(kA, [] { throw std::runtime_error("driver rejected"); });
     q.drain();
     test::require(q.stats().failed == 1 && !q.in_flight(kA), "failure counted, entry freed");
     test::require(q.request(kA, [] {}) == Verdict::inline_build,
                   "a failed key is built in-line (and fails visibly there)");
+}
+
+// plantfix: a failed key is remembered; later requests skip the draw without any rebuild (HW b37: ~1000 live
+// translates + 519 ms of stalls at the plant came from re-translating the same no-SPIR-V keys on every draw).
+void test_negative_cache_default_on() {
+    test::require(Config{}.negative_cache, "negative cache is on by default (bug fix)");
+    Queue q(cfg(1));
+    std::atomic<int> runs{0};
+    q.request(kA, [&] { ++runs; throw std::runtime_error("no offline SPIR-V"); });
+    q.drain();
+    for (int i = 0; i < 1000; ++i) {
+        test::require(q.request(kA, [&] { ++runs; }) == Verdict::failed, "failed key: skip, no in-line build");
+    }
+    q.drain();
+    const Stats s = q.stats();
+    test::require(runs == 1, "the job ran once, never again");
+    test::require(s.failed == 1 && s.neg_hits == 1000 && s.inline_fallback == 0 && s.queued == 1,
+                  "neg hits counted, no in-line fallbacks, nothing re-queued");
+    test::require(q.is_failed(kA) && !q.is_failed(kB), "is_failed per key");
+    test::require(q.summary_line("t").find(" neg_hits=1000") != std::string::npos, "summary carries neg_hits");
+    test::require(q.request(kB, [] {}) == Verdict::skip, "other keys unaffected");
+    q.drain();
+}
+
+void test_negative_cache_inline_failure_and_clear() {
+    Queue q(cfg(1));
+    q.note_failed(kT);  // an in-line (load window / cap) translate that threw
+    test::require(q.is_failed(kT), "in-line failure remembered");
+    test::require(q.request(kT, [] {}) == Verdict::failed, "then skipped like a worker failure");
+    test::require(q.stats().failed == 1, "in-line failure counted once");
+    q.note_failed(kT);
+    test::require(q.stats().failed == 1, "a second note of the same key is not a new failure");
+    q.clear_failed();  // e.g. after a pack reload: one more try
+    test::require(!q.is_failed(kT), "cleared");
+    test::require(q.request(kT, [] {}) == Verdict::skip, "queued again after the clear");
+    q.drain();
+    // the old line is unchanged when there were no negative hits
+    Queue q2(cfg(1));
+    test::require(q2.summary_line("t").find("neg_hits") == std::string::npos, "old summary line without hits");
+}
+
+void test_negative_cache_env() {
+    test::require(negative_cache_from_env(nullptr), "unset = on");
+    test::require(negative_cache_from_env("1"), "1 = on");
+    test::require(!negative_cache_from_env("0"), "0 = off");
+    test::require(!negative_cache_from_env("off"), "off = off");
 }
 
 void test_external_builds_block_twins() {
@@ -314,6 +362,9 @@ int main() {
     test_skip_cap_fallback();
     test_cap_cancels_unstarted_job();
     test_failed_job_falls_back();
+    test_negative_cache_default_on();
+    test_negative_cache_inline_failure_and_clear();
+    test_negative_cache_env();
     test_external_builds_block_twins();
     test_external_skip_clock_starts_at_first_skip();
     test_kinds_are_distinct_and_counted();

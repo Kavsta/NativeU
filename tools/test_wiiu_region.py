@@ -141,6 +141,15 @@ class RegionalVariantTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "title ID"):
             resolve(DR_LUIGI_US, Metadata("00050000ffffffff"))
 
+    def test_absent_title_config_is_no_candidate(self):
+        # Title configs come with their game data; a checkout without one still resolves the others.
+        missing = CONFIGS / "yoshi-eu-v16.toml.absent"
+        profiles = (missing, CONFIGS / "tphd-us-v81.toml")
+        selection = resolve(DR_LUIGI_US, Metadata(), profiles=profiles)
+        self.assertEqual(selection.profile, GENERIC)
+        tphd = CONFIGS / "tphd-us-v81.toml"
+        self.assertEqual(resolve(digest("tphd-us-v81.toml"), Metadata(), profiles=profiles).profile, tphd)
+
     def test_masks_and_language_defaults(self):
         for mask, region in ((None, 4), (0, 4), (1, 1), (2, 2), (3, 2),
                              (4, 4), (6, 4), (0xFFFFFFFF, 4)):

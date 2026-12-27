@@ -201,9 +201,19 @@ void lower(Program& prog, const std::vector<Instr>& vcode, uint32_t vcols, std::
 
 class Compiler {
 public:
+    explicit Compiler(bool poison = false) : poison_mode_(poison) {}
     Program run(std::string_view glsl);
 
 private:
+    // nxcull CompileOptions::poison_dead: a value whose statement the front end cannot read is
+    // "poison" (unknown); any operation on it is poison; a store of poison rejects the program.
+    static constexpr uint32_t kPoisonId = 0xFFFFFFFFu;
+    static Val poison() { return {true, kPoisonId}; }
+    static bool is_poison(Val v) { return v.scalar && v.id == kPoisonId; }
+    bool poison_line(std::string_view line, int& depth);
+    bool poison_lvalue(std::string_view lv);
+    bool poison_mode_{};
+    bool poisoned_store_{};
     Program prog_;
     std::vector<bool> scalar_const_;
     std::unordered_map<uint32_t, uint32_t> const_slot_;
@@ -242,7 +252,7 @@ private:
         return {true, slot};
     }
     bool is_const(Val v, uint32_t& bits) const {
-        if (!v.scalar || !scalar_const_[v.id]) return false;
+        if (!v.scalar || v.id >= scalar_const_.size() || !scalar_const_[v.id]) return false;
         bits = prog_.scalar_init[v.id];
         return true;
     }
@@ -253,6 +263,7 @@ private:
     static Operand opnd(Val v) { return {static_cast<uint16_t>(v.id), v.scalar}; }
     // CND select: a constant condition picks b or c at compile time (exact)
     Val select(Op op, Val a, Val b, Val c) {
+        if (is_poison(a) || is_poison(b) || is_poison(c)) return poison();
         uint32_t ka = 0;
         if (is_const(a, ka)) return eval(op, ka, 1, 0) ? b : c;
         if (a.scalar && b.scalar && c.scalar) {
@@ -266,6 +277,7 @@ private:
     }
     Val apply(Op op, Val a, Val b = {}) {
         const bool unary = op == Op::Neg || op == Op::Abs;
+        if (is_poison(a) || (!unary && is_poison(b))) return poison();
         uint32_t ka = 0, kb = 0;
         const bool ca = is_const(a, ka), cb = !unary && is_const(b, kb);
         if (ca && (unary || cb)) return konst(eval(op, ka, kb));
@@ -522,6 +534,7 @@ bool Compiler::statement(std::string_view line) {
             return false;
         auto v = atom(c);
         if (!v || !c.eat(");") || !c.end()) return false;
+        if (is_poison(*v)) poisoned_store_ = true;
         stores_[{b, off}] = *v;
         return true;
     }
@@ -659,9 +672,13 @@ Program Compiler::run(std::string_view glsl) {
             else --depth;
             continue;
         }
-        if (!statement(line)) return fail(line, "statement");
+        if (!statement(line)) {
+            if (!poison_mode_) return fail(line, "statement");
+            if (!poison_line(line, depth)) return fail(line, "statement (poison)");
+        }
     }
     if (phase != Done) return fail("", "main not closed");
+    if (poisoned_store_) return fail("", "store of an unread value (poison)");
     if (!saw_r0) return fail("", "no vertex-id line");
     if (stores_.empty()) return fail("", "no stream writes");
     if (prog_.scalar_init.size() > 0xFFFF || vcols_ > 0xFFFF) return fail("", "too large");
@@ -719,6 +736,92 @@ void generic(uint32_t* d, const Instr& ins, const uint32_t* cols, const uint32_t
 }  // namespace
 
 Program compile(std::string_view glsl) { return Compiler{}.run(glsl); }
+Program compile(std::string_view glsl, const CompileOptions& options) {
+    return Compiler{options.poison_dead}.run(glsl);
+}
+
+// nxcull: a line the front end cannot read. Accepted only when every location it can write is
+// found syntactically (each `lvalue = ` of the line); those become poison. Control flow that
+// could make later code conditional (exec mask writes, loops, breaks, returns) rejects.
+bool Compiler::poison_lvalue(std::string_view lv) {
+    const auto swz = [](std::string_view s, std::array<bool, 4>& m) {
+        if (s.empty() || s.size() > 4) return false;
+        for (char ch : s) {
+            const int k = ch == 'x' ? 0 : ch == 'y' ? 1 : ch == 'z' ? 2 : ch == 'w' ? 3 : -1;
+            if (k < 0) return false;
+            m[k] = true;
+        }
+        return true;
+    };
+    std::array<bool, 4> m{};
+    if (lv.substr(0, 2) == "R[") {
+        Cursor c{lv, 2};
+        uint32_t n = 0;
+        if (!c.number(n) || n >= 128 || !c.eat("]")) return false;
+        if (c.end()) m.fill(true);
+        else if (!c.eat(".") || !swz(lv.substr(c.p), m)) return false;
+        for (int k = 0; k < 4; ++k)
+            if (m[k]) r_[n][k] = poison();
+        return true;
+    }
+    const size_t dot = lv.find('.');
+    const std::string_view base = lv.substr(0, std::min(dot, lv.find('[')));
+    if (base == "PV" || base == "AR") {
+        if (lv.find('[') != std::string_view::npos) return false;
+        if (dot == std::string_view::npos) m.fill(true);
+        else if (!swz(lv.substr(dot + 1), m)) return false;
+        auto& v = base == "PV" ? pv_ : ar_;
+        for (int k = 0; k < 4; ++k)
+            if (m[k]) v[k] = poison();
+        return true;
+    }
+    if (base == "PS") {
+        if (lv != "PS") return false;
+        ps_ = poison();
+        return true;
+    }
+    Cursor c{base};
+    std::string_view name;
+    if (!c.ident(name) || !c.end()) return false;
+    if (name == "R" || name == "c" || name == "b" || name == "soOut" || name == "soIn" || name == "gid" ||
+        name.substr(0, 6) == "soBase" || inputs_.count(std::string(name)) != 0)
+        return false;
+    temps_[std::string(name)] = poison();
+    return true;
+}
+
+bool Compiler::poison_line(std::string_view line, int& depth) {
+    static constexpr std::string_view kNever[] = {
+        "execActive =", "execActive=", "execStack", "execStackIndex", "loopActive", "while", "break",
+        "continue", "for (", "for(", "return", "discard", "++", "--", "+=", "-=", "*=", "/=", "|=", "&=",
+        "^=", "%=", "<<=", ">>=", "soOut", "gl_",
+    };
+    for (auto k : kNever)
+        if (line.find(k) != std::string_view::npos) return false;
+    int opens = 0, closes = 0;
+    for (char ch : line) {
+        opens += ch == '{';
+        closes += ch == '}';
+    }
+    bool wrote = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] != '=') continue;
+        const char prev = i > 0 ? line[i - 1] : ' ';
+        const char next = i + 1 < line.size() ? line[i + 1] : ' ';
+        if (next == '=' || prev == '=' || prev == '!' || prev == '<' || prev == '>') continue;
+        size_t j = i;
+        while (j > 0 && line[j - 1] == ' ') --j;
+        size_t k = j;
+        while (k > 0 && (Cursor::ident_char(line[k - 1]) || line[k - 1] == '.' || line[k - 1] == '[' ||
+                         line[k - 1] == ']'))
+            --k;
+        if (k == j || !poison_lvalue(line.substr(k, j - k))) return false;
+        wrote = true;
+    }
+    if (!wrote && opens == 0 && closes == 0) return false;  // an effect we cannot name
+    depth += opens - closes;
+    return depth >= 0;
+}
 
 bool run(const Program& p, const Job& job, std::string* why) {
     const auto reject = [&](const char* text) {

@@ -26,6 +26,9 @@
 // Satisfies Lockable (lock / try_lock / unlock), so std::condition_variable_any works on it.
 // Header only and free of platform code: unit tested on the host (tests/gate_handoff_test.cpp).
 
+#include "runtime/nx_count.h"
+#include "runtime/thr_census.h"
+#include "runtime/fast_clock.h"  // nxcapdiet
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -64,6 +67,11 @@ inline Config config_from_env() {
     return c;
 }
 
+// nxsync28 NWIIU_GATE_SPIN_MAIN_US=<us> (1..2000, default 0 = off): spin of the calling thread before a gate
+// sleep, instead of Config::spin_ns. Set by the Cafe core 1 worker only; the GX2 lock ignores it.
+inline thread_local uint32_t t_gate_spin_ns = 0;
+inline uint32_t gate_spin_main_us() { return env_u32("NWIIU_GATE_SPIN_MAIN_US", 0, 0, 2000); }
+
 struct Stats {
     std::atomic<uint64_t> fast{};      // acquired on the first try
     std::atomic<uint64_t> spun{};      // acquired while spinning
@@ -77,8 +85,7 @@ struct Stats {
 };
 
 inline uint64_t mono_ns() {
-    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now().time_since_epoch()).count());
+    return fastclock::mono_ns();  // nxcapdiet NWIIU_NX_FAST_CLOCK (steady_clock when off)
 }
 
 class HandoffLock {
@@ -90,6 +97,7 @@ public:
     void set_config(Config c) { cfg_ = c; }
     const Config& config() const { return cfg_; }
     Stats& stats() { return stats_; }
+    void set_cause(thrcensus::Cause c) { cause_ = c; }  // nxsync28: blk: cause of a sleep on this lock
 
     bool try_lock() {
         if (handoff_wanted_.load(std::memory_order_relaxed)) return false;  // the starving waiter goes first
@@ -102,11 +110,20 @@ public:
             stats_.fast.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        if (spin()) {
+        const waitsite::TagScope tag(static_cast<uint8_t>(cause_ + 1));  // yoshiwaits: gate / gx2 site
+        bool got;
+        {
+            waitsite::SpinTimer spin_t(thrcensus::t_role, static_cast<uint8_t>(cause_ + 1));
+            got = spin();
+        }
+        if (got) {
             stats_.spun.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        block();
+        {
+            const thrcensus::Scope census(cause_);
+            block();
+        }
         return true;
     }
 
@@ -145,16 +162,21 @@ public:
     }
 
 private:
+    static bool counted(uint32_t turns, bool got) {  // nxcnt
+        cnt::add(cnt::k_spin_handoff, turns);
+        return got;
+    }
     bool spin() {
         const uint64_t t0 = mono_ns();
+        const uint32_t budget = t_gate_spin_ns != 0 && cause_ == thrcensus::kGate ? t_gate_spin_ns : cfg_.spin_ns;
         for (uint32_t turn = 1;; ++turn) {
 #if defined(__aarch64__)
             asm volatile("yield");
 #elif defined(__x86_64__)
             __builtin_ia32_pause();
 #endif
-            if (try_lock()) return true;
-            if ((turn & 31) == 0 && mono_ns() - t0 >= cfg_.spin_ns) return false;
+            if (try_lock()) return counted(turn, true);
+            if ((turn & 31) == 0 && mono_ns() - t0 >= budget) return counted(turn, false);
         }
     }
 
@@ -168,8 +190,8 @@ private:
             __builtin_ia32_pause();
 #endif
             if (!locked_.load(std::memory_order_relaxed) && !locked_.exchange(true, std::memory_order_acquire))
-                return true;
-            if ((turn & 31) == 0 && mono_ns() - t0 >= budget_ns) return false;
+                return counted(turn, true);
+            if ((turn & 31) == 0 && mono_ns() - t0 >= budget_ns) return counted(turn, false);
         }
     }
 
@@ -237,6 +259,7 @@ private:
 
     static constexpr uint64_t kNone = ~uint64_t{0};
     Config cfg_;
+    thrcensus::Cause cause_ = thrcensus::kGate;
     Stats stats_;
     std::atomic<bool> locked_{false};
     std::atomic<uint32_t> waiters_{0};

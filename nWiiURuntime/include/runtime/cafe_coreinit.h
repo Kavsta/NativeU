@@ -8,10 +8,13 @@
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
 #include "runtime/legacy_si.h"
+#include "runtime/mutex_thin.h"
+#include "runtime/round_skip.h"
 #include "runtime/task_wait.h"
 #include "runtime/suspend_wait.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -196,13 +199,34 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     uint64_t lenient_event_uses() const { return lenient_event_uses_; }
 
     uint32_t main_thread_address() const { return abi::kMainThread; }
-    uint64_t ticks() const { return ticks_; }
-    void advance_ticks(uint64_t delta) { ticks_ += delta; }
+    // nxmpexit: relaxed atomic access (same code on arm64 / x86-64): the MP task completion reads the clock without
+    // the gate (exit_fast.h); writers still advance it under the gate only.
+    uint64_t ticks() const { return std::atomic_ref<uint64_t>(const_cast<uint64_t&>(ticks_)).load(std::memory_order_relaxed); }
+    void advance_ticks(uint64_t delta) {
+        if (roundskip::on()) {  // yoshirounds: a skipped round books its slice without the gate
+            std::atomic_ref<uint64_t>(ticks_).fetch_add(delta, std::memory_order_relaxed);
+            return;
+        }
+        std::atomic_ref<uint64_t>(ticks_).store(ticks() + delta, std::memory_order_relaxed);
+    }
+    // yoshirounds NWIIU_NX_ROUND_SKIP (round_skip.h): bumped by arm_alarm; the alarm check tick is a lower bound of
+    // every armed alarm (take_due_alarms does nothing below it). Gate for the tick, any thread for the generation.
+    uint64_t alarm_gen() const { return alarm_gen_.load(std::memory_order_acquire); }
+    uint64_t alarm_check_tick() const { return alarm_check_tick_; }
     bool home_button_menu_enabled() const {
         return home_button_menu_enabled_;
     }
 
     friend struct CafeCoreinitTestAccess;
+
+    // nxmutex NWIIU_NX_MUTEX_THIN (runtime/mutex_thin.h): the fast path of one thin import, no gate held.
+    // True = handled (return through lr); false = nothing changed, call the gated handler.
+    bool thin_fast(uint8_t kind, CPUContext& cpu);
+    bool thin_enabled() const { return thin_ != nullptr; }
+    // Tests: the thin word of a mutex (mutexthin::kSlow when it has none).
+    uint64_t thin_word(uint32_t address) const;
+    // Gate held: publishes every claimed mutex (end of each gated mutex handler).
+    void thin_flush();
 
     // nustate (savestate.h): every coreinit object (heaps, sync objects,
     // alarms, OSTime base, dynload, exception callbacks).
@@ -475,6 +499,29 @@ private:
     std::map<uint32_t, UnitHeap> unit_heaps_;
 std::map<uint32_t, BlockHeap> block_heaps_;
     std::map<uint32_t, MutexState> mutexes_;
+    // nxmutex: thin words (null = word off); claimed = mutexes whose word has S set and whose MutexState is
+    // the truth (published again by thin_flush).
+    std::unique_ptr<mutexthin::Table> thin_;
+    std::vector<uint32_t> thin_claimed_;
+    struct ThinRegistration {
+        CafeCoreinit* self{};
+        ThinRegistration() = default;
+        ThinRegistration(const ThinRegistration&) = delete;
+        ThinRegistration& operator=(const ThinRegistration&) = delete;
+        ~ThinRegistration() {
+            if (self == nullptr) return;
+            CafeCoreinit* expected = self;
+            mutexthin::registry().active.compare_exchange_strong(expected, nullptr);
+            mutexthin::registry().live.fetch_sub(1);
+        }
+    } thin_registration_;
+    void thin_claim(uint32_t address, MutexState& state);
+    void thin_publish(uint32_t address, std::atomic<uint64_t>& word, const MutexState& state);
+    void thin_pin(uint32_t address);
+    bool thin_pinned(uint32_t address) const;
+    void thin_merge_park_log(uint32_t thread);
+    void thin_save_sync();
+    void thin_rebuild();
 std::map<uint32_t, FastMutexState> fast_mutexes_;
     std::map<uint32_t, MessageQueueState> message_queues_;
     struct ArmedAlarm {
@@ -486,6 +533,7 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
     // Lower bound only. Cancelling or postponing an alarm can cause one
     // early scan. next_alarm_tick() still returns the exact idle deadline.
     uint64_t alarm_check_tick_{UINT64_MAX};
+    std::atomic<uint64_t> alarm_gen_{0};  // yoshirounds (round_skip.h)
     // tphd-render NWIIU_SI_MODEL: legacy GameCube SI registers (interface 6)
     legacy_si::SiModel si_;
     void arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
@@ -511,7 +559,7 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     ExceptionCallbacks global_exception_callbacks_{};
     std::unordered_map<uint32_t, ExceptionCallbacks> thread_exception_callbacks_;
     uint16_t next_thread_id_{2};
-    uint64_t ticks_{};
+    alignas(8) uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
     bool event_lenient_{};
     bool event_poll_yield_{};
@@ -541,7 +589,18 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     void register_extra_handlers(CafeRuntime& runtime);
     // cafe_coreinit_mp.cpp: MP task queues (MPInitTaskQ, MPRunTasksFromTaskQ...).
     void register_mp_handlers(CafeRuntime& runtime);
+    // nxtimedpark mpq (timed_park.h): gated wake of waiters an ungated completion could not wake.
+    std::function<void()> mpq_drain_;
+
+public:
+    void mpq_drain() {
+        if (mpq_drain_) mpq_drain_();
+    }
+
+private:
     std::shared_ptr<void> mp_step_keepalive_;
+    // yoshigate NWIIU_NX_MP_UNGATED (mp_ungated.h): the MP fast handlers' closures (fast bindings hold raw pointers).
+    std::shared_ptr<void> mp_fast_keepalive_;
     // Data-import slots of the default-heap function pointers
     // (MEMAllocFromDefaultHeapEx, MEMFreeToDefaultHeap). A title may replace
     // them with its own allocator; coreinit-internal allocations then go

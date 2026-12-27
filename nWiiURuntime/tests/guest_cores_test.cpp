@@ -733,6 +733,24 @@ void test_thread_core_override() {
 }
 
 // nximport: name / entry rules, the merge with NWIIU_NX_WORKER_CORE.
+// maccores NWIIU_WORKER_THREAD: generic worker-thread word -> THREAD_CORE rule (Cafe core 0), parsed back by the rules
+void test_worker_thread_words() {
+    auto w = gc::worker_thread_words("14753fa8");
+    test::require(w.ok && w.thread_core == "14753FA8:0", "worker thread: address -> " + w.thread_core);
+    w = gc::worker_thread_words("@02C30E84");
+    test::require(w.ok && w.thread_core == "entry=02C30E84:0", "worker thread: entry");
+    w = gc::worker_thread_words("name=nw::snd::SoundThread");
+    test::require(w.ok && w.thread_core == "name=nw::snd::SoundThread:0", "worker thread: C++ name");
+    for (const char* bad : {"", "0", "zz", "123456789", "14753FA8:2", "@", "name=", "name=a,b"})
+        test::require(!gc::worker_thread_words(bad).ok, std::string{"worker thread malformed: "} + bad);
+    test::require(!gc::worker_thread_words(nullptr).ok, "worker thread: unset");
+    const auto rules = gc::parse_thread_core_rules(
+        gc::merge_thread_core("name=nw::snd::SoundThread:2", gc::worker_thread_words("14753FA8").thread_core).c_str());
+    test::require(rules.size() == 2 && gc::match_thread_core(rules, 0x14753FA8u, 0, nullptr) == 0,
+                  "worker thread rule merges into an existing THREAD_CORE and matches");
+    test::require(gc::merge_thread_core("14753FA8:2", "14753FA8:0") == "14753FA8:2", "existing rule wins");
+}
+
 void test_thread_core_rules() {
     const auto r = gc::parse_thread_core_rules(
         "14753FA8:0,name=nw::snd::SoundThread:2,entry=02C30E84:1,bad,name=:1,entry=zz:1,name=x:3,0:1,name=a,b:1");
@@ -834,6 +852,7 @@ int main(int argc, char** argv) {
     test_host_notify();
     test_thread_core_parse();
     test_thread_core_rules();
+    test_worker_thread_words();
     test_core_map();
     test_reservation_stress();
     test_mutex_counter();

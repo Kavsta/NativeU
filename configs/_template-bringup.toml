@@ -1,0 +1,47 @@
+# Template for a new Wii U title bring-up: copy this file to configs/<title>.toml, then fill in the
+# placeholders. It starts from the built-in `bringup-fast` profile (both NativeU speed sets, the generic
+# correctness / pacing rows validated on more than one title, async shader builds), so a new title is
+# measured at speed from the first run. See docs/bringup.md "Start from the bringup-fast template".
+#
+#   cp configs/_template-bringup.toml configs/<title>.toml
+#   NWIIU_PROFILE=<title>-fast NWIIU_TITLE_CONFIG=configs/<title>.toml ...
+#
+# No game data, keys or saves belong here. Game-specific behaviour is a profile row in this file or a
+# runtime switch, never hard-coded in the runtime. Drop or override any inherited row that misbehaves
+# (a row of the title section wins; `NWIIU_X=0` in the environment wins over both).
+project_name  = "TITLE NAME"
+target_prefix = "title"
+
+[target]
+# product_code = "WUP-?-????"
+# title_id     = "0005000?????????"
+# sha256       = "<executable sha256>"
+
+[hle_hooks]
+# Only verified guest-address mappings for native replacements.
+
+[generator]
+# Chained code flavour (WWHD, TPHD, Color Splash, Yoshi): guarded block-to-block tail calls, per-block
+# pc/instruction accounting, one-global lean chain guard. Used with NWIIU_NATIVE_CHAIN=2 +
+# NWIIU_BLOCK_CHAIN=1 (both in nativeu-fast); on a plain runner they act as the plain output.
+chain_blocks     = true
+batch_accounting = true
+lean_guard       = true
+
+# Shipped pipeline list (tools: docs/games/bringup-shader-list.md). Keep it commented until the first
+# harvest; the list switches (SHADER_LIST, SHADER_OPT_CACHE, prewarm) are already in the template and are
+# no-ops without a list.
+# [shader_list]
+# list       = "configs/<title>/<title>.nwpl"
+# signatures = "configs/<title>/<title>.nwsg"
+# gates      = "raster,formats"
+
+# Pad: the stick-emulation hold bits and the lock-free pad thread are runtime defaults
+# (NWIIU_STICK_EMU, NWIIU_PAD_THREAD) once the nu/pad PR (computerguy526/NativeU#4) is in the line;
+# no profile rows are needed. TODO: nothing to add here after that PR lands.
+
+# The title section: the template rows and nothing else yet. Add the title's own rows below the base
+# (rows that are only needed by this game, for example a pad route, a region fix, a saved-state switch),
+# one comment per row saying what it fixed and in which run it was measured.
+[env_profile.template]
+base = "bringup-fast"

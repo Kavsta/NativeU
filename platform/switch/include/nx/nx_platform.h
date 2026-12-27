@@ -6,11 +6,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace nwii::nx {
 
 // Log line to svcOutputDebugString (Ryujinx log), stdout and sdmc:/nxport/<name>_log.txt once log_open ran.
 void log(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+// nxdrawfast NWIIU_NX_MEMBENCH (nx_membench.cpp): deko3d small-copy bench before the guest; true = end the launch.
+bool membench_run_from_env();
 void log_open(const char* path);
 void log_close();
 // nxperf: also print every log line to stderr (set when stdout/stderr are an nxlink socket: `nxlink -s`).
@@ -29,6 +32,7 @@ void boot_markf(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 int load_env_file(const char* path);
 // Lines read from sdmc:/switch/nxport-<slug>/env.txt by the priority-101 constructor (-1 = no file).
 int early_env_lines();
+const char* profile_line();  // nxpicker: the chosen profile and its sha, "" without one
 
 enum class WindowMode : int {
     none = 0,     // no window: memory.cpp uses its page-table store from the libnx heap
@@ -50,6 +54,11 @@ struct WindowStats {
     uint64_t backing_reserved{};
     bool on_touch{};
     uint64_t granule{};  // nxwindow: commit granule bytes
+    // nxfaultheap: commit policy hybrid; host-only ranges (memory_commit.h): their size and the committed granule
+    // bytes that overlap them (granules straddling a range edge count whole).
+    bool hybrid{};
+    uint64_t host_only_bytes{};
+    uint64_t host_only_committed{};
 };
 
 // Policy for the next window reservation (NWIIU_NX_WINDOW=none|lazy|eager, read by mmap()).
@@ -67,6 +76,10 @@ struct HeapInfo {
     uint64_t arena{}, uordblks{}, fordblks{};
 };
 HeapInfo heap_info();
+// nxfmcover: the last value any heap_info() walk produced (never walks; zeros before the first walk). For the render
+// thread's fmalloc: line: hw55 profile, the line's own mallinfo() was the render thread's __malloc_update_mallinfo
+// (1-3 ms/f average = one long heap walk under the malloc lock every 300 swaps).
+HeapInfo heap_info_cached();
 
 // nxm4: track live operator-new blocks >= 64 KiB by call site (NWIIU_NX_ALLOCTRACK=1) and log the top sites.
 void alloc_track_enable();
@@ -76,12 +89,34 @@ void alloc_track_enable();
 bool install_thread_roles();
 // nxcore3 (NWIIU_NX_PLAN=c3bg applied): background threads (profiler) go to core 3.
 bool plan_c3bg_active();
+// nxcore3nsp: the probe said core 3 may be used (bit in the process mask AND svcSetThreadCoreMask accepted it).
+bool core3_usable();
+// nxabwifi: change a LIVE word (nx/ab_proto.h kLiveWords) at run time; false + why when refused / failed.
+bool live_set_word(const char* key, const char* value, char* why, size_t n);
+// nxabwifi: NWIIU_NX_ABSRV=1 debug server (src/nx_absrv.cpp); absrv_note_present from the present path.
+void absrv_start();
+void absrv_stop();
+void absrv_note_present(uint64_t tick);
+// nxnetdbg NWIIU_NX_NETDBG=1 (nx/netdbg.h, src/nx_absrv.cpp; implies the server): netdbg_push mirrors one log line into
+// the lock-free ring (one relaxed load when off); netdbg_set_memory hands the server the runtime::GuestMemory for
+// read-only PEEK / WATCH (nullptr before the Machine goes); netdbg_word = the word is on.
+void netdbg_push(const char* line);
+// nxlive49 SHOT: the server wants a picture (one relaxed load); the present loop hands the RGBA read-back over.
+bool netdbg_shot_wanted();
+void netdbg_shot_put(std::vector<uint8_t>&& rgba, uint32_t w, uint32_t h);
+void netdbg_set_memory(const void* guest_memory);
+bool netdbg_word();
+// nxnetdbg: true when [p, p+n) is outside the guest window or every window granule it touches is committed already
+// (lock-free; never commits, so a debug read cannot fault memory in).
+bool window_resident(const void* p, uint64_t n);
 // nxbest3: the role/core/mask/priority table (logged at the first swap and at swap 300), the guest's priority step
 // after the first swap (NWIIU_NX_GUEST_PRIO, nx/thread_plan.h), and the handles the profiler samples.
 void log_thread_table(const char* when);
 void promote_guest_after_first_swap();
 uint32_t guest_thread_handle();
 uint32_t render_thread_handle();
+uint32_t c0_thread_handle();  // nxc0prof: Cafe core 0 worker (0 = cooperative / not started)
+uint32_t audio_thread_handle();  // nxbench: the audio pump (0 = audio off)
 // nxproxy: Switch SD-card cost model (NWIIU_NX_SD_MODEL=census|1, nx/sd_model.h, nx_sd_model.cpp). install() wraps the
 // sdmc devoptab (from ctor101, right after env.txt); report() logs the per-thread-role census (every 300 swaps, at exit).
 void sd_model_install();

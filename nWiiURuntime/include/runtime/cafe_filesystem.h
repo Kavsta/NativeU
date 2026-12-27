@@ -56,9 +56,14 @@ public:
     using AsyncPost = std::function<bool(uint32_t queue, uint32_t message,
                                          uint32_t pc)>;
     void set_async_post(AsyncPost post) { async_post_ = std::move(post); }
+    // FS*Async with a callback and no ioMsgQueue: the callback runs as a guest
+    // callback(client, block, status, context) (Cemu coreinit_FS.cpp).
     using AsyncCallback = std::function<void(uint32_t function, uint32_t client,
-                                              uint32_t block, uint32_t status, uint32_t context)>;
-    void set_async_callback(AsyncCallback callback) { async_callback_ = std::move(callback); }
+                                             uint32_t block, uint32_t status,
+                                             uint32_t context)>;
+    void set_async_callback(AsyncCallback callback) {
+        async_callback_ = std::move(callback);
+    }
     // Guest layout of the FSAsyncResult kept inside the caller's FSCmdBlock.
     static constexpr uint32_t kAsyncResultOffset = 0x900;
     static constexpr uint32_t kAsyncResultSize = 0x30;

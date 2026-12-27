@@ -250,6 +250,7 @@ Result run_once(bool word_on, uint32_t iters) {
 
 int main(int argc, char** argv) {
     g_mode = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 1;
+    g2::set_offgate_override(0);  // nxgx2cap: End/Copy keep their kGx2 kind here, whatever the env says
     const bool handoff = argc > 2 && std::strcmp(argv[2], "handoff") == 0;
     g_sleep = argc > 3 && std::strcmp(argv[3], "sleep") == 0;
     if (g_sleep) {

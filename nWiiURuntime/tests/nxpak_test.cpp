@@ -1,4 +1,5 @@
 // nxpak (single-file shader set): synthetic data only.
+#include "runtime/dksh_info.h"
 #include "runtime/msl_convert.h"
 #include "runtime/nxpak.h"
 #include "runtime/zcache.h"
@@ -202,6 +203,148 @@ void test_symlinked_stage_keys() {
     fs::remove_all(root);
 }
 
+// A minimal DKSH: header at 0, one program header inside the control section asking `scratch` bytes per warp.
+std::vector<uint8_t> fake_dksh(uint32_t scratch) {
+    std::vector<uint8_t> f(512, 0);
+    const uint32_t hdr[6] = {0x48534B44u, 24, 256, 256, 32, 1};  // magic, header_sz, control_sz, code_sz, programs_off, n
+    std::memcpy(f.data(), hdr, sizeof hdr);
+    std::memcpy(f.data() + 32 + 20, &scratch, 4);
+    return f;
+}
+
+void test_dksh_scratch() {
+    const auto f = fake_dksh(6656);
+    const auto i = dksh::parse(f.data(), f.size());
+    test::require(i.ok && i.scratch == 6656 && i.code_size == 256, "parse scratch");
+    test::require(!dksh::parse(f.data(), 10).ok, "short DKSH refused");
+    test::require(dksh::queue_scratch_bytes(0) == 0x2000, "pack without the meta entry: safe floor");
+    test::require(dksh::queue_scratch_bytes(100) == 2048, "never below the deko3d default");
+    test::require(dksh::queue_scratch_bytes(6656) == 6656, "pack max");
+    test::require(dksh::queue_scratch_bytes(3000) == 3072, "rounded to 0x200");
+    test::require(dksh::queue_scratch_bytes(0xffffffffu) == 0x10000, "garbage capped");
+
+    const auto base = fresh_dir("scratch");
+    write_raw(base / "dksh_fc" / "a.frag.dksh", fake_dksh(2560));
+    write_raw(base / "dksh_fc" / "b.vert.dksh", fake_dksh(6656));
+    write_raw(base / "dksh_fc" / "c.vert.dksh", fake_dksh(0));
+    const auto out = base / "p.nxpak";
+    test::require(nxpak::pack_dirs(base, {"dksh_fc"}, out, {}).ok, "pack dksh");
+    auto rd = nxpak::Reader::open(out);
+    test::require(rd != nullptr && nxpak::pack_scratch(*rd) == 6656, "pack records the max scratch request");
+    test::require(nxpak::verify_pack(out) == 0, "meta entry verifies");
+    // no DKSH -> no meta entry
+    write_raw(base / "shcache_fc" / "x.nwtr", blob(64, 1, false));
+    test::require(nxpak::pack_dirs(base, {"shcache_fc"}, out, {}).ok, "pack cache only");
+    rd = nxpak::Reader::open(out);
+    test::require(rd != nullptr && rd->count() == 1 && nxpak::pack_scratch(*rd) == 0, "no DKSH, no meta");
+    // nxrswview: nx_dksh_build --rsw-fold leaves a marker; the pack records meta/rsw_fold instead of it
+    test::require(rd != nullptr && !nxpak::pack_rsw_fold(*rd), "no marker, no rsw_fold record");
+    write_raw(base / "dksh_fc" / nxpak::kRswFoldMarker, blob(1, 1, false));
+    test::require(nxpak::pack_dirs(base, {"dksh_fc"}, out, {}).ok, "pack with the fold marker");
+    rd = nxpak::Reader::open(out);
+    test::require(rd != nullptr && nxpak::pack_rsw_fold(*rd), "meta/rsw_fold recorded");
+    test::require(rd != nullptr && !rd->find(std::string("dksh_fc/") + nxpak::kRswFoldMarker), "marker not packed");
+    fs::remove_all(base);
+}
+
+// nxpredgate: every pred_table.tsv under the packed dirs becomes ONE entry meta/pred_table (lines merged, sorted,
+// duplicates once); the per-dir files are not packed under their own names.
+void test_pred_table_meta() {
+    const auto base = fresh_dir("predtab");
+    const std::string a = "00000000000000aa\t0\t4168\ti\tge\t00000002\tpred1_0\n";
+    const std::string b = "00000000000000bb\t0\t4304\tf\teq\t3f800000\tpred2_0\n";
+    write_raw(base / "dksh_fc" / "a.frag.dksh", fake_dksh(0));
+    const std::string ba = b + a;
+    write_raw(base / "dksh_fc" / "pred_table.tsv", std::vector<uint8_t>(ba.begin(), ba.end()));
+    write_raw(base / "dksh_spv" / "pred_table.tsv", std::vector<uint8_t>(a.begin(), a.end()));
+    const auto out = base / "p.nxpak";
+    test::require(nxpak::pack_dirs(base, {"dksh_fc", "dksh_spv"}, out, {}).ok, "pack with tables");
+    auto rd = nxpak::Reader::open(out);
+    test::require(rd != nullptr, "open");
+    test::require(rd->find("dksh_fc/pred_table.tsv") == nullptr && rd->find("dksh_spv/pred_table.tsv") == nullptr,
+                  "per-dir tables not packed");
+    test::require(nxpak::pack_text(*rd, nxpak::kPredTableKey) == a + b, "merged, sorted, once");
+    test::require(nxpak::verify_pack(out) == 0, "verifies");
+    // the variant list merges the same way, into its own entry
+    const std::string va = "00000000000000aa\t10\n";
+    write_raw(base / "dksh_fc" / "pred_variants.tsv", std::vector<uint8_t>(va.begin(), va.end()));
+    write_raw(base / "dksh_spv" / "pred_variants.tsv", std::vector<uint8_t>(va.begin(), va.end()));
+    test::require(nxpak::pack_dirs(base, {"dksh_fc", "dksh_spv"}, out, {}).ok, "pack with variants");
+    rd = nxpak::Reader::open(out);
+    test::require(rd && nxpak::pack_text(*rd, nxpak::kPredVariantsKey) == va &&
+                      nxpak::pack_text(*rd, nxpak::kPredTableKey) == a + b && !rd->find("dksh_fc/pred_variants.tsv"),
+                  "variants merged");
+    fs::remove(base / "dksh_fc" / "pred_variants.tsv");
+    fs::remove(base / "dksh_spv" / "pred_variants.tsv");
+    // no table file -> no entry, empty text
+    fs::remove(base / "dksh_fc" / "pred_table.tsv");
+    fs::remove(base / "dksh_spv" / "pred_table.tsv");
+    test::require(nxpak::pack_dirs(base, {"dksh_fc"}, out, {}).ok, "pack without");
+    rd = nxpak::Reader::open(out);
+    test::require(rd && rd->find(nxpak::kPredTableKey) == nullptr && nxpak::pack_text(*rd, nxpak::kPredTableKey).empty(),
+                  "no table, no entry");
+    fs::remove_all(base);
+}
+
+// nxhwalpha: alpha_hw.tsv -> meta/alpha_hw; a pack with the record is refused without NWIIU_NX_HW_ALPHA.
+void test_alpha_hw_record() {
+    const auto base = fresh_dir("alphahw");
+    write_raw(base / "dksh_fc" / "a.frag.dksh", fake_dksh(0));
+    const std::string t1 = "# alpha_hw 1\n0123456789abcdef\t80\t0\n", t2 = "fedcba9876543210\t96\t1";
+    write_raw(base / "dksh_fc" / "alpha_hw.tsv", {t1.begin(), t1.end()});
+    write_raw(base / "spv" / "alpha_hw.tsv", {t2.begin(), t2.end()});
+    const auto hw = base / "hw.nxpak";
+    test::require(nxpak::pack_dirs(base, {"dksh_fc", "spv"}, hw, {}).ok, "pack with alpha_hw.tsv");
+    auto rd = nxpak::Reader::open(hw);
+    test::require(rd != nullptr, "open hw pack");
+    test::require(rd->find(nxpak::kAlphaHwKey) != nullptr, "meta/alpha_hw present");
+    test::require(rd->find("dksh_fc/alpha_hw.tsv") == nullptr && rd->find("spv/alpha_hw.tsv") == nullptr,
+                  "the tsv files themselves are not packed");
+    test::require(nxpak::pack_alpha_hw(*rd) == t1 + t2 + "\n", "both files merged, newline-terminated");
+    test::require(nxpak::verify_pack(hw) == 0, "verifies");
+    // default pack (no record)
+    fs::remove(base / "dksh_fc" / "alpha_hw.tsv");
+    fs::remove_all(base / "spv");
+    const auto def = base / "shaders.nxpak";
+    test::require(nxpak::pack_dirs(base, {"dksh_fc"}, def, {}).ok, "pack default");
+    rd = nxpak::Reader::open(def);
+    test::require(rd && rd->find(nxpak::kAlphaHwKey) == nullptr && nxpak::pack_alpha_hw(*rd).empty(), "no record");
+    // word parse
+    test::require(!nxpak::hw_alpha_word_on(nullptr) && !nxpak::hw_alpha_word_on("0") &&
+                      !nxpak::hw_alpha_word_on("2") && nxpak::hw_alpha_word_on("1") &&
+                      nxpak::hw_alpha_word_on("verify"),
+                  "word values");
+    std::string note;
+    auto r = nxpak::open_checked(hw, def, "1", &note);
+    test::require(r && r->find(nxpak::kAlphaHwKey) && note.empty(), "word on: the alpha-hw pack is used");
+    r = nxpak::open_checked(hw, def, nullptr, &note);
+    test::require(r && r->find(nxpak::kAlphaHwKey) == nullptr && r->file_size() == fs::file_size(def),
+                  "word off: refused, default pack loaded");
+    test::require(note.find("refused") != std::string::npos, "refusal note");
+    note.clear();
+    r = nxpak::open_checked(def, def, nullptr, &note);
+    test::require(r && note.empty(), "a pack without the record is never refused");
+    note.clear();
+    r = nxpak::open_checked(hw, hw, "0", &note);
+    test::require(!r && !note.empty(), "the record in the default pack itself: no pack (loose files)");
+    // prof11: an override that does not open falls back to the default pack
+    note.clear();
+    r = nxpak::open_checked(base / "absent.nxpak", def, nullptr, &note);
+    test::require(r && r->file_size() == fs::file_size(def) && note.find("missing") != std::string::npos,
+                  "missing override: default pack");
+    const auto cut = base / "cut.nxpak";
+    fs::copy_file(def, cut);
+    fs::resize_file(cut, fs::file_size(cut) - 1);
+    note.clear();
+    r = nxpak::open_checked(cut, def, "1", &note);
+    test::require(r && r->file_size() == fs::file_size(def) && !note.empty(), "truncated override: default pack");
+    note.clear();
+    r = nxpak::open_checked(base / "absent.nxpak", hw, nullptr, &note);
+    test::require(!r && note.find("no usable default") != std::string::npos,
+                  "missing override never loads an alpha-hw default without the word");
+    fs::remove_all(base);
+}
+
 }  // namespace
 
 // nxprewarm: descriptor reads (NWIIU_NX_PAK_FDREAD=1) return the same bytes as stdio reads, also from several threads
@@ -250,8 +393,271 @@ void test_fdread_concurrent() {
     }
 }
 
+// sopack: pack_layers copies layer entries verbatim (renamed by prefix), later layers / dirs replace same keys, and the
+// meta records merge (scratch max, table lines union, alpha_hw concatenation, rsw_fold).
+void test_layers() {
+    const auto base = fresh_dir("layers");
+    // layer A: two DKSH (scratch 2560), a cache file, a pred table, the rsw marker
+    write_raw(base / "a" / "dksh_fc" / "x.frag.dksh", fake_dksh(2560));
+    write_raw(base / "a" / "dksh_fc" / "y.vert.dksh", fake_dksh(512));
+    write_raw(base / "a" / "shcache_fc" / "tr" / "k.nwtr", blob(9000, 7, true));
+    const std::string ta = "00000000000000aa\t0\t1\ti\tge\t0\tp\n";
+    write_raw(base / "a" / "dksh_fc" / "pred_table.tsv", {ta.begin(), ta.end()});
+    write_raw(base / "a" / "dksh_fc" / nxpak::kRswFoldMarker, blob(1, 1, false));
+    const auto pa = base / "a.nxpak";
+    nxpak::PackOptions o;
+    o.level = 3;
+    test::require(nxpak::pack_dirs(base / "a", {"dksh_fc", "shcache_fc"}, pa, o).ok, "layer A packed");
+    // layer B: replaces y (scratch 6656), adds an alpha_hw record and a spv
+    write_raw(base / "b" / "dksh_fc" / "y.vert.dksh", fake_dksh(6656));
+    const std::string hb = "0123456789abcdef\t80\t0\n";
+    write_raw(base / "b" / "dksh_fc" / "alpha_hw.tsv", {hb.begin(), hb.end()});
+    write_raw(base / "b" / "spv" / "s.spv", blob(300, 8, false));
+    const auto pb = base / "b.nxpak";
+    test::require(nxpak::pack_dirs(base / "b", {"dksh_fc", "spv"}, pb, o).ok, "layer B packed");
+    // dirs: a new spv and a replacement of the cache file
+    const auto newtr = blob(100, 9, false);
+    write_raw(base / "d" / "spv" / "t.spv", blob(200, 10, false));
+    write_raw(base / "d" / "shcache_cg" / "tr" / "k.nwtr", newtr);
+    const auto out = base / "out.nxpak";
+    const std::vector<nxpak::Layer> layers{{pa, {{"dksh_fc/", "dksh_cg/"}, {"shcache_fc/", "shcache_cg/"}}},
+                                           {pb, {{"dksh_fc/", "dksh_cg/"}}}};
+    const auto r = nxpak::pack_layers(layers, base / "d", {"spv", "shcache_cg"}, out, o);
+    test::require(r.ok, "layered pack ok");
+    auto rd = nxpak::Reader::open(out);
+    test::require(rd != nullptr && nxpak::verify_pack(out) == 0, "layered pack verifies");
+    auto ra = nxpak::Reader::open(pa), rb = nxpak::Reader::open(pb);
+    const auto same = [&](const nxpak::Reader& src, const char* from, const char* to) {
+        const auto* e = src.find(from);
+        const auto* f = rd->find(to);
+        std::vector<uint8_t> x, y;
+        return e && f && e->method == f->method && e->hash == f->hash && e->stored_len == f->stored_len &&
+               src.read_stored(*e, x) && rd->read_stored(*f, y) && x == y;
+    };
+    test::require(same(*ra, "dksh_fc/x.frag.dksh", "dksh_cg/x.frag.dksh"), "layer entry copied verbatim, renamed");
+    test::require(same(*rb, "dksh_fc/y.vert.dksh", "dksh_cg/y.vert.dksh"), "later layer replaces the same key");
+    test::require(same(*rb, "spv/s.spv", "spv/s.spv"), "unrenamed layer key kept");
+    std::vector<uint8_t> got;
+    test::require(rd->read(*rd->find("shcache_cg/tr/k.nwtr"), got, true) && got == newtr, "dir file replaces layer entry");
+    test::require(rd->find("spv/t.spv") != nullptr, "dir file added");
+    test::require(rd->find("dksh_fc/x.frag.dksh") == nullptr && rd->find("shcache_fc/tr/k.nwtr") == nullptr,
+                  "old prefixes gone");
+    test::require(nxpak::pack_scratch(*rd) == 6656, "scratch = max of the layers");
+    test::require(nxpak::pack_text(*rd, nxpak::kPredTableKey) == ta, "pred table carried");
+    test::require(nxpak::pack_text(*rd, nxpak::kAlphaHwKey) == hb, "alpha_hw carried");
+    test::require(nxpak::pack_rsw_fold(*rd), "rsw_fold carried");
+    test::require(rd->count() == 9, "entries: 2 dksh + tr + 2 spv + scratch + pred + alpha + rsw");
+    // no layers == pack_dirs (byte-identical output)
+    const auto o1 = base / "o1.nxpak", o2 = base / "o2.nxpak";
+    test::require(nxpak::pack_dirs(base / "a", {"dksh_fc"}, o1, o).ok &&
+                      nxpak::pack_layers({}, base / "a", {"dksh_fc"}, o2, o).ok && slurp(o1) == slurp(o2),
+                  "pack_layers without layers is pack_dirs");
+    // drops: a layer's prefix left out (meta records still merge)
+    const std::vector<nxpak::Layer> dl{{pa, {}, {"shcache_fc/"}}};
+    test::require(nxpak::pack_layers(dl, base / "d", {"spv"}, o2, o).ok, "pack with a drop");
+    rd = nxpak::Reader::open(o2);
+    test::require(rd && rd->find("shcache_fc/tr/k.nwtr") == nullptr && rd->find("dksh_fc/x.frag.dksh") != nullptr &&
+                      nxpak::pack_scratch(*rd) == 2560,
+                  "dropped prefix absent, rest kept");
+    test::require(!nxpak::pack_layers({{base / "missing.nxpak", {}}}, base / "d", {"spv"}, o2, o).ok,
+                  "missing layer refused");
+    fs::remove_all(base);
+}
+
+// relsize: identical blobs stored once; method 2 (zstd with a pack dictionary), lazy dictionary load, damage handling,
+// layers over a dictionary pack.
+void test_dedupe_and_dicts() {
+    const auto base = fresh_dir("dict");
+    // 30 cache entries = one shared incompressible 20 KB body with a few entry-specific bytes: plain zstd gains nothing,
+    // a dictionary holding the body shrinks each to a few hundred bytes
+    const auto body = blob(20000, 42, false);
+    std::map<std::string, std::vector<uint8_t>> files;
+    for (int i = 0; i < 30; ++i) {
+        auto v = body;
+        for (int j = 0; j < 40; ++j) v[size_t(i * 131 + j * 487) % v.size()] ^= uint8_t(i + j + 1);
+        char name[64];
+        std::snprintf(name, sizeof name, "shcache_fc/tr/%02d.nwtr", i);
+        files[name] = v;
+    }
+    const auto same_dksh = blob(6000, 50, true);
+    files["dksh_fc/a.frag.dksh"] = same_dksh;
+    files["dksh_fc/b.frag.dksh"] = same_dksh;
+    files["dksh_fc/c.frag.dksh"] = same_dksh;
+    files["dksh_fc/d.vert.dksh"] = blob(3000, 51, true);
+    files["shcache_fc/src/x.nwsrc"] = blob(500, 52, true);
+    for (const auto& [k, v] : files) write_raw(base / "in" / k, v);
+    nxpak::PackOptions plain;
+    plain.level = 3;
+    plain.dedupe = false;
+    const auto p_plain = base / "plain.nxpak", p_dedupe = base / "dedupe.nxpak", p_dict = base / "dict.nxpak";
+    const auto r0 = nxpak::pack_dirs(base / "in", {"dksh_fc", "shcache_fc"}, p_plain, plain);
+    test::require(r0.ok && r0.dedup_entries == 0 && r0.dict_entries == 0, "plain pack");
+    // dedupe only: still a version-1 pack, two of the three equal DKSH share the first one's blob
+    nxpak::PackOptions dd = plain;
+    dd.dedupe = true;
+    const auto r1 = nxpak::pack_dirs(base / "in", {"dksh_fc", "shcache_fc"}, p_dedupe, dd);
+    test::require(r1.ok && r1.dedup_entries == 2 && r1.file_bytes < r0.file_bytes, "dedupe: 2 entries share a blob");
+    {
+        auto rd = nxpak::Reader::open(p_dedupe);
+        test::require(rd && rd->version() == nxpak::kVersion, "dedupe-only pack keeps header version 1");
+        const auto* a = rd->find("dksh_fc/a.frag.dksh");
+        const auto* b = rd->find("dksh_fc/b.frag.dksh");
+        const auto* c = rd->find("dksh_fc/c.frag.dksh");
+        test::require(a && b && c && a->off == b->off && b->off == c->off && a->stored_len == c->stored_len, "shared offset");
+        test::require(rd->find("dksh_fc/d.vert.dksh")->off != a->off, "different blob, different offset");
+        for (const auto& [k, v] : files) {
+            std::vector<uint8_t> got;
+            test::require(rd->read(*rd->find(k), got, true) && got == v, "dedupe bytes: " + k);
+        }
+        test::require(nxpak::verify_pack(p_dedupe) == 0, "dedupe pack verifies");
+    }
+    // dictionary for shcache_fc/*.nwtr
+    nxpak::PackOptions od = dd;
+    od.dicts.push_back({"shcache_fc/", ".nwtr", body});
+    const auto r2 = nxpak::pack_dirs(base / "in", {"dksh_fc", "shcache_fc"}, p_dict, od);
+    test::require(r2.ok && r2.dict_entries == 30 && r2.dict_bytes == body.size(), "30 dictionary entries");
+    test::require(r2.file_bytes * 4 < r1.file_bytes, "dictionary pack is several times smaller");
+    {
+        auto rd = nxpak::Reader::open(p_dict);
+        test::require(rd && rd->version() == nxpak::kVersionDict, "dictionary pack has header version 2");
+        test::require(rd->find("meta/zdict/1") != nullptr && rd->count() == files.size() + 1, "the dictionary is one more entry");
+        test::require(rd->stats().dicts_loaded == 0, "dictionary not loaded at open");
+        std::vector<uint8_t> got;
+        test::require(rd->read(*rd->find("dksh_fc/d.vert.dksh"), got, true) && rd->stats().dicts_loaded == 0,
+                      "a plain entry does not load the dictionary");
+        const auto* e = rd->find("shcache_fc/tr/07.nwtr");
+        test::require(e && e->method == nxpak::kZstdDict && e->dict == 1 && e->stored_len < 2000, "method 2 entry");
+        test::require(rd->read(*e, got, true) && got == files["shcache_fc/tr/07.nwtr"], "dictionary entry bytes");
+        test::require(rd->stats().dicts_loaded == 1 && rd->stats().dict_bytes == body.size() && rd->stats().dict_decodes == 1,
+                      "dictionary loaded on first use");
+        std::vector<uint8_t> part(9);
+        test::require(rd->read_range(*e, 100, 9, part.data()) &&
+                          std::memcmp(part.data(), files["shcache_fc/tr/07.nwtr"].data() + 100, 9) == 0,
+                      "range read of a dictionary entry");
+        test::require(!nxpak::Reader::is_raw(*e), "dictionary entry is not raw");
+        test::require(rd->find("shcache_fc/src/x.nwsrc")->method != nxpak::kZstdDict, "other suffix: no dictionary");
+        // concurrent lookups
+        std::vector<std::thread> pool;
+        std::atomic<int> bad{0};
+        for (int t = 0; t < 4; ++t)
+            pool.emplace_back([&, t] {
+                std::vector<uint8_t> g;
+                for (int i = 0; i < 60; ++i) {
+                    char name[64];
+                    std::snprintf(name, sizeof name, "shcache_fc/tr/%02d.nwtr", (i * 7 + t) % 30);
+                    const auto* x = rd->find(name);
+                    if (!x || !rd->read(*x, g, true) || g != files[name]) ++bad;
+                }
+            });
+        for (auto& t : pool) t.join();
+        test::require(bad == 0 && rd->stats().dicts_loaded == 1, "concurrent dictionary lookups, one load");
+        test::require(nxpak::verify_pack(p_dict) == 0, "dictionary pack verifies");
+        const auto dest = base / "unp";
+        test::require(nxpak::unpack_to(p_dict, dest) == int64_t(rd->count()), "unpack");
+        for (const auto& [k, v] : files) test::require(slurp(dest / k) == v, "unpacked equal: " + k);
+    }
+    // damage: one dictionary entry's stored bytes -> only that lookup fails
+    {
+        auto rd = nxpak::Reader::open(p_dict);
+        const auto e = *rd->find("shcache_fc/tr/11.nwtr");
+        const auto dz = *rd->find("meta/zdict/1");
+        rd.reset();
+        auto bytes = slurp(p_dict);
+        auto hit = bytes;
+        hit[size_t(e.off + e.stored_len / 2)] ^= 0x33;
+        write_raw(base / "hit.nxpak", hit);
+        auto rh = nxpak::Reader::open(base / "hit.nxpak");
+        std::vector<uint8_t> got;
+        test::require(rh && !rh->read(*rh->find("shcache_fc/tr/11.nwtr"), got, true) && got.empty(), "damaged entry fails");
+        test::require(rh->read(*rh->find("shcache_fc/tr/12.nwtr"), got, true) && got == files["shcache_fc/tr/12.nwtr"],
+                      "its neighbour reads");
+        test::require(nxpak::verify_pack(base / "hit.nxpak") == 1, "verify counts the damaged entry");
+        // damaged dictionary: every dictionary entry fails (hash check on the dictionary), plain entries still read
+        auto hd = bytes;
+        hd[size_t(dz.off + dz.stored_len / 2)] ^= 0x33;
+        write_raw(base / "hd.nxpak", hd);
+        auto rdd = nxpak::Reader::open(base / "hd.nxpak");
+        test::require(rdd && !rdd->read(*rdd->find("shcache_fc/tr/03.nwtr"), got, true), "entry of a damaged dictionary fails");
+        test::require(!rdd->read(*rdd->find("shcache_fc/tr/04.nwtr"), got, true), "and the next one (no retry storm)");
+        test::require(rdd->read(*rdd->find("dksh_fc/a.frag.dksh"), got, true) && got == same_dksh, "plain entries unaffected");
+        test::require(nxpak::verify_pack(base / "hd.nxpak") == 31, "verify: 30 entries + the dictionary itself");
+        // index rules: method 2 under header version 1, dictionary id 0, unknown method 3
+        const size_t idx = nxpak::kHeaderBytes;
+        size_t at = 0;
+        for (size_t i = 0; i < files.size() + 1; ++i)
+            if (bytes[idx + i * nxpak::kIndexEntryBytes + 6] == nxpak::kZstdDict) { at = idx + i * nxpak::kIndexEntryBytes; break; }
+        test::require(at != 0, "found a method-2 index entry");
+        auto v1 = bytes;
+        v1[8] = 1;
+        write_raw(base / "v1.nxpak", v1);
+        test::require(nxpak::Reader::open(base / "v1.nxpak") == nullptr, "method 2 under version 1 refused");
+        auto id0 = bytes;
+        id0[at + 7] = 0;
+        write_raw(base / "id0.nxpak", id0);
+        test::require(nxpak::Reader::open(base / "id0.nxpak") == nullptr, "dictionary id 0 refused");
+        auto m3 = bytes;
+        m3[at + 6] = 3;
+        write_raw(base / "m3.nxpak", m3);
+        test::require(nxpak::Reader::open(base / "m3.nxpak") == nullptr, "unknown method refused");
+        auto v3 = bytes;
+        v3[8] = 3;
+        write_raw(base / "v3.nxpak", v3);
+        test::require(nxpak::Reader::open(base / "v3.nxpak") == nullptr, "unknown version refused");
+        auto nod = bytes;  // dictionary id that the pack does not hold
+        nod[at + 7] = 9;
+        write_raw(base / "nod.nxpak", nod);
+        auto rn = nxpak::Reader::open(base / "nod.nxpak");
+        test::require(rn != nullptr, "pack with a dangling dictionary id opens");
+        bool failed = false;
+        for (size_t i = 0; i < rn->count(); ++i)
+            if (rn->entry(i).dict == 9) failed = !rn->read(rn->entry(i), got, true);
+        test::require(failed, "its lookup fails");
+    }
+    // layers over a dictionary pack: entries are re-encoded (the dictionary stays behind), content equal
+    {
+        nxpak::PackOptions o2;
+        o2.level = 3;
+        const auto out = base / "layered.nxpak";
+        write_raw(base / "extra" / "spv" / "n.spv", blob(400, 60, true));
+        const auto r = nxpak::pack_layers({{p_dict, {{"shcache_fc/", "shcache_cg/"}}}}, base / "extra", {"spv"}, out, o2);
+        test::require(r.ok && r.dict_entries == 0, "layered pack without dictionaries");
+        auto rd = nxpak::Reader::open(out);
+        test::require(rd && rd->version() == nxpak::kVersion && rd->find("meta/zdict/1") == nullptr, "layer dictionary not copied");
+        std::vector<uint8_t> got;
+        for (const auto& [k, v] : files) {
+            std::string key = k;
+            if (key.rfind("shcache_fc/", 0) == 0) key = "shcache_cg/" + key.substr(11);
+            const auto* e = rd->find(key);
+            test::require(e && e->method != nxpak::kZstdDict && rd->read(*e, got, true) && got == v, "layered bytes: " + key);
+        }
+        test::require(rd->find("spv/n.spv") != nullptr, "dir file added");
+        // recode_layers + a new dictionary: the plain layer entries become dictionary entries
+        nxpak::PackOptions o3 = o2;
+        o3.recode_layers = true;
+        o3.dicts.push_back({"shcache_cg/", ".nwtr", body});
+        const auto out3 = base / "recoded.nxpak";
+        const auto r3 = nxpak::pack_layers({{out, {}}}, base / "extra", {}, out3, o3);
+        test::require(r3.ok && r3.dict_entries == 30 && r3.file_bytes * 3 < r.file_bytes, "recoded with a dictionary");
+        test::require(nxpak::verify_pack(out3) == 0, "recoded pack verifies");
+        // without recode_layers the plain entries are copied verbatim even when a dictionary matches
+        o3.recode_layers = false;
+        const auto r4 = nxpak::pack_layers({{out, {}}}, base / "extra", {}, base / "kept.nxpak", o3);
+        test::require(r4.ok && r4.dict_entries == 0, "verbatim layer copy without recode_layers");
+    }
+    // reserved prefix
+    write_raw(base / "res" / "meta" / "zdict" / "1", blob(10, 1, true));
+    nxpak::PackOptions o4;
+    test::require(!nxpak::pack_dirs(base / "res", {"meta"}, base / "res.nxpak", o4).ok, "meta/zdict/ from a dir refused");
+    fs::remove_all(base);
+}
+
 int main() {
+    test_dedupe_and_dicts();
+    test_layers();
+    test_alpha_hw_record();
+    test_dksh_scratch();
     test_fdread_concurrent();
+    test_pred_table_meta();
     test_xxh64_vectors();
     test_pack_both_methods();
     test_aligned_raw();

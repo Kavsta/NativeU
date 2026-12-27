@@ -3,6 +3,7 @@
 //   NWIIU_NX_CPU_MHZ=<MHz>   run the CPU at this official rate for the whole session (clkrst, pcv before 8.0.0);
 //                           the rate is restored at exit and re-applied when the system changes it (dock/undock).
 //                           Accepted: the stock rates 1020, 1224, 1326, 1428, 1581, 1683, 1785 (no overclock).
+//   NWIIU_NX_CPU_TEST_MHZ=<MHz>  test only (nx/cpu_test_clock.h): wins over NWIIU_NX_CPU_MHZ, logs the read-back.
 //   NWIIU_NX_BOOST_LOAD=1    the console's own "boost mode" (appletSetCpuBoostMode FastLoad: CPU 1785 MHz, GPU at
 //                           its minimum) while the title boots: shader prewarm + the guest's start, until the GPU
 //                           has drawn kBoostDrawsOff draws in total (the first real pictures); then normal mode.

@@ -147,6 +147,23 @@ inline RectI scale_scissor_f(RectI r, uint32_t up, uint32_t down) {
     return {x0, y0, x1 - x0, y1 - y0};
 }
 
+// Point resample sw x sh -> dw x dh (any ratio, e.g. 3/4). Used for guest-size
+// uploads into, and guest-size readbacks from, a downscaled target.
+inline std::vector<uint8_t> resample_nearest(const uint8_t* src, uint32_t sw, uint32_t sh,
+                                             uint32_t dw, uint32_t dh, uint32_t bpt) {
+    std::vector<uint8_t> out(static_cast<size_t>(dw) * dh * bpt);
+    for (uint32_t y = 0; y < dh; ++y) {
+        const uint8_t* row =
+            src + static_cast<size_t>(static_cast<uint64_t>(y) * sh / dh) * sw * bpt;
+        uint8_t* dst = out.data() + static_cast<size_t>(y) * dw * bpt;
+        for (uint32_t x = 0; x < dw; ++x) {
+            std::memcpy(dst + static_cast<size_t>(x) * bpt,
+                        row + static_cast<size_t>(static_cast<uint64_t>(x) * sw / dw) * bpt, bpt);
+        }
+    }
+    return out;
+}
+
 // Keep the top-left w x h texels of a wider image (row pitch src_w texels).
 inline std::vector<uint8_t> crop_rows(const std::vector<uint8_t>& src, uint32_t src_w,
                                       uint32_t w, uint32_t h, uint32_t bpt) {

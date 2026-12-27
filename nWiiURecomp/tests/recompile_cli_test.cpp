@@ -21,7 +21,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] "
+    "[--[no-]lean-guard] [--[no-]fast-guard] [--[no-]indirect-chain] [--[no-]lean-pc] [--[no-]lean-pc2] [--[no-]bail-miss] [--[no-]psq-gqr0] [--pinned-args] [--fault-access] [--leaf-blocks] [--lean-chain] [--so-static] [--reloc-static] [--fpr-local] [--bswap-elide] [--direct-imports] [--multiword-pairs] "
     "[--tar <file|->] [--interpreter-only] "
     "[--only-functions <pcs.txt> [--extend-profile <counts.txt> <blocks>]] [--extra-roots <seeds.txt>] "
     "[--[no-]hot-layout] [--hot-order <pcs.txt>] [--hot-tiers] "
@@ -343,6 +343,82 @@ int main() {
             temp.path() / "fault-bad");
         test::require(fa_bad_code != 0,
                       "--fault-access without --pinned-args is refused: " + fa_bad_out);
+        // nxleafblk --leaf-blocks (needs --fault-access) / --lean-chain (needs --pinned-args): reported only when on.
+        const auto [lb_code, lb_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--lean-chain"},
+            temp.path() / "leaf");
+        test::require(lb_code == 0 &&
+                          lb_out.find("fault-access=on leaf-blocks=on lean-chain=on\n") != std::string::npos &&
+                          fa_out.find("leaf-blocks") == std::string::npos &&
+                          fa_out.find("lean-chain") == std::string::npos,
+                      "--leaf-blocks / --lean-chain reported: " + lb_out);
+        const auto [lb_bad_code, lb_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--leaf-blocks"},
+            temp.path() / "leaf-bad");
+        test::require(lb_bad_code != 0,
+                      "--leaf-blocks without --fault-access is refused: " + lb_bad_out);
+        const auto [lc_bad_code, lc_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--lean-chain"},
+            temp.path() / "lean-bad");
+        test::require(lc_bad_code != 0,
+                      "--lean-chain without --pinned-args is refused: " + lc_bad_out);
+        // nxleafblk --so-static / --reloc-static: reported only when on.
+        const auto [ss_code, ss_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--pinned-args", "--so-static", "--reloc-static"},
+            temp.path() / "so-static");
+        test::require(ss_code == 0 && ss_out.find("pinned-args=on so-static=on reloc-static=on\n") != std::string::npos &&
+                          lb_out.find("so-static") == std::string::npos,
+                      "--so-static / --reloc-static reported: " + ss_out);
+        // nxfpr --fpr-local (needs --leaf-blocks): reported only when on.
+        const auto [fl_code, fl_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--fpr-local"},
+            temp.path() / "fpr-local");
+        test::require(fl_code == 0 && fl_out.find("leaf-blocks=on fpr-local=on\n") != std::string::npos &&
+                          lb_out.find("fpr-local") == std::string::npos,
+                      "--fpr-local reported: " + fl_out);
+        const auto [fl_bad_code, fl_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--fpr-local"},
+            temp.path() / "fpr-local-bad");
+        test::require(fl_bad_code != 0, "--fpr-local without --leaf-blocks is refused: " + fl_bad_out);
+        // nxbswap --bswap-elide (needs --leaf-blocks): reported only when on.
+        const auto [bs_code, bs_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard",
+             "--pinned-args", "--fault-access", "--leaf-blocks", "--fpr-local", "--bswap-elide"},
+            temp.path() / "bswap-elide");
+        test::require(bs_code == 0 && bs_out.find("fpr-local=on bswap-elide=on\n") != std::string::npos &&
+                          fl_out.find("bswap-elide") == std::string::npos,
+                      "--bswap-elide reported: " + bs_out);
+        const auto [bs_bad_code, bs_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--pinned-args", "--fault-access", "--bswap-elide"},
+            temp.path() / "bswap-elide-bad");
+        test::require(bs_bad_code != 0, "--bswap-elide without --leaf-blocks is refused: " + bs_bad_out);
+        // nximport --direct-imports (needs --pinned-args): reported with the site count; off = same bytes.
+        const auto [di_code, di_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--pinned-args", "--direct-imports"},
+            temp.path() / "dimport");
+        test::require(di_code == 0 && di_out.find("pinned-args=on direct-imports=") != std::string::npos &&
+                          di_out.find(" sites\n") != std::string::npos &&
+                          ss_out.find("direct-imports") == std::string::npos,
+                      "--direct-imports reported: " + di_out);
+        const auto [di_bad_code, di_bad_out] = run(
+            fixture_profile,
+            {"--chain-blocks", "--batch-accounting", "--lean-guard", "--direct-imports"},
+            temp.path() / "dimport-bad");
+        test::require(di_bad_code != 0,
+                      "--direct-imports without --pinned-args is refused: " + di_bad_out);
         nwiiu::analyzer::GameConfig lean_profile = chained_profile;
         lean_profile.generator_lean_guard = true;
         const auto [lp_code, lp_out] =

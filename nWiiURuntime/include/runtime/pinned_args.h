@@ -105,8 +105,9 @@
     nwii::runtime::CPUContext&, uint8_t*, uint8_t*, int64_t, uint32_t,       \
         uint32_t, uint32_t, uint32_t, uint32_t
 // Tail-call arguments of a pinned-form block (`cpu` / `memory` are the views).
+// (nxfpr: pass_real() = real; the FPR-local view writes its FPRs back first.)
 #define NWII_PIN_PASS                                                         \
-    cpu.real, memory.attr, memory.base, cpu.budget, cpu.gpr.pin[0],          \
+    cpu.pass_real(), memory.attr, memory.base, cpu.budget, cpu.gpr.pin[0],          \
         cpu.gpr.pin[1], cpu.gpr.pin[2], cpu.gpr.pin[3], cpu.gpr.pin[4]
 // Tail-call arguments of a fallback-form block (`cpu` is the real context).
 #define NWII_PIN_RELOAD                                                       \
@@ -196,7 +197,7 @@ NWII_PIN_ALWAYS_INLINE BlockPointer indirect_target(const runtime::CPUContext& r
     const auto* const* directory =
         static_cast<const ChainSlot* const*>(real.chain_pages);
     const uint32_t pc = real.pc;
-    if (directory == nullptr || !g_table_pinned || (pc & 3) != 0 || (budget & 1))
+    if (directory == nullptr || !__atomic_load_n(&g_table_pinned, __ATOMIC_RELAXED) || (pc & 3) != 0 || (budget & 1))
         return nullptr;
     const ChainSlot* page = directory[pc >> 16];
     if (page == nullptr) return nullptr;
@@ -210,6 +211,44 @@ NWII_PIN_ALWAYS_INLINE BlockPointer indirect_target(const runtime::CPUContext& r
     (void)budget;
     return nullptr;
 #endif
+}
+
+// nxleafblk --lean-chain: the indirect exit with fewer tests. The executor
+// publishes cpu.chain_pinned (= chain_pages exactly when the table holds
+// pinned bodies), so there is no g_table_pinned test; every directory entry
+// points at a page (absent pages at one shared empty page, executor.cpp), so
+// there is no null-page test; and the patch bracket does not stop the tail:
+// inside it (budget bit 0 and the target range overlapping [lo, hi]) the
+// block returns and the executor makes the exact patch test, as everywhere.
+// Same decision as indirect_target otherwise.
+NWII_PIN_ALWAYS_INLINE BlockPointer indirect_lean(const runtime::CPUContext& real, int64_t budget) {
+#if NWII_CAN_CHAIN
+    const auto* const* directory = static_cast<const ChainSlot* const*>(real.chain_pinned);
+    const uint32_t pc = real.pc;
+    if (directory == nullptr || (pc & 3) != 0) return nullptr;
+    const ChainSlot& slot = directory[pc >> 16][(pc & 0xFFFFu) >> 2];
+    const int64_t need = static_cast<int64_t>(slot.instruction_count) * 2;
+    if (slot.block == nullptr || budget < need) return nullptr;
+    if ((budget & 1) != 0 && !(static_cast<uint64_t>(pc) + slot.instruction_count * 4 <= g_chain_gate.lo ||
+                               pc > g_chain_gate.hi)) [[unlikely]]
+        return nullptr;
+    return reinterpret_cast<BlockPointer>(slot.block);
+#else
+    (void)real;
+    (void)budget;
+    return nullptr;
+#endif
+}
+
+// nxleafblk --lean-chain: chain_ok without the out-of-line patch search. A
+// target range inside the patch bracket is not chained at all (the block
+// returns, the executor dispatches it with its exact patch test), so the edge
+// has no call and a block needs no frame for it.
+NWII_PIN_ALWAYS_INLINE bool chain_lean(int64_t budget, uint32_t target, uint32_t instructions) {
+    if (budget < static_cast<int64_t>(instructions) * 2) return false;
+    if (!(budget & 1)) [[likely]] return true;
+    return static_cast<uint64_t>(target) + static_cast<uint64_t>(instructions) * 4 <= g_chain_gate.lo ||
+           target > g_chain_gate.hi;
 }
 
 // chain_ok_lean on the pinned budget (already reduced by the finished block).
@@ -265,6 +304,22 @@ void slow_write64(uint32_t address, uint64_t value, uint32_t pc);
 // context and the memory object. The block (or the last block of its chain)
 // has flushed everything when this returns or throws.
 void enter(BlockPointer block, runtime::CPUContext& cpu, GuestMemory& memory);
+
+// nxleafblk --leaf-blocks: true once an image with leaf blocks was activated
+// (fault::activate sees the nwii_leafx section). Every entry into a pinned
+// body (enter, the executor's call_pinned) then goes through leaf_call, which
+// arms cpu.leaf_jmp for nwii_leaf_bail (runtime/leaf_access.h) and returns
+// normally after a bail (pc / count at the bailed instruction, native_bail).
+extern bool g_leaf_entry;
+void leaf_call(BlockPointer block, runtime::CPUContext& cpu, uint8_t* attr);
+
+// nximport --direct-imports (runtime/direct_import.h): the tail of a pinned
+// block whose exit is an import, entered with cpu.pc = the import and a budget
+// of at least one instruction (budget >= 2). Flushes like flush_exit; while
+// cpu.import_direct is armed it runs the import in place
+// (Executor::direct_import) and goes on at lr through indirect_lean, else (or
+// when the import ends the chain) it returns to the executor.
+NWII_PIN_CC void import_entry(NWII_PIN_TYPES);
 
 // View of the guest memory over the pinned table. Same tests as the fast
 // branch of GuestMemory::readN / writeN.
@@ -342,6 +397,27 @@ public:
             return;
         }
         slow_write64(address, value, pc);
+    }
+    // nxmainrt --multiword-pairs (pin::store2 / load2 below): the words at address and address + 4 in one 8-byte
+    // access when both lie in one fast page; otherwise the two 4-byte accesses in order (same slow paths, faults,
+    // fault pc and address as two write32 / read32).
+    NWII_PIN_ALWAYS_INLINE void write32x2(uint32_t address, uint32_t hi, uint32_t lo, uint32_t pc) {
+        if (fast(address, kFastWrite, 8)) [[likely]] {
+            const uint64_t raw = NWII_BSWAP64((uint64_t{hi} << 32) | lo);
+            std::memcpy(base + address, &raw, sizeof raw);
+            return;
+        }
+        write32(address, hi, pc);
+        write32(address + 4u, lo, pc);
+    }
+    NWII_PIN_ALWAYS_INLINE uint64_t read32x2(uint32_t address, uint32_t pc) const {
+        if (fast(address, kFastRead, 8)) [[likely]] {
+            uint64_t raw;
+            std::memcpy(&raw, base + address, sizeof raw);
+            return NWII_BSWAP64(raw);
+        }
+        const uint64_t hi = read32(address, pc);
+        return (hi << 32) | read32(address + 4u, pc);
     }
     // nxpsq0 (--psq-gqr0): the access-wide fast test of psq_l_gqr0 / psq_st_gqr0 (the in-page form of
     // GuestMemory::fast_span_ok: the view has no span bits). True = read64/write64 above take their fast arm.
@@ -445,6 +521,8 @@ struct CPUContextView {
         for (size_t slot = 0; slot < kPins; ++slot)
             store_gpr(real, slot, gpr.pin[slot]);
     }
+    // Tail-call argument (NWII_PIN_PASS): nothing else lives in locals here.
+    NWII_PIN_ALWAYS_INLINE runtime::CPUContext& pass_real() const { return real; }
     // In the block's fault handler: the body has not reduced the budget yet.
     NWII_PIN_ALWAYS_INLINE void flush_fault() const {
         flush_gprs();
@@ -482,4 +560,27 @@ using namespace ::nwii::runtime;
 #pragma pop_macro("inline")
 #undef NWII_PPC_INL_REINCLUDE
 } // namespace ppc
+
+// nxmainrt --multiword-pairs (nwiiu-recompile, pinned_codegen.h multiword): pinned lmw / stmw move two registers
+// per access. A view with write32x2 / read32x2 (GuestMemoryView above, the unchecked fault and leaf views) does one
+// 8-byte access on its fast path; any other memory type gets the two 4-byte accesses of the per-register form, so
+// the result never differs from it: the high word is the register at the lower address (big-endian guest).
+template <class M>
+NWII_PIN_ALWAYS_INLINE void store2(M& memory, uint32_t address, uint32_t hi, uint32_t lo, uint32_t pc) {
+    if constexpr (requires { memory.write32x2(address, hi, lo, pc); }) {
+        memory.write32x2(address, hi, lo, pc);
+    } else {
+        memory.write32(address, hi, pc);
+        memory.write32(address + 4u, lo, pc);
+    }
+}
+template <class M>
+NWII_PIN_ALWAYS_INLINE uint64_t load2(M& memory, uint32_t address, uint32_t pc) {
+    if constexpr (requires { memory.read32x2(address, pc); }) {
+        return memory.read32x2(address, pc);
+    } else {
+        const uint64_t hi = memory.read32(address, pc);
+        return (hi << 32) | memory.read32(address + 4u, pc);
+    }
+}
 } // namespace nwii::runtime::pin

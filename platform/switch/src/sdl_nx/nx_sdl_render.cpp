@@ -1,11 +1,16 @@
 // nxm2: SDL_Renderer on Horizon = CPU RGBA8 canvases (nx/soft_canvas.h) + the deko3d presenter. NativeU uses
 // SDL_Renderer only for the per-swap 2D composite (scan picture, loading card, overlays), a handful of calls
 // per frame; the guest's GX2 draws go through SDL_GPU (nx_sdl_gpu.cpp).
+#include "nx/selfbench_nx.h"
 #include "nx/nx_platform.h"
 #include "nx/nx_present.h"
+#include "nx/overlay_text.h"
 #include "nx/splash.h"
+#include "runtime/boot_image_title.h"
+#include "runtime/title_config.h"
 #include "nx/spinner_tick.h"
 #include "nx/scan_defer.h"
+#include "nx/badge_patch.h"
 #include "nx/sdl_nx.h"
 #include "nx/draw_trial.h"
 #include "nx/dk_count.h"
@@ -23,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -64,6 +70,10 @@ struct SDL_Renderer {
     SDL_GPUDevice* gpu_dev{nullptr};
     nwii::nx::scandefer::Defer defer;
     uint64_t readbacks{0};
+    // plantfix NWIIU_NX_BADGE_PATCH (badge_patch.h): small window draws over a pending scan go here instead of
+    // forcing the readback; presented as a patch after the GPU image.
+    nwii::nx::badgepatch::Patch patch;
+    uint64_t patch_draws{0}, patch_presents{0}, patch_fallbacks{0};
 };
 
 namespace {
@@ -77,7 +87,7 @@ uint64_t sp_now() {
 }
 struct SplashCtl {
     bool on{false}, synthetic_last{false}, proof{false};
-    std::string path{"/switch/nxport-yoshi/splash.img"};
+    std::string path{nwii::nx::title::splash_file()};  // pmcsb31: per title (Yoshi unchanged)
     sp::Pick pick;
     sp::Show show;
     sp::Stall stall;
@@ -148,13 +158,34 @@ void gpu_to_cpu(SDL_Renderer* r, NxTexture* x) {
 }
 
 // Materialise a pending (deferred) scan copy onto the window before anything else reads or partly writes it.
+// plantfix: a badge patch drawn over that scan is merged on top (the picture the patch present would show).
 void flush_scan(SDL_Renderer* r) {
     nwii::nx::scandefer::Pending p;
-    if (!r || !r->defer.take(p)) return;
-    auto* x = static_cast<NxTexture*>(const_cast<void*>(p.tex));
-    gpu_to_cpu(r, x);
-    flush_clear(r);
-    soft::draw_texture(r->window, x->image, p.s, p.d, p.linear, p.mod, p.mode, soft::Clip{0, 0, r->window.w, r->window.h});
+    if (!r) return;
+    if (r->defer.take(p)) {
+        auto* x = static_cast<NxTexture*>(const_cast<void*>(p.tex));
+        gpu_to_cpu(r, x);
+        flush_clear(r);
+        soft::draw_texture(r->window, x->image, p.s, p.d, p.linear, p.mod, p.mode,
+                           soft::Clip{0, 0, r->window.w, r->window.h});
+    }
+    if (r->patch.active()) r->patch.merge_into(r->window);
+}
+
+bool badge_patch_on() {
+    static const bool on = nwii::nx::badgepatch::enabled_from_env(std::getenv("NWIIU_NX_BADGE_PATCH"));
+    return on;
+}
+
+// plantfix: true = draw this window op into the patch canvas (a scan is pending and the op stays small).
+bool to_patch(SDL_Renderer* r, const nwii::nx::badgepatch::Box& b) {
+    if (!badge_patch_on() || !r->gpu_dev || r->target != nullptr || !r->defer.pending()) return false;
+    if (r->patch.admit(r->window.w, r->window.h, b)) {
+        ++r->patch_draws;
+        return true;
+    }
+    ++r->patch_fallbacks;
+    return false;
 }
 
 soft::Clip clip_of(SDL_Renderer* r) {
@@ -226,8 +257,21 @@ std::vector<NxPresentSample> nx_sdl_take_samples() {
 
 // ---- nxsplash device side (all under g_present_mutex; queue work under nx_gpu_lock when the device is shared) ----
 namespace {
+// bootimg early: standalone presenter that already shows the boot picture (nx_boot_image_early), until the renderer's
+// splash needs its own presenter (adopted when not shared, destroyed when it must share the SDL_GPU device).
+std::unique_ptr<nwii::nx::Presenter> g_early_presenter;
+const uint64_t g_proc_t0 = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+bool g_early_have_picture{false}, g_early_done{false};
 void sp_ensure_presenter(SDL_Renderer* r) {
     if (r->presenter) return;
+    switch (nwii::runtime::bootimg::presenter_handoff(g_early_presenter != nullptr, r->gpu_dev != nullptr)) {
+        case nwii::runtime::bootimg::HandoffAction::Adopt: r->presenter = std::move(g_early_presenter); return;
+        case nwii::runtime::bootimg::HandoffAction::DestroyThenCreate:
+            nwii::nx::log("nxsplash: early presenter replaced by the shared-device presenter (picture re-presented by the next splash tick)");
+            g_early_presenter.reset();
+            break;
+        case nwii::runtime::bootimg::HandoffAction::Create: break;
+    }
     if (r->gpu_dev) {
         void *dk_dev = nullptr, *dk_queue = nullptr;
         nx_gpu_native(r->gpu_dev, &dk_dev, &dk_queue);
@@ -263,6 +307,12 @@ struct SpBackend {
     bool try_lock() { return g_present_mutex.try_lock(); }
     void unlock() { g_present_mutex.unlock(); }
     bool want_frame() {
+        // nxcard: the runtime's own card (shader compile card, boot loading card) is on screen and moving: no splash
+        // picture and no stall spinner over it (it animates itself)
+        if (sp::card_owns_screen(nwii::runtime::loadblock::runtime_card_ms().load(std::memory_order_relaxed), now)) {
+            g_sp.stall.reset(now);
+            return false;
+        }
         if (!g_sp.stall.tick(now, g_sp.show.holding())) return false;
         if (!r->presenter) {  // boot splash before the first game present: make it once (no game GPU work yet)
             if (shared()) nx_gpu_lock();
@@ -305,9 +355,36 @@ struct SpBackend {
         sp_proof(splash ? "boot_spinner" : "stall_spinner", g_sp.work.data());
     }
 };
+// bootimg (NWIIU_BOOT_IMAGE, default on): the title's own meta/bootTvTex.tga becomes the splash picture, shown from
+// the first tick (before any game frame) instead of the captured splash.img; a missing/bad file keeps the old behaviour.
+// Host tick thread only; the swap-in takes the present mutex (sp_present reads g_sp.image under it).
+int g_bootimg_state{0};  // 0 = title not mounted yet (retry), 2 = in use, 3 = off / none
+void sp_boot_image_poll(uint64_t now) {
+    if (!nwii::runtime::bootimg::late_poll_should_load(g_early_have_picture, g_bootimg_state)) return;
+    if (!nwii::runtime::bootimg::enabled(std::getenv("NWIIU_BOOT_IMAGE"))) { g_bootimg_state = 3; return; }
+    const auto root = nwii::runtime::titlecfg::title_root();
+    const char* file = std::getenv("NWIIU_BOOT_IMAGE_FILE");
+    if (root.empty() && (file == nullptr || file[0] == '\0')) return;
+    nwii::runtime::bootimg::Image im;
+    if (!nwii::runtime::bootimg::load_title(root, im, file, std::getenv("NWIIU_WUA_TITLE")) || !im.valid()) {
+        nwii::nx::log("nxsplash: BOOT-IMAGE none (root=%s)", root.string().c_str());
+        g_bootimg_state = 3;
+        return;
+    }
+    std::vector<uint8_t> px = nwii::runtime::bootimg::letterbox_rgba(im, 1280, 720);
+    {
+        std::lock_guard<std::mutex> lk(g_present_mutex);
+        g_sp.image = std::move(px);
+        g_sp.pick.done = true;  // nothing to capture: the picture is the title's own
+        if (g_sp.show.phase == sp::Phase::off || g_sp.show.phase == sp::Phase::hold) g_sp.show.begin(now);
+    }
+    g_bootimg_state = 2;
+    nwii::nx::log("nxsplash: BOOT-IMAGE loaded %ux%u (boot picture is the splash)", im.w, im.h);
+}
 nwii::nx::spin::State g_spin;
 uint64_t g_spin_logged{0};
 void sp_tick(SDL_Renderer* r) {
+    sp_boot_image_poll(sp_now());
     SpBackend b{r, sp_now()};
     nwii::nx::spin::tick(g_spin, b);
     const uint64_t skips = g_spin.skip_lock + g_spin.skip_inflight + g_spin.skip_held;
@@ -327,8 +404,11 @@ void sp_init(SDL_Renderer* r) {
     // scripted rig runs (EXIT_SWAP>0 / pad script / fake HID) never see the splash (BENCH alone is passive logging);
     // once per process (a second renderer must not start a second tick thread over the running one = std::terminate)
     if (!sp::should_start(g_sp.on || g_sp.th.joinable(), std::getenv("NWIIU_SPLASH"),
-                          nwii::nx::splash::scripted_run([](const char* k) { return static_cast<const char*>(std::getenv(k)); })))
+                          nwii::nx::splash::scripted_run([](const char* k) { return static_cast<const char*>(std::getenv(k)); }))) {
+        std::lock_guard<std::mutex> lk(g_present_mutex);
+        g_early_presenter.reset();  // never leave a standalone swapchain behind when the splash stays off
         return;
+    }
     if (const char* f = std::getenv("NWIIU_SPLASH_FILE")) g_sp.path = f;
     if (const char* v = std::getenv("NWIIU_SPLASH_SWAP")) g_sp.pick.exact_swap = std::strtoull(v, nullptr, 10);
     if (const char* v = std::getenv("NWIIU_SPLASH_AFTER")) g_sp.pick.after = std::strtoull(v, nullptr, 10);
@@ -337,8 +417,13 @@ void sp_init(SDL_Renderer* r) {
     g_sp.on = true;
     g_sp.stall.reset(now);
     const bool recapture = env_is("NWIIU_SPLASH_RECAPTURE", "1");
-    const bool have = !recapture && sp::load_file(g_sp.path.c_str(), g_sp.image);
+    const bool have = !recapture && !g_early_have_picture && sp::load_file(g_sp.path.c_str(), g_sp.image);
     if (have) {
+        g_sp.pick.done = true;
+        g_sp.show.begin(now);
+    }
+    if (g_early_have_picture) {  // bootimg early: the picture is already on screen (nx_boot_image_early); keep holding it
+        g_bootimg_state = 2;
         g_sp.pick.done = true;
         g_sp.show.begin(now);
     }
@@ -359,6 +444,12 @@ void sp_init(SDL_Renderer* r) {
 bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     const uint64_t now = sp_now(), guest = g_guest_swaps.load(std::memory_order_relaxed);
     const uint64_t n = guest;  // splash swap numbers are guest swaps (runtime cards are not game frames)
+    if (sp::card_owns_screen(nwii::runtime::loadblock::runtime_card_ms().load(std::memory_order_relaxed), now)) {
+        // nxcard: a runtime card frame (the splash used to replace it with the picture: no card on boot)
+        g_sp.stall.on_present(now, false);
+        g_sp.synthetic_last = false;
+        return false;
+    }
     const bool card = nwii::runtime::loadblock::card_in_frame_flag().load(std::memory_order_relaxed);
     const bool want_pick = !g_sp.pick.done && guest > 0 &&
                            (g_sp.pick.exact_swap > 0 ? n >= g_sp.pick.exact_swap : n > g_sp.pick.after);
@@ -410,6 +501,36 @@ bool sp_present(SDL_Renderer* r, const void* pending, const void* gpu_image) {
     return false;
 }
 }  // namespace
+
+// bootimg early (bounce49b): called from the title thread as soon as the title root is known, before the RPX read, the
+// Machine and the renderer. Decodes the picture, makes a standalone presenter, presents it, logs the time. The splash
+// (sp_init, later) keeps it on screen and hands the presenter over. No-op for scripted runs / NWIIU_BOOT_IMAGE=0 / no file.
+void nx_boot_image_early(const std::filesystem::path& title_root) {
+    namespace bi = nwii::runtime::bootimg;
+    const bool wanted = sp::should_start(false, std::getenv("NWIIU_SPLASH"),
+                                         nwii::nx::splash::scripted_run([](const char* k) { return static_cast<const char*>(std::getenv(k)); }));
+    if (!bi::early_should_run(wanted, std::getenv("NWIIU_BOOT_IMAGE"), g_early_done)) return;
+    g_early_done = true;
+    const auto ms = [] { return static_cast<long long>(sp_now() - g_proc_t0); };
+    const long long t0 = ms();
+    bi::Image im;
+    if (!bi::load_title(title_root, im, std::getenv("NWIIU_BOOT_IMAGE_FILE"), std::getenv("NWIIU_WUA_TITLE")) || !im.valid()) {
+        nwii::nx::log("nxsplash: BOOT-IMAGE early: none (root=%s) +%lldms", title_root.string().c_str(), ms());
+        return;
+    }
+    std::vector<uint8_t> px = bi::letterbox_rgba(im, 1280, 720);
+    const long long t1 = ms();
+    auto pr = std::make_unique<nwii::nx::Presenter>();
+    pr->present_rgba(px.data(), 1280, 720);
+    const long long t2 = ms();
+    {
+        std::lock_guard<std::mutex> lk(g_present_mutex);
+        g_sp.image = std::move(px);
+        g_early_presenter = std::move(pr);
+        g_early_have_picture = true;
+    }
+    nwii::nx::log("nxsplash: %s [decode %lldms, presenter+present %lldms]", bi::shown_line(t2, "early").c_str(), t1 - t0, t2 - t1);
+}
 
 void nx_sdl_note_guest_swaps(uint64_t guest_swaps) { g_guest_swaps.store(guest_swaps, std::memory_order_relaxed); }
 
@@ -481,6 +602,7 @@ bool SDL_RenderClear(SDL_Renderer* r) {
     if (&canvas(r) == &r->window) {  // the clear overwrites the whole window: a pending scan copy is dead
         nwii::nx::scandefer::Pending dead;
         r->defer.take(dead);
+        r->patch.reset();  // plantfix: and so is a patch drawn over it
     }
     if (lazy_clear_on()) {
         r->pending_clear = &canvas(r);
@@ -492,7 +614,14 @@ bool SDL_RenderClear(SDL_Renderer* r) {
 }
 
 bool SDL_RenderFillRect(SDL_Renderer* r, const SDL_FRect* rect) {
-    if (&canvas(r) == &r->window) flush_scan(r);
+    if (&canvas(r) == &r->window) {
+        const soft::Rect d = to_dst(r, rect);
+        if (to_patch(r, nwii::nx::badgepatch::bounds(d.x, d.y, d.w, d.h, clip_of(r)))) {
+            soft::fill_rect(r->patch.canvas(), d, r->draw, blend_of(r->draw_blend), clip_of(r));
+            return true;
+        }
+        flush_scan(r);
+    }
     flush_clear(r);
     soft::fill_rect(canvas(r), to_dst(r, rect), r->draw, blend_of(r->draw_blend), clip_of(r));
     return true;
@@ -524,10 +653,16 @@ bool SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, co
                                             blend_of(x->blend), clip_of(r), to_window)) {
             // opaque whole-window copy of a GPU image: record it; the clear it overwrites is dead
             r->pending_clear = nullptr;
+            r->patch.reset();  // plantfix: so is any patch drawn before this copy
             r->defer.set({x, s, d, x->linear, x->mod, blend_of(x->blend)});
             return true;
         }
         gpu_to_cpu(r, x);
+    }
+    if (to_window && !x->gpu_live &&
+        to_patch(r, nwii::nx::badgepatch::bounds(d.x, d.y, d.w, d.h, clip_of(r)))) {  // plantfix: badge text
+        soft::draw_texture(r->patch.canvas(), x->image, s, d, x->linear, x->mod, blend_of(x->blend), clip_of(r));
+        return true;
     }
     if (to_window) flush_scan(r);
     if (r->pending_clear == &canvas(r) && &x->image != r->pending_clear &&
@@ -543,9 +678,6 @@ bool SDL_RenderTexture(SDL_Renderer* r, SDL_Texture* t, const SDL_FRect* src, co
 
 bool SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex* vertices, int num_vertices,
                         const int* indices, int num_indices) {
-    if (&canvas(r) == &r->window) flush_scan(r);
-    if (t && tex(t)->gpu_live) gpu_to_cpu(r, tex(t));
-    flush_clear(r);
     std::vector<soft::Vertex> v(size_t(std::max(0, num_vertices)));
     const float ox = r->has_viewport ? float(r->viewport.x) : 0.f;
     const float oy = r->has_viewport ? float(r->viewport.y) : 0.f;
@@ -556,12 +688,39 @@ bool SDL_RenderGeometry(SDL_Renderer* r, SDL_Texture* t, const SDL_Vertex* verti
     }
     NxTexture* x = t ? tex(t) : nullptr;
     const soft::Blend mode = x ? blend_of(x->blend) : blend_of(r->draw_blend);
-    soft::draw_triangles(canvas(r), x ? &x->image : nullptr, v.data(), num_vertices, indices,
+    soft::Image* dst = &canvas(r);
+    if (dst == &r->window) {
+        // plantfix: the badge spinner (untextured fan) goes to the patch while a scan is pending
+        if ((x == nullptr || !x->gpu_live) &&
+            to_patch(r, nwii::nx::badgepatch::bounds_of(v.data(), num_vertices, clip_of(r)))) {
+            dst = &r->patch.canvas();
+        } else {
+            flush_scan(r);
+        }
+    }
+    if (x && x->gpu_live) gpu_to_cpu(r, x);
+    if (dst != &r->patch.canvas()) flush_clear(r);
+    soft::draw_triangles(*dst, x ? &x->image : nullptr, v.data(), num_vertices, indices,
                          indices ? num_indices : 0, x ? x->linear : false, mode, clip_of(r));
     return true;
 }
 
-bool SDL_RenderDebugText(SDL_Renderer*, float, float, const char*) { return true; }
+// nxcard: the 8x8 bitmap font (nx/overlay_text.h) through the ordinary fill path: one rectangle per run of lit
+// pixels, in logical units (SDL_RenderFillRect applies the render scale), current draw colour. Before this the
+// shader-compile card on the Switch had no text at all.
+bool SDL_RenderDebugText(SDL_Renderer* r, float x, float y, const char* s) {
+    if (!r || !s) return true;
+    nwii::nx::overlay::GlyphRun runs[32];
+    for (int ci = 0; s[ci] != '\0'; ++ci) {
+        if (s[ci] == ' ') continue;
+        const int n = nwii::nx::overlay::glyph_runs(s[ci], runs);
+        for (int i = 0; i < n; ++i) {
+            const SDL_FRect f{x + float(ci * 8 + runs[i].x), y + float(runs[i].y), float(runs[i].len), 1.0f};
+            SDL_RenderFillRect(r, &f);
+        }
+    }
+    return true;
+}
 
 bool SDL_RenderPresent(SDL_Renderer* r) {
     std::lock_guard lock(g_present_mutex);
@@ -574,6 +733,9 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
     const auto start = timed ? armGetSystemTick() : 0;
     auto completed = [&](bool direct) {
         ++r->presents;
+        const uint64_t pt = armGetSystemTick();
+        nwii::nx::selfbench::note_present(pt);
+        nwii::nx::absrv_note_present(pt);
         const auto& plan = nwii::nx::trial::plan();
         if (plan.length) nwii::nx::trial::ordinal.store(r->presents, std::memory_order_release);
         if (timed && present_samples.size() < kSampleCap) {
@@ -594,13 +756,33 @@ bool SDL_RenderPresent(SDL_Renderer* r) {
     }
     if (const void* t = r->defer.take_for_present()) {
         // nxpresent: the frame is still just the scan texture: GPU image -> swapchain, no readback, no CPU copy
+        // plantfix: plus the badge patch (small buffer -> image copy after it), when one was drawn
+        static thread_local std::vector<uint8_t> patch_bytes;
+        const bool with_patch = r->patch.active();
+        if (with_patch) r->patch.pack(patch_bytes);
+        const nwii::nx::badgepatch::Box pb = r->patch.dirty();
         nx_gpu_lock();
         const void* img = nx_gpu_texture_image(static_cast<const NxTexture*>(t)->gpu);
-        if (!(g_sp.on && sp_present(r, t, img))) r->presenter->present_gpu_image(img);
+        if (!(g_sp.on && sp_present(r, t, img))) {
+            if (with_patch) {
+                r->presenter->present_gpu_image(img, patch_bytes.data(), uint32_t(pb.x0), uint32_t(pb.y0),
+                                                uint32_t(pb.w()), uint32_t(pb.h()));
+                ++r->patch_presents;
+            } else {
+                r->presenter->present_gpu_image(img);
+            }
+        }
         nx_gpu_unlock();
+        r->patch.reset();
+        if (with_patch && (r->patch_presents == 1 || r->patch_presents % 600 == 0))
+            nwii::nx::log("nxbadge: patch_presents=%llu patch_draws=%llu fallbacks=%llu last=%dx%d",
+                          static_cast<unsigned long long>(r->patch_presents),
+                          static_cast<unsigned long long>(r->patch_draws),
+                          static_cast<unsigned long long>(r->patch_fallbacks), pb.w(), pb.h());
         return completed(true);
     }
     flush_clear(r);
+    if (r->patch.active()) r->patch.merge_into(r->window);  // plantfix: a patch whose scan was dropped
     if (!r->presenter) r->presenter = std::make_unique<nwii::nx::Presenter>();
     if (r->gpu_dev) nx_gpu_lock();
     if (!(g_sp.on && sp_present(r, nullptr, nullptr)))

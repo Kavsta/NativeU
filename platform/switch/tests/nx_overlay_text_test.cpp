@@ -57,6 +57,20 @@ int main() {
     tagged(t, 6, "6b", "PAD hid");
     CHECK(std::strcmp(t, "[6b] ") == 0);
     s.set(0, t);
+    // nxcard: glyph_runs = the same lit pixels as the bitmap, as horizontal runs (SDL_RenderDebugText on the shim)
+    for (int c = 0x20; c <= 0x7E; ++c) {
+        GlyphRun runs[32];
+        const int n = glyph_runs(char(c), runs);
+        uint8_t rebuilt[8] = {};
+        bool ok = n <= 32;
+        for (int i = 0; ok && i < n; ++i) {
+            ok = runs[i].y < 8 && runs[i].len >= 1 && runs[i].x + runs[i].len <= 8;
+            for (int k = 0; ok && k < runs[i].len; ++k) rebuilt[runs[i].y] |= uint8_t(1u << (runs[i].x + k));
+        }
+        CHECK(ok);
+        CHECK(std::memcmp(rebuilt, glyph(char(c)), 8) == 0);
+    }
+    { GlyphRun r[32]; CHECK(glyph_runs(' ', r) == 0); CHECK(glyph_runs('I', r) > 0); }
     std::printf(g_fail ? "nx_overlay_text_test FAILED\n" : "nx_overlay_text_test ok\n");
     return g_fail ? 1 : 0;
 }

@@ -3,6 +3,7 @@
 #include "runtime/env_parse.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gx2_raster_state.h"
+#include "runtime/ublock_glsl.h"
 
 #include <shaderc/shaderc.hpp>
 
@@ -1311,6 +1312,7 @@ private:
     // stream-out is off); the stream-out compute form stores it.
     void emit_stream_write(std::ostringstream& output, uint32_t w0, uint32_t w1,
                            uint32_t buffer) {
+        if (position_compute_) return;  // nxcull position slice: no stream-out records
         stream_mask_ |= 1u << buffer;
         if (!stream_compute_) {
             return;
@@ -1356,7 +1358,15 @@ private:
         value += ")";
         if (std::string{stage_} == "vertex") {
             if (stream_compute_) {
-                // stream-out compute form: no rasteriser outputs
+                // stream-out compute form: no rasteriser outputs. nxcull position slice: POS0
+                // x, y, w go to record words 0, 1, 2 (z is not used by the x/y plane test).
+                if (position_compute_ && type == 1 && base == 60) {
+                    const std::string reg = "R[" + std::to_string(gpr) + "]";
+                    const uint32_t comps[3] = {0, 1, 3};
+                    for (uint32_t k = 0; k < 3; ++k)
+                        output << "  soOut[soBase0 + " << k << "u] = floatBitsToUint("
+                               << selected(reg, (w1 >> (comps[k] * 3)) & 7u) << ");\n";
+                }
                 return;
             }
             if (type == 1 && base == 60) {
@@ -1388,12 +1398,14 @@ private:
 
 public:
     void set_stream_compute(bool on) { stream_compute_ = on; }
+    void set_position_compute(bool on) { position_compute_ = stream_compute_ = on; }
     uint32_t stream_mask() const { return stream_mask_; }
 
 private:
     const char* stage_;
     std::span<const uint8_t> program_;
     bool stream_compute_{};
+    bool position_compute_{};  // nxcull: the position slice form (stream_compute_ too)
     uint32_t stream_mask_{};
     uint8_t color_slot_[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     uint32_t cube_mask_{};
@@ -1411,6 +1423,15 @@ private:
 constexpr const char* kMulHiHelpers =
     "uint mulhi_u(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n"
     "int mulhi_i(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n";
+
+// nxublock step 1 NWIIU_NX_UBLOCK_BIND=1: the block-bound variant of a stage when it fits (ublock_glsl.h).
+void ublock_variant(LatteStage& stage, int set) {
+    if (!ublock::bind_requested()) return;
+    if (auto text = ublock::rewrite_glsl(stage.glsl, stage.uniform_blocks, stage.fetch_blocks, set)) {
+        stage.glsl = std::move(*text);
+        stage.ubind = true;
+    }
+}
 
 std::vector<uint32_t> compile(const std::string& source,
                               shaderc_shader_kind kind, const char* name) {
@@ -1758,6 +1779,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
     }
     vertex << "}\n";
     result.glsl = vertex.str();
+    ublock_variant(result, 1);
     result.spirv = compile(result.glsl, shaderc_glsl_vertex_shader, "Latte vertex");
     return result;
 }
@@ -1779,19 +1801,39 @@ uint32_t latte_streamout_write_mask(std::span<const uint8_t> vs_program) {
     return mask;
 }
 
+namespace {
+LatteStreamOutProgram translate_compute_form(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv, bool position);
+}
+
 LatteStreamOutProgram translate_streamout_compute(
     std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
     std::span<const LatteVertexInput> vertex_inputs, bool with_spirv) {
+    return translate_compute_form(vs_program, vs_regs, vertex_inputs, with_spirv, false);
+}
+
+LatteStreamOutProgram translate_position_slice(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs) {
+    return translate_compute_form(vs_program, vs_regs, vertex_inputs, false, true);
+}
+
+namespace {
+LatteStreamOutProgram translate_compute_form(
+    std::span<const uint8_t> vs_program, std::span<const uint32_t> vs_regs,
+    std::span<const LatteVertexInput> vertex_inputs, bool with_spirv, bool position) {
     LatteStreamOutProgram result;
     Emitter emitter("vertex", vs_program);
-    emitter.set_stream_compute(true);
+    if (position) emitter.set_position_compute(true);
+    else emitter.set_stream_compute(true);
     std::ostringstream body;
     emitter.emit(body);
-    result.write_mask = emitter.stream_mask();
+    result.write_mask = position ? 1u : emitter.stream_mask();
     result.sampler_slots = emitter.samplers();
     result.uniform_blocks = emitter.uniform_blocks();
     result.fetch_blocks = emitter.fetch_blocks();
-    if (!result.sampler_slots.empty()) {
+    if (!position && !result.sampler_slots.empty()) {
         // Vertex texture fetches would need compute sampler bindings.
         throw std::runtime_error("stream-out vertex shader samples textures");
     }
@@ -1870,6 +1912,7 @@ LatteStreamOutProgram translate_streamout_compute(
     if (with_spirv) result.spirv = latte_streamout_spirv(result.glsl);
     return result;
 }
+}  // namespace
 
 std::vector<uint32_t> latte_streamout_spirv(const std::string& glsl) {
     return compile(glsl, shaderc_glsl_compute_shader, "Latte stream-out");
@@ -2541,6 +2584,7 @@ float latte_shadow(vec4 d, vec2 px, float refZ, uint state) {
     }
     fragment << "}\n";
     result.glsl = latte_discard_fragdepth_declare(fragment.str());
+    ublock_variant(result, 3);
     result.spirv = compile(result.glsl, shaderc_glsl_fragment_shader, "Latte pixel");
     return result;
 }
@@ -2554,11 +2598,13 @@ LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
     result.vertex_uniform_blocks = std::move(vertex.uniform_blocks);
     result.vertex_fetch_blocks = std::move(vertex.fetch_blocks);
     result.vertex_glsl = std::move(vertex.glsl);
+    result.vertex_ubind = vertex.ubind;
     result.fragment_spirv = std::move(pixel.spirv);
     result.ps_sampler_slots = std::move(pixel.sampler_slots);
     result.fragment_uniform_blocks = std::move(pixel.uniform_blocks);
     result.fragment_fetch_blocks = std::move(pixel.fetch_blocks);
     result.fragment_glsl = std::move(pixel.glsl);
+    result.fragment_ubind = pixel.ubind;
     return result;
 }
 

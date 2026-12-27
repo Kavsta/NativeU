@@ -250,6 +250,8 @@ void test_deterministic_project() {
     const auto cmake = read_file(first / "program.cmake");
     require_contains(cmake, "add_executable(wwhd-native",
                      "cmake defines the generated build-hook target");
+    require_contains(cmake, "nwiiu_generated_compile_options(wwhd-recompiled)",
+                     "generated shards take the no-fp-contract options");
     require_contains(cmake, "${CMAKE_CURRENT_LIST_DIR}/block_0000.cpp",
                      "cmake locates shard beside fragment");
     require_contains(cmake, "${CMAKE_CURRENT_LIST_DIR}/registry.cpp",
@@ -355,20 +357,20 @@ void test_patch_test_only_in_hooked_blocks() {
     };
     test::require(count("is_patched(") == 3,
                   "exactly the three hooked block starts test for a patch");
-    require_contains(shard, "is_patched(0x02000000)", "hooked function entry");
-    require_contains(shard, "is_patched(0x02000010)", "hooked loop head");
-    require_contains(shard, "is_patched(0x02000014)",
+    require_contains(shard, "is_patched(*cpu.native_executor, 0x02000000)", "hooked function entry");
+    require_contains(shard, "is_patched(*cpu.native_executor, 0x02000010)", "hooked loop head");
+    require_contains(shard, "is_patched(*cpu.native_executor, 0x02000014)",
                      "companion verify checkpoint at the loop exit");
     test::require(shard.find("is_patched(cpu.pc)") == std::string::npos,
                   "no per-transition patch test in the dispatcher loop");
-    test::require(shard.find("is_patched(0x02000004)") == std::string::npos &&
-                      shard.find("is_patched(0x02000008)") == std::string::npos,
+    test::require(shard.find("is_patched(*cpu.native_executor, 0x02000004)") == std::string::npos &&
+                      shard.find("is_patched(*cpu.native_executor, 0x02000008)") == std::string::npos,
                   "blocks without a hook carry no patch test");
     // The test sits in the hooked case, before the block runs.
     const auto hooked_case = shard.find("case 0x02000010:");
     const auto hooked_call = shard.find("recomp_02000010(cpu, memory);",
                                         hooked_case);
-    const auto hooked_test = shard.find("is_patched(0x02000010)", hooked_case);
+    const auto hooked_test = shard.find("is_patched(*cpu.native_executor, 0x02000010)", hooked_case);
     test::require(hooked_case != std::string::npos &&
                       hooked_test < hooked_call,
                   "patch test precedes the block call in its own case");
@@ -632,6 +634,37 @@ void test_tar_output_matches_directory_output() {
     std::filesystem::remove_all(root);
 }
 
+// nxmainrt --multiword-pairs: refused without --pinned-args; with it the registry records the codegen word.
+void test_multiword_pairs_option() {
+    auto image = make_image({0x60000000, 0x4E800020});
+    Analysis analysis;
+    add_block(analysis, kTextAddress, 2);
+    const auto root = std::filesystem::temp_directory_path() / "nwiiu_project_generator_mwpairs_test";
+    std::filesystem::remove_all(root);
+    nwiiu::recomp::ProjectOptions options;
+    options.multiword_pairs = true;
+    bool threw = false;
+    try {
+        generate_native_project(image, analysis, root / "bad", profile(), options);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    test::require(threw, "--multiword-pairs without --pinned-args is refused");
+    options.pinned_args = true;
+    options.chain_blocks = true;
+    options.batch_accounting = true;
+    options.lean_guard = true;
+    generate_native_project(image, analysis, root / "on", profile(), options);
+    options.multiword_pairs = false;
+    generate_native_project(image, analysis, root / "off", profile(), options);
+    std::string on, off;
+    for (const auto& e : std::filesystem::directory_iterator(root / "on")) on += read_file(e.path());
+    for (const auto& e : std::filesystem::directory_iterator(root / "off")) off += read_file(e.path());
+    test::require(on.find("multiword_pairs") != std::string::npos, "the codegen words carry multiword_pairs");
+    test::require(off.find("multiword_pairs") == std::string::npos, "no multiword_pairs word without the option");
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     test_deterministic_project();
     test_profile_names_and_gates_reach_the_generated_project();
@@ -641,5 +674,6 @@ int main() {
     test_tar_output_matches_directory_output();
     test_interpreter_only_project();
     test_only_functions_subset();
+    test_multiword_pairs_option();
     return 0;
 }

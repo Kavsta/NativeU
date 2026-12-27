@@ -5,6 +5,7 @@
 // key). The aggregator sums GPU ns, draws and pass count per label; the bench window logs the top rows per frame.
 // Pure logic: tests/nx_gpu_pass_test.cpp (synthetic timestamps).
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <map>
@@ -21,7 +22,9 @@ struct Key {
     uint8_t ncolors{0};
     bool depth{false}, compute{false};
     uint64_t fs{0};       // code key of the first fragment shader bound in the pass (0 = none / compute)
+    uint8_t op{0};        // nxscalectl: 0 = render / compute pass, 1 = copy pass, 2 = blit (w x h = destination)
     bool operator<(const Key& o) const {
+        if (op != o.op) return op < o.op;
         if (w != o.w) return w < o.w;
         if (h != o.h) return h < o.h;
         if (fmt != o.fmt) return fmt < o.fmt;
@@ -71,6 +74,22 @@ public:
         return v;
     }
     void reset() { rows_.clear(); total_ns_ = total_passes_ = bad_ = 0; }
+    // nxscalectl: the same rows with the shader key dropped (size / format / targets / depth).
+    std::vector<Row> merged() const {
+        std::map<Key, Row> m;
+        for (const auto& kv : rows_) {
+            Key k = kv.first;
+            k.fs = 0;
+            Row& r = m[k];
+            r.key = k;
+            r.ns += kv.second.ns;
+            r.draws += kv.second.draws;
+            r.passes += kv.second.passes;
+        }
+        std::vector<Row> v;
+        for (const auto& kv : m) v.push_back(kv.second);
+        return v;
+    }
 
 private:
     std::map<Key, Row> rows_;
@@ -81,7 +100,11 @@ private:
 inline std::string label(const Row& r, double frames) {
     char b[160];
     const double fr = frames < 1.0 ? 1.0 : frames;
-    if (r.key.w == 0 && r.key.h == 0 && r.passes != 0 && r.key.fs == 0 && !r.key.compute && r.key.ncolors == 0 && !r.key.depth)
+    if (r.key.op == 1)
+        std::snprintf(b, sizeof b, "COPY %.2fms/f x%.1f", double(r.ns) / 1e6 / fr, double(r.passes) / fr);
+    else if (r.key.op == 2)
+        std::snprintf(b, sizeof b, "BLIT %ux%u %.2fms/f x%.1f", r.key.w, r.key.h, double(r.ns) / 1e6 / fr, double(r.passes) / fr);
+    else if (r.key.w == 0 && r.key.h == 0 && r.passes != 0 && r.key.fs == 0 && !r.key.compute && r.key.ncolors == 0 && !r.key.depth)
         std::snprintf(b, sizeof b, "other %.2fms/f x%.1f d=%.1f", double(r.ns) / 1e6 / fr, double(r.passes) / fr, double(r.draws) / fr);
     else
         std::snprintf(b, sizeof b, "%s%ux%u f=%d c=%u%s fs=%08llx %.2fms/f x%.1f d=%.1f", r.key.compute ? "CS " : "", r.key.w, r.key.h,
@@ -100,6 +123,38 @@ inline std::string report(const Agg& a, double frames, size_t top_n) {
     size_t i = 1;
     for (const Row& r : a.top(top_n)) { s += " | " + std::to_string(i++) + ": " + label(r, fr); }
     return s;
+}
+
+// nxscalectl: "merged | 1: .. | by_draws | 1: .." (labels without the shader key).
+inline std::string report_merged(const Agg& a, double frames, size_t top_n) {
+    const double fr = frames < 1.0 ? 1.0 : frames;
+    std::string s;
+    for (const bool by_draws : {false, true}) {
+        std::vector<Row> v = a.merged();
+        std::stable_sort(v.begin(), v.end(), [by_draws](const Row& x, const Row& y) {
+            return by_draws ? x.draws > y.draws : x.ns > y.ns;
+        });
+        if (v.size() > top_n) v.resize(top_n);
+        s += by_draws ? " | by_draws" : "merged";
+        size_t i = 1;
+        for (const Row& r : v) {
+            std::string l = label(r, fr);
+            if (const size_t at = l.find(" fs=00000000"); at != std::string::npos) l.erase(at, 12);
+            s += " | " + std::to_string(i++) + ": " + l;
+        }
+    }
+    return s;
+}
+
+// nxscalectl: live samplers by maximum anisotropy (1, 2, 4, 8, 16).
+inline size_t aniso_slot(float max) { return max >= 16 ? 4 : max >= 8 ? 3 : max >= 4 ? 2 : max >= 2 ? 1 : 0; }
+inline std::string samplers_line(const std::array<uint64_t, 5>& n) {
+    char b[160];
+    std::snprintf(b, sizeof b, "live aniso1=%llu aniso2=%llu aniso4=%llu aniso8=%llu aniso16=%llu",
+                  static_cast<unsigned long long>(n[0]), static_cast<unsigned long long>(n[1]),
+                  static_cast<unsigned long long>(n[2]), static_cast<unsigned long long>(n[3]),
+                  static_cast<unsigned long long>(n[4]));
+    return b;
 }
 
 }  // namespace nwii::nx::gpupass

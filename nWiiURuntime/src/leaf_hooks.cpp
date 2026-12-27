@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cmath>
+#include <limits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -172,6 +175,165 @@ Outcome run_u16copy(const Params& p, const CPUContext& cpu, const GuestMemory& m
     o.count = 4 * k;
     o.partial = k < ctr;
     o.pc = o.partial ? hook : p.exit_a;
+    o.ok = true;
+    return o;
+}
+
+// BiquadS32Loop (pmcsmain): the 41 words at H (see the header). Words 0 and 1
+// (lis r5,ha / lfd f12,lo(r5)) are compared without their immediates.
+constexpr uint32_t kBiquadWords[41] = {
+    0x3CA00000u, 0xC9850000u, 0x3C004330u, 0x84AC0004u, 0x90010008u, 0x6CA58000u, 0xED6506F2u, 0x90A1000Cu,
+    0xC8E10008u, 0xFD276028u, 0xFD204818u, 0xECE35A7Au, 0xED663F3Au, 0xED9F5F7Cu, 0xED6167BCu, 0xFC0B1000u,
+    0x40800030u, 0xFCE0101Eu, 0xFF80D890u, 0x38010008u, 0xFFC0E890u, 0x7CE007AEu, 0x80010008u, 0xFF604890u,
+    0xFFA01090u, 0x900C0000u, 0x4200FF98u, 0x48000038u, 0xFC0B2000u, 0x40810008u, 0xFD602090u, 0xFCE0581Eu,
+    0xFF80D890u, 0x38010008u, 0xFFC0E890u, 0x7CE007AEu, 0x80010008u, 0xFF604890u, 0xFFA05890u, 0x900C0000u,
+    0x4200FF60u};
+constexpr uint32_t kBiquadExit = 0xA4;
+constexpr uint64_t kBiquadMaxSamples = uint64_t{1} << 20;
+template <class Word>
+bool biquad_matches(const Word& word) {
+    for (uint32_t i = 0; i < 41; ++i) {
+        uint32_t w = 0;
+        if (!word(i * 4, w)) return false;
+        if (i < 2) w &= 0xFFFF0000u;
+        if (w != kBiquadWords[i]) return false;
+    }
+    return true;
+}
+inline double as_double(uint64_t bits) { return std::bit_cast<double>(bits); }
+inline uint64_t as_bits(double v) { return std::bit_cast<uint64_t>(v); }
+inline double single(double v) { return static_cast<double>(static_cast<float>(v)); }  // set_single's value
+inline uint8_t fcmpu_cr(double a, double b) {
+    if (std::isnan(a) || std::isnan(b)) return 1;
+    return a < b ? 8 : a > b ? 4 : a == b ? 2 : 0;
+}
+inline uint32_t fctiwz_bits(double v) {
+    if (std::isfinite(v) && v >= static_cast<double>(std::numeric_limits<int32_t>::min()) && v < 2147483648.0)
+        return std::bit_cast<uint32_t>(static_cast<int32_t>(std::trunc(v)));
+    return 0x80000000u;
+}
+// A value the compiler may not reason about (no algebra across it). GCC folds -fma(a, c, -b) into one
+// fmsub (b - a*c), which loses the sign of an exact zero (rig PMM_V3: f11 +0.0 where the guest has -0.0 on
+// silent samples); the generated code keeps the interpreter's negations, so the native loop must too.
+inline double opaque(double v) {
+#if defined(__aarch64__)
+    asm volatile("" : "+w"(v));
+#elif defined(__x86_64__)
+    asm volatile("" : "+x"(v));
+#endif
+    return v;
+}
+// fnmsubs' value before rounding: -fma(a, c, -b), both negations kept
+inline double fnmsub_exact(double a, double c, double b) { return -opaque(std::fma(a, c, opaque(-b))); }
+inline bool overlaps(uint64_t a, uint64_t an, uint64_t b, uint64_t bn) { return a < b + bn && b < a + an; }
+
+// The interpreter's arithmetic per instruction (ppc_semantics_inl.h): fmuls / fmadds / fnmsubs / frsp write
+// both lanes (set_single), lfd / fsub / fmr / fctiwz lane 0 only. Per iteration 17 instructions to the first
+// compare, then 10 (path A: below f2) or 12-13 (path B), plus the `b EXIT` after path A's last bdnz.
+Outcome run_biquad(const Params& p, const CPUContext& cpu, const GuestMemory& m, uint32_t hook,
+                   uint64_t limit) {
+    Outcome o;
+    const uint32_t ctr0 = cpu.ctr;
+    if (ctr0 == 0) return o;  // bdnz would wrap: the guest runs
+    const uint32_t w0 = m.read32(hook, hook), w1 = m.read32(hook + 4, hook);
+    const uint32_t caddr = ((w0 & 0xFFFFu) << 16) + static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(w1 & 0xFFFFu)));
+    const uint32_t r1 = cpu.gpr[1], p0 = cpu.gpr[12];
+    // at most this many iterations (27 instructions each at least) before the budget stop
+    const uint64_t kcap = std::min<uint64_t>({ctr0, kBiquadMaxSamples, limit / 27 + 1});
+    const uint64_t a0 = uint64_t{p0} + 4, span = 4 * kcap, s0 = uint64_t{r1} + 8;
+    if (a0 + span > 0x100000000ull || s0 + 8 > 0x100000000ull || uint64_t{caddr} + 8 > 0x100000000ull) return o;
+    if (overlaps(a0, span, s0, 8) || overlaps(a0, span, caddr, 8) || overlaps(s0, 8, caddr, 8)) return o;
+    const uint64_t cbits = m.read64(caddr, hook);
+    const auto& f = cpu.fpr;
+    const double b0 = as_double(f[3][0]), b1 = as_double(f[5][0]), b2 = as_double(f[6][0]);
+    const double a1 = as_double(f[31][0]), a2 = as_double(f[1][0]);
+    const uint64_t lo_bits = f[2][0], hi_bits = f[4][0];
+    const double lo = as_double(lo_bits), hi = as_double(hi_bits);
+    uint64_t x1 = f[27][0], x2 = f[28][0], y1 = f[29][0], y2 = f[30][0];
+    uint64_t f7_0 = 0, f7_1 = 0, f9 = 0, f11_0 = 0, f11_1 = 0, f12 = 0;
+    uint32_t r5 = 0, r0 = 0, ptr = p0, ctr = ctr0;
+    uint8_t cr0 = 0;
+    uint64_t count = 0, k = 0;
+    bool exited = false;
+    o.copy32.reserve(static_cast<size_t>(kcap));
+    for (;;) {
+        ptr += 4;
+        const uint32_t x = m.read32(ptr, hook);                         // lwzu r5,4(r12)
+        r5 = x ^ 0x80000000u;                                           // xoris
+        double v11 = single(b1 * as_double(x1));                        // fmuls f11,f5,f27
+        const uint64_t f7_lfd = (uint64_t{0x43300000u} << 32) | r5;      // stw/stw/lfd f7,8(r1)
+        double v9 = as_double(f7_lfd) - as_double(cbits);               // fsub f9,f7,f12
+        v9 = single(v9);                                                // frsp f9,f9
+        const double v7 = single(std::fma(b0, v9, v11));                // fmadds f7,f3,f9,f11
+        v11 = single(std::fma(b2, as_double(x2), v7));                  // fmadds f11,f6,f28,f7
+        const double v12 = single(fnmsub_exact(a1, as_double(y1), v11));  // fnmsubs f12,f31,f29,f11
+        v11 = single(fnmsub_exact(a2, as_double(y2), v12));               // fnmsubs f11,f1,f30,f12
+        f9 = as_bits(v9);
+        f12 = as_bits(v12);
+        f7_1 = as_bits(v7);
+        f11_0 = f11_1 = as_bits(v11);
+        cr0 = fcmpu_cr(v11, lo);                                        // fcmpu cr0,f11,f2
+        count += 17;
+        uint64_t y;
+        bool path_a = false;
+        if ((cr0 & 8) == 0) {                                           // bge B
+            cr0 = fcmpu_cr(v11, hi);                                    // fcmpu cr0,f11,f4
+            count += 2;
+            if ((cr0 & 4) != 0) {                                       // ble +8 not taken: fmr f11,f4
+                f11_0 = hi_bits;
+                count += 1;
+            }
+            y = f11_0;
+        } else {
+            y = lo_bits;
+            path_a = true;
+        }
+        const uint32_t out = fctiwz_bits(as_double(y));                 // fctiwz f7,y
+        f7_0 = out;
+        x2 = x1;                                                        // fmr f28,f27
+        y2 = y1;                                                        // fmr f30,f29
+        x1 = f9;                                                        // fmr f27,f9
+        y1 = y;                                                         // fmr f29,y
+        r0 = out;                                                       // stfiwx / lwz r0,8(r1)
+        o.copy32.push_back(out);                                        // stw r0,0(r12)
+        count += 10;
+        ++k;
+        --ctr;                                                          // bdnz H
+        if (ctr == 0) {
+            if (path_a) count += 1;                                     // b EXIT
+            exited = true;
+            break;
+        }
+        if (count >= limit || k >= kcap) break;
+    }
+    m.validate_range(p0 + 4, static_cast<uint32_t>(4 * k), hook, MemoryAccess::write);
+    o.copy32_dst = p0 + 4;
+    set(o, 0, r0);
+    set(o, 5, r5);
+    set(o, 12, ptr);
+    o.ctr = ctr;
+    o.ctr_set = true;
+    o.cr0 = cr0;
+    o.cr0_set = true;
+    // the stack words as the last iteration left them: r1+8 = stfiwx (over the 0x43300000), r1+0xC = r5
+    o.mem_n = 2;
+    o.mem_at = {r1 + 8, r1 + 0xC};
+    o.mem_value = {r0, r5};
+    const auto fset = [&](uint32_t n, uint64_t ps0, uint64_t ps1) {
+        o.fpr[n] = {ps0, ps1};
+        o.fpr_mask |= uint32_t{1} << n;
+    };
+    fset(7, f7_0, f7_1);
+    fset(9, f9, f9);
+    fset(11, f11_0, f11_1);
+    fset(12, f12, f12);
+    fset(27, x1, f[27][1]);
+    fset(28, x2, f[28][1]);
+    fset(29, y1, f[29][1]);
+    fset(30, y2, f[30][1]);
+    o.count = count;
+    o.partial = !exited;
+    o.pc = exited ? p.exit_a : hook;
     o.ok = true;
     return o;
 }
@@ -363,6 +525,28 @@ uint32_t parse_addr(const std::string& v, std::string_view spec) {
     return static_cast<uint32_t>(a);
 }
 
+// lock60c: optional heap=rN + head=0xNN (both or neither) for the shadow index.
+void parse_heap(Params& p, std::map<std::string, std::string>& kv, std::string_view spec) {
+    const auto h = kv.find("heap");
+    const auto o = kv.find("head");
+    if (h == kv.end() && o == kv.end()) return;
+    if (h == kv.end() || o == kv.end()) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': heap= and head= go together");
+    }
+    p.heap = parse_reg(h->second, spec);
+    char* end = nullptr;
+    const unsigned long off = std::strtoul(o->second.c_str(), &end, 16);
+    if (o->second.empty() || *end != '\0' || off > 0xFFFF || (off & 3) != 0) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': head= must be a word-aligned hex offset");
+    }
+    p.head_off = static_cast<uint32_t>(off);
+    kv.erase(h);
+    kv.erase(kv.find("head"));
+    if (p.heap == p.node || p.heap == p.key || p.heap == p.tmp) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) + "': heap register must differ");
+    }
+}
+
 struct Counters {
     std::atomic<uint64_t> calls{}, native{}, partial{}, declined{}, verified{},
         mismatches{}, count_mismatches{}, guest_instructions{};
@@ -373,7 +557,7 @@ Counters g_stats;
 bool is_leaf_hook(std::string_view name) {
     return name == "ExpHeapFitLoop" || name == "ExpHeapAddrLoop" ||
            name == "StrlenLoop" || name == "ResDicFind" ||
-           name == "U16CopyLoop";
+           name == "U16CopyLoop" || name == "BiquadS32Loop";
 }
 
 Params parse(std::string_view spec) {
@@ -411,6 +595,7 @@ Params parse(std::string_view spec) {
         p.tmp = parse_reg(take("tmp"), spec);
         p.exit_a = parse_addr(take("found"), spec);
         p.exit_b = parse_addr(take("end"), spec);
+        parse_heap(p, kv, spec);
     } else if (name == "ExpHeapAddrLoop") {
         p.kind = Kind::addr;
         p.node = parse_reg(take("node"), spec);
@@ -418,6 +603,7 @@ Params parse(std::string_view spec) {
         p.tmp = parse_reg(take("tmp"), spec);
         p.exit_a = parse_addr(take("below"), spec);
         p.exit_b = parse_addr(take("end"), spec);
+        parse_heap(p, kv, spec);
     } else if (name == "StrlenLoop") {
         p.kind = Kind::strlen_loop;
         p.node = parse_reg(take("cur"), spec);
@@ -447,6 +633,9 @@ Params parse(std::string_view spec) {
             throw std::runtime_error("HLE hook '" + std::string(spec) +
                                      "': lhzx/sthx base registers cannot be r0");
         }
+    } else if (name == "BiquadS32Loop") {
+        p.kind = Kind::biquad;
+        p.exit_a = parse_addr(take("exit"), spec);
     } else if (name == "ResDicFind") {
         p.kind = Kind::resdic;
         p.exit_a = parse_addr(take("tail"), spec);
@@ -462,6 +651,28 @@ Params parse(std::string_view spec) {
                                  kv.begin()->first);
     }
     return p;
+}
+
+bool apply_heap_override(const char* list, uint32_t address, Params& p) {
+    if (list == nullptr || list[0] == '\0' || (p.kind != Kind::fit && p.kind != Kind::addr)) return false;
+    std::string_view rest(list);
+    bool applied = false;
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string item(rest.substr(0, comma));
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+        const size_t eq = item.find('='), at = item.find('@');
+        if (eq == std::string::npos || at == std::string::npos || at < eq) {
+            throw std::runtime_error("NWIIU_HLE_LEAF_HEAP item '" + item + "': want ADDR=rN@0xOFF");
+        }
+        const uint32_t a = parse_addr(item.substr(0, eq), item);
+        if (a != address) continue;
+        std::map<std::string, std::string> kv{{"heap", item.substr(eq + 1, at - eq - 1)},
+                                              {"head", item.substr(at + 1)}};
+        parse_heap(p, kv, item);
+        applied = true;
+    }
+    return applied;
 }
 
 namespace {
@@ -522,6 +733,13 @@ bool verify_pattern(const Params& p, const GuestMemory& memory, uint32_t hook) {
             }
             return true;
         }
+        if (p.kind == Kind::biquad) {
+            if (p.exit_a != hook + kBiquadExit) return false;
+            return biquad_matches([&](uint32_t off, uint32_t& w) {
+                w = memory.read32(hook + off, hook);
+                return true;
+            });
+        }
         if (p.kind == Kind::resdic) {
             if (p.exit_a != hook + kResDicTail) return false;
             return resdic_matches([&](uint32_t off, uint32_t& w) {
@@ -569,6 +787,12 @@ std::vector<Hit> scan(const uint8_t* text, size_t size, uint32_t base) {
                 hits.push_back({a, buf});
             }
         }
+        if ((w0 & 0xFFFF0000u) == kBiquadWords[0] &&
+            biquad_matches([&](uint32_t o2, uint32_t& w) { return at(off + o2, w); })) {
+            const uint32_t a = base + static_cast<uint32_t>(off);
+            std::snprintf(buf, sizeof buf, "BiquadS32Loop(exit=%08X)", a + kBiquadExit);
+            hits.push_back({a, buf});
+        }
         if (w0 == kResDicWords[0] &&
             resdic_matches([&](uint32_t o2, uint32_t& w) {
                 return at(static_cast<uint64_t>(static_cast<int64_t>(off) + static_cast<int32_t>(o2)), w);
@@ -596,6 +820,7 @@ Outcome run(const Params& p, const CPUContext& cpu, const GuestMemory& memory,
         case Kind::strlen_loop: return run_strlen(p, cpu, memory, hook, limit);
         case Kind::resdic: return run_resdic(p, cpu, memory, hook);
         case Kind::u16copy: return run_u16copy(p, cpu, memory, hook, limit);
+        case Kind::biquad: return run_biquad(p, cpu, memory, hook, limit);
         }
     } catch (const GuestFault&) {
         // The guest code faults at the same read; let it, precisely.
@@ -610,6 +835,13 @@ void apply(const Outcome& o, CPUContext& cpu, GuestMemory& memory, uint32_t hook
     for (size_t n = 0; n < o.copy.size(); ++n) {
         memory.write16(o.copy_dst + static_cast<uint32_t>(2 * n), o.copy[n], hook);
     }
+    for (size_t n = 0; n < o.copy32.size(); ++n) {
+        memory.write32(o.copy32_dst + static_cast<uint32_t>(4 * n), o.copy32[n], hook);
+    }
+    for (uint32_t m = o.fpr_mask; m != 0; m &= m - 1) {
+        const int i = __builtin_ctz(m);
+        cpu.fpr[i] = o.fpr[i];
+    }
     for (uint32_t m = o.gpr_mask; m != 0; m &= m - 1) {
         const int i = __builtin_ctz(m);
         cpu.gpr[i] = o.gpr[i];
@@ -620,6 +852,19 @@ void apply(const Outcome& o, CPUContext& cpu, GuestMemory& memory, uint32_t hook
     if (o.lr_set) cpu.lr = o.lr;
     cpu.pc = o.pc;
     cpu.instruction_count += o.count;
+}
+
+bool name_off(std::string_view name, const char* list) {
+    if (list == nullptr) return false;
+    std::string_view rest(list);
+    while (!rest.empty()) {
+        const size_t comma = rest.find(',');
+        const std::string_view item = rest.substr(0, comma);
+        if (item == name || item == "all") return true;
+        if (comma == std::string_view::npos) break;
+        rest.remove_prefix(comma + 1);
+    }
+    return false;
 }
 
 int mode() {
@@ -635,6 +880,32 @@ uint64_t count_native(bool partial, uint64_t n) {
     g_stats.guest_instructions.fetch_add(n, std::memory_order_relaxed);
     return g_stats.native.fetch_add(1, std::memory_order_relaxed) + 1;
 }
+// nxsched NWIIU_NX_LEAF_FAST: the fast path's call + native counts per host thread, flushed in blocks of 256 (four
+// relaxed RMWs per block instead of three per call on lines both Cafe workers write). stats() adds the calling
+// thread's unflushed part, so one-thread readers (tests) stay exact; other threads' parts arrive with their next
+// block. Returns true when this call's block flush crossed a multiple of 65536 natives (the summary cadence).
+namespace {
+struct FastPending {
+    uint64_t calls = 0, native = 0, partial = 0, instr = 0;
+};
+thread_local FastPending t_fast;
+}  // namespace
+bool count_fast_native(bool partial, uint64_t n) {
+    FastPending& f = t_fast;
+    ++f.calls;
+    ++f.native;
+    f.partial += partial ? 1 : 0;
+    f.instr += n;
+    if (f.native < 256) return false;
+    g_stats.calls.fetch_add(f.calls, std::memory_order_relaxed);
+    if (f.partial != 0) g_stats.partial.fetch_add(f.partial, std::memory_order_relaxed);
+    g_stats.guest_instructions.fetch_add(f.instr, std::memory_order_relaxed);
+    const uint64_t before = g_stats.native.fetch_add(f.native, std::memory_order_relaxed);
+    const uint64_t after = before + f.native;
+    f = {};
+    return (before >> 16) != (after >> 16);
+}
+void count_fast_call_only() { ++t_fast.calls; }
 uint64_t count_declined() { return g_stats.declined.fetch_add(1, std::memory_order_relaxed) + 1; }
 uint64_t count_verified() { return g_stats.verified.fetch_add(1, std::memory_order_relaxed) + 1; }
 uint64_t count_mismatch() { return g_stats.mismatches.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -642,12 +913,14 @@ void count_count_mismatch() { g_stats.count_mismatches.fetch_add(1, std::memory_
 } // namespace detail
 
 Stats stats() {
-    return {g_stats.calls.load(), g_stats.native.load(), g_stats.partial.load(),
+    const detail::FastPending& f = detail::t_fast;
+    return {g_stats.calls.load() + f.calls, g_stats.native.load() + f.native, g_stats.partial.load() + f.partial,
             g_stats.declined.load(), g_stats.verified.load(), g_stats.mismatches.load(),
-            g_stats.count_mismatches.load(), g_stats.guest_instructions.load()};
+            g_stats.count_mismatches.load(), g_stats.guest_instructions.load() + f.instr};
 }
 
 void reset_stats() {
+    detail::t_fast = {};
     g_stats.calls = 0;
     g_stats.native = 0;
     g_stats.partial = 0;

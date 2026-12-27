@@ -33,4 +33,22 @@ inline std::string overlay_path(const char* argv0, std::string_view title_dir) {
     return dir + "/env.txt";
 }
 
+// One env.txt line: KEY=VALUE. '#' at the start, or after a space/tab, begins a comment (an inline comment left in the
+// value turned "WORD=0  # why" into ON, 2026-12-24). False = blank, comment or no KEY=.
+inline bool parse_line(std::string_view line, std::string& key, std::string& value) {
+    for (size_t i = 1; i < line.size(); ++i)
+        if (line[i] == '#' && (line[i - 1] == ' ' || line[i - 1] == '\t')) {
+            line = line.substr(0, i);
+            break;
+        }
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+        line.remove_suffix(1);
+    if (line.empty() || line[0] == '#') return false;
+    const auto eq = line.find('=');
+    if (eq == std::string_view::npos || eq == 0) return false;
+    key = line.substr(0, eq);
+    value = line.substr(eq + 1);
+    return true;
+}
+
 }  // namespace nwii::nx::envov

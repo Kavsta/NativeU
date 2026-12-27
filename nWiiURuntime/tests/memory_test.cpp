@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -346,4 +347,29 @@ int main() {
                       context.history_size == 0 && context.history_cursor == 0,
                   "zero execution history");
     test::require(context.running, "CPU starts running");
+
+    // nxswhd49 NWIIU_NX_FAST_TLS2: the mapping cache through the fast TLS slot keeps per-memory, per-thread
+    // answers (permission fault on a read-only mapping, two memories alternating, another thread).
+    test::require(nwii::runtime::enable_fast_map_cache() && nwii::runtime::g_map_cache_slot.load() >= 0,
+                  "fast map cache slot");
+    {
+        GuestMemory a, b;
+        a.map(0x10000, 0x1000, {true, true, false});
+        b.map(0x10000, 0x1000, {true, false, false});
+        for (int i = 0; i < 4; ++i) {
+            a.write32(0x10010, 0x11 + i, 0);
+            test::require(a.read32(0x10010, 0) == uint32_t(0x11 + i), "fast cache: rw memory");
+            bool faulted = false;
+            try { b.write32(0x10010, 1, 0); } catch (const std::exception&) { faulted = true; }
+            test::require(faulted, "fast cache: read-only memory still faults after the rw one was cached");
+        }
+        bool ok = true;
+        std::thread t([&] {
+            bool faulted = false;
+            try { b.write32(0x10020, 1, 0); } catch (const std::exception&) { faulted = true; }
+            ok = faulted && a.read32(0x10010, 0) == 0x14;
+        });
+        t.join();
+        test::require(ok, "fast cache: another thread");
+    }
 }

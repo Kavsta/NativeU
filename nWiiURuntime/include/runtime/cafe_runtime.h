@@ -1,5 +1,7 @@
 #pragma once
 
+#include <chrono>
+
 #include "runtime/state_archive.h"
 
 #include "runtime/executor.h"
@@ -36,17 +38,17 @@ public:
     }
     void register_handler(std::string module, std::string symbol,
                           HleHandler handler);
-    // pmstall NWIIU_HOT_IMPORT: a gate-free fast path for module::symbol, bound next to its handler by
-    // register_imports (never for guest redirects or missing-import stubs).
-    void register_fast_handler(const std::string& module, const std::string& symbol, FastHleBinding binding) {
-        fast_handlers_[module + "::" + symbol] = binding;
-    }
     // The registered (wrapped) handler, nullptr if none (tests bind late-registered imports with it).
     const HleHandler* find_handler(const std::string& module, const std::string& symbol) const {
         const auto m = handlers_.find(module);
         if (m == handlers_.end()) return nullptr;
         const auto h = m->second.find(symbol);
         return h == m->second.end() ? nullptr : &h->second;
+    }
+    // pmstall NWIIU_HOT_IMPORT: a gate-free fast path for module::symbol, bound next to its handler by
+    // register_imports (never for guest redirects or missing-import stubs).
+    void register_fast_handler(const std::string& module, const std::string& symbol, FastHleBinding binding) {
+        fast_handlers_[module + "::" + symbol] = binding;
     }
     // best5d: AX voice calls made with a NULL voice (ignored, return 0) - see is_ax_voice_call.
     uint64_t ax_null_voice_calls() const { return ax_null_voice_calls_.load(std::memory_order_relaxed); }
@@ -65,6 +67,32 @@ public:
     void service_audio_frames(uint32_t frames);
     // nxaudio3: AX frames queued by service_audio_* whose callbacks have not begun (still to be produced)
     uint32_t audio_frames_pending() const;
+    // kavintake: finished AX frames not yet popped by the renderer (audio_pace.h in_flight_samples).
+    uint32_t audio_frames_ready() const { return static_cast<uint32_t>(audio_count_); }
+    // nxaudio4 NWIIU_AUDIO_DIRECT (runtime/audio_pace.h, Direct): an audio service point at the scheduler's interrupt
+    // boundary (Machine::run, next to the guest alarms; under the HLE gate with host threads). Calls the installed
+    // service at most once per period of wall time; nothing installed = one load + branch.
+    using AudioPointFn = void (*)(void* context, uint64_t now_ns);
+    void set_audio_point(AudioPointFn fn, void* context, uint64_t period_ns) {
+        audio_point_ctx_ = context;
+        audio_point_period_ns_ = period_ns;
+        audio_point_fn_ = fn;
+    }
+    void audio_point() {
+        if (audio_point_fn_ == nullptr) return;
+        const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (now - audio_point_last_ns_ < audio_point_period_ns_) return;
+        audio_point_last_ns_ = now;
+        audio_point_fn_(audio_point_ctx_, now);
+    }
+    bool audio_point_installed() const { return audio_point_fn_ != nullptr; }
+    // nxtimedpark (timed_park.h): steady-clock ns of the next due point (0 = none installed).
+    uint64_t audio_point_due_ns() const {
+        return audio_point_fn_ == nullptr ? 0 : audio_point_last_ns_ + audio_point_period_ns_;
+    }
+    // a swap-time service counts as a point (the next scheduler point waits a full period)
+    void note_audio_point(uint64_t now_ns) { audio_point_last_ns_ = now_ns; }
     void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
     bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
     void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
@@ -89,6 +117,21 @@ public:
                                 uint32_t function, uint32_t user_data) const;
     void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
     void end_audio_callback(AudioCallbackStage stage, uint32_t data);
+    // nxcbgate NWIIU_CB_UNGATED (runtime/cb_ungated.h): the AX host state is also guarded by the AX lock, so the
+    // stage work of a borrowed callback can run without the big gate. Every AX import (snd_core / sndcore2 /
+    // snd_user / snduser2) and every audio entry point below takes it while it is on; lock order gate -> AX lock.
+    // The constructor turns it on when the word is set; tests may switch it before the first AX frame.
+    void set_ax_lock(bool on) { ax_lock_on_ = on; }
+    bool ax_lock() const { return ax_lock_on_; }
+    // The deferred stage work: false (nothing done) when AXInit / AXQuit moved the generation since the pick.
+    bool begin_audio_callback_at(AudioCallbackStage stage, uint32_t data, uint64_t generation);
+    bool prepare_audio_frame_at(uint32_t data, uint64_t generation);
+    // Whether prepare_audio_frame(data) does any work (the legacy mix + finish of the TV final-mix buffer).
+    static bool prepare_audio_frame_works(uint32_t data);
+    // The AX frame callback or one of the app frame callbacks (the kind counter's "axframe").
+    bool is_audio_frame_callback(uint32_t function) const;
+    // Test-only negative control: the deferred job then runs without the AX lock (TSan must flag the race).
+    void set_ax_lock_skip_in_job_for_test(bool skip) { ax_lock_skip_job_ = skip; }
     // fable-L2 NWIIU_NX_AUDIO_OFFLOAD (default off; runtime/ax_offload.h). Per AX frame the guest thread only
     // snapshots the playing voices, moves their positions / ramps in closed form and copies finished planes; the
     // sample decode and the bus mix run on a worker thread (mode thread: the mix of frame n is carried by frame
@@ -236,12 +279,21 @@ private:
     bool audio_silent_{};
     uint64_t audio_silent_frames_{};
     std::atomic<bool> audio_profile_{};
+    AudioPointFn audio_point_fn_{};   // nxaudio4
+    void* audio_point_ctx_{};
+    uint64_t audio_point_period_ns_{};
+    uint64_t audio_point_last_ns_{};
     std::shared_ptr<AxCapture> audio_capture_;
     std::atomic<uint64_t> ax_null_voice_calls_{0};  // best5d
     std::array<AxVoice, 96> ax_voices_{};
     // fable-L2: the guest (re)set this voice's ADPCM history / predictor since the last mix snapshot.
     std::array<bool, 96> ax_decode_reset_{};
     std::unique_ptr<AxOffloadState> ax_off_;
+    // nxcbgate: see set_ax_lock. Recursive: an AX import may reach another wrapped one or an audio entry point.
+    std::recursive_mutex ax_mutex_;
+    bool ax_lock_on_{};
+    bool ax_lock_skip_job_{};
+    std::unique_lock<std::recursive_mutex> ax_guard();
     std::array<std::array<int16_t, kAudioFrameSamples>, 256> audio_frames_{};  // nxaudio3: 64 -> 256 (768 ms; adaptive pacing queues up to 250 per swap)
     size_t audio_read_{};
     size_t audio_write_{};

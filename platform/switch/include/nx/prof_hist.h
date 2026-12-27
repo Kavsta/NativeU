@@ -123,4 +123,37 @@ inline uint32_t every_swaps(const char* v) {
     return n < 30 ? 30u : static_cast<uint32_t>(n);
 }
 
+
+// nxc0prof: the c0 worker (the host thread of Cafe core 0; with NWIIU_GUEST_CORES=2 it also runs Cafe core 2) is
+// sampled like the guest thread: "cafe0" rows, "cafe0_lr" with NWIIU_NX_PROF_LR, "#ticks cafe0". Cafe core 1's
+// worker is the guest main thread ("guest" rows). The cooperative scheduler has no c0 worker: no cafe0 rows.
+inline constexpr const char* kC0Rows = "cafe0";
+inline constexpr const char* kC0LrRows = "cafe0_lr";
+inline bool is_c0_worker(uint32_t cafe_core) { return cafe_core == 0; }
+
+// One sample of one thread. `read(handle, pc, lr)` pauses it, reads its registers and resumes it (false = failed).
+// Handle 0 (INVALID_HANDLE: no such thread yet) is skipped and is not a failure.
+template <class Read>
+inline void sample_thread(uint32_t handle, PcHist& pcs, PcHist* lrs, uint64_t& failures, Read&& read) {
+    if (handle == 0) return;
+    uint64_t pc = 0, lr = 0;
+    if (!read(handle, pc, lr)) {
+        ++failures;
+        return;
+    }
+    pcs.add(pc);
+    if (lrs != nullptr) lrs->add(lr);
+}
+
+// On-CPU ms per frame from a thread's tick count at the last and at this window. 0 without a baseline (first
+// window, thread not there) or without frames.
+inline double cpu_ms_per_frame(uint64_t last_ticks, uint64_t ticks, uint64_t freq, uint64_t frames) {
+    if (last_ticks == 0 || ticks < last_ticks || freq == 0 || frames == 0) return 0.0;
+    return static_cast<double>(ticks - last_ticks) * 1000.0 / static_cast<double>(freq) / static_cast<double>(frames);
+}
+// " cpu_ms_f=<guest>/<render>/<c0>" for the #window line and the window's log line.
+inline int cpu_extra(char* buf, size_t n, double guest, double render, double c0) {
+    return std::snprintf(buf, n, " cpu_ms_f=%.1f/%.1f/%.1f", guest, render, c0);
+}
+
 }  // namespace nwii::nx::prof

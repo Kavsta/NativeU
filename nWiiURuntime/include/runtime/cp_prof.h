@@ -8,6 +8,8 @@
 // Per-frame counters say what the draws carried (fetch-block draws, uniform
 // bytes per stage, sampled slots, legacy geometry). One CP-PROF line per
 // window (default 300 swaps). Off by default; render thread only, no locks.
+// nxdrawfast NWIIU_NX_DRAW_STAGES=1|<n>: the phases run on 1 draw in n only (sample); the line then says
+// "sample=1/n", draw_us is per sampled draw and the per-frame phase ms are scaled by n. On without NWIIU_CP_PROF.
 
 #include <array>
 #include <chrono>
@@ -16,6 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+
+#include "runtime/draw_stages.h"
 
 namespace nwii::runtime::cpprof {
 
@@ -93,9 +97,23 @@ struct Prof {
     bool in_draw{};
     uint64_t last{};
     uint64_t flush_t0{};
+    uint32_t sample{1};    // nxdrawfast: phases on 1 draw in `sample`
+    uint32_t left{0};
+    uint64_t sampled{0};   // draws that ran the phases
 
     bool on() const { return window != 0; }
-    void begin_draw(uint64_t t) { in_draw = true; last = t; ++counts[Draws]; }
+    // nxdrawfast: true = this draw runs the phase marks (the first draw always does)
+    bool take() {
+        if (sample <= 1) return true;
+        if (left == 0) {
+            left = sample - 1;
+            return true;
+        }
+        --left;
+        return false;
+    }
+    void begin_draw(uint64_t t) { in_draw = true; last = t; ++counts[Draws]; ++sampled; }
+    void skip_draw() { ++counts[Draws]; }
     void mark(Phase p, uint64_t t) {
         if (!in_draw) return;
         phase_ns[p] += t - last;
@@ -124,15 +142,23 @@ struct Prof {
         if (!on() || ++frames < window) return {};
         const double f = frames;
         const double draws = static_cast<double>(counts[Draws]);
+        // nxdrawfast: per-draw figures over the draws that ran the phases; per-frame ms scaled up by the period
+        const double per = sample > 1 ? static_cast<double>(sampled) : draws;
+        const double scale = sample > 1 ? static_cast<double>(sample) : 1.0;
         char buf[256];
         std::string line;
         std::snprintf(buf, sizeof buf, "CP-PROF swap=%llu frames=%u draws=%.1f/f draw_us=%.2f |",
                       swap_count, frames, draws / f,
-                      draws > 0 ? draw_phase_ns() / 1e3 / draws : 0.0);
+                      per > 0 ? draw_phase_ns() / 1e3 / per : 0.0);
         line += buf;
+        if (sample > 1) {
+            std::snprintf(buf, sizeof buf, " sample=1/%u sampled=%llu |", sample,
+                          static_cast<unsigned long long>(sampled));
+            line += buf;
+        }
         for (uint32_t i = 0; i < kPhases; ++i) {
-            std::snprintf(buf, sizeof buf, " %s=%.3f/%.2f", kPhaseNames[i], phase_ns[i] / f / 1e6,
-                          draws > 0 ? phase_ns[i] / 1e3 / draws : 0.0);
+            std::snprintf(buf, sizeof buf, " %s=%.3f/%.2f", kPhaseNames[i], phase_ns[i] * scale / f / 1e6,
+                          per > 0 ? phase_ns[i] / 1e3 / per : 0.0);
             line += buf;
         }
         line += " | ev_ms/f:";
@@ -151,13 +177,21 @@ struct Prof {
         event_ns = {};
         counts = {};
         frames = 0;
+        sampled = 0;
         return line;
     }
 };
 
 // The render thread's profile (one renderer per process).
 inline Prof& prof() {
-    static Prof p{parse_window(std::getenv("NWIIU_CP_PROF"))};
+    static Prof p = [] {
+        Prof q{parse_window(std::getenv("NWIIU_CP_PROF"))};
+        if (const uint32_t n = drawstages::every(); n != 0) {  // nxdrawfast NWIIU_NX_DRAW_STAGES
+            if (q.window == 0) q.window = 300;
+            q.sample = n;
+        }
+        return q;
+    }();
     return p;
 }
 inline bool on() { return prof().on(); }
@@ -171,7 +205,15 @@ inline void count(Count c, uint64_t n = 1) {
 // gpu_draw scope: begin at construction, Tail at destruction (every return).
 struct DrawScope {
     bool active;
-    DrawScope() : active(on()) { if (active) prof().begin_draw(now_ns()); }
+    DrawScope() : active(on()) {
+        if (!active) return;
+        if (auto& p = prof(); p.take()) {
+            p.begin_draw(now_ns());
+        } else {  // nxdrawfast: not sampled, counted only
+            p.skip_draw();
+            active = false;
+        }
+    }
     ~DrawScope() { if (active) prof().end_draw(now_ns()); }
     DrawScope(const DrawScope&) = delete;
     DrawScope& operator=(const DrawScope&) = delete;

@@ -204,7 +204,7 @@ void test_boot_gate_env() {
     test::require(c.fallback_draws == 0 && c.skipped_draws == 0 && c.unpatched_binds == 0 &&
                       c.no_scan_swaps == 0 && c.stall_ms == 0,
                   "BOOT_CARD alone: every other reason off");
-    test::require(c.boot_idle_ms == 250, "idle redraw default 250 ms");
+    test::require(c.boot_idle_ms == 33, "idle redraw default 33 ms (nxcard)");
     env["NWIIU_BOOT_CARD_IDLE_MS"] = "1";
     test::require(config_from_env(get).boot_idle_ms == 16, "idle redraw clamps to 16 ms");
     env["NWIIU_LOAD_OVERLAY"] = "1";

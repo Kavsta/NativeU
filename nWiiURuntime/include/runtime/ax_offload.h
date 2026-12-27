@@ -13,6 +13,7 @@
 // thread role (Switch: worker core, above the pool workers). Tested under TSan in tests/ax_offload_test.cpp.
 #pragma once
 
+#include "runtime/thread_cpu.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -116,6 +117,7 @@ public:
             relax();
             if (done_.load(std::memory_order_acquire) > seq) return false;
         }
+        const thrcensus::Scope census(thrcensus::kOther);
         std::unique_lock lock(mutex_);
         ++waiters_;
         done_cv_.wait(lock, [&] { return done_.load(std::memory_order_relaxed) > seq; });
@@ -150,6 +152,7 @@ private:
             if (posted_.load(std::memory_order_relaxed) == next) return;  // stop requested, nothing left
             lock.unlock();
             run_(context_, jobs_[next % N]);
+            thrcensus::beat();
             lock.lock();
             ++next;
             done_.store(next, std::memory_order_release);

@@ -20,12 +20,19 @@
 // threads and must be thread safe. Returning false makes the access throw std::runtime_error (out of memory).
 // The attribute table (the first 1 MiB of the range) must already be backed when the hook is installed.
 //
+//  * policy hybrid: (nxfaultheap) policy map for every mapping except the declared host-only ranges below,
+//                   which follow policy touch. For fault codegen (fault_table.h) on a host that cannot take a
+//                   data abort (Ryujinx): guest-visible memory stays backed at map() as with map, but address
+//                   space that only host code dereferences (the GX2 display-list replay scratch, 256 MiB) is backed
+//                   as it is used.
+//
 // With no hook installed (every Mac/Linux build) memory.cpp behaves exactly as before.
+#include <cstddef>
 #include <cstdint>
 
 namespace nwii::runtime {
 
-enum class ArenaCommitPolicy : uint8_t { map, touch };
+enum class ArenaCommitPolicy : uint8_t { map, touch, hybrid };
 
 struct ArenaCommitHooks {
     bool (*commit)(void* address, uint64_t bytes) = nullptr;
@@ -78,6 +85,25 @@ void reset_arena_commit_stats();
 // accesses: install before the first GuestMemory that should use it is constructed / mapped.
 void set_arena_commit_hooks(const ArenaCommitHooks& hooks);
 const ArenaCommitHooks& arena_commit_hooks();
+
+// nxfaultheap: host-only guest ranges. Guest addresses that generated guest code never dereferences: only host
+// code reads/writes them, through GuestMemory's checked accessors, spans and bulk copies (all of which back a page
+// under policy touch before handing out an arena pointer). Under policy hybrid these ranges are backed on first use;
+// under map / touch the declaration changes nothing. Process-wide, at most kMaxHostOnlyRanges; declare before the
+// range is mapped (start-up, one thread). Overlapping or repeated declarations are merged / ignored.
+// Returns false when the table is full or the range is empty / wraps (the range is then backed like any other).
+inline constexpr size_t kMaxHostOnlyRanges = 8;
+struct GuestRange {
+    uint32_t address{};
+    uint64_t size{};
+};
+bool declare_host_only_range(uint32_t address, uint64_t size);
+// True when [address, address + size) overlaps a host-only range.
+bool host_only_overlaps(uint32_t address, uint64_t size);
+// Copies up to `max` declared ranges (sorted by address) into `out`; returns how many there are.
+size_t host_only_ranges(GuestRange* out, size_t max);
+// Tests only: forget every declaration.
+void clear_host_only_ranges();
 
 // Size of the reserved arena range (attribute table + 4 GiB), for platform code and tests.
 inline constexpr uint64_t kArenaReserveBytes = (uint64_t{1} << 32) + (uint64_t{1} << 20);

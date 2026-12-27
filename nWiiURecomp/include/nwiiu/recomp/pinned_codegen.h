@@ -50,6 +50,18 @@ inline bool pin_safe(std::span<const uint32_t> words, bool psq_gqr0 = false) {
     return true;
 }
 
+// nxleafblk --leaf-blocks: a leaf access restarts its whole instruction in
+// the interpreter. lmw writes rT..r31 one word at a time; when rA is one of
+// them a restart after a partial load would use the overwritten base. Such a
+// block keeps the fault (merge) form.
+inline bool leaf_safe(std::span<const uint32_t> words) {
+    for (const uint32_t word : words) {
+        const uint32_t ra = (word >> 16) & 31;
+        if ((word >> 26) == 46 && ra != 0 && ra >= ((word >> 21) & 31)) return false;
+    }
+    return true;
+}
+
 inline bool is_multiword(uint32_t word) {
     return (word >> 26) == 46 || (word >> 26) == 47;
 }
@@ -57,7 +69,12 @@ inline bool is_multiword(uint32_t word) {
 // lmw / stmw of a pinned-form block: the helper's loop with its constant
 // register range written out, so every gpr[] index is a literal. Same order,
 // same addresses, same pc for a fault (the caller has set cpu.pc).
-inline std::string multiword(uint32_t word) {
+// nxmainrt --multiword-pairs (`pairs`): two consecutive registers per access
+// through pin::store2 / pin::load2 (runtime/multiword_pair.h): one 8-byte
+// host access on the fast path, and on any miss / fault the two 4-byte
+// accesses in order, so registers, memory, fault pc and fault address equal
+// the per-register form. An odd last register keeps read32 / write32.
+inline std::string multiword(uint32_t word, bool pairs = false) {
     const bool load = (word >> 26) == 46;
     const uint32_t first = (word >> 21) & 31;
     const uint32_t ra = (word >> 16) & 31;
@@ -67,13 +84,26 @@ inline std::string multiword(uint32_t word) {
                                 : "cpu.gpr[" + std::to_string(ra) + "]") +
                        " + static_cast<uint32_t>(" +
                        std::to_string(displacement) + ");\n";
-    for (uint32_t reg = first, offset = 0; reg < 32; ++reg, offset += 4) {
+    for (uint32_t reg = first, offset = 0; reg < 32;) {
         const std::string address =
             "nwii_ea + " + std::to_string(offset) + "u";
+        if (pairs && reg + 1 < 32) {
+            const std::string r0 = std::to_string(reg), r1 = std::to_string(reg + 1);
+            text += load ? "        { const uint64_t nwii_w = nwii::runtime::pin::load2(memory, " + address +
+                               ", cpu.pc); cpu.gpr[" + r0 + "] = static_cast<uint32_t>(nwii_w >> 32); cpu.gpr[" +
+                               r1 + "] = static_cast<uint32_t>(nwii_w); }\n"
+                         : "        nwii::runtime::pin::store2(memory, " + address + ", static_cast<uint32_t>(cpu.gpr[" +
+                               r0 + "]), static_cast<uint32_t>(cpu.gpr[" + r1 + "]), cpu.pc);\n";
+            reg += 2;
+            offset += 8;
+            continue;
+        }
         text += load ? "        cpu.gpr[" + std::to_string(reg) +
                            "] = memory.read32(" + address + ", cpu.pc);\n"
                      : "        memory.write32(" + address + ", cpu.gpr[" +
                            std::to_string(reg) + "], cpu.pc);\n";
+        ++reg;
+        offset += 4;
     }
     return text + "    }\n    cpu.pc += 4;\n";
 }
@@ -81,9 +111,14 @@ inline std::string multiword(uint32_t word) {
 // The plain body text, retargeted at the helpers built over the views.
 // `fault` (nxfault --fault-access): the helpers over the unchecked fault
 // memory view of runtime/fault_access.h instead.
-inline std::string retarget(std::string body, bool fault = false) {
+// `leaf` (nxleafblk --leaf-blocks): the leaf view of runtime/leaf_access.h.
+// `fpr` (nxfpr --fpr-local, leaf bodies only): the FPR-local helpers of
+// runtime/fpr_local.h.
+inline std::string retarget(std::string body, bool fault = false, bool leaf = false, bool fpr = false) {
     constexpr std::string_view from = "nwii::runtime::ppc::";
-    const std::string_view to = fault ? "nwii::runtime::pin::fault::ppc::" : "nwii::runtime::pin::ppc::";
+    const std::string_view to = fpr ? "nwii::runtime::pin::leaff::ppc::"
+                                : leaf ? "nwii::runtime::pin::leaf::ppc::"
+                                : fault ? "nwii::runtime::pin::fault::ppc::" : "nwii::runtime::pin::ppc::";
     for (size_t at = 0; (at = body.find(from, at)) != std::string::npos;
          at += to.size())
         body.replace(at, from.size(), to);
@@ -104,17 +139,27 @@ inline std::string declaration(std::string_view plain) {
 // (nwii_t<tier>_<symbol>_p; symbol(plain) is then an alias); empty = symbol(plain).
 // `fault` (nxfault --fault-access): the pinned form's memory is the
 // unchecked view of runtime/fault_access.h.
+// `leaf_start` (nxleafblk --leaf-blocks): the block's first pc as a literal;
+// non-empty = the memory view is the leaf view (it bails, see leaf_access.h).
+// `fpr` (nxfpr --fpr-local, with leaf_start): the FPR-local context view and
+// the leaf memory view over it (runtime/fpr_local.h).
 inline std::string head(std::string_view plain, bool pinned_form,
                         std::string_view mark = {}, const std::string& body = {},
-                        bool fault = false) {
+                        bool fault = false, const std::string& leaf_start = {}, bool fpr = false) {
     std::string text = "\nextern \"C\" " + std::string(mark) + "NWII_PIN_CC void " +
                        (body.empty() ? symbol(plain) : body) +
                        "(NWII_PIN_PARAMS) {\n";
     if (pinned_form) {
-        text += "    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,\n"
+        const bool local = fpr && !leaf_start.empty();
+        text += std::string(local ? "    nwii::runtime::pin::CPUContextViewF cpu{nwii_pin_cpu, nwii_pin_budget,\n"
+                                  : "    nwii::runtime::pin::CPUContextView cpu{nwii_pin_cpu, nwii_pin_budget,\n") +
                 "        nwii_pin_g0, nwii_pin_g1, nwii_pin_g2, nwii_pin_g3, nwii_pin_g4};\n"
-                + std::string(fault ? "    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"
-                                    : "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n");
+                + (!leaf_start.empty()
+                       ? std::string(local ? "    nwii::runtime::pin::leaff::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, "
+                                           : "    nwii::runtime::pin::leaf::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base, cpu, ") +
+                             leaf_start + "};\n"
+                       : std::string(fault ? "    nwii::runtime::pin::fault::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"
+                                           : "    nwii::runtime::pin::GuestMemoryView memory{nwii_pin_attr, nwii_pin_base};\n"));
     } else {
         text += "    nwii::runtime::CPUContext& cpu = nwii_pin_cpu;\n"
                 "    nwii::runtime::GuestMemory& memory = nwii::runtime::pin::memory_object();\n"

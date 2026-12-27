@@ -26,6 +26,9 @@ public:
     // Shared mode only: copies a 1280x720 RGBA8 DkImage of the shared device into the next swapchain image and
     // presents it, ordered after everything already submitted on the shared queue. No CPU wait.
     int present_gpu_image(const void* dk_image);
+    // plantfix NWIIU_NX_BADGE_PATCH: the same, plus a small opaque RGBA patch (tightly packed w x h rows, at most
+    // badgepatch::kMaxW x kMaxH) copied over the image at (x, y) after it, before the overlay strip. No CPU wait.
+    int present_gpu_image(const void* dk_image, const uint8_t* patch, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
     // Reads the last presented image back (RGBA8, 1280x720), for the self-capture.
     bool read_back(std::vector<uint8_t>& out);
     // nxsplash: reads any 1280x720 RGBA8 DkImage of the shared device back to the CPU (waits for the queue).

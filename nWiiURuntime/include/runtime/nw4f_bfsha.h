@@ -40,6 +40,9 @@ struct Stage {
     uint8_t tag = 0;
     uint32_t record_offset = 0;
     std::vector<uint32_t> dl_words;  // host-endian PM4 words (trailing padding dropped)
+    // Only when the packet walk, unbounded, runs on into the next record's list: that longer list (older scans'
+    // view of this stage). The shipped pipeline lists of some titles were keyed from it, so the scan indexes both.
+    std::vector<uint32_t> dl_words_overrun;
     std::vector<uint8_t> program;    // raw GPU program bytes (the record's size)
     // File bytes following the record's program (up to kProgramTail): some stage
     // display lists declare a larger SQ_PGM_SIZE than the record (the runtime

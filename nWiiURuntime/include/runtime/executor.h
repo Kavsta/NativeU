@@ -1,8 +1,10 @@
 #pragma once
 #include "runtime/hot_imports.h"
 
+#include "runtime/ppc_semantics.h"  // RelocSite (nxleafblk --reloc-static)
 #include "runtime/execution_image.h"
 #include "runtime/block_chain.h"
+#include "runtime/shard_abi.h"
 
 #include <array>
 #include <atomic>
@@ -60,7 +62,9 @@ struct ExecutionStop {
     bool hle_trace_truncated{};
 };
 
-enum class HleAction { return_to_lr, reschedule, exit };
+// resume (nxslice, slice_inline.h): the handler replaced the context (cpu.pc is where the thread goes on) and the
+// scheduler decided the thread keeps its core: continue at cpu.pc in the same slice, no slice end.
+enum class HleAction { return_to_lr, reschedule, exit, resume };
 enum class SliceCategory { quantum, reschedule, terminal };
 
 struct ExecutionSlice {
@@ -68,10 +72,7 @@ struct ExecutionSlice {
     std::optional<ExecutionStop> terminal;
 };
 
-using NativeThunk = void (*)(CPUContext&, GuestMemory&);
-// pinregs: a block body in the pinned convention of runtime/pinned_args.h,
-// type-erased so this header does not need that one.
-using PinnedBlock = void (*)();
+// NativeThunk and PinnedBlock: runtime/shard_abi.h (buildsplit; generated shards include that header, not this one).
 
 // Host-thread mode (NWIIU_HOST_THREADS): every HLE call runs inside this gate
 // so Cafe OS state (scheduler, sync objects, heaps, FS, GX2) is only touched
@@ -83,6 +84,7 @@ public:
     virtual void leave() = 0;
 };
 using HleHandler = std::function<HleAction(CPUContext&, GuestMemory&)>;
+struct ImportTls;  // nximport: executor.cpp, the per-host-thread import state
 
 class Executor {
 public:
@@ -122,6 +124,11 @@ public:
     // declaration (hand-written dispatchers, tests, older modules that tested
     // every transition) any address is accepted.
     void declare_patch_coverage(std::span<const uint32_t> addresses);
+    // nxleafblk --reloc-static: the generated registry hands over every
+    // relocated branch site; g_reloc_static_ok is set when each word in this
+    // image decodes to the baked target (relocated_branch_target), else the
+    // blocks keep reading their words. Returns the result.
+    bool arm_static_relocations(std::span<const RelocSite> sites);
     uint64_t native_dispatch_count() const {
         return native_dispatch_count_.load(std::memory_order_relaxed);
     }
@@ -162,9 +169,14 @@ public:
         uint64_t bails{};      // nxguest --bail-miss: instructions handed to the interpreter
         uint64_t bail_class[5]{};  // GuestMemory::miss_class of the bailed access
         uint32_t bail_page{};      // most frequent bailed page in the window (sampled 1/16)
+        uint64_t direct_imports{};  // nximport --direct-imports: imports run in place from a block
+        uint64_t direct_misses{};   // pin::import_entry entered, import left to the executor
+        uint64_t stale_entries{};   // nxctxkeep: lean-loop arrivals with chaining off by a passed endpoint
     };
     static void set_exit_causes(bool enabled);
     static ExitCauses exit_causes();
+    static bool exit_causes_on();      // nximport: pin::import_entry's miss count
+    static void note_direct_miss();
     void register_hle(uint32_t address, HleHandler handler);
     // pmstall NWIIU_HOT_IMPORT (hot_imports.h): a gate-free fast handler tried before the registered handler on
     // the lean import path; it completes the call (true) or declines without side effects (false).
@@ -179,8 +191,16 @@ public:
     ExecutionSlice run_slice(CPUContext& cpu,
                              uint64_t absolute_instruction_endpoint,
                              uint32_t active_thread);
+    // nximport --direct-imports (runtime/direct_import.h): run the import at
+    // cpu.pc from inside a chain, as the lean loop would. Called by
+    // pin::import_entry with the context flushed and the slice not exhausted.
+    // True = handled and returned through lr (cpu.pc == cpu.lr), go on in
+    // place; false = left to the executor (cpu.import_pending says why, 0 =
+    // nothing was done).
+    bool direct_import(CPUContext& cpu);
 
 private:
+    bool lean_import_one(CPUContext& cpu, bool leaf_imports, bool mem_ungated, bool mutex_thin, ImportTls& tls);
     ExecutionStop with_faulting_word(ExecutionStop stop) const;
     [[noreturn]] void unsupported(uint32_t pc, const char* reason);
     // nxguest: one layout with the generated code's view (block_chain.h).

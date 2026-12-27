@@ -261,9 +261,95 @@ void test_commit_failure_throws_and_leaves_page_untouched() {
     uninstall();
 }
 
+// nxfaultheap: host-only range table (merge, order, limits).
+void test_host_only_table() {
+    using nwii::runtime::GuestRange;
+    nwii::runtime::clear_host_only_ranges();
+    GuestRange r[nwii::runtime::kMaxHostOnlyRanges + 2];
+    test::require(!nwii::runtime::declare_host_only_range(0x1000, 0), "empty range refused");
+    test::require(!nwii::runtime::declare_host_only_range(0xFFFFF000u, 0x2000), "wrapping range refused");
+    test::require(nwii::runtime::declare_host_only_range(0x50000000, 0x1000000), "declare");
+    test::require(nwii::runtime::declare_host_only_range(0x50000000, 0x1000000), "repeat");
+    test::require(nwii::runtime::host_only_ranges(r, 4) == 1, "repeat merged");
+    test::require(nwii::runtime::declare_host_only_range(0x40000000, 0x1000), "lower range");
+    test::require(nwii::runtime::declare_host_only_range(0x51000000, 0x1000), "adjacent above");
+    test::require(nwii::runtime::declare_host_only_range(0x4FFFF000, 0x2000), "overlapping below");
+    size_t n = nwii::runtime::host_only_ranges(r, 4);
+    test::require(n == 2 && r[0].address == 0x40000000 && r[0].size == 0x1000 && r[1].address == 0x4FFFF000 &&
+                      r[1].size == 0x1002000,
+                  "sorted + merged");
+    test::require(nwii::runtime::host_only_overlaps(0x50FFFFFF, 1) && nwii::runtime::host_only_overlaps(0x3FFFFFFF, 2) &&
+                      !nwii::runtime::host_only_overlaps(0x3FFFFFFF, 1) && !nwii::runtime::host_only_overlaps(0x51001000, 4) &&
+                      !nwii::runtime::host_only_overlaps(0x40000000, 0),
+                  "overlap test");
+    nwii::runtime::clear_host_only_ranges();
+    for (uint32_t i = 0; i < nwii::runtime::kMaxHostOnlyRanges; ++i)
+        test::require(nwii::runtime::declare_host_only_range(0x10000000u + i * 0x100000u, 0x1000), "fill table");
+    test::require(!nwii::runtime::declare_host_only_range(0x70000000, 0x1000), "table full refused");
+    test::require(nwii::runtime::declare_host_only_range(0x10000800, 0x100), "merge into an entry still fits");
+    n = nwii::runtime::host_only_ranges(r, nwii::runtime::kMaxHostOnlyRanges + 2);
+    test::require(n == nwii::runtime::kMaxHostOnlyRanges, "count kept");
+    for (size_t i = 1; i < n; ++i) test::require(r[i - 1].address < r[i].address, "still sorted");
+    nwii::runtime::clear_host_only_ranges();
+}
+
+// nxfaultheap: policy hybrid = map except the host-only ranges, which are backed on first use (policy touch).
+void test_hybrid_policy() {
+    nwii::runtime::clear_host_only_ranges();
+    // Host-only: the upper 3 MiB of kData minus a 64 KiB granule, plus a whole separate mapping.
+    constexpr uint32_t kHostLo = kData + 0x100000, kScratch = 0x50000000;
+    test::require(nwii::runtime::declare_host_only_range(kHostLo, 0x300000), "declare in kData");
+    test::require(nwii::runtime::declare_host_only_range(kScratch, 0x200000), "declare scratch");
+    install(ArenaCommitPolicy::hybrid);
+    GuestMemory m(GmemMode::fast);
+    map_layout(m);
+    m.map(kScratch, 0x200000, {true, true, false});
+    test::require(committed(kData) && committed(kData + 0xfffff), "committed part backed at map()");
+    test::require(committed(kRom), "other mappings backed at map()");
+    for (uint32_t a = kHostLo; a < kHostLo + 0x300000; a += kGranule) test::require(!committed(a), "host-only not backed");
+    for (uint32_t a = kScratch; a < kScratch + 0x200000; a += kGranule) test::require(!committed(a), "scratch not backed");
+    test::require(g_committed.size() == (0x100000 + 0x100000) / kGranule, "exactly the non-host-only granules");
+    const uint64_t calls = g_calls;
+    // Committed part: no commit on touch.
+    m.write32(kData + 0x10, 3, 0);
+    test::require(g_calls == calls && m.read32(kData + 0x10, 0) == 3, "committed part: no hook call");
+    // Host-only part: touch semantics.
+    test::require(m.read32(kHostLo + 0x20000, 0) == 0 && !committed(kHostLo + 0x20000), "untouched host-only reads 0");
+    m.write32(kHostLo + 0x20000, 0x1234, 0);
+    test::require(committed(kHostLo + 0x20000) && m.read32(kHostLo + 0x20000, 0) == 0x1234, "write backs its granule");
+    std::vector<uint8_t> buf(0x30000, 0xEE);
+    m.read_bytes(kScratch + 0x8000, buf, 0);
+    test::require(buf[0] == 0 && buf.back() == 0 && committed(kScratch + 0x8000) && committed(kScratch + 0x37fff),
+                  "read_bytes over the scratch backs the range");
+    // A range straddling the committed part and the host-only part.
+    std::vector<uint8_t> w(0x20000, 0x5A);
+    m.write_bytes(kHostLo - 0x10000, w, 0);
+    test::require(committed(kHostLo + 0xffff) && m.read8(kHostLo + 0xfff0, 0) == 0x5A, "straddling write backs");
+    uint8_t* span = m.checked_span(kScratch + 0x100000, 0x1000, 0, MemoryAccess::write);
+    test::require(span != nullptr && committed(kScratch + 0x100000), "span backs host-only bytes");
+    span[0xfff] = 9;  // would crash on an unbacked page
+    m.mark_written(kScratch + 0x100000, 0x1000);
+    test::require(m.read8(kScratch + 0x100fff, 0) == 9, "span write seen");
+    uninstall();
+    // The declaration changes nothing under policy map.
+    install(ArenaCommitPolicy::map);
+    {
+        GuestMemory mm(GmemMode::fast);
+        mm.map(kScratch, 0x200000, {true, true, false});
+        test::require(committed(kScratch + 0x1f0000), "map policy ignores host-only declarations");
+    }
+    uninstall();
+    nwii::runtime::clear_host_only_ranges();
+}
+
 // Random mixed accesses: the committed arena gives the same bytes and the same faults as the legacy paged store.
 void test_fuzz_against_paged_store() {
-    for (const ArenaCommitPolicy policy : {ArenaCommitPolicy::touch, ArenaCommitPolicy::map}) {
+    for (const ArenaCommitPolicy policy : {ArenaCommitPolicy::touch, ArenaCommitPolicy::map, ArenaCommitPolicy::hybrid}) {
+        nwii::runtime::clear_host_only_ranges();
+        if (policy == ArenaCommitPolicy::hybrid) {
+            test::require(nwii::runtime::declare_host_only_range(kData + 0x1fe000, 0x101000), "fuzz host-only");
+            test::require(nwii::runtime::declare_host_only_range(kRom + 0x800, 0x1000), "fuzz host-only rom");
+        }
         install(policy);
         GuestMemory a(GmemMode::fast);
         uninstall();
@@ -272,7 +358,7 @@ void test_fuzz_against_paged_store() {
         test::require(a.has_arena() && !b.has_arena(), "one arena, one paged store");
         map_layout(a);
         map_layout(b);
-        std::mt19937 rng(policy == ArenaCommitPolicy::touch ? 7 : 11);
+        std::mt19937 rng(policy == ArenaCommitPolicy::touch ? 7 : policy == ArenaCommitPolicy::map ? 11 : 13);
         const std::array<uint32_t, 5> bases{kData, kData + 0x1ff000, kData + 0x3ff000, kRom, kHole};
         for (int i = 0; i < 20000; ++i) {
             const uint32_t addr = bases[rng() % bases.size()] + (rng() % 0x3000);
@@ -303,6 +389,7 @@ void test_fuzz_against_paged_store() {
             test::require(ra == rb, "same value as the paged store");
         }
         uninstall();
+        nwii::runtime::clear_host_only_ranges();
     }
 }
 }  // namespace
@@ -313,6 +400,8 @@ int main() {
     test_every_pointer_path_backs_first();
     test_faults_do_not_commit();
     test_commit_failure_throws_and_leaves_page_untouched();
+    test_host_only_table();
+    test_hybrid_policy();
     test_fuzz_against_paged_store();
     return 0;
 }

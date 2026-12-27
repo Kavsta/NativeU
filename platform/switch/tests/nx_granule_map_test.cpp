@@ -51,6 +51,16 @@ int main() {
     int n = 0;
     ok = nwii::nx::commit_range(map, 20 * MiB, 8 * MiB, [&](uint64_t, uint64_t) { return ++n < 1; });
     CHECK(!ok && n == 1 && !map.committed(10));
+    // nxfaultheap: committed_in counts whole granules overlapping the range
+    CHECK(map.committed_in(0, 1) == 2 * MiB);                 // granule 0 committed
+    CHECK(map.committed_in(MiB, 4 * MiB) == 6 * MiB);         // touches granules 0..2
+    CHECK(map.committed_in(0, 0) == 0);
+    CHECK(map.committed_in(1ull << 40, MiB) == 0);            // past the window
+    {
+        uint64_t sum = 0;
+        for (uint64_t g = 0; g < map.granule_count(); ++g) sum += map.committed_in(g * 2 * MiB, 2 * MiB);
+        CHECK(sum == map.committed_bytes());
+    }
     // clear() releases
     map.clear({0, 6});
     CHECK(map.committed_bytes() == 0);

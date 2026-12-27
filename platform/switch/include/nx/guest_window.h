@@ -13,7 +13,9 @@
 //   NWIIU_NX_GUEST_WINDOW = 0 (default: old behaviour) | 1 / auto (svcMapPhysicalMemory if there is a system
 //                           resource, else code memory) | codemem (code memory only) | physical (physical only)
 //   NWIIU_NX_WINDOW_COMMIT = touch (default with the word on: back 2 MiB granules on first use) | map (back every
-//                           guest mapping whole at map(): the nxm1 behaviour, ~1.35 GiB for Yoshi)
+//                           guest mapping whole at map(): the nxm1 behaviour, ~1.35 GiB for Yoshi) | hybrid
+//                           (nxfaultheap: map, except host-only ranges such as the 256 MiB GX2 replay scratch, which
+//                           are backed on first use: for fault codegen on hosts without data aborts, memory_commit.h)
 // The word on implies NWIIU_GMEM_FAST=1 (fast arena) unless env.txt sets it, and NWIIU_NX_WINDOW=none is ignored.
 #pragma once
 
@@ -29,6 +31,7 @@ enum class GuestWindowKind : uint8_t { off, automatic, codemem, physical };
 struct GuestWindowConfig {
     GuestWindowKind kind{GuestWindowKind::off};
     bool commit_on_touch{false};  // memory_commit.h policy touch (else map)
+    bool commit_hybrid{false};    // nxfaultheap: policy hybrid (commit_on_touch is then false)
     bool try_physical() const { return kind == GuestWindowKind::automatic || kind == GuestWindowKind::physical; }
     bool try_codemem() const { return kind == GuestWindowKind::automatic || kind == GuestWindowKind::codemem; }
     bool on() const { return kind != GuestWindowKind::off; }
@@ -46,7 +49,8 @@ inline GuestWindowConfig parse_guest_window(const char* word, const char* commit
         c.kind = GuestWindowKind::automatic;  // "1", "auto", anything else that is not off
     }
     // Off: the old nxm1 window (NWIIU_NX_WINDOW=eager with a system resource) keeps committing whole mappings.
-    c.commit_on_touch = c.on() && !(commit != nullptr && std::strcmp(commit, "map") == 0);
+    c.commit_hybrid = c.on() && commit != nullptr && std::strcmp(commit, "hybrid") == 0;
+    c.commit_on_touch = c.on() && !c.commit_hybrid && !(commit != nullptr && std::strcmp(commit, "map") == 0);
     return c;
 }
 
@@ -81,6 +85,26 @@ public:
         cursor_ += bytes;
         left_ -= bytes;
         taken_ += bytes;
+        return out;
+    }
+    // nxfaultheap: up to `bytes` (a multiple of the granule) of backing. When the current slab still holds at least
+    // one granule but less than `bytes`, its tail is handed out first (*got < bytes; the caller asks again for the
+    // rest) instead of being left unused behind a new slab: touch runs held ~128 MiB of such tails (backing 1008 MiB
+    // for 880 MiB committed). Otherwise as take(): *got = bytes, or nullptr / *got = 0 when out of memory.
+    uint8_t* take_some(uint64_t bytes, uint64_t* got) {
+        *got = 0;
+        if (bytes == 0 || bytes % granule_ != 0) return nullptr;
+        if (cursor_ != nullptr && left_ >= granule_ && left_ < bytes) {
+            const uint64_t part = left_ / granule_ * granule_;
+            uint8_t* out = cursor_;
+            cursor_ += part;
+            left_ -= part;
+            taken_ += part;
+            *got = part;
+            return out;
+        }
+        uint8_t* out = take(bytes);
+        if (out != nullptr) *got = bytes;
         return out;
     }
     // A piece that could not be mapped goes back if it is the last one taken (the common failure case).

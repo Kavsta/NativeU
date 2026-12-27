@@ -39,7 +39,7 @@
 // nxslow boot gate (NWIIU_BOOT_CARD=N, N >= 1; default off): the card is up from the first swap
 // until the first swap that issued at least N GPU draws (the game's first real picture; boot-time
 // swaps of a cleared window have 0 draws), then leaves by the usual exit_good / hold / fade rules.
-// While the gate is open and no swap arrives for NWIIU_BOOT_CARD_IDLE_MS (default 250) the
+// While the gate is open and no swap arrives for NWIIU_BOOT_CARD_IDLE_MS (default 33; nxcard, was 250 = a 4 fps card) the
 // render thread redraws the card on its own (idle_card_due), so the spinner keeps moving through a
 // long blocking load with no swaps at all. Without NWIIU_LOAD_OVERLAY the boot gate is the only
 // reason (fallback / skipped / unpatched / no-scan / stall are off), so in-game behaviour is unchanged.
@@ -71,7 +71,7 @@ struct Config {
     uint32_t exit_good{3};
     uint64_t fade_ms{200};
     uint32_t boot_draws{0};     // nxslow NWIIU_BOOT_CARD: 0 = no boot gate
-    uint64_t boot_idle_ms{250}; // nxslow NWIIU_BOOT_CARD_IDLE_MS
+    uint64_t boot_idle_ms{33};  // nxslow NWIIU_BOOT_CARD_IDLE_MS (nxcard: 250 -> 33, the spinner/bar move at ~30 Hz)
 };
 
 // Strict unsigned parse; garbage / negative / overflow / empty keeps `fallback`.

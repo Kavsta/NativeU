@@ -27,6 +27,11 @@ int main() {
     CHECK(root() == "/switch/nxport-pmcs");
     CHECK(path("env.txt") == "/switch/nxport-pmcs/env.txt");
     CHECK(log_file("log.txt") == "sdmc:/nxport/pmcs_log.txt");
+    // pmcsb31: the picker (profiles/ + env.txt base) and the splash follow the title; Yoshi stays where it was
+    CHECK(picker_root_for("yoshi") == "/switch/nxport-yoshi");
+    CHECK(picker_root() == "/switch/nxport-pmcs");
+    CHECK(splash_file_for("yoshi") == "/switch/nxport-yoshi/splash.img");
+    CHECK(splash_file() == "/switch/nxport-pmcs/splash.img");
 
     // Yoshi: the build default under content/code (unchanged behaviour)
     files = {"/switch/nxport-yoshi/content/code/pj023.rpx"};

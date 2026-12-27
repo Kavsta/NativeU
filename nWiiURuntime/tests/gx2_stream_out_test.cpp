@@ -7,6 +7,7 @@
 #include "runtime/so_spirv.h"
 #include "test_support.h"
 #include <filesystem>
+#include <stdexcept>
 
 #include <cstdio>
 #include <cstdlib>
@@ -117,6 +118,52 @@ void test_translation() {
     std::filesystem::remove_all(dir);
 }
 
+// eatcrash (2026-12-26): with SO_SPIRV_LAZY the SPIR-V of a CPU-rejected kernel (or of a refused CPU job's GPU
+// fallback) is compiled late, outside translate's try. On NX the shaderc stand-in throws when the pack has no spv
+// for the kernel ("Latte stream-out: nx: no offline SPIR-V for <key>"); that escaped the render thread ->
+// std::terminate (card: crash when Yoshi is eaten; rig b39 swap 3190). ensure() must never throw: it reports the
+// failure (error text, stats.failed) so the caller skips the job like the in-line path's kernel-error, and it does
+// not retry a failed kernel on every job.
+void test_lazy_missing_spirv() {
+    namespace zs = nwii::runtime::sospirv;
+    const auto program = stream_program(0x7);
+    const std::vector<LatteVertexInput> inputs{{0, 0, 0, 35, 0, false, {0, 1, 2, 3}, 0}};
+    const auto lazy = translate_streamout_compute(program, {}, inputs, false);
+    int calls = 0;
+    const auto missing = [&](const std::string&) -> std::vector<uint32_t> {
+        ++calls;
+        throw std::runtime_error("Latte stream-out: nx: no offline SPIR-V for 42509d2b6f96bb91");
+    };
+    zs::Stats st;
+    std::vector<uint32_t> spirv;
+    std::string error;
+    bool threw = false, ok = true;
+    try {
+        ok = zs::ensure(spirv, error, lazy.glsl, "", missing, st);
+    } catch (...) {
+        threw = true;
+    }
+    test::require(!threw, "late compile failure does not escape ensure()");
+    test::require(!ok && spirv.empty() && error.find("no offline SPIR-V") != std::string::npos && st.failed == 1,
+                  "failure reported: false, error text, failed counted");
+    threw = false;
+    try {
+        ok = zs::ensure(spirv, error, lazy.glsl, "", missing, st);
+    } catch (...) {
+        threw = true;
+    }
+    test::require(!threw && !ok && calls == 1 && st.failed == 1, "a failed kernel is not recompiled per job");
+    const auto empty = [&](const std::string&) { return std::vector<uint32_t>{}; };
+    std::vector<uint32_t> s2;
+    std::string e2;
+    test::require(!zs::ensure(s2, e2, lazy.glsl, "", empty, st) && !e2.empty() && st.failed == 2,
+                  "empty SPIR-V is a failure too");
+    std::vector<uint32_t> s3;
+    std::string e3;
+    test::require(zs::ensure(s3, e3, lazy.glsl, "", latte_streamout_spirv, st) && !s3.empty() && e3.empty(),
+                  "a compiling kernel gets its SPIR-V");
+}
+
 // CF: VTX clause (2 fetches at byte 16) + end; fetches from uniform blocks
 // 0 and 1 (resource 0x80 + n) into R1 / R2.
 std::vector<uint8_t> two_block_fetch_program() {
@@ -164,6 +211,7 @@ int main() {
     test_buffer_desc();
     test_plan_and_advance();
     test_translation();
+    test_lazy_missing_spirv();
     test_two_fetch_blocks();
     std::puts("gx2_stream_out_test: ok");
     return 0;

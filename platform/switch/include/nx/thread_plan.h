@@ -26,7 +26,7 @@
 
 namespace nwii::nx::threadplan {
 
-enum class Kind : uint8_t { guest = 0, render = 1, worker = 2, loader = 3, audio = 4, profiler = 5 };
+enum class Kind : uint8_t { guest = 0, render = 1, worker = 2, loader = 3, audio = 4, profiler = 5, resolve = 6 };
 
 inline const char* kind_name(Kind k) {
     switch (k) {
@@ -36,6 +36,7 @@ inline const char* kind_name(Kind k) {
     case Kind::loader: return "loader";
     case Kind::audio: return "audio";
     case Kind::profiler: return "profiler";
+    case Kind::resolve: return "resolve";
     }
     return "?";
 }
@@ -47,12 +48,18 @@ inline constexpr int kWorker = 0x3B;
 inline constexpr int kLoader = 0x3C;
 inline constexpr int kAudio = 0x2B;
 inline constexpr int kProfiler = 0x1E;
+// nxresolve1: the resolve helper (NWIIU_NX_RESOLVE_AHEAD) on the worker core, below everything else there so it
+// runs only while that core would idle: 0x3C (under the time-sliced 0x3B workers) by default, also with
+// NWIIU_NX_PRIO=0 (its creation priority would preempt the Cafe worker); c2prio (Cafe worker cooperative 0x30)
+// lifts it to 0x31, one step below.
+inline constexpr int kResolve = 0x3C;
+inline constexpr int kResolveC2 = 0x31;
 
 // Priority to apply when a thread announces `kind`; -1 = leave it. `prio_env` = NWIIU_NX_PRIO.
 inline bool priorities_on(const char* prio_env) { return prio_env == nullptr || prio_env[0] != '0'; }
 
 inline int role_priority(Kind kind, bool on) {
-    if (!on) return kind == Kind::loader ? kLoader : -1;  // nxslow kept the loader step; nothing else
+    if (!on) return kind == Kind::loader ? kLoader : kind == Kind::resolve ? kResolve : -1;  // nxslow kept the loader step
     switch (kind) {
     case Kind::guest: return kGuestBoot;
     case Kind::render: return kRender;
@@ -60,6 +67,7 @@ inline int role_priority(Kind kind, bool on) {
     case Kind::loader: return kLoader;
     case Kind::audio: return kAudio;
     case Kind::profiler: return kProfiler;
+    case Kind::resolve: return kResolve;
     }
     return -1;
 }
@@ -185,6 +193,7 @@ struct Place { int core; uint32_t mask; int prio; };
 inline Place place(Plan applied, Kind kind, bool cafe_worker, Place base) {
     if (applied == Plan::c2prio) {
         if (cafe_worker && kind == Kind::worker) base.prio = kCafeWorkerCoop;
+        if (kind == Kind::resolve) base.prio = kResolveC2;
         return base;
     }
     if (applied == Plan::c3bg) {

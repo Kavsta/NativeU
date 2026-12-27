@@ -127,6 +127,25 @@ inline const uint8_t* glyph(char c) {
     return glyphs()[(u >= 0x20 && u <= 0x7E) ? u - 0x20 : '?' - 0x20];
 }
 
+// nxcard: SDL_RenderDebugText for the Switch shim. A glyph as horizontal runs of lit pixels: row 0..7, first column
+// 0..7, length 1..8 (bit 0 = leftmost). Returns the run count (<= 32); the shim fills one rectangle per run.
+struct GlyphRun { uint8_t y, x, len; };
+inline int glyph_runs(char c, GlyphRun* out) {
+    const uint8_t* gl = glyph(c);
+    int n = 0;
+    for (int gy = 0; gy < 8; ++gy) {
+        int gx = 0;
+        while (gx < 8) {
+            if (!((gl[gy] >> gx) & 1u)) { ++gx; continue; }
+            int e = gx;
+            while (e < 8 && ((gl[gy] >> e) & 1u)) ++e;
+            out[n++] = GlyphRun{uint8_t(gy), uint8_t(gx), uint8_t(e - gx)};
+            gx = e;
+        }
+    }
+    return n;
+}
+
 // Rasterise lines into an RGBA8 image (pitch in pixels). Background dark, text light; ' ' and '\0' end-of-line
 // cells are background. Colour per line: line 0 yellow (pad), others white; a line starting with '!' is red.
 inline void render(uint8_t* rgba, uint32_t pitch_px, uint32_t w, uint32_t h, const char (*lines)[kCols + 1], int n) {

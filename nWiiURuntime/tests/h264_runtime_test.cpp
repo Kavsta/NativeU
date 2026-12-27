@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 #include "runtime/h264_stats.h"
@@ -131,9 +132,13 @@ struct Clip {
 
 Clip encode_clip() {
     Clip clip;
+    // nxtsantri: VideoToolbox runs the output callback on its own thread and
+    // CompleteFrames waits for it inside the (uninstrumented) framework, so
+    // TSan sees no happens-before; the mutex makes the hand-off explicit.
     struct Capture {
         std::vector<uint8_t>* out;
         bool ok = false;
+        std::mutex mutex;
     } capture{&clip.annexb};
 
     VTCompressionSessionRef session{};
@@ -143,6 +148,7 @@ Clip encode_clip() {
         [](void* ref, void*, OSStatus status, VTEncodeInfoFlags,
            CMSampleBufferRef sample) {
             auto& cap = *static_cast<Capture*>(ref);
+            std::lock_guard lock(cap.mutex);
             if (status != 0 || sample == nullptr) return;
             const auto format = CMSampleBufferGetFormatDescription(sample);
             const auto put_nal = [&](const uint8_t* p, size_t n) {
@@ -226,8 +232,11 @@ Clip encode_clip() {
     CVPixelBufferRelease(pixels);
     VTCompressionSessionInvalidate(session);
     CFRelease(session);
-    test::require(capture.ok && clip.annexb.size() > 16,
-                  "the encoder produced an Annex B access unit");
+    {
+        std::lock_guard lock(capture.mutex);
+        test::require(capture.ok && clip.annexb.size() > 16,
+                      "the encoder produced an Annex B access unit");
+    }
     return clip;
 }
 
