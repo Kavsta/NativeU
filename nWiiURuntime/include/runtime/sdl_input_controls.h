@@ -7,6 +7,7 @@
 #include "runtime/pad_poller.h"
 #include "runtime/sdl_controller.h"
 
+#include <atomic>
 #include <mutex>
 #include <optional>
 
@@ -119,6 +120,7 @@ public:
     VpadInput read(const MacMenuControls& menu) {
         std::lock_guard lock(mu_);
         const bool editing = menu.editing_input();
+        editing_.store(editing, std::memory_order_relaxed);  // the pad thread honours it too
         const auto source = bindings_.source;
         const auto enabled = [source, editing](InputSource type) {
             return !editing && (source == InputSource::automatic || source == type);
@@ -248,9 +250,12 @@ public:
 
     // The pad thread's sample: pump the gamepad driver, then read the pad through
     // the current bindings. false = no pad (or the pad source is disabled).
+    void set_editing_for_test(bool editing) { editing_.store(editing, std::memory_order_relaxed); }
     bool sample_gamepad(VpadInput& out) {
         SDL_UpdateGamepads();  // thread-safe; keeps state fresh while the main thread is busy rendering
         std::lock_guard lock(mu_);
+        // Menu rebinding (editing_input) mutes every source, the pad thread included.
+        if (editing_.load(std::memory_order_relaxed)) return false;
         if (bindings_.source != InputSource::automatic && bindings_.source != InputSource::gamepad) return false;
         SDL_Gamepad* pad = controller_.gamepad();
         if (pad == nullptr || !SDL_GamepadConnected(pad)) return false;
@@ -261,6 +266,7 @@ public:
 private:
     mutable std::mutex mu_;  // controller_ + bindings_: main thread vs the pad thread
     PadPoller poller_;
+    std::atomic<bool> editing_{false};  // menu is editing input bindings (set by read())
     SdlController controller_;
     DsuController dsu_;
     InputBindings bindings_{input_bindings_for_profile(std::getenv("NWIIU_PROFILE"))};

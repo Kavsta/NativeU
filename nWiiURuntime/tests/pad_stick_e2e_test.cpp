@@ -232,6 +232,14 @@ int sdl_case() {
     test::require(wait_for([](const Guest::Sample& s) {
                       return (s.hold & kL) == (sd::vpad_emulation::l_left | sd::vpad_emulation::l_up);
                   }, 500) >= 0.0, "SDL stick up-left -> LEFT + UP emulation bits");
+    // Menu input editing mutes the pad thread too (the main-thread path always did).
+    controls.set_editing_for_test(true);
+    test::require(wait_for([](const Guest::Sample& s) { return (s.hold & kL) == 0; }, 500) >= 0.0,
+                  "editing input: the pad thread stops feeding the guest");
+    controls.set_editing_for_test(false);
+    test::require(wait_for([](const Guest::Sample& s) {
+                      return (s.hold & kL) == (sd::vpad_emulation::l_left | sd::vpad_emulation::l_up);
+                  }, 500) >= 0.0, "editing done: the pad feeds the guest again");
     // Unplug -> neutral.
     SDL_SetJoystickVirtualAxis(js, SDL_GAMEPAD_AXIS_LEFTX, 0);
     SDL_SetJoystickVirtualAxis(js, SDL_GAMEPAD_AXIS_LEFTY, 0);
