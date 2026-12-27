@@ -1,0 +1,19 @@
+deko3d (https://github.com/devkitPro/deko3d, Zlib licence, (c) fincs and contributors) at 373bfd4 builds
+with this one-line fix: per-render-target blend state wrote the colour dst factor into FuncAlphaDst, so a
+separate alpha dst factor (SDL_GPU dst_alpha_blendfactor) was ignored. Build: dekotools (meson/ninja,
+bison+flex) for dekodef, then `make` in deko3d with this patch applied; point NWIIU_NX_DEKO3D_ROOT at the
+tree (lib/libdeko3d.a + include/).
+---
+diff --git a/source/maxwell/gpu_3d_state.cpp b/source/maxwell/gpu_3d_state.cpp
+index 0a689d1..e6c864d 100644
+--- a/source/maxwell/gpu_3d_state.cpp
++++ b/source/maxwell/gpu_3d_state.cpp
+@@ -127,7 +127,7 @@ void dkCmdBufBindBlendStates(DkCmdBuf obj, uint32_t firstId, DkBlendState const
+ 			getBlendFactorSetting(state.dstColorBlendFactor), // FuncRgbDst
+ 			state.alphaBlendOp,                               // EquationAlpha
+ 			getBlendFactorSetting(state.srcAlphaBlendFactor), // FuncAlphaSrc
+-			getBlendFactorSetting(state.dstColorBlendFactor)  // FuncAlphaDst
++			getBlendFactorSetting(state.dstAlphaBlendFactor)  // FuncAlphaDst
+ 		);
+ 	}
+ }
