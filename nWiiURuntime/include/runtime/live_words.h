@@ -9,6 +9,7 @@
 //   gpu      = the deko3d SDL_GPU shim, at SDL_AcquireGPUCommandBuffer (every per-buffer shadow / table starts over
 //              there; a buffer keeps the values it was acquired with, so one buffer never mixes two settings)
 //   render   = the renderer, at swap (render thread)
+//   audio    = guest owner, at the next adaptive AX service point
 //   platform = applied at once by the server thread (thread core masks / priorities: svcSetThreadCoreMask etc.)
 // Words not listed are boot only: read once at start, SET refuses them. Without the server nothing ever calls set(),
 // the generation stays 0 and every Watch::poll is one load + compare per frame (Mac included).
@@ -24,10 +25,10 @@
 
 namespace nwii::runtime::livew {
 
-enum class Dom : uint8_t { gpu = 0, render = 1, platform = 2 };
-inline constexpr int kDoms = 3;
+enum class Dom : uint8_t { gpu = 0, render = 1, platform = 2, audio = 3 };
+inline constexpr int kDoms = 4;
 inline const char* dom_name(Dom d) {
-    return d == Dom::gpu ? "gpu" : d == Dom::render ? "render" : "platform";
+    return d == Dom::audio ? "audio" : d == Dom::gpu ? "gpu" : d == Dom::render ? "render" : "platform";
 }
 
 struct Spec {
@@ -43,6 +44,7 @@ struct Spec {
 // (DD_REUSE, DRAW_PACKET_N), guest-side capture formats (LIVE_READ, GX2_STAGE, DRAW_PACKET site part), pinned guest
 // values (TARGET_FPS / CADENCE), pack / texture creation words (TILE_CLAMP, BC_FORMATS, HW_ALPHA), threads.
 inline constexpr Spec kSpecs[] = {
+    {"NWIIU_NX_AUDIO_TRIAL", Dom::audio, "boot|adaptive|cap12|swap|budget", "guest AX demand at the next swap, requires adaptive device clock and no direct service"},
     {"NWIIU_NX_BIND_SHADOW", Dom::gpu, "0|1", "drop vb/ib/texture/viewport/scissor binds equal to the bound ones"},
     {"NWIIU_NX_UNIFORM_SKIP", Dom::gpu, "0|1", "drop a uniform push equal to the last push of that slot"},
     {"NWIIU_NX_UNIFORM_HASH", Dom::gpu, "0|1", "UNIFORM_SKIP test by a 64-bit hash (needs UNIFORM_SKIP)"},

@@ -85,6 +85,36 @@ void register_recompiled_blocks(nwii::runtime::Executor& executor);
 
 // profile_target() / profile_hooks(), cut from the generated main.cpp at configure time.
 #include "nx_profile.inc"
+#include "runtime/ax_trial.h"
+namespace {
+struct DecodeTotal {
+    std::atomic<unsigned long long> calls{}, done{}, bad{}, instructions{}, ticks{};
+} decode_totals[2];
+}
+extern "C" void nx_decode_probe(unsigned exit_id, unsigned link, unsigned sp, unsigned long long ins) {
+    // Only instrumented exports call this hook. The entry LR values identify
+    // the two EU v0 decoder paths. Pairs measure inclusive elapsed time.
+    static const bool on = std::getenv("NWIIU_NX_AUDIO_TRIAL") != nullptr;
+    if (!on) return;
+    const unsigned which = exit_id ? exit_id : link==0x02705CE0 ? 1 : link==0x02434F94 ? 2 : 0;
+    if (!which || which > 2) return;
+    struct Mark { unsigned sp; unsigned long long ins, tick; bool open; };
+    static thread_local Mark stamps[2]{};
+    auto& m=stamps[which-1];
+    auto& t=decode_totals[which-1];
+    if (!exit_id) {
+        if(m.open) ++t.bad;
+        m={sp,ins,armGetSystemTick(),true};
+        ++t.calls;
+    } else {
+        if (m.open && m.sp==sp && ins>=m.ins) {
+            t.ticks+=armGetSystemTick()-m.tick;
+            t.instructions+=ins-m.ins;
+            ++t.done;
+        } else ++t.bad;
+        m.open=false;
+    }
+}
 
 extern "C" char* fake_heap_start;  // libnx: the heap hbloader / the loader gave us (fixed for the process)
 extern "C" char* fake_heap_end;
@@ -1251,6 +1281,18 @@ void run_title(void*) {
                     std::fprintf(bench_file, "%s\n", line.c_str());
                     std::fflush(bench_file);
                     nx::log("nxperf: %s", line.c_str());
+                    if (std::getenv("NWIIU_NX_AUDIO_TRIAL")) {
+                        auto& a=runtime::axtrial::stats();
+                        nx::log("nxax: sw=%llu policy=%u changes=%llu req=%llu done=%llu overflow=%llu pending=%u ready=%u transit=%u device=%u last=%u",
+                          (unsigned long long)swaps(), a.active.load(), (unsigned long long)a.policy_changes.load(),
+                          (unsigned long long)a.requested.load(), (unsigned long long)a.completed.load(), (unsigned long long)a.overflow.load(),
+                          a.pending.load(),a.ready.load(),a.in_transit.load(),a.device.load(),a.last.load());
+                        for(unsigned k=0;k<2;k++){
+                            auto& t=decode_totals[k];
+                            nx::log("nxdecode: sw=%llu path=%u calls=%llu done=%llu bad=%llu ins=%llu ticks=%llu",
+                              (unsigned long long)swaps(),k,t.calls.load(),t.done.load(),t.bad.load(),t.instructions.load(),t.ticks.load());
+                        }
+                    }
                     g_cpu_test.report();  // nxcpuclk: next to every bench row
                     nxclk_log();          // nxclocks
                     {

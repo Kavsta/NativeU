@@ -639,6 +639,9 @@ add_test(NAME swap_pacer_test COMMAND swap_pacer_test)
 add_executable(audio_out_test tests/audio_out_test.cpp)
 target_include_directories(audio_out_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME audio_out_test COMMAND audio_out_test)
+add_executable(ax_trial_test tests/ax_trial_test.cpp)
+target_include_directories(ax_trial_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME ax_trial_test COMMAND ax_trial_test)
 add_executable(audio_pace_test tests/audio_pace_test.cpp)
 target_include_directories(audio_pace_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME audio_pace_test COMMAND audio_pace_test)
@@ -2080,6 +2083,13 @@ if(TARGET SDL3::SDL3)
     target_compile_options(renderer_fake_gpu_acensus_test PRIVATE -fno-omit-frame-pointer)
     target_compile_definitions(renderer_fake_gpu_acensus_test PRIVATE NWIIU_TEST_ACENSUS=1)
     add_test(NAME renderer_fake_gpu_acensus_test COMMAND renderer_fake_gpu_acensus_test)
+    # A developer shell may set up real-title captures or automatic input. The
+    # renderer fixtures schedule their own inputs, writes and draw counts.
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.22")
+        set_tests_properties(renderer_fake_gpu_test renderer_fake_gpu_s2_test renderer_fake_gpu_acensus_test
+            PROPERTIES ENVIRONMENT_MODIFICATION
+            "NWIIU_AUTO_A=unset:;NWIIU_AUTO_START=unset:;NWIIU_FRAME_DUMP_INTERVAL=unset:;NWIIU_GPU_DRAW_TRACE=unset:;NWIIU_SHADER_DUMP=unset:;NWIIU_SHADER_TRACE=unset:")
+    endif()
 endif()
 
 # nxmpexit NWIIU_NX_EXIT_FAST: MP task ends without the big gate (runtime/exit_fast.h).
@@ -2332,6 +2342,7 @@ target_include_directories(uniform_range_test PRIVATE ${PROJECT_SOURCE_DIR}/nWii
 add_test(NAME uniform_range_test COMMAND uniform_range_test)
 add_test(NAME nx_paths_test COMMAND ${CMAKE_COMMAND} -P
          ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_paths_test.cmake)
+find_package(Python3 COMPONENTS Interpreter QUIET)
 if(UNIX AND Python3_Interpreter_FOUND AND TARGET nx_dksh_build)
     add_test(NAME nx_dksh_input_test COMMAND "${Python3_EXECUTABLE}" -I -B
              ${PROJECT_SOURCE_DIR}/platform/switch/tests/nx_dksh_input_test.py $<TARGET_FILE:nx_dksh_build>)

@@ -251,6 +251,13 @@ if(NWIIU_NX_GENERATED)
     target_link_libraries(nx_recompiled PRIVATE nwiiu_runtime)
     include(${NU}/cmake/NwiiuGenerated.cmake)
     nwiiu_generated_compile_options(nx_recompiled)
+    option(NWIIU_NX_COMPACT_SHARDS "Use the Stage 66 PCH and -O1 settings for generated code" OFF)
+    if(NWIIU_NX_COMPACT_SHARDS)
+        target_precompile_headers(nx_recompiled PRIVATE
+            <runtime/executor.h> <runtime/patch_guard.h> <runtime/ppc_semantics.h>
+            <runtime/batch_accounting.h> <runtime/block_chain.h>)
+        target_compile_options(nx_recompiled PRIVATE -O1)
+    endif()
     if(NOT NWIIU_NX_SDL3_INCLUDE)
         message(FATAL_ERROR "nxm2: the title runner needs -DNWIIU_NX_SDL3_INCLUDE (SDL3 headers)")
     endif()

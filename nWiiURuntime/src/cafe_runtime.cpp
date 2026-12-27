@@ -5,6 +5,7 @@
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
+#include "runtime/ax_trial.h"
 #include "runtime/ax_ungated.h"
 #include "runtime/import_slots.h"
 #include "runtime/audio_cost.h"
@@ -3262,6 +3263,10 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
             audio_capture_->write("host-output", output, 48000, 2);
         }
         audio_write_ = (audio_write_ + 1) % audio_frames_.size();
+        if (NWII_CACHED_GETENV("NWIIU_NX_AUDIO_TRIAL")) {
+            axtrial::stats().completed.fetch_add(1, std::memory_order_relaxed);
+            if (audio_count_ == audio_frames_.size()) axtrial::stats().overflow.fetch_add(1, std::memory_order_relaxed);
+        }
         if (audio_count_ == audio_frames_.size()) {
             audio_read_ = (audio_read_ + 1) % audio_frames_.size();
         } else {
@@ -3351,6 +3356,11 @@ void CafeRuntime::service_audio_clock(uint64_t monotonic_ns, uint32_t restart_ms
 
 void CafeRuntime::queue_audio_samples(uint32_t samples) {
     audio_sample_phase_ += samples;
+    if (NWII_CACHED_GETENV("NWIIU_NX_AUDIO_TRIAL")) {
+        const auto n = audio_sample_phase_ / kAxSamples;
+        axtrial::stats().requested.fetch_add(n, std::memory_order_relaxed);
+        axtrial::stats().last.store(n, std::memory_order_relaxed);
+    }
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
         machine_->queue_ax_frame(frame_callback_, frame_core_);

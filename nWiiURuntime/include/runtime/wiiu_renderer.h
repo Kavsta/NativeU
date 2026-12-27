@@ -122,6 +122,7 @@
 #if defined(NWIIU_PLATFORM_SWITCH)
 #include "nx/live_read.h"  // nxlive NWIIU_NX_LIVE_READ
 #endif
+#include "runtime/ax_trial.h"
 #include "runtime/live_words.h"  // nxlive49 LIVE words (render domain, applied at swap; inert off the Switch)
 
 #include <thread>
@@ -13701,6 +13702,14 @@ private:
         st.meter_drop_ms.store(audio_meter_.dropped_bytes() / audioout::kBytesPerMs, std::memory_order_relaxed);
     }
     uint64_t audio_adapt_last_ns_{0};
+    livew::Watch ax_watch_;
+    axtrial::Budget ax_budget_;
+    axtrial::Policy ax_policy_{axtrial::Policy::boot};
+    bool ax_initial_{true};
+    static bool ax_lab() {
+        static const bool enabled = std::getenv("NWIIU_NX_AUDIO_TRIAL") != nullptr;
+        return enabled;
+    }
     audiopace::Transit audio_transit_{};  // kavintake NWIIU_AUDIO_ADAPT_BOUND: audio in render-thread commands
     static const audiopace::BoundConfig& audio_bound() {
         static const audiopace::BoundConfig b = audiopace::parse_bound(NWII_CACHED_GETENV("NWIIU_AUDIO_ADAPT_BOUND"),
@@ -13758,7 +13767,49 @@ private:
                     ? audiopace::in_flight_samples(static_cast<uint32_t>(queued) / 4, audio_transit_.get(),
                                                    cafe_.audio_frames_ready(), cafe_.audio_frames_pending())
                     : static_cast<uint32_t>(queued) / 4 + owed;
-                frames = audiopace::bound_frames(bound, interval, audio_adapt_.frames(device_pace, adapt, interval, have));
+                if (ax_lab()) {
+                    const auto refresh = [&] {
+                        const auto value = livew::registry().value("NWIIU_NX_AUDIO_TRIAL");
+                        const auto next = axtrial::parse(value=="boot" ? std::getenv("NWIIU_NX_AUDIO_TRIAL") : value.c_str());
+                        if (ax_initial_ || next != ax_policy_) {
+                            ax_initial_ = false;
+                            ax_policy_ = next;
+                            ax_budget_ = {};
+                            audio_adapt_ = {};
+                            audio_adapt_last_ns_ = 0;
+                            cafe_.reset_audio_host_clock();
+                            axtrial::stats().policy_changes.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        axtrial::stats().active.store(static_cast<unsigned>(next), std::memory_order_release);
+                    };
+                    if (!ax_watch_.poll(livew::Dom::audio, refresh) && ax_initial_) refresh();
+                    const auto iv = audio_adapt_last_ns_ ? interval : 0;
+                    audio_adapt_last_ns_ = now_ns;
+                    auto& met = axtrial::stats();
+                    const auto transit = audio_transit_.get();
+                    const auto ready = cafe_.audio_frames_ready();
+                    const auto pending = cafe_.audio_frames_pending();
+                    const auto device = static_cast<uint32_t>(queued)/4;
+                    met.pending.store(pending, std::memory_order_relaxed);
+                    met.ready.store(ready, std::memory_order_relaxed);
+                    met.in_transit.store(transit, std::memory_order_relaxed);
+                    met.device.store(device, std::memory_order_relaxed);
+                    if (ax_policy_ == axtrial::Policy::swap) {
+                        cafe_.service_audio_frame();
+                        return;
+                    }
+                    if (ax_policy_ == axtrial::Policy::budget) {
+                        frames = ax_budget_.request(gx2_.state().swap_interval,
+                            audiopace::in_flight_samples(device, transit, ready, pending));
+                    } else {
+                        auto cfg = adapt;
+                        if (ax_policy_ == axtrial::Policy::cap12) cfg.cap_frames = 12;
+                        frames = audiopace::bound_frames(bound, iv, audio_adapt_.frames(device_pace, cfg, iv, have));
+                    }
+                    met.last.store(frames, std::memory_order_relaxed);
+                } else {
+                    frames = audiopace::bound_frames(bound, interval, audio_adapt_.frames(device_pace, adapt, interval, have));
+                }
                 auto& st = audiopace::adapt_stats();
                 st.swaps.fetch_add(1, std::memory_order_relaxed);
                 st.frames.fetch_add(frames, std::memory_order_relaxed);
@@ -14021,7 +14072,7 @@ private:
                         !put_audio(current_live_->audio.data(), current_live_->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
-                    if (audio_bound().on) audio_transit_.remove(audio_command_samples(current_live_->audio.size()));
+                    if (audio_bound().on || ax_lab()) audio_transit_.remove(audio_command_samples(current_live_->audio.size()));
                 } else if (async == nullptr) {
                     {
                         auto invalidates = gx2_.take_texture_invalidates();
@@ -14036,7 +14087,7 @@ private:
                         !put_audio(async->audio.data(), async->audio.size() * sizeof(int16_t))) {
                         fail("SDL_PutAudioStreamData");
                     }
-                    if (audio_bound().on) audio_transit_.remove(audio_command_samples(async->audio.size()));
+                    if (audio_bound().on || ax_lab()) audio_transit_.remove(audio_command_samples(async->audio.size()));
                 }
                 finish_audio_submit(state.swap_count, audio_before);
                 break;
@@ -14585,7 +14636,7 @@ private:
                 command->audio.insert(command->audio.end(), samples.begin(),
                                       samples.end());
             }
-            if (audio_bound().on) audio_transit_.add(audio_command_samples(command->audio.size() - audio_before));
+            if (audio_bound().on || ax_lab()) audio_transit_.add(audio_command_samples(command->audio.size() - audio_before));
             service_audio();
         }
         cnt::add(cnt::k_snap_b, command->snapshot.size_bytes());  // nxcnt
@@ -15488,7 +15539,7 @@ private:
                 command.audio.insert(command.audio.end(), samples.begin(),
                                      samples.end());
             }
-            if (audio_bound().on) audio_transit_.add(audio_command_samples(command.audio.size() - audio_before));
+            if (audio_bound().on || ax_lab()) audio_transit_.add(audio_command_samples(command.audio.size() - audio_before));
             service_audio();
         }
         const uint64_t ticket = live_ring_->commit();

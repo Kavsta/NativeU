@@ -54,3 +54,6 @@ keys.bin
 # Local Wii U profiler captures
 frame-timeline.csv
 *.edges
+
+# Local Switch debug logs and shader replay captures
+nxdbg-out/

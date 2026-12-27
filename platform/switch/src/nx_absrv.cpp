@@ -239,6 +239,11 @@ std::string live_set(const std::string& word, const std::string& value) {
     if (i < 0) return "ERR SET " + word + " not a live word (boot only; LIST live)";
     const lw::Spec& sp = lw::kSpecs[i];
     std::string why;
+    if (sp.dom == lw::Dom::audio && (!std::getenv("NWIIU_NX_AUDIO_TRIAL") ||
+        std::getenv("NWIIU_AUDIO_DIRECT") || !std::getenv("NWIIU_AUDIO_DEVICE_ADAPT") ||
+        std::strcmp(std::getenv("NWIIU_AUDIO_DEVICE_ADAPT"), "1") != 0 ||
+        !std::getenv("NWIIU_AUDIO_DEVICE_CLOCK") || std::strcmp(std::getenv("NWIIU_AUDIO_DEVICE_CLOCK"), "1") != 0))
+        return "ERR SET " + word + " requires an enabled AX experiment at boot";
     if (sp.dom == lw::Dom::platform) {  // nxabwifi live words: applied now by the server thread
         char w2[96];
         if (!live_set_word(word.c_str(), value.c_str(), w2, sizeof w2)) return "ERR SET " + word + " " + w2;
@@ -430,6 +435,11 @@ std::string window_line(Last& l, uint64_t seq) {
     l.presents = pr;
     l.draws = dr;
     const std::string line = ab::format_w(seq, g_arm, g_settle, ab::compute(in));
+    if (std::getenv("NWIIU_NX_AUDIO_TRIAL")) {
+        std::string times;
+        for (const auto dt : in.intervals_ms) times += " " + std::to_string((unsigned long long)(dt*1000+0.5));
+        log("nxpresent: seq=%llu frames=%llu us%s",(unsigned long long)seq,(unsigned long long)in.frames,times.c_str());
+    }
     g_settle = false;
     return line;
 }
@@ -507,8 +517,12 @@ void serve(int lfd) {
         const int fd = accept(lfd, reinterpret_cast<sockaddr*>(&peer), &pn);
         if (fd < 0) continue;
         const uint32_t pa = ntohl(peer.sin_addr.s_addr);
-        if (!nd::peer_ok(pa, ab::peer_is_lan(pa))) {
-            log("nxabwifi: refused peer %u.%u.%u.%u (not a private LAN / loopback address)", pa >> 24, (pa >> 16) & 255, (pa >> 8) & 255, pa & 255);
+        // Restrict debug sessions to the configured host. Missing or invalid addresses deny all peers.
+        in_addr allowed{};
+        const char* expected = std::getenv("NWIIU_NX_DEBUG_PEER");
+        if (!expected || inet_pton(AF_INET, expected, &allowed) != 1 ||
+            allowed.s_addr != peer.sin_addr.s_addr || !nd::peer_ok(pa, ab::peer_is_lan(pa))) {
+            log("nxabwifi: refused peer %u.%u.%u.%u (outside configured debug peer)", pa >> 24, (pa >> 16) & 255, (pa >> 8) & 255, pa & 255);
             close(fd);
             continue;
         }
