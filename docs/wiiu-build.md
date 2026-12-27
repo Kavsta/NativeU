@@ -49,10 +49,14 @@ For USA v81, use the [dual-platform builder](dual-native-build.md#twilight-princ
 
 ## Shard identity (the expensive thing)
 
-A title's shard objects (3000-5000 TUs, 20+ minutes) depend on the export and on the runtime headers that generated shard code includes
-(derived from the `#include \"runtime/...\"` strings the generator emits, plus their closure: executor.h, execution_image.h, cpu_context.h,
-memory.h, patch_guard.h, ppc_semantics*.h, batch_accounting.h, block_chain.h, env_cache.h, ...). The tool hashes exactly that plus an export
-fingerprint (`genid`). The fingerprint hashes the relative paths and bytes of the exported files, so a same-size edit changes the fingerprint.
+A title's shard objects (3000-6000 TUs, 20-30 minutes) depend on the export and on the **shard ABI headers**: the 21 runtime headers
+listed in `cmake/NwiiuGenerated.cmake` (`NWIIU_SHARD_ABI_HEADERS`: shard_abi.h, cpu_context.h, memory.h, ppc_semantics*.h, block_chain.h,
+patch_guard.h, pinned_args.h, the access headers, ...). Generated shards include `runtime/shard_abi.h`, not `runtime/executor.h`; only the
+registry (one unit) sees the executor. CMake compiles shards against build-tree copies of the listed headers (`<build>/shard_abi`,
+copy-if-different), so a header that returns with the same bytes after another ref passed through the shared source tree does not rebuild
+them, and an edit to any other runtime header (executor.h, machine.h, the renderer) rebuilds runtime units only. An edit of a listed header
+rebuilds every shard: keep the list short (`nwiiu_shard_abi_list_test` fails when it differs from the include closure). The tool hashes the
+listed headers plus an export fingerprint (`genid`); trees without the list fall back to the generator's emitted includes and their closure. The fingerprint hashes the relative paths and bytes of the exported files, so a same-size edit changes the fingerprint.
 When the recorded generator or analyzer source hash changes, regenerate the export for the selected commit and pass `--export-current` on the next
 native build. A tools-only build leaves the recorded native identity alone. When the shard identity changes, pass `--allow-shard-rebuild`
 to rebuild the existing object directory.
