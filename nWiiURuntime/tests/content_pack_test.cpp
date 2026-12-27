@@ -436,6 +436,7 @@ static void test_drain_stale_job() {
     write(content / "t.gfa", text);
     const auto index = root / "title" / "content.cpak";
     cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");  // a stolen chunk 4 would change the counts below
     setenv("NWIIU_FS_CPAK_THREAD", "1", 1);
     setenv("NWIIU_FS_CPAK_AHEAD_KB", "16", 1);  // 4 chunks of read-ahead
     std::string error;
@@ -488,6 +489,7 @@ static void test_evict_while_waiting() {
     write(content / "t.gfa", text);
     const auto index = root / "title" / "content.cpak";
     cpak_test::pack_v2(content, index, 4096);
+    unsetenv("NWIIU_FS_CPAK_STEAL_MS");
     setenv("NWIIU_FS_CPAK_THREAD", "2", 1);
     setenv("NWIIU_FS_CPAK_AHEAD_KB", "0", 1);
     setenv("NWIIU_FS_CPAK_CACHE_KB", "0", 1);  // slots_cap = 3
@@ -499,12 +501,15 @@ static void test_evict_while_waiting() {
     require(pk != nullptr && pk->worker_thread(), "evict: open: " + error);
     std::atomic<int> bad{0};
     std::vector<std::thread> readers;
-    const auto until = steady_clock::now() + milliseconds(600);
+    // each reader: at least 0.6 s and at least 200 reads (a loaded ctest -j box still gets its reads in), at most 20 s
+    const auto t0 = steady_clock::now();
     for (uint32_t r = 0; r < 6; ++r)
         readers.emplace_back([&, r] {
             uint32_t seed = 77 + r;
             std::string b(100, '\0');
-            while (steady_clock::now() < until && bad.load() == 0) {
+            for (uint32_t n = 0; bad.load() == 0; ++n) {
+                const auto dt = steady_clock::now() - t0;
+                if ((n >= 200 && dt >= milliseconds(600)) || dt >= seconds(20)) break;
                 seed = seed * 1103515245u + 12345u;
                 const uint64_t off = uint64_t((seed >> 8) % 64) * 4096 + 7;
                 if (pk->read(0, off, b.data(), 100) != 100 || b != text.substr(off, 100)) bad.fetch_add(1);
@@ -515,7 +520,6 @@ static void test_evict_while_waiting() {
     const auto st = pk->stats();
     require(bad.load() == 0 && st.errors == 0, "evict: reads failed while their chunk was evicted (bad " +
                                                    std::to_string(bad.load()) + ", errors " + std::to_string(st.errors) + ")");
-    require(st.reads > 100, "evict: enough reads (" + std::to_string(st.reads) + ")");
     pk.reset();
     fs::remove_all(root);
 }
