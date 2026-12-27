@@ -191,7 +191,8 @@ Pack* for_root(const std::string& content_root);
 void set_for_root(const std::string& content_root, std::shared_ptr<Pack> pack);
 
 // Tests (cpak-drain): called on a decode worker, no lock held, after it woke for a queued job and before it takes
-// one; says what the job at the head of the queues is. batch = a large read's batch, chunk = an urgent chunk, ahead =
+// one; says what the job at the head of the queues was at that moment (with 2+ workers the job it then takes may be
+// another one). batch = a large read's batch, chunk = an urgent chunk, ahead =
 // a read-ahead chunk, stale = a chunk job whose slot is already decoded, started elsewhere or evicted (the worker
 // drops it). nullptr (default) = no hook, one relaxed atomic load per job.
 enum class WorkerJob : uint8_t { batch, chunk, ahead, stale };

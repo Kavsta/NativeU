@@ -172,6 +172,7 @@ struct Pack::Codec {
     struct Slot {
         enum State : uint8_t { pending, ready, failed } state = pending;
         bool started = false, ahead = false;
+        uint32_t waiters = 0;  // fetch() callers asleep on this slot: make_room() never evicts it under them
         std::shared_ptr<std::vector<uint8_t>> data;
         uint64_t tick = 0;
     };
@@ -365,7 +366,7 @@ struct Pack::Codec {
         while (slots.size() >= slots_cap) {
             auto victim = slots.end();
             for (auto it = slots.begin(); it != slots.end(); ++it)
-                if (it->second.state != Slot::pending && (victim == slots.end() || it->second.tick < victim->second.tick))
+                if (it->second.state != Slot::pending && it->second.waiters == 0 && (victim == slots.end() || it->second.tick < victim->second.tick))
                     victim = it;
             if (victim == slots.end()) return false;
             slots.erase(victim);
@@ -392,9 +393,14 @@ struct Pack::Codec {
             return it->second.data;
         }
         if (it == slots.end() || it->second.state == Slot::failed) {
-            if (it != slots.end()) slots.erase(it);
-            make_room();  // every slot pending: grow past the cap for this one
-            it = slots.emplace(key, Slot{}).first;
+            if (it != slots.end()) {  // failed: retry in place (keeps the waiter count of callers still asleep on it)
+                const uint32_t waiters = it->second.waiters;
+                it->second = Slot{};
+                it->second.waiters = waiters;
+            } else {
+                make_room();  // every slot pending: grow past the cap for this one
+                it = slots.emplace(key, Slot{}).first;
+            }
             if (threaded) {
                 ensure_thread();
                 urgent.push_back(Job{key, nullptr});
@@ -407,6 +413,11 @@ struct Pack::Codec {
             cv.notify_all();
         }
         bool mine = !threaded && !it->second.started;
+        // cpak-drain review: hold the slot while asleep. Without this a finished chunk could be evicted by another
+        // reader (cache full of pending slots) before this waiter took the lock back: nullptr = a failed read of a
+        // chunk that decoded fine. The slot cannot be erased while pending (make_room skips pending, fetch erases
+        // only failed slots), so the count is dropped on the same slot after the wait.
+        ++it->second.waiters;
         if (threaded) {
             const auto pending = [&] {
                 const auto s = slots.find(key);
@@ -424,6 +435,8 @@ struct Pack::Codec {
                 return s == slots.end() || s->second.state != Slot::pending;
             });
         }
+        it = slots.find(key);
+        if (it != slots.end()) --it->second.waiters;
         if (mine) {
             slots.find(key)->second.started = true;
             lock.unlock();
