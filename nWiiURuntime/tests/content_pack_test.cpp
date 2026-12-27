@@ -405,6 +405,76 @@ static void test_chunked_words() {
     fs::remove_all(root);
 }
 
+// cpak-drain (12-27): drain() hung forever with both workers idle (3 sightings in full ctest runs). A read-ahead
+// chunk that a reader needs before the worker starts it is queued twice (later + urgent). The worker decodes the
+// urgent copy, later pops the read-ahead copy, finds the slot ready and drops it; that drop emptied the queues
+// without a notify, so a drain() already waiting (it woke on the earlier finish and still saw the queued copy)
+// slept forever. The worker hook makes that order certain: read-ahead jobs wait until the reader moved chunk 4 to
+// the urgent queue, and the stale job waits 200 ms so drain() is surely asleep on the condition variable first.
+static std::atomic<const cpak::Pack*> g_drain_pack{nullptr};
+static std::atomic<int> g_drain_stale{0};
+static void drain_hook(cpak::WorkerJob kind) {
+    using namespace std::chrono;
+    if (kind == cpak::WorkerJob::ahead) {
+        const auto t0 = steady_clock::now();
+        const cpak::Pack* pk = g_drain_pack.load();
+        // ahead_hits turns 1 under the codec lock together with the urgent push of chunk 4, and urgent jobs go
+        // first: no read-ahead job starts before chunk 4 is queued twice (whichever thread gets here first)
+        while (pk && pk->stats().ahead_hits == 0 && steady_clock::now() - t0 < seconds(5))
+            std::this_thread::sleep_for(milliseconds(1));
+    } else if (kind == cpak::WorkerJob::stale) {
+        g_drain_stale.fetch_add(1);
+        std::this_thread::sleep_for(milliseconds(200));
+    }
+}
+static void test_drain_stale_job() {
+    using namespace std::chrono;
+    const auto root = fs::temp_directory_path() /
+                      ("nwiiu-cpak4-" + std::to_string(steady_clock::now().time_since_epoch().count()));
+    const auto content = root / "title" / "content";
+    const std::string text = texty(16 * 4096, 41);
+    write(content / "t.gfa", text);
+    const auto index = root / "title" / "content.cpak";
+    cpak_test::pack_v2(content, index, 4096);
+    setenv("NWIIU_FS_CPAK_THREAD", "1", 1);
+    setenv("NWIIU_FS_CPAK_AHEAD_KB", "16", 1);  // 4 chunks of read-ahead
+    std::string error;
+    auto pk = cpak::Pack::open(index, &error);
+    unsetenv("NWIIU_FS_CPAK_THREAD");
+    unsetenv("NWIIU_FS_CPAK_AHEAD_KB");
+    require(pk != nullptr && pk->worker_thread(), "drain: open: " + error);
+    g_drain_pack = pk.get();
+    cpak::set_worker_hook(drain_hook);
+    std::string b(100, '\0');
+    // chunk 0 (urgent), then chunks 1-4 queued as read-ahead; the worker holds them in the hook
+    require(pk->read(0, 0, b.data(), 100) == 100 && b == text.substr(0, 100), "drain: read chunk 0");
+    // not sequential (no new read-ahead): chunk 4 is still a queued read-ahead job -> moved to the urgent queue
+    require(pk->read(0, 4 * 4096 + 10, b.data(), 100) == 100 && b == text.substr(4 * 4096 + 10, 100), "drain: read chunk 4");
+    std::atomic<bool> drained{false};
+    std::thread t([&] {
+        pk->drain();
+        drained = true;
+    });
+    const auto t0 = steady_clock::now();
+    while (!drained && steady_clock::now() - t0 < seconds(5)) std::this_thread::sleep_for(milliseconds(5));
+    if (!drained) {
+        std::fprintf(stderr, "FAIL: drain: drain() still waiting 5 s after the last job (lost wake-up on a dropped stale job)\n");
+        std::fflush(stderr);
+        fs::remove_all(root);
+        std::_Exit(1);  // the drain thread can never be joined
+    }
+    t.join();
+    cpak::set_worker_hook(nullptr);
+    const auto st = pk->stats();
+    require(st.ahead_hits == 1 && st.ahead_chunks == 4, "drain: chunk 4 moved from read-ahead to urgent");
+    require(g_drain_stale.load() == 1, "drain: the read-ahead copy of chunk 4 was dropped as stale (got " +
+                                           std::to_string(g_drain_stale.load()) + ")");
+    require(st.worker_decodes == 5 && st.errors == 0, "drain: chunks 0-4 decoded once each on the worker");
+    g_drain_pack = nullptr;
+    pk.reset();
+    fs::remove_all(root);
+}
+
 // relsize: content_pack_test --same <index A> <index B>: every file of pack B read through the runtime reader must
 // equal the same file of pack A (whole, in 8 MiB pieces, plus random ranges). Checks a re-packed (chunked) pack
 // against the pack it was made from without the loose files. --bench <index> [MiB] prints the cpakbench line.
@@ -606,6 +676,7 @@ int main(int argc, char** argv) {
     test_chunked(2, dict);
     test_chunked(0, dict);
     test_chunked_words();
+    test_drain_stale_job();
     std::puts("content_pack_test OK");
     return 0;
 }
