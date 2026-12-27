@@ -19,6 +19,7 @@
 #include "controllers.h"
 #include "gx_backend.h"
 #include "hardware.h"
+#include "dock_icon.h"
 #include "pads.h"
 #include "input.h"
 #include "ios.h"
@@ -161,6 +162,7 @@ void window_create(void) {
 #endif
 #endif
   if (!glfwInit()) { fprintf(stderr, "stop: no window system\n"); exit(10); }
+  nwii_set_dock_icon_from_env();
   stay_awake();
   gx_backend_choose();
   gx_backend->window_prepare();
