@@ -6,7 +6,7 @@
 // Isolation: depth and stencil tests are off in the replay (both arms alike), so it checks the fragment results
 // and their cost, not inter-draw visibility; a shader that writes depth gets a Depth32Float target compared too.
 //
-// Build: clang++ -std=c++20 -O2 -fobjc-arc tools/shcap/shreplay.mm tools/shcap/msl_variants.cpp \
+// Build: clang++ -std=c++20 -O2 -fobjc-arc tools/shcap/shreplay.mm nWiiURuntime/src/msl_shgen.cpp -InWiiURuntime/include \
 //          -framework Metal -framework Foundation -o shreplay
 // Use:   shreplay <capture dir> <variant[,variant..]> [out.tsv]
 //   variant "v:<name>" applies <name> to the vertex shader (fs column = vertex shader hash, depth always compared)
