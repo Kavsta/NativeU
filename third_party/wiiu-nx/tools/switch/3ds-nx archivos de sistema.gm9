@@ -1,0 +1,9 @@
+# WiiU-nx: copia los archivos de sistema que algunos juegos cargan de la consola
+# (la fuente compartida, los datos de Mii, la lista de palabras) de la memoria del WiiU a la SD, con el boot9.bin que los abre.
+# Solo lee: no cambia nada del sistema.
+set PREVIEW_MODE "WiiU-nx\n \nCopia 1:/title/0004009b y 000400db\ny boot9.bin\na 0:/gm9/out/WiiU-nx"
+ask "Copiar los archivos de sistema del WiiU a la SD (0:/gm9/out/WiiU-nx)?"
+cp -w 1:/title/0004009b 0:/gm9/out/WiiU-nx/0004009b
+cp -w -o 1:/title/000400db 0:/gm9/out/WiiU-nx/000400db
+cp -w -o M:/boot9.bin 0:/gm9/out/WiiU-nx/boot9.bin
+echo "Listo.\n \nEstan en 0:/gm9/out/WiiU-nx\nPasa la SD a la PC e importa esa\ncarpeta en la herramienta."

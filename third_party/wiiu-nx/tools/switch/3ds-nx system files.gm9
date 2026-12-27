@@ -1,0 +1,9 @@
+# WiiU-nx: copies the system files some games read from the console itself
+# (the shared font, the Mii data, the bad-word list) from the WiiU's memory to its SD card, with the boot9.bin that opens them.
+# It only reads: nothing of the system is changed.
+set PREVIEW_MODE "WiiU-nx\n \nCopies 1:/title/0004009b and 000400db\nand boot9.bin\nto 0:/gm9/out/WiiU-nx"
+ask "Copy the WiiU system files to the SD card (0:/gm9/out/WiiU-nx)?"
+cp -w 1:/title/0004009b 0:/gm9/out/WiiU-nx/0004009b
+cp -w -o 1:/title/000400db 0:/gm9/out/WiiU-nx/000400db
+cp -w -o M:/boot9.bin 0:/gm9/out/WiiU-nx/boot9.bin
+echo "Done.\n \nThey are in 0:/gm9/out/WiiU-nx\nPut the SD card in the PC and import\nthat folder in the tool."
