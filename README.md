@@ -8,8 +8,9 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 
 ## New in NativeU
 
+- **[December integration](docs/handoff/december-integration.md)** covers all 15 contributor PRs, including the shared Switch backend, [Wi-Fi diagnostics](docs/handoff/nx-wifi-debug-tools.md) and [Metal developer tools](docs/handoff/macos-tools.md).
 - **Wii on Mac** now offers [native Metal rendering](docs/dual-native-build.md#wii-metal), a persistent shader cache and a frame pacing log. Vulkan remains the default when available.
-- **[Yoshi’s Woolly World EU v16](docs/games/yoshi.md)** reached World 1-1 in contributor testing. The profile includes stick input and 2,747 pipeline records.
+- **[Yoshi’s Woolly World EU v16](docs/games/yoshi.md)** reached World 1-1 in contributor testing. The profile includes stick input and 2,995 pipeline records.
 - **[Switch 1 development](docs/switch.md)** includes a [Color Splash EU setup guide](docs/switch-color-splash.md), per-build save folders, native controller input, software movie decoding and offline shader preparation. Hardware gameplay performance is still unverified.
 
 ## Compatibility

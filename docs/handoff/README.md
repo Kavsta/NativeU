@@ -1,5 +1,7 @@
 # Handoff notes
 
+Start with the [integration review](december-integration.md) for the disposition of PRs #3–17, the local WiFi-EU-02 additions and the limits of the tests.
+
 One file per pull request of the Dec 27 series, written for an engineer or AI coding agent picking the work up
 without prior context. Each file: what the change does and why, where the code lives, how to build and test it,
 how to validate it, known issues, ranked next steps and the rules that apply.

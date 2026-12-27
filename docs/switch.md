@@ -10,6 +10,12 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 - **Color Splash EU v0** now links and boots through the shared runtime. In Ryujinx the scripted Stage 66 run reached Port Prisma dialogue and movement. The rear sign appeared painted on the first visit, water differed and dark shapes remained. Hardware progression is still unverified.
 - [Stage 67 and the EU build recipe](switch-color-splash.md) cover the new scheduler, display-list and uniform optimisations. Switch audio via audout is opt-in with `NWIIU_NX_AUDIO=1`. The EU baseline is muted. The audio-enabled run produced stereo samples with underruns. Missing offline shaders can skip draws when pipeline retry is enabled. Check the picture as well as the exit status.
 
+## Current validation
+
+The [integration review](handoff/december-integration.md) lists the merged backend and profile changes. On Switch 1, the earlier WiFi-EU-02 build showed the logo, Press A screen and automatic 3D title animation. See the [physical measurements](switch-color-splash.md#physical-title-screen-measurements) for the cost of each screen. The three-draw Stage 66 run below is a historical baseline.
+
+For optional LAN measurements, read the [Wi-Fi client guide](handoff/nx-wifi-debug-tools.md) before enabling the server. A single configured host is required.
+
 ## Stage 66 baseline and hardware limits
 
 The EU build used 394,365 recompiled blocks in 3,081 source files. All 1,067 offline shader stages compiled, including potential variants. That count measures conversion coverage. It cannot establish that every scene has a working pipeline.

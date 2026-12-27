@@ -627,3 +627,16 @@ Set `NWIIU_GPU_FALLBACK_TRACE=unique` to log the first occurrence of each vertex
 - `NWIIU_NX_CADENCE=auto|20|15`: present interval 2/3/4 from busy time with hysteresis (or fixed), interval floor and the
   title's `NWIIU_FRAME_PIN_30/_20/_15` row to match; wins over `NWIIU_NX_TARGET_FPS`. Logs `cadence:` every 300 flips
   (also with `NWIIU_SWAP_PACE_STATS=1` alone).
+
+## Switch LAN diagnostics
+
+Settings are per title in `env.txt`. Keep debug configurations separate from regular play. See [the Wi-Fi client guide](handoff/nx-wifi-debug-tools.md) for prerequisites and data handling.
+
+| Variable | Default | Behaviour |
+| --- | --- | --- |
+| `NWIIU_NX_ABSRV` | Off | Set to `1` for windowed measurements and live settings. |
+| `NWIIU_NX_NETDBG` | Off | Set to `1` for the extended diagnostic commands. Also starts the measurement server. |
+| `NWIIU_NX_DEBUG_PEER` | Unset | Exact IPv4 address of the developer computer on the local network. An unset, invalid or mismatched address denies the session. |
+| `NWIIU_NX_ABSRV_PORT` | 28780 | TCP listening port. |
+| `NWIIU_NX_ABSRV_MS` | 500 | Measurement window in milliseconds. |
+| `NWIIU_NX_AUDIO_TRIAL` | Unset | Omit for normal use. Diagnostic modes are `adaptive`, `cap12`, `swap` and `budget`. A live value of `boot` restores the boot selection. Requires adaptive device pacing with direct service unset. |

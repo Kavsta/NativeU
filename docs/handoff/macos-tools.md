@@ -19,3 +19,17 @@ command). Run `shcap_selftest` first; it uses synthetic data only.
 
 ## Gotchas
 Rules: [README.md](README.md).
+
+## Reproducing the synthetic comparison
+
+Run from the repository root with SDL3 installed. Keep the temporary directory private. Both `stock` rows should match exactly and both `negctl` rows should differ.
+
+```sh
+out="$(mktemp -d)"
+clang++ -std=c++20 -O1 -fobjc-arc -dynamiclib tools/shcap/shcap.mm $(pkg-config --cflags --libs sdl3) -o "$out/shcap.dylib"
+clang++ -std=c++20 -O1 tools/shcap/shcap_selftest.mm $(pkg-config --cflags --libs sdl3) -o "$out/selftest"
+clang++ -std=c++20 -O1 -fobjc-arc tools/shcap/shreplay.mm nWiiURuntime/src/msl_shgen.cpp -InWiiURuntime/include -framework Metal -framework Foundation -o "$out/shreplay"
+mkdir "$out/capture"
+DYLD_INSERT_LIBRARIES="$out/shcap.dylib" SHCAP_DIR="$out/capture" SHCAP_FRAME=0 "$out/selftest"
+"$out/shreplay" "$out/capture" stock,negctl "$out/result.tsv"
+```

@@ -4,14 +4,31 @@
 
 This is an experimental, local build of the EU v0 executable. It runs the generated game code with your own disc files. A full executable can still have missing shaders, input problems or broken scenes. The target is 30 FPS. The [Stage 66 measurements](switch.md#stage-66-baseline-and-hardware-limits) only established presentation speed on a three-draw workload.
 
+## Physical title screen measurements
+
+WiFi-EU-02 ran with audio enabled on a handheld Switch 1 on 27 December 2026. CPU, GPU and memory clocks were 1,020, 307 and 1,331 MHz. The table uses complete elapsed time for each continuous sample, including windows without a presentation. The p95 column uses individual presentation intervals.
+
+| Screen | Presents | Seconds | FPS | p95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Animated logo | 194 | 18.527 | 10.47 | 243.27 |
+| Press A | 230 | 32.538 | 7.07 | 467.04 |
+| Automatic 3D title animation | 131 | 34.610 | 3.79 | 486.72 |
+| Press A after restoring the audio policy | 211 | 30.542 | 6.91 | 534.32 |
+
+These are title screens on the earlier diagnostic build. Neither playable gameplay nor 30 FPS was established on hardware. Two launches stopped presenting for 10.49 and 10.39 seconds before AAC decoding started. During the 3D animation, separate profiling windows averaged 225.5 ms on the main CPU thread and 58.7 ms on the render thread. These intervals overlap. The AAC probes measured inclusive time and cannot isolate the decoder cost.
+
+The audio comparison changed workload in six measured windows. A separate menu trial stalled for 3.21 seconds and missed its acknowledgement deadline. The budget policy was restored and confirmed. Neither comparison supports a policy speed claim. See the [debugging guide](handoff/nx-wifi-debug-tools.md) for the revised rejection checks.
+
 ## What changed
 
 This integration combines [computerguy526’s PM branch](https://github.com/computerguy526/NativeU/commit/ab9db9d5881ec0701c3c5b24664aee3385451b0b) with [the best15 runtime](https://github.com/computerguy526/NativeU/commit/edcfd4c4eab1c226d0fdc374625c11eeca69c617). NativeU retains the Mac renderer, existing per-core callbacks, EU first-visit shader inputs and earlier Switch diagnostics.
 
-- The EU profile identifies three LZ11 loops, two resource and string helpers, and a worker wait and wake pair. The offsets are tied to this executable. Other titles need their own verified profile.
+- The EU profile identifies three LZ11 loops, two resource and string helpers, a worker wait and wake pair, an audio EQ leaf and three guarded graphics and dictionary rewrites. The offsets are tied to this executable. Other titles need their own verified profile.
 - The Switch renderer can reuse display-list entries, track writes to guest buffers, stage uniform data in place, skip redundant binds and present floating-point TV buffers directly.
 - The shared runtime adds opt-in scheduling and graphics queue experiments, checkpoint support, profiling and shader packaging. Available switches vary by backend. The Yoshi speed measurements do not predict Color Splash performance.
 - The tested build used diagnostic checkpoint format v5. See [shared runtime compatibility](wiiu-performance.md#diagnostic-checkpoint-compatibility) for newer builds. The reader supports [v4 graphics flags](https://github.com/computerguy526/NativeU/commit/19794e7c5743203b265c5f703eb83709de03ea51), the original v3 schema and earlier compatible layouts. Older callback records restore without a core assignment. The new format preserves callback affinity, AX volumes and GX2 timestamps. This is separate from the game's normal save directory. Keep a copy of older checkpoints when migrating.
+
+The [integration review](handoff/december-integration.md) covers the later shared backend. It retains the EU first-visit shader set. The WiFi-EU-02 measurements predate the full merge. Recheck any enabled profile hooks against the exact executable.
 
 ## Build from a private dump
 
