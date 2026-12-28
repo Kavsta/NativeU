@@ -101,7 +101,10 @@ int main(int count, char **arguments) {
   setvbuf(stderr, 0, _IOLBF, 0);
   pthread_t flusher;
   pthread_create(&flusher, 0, flush_log, 0);
-  const char *env_file = launch.overlay ? launch.overlay : NX_WII_ROOT "/env.txt";
+  // The agent names the arm's folder (sdmc:/switch/nxremote/arms/<arm>); its env.txt is in there.
+  char overlay_file[300];
+  const char *env_file = NX_WII_ROOT "/env.txt";
+  if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();

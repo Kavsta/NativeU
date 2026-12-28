@@ -375,6 +375,22 @@ static void renames(void) {
   rmdir(d), unlink(a), unlink(b), rmdir(folder);
 }
 
+// --overlay= names a file or the arm's folder.
+static void overlays(void) {
+  char folder[] = "/tmp/nxoverlayXXXXXX", file[96], out[128];
+  if (!mkdtemp(folder)) { CHECK(0); return; }
+  snprintf(file, sizeof file, "%s/env.txt", folder);
+  write_text(file, "A=1\n");
+  CHECK(!strcmp(nx_wii_overlay_file(file, out, sizeof out), file));          // A file: itself.
+  CHECK(!strcmp(nx_wii_overlay_file(folder, out, sizeof out), file));        // The folder: its env.txt.
+  char slashed[100];
+  snprintf(slashed, sizeof slashed, "%s/", folder);
+  CHECK(!strcmp(nx_wii_overlay_file(slashed, out, sizeof out), file));       // A trailing slash.
+  CHECK(!strcmp(nx_wii_overlay_file("/no/such/arm", out, sizeof out), "/no/such/arm/env.txt"));
+  CHECK(!strcmp(nx_wii_overlay_file(folder, out, 8), folder));               // Too long to join: as given.
+  unlink(file), rmdir(folder);
+}
+
 // The nxremote agent's launch words and the run folder name.
 static void launch(void) {
   NxWiiLaunch l;
@@ -410,6 +426,7 @@ int main(int argc, char **argv) {
   uploads();
   scripts();
   renames();
+  overlays();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));
   printf("key-f %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, "void main() {}\n"));

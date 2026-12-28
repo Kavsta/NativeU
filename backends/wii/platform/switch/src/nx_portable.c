@@ -140,3 +140,14 @@ int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const 
 }
 
 int nx_wii_rename(const char *from, const char *to) { return nx_wii_rename_with(from, to, rename, unlink); }
+
+// The env file an --overlay= word names: the word itself when it is a file, else <word>/env.txt
+// (the nxremote agent passes the arm's folder). `out` holds the joined path when one is made.
+const char *nx_wii_overlay_file(const char *overlay, char *out, size_t size) {
+  struct stat info;
+  if (!stat(overlay, &info) && !S_ISDIR(info.st_mode)) return overlay;
+  size_t length = strlen(overlay);
+  int slash = length && overlay[length - 1] == '/';
+  if (snprintf(out, size, "%s%senv.txt", overlay, slash ? "" : "/") >= (int)size) return overlay;
+  return out;
+}

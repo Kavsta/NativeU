@@ -21,6 +21,7 @@ int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name
 extern char nx_wii_out_dir[256];
 int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const char *, const char *),
                        int (*do_unlink)(const char *));
+const char *nx_wii_overlay_file(const char *overlay, char *out, size_t size);
 int nx_wii_input_due(const char *script, double before, double now, void (*run)(const char *command, void *user), void *user);
 // 32 kHz stereo to 48 kHz: `in_frames` (even) in, in_frames * 3 / 2 out; `last` carries the frame before.
 void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);
