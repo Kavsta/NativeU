@@ -2,10 +2,12 @@
 // SDL-free mapping in pad_map.c. Player 1 is the handheld or first controller.
 //
 // Held sideways, as some games play: the profile's `sideways` (controllers.ini) or a single
-// Joy-Con turns the layout (pad_map.c). R shakes the remote, as on the Mac.
+// Joy-Con turns the layout (pad_map.c). R shakes the remote, as on the Mac, unless the
+// player's `buttons` (or the title's preset, NX_WII_CONTROLLERS_PRESET) say otherwise.
 // TODO(switch): six-axis motion (hidGetSixAxisSensorStates) into pad_pointer_update and
 // input_motion/input_gyro, for games that tilt or point; rumble (hidSendVibrationValues);
 // players 2-4.
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,7 +20,7 @@
 #include "nx_wii.h"
 
 static PadState pad;
-static uint32_t last_buttons;
+static uint32_t last_buttons, last_stick;
 static int started;
 
 // libnx's buttons, by where they sit, as pad_map.h names them.
@@ -59,9 +61,36 @@ int pads_command(const char *line) {
 static uint64_t start_tick;
 static double script_done;
 
+// "pad press <button>" (for 0.2 s), "pad hold <button>", "pad release <button>" and
+// "pad stick <x> <y>" work the controller itself, through the player's mapping, as a person
+// would; other commands are the Wii's (input.c).
+static uint32_t script_held, script_pressed;
+static double script_press_until, script_now;
+static float script_stick[2];
+static int script_stick_on;
+
+static int pad_script_command(const char *command) {
+  char verb[16], what[32];
+  float x, y;
+  if (sscanf(command, "pad stick %f %f", &x, &y) == 2) {
+    script_stick[0] = x, script_stick[1] = y;
+    script_stick_on = x != 0 || y != 0;
+    return 1;
+  }
+  if (sscanf(command, "pad %15s %31s", verb, what) != 2) return 0;
+  uint32_t button = pad_button_named(what);
+  if (!button) return 0;
+  if (!strcmp(verb, "press")) script_pressed |= button, script_press_until = script_now + 0.2;
+  else if (!strcmp(verb, "hold")) script_held |= button;
+  else if (!strcmp(verb, "release")) script_held &= ~button;
+  else return 0;
+  return 1;
+}
+
 static void run_script_command(const char *command, void *user) {
   (void)user;
-  nx_wii_log("input: %s%s", command, input_run_command(command) ? "" : " (not known)");
+  int known = !strncmp(command, "pad ", 4) ? pad_script_command(command) : input_run_command(command);
+  nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
 }
 
 static void run_script(void) {
@@ -69,8 +98,10 @@ static void run_script(void) {
   if (!script) return;
   if (!start_tick) start_tick = armGetSystemTick();
   double now = (double)(armGetSystemTick() - start_tick) / (double)armGetSystemTickFreq();
+  script_now = now;
   nx_wii_input_due(script, script_done, now, run_script_command, 0);
   script_done = now;
+  if (script_pressed && now >= script_press_until) script_pressed = 0;
 }
 
 void pads_poll(void) {
@@ -87,19 +118,21 @@ void pads_poll(void) {
   PadLayout layout = pad_layout(attachment, sideways);
   PadInput state = {0};
   uint64_t held = padGetButtons(&pad);
-  state.buttons = nx_pad_buttons(held);
+  state.buttons = nx_pad_buttons(held) | script_held | script_pressed;
   // HOME and Capture belong to the system; the Wii's HOME button is Minus + Plus together.
   if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) state.buttons = (state.buttons & ~(PAD_PLUS | PAD_MINUS)) | PAD_HOME;
   HidAnalogStickState left = padGetStickPos(&pad, 0), right = padGetStickPos(&pad, 1);
   state.left[0] = stick_axis(left.x), state.left[1] = stick_axis(left.y);  // libnx's y already grows up.
   state.right[0] = stick_axis(right.x), state.right[1] = stick_axis(right.y);
+  if (script_stick_on) state.left[0] = script_stick[0], state.left[1] = script_stick[1];
+  state.stick = last_stick = pad_stick_dpad(state.left[0], state.left[1], last_stick);
   state.triggers[0] = (held & HidNpadButton_ZL) ? 1.0f : 0.0f;
   state.triggers[1] = (held & HidNpadButton_ZR) ? 1.0f : 0.0f;
   uint32_t pressed = state.buttons & ~last_buttons;
   last_buttons = state.buttons;
-  input_pad_buttons(player, pad_wii_buttons(&state, layout));
+  input_pad_buttons(player, pad_wii_buttons_mapped(&state, layout, &settings->buttons));
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
-  if (layout == PAD_AS_REMOTE && (pressed & PAD_R)) input_shake(player);
+  if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
   input_pad_sampled(player);
 }

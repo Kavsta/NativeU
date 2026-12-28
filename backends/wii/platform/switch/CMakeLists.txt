@@ -118,6 +118,17 @@ else()
 endif()
 target_link_libraries(${NX_WII_NAME} PRIVATE -Wl,--whole-archive wii_runtime_nx -Wl,--no-whole-archive)
 target_link_options(${NX_WII_NAME} PRIVATE -Wl,--gc-sections -Wl,-Map,${NX_WII_NAME}.map)
+# A title's controller preset (controllers.h), built in: -DNX_WII_CONTROLLERS_PRESET=<configs/<title>/controllers.ini>.
+set(NX_WII_CONTROLLERS_PRESET "" CACHE FILEPATH "the title's controller preset, read before controllers.ini")
+if(NX_WII_CONTROLLERS_PRESET)
+    file(READ ${NX_WII_CONTROLLERS_PRESET} _preset HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _preset "${_preset}")
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/controllers_preset.c
+         "static const char text[] = {${_preset}0};\nconst char *controllers_preset = text;\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NX_WII_CONTROLLERS_PRESET})
+    target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/controllers_preset.c)
+    message(STATUS "switch: controller preset ${NX_WII_CONTROLLERS_PRESET}")
+endif()
 nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_NAME}" AUTHOR "Wii Recomp" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
 

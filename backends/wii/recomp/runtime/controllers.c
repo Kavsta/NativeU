@@ -151,6 +151,7 @@ static int player_key(PlayerSettings *player, const char *key, const char *value
     return 0;
   }
   if (!strcmp(key, "sideways")) return yes_or_no(value, &player->sideways, key, why, why_bytes);
+  if (!strcmp(key, "buttons")) return pad_button_map_parse(value, &player->buttons, why, why_bytes);
   if (!strcmp(key, "motionplus")) return yes_or_no(value, &player->motionplus, key, why, why_bytes);
   if (!strcmp(key, "pointer")) {
     int count = settings_list(value, parts, LIST_MOST);
@@ -185,7 +186,7 @@ static int player_key(PlayerSettings *player, const char *key, const char *value
     snprintf(player->recenter, sizeof player->recenter, "%s", value);
     return 1;
   }
-  snprintf(why, why_bytes, "a player's settings are source, attachment, motionplus, sideways, pointer, gyro_speed and recenter");
+  snprintf(why, why_bytes, "a player's settings are source, attachment, motionplus, sideways, buttons, pointer, gyro_speed and recenter");
   return 0;
 }
 
@@ -245,6 +246,19 @@ int controllers_load_text(const char *text, char *error, size_t error_bytes) {
   return line;
 }
 
+__attribute__((weak)) const char *controllers_preset = 0;  // Not const: never folded.
+
+int controllers_load_layers(const char *preset, const char *text, char *error, size_t error_bytes) {
+  set_defaults();
+  if (preset) {
+    int line = settings_parse(preset, on_key, 0, error, error_bytes);
+    if (line) return line > 0 ? -line : line;
+  }
+  int line = settings_parse(text, on_key, 0, error, error_bytes);
+  if (!line && !check(error, error_bytes)) return CONTROLLERS_ACROSS_LINES;
+  return line;
+}
+
 const char *controllers_default_text(void) {
   static char text[8192];
   size_t at = 0;
@@ -269,6 +283,14 @@ const char *controllers_default_text(void) {
     PUT("# motionplus = no\n");
     if (p == 0) PUT("# A controller held sideways, as a Wii Remote alone is in some games: yes or no.\n");
     PUT("# sideways = no\n");
+    if (p == 0) {
+      PUT("# The player's own buttons, over the layout's: controller:wii pairs, with commas. Controller\n"
+          "# buttons: a, b, x, y, l, r, zl, zr, plus, minus, left_stick, right_stick, dpad_up/down/left/right.\n"
+          "# Wii buttons: a, b, one, two, plus, minus, home, up, down, left, right, c, z, or shake.\n"
+          "# A title may come with its own (the program's preset); a line here wins over it.\n"
+          "# For example, a remote held sideways: buttons = a:two, b:one, x:two, y:one, l:a, zl:b, r:shake, zr:shake\n");
+    }
+    PUT("# buttons = none\n");
     if (p == 0) PUT("# What moves the pointer: mouse, gyro, stick (a controller's right stick) or none.\n");
     PUT("# pointer = %s\n", p == 0 ? "mouse, gyro" : "gyro");
     if (p == 0) PUT("# How fast the gyro moves the pointer, and the button that brings it back to the middle.\n");
@@ -351,8 +373,11 @@ void controllers_start(void) {
   if (too_long) stop(path, 0, "it's longer than a settings file can be");
   text[bytes] = 0;
   char error[256];
-  int line = controllers_load_text(text, error, sizeof error);
+  int line = controllers_load_layers(controllers_preset, text, error, sizeof error);
+  if (line == CONTROLLERS_ACROSS_LINES) stop(path, 0, error);
+  if (line < 0) stop("the title's controller preset", -line, error);
   if (line) stop(path, line, error);
+  if (controllers_preset) fprintf(stderr, "controllers: the title's preset, then %s\n", path);
   setenv("WII_RECOMP_REMOTES", settings.remote_mode, 0);  // For remote_link.c, unless it's set already.
   input_board_enable(settings.board);
   // Players with a keyboard or mouse are there from the start; the others come with a controller.
