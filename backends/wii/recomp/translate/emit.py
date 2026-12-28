@@ -2,7 +2,7 @@
 """Translate each function of a Wii program into C.
 
 Usage: recomp/translate/emit.py extracted/sys/main.dol recomp/build/generated [--all-code] [--fifo-breakpoints] [--virtual-bluetooth] [--scale N[/D]]
-                                [--profile FILE] [--discovered FILE]...
+                                [--profile FILE] [--discovered FILE]... [--fold-cache-loops]
 
 --all-code also translates code that nothing visibly points at, which games with C++
 method tables built at run time need. --fifo-breakpoints makes the graphics chip honour
@@ -16,7 +16,8 @@ cold*.c, compiled quickly, and count their runs so the next profile can promote 
 missing file means nothing has run yet: everything is quick and counts. Without --profile,
 everything is compiled for speed and nothing counts. --discovered adds each address in a
 discovered.txt, where the console's interpreter ran code the translator missed, as a
-function start.
+function start. --fold-cache-loops writes loops that only walk a range with cache
+instructions (DCFlushRange and its kin) as their result (see FOLD_CACHE_LOOPS).
 """
 import multiprocessing
 import os
@@ -592,6 +593,34 @@ def emit_field(address, word, name):
     return text.replace(found[0][0], found[0][1])
 
 
+# --fold-cache-loops: a counted loop that only walks a range with cache instructions,
+# `dcbf/dcbst/dcbi/icbi/dcbt/dcbtst rA,rB; addi rX,rX,n; bdnz` (DCFlushRange and its kin),
+# does nothing here but move rX and empty the count, as those instructions are no-ops. So
+# it's written as its result: rX += n * count, count = 0, one interrupt check. A count of
+# zero means 2^32 rounds, which moves rX by n * 2^32: not at all, as the multiply gives.
+FOLD_CACHE_LOOPS = False
+CACHE_WALK = {"dcbf", "dcbst", "dcbi", "icbi", "dcbt", "dcbtst"}
+
+
+def cache_loop(program, address, body, labels):
+    """The C for a folded cache-range loop starting at address, or None (see FOLD_CACHE_LOOPS)."""
+    if not FOLD_CACHE_LOOPS or CHARGED:
+        return None
+    step, back = address + 4, address + 8
+    if step not in body or back not in body or step in labels or back in labels:
+        return None
+    if name_of(program.word(address)) not in CACHE_WALK:
+        return None
+    add, branch = program.word(step), program.word(back)
+    if name_of(add) != "addi" or rt(add) != ra(add) or ra(add) == 0:
+        return None
+    if name_of(branch) != "bc" or branch & 3 or branch_target(back, branch) != (address, False):
+        return None
+    if condition(branch) != ("cpu.ctr--;", "cpu.ctr != 0"):
+        return None
+    return f"cpu.r[{ra(add)}] += (uint32_t)({s16(add)}) * cpu.ctr; cpu.ctr = 0; POLL();"
+
+
 def write_if_changed(path, text):
     """Keeps file times, so only changed parts are compiled again."""
     if not path.exists() or path.read_text() != text:
@@ -635,12 +664,24 @@ def emit_function(program, start, body, starts):
             labels.add(following)
 
     unknown = Counter()
+    folded, folded_ends = set(), set()  # The second and third lines of a folded cache loop, written with the first.
     for position, address in enumerate(ordered):
         word = program.word(address)
         name = name_of(word)
         if address in labels:
             charge()  # What ran before falls into the label, or jumped away.
             lines.append(f"L_{address:x}:;")
+        following = address + 4
+        next_listed = ordered[position + 1] if position + 1 < len(ordered) else None
+        if address in folded:
+            if address in folded_ends and next_listed != following:  # Leaves as the loop's bdnz falling through would.
+                lines.append(tail_text(following, starts) if following not in body else f"goto L_{following:x};")
+            continue
+        if (loop := cache_loop(program, address, body, labels)) is not None:
+            lines.append(loop)
+            folded |= {address + 4, address + 8}
+            folded_ends.add(address + 8)
+            continue
         pending += cycles(name)
         if name in ("b", "bc", "bclr", "bcctr", "sc", "rfi"):
             charge()  # Control may leave here, and the instruction runs either way.
@@ -1178,7 +1219,8 @@ def main():
         # channels haven't, and nothing of it would be replaced anyway.
         entries = [dict(entry, group="optional") if virtual_bluetooth_keeps(entry) else entry for entry in entries]
     # A GameCube program has no Wii Remote library to stand in for, and its code counts its work.
-    global CHARGED
+    global CHARGED, FOLD_CACHE_LOOPS
+    FOLD_CACHE_LOOPS = "--fold-cache-loops" in sys.argv
     gamecube = discs.is_gamecube_folder(dol.parent.parent)
     CHARGED = gamecube
     replaced, idle_loops, values = resolve(program, functions, entries, gamecube=gamecube)

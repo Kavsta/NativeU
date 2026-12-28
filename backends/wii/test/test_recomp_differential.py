@@ -404,6 +404,19 @@ def count_loop(a):
     a.blr()
 
 
+def cache_loop(a, count, cache_word):
+    """r3 walks a range by 32 with a cache instruction, as DCFlushRange does, `count` rounds."""
+    a.li(3, 0x100)
+    a.li(4, count)
+    a.move_to_special(9, 4)
+    a.label("loop")
+    a.word(cache_word)
+    a.addi(3, 3, 32)
+    a.conditional(16, 0, "loop")
+    a.addi(5, 3, 1)  # Reads the result, so falling out of the loop is checked too.
+    a.blr()
+
+
 def compare_loop(a):
     a.li(3, 0)
     a.label("loop")
@@ -504,6 +517,11 @@ def programs():
              ("nested_calls", nested_calls, True), ("recursion", recursion, True), ("tail_jump", tail_jump, False),
              ("fall_through", fall_into_next_function, False), ("sc", system_call_and_return, False),
              ("rfi", return_from_interrupt, False), ("bl_next", read_own_address, False)]
+    # dcbf r0,r3 and icbi r0,r3, for 1 and 5 rounds. Folded or not, the same result. (A count of
+    # zero, 2^32 rounds, is too slow to run here: test_recomp_translate checks its formula.)
+    for count in (1, 5):
+        for cache_word in (0x7c0018ac, 0x7c001fac):
+            made.append((f"cache_loop_{count}_{cache_word:x}", lambda a, c=count, w=cache_word: cache_loop(a, c, w), False))
     return made
 
 
@@ -599,6 +617,15 @@ class Differential(unittest.TestCase):
         self.assertGreater(summary["forms"], 1500)
         self.assertGreater(summary["programs"], 80)
         self.assertEqual(summary["bad_forms"] + summary["bad_programs"] + summary["bad_decoding"], 0)
+
+    def test_folded_cache_loops_agree_with_the_interpreter(self):
+        import emit as emit_module
+        emit_module.FOLD_CACHE_LOOPS = True
+        self.addCleanup(setattr, emit_module, "FOLD_CACHE_LOOPS", False)
+        output, _ = run_differential([], self.temporary.name, states=20)
+        summary = summary_of(output)
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_programs"], 0, output[-1500:])
 
     def test_a_wrong_translation_is_caught(self):
         wrong = {"add": lambda text: text.replace("+", "-", 1), "lwz": lambda text: text.replace("rd32", "rd16"),

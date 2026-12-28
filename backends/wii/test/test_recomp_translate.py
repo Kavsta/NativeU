@@ -82,6 +82,54 @@ class Instructions(unittest.TestCase):
         self.assertIn("guest_panic();", text)
 
 
+class CacheLoops(unittest.TestCase):
+    """--fold-cache-loops: dcbf/icbi + addi + bdnz written as its result."""
+
+    START = 0x80100000
+
+    def text(self, words, fold=True, charged=False):
+        class Words:
+            word = staticmethod(dict(zip(range(self.START, self.START + 4 * len(words), 4), words)).__getitem__)
+
+        saved = emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED
+        emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED = fold, charged
+        try:
+            return emit_function(Words, self.START, set(range(self.START, self.START + 4 * len(words), 4)), {self.START})[0]
+        finally:
+            emit_module.FOLD_CACHE_LOOPS, emit_module.CHARGED = saved
+
+    # mtctr r4; dcbf r0,r3; addi r3,r3,32; bdnz -8; blr
+    LOOP = [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4200fff8, 0x4e800020]
+
+    def test_the_loop_becomes_its_result(self):
+        text = self.text(self.LOOP)
+        self.assertIn("cpu.r[3] += (uint32_t)(32) * cpu.ctr; cpu.ctr = 0; POLL();", text)
+        self.assertNotIn("cpu.ctr--", text)
+        self.assertNotIn("goto L_", text)
+
+    def test_off_by_default_and_for_charged_titles(self):
+        self.assertIn("cpu.ctr--", self.text(self.LOOP, fold=False))
+        self.assertIn("cpu.ctr--", self.text(self.LOOP, charged=True))
+
+    def test_only_the_exact_shape_folds(self):
+        variants = {
+            "dcbz writes": [0x7c8903a6, 0x7c001fec, 0x38630020, 0x4200fff8, 0x4e800020],
+            "bdz, not bdnz": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4240fff8, 0x4e800020],
+            "bdnz with a condition": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4102fff8, 0x4e800020],
+            "addi into another register": [0x7c8903a6, 0x7c0018ac, 0x38830020, 0x4200fff8, 0x4e800020],
+            "a load in the loop": [0x7c8903a6, 0x7c0018ac, 0x80630020, 0x4200fff8, 0x4e800020],
+            "a branch to the add": [0x7c8903a6, 0x7c0018ac, 0x38630020, 0x4200fffc, 0x4e800020],
+        }
+        for reason, words in variants.items():
+            with self.subTest(reason):
+                self.assertNotIn("* cpu.ctr", self.text(words))
+
+    def test_a_jump_into_the_loop_keeps_it(self):
+        # b +8 (into the addi); then the loop.
+        words = [0x48000008, 0x7c0018ac, 0x38630020, 0x4200fff8, 0x4e800020]
+        self.assertNotIn("* cpu.ctr", self.text(words))
+
+
 class ReplacedCheck(unittest.TestCase):
     def test_merged_address_fails_loudly(self):
         with self.assertRaises(SystemExit) as caught:
