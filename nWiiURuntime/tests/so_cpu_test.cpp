@@ -785,6 +785,57 @@ void test_gather() {
         socpu::Program none;
         test::require(socpu::fill_gathers(none, 0, 1536, 0, uni, read), "no gathers: nothing to do");
     }
+    {  // review follow-ups: 1 / 3 blocks, index register == destination, DCE'd block not filled,
+       // f out of scope after its block, gather + poison_dead
+        for (uint32_t nb : {1u, 3u}) {
+            const uint32_t fvn = latte_fetch_block_vectors(nb);
+            std::string regs;
+            for (uint32_t k = 0; k < nb; ++k) regs += "vec4 fb" + std::to_string(k) + "[" + std::to_string(fvn) + "]; ";
+            std::string bb = gather_block(nb - 1, "R[1].x", 1, 1, "xyzw");  // R1 = fbK[R1.x + 1]
+            bb += "  float q = uintBitsToFloat(floatBitsToUint(R[2].x) * floatBitsToUint(uintBitsToFloat(3u)));\n";
+            bb += gather_block(0, "q", 0, 3, "yz_x");
+            bb += "  R[10].x = R[1].x;\n  R[10].y = R[1].w;\n  R[10].z = R[3].x + R[3].w;\n";
+            const auto kb = with_stores(kernel(bb, 2, 1, 1, true, regs), kStoreXYZ);
+            const uint32_t w = 1028 + nb * 4 * fvn;
+            auto d = make(97, 2, w, {3, 0, 0, 0}, 900 + nb);
+            for (uint32_t v = 0; v < 97; ++v) d.input[v * 8] = (v * 37) % (fvn + 3), d.input[v * 8 + 4] = v * 11;
+            check(kb, d, ("gather blocks=" + std::to_string(nb)).c_str());
+        }
+        {  // fb1 read only into a dead register: fill must not read block 1
+            const uint32_t fv2 = latte_fetch_block_vectors(2);
+            std::string bd = gather_block(0, "R[1].x", 0, 20, "xyzw") + gather_block(1, "R[1].y", 0, 21, "xyzw");
+            bd += "  R[10].x = R[20].x;\n  R[10].y = R[20].y;\n  R[10].z = R[20].z;\n";
+            const auto pd = socpu::compile(with_stores(
+                kernel(bd, 1, 1, 1, true, "vec4 fb0[" + std::to_string(fv2) + "]; vec4 fb1[" + std::to_string(fv2) + "]; "),
+                kStoreXYZ));
+            test::require(pd.ok(), "dead gather kernel accepted");
+            std::vector<uint32_t> uni(pd.uniform_words, 0);
+            int reads[2] = {};
+            test::require(socpu::fill_gathers(pd, 4, fv2, uni.size(), uni,
+                                              [&](uint32_t k, std::span<uint32_t>) { ++reads[k]; return true; }),
+                          "dead gather fill ok");
+            test::require(reads[0] == 1 && reads[1] == 0, "dead block not read");
+        }
+        const uint32_t fv1 = latte_fetch_block_vectors(1);
+        const std::string r1 = "vec4 fb0[" + std::to_string(fv1) + "]; ";
+        const auto after = socpu::compile(with_stores(
+            kernel(gather_block(0, "R[1].x", 0, 20, "xyzw") + "  R[10].x = f.x;\n", 1, 1, 1, true, r1), kStoreXYZ));
+        test::require(!after.ok(), "f after its block closed: rejected");
+        socpu::CompileOptions po;
+        po.poison_dead = true;
+        po.gather = true;
+        // second gather malformed (poisoned): f.x must be poison, not the first gather's value -> store rejects
+        const std::string bp = gather_block(0, "R[1].x", 0, 20, "xyzw") +
+                               "  { vec4 f = fb0[clamp(floatBitsToInt(R[1].y) - 1, 0, fb0.length() - 1)];\n"
+                               "    if (execActive) {\n    R[21].x = f.x;\n    }\n  }\n"
+                               "  R[10].x = R[21].x;\n  R[10].y = R[20].y;\n  R[10].z = R[20].z;\n";
+        const auto pp = socpu::compile(with_stores(kernel(bp, 1, 1, 1, true, r1), kStoreXYZ), po);
+        test::require(!pp.ok(), "gather + poison_dead: a poisoned gather does not reuse an older f");
+        socpu::set_gather_for_test(0);
+        test::require(socpu::compile(with_stores(kernel("  float f = R[1].x;\n  R[10].x = f;\n", 1), kStoreXYZ)).ok(),
+                      "word off: a temp named f is accepted as before");
+        socpu::set_gather_for_test(1);
+    }
     socpu::set_gather_for_test(-1);
 }
 

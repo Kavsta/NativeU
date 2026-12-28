@@ -180,7 +180,10 @@ template <class Read>
 bool fill_gathers(const Program& p, size_t ref_words, uint32_t fv, size_t image_words, std::vector<uint32_t>& uni,
                   Read&& read) {
     uint64_t done = 0;  // fetch-block slots already filled (latte_shader allows 3)
-    for (const auto& g : p.gathers) {
+    for (const auto& ins : p.code) {
+        if (ins.op != Op::Gather) continue;  // only gathers that survived dead-code removal
+        if (ins.b.index >= p.gathers.size()) return false;
+        const GatherSpec& g = p.gathers[ins.b.index];
         if (g.block >= 64) return false;
         if ((done >> g.block) & 1u) continue;
         const size_t want = 1024u + ref_words + size_t{g.block} * fv * 4u;

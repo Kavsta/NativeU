@@ -219,6 +219,7 @@ private:
     // nusoport: the `f` of the open `{ vec4 f = fbK[...]` statement
     std::array<Val, 4> fvec_{};
     bool fvec_valid_{};
+    int fvec_depth_{-1};  // brace depth inside the open gather block (f goes out of scope when it closes)
     Program prog_;
     std::vector<bool> scalar_const_;
     std::unordered_map<uint32_t, uint32_t> const_slot_;
@@ -552,7 +553,7 @@ bool Compiler::statement(std::string_view line) {
         std::string_view name;
         if (!c.ident(name) || !c.eat(" = ")) return false;
         if (name == "R" || name == "PV" || name == "PS" || name == "AR" || name == "c" || name == "b" ||
-            name == "f" || inputs_.count(std::string(name)) != 0)
+            (gather_mode_ && name == "f") || inputs_.count(std::string(name)) != 0)
             return false;
         auto v = expr(c);
         if (!v || !c.eat(";") || !c.end()) return false;
@@ -605,6 +606,7 @@ bool Compiler::statement(std::string_view line) {
 // (latte_shader VTX_INST_FETCH from a uniform block). Each component of f is one Gather column
 // (dead ones vanish in lower()); a constant index folds to a plain uniform word, exactly.
 bool Compiler::gather_open(std::string_view line) {
+    fvec_valid_ = false;  // a failed (poisoned) gather must not leave an older f readable
     Cursor c{line};
     uint32_t k = 0, k2 = 0, off = 0;
     if (!c.eat("{ vec4 f = fb") || !c.number(k) || k >= fb_base_.size() || !c.eat("[clamp(floatBitsToInt("))
@@ -714,6 +716,10 @@ Program Compiler::run(std::string_view glsl) {
             continue;
         }
         if (line == "}") {
+            if (depth == fvec_depth_) {  // the gather block closes: f is out of scope
+                fvec_valid_ = false;
+                fvec_depth_ = -1;
+            }
             if (depth == 0) phase = Done;
             else --depth;
             continue;
@@ -725,6 +731,7 @@ Program Compiler::run(std::string_view glsl) {
                 continue;
             }
             ++depth;
+            fvec_depth_ = depth;
             continue;
         }
         if (!statement(line)) {
