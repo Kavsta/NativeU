@@ -59,6 +59,8 @@ target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} -O2)
 target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_DEKO GX_WITH_NX)
 set(NX_WII_ROOT "sdmc:/wii_recomp" CACHE STRING "the SD folder that holds env.txt, disc/, saves, shaders.dkp, log.txt")
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_ROOT=\"${NX_WII_ROOT}\"")
+set(NX_WII_RUN_NAME "wii" CACHE STRING "nxremote run folder prefix and log name (sdmc:/nxport/runs/<name>-<unix>/<name>.log)")
+target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_RUN_NAME=\"${NX_WII_RUN_NAME}\"")
 # The deko3d files are new: they build with warnings on (the runtime's own files keep -w).
 set_source_files_properties(${S}/gx_deko.c ${S}/gx_deko_logic.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter")
 # deko3d from libnx's portlibs; NX_WII_DEKO_DEBUG=ON links its checking build (messages go to log.txt).

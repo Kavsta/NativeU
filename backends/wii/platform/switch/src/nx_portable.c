@@ -62,3 +62,23 @@ char *nx_dirname(char *path) {
   *slash = 0;
   return path;
 }
+
+// The nxremote agent's launch words (work/research/nx-remote-test-design-2026-12-27.md):
+// "--overlay=<env file>" replaces <root>/env.txt, "--remote-home=<nro>" is loaded next at exit.
+// Anything else is the program's own path or ignored. Returns how many of the two were given.
+int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch) {
+  memset(launch, 0, sizeof *launch);
+  int found = 0;
+  for (int i = 1; i < count; i++) {
+    if (!words[i]) continue;
+    if (!strncmp(words[i], "--overlay=", 10) && words[i][10]) launch->overlay = words[i] + 10, found++;
+    else if (!strncmp(words[i], "--remote-home=", 14) && words[i][14]) launch->remote_home = words[i] + 14, found++;
+  }
+  return found;
+}
+
+// The run folder the agent fetches from: <runs>/<name>-<unix time>, name and time as given.
+int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time) {
+  int length = snprintf(out, size, "%s/%s-%lld", runs, name, unix_time);
+  return length > 0 && (size_t)length < size;
+}

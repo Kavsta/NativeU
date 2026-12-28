@@ -14,6 +14,11 @@ int nx_wii_should_close(void);
 void nx_wii_request_close(void);
 
 // nx_portable.c, tested on the host:
+typedef struct { const char *overlay, *remote_home; } NxWiiLaunch;
+int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch);
+int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time);
+// Where the log and frame pictures go: NX_WII_ROOT, or the nxremote run folder under the agent.
+extern char nx_wii_out_dir[256];
 // 32 kHz stereo to 48 kHz: `in_frames` (even) in, in_frames * 3 / 2 out; `last` carries the frame before.
 void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);
 int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.

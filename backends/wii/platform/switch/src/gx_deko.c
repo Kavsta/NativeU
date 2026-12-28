@@ -436,7 +436,7 @@ static void read_settings(void) {
     shots[shot_count++] = value;
     at = *end ? end + 1 : end;
   }
-  if (shot_count) mkdir(NX_WII_ROOT "/frames", 0777);
+  if (shot_count && !strcmp(nx_wii_out_dir, NX_WII_ROOT)) mkdir(NX_WII_ROOT "/frames", 0777);
   const char *front = getenv("NX_WII_FRONT");
   front_cw = front && !strcmp(front, "cw");
 }
@@ -967,8 +967,10 @@ static const void *read_finish(unsigned ticket, int *width, int *height) {
 static void shot_if_wanted(const GxRectangle *from) {
   for (int i = 0; i < shot_count; i++) {
     if (shots[i] != counts.presents) continue;
-    char path[128];
-    snprintf(path, sizeof path, NX_WII_ROOT "/frames/frame_%llu.ppm", (unsigned long long)counts.presents);
+    char path[320];
+    // The run folder is flat (the agent fetches no subfolders); the rig keeps frames/.
+    if (strcmp(nx_wii_out_dir, NX_WII_ROOT)) snprintf(path, sizeof path, "%s/frame_%llu.ppm", nx_wii_out_dir, (unsigned long long)counts.presents);
+    else snprintf(path, sizeof path, NX_WII_ROOT "/frames/frame_%llu.ppm", (unsigned long long)counts.presents);
     gx_shot(path);
   }
   if (!gx_shot_wanted()) return;

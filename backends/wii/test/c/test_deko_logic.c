@@ -281,6 +281,30 @@ static void picking(void) {
   CHECK(!memcmp(same, whole, sizeof whole));  // At its own size, unchanged.
 }
 
+// The nxremote agent's launch words and the run folder name.
+static void launch(void) {
+  NxWiiLaunch l;
+  char *agent[] = {"sdmc:/switch/nxremote/builds/0123456789abcdef.nro", "--overlay=sdmc:/switch/nxremote/arms/kirby/env.txt",
+                   "--remote-home=sdmc:/switch/nxremote/nxremote.nro", 0};
+  CHECK(nx_wii_launch_words(3, agent, &l) == 2);
+  CHECK(l.overlay && !strcmp(l.overlay, "sdmc:/switch/nxremote/arms/kirby/env.txt"));
+  CHECK(l.remote_home && !strcmp(l.remote_home, "sdmc:/switch/nxremote/nxremote.nro"));
+  char *swapped[] = {"x.nro", "--remote-home=h.nro", "--overlay=o.txt"};
+  CHECK(nx_wii_launch_words(3, swapped, &l) == 2 && !strcmp(l.overlay, "o.txt") && !strcmp(l.remote_home, "h.nro"));
+  char *plain[] = {"sdmc:/wii_recomp/wii_recomp_nx.nro"};  // hbmenu: no words, the rig's env.txt.
+  CHECK(nx_wii_launch_words(1, plain, &l) == 0 && !l.overlay && !l.remote_home);
+  CHECK(nx_wii_launch_words(0, 0, &l) == 0);
+  char *empty[] = {"x", "--overlay=", "--remote-home=", "--overlayx=a", "-overlay=b", 0};
+  CHECK(nx_wii_launch_words(6, empty, &l) == 0 && !l.overlay && !l.remote_home);
+  char *first[] = {"--overlay=self.txt"};  // Word 0 is the program, never a setting.
+  CHECK(nx_wii_launch_words(1, first, &l) == 0);
+  char out[64];
+  CHECK(nx_wii_run_folder(out, sizeof out, "sdmc:/nxport/runs", "kirby", 1767000000) && !strcmp(out, "sdmc:/nxport/runs/kirby-1767000000"));
+  CHECK(!nx_wii_run_folder(out, 20, "sdmc:/nxport/runs", "kirby", 1767000000));
+  CHECK(nx_wii_run_folder(out, 35, "sdmc:/nxport/runs", "kirby", 1767000000));  // 34 characters + the end.
+  CHECK(!nx_wii_run_folder(out, 34, "sdmc:/nxport/runs", "kirby", 1767000000));
+}
+
 int main(int argc, char **argv) {
   if (argc >= 3) packs(argv[1], argv[2]);
   heaps();
@@ -288,6 +312,7 @@ int main(int argc, char **argv) {
   mappings();
   rectangles();
   picking();
+  launch();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));
   printf("key-f %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, "void main() {}\n"));

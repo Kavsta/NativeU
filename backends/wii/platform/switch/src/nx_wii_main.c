@@ -18,12 +18,16 @@
 #include <pthread.h>
 
 #include <switch.h>
+#include <time.h>
 
 #include "nx_wii.h"
 
 int wii_console_main(int count, char **arguments);
 
 // libnx's heap: everything but what the system keeps. The guest's 88 MiB come from it too.
+#ifndef NX_WII_RUN_NAME
+#define NX_WII_RUN_NAME "wii"
+#endif
 static FILE *log_file;
 
 void nx_wii_log(const char *format, ...) {
@@ -69,13 +73,37 @@ static void set_defaults(void) {
   for (size_t i = 0; i < sizeof folders / sizeof *folders; i++) mkdir(folders[i], 0777);
 }
 
+char nx_wii_out_dir[256] = NX_WII_ROOT;
+static char next_load[512];
+
+// Under the nxremote agent the program ends by loading the agent again (its contract: no applet
+// call, just the next load, on every way out).
+static void load_next(void) {
+  if (next_load[0]) envSetNextLoad(next_load, next_load);
+}
+
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
-  log_file = freopen(NX_WII_ROOT "/log.txt", "w", stderr);
+  NxWiiLaunch launch;
+  nx_wii_launch_words(count, arguments, &launch);
+  if (launch.remote_home) {
+    snprintf(next_load, sizeof next_load, "%s", launch.remote_home);
+    atexit(load_next);
+    mkdir("sdmc:/nxport", 0777);
+    mkdir("sdmc:/nxport/runs", 0777);
+    if (!nx_wii_run_folder(nx_wii_out_dir, sizeof nx_wii_out_dir, "sdmc:/nxport/runs", NX_WII_RUN_NAME, (long long)time(0)))
+      snprintf(nx_wii_out_dir, sizeof nx_wii_out_dir, "%s", NX_WII_ROOT);
+    mkdir(nx_wii_out_dir, 0777);
+  }
+  char log_path[300];
+  snprintf(log_path, sizeof log_path, "%s/%s", nx_wii_out_dir, launch.remote_home ? NX_WII_RUN_NAME ".log" : "log.txt");
+  log_file = freopen(log_path, "w", stderr);
   setvbuf(stderr, 0, _IOLBF, 0);
   pthread_t flusher;
   pthread_create(&flusher, 0, flush_log, 0);
-  int read = nx_wii_load_env(NX_WII_ROOT "/env.txt");
+  const char *env_file = launch.overlay ? launch.overlay : NX_WII_ROOT "/env.txt";
+  int read = nx_wii_load_env(env_file);
+  if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   const char *disc = getenv("NX_WII_DISC");
