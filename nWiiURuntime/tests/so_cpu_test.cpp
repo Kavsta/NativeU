@@ -178,7 +178,20 @@ struct Ref {
             e.vars["R0.x"] = job.first + v;
             std::map<std::string, uint32_t> base;
             for (const auto& line : body) {
-                if (line.rfind("vec4 a", 0) == 0) {
+                if (line.rfind("{ vec4 f = fb", 0) == 0) {
+                    // nusoport: fbK[clamp(floatBitsToInt(X) + N, 0, fbK.length() - 1)], plain int arithmetic
+                    const uint32_t k = static_cast<uint32_t>(std::stoul(line.substr(13)));
+                    const size_t xa = line.find("floatBitsToInt(") + 15;
+                    const size_t xe = line.find(") + ", xa);
+                    const int64_t x = static_cast<int32_t>(atom(e, line.substr(xa, xe - xa)));
+                    const int64_t off = static_cast<int64_t>(std::stoul(line.substr(xe + 4)));
+                    int64_t i = static_cast<int32_t>(static_cast<uint32_t>(x + off));  // GLSL int + wraps
+                    if (i < 0) i = 0;
+                    if (i > int64_t{fb_vectors} - 1) i = int64_t{fb_vectors} - 1;
+                    for (uint32_t c = 0; c < 4; ++c)
+                        e.vars[std::string("f.") + "xyzw"[c]] =
+                            e.uni[e.fb_base(k, b_count, fb_vectors) + static_cast<uint32_t>(i) * 4 + c];
+                } else if (line.rfind("vec4 a", 0) == 0) {
                     const std::string name = line.substr(5, line.find(' ', 5) - 5);
                     const uint32_t slot = static_cast<uint32_t>(std::stoul(line.substr(line.find("so.y + ") + 7)));
                     for (uint32_t c = 0; c < 4; ++c)
@@ -597,6 +610,184 @@ void test_dumps() {
 }
 }  // namespace
 
+// nusoport NWIIU_SO_GATHER: uniform-block fetch with a per-vertex index (bone palette shape),
+// exactly the latte_shader VTX_INST_FETCH text; VM == reference with in-range, negative, huge,
+// NaN-pattern and offset indices, two blocks, a constant and a per-job (uniform) index.
+std::string gather_block(uint32_t k, const std::string& src, uint32_t off, uint32_t dst, const char* sel) {
+    std::string t = "  { vec4 f = fb" + std::to_string(k) + "[clamp(floatBitsToInt(" + src + ") + " +
+                    std::to_string(off) + ", 0, fb" + std::to_string(k) + ".length() - 1)];\n    if (execActive) {\n";
+    for (int c = 0; c < 4; ++c) {
+        const char s = sel[c];
+        if (s == '_') continue;  // component not written (sel 7)
+        t += "    R[" + std::to_string(dst) + "]." + "xyzw"[c] + " = " +
+             (s == '0' ? std::string("0.0") : s == '1' ? std::string("1.0") : std::string("f.") + s) + ";\n";
+    }
+    return t + "    }\n  }\n";
+}
+
+void test_gather() {
+    socpu::set_gather_for_test(1);
+    const uint32_t fbv = latte_fetch_block_vectors(2);  // two blocks: 768 vectors each
+    const std::string regs = "vec4 fb0[" + std::to_string(fbv) + "]; vec4 fb1[" + std::to_string(fbv) + "]; ";
+    std::string body;
+    body += gather_block(0, "R[1].x", 0, 20, "xyzw");
+    body += gather_block(0, "R[1].y", 3, 21, "wz1_");
+    body += gather_block(1, "R[2].x", 0, 22, "yx0y");
+    body += gather_block(1, "c[4].x", 2, 23, "xyzw");          // per-job index (a uniform)
+    body += gather_block(0, "uintBitsToFloat(5u)", 1, 24, "zzzz");  // constant index: folds
+    body += gather_block(1, "uintBitsToFloat(4000u)", 0, 25, "xyzw");        // constant past the end: n - 1
+    body += gather_block(0, "uintBitsToFloat(4294967280u)", 3, 26, "xyzw");  // constant -16 + 3: 0
+    body += gather_block(1, "uintBitsToFloat(2147483647u)", 2, 27, "xyzw");  // INT_MAX + 2 wraps negative: 0
+    body += "  float m = latte_mul0(R[20].x, R[22].y) + R[21].x;\n  R[10].x = m;\n";
+    body += "  R[10].y = R[20].w + R[23].z;\n  R[10].z = R[24].x + R[21].z;\n";
+    const auto glsl = with_stores(kernel(body, 2, 1, 1, true, regs),
+                                  kStoreXYZ + "  soOut[soBase0 + 3u] = floatBitsToUint(R[21].y);\n"
+                                              "  soOut[soBase0 + 4u] = floatBitsToUint(R[22].z);\n"
+                                              "  soOut[soBase0 + 5u] = floatBitsToUint(R[21].w);\n"
+                                              "  soOut[soBase0 + 6u] = floatBitsToUint(R[25].y);\n"
+                                              "  soOut[soBase0 + 7u] = floatBitsToUint(R[26].z);\n"
+                                              "  soOut[soBase0 + 8u] = floatBitsToUint(R[27].x);\n");
+    const auto p = socpu::compile(glsl);
+    test::require(p.ok(), "gather kernel accepted");
+    test::require(!p.gathers.empty() && p.uniform_words == 1028u + 2u * 4u * fbv, "gather tables + image size");
+    const uint32_t words = 1028u + 2u * 4u * fbv;
+    for (uint32_t n : {1u, 63u, 64u, 65u, 130u, 529u}) {
+        auto d = make(n, 2, words, {9, 0, 0, 0}, 300 + n);
+        std::mt19937 g(n);
+        // index bit patterns: in range, at the ends, negative, past the end, huge, NaN / inf bits
+        const uint32_t special[] = {0u, 1u, fbv - 1, fbv, fbv + 7, 0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu,
+                                    0x7FC00000u, 0x7F800000u, 0xFFFFFFFDu, 0x3F800000u};
+        for (uint32_t v = 0; v < n; ++v) {
+            for (uint32_t s = 0; s < 2; ++s) {
+                uint32_t& w = d.input[(size_t{v} * 2 + s) * 4];
+                w = (g() % 3 == 0) ? special[g() % 12] : g() % (fbv + 8);
+            }
+            d.input[size_t{v} * 2 * 4 + 1] = (g() % 4 == 0) ? special[g() % 12] : g() % fbv;
+        }
+        d.uniforms[16] = n % 2 ? 0x7FFFFFFFu : 3u;  // c[4].x: index (+2 wraps past INT_MAX -> negative -> 0)
+        const auto vm = check(glsl, d, ("gather n=" + std::to_string(n)).c_str());
+        const uint32_t fb1 = 1028u + 4u * fbv;
+        test::require(vm[6] == d.uniforms[fb1 + (fbv - 1) * 4 + 1] && vm[7] == d.uniforms[1028 + 2] &&
+                          vm[8] == d.uniforms[fb1],
+                      "constant indices clamp (past the end, negative, int wrap)");
+        // SO_SPEC variants keep the gathers: every key == generic
+        socpu::Job j = d.job;
+        std::vector<uint32_t> gen(d.out_vm.size(), 0xDEADBEEFu), var(d.out_vm.size(), 0xDEADBEEFu);
+        j.out = gen.data();
+        test::require(socpu::run(p, j), "gather generic runs");
+        for (uint64_t key : {uint64_t{0}, uint64_t{1}, uint64_t{2}, uint64_t{5}, uint64_t{10}}) {
+            const auto v = socpu::specialise(p, key);
+            std::vector<uint32_t> s(p.scalar_init.size());
+            socpu::eval_scalars(p, d.uniforms.data(), d.uniforms.size(), s);
+            if (socpu::spec_key(p, s.data()) != key) continue;  // only keys that match the job's values
+            std::fill(var.begin(), var.end(), 0xDEADBEEFu);
+            j.out = var.data();
+            test::require(socpu::run(v, j), "gather variant runs");
+            test::require(var == gen, "gather variant == generic");
+        }
+        // planar input (SO_FAST) == interleaved
+        std::vector<uint32_t> planar(d.out_vm.size(), 0xDEADBEEFu);
+        std::vector<std::vector<uint32_t>> planes(2, std::vector<uint32_t>(size_t{n} * 4));
+        for (uint32_t v = 0; v < n; ++v)
+            for (uint32_t s2 = 0; s2 < 2; ++s2)
+                for (uint32_t c = 0; c < 4; ++c) planes[s2][size_t{v} * 4 + c] = d.input[(size_t{v} * 2 + s2) * 4 + c];
+        const uint32_t* ptr[2] = {planes[0].data(), planes[1].data()};
+        const uint32_t pw[2] = {4, 4};
+        socpu::Job jp = d.job;
+        jp.planes = ptr;
+        jp.plane_words = pw;
+        jp.out = planar.data();
+        test::require(socpu::run(p, jp), "gather planar runs");
+        test::require(planar == gen, "gather planar == interleaved");
+    }
+    {  // spot values: index 2 of fb0, offset 3 -> 5; index -1 clamps to 0; past the end clamps to n-1
+        std::string b2 = gather_block(0, "R[1].x", 3, 20, "xyzw");
+        b2 += "  R[10].x = R[20].x;\n  R[10].y = R[20].y;\n  R[10].z = R[20].w;\n";
+        const auto k2 = with_stores(kernel(b2, 1, 1, 1, true, "vec4 fb0[" + std::to_string(fbv) + "]; "), kStoreXYZ);
+        auto d = make(3, 1, 1028 + 4 * fbv, {3, 0, 0, 0}, 77);
+        d.input[0] = 2u;
+        d.input[4] = 0xFFFFFFF0u;  // -16 + 3 = -13 -> 0
+        d.input[8] = fbv;          // fbv + 3 -> fbv - 1
+        const auto out = check(k2, d, "gather spots");
+        test::require(out[0] == d.uniforms[1028 + 5 * 4 + 0] && out[1] == d.uniforms[1028 + 5 * 4 + 1] &&
+                          out[2] == d.uniforms[1028 + 5 * 4 + 3],
+                      "fb0[2 + 3] components x, y, w");
+        test::require(out[3] == d.uniforms[1028] && out[6] == d.uniforms[1028 + (fbv - 1) * 4], "clamp both ends");
+        // short uniform image: run refuses, writes nothing
+        auto p2 = socpu::compile(k2);
+        socpu::Job j = d.job;
+        j.uniform_words = 1028 + 4 * fbv - 1;
+        std::vector<uint32_t> o(d.out_vm.size(), 0xDEADBEEFu);
+        j.out = o.data();
+        std::string why;
+        test::require(!socpu::run(p2, j, &why) && why == "uniform words", "short image refused");
+        test::require(o == std::vector<uint32_t>(d.out_vm.size(), 0xDEADBEEFu), "refused job writes nothing");
+        // word off: the same kernel is rejected (stays on the GPU path), as before this change
+        socpu::set_gather_for_test(0);
+        const auto off = socpu::compile(k2);
+        test::require(!off.ok() && off.error.find("statement") == 0, "NWIIU_SO_GATHER off: rejected as before");
+        socpu::CompileOptions o2;
+        o2.gather = true;
+        test::require(socpu::compile(k2, o2).ok(), "options.gather accepts");
+        socpu::set_gather_for_test(1);
+        // malformed forms reject
+        for (const char* bad : {"  { vec4 f = fb1[clamp(floatBitsToInt(R[1].x) + 0, 0, fb1.length() - 1)];\n",
+                                "  { vec4 f = fb0[clamp(floatBitsToInt(R[1].x) + 0, 0, fb1.length() - 1)];\n",
+                                "  { vec4 f = fb0[clamp(floatBitsToInt(R[1].x) - 1, 0, fb0.length() - 1)];\n",
+                                "  { vec4 f = fb0[clamp(floatBitsToInt(R[1].xy) + 0, 0, fb0.length() - 1)];\n",
+                                "  { vec4 f = fb0[clamp(floatBitsToInt(R[1].x) + 0, 1, fb0.length() - 1)];\n"}) {
+            const std::string kb = std::string(bad) + "    R[10].x = f.x;\n  }\n";
+            const auto bp = socpu::compile(with_stores(kernel(kb, 1, 1, 1, true, "vec4 fb0[" + std::to_string(fbv) + "]; "), kStoreXYZ));
+            test::require(!bp.ok(), std::string("malformed gather rejected: ") + bad);
+        }
+        // f outside a gather / as a temp name
+        const auto nf = socpu::compile(with_stores(kernel("  R[10].x = f.x;\n", 1), kStoreXYZ));
+        test::require(!nf.ok(), "f without a gather rejected");
+        const auto tf = socpu::compile(with_stores(kernel("  float f = R[1].x;\n  R[10].x = f;\n", 1), kStoreXYZ));
+        test::require(!tf.ok(), "temp named f rejected");
+    }
+    {  // fill_gathers: the renderer's image layout (refs, then fbK), once per block, refusals
+        const uint32_t fv2 = latte_fetch_block_vectors(2);
+        std::string b3 = gather_block(1, "R[1].x", 0, 20, "xyzw") + gather_block(0, "R[1].y", 0, 21, "xyzw") +
+                         gather_block(1, "R[1].z", 1, 22, "xyzw");
+        b3 += "  R[10].x = R[20].x + R[21].y;\n  R[10].y = R[22].w;\n  R[10].z = R[20].z;\n";
+        const auto k3 = with_stores(kernel(b3, 1, 3, 1, true,
+                                           "vec4 fb0[" + std::to_string(fv2) + "]; vec4 fb1[" + std::to_string(fv2) + "]; "),
+                                    kStoreXYZ);
+        const auto p3 = socpu::compile(k3);
+        test::require(p3.ok(), "fill kernel accepted");
+        const size_t ref_words = 12, image = 1024 + ref_words + 2 * size_t{fv2} * 4;
+        std::vector<uint32_t> uni(p3.uniform_words, 0);
+        test::require(uni.size() == image, "uniform_words = whole image");
+        int calls[2] = {};
+        const auto read = [&](uint32_t k, std::span<uint32_t> out) {
+            ++calls[k];
+            for (size_t i = 0; i < out.size() / 2; ++i) out[i] = 0xA0000000u + k * 0x100000u + uint32_t(i);  // half a block
+            return true;
+        };
+        test::require(socpu::fill_gathers(p3, ref_words, fv2, image, uni, read), "fill ok");
+        test::require(calls[0] == 1 && calls[1] == 1, "each block read once");
+        test::require(uni[1036] == 0xA0000000u && uni[1036 + fv2 * 4] == 0xA0100000u &&
+                          uni[1036 + fv2 * 4 + 5] == 0xA0100005u && uni[1036 + fv2 * 4 - 1] == 0u,
+                      "block words at their image offsets, rest left 0");
+        // and the job reads exactly those words
+        auto d = make(70, 1, static_cast<uint32_t>(image), {3, 0, 0, 0}, 5);
+        d.uniforms = uni;
+        d.job.uniforms = d.uniforms.data();
+        for (uint32_t v = 0; v < 70; ++v) d.input[v * 4] = v * 23 % (fv2 + 4), d.input[v * 4 + 1] = v, d.input[v * 4 + 2] = v * 7;
+        check(k3, d, "gather 2 blocks via fill");
+        std::vector<uint32_t> small(image - 1, 0);
+        test::require(!socpu::fill_gathers(p3, ref_words, fv2, image, small, read), "uni too small: refuse");
+        test::require(!socpu::fill_gathers(p3, ref_words, fv2, image - 1, uni, read), "image too small: refuse");
+        test::require(!socpu::fill_gathers(p3, ref_words + 4, fv2, image + 4, uni, read), "layout mismatch: refuse");
+        test::require(!socpu::fill_gathers(p3, ref_words, fv2, image, uni, [](uint32_t, std::span<uint32_t>) { return false; }),
+                      "read failure: refuse");
+        socpu::Program none;
+        test::require(socpu::fill_gathers(none, 0, 1536, 0, uni, read), "no gathers: nothing to do");
+    }
+    socpu::set_gather_for_test(-1);
+}
+
 int main() {
     test_helpers();
     test_blend();
@@ -609,7 +800,10 @@ int main() {
     test_rejects();
     test_run_rejects();
     test_round_trip();
+    test_gather();
+    socpu::set_gather_for_test(1);  // dumps: the gather kernels are accepted with the word on
     test_dumps();
+    socpu::set_gather_for_test(-1);
     std::puts("so_cpu_test: ok");
     return 0;
 }

@@ -11313,6 +11313,20 @@ private:
             }
             uni[w] = value;
         }
+        // nusoport NWIIU_SO_GATHER: a Gather reads its whole fbK range per vertex; fill each
+        // range once (same words, zero past the block's size, as the loop above). Any
+        // mismatch -> image size 0, so run() refuses the job and it takes the GPU path.
+        if (!cpu.gathers.empty() &&
+            !socpu::fill_gathers(cpu, ref_words, fv, image_words, uni, [&](uint32_t k, std::span<uint32_t> out) {
+                if (k >= fbs.size()) return false;
+                const uint32_t block = fbs[k];
+                if (block >= state.vertex_uniform_blocks.size() || !state.vertex_uniform_blocks[block].valid)
+                    return true;  // the loop above reads 0 there too
+                const size_t n = std::min<size_t>(state.vertex_uniform_blocks[block].size / 4u, out.size());
+                if (n != 0) upload(state.vertex_uniform_blocks[block].address, out.first(n));
+                return true;
+            }))
+            return 0;
         return image_words;
     }
     struct SoPlanes {
