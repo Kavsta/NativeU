@@ -479,7 +479,8 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   if (largest > VERTEX_RING) VERTEX_RING = (uint32_t)((largest + 0xffff) & ~(uint64_t)0xffff);
   for (int i = 0; i < SLOTS; i++) {
     slots[i].data = block_make(VERTEX_RING + CONSTANT_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
-    slots[i].upload = block_make(STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
+    slots[i].upload = block_make(STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached |
+                                                    (upload_by_copy ? 0 : DkMemBlockFlags_Image));  // Copy: as s4b had it.
     slots[i].command = block_make(COMMAND_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
   }
   code_block = block_make(CODE_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
