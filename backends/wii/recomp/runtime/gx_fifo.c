@@ -35,6 +35,14 @@
 #include "gaps.h"
 #include "hardware.h"
 #include "memory_watch.h"
+#ifdef __SWITCH__
+#include "../../platform/switch/src/nx_census.h"  // NX_WII_CENSUS=1: the pipe's counts and times.
+#define CENSUS_START() nx_census_start()
+#define CENSUS_ADD(kind, start, bytes) nx_census_add(NX_CENSUS_##kind, (start), (bytes))
+#else
+#define CENSUS_START() 0
+#define CENSUS_ADD(kind, start, bytes) ((void)(start))
+#endif
 
 enum {
   COMMAND_NOP = 0x00, COMMAND_CP = 0x08, COMMAND_XF = 0x10, COMMAND_XF_INDEXED_A = 0x20,
@@ -582,6 +590,7 @@ static void *commands_thread(void *unused) {
   on_commands_thread = 1;
 #ifdef __SWITCH__
   nx_gx_thread_placed();
+  nx_census_thread("gx");
 #endif
   stage_sample_thread(1);
   cpu_log_thread(CPU_LOG_COMMANDS);
@@ -889,14 +898,19 @@ static void pump(void) {
   if (at_breakpoint || held_at_token || resume_state != RUNNING) return;  // Bursts from the CPU land here too.
   if (threaded < 0) threaded = !title->fifo_breakpoints && !getenv("WII_RECOMP_GX_INLINE") && start_commands_thread();
   if (threaded) {
+    uint64_t census = CENSUS_START();
+    uint32_t from = read;
     while (read != write) {
       uint32_t stop = read < write ? write : limit, count = stop - read;
       ring_add(host(read | 0x80000000u), count);
       read = read + count >= limit ? base : read + count;
     }
+    CENSUS_ADD(PIPE_PUMP, census, read >= from ? read - from : (limit - from) + (read - base));
     write_pair(CP_FIFO_READ, read);
     return;
   }
+  uint64_t census = CENSUS_START();
+  uint32_t copied_before = stream_used;
   if (pipe_fast > 0) {
     read = copy_fifo(read, write, base, limit, breaking, breakpoint);
   } else {
@@ -905,6 +919,7 @@ static void pump(void) {
       read = read + 1 >= limit ? base : read + 1;
     }
   }
+  CENSUS_ADD(PIPE_PUMP, census, stream_used - copied_before);
   write_pair(CP_FIFO_READ, read);
   uint64_t stream_start = time_base();
   run_stream();
@@ -959,7 +974,9 @@ static int fast_burst(void) {
   write_pair(CP_FIFO_WRITE, write);
   fast_bursts++;
   if (threaded) {
+    uint64_t census = CENSUS_START();
     ring_add(burst, BURST_BYTES);
+    CENSUS_ADD(PIPE_PUMP, census, BURST_BYTES);
     write_pair(CP_FIFO_READ, write);
     return 1;
   }
@@ -974,7 +991,14 @@ static int fast_burst(void) {
   return 1;
 }
 
+static void send_burst_whole(void);
 static void send_burst(void) {
+  uint64_t census = CENSUS_START();
+  send_burst_whole();
+  CENSUS_ADD(PIPE_BURST, census, BURST_BYTES);
+}
+
+static void send_burst_whole(void) {
   if (pipe_fast > 0 && fast_burst()) {
     if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
       if (gx_fifo_defers_interrupts) interrupt_budget = 0;
@@ -1023,7 +1047,13 @@ static void feed_stream(uint32_t value, int bytes) {
   }
 }
 
-void graphics_pipe_write(uint32_t value, int bytes) { feed_stream(value, bytes); }
+// The census counts the pipe's writes that reach here: with inline appends (cpu.h) that's
+// about one a burst, the one that fills it.
+void graphics_pipe_write(uint32_t value, int bytes) {
+  uint64_t census = CENSUS_START();
+  feed_stream(value, bytes);
+  CENSUS_ADD(PIPE_WRITE, census, (uint64_t)bytes);
+}
 
 // A write to WPAR: the bytes the pipe hadn't sent are dropped, as Dolphin's
 // GPFifoManager::ResetGatherPipe drops them. GXBeginDisplayList does it after pointing the
