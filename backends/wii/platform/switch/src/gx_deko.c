@@ -45,6 +45,7 @@
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
+  UPLOAD_PITCH_ALIGN = 64, UPLOAD_LEVEL_ALIGN = 512,
   MIN_VERTEX_RING = 8 << 20, CONSTANT_RING = 4 << 20, STAGING_RING = 16 << 20, MOST_WRITTEN = 16,
   COMMAND_BYTES = 1 << 20, CODE_BYTES = 4 << 20, CHUNK_BYTES = 32 << 20, MOST_CHUNKS = 24,
   READ_BYTES = 24 << 20, READ_SLOTS = 16,
@@ -70,6 +71,7 @@ typedef struct {
   DkMemBlock data;
   DekoRing vertices, constants, staging;
   DkMemBlock command;
+  DkMemBlock upload;  // STAGING_RING of texture pictures on their way in (an image block: pitch-linear sources).
   DkMemBlock extra[MOST_EXTRA];
   int extra_count;
   DkFence fence;
@@ -136,6 +138,8 @@ static int viewport_dirty = 1, scissor_dirty = 1;
 static struct { uint8_t data[GX_CONSTANT_BYTES]; size_t bytes; int dirty; } blocks[GX_CONSTANT_BLOCKS];
 static GxTexture *map_texture[MAX_TEXTURE_MAPS];
 static int map_sampler[MAX_TEXTURE_MAPS];
+static uint64_t map_sampling[MAX_TEXTURE_MAPS];  // The GxSampling bytes, for the draw log.
+static unsigned draw_log_present;  // NX_WII_DEKO_DRAW_LOG=n: every draw of picture n, for finding a wrong one.
 static DkResHandle map_bound[MAX_TEXTURE_MAPS];
 static int maps_dirty = 1, targets_dirty = 1;
 static DkVtxAttribState attributes[MOST_LOCATIONS];
@@ -194,6 +198,7 @@ static void add_command_memory(void *user, DkCmdBuf buffer, size_t at_least) {
 
 // NX_WII_DEKO_TRACE=n: log every backend call until n pictures were shown (finding a hang).
 static int trace_presents = -1;
+static int upload_by_copy = 1;  // Unless NX_WII_DEKO_UPLOAD=blit (see texture_upload).
 #define TRACE(name) do { if (trace_presents > 0 && counts.presents < (unsigned)trace_presents) nx_wii_log("deko: %s", name); } while (0)
 
 static void debug_message(void *user, const char *context, DkResult result, const char *message) {
@@ -447,6 +452,12 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   DkDeviceMaker device_maker;
   const char *trace = getenv("NX_WII_DEKO_TRACE");
   if (trace) trace_presents = atoi(trace);
+  // The 2D-engine upload stopped the rig at the first texture (s6a, frame 2): the copy engine stays
+  // the default until the blit path is understood; NX_WII_DEKO_UPLOAD=blit tries it.
+  const char *upload = getenv("NX_WII_DEKO_UPLOAD");
+  upload_by_copy = !upload || strcmp(upload, "blit");
+  const char *draw_log = getenv("NX_WII_DEKO_DRAW_LOG");
+  if (draw_log) draw_log_present = (unsigned)atoi(draw_log);
   dkDeviceMakerDefaults(&device_maker);
   device_maker.cbDebug = debug_message;
   device_maker.flags = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
@@ -467,7 +478,8 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   uint64_t largest = (uint64_t)MAX_VERTICES * bytes;
   if (largest > VERTEX_RING) VERTEX_RING = (uint32_t)((largest + 0xffff) & ~(uint64_t)0xffff);
   for (int i = 0; i < SLOTS; i++) {
-    slots[i].data = block_make(VERTEX_RING + CONSTANT_RING + STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    slots[i].data = block_make(VERTEX_RING + CONSTANT_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+    slots[i].upload = block_make(STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image);
     slots[i].command = block_make(COMMAND_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
   }
   code_block = block_make(CODE_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code);
@@ -622,22 +634,28 @@ static GxTexture *texture_create(void) {
   return texture;
 }
 
+// The copy engine from a buffer (default). NX_WII_DEKO_UPLOAD=blit instead blits from a pitch-linear
+// picture with the 2D engine, as the EFB copies do. Open: on the rig the copy engine puts 64x8 pictures
+// (a game's dialog window sides) one 16-pixel block off; the blit path hung the rig at its first use.
 static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba) {
   TRACE("texture_upload");
-  if (!started || !width || !height || !levels) return;
-  size_t total = 0;
+  if (!started || !width || !height || !levels || levels > 16) return;
+  DekoLevel layout[16];
+  uint32_t total = upload_by_copy ? 0 : deko_upload_layout(width, height, levels, UPLOAD_PITCH_ALIGN, UPLOAD_LEVEL_ALIGN, layout);
+  size_t tight = 0;
   for (uint32_t level = 0; level < levels; level++) {
     uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
-    total += (size_t)w * h * 4;
+    tight += (size_t)w * h * 4;
   }
-  if (total > STAGING_RING) {
+  if (upload_by_copy) total = (uint32_t)tight;
+  if (tight > STAGING_RING || total > STAGING_RING) {
     counts.no_memory++;
     return;
   }
-  uint32_t at = deko_ring_take(&slot->staging, (uint32_t)total, 256);
+  uint32_t at = deko_ring_take(&slot->staging, total, UPLOAD_LEVEL_ALIGN);
   if (at == UINT32_MAX) {
     flush_wait();
-    at = deko_ring_take(&slot->staging, (uint32_t)total, 256);
+    at = deko_ring_take(&slot->staging, total, UPLOAD_LEVEL_ALIGN);
   }
   texture_drop_image(texture);
   texture->depth = 0;
@@ -648,19 +666,47 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
     return;
   }
   texture->width = width, texture->height = height, texture->levels = levels;
-  uint32_t offset = VERTEX_RING + CONSTANT_RING + at;
-  memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, rgba, total);
-  DkGpuAddr from_gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
+  uint8_t *cpu = (uint8_t *)dkMemBlockGetCpuAddr(slot->upload) + at;
   transfer_begin(0, &texture->image.image);
-  for (uint32_t level = 0; level < levels; level++) {
-    uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
-    DkImageView view;
-    dkImageViewDefaults(&view, &texture->image.image);
-    view.mipLevelOffset = (uint8_t)level, view.mipLevelCount = 1;
-    DkCopyBuf from = {from_gpu, w * 4, w * 4 * h};
-    DkImageRect rect = {0, 0, 0, w, h, 1};
-    dkCmdBufCopyBufferToImage(cmd, &from, &view, &rect, 0);
-    from_gpu += (size_t)w * h * 4;
+  if (upload_by_copy) {
+    memcpy(cpu, rgba, tight);
+    DkGpuAddr from_gpu = dkMemBlockGetGpuAddr(slot->upload) + at;
+    for (uint32_t level = 0; level < levels; level++) {
+      uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
+      DkImageView view;
+      dkImageViewDefaults(&view, &texture->image.image);
+      view.mipLevelOffset = (uint8_t)level, view.mipLevelCount = 1;
+      DkCopyBuf from = {from_gpu, w * 4, h};
+      DkImageRect rect = {0, 0, 0, w, h, 1};
+      dkCmdBufCopyBufferToImage(cmd, &from, &view, &rect, 0);
+      from_gpu += (size_t)w * h * 4;
+    }
+  } else {
+    for (uint32_t level = 0; level < levels; level++) {
+      const DekoLevel *l = &layout[level];
+      deko_rows_copy(cpu + l->offset, rgba, l->width, l->height, l->pitch);
+      rgba += (size_t)l->width * l->height * 4;
+      DkImageLayoutMaker maker;
+      dkImageLayoutMakerDefaults(&maker, device);
+      maker.flags = DkImageFlags_PitchLinear | DkImageFlags_Usage2DEngine;
+      maker.format = DkImageFormat_RGBA8_Unorm;
+      maker.dimensions[0] = l->width, maker.dimensions[1] = l->height, maker.dimensions[2] = 1;
+      maker.pitchStride = l->pitch;
+      DkImageLayout source_layout;
+      dkImageLayoutInitialize(&source_layout, &maker);
+      if ((at + l->offset) % dkImageLayoutGetAlignment(&source_layout)) {
+        nx_wii_log("graphics: upload picture misaligned (%u)", dkImageLayoutGetAlignment(&source_layout));
+        continue;
+      }
+      DkImage source;
+      dkImageInitialize(&source, &source_layout, slot->upload, at + l->offset);
+      DkImageView from, to;
+      dkImageViewDefaults(&from, &source);
+      dkImageViewDefaults(&to, &texture->image.image);
+      to.mipLevelOffset = (uint8_t)level, to.mipLevelCount = 1;
+      DkImageRect rect = {0, 0, 0, l->width, l->height, 1};
+      dkCmdBufBlitImage(cmd, &from, &rect, &to, &rect, DkBlitFlag_FilterNearest, 0);
+    }
   }
   transfer_end(&texture->image.image);
   describe(texture);
@@ -693,6 +739,7 @@ static void texture_bind(int map, GxTexture *texture, const GxSampling *sampling
   if (map < 0 || map >= MAX_TEXTURE_MAPS || !started) return;
   map_texture[map] = texture;
   map_sampler[map] = sampler_for(sampling);
+  memcpy(&map_sampling[map], sampling, sizeof map_sampling[map]);
   maps_dirty = 1;
 }
 
@@ -798,6 +845,24 @@ static void draw(int primitive, int count) {
       if (handle != map_bound[map]) dkCmdBufBindTexture(cmd, DkStage_Fragment, (uint32_t)map, handle), map_bound[map] = handle;
     }
     maps_dirty = 0;
+  }
+  if (draw_log_present && counts.presents == draw_log_present) {
+    const float *v = (const float *)((const uint8_t *)dkMemBlockGetCpuAddr(slot->data) + (size_t)first_vertex * vertex_bytes);
+    char line[600];
+    int n = snprintf(line, sizeof line, "drawlog %u: kind %d count %d program %d", counts.draws, (int)kind, count, program_wanted);
+    for (int map = 0; map < MAX_TEXTURE_MAPS && n < 400; map++) {
+      GxTexture *t = map_texture[map];
+      if (!t) continue;
+      n += snprintf(line + n, sizeof line - (size_t)n, " | map%d %ux%u l%u d%d s%016llx", map, t->width, t->height, t->levels,
+                    t->descriptor, (unsigned long long)map_sampling[map]);
+    }
+    for (int i = 0; i < count && i < 4 && n < 560; i++) {
+      const float *f = (const float *)((const uint8_t *)v + (size_t)i * vertex_bytes);
+      const Vertex *w = (const Vertex *)f;
+      n += snprintf(line + n, sizeof line - (size_t)n, " | v%d %.1f %.1f %.1f uv %.4f %.4f m%u,%u", i, w->position[0], w->position[1],
+                    w->position[2], w->uv[0][0], w->uv[0][1], w->matrix[0], w->matrix[1]);
+    }
+    nx_wii_log("%s", line);
   }
   dkCmdBufDraw(cmd, kind, (uint32_t)count, 1, first_vertex, 0);
 }

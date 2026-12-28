@@ -281,6 +281,32 @@ static void picking(void) {
   CHECK(!memcmp(same, whole, sizeof whole));  // At its own size, unchanged.
 }
 
+// Pitch-linear upload pictures: pitches, level starts, total, and the rows landing where the pitch says.
+static void uploads(void) {
+  DekoLevel l[8];
+  uint32_t total = deko_upload_layout(64, 8, 1, 64, 512, l);
+  CHECK(l[0].width == 64 && l[0].height == 8 && l[0].pitch == 256 && l[0].offset == 0 && total == 2048);
+  total = deko_upload_layout(8, 64, 1, 64, 512, l);  // 32 bytes a row: padded to 64.
+  CHECK(l[0].pitch == 64 && total == 64 * 64);
+  total = deko_upload_layout(20, 6, 3, 64, 512, l);  // 20x6, 10x3, 5x1
+  CHECK(l[0].pitch == 128 && l[0].offset == 0);
+  CHECK(l[1].width == 10 && l[1].height == 3 && l[1].pitch == 64 && l[1].offset == 1024);
+  CHECK(l[2].width == 5 && l[2].height == 1 && l[2].pitch == 64 && l[2].offset == 1536);
+  CHECK(total == 1536 + 64);
+  total = deko_upload_layout(1, 1, 4, 64, 512, l);  // Levels below 1x1 stay 1x1.
+  CHECK(l[3].width == 1 && l[3].height == 1 && l[3].offset == 1536 && total == 1600);
+  total = deko_upload_layout(16, 2, 2, 64, 512, l);  // A level ending on the boundary starts the next there.
+  CHECK(l[0].pitch == 64 && l[1].offset == 512 && total == 512 + 64);
+  total = deko_upload_layout(128, 4, 1, 64, 512, l);
+  CHECK(l[0].pitch == 512 && total == 2048);
+  uint8_t from[3 * 2 * 4], to[2 * 64];
+  for (int i = 0; i < (int)sizeof from; i++) from[i] = (uint8_t)(i + 1);
+  memset(to, 0xee, sizeof to);
+  deko_rows_copy(to, from, 3, 2, 64);
+  CHECK(!memcmp(to, from, 12) && !memcmp(to + 64, from + 12, 12));
+  CHECK(to[12] == 0xee && to[63] == 0xee && to[76] == 0xee);
+}
+
 // The nxremote agent's launch words and the run folder name.
 static void launch(void) {
   NxWiiLaunch l;
@@ -313,6 +339,7 @@ int main(int argc, char **argv) {
   rectangles();
   picking();
   launch();
+  uploads();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));
   printf("key-f %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, "void main() {}\n"));

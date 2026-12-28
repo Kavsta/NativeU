@@ -212,3 +212,21 @@ void deko_pick_pixels(const uint8_t *whole, int width, int height, int area_widt
     }
   }
 }
+
+static uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
+
+uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, uint32_t pitch_align, uint32_t level_align,
+                            DekoLevel *out) {
+  uint32_t at = 0;
+  for (uint32_t level = 0; level < levels; level++) {
+    uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
+    at = align_up(at, level_align);
+    out[level] = (DekoLevel){w, h, align_up(w * 4, pitch_align), at};
+    at += out[level].pitch * h;
+  }
+  return at;
+}
+
+void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t height, uint32_t pitch) {
+  for (uint32_t row = 0; row < height; row++) memcpy(to + (size_t)row * pitch, from + (size_t)row * width * 4, (size_t)width * 4);
+}

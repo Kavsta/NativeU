@@ -67,3 +67,12 @@ void deko_viewport(const GxViewport *from, int numerator, int denominator, DkVie
 // From a read back of `width` x `height` pixels of 4 bytes, top row first, covering `area` of the game's
 // pixels: each of the game's pixels takes the one at its middle (gx_gl.c's read_picture, rows not turned).
 void deko_pick_pixels(const uint8_t *whole, int width, int height, int area_width, int area_height, uint8_t *out);
+
+// Uploads through the 2D engine: each level of a `width` x `height` RGBA8 texture as a pitch-linear
+// picture in the staging memory, rows `pitch` bytes apart (a multiple of `pitch_align`), each level
+// starting at a multiple of `level_align`. Fills out[0..levels) and returns the bytes all take.
+typedef struct { uint32_t width, height, pitch, offset; } DekoLevel;
+uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, uint32_t pitch_align, uint32_t level_align,
+                            DekoLevel *out);
+// Copies one level's tight rows (width * 4 bytes each) to rows `pitch` bytes apart.
+void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t height, uint32_t pitch);
