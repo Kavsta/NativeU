@@ -41,6 +41,7 @@
 #include "../../../recomp/runtime/gx_backend.h"
 #include "../../../recomp/runtime/gx_shot.h"
 #include "gx_deko_logic.h"
+#include "nx_census.h"
 #include "nx_wii.h"
 
 enum {
@@ -152,8 +153,18 @@ static int written_count;
 
 static struct {
   uint64_t presents, draws, skipped, missing_stages, uploads, upload_bytes, copies, reads, waits, flushes;
-  uint64_t no_memory, last_tick;
+  uint64_t no_memory, last_tick, reads_evicted;
 } counts;
+
+// What ran out, counted apart, and the first few of each in the log with their size.
+enum { NO_MEMORY_IMAGE_SIZE, NO_MEMORY_IMAGE_HEAP, NO_MEMORY_DESCRIPTOR, NO_MEMORY_UPLOAD, NO_MEMORY_VERTEX, NO_MEMORY_READ, NO_MEMORY_KINDS };
+static const char *const no_memory_names[NO_MEMORY_KINDS] = {"image size", "image heap", "descriptors", "upload", "vertices", "read-back"};
+static uint64_t no_memory_kind[NO_MEMORY_KINDS];
+
+static void no_memory_for(int kind, uint32_t width, uint32_t height) {
+  counts.no_memory++;
+  if (++no_memory_kind[kind] <= 3) nx_wii_log("graphics: out of memory (%s) for %ux%u", no_memory_names[kind], width, height);
+}
 
 static struct {
   unsigned ticket;
@@ -218,7 +229,7 @@ static int image_alloc(Image *image, uint32_t width, uint32_t height, uint32_t l
   uint64_t size = dkImageLayoutGetSize(&layout);
   uint32_t alignment = dkImageLayoutGetAlignment(&layout);
   if (size > CHUNK_BYTES) {
-    counts.no_memory++;
+    no_memory_for(NO_MEMORY_IMAGE_SIZE, width, height);
     return 0;
   }
   for (int pass = 0; pass < 2; pass++) {
@@ -235,7 +246,7 @@ static int image_alloc(Image *image, uint32_t width, uint32_t height, uint32_t l
     deko_heap_init(chunks[chunk_count].heap, CHUNK_BYTES);
     chunk_count++;
   }
-  counts.no_memory++;
+  no_memory_for(NO_MEMORY_IMAGE_HEAP, width, height);
   return 0;
 }
 
@@ -262,7 +273,7 @@ static void release_finished(void) {
 static int descriptor_take(void) {
   if (free_descriptor_count) return free_descriptors[--free_descriptor_count];
   if (next_descriptor < IMAGE_DESCRIPTORS) return next_descriptor++;
-  counts.no_memory++;
+  no_memory_for(NO_MEMORY_DESCRIPTOR, 0, 0);
   return 0;
 }
 
@@ -325,7 +336,9 @@ static void frame_begin(void) {
   TRACE("frame_begin");
   slot = &slots[frame % SLOTS];
   if (slot->signalled) {
+    uint64_t waited = nx_census_start();
     dkFenceWait(&slot->fence, -1);
+    nx_census_add(NX_CENSUS_FENCE, waited, 0);
     if (slot->frame > completed) completed = slot->frame;
     release_finished();
   }
@@ -344,8 +357,10 @@ static void submit(void) { dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd))
 static void flush_wait(void) {
   TRACE("flush_wait");
   counts.flushes++;
+  uint64_t waited = nx_census_start();
   submit();
   dkQueueWaitIdle(queue);
+  nx_census_add(NX_CENSUS_FLUSH, waited, 0);
   written_count = 0;
   completed = frame;  // Whatever was retired so far is no longer read.
   release_finished();
@@ -639,6 +654,7 @@ static GxTexture *texture_create(void) {
 // picture with the 2D engine, as the EFB copies do. Open: on the rig the copy engine puts 64x8 pictures
 // (a game's dialog window sides) one 16-pixel block off; the blit path hung the rig at its first use.
 static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba) {
+  uint64_t census_start = nx_census_start();
   TRACE("texture_upload");
   if (!started || !width || !height || !levels || levels > 16) return;
   DekoLevel layout[16];
@@ -650,7 +666,7 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
   }
   if (upload_by_copy) total = (uint32_t)tight;
   if (tight > STAGING_RING || total > STAGING_RING) {
-    counts.no_memory++;
+    no_memory_for(NO_MEMORY_UPLOAD, width, height);
     return;
   }
   uint32_t at = deko_ring_take(&slot->staging, total, UPLOAD_LEVEL_ALIGN);
@@ -712,6 +728,7 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
   transfer_end(&texture->image.image);
   describe(texture);
   counts.uploads++, counts.upload_bytes += total;
+  nx_census_add(NX_CENSUS_UPLOAD, census_start, total);
 }
 
 static int sampler_for(const GxSampling *sampling) {
@@ -749,7 +766,7 @@ static void vertices_send(const void *vertices, int count) {
   if (!started || count <= 0) return;
   uint32_t bytes = (uint32_t)((size_t)count * vertex_bytes), stride = (uint32_t)vertex_bytes;
   if (bytes > VERTEX_RING) {  // More than MAX_VERTICES: gx_draw.c never sends that many.
-    counts.no_memory++;
+    no_memory_for(NO_MEMORY_VERTEX, (uint32_t)count, 0);
     return;
   }
   uint32_t at = (slot->vertices.used + stride - 1) / stride * stride;
@@ -947,10 +964,26 @@ static void copy_depth(GxTexture *to, const GxRectangle *from, int width, int he
 static int read_wait(int i) {
   if (!reads[i].pending) return 1;
   counts.waits++;
-  if (dkFenceWait(&reads[i].fence, -1) != DkResult_Success) return 0;
+  uint64_t waited = nx_census_start();
+  DkResult done = dkFenceWait(&reads[i].fence, -1);
+  nx_census_add(NX_CENSUS_READ_WAIT, waited, 0);
+  if (done != DkResult_Success) return 0;
   reads[i].pending = 0;
   armDCacheFlush((uint8_t *)dkMemBlockGetCpuAddr(read_block) + reads[i].at, reads[i].bytes);  // Clean + invalidate: the GPU's bytes.
   return 1;
+}
+
+static unsigned read_age(int i, void *user) {
+  (void)user;
+  return reads[i].bytes ? reads[i].ticket : 0;
+}
+
+static void read_evict(int i, void *user) {
+  (void)user;
+  read_wait(i);  // The GPU may still be writing it.
+  deko_heap_free(read_heap, reads[i].at, reads[i].bytes);
+  reads[i].bytes = 0, reads[i].ticket = 0;
+  counts.reads_evicted++;
 }
 
 // Starts copying `rect` of `image` into read-back memory; a ticket, or 0.
@@ -960,9 +993,11 @@ static unsigned read_start(DkImage *image, const DkImageRect *rect, int pick, in
   if (reads[i].bytes) deko_heap_free(read_heap, reads[i].at, reads[i].bytes);
   reads[i].bytes = 0, reads[i].ticket = 0;
   uint32_t bytes = rect->width * rect->height * 4;
-  uint32_t at = deko_heap_alloc(read_heap, bytes, 256);
+  // Picture-sized reads at a raised scale fill the heap in a few slots: older reads, which the
+  // game has had (or will never ask for again), make room rather than this one failing.
+  uint32_t at = deko_heap_take_evicting(read_heap, bytes, 256, READ_SLOTS, i, read_age, read_evict, 0);
   if (at == UINT32_MAX) {
-    counts.no_memory++;
+    no_memory_for(NO_MEMORY_READ, rect->width, rect->height);
     return 0;
   }
   reads[i].at = at, reads[i].bytes = bytes;
@@ -1051,12 +1086,15 @@ static void log_now(void) {
   if (counts.presents != 1 && now - counts.last_tick < armNsToTicks(5000000000ull)) return;
   counts.last_tick = now;
   nx_wii_log("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
-             "%llu copies, %llu reads (%llu waits), %llu flushes, %d image chunks, %d retired, %llu out of memory",
+             "%llu copies, %llu reads (%llu waits, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
+             "(image %llu+%llu, descriptors %llu, upload %llu, vertices %llu, read-back %llu)",
              (unsigned long long)counts.presents, (unsigned long long)counts.draws, (unsigned long long)counts.skipped, stage_count,
              (unsigned long long)counts.missing_stages, program_count, (unsigned long long)counts.uploads,
              (unsigned long long)(counts.upload_bytes >> 20), (unsigned long long)counts.copies, (unsigned long long)counts.reads,
-             (unsigned long long)counts.waits, (unsigned long long)counts.flushes, chunk_count, retired_count,
-             (unsigned long long)counts.no_memory);
+             (unsigned long long)counts.waits, (unsigned long long)counts.reads_evicted, (unsigned long long)counts.flushes,
+             chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
+             (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
+             (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);
 }
 
 static void present(const GxRectangle *from) {
@@ -1064,7 +1102,9 @@ static void present(const GxRectangle *from) {
   if (!started) return;
   counts.presents++;
   shot_if_wanted(from);
+  uint64_t acquired = nx_census_start();
   int image = dkQueueAcquireImage(queue, swapchain);
+  nx_census_add(NX_CENSUS_ACQUIRE, acquired, 0);
   transfer_begin(&efb_color, 0);
   DkImageView source, target;
   dkImageViewDefaults(&source, &efb_color);
@@ -1079,7 +1119,10 @@ static void present(const GxRectangle *from) {
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
   slot->signalled = 1;
+  uint64_t presented = nx_census_start();
   dkQueuePresentImage(queue, swapchain, image);
+  nx_census_add(NX_CENSUS_PRESENT, presented, 0);
+  nx_census_frame();
   log_now();
   frame++;
   frame_begin();

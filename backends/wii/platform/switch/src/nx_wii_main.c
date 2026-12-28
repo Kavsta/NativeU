@@ -22,6 +22,7 @@
 
 #include "../../../recomp/runtime/disc_pack.h"
 #include "../../../recomp/runtime/drive.h"
+#include "nx_census.h"
 #include "nx_wii.h"
 
 int wii_console_main(int count, char **arguments);
@@ -48,8 +49,10 @@ static void *flush_log(void *unused) {
   (void)unused;
   for (;;) {
     svcSleepThread(1000000000ll);
+    uint64_t start = nx_census_start();
     fflush(stderr);
     if (log_file) fsync(fileno(log_file));
+    nx_census_add(NX_CENSUS_LOG, start, 0);
   }
   return 0;
 }
@@ -67,6 +70,8 @@ static void set_defaults(void) {
     {"WII_RECOMP_REMOTE_SLOTS", NX_WII_ROOT "/remotes.txt"},
     {"WII_RECOMP_CONTROLLERS", NX_WII_ROOT "/controllers.ini"},
     {"WII_RECOMP_CERTIFICATES", NX_WII_ROOT "/certificates"},
+    // A slow frame's line costs an SD write on the game's core: one in 60 (debug.c), unless set.
+    {"WII_RECOMP_SLOW_FRAME_EVERY", "60"},
     {"WII_RECOMP_MEMORY_CARD_A", NX_WII_ROOT "/memory-card-a.raw"},
   };
   for (size_t i = 0; i < sizeof pairs / sizeof *pairs; i++) setenv(pairs[i][0], pairs[i][1], 0);
@@ -100,7 +105,12 @@ int main(int count, char **arguments) {
   char log_path[300];
   snprintf(log_path, sizeof log_path, "%s/%s", nx_wii_out_dir, launch.remote_home ? NX_WII_RUN_NAME ".log" : "log.txt");
   log_file = freopen(log_path, "w", stderr);
-  setvbuf(stderr, 0, _IOLBF, 0);
+  // Kept in memory and written once a second by flush_log (and at once by nx_wii_log), not a
+  // write per line on the game's core; NX_WII_LOG_LINES=1 in the environment writes each line.
+  // The env file isn't read yet: this one comes from the process's own environment only.
+  static char log_buffer[256 << 10];
+  if (getenv("NX_WII_LOG_LINES")) setvbuf(stderr, 0, _IOLBF, 0);
+  else setvbuf(stderr, log_buffer, _IOFBF, sizeof log_buffer);
   pthread_t flusher;
   pthread_create(&flusher, 0, flush_log, 0);
   // The agent names the arm's folder (sdmc:/switch/nxremote/arms/<arm>); its env.txt is in there.
@@ -111,6 +121,8 @@ int main(int count, char **arguments) {
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
+  nx_census_begin();
+  nx_census_thread("main");
   const char *disc = getenv("NX_WII_DISC");
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),

@@ -53,9 +53,11 @@ endforeach()
 set(S ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
     ${S}/nx_wii_main.c ${S}/nx_guest_memory.c ${S}/nx_glfw.c ${S}/nx_title_link.c ${S}/nx_remote_link.c
-    ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/gx_deko.c ${S}/gx_deko_logic.c ${S}/nx_posix.c ${S}/nx_portable.c)
+    ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/gx_deko.c ${S}/gx_deko_logic.c ${S}/nx_posix.c ${S}/nx_portable.c ${S}/nx_census.c)
 target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} -O2)
+# -DNX_WII_OPT="-O3;-mcpu=cortex-a57" for the runtime and the title alike.
+set(NX_WII_OPT "-O2" CACHE STRING "optimisation flags for the runtime and the title")
+target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} ${NX_WII_OPT})
 # Saves are written to a temporary file then renamed over the old one: see include/nx_rename.h.
 target_compile_options(wii_runtime_nx PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/include/nx_rename.h)
 target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_DEKO GX_WITH_NX)
@@ -101,7 +103,7 @@ if(NX_WII_GENERATED)
     message(STATUS "switch: ${_n} translated files from ${NX_WII_GENERATED}")
     add_library(wii_title_nx OBJECT ${TITLE_SOURCES})
     target_include_directories(wii_title_nx BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(wii_title_nx PRIVATE ${WII_FLAGS} -O2)
+    target_compile_options(wii_title_nx PRIVATE ${WII_FLAGS} ${NX_WII_OPT})
     target_compile_definitions(wii_title_nx PRIVATE ${_ti})
     # Title-only switches, e.g. -DNX_WII_TITLE_DEFS=WII_RECOMP_CONST_BASE (guest_memory.h).
     set(NX_WII_TITLE_DEFS "" CACHE STRING "extra compile definitions for the translated title only")

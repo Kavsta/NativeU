@@ -11,6 +11,7 @@
 
 #include "../../platform/switch/src/gx_deko_logic.h"
 #include "../../platform/switch/src/nx_wii.h"
+#include "../../platform/switch/src/nx_census.h"
 
 static int failures;
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); failures++; } } while (0)
@@ -436,6 +437,55 @@ static void audio_plans(void) {
   CHECK(p.core == -1 && p.buffers == 3);           // No core 4.
 }
 
+// A heap full of older read-backs makes room by letting the oldest go, never the slot asking.
+typedef struct { uint32_t at[4], bytes[4]; unsigned ticket[4]; DekoHeap *heap; int evictions[8], evicted; } FakeReads;
+static unsigned fake_age(int i, void *user) { FakeReads *r = user; return r->bytes[i] ? r->ticket[i] : 0; }
+static void fake_evict(int i, void *user) {
+  FakeReads *r = user;
+  deko_heap_free(r->heap, r->at[i], r->bytes[i]);
+  r->bytes[i] = 0, r->ticket[i] = 0;
+  r->evictions[r->evicted++] = i;
+}
+static void evicting(void) {
+  static DekoHeap heap;
+  deko_heap_init(&heap, 4096);
+  FakeReads r = {.heap = &heap};
+  unsigned tickets[4] = {7, 5, 9, 0};  // Slot 1 is the oldest, then 0, then 2; 3 is empty.
+  for (int i = 0; i < 3; i++) {
+    r.at[i] = deko_heap_alloc(&heap, 1024, 256), r.bytes[i] = 1024, r.ticket[i] = tickets[i];
+    CHECK(r.at[i] != UINT32_MAX);
+  }
+  // 1024 free: fits without letting anything go.
+  uint32_t at = deko_heap_take_evicting(&heap, 1024, 256, 4, 3, fake_age, fake_evict, &r);
+  CHECK(at != UINT32_MAX && r.evicted == 0);
+  r.at[3] = at, r.bytes[3] = 1024, r.ticket[3] = 10;
+  // Full: 2048 for slot 3 again (its own memory kept): the two oldest go, in age order.
+  at = deko_heap_take_evicting(&heap, 2048, 256, 4, 3, fake_age, fake_evict, &r);
+  CHECK(at != UINT32_MAX && r.evicted == 2 && r.evictions[0] == 1 && r.evictions[1] == 0);
+  CHECK(r.bytes[2] == 1024 && r.bytes[3] == 1024);  // Slot 2 (newer) and the asker stay.
+  // More than the heap: everything else goes, then it gives up; the asker's slot is never let go.
+  at = deko_heap_take_evicting(&heap, 8192, 256, 4, 3, fake_age, fake_evict, &r);
+  CHECK(at == UINT32_MAX && r.bytes[2] == 0 && r.bytes[3] == 1024 && r.evicted == 3);
+}
+
+// The census line: per picture, only what happened, KiB where bytes count.
+static void census_lines(void) {
+  NxCensusTotals t = {0};
+  char line[640];
+  int n = nx_census_format(&t, 0, 0, 1000, line, sizeof line);
+  CHECK(n > 0 && !strcmp(line, "census 0.0 s, 0 pictures (0.0 a second)"));
+  t.ticks[NX_CENSUS_FENCE] = 3000, t.count[NX_CENSUS_FENCE] = 30;            // 3 s of ticks at 1 kHz over 300 pictures.
+  t.ticks[NX_CENSUS_UPLOAD] = 600, t.count[NX_CENSUS_UPLOAD] = 600, t.bytes[NX_CENSUS_UPLOAD] = 300 * 10240;
+  t.count[NX_CENSUS_PIPE_WRITE] = 3000, t.bytes[NX_CENSUS_PIPE_WRITE] = 300 * 512;
+  nx_census_format(&t, 300, 5, 1000, line, sizeof line);
+  CHECK(strstr(line, "census 5.0 s, 300 pictures (60.0 a second)") == line);
+  CHECK(strstr(line, ", fence 10.00 ms 0.1x"));
+  CHECK(strstr(line, ", upload 2.00 ms 2.0x 10.0 KiB"));
+  CHECK(strstr(line, ", pipe writes 0.00 ms 10.0x 0.5 KiB"));
+  CHECK(!strstr(line, "present") && !strstr(line, "flush"));
+  CHECK(nx_census_format(&t, 300, 5, 1000, line, 16) == 15 && strlen(line) == 15);  // Cut short, still ended.
+}
+
 int main(int argc, char **argv) {
   if (argc >= 3) packs(argv[1], argv[2]);
   heaps();
@@ -448,6 +498,8 @@ int main(int argc, char **argv) {
   scripts();
   renames();
   audio_plans();
+  evicting();
+  census_lines();
   overlays();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));

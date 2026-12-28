@@ -45,6 +45,11 @@ void deko_heap_init(DekoHeap *heap, uint32_t size);
 uint32_t deko_heap_alloc(DekoHeap *heap, uint32_t bytes, uint32_t alignment);
 void deko_heap_free(DekoHeap *heap, uint32_t at, uint32_t bytes);
 uint32_t deko_heap_free_bytes(const DekoHeap *heap);
+// deko_heap_alloc, letting go of other holders' memory, oldest first, until it fits: `age`
+// gives slot i's age (0 = holds nothing; lower = older), `evict` frees slot i's memory. Slot
+// `keep` is never let go. UINT32_MAX when even all of them aren't enough.
+uint32_t deko_heap_take_evicting(DekoHeap *heap, uint32_t bytes, uint32_t alignment, int count, int keep,
+                                 unsigned (*age)(int slot, void *user), void (*evict)(int slot, void *user), void *user);
 
 // A ring filled from 0 each frame: the offset, or UINT32_MAX when full.
 typedef struct { uint32_t size, used; } DekoRing;

@@ -331,7 +331,14 @@ void stage_frame(float gap_ms) {
   static long switches_before;
   struct rusage usage;
   getrusage(RUSAGE_SELF, &usage);
-  if (gap_ms > 20) {
+  // WII_RECOMP_SLOW_FRAME_EVERY=n prints one slow frame's line in n (the Switch's default is 60).
+  static int slow_every = -1;
+  static unsigned slow_seen;
+  if (slow_every < 0) {
+    const char *every = getenv("WII_RECOMP_SLOW_FRAME_EVERY");
+    slow_every = every && atoi(every) > 0 ? atoi(every) : 1;
+  }
+  if (gap_ms > 20 && slow_seen++ % (unsigned)slow_every == 0) {
     double ms = 1 / 60750.0;
     fprintf(stderr, "slow frame %.1f ms: stream %.1f, present %.1f, disc %.1f, audio %.1f, idle %.1f (longest %.1f), preempted %ld, "
             "waited for graphics %.1f (%u peeks, %u pokes, %u box reads, %u copies touched)\n",

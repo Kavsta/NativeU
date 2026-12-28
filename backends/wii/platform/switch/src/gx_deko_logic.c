@@ -230,3 +230,19 @@ uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, ui
 void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t height, uint32_t pitch) {
   for (uint32_t row = 0; row < height; row++) memcpy(to + (size_t)row * pitch, from + (size_t)row * width * 4, (size_t)width * 4);
 }
+
+uint32_t deko_heap_take_evicting(DekoHeap *heap, uint32_t bytes, uint32_t alignment, int count, int keep,
+                                 unsigned (*age)(int slot, void *user), void (*evict)(int slot, void *user), void *user) {
+  for (;;) {
+    uint32_t at = deko_heap_alloc(heap, bytes, alignment);
+    if (at != UINT32_MAX) return at;
+    int oldest = -1;
+    unsigned oldest_age = 0;
+    for (int i = 0; i < count; i++) {
+      unsigned a = i == keep ? 0 : age(i, user);
+      if (a && (oldest < 0 || a < oldest_age)) oldest = i, oldest_age = a;
+    }
+    if (oldest < 0) return UINT32_MAX;
+    evict(oldest, user);
+  }
+}

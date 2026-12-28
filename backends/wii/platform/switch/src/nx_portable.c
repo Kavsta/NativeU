@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "nx_wii.h"
+#include "nx_census.h"
 
 // 32 kHz to 48 kHz, one input frame late: out[i] sits at input frame i * 2 / 3 - 1, between
 // two read frames, with `last` the frame before in[0]. So it never reads ahead of in[].
@@ -170,4 +171,19 @@ void nx_wii_audio_plan(const char *core, const char *buffers, uint64_t core_mask
     long n = strtol(buffers, &end, 10);
     if (!*end && n >= 2 && n <= 8) plan->buffers = (int)n;
   }
+}
+
+// nx_census.h's line: per kind, ms a picture, times a picture, and KiB a picture where bytes count.
+int nx_census_format(const NxCensusTotals *totals, unsigned frames, double seconds, double tick_hz, char *out, int size) {
+  static const char *const names[NX_CENSUS_KINDS] = {"fence", "acquire", "present", "flush", "upload", "read wait", "log",
+                                                     "pipe writes", "bursts", "pump"};
+  int at = snprintf(out, (size_t)size, "census %.1f s, %u pictures (%.1f a second)", seconds, frames, seconds > 0 ? frames / seconds : 0);
+  double per = frames ? 1.0 / frames : 0;
+  for (int k = 0; k < NX_CENSUS_KINDS && at < size; k++) {
+    if (!totals->count[k]) continue;
+    at += snprintf(out + at, (size_t)(size - at), ", %s %.2f ms %.1fx", names[k], totals->ticks[k] * 1000.0 / tick_hz * per,
+                   totals->count[k] * per);
+    if (totals->bytes[k] && at < size) at += snprintf(out + at, (size_t)(size - at), " %.1f KiB", totals->bytes[k] / 1024.0 * per);
+  }
+  return at < size ? at : size - 1;
 }

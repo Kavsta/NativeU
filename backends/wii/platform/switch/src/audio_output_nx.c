@@ -11,6 +11,7 @@
 #include <switch.h>
 
 #include "../../../recomp/runtime/audio.h"
+#include "nx_census.h"
 #include "nx_wii.h"
 
 enum { OUT_RATE = 48000, IN_FRAMES = AUDIO_FRAME_SAMPLES * 10, OUT_FRAMES = IN_FRAMES * 3 / 2, MAX_BUFFERS = 8 };
@@ -25,6 +26,7 @@ static void *output_thread(void *unused) {
   static int16_t pulled[IN_FRAMES * 2];
   int16_t last[2] = {0, 0};
   int next = 0;
+  nx_census_thread("sound output");
   if (plan.core >= 0) {
     // Above the game thread (libnx's 0x3b) and off its core, so a buffer is queued when it's due.
     Result core = svcSetThreadCoreMask(CUR_THREAD_HANDLE, plan.core, 1u << plan.core);
