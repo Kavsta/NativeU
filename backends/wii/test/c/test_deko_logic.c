@@ -5,6 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <errno.h>
 
 #include "../../platform/switch/src/gx_deko_logic.h"
 #include "../../platform/switch/src/nx_wii.h"
@@ -336,6 +339,42 @@ static void scripts(void) {
   CHECK(script_run("0:press a", 0, 1) == 0 && script_run("0:press a", -1, 0) == 1);
 }
 
+// rename over an existing file, against a rename that refuses existing names as Horizon's FAT does.
+static int fat_renames;
+static int fat_rename(const char *from, const char *to) {
+  struct stat info;
+  fat_renames++;
+  if (!stat(to, &info)) { errno = EEXIST; return -1; }
+  return rename(from, to);
+}
+static void write_text(const char *path, const char *text) { FILE *f = fopen(path, "w"); fputs(text, f); fclose(f); }
+static int read_is(const char *path, const char *text) {
+  char got[64] = {0};
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  size_t n = fread(got, 1, sizeof got - 1, f);
+  fclose(f);
+  return n == strlen(text) && !memcmp(got, text, n);
+}
+static void renames(void) {
+  char folder[] = "/tmp/nxrenameXXXXXX", a[64], b[64], d[64];
+  if (!mkdtemp(folder)) { CHECK(0); return; }
+  snprintf(a, sizeof a, "%s/new", folder), snprintf(b, sizeof b, "%s/old", folder), snprintf(d, sizeof d, "%s/dir", folder);
+  write_text(a, "new"), write_text(b, "old");
+  fat_renames = 0;
+  CHECK(nx_wii_rename_with(a, b, fat_rename, unlink) == 0 && read_is(b, "new") && access(a, F_OK) && fat_renames == 2);
+  write_text(a, "two");  // No old file: one rename.
+  unlink(b);
+  fat_renames = 0;
+  CHECK(nx_wii_rename_with(a, b, fat_rename, unlink) == 0 && read_is(b, "two") && fat_renames == 1);
+  // A missing source keeps the target.
+  CHECK(nx_wii_rename_with(a, b, fat_rename, unlink) == -1 && read_is(b, "two"));
+  // A folder in the way stays.
+  mkdir(d, 0700), write_text(a, "x");
+  CHECK(nx_wii_rename_with(a, d, fat_rename, unlink) == -1 && access(a, F_OK) == 0);
+  rmdir(d), unlink(a), unlink(b), rmdir(folder);
+}
+
 // The nxremote agent's launch words and the run folder name.
 static void launch(void) {
   NxWiiLaunch l;
@@ -370,6 +409,7 @@ int main(int argc, char **argv) {
   launch();
   uploads();
   scripts();
+  renames();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));
   printf("key-f %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, "void main() {}\n"));

@@ -56,6 +56,8 @@ add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
     ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/gx_deko.c ${S}/gx_deko_logic.c ${S}/nx_posix.c ${S}/nx_portable.c)
 target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} -O2)
+# Saves are written to a temporary file then renamed over the old one: see include/nx_rename.h.
+target_compile_options(wii_runtime_nx PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/include/nx_rename.h)
 target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_DEKO GX_WITH_NX)
 set(NX_WII_ROOT "sdmc:/wii_recomp" CACHE STRING "the SD folder that holds env.txt, disc/, saves, shaders.dkp, log.txt")
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_ROOT=\"${NX_WII_ROOT}\"")

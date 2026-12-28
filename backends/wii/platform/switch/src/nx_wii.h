@@ -19,6 +19,8 @@ int nx_wii_launch_words(int count, char **words, NxWiiLaunch *launch);
 int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name, long long unix_time);
 // Where the log and frame pictures go: NX_WII_ROOT, or the nxremote run folder under the agent.
 extern char nx_wii_out_dir[256];
+int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const char *, const char *),
+                       int (*do_unlink)(const char *));
 int nx_wii_input_due(const char *script, double before, double now, void (*run)(const char *command, void *user), void *user);
 // 32 kHz stereo to 48 kHz: `in_frames` (even) in, in_frames * 3 / 2 out; `last` carries the frame before.
 void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);

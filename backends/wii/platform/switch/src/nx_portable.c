@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include "nx_wii.h"
 
 // 32 kHz to 48 kHz, one input frame late: out[i] sits at input frame i * 2 / 3 - 1, between
@@ -117,3 +121,22 @@ int nx_wii_input_due(const char *script, double before, double now, void (*run)(
   }
   return ran;
 }
+
+// rename() that replaces `to` (include/stdio.h maps rename to it). Horizon's FAT answers EEXIST when
+// `to` exists: then the old file goes first. Not atomic like POSIX: a power cut between the two
+// steps leaves only the temporary file, which the next save writes again.
+#undef rename
+int nx_wii_rename_with(const char *from, const char *to, int (*do_rename)(const char *, const char *),
+                       int (*do_unlink)(const char *)) {
+  if (!do_rename(from, to)) return 0;
+  int error = errno;
+  struct stat info;
+  if (stat(from, &info) || stat(to, &info) || S_ISDIR(info.st_mode)) {
+    errno = error;
+    return -1;
+  }
+  if (do_unlink(to)) return -1;
+  return do_rename(from, to);
+}
+
+int nx_wii_rename(const char *from, const char *to) { return nx_wii_rename_with(from, to, rename, unlink); }
