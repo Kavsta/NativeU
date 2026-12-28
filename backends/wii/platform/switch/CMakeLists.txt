@@ -53,10 +53,19 @@ endforeach()
 set(S ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
     ${S}/nx_wii_main.c ${S}/nx_guest_memory.c ${S}/nx_glfw.c ${S}/nx_title_link.c ${S}/nx_remote_link.c
-    ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/nx_posix.c ${S}/nx_portable.c)
+    ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/gx_deko.c ${S}/gx_deko_logic.c ${S}/nx_posix.c ${S}/nx_portable.c)
 target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} -O2)
-target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_NX GX_FIRST_NX)
+target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_DEKO GX_WITH_NX)
+# The deko3d files are new: they build with warnings on (the runtime's own files keep -w).
+set_source_files_properties(${S}/gx_deko.c ${S}/gx_deko_logic.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter")
+# deko3d from libnx's portlibs; NX_WII_DEKO_DEBUG=ON links its checking build (messages go to log.txt).
+option(NX_WII_DEKO_DEBUG "link deko3d's debug library" OFF)
+if(NX_WII_DEKO_DEBUG)
+    target_link_libraries(wii_runtime_nx PUBLIC deko3dd)
+else()
+    target_link_libraries(wii_runtime_nx PUBLIC deko3d)
+endif()
 string(REPLACE "-D" "" _ti "${TITLE_INTERFACE}")
 target_compile_definitions(wii_runtime_nx PRIVATE ${_ti})
 
@@ -88,3 +97,34 @@ target_link_libraries(${NX_WII_NAME} PRIVATE -Wl,--whole-archive wii_runtime_nx 
 target_link_options(${NX_WII_NAME} PRIVATE -Wl,--gc-sections -Wl,-Map,${NX_WII_NAME}.map)
 nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_NAME}" AUTHOR "Wii Recomp" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
+
+# ---- the shader pack (deko3d), a standard part of the build when the title's recipes are given ----
+# -DNX_WII_RECIPES=<title-data/.../shaders.bin> (from any computer's runs) and/or -DNX_WII_SHADER_TEXTS=<folder of
+# <key>.<v|f>.glsl, the console's own glsl/ dumps>: every text -> uam -> shaders.dkp beside the NRO, for
+# sdmc:/wii_recomp/shaders.dkp. The texts come from the runtime's own writers built for the build machine
+# (tools/wii_recipe_texts.c), at the console's picture scale (NX_WII_SCALE, 2).
+set(NX_WII_RECIPES "" CACHE FILEPATH "a title's shaders.bin, for the shader pack")
+set(NX_WII_SHADER_TEXTS "" CACHE PATH "a folder of dumped shader texts, for the shader pack")
+set(NX_WII_SCALE "2" CACHE STRING "the console's picture scale (WII_RECOMP_SCALE)")
+set(NX_WII_HOST_CC "cc" CACHE STRING "the build machine's C compiler, for wii_recipe_texts")
+if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
+    set(TOOLS ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    set(_texts ${CMAKE_CURRENT_BINARY_DIR}/shader-texts)
+    set(_folders ${_texts})
+    if(NX_WII_SHADER_TEXTS)
+        list(APPEND _folders ${NX_WII_SHADER_TEXTS})
+    endif()
+    set(_steps COMMAND ${CMAKE_COMMAND} -E rm -rf ${_texts} COMMAND ${CMAKE_COMMAND} -E make_directory ${_texts})
+    if(NX_WII_RECIPES)
+        list(APPEND _steps
+            COMMAND ${NX_WII_HOST_CC} -w -O1 -I${R} ${TOOLS}/wii_recipe_texts.c ${S}/nx_portable.c ${R}/gx_tev.c ${R}/gx_transform.c
+                    ${R}/gx_light.c -o ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts
+            COMMAND ${CMAKE_CURRENT_BINARY_DIR}/wii_recipe_texts ${NX_WII_RECIPES} ${_texts} ${NX_WII_SCALE})
+    endif()
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_steps}
+        COMMAND ${Python3_EXECUTABLE} ${TOOLS}/wii_dksh_pack.py ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_folders}
+                --uam ${DEVKITPRO}/tools/bin/uam
+        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${NX_WII_RECIPES}
+        COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
+    add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
+endif()

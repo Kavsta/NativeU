@@ -52,7 +52,7 @@ static void set_defaults(void) {
   static const char *const pairs[][2] = {
     {"WII_RECOMP_NATIVE", "linked-in"},  // title.c "opens" it (src/nx_title_link.c).
     {"WII_RECOMP_SHOP_SERVER", "off"},   // No network yet: net_win.c's stub.
-    {"WII_RECOMP_RENDERER", "nx"},
+    {"WII_RECOMP_RENDERER", "deko"},  // "nx": no drawing, shader texts only.
     {"WII_RECOMP_SAVES", NX_WII_ROOT "/saves"},
     {"WII_RECOMP_SHADER_CACHE", NX_WII_ROOT "/shader-cache"},
     {"WII_RECOMP_TITLE_DATA", NX_WII_ROOT "/title-data"},

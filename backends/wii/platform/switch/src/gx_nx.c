@@ -31,7 +31,8 @@ static int framebuffer_made;
 static uint64_t presents, draws, last_report_tick;
 
 
-static void dump_stage(int kind, uint64_t key, const char *text) {
+// Also the deko3d backend's (gx_deko.c), for a text its shader pack lacks.
+void nx_wii_dump_glsl(int kind, uint64_t key, const char *text) {
   if (dump_glsl < 0) {
     const char *wanted = getenv("NX_WII_DUMP_GLSL");
     dump_glsl = !wanted || wanted[0] != '0';
@@ -74,7 +75,7 @@ static GxStage stage_compile(int kind, const char *text) {
   }
   if (stage_count == MOST_STAGES) return 1;
   stage_keys[stage_count++] = key;
-  dump_stage(kind, key, text);
+  nx_wii_dump_glsl(kind, key, text);
   return stage_count;
 }
 

@@ -1,0 +1,69 @@
+// Switch: the deko3d backend's (gx_deko.c) parts that need no console, so the host's unit tests
+// (test/c/test_deko_logic.c) run them as they are: the shader pack, the image heap, rings, the
+// mapping of GxBackend's state to deko3d's, rectangles at the picture's scale, and reading a
+// picture back at the Wii's own size. Only deko3d.h's enums are used; nothing here calls deko3d.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include <deko3d.h>
+
+#include "../../../recomp/runtime/gx_backend.h"
+
+// Must match tools/wii_dksh_pack.py's PREFIX byte for byte.
+#define DEKO_PREFIX                             \
+  "#version 460\n"                              \
+  "#define GX_VARYING(n) layout(location = n)\n" \
+  "#define GX_BLOCK(n) layout(std140, binding = n)\n" \
+  "#define GX_MAP(n) layout(binding = n)\n"     \
+  "#define GX_DEPTH(z, w) ((z) + (w))\n"        \
+  "#define GX_EARLY_TESTS\n"
+
+enum { DEKO_PACK_VERSION = 1, DEKO_PACK_ALIGN = 256, DEKO_PACK_HEADER = 16, DEKO_PACK_ENTRY = 16 };
+
+uint32_t deko_fnv32(const char *text);
+
+// The pack (tools/wii_dksh_pack.py) as loaded into memory.
+typedef struct {
+  const uint8_t *data;
+  size_t bytes;
+  uint32_t count;
+} DekoPack;
+// 0 if `data` is a whole, well-formed pack built with this prefix; a reason otherwise.
+const char *deko_pack_open(DekoPack *pack, const uint8_t *data, size_t bytes);
+// The DKSH for `key`, or 0.
+const uint8_t *deko_pack_find(const DekoPack *pack, uint64_t key, uint32_t *size);
+
+// First-fit ranges of one block of memory, freed ranges joined with their neighbours.
+enum { DEKO_HEAP_RANGES = 4096 };
+typedef struct {
+  uint32_t size, count;
+  struct { uint32_t at, bytes; } free[DEKO_HEAP_RANGES];
+} DekoHeap;
+void deko_heap_init(DekoHeap *heap, uint32_t size);
+// The offset, a multiple of `alignment` (a power of two), or UINT32_MAX when nothing fits.
+uint32_t deko_heap_alloc(DekoHeap *heap, uint32_t bytes, uint32_t alignment);
+void deko_heap_free(DekoHeap *heap, uint32_t at, uint32_t bytes);
+uint32_t deko_heap_free_bytes(const DekoHeap *heap);
+
+// A ring filled from 0 each frame: the offset, or UINT32_MAX when full.
+typedef struct { uint32_t size, used; } DekoRing;
+uint32_t deko_ring_take(DekoRing *ring, uint32_t bytes, uint32_t alignment);
+
+// GxBackend's values as deko3d's.
+DkBlendFactor deko_blend_factor(int factor);
+DkCompareOp deko_compare(int test);
+DkFace deko_cull(int cull);
+DkPrimitive deko_primitive(int primitive);  // DkPrimitive_Points for one it can't draw.
+DkImageSwizzle deko_swizzle(int channel);
+void deko_sampler(const GxSampling *sampling, DkSampler *sampler);
+
+// A rectangle of the game's pixels at the picture's scale, inside a picture of width x height.
+// Returns 0 when nothing of it is left.
+int deko_scaled_rect(const GxRectangle *from, int numerator, int denominator, uint32_t width, uint32_t height,
+                     DkScissor *out);
+void deko_viewport(const GxViewport *from, int numerator, int denominator, DkViewport *out);
+
+// From a read back of `width` x `height` pixels of 4 bytes, top row first, covering `area` of the game's
+// pixels: each of the game's pixels takes the one at its middle (gx_gl.c's read_picture, rows not turned).
+void deko_pick_pixels(const uint8_t *whole, int width, int height, int area_width, int area_height, uint8_t *out);

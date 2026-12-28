@@ -16,3 +16,5 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
 int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.
 uint64_t nx_glsl_key(int kind, const char *text);    // A shader text's key (FNV-1a 64, salted by stage).
 char *nx_dirname(char *path);                        // POSIX dirname.
+// gx_nx.c: writes a shader text once to NX_WII_ROOT/glsl/<key>.<v|f>.glsl (NX_WII_DUMP_GLSL=0: never).
+void nx_wii_dump_glsl(int kind, uint64_t key, const char *text);
