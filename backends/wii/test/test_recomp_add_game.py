@@ -98,6 +98,23 @@ class Tiers(Folder):
         flags = {line.split(": cc generated/")[1]: following.split()[2]
                  for line, following in zip(rules.splitlines(), rules.splitlines()[1:]) if ": cc generated/" in line}
         self.assertEqual(flags, {"cold0000.c": "-O2", "part0000.c": "-O2", "table.c": "-O2"})
+        self.assertNotIn("-fprofile", rules)  # WII_RECOMP_TITLE_FLAGS unset: nothing added.
+
+    def test_title_flags_reach_the_titles_objects_and_link_only(self):
+        build = HERE.parent / "recomp" / f"build-test-flags-{os.getpid()}"
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        (build / "generated").mkdir(parents=True)
+        (build / "generated" / "part0000.c").write_text("")
+        subprocess.run([sys.executable, str(HERE.parent / "recomp/translate/build_file.py"), str(build)], check=True,
+                       capture_output=True, env={**os.environ, "WII_RECOMP_TITLE_FLAGS": "-fprofile-instr-generate"})
+        rules = (build / "build.ninja").read_text().splitlines()
+        title_object = rules[rules.index("build obj/part0000.o: cc generated/part0000.c") + 1]
+        self.assertTrue(title_object.endswith(" -fprofile-instr-generate"), title_object)
+        link = next(line for line in rules if line.startswith("  command = ") and "-shared" in line)
+        self.assertIn("-fprofile-instr-generate", link)
+        console = [rules[i + 1] for i, line in enumerate(rules) if ": runtime_cc ../runtime/" in line]
+        console.append(rules[rules.index("rule link") + 1])
+        self.assertTrue(console and all("-fprofile" not in line for line in console))  # The console as before.
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
