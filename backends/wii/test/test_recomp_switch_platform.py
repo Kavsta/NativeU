@@ -25,6 +25,24 @@ class SwitchPlatform(unittest.TestCase):
     def test_portable_parts(self):
         self.run_harness([])
 
+    def test_a_constant_window_is_read_once_per_loop(self):
+        # WII_RECOMP_CONST_BASE: guest stores no longer force the window's address to be read again.
+        source = ('#include "guest_memory.h"\n'
+                  "void f(uint32_t *r) { for (int i = 0; i < 8; i++) { GUEST_BASE[r[i] & 0x3fffffff] = (uint8_t)r[i + 8];"
+                  " r[i] = *(uint32_t *)(GUEST_BASE + (r[i] & 0x3fffffff)); } }\n")
+        loads = {}
+        headers = tempfile.TemporaryDirectory()  # The header needs no C library for this: empty stand-ins.
+        self.addCleanup(headers.cleanup)
+        for name in ("stdio.h", "stdlib.h"):
+            (Path(headers.name) / name).write_text("")
+        for name, defines in (("plain", []), ("constant", ["-DWII_RECOMP_CONST_BASE"])):
+            listing = subprocess.run(["clang", "--target=aarch64-none-elf", "-ffreestanding", "-isystem", headers.name, "-O2",
+                                      "-fno-unroll-loops", "-S", "-o", "-", "-D__SWITCH__", *defines, f"-I{RUNTIME}",
+                                      "-x", "c", "-"], input=source, check=True, capture_output=True, text=True).stdout
+            loads[name] = sum("ldr" in line and "guest_window" in line for line in listing.splitlines())
+        self.assertEqual(loads["constant"], 1)
+        self.assertGreater(loads["plain"], 1)
+
     def test_guest_window_switch_branch(self):
         # guest_memory.h as the Switch build sees it: no fixed address, no mmap.
         self.run_harness(["-D__SWITCH__", "-DSWITCH_WINDOW"])

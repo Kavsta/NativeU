@@ -35,7 +35,14 @@ extern uint8_t *guest_window;
 #error "no guest memory address chosen for this processor"
 #endif
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && defined(WII_RECOMP_CONST_BASE)
+// The window never moves once it is open, before any translated code runs. Read as a
+// constant, the compiler keeps it in a register across the guest's byte stores, which it
+// otherwise must assume could change it (one load per access instead of one per function).
+// For the title's code only; nx_guest_memory.c writes the same variable. Off by default.
+extern uint8_t *const guest_window_fixed __asm__("guest_window");
+#define GUEST_BASE guest_window_fixed
+#elif defined(__SWITCH__)
 #define GUEST_BASE guest_window
 #else
 #define GUEST_BASE ((uint8_t *)GUEST_BASE_ADDRESS)
