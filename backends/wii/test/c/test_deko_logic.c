@@ -415,6 +415,27 @@ static void launch(void) {
   CHECK(!nx_wii_run_folder(out, 34, "sdmc:/nxport/runs", "kirby", 1767000000));
 }
 
+// NX_WII_AUDIO_CORE / NX_WII_AUDIO_BUFFERS: off unless the word is whole, in range and the core is the process's.
+static void audio_plans(void) {
+  NxAudioPlan p;
+  nx_wii_audio_plan(0, 0, 0x7, &p);
+  CHECK(p.core == -1 && p.buffers == 3);           // Unset: as before.
+  nx_wii_audio_plan("2", "4", 0x7, &p);
+  CHECK(p.core == 2 && p.buffers == 4);
+  nx_wii_audio_plan("3", "8", 0x7, &p);
+  CHECK(p.core == -1 && p.buffers == 8);           // Core 3 not granted.
+  nx_wii_audio_plan("3", "9", 0xf, &p);
+  CHECK(p.core == 3 && p.buffers == 3);            // Granted; 9 buffers too many.
+  nx_wii_audio_plan("0", "2", 0x1, &p);
+  CHECK(p.core == 0 && p.buffers == 2);
+  nx_wii_audio_plan("2x", "1", 0x7, &p);
+  CHECK(p.core == -1 && p.buffers == 3);           // Not a number; too few.
+  nx_wii_audio_plan("-1", "", 0x7, &p);
+  CHECK(p.core == -1 && p.buffers == 3);
+  nx_wii_audio_plan("4", "4x", 0xff, &p);
+  CHECK(p.core == -1 && p.buffers == 3);           // No core 4.
+}
+
 int main(int argc, char **argv) {
   if (argc >= 3) packs(argv[1], argv[2]);
   heaps();
@@ -426,6 +447,7 @@ int main(int argc, char **argv) {
   uploads();
   scripts();
   renames();
+  audio_plans();
   overlays();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));

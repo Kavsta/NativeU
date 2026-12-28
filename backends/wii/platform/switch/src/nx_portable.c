@@ -151,3 +151,23 @@ const char *nx_wii_overlay_file(const char *overlay, char *out, size_t size) {
   if (snprintf(out, size, "%s%senv.txt", overlay, slash ? "" : "/") >= (int)size) return overlay;
   return out;
 }
+
+// Where the sound's output thread runs (NX_WII_AUDIO_CORE) and how many buffers it keeps
+// queued (NX_WII_AUDIO_BUFFERS). By default it shares the game's core at the game's
+// priority, so it waits for the game to block before it can queue the next buffer. With a
+// core the process has (mask bit), it moves there above the game's priority. Buffers stay
+// within 2..8 (30 ms each); an unset or unreadable word leaves the default.
+void nx_wii_audio_plan(const char *core, const char *buffers, uint64_t core_mask, NxAudioPlan *plan) {
+  plan->core = -1;
+  plan->buffers = 3;
+  if (core && *core) {
+    char *end;
+    long n = strtol(core, &end, 10);
+    if (!*end && n >= 0 && n < 4 && (core_mask >> n & 1)) plan->core = (int)n;
+  }
+  if (buffers && *buffers) {
+    char *end;
+    long n = strtol(buffers, &end, 10);
+    if (!*end && n >= 2 && n <= 8) plan->buffers = (int)n;
+  }
+}
