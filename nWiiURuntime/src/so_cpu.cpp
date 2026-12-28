@@ -4,6 +4,7 @@
 #include "runtime/so_cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdlib>
 #include <cstring>
@@ -201,7 +202,7 @@ void lower(Program& prog, const std::vector<Instr>& vcode, uint32_t vcols, std::
 
 class Compiler {
 public:
-    explicit Compiler(bool poison = false) : poison_mode_(poison) {}
+    explicit Compiler(bool poison = false, bool gather = false) : poison_mode_(poison), gather_mode_(gather) {}
     Program run(std::string_view glsl);
 
 private:
@@ -213,7 +214,11 @@ private:
     bool poison_line(std::string_view line, int& depth);
     bool poison_lvalue(std::string_view lv);
     bool poison_mode_{};
+    bool gather_mode_{};
     bool poisoned_store_{};
+    // nusoport: the `f` of the open `{ vec4 f = fbK[...]` statement
+    std::array<Val, 4> fvec_{};
+    bool fvec_valid_{};
     Program prog_;
     std::vector<bool> scalar_const_;
     std::unordered_map<uint32_t, uint32_t> const_slot_;
@@ -303,6 +308,7 @@ private:
     bool header(std::string_view line);
     bool vs_regs(std::string_view line);
     bool input_load(std::string_view line);
+    bool gather_open(std::string_view line);
     void finish();
 };
 
@@ -390,6 +396,10 @@ std::optional<Val> Compiler::atom(Cursor& c) {
         if (!c.comp(comp)) return std::nullopt;
         if (name == "PV") return pv_[comp];
         if (name == "AR") return ar_[comp];
+        if (name == "f") {
+            if (!fvec_valid_) return std::nullopt;
+            return fvec_[comp];
+        }
         auto in = inputs_.find(std::string(name));
         if (in == inputs_.end()) return std::nullopt;
         // one column load per (slot, component), shared
@@ -542,7 +552,7 @@ bool Compiler::statement(std::string_view line) {
         std::string_view name;
         if (!c.ident(name) || !c.eat(" = ")) return false;
         if (name == "R" || name == "PV" || name == "PS" || name == "AR" || name == "c" || name == "b" ||
-            inputs_.count(std::string(name)) != 0)
+            name == "f" || inputs_.count(std::string(name)) != 0)
             return false;
         auto v = expr(c);
         if (!v || !c.eat(";") || !c.end()) return false;
@@ -588,6 +598,42 @@ bool Compiler::statement(std::string_view line) {
     auto v = expr(c);
     if (!v || !c.eat(";") || !c.end()) return false;
     *dst = *v;
+    return true;
+}
+
+// nusoport NWIIU_SO_GATHER: `{ vec4 f = fbK[clamp(floatBitsToInt(<atom>) + <n>, 0, fbK.length() - 1)];`
+// (latte_shader VTX_INST_FETCH from a uniform block). Each component of f is one Gather column
+// (dead ones vanish in lower()); a constant index folds to a plain uniform word, exactly.
+bool Compiler::gather_open(std::string_view line) {
+    Cursor c{line};
+    uint32_t k = 0, k2 = 0, off = 0;
+    if (!c.eat("{ vec4 f = fb") || !c.number(k) || k >= fb_base_.size() || !c.eat("[clamp(floatBitsToInt("))
+        return false;
+    auto idx = atom(c);
+    if (!idx || !c.eat(") + ") || !c.number(off) || !c.eat(", 0, fb") || !c.number(k2) || k2 != k ||
+        !c.eat(".length() - 1)];") || !c.end() || fb_vectors_ == 0)
+        return false;
+    if (is_poison(*idx)) {
+        fvec_.fill(poison());
+        fvec_valid_ = true;
+        return true;
+    }
+    const uint32_t base = fb_base_[k];
+    prog_.uniform_words = std::max(prog_.uniform_words, base + 4 * fb_vectors_);
+    uint32_t bits = 0;
+    if (is_const(*idx, bits)) {
+        const int64_t i = static_cast<int32_t>(bits + off);
+        const uint32_t v = static_cast<uint32_t>(std::clamp<int64_t>(i, 0, int64_t{fb_vectors_} - 1));
+        for (uint32_t comp = 0; comp < 4; ++comp) fvec_[comp] = uniform(base + v * 4 + comp);
+    } else {
+        for (uint32_t comp = 0; comp < 4; ++comp) {
+            if (prog_.gathers.size() >= 0xFFFF) return false;
+            const auto id = static_cast<uint16_t>(prog_.gathers.size());
+            prog_.gathers.push_back({base, fb_vectors_, off, comp, k});
+            fvec_[comp] = column_op(Op::Gather, opnd(*idx), {id, true});
+        }
+    }
+    fvec_valid_ = true;
     return true;
 }
 
@@ -672,6 +718,15 @@ Program Compiler::run(std::string_view glsl) {
             else --depth;
             continue;
         }
+        if (gather_mode_ && line.substr(0, 13) == "{ vec4 f = fb") {
+            if (!gather_open(line)) {
+                if (!poison_mode_) return fail(line, "gather");
+                if (!poison_line(line, depth)) return fail(line, "gather (poison)");
+                continue;
+            }
+            ++depth;
+            continue;
+        }
         if (!statement(line)) {
             if (!poison_mode_) return fail(line, "statement");
             if (!poison_line(line, depth)) return fail(line, "statement (poison)");
@@ -735,9 +790,27 @@ void generic(uint32_t* d, const Instr& ins, const uint32_t* cols, const uint32_t
 
 }  // namespace
 
-Program compile(std::string_view glsl) { return Compiler{}.run(glsl); }
+namespace {
+std::atomic<int> g_gather_override{-1};
+}
+void set_gather_for_test(int value) { g_gather_override = value; }
+bool gather_enabled() {
+    const int o = g_gather_override.load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_SO_GATHER");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+Program compile(std::string_view glsl) {
+    CompileOptions o;
+    o.gather = gather_enabled();
+    return compile(glsl, o);
+}
 Program compile(std::string_view glsl, const CompileOptions& options) {
-    return Compiler{options.poison_dead}.run(glsl);
+    return Compiler{options.poison_dead, options.gather}.run(glsl);
 }
 
 // nxcull: a line the front end cannot read. Accepted only when every location it can write is
@@ -884,6 +957,19 @@ bool run(const Program& p, const Job& job, std::string* why) {
             case Op::Abs: {
                 const uint32_t* a = c + size_t{ins.a.index} * kChunk;
                 for (uint32_t i = 0; i < n; ++i) d[i] = op_abs(a[i]);
+                break;
+            }
+            case Op::Gather: {  // nusoport: elementwise, so d may alias a
+                const GatherSpec& g = p.gathers[ins.b.index];
+                const uint32_t* a = ins.a.scalar ? nullptr : c + size_t{ins.a.index} * kChunk;
+                const uint32_t sa = ins.a.scalar ? s[ins.a.index] : 0;
+                const uint32_t* u = job.uniforms + g.base + g.comp;
+                const int32_t hi = static_cast<int32_t>(g.vectors) - 1;
+                for (uint32_t i = 0; i < n; ++i) {
+                    const int32_t k = static_cast<int32_t>((a ? a[i] : sa) + g.offset);
+                    const int32_t v = k < 0 ? 0 : k > hi ? hi : k;
+                    d[i] = u[size_t(v) * 4u];
+                }
                 break;
             }
             default: generic(d, ins, c, s, n); break;
@@ -1038,6 +1124,9 @@ Program specialise(const Program& p, uint64_t key) {
         case Op::Abs:
             r = all_scalar ? scalar_op(ins.op, a, b, c)
                            : emit(ins.op, a, b, c, static_cast<uint8_t>((flags(a) & kQuiet) | kNotNeg0));
+            break;
+        case Op::Gather:  // nusoport: reads the uniform image per vertex; never a scalar op
+            r = emit(ins.op, a, b, c, 0);
             break;
         default:
             if (cnd && is_const(a, ka)) r = eval(ins.op, ka, 1, 0) ? b : c;

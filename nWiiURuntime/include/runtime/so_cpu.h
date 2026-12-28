@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,19 @@ enum class Op : uint8_t {
     IAdd,                            // ADD_INT (bit patterns, wraps) - lock60; appended: enum values above unchanged
     CndE, CndGt, CndGe,              // (a == / > / >= 0.0 ? b : c)
     CndEi, CndGti, CndGei,           // (floatBitsToInt(a) == / > / >= 0 ? b : c)
+    // nusoport NWIIU_SO_GATHER: one component of fbK[clamp(floatBitsToInt(a) + off, 0, n - 1)]
+    // (a uniform-block fetch with a per-vertex index, e.g. a bone palette). a = the index value,
+    // b.index = Program::gathers id (b.scalar set; an immediate, not a slot). Appended.
+    Gather,
+};
+
+// nusoport: where a Gather reads in the job's uniform image (Job::uniforms).
+struct GatherSpec {
+    uint32_t base{};     // first word of fbK in the VsRegs image
+    uint32_t vectors{};  // fbK.length()
+    uint32_t offset{};   // the fetch's vector offset, added as int (wraps like GLSL int +)
+    uint32_t comp{};     // 0..3
+    uint32_t block{};    // K (the fbK slot of the kernel's fetch-block list)
 };
 
 struct Operand {
@@ -75,6 +89,7 @@ struct Program {
     // of vertex code (NWIIU_SO_SPEC classifies these per job).
     uint64_t live_slots{};
     std::vector<uint16_t> spec_slots;
+    std::vector<GatherSpec> gathers;  // nusoport: Op::Gather tables (b.index)
     bool ok() const { return error.empty(); }
     bool slot_live(uint32_t s) const { return (live_slots >> (s < 63 ? s : 63)) & 1u; }
 };
@@ -88,7 +103,13 @@ Program compile(std::string_view glsl);
 // loops, break, return, discard) still reject. Default: exactly compile(glsl).
 struct CompileOptions {
     bool poison_dead{};
+    // nusoport NWIIU_SO_GATHER: accept `{ vec4 f = fbK[clamp(floatBitsToInt(x) + n, 0, fbK.length() - 1)];`
+    // (Op::Gather). Off: such a kernel is rejected as before (it stays on the GPU path).
+    bool gather{};
 };
+// NWIIU_SO_GATHER (default 0 = off): what compile(glsl) without options uses.
+bool gather_enabled();
+void set_gather_for_test(int value);  // -1 = follow the env word
 Program compile(std::string_view glsl, const CompileOptions& options);
 
 struct Job {
@@ -147,6 +168,29 @@ private:
     size_t cap_;
     std::deque<std::pair<uint64_t, Program>> variants_;  // stable addresses
 };
+
+// nusoport NWIIU_SO_GATHER: fill the uniform image words the program's gathers read.
+// The image is the renderer's VsRegs layout: c[256] (1024 words), then ref_words of
+// uniform-block refs, then each fetch block as fv vectors. read(K, span) copies the
+// guest words of fetch-block slot K into span (as many as the block holds, rest left
+// as they are) and returns false when it can not. False = do not run the job: a gather
+// whose base does not match that layout, does not fit uni / image_words, or a failed
+// read (run() would otherwise read zeros the GPU path never sees).
+template <class Read>
+bool fill_gathers(const Program& p, size_t ref_words, uint32_t fv, size_t image_words, std::vector<uint32_t>& uni,
+                  Read&& read) {
+    uint64_t done = 0;  // fetch-block slots already filled (latte_shader allows 3)
+    for (const auto& g : p.gathers) {
+        if (g.block >= 64) return false;
+        if ((done >> g.block) & 1u) continue;
+        const size_t want = 1024u + ref_words + size_t{g.block} * fv * 4u;
+        const size_t end = size_t{g.base} + size_t{fv} * 4u;
+        if (g.base != want || g.vectors != fv || end > image_words || end > uni.size()) return false;
+        if (!read(g.block, std::span<uint32_t>(uni.data() + g.base, size_t{fv} * 4u))) return false;
+        done |= uint64_t{1} << g.block;
+    }
+    return true;
+}
 
 // Vertex (column) instructions per 64-vertex chunk (stat).
 inline uint32_t vertex_ops(const Program& p) { return static_cast<uint32_t>(p.code.size()); }
