@@ -204,7 +204,7 @@ int main(int count, char **arguments) {
   // window server's waits don't hold the game's frames back on. See gx_vulkan_window.c.
   setenv("MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES", "1", 0);
   if (count < 2 || (!strcmp(arguments[1], "--console") && count < 3)) {
-    fprintf(stderr, "usage: wii-recomp <disc image, or folder holding main.dol, boot.bin and fst.bin> [Wii storage folder, wii/nand by default]\n"
+    fprintf(stderr, "usage: wii-recomp <disc image, disc pack (.cpak), or folder holding main.dol, boot.bin and fst.bin> [Wii storage folder, wii/nand by default]\n"
                     "       wii-recomp --console <console folder> [--boot-disc | --title <high>-<low>]\n");
     return 1;
   }
@@ -223,6 +223,9 @@ int main(int count, char **arguments) {
     if (is_folder(arguments[1])) {  // An extracted disc or a system title, with its native code built beside the console.
       load_title_beside(arguments[0]);
       boot_from_folder(arguments[1], &boot);
+    } else if (drive_is_pack()) {  // A packed extracted disc: its native code is beside the console too.
+      load_title_beside(arguments[0]);
+      boot_from_disc(&boot);
     } else {
       load_title_from_disc();
       boot_from_disc(&boot);

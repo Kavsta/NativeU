@@ -9,7 +9,11 @@
 // Puts a disc in the drive: an image file, or a folder holding boot.bin, fst.bin and
 // main.dol beside a files folder. A folder whose boot.bin has no game ID, as a system
 // title's has, leaves the drive empty. Returns 0, leaving it empty, if it can't be read.
+// A disc pack's index (disc_pack.h, recomp/tools/pack_disc.py) is read like the folder it
+// was packed from.
 int drive_insert(const char *path);
+// Whether the disc in the drive is read from a disc pack.
+int drive_is_pack(void);
 void drive_eject(void);
 int drive_has_disc(void);
 // Whether the disc in the drive is a GameCube disc (its ID's mark at 0x1c), which the
