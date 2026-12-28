@@ -130,7 +130,7 @@ int main(int count, char **arguments) {
   {
     const char *t = getenv("NX_WII_GX_THREAD"), *c = getenv("NX_WII_GX_CORE"), *f = getenv("WII_RECOMP_PIPE_FAST");
     nx_wii_log("switch: graphics commands %s (NX_WII_GX_THREAD=%s, NX_WII_GX_CORE=%s), pipe fast path %s",
-               t && !strcmp(t, "1") ? "on their own thread" : "on the game's thread", t ? t : "", c ? c : "",
+               t && !strcmp(t, "1") ? "asked on their own thread (gx_fifo.c decides; \"threads:\" line when it starts)" : "on the game's thread", t ? t : "", c ? c : "",
                f && !strcmp(f, "1") ? "on" : "off");
   }
   const char *disc = getenv("NX_WII_DISC");

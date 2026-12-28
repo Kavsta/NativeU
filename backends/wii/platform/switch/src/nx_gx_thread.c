@@ -12,31 +12,36 @@
 
 #include "nx_wii.h"
 
-static int game_core = -1, game_priority = -1;
+static int game_core = -1, game_priority = -1, core = -1, asked_ok;
+static u64 mask;
 
+// Asked on the game's thread. No core of its own to have: the commands stay on the game's thread.
 int nx_gx_thread_wanted(void) {
   const char *asked = getenv("NX_WII_GX_THREAD");
   if (!asked || strcmp(asked, "1")) return 0;
   game_core = (int)svcGetCurrentProcessorNumber();
   s32 priority = 0;
   if (R_SUCCEEDED(svcGetThreadPriority(&priority, CUR_THREAD_HANDLE))) game_priority = priority;
+  svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+  core = nx_wii_gx_core(getenv("NX_WII_GX_CORE"), mask, game_core, &asked_ok);
+  if (core < 0) {
+    nx_wii_log("gx thread: no core besides the game's (%d) in mask %#llx: commands stay on the game's thread", game_core,
+               (unsigned long long)mask);
+    return 0;
+  }
   return 1;
 }
 
 void nx_gx_thread_placed(void) {
-  u64 mask = 0;
-  svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
   const char *asked = getenv("NX_WII_GX_CORE");
-  int asked_ok = 0;
-  int core = nx_wii_gx_core(asked, mask, game_core, &asked_ok);
-  Result placed = 0, priority = 0;
-  if (core >= 0) placed = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+  Result placed = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core), priority = 0;
   if (game_priority >= 0) priority = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)game_priority);
   const char *audio = getenv("NX_WII_AUDIO_CORE");
   if (asked && *asked && !asked_ok) nx_wii_log("gx thread: NX_WII_GX_CORE=%s isn't a free core in mask %#llx", asked, (unsigned long long)mask);
-  nx_wii_log("threads: game core %d prio %#x | gx core %d%s (now on %u, set %#x) prio %#x (%#x) | sound output core %s | mask %#llx",
-             game_core, game_priority, core, core < 0 ? " (shares the game's)" : "", svcGetCurrentProcessorNumber(), placed,
-             game_priority, priority, audio && *audio ? audio : "default", (unsigned long long)mask);
+  if (R_FAILED(placed)) nx_wii_log("gx thread: core %d refused (%#x): it shares the game's core", core, placed);
+  nx_wii_log("threads: game core %d prio %#x | gx core %d (now on %u, set %#x) prio %#x (%#x) | sound output core %s | mask %#llx",
+             game_core, game_priority, core, svcGetCurrentProcessorNumber(), placed, game_priority, priority,
+             audio && *audio ? audio : "default", (unsigned long long)mask);
 }
 
 static UEvent idle;

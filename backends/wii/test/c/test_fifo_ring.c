@@ -221,6 +221,16 @@ static void breakpoint_test(void) {
   CHECK_EQ(read_pair(CP_FIFO_READ), BASE + 0x260);
   CHECK(at_breakpoint);
   CHECK_EQ(seen_commands, 0x60);
+  // A read position outside the FIFO (stale registers): one byte from there, then from the start, as the byte loop.
+  uint8_t *memory = host(0x80000000u | BASE);
+  memory[END + 4 + 0x20 - BASE] = 0xab;
+  for (int i = 0; i < 0x40; i++) memory[i] = (uint8_t)i;
+  stream_used = 0;
+  uint32_t read = copy_fifo(END + 4 + 0x20, BASE + 0x40, BASE, END + 4, 0, 0);
+  CHECK_EQ(read, BASE + 0x40);
+  CHECK_EQ(stream_used, 0x41);
+  CHECK_EQ(stream[0], 0xab);
+  CHECK_EQ(stream[0x40], 0x3f);
   printf("breakpoint: fast %d, read %x\n", pipe_fast, read_pair(CP_FIFO_READ));
 }
 

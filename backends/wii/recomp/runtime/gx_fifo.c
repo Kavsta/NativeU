@@ -445,6 +445,7 @@ static _Atomic uint64_t ring_written, ring_parsed;
 #ifdef __SWITCH__
 int nx_gx_thread_wanted(void);   // NX_WII_GX_THREAD=1; asked on the game's thread.
 void nx_gx_thread_placed(void);  // On the commands thread: its core (NX_WII_GX_CORE) and a log line.
+static _Atomic int commands_placed;
 #endif
 static pthread_t commands_thread_id;
 
@@ -591,6 +592,7 @@ static void *commands_thread(void *unused) {
 #ifdef __SWITCH__
   nx_gx_thread_placed();
   nx_census_thread("gx");
+  atomic_store(&commands_placed, 1);
 #endif
   stage_sample_thread(1);
   cpu_log_thread(CPU_LOG_COMMANDS);
@@ -704,7 +706,18 @@ static int start_commands_thread(void) {
   pthread_attr_init(&attributes);
   pthread_attr_setstacksize(&attributes, 16u * 1024u * 1024u);
   gx_shows_held = 1;  // The thread shows a held picture between commands.
-  return pthread_create(&commands_thread_id, &attributes, commands_thread, 0) == 0;
+  if (pthread_create(&commands_thread_id, &attributes, commands_thread, 0)) {
+    gx_shows_held = 0;
+    if (ring_copies) free(ring);
+    ring = 0;
+    return 0;
+  }
+#ifdef __SWITCH__
+  // Horizon starts it on this core below the game's priority, where a game spinning on it
+  // (hand_over) would never let it run: it is waited for, asleep, until it has its own core.
+  while (!atomic_load(&commands_placed)) wait_briefly();
+#endif
+  return 1;
 }
 
 static void lock_graphics(void);
@@ -859,13 +872,13 @@ static uint64_t fast_bursts;  // Taken by fast_burst (gx_stream_report).
 // The chip's FIFO from `read`, up to `write` or the end, the stream's room or a breakpoint.
 static uint32_t copy_fifo(uint32_t read, uint32_t write, uint32_t base, uint32_t limit, int breaking, uint32_t breakpoint) {
   while (read != write && stream_used < STREAM_BYTES && !(breaking && reached_breakpoint(read, breakpoint, base, limit))) {
-    uint32_t stop = read < write ? write : limit;
+    uint32_t stop = read < write && write < limit ? write : limit;
     // Not yet at the breakpoint, so it lies ahead: the copy stops on it.
     if (breaking && breakpoint > read && breakpoint < stop) stop = breakpoint;
-    uint32_t count = stop - read;
+    uint32_t count = read < base || read >= limit ? 1 : stop - read;  // Outside the FIFO: a byte, as before.
     if (count > STREAM_BYTES - stream_used) count = STREAM_BYTES - stream_used;
     const uint8_t *from = host(read | 0x80000000u);
-    if (!from) {  // Not memory: a byte at a time, as before.
+    if (!from || count == 1 || host((read + count - 1) | 0x80000000u) != from + count - 1) {  // A byte at a time, as before.
       stream[stream_used++] = (uint8_t)rd8(read | 0x80000000u);
       count = 1;
     } else {
