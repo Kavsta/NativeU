@@ -217,7 +217,7 @@ class Runtime(unittest.TestCase):
         disc_ticket = bytearray(ticket(0x0001000053414141))
         struct.pack_into(">I", disc_ticket, 0x1d0, 0x99887766)
         (disc / "ticket.bin").write_bytes(disc_ticket)
-        sources = ["test_es.c", "es.c", "es_titles.c", "es_content.c", "opera_trust.c", "titles.c", "files.c", "drive.c", "memory_watch.c", "title.c"]
+        sources = ["test_es.c", "es.c", "es_titles.c", "es_content.c", "opera_trust.c", "titles.c", "files.c", "drive.c", "disc_pack.c", "memory_watch.c", "title.c"]
         self.build_and_run([HERE / "c" / sources[0]] + [RUNTIME / name for name in sources[1:]], storage, saves, disc / "sys")
 
 

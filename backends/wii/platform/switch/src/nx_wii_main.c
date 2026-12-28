@@ -20,6 +20,8 @@
 #include <switch.h>
 #include <time.h>
 
+#include "../../../recomp/runtime/disc_pack.h"
+#include "../../../recomp/runtime/drive.h"
 #include "nx_wii.h"
 
 int wii_console_main(int count, char **arguments);
@@ -111,6 +113,27 @@ int main(int count, char **arguments) {
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   const char *disc = getenv("NX_WII_DISC");
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
+  // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),
+  // a few big files instead of thousands. A missing or damaged pack falls back to the folder.
+  const char *packed = getenv("NX_WII_DISC_PACK");
+  if (packed && *packed) {
+    char why[400];
+    DiscPack *pack = disc_pack_open(packed, why, sizeof why);
+    if (pack && !(drive_insert(packed) && drive_has_disc())) {  // Opens, but isn't a whole disc (the drive logs why).
+      snprintf(why, sizeof why, "the drive can't read it as a disc");
+      disc_pack_close(pack);
+      pack = 0;
+    }
+    drive_eject();
+    if (pack) {
+      nx_wii_log("switch: disc pack %s: %u files in %u part(s), version %u", packed, disc_pack_file_count(pack),
+                 disc_pack_part_count(pack), disc_pack_version(pack));
+      disc_pack_close(pack);
+      disc = packed;
+    } else {
+      nx_wii_log("switch: disc pack not used (%s), reading the folder %s", why, disc);
+    }
+  }
   struct stat info;
   if (stat(disc, &info)) {
     nx_wii_log("stop: no disc at %s (extract your own disc there: see env.txt notes)", disc);
