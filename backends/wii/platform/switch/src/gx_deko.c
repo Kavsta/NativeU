@@ -74,6 +74,7 @@ typedef struct {
   int extra_count;
   DkFence fence;
   uint64_t frame;  // The frame last recorded in it, 0 if none.
+  int signalled;   // Its fence was signalled after that frame (frame 0 counts too).
 } Slot;
 
 typedef struct {
@@ -190,6 +191,10 @@ static void add_command_memory(void *user, DkCmdBuf buffer, size_t at_least) {
   slot->extra[slot->extra_count++] = more;
   dkCmdBufAddMemory(buffer, more, 0, dkMemBlockGetSize(more));
 }
+
+// NX_WII_DEKO_TRACE=n: log every backend call until n pictures were shown (finding a hang).
+static int trace_presents = -1;
+#define TRACE(name) do { if (trace_presents > 0 && counts.presents < (unsigned)trace_presents) nx_wii_log("deko: %s", name); } while (0)
 
 static void debug_message(void *user, const char *context, DkResult result, const char *message) {
   (void)user;
@@ -312,8 +317,9 @@ static void slot_rings_reset(void) {
 }
 
 static void frame_begin(void) {
+  TRACE("frame_begin");
   slot = &slots[frame % SLOTS];
-  if (slot->frame) {
+  if (slot->signalled) {
     dkFenceWait(&slot->fence, -1);
     if (slot->frame > completed) completed = slot->frame;
     release_finished();
@@ -331,6 +337,7 @@ static void submit(void) { dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd))
 
 // A ring of this frame is full: everything so far is drawn, then the frame's rings start again.
 static void flush_wait(void) {
+  TRACE("flush_wait");
   counts.flushes++;
   submit();
   dkQueueWaitIdle(queue);
@@ -435,8 +442,11 @@ static void read_settings(void) {
 }
 
 static void start(const GxAttribute *given, int given_count, size_t bytes) {
+  TRACE("start");
   read_settings();
   DkDeviceMaker device_maker;
+  const char *trace = getenv("NX_WII_DEKO_TRACE");
+  if (trace) trace_presents = atoi(trace);
   dkDeviceMakerDefaults(&device_maker);
   device_maker.cbDebug = debug_message;
   device_maker.flags = DkDeviceFlags_DepthZeroToOne | DkDeviceFlags_OriginUpperLeft;
@@ -532,6 +542,7 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
 }
 
 static GxStage stage_compile(int kind, const char *text) {
+  TRACE("stage_compile");
   uint64_t key = nx_glsl_key(kind, text);
   for (unsigned i = 0; i < stage_count; i++) {
     if (stages[i].key == key) return i + 1;
@@ -562,6 +573,7 @@ static GxStage stage_compile(int kind, const char *text) {
 }
 
 static GxShader shader_link(GxStage vertex, GxStage fragment) {
+  TRACE("shader_link");
   for (unsigned i = 0; i < program_count; i++) {
     if (programs[i].vertex == vertex && programs[i].fragment == fragment) return i + 1;
   }
@@ -573,6 +585,7 @@ static GxShader shader_link(GxStage vertex, GxStage fragment) {
 static void shader_use(GxShader shader) { program_wanted = shader; }
 
 static void constants_send(int index, const void *data, size_t bytes) {
+  TRACE("constants_send");
   if (index < 0 || index >= GX_CONSTANT_BLOCKS || bytes > GX_CONSTANT_BYTES) return;
   if (blocks[index].bytes == bytes && !memcmp(blocks[index].data, data, bytes)) return;
   memcpy(blocks[index].data, data, bytes);
@@ -581,24 +594,28 @@ static void constants_send(int index, const void *data, size_t bytes) {
 }
 
 static void render_state(const GxRenderState *state) {
+  TRACE("render_state");
   if (!memcmp(&state_wanted, state, sizeof *state)) return;
   state_wanted = *state;
   state_dirty = 1;
 }
 
 static void viewport(const GxViewport *v) {
+  TRACE("viewport");
   DkViewport wanted;
   deko_viewport(v, gx_scale_numerator, gx_scale_denominator, &wanted);
   if (memcmp(&wanted, &viewport_wanted, sizeof wanted)) viewport_wanted = wanted, viewport_dirty = 1;
 }
 
 static void scissor(const GxRectangle *area) {
+  TRACE("scissor");
   DkScissor wanted;
   deko_scaled_rect(area, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, &wanted);
   if (memcmp(&wanted, &scissor_wanted, sizeof wanted)) scissor_wanted = wanted, scissor_dirty = 1;
 }
 
 static GxTexture *texture_create(void) {
+  TRACE("texture_create");
   GxTexture *texture = calloc(1, sizeof *texture);
   texture->image.chunk = -1;
   texture->channels = (GxChannels){GX_CHANNEL_RED, GX_CHANNEL_GREEN, GX_CHANNEL_BLUE, GX_CHANNEL_ALPHA};
@@ -606,6 +623,7 @@ static GxTexture *texture_create(void) {
 }
 
 static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba) {
+  TRACE("texture_upload");
   if (!started || !width || !height || !levels) return;
   size_t total = 0;
   for (uint32_t level = 0; level < levels; level++) {
@@ -671,6 +689,7 @@ static int sampler_for(const GxSampling *sampling) {
 }
 
 static void texture_bind(int map, GxTexture *texture, const GxSampling *sampling) {
+  TRACE("texture_bind");
   if (map < 0 || map >= MAX_TEXTURE_MAPS || !started) return;
   map_texture[map] = texture;
   map_sampler[map] = sampler_for(sampling);
@@ -678,6 +697,7 @@ static void texture_bind(int map, GxTexture *texture, const GxSampling *sampling
 }
 
 static void vertices_send(const void *vertices, int count) {
+  TRACE("vertices_send");
   if (!started || count <= 0) return;
   uint32_t bytes = (uint32_t)((size_t)count * vertex_bytes), stride = (uint32_t)vertex_bytes;
   if (bytes > VERTEX_RING) {  // More than MAX_VERTICES: gx_draw.c never sends that many.
@@ -746,6 +766,7 @@ static int bind_constants(void) {
 }
 
 static void draw(int primitive, int count) {
+  TRACE("draw");
   if (!started || !vertices_ready) return;
   vertices_ready = 0;
   counts.draws++;
@@ -782,6 +803,7 @@ static void draw(int primitive, int count) {
 }
 
 static void clear(const GxClear *c) {
+  TRACE("clear");
   if (!started) return;
   DkScissor area;
   if (!deko_scaled_rect(&c->area, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, &area)) return;
@@ -794,6 +816,7 @@ static void clear(const GxClear *c) {
 }
 
 static void poke(int depth, int x, int y, int width, uint32_t rgba, float depth_value) {
+  TRACE("poke");
   GxClear c;
   memset(&c, 0, sizeof c);
   c.area = (GxRectangle){x, y, width, 1};
@@ -841,11 +864,13 @@ static void blit_from_picture(GxTexture *to, const GxRectangle *from, int width,
 }
 
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {
+  TRACE("copy_color");
   if (!started || width <= 0 || height <= 0 || !copy_target(to, width, height, 0, channels)) return;
   blit_from_picture(to, from, width, height, 0, smooth);
 }
 
 static void copy_depth(GxTexture *to, const GxRectangle *from, int width, int height) {
+  TRACE("copy_depth");
   GxChannels channels = {GX_CHANNEL_RED, GX_CHANNEL_RED, GX_CHANNEL_RED, GX_CHANNEL_ONE};
   if (!started || width <= 0 || height <= 0 || !copy_target(to, width, height, 1, channels)) return;
   blit_from_picture(to, from, width, height, 1, 0);
@@ -895,6 +920,7 @@ static unsigned read_start(DkImage *image, const DkImageRect *rect, int pick, in
 }
 
 static unsigned read_texture(GxTexture *t, int width, int height, int smooth) {
+  TRACE("read_texture");
   (void)width, (void)height, (void)smooth;  // Read whole: gx_copy.c picks each texel's pixels.
   if (!started || t->image.chunk < 0 || !t->width || !t->height) return 0;
   DkImageRect rect = {0, 0, 0, t->width, t->height, 1};
@@ -902,6 +928,7 @@ static unsigned read_texture(GxTexture *t, int width, int height, int smooth) {
 }
 
 static unsigned read_picture(int depth, const GxRectangle *area) {
+  TRACE("read_picture");
   if (!started || area->width <= 0 || area->height <= 0 || area->x < 0 || area->y < 0 || area->x + area->width > EFB_WIDTH ||
       area->y + area->height > EFB_HEIGHT) {
     return 0;
@@ -913,12 +940,14 @@ static unsigned read_picture(int depth, const GxRectangle *area) {
 }
 
 static int read_ready(unsigned ticket) {
+  TRACE("read_ready");
   int i = (int)(ticket % READ_SLOTS);
   if (reads[i].ticket != ticket) return 0;
   return !reads[i].pending || dkFenceWait(&reads[i].fence, 0) == DkResult_Success;
 }
 
 static const void *read_finish(unsigned ticket, int *width, int *height) {
+  TRACE("read_finish");
   int i = (int)(ticket % READ_SLOTS);
   if (reads[i].ticket != ticket || !read_wait(i)) return 0;
   const uint8_t *data = (const uint8_t *)dkMemBlockGetCpuAddr(read_block) + reads[i].at;
@@ -963,6 +992,7 @@ static void log_now(void) {
 }
 
 static void present(const GxRectangle *from) {
+  TRACE("present");
   if (!started) return;
   counts.presents++;
   shot_if_wanted(from);
@@ -980,6 +1010,7 @@ static void present(const GxRectangle *from) {
   transfer_end(0);
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
+  slot->signalled = 1;
   dkQueuePresentImage(queue, swapchain, image);
   log_now();
   frame++;
