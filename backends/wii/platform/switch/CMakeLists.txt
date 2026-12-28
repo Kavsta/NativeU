@@ -91,6 +91,11 @@ if(NX_WII_GENERATED)
     target_include_directories(wii_title_nx BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_options(wii_title_nx PRIVATE ${WII_FLAGS} -O2)
     target_compile_definitions(wii_title_nx PRIVATE ${_ti})
+    # Title-only switches, e.g. -DNX_WII_TITLE_DEFS=WII_RECOMP_CONST_BASE (guest_memory.h).
+    set(NX_WII_TITLE_DEFS "" CACHE STRING "extra compile definitions for the translated title only")
+    if(NX_WII_TITLE_DEFS)
+        target_compile_definitions(wii_title_nx PRIVATE ${NX_WII_TITLE_DEFS})
+    endif()
 endif()
 
 # ---- the program ----
