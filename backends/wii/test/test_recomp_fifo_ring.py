@@ -51,6 +51,12 @@ class FifoRing(unittest.TestCase):
         out = self.run_program(self.build(HERE / "c/test_fifo_ring.c"), "ring")
         self.assertIn("ring: 1000000 commands", out)
 
+    def test_a_breakpoint_stops_the_chip_there_with_or_without_the_fast_path(self):
+        program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")
+        outs = [self.run_program(program, "breakpoint", env=dict(MODES[m])) for m in ("inline", "inline, fast")]
+        self.assertIn("breakpoint: fast 0", outs[0])
+        self.assertIn("breakpoint: fast 1", outs[1])
+
     def test_every_mode_reads_the_same_and_leaves_the_same_fifo(self):
         for inline_appends in (False, True):
             program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))

@@ -87,7 +87,40 @@ static void window(void) {
 #endif
 }
 
+// The commands thread's core: only allowed cores, never the game's, 2 unless asked.
+static void gx_cores(void) {
+  int ok = -1;
+  CHECK(nx_wii_gx_core(0, 0x7, 0, &ok) == 2 && ok == 0);
+  CHECK(nx_wii_gx_core("", 0x7, 0, &ok) == 2 && ok == 0);
+  CHECK(nx_wii_gx_core("1", 0x7, 0, &ok) == 1 && ok == 1);
+  CHECK(nx_wii_gx_core("2", 0xf, 0, &ok) == 2 && ok == 1);
+  CHECK(nx_wii_gx_core("3", 0x7, 0, &ok) == 2 && ok == 0);   // Not in the mask: the default.
+  CHECK(nx_wii_gx_core("0", 0x7, 0, &ok) == 2 && ok == 0);   // The game's own core: the default.
+  CHECK(nx_wii_gx_core("4", 0xff, 0, &ok) == 2 && ok == 0);  // Only cores 0-3.
+  CHECK(nx_wii_gx_core("-1", 0x7, 0, &ok) == 2 && ok == 0);
+  CHECK(nx_wii_gx_core("2x", 0x7, 0, &ok) == 2 && ok == 0);
+  CHECK(nx_wii_gx_core(0, 0x3, 0, &ok) == 1);                // No core 2: the lowest other allowed one.
+  CHECK(nx_wii_gx_core(0, 0x7, 2, &ok) == 0);                // The game on 2.
+  CHECK(nx_wii_gx_core("2", 0x7, 2, &ok) == 0 && ok == 0);
+  CHECK(nx_wii_gx_core(0, 0x1, 0, &ok) == -1);               // Only the game's core: none.
+  CHECK(nx_wii_gx_core("1", 0x8, 0, &ok) == 3 && ok == 0);
+  CHECK(nx_wii_gx_core(0, 0x7, -1, &ok) == 2);               // The game's core unknown.
+}
+
+static void pipe_fast_words(void) {
+  CHECK(nx_wii_pipe_fast_word(0, 0) == 0);
+  CHECK(nx_wii_pipe_fast_word("0", 0) == 0);
+  CHECK(nx_wii_pipe_fast_word("1", 0) && !strcmp(nx_wii_pipe_fast_word("1", 0), "1"));
+  CHECK(!strcmp(nx_wii_pipe_fast_word("1", "0"), "0"));
+  CHECK(!strcmp(nx_wii_pipe_fast_word(0, "1"), "1"));
+  CHECK(!strcmp(nx_wii_pipe_fast_word("0", "1"), "1"));
+  CHECK(!strcmp(nx_wii_pipe_fast_word(0, "yes"), "0"));
+  CHECK(nx_wii_pipe_fast_word("1", "") && !strcmp(nx_wii_pipe_fast_word("1", ""), "1"));
+}
+
 int main(int count, char **arguments) {
+  gx_cores();
+  pipe_fast_words();
   resampling();
   environment(count > 1 ? arguments[1] : ".");
   shader_keys();

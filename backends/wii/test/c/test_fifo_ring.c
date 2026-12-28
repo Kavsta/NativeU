@@ -177,6 +177,70 @@ static void move_fifo(uint32_t base, uint32_t end) {
   hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
 }
 
+// The game points the pipe somewhere else for a while (GXRedirectWriteGatherPipe): the CPU's
+// FIFO registers only, the chip's left alone. What it writes lands there, not in the chip.
+enum { ASIDE = 0x180000 };
+static void redirect_pipe(void) {
+  uint32_t base = hw_peek(PI_FIFO_BASE, 4), end = hw_peek(PI_FIFO_END, 4), write = hw_peek(PI_FIFO_WRITE, 4);
+  size_t before = seen_commands;
+  hw_write(PI_FIFO_BASE, ASIDE, 4);
+  hw_write(PI_FIFO_END, ASIDE + 0x1000 - 4, 4);
+  hw_write(PI_FIFO_WRITE, ASIDE, 4);
+  uint8_t *aside = host(0x80000000u | ASIDE);
+  memset(aside, 0, 64);
+  for (int i = 0; i < 16; i++, stores++) wr32(PIPE_FIRST, 0x61f30000u | (uint32_t)i);  // BP words, 64 bytes: two bursts.
+  CHECK_EQ(hw_peek(PI_FIFO_WRITE, 4), ASIDE + 64);
+  CHECK_EQ(aside[0], 0x61);
+  CHECK_EQ(aside[63], 15);
+  hw_write(PI_FIFO_BASE, base, 4);
+  hw_write(PI_FIFO_END, end, 4);
+  hw_write(PI_FIFO_WRITE, write, 4);
+  gx_run_on_graphics(count_parsed, 0);
+  CHECK_EQ(handed_saw, before);  // The chip read none of it.
+}
+
+// A breakpoint stops the chip on the game's thread exactly there, fast path or not.
+static void breakpoint_test(void) {
+  hw_write(PI_FIFO_BASE, BASE, 4);
+  hw_write(PI_FIFO_END, END, 4);
+  hw_write(PI_FIFO_WRITE, BASE + 0x200, 4);
+  write_pair(CP_FIFO_BASE, BASE);
+  write_pair(CP_FIFO_END, END);
+  write_pair(CP_FIFO_READ, BASE + 0x200);
+  write_pair(CP_FIFO_WRITE, BASE + 0x200);
+  write_pair(CP_BREAKPOINT, BASE + 0x260);
+  gx_recording = 1;
+  seen_bytes = seen_commands = 0;
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);  // A first read with nothing there settles the mode.
+  // Written while the chip doesn't read, then read in one go: the copy must stop at the breakpoint.
+  hw_write(CP_CONTROL, CONTROL_LINK | CONTROL_BREAK_ENABLE, 2);
+  for (int i = 0; i < 0x100; i++) wr8(PIPE_FIRST, COMMAND_NOP);
+  CHECK_EQ(read_pair(CP_FIFO_READ), BASE + 0x200);
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK | CONTROL_BREAK_ENABLE, 2);
+  CHECK_EQ(threaded, 0);
+  CHECK_EQ(read_pair(CP_FIFO_READ), BASE + 0x260);
+  CHECK(at_breakpoint);
+  CHECK_EQ(seen_commands, 0x60);
+  printf("breakpoint: fast %d, read %x\n", pipe_fast, read_pair(CP_FIFO_READ));
+}
+
+// The plain ring's writer splits a piece crossing the end (the pump hands whole bursts, so
+// only an unaligned piece does).
+static void ring_split_test(void) {
+  ring_copies = 1;
+  ring = calloc(RING_BYTES, 1);
+  atomic_store(&ring_written, RING_BYTES - 5);
+  atomic_store(&ring_parsed, RING_BYTES - 5);
+  const uint8_t piece[13] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+  ring_add(piece, sizeof piece);
+  CHECK(!memcmp(ring + RING_BYTES - 5, piece, 5));
+  CHECK(!memcmp(ring, piece + 5, 8));
+  CHECK_EQ(atomic_load(&ring_written), RING_BYTES + 8);
+  free(ring);
+  ring = 0;
+  ring_copies = 0;
+}
+
 static void pipe_test(size_t total) {
   hw_write(PI_FIFO_BASE, BASE, 4);
   hw_write(PI_FIFO_END, END, 4);
@@ -211,6 +275,7 @@ static void pipe_test(size_t total) {
       gx_run_on_graphics(count_parsed, 0);
       CHECK_EQ(handed_saw, commands);
       handed_checks++;
+      if (handed_checks % 4 == 1) redirect_pipe();
       if (handed_checks % 3 == 0) move_fifo(handed_checks % 2 ? OTHER : BASE, handed_checks % 2 ? OTHER_END : END);
     }
   }
@@ -237,6 +302,9 @@ int main(int count, char **arguments) {
   if (!strcmp(what, "ring")) {
     command_lengths();
     ring_test();
+    ring_split_test();
+  } else if (!strcmp(what, "breakpoint")) {
+    breakpoint_test();
   } else {
     pipe_test(count > 2 ? (size_t)atol(arguments[2]) : 40u << 20);
   }
