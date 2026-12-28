@@ -8,7 +8,12 @@ void gx_efb_send_pokes(void) {}
 void stage_add(int s, uint64_t t) {}
 void stage_note(int kind) {}
 const Title *title = &(Title){0};
-void poll_interrupts(void) {}
+int gx_fifo_defers_interrupts;  // title.c
+static int polls_run;
+void poll_interrupts(void) { polls_run++; }
+#ifndef _WIN32
+int interrupt_budget = 100;
+#endif
 void interrupts_turned_on(void) {}
 void stage_frame(float g) {}
 static uint8_t regs[0x10000];

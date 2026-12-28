@@ -23,8 +23,10 @@ static const char *dlerror(void) {
 #include "title.h"
 
 const Title *title;
+int gx_fifo_defers_interrupts;  // Read by gx_fifo.c.
 int title_counts_work;
 #define CHARGES_SYMBOL "wii_recomp_title_charges"  // In a library whose code counts its cycles (emit.py).
+#define DEFER_SYMBOL "wii_recomp_title_defers_interrupts"  // Interrupts wait for the next check (gx_fifo.c).
 #define FLAT_SYMBOL "wii_recomp_title_flat"  // In a library whose code uses the flat window (guest_memory.h).
 
 uint64_t title_check(const uint8_t *data, unsigned long length) {
@@ -60,6 +62,7 @@ void title_load(const char *path) {
   title = open_library(path, &library);
   title_counts_work = dlsym(library, CHARGES_SYMBOL) != 0;
   guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
+  gx_fifo_defers_interrupts = dlsym(library, DEFER_SYMBOL) != 0;
   fprintf(stderr, "title %08x-%08x: %d native functions%s%s\n", title->title_high, title->title_low, title->function_count,
           title_counts_work ? ", which count their work" : "", guest_flat ? ", flat memory window" : "");
 }

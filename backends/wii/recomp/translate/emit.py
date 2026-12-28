@@ -650,8 +650,8 @@ _ANY_INDEX = re.compile(r"cpu\.r\[")
 _WRITE = re.compile(r"\br_(\d+)\s*(?:[-+*/|&^]|<<|>>)?=(?!=)")
 _CALL = re.compile(r"\b([A-Za-z_]\w*)\(")
 _STATEMENT_CALL = re.compile(r"(?:(?<=[;{}] )|(?<=\) )|(?<=\n))([A-Za-z_]\w*)\(((?:[^()]|\([^()]*\))*)\);")
-_UNROLL_LOAD = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) cpu\.r\[i\] = (rd32s?)\(e\); \}")
-_UNROLL_STORE = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) (wr32s?)\(e, cpu\.r\[i\]\); \}")
+_UNROLL_LOAD = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) cpu\.r\[i\] = (rd32[su]?)\(e\); \}")
+_UNROLL_STORE = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) (wr32[su]?)\(e, cpu\.r\[i\]\); \}")
 _POLL = re.compile(r"\bPOLL\(\);")
 _POLL_COUNTED = re.compile(r"\bPOLL_COUNTED\((\d+)\);")
 
@@ -710,6 +710,10 @@ def localize(text):
 # that reaches a function another way (an argument, memory) isn't seen, and its accesses
 # fault: still correct, and counted (WII_RECOMP_CPU_LOG's mmio, WII_RECOMP_MMIO_LOG).
 FLAT_MEMORY = False
+# A title whose code keeps registers in locals, or reaches hardware by fault, wants the console
+# to leave interrupts to its next check instead of running them inside a store (gx_fifo.c).
+DEFER_MARK = ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_defers_interrupts = 1;\n")
 FLAT_MARK = ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_flat = 1;\n")
 _FLAT_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64)s?\(")
@@ -1002,7 +1006,8 @@ def title_description(program_bytes, title, values, function_count, module_count
             "extern uint32_t title_counts[];\n"
             "extern const Module *const title_modules[];\n"
             "extern const TitleFunction title_apploader[];\n"
-            + (CHARGED_MARK if CHARGED else "") + (FLAT_MARK if FLAT_MEMORY and not CHARGED else "") +
+            + (CHARGED_MARK if CHARGED else "") + (FLAT_MARK if FLAT_MEMORY and not CHARGED else "")
+            + (DEFER_MARK if (FLAT_MEMORY or REGISTERS_AS_LOCALS) and not CHARGED else "") +
             "__attribute__((visibility(\"default\"))) const Title wii_recomp_title = {\n"
             f"  TITLE_INTERFACE, 0x{fnv1a64(program_bytes[:program_length(program_bytes)]):016x}ull, 0x{high:08x}u, 0x{low:08x}u, {ios},\n"
             f"  0x{values.get('calibration_flag', 0):x}u,\n"

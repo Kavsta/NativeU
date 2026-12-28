@@ -361,6 +361,10 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
     pass_on(signal, info, context);
     return;
   }
+  if (guest_flat && at - base >= GUEST_FLAT_WINDOW) {  // Past the window's end (an access across 0xffffffff): a crash, not a watched page.
+    pass_on(signal, info, context);
+    return;
+  }
   uint64_t physical = guest_flat ? (at - base) & (GUEST_QUARTER - 1) : at - base;
   if (watch_fault(physical)) return;
   if (guest_flat && at - base < GUEST_FLAT_WINDOW && ((uint32_t)physical & 0x38000000u) == 0x08000000u) {

@@ -4,6 +4,9 @@
 // arm64 forms translated code uses. arm64 only.
 #include <stdio.h>
 #include <string.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "cpu.h"
 #include "memory_watch.h"
@@ -145,5 +148,19 @@ int main(void) {
   CHECK_EQ(guest_mmio_apply(0x38001507u, r, base + 0xcc008004u), 0);  // Not the access that faulted.
 
   printf(failures ? "" : "ok\n");
+  // An access across the window's end crashes, even with page 0 watched (it once opened that
+  // page and faulted again forever). Run in a child, with an alarm for the old hang.
+  watch_set_resolver(fill_held);
+  CHECK_EQ(watch_hold(0x80000000u, 0x1000u), 1);
+  fflush(stdout);
+  pid_t child = fork();
+  if (child == 0) {
+    alarm(5);
+    (void)rd32u(0xfffffffeu);
+    _exit(0);
+  }
+  int status = 0;
+  waitpid(child, &status, 0);
+  CHECK_EQ(WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS), 1);
   return failures != 0;
 }

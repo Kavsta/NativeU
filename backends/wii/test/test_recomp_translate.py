@@ -216,6 +216,28 @@ class FlatMemory(unittest.TestCase):
         # lwz r3,0x3000(0); blr
         self.assertIn("rd32((uint32_t)(12288))", self.text([0x80603000, 0x4e800020]))
 
+    def test_stmw_and_lmw_still_go_to_locals(self):
+        # stmw r30,8(r1); lmw r30,8(r1); blr
+        saved = emit_module.REGISTERS_AS_LOCALS
+        emit_module.REGISTERS_AS_LOCALS = True
+        try:
+            text = emit_module.localize(self.text([0xbfc10008, 0xbbc10008, 0x4e800020]))
+        finally:
+            emit_module.REGISTERS_AS_LOCALS = saved
+        self.assertIn("wr32u(", text)
+        self.assertNotIn("cpu.r[i]", text)
+        self.assertIn("r_31", text)
+
+    def test_the_title_says_it_defers_interrupts(self):
+        for flat, locals_, charged, marked in ((0, 0, 0, False), (1, 0, 0, True), (0, 1, 0, True), (1, 1, 1, False)):
+            saved = emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED
+            emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = bool(flat), bool(locals_), bool(charged)
+            try:
+                text = emit_module.title_description(b"\0" * 0x100, (0x00010000, 0x52534b45, 0x38), {}, 1, 0, (0, 0, 0))
+            finally:
+                emit_module.FLAT_MEMORY, emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = saved
+            self.assertEqual("wii_recomp_title_defers_interrupts" in text, marked, (flat, locals_, charged))
+
     def test_off_by_default_and_for_charged_titles(self):
         words = [0x80a60000, 0x4e800020]
         self.assertIn("rd32(", self.text(words, flat=False))
