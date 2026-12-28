@@ -10783,6 +10783,16 @@ private:
             // unmatched line keeps this kernel on the GPU path (logged once).
             if (so_cpu_mode_ != 0 && k.error.empty()) {
                 k.cpu = socpu::compile(k.program.glsl);
+                // nusoport: a gather must address the image so_fill_uniforms / gpu_uniforms build
+                // (c[256], refs, then fbK); any mismatch keeps the kernel on the GPU path.
+                if (k.cpu.ok() && !k.cpu.gathers.empty()) {
+                    const uint32_t fv = latte_fetch_block_vectors(k.program.fetch_blocks.size());
+                    const size_t refw = k.program.uniform_blocks.empty() ? 4u : k.program.uniform_blocks.size() * 4u;
+                    for (const auto& g : k.cpu.gathers)
+                        if (g.block >= k.program.fetch_blocks.size() || g.vectors != fv ||
+                            g.base != 1024u + refw + size_t{g.block} * fv * 4u)
+                            k.cpu.error = "gather layout differs from the uniform image";
+                }
                 if (k.cpu.ok()) {
                     ++so_cpu_stats_.kernels_ok;
                 } else {
@@ -11351,8 +11361,9 @@ private:
             uni[w] = value;
         }
         // nusoport NWIIU_SO_GATHER: a Gather reads its whole fbK range per vertex; fill each
-        // range once (same words, zero past the block's size, as the loop above). Any
-        // mismatch -> image size 0, so run() refuses the job and it takes the GPU path.
+        // range once (same words, zero past the block's size, as the loop above). A failed
+        // read -> image size 0: run() refuses and the caller takes the legacy path (full
+        // gpu_uniforms image). The gather layout itself is checked when the kernel is made.
         if (!cpu.gathers.empty() &&
             !socpu::fill_gathers(cpu, ref_words, fv, image_words, uni, [&](uint32_t k, std::span<uint32_t> out) {
                 if (k >= fbs.size()) return false;
