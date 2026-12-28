@@ -19,7 +19,8 @@ sys.path.insert(0, str(HERE.parent / "recomp/translate"))
 
 from decode import (EXTENDED_4, EXTENDED_4_QUANTIZED, EXTENDED_4_SHORT, EXTENDED_19, EXTENDED_31, EXTENDED_59, EXTENDED_63,
                     EXTENDED_63_SHORT, PRIMARY, name_of)
-from emit import emit, emit_function, function_name
+import emit as emit_module
+from emit import emit, emit_function, function_name, localize
 
 RUNTIME = HERE.parent / "recomp/runtime"
 # The same meaning as the game's own build. Only the optimization differs, to compile quickly.
@@ -546,9 +547,9 @@ def generate_programs():
         ordered = sorted(words)
         code += [f"void {function_name(a)}(void);" for a in sorted(all_starts)]
         for address, body in bodies.items():
-            code.append(emit_function(program, address, body, all_starts)[0])
+            code.append(localize(emit_function(program, address, body, all_starts)[0]))
         # The same first function again, with the others reachable only through dispatch.
-        alone = emit_function(program, start, bodies[start], {start})[0]
+        alone = localize(emit_function(program, start, bodies[start], {start})[0])
         code.append(alone.replace(function_name(start), f"alone_{index}"))
         code.append(f"static const uint32_t words_{index}[] = {{{', '.join(f'0x{words[a]:08x}u' for a in ordered)}}};")
         table = ", ".join(f"{{0x{a:x}u, {function_name(a)}}}" for a in sorted(all_starts))
@@ -558,7 +559,8 @@ def generate_programs():
 
 
 def generate_source(cases, with_programs=True, translate=emit):
-    parts = ['#include "differential.h"']
+    parts = ['#include "differential.h"'] + ([emit_module.SAVING_POLL.replace("title_counts[i]++; ", "")]
+                                               if emit_module.REGISTERS_AS_LOCALS else [])
     rows, missing = [], []
     for index, (name, word, base, index_register, flags) in enumerate(cases):
         text = translate(0x80001000, word, name)
@@ -626,6 +628,31 @@ class Differential(unittest.TestCase):
         summary = summary_of(output)
         self.assertGreater(summary["programs"], 80)
         self.assertEqual(summary["bad_programs"], 0, output[-1500:])
+
+    def test_registers_as_locals_agree_with_the_interpreter(self):
+        """Every instruction, each as a function of its own with its registers in locals, and
+        the programs (calls, dispatch, tail jumps, recursion) the same way."""
+        emit_module.REGISTERS_AS_LOCALS = emit_module.FOLD_CACHE_LOOPS = True  # Folded loops write r += n * ctr.
+        self.addCleanup(setattr, emit_module, "REGISTERS_AS_LOCALS", False)
+        self.addCleanup(setattr, emit_module, "FOLD_CACHE_LOOPS", False)
+        localized = []
+
+        def translate(address, word, name):
+            text = emit(address, word, name)
+            if text is None:
+                return None
+            function = localize(f"void case(void) {{ POLL(); {text} }}")
+            localized.append("uint32_t r_" in function)
+            return function[function.index("{") + 1:function.rindex("}")]
+
+        output, missing = run_differential(generate_cases(), self.temporary.name, translate=translate, states=60)
+        self.assertEqual(missing, [])
+        summary = summary_of(output)
+        problems = [line for line in output.splitlines() if not line.startswith("SUMMARY")]
+        self.assertEqual(problems[:40], [], output[-1000:])
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_forms"] + summary["bad_programs"], 0)
+        self.assertGreater(sum(localized), 1000)  # Most instructions really ran from locals.
 
     def test_a_wrong_translation_is_caught(self):
         wrong = {"add": lambda text: text.replace("+", "-", 1), "lwz": lambda text: text.replace("rd32", "rd16"),

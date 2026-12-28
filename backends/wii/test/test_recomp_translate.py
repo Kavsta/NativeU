@@ -130,6 +130,54 @@ class CacheLoops(unittest.TestCase):
         self.assertNotIn("* cpu.ctr", self.text(words))
 
 
+class RegistersAsLocals(unittest.TestCase):
+    """--registers-as-locals: emit_module.localize on function texts."""
+
+    def localize(self, text, charged=False):
+        saved = emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED
+        emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = True, charged
+        try:
+            return emit_module.localize(text)
+        finally:
+            emit_module.REGISTERS_AS_LOCALS, emit_module.CHARGED = saved
+
+    def test_a_register_only_added_to_is_written_back(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[3] += (uint32_t)(32) * cpu.ctr;\n if (1) { return; }\n}")
+        self.assertIn("uint32_t r_3 = cpu.r[3];", text)
+        self.assertIn("{ cpu.r[3] = r_3; return; }", text)
+
+    def test_calls_write_back_and_read_again(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[4] = cpu.r[3];\n if (1) { cpu.lr = 8u; f_2(); }\n"
+                             "cpu.r[5] = cpu.r[4];\n__attribute__((musttail)) return f_3();\n}")
+        self.assertIn("{ cpu.r[4] = r_4; cpu.r[5] = r_5; f_2(); r_3 = cpu.r[3]; r_4 = cpu.r[4]; r_5 = cpu.r[5]; }", text)
+        self.assertIn("cpu.r[4] = r_4; cpu.r[5] = r_5; __attribute__((musttail)) return f_3();", text)
+        self.assertIn("POLL_SAVING(cpu.r[4] = r_4; cpu.r[5] = r_5; , r_3 = cpu.r[3]; r_4 = cpu.r[4]; r_5 = cpu.r[5]; );", text)
+
+    def test_counted_checks_keep_their_count(self):
+        text = self.localize("void f_1(void) { POLL_COUNTED(7);\ncpu.r[3] = 1;\n}")
+        self.assertIn("POLL_COUNTED_SAVING(7, cpu.r[3] = r_3; , r_3 = cpu.r[3]; );", text)
+
+    def test_load_and_store_multiple_are_unrolled(self):
+        text = self.localize("void f_1(void) { POLL();\n{ uint32_t e = (cpu.r[1] + 8); for (int i = 29; i < 32; i++, e += 4) wr32s(e, cpu.r[i]); }\n"
+                             "{ uint32_t e = (cpu.r[1] + 8); for (int i = 30; i < 32; i++, e += 4) cpu.r[i] = rd32s(e); }\n}")
+        self.assertIn("wr32s(e + 0, r_29); wr32s(e + 4, r_30); wr32s(e + 8, r_31);", text)
+        self.assertIn("r_30 = rd32s(e + 0); r_31 = rd32s(e + 4);", text)
+
+    def test_left_as_it_was_where_unsafe(self):
+        cases = {
+            "an index known only at run time": "void f_1(void) { POLL();\n{ uint32_t r = 3; cpu.r[r] = 0; }\n}",
+            "a call inside an expression": "void f_1(void) { POLL();\ncpu.r[3] = other(cpu.r[4]);\n}",
+            "a declaration of a call": "void f_1(void) { POLL();\n{ extern void idle_wait(void); idle_wait(); }\ncpu.r[3] = 0;\n}",
+            "a replaced function": "void f_1(void) { /* OSSomething */ cpu.r[3] = 0; }",
+        }
+        for reason, text in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(self.localize(text), text)
+        plain = "void f_1(void) { POLL();\ncpu.r[3] = 0;\n}"
+        self.assertEqual(self.localize(plain, charged=True), plain)
+        self.assertEqual(emit_module.localize(plain), plain)  # Off by default.
+
+
 class ReplacedCheck(unittest.TestCase):
     def test_merged_address_fails_loudly(self):
         with self.assertRaises(SystemExit) as caught:
