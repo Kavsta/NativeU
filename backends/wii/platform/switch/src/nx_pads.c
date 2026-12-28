@@ -6,6 +6,7 @@
 // TODO(switch): six-axis motion (hidGetSixAxisSensorStates) into pad_pointer_update and
 // input_motion/input_gyro, for games that tilt or point; rumble (hidSendVibrationValues);
 // players 2-4.
+#include <stdlib.h>
 #include <string.h>
 
 #include <switch.h>
@@ -54,8 +55,27 @@ int pads_command(const char *line) {
   return 0;  // TODO(switch): virtual pads for scripted routes (pads.c's "pad ..." lines).
 }
 
+// NX_WII_INPUT: a scripted route (nx_wii_input_due), for rig and hardware runs nobody plays.
+static uint64_t start_tick;
+static double script_done;
+
+static void run_script_command(const char *command, void *user) {
+  (void)user;
+  nx_wii_log("input: %s%s", command, input_run_command(command) ? "" : " (not known)");
+}
+
+static void run_script(void) {
+  const char *script = getenv("NX_WII_INPUT");
+  if (!script) return;
+  if (!start_tick) start_tick = armGetSystemTick();
+  double now = (double)(armGetSystemTick() - start_tick) / (double)armGetSystemTickFreq();
+  nx_wii_input_due(script, script_done, now, run_script_command, 0);
+  script_done = now;
+}
+
 void pads_poll(void) {
   if (!started) return;
+  run_script();
   padUpdate(&pad);
   if (!padIsConnected(&pad)) return;
   int player = 0;

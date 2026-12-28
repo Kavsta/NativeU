@@ -307,6 +307,35 @@ static void uploads(void) {
   CHECK(to[12] == 0xee && to[63] == 0xee && to[76] == 0xee);
 }
 
+// The scripted route: one-shots, repeats, windows, junk.
+static char script_log[512];
+static void script_note(const char *command, void *user) {
+  (void)user;
+  strncat(script_log, command, sizeof script_log - strlen(script_log) - 2);
+  strcat(script_log, "|");
+}
+static int script_run(const char *script, double before, double now) {
+  script_log[0] = 0;
+  return nx_wii_input_due(script, before, now, script_note, 0);
+}
+static void scripts(void) {
+  const char *s = "20+1.5:press two;95:press a;100: hold b";
+  CHECK(script_run(s, 0, 19.9) == 0);
+  CHECK(script_run(s, 19.9, 20.0) == 1 && !strcmp(script_log, "press two|"));  // The first firing is at the start.
+  CHECK(script_run(s, 20.0, 21.4) == 0);
+  CHECK(script_run(s, 21.4, 21.5) == 1);
+  CHECK(script_run(s, 21.5, 21.5) == 0);  // No time passed.
+  CHECK(script_run(s, 93.6, 95.0) == 2 && !strcmp(script_log, "press two|press a|"));  // 20 + 50 * 1.5 = 95 too.
+  CHECK(script_run(s, 99.9, 100.0) == 1 && !strcmp(script_log, "hold b|"));  // Leading spaces go.
+  CHECK(script_run(s, 95.0, 96.0) == 0);  // The next repeat is 96.5; 95 itself is not in (95, 96].
+  CHECK(script_run(s, 95.0, 96.5) == 1 && !strcmp(script_log, "press two|"));
+  CHECK(script_run("5:press a", 0, 4.99) == 0 && script_run("5:press a", 5.0, 9) == 0 && script_run("5:press a", 4.99, 5.0) == 1);
+  CHECK(script_run("x:press a;5:;:press b;-1:press a;3+0:press a;3+-1:press a", 0, 100) == 0);
+  CHECK(script_run("1:press a;;2:press b;", 0, 10) == 2 && !strcmp(script_log, "press a|press b|"));
+  CHECK(script_run(0, 0, 10) == 0);
+  CHECK(script_run("0:press a", 0, 1) == 0 && script_run("0:press a", -1, 0) == 1);
+}
+
 // The nxremote agent's launch words and the run folder name.
 static void launch(void) {
   NxWiiLaunch l;
@@ -340,6 +369,7 @@ int main(int argc, char **argv) {
   picking();
   launch();
   uploads();
+  scripts();
   printf("prefix %08x\n", deko_fnv32(DEKO_PREFIX));
   printf("key-v %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, "void main() {}\n"));
   printf("key-f %016llx\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, "void main() {}\n"));

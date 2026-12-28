@@ -82,3 +82,38 @@ int nx_wii_run_folder(char *out, size_t size, const char *runs, const char *name
   int length = snprintf(out, size, "%s/%s-%lld", runs, name, unix_time);
   return length > 0 && (size_t)length < size;
 }
+
+// A scripted route for unattended runs (NX_WII_INPUT): "seconds:command" entries split by ';', where
+// seconds may be "start+every" to repeat, e.g. "20+1.5:press two;95:press a". Calls `run` with each
+// command whose time falls in (before, now]; seconds count from the pads' start. Returns how many ran.
+int nx_wii_input_due(const char *script, double before, double now, void (*run)(const char *command, void *user), void *user) {
+  int ran = 0;
+  if (!script || now <= before) return 0;
+  while (*script) {
+    const char *end = strchr(script, ';');
+    size_t length = end ? (size_t)(end - script) : strlen(script);
+    char entry[96];
+    if (length < sizeof entry) {
+      memcpy(entry, script, length);
+      entry[length] = 0;
+      char *colon = strchr(entry, ':');
+      double start = 0, every = 0;
+      int fields = colon ? sscanf(entry, "%lf+%lf", &start, &every) : 0;
+      if (colon && fields >= 1 && start >= 0 && colon[1]) {
+        const char *command = colon + 1;
+        while (*command == ' ') command++;
+        if (fields == 2 && every > 0) {
+          // Firings at start + k * every: is there one in (before, now]?
+          double k = before < start ? 0 : (double)(long long)((before - start) / every) + 1;
+          double at = start + k * every;
+          if (at > before && at <= now && *command) run(command, user), ran++;
+        } else if (fields == 1 && start > before && start <= now && *command) {
+          run(command, user), ran++;
+        }
+      }
+    }
+    if (!end) break;
+    script = end + 1;
+  }
+  return ran;
+}
