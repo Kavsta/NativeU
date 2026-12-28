@@ -65,9 +65,13 @@ class Runtime(unittest.TestCase):
         self.assertEqual(on.returncode, 0, on.stdout + on.stderr)
         lines = on.stderr.splitlines()
         self.assertEqual(len(lines), 2, on.stderr)
-        self.assertEqual(lines[0], "cpu game -1.000 commands -1.000 frames 30")
-        game = float(re.match(r"cpu game (\S+) commands -1.000 frames 30$", lines[1]).group(1))
+        self.assertEqual(lines[0], "cpu game -1.000 commands -1.000 frames 30 mmio 0")
+        game = float(re.match(r"cpu game (\S+) commands -1.000 frames 30 mmio 0$", lines[1]).group(1))
         self.assertGreater(game, 0.1)  # The loop's time, spread over 30 frames.
+
+    @unittest.skipUnless(os.uname().machine in ("arm64", "aarch64"), "the flat window is arm64 only")
+    def test_flat_guest_memory_window(self):
+        self.build_and_run([HERE / "c/test_guest_memory_flat.c", RUNTIME / "guest_memory.c", RUNTIME / "memory_watch.c"])
 
     def test_copy_encoding_and_efb_values(self):
         self.build_and_run([HERE / "c/test_encode.c", RUNTIME / "gx_encode.c"])

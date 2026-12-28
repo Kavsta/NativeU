@@ -18,6 +18,9 @@
 
 #include "cpu_log.h"
 
+// guest_memory.c's count of hardware accesses by fault, where it's linked; none otherwise.
+__attribute__((weak)) unsigned long guest_mmio_faults(void) { return 0; }
+
 static int wanted = -1;
 static pthread_t threads[CPU_LOG_ROLES];
 static int known[CPU_LOG_ROLES];
@@ -69,5 +72,10 @@ void cpu_log_second(unsigned frames) {
     per_frame[role] = last_seconds[role] > 0 ? cpu_log_ms_per_frame(last_seconds[role], now, frames) : -1;
     last_seconds[role] = now;
   }
-  fprintf(stderr, "cpu game %.3f commands %.3f frames %u\n", per_frame[CPU_LOG_GAME], per_frame[CPU_LOG_COMMANDS], frames);
+  // Hardware accesses done by the flat window's fault handler, this second (0 otherwise).
+  static unsigned long mmio_before;
+  unsigned long mmio = guest_mmio_faults();
+  fprintf(stderr, "cpu game %.3f commands %.3f frames %u mmio %lu\n", per_frame[CPU_LOG_GAME], per_frame[CPU_LOG_COMMANDS], frames,
+          mmio - mmio_before);
+  mmio_before = mmio;
 }

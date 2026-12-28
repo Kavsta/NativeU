@@ -2,7 +2,7 @@
 """Translate each function of a Wii program into C.
 
 Usage: recomp/translate/emit.py extracted/sys/main.dol recomp/build/generated [--all-code] [--fifo-breakpoints] [--virtual-bluetooth] [--scale N[/D]]
-                                [--profile FILE] [--discovered FILE]... [--fold-cache-loops] [--registers-as-locals]
+                                [--profile FILE] [--discovered FILE]... [--fold-cache-loops] [--registers-as-locals] [--flat-memory]
 
 --all-code also translates code that nothing visibly points at, which games with C++
 method tables built at run time need. --fifo-breakpoints makes the graphics chip honour
@@ -19,7 +19,7 @@ discovered.txt, where the console's interpreter ran code the translator missed, 
 function start. --fold-cache-loops writes loops that only walk a range with cache
 instructions (DCFlushRange and its kin) as their result (see FOLD_CACHE_LOOPS).
 --registers-as-locals keeps each function's general registers in C locals (see
-REGISTERS_AS_LOCALS).
+REGISTERS_AS_LOCALS). --flat-memory reaches memory through the flat window (see FLAT_MEMORY).
 """
 import multiprocessing
 import os
@@ -634,7 +634,8 @@ REGISTERS_AS_LOCALS = False
 # Helpers from cpu.h (and the C library) that never touch the general registers in `cpu`.
 LOCAL_SAFE_CALLS = {
     "rd8", "rd16", "rd32", "rd64", "rd8s", "rd16s", "rd32s", "rd64s", "wr8", "wr16", "wr32", "wr64",
-    "wr8s", "wr16s", "wr32s", "wr64s", "cr_bit", "cr_set", "cr_compare", "cr_compare_unsigned", "cr_float",
+    "wr8s", "wr16s", "wr32s", "wr64s", "rd8u", "rd16u", "rd32u", "rd64u", "wr8u", "wr16u", "wr32u", "wr64u",
+    "ps_load_inline_u", "ps_store_inline_u", "cr_bit", "cr_set", "cr_compare", "cr_compare_unsigned", "cr_float",
     "double_to_single", "single_to_double", "double_to_single_flushed", "rotl", "mask", "as_float", "float_bits",
     "as_double", "double_bits", "ps_load_inline", "ps_store_inline", "add_carry", "add_overflow",
     "add_carry_overflow", "multiply_overflow", "divide_signed", "divide_signed_overflow", "divide_unsigned_overflow",
@@ -699,6 +700,64 @@ def localize(text):
     return f"{head}{{ {declare}{body}{save}{end}{after}"  # And on falling off the end.
 
 
+# --flat-memory: guest accesses use the flat window (guest_memory.h): no mask, no hardware
+# check, the hardware by fault. Except where the base or index register may be holding a
+# hardware address, as a game's graphics code does when it writes the write-gather pipe
+# (lis rX,0xcc01; stw/stfs/psq_st to -0x8000(rX)): a fault per command word would cost far
+# more than the check. Which registers may: those a function loads with a hardware address
+# (addis with the upper half in the hardware block) and anything computed from them,
+# collected over the whole function without regard to order (so never too few). A pointer
+# that reaches a function another way (an argument, memory) isn't seen, and its accesses
+# fault: still correct, and counted (WII_RECOMP_CPU_LOG's mmio, WII_RECOMP_MMIO_LOG).
+FLAT_MEMORY = False
+FLAT_MARK = ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+             "__attribute__((visibility(\"default\"))) const int wii_recomp_title_flat = 1;\n")
+_FLAT_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64)s?\(")
+_LOADS_AND_STORES = re.compile(r"\b(?:rd|wr)(?:8|16|32|64)s?\(|\bps_(?:load|store)_inline\(")
+
+
+def is_hardware_upper(immediate):
+    return ((immediate << 16) & 0x38000000) == 0x08000000
+
+
+def hardware_registers(program, body):
+    """The general registers that may hold a hardware address somewhere in this function."""
+    tainted = set()
+    words = [program.word(a) for a in sorted(body)]
+    for word in words:
+        if name_of(word) in ("addis", "oris") and is_hardware_upper(word & 0xffff):
+            tainted.add(rt(word) if name_of(word) == "addis" else ra(word))
+    changed = True
+    while changed:
+        changed = False
+        for word in words:
+            name = name_of(word)
+            if not name or name.startswith(("l", "st", "ps", "psq", "dcb", "icb", "b", "m", "f", "c")):
+                continue  # Memory, branches, moves to and from special registers, floats, compares.
+            if name in ("addi", "addis"):  # A zero rA is the number zero, not r0.
+                sources, targets = ({ra(word)} if ra(word) else set()), (rt(word),)
+            else:
+                sources, targets = {rt(word), ra(word), rb(word)}, (rt(word), ra(word))
+            if sources & tainted:
+                for register in targets:
+                    if register not in tainted:
+                        tainted.add(register)
+                        changed = True
+    return tainted
+
+
+def flat_access(text, word, name, tainted):
+    """An instruction's C with flat accesses, unless a register it addresses with may hold a
+    hardware address, or it addresses from zero (a fixed address) (see FLAT_MEMORY)."""
+    if not FLAT_MEMORY or CHARGED or not _LOADS_AND_STORES.search(text):
+        return text
+    indexed_form = name.endswith(("x", "x.")) or name in ("dcbz", "dcbz_l")  # rB is a register only in these.
+    if ra(word) == 0 or ({ra(word), rb(word)} if indexed_form else {ra(word)}) & tainted:
+        return text
+    text = _FLAT_ACCESS.sub(lambda m: f"{m.group(1)}{m.group(2)}u(", text)
+    return text.replace("ps_load_inline(", "ps_load_inline_u(").replace("ps_store_inline(", "ps_store_inline_u(")
+
+
 def write_if_changed(path, text):
     """Keeps file times, so only changed parts are compiled again."""
     if not path.exists() or path.read_text() != text:
@@ -742,6 +801,7 @@ def emit_function(program, start, body, starts):
             labels.add(following)
 
     unknown = Counter()
+    tainted = hardware_registers(program, body) if FLAT_MEMORY and not CHARGED else set()
     folded, folded_ends = set(), set()  # The second and third lines of a folded cache loop, written with the first.
     for position, address in enumerate(ordered):
         word = program.word(address)
@@ -809,7 +869,7 @@ def emit_function(program, start, body, starts):
                 unknown[name] += 1
                 lines.append(f'unimplemented(0x{address:x}u, "{name}");')
             else:
-                lines.append(text)
+                lines.append(flat_access(text, word, name, tainted))
 
         ended = word in (0x4e800020, 0x4e800420, 0x4c000064) or (name == "b" and not word & 1)
         if not ended and next_listed != following and following not in body:
@@ -942,7 +1002,7 @@ def title_description(program_bytes, title, values, function_count, module_count
             "extern uint32_t title_counts[];\n"
             "extern const Module *const title_modules[];\n"
             "extern const TitleFunction title_apploader[];\n"
-            + (CHARGED_MARK if CHARGED else "") +
+            + (CHARGED_MARK if CHARGED else "") + (FLAT_MARK if FLAT_MEMORY and not CHARGED else "") +
             "__attribute__((visibility(\"default\"))) const Title wii_recomp_title = {\n"
             f"  TITLE_INTERFACE, 0x{fnv1a64(program_bytes[:program_length(program_bytes)]):016x}ull, 0x{high:08x}u, 0x{low:08x}u, {ios},\n"
             f"  0x{values.get('calibration_flag', 0):x}u,\n"
@@ -1305,6 +1365,8 @@ def main():
     global CHARGED, FOLD_CACHE_LOOPS, REGISTERS_AS_LOCALS
     FOLD_CACHE_LOOPS = "--fold-cache-loops" in sys.argv
     REGISTERS_AS_LOCALS = "--registers-as-locals" in sys.argv
+    global FLAT_MEMORY
+    FLAT_MEMORY = "--flat-memory" in sys.argv
     gamecube = discs.is_gamecube_folder(dol.parent.parent)
     CHARGED = gamecube
     replaced, idle_loops, values = resolve(program, functions, entries, gamecube=gamecube)

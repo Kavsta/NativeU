@@ -25,6 +25,7 @@ static const char *dlerror(void) {
 const Title *title;
 int title_counts_work;
 #define CHARGES_SYMBOL "wii_recomp_title_charges"  // In a library whose code counts its cycles (emit.py).
+#define FLAT_SYMBOL "wii_recomp_title_flat"  // In a library whose code uses the flat window (guest_memory.h).
 
 uint64_t title_check(const uint8_t *data, unsigned long length) {
   uint64_t value = 0xcbf29ce484222325ull;
@@ -58,8 +59,9 @@ void title_load(const char *path) {
   void *library;
   title = open_library(path, &library);
   title_counts_work = dlsym(library, CHARGES_SYMBOL) != 0;
-  fprintf(stderr, "title %08x-%08x: %d native functions%s\n", title->title_high, title->title_low, title->function_count,
-          title_counts_work ? ", which count their work" : "");
+  guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
+  fprintf(stderr, "title %08x-%08x: %d native functions%s%s\n", title->title_high, title->title_low, title->function_count,
+          title_counts_work ? ", which count their work" : "", guest_flat ? ", flat memory window" : "");
 }
 
 void title_verify_program(const uint8_t *data, unsigned long length) {

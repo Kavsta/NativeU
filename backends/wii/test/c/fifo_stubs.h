@@ -42,3 +42,4 @@ void stage_sample_thread(int graphics) {}
 void gx_record_frame_shown(void) {}
 void gx_record_list_enter(void) {}
 void gx_record_list_leave(void) {}
+void cpu_log_thread(int role) { (void)role; }  // cpu_log.c

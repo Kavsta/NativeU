@@ -40,8 +40,13 @@ static int watchable(uint32_t address, uint32_t bytes, uint32_t *first, uint32_t
   return is_memory(*first) && is_memory(*last) && (*first < MEM1_SIZE) == (*last < MEM1_SIZE);
 }
 
+int guest_flat;  // guest_memory.h
+
+// At every quarter of the window that maps the page: one, or four in the flat window.
 static void protect(uint32_t first_page, uint32_t pages, int prot) {
-  mprotect(GUEST_BASE + ((uintptr_t)first_page << page_shift), (size_t)pages << page_shift, prot);
+  for (uint64_t quarter = 0; quarter < (guest_flat ? 4u : 1u); quarter++) {
+    mprotect(GUEST_BASE + quarter * GUEST_QUARTER + ((uintptr_t)first_page << page_shift), (size_t)pages << page_shift, prot);
+  }
 }
 
 // Called with the lock held, for a page that is being or may be written.

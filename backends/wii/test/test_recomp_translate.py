@@ -182,6 +182,47 @@ class RegistersAsLocals(unittest.TestCase):
         self.assertEqual(emit_module.localize(plain), plain)  # Off by default.
 
 
+class FlatMemory(unittest.TestCase):
+    """--flat-memory: flat accesses, except through registers that may hold a hardware address."""
+
+    START = 0x80100000
+
+    def text(self, words, flat=True, charged=False):
+        class Words:
+            word = staticmethod(dict(zip(range(self.START, self.START + 4 * len(words), 4), words)).__getitem__)
+
+        saved = emit_module.FLAT_MEMORY, emit_module.CHARGED
+        emit_module.FLAT_MEMORY, emit_module.CHARGED = flat, charged
+        try:
+            return emit_function(Words, self.START, set(range(self.START, self.START + 4 * len(words), 4)), {self.START})[0]
+        finally:
+            emit_module.FLAT_MEMORY, emit_module.CHARGED = saved
+
+    def test_the_pipe_keeps_its_check_and_memory_goes_flat(self):
+        # lis r4,0xcc01; stw r3,-0x8000(r4); lwz r5,0(r6); stw r5,8(r1); blr
+        text = self.text([0x3c80cc01, 0x9064_8000, 0x80a60000, 0x90a10008, 0x4e800020])
+        self.assertIn("wr32((cpu.r[4] + -32768), cpu.r[3]);", text)
+        self.assertIn("cpu.r[5] = rd32u((cpu.r[6] + 0));", text)
+        self.assertIn("wr32u((cpu.r[1] + 8), cpu.r[5]);", text)  # The stack's own form too.
+
+    def test_a_copy_of_a_hardware_address_keeps_its_check(self):
+        # lis r4,0xcc01; mr r5,r4; addi r5,r5,-0x8000; stfs f1,0(r5); psq_st f1,0(r5),0,0; psq_st f1,0(r6),0,0; blr
+        text = self.text([0x3c80cc01, 0x7c852378, 0x38a58000, 0xd0250000, 0xf0250000, 0xf0260000, 0x4e800020])
+        self.assertIn("wr32((cpu.r[5] + 0), double_to_single(cpu.f[1]));", text)
+        self.assertIn("{ uint32_t e = cpu.r[5] + 0; ps_store_inline(e, 0, 0, 1); }", text)
+        self.assertIn("{ uint32_t e = cpu.r[6] + 0; ps_store_inline_u(e, 0, 0, 1); }", text)
+
+    def test_a_fixed_address_keeps_its_check(self):
+        # lwz r3,0x3000(0); blr
+        self.assertIn("rd32((uint32_t)(12288))", self.text([0x80603000, 0x4e800020]))
+
+    def test_off_by_default_and_for_charged_titles(self):
+        words = [0x80a60000, 0x4e800020]
+        self.assertIn("rd32(", self.text(words, flat=False))
+        self.assertIn("rd32(", self.text(words, charged=True))
+        self.assertIn("rd32u(", self.text(words))
+
+
 class ReplacedCheck(unittest.TestCase):
     def test_merged_address_fails_loudly(self):
         with self.assertRaises(SystemExit) as caught:

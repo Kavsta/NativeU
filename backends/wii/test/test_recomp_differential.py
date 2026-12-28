@@ -5,6 +5,7 @@ failure repeats. Instruction words are made up here. Nothing comes from a disc.
 
 Run this file directly to see every disagreement, not only whether there are any.
 """
+import platform
 import random
 import re
 import shutil
@@ -582,14 +583,14 @@ def generate_source(cases, with_programs=True, translate=emit):
     return "\n".join(parts) + "\n", missing
 
 
-def run_differential(cases, folder, with_programs=True, translate=emit, states=STATES):
+def run_differential(cases, folder, with_programs=True, translate=emit, states=STATES, flags=()):
     """Returns (output of the C driver, names emit.py couldn't translate)."""
     source, missing = generate_source(cases, with_programs, translate)
     generated = Path(folder) / "cases.c"
     generated.write_text(source)
     program = Path(folder) / "differential"
     subprocess.run(["clang", str(generated), str(HERE / "c/differential.c"), str(RUNTIME / "interp.c"), str(RUNTIME / "quantized.c"),
-                    str(RUNTIME / "guest_memory.c"), str(RUNTIME / "memory_watch.c"), *FLAGS, "-lm", "-o", str(program)], check=True, capture_output=True, text=True)
+                    str(RUNTIME / "guest_memory.c"), str(RUNTIME / "memory_watch.c"), *FLAGS, *flags, "-lm", "-o", str(program)], check=True, capture_output=True, text=True)
     result = subprocess.run([str(program), str(states)], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise RuntimeError(f"the driver failed ({result.returncode}): {result.stdout[-2000:]}{result.stderr[-2000:]}")
@@ -653,6 +654,34 @@ class Differential(unittest.TestCase):
         self.assertGreater(summary["programs"], 80)
         self.assertEqual(summary["bad_forms"] + summary["bad_programs"], 0)
         self.assertGreater(sum(localized), 1000)  # Most instructions really ran from locals.
+
+    @unittest.skipUnless(platform.machine() in ("arm64", "aarch64"), "the flat window is arm64 only")
+    def test_the_whole_stack_agrees_with_the_interpreter(self):
+        """Flat memory window + registers as locals + folded cache loops: every instruction and
+        every program, against the interpreter on the checked window."""
+        for name in ("FLAT_MEMORY", "REGISTERS_AS_LOCALS", "FOLD_CACHE_LOOPS"):
+            setattr(emit_module, name, True)
+            self.addCleanup(setattr, emit_module, name, False)
+        flat = []
+
+        def translate(address, word, name):
+            text = emit(address, word, name)
+            if text is None:
+                return None
+            text = emit_module.flat_access(text, word, name, set())
+            flat.append(bool(re.search(r"\b(rd|wr)\d+u\(|_inline_u\(", text)))
+            function = localize(f"void case(void) {{ POLL(); {text} }}")
+            return function[function.index("{") + 1:function.rindex("}")]
+
+        output, missing = run_differential(generate_cases(), self.temporary.name, translate=translate, states=60,
+                                           flags=["-DDIFFERENTIAL_FLAT"])
+        self.assertEqual(missing, [])
+        summary = summary_of(output)
+        problems = [line for line in output.splitlines() if not line.startswith("SUMMARY")]
+        self.assertEqual(problems[:40], [], output[-1000:])
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_forms"] + summary["bad_programs"], 0)
+        self.assertGreater(sum(flat), 300)  # Loads and stores really went through the flat window.
 
     def test_a_wrong_translation_is_caught(self):
         wrong = {"add": lambda text: text.replace("+", "-", 1), "lwz": lambda text: text.replace("rd32", "rd16"),
