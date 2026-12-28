@@ -15,6 +15,9 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
 
 #include "cpu_log.h"
 
@@ -23,6 +26,9 @@ __attribute__((weak)) unsigned long guest_mmio_faults(void) { return 0; }
 
 static int wanted = -1;
 static pthread_t threads[CPU_LOG_ROLES];
+#ifdef __SWITCH__
+static Handle handles[CPU_LOG_ROLES];  // Horizon counts a thread's time by its kernel handle.
+#endif
 static int known[CPU_LOG_ROLES];
 static double last_seconds[CPU_LOG_ROLES];
 
@@ -37,6 +43,9 @@ int cpu_log_wanted(void) {
 void cpu_log_thread(int role) {
   if (role < 0 || role >= CPU_LOG_ROLES || !cpu_log_wanted()) return;
   threads[role] = pthread_self();
+#ifdef __SWITCH__
+  handles[role] = threadGetCurHandle();
+#endif
   known[role] = 1;
 }
 
@@ -54,8 +63,12 @@ static double thread_seconds(int role) {
   struct timespec used;
   if (pthread_getcpuclockid(threads[role], &clock) || clock_gettime(clock, &used)) return -1;
   return (double)used.tv_sec + used.tv_nsec / 1e9;
+#elif defined(__SWITCH__)
+  u64 ticks = 0;  // On every core (sub-id -1), in system ticks (19.2 MHz).
+  if (R_FAILED(svcGetInfo(&ticks, InfoType_ThreadTickCount, handles[role], UINT64_MAX))) return -1;
+  return (double)ticks / (double)armGetSystemTickFreq();
 #else
-  return -1;  // Horizon and Windows: not yet.
+  return -1;  // Windows: not yet.
 #endif
 }
 
