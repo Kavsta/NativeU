@@ -128,7 +128,8 @@ def interface_check(runtime):
 
 # Extra compiler flags for the title's code and its link, from WII_RECOMP_TITLE_FLAGS: how a
 # profile-guided build is made. -fprofile-instr-generate gives a title that counts where its
-# time goes (the counts are written when the console powers off, to LLVM_PROFILE_FILE);
+# time goes (the console's power-off uses _exit, so run it with LLVM_PROFILE_FILE=<name>%c.profraw,
+# continuous mode, where the counts live in the file as they change);
 # -fprofile-instr-use=<merged .profdata> builds the title laid out and inlined by them.
 # Unset, the build file is as before.
 def title_flags():
