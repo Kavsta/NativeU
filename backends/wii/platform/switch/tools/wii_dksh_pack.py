@@ -94,6 +94,7 @@ def main(argv=None) -> int:
     parser.add_argument("--uam", default=shutil.which("uam") or
                         os.path.join(os.environ.get("DEVKITPRO", "/opt/devkitpro"), "tools/bin/uam"))
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
+    parser.add_argument("--strict", action="store_true", help="fail when any text fails (default: pack the rest, warn)")
     args = parser.parse_args(argv)
     texts = sorted({p for folder in args.folders for p in Path(folder).glob("*.glsl")
                     if p.name.count(".") == 2 and p.name.split(".")[1] in STAGES})
@@ -110,7 +111,7 @@ def main(argv=None) -> int:
     data = pack(entries)
     Path(args.out).write_bytes(data)
     print(f"{len(entries)} shaders ({len(failed)} failed) -> {args.out}, {len(data)} bytes")
-    return 1 if failed else 0
+    return 1 if failed and (args.strict or not entries) else 0
 
 
 if __name__ == "__main__":

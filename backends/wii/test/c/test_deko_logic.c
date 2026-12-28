@@ -238,7 +238,7 @@ static void mappings(void) {
   CHECK(d.wrapMode[0] == DkWrapMode_MirroredRepeat && d.wrapMode[1] == DkWrapMode_Repeat && d.wrapMode[2] == DkWrapMode_ClampToEdge);
   s.mip_mode = GX_MIP_NONE;
   deko_sampler(&s, &d);
-  CHECK(d.mipFilter == DkMipFilter_None);
+  CHECK(d.mipFilter == DkMipFilter_None && d.lodClampMax == 0.25f && d.lodClampMin == 0.5f);
 }
 
 static void rectangles(void) {

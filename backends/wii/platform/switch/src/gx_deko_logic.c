@@ -170,7 +170,9 @@ void deko_sampler(const GxSampling *s, DkSampler *sampler) {
   sampler->wrapMode[1] = wraps[s->wrap_t <= GX_WRAP_MIRROR ? s->wrap_t : GX_WRAP_CLAMP];
   sampler->wrapMode[2] = DkWrapMode_ClampToEdge;
   sampler->lodClampMin = (float)s->min_level / 16.0f;
-  sampler->lodClampMax = (float)s->max_level / 16.0f;
+  // Without smaller versions the level may still rise a little, so shrinking and growing stay
+  // apart (gx_vulkan_pipeline.c's NO_MIPMAP_MAX_LOD, Vulkan's own recipe).
+  sampler->lodClampMax = s->mip_mode == GX_MIP_NONE ? 0.25f : (float)s->max_level / 16.0f;
   sampler->maxAnisotropy = (float)(1 << (s->anisotropy & 3));
 }
 

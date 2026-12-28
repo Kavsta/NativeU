@@ -45,7 +45,7 @@
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
-  VERTEX_RING = 8 << 20, CONSTANT_RING = 4 << 20, STAGING_RING = 16 << 20,
+  MIN_VERTEX_RING = 8 << 20, CONSTANT_RING = 4 << 20, STAGING_RING = 16 << 20, MOST_WRITTEN = 16,
   COMMAND_BYTES = 1 << 20, CODE_BYTES = 4 << 20, CHUNK_BYTES = 32 << 20, MOST_CHUNKS = 24,
   READ_BYTES = 24 << 20, READ_SLOTS = 16,
   IMAGE_DESCRIPTORS = 8192, SAMPLER_DESCRIPTORS = 1024, DESCRIPTOR_BYTES = 32,
@@ -102,6 +102,8 @@ static Slot slots[SLOTS];
 static Slot *slot;
 static uint64_t frame = 1, completed;
 static int started, front_cw;
+// Holds the largest draw (MAX_VERTICES vertices), set at start.
+static uint32_t VERTEX_RING = MIN_VERTEX_RING;
 
 static struct { DkMemBlock block; DekoHeap *heap; } chunks[MOST_CHUNKS];
 static int chunk_count;
@@ -138,7 +140,10 @@ static int maps_dirty = 1, targets_dirty = 1;
 static DkVtxAttribState attributes[MOST_LOCATIONS];
 static int attribute_count;
 // Barriers owed: after transfers before the next draw, descriptors written, and 3D work since a transfer.
-static int transfer_pending, descriptors_written, drawn_since_transfer = 1;
+static int transfer_pending, descriptors_written, drawn_since_transfer = 1, shaders_loaded;
+// Images written by transfers since the last barrier: a transfer touching one waits for it first.
+static DkGpuAddr written[MOST_WRITTEN];
+static int written_count;
 
 static struct {
   uint64_t presents, draws, skipped, missing_stages, uploads, upload_bytes, copies, reads, waits, flushes;
@@ -166,7 +171,12 @@ static DkMemBlock block_make(uint32_t bytes, uint32_t flags) {
   DkMemBlockMaker maker;
   dkMemBlockMakerDefaults(&maker, device, (bytes + DK_MEMBLOCK_ALIGNMENT - 1) & ~(uint32_t)(DK_MEMBLOCK_ALIGNMENT - 1));
   maker.flags = flags;
-  return dkMemBlockCreate(&maker);
+  DkMemBlock block = dkMemBlockCreate(&maker);
+  if (!block) {
+    nx_wii_log("graphics: stop: no memory for a block of %u bytes", bytes);
+    abort();
+  }
+  return block;
 }
 
 static void add_command_memory(void *user, DkCmdBuf buffer, size_t at_least) {
@@ -324,22 +334,48 @@ static void flush_wait(void) {
   counts.flushes++;
   submit();
   dkQueueWaitIdle(queue);
+  written_count = 0;
   completed = frame;  // Whatever was retired so far is no longer read.
   release_finished();
   slot_rings_reset();
   bind_basics();
 }
 
-static void transfer_begin(void) {
-  if (drawn_since_transfer) dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+static int was_written(const DkImage *image) {
+  if (!image) return 0;
+  if (written_count > MOST_WRITTEN) return 1;  // Lost count: any might be.
+  DkGpuAddr at = dkImageGetGpuAddr(image);
+  for (int i = 0; i < written_count; i++) {
+    if (written[i] == at) return 1;
+  }
+  return 0;
+}
+
+// A transfer reading `from` and writing `to` (either may be 0): it waits for the 3D work before it,
+// and for an earlier transfer that wrote either image (a copy then its read back, an upload then a blit).
+static void transfer_begin(const DkImage *from, const DkImage *to) {
+  if (drawn_since_transfer || was_written(from) || was_written(to)) {
+    dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image);
+    written_count = 0;
+  }
   drawn_since_transfer = 0;
 }
-static void transfer_end(void) { transfer_pending = 1; }
+static void transfer_end(const DkImage *to) {
+  transfer_pending = 1;
+  if (!to) return;
+  if (written_count < MOST_WRITTEN) written[written_count++] = dkImageGetGpuAddr(to);
+  else written_count = MOST_WRITTEN + 1;
+}
 
 static void before_3d(void) {
   if (transfer_pending) {
     dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_L2Cache);
     transfer_pending = 0;
+    written_count = 0;
+  }
+  if (shaders_loaded) {  // deko3d invalidates the shader caches only at a queue flush.
+    dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Shader);
+    shaders_loaded = 0;
   }
   if (descriptors_written) {
     dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Descriptors);
@@ -418,6 +454,8 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   cmd_maker.cbAddMem = add_command_memory;
   cmd = dkCmdBufCreate(&cmd_maker);
 
+  uint64_t largest = (uint64_t)MAX_VERTICES * bytes;
+  if (largest > VERTEX_RING) VERTEX_RING = (uint32_t)((largest + 0xffff) & ~(uint64_t)0xffff);
   for (int i = 0; i < SLOTS; i++) {
     slots[i].data = block_make(VERTEX_RING + CONSTANT_RING + STAGING_RING, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
     slots[i].command = block_make(COMMAND_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
@@ -488,7 +526,9 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   frame_begin();
   viewport_wanted = (DkViewport){0, 0, (float)efb_width, (float)efb_height, 0, 1};
   scissor_wanted = (DkScissor){0, 0, efb_width, efb_height};
-  nx_wii_log("graphics: deko3d, picture %ux%u, %d vertex attributes, %zu bytes a vertex", efb_width, efb_height, given_count, bytes);
+  nx_wii_log("graphics: deko3d, picture %ux%u (scale %d/%d: the shader pack must be built at this scale, NX_WII_SCALE), "
+             "%d vertex attributes, %zu bytes a vertex, vertex ring %u bytes", efb_width, efb_height, gx_scale_numerator,
+             gx_scale_denominator, given_count, bytes, VERTEX_RING);
 }
 
 static GxStage stage_compile(int kind, const char *text) {
@@ -508,7 +548,9 @@ static GxStage stage_compile(int kind, const char *text) {
     dkShaderMakerDefaults(&maker, code_block, at);
     dkShaderInitialize(&stage->shader, &maker);
     stage->ok = dkShaderIsValid(&stage->shader);
-    if (stage->ok) code_used = at + size;
+    if (stage->ok) code_used = at + size, shaders_loaded = 1;
+  } else if (dksh) {
+    nx_wii_log("graphics: shader code memory full (%u bytes): %016llx not loaded", code_used, (unsigned long long)key);
   }
   if (!stage->ok) {
     counts.missing_stages++;
@@ -582,15 +624,16 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
   texture_drop_image(texture);
   texture->depth = 0;
   texture->channels = (GxChannels){GX_CHANNEL_RED, GX_CHANNEL_GREEN, GX_CHANNEL_BLUE, GX_CHANNEL_ALPHA};
-  if (!image_alloc(&texture->image, width, height, levels, DkImageFormat_RGBA8_Unorm, 0)) {
+  if (!image_alloc(&texture->image, width, height, levels, DkImageFormat_RGBA8_Unorm, DkImageFlags_Usage2DEngine)) {
     texture->image.chunk = -1;
+    if (texture->descriptor) retire(-1, 0, 0, texture->descriptor), texture->descriptor = 0;
     return;
   }
   texture->width = width, texture->height = height, texture->levels = levels;
   uint32_t offset = VERTEX_RING + CONSTANT_RING + at;
   memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, rgba, total);
   DkGpuAddr from_gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
-  transfer_begin();
+  transfer_begin(0, &texture->image.image);
   for (uint32_t level = 0; level < levels; level++) {
     uint32_t w = width >> level ? width >> level : 1, h = height >> level ? height >> level : 1;
     DkImageView view;
@@ -601,7 +644,7 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
     dkCmdBufCopyBufferToImage(cmd, &from, &view, &rect, 0);
     from_gpu += (size_t)w * h * 4;
   }
-  transfer_end();
+  transfer_end(&texture->image.image);
   describe(texture);
   counts.uploads++, counts.upload_bytes += total;
 }
@@ -637,6 +680,10 @@ static void texture_bind(int map, GxTexture *texture, const GxSampling *sampling
 static void vertices_send(const void *vertices, int count) {
   if (!started || count <= 0) return;
   uint32_t bytes = (uint32_t)((size_t)count * vertex_bytes), stride = (uint32_t)vertex_bytes;
+  if (bytes > VERTEX_RING) {  // More than MAX_VERTICES: gx_draw.c never sends that many.
+    counts.no_memory++;
+    return;
+  }
   uint32_t at = (slot->vertices.used + stride - 1) / stride * stride;
   if (at + bytes > VERTEX_RING) {
     flush_wait();
@@ -767,6 +814,7 @@ static int copy_target(GxTexture *to, int width, int height, int depth, GxChanne
     if (!image_alloc(&to->image, (uint32_t)width, (uint32_t)height, 1, depth ? DkImageFormat_ZF32 : DkImageFormat_RGBA8_Unorm,
                      DkImageFlags_Usage2DEngine)) {
       to->image.chunk = -1;
+      if (to->descriptor) retire(-1, 0, 0, to->descriptor), to->descriptor = 0;
       return 0;
     }
     to->width = (uint32_t)width, to->height = (uint32_t)height, to->levels = 1, to->depth = depth;
@@ -782,13 +830,13 @@ static int copy_target(GxTexture *to, int width, int height, int depth, GxChanne
 static void blit_from_picture(GxTexture *to, const GxRectangle *from, int width, int height, int depth, int smooth) {
   DkScissor area;
   if (!deko_scaled_rect(from, gx_scale_numerator, gx_scale_denominator, efb_width, efb_height, &area)) return;
-  transfer_begin();
+  transfer_begin(depth ? &efb_depth : &efb_color, &to->image.image);
   DkImageView source, target;
   dkImageViewDefaults(&source, depth ? &efb_depth : &efb_color);
   dkImageViewDefaults(&target, &to->image.image);
   DkImageRect source_rect = {area.x, area.y, 0, area.width, area.height, 1}, target_rect = {0, 0, 0, (uint32_t)width, (uint32_t)height, 1};
   dkCmdBufBlitImage(cmd, &source, &source_rect, &target, &target_rect, smooth && !depth ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
-  transfer_end();
+  transfer_end(&to->image.image);
   counts.copies++;
 }
 
@@ -829,13 +877,13 @@ static unsigned read_start(DkImage *image, const DkImageRect *rect, int pick, in
   reads[i].at = at, reads[i].bytes = bytes;
   reads[i].width = (int)rect->width, reads[i].height = (int)rect->height;
   reads[i].pick = pick, reads[i].area_width = area_width, reads[i].area_height = area_height;
-  transfer_begin();
+  transfer_begin(image, 0);
   DkImageView view;
   dkImageViewDefaults(&view, image);
   DkCopyBuf to = {dkMemBlockGetGpuAddr(read_block) + at, rect->width * 4, rect->width * 4 * rect->height};
   dkCmdBufCopyImageToBuffer(cmd, &view, rect, &to, 0);
   dkCmdBufBarrier(cmd, DkBarrier_Full, DkInvalidateFlags_L2Cache);
-  transfer_end();
+  transfer_end(0);
   submit();
   dkQueueSignalFence(queue, &reads[i].fence, true);
   dkQueueFlush(queue);
@@ -919,7 +967,7 @@ static void present(const GxRectangle *from) {
   counts.presents++;
   shot_if_wanted(from);
   int image = dkQueueAcquireImage(queue, swapchain);
-  transfer_begin();
+  transfer_begin(&efb_color, 0);
   DkImageView source, target;
   dkImageViewDefaults(&source, &efb_color);
   dkImageViewDefaults(&target, &swap_images[image]);
@@ -929,7 +977,7 @@ static void present(const GxRectangle *from) {
     DkImageRect picture = {area.x, area.y, 0, area.width, area.height, 1};
     dkCmdBufBlitImage(cmd, &source, &picture, &target, &screen, DkBlitFlag_FilterLinear, 0);
   }
-  transfer_end();
+  transfer_end(0);
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
   dkQueuePresentImage(queue, swapchain, image);

@@ -111,8 +111,10 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
     set(TOOLS ${CMAKE_CURRENT_SOURCE_DIR}/tools)
     set(_texts ${CMAKE_CURRENT_BINARY_DIR}/shader-texts)
     set(_folders ${_texts})
+    set(_dumped)
     if(NX_WII_SHADER_TEXTS)
         list(APPEND _folders ${NX_WII_SHADER_TEXTS})
+        file(GLOB _dumped CONFIGURE_DEPENDS ${NX_WII_SHADER_TEXTS}/*.glsl)  # New dumps rebuild the pack.
     endif()
     set(_steps COMMAND ${CMAKE_COMMAND} -E rm -rf ${_texts} COMMAND ${CMAKE_COMMAND} -E make_directory ${_texts})
     if(NX_WII_RECIPES)
@@ -124,7 +126,7 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_steps}
         COMMAND ${Python3_EXECUTABLE} ${TOOLS}/wii_dksh_pack.py ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_folders}
                 --uam ${DEVKITPRO}/tools/bin/uam
-        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${NX_WII_RECIPES}
+        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${NX_WII_RECIPES} ${_dumped}
         COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()
