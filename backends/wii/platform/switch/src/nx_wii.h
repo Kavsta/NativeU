@@ -26,6 +26,8 @@ int nx_wii_input_due(const char *script, double before, double now, void (*run)(
 // 32 kHz stereo to 48 kHz: `in_frames` (even) in, in_frames * 3 / 2 out; `last` carries the frame before.
 typedef struct { int core, buffers; } NxAudioPlan;  // core -1: the default placement.
 void nx_wii_audio_plan(const char *core, const char *buffers, uint64_t core_mask, NxAudioPlan *plan);
+int nx_wii_gx_core(const char *asked, uint64_t core_mask, int game_core, int *asked_ok);
+const char *nx_wii_pipe_fast_word(const char *gx_thread, const char *pipe_fast);
 void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);
 int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.
 uint64_t nx_glsl_key(int kind, const char *text);    // A shader text's key (FNV-1a 64, salted by stage).

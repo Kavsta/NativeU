@@ -120,9 +120,19 @@ int main(int count, char **arguments) {
   int read = nx_wii_load_env(env_file);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();
+  // NX_WII_GX_THREAD=1: the graphics commands on a core of their own (src/nx_gx_thread.c), with the
+  // pipe's fast path unless NX_WII_PIPE_FAST=0; NX_WII_PIPE_FAST=1 alone takes the fast path only.
+  const char *pipe_fast = nx_wii_pipe_fast_word(getenv("NX_WII_GX_THREAD"), getenv("NX_WII_PIPE_FAST"));
+  if (pipe_fast) setenv("WII_RECOMP_PIPE_FAST", pipe_fast, 1);
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   nx_census_begin();
   nx_census_thread("main");
+  {
+    const char *t = getenv("NX_WII_GX_THREAD"), *c = getenv("NX_WII_GX_CORE"), *f = getenv("WII_RECOMP_PIPE_FAST");
+    nx_wii_log("switch: graphics commands %s (NX_WII_GX_THREAD=%s, NX_WII_GX_CORE=%s), pipe fast path %s",
+               t && !strcmp(t, "1") ? "on their own thread" : "on the game's thread", t ? t : "", c ? c : "",
+               f && !strcmp(f, "1") ? "on" : "off");
+  }
   const char *disc = getenv("NX_WII_DISC");
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),

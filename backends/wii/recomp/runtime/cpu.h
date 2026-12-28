@@ -75,6 +75,26 @@ void locked_cache_transfer(void);
 // Writing WPAR resets the CPU's write-gather pipe, dropping bytes it hadn't sent, as
 // Dolphin's GPFifo does (gx_fifo.c). GXBeginDisplayList relies on it.
 void graphics_pipe_reset(void);
+// The pipe's burst being filled (gx_fifo.c). With WII_RECOMP_PIPE_INLINE (the Switch build) a
+// store to the pipe that doesn't finish a burst is appended here inline, without hw_write;
+// gx_fifo.c turns that on (`on`) only for WII_RECOMP_PIPE_FAST=1, and the store that fills
+// the burst, or any while EFB pokes wait, still goes the whole way.
+typedef struct { uint8_t bytes[32]; uint32_t used; int on; } GxPipe;
+extern GxPipe gx_pipe;
+#ifdef WII_RECOMP_PIPE_INLINE
+extern int gx_efb_pokes_waiting;
+static inline int pipe_append(uint32_t a, uint32_t v, int n) {
+  if (a - 0xcc008000u >= 0x1000u || !gx_pipe.on || gx_pipe.used + (uint32_t)n >= 32u || gx_efb_pokes_waiting) return 0;
+  uint8_t *at = gx_pipe.bytes + gx_pipe.used;
+  if (n == 4) { uint32_t s = __builtin_bswap32(v); memcpy(at, &s, 4); }
+  else if (n == 2) { uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(at, &s, 2); }
+  else at[0] = (uint8_t)v;
+  gx_pipe.used += (uint32_t)n;
+  return 1;
+}
+#else
+static inline int pipe_append(uint32_t a, uint32_t v, int n) { (void)a; (void)v; (void)n; return 0; }
+#endif
 #define POLL() do { if (--interrupt_budget < 0) poll_interrupts(); } while (0)
 
 // Memory is one window at a fixed address (guest_memory.h). An access costs a mask, one
@@ -109,7 +129,10 @@ static inline uint8_t *host(uint32_t address) {
   }
 #define GUEST_STORE(bits, swap)                                 \
   static inline void wr##bits(uint32_t a, uint32_t v) {         \
-    if (__builtin_expect(is_hardware(a), 0)) { hw_write(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8); return; } \
+    if (__builtin_expect(is_hardware(a), 0)) {                 \
+      if (!pipe_append(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8)) hw_write(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8); \
+      return;                                                   \
+    }                                                           \
     uint##bits##_t s = swap((uint##bits##_t)v);                 \
     memcpy(flat(a), &s, bits / 8);                              \
   }                                                             \

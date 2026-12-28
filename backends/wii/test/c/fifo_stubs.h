@@ -16,11 +16,14 @@ int interrupt_budget = 100;
 #endif
 void interrupts_turned_on(void) {}
 void stage_frame(float g) {}
+unsigned hw_registers_written;  // hardware.c
 static uint8_t regs[0x10000];
 uint32_t hw_peek(uint32_t a, int n) { uint32_t v = 0; for (int i = 0; i < n; i++) v = v << 8 | regs[(a + i) & 0xffff]; return v; }
 void hw_poke(uint32_t a, uint32_t v, int n) { for (int i = n - 1; i >= 0; i--, v >>= 8) regs[(a + i) & 0xffff] = (uint8_t)v; }
 uint32_t hw_read(uint32_t a, int n) { return 0; }
+#ifndef FIFO_STUBS_OWN_HW_WRITE
 void hw_write(uint32_t a, uint32_t v, int n) {}
+#endif
 uint64_t time_base(void) { return 0; }
 void gx_load_palette(void) {}
 void debug_unsupported(const char *i, const char *w, uint32_t v) {}
@@ -42,7 +45,9 @@ int gx_read_list_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c;
 uint64_t watch_range(uint32_t a, uint32_t b) { return 0; }
 int gx_lists_kept(void) { return 0; }
 int gx_recording;
+#ifndef FIFO_STUBS_OWN_RECORD
 void gx_record_command(const uint8_t *b, uint32_t c) {}
+#endif
 void stage_sample_thread(int graphics) {}
 void gx_record_frame_shown(void) {}
 void gx_record_list_enter(void) {}

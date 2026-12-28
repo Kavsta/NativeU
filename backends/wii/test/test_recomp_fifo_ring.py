@@ -1,0 +1,103 @@
+"""The commands ring that isn't mapped twice (the Switch's) and the pipe's fast path, through the
+real gx_fifo.c on synthetic commands (test/c/test_fifo_ring.c), and the FIFO tests in every mode."""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).parent
+RUNTIME = HERE.parent / "recomp/runtime"
+FLAGS = ["-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", "-lm"]
+MODES = {
+    "thread, mapped twice": {},
+    "thread, mapped twice, fast": {"WII_RECOMP_PIPE_FAST": "1"},
+    "inline": {"WII_RECOMP_GX_INLINE": "1"},
+    "inline, fast": {"WII_RECOMP_GX_INLINE": "1", "WII_RECOMP_PIPE_FAST": "1"},
+    "thread, plain ring": {"WII_RECOMP_GX_RING": "copy"},
+    "thread, plain ring, fast": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1"},
+}
+
+
+def environment(extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WII_RECOMP_")}
+    env.update(extra)
+    return env
+
+
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class FifoRing(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.folder = Path(self.temporary.name)
+
+    def build(self, source, *flags, name="program"):
+        program = self.folder / name
+        subprocess.run(["clang", str(source), *flags, *FLAGS, "-o", str(program)], check=True, capture_output=True, text=True)
+        return program
+
+    def run_program(self, program, *arguments, env=None, timeout=120):
+        result = subprocess.run([str(program), *arguments], capture_output=True, text=True, timeout=timeout,
+                                env=environment(env or {}))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+        return result.stdout
+
+    def test_a_plain_ring_reads_commands_across_its_end_whole(self):
+        out = self.run_program(self.build(HERE / "c/test_fifo_ring.c"), "ring")
+        self.assertIn("ring: 1000000 commands", out)
+
+    def test_every_mode_reads_the_same_and_leaves_the_same_fifo(self):
+        for inline_appends in (False, True):
+            program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))
+            results = {}
+            for mode, env in MODES.items():
+                with self.subTest(mode=mode, inline_appends=inline_appends):
+                    out = self.run_program(program, "pipe", str(24 << 20), env=env)
+                    modes = re.search(r"modes: threaded (\d), plain ring (\d), fast (\d); bursts (\d+) fast (\d+); "
+                                      r"stores (\d+) through hw_write (\d+)", out)
+                    threaded, plain, fast, bursts, fast_bursts, stores, calls = map(int, modes.groups())
+                    self.assertEqual(threaded, 0 if "inline" in mode else 1)
+                    self.assertEqual(plain, 1 if "plain" in mode else 0)
+                    self.assertEqual(fast, 1 if "fast" in mode else 0)
+                    if fast:
+                        self.assertGreater(fast_bursts, bursts * 9 // 10)  # Nearly every burst takes the fast path,
+                        if inline_appends:
+                            self.assertLess(calls, stores // 3)  # and most stores never reach hw_write.
+                        else:
+                            self.assertEqual(calls, stores)
+                    else:
+                        self.assertEqual(fast_bursts, 0)
+                        self.assertEqual(calls, stores)
+                    results[mode] = re.search(r"pipe: .*", out).group(0)
+            self.assertEqual(len(set(results.values())), 1, results)
+
+    def test_the_fifo_tests_in_every_mode(self):
+        sources = {"test_fifo.c": [], "test_fifo_reset.c": [], "test_fifo_rare.c": []}
+        for source in sources:
+            program = self.build(HERE / "c" / source, name=source)
+            for mode, env in MODES.items():
+                with self.subTest(source=source, mode=mode):
+                    self.run_program(program, env=env)
+
+    @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "TSan on macOS or Linux")
+    def test_the_plain_ring_under_thread_sanitizer(self):
+        program = self.folder / "tsan"
+        built = subprocess.run(["clang", str(HERE / "c/test_fifo_ring.c"), "-fsanitize=thread", "-g", "-DWII_RECOMP_PIPE_INLINE",
+                                *FLAGS, "-o", str(program)], capture_output=True, text=True)
+        if built.returncode:
+            self.skipTest("no thread sanitizer: " + built.stderr[-300:])
+        for mode in ("thread, plain ring", "thread, plain ring, fast"):
+            env = dict(MODES[mode], TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1")
+            result = subprocess.run([str(program), "pipe", str(6 << 20)], capture_output=True, text=True, timeout=300,
+                                    env=environment(env))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr[-4000:])
+            self.assertNotIn("ThreadSanitizer", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

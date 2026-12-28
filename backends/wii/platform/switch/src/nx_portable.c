@@ -187,3 +187,31 @@ int nx_census_format(const NxCensusTotals *totals, unsigned frames, double secon
   }
   return at < size ? at : size - 1;
 }
+
+// The commands thread's core (NX_WII_GX_CORE): one the process may use and the game's thread
+// isn't on. Asked for and allowed, it's that; otherwise 2, else the lowest other allowed core;
+// -1 when there is none (the thread then shares the game's core). `asked_ok` says whether the
+// word was taken as given (0 for an empty word too).
+int nx_wii_gx_core(const char *asked, uint64_t core_mask, int game_core, int *asked_ok) {
+  int ok = 0, core = -1;
+  if (asked && *asked) {
+    char *end;
+    long n = strtol(asked, &end, 10);
+    if (!*end && n >= 0 && n < 4 && (core_mask >> n & 1) && n != game_core) core = (int)n, ok = 1;
+  }
+  if (core < 0 && (core_mask >> 2 & 1) && game_core != 2) core = 2;
+  for (int n = 0; core < 0 && n < 4; n++) {
+    if ((core_mask >> n & 1) && n != game_core) core = n;
+  }
+  if (asked_ok) *asked_ok = ok;
+  return core;
+}
+
+// NX_WII_GX_THREAD=1 turns the commands thread on; the pipe's fast path (WII_RECOMP_PIPE_FAST)
+// follows it unless NX_WII_PIPE_FAST says otherwise. Returns the WII_RECOMP_PIPE_FAST value
+// to set, or 0 to leave it alone.
+const char *nx_wii_pipe_fast_word(const char *gx_thread, const char *pipe_fast) {
+  if (pipe_fast && *pipe_fast) return !strcmp(pipe_fast, "1") ? "1" : "0";
+  if (gx_thread && !strcmp(gx_thread, "1")) return "1";
+  return 0;
+}
