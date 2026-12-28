@@ -677,7 +677,7 @@ static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, 
       DkImageView view;
       dkImageViewDefaults(&view, &texture->image.image);
       view.mipLevelOffset = (uint8_t)level, view.mipLevelCount = 1;
-      DkCopyBuf from = {from_gpu, w * 4, h};
+      DkCopyBuf from = {from_gpu, w * 4, w * 4 * h};  // As s4b and the SWHD fork (surfaces.cpp) pass it.
       DkImageRect rect = {0, 0, 0, w, h, 1};
       dkCmdBufCopyBufferToImage(cmd, &from, &view, &rect, 0);
       from_gpu += (size_t)w * h * 4;
