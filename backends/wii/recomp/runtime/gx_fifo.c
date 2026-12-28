@@ -27,6 +27,7 @@
 
 #include "timeline.h"
 #include "cpu.h"
+#include "cpu_log.h"
 #include "debug.h"
 #include "title.h"
 #include "gx.h"
@@ -517,6 +518,7 @@ static void *commands_thread(void *unused) {
   (void)unused;
   on_commands_thread = 1;
   stage_sample_thread(1);
+  cpu_log_thread(CPU_LOG_COMMANDS);
 #ifdef __linux__
   prctl(PR_SET_TIMERSLACK, 1000);  // Short sleeps end when asked, not 50 microseconds later (the kernel's usual rounding).
 #endif
@@ -796,6 +798,11 @@ static void pump(void) {
 
 // The CPU's write pipe collects bytes and sends them in 32-byte bursts, so the write
 // position is always aligned. The game relies on that when it saves and restores it.
+// Set for a title whose code keeps registers in locals or reaches hardware by fault (title.c):
+// its stores can't run an interrupt, which would see stale registers or run inside the fault
+// handler, so the next check, at most a loop's turn away, takes it.
+extern int gx_fifo_defers_interrupts;
+
 static void send_burst(void) {
   uint32_t write = hw_peek(PI_FIFO_WRITE, 4) & PI_ADDRESS_MASK;
   uint32_t base = hw_peek(PI_FIFO_BASE, 4) & PI_ADDRESS_MASK;
@@ -808,7 +815,10 @@ static void send_burst(void) {
   hw_poke(PI_FIFO_WRITE, write >= limit && chip_follows_cpu() ? base : write, 4);
   pump();
   // Checks for interrupts come too rarely to stop a fast writer before it laps the chip.
-  if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) poll_interrupts();
+  if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
+    if (gx_fifo_defers_interrupts) interrupt_budget = 0;
+    else poll_interrupts();
+  }
 }
 
 static void feed_stream(uint32_t value, int bytes) {

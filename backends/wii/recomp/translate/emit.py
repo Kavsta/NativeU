@@ -2,7 +2,7 @@
 """Translate each function of a Wii program into C.
 
 Usage: recomp/translate/emit.py extracted/sys/main.dol recomp/build/generated [--all-code] [--fifo-breakpoints] [--virtual-bluetooth] [--scale N[/D]]
-                                [--profile FILE] [--discovered FILE]...
+                                [--profile FILE] [--discovered FILE]... [--fold-cache-loops] [--registers-as-locals] [--flat-memory]
 
 --all-code also translates code that nothing visibly points at, which games with C++
 method tables built at run time need. --fifo-breakpoints makes the graphics chip honour
@@ -16,7 +16,10 @@ cold*.c, compiled quickly, and count their runs so the next profile can promote 
 missing file means nothing has run yet: everything is quick and counts. Without --profile,
 everything is compiled for speed and nothing counts. --discovered adds each address in a
 discovered.txt, where the console's interpreter ran code the translator missed, as a
-function start.
+function start. --fold-cache-loops writes loops that only walk a range with cache
+instructions (DCFlushRange and its kin) as their result (see FOLD_CACHE_LOOPS).
+--registers-as-locals keeps each function's general registers in C locals (see
+REGISTERS_AS_LOCALS). --flat-memory reaches memory through the flat window (see FLAT_MEMORY).
 """
 import multiprocessing
 import os
@@ -592,6 +595,173 @@ def emit_field(address, word, name):
     return text.replace(found[0][0], found[0][1])
 
 
+# --fold-cache-loops: a counted loop that only walks a range with cache instructions,
+# `dcbf/dcbst/dcbi/icbi/dcbt/dcbtst rA,rB; addi rX,rX,n; bdnz` (DCFlushRange and its kin),
+# does nothing here but move rX and empty the count, as those instructions are no-ops. So
+# it's written as its result: rX += n * count, count = 0, one interrupt check. A count of
+# zero means 2^32 rounds, which moves rX by n * 2^32: not at all, as the multiply gives.
+FOLD_CACHE_LOOPS = False
+CACHE_WALK = {"dcbf", "dcbst", "dcbi", "icbi", "dcbt", "dcbtst"}
+
+
+def cache_loop(program, address, body, labels):
+    """The C for a folded cache-range loop starting at address, or None (see FOLD_CACHE_LOOPS)."""
+    if not FOLD_CACHE_LOOPS or CHARGED:
+        return None
+    step, back = address + 4, address + 8
+    if step not in body or back not in body or step in labels or back in labels:
+        return None
+    if name_of(program.word(address)) not in CACHE_WALK:
+        return None
+    add, branch = program.word(step), program.word(back)
+    if name_of(add) != "addi" or rt(add) != ra(add) or ra(add) == 0:
+        return None
+    if name_of(branch) != "bc" or branch & 3 or branch_target(back, branch) != (address, False):
+        return None
+    if condition(branch) != ("cpu.ctr--;", "cpu.ctr != 0"):
+        return None
+    return f"cpu.r[{ra(add)}] += (uint32_t)({s16(add)}) * cpu.ctr; cpu.ctr = 0; POLL();"
+
+
+# --registers-as-locals: a function keeps the guest's general registers it uses in C
+# locals, so the compiler holds them in host registers, rather than in the global `cpu`
+# that every guest store may overwrite as far as it knows (a store through a byte pointer
+# can alias anything). The locals are written back to `cpu` before anything that may read
+# or change it there: a call, dispatch, an interrupt check that fires, a return, a jump to
+# another function. They're read again after a call returns. Functions that index the
+# registers at run time (lswi and kin) and charged titles are written as before.
+REGISTERS_AS_LOCALS = False
+# Helpers from cpu.h (and the C library) that never touch the general registers in `cpu`.
+LOCAL_SAFE_CALLS = {
+    "rd8", "rd16", "rd32", "rd64", "rd8s", "rd16s", "rd32s", "rd64s", "wr8", "wr16", "wr32", "wr64",
+    "wr8s", "wr16s", "wr32s", "wr64s", "rd8u", "rd16u", "rd32u", "rd64u", "wr8u", "wr16u", "wr32u", "wr64u",
+    "ps_load_inline_u", "ps_store_inline_u", "cr_bit", "cr_set", "cr_compare", "cr_compare_unsigned", "cr_float",
+    "double_to_single", "single_to_double", "double_to_single_flushed", "rotl", "mask", "as_float", "float_bits",
+    "as_double", "double_bits", "ps_load_inline", "ps_store_inline", "add_carry", "add_overflow",
+    "add_carry_overflow", "multiply_overflow", "divide_signed", "divide_signed_overflow", "divide_unsigned_overflow",
+    "divide_overflows", "set_overflow", "float_to_int", "to_int", "fabs", "sqrt", "xer_get", "xer_set",
+    "guest_time_base", "guest_time_base_set", "decrementer_get", "fpscr_write", "fpscr_write_fields",
+    "fpscr_set_bit", "fpscr_as_double", "ps_load", "ps_store", "__builtin_clz", "__builtin_bswap16",
+    "__builtin_bswap32", "__builtin_expect", "if", "for", "while", "switch", "sizeof", "return",
+    "__attribute__", "musttail",
+}
+_LOCAL_INDEX = re.compile(r"cpu\.r\[(\d+)\]")
+_ANY_INDEX = re.compile(r"cpu\.r\[")
+_WRITE = re.compile(r"\br_(\d+)\s*(?:[-+*/|&^]|<<|>>)?=(?!=)")
+_CALL = re.compile(r"\b([A-Za-z_]\w*)\(")
+_STATEMENT_CALL = re.compile(r"(?:(?<=[;{}] )|(?<=\) )|(?<=\n))([A-Za-z_]\w*)\(((?:[^()]|\([^()]*\))*)\);")
+_UNROLL_LOAD = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) cpu\.r\[i\] = (rd32[su]?)\(e\); \}")
+_UNROLL_STORE = re.compile(r"\{ uint32_t e = (.*?); for \(int i = (\d+); i < 32; i\+\+, e \+= 4\) (wr32[su]?)\(e, cpu\.r\[i\]\); \}")
+_POLL = re.compile(r"\bPOLL\(\);")
+_POLL_COUNTED = re.compile(r"\bPOLL_COUNTED\((\d+)\);")
+
+
+def _unrolled(match, load):
+    first = int(match.group(2))
+    steps = [f"cpu.r[{n}] = {match.group(3)}(e + {4 * (n - first)});" if load else
+             f"{match.group(3)}(e + {4 * (n - first)}, cpu.r[{n}]);" for n in range(first, 32)]
+    return f"{{ uint32_t e = {match.group(1)}; {' '.join(steps)} }}"
+
+
+def localize(text):
+    """The function's text with its general registers in locals (see REGISTERS_AS_LOCALS),
+    or the text unchanged where that isn't safe to do."""
+    head, brace, rest = text.partition("{")
+    if not REGISTERS_AS_LOCALS or CHARGED or not brace or not rest.lstrip().startswith(("POLL();", "POLL_COUNTED(")):
+        return text
+    rest = _UNROLL_LOAD.sub(lambda m: _unrolled(m, True), rest)
+    rest = _UNROLL_STORE.sub(lambda m: _unrolled(m, False), rest)
+    used = sorted({int(n) for n in _LOCAL_INDEX.findall(rest)})
+    if len(_ANY_INDEX.findall(rest)) != len(_LOCAL_INDEX.findall(rest)) or not used:
+        return text
+    rest = _LOCAL_INDEX.sub(lambda m: f"r_{m.group(1)}", rest)
+    written = sorted({int(n) for n in _WRITE.findall(rest)})
+    save = "".join(f"cpu.r[{n}] = r_{n}; " for n in written)
+    load = "".join(f"r_{n} = cpu.r[{n}]; " for n in used)
+    unsafe = [name for name in _CALL.findall(rest) if name not in LOCAL_SAFE_CALLS and name not in ("POLL", "POLL_COUNTED")]
+    wrapped = 0
+
+    def wrap(match):
+        nonlocal wrapped
+        if match.group(1) in LOCAL_SAFE_CALLS or match.group(1) in ("POLL", "POLL_COUNTED"):
+            return match.group(0)
+        wrapped += 1
+        return f"{{ {save}{match.group(0)} {load}}}"
+    rest = _STATEMENT_CALL.sub(wrap, rest)
+    tails = rest.count("__attribute__((musttail)) return ")
+    rest = rest.replace("__attribute__((musttail)) return ", f"{save}__attribute__((musttail)) return ")
+    if wrapped + tails != len(unsafe):
+        return text  # A call somewhere other than a statement of its own: left as it was.
+    rest = re.sub(r"\breturn;", f"{{ {save}return; }}", rest)
+    rest = _POLL.sub(f"POLL_SAVING({save}, {load});", rest)
+    rest = _POLL_COUNTED.sub(lambda m: f"POLL_COUNTED_SAVING({m.group(1)}, {save}, {load});", rest)
+    declare = "uint32_t " + ", ".join(f"r_{n} = cpu.r[{n}]" for n in used) + ";"
+    body, end, after = rest.rpartition("}")
+    return f"{head}{{ {declare}{body}{save}{end}{after}"  # And on falling off the end.
+
+
+# --flat-memory: guest accesses use the flat window (guest_memory.h): no mask, no hardware
+# check, the hardware by fault. Except where the base or index register may be holding a
+# hardware address, as a game's graphics code does when it writes the write-gather pipe
+# (lis rX,0xcc01; stw/stfs/psq_st to -0x8000(rX)): a fault per command word would cost far
+# more than the check. Which registers may: those a function loads with a hardware address
+# (addis with the upper half in the hardware block) and anything computed from them,
+# collected over the whole function without regard to order (so never too few). A pointer
+# that reaches a function another way (an argument, memory) isn't seen, and its accesses
+# fault: still correct, and counted (WII_RECOMP_CPU_LOG's mmio, WII_RECOMP_MMIO_LOG).
+FLAT_MEMORY = False
+# A title whose code keeps registers in locals, or reaches hardware by fault, wants the console
+# to leave interrupts to its next check instead of running them inside a store (gx_fifo.c).
+DEFER_MARK = ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+              "__attribute__((visibility(\"default\"))) const int wii_recomp_title_defers_interrupts = 1;\n")
+FLAT_MARK = ("#ifdef _WIN32\n__declspec(dllexport)\n#endif\n"
+             "__attribute__((visibility(\"default\"))) const int wii_recomp_title_flat = 1;\n")
+_FLAT_ACCESS = re.compile(r"\b(rd|wr)(8|16|32|64)s?\(")
+_LOADS_AND_STORES = re.compile(r"\b(?:rd|wr)(?:8|16|32|64)s?\(|\bps_(?:load|store)_inline\(")
+
+
+def is_hardware_upper(immediate):
+    return ((immediate << 16) & 0x38000000) == 0x08000000
+
+
+def hardware_registers(program, body):
+    """The general registers that may hold a hardware address somewhere in this function."""
+    tainted = set()
+    words = [program.word(a) for a in sorted(body)]
+    for word in words:
+        if name_of(word) in ("addis", "oris") and is_hardware_upper(word & 0xffff):
+            tainted.add(rt(word) if name_of(word) == "addis" else ra(word))
+    changed = True
+    while changed:
+        changed = False
+        for word in words:
+            name = name_of(word)
+            if not name or name.startswith(("l", "st", "ps", "psq", "dcb", "icb", "b", "m", "f", "c")):
+                continue  # Memory, branches, moves to and from special registers, floats, compares.
+            if name in ("addi", "addis"):  # A zero rA is the number zero, not r0.
+                sources, targets = ({ra(word)} if ra(word) else set()), (rt(word),)
+            else:
+                sources, targets = {rt(word), ra(word), rb(word)}, (rt(word), ra(word))
+            if sources & tainted:
+                for register in targets:
+                    if register not in tainted:
+                        tainted.add(register)
+                        changed = True
+    return tainted
+
+
+def flat_access(text, word, name, tainted):
+    """An instruction's C with flat accesses, unless a register it addresses with may hold a
+    hardware address, or it addresses from zero (a fixed address) (see FLAT_MEMORY)."""
+    if not FLAT_MEMORY or CHARGED or not _LOADS_AND_STORES.search(text):
+        return text
+    indexed_form = name.endswith(("x", "x.")) or name in ("dcbz", "dcbz_l")  # rB is a register only in these.
+    if ra(word) == 0 or ({ra(word), rb(word)} if indexed_form else {ra(word)}) & tainted:
+        return text
+    text = _FLAT_ACCESS.sub(lambda m: f"{m.group(1)}{m.group(2)}u(", text)
+    return text.replace("ps_load_inline(", "ps_load_inline_u(").replace("ps_store_inline(", "ps_store_inline_u(")
+
+
 def write_if_changed(path, text):
     """Keeps file times, so only changed parts are compiled again."""
     if not path.exists() or path.read_text() != text:
@@ -635,12 +805,25 @@ def emit_function(program, start, body, starts):
             labels.add(following)
 
     unknown = Counter()
+    tainted = hardware_registers(program, body) if FLAT_MEMORY and not CHARGED else set()
+    folded, folded_ends = set(), set()  # The second and third lines of a folded cache loop, written with the first.
     for position, address in enumerate(ordered):
         word = program.word(address)
         name = name_of(word)
         if address in labels:
             charge()  # What ran before falls into the label, or jumped away.
             lines.append(f"L_{address:x}:;")
+        following = address + 4
+        next_listed = ordered[position + 1] if position + 1 < len(ordered) else None
+        if address in folded:
+            if address in folded_ends and next_listed != following:  # Leaves as the loop's bdnz falling through would.
+                lines.append(tail_text(following, starts) if following not in body else f"goto L_{following:x};")
+            continue
+        if (loop := cache_loop(program, address, body, labels)) is not None:
+            lines.append(loop)
+            folded |= {address + 4, address + 8}
+            folded_ends.add(address + 8)
+            continue
         pending += cycles(name)
         if name in ("b", "bc", "bclr", "bcctr", "sc", "rfi"):
             charge()  # Control may leave here, and the instruction runs either way.
@@ -690,7 +873,7 @@ def emit_function(program, start, body, starts):
                 unknown[name] += 1
                 lines.append(f'unimplemented(0x{address:x}u, "{name}");')
             else:
-                lines.append(text)
+                lines.append(flat_access(text, word, name, tainted))
 
         ended = word in (0x4e800020, 0x4e800420, 0x4c000064) or (name == "b" and not word & 1)
         if not ended and next_listed != following and following not in body:
@@ -823,7 +1006,8 @@ def title_description(program_bytes, title, values, function_count, module_count
             "extern uint32_t title_counts[];\n"
             "extern const Module *const title_modules[];\n"
             "extern const TitleFunction title_apploader[];\n"
-            + (CHARGED_MARK if CHARGED else "") +
+            + (CHARGED_MARK if CHARGED else "") + (FLAT_MARK if FLAT_MEMORY and not CHARGED else "")
+            + (DEFER_MARK if (FLAT_MEMORY or REGISTERS_AS_LOCALS) and not CHARGED else "") +
             "__attribute__((visibility(\"default\"))) const Title wii_recomp_title = {\n"
             f"  TITLE_INTERFACE, 0x{fnv1a64(program_bytes[:program_length(program_bytes)]):016x}ull, 0x{high:08x}u, 0x{low:08x}u, {ios},\n"
             f"  0x{values.get('calibration_flag', 0):x}u,\n"
@@ -1076,10 +1260,11 @@ def group_texts(group_number):
         start = addresses[index]
         text, _, missing = emit_function(program, start, functions[start], starts)
         unknown += missing
-        if start in fast:
-            tiers["part"].append(text)
-        else:
-            tiers["cold"].append(text.replace("POLL();", f"POLL_COUNTED({index});"))
+        if start not in fast:
+            text = text.replace("POLL();", f"POLL_COUNTED({index});")
+        if MODULE is None:
+            text = localize(text)
+        tiers["part" if start in fast else "cold"].append(text)
     return tiers, unknown
 
 
@@ -1119,6 +1304,10 @@ def write_groups(program, functions, addresses, fast, out, jobs=None, prefix="")
 # Functions in the quick tier count their runs into title_counts, by their index in the table.
 COUNTING = ("extern uint32_t title_counts[];\n"
             "#define POLL_COUNTED(i) do { title_counts[i]++; POLL(); } while (0)\n")
+# The interrupt check of a function with its registers in locals: written back before the
+# runtime runs an interrupt, read again after (REGISTERS_AS_LOCALS).
+SAVING_POLL = ("#define POLL_SAVING(save, load) do { if (__builtin_expect(--interrupt_budget < 0, 0)) { save poll_interrupts(); load } } while (0)\n"
+               "#define POLL_COUNTED_SAVING(i, save, load) do { title_counts[i]++; POLL_SAVING(save, load); } while (0)\n")
 
 
 def option_values(name):
@@ -1178,7 +1367,11 @@ def main():
         # channels haven't, and nothing of it would be replaced anyway.
         entries = [dict(entry, group="optional") if virtual_bluetooth_keeps(entry) else entry for entry in entries]
     # A GameCube program has no Wii Remote library to stand in for, and its code counts its work.
-    global CHARGED
+    global CHARGED, FOLD_CACHE_LOOPS, REGISTERS_AS_LOCALS
+    FOLD_CACHE_LOOPS = "--fold-cache-loops" in sys.argv
+    REGISTERS_AS_LOCALS = "--registers-as-locals" in sys.argv
+    global FLAT_MEMORY
+    FLAT_MEMORY = "--flat-memory" in sys.argv
     gamecube = discs.is_gamecube_folder(dol.parent.parent)
     CHARGED = gamecube
     replaced, idle_loops, values = resolve(program, functions, entries, gamecube=gamecube)
@@ -1214,8 +1407,9 @@ def main():
     check_replaced(starts)
     addresses = sorted(starts)
     declarations = "\n".join(f"void {function_name(a)}(void);" for a in addresses)
+    saving = SAVING_POLL if REGISTERS_AS_LOCALS and not CHARGED else ""
     write_if_changed(out / "functions.h",
-                     f'#include "../../runtime/cpu.h"\n{COUNTING}{CHARGED_POLL if CHARGED else ""}{declarations}\n')
+                     f'#include "../../runtime/cpu.h"\n{COUNTING}{saving}{CHARGED_POLL if CHARGED else ""}{declarations}\n')
 
     profile = option_values("--profile")
     counting = bool(profile)

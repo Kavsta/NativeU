@@ -68,6 +68,10 @@ static LONG CALLBACK on_fault(EXCEPTION_POINTERS *fault) {
 }
 
 void guest_memory_init(void) {
+  if (guest_flat) {
+    fprintf(stderr, "stop: this title was translated for the flat memory window, which Windows doesn't have yet\n");
+    exit(10);
+  }
   guest_memory_reserve();
   log_faults = getenv("WII_RECOMP_GUARD_LOG") != 0;
   watch_start(4096);
@@ -92,7 +96,9 @@ void guest_memory_report(void) {
 #define _XOPEN_SOURCE 700
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <ucontext.h>
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -106,6 +112,195 @@ void guest_memory_report(void) {
 
 uint8_t *mem1;
 uint8_t *mem2;
+
+uint32_t hw_read(uint32_t address, int bytes);  // hardware.c (cpu.h)
+void hw_write(uint32_t address, uint32_t value, int bytes);
+static void write_hex(char *to, uint64_t value);
+static _Atomic unsigned long mmio_faults;
+unsigned long guest_mmio_faults(void) { return atomic_load_explicit(&mmio_faults, memory_order_relaxed); }
+
+// The window's quarters that hold the same memory: one, or four when flat.
+static int quarters(void) { return guest_flat ? 4 : 1; }
+
+static int protect_everywhere(uint32_t physical, size_t bytes, int prot) {
+  int failed = 0;
+  for (int q = 0; q < quarters(); q++) failed |= mprotect(GUEST_BASE + q * GUEST_QUARTER + physical, bytes, prot);
+  return failed;
+}
+
+// The flat window (guest_memory.h): a 1 GiB file of memory mapped at each quarter of 4 GiB.
+// Shared mappings of one file, so a write through any quarter is seen through all of them.
+static int flat_file = -1;
+static void reserve_flat(void) {
+  size_t size = GUEST_FLAT_WINDOW + GUEST_GUARD;
+  int again = mem1 == GUEST_BASE;
+  if (again) munmap(GUEST_BASE, size);
+  if (flat_file >= 0) close(flat_file);  // A fresh file each time: all zero again, as tests want.
+#ifdef __APPLE__
+  char name[48];
+  snprintf(name, sizeof name, "/wii-recomp-memory-%d", (int)getpid());
+  flat_file = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+  shm_unlink(name);
+#else
+  flat_file = memfd_create("wii-recomp-memory", 0);
+#endif
+  if (flat_file < 0 || ftruncate(flat_file, (off_t)GUEST_QUARTER)) {
+    perror("guest memory: the flat window's memory");
+    exit(1);
+  }
+  int flags = MAP_PRIVATE | MAP_ANON;
+#ifdef MAP_FIXED_NOREPLACE
+  flags |= again ? MAP_FIXED : MAP_FIXED_NOREPLACE;
+#else
+  if (again) flags |= MAP_FIXED;
+#endif
+  if (mmap(GUEST_BASE, size, PROT_NONE, flags, -1, 0) != (void *)GUEST_BASE) {
+    fprintf(stderr, "guest memory: can't reserve 4 GiB at %#llx, something else is there\n", GUEST_BASE_ADDRESS);
+    exit(1);
+  }
+  for (int q = 0; q < 4; q++) {
+    if (mmap(GUEST_BASE + q * GUEST_QUARTER, GUEST_QUARTER, PROT_NONE, MAP_SHARED | MAP_FIXED, flat_file, 0) == MAP_FAILED) {
+      perror("guest memory: mapping the flat window");
+      exit(1);
+    }
+  }
+  const uint32_t parts[][2] = {{MEM1_START, MEM1_SIZE}, {MEM2_START, MEM2_SIZE}, {LOCKED_CACHE_PHYSICAL, LOCKED_CACHE_SIZE}};
+  for (int i = 0; i < 3; i++) {
+    if (protect_everywhere(parts[i][0], parts[i][1], PROT_READ | PROT_WRITE)) {
+      perror("guest memory");
+      exit(1);
+    }
+  }
+  mem1 = GUEST_BASE + MEM1_START;
+  mem2 = GUEST_BASE + MEM2_START;
+}
+
+#if defined(__aarch64__)
+// The hardware by fault (flat window): the host load or store that touched the hardware
+// block is decoded and done through hw_read or hw_write, then the thread goes on after it.
+// Translated code reaches the window with single loads and stores of its own size
+// (volatile, cpu.h), so the integer forms are all that's met: unsigned offset, unscaled,
+// pre- and post-index, and register offset. A guest value is big-endian in the window, so
+// a load gets the bytes the hardware's value has in memory, and a store gives them.
+int guest_mmio_decode(uint32_t word, GuestMmioAccess *access) {
+  memset(access, 0, sizeof *access);
+  if ((word & 0x3b000000u) != 0x38000000u && (word & 0x3b000000u) != 0x39000000u) return 0;  // Not a load/store register.
+  if (word & (1u << 26)) return 0;  // SIMD and floating point: not used for the window.
+  uint32_t size = word >> 30, opc = (word >> 22) & 3;
+  access->bytes = 1 << size;
+  access->rt = word & 31;
+  access->rn = (word >> 5) & 31;
+  if (opc == 0) access->load = 0;
+  else if (opc == 1) access->load = 1;
+  else if (size == 3 || (size == 2 && opc == 3)) return 0;  // PRFM, or no such form.
+  else if (opc == 2 && size == 2) { access->load = 1; access->sign = 1; access->wide = 1; }  // LDRSW
+  else { access->load = 1; access->sign = 1; access->wide = opc == 2; }  // LDRSB/LDRSH to X (2) or W (3).
+  if (!access->sign) access->wide = size == 3;
+  if (word & (1u << 24)) {  // Unsigned offset, scaled.
+    access->offset = (int64_t)((word >> 10) & 0xfff) << size;
+    return 1;
+  }
+  if (word & (1u << 21)) {  // Register offset.
+    if (((word >> 10) & 3) != 2) return 0;
+    access->index = 1;
+    access->rm = (word >> 16) & 31;
+    access->extend = (word >> 13) & 7;
+    access->shift = (word >> 12) & 1 ? size : 0;
+    if (access->extend != 2 && access->extend != 3 && access->extend != 6 && access->extend != 7) return 0;
+    return 1;
+  }
+  int64_t imm9 = (int64_t)((word >> 12) & 0x1ff);
+  if (imm9 & 0x100) imm9 -= 0x200;
+  switch ((word >> 10) & 3) {
+    case 0: access->offset = imm9; return 1;                      // Unscaled (LDUR, STUR).
+    case 1: access->offset = imm9; access->post = 1; return 1;    // Post-index.
+    case 3: access->offset = imm9; access->pre = 1; return 1;     // Pre-index.
+    default: return 0;                                            // Unprivileged forms: not ours.
+  }
+}
+
+#ifdef __APPLE__
+static uint64_t *register_slot(ucontext_t *thread, int n) {
+  return n == 31 ? (uint64_t *)&thread->uc_mcontext->__ss.__sp : n == 30 ? (uint64_t *)&thread->uc_mcontext->__ss.__lr
+       : n == 29 ? (uint64_t *)&thread->uc_mcontext->__ss.__fp : (uint64_t *)&thread->uc_mcontext->__ss.__x[n];
+}
+static uint64_t *program_counter(ucontext_t *thread) { return (uint64_t *)&thread->uc_mcontext->__ss.__pc; }
+#else
+static uint64_t *register_slot(ucontext_t *thread, int n) {
+  return n == 31 ? (uint64_t *)&thread->uc_mcontext.sp : (uint64_t *)&thread->uc_mcontext.regs[n];
+}
+static uint64_t *program_counter(ucontext_t *thread) { return (uint64_t *)&thread->uc_mcontext.pc; }
+#endif
+
+uint64_t guest_mmio_bytes_loaded(uint32_t address, int bytes) {
+  switch (bytes) {
+    case 1: return hw_read(address, 1) & 0xff;
+    case 2: return __builtin_bswap16((uint16_t)hw_read(address, 2));
+    case 4: return __builtin_bswap32(hw_read(address, 4));
+    default: return __builtin_bswap64((uint64_t)hw_read(address, 4) << 32 | hw_read(address + 4, 4));  // As rd64 reads it.
+  }
+}
+
+void guest_mmio_bytes_stored(uint32_t address, uint64_t raw, int bytes) {
+  switch (bytes) {
+    case 1: hw_write(address, (uint32_t)raw & 0xff, 1); break;
+    case 2: hw_write(address, __builtin_bswap16((uint16_t)raw), 2); break;
+    case 4: hw_write(address, __builtin_bswap32((uint32_t)raw), 4); break;
+    default: {
+      uint64_t value = __builtin_bswap64(raw);
+      hw_write(address, (uint32_t)(value >> 32), 4);
+      hw_write(address + 4, (uint32_t)value, 4);
+    }
+  }
+}
+
+// Does one decoded load or store at host address `at` on a register file (31 = sp), as the
+// faulting instruction would have. 0 if the instruction isn't one or isn't the access at `at`.
+int guest_mmio_apply(uint32_t word, uint64_t registers[32], uintptr_t at) {
+  GuestMmioAccess access;
+  if (!guest_mmio_decode(word, &access)) return 0;
+  uint64_t base = registers[access.rn], address = base;
+  if (access.index) {
+    uint64_t index = access.rm == 31 ? 0 : registers[access.rm];  // Register 31 is zero as an index.
+    if (access.extend == 2) index = (uint32_t)index;                         // UXTW
+    else if (access.extend == 6) index = (uint64_t)(int64_t)(int32_t)index;  // SXTW
+    address += index << access.shift;
+  } else if (!access.post) {
+    address += (uint64_t)access.offset;
+  }
+  if (address != at && !(access.bytes == 8 && address + 4 == at)) return 0;
+  uint32_t guest = (uint32_t)(address - (uint64_t)(uintptr_t)GUEST_BASE);
+  if (access.load) {
+    uint64_t raw = guest_mmio_bytes_loaded(guest, access.bytes);
+    if (access.sign) raw = (uint64_t)(access.bytes == 1 ? (int64_t)(int8_t)raw : access.bytes == 2 ? (int64_t)(int16_t)raw : (int64_t)(int32_t)raw);
+    if (!access.wide) raw = (uint32_t)raw;
+    if (access.rt != 31) registers[access.rt] = raw;  // Register 31 is the zero register here.
+  } else {
+    guest_mmio_bytes_stored(guest, access.rt == 31 ? 0 : registers[access.rt], access.bytes);
+  }
+  if (access.pre || access.post) registers[access.rn] = base + (uint64_t)access.offset;
+  return 1;
+}
+
+static int mmio_log = -1;
+static int do_mmio(ucontext_t *thread, uintptr_t at) {
+  uint64_t *pc = program_counter(thread), registers[32];
+  for (int n = 0; n < 32; n++) registers[n] = *register_slot(thread, n);
+  if (!guest_mmio_apply(*(const uint32_t *)(uintptr_t)*pc, registers, at)) return 0;
+  for (int n = 0; n < 32; n++) *register_slot(thread, n) = registers[n];
+  *pc += 4;
+  atomic_fetch_add_explicit(&mmio_faults, 1, memory_order_relaxed);
+  if (mmio_log < 0) mmio_log = getenv("WII_RECOMP_MMIO_LOG") != 0;
+  if (mmio_log) {  // WII_RECOMP_MMIO_LOG: each access, so a hot one can be found and given a checked form.
+    uint32_t guest = (uint32_t)(at - (uintptr_t)GUEST_BASE);
+    char line[] = "mmio 00000000 at 0x0000000000000000\n";
+    for (int i = 0; i < 8; i++) line[12 - i] = "0123456789abcdef"[(guest >> (i * 4)) & 15];
+    write_hex(line + 19, *pc - 4);
+    if (write(2, line, sizeof line - 1) < 0) {}
+  }
+  return 1;
+}
+#endif
 
 enum { OPENED_KEPT = 64 };
 static uint32_t opened[OPENED_KEPT];  // Guest addresses of opened pages, in the order they were opened.
@@ -162,13 +357,26 @@ static void pass_on(int signal, siginfo_t *info, void *context) {
 
 static void on_fault(int signal, siginfo_t *info, void *context) {
   uintptr_t at = (uintptr_t)info->si_addr, base = (uintptr_t)GUEST_BASE;
-  if (at < base || at >= base + GUEST_WINDOW + GUEST_GUARD) {
+  if (at < base || at >= base + (guest_flat ? GUEST_FLAT_WINDOW : GUEST_WINDOW) + GUEST_GUARD) {
     pass_on(signal, info, context);
     return;
   }
-  if (watch_fault((uint64_t)(at - base))) return;
+  if (guest_flat && at - base >= GUEST_FLAT_WINDOW) {  // Past the window's end (an access across 0xffffffff): a crash, not a watched page.
+    pass_on(signal, info, context);
+    return;
+  }
+  uint64_t physical = guest_flat ? (at - base) & (GUEST_QUARTER - 1) : at - base;
+  if (watch_fault(physical)) return;
+  if (guest_flat && at - base < GUEST_FLAT_WINDOW && ((uint32_t)physical & 0x38000000u) == 0x08000000u) {
+#if defined(__aarch64__)
+    if (do_mmio(context, at)) return;
+#endif
+    pass_on(signal, info, context);  // The hardware with something the handler can't decode: a real crash.
+    return;
+  }
   uintptr_t page = at & ~(page_size - 1);
-  if (mprotect((void *)page, page_size, PROT_READ | PROT_WRITE)) {
+  if (guest_flat ? (at - base >= GUEST_FLAT_WINDOW || protect_everywhere((uint32_t)physical & ~(uint32_t)(page_size - 1), page_size, PROT_READ | PROT_WRITE))
+                 : mprotect((void *)page, page_size, PROT_READ | PROT_WRITE)) {
     pass_on(signal, info, context);
     return;
   }
@@ -183,7 +391,14 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
 }
 
 void guest_memory_init(void) {
-  guest_memory_reserve();
+#if !defined(__aarch64__)
+  if (guest_flat) {
+    fprintf(stderr, "stop: this title was translated for the flat memory window, which needs an arm64 processor\n");
+    exit(10);
+  }
+#endif
+  if (guest_flat) reserve_flat();
+  else guest_memory_reserve();
   page_size = (uintptr_t)sysconf(_SC_PAGESIZE);
   log_faults = getenv("WII_RECOMP_GUARD_LOG") != 0;
   watch_start((unsigned long)page_size);
@@ -197,7 +412,7 @@ void guest_memory_init(void) {
 }
 
 void guest_memory_open_virtual(void) {
-  if (mprotect(GUEST_BASE + VIRTUAL_MEMORY, VIRTUAL_MEMORY_SIZE, PROT_READ | PROT_WRITE)) perror("guest memory: the virtual memory window");
+  if (protect_everywhere(VIRTUAL_MEMORY, VIRTUAL_MEMORY_SIZE, PROT_READ | PROT_WRITE)) perror("guest memory: the virtual memory window");
 }
 
 void guest_memory_report(void) {

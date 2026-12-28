@@ -150,6 +150,21 @@ static inline void wr64s(uint32_t a, uint64_t v) {
   memcpy(flat(a), &s, 8);
 }
 
+// Flat accesses, for a title translated with emit.py --flat-memory (guest_memory.h): the
+// address as it is, no mask and no check, as the window maps every quarter and faults on
+// the hardware. Volatile, so each is one host load or store of its own size, which is what
+// the fault handler decodes. emit.py uses these where the base register can't be holding
+// a hardware address; elsewhere the checked ones above stay.
+static inline uint8_t *flat_unmasked(uint32_t address) { return GUEST_BASE + address; }
+#define GUEST_FLAT_ACCESS(bits, swap)                                                        \
+  static inline uint32_t rd##bits##u(uint32_t a) { return swap(*(volatile uint##bits##_t *)flat_unmasked(a)); } \
+  static inline void wr##bits##u(uint32_t a, uint32_t v) { *(volatile uint##bits##_t *)flat_unmasked(a) = swap((uint##bits##_t)v); }
+GUEST_FLAT_ACCESS(8, NO_SWAP)
+GUEST_FLAT_ACCESS(16, __builtin_bswap16)
+GUEST_FLAT_ACCESS(32, __builtin_bswap32)
+static inline uint64_t rd64u(uint32_t a) { return __builtin_bswap64(*(volatile uint64_t *)flat_unmasked(a)); }
+static inline void wr64u(uint32_t a, uint64_t v) { *(volatile uint64_t *)flat_unmasked(a) = __builtin_bswap64(v); }
+
 static inline float as_float(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
 static inline uint32_t float_bits(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
 static inline double as_double(uint64_t v) { double d; memcpy(&d, &v, 8); return d; }
@@ -364,6 +379,19 @@ static inline void ps_load_inline(uint32_t address, int w, int gqr, int rd) {
   cpu.f[rd] = first;
 }
 
+// The same with flat accesses for plain floats (emit.py --flat-memory); scaled types are
+// rare and take the checked path.
+static inline void ps_load_inline_u(uint32_t address, int w, int gqr, int rd) {
+  uint32_t q = cpu.spr[912 + gqr];
+  if (__builtin_expect(((q >> 16) & 7) < 4, 1)) {
+    double first = single_to_double(rd32u(address));
+    cpu.p[rd] = w ? 1.0 : single_to_double(rd32u(address + 4));
+    cpu.f[rd] = first;
+    return;
+  }
+  ps_load_inline(address, w, gqr, rd);
+}
+
 static inline void ps_store_inline(uint32_t address, int w, int gqr, int rs) {
   uint32_t q = cpu.spr[912 + gqr];
   int type = q & 7;
@@ -375,4 +403,14 @@ static inline void ps_store_inline(uint32_t address, int w, int gqr, int rs) {
   double factor = ps_power_of_two(ps_scale((q >> 8) & 63));
   ps_store_one(address, type, factor, cpu.f[rs]);
   if (!w) ps_store_one(address + (uint32_t)ps_bytes(type), type, factor, cpu.p[rs]);
+}
+
+static inline void ps_store_inline_u(uint32_t address, int w, int gqr, int rs) {
+  uint32_t q = cpu.spr[912 + gqr];
+  if (__builtin_expect((q & 7) < 4, 1)) {
+    wr32u(address, double_to_single_flushed(cpu.f[rs]));
+    if (!w) wr32u(address + 4, double_to_single_flushed(cpu.p[rs]));
+    return;
+  }
+  ps_store_inline(address, w, gqr, rs);
 }

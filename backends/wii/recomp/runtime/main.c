@@ -20,6 +20,7 @@
 #include "input.h"
 #include "pads.h"
 #include "cpu.h"
+#include "cpu_log.h"
 #include "debug.h"
 #include "dispatch.h"
 #include "drive.h"
@@ -108,6 +109,7 @@ static void *run(void *unused) {
   prctl(PR_SET_TIMERSLACK, 1000);
 #endif
   stage_sample_thread(0);
+  cpu_log_thread(CPU_LOG_GAME);
   fill_code_slots();
   uint32_t entry = load_program(&boot);
   set_up_low_memory(&boot);

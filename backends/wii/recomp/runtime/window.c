@@ -81,9 +81,11 @@ static void set_fullscreen(int on) {
   fullscreen = on;
 }
 
+static int scripted(void);
+
 static void on_key(GLFWwindow *from, int key, int scancode, int action, int mods) {
   (void)from; (void)scancode;
-  if (action == GLFW_REPEAT) return;
+  if (action == GLFW_REPEAT || scripted()) return;  // Keys typed for another window can't press HOME in a scripted run.
   if (action == GLFW_PRESS && (key == GLFW_KEY_F11 || (key == GLFW_KEY_ENTER && (mods & GLFW_MOD_ALT)))) {
     set_fullscreen(!fullscreen);
     return;

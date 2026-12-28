@@ -35,7 +35,14 @@ extern uint8_t *guest_window;
 #error "no guest memory address chosen for this processor"
 #endif
 
-#ifdef __SWITCH__
+#if defined(__SWITCH__) && defined(WII_RECOMP_CONST_BASE)
+// The window never moves once it is open, before any translated code runs. Read as a
+// constant, the compiler keeps it in a register across the guest's byte stores, which it
+// otherwise must assume could change it (one load per access instead of one per function).
+// For the title's code only; nx_guest_memory.c writes the same variable. Off by default.
+extern uint8_t *const guest_window_fixed __asm__("guest_window");
+#define GUEST_BASE guest_window_fixed
+#elif defined(__SWITCH__)
 #define GUEST_BASE guest_window
 #else
 #define GUEST_BASE ((uint8_t *)GUEST_BASE_ADDRESS)
@@ -59,6 +66,25 @@ extern uint8_t *guest_window;
 
 extern uint8_t *mem1;
 extern uint8_t *mem2;
+
+// The flat window (a title translated with emit.py --flat-memory, which says so with the
+// symbol wii_recomp_title_flat): 4 GiB, the 1 GiB above mapped at each quarter onto the
+// same memory, so a guest address needs no mask, and the hardware block left unmapped in
+// each, so it needs no check either: an access there faults, and guest_memory.c's handler
+// decodes the host instruction and does it through hw_read or hw_write. arm64 only.
+extern int guest_flat;  // Defined in memory_watch.c, which every build with a window links.
+#define GUEST_FLAT_WINDOW (4ull << 30)
+#define GUEST_QUARTER (1ull << 30)
+unsigned long guest_mmio_faults(void);  // Hardware accesses the handler has done so far.
+// The handler's decoding of an arm64 load or store (guest_memory.c), for tests.
+typedef struct {
+  int load, bytes, sign, wide, rt, rn, rm, index, extend, shift, pre, post;
+  int64_t offset;
+} GuestMmioAccess;
+int guest_mmio_decode(uint32_t word, GuestMmioAccess *access);
+int guest_mmio_apply(uint32_t word, uint64_t registers[32], uintptr_t at);
+uint64_t guest_mmio_bytes_loaded(uint32_t address, int bytes);
+void guest_mmio_bytes_stored(uint32_t address, uint64_t raw, int bytes);
 
 // Reserves the window and opens its three memories, all zero. Calling it again starts
 // them over at zero, which tests use. Stops the program if the address is taken. Files

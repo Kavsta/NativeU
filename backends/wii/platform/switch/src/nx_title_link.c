@@ -1,5 +1,6 @@
 // Switch: the title's translated code is linked in (include/dlfcn.h). title.c asks for the
-// title's description and, in a build whose code counts its cycles, for that marker too.
+// title's description and its markers: counting cycles, deferring interrupts (registers in
+// locals), and the flat window, which Horizon can't give yet (no aliases, no resumable faults).
 #include <stddef.h>
 #include <string.h>
 
@@ -7,12 +8,18 @@
 
 extern const char wii_recomp_title __attribute__((weak));
 extern const char wii_recomp_title_charges __attribute__((weak));
+extern const char wii_recomp_title_defers_interrupts __attribute__((weak));
+extern const char wii_recomp_title_flat __attribute__((weak));
 
 static int linked_in;
 static const char *last_error = "no title is linked into this build";
 
 void *dlopen(const char *path, int mode) {
   (void)path, (void)mode;
+  if (&wii_recomp_title_flat) {
+    last_error = "this title was translated with --flat-memory, which the Switch can't run yet";
+    return NULL;
+  }
   return &wii_recomp_title ? (void *)&linked_in : NULL;
 }
 
@@ -20,6 +27,7 @@ void *dlsym(void *library, const char *name) {
   (void)library;
   if (!strcmp(name, "wii_recomp_title")) return (void *)&wii_recomp_title;
   if (!strcmp(name, "wii_recomp_title_charges")) return (void *)&wii_recomp_title_charges;
+  if (!strcmp(name, "wii_recomp_title_defers_interrupts")) return (void *)&wii_recomp_title_defers_interrupts;
   last_error = "symbol not linked in";
   return NULL;
 }
