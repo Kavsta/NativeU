@@ -153,6 +153,10 @@ class RegistersAsLocals(unittest.TestCase):
         self.assertIn("cpu.r[4] = r_4; cpu.r[5] = r_5; __attribute__((musttail)) return f_3();", text)
         self.assertIn("POLL_SAVING(cpu.r[4] = r_4; cpu.r[5] = r_5; , r_3 = cpu.r[3]; r_4 = cpu.r[4]; r_5 = cpu.r[5]; );", text)
 
+    def test_a_call_under_an_if_is_wrapped_whole(self):
+        text = self.localize("void f_1(void) { POLL();\ncpu.r[3] = cpu.msr;\ncpu.msr = cpu.r[3]; if (cpu.msr & 0x8000u) interrupts_turned_on();\n}")
+        self.assertIn("if (cpu.msr & 0x8000u) { cpu.r[3] = r_3; interrupts_turned_on(); r_3 = cpu.r[3]; }", text)
+
     def test_counted_checks_keep_their_count(self):
         text = self.localize("void f_1(void) { POLL_COUNTED(7);\ncpu.r[3] = 1;\n}")
         self.assertIn("POLL_COUNTED_SAVING(7, cpu.r[3] = r_3; , r_3 = cpu.r[3]; );", text)
