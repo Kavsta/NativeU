@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "cpu_log.h"
 #include "debug.h"
 #include "debug.h"
 #include "gx_backend.h"
@@ -567,6 +568,7 @@ static void log_frame_rate(void) {
   double seconds = (double)(now.tv_sec - second_began.tv_sec) + (now.tv_nsec - second_began.tv_nsec) / 1e9;
   if (seconds < 1) return;
   fprintf(stderr, "fps %.1f\n", shown / seconds);
+  cpu_log_second(shown);
   shown = 0;
   second_began = now;
 }

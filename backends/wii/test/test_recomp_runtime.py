@@ -55,6 +55,20 @@ class Runtime(unittest.TestCase):
     def test_guest_memory_window(self):
         self.build_and_run([HERE / "c/test_guest_memory.c", RUNTIME / "guest_memory.c", RUNTIME / "memory_watch.c"])
 
+    def test_cpu_time_log(self):
+        program = self.compile([HERE / "c/test_cpu_log.c", RUNTIME / "cpu_log.c"])
+        off = subprocess.run([str(program), "off"], capture_output=True, text=True, timeout=20,
+                             env={k: v for k, v in os.environ.items() if k != "WII_RECOMP_CPU_LOG"})
+        self.assertEqual((off.returncode, off.stdout, off.stderr), (0, "ok\n", ""))
+        on = subprocess.run([str(program), "on"], capture_output=True, text=True, timeout=20,
+                            env={**os.environ, "WII_RECOMP_CPU_LOG": "1"})
+        self.assertEqual(on.returncode, 0, on.stdout + on.stderr)
+        lines = on.stderr.splitlines()
+        self.assertEqual(len(lines), 2, on.stderr)
+        self.assertEqual(lines[0], "cpu game -1.000 commands -1.000 frames 30")
+        game = float(re.match(r"cpu game (\S+) commands -1.000 frames 30$", lines[1]).group(1))
+        self.assertGreater(game, 0.1)  # The loop's time, spread over 30 frames.
+
     def test_copy_encoding_and_efb_values(self):
         self.build_and_run([HERE / "c/test_encode.c", RUNTIME / "gx_encode.c"])
 

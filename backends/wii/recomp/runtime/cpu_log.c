@@ -1,0 +1,73 @@
+// WII_RECOMP_CPU_LOG=1: once a second, beside the fps line, the processor time each of
+// the console's busy threads used per frame shown in that second, as
+//   cpu game <ms/frame> commands <ms/frame> frames <n>
+// "game" is the thread the translated program runs on (all of its guest threads), so it is
+// what code generation changes move; "commands" is the graphics thread, when there is one.
+// A capped game shows its frame rate and its cost under the cap, so builds can be compared
+// at 60 fps. Off, nothing is read and nothing is printed.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
+
+#include "cpu_log.h"
+
+static int wanted = -1;
+static pthread_t threads[CPU_LOG_ROLES];
+static int known[CPU_LOG_ROLES];
+static double last_seconds[CPU_LOG_ROLES];
+
+int cpu_log_wanted(void) {
+  if (wanted < 0) {
+    const char *value = getenv("WII_RECOMP_CPU_LOG");
+    wanted = value && *value && *value != '0';
+  }
+  return wanted;
+}
+
+void cpu_log_thread(int role) {
+  if (role < 0 || role >= CPU_LOG_ROLES || !cpu_log_wanted()) return;
+  threads[role] = pthread_self();
+  known[role] = 1;
+}
+
+// Seconds of processor time a thread has used, or -1 where the system can't say.
+static double thread_seconds(int role) {
+  if (!known[role]) return -1;
+#if defined(__APPLE__)
+  mach_port_t port = pthread_mach_thread_np(threads[role]);
+  thread_basic_info_data_t info;
+  mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+  if (thread_info(port, THREAD_BASIC_INFO, (thread_info_t)&info, &count) != KERN_SUCCESS) return -1;
+  return info.user_time.seconds + info.system_time.seconds + (info.user_time.microseconds + info.system_time.microseconds) / 1e6;
+#elif defined(__linux__)
+  clockid_t clock;
+  struct timespec used;
+  if (pthread_getcpuclockid(threads[role], &clock) || clock_gettime(clock, &used)) return -1;
+  return (double)used.tv_sec + used.tv_nsec / 1e9;
+#else
+  return -1;  // Horizon and Windows: not yet.
+#endif
+}
+
+double cpu_log_ms_per_frame(double before, double now, unsigned frames) {
+  if (before < 0 || now < before || !frames) return -1;
+  return (now - before) * 1000.0 / frames;
+}
+
+void cpu_log_second(unsigned frames) {
+  if (!cpu_log_wanted()) return;
+  double per_frame[CPU_LOG_ROLES];
+  for (int role = 0; role < CPU_LOG_ROLES; role++) {
+    double now = thread_seconds(role);
+    per_frame[role] = last_seconds[role] > 0 ? cpu_log_ms_per_frame(last_seconds[role], now, frames) : -1;
+    last_seconds[role] = now;
+  }
+  fprintf(stderr, "cpu game %.3f commands %.3f frames %u\n", per_frame[CPU_LOG_GAME], per_frame[CPU_LOG_COMMANDS], frames);
+}
