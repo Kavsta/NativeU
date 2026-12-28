@@ -1,6 +1,7 @@
 """The Switch platform's host-testable parts (platform/switch/src/nx_portable.c and the guest
 window's Horizon branch), compiled with the host's clang and run on synthetic data."""
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
@@ -24,6 +25,19 @@ class SwitchPlatform(unittest.TestCase):
 
     def test_portable_parts(self):
         self.run_harness([])
+
+    def test_the_linked_in_title_and_its_markers(self):
+        # Mach-O wants weak references that stay undefined named; ELF doesn't.
+        undefined = [f"-Wl,-U,_wii_recomp_title_{name}" for name in ("charges", "defers_interrupts", "flat")] \
+            if sys.platform == "darwin" else []
+        for defines in ([], ["-DDEFERS"], ["-DFLAT"]):
+            with tempfile.TemporaryDirectory() as folder:
+                program = Path(folder) / "program"
+                subprocess.run(["clang", "-w", *defines, f"-I{HERE.parent / 'platform/switch/include'}",
+                                str(HERE / "c/test_switch_title_link.c"), str(PLATFORM / "nx_title_link.c"), *undefined,
+                                "-o", str(program)], check=True, capture_output=True, text=True)
+                result = subprocess.run([str(program)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, (defines, result.stdout))
 
     def test_a_constant_window_is_read_once_per_loop(self):
         # WII_RECOMP_CONST_BASE: guest stores no longer force the window's address to be read again.
