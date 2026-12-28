@@ -3,7 +3,10 @@
 #include <stdint.h>
 
 // The folder on the SD card that holds everything (env.txt, disc/, saves, logs).
+// The build may move it (CMake NX_WII_ROOT), e.g. under sdmc:/switch/nxremote/ for hardware test kits.
+#ifndef NX_WII_ROOT
 #define NX_WII_ROOT "sdmc:/wii_recomp"
+#endif
 
 void nx_wii_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
 // The screen the backend draws into, made once (src/gx_nx.c), and whether the HOME menu asked to close.
