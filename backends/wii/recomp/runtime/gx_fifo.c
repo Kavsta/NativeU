@@ -1014,7 +1014,7 @@ static void send_burst(void) {
 static void send_burst_whole(void) {
   if (pipe_fast > 0 && fast_burst()) {
     if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
-      if (gx_fifo_defers_interrupts) interrupt_budget = 0;
+      if (gx_fifo_defers_interrupts) interrupt_budget = 0, cpu.preempt = 1;
       else poll_interrupts();
     }
     return;
@@ -1031,7 +1031,7 @@ static void send_burst_whole(void) {
   pump();
   // Checks for interrupts come too rarely to stop a fast writer before it laps the chip.
   if ((fifo_flags & CP_STATUS_OVERFLOW) && (cpu.msr & MSR_INTERRUPTS)) {
-    if (gx_fifo_defers_interrupts) interrupt_budget = 0;
+    if (gx_fifo_defers_interrupts) interrupt_budget = 0, cpu.preempt = 1;
     else poll_interrupts();
   }
 }

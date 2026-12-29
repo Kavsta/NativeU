@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// The functions swhd_ppc.h names, once per title (the last generated swhd_glue_*.c includes this).
+#pragma once
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#ifdef __SWITCH__
+#include <switch.h>
+#endif
+
+#include "swhd_glue.h"
+
+PpcFunc swhd_self;
+
+static PpcFunc swhd_find(uint32_t address) {
+  int lo = 0, hi = swhd_table_count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint32_t a = swhd_table[mid].address;
+    if (a == address) return swhd_table[mid].run;
+    if (a < address) lo = mid + 1; else hi = mid - 1;
+  }
+  return 0;
+}
+
+// Interrupts: the runtime's poll, with the condition register where its code (and the game's handlers, entered
+// through f_x) expect it.
+void swhd_poll(Cpu* c) {
+  c->preempt = 0;
+  swhd_cr_out(c);
+  poll_interrupts();
+  swhd_cr_in(c);
+}
+void swhd_poll_again(Cpu* c) {
+  PpcFunc self = swhd_self;
+  swhd_poll(c);
+  self(c);
+}
+// A loop turn: the same as an entry (the stack pointer is always in the register file: R1 in swhd_ppc.h).
+// WII_SWHD_LOOP_POLL=0: loops leave interrupts to the next function entry.
+static int swhd_loop_on = -1;
+void swhd_loop_poll(Cpu* c) {
+  if (swhd_loop_on < 0) {
+    const char* v = getenv("WII_SWHD_LOOP_POLL");
+    swhd_loop_on = !(v && *v == '0');
+  }
+  if (swhd_loop_on) swhd_poll(c);
+}
+
+#ifdef WII_SWHD_NONLEAF_CHECK
+// A callee changed a register its caller kept in a local (swhd_ppc.h): once per caller and register.
+void swhd_keep_failed(Cpu* c, int reg, uint32_t fn) {
+  static uint64_t seen[4096];
+  uint64_t key = (uint64_t)fn << 8 | (uint64_t)reg;
+  for (int i = 0; i < 4096; i++) {
+    if (seen[i] == key) return;
+    if (!seen[i]) { seen[i] = key; break; }
+  }
+  fprintf(stderr, "swhd: a callee changed %s%d kept by %08x (lr %08x)\n", reg < 32 ? "r" : "f", reg & 31, fn, c->lr);
+}
+#endif
+
+#ifdef WII_SWHD_BISECT
+extern const SwhdEmitEntry swhd_emit_table[];
+extern const int swhd_emit_table_count;
+uint32_t swhd_emit_lo, swhd_emit_hi;
+__attribute__((constructor)) static void swhd_emit_range(void) {
+  const char* v = getenv("WII_SWHD_EMIT");
+  unsigned lo, hi;
+  if (v && sscanf(v, "%x-%x", &lo, &hi) == 2) swhd_emit_lo = lo, swhd_emit_hi = hi;
+  fprintf(stderr, "swhd: emit.py's form for %08x-%08x\n", swhd_emit_lo, swhd_emit_hi);
+}
+int swhd_emit_form(Cpu* c, uint32_t address) {
+  int lo = 0, hi = swhd_emit_table_count - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint32_t a = swhd_emit_table[mid].address;
+    if (a == address) {
+      swhd_cr_out(c);
+      swhd_emit_table[mid].run();
+      swhd_cr_in(c);
+      return 1;
+    }
+    if (a < address) lo = mid + 1; else hi = mid - 1;
+  }
+  return 0;  // Not one of emit.py's functions (SWHD found it inside one): SWHD's form.
+}
+#endif
+
+void ppc_dispatch(Cpu* c) {
+  PpcFunc f = swhd_find(c->pc);
+  if (f) MUSTTAIL return f(c);
+  swhd_cr_out(c);
+  dispatch(c->pc);
+  swhd_cr_in(c);
+}
+static void swhd_runtime_jump(Cpu* c) {
+  swhd_cr_out(c);
+  dispatch(c->pc);
+  swhd_cr_in(c);
+}
+void swhd_icall_miss(Cpu* c, uint32_t t, uint32_t* site_address, PpcFunc* site_function) {
+  PpcFunc f = swhd_find(t);
+  if (f) {
+    *site_address = t;
+    *site_function = f;
+    f(c);
+    return;
+  }
+  swhd_cr_out(c);
+  dispatch(t);
+  swhd_cr_in(c);
+}
+PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function) {
+  PpcFunc f = swhd_find(c->pc);
+  if (!f) return swhd_runtime_jump;
+  *site_address = c->pc;
+  *site_function = f;
+  return f;
+}
+void ppc_unimplemented(Cpu* c, uint32_t addr, uint32_t insn) {
+  (void)insn;
+  swhd_cr_out(c);
+  unimplemented(addr, "swhd");
+  swhd_cr_in(c);
+}
+void ppc_trap(Cpu* c, uint32_t addr) {
+  swhd_cr_out(c);
+  trap_taken(addr);
+  swhd_cr_in(c);
+}
+
+// The ticker: SWHD's code checks cpu.preempt only, so something must set it. The runtime's own requests
+// (interrupt_budget set to 0 when something is due) are seen here too. WII_SWHD_TICK_US (default 250).
+static void* swhd_ticker(void* arg) {
+  (void)arg;
+  const char* v = getenv("WII_SWHD_TICK_US");
+  long us = v ? atol(v) : 250;
+  if (us < 20) us = 20;
+  for (;;) {
+#ifdef __SWITCH__
+    svcSleepThread(us * 1000);
+#else
+    usleep((useconds_t)us);
+#endif
+    cpu.preempt = 1;
+  }
+  return 0;
+}
+#ifdef __SWITCH__
+static Thread swhd_ticker_thread;
+static void swhd_ticker_entry(void* arg) { swhd_ticker(arg); }
+#endif
+__attribute__((constructor)) static void swhd_ticker_start(void) {
+  if (getenv("WII_SWHD_VERBOSE")) fprintf(stderr, "swhd: %d functions from SWHD's translator\n", swhd_table_count);
+#ifdef __SWITCH__
+  // Above the game's priority so it runs on time; on core 0 (the game is on 1, graphics on 2) unless told.
+  const char* core = getenv("NX_WII_TICK_CORE");
+  if (R_SUCCEEDED(threadCreate(&swhd_ticker_thread, swhd_ticker_entry, 0, 0, 0x4000, 0x2b, core ? atoi(core) : 0)))
+    threadStart(&swhd_ticker_thread);
+  else
+    fprintf(stderr, "swhd: no ticker thread: interrupts wait for the runtime's own requests\n");
+#else
+  pthread_t t;
+  if (pthread_create(&t, 0, swhd_ticker, 0) == 0) pthread_detach(t);
+#endif
+}
