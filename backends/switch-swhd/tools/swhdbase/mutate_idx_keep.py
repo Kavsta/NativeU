@@ -34,6 +34,18 @@ MUTATIONS = [
     ("memo keeps old hash", "x.hash = hash;", ""),
     ("new key keeps uses", "x.uses = same ? x.uses : 0;", ""),
     ("note always true", "return !isStale;", "return true;"),
+    # (base/p8) invalidate classes and callers
+    ("class ignores the flag", "if (!(flags & 1)) return kInvalSmall;", ""),
+    ("class whole without size 0", "if (size == 0 || size >= kWholeBytes) return kInvalWhole;", "if (size >= kWholeBytes) return kInvalWhole;"),
+    ("class whole above", "size >= kWholeBytes) return kInvalWhole;", "size > kWholeBytes) return kInvalWhole;"),
+    ("class large above", "return size >= kLargeBytes ? kInvalLarge", "return size > kLargeBytes ? kInvalLarge"),
+    ("callers ignore flags", "const uint64_t want = uint64_t(lr) << 32 | uint64_t(flags & 0x7FFFFFFF) << 1 | 1;",
+     "const uint64_t want = uint64_t(lr) << 32 | 1;"),
+    ("callers not counted", "                calls[i].fetch_add(1, std::memory_order_relaxed);\n", ""),
+    ("callers bytes not counted", "                bytes[i].fetch_add(size, std::memory_order_relaxed);\n", ""),
+    ("callers never new", "                    if (isNew) *isNew = true;\n", ""),
+    ("callers first not kept", "                    firstSize[i].store(size, std::memory_order_relaxed);\n", ""),
+    ("callers full not other", "        other.fetch_add(1, std::memory_order_relaxed);\n", ""),
 ]
 
 def run(text):

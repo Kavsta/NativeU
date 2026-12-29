@@ -961,6 +961,7 @@ size_t load_results(size_t budget) {
                 g_total.compiled++;
                 g_codeBytes += (r.dksh.size() + DK_SHADER_CODE_ALIGNMENT - 1) & ~size_t(DK_SHADER_CODE_ALIGNMENT - 1);
                 R.perf.dkshLoads++;
+                yexp_count(g_yexp_dk_dksh_loads);  // (base/p8)
             } else {
                 code.state = ShaderCode::Failed;
                 code.error = "its DKSH does not load (code memory full or not valid: see above)";
@@ -1380,6 +1381,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     g_lastDrawTranslateNs.store(now_ns(), std::memory_order_relaxed);  // (this fork) translate_listed: the decompiler
     R.perf.shaders++;
     g_total.translations++;
+    yexp_count(g_yexp_dk_translations);  // (base/p8)
     auto owned = std::make_unique<Shader>();
     Shader* shader = owned.get();
     shader->key = key;

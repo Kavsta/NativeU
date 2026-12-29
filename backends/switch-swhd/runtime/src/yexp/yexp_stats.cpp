@@ -36,7 +36,7 @@ thread_local Role t_role = kRoleNone;
 
 namespace {
 using Cnt = std::atomic<uint64_t>;
-constexpr int kMaxThreads = 128, kMaxExtern = 72, kPresentRing = 8192, kOps = 10;
+constexpr int kMaxThreads = 128, kMaxExtern = 96, kPresentRing = 8192, kOps = 10;  // (base/p8: 96 counters)
 const char* const kWaitName[kWaits] = {"drawdone", "flip", "copy", "gpu", "mutex", "event", "msgsend", "msgrecv",
                                        "sleepq", "join", "rdv", "sleep", "queuefull", "core", "other"};
 const char* const kImpName[kImpCats] = {"gx2", "coreinit", "fs", "snd", "other"};
@@ -353,7 +353,7 @@ void print_group() {
     double cpu[kRoles] = {};
     int nthr[kRoles] = {};
     struct Top { double ms; char name[20]; };
-    std::vector<Top> top;
+    std::vector<Top> top, host;  // (base/p8) host: the runtime's own threads (kRoleNone: copy, png, sampler, SO helper, ..)
     {
         std::lock_guard<std::mutex> lk(g_mu);
         for (Thr& t : g_thr) {
@@ -365,6 +365,12 @@ void print_group() {
             cpu[t.role] += d;
             nthr[t.role]++;
             if (t.role == kRoleGuest && d > 0) { Top x; x.ms = d; snprintf(x.name, sizeof x.name, "%s", t.name); top.push_back(x); }
+            if (t.role == kRoleNone) {  // (base/p8) by name: several threads of one name add up
+                bool found = false;
+                for (Top& h : host)
+                    if (!strcmp(h.name, t.name)) { h.ms += d; found = true; }
+                if (!found) { Top x; x.ms = d; snprintf(x.name, sizeof x.name, "%s", t.name); host.push_back(x); }
+            }
             if (!t.alive) t.used = false;
         }
     }
@@ -378,6 +384,17 @@ void print_group() {
             blk(kRoleAudio), per(cpu[kRoleGuest]), nthr[kRoleGuest], top.size() > 0 ? top[0].name : "-",
             top.size() > 0 ? per(top[0].ms) : 0.0, top.size() > 1 ? top[1].name : "-", top.size() > 1 ? per(top[1].ms) : 0.0,
             top.size() > 2 ? top[2].name : "-", top.size() > 2 ? per(top[2].ms) : 0.0);
+    // (base/p8) the host threads' CPU (registered with kRoleNone; a thread that ended in the window still counts its part)
+    if (!host.empty()) {
+        std::string hs;
+        char b[64];
+        for (const Top& h : host) {
+            snprintf(b, sizeof b, " %s=%.3f", h.name, per(h.ms));
+            for (char* c = b + 1; *c && *c != '='; c++) if (*c == ' ') *c = '_';
+            hs += b;
+        }
+        log_msg("[yexp] host cpu_ms_f%s", hs.c_str());
+    }
     // main thread: imports vs guest code, display lists
     Snap cur;
     for (int i = 0; i < kImpCats; i++) { cur.imp_t[i] = g_imp_t[i].load(); cur.imp_c[i] = g_imp_c[i].load(); }

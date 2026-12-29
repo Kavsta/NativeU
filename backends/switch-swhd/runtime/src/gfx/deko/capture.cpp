@@ -35,6 +35,8 @@ Latte::E_GX2SURFFMT LatteTexture_ReconstructGX2Format(const Latte::LATTE_SQ_TEX_
 namespace yexp { extern std::atomic<int> g_shot_second; }
 #ifdef YEXP_HOME
 #include "../../yexp/yexp_keys.h"
+#include "../../yexp/yexp_stats.h"  // (base/p8) the picture writer on the stats' host line
+#include "gx2/yexp_gx2_counts.h"  // (base/p8) dk_captures
 #endif
 namespace gfxdk {
 
@@ -447,6 +449,7 @@ void log_capture_done(uint64_t frame) {  // (g_jobMutex held)
 }
 
 void worker_main(void*) {
+    YEXP_MARK_THREAD(yexp::kRoleNone, "png");  // (base/p8)
     // cores 0 and 2, core 0 first: the render thread holds core 2 (pinned there, gx2_core.cpp) and, alone on it at
     // this priority, the writer took 15-18 s per picture in Outset's heavy views
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 0, 0x5);
@@ -815,6 +818,7 @@ void capture_present(const DkImage& window, uint32_t ww, uint32_t wh, const Pres
     const uint64_t frame = R.frame + 1;
     if (!what || g_armedFrame != frame) return;
     g_capture = 0;
+    yexp_count(g_yexp_dk_captures);  // (base/p8) the hitch line names a capture frame
     const uint64_t t0 = now_ns();
     {
         std::lock_guard<std::mutex> lk(g_jobMutex);

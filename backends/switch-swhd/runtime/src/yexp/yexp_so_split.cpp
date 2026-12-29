@@ -4,10 +4,26 @@
 #include "yexp_so_split.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace yexp_so {
 
-Splitter::Splitter(void (*place)()) : place_(place) { thread_ = std::thread([this] { helper_main(); }); }
+Splitter::Splitter(void (*place)(), uint64_t spinNs) : place_(place), spinNs_(spinNs) {
+    thread_ = std::thread([this] { helper_main(); });
+}
+
+namespace {
+inline void relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+    __builtin_ia32_pause();
+#endif
+}
+uint64_t now_ns() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+}  // namespace
 
 Splitter::~Splitter() {
     {
@@ -44,7 +60,27 @@ void Splitter::work(Job& j, uint64_t* verts) {
 
 void Splitter::helper_main() {
     if (place_) place_();
+    bool worked = false;
     for (;;) {
+        // (base/p8) after a draw: poll for the next post up to spinNs_ (seq_cst with run()'s post: either the poster sees
+        // spinning_ and skips the wake while this still polls, or it wakes the wait below)
+        if (worked && spinNs_) {
+            spinning_.store(true);
+            const uint64_t t0 = now_ns();
+            bool seen = false;
+            for (uint32_t i = 1;; i++) {
+                const int s = state_.load();
+                if (s == kPosted || s == kQuit) {
+                    seen = s == kPosted;
+                    break;
+                }
+                if ((i & 15) == 0 && now_ns() - t0 >= spinNs_) break;
+                relax();
+            }
+            spinning_.store(false);
+            if (seen) spinHits_.fetch_add(1, std::memory_order_relaxed);
+        }
+        worked = false;
         {
             std::unique_lock<std::mutex> l(mu_);
             cv_.wait(l, [this] {
@@ -62,6 +98,7 @@ void Splitter::helper_main() {
         helperVerts_.fetch_add(verts, std::memory_order_relaxed);
         helperJobs_.fetch_add(1, std::memory_order_relaxed);
         state_.store(kDone, std::memory_order_release);
+        worked = true;
     }
 }
 
@@ -86,11 +123,14 @@ bool Splitter::run(const Kernel& k, uint32_t* regs, const Attr* attrs, uint32_t 
     j.oob.store(0, std::memory_order_relaxed);
     j.failed.store(false, std::memory_order_relaxed);
     j.haveRes = false;
-    {
-        std::lock_guard<std::mutex> l(mu_);
-        state_.store(kPosted, std::memory_order_release);
+    // (base/p8) a spinning helper sees the post itself; otherwise the lock (a helper between its wait check and the wait
+    // gets the notify after it) and the wake. seq_cst against the helper's spinning_ store / state_ load.
+    state_.store(kPosted);
+    if (!spinning_.load()) {
+        { std::lock_guard<std::mutex> l(mu_); }
+        cv_.notify_one();
+        wakes_.fetch_add(1, std::memory_order_relaxed);
     }
-    cv_.notify_one();
     work(j, nullptr);
     // the helper either never started (take the job back) or is running: wait for it to leave
     int expect = kPosted;

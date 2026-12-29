@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstdint>
 
 #define CHECK(x)                                                              \
     do {                                                                      \
@@ -45,6 +46,26 @@ int main() {
         CHECK(!g.fail() && !g.fail() && g.fail());
         CHECK(thread_sampler::kDropAfter == 3);
     }
+    {  // (base/p8) thread filter
+        using thread_sampler::tag_selected;
+        CHECK(tag_selected("game", nullptr) && tag_selected("game", "") && tag_selected(nullptr, nullptr));
+        CHECK(tag_selected("game", "game,render") && tag_selected("render", "game,render"));
+        CHECK(!tag_selected("gfl::ShadowMap:", "game,render") && !tag_selected(nullptr, "game"));
+        CHECK(tag_selected("{SYS Thread Def", "game,{SYS Thread Def") && tag_selected("renderer2", "render"));  // prefixes
+        CHECK(!tag_selected("ga", "game") && !tag_selected("ue3render", "render"));
+        CHECK(!tag_selected("x", ",") && tag_selected("game", ",game") && tag_selected("game", "x,,game"));
+    }
+    {  // (base/p8) hitch threshold against the pace
+        using thread_sampler::hitch_threshold_ns;
+        CHECK(hitch_threshold_ns(34, 0) == 34'000'000ull);
+        CHECK(hitch_threshold_ns(34, 1) == 34'000'000ull);         // 60 fps: 25 ms pace < 34
+        CHECK(hitch_threshold_ns(34, 2) == 50'049'999ull);         // 30 fps map: 1.5 x 33.37 ms
+        CHECK(hitch_threshold_ns(60, 2) == 60'000'000ull);
+        CHECK(hitch_threshold_ns(20, 1) == 25'024'999ull);
+        CHECK(thread_sampler::kVblankNs == 16'683'333ull);
+    }
+    CHECK(thread_sampler::round_interval_ns(4) == 1'000'000ull && thread_sampler::round_interval_ns(8) == 1'000'000ull &&
+          thread_sampler::round_interval_ns(9) == 5'000'000ull);
     puts("sampler_targets: ok");
     return 0;
 }

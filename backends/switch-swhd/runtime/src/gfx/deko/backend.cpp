@@ -1974,7 +1974,12 @@ void check_hitch(uint64_t now) {
     static int logged = 0;
     const uint64_t renderWait = gx2::render_thread_wait_ns();
     // (this fork) hitch mode of the sampler: a slow frame's samples to logs/hitch_*.samples (now_ns: ticks * 625 / 12)
+#ifdef YEXP_HOME
+    // (base/p8) with the game's pace: a 30 fps map frame is not slow at a 34 ms threshold
+    if (lastSwap) thread_sampler::mark_frame(lastSwap * 12 / 625, now * 12 / 625, R.frame, gx2::game_swap_interval());
+#else
     if (lastSwap) thread_sampler::mark_frame(lastSwap * 12 / 625, now * 12 / 625, R.frame);
+#endif
     if (lastSwap && now - lastSwap > 55'000'000ull) {
         g_hitches++;
         if (logged < 300) {

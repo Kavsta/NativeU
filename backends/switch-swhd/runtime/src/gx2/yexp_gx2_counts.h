@@ -27,6 +27,8 @@ extern std::atomic<uint64_t> g_yexp_gx2_special_state_on[9];
 extern std::atomic<uint64_t> g_yexp_gx2_so_vertices_skipped;  // count x instances of the skipped stream-out draws
 
 // ---- raw PM4 display lists (game thread; Yoshi's NW4F shader lists are PM4 patched with GX2PatchDisplayList)
+// (base/p8) for the hitch line's ext: shader translations and DKSH loads on the render thread, captures (pictures)
+extern std::atomic<uint64_t> g_yexp_dk_translations, g_yexp_dk_dksh_loads, g_yexp_dk_captures;
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_lists;        // PM4 lists called / copied (translated to commands)
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_regs;         // register words they set
 extern std::atomic<uint64_t> g_yexp_gx2_pm4_unhandled;    // packets not understood (skipped)

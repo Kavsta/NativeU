@@ -6,6 +6,10 @@
 // only), and the render thread returns only after the helper has left the draw. A helper that wakes late finds no
 // range left and touches nothing, so the render thread never waits for a wake-up, only for a range in flight.
 // Pure logic + std threads; `place` runs first on the helper thread (the glue pins it to a core there).
+// (base/p8) spinNs: after a draw the helper keeps polling for the next one that long before it parks (the stream-out draws
+// of a frame come in a row, ~100 us apart: a wake-up per draw cost about what the helper's share saved); the render
+// thread then posts without the lock and the wake. 0: parks at once (the old behaviour). The draws run whatever kernel
+// the Kernel carries (segments or the whole-program function: run_part keeps per-thread scratch).
 #pragma once
 #include <atomic>
 #include <condition_variable>
@@ -20,7 +24,7 @@ namespace yexp_so {
 
 class Splitter {
 public:
-    explicit Splitter(void (*place)() = nullptr);
+    explicit Splitter(void (*place)() = nullptr, uint64_t spinNs = 0);
     ~Splitter();
     Splitter(const Splitter&) = delete;
     Splitter& operator=(const Splitter&) = delete;
@@ -32,6 +36,8 @@ public:
     uint64_t helper_vertices() const { return helperVerts_.load(std::memory_order_relaxed); }
     uint64_t helper_jobs() const { return helperJobs_.load(std::memory_order_relaxed); }
     uint64_t unsplit() const { return unsplit_.load(std::memory_order_relaxed); }  // large draws run whole (overlap)
+    uint64_t spin_hits() const { return spinHits_.load(std::memory_order_relaxed); }  // (base/p8) draws found while spinning
+    uint64_t wakes() const { return wakes_.load(std::memory_order_relaxed); }         // (base/p8) posts that woke it
 
 private:
     enum : int { kIdle = 0, kPosted = 1, kRunning = 2, kDone = 3, kQuit = 4 };
@@ -55,11 +61,13 @@ private:
     void helper_main();
 
     void (*place_)();
+    uint64_t spinNs_ = 0;
     Job job_;
     std::atomic<int> state_{kIdle};
+    std::atomic<bool> spinning_{false};  // (base/p8) the helper polls state_: a post needs no wake
     std::mutex mu_;
     std::condition_variable cv_;
-    std::atomic<uint64_t> helperVerts_{0}, helperJobs_{0}, unsplit_{0};
+    std::atomic<uint64_t> helperVerts_{0}, helperJobs_{0}, unsplit_{0}, spinHits_{0}, wakes_{0};
     std::thread thread_;
 };
 

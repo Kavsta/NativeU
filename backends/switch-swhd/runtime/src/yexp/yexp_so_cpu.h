@@ -207,3 +207,7 @@ bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]);
 // the GX2 front end's entry points (yexp_so_glue.cpp; global namespace)
 bool yexp_so_cpu_on();  // YEXP_SO_CPU set
 bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32_t baseVertex, bool indexed);
+// (base/p8) a guest GX2Invalidate (render thread, command order); a save state loaded (any thread); the exit's table
+void yexp_so_cpu_invalidate(uint32_t flags, uint32_t addr, uint32_t size);
+void yexp_so_cpu_state_load();
+void yexp_so_cpu_report();

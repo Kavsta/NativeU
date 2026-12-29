@@ -113,6 +113,7 @@
 100644 runtime/src/yexp/yexp_so_diag.cpp
 100644 runtime/src/yexp/yexp_so_diag.h
 100644 runtime/src/yexp/yexp_so_glue.cpp
+100644 runtime/src/yexp/yexp_so_memo.h
 100644 runtime/src/yexp/yexp_so_reuse.cpp
 100644 runtime/src/yexp/yexp_so_reuse.h
 100644 runtime/src/yexp/yexp_so_split.cpp
@@ -226,6 +227,8 @@
 100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp
 100755 tools/swhdbase/test_so_cpu.sh
+100644 tools/swhdbase/test_so_memo.cpp
+100755 tools/swhdbase/test_so_memo.sh
 100644 tools/swhdbase/test_tex_check.cpp
 100755 tools/swhdbase/test_tex_check.sh
 100644 tools/swhdbase/test_word_defaults.cpp

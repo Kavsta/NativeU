@@ -7,7 +7,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
+#include <thread>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -835,10 +837,16 @@ static void t_fast_paths() {
 // the helper split: every fuzz program on many vertices, through one Splitter (grains 32..96), equals the
 // reference; also tiny draws (run here alone) and a refused draw (nothing written, run()'s answer)
 static void t_splitter() {
-    static yexp_so::Splitter sp;
+    // (base/p8) the plain helper and a spinning one (YEXP_SO_HELPER_SPIN_US) take turns; with SO_WHOLE the parts run the
+    // whole-program kernels
+    static yexp_so::Splitter plain;
+    static yexp_so::Splitter spinner(nullptr, 200'000'000);  // (long: the reference runs between its draws)
+    static yexp_so::Splitter shortSpin(nullptr, 20'000);     // 20 us, 3 ms between its draws: it parks, posts wake it
     Rng g{0xC0FFEEu};
-    int same = 0, total = 0;
-    for (int it = 0; it < 120; it++) {
+    int same = 0, total = 0, wholeParts = 0;
+    for (int it = 0; it < 180; it++) {
+        yexp_so::Splitter& sp = it % 3 == 1 ? spinner : it % 3 == 2 ? shortSpin : plain;
+        if (&sp == &shortSpin) std::this_thread::sleep_for(std::chrono::milliseconds(3));
         Prog p = fuzz_prog(g);
         Rig r;
         r.attr_f4(0, 0, {});
@@ -881,15 +889,28 @@ static void t_splitter() {
         Memory mf{f.mem.data(), Rig::readable};
         const bool okf = sp.run(*k, f.regs.data(), f.attrs.data(), 4, mf, d, 32 + 32 * g.below(3), &rf, &wf);
         total++;
+        wholeParts += rf.whole == 1;
         const bool eq = oka == okf && a.mem == f.mem && a.regs == f.regs && ra.oobFetches == rf.oobFetches &&
                         ra.bytes[0] == rf.bytes[0] && ra.written[1] == rf.written[1];
         same += eq;
         if (!eq) REQ(false, "split %d (count %u): ok %d/%d oob %u/%u", it, count, oka, okf, ra.oobFetches, rf.oobFetches);
     }
-    printf("splitter: %d of %d draws equal; helper took %llu vertices in %llu draws\n", same, total,
-           (unsigned long long)sp.helper_vertices(), (unsigned long long)sp.helper_jobs());
-    REQ(total > 100 && same == total && sp.helper_jobs() > 0, "splitter: %d of %d equal, helper took %llu vertices in %llu draws", same, total,
+    yexp_so::Splitter& sp = plain;
+    printf("splitter: %d of %d draws equal; helper took %llu + %llu vertices in %llu + %llu draws (spinning one: %llu found "
+           "while spinning, %llu woken); whole-program parts %d\n", same, total,
+           (unsigned long long)plain.helper_vertices(), (unsigned long long)spinner.helper_vertices(),
+           (unsigned long long)plain.helper_jobs(), (unsigned long long)spinner.helper_jobs(),
+           (unsigned long long)spinner.spin_hits(), (unsigned long long)spinner.wakes(), wholeParts);
+    REQ(total > 100 && same == total && plain.helper_jobs() > 0 && spinner.helper_jobs() > 0,
+        "splitter: %d of %d equal, helper took %llu vertices in %llu draws", same, total,
         (unsigned long long)sp.helper_vertices(), (unsigned long long)sp.helper_jobs());
+    REQ(plain.spin_hits() == 0 && plain.wakes() > 0, "no spin without the word");
+    REQ(spinner.spin_hits() > 0, "the spinning helper found draws while spinning (%llu)", (unsigned long long)spinner.spin_hits());
+    // (a post the render thread takes back before the helper starts counts a wake and no job: wakes >= jobs)
+    REQ(shortSpin.helper_jobs() > 0 && shortSpin.wakes() >= shortSpin.helper_jobs() && shortSpin.spin_hits() == 0,
+        "a short spin ends: every post woke it (%llu wakes, %llu jobs, %llu hits)", (unsigned long long)shortSpin.wakes(),
+        (unsigned long long)shortSpin.helper_jobs(), (unsigned long long)shortSpin.spin_hits());
+    REQ(!g_whole || wholeParts > 0, "SO_WHOLE: the split draws ran whole-program kernels (%d)", wholeParts);
     // stream-out over the kcache block it reads: not split_safe, run whole (a split re-reads the constants per range)
     {
         Rig r;

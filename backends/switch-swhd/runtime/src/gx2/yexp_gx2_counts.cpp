@@ -9,6 +9,7 @@ std::atomic<uint64_t> g_yexp_gx2_draws_submitted{0}, g_yexp_gx2_draws_skip_strea
     g_yexp_gx2_draws_skip_other{0}, g_yexp_gx2_format_unsupported{0};
 std::atomic<uint64_t> g_yexp_gx2_special_state_on[9];
 std::atomic<uint64_t> g_yexp_gx2_so_vertices_skipped{0};
+std::atomic<uint64_t> g_yexp_dk_translations{0}, g_yexp_dk_dksh_loads{0}, g_yexp_dk_captures{0};  // (base/p8)
 std::atomic<uint64_t> g_yexp_gx2_pm4_lists{0}, g_yexp_gx2_pm4_regs{0}, g_yexp_gx2_pm4_unhandled{0},
     g_yexp_gx2_dl_copies{0};
 std::atomic<uint64_t> g_yexp_gx2_ublock_binds{0}, g_yexp_gx2_ublock_bind_bytes{0}, g_yexp_gx2_ublock_upload_bytes{0};
@@ -56,6 +57,9 @@ struct YexpGx2Register {
             {"gx2_sh_compiles_bg", &g_yexp_gx2_shader_compiles_bg},
             {"gx2_sh_sync_waits", &g_yexp_gx2_shader_sync_waits},
             {"gx2_sh_sync_wait_ns", &g_yexp_gx2_shader_sync_wait_ns},
+            {"dk_translations", &g_yexp_dk_translations},  // (base/p8)
+            {"dk_dksh_loads", &g_yexp_dk_dksh_loads},
+            {"dk_captures", &g_yexp_dk_captures},
         };
         static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "the stats line reads counters as uint64");
         for (const auto& c : list) yexp::register_counter(c.name, (const void*)c.counter);

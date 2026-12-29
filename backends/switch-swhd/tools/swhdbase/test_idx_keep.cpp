@@ -129,9 +129,31 @@ static void t_memo() {
     REQ(first == HashMemo::kRehash, "new key's rehash turn %u", first);
 }
 
+// (base/p8) attribute invalidates by size class and caller
+static void t_callers() {
+    using namespace idxkeep;
+    REQ(inval_class(1, 0) == kInvalWhole && inval_class(0x41, 0xFFFFFFFF) == kInvalWhole, "size 0 / all: every page");
+    REQ(inval_class(1, kWholeBytes) == kInvalWhole && inval_class(1, kWholeBytes - 1) == kInvalLarge, "16 MiB edge");
+    REQ(inval_class(1, kLargeBytes) == kInvalLarge && inval_class(1, kLargeBytes - 1) == kInvalSmall, "1 MiB edge");
+    REQ(inval_class(4, 0) == kInvalSmall && inval_class(0x48, 0) == kInvalSmall, "not an attribute invalidate");
+    REQ(kWholeBytes == (16u << 20), "PageSeq's window");
+    auto t = std::make_unique<InvalCallers>();
+    bool isNew = false;
+    REQ(t->record(0x02001000, 0x41, 0x10000000, 0, &isNew) == 0 && isNew, "first caller, new");
+    REQ(t->record(0x02001000, 0x41, 0x10000000, 0, &isNew) == 0 && !isNew, "same caller again");
+    REQ(t->record(0x02001000, 0x1, 0x20000000, 4u << 20, &isNew) == 1 && isNew, "same lr, other flags: own slot");
+    REQ(t->calls[0].load() == 2 && t->calls[1].load() == 1 && t->bytes[1].load() == (4u << 20), "counts");
+    REQ(t->lr(1) == 0x02001000 && t->flags(1) == 1 && t->flags(0) == 0x41, "id fields");
+    REQ(t->firstAddr[1].load() == 0x20000000 && t->firstSize[1].load() == (4u << 20), "first call kept");
+    for (uint32_t i = 2; i < InvalCallers::kSlots; i++) REQ(t->record(0x03000000 + i * 4, 1, 0, 0) == int(i), "slot %u", i);
+    REQ(t->record(0x04000000, 1, 0, 0, &isNew) == -1 && !isNew && t->other.load() == 1, "table full: other");
+    REQ(t->record(0x02001000, 0x41, 0, 0) == 0 && t->calls[0].load() == 3, "known callers still counted when full");
+}
+
 int main() {
     t_pages();
     t_memo();
+    t_callers();
     printf("idx_keep tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

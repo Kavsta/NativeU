@@ -45,6 +45,15 @@ MUTATIONS = [
     (ST, "order lost", "        if (k != i) list[k] = list[i];\n        k++;", "        if (k != i) list[k] = list[n - 1 - (i - k)];\n        k++;"),
     (ST, "drop after 4", "constexpr uint32_t kDropAfter = 3;", "constexpr uint32_t kDropAfter = 4;"),
     (ST, "success keeps the streak", "    void ok() { n = 0; }", "    void ok() {}"),
+    # (base/p8) sampler rules
+    (ST, "filter empty list selects none", "if (!list || !*list) return true;", "if (!list) return true;"),
+    (ST, "filter exact names only", "if (n && strncmp(tag, p, n) == 0) return true;", "if (n && strncmp(tag, p, n) == 0 && !tag[n]) return true;"),
+    (ST, "filter first entry only", "        if (!e) return false;\n        p = e + 1;", "        return false;"),
+    (ST, "filter empty entry matches", "if (n && strncmp(tag, p, n) == 0) return true;", "if (strncmp(tag, p, n) == 0) return true;"),
+    (ST, "hitch pace ignored", "return t > pace ? t : pace;", "return t;"),
+    (ST, "hitch pace x1", "* kVblankNs * 3 / 2;", "* kVblankNs;"),
+    (ST, "hitch pace wins always", "return t > pace ? t : pace;", "return pace ? pace : t;"),
+    (ST, "interval 5 ms at 8", "return threads > 8 ?", "return threads >= 8 ?"),
     # (base/p7) YEXP_MUTEX_SPIN_US
     (MS, "spins on a free mutex", "if (!spin_ns || !o || o == self) return false;", "if (!spin_ns || o == self) return false;"),
     (MS, "spins on its own mutex", "if (!spin_ns || !o || o == self) return false;", "if (!spin_ns || !o) return false;"),

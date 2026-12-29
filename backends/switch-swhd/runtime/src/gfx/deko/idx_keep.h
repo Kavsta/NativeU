@@ -13,6 +13,7 @@
 //    new hash).
 // Pure (no runtime / deko3d): host unit tests in tools/swhdbase/test_idx_keep.cpp. Render thread only.
 #pragma once
+#include <atomic>
 #include <cstdint>
 
 namespace idxkeep {
@@ -75,6 +76,50 @@ struct HashMemo {
         x.used = true;
         return !isStale;
     }
+};
+
+// (base/p8) Why the remembered hash never applied on HW (idx_keep_nohash 0 in q-p7): attribute invalidates (flag 1) that
+// mark every page (size 0 or >= kWholeBytes) or many (>= kLargeBytes), counted per caller (the guest lr of GX2Invalidate,
+// gx2_core.cpp). kSlots callers are kept (the first ones seen, lock-free); more go to `other`. Any game thread.
+constexpr uint32_t kWholeBytes = PageSeq::kSlots << PageSeq::kShift;  // 16 MiB: PageSeq marks every page
+constexpr uint32_t kLargeBytes = 1u << 20;
+enum InvalClass : int { kInvalSmall = 0, kInvalLarge = 1, kInvalWhole = 2 };
+inline InvalClass inval_class(uint32_t flags, uint32_t size) {
+    if (!(flags & 1)) return kInvalSmall;
+    if (size == 0 || size >= kWholeBytes) return kInvalWhole;
+    return size >= kLargeBytes ? kInvalLarge : kInvalSmall;
+}
+struct InvalCallers {
+    static constexpr int kSlots = 8;
+    std::atomic<uint64_t> id[kSlots] = {};  // lr << 32 | flags << 1 | 1 (0 = free)
+    std::atomic<uint64_t> calls[kSlots] = {}, bytes[kSlots] = {};
+    std::atomic<uint32_t> firstAddr[kSlots] = {}, firstSize[kSlots] = {};
+    std::atomic<uint64_t> other{0};
+    // the caller's slot (claimed on its first call: *isNew), -1 when the table is full
+    int record(uint32_t lr, uint32_t flags, uint32_t addr, uint32_t size, bool* isNew = nullptr) {
+        const uint64_t want = uint64_t(lr) << 32 | uint64_t(flags & 0x7FFFFFFF) << 1 | 1;
+        if (isNew) *isNew = false;
+        for (int i = 0; i < kSlots; i++) {
+            uint64_t cur = id[i].load(std::memory_order_acquire);
+            if (cur == 0) {
+                if (id[i].compare_exchange_strong(cur, want, std::memory_order_acq_rel)) {
+                    firstAddr[i].store(addr, std::memory_order_relaxed);
+                    firstSize[i].store(size, std::memory_order_relaxed);
+                    if (isNew) *isNew = true;
+                    cur = want;
+                }
+            }
+            if (cur == want) {
+                calls[i].fetch_add(1, std::memory_order_relaxed);
+                bytes[i].fetch_add(size, std::memory_order_relaxed);
+                return i;
+            }
+        }
+        other.fetch_add(1, std::memory_order_relaxed);
+        return -1;
+    }
+    uint32_t lr(int i) const { return uint32_t(id[i].load(std::memory_order_relaxed) >> 32); }
+    uint32_t flags(int i) const { return uint32_t(id[i].load(std::memory_order_relaxed) >> 1) & 0x7FFFFFFF; }
 };
 
 }  // namespace idxkeep

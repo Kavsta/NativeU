@@ -29,7 +29,12 @@ void remove_current_thread();
 // 40 by default), sampling runs for the whole session and only the frames longer than the threshold are written,
 // to logs/hitch_<n>.samples (tools/switch/main_profile.py --hitches). start_flagged: once the frame threads run.
 void start_flagged();
-// the render thread's present: a frame from startTick to endTick (armGetSystemTick); cheap when hitch mode is off
-void mark_frame(uint64_t startTick, uint64_t endTick, uint64_t frame);
+// the render thread's present: a frame from startTick to endTick (armGetSystemTick); cheap when hitch mode is off.
+// (base/p8) interval: the game's swap interval in vblanks (0 = not known): a frame is slow above max(threshold, 1.5 x it)
+void mark_frame(uint64_t startTick, uint64_t endTick, uint64_t frame, uint32_t interval = 0);
+// (base/p8) YEXP_HITCH_AT_FILE: every file the game opens (any thread); the first matching one starts the hitch mode
+void hitch_file_opened(const char* path);
+// (base/p8) at the yexp exit: the hitch mode's writer gets 3 s to finish, then one line says what was written
+void exit_report();
 #endif
 }

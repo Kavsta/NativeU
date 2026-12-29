@@ -5,6 +5,13 @@
 // thread is paused. Files: logs/prof_<n>.samples (the Windows backend's format, WWHDSAMP1, plus the executable's
 // base on a "base" line) for tools/switch/main_profile.py. A counting build (WWHD_RECOMP_COUNT_CALLS, #65) also gets
 // logs/prof_<n>.counts: the listed functions' calls during the run, for the cost per call.
+// (base/p8) A timed run (start) and the hitch mode take a thread filter (YEXP_PROF_THREADS / YEXP_HITCH_THREADS: a comma
+// list of tag prefixes, sampler_targets.h); the files are written by a writer thread of their own (the sampler never
+// waits for the SD card: q-p7/02 got 21.6 rounds a second of 200 because every sample went through stdio's small
+// buffer to the card), the sampler and its writer run on core 3 when the process may use it (cores::allowed()), and
+// a timed run logs its rounds per second. Hitch mode: YEXP_HITCH_AT_FILE=<part of a guest path> starts it at the first
+// open of such a file (the level) instead of frame 120; a frame is slow above max(threshold, 1.5 x the game's pace);
+// exit_report() (the yexp exit) lets the writer finish (3 s at most) and logs what was written.
 #include "thread_sampler.h"
 
 #include <switch.h>
@@ -20,11 +27,18 @@
 #include <vector>
 
 #include "../runtime.h"
+#include "cores_switch.h"
 #include "host.h"
 #include "sampler_targets.h"
 #ifdef YEXP_HOME
 #include "../yexp/yexp_home.h"
 #include "../yexp/yexp_prof_text.h"
+#include "../yexp/yexp_stats.h"  // (base/p8) the sampler and its writers on the stats' host line
+#define TS_MARK(name) YEXP_MARK_THREAD(yexp::kRoleNone, name)
+#define TS_MARK_END() YEXP_MARK_THREAD_END()
+#else
+#define TS_MARK(name)
+#define TS_MARK_END()
 #endif
 
 // the recompiler's call counters (table.c; none unless the game code was made with WWHD_RECOMP_COUNT_CALLS)
@@ -159,15 +173,127 @@ void write_sample(FILE* out, const Sample& s) {
     fwrite(s.frames, 8, s.count, out);
 }
 
-FILE* open_samples(const char* kind, int n, char* path, size_t pathSize) {
+// (base/p8) the header names the selected threads only: a sample's thread number is its index in `sel`
+FILE* open_samples(const char* kind, const std::vector<int>& sel, char* path, size_t pathSize) {
     snprintf(path, pathSize, "logs/%s_%llu.samples", kind, (unsigned long long)(armGetSystemTick() / 19200000));
     FILE* out = fopen(path, "wb");
     if (!out) return nullptr;
-    fprintf(out, "WWHDSAMP1 %d\n", n);
-    for (int i = 0; i < n; i++) fprintf(out, "%s\n", g_targets[i].tag);
+    fprintf(out, "WWHDSAMP1 %d\n", int(sel.size()));
+    for (int i : sel) fprintf(out, "%s\n", g_targets[i].tag);
     fprintf(out, "base %llx\n", (unsigned long long)host::executable_base());
     return out;
 }
+
+// (base/p8) the registered threads a run samples: every one, or those whose tag starts with an entry of the word's list
+std::vector<int> selected(const char* word) {
+    const char* list = getenv(word);
+    std::vector<int> sel;
+    const int n = g_count.load();
+    for (int i = 0; i < n; i++)
+        if (tag_selected(g_targets[i].tag, list)) sel.push_back(i);
+    if (list && *list) LOG("[profile] %s=%s: %zu of %d threads", word, list, sel.size(), n);
+    return sel;
+}
+
+// (base/p8) the sampler's threads: core 3 when the process may use it (no game thread there), else core 0 as before
+int sampler_core() { return cores::allowed() ? 3 : 0; }
+
+// (base/p8) a file written by a thread of its own: the sampler appends whole records to `pending` and wakes it; the
+// file is opened for each write and closed after it (the console's file system refuses to read a file open for
+// writing: the debug server's "get" during the session; a HOME close keeps what was written). Text (hitch mode in
+// YEXP_HOME builds): the records also go to a text file (yexp_prof_text.h) through a 256 KiB stdio buffer.
+struct BgWriter {
+    static constexpr size_t kMaxPending = 16u << 20;  // bytes waiting; more are dropped (counted)
+    std::mutex mu;
+    std::vector<uint8_t> pending;
+    uint64_t droppedBytes = 0;     // (mu)
+    uint64_t written = 0, textBytes = 0, textRecords = 0;  // (writer thread; read after `done` or at exit)
+    std::atomic<bool> busy{false}, quit{false}, done{false};
+    CondVar cv;
+    Mutex cvMu;
+    Thread thread;
+    char path[96] = {};
+    std::string textPath;           // "" = no text copy
+    uint64_t textBase = 0;
+    bool textFailed = false;
+    const char* name = "writer";
+
+    void put(const std::vector<uint8_t>& chunk) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (pending.size() + chunk.size() <= kMaxPending) pending.insert(pending.end(), chunk.begin(), chunk.end());
+            else droppedBytes += chunk.size();
+        }
+        condvarWakeOne(&cv);
+    }
+    size_t pending_bytes() {
+        std::lock_guard<std::mutex> lk(mu);
+        return pending.size();
+    }
+    void write_some(std::vector<uint8_t>& take) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            take.swap(pending);
+            busy.store(!take.empty());
+        }
+        if (take.empty()) return;
+        if (FILE* out = fopen(path, "ab")) {
+            written += fwrite(take.data(), 1, take.size(), out);
+            fclose(out);
+        }
+#ifdef YEXP_HOME
+        if (!textPath.empty() && !textFailed) {
+            static char buf[256 * 1024];  // (one text writer per session: the hitch mode's)
+            FILE* t = fopen(textPath.c_str(), "a");
+            if (t) setvbuf(t, buf, _IOFBF, sizeof buf);
+            const long at = t ? ftell(t) : 0;
+            if (!t || !yexp_prof_text::chunk_to_text(take.data(), take.size(), t, textBase, &textRecords)) {
+                textFailed = true;
+                LOG("[profile] %s: %s not written (%s)", name, textPath.c_str(), t ? "damaged chunk" : "cannot open");
+            }
+            if (t) {
+                fflush(t);
+                const long end = ftell(t);
+                if (end > at) textBytes += uint64_t(end - at);
+                fclose(t);
+            }
+        }
+#endif
+        take.clear();
+        busy.store(false);
+    }
+    static void run(void* arg) {
+        BgWriter& w = *static_cast<BgWriter*>(arg);
+        TS_MARK("sampler writer");
+        std::vector<uint8_t> take;
+        for (;;) {
+            mutexLock(&w.cvMu);
+            condvarWaitTimeout(&w.cv, &w.cvMu, 200'000'000ull);
+            mutexUnlock(&w.cvMu);
+            w.write_some(take);
+            if (w.quit.load() && w.pending_bytes() == 0) break;
+        }
+        TS_MARK_END();
+        w.done.store(true);
+    }
+    bool start(const char* who) {
+        name = who;
+        mutexInit(&cvMu);
+        condvarInit(&cv);
+        // below the game's threads (it only waits for the SD card)
+        return R_SUCCEEDED(threadCreate(&thread, run, this, nullptr, 64 * 1024, 0x3B, sampler_core())) &&
+               R_SUCCEEDED(threadStart(&thread));
+    }
+    // waits up to `ms` for what is pending to be written; true when nothing is left
+    bool drain(uint64_t ms) {
+        for (uint64_t t = 0; t < ms; t += 10) {
+            if (pending_bytes() == 0 && !busy.load()) return true;
+            condvarWakeOne(&cv);
+            svcSleepThread(10'000'000);
+        }
+        return pending_bytes() == 0 && !busy.load();
+    }
+};
 
 // logs/prof_<n>.counts beside the samples (WWHDCALLS1): the run's seconds and frames, then per counted function its
 // canonical address, its calls during the run (every thread's) and 1 when its callers use an inline copy
@@ -185,72 +311,109 @@ void write_counts(const char* samplesPath, const std::vector<unsigned long long>
     LOG("[profile] %s: calls of %u functions", path.c_str(), g_recomp_count_n);
 }
 
+void append(std::vector<uint8_t>& b, const Sample& s);
+BgWriter g_timedWriter;  // (one timed run at a time: start() refuses while one runs)
+
 void sampler_main(void*) {
-    const int n = g_count.load();
+    TS_MARK("sampler");
+    const std::vector<int> sel = selected("YEXP_PROF_THREADS");
+    const int n = int(sel.size());
     char path[96];
-    FILE* out = open_samples("prof", n, path, sizeof path);
+    FILE* out = n ? open_samples("prof", sel, path, sizeof path) : nullptr;
     if (!out) {
-        set_status("cannot write logs/");
+        set_status(n ? "cannot write logs/" : "no thread selected (YEXP_PROF_THREADS)");
+        TS_MARK_END();
         g_running = false;
         return;
     }
+    fclose(out);  // (the samples go through the writer thread from here)
+    BgWriter& w = g_timedWriter;
+    snprintf(w.path, sizeof w.path, "%s", path);
+    w.written = 0;
+    w.droppedBytes = 0;
+    w.quit = false;
+    w.done = false;
+    const bool ownWriter = w.start("prof writer");
     // (plain counters, read while the game runs: a count can be off by the calls in flight)
     std::vector<unsigned long long> counts(g_recomp_counts, g_recomp_counts + g_recomp_count_n);
     const uint64_t firstFrame = render::frame_count();
-    std::vector<Sample> batch;
-    batch.reserve(2048);
-    uint64_t samples = 0, failed = 0, pausedNs = 0, worstNs = 0;
+    std::vector<uint8_t> chunk;
+    chunk.reserve(256 * 1024);
+    uint64_t samples = 0, failed = 0, pausedNs = 0, worstNs = 0, rounds = 0;
     const uint64_t start = armGetSystemTick();
-    uint64_t lastFlush = start;
+    uint64_t lastHand = start;
     Result lastError = 0;
-    // (scbl-nx) every guest thread (SCBL_PROFILE): a round every 5 ms keeps the file and the pauses small
-    const uint64_t intervalNs = n > 8 ? 5'000'000 : 1'000'000;
+    // (scbl-nx) every guest thread (SCBL_PROFILE): a round every 5 ms keeps the file and the pauses small; (base/p8) a
+    // filtered run of up to 8 threads: every ms
+    const uint64_t intervalNs = round_interval_ns(n);
     std::vector<uint64_t> failedBy(n, 0);
     std::vector<FailStreak> streak(n);
     std::vector<uint8_t> dropped(n, 0);  // (yoshi-exp) exited during the run, or failing kDropAfter times in a row
+    auto hand = [&](bool all) {  // the chunk to the writer (or, without one, straight to the file)
+        if (chunk.empty()) return;
+        if (ownWriter) w.put(chunk);
+        else if (FILE* f = fopen(path, "ab")) {
+            w.written += fwrite(chunk.data(), 1, chunk.size(), f);
+            fclose(f);
+        }
+        chunk.clear();
+        (void)all;
+    };
     for (;;) {
         svcSleepThread(intervalNs);
-        for (int i = 0; i < n; i++) {
-            if (dropped[i]) continue;
+        for (int j = 0; j < n; j++) {
+            if (dropped[j]) continue;
+            const int i = sel[j];
             if (target_gone(g_targets[i])) {
-                dropped[i] = 1;
+                dropped[j] = 1;
                 continue;
             }
             Sample s{};
             const uint64_t f0 = failed;
             if (!sample_thread(i, s, pausedNs, worstNs, failed, lastError)) {
-                failedBy[i] += failed - f0;
-                if (streak[i].fail()) dropped[i] = 1;
+                failedBy[j] += failed - f0;
+                if (streak[j].fail()) dropped[j] = 1;
                 continue;
             }
-            streak[i].ok();
+            s.thread = uint32_t(j);  // (the header lists the selected threads)
+            streak[j].ok();
             samples++;
-            batch.push_back(s);
+            append(chunk, s);
         }
+        rounds++;
         const uint64_t now = armGetSystemTick();
         const double elapsed = double(ticks_ns(now - start)) / 1e9;
-        if (ticks_ns(now - lastFlush) >= 1'000'000'000 || batch.size() >= 2000) {
-            for (const Sample& s : batch) write_sample(out, s);
-            fflush(out);
-            batch.clear();
-            lastFlush = now;
+        if (ticks_ns(now - lastHand) >= 100'000'000 || chunk.size() >= 192 * 1024) {
+            hand(false);
+            lastHand = now;
         }
         if (elapsed >= g_seconds) break;
     }
-    for (const Sample& s : batch) write_sample(out, s);
-    fclose(out);
+    hand(true);
+    const double secs = double(ticks_ns(armGetSystemTick() - start)) / 1e9;
+    if (ownWriter) {
+        w.quit = true;
+        condvarWakeOne(&w.cv);
+        threadWaitForExit(&w.thread);
+        threadClose(&w.thread);
+    }
     if (g_recomp_count_n)
-        write_counts(path, counts, double(ticks_ns(armGetSystemTick() - start)) / 1e9, render::frame_count() - firstFrame);
-    char b[256];
-    snprintf(b, sizeof b, "%s: %llu samples, %llu failed (last 0x%x), paused %.1f us a sample (worst %.0f us)", path,
-             (unsigned long long)samples, (unsigned long long)failed, unsigned(lastError),
-             samples ? double(pausedNs) / 1e3 / double(samples + failed) : 0.0, double(worstNs) / 1e3);
+        write_counts(path, counts, secs, render::frame_count() - firstFrame);
+    char b[320];
+    snprintf(b, sizeof b, "%s: %llu samples, %llu failed (last 0x%x), paused %.1f us a sample (worst %.0f us); %llu rounds "
+             "of %d threads in %.1f s = %.0f rounds/s (interval %llu us, core %d%s); %llu KiB written, %llu KiB dropped",
+             path, (unsigned long long)samples, (unsigned long long)failed, unsigned(lastError),
+             samples ? double(pausedNs) / 1e3 / double(samples + failed) : 0.0, double(worstNs) / 1e3,
+             (unsigned long long)rounds, n, secs, secs > 0 ? double(rounds) / secs : 0.0,
+             (unsigned long long)(intervalNs / 1000), sampler_core(), ownWriter ? "" : ", no writer thread",
+             (unsigned long long)(w.written >> 10), (unsigned long long)(w.droppedBytes >> 10));
     LOG("[profile] %s", b);
-    for (int i = 0; i < n; i++)
-        if (failedBy[i] || dropped[i])
-            LOG("[profile]   %s: %llu failed%s", g_targets[i].tag, (unsigned long long)failedBy[i],
-                dropped[i] ? ", dropped (exited)" : "");
+    for (int j = 0; j < n; j++)
+        if (failedBy[j] || dropped[j])
+            LOG("[profile]   %s: %llu failed%s", g_targets[sel[j]].tag, (unsigned long long)failedBy[j],
+                dropped[j] ? ", dropped (exited)" : "");
     set_status(b);
+    TS_MARK_END();
     g_running = false;
 }
 
@@ -273,21 +436,18 @@ std::atomic<bool> g_hitchMode{false};
 std::atomic<uint32_t> g_thresholdMs{40};
 uint64_t g_droppedMarks = 0;  // (under g_markMu) frames not queued: the queue was full
 
-// the file is written by its own thread: the sampler must not wait for the SD card (a warp's slow frames come in a row
-// while the game loads from it, and a sampler blocked in fwrite took no samples in them: 34 of 136 frames, console)
-constexpr size_t kMaxPending = 16u << 20;  // bytes waiting for the writer; more are dropped (counted)
-std::mutex g_writeMu;
-CondVar g_writeCv;
-Mutex g_writeCvMu;
-std::vector<uint8_t> g_pending;
-uint64_t g_droppedBytes = 0;  // (under g_writeMu)
-char g_hitchPath[96];
+// the file is written by its own thread (BgWriter): the sampler must not wait for the SD card (a warp's slow frames
+// come in a row while the game loads from it, and a sampler blocked in fwrite took no samples in them: 34 of 136
+// frames, console)
+BgWriter g_hitchWriter;
 // (base/p7, YEXP_HOME builds) YEXP_HITCH_MS=<ms>: hitch mode by env word (no card flag), and its records also go to the
 // run folder as text (hitch-samples.txt, yexp_prof_text.h format: the remote agent serves .txt only). Written by the
-// writer thread after each binary write.
+// writer thread after each binary write. (base/p8) Through a 256 KiB stdio buffer: in q-p7/01 the text writer fell
+// behind (fprintf per record through the default buffer) and the run ended with 143 of 347 slow frames still pending
+// and the text file cut in a record (the binary side had dropped nothing).
 bool g_hitchText = false;
-uint64_t g_hitchTextBase = 0, g_hitchTextRecords = 0;
-bool g_hitchTextFailed = false;
+std::atomic<uint64_t> g_hitchWritten{0}, g_hitchTruncated{0};  // (base/p8) frames written / longer than the ring (exit_report)
+std::atomic<uint64_t> g_hitchSamples{0};
 
 void append(std::vector<uint8_t>& b, const Sample& s) {
     const size_t at = b.size();
@@ -297,73 +457,44 @@ void append(std::vector<uint8_t>& b, const Sample& s) {
     memcpy(b.data() + at + 8, s.frames, 8 * size_t(s.count));
 }
 
-void writer_main(void*) {
-    std::vector<uint8_t> take;
-    for (;;) {
-        mutexLock(&g_writeCvMu);
-        condvarWaitTimeout(&g_writeCv, &g_writeCvMu, 1'000'000'000ull);
-        mutexUnlock(&g_writeCvMu);
-        {
-            std::lock_guard<std::mutex> lk(g_writeMu);
-            take.swap(g_pending);
-        }
-        if (take.empty()) continue;
-        // opened for each write and closed after it: the console's file system refuses to read a file open for
-        // writing (the debug server's "get" during the session), and a HOME close keeps what was written
-        if (FILE* out = fopen(g_hitchPath, "ab")) {
-            fwrite(take.data(), 1, take.size(), out);
-            fclose(out);
-        }
-#ifdef YEXP_HOME
-        if (g_hitchText && !g_hitchTextFailed) {
-            FILE* t = fopen(yexp::run_file("hitch-samples.txt").c_str(), "a");
-            if (!t || !yexp_prof_text::chunk_to_text(take.data(), take.size(), t, g_hitchTextBase, &g_hitchTextRecords)) {
-                g_hitchTextFailed = true;
-                LOG("[profile] hitch mode: hitch-samples.txt not written (%s)", t ? "damaged chunk" : "cannot open");
-            }
-            if (t) fclose(t);
-        }
-#endif
-        take.clear();
-    }
-}
-
 void hitch_main(void*) {
-    const int n = g_count.load();
+    TS_MARK("sampler");
+    const std::vector<int> sel = selected("YEXP_HITCH_THREADS");
+    const int n = int(sel.size());
     char path[96];
-    FILE* out = open_samples("hitch", n, path, sizeof path);
+    FILE* out = n ? open_samples("hitch", sel, path, sizeof path) : nullptr;
     if (!out) {
-        LOG("[profile] hitch mode: cannot write logs/");
+        LOG("[profile] hitch mode: %s", n ? "cannot write logs/" : "no thread selected (YEXP_HITCH_THREADS)");
+        TS_MARK_END();
         g_hitchMode = false;
         g_running = false;
         return;
     }
     fclose(out);
-    snprintf(g_hitchPath, sizeof g_hitchPath, "%s", path);
+    BgWriter& w = g_hitchWriter;
+    snprintf(w.path, sizeof w.path, "%s", path);
 #ifdef YEXP_HOME
     if (g_hitchText) {  // the text header now, from the binary one just written
         FILE* in = fopen(path, "rb");
-        FILE* t = fopen(yexp::run_file("hitch-samples.txt").c_str(), "w");
-        const bool ok = in && t && yexp_prof_text::header_to_text(in, t, &g_hitchTextBase);
+        const std::string tp = yexp::run_file("hitch-samples.txt");
+        FILE* t = fopen(tp.c_str(), "w");
+        const bool ok = in && t && yexp_prof_text::header_to_text(in, t, &w.textBase);
         if (in) fclose(in);
         if (t) fclose(t);
-        if (!ok) g_hitchText = false;
+        if (ok) w.textPath = tp;
         LOG("[profile] hitch mode: text copy %s", ok ? "hitch-samples.txt in the run folder" : "NOT made (header)");
     }
 #endif
-    mutexInit(&g_writeCvMu);
-    condvarInit(&g_writeCv);
-    static Thread writer;
-    // below the game's threads (it only waits for the SD card), on core 0 as the sampler
-    if (R_FAILED(threadCreate(&writer, writer_main, nullptr, nullptr, 64 * 1024, 0x3B, 0)) || R_FAILED(threadStart(&writer))) {
+    if (!w.start("hitch mode")) {
         LOG("[profile] hitch mode: cannot start the writer thread");
+        TS_MARK_END();
         g_hitchMode = false;
         g_running = false;
         return;
     }
     std::vector<uint8_t> chunk;
-    LOG("[profile] hitch mode: %d threads sampled every ms, frames over %u ms written to %s", n, g_thresholdMs.load(),
-        path);
+    LOG("[profile] hitch mode: %d threads sampled every ms on core %d, frames over max(%u ms, 1.5 x the game's pace) "
+        "written to %s", n, sampler_core(), g_thresholdMs.load(), path);
     std::vector<Sample> ring(size_t(kRing) * n);
     std::vector<uint64_t> ringTick(kRing, 0);
     std::vector<uint8_t> ringOk(size_t(kRing) * n, 0);
@@ -376,14 +507,16 @@ void hitch_main(void*) {
         svcSleepThread(1'000'000);
         const int slot = int(round % kRing);
         ringTick[slot] = armGetSystemTick();
-        for (int i = 0; i < n; i++) {
-            Sample& s = ring[size_t(slot) * n + i];
-            if (!dropped[i] && target_gone(g_targets[i])) {
-                dropped[i] = 1;
+        for (int j = 0; j < n; j++) {
+            const int i = sel[j];
+            Sample& s = ring[size_t(slot) * n + j];
+            if (!dropped[j] && target_gone(g_targets[i])) {
+                dropped[j] = 1;
                 LOG("[profile] hitch mode: %s exited, no longer sampled", g_targets[i].tag);
             }
-            const bool ok = !dropped[i] && sample_thread(i, s, pausedNs, worstNs, failed, lastError);
-            ringOk[size_t(slot) * n + i] = ok;
+            const bool ok = !dropped[j] && sample_thread(i, s, pausedNs, worstNs, failed, lastError);
+            if (ok) s.thread = uint32_t(j);  // (the header lists the selected threads)
+            ringOk[size_t(slot) * n + j] = ok;
             samples += ok;
         }
         round++;
@@ -419,40 +552,62 @@ void hitch_main(void*) {
             for (uint64_t r = first; r < round; r++) {
                 const int sl = int(r % kRing);
                 if (ringTick[sl] < m.start || ringTick[sl] > m.end) continue;
-                for (int i = 0; i < n; i++)
-                    if (ringOk[size_t(sl) * n + i]) append(chunk, ring[size_t(sl) * n + i]);
+                for (int j = 0; j < n; j++)
+                    if (ringOk[size_t(sl) * n + j]) append(chunk, ring[size_t(sl) * n + j]);
             }
             written++;
             if (written == uint64_t(kMaxWritten)) LOG("[profile] hitch mode: %d slow frames written, no more", kMaxWritten);
         }
-        if (!chunk.empty()) {
-            {
-                std::lock_guard<std::mutex> lk(g_writeMu);
-                if (g_pending.size() + chunk.size() <= kMaxPending) g_pending.insert(g_pending.end(), chunk.begin(), chunk.end());
-                else g_droppedBytes += chunk.size();
-            }
-            condvarWakeOne(&g_writeCv);
-        }
+        g_hitchWritten.store(written, std::memory_order_relaxed);
+        g_hitchTruncated.store(truncated, std::memory_order_relaxed);
+        g_hitchSamples.store(samples, std::memory_order_relaxed);
+        if (!chunk.empty()) w.put(chunk);
         // a line a minute: what it costs and what it wrote
         if (ticks_ns(armGetSystemTick() - lastReport) >= 60'000'000'000ull) {
             lastReport = armGetSystemTick();
-            uint64_t dropped, droppedBytes;
+            uint64_t notQueued, droppedBytes;
             {
                 std::lock_guard<std::mutex> lk(g_markMu);
-                dropped = g_droppedMarks;
+                notQueued = g_droppedMarks;
             }
             {
-                std::lock_guard<std::mutex> lk(g_writeMu);
-                droppedBytes = g_droppedBytes;
+                std::lock_guard<std::mutex> lk(w.mu);
+                droppedBytes = w.droppedBytes;
             }
             LOG("[profile] hitch mode: %llu slow frames written (%llu longer than the ring, %llu not queued, %llu KiB "
-                "not written: the SD card behind); %llu samples, %llu failed (last 0x%x), paused %.1f us a sample "
-                "(worst %.0f us)",
-                (unsigned long long)written, (unsigned long long)truncated, (unsigned long long)dropped,
-                (unsigned long long)(droppedBytes >> 10),
+                "not written: the SD card behind, %llu KiB pending); %llu samples, %llu failed (last 0x%x), paused %.1f us "
+                "a sample (worst %.0f us)",
+                (unsigned long long)written, (unsigned long long)truncated, (unsigned long long)notQueued,
+                (unsigned long long)(droppedBytes >> 10), (unsigned long long)(w.pending_bytes() >> 10),
                 (unsigned long long)samples, (unsigned long long)failed, unsigned(lastError),
                 samples ? double(pausedNs) / 1e3 / double(samples + failed) : 0.0, double(worstNs) / 1e3);
         }
+    }
+}
+
+// (base/p8) YEXP_HITCH_AT_FILE: hitch mode waits for that file (start_flagged arms it, hitch_file_opened starts it)
+std::atomic<bool> g_hitchArmed{false}, g_hitchFileSeen{false};
+void start_hitch() {
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (g_count.load() == 0) {
+            LOG("[profile] hitch mode: no frame thread registered yet");
+            return;
+        }
+        if (g_running.exchange(true)) return;
+        compact_locked();
+    }
+    // above the game's threads, as "profile"; it runs until the game ends ("profile" refuses meanwhile)
+    Result rc = threadCreate(&g_thread, hitch_main, nullptr, nullptr, 64 * 1024, 0x28, sampler_core());
+    if (R_SUCCEEDED(rc)) {
+        g_threadMade = true;
+        g_hitchMode = true;
+        rc = threadStart(&g_thread);
+    }
+    if (R_FAILED(rc)) {
+        g_hitchMode = false;
+        g_running = false;
+        LOG("[profile] hitch mode: cannot start its thread (0x%x)", unsigned(rc));
     }
 }
 }  // namespace
@@ -516,8 +671,8 @@ std::string start(double seconds) {
     }
     g_seconds = seconds > 0 ? seconds : 10;
     set_status("running");
-    // core 0 (the main thread has core 1, the render thread core 2), above the game's threads
-    Result rc = threadCreate(&g_thread, sampler_main, nullptr, nullptr, 64 * 1024, 0x28, 0);
+    // core 3 when allowed, else core 0 (the main thread has core 1, the render thread core 2), above the game's threads
+    Result rc = threadCreate(&g_thread, sampler_main, nullptr, nullptr, 64 * 1024, 0x28, sampler_core());
     if (R_SUCCEEDED(rc)) {
         g_threadMade = true;
         rc = threadStart(&g_thread);
@@ -552,32 +707,51 @@ void start_flagged() {
         if (fscanf(f, "%u", &ms) == 1 && ms >= 20 && ms <= 1000) g_thresholdMs = ms;  // (an empty file: 40 ms)
         fclose(f);
     }
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        if (g_count.load() == 0) {
-            LOG("[profile] hitch mode: no frame thread registered yet");
+    // (base/p8) YEXP_HITCH_AT_FILE=<part of a guest path>: from the first open of such a file (the level), not from here
+    if (const char* at = getenv("YEXP_HITCH_AT_FILE"); at && *at) {
+        g_hitchArmed = true;
+        if (!g_hitchFileSeen.load()) {
+            LOG("[profile] hitch mode: waits for a file with \"%s\" (YEXP_HITCH_AT_FILE)", at);
             return;
         }
-        if (g_running.exchange(true)) return;
-        compact_locked();
+        if (!g_hitchArmed.exchange(false)) return;  // (the file came meanwhile: started there)
     }
-    // core 0, above the game's threads, as "profile"; it runs until the game ends ("profile" refuses meanwhile)
-    Result rc = threadCreate(&g_thread, hitch_main, nullptr, nullptr, 64 * 1024, 0x28, 0);
-    if (R_SUCCEEDED(rc)) {
-        g_threadMade = true;
-        g_hitchMode = true;
-        rc = threadStart(&g_thread);
-    }
-    if (R_FAILED(rc)) {
-        g_hitchMode = false;
-        g_running = false;
-        LOG("[profile] hitch mode: cannot start its thread (0x%x)", unsigned(rc));
-    }
+    start_hitch();
 }
 
-void mark_frame(uint64_t startTick, uint64_t endTick, uint64_t frame) {
+void hitch_file_opened(const char* path) {
+    static const char* const part = getenv("YEXP_HITCH_AT_FILE");
+    if (!part || !*part || !path || !strstr(path, part) || g_hitchFileSeen.exchange(true)) return;
+    if (!g_hitchArmed.exchange(false)) return;  // (before frame 120: start_flagged starts it at once)
+    LOG("[profile] hitch mode: %s opened, sampling starts", path);
+    start_hitch();
+}
+
+void exit_report() {
+    if (!g_hitchMode.load()) return;
+    BgWriter& w = g_hitchWriter;
+    const bool drained = w.drain(3000);
+    uint64_t droppedBytes, notQueued;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        droppedBytes = w.droppedBytes;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_markMu);
+        notQueued = g_droppedMarks;
+    }
+    LOG("[profile] hitch mode at exit: %llu slow frames written (%llu longer than the ring, %llu not queued), %llu samples; "
+        "%s %llu KiB, text %llu KiB (%llu records%s); %llu KiB dropped, %llu KiB still pending%s",
+        (unsigned long long)g_hitchWritten.load(), (unsigned long long)g_hitchTruncated.load(),
+        (unsigned long long)notQueued, (unsigned long long)g_hitchSamples.load(), w.path,
+        (unsigned long long)(w.written >> 10), (unsigned long long)(w.textBytes >> 10),
+        (unsigned long long)w.textRecords, w.textFailed ? ", FAILED" : "", (unsigned long long)(droppedBytes >> 10),
+        (unsigned long long)(w.pending_bytes() >> 10), drained ? "" : " (the writer did not finish in 3 s)");
+}
+
+void mark_frame(uint64_t startTick, uint64_t endTick, uint64_t frame, uint32_t interval) {
     if (!g_hitchMode.load(std::memory_order_relaxed)) return;
-    if (armTicksToNs(endTick - startTick) < uint64_t(g_thresholdMs.load(std::memory_order_relaxed)) * 1'000'000ull) return;
+    if (armTicksToNs(endTick - startTick) < hitch_threshold_ns(g_thresholdMs.load(std::memory_order_relaxed), interval)) return;
     std::lock_guard<std::mutex> lk(g_markMu);
     if (g_markCount < kMaxMarks) g_marks[g_markCount++] = {startTick, endTick, frame};
     else g_droppedMarks++;

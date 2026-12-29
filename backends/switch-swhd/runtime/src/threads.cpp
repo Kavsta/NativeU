@@ -1720,15 +1720,25 @@ uint32_t evtrace_cpu_us() {
     return 0;
 #endif
 }
+// (base/p8) the writer's file and whether it has finished (yexp_prof_switch.cpp copies it to the run folder only then: in
+// q-p7/02 the copy ran while this was still writing, "copied=0", and no "[evtrace]" line came before the exit)
+std::mutex g_evPathMu;
+std::string g_evPath;
+bool g_evDone = false;
 void evtrace_writer() {
     host::set_thread_name("event trace");
+    YEXP_MARK_THREAD(yexp::kRoleNone, "evtrace");  // (base/p8) its CPU on the stats' host line
     std::this_thread::sleep_for(std::chrono::duration<double>(g_evSeconds));
     g_evOn.store(false);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (notes in flight)
     const size_t n = std::min(g_evN.load(), kEvCap);
+    const auto t0 = std::chrono::steady_clock::now();
     char path[64];
     snprintf(path, sizeof path, "logs/events_%llu.txt", (unsigned long long)(ev_now_ns() / 1000000000ull));
     if (FILE* f = fopen(path, "w")) {
+        // (base/p8) a 1 MiB stdio buffer: through the default one each record line was its own small card write
+        static char* buf = new char[1u << 20];
+        setvbuf(f, buf, _IOFBF, 1u << 20);
         fprintf(f, "# scbl event trace: ns kind thread object lr\n");
         {
             std::lock_guard<std::mutex> lk(g_threads_mutex);
@@ -1739,16 +1749,34 @@ void evtrace_writer() {
             const EvRec& r = g_ev[i];
             fprintf(f, "%llu %c %08X %08X %08X\n", (unsigned long long)r.ns, r.kind, r.thread, r.obj, r.lr);
         }
-        fclose(f);
-        LOG("[evtrace] %s: %zu records", path, n);
+        const bool ok = fclose(f) == 0;
+        LOG("[evtrace] %s: %zu records%s in %.1f s", path, n, ok ? "" : " (CLOSE FAILED)",
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        std::lock_guard<std::mutex> lk(g_evPathMu);
+        g_evPath = path;
     } else
         LOG("[evtrace] cannot write %s", path);
+    {
+        std::lock_guard<std::mutex> lk(g_evPathMu);
+        g_evDone = true;
+    }
+    YEXP_MARK_THREAD_END();
     g_evBusy.store(false);
 }
 }  // namespace
 namespace threads {
+bool evtrace_finished(std::string* path) {
+    std::lock_guard<std::mutex> lk(g_evPathMu);
+    if (path) *path = g_evDone ? g_evPath : std::string();
+    return g_evDone;
+}
 void evtrace_start(double seconds) {
     if (g_evBusy.exchange(true)) return;
+    {
+        std::lock_guard<std::mutex> lk(g_evPathMu);
+        g_evPath.clear();
+        g_evDone = false;
+    }
     if (!g_ev) g_ev = new EvRec[kEvCap];
     g_evN.store(0);
     g_evSeconds = seconds > 0 ? seconds : 3;

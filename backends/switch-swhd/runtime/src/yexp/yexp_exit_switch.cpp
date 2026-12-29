@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "../platform/core_switch.h"
+#include "../platform/thread_sampler.h"
 #include "../runtime.h"
 #include "yexp_home.h"
 #include "yexp_hudload.h"
@@ -49,6 +50,14 @@ extern "C" void yexp_unimpl_dump(void);  // core.cpp
 namespace render { uint64_t frame_count(); }
 namespace gfxsw { uint64_t request_pictures(); }
 namespace yexp { std::atomic<int> g_shot_second{-1}; }  // gfx/deko/capture.cpp names the next picture after it (kUserShot: shot-<frame>.png)
+// (base/p8) reports at the exit, each line once (weak: a part not linked is skipped)
+void yexp_so_cpu_report() __attribute__((weak));        // yexp_so_glue.cpp: the stream-out kernel table
+void yexp_invalidate_report() __attribute__((weak));    // gx2/gx2_core.cpp: whole-range attribute invalidates by caller
+static void yexp_exit_reports() {
+    thread_sampler::exit_report();
+    if (yexp_so_cpu_report) yexp_so_cpu_report();
+    if (yexp_invalidate_report) yexp_invalidate_report();
+}
 
 namespace {
 // ---- every thread of the process but the main one (-Wl,--wrap=threadCreate,--wrap=threadClose)
@@ -154,6 +163,7 @@ int check_heap(bool report) {
     yexp::hud::stop();  // (swhd-base) the load overlay's sampler threads end
     yexp::load_boost_stop();  // (swhd-base port) the CPU boost mode back to Normal first, so that
     yexp::gpu_clock_restore();  // the GPU clock put back is the last clock write
+    yexp_exit_reports();  // (base/p8) the hitch sampler's writer finishes; the stream-out kernel table; invalidate callers
     log_flush();
     say("[exit] leaving: %s (frame %llu)", reason, (unsigned long long)render::frame_count());
     if (pgo::training()) pgo::dump_now("the way out");  // (swhd-base port) a SCBL_PGO=GEN build's counters, before the pause

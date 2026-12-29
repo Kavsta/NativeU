@@ -90,6 +90,8 @@ void report_sched();  // log per-thread core usage
 // signal, 'F' a swap
 void evtrace_start(double seconds);
 void evtrace_note(char kind, uint32_t obj, uint32_t lr);
+// (base/p8) the last trace's file once its writer has finished ("" while it writes or when none was made); true = done
+bool evtrace_finished(std::string* path);
 // diagnostics the settings menu turns on and off while the game runs: the main thread's runtime calls every 5 s
 // (WWHD_MAIN_SAMPLER=1; on the Switch the menu's saved choice) and every game thread's core use every 5 s
 // (WWHD_SCHED_STATS=2; on the Switch in settings.ini's [dev] section)

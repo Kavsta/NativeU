@@ -61,6 +61,8 @@ void scbl_note_host_write(const char* what, uint32_t dst, uint32_t n, uint32_t l
 #include "render_prof.h"
 #include "lockstep.h"
 #include "yexp_gx2_counts.h"
+#include "../gfx/deko/idx_keep.h"  // (base/p8) idxkeep::InvalCallers (pure)
+namespace yexp { void register_counter(const char* name, const void* counter) __attribute__((weak)); }
 #include "../yexp/yexp_route.h"  // (yoshi-exp F)
 #ifdef YEXP_HOME
 namespace yexp { void prof_on_swap(); }
@@ -1254,7 +1256,10 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
     case OP_COPY_TO_SCAN: render::copy_to_scan(unpack_struct(p, kColorBufferWords, 0), p[kColorBufferWords]); break;
     case OP_CALL: execute((const uint32*)mem::ptr(p[0]), p[1] / 4); break;
     case OP_SET_CONTEXT: set_context(p[0]); break;
-    case OP_INVALIDATE: render::invalidate(p[0], p[1], p[2]); break;
+    case OP_INVALIDATE:
+        yexp_so_cpu_invalidate(p[0], p[1], p[2]);  // (base/p8) the stream-out kernel memo's pages
+        render::invalidate(p[0], p[1], p[2]);
+        break;
     case OP_EXPAND_COLOR: case OP_EXPAND_DEPTH: break;  // MSAA/HiZ decompression: nothing to do on the host
     case OP_QUERY: occlusion::render_op(p[0], p[1], p[2]); break;
     case OP_PEEK_Z: render::peek_z(p, n); break;  // answered (gfx::depth_peek) when its copy completes
@@ -1836,7 +1841,47 @@ HLE(gx2, GX2CopyColorBufferToScanBuffer) {
 }
 HLE(gx2, GX2ExpandAAColorBuffer) { emit(OP_EXPAND_COLOR, {arg(c, 0)}); }
 HLE(gx2, GX2ExpandDepthBuffer) { emit(OP_EXPAND_DEPTH, {arg(c, 0)}); }
+// (base/p8) YEXP_IDX_KEEP set: attribute invalidates that mark every page (size 0 / >= 16 MiB) or >= 1 MiB, counted
+// (idx_inval_all / idx_inval_large per frame on the stats line) and by caller (each new caller logged once; the table
+// at the exit: yexp_invalidate_report). Why the remembered index hash never applied on HW (idx_keep_nohash 0, q-p7).
+std::atomic<uint64_t> g_yexp_idx_inval_all{0}, g_yexp_idx_inval_large{0};
+static idxkeep::InvalCallers g_invalCallers;
+static bool idx_inval_count() {
+    static const bool on = [] {
+        const char* e = getenv("YEXP_IDX_KEEP");
+        const bool v = e && *e && *e != '0';
+        if (v && yexp::register_counter) {
+            yexp::register_counter("idx_inval_all", &g_yexp_idx_inval_all);
+            yexp::register_counter("idx_inval_large", &g_yexp_idx_inval_large);
+        }
+        return v;
+    }();
+    return on;
+}
+void yexp_invalidate_report() {
+    if (!idx_inval_count()) return;
+    LOG("[gx2] attribute invalidates at exit: %llu marking every page, %llu of >= 1 MiB; callers (other %llu):",
+        (unsigned long long)g_yexp_idx_inval_all.load(), (unsigned long long)g_yexp_idx_inval_large.load(),
+        (unsigned long long)g_invalCallers.other.load());
+    for (int i = 0; i < idxkeep::InvalCallers::kSlots; i++)
+        if (g_invalCallers.id[i].load())
+            LOG("[gx2]   lr %08X flags %X: %llu calls, %llu MiB, first addr %08X size %08X", g_invalCallers.lr(i),
+                g_invalCallers.flags(i), (unsigned long long)g_invalCallers.calls[i].load(),
+                (unsigned long long)(g_invalCallers.bytes[i].load() >> 20), g_invalCallers.firstAddr[i].load(),
+                g_invalCallers.firstSize[i].load());
+}
 HLE(gx2, GX2Invalidate) {
+    if (__builtin_expect(idx_inval_count(), 0)) {  // (base/p8)
+        const uint32_t fl = arg(c, 0), addr = arg(c, 1), size = arg(c, 2);
+        if (const idxkeep::InvalClass k = idxkeep::inval_class(fl, size); k != idxkeep::kInvalSmall) {
+            yexp_count(k == idxkeep::kInvalWhole ? g_yexp_idx_inval_all : g_yexp_idx_inval_large);
+            bool isNew = false;
+            const int slot = g_invalCallers.record(c->lr, fl, addr, size, &isNew);
+            if (isNew)
+                LOG("[gx2] attribute invalidate caller #%d: lr %08X flags %X addr %08X size %08X (%s)", slot + 1, c->lr, fl,
+                    addr, size, k == idxkeep::kInvalWhole ? "every page" : ">= 1 MiB");
+        }
+    }
     // (scbl-nx) SCBL_COUNT_INVALIDATE=1: who invalidates how much, every 120 swaps (the top callers by lr)
     static const bool count = getenv("SCBL_COUNT_INVALIDATE") != nullptr;
     if (count) {
@@ -2274,6 +2319,7 @@ void gx2_ss_load(ss::Reader& r) {
         g_count_offset = (int64_t)guest_swaps - (int64_t)g_swap_count;
     }
     render::ss_reset();  // the renderer forgets surface contents and shader memos (Vulkan)
+    yexp_so_cpu_state_load();  // (base/p8) the stream-out kernel memo too
     g_dl_index.clear();  // lists recorded before the load say nothing about the loaded ones
     set_active_snapshot(nullptr);
 }

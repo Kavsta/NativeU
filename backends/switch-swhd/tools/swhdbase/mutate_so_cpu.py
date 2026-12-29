@@ -125,6 +125,13 @@ MUTATIONS = [
      "const uint32_t m = 4;\n    for (uint32_t j = 0; j < m; j++) memcpy(dst + size_t(lane0 + j) * stride + at, &w[j], 4);", "yexp_so_aot_rt.h"),
     ("whole: stream stride check", "if (!dst || at + 4 > stride || lane0 >= room) return;\n    uint32_t w[4];",
      "if (!dst || lane0 >= room) return;\n    uint32_t w[4];", "yexp_so_aot_rt.h"),
+    # (base/p8) the helper's spin between draws (yexp_so_split.cpp)
+    ("helper: never spins", "if (worked && spinNs_) {", "if (false) {", "yexp_so_split.cpp"),
+    ("helper: spin hit not counted", "if (seen) spinHits_.fetch_add(1, std::memory_order_relaxed);", "", "yexp_so_split.cpp"),
+    # (spinning without the word: 16 polls with a zero limit, near-equivalent; the time limit itself instead)
+    ("helper: spin without a time limit", "if ((i & 15) == 0 && now_ns() - t0 >= spinNs_) break;", "", "yexp_so_split.cpp"),
+    ("helper: wake not counted", "        wakes_.fetch_add(1, std::memory_order_relaxed);\n", "", "yexp_so_split.cpp"),
+    ("helper: worked not set", "        state_.store(kDone, std::memory_order_release);\n        worked = true;", "        state_.store(kDone, std::memory_order_release);", "yexp_so_split.cpp"),
     # output reuse (yexp_so_reuse.cpp) and the dependencies it compares (draw_deps)
     ("reuse: inputs compared", "            if (memcmp(mem.base + r.addr, s.data.data() + at, r.size)) return false;",
      "            if (list == &s.deps.out && memcmp(mem.base + r.addr, s.data.data() + at, r.size)) return false;", "yexp_so_reuse.cpp"),

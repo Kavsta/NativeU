@@ -8,6 +8,7 @@
 #include "../../platform/cores_switch.h"
 #include "../../yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "../../yexp/yexp_guest_guard.h"  // (pmcs-hwfix) YEXP_GUARD_UPLOAD
+#include "../../yexp/yexp_stats.h"  // (base/p8) the copy thread on the stats' host line
 
 #include <algorithm>
 #include <atomic>
@@ -403,6 +404,7 @@ bool copy_one() {
 bool jobs_waiting() { return g_copyClaim.load(std::memory_order_seq_cst) < g_copyHead.load(std::memory_order_seq_cst); }
 
 void copy_thread_main(void*) {
+    YEXP_MARK_THREAD(yexp::kRoleNone, "copy");  // (base/p8)
     for (;;) {
         while (copy_one()) {}
         const uint64_t until = armGetSystemTick() + armNsToTicks(g_copySpinUs.load(std::memory_order_relaxed) * 1000ull);
