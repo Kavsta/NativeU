@@ -50,7 +50,9 @@ void gx_text_add(ShaderText *text, const char *format, ...) {
   text->used += (size_t)wrote;
 }
 
-enum { TEXT_BYTES = 64 * 1024, HEADER_BYTES = 32 };
+enum { TEXT_BYTES = 64 * 1024, HEADER_BYTES = 32, MOST_STAND_INS = 256 };
+static TevKey stand_ins[MOST_STAND_INS];
+static unsigned stand_in_count;
 
 static int write_text(const char *folder, int kind, const char *text, unsigned *written) {
   char path[4096];
@@ -103,8 +105,23 @@ int main(int argc, char **argv) {
     // pack doesn't have mostly differ from ones it has in their stages, which the stand-in doesn't keep.
     TevKey reduced;
     if (gx_tev_fallback_key(&recipe.tev, &reduced)) {
-      text.used = 0;
-      gx_tev_write_shader(&reduced, 0, &text);
+      int known = 0;
+      for (unsigned i = 0; i < stand_in_count && !known; i++) known = !memcmp(&stand_ins[i], &reduced, sizeof reduced);
+      if (!known && stand_in_count < MOST_STAND_INS) stand_ins[stand_in_count++] = reduced;
+    }
+  }
+  // Every stand-in seen, and each one's one stage under every other one's settings (alpha test, depth, fog,
+  // blending help): a key not met yet most often pairs a stage and settings that were each met apart.
+  for (unsigned i = 0; i < stand_in_count; i++) {
+    for (unsigned j = 0; j < stand_in_count; j++) {
+      TevKey mixed = stand_ins[i], again;
+      const TevKey *from = &stand_ins[j];
+      mixed.stage[0] = from->stage[0];
+      mixed.projected = from->projected, mixed.biased_maps = from->biased_maps, mixed.diagonal_maps = from->diagonal_maps;
+      // Only keys that are their own stand-in are ones a console can ask for (no texture with no coordinates on).
+      if (!gx_tev_fallback_key(&mixed, &again) || memcmp(&again, &mixed, sizeof mixed)) continue;
+      ShaderText text = {characters, 0, sizeof characters};
+      gx_tev_write_shader(&mixed, 0, &text);
       unsigned before = written;
       if (write_text(argv[2], GX_STAGE_FRAGMENT, characters, &written)) return 1;
       fallbacks += written - before;

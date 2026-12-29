@@ -125,36 +125,50 @@ class ShaderFallback(unittest.TestCase):
             self.assertEqual(built.returncode, 0, built.stderr)
             sizer = folder / "sizer"
             (folder / "sizer.c").write_text('#include <stdio.h>\n#include <stddef.h>\n#include "gx_backend.h"\nint main(void) {\n'
-                                            '  printf("%zu %zu %zu %zu %zu\\n", sizeof(GxRecipe), offsetof(GxRecipe, tev), offsetof(TevKey, stages),\n'
-                                            '         offsetof(TevKey, stage), sizeof(TevStage));\n'
+                                            '  printf("%zu %zu %zu %zu %zu %zu\\n", sizeof(GxRecipe), offsetof(GxRecipe, tev), offsetof(TevKey, stages),\n'
+                                            '         offsetof(TevKey, stage), sizeof(TevStage), offsetof(TevKey, alpha_test));\n'
                                             '  printf("%zu %zu %zu %zu %zu %zu\\n", offsetof(TevStage, color_in), offsetof(TevStage, alpha_in), offsetof(TevStage, reads_texture),\n'
                                             '         offsetof(TevStage, texture_on), offsetof(TevStage, reads_raster), offsetof(TevStage, raster));\n  return 0;\n}\n')
             subprocess.run(["clang", "-w", f"-I{RUNTIME}", str(folder / "sizer.c"), "-o", str(sizer)], check=True)
             lines = subprocess.run([str(sizer)], capture_output=True, text=True, check=True).stdout.split("\n")
-            recipe_bytes, tev_at, stages_at, stage_at, stage_bytes = map(int, lines[0].split())
+            recipe_bytes, tev_at, stages_at, stage_at, stage_bytes, alpha_test_at = map(int, lines[0].split())
             color_in, alpha_in, reads_texture, texture_on, reads_raster, raster = map(int, lines[1].split())
-            # One recipe: two stages, a texture then a colour mixed in a way the stand-in doesn't keep.
-            recipe = bytearray(recipe_bytes)
-            recipe[tev_at + stages_at] = 2
-            first = tev_at + stage_at
-            second = first + stage_bytes
-            recipe[first + reads_texture] = recipe[first + texture_on] = 1
-            recipe[first + color_in + 3] = 8
-            recipe[first + alpha_in + 3] = 4
-            recipe[second + reads_raster] = 1
-            recipe[second + color_in:second + color_in + 4] = bytes([10, 0, 13, 15])
+            # Two recipes. A: two stages, a texture then a colour mixed in a way the stand-in doesn't keep.
+            # B: one stage, a colour alone, with an alpha test. Stand-ins: A's, B's (B itself is not one: its
+            # inputs differ), and each one's stage under the other's settings.
+            def stage(recipe, index):
+                return tev_at + stage_at + index * stage_bytes
+            a = bytearray(recipe_bytes)
+            a[tev_at + stages_at] = 2
+            a[stage(a, 0) + reads_texture] = a[stage(a, 0) + texture_on] = 1
+            a[stage(a, 0) + color_in + 3] = 8
+            a[stage(a, 0) + alpha_in + 3] = 4
+            a[stage(a, 1) + reads_raster] = 1
+            a[stage(a, 1) + color_in:stage(a, 1) + color_in + 4] = bytes([10, 0, 13, 15])
+            b = bytearray(recipe_bytes)
+            b[tev_at + stages_at] = 1
+            b[tev_at + alpha_test_at] = 1
+            b[tev_at + alpha_test_at + 1] = 4
+            b[tev_at + alpha_test_at + 2] = 7
+            b[stage(b, 0) + reads_raster] = 1
+            b[stage(b, 0) + color_in:stage(b, 0) + color_in + 4] = bytes([10, 15, 15, 0])
             recipes = folder / "shaders.bin"
-            recipes.write_bytes(b"WRSR" + struct.pack("<II", 1, recipe_bytes) + bytes(20) + bytes(recipe))
+            recipes.write_bytes(b"WRSR" + struct.pack("<II", 1, recipe_bytes) + bytes(20) + bytes(a) + bytes(b))
             out = folder / "glsl"
             out.mkdir()
             ran = subprocess.run([str(tool), str(recipes), str(out)], capture_output=True, text=True)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-            self.assertIn("1 recipes, 3 new texts", ran.stdout)
-            self.assertIn("1 of them fallback stand-ins", ran.stdout)
+            # Texts: one vertex (both recipes' vertex keys are the same), fragments A and B, and 4 stand-ins.
+            self.assertIn("2 recipes, 7 new texts", ran.stdout)
+            self.assertIn("4 of them fallback stand-ins", ran.stdout)
             fragments = sorted(out.glob("*.f.glsl"))
-            self.assertEqual(len(fragments), 2)
+            self.assertEqual(len(fragments), 6)
             texts = [path.read_text() for path in fragments]
-            self.assertEqual(sorted("Stage 1." in text for text in texts), [False, True])
+            self.assertEqual(sum("Stage 1." in text for text in texts), 1)
+            self.assertEqual(sum("discard" in text for text in texts), 3)  # B, and the two stand-ins with B's settings.
+            # Run again: nothing new (texts are named by their own hash).
+            ran = subprocess.run([str(tool), str(recipes), str(out)], capture_output=True, text=True)
+            self.assertIn("2 recipes, 0 new texts", ran.stdout)
             validator = shutil.which("glslangValidator")
             if validator:
                 prefix = ("#version 460\n#define GX_VARYING(n) layout(location = n)\n#define GX_BLOCK(n) layout(std140, binding = n)\n"
