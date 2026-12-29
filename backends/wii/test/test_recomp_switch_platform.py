@@ -196,6 +196,12 @@ class ProfileTable(unittest.TestCase):
         gx = lines[lines.index("thread gx: 2 samples, 50.0 % waiting in the kernel, 1 busy"):]
         self.assertIn("    100.00 %       1  feed_stream", gx)  # No ms for threads other than the game's.
 
+    def test_swhd_bodies_are_named_as_guest_code(self):
+        self.assertEqual(self.tool.label("s_80045670"), "s_80045670 (guest 80045670)")
+        self.assertEqual(self.tool.label("f_80045670"), "f_80045670 (guest 80045670)")
+        for other in ("s_8004567", "s_80045670x", "s_8004567g", "f_8004567A", "hw_write", "sub_80045670"):
+            self.assertEqual(self.tool.label(other), other)
+
     def test_one_thread_and_top(self):
         tags, _, records = self.tool.parse(SAMPLES)
         text = self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="gx", top=1)

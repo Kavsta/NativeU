@@ -99,12 +99,13 @@ class Symbols:
         return self.names[i] if i >= 0 else "?%x" % address
 
 
-GUEST_NAME = re.compile(r"^f_([0-9a-f]{8})$")
+# emit.py's functions are f_xxxxxxxx; with translate/swhd_wii.py the body is SWHD's s_XXXXXXXX (f_ is then a thin entry).
+GUEST_NAME = re.compile(r"^(?:f_([0-9a-f]{8})|s_([0-9A-F]{8}))$")
 
 
 def label(name):
     m = GUEST_NAME.match(name)
-    return "%s (guest %s)" % (name, m.group(1)) if m else name
+    return "%s (guest %s)" % (name, (m.group(1) or m.group(2)).lower()) if m else name
 
 
 def summarise(tags, records, symbols, thread=None, top=30, ms_per_picture=None):
