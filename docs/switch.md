@@ -8,6 +8,8 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 
 | Goal | Starting point | Evidence |
 |---|---|---|
+| Build the EU single-screen player | [Player and controls](../backends/switch-pmcs/docs/PLAYER.md) | Title changes, movie and saved route in Ryujinx. Touch battles await hardware testing. |
+| Profile the Red District | [Fountain benchmark](../backends/switch-pmcs/docs/FOUNTAIN.md) | Three stock handheld runs at fixed 720p, 17.50–17.60 FPS at the fountain |
 | Reproduce the Color Splash EU handheld run | [Independent Switch backend](../backends/switch-pmcs/) | Full opening movie, Port Prisma dialogue and movement on Switch 1 |
 | Prepare Woolly World from the imported source | [Independent Switch source](../backends/switch-swhd/) | Both title source trees verified. No new Woolly World gameplay test. |
 | Develop the shared Wii U runtime or Yoshi profile | [Shared Switch target](../platform/switch/) | Title-specific results below |

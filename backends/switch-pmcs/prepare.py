@@ -18,6 +18,13 @@ BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
 # (-DYEXP_TITLE=yoshi|pmcs); tools/switch_swhd_sync.py pins prints this id.
 SHARED_TREE = "029e17b03c2f22848dba8d3ca1c8371d520d707c"
 TITLE_NAMES = {"yoshi": "Woolly World", "pmcs": "Color Splash EU"}
+# Optional Color Splash EU layers (variants/<name>/: runtime.patch + overlay.txt), applied on the verified shared tree.
+# "lab" is the shared tree itself. The timing experiment (clock-test) never enters a player build.
+VARIANT_TREES = {
+    "lab": SHARED_TREE,
+    "player": "be19454031746bbd260d97b12c4ce26b354ab181",
+    "clock-test": "0f7b61fd71a8d5099f19097103fdf6ca7a61a552",
+}
 
 
 def install(root, dest, rel, mode="100644"):
@@ -52,9 +59,11 @@ def apply_local_overlay(dest, overlay):
     return rows
 
 
-def prepare(dest, title="pmcs", cache=None, local_overlay=None):
+def prepare(dest, title="pmcs", cache=None, local_overlay=None, variant="lab"):
     if title not in ("pmcs", "yoshi"):
         raise ValueError("Unknown Switch title")
+    if variant not in VARIANT_TREES or (variant != "lab" and title != "pmcs"):
+        raise ValueError("Player and clock-test variants require Color Splash EU")
     dest = dest.expanduser().resolve()
     if dest.is_relative_to(HERE.parents[1]):
         raise ValueError("Choose a fresh directory outside the NativeU checkout")
@@ -92,11 +101,24 @@ def prepare(dest, title="pmcs", cache=None, local_overlay=None):
             files.append(rel)
         git("add", "--force", "--", *files)
         verify(SHARED_TREE)
+        if variant != "lab":
+            layer = HERE / "variants" / variant
+            subprocess.run(["git", "-C", dest, "update-index", "-q", "--refresh"], env=env,
+                           check=False)  # a fresh review index has no file stats yet
+            git("apply", "--index", "--unidiff-zero", "--whitespace=error", str(layer / "runtime.patch"))
+            extra = (layer / "overlay.txt").read_text().splitlines()
+            for rel in extra:
+                if (dest / rel).exists():
+                    raise ValueError(f"variant {variant} would replace {rel}")
+                install(layer, dest, rel)
+            git("add", "--", *extra)
+            git("diff", "--cached", "--check", SHARED_TREE)
+            verify(VARIANT_TREES[variant])
         if local_overlay is not None:
             added = apply_local_overlay(dest, local_overlay)
             git("add", "--force", "--", *added)
             print(f"Local overlay: {len(added)} file(s), tree {git('write-tree')} (not a player build)")
-    print(f"Verified {TITLE_NAMES[title]} source tree {SHARED_TREE}\n"
+    print(f"Verified {TITLE_NAMES[title]} source tree {VARIANT_TREES[variant]}\n"
           f"Build from {dest} with -DYEXP_TITLE={title}"
           + (" -DYEXP_DEV_TOOLS=ON (developer build)" if local_overlay is not None else ""))
 
@@ -108,5 +130,9 @@ if __name__ == "__main__":
     parser.add_argument("--cache", type=Path, help="Trusted local Git repository containing the scbl-nx base")
     parser.add_argument("--local-overlay", type=Path,
                         help="a developer's own tool folder outside NativeU (local-paths.txt), added after verification")
+    parser.add_argument("--variant", choices=tuple(VARIANT_TREES), default="lab",
+                        help="Color Splash EU source layer (player, clock-test); the default lab is the shared tree")
     args = parser.parse_args()
-    prepare(args.destination, args.title, args.cache, args.local_overlay)
+    if args.title != "pmcs" and args.variant != "lab":
+        parser.error("--variant player and clock-test require --title pmcs")
+    prepare(args.destination, args.title, args.cache, args.local_overlay, args.variant)

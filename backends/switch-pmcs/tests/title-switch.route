@@ -1,0 +1,13 @@
+mark movie file=gojika_op
+mark port file=PMCS_MOVIE_DRAINED
+225 229 A
+shot 660
+750 756 MINUS
+shot 850
+930 936 MINUS
+shot 1020
+1080 movie A 50 4
+shot movie+300
+shot movie+1200
+shot port+275
+shot port+825

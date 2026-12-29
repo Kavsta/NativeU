@@ -1,0 +1,65 @@
+# Color Splash EU single-screen player
+
+Use this experimental Switch 1 build for manual play with your own EU v0 game. It has a dedicated save folder, physical GamePad input and a separate log. The lab still handles automated performance tests.
+
+**Validation so far** — The new player completed the opening film, the Port Prisma arrival and a separate saved route to the fountain in Ryujinx. It followed both title-screen display changes. Physical testing used the instrumented lab with GamePad mode already selected. Touch controls in the first battle, dock transitions and long-term save progression still need a player test on hardware. [Fountain measurements](FOUNTAIN.md) explain the current slowdown.
+
+## Build the player
+
+Use the [standard dependencies and EU inputs](BUILDING-switch-pmcs.md#inputs). Start at the NativeU root. Choose a new source directory outside the repo. Keep the default lab in its own build directory.
+
+~~~sh
+set -eu
+export NATIVEU_ROOT="$PWD"
+export PMCS_SOURCE="$HOME/nativeu-pmcs-player"
+python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE" --variant player
+cd "$PMCS_SOURCE"
+python3 tools/recomp/recomp.py --title pmcs "$EU_ROOT/code/main.rpx" build/gen
+python3 tools/swhdbase/pmcs_lz_hooks.py build/gen/code_028.c
+python3 tools/swhdbase/pmcs_movie_hooks.py build/gen/code_009.c
+python3 tools/swhdbase/pmcs_movie_drain.py build/gen/code_036.c
+cmake -S . -B build/switch -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DYEXP_TITLE=pmcs \
+  -DYEXP_BASE_REG=ON -DYEXP_SWITCH_HIDDEN=ON \
+  -DPMCS_PLAYER=ON -DYEXP_HOME=sdmc:/switch/pmcs-eu \
+  -DPMCS_CODECS="$PMCS_CODECS"
+cmake --build build/switch --target scbl_nro --parallel 5
+~~~
+
+The prepared source tree ID is `be19454031746bbd260d97b12c4ce26b354ab181`. The variant supplies the player sources. The CMake option enables the player in this build. Keep both settings. You can supply your own 256×256 JPEG through `SCBL_ICON`.
+
+## Use a private installation
+
+1. Back up an existing player, its settings and its entire save directory before changing anything. Preserve any existing launcher path. An existing HOME shortcut can target the same NRO after an update. Copying an NRO alone does not register a HOME icon.
+2. For a new setup, place your own `build/switch/scbl.nro` at `sdmc:/switch/pmcs-eu/pmcs-eu.nro`. Use [player.env.example](../variants/player/player.env.example) as `env.txt` alongside it. Leave all scripted input, timeouts and remote commands out of this file. Keep the lab launcher separate.
+3. Point `YEXP_GAME_DIR` at the extracted EU root containing `code/main.rpx`. Follow the [host tool steps](BUILDING-switch-pmcs.md#host-shaders-and-test-settings) and [private camera pack instructions](PMCS-HANDHELD.md#optional-lighting-and-camera-packs). Point `YEXP_DKSH_PACK` at your own matching pack. The reference configuration uses fixed 720p, the 1,836-entry camera pack and uniform cache mode 1.
+4. Keep `YEXP_SAVE_DIR` at `sdmc:/switch/pmcs-eu/save`. The player uses `logs/player.log` and rotates the preceding session into `logs/previous.log`. Archive both before repeated launches. Launcher arguments and old lab argument files are ignored.
+
+## Which screen should I see?
+
+When the game uses a companion screen, the GamePad receives a small 854×480 menu and the TV holds the scene. In single-screen mode the game routes its full 1280×720 picture to the GamePad. The Switch can be physically handheld in either case. Selecting the wrong feed can show a prompt or an apparently broken screen.
+
+On first boot in the dedicated save directory, the player creates a missing EU display preference with exclusive creation. It preserves an existing `user/cf.bin`. The renderer follows changes in the GamePad picture's role when it receives a fresh frame, regardless of the Switch dock state.
+
+| Action | Control |
+|---|---|
+| Change the game's own display mode | Wait for the Press A title to settle, then tap **Minus**. |
+| Manually switch the picture shown on the Switch | Hold **ZL + ZR**, tap **Minus**, then release all three. Your manual selection lasts until the game changes screen roles. |
+| Send touch input | Touch the visible GamePad picture in handheld mode. The TV picture does not receive touch. |
+| Request exit | Once saving finishes, hold **Plus and Minus** together for two seconds. |
+
+For troubleshooting, `PMCS_SINGLE_SCREEN=0` disables first-boot preference creation. `PMCS_FOLLOW_SCREEN=0` disables automatic display selection. `PMCS_TV=1` selects the initial view before fresh display information arrives. None of these switches deletes a saved preference.
+
+## Check the controls
+
+From the NativeU root, with `PMCS_SOURCE` pointing to the prepared player tree, run the host checks with assertions enabled.
+
+~~~sh
+mkdir -p "$PMCS_SOURCE/build/host-checks"
+clang++ -std=c++17 -DPMCS_PLAYER=1 -O2 -I"$PMCS_SOURCE/runtime/src" \
+  backends/switch-pmcs/tests/check_player.cpp -o "$PMCS_SOURCE/build/host-checks/player"
+"$PMCS_SOURCE/build/host-checks/player"
+~~~
+
+This tests preference creation and preservation, screen roles, manual overrides, chord release, invalid contacts and all 921,600 panel coordinates against the calibration used by the runtime. The [title replay](../tests/title-switch.route) is only for an isolated emulator copy with a blank save. Its two Minus taps move from GamePad to TV and back. The verified run displayed the GamePad at frame 7, TV at 752 and GamePad at 932. All 2,500 movie frames decoded with zero errors, followed by visible 3D and dialogue. For a manual hardware check, verify selecting, painting and flicking a card in the first battle, then save and reload. The fountain checkpoint starts after that battle.

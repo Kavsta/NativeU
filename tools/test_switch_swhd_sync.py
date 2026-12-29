@@ -204,9 +204,32 @@ class SharedTreeTest(unittest.TestCase):
 
     def test_one_pinned_tree(self):
         text = (BACKENDS / "switch-pmcs/prepare.py").read_text()
-        self.assertNotIn("runtime.patch\")", text)
+        # the only patch prepare.py applies is an optional variant layer, on top of the verified shared tree
+        self.assertEqual(text.count("runtime.patch\")"), text.count('layer / "runtime.patch")'))
         self.assertIn('SHARED_TREE = "', text)
         self.assertFalse((BACKENDS / "switch-pmcs/runtime.patch").exists())
+
+    def test_variant_layers_fit_the_shared_tree(self):
+        # Kavsta's player / clock-test layers: the lab variant is the shared tree, every layer patches paths of the
+        # shared layout (not the pre-shared2 title_pmcs folder) and adds only files the shared tree does not carry
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("prepare_v", BACKENDS / "switch-pmcs/prepare.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertEqual(mod.VARIANT_TREES["lab"], mod.SHARED_TREE)
+        carried = {row.split(" ", 1)[1] for row in (BACKENDS / "switch-swhd/source-paths.txt").read_text().splitlines()}
+        moved = set(PMCS_MOVED)
+        for name in mod.VARIANT_TREES:
+            if name == "lab":
+                continue
+            layer = BACKENDS / "switch-pmcs/variants" / name
+            targets = [l.split(" b/", 1)[1] for l in (layer / "runtime.patch").read_text().splitlines()
+                       if l.startswith("diff --git ")]
+            self.assertTrue(targets, name)
+            self.assertFalse(moved & set(targets), name)
+            for rel in (layer / "overlay.txt").read_text().splitlines():
+                self.assertNotIn(rel, carried, name)
+                self.assertTrue((layer / rel).is_file(), rel)
 
 
 @unittest.skipUnless((BACKENDS / "switch-pmcs/prepare.py").is_file(), "no NativeU backends folder")

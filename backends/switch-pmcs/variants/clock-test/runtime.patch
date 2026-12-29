@@ -1,0 +1,54 @@
+diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
+index c6c5c0a424814e59d1eca77ad563eb4d0e1be71a..418e63360a37516d4eb1fcc2b0ba241cb0d501e6 100644
+--- a/runtime/src/gx2/gx2_core.cpp
++++ b/runtime/src/gx2/gx2_core.cpp
+@@ -9,0 +10,9 @@
++#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
++#include "release_clock.h"
++#include <cstdlib>
++static pmcsclock::History pmcs_done;
++static bool pmcs_done_enabled() {
++    static const bool on = []{ const char* v = std::getenv("YEXP_READY_CLOCK"); return v && *v=='1'; }();
++    return on;
++}
++#endif
+@@ -1283,0 +1293,7 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
++#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
++        if (pmcs_done_enabled()) {
++            const auto id = render::frames_completed();
++            pmcs_done.publish(id, std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count());
++        }
++#endif
+@@ -1552,0 +1569 @@ static void update_flips() {  // g_flip_mutex held
++        int64_t creditNs = 0;
+@@ -1558 +1575,23 @@ static void update_flips() {  // g_flip_mutex held
+-            at = vsync_pacing::flip_executed(kVsyncClock, shift, due, t, vsync_granule());
++#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
++            // GX2SwapScanBuffers may retire the previous frame long after it
++            // was ready. Keep the interval, FIFO and backend completion guards
++            // above. Do not phase-lock the display to that late poll.
++            if (pmcs_done_enabled() && !game_clock::shifted() && !step_slots() &&
++                !observeDeadlines && g_swap_interval == 2 && vsync_granule()==4) {
++                const auto& front = g_pending_flips.front();
++                using namespace std::chrono;
++                const auto zero = duration_cast<nanoseconds>(g_vsync_epoch.time_since_epoch()).count();
++                const auto issued = duration_cast<nanoseconds>(front.at.time_since_epoch()).count();
++                const int64_t when = pmcs_done.time_of(front.swap,issued,zero+dueTime,zero+t,kVsyncPeriod.count());
++                creditNs = zero + t - when;
++                static uint64_t adjusted = 0, total = 0, sum = 0;
++                adjusted += creditNs > 0;
++                sum += creditNs;
++                if (++total == 150) {
++                    LOG("[pmcs-clock] swap=%llu delayed=%llu/150 avg_us=%llu",
++                        (unsigned long long)front.swap,(unsigned long long)adjusted,(unsigned long long)(sum/150000));
++                    total=adjusted=sum=0;
++                }
++            }
++#endif
++            at = vsync_pacing::flip_executed(kVsyncClock, shift, due, t-creditNs, vsync_granule());
+@@ -1579 +1618,3 @@ static void update_flips() {  // g_flip_mutex held
+-        g_last_flip_time = timebase::simulation_now();
++        const auto stamp = timebase::simulation_now();
++        const auto off = static_cast<uint64_t>(creditNs) * timebase::kTicksPerSec / 1000000000ULL;
++        g_last_flip_time = off && stamp > off && stamp-off >= g_last_flip_time ? stamp-off : stamp;
