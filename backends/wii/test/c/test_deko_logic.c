@@ -529,8 +529,18 @@ static void read_waits(void) {
   CHECK(deko_read_must_wait(&counts, 0, 1) == 0 && counts.waits == 1 && counts.back_already == 1);
 }
 
+// Constant blocks: both stages unless asked; asked, the pixel block to the fragment stage only, the rest
+// to the vertex stage only (the texts each stage declares: gx_tev.c, gx_transform.c, gx_light.c).
+static void block_stages(void) {
+  for (int block = 0; block < CONSTANTS_BLOCKS; block++) {
+    CHECK(deko_block_stages(block, CONSTANTS_PIXEL, 0) == (DEKO_STAGE_VERTEX | DEKO_STAGE_FRAGMENT));
+    CHECK(deko_block_stages(block, CONSTANTS_PIXEL, 1) == (block == CONSTANTS_PIXEL ? DEKO_STAGE_FRAGMENT : DEKO_STAGE_VERTEX));
+  }
+}
+
 int main(int argc, char **argv) {
   read_waits();
+  block_stages();
   if (argc >= 3) packs(argv[1], argv[2]);
   heaps();
   rings();

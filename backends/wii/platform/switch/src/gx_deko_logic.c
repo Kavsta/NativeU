@@ -263,3 +263,8 @@ int deko_read_must_wait(DekoReadCounts *counts, int pending, int signalled) {
   counts->waits++;
   return 1;
 }
+
+unsigned deko_block_stages(int block, int pixel_block, int one_stage) {
+  if (!one_stage) return DEKO_STAGE_VERTEX | DEKO_STAGE_FRAGMENT;
+  return block == pixel_block ? DEKO_STAGE_FRAGMENT : DEKO_STAGE_VERTEX;
+}

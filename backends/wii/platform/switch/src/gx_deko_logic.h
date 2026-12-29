@@ -96,3 +96,11 @@ void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t h
 // (hw8's present line counted every pending read as a wait, signalled or not: kirbyhw8slow.)
 typedef struct { uint64_t waits, back_already; } DekoReadCounts;
 int deko_read_must_wait(DekoReadCounts *counts, int pending, int signalled);
+
+// The shader stages that read constant block `block` (DEKO_STAGE_VERTEX | DEKO_STAGE_FRAGMENT): the
+// fragment text declares only the pixel block (gx_tev.c), the vertex text every other one
+// (gx_transform.c, gx_light.c). With `one_stage` off (NX_WII_DEKO_ONE_STAGE unset) every block goes to
+// both, as before. Binding a block to the stage that never reads it was a second command a block a
+// draw (hw9 HW profile: dkCmdBufBindUniformBuffers 1.2 ms a picture of the GX thread).
+enum { DEKO_STAGE_VERTEX = 1, DEKO_STAGE_FRAGMENT = 2 };
+unsigned deko_block_stages(int block, int pixel_block, int one_stage);

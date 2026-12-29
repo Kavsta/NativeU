@@ -147,6 +147,7 @@ static int maps_dirty = 1, targets_dirty = 1;
 static DkVtxAttribState attributes[MOST_LOCATIONS];
 static int attribute_count;
 // Barriers owed: after transfers before the next draw, descriptors written, and 3D work since a transfer.
+static int one_stage_blocks;  // NX_WII_DEKO_ONE_STAGE=1 (deko_block_stages).
 static int transfer_pending, descriptors_written, drawn_since_transfer = 1, shaders_loaded;
 // Images written by transfers since the last barrier: a transfer touching one waits for it first.
 static DkGpuAddr written[MOST_WRITTEN];
@@ -471,6 +472,9 @@ static void load_pack(void) {
 }
 
 static void read_settings(void) {
+  const char *one_stage = getenv("NX_WII_DEKO_ONE_STAGE");
+  one_stage_blocks = one_stage && one_stage[0] == '1';
+  if (one_stage_blocks) nx_wii_log("graphics: constant blocks bound to the one stage that reads each (NX_WII_DEKO_ONE_STAGE=1)");
   const char *list = getenv("NX_WII_SHOTS");
   for (const char *at = list; at && *at && shot_count < (int)(sizeof shots / sizeof shots[0]);) {
     char *end;
@@ -852,8 +856,9 @@ static int bind_constants(void) {
     uint32_t offset = VERTEX_RING + at;
     memcpy((uint8_t *)dkMemBlockGetCpuAddr(slot->data) + offset, blocks[i].data, blocks[i].bytes);
     DkGpuAddr gpu = dkMemBlockGetGpuAddr(slot->data) + offset;
-    dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, (uint32_t)i, gpu, bytes);
-    dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, (uint32_t)i, gpu, bytes);
+    unsigned stages = deko_block_stages(i, CONSTANTS_PIXEL, one_stage_blocks);
+    if (stages & DEKO_STAGE_VERTEX) dkCmdBufBindUniformBuffer(cmd, DkStage_Vertex, (uint32_t)i, gpu, bytes);
+    if (stages & DEKO_STAGE_FRAGMENT) dkCmdBufBindUniformBuffer(cmd, DkStage_Fragment, (uint32_t)i, gpu, bytes);
     blocks[i].dirty = 0;
   }
   return 1;
