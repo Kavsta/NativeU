@@ -200,12 +200,10 @@ static void do_exit(void) {
   end_process(plan == NX_EXIT_RESTART ? "fresh way home" : "no fresh way home: console home menu");
 }
 
-static _Atomic int threads_stop;  // the old way out returns to the loader: our threads end first
-
 // The fresh exit stuck for 8 s, or the old way's window close not ended in 30 s: the process ends.
 static void guard_main(void *unused) {
   (void)unused;
-  while (!atomic_load(&threads_stop)) {
+  for (;;) {
     svcSleepThread(250000000ll);
     uint64_t at = atomic_load(&leave_tick);
     if (!at || atomic_load(&exit_done)) continue;
@@ -289,7 +287,7 @@ static void exit_main(void *unused) {
       rc.exit_after_s, rc.exit_after_frames, rc.exit_after_mark_s, rc.watchdog_s,
       rc.watchdog_s > 0 && rc.watchdog_s < NX_BOOT_WATCHDOG_MIN_S ? NX_BOOT_WATCHDOG_MIN_S : rc.watchdog_s, gpu_hang_s,
       rc.measure_from, rc.measure_to, hang_s > 0 ? ", DEBUG HANG word set" : "");
-  while (!atomic_load(&threads_stop)) {
+  for (;;) {
     if (atomic_load(&leave_tick)) {
       if (remote && plan == NX_EXIT_RESTART && !atomic_load(&exit_done)) do_exit();
       svcSleepThread(100000000ll);
@@ -324,7 +322,6 @@ static void debug_crash_main(void *unused) {
   double at = atof(nx_wii_dev_word("NX_WII_DEBUG_CRASH_S"));
   const char *kind = nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND");
   while (seconds_since(start_tick) < at) {
-    if (atomic_load(&threads_stop)) return;
     svcSleepThread(100000000ll);
   }
   if (kind && !strcmp(kind, "fault")) {
@@ -385,26 +382,6 @@ static int start_thread(Thread *thread, ThreadFunc entry, uint8_t *stack, size_t
   return 0;
 }
 
-// The old way out returns to the loader, which unmaps this program: none of our threads may still run it.
-void io_worker_stop(void);   // recomp/runtime/io_worker.c, tex_worker.c: any thread; each returns once its worker is gone.
-void tex_worker_stop(void);
-
-static void stop_threads(void) {
-  atomic_store(&threads_stop, 1);
-  io_worker_stop();
-  tex_worker_stop();
-  ax_worker_stop();  // The AX mix worker (NX_WII_MIX_WORKER) too: joined, a list in flight finished first.
-  Handle self = threadGetCurHandle();
-  Thread *each[3] = {&exit_thread, &guard_thread, &debug_thread};
-  int *on[3] = {&exit_thread_on, &guard_on, &debug_on};
-  for (int i = 0; i < 3; i++) {
-    if (!*on[i] || each[i]->handle == self) continue;
-    threadWaitForExit(each[i]);
-    threadClose(each[i]);
-    *on[i] = 0;
-  }
-}
-
 int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long started) {
   args = *given;
   remote = args.remote;
@@ -414,8 +391,8 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
     snprintf(run_folder, sizeof run_folder, "%s", folder);
     snprintf(run_leaf, sizeof run_leaf, "%s", nx_remote_leaf(folder));
   }
-  fresh_word = nx_remote_word_on(getenv("NX_WII_REMOTE_FRESH")) || nx_remote_word_on(getenv("YEXP_REMOTE_FRESH")) ||
-               nx_remote_word_on(getenv("NWIIU_NX_REMOTE_FRESH"));
+  fresh_word = nx_remote_fresh_wanted(
+      nx_remote_either(getenv("NX_WII_REMOTE_FRESH"), nx_remote_either(getenv("YEXP_REMOTE_FRESH"), getenv("NWIIU_NX_REMOTE_FRESH"))), args.kit);
   dry = nx_remote_word_on(getenv("NX_WII_FRESH_DRYRUN"));
   NxExitIn in = {remote, envHasNextLoad() || dry, fresh_word,
                  args.kit && (dry || nx_remote_loader_is_kit(envGetLoaderInfo(), envGetLoaderInfoSize())), (int)appletGetAppletType()};
@@ -585,7 +562,10 @@ int nx_remote_fresh_home(void) {
 
 // ---- every other way out ----
 // exit(), _exit(), a return from main, from anywhere (-Wl,--wrap=__libnx_exit).
-void __real___libnx_exit(int rc) __attribute__((noreturn));
+// Never back to the loader: the game's threads (and the log's, audio's, the graphics worker) still run
+// this program's code, which the loader unmaps. That crashed the console (HW 12-29). The process ends,
+// as on the fresh way; the atexit handlers _exit() skips don't run, so the clocks are put back here.
+void __wrap___libnx_exit(int rc) __attribute__((noreturn));
 void __wrap___libnx_exit(int rc) {
   if (remote && !atomic_load(&leaving)) {
     char detail[32];
@@ -595,9 +575,9 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
-  atomic_store(&exit_done, 1);
-  stop_threads();
-  __real___libnx_exit(rc);
+  nx_clocks_put_back();  // exit_done not set yet: the guard still ends a remote run stuck here.
+  fsdevCommitDevice("sdmc");
+  end_process("the program ended: no return to the loader");
 }
 
 // abort() raises svcBreak, which the exception handler doesn't see (-Wl,--wrap=abort).
