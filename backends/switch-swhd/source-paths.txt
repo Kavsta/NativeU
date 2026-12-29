@@ -25,6 +25,7 @@
 100644 runtime/src/gfx/deko/strict_mul.h
 100644 runtime/src/gfx/deko/surfaces.cpp
 100644 runtime/src/gfx/deko/tex_check.h
+100644 runtime/src/gfx/deko/trans_seed.h
 100644 runtime/src/gx2/gx2_cmd.h
 100644 runtime/src/gx2/gx2_core.cpp
 100644 runtime/src/gx2/gx2_resources.cpp
@@ -231,6 +232,8 @@
 100755 tools/swhdbase/test_so_memo.sh
 100644 tools/swhdbase/test_tex_check.cpp
 100755 tools/swhdbase/test_tex_check.sh
+100644 tools/swhdbase/test_trans_seed.cpp
+100755 tools/swhdbase/test_trans_seed.sh
 100644 tools/swhdbase/test_word_defaults.cpp
 100755 tools/swhdbase/test_word_defaults.sh
 100644 tools/swhdbase/test_yexp_pack.py

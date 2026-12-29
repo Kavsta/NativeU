@@ -33,6 +33,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <string>
+
+#include "trans_seed.h"  // (base/p8) YEXP_DK_TRANS_SEED
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -92,9 +95,17 @@ const char* cache_path(const char* name) {
     }();
     return dir.empty() ? name : strdup((dir + name).c_str());
 }
+// (base/p8) YEXP_DK_TRANS_SEED=<file>: a new cache dir starts from another dir's translation records (same decompiler:
+// the file's version header decides at load, a record whose DKSH is missing falls back to the decompiler). Copied on
+// the card only when the dir has no translations file yet; logged at the cache load.
+std::string g_transSeedNote;
+const char* seeded_trans_path(const char* path) {
+    dkseed::seed_copy(getenv("YEXP_DK_TRANS_SEED"), path, &g_transSeedNote);
+    return path;
+}
 const char* const kGlCachePath = cache_path("shadercache_gl.bin");  // sdmc:/switch/wwhd (the working directory)
 // (round 45) every translation's result for the draw path, so later sessions skip the decompiler (translate)
-const char* const kTransPath = cache_path("shadercache_dk_translations.bin");
+const char* const kTransPath = seeded_trans_path(cache_path("shadercache_dk_translations.bin"));
 constexpr char kTransMagic[4] = {'W', 'D', 'T', '1'};
 // bump when the shader keys (gather_state, texture_state_hash, translate's keyFor), the decompiler's output or the
 // record layout change: a file of another version is started again
@@ -1716,6 +1727,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
         LOG("[dk] %s: %zu translation records (version %u%s); variants seen before skip the decompiler "
             "(WWHD_DK_TRANSLATION_CACHE=0 off)", kTransPath, storedTrans.size(), kTransVersion,
             good ? "" : ", started again");
+        if (!g_transSeedNote.empty()) LOG("[dk] translation records: YEXP_DK_TRANS_SEED %s", g_transSeedNote.c_str());
     } else
         LOG("[dk] translation records: off (WWHD_DK_TRANSLATION_CACHE=0)");
 
