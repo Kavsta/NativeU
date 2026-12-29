@@ -28,6 +28,7 @@
 #include "timeline.h"
 #include "cpu.h"
 #include "cpu_log.h"
+#include "gx_zones.h"
 #include "debug.h"
 #include "title.h"
 #include "gx.h"
@@ -37,8 +38,9 @@
 #include "memory_watch.h"
 #ifdef __SWITCH__
 #include "../../platform/switch/src/nx_census.h"  // NX_WII_CENSUS=1: the pipe's counts and times.
-#define CENSUS_START() nx_census_start()
-#define CENSUS_ADD(kind, start, bytes) nx_census_add(NX_CENSUS_##kind, (start), (bytes))
+// Off (the play arms), one load and a branch a burst: no calls.
+#define CENSUS_START() (nx_census_on ? nx_census_start_pipe() : 0)
+#define CENSUS_ADD(kind, start, bytes) do { if (nx_census_on) nx_census_add_pipe(NX_CENSUS_##kind, (start), (bytes)); } while (0)
 #else
 #define CENSUS_START() 0
 #define CENSUS_ADD(kind, start, bytes) ((void)(start))
@@ -203,6 +205,7 @@ static _Atomic uint64_t field_length = 1000000000ull / 60;
 static _Thread_local int on_commands_thread;
 static void run_handed(int between);
 static void idle_wait(void);
+void graphics_show_commands(void);  // Bursts held back by WII_RECOMP_PIPE_BLOCK shown now (the game's thread; else nothing).
 
 static void hold_for_field(uint32_t address) {
   enum { MOST_ALLOWED = 2 };
@@ -221,6 +224,7 @@ static void hold_for_field(uint32_t address) {
   if (!off && on_commands_thread && new_picture && (close || allowed <= 0)) {
     uint64_t give_up = atomic_load(&field_began) + field_time + 2000000u;
     TIMELINE_BEGIN("held for the field");
+    int zone = gx_zone_enter(ZONE_GX_HELD);
     while (atomic_load(&fields_begun) == field && host_nanoseconds() < give_up) {
       run_handed(1);
       // A picture held for its moment on the screen comes due during this wait as at any
@@ -229,6 +233,7 @@ static void hold_for_field(uint32_t address) {
       if (gx_backend->show_held) gx_backend->show_held();
       idle_wait();
     }
+    gx_zone_leave(zone);
     TIMELINE_END("held for the field");
     unsigned after = atomic_load(&fields_begun);
     allowed += (int)(after - counted_field);
@@ -297,16 +302,24 @@ static void write_bp(uint32_t value) {
       gx_bounding_box_off();  // As Dolphin does at a copy to the screen.
       uint64_t present_start = time_base();
       TIMELINE_BEGIN("present");
+      int zone = gx_zone_enter(ZONE_GX_PRESENT);
       gx_present();
+      gx_zone_leave(zone);
       TIMELINE_END("present");
       timeline_frame_shown();
       stage_add(STAGE_PRESENT, time_base() - present_start);
       frame_shown = 1;
     }
-    else gx_copy_to_texture(data, (gx.bp[BP_PIXEL_FORMAT] & PIXEL_FORMAT_MASK) == PIXEL_FORMAT_DEPTH);
+    else {
+      int zone = gx_zone_enter(ZONE_GX_COPY);
+      gx_copy_to_texture(data, (gx.bp[BP_PIXEL_FORMAT] & PIXEL_FORMAT_MASK) == PIXEL_FORMAT_DEPTH);
+      gx_zone_leave(zone);
+    }
     if (data & (1u << COPY_CLEAR_BIT)) {
       TIMELINE_BEGIN("clear");
+      int zone = gx_zone_enter(ZONE_GX_CLEAR);
       gx_clear();
+      gx_zone_leave(zone);
       TIMELINE_END("clear");
     }
   }
@@ -378,7 +391,11 @@ static uint32_t parse_command(const uint8_t *p, uint32_t left) {
       gx_vertex_format = format;
       if (gx_draw_wanted(primitive, count)) {
         Vertex *room = gx_draw_reserve(count);
-        gx_draw(primitive, gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room));
+        int zone = gx_zone_enter(ZONE_GX_DRAW), part = gx_zone_enter_fine(ZONE_GX_VERTEX);
+        int kept = gx_called_list.start ? gx_read_list_vertices(p + 3, format, count, room) : gx_read_vertices(p + 3, format, count, room);
+        gx_zone_leave(part);
+        gx_draw(primitive, kept);
+        gx_zone_leave(zone);
       } else if (gx_draw_expanded(primitive, format, p + 3, count)) {
       } else if (count) {
         Vertex too_few[MAX_UNDRAWN_VERTICES];  // Nothing to draw, but the last normal still counts.
@@ -463,7 +480,9 @@ static void run_handed(int between) {
   // back when the game touches its page ends the pass): the next draw sets it all again.
   gx_settings_written++;
   TIMELINE_BEGIN("handed work");
+  int zone = gx_zone_enter(ZONE_GX_HANDED);
   handed.work(handed.argument);
+  gx_zone_leave(zone);
   TIMELINE_END("handed work");
   atomic_store_explicit(&handed_waiting, 0, memory_order_relaxed);
   atomic_store_explicit(&handed_done, 1, memory_order_release);
@@ -620,10 +639,14 @@ static void *commands_thread(void *unused) {
       atomic_store_explicit(&ring_parsed, parsed, memory_order_release);
       empty_turns = 0;
     } else if (++empty_turns < EMPTY_TURNS_BEFORE_SLEEP) {
+      int zone = gx_zone_enter(ZONE_GX_YIELD);
       sched_yield();
+      gx_zone_leave(zone);
     } else {
       TIMELINE_BEGIN("no commands");
+      int zone = gx_zone_enter(ZONE_GX_IDLE);
       idle_wait();
+      gx_zone_leave(zone);
       TIMELINE_END("no commands");
     }
   }
@@ -739,6 +762,7 @@ static void hand_over(void (*work)(void *), void *argument, int soon) {
     unlock_graphics();
     return;
   }
+  graphics_show_commands();  // The work comes after every command the game sent before it.
   while (atomic_flag_test_and_set_explicit(&handing, memory_order_acquire)) wait_briefly();
   handed.work = work;
   handed.argument = argument;
@@ -747,7 +771,9 @@ static void hand_over(void (*work)(void *), void *argument, int soon) {
   atomic_store_explicit(&handed_waiting, 1, memory_order_release);
   wake_idle();
   uint64_t waiting_since = time_base();
+  int zone = gx_zone_enter(ZONE_HAND_WAIT);
   while (!atomic_load_explicit(&handed_done, memory_order_acquire)) sched_yield();
+  gx_zone_leave(zone);
   stage_add(STAGE_HANDED, time_base() - waiting_since);
   atomic_flag_clear_explicit(&handing, memory_order_release);
 }
@@ -756,12 +782,51 @@ void gx_run_on_graphics(void (*work)(void *), void *argument) { hand_over(work, 
 void gx_run_on_graphics_soon(void (*work)(void *), void *argument) { hand_over(work, argument, 1); }
 
 int graphics_busy(void) {
+  graphics_show_commands();
   return threaded > 0 && atomic_load_explicit(&ring_parsed, memory_order_acquire) != atomic_load_explicit(&ring_written, memory_order_relaxed);
 }
 
-static void ring_add(const uint8_t *bytes, uint32_t count) {
-  uint64_t written = atomic_load_explicit(&ring_written, memory_order_relaxed);
-  while (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) wait_briefly();
+// WII_RECOMP_PIPE_BLOCK=<64-65536> (off: 0): the game's fast bursts (fast_burst) go into the ring
+// without being shown to the commands thread until that many bytes are in, or the game does
+// anything that could wait on or look at the chip: a register read or write, work handed over,
+// an interrupt check (graphics_update, at most a slice of guest time away), the game going idle
+// (graphics_next_due), the ring full. Each showing costs an atomic store and, with the commands
+// thread asleep, a wake (on Horizon a kernel call that took 6 % of the game's thread on HW, hw9
+// prof, when it came every 32 bytes). Only the producing thread shows what it put in.
+static uint32_t pipe_block = UINT32_MAX;  // UINT32_MAX: not read yet.
+static uint64_t ring_head;                // Bytes put in by the producer, shown or not.
+static _Thread_local int ring_producer;   // This thread puts bytes in (the game's).
+static uint64_t ring_shown_times;         // For the stream report.
+
+static uint32_t pipe_block_bytes(void) {
+  if (pipe_block == UINT32_MAX) {
+    const char *asked = getenv("WII_RECOMP_PIPE_BLOCK");
+    long bytes = asked ? strtol(asked, 0, 10) : 0;
+    pipe_block = bytes >= 64 && bytes <= 65536 ? (uint32_t)bytes : 0;
+    if (pipe_block) fprintf(stderr, "graphics: pipe bursts shown to the commands thread %u bytes at a time\n", pipe_block);
+  }
+  return pipe_block;
+}
+
+static void ring_show(void) {
+  if (!ring_producer || ring_head == atomic_load_explicit(&ring_written, memory_order_relaxed)) return;
+  ring_shown_times++;
+  atomic_store_explicit(&ring_written, ring_head, memory_order_release);
+#ifdef WAKES_FOR_COMMANDS
+  wake_idle();
+#endif
+}
+
+// Puts bytes in the ring; shown to the commands thread only by ring_show.
+static void ring_put(const uint8_t *bytes, uint32_t count) {
+  if (!ring_producer) ring_producer = 1, ring_head = atomic_load_explicit(&ring_written, memory_order_relaxed);
+  uint64_t written = ring_head;
+  if (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) {
+    int zone = gx_zone_enter(ZONE_RING_FULL);
+    ring_show();  // What waits to be shown must be, or the commands thread never makes room.
+    while (written + count - atomic_load_explicit(&ring_parsed, memory_order_acquire) > RING_BYTES) wait_briefly();
+    gx_zone_leave(zone);
+  }
   uint32_t at = (uint32_t)(written & (RING_BYTES - 1)), straight = RING_BYTES - at;
   if (ring_copies && count > straight) {
     memcpy(ring + at, bytes, straight);
@@ -770,10 +835,23 @@ static void ring_add(const uint8_t *bytes, uint32_t count) {
     memcpy(ring + at, bytes, count);
   }
   ring_added += count;
-  atomic_store_explicit(&ring_written, written + count, memory_order_release);
-#ifdef WAKES_FOR_COMMANDS
-  wake_idle();
-#endif
+  ring_head = written + count;
+}
+
+static void ring_add(const uint8_t *bytes, uint32_t count) {
+  ring_put(bytes, count);
+  ring_show();
+}
+
+// A fast burst: shown at once, or once a block is in (WII_RECOMP_PIPE_BLOCK).
+static void ring_add_burst(const uint8_t *bytes, uint32_t count) {
+  ring_put(bytes, count);
+  uint32_t block = pipe_block_bytes();
+  if (!block || ring_head - atomic_load_explicit(&ring_written, memory_order_relaxed) >= block) ring_show();
+}
+
+void graphics_show_commands(void) {
+  if (ring_producer) ring_show();
 }
 #else
 #error "the commands thread's ring is built for Linux, macOS and Windows"
@@ -901,6 +979,7 @@ static uint32_t copy_fifo(uint32_t read, uint32_t write, uint32_t base, uint32_t
 // FIFO, that position follows the CPU; a display list being recorded is not linked.
 static void pump(void) {
   fast.known = 0;
+  graphics_show_commands();
   uint32_t control = hw_peek(CP_CONTROL, 2);
   uint32_t base = read_pair(CP_FIFO_BASE), end = read_pair(CP_FIFO_END);
   if (!(control & CONTROL_READ_ENABLE) || end <= base) return;
@@ -995,7 +1074,7 @@ static int fast_burst(void) {
   fast_bursts++;
   if (threaded) {
     uint64_t census = CENSUS_START();
-    ring_add(burst, BURST_BYTES);
+    ring_add_burst(burst, BURST_BYTES);
     CENSUS_ADD(PIPE_PUMP, census, BURST_BYTES);
     write_pair(CP_FIFO_READ, write);
     return 1;
@@ -1082,6 +1161,7 @@ void graphics_pipe_write(uint32_t value, int bytes) {
 void graphics_pipe_reset(void) { burst_used = 0; }
 
 uint64_t graphics_next_due(void) {
+  graphics_show_commands();  // The game is going idle: the commands thread gets all it was sent.
   uint64_t token = atomic_load(&token_due), finish = atomic_load(&finish_due);
   if (token && finish) return token < finish ? token : finish;
   return token ? token : finish;
@@ -1101,6 +1181,7 @@ void graphics_retrace(double field_rate) {
 }
 
 void graphics_update(void) {
+  graphics_show_commands();
   if (held_at_token && token_seen) {
     held_at_token = 0;
     pump();
@@ -1131,8 +1212,8 @@ void gx_stream_report(void) {
   for (uint32_t i = 0; i < 24 && i < stream_used; i++) fprintf(stderr, " %02x", stream[i]);
   fprintf(stderr, "\n  held: at breakpoint %d, at token %d (seen %d, retraces %d, paces by token %d), resume state %d, threaded %d",
           at_breakpoint, held_at_token, token_seen, retraces_held, paces_by_token, (int)resume_state, threaded);
-  fprintf(stderr, "\n  %llu bytes handed to the commands thread so far (plain ring %d), FIFO %x to %x, %llu fast bursts (fast %d)",
-          (unsigned long long)ring_added, ring_copies, read_pair(CP_FIFO_BASE), read_pair(CP_FIFO_END),
+  fprintf(stderr, "\n  %llu bytes handed to the commands thread so far (plain ring %d, shown %llu times), FIFO %x to %x, %llu fast bursts (fast %d)",
+          (unsigned long long)ring_added, ring_copies, (unsigned long long)ring_shown_times, read_pair(CP_FIFO_BASE), read_pair(CP_FIFO_END),
           (unsigned long long)fast_bursts, pipe_fast);
   fprintf(stderr, "\n  the CPU's write pipe holds %u bytes not yet sent:", burst_used);
   for (uint32_t i = 0; i < burst_used; i++) fprintf(stderr, " %02x", burst[i]);
@@ -1157,6 +1238,7 @@ static void fifo_reset(void) {
 }
 
 int graphics_write(uint32_t address, uint32_t value, int bytes) {
+  if (!(address >= PIPE_FIRST && address <= PIPE_LAST)) graphics_show_commands();
   if (address == PI_FIFO_RESET) {
     if (value & FIFO_RESET) fifo_reset();
     return 1;
@@ -1214,6 +1296,7 @@ static uint32_t fifo_distance(void) {
 }
 
 int graphics_read(uint32_t address, uint32_t *value) {
+  graphics_show_commands();
   if (address == CP_DISTANCE_LOW) *value = fifo_distance() & 0xffff;
   else if (address == CP_DISTANCE_HIGH) *value = fifo_distance() >> 16;
   else if (address == CP_STATUS) *value = CP_IDLE | (at_breakpoint ? CP_STATUS_BREAK : 0) | fifo_flags;

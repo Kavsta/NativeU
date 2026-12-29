@@ -26,6 +26,10 @@ typedef struct {
 extern int nx_census_on;
 uint64_t nx_census_start(void);  // The tick now, or 0 when off.
 void nx_census_add(int kind, uint64_t start, uint64_t bytes);
+// The pipe's kinds (gx_fifo.c): every one counted, one in NX_CENSUS_PIPE_EVERY timed (times scaled up).
+enum { NX_CENSUS_PIPE_EVERY = 64 };
+uint64_t nx_census_start_pipe(void);
+void nx_census_add_pipe(int kind, uint64_t start, uint64_t bytes);
 void nx_census_begin(void);      // Reads NX_WII_CENSUS; logs the clocks and the core mask.
 void nx_census_thread(const char *name);  // Logs the calling thread's core (when on); the sampler takes it.
 void nx_census_frame(void);

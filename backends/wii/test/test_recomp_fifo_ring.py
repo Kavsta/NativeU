@@ -19,6 +19,9 @@ MODES = {
     "inline, fast": {"WII_RECOMP_GX_INLINE": "1", "WII_RECOMP_PIPE_FAST": "1"},
     "thread, plain ring": {"WII_RECOMP_GX_RING": "copy"},
     "thread, plain ring, fast": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1"},
+    # Fast bursts shown to the commands thread a block at a time (WII_RECOMP_PIPE_BLOCK): every sync point still sees all.
+    "thread, mapped twice, fast, block": {"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_BLOCK": "1024"},
+    "thread, plain ring, fast, block": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_BLOCK": "65536"},
 }
 
 
@@ -97,7 +100,7 @@ class FifoRing(unittest.TestCase):
                                 *FLAGS, "-o", str(program)], capture_output=True, text=True)
         if built.returncode:
             self.skipTest("no thread sanitizer: " + built.stderr[-300:])
-        for mode in ("thread, plain ring", "thread, plain ring, fast"):
+        for mode in ("thread, plain ring", "thread, plain ring, fast", "thread, plain ring, fast, block"):
             env = dict(MODES[mode], TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1")
             result = subprocess.run([str(program), "pipe", str(6 << 20)], capture_output=True, text=True, timeout=300,
                                     env=environment(env))

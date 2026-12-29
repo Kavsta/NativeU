@@ -40,6 +40,7 @@
 
 #include "../../../recomp/runtime/gx_backend.h"
 #include "../../../recomp/runtime/gx_shot.h"
+#include "../../../recomp/runtime/gx_zones.h"
 #include "gx_deko_logic.h"
 #include "nx_census.h"
 #include "nx_wii.h"
@@ -338,7 +339,9 @@ static void frame_begin(void) {
   slot = &slots[frame % SLOTS];
   if (slot->signalled) {
     uint64_t waited = nx_census_start();
+    int zone = gx_zone_enter(ZONE_GX_FENCE);
     dkFenceWait(&slot->fence, -1);
+    gx_zone_leave(zone);
     nx_census_add(NX_CENSUS_FENCE, waited, 0);
     if (slot->frame > completed) completed = slot->frame;
     release_finished();
@@ -985,7 +988,9 @@ static int read_wait(int i) {
   int signalled = dkFenceWait(&reads[i].fence, 0) == DkResult_Success;
   if (deko_read_must_wait(&read_counts, 1, signalled)) {
     uint64_t waited = nx_census_start();
+    int zone = gx_zone_enter(ZONE_GX_FENCE);
     DkResult done = dkFenceWait(&reads[i].fence, -1);
+    gx_zone_leave(zone);
     nx_census_add(NX_CENSUS_READ_WAIT, waited, 0);
     if (done != DkResult_Success) return 0;
   }
@@ -1124,7 +1129,9 @@ static void present(const GxRectangle *from) {
   counts.presents++;
   shot_if_wanted(from);
   uint64_t acquired = nx_census_start();
+  int zone = gx_zone_enter(ZONE_GX_ACQUIRE);
   int image = dkQueueAcquireImage(queue, swapchain);
+  gx_zone_leave(zone);
   nx_census_add(NX_CENSUS_ACQUIRE, acquired, 0);
   transfer_begin(&efb_color, 0);
   DkImageView source, target;

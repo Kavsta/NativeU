@@ -72,7 +72,11 @@ void nx_gx_idle_wait(uint64_t nanoseconds) {
   atomic_store_explicit(&idle_asleep, 0, memory_order_seq_cst);
 }
 
+// One signal a sleep: the first waker takes the asleep mark, so the bursts that follow before the
+// thread is running again don't each signal (ueventSignal locks the event's mutex, which the waking
+// thread holds: hw9's HW profile had 6 % of the game's thread in that unlock and the wake call).
 void nx_gx_idle_wake(void) {
-  if (atomic_load_explicit(&idle_ready, memory_order_relaxed) && atomic_load_explicit(&idle_asleep, memory_order_seq_cst))
+  if (atomic_load_explicit(&idle_ready, memory_order_relaxed) && atomic_load_explicit(&idle_asleep, memory_order_relaxed)
+      && atomic_exchange_explicit(&idle_asleep, 0, memory_order_seq_cst))
     ueventSignal(&idle);
 }

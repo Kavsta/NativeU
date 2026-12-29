@@ -18,6 +18,21 @@ unsigned nx_census_pictures(void) { return atomic_load_explicit(&pictures, memor
 
 uint64_t nx_census_start(void) { return nx_census_on ? armGetSystemTick() : 0; }
 
+// The pipe's kinds come thousands of times a picture: timing each cost the prof arm 2.6 ms a
+// picture of the game's thread (hw9 HW profile). Each is counted; one in NX_CENSUS_PIPE_EVERY is
+// timed, and its time counts that many times.
+static unsigned pipe_turn;
+uint64_t nx_census_start_pipe(void) {
+  if (!nx_census_on || ++pipe_turn % NX_CENSUS_PIPE_EVERY) return 0;
+  return armGetSystemTick();
+}
+void nx_census_add_pipe(int kind, uint64_t start, uint64_t amount) {
+  if (!nx_census_on || kind < 0 || kind >= NX_CENSUS_KINDS) return;
+  if (start) atomic_fetch_add_explicit(&ticks[kind], (armGetSystemTick() - start) * NX_CENSUS_PIPE_EVERY, memory_order_relaxed);
+  atomic_fetch_add_explicit(&count[kind], 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&bytes[kind], amount, memory_order_relaxed);
+}
+
 void nx_census_add(int kind, uint64_t start, uint64_t amount) {
   if (!nx_census_on || kind < 0 || kind >= NX_CENSUS_KINDS) return;
   if (start) atomic_fetch_add_explicit(&ticks[kind], armGetSystemTick() - start, memory_order_relaxed);
