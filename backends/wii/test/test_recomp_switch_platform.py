@@ -378,7 +378,10 @@ class DevOnlyWords(unittest.TestCase):
         dev = (PLATFORM / "nx_dev.h").read_text()
         words = re.findall(r'X\("(\w+)"\)', dev)
         self.assertIn("NX_WII_SWAP_INTERVAL", words)
-        sources = {p.name: p.read_text() for p in PLATFORM.glob("*.c")}
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        library = cmake[cmake.index("add_library(wii_runtime_nx"):]
+        self.assertIn("${S}/nx_portable.c", library[:library.index(")\n")])  # The define is private to this target.
+        sources = {p.name: p.read_text() for p in [*PLATFORM.glob("*.c"), *RUNTIME.rglob("*.[chm]")]}
         for word in words:
             for name, text in sources.items():
                 self.assertNotIn(f'getenv("{word}")', text, name)

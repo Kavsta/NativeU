@@ -446,6 +446,6 @@ void nx_wii_dev_summary(char *out, size_t size) {
     size_t used = strlen(set);
     snprintf(set + used, sizeof set - used, " %s", words[i]);
   }
-  snprintf(out, size, "debug=%s%s%s", NX_WII_DEV ? "on (dev build)" : "off",
+  snprintf(out, size, "debug=%s%s%s", NX_WII_DEV ? "on (dev build)" : "off (dev words not read)",
            !*set ? "" : NX_WII_DEV ? ", dev words set:" : ", dev words set but ignored:", set);
 }

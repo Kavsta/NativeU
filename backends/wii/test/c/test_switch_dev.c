@@ -13,7 +13,7 @@ int main(void) {
   char line[300];
   CHECK(nx_wii_swap_interval() == 1);
   nx_wii_dev_summary(line, sizeof line);
-  CHECK(!strcmp(line, NX_WII_DEV ? "debug=on (dev build)" : "debug=off"));
+  CHECK(!strcmp(line, NX_WII_DEV ? "debug=on (dev build)" : "debug=off (dev words not read)"));
   static const char *const values[] = {"0", "1", "2"};
   for (int i = 0; i < 3; i++) {
     setenv("NX_WII_SWAP_INTERVAL", values[i], 1);
@@ -21,7 +21,7 @@ int main(void) {
   }
   nx_wii_dev_summary(line, sizeof line);
   CHECK(!strcmp(line, NX_WII_DEV ? "debug=on (dev build), dev words set: NX_WII_SWAP_INTERVAL"
-                                 : "debug=off, dev words set but ignored: NX_WII_SWAP_INTERVAL"));
+                                 : "debug=off (dev words not read), dev words set but ignored: NX_WII_SWAP_INTERVAL"));
 #define SET(name) setenv(name, "5", 1); CHECK(NX_WII_DEV ? !strcmp(nx_wii_dev_word(name), "5") : !nx_wii_dev_word(name));
   NX_WII_DEV_WORDS(SET)
   nx_wii_dev_summary(line, sizeof line);
