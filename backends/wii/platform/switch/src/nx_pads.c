@@ -17,6 +17,7 @@
 #include "../../../recomp/runtime/input.h"
 #include "../../../recomp/runtime/pad_map.h"
 #include "../../../recomp/runtime/pads.h"
+#include "nx_remote.h"
 #include "nx_wii.h"
 
 static PadState pad;
@@ -93,14 +94,57 @@ static void run_script_command(const char *command, void *user) {
   nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
 }
 
+// NX_WII_INPUT and the route file NX_WII_INPUT_FILE (a plain name: the arm's folder; one entry a line,
+// '#' comments), split once: entries timed from the start, and those whose time starts with 'm',
+// timed from the level mark (NX_WII_MARK_FILE, nx_remote.h).
+static char *from_start, *from_mark;
+static double mark_done = -1;
+static int script_read;
+
+static void read_script(void) {
+  script_read = 1;
+  const char *words = getenv("NX_WII_INPUT"), *file = getenv("NX_WII_INPUT_FILE");
+  size_t size = (words ? strlen(words) : 0) + 2;
+  char *file_text = 0;
+  if (file && *file) {
+    char path[300];
+    NxRemoteArgs remote;
+    nx_remote_args(&remote);
+    if (!strchr(file, '/') && remote.remote) snprintf(path, sizeof path, NX_REMOTE_ARMS "%s/%s", remote.arm, file);
+    else snprintf(path, sizeof path, "%s", file);
+    FILE *in = fopen(path, "rb");
+    if (in) {
+      file_text = calloc(1, 64 << 10);
+      if (file_text) fread(file_text, 1, (64 << 10) - 1, in);
+      fclose(in);
+    }
+    nx_wii_log("input: route file %s %s", path, file_text ? "read" : "NOT READABLE");
+    if (file_text) size += strlen(file_text);
+  }
+  char *all = calloc(1, size), *start = calloc(1, size), *mark = calloc(1, size);
+  if (!all || !start || !mark) return;
+  snprintf(all, size, "%s%s%s", words ? words : "", words && file_text ? "\n" : "", file_text ? file_text : "");
+  int entries = nx_remote_route_split(all, start, size, mark, size);
+  free(all);
+  free(file_text);
+  from_start = *start ? start : 0, from_mark = *mark ? mark : 0;
+  if (entries) nx_wii_log("input: %d route entries (%s from the start, %s from the level mark)", entries, from_start ? "some" : "none",
+                          from_mark ? "some" : "none");
+}
+
 static void run_script(void) {
-  const char *script = getenv("NX_WII_INPUT");
-  if (!script) return;
+  if (!script_read) read_script();
+  if (!from_start && !from_mark) return;
   if (!start_tick) start_tick = armGetSystemTick();
   double now = (double)(armGetSystemTick() - start_tick) / (double)armGetSystemTickFreq();
   script_now = now;
-  nx_wii_input_due(script, script_done, now, run_script_command, 0);
+  if (from_start) nx_wii_input_due(from_start, script_done, now, run_script_command, 0);
   script_done = now;
+  double since_mark = nx_remote_mark_seconds();
+  if (from_mark && since_mark >= 0) {
+    nx_wii_input_due(from_mark, mark_done, since_mark, run_script_command, 0);
+    mark_done = since_mark;
+  }
   if (script_pressed && now >= script_press_until) script_pressed = 0;
 }
 
@@ -118,6 +162,7 @@ void pads_poll(void) {
   PadLayout layout = pad_layout(attachment, sideways);
   PadInput state = {0};
   uint64_t held = padGetButtons(&pad);
+  nx_remote_buttons(held);  // The exit chord, from the real buttons (a route's never count).
   state.buttons = nx_pad_buttons(held) | script_held | script_pressed;
   // HOME and Capture belong to the system; the Wii's HOME button is Minus + Plus together.
   if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) state.buttons = (state.buttons & ~(PAD_PLUS | PAD_MINUS)) | PAD_HOME;

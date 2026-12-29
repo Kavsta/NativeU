@@ -24,6 +24,7 @@
 #include "../../../recomp/runtime/disc_pack.h"
 #include "../../../recomp/runtime/drive.h"
 #include "nx_census.h"
+#include "nx_remote.h"
 #include "nx_wii.h"
 
 int wii_console_main(int count, char **arguments);
@@ -111,12 +112,26 @@ int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
   NxWiiLaunch launch;
   nx_wii_launch_words(count, arguments, &launch);
+  // The rig (no agent, no launch words): NX_WII_RIG_ARGV in the root env.txt stands in for the agent's.
+  static char rig_text[600];
+  static char *rig_words[24];
+  char rig_note[64] = "";
+  if (!launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text)) {
+    rig_words[0] = count > 0 && arguments[0] ? arguments[0] : (char *)"kirby_nx.nro";
+    int n = 1 + nx_remote_split_words(rig_text, rig_words + 1, 22);
+    count = n, arguments = rig_words;
+    nx_wii_launch_words(count, arguments, &launch);
+    snprintf(rig_note, sizeof rig_note, " (rig: %d launch words from NX_WII_RIG_ARGV)", n - 1);
+  }
+  NxRemoteArgs remote_args;
+  nx_remote_parse_args(count, arguments, &remote_args);
+  long long started = (long long)time(0);
   if (launch.remote_home) {
     snprintf(next_load, sizeof next_load, "%s", launch.remote_home);
     atexit(load_next);
     mkdir("sdmc:/nxport", 0777);
     mkdir("sdmc:/nxport/runs", 0777);
-    if (!nx_wii_run_folder(nx_wii_out_dir, sizeof nx_wii_out_dir, "sdmc:/nxport/runs", NX_WII_RUN_NAME, (long long)time(0)))
+    if (!nx_wii_run_folder(nx_wii_out_dir, sizeof nx_wii_out_dir, "sdmc:/nxport/runs", NX_WII_RUN_NAME, started))
       snprintf(nx_wii_out_dir, sizeof nx_wii_out_dir, "%s", NX_WII_ROOT);
     mkdir(nx_wii_out_dir, 0777);
   }
@@ -136,7 +151,10 @@ int main(int count, char **arguments) {
   const char *env_file = NX_WII_ROOT "/env.txt";
   if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
-  if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
+  if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);
+  // Unattended runs (nx_remote.h): the start record, the exit thread (timed exits, watchdog, chord), the boot checks.
+  nx_remote_start(&remote_args, launch.remote_home ? nx_wii_out_dir : 0, started);
+  nx_remote_fresh_home();
   set_defaults();
   {
     const char *word = getenv("NX_WII_LOG_CORE");
@@ -172,6 +190,7 @@ int main(int count, char **arguments) {
                t && !strcmp(t, "1") ? "asked on their own thread (gx_fifo.c decides; \"threads:\" line when it starts)" : "on the game's thread", t ? t : "", c ? c : "",
                f && !strcmp(f, "1") ? "on" : "off");
   }
+  if (!nx_remote_preflight_boot()) return 1;
   const char *disc = getenv("NX_WII_DISC");
   if (!disc) disc = NX_WII_ROOT "/disc/sys";  // The drive takes the sys folder; files/ sits beside it.
   // NX_WII_DISC_PACK: the disc as a pack (recomp/tools/pack_disc.py: <name>.cpak + .000, .001),
@@ -193,11 +212,16 @@ int main(int count, char **arguments) {
       disc = packed;
     } else {
       nx_wii_log("switch: disc pack not used (%s), reading the folder %s", why, disc);
+      if (nx_remote_active()) {  // An unattended run uses the arm's pack or stops: a folder read would be another test.
+        nx_remote_leave(NX_END_PREFLIGHT, 3, "disc pack not usable");
+        return 1;
+      }
     }
   }
   struct stat info;
   if (stat(disc, &info)) {
     nx_wii_log("stop: no disc at %s (extract your own disc there: see env.txt notes)", disc);
+    nx_remote_leave(NX_END_PREFLIGHT, 3, "no disc");
     return 1;
   }
   char *program = count > 0 && arguments[0] ? arguments[0] : (char *)NX_WII_ROOT "/wii_recomp_nx.nro";

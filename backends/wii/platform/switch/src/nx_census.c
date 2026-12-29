@@ -6,6 +6,7 @@
 #include <switch.h>
 
 #include "nx_census.h"
+#include "nx_remote.h"
 #include "nx_wii.h"
 
 int nx_census_on;
@@ -77,6 +78,7 @@ void nx_census_begin(void) {
 
 void nx_census_thread(const char *name) {
   nx_sampler_register(name);  // NX_WII_PROF_S: every named thread is sampled.
+  nx_remote_thread_named(name);  // The remote debug hang word stops the game's thread.
   if (!nx_census_on) return;
   s32 priority = 0;
   svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);

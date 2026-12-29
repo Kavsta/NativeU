@@ -286,6 +286,60 @@ class PackNames(unittest.TestCase):
             self.assertIn("doesn't match", why)
 
 
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class RemoteRuns(unittest.TestCase):
+    """kirbyremote: unattended runs (platform/switch/src/nx_remote.h). The logic on synthetic data, and
+    the console glue's wiring read from the sources (no devkitPro needed)."""
+
+    def test_logic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "program"
+            subprocess.run(["clang", "-w", "-O1", str(HERE / "c/test_switch_remote.c"), str(PLATFORM / "nx_remote_logic.c"),
+                            "-o", str(program)], check=True, capture_output=True, text=True)
+            result = subprocess.run([str(program), folder], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("all passed", result.stdout)
+
+    def test_every_way_out_goes_through_the_remote_exit(self):
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        self.assertIn("-Wl,--wrap=__libnx_exit -Wl,--wrap=abort", cmake)
+        self.assertIn("${S}/nx_remote_logic.c ${S}/nx_remote_nx.c", cmake)
+        glue = (PLATFORM / "nx_remote_nx.c").read_text()
+        for name in ("void __wrap___libnx_exit(int rc)", "void __wrap_abort(void)",
+                     "void __libnx_exception_handler(ThreadExceptionDump *context)", "appletRestartProgram(", "svcExitProcess()"):
+            self.assertIn(name, glue)
+        # The end record before the way home; the start record at the start.
+        do_exit = glue[glue.index("static void do_exit(void)"):]
+        self.assertLess(do_exit.index("record_last(status, code)"), do_exit.index("restart_program(status)"))
+        start = glue[glue.index("int nx_remote_start("):]
+        self.assertIn('record_last("running", -1)', start)
+        self.assertIn("NX_REMOTE_LATEST", start)
+        # The exit and guard threads never take their stacks from the heap (malloc's lock may be a crashed thread's).
+        self.assertIn("exit_stack[0x8000] __attribute__((aligned(0x1000)))", glue)
+
+    def test_main_starts_it_after_the_env_file_and_checks_before_the_disc(self):
+        main = (PLATFORM / "nx_wii_main.c").read_text()
+        self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("nx_remote_start(&remote_args"))
+        self.assertLess(main.index("nx_remote_fresh_home();"), main.index("set_defaults();\n  {"))
+        self.assertLess(main.index("if (!nx_remote_preflight_boot()) return 1;"), main.index("drive_insert(packed)"))
+        self.assertIn('nx_remote_leave(NX_END_PREFLIGHT, 3, "no disc")', main)
+
+    def test_gpu_waits_are_bounded(self):
+        deko = (PLATFORM / "gx_deko.c").read_text()
+        body = deko[deko.index("static DkResult fence_wait("):]
+        self.assertEqual(body.count("dkFenceWait(&slot->fence, -1)"), 0)
+        self.assertIn('fence_wait(&slot->fence, "frame slot")', deko)
+        self.assertIn('fence_wait(&reads[i].fence, "read back")', deko)
+        self.assertIn("nx_remote_leave(NX_END_GPU_HANG", deko)
+
+    def test_chord_and_route_in_the_pads(self):
+        pads = (PLATFORM / "nx_pads.c").read_text()
+        self.assertIn("nx_remote_buttons(held);", pads)
+        self.assertLess(pads.index("uint64_t held = padGetButtons(&pad);"), pads.index("nx_remote_buttons(held);"))
+        self.assertIn("nx_remote_route_split(", pads)
+        self.assertIn('getenv("NX_WII_INPUT_FILE")', pads)
+
+
 class SwhdTicker(unittest.TestCase):
     """kirbyhw8slow: on Horizon the SWHD ticker starts after env.txt is read (a constructor never saw
     NX_WII_TICK_CORE / WII_SWHD_TICK_US, which come from that file), and says where it runs."""

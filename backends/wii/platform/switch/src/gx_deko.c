@@ -44,6 +44,7 @@
 #include "gx_deko_logic.h"
 #include "nx_census.h"
 #include "nx_wii.h"
+#include "nx_remote.h"
 
 enum {
   SLOTS = 2, SWAP_IMAGES = 2, SCREEN_WIDTH = 1280, SCREEN_HEIGHT = 720,
@@ -340,13 +341,30 @@ static void slot_rings_reset(void) {
   slot->staging = (DekoRing){STAGING_RING, 0};
 }
 
+// A fence wait that ends the run (nx_remote.h, NX_WII_GPU_HANG_S) when the GPU never signals: a run
+// nobody watches must not hang the console. Waits in 1 s parts; 0 seconds = for ever, the old way.
+static DkResult fence_wait(DkFence *fence, const char *where) {
+  double limit = nx_remote_gpu_hang_s();
+  if (limit <= 0) return dkFenceWait(fence, -1);
+  for (double waited = 0;; waited += 1) {
+    DkResult done = dkFenceWait(fence, 1000000000ll);
+    if (done != DkResult_Timeout) return done;
+    if (waited + 1 >= limit) {
+      char detail[96];
+      snprintf(detail, sizeof detail, "GPU fence (%s) not signalled in %.0f s", where, limit);
+      nx_remote_leave(NX_END_GPU_HANG, 0, detail);
+      return dkFenceWait(fence, -1);  // Not a remote run's way out: wait as before.
+    }
+  }
+}
+
 static void frame_begin(void) {
   TRACE("frame_begin");
   slot = &slots[frame % SLOTS];
   if (slot->signalled) {
     uint64_t waited = nx_census_start();
     int zone = gx_zone_enter(ZONE_GX_FENCE);
-    dkFenceWait(&slot->fence, -1);
+    fence_wait(&slot->fence, "frame slot");
     gx_zone_leave(zone);
     nx_census_add(NX_CENSUS_FENCE, waited, 0);
     if (slot->frame > completed) completed = slot->frame;
@@ -1003,7 +1021,7 @@ static int read_wait(int i) {
   if (deko_read_must_wait(&read_counts, 1, signalled)) {
     uint64_t waited = nx_census_start();
     int zone = gx_zone_enter(ZONE_GX_FENCE);
-    DkResult done = dkFenceWait(&reads[i].fence, -1);
+    DkResult done = fence_wait(&reads[i].fence, "read back");
     gx_zone_leave(zone);
     nx_census_add(NX_CENSUS_READ_WAIT, waited, 0);
     if (done != DkResult_Success) return 0;

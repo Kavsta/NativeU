@@ -89,7 +89,8 @@ static void clock_thread(void *unused) {
   }
 }
 
-static void put_back(void) {
+// Also the remote exit's (nx_remote_nx.c), before the process ends: once.
+void nx_clocks_put_back(void) {
   if (!running) return;
   atomic_store(&stopping, 1);
   threadWaitForExit(&thread);
@@ -137,7 +138,7 @@ void nx_clocks_start(void) {
   int core = nx_wii_side_core("auto", mask, -1, -1);
   if (R_SUCCEEDED(threadCreate(&thread, clock_thread, 0, 0, 0x4000, 0x2c, core >= 0 ? core : -2)) && R_SUCCEEDED(threadStart(&thread))) {
     running = 1;
-    atexit(put_back);
+    atexit(nx_clocks_put_back);
   } else {
     nx_wii_log("clocks: no thread to hold them: put back now");
     for (int i = 0; i < 2; i++) {

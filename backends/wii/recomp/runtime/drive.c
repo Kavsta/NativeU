@@ -418,7 +418,17 @@ static void choose_bounce(void) {
   if (!bounce) fprintf(stderr, "drive: no memory for the %ld KiB read buffer, so reads go straight to memory\n", kib);
 }
 
+// A platform that wants to know which disc file the game reads (the Switch's run markers and
+// timed exits, platform/switch/src/nx_remote_nx.c) sets this; told once each time the file changes.
+void (*drive_file_read_hook)(const char *name);
+
 static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  static int told = -1;
+  if (drive_file_read_hook && source != told) {
+    told = source;
+    const char *name = pack ? disc_pack_name(pack, source) : source >= 0 && source < source_count ? sources[source] : 0;
+    if (name) drive_file_read_hook(name);
+  }
   watch_before_write(out, (size_t)bytes);
   if (pack) return disc_pack_read(pack, source, at, out, (size_t)bytes) == bytes;
   FILE *file = source_file(source);

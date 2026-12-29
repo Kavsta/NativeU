@@ -54,7 +54,7 @@ set(S ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
     ${S}/nx_wii_main.c ${S}/nx_guest_memory.c ${S}/nx_glfw.c ${S}/nx_title_link.c ${S}/nx_remote_link.c
     ${S}/nx_pads.c ${S}/audio_output_nx.c ${S}/gx_nx.c ${S}/gx_deko.c ${S}/gx_deko_logic.c ${S}/nx_posix.c ${S}/nx_portable.c ${S}/nx_census.c ${S}/nx_gx_thread.c
-    ${S}/nx_clocks.c ${S}/nx_sampler.c)
+    ${S}/nx_clocks.c ${S}/nx_sampler.c ${S}/nx_remote_logic.c ${S}/nx_remote_nx.c)
 target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # -DNX_WII_OPT="-O3;-mcpu=cortex-a57" for the runtime and the title alike.
 set(NX_WII_OPT "-O2" CACHE STRING "optimisation flags for the runtime and the title")
@@ -130,6 +130,8 @@ else()
 endif()
 target_link_libraries(${NX_WII_NAME} PRIVATE -Wl,--whole-archive wii_runtime_nx -Wl,--no-whole-archive)
 target_link_options(${NX_WII_NAME} PRIVATE -Wl,--gc-sections -Wl,-Map,${NX_WII_NAME}.map)
+# Unattended runs (src/nx_remote.h): every exit() / return from main and abort() go through the remote exit.
+target_link_options(${NX_WII_NAME} PRIVATE -Wl,--wrap=__libnx_exit -Wl,--wrap=abort)
 # A title's controller preset (controllers.h), built in: -DNX_WII_CONTROLLERS_PRESET=<configs/<title>/controllers.ini>.
 set(NX_WII_CONTROLLERS_PRESET "" CACHE FILEPATH "the title's controller preset, read before controllers.ini")
 if(NX_WII_CONTROLLERS_PRESET)

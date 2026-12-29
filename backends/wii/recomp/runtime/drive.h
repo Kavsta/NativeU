@@ -41,3 +41,5 @@ void *drive_shaders(size_t *bytes);
 
 // This platform's name in an image, such as darwin-x86_64.
 const char *drive_platform(void);
+// Set by a platform to hear each disc file the game starts reading (its name in the disc folder or pack).
+extern void (*drive_file_read_hook)(const char *name);
