@@ -12,7 +12,8 @@
 // run folder.
 //
 // Words (env.txt; the Yoshi names are read too, so one arm file reads the same):
-//   NX_WII_REMOTE_FRESH=1      (or YEXP_REMOTE_FRESH / NWIIU_NX_REMOTE_FRESH) the fresh way home; default off
+//   NX_WII_REMOTE_FRESH=1      (or YEXP_REMOTE_FRESH / NWIIU_NX_REMOTE_FRESH) the fresh way home; default: on when the agent-boot
+//                              kit launched us, else off
 //   NX_WII_EXIT_AFTER_S=<s>    (or YEXP_EXIT_AFTER_S) leave <s> seconds after the start: status ok
 //   NX_WII_EXIT_AFTER_FRAMES=<n>  leave after <n> pictures shown: status ok
 //   NX_WII_EXIT_AFTER_MARK_S=<s>  leave <s> seconds after the level mark: status ok
@@ -64,6 +65,9 @@ int nx_remote_split_words(char *text, char **words, int most);
 // The value of KEY in a KEY=VALUE file, nothing else read or set. 1 when found.
 int nx_remote_env_value(const char *path, const char *key, char *out, size_t size);
 int nx_remote_word_on(const char *value);  // "1" only.
+// The fresh way home wanted: the word when set, else yes exactly when the kit launched us (it can only
+// take us back so; an arm env without the word went the old way and crashed the console, 12-29).
+int nx_remote_fresh_wanted(const char *word, int kit);
 // The first of two words that is set and not empty (ours, then the Yoshi fork's name), else 0.
 const char *nx_remote_either(const char *ours, const char *theirs);
 

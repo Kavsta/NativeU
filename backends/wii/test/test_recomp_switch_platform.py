@@ -316,9 +316,14 @@ class RemoteRuns(unittest.TestCase):
         self.assertIn("fsFsOpenFile(fs, fs_path, FsOpenMode_Write | FsOpenMode_Append", glue)
         guard = glue[glue.index("static void guard_main("):]
         self.assertLess(guard.index("record_end();"), guard.index('end_process("guard")'))
-        # The old way back to the loader: our threads have ended first.
-        wrap = glue[glue.index("void __wrap___libnx_exit(int rc)"):]
-        self.assertLess(wrap.index("stop_threads();"), wrap.index("__real___libnx_exit(rc);"))
+        # Never back to the loader with threads running (HW crash 12-29): record, clocks, card, process end.
+        wrap = glue[glue.index("void __wrap___libnx_exit(int rc) {"):]
+        wrap = wrap[:wrap.index("\n}\n")]
+        order = [wrap.index(s) for s in ("nx_remote_leave(NX_END_QUIT", "nx_clocks_put_back();",
+                                         'fsdevCommitDevice("sdmc");', "end_process(")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("__real___libnx_exit", glue)
+        self.assertIn("nx_remote_fresh_wanted(", glue)
         start = glue[glue.index("int nx_remote_start("):]
         self.assertIn('record_last("running", -1)', start)
         self.assertIn("NX_REMOTE_LATEST", start)
