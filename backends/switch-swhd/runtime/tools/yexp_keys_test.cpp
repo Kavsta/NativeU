@@ -190,6 +190,14 @@ int main() {
         CHECK(gpu_step_khz("460.81") == 0);
         for (uint32_t s : kGpuStepsKhz) CHECK(s % 76800 == 0 && s <= 768000);
     }
+    {  // (base/p8) YEXP_CPU_MHZ: 1020 / 1224 / 1581 only
+        CHECK(cpu_step_khz("1020") == 1020000 && cpu_step_khz("1224") == 1224000 && cpu_step_khz("1581") == 1581000);
+        CHECK(cpu_step_khz("1224.0") == 1224000);
+        CHECK(cpu_step_khz("1428") == 0 && cpu_step_khz("1785") == 0 && cpu_step_khz("1963") == 0);  // not allowed held
+        CHECK(cpu_step_khz("1020.5") == 0 && cpu_step_khz("") == 0 && cpu_step_khz(nullptr) == 0 && cpu_step_khz("x") == 0);
+        CHECK(cpu_step_khz("1581MHz") == 0 && cpu_step_khz("-1224") == 0);
+        CHECK(sizeof kCpuStepsKhz / sizeof kCpuStepsKhz[0] == 3);
+    }
     printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

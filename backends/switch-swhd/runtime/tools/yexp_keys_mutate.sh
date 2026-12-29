@@ -52,6 +52,9 @@ gpu any MHz|        if (khz == (long long)s) return s;|        if (khz > 0) retu
 gpu whole MHz only|    const long long khz = llround(mhz * 1000.0);|    const long long khz = (long long)mhz * 1000;
 gpu trailing text ok|*end != '\0'|false
 gpu above docked|inline constexpr uint32_t kGpuStepsKhz[] = {76800, 153600, 230400, 307200, 384000, 460800, 537600, 614400, 691200, 768000};|inline constexpr uint32_t kGpuStepsKhz[] = {76800, 153600, 230400, 307200, 384000, 460800, 537600, 614400, 691200, 768000, 844800};
+cpu 1785 held|inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1581000};|inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1581000, 1785000};
+cpu 1428 held|inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1581000};|inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1428000, 1581000};
+cpu refuses 1020|inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1581000};|inline constexpr uint32_t kCpuStepsKhz[] = {1224000, 1581000, 1581000};
 LIST
 echo "killed $killed, survived $survived"
 [ $survived -eq 0 ]
