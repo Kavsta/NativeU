@@ -16,7 +16,7 @@ BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
 # One shared tree for both titles: the switch-swhd overlay now carries the Color Splash movie, audio and renderer
 # units (formerly runtime.patch + overlay.txt here) behind title hooks. Choose the title at configure time
 # (-DYEXP_TITLE=yoshi|pmcs); tools/switch_swhd_sync.py pins prints this id.
-SHARED_TREE = "f2a9bb0e740e38b5c383a0bff80ed9cd1eed7e78"
+SHARED_TREE = "3fe18dff80b7b5284114163dc3735856d33586d8"
 TITLE_NAMES = {"yoshi": "Woolly World", "pmcs": "Color Splash EU"}
 
 
@@ -35,7 +35,24 @@ def install(root, dest, rel, mode="100644"):
     dst.chmod(int(mode, 8) & 0o777)
 
 
-def prepare(dest, title="pmcs", cache=None):
+def apply_local_overlay(dest, overlay):
+    """Copy a developer's local overlay (outside NativeU: its local-paths.txt, "mode path" rows) into an assembled
+    tree. Only new paths: an overlay never replaces a file of the verified tree. Returns the paths."""
+    overlay = Path(overlay).expanduser().resolve(strict=True)
+    dest = Path(dest).resolve(strict=True)
+    rows = []
+    for row in (overlay / "local-paths.txt").read_text().splitlines():
+        if not row.strip() or row.startswith("#"):
+            continue
+        mode, rel = row.split(" ", 1)
+        if (dest / rel).exists() or (dest / rel).is_symlink():
+            raise ValueError(f"local overlay would replace {rel} of the verified tree")
+        install(overlay, dest, rel, mode)
+        rows.append(rel)
+    return rows
+
+
+def prepare(dest, title="pmcs", cache=None, local_overlay=None):
     if title not in ("pmcs", "yoshi"):
         raise ValueError("Unknown Switch title")
     dest = dest.expanduser().resolve()
@@ -75,8 +92,13 @@ def prepare(dest, title="pmcs", cache=None):
             files.append(rel)
         git("add", "--force", "--", *files)
         verify(SHARED_TREE)
+        if local_overlay is not None:
+            added = apply_local_overlay(dest, local_overlay)
+            git("add", "--force", "--", *added)
+            print(f"Local overlay: {len(added)} file(s), tree {git('write-tree')} (not a player build)")
     print(f"Verified {TITLE_NAMES[title]} source tree {SHARED_TREE}\n"
-          f"Build from {dest} with -DYEXP_TITLE={title}")
+          f"Build from {dest} with -DYEXP_TITLE={title}"
+          + (" -DYEXP_DEV_TOOLS=ON (developer build)" if local_overlay is not None else ""))
 
 
 if __name__ == "__main__":
@@ -84,5 +106,7 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path, help="New directory under an existing parent")
     parser.add_argument("--title", choices=("pmcs", "yoshi"), default="pmcs")
     parser.add_argument("--cache", type=Path, help="Trusted local Git repository containing the scbl-nx base")
+    parser.add_argument("--local-overlay", type=Path,
+                        help="a developer's own tool folder outside NativeU (local-paths.txt), added after verification")
     args = parser.parse_args()
-    prepare(args.destination, args.title, args.cache)
+    prepare(args.destination, args.title, args.cache, args.local_overlay)

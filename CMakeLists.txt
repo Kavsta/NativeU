@@ -66,6 +66,8 @@ if(Python3_Interpreter_FOUND)
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_wiiu_pack_wua.py")
         add_test(NAME switch_swhd_sync_test
                  COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_switch_swhd_sync.py")
+        add_test(NAME release_configs_test
+                 COMMAND "${Python3_EXECUTABLE}" -I -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_release_configs.py")
         add_test(NAME wii_disc_tools_test
                  COMMAND "${Python3_EXECUTABLE}" -B -m unittest test_recomp_extract_disc test_recomp_decode
                  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/backends/wii/test")

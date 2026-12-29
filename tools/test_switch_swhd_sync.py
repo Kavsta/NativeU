@@ -199,5 +199,45 @@ class SharedTreeTest(unittest.TestCase):
         self.assertFalse((BACKENDS / "switch-pmcs/runtime.patch").exists())
 
 
+@unittest.skipUnless((BACKENDS / "switch-pmcs/prepare.py").is_file(), "no NativeU backends folder")
+class LocalOverlayTest(unittest.TestCase):
+    """prepare.py --local-overlay: a developer's tools outside NativeU, added to an assembled tree, never replacing it"""
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("prepare_mod", BACKENDS / "switch-pmcs/prepare.py")
+        self.prep = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.prep)
+        self.tmp = TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.ov, self.dest = t / "overlay", t / "tree"
+        (self.ov / "tools").mkdir(parents=True)
+        (self.ov / "tools/run.sh").write_text("#!/bin/sh\n")
+        (self.ov / "tools/note.txt").write_text("n\n")
+        (self.ov / "local-paths.txt").write_text("# local\n100755 tools/run.sh\n100644 tools/note.txt\n")
+        (self.dest / "tools").mkdir(parents=True)
+        (self.dest / "tools/kept.py").write_text("k\n")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_adds_with_modes(self):
+        self.assertEqual(self.prep.apply_local_overlay(self.dest, self.ov), ["tools/run.sh", "tools/note.txt"])
+        self.assertEqual((self.dest / "tools/run.sh").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.dest / "tools/note.txt").read_text(), "n\n")
+        self.assertEqual((self.dest / "tools/kept.py").read_text(), "k\n")
+
+    def test_never_replaces_the_tree(self):
+        (self.ov / "tools/kept.py").write_text("evil\n")
+        (self.ov / "local-paths.txt").write_text("100644 tools/kept.py\n")
+        with self.assertRaises(ValueError):
+            self.prep.apply_local_overlay(self.dest, self.ov)
+        self.assertEqual((self.dest / "tools/kept.py").read_text(), "k\n")
+
+    def test_unsafe_path_refused(self):
+        (self.ov / "local-paths.txt").write_text("100644 ../escape.txt\n")
+        with self.assertRaises(ValueError):
+            self.prep.apply_local_overlay(self.dest, self.ov)
+
+
 if __name__ == "__main__":
     unittest.main()
