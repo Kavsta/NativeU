@@ -72,6 +72,8 @@ def transform(text):
     last = next((i for i in range(len(lines) - 1, -1, -1) if _STATEMENT.match(lines[i])), None)
     if first is None or last is None or lines[-1] != "}":
         return text
+    if any(line == "}" for line in lines[:-1]):
+        return text  # more than one function (a native row's wrapper beside the game's code): left as it is
     body = lines[first:last + 1]
     parsed = []
     for line in body:

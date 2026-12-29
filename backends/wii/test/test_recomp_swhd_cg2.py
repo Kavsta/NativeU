@@ -566,6 +566,16 @@ class ProgramsTest(unittest.TestCase):
         call = self.on.function(START["gqr_call"]).split("G_ENTRY: PPC_COLD_LABEL;")[0]
         self.assertEqual(call.count("PPC_CHECK_GQR0("), 3)  # entry, and two of the three calls: nothing reads between two
 
+    def test_gqr0_leaves_a_native_rows_two_functions_alone(self):
+        # A native row (wii_nativelib.py) writes the game's code and its own wrapper as one text: two functions. Two
+        # bodies over "the function's locals" would cross from one into the other (it did not compile, kirbyengine2).
+        sys.path.insert(0, str(HERE.parent / "recomp/translate"))
+        import swhd_gqr
+        single = self.off.function(START["gqr_leaf"]).strip("\n")
+        self.assertNotEqual(swhd_gqr.transform(single), single)
+        both = single + "\nvoid wrapper(Cpu* __restrict c) {\n    row(c);\n}"
+        self.assertEqual(swhd_gqr.transform(both), both)
+
     def test_words_off_change_nothing(self):
         text = self.off.text() + (self.off.generated / "swhd_funcs.h").read_text()
         for mark in ("_plain", "GQR0", "PS_BYVALUE", "JT_SWITCH", "switch ("):
