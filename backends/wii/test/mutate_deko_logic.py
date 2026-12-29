@@ -2,7 +2,7 @@
 """Mutation check for platform/switch/src/gx_deko_logic.c: each mutant (one operator or value changed on one
 line) is built with test/c/test_deko_logic.c and run on a synthetic pack; a mutant the tests still pass is
 listed as surviving. Needs clang and devkitPro's deko3d.h (DEVKITPRO).
-  python3 mutate_deko_logic.py [--limit N]"""
+  python3 mutate_deko_logic.py [--limit N] [--lines FIRST-LAST]"""
 import argparse
 import importlib.util
 import os
@@ -39,6 +39,7 @@ def mutants(text):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--limit", type=int, default=400)
+    parser.add_argument("--lines", help="only mutants on source lines FIRST-LAST")
     args = parser.parse_args()
     spec = importlib.util.spec_from_file_location("pack", HERE.parent / "platform/switch/tools/wii_dksh_pack.py")
     tool = importlib.util.module_from_spec(spec)
@@ -51,7 +52,9 @@ def main():
         (folder / "s.dkp").write_bytes(tool.pack(entries))
         (folder / "e.txt").write_text("".join(f"{k:016x} {len(b)} {b[0]}\n" for k, b in entries.items()))
         mutant_c = folder / "gx_deko_logic.c"
-        for count, (line, what, text) in enumerate(mutants(original)):
+        first, last = map(int, args.lines.split("-")) if args.lines else (1, 1 << 30)
+        chosen = [one for one in mutants(original) if first <= one[0] <= last]
+        for count, (line, what, text) in enumerate(chosen):
             if count >= args.limit:
                 break
             mutant_c.write_text(text.replace('#include "gx_deko_logic.h"', f'#include "{SOURCE.parent}/gx_deko_logic.h"'))

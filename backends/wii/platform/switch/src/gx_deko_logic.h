@@ -79,6 +79,15 @@ void deko_pick_pixels(const uint8_t *whole, int width, int height, int area_widt
 typedef struct { uint32_t width, height, pitch, offset; } DekoLevel;
 uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, uint32_t pitch_align, uint32_t level_align,
                             DekoLevel *out);
+// The tile height (in GOBs of 8 rows) for a block-linear 2D image `height` rows tall: deko3d's own pick
+// (dkImageLayoutInitialize: 1.5 x the height in GOBs, rounded down to a power of two, at most 16), made no
+// taller than the texture unit uses for the image's first level. For a tile at least twice the height
+// (8 << (tile - 1) >= height, e.g. 6-8 rows -> two GOBs) the texture unit samples level 0 with the
+// smaller tile, as it does every smaller level (deko3d's calcLevelOffset agrees), while deko3d hands
+// the copy and 2D engines the tile as picked: an upload then lands in another layout (the 64x8 dialog
+// sides grey and one 16-pixel block off) and writes past the image's end. Picking the smaller tile
+// up front gives every engine the same layout.
+DkTileSize deko_tile_height(uint32_t height);
 // Copies one level's tight rows (width * 4 bytes each) to rows `pitch` bytes apart.
 void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t height, uint32_t pitch);
 

@@ -215,6 +215,13 @@ void deko_pick_pixels(const uint8_t *whole, int width, int height, int area_widt
 
 static uint32_t align_up(uint32_t value, uint32_t to) { return (value + to - 1) / to * to; }
 
+DkTileSize deko_tile_height(uint32_t height) {
+  uint32_t gobs = (height + height / 2 + 7) / 8;
+  int tile = gobs >= 16 ? 4 : gobs >= 8 ? 3 : gobs >= 4 ? 2 : gobs >= 2 ? 1 : 0;
+  while (tile > 0 && (8u << (tile - 1)) >= height) tile--;
+  return (DkTileSize)tile;
+}
+
 uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, uint32_t pitch_align, uint32_t level_align,
                             DekoLevel *out) {
   uint32_t at = 0;

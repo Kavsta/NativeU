@@ -212,6 +212,7 @@ static void add_command_memory(void *user, DkCmdBuf buffer, size_t at_least) {
 // NX_WII_DEKO_TRACE=n: log every backend call until n pictures were shown (finding a hang).
 static int trace_presents = -1;
 static int upload_by_copy = 1;  // Unless NX_WII_DEKO_UPLOAD=blit (see texture_upload).
+static int tiles_matched = 1;  // deko_tile_height's tiles; NX_WII_DEKO_TILES=0 leaves deko3d's own pick.
 #define TRACE(name) do { if (trace_presents > 0 && counts.presents < (unsigned)trace_presents) nx_wii_log("deko: %s", name); } while (0)
 
 static void debug_message(void *user, const char *context, DkResult result, const char *message) {
@@ -226,6 +227,10 @@ static int image_alloc(Image *image, uint32_t width, uint32_t height, uint32_t l
   maker.format = format;
   maker.dimensions[0] = width, maker.dimensions[1] = height, maker.dimensions[2] = 1;
   maker.mipLevels = levels;
+  if (tiles_matched && !(flags & DkImageFlags_PitchLinear)) {
+    maker.flags |= DkImageFlags_CustomTileSize;
+    maker.tileSize = deko_tile_height(height);
+  }
   DkImageLayout layout;
   dkImageLayoutInitialize(&layout, &maker);
   uint64_t size = dkImageLayoutGetSize(&layout);
@@ -489,6 +494,9 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   // the default until the blit path is understood; NX_WII_DEKO_UPLOAD=blit tries it.
   const char *upload = getenv("NX_WII_DEKO_UPLOAD");
   upload_by_copy = !upload || strcmp(upload, "blit");
+  const char *tiles = getenv("NX_WII_DEKO_TILES");
+  tiles_matched = !tiles || strcmp(tiles, "0");
+  if (!tiles_matched) nx_wii_log("deko: images keep deko3d's own tile heights (NX_WII_DEKO_TILES=0)");
   const char *draw_log = getenv("NX_WII_DEKO_DRAW_LOG");
   if (draw_log) draw_log_present = (unsigned)atoi(draw_log);
   dkDeviceMakerDefaults(&device_maker);
@@ -671,8 +679,9 @@ static GxTexture *texture_create(void) {
 }
 
 // The copy engine from a buffer (default). NX_WII_DEKO_UPLOAD=blit instead blits from a pitch-linear
-// picture with the 2D engine, as the EFB copies do. Open: on the rig the copy engine puts 64x8 pictures
-// (a game's dialog window sides) one 16-pixel block off; the blit path hung the rig at its first use.
+// picture with the 2D engine, as the EFB copies do (it hung the rig at its first use). 64x8 pictures (a
+// game's dialog window sides) came out grey and one 16-pixel block off until image_alloc picked tile
+// heights the texture unit agrees with (deko_tile_height).
 static void texture_upload(GxTexture *texture, uint32_t width, uint32_t height, uint32_t levels, const uint8_t *rgba) {
   uint64_t census_start = nx_census_start();
   TRACE("texture_upload");

@@ -245,6 +245,40 @@ static void mappings(void) {
   CHECK(d.mipFilter == DkMipFilter_None && d.lodClampMax == 0.25f && d.lodClampMin == 0.5f);
 }
 
+// deko3d's pick (dk_image.cpp pickTileSize on 1.5 x the height) and the texture unit's shrink
+// (adjustTileSize / Ryujinx MipGobBlocksInY), written out apart from the code under test.
+static int deko_pick(uint32_t height) {
+  uint32_t gobs = (height + height / 2 + 7) / 8;
+  int tile = 0;
+  while (tile < 4 && gobs >= (2u << tile)) tile++;
+  return tile;
+}
+static int unit_shrink(int tile, uint32_t height) {
+  while (tile && (8u << (tile - 1)) >= height) tile--;
+  return tile;
+}
+
+static void tiles(void) {
+  // 64x8 (the dialog sides) and the other 6-8 row images: one GOB, not deko3d's two.
+  CHECK(deko_tile_height(8) == DkTileSize_OneGob);
+  CHECK(deko_tile_height(7) == DkTileSize_OneGob && deko_tile_height(6) == DkTileSize_OneGob);
+  CHECK(deko_pick(8) == DkTileSize_TwoGobs);  // The case that broke.
+  // Unchanged where deko3d's pick already fits.
+  CHECK(deko_tile_height(1) == DkTileSize_OneGob && deko_tile_height(5) == DkTileSize_OneGob);
+  CHECK(deko_tile_height(9) == DkTileSize_TwoGobs && deko_tile_height(16) == DkTileSize_TwoGobs);
+  CHECK(deko_tile_height(17) == DkTileSize_FourGobs && deko_tile_height(32) == DkTileSize_FourGobs);
+  CHECK(deko_tile_height(64) == DkTileSize_EightGobs && deko_tile_height(128) == DkTileSize_SixteenGobs);
+  CHECK(deko_tile_height(528) == DkTileSize_SixteenGobs && deko_tile_height(4096) == DkTileSize_SixteenGobs);
+  int changed = 0;
+  for (uint32_t height = 1; height <= 2048; height++) {
+    int pick = deko_pick(height), tile = (int)deko_tile_height(height);
+    CHECK(tile == unit_shrink(pick, height));  // What the texture unit uses for level 0.
+    CHECK(unit_shrink(tile, height) == tile);  // ... so it shrinks it no further.
+    changed += tile != pick;
+  }
+  CHECK(changed == 3);  // Heights 6, 7 and 8 only.
+}
+
 static void rectangles(void) {
   DkScissor out;
   GxRectangle r = {10, 20, 100, 50};
@@ -501,6 +535,7 @@ int main(int argc, char **argv) {
   heaps();
   rings();
   mappings();
+  tiles();
   rectangles();
   picking();
   launch();
