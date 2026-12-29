@@ -15,7 +15,11 @@ S=$HOME/fast/swhd-yoshi/shared/so_aot/so_aot_kernels.cpp; D=$HOME/fast/swhd-yosh
 GEN=$(grep -oE '\{[0-9]+u /\* layout of this list \+ generator version' "$HOME/fast/swhd-yoshi/$SLOT/src/runtime/src/yexp/yexp_so_cpu.cpp" | grep -oE '[0-9]+' | head -1 || true)
 [ -n "$GEN" ] && [ "$GEN" -gt 2 ] && S=$HOME/fast/swhd-yoshi/shared/so_aot/gen$GEN/so_aot_kernels.cpp
 echo "so_aot: generator version ${GEN:-?}: $S"
-if [ ! -f "$S" ]; then echo "so_aot: WARNING no $S: slot $SLOT links the EMPTY kernel table"; exit 0; fi
+if [ ! -f "$S" ]; then
+  # (base/p7 review) a generator above 2 has no older kernels to fall back on, and YEXP_SO_AOT=1 is a built-in default:
+  # refuse instead of building a package that silently runs without compiled-ahead kernels
+  [ -n "$GEN" ] && [ "$GEN" -gt 2 ] && { echo "so_aot: ERROR no $S for generator $GEN (seed it first)"; exit 1; }
+  echo "so_aot: WARNING no $S: slot $SLOT links the EMPTY kernel table"; exit 0; fi
 mkdir -p "$D"
 if cmp -s "$S" "$D/so_aot_kernels.cpp"; then echo "so_aot: $SLOT has the shared kernels (unchanged)"
 else cp "$S" "$D/so_aot_kernels.cpp"

@@ -99,23 +99,33 @@ double events_seconds() {
 }
 // (base/p7) the copies after a sampler run, off the game thread
 struct CopyJob {
-    std::string file, status;
-    uint64_t swaps = 0;
-    double wall = 0, cpu = 0;
+    std::string file;
 };
 void run_copies(CopyJob* job) {
     const uint64_t t0 = armGetSystemTick();
     bool copied = false, text = false, eventsCopied = false;
     uint64_t records = 0;
+    // (review) each file written as <name>.tmp and renamed when complete: a run that ends while this thread works
+    // leaves no truncated file under the pulled name
+    auto done = [](bool ok, const std::string& name) {
+        const std::string to = yexp::run_file(name), tmp = to + ".tmp";
+        if (ok) {
+            remove(to.c_str());
+            ok = rename(tmp.c_str(), to.c_str()) == 0;
+        } else {
+            remove(tmp.c_str());
+        }
+        return ok;
+    };
     if (!job->file.empty()) {
-        copied = copy_file(job->file, yexp::run_file("prof.samples"));
+        copied = done(copy_file(job->file, yexp::run_file("prof.samples") + ".tmp"), "prof.samples");
         // (base/cpuprof) the pullable copies: the samples as text, and the event trace when it was asked for
-        text = text_copy(job->file, yexp::run_file("prof-samples.txt"), &records);
+        text = done(text_copy(job->file, yexp::run_file("prof-samples.txt") + ".tmp", &records), "prof-samples.txt");
     }
     std::string events;
     if (events_seconds() > 0) {
         events = newest_events_file();
-        if (!events.empty()) eventsCopied = copy_file(events, yexp::run_file("yexp-events.txt"));
+        if (!events.empty()) eventsCopied = done(copy_file(events, yexp::run_file("yexp-events.txt") + ".tmp"), "yexp-events.txt");
     }
     const double secs = double(armTicksToNs(armGetSystemTick() - t0)) / 1e9;
     LOG("[yexp-prof] copied=%d; text prof-samples.txt ok=%d records=%llu; events %s copied=%d; seconds=%.1f", copied ? 1 : 0,
@@ -185,10 +195,6 @@ void prof_on_swap() {
         const size_t colon = st.find(".samples");
         CopyJob* job = new CopyJob;  // (owned by the copy thread)
         job->file = colon == std::string::npos ? std::string() : st.substr(0, colon + 8);
-        job->status = st;
-        job->swaps = n;
-        job->wall = wall;
-        job->cpu = cpu;
         LOG("[yexp-prof] done swaps=%llu wall_ms=%.1f main_cpu_ms=%.1f main_ms_f=%.3f file=%s (%s); copies on their own thread",
             (unsigned long long)n, wall, cpu, n ? cpu / double(n) : 0.0, job->file.c_str(), st.c_str());
         start_copies(job);

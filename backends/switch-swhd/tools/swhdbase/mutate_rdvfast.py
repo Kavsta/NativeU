@@ -59,7 +59,7 @@ MUTATIONS = [
     (MS, "hit not counted", "ctr.spin_hit.fetch_add(1, std::memory_order_relaxed);", ""),
     (MS, "miss not counted", "ctr.spin_miss.fetch_add(1, std::memory_order_relaxed);", ""),
     (MS, "no deferred wakes", "    h.before_spin();\n", "\n"),
-    (MS, "owner copy not stored", "void set_owner(const void* o) { owner.store(o, std::memory_order_release); }", "void set_owner(const void* o) { (void)o; }"),
+    (MS, "owner copy not stored", "        owner.store(o, std::memory_order_release);\n    }", "        (void)o;\n    }"),
 ]
 EQUIVALENT = [
     (RDV, "lock spin hook unused (cost only)", "    h.lock(m);\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive",

@@ -1265,11 +1265,13 @@ HLE(coreinit, OSResumeThread) {
     {
         std::lock_guard<std::mutex> lk(ht->m);
         prev = ht->suspend;
-        if (ht->suspend > 0 && --ht->suspend == 0 && !ht->started) {
+        const int next = prev > 0 ? prev - 1 : prev;  // (base/p7 review: guest word first, then the atomic, as OSSuspendThread)
+        st32(ht->guest + osthread::kSuspend, (uint32_t)next);
+        ht->suspend.store(next, std::memory_order_release);
+        if (prev > 0 && next == 0 && !ht->started) {
             ht->started = true;
             start = true;
         }
-        st32(ht->guest + osthread::kSuspend, ht->suspend);
     }
     if (start) start_host_thread(ht);
     ht->cv.notify_all();
@@ -1602,7 +1604,8 @@ static void mutex_lock(Cpu* c, uint32_t addr) {
     if (const uint64_t spin = mutex_spin_ns(); __builtin_expect(spin != 0, 0) && c->thread && c->main_thread &&
                                                ((HostThread*)c->thread)->core == 1) {
         MutexSpinHooks h;
-        threads::mutex_spin(mx->fast, self, spin, g_mutex_spin_ctr, h);
+        // (review) an owner bound to core 1 cannot run while the main thread holds that core: no spin then
+        if (mx->fast.owner_core.load(std::memory_order_relaxed) != 1) threads::mutex_spin(mx->fast, self, spin, g_mutex_spin_ctr, h);
     }
     std::unique_lock<std::mutex> lk(mx->m);
     if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
@@ -1613,7 +1616,7 @@ static void mutex_lock(Cpu* c, uint32_t addr) {
         mx->waiters--;
     }
     mx->owner = self;
-    mx->fast.set_owner(self);
+    mx->fast.set_owner(self, c->thread ? ((const HostThread*)c->thread)->core : ~0u);
     mx->count = 1;
 }
 static bool mutex_trylock(Cpu* c, uint32_t addr) {
@@ -1624,7 +1627,7 @@ static bool mutex_trylock(Cpu* c, uint32_t addr) {
     if (mx->owner == self) { mx->count++; return true; }
     if (mx->owner) return false;
     mx->owner = self;
-    mx->fast.set_owner(self);
+    mx->fast.set_owner(self, c->thread ? ((const HostThread*)c->thread)->core : ~0u);
     mx->count = 1;
     return true;
 }
@@ -2862,6 +2865,7 @@ void threads_ss_load(ss::Reader& r) {
     for (auto& [a, m] : sorted<HMutex>(g_mutexes)) {
         std::lock_guard<std::mutex> l(m->m);
         m->owner = nullptr;
+        m->fast.set_owner(nullptr);  // (base/p7 review: the spin's copy kept in step on a state load)
         m->count = 0;
     }
     for (auto& [a, v] : mxs) {
@@ -2869,6 +2873,7 @@ void threads_ss_load(ss::Reader& r) {
         std::lock_guard<std::mutex> l(m->m);
         std::lock_guard<std::mutex> lk(g_threads_mutex);
         m->owner = owner_host(v.first);
+        m->fast.set_owner(m->owner, m->owner ? ((const HostThread*)m->owner)->core : ~0u);
         m->count = m->owner ? v.second : 0;
     }
     cnt = r.u32();
@@ -3438,8 +3443,10 @@ HLE(coreinit, OSSuspendThread) {
     bool self = ht == t_self, running;
     {
         std::lock_guard<std::mutex> lk(ht->m);
-        prev = ht->suspend++;
-        st32(ht->guest + osthread::kSuspend, (uint32_t)ht->suspend);
+        // (base/p7 review) the guest word first, then the count YEXP_JOIN_FAST reads without the lock (release)
+        prev = ht->suspend.load();
+        st32(ht->guest + osthread::kSuspend, (uint32_t)(prev + 1));
+        ht->suspend.store(prev + 1, std::memory_order_release);
         running = ht->started.load() && !ht->exited.load();
         if (running && !self) {
             ht->suspend_req.store(true, std::memory_order_relaxed);

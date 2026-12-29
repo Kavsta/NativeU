@@ -15,8 +15,13 @@ namespace threads {
 struct MutexFast {
     std::atomic<const void*> owner{nullptr};  // copy of the owner (written under the object's mutex, release)
     std::atomic<uint32_t> skip{0};            // 0 = spin; n > 0 = locks since the last missed spin (probe every 16th)
+    std::atomic<uint32_t> owner_core{~0u};    // the owner's emulated core (~0: none / unknown); threads.cpp skips the
+                                              // spin when it is the spinner's own core (the owner cannot run then)
 
-    void set_owner(const void* o) { owner.store(o, std::memory_order_release); }
+    void set_owner(const void* o, uint32_t core = ~0u) {
+        owner_core.store(o ? core : ~0u, std::memory_order_relaxed);
+        owner.store(o, std::memory_order_release);
+    }
     bool may_spin() {
         const uint32_t s = skip.load(std::memory_order_relaxed);
         if (s == 0) return true;

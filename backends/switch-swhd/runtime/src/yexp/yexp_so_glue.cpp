@@ -23,8 +23,8 @@
 // store of the program in one generated loop (counters so_cpu_fused_draws / so_cpu_fused_miss: a draw that did not fit,
 // so_cpu_fused_none per new kernel without one); 2 = the same, and every draw verified against the reference
 // (so_cpu_vdiff). With the word on, the kernel of a draw is found by its programs' addresses and sizes plus the semantic
-// table (memo) instead of hashing both programs every draw: the first and last 32 bytes of the vertex program are
-// compared every draw, and every 64th use of a memo entry hashes both programs again (so_cpu_memo_stale counts a changed
+// table (memo) instead of hashing both programs every draw: kept copies of both programs are compared whole (memcmp)
+// every draw, so a program rebuilt in place is always seen (so_cpu_memo_stale counts such a changed
 // one, which is then looked up as new).
 // YEXP_SO_REUSE (default 0): 1 = a draw whose inputs and output bytes are exactly those of its last run is skipped
 // (yexp_so_reuse.h; counters so_cpu_reuse_hits / _verts / _miss / _cold / _unfit); 2 = a hit is run anyway and its
@@ -182,9 +182,8 @@ void note(const char* what, uint64_t key, const std::string& why) {
 struct Memo {
     uint32_t vsAddr = 0, vsSize = 0, fsAddr = 0, fsSize = 0;
     uint32_t sem[32] = {};
-    uint8_t head[32] = {}, tail[32] = {};
+    std::vector<uint8_t> vs, fs;  // copies of both programs: compared whole every draw (memcmp, not a byte-wise hash)
     uint64_t key = 0;
-    uint32_t uses = 0;
     bool used = false;
 };
 constexpr uint32_t kMemoSlots = 64;  // (direct-mapped by the program addresses)
@@ -195,27 +194,27 @@ uint64_t full_key(uint32_t* regs, uint32_t vsAddr, uint32_t vsSize, uint32_t fsA
     key = yexp_so::fnv(ppc_ptr(fsAddr), fsSize, key);
     return yexp_so::fnv(regs + yexp_so::kRegVtxSemantic0, 32 * 4, key);
 }
+// (review: an edge compare missed a program rebuilt in place; a full copy compare is exact and still cheaper than FNV)
 uint64_t memo_key(uint32_t* regs, uint32_t vsAddr, uint32_t vsSize, uint32_t fsAddr, uint32_t fsSize) {
     Memo& m = g_memo[((vsAddr >> 8) ^ (fsAddr >> 4) ^ vsSize) % kMemoSlots];
     const uint8_t* vs = ppc_ptr(vsAddr);
-    const uint32_t edge = std::min<uint32_t>(vsSize, 32);
+    const uint8_t* fs = ppc_ptr(fsAddr);
     if (m.used && m.vsAddr == vsAddr && m.vsSize == vsSize && m.fsAddr == fsAddr && m.fsSize == fsSize &&
-        !memcmp(m.sem, regs + yexp_so::kRegVtxSemantic0, sizeof m.sem) && !memcmp(m.head, vs, edge) &&
-        !memcmp(m.tail, vs + vsSize - edge, edge) && (++m.uses & 63) != 0)
+        !memcmp(m.sem, regs + yexp_so::kRegVtxSemantic0, sizeof m.sem) && !memcmp(m.fs.data(), fs, fsSize) &&
+        !memcmp(m.vs.data(), vs, vsSize))
         return m.key;
     const uint64_t key = full_key(regs, vsAddr, vsSize, fsAddr, fsSize);
-    const bool same = m.used && m.vsAddr == vsAddr && m.vsSize == vsSize && m.fsAddr == fsAddr && m.fsSize == fsSize;
-    if (same && m.key != key) yexp_count(g_yexp_so_cpu_memo_stale);
+    if (m.used && m.vsAddr == vsAddr && m.vsSize == vsSize && m.fsAddr == fsAddr && m.fsSize == fsSize && m.key != key)
+        yexp_count(g_yexp_so_cpu_memo_stale);  // (the same addresses with other bytes: a program rebuilt in place)
     m.used = true;
     m.vsAddr = vsAddr;
     m.vsSize = vsSize;
     m.fsAddr = fsAddr;
     m.fsSize = fsSize;
     memcpy(m.sem, regs + yexp_so::kRegVtxSemantic0, sizeof m.sem);
-    memcpy(m.head, vs, edge);
-    memcpy(m.tail, vs + vsSize - edge, edge);
+    m.vs.assign(vs, vs + vsSize);
+    m.fs.assign(fs, fs + fsSize);
     m.key = key;
-    m.uses = 1;
     return key;
 }
 
@@ -268,6 +267,7 @@ struct Register {
         yexp::register_counter("so_cpu_reuse_cold", &g_yexp_so_cpu_reuse_cold);
         yexp::register_counter("so_cpu_reuse_unfit", &g_yexp_so_cpu_reuse_unfit);
         yexp::register_counter("so_cpu_reuse_vdiff", &g_yexp_so_cpu_reuse_vdiff);
+        if (!getenv("YEXP_SO_WHOLE")) return;  // (review: the default work line stays as before)
         yexp::register_counter("so_cpu_fused_draws", &g_yexp_so_cpu_fused_draws);
         yexp::register_counter("so_cpu_fused_miss", &g_yexp_so_cpu_fused_miss);
         yexp::register_counter("so_cpu_fused_none", &g_yexp_so_cpu_fused_none);
@@ -331,7 +331,7 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
     yexp_so::ReuseCache* rc = reuse_cache();
     uint32_t off0[4];
     for (int b = 0; b < 4; b++) off0[b] = regs[yexp_so::kRegStrmoutOffset0 + 4 * b];
-    if (rc && aot_mode() != 2) {  // (YEXP_SO_AOT=2 verifies every draw: none is skipped)
+    if (rc && aot_mode() != 2 && whole_mode() != 2) {  // (YEXP_SO_AOT=2 / YEXP_SO_WHOLE=2 verify every draw: none is skipped)
         const yexp_so::ReuseCache::Stats before = rc->stats();
         const bool hit = rc->lookup(key, kern, regs, it->second.attrs.data(), nattr, mem, d, &r);
         const yexp_so::ReuseCache::Stats& now = rc->stats();
@@ -339,6 +339,7 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
         yexp_count(g_yexp_so_cpu_reuse_cold, now.cold - before.cold);
         yexp_count(g_yexp_so_cpu_reuse_unfit, now.unfit - before.unfit);
         if (hit) {
+            r.whole = 0;  // (no kernel ran: not a fused draw)
             yexp_count(g_yexp_so_cpu_reuse_hits);
             yexp_count(g_yexp_so_cpu_reuse_verts, r.vertices);
             if (reuse_mode() == 2) {  // run it anyway (offsets as before the hit) and compare with the kept bytes
@@ -364,7 +365,7 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
     } else
         ok = yexp_so::run(kern, regs, it->second.attrs.data(), nattr, mem, d, &r, &why, engine());
     if (!ok) return refuse("run refused", key, why);
-    if (rc && aot_mode() != 2) {
+    if (rc && aot_mode() != 2 && whole_mode() != 2) {
         const uint64_t stored = rc->stats().unfit;
         rc->store(mem, r);
         yexp_count(g_yexp_so_cpu_reuse_unfit, rc->stats().unfit - stored);
