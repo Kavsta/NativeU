@@ -1,0 +1,36 @@
+# golden words, title pmcs: env file pmcs-movie/env.txt + the built-in defaults of base/pmcsmovie (f79ce73ca)
+# word	value	src	flag
+PMCS_TV	1	env
+SCBL_FSR	0	env
+SCBL_GAMEPAD	1	env
+WWHD_CORE3	0	default
+WWHD_DK_SKIP_TV	0	env
+WWHD_DYNAMIC_RES	0	env
+WWHD_FPS	1	env
+WWHD_GUEST_CORE3	0	default
+WWHD_RES_SCALE	0.875	default
+WWHD_SALTYNX	0	default
+YEXP_AX_ELASTIC	1	env
+YEXP_DKSH_PACK	sdmc:/switch/nxremote/packs/pmcs-movie-dkshcache.nxpak	env
+YEXP_EXPORT_SHADERS	1	env
+YEXP_EXP_INDEX	1	env
+YEXP_GAME_DIR	sdmc:/switch/nxport-pmcs/content	env
+YEXP_GPU_MHZ	384	env
+YEXP_GUARD_UPLOAD	1	env
+YEXP_HUD_LOAD	1	env
+YEXP_IO_BOUNCE	1	env
+YEXP_MOVIE_ASSETS	1	env
+YEXP_MOVIE_QOS	1	env
+YEXP_PMCS_LZ	1	env
+YEXP_PMCS_SKIP_MOVIE	0	env
+YEXP_REMOTE_FRESH	1	env
+YEXP_SAVE_DIR	sdmc:/switch/nxremote/pmcs/save	env
+YEXP_SHOT_AT_S	90,180	env
+YEXP_SHOT_CHORD	1	env
+YEXP_SINGLE_CHANNEL_REPLICATE	1	env
+YEXP_SO_CPU	1	env
+YEXP_SO_FAST	1	env
+YEXP_STATS	300	env
+YEXP_STRICT_MUL	off	env
+YEXP_UNIMPL_CONTINUE	1	env
+YEXP_WATCHDOG_S	0	env
