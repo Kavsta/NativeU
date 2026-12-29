@@ -163,10 +163,15 @@ void pads_poll(void) {
   PadLayout layout = pad_layout(attachment, sideways);
   PadInput state = {0};
   uint64_t held = padGetButtons(&pad);
-  nx_remote_buttons(held);  // The exit chord, from the real buttons (a route's never count).
+  uint32_t scripted = script_held | script_pressed;
+  // The exit combos, from the real buttons and a rig route's Plus / Up.
+  uint64_t exit_keys = nx_remote_buttons(nx_exit_keys(held, (scripted & PAD_PLUS) != 0, (scripted & PAD_UP) != 0));
   state.buttons = nx_pad_buttons(held) | script_held | script_pressed;
   // HOME and Capture belong to the system; the Wii's HOME button is Minus + Plus together.
   if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) state.buttons = (state.buttons & ~(PAD_PLUS | PAD_MINUS)) | PAD_HOME;
+  // Once Plus + D-pad Up are down together they are the exit's, not the game's, until let go.
+  if (exit_keys & NX_KEY_PLUS) state.buttons &= ~PAD_PLUS;
+  if (exit_keys & NX_KEY_UP) state.buttons &= ~PAD_UP;
   HidAnalogStickState left = padGetStickPos(&pad, 0), right = padGetStickPos(&pad, 1);
   state.left[0] = stick_axis(left.x), state.left[1] = stick_axis(left.y);  // libnx's y already grows up.
   state.right[0] = stick_axis(right.x), state.right[1] = stick_axis(right.y);
