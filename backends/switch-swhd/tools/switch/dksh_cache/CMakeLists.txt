@@ -61,3 +61,11 @@ add_executable(yexp_vtx_slots_test EXCLUDE_FROM_ALL ${WWHD_ROOT}/runtime/tools/y
 set_target_properties(yexp_vtx_slots_test PROPERTIES CXX_STANDARD 20)
 target_compile_options(yexp_vtx_slots_test PRIVATE "SHELL:-include \"${CEMU_DIR}/cemu_shim.h\"" -Wno-unused-parameter)
 target_link_libraries(yexp_vtx_slots_test PRIVATE cemu_latte_host)
+
+# (swhd-base yexpshaderall) host test of variant_key.h (canonical fetch hash, key parts); synthetic data, no game data.
+# cmake --build <dir> --target variant_key_test
+add_executable(variant_key_test EXCLUDE_FROM_ALL variant_key_test.cpp)
+target_include_directories(variant_key_test PRIVATE ${WWHD_ROOT}/runtime/src/gfx/deko)
+set_target_properties(variant_key_test PROPERTIES CXX_STANDARD 20)
+target_compile_options(variant_key_test PRIVATE "SHELL:-include \"${CEMU_DIR}/cemu_shim.h\"" -Wno-unused-parameter)
+target_link_libraries(variant_key_test PRIVATE cemu_latte_host)

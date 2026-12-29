@@ -8,6 +8,7 @@
 100644 runtime/src/audio_out.cpp
 100644 runtime/src/core.cpp
 100644 runtime/src/gfx/deko/backend.cpp
+100644 runtime/src/gfx/deko/canon_fetch.h
 100644 runtime/src/gfx/deko/capture.cpp
 100644 runtime/src/gfx/deko/dk.h
 100644 runtime/src/gfx/deko/dk_draw.h
@@ -284,14 +285,19 @@
 100755 tools/swhdbase/test_tex_check.sh
 100644 tools/swhdbase/test_trans_seed.cpp
 100755 tools/swhdbase/test_trans_seed.sh
+100644 tools/swhdbase/test_variant_key_sync.py
 100644 tools/swhdbase/test_word_defaults.cpp
 100755 tools/swhdbase/test_word_defaults.sh
 100644 tools/swhdbase/test_yexp_pack.py
 100755 tools/swhdbase/test_yexp_pack.sh
+100644 tools/swhdbase/test_yexp_transpack.py
 100644 tools/swhdbase/yexp_pack.py
+100644 tools/swhdbase/yexp_transpack.py
 100644 tools/switch/dksh_cache/CMakeLists.txt
 100755 tools/switch/dksh_cache/build.sh
 100644 tools/switch/dksh_cache/dksh_cache.cpp
 100644 tools/switch/dksh_cache/translate.cpp
+100644 tools/switch/dksh_cache/variant_key.h
+100644 tools/switch/dksh_cache/variant_key_test.cpp
 100755 tools/switch/shader_manifest.py
 100644 tools/switch/test_shader_manifest.py

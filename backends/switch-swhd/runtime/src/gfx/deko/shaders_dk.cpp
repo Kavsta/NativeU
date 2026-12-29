@@ -18,6 +18,7 @@
 #include "dk_shaders.h"
 #include "shader_manifest.h"
 #include "strict_mul.h"  // (yoshi-exp bow) YEXP_STRICT_MUL
+#include "canon_fetch.h"  // (yexpshaderall) YEXP_DK_CANON_FETCH
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_build_stamp.h"  // (swhd-base) the package stamp
 #include "../../platform/thread_heap_switch.h"
@@ -1357,6 +1358,14 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     // on: they are in the key (the keys and translation records of the other shaders stay as they were).
     const uint32_t unfetched = vertex ? LatteDecompiler_UnfetchedVertexInputs(regs, fetch) : 0;
     (void)coreHash;  // (this fork, #37) the draw path's broad hash: variant_core keys the variant
+    // (yexpshaderall) YEXP_DK_CANON_FETCH=1: the fetch shader as the translation reads it (canon_fetch.h), once per fetch
+    // program (fetchShaders keeps every one for the session, by the same fsKey)
+    if (vertex && canon_fetch::on()) {
+        static std::unordered_map<uint64_t, uint64_t> canon;
+        auto [at, fresh] = canon.try_emplace(fsKey, 0);
+        if (fresh) at->second = canon_fetch::hash(fetch);
+        fsKey = at->second;
+    }
     auto keyFor = [&](uint32_t units, uint32_t exports) {
         return (variant_core(regs, vertex, fetch, exports) ^ (base * 0xFF51AFD7ED558CCDull + 0x2545F4914F6CDD1Dull)) ^
                (vertex ? fsKey * 31 : 0) ^ texture_state_hash(regs, vertex, units) * 0xC2B2AE3D27D4EB4Full ^

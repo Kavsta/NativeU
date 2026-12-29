@@ -14,6 +14,9 @@
 //         a console's shader manifest translated again from the player's dump (translate.cpp)
 //     dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]
 //         writes glsl_to_deko's output (what uamlib compiles) as <dir>/<hash>.vert / .frag (all sources, or the listed)
+//     dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] [--check WDT1]
+//                         [--map file]
+//         (swhd-base yexpshaderall) the manifests' variants as the console's translation records (translate.cpp)
 //     dksh_cache dump <shadercache_dksh.bin> <dir>
 //         writes each record's DKSH to <dir>/<hash>_vs.dksh or _ps.dksh (comparisons with the uam CLI)
 //     dksh_cache id
@@ -392,6 +395,7 @@ int convert(const char* in, const char* dir, const std::vector<uint64_t>& only) 
 
 int translate(const char* manifest, const char* programs, const char* out, const char* reference,
               const char* map);  // translate.cpp
+int transrec(int argc, char** argv);  // translate.cpp (swhd-base yexpshaderall)
 
 int main(int argc, char** argv) {
     if ((argc == 4 || argc == 5) && !strcmp(argv[1], "build")) return build(argv[2], argv[3], argc == 5 ? atof(argv[4]) : 0);
@@ -409,6 +413,7 @@ int main(int argc, char** argv) {
         }
         return convert(argv[2], argv[3], only);
     }
+    if (argc >= 5 && !strcmp(argv[1], "transrec")) return transrec(argc - 2, argv + 2);
     if (argc >= 5 && !strcmp(argv[1], "translate")) {
         const char* reference = nullptr;
         const char* map = nullptr;
@@ -426,6 +431,8 @@ int main(int argc, char** argv) {
             "       dksh_cache coverage <console shadercache_gl.bin> <harvest shadercache_gl.bin>\n"
             "       dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]\n"
             "       dksh_cache dump <shadercache_dksh.bin> <dir>\n"
+            "       dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] "
+            "[--check WDT1] [--map file]\n"
             "       dksh_cache id\n"
             "       dksh_cache compile <shadercache_gl.bin> <out.wdk1> <failures.tsv>\n");
     return 1;
