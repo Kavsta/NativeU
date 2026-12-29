@@ -229,6 +229,12 @@ void gx_text_add(ShaderText *text, const char *format, ...);
 unsigned gx_tev_read(TevKey *key, TevValues *values);
 void gx_tev_reads(const TevKey *key, unsigned *maps, unsigned *coordinates, unsigned *channels);
 void gx_tev_write_shader(const TevKey *key, int bounding_box, ShaderText *text);
+// A stand-in for a key whose shader a console without a compiler doesn't have (gx_shader.c, the Switch's
+// pack): one stage, the wanted key's first plain texture times its first vertex colour, with everything
+// that decides which pixels are written kept (alpha test, depth, fog, constant alpha, logic help). It
+// reads only what the wanted key read, so the same vertex shader feeds it. Returns 0 where no stand-in
+// is safe (no texture and no colour to show, or depth from a texture); the draw is then left out.
+int gx_tev_fallback_key(const TevKey *wanted, TevKey *out);
 unsigned gx_tev_apply(TevKey *key);
 
 void gx_transform_read(TevKey *tev, VertexKey *key);
