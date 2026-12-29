@@ -30,6 +30,7 @@
 #include "dk_surfaces.h"
 #include "dk_sync.h"
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_DRAWPROF, YEXP_IDX_PERSIST
+#include "idx_keep.h"  // (base/p7) YEXP_IDX_KEEP
 #include "gfx/switch_renderer.h"
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_so_diag.h"     // (yoshi-exp art)
@@ -848,6 +849,41 @@ struct LookupStats {
 // which also advances at every invalidate of uniform blocks, flag 4).
 uint64_t g_indexGen = 1;
 
+// (base/p7) YEXP_IDX_KEEP (default 0): 1 = an index list stays valid while no GX2Invalidate of attribute buffers touched
+// its guest bytes (idx_keep.h), within the frame (GX2DrawDone / wait-idle no longer drop the lists) and, with
+// YEXP_IDX_PERSIST, across frames without hashing the bytes at every use (the hash is remembered; every 256th use hashes
+// again). 2 = the same lists in the frame, and the bytes hashed at every use across frames (a remembered hash that
+// differs is counted: idx_keep_stale). A state load drops everything. Counters: idx_keep_hits (lists found in the
+// frame), idx_keep_nohash (hashes not computed), idx_keep_stale.
+std::atomic<uint64_t> g_yexp_idx_keep_hits{0}, g_yexp_idx_keep_nohash{0}, g_yexp_idx_keep_stale{0};
+namespace yexp {
+void register_counter(const char* name, const void* counter) __attribute__((weak));
+}
+namespace {
+int idx_keep_mode() {
+    static const int m = [] {
+        const char* e = getenv("YEXP_IDX_KEEP");
+        const int v = !e || !*e || e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+        if (v) LOG("[dk] YEXP_IDX_KEEP=%d: index lists kept by invalidated range%s", v,
+                   idx_persist_mode() ? "" : " (in the frame only: YEXP_IDX_PERSIST is off)");
+        return v;
+    }();
+    return m;
+}
+idxkeep::PageSeq g_keepPages;
+idxkeep::HashMemo g_keepHashes;
+std::atomic<bool> g_keepWipe{false};  // (a state load, from the thread that runs it)
+struct KeepRegister {
+    KeepRegister() {
+        if (!yexp::register_counter || !getenv("YEXP_IDX_KEEP")) return;
+        yexp::register_counter("idx_keep_hits", &g_yexp_idx_keep_hits);
+        yexp::register_counter("idx_keep_nohash", &g_yexp_idx_keep_nohash);
+        yexp::register_counter("idx_keep_stale", &g_yexp_idx_keep_stale);
+    }
+} g_keepRegister;
+}  // namespace
+void idx_keep_state_load() { g_keepWipe.store(true, std::memory_order_release); }
+
 IndexList index_list(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, bool restart, uint32_t restartIndex) {
     struct Entry {
         uint64_t key = 0, stamp = ~0ull, gen = 0;
@@ -859,12 +895,18 @@ IndexList index_list(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t
     const uint64_t stamp = R.frame + 1;  // the frame being recorded (its stream slice)
     const uint64_t key = (uint64_t(indexAddr) << 32 | count) ^ (uint64_t(prim) << 56 | uint64_t(indexType) << 48) ^
                          (restart ? 0x5bd1e995ull * (restartIndex + 1) : 0);
-    const uint64_t gen = g_indexGen;
+    // (base/p7) YEXP_IDX_KEEP: `gen` is the invalidate sequence number when the list was made (PageSeq)
+    const int keepMode = idx_keep_mode();
+    if (__builtin_expect(keepMode != 0, 0) && g_keepWipe.exchange(false, std::memory_order_acquire)) g_keepPages.wipe();
+    const bool indexed = indexAddr && (indexType == 0 || indexType == 1 || indexType == 4 || indexType == 9);
+    const uint32_t bytes = indexed ? count * (indexType == 1 || indexType == 9 ? 4u : 2u) : 0u;
+    const uint64_t gen = keepMode ? g_keepPages.now() : g_indexGen;
     g_lookup.indexLists++;
     if (const Entry* e = cache.find(key, stamp); e->stamp == stamp) {
-        if (e->gen == gen && e->addr == indexAddr && e->count == count && e->type == indexType && e->prim == prim &&
+        if ((keepMode ? !g_keepPages.changed_since(indexAddr, bytes, e->gen) : e->gen == gen) && e->addr == indexAddr && e->count == count && e->type == indexType && e->prim == prim &&
             e->restart == restart && e->restartIndex == restartIndex) {
             g_lookup.indexHits++;
+            if (keepMode) yexp_count(g_yexp_idx_keep_hits);
             return e->list;
         }
     }
@@ -886,9 +928,20 @@ IndexList index_list(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t
         uint64_t pkey = 0x9E3779B97F4A7C15ull;  // (the identity words mixed: the index cache key overlaps fields)
         for (uint32_t w : id.w) pkey = (pkey ^ w) * 0xFF51AFD7ED558CCDull, pkey ^= pkey >> 29;
         if (!idx_persist_skipped(pkey)) {
-            const bool indexed = indexAddr && (indexType == 0 || indexType == 1 || indexType == 4 || indexType == 9);
-            const uint32_t bytes = indexed ? count * (indexType == 1 || indexType == 9 ? 4u : 2u) : 0u;
-            const uint64_t hash = bytes ? idx_persist_hash(src, bytes) : 0x1D0C0DEull;
+            uint64_t hash = 0x1D0C0DEull;
+            if (bytes) {
+                if (keepMode && g_keepHashes.lookup(pkey, indexAddr, bytes, g_keepPages, keepMode, hash)) {
+                    yexp_count(g_yexp_idx_keep_nohash);
+                } else {
+                    hash = idx_persist_hash(src, bytes);
+                    if (keepMode && !g_keepHashes.note(pkey, indexAddr, bytes, g_keepPages, hash)) {
+                        yexp_count(g_yexp_idx_keep_stale);
+                        if (g_keepHashes.stale <= 8)
+                            LOG("[dk] YEXP_IDX_KEEP: index bytes at 0x%08X changed without an invalidate (frame %llu)",
+                                indexAddr, (unsigned long long)R.frame + 1);
+                    }
+                }
+            }
             if (idx_persist_find(pkey, id, hash, kept)) {
                 if (persistMode != 2) {
                     IndexList list;
@@ -1025,7 +1078,8 @@ void skip(uint64_t& reason) {
 
 int ao_mode() { return g_aoMode; }
 
-void note_invalidate(uint32_t flags) {
+void note_invalidate(uint32_t flags, uint32_t addr, uint32_t size) {
+    if ((flags & 1) && idx_keep_mode()) g_keepPages.invalidate(addr, size);
     if (flags & 1) {
         g_lookup.invalidatesAttrib++;
         g_indexGen++;

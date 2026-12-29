@@ -7,6 +7,7 @@
 100644 runtime/src/gfx/deko/backend.cpp
 100644 runtime/src/gfx/deko/capture.cpp
 100644 runtime/src/gfx/deko/dk.h
+100644 runtime/src/gfx/deko/dk_draw.h
 100644 runtime/src/gfx/deko/dk_surfaces.h
 100644 runtime/src/gfx/deko/draw.cpp
 100644 runtime/src/gfx/deko/drawcpu.cpp
@@ -15,6 +16,7 @@
 100644 runtime/src/gfx/deko/formats.cpp
 100644 runtime/src/gfx/deko/frame_pacing.cpp
 100644 runtime/src/gfx/deko/gpu_census.h
+100644 runtime/src/gfx/deko/idx_keep.h
 100644 runtime/src/gfx/deko/memory.cpp
 100644 runtime/src/gfx/deko/persist_cache.h
 100644 runtime/src/gfx/deko/shader_files.cpp
@@ -174,6 +176,7 @@
 100644 tools/swhdbase/mutate_check_load_so.py
 100755 tools/swhdbase/mutate_dynres_steady.py
 100644 tools/swhdbase/mutate_hudload.py
+100755 tools/swhdbase/mutate_idx_keep.py
 100755 tools/swhdbase/mutate_loadscreen.py
 100755 tools/swhdbase/mutate_manifest_programs.py
 100755 tools/swhdbase/mutate_manifest_text.py
@@ -200,6 +203,8 @@
 100644 tools/swhdbase/test_hitch_line.cpp
 100755 tools/swhdbase/test_hitch_line.sh
 100644 tools/swhdbase/test_hudload.cpp
+100644 tools/swhdbase/test_idx_keep.cpp
+100755 tools/swhdbase/test_idx_keep.sh
 100644 tools/swhdbase/test_load_boost.cpp
 100644 tools/swhdbase/test_loadscreen.cpp
 100755 tools/swhdbase/test_loadscreen.sh

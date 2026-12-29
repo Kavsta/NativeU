@@ -2499,7 +2499,7 @@ const Backend& deko3d_backend() {
             if (tv) R.tvSrgb = (format & 0x400) != 0;
         };
         b.invalidate = [](uint32_t flags, uint32_t addr, uint32_t size) {
-            gfxdk::note_invalidate(flags);  // (P4 index lists)
+            gfxdk::note_invalidate(flags, addr, size);  // (P4 index lists; base/p7 YEXP_IDX_KEEP ranges)
             guarded("invalidate", [&] { gfxdk::invalidate(flags, addr, size); });
             gfxdk::occlusion_poll();  // (scbl-nx) a game waiting for a query invalidates its memory between polls
         };
@@ -2561,6 +2561,7 @@ const Backend& deko3d_backend() {
             return gx2::vulkan_shader_key_mask(reg, mask);
         };
         b.ss_reset = [] {
+            gfxdk::idx_keep_state_load();  // (base/p7)
             gfxdk::ss_reset_surfaces();
             gfxdk::reset_shader_memoization();
         };

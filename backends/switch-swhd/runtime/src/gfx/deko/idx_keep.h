@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// (base/p7) licence TBD by USER. YEXP_IDX_KEEP: index lists kept while no GX2Invalidate of attribute buffers (flag 1;
+// index buffers are those) touched their guest bytes, instead of while no invalidate at all happened in the frame
+// (g_indexGen) and instead of hashing the bytes at every use across frames (YEXP_IDX_PERSIST).
+//
+//  PageSeq: the sequence number of the last invalidate per 4 KiB page (direct-mapped, kSlots slots: pages that share a
+//    slot share the newest number, which only makes a list look changed when it is not). An invalidate of size 0, or of
+//    kSlots pages or more, or a wipe (state load) marks every page. changed_since(addr, bytes, s): an invalidate that
+//    touched [addr, addr + bytes) came after the number s (now() when the list was made).
+//  HashMemo: the content hash of an index buffer (by the persist key of its draw identity) while PageSeq says its bytes
+//    did not change; every kRehash-th use, every use in mode 2 (verify), and after any change the bytes are hashed
+//    again, and a hash that differs although nothing was invalidated is a stale one (counted, the memo then holds the
+//    new hash).
+// Pure (no runtime / deko3d): host unit tests in tools/swhdbase/test_idx_keep.cpp. Render thread only.
+#pragma once
+#include <cstdint>
+
+namespace idxkeep {
+
+struct PageSeq {
+    static constexpr uint32_t kShift = 12, kSlots = 4096;
+    uint64_t seq = 1, all = 0;
+    uint64_t page[kSlots] = {};
+
+    uint64_t now() const { return seq; }
+    void wipe() { all = ++seq; }
+    void invalidate(uint32_t addr, uint32_t size) {
+        ++seq;
+        const uint64_t lo = addr >> kShift, hi = (uint64_t(addr) + (size ? size : 1) - 1) >> kShift;
+        if (!size || hi - lo + 1 >= kSlots) {
+            all = seq;
+            return;
+        }
+        for (uint64_t p = lo; p <= hi; p++) page[p % kSlots] = seq;
+    }
+    bool changed_since(uint32_t addr, uint32_t bytes, uint64_t since) const {
+        if (all > since) return true;
+        if (!bytes) return false;
+        const uint64_t lo = addr >> kShift, hi = (uint64_t(addr) + bytes - 1) >> kShift;
+        if (hi - lo + 1 >= kSlots) return seq > since;
+        for (uint64_t p = lo; p <= hi; p++)
+            if (page[p % kSlots] > since) return true;
+        return false;
+    }
+};
+
+struct HashMemo {
+    static constexpr uint32_t kSlots = 1024, kRehash = 256;
+    struct Slot {
+        uint64_t key = 0, seq = 0, hash = 0;
+        uint32_t uses = 0;
+        bool used = false;
+    };
+    Slot s[kSlots];
+    uint64_t stale = 0;
+
+    // true + hash: the remembered hash stands for the bytes (mode 1, not the rehash turn, nothing invalidated since)
+    bool lookup(uint64_t key, uint32_t addr, uint32_t bytes, const PageSeq& ps, int mode, uint64_t& hash) {
+        Slot& x = s[key % kSlots];
+        if (!x.used || x.key != key || mode == 2 || ps.changed_since(addr, bytes, x.seq)) return false;
+        if (++x.uses % kRehash == 0) return false;
+        hash = x.hash;
+        return true;
+    }
+    // the hash just computed from the bytes; false: the remembered one differed though nothing was invalidated
+    bool note(uint64_t key, uint32_t addr, uint32_t bytes, const PageSeq& ps, uint64_t hash) {
+        Slot& x = s[key % kSlots];
+        const bool same = x.used && x.key == key;
+        const bool isStale = same && !ps.changed_since(addr, bytes, x.seq) && x.hash != hash;
+        stale += isStale;
+        x.uses = same ? x.uses : 0;
+        x.key = key;
+        x.seq = ps.now();
+        x.hash = hash;
+        x.used = true;
+        return !isStale;
+    }
+};
+
+}  // namespace idxkeep
