@@ -1546,6 +1546,26 @@ static void trace_flip(const PendingFlip& f, std::chrono::steady_clock::time_poi
     fprintf(out, "%.3f %.3f %.3f %llu %llu %d %d\n", ms(std::chrono::steady_clock::now()), ms(f.at), ms(dueAt), (unsigned long long)due,
             (unsigned long long)at, int(!f.step), int(vsync_granule()));
 }
+// (pmcsfountain) YEXP_LATE_FLIP_NOWAIT (vsync_pacing.h late_flip_credit): the next vsync wait after a late flip
+// returns at once. YEXP_VSYNC_DIAG=1: a '[yexp] vsyncwait' line every 300 GX2WaitForVsync calls (which path they
+// took). Both off without the words: pacing as before. Counters under g_flip_mutex.
+static int late_flip_nowait() {
+    static const int mode = [] {
+        const int m = vsync_pacing::late_flip_nowait_mode(getenv("YEXP_LATE_FLIP_NOWAIT"));
+        if (m) LOG("[yexp] late flip no-wait %d (YEXP_LATE_FLIP_NOWAIT): the vsync wait after a late flip returns at once", m);
+        return m;
+    }();
+    return mode;
+}
+static bool g_flip_credit = false;
+struct VsyncDiag {
+    uint64_t calls = 0, flipInCall = 0, sleeps = 0, sleepNs = 0, creditSkips = 0, moved = 0, lateKept = 0, onTime = 0;
+};
+static VsyncDiag g_vdiag;
+static bool vsync_diag() {
+    static const bool on = getenv("YEXP_VSYNC_DIAG") && *getenv("YEXP_VSYNC_DIAG") == '1';
+    return on;
+}
 static void update_flips() {  // g_flip_mutex held
     static const bool observeDeadlines = present_observer::enabled();
     uint64_t now = vsync_index();
@@ -1562,6 +1582,13 @@ static void update_flips() {  // g_flip_mutex held
             const int64_t dueTime = kVsyncClock.time(due, shift);
             at = vsync_pacing::flip_executed(kVsyncClock, shift, due, t, vsync_granule());
             g_late_flips += at != due;
+            {  // (pmcsfountain)
+                const int64_t late = t - dueTime;
+                g_flip_credit = vsync_pacing::late_flip_credit(late_flip_nowait(), due, at, late);
+                if (at != due) g_vdiag.moved++;
+                else if (late > 0) g_vdiag.lateKept++;
+                else g_vdiag.onTime++;
+            }
             g_vsync_shift.store(shift, std::memory_order_relaxed);
             now = std::max(now, at);
             if (g_pending_flips.front().step) {  // the next step's slot
@@ -1910,12 +1937,58 @@ HLE(gx2, GX2Invalidate) {
 HLE(gx2, GX2Flush) { emit_host(OP_FLUSH, {}); }
 static void retire_timestamps(uint64_t upTo);
 uint64_t submitted_timestamp();
+// (pmcsfountain) YEXP_DRAWDONE_LR=1: which guest code calls GX2DrawDone and how long each caller waits for the render
+// thread: a '[yexp] drawdone' line every 600 calls with the top callers (lr, the caller's own return address from
+// the guest stack's back chain, calls, ms each). Off without the word.
+namespace {
+struct DrawDoneSite { uint32_t lr = 0, parent = 0; uint64_t calls = 0, ns = 0; };
+std::mutex g_ddMu;
+std::vector<DrawDoneSite> g_ddSites;
+uint64_t g_ddCalls = 0;
+bool drawdone_lr_on() {
+    static const bool on = getenv("YEXP_DRAWDONE_LR") && *getenv("YEXP_DRAWDONE_LR") == '1';
+    return on;
+}
+void drawdone_lr_note(uint32_t lr, uint32_t parent, uint64_t ns) {
+    std::lock_guard<std::mutex> lk(g_ddMu);
+    auto it = std::find_if(g_ddSites.begin(), g_ddSites.end(), [&](const DrawDoneSite& d) { return d.lr == lr && d.parent == parent; });
+    if (it == g_ddSites.end()) {
+        if (g_ddSites.size() >= 64) return;  // (bounded: a few call sites exist)
+        g_ddSites.push_back({lr, parent, 0, 0});
+        it = g_ddSites.end() - 1;
+    }
+    it->calls++;
+    it->ns += ns;
+    if (++g_ddCalls % 600) return;
+    std::sort(g_ddSites.begin(), g_ddSites.end(), [](const DrawDoneSite& x, const DrawDoneSite& y) { return x.calls > y.calls; });
+    char buf[512];
+    int k = snprintf(buf, sizeof buf, "[yexp] drawdone calls=600 sites:");
+    for (size_t i = 0; i < g_ddSites.size() && i < 6 && k < int(sizeof buf) - 64; i++)
+        k += snprintf(buf + k, sizeof buf - k, " lr=%08X<-%08X n=%llu wait_ms=%.2f", g_ddSites[i].lr, g_ddSites[i].parent,
+                      (unsigned long long)g_ddSites[i].calls, g_ddSites[i].calls ? double(g_ddSites[i].ns) / 1e6 / double(g_ddSites[i].calls) : 0.0);
+    LOG("%s", buf);
+    g_ddSites.clear();
+}
+}  // namespace
 HLE(gx2, GX2DrawDone) {
     const uint64_t covers = submitted_timestamp();
     BlockingScope b;
+    const bool lrOn = drawdone_lr_on();
+    const auto t0 = lrOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     emit_host(OP_DRAW_DONE, {});
     render_sync(kSyncDrawDone);
     retire_timestamps(covers);
+    if (lrOn) {
+        uint32_t parent = 0;
+        const uint32_t sp = c->r[1];
+        // (guest stacks lie in 0x10000000..0x50000000: a back chain outside it, unaligned or over 1 MiB away is not read)
+        auto ok = [](uint32_t a) { return a && !(a & 3) && a >= 0x10000000u && a <= 0x50000000u - 8; };
+        if (ok(sp)) {
+            const uint32_t back = ld32(sp);
+            if (back > sp && back - sp < (1u << 20) && ok(back)) parent = ld32(back + 4);
+        }
+        drawdone_lr_note(c->lr, parent, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()));
+    }
     ret(c, 1);
 }
 namespace dtrace { void on_swap(uint64_t swap, uint64_t steps); }
@@ -2126,6 +2199,29 @@ HLE(gx2, GX2SetSwapInterval) {
     if (v != g_swap_interval) LOG("[gx2] game swap interval %u -> %u at swap %llu", g_swap_interval, v, (unsigned long long)g_swap_count);
     std::atomic_ref<uint32>(g_swap_interval).store(v, std::memory_order_relaxed);
 }
+// (pmcsfountain) YEXP_VSYNC_DIAG: one GX2WaitForVsync's path (g_flip_mutex held). flipInCall: a late flip executed
+// in the call (it returned without sleeping to the deadline); slept: the plain sleep to the next vsync
+static bool vsync_diag_note(bool flipInCall, bool slept, std::chrono::steady_clock::time_point t0, VsyncDiag* out) {
+    if (!vsync_diag()) return false;
+    VsyncDiag& d = g_vdiag;
+    d.calls++;
+    d.flipInCall += flipInCall;
+    if (slept) {
+        d.sleeps++;
+        d.sleepNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
+    if (d.calls % 300) return false;
+    *out = d;
+    d = VsyncDiag{};
+    return true;
+}
+static void vsync_diag_log(const VsyncDiag& d) {  // (g_flip_mutex not held: the log is synchronous)
+    LOG("[yexp] vsyncwait calls=%llu flip_in_call=%llu slept=%llu sleep_ms_avg=%.2f credit_skips=%llu flips: moved_grid=%llu "
+        "late_kept=%llu on_time=%llu (YEXP_LATE_FLIP_NOWAIT=%d)",
+        (unsigned long long)d.calls, (unsigned long long)d.flipInCall, (unsigned long long)d.sleeps,
+        d.sleeps ? double(d.sleepNs) / 1e6 / double(d.sleeps) : 0.0, (unsigned long long)d.creditSkips,
+        (unsigned long long)d.moved, (unsigned long long)d.lateKept, (unsigned long long)d.onTime, late_flip_nowait());
+}
 HLE(gx2, GX2WaitForVsync) {
     if(uncapped_benchmark()) {
         BlockingScope b;
@@ -2180,7 +2276,36 @@ HLE(gx2, GX2WaitForVsync) {
     }();
     const uint64_t granule = vsync_granule();
     const auto deadline = tick_time((vsync_index() / granule + 1) * granule);  // the next (virtual) vsync
-    if (wait_for_late_flip(deadline)) return;
+    // (pmcsfountain) only with YEXP_LATE_FLIP_NOWAIT / YEXP_VSYNC_DIAG: otherwise no extra lock or clock read
+    const bool pacingWords = late_flip_nowait() || vsync_diag();
+    const auto vdiagT0 = pacingWords ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    VsyncDiag vdOut;
+    if (wait_for_late_flip(deadline)) {
+        if (pacingWords) {
+            bool log;
+            {
+                std::lock_guard<std::mutex> lk(g_flip_mutex);
+                log = vsync_diag_note(true, false, vdiagT0, &vdOut);
+            }
+            if (log) vsync_diag_log(vdOut);
+        }
+        return;
+    }
+    if (pacingWords) {  // a late flip's credit: its moment counts as the vsync this wait is for
+        bool skip = false, log = false;
+        {
+            std::lock_guard<std::mutex> lk(g_flip_mutex);
+            // honoured only before the vsync after that flip (later, the wait sleeps as before)
+            if (g_flip_credit && vsync_index() < g_last_flip_vsync + vsync_granule()) {
+                skip = true;
+                g_vdiag.creditSkips++;
+                log = vsync_diag_note(false, false, vdiagT0, &vdOut);
+            }
+            g_flip_credit = false;  // used, or expired
+        }
+        if (log) vsync_diag_log(vdOut);
+        if (skip) return;
+    }
 #ifdef WWHD_HAS_VULKAN
     static const bool readyFlipPark = [] {
         const char* value = getenv("WWHD_VK_READY_FLIP_PARK");
@@ -2191,12 +2316,17 @@ HLE(gx2, GX2WaitForVsync) {
 #else
     threads::park_sleep_until(deadline, preciseSleep);
 #endif
-    std::lock_guard<std::mutex> lk(g_flip_mutex);
-    update_flips();
-    static uint64_t calls = 0;
-    if (getenv("WWHD_LOG_VSYNC") && ++calls % 60 == 0)
-        LOG("[gx2] vsync %llu: swaps %llu flips %llu pending %zu", (unsigned long long)vsync_index(),
-            (unsigned long long)g_swap_count, (unsigned long long)g_flip_count, g_pending_flips.size());
+    bool vdLog = false;
+    {
+        std::lock_guard<std::mutex> lk(g_flip_mutex);
+        update_flips();
+        vdLog = pacingWords && vsync_diag_note(false, true, vdiagT0, &vdOut);
+        static uint64_t calls = 0;
+        if (getenv("WWHD_LOG_VSYNC") && ++calls % 60 == 0)
+            LOG("[gx2] vsync %llu: swaps %llu flips %llu pending %zu", (unsigned long long)vsync_index(),
+                (unsigned long long)g_swap_count, (unsigned long long)g_flip_count, g_pending_flips.size());
+    }
+    if (vdLog) vsync_diag_log(vdOut);
 }
 
 // scan buffers: the game renders into its own color buffers and copies to "scan buffers";
