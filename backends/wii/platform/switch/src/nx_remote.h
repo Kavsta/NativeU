@@ -32,9 +32,9 @@
 //   NX_WII_FRESH_DRYRUN=1      (rig) decide and log as if the kit booted us, but no appletRestartProgram
 //   NX_WII_RIG_ARGV=<words>    (rig: read from NX_WII_ROOT/env.txt only when the launch has no agent words) the
 //                              agent's launch words, "--overlay=sdmc:/switch/nxremote/arms/<a> --remote-home=..."
-//   NX_WII_DEBUG_CRASH_S=<s>   (gate tests only) abort() from a thread of its own after <s> s
+//   NX_WII_DEBUG_CRASH_S=<s>   (gate tests only; dev builds only, nx_dev.h) abort() from a thread of its own after <s> s
 //                              (NX_WII_DEBUG_CRASH_KIND=fault: a bad memory write: the CPU exception path)
-//   NX_WII_DEBUG_HANG_S=<s>    (gate tests only) the game's thread is stopped for good after <s> s
+//   NX_WII_DEBUG_HANG_S=<s>    (gate tests only; dev builds only, nx_dev.h) the game's thread is stopped for good after <s> s
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

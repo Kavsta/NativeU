@@ -30,6 +30,7 @@
 #include "../../../recomp/runtime/drive.h"
 #include "nx_census.h"
 #include "nx_remote.h"
+#include "nx_dev.h"
 #include "nx_wii.h"
 
 void nx_clocks_put_back(void);  // nx_clocks.c
@@ -279,7 +280,7 @@ static void exit_main(void *unused) {
   const char *measure = getenv("NX_WII_MEASURE_S");
   if (measure && !nx_remote_measure_words(measure, &rc.measure_from, &rc.measure_to))
     say("[remote] NX_WII_MEASURE_S=%s refused (want <from>,<to> seconds after the mark)", measure);
-  const char *hang = getenv("NX_WII_DEBUG_HANG_S");
+  const char *hang = nx_wii_dev_word("NX_WII_DEBUG_HANG_S");
   double hang_s = hang ? atof(hang) : 0;
   int hung = 0;
   say("[remote] run control: exit after %.0f s / %u pictures / %.0f s after the mark, watchdog %.0f s (boot %.0f), GPU hang %.0f s, "
@@ -319,8 +320,8 @@ static void exit_main(void *unused) {
 
 static void debug_crash_main(void *unused) {
   (void)unused;
-  double at = atof(getenv("NX_WII_DEBUG_CRASH_S"));
-  const char *kind = getenv("NX_WII_DEBUG_CRASH_KIND");
+  double at = atof(nx_wii_dev_word("NX_WII_DEBUG_CRASH_S"));
+  const char *kind = nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND");
   while (seconds_since(start_tick) < at) {
     if (atomic_load(&threads_stop)) return;
     svcSleepThread(100000000ll);
@@ -429,15 +430,15 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
   // Priority 0x2b: above the game's 0x2c, so a spinning game thread doesn't keep it off its core.
   int wanted = remote || getenv("NX_WII_EXIT_AFTER_S") || getenv("YEXP_EXIT_AFTER_S") || getenv("NX_WII_WATCHDOG_S") ||
                getenv("YEXP_WATCHDOG_S") || getenv("NX_WII_EXIT_AFTER_FRAMES") || getenv("NX_WII_MEASURE_S") ||
-               getenv("NX_WII_EXIT_AFTER_MARK_S") || getenv("NX_WII_DEBUG_HANG_S");
+               getenv("NX_WII_EXIT_AFTER_MARK_S") || nx_wii_dev_word("NX_WII_DEBUG_HANG_S");
   if (wanted) {
     if (!start_thread(&exit_thread, exit_main, exit_stack, sizeof exit_stack, 0x2b, &exit_thread_on))
       nx_wii_log("[remote] no exit thread: exits run on the thread that asks");
     if (!start_thread(&guard_thread, guard_main, guard_stack, sizeof guard_stack, 0x2b, &guard_on)) nx_wii_log("[remote] no guard thread");
   }
-  if (getenv("NX_WII_DEBUG_CRASH_S") && atof(getenv("NX_WII_DEBUG_CRASH_S")) > 0) {
-    nx_wii_log("[remote] DEBUG: NX_WII_DEBUG_CRASH_S=%s (%s): this run crashes on purpose", getenv("NX_WII_DEBUG_CRASH_S"),
-               getenv("NX_WII_DEBUG_CRASH_KIND") ? getenv("NX_WII_DEBUG_CRASH_KIND") : "abort");
+  if (nx_wii_dev_word("NX_WII_DEBUG_CRASH_S") && atof(nx_wii_dev_word("NX_WII_DEBUG_CRASH_S")) > 0) {
+    nx_wii_log("[remote] DEBUG: NX_WII_DEBUG_CRASH_S=%s (%s): this run crashes on purpose", nx_wii_dev_word("NX_WII_DEBUG_CRASH_S"),
+               nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") ? nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") : "abort");
     start_thread(&debug_thread, debug_crash_main, debug_stack, sizeof debug_stack, 0x2c, &debug_on);
   }
   return remote;
