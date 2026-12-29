@@ -392,6 +392,8 @@ class Replay(unittest.TestCase):
             self.assertEqual(self.pixel(before, 240, 240), first, settings)
             self.assertEqual(self.pixel(after, 240, 240), second, (settings, result.stderr))
             self.assertEqual(self.pixel(after, 60, 60), first, settings)
+            said = "graphics: hashes: textures 8 bytes a place, shader keys 8 bytes a step" in result.stderr
+            self.assertEqual(said, bool(settings), result.stderr)
 
     def test_null_renderer_times_without_a_picture(self):
         recording = self.folder / "scene.dff"
@@ -401,6 +403,7 @@ class Replay(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("timed 4 frames", result.stdout)
         self.assertIn("saved 0 of 3 frames", result.stdout)
+        self.assertRegex(result.stdout, r"saved 0 of 3 frames at \d+x\d+: [1-9]\d* draws")  # Draws reached the backend.
 
     def test_repeats_exactly(self):
         out_a, _ = self.play(base_state(), [triangle_frame(), updates_frame()])

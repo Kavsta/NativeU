@@ -3,6 +3,7 @@
 // a GPU backend has and the Switch's deko3d one does on each call (gx_deko.c): values for
 // shaders compared and copied when changed, vertices copied into a ring, texels copied into
 // a staging ring. Nothing is drawn, so no frame is saved and read-backs come back empty.
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,7 +19,6 @@ static size_t vertex_bytes, vertex_used, staging_used;
 static struct { size_t bytes; uint8_t data[GX_CONSTANT_BYTES]; int dirty; } blocks[GX_CONSTANT_BLOCKS];
 static GxRenderState state_wanted;
 static GxShader program_count;
-unsigned gx_null_draws, gx_null_constant_copies;  // For tests.
 
 static void window_prepare(void) {}
 static void window_ready(struct GLFWwindow *window) { (void)window; }
@@ -26,6 +26,10 @@ static void start(const GxAttribute *attributes, int attribute_count, size_t byt
   (void)attributes, (void)attribute_count;
   vertex_bytes = bytes;
   if (!vertex_ring) vertex_ring = malloc(VERTEX_RING), staging_ring = malloc(STAGING_RING);
+  if (!vertex_ring || !staging_ring) {
+    fprintf(stderr, "null backend: no memory for its rings\n");
+    exit(1);
+  }
 }
 static GxStage stage_compile(int kind, const char *text) {
   (void)kind, (void)text;
@@ -70,10 +74,7 @@ static void vertices_send(const void *vertices, int count) {
 }
 static void draw(int primitive, int count) {
   (void)primitive, (void)count;
-  for (int i = 0; i < GX_CONSTANT_BLOCKS; i++) {
-    if (blocks[i].dirty) blocks[i].dirty = 0, gx_null_constant_copies++;
-  }
-  gx_null_draws++;
+  for (int i = 0; i < GX_CONSTANT_BLOCKS; i++) blocks[i].dirty = 0;  // As bound for this draw.
 }
 static void clear(const GxClear *c) { (void)c; }
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {

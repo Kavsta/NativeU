@@ -12,6 +12,7 @@
 #include "debug.h"
 #include "debug.h"
 #include "gx_backend.h"
+#include "gx_hash.h"
 #include "gx_inspect.h"
 #include "memory_watch.h"
 #include "title.h"
@@ -83,6 +84,11 @@ static void start(void) {
   started = 1;
   gx_bounding_box_started();
   gx_recipes_start();
+  // The hashes gx_texture.c and gx_shader.c take (gx_hash.c), said only when one isn't the usual.
+  if (gx_fast_texture_hash() || gx_fast_key_hash()) {
+    fprintf(stderr, "graphics: hashes: textures %s, shader keys %s\n", gx_fast_texture_hash() ? "8 bytes a place" : "1 byte a place",
+            gx_fast_key_hash() ? "8 bytes a step" : "1 byte a step");
+  }
 }
 
 // Finds a texture's slot by what identifies it, and starts using a free one if new.

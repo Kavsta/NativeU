@@ -52,17 +52,46 @@ static void texture_sees_what_the_byte_hash_sees(uint32_t bytes) {
   free(block);
 }
 
+// Two changes in the top bit of words in one hash (the last byte of each, as a multiply alone only
+// carries changes upwards) must not cancel. Pairs of places the byte hash reads, all bits 7.
+static void top_bits_twice_dont_cancel(uint32_t bytes) {
+  uint8_t *block = random_block(bytes);
+  uint64_t before = gx_hash_sampled_words(block, bytes);
+  uint32_t step = 1 + bytes / 4096, places = (bytes - 1) / step + 1;
+  unsigned missed = 0, tried = 0;
+  for (int pair = 0; pair < 2000; pair++) {
+    uint32_t x = (next() % places) * step, y = (next() % places) * step;
+    if (x == y) continue;
+    // The top byte of the word read at a place is seven bytes on, when that is still inside.
+    uint32_t tx = x + 7 < bytes ? x + 7 : x, ty = y + 7 < bytes ? y + 7 : y;
+    if (tx == ty) continue;
+    block[tx] ^= 0x80, block[ty] ^= 0x80;
+    missed += gx_hash_sampled_words(block, bytes) == before;
+    block[tx] ^= 0x80, block[ty] ^= 0x80;
+    tried++;
+  }
+  if (missed) printf("FAILED %u bytes: %u of %u pairs of top-bit changes cancelled\n", bytes, missed, tried);
+  failures += missed != 0;
+  free(block);
+}
+
 // Every byte of a key counts, for any length the table may have.
 static void key_sees_every_byte(uint32_t count) {
   uint8_t *key = random_block(count);
   uint32_t before = gx_hash_key_words(key, count);
   unsigned missed = 0;
   for (uint32_t i = 0; i < count; i++) {
-    for (int bit = 0; bit < 8; bit += 3) {
+    for (int bit = 0; bit < 8; bit += bit == 6 ? 1 : 3) {  // Bits 0, 3, 6 and 7.
       key[i] ^= (uint8_t)(1u << bit);
       missed += gx_hash_key_words(key, count) == before;
       key[i] ^= (uint8_t)(1u << bit);
     }
+  }
+  // Top bits of two words at once (bytes 7 and 15 on, ...).
+  for (uint32_t i = 7; i + 8 < count; i += 8) {
+    key[i] ^= 0x80, key[i + 8] ^= 0x80;
+    missed += gx_hash_key_words(key, count) == before;
+    key[i] ^= 0x80, key[i + 8] ^= 0x80;
   }
   if (missed) printf("FAILED key of %u bytes: %u changes unseen\n", count, missed);
   failures += missed != 0;
@@ -107,6 +136,8 @@ int main(int argc, char **argv) {
                                    32768, 65536 + 5, 131072, 262144 + 3, 1u << 20, (1u << 20) + 37, 3u << 20};
   for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) texture_sees_what_the_byte_hash_sees(sizes[i]);
   for (int i = 0; i < 40; i++) texture_sees_what_the_byte_hash_sees(8 + next() % 70000);
+  static const uint32_t pair_sizes[] = {16, 64, 4096, 65536, 1u << 20};
+  for (size_t i = 0; i < sizeof pair_sizes / sizeof *pair_sizes; i++) top_bits_twice_dont_cancel(pair_sizes[i]);
   static const uint32_t counts[] = {0, 1, 7, 8, 9, 31, 32, 33, 40, 63, 64, 65, 116, 677, 678, 794, 800, 801};
   for (size_t i = 0; i < sizeof counts / sizeof *counts; i++) key_sees_every_byte(counts[i]);
   keys_spread();
