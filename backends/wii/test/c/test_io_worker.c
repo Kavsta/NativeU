@@ -192,6 +192,8 @@ static void answer_one(const char *what, uint32_t bytes) {
   CHECK(!next_reply());
 }
 
+static void *stop_too(void *unused) { io_worker_stop(); return 0; }
+
 int main(int count, char **arguments) {
   memory_start();
   game = pthread_self();
@@ -223,6 +225,8 @@ int main(int count, char **arguments) {
   else CHECK_EQ(atomic_load(&reads_by_worker), 0);
 
   // A stretch of the card that can't be read: the same answers, whoever finds it.
+  // (The disc put in again, so nothing of it was read ahead while it still could be.)
+  CHECK(drive_insert(arguments[2]));
   atomic_store(&bad_from, disc_bytes / 3), atomic_store(&bad_to, disc_bytes / 3 + 0x100);
   for (int i = 0; i < 24; i++) {
     uint64_t offset = disc_bytes / 3 / 0x20000 * 0x20000 + (uint64_t)i * 0x4000;  // The pack has the files a little earlier than the disc.
@@ -250,6 +254,29 @@ int main(int count, char **arguments) {
     read_one("changed", 1, 0x8000, stream + 0x18000), answer_one("changed", 0x8000);
   }
 
+  // The same with a second read waiting behind it: it was asked of the old disc too.
+  for (int i = 0; i < 4; i++) {
+    read_one("ejected", 1, 0x40000, 0x20000);
+    make(2, READ, 0x8000, 0x90000, MEMORY_AT + 0x40000, 0x8000);
+    send(request_at(2));
+    if (i % 2) drive_eject();
+    else CHECK(drive_insert(arguments[i ? 2 : 3]));
+    CHECK_EQ(wait_reply(), request_at(1));
+    CHECK_EQ(wait_reply(), request_at(2));
+    printf("both ejected: %x %x %x\n", rd32(request_at(1) + 4), rd32(request_at(2) + 4), sum(MEMORY_AT, 0x48000));
+    CHECK(drive_insert(arguments[2]));
+  }
+  // And under the GameCube's registers.
+  gamecube_mode = 1;
+  di_write(0xcc006000u, 1u << 3 | 1u << 1);
+  di_start_read(0x20000, 0x40000, MEMORY_AT);
+  drive_eject();
+  while (di(0x1c) & 1) io_worker_poll();
+  printf("ejected, registers: %x %x %d\n", di(0) & 0x14, sum(MEMORY_AT, 0x40000), line_up);
+  di_write(0xcc006000u, 1u << 4 | 1u << 2 | 1u << 3 | 1u << 1);
+  gamecube_mode = 0;
+  CHECK(drive_insert(arguments[2]));
+
   // Closing the drive's handle answers what it was asked first.
   read_one("closed", 1, 0x40000, 0x30000);
   memset(host(request_at(2)), 0, 0x40), wr32(request_at(2), IOS_CLOSE), wr32(request_at(2) + 8, (uint32_t)drive_file);
@@ -264,8 +291,11 @@ int main(int count, char **arguments) {
   read_one("stopped", 1, 0x180000, 0x20000);
   make(2, READ, 0x8000, 0x40000, MEMORY_AT + 0x180000, 0x8000);
   send(request_at(2));
+  pthread_t other;  // Two ways out at once, one of them while the game's thread waits for the read.
+  pthread_create(&other, 0, stop_too, 0);
   io_worker_stop();
-  io_worker_stop();
+  CHECK(atomic_load(&reads_by_worker) == (nanosleep(&(struct timespec){0, 5000000}, 0), atomic_load(&reads_by_worker)));
+  pthread_join(other, 0);
   unsigned before = atomic_load(&reads_by_worker);
   CHECK_EQ(wait_reply(), request_at(1));
   printf("stopped: %x %x\n", rd32(request_at(1) + 4), sum(MEMORY_AT, 0x180000));

@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "tex_worker.h"
 #include "worker.h"
@@ -94,12 +95,17 @@ static int share(Run wanted, const void *what, uint32_t count) {
 
 void tex_worker_stop(void) {
   atomic_store_explicit(&stopping, 1, memory_order_release);
+  // One at a time, so that whoever returns from here knows the thread is gone.
+  static atomic_flag held_by_one = ATOMIC_FLAG_INIT;
+  while (atomic_flag_test_and_set_explicit(&held_by_one, memory_order_acquire)) nanosleep(&(struct timespec){0, 1000000}, 0);
   Worker *mine = atomic_exchange(&worker, 0);
-  if (!mine) return;
-  worker_wake(&awake);
-  worker_join(mine);
-  fprintf(stderr, "graphics: textures: worker done: %llu images, %llu runs, %llu of them the worker's\n", (unsigned long long)atomic_load(&stat_images),
-          (unsigned long long)atomic_load(&stat_runs), (unsigned long long)atomic_load(&stat_helped));
+  if (mine) {
+    worker_wake(&awake);
+    worker_join(mine);
+    fprintf(stderr, "graphics: textures: worker done: %llu images, %llu runs, %llu of them the worker's\n", (unsigned long long)atomic_load(&stat_images),
+            (unsigned long long)atomic_load(&stat_runs), (unsigned long long)atomic_load(&stat_helped));
+  }
+  atomic_flag_clear_explicit(&held_by_one, memory_order_release);
 }
 
 __attribute__((constructor)) static void place_hook(void) { gx_texture_share = share; }

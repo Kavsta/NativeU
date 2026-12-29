@@ -8,14 +8,16 @@
 // whatever they are, and are answered in the order they came.
 //
 // While nothing is asked, the worker reads on in a file that is being read in order, into
-// blocks of its own (NX_WII_IO_AHEAD_KB, 1024; 0 for none), and copies from them when the read
-// comes. A disc's bytes never change, so a block is right until the disc goes.
+// blocks of its own, and copies from them when the read comes: as far again as the file has been
+// read in order so far, at most NX_WII_IO_AHEAD_KB (1024; 0 for none), as many files are only
+// looked into. A disc's bytes never change, so a block is right until the disc goes.
 //
 // NX_WII_IO_CORE (0): the Switch core it runs on.
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cpu.h"
 #include "drive.h"
@@ -60,14 +62,14 @@ typedef struct {
 static Block blocks[MOST_BLOCKS];
 static int block_count, next_block;
 static uint64_t ahead_at, ahead_end;                // What to read on, or nothing when they meet.
-static uint64_t recent[RECENT];                     // Where the last reads ended.
+static struct { uint64_t end, run; } recent[RECENT];  // Where the last reads ended, and how much was read in order up to there.
 static int next_recent;
 static _Atomic uint64_t stat_reads, stat_bytes, stat_ahead_bytes, stat_ahead_hits;
 
 static void forget_ahead(void) {
   for (int i = 0; i < block_count; i++) blocks[i].bytes = 0;
   ahead_at = ahead_end = 0;
-  for (int i = 0; i < RECENT; i++) recent[i] = 0;
+  memset(recent, 0, sizeof recent);
 }
 
 static const Block *block_holding(uint64_t offset) {
@@ -100,11 +102,16 @@ static int fill(const Job *job) {
 // A read that goes on from an earlier one, or starts a file, is taken for one read in order.
 static void plan_ahead(const Job *job) {
   uint64_t end = job->offset + job->bytes, start = 0, file_end = drive_file_end(job->offset, &start);
-  int in_order = file_end && job->offset == start;
-  for (int i = 0; i < RECENT && !in_order; i++) in_order = recent[i] && recent[i] == job->offset;
-  recent[next_recent++ % RECENT] = end;
+  uint64_t run = 0;
+  for (int i = 0; i < RECENT; i++)
+    if (recent[i].run && recent[i].end == job->offset && recent[i].run > run) run = recent[i].run;
+  int in_order = run || (file_end && job->offset == start);
+  run += job->bytes;
+  recent[next_recent].end = end, recent[next_recent].run = run;
+  next_recent = (next_recent + 1) % RECENT;
   if (!block_count || !in_order || end >= file_end) return;
   uint64_t most = (uint64_t)block_count * BLOCK_BYTES;
+  if (most > run) most = run;
   ahead_at = end;
   ahead_end = file_end - end < most ? file_end : end + most;
 }
@@ -320,11 +327,12 @@ static void di_settle(void) {
   finish_read();
 }
 
-// The disc is going: the read that's out is finished from it, as it would have been before the
-// disc went, and is answered at the next poll; then the worker drops what it read ahead.
+// The disc is going: the read that's out and all that waited behind it are answered from it, as
+// they would have been before it went; then the worker drops what it read ahead. (An eject that
+// is itself a request being answered finds no read out, and those behind it see the empty drive.)
 static void before_eject(void) {
   if (!on) return;
-  if (reading.out) wait_for_read();
+  io_worker_settle();
   if (atomic_load_explicit(&gone, memory_order_acquire)) return;
   uint32_t id = ++next_id;
   hand_over((Job){.id = id, .kind = JOB_FLUSH});
@@ -333,13 +341,18 @@ static void before_eject(void) {
 
 void io_worker_stop(void) {
   atomic_store_explicit(&stopping, 1, memory_order_release);
+  // One at a time, so that whoever returns from here knows the thread is gone.
+  static atomic_flag held_by_one = ATOMIC_FLAG_INIT;
+  while (atomic_flag_test_and_set_explicit(&held_by_one, memory_order_acquire)) nanosleep(&(struct timespec){0, 1000000}, 0);
   Worker *mine = atomic_exchange(&worker, 0);
-  if (!mine) return;
-  worker_wake(&worker_awake);
-  worker_join(mine);
-  fprintf(stderr, "disc: worker done: %llu reads, %llu KiB, %llu KiB read ahead, %llu KiB of it used\n",
-          (unsigned long long)atomic_load(&stat_reads), (unsigned long long)atomic_load(&stat_bytes) >> 10,
-          (unsigned long long)atomic_load(&stat_ahead_bytes) >> 10, (unsigned long long)atomic_load(&stat_ahead_hits) >> 10);
+  if (mine) {
+    worker_wake(&worker_awake);
+    worker_join(mine);
+    fprintf(stderr, "disc: worker done: %llu reads, %llu KiB, %llu KiB read ahead, %llu KiB of it used\n",
+            (unsigned long long)atomic_load(&stat_reads), (unsigned long long)atomic_load(&stat_bytes) >> 10,
+            (unsigned long long)atomic_load(&stat_ahead_bytes) >> 10, (unsigned long long)atomic_load(&stat_ahead_hits) >> 10);
+  }
+  atomic_flag_clear_explicit(&held_by_one, memory_order_release);
 }
 
 // The hooks are in place from the start; the words are read at the first request after a poll,

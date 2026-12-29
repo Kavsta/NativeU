@@ -1,5 +1,6 @@
 // Switch: worker.h's threads and events on Horizon. A worker gets one core, which must be in
-// the process's mask and not the core of the thread that starts it. The low priority is libnx's
+// the process's mask and neither the core of the thread that starts it nor the graphics thread's
+// (one asked for from the graphics thread can still be the game's: the words must not say so). The low priority is libnx's
 // 0x3b, the game's and the graphics thread's own: an application may not ask for a lower one, so
 // a low worker must be put on a core neither of them runs on (the core words' defaults, 0 and 3).
 #include <malloc.h>
@@ -7,9 +8,9 @@
 
 #include <switch.h>
 
+#include "../../../recomp/runtime/worker.h"
 #include "nx_census.h"
 #include "nx_wii.h"
-#include "worker.h"
 
 enum { STACK_BYTES = 128 * 1024 };
 
@@ -31,7 +32,7 @@ Worker *worker_start(const char *name, int core, int prio, void (*fn)(void *), v
   u64 mask = 0;
   svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
   int own = (int)svcGetCurrentProcessorNumber();
-  if (core < 0 || core > 3 || !(mask >> core & 1) || core == own) {
+  if (core < 0 || core > 3 || !(mask >> core & 1) || core == own || core == nx_wii_planned_gx_core(mask)) {
     nx_wii_log("worker: %s can't have core %d (mask %#llx, asked from core %d)", name, core, (unsigned long long)mask, own);
     return 0;
   }
