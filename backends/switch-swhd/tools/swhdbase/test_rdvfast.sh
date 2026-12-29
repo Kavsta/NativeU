@@ -6,6 +6,7 @@
 #                                          wake, the A/B/C job batch protocol with a shared task queue (3 threads)
 #   runtime/tools/yexp_mp_quiet_test.cpp   hle/yexp_mp_quiet.h: waiter count, notify after unlock, no lost wake
 #   runtime/tools/sampler_targets_test.cpp platform/sampler_targets.h: exited threads out of the sampler's list
+#   runtime/tools/mutex_spin_test.cpp      mutex_spin.h (base/p7, YEXP_MUTEX_SPIN_US): spin gate, hit/miss, claim race, exclusion
 # each with ASan+UBSan, the two threaded ones also with TSan (scale 3: more rounds).
 # Usage: tools/swhdbase/test_rdvfast.sh [extra compiler flags]   (CXX=g++ to use gcc)
 set -euo pipefail
@@ -14,12 +15,12 @@ root=$(cd "$here/../.." && pwd)
 out=$(mktemp -d "${TMPDIR:-/tmp}/swhdbase_rdvfast.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 CXX=${CXX:-clang++}
-for t in rendezvous_test yexp_mp_quiet_test sampler_targets_test; do
+for t in rendezvous_test yexp_mp_quiet_test sampler_targets_test mutex_spin_test; do
   $CXX -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$root/runtime/src" \
     "$root/runtime/tools/$t.cpp" -o "$out/$t-asan" "$@"
   "$out/$t-asan"
 done
-for t in rendezvous_test yexp_mp_quiet_test; do
+for t in rendezvous_test yexp_mp_quiet_test mutex_spin_test; do
   $CXX -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=thread -I"$root/runtime/src" \
     "$root/runtime/tools/$t.cpp" -o "$out/$t-tsan" "$@"
   TSAN_OPTIONS=halt_on_error=1 "$out/$t-tsan" 3

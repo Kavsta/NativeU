@@ -42,6 +42,7 @@
 #include "state_metadata_validation.h"
 #include "scheduler_tick.h"
 #include "rendezvous.h"
+#include "mutex_spin.h"  // (base/p7) YEXP_MUTEX_SPIN_US
 #include "yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "render_prof.h"
 #include "hle/os_time.h"
@@ -110,7 +111,8 @@ struct HostThread {
     // thread that runs next, not every waiter (they all sat on the main thread's host core, each
     // waking for nothing at every release)
     std::condition_variable sched_cv;
-    int suspend = 1;
+    // (base/p7: atomic so YEXP_JOIN_FAST's OSIsThreadSuspended can read it without the lock; still written under `m`)
+    std::atomic<int> suspend{1};
     // (yoshi-exp) OSSuspendThread of this thread by another one while it runs: it parks at its next preemption check
     // (a guest function entry) or the next return from a blocking call (suspend_park)
     std::atomic<bool> suspend_req{false};
@@ -1547,8 +1549,49 @@ struct HMutex {
     int count = 0;
     uint32_t waiters = 0;  // threads waiting for it: an unlock wakes one only if there are any (on the
                            // Switch a condition-variable signal is a kernel call even with no waiter)
+    threads::MutexFast fast;  // (base/p7) YEXP_MUTEX_SPIN_US: the owner's atomic copy (kept in step in every mode)
 };
 static ObjTable<HMutex> g_mutexes;
+
+// (base/p7) YEXP_MUTEX_SPIN_US=<n> (default 0 = off, at most 2000): mutex_spin.h for the main thread on core 1.
+// Counters in the [yexp] work line: mutex_spin_hit / mutex_spin_miss / mutex_spin_skip.
+// YEXP_JOIN_FAST=1 (default 0): OSIsThreadSuspended reads the suspend count without the thread's lock (the job join's
+// poll no longer contends with the worker suspending itself; the count is written under the lock as before).
+namespace {
+uint64_t mutex_spin_ns() {
+    static const uint64_t ns = [] {
+        const char* s = getenv("YEXP_MUTEX_SPIN_US");
+        const long us = s && *s ? strtol(s, nullptr, 10) : 0;
+        const uint64_t v = us <= 0 ? 0 : uint64_t(std::min<long>(us, 2000)) * 1000;
+        if (v) LOG("[yexp] YEXP_MUTEX_SPIN_US=%llu: the main thread spins on a held guest mutex before it parks",
+                   (unsigned long long)(v / 1000));
+        return v;
+    }();
+    return ns;
+}
+bool join_fast() {
+    static const bool on = [] {
+        const bool v = yexpwords::exact_one(getenv("YEXP_JOIN_FAST"));
+        if (v) LOG("[yexp] YEXP_JOIN_FAST=1: OSIsThreadSuspended without the thread's lock");
+        return v;
+    }();
+    return on;
+}
+threads::MutexSpinCounters g_mutex_spin_ctr;
+struct MutexSpinHooks {
+    uint64_t now_ns() {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void relax() {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    void before_spin() { flush_deferred_wakes(); }
+};
+}  // namespace
 
 // a mutex owner: the guest thread (Cpu::thread, the same as t_self), or for a host service thread its
 // own Cpu (no thread_local read: on the Switch each one is a function call)
@@ -1556,6 +1599,11 @@ static inline const void* mutex_self(const Cpu* c) { return c->thread ? c->threa
 static void mutex_lock(Cpu* c, uint32_t addr) {
     HMutex* mx = g_mutexes.get(addr);
     const void* self = mutex_self(c);
+    if (const uint64_t spin = mutex_spin_ns(); __builtin_expect(spin != 0, 0) && c->thread && c->main_thread &&
+                                               ((HostThread*)c->thread)->core == 1) {
+        MutexSpinHooks h;
+        threads::mutex_spin(mx->fast, self, spin, g_mutex_spin_ctr, h);
+    }
     std::unique_lock<std::mutex> lk(mx->m);
     if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
     if (mx->owner == self) { mx->count++; return; }
@@ -1565,6 +1613,7 @@ static void mutex_lock(Cpu* c, uint32_t addr) {
         mx->waiters--;
     }
     mx->owner = self;
+    mx->fast.set_owner(self);
     mx->count = 1;
 }
 static bool mutex_trylock(Cpu* c, uint32_t addr) {
@@ -1575,6 +1624,7 @@ static bool mutex_trylock(Cpu* c, uint32_t addr) {
     if (mx->owner == self) { mx->count++; return true; }
     if (mx->owner) return false;
     mx->owner = self;
+    mx->fast.set_owner(self);
     mx->count = 1;
     return true;
 }
@@ -1585,6 +1635,7 @@ static void mutex_unlock(uint32_t addr) {
         std::lock_guard<std::mutex> lk(mx->m);
         if (--mx->count > 0) return;
         mx->owner = nullptr;
+        mx->fast.set_owner(nullptr);
         mx->count = 0;
         wake = mx->waiters != 0;
     }
@@ -1599,6 +1650,7 @@ HLE(coreinit, OSInitMutex) {
     {
         std::lock_guard<std::mutex> lk(mx->m);
         mx->owner = nullptr;
+        mx->fast.set_owner(nullptr);
         mx->count = 0;
     }
     mx->cv.notify_all();
@@ -2106,6 +2158,10 @@ struct RdvFastRegister {
         yexp::register_counter("rdv_spin_hit", &g_rdv_ctr.spin_hit);
         yexp::register_counter("rdv_spin_miss", &g_rdv_ctr.spin_miss);
         yexp::register_counter("rdv_park", &g_rdv_ctr.park);
+        if (!getenv("YEXP_MUTEX_SPIN_US")) return;  // (base/p7)
+        yexp::register_counter("mutex_spin_hit", &g_mutex_spin_ctr.spin_hit);
+        yexp::register_counter("mutex_spin_miss", &g_mutex_spin_ctr.spin_miss);
+        yexp::register_counter("mutex_spin_skip", &g_mutex_spin_ctr.spin_skip);
     }
 } g_rdv_fast_register;
 }  // namespace
@@ -3429,7 +3485,9 @@ HLE(coreinit, OSContinueThread) {
 HLE(coreinit, OSIsThreadSuspended) {
     HostThread* ht = host_thread(arg(c, 0));
     bool suspended;
-    if (ht) {
+    if (ht && join_fast()) {  // (base/p7) the count's own atomic read (acquire: the worker's writes before it suspended)
+        suspended = ht->suspend.load(std::memory_order_acquire) > 0 && !ht->exited.load();
+    } else if (ht) {
         std::lock_guard<std::mutex> lk(ht->m);
         suspended = ht->suspend > 0 && !ht->exited.load();
     } else {

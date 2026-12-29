@@ -53,6 +53,7 @@
 100644 runtime/src/hle/yexp_offline.cpp
 100644 runtime/src/hle/yexp_wua.cpp
 100644 runtime/src/hle/yexp_zlib.cpp
+100644 runtime/src/mutex_spin.h
 100644 runtime/src/platform/audio_out_switch.cpp
 100644 runtime/src/platform/core_switch.cpp
 100644 runtime/src/platform/core_switch.h
@@ -137,6 +138,7 @@
 100644 runtime/third_party/uam/source/tgsi_support.cpp
 100644 runtime/third_party/uam/uam_api.cpp
 100644 runtime/third_party/uam/uam_api.h
+100644 runtime/tools/mutex_spin_test.cpp
 100644 runtime/tools/rendezvous_test.cpp
 100644 runtime/tools/sampler_targets_test.cpp
 100644 runtime/tools/yexp_cpak_test.cpp

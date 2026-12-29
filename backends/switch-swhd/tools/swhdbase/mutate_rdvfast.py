@@ -8,8 +8,8 @@
 import os, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-RDV, MP, ST = "rendezvous.h", "hle/yexp_mp_quiet.h", "platform/sampler_targets.h"
-TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test"}
+RDV, MP, ST, MS = "rendezvous.h", "hle/yexp_mp_quiet.h", "platform/sampler_targets.h", "mutex_spin.h"
+TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test", MS: "mutex_spin_test"}
 MUTATIONS = [
     (RDV, "arrival copy relaxed", "f.arrived.store(cores.arrived, std::memory_order_release);\n    const bool notify",
      "f.arrived.store(cores.arrived, std::memory_order_relaxed);\n    const bool notify"),
@@ -45,6 +45,21 @@ MUTATIONS = [
     (ST, "order lost", "        if (k != i) list[k] = list[i];\n        k++;", "        if (k != i) list[k] = list[n - 1 - (i - k)];\n        k++;"),
     (ST, "drop after 4", "constexpr uint32_t kDropAfter = 3;", "constexpr uint32_t kDropAfter = 4;"),
     (ST, "success keeps the streak", "    void ok() { n = 0; }", "    void ok() {}"),
+    # (base/p7) YEXP_MUTEX_SPIN_US
+    (MS, "spins on a free mutex", "if (!spin_ns || !o || o == self) return false;", "if (!spin_ns || o == self) return false;"),
+    (MS, "spins on its own mutex", "if (!spin_ns || !o || o == self) return false;", "if (!spin_ns || !o) return false;"),
+    (MS, "spins without budget", "if (!spin_ns || !o || o == self) return false;", "if (!o || o == self) return false;"),
+    (MS, "gate never skips", "    if (!f.may_spin()) {", "    if (false) {"),
+    (MS, "skip not counted", "        ctr.spin_skip.fetch_add(1, std::memory_order_relaxed);\n", "\n"),
+    (MS, "probe every 8th", "return (s & 15) == 0;", "return (s & 7) == 0;"),
+    (MS, "hit keeps the gate shut", "if (hit) skip.store(0, std::memory_order_relaxed);", "if (hit) {}"),
+    (MS, "miss leaves the gate open", "else if (skip.load(std::memory_order_relaxed) == 0) skip.store(1, std::memory_order_relaxed);", "else {}"),
+    (MS, "spin blind", "if (!f.owner.load(std::memory_order_acquire)) {", "if (false) {"),
+    (MS, "spin budget ignored", "if ((i & 31) == 0 && h.now_ns() - t0 >= spin_ns) break;", "if (i > 4) break;"),
+    (MS, "hit not counted", "ctr.spin_hit.fetch_add(1, std::memory_order_relaxed);", ""),
+    (MS, "miss not counted", "ctr.spin_miss.fetch_add(1, std::memory_order_relaxed);", ""),
+    (MS, "no deferred wakes", "    h.before_spin();\n", "\n"),
+    (MS, "owner copy not stored", "void set_owner(const void* o) { owner.store(o, std::memory_order_release); }", "void set_owner(const void* o) { (void)o; }"),
 ]
 EQUIVALENT = [
     (RDV, "lock spin hook unused (cost only)", "    h.lock(m);\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive",
@@ -75,7 +90,7 @@ def compile_and_run(src_dir, test, san, scale):
 def mutant(header, old, new, sans):
     d = tempfile.mkdtemp(prefix="rdvsrc_")
     try:
-        for rel in (RDV, MP, ST):
+        for rel in (RDV, MP, ST, MS):
             os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, "runtime/src", rel), os.path.join(d, rel))
         p = os.path.join(d, header)
