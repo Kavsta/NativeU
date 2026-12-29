@@ -75,6 +75,7 @@ import ppc2c
 import crlive
 import leaflocal
 import nativefn
+import nativelib  # (native1)
 import rawstore
 import stackplain
 
@@ -372,6 +373,14 @@ class Recompiler(fork_passes.ForkPasses):  # (this fork)
         target = self.thunk_targets.get(tgt)
         return None if target is None else self.native_call_name(target)
 
+    def native_words(self, addr, n):
+        """(native1) nativelib.py: n instruction words of the game's text from addr, or None outside it"""
+        if addr < self.p.text_lo or addr + 4 * n > self.p.text_hi or addr & 3:
+            return None
+        if any(a in self.hooks or a in self.sites for a in range(addr, addr + 4 * n, 4)):
+            return None  # a hooked callee (or an instruction site in it): an inlined host copy would skip the hook
+        return [self.p.word(addr + 4 * i) for i in range(n)]
+
     def native_call_name(self, addr):
         """(scbl-nx) nativefn.py: the C function at a game address, or None"""
         if addr in self.entries:
@@ -447,7 +456,7 @@ class Recompiler(fork_passes.ForkPasses):  # (this fork)
         self.fork_end_function(hooked, body)  # (this fork)
         text = "\n".join(out)
         if NATIVEFN and not hooked and start not in self.sites:  # (scbl-nx)
-            new = nativefn.transform(text, self.native_call_name)
+            new = nativefn.transform(text, self.native_call_name, self.native_words)  # (native1) + nativelib.py
             if new is not text:
                 self.inlinable, text = False, new
         return text, len(body)
@@ -623,6 +632,8 @@ class Recompiler(fork_passes.ForkPasses):  # (this fork)
             if self.preserve_registers:
                 f.write("guest register preservation: on (CR liveness and ABI register-local passes off)\n")
             f.write(self.fork_report())  # (this fork)
+            f.write(nativelib.report(nativelib.title_rows(os.path.join(  # (native1)
+                os.path.dirname(os.path.abspath(__file__)), "..", "..", "titles", game_builds.title(), "native.txt")), outdir))
             if RAWSTORE:
                 f.write("raw lfs->stfs copies (rawstore.py): %d, stores of single results: %d\n" % (self.raw_stores, self.single_stores))
             f.write("unhandled instruction kinds:\n")
@@ -652,6 +663,8 @@ if __name__ == "__main__":
         game_builds.set_title(a.title)
     if game_builds.title() != "blacklist":
         nativefn.BODIES.clear()  # (yoshi-exp) host bodies written for Blacklist's code (CRC-guarded anyway)
+    # (native1) the shape-matched library (nativelib.py): the title profile's flag, WWHD_RECOMP_NATIVELIB=0|1 overrides
+    nativelib.configure(NATIVEFN and bool((game_builds.TITLES.get(game_builds.title()) or {}).get("nativelib")))
     ppc2c.NAN_PROPAGATION = a.ppc_nan_propagation
     if a.randomizer and a.build:
         ap.error("--randomizer and --build cannot be combined")

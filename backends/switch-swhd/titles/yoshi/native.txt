@@ -1,0 +1,9 @@
+# (native1) Yoshi's Woolly World (pj023.rpx): where the native library's rows are expected (tools/recomp/nativelib.py).
+# Address + row name only (no code). The rows themselves are found by shape; recomp.py's report.txt lists a row below
+# as MISSING when the code there does not have the row's shape. Run-time words: YEXP_NATIVE=0, YEXP_NATIVE_OFF=row,...
+# Title-only rows (game code, not middleware) go here too once a body exists for them.
+02C43CC8 g3d_resdic_bit         # NW4F g3d ResDic bit test (dependency, no body)
+02C44910 g3d_resdic_find        # HW q-p8/01: inlined into the two below in the samples
+02C449F0 g3d_resdic_find_index  # HW q-p8/01: 6.8 % of main in the level-entry frames
+02C44A64 g3d_resdic_find_data   # HW q-p8/01: 20.7 % of main in the level-entry frames, 9.9 % in-level spikes
+020224C8 cxx_string_compare_pos  # HW q-p8/01: 6.7 % of main in the level-entry frames (C++ runtime string compare)

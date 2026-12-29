@@ -1,0 +1,9 @@
+# (native1) Paper Mario: Color Splash (CNFP01 main.rpx): where the native library's rows are expected (tools/recomp/nativelib.py).
+# Address + row name only. Found by the shape scan of the generated code (check_nativelib.py --scan); each body checked
+# against this title's own translation (0 differences). Run-time words: YEXP_NATIVE=0, YEXP_NATIVE_OFF=row,...
+026A08B8 g3d_resdic_bit
+026A1178 g3d_resdic_find
+026A1258 g3d_resdic_find_index
+026A12CC g3d_resdic_find_data
+020010FC cxx_string_compare_pos
+02012994 cxx_string_compare_pos

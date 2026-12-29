@@ -131,6 +131,8 @@
 100644 runtime/src/yexp/yexp_main.cpp
 100644 runtime/src/yexp/yexp_manifest_text.h
 100644 runtime/src/yexp/yexp_mode_none.cpp
+100644 runtime/src/yexp/yexp_nativelib.cpp
+100644 runtime/src/yexp/yexp_nativelib.h
 100644 runtime/src/yexp/yexp_prof_switch.cpp
 100644 runtime/src/yexp/yexp_prof_text.h
 100644 runtime/src/yexp/yexp_rect.cpp
@@ -193,12 +195,18 @@
 100755 runtime/tools/yexp_vtx_slots_mutants.sh
 100644 runtime/tools/yexp_vtx_slots_test.cpp
 100644 runtime/tools/yexp_wua_test.cpp
+100644 titles/pmcs/native.txt
+100644 titles/yoshi/native.txt
 100644 tools/recomp/analyze.py
 100644 tools/recomp/builds.py
+100644 tools/recomp/check_nativelib.py
 100644 tools/recomp/hooks_pmcs.txt
 100644 tools/recomp/hooks_yoshi.txt
+100644 tools/recomp/nativefn.py
+100644 tools/recomp/nativelib.py
 100644 tools/recomp/ppc2c.py
 100644 tools/recomp/recomp.py
+100644 tools/recomp/test_nativelib.py
 100644 tools/recomp/test_pic_tables.py
 100644 tools/swhdbase/bench_so_cpu.cpp
 100755 tools/swhdbase/bench_so_cpu.sh
@@ -273,6 +281,7 @@
 100644 tools/swhdbase/test_loadscreen.cpp
 100755 tools/swhdbase/test_loadscreen.sh
 100755 tools/swhdbase/test_manifest_text.sh
+100644 tools/swhdbase/test_nativelib.cpp
 100644 tools/swhdbase/test_pack_stamp.cpp
 100644 tools/swhdbase/test_persist_cache.cpp
 100755 tools/swhdbase/test_persist_cache.sh

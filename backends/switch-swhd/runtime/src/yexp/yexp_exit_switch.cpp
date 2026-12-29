@@ -54,10 +54,12 @@ namespace yexp { std::atomic<int> g_shot_second{-1}; }  // gfx/deko/capture.cpp 
 // (base/p8) reports at the exit, each line once (weak: a part not linked is skipped)
 void yexp_so_cpu_report() __attribute__((weak));        // yexp_so_glue.cpp: the stream-out kernel table
 void yexp_invalidate_report() __attribute__((weak));    // gx2/gx2_core.cpp: whole-range attribute invalidates by caller
+void yexp_nativelib_report() __attribute__((weak));     // (native1) yexp_nativelib.cpp: native rows on / off, calls
 static void yexp_exit_reports() {
     thread_sampler::exit_report();
     if (yexp_so_cpu_report) yexp_so_cpu_report();
     if (yexp_invalidate_report) yexp_invalidate_report();
+    if (yexp_nativelib_report) yexp_nativelib_report();
 }
 
 namespace {

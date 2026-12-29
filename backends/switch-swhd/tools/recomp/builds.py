@@ -127,6 +127,7 @@ TITLES = {
         "name": "YOSHI",
         "title_id": "0005000010184E00",
         "rpx_sha256": "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb",
+        "nativelib": True,  # (native1) the shape-matched native rows (nativelib.py); run-time words YEXP_NATIVE(_OFF)
     },
     # (pmcs-exp) Paper Mario: Color Splash, CNFP01 main.rpx (title version 0; the same sha256 as Project Lumen
     # Etherion's CNFP01 build). Hooks: hooks_pmcs.txt (none yet).
@@ -134,6 +135,7 @@ TITLES = {
         "name": "CNFP01",
         "title_id": "000500001F600B00",
         "rpx_sha256": "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2",
+        "nativelib": True,  # (native1) same rows as Yoshi, found by shape (titles/pmcs/native.txt); run time YEXP_NATIVE=0 = off
     },
 }
 
