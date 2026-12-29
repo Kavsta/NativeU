@@ -133,6 +133,11 @@ class DeadlineTicker(unittest.TestCase):
         program = self.build(self.folder / "ubsan", ["-fsanitize=undefined", "-fno-sanitize-recover=all"])
         self.run_one(program, "on", 5, 2, "switch")
 
+    def test_graphics_signals_ask_for_a_check(self):
+        fifo = (RUNTIME / "gx_fifo.c").read_text()
+        for stored in ("finish_due", "token_due"):
+            self.assertRegex(fifo, stored + r" = time_base\(\) \+ SIGNAL_DELAY_TICKS;\n\s*interrupts_signal_sent\(\);")
+
     def test_word_is_exactly_1(self):
         glue = (RUNTIME / "swhd/swhd_glue_title.h").read_text()
         self.assertIn('getenv("NX_WII_TICK_DEADLINE");\n  if (!v || strcmp(v, "1")) return;', glue)

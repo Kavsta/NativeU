@@ -42,3 +42,5 @@ int gx_fifo_defers_interrupts;
 unsigned hw_registers_written;
 void cpu_log_thread(int role) { (void)role; }
 void cpu_log_second(unsigned frames) { (void)frames; }
+
+void interrupts_signal_sent(void) {}

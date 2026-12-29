@@ -123,6 +123,7 @@ static _Atomic uint32_t pe_status, pe_token;
 // wait for the screen and the game ran hundreds of frames a second.
 static _Atomic uint32_t token_parsed;
 static int frame_shown;  // A copy to the screen was just read.
+void interrupts_signal_sent(void);  // interrupts.c
 static _Atomic uint64_t finish_due, token_due;
 static int at_breakpoint;
 static uint32_t fifo_flags;  // Overflow and underflow, until the game clears them.
@@ -268,6 +269,7 @@ static void write_bp(uint32_t value) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
     finish_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
@@ -275,6 +277,7 @@ static void write_bp(uint32_t value) {
     if (reg == BP_TOKEN_NOW && !atomic_load(&token_due) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) token_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
       token_seen = retraces_held = 0;
