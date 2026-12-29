@@ -55,16 +55,16 @@ inline constexpr Default kYoshiP8[] = {
     {"YEXP_JOIN_FAST", "1"},           // OSIsThreadSuspended without the thread's lock
     {"YEXP_MUTEX_SPIN_US", "50"},      // the main thread spins <= 50 us on a held guest mutex before it parks
 };
-// (swhd-base shared2, USER 12-29) after kYoshiP8, same rules. Evidence: nxq stock GPU 307.2 A-B-A-B (jobs 62-65 + 06):
+// (swhd-base shared2, 12-29) after kYoshiP8, same rules. Evidence: console A/B at stock GPU 307.2 A-B-A-B (jobs 62-65 + 06):
 // on 56.16 / 56.32 / 56.28 fps vs off 55.18 / 55.08 (+1.1 fps, p50 -0.6 ms), pictures checked (shadows, depth of
 // field, HUD). Yoshi only: generic_set.tsv keeps the row opt-in until a Color Splash A/B.
 inline constexpr Default kYoshiS2[] = {
     {"WWHD_DK_DEPTH_COMPRESSION", "1"},  // depth render targets with HwCompression (surfaces.cpp depth_compression)
 };
-// (swhd-base feat-yoshifeat, USER 12-29 "check and close Yoshi's missing features") after kYoshiS2, same rules: the two
+// (swhd-base feat-yoshifeat, 12-29: Yoshi's missing features closed) after kYoshiS2, same rules: the two
 // picture fixes every Yoshi run env has carried since 12-28 become built-in, so a player build without an env file draws
 // the level-transition loading card and the yarn (stream-out on the CPU) and a coloured yarn bow (the vertex shaders'
-// Latte multiply). Evidence: 142 HW logs with YEXP_SO_CPU=1, 135 with YEXP_STRICT_MUL=vs (nxq 12-29, 0 live compiles:
+// Latte multiply). Evidence: 142 HW logs with YEXP_SO_CPU=1, 135 with YEXP_STRICT_MUL=vs (console runs 12-29, 0 live compiles:
 // the title's pack is translated with strict_mul = "vs", titles/yoshi/title.toml); HW 12-28 19:11 bow coloured; HW
 // 12-29 check_load_so.py PASS (0 skipped / refused stream-out draws across the load). Without them a no-env boot
 // skipped every stream-out draw (black yarn, no loading card) and missed the pack's strict VS keys (live compiles).

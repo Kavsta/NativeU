@@ -56,7 +56,7 @@ endif()
 # ---- the game's code, recompiled by tools/recomp/recomp.py (stays on your machine)
 set(GEN_DIR ${CMAKE_SOURCE_DIR}/build/gen CACHE PATH "recompiler output")
 # (yoshi-exp) GAMECODE_LIB: a libgamecode.a already compiled from GEN_DIR with the same toolchain and flags (shared
-# by several build trees: ~/fast/swhd-yoshi/BUILD.md); the generated code is then not compiled again
+# by several build trees on one build host); the generated code is then not compiled again
 set(GAMECODE_LIB "" CACHE FILEPATH "prebuilt libgamecode.a of GEN_DIR (optional)")
 if(GAMECODE_LIB)
   if(NOT EXISTS "${GAMECODE_LIB}" OR NOT EXISTS "${GEN_DIR}/funcs.h")
@@ -174,7 +174,7 @@ target_include_directories(scbl PRIVATE runtime/include ${R} ${R}/gx2 runtime/th
 target_compile_options(scbl PRIVATE -fno-strict-aliasing -w)
 target_link_libraries(scbl PRIVATE gamecode cemu_latte ZLIB::ZLIB Threads::Threads)
 # (pmcs-exp) zstd for the .wua reader (hle/yexp_wua.cpp): YEXP_ZSTD_DIR = a folder with include/zstd.h and lib/libzstd.a
-# built for this target (b1: Switch ~/fast/nx/perf/zstd-nx, host /opt/homebrew). Without it .wua archives are refused.
+# built for this target (e.g. a Switch zstd prefix, or /opt/homebrew for a host build). Without it .wua archives are refused.
 set(YEXP_ZSTD_DIR "" CACHE PATH "zstd (include/, lib/libzstd.a) for the .wua reader (optional)")
 if(YEXP_ZSTD_DIR)
   set_source_files_properties(${R}/hle/yexp_wua.cpp PROPERTIES COMPILE_DEFINITIONS YEXP_HAVE_ZSTD=1
@@ -219,7 +219,7 @@ if(SCBL_SWITCH AND YEXP_TITLE_CODECS)
   set(PMCS_CODECS "${CMAKE_CURRENT_SOURCE_DIR}/../codec" CACHE PATH "Local Switch FFmpeg")
   set_property(SOURCE ${R}/hle/h264dec.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
   # (swhd-base) avcodec + avutil are required (H.264 software decoder); swresample and dav1d are linked when the
-  # codec prefix has them (devkitPro switch-ffmpeg does, the minimal H.264-only build on b1 does not)
+  # codec prefix has them (devkitPro switch-ffmpeg does, a minimal H.264-only build does not)
   foreach(lib avcodec avutil)
     if(NOT EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
       message(FATAL_ERROR "PMCS_CODECS=${PMCS_CODECS}: lib/lib${lib}.a missing (Switch FFmpeg with the H.264 decoder)")

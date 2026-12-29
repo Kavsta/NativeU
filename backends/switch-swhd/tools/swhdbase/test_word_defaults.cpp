@@ -120,7 +120,7 @@ static void test_table() {
     CHECK(!keys.count("YEXP_IDX_KEEP") && !keys.count("YEXP_IDX_PERSIST"));  // (base/p8) words until an HW verify arm
     CHECK(keys.count("YEXP_SO_WHOLE") && keys.count("YEXP_SO_AOT"));  // whole needs AOT: both defaults
     CHECK(std::size(yexpwords::kYoshiP8) == 3);
-    CHECK(std::size(yexpwords::kYoshiS2) == 1 && keys.count("WWHD_DK_DEPTH_COMPRESSION"));  // (shared2, USER 12-29)
+    CHECK(std::size(yexpwords::kYoshiS2) == 1 && keys.count("WWHD_DK_DEPTH_COMPRESSION"));  // (shared2, 12-29)
     // (feat-yoshifeat) exactly the two picture fixes; STRICT_MUL is the vertex stage only (the pack's translation mode:
     // titles/yoshi/title.toml strict_mul = "vs"; "1"/"all" would ask ~116 PS the pack does not have)
     CHECK(std::size(yexpwords::kYoshiF1) == 2 && keys.count("YEXP_SO_CPU") && keys.count("YEXP_STRICT_MUL"));

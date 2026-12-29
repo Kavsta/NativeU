@@ -4,7 +4,7 @@
 """Translation records made on a computer: the console then skips the Latte decompiler for every variant they hold.
 
 Why: with a whole DKSH pack a first-visit variant still costs a decompiler run on the render thread (5-10 ms on the
-Erista; the 75-243 ms spikes of the USER's p6 play were 11-19 of them in a window, all with their DKSH in the pack).
+Erista; the 75-243 ms spikes of a p6 play session were 11-19 of them in a window, all with their DKSH in the pack).
 A record (runtime gfx/deko/shaders_dk.cpp cache_dk_translation, file WDT1) holds the decompiler's outputs for one
 variant key; the console loads them at start (YEXP_DK_TRANS_SEED copies a file into a new cache dir).
 

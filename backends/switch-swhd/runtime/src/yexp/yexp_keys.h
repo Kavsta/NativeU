@@ -171,7 +171,7 @@ inline uint32_t gpu_step_khz(const char* text) {
     return 0;
 }
 
-// (base/p8) YEXP_CPU_MHZ: the CPU clocks the USER allows on the Erista for a held clock (USER clock rule 12-29):
+// (base/p8) YEXP_CPU_MHZ: the CPU clocks allowed on the Erista for a held clock (official clocks only):
 // 1020 (official handheld/docked), 1224, 1581. 1785 is FastLoad's (YEXP_LOAD_BOOST, loads only) and never held.
 inline constexpr uint32_t kCpuStepsKhz[] = {1020000, 1224000, 1581000};
 // "1224" -> 1224000 kHz; anything else is refused: returns 0.

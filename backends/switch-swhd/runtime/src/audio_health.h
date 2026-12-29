@@ -3,7 +3,7 @@
 // audio threads, header-only (no link dependency: audio_out.cpp, platform/audio_out_switch.cpp, hle/ax.cpp write it,
 // yexp/yexp_stats.cpp reads it). Pure; host-tested by tools/swhdbase/test_audio_health.cpp.
 //
-// Why (yexpaudio 2026-12-29): the USER heard jittery audio on the Switch title and world map. The output path holds
+// Why (yexpaudio 2026-12-29): players heard jittery audio on the Switch title and world map. The output path holds
 // ~30 ms (ring WWHD_AUDIO_LATENCY_MS 20 + audout 4 x 128 frames = 10.7 ms), and the audout and AX frame threads ran at
 // the render thread's Horizon priority (0x2C) on the same host cores: Horizon never preempts an equal priority, so a
 // long render-thread stretch held them off. None of this was visible in a log; these counters show it per stats window.

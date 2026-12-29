@@ -429,7 +429,7 @@ std::atomic<uint32_t> g_exit_left_ms{0};  // the overlay's count down (0: no cho
 keys::Chord g_shot_chord{"ZL + ZR + Plus", HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Plus, 500'000'000ull,
                          200'000'000ull};
 void shot_buttons(uint64_t held, uint64_t now) {
-    // dev-only (USER 12-29): a player build (YEXP_DEV_TOOLS=OFF) never reads the word and has no chord
+    // dev-only (12-29): a player build (YEXP_DEV_TOOLS=OFF) never reads the word and has no chord
     static const bool on = YEXP_DEV_TOOLS ? keys::shot_chord_on(getenv("YEXP_SHOT_CHORD")) : false;
     if (!on) return;
     if (g_shot_chord.step(keys::shot_chord_input(held, HidNpadButton_Minus), now) != keys::Chord::kFired) return;

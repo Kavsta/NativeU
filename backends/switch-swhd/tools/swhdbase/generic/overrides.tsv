@@ -11,8 +11,8 @@ pmcs	WWHD_FPS	dev:1	dev-only: was a kDefaults row, dev runs and harness read it;
 pmcs	YEXP_STATS	dev:300	dev-only: was a kDefaults row, dev runs and harness read it; off in release	Sonnet diff-only review 2026-12-29
 other	WWHD_FPS	dev:1	dev-only: was a kDefaults row, dev runs and harness read it; off in release	Sonnet diff-only review 2026-12-29
 other	YEXP_STATS	dev:300	dev-only: was a kDefaults row, dev runs and harness read it; off in release	Sonnet diff-only review 2026-12-29
-yoshi	YEXP_SHOT_CHORD	dev:1	USER 12-29 dev-only	main (USER 12-29 decision)
-pmcs	YEXP_SHOT_CHORD	dev:1	USER 12-29 dev-only	main (USER 12-29 decision)
-other	YEXP_SHOT_CHORD	dev:1	USER 12-29 dev-only	main (USER 12-29 decision)
+yoshi	YEXP_SHOT_CHORD	dev:1	maintainer 12-29 dev-only	maintainer 12-29 decision
+pmcs	YEXP_SHOT_CHORD	dev:1	maintainer 12-29 dev-only	maintainer 12-29 decision
+other	YEXP_SHOT_CHORD	dev:1	maintainer 12-29 dev-only	maintainer 12-29 decision
 pmcs	YEXP_REMOTE_FRESH	dev:1	the agent word: a dev build returns through a fresh process; a player build has no agent path (export/nativeu c279258)	shared2 integrator (Opus) 12-29, independent review
 other	YEXP_REMOTE_FRESH	dev:1	the agent word: a dev build returns through a fresh process; a player build has no agent path (export/nativeu c279258)	shared2 integrator (Opus) 12-29, independent review

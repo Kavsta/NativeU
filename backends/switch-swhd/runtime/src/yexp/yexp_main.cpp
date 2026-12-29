@@ -1,7 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
 // distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// (yoshi-exp, agent A) The boot of Yoshi's Woolly World's recompiled code (pj023.rpx), adapted from scbl_main.cpp
+// (yoshi-exp) The boot of Yoshi's Woolly World's recompiled code (pj023.rpx), adapted from scbl_main.cpp
 // (pmcs-exp) the same boot for any YEXP_TITLE: the executable name and the default game folder come from CMake
 // (scbl-nx, MPL-2.0). On the Switch everything it writes lives in the home folder (yexp_home.h);
 // env.txt there or the --overlay file has KEY=VALUE lines put into the environment before the runtime starts.
