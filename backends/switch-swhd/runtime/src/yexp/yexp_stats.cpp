@@ -5,9 +5,7 @@
 // yexp stats: see yexp_stats.h. Output: groups of `[yexp] <group> key=value ...` lines, one group every
 // YEXP_STATS game swaps. (summary scripts are not part of this repository.)
 #include "yexp_stats.h"
-#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
-#include "title_pmcs/lab_frames.h"
-#endif
+#include "title_hooks.h"  // (swhd-base shared1) title probes
 #include "yexp_hudload.h"
 
 #include <algorithm>
@@ -240,10 +238,9 @@ void rlist_end(uint64_t t0, uint32_t words) {
 }
 void wait_end(uint8_t why, uint64_t t0) {
     const auto elapsed=tick()-t0;
-#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
-    if(elapsed>76000 && why!=kWCore && why!=kWEvent && why!=kWSleep && labframes::opening())
-        labframes::slow('W',0,why,0,uint64_t(tick_ms(elapsed)*1000000.0));
-#endif
+    if constexpr (yexp::title::kThreadProbes)
+        if(elapsed>76000 && why!=kWCore && why!=kWEvent && why!=kWSleep && yexp_title_main_wait_measured())
+            yexp_title_slow('W',0,why,0,uint64_t(tick_ms(elapsed)*1000000.0));
     add(g_wait_t[why], elapsed);
     add(g_wait_c[why], 1);
 }

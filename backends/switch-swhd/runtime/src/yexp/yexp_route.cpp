@@ -200,7 +200,7 @@ void route_pace() {
 void route_on_swap() {
     Player& p = player();
     const uint64_t swap = g_swap.fetch_add(1) + 1;
-    labframes::swap=swap;
+    if constexpr (labframes::kOn) labframes::swap=swap;
     if (!p.loaded) return;
     std::lock_guard<std::mutex> lk(p.mu);
     for (size_t i = 0; i < p.plan.steps.size(); i++) {
@@ -250,7 +250,7 @@ void route_file_open(const std::string& path) {
     const RouteMark& m = p.plan.marks[p.next_mark];
     if (path.find(m.file) == std::string::npos) return;
     p.fired[p.next_mark++] = swap;
-    if(m.name=="port")labframes::port=swap;
+    if constexpr (labframes::kOn) if(m.name=="port")labframes::port=swap;
     LOG("[route] swap %llu: mark %s (%s)", (unsigned long long)swap, m.name.c_str(), path.c_str());
 }
 

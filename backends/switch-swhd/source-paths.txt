@@ -48,6 +48,7 @@
 100644 runtime/src/hle/ax.cpp
 100644 runtime/src/hle/coreinit_mem.cpp
 100644 runtime/src/hle/coreinit_misc.cpp
+100644 runtime/src/hle/dsp_block.h
 100644 runtime/src/hle/erreula.cpp
 100644 runtime/src/hle/exp_fit.h
 100644 runtime/src/hle/fs.cpp
@@ -84,9 +85,11 @@
 100644 runtime/src/scbl/pgo_scbl.h
 100644 runtime/src/scbl/stubs_switch.cpp
 100644 runtime/src/threads.cpp
+100644 runtime/src/yexp/audio_meter.h
 100644 runtime/src/yexp/routes/w1_1.txt
 100644 runtime/src/yexp/routes/w1_1_level30.txt
-100644 runtime/src/yexp/title_pmcs/dsp_block.h
+100644 runtime/src/yexp/title_hooks.h
+100644 runtime/src/yexp/title_hooks_none.cpp
 100644 runtime/src/yexp/title_pmcs/h264_callback_slots.h
 100644 runtime/src/yexp/title_pmcs/h264_ffmpeg.h
 100644 runtime/src/yexp/title_pmcs/lab_frames.cpp
@@ -95,6 +98,7 @@
 100644 runtime/src/yexp/title_pmcs/pmcs_h264.cpp
 100644 runtime/src/yexp/title_pmcs/pmcs_heaps.cpp
 100644 runtime/src/yexp/title_pmcs/pmcs_lz.h
+100644 runtime/src/yexp/title_pmcs/pmcs_title_hooks.cpp
 100644 runtime/src/yexp/title_pmcs/routes/port.txt
 100644 runtime/src/yexp/title_yoshi/yexp_jprobe_switch.cpp
 100644 runtime/src/yexp/title_yoshi/yexp_level30_switch.cpp
@@ -116,7 +120,6 @@
 100644 runtime/src/yexp/yexp_hudload.h
 100644 runtime/src/yexp/yexp_hudload_switch.cpp
 100644 runtime/src/yexp/yexp_keys.h
-100644 runtime/src/yexp/yexp_lab_frames_other.cpp
 100644 runtime/src/yexp/yexp_load_boost.h
 100644 runtime/src/yexp/yexp_load_boost_switch.cpp
 100644 runtime/src/yexp/yexp_loadscreen.h

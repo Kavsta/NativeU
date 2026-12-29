@@ -1906,8 +1906,10 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // Preserve a single promoted display target through the final overlay.
     // Discard only a provably inert depth binding. Keep active tests and
     // writes by matching the depth image to the HUD size for this pass.
+    // (swhd-base shared1) YEXP_HUD_DEPTH=1: Color Splash's title default (yexp_word_defaults.h kPmcs); off = package 8
+    static const bool hudDepthRule = [] { const char* e = getenv("YEXP_HUD_DEPTH"); return e && e[0] == '1' && !e[1]; }();
     bool hudDepth = false;
-    if (depth && colors[0] && colors[0]->hudFull && colors[0] == shown_source() &&
+    if (hudDepthRule && depth && colors[0] && colors[0]->hudFull && colors[0] == shown_source() &&
         colors[0]->scale == 1.0f && colors[0]->readFrame == R.frame &&
         !rectDraw && depth->scalable && depth->width == colors[0]->width &&
         depth->height == colors[0]->height && !slices[0] && !depthSlice &&

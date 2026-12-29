@@ -31,6 +31,19 @@ inline uint32_t texture_phase(uint32_t address, uint32_t visits) {
     return visits + ((address * 0x9E3779B1u) >> 20);
 }
 
+// (swhd-base shared1) YEXP_TEX_PER_USE=1 (Color Splash's title default, yexp_word_defaults.h kPmcs): the schedule
+// counts the texture's uses (texture_phase) and a texture seen again after a gap is probed at once (intermittent, below).
+// Unset / anything but "1": package 8's per-frame schedule (phase = frame + address stagger, never intermittent), the
+// Yoshi build's behaviour. Both shapes go through tex_phase(), so the host test checks what the build does.
+inline bool tex_per_use_parse(const char* v) { return v && v[0] == '1' && v[1] == '\0'; }
+inline bool tex_per_use() {
+    static const bool on = tex_per_use_parse(getenv("YEXP_TEX_PER_USE"));
+    return on;
+}
+inline uint64_t tex_phase(bool perUse, uint64_t frame, uint32_t address, uint32_t visits) {
+    return perUse ? uint64_t(texture_phase(address, visits)) : frame + ((address * 0x9E3779B1u) >> 20);
+}
+
 // the process's N (read once)
 inline uint32_t tex_first_n() {
     static const uint32_t n = tex_first_n_parse(getenv("YEXP_TEX_FIRST_N"));

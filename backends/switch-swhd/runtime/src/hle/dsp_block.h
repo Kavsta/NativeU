@@ -1,4 +1,5 @@
 #pragma once
+// (swhd-base shared1) moved from yexp/title_pmcs/: AXDecodeAdpcmData (hle/ax.cpp) is generic, every title links it.
 #include <algorithm>
 #include <cstdint>
 namespace pmcs {

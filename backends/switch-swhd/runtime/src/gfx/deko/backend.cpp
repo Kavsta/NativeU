@@ -2011,7 +2011,7 @@ void present() {
     g_times.submitNs += t4 - t3;
     frame_stats();
     dynamicRes.frame(now_ns(), gpuBehind, gpuPasses.lastIdleMs, gpuPasses.lastBusyMs, gpuPasses.collected, gpuPasses.lastScale);
-    labframes::push(t4,R.drawCount,shownPicture!=nullptr,res_scale(),gpuPasses.lastBusyMs,gpuPasses.collected, t0,t1,t2,t3);
+    if constexpr (labframes::kOn) labframes::push(t4,R.drawCount,shownPicture!=nullptr,res_scale(),gpuPasses.lastBusyMs,gpuPasses.collected, t0,t1,t2,t3);
     bench::present(now_ns(), gpuBehind, gpuPasses.lastBusyMs, gpuPasses.collected, res_scale(), R.drawCount);  // (this fork)
     latch_res_scale();  // a new internal resolution from the next frame on
 }

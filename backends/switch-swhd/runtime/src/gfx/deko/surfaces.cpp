@@ -744,7 +744,8 @@ void target_view(Surface* s, uint32_t level, uint32_t layer, DkImageView* out, b
 void upload_surface(Surface* s) {
     if (!s || !s->img.valid || s->gpuWritten) return;
     if (s->lastCheckedFrame == R.frame) return;
-    const bool intermittent = s->lastCheckedFrame + 1 != R.frame;
+    const bool perUse = tex_per_use();  // (swhd-base shared1) YEXP_TEX_PER_USE, tex_check.h
+    const bool intermittent = perUse && s->lastCheckedFrame + 1 != R.frame;
     s->lastCheckedFrame = R.frame;
     // Textures the game changes without GX2Invalidate are found by sampling: every frame for one that
     // changed in the last 64 frames, else every 4th use. Invalidated ones (dirty) are checked fully
@@ -755,7 +756,7 @@ void upload_surface(Surface* s) {
     // every 256 frames (2026-11-28); one the CPU changed in the last 120 frames (a video it decodes into a texture: the
     // cutscenes' Bink holograms) in full every frame (2026-11-29). A small one never changed: every
     // YEXP_TEX_FIRST_N uses (default 32). The rules: tex_check.h (host tests).
-    const uint32_t phase = texture_phase(s->addr, s->checkVisits++);
+    const uint64_t phase = tex_phase(perUse, R.frame, uint32_t(s->addr), perUse ? s->checkVisits++ : 0);
     static const uint32_t firstN = [] {
         const uint32_t n = tex_first_n();
         if (const char* e = getenv("YEXP_TEX_FIRST_N"))

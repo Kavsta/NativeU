@@ -1,4 +1,4 @@
-#include "yexp/title_pmcs/lab_frames.h"
+#include "yexp/audio_meter.h"  // (pmcsmovie) counters for a title's report, only with YEXP_TITLE_AUDIO_METER
 #include "mods/fast_forward.h"
 #include "game_clock.h"
 // CoreAudio output (default output AudioUnit) pulling from a single-producer ring buffer.
@@ -135,11 +135,13 @@ void pull(int16_t *out, uint32_t frames) {
         g_underrun += frames - n;
     }
     // Meter actual post-gain samples delivered to audout, excluding underrun padding.
-    labframes::pulled.fetch_add(n, std::memory_order_relaxed);
-    for (uint32_t i=0; i<n*g_channels; ++i) {
-        if (out[i] > 2 || out[i] < -2) {
-            labframes::audible.fetch_add(1,std::memory_order_relaxed);
-            break;
+    if constexpr (audio_meter::kOn) {
+        audio_meter::pulled.fetch_add(n, std::memory_order_relaxed);
+        for (uint32_t i=0; i<n*g_channels; ++i) {
+            if (out[i] > 2 || out[i] < -2) {
+                audio_meter::audible.fetch_add(1,std::memory_order_relaxed);
+                break;
+            }
         }
     }
     g_read.store(r + n, std::memory_order_release);
@@ -435,9 +437,11 @@ void push(const int16_t *stereo, int frames) {
             push(stereo + i * channels, std::min(chunk, frames - i));
         return;
     }
-    labframes::pcm.fetch_add(frames, std::memory_order_relaxed);
-    for(int i=0;i<frames*channels;i++) if(stereo[i]!=0) {
-        labframes::active.fetch_add(1,std::memory_order_relaxed);break;
+    if constexpr (audio_meter::kOn) {
+        audio_meter::pcm.fetch_add(frames, std::memory_order_relaxed);
+        for(int i=0;i<frames*channels;i++) if(stereo[i]!=0) {
+            audio_meter::active.fetch_add(1,std::memory_order_relaxed);break;
+        }
     }
     // Mods' PCM streams are mixed in game time, before fast forward, so they speed up with the game.
     int16_t mixed[chunk * 6];

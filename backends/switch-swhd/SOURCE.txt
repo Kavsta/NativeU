@@ -1,4 +1,4 @@
 # The Switch source this folder is synced from (tools/switch_swhd_sync.py).
 scbl-nx-base 08baf3c77ec441b3740a7c54371a8f999af1d28f
-source-commit 4da00f3067904b6b3cc7f8333f1e221d187d5972
-origin-commit ce88b47ed41a9d48f862f31405be2a4a5546a0c8
+source-commit a6b7b5d640c0aabc4dab01b02adfd17e0a96964d
+origin-commit 274bb50c820fb9fe84f45e00db793eae436e3e3b

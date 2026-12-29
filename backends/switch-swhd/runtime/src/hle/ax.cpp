@@ -1,5 +1,5 @@
-#include "../yexp/title_pmcs/dsp_block.h"
-#include "../yexp/title_pmcs/lab_frames.h"
+#include "dsp_block.h"  // (pmcsmovie) DSP ADPCM block decode (Kavsta, NativeU switch-pmcs)
+#include "../yexp/audio_meter.h"
 #include "../yexp/yexp_guest_guard.h"
 #include "../game_clock.h"
 // snd_core (AX): voices, the 3 ms audio frame, mixing and output.
@@ -1329,7 +1329,7 @@ HLE(snd_core, AXDecodeAdpcmData) {
         return p>=4096 && p+length<=0x100000000ULL &&
                yexp::guest_guard::check(uint32_t(p),length,"AXDecodeAdpcmData");
     };
-    const auto fail=[] { labframes::unsupported.fetch_add(1,std::memory_order_relaxed); };
+    const auto fail=[] { audio_meter::unsupported.fetch_add(1,std::memory_order_relaxed); };
     if (base<4096 || !n || n>14 || !valid(ctx,0x44) || !valid(out,n*2)) return fail();
     const uint32_t cur=ld32(ctx+0x18);
     const uint64_t src=uint64_t(base)+(cur>>4)*8;
@@ -1340,7 +1340,7 @@ HLE(snd_core, AXDecodeAdpcmData) {
     pmcs::dsp_block(mem::ptr(uint32_t(src)),ps,int16_t(ld16(coef)),int16_t(ld16(coef+2)),
                     int16_t(ld16(ctx+0x40)),int16_t(ld16(ctx+0x42)),samples,n);
     for(uint32_t i=0;i<n;i++) st16(out+i*2,uint16_t(samples[i]));
-    labframes::decoded.fetch_add(1,std::memory_order_relaxed);
+    audio_meter::decoded.fetch_add(1,std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------- (scbl-nx) the older AX calls Blacklist makes

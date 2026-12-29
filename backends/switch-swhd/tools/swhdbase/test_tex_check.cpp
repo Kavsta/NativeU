@@ -130,6 +130,37 @@ int main() {
             }
         }
     }
+    // (swhd-base shared1) YEXP_TEX_PER_USE: exactly "1" is on, read once; off = package 8's per-frame phase
+    CHECK(!tex_per_use_parse(nullptr) && !tex_per_use_parse("") && !tex_per_use_parse("0") && !tex_per_use_parse("10") &&
+          !tex_per_use_parse("yes") && tex_per_use_parse("1"));
+    setenv("YEXP_TEX_PER_USE", "1", 1);
+    CHECK(tex_per_use());
+    setenv("YEXP_TEX_PER_USE", "0", 1);
+    CHECK(tex_per_use());  // read once
+    for (uint32_t addr : {0u, 0x10000000u, 0x12345678u, 0xFFFFF000u})
+        for (uint64_t f : {0ull, 1ull, 255ull, 6001ull, 1ull << 40})
+            for (uint32_t v : {0u, 1u, 77u}) {
+                // off: base/p8 surfaces.cpp upload_surface verbatim, the visit count plays no part
+                CHECK(tex_phase(false, f, addr, v) == f + ((uint32_t(addr) * 0x9E3779B1u) >> 20));
+                CHECK(tex_phase(true, f, addr, v) == texture_phase(addr, v));  // on: per use, the frame plays no part
+            }
+    {   // off, as upload_surface calls it (intermittent = false): the package-8 schedule over a long sweep, any N
+        long same = 0, total = 0;
+        for (uint32_t n : {32u, 256u})
+            for (uint32_t re : {0u, 1u, 7u})
+                for (uint64_t f = 7000; f < 7000 + 600; f++) {
+                    const uint64_t ph = tex_phase(false, f, 0x2468A000u, 0);
+                    const TexCheckIn on{f, ph, false, 65536, re, 6900, false};
+                    TexCheckIn p8 = on;  // the p8 struct had no intermittent field (= false)
+                    total++;
+                    same += tex_check(on, n) == tex_check(p8, n);
+                    CHECK(ph == f + ((0x2468A000u * 0x9E3779B1u) >> 20));
+                }
+        CHECK(same == total);
+        // the intermittent probe only fires with the word on: a texture changed twice before, seen after a gap
+        CHECK(tex_check({6005, 6005 + 1, false, 65536, 2, 10, true}, 256) == TexCheck::Sparse);
+        CHECK(tex_check({6005, 6005 + 1, false, 65536, 2, 10, false}, 256) == TexCheck::Skip);
+    }
     printf("test_tex_check: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

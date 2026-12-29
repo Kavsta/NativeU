@@ -30,6 +30,15 @@ MUTATIONS = [
     ("never skip", "return TexCheck::Skip;", "return TexCheck::Sparse;"),
     ("env name wrong", 'getenv("YEXP_TEX_FIRST_N")', 'getenv("YEXP_TEX_FIRSTN")'),
     ("read every call", "static const uint32_t n = tex_first_n_parse", "const uint32_t n = tex_first_n_parse"),
+    # (swhd-base shared1) YEXP_TEX_PER_USE
+    ("per-use word: any value on", "return v && v[0] == '1' && v[1] == '\\0';", "return v && v[0] == '1';"),
+    ("per-use word: always on", "return v && v[0] == '1' && v[1] == '\\0';", "return true;"),
+    ("per-use word read every call", "static const bool on = tex_per_use_parse", "const bool on = tex_per_use_parse"),
+    ("per-use env name wrong", 'getenv("YEXP_TEX_PER_USE")', 'getenv("YEXP_TEX_PERUSE")'),
+    ("off path counts uses", "return perUse ? uint64_t(texture_phase(address, visits)) : frame +", "return perUse ? uint64_t(texture_phase(address, visits)) : visits + frame +"),
+    ("off path without stagger", ": frame + ((address * 0x9E3779B1u) >> 20);", ": frame;"),
+    ("per-use ignored", "return perUse ? uint64_t(texture_phase(address, visits))", "return false ? uint64_t(texture_phase(address, visits))"),
+    ("intermittent probe lost", "if (s.intermittent && s.reuploads > 1", "if (false && s.reuploads > 1"),
 ]
 
 def run(header):

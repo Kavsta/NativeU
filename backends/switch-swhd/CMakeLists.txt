@@ -41,6 +41,8 @@ if(YEXP_TITLE STREQUAL "yoshi")
   set(YEXP_DEFAULT_HOME "sdmc:/switch/yexp")
   set(YEXP_NACP_NAME "yoshi-exp (research)")
 elseif(YEXP_TITLE STREQUAL "pmcs")
+  # (swhd-base shared1) title hooks this title implements (yexp/title_hooks.h, yexp/audio_meter.h)
+  add_compile_definitions(YEXP_TITLE_THREAD_PROBES=1 YEXP_TITLE_AUDIO_METER=1)
   set(YEXP_RPX "main.rpx")
   set(YEXP_DEFAULT_GAME_DIR "sdmc:/switch/nxport-pmcs/content")
   set(YEXP_DEFAULT_HOME "sdmc:/switch/pmcsx")
@@ -99,10 +101,8 @@ set(RUNTIME_SOURCES
 # (yoshi-exp) the Yoshi experiment's own sources: runtime/src/yexp/*.cpp and runtime/src/hle/yexp_*.cpp (new files go there)
 file(GLOB YEXP_SOURCES CONFIGURE_DEPENDS ${R}/yexp/*.cpp ${R}/hle/yexp_*.cpp ${R}/yexp/title_${YEXP_TITLE}/*.cpp)
 list(APPEND RUNTIME_SOURCES ${YEXP_SOURCES})
-# (swhd-base pmcsmovie) the frame/stall recorder is called from shared code: every title links it
-if(NOT YEXP_TITLE STREQUAL "pmcs")
-  list(APPEND RUNTIME_SOURCES ${R}/yexp/title_pmcs/lab_frames.cpp)
-endif()
+# (swhd-base shared1) the Color Splash frame/stall recorder (title_pmcs/lab_frames.cpp) links only into the pmcs build:
+# shared code sees inline no-ops elsewhere (lab_frames.h, labframes::kOn)
 if(NOT YEXP_TITLE STREQUAL "blacklist")
   # Blacklist's main and its hooks (tools/recomp/hooks.txt) are not Yoshi's: yexp/yexp_main.cpp, yexp/yexp_stubs_a.cpp
   list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/(scbl_main|scbl/(heap_check|audio_native|graphics_options|havok_native|havok_rays|cheats|gc|pad_ui|locked_cache|anim_threads|visibility_hooks|settings_menu|sound_trace))\\.cpp$")

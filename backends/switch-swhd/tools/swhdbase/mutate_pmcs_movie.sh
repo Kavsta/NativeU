@@ -2,20 +2,21 @@
 # SPDX-License-Identifier: MPL-2.0
 # (swhd-base pmcsmovie) mutants of the movie path's pure helpers: each mutant must make its check fail.
 #   h264_callback_slots.h -> tools/swhdbase/test_pmcs_movie_slots.cpp
-#   dsp_block.h           -> tools/swhdbase/pmcs-handheld/check_dsp.cpp (upstream)
+#   dsp_block.h           -> tools/swhdbase/pmcs-handheld/check_dsp.cpp (upstream; the header lives in runtime/src/hle since shared1)
 # usage (tree root): bash tools/swhdbase/mutate_pmcs_movie.sh   -> "killed K/N", exit 1 when a mutant survives
 set -u
 cd "$(dirname "$0")/../.."
-P=runtime/src/yexp/title_pmcs; TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+P=runtime/src/yexp/title_pmcs; H=runtime/src/hle; TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 killed=0; total=0; noop=0
 for t in tools/swhdbase/test_pmcs_movie_slots.cpp tools/swhdbase/pmcs-handheld/check_dsp.cpp; do  # baselines must pass
-  clang++ -std=c++20 -O1 -I$P "$t" -o "$TMP/base" && "$TMP/base" >/dev/null || { echo "BASELINE FAILS: $t"; exit 2; }
+  clang++ -std=c++20 -O1 -I$P -I$H "$t" -o "$TMP/base" && "$TMP/base" >/dev/null || { echo "BASELINE FAILS: $t"; exit 2; }
 done
-mut() {  # file sed-expr test-cpp
-  local f=$1 e=$2 t=$3
-  mkdir -p "$TMP/m"; cp $P/*.h "$TMP/m/"
-  sed -E "$e" "$P/$f" > "$TMP/m/$f"
-  if cmp -s "$P/$f" "$TMP/m/$f"; then echo "NOOP mutant ($f: $e)"; noop=$((noop+1)); return; fi
+mut() {  # file sed-expr test-cpp (the file is in $P, or $H for dsp_block.h)
+  local f=$1 e=$2 t=$3 d=$P
+  [ "$f" = dsp_block.h ] && d=$H
+  rm -rf "$TMP/m"; mkdir -p "$TMP/m"; cp $P/*.h $H/dsp_block.h "$TMP/m/"
+  sed -E "$e" "$d/$f" > "$TMP/m/$f"
+  if cmp -s "$d/$f" "$TMP/m/$f"; then echo "NOOP mutant ($f: $e)"; noop=$((noop+1)); return; fi
   total=$((total+1))
   if ! clang++ -std=c++20 -O1 -I"$TMP/m" "$t" -o "$TMP/t" 2>/dev/null; then
     echo "DOES NOT COMPILE (not counted as killed) $f: $e"
