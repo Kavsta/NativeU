@@ -183,13 +183,20 @@ FOLDED = set()  # addi/bdnz addresses of folded cache loops
 
 
 _R1 = re.compile(r"c->r\[1\]")
+# WII_SWHD_NONLEAF_SP=1 (translation word, default off): the stack pointer is written PPC_SP (swhd_ppc.h: the same
+# c->r[R1]) instead. SWHD's register-locals pass for functions with calls (leaflocal.transform_nonleaf) refuses any
+# function with a call it doesn't know taking `c` ("name(c..."), and `st32s(c->r[R1] + ...` looked like one: with
+# the plain form only 1,143 of Kirby's functions with calls got their registers in locals (hw9: 21,305 kept every
+# register in the Cpu struct, 13.6 ms of the game thread's guest time). Same register file, same code otherwise.
+NONLEAF_SP = os.environ.get("WII_SWHD_NONLEAF_SP", "0") == "1"
+SP_TEXT = "PPC_SP" if NONLEAF_SP else "c->r[R1]"
 
 
 def wii_translate(addr, w, ctx, _base=ppc2c.translate):
     """ppc2c.translate with the Wii's own instructions (see the module text). The stack pointer is written
     c->r[R1], which SWHD's register passes don't take into locals: it stays in the register file, so an interrupt
     taken at any function entry or loop turn finds it right (the handler's frame goes below it)."""
-    return _R1.sub("c->r[R1]", wii_translate_any(addr, w, ctx, _base))
+    return _R1.sub(SP_TEXT, wii_translate_any(addr, w, ctx, _base))
 
 
 def wii_translate_any(addr, w, ctx, _base):
@@ -263,14 +270,14 @@ def make_recompiler(dol, entries, kept):
 
 # stackplain.py's pass, also for c->r[R1] (the stack pointer as wii_translate writes it).
 _SP_FN = r"(ld8|ld16|ld32|ld64|st8|st16|st32|st64|ldf32|ldf64|stf32|stf64)"
-_SP_R1 = r"(?:\br1|c->r\[1\]|c->r\[R1\])"
+_SP_R1 = r"(?:\br1|c->r\[1\]|c->r\[R1\]|\bPPC_SP)"
 _SP_BLOCK = re.compile(r"\{ uint32_t ea = " + _SP_R1 + r" \+ 0x[0-9A-F]+u; ")
 _SP_CALL = re.compile(r"\b" + _SP_FN + r"\(ea\b")
 _SP_DIRECT = re.compile(r"\b" + _SP_FN + r"\((" + _SP_R1 + r") \+ 0x")
 
 
 def stack_plain(s):
-    if "r1 + 0x" not in s and "r[1] + 0x" not in s and "r[R1] + 0x" not in s:
+    if "r1 + 0x" not in s and "r[1] + 0x" not in s and "r[R1] + 0x" not in s and "PPC_SP + 0x" not in s:
         return s
     s = _SP_DIRECT.sub(lambda m: m.group(1) + "s(" + m.group(2) + " + 0x", s)
     m = _SP_BLOCK.search(s)
@@ -384,6 +391,8 @@ def write_title(generated, swhd_out, r, bodies, kept):
     funcs = (swhd_out / "funcs.h").read_text().replace('#include "ppc.h"', adapter)
     if os.environ.get("WII_SWHD_BISECT_BUILD") == "1":
         funcs = "#define WII_SWHD_BISECT 1\n" + funcs
+    if NONLEAF_SP:  # (for the run log: swhd_glue_title.h names it)
+        funcs = "#define WII_SWHD_NONLEAF_SP 1\n" + funcs
     funcs = fit(funcs.replace('#include "inline_leaves.h"', '#include "swhd_inline_leaves.h"'))
     hooks = sorted(set(r.hooks))
     funcs += "\n" + "".join("void hook_%08X(Cpu* c);\n" % a for a in hooks)
@@ -433,6 +442,7 @@ def write_title(generated, swhd_out, r, bodies, kept):
         old.unlink()
     for i, lines in enumerate(parts):
         (generated / ("swhd_glue_%03d.c" % i)).write_text("\n".join(lines) + "\n")
+    print("swhd: stack pointer as %s" % SP_TEXT)
     print("swhd: %d functions (%d entries of emit.py's), %d kept in emit.py's form, %d instruction hooks, "
           "%d folded cache loops" % (len(swhd_entries), len(bodies) - len(kept), len(kept), len(HOOK_BODIES), len(FOLDED) // 2))
 

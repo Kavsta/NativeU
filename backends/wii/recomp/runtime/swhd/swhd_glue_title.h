@@ -14,16 +14,38 @@
 
 PpcFunc swhd_self;
 
-static PpcFunc swhd_find(uint32_t address) {
+static PpcFunc swhd_search(uint32_t address, int* at) {
   int lo = 0, hi = swhd_table_count - 1;
   while (lo <= hi) {
     int mid = (lo + hi) >> 1;
     uint32_t a = swhd_table[mid].address;
-    if (a == address) return swhd_table[mid].run;
+    if (a == address) { *at = mid; return swhd_table[mid].run; }
     if (a < address) lo = mid + 1; else hi = mid - 1;
   }
   return 0;
 }
+#ifdef WII_SWHD_FIND_CACHE
+// (build option NX_WII_SWHD_FIND_CACHE) a site cache's miss (a site that calls several targets, ~0.7 ms a picture on
+// the hw9 profile) looks in a table by address first: one 32-bit word per slot (the table's index + 1), checked
+// against the table, so a slot another thread is writing reads as old, new or empty, never as a wrong function.
+#define SWHD_FIND_SLOTS 8192u
+static uint32_t swhd_find_slot[SWHD_FIND_SLOTS];
+static inline uint32_t swhd_find_hash(uint32_t address) { return (address >> 2 ^ address >> 15) & (SWHD_FIND_SLOTS - 1); }
+static PpcFunc swhd_find(uint32_t address) {
+  uint32_t* slot = &swhd_find_slot[swhd_find_hash(address)];
+  uint32_t s = __atomic_load_n(slot, __ATOMIC_RELAXED);
+  if (s && swhd_table[s - 1].address == address) return swhd_table[s - 1].run;
+  int at;
+  PpcFunc f = swhd_search(address, &at);
+  if (f) __atomic_store_n(slot, (uint32_t)at + 1, __ATOMIC_RELAXED);
+  return f;
+}
+#else
+static PpcFunc swhd_find(uint32_t address) {
+  int at;
+  return swhd_search(address, &at);
+}
+#endif
 
 // Interrupts: the runtime's poll, with the condition register where its code (and the game's handlers, entered
 // through f_x) expect it.
@@ -166,6 +188,30 @@ static void* swhd_ticker(void* arg) {
   }
   return 0;
 }
+// The build options SWHD's code was compiled with (CMake NX_WII_BASE_REG, NX_WII_SWHD_MEM_INLINE,
+// NX_WII_SWHD_FIND_CACHE, NX_WII_HIDDEN), for the log: proof of which arm a run had.
+static const char* swhd_build_options(void) {
+  return ""
+#ifdef WII_SWHD_BASE_REG
+         " base-x28"
+#endif
+#ifdef WII_SWHD_MEM_INLINE
+         " mem-inline"
+#endif
+#ifdef WII_SWHD_FIND_CACHE
+         " find-cache"
+#endif
+#ifdef WII_HIDDEN_VISIBILITY
+         " hidden"
+#endif
+#ifdef WII_SWHD_NONLEAF_SP
+         " nonleaf-sp"
+#endif
+#ifdef WII_SWHD_WB_SAVED
+         " wb-saved"
+#endif
+         "";
+}
 #ifdef __SWITCH__
 static Thread swhd_ticker_thread;
 static void swhd_ticker_entry(void* arg) { swhd_ticker(arg); }
@@ -184,10 +230,15 @@ void wii_swhd_ticker_start(void) {
             swhd_table_count, swhd_tick_us(), on);
   else
     fprintf(stderr, "swhd: no ticker thread: interrupts wait for the runtime's own requests\n");
+  const char* options = swhd_build_options();
+  fprintf(stderr, "swhd: build options:%s\n", *options ? options : " none");
 }
 #else
 __attribute__((constructor)) static void swhd_ticker_start(void) {
-  if (getenv("WII_SWHD_VERBOSE")) fprintf(stderr, "swhd: %d functions from SWHD's translator\n", swhd_table_count);
+  if (getenv("WII_SWHD_VERBOSE")) {
+    const char* options = swhd_build_options();
+    fprintf(stderr, "swhd: %d functions from SWHD's translator; build options:%s\n", swhd_table_count, *options ? options : " none");
+  }
   pthread_t t;
   if (pthread_create(&t, 0, swhd_ticker, 0) == 0) pthread_detach(t);
 }

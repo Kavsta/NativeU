@@ -27,4 +27,14 @@ static inline __attribute__((always_inline)) void swhd_cr_out(Cpu* c) {
 #define SWHD_CR_IN(c) swhd_cr_in(c)
 #define SWHD_CR_OUT(c) swhd_cr_out(c)
 // f_x for the rest of the title: emit.py's name, SWHD's code.
+#ifdef WII_SWHD_BASE_REG
+// (NX_WII_BASE_REG) x28 = the window while SWHD's code runs, the caller's x28 back after (swhd_basereg.h).
+#define SWHD_ENTER_FROM_RUNTIME(fn) do {                                                                  \
+    unsigned char* base_was_ = swhd_base_reg;                                                             \
+    swhd_base_reg = GUEST_BASE;                                                                           \
+    swhd_cr_in(&cpu); fn(&cpu); swhd_cr_out(&cpu);                                                        \
+    swhd_base_reg = base_was_;                                                                            \
+  } while (0)
+#else
 #define SWHD_ENTER_FROM_RUNTIME(fn) do { swhd_cr_in(&cpu); fn(&cpu); swhd_cr_out(&cpu); } while (0)
+#endif

@@ -289,7 +289,7 @@ def build_programs(folder):
     return dol, generated, emit_copy, sorted(starts)
 
 
-def link_harness(folder, generated, emit_copy, starts, cases, mutate=None):
+def link_harness(folder, generated, emit_copy, starts, cases, mutate=None, extra=()):
     """The differential driver over `cases` (program starts): emit.py's form against SWHD's (with its hooks
     into emit.py's form). `mutate` changes SWHD's text first. Returns the driver's result."""
     folder = Path(folder)
@@ -316,7 +316,7 @@ def link_harness(folder, generated, emit_copy, starts, cases, mutate=None):
     sources = [HERE / "c/swhd_differential.c", emit_copy / "part0000.c", *swhd_sources, folder / "hooks.c", stubs]
     out = folder / "harness"
     for _ in range(3):
-        r = subprocess.run(["clang", *map(str, sources), *FLAGS, "-DSWHD_TEST_NO_ROUND25", f'-DSWHD_CASES="{folder / "cases.h"}"',
+        r = subprocess.run(["clang", *map(str, sources), *FLAGS, *extra, "-DSWHD_TEST_NO_ROUND25", f'-DSWHD_CASES="{folder / "cases.h"}"',
                             "-lm", "-o", str(out)], capture_output=True, text=True)
         if not r.returncode:
             break
@@ -381,3 +381,249 @@ class ProgramsTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---- kirbycputune: translation word WII_SWHD_NONLEAF_SP, build options WII_SWHD_MEM_INLINE / BASE_REG / FIND_CACHE ----
+
+def translate_programs(words):
+    folder = tempfile.mkdtemp()
+    dol, generated, emit_copy, starts = build_programs(folder)
+    r = subprocess.run([sys.executable, str(TRANSLATE / "swhd_wii.py"), str(dol), str(generated), "--swhd", str(SWHD)],
+                       capture_output=True, text=True, timeout=600, env={**os.environ, "WWHD_RECOMP_JOBS": "1", **words})
+    return folder, generated, emit_copy, starts, r
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class NonleafSPTest(unittest.TestCase):
+    """WII_SWHD_NONLEAF_SP=1: the stack pointer written PPC_SP, so functions with calls get their registers in locals;
+    the same results as emit.py's code state by state, with cpu.h's accessors and with SWHD's own inline ones."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.plain = translate_programs({})
+        cls.sp = translate_programs({"WII_SWHD_NONLEAF_SP": "1"})
+        cls.program_starts = [0x80200000 + i * 0x1000 for i in range(len(programs()))]
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.plain[0], ignore_errors=True)
+        shutil.rmtree(cls.sp[0], ignore_errors=True)
+
+    def count(self, translated):
+        m = re.findall(r"functions with calls with registers in locals: (\d+)", translated[4].stdout)
+        self.assertTrue(m, translated[4].stdout[-2000:] + translated[4].stderr[-2000:])
+        return int(m[-1])
+
+    def test_translated_with_the_word(self):
+        r = self.sp[4]
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-3000:])
+        self.assertIn("swhd: stack pointer as PPC_SP", r.stdout)
+        text = "".join(p.read_text() for p in self.sp[1].glob("swhd_code_*.c"))
+        self.assertIn("PPC_SP", text)
+        self.assertNotIn("c->r[R1]", text)
+        self.assertNotIn("c->r[1]", text)  # never in a register local either: always the register file
+        self.assertIn("#define WII_SWHD_NONLEAF_SP 1", (self.sp[1] / "swhd_funcs.h").read_text())
+
+    def test_more_functions_with_calls_get_locals(self):
+        # callee_saved and indirect_float (and the branch programs' callers) touch the stack and call:
+        # the plain form leaves them in the struct, the word takes them into locals.
+        self.assertGreater(self.count(self.sp), self.count(self.plain))
+
+    def test_same_results_as_emit(self):
+        # with the write-back before calls (NX_WII_SWHD_WB_SAVED); SWHD's own Switch form (trusting the EABI, no
+        # write-back) leaves a callee's saved copy of a callee-saved register stale on the stack: test_trusted_form
+        for extra in (("-DWII_SWHD_WB_SAVED",), ("-DWII_SWHD_WB_SAVED", "-DWII_SWHD_MEM_INLINE")):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as folder:
+                r = link_harness(folder, self.sp[1], self.sp[2], self.sp[3], self.sp[3], extra=extra)
+                self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-2000:])
+                compared = int(re.search(r"states compared (\d+)", r.stdout).group(1))
+                self.assertGreater(compared, 60 * len(self.program_starts) // 2, r.stdout)
+
+    def test_trusted_form(self):
+        # without the write-back only stack memory differs (the stale saved copy), never a register
+        with tempfile.TemporaryDirectory() as folder:
+            r = link_harness(folder, self.sp[1], self.sp[2], self.sp[3], self.sp[3])
+            fails = re.findall(r"state \d+: (\w+)", r.stdout)
+            self.assertTrue(set(fails) <= {"memory"}, r.stdout[-3000:])
+
+    def test_a_mutation_is_caught(self):
+        # a register write-back before a call dropped in the locals form: the callee or the caller's caller sees
+        # an old value
+        def mutate(sources):
+            for src in sources:
+                text = src.read_text()
+                head = "void s_%08X(Cpu* __restrict c)" % self.program_starts[2]  # callee_saved
+                at = text.find(head)
+                if at < 0:
+                    continue
+                end = text.find("\n}\n", at)
+                body = text[at:end]
+                m = re.search(r"c->r\[3\] = r3;", body)
+                if not m:
+                    continue
+                src.write_text(text[:at] + body[:m.start()] + body[m.end():] + text[end:])
+                return
+            raise AssertionError("no write-back of r3 in callee_saved")
+        with tempfile.TemporaryDirectory() as folder:
+            r = link_harness(folder, self.sp[1], self.sp[2], self.sp[3], self.program_starts, mutate, extra=("-DWII_SWHD_WB_SAVED",))
+            self.assertNotEqual(r.returncode, 0, "the mutation went unnoticed: " + r.stdout[-2000:])
+
+
+MEM_FLAGS = [["-DWII_SWHD_MEM_INLINE"], ["-DWII_SWHD_MEM_INLINE", "-DWII_RECOMP_PIPE_INLINE"], []]
+
+
+class MemoryAccessorsTest(unittest.TestCase):
+    """SWHD's own accessors (WII_SWHD_MEM_INLINE) against cpu.h's: memory bytes, values, hardware calls, pipe."""
+
+    def run_mem(self, flags, include_first=None):
+        with tempfile.TemporaryDirectory() as folder:
+            return run_c(HERE / "c/test_swhd_mem.c", Path(folder) / "mem", flags, include_first)
+
+    def test_same_as_cpu_h(self):
+        for flags in MEM_FLAGS:
+            with self.subTest(flags=flags):
+                r = self.run_mem(flags)
+                self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+
+    def test_glue_with_own_accessors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            r = run_c(HERE / "c/test_swhd_glue.c", Path(folder) / "glue", ["-DWII_SWHD_MEM_INLINE"])
+            self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+
+    MUTANTS = [
+        ("(ea & 0x3fffffffu)", "(ea & 0x1fffffffu)"),
+        ("if (__builtin_expect(swhd_is_hw(ea), 0)) { swhd_hw_st(ea, v, 4); return; }", ""),
+        ("if (__builtin_expect(swhd_is_hw(ea), 0)) return swhd_hw_ld(ea, 4);", ""),
+        ("return bytes == 1 ? rd8(ea) : bytes == 2 ? rd16(ea) : rd32(ea);", "return bytes == 1 ? rd8(ea) : rd32(ea);"),
+        ("if (bytes == 1) wr8(ea, v); else if (bytes == 2) wr16(ea, v); else wr32(ea, v);", "wr32(ea, v);"),
+        ("uint16_t s = __builtin_bswap16(v); memcpy(swhd_flat(ea), &s, 2);\n}", "uint16_t s = v; memcpy(swhd_flat(ea), &s, 2);\n}"),
+        ("SWHD_MEM uint64_t ld64s(uint32_t ea) { uint64_t v; memcpy(&v, swhd_flat(ea), 8); return __builtin_bswap64(v); }",
+         "SWHD_MEM uint64_t ld64s(uint32_t ea) { uint64_t v; memcpy(&v, swhd_flat(ea), 8); return v; }"),
+        ("if (__builtin_expect((v & 0x7f800000u) == 0x7f800000u, 0))", "if (0)"),
+        ("if (__builtin_expect(d != d, 0)) {", "if (0) {"),
+        ("return (ea & 0x38000000u) == 0x08000000u;", "return (ea & 0x30000000u) == 0x08000000u;"),
+                ("static SWHD_HW_PATH uint64_t swhd_hw_ld64(uint32_t ea) { return rd64(ea); }",
+         "static SWHD_HW_PATH uint64_t swhd_hw_ld64(uint32_t ea) { return rd32(ea); }"),
+    ]
+
+    def test_mutants_are_caught(self):
+        source = (RUNTIME / "swhd/swhd_ppc.h").read_text()
+        caught = 0
+        for old, new in self.MUTANTS:
+            with self.subTest(old=old[:50]), tempfile.TemporaryDirectory() as folder:
+                self.assertIn(old, source)
+                (Path(folder) / "swhd").mkdir()
+                for h in (RUNTIME / "swhd").glob("*.h"):
+                    (Path(folder) / "swhd" / h.name).write_text(h.read_text())
+                (Path(folder) / "swhd/swhd_ppc.h").write_text(
+                    source.replace(old, new, 1).replace('"../cpu.h"', f'"{RUNTIME / "cpu.h"}"'))
+                r = run_c(HERE / "c/test_swhd_mem.c", Path(folder) / "mem", ["-DWII_SWHD_MEM_INLINE", "-DWII_RECOMP_PIPE_INLINE"],
+                          include_first=folder)
+                self.assertNotEqual(r.returncode, 0, "mutant survived: %s" % new[:80])
+                caught += r.returncode != 0
+        self.assertEqual(caught, len(self.MUTANTS))
+
+
+def devkita64_gcc():
+    candidates = [os.environ.get("DEVKITPRO", ""), str(WII.parents[5] / "nx/root/opt/devkitpro"),
+                  str(Path.home() / "fast/nx/root/opt/devkitpro")]
+    for c in candidates:
+        gcc = Path(c) / "devkitA64/bin/aarch64-none-elf-gcc"
+        if c and gcc.exists():
+            return gcc
+    return None
+
+
+GCC = devkita64_gcc()
+
+
+@unittest.skipUnless(GCC, "needs devkitA64 (DEVKITPRO)")
+class CodegenTest(unittest.TestCase):
+    """What the build options make of SWHD-form code (test/c/swhd_codegen_probe.c), read from GCC's assembly. Inlining
+    is held back (-fno-inline; always_inline still applies) as in the title's 30,000-instruction files, where
+    GCC left the accessors out of line."""
+
+    def asm(self, *flags, first=None):
+        with tempfile.TemporaryDirectory() as folder:
+            out = Path(folder) / "probe.s"
+            subprocess.run([str(GCC), "-S", "-O3", "-mcpu=cortex-a57", "-fPIC", "-w", "-fno-strict-aliasing", "-fwrapv",
+                            "-ffunction-sections", "-D__SWITCH__", "-fno-inline",
+                            *([f"-I{first}"] if first else []), f"-I{RUNTIME}", f"-I{WII / 'platform/switch/include'}", *flags, str(HERE / "c/swhd_codegen_probe.c"),
+                            "-o", str(out)], check=True, capture_output=True, text=True)
+            text = out.read_text()
+        funcs = {}
+        for name in ("s_probe", "f_probe"):
+            m = re.search(r"^%s:\n(.*?)\.size\t%s" % (name, name), text, re.S | re.M)
+            funcs[name] = m.group(1) if m else ""
+        return funcs
+
+    @staticmethod
+    def calls(body):
+        return re.findall(r"^\s+bl\s+(\S+)", body, re.M)
+
+    def test_default_calls_the_accessors(self):
+        # the control: without the option the accessors stay calls (what the hw9 NRO had)
+        f = self.asm()
+        self.assertTrue(any(c.split(".")[0] in ("ld32", "st32", "rd32", "wr32", "ldf32") for c in self.calls(f["s_probe"])), f["s_probe"][:2000])
+
+    def test_mem_inline(self):
+        f = self.asm("-DWII_SWHD_MEM_INLINE")
+        called = {c.split(".")[0] for c in self.calls(f["s_probe"])}
+        self.assertFalse(called & {"ld32", "st32", "st16", "ldf32", "rd32", "wr32", "wr16", "flat"}, called)
+        self.assertTrue(called <= {"swhd_hw_ld", "swhd_hw_st", "swhd_hw_ld64", "swhd_hw_st64", "s_probe"}, called)
+
+    def test_base_reg(self):
+        flags = ("-DWII_SWHD_MEM_INLINE", "-ffixed-x28", "-include", str(RUNTIME / "swhd/swhd_basereg.h"))
+        f = self.asm(*flags)
+        body = f["s_probe"]
+        self.assertNotIn("guest_window", body)  # never read from the variable
+        self.assertRegex(body, r"\[x28, [wx]\d+|\[x\d+, x28\]")  # accesses are base x28 + offset
+        self.assertNotRegex(body, r"mov\s+x28,|ldr\s+x28,|ldp\s+x\d+, x28,")  # never changed by SWHD's code
+        entry = f["f_probe"]
+        self.assertRegex(entry, r"guest_window")  # the entry sets x28 from the window's address ...
+        self.assertRegex(entry, r"ldr\s+x28, \[")  # ... and puts the caller's back
+        self.assertRegex(entry, r"str\s+x28, \[|stp\s+x\d+, x28, \[|mov\s+x\d+, x28")
+
+    def test_base_reg_entry_mutant(self):
+        # an entry that doesn't set x28 must fail test_base_reg's checks
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "swhd").mkdir()
+            for h in (RUNTIME / "swhd").glob("*.h"):
+                (Path(folder) / "swhd" / h.name).write_text(h.read_text().replace('"../cpu.h"', f'"{RUNTIME / "cpu.h"}"'))
+            glue = (Path(folder) / "swhd/swhd_glue.h")
+            text = glue.read_text()
+            self.assertIn("swhd_base_reg = GUEST_BASE;", text)
+            glue.write_text(text.replace("swhd_base_reg = GUEST_BASE;", ""))
+            f = self.asm("-DWII_SWHD_MEM_INLINE", "-ffixed-x28", "-include", str(RUNTIME / "swhd/swhd_basereg.h"), first=folder)
+            self.assertNotRegex(f["f_probe"], r"guest_window")
+
+    def test_hidden(self):
+        f = self.asm("-DWII_SWHD_MEM_INLINE", "-fvisibility=hidden", "-include", str(WII / "platform/switch/include/nx_hidden.h"))
+        self.assertNotIn(":got:", f["s_probe"] + f["f_probe"])
+        f0 = self.asm("-DWII_SWHD_MEM_INLINE")
+        self.assertIn(":got:", f0["s_probe"] + f0["f_probe"])  # the control: -fPIC alone loads through the GOT
+
+
+class FindCacheTest(unittest.TestCase):
+    """swhd_glue_title.h's swhd_find with WII_SWHD_FIND_CACHE: the same function as the plain search for every address,
+    hits and misses, slots shared by several addresses (test/c/test_swhd_find.c)."""
+
+    def test_same_as_search(self):
+        for flags in ([], ["-DWII_SWHD_FIND_CACHE"]):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as folder:
+                r = run_c(HERE / "c/test_swhd_find.c", Path(folder) / "find", flags + ["-lpthread"])
+                self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+                if flags:
+                    self.assertIn("cache hits", r.stdout)
+
+    def test_a_wrong_slot_check_fails(self):
+        source = (RUNTIME / "swhd/swhd_glue_title.h").read_text()
+        old = "if (s && swhd_table[s - 1].address == address) return swhd_table[s - 1].run;"
+        self.assertIn(old, source)
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "swhd").mkdir()
+            for h in (RUNTIME / "swhd").glob("*.h"):
+                (Path(folder) / "swhd" / h.name).write_text(h.read_text().replace('"../cpu.h"', f'"{RUNTIME / "cpu.h"}"'))
+            (Path(folder) / "swhd/swhd_glue_title.h").write_text(source.replace(old, "if (s) return swhd_table[s - 1].run;"))
+            r = run_c(HERE / "c/test_swhd_find.c", Path(folder) / "find", ["-DWII_SWHD_FIND_CACHE", "-lpthread"], include_first=folder)
+            self.assertNotEqual(r.returncode, 0, "a slot used without its address check went unnoticed")

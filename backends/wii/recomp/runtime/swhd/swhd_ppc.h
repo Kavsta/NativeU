@@ -25,6 +25,8 @@
 typedef void (*PpcFunc)(Cpu*);
 /* (wii) the stack pointer as translate/swhd_wii.py writes it (c->r[R1]): kept out of SWHD's register locals */
 #define R1 1
+/* (wii) the same, as swhd_wii.py writes it with WII_SWHD_NONLEAF_SP=1 (not "c->...": see swhd_wii.py) */
+#define PPC_SP (c->r[R1])
 #define MUSTTAIL __attribute__((musttail))
 
 /* (wii) the runtime side (swhd_glue.h) */
@@ -90,6 +92,16 @@ void swhd_keep_failed(Cpu* c, int reg, uint32_t fn);
     } while (0)
 #define PPC_WB_SAVED(x) ((void)(x))
 #define PPC_RELOAD_SKIPPED(...) __VA_ARGS__
+#elif defined(WII_SWHD_WB_SAVED)
+/* (wii) build option NX_WII_SWHD_WB_SAVED: the registers a call's write-back elision left in locals are stored before
+ * the call (the callee, an interrupt or a context save then reads the caller's values from the register file, and a
+ * callee that saves a callee-saved register on the stack saves the right value), but not read again after it (the
+ * EABI's promise that the callee puts them back). With translate/swhd_wii.py's WII_SWHD_NONLEAF_SP most functions
+ * with calls keep registers in locals: this keeps guest memory and the register file as emit.py's code leaves them. */
+#define PPC_KEEP_R(c, n, v, fn) ((void)0)
+#define PPC_KEEP_F(c, n, v0, v1, fn) ((void)0)
+#define PPC_WB_SAVED(x) ((void)(x))
+#define PPC_RELOAD_SKIPPED(...)
 #elif defined(WII_SWHD_SAFE_EABI)
 #define PPC_KEEP_R(c, n, v, fn) ((v) = (c)->r[n])
 #define PPC_KEEP_F(c, n, v0, v1, fn) ((v0) = (c)->f[n], (v1) = (c)->p[n])
@@ -112,6 +124,89 @@ void swhd_keep_failed(Cpu* c, int reg, uint32_t fn);
 #define PPC_CRL_DEAD(p) ((void)0)
 
 /* ---- memory (wii: cpu.h's accessors) ---- */
+#if defined(WII_SWHD_MEM_INLINE) || defined(WII_SWHD_BASE_REG)
+/* (wii) build options (backends/wii/platform/switch CMakeLists.txt, all off by default): SWHD's code gets its own
+ * accessors, with the same results as cpu.h's: the memory path written here, the hardware path one call to cpu.h's
+ * accessor (hw_read / hw_write and the inline pipe append, as before).
+ *   WII_SWHD_MEM_INLINE: the memory path always inline. GCC -O3 left 274 out-of-line copies of rd32 / wr32 / ldf32
+ *     in the hw9 NRO (with the pipe append inline, wr32 was over its limit): a call per guest access, and the
+ *     caller's registers spilled around it.
+ *   WII_SWHD_BASE_REG: the window's address is x28 (swhd_basereg.h, forced first into every title file; every file
+ *     of the program -ffixed-x28), set by each crossing from the runtime (swhd_glue.h). Without it the base is the
+ *     variable guest_window, read again after every guest store (a store might change it). */
+#ifdef WII_SWHD_MEM_INLINE
+#define SWHD_MEM static inline __attribute__((always_inline))
+#else
+#define SWHD_MEM static inline
+#endif
+#ifdef WII_SWHD_BASE_REG
+#define SWHD_BASE ((uint8_t*)swhd_base_reg)
+#else
+#define SWHD_BASE GUEST_BASE
+#endif
+static inline __attribute__((always_inline)) uint8_t* swhd_flat(uint32_t ea) { return SWHD_BASE + (ea & 0x3fffffffu); }
+/* cpu.h's is_hardware, always inline (test_swhd_mem.c compares every access with cpu.h's) */
+static inline __attribute__((always_inline)) int swhd_is_hw(uint32_t ea) { return (ea & 0x38000000u) == 0x08000000u; }
+/* the hardware path (not marked cold: stores to the write-gather pipe are frequent in drawing code). With
+ * WII_SWHD_MEM_INLINE on AArch64 it keeps q8-q23 whole (the vector calling convention), so a function's float
+ * locals stay in registers across these calls instead of going to the stack around each guest access (the hw9
+ * audio kernel 80681680: 794 stack loads in its body for 13 such calls). */
+#if defined(WII_SWHD_MEM_INLINE) && defined(__aarch64__)
+#define SWHD_HW_PATH __attribute__((noinline, aarch64_vector_pcs))
+#else
+#define SWHD_HW_PATH __attribute__((noinline))
+#endif
+static SWHD_HW_PATH uint32_t swhd_hw_ld(uint32_t ea, int bytes) {
+    return bytes == 1 ? rd8(ea) : bytes == 2 ? rd16(ea) : rd32(ea);
+}
+static SWHD_HW_PATH uint64_t swhd_hw_ld64(uint32_t ea) { return rd64(ea); }
+static SWHD_HW_PATH void swhd_hw_st(uint32_t ea, uint32_t v, int bytes) {
+    if (bytes == 1) wr8(ea, v); else if (bytes == 2) wr16(ea, v); else wr32(ea, v);
+}
+static SWHD_HW_PATH void swhd_hw_st64(uint32_t ea, uint64_t v) { wr64(ea, v); }
+static inline uint8_t* ppc_ptr(uint32_t ea) { return swhd_flat(ea); }
+SWHD_MEM uint8_t ld8(uint32_t ea) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) return (uint8_t)swhd_hw_ld(ea, 1);
+    return *swhd_flat(ea);
+}
+SWHD_MEM uint16_t ld16(uint32_t ea) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) return (uint16_t)swhd_hw_ld(ea, 2);
+    uint16_t v; memcpy(&v, swhd_flat(ea), 2); return __builtin_bswap16(v);
+}
+SWHD_MEM uint32_t ld32(uint32_t ea) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) return swhd_hw_ld(ea, 4);
+    uint32_t v; memcpy(&v, swhd_flat(ea), 4); return __builtin_bswap32(v);
+}
+SWHD_MEM uint64_t ld64(uint32_t ea) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) return swhd_hw_ld64(ea);
+    uint64_t v; memcpy(&v, swhd_flat(ea), 8); return __builtin_bswap64(v);
+}
+SWHD_MEM void st8(uint32_t ea, uint8_t v) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) { swhd_hw_st(ea, v, 1); return; }
+    *swhd_flat(ea) = v;
+}
+SWHD_MEM void st16(uint32_t ea, uint16_t v) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) { swhd_hw_st(ea, v, 2); return; }
+    uint16_t s = __builtin_bswap16(v); memcpy(swhd_flat(ea), &s, 2);
+}
+SWHD_MEM void st32(uint32_t ea, uint32_t v) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) { swhd_hw_st(ea, v, 4); return; }
+    uint32_t s = __builtin_bswap32(v); memcpy(swhd_flat(ea), &s, 4);
+}
+SWHD_MEM void st64(uint32_t ea, uint64_t v) {
+    if (__builtin_expect(swhd_is_hw(ea), 0)) { swhd_hw_st64(ea, v); return; }
+    uint64_t s = __builtin_bswap64(v); memcpy(swhd_flat(ea), &s, 8);
+}
+/* the stack (r1): always memory, no check (emit.py's rd*s / wr*s) */
+SWHD_MEM uint8_t ld8s(uint32_t ea) { return *swhd_flat(ea); }
+SWHD_MEM uint16_t ld16s(uint32_t ea) { uint16_t v; memcpy(&v, swhd_flat(ea), 2); return __builtin_bswap16(v); }
+SWHD_MEM uint32_t ld32s(uint32_t ea) { uint32_t v; memcpy(&v, swhd_flat(ea), 4); return __builtin_bswap32(v); }
+SWHD_MEM uint64_t ld64s(uint32_t ea) { uint64_t v; memcpy(&v, swhd_flat(ea), 8); return __builtin_bswap64(v); }
+SWHD_MEM void st8s(uint32_t ea, uint8_t v) { *swhd_flat(ea) = v; }
+SWHD_MEM void st16s(uint32_t ea, uint16_t v) { uint16_t s = __builtin_bswap16(v); memcpy(swhd_flat(ea), &s, 2); }
+SWHD_MEM void st32s(uint32_t ea, uint32_t v) { uint32_t s = __builtin_bswap32(v); memcpy(swhd_flat(ea), &s, 4); }
+SWHD_MEM void st64s(uint32_t ea, uint64_t v) { uint64_t s = __builtin_bswap64(v); memcpy(swhd_flat(ea), &s, 8); }
+#else
 static inline uint8_t* ppc_ptr(uint32_t ea) { return flat(ea); }
 static inline uint8_t ld8(uint32_t ea) { return (uint8_t)rd8(ea); }
 static inline uint16_t ld16(uint32_t ea) { return (uint16_t)rd16(ea); }
@@ -129,26 +224,44 @@ static inline void st8s(uint32_t ea, uint8_t v) { wr8s(ea, v); }
 static inline void st16s(uint32_t ea, uint16_t v) { wr16s(ea, v); }
 static inline void st32s(uint32_t ea, uint32_t v) { wr32s(ea, v); }
 static inline void st64s(uint32_t ea, uint64_t v) { wr64s(ea, v); }
-
+#define SWHD_MEM static inline
+#endif
 /* ---- bit casts ---- */
-static inline double u64_as_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
-static inline uint64_t f64_as_u64(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
-static inline float u32_as_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
-static inline uint32_t f32_as_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static inline __attribute__((always_inline)) double u64_as_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+static inline __attribute__((always_inline)) uint64_t f64_as_u64(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static inline __attribute__((always_inline)) float u32_as_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline __attribute__((always_inline)) uint32_t f32_as_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 #define snan_chk32(b, ea, kind) (b)
 #define snan_chk64(d, ea, kind) (d)
 
 /* (wii) single-precision loads and stores: emit.py's conversions (cpu.h), which keep a NaN's bits */
+#ifdef WII_SWHD_MEM_INLINE
+/* (wii) cpu.h's single_to_double / double_to_single, always inline (GCC left single_to_double out of line in the
+ * hw9 NRO's large functions: 137 calls in 80244DD8); test_swhd_glue.c and test_swhd_mem.c compare them with cpu.h's */
+static inline __attribute__((always_inline)) double ppc_lfs_value(uint32_t v) {
+    if (__builtin_expect((v & 0x7f800000u) == 0x7f800000u, 0))
+        return u64_as_f64((uint64_t)(v & 0x80000000u) << 32 | 0x7ff0000000000000ull | (uint64_t)(v & 0x007fffffu) << 29);
+    return (double)u32_as_f32(v);
+}
+static inline __attribute__((always_inline)) uint32_t ppc_stfs_bits(double d) {
+    if (__builtin_expect(d != d, 0)) {
+        uint64_t x = f64_as_u64(d);
+        return (uint32_t)((x >> 32) & 0xc0000000u) | (uint32_t)((x >> 29) & 0x3fffffffu);
+    }
+    return f32_as_u32((float)d);
+}
+#else
 static inline uint32_t ppc_stfs_bits(double d) { return double_to_single(d); }
 static inline double ppc_lfs_value(uint32_t w) { return single_to_double(w); }
-static inline double ldf32(uint32_t ea) { return ppc_lfs_value(ld32(ea)); }
-static inline double ldf64(uint32_t ea) { return u64_as_f64(ld64(ea)); }
-static inline void stf32(uint32_t ea, double d) { st32(ea, ppc_stfs_bits(d)); }
-static inline void stf64(uint32_t ea, double d) { st64(ea, f64_as_u64(d)); }
-static inline double ldf32s(uint32_t ea) { return ppc_lfs_value(ld32s(ea)); }
-static inline double ldf64s(uint32_t ea) { return u64_as_f64(ld64s(ea)); }
-static inline void stf32s(uint32_t ea, double d) { st32s(ea, ppc_stfs_bits(d)); }
-static inline void stf64s(uint32_t ea, double d) { st64s(ea, f64_as_u64(d)); }
+#endif
+SWHD_MEM double ldf32(uint32_t ea) { return ppc_lfs_value(ld32(ea)); }
+SWHD_MEM double ldf64(uint32_t ea) { return u64_as_f64(ld64(ea)); }
+SWHD_MEM void stf32(uint32_t ea, double d) { st32(ea, ppc_stfs_bits(d)); }
+SWHD_MEM void stf64(uint32_t ea, double d) { st64(ea, f64_as_u64(d)); }
+SWHD_MEM double ldf32s(uint32_t ea) { return ppc_lfs_value(ld32s(ea)); }
+SWHD_MEM double ldf64s(uint32_t ea) { return u64_as_f64(ld64s(ea)); }
+SWHD_MEM void stf32s(uint32_t ea, double d) { st32s(ea, ppc_stfs_bits(d)); }
+SWHD_MEM void stf64s(uint32_t ea, double d) { st64s(ea, f64_as_u64(d)); }
 
 /* ---- integer helpers ---- */
 static inline uint32_t rotl32(uint32_t v, uint32_t sh) { sh &= 31; return sh ? (v << sh) | (v >> (32 - sh)) : v; }
@@ -214,7 +327,7 @@ static inline void ppc_stwcx(Cpu* c, uint32_t ea, uint32_t v) {
     c->crb[0] = 0; c->crb[1] = 0; c->crb[2] = (uint8_t)ok; c->crb[3] = (uint8_t)c->so;
 }
 /* (wii) dcbz / dcbz_l: through the accessors, so the locked cache (0xe0000000) works as emit.py's does */
-static inline void ppc_dcbz(uint32_t ea) { ea &= ~31u; for (int i = 0; i < 32; i += 4) wr32(ea + i, 0); }
+static inline void ppc_dcbz(uint32_t ea) { ea &= ~31u; for (int i = 0; i < 32; i += 4) st32(ea + i, 0); }
 
 /* ---- floating point ---- */
 static inline double round25(double d) {

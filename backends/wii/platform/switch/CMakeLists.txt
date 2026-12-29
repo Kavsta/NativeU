@@ -29,6 +29,33 @@ set(TITLE_INTERFACE "-DTITLE_INTERFACE=0x${_sha16}ull")
 # As build_file.py's FLAGS: the PowerPC's arithmetic, not C's undefined behaviour.
 set(WII_FLAGS -w -fno-strict-aliasing -fwrapv -fsigned-char -ffp-contract=off -ffunction-sections -fdata-sections)
 
+# ---- code-generation options for speed (kirbycputune; all off by default: an off build is the old one) ----
+# NX_WII_HIDDEN: hidden visibility for every declaration (include/nx_hidden.h): no GOT loads, no interposition.
+option(NX_WII_HIDDEN "hidden visibility in the runtime and the title (no GOT loads of extern symbols)" OFF)
+# NX_WII_BASE_REG: SWHD's code reads the guest window's address from x28 (recomp/runtime/swhd/swhd_basereg.h);
+# every file -ffixed-x28. For code from SWHD's translator (swhd_wii.py); emit.py's code is unchanged.
+option(NX_WII_BASE_REG "SWHD code: the guest window's address in x28 (-ffixed-x28 everywhere)" OFF)
+# NX_WII_SWHD_MEM_INLINE: SWHD's guest-memory accessors always inline (swhd_ppc.h), the hardware path a call.
+option(NX_WII_SWHD_MEM_INLINE "SWHD code: guest memory accessors always inline" OFF)
+# NX_WII_SWHD_FIND_CACHE: an indirect call / jump whose site cache misses looks in a table by address first.
+# NX_WII_SWHD_WB_SAVED: registers SWHD's code holds in locals are stored before each call (not read again after):
+# guest memory and the register file as emit.py's code leaves them (swhd_ppc.h PPC_WB_SAVED).
+option(NX_WII_SWHD_WB_SAVED "SWHD code: write registers held in locals back before calls" OFF)
+option(NX_WII_SWHD_FIND_CACHE "SWHD code: a lookup table in front of the function search on site-cache misses" OFF)
+# NX_WII_HOT_ORDER=<file>: ld --section-ordering-file (hot functions together, first in .text: tools/wii_hot_order.py
+# writes it from a sampler profile); NX_WII_HOT_ALIGN=64 aligns the title's functions (-falign-functions).
+set(NX_WII_HOT_ORDER "" CACHE FILEPATH "a section ordering file for the link (tools/wii_hot_order.py)")
+set(NX_WII_HOT_ALIGN "" CACHE STRING "function alignment for the title's code, e.g. 64")
+set(NX_WII_SPEED_FLAGS)
+if(NX_WII_HIDDEN)
+    list(APPEND NX_WII_SPEED_FLAGS -fvisibility=hidden "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/include/nx_hidden.h")
+endif()
+if(NX_WII_BASE_REG)
+    list(APPEND NX_WII_SPEED_FLAGS -ffixed-x28)
+endif()
+message(STATUS "switch: speed options hidden=${NX_WII_HIDDEN} base_reg=${NX_WII_BASE_REG} mem_inline=${NX_WII_SWHD_MEM_INLINE} "
+               "find_cache=${NX_WII_SWHD_FIND_CACHE} wb_saved=${NX_WII_SWHD_WB_SAVED} hot_order=${NX_WII_HOT_ORDER} hot_align=${NX_WII_HOT_ALIGN}")
+
 # ---- the runtime ----
 file(GLOB RUNTIME_SOURCES ${R}/*.c)
 set(LEFT_OUT audio_output_linux.c audio_output_mac.c audio_output_win.c remote_link_mac.c remote_link_linux.c
@@ -58,7 +85,7 @@ add_library(wii_runtime_nx STATIC ${RUNTIME_SOURCES} ${DATA_SOURCES}
 target_include_directories(wii_runtime_nx BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # -DNX_WII_OPT="-O3;-mcpu=cortex-a57" for the runtime and the title alike.
 set(NX_WII_OPT "-O2" CACHE STRING "optimisation flags for the runtime and the title")
-target_compile_options(wii_runtime_nx PRIVATE ${WII_FLAGS} ${NX_WII_OPT})
+target_compile_options(wii_runtime_nx PRIVATE ${NX_WII_SPEED_FLAGS} ${WII_FLAGS} ${NX_WII_OPT})
 # Saves are written to a temporary file then renamed over the old one: see include/nx_rename.h.
 target_compile_options(wii_runtime_nx PRIVATE -include ${CMAKE_CURRENT_SOURCE_DIR}/include/nx_rename.h)
 target_compile_definitions(wii_runtime_nx PRIVATE GX_WITH_DEKO GX_WITH_NX)
@@ -110,7 +137,22 @@ if(NX_WII_GENERATED)
     message(STATUS "switch: ${_n} translated files from ${NX_WII_GENERATED}")
     add_library(wii_title_nx OBJECT ${TITLE_SOURCES})
     target_include_directories(wii_title_nx BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_compile_options(wii_title_nx PRIVATE ${WII_FLAGS} ${NX_WII_OPT})
+    target_compile_options(wii_title_nx PRIVATE ${NX_WII_SPEED_FLAGS} ${WII_FLAGS} ${NX_WII_OPT})
+    if(NX_WII_BASE_REG)
+        target_compile_options(wii_title_nx PRIVATE "SHELL:-include ${R}/swhd/swhd_basereg.h")
+    endif()
+    if(NX_WII_SWHD_MEM_INLINE)
+        target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_MEM_INLINE)
+    endif()
+    if(NX_WII_SWHD_FIND_CACHE)
+        target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_FIND_CACHE)
+    endif()
+    if(NX_WII_SWHD_WB_SAVED)
+        target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_WB_SAVED)
+    endif()
+    if(NX_WII_HOT_ALIGN)
+        target_compile_options(wii_title_nx PRIVATE -falign-functions=${NX_WII_HOT_ALIGN})
+    endif()
     target_compile_definitions(wii_title_nx PRIVATE ${_ti})
     if(NX_WII_PIPE_INLINE)
         target_compile_definitions(wii_title_nx PRIVATE WII_RECOMP_PIPE_INLINE)
@@ -132,6 +174,10 @@ target_link_libraries(${NX_WII_NAME} PRIVATE -Wl,--whole-archive wii_runtime_nx 
 target_link_options(${NX_WII_NAME} PRIVATE -Wl,--gc-sections -Wl,-Map,${NX_WII_NAME}.map)
 # Unattended runs (src/nx_remote.h): every exit() / return from main and abort() go through the remote exit.
 target_link_options(${NX_WII_NAME} PRIVATE -Wl,--wrap=__libnx_exit -Wl,--wrap=abort -Wl,--wrap=diagAbortWithResult)
+if(NX_WII_HOT_ORDER)
+    target_link_options(${NX_WII_NAME} PRIVATE -Wl,--section-ordering-file,${NX_WII_HOT_ORDER})
+    set_property(TARGET ${NX_WII_NAME} APPEND PROPERTY LINK_DEPENDS ${NX_WII_HOT_ORDER})
+endif()
 # A title's controller preset (controllers.h), built in: -DNX_WII_CONTROLLERS_PRESET=<configs/<title>/controllers.ini>.
 set(NX_WII_CONTROLLERS_PRESET "" CACHE FILEPATH "the title's controller preset, read before controllers.ini")
 if(NX_WII_CONTROLLERS_PRESET)
