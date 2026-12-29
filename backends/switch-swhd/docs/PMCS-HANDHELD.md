@@ -23,6 +23,7 @@ shot still exceed the 33.33 ms budget. Both profiles are opt-in test configurati
    ```sh
    python3 tools/swhdbase/pmcs_lz_hooks.py build/gen/code_028.c
    python3 tools/swhdbase/pmcs_movie_hooks.py build/gen/code_009.c
+   python3 tools/swhdbase/pmcs_movie_drain.py build/gen/code_036.c
    ```
 
 3. Choose a [profile](../tools/swhdbase/pmcs-handheld/), copy it to a separate
@@ -46,6 +47,11 @@ shot still exceed the 33.33 ms budget. Both profiles are opt-in test configurati
   `handheld.env.example` sets the phase filter at detail 90. The heavy samples
   rendered at 960 × 540 and output at 1280 × 720.
 - `native720.env.example` locks the scale to 1.0 and bypasses reconstruction.
+  `WWHD_DK_UF_CACHE=1` keeps the existing uniform cache and allocates a fresh
+  slice when a shader’s values change. This keeps earlier draws’ values intact.
+  Existing native 720p installations can add this line to their own `env.txt`
+  and restart. Check for `ufBlock mode 1` in the log. The shader pack and
+  executable can stay in place. The dynamic preset is unchanged.
   `YEXP_Z24` uses the native depth/stencil layout for guest D24S8.
   `YEXP_FEEDBACK_REUSE` reuses a compatible same-frame snapshot only when the
   source and destination versions, dimensions, format and bindings permit it.
@@ -71,24 +77,57 @@ Use a matching host `dksh_cache`, the target NRO and strict multiply mode `off`.
 The host extractor requires clang++ with C++20, zlib and NativeU's runtime sources,
 shader-list tools and EU .nwsg/.nwpl files. Keep the base pack intact.
 
-The measured P profile also needs an **independent lighting pack**. For the
-matching 1,836-record corpus, use the original WGS1 from the backend's
-`dksh_cache translate` step, with the same compiler and settings. The generic
-converter discards its intermediate WGS1. Retain the matching private translation
-separately if reproducing P.
+### Optional lighting and camera packs
+
+For the earlier three-program lighting comparison, add `--variant lighting` to
+the first-visit command. For the latest seven-program camera test use
+`--variant camera` instead. Each command expects a new private directory.
+Point `YEXP_DKSH_PACK` at the resulting `lighting.bin` or `camera.bin`. Keep
+`shadercache_dksh.bin` alongside it as the unmodified control. All three
+packs share lookup keys. Keep each test's writable cache separate.
+
+The tool consumes translated sources in a temporary directory. It verifies source
+digests, recompiles the originals and checks their records against the baseline.
+It preserves the original binding layout and package trailer. The camera variant
+checks the branch structure of four world programs and three additional pixel
+programs, then rewrites the shadow filter and selected material calculations.
+The test corpus included 32,930 predicate combinations. A CPU comparison of
+350,000 shadow cases matched sample positions, selection and results bit for bit.
+
+Both variants require the matching 1,836-record EU corpus. The camera tool also
+requires the exact tested output hash. A different set of recorded states,
+compiler, program order or build stamp can trigger a rejection. In that case,
+omit the variant and use the baseline. Keep Python assertions enabled.
+
+If a matching WGS1 translation is already available, the standalone alternative is
 
 ```sh
-python3 "$T/port_lighting.py" --compiler "$DKSH_CACHE" --wgs "$WGS1" \
+python3 "$T/port_lighting.py" --profile camera --compiler "$DKSH_CACHE" --wgs "$WGS1" \
   --pack "$NEW_PRIVATE_DIR/shadercache_dksh.bin" --out "$NEW_PRIVATE_PACK"
 ```
 
-The tool verifies three source digests, checks 32 predicate combinations per
-program, reconstructs the branch scopes, reuses the cubemap direction and simplifies
-finite depth comparisons. It checks the unmodified compiler records against the
-reference and preserves bindings, keys and the pack trailer. Only the three
-validated records may change. All other 1,833 records stay identical. Do not use
-Python's optimised mode or relax the checks for another corpus. Keep this pack
-separate because it intentionally shares the baseline lookup keys.
+## Check dialogue and character rendering
+
+Use the native profile above for this check. Keep the same private EU pack,
+movie, input and resolution when comparing uniform modes. On a separate test
+route add one `shot port+N` per line for N = 835–837, 1421–1423, 1425–1427,
+2180, 2240 and 2360. Keep the existing +2300 shot. Match each saved image to
+its presentation in `pmcs-frames.csv` and the movie drain marker in the log.
+For this run, each image arrived one presentation after the requested swap.
+Exclude the additional capture run from timing comparisons.
+
+- Check that the scenery behind the paper panel stays steady when Peach appears
+  and as the text progresses. A replay with the seven-program test pack and
+  draw tracing showed seven bright images in 28 with in-place updates. The same
+  post-processing draw sequence with mode 1 showed none. On a longer replay,
+  two single-frame flashes in 225 consecutive triplets fell to zero.
+- In the fixed camera after the cut, inspect Mario's cap, face and overalls for
+  vertical white streaks. At +2301 the affected hardware image had only one
+  red pixel and 2,310 near-white pixels inside x = 572–614 and y = 351–450.
+  The first mode 1 hardware check had 932 red and 383 near-white pixels.
+  The count uses R > 150, G < 100, B < 110 and all channels > 225 respectively.
+  Use this only on the matching pose. A clean mode 2 control also exists, so
+  the cause of the intermittent character defect remains unconfirmed.
 
 ## Physical results
 
@@ -97,6 +136,7 @@ includes the opening movie with sound. FPS uses presentation timestamp differenc
 from `pmcs-frames.csv` aligned to the movie drain marker. Dialogue starts at +1640
 for 620 intervals and movement at +4090 for 1,800 intervals. Screenshots fall outside
 these windows. One full pass per configuration, with a short diagnostic repeat of P.
+The timing table predates the native preset's change to uniform mode 1.
 
 | Configuration | Arrival FPS | Dialogue FPS | Movement FPS | Dialogue p95 | Movement p95 |
 |---|---:|---:|---:|---:|---:|
@@ -117,7 +157,28 @@ fell from 301.37 to 41.27 ms. The maximum across the first 220 post-drain interv
 was still 60.71 ms. Both M runs decoded 2,500 pictures without reported decoder
 errors. Presentation counts alone cannot establish that each picture was unique.
 
+### Camera pack and uniform fix
+
+The camera pack raised the average from 24.62 to 28.19 FPS in the 35 intervals
+before the camera change on the short comparison route. Reversing the run order
+gave 24.63 and 28.23 FPS. An earlier full route with this pack reached 29.84 FPS
+during dialogue and 30.00 FPS during movement.
+
+With the new uniform setting, the matched short route averaged 29.82 FPS in
+dialogue, 28.21 FPS before the cut and 27.92 FPS over the next 14 intervals.
+The worst dialogue frame took 43.14 ms. This run omitted the extra diagnostic
+captures and ended before the movement test. The short route used 2,410
+post-movie swaps and sampled GPU groups every 30 frames.
+
+Both new hardware runs showed normal character colours, including the same
+pose where white streaks previously appeared. The diagnostic triplets showed
+no whole-scene flash. Each run decoded 2,500 movie frames with no reported
+errors. The movie progress counter paused once per run for 167 and 133 ms,
+respectively, even though presentation continued at 30 FPS on average.
+
 ## Outstanding issues and checks
+
+The following measurements use the earlier three-program lighting pack.
 
 | Window relative to the draw-count jump | P | Q diagnostic repeat |
 |---|---:|---:|
@@ -133,11 +194,12 @@ and a depth-effects group 2.27 ms. The introduction overlay coincides with the
 slowdown. The data do not establish that it is safe to skip work underneath it.
 Keep full depth, shadows and GamePad output when checking any future change.
 
-Ryujinx can stall on a black three-draw screen after decoding all 2,500 pictures.
-Require visible 3D and normal return in addition to the decoder count. A subsequent
-seven-shader trial stopped before 3D and is excluded. Its cause is unresolved.
+An earlier run stalled on a black three-draw screen after decoding all 2,500
+pictures. The final audio flush could reuse an occupied PCM slot. The guarded
+movie-drain hook now waits on the guest's normal path. Require visible 3D and
+normal return in addition to the decoder count.
 
-Run `python3 -B -m unittest test_mac_to_dksh` from the handheld tools folder.
+Run `python3 -B -m unittest test_mac_to_dksh test_profiles` from the handheld tools folder.
 Host C++ checks cover DSP, movie callbacks, texture components, depth and feedback,
 worker ownership and LZ11. Use C++20 with assertions enabled and include the
 runtime deko and title_pmcs headers. The component and LZ checks also use NativeU
