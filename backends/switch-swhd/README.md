@@ -12,7 +12,7 @@ Run one of these commands from the NativeU root with Python 3.11 or newer and Gi
 python3 backends/switch-pmcs/prepare.py --title yoshi "$HOME/nativeu-yoshi-source"
 ```
 
-Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `58a9afe83e7ba9fb3b9762e755900c2edda6e9e2` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
+Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `f2a9bb0e740e38b5c383a0bff80ed9cd1eed7e78` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
 
 ### Paper Mario: Color Splash EU
 
@@ -20,7 +20,7 @@ Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the asse
 python3 backends/switch-pmcs/prepare.py --title pmcs "$HOME/nativeu-pmcs-source"
 ```
 
-Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `58a9afe83e7ba9fb3b9762e755900c2edda6e9e2`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
+Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `f2a9bb0e740e38b5c383a0bff80ed9cd1eed7e78`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
 
 Use different directories for each title's generated code, CMake output, shaders, saves and SD files. Keep dumps, credentials, converted content and built NROs private. The source directories in NativeU contain the changes relative to the base. Build from the assembled directory.
 
