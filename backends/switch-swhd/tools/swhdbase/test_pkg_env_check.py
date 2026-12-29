@@ -102,9 +102,11 @@ class EnvCheckTest(unittest.TestCase):
         import re
         with open(os.path.join(HERE, "..", "..", "runtime", "src", "yexp", "yexp_word_defaults.h")) as f:
             h = f.read()
-        table = h[h.index("kYoshiP6[]"):]
-        table = table[:table.index("};")]
-        self.assertEqual(re.findall(r'\{"(\w+)", "([^"]*)"\}', table), c.P6_DEFAULTS)
+        rows = []
+        for name in ("kYoshiP6[]", "kYoshiP6Core3[]"):
+            table = h[h.index(name):]
+            rows += re.findall(r'\{"(\w+)", "([^"]*)"\}', table[:table.index("};")])
+        self.assertEqual(rows, c.P6_DEFAULTS)
 
     def test_p6_unset_aot_counts_as_on(self):
         base = {"YEXP_REMOTE_FRESH": "1", "YEXP_STRICT_MUL": "vs"}

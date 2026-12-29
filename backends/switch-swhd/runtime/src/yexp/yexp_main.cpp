@@ -160,11 +160,14 @@ __attribute__((constructor(101))) static void read_env_txt() {
     const auto env_set = [](const char* k, const char* v) { setenv(k, v, 1); };
     const auto log_default = [&words](const char* k, const char* v) { words += std::string("[env] default ") + k + "=" + v + "\n"; };
 #ifdef YEXP_TITLE_YOSHI
-    // (base/p6) package 6: the measured best words first (yexp_word_defaults.h; =0 in the env turns each off), so a key
-    // also in kDefaults (WWHD_DYNAMIC_RES) takes the Yoshi value
-    yexpwords::apply(yexpwords::kYoshiP6, std::size(yexpwords::kYoshiP6), env_get, env_set, log_default);
+    constexpr bool yoshi = true;
+#else
+    constexpr bool yoshi = false;
 #endif
-    yexpwords::apply(kDefaults, std::size(kDefaults), env_get, env_set, log_default);
+    // (base/p6) package 6: the measured best words first (yexp_word_defaults.h; =0 in the env turns each off), the async
+    // copy pair only when core 3 is usable (cores::allowed() reads the mask + YEXP_CORE3, now set), then kDefaults
+    yexpwords::apply_boot(yoshi, kDefaults, env_get, env_set, log_default, [] { return cores::allowed(); });
+    if (yoshi) words += std::string("[env] ") + yexpwords::kMarker + (cores::allowed() ? " (core 3 usable)" : " (no core 3: async copy not defaulted)") + "\n";
     env_lines() = std::string("[env] --overlay ") + (overlay ? overlay : "(not given)") + " -> " + path + ": " +
                   (f ? "read OK" : "CANNOT BE READ") + ", " + std::to_string(count) + " words; game dir in effect " +
                   getenv("YEXP_GAME_DIR") + "\n" + words;

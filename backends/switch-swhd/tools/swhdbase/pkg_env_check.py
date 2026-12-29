@@ -57,10 +57,11 @@ def package_aot_kernels(pkg_dir):
         return None
 
 
-# (base/p6) yexp_word_defaults.h kYoshiP6, in its order (test_pkg_env_check.py compares the two)
+# (base/p6) yexp_word_defaults.h kYoshiP6 + kYoshiP6Core3 (the latter only on a launch with core 3 usable), in their
+# order (test_pkg_env_check.py compares them with the header)
 P6_DEFAULTS = [("YEXP_RDV_FAST", "1"), ("YEXP_MP_QUIET", "1"), ("YEXP_SO_AOT", "1"), ("WWHD_DYNAMIC_RES", "0.6"),
-               ("YEXP_DYNRES_STEADY", "1"), ("YEXP_CORE3", "1"), ("WWHD_DK_ASYNC_COPY", "1"),
-               ("WWHD_DK_ASYNC_COPY_CORE", "3"), ("YEXP_TEX_FIRST_N", "256")]
+               ("YEXP_DYNRES_STEADY", "1"), ("YEXP_CORE3", "1"), ("YEXP_TEX_FIRST_N", "256"),
+               ("WWHD_DK_ASYNC_COPY", "1"), ("WWHD_DK_ASYNC_COPY_CORE", "3")]
 
 
 def package_defaults(pkg_dir):

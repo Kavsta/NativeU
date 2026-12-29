@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-TBD-by-USER
 // (base/p6) licence TBD by USER.
 //
-// Package 6: the Yoshi build's best measured words are its built-in defaults, so a plain env gets the best config.
+// Package 6: the Yoshi build's best measured words are its built-in defaults, so a plain env gets (nearly) the best config.
 // Source: HW queue q-p5 arm 09-best on package 5 (aa47f7c, 1-1, 2026-12-29): 58.35 fps, p50 16.67 ms, picture OK,
-// 0 live compiles (so-off 45.0, SO_AOT=1 alone 50.6). yexp_main.cpp sets each word here that nothing else set (env file,
-// --set=) BEFORE its common defaults table, so a key in both takes this value (WWHD_DYNAMIC_RES: 0 there, 0.6 here).
+// 0 live compiles (so-off 45.0, SO_AOT=1 alone 50.6). 09-best ALSO had YEXP_SO_REUSE=1, which is not a default here, so
+// this exact default set is first measured by q-p6 (02-04 plain, 05 = + SO_REUSE). yexp_main.cpp calls apply_boot()
+// after the env file and --set=: the Yoshi table, then the core-3 table, then the common table, each only for unset
+// words, so a key in two tables takes the earlier one's value (WWHD_DYNAMIC_RES: 0.6 here, 0 in the common table).
 // Every word still turns off with =0 in the env (the readers below; tools/swhdbase/test_word_defaults.cpp checks each).
 // Left out on purpose:
 //   YEXP_SO_REUSE  never measured alone on HW; neutral on package 4 (q-cpu "so" arms) -> stays off unless set
 //   YEXP_DYNRES_STEADY only together with its floor WWHD_DYNAMIC_RES=0.6 (the 09-best pair)
-// Note for launches without host core 3 (a plain hbmenu launch): YEXP_CORE3=1 is then a no-op and
-// WWHD_DK_ASYNC_COPY_CORE=3 clamps to core 2 (beside the render thread); there WWHD_DK_ASYNC_COPY=0 is the old behaviour.
+// The async copy pair (kYoshiP6Core3) is a default only when core 3 is usable after the words above (the launch gives
+// core 3 AND YEXP_CORE3 is on): without it (a plain hbmenu launch, or YEXP_CORE3=0) a copy thread would land on core 2
+// beside the render thread at the same priority, where it gained nothing before; then the copy stays off unless asked.
 // The nxremote / forwarder launches (mask 0xf) are where 09-best was measured.
 // Pure logic (no libnx), so the host test can include it.
 #pragma once
@@ -33,11 +36,17 @@ inline constexpr Default kYoshiP6[] = {
     {"YEXP_SO_AOT", "1"},              // compiled-ahead stream-out kernels (the package must link them: so_aot_kernels)
     {"WWHD_DYNAMIC_RES", "0.6"},       // dynamic resolution on, floor 0.6
     {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)
-    {"YEXP_CORE3", "1"},               // game threads may use host core 3 when the launch gives it
-    {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
-    {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
+    {"YEXP_CORE3", "1"},               // this build may place threads on host core 3 when the launch gives it (game
+                                       // threads stay on 0-2: WWHD_CORE3 / WWHD_GUEST_CORE3 are 0; the copy thread goes there)
     {"YEXP_TEX_FIRST_N", "256"},       // full texture hash every 256 frames for never-changed small textures
 };
+// only when core 3 is usable (above)
+inline constexpr Default kYoshiP6Core3[] = {
+    {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
+    {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
+};
+// the boot log names it, and pack_b1_remote.sh finds it in the ELF (word_defaults=p6 in PACKAGE.txt)
+inline constexpr const char kMarker[] = "word defaults p6";
 
 // Sets every key of the table that get(key) reports unset (nullptr); get/set are the environment's (or a test map's).
 // Returns how many it set; on_set(key, value) for the boot log.
@@ -51,6 +60,18 @@ inline int apply(const Default* table, size_t n, Get get, Set set, OnSet on_set)
             k++;
         }
     return k;
+}
+
+// The boot order (yexp_main.cpp; the test runs the same function): Yoshi words, then the core-3 pair if
+// core3_usable() (called after the Yoshi words are in, so it sees YEXP_CORE3), then the title-independent table.
+template <size_t N, class Get, class Set, class OnSet, class Core3>
+inline int apply_boot(bool yoshi, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
+    int k = 0;
+    if (yoshi) {
+        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);
+        if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
+    }
+    return k + apply(common, N, get, set, on_set);
 }
 
 // ---- the readers' rules (the consumers call these, so the test checks what the build does)

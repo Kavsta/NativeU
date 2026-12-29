@@ -26,7 +26,7 @@ killed=0; total=0
 while IFS='|' read -r name old new; do
   [ -z "$name" ] && continue
   total=$((total + 1)); mkdir -p "$tmp/m"
-  python3 -c 'import sys; s=open(sys.argv[1]).read(); assert s.count(sys.argv[2])==1, "STALE"; open(sys.argv[3],"w").write(s.replace(sys.argv[2], sys.argv[4]))' "$src" "$old" "$tmp/m/yexp_word_defaults.h" "$new" || { echo "STALE $name"; continue; }
+  python3 -c 'import sys; a=[x.replace("\\n", "\n") for x in sys.argv]; s=open(a[1]).read(); assert s.count(a[2])==1, "STALE"; open(a[3],"w").write(s.replace(a[2], a[4]))' "$src" "$old" "$tmp/m/yexp_word_defaults.h" "$new" || { echo "STALE $name"; continue; }
   if build "$tmp/m" "$tmp/mt" 2>/dev/null && "$tmp/mt" >/dev/null 2>&1; then echo "SURVIVED $name"; else killed=$((killed + 1)); fi
 done <<'M'
 rdv off|{"YEXP_RDV_FAST", "1"},|{"YEXP_RDV_FAST", "0"},
@@ -36,7 +36,7 @@ dynres floor 0.75|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "1"},
 dynres off|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "0"},
 steady row gone|    {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)|
 core3 yes|{"YEXP_CORE3", "1"},|{"YEXP_CORE3", "yes"},
-async copy off|{"WWHD_DK_ASYNC_COPY", "1"},|{"WWHD_DK_ASYNC_COPY", "0"},
+async copy off|{"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread|{"WWHD_DK_ASYNC_COPY", "0"},       // the copy thread
 async core 2|{"WWHD_DK_ASYNC_COPY_CORE", "3"},|{"WWHD_DK_ASYNC_COPY_CORE", "2"},
 tex 128|{"YEXP_TEX_FIRST_N", "256"},|{"YEXP_TEX_FIRST_N", "128"},
 reuse added|    {"YEXP_TEX_FIRST_N", "256"},|    {"YEXP_TEX_FIRST_N", "256"}, {"YEXP_SO_REUSE", "1"},
@@ -52,5 +52,13 @@ async value ignored|return e && *e ? atoi(e) != 0 : fallback;|return e && *e ? t
 async core no clamp|std::clamp(atoi(e), 0, coreAllowed ? 3 : 2)|std::clamp(atoi(e), 0, 3)
 async core unset 3|: core3InUse ? 3 : 0;|: 3;
 async core empty as value|return e && *e ? std::clamp|return e ? std::clamp
+core3 gate ignored|        if (core3_usable()) k += apply(kYoshiP6Core3|        if (true) k += apply(kYoshiP6Core3
+core3 pair never|        if (core3_usable()) k += apply(kYoshiP6Core3|        if (false) k += apply(kYoshiP6Core3
+common before yoshi|    if (yoshi) {\n        k += apply(kYoshiP6,|    k += apply(common, N, get, set, on_set);\n    if (yoshi) {\n        k += apply(kYoshiP6,
+yoshi ignored|    if (yoshi) {\n        k += apply(kYoshiP6,|    if (true) {\n        k += apply(kYoshiP6,
+common skipped|    return k + apply(common, N, get, set, on_set);|    return k;
+core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        if (c3)
+marker|"word defaults p6"|"word defaults"
+async pair into main table|    {"YEXP_TEX_FIRST_N", "256"},       // full|    {"WWHD_DK_ASYNC_COPY", "1"}, {"YEXP_TEX_FIRST_N", "256"},       // full
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]
