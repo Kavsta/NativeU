@@ -28,6 +28,14 @@ NAMED = [
     ("    pthread_join(worker.thread, 0);", "", "stop doesn't join"),
     ("    worker.wanted = 0;  // Later lists", "    // Later lists", "stop leaves lists to a gone worker"),
     ("    worker.stop = 1;\n", "", "stop never asked"),
+    ("  if (atomic_load_explicit(&worker.running, memory_order_relaxed)) worker.outputs++;  // Only the worker runs lists then.\n  else dsp_push",
+     "  dsp_push", "the worker sends the output's mail itself"),
+    ("  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);\n", "", "the output's mail never sent"),
+    ("  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);\n  dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);",
+     "  dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);\n  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);",
+     "the yield ahead of the output's mail"),
+    ("  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);\n  mail_state = WAIT_NEXT_TASK;\n}\n\n// The exit",
+     "  mail_state = WAIT_NEXT_TASK;\n}\n\n// The exit", "a reset keeps the output's mail for the next start"),
 ]
 
 
@@ -55,12 +63,26 @@ def outcome(text, folder):
         (root / "recomp/runtime/ax.c").write_text(text)
     (root / "test/c").mkdir(parents=True)
     shutil.copy(HERE / "harness.h", root / "test/harness.h")
-    shutil.copy(HERE / "c/test_ax.c", root / "test/c/test_ax.c")
+    for name in ("test_ax.c", "test_mix_interrupts.c"):
+        shutil.copy(HERE / "c" / name, root / "test/c" / name)
     program = root / "program"
     built = subprocess.run(["clang", str(root / "test/c/test_ax.c"), str(root / "recomp/runtime/dsp_accelerator.c"), *FLAGS,
                             f"-I{root / 'recomp/runtime'}", f"-I{root / 'test'}", "-o", str(program)], capture_output=True, text=True)
     if built.returncode:
         return None
+    interrupts = root / "interrupts"  # With the real hardware.c, ios.c and dsp.c: mails and interrupts, in order.
+    built = subprocess.run(["clang", str(root / "test/c/test_mix_interrupts.c"),
+                            *(str(root / "recomp/runtime" / name) for name in ("ios.c", "dsp.c", "ax.c", "gx_zones.c", "dsp_accelerator.c")),
+                            *FLAGS, f"-I{root / 'recomp/runtime'}", f"-I{root / 'test'}", "-o", str(interrupts)], capture_output=True, text=True)
+    if built.returncode:
+        return None
+    for word in ("0", "1"):
+        try:
+            run = subprocess.run([str(interrupts)], capture_output=True, text=True, timeout=20, env=dict(os.environ, WII_RECOMP_MIX_WORKER=word))
+        except subprocess.TimeoutExpired:
+            return None
+        if run.returncode or not run.stdout.endswith("ok\n"):
+            return None
     env = dict(os.environ, WII_RECOMP_MIX_WORKER="1")
     out = []
     for arguments, extra in (([], {}), (["random", "60"], {}), (["random", "60"], {"TEST_AX_STOP_AFTER": "50"}),

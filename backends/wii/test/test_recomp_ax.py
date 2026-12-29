@@ -87,6 +87,33 @@ class AxPrograms(unittest.TestCase):
             result = self.run_program(program, "random", "40", worker=True, timeout=300)
             self.assertNotIn("ThreadSanitizer", result.stderr)
 
+    def mix_interrupts(self, folder, *flags):
+        program = Path(folder) / "interrupts"
+        sources = [RUNTIME / name for name in ("ios.c", "dsp.c", "ax.c", "gx_zones.c", "dsp_accelerator.c")]
+        subprocess.run(["clang", str(HERE / "c/test_mix_interrupts.c"), *map(str, sources), *FLAGS, *flags,
+                        "-o", str(program)], check=True, capture_output=True, text=True)
+        return program
+
+    def test_only_the_games_thread_sends_the_workers_mail_and_interrupts(self):
+        """The real hardware.c, ios.c, dsp.c: the worker's mails wait for the game's thread, and no interrupt is lost
+        (an IPC reply's, lost, ends every IOS request, the Bluetooth reads too)."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = self.mix_interrupts(folder)
+            for worker in (False, True):
+                with self.subTest(worker=worker):
+                    self.run_program(program, worker=worker)
+                    self.assertIn("never lost", self.run_program(program, "stress", "20000", worker=worker).stdout)
+
+    @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "TSan on macOS or Linux")
+    def test_the_workers_mail_and_interrupts_under_thread_sanitizer(self):
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                program = self.mix_interrupts(folder, "-fsanitize=thread", "-g")
+            except subprocess.CalledProcessError as error:
+                self.skipTest("no thread sanitizer: " + error.stderr[-300:])
+            result = self.run_program(program, "stress", "2000", worker=True, timeout=300)
+            self.assertNotIn("ThreadSanitizer", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

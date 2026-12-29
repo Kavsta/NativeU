@@ -642,6 +642,7 @@ static void wii_upload_aux_mix_lrsc(int aux, const uint32_t *addresses, uint16_t
   }
 }
 
+static void output_done(void);
 static void wii_output(uint32_t lr_address, uint32_t surround_address, uint16_t volume, int upload_aux_c) {
   uint16_t ramp[96];
   volume_ramp(ramp, ax.last_main_volume, volume, 96);
@@ -656,7 +657,7 @@ static void wii_output(uint32_t lr_address, uint32_t surround_address, uint16_t 
     wr16(lr_address + i * 4, (uint16_t)ax.main_right[i]);
     wr16(lr_address + i * 4 + 2, (uint16_t)ax.main_left[i]);
   }
-  dsp_push_mail(DSP_MAIL_SYNC, 1, 0);
+  output_done();
 }
 
 // The four Wii Remote speakers' 18 samples each, for the game to send them.
@@ -766,9 +767,10 @@ static int mail_state;
 
 // WII_RECOMP_MIX_WORKER=1 (the Switch: NX_WII_MIX_WORKER=1): the list runs on a thread of its own (the Switch
 // places it through ax_worker_placed, set before the game starts: NX_WII_MIX_CORE), not on the game's thread inside its mail write. The
-// game's thread copies the list and hands it over; the yield mail is sent once the worker is done, from the
+// game's thread copies the list and hands it over; its mails are sent once the worker is done, from the
 // next mailbox read or update check (collect), so to the game the processor only takes longer, as the real
-// one does. Every mail the game writes meanwhile, and a restart, wait for the worker first. The list's run
+// one does. The worker itself sends no mail and raises no interrupt (output_done). Every mail the game writes
+// meanwhile, and a restart, wait for the worker first. The list's run
 // is the same code on the same memory: its writes are the same bytes when the game leaves that memory alone
 // until the yield (test_recomp_ax.py, worker on and off). In a real run the game's thread runs meanwhile, as it
 // does beside a real DSP: anything it writes to a voice block, or reads of the output, before the yield can see
@@ -784,9 +786,19 @@ static struct {
   pthread_cond_t wake;
   int started, job, stop;     // job: a list handed over; stop: ax_worker_stop; both under lock.
   _Atomic int running;        // Handed over and not yet done.
+  int outputs;                // Output commands the list ran, each owed a mail: the worker's until running is 0.
   _Atomic int placed;         // The worker is on its own core (ax_worker_placed done).
   _Atomic uint64_t lists, waits;
 } worker = {.wanted = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
+
+// The output command's mail. The worker only counts it, and the game's thread sends it with the yield (collect):
+// the mail queue, the audio processor's control register and the interrupt causes (hardware.c) are plain variables
+// of the game's thread. Sent from the worker, its interrupt could undo a change the game's thread was making to
+// them: an IPC reply's interrupt lost so ends every IOS request, the Bluetooth reads too (test_mix_interrupts.c).
+static void output_done(void) {
+  if (atomic_load_explicit(&worker.running, memory_order_relaxed)) worker.outputs++;  // Only the worker runs lists then.
+  else dsp_push_mail(DSP_MAIL_SYNC, 1, 0);
+}
 
 static void run_list_now(void) {
   if (ax.wii) wii_run_list();
@@ -844,7 +856,7 @@ static int mix_worker_on(void) {
   return worker.wanted;
 }
 
-// The game's thread: the worker's yield, once it is done (wait: until it is).
+// The game's thread: the worker's mails, the output's and the yield, once it is done (wait: until it is).
 static void mix_collect_now(int wait) {
   if (mail_state != MIXING) return;
   if (atomic_load_explicit(&worker.running, memory_order_acquire)) {
@@ -852,6 +864,7 @@ static void mix_collect_now(int wait) {
     atomic_fetch_add_explicit(&worker.waits, 1, memory_order_relaxed);
     mix_wait_done();
   }
+  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);
   dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);
   mail_state = WAIT_NEXT_TASK;
 }
@@ -863,6 +876,8 @@ static int ax_busy(void) { return mail_state == MIXING; }
 static void ax_stop(void) {
   if (mail_state != MIXING) return;
   mix_wait_done();
+  // Its mails go with the program (dsp.c empties the queue next), but their interrupt flag stays, as without the worker.
+  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);
   mail_state = WAIT_NEXT_TASK;
 }
 
