@@ -195,7 +195,12 @@ void nx_exit_chords_init(NxChord chords[NX_EXIT_CHORDS]) {
   chords[1] = (NxChord){"L + R + Plus + Minus", NX_KEY_L | NX_KEY_R | NX_KEY_PLUS | NX_KEY_MINUS, 1000000000ull, 400000000ull, 0, 0, 0, 0};
 }
 
-int nx_exit_combo_held(uint64_t held) { return (held & (NX_KEY_PLUS | NX_KEY_UP)) == (NX_KEY_PLUS | NX_KEY_UP); }
+uint64_t nx_exit_hidden(uint64_t *hidden, uint64_t held) {
+  const uint64_t both = NX_KEY_PLUS | NX_KEY_UP;
+  if ((held & both) == both) *hidden = both;
+  *hidden &= held;
+  return *hidden;
+}
 
 uint64_t nx_exit_keys(uint64_t held, int script_plus, int script_up) {
   return held | (script_plus ? NX_KEY_PLUS : 0) | (script_up ? NX_KEY_UP : 0);

@@ -349,11 +349,12 @@ void nx_remote_thread_named(const char *name) {
 _Static_assert(NX_KEY_L == HidNpadButton_L && NX_KEY_R == HidNpadButton_R && NX_KEY_PLUS == HidNpadButton_Plus &&
                NX_KEY_MINUS == HidNpadButton_Minus && NX_KEY_UP == HidNpadButton_Up, "nx_remote.h's button bits are libnx's");
 
-int nx_remote_buttons(uint64_t held) {
+uint64_t nx_remote_buttons(uint64_t held) {
   static NxChord chords[NX_EXIT_CHORDS];
   static int ready;
+  static uint64_t hidden;
   if (!chord_on) return 0;
-  int swallow = nx_exit_combo_held(held);
+  uint64_t swallow = nx_exit_hidden(&hidden, held);
   if (atomic_load(&leaving)) return swallow;
   if (!ready) nx_exit_chords_init(chords), ready = 1;
   uint64_t now = armTicksToNs(armGetSystemTick());
@@ -412,7 +413,7 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
                  args.kit && (dry || nx_remote_loader_is_kit(envGetLoaderInfo(), envGetLoaderInfoSize())), (int)appletGetAppletType()};
   plan = nx_remote_decide(&in, &plan_why);
   const char *chord = getenv("NX_WII_EXIT_CHORD");
-  chord_on = chord ? strcmp(chord, "0") != 0 : remote;
+  chord_on = !chord || strcmp(chord, "0") != 0;  // The player's way out, agent or not.
   if (chord_on) nx_wii_log("[remote] to leave: hold Plus + D-pad Up for 2 s");
   const char *hang = getenv("NX_WII_GPU_HANG_S");
   gpu_hang_s = hang ? atof(hang) : remote ? 20 : 0;

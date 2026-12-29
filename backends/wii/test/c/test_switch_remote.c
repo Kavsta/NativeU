@@ -258,8 +258,12 @@ static void exit_combo(void) {
   CHECK(!*exits(c, NX_KEY_L | NX_KEY_R | NX_KEY_MINUS, 56 * s, 58 * s, &when));  // Three of the four.
   const uint64_t four = NX_KEY_L | NX_KEY_R | plus | NX_KEY_MINUS;
   CHECK(!strcmp(exits(c, four, 60 * s, 65 * s, &when), "L + R + Plus + Minus") && when == 61 * s);
-  CHECK(nx_exit_combo_held(plus | up) && nx_exit_combo_held(plus | up | NX_KEY_L));
-  CHECK(!nx_exit_combo_held(plus) && !nx_exit_combo_held(up) && !nx_exit_combo_held(0));
+  uint64_t hidden = 0;
+  CHECK(nx_exit_hidden(&hidden, plus) == 0 && nx_exit_hidden(&hidden, up) == 0);    // Alone: the game's.
+  CHECK(nx_exit_hidden(&hidden, plus | up | NX_KEY_L) == (plus | up));
+  CHECK(nx_exit_hidden(&hidden, plus) == plus);                                     // Up let go first: Plus stays hidden.
+  CHECK(nx_exit_hidden(&hidden, 0) == 0 && nx_exit_hidden(&hidden, plus) == 0);     // Pressed anew: the game's.
+  CHECK(nx_exit_hidden(&hidden, plus | up) && nx_exit_hidden(&hidden, up) == up);
   CHECK(nx_exit_keys(0, 1, 1) == (plus | up) && nx_exit_keys(0, 1, 0) == plus && nx_exit_keys(0, 0, 1) == up);
   CHECK(nx_exit_keys(NX_KEY_L, 0, 0) == NX_KEY_L);
 }
