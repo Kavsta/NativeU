@@ -2,6 +2,8 @@
 
 [Switch setup and dependencies](switch.md) · [EU profile](../configs/color-splash.toml) · [Mac results](games/color-splash.md)
 
+> **For the independent handheld build**, use the [Switch backend guide](../backends/switch-pmcs/). The [Port Prisma benchmark](../backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results) includes 1,800 movement intervals and 620 dialogue intervals. Those results belong to the independent backend. The WiFi-EU-02 and Stage 66 results below belong to the shared runtime.
+
 This is an experimental, local build of the EU v0 executable. It runs the generated game code with your own disc files. A full executable can still have missing shaders, input problems or broken scenes. The target is 30 FPS. The [Stage 66 measurements](switch.md#stage-66-baseline-and-hardware-limits) only established presentation speed on a three-draw workload.
 
 ## Physical title screen measurements

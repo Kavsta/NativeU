@@ -2,11 +2,11 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 28 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 29 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 These results cover macOS. [Switch 1 development](switch.md) has separate validation requirements. Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
-The [December integration](handoff/december-integration.md) updates Yoshi’s pipeline list and adds Switch diagnostics. [Color Splash EU handheld measurements](switch-color-splash.md#physical-title-screen-measurements) cover the title sequence. The macOS milestones below remain unchanged.
+The [December integration](handoff/december-integration.md) updates Yoshi’s pipeline list and adds Switch diagnostics. [Color Splash EU handheld measurements](switch-color-splash.md#physical-title-screen-measurements) cover the title sequence. On this branch, the [independent Switch 1 backend](../backends/switch-pmcs/) also reached Port Prisma dialogue and movement on hardware with the EU v0 dump. [Handheld results and open issues](../backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results) cover the opening route only. The macOS milestones below remain unchanged.
 
 ## Wii
 

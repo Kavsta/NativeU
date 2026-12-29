@@ -2,7 +2,7 @@
 
 Use the [shared app builder](../dual-native-build.md#paper-mario-color-splash) with your own extracted EU v0 or USA v16 game or [decrypted WUA](../dual-native-build.md#wii-u-archives). Keep the game folder at its original location. If macOS signing reports Finder metadata in a synced directory, choose a new app path under a local folder such as `~/Applications`. The resulting app contains the recompiled runner, configuration and, for EU v0, shader metadata. Game assets stay in the original folder.
 
-The [Switch 1 experiment](../switch.md) uses separate files and tests. The Mac results below apply only to Apple silicon.
+For Switch 1, see the [independent EU handheld build](../../backends/switch-pmcs/) or the [shared Switch runtime](../switch.md). The independent build can use the EU first-visit metadata with [local shader conversion](../../backends/switch-pmcs/docs/PMCS-HANDHELD.md#private-shader-conversion). The Mac results below apply only to Apple silicon.
 
 ## Revision and defaults
 

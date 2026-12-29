@@ -4,7 +4,18 @@
 
 This experimental target runs Wii U code on Horizon with devkitA64, libnx and deko3d. The regular macOS builder continues to produce Mac apps. This target requires a separate cross-build, a matching game profile and shaders prepared on the host. Keep your dump, generated code, game icon, shaders, logs, saves and built applications private.
 
+## Choose the backend
+
+| Goal | Starting point | Evidence |
+|---|---|---|
+| Reproduce the Color Splash EU handheld run | [Independent Switch backend](../backends/switch-pmcs/) | Full opening movie, Port Prisma dialogue and movement on Switch 1 |
+| Develop the shared Wii U runtime or Yoshi profile | [Shared Switch target](../platform/switch/) | Title-specific results below |
+
+For the independent build, use the [preparation script and build guide](../backends/switch-pmcs/docs/BUILDING-switch-pmcs.md). Its [frames and GPU results](../backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results) use a separate code generator and shader package. Keep the two builds, test settings and saves isolated.
+
 ## What has been checked
+
+The following results and build instructions apply to the shared runtime.
 
 - **Yoshi’s Woolly World EU v16** is the initial live runner configuration. The contributor compared frames in Ryujinx at the same phase with four draw settings enabled and disabled. They reported 20–40% fewer uniform bytes per draw, 30% fewer binds per draw and 3–9% fewer deko3d commands per draw. These are workload counts. They do not establish performance on a Switch. [Mac results and limitations](games/yoshi.md) are tracked separately.
 - **Color Splash EU v0** now links and boots through the shared runtime. In Ryujinx the scripted Stage 66 run reached Port Prisma dialogue and movement. The rear sign appeared painted on the first visit, water differed and dark shapes remained. Hardware progression is still unverified.

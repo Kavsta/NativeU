@@ -2,6 +2,10 @@
 
 ![NativeU — Wii U Recompilation](.github/branding/banner.png)
 
+> **Switch backend branch** · [Set up Color Splash EU on Switch 1](backends/switch-pmcs/) · [Build instructions](backends/switch-pmcs/docs/BUILDING-switch-pmcs.md) · [Hardware results](backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results)
+>
+> On stock handheld hardware, the independent backend reached Port Prisma with the full opening movie and sound. Fixed 720p averaged **30.00 FPS in movement** and **28.53 FPS in dialogue** with the lighting pack. The incoming camera shot dipped to **24.64 FPS**. The sharpened dynamic profile remains the more consistent option.
+
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 
 [Build guide](docs/dual-native-build.md) · [Game compatibility](docs/compatibility.md) · [Controls](#controls) · [Saves](docs/dual-native-build.md#build-output-and-saves) · [Performance](docs/wiiu-performance.md) · [Developer profiling](docs/wiiu-frame-timing.md)
@@ -11,7 +15,7 @@ Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. 
 - **[December integration](docs/handoff/december-integration.md)** covers all 15 contributor PRs, including the shared Switch backend, [Wi-Fi diagnostics](docs/handoff/nx-wifi-debug-tools.md) and [Metal developer tools](docs/handoff/macos-tools.md).
 - **Wii on Mac** now offers [native Metal rendering](docs/dual-native-build.md#wii-metal), a persistent shader cache and a frame pacing log. Vulkan remains the default when available.
 - **[Yoshi’s Woolly World EU v16](docs/games/yoshi.md)** reached World 1-1 in contributor testing. The profile includes stick input and 2,995 pipeline records.
-- **[Switch 1 development](docs/switch.md)** includes a [Color Splash EU setup guide](docs/switch-color-splash.md), per-build save folders, native controller input, software movie decoding and offline shader preparation. Hardware gameplay performance is still unverified.
+- **[Switch 1 development](docs/switch.md)** covers two separate backends. The [independent Color Splash EU backend](backends/switch-pmcs/) has a measured opening route on hardware. The [shared runtime](docs/switch-color-splash.md) retains its own controller, save, movie and Wi-Fi diagnostics. Its hardware gameplay performance is still unverified.
 
 ## Compatibility
 
