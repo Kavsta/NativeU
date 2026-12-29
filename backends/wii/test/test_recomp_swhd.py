@@ -289,7 +289,7 @@ def build_programs(folder):
     return dol, generated, emit_copy, sorted(starts)
 
 
-def link_harness(folder, generated, emit_copy, starts, cases, mutate=None, extra=()):
+def link_harness(folder, generated, emit_copy, starts, cases, mutate=None, extra=(), verbose=False):
     """The differential driver over `cases` (program starts): emit.py's form against SWHD's (with its hooks
     into emit.py's form). `mutate` changes SWHD's text first. Returns the driver's result."""
     folder = Path(folder)
@@ -326,7 +326,7 @@ def link_harness(folder, generated, emit_copy, starts, cases, mutate=None, extra
         stubs.write_text(stubs.read_text() + "".join("void %s(void) { escape_now(); }\n" % n for n in missing))
     else:
         raise RuntimeError(r.stderr[-3000:])
-    return subprocess.run([str(out), "60"], capture_output=True, text=True, timeout=120)
+    return subprocess.run([str(out), "60"] + (["v"] if verbose else []), capture_output=True, text=True, timeout=120)
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
@@ -378,9 +378,6 @@ class ProgramsTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, "the mutation went unnoticed: " + r.stdout[-2000:])
             self.assertIn("%08x state" % self.program_starts[0], r.stdout)
 
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 # ---- kirbycputune: translation word WII_SWHD_NONLEAF_SP, build options WII_SWHD_MEM_INLINE / BASE_REG / FIND_CACHE ----
@@ -442,11 +439,22 @@ class NonleafSPTest(unittest.TestCase):
                 self.assertGreater(compared, 60 * len(self.program_starts) // 2, r.stdout)
 
     def test_trusted_form(self):
-        # without the write-back only stack memory differs (the stale saved copy), never a register
+        # WII_SWHD_TRUST_EABI (no write-back): only stack memory differs (the stale saved copy), never a register
+        # (verbose driver: every mismatch of every state printed)
+        with tempfile.TemporaryDirectory() as folder:
+            r = link_harness(folder, self.sp[1], self.sp[2], self.sp[3], self.sp[3], extra=("-DWII_SWHD_TRUST_EABI",), verbose=True)
+            self.assertIn(r.returncode, (0, 1), r.stdout[-3000:] + r.stderr[-2000:])
+            compared = int(re.search(r"states compared (\d+)", r.stdout).group(1))
+            self.assertGreater(compared, 60 * len(self.program_starts) // 2, r.stdout[-2000:])
+            fails = re.findall(r"state \d+: (\w+)", r.stdout)
+            self.assertTrue(fails, "the trusting form was expected to leave a stale stack copy: " + r.stdout[-2000:])
+            self.assertTrue(set(fails) <= {"memory"}, r.stdout[-3000:])
+
+    def test_word_takes_the_write_back(self):
+        # a tree translated with the word, built without any option, gets WB_SAVED (swhd_funcs.h defines the word)
         with tempfile.TemporaryDirectory() as folder:
             r = link_harness(folder, self.sp[1], self.sp[2], self.sp[3], self.sp[3])
-            fails = re.findall(r"state \d+: (\w+)", r.stdout)
-            self.assertTrue(set(fails) <= {"memory"}, r.stdout[-3000:])
+            self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-2000:])
 
     def test_a_mutation_is_caught(self):
         # a register write-back before a call dropped in the locals form: the callee or the caller's caller sees
@@ -556,7 +564,8 @@ class CodegenTest(unittest.TestCase):
         funcs = {}
         for name in ("s_probe", "f_probe"):
             m = re.search(r"^%s:\n(.*?)\.size\t%s" % (name, name), text, re.S | re.M)
-            funcs[name] = m.group(1) if m else ""
+            self.assertTrue(m and m.group(1).strip(), "%s not found in the assembly" % name)
+            funcs[name] = m.group(1)
         return funcs
 
     @staticmethod
@@ -669,3 +678,7 @@ class HotListTest(unittest.TestCase):
             self.assertIn("in code_hot_*.c: 0", t[4].stdout)
         finally:
             shutil.rmtree(t[0], ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

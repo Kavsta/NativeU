@@ -82,7 +82,15 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 
 /* Callee-saved registers held in locals across a call (SWHD's leaflocal.py). The default trusts the PowerPC EABI
  * as SWHD's Switch build does. WII_SWHD_SAFE_EABI: SWHD's desktop form (written back before a call, read again
- * after). WII_SWHD_NONLEAF_CHECK: written back, and a callee that changed one is reported (swhd_keep_failed). */
+ * after). WII_SWHD_NONLEAF_CHECK: written back, and a callee that changed one is reported (swhd_keep_failed).
+ * (wii) A tree translated with WII_SWHD_NONLEAF_SP (swhd_funcs.h defines it before this header) takes WII_SWHD_WB_SAVED
+ * unless WII_SWHD_TRUST_EABI asks for SWHD's trusting form. */
+#if defined(WII_SWHD_WB_SAVED) && defined(WII_SWHD_SAFE_EABI)
+#error "WII_SWHD_WB_SAVED and WII_SWHD_SAFE_EABI: pick one"
+#endif
+#if defined(WII_SWHD_NONLEAF_SP) && !defined(WII_SWHD_TRUST_EABI) && !defined(WII_SWHD_SAFE_EABI) && !defined(WII_SWHD_WB_SAVED)
+#define WII_SWHD_WB_SAVED 1
+#endif
 #if defined(WII_SWHD_NONLEAF_CHECK)
 void swhd_keep_failed(Cpu* c, int reg, uint32_t fn);
 #define PPC_KEEP_R(c, n, v, fn) do { if ((c)->r[n] != (v)) swhd_keep_failed(c, n, fn), (v) = (c)->r[n]; } while (0)
@@ -97,7 +105,9 @@ void swhd_keep_failed(Cpu* c, int reg, uint32_t fn);
  * the call (the callee, an interrupt or a context save then reads the caller's values from the register file, and a
  * callee that saves a callee-saved register on the stack saves the right value), but not read again after it (the
  * EABI's promise that the callee puts them back). With translate/swhd_wii.py's WII_SWHD_NONLEAF_SP most functions
- * with calls keep registers in locals: this keeps guest memory and the register file as emit.py's code leaves them. */
+ * with calls keep registers in locals: this keeps guest memory and the register file as emit.py's code leaves them at
+ * every call (at a preempt poll inside a function, PPC_ENTER / PPC_LOOP, registers may still be only in locals: an
+ * interrupt's saved context then holds older values of them, as with SWHD's leaf functions). */
 #define PPC_KEEP_R(c, n, v, fn) ((void)0)
 #define PPC_KEEP_F(c, n, v0, v1, fn) ((void)0)
 #define PPC_WB_SAVED(x) ((void)(x))
