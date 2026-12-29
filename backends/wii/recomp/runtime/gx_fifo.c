@@ -1259,6 +1259,7 @@ static void linear_try_enter(void) {
 }
 
 // The write positions after `bursts` whole bursts since entry, as fast_burst leaves them.
+static void gx_linear_settle_now(int leave);
 static void linear_set_registers(void) {
   uint64_t bursts = (linear_shown_end() - lin.entry) / BURST_BYTES;
   uint32_t size = lin.limit - lin.base;
@@ -1275,6 +1276,12 @@ static void linear_set_registers(void) {
 
 void gx_linear_settle(int leave) {
   if (!gx_linear_active) return;
+  int zone = gx_zone_enter(ZONE_GAME_PIPE);
+  gx_linear_settle_now(leave);
+  gx_zone_leave(zone);
+}
+
+static void gx_linear_settle_now(int leave) {
   ring_show();
   linear_set_registers();
   if (!leave) return;
@@ -1350,7 +1357,9 @@ static void feed_stream(uint32_t value, int bytes) {
 // about one a burst, the one that fills it.
 void graphics_pipe_write(uint32_t value, int bytes) {
   uint64_t census = CENSUS_START();
+  int zone = gx_zone_enter(ZONE_GAME_PIPE);
   feed_stream(value, bytes);
+  gx_zone_leave(zone);
   CENSUS_ADD(PIPE_WRITE, census, (uint64_t)bytes);
 }
 

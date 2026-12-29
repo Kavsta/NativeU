@@ -257,6 +257,62 @@ class ProfileTable(unittest.TestCase):
             self.assertIn("20.00 ms/picture  feed_stream", result.stdout)
 
 
+class BenchZones(unittest.TestCase):
+    """tools/wii_bench_summary.py: zone lines with and without kirbyengine1's game and mix zones."""
+
+    def test_old_and_new_zone_lines(self):
+        spec = importlib.util.spec_from_file_location("wii_bench_summary", TOOLS / "wii_bench_summary.py")
+        tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(tool)
+        old = tool.zone_values("zones game 1.000 ring-full 2.000 handed 0.500 idle 3.000 audio 4.000 | gx parse 5.000 idle 6.000")
+        self.assertEqual(old, {"game": 1.0, "ring-full": 2.0, "handed": 0.5, "idle": 3.0, "audio": 4.0, "gx-parse": 5.0, "gx-idle": 6.0})
+        new = tool.zone_values("zones game 1.000 audio 4.000 pipe 7.000 disc 0.250 irq 2.500 | gx parse 5.000 yield 1.500 idle 6.000"
+                               " | mix run 3.000 wait 9.000")
+        self.assertEqual(new["pipe"], 7.0)
+        self.assertEqual(new["irq"], 2.5)
+        self.assertEqual(new["gx-yield"], 1.5)
+        self.assertEqual(new["gx-idle"], 6.0)
+        self.assertEqual(new["mix-run"], 3.0)
+        self.assertEqual(new["mix-wait"], 9.0)
+        self.assertNotIn("gx-run", new)
+        for zone in ("pipe", "disc", "irq", "mix-run", "mix-wait"):
+            self.assertIn(zone, tool.ZONES)
+
+
+class ProfileRanges(unittest.TestCase):
+    """tools/wii_prof.py --ranges (kirbyengine1 step 0): the game thread's busy samples by guest address range."""
+
+    def setUp(self):
+        self.tool = load_prof_tool()
+
+    def test_samples_go_to_the_innermost_guest_function_then_the_ranges(self):
+        tags, _, records = self.tool.parse(SAMPLES)
+        symbols = self.tool.Symbols(NM)
+        # Every busy game sample has f_80012340 on its host stack (pc or under hw_write): all in "lib".
+        text = self.tool.split_by_ranges(tags, records, symbols, self.tool.parse_ranges("lib=80012000-80013000,game=80045000-80046000"),
+                                         "game", {"game": 40.0})
+        lines = text.splitlines()
+        self.assertEqual(lines[0], "split of thread game by guest range: 4 busy samples")
+        self.assertIn("  100.00 %       4   40.00 ms/picture  lib", lines)
+        self.assertIn("    0.00 %       0    0.00 ms/picture  game", lines)
+        # A range that ends where the function starts takes nothing (hi is exclusive); first match wins.
+        text = self.tool.split_by_ranges(tags, records, symbols, self.tool.parse_ranges("x=80000000-80012340,y=80012340-80012341,z=80012340-80013000"))
+        self.assertIn("  100.00 %       4  y", text.splitlines())
+        self.assertIn("    0.00 %       0  z", text.splitlines())
+        # The gx thread's busy sample has no translated frame and no guest return: runtime.
+        text = self.tool.split_by_ranges(tags, records, symbols, [], "gx")
+        self.assertIn("  100.00 %       1  (runtime, no guest code)", text.splitlines())
+
+    def test_bad_ranges_and_threads_are_refused(self):
+        for bad in ("lib", "lib=1-", "lib=2-1", "lib=1-1", "a b=1-2", "lib=123456789-1234567890"):
+            with self.assertRaises(self.tool.Bad, msg=bad):
+                self.tool.parse_ranges(bad)
+        tags, _, records = self.tool.parse(SAMPLES)
+        with self.assertRaises(self.tool.Bad):
+            self.tool.split_by_ranges(tags, records, self.tool.Symbols(NM), [], "sound")
+        self.assertEqual(self.tool.parse_ranges(" a=10-20 , b=20-30,"), [("a", 0x10, 0x20), ("b", 0x20, 0x30)])
+
+
 class PackNames(unittest.TestCase):
     """wii_dksh_pack.py takes the console's run-folder names (glsl_<key>.<v|f>.glsl) as well (kirbyhw8slow)."""
 
@@ -340,6 +396,25 @@ class RemoteRuns(unittest.TestCase):
         self.assertIn('fence_wait(&slot->fence, "frame slot")', deko)
         self.assertIn('fence_wait(&reads[i].fence, "read back")', deko)
         self.assertIn("nx_remote_leave(NX_END_GPU_HANG", deko)
+
+    def test_gpu_timestamps_stay_out_of_the_draw_path(self):
+        """kirbyengine1 step 0: the GPU counter is in frame_begin / present only, behind NX_WII_PROF_SPLIT."""
+        deko = (PLATFORM / "gx_deko.c").read_text()
+
+        def body(name):
+            start = deko.index("\nstatic " + name)
+            return deko[start:deko.index("\n}\n", start)]
+
+        for name in ("GxStage stage_compile(", "void draw(", "void vertices_send(", "void texture_upload("):
+            self.assertNotIn("prof", body(name), name)
+        self.assertEqual(deko.count("dkCmdBufReportCounter("), 2)
+        self.assertIn("if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_TimestampPipelineTop", body("void frame_begin("))
+        self.assertIn("if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_Timestamp,", body("void present("))
+        self.assertIn('prof_split = nx_wii_prof_split();', deko)
+        dev = (PLATFORM / "nx_dev.h").read_text()
+        self.assertIn('X("NX_WII_PROF_SPLIT")', dev)
+        main = (PLATFORM / "nx_wii_main.c").read_text()
+        self.assertIn('if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);', main)
 
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()

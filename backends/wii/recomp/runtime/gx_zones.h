@@ -1,7 +1,8 @@
 // WII_RECOMP_GX_ZONES=1: where the game's and the graphics thread's wall time goes, once a
 // second beside the cpu line, in milliseconds a frame shown:
-//   zones game G ring-full R handed H idle I audio A | gx parse P draw D vertex V tev T xf X shader S texture X
-//         state S backend B copy C present P clear C fence F acquire A handed H held H yield Y idle I
+//   zones game G ring-full R handed H idle I audio A pipe P disc D irq Q | gx parse P draw D vertex V tev T xf X
+//         shader S texture X state S backend B copy C present P clear C fence F acquire A handed H held H yield Y
+//         idle I | mix run R wait W
 // Lap timing: each thread has a zone it is in; entering another adds the time since the last
 // change to the zone left. A thread's zones add up to its wall time (preemption included),
 // so the busiest thread's zones show what a frame waits for, on any build, the emulator
@@ -20,7 +21,11 @@ enum {
   ZONE_RING_FULL,  // The game's thread waiting for room in the commands ring (the graphics thread behind).
   ZONE_HAND_WAIT,  // The game's thread waiting for work handed to the graphics thread.
   ZONE_GAME_IDLE,  // The game's thread asleep with nothing to run (interrupts.c idle_wait: the frame's slack).
-  ZONE_GAME_AUDIO, // The game's thread mixing sound (the AX list run).
+  ZONE_GAME_AUDIO, // The game's thread mixing sound (the AX list run; with the mix worker only its hand-over).
+  ZONE_GAME_PIPE,  // The game's thread in the pipe's slow path (graphics_pipe_write: bursts, pump; linear: a window's end).
+  ZONE_GAME_DISC,  // The game's thread reading the disc (dvd.c's reads).
+  ZONE_GAME_IRQ,   // The game's thread in an interrupt handler (threads.c: from enter_exception to the handler's
+                   // context load; the SDK's audio frame, graphics and other handlers).
   ZONE_GX_PARSE,   // The graphics thread outside the zones below.
   ZONE_GX_DRAW,    // A draw command, outside the draw's own zones below (all of it at level 1).
   ZONE_GX_VERTEX,  // Reading a draw's vertices (gx_read_vertices / list vertices).
@@ -39,6 +44,8 @@ enum {
   ZONE_GX_HELD,    // A picture held for its field (pacing to the screen).
   ZONE_GX_YIELD,   // No commands: turns given up before sleeping.
   ZONE_GX_IDLE,    // No commands: asleep.
+  ZONE_MIX_RUN,    // The AX mix worker (WII_RECOMP_MIX_WORKER) running a list.
+  ZONE_MIX_WAIT,   // The AX mix worker waiting for one.
   ZONE_COUNT
 };
 

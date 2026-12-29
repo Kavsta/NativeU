@@ -188,6 +188,8 @@ int main(int count, char **arguments) {
     nx_wii_log("switch: engine words NX_WII_LINEAR_PIPE=%d%s NX_WII_MIX_WORKER=%d", linear,
                linear && !(pipe_fast && !strcmp(pipe_fast, "1")) ? " (ignored: the pipe's fast path is off)" : "", mix);
   }
+  // NX_WII_PROF_SPLIT=1 (dev builds): the zones for the "[prof]" split lines (gx_deko.c prints them).
+  if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   // Game code from SWHD's translator: its interrupt ticker, now that env.txt's words are set
   // (NX_WII_TICK_CORE, WII_SWHD_TICK_US). Emit-form builds have none: "code: emit form".

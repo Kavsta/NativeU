@@ -22,7 +22,8 @@
   X("NX_WII_DEBUG_CRASH_S")    /* nx_remote_nx.c: crash on purpose */ \
   X("NX_WII_DEBUG_CRASH_KIND") \
   X("NX_WII_DEBUG_HANG_S")     /* nx_remote_nx.c: stop the game's thread */ \
-  X("NX_WII_SHADER_REPORT")    /* gx_nx.c: texts the pack lacks into <run>/missing-shaders.txt */
+  X("NX_WII_SHADER_REPORT")    /* gx_nx.c: texts the pack lacks into <run>/missing-shaders.txt */ \
+  X("NX_WII_PROF_SPLIT")       /* nx_wii_main.c, gx_deko.c: the "[prof]" lines (GPU ms, game/gx split) */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);
@@ -32,5 +33,22 @@ uint32_t nx_wii_swap_interval(void);
 // plain text file that the nxremote pull takes (it takes no .glsl). A record is "== <key> <v|f> <bytes>\n",
 // the text, "\n"; wii_dksh_pack.py reads it. 0 = written, -1 = not (word unset, no run folder, I/O).
 int nx_wii_shader_report(const char *run_folder, const char *root, uint64_t key, int vertex, const char *text);
+// NX_WII_PROF_SPLIT=1 (dev builds; kirbyengine1 step 0): 1 turns on the zones (WII_RECOMP_GX_ZONES) and the GPU
+// timestamps, and every 5 s the "[prof]" lines (nx_wii_prof_format). Exactly "1"; else (and in a release build) 0.
+int nx_wii_prof_split(void);
+// One picture's GPU span, from its first command reaching the GPU (top of pipe) to its last done (deko3d
+// timestamps, already in ns): the totals for the next "[prof] gpu" line. A span of 0 or one that goes back
+// (a report not written) counts as unread.
+typedef struct {
+  uint64_t pictures, unread;
+  double sum_ms, most_ms;
+} NxProfGpu;
+void nx_wii_prof_gpu_add(NxProfGpu *gpu, uint64_t begin_ns, uint64_t end_ns);
+// The "[prof]" lines, '\n' after each, from each zone's ms a picture over the window (gx_zones.h's order,
+// count zones) and the GPU totals (0: no GPU line): the GPU ms a picture; the game thread's split (pipe,
+// audio, interrupts, disc, waits; the graphics library's part comes from the sampler, wii_prof.py --ranges);
+// the graphics thread's busy against its spin (yield) and sleep (idle); the mix worker's. Returns the length.
+int nx_wii_prof_format(const double *zone_ms, int zones, const NxProfGpu *gpu, char *out, size_t size);
+
 // The boot line's text: "debug=on ..." or "debug=off ...", with the dev words that are set.
 void nx_wii_dev_summary(char *out, size_t size);

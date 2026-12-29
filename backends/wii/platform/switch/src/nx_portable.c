@@ -12,6 +12,7 @@
 #include "nx_wii.h"
 #include "nx_census.h"
 #include "nx_dev.h"
+#include "gx_zones.h"
 
 // 32 kHz to 48 kHz, one input frame late: out[i] sits at input frame i * 2 / 3 - 1, between
 // two read frames, with `last` the frame before in[0]. So it never reads ahead of in[].
@@ -457,6 +458,48 @@ int nx_wii_shader_report(const char *run_folder, const char *root, uint64_t key,
   if (!file) return -1;
   int ok = fprintf(file, "== %016llx %c %zu\n%s\n", (unsigned long long)key, vertex ? 'v' : 'f', strlen(text), text) > 0;
   return fclose(file) || !ok ? -1 : 0;
+}
+
+int nx_wii_prof_split(void) {
+  const char *word = nx_wii_dev_word("NX_WII_PROF_SPLIT");
+  return word && !strcmp(word, "1");
+}
+
+void nx_wii_prof_gpu_add(NxProfGpu *gpu, uint64_t begin_ns, uint64_t end_ns) {
+  if (!begin_ns || end_ns <= begin_ns) {
+    gpu->unread++;
+    return;
+  }
+  double ms = (double)(end_ns - begin_ns) / 1e6;
+  gpu->pictures++;
+  gpu->sum_ms += ms;
+  if (ms > gpu->most_ms) gpu->most_ms = ms;
+}
+
+int nx_wii_prof_format(const double *zone_ms, int zones, const NxProfGpu *gpu, char *out, size_t size) {
+  if (!size) return 0;
+  out[0] = 0;
+  if (zones != ZONE_COUNT) return 0;
+  const double *z = zone_ms;
+  size_t at = 0;
+#define PROF_PUT(...) do { if (at < size) { int n = snprintf(out + at, size - at, __VA_ARGS__); at += n > 0 ? (size_t)n : 0; } } while (0)
+  if (gpu)
+    PROF_PUT("[prof] gpu ms/pic %.2f max %.2f (%llu pictures, %llu unread)\n", gpu->pictures ? gpu->sum_ms / (double)gpu->pictures : 0.0,
+             gpu->most_ms, (unsigned long long)gpu->pictures, (unsigned long long)gpu->unread);
+  double game_all = 0;
+  for (int i = ZONE_GAME; i <= ZONE_GAME_IRQ; i++) game_all += z[i];
+  PROF_PUT("[prof] game split ms/pic: all %.2f game %.2f pipe %.2f audio %.2f irq %.2f disc %.2f ring-full %.2f handed %.2f idle %.2f "
+           "(gx library: sampler, wii_prof.py --ranges)\n",
+           game_all, z[ZONE_GAME], z[ZONE_GAME_PIPE], z[ZONE_GAME_AUDIO], z[ZONE_GAME_IRQ], z[ZONE_GAME_DISC], z[ZONE_RING_FULL],
+           z[ZONE_HAND_WAIT], z[ZONE_GAME_IDLE]);
+  double busy = 0;
+  for (int i = ZONE_GX_PARSE; i <= ZONE_GX_CLEAR; i++) busy += z[i];
+  PROF_PUT("[prof] gx busy %.2f spin %.2f sleep %.2f gpu-wait %.2f handed %.2f held %.2f ms/pic; mix run %.2f wait %.2f\n", busy,
+           z[ZONE_GX_YIELD], z[ZONE_GX_IDLE], z[ZONE_GX_FENCE] + z[ZONE_GX_ACQUIRE], z[ZONE_GX_HANDED], z[ZONE_GX_HELD],
+           z[ZONE_MIX_RUN], z[ZONE_MIX_WAIT]);
+#undef PROF_PUT
+  if (at >= size) at = size - 1;
+  return (int)at;
 }
 
 uint32_t nx_wii_swap_interval(void) {

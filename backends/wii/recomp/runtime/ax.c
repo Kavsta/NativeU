@@ -789,12 +789,15 @@ static void run_list_now(void) {
 static void *mix_worker(void *unused) {
   (void)unused;
   if (ax_worker_placed) ax_worker_placed();
+  gx_zones_thread(ZONE_MIX_WAIT);
   for (;;) {
     pthread_mutex_lock(&worker.lock);
     while (!worker.job) pthread_cond_wait(&worker.wake, &worker.lock);
     worker.job = 0;
     pthread_mutex_unlock(&worker.lock);
+    int zone = gx_zone_enter(ZONE_MIX_RUN);
     run_list_now();
+    gx_zone_leave(zone);
     atomic_fetch_add_explicit(&worker.lists, 1, memory_order_relaxed);
     atomic_store_explicit(&worker.running, 0, memory_order_release);
   }

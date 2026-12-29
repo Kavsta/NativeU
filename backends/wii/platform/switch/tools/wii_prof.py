@@ -159,6 +159,62 @@ def summarise(tags, records, symbols, thread=None, top=30, ms_per_picture=None):
     return "\n".join(out)
 
 
+def parse_ranges(text):
+    """--ranges "name=lo-hi,name=lo-hi" (guest addresses, hex, hi exclusive) -> [(name, lo, hi)]."""
+    out = []
+    for part in filter(None, (x.strip() for x in text.split(","))):
+        m = re.match(r"^([\w.-]+)=([0-9a-fA-F]{1,8})-([0-9a-fA-F]{1,8})$", part)
+        if not m:
+            raise Bad("bad range %r (want name=lo-hi, hex guest addresses)" % part)
+        lo, hi = int(m.group(2), 16), int(m.group(3), 16)
+        if hi <= lo:
+            raise Bad("empty range %r" % part)
+        out.append((m.group(1), lo, hi))
+    return out
+
+
+def sample_guest(frames, symbols):
+    """The guest function a busy sample's time is charged to: the innermost translated function on the host
+    stack (pc first: runtime helpers count under the guest code that called them), else the innermost guest
+    return address; None for runtime work with no guest code under it."""
+    for k, v in frames:
+        if k == "p":
+            m = GUEST_NAME.match(symbols.name(v))
+            if m:
+                return int(m.group(1) or m.group(2), 16)
+    return next((v for k, v in frames if k == "g"), None)
+
+
+def split_by_ranges(tags, records, symbols, ranges, thread="game", ms_per_picture=None):
+    """One thread's busy samples split by guest address range (first match wins), as shares and, with the
+    sampler's ms a picture, ms a picture: the game thread's time by library (step 0 of kirbyengine1)."""
+    if thread not in tags:
+        raise Bad("no thread %r (threads: %s)" % (thread, ", ".join(tags)))
+    t = tags.index(thread)
+    counts, busy = collections.Counter(), 0
+    for th, frames in records:
+        if th != t:
+            continue
+        leaf = symbols.name(frames[0][1]) if frames and frames[0][0] == "p" else None
+        if leaf in WAIT_LEAVES:
+            continue
+        busy += 1
+        guest = sample_guest(frames, symbols)
+        if guest is None:
+            counts["(runtime, no guest code)"] += 1
+            continue
+        counts[next((name for name, lo, hi in ranges if lo <= guest < hi), "(other guest code)")] += 1
+    thread_ms = ms_per_picture.get(thread) if isinstance(ms_per_picture, dict) else ms_per_picture
+    out = ["split of thread %s by guest range: %d busy samples" % (thread, busy)]
+    order = [name for name, _, _ in ranges] + ["(other guest code)", "(runtime, no guest code)"]
+    for name in order:
+        count = counts.get(name, 0)
+        share = 100.0 * count / busy if busy else 0.0
+        ms = "  %6.2f ms/picture" % (count * thread_ms / busy) if thread_ms is not None and busy else ""
+        out.append("  %6.2f %%  %6d%s  %s" % (share, count, ms, name))
+    return "\n".join(out)
+
+
 def ms_from_log(text):
     found = re.findall(r"prof: .*game thread ([0-9.]+) ms of processor a picture", text)
     return float(found[-1]) if found else None
@@ -183,6 +239,8 @@ def main(argv=None):
     p.add_argument("--thread")
     p.add_argument("--top", type=int, default=30)
     p.add_argument("--log", help="the run's log: the sampler's ms a picture for the game thread")
+    p.add_argument("--ranges", help="also split one thread (--thread, default game) by guest address range: "
+                                    "\"name=lo-hi,...\" (hex; title addresses stay in local notes, not here)")
     a = p.parse_args(argv)
     with open(a.samples) as f:
         tags, _, records = parse(f.read())
@@ -195,7 +253,11 @@ def main(argv=None):
     if a.log:
         with open(a.log, errors="replace") as f:
             ms = thread_ms_from_log(f.read())
-    print(summarise(tags, records, Symbols(nm_text), a.thread, a.top, ms))
+    symbols = Symbols(nm_text)
+    if a.ranges:
+        print(split_by_ranges(tags, records, symbols, parse_ranges(a.ranges), a.thread or "game", ms))
+        return 0
+    print(summarise(tags, records, symbols, a.thread, a.top, ms))
     return 0
 
 

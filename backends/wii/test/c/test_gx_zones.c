@@ -44,12 +44,13 @@ int main(int count, char **arguments) {
   if (!strcmp(arguments[1], "format")) {
     double ms[ZONE_COUNT];
     for (int zone = 0; zone < ZONE_COUNT; zone++) ms[zone] = zone + 0.5;
-    char line[512];
+    char line[640];
     int length = gx_zones_format(ms, line, sizeof line);
     CHECK(length == (int)strlen(line));
-    CHECK(!strcmp(line, "zones game 0.500 ring-full 1.500 handed 2.500 idle 3.500 audio 4.500 | gx parse 5.500 draw 6.500 vertex 7.500 tev 8.500"
-                        " xf 9.500 shader 10.500 texture 11.500 state 12.500 backend 13.500 copy 14.500 present 15.500 clear 16.500"
-                        " fence 17.500 acquire 18.500 handed 19.500 held 20.500 yield 21.500 idle 22.500"));
+    CHECK(!strcmp(line, "zones game 0.500 ring-full 1.500 handed 2.500 idle 3.500 audio 4.500 pipe 5.500 disc 6.500 irq 7.500"
+                        " | gx parse 8.500 draw 9.500 vertex 10.500 tev 11.500"
+                        " xf 12.500 shader 13.500 texture 14.500 state 15.500 backend 16.500 copy 17.500 present 18.500 clear 19.500"
+                        " fence 20.500 acquire 21.500 handed 22.500 held 23.500 yield 24.500 idle 25.500 | mix run 26.500 wait 27.500"));
     char small[16];
     CHECK(gx_zones_format(ms, small, sizeof small) == 15);  // Cut, never past the end.
     printf(failures ? "" : "ok\n");
