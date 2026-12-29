@@ -159,7 +159,7 @@ static void test_core3_gate() {
     // asked explicitly without core 3: the env decides, clamped to core 2 as before
     const Env asked = boot({{"WWHD_DK_ASYNC_COPY", "1"}, {"WWHD_DK_ASYNC_COPY_CORE", "3"}}, true, nullptr, 0x7);
     CHECK(async_on(asked) && yexpwords::async_copy_core(word(asked, "WWHD_DK_ASYNC_COPY_CORE"), false, false) == 2);
-    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8"));  // pack_b1_remote.sh greps the ELF for it
+    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8"));  // pack_remote.sh greps the ELF for it
 }
 
 static void test_reader_rules() {

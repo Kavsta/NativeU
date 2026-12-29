@@ -15,7 +15,17 @@ rsh() { $SSH "$HOST" "$@"; }
 # never sync under a running build of this slot (the build reads src/)
 if rsh "grep -q 'who=$SLOT/' $RDIR/.buildlock/owner 2>/dev/null"; then
   echo "REFUSED: a build of slot $SLOT is running (host .buildlock)"; exit 9; fi
-rsync -a --delete --exclude .git --exclude 'build*/' -e "$SSH" "$REPO/" "$HOST:$RDIR/$SLOT/src/"
+# the build stamp as build_remote.sh writes it (the NRO must carry the stamp its package / pack is made for)
+STAMP=$(git -C "$REPO" rev-parse --short=7 HEAD)
+if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=normal)" ]; then
+  d=$( (git -C "$REPO" diff HEAD; git -C "$REPO" ls-files -o --exclude-standard -z | (cd "$REPO" && xargs -0 cat 2>/dev/null)) | shasum | cut -c1-8)
+  STAMP="$STAMP+d$d"
+fi
+INC="$REPO/runtime/src/yexp/yexp_build_stamp.inc"; LINE="#define YEXP_BUILD_STAMP \"$STAMP\""
+[ "$(cat "$INC" 2>/dev/null)" = "$LINE" ] || echo "$LINE" > "$INC"
+echo "stamp $STAMP"
+rsync -a --delete --exclude .git --exclude 'build*/' --exclude /local/ -e "$SSH" "$REPO/" "$HOST:$RDIR/$SLOT/src/"
+rsh "SWHD_RDIR=$RDIR bash $RDIR/$SLOT/src/tools/swhdbase/seed_so_aot_remote.sh $SLOT"  # (local/ is never synced)
 echo "synced $(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet || echo +dirty) -> $HOST $SLOT/src"
 ARGS=$(printf ' %q' "$@")
 rsh "cd $RDIR/$SLOT && rm -f $NAME.rc && (nohup sh -c 'SWHD_RDIR=$RDIR bash src/tools/swhdbase/remote_full_build.sh $SLOT $NAME$ARGS > $NAME.out 2>&1; echo \$? > $NAME.rc' >/dev/null 2>&1 &) && echo started $SLOT/$NAME"

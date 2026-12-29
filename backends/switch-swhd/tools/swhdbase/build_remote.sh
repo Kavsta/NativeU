@@ -25,7 +25,14 @@
 # Steps: rsync this tree (no .git, no build dirs) to $SWHD_RDIR/<slot>/src, then run the host's
 # $SWHD_RDIR/build.sh <slot> <kind> (one build at a time: its lock; refuses < 16 GB free).
 #
-# Usage:  tools/swhdbase/build_remote.sh [switch|host] [slot] [--no-pack]
+# Usage:  tools/swhdbase/build_remote.sh [switch|host] [slot] [--no-pack|--pack-only]
+#   --pack-only: sync + package, no build (e.g. after a full build: YEXP_PKG_BUILD=<name> packages <slot>/build-<name>/scbl.nro,
+#   default switch; the full build must be of the same synced tree = the same stamp)
+# Compiled-ahead stream-out kernels (YEXP_SO_AOT): local/ (gitignored, game-derived) is never synced or deleted on the
+# host; every sync seeds <slot>/src/local/so_aot/so_aot_kernels.cpp from the host's $SWHD_RDIR/shared/so_aot/
+# (tools/swhdbase/seed_so_aot_remote.sh; a slot without it links the empty table). The package records
+# so_aot_kernels=<n> (nm of the package NRO's ELF) in PACKAGE.txt + PKGMETA; pkg_env_check.py refuses an env with
+# YEXP_SO_AOT on a package with 0.
 #   slot defaults to "base". Output: $SWHD_RDIR/<slot>/build-<kind>/scbl(.nro) on the host.
 #
 # Package (Switch builds, default ON; --no-pack skips it): the NRO and its shader pack as one folder.
@@ -46,10 +53,12 @@
 #              ($SWHD_REFS; host: *env*.txt). Packages without PKGMETA are never pruned.
 # The corpus, the cache and the packages are game-derived: keep them on your own machines, never in a repository.
 set -euo pipefail
-KIND=${1:-switch}; SLOT=${2:-base}; PACK=1
+KIND=${1:-switch}; SLOT=${2:-base}; PACK=1; BUILD=1; PKGBUILD=${YEXP_PKG_BUILD:-switch}
 [ "${3:-}" = --no-pack ] && PACK=0
+[ "${3:-}" = --pack-only ] && BUILD=0
 [ "$KIND" = switch ] || PACK=0
 case $KIND in switch|host) ;; *) echo "kind must be switch or host"; exit 2;; esac
+[[ "$PKGBUILD" =~ ^[a-z0-9_-]+$ ]] || { echo "bad YEXP_PKG_BUILD"; exit 2; }
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 HOST=${SWHD_HOST:?set SWHD_HOST (ssh destination of the build host)}
 SSH=${SWHD_SSH:-ssh}; RDIR=${SWHD_RDIR:-swhd-yoshi}
@@ -67,9 +76,10 @@ fi
 INC="$REPO/runtime/src/yexp/yexp_build_stamp.inc"
 LINE="#define YEXP_BUILD_STAMP \"$STAMP\""
 [ "$(cat "$INC" 2>/dev/null)" = "$LINE" ] || echo "$LINE" > "$INC"
-rsync -a --delete --exclude .git --exclude 'build*/' -e "$SSH" "$REPO/" "$HOST:$RDIR/$SLOT/src/"
+rsync -a --delete --exclude .git --exclude 'build*/' --exclude /local/ -e "$SSH" "$REPO/" "$HOST:$RDIR/$SLOT/src/"
 echo "synced $STAMP -> $HOST $SLOT/src"
-rsh "$RDIR/build.sh $SLOT $KIND"
+rsh "SWHD_RDIR=$RDIR bash $RDIR/$SLOT/src/tools/swhdbase/seed_so_aot_remote.sh $SLOT"
+if [ $BUILD = 1 ]; then rsh "$RDIR/build.sh $SLOT $KIND"; fi
 [ $PACK = 1 ] || exit 0
 rsh "mkdir -p $RDIR/corpus/inbox/hw $RDIR/corpus/cemu"
 if [ -d "$NX/hwlogs" ]; then  # console runs' exports + logs into the corpus inbox (rsync sends only new/changed files)
@@ -86,14 +96,14 @@ REFS=(); IFS=: read -r -a RP <<< "${SWHD_REFS:-}"; for p in ${RP[@]+"${RP[@]}"};
 HOSTPKGS=$(rsh "ls $RDIR/pkg 2>/dev/null" | tr '\n' ' ')
 PROTECT=$(python3 -I "$REPO/tools/swhdbase/pkg_prune.py" --referenced "$HOSTPKGS" ${REFS[@]+"${REFS[@]}"})
 [ -n "$PROTECT" ] && echo "protected on the host (named in arm/env files): $PROTECT"
-rsh "bash $RDIR/$SLOT/src/tools/swhdbase/pack_remote.sh $SLOT '$STAMP' ${YEXP_PACK_BUDGET_MIB:-112} ${YEXP_PACK_STRICT_MUL:-vs} '$BRANCH' '$PROTECT'"
+rsh "bash $RDIR/$SLOT/src/tools/swhdbase/pack_remote.sh $SLOT '$STAMP' ${YEXP_PACK_BUDGET_MIB:-112} ${YEXP_PACK_STRICT_MUL:-vs} '$BRANCH' '$PROTECT' $PKGBUILD"
 # the package locally (pack + NRO ~150 MB; at least 11 GB free first)
 mkdir -p "$NX"
 lfree=$(df -g "$NX" | awk 'NR==2{print $4}')
 [ "$lfree" -ge 11 ] || { echo "package left on the host only: local free ${lfree} GB"; exit 0; }
 mkdir -p "$NX/yexp-pkg/$STAMP"
-rsync -a -e "$SSH" "$HOST:$RDIR/pkg/$STAMP/" "$NX/yexp-pkg/$STAMP/"
-(cd "$NX/yexp-pkg/$STAMP" && tail -n +2 PACKAGE.txt | shasum -a 256 -c -) || { echo "package copy does not match"; exit 9; }
+rsync -a --exclude scbl.elf -e "$SSH" "$HOST:$RDIR/pkg/$STAMP/" "$NX/yexp-pkg/$STAMP/"
+(cd "$NX/yexp-pkg/$STAMP" && grep -E '^[0-9a-f]{64}  ' PACKAGE.txt | shasum -a 256 -c -) || { echo "package copy does not match"; exit 9; }
 python3 -I "$REPO/tools/swhdbase/pkg_prune.py" --dir "$NX/yexp-pkg" --slot "$SLOT" --branch "$BRANCH" --keep 3 \
   --current "$STAMP" --keep-file "$NX/yexp-pkg/KEEP" ${REFS[@]+"${REFS[@]}"}
 # env files already written for this stamp (arm/env templates naming it): YEXP_REMOTE_FRESH=1 + the pack's strict mode

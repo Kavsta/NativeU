@@ -57,7 +57,7 @@ inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
     {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
 };
-// the boot log names it, and pack_b1_remote.sh finds it in the ELF (word_defaults=p8 in PACKAGE.txt; p6 before base/p8)
+// the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=p8 in PACKAGE.txt; p6 before base/p8)
 inline constexpr const char kMarker[] = "word defaults p8";
 
 // Sets every key of the table that get(key) reports unset (nullptr); get/set are the environment's (or a test map's).

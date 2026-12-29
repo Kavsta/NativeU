@@ -195,7 +195,7 @@
 100644 tools/swhdbase/pkg_prune.py
 100755 tools/swhdbase/prof_text.py
 100755 tools/swhdbase/remote_full_build.sh
-100755 tools/swhdbase/seed_so_aot_b1.sh
+100755 tools/swhdbase/seed_so_aot_remote.sh
 100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_check_live.py
 100644 tools/swhdbase/test_check_load_so.py
