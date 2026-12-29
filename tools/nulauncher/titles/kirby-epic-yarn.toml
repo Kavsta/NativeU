@@ -1,0 +1,14 @@
+schema   = 1
+name     = "kirby-epic-yarn"
+platform = "wii"
+
+[[known]]
+label      = "USA rev 0"
+disc_id    = "RK5E01"
+revision   = 0
+dol_sha256 = "a73cd2f5b1768268451aa28efa649bcf95461b25a481fc4b6cd053c941cf9079"
+
+[target.mac]
+via   = "native_build"
+flags = ["--sideways"]
+level = "ingame"
