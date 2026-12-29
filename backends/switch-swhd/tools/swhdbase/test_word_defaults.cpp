@@ -229,10 +229,6 @@ int main() {
     test_precedence_and_values();
     test_core3_gate();
     test_reader_rules();
-    if (g_fail) {
-        std::fprintf(stderr, "%d checks failed\n", g_fail);
-        return 1;
-    }
     {  // YEXP_NO_PCV implies WWHD_STUDY_NO_PCV, never the other way, and never overwrites it
         const auto alias = [](Env e, bool* changed) {
             *changed = yexpwords::alias_words(
@@ -245,6 +241,10 @@ int main() {
         CHECK(alias({}, &c).empty() && !c);
         CHECK(alias({{"WWHD_STUDY_NO_PCV", "1"}}, &c).size() == 1 && !c);
         CHECK(alias({{"YEXP_NO_PCV", "1"}, {"WWHD_STUDY_NO_PCV", "x"}}, &c).at("WWHD_STUDY_NO_PCV") == "x" && !c);
+    }
+    if (g_fail) {
+        std::fprintf(stderr, "%d checks failed\n", g_fail);
+        return 1;
     }
     std::printf("word defaults: %zu words, all checks passed\n", kAll);
     return 0;
