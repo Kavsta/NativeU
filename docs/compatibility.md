@@ -2,11 +2,11 @@
 
 [NativeU](../README.md) · [Build guide](dual-native-build.md) · [Wii U performance](wiiu-performance.md)
 
-**Updated 29 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
+**Updated 30 December 2026** · [Wii](#wii) · [Wii U](#wii-u) · [Related projects](#related-projects) · [Report a result](#report-a-result)
 
 These results cover macOS. [Switch 1 development](switch.md) has separate validation requirements. Each entry records the furthest point demonstrated for that version. **Playable** and **Gameplay** mean controls worked during play. **Opening** means the game reached its intro or initial controls. **Startup only** means there is still a blocker before play. No entry certifies a complete playthrough. Unlisted games have no documented result here.
 
-The [December integration](handoff/december-integration.md) updates Yoshi’s pipeline list and adds Switch diagnostics. [Color Splash EU handheld measurements](switch-color-splash.md#physical-title-screen-measurements) cover the title sequence. The [imported Switch sources](../backends/switch-swhd/) include a separate Woolly World build option. Its hardware gameplay is unverified here. The [independent Switch 1 backend](../backends/switch-pmcs/) also reached Port Prisma dialogue and movement on hardware with the EU v0 dump. [Handheld results and open issues](../backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results) cover the opening route only. The macOS milestones below remain unchanged.
+The [December integration](handoff/december-integration.md) updates Yoshi’s pipeline list and adds Switch diagnostics. The [shared Switch runtime](switch-color-splash.md#physical-title-screen-measurements) and [independent Switch backend](../backends/switch-pmcs/) have separate results. On Switch 1, the EU opening reached Port Prisma with sound. Fixed 720p reached 30 FPS during early movement and 17.5 FPS at the [Red District fountain](../backends/switch-pmcs/docs/FOUNTAIN.md). The [single-screen player](../backends/switch-pmcs/docs/PLAYER.md) awaits physical battle testing. Woolly World hardware gameplay remains unverified here.
 
 ## Wii
 

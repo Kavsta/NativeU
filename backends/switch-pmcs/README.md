@@ -1,10 +1,10 @@
 # Color Splash EU on Switch 1
 
-[Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
+[Single-screen player](docs/PLAYER.md) · [Fountain results](docs/FOUNTAIN.md) · [Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
 
 This independent backend runs the opening film with audio and reaches Port Prisma on a physical Switch 1. The original [shared NativeU runtime](../../platform/switch/) remains available. Each backend has its own recompiler output, configuration and shader format.
 
-**Use the sharpened dynamic profile for the most consistent handheld experience.** Fixed 720p is useful for image comparisons and GPU profiling. Both are experimental. The scripted route covers the opening and early movement. Later areas, docked play and long-term save progression remain unverified.
+**Use the sharpened dynamic profile for the most consistent handheld experience.** Fixed 720p is useful for image comparisons and GPU profiling. Both are experimental. The early movement result covers the opening route. A separate stock handheld test at the Red District fountain averaged **17.50–17.60 FPS** at fixed 720p across three lab configurations. The revised standalone player completed both screen changes and a saved fountain route in Ryujinx. Battle touch input, docked play and long-term save progression remain unverified on hardware.
 
 | Stock handheld profile | Arrival | Dialogue | Movement |
 |---|---:|---:|---:|
@@ -13,7 +13,7 @@ This independent backend runs the opening film with audio and reaches Port Prism
 | Fixed 720p, runtime and lighting pack | 29.21 FPS | 28.53 FPS | 30.00 FPS |
 | Fixed 720p, camera pack and uniform fix | — | 29.82 FPS | — |
 
-The latest stock handheld test covered the opening and dialogue. The incoming camera shot averaged **28.21 FPS**, up from 24.62 FPS with the earlier lighting pack on the comparison route. The first 14 frames after the cut averaged 27.92 FPS. A previous full route with the camera pack held 30.00 FPS for 1,800 movement intervals. Movement has not been remeasured with the new uniform setting.
+The camera and uniform test covered the opening and dialogue. The incoming camera shot averaged **28.21 FPS**, up from 24.62 FPS with the earlier lighting pack on the comparison route. The first 14 frames after the cut averaged 27.92 FPS. A previous full route with the camera pack held 30.00 FPS for 1,800 movement intervals. The original minute of movement has not been repeated with the new uniform setting.
 
 The native preset now keeps changed shader values in separate memory. The [dialogue regression check](docs/PMCS-HANDHELD.md#check-dialogue-and-character-rendering) found no more flashes in the sampled frames. Both hardware repeats showed normal character colours. The earlier white streaks were intermittent, so keep checking them. The source tools reproduce the private packs locally from matching inputs.
 
@@ -33,6 +33,8 @@ The script fetches the pinned scbl-nx base and assembles the reviewed tree using
 84e028e67d8d195fd6017b074cce5ab7a134ad5a
 ```
 
+This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant has its own tree check after the lab check. The player excludes the experimental clock. Woolly World uses the unchanged default path.
+
 The [36 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 60 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 
 ## Review and reproduce
@@ -40,4 +42,4 @@ The [36 source additions](overlay.txt) are directly readable under `runtime/`, `
 - Follow [the build steps](docs/BUILDING-switch-pmcs.md) for your local EU v0 dump and codec libraries. Run backend tools from the assembled directory.
 - See [movie and graphics changes](docs/PMCS-HANDHELD.md#what-changed) for the asset worker, heap, audio feedback, texture handling, depth and feedback-copy paths.
 - Follow [private shader conversion](docs/PMCS-HANDHELD.md#private-shader-conversion) to use the EU first-visit records. The fixed 720p lighting result requires the separate pack. Leave the original intact.
-- For the [next investigation](docs/PMCS-HANDHELD.md#outstanding-issues-and-checks), isolate the GPU cost of the introduction overlay and check occasional movie progress stalls. A successful decoder count alone cannot confirm that play resumed.
+- For the next performance investigation, [separate the two render waits from the recurring sleep](docs/FOUNTAIN.md#what-to-investigate-next) and measure the five-target pass. Keep checking the [opening overlay and movie transition](docs/PMCS-HANDHELD.md#outstanding-issues-and-checks).
