@@ -1754,16 +1754,14 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         if (yexp_rect_on()) {
             // the corners come from uniform registers 0..2 (3): the whole register file (a VS indexing it by vertex
             // id), or remapped registers that include 0, 1 and 2 (indexOffset in bytes: pack_uniforms copies
-            // regs + indexOffset / 4); not from uniform blocks
+            // regs + indexOffset / 4); not from uniform blocks. (yexprect2) Judged from the uniform offsets, which a
+            // shader rebuilt from its translation record has too (its dec->uniformMode is 0: yexp_rect.h)
             const auto* dec = vs->dec;
-            bool uniformRegisters = dec && dec->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_FULL_CFILE;
-            if (dec && dec->uniformMode == LATTE_DECOMPILER_UNIFORM_MODE_REMAPPED &&
-                dec->list_remappedUniformEntries_bufferGroups.empty()) {
-                unsigned seen = 0;
-                for (const auto& e : dec->list_remappedUniformEntries_register)
-                    if (e.indexOffset < 64 && e.indexOffset % 16 == 0) seen |= 1u << (e.indexOffset / 16);
-                uniformRegisters = (seen & 7) == 7;
-            }
+            const auto& uo = vs->uniforms;
+            const bool uniformRegisters =
+                dec && yexp_rect::corner_registers(uo.offset_uniformRegister, uo.count_uniformRegister,
+                                                   uo.offset_remapped, dec->list_remappedUniformEntries_register,
+                                                   dec->list_remappedUniformEntries_bufferGroups.size());
             // the vertex shader leaves its position to the viewport transform (PA_CL_VTE_CNTL X / Y / Z scale on, as
             // GX2 has it outside state 0): a shader translated with one off converts window to clip space itself
             const uint32_t vte = r[REGADDR::PA_CL_VTE_CNTL];

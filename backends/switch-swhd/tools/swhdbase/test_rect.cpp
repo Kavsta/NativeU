@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -204,6 +205,27 @@ int main() {
               !yr::window_rect_to_clip(words.data(), 16, NAN, 720, true),
           "no target size refused");
     check(!yr::window_rect_to_clip(nullptr, 16, 1280, 720, true), "null refused");
+
+    // ---- (yexprect2) where the corners come from: the uniform offsets + remapped entries (a record keeps both; the
+    // decompiler's uniformMode it does not). Shapes from the transstd package's vertex records (synthetic values):
+    // FULL_CFILE always 256 registers; REMAPPED with registers 0..2 among others.
+    struct E { uint32_t indexOffset; };
+    const std::vector<E> none, r012{{0}, {16}, {32}}, mixed{{208}, {192}, {32}, {0}, {64}, {16}}, r01{{0}, {16}},
+        r123{{16}, {32}, {48}}, odd{{0}, {16}, {40}}, high{{0}, {16}, {32 + 64}}, far{{0}, {16}, {32 + 512}};
+    check(yr::corner_registers(0, 256, -1, none, 0), "register file (256) = corners");
+    check(yr::corner_registers(64, 4, -1, none, 0), "register file of 4 at an offset");
+    check(!yr::corner_registers(0, 3, -1, none, 0), "register file of 3: the quad's 4th vertex reads register 3");
+    check(!yr::corner_registers(-1, 256, -1, none, 0), "no register file, no remap (a record's default offsets)");
+    check(yr::corner_registers(-1, 0, 0, r012, 0), "remapped 0, 1, 2");
+    check(yr::corner_registers(-1, 0, 32, mixed, 0), "remapped 0..2 among others, any order");
+    check(!yr::corner_registers(-1, 0, 0, r012, 1), "remapped + a uniform block refused");
+    check(!yr::corner_registers(-1, 0, 0, r01, 0), "register 2 missing");
+    check(!yr::corner_registers(-1, 0, 0, r123, 0), "register 0 missing");
+    check(!yr::corner_registers(-1, 0, 0, odd, 0), "a byte offset inside a register is not one");
+    check(!yr::corner_registers(-1, 0, 0, high, 0), "register 6 is not register 2");
+    check(!yr::corner_registers(-1, 0, 0, far, 0), "register 34 is not register 2 (no shift past the mask)");
+    check(!yr::corner_registers(-1, 0, -1, r012, 0), "entries without the remapped array (offset -1) refused");
+    check(!yr::corner_registers(-1, 0, 0, none, 0), "remapped array without entries");
 
     std::printf("test_rect: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

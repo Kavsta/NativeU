@@ -59,11 +59,17 @@ inline int bits_down(uint64_t m) {
 // down the shot chord sees nothing, so one hold never fires two chords. `bits` are the chord's buttons, `minus` the veto.
 // g_shot_second (yexp_exit_switch.cpp) holding this: the next picture is the user's (shot-<frame>.png); >= 0: YEXP_SHOT_AT_S
 inline constexpr int kUserShot = -2;
+// (yexprect2) g_shot_second holding this: the next picture is a route's `shot` (yexp_route.cpp), route-<frame>.png in the
+// run folder. Before, route shots went to <home>/captures/<frame>/, so they were not beside the run's log.
+inline constexpr int kRouteShot = -3;
 inline uint64_t shot_chord_input(uint64_t held, uint64_t minus) { return (held & minus) ? 0 : held; }
 // The word: on unless it is "0" (an arm's env may turn it off; the chord does nothing until it is held)
 inline bool shot_chord_on(const char* word) { return !(word && word[0] == '0' && word[1] == '\0'); }
 // The user picture's names: the swap / frame number it was presented on
 inline int shot_name(char* out, size_t cap, unsigned long long frame) { return snprintf(out, cap, "shot-%llu.png", frame); }
+inline int route_shot_name(char* out, size_t cap, unsigned long long frame) {
+    return snprintf(out, cap, "route-%llu.png", frame);
+}
 
 // Frame modes of the game (setFrameMode 0x02BD98FC): 0/3/6 = 60 fps, 1/4 = 30, 2/5 = 20. requestFrameMode (0x02B38D54)
 // knows only 0 and 1. With the level-30 word on, every request for 0 becomes 1; off, the game gets what it asked.

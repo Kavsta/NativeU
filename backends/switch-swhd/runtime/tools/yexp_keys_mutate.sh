@@ -48,6 +48,9 @@ shot: word off by default|return !(word && word[0] == '0' && word[1] == '\0');|r
 shot: prefix 0 turns off|word[0] == '0' && word[1] == '\0'|word[0] == '0'
 shot: name without frame|"shot-%llu.png", frame|"shot-%llu.png", frame / 10
 shot: user marker is idle|inline constexpr int kUserShot = -2;|inline constexpr int kUserShot = -1;
+shot: route marker is idle|inline constexpr int kRouteShot = -3;|inline constexpr int kRouteShot = -1;
+shot: route marker is the user's|inline constexpr int kRouteShot = -3;|inline constexpr int kRouteShot = -2;
+shot: route name in a folder|"route-%llu.png", frame|"captures/%llu.png", frame
 int count not rounded|                long long k = llround(double(n) * factor);|                long long k = (long long)(double(n) * factor);
 int count may reach 0|                if (k < 1) k = 1;|                if (k < 0) k = 0;
 int count not clamped|                if (k > 0x7FFFFFFF) k = 0x7FFFFFFF;|                if (false) k = 0x7FFFFFFF;

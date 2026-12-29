@@ -86,6 +86,27 @@ inline Refusal window_rect_draw(uint16_t flags, uint32_t count, bool indexed, ui
     return kOk;
 }
 
+// (yexprect2) Whether the vertex shader reads its corners from uniform registers 0..2 (3), judged from what BOTH a
+// freshly translated shader and one rebuilt from its translation record carry: the uniform block's offsets
+// (LatteDecompilerOutputUniformOffsets) and the remapped register entries. The decompiler's uniformMode is not read: a
+// record does not store it (shader_from_record leaves 0 = none), so where translation records load, every
+// rect was refused "uniforms" while a fresh translation drew them.
+//   cfileOffset / cfileCount: offset_uniformRegister / count_uniformRegister (vec4s), the register file (FULL_CFILE);
+//     the quad's 4 vertices read registers 0..3, so at least 4 of them.
+//   remappedOffset: offset_remapped (REMAPPED); its register entries (indexOffset, bytes: register n = 16 n) must
+//     include registers 0, 1 and 2, and it may read no uniform block (bufferGroups).
+// Anything else (no uniforms, uniform buffers / FULL_CBANK) is refused.
+template <class Entries>
+inline bool corner_registers(int32_t cfileOffset, int32_t cfileCount, int32_t remappedOffset, const Entries& regs,
+                             size_t bufferGroups) {
+    if (cfileOffset >= 0) return cfileCount >= 4;
+    if (remappedOffset < 0 || bufferGroups != 0) return false;
+    unsigned seen = 0;
+    for (const auto& e : regs)
+        if (e.indexOffset < 64 && e.indexOffset % 16 == 0) seen |= 1u << (e.indexOffset / 16);
+    return (seen & 7u) == 7u;
+}
+
 // Registers 0..3 (16 words, float bits) of the first 3 corners in window pixels -> the clip-space corners of the same
 // rect for a whole-target viewport (window_viewport), as a perimeter quad, w = 1. Winding: the quad lands in the
 // framebuffer (row 0 at the top) with the winding the first 3 corners have there (window space, y down), so the

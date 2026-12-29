@@ -47,6 +47,19 @@ MUTATIONS = [
     ("viewport y up", "-targetH * 0.5f, targetH * 0.5f", "targetH * 0.5f, targetH * 0.5f"),
     ("viewport depth", "halfZ ? 1.0f : 0.5f,", "1.0f,"),
     ("viewport z offset", "halfZ ? 0.0f : 0.5f", "0.0f"),
+    # (yexprect2) corner_registers
+    ("cfile any size", "if (cfileOffset >= 0) return cfileCount >= 4;", "if (cfileOffset >= 0) return true;"),
+    ("cfile 3 enough", "return cfileCount >= 4;", "return cfileCount >= 3;"),
+    ("cfile not taken", "if (cfileOffset >= 0) return cfileCount >= 4;", ""),
+    ("cfile offset 0 refused", "if (cfileOffset >= 0) return", "if (cfileOffset > 0) return"),
+    ("remap offset ignored", "if (remappedOffset < 0 || bufferGroups != 0) return false;", "if (bufferGroups != 0) return false;"),
+    ("remap offset 0 refused", "if (remappedOffset < 0 ||", "if (remappedOffset <= 0 ||"),
+    ("blocks allowed", "if (remappedOffset < 0 || bufferGroups != 0) return false;", "if (remappedOffset < 0) return false;"),
+    ("any register", "return (seen & 7u) == 7u;", "return seen != 0;"),
+    ("register 2 not needed", "return (seen & 7u) == 7u;", "return (seen & 3u) == 3u;"),
+    ("register 0 not needed", "return (seen & 7u) == 7u;", "return (seen & 6u) == 6u;"),
+    ("inside a register", "e.indexOffset < 64 && e.indexOffset % 16 == 0", "e.indexOffset < 64"),
+    ("high registers wrap", "e.indexOffset < 64 && e.indexOffset % 16 == 0", "e.indexOffset % 16 == 0"),
     ("names shifted", '"ok",       "state 0 off"', '"state 0 off", "ok"'),
 ]
 

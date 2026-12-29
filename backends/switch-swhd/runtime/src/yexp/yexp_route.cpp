@@ -21,6 +21,7 @@
 #include "../runtime.h"
 #ifdef __SWITCH__
 #include "../gfx/switch_renderer.h"
+#include "yexp_keys.h"  // (yexprect2) kRouteShot
 #endif
 #endif
 
@@ -29,6 +30,9 @@ extern std::atomic<bool> g_yexp_draw_table_request, g_yexp_blame_request;  // gx
 #endif
 
 namespace yexp {
+#if !defined(YEXP_ROUTE_TEST) && defined(__SWITCH__)
+extern std::atomic<int> g_shot_second;  // yexp_exit_switch.cpp: the next picture's name (keys::kRouteShot: a route shot)
+#endif
 
 namespace {
 
@@ -231,12 +235,21 @@ void route_on_swap() {
         static const bool table = getenv("YEXP_DRAW_TABLE") != nullptr;
         if (table) g_yexp_draw_table_request = true;
         uint64_t frame = 0;
+        const char* name = "frame_";  // (captures/<frame>/frame_<frame>.png)
 #ifdef __SWITCH__
         if (a.kind == 'c') gfxsw::request_capture();
-        else frame = gfxsw::request_pictures();
+        else {
+            // (yexprect2) the window picture into the run folder as route-<frame>.png (gfx/deko/capture.cpp); while another named picture is pending, this one goes to captures/<frame>/ as before
+            int idle = -1;
+            const bool named = g_shot_second.compare_exchange_strong(idle, keys::kRouteShot);
+            frame = gfxsw::request_pictures();
+            if (named) name = "route-";
+            else LOG("[route] swap %llu: a named picture is pending, this shot goes to captures/",
+                            (unsigned long long)swap);
+        }
 #endif
-        LOG("[route] swap %llu: %s %zu, frame_%llu.png", (unsigned long long)swap, a.kind == 'c' ? "capture" : "shot", i + 1,
-            (unsigned long long)frame);
+        LOG("[route] swap %llu: %s %zu, %s%llu.png", (unsigned long long)swap, a.kind == 'c' ? "capture" : "shot", i + 1,
+            name, (unsigned long long)frame);
     }
 }
 

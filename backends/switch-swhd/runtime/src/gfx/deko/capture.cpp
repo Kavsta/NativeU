@@ -876,6 +876,10 @@ void capture_present(const DkImage& window, uint32_t ww, uint32_t wh, const Pres
             yexp::keys::shot_name(shot_name, sizeof shot_name, (unsigned long long)frame);
             shot = 0;
             LOG("[shot] user frame %llu -> %s", (unsigned long long)frame, yexp::run_file(shot_name).c_str());
+        } else if (asked == yexp::keys::kRouteShot) {  // (yexprect2) a route's shot, beside the log
+            yexp::keys::route_shot_name(shot_name, sizeof shot_name, (unsigned long long)frame);
+            shot = 0;
+            LOG("[shot] route frame %llu -> %s", (unsigned long long)frame, yexp::run_file(shot_name).c_str());
         } else {
             snprintf(shot_name, sizeof shot_name, "frame-%03ds.png", shot);
         }

@@ -178,6 +178,10 @@ int main() {
         char nm[32];
         CHECK(shot_name(nm, sizeof nm, 4711) == 13 && !strcmp(nm, "shot-4711.png"));
         CHECK(kUserShot < -1);  // never a second of YEXP_SHOT_AT_S, never the idle -1
+        // (yexprect2) a route's shot: its own marker, a plain run-folder name ([A-Za-z0-9_.-], .png)
+        CHECK(kRouteShot < -1 && kRouteShot != kUserShot);
+        CHECK(route_shot_name(nm, sizeof nm, 2276) == 14 && !strcmp(nm, "route-2276.png"));
+        CHECK(route_shot_name(nm, 8, 2276) == 14 && !strcmp(nm, "route-2"));  // (snprintf: cut, terminated)
     }
     {  // (yexptongue) a step count: rounded, at least 1, put back; a count of 0 or less left alone
         ScaledWord n{0x102B7228, 0.5f, "TNG_ints"};
