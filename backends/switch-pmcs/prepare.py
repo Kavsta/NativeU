@@ -13,9 +13,9 @@ SWHD = HERE.parent / "switch-swhd"
 UPSTREAM = "https://github.com/itouchdennis/scbl-nx.git"
 REVISION = "08baf3c77ec441b3740a7c54371a8f999af1d28f"
 BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
-YOSHI_TREE = "0c956a007c0c519901f0d6c4dac589d90ed235f5"
-PMCS_TREE = "5b28dea7fbafe0d3d1b212e74ecec806d86ca7ec"
-REVIEWED_TREE = "84e028e67d8d195fd6017b074cce5ab7a134ad5a"
+YOSHI_TREE = "9745393280d6cb476d3717cc1a9b708fce9ac857"
+PMCS_TREE = "b5de4c0baca8ad9508d8a9c1ed99fdda0c050783"
+REVIEWED_TREE = "9dd5e29945534a0aafa8e8a1f4f6ecd70c2be1dc"
 
 
 def install(root, dest, rel, mode="100644", *, new=False):

@@ -30,7 +30,7 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the reviewed tree using [the Switch sources included in NativeU](../switch-swhd/). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-84e028e67d8d195fd6017b074cce5ab7a134ad5a
+9dd5e29945534a0aafa8e8a1f4f6ecd70c2be1dc
 ```
 
 The [36 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 60 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
