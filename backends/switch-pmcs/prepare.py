@@ -17,6 +17,12 @@ YOSHI_TREE = "0c956a007c0c519901f0d6c4dac589d90ed235f5"
 PMCS_TREE = "5b28dea7fbafe0d3d1b212e74ecec806d86ca7ec"
 REVIEWED_TREE = "84e028e67d8d195fd6017b074cce5ab7a134ad5a"
 
+VARIANT_TREES = {
+    "lab": REVIEWED_TREE,
+    "player": "8e546a2a19a1992483bad717a6b409fbb58fc4f6",
+    "clock-test": "2fefbad0e28d4d8d2791b8644648a374f2c9b047",
+}
+
 
 def install(root, dest, rel, mode="100644", *, new=False):
     path = Path(rel)
@@ -33,7 +39,9 @@ def install(root, dest, rel, mode="100644", *, new=False):
     dst.chmod(int(mode, 8) & 0o777)
 
 
-def prepare(dest, title="pmcs", cache=None):
+def prepare(dest, title="pmcs", cache=None, variant="lab"):
+    if variant not in VARIANT_TREES or (variant != "lab" and title != "pmcs"):
+        raise ValueError("Player and clock-test variants require Color Splash EU")
     if title not in ("pmcs", "yoshi"):
         raise ValueError("Unknown Switch title")
     dest = dest.expanduser().resolve()
@@ -102,7 +110,19 @@ def prepare(dest, title="pmcs", cache=None):
         git("add", "--", guide, *added)
         git("diff", "--cached", "--check", PMCS_TREE)
         verify(REVIEWED_TREE)
-    print(f"Verified Color Splash EU source tree {REVIEWED_TREE}\nBuild from {dest}")
+        # Each optional layer is based on the exact same checked lab tree.
+        # The timing experiment must never enter a manual player build.
+        if variant != "lab":
+            layer = HERE / "variants" / variant
+            git("apply", "--index", "--unidiff-zero", "--whitespace=error",
+                str(layer / "runtime.patch"))
+            extra = (layer / "overlay.txt").read_text().splitlines()
+            for rel in extra:
+                install(layer, dest, rel, new=True)
+            git("add", "--", *extra)
+            git("diff", "--cached", "--check", REVIEWED_TREE)
+            verify(VARIANT_TREES[variant])
+    print(f"Verified Color Splash EU source tree {VARIANT_TREES[variant]}\nBuild from {dest}")
 
 
 if __name__ == "__main__":
@@ -110,5 +130,9 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path, help="New directory under an existing parent")
     parser.add_argument("--title", choices=("pmcs", "yoshi"), default="pmcs")
     parser.add_argument("--cache", type=Path, help="Trusted local Git repository containing the scbl-nx base")
+    parser.add_argument("--variant", choices=tuple(VARIANT_TREES), default="lab",
+                        help="Select the PMCS source layer. The default lab stays unchanged.")
     args = parser.parse_args()
-    prepare(args.destination, args.title, args.cache)
+    if args.title != "pmcs" and args.variant != "lab":
+        parser.error("--variant player and clock-test require --title pmcs")
+    prepare(args.destination, args.title, args.cache, args.variant)

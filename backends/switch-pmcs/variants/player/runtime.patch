@@ -1,0 +1,172 @@
+diff --git a/cmake/ScblSwitch.cmake b/cmake/ScblSwitch.cmake
+index d23708e8a19b36babbb7e54e7f9215241cfae068..3f6e004110fcaebbd94ebe7c0dd11fada96610c5 100644
+--- a/cmake/ScblSwitch.cmake
++++ b/cmake/ScblSwitch.cmake
+@@ -153 +153,11 @@ macro(scbl_switch_executable)
+-    nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "${YEXP_NACP_NAME}" AUTHOR "yoshi-exp"
++    option(PMCS_PLAYER "Standalone PMCS player with private saves and physical GamePad input" OFF)
++    set(_title_author "yoshi-exp")
++    if(PMCS_PLAYER)
++      if(NOT YEXP_TITLE STREQUAL "pmcs" OR NOT YEXP_HOME STREQUAL "sdmc:/switch/pmcs-eu")
++        message(FATAL_ERROR "Use a dedicated pmcs-eu home for PMCS_PLAYER")
++      endif()
++      set(YEXP_NACP_NAME "Paper Mario: Color Splash")
++      set(_title_author "NativeU")
++      target_compile_definitions(scbl PRIVATE PMCS_PLAYER=1)
++    endif()
++    nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "${YEXP_NACP_NAME}" AUTHOR "${_title_author}"
+diff --git a/runtime/src/gfx/deko/backend.cpp b/runtime/src/gfx/deko/backend.cpp
+index 08bf3f6da33a8b83c50bb206cb0cfb03e48ccf69..a14870be9e98ab39a2d96be60f820100179e524f 100644
+--- a/runtime/src/gfx/deko/backend.cpp
++++ b/runtime/src/gfx/deko/backend.cpp
+@@ -5,0 +6,3 @@
++#ifdef PMCS_PLAYER
++#include "yexp/title_pmcs/single_screen.h"
++#endif
+@@ -1944,0 +1948,13 @@ void present() {
++#ifdef PMCS_PLAYER
++    static pmcsplayer::Display display;
++    static const bool follow = !getenv("PMCS_FOLLOW_SCREEN") || strcmp(getenv("PMCS_FOLLOW_SCREEN"),"0");
++    if (follow && !input::pro_controller() && S.drcScan && S.drcScan->img.valid &&
++        S.drcScan->drcCopyFrame == R.frame) {
++        bool primary = false;
++        if (display.follow(S.drcScan->width, S.drcScan->height, primary)) {
++            gfxsw::set_gamepad_view(primary);
++            LOG("[pmcs-view] frame %llu: primary=%s DRC=%ux%u", (unsigned long long)frame,
++                primary ? "GamePad" : "TV", S.drcScan->width, S.drcScan->height);
++        }
++    }
++#endif
+diff --git a/runtime/src/hle/system_stubs.cpp b/runtime/src/hle/system_stubs.cpp
+index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d78d105d6 100644
+--- a/runtime/src/hle/system_stubs.cpp
++++ b/runtime/src/hle/system_stubs.cpp
+@@ -8,0 +9,3 @@
++#ifdef PMCS_PLAYER
++#include "../yexp/title_pmcs/player_controls.h"
++#endif
+@@ -90 +93,11 @@ HLE(vpad, VPADRead) {
+-    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // touch panel: no touch (invalid XY)
++#ifdef PMCS_PLAYER
++    const auto point = pmcsplayer::contact(p.touch, p.tx, p.ty);
++    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) {
++        st16(st + tp, point.x);
++        st16(st + tp + 2, point.y);
++        st16(st + tp + 4, point.down);
++        st16(st + tp + 6, point.invalid);
++    }
++#else
++    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // no touch
++#endif
+diff --git a/runtime/src/platform/input_switch.cpp b/runtime/src/platform/input_switch.cpp
+index f985f91639669c569dfae3ab7349bc37311ad1f0..38b7cf60572f9b7d74149dea5b4c5db343eeb8be 100644
+--- a/runtime/src/platform/input_switch.cpp
++++ b/runtime/src/platform/input_switch.cpp
+@@ -27,0 +28,3 @@
++#ifdef PMCS_PLAYER
++#include "../yexp/title_pmcs/player_controls.h"
++#endif
+@@ -333,0 +337,5 @@ void update() {
++#ifdef PMCS_PLAYER
++    static pmcsplayer::Toggle view;
++    if (view.step(s.buttons, kZL | kZR | kMinus))
++        gfxsw::set_gamepad_view(!gfxsw::gamepad_view());
++#endif
+diff --git a/runtime/src/scbl/pad.h b/runtime/src/scbl/pad.h
+index ee778144f5136aa9af822fc2339e184bc79d343a..071312142cbf008bb189a303ef9d015ba9e85111 100644
+--- a/runtime/src/scbl/pad.h
++++ b/runtime/src/scbl/pad.h
+@@ -17,0 +18,4 @@ struct State {
++#ifdef PMCS_PLAYER
++    bool touch = false;
++    float tx = 0, ty = 0;
++#endif
+diff --git a/runtime/src/yexp/title_pmcs/lab_frames.cpp b/runtime/src/yexp/title_pmcs/lab_frames.cpp
+index 6ecb53ce5cda0c1f31b8bd4998ba12c1e8548eab..01d6ca713330708543d6ef01bef346e454a67d34 100644
+--- a/runtime/src/yexp/title_pmcs/lab_frames.cpp
++++ b/runtime/src/yexp/title_pmcs/lab_frames.cpp
+@@ -14,0 +15 @@ static std::atomic<uint32_t> length{0};
++// The measurements are part of the lab build. Keep movie counters in lab_frames.h for the decoder.
+@@ -15,0 +17,3 @@ void push(uint64_t ns,uint64_t draws,bool picture,float scale,double busy,uint64
++#ifdef PMCS_PLAYER
++    return;
++#endif
+@@ -32,0 +37,3 @@ void slow(char kind,uint32_t guest,uint32_t key,uint32_t lr,uint64_t ns){
++#ifdef PMCS_PLAYER
++    return;
++#endif
+@@ -39,0 +47,3 @@ void finish() {
++#ifdef PMCS_PLAYER
++    return;
++#endif
+@@ -79,0 +90,3 @@ void health() {
++#ifdef PMCS_PLAYER
++    return;
++#endif
+diff --git a/runtime/src/yexp/yexp_home.cpp b/runtime/src/yexp/yexp_home.cpp
+index 1d48dd9e015262d5cd214bd3c57ff5ae1e4c7c40..abd39b4e76fcabdf01face457f6207bbf50e8f10 100644
+--- a/runtime/src/yexp/yexp_home.cpp
++++ b/runtime/src/yexp/yexp_home.cpp
+@@ -81 +81 @@ bool write_allowed(const std::string& path, const char* what) {
+-#ifdef __SWITCH__
++#if defined(__SWITCH__) && !defined(PMCS_PLAYER)
+diff --git a/runtime/src/yexp/yexp_main.cpp b/runtime/src/yexp/yexp_main.cpp
+index f6491c1e016daa510484b87a0868a8b88d7b247d..b5552be9db1b602aeefa633ab48a8fc86079c51c 100644
+--- a/runtime/src/yexp/yexp_main.cpp
++++ b/runtime/src/yexp/yexp_main.cpp
+@@ -26,0 +27,3 @@
++#ifdef PMCS_PLAYER
++#include "title_pmcs/single_screen.h"
++#endif
+@@ -89,0 +93,4 @@ static const std::vector<std::string>& launch_args() {
++#ifdef PMCS_PLAYER
++        // Launchers can pass arguments and the rig can leave an argv.txt. Never inherit either.
++        return std::vector<std::string>{};
++#endif
+@@ -117,0 +125,6 @@ static constexpr const char* kDefaults[][2] = {
++#ifdef PMCS_PLAYER
++    {"YEXP_GAME_DIR", "sdmc:/switch/nxport-000500001f600b00/content"},
++    {"YEXP_SAVE_DIR", YEXP_HOME "/save"}, {"WWHD_FPS","0"}, {"YEXP_STATS","0"},
++    {"PMCS_TV","1"}, {"WWHD_RES_SCALE","1.0"}, {"WWHD_DK_UF_CACHE","1"},
++    {"YEXP_DKSH_PACK",YEXP_HOME "/pmcs-eu-83886b73e5d34538.nxpak"},
++#endif
+@@ -172,0 +186,13 @@ static void switch_start() {
++#ifdef PMCS_PLAYER
++    const char* const agent = nullptr;
++    mkdir((home + "/save").c_str(), 0777);
++    yexp::set_run_dir(home + "/logs");
++    mkdir(yexp::run_dir().c_str(), 0777);
++    const std::string name = "player.log";
++    const std::string current = yexp::run_file(name);
++    if (access(current.c_str(), F_OK) == 0) {
++        const std::string previous = yexp::run_file("previous.log");
++        unlink(previous.c_str());
++        rename(current.c_str(), previous.c_str());
++    }
++#else
+@@ -194,0 +221 @@ static void switch_start() {
++#endif
+@@ -267,0 +295,3 @@ int main(int argc, char** argv) {
++#ifdef PMCS_PLAYER
++    argc = 0;  // no --save or --game override from a launcher
++#endif
+@@ -315,0 +346,10 @@ int main(int argc, char** argv) {
++#if defined(PMCS_PLAYER) && defined(__SWITCH__)
++    // Confine first-boot settings to this player's private directory.
++    if (config::save_dir == YEXP_HOME "/save" && !pad::pro_controller() &&
++        (!getenv("PMCS_SINGLE_SCREEN") || strcmp(getenv("PMCS_SINGLE_SCREEN"), "0"))) {
++        const auto init = pmcsplayer::initial_preference(config::save_dir);
++        LOG("[pmcs-view] single-screen preference: %s",
++            init == pmcsplayer::Preference::Created ? "GamePad default" :
++            init == pmcsplayer::Preference::Existing ? "kept previous choice" : "unavailable; use Minus on title");
++    }
++#endif
+@@ -340 +380,7 @@ int main(int argc, char** argv) {
+-        return pad::State{p.buttons, p.lx, p.ly, p.rx, p.ry};
++        pad::State out{p.buttons, p.lx, p.ly, p.rx, p.ry};
++#ifdef PMCS_PLAYER
++        out.touch = p.touch;
++        out.tx = p.tx;
++        out.ty = p.ty;
++#endif
++        return out;
