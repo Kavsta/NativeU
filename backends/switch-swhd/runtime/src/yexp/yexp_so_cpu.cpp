@@ -127,6 +127,7 @@ struct Kernel {
     std::vector<Step> asteps;
     uint32_t segments = 0;
     const AotKernel* aot = nullptr;
+    bool useWhole = false;  // (base/p7) set_whole: run draws with aot->whole when they fit
 };
 void KernelDeleter::operator()(Kernel* k) const { delete k; }
 uint32_t write_mask(const Kernel& k) { return k.writeMask; }
@@ -434,23 +435,24 @@ uint32_t fmt_bytes(uint32_t fmt) {
 
 // Cemu's LatteDecompiler_emitAttributeDecodeGLSL for the formats Yoshi's stream-out fetch shaders use (census of the
 // game's stream-out pipelines); everything else is refused (false).
-bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
+// (base/p7) one function per format (decode_fmt<F>: the case of that format), so a loop over lanes can call the one of
+// its attribute's format without the switch per lane (the whole-program path's inputs); decode_attr dispatches to them.
+namespace {
+template <uint32_t F> inline bool decode_fmt(const Attr& a, const uint8_t* p, uint32_t out[4]) {
     out[0] = out[1] = out[2] = out[3] = 0;
-    const uint32_t fmt = a.format;
+    constexpr uint32_t fmt = F;
     auto u32 = [&](int i) {
         const uint32_t v = rd32le(p + 4 * i);
         return a.endian == 2 ? __builtin_bswap32(v) : v;
     };
-    switch (fmt) {
-    case 0x0E: case 0x1E: case 0x30: case 0x23:    // 32-bit float vectors (scaled): raw bits
-    case 0x0D: case 0x1D: case 0x2F: case 0x22: {  // 32-bit integer vectors (int): raw bits
+    if constexpr (F == 0x0E || F == 0x1E || F == 0x30 || F == 0x23 ||  // 32-bit float vectors (scaled): raw bits
+                  F == 0x0D || F == 0x1D || F == 0x2F || F == 0x22) {   // 32-bit integer vectors (int): raw bits
         const bool isFloat = fmt == 0x0E || fmt == 0x1E || fmt == 0x30 || fmt == 0x23;
         if (a.endian == 1 || a.nfa != (isFloat ? 2 : 1)) return false;
         const int n = int(fmt_bytes(fmt) / 4);
         for (int i = 0; i < n; i++) out[i] = u32(i);
         return true;
-    }
-    case 0x19: {  // 2_10_10_10, normalized
+    } else if constexpr (F == 0x19) {  // 2_10_10_10, normalized
         if (a.nfa != 0 || a.endian == 1) return false;
         const uint32_t v = u32(0);
         int32_t c[3] = {int32_t(v & 0x3FF), int32_t((v >> 10) & 0x3FF), int32_t((v >> 20) & 0x3FF)};
@@ -463,8 +465,7 @@ bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
         }
         out[3] = b32(float(v >> 30) * (1.0f / 3.0f));
         return true;
-    }
-    case 0x1A: {  // 8_8_8_8
+    } else if constexpr (F == 0x1A) {  // 8_8_8_8
         uint8_t b[4];
         if (a.endian == 2) for (int i = 0; i < 4; i++) b[i] = p[3 - i];  // (attrDataSem.wzyx)
         else if (a.endian == 0) memcpy(b, p, 4);
@@ -477,8 +478,7 @@ bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
             else return false;
         }
         return true;
-    }
-    case 0x20: {  // 16_16_16_16_FLOAT
+    } else if constexpr (F == 0x20) {  // 16_16_16_16_FLOAT
         if (a.nfa != 2 || a.endian == 2) return false;
         for (int i = 0; i < 4; i++) {
             uint16_t h = rd16le(p + 2 * i);
@@ -486,8 +486,7 @@ bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
             out[i] = b32(half_to_float(h));
         }
         return true;
-    }
-    case 0x07: {  // 8_8 (no swap)
+    } else if constexpr (F == 0x07) {  // 8_8 (no swap)
         if (a.endian != 0 || a.isSigned) return false;
         for (int i = 0; i < 2; i++) {
             if (a.nfa == 0) out[i] = b32(float(p[i]) / 255.0f);
@@ -495,16 +494,81 @@ bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
             else if (a.nfa == 2) out[i] = b32(float(p[i]));
         }
         return true;
-    }
-    case 0x01: {  // 8 (no swap)
+    } else if constexpr (F == 0x01) {  // 8 (no swap)
         if (a.endian != 0 || a.isSigned) return false;
         if (a.nfa == 0) out[0] = b32(float(p[0]) / 255.0f);
         else if (a.nfa == 1) out[0] = p[0];
         else return false;
         return true;
+    } else {
+        (void)a;
+        (void)p;
+        (void)u32;
+        return false;
     }
-    default: return false;
+}
+using DecodeFn = bool (*)(const Attr&, const uint8_t*, uint32_t*);
+// the decoder of a format, null for a refused one
+DecodeFn decoder_of(uint32_t fmt) {
+    switch (fmt) {
+    case 0x0E: return decode_fmt<0x0E>;
+    case 0x1E: return decode_fmt<0x1E>;
+    case 0x30: return decode_fmt<0x30>;
+    case 0x23: return decode_fmt<0x23>;
+    case 0x0D: return decode_fmt<0x0D>;
+    case 0x1D: return decode_fmt<0x1D>;
+    case 0x2F: return decode_fmt<0x2F>;
+    case 0x22: return decode_fmt<0x22>;
+    case 0x19: return decode_fmt<0x19>;
+    case 0x1A: return decode_fmt<0x1A>;
+    case 0x20: return decode_fmt<0x20>;
+    case 0x07: return decode_fmt<0x07>;
+    case 0x01: return decode_fmt<0x01>;
+    default: return nullptr;
     }
+}
+// (base/p7) the whole-program path's inputs of one attribute whose element range is readable whole: one call of the
+// format's decoder per lane, the selects as the engine's per-lane loop
+template <uint32_t F>
+void decode_lanes(const Attr& at, const uint8_t* base, uint32_t stride, const uint32_t* idx, uint32_t n, uint32_t* const dstc[4]) {
+    const uint32_t one = at.nfa == 1 ? 1u : 0x3F800000u;
+    for (uint32_t l = 0; l < n; l++) {
+        uint32_t v[4];
+        decode_fmt<F>(at, base + (uint64_t(idx[l]) * stride + at.offset), v);
+        for (int c = 0; c < 4; c++) {
+            const uint8_t s = at.ds[c];
+            if (dstc[c]) dstc[c][l] = s < 4 ? v[s] : s == 4 ? 0u : s == 5 ? one : 0u;
+        }
+    }
+}
+using LanesFn = void (*)(const Attr&, const uint8_t*, uint32_t, const uint32_t*, uint32_t, uint32_t* const*);
+LanesFn lanes_of(uint32_t fmt) {
+    switch (fmt) {
+    case 0x0E: return decode_lanes<0x0E>;
+    case 0x1E: return decode_lanes<0x1E>;
+    case 0x30: return decode_lanes<0x30>;
+    case 0x23: return decode_lanes<0x23>;
+    case 0x0D: return decode_lanes<0x0D>;
+    case 0x1D: return decode_lanes<0x1D>;
+    case 0x2F: return decode_lanes<0x2F>;
+    case 0x22: return decode_lanes<0x22>;
+    case 0x19: return decode_lanes<0x19>;
+    case 0x1A: return decode_lanes<0x1A>;
+    case 0x20: return decode_lanes<0x20>;
+    case 0x07: return decode_lanes<0x07>;
+    case 0x01: return decode_lanes<0x01>;
+    default: return nullptr;
+    }
+}
+}  // namespace
+
+bool decode_attr(const Attr& a, const uint8_t* p, uint32_t out[4]) {
+    const DecodeFn f = decoder_of(a.format);
+    if (!f) {
+        out[0] = out[1] = out[2] = out[3] = 0;
+        return false;
+    }
+    return f(a, p, out);
 }
 
 namespace {
@@ -956,8 +1020,20 @@ int run_fast_part(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint
         }
     }
     r.vertices = uint32_t(total);
-    std::vector<uint32_t> rowsBuf(size_t(k.rows) * L + 4 * L);
-    uint32_t* const rows = rowsBuf.data();
+    // (base/p7) the whole-program kernel: asked for this kernel (set_whole) and generated (aot->whole); its scratch is
+    // reused across draws (thread_local: the splitter's helper runs parts at the same time). No row is read before the
+    // chunk wrote it (inputs, cleared rows, constants), so what a scratch row held before does not matter.
+    const bool askWhole = k.useWhole && k.aot && k.aot->whole;
+    std::vector<uint32_t> rowsBuf;
+    uint32_t* rows;
+    if (askWhole) {
+        static thread_local std::vector<uint32_t> scratch;
+        if (scratch.size() < size_t(k.rows) * L + 4 * L) scratch.resize(size_t(k.rows) * L + 4 * L);
+        rows = scratch.data();
+    } else {
+        rowsBuf.assign(size_t(k.rows) * L + 4 * L, 0u);
+        rows = rowsBuf.data();
+    }
     auto row = [&](uint32_t i) { return rows + size_t(i) * L; };
     // ---- the per-draw constants, broadcast
     for (size_t i = 0; i < k.consts.size(); i++) {
@@ -1033,7 +1109,13 @@ int run_fast_part(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint
     }
     const uint8_t r0 = k.gprSlot[0];
     // ---- uniform-block fetches: whole block readable?
-    std::vector<uint8_t> fetchWhole(k.fetches.size());
+    // (base/p7: with the whole-program kernel asked, this and the row lists below reuse per-thread storage)
+    static thread_local std::vector<uint8_t> tlFetchWhole, tlInputs;
+    static thread_local std::vector<uint16_t> tlZrows;
+    std::vector<uint8_t> ownFetchWhole, ownInputs;
+    std::vector<uint16_t> ownZrows;
+    std::vector<uint8_t>& fetchWhole = askWhole ? tlFetchWhole : ownFetchWhole;
+    fetchWhole.assign(k.fetches.size(), 0);
     for (size_t i = 0; i < k.fetches.size(); i++) {
         const uint32_t base = regs[kRegVtxUniformBlock0 + k.fetches[i].block * 7];
         const uint32_t size = regs[kRegVtxUniformBlock0 + k.fetches[i].block * 7 + 1] + 1;
@@ -1049,10 +1131,12 @@ int run_fast_part(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint
 
     // rows to clear per chunk: zeroRows less those the inputs step stores in every lane of every chunk before anything
     // reads them (their zero is never seen)
-    std::vector<uint16_t> zrows;
+    std::vector<uint16_t>& zrows = askWhole ? tlZrows : ownZrows;
+    zrows.clear();
     {
         const uint32_t S4 = uint32_t(k.inputNeeded.size());
-        std::vector<uint8_t> inputs(S4, 0);
+        std::vector<uint8_t>& inputs = askWhole ? tlInputs : ownInputs;
+        inputs.assign(S4, 0);
         if (r0 != 0xFF) inputs[r0 * 4u] = inputs[r0 * 4u + 3] = 1;
         for (uint32_t ai = 0; ai < nin; ai++)
             for (uint32_t c = 0; c < 4; c++) inputs[in[ai].slot * 4u + c] = 1;
@@ -1060,113 +1144,156 @@ int run_fast_part(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint
             if (!(z < S4 && inputs[z] && need[z] && !k.readBeforeInputs[z])) zrows.push_back(z);
     }
 
+    // the inputs step of one chunk (vertices [first, first + n)): the rows a later step can read
+    auto inputs = [&](uint64_t first, uint32_t n) {
+        uint32_t vid[L], inst[L];
+        {  // (one division per chunk: i % count and i / count stepped along the lanes)
+            uint64_t q = first / d.count;
+            uint32_t rem = uint32_t(first % d.count);
+            for (uint32_t l = 0; l < n; l++) {
+                vid[l] = d.baseVertex + rem;
+                inst[l] = uint32_t(q);
+                if (++rem == d.count) {
+                    rem = 0;
+                    q++;
+                }
+            }
+        }
+        // (only the rows a later step can read: build_plan's inputNeeded)
+        if (r0 != 0xFF && need[r0 * 4u + 0]) {
+            uint32_t* x = row(r0 * 4u + 0);
+            for (uint32_t l = 0; l < n; l++) x[l] = vid[l];
+        }
+        if (r0 != 0xFF && need[r0 * 4u + 3]) {
+            uint32_t* w = row(r0 * 4u + 3);
+            for (uint32_t l = 0; l < n; l++) w[l] = inst[l];
+        }
+        // the chunk's vertices are consecutive within one instance: vid = vid[0] + l
+        const bool oneRun = (first / d.count) == ((first + n - 1) / d.count);
+        for (uint32_t ai = 0; ai < nin; ai++) {
+            const In& x = in[ai];
+            const Attr& at = *x.a;
+            const uint32_t one = at.nfa == 1 ? 1u : 0x3F800000u;
+            uint32_t* dstc[4];
+            for (int c = 0; c < 4; c++) dstc[c] = need[x.slot * 4u + c] ? row(uint32_t(x.slot) * 4 + c) : nullptr;
+            if (x.whole && x.raw && !at.perInstance && oneRun) {
+                // plain 32-bit words at a fixed stride: one strided copy per component
+                const uint8_t* p = mem.base + x.addr + (uint64_t(vid[0]) * x.stride + at.offset);
+                const uint32_t nw = x.nb / 4, st = x.stride;
+                uint32_t l0 = 0;  // lanes [0, l0) already stored by the 4 x 4 transpose
+#if defined(__aarch64__)
+                // 4-word elements: 4 vertices' elements loaded whole and transposed into the 4 rows (the words
+                // are only moved: the same bits as the per-component copies below)
+                if (nw == 4) {
+                    l0 = n & ~3u;
+                    for (uint32_t l = 0; l < l0; l += 4) {
+                        uint32x4_t v[4];
+                        for (int j = 0; j < 4; j++) {
+                            v[j] = vld1q_u32(reinterpret_cast<const uint32_t*>(p + size_t(l + j) * st));
+                            if (at.endian == 2) v[j] = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(v[j])));
+                        }
+                        const uint32x4_t t0 = vtrn1q_u32(v[0], v[1]), t1 = vtrn2q_u32(v[0], v[1]);
+                        const uint32x4_t t2 = vtrn1q_u32(v[2], v[3]), t3 = vtrn2q_u32(v[2], v[3]);
+                        uint32x4_t col[4];
+                        col[0] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                        col[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                        col[2] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+                        col[3] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+                        for (int c = 0; c < 4; c++)
+                            if (dstc[c] && at.ds[c] < 4) vst1q_u32(dstc[c] + l, col[at.ds[c]]);
+                    }
+                }
+#endif
+                for (int c = 0; c < 4; c++) {
+                    const uint8_t sel = at.ds[c];
+                    uint32_t* __restrict o = dstc[c];
+                    if (!o) continue;
+                    if (sel < nw) {
+                        const uint8_t* q = p + 4u * sel;
+                        if (at.endian == 2)
+                            for (uint32_t l = l0; l < n; l++) o[l] = __builtin_bswap32(rd32le(q + size_t(l) * st));
+                        else
+                            for (uint32_t l = l0; l < n; l++) o[l] = rd32le(q + size_t(l) * st);
+                    } else {
+                        const uint32_t v = sel == 5 ? one : 0u;  // (a component past the format reads 0)
+                        for (uint32_t l = 0; l < n; l++) o[l] = v;
+                    }
+                }
+                continue;
+            }
+            if (askWhole && x.whole && at.buffer < 16) {  // (base/p7) one decoder per attribute, not a switch per lane
+                uint32_t idx[L];
+                for (uint32_t l = 0; l < n; l++) idx[l] = at.perInstance ? inst[l] / std::max<uint32_t>(at.divisor, 1) : vid[l];
+                lanes_of(at.format)(at, mem.base + x.addr, x.stride, idx, n, dstc);
+                continue;
+            }
+            for (uint32_t l = 0; l < n; l++) {
+                uint32_t v[4] = {0, 0, 0, 0};
+                if (at.buffer < 16) {
+                    const uint32_t idx = at.perInstance ? inst[l] / std::max<uint32_t>(at.divisor, 1) : vid[l];
+                    const uint64_t off = uint64_t(idx) * x.stride + at.offset;
+                    if (x.whole) {
+                        const uint8_t* p = mem.base + x.addr + off;
+                        if (x.raw) {
+                            const uint32_t nw = x.nb / 4;
+                            for (uint32_t c = 0; c < nw; c++) {
+                                const uint32_t w = rd32le(p + 4 * c);
+                                v[c] = at.endian == 2 ? __builtin_bswap32(w) : w;
+                            }
+                        } else
+                            decode_attr(at, p, v);
+                    } else if (x.addr && x.nb && off + x.nb <= x.size &&
+                               mem.readable(x.addr + uint32_t(off), x.nb)) {
+                        decode_attr(at, mem.base + x.addr + off, v);
+                    } else
+                        r.oobFetches++;
+                }
+                for (int c = 0; c < 4; c++) {
+                    const uint8_t s = at.ds[c];
+                    if (dstc[c]) dstc[c][l] = s < 4 ? v[s] : s == 4 ? 0u : s == 5 ? one : 0u;
+                }
+            }
+        }
+    };
+    // (base/p7) whole-program kernel for this draw: every uniform block it fetches from is readable whole (its loads then
+    // need no check) and the draw is split_safe (no stream-out range overlaps another, an attribute buffer or a block it
+    // reads: the kernel stores 4 lanes' records before the next lanes' fetches, the engine a chunk's step by step)
+    bool whole = false;
+    WholeCtx wc;
+    if (askWhole) {
+        whole = true;
+        for (size_t i = 0; i < k.fetches.size(); i++) whole = whole && fetchWhole[i];
+        whole = whole && split_safe(k, regs, attrs, attrCount, d);
+        r.whole = whole ? 1 : 2;
+        if (whole) {
+            wc.rows = rows;
+            for (size_t i = 0; i < k.fetches.size(); i++) {
+                const uint32_t base = regs[kRegVtxUniformBlock0 + k.fetches[i].block * 7];
+                const uint32_t size = regs[kRegVtxUniformBlock0 + k.fetches[i].block * 7 + 1] + 1;
+                wc.fetchBase[i] = mem.base + base;
+                wc.fetchLast[i] = size >= 16 ? size / 16 - 1 : 0;
+            }
+            for (uint32_t b = 0; b < 4; b++) wc.streamStride[b] = stride[b];
+        }
+    }
+
     for (uint64_t first = lo; first < hi; first += L) {
         const uint32_t n = uint32_t(std::min<uint64_t>(L, hi - first));
         for (uint16_t z : zrows) std::fill_n(row(z), L, 0u);
+        if (whole) {
+            inputs(first, n);
+            wc.n = n;
+            for (uint32_t b = 0; b < 4; b++) {
+                const uint32_t m = cap[b] && first < cap[b] ? uint32_t(std::min<uint64_t>(n, cap[b] - first)) : 0;
+                wc.streamRoom[b] = m;
+                wc.streamDst[b] = m ? mem.base + dst[b] + first * stride[b] : nullptr;
+            }
+            aot->whole(wc);
+            continue;
+        }
         for (const Step& st : steps) {
             if (st.kind == kInputs) {
-                uint32_t vid[L], inst[L];
-                {  // (one division per chunk: i % count and i / count stepped along the lanes)
-                    uint64_t q = first / d.count;
-                    uint32_t rem = uint32_t(first % d.count);
-                    for (uint32_t l = 0; l < n; l++) {
-                        vid[l] = d.baseVertex + rem;
-                        inst[l] = uint32_t(q);
-                        if (++rem == d.count) {
-                            rem = 0;
-                            q++;
-                        }
-                    }
-                }
-                // (only the rows a later step can read: build_plan's inputNeeded)
-                if (r0 != 0xFF && need[r0 * 4u + 0]) {
-                    uint32_t* x = row(r0 * 4u + 0);
-                    for (uint32_t l = 0; l < n; l++) x[l] = vid[l];
-                }
-                if (r0 != 0xFF && need[r0 * 4u + 3]) {
-                    uint32_t* w = row(r0 * 4u + 3);
-                    for (uint32_t l = 0; l < n; l++) w[l] = inst[l];
-                }
-                // the chunk's vertices are consecutive within one instance: vid = vid[0] + l
-                const bool oneRun = (first / d.count) == ((first + n - 1) / d.count);
-                for (uint32_t ai = 0; ai < nin; ai++) {
-                    const In& x = in[ai];
-                    const Attr& at = *x.a;
-                    const uint32_t one = at.nfa == 1 ? 1u : 0x3F800000u;
-                    uint32_t* dstc[4];
-                    for (int c = 0; c < 4; c++) dstc[c] = need[x.slot * 4u + c] ? row(uint32_t(x.slot) * 4 + c) : nullptr;
-                    if (x.whole && x.raw && !at.perInstance && oneRun) {
-                        // plain 32-bit words at a fixed stride: one strided copy per component
-                        const uint8_t* p = mem.base + x.addr + (uint64_t(vid[0]) * x.stride + at.offset);
-                        const uint32_t nw = x.nb / 4, st = x.stride;
-                        uint32_t l0 = 0;  // lanes [0, l0) already stored by the 4 x 4 transpose
-#if defined(__aarch64__)
-                        // 4-word elements: 4 vertices' elements loaded whole and transposed into the 4 rows (the words
-                        // are only moved: the same bits as the per-component copies below)
-                        if (nw == 4) {
-                            l0 = n & ~3u;
-                            for (uint32_t l = 0; l < l0; l += 4) {
-                                uint32x4_t v[4];
-                                for (int j = 0; j < 4; j++) {
-                                    v[j] = vld1q_u32(reinterpret_cast<const uint32_t*>(p + size_t(l + j) * st));
-                                    if (at.endian == 2) v[j] = vreinterpretq_u32_u8(vrev32q_u8(vreinterpretq_u8_u32(v[j])));
-                                }
-                                const uint32x4_t t0 = vtrn1q_u32(v[0], v[1]), t1 = vtrn2q_u32(v[0], v[1]);
-                                const uint32x4_t t2 = vtrn1q_u32(v[2], v[3]), t3 = vtrn2q_u32(v[2], v[3]);
-                                uint32x4_t col[4];
-                                col[0] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
-                                col[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
-                                col[2] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
-                                col[3] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
-                                for (int c = 0; c < 4; c++)
-                                    if (dstc[c] && at.ds[c] < 4) vst1q_u32(dstc[c] + l, col[at.ds[c]]);
-                            }
-                        }
-#endif
-                        for (int c = 0; c < 4; c++) {
-                            const uint8_t sel = at.ds[c];
-                            uint32_t* __restrict o = dstc[c];
-                            if (!o) continue;
-                            if (sel < nw) {
-                                const uint8_t* q = p + 4u * sel;
-                                if (at.endian == 2)
-                                    for (uint32_t l = l0; l < n; l++) o[l] = __builtin_bswap32(rd32le(q + size_t(l) * st));
-                                else
-                                    for (uint32_t l = l0; l < n; l++) o[l] = rd32le(q + size_t(l) * st);
-                            } else {
-                                const uint32_t v = sel == 5 ? one : 0u;  // (a component past the format reads 0)
-                                for (uint32_t l = 0; l < n; l++) o[l] = v;
-                            }
-                        }
-                        continue;
-                    }
-                    for (uint32_t l = 0; l < n; l++) {
-                        uint32_t v[4] = {0, 0, 0, 0};
-                        if (at.buffer < 16) {
-                            const uint32_t idx = at.perInstance ? inst[l] / std::max<uint32_t>(at.divisor, 1) : vid[l];
-                            const uint64_t off = uint64_t(idx) * x.stride + at.offset;
-                            if (x.whole) {
-                                const uint8_t* p = mem.base + x.addr + off;
-                                if (x.raw) {
-                                    const uint32_t nw = x.nb / 4;
-                                    for (uint32_t c = 0; c < nw; c++) {
-                                        const uint32_t w = rd32le(p + 4 * c);
-                                        v[c] = at.endian == 2 ? __builtin_bswap32(w) : w;
-                                    }
-                                } else
-                                    decode_attr(at, p, v);
-                            } else if (x.addr && x.nb && off + x.nb <= x.size &&
-                                       mem.readable(x.addr + uint32_t(off), x.nb)) {
-                                decode_attr(at, mem.base + x.addr + off, v);
-                            } else
-                                r.oobFetches++;
-                        }
-                        for (int c = 0; c < 4; c++) {
-                            const uint8_t s = at.ds[c];
-                            if (dstc[c]) dstc[c][l] = s < 4 ? v[s] : s == 4 ? 0u : s == 5 ? one : 0u;
-                        }
-                    }
-                }
+                inputs(first, n);
             } else if (st.kind == kFetch) {
                 const Fetch& f = k.fetches[st.index];
                 const uint32_t base = regs[kRegVtxUniformBlock0 + f.block * 7];
@@ -1310,6 +1437,7 @@ int run_fast_part(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint
             }
         }
     }
+    r.oobFetches += wc.oob;
     for (uint32_t b = 0; b < 4; b++) {
         if (!cap[b]) continue;
         r.written[b] = cap[b];
@@ -1428,6 +1556,7 @@ bool run(const Kernel& k, uint32_t* regs, const Attr* attrs, uint32_t attrCount,
     }
     diffs += rf.vertices != rr.vertices || rf.oobFetches != rr.oobFetches;
     rr.verifyDiffs = diffs;
+    rr.whole = rf.whole;  // (base/p7: the fast side's path, for the counters)
     if (res) *res = rr;
     if (why) *why = wr;
     return okr;
@@ -1442,7 +1571,8 @@ int parse_aot(const char* v) {
 
 uint64_t kernel_hash(const Kernel& k) {
     // (2: the generator's version; bump it when emit_kernel changes, so an older local file never attaches)
-    std::vector<uint32_t> w = {2u /* layout of this list + generator version */, k.slots, k.writeMask, uint32_t(k.hasInputs)};
+    // (3, base/p7: the table entries carry the whole-program function)
+    std::vector<uint32_t> w = {3u /* layout of this list + generator version */, k.slots, k.writeMask, uint32_t(k.hasInputs)};
     for (uint32_t i = 0; i < k.slots; i++) w.push_back(k.slotGpr[i]);
     for (const Step& st : k.steps) w.insert(w.end(), {uint32_t(st.kind), st.index});
     for (const AluOp& op : k.ops) {
@@ -1458,6 +1588,16 @@ uint64_t kernel_hash(const Kernel& k) {
 }
 
 bool has_aot(const Kernel& k) { return k.aot != nullptr; }
+
+int parse_whole(const char* v) {
+    if (!v || !*v || *v == '0') return 0;
+    return *v == '2' ? 2 : 1;
+}
+bool set_whole(Kernel& k, bool on) {
+    k.useWhole = on && k.aot && k.aot->whole;
+    return k.useWhole || !on;
+}
+bool has_whole(const Kernel& k) { return k.aot && k.aot->whole; }
 
 bool attach_aot(Kernel& k, const AotKernel* table, size_t count) {
     if (!table) table = aot_table(&count);
@@ -1501,6 +1641,111 @@ std::string hex64(uint64_t h) {
     return t;
 }
 
+// The text of a run of steps with the registers in locals (yso_v, 4 lanes): `cur` names the local holding each register
+// row ("": not read or written yet: loaded from the row at its first read), pv the previous group's unit results.
+struct Emit {
+    const Kernel& k;
+    std::vector<std::string> cur;
+    std::vector<uint8_t> written, constUsed;
+    std::string pv[5], body;
+    bool ok = true;
+    Emit(const Kernel& kk, uint32_t NR) : k(kk), cur(NR), written(NR, 0), constUsed(kk.consts.size(), 0) {}
+    static std::string u(uint64_t v) { return std::to_string(v); }
+    std::string reg(uint32_t r) {
+        if (cur[r].empty()) {
+            cur[r] = "i" + u(r);
+            body += "        const yso_v i" + u(r) + " = yso_ld(R + " + u(r * kLanes) + " + l);\n";
+        }
+        return cur[r];
+    }
+    std::string src(const Operand& o) {
+        std::string v;
+        if (o.kind == kGpr) {
+            v = reg(o.slot * 4u + o.comp);
+        } else if (o.kind == kPv || o.kind == kPs) {
+            v = pv[o.kind == kPs ? 4 : o.comp];
+            if (v.empty()) ok = false;  // (PV / PS across a segment start: the compiler refuses those)
+        } else {
+            constUsed[o.cidx] = 1;
+            v = "c" + u(o.cidx);
+        }
+        if (o.abs) v = "yso_abs(" + v + ")";
+        if (o.neg) v = "yso_neg(" + v + ")";
+        return v;
+    }
+    // one ALU group; false + why on a refusal
+    bool group(uint32_t gi, std::string* why) {
+        const Group& g = k.groups[gi];
+        std::string e[5][3];
+        for (uint32_t x = 0; x < g.count; x++) {
+            const AluOp& op = k.ops[g.first + x];
+            for (int q = 0; q < source_count(op.op); q++) e[x][q] = src(op.s[q]);
+        }
+        if (!ok) {
+            if (why) *why = "PV / PS read at a segment start";
+            return false;
+        }
+        const std::string gn = u(gi);
+        if (g.dot4) {
+            int at[4] = {-1, -1, -1, -1};
+            for (uint32_t x = 0; x < g.count; x++)
+                if (k.ops[g.first + x].unit < 4) at[k.ops[g.first + x].unit] = int(x);
+            const char* mul = k.ops[g.first + uint32_t(at[0])].op == kDot4Ieee ? "yso_mul" : "yso_mulz";
+            auto p = [&](int unit) { return std::string(mul) + "(" + e[at[unit]][0] + ", " + e[at[unit]][1] + ")"; };
+            body += "        const yso_v d" + gn + " = yso_add(yso_add(yso_add(" + p(0) + ", " + p(1) + "), " + p(2) +
+                    "), " + p(3) + ");\n";
+        }
+        std::string t[5], npv[5];
+        for (uint32_t x = 0; x < g.count; x++) {
+            const AluOp& op = k.ops[g.first + x];
+            const std::string a = e[x][0], b = e[x][1], c = e[x][2];
+            std::string v;
+            switch (op.op) {
+            case kDot4: case kDot4Ieee: v = "d" + gn; break;
+            case kNop: v = "yso_dup(0u)"; break;
+            case kMov: v = a; break;
+            case kAdd: v = "yso_add(" + a + ", " + b + ")"; break;
+            case kMul: v = "yso_mulz(" + a + ", " + b + ")"; break;
+            case kMulIeee: v = "yso_mul(" + a + ", " + b + ")"; break;
+            case kMax: v = "yso_max(" + a + ", " + b + ")"; break;
+            case kMin: v = "yso_min(" + a + ", " + b + ")"; break;
+            case kMuladd: v = "yso_add(yso_mulz(" + a + ", " + b + "), " + c + ")"; break;
+            case kMuladdIeee: v = "yso_add(yso_mul(" + a + ", " + b + "), " + c + ")"; break;
+            case kAddInt: v = "yso_iadd(" + a + ", " + b + ")"; break;
+            case kSubInt: v = "yso_isub(" + a + ", " + b + ")"; break;
+            case kMulloInt: v = "yso_imul(" + a + ", " + b + ")"; break;
+            case kCndeInt: v = "yso_cnde(" + a + ", " + b + ", " + c + ")"; break;
+            default:
+                if (why) *why = "instruction without a generator";
+                return false;
+            }
+            if (float_op(op.op) && op.omod) v = "yso_omod" + u(op.omod) + "(" + v + ")";
+            if (float_op(op.op) && op.clamp) v = "yso_clamp(" + v + ")";
+            t[x] = "t" + gn + "_" + u(op.unit);
+            body += "        [[maybe_unused]] const yso_v " + t[x] + " = " + v + ";\n";
+            npv[op.unit] = t[x];
+        }
+        // reads before writes: every source above was resolved before these renames; a later writer of the same
+        // register wins (the reference's write-back order)
+        for (uint32_t x = 0; x < g.count; x++) {
+            const AluOp& op = k.ops[g.first + x];
+            if (!op.write) continue;
+            const uint32_t r = op.dstSlot * 4u + op.dstComp;
+            cur[r] = t[x];
+            written[r] = 1;
+        }
+        for (int q = 0; q < 5; q++) pv[q] = npv[q];
+        return true;
+    }
+    // the used constants, loaded from the rows the engine broadcast (never a literal the compiler could fold)
+    std::string consts() const {
+        std::string out;
+        for (size_t c = 0; c < k.consts.size(); c++)
+            if (constUsed[c]) out += "    const yso_v c" + u(c) + " = yso_dup(R[" + u((k.constBase + c) * kLanes) + "]);\n";
+        return out;
+    }
+};
+
 // one kernel's segment functions (yso_<hash>_s<n>) and its segment table (yso_<hash>_seg)
 bool emit_kernel(const Kernel& k, const std::string& pre, std::string& code, std::string* why) {
     const uint32_t S = std::max<uint32_t>(k.slots, 1), NR = S * 4;
@@ -1514,101 +1759,16 @@ bool emit_kernel(const Kernel& k, const std::string& pre, std::string& code, std
         }
         size_t j = i;
         while (j < k.steps.size() && k.steps[j].kind == kGroup) j++;
-        std::vector<uint8_t> after(NR, 0), written(NR, 0), constUsed(k.consts.size(), 0);
+        std::vector<uint8_t> after(NR, 0);
         for (size_t q = j; q < k.steps.size(); q++) step_reads(k, k.steps[q], after);
-        std::vector<std::string> cur(NR);  // the local holding a register row ("": not read or written yet)
-        std::string pv[5], body;
-        for (size_t gs = i; gs < j; gs++) {
-            const uint32_t gi = k.steps[gs].index;
-            const Group& g = k.groups[gi];
-            bool ok = true;
-            auto src = [&](const Operand& o) -> std::string {
-                std::string v;
-                if (o.kind == kGpr) {
-                    const uint32_t r = o.slot * 4u + o.comp;
-                    if (cur[r].empty()) {
-                        cur[r] = "i" + u(r);
-                        body += "        const yso_v i" + u(r) + " = yso_ld(R + " + u(r * kLanes) + " + l);\n";
-                    }
-                    v = cur[r];
-                } else if (o.kind == kPv || o.kind == kPs) {
-                    v = pv[o.kind == kPs ? 4 : o.comp];
-                    if (v.empty()) ok = false;  // (PV / PS across a segment start: the compiler refuses those)
-                } else {
-                    constUsed[o.cidx] = 1;
-                    v = "c" + u(o.cidx);
-                }
-                if (o.abs) v = "yso_abs(" + v + ")";
-                if (o.neg) v = "yso_neg(" + v + ")";
-                return v;
-            };
-            std::string e[5][3];
-            for (uint32_t x = 0; x < g.count; x++) {
-                const AluOp& op = k.ops[g.first + x];
-                for (int q = 0; q < source_count(op.op); q++) e[x][q] = src(op.s[q]);
-            }
-            if (!ok) {
-                if (why) *why = "PV / PS read at a segment start";
-                return false;
-            }
-            const std::string gn = u(gi);
-            if (g.dot4) {
-                int at[4] = {-1, -1, -1, -1};
-                for (uint32_t x = 0; x < g.count; x++)
-                    if (k.ops[g.first + x].unit < 4) at[k.ops[g.first + x].unit] = int(x);
-                const char* mul = k.ops[g.first + uint32_t(at[0])].op == kDot4Ieee ? "yso_mul" : "yso_mulz";
-                auto p = [&](int unit) { return std::string(mul) + "(" + e[at[unit]][0] + ", " + e[at[unit]][1] + ")"; };
-                body += "        const yso_v d" + gn + " = yso_add(yso_add(yso_add(" + p(0) + ", " + p(1) + "), " + p(2) +
-                        "), " + p(3) + ");\n";
-            }
-            std::string t[5], npv[5];
-            for (uint32_t x = 0; x < g.count; x++) {
-                const AluOp& op = k.ops[g.first + x];
-                const std::string a = e[x][0], b = e[x][1], c = e[x][2];
-                std::string v;
-                switch (op.op) {
-                case kDot4: case kDot4Ieee: v = "d" + gn; break;
-                case kNop: v = "yso_dup(0u)"; break;
-                case kMov: v = a; break;
-                case kAdd: v = "yso_add(" + a + ", " + b + ")"; break;
-                case kMul: v = "yso_mulz(" + a + ", " + b + ")"; break;
-                case kMulIeee: v = "yso_mul(" + a + ", " + b + ")"; break;
-                case kMax: v = "yso_max(" + a + ", " + b + ")"; break;
-                case kMin: v = "yso_min(" + a + ", " + b + ")"; break;
-                case kMuladd: v = "yso_add(yso_mulz(" + a + ", " + b + "), " + c + ")"; break;
-                case kMuladdIeee: v = "yso_add(yso_mul(" + a + ", " + b + "), " + c + ")"; break;
-                case kAddInt: v = "yso_iadd(" + a + ", " + b + ")"; break;
-                case kSubInt: v = "yso_isub(" + a + ", " + b + ")"; break;
-                case kMulloInt: v = "yso_imul(" + a + ", " + b + ")"; break;
-                case kCndeInt: v = "yso_cnde(" + a + ", " + b + ", " + c + ")"; break;
-                default:
-                    if (why) *why = "instruction without a generator";
-                    return false;
-                }
-                if (float_op(op.op) && op.omod) v = "yso_omod" + u(op.omod) + "(" + v + ")";
-                if (float_op(op.op) && op.clamp) v = "yso_clamp(" + v + ")";
-                t[x] = "t" + gn + "_" + u(op.unit);
-                body += "        [[maybe_unused]] const yso_v " + t[x] + " = " + v + ";\n";
-                npv[op.unit] = t[x];
-            }
-            // reads before writes: every source above was resolved before these renames; a later writer of the same
-            // register wins (the reference's write-back order)
-            for (uint32_t x = 0; x < g.count; x++) {
-                const AluOp& op = k.ops[g.first + x];
-                if (!op.write) continue;
-                const uint32_t r = op.dstSlot * 4u + op.dstComp;
-                cur[r] = t[x];
-                written[r] = 1;
-            }
-            for (int q = 0; q < 5; q++) pv[q] = npv[q];
-        }
+        Emit em(k, NR);
+        for (size_t gs = i; gs < j; gs++)
+            if (!em.group(k.steps[gs].index, why)) return false;
         for (uint32_t r = 0; r < NR; r++)
-            if (written[r] && after[r]) body += "        yso_st(R + " + u(r * kLanes) + " + l, " + cur[r] + ");\n";
+            if (em.written[r] && after[r]) em.body += "        yso_st(R + " + u(r * kLanes) + " + l, " + em.cur[r] + ");\n";
         out += "static void " + pre + "_s" + u(seg) + "(uint32_t* __restrict R) {\n    (void)R;\n";
-        for (size_t c = 0; c < k.consts.size(); c++)
-            if (constUsed[c])  // (loaded from the row the engine broadcast: never a literal the compiler could fold)
-                out += "    const yso_v c" + u(c) + " = yso_dup(R[" + u((k.constBase + c) * kLanes) + "]);\n";
-        out += "    for (uint32_t l = 0; l < " + u(kLanes) + "; l += 4) {\n" + body + "    }\n}\n";
+        out += em.consts();
+        out += "    for (uint32_t l = 0; l < " + u(kLanes) + "; l += 4) {\n" + em.body + "    }\n}\n";
         seg++;
         i = j;
     }
@@ -1621,6 +1781,59 @@ bool emit_kernel(const Kernel& k, const std::string& pre, std::string& code, std
         for (uint32_t q = 0; q < seg; q++) out += (q ? ", " : "") + pre + "_s" + u(q);
         out += "};\n";
     }
+    code += out;
+    return true;
+}
+
+// (base/p7) the whole-program function yso_<hash>_w (yexp_so::WholeCtx): every step after the inputs (the engine's) in
+// order, for one chunk, 4 lanes at a time, the values in locals throughout. False + why: not generated (the kernel's
+// segments are unaffected).
+bool emit_whole(const Kernel& k, const std::string& pre, std::string& code, std::string* why) {
+    auto fail = [&](const char* t) {
+        if (why) *why = t;
+        return false;
+    };
+    if (k.steps.empty() || k.steps[0].kind != kInputs) return fail("CALL_FS not the first step");
+    if (k.fetches.size() > 16) return fail("more than 16 fetches");
+    const uint32_t S = std::max<uint32_t>(k.slots, 1), NR = S * 4;
+    auto u = [](uint64_t v) { return std::to_string(v); };
+    Emit em(k, NR);
+    for (size_t i = 1; i < k.steps.size(); i++) {
+        const Step& st = k.steps[i];
+        if (st.kind == kInputs) return fail("a second CALL_FS");
+        if (st.kind == kGroup) {
+            if (!em.group(st.index, why)) return false;
+        } else if (st.kind == kFetch) {
+            const Fetch& f = k.fetches[st.index];
+            const std::string idx = em.reg(f.srcSlot * 4u + f.srcComp);  // (read before the writes below)
+            const std::string fn = "f" + u(st.index);
+            em.body += "        yso_v " + fn + "[4];\n        yso_fetch(c.fetchBase[" + u(st.index) + "], c.fetchLast[" +
+                       u(st.index) + "], " + idx + ", valid, oob, " + fn + ");\n";
+            for (uint32_t cc = 0; cc < 4; cc++) {
+                const uint8_t sel = f.dstSel[cc];
+                if (sel == 7) continue;
+                const uint32_t r = f.dstSlot * 4u + cc;
+                const std::string v = fn + "_" + u(cc);
+                em.body += "        [[maybe_unused]] const yso_v " + v + " = " +
+                           (sel < 4 ? fn + "[" + u(sel) + "]" : sel == 4 ? std::string("yso_dup(0u)") : std::string("yso_one()")) + ";\n";
+                em.cur[r] = v;
+                em.written[r] = 1;
+            }
+        } else {  // kStream
+            const Stream& sm = k.streams[st.index];
+            for (uint32_t cc = 0; cc < sm.comps; cc++) {
+                if (!(sm.compMask >> cc & 1)) continue;
+                const std::string v = em.reg(sm.srcSlot * 4u + cc);
+                em.body += "        yso_stream(c.streamDst[" + u(sm.buffer) + "], " + u((uint64_t(sm.arrayBase) + cc) * 4) +
+                           "ull, c.streamStride[" + u(sm.buffer) + "], c.streamRoom[" + u(sm.buffer) + "], l, " + v + ");\n";
+            }
+        }
+    }
+    std::string out = "static void " + pre + "_w(yexp_so::WholeCtx& c) {\n    uint32_t* __restrict R = c.rows;\n    (void)R;\n";
+    out += em.consts();
+    out += "    uint32_t oob = 0;\n    for (uint32_t l = 0; l < " + u(kLanes) +
+           "; l += 4) {\n        [[maybe_unused]] const uint32_t valid = c.n > l ? c.n - l : 0;\n" + em.body +
+           "    }\n    c.oob += oob;\n}\n";
     code += out;
     return true;
 }
@@ -1644,10 +1857,14 @@ std::string emit_aot_file(const std::vector<const Kernel*>& kernels, std::string
             if (skipped) *skipped += hex64(h) + ": " + why + "\n";
             continue;
         }
-        out += "\n// kernel " + hex64(h) + "\n" + code;
-        char t[256];
-        snprintf(t, sizeof t, "        {0x%sull, %u, %u, %u, %zu, %u, %s},\n", hex64(h).c_str(), kLanes, kp->rows,
-                 kp->constBase, kp->consts.size(), kp->segments, kp->segments ? (pre + "_seg").c_str() : "nullptr");
+        std::string wcode, wwhy;
+        const bool whole = emit_whole(*kp, pre, wcode, &wwhy);
+        if (!whole && skipped) *skipped += hex64(h) + ": no whole-program kernel: " + wwhy + "\n";
+        out += "\n// kernel " + hex64(h) + "\n" + code + wcode;
+        char t[320];
+        snprintf(t, sizeof t, "        {0x%sull, %u, %u, %u, %zu, %u, %s, %s},\n", hex64(h).c_str(), kLanes, kp->rows,
+                 kp->constBase, kp->consts.size(), kp->segments, kp->segments ? (pre + "_seg").c_str() : "nullptr",
+                 whole ? (pre + "_w").c_str() : "nullptr");
         table += t;
     }
     out += "}  // namespace\n\nnamespace yexp_so {\nconst AotKernel* aot_table(size_t* count) {\n";

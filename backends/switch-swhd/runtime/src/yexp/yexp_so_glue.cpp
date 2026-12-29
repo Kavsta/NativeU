@@ -18,6 +18,14 @@
 // YEXP_SO_AOT (default 0): 1 = a kernel the build carries compiled ahead (local/so_aot, yexp_so_cpu.h) runs that code
 // for its ALU runs (counters so_cpu_aot_kernels / so_cpu_aot_miss per new kernel, so_cpu_aot_draws per draw); 2 = the
 // same, and every draw is verified against the reference (as YEXP_SO_FAST=2: so_cpu_vdiff).
+// (base/p7) YEXP_SO_WHOLE (default 0; needs YEXP_SO_AOT): 1 = a kernel whose table entry has a whole-program function
+// (yexp_so_cpu.h WholeCtx) runs every draw that fits with it: inputs by the engine, then every fetch, ALU group and stream
+// store of the program in one generated loop (counters so_cpu_fused_draws / so_cpu_fused_miss: a draw that did not fit,
+// so_cpu_fused_none per new kernel without one); 2 = the same, and every draw verified against the reference
+// (so_cpu_vdiff). With the word on, the kernel of a draw is found by its programs' addresses and sizes plus the semantic
+// table (memo) instead of hashing both programs every draw: the first and last 32 bytes of the vertex program are
+// compared every draw, and every 64th use of a memo entry hashes both programs again (so_cpu_memo_stale counts a changed
+// one, which is then looked up as new).
 // YEXP_SO_REUSE (default 0): 1 = a draw whose inputs and output bytes are exactly those of its last run is skipped
 // (yexp_so_reuse.h; counters so_cpu_reuse_hits / _verts / _miss / _cold / _unfit); 2 = a hit is run anyway and its
 // output compared with the kept bytes (so_cpu_reuse_vdiff). YEXP_SO_REUSE_MB: bytes kept (default 16).
@@ -59,7 +67,8 @@ std::atomic<uint64_t> g_yexp_so_cpu_draws{0}, g_yexp_so_cpu_refused{0}, g_yexp_s
     g_yexp_so_cpu_bytes{0}, g_yexp_so_cpu_kernels{0}, g_yexp_so_cpu_oob{0}, g_yexp_so_cpu_ns{0}, g_yexp_so_cpu_vdiff{0},
     g_yexp_so_cpu_helper_verts{0}, g_yexp_so_cpu_unsplit{0}, g_yexp_so_cpu_aot_kernels{0}, g_yexp_so_cpu_aot_miss{0},
     g_yexp_so_cpu_aot_draws{0}, g_yexp_so_cpu_reuse_hits{0}, g_yexp_so_cpu_reuse_verts{0}, g_yexp_so_cpu_reuse_miss{0},
-    g_yexp_so_cpu_reuse_cold{0}, g_yexp_so_cpu_reuse_unfit{0}, g_yexp_so_cpu_reuse_vdiff{0};
+    g_yexp_so_cpu_reuse_cold{0}, g_yexp_so_cpu_reuse_unfit{0}, g_yexp_so_cpu_reuse_vdiff{0}, g_yexp_so_cpu_fused_draws{0},
+    g_yexp_so_cpu_fused_miss{0}, g_yexp_so_cpu_fused_none{0}, g_yexp_so_cpu_memo_stale{0};
 
 namespace yexp {
 void register_counter(const char* name, const void* counter) __attribute__((weak));
@@ -104,9 +113,23 @@ int aot_mode() {
     return m;
 }
 
+// (base/p7) YEXP_SO_WHOLE: 0 without YEXP_SO_AOT (the whole-program functions are in the compiled-ahead table)
+int whole_mode() {
+    static const int m = [] {
+        const int v = yexp_so::parse_whole(getenv("YEXP_SO_WHOLE"));
+        if (v && !aot_mode()) {
+            LOG("[yexp-so] YEXP_SO_WHOLE=%d ignored: needs YEXP_SO_AOT", v);
+            return 0;
+        }
+        if (v) LOG("[yexp-so] YEXP_SO_WHOLE=%d: whole-program kernels%s", v, v == 2 ? ", every draw verified" : "");
+        return v;
+    }();
+    return m;
+}
+
 yexp_so::Engine engine() {
-    static const yexp_so::Engine e =
-        aot_mode() == 2 ? yexp_so::Engine::kVerify : yexp_so::parse_engine(getenv("YEXP_SO_FAST"));
+    static const yexp_so::Engine e = aot_mode() == 2 || whole_mode() == 2 ? yexp_so::Engine::kVerify
+                                                                           : yexp_so::parse_engine(getenv("YEXP_SO_FAST"));
     return e;
 }
 
@@ -153,6 +176,47 @@ void note(const char* what, uint64_t key, const std::string& why) {
     if (mode() >= 2 && said.fetch_add(1) < 64)
         fprintf(stderr, "[yexp-so] %s %016llx%s%s\n", what, (unsigned long long)key, why.empty() ? "" : ": ",
                 why.c_str());
+}
+
+// (base/p7, YEXP_SO_WHOLE) the kernel key of a draw's programs without hashing them every draw (render thread only)
+struct Memo {
+    uint32_t vsAddr = 0, vsSize = 0, fsAddr = 0, fsSize = 0;
+    uint32_t sem[32] = {};
+    uint8_t head[32] = {}, tail[32] = {};
+    uint64_t key = 0;
+    uint32_t uses = 0;
+    bool used = false;
+};
+constexpr uint32_t kMemoSlots = 64;  // (direct-mapped by the program addresses)
+Memo g_memo[kMemoSlots];
+
+uint64_t full_key(uint32_t* regs, uint32_t vsAddr, uint32_t vsSize, uint32_t fsAddr, uint32_t fsSize) {
+    uint64_t key = yexp_so::fnv(ppc_ptr(vsAddr), vsSize);
+    key = yexp_so::fnv(ppc_ptr(fsAddr), fsSize, key);
+    return yexp_so::fnv(regs + yexp_so::kRegVtxSemantic0, 32 * 4, key);
+}
+uint64_t memo_key(uint32_t* regs, uint32_t vsAddr, uint32_t vsSize, uint32_t fsAddr, uint32_t fsSize) {
+    Memo& m = g_memo[((vsAddr >> 8) ^ (fsAddr >> 4) ^ vsSize) % kMemoSlots];
+    const uint8_t* vs = ppc_ptr(vsAddr);
+    const uint32_t edge = std::min<uint32_t>(vsSize, 32);
+    if (m.used && m.vsAddr == vsAddr && m.vsSize == vsSize && m.fsAddr == fsAddr && m.fsSize == fsSize &&
+        !memcmp(m.sem, regs + yexp_so::kRegVtxSemantic0, sizeof m.sem) && !memcmp(m.head, vs, edge) &&
+        !memcmp(m.tail, vs + vsSize - edge, edge) && (++m.uses & 63) != 0)
+        return m.key;
+    const uint64_t key = full_key(regs, vsAddr, vsSize, fsAddr, fsSize);
+    const bool same = m.used && m.vsAddr == vsAddr && m.vsSize == vsSize && m.fsAddr == fsAddr && m.fsSize == fsSize;
+    if (same && m.key != key) yexp_count(g_yexp_so_cpu_memo_stale);
+    m.used = true;
+    m.vsAddr = vsAddr;
+    m.vsSize = vsSize;
+    m.fsAddr = fsAddr;
+    m.fsSize = fsSize;
+    memcpy(m.sem, regs + yexp_so::kRegVtxSemantic0, sizeof m.sem);
+    memcpy(m.head, vs, edge);
+    memcpy(m.tail, vs + vsSize - edge, edge);
+    m.key = key;
+    m.uses = 1;
+    return key;
 }
 
 bool fetch_attrs(uint32_t* regs, uint32_t fsAddr, uint32_t fsSize, bool compact, std::vector<yexp_so::Attr>& out,
@@ -204,6 +268,10 @@ struct Register {
         yexp::register_counter("so_cpu_reuse_cold", &g_yexp_so_cpu_reuse_cold);
         yexp::register_counter("so_cpu_reuse_unfit", &g_yexp_so_cpu_reuse_unfit);
         yexp::register_counter("so_cpu_reuse_vdiff", &g_yexp_so_cpu_reuse_vdiff);
+        yexp::register_counter("so_cpu_fused_draws", &g_yexp_so_cpu_fused_draws);
+        yexp::register_counter("so_cpu_fused_miss", &g_yexp_so_cpu_fused_miss);
+        yexp::register_counter("so_cpu_fused_none", &g_yexp_so_cpu_fused_none);
+        yexp::register_counter("so_cpu_memo_stale", &g_yexp_so_cpu_memo_stale);
     }
 } g_register;
 }  // namespace
@@ -228,9 +296,7 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
     const bool compact = ld32(fsAddr) == 0x57574653;
     const uint32_t fsSize = compact ? 16 + std::min<uint32_t>(ld32(fsAddr + 4), 64) * 16 : regs[mmSQ_PGM_START_FS + 1] << 3;
     if (!fsSize || fsSize > 0x1000 || !readable(fsAddr, fsSize)) return refuse("no fetch shader", 0, "");
-    uint64_t key = yexp_so::fnv(ppc_ptr(vsAddr), vsSize);
-    key = yexp_so::fnv(ppc_ptr(fsAddr), fsSize, key);
-    key = yexp_so::fnv(regs + yexp_so::kRegVtxSemantic0, 32 * 4, key);
+    const uint64_t key = whole_mode() ? memo_key(regs, vsAddr, vsSize, fsAddr, fsSize) : full_key(regs, vsAddr, vsSize, fsAddr, fsSize);
     auto it = g_kernels.find(key);
     if (it == g_kernels.end()) {
         if (g_kernels.size() >= kMaxKernels) return refuse("kernel cache full", key, "");
@@ -244,6 +310,10 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
             const bool got = yexp_so::attach_aot(*e.kernel);
             yexp_count(got ? g_yexp_so_cpu_aot_kernels : g_yexp_so_cpu_aot_miss);
             note(got ? "compiled-ahead kernel" : "no compiled-ahead kernel", yexp_so::kernel_hash(*e.kernel), "");
+            if (whole_mode() && !yexp_so::set_whole(*e.kernel, true)) {
+                yexp_count(g_yexp_so_cpu_fused_none);
+                note("no whole-program kernel", yexp_so::kernel_hash(*e.kernel), "");
+            }
         }
         it = g_kernels.emplace(key, std::move(e)).first;
     }
@@ -313,6 +383,8 @@ done:
         }
     yexp_count(g_yexp_so_cpu_draws);
     if (yexp_so::has_aot(kern) && engine() != yexp_so::Engine::kReference) yexp_count(g_yexp_so_cpu_aot_draws);
+    if (r.whole == 1) yexp_count(g_yexp_so_cpu_fused_draws);
+    else if (r.whole == 2) yexp_count(g_yexp_so_cpu_fused_miss);
     yexp_count(g_yexp_so_cpu_vertices, r.vertices);
     yexp_count(g_yexp_so_cpu_bytes, bytes);
     if (r.oobFetches) yexp_count(g_yexp_so_cpu_oob, r.oobFetches);

@@ -64,12 +64,15 @@ int main(int argc, char** argv) {
     for (uint32_t s = 0; s < slots; s++) {
         attrs[s].buffer = 0; attrs[s].semantic = uint8_t(s); attrs[s].format = 0x23; attrs[s].nfa = 2;
         attrs[s].offset = s * 16;
+        // (base/p7) BENCH_FMT=mixed: decoded formats too (8_8_8_8 normalized, 16_16_16_16_FLOAT), as fetch shaders use
+        if (getenv("BENCH_FMT") && !strcmp(getenv("BENCH_FMT"), "mixed") && s % 2 == 1) { attrs[s].format = 0x1A; attrs[s].nfa = 0; }
+        if (getenv("BENCH_FMT") && !strcmp(getenv("BENCH_FMT"), "mixed") && s % 4 == 2) { attrs[s].format = 0x20; attrs[s].nfa = 2; }
     }
     Memory mem{g_mem.data(), readable};
     Draw d;
     d.count = V;
-    double tRef = 0, tFast = 0, tSplit = 0, tAot = 0;
-    int aotProgs = 0;
+    double tRef = 0, tFast = 0, tSplit = 0, tAot = 0, tWhole = 0;
+    int aotProgs = 0, wholeProgs = 0;
     uint64_t verts = 0;
     int progs = 0, diffs = 0;
     for (int f = 1; f < argc; f++) {
@@ -84,20 +87,23 @@ int main(int argc, char** argv) {
         auto ka = compile(prog.data(), uint32_t(prog.size()), &why);
         const bool aot = attach_aot(*ka);
         aotProgs += aot;
+        auto kw = compile(prog.data(), uint32_t(prog.size()), &why);  // (base/p7) the whole-program kernel
+        const bool whole = attach_aot(*kw) && set_whole(*kw, true);
+        wholeProgs += whole;
         progs++;
-        std::vector<uint8_t> outs[4];
-        double t[4] = {0, 0, 0, 0};
-        for (int e = 0; e < (aot ? 4 : 3); e++) {
+        std::vector<uint8_t> outs[5];
+        double t[5] = {0, 0, 0, 0, 0};
+        for (int e = 0; e < (whole ? 5 : aot ? 4 : 3); e++) {
             const Engine eng = e ? Engine::kFast : Engine::kReference;
             for (uint32_t b = 0; b < 4; b++) memset(g_mem.data() + 0x2000000 + b * 0x400000, 0xCD, V * strideW * 4);
             std::vector<uint32_t> regs = regs0;
             Result r;
             auto go = [&] { return e == 2 ? g_split.run(*k, regs.data(), attrs.data(), slots, mem, d, 64, &r, &why)
-                                          : run(e == 3 ? *ka : *k, regs.data(), attrs.data(), slots, mem, d, &r, &why, eng); };
+                                          : run(e == 4 ? *kw : e == 3 ? *ka : *k, regs.data(), attrs.data(), slots, mem, d, &r, &why, eng); };
             if (!go()) { printf("%s run failed\n", argv[f]); break; }
             outs[e].assign(g_mem.data() + 0x2000000, g_mem.data() + 0x2000000 + 4 * 0x400000);
             // (profiling one engine: BENCH_FAST_ONLY times the fast arms only, BENCH_ONLY=0..3 one arm)
-            const bool skip = (e != 1 && e != 3 && getenv("BENCH_FAST_ONLY")) ||
+            const bool skip = (e != 1 && e != 3 && e != 4 && getenv("BENCH_FAST_ONLY")) ||
                               (getenv("BENCH_ONLY") && e != atoi(getenv("BENCH_ONLY")));
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < (skip ? 1 : reps); i++) {
@@ -106,16 +112,18 @@ int main(int argc, char** argv) {
             }
             t[e] = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t0).count() / (double(reps) * V);
         }
-        const bool same = outs[0] == outs[1] && outs[0] == outs[2] && (!aot || outs[0] == outs[3]);
+        const bool same = outs[0] == outs[1] && outs[0] == outs[2] && (!aot || outs[0] == outs[3]) && (!whole || outs[0] == outs[4]);
         diffs += !same;
         tRef += t[0];
         tFast += t[1];
         tSplit += t[2];
         tAot += t[3];
+        tWhole += t[4];
         verts += V;
-        printf("%-40s instr %4u  ref %7.1f ns/v  fast %6.1f ns/v  x%5.1f  split %6.1f ns/v  aot %6.1f ns/v (x%4.1f of fast)  %s\n",
-               argv[f], instruction_count(*k), t[0], t[1], t[0] / t[1], t[2], t[3], aot ? t[1] / t[3] : 0.0,
-               same ? "bit-identical" : "DIFFERENT");
+        printf("%-40s instr %4u  ref %7.1f ns/v  fast %6.1f ns/v  x%5.1f  split %6.1f ns/v  aot %6.1f ns/v (x%4.1f of fast)  "
+               "whole %6.1f ns/v (x%4.1f of aot)  %s\n",
+               argv[f], instruction_count(*k), t[0], t[1], t[0] / t[1], t[2], t[3], aot ? t[1] / t[3] : 0.0, t[4],
+               whole ? t[3] / t[4] : 0.0, same ? "bit-identical" : "DIFFERENT");
     }
     if (progs)
         printf("programs %d, differing %d; mean ref %.1f ns/v, fast %.1f ns/v (x%.1f), fast+helper %.1f ns/v (x%.1f); per frame "
@@ -126,5 +134,9 @@ int main(int argc, char** argv) {
         printf("compiled-ahead: %d of %d programs; mean aot %.1f ns/v (x%.2f of fast, x%.1f of ref); per frame at 12,282 "
                "verts: aot %.2f ms (this host)\n", aotProgs, progs, tAot / aotProgs, (tFast / progs) / (tAot / aotProgs),
                (tRef / progs) / (tAot / aotProgs), tAot / aotProgs * 12282 / 1e6);
+    if (wholeProgs)
+        printf("whole-program: %d of %d programs; mean whole %.1f ns/v (x%.2f of aot, x%.2f of fast); per frame at 12,282 "
+               "verts: whole %.2f ms (this host)\n", wholeProgs, progs, tWhole / wholeProgs, (tAot / aotProgs) / (tWhole / wholeProgs),
+               (tFast / progs) / (tWhole / wholeProgs), tWhole / wholeProgs * 12282 / 1e6);
     return diffs ? 1 : 0;
 }

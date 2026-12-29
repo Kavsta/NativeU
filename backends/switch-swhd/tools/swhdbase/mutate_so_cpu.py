@@ -3,7 +3,8 @@
 # (swhd-base) licence TBD by USER. Mutation check of the CPU stream-out tests: each mutation below breaks one rule of
 # runtime/src/yexp/yexp_so_cpu.cpp (or the file named as a 4th field: the compiled-ahead kernels' runtime header, the
 # output reuse) in a temporary copy (the source tree is never touched); the unit tests must fail for every one. The
-# tests run as test_so_cpu.sh does: once with the empty compiled-ahead table (writing the kernels), once with them.
+# tests run as test_so_cpu.sh does: once with the empty compiled-ahead table (writing the kernels), once with them, once
+# with the whole-program kernels on (base/p7).
 # Usage: tools/swhdbase/mutate_so_cpu.py [NAME-SUBSTRING...]   (only the mutations whose name contains one)
 import os, shutil, subprocess, sys, tempfile
 
@@ -56,7 +57,7 @@ MUTATIONS = [
     ("fast: neg mask", "if (o.neg) p.xm = 0x80000000u;", ""),
     ("fast: abs mask", "if (o.abs) p.am = 0x7FFFFFFFu;", ""),
     ("fast: CNDE order", "o[l] = x == 0 ? y : z;", "o[l] = x == 0 ? z : y;"),
-    ("fast: strided input endian", "for (uint32_t l = 0; l < n; l++) o[l] = __builtin_bswap32(rd32le(q + size_t(l) * st));", "for (uint32_t l = 0; l < n; l++) o[l] = rd32le(q + size_t(l) * st);"),
+    ("fast: strided input endian", "for (uint32_t l = l0; l < n; l++) o[l] = __builtin_bswap32(rd32le(q + size_t(l) * st));", "for (uint32_t l = l0; l < n; l++) o[l] = rd32le(q + size_t(l) * st);"),
     ("fast: strided input one run", "const bool oneRun = (first / d.count) == ((first + n - 1) / d.count);", "const bool oneRun = true;"),
     ("fast: whole attribute range", "x.whole = end <= x.size &&", "x.whole = end <= x.size + 64 &&"),
     ("fast: whole uniform block", "fetchWhole[i] = base && size >= 16 &&", "fetchWhole[i] = base &&"),
@@ -87,8 +88,8 @@ MUTATIONS = [
     ("aot: clamp", 'if (float_op(op.op) && op.clamp) v = "yso_clamp(" + v + ")";', ""),
     ("aot: SUB_INT", 'v = "yso_isub(" + a', 'v = "yso_iadd(" + a'),
     ("aot: PV of the previous group", "for (int q = 0; q < 5; q++) pv[q] = npv[q];", "for (int q = 0; q < 5; q++) if (pv[q].empty()) pv[q] = npv[q];"),
-    ("aot: last writer wins", "                cur[r] = t[x];\n                written[r] = 1;", "                if (!written[r]) cur[r] = t[x];\n                written[r] = 1;"),
-    ("aot: live-out stores", "if (written[r] && after[r]) body +=", "if (written[r] && after[r] && r % 4 != 3) body +="),
+    ("aot: last writer wins", "            cur[r] = t[x];\n            written[r] = 1;", "            if (!written[r]) cur[r] = t[x];\n            written[r] = 1;"),
+    ("aot: live-out stores", "if (em.written[r] && after[r]) em.body +=", "if (em.written[r] && after[r] && r % 4 != 3) em.body +="),
     ("aot: stream rows live", "if (sm.compMask >> c & 1) out[sm.srcSlot * 4u + c] = 1;", "if (sm.compMask >> c & 1 && c) out[sm.srcSlot * 4u + c] = 1;"),
     ("aot: fetch source live", "        out[f.srcSlot * 4u + f.srcComp] = 1;", ""),
     ("aot: plan shape check", "if (a.lanes != kLanes || a.rows != k.rows ||", "if (a.lanes != kLanes ||"),
@@ -102,6 +103,28 @@ MUTATIONS = [
     ("rt: MIN NaN", "vbslq_u32(vcltq_f32(vreinterpretq_f32_u32(a), vreinterpretq_f32_u32(b)), a, b)", "vbslq_u32(vcltq_f32(vreinterpretq_f32_u32(b), vreinterpretq_f32_u32(a)), b, a)", "yexp_so_aot_rt.h"),
     ("rt: clamp top", "vcltq_f32(f, vdupq_n_f32(1.0f)), v, vdupq_n_u32(0x3F800000u)", "vcleq_f32(f, vdupq_n_f32(1.0f)), v, vdupq_n_u32(0x3F800000u)", "yexp_so_aot_rt.h"),
     ("rt: omod 2", "yso_mul(v, vdupq_n_u32(0x40000000u))", "yso_mul(v, vdupq_n_u32(0x40800000u))", "yexp_so_aot_rt.h"),
+    # (base/p7) the whole-program kernels: engine side (yexp_so_cpu.cpp), generator, runtime helpers (yexp_so_aot_rt.h)
+    ("whole: oob not added", "r.oobFetches += wc.oob;", ""),
+    ("whole: split_safe skipped", "whole = whole && split_safe(k, regs, attrs, attrCount, d);", ""),
+    ("whole: fetch block not checked", "for (size_t i = 0; i < k.fetches.size(); i++) whole = whole && fetchWhole[i];", ""),
+    ("whole: stream room per chunk", "const uint32_t m = cap[b] && first < cap[b] ? uint32_t(std::min<uint64_t>(n, cap[b] - first)) : 0;",
+     "const uint32_t m = cap[b] ? n : 0;"),
+    ("whole: zero rows not cleared", "        for (uint16_t z : zrows) std::fill_n(row(z), L, 0u);\n        if (whole) {", "        if (whole) {"),
+    ("whole: lane decode divisor", "idx[l] = at.perInstance ? inst[l] / std::max<uint32_t>(at.divisor, 1) : vid[l];", "idx[l] = at.perInstance ? inst[l] : vid[l];"),
+    ("whole: valid lanes", "const uint32_t valid = c.n > l ? c.n - l : 0;", "const uint32_t valid = 4;"),
+    ("whole: fetch select one", 'sel == 4 ? std::string("yso_dup(0u)") : std::string("yso_one()")', 'std::string("yso_dup(0u)")'),
+    ("whole: fetch reads before writes", "const std::string idx = em.reg(f.srcSlot * 4u + f.srcComp);  // (read before the writes below)",
+     "const std::string idx = \"yso_dup(0u)\";"),
+    ("whole: stream component offset", '"ull, c.streamStride[" + u(sm.buffer)', '"ull, c.streamStride[" + u(sm.buffer ^ 1)'),
+    ("whole: fetch transpose", "out[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));",
+     "out[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));", "yexp_so_aot_rt.h"),
+    ("whole: fetch oob not counted", "oob += j < valid;\n        }\n        v[j]", "}\n        v[j]", "yexp_so_aot_rt.h"),
+    ("whole: fetch clamp", "i = i < 0 ? 0 : int32_t(last);\n            oob += j < valid;\n        }\n        v[j]",
+     "oob += j < valid;\n        }\n        v[j]", "yexp_so_aot_rt.h"),
+    ("whole: stream room in kernel", "const uint32_t m = room - lane0 < 4 ? room - lane0 : 4;\n    for (uint32_t j = 0; j < m; j++) memcpy(dst + size_t(lane0 + j) * stride + at, &w[j], 4);",
+     "const uint32_t m = 4;\n    for (uint32_t j = 0; j < m; j++) memcpy(dst + size_t(lane0 + j) * stride + at, &w[j], 4);", "yexp_so_aot_rt.h"),
+    ("whole: stream stride check", "if (!dst || at + 4 > stride || lane0 >= room) return;\n    uint32_t w[4];",
+     "if (!dst || lane0 >= room) return;\n    uint32_t w[4];", "yexp_so_aot_rt.h"),
     # output reuse (yexp_so_reuse.cpp) and the dependencies it compares (draw_deps)
     ("reuse: inputs compared", "            if (memcmp(mem.base + r.addr, s.data.data() + at, r.size)) return false;",
      "            if (list == &s.deps.out && memcmp(mem.base + r.addr, s.data.data() + at, r.size)) return false;", "yexp_so_reuse.cpp"),
@@ -138,7 +161,10 @@ def run(name, text):
         err = build(exe + "a", gen)
         if err: return "fail (" + err + ")"  # (generated code that does not compile is caught too)
         r = subprocess.run([exe + "a"], capture_output=True, text=True, timeout=300, env=dict(os.environ, SO_AOT="1"))
-        return "pass" if r.returncode == 0 else "fail"
+        if r.returncode: return "fail"
+        # (base/p7) and with the whole-program kernels on
+        r = subprocess.run([exe + "a"], capture_output=True, text=True, timeout=300, env=dict(os.environ, SO_AOT="1", SO_WHOLE="1"))
+        return "pass" if r.returncode == 0 else "fail (whole)"
     except subprocess.TimeoutExpired:
         return "fail (timeout)"
     finally:

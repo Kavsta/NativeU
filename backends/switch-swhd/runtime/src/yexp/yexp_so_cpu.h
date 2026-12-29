@@ -91,6 +91,8 @@ struct Result {
     uint32_t addr[4] = {};          // first byte written per buffer
     uint32_t oobFetches = 0;        // attribute or uniform fetches outside their buffer (read as 0)
     uint32_t verifyDiffs = 0;       // kVerify: output words (or result fields) where kFast and kReference differ
+    uint8_t whole = 0;              // (base/p7) the whole-program kernel ran it (YEXP_SO_WHOLE); 2: it was asked but
+                                    // the draw did not fit (a uniform block not wholly readable): the engine ran it
 };
 
 // Which engine runs a kernel (YEXP_SO_FAST, read by the glue):
@@ -136,10 +138,26 @@ bool split_safe(const Kernel& k, const uint32_t* regs, const Attr* attrs, uint32
 // compiler could fold). The generated file is game-derived: it lives in a gitignored folder (local/so_aot) and is
 // built in when present (CMakeLists.txt); otherwise yexp_so_aot_stub.cpp links an empty table.
 using AotSegment = void (*)(uint32_t* rows);
+// (base/p7) whole-program kernels (YEXP_SO_WHOLE): one generated function per program runs one chunk of kLanes vertices
+// after the engine's inputs step: every uniform-block fetch, ALU group and stream store of the program with the values
+// in locals (no row traffic between the steps), 4 lanes at a time. The engine fills this per draw / chunk.
+struct WholeCtx {
+    uint32_t* rows = nullptr;           // the plan's rows: inputs (this chunk), cleared rows, constants (broadcast)
+    const uint8_t* fetchBase[16] = {};  // per fetch step (k.fetches order): the block's first byte (host pointer)
+    uint32_t fetchLast[16] = {};        // its last vector index (indices are clamped to [0, last])
+    uint8_t* streamDst[4] = {};         // per buffer: the chunk's first record (null: nothing to write in this chunk)
+    uint32_t streamStride[4] = {};      // bytes
+    uint32_t streamRoom[4] = {};        // records of this chunk that fit (lanes [0, room) are written)
+    uint32_t n = 0;                     // lanes of this chunk that are vertices (fetches past them are not counted)
+    uint32_t oob = 0;                   // (out, added to) clamped fetch indices of lanes < n
+};
+using AotWhole = void (*)(WholeCtx& c);
 struct AotKernel {
     uint64_t hash;              // kernel_hash of the program it was generated from
     uint32_t lanes, rows, constBase, consts, segments;  // the plan's shape, checked when attached
     const AotSegment* seg;      // [segments]
+    AotWhole whole;             // (base/p7) null: not generated (the program's CALL_FS is not its first step, or more
+                                // than 16 fetches)
 };
 const AotKernel* aot_table(size_t* count);  // this build's table (generated file or the empty stub)
 // a hash of the decoded program (steps, instructions, operands, constants, register slots), independent of the
@@ -149,6 +167,13 @@ uint64_t kernel_hash(const Kernel& k);
 // none for it or its shape differs from k's plan. table null: aot_table().
 bool attach_aot(Kernel& k, const AotKernel* table = nullptr, size_t count = 0);
 bool has_aot(const Kernel& k);
+// (base/p7) YEXP_SO_WHOLE: 0 / unset off, 1 on (needs YEXP_SO_AOT: the whole kernels are in the same table), 2 on and
+// every draw verified against the reference (the glue then runs kVerify)
+int parse_whole(const char* v);
+// from now on the fast engine runs k's draws with its whole-program kernel when it has one (attach_aot) and the draw
+// fits (every uniform block it fetches from readable whole); false when k has none
+bool set_whole(Kernel& k, bool on);
+bool has_whole(const Kernel& k);
 // YEXP_SO_AOT: 0 / unset off, 1 on, 2 on and every draw verified against the reference (the glue then runs kVerify)
 int parse_aot(const char* v);
 // generator: one C++ file (includes yexp_so_aot_rt.h) with the segments of every kernel given (duplicates by hash

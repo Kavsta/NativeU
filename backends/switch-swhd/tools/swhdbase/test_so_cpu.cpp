@@ -33,6 +33,13 @@ static uint64_t g_verify_runs = 0, g_verify_diffs = 0;
 // that file and, with SO_AOT=1, attaches them, so every fast / verify / split run above runs the generated code
 static bool g_aot = false;
 static uint64_t g_aot_attached = 0, g_aot_missing = 0;
+// (base/p7) SO_WHOLE=1 (with SO_AOT=1): every attached kernel also runs its whole-program function (set_whole)
+static bool g_whole = false;
+static uint64_t g_whole_set = 0, g_whole_none = 0, g_whole_runs = 0, g_whole_misfit = 0;
+static void note_whole(const Result& r) {
+    g_whole_runs += r.whole == 1;
+    g_whole_misfit += r.whole == 2;
+}
 static std::vector<std::vector<uint8_t>> g_programs;
 static KernelPtr compile_t(const uint8_t* program, uint32_t bytes, std::string* why) {
     KernelPtr k = compile(program, bytes, why);
@@ -40,6 +47,10 @@ static KernelPtr compile_t(const uint8_t* program, uint32_t bytes, std::string* 
     if (k && g_aot) {
         if (attach_aot(*k)) g_aot_attached++;
         else g_aot_missing++;
+        if (g_whole) {
+            if (set_whole(*k, true)) g_whole_set++;
+            else g_whole_none++;
+        }
     }
     return k;
 }
@@ -179,6 +190,7 @@ struct Rig {
         d.count = count; d.instances = instances; d.baseVertex = baseVertex;
         Result rr;
         const bool ok = run(*k, regs.data(), attrs.data(), uint32_t(attrs.size()), m, d, &rr, &w, g_engine);
+        note_whole(rr);
         if (g_engine == Engine::kVerify) {
             g_verify_runs++;
             g_verify_diffs += rr.verifyDiffs;
@@ -602,6 +614,7 @@ static bool same_both(Rig& base, Prog& p, uint32_t count, uint32_t instances, ui
         } else if (wf == "attribute format")  // (the glue then calls run)
             okf = run(*k, f.regs.data(), f.attrs.data(), uint32_t(f.attrs.size()), mf, d, &rf, &wf, Engine::kFast);
     }
+    note_whole(rf);
     Rig::cur = &base;
     bool same = oka == okf && wa == wf && a.mem == f.mem && a.regs == f.regs && ra.vertices == rf.vertices &&
                 ra.oobFetches == rf.oobFetches;
@@ -1120,7 +1133,7 @@ static void t_aot() {
     REQ(code.find("0x3f800000") == std::string::npos && code.find("1065353216") == std::string::npos,
         "no float literal in the generated code (constants come from their rows)");
     static const AotSegment none[1] = {nullptr};
-    const AotKernel bad[2] = {{kernel_hash(*k), 32, 1, 0, 0, 1, none}, {kernel_hash(*k) ^ 1, 32, 0, 0, 0, 0, nullptr}};
+    const AotKernel bad[2] = {{kernel_hash(*k), 32, 1, 0, 0, 1, none, nullptr}, {kernel_hash(*k) ^ 1, 32, 0, 0, 0, 0, nullptr, nullptr}};
     REQ(!attach_aot(*k, bad, 2) && !has_aot(*k), "shape mismatch refused");
     size_t n = 0;
     const AotKernel* t = aot_table(&n);
@@ -1133,6 +1146,7 @@ static void t_aot() {
 
 int main() {
     g_aot = getenv("SO_AOT") && *getenv("SO_AOT") == '1';
+    g_whole = g_aot && getenv("SO_WHOLE") && *getenv("SO_WHOLE") == '1';
     t_aot();
     const Engine engines[3] = {Engine::kReference, Engine::kFast, Engine::kVerify};
     for (Engine e : engines) {
@@ -1163,6 +1177,12 @@ int main() {
     if (g_aot)
         REQ(g_aot_attached > 1000 && g_aot_missing == 0, "compiled-ahead kernels attached %llu, missing %llu",
             (unsigned long long)g_aot_attached, (unsigned long long)g_aot_missing);
+    if (g_whole)  // (the programs whose CALL_FS is not first have none: t_inputs_order)
+        REQ(g_whole_set > 1000 && g_whole_none > 0 && g_whole_none * 50 < g_whole_set && g_whole_runs > 1000 && g_whole_misfit > 0,
+            "whole-program kernels: set %llu, none %llu, runs %llu, misfit %llu", (unsigned long long)g_whole_set,
+            (unsigned long long)g_whole_none, (unsigned long long)g_whole_runs, (unsigned long long)g_whole_misfit);
+    else
+        REQ(g_whole_runs == 0 && g_whole_misfit == 0, "no whole-program run without SO_WHOLE");
     if (const char* path = getenv("SO_AOT_EMIT")) {
         std::vector<KernelPtr> keep;
         std::vector<const Kernel*> ks;
@@ -1172,11 +1192,20 @@ int main() {
         }
         std::string skipped;
         const std::string code = emit_aot_file(ks, &skipped);
-        REQ(skipped.empty(), "not generated: %s", skipped.c_str());
+        // (base/p7) the only programs without a whole-program kernel: CALL_FS not first (t_inputs_order)
+        bool onlyOrder = true;
+        for (size_t at = 0; at < skipped.size();) {
+            const size_t e = skipped.find('\n', at);
+            const std::string line = skipped.substr(at, e - at);
+            onlyOrder = onlyOrder && line.find("no whole-program kernel: CALL_FS not the first step") != std::string::npos;
+            at = e == std::string::npos ? skipped.size() : e + 1;
+        }
+        REQ(onlyOrder, "not generated: %s", skipped.c_str());
         FILE* f = fopen(path, "wb");
         REQ(f && fwrite(code.data(), 1, code.size(), f) == code.size() && fclose(f) == 0, "write %s", path);
         printf("so_cpu tests: %zu programs -> %s\n", g_programs.size(), path);
     }
-    printf("so_cpu tests%s: %d passed, %d failed\n", g_aot ? " (compiled-ahead)" : "", g_pass, g_fail);
+    printf("so_cpu tests%s: %d passed, %d failed\n", g_whole ? " (compiled-ahead, whole-program)" : g_aot ? " (compiled-ahead)" : "",
+           g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

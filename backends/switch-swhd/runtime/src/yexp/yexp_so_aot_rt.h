@@ -12,7 +12,12 @@
 // On aarch64 the float add / multiply are therefore inline assembly (fixed order, never contracted to a fused
 // multiply-add, never folded); compares, selects and integer operations are intrinsics (order-independent).
 // Elsewhere (not a target: hosts other than ARM64) plain C, which can differ from the reference in NaN payloads only.
+// (base/p7) whole-program kernels (WholeCtx): yso_one() = 1.0f bits (a fetch's destination select 5); yso_fetch = one
+// uniform-block fetch for 4 lanes (indices clamped to [0, last] as the engines, a clamp of a lane below `valid` counted
+// in oob; the 4 words of each lane's vector transposed into out[0..3]: the block is readable whole, checked by the
+// engine); yso_stream = one stream-out component of 4 lanes (lanes lane0 + j below room; at + 4 past the stride: none).
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -60,6 +65,33 @@ static inline yso_v yso_clamp(yso_v v) {  // v > 0 ? (v < 1 ? v : 1) : 0 (NaN: 0
     const yso_v below1 = vbslq_u32(vcltq_f32(f, vdupq_n_f32(1.0f)), v, vdupq_n_u32(0x3F800000u));
     return vandq_u32(vcgtq_f32(f, vdupq_n_f32(0.0f)), below1);
 }
+static inline yso_v yso_one() { return vdupq_n_u32(0x3F800000u); }
+static inline void yso_fetch(const uint8_t* base, uint32_t last, yso_v idx, uint32_t valid, uint32_t& oob, yso_v out[4]) {
+    uint32_t ix[4];
+    vst1q_u32(ix, idx);
+    uint32x4_t v[4];
+    for (uint32_t j = 0; j < 4; j++) {
+        int32_t i = int32_t(ix[j]);
+        if (i < 0 || uint32_t(i) > last) {
+            i = i < 0 ? 0 : int32_t(last);
+            oob += j < valid;
+        }
+        v[j] = vld1q_u32(reinterpret_cast<const uint32_t*>(base + size_t(uint32_t(i)) * 16));
+    }
+    const uint32x4_t t0 = vtrn1q_u32(v[0], v[1]), t1 = vtrn2q_u32(v[0], v[1]);
+    const uint32x4_t t2 = vtrn1q_u32(v[2], v[3]), t3 = vtrn2q_u32(v[2], v[3]);
+    out[0] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    out[1] = vreinterpretq_u32_u64(vtrn1q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+    out[2] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2)));
+    out[3] = vreinterpretq_u32_u64(vtrn2q_u64(vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3)));
+}
+static inline void yso_stream(uint8_t* dst, uint64_t at, uint32_t stride, uint32_t room, uint32_t lane0, yso_v v) {
+    if (!dst || at + 4 > stride || lane0 >= room) return;
+    uint32_t w[4];
+    vst1q_u32(w, v);
+    const uint32_t m = room - lane0 < 4 ? room - lane0 : 4;
+    for (uint32_t j = 0; j < m; j++) memcpy(dst + size_t(lane0 + j) * stride + at, &w[j], 4);
+}
 }  // namespace yexp_so_aot
 #else
 namespace yexp_so_aot {
@@ -103,6 +135,22 @@ static inline yso_v yso_clamp(yso_v v) {
         x = f > 0.0f ? (f < 1.0f ? x : 0x3F800000u) : 0u;
     }
     return v;
+}
+static inline yso_v yso_one() { return yso_dup(0x3F800000u); }
+static inline void yso_fetch(const uint8_t* base, uint32_t last, yso_v idx, uint32_t valid, uint32_t& oob, yso_v out[4]) {
+    for (uint32_t j = 0; j < 4; j++) {
+        int32_t i = int32_t(idx.w[j]);
+        if (i < 0 || uint32_t(i) > last) {
+            i = i < 0 ? 0 : int32_t(last);
+            oob += j < valid;
+        }
+        for (int c = 0; c < 4; c++) memcpy(&out[c].w[j], base + size_t(uint32_t(i)) * 16 + 4 * c, 4);
+    }
+}
+static inline void yso_stream(uint8_t* dst, uint64_t at, uint32_t stride, uint32_t room, uint32_t lane0, yso_v v) {
+    if (!dst || at + 4 > stride || lane0 >= room) return;
+    const uint32_t m = room - lane0 < 4 ? room - lane0 : 4;
+    for (uint32_t j = 0; j < m; j++) memcpy(dst + size_t(lane0 + j) * stride + at, &v.w[j], 4);
 }
 }  // namespace yexp_so_aot
 #endif
