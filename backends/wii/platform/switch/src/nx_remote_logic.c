@@ -193,7 +193,10 @@ int nx_remote_restart_param(char *out, size_t size, const char *id, const char *
 int nx_chord_step(NxChord *chord, uint64_t held, uint64_t now_ns) {
   int all = chord->mask && (held & chord->mask) == chord->mask;
   if (all) {
+    // Not seen for longer than a slip (a poll that stalled): what was held before doesn't count (review).
+    int gap = chord->down && now_ns - chord->seen_at > chord->slip_ns;
     chord->seen_at = now_ns;
+    if (gap) chord->down_at = now_ns;
     if (chord->fired) return NX_CHORD_NONE;  // Let go first.
     if (!chord->down) {
       chord->down = 1;
@@ -259,7 +262,7 @@ int nx_remote_measure_words(const char *text, double *from, double *to) {
 
 static void append_entry(char *out, size_t size, const char *entry, size_t length) {
   size_t used = strlen(out);
-  if (used + length + 2 > size) return;  // Too long: left out, never cut in half.
+  if (used + (used ? 1 : 0) + length + 1 > size) return;  // Too long: left out, never cut in half.
   if (used) out[used++] = ';';
   memcpy(out + used, entry, length);
   out[used + length] = 0;

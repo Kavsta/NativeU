@@ -114,18 +114,44 @@ static void record_folder(const char *phase, const char *status, int code, const
   snprintf(path, sizeof path, "%s/record.txt", run_folder);
   snprintf(text, sizeof text,
            "phase=%s\nid=%s\narm=%s\nbuild=%s\nrun=%s\nstatus=%s\nexit=%d\nreason=%s\ndetail=%s\nplan=%s\nfresh_word=%d\nkit=%d\n"
-           "dry_run=%d\npictures=%u\nseconds=%.1f\nmark_seconds=%.1f\nunix=%lld\n",
+           "dry_run=%d\npictures=%u\nseconds=%d\nmark_seconds=%d\nunix=%lld\n",
            phase, args.id, args.arm, args.build, run_leaf, status, code, reason, detail && *detail ? detail : "-", plan_why,
-           fresh_word, args.kit, dry, nx_census_pictures(), seconds_since(start_tick), nx_remote_mark_seconds(), (long long)time(0));
+           fresh_word, args.kit, dry, nx_census_pictures(), (int)seconds_since(start_tick), (int)nx_remote_mark_seconds(), (long long)time(0));
   write_file(path, text, 0);
 }
 
+// last.txt through the file system service itself (review): no devoptab handle, no malloc, integer
+// formatting only, so a thread that crashed inside malloc or stdio can't stop the record.
+static int append_raw(const char *path, const char *text) {
+  FsFileSystem *fs = fsdevGetDeviceFileSystem("sdmc");
+  if (!fs) return -1;
+  static char fs_path[FS_MAX_PATH];
+  snprintf(fs_path, sizeof fs_path, "%s", path + 5);  // "sdmc:/x" -> "/x"
+  fsFsCreateFile(fs, fs_path, 0, 0);  // Fails when it exists: fine.
+  FsFile file;
+  Result rc = fsFsOpenFile(fs, fs_path, FsOpenMode_Write | FsOpenMode_Append, &file);
+  if (R_FAILED(rc)) return -1;
+  s64 size = 0;
+  if (R_SUCCEEDED(rc = fsFileGetSize(&file, &size))) rc = fsFileWrite(&file, size, text, strlen(text), FsWriteOption_Flush);
+  fsFileClose(&file);
+  return R_SUCCEEDED(rc) ? 0 : -1;
+}
+
+static _Atomic int last_written;  // the end line is in last.txt
+static char last_status[40] = "error";
+static int last_code = 1;
+
 static void record_last(const char *status, int code) {
-  char line[600];
+  static char line[600];
   nx_remote_format_record(line, sizeof line, (long long)time(0), args.id, args.arm, args.build, status, code, run_leaf);
-  mkdir("sdmc:/switch/nxremote", 0777);
-  if (write_file(NX_REMOTE_LAST, line, 1)) say("[remote] last.txt: could not write (errno %d)", errno);
+  if (append_raw(NX_REMOTE_LAST, line)) say("[remote] last.txt: could not write");
   else say("[remote] last.txt: %.*s", (int)strlen(line) - 1, line);
+}
+
+static void record_end(void) {  // once, from the exit or the guard
+  if (atomic_exchange(&last_written, 1)) return;
+  record_last(last_status, last_code);
+  fsdevCommitDevice("sdmc");
 }
 
 int nx_remote_active(void) { return remote; }
@@ -160,10 +186,10 @@ static void restart_program(const char *status) {
 static void do_exit(void) {
   const char *status = nx_remote_status(end_kind, end_code);
   int code = nx_remote_exit_code(end_kind, end_code);
-  say("[exit] leaving: %s (%s), status %s exit %d, picture %u, %.1f s", nx_remote_end_name(end_kind), end_detail, status, code,
-      nx_census_pictures(), seconds_since(start_tick));
+  record_end();  // First: nothing before it that a crashed thread's lock could stop.
+  say("[exit] leaving: %s (%s), status %s exit %d, picture %u, %d s", nx_remote_end_name(end_kind), end_detail, status, code,
+      nx_census_pictures(), (int)seconds_since(start_tick));
   record_folder("end", status, code, nx_remote_end_name(end_kind), end_detail);
-  record_last(status, code);
   fsdevCommitDevice("sdmc");
   if (end_kind != NX_END_CRASH && end_kind != NX_END_ABORT) nx_clocks_put_back();  // A crashed thread may hold a lock it needs.
   say("[exit] way home: %s (plan %d, fresh word %d, kit %d, dry run %d)", plan_why, plan, fresh_word, args.kit, dry);
@@ -172,15 +198,20 @@ static void do_exit(void) {
   end_process(plan == NX_EXIT_RESTART ? "fresh way home" : "no fresh way home: console home menu");
 }
 
+static _Atomic int threads_stop;  // the old way out returns to the loader: our threads end first
+
+// The fresh exit stuck for 8 s, or the old way's window close not ended in 30 s: the process ends.
 static void guard_main(void *unused) {
   (void)unused;
-  for (;;) {
+  while (!atomic_load(&threads_stop)) {
     svcSleepThread(250000000ll);
     uint64_t at = atomic_load(&leave_tick);
     if (!at || atomic_load(&exit_done)) continue;
-    if (seconds_since(at) < 8) continue;
-    say("[exit] the exit is stuck for 8 s: the guard ends the process");
-    if (plan == NX_EXIT_RESTART) restart_program("error");
+    int fresh = remote && plan == NX_EXIT_RESTART;
+    if (seconds_since(at) < (fresh ? 8 : 30)) continue;
+    say("[exit] the exit is stuck for %d s: the guard ends the process", fresh ? 8 : 30);
+    if (remote) record_end();
+    if (fresh) restart_program("error");
     end_process("guard");
   }
 }
@@ -190,11 +221,21 @@ static int on_exit_thread(void) { return exit_thread_on && threadGetCurHandle() 
 void nx_remote_leave(NxEnd end, int code, const char *detail) {
   int fresh = remote && plan == NX_EXIT_RESTART;
   if (atomic_exchange(&leaving, 1)) {
-    // A second way out while the first is under way: a remote run waits for it; else the old way.
-    if (fresh && !on_exit_thread()) for (;;) svcSleepThread(1000000000ll);
+    // A second way out while the first is under way: a remote run waits for it. A fault in the exit itself
+    // (the exit thread) leaves at once; a hang after the old way's close ends the process.
+    if (fresh && on_exit_thread()) {
+      say("[exit] a second stop inside the exit (%s): leaving at once", nx_remote_end_name(end));
+      record_end();
+      restart_program("error");
+      end_process("second stop inside the exit");
+    }
+    if (fresh) for (;;) svcSleepThread(1000000000ll);
+    if (end == NX_END_WATCHDOG || end == NX_END_GPU_HANG) end_process("a hang while leaving the old way");
     return;
   }
   end_kind = end, end_code = code;
+  snprintf(last_status, sizeof last_status, "%s", nx_remote_status(end, code));
+  last_code = nx_remote_exit_code(end, code);
   snprintf(end_detail, sizeof end_detail, "%s", detail && *detail ? detail : "-");
   atomic_store(&leave_tick, armGetSystemTick() | 1);
   if (fresh) {
@@ -206,15 +247,14 @@ void nx_remote_leave(NxEnd end, int code, const char *detail) {
   say("[exit] leaving: %s (%s), status %s; %s", nx_remote_end_name(end), end_detail, status,
       remote ? "no fresh way home" : "not a remote run");
   if (remote) {
+    record_end();
     record_folder("end", status, nx_remote_exit_code(end, code), nx_remote_end_name(end), end_detail);
-    record_last(status, nx_remote_exit_code(end, code));
     fsdevCommitDevice("sdmc");
   }
   switch (end) {
     case NX_END_QUIT: case NX_END_PREFLIGHT: atomic_store(&exit_done, 1); return;  // The caller's way out.
     case NX_END_TIMED: case NX_END_FRAMES: case NX_END_MARK: case NX_END_CHORD:
-      atomic_store(&exit_done, 1);
-      nx_wii_request_close();  // The window closes: the console turns off the old way.
+      nx_wii_request_close();  // The window closes: the console turns off the old way (the guard: 30 s at most).
       return;
     case NX_END_ABORT: case NX_END_CRASH:
       atomic_store(&exit_done, 1);
@@ -229,7 +269,8 @@ void nx_remote_leave(NxEnd end, int code, const char *detail) {
 static void exit_main(void *unused) {
   (void)unused;
   double exit_after_s = atof(nx_remote_either(getenv("NX_WII_EXIT_AFTER_S"), getenv("YEXP_EXIT_AFTER_S")) ?: "0");
-  double watchdog_s = atof(nx_remote_either(getenv("NX_WII_WATCHDOG_S"), getenv("YEXP_WATCHDOG_S")) ?: "0");
+  const char *watchdog = nx_remote_either(getenv("NX_WII_WATCHDOG_S"), getenv("YEXP_WATCHDOG_S"));
+  double watchdog_s = watchdog ? atof(watchdog) : remote ? 45 : 0;  // A remote run is never without one unless "=0".
   const char *frames = getenv("NX_WII_EXIT_AFTER_FRAMES");
   NxRunControl rc;
   nx_run_control_init(&rc, exit_after_s, frames ? (unsigned)strtoul(frames, 0, 10) : 0, watchdog_s);
@@ -246,10 +287,10 @@ static void exit_main(void *unused) {
       rc.exit_after_s, rc.exit_after_frames, rc.exit_after_mark_s, rc.watchdog_s,
       rc.watchdog_s > 0 && rc.watchdog_s < NX_BOOT_WATCHDOG_MIN_S ? NX_BOOT_WATCHDOG_MIN_S : rc.watchdog_s, gpu_hang_s,
       rc.measure_from, rc.measure_to, hang_s > 0 ? ", DEBUG HANG word set" : "");
-  for (;;) {
+  while (!atomic_load(&threads_stop)) {
     if (atomic_load(&leave_tick)) {
       if (remote && plan == NX_EXIT_RESTART && !atomic_load(&exit_done)) do_exit();
-      svcSleepThread(1000000000ll);
+      svcSleepThread(100000000ll);
       continue;
     }
     double now = seconds_since(start_tick);
@@ -258,7 +299,7 @@ static void exit_main(void *unused) {
     unsigned pictures = nx_census_pictures();
     int step = nx_run_control_step(&rc, now, pictures);
     if (step == NX_RC_MEASURE_START || step == NX_RC_MEASURE_END) {
-      nx_wii_log("[mark] %s picture=%u t=%.1f", step == NX_RC_MEASURE_START ? "measure_start" : "measure_end", pictures, now);
+      say("[mark] %s picture=%u t=%.1f", step == NX_RC_MEASURE_START ? "measure_start" : "measure_end", pictures, now);
     } else if (step >= 0) {
       char detail[96];
       snprintf(detail, sizeof detail, step == NX_END_WATCHDOG ? "no new picture for %.0f s (picture %u)" : "at %.0f s, picture %u",
@@ -280,7 +321,10 @@ static void debug_crash_main(void *unused) {
   (void)unused;
   double at = atof(getenv("NX_WII_DEBUG_CRASH_S"));
   const char *kind = getenv("NX_WII_DEBUG_CRASH_KIND");
-  while (seconds_since(start_tick) < at) svcSleepThread(100000000ll);
+  while (seconds_since(start_tick) < at) {
+    if (atomic_load(&threads_stop)) return;
+    svcSleepThread(100000000ll);
+  }
   if (kind && !strcmp(kind, "fault")) {
     say("[remote] DEBUG: a bad memory write at %.1f s (NX_WII_DEBUG_CRASH_KIND=fault)", seconds_since(start_tick));
     *(volatile uint32_t *)(uintptr_t)8 = 1;
@@ -320,8 +364,30 @@ void nx_remote_buttons(uint64_t held) {
 
 void nx_remote_args(NxRemoteArgs *out) { *out = args; }
 
-static int start_thread(Thread *thread, ThreadFunc entry, uint8_t *stack, size_t size, int priority) {
-  return R_SUCCEEDED(threadCreate(thread, entry, 0, stack, size, priority, -2)) && R_SUCCEEDED(threadStart(thread));
+static int guard_on, debug_on;
+
+// `on` is set between the create and the start (review): an exit asked at once from the new thread knows it.
+static int start_thread(Thread *thread, ThreadFunc entry, uint8_t *stack, size_t size, int priority, int *on) {
+  if (R_FAILED(threadCreate(thread, entry, 0, stack, size, priority, -2))) return 0;
+  *on = 1;
+  if (R_SUCCEEDED(threadStart(thread))) return 1;
+  *on = 0;
+  threadClose(thread);
+  return 0;
+}
+
+// The old way out returns to the loader, which unmaps this program: none of our threads may still run it.
+static void stop_threads(void) {
+  atomic_store(&threads_stop, 1);
+  Handle self = threadGetCurHandle();
+  Thread *each[3] = {&exit_thread, &guard_thread, &debug_thread};
+  int *on[3] = {&exit_thread_on, &guard_on, &debug_on};
+  for (int i = 0; i < 3; i++) {
+    if (!*on[i] || each[i]->handle == self) continue;
+    threadWaitForExit(each[i]);
+    threadClose(each[i]);
+    *on[i] = 0;
+  }
 }
 
 int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long started) {
@@ -365,14 +431,14 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
                getenv("YEXP_WATCHDOG_S") || getenv("NX_WII_EXIT_AFTER_FRAMES") || getenv("NX_WII_MEASURE_S") ||
                getenv("NX_WII_EXIT_AFTER_MARK_S") || getenv("NX_WII_DEBUG_HANG_S");
   if (wanted) {
-    exit_thread_on = start_thread(&exit_thread, exit_main, exit_stack, sizeof exit_stack, 0x2b);
-    if (!exit_thread_on) nx_wii_log("[remote] no exit thread: exits run on the thread that asks");
-    if (!start_thread(&guard_thread, guard_main, guard_stack, sizeof guard_stack, 0x2b)) nx_wii_log("[remote] no guard thread");
+    if (!start_thread(&exit_thread, exit_main, exit_stack, sizeof exit_stack, 0x2b, &exit_thread_on))
+      nx_wii_log("[remote] no exit thread: exits run on the thread that asks");
+    if (!start_thread(&guard_thread, guard_main, guard_stack, sizeof guard_stack, 0x2b, &guard_on)) nx_wii_log("[remote] no guard thread");
   }
   if (getenv("NX_WII_DEBUG_CRASH_S") && atof(getenv("NX_WII_DEBUG_CRASH_S")) > 0) {
     nx_wii_log("[remote] DEBUG: NX_WII_DEBUG_CRASH_S=%s (%s): this run crashes on purpose", getenv("NX_WII_DEBUG_CRASH_S"),
                getenv("NX_WII_DEBUG_CRASH_KIND") ? getenv("NX_WII_DEBUG_CRASH_KIND") : "abort");
-    start_thread(&debug_thread, debug_crash_main, debug_stack, sizeof debug_stack, 0x2c);
+    start_thread(&debug_thread, debug_crash_main, debug_stack, sizeof debug_stack, 0x2c, &debug_on);
   }
   return remote;
 }
@@ -441,12 +507,14 @@ static int copy_tree(const char *from, const char *to, long long *bytes, int *fi
     if (out < 0) return close(in), -1;
     static uint8_t buffer[128 << 10];
     int bad = 0;
-    for (ssize_t got; (got = read(in, buffer, sizeof buffer)) > 0;) {
+    ssize_t got;
+    while ((got = read(in, buffer, sizeof buffer)) > 0) {
       if (write(out, buffer, (size_t)got) != got) bad = -1;
       *bytes += got;
     }
+    if (got < 0) bad = -1;
     close(in);
-    close(out);
+    if (close(out)) bad = -1;
     ++*files;
     return bad;
   }
@@ -464,9 +532,9 @@ static int copy_tree(const char *from, const char *to, long long *bytes, int *fi
   return bad;
 }
 
-void nx_remote_fresh_home(void) {
+int nx_remote_fresh_home(void) {
   const char *from = getenv("NX_WII_SAVES_FROM");
-  if (!from || !*from) return;
+  if (!from || !*from) return 1;
   const char *home = NX_WII_ROOT "/fresh-home";
   uint64_t t0 = armGetSystemTick();
   remove_tree(home);
@@ -488,7 +556,7 @@ void nx_remote_fresh_home(void) {
   if (bad) {
     nx_wii_log("[remote] fresh home: copy from %s FAILED", from);
     nx_remote_leave(NX_END_PREFLIGHT, 3, "NX_WII_SAVES_FROM copy failed");
-    return;
+    return 0;
   }
   snprintf(b, sizeof b, "%s/saves", home);
   setenv("WII_RECOMP_SAVES", b, 1);
@@ -496,6 +564,7 @@ void nx_remote_fresh_home(void) {
   setenv("WII_RECOMP_TITLE_DATA", b, 1);
   nx_wii_log("[remote] fresh home: %d files, %lld KiB from %s in %.1f s (saves and title data from there)", files, bytes >> 10, from,
              seconds_since(t0));
+  return 1;
 }
 
 // ---- every other way out ----
@@ -510,6 +579,8 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
+  atomic_store(&exit_done, 1);
+  stop_threads();
   __real___libnx_exit(rc);
 }
 
@@ -519,7 +590,7 @@ void __wrap_abort(void) {
   char detail[64];
   snprintf(detail, sizeof detail, "abort() called from %p", __builtin_return_address(0));
   say("[crash] %s, picture %u", detail, nx_census_pictures());
-  nx_remote_leave(NX_END_ABORT, 134, detail);
+  if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
   __real_abort();
 }
 
@@ -541,5 +612,15 @@ void __libnx_exception_handler(ThreadExceptionDump *context) {
     return;
   }
   say("[crash] %s, picture %u", detail, nx_census_pictures());
-  nx_remote_leave(NX_END_CRASH, 139, detail);
+  if (remote) nx_remote_leave(NX_END_CRASH, 139, detail);
+}
+
+// libnx's own fatal stop (diagAbortWithResult: deko3d and services call it) skips abort() (-Wl,--wrap).
+void __real_diagAbortWithResult(Result rc) __attribute__((noreturn));
+void __wrap_diagAbortWithResult(Result rc) {
+  char detail[64];
+  snprintf(detail, sizeof detail, "diagAbortWithResult(%#x) from %p", rc, __builtin_return_address(0));
+  say("[crash] %s, picture %u", detail, nx_census_pictures());
+  if (remote) nx_remote_leave(NX_END_ABORT, 134, detail);
+  __real_diagAbortWithResult(rc);
 }

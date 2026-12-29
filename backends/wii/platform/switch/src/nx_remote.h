@@ -151,5 +151,5 @@ void nx_remote_thread_named(const char *name);  // nx_census_thread: the game's 
 double nx_remote_gpu_hang_s(void);              // gx_deko.c's fence waits (0: for ever)
 double nx_remote_mark_seconds(void);            // seconds since the level mark, < 0 before it
 int nx_remote_preflight_boot(void);             // the boot checks on the card; 0 = it left (never returns then)
-void nx_remote_fresh_home(void);                // NX_WII_SAVES_FROM
+int nx_remote_fresh_home(void);                 // NX_WII_SAVES_FROM; 0 = the copy failed (it left, or the caller stops)
 void nx_remote_args(NxRemoteArgs *out);         // the launch words as parsed (the route file's arm folder)

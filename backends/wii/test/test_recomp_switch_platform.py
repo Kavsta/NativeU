@@ -302,7 +302,7 @@ class RemoteRuns(unittest.TestCase):
 
     def test_every_way_out_goes_through_the_remote_exit(self):
         cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
-        self.assertIn("-Wl,--wrap=__libnx_exit -Wl,--wrap=abort", cmake)
+        self.assertIn("-Wl,--wrap=__libnx_exit -Wl,--wrap=abort -Wl,--wrap=diagAbortWithResult", cmake)
         self.assertIn("${S}/nx_remote_logic.c ${S}/nx_remote_nx.c", cmake)
         glue = (PLATFORM / "nx_remote_nx.c").read_text()
         for name in ("void __wrap___libnx_exit(int rc)", "void __wrap_abort(void)",
@@ -310,7 +310,15 @@ class RemoteRuns(unittest.TestCase):
             self.assertIn(name, glue)
         # The end record before the way home; the start record at the start.
         do_exit = glue[glue.index("static void do_exit(void)"):]
-        self.assertLess(do_exit.index("record_last(status, code)"), do_exit.index("restart_program(status)"))
+        self.assertLess(do_exit.index("record_end();"), do_exit.index("say("))
+        self.assertLess(do_exit.index("record_end();"), do_exit.index("restart_program(status)"))
+        # last.txt through the file system service, no devoptab / malloc; the guard writes it too.
+        self.assertIn("fsFsOpenFile(fs, fs_path, FsOpenMode_Write | FsOpenMode_Append", glue)
+        guard = glue[glue.index("static void guard_main("):]
+        self.assertLess(guard.index("record_end();"), guard.index('end_process("guard")'))
+        # The old way back to the loader: our threads have ended first.
+        wrap = glue[glue.index("void __wrap___libnx_exit(int rc)"):]
+        self.assertLess(wrap.index("stop_threads();"), wrap.index("__real___libnx_exit(rc);"))
         start = glue[glue.index("int nx_remote_start("):]
         self.assertIn('record_last("running", -1)', start)
         self.assertIn("NX_REMOTE_LATEST", start)
@@ -320,7 +328,7 @@ class RemoteRuns(unittest.TestCase):
     def test_main_starts_it_after_the_env_file_and_checks_before_the_disc(self):
         main = (PLATFORM / "nx_wii_main.c").read_text()
         self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("nx_remote_start(&remote_args"))
-        self.assertLess(main.index("nx_remote_fresh_home();"), main.index("set_defaults();\n  {"))
+        self.assertLess(main.index("if (!nx_remote_fresh_home()) return 1;"), main.index("set_defaults();\n  {"))
         self.assertLess(main.index("if (!nx_remote_preflight_boot()) return 1;"), main.index("drive_insert(packed)"))
         self.assertIn('nx_remote_leave(NX_END_PREFLIGHT, 3, "no disc")', main)
 

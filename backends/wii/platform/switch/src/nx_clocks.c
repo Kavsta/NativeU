@@ -91,7 +91,8 @@ static void clock_thread(void *unused) {
 
 // Also the remote exit's (nx_remote_nx.c), before the process ends: once.
 void nx_clocks_put_back(void) {
-  if (!running) return;
+  static _Atomic int once;
+  if (!running || atomic_exchange(&once, 1)) return;
   atomic_store(&stopping, 1);
   threadWaitForExit(&thread);
   threadClose(&thread);

@@ -11,6 +11,8 @@
 static int failures;
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); failures++; } } while (0)
 
+static char *words_unused[4];
+
 static void launch_words(void) {
   NxRemoteArgs a;
   char *plain[] = {"sdmc:/switch/x.nro", 0};
@@ -51,6 +53,54 @@ static void launch_words(void) {
                    "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
   nx_remote_parse_args(3, build, &a);
   CHECK(a.remote && !strcmp(a.build, "-"));
+  char *empty[] = {"x", "--overlay=", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+  nx_remote_parse_args(3, empty, &a);
+  CHECK(!a.remote && a.rejected);
+  char *nohome[] = {"x", "--overlay=sdmc:/switch/nxremote/arms/k", "--remote-home="};
+  nx_remote_parse_args(3, nohome, &a);
+  CHECK(!a.remote && a.rejected);
+  char *envonly[] = {"x", "--overlay=sdmc:/switch/nxremote/arms//env.txt", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+  nx_remote_parse_args(3, envonly, &a);
+  CHECK(!a.remote && a.rejected);  // "/env.txt" alone names no arm.
+  char *arm8[] = {"x", "--overlay=sdmc:/switch/nxremote/arms/abcdefgh", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+  nx_remote_parse_args(3, arm8, &a);
+  CHECK(a.remote && !strcmp(a.arm, "abcdefgh"));
+  char *noargv0[] = {0, "--overlay=sdmc:/switch/nxremote/arms/k", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+  nx_remote_parse_args(3, noargv0, &a);
+  CHECK(a.remote && !strcmp(a.build, "-"));
+  nx_remote_parse_args(0, full, &a);
+  CHECK(!a.remote && !a.rejected);
+  const char *wrong_builds[] = {"sdmc:/switch/nxremote/other/1d99f45c3fc9648a.nro", "sdmc:/switch/nxremote/builds/1d99f45c3fc9648a.nrx",
+                                "sdmc:/switch/nxremote/builds/1d99f45c3fc9648.nro", "sdmc:/switch/nxremote/builds/1d99f45c3fc9648aa.nro"};
+  for (int i = 0; i < 4; i++) {
+    char *w[] = {(char *)wrong_builds[i], "--overlay=sdmc:/switch/nxremote/arms/k", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+    nx_remote_parse_args(3, w, &a);
+    CHECK(a.remote && !strcmp(a.build, "-"));
+  }
+  CHECK(nx_remote_split_words(0, words_unused, 4) == 0);
+  {
+    char over[160];
+    const char *names[] = {"azAZ09-_.x", ".", "a b", "a\\b"};
+    const int ok[] = {1, 0, 0, 0};
+    for (int i = 0; i < 4; i++) {
+      snprintf(over, sizeof over, "--overlay=sdmc:/switch/nxremote/arms/%s", names[i]);
+      char *w[] = {"x", over, "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+      nx_remote_parse_args(3, w, &a);
+      CHECK(a.remote == ok[i]);
+    }
+    char name[80];
+    memset(name, 'k', 63), name[63] = 0;
+    snprintf(over, sizeof over, "--overlay=sdmc:/switch/nxremote/arms/%s", name);
+    char *w63[] = {"x", over, "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+    nx_remote_parse_args(3, w63, &a);
+    CHECK(a.remote && strlen(a.arm) == 63);
+    snprintf(over, sizeof over, "--overlay=sdmc:/switch/nxremote/arms/%sk", name);
+    nx_remote_parse_args(3, w63, &a);
+    CHECK(!a.remote && a.rejected);  // 64: too long for the record's field.
+    char *first[] = {"--overlay=sdmc:/switch/nxremote/arms/k", "--remote-home=sdmc:/switch/nxremote/nxremote.nro"};
+    nx_remote_parse_args(2, first, &a);
+    CHECK(!a.remote);  // argv[0] is the program, never a word.
+  }
   // Rig words, split.
   char text[] = "  --overlay=a   --remote-home=b --remote-kit=agent1 ";
   char *words[8];
@@ -89,6 +139,7 @@ static void way_home(void) {
   const char info[] = "hbloader 2.4.5 nxkit=agent1 x";
   CHECK(nx_remote_loader_is_kit(info, sizeof info - 1));
   CHECK(!nx_remote_loader_is_kit(info, 20));  // The tag past the given size doesn't count.
+  CHECK(nx_remote_loader_is_kit("nxkit=agent1", 12) && !nx_remote_loader_is_kit("nxkit=agent1", 0));
   CHECK(!nx_remote_loader_is_kit("nxkit=agent", 11) && !nx_remote_loader_is_kit(0, 5));
 }
 
@@ -103,6 +154,8 @@ static void statuses_and_records(void) {
   CHECK(nx_remote_exit_code(NX_END_WATCHDOG, 0) == 124 && nx_remote_exit_code(NX_END_ABORT, 0) == 134);
   CHECK(nx_remote_exit_code(NX_END_CRASH, 0) == 139 && nx_remote_exit_code(NX_END_PREFLIGHT, 0) == 3);
   CHECK(!strcmp(nx_remote_end_name(NX_END_GPU_HANG), "gpu-hang") && !strcmp(nx_remote_end_name((NxEnd)99), "unknown"));
+  CHECK(!strcmp(nx_remote_end_name(NX_END_KINDS), "unknown") && !strcmp(nx_remote_end_name(NX_END_CRASH), "crash"));
+  CHECK(nx_remote_exit_code(NX_END_KINDS, 5) == 1 && nx_remote_exit_code(NX_END_GPU_HANG, 0) == 125);
   char line[400];
   nx_remote_format_record(line, sizeof line, 1798560000ll, "0a1b2c3d", "kirby-hw10r-gate", "1d99f45c3fc9648a", "ok", 0,
                           "sdmc:/nxport/runs/kirby-1798560000");
@@ -119,31 +172,60 @@ static void statuses_and_records(void) {
   CHECK(!strcmp(field, "a_b_"));
   nx_remote_field(field, 4, "abcdef");
   CHECK(!strcmp(field, "abc"));
+  nx_remote_field(field, sizeof field, "~ !");
+  CHECK(!strcmp(field, "~_!"));
+  nx_remote_field(field, sizeof field, "");
+  CHECK(!strcmp(field, "-"));
   char param[0x1100];
   int n = nx_remote_restart_param(param, sizeof param, "0a1b2c3d", "ok");
   CHECK(!strcmp(param, "nxfresh1 from=kirby id=0a1b2c3d status=ok") && n == (int)strlen(param));
   n = nx_remote_restart_param(param, sizeof param, "0123456789abcdefXYZ", "aborted:preflight\n");
   CHECK(strstr(param, "id=0123456789abcdef status=") && !strchr(param, '\n') && n <= NX_REMOTE_MAX_PARAM);
+  char small[12];
+  n = nx_remote_restart_param(small, sizeof small, "0a1b2c3d", "ok");
+  CHECK(n == 11 && strlen(small) == 11);
+  char big[0x2000];
+  char status[40];
+  memset(status, '~', 39), status[39] = 0;
+  n = nx_remote_restart_param(big, sizeof big, "0a1b2c3d", status);
+  CHECK(strstr(big, "~~~~") && n == (int)strlen(big));  // '~' is printable: kept.
   CHECK(!strcmp(nx_remote_leaf("sdmc:/nxport/runs/kirby-1"), "kirby-1") && !strcmp(nx_remote_leaf("x"), "x"));
 }
 
+// Polls every 10 ms from `from` to `to` (ns) with `held`; the first event other than NONE, and when.
+static int poll(NxChord *c, uint64_t held, uint64_t from, uint64_t to, uint64_t *when) {
+  for (uint64_t t = from; t <= to; t += 10000000ull) {
+    int e = nx_chord_step(c, held, t);
+    if (e != NX_CHORD_NONE) return *when = t, e;
+  }
+  return *when = to, NX_CHORD_NONE;
+}
+
 static void chord(void) {
-  const uint64_t s = 1000000000ull;
-  NxChord c = {"P+M", 0x3, 2 * s, s * 4 / 10, 0, 0, 0, 0};
-  CHECK(nx_chord_step(&c, 0, 10 * s) == NX_CHORD_NONE);
-  CHECK(nx_chord_step(&c, 0x1, 11 * s) == NX_CHORD_NONE);   // One button alone isn't the chord.
-  CHECK(nx_chord_step(&c, 0x7, 12 * s) == NX_CHORD_DOWN);   // Others held too: still the chord.
-  CHECK(nx_chord_step(&c, 0x3, 13 * s) == NX_CHORD_NONE);
-  CHECK(nx_chord_step(&c, 0, 13 * s + s / 5) == NX_CHORD_NONE);  // A slip of 0.2 s.
-  CHECK(nx_chord_step(&c, 0x3, 13 * s + s / 2) == NX_CHORD_NONE);
-  CHECK(nx_chord_step(&c, 0x3, 14 * s) == NX_CHORD_FIRED);  // 2 s since the first press, the slip ignored.
-  CHECK(nx_chord_step(&c, 0x3, 15 * s) == NX_CHORD_NONE);   // Fires once until let go.
-  CHECK(nx_chord_step(&c, 0, 16 * s) == NX_CHORD_NONE);
-  CHECK(nx_chord_step(&c, 0x3, 17 * s) == NX_CHORD_DOWN);   // Let go, pressed again: a new count.
-  CHECK(nx_chord_step(&c, 0, 17 * s + s / 2) == NX_CHORD_LET_GO);  // Let go for longer than the slip.
-  CHECK(nx_chord_step(&c, 0x3, 18 * s) == NX_CHORD_DOWN);
-  CHECK(nx_chord_step(&c, 0x3, 19 * s + s * 9 / 10) == NX_CHORD_NONE);
-  CHECK(nx_chord_step(&c, 0x3, 20 * s) == NX_CHORD_FIRED);
+  const uint64_t s = 1000000000ull, ms = 1000000ull;
+  uint64_t when;
+  NxChord c = {"P+M", 0x3, 2 * s, 400 * ms, 0, 0, 0, 0};
+  CHECK(poll(&c, 0, 10 * s, 11 * s, &when) == NX_CHORD_NONE);
+  CHECK(poll(&c, 0x1, 11 * s, 12 * s - 10 * ms, &when) == NX_CHORD_NONE);  // One button alone isn't the chord.
+  CHECK(poll(&c, 0x7, 12 * s, 12 * s, &when) == NX_CHORD_DOWN);            // Others held too: still the chord.
+  CHECK(poll(&c, 0x3, 12 * s + 10 * ms, 13 * s, &when) == NX_CHORD_NONE);
+  CHECK(poll(&c, 0, 13 * s + 10 * ms, 13 * s + 300 * ms, &when) == NX_CHORD_NONE);  // A slip of 0.3 s.
+  CHECK(poll(&c, 0x3, 13 * s + 310 * ms, 15 * s, &when) == NX_CHORD_FIRED && when == 14 * s);  // 2 s from the first press.
+  CHECK(poll(&c, 0x3, 14 * s + 10 * ms, 15 * s, &when) == NX_CHORD_NONE);  // Fires once until let go.
+  CHECK(poll(&c, 0, 15 * s + 10 * ms, 16 * s, &when) == NX_CHORD_NONE);    // (fired: no let-go event)
+  CHECK(poll(&c, 0x3, 16 * s + 10 * ms, 16 * s + 10 * ms, &when) == NX_CHORD_DOWN);  // Pressed again: a new count.
+  CHECK(poll(&c, 0, 16 * s + 20 * ms, 17 * s, &when) == NX_CHORD_LET_GO && when == 16 * s + 420 * ms);  // Past the slip.
+  CHECK(poll(&c, 0x3, 18 * s, 18 * s, &when) == NX_CHORD_DOWN);
+  CHECK(poll(&c, 0x3, 18 * s + 10 * ms, 21 * s, &when) == NX_CHORD_FIRED && when == 20 * s);
+  NxChord e = {"P+M", 0x3, 2 * s, s / 2, 0, 0, 0, 0};
+  CHECK(nx_chord_step(&e, 0x3, 30 * s) == NX_CHORD_DOWN);
+  CHECK(nx_chord_step(&e, 0, 30 * s + s / 2) == NX_CHORD_NONE);  // Exactly the slip time: still held.
+  CHECK(nx_chord_step(&e, 0, 30 * s + s / 2 + 1) == NX_CHORD_LET_GO);
+  NxChord stall = {"P+M", 0x3, 2 * s, s / 2, 0, 0, 0, 0};
+  CHECK(nx_chord_step(&stall, 0x3, 40 * s) == NX_CHORD_DOWN);
+  CHECK(nx_chord_step(&stall, 0x3, 40 * s + s / 2) == NX_CHORD_NONE);  // A gap of exactly the slip: the count goes on.
+  CHECK(nx_chord_step(&stall, 0x3, 43 * s) == NX_CHORD_NONE);  // 2.5 s without a poll: the count starts again here.
+  CHECK(poll(&stall, 0x3, 43 * s + 10 * ms, 46 * s, &when) == NX_CHORD_FIRED && when == 45 * s);
   NxChord none = {"none", 0, s, s, 0, 0, 0, 0};
   CHECK(nx_chord_step(&none, ~0ull, 5 * s) == NX_CHORD_NONE);  // An empty mask never fires.
 }
@@ -178,9 +260,21 @@ static void run_control(void) {
   CHECK(nx_run_control_step(&rc, 80, 900) == NX_RC_MEASURE_END);
   CHECK(nx_run_control_step(&rc, 89, 1100) == NX_RC_GO_ON);
   CHECK(nx_run_control_step(&rc, 90, 1130) == NX_END_MARK);
+  nx_run_control_init(&rc, -5, 0, -1);
+  CHECK(rc.exit_after_s == 0 && rc.watchdog_s == 0);
+  nx_run_control_init(&rc, 0, 0, 90);
+  CHECK(nx_run_control_step(&rc, 89.5, 0) == NX_RC_GO_ON && nx_run_control_step(&rc, 90, 0) == NX_END_WATCHDOG);
+  nx_run_control_init(&rc, 0, 0, 0);
+  rc.mark_at = 0, rc.exit_after_mark_s = 5;  // A mark right at the start counts.
+  CHECK(nx_run_control_step(&rc, 5, 10) == NX_END_MARK);
+  nx_run_control_init(&rc, 0, 0, 0);
+  rc.mark_at = 1, rc.measure_from = 3, rc.measure_to = 3, rc.exit_after_mark_s = 0;
+  CHECK(nx_run_control_step(&rc, 10, 10) == NX_RC_GO_ON);  // An empty window says nothing; no exit after the mark when 0.
   double a, b;
   CHECK(nx_remote_measure_words("10,30", &a, &b) && a == 10 && b == 30);
   CHECK(!nx_remote_measure_words("30,10", &a, &b) && !nx_remote_measure_words("10", &a, &b) && !nx_remote_measure_words("a,b", &a, &b));
+  CHECK(nx_remote_measure_words("0,1", &a, &b) && a == 0 && b == 1);
+  CHECK(!nx_remote_measure_words("-1,4", &a, &b) && !nx_remote_measure_words("5,5", &a, &b) && !nx_remote_measure_words(",5", &a, &b));
   CHECK(!nx_remote_measure_words("10,30x", &a, &b) && !nx_remote_measure_words(0, &a, &b));
 }
 
@@ -196,6 +290,11 @@ static void route_split(void) {
   char tiny[8];
   n = nx_remote_route_split("1:press two;2:x", tiny, sizeof tiny, mark, sizeof mark);
   CHECK(!strcmp(tiny, "2:x"));  // An entry too long for the room is left out whole.
+  char room[12];
+  n = nx_remote_route_split("1:press two", room, sizeof room, mark, sizeof mark);
+  CHECK(!strcmp(room, "1:press two"));  // Exactly the room it needs.
+  n = nx_remote_route_split("\t 2:a\t\r\n#1:b;x;\t#m1:c", start, sizeof start, mark, sizeof mark);
+  CHECK(n == 1 && !strcmp(start, "2:a") && !*mark);
   CHECK(nx_remote_route_split(0, start, sizeof start, mark, sizeof mark) == 0);
 }
 
@@ -248,6 +347,14 @@ static void preflight(void) {
   CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "shader pack"));
   p.shader_pack = 0;
   CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "NX_WII_SHADER_PACK"));
+  p.shader_pack = "p/shaders.dkp", p.shader_sha = "", p.saves_from = "";
+  CHECK(nx_remote_preflight(&p, why, sizeof why));  // Empty words: not asked.
+  sizes[0] = 0;
+  CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "disc pack"));
+  sizes[0] = 1000, p.saves_from = "p";
+  existing[4] = "p/saves", sizes[4] = 10, folders[4] = 0, existing[5] = 0;
+  CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "NX_WII_SAVES_FROM"));  // A file named saves isn't the folder.
+  existing[4] = 0, p.saves_from = 0;
   sizes[1] = 0, p.shader_pack = "p/shaders.dkp";
   CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "empty"));
   sizes[1] = 500, p.saves_from = "p/nohome";

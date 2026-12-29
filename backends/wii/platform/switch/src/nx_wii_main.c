@@ -154,7 +154,7 @@ int main(int count, char **arguments) {
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);
   // Unattended runs (nx_remote.h): the start record, the exit thread (timed exits, watchdog, chord), the boot checks.
   nx_remote_start(&remote_args, launch.remote_home ? nx_wii_out_dir : 0, started);
-  nx_remote_fresh_home();
+  if (!nx_remote_fresh_home()) return 1;
   set_defaults();
   {
     const char *word = getenv("NX_WII_LOG_CORE");

@@ -115,7 +115,8 @@ static void read_script(void) {
     FILE *in = fopen(path, "rb");
     if (in) {
       file_text = calloc(1, 64 << 10);
-      if (file_text) fread(file_text, 1, (64 << 10) - 1, in);
+      if (file_text && fread(file_text, 1, (64 << 10) - 1, in) == (64 << 10) - 1 && fgetc(in) != EOF)
+        nx_wii_log("input: route file %s is over 64 KiB: only its start is used", path);
       fclose(in);
     }
     nx_wii_log("input: route file %s %s", path, file_text ? "read" : "NOT READABLE");
