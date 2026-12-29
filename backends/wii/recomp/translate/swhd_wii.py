@@ -26,7 +26,9 @@ NX_WII_GENERATED pointing at it); runtime/swhd/ is found through the runtime inc
 Debugging words: WII_SWHD_ONLY=lo-hi[,lo-hi] (translation: SWHD's form only for functions in those ranges, the
 rest emit.py's); WII_SWHD_BISECT_BUILD=1 (translation: keep emit.py's parts too, as e_X, and a table of them), then
 at run time WII_SWHD_EMIT=lo-hi runs emit.py's form for functions entered in that range: a bisect without
-rebuilding. Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX_WII_TICK_CORE.
+rebuilding. Native rows (wii_nativelib.py): --native-profile configs/<title>/native.txt (`nativelib on` turns the
+generic set on; its address lines are the rows the title expects), WII_RECOMP_NATIVELIB=0|1, WII_RECOMP_NATIVELIB_OFF.
+Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX_WII_TICK_CORE.
 """
 import os
 import re
@@ -52,6 +54,8 @@ import ppc2c  # noqa: E402
 import recomp  # noqa: E402
 import rawstore  # noqa: E402
 import stackplain  # noqa: E402
+
+import wii_nativelib  # noqa: E402  (this folder: the native-function library, rows found by code shape)
 
 DECREMENTER, CACHE_DMA_LOW, WRITE_PIPE_ADDRESS = 22, 923, 921
 TIME_LOW_WRITE, TIME_HIGH_WRITE = 284, 285
@@ -333,6 +337,23 @@ def fit(text):
     return text
 
 
+_NATIVE_WORDS = [None]
+
+
+def native_transform(text, call_name, *args, _base=nativefn.transform, **kwargs):
+    """SWHD's nativefn.transform, with this library's rows first (wii_nativelib.py)"""
+    new = wii_nativelib.transform(text, _NATIVE_WORDS[0])
+    return new if new is not None else _base(text, call_name, *args, **kwargs)
+
+
+def native_words(r):
+    def words_at(addr, n):
+        if addr & 3 or not r.p.in_text(addr) or not r.p.in_text(addr + 4 * n - 4):
+            return None
+        return [r.p.word(addr + 4 * i) for i in range(n)]
+    return words_at
+
+
 def outside_only(entries, only):
     """WII_SWHD_ONLY=lo-hi[,lo-hi...] (hex): only functions starting in these ranges take SWHD's form, the rest
     keep emit.py's (to find a function SWHD's form gets wrong, by halves)."""
@@ -352,6 +373,9 @@ def main():
     kept = {a for a, body in bodies.items() if keeps_emit_form(body)}
     kept |= outside_only(entries, os.environ.get("WII_SWHD_ONLY", ""))
     nativefn.BODIES.clear()
+    expected, title_on = wii_nativelib.title_rows(option("--native-profile", ""))
+    wii_nativelib.configure(title_on)
+    nativefn.transform = native_transform
     ppc2c.translate = recomp.translate = fork_passes.translate = wii_translate
     stackplain.transform = stack_plain
     # Every psq access checks its GQR: SWHD counts GQR0 and GQR1 as floats when no mtspr writes them, as its runtime
@@ -361,6 +385,7 @@ def main():
     # may return a float in that register (Kirby's 8075A110: lfs f1; bctrl; stfs f1 stored the word from before).
     rawstore._CALL = re.compile(rawstore._CALL.pattern + r"|\bPPC_ICALL\(|\bPPC_IJUMP\(|\bPPC_HOOK_CALL\(")
     r = make_recompiler(data, entries, kept)
+    _NATIVE_WORDS[0] = native_words(r)
     outside = {a for a in entries if a not in r.entries}
     kept |= outside
     swhd_out = generated / "swhd"
@@ -374,8 +399,13 @@ def main():
     if kept - set(r.hooks) - outside:
         # A function newly kept must be a hook in SWHD's text: once more with the final list.
         r = make_recompiler(data, entries, kept)
+        _NATIVE_WORDS[0] = native_words(r)
         FOLDED.clear()
+        wii_nativelib.configure(title_on)
         r.run(str(swhd_out), 30000)
+    for path in sorted(swhd_out.glob("code_*.c")):  # rows placed (written by the translator's workers)
+        wii_nativelib.collect(path.read_text())
+    print(wii_nativelib.report(expected), end="")
     write_title(generated, swhd_out, r, bodies, kept)
 
 

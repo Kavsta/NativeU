@@ -19,6 +19,7 @@
 #include "profile.h"
 #include "remote_link.h"
 #include "title.h"
+#include "wii_nativelib_rows.h"
 
 #ifdef __APPLE__
 #define LIBRARY_NAME "title.dylib"
@@ -168,6 +169,7 @@ void console_power_off(const char *how) {
   gap_flush();
   dsp_record_end();
   net_stop_local_server();
+  wii_nl_report();
 #ifdef GX_WITH_VULKAN
   gx_vulkan_save_cache();
 #endif
