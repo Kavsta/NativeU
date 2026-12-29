@@ -436,48 +436,160 @@ void gx_tev_reads(const TevKey *key, unsigned *maps, unsigned *coordinates, unsi
   if (key->no_coordinates) *coordinates = 0;  // The chip reads them all as 0.
 }
 
+// Where one half (color or alpha) of a value comes from, as far as a stand-in keeps it: the stages whose
+// texture is in it, a vertex color, and the constants it is multiplied by.
+typedef struct {
+  uint16_t textures, colors;  // By stage. `colors`: read as a color, not as an alpha spread over one.
+  uint8_t raster, registers, konst;  // One more than a vertex color's number; first registers by bit; one more than a constant's number.
+  uint8_t zero, blend;  // Nothing at all. One more than the stage that blends two first registers by its texture.
+} TevSource;
+
+static TevSource joined(TevSource a, TevSource b, int keep_constants) {
+  TevSource out = {.textures = a.textures | b.textures, .colors = a.colors | b.colors, .raster = a.raster ? a.raster : b.raster, .blend = a.blend ? a.blend : b.blend};
+  if (keep_constants) out.registers = a.registers | b.registers, out.konst = a.konst ? a.konst : b.konst;
+  return out;
+}
+
+// What a stage gives from its four inputs: d + mix(a, b, c). A constant that only adds or blends isn't
+// kept with a texture or a vertex color, as multiplying by it would darken what it lights.
+static TevSource stage_source(const TevSource in[4], int compares) {
+  TevSource made;
+  if (compares) made = joined(joined(in[0], in[1], 0), in[2], 0);
+  else if (in[2].zero) made = in[0];
+  else if (in[0].zero && in[1].zero) made = in[0];
+  else if (in[0].zero) made = joined(in[1], in[2], 1);
+  else made = joined(joined(in[0], in[1], 0), in[2], 0);
+  if (made.zero) return in[3];
+  if (in[3].zero) return made;
+  int constant = !in[3].textures && !in[3].raster;
+  if (constant && !made.textures && !made.raster) return in[3];
+  return joined(made, in[3], 0);
+}
+
+static int same_texture(const TevStage *a, const TevStage *b) { return a->map == b->map && a->coordinate == b->coordinate; }
+static int first_stage(unsigned stages) { return stages ? __builtin_ctz(stages) : -1; }
+
+static void use_texture(TevStage *s, const TevStage *from) {
+  s->reads_texture = s->texture_on = 1;
+  s->map = from->map, s->coordinate = from->coordinate, s->texture_swap = from->texture_swap;
+}
+
 int gx_tev_fallback_key(const TevKey *wanted, TevKey *out) {
-  enum { COLOR_ZERO = 15, ALPHA_ZERO = 7, SWAP_AS_IS = 0xe4 };
-  int map = -1, coordinate = -1, raster = -1;
-  for (int i = 0; i < wanted->stages && i < MAX_STAGES; i++) {
-    const TevStage *s = &wanted->stage[i];
-    // With no coordinates on, the text has none to sample with. (An indirect stage's texture is taken unwarped.)
-    if (map < 0 && s->texture_on && !wanted->no_coordinates) map = s->map, coordinate = s->coordinate;
-    if (raster < 0 && s->reads_raster && s->raster < RASTER_NONE) raster = s->raster;
-  }
-  if (map < 0 && raster < 0) return 0;
+  enum { COLOR_ZERO = 15, ALPHA_ZERO = 7, SWAP_AS_IS = 0xe4, A = 0, B = 1, C = 2, D = 3 };
   if (wanted->depth_mode != DEPTH_OFF && wanted->depth_mode != DEPTH_FROZEN) return 0;
+  if (!wanted->stages || wanted->stages > MAX_STAGES) return 0;
+  TevSource color[4], alpha[4];
+  for (int i = 0; i < 4; i++) color[i] = alpha[i] = (TevSource){.registers = (uint8_t)(1u << i)};
+  for (int i = 0; i < wanted->stages; i++) {
+    const TevStage *s = &wanted->stage[i];
+    const TevSource nothing = {.zero = 1}, one = {0};
+    // With no coordinates on, a texture reads as zero.
+    TevSource texture = s->texture_on && !wanted->no_coordinates ? (TevSource){.textures = (uint16_t)(1u << i)} : wanted->no_coordinates ? nothing : one;
+    TevSource raster = s->reads_raster && s->raster < RASTER_NONE ? (TevSource){.raster = (uint8_t)(s->raster + 1)} : nothing;
+    TevSource rgb[4], a[4];
+    int firsts = 0;  // Whether a and b are first registers' colors.
+    for (int n = 0; n < 4; n++) {
+      int from = s->color_in[n];
+      if (from < COLOR_REGISTERS_END) {
+        rgb[n] = from & 1 ? alpha[from >> 1] : color[from >> 1];
+        firsts += n < C && !(from & 1) && rgb[n].registers == 1u << (from >> 1) && !rgb[n].textures && !rgb[n].raster && !rgb[n].konst;
+      } else if (from == COLOR_TEXTURE || from == COLOR_TEXTURE_ALPHA) {
+        rgb[n] = texture;
+        if (from == COLOR_TEXTURE) rgb[n].colors = texture.textures;
+      } else if (from == COLOR_RASTER || from == COLOR_RASTER_ALPHA) {
+        rgb[n] = raster;
+      } else {
+        rgb[n] = from == COLOR_KONST && s->konst_color >= KONST_FRACTIONS_END ? (TevSource){.konst = (uint8_t)(s->konst_color + 1)} : from == COLOR_ZERO ? nothing : one;
+      }
+      from = s->alpha_in[n];
+      if (from < ALPHA_REGISTERS_END) a[n] = alpha[from];
+      else if (from == ALPHA_TEXTURE) a[n] = texture;
+      else if (from == ALPHA_RASTER) a[n] = raster;
+      else a[n] = from == ALPHA_KONST ? s->konst_alpha >= KONST_FRACTIONS_END ? (TevSource){.konst = (uint8_t)(s->konst_alpha + 1)} : one : nothing;
+    }
+    TevSource made_color = stage_source(rgb, s->color_bias == BIAS_COMPARE), made_alpha = stage_source(a, s->alpha_bias == BIAS_COMPARE);
+    int by_texture = s->color_in[C] == COLOR_TEXTURE || s->color_in[C] == COLOR_TEXTURE_ALPHA;
+    if (firsts == 2 && by_texture && texture.textures && s->color_bias != BIAS_COMPARE) made_color.blend = (uint8_t)(i + 1);
+    color[s->color_target] = made_color, alpha[s->alpha_target] = made_alpha;
+  }
+  const TevStage *last = &wanted->stage[wanted->stages - 1];
+  TevSource rgb = color[last->color_target], a = alpha[last->alpha_target];
+  // The first stage's texture is the color's, or the alpha's where the color has none. The alpha may also
+  // need another: a mask, which cuts the shape out.
+  const TevStage *blend = rgb.blend ? &wanted->stage[rgb.blend - 1] : 0;
+  int first = blend ? rgb.blend - 1 : first_stage(rgb.colors ? rgb.colors : rgb.textures), mask = -1, alpha_reads_first = 0;
+  if (first < 0) first = first_stage(a.textures);
+  for (int i = 0; i < wanted->stages; i++) {
+    if (!(a.textures & (1u << i))) continue;
+    if (same_texture(&wanted->stage[i], &wanted->stage[first])) alpha_reads_first = 1;
+    else if (mask < 0) mask = i;
+  }
   *out = *wanted;
   memset(out->stage, 0, sizeof out->stage);
   memset(out->indirect_source, 0, sizeof out->indirect_source);
-  out->stages = 1;
   out->wrap_output = 0;
   out->bump_alpha = 0;
-  out->projected = map < 0 ? 0 : (uint8_t)(wanted->projected & (1u << coordinate));
-  out->biased_maps = map < 0 ? 0 : (uint8_t)(wanted->biased_maps & (1u << map));
-  out->diagonal_maps = map < 0 ? 0 : (uint8_t)(wanted->diagonal_maps & (1u << map));
-  TevStage *s = &out->stage[0];
+  TevStage *s = out->stage;
+  for (int i = 0; i < 2; i++) {
+    for (int n = 0; n < 4; n++) s[i].color_in[n] = COLOR_ZERO, s[i].alpha_in[n] = ALPHA_ZERO;
+    s[i].color_clamp = s[i].alpha_clamp = 1;
+  }
+  // The first stage multiplies two things, or blends two registers; the second, where needed, one more.
   // A stage gives d + (1 - c) * a + c * b: with a and d zero that is b * c.
-  for (int n = 0; n < 4; n++) s->color_in[n] = COLOR_ZERO, s->alpha_in[n] = ALPHA_ZERO;
-  if (map >= 0 && raster >= 0) {
-    s->color_in[1] = COLOR_TEXTURE, s->color_in[2] = COLOR_RASTER;
-    s->alpha_in[1] = ALPHA_TEXTURE, s->alpha_in[2] = ALPHA_RASTER;
+  int reads_first = 0, second = 0, third_alpha = 0, raster = -1;
+  uint8_t factors[4], count = 0;
+  if (blend) {
+    for (int n = A; n <= C; n++) s[0].color_in[n] = blend->color_in[n];
+    reads_first = 1;
+    if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = COLOR_RASTER, raster = rgb.raster - 1, second = 1;
+  } else if (!rgb.zero) {
+    if (rgb.textures) factors[count++] = rgb.colors ? COLOR_TEXTURE : COLOR_TEXTURE_ALPHA, reads_first = 1;
+    if (rgb.raster) factors[count++] = COLOR_RASTER, raster = rgb.raster - 1;
+    if (count < 2 && rgb.konst) factors[count++] = COLOR_KONST, s[0].konst_color = rgb.konst - 1;
+    if (count < 2 && rgb.registers) factors[count++] = (uint8_t)(first_stage(rgb.registers) * 2);
+    if (count > 1) s[0].color_in[B] = factors[0], s[0].color_in[C] = factors[1];
+    else s[0].color_in[D] = count ? factors[0] : COLOR_ONE;
+  }
+  count = 0;
+  if (!a.zero) {
+    if (alpha_reads_first) factors[count++] = ALPHA_TEXTURE, reads_first = 1;
+    // One stage reads one vertex color, so a second one is left out.
+    if (a.raster && (raster < 0 || raster == a.raster - 1)) factors[count++] = ALPHA_RASTER, raster = a.raster - 1;
+    if (count < 2 && a.konst) factors[count++] = ALPHA_KONST, s[0].konst_alpha = a.konst - 1;
+    if (count < 2 && a.registers) factors[count++] = (uint8_t)first_stage(a.registers);
+    if (!count) factors[count++] = ALPHA_KONST;  // Its first choice is 1.
+    if (count > 1) s[0].alpha_in[B] = factors[0], s[0].alpha_in[C] = factors[1];
+    else s[0].alpha_in[D] = factors[0];
+    int constant_left = count == 2 && factors[1] == ALPHA_RASTER;
+    if (mask >= 0) {
+      s[1].alpha_in[B] = ALPHA_TEXTURE, third_alpha = 1;
+      use_texture(&s[1], &wanted->stage[mask]);
+    } else if (constant_left && a.konst) {
+      s[1].alpha_in[B] = ALPHA_KONST, s[1].konst_alpha = a.konst - 1, third_alpha = 1;
+    } else if (constant_left && a.registers & ~1u) {  // Not the one the first stage writes.
+      s[1].alpha_in[B] = (uint8_t)first_stage(a.registers & ~1u), third_alpha = 1;
+    }
+    if (third_alpha) s[1].alpha_in[C] = 0, second = 1;
+  }
+  if (reads_first) use_texture(&s[0], &wanted->stage[first]);
+  for (int i = 0; i < 2; i++) {
+    int reads = s[i].alpha_in[C] == ALPHA_RASTER || s[i].alpha_in[D] == ALPHA_RASTER;
+    for (int n = B; n <= D; n++) reads |= s[i].color_in[n] == COLOR_RASTER;
+    for (int n = B; n <= D; n++) reads |= s[i].alpha_in[n] == ALPHA_RASTER;
+    if (reads) s[i].reads_raster = 1, s[i].raster = (uint8_t)raster, s[i].raster_swap = SWAP_AS_IS;
+  }
+  if (second) {
+    if (s[1].color_in[C] == COLOR_ZERO) s[1].color_in[D] = 0;  // The first stage's, unchanged.
+    if (!third_alpha) s[1].alpha_in[D] = 0;
   } else {
-    s->color_in[3] = map >= 0 ? COLOR_TEXTURE : COLOR_RASTER;
-    s->alpha_in[3] = map >= 0 ? ALPHA_TEXTURE : ALPHA_RASTER;
+    memset(&s[1], 0, sizeof s[1]);
   }
-  s->color_clamp = s->alpha_clamp = 1;
-  if (map >= 0) {
-    s->reads_texture = s->texture_on = 1;
-    s->map = (uint8_t)map;
-    s->coordinate = (uint8_t)coordinate;
-    s->texture_swap = SWAP_AS_IS;
-  }
-  if (raster >= 0) {
-    s->reads_raster = 1;
-    s->raster = (uint8_t)raster;
-    s->raster_swap = SWAP_AS_IS;
-  }
+  out->stages = (uint8_t)(second ? 2 : 1);
+  unsigned maps, coordinates, channels;
+  gx_tev_reads(out, &maps, &coordinates, &channels);
+  out->projected &= (uint8_t)coordinates;
+  out->biased_maps &= (uint8_t)maps;
+  out->diagonal_maps &= (uint8_t)maps;
   return 1;
 }
 

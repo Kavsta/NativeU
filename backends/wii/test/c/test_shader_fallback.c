@@ -1,6 +1,6 @@
 // gx_tev_fallback_key and gx_shader.c's use of it (WII_RECOMP_SHADER_FALLBACK, WII_RECOMP_SHADER_WITHHOLD):
-// a fragment shader the backend doesn't have is stood in for by a one-stage one that reads no more than
-// the wanted one and keeps what decides which pixels are written. Made-up keys and a made-up backend.
+// a fragment shader the backend doesn't have is stood in for by one of one or two stages that reads no more
+// than the wanted one and keeps what decides which pixels are written. Made-up keys and a made-up backend.
 // The same for vertex shaders and gx_transform_fallback_key, whose stand-in feeds the wanted key's fragment
 // shader and leaves out lighting.
 //   test_shader_fallback keys | flow <fallback 0|1> | withhold <fallback 0|1>
@@ -55,6 +55,8 @@ static void random_key(TevKey *key) {
   key->early_depth = key->alpha_test && (rnd() & 1);
   key->fog_type = rnd() % 3 == 0 ? (uint8_t)(2 + rnd() % 2) : 0;
   key->logic_help = rnd() % 7 == 0 ? (uint8_t)(1 + rnd() % 3) : 0;
+  key->bump_alpha = rnd() % 8 == 0;
+  if (rnd() % 8 == 0) key->indirect_source[rnd() & 3] = (TevIndirectSource){.map = rnd() & 7, .coordinate = rnd() & 7};
   for (int i = 0; i < key->stages; i++) {
     TevStage *s = &key->stage[i];
     for (int n = 0; n < 4; n++) s->color_in[n] = rnd() & 15, s->alpha_in[n] = rnd() & 7;
@@ -79,43 +81,148 @@ static const char *line_with(const char *text, const char *what, char *out, size
   return out;
 }
 
+// What the stages make of these inputs, as the shader text has it, for keys with no indirect stage or comparison.
+typedef struct { float first[4][4], konst[4][4], map[8][4], raster[2][4]; } Inputs;
+
+static float between(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+static float konst_part(const Inputs *in, int select, int part) {
+  if (select < 8) return select ? (8 - select) / 8.0f : 1;
+  return select < 16 ? in->konst[select & 3][part] : in->konst[select & 3][(select - 16) >> 2];
+}
+
+static void run_stages(const TevKey *key, const Inputs *in, float out[4]) {
+  float r[4][4];
+  memcpy(r, in->first, sizeof r);
+  for (int i = 0; i < key->stages; i++) {
+    const TevStage *s = &key->stage[i];
+    float t[4], c[4], made[4], v[4];
+    for (int n = 0; n < 4; n++) {
+      t[n] = s->texture_on ? in->map[s->map][(s->texture_swap >> (n * 2)) & 3] : key->no_coordinates ? 0 : 1;
+      c[n] = s->reads_raster && s->raster < 2 ? in->raster[s->raster][(s->raster_swap >> (n * 2)) & 3] : 0;
+    }
+    for (int part = 0; part < 4; part++) {
+      for (int n = 0; n < 4; n++) {
+        int from = part < 3 ? s->color_in[n] : s->alpha_in[n];
+        if (part == 3) v[n] = from < 4 ? r[from][3] : from == 4 ? t[3] : from == 5 ? c[3] : from == 6 ? konst_part(in, s->konst_alpha, 3) : 0;
+        else v[n] = from < 8 ? r[from >> 1][from & 1 ? 3 : part] : from == 8 ? t[part] : from == 9 ? t[3] : from == 10 ? c[part] : from == 11 ? c[3]
+                  : from == 12 ? 1 : from == 13 ? 0.5f : from == 14 ? konst_part(in, s->konst_color, part) : 0;
+      }
+      made[part] = between(v[3] + v[0] * (1 - v[2]) + v[1] * v[2]);
+    }
+    memcpy(r[s->color_target], made, 3 * sizeof(float));
+    r[s->alpha_target][3] = made[3];
+  }
+  const TevStage *last = &key->stage[key->stages - 1];
+  memcpy(out, r[last->color_target], 3 * sizeof(float));
+  out[3] = r[last->alpha_target][3];
+}
+
+static void set_stage(TevStage *s, const char *color, const char *alpha, int map, int konst) {
+  static const char *digits = "0123456789abcdef";
+  memset(s, 0, sizeof *s);
+  for (int n = 0; n < 4; n++) s->color_in[n] = (uint8_t)(strchr(digits, color[n]) - digits), s->alpha_in[n] = (uint8_t)(alpha[n] - '0');
+  s->color_clamp = s->alpha_clamp = 1;
+  if (strpbrk(color, "89") || strchr(alpha, '4')) s->reads_texture = s->texture_on = 1, s->map = s->coordinate = (uint8_t)map, s->texture_swap = 0xe4;
+  if (strpbrk(color, "ab") || strchr(alpha, '5')) s->reads_raster = 1, s->raster_swap = 0xe4;
+  if (strchr(color, 'e')) s->konst_color = (uint8_t)konst;
+  if (strchr(alpha, '6')) s->konst_alpha = (uint8_t)konst;
+}
+
+// Keys whose picture the stand-in gives exactly: inputs as the chip numbers them, a, b, c then d.
+static void test_exact(void) {
+  static const struct { int stages; struct { const char *color, *alpha; int map, konst; } stage[4]; int made; } keys[] = {
+    {1, {{"f8af", "7457", 0, 0}}, 1},                                        // Texture x color.
+    {1, {{"fff8", "7774", 2, 0}}, 1},                                        // Texture.
+    {1, {{"fffa", "7775", 0, 0}}, 1},                                        // Color.
+    {1, {{"fff2", "7771", 0, 0}}, 1},                                        // A register.
+    {1, {{"f8ef", "7467", 0, 0x0d}}, 1},                                     // Texture x constant.
+    {1, {{"f8ef", "7467", 0, 0x1d}}, 1},                                     // The same, one part of it.
+    {1, {{"248f", "1247", 0, 0}}, 1},                                        // Text: two registers blended by the texture (alpha below).
+    {2, {{"f8af", "7457", 0, 0}, {"fff0", "7407", 1, 0}}, 2},                // The second texture is a mask.
+    {2, {{"fff8", "7776", 0, 0}, {"fff0", "7774", 1, 0}}, 2},                // The alpha is all another texture's.
+    {2, {{"248f", "7147", 0, 0}, {"f0af", "7057", 0, 0}}, 2},                // Text x color.
+    {3, {{"fff8", "7774", 3, 0}, {"f0af", "7057", 0, 0}, {"fff0", "7047", 1, 0}}, 2},  // One thing a stage.
+    {2, {{"fff8", "7147", 0, 0}, {"f0af", "7057", 0, 0}}, 2},                // An alpha of three things.
+    {2, {{"fff8", "7467", 0, 0x1c}, {"f0af", "7057", 0, 0}}, 2},
+    {3, {{"ffff", "7777", 0, 0}, {"fff8", "7774", 1, 0}, {"f0ef", "7067", 0, 0x0c}}, 1},
+    {1, {{"28ff", "1477", 0, 0}}, 1},                                        // Blended none of the way: a register alone.
+    {2, {{"fffa", "7774", 0, 0}, {"fff1", "7770", 0, 0}}, 1},                // The alpha so far as the color.
+    {2, {{"fff9", "7774", 1, 0}, {"f0af", "7057", 0, 0}}, 1},                // A texture's alpha as the color.
+    {2, {{"fffa", "7774", 0, 0}, {"fff0", "7057", 0, 0}}, 1},                // The color has no texture, the alpha has.
+  };
+  for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) {
+    TevKey key, out;
+    memset(&key, 0, sizeof key);
+    key.stages = (uint8_t)keys[i].stages;
+    for (int n = 0; n < keys[i].stages; n++) set_stage(&key.stage[n], keys[i].stage[n].color, keys[i].stage[n].alpha, keys[i].stage[n].map, keys[i].stage[n].konst);
+    int text_alpha = !strcmp(keys[i].stage[0].alpha, "1247");
+    CHECK(gx_tev_fallback_key(&key, &out) && out.stages == keys[i].made);
+    for (int round = 0; round < 50; round++) {
+      Inputs in;
+      for (unsigned n = 0; n < sizeof in / sizeof(float); n++) ((float *)&in)[n] = (float)(rnd() & 255) / 255;
+      // Text's alpha goes from one register to another: nearly always from 0 to 1, where it is the texture's.
+      if (text_alpha) in.first[1][3] = 0, in.first[2][3] = 1;
+      float first[4], second[4], off = 0;
+      run_stages(&key, &in, first), run_stages(&out, &in, second);
+      for (int part = 0; part < 4; part++) off += first[part] > second[part] ? first[part] - second[part] : second[part] - first[part];
+      if (off > 0.001f) { failures++; printf("FAILED exact key %u: %.3f off\n", i, off); break; }
+    }
+  }
+}
+
 static int test_keys(void) {
   static char wanted_text[64 * 1024], reduced_text[64 * 1024];
-  int stood_in = 0, refused = 0;
+  int stood_in = 0, refused = 0, two = 0;
   for (int round = 0; round < 20000; round++) {
     TevKey wanted, reduced, again;
     random_key(&wanted);
     memset(&reduced, 0xaa, sizeof reduced);
     if (!gx_tev_fallback_key(&wanted, &reduced)) {
       refused++;
-      unsigned maps, coordinates, channels;
-      gx_tev_reads(&wanted, &maps, &coordinates, &channels);
-      int plain_texture = 0;
-      for (int i = 0; i < wanted.stages; i++) plain_texture |= wanted.stage[i].texture_on && !wanted.no_coordinates;
-      // Refused only for the two reasons given.
-      CHECK((!plain_texture && !channels) || wanted.depth_mode == 1 || wanted.depth_mode == 2);
+      CHECK(wanted.depth_mode == 1 || wanted.depth_mode == 2);  // The only reason given.
       continue;
     }
-    stood_in++;
+    stood_in++, two += reduced.stages == 2;
+    CHECK(wanted.depth_mode == 0 || wanted.depth_mode == 3);
     unsigned maps, coordinates, channels, less_maps, less_coordinates, less_channels;
     gx_tev_reads(&wanted, &maps, &coordinates, &channels);
     gx_tev_reads(&reduced, &less_maps, &less_coordinates, &less_channels);
     // Reads no more than the wanted key, so the wanted key's vertex shader and bindings feed it.
     CHECK(!(less_maps & ~maps) && !(less_coordinates & ~coordinates) && !(less_channels & ~channels));
-    CHECK(less_maps || less_channels);
-    CHECK(reduced.stages == 1 && reduced.wrap_output == 0 && reduced.bump_alpha == 0);
-    CHECK(!(reduced.no_coordinates && reduced.stage[0].texture_on));
-    CHECK(!reduced.stage[0].indirect && !reduced.stage[0].indirect_used && !reduced.stage[0].indirect_read);
+    CHECK((reduced.stages == 1 || reduced.stages == 2) && reduced.wrap_output == 0 && reduced.bump_alpha == 0);
     // What decides which pixels are written, and how blending is set up, is the wanted key's.
     CHECK(reduced.alpha_test == wanted.alpha_test && reduced.alpha_first == wanted.alpha_first && reduced.alpha_second == wanted.alpha_second
           && reduced.alpha_logic == wanted.alpha_logic && reduced.early_depth == wanted.early_depth && reduced.depth_mode == wanted.depth_mode
           && reduced.constant_alpha == wanted.constant_alpha && reduced.logic_help == wanted.logic_help && reduced.fog_type == wanted.fog_type
           && reduced.no_coordinates == wanted.no_coordinates);
     CHECK(gx_blend_needs_second_output(&reduced) == gx_blend_needs_second_output(&wanted));
-    CHECK(!(reduced.projected & ~wanted.projected));
+    // Each coordinate and map it reads is read as the wanted key reads it, and nothing is said of others.
+    CHECK(reduced.projected == (wanted.projected & less_coordinates));
+    CHECK(reduced.biased_maps == (wanted.biased_maps & less_maps) && reduced.diagonal_maps == (wanted.diagonal_maps & less_maps));
+    for (int i = 0; i < reduced.stages; i++) {
+      const TevStage *s = &reduced.stage[i];
+      CHECK(!s->indirect && !s->indirect_used && !s->indirect_read && !(reduced.no_coordinates && s->texture_on));
+      int texture = s->alpha_in[0] == 4 || s->alpha_in[1] == 4 || s->alpha_in[2] == 4 || s->alpha_in[3] == 4;
+      int raster = s->alpha_in[0] == 5 || s->alpha_in[1] == 5 || s->alpha_in[2] == 5 || s->alpha_in[3] == 5;
+      for (int n = 0; n < 4; n++) texture |= s->color_in[n] == 8 || s->color_in[n] == 9, raster |= s->color_in[n] == 10 || s->color_in[n] == 11;
+      CHECK(texture == s->reads_texture && texture == s->texture_on && raster == s->reads_raster);
+      CHECK(!raster || s->raster < 2);
+      if (!texture) CHECK(!s->map && !s->coordinate && !s->texture_swap);
+      if (!raster) CHECK(!s->raster && !s->raster_swap);
+      // Both halves of a texture's place come from one stage of the wanted key.
+      int from_one = !texture;
+      for (int n = 0; n < wanted.stages; n++) {
+        const TevStage *w = &wanted.stage[n];
+        from_one |= w->texture_on && w->map == s->map && w->coordinate == s->coordinate && w->texture_swap == s->texture_swap;
+      }
+      CHECK(from_one);
+    }
     // Nothing left of the stages that weren't kept (a key is compared and hashed by its bytes).
     static const TevStage none;
-    for (int i = 1; i < MAX_STAGES; i++) CHECK(!memcmp(&reduced.stage[i], &none, sizeof none));
+    for (int i = reduced.stages; i < MAX_STAGES; i++) CHECK(!memcmp(&reduced.stage[i], &none, sizeof none));
+    static const TevIndirectSource no_source[TEV_INDIRECT_SOURCES];
+    CHECK(!memcmp(reduced.indirect_source, no_source, sizeof no_source));
     // A stand-in is its own stand-in: the family is closed.
     CHECK(gx_tev_fallback_key(&reduced, &again) && !memcmp(&again, &reduced, sizeof reduced));
     if (round % 16) continue;
@@ -126,7 +233,7 @@ static int test_keys(void) {
     CHECK(!strcmp(line_with(wanted_text, "discard", first, sizeof first), line_with(reduced_text, "discard", second, sizeof second)));
     CHECK(!strcmp(line_with(wanted_text, "early_fragment_tests", first, sizeof first), line_with(reduced_text, "early_fragment_tests", second, sizeof second)));
     CHECK(!strcmp(line_with(wanted_text, "index = 1", first, sizeof first), line_with(reduced_text, "index = 1", second, sizeof second)));
-    CHECK(!strstr(reduced_text, "Stage 1."));
+    CHECK(!strstr(reduced_text, "Stage 2."));
     // Every name the stand-in's text uses is declared in it.
     for (int i = 0; i < 8; i++) {
       char name[16];
@@ -136,28 +243,46 @@ static int test_keys(void) {
       if (strstr(reduced_text, name) && !reduced.no_coordinates) CHECK(less_coordinates & (1u << i));
     }
   }
-  printf("keys: %d stood in, %d refused\n", stood_in, refused);
-  CHECK(stood_in > 10000 && refused > 500);
-  // By hand: texture x colour, texture only, colour only.
+  printf("keys: %d stood in (%d with two stages), %d refused\n", stood_in, two, refused);
+  CHECK(stood_in > 10000 && two > 1000 && refused > 500);
+  test_exact();
+  // By hand: light added to a texture is dropped, not multiplied in; a comparison's inputs are followed.
   TevKey key, out;
   memset(&key, 0, sizeof key);
+  key.stages = 1;
+  set_stage(&key.stage[0], "f8a2", "7451", 0, 0);
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 1);
+  CHECK(out.stage[0].color_in[1] == 8 && out.stage[0].color_in[2] == 10 && out.stage[0].color_in[3] == 15 && out.stage[0].alpha_in[3] == 7);
+  set_stage(&key.stage[0], "248a", "7547", 0, 0);
+  key.stage[0].color_bias = 3;
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].color_in[0] == 15 && out.stage[0].color_in[1] == 8 && out.stage[0].color_in[2] == 10);
+  set_stage(&key.stage[0], "fe8f", "7777", 0, 0x0d);
+  key.stage[0].color_bias = 3;
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].color_in[3] == 8 && out.stage[0].color_in[1] == 15);  // Not times what it compares.
+  set_stage(&key.stage[0], "fec2", "7777", 0, 0x0d);  // Two constants added: the last one.
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].color_in[3] == 2);
+  // One map at two places is two textures.
   key.stages = 2;
-  key.stage[1].texture_on = key.stage[1].reads_texture = 1, key.stage[1].map = 3, key.stage[1].coordinate = 2;
-  key.stage[0].reads_raster = 1, key.stage[0].raster = 1;
-  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].map == 3 && out.stage[0].coordinate == 2 && out.stage[0].raster == 1);
-  CHECK(out.stage[0].color_in[0] == 15 && out.stage[0].color_in[1] == 8 && out.stage[0].color_in[2] == 10 && out.stage[0].color_in[3] == 15);
-  CHECK(out.stage[0].alpha_in[0] == 7 && out.stage[0].alpha_in[1] == 4 && out.stage[0].alpha_in[2] == 5 && out.stage[0].alpha_in[3] == 7);
-  CHECK(out.stage[0].texture_swap == 0xe4 && out.stage[0].raster_swap == 0xe4 && out.stage[0].color_clamp && out.stage[0].alpha_clamp);
-  key.stage[0].reads_raster = 0;
-  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].color_in[3] == 8 && out.stage[0].alpha_in[3] == 4 && !out.stage[0].reads_raster && out.stage[0].color_in[1] == 15);
-  key.stage[1].texture_on = 0, key.stage[0].reads_raster = 1;
-  CHECK(gx_tev_fallback_key(&key, &out) && out.stage[0].color_in[3] == 10 && out.stage[0].alpha_in[3] == 5 && !out.stage[0].texture_on);
-  key.stage[0].reads_raster = 0;
+  set_stage(&key.stage[0], "fff8", "7776", 0, 0), set_stage(&key.stage[1], "fff0", "7774", 0, 0);
+  key.stage[1].coordinate = 1;
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 2 && out.stage[1].map == 0 && out.stage[1].coordinate == 1 && out.stage[0].coordinate == 0);
+  // The color's vertex color comes first where the alpha has the other one.
+  set_stage(&key.stage[0], "fffa", "7777", 0, 0), set_stage(&key.stage[1], "fff0", "7775", 0, 0);
+  key.stage[1].raster = 1;
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 1 && out.stage[0].raster == 0 && out.stage[0].color_in[3] == 10 && out.stage[0].alpha_in[3] == 6);
+  // A third thing in the alpha can't be the register the first stage writes.
+  key.stages = 3;
+  set_stage(&key.stage[0], "fff8", "7407", 0, 0), set_stage(&key.stage[1], "fff0", "7057", 0, 0), set_stage(&key.stage[2], "fff0", "7017", 0, 0);
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 2 && out.stage[1].alpha_in[1] == 1 && out.stage[1].alpha_in[2] == 0);
+  // A key of no stages, or more than there are, has none.
+  key.stages = 0;
   CHECK(!gx_tev_fallback_key(&key, &out));
-  key.stage[0].reads_raster = 1, key.depth_mode = 2;
+  key.stages = MAX_STAGES + 1;
   CHECK(!gx_tev_fallback_key(&key, &out));
-  key.depth_mode = 3;
-  CHECK(gx_tev_fallback_key(&key, &out));
+  // A coordinate read twice for two maps, and a texture with no coordinates on, which reads as zero.
+  key.stages = 1, key.no_coordinates = 1;
+  set_stage(&key.stage[0], "f8af", "7457", 0, 0);
+  CHECK(gx_tev_fallback_key(&key, &out) && !out.stage[0].texture_on && out.stage[0].color_in[3] == 15 && out.stage[0].alpha_in[3] == 7);
   return failures;
 }
 
@@ -197,7 +322,7 @@ static void random_vertex_key(VertexKey *key) {
     if (!(channels & (1u << (n & 1)))) continue;
     c->vertex_base = rnd() & 1;
     if (rnd() % 2) continue;
-    c->lit = 1, c->vertex_start = rnd() & 1, c->lights = (uint8_t)rnd(), c->diffuse = rnd() % 3, c->attenuation = rnd() & 3;
+    c->lit = 1, c->vertex_start = rnd() & 1, c->lights = (uint8_t)(rnd() % 3 ? rnd() : 0), c->diffuse = rnd() % 3, c->attenuation = rnd() & 3;
     key->uses_lights = 1;
   }
   key->channels_used = (uint8_t)channels;
@@ -223,6 +348,8 @@ static void lines_from(const char *text, const char *start, char *out, size_t ro
     used += (size_t)snprintf(out + used, room - used, "%.*s\n", (int)(end - at), at);
   }
 }
+
+static int lights_in(const VertexKey *key) { return key->color[0].lights | key->color[1].lights | key->alpha[0].lights | key->alpha[1].lights; }
 
 static int test_vertex_keys(void) {
   static const CoordinateKey no_coordinate;
@@ -250,7 +377,8 @@ static int test_vertex_keys(void) {
     CHECK(out.channels_read == wanted.channels_read && out.channels_zero == wanted.channels_zero);
     CHECK(out.expanded == wanted.expanded);
     CHECK(out.coordinates_made == out.coordinates_read);
-    CHECK(!out.uses_lights && !out.embossed && !out.has_normal && !out.normals_present);
+    int ambient = out.color[0].lit | out.color[1].lit | out.alpha[0].lit | out.alpha[1].lit;
+    CHECK(!out.embossed && out.uses_lights == ambient && out.has_normal == ambient && out.normals_present == (ambient ? wanted.normals_present : 0));
     // Blocks filled for the wanted key alone (gx_transform_apply).
     CHECK(!out.post_matrices || wanted.post_matrices);
     CHECK(!(out.channels_used & ~wanted.channels_used) && !((out.channels_read & ~out.channels_zero) & ~out.channels_used));
@@ -266,6 +394,8 @@ static int test_vertex_keys(void) {
       const ChannelKey *c = n < 2 ? &out.color[n] : &out.alpha[n - 2], *from = n < 2 ? &wanted.color[n] : &wanted.alpha[n - 2];
       ChannelKey base = no_channel;
       if (out.channels_used & (1u << (n & 1))) base.vertex_base = from->vertex_base;
+      // Ambient light alone is kept, as it can be a shadow's black.
+      if (from->lit && !from->lights && (out.channels_used & (1u << (n & 1)))) base.lit = 1, base.vertex_start = from->vertex_start;
       CHECK(!memcmp(c, &base, sizeof base));
     }
     CHECK(gx_transform_fallback_key(&out, &again) && !memcmp(&again, &out, sizeof out));
@@ -279,7 +409,11 @@ static int test_vertex_keys(void) {
       CHECK(!strcmp(some, others));
       if (i && i < 7) CHECK(some[0]);
     }
-    CHECK(!strstr(second, "Lights") && !strstr(second, "NormalMatrices") && !strstr(second, "cached_normal.") && !strstr(second, "light"));
+    CHECK(!strstr(second, "light +="));
+    if (!ambient) CHECK(!strstr(second, "NormalMatrices") && !strstr(second, "cached_normal.") && !strstr(second, "light"));
+    CHECK(!strstr(second, "NormalMatrices") || strstr(first, "NormalMatrices"));
+    CHECK(!strstr(second, "= unit(turned_normal(cached_normal") || strstr(first, "= unit(turned_normal(cached_normal"));
+    if (!lights_in(&wanted) && !wanted.embossed && wanted.coordinates_made == wanted.coordinates_read) CHECK(!strcmp(first, second));
     CHECK(!strstr(second, "PostMatrices") || strstr(first, "PostMatrices"));
     // Every input it reads is one the wanted key's shader could have asked for: each is at its own place in
     // the one vertex layout, so its declarations are the usual ones.
@@ -290,7 +424,7 @@ static int test_vertex_keys(void) {
     }
     for (int i = 0; i < 2; i++) {
       char use[16], declared[64];
-      snprintf(use, sizeof use, "= a_color%d.", i), snprintf(declared, sizeof declared, " in vec4 a_color%d;", i);
+      snprintf(use, sizeof use, "= a_color%d", i), snprintf(declared, sizeof declared, " in vec4 a_color%d;", i);
       CHECK(!strstr(second, use) == !strstr(second, declared));
     }
     free(first), free(second);
@@ -303,13 +437,13 @@ static int test_vertex_keys(void) {
   key.coordinates_read = 2, key.coordinates_made = 13 | 2, key.coordinates_projected = 2, key.channels_read = key.channels_used = 1;
   key.has_normal = key.embossed = key.uses_lights = key.post_matrices = 1, key.normals_present = 3;
   key.color[0] = (ChannelKey){.vertex_base = 1, .lit = 1, .vertex_start = 1, .lights = 7, .diffuse = 2, .attenuation = 3};
-  key.alpha[0] = (ChannelKey){.lit = 1};
+  key.alpha[0] = (ChannelKey){.lit = 1, .lights = 1};
   key.coordinate[0] = (CoordinateKey){.generated = 1, .source = 6, .projected = 1, .third_varies = 1};
   key.coordinate[1] = (CoordinateKey){.generated = 1, .emboss = 1, .emboss_source = 3, .third_varies = 1};
   key.coordinate[3] = (CoordinateKey){.generated = 1, .emboss = 1, .emboss_source = 0, .emboss_light = 2, .third_varies = 1};
   CHECK(gx_transform_fallback_key(&key, &out));
   CHECK(out.coordinate[1].source == 6 && out.coordinate[1].projected && !out.coordinate[0].generated && !out.coordinate[3].generated);
-  CHECK(out.color[0].vertex_base && !out.color[0].lit && !out.alpha[0].vertex_base && out.post_matrices && out.coordinates_made == 2);
+  CHECK(out.color[0].vertex_base && !out.color[0].lit && !out.alpha[0].lit && !out.alpha[0].vertex_base && !out.uses_lights && out.post_matrices && out.coordinates_made == 2);
   key.coordinate[3].emboss_source = 1;  // From each other.
   CHECK(!gx_transform_fallback_key(&key, &out));
   // An emboss coordinate from one made of a color, whose channel nothing else reads.
@@ -359,8 +493,8 @@ static int test_flow(int fallback) {
   two_stage.stage[0].color_in[3] = 8, two_stage.stage[0].alpha_in[3] = 4;
   two_stage.stage[1].reads_raster = 1, two_stage.stage[1].color_in[1] = 0, two_stage.stage[1].color_in[2] = 10;
   CHECK(gx_tev_fallback_key(&two_stage, &reduced));
-  memset(&lonely, 0, sizeof lonely);  // Reads no texture and no colour: no stand-in.
-  lonely.stages = 1, lonely.stage[0].color_in[3] = 14, lonely.stage[0].konst_color = 3;
+  memset(&lonely, 0, sizeof lonely);  // Takes depth from its texture: no stand-in.
+  lonely.stages = 1, lonely.depth_mode = 2, lonely.stage[0].reads_texture = lonely.stage[0].texture_on = 1;
   have[have_count++] = vertex_text_of(&vertex);
   have[have_count++] = text_of(&reduced);  // The pack has the stand-in, not the wanted shader.
 

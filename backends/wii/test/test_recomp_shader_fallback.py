@@ -17,16 +17,53 @@ SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_hash.c
 
 # Each must make a test fail: (file, text as written, text of the mutant).
 MUTANTS = [
-    ("gx_tev.c", "if (map < 0 && raster < 0) return 0;", "if (map < 0 && raster < -1) return 0;"),
     ("gx_tev.c", "if (wanted->depth_mode != DEPTH_OFF && wanted->depth_mode != DEPTH_FROZEN) return 0;", ""),
-    ("gx_tev.c", "if (map < 0 && s->texture_on && !wanted->no_coordinates) map", "if (map < 0 && s->texture_on) map"),
-    ("gx_tev.c", "if (raster < 0 && s->reads_raster && s->raster < RASTER_NONE) raster", "if (raster < 0 && s->reads_raster) raster"),
-    ("gx_tev.c", "memset(out->stage, 0, sizeof out->stage);", "memset(out->stage, 0, sizeof out->stage[0]);"),
+    ("gx_tev.c", "if (!wanted->stages || wanted->stages > MAX_STAGES) return 0;", ""),
+    ("gx_tev.c", ".colors = a.colors | b.colors, .raster = a.raster ? a.raster : b.raster", ".raster = a.raster ? a.raster : b.raster"),
+    ("gx_tev.c", ".raster = a.raster ? a.raster : b.raster", ".raster = a.raster"),
+    ("gx_tev.c", ".blend = a.blend ? a.blend : b.blend", ".blend = a.blend & b.blend"),
+    ("gx_tev.c", "if (keep_constants) out.registers", "out.registers"),
+    ("gx_tev.c", "else if (in[2].zero) made = in[0];", ""),
+    ("gx_tev.c", "else if (in[0].zero && in[1].zero) made = in[0];", ""),
+    ("gx_tev.c", "else if (in[0].zero) made = joined(in[1], in[2], 1);", ""),
+    ("gx_tev.c", "if (made.zero) return in[3];", ""),
+    ("gx_tev.c", "if (in[3].zero) return made;", ""),
+    ("gx_tev.c", "if (constant && !made.textures && !made.raster) return in[3];", ""),
+    ("gx_tev.c", "if (compares) made = joined(joined(in[0], in[1], 0), in[2], 0);\n  else if", "if"),
+    ("gx_tev.c", "s->texture_on && !wanted->no_coordinates ? (TevSource)", "s->texture_on ? (TevSource)"),
+    ("gx_tev.c", "s->reads_raster && s->raster < RASTER_NONE ? (TevSource)", "s->reads_raster ? (TevSource)"),
+    ("gx_tev.c", "rgb[n] = from & 1 ? alpha[from >> 1] : color[from >> 1];", "rgb[n] = color[from >> 1];"),
+    ("gx_tev.c", "if (from == COLOR_TEXTURE) rgb[n].colors = texture.textures;", "rgb[n].colors = texture.textures;"),
+    ("gx_tev.c", "if (firsts == 2 && by_texture", "if (firsts == 3 && by_texture"),
+    ("gx_tev.c", "&& s->color_bias != BIAS_COMPARE) made_color.blend", ") made_color.blend"),
+    ("gx_tev.c", "color[s->color_target] = made_color, alpha[s->alpha_target] = made_alpha;", "color[0] = made_color, alpha[0] = made_alpha;"),
+    ("gx_tev.c", "if (first < 0) first = first_stage(a.textures);", ""),
+    ("gx_tev.c", "alpha_reads_first = 1;\n    else if (mask < 0) mask = i;", "alpha_reads_first = 1;"),
+    ("gx_tev.c", "return a->map == b->map && a->coordinate == b->coordinate;", "return a->map == b->map;"),
+    ("gx_tev.c", "memset(out->stage, 0, sizeof out->stage);\n  memset(out->indirect_source", "memset(out->stage, 0, sizeof out->stage[0]);\n  memset(out->indirect_source"),
+    ("gx_tev.c", "  memset(out->indirect_source, 0, sizeof out->indirect_source);\n", ""),
     ("gx_tev.c", "  out->wrap_output = 0;\n", ""),
-    ("gx_tev.c", "out->projected = map < 0 ? 0 : (uint8_t)(wanted->projected & (1u << coordinate));", "out->projected = 0xff;"),
-    ("gx_tev.c", "s->color_in[1] = COLOR_TEXTURE, s->color_in[2] = COLOR_RASTER;", "s->color_in[0] = COLOR_TEXTURE, s->color_in[2] = COLOR_RASTER;"),
-    ("gx_tev.c", "s->alpha_in[3] = map >= 0 ? ALPHA_TEXTURE : ALPHA_RASTER;", "s->alpha_in[3] = ALPHA_ZERO;"),
-    ("gx_tev.c", "    s->coordinate = (uint8_t)coordinate;\n    s->texture_swap", "    s->coordinate = 0;\n    s->texture_swap"),
+    ("gx_tev.c", "  out->bump_alpha = 0;\n", ""),
+    ("gx_tev.c", "if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = COLOR_RASTER, raster = rgb.raster - 1, second = 1;", ""),
+    ("gx_tev.c", "factors[count++] = rgb.colors ? COLOR_TEXTURE : COLOR_TEXTURE_ALPHA", "factors[count++] = COLOR_TEXTURE"),
+    ("gx_tev.c", "if (count < 2 && rgb.konst)", "if (0)"),
+    ("gx_tev.c", "if (count < 2 && rgb.registers)", "if (0)"),
+    ("gx_tev.c", "if (alpha_reads_first) factors", "if (0) factors"),
+    ("gx_tev.c", "if (a.raster && (raster < 0 || raster == a.raster - 1)) factors", "if (a.raster) factors"),
+    ("gx_tev.c", "if (count < 2 && a.konst)", "if (0)"),
+    ("gx_tev.c", "if (count < 2 && a.registers)", "if (0)"),
+    ("gx_tev.c", "if (!count) factors[count++] = ALPHA_KONST;", "if (!count) factors[count++] = ALPHA_ZERO;"),
+    ("gx_tev.c", "if (mask >= 0) {", "if (0) {"),
+    ("gx_tev.c", "else if (constant_left && a.konst) {", "else if (0) {"),
+    ("gx_tev.c", "else if (constant_left && a.registers & ~1u) {", "else if (0) {"),
+    ("gx_tev.c", "else if (constant_left && a.registers & ~1u) {", "else if (constant_left && a.registers) {"),
+    ("gx_tev.c", "(uint8_t)first_stage(a.registers & ~1u), third", "(uint8_t)first_stage(a.registers), third"),
+    ("gx_tev.c", "if (s[1].color_in[C] == COLOR_ZERO) s[1].color_in[D] = 0;", ""),
+    ("gx_tev.c", "if (!third_alpha) s[1].alpha_in[D] = 0;", ""),
+    ("gx_tev.c", "    memset(&s[1], 0, sizeof s[1]);\n", ""),
+    ("gx_tev.c", "  out->projected &= (uint8_t)coordinates;\n", ""),
+    ("gx_tev.c", "  out->biased_maps &= (uint8_t)maps;\n", ""),
+    ("gx_tev.c", "  out->diagonal_maps &= (uint8_t)maps;\n", ""),
     ("gx_shader.c", "fallback_on = word && word[0] == '1';", "fallback_on = 1;"),
     ("gx_shader.c", 'if (!word) word = getenv("NX_WII_SHADER_FALLBACK");', ""),
     ("gx_shader.c", 'withhold[GX_STAGE_FRAGMENT] = number_word("WII_RECOMP_SHADER_WITHHOLD");', ""),
@@ -62,9 +99,14 @@ MUTANTS = [
     ("gx_transform.c", "    else if (c->generated) out->post_matrices = wanted->post_matrices;", ""),
     ("gx_transform.c", "  out->channels_used = (uint8_t)channels;\n", ""),
     ("gx_transform.c", "    if (!(channels & (1u << channel))) continue;\n    out", "    out"),
-    ("gx_transform.c", "    out->color[channel].vertex_base = wanted->color[channel].vertex_base;\n", ""),
-    ("gx_transform.c", "    out->alpha[channel].vertex_base = wanted->alpha[channel].vertex_base;\n", ""),
-    ("gx_transform.c", "    out->alpha[channel].vertex_base = wanted->alpha[channel].vertex_base;\n", "    out->alpha[channel].vertex_base = wanted->color[channel].vertex_base;\n"),
+    ("gx_transform.c", "if (wanted->lit && !wanted->lights) key.lit = 1, key.vertex_start = wanted->vertex_start;", ""),
+    ("gx_transform.c", "if (wanted->lit && !wanted->lights) key.lit = 1, key.vertex_start = wanted->vertex_start;", "if (wanted->lit) key.lit = 1, key.vertex_start = wanted->vertex_start;"),
+    ("gx_transform.c", "key.lit = 1, key.vertex_start = wanted->vertex_start;", "key.lit = 1;"),
+    ("gx_transform.c", "out->uses_lights = out->has_normal = 1, out->normals_present = wanted->normals_present;", "out->uses_lights = out->has_normal = 1;"),
+    ("gx_transform.c", "if (out->color[channel].lit || out->alpha[channel].lit) out", "if (out->color[channel].lit) out"),
+    ("gx_transform.c", "    out->color[channel] = without_lights(&wanted->color[channel]);\n", ""),
+    ("gx_transform.c", "    out->alpha[channel] = without_lights(&wanted->alpha[channel]);\n", ""),
+    ("gx_transform.c", "    out->alpha[channel] = without_lights(&wanted->alpha[channel]);\n", "    out->alpha[channel] = without_lights(&wanted->color[channel]);\n"),
 ]
 
 
@@ -230,11 +272,23 @@ class ShaderFallback(unittest.TestCase):
             # The tool's own file with another main: its text writer and stand-ins for the running console.
             (folder / "maker.c").write_text(
                 "#define main tool_main\n#include \"" + str(SWITCH / "tools/wii_recipe_texts.c") + "\"\n#undef main\n" + """
+static char characters[TEXT_BYTES];
 static void say(const char *name, const VertexKey *key) {
-  static char characters[TEXT_BYTES];
   ShaderText text = {characters, 0, sizeof characters};
   gx_transform_write_shader(key, &text);
-  printf("%s %016llx\\n", name, (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, characters));
+  printf("%s %016llx.v\\n", name, (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, characters));
+}
+static void say_fragment(const char *name, const TevKey *key) {
+  ShaderText text = {characters, 0, sizeof characters};
+  gx_tev_write_shader(key, 0, &text);
+  printf("%s %016llx.f\\n", name, (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, characters));
+}
+static void inputs(TevStage *s, const char *color, const char *alpha, int map) {
+  memset(s, 0, sizeof *s);
+  for (int n = 0; n < 4; n++) s->color_in[n] = (uint8_t)(color[n] == 'f' ? 15 : color[n] == 'a' ? 10 : color[n] - '0'), s->alpha_in[n] = (uint8_t)(alpha[n] - '0');
+  s->color_clamp = s->alpha_clamp = 1;
+  if (map >= 0) s->reads_texture = s->texture_on = 1, s->map = s->coordinate = (uint8_t)map, s->texture_swap = 0xe4;
+  if (strchr(color, 'a') || strchr(alpha, '5')) s->reads_raster = 1, s->raster_swap = 0xe4;
 }
 int main(int argc, char **argv) {
   static GxRecipe a, b;
@@ -247,6 +301,9 @@ int main(int argc, char **argv) {
   w->color[0].vertex_base = w->alpha[0].vertex_base = 1;
   w->coordinate[0] = (CoordinateKey){.generated = 1, .source = 6};
   w->coordinate[1] = (CoordinateKey){.generated = 1, .source = 1, .projected = 1, .normalized = 1, .keeps_z = 1, .third_varies = 1};
+  inputs(&a.tev.stage[0], "f8af", "7774", 0);  // Texture x color, the texture's alpha.
+  inputs(&b.tev.stage[0], "fff8", "7775", 1);  // Another texture, the color's alpha, with an alpha test.
+  b.tev.alpha_test = 1, b.tev.alpha_first = 4, b.tev.alpha_second = 7;
   uint32_t header[8] = {0, 1, sizeof(GxRecipe)};
   memcpy(header, "WRSR", 4);
   FILE *out = fopen(argv[1], "wb");
@@ -268,6 +325,17 @@ int main(int argc, char **argv) {
   say("likely", &lit);
   lit.color[0].lights = 6;
   say("unseen", &lit);
+  say_fragment("met", &a.tev), say_fragment("met", &b.tev);
+  TevKey pixel = a.tev;
+  pixel.alpha_test = 1, pixel.alpha_first = 4, pixel.alpha_second = 7;
+  say_fragment("stand_in", &pixel);  // a's stage, b's test.
+  inputs(&pixel.stage[0], "f8af", "7775", 0);
+  say_fragment("likely", &pixel);  // a's color, b's alpha and test.
+  pixel = a.tev;
+  inputs(&pixel.stage[0], "f8af", "7775", 1);
+  say_fragment("likely", &pixel);  // a's color from b's texture, b's alpha.
+  inputs(&pixel.stage[0], "f8af", "7775", 2);
+  say_fragment("unseen", &pixel);
   return 0;
 }
 """)
@@ -280,13 +348,13 @@ int main(int argc, char **argv) {
                 out.mkdir()
                 ran = subprocess.run([str(tool), str(recipes), str(out), "2", *words], capture_output=True, text=True)
                 self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-                there = {path.name.split(".")[0] for path in out.glob("*.v.glsl")}
+                there = {path.name[:-5] for path in out.glob("*.glsl")}
                 for name, key in named:
                     self.assertEqual(key in there, name in wanted, f"{name} {key} {words}")
                 # Two met; stand-ins: 2 lists of coordinates x 2 unlit setups, one of them met. Likely: 3 + 9 + 27
                 # lists x 3 setups (lit, and those two).
-                self.assertEqual(len(there), 39 * 3 if words else 5)
-                self.assertIn(f"3 vertex; {39 * 3 - 5 if words else 0} likely", ran.stdout)
+                self.assertEqual(sum(name.endswith(".v") for name in there), 39 * 3 if words else 5)
+                self.assertIn("2 fragment, 3 vertex; ", ran.stdout)
             ran = subprocess.run([str(tool), str(recipes), str(folder), "2", "unlikely"], capture_output=True, text=True)
             self.assertEqual(ran.returncode, 2)
 

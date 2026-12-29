@@ -161,8 +161,8 @@ static unsigned fragment_shader(const FragmentKey *key) {
     if (have) {
       ShaderText second = {stand_in, 0, sizeof stand_in};
       gx_tev_write_shader(&reduced, key->bounding_box, &second);
-      const TevStage *s = &reduced.stage[0];
-      snprintf(what, sizeof what, "%d stages as one, %s", key->tev.stages, s->texture_on && s->reads_raster ? "texture x colour" : s->texture_on ? "texture" : "colour");
+      snprintf(what, sizeof what, "%d stages as %d%s%s%s", key->tev.stages, reduced.stages, reduced.stage[0].texture_on ? ", texture" : "",
+               reduced.stage[0].reads_raster ? ", color" : "", reduced.stage[1].texture_on ? ", mask" : "");
     }
     shader = stand_in_stage(GX_STAGE_FRAGMENT, shader, characters, have ? stand_in : 0, what);
   }
@@ -186,7 +186,7 @@ static unsigned vertex_shader(const VertexKey *key) {
       gx_transform_write_shader(&reduced, &second);
     }
     shader = stand_in_stage(GX_STAGE_VERTEX, shader, characters, have ? stand_in : 0,
-                            have && !memcmp(key, &reduced, sizeof reduced) ? "itself, it had no lighting to leave out" : "no lighting");
+                            have && !strcmp(characters, stand_in) ? "itself, it had no lights to leave out" : "no lights");
   }
   store(&vertex_shaders, key, shader);
   return shader;

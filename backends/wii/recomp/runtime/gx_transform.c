@@ -142,6 +142,14 @@ void gx_transform_read(TevKey *tev, VertexKey *key) {
   }
 }
 
+// A lit channel no light reaches is only its ambient color times its base, such as a drop shadow's black, and
+// is kept. One with lights gives its base, as if fully lit.
+static ChannelKey without_lights(const ChannelKey *wanted) {
+  ChannelKey key = {.vertex_base = wanted->vertex_base};
+  if (wanted->lit && !wanted->lights) key.lit = 1, key.vertex_start = wanted->vertex_start;
+  return key;
+}
+
 // A stand-in for a vertex key whose shader the backend doesn't have (gx.h).
 int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out) {
   unsigned channels = wanted->channels_read & ~(unsigned)wanted->channels_zero;
@@ -167,8 +175,9 @@ int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out) {
   out->channels_used = (uint8_t)channels;
   for (int channel = 0; channel < 2; channel++) {
     if (!(channels & (1u << channel))) continue;
-    out->color[channel].vertex_base = wanted->color[channel].vertex_base;
-    out->alpha[channel].vertex_base = wanted->alpha[channel].vertex_base;
+    out->color[channel] = without_lights(&wanted->color[channel]);
+    out->alpha[channel] = without_lights(&wanted->alpha[channel]);
+    if (out->color[channel].lit || out->alpha[channel].lit) out->uses_lights = out->has_normal = 1, out->normals_present = wanted->normals_present;
   }
   return 1;
 }
