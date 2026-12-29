@@ -224,3 +224,6 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
         COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()
+
+# ---- worker threads (recomp/runtime/worker.h): async disc reads, texture decode ----
+target_sources(wii_runtime_nx PRIVATE ${S}/nx_worker.c)
