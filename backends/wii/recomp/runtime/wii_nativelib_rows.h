@@ -9,8 +9,48 @@ static const char *const wii_nl_rows[] = {
     "axfx_reverb_kernel",
     "ps_mtx_concat",
     "ps_mtx_copy",
+    "gx_set_dirty_state",
+    "gx_begin",
+    "gx_load_tex_obj",
+    "gx_load_tex_obj_preloaded",
+    "gx_load_pos_mtx_imm",
+    "gx_load_tex_mtx_imm",
+    "gx_init_tex_obj",
+    "gx_init_tex_obj_lod",
+    "gx_set_vtx_desc",
+    "gx_set_tev_order",
+    "gx_set_tev_color_s10",
+    "gx_set_tev_indirect",
+    "gx_set_tev_swap_mode_table",
+    "gx_set_tev_kcolor",
+    "gx_set_tev_direct",
+    "gx_set_tev_color_in",
+    "gx_set_tev_color_op",
+    "gx_set_alpha_compare",
+    "gx_set_tev_alpha_in",
+    "gx_set_tev_alpha_op",
+    "gx_set_tev_kcolor_sel",
+    "gx_set_vtx_attr_fmt",
+    "gx_set_tex_coord_gen",
+    "gx_set_chan_ctrl",
+    "gx_set_blend_mode",
+    "gx_set_array",
+    "gx_set_tev_swap_mode",
+    "gx_set_tev_kalpha_sel",
+    "gx_set_tev_color",
+    "gx_clear_vtx_desc",
 };
 #define WII_NL_NUM_ROWS ((int)(sizeof wii_nl_rows / sizeof wii_nl_rows[0]))
+
+// The batches (Row.batch): a name in WII_NATIVE_OFF for all their rows at once. {name, first row, how many}
+static const struct { const char *name; int first, count; } wii_nl_batches[] = {
+    {"gx1", 3, 6},
+    {"gx2", 9, 6},
+    {"gx3", 15, 6},
+    {"gx4", 21, 6},
+    {"gx5", 27, 6},
+};
+#define WII_NL_NUM_BATCHES ((int)(sizeof wii_nl_batches / sizeof wii_nl_batches[0]))
 
 int wii_nl_row_id(const char *name, size_t n);
 int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_word, const char *(*row_word)(int row));

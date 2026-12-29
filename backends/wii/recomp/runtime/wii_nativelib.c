@@ -4,7 +4,8 @@
 //     if (wii_nl_state[row] != 1 && !wii_nl_on(row)) { s_X_game(c); return; }
 // (0 = not decided yet, 1 = on, 2 = off). The first call of any row reads the words once (after the env file):
 //   WII_NATIVE=0             every row off (the game's own code, kept in the build as s_X_game)
-//   WII_NATIVE_OFF=a,b       these rows off (names as in wii_nativelib.py; an unknown name is reported)
+//   WII_NATIVE_OFF=a,b       these rows off (names as in wii_nativelib.py; an unknown name is reported); a batch's
+//                            name (gx1 .. gx5) stands for its rows
 //   WII_NATIVE_<ROW>=0|1     one row (name upper-cased, e.g. WII_NATIVE_PS_MTX_CONCAT=0); wins over the two above
 //   WII_NATIVE_COUNT=1       calls and guard fallbacks per row, "[native] rows: ..." at the exit (and every 262144 calls of a row)
 // Titles without rows never call in here.
@@ -38,8 +39,14 @@ int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_wo
     while (b > a && b[-1] == ' ') b--;
     if (b > a) {
       int id = wii_nl_row_id(a, (size_t)(b - a));
-      if (id >= 0) state[id] = 2;
-      else unknown++;
+      int known = id >= 0;
+      if (known) state[id] = 2;
+      for (int i = 0; !known && i < WII_NL_NUM_BATCHES; i++) {
+        if (strlen(wii_nl_batches[i].name) != (size_t)(b - a) || strncmp(wii_nl_batches[i].name, a, (size_t)(b - a))) continue;
+        for (int k = 0; k < wii_nl_batches[i].count; k++) state[wii_nl_batches[i].first + k] = 2;
+        known = 1;
+      }
+      unknown += !known;
     }
     p = *e ? e + 1 : e;
   }
@@ -61,7 +68,7 @@ static const char *env_row_word(int row) {
 
 void wii_nl_report(void) {
   if (!wii_nl_count) return;
-  char line[1024];
+  char line[4096];
   int at = snprintf(line, sizeof line, "[native] rows:");
   for (int i = 0; i < WII_NL_NUM_ROWS && at < (int)sizeof line; i++)
     if (calls[i] || fallbacks[i]) at += snprintf(line + at, sizeof line - (size_t)at, " %s %llu/%llu", wii_nl_rows[i], calls[i], fallbacks[i]);
@@ -72,12 +79,14 @@ static void decide_now(void) {
   unsigned char state[WII_NL_MAX_ROWS];
   int unknown = wii_nl_decide(state, getenv("WII_NATIVE"), getenv("WII_NATIVE_OFF"), env_row_word);
   const char *count = getenv("WII_NATIVE_COUNT");
-  char on[512] = "", off[512] = "";
+  char on[2048] = "", off[2048] = "";  // the whole table fits (test_recomp_wii_nativelib.py)
   for (int i = 0; i < WII_NL_NUM_ROWS; i++) {
     char *to = state[i] == 1 ? on : off;
     size_t n = strlen(to);
-    snprintf(to + n, 512 - n, "%s%s", n ? " " : "", wii_nl_rows[i]);
+    snprintf(to + n, sizeof on - n, "%s%s", n ? " " : "", wii_nl_rows[i]);
   }
+  // "on" is the run-time word's side: a row runs only where the translation placed it (its log lists them; the gx
+  // batches are placed only with their translation word).
   fprintf(stderr, "[native] rows on: %s; off: %s%s\n", on[0] ? on : "-", off[0] ? off : "-",
           unknown ? " (WII_NATIVE_OFF names a row that does not exist)" : "");
   if (count && !strcmp(count, "1") && !wii_nl_count) {

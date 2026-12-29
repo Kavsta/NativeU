@@ -1,8 +1,55 @@
 # Kirby's Epic Yarn (RK5E01): native-function library (backends/wii/recomp/translate/wii_nativelib.py).
 # `nativelib on`: the generic rows are placed wherever their shape is found. The address lines are where this
 # title's build is expected to have a row (the translation log reports MISSING when the code there differs).
+# `batch NAME on|off`: a batch of rows is placed only when it is on here (or in WII_RECOMP_NATIVELIB_BATCH=gx1,... at
+# translation). At run time WII_NATIVE_OFF takes row and batch names (WII_NATIVE_OFF=gx3,gx_begin).
 # Addresses only: no game code here.
 nativelib on
 80681680 axfx_reverb_kernel
 8066E910 ps_mtx_concat
 8066E8D0 ps_mtx_copy
+
+# gx1: GX library, per draw and per texture / matrix load
+batch gx1 off
+80687F30 gx_set_dirty_state
+806881B0 gx_begin
+8068A030 gx_load_tex_obj
+80689EC0 gx_load_tex_obj_preloaded
+8068BD70 gx_load_pos_mtx_imm
+8068BEB0 gx_load_tex_mtx_imm
+
+# gx2: GX library, objects, vertex descriptor, stage orders
+batch gx2 off
+80689940 gx_init_tex_obj
+80689BA0 gx_init_tex_obj_lod
+806865A0 gx_set_vtx_desc
+8068B290 gx_set_tev_order
+8068AF90 gx_set_tev_color_s10
+8068A900 gx_set_tev_indirect
+
+# gx3: GX library, register packers
+batch gx3 off
+8068B140 gx_set_tev_swap_mode_table
+8068B000 gx_set_tev_kcolor
+8068ACA0 gx_set_tev_direct
+8068ADF0 gx_set_tev_color_in
+8068AE70 gx_set_tev_color_op
+8068B1C0 gx_set_alpha_compare
+
+# gx4: GX library, register packers
+batch gx4 off
+8068AE30 gx_set_tev_alpha_in
+8068AED0 gx_set_tev_alpha_op
+8068B060 gx_set_tev_kcolor_sel
+80686BF0 gx_set_vtx_attr_fmt
+80687290 gx_set_tex_coord_gen
+806896A0 gx_set_chan_ctrl
+
+# gx5: GX library, register packers
+batch gx5 off
+8068B8C0 gx_set_blend_mode
+80687240 gx_set_array
+8068B100 gx_set_tev_swap_mode
+8068B0B0 gx_set_tev_kalpha_sel
+8068AF30 gx_set_tev_color
+80686BB0 gx_clear_vtx_desc

@@ -6,6 +6,8 @@
 - The translation words (configure), the profile file, the report, and the text a row turns a function into.
 - The runtime's row table agrees with the translator's; the C test of the words and the bodies' guards and results.
 - A mutation of a body (runtime/swhd/wii_nativelib.h) fails the C test.
+- GX rows: spans, callees and params past the function (state / in / near / self), hardware addresses kept in the shape,
+  the batches' words; the check tool's pipe capture finds a deliberately wrong body on a made-up function.
 Everything is synthetic: made-up instruction words, no game code. The equivalence against a game's own translated
 functions is recomp/tools/check_wii_nativelib.py (it needs a game's generated code, which stays local).
 """
@@ -20,7 +22,9 @@ HERE = Path(__file__).parent
 WII = HERE.parent
 RUNTIME = WII / "recomp/runtime"
 sys.path.insert(0, str(WII / "recomp/translate"))
+sys.path.insert(0, str(WII / "recomp/tools"))
 import wii_nativelib as nl  # noqa: E402
+import check_wii_nativelib as check  # noqa: E402
 
 FLAGS = ["-w", "-O1", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off"]
 
@@ -35,6 +39,14 @@ def addi(d, a, v):
 
 def ori(a, s, v):
     return (24 << 26) | (s << 21) | (a << 16) | (v & 0xFFFF)
+
+
+def lwz(d, a, v):
+    return (32 << 26) | (d << 21) | (a << 16) | (v & 0xFFFF)
+
+
+def stw(s, a, v):
+    return (36 << 26) | (s << 21) | (a << 16) | (v & 0xFFFF)
 
 
 def lfs(d, a, v):
@@ -163,6 +175,258 @@ class Shapes(unittest.TestCase):
         self.assertTrue(nl.has_shape(row, y, 0x80010000))
 
 
+class Memory:
+    """words_at over a made-up program"""
+
+    def __init__(self, *functions):
+        self.words = {}
+        for start, words in functions:
+            self.put(start, words)
+
+    def put(self, start, words):
+        self.words.update({start + 4 * k: w for k, w in enumerate(words)})
+
+    def __call__(self, a, n):
+        out = [self.words.get(a + 4 * k) for k in range(n)]
+        return None if None in out else out
+
+
+class WiderShapes(unittest.TestCase):
+    """spans, callee parts and the params read beyond the function"""
+
+    def setUp(self):
+        self.saved = dict(nl.PARTS)
+        self.at, self.leaf_at, self.case_at = 0x80010000, 0x80001000, 0x80010000 + 4 * 16
+        self.leaf = [lwz(4, 2, -80), addi(5, 13, -40)] + [ADD] * 10 + [BLR]
+        self.code = [lwz(3, 2, -80), bl(self.at + 4, self.leaf_at), lis(6, 0x8080), addi(6, 6, 0x10)] + [ADD] * 11 + [BLR]
+        self.case = [lwz(3, 2, -80), ADD, BLR]  # the switch's case: a function of its own to SWHD
+        nl.PARTS["t_leaf"] = nl.Part("t_leaf", len(self.leaf), nl.shape(self.leaf, self.leaf_at)[1])
+        whole = self.code + self.case
+        self.row = nl.Row("t_row", len(self.code), nl.shape(self.code, self.at)[1], calls={1: "t_leaf"},
+                          span=nl.shape(whole, self.at),
+                          params={"k": ("state",), "t": ("in", 1, ("sda", 1)), "me": ("self",), "tab": ("abs", 2, 3),
+                                  "cb": ("near", "t_leaf")})
+        self.mem = Memory((self.at, whole), (self.leaf_at, self.leaf))
+
+    def tearDown(self):
+        nl.PARTS.clear()
+        nl.PARTS.update(self.saved)
+
+    def values(self):
+        return nl.param_values(self.row, self.code, self.at, self.mem)
+
+    def test_match_and_params(self):
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+        self.assertEqual(self.values(), {"k": "-80", "t": "-40", "me": "0x80010000u", "tab": "0x80800010u", "cb": "0x80001000u"})
+
+    def test_a_changed_case_or_callee_is_no_match(self):
+        self.mem.put(self.case_at + 4, [0x7C632215])
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+        self.mem.put(self.case_at + 4, [ADD])
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+        self.mem.put(self.leaf_at + 8, [0x7C632215])
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+        self.assertFalse(nl.matches(self.row, Memory((self.at, self.code), (self.leaf_at, self.leaf)), self.at))  # no case there
+
+    def test_state_loads_must_agree(self):
+        for at in (self.case_at, self.leaf_at):  # another small-data variable: the same shape, not the same state
+            self.mem.put(at, [lwz(3 if at == self.case_at else 4, 2, -84)])
+            self.assertTrue(nl.matches(self.row, self.mem, self.at))
+            with self.assertRaises(nl.NoParam):
+                self.values()
+            self.mem.put(at, [lwz(3 if at == self.case_at else 4, 2, -80)])
+
+    def test_a_call_nobody_named_is_no_match(self):
+        self.row.calls = {}
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+        self.row.cold = (1,)  # made only on the way back to the game's code
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+
+    def test_placing_checks_a_plain_row_s_calls_too(self):
+        self.row.calls, self.row.params, self.row.span, self.row.body = {}, {}, None, "    ;\n"
+        saved = list(nl.ROWS), dict(nl.ROW_ID)
+        nl.ROWS[:], nl.ROW_ID["t_row"], nl.ENABLED = [self.row], 0, {"t_row"}
+        try:
+            self.assertIsNone(nl.row_for(text_of(self.at, self.code), self.mem))
+            self.row.cold = (1,)
+            self.assertIs(nl.row_for(text_of(self.at, self.code), self.mem), self.row)
+        finally:
+            nl.ROWS[:] = saved[0]
+            nl.ROW_ID.clear(); nl.ROW_ID.update(saved[1])
+            nl.configure(False, {})
+
+    def test_register_save_helpers_need_no_name(self):
+        helper = 0x80004000
+        save = [stw(k, 11, -4 * (32 - k)) for k in range(29, 32)] + [BLR]
+        self.code[5] = bl(self.at + 20, helper)
+        whole = self.code + self.case
+        self.row.crc, self.row.span = nl.shape(self.code, self.at)[1], nl.shape(whole, self.at)
+        self.mem.put(self.at, whole)
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))  # nothing there
+        self.mem.put(helper, save)
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+        self.mem.put(helper + 4, [stw(30, 11, -12)])
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+
+    def test_near_code_must_use_the_same_state(self):
+        other = [lwz(4, 2, -80)] + [ADD] * 13 + [BLR]
+        nl.PARTS["t_near"] = nl.Part("t_near", len(other), nl.shape(other, 0x80003000)[1])
+        self.row.params["cb"] = ("near", "t_near")
+        self.mem.put(0x80003000, other)
+        self.assertEqual(self.values()["cb"], "0x80003000u")
+        self.mem.put(0x80003000, [lwz(4, 2, -84)])
+        with self.assertRaises(nl.NoParam):
+            self.values()
+
+    def test_near_wants_one(self):
+        self.mem.put(0x80002000, self.leaf)
+        with self.assertRaises(nl.NoParam):
+            self.values()
+
+    def test_equal_words(self):
+        w = [lfs(1, 2, -8), lfs(2, 2, -8), lfs(3, 2, -12)] + [lis(4, 0x8000), addi(4, 4, 4), lis(5, 0x8000), addi(5, 5, 8)]
+        self.assertEqual(nl.param_values(nl.Row("t", 7, 0, params={"a": ("sda", 0, 1)}), w), {"a": "-8"})
+        for p in (("sda", 0, 2), ("abs", 3, 4, 5, 6)):
+            with self.assertRaises(nl.NoParam):
+                nl.param_values(nl.Row("t", 7, 0, params={"a": p}), w)
+
+    def test_a_row_with_disagreeing_params_is_not_placed(self):
+        saved = list(nl.ROWS), dict(nl.BY_NAME), dict(nl.ROW_ID)
+        self.row.body = "    (void)%(k)s;\n"
+        nl.ROWS.append(self.row)
+        nl.BY_NAME["t_row"], nl.ROW_ID["t_row"] = self.row, len(nl.ROWS) - 1
+        try:
+            nl.configure(True, {})
+            self.assertIn("(void)-80;", nl.transform(text_of(self.at, self.code), self.mem))
+            self.assertIsNone(nl.transform(text_of(self.at, self.code)))  # no reader: a span cannot be checked
+            self.mem.put(self.case_at, [lwz(3, 2, -84)])
+            self.assertIsNone(nl.transform(text_of(self.at, self.code), self.mem))
+            self.assertEqual(nl.STATS["shape_miss"], 2)
+        finally:
+            nl.ROWS[:] = saved[0]
+            nl.BY_NAME.clear(); nl.BY_NAME.update(saved[1])
+            nl.ROW_ID.clear(); nl.ROW_ID.update(saved[2])
+            nl.configure(False, {})
+
+    def test_hardware_addresses_stay_in_the_shape(self):
+        pipe = [lis(5, 0xCC01), stw(0, 5, -0x8000), BLR]
+        other = [lis(5, 0xCC01), stw(0, 5, -0x7FF0), BLR]
+        memory = [lis(5, 0x8001), stw(0, 5, -0x8000), BLR]
+        self.assertEqual(nl.normalise(pipe), pipe)
+        self.assertEqual(len({tuple(nl.normalise(w)) for w in (pipe, other, memory)}), 3)
+        by_addi = [lis(5, 0xCC01), addi(4, 5, -0x8000), stw(0, 4, 0), BLR]
+        self.assertEqual(nl.normalise(by_addi), by_addi)
+
+
+class Batches(unittest.TestCase):
+    def tearDown(self):
+        nl.configure(False, {})
+
+    def test_off_without_the_word(self):
+        self.assertEqual(nl.configure(True, {}), {"axfx_reverb_kernel", "ps_mtx_concat", "ps_mtx_copy"})
+        gx1 = {r.name for r in nl.ROWS if r.batch == "gx1"}
+        self.assertEqual(nl.configure(frozenset({"gx1"}), {}) - nl.configure(True, {}), gx1)
+        self.assertEqual(nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "gx1"}) & gx1, gx1)
+        self.assertEqual(len(nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "all"})), len(nl.ROWS))
+        self.assertFalse(nl.configure(frozenset({"gx1"}), {"WII_RECOMP_NATIVELIB_BATCH": "none"}) & gx1)
+        self.assertEqual(nl.configure(False, {"WII_RECOMP_NATIVELIB_BATCH": "all"}), set())
+        self.assertNotIn("gx_begin", nl.configure(frozenset({"gx1"}), {"WII_RECOMP_NATIVELIB_OFF": "gx_begin"}))
+        with self.assertRaises(ValueError):
+            nl.configure(True, {"WII_RECOMP_NATIVELIB_BATCH": "gx9"})
+
+    def test_batches_are_small_and_every_row_has_a_shape(self):
+        for b in nl.BATCHES:
+            self.assertLessEqual(sum(r.batch == b for r in nl.ROWS), 6)
+        for r in list(nl.ROWS) + list(nl.PARTS.values()):
+            self.assertTrue(r.crc and (not r.span or r.span[1]) and all(c in nl.PARTS or c in nl.BY_NAME for c in r.calls.values()), r.name)
+
+    def test_profile_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "native.txt"
+            p.write_text("nativelib on\nbatch gx1 on\nbatch gx2 on # x\nbatch gx2 off\n80010000 gx_begin\n80010000 gx_set_array\n")
+            rows, on = nl.title_rows(str(p))
+            self.assertEqual(on, frozenset({"gx1"}))
+            nl.configure(on, {})
+            rep = nl.report(rows)
+            self.assertIn("MISSING title row gx_begin", rep)
+            self.assertNotIn("gx_set_array", rep)  # its batch is off: not expected
+            p.write_text("batch gx1 on\n")
+            self.assertEqual(nl.title_rows(str(p)), ([], False))
+            for bad in ("batch gx9 on\n", "batch gx1\n", "batch gx1 yes\n"):
+                p.write_text(bad)
+                with self.assertRaises(ValueError):
+                    nl.title_rows(str(p))
+
+    def test_runtime_batches_agree(self):
+        text = (RUNTIME / "wii_nativelib_rows.h").read_text()
+        got = [(n, int(a), int(k)) for n, a, k in re.findall(r'^\s+\{"(\w+)", (\d+), (\d+)\},$', text, re.M)]
+        ids = {b: [i for i, r in enumerate(nl.ROWS) if r.batch == b] for b in nl.BATCHES}
+        self.assertEqual(got, [(b, v[0], len(v)) for b, v in ids.items()])
+        self.assertTrue(all(v == list(range(v[0], v[-1] + 1)) for v in ids.values()))
+        self.assertLessEqual(len(nl.ROWS), 64)
+        names = sum(len(r.name) + 1 for r in nl.ROWS)
+        size = int(re.search(r'char on\[(\d+)\]', (RUNTIME / "wii_nativelib.c").read_text()).group(1))
+        self.assertLess(names, size)
+
+
+class PipeCapture(unittest.TestCase):
+    """the check tool on a made-up function that packs a register and sends it: r3 into the state's word 0x10"""
+    AT = 0x80010000
+    WORDS = [lwz(4, 2, -80)] + [ADD] * 12 + [BLR]
+    GAME = """void s_80010000(Cpu* __restrict c) {
+    PPC_ENTER_FN(0x80010000u, s_80010000);
+    uint32_t gx = ld32(c->r[2] - 80u), v = (ld32(gx + 0x10) & 0xFFFFFF00u) | (c->r[3] & 0xFFu);
+    st32(gx + 0x10, v);
+    st8(0xCC008000u, 0x61);
+    st32(0xCC008000u, v);
+    st16(gx + 2, 0);
+%s
+}""" % "\n".join("    /* %08X: %08X */" % (0x80010000 + 4 * k, w) for k, w in enumerate(WORDS))
+    BODY = """    { NL_GX_FAKE
+      const uint32_t v = nl_ins(nl_rd32(B, gx + 0x10), c->r[3], 0, 24, 31);
+      nl_wr32(B, gx + 0x10, v);
+      wii_pipe_put8(0x61);
+      wii_pipe_put32(v);
+      nl_wr16(B, gx + 2, 0); }
+""".replace("NL_GX_FAKE", "uint8_t* const B = GUEST_BASE; uint32_t gx; "
+            "if (!nl_gx_state(c, B, %(k_gx)s, &gx)) { NL_FALLBACK(%(id)s); %(game)s(c); return; }")
+
+    def setUp(self):
+        self.saved = list(nl.ROWS), dict(nl.BY_NAME), dict(nl.ROW_ID)
+        self.row = nl.Row("gx_fake", len(self.WORDS), nl.shape(self.WORDS, self.AT)[1], params={"k_gx": ("state",)}, batch="gx1")
+        nl.ROWS.append(self.row)
+        nl.BY_NAME["gx_fake"], nl.ROW_ID["gx_fake"] = self.row, len(nl.ROWS) - 1
+
+    def tearDown(self):
+        nl.ROWS[:] = self.saved[0]
+        nl.BY_NAME.clear(); nl.BY_NAME.update(self.saved[1])
+        nl.ROW_ID.clear(); nl.ROW_ID.update(self.saved[2])
+
+    def run_body(self, body):
+        self.row.body = body
+        return check.build_and_run({self.AT: self.GAME}, [("gx_fake", self.AT)], 400)
+
+    def test_the_right_body_passes(self):
+        rc, out = self.run_body(self.BODY)
+        self.assertEqual(rc, 0, out)
+        self.assertRegex(out, r"hardware stores compared [1-9]")
+
+    def test_wrong_bodies_fail(self):
+        for what, old, new in [
+                ("dropped byte", "      wii_pipe_put8(0x61);\n", ""),
+                ("byte order", "wii_pipe_put32(v);", "wii_pipe_put32(__builtin_bswap32(v));"),
+                ("two halves", "wii_pipe_put32(v);", "wii_pipe_put16(v >> 16); wii_pipe_put16(v);"),
+                ("extra write", "wii_pipe_put32(v);", "wii_pipe_put32(v); wii_pipe_put8(0);"),
+                ("store after the pipe", "nl_wr32(B, gx + 0x10, v);\n      wii_pipe_put8(0x61);\n      wii_pipe_put32(v);",
+                 "wii_pipe_put8(0x61);\n      wii_pipe_put32(v);\n      nl_wr32(B, gx + 0x10, v);"),
+                ("missed flag", "nl_wr16(B, gx + 2, 0);", ""),
+                ("mask", "0, 24, 31", "0, 25, 31")]:
+            self.assertIn(old, self.BODY)
+            rc, out = self.run_body(self.BODY.replace(old, new))
+            self.assertEqual(rc, 1, "%s: %s" % (what, out))
+            self.assertIn("FAIL gx_fake", out)
+
+
 def text_of(start, words):
     lines = ["void f_%08X(Cpu* __restrict c) {\n" % start, "    PPC_ENTER_FN(0x%08Xu, f_%08X);\n" % (start, start)]
     lines += ["    c->r[3] = c->r[3]; /* %08X: %08X */\n" % (start + 4 * k, w) for k, w in enumerate(words)]
@@ -174,7 +438,7 @@ class Translation(unittest.TestCase):
         self.saved = (list(nl.ROWS), dict(nl.BY_NAME), dict(nl.ROW_ID))
         self.start = 0x80010000
         self.words = body(self.start, r2_off=-7584)
-        row = nl.Row("fake_row", len(self.words), nl.shape(self.words, self.start)[1], params={"k": ("sda", 2)},
+        row = nl.Row("fake_row", len(self.words), nl.shape(self.words, self.start)[1], params={"k": ("sda", 2)}, cold=(3,),
                      body="    if (!nl_fake(c, %(k)s)) { NL_FALLBACK(%(id)s); %(game)s(c); return; }\n")
         nl.ROWS[:] = nl.ROWS + [row]
         nl.BY_NAME["fake_row"] = row
@@ -269,7 +533,9 @@ class Runtime(unittest.TestCase):
                           "if (ci[k] >= clen[k] || li[k] >= llen[k]) return 0;"),
                          ("nl_stf(B, e + 4u * ei[2], f11);", "nl_stf(B, e + 4u * ei[0], f11);"),
                          ("if (i == 16) { c->f[2] = single_to_double(w0); c->p[2] = single_to_double(w1); }", ""),
-                         ("v0 = to_single(f9_0 * f0_1 + f13_0);", "v0 = to_single(f9_0 * f0_0 + f13_0);")]:
+                         ("v0 = to_single(f9_0 * f0_1 + f13_0);", "v0 = to_single(f9_0 * f0_0 + f13_0);"),
+                         ("(bytes + 3) >> 2", "bytes >> 2"),
+                         ("wii_pipe_put8(8); wii_pipe_put8(reg);", "wii_pipe_put8(reg); wii_pipe_put8(8);")]:
             self.assertIn(old, text)
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "swhd").mkdir()
