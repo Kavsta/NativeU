@@ -121,11 +121,34 @@ static void keys_spread(void) {
   failures += taken < 2900;
 }
 
+// WII_RECOMP_HASH_PLACES: about `most` places read, each one seen when changed, 4096 the same as
+// gx_hash_sampled_words, nothing read past the end (ASan run).
+static void fewer_places(uint32_t bytes, uint32_t most) {
+  uint8_t *block = random_block(bytes);
+  if (most == 4096) CHECK(gx_hash_sampled_words_at(block, bytes, most) == gx_hash_sampled_words(block, bytes));
+  uint64_t before = gx_hash_sampled_words_at(block, bytes, most);
+  uint32_t step = 1 + bytes / most, seen = 0, places = 0;
+  for (uint32_t at = 0; at < bytes; at += step) {  // The one-byte hash's places at this count.
+    places++;
+    block[at] ^= 0x5a;
+    seen += gx_hash_sampled_words_at(block, bytes, most) != before;
+    block[at] ^= 0x5a;
+  }
+  CHECK(seen == places);
+  CHECK(places <= most + 1);
+  CHECK(gx_hash_sampled_words_at(block, bytes, most) == before);
+  free(block);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1 && !strcmp(argv[1], "words")) {
-    printf("%d %d\n", gx_fast_texture_hash(), gx_fast_key_hash());
+    printf("%d %d %u\n", gx_fast_texture_hash(), gx_fast_key_hash(), gx_texture_hash_places());
     return 0;
   }
+  static const uint32_t few_sizes[] = {8, 100, 4096, 65536 + 5};
+  static const uint32_t mosts[] = {16, 128, 4096};
+  for (size_t i = 0; i < sizeof few_sizes / sizeof *few_sizes; i++)
+    for (size_t j = 0; j < 3; j++) fewer_places(few_sizes[i], mosts[j]);
   // Under eight bytes there is no word to read: the one-byte hash is the answer.
   for (uint32_t bytes = 0; bytes < 8; bytes++) {
     uint8_t *block = random_block(bytes);

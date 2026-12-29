@@ -54,10 +54,23 @@ static inline uint64_t word_at(const uint8_t *data, uint32_t at) {
 // Where nothing catches writes (the Switch, WII_RECOMP_NO_WATCH), each texture drawn is hashed
 // again every frame, and one long chain of multiplies was most of the commands thread's own work
 // in a level (replay, null backend: 0.51 -> 0.37 ms a frame).
-uint64_t gx_hash_sampled_words(const uint8_t *data, uint32_t bytes) {
+uint32_t gx_texture_hash_places(void) {
+  static uint32_t places;
+  if (!places) {
+    const char *value = getenv("WII_RECOMP_HASH_PLACES");
+    long asked = value ? strtol(value, 0, 10) : 0;
+    places = asked >= 16 && asked <= 4096 ? (uint32_t)asked : 4096;
+  }
+  return places;
+}
+
+uint64_t gx_hash_sampled_words(const uint8_t *data, uint32_t bytes) { return gx_hash_sampled_words_at(data, bytes, 4096); }
+
+uint64_t gx_hash_sampled_words_at(const uint8_t *data, uint32_t bytes, uint32_t most) {
   if (bytes < 8) return gx_hash_sampled_bytes(data, bytes);
+  if (most < 16) most = 16;
   const uint64_t prime = 1099511628211ull;
-  uint32_t step = 1 + bytes / 4096, last = bytes - 8, places = last / step + 1, k = 0;  // Places at or before `last`.
+  uint32_t step = 1 + bytes / most, last = bytes - 8, places = last / step + 1, k = 0;  // Places at or before `last`.
   uint64_t a = 1469598103934665603ull, b = 0x9e3779b97f4a7c15ull, c = 0xc2b2ae3d27d4eb4full, d = 0x165667b19e3779f9ull;
   for (; k + 4 <= places; k += 4) {
     a = step_in(a, word_at(data, k * step), prime);

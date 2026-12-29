@@ -182,7 +182,7 @@ static uint32_t stored_levels(int map, uint32_t width, uint32_t height) {
 
 // WII_RECOMP_FAST_HASH=1: eight bytes at each sampled place, in four chains (gx_hash.c).
 static uint64_t hash_bytes(const uint8_t *data, uint32_t bytes) {
-  return gx_fast_texture_hash() ? gx_hash_sampled_words(data, bytes) : gx_hash_sampled_bytes(data, bytes);
+  return gx_fast_texture_hash() ? gx_hash_sampled_words_at(data, bytes, gx_texture_hash_places()) : gx_hash_sampled_bytes(data, bytes);
 }
 
 // Unwritten memory hashes as it did before, so only a written range is read again.
