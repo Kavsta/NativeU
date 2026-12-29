@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: LicenseRef-TBD-by-USER
-"""Codegen round 2 of SWHD's translation: the words WII_SWHD_PS_BYVALUE and WII_SWHD_JT_SWITCH
-(recomp/translate/swhd_wii.py, swhd_tables.py; runtime/swhd/swhd_ppc.h).
+"""Codegen round 2 of SWHD's translation: the words WII_SWHD_PS_BYVALUE, WII_SWHD_GQR_STATIC and WII_SWHD_JT_SWITCH
+(recomp/translate/swhd_wii.py, swhd_gqr.py, swhd_tables.py; runtime/swhd/swhd_ppc.h).
 
-- Programs with switch statements, run against emit.py's code and against SWHD's translation without the words
-  (test/c/swhd_differential.c), and mutants of the pass.
+- Programs with switch statements and with GQR0 changing under them (by themselves, in a callee, in an interrupt taken
+  at a loop turn), run against emit.py's code and against SWHD's translation without the words
+  (test/c/swhd_differential.c), and mutants of both passes.
 - Which tables are taken and which are left alone; the words off leave the output as it was.
 The paired-single accessors have their own (test_swhd_psq.py).
 
@@ -24,7 +25,7 @@ import test_recomp_swhd as base  # noqa: E402
 
 RUNTIME, TRANSLATE, SWHD = base.RUNTIME, base.TRANSLATE, base.SWHD
 TABLES = 0x80180000
-WORDS = {"WII_SWHD_NONLEAF_SP": "1", "WII_SWHD_PS_BYVALUE": "1", "WII_SWHD_JT_SWITCH": "1"}
+WORDS = {"WII_SWHD_NONLEAF_SP": "1", "WII_SWHD_PS_BYVALUE": "1", "WII_SWHD_GQR_STATIC": "1", "WII_SWHD_JT_SWITCH": "1"}
 
 
 # ---- programs ----
@@ -211,11 +212,130 @@ def kept_middle(a):
     a.functions = ["other"]
 
 
+def psq(op, f, r, offset, w=0, i=0):
+    return op << 26 | f << 21 | r << 16 | w << 15 | i << 12 | offset & 0xFFF
+
+
+def psq_l(*x, **k):
+    return psq(56, *x, **k)
+
+
+def psq_st(*x, **k):
+    return psq(60, *x, **k)
+
+
+def merge(d, x, y):                        # ps_merge10: no arithmetic, so NaNs compare bit for bit in memory
+    return 4 << 26 | d << 21 | x << 16 | y << 11 | 592 << 1
+
+
+def gqr_leaf(a):
+    for i in range(4):
+        a.word(psq_l(i, 3, 8 * i, w=i == 3))
+    a.word(psq_l(5, 3, 40, i=1))
+    a.word(merge(4, 0, 1))
+    a.word(merge(6, 2, 5))
+    a.word(4 << 26 | 7 << 21 | 0 << 16 | 1 << 11 | 21 << 1)  # ps_add f7, f0, f1
+    a.word(psq_st(4, 4, 0))
+    a.word(psq_st(6, 4, 8, w=1))
+    a.word(psq_st(7, 4, 12, i=2))
+    a.word(psq(57, 1, 3, 48))              # psq_lu
+    a.word(psq(61, 1, 4, 32))              # psq_stu
+    a.word(4 << 26 | 2 << 21 | 0 << 16 | 3 << 11 | 6 << 1)   # psq_lx f2, 0, r3
+    a.word(4 << 26 | 2 << 21 | 0 << 16 | 4 << 11 | 7 << 1)   # psq_stx f2, 0, r4
+    a.blr()
+
+
+def mtgqr0(a, s):
+    a.move_to_special(912, s)
+
+
+def gqr_call(a):
+    # saved registers through GQR0 around calls that change it
+    a.enter()
+    a.word(psq_st(31, 1, 8))
+    for i in range(3):
+        a.word(psq_l(i, 3, 8 * i))
+    a.word(base.x31(3, 31, 3, 444))        # mr r31, r3 (a callee-saved register held over the calls)
+    a.branch("change", 1)
+    for i in range(3):
+        a.word(psq_st(i, 31, 32 + 8 * i))
+    a.branch("change", 1)
+    a.branch("change", 1)
+    for i in range(3):
+        a.word(psq_l(i + 1, 31, 8 * i))
+    a.word(psq_l(31, 1, 8))
+    a.leave()
+    a.label("change")
+    a.word(base.word_d(32, 5, 4, 0))       # lwz r5, 0(r4)
+    a.addi(4, 4, 4)
+    rlwinm(a, 5, 5, 0, 29, 15)             # any types and the load's scale
+    mtgqr0(a, 5)
+    a.blr()
+    a.functions = ["change"]
+
+
+def gqr_own(a):
+    # the function's own mtspr, in a loop
+    rlwinm(a, 4, 4, 0, 30, 31)
+    a.addi(4, 4, 1)
+    a.move_to_special(9, 4)
+    a.label("top")
+    a.word(psq_l(1, 3, 0))
+    a.word(psq_l(2, 3, 8))
+    a.word(psq_st(2, 3, 16))
+    a.word(psq_st(1, 3, 24))
+    a.word(base.word_d(32, 5, 3, 4))       # lwz r5, 4(r3)
+    mtgqr0(a, 5)
+    a.word(psq_l(1, 3, 32))
+    a.word(psq_l(2, 3, 40))
+    a.word(psq_st(2, 3, 48))
+    a.addi(3, 3, 8)
+    a.conditional(16, 0, "top")            # bdnz
+    a.blr()
+
+
+def gqr_loop(a):
+    # nothing here changes it: only an interrupt at a loop turn can
+    a.li(5, 6)
+    a.move_to_special(9, 5)
+    a.label("top")
+    for i in range(3):
+        a.word(psq_l(i, 3, 8 * i))
+    for i in range(3):
+        a.word(psq_st(i, 3, 24 + 8 * i))
+    a.addi(3, 3, 8)
+    a.conditional(16, 0, "top")
+    a.word(psq_l(1, 3, 0))
+    a.blr()
+
+
+def gqr_switch_loop(a):
+    # both: a loop closed by the switch itself, with accesses in its cases
+    a.li(7, 12)
+    a.label("top")
+    a.word(psq_l(1, 6, 0))
+    a.word(psq_l(2, 6, 8))
+    a.addi(7, 7, -1)
+    cmplwi(a, 7, 0)
+    a.conditional(12, 2, "default")        # beq
+    a.word(psq_st(1, 6, 16))
+    a.word(psq_st(2, 6, 24))
+    a.word(base.word_d(34, 3, 6, 3))       # lbz r3, 3(r6)
+    a.addi(6, 6, 4)
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("a"); a.word(psq_st(2, 6, 0)); a.branch("top")
+    a.label("default"); a.li(3, 1); a.blr()
+    cases(a, ["top", "a", "top", "a", "top", "top"])
+
+
 PROGRAMS = [switch_simple, switch_loop, switch_overwritten, switch_add, switch_nested,
             refused_called, refused_unchecked, refused_joined, refused_outside,
-            kept_middle]
+            gqr_leaf, gqr_call, gqr_own, gqr_loop, gqr_switch_loop, kept_middle]
 START = {program.__name__: 0x80200000 + i * 0x1000 for i, program in enumerate(PROGRAMS)}
-SWITCHES = {"switch_simple": 1, "switch_loop": 1, "switch_overwritten": 1, "switch_add": 1, "switch_nested": 2}  # tables taken; none of the others'
+SWITCHES = {"switch_simple": 1, "switch_loop": 1, "switch_overwritten": 1, "switch_add": 1, "switch_nested": 2,
+            "gqr_switch_loop": 1}  # tables taken; none of the others'
+GQR = {"gqr_leaf", "gqr_call", "gqr_own", "gqr_loop", "gqr_switch_loop"}  # a body without GQR0's test
 
 
 def build(folder):
@@ -378,7 +498,7 @@ class ProgramsTest(unittest.TestCase):
     def test_translated(self):
         for name, t in [("off", self.off), *self.arms.items()]:
             self.assertEqual(t.run.returncode, 0, name + t.log)
-        self.assertIn("8 found, 6 in their functions", self.on.run.stdout)
+        self.assertIn("9 found, 7 in their functions", self.on.run.stdout)
 
     def test_same_results_as_emit(self):
         for name, t in self.arms.items():
@@ -401,7 +521,7 @@ class ProgramsTest(unittest.TestCase):
     def test_tables_taken(self):
         for name, start in START.items():
             text = self.on.function(start)
-            self.assertEqual(len(re.findall(r"\bswitch \(", text)), SWITCHES.get(name, 0), name + text)
+            self.assertEqual(len(re.findall(r"\bswitch \(", text.split("G_ENTRY: ")[0])), SWITCHES.get(name, 0), name + text)
             self.assertNotIn("switch (", self.off.function(start))
         self.assertIn("switch (c->ctr)", self.on.function(START["switch_overwritten"]))  # the index was overwritten
         self.assertRegex(self.on.function(START["switch_simple"]), r"case 1: case 4: if \(c->ctr == 0x[0-9A-F]{8}u\) goto L_[0-9A-F]{8}; break;")
@@ -424,6 +544,21 @@ class ProgramsTest(unittest.TestCase):
             hooks = {int(x, 16) for x in re.findall(r"^void hook_([0-9A-F]{8})\(Cpu\* c\) \{[^\n]*; f_", glue, re.M)}
             self.assertLessEqual(hooks, set(t.starts), name)
 
+    def test_gqr0_bodies(self):
+        for name, start in START.items():
+            text = self.on.function(start)
+            self.assertEqual("G_ENTRY" in text, name in GQR, text)
+            if name in GQR:
+                first, second = text.split("G_ENTRY: PPC_COLD_LABEL;")
+                self.assertNotRegex(first, r"psq_\w+\(c, [^;]*, 0\);")
+                self.assertIn("psq_load_plain", first)
+                self.assertNotIn("_plain", second)
+        leaf = self.on.function(START["gqr_leaf"]).split("G_ENTRY: PPC_COLD_LABEL;")[0]
+        self.assertEqual(leaf.count("PPC_CHECK_GQR0("), 1)  # once, on entry
+        self.assertRegex(leaf, r"psq_load_l\(c, [^;]*, 1\);")  # GQR1 keeps its test
+        call = self.on.function(START["gqr_call"]).split("G_ENTRY: PPC_COLD_LABEL;")[0]
+        self.assertEqual(call.count("PPC_CHECK_GQR0("), 3)  # entry, and two of the three calls: nothing reads between two
+
     def test_words_off_change_nothing(self):
         text = self.off.text() + (self.off.generated / "swhd_funcs.h").read_text()
         for mark in ("_plain", "GQR0", "PS_BYVALUE", "JT_SWITCH", "switch ("):
@@ -433,6 +568,19 @@ class ProgramsTest(unittest.TestCase):
         "case address not compared": {"swhd_tables.py": [('goto = "if (c->ctr == 0x%08Xu) goto L_%08X; break;"', 'goto = "if (0x%08Xu) goto L_%08X; break;"')]},
         "cases shifted by one": {"swhd_tables.py": [('" ".join("case %d:" % k', '" ".join("case %d:" % (k + 1)'), ('"if (c->ctr == 0x%08Xu) goto', '"if (0x%08Xu) goto')]},
         "no poll at a switch that goes back": {"swhd_tables.py": [('back = "PPC_LOOP(); " if', 'back = "" if')]},
+        "GQR0 not looked at on entry": {"swhd_gqr.py": [('if addresses[0] in needed else []', 'if 0 else []')]},
+        "GQR0 not looked at after a call": {"swhd_gqr.py": [('return bool(_WRITES_GQR0.search(s)) or any(m.group(1) not in _QUIET for m in _USES_CPU.finditer(s))',
+                                                             'return bool(_WRITES_GQR0.search(s))')]},
+        "GQR0 not looked at after its own mtspr": {"swhd_gqr.py": [("return bool(_WRITES_GQR0.search(s)) or any(", "return any(")]},
+        "GQR0 not looked at after a poll": {"swhd_gqr.py": [("if m.group(1) in needed else m.group(0), s)", "if 0 else m.group(0), s)"),
+                                                            ('if "PPC_LOOP()" in _LOOP_GOTO.sub("", s) and', "if 0 and"),
+                                                            ('if s.startswith(_LOOP + "switch (") and', "if 0 and")]},
+        "the second body resumes one instruction late": {"swhd_gqr.py": [
+            ('resumed.add(after[address])\n                looks += 1\n                s += " PPC_CHECK_GQR0(G_%s);" % after[address]',
+             'late = after[after[address]] or after[address]\n                resumed.add(late)\n                looks += 1\n'
+             '                s += " PPC_CHECK_GQR0(G_%s);" % late')]},
+        "the second body jumps into the first": {"swhd_gqr.py": [('re.sub(r"\\bgoto L_", "goto G_", statement)', "statement")]},
+        "GQR1 taken for GQR0": {"swhd_gqr.py": [('([^;]*?), 0\\);")', '([^;]*?), [01]\\);")')]},
     }
 
     def test_mutants_are_caught(self):
@@ -460,7 +608,7 @@ class ProgramsTest(unittest.TestCase):
                 t = Translated(WORDS, {"swhd_tables.py": change})
                 try:
                     taken = re.search(r"found, (\d+) in their", t.run.stdout)
-                    self.assertTrue(t.run.returncode or taken.group(1) != "6", t.log)
+                    self.assertTrue(t.run.returncode or taken.group(1) != "7", t.log)
                 finally:
                     t.close()
 

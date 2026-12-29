@@ -88,6 +88,14 @@ class CodegenTest(unittest.TestCase):
         before, after = self.asm(), self.asm("-DWII_SWHD_PS_BYVALUE")
         self.assertLess(self.stack(after), self.stack(before) // 2, "%d -> %d" % (self.stack(before), self.stack(after)))
 
+    def test_plain_has_no_gqr_test(self):
+        at = "4320"  # offsetof(Cpu, spr[912])
+        tested = self.asm("-DWII_SWHD_PS_BYVALUE")
+        plain = self.asm("-DWII_SWHD_PS_BYVALUE", "-DPROBE_PLAIN")
+        self.assertGreater(len(re.findall(at, tested)), 1)
+        self.assertEqual(len(re.findall(at, plain)), 1)
+        self.assertLess(len(plain.splitlines()), len(tested.splitlines()))
+
 
 if __name__ == "__main__":
     unittest.main()

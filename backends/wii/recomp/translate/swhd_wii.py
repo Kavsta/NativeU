@@ -55,6 +55,7 @@ import recomp  # noqa: E402
 import rawstore  # noqa: E402
 import stackplain  # noqa: E402
 
+import swhd_gqr  # noqa: E402  (this folder: GQR0 as plain floats, WII_SWHD_GQR_STATIC)
 import swhd_tables  # noqa: E402  (this folder: switch statements, WII_SWHD_JT_SWITCH)
 import wii_nativelib  # noqa: E402  (this folder: the native-function library, rows found by code shape)
 
@@ -218,6 +219,8 @@ def load_hot_list(path=HOT_LIST):
 # WII_SWHD_PS_BYVALUE=1: psq loads through the general path give their pair by value and one NaN test serves both
 # elements (swhd_ppc.h; the generated swhd_funcs.h carries the word).
 PS_BYVALUE = os.environ.get("WII_SWHD_PS_BYVALUE", "0") == "1"
+# WII_SWHD_GQR_STATIC=1: functions with psq accesses through GQR0 get a body without its test (swhd_gqr.py).
+GQR0_STATIC = os.environ.get("WII_SWHD_GQR_STATIC", "0") == "1"
 # WII_SWHD_JT_SWITCH=1: switch statements stay switches in their function (swhd_tables.py).
 JT_SWITCH = os.environ.get("WII_SWHD_JT_SWITCH", "0") == "1"
 SP_TEXT = "PPC_SP" if NONLEAF_SP else "c->r[R1]"
@@ -287,6 +290,12 @@ class WiiRecompiler(recomp.Recompiler):
             return super().indirect_jump(addr)
         self.labels.update(table.cases)
         return swhd_tables.jump(table, addr, "c->pc = c->ctr; MUSTTAIL return %s;" % self.ijump_call)
+
+    def emit_function(self, start):
+        text, count = super().emit_function(start)
+        if GQR0_STATIC and text:
+            text = swhd_gqr.transform(text)
+        return text, count
 
 
 def merge_tables(r, kept, banned):
@@ -494,6 +503,8 @@ def write_title(generated, swhd_out, r, bodies, kept):
         funcs = "#define WII_SWHD_BISECT 1\n" + funcs
     if PS_BYVALUE:
         funcs = "#define WII_SWHD_PS_BYVALUE 1\n" + funcs
+    if GQR0_STATIC:
+        funcs = "#define WII_SWHD_GQR_STATIC 1\n" + funcs
     if JT_SWITCH:
         funcs = "#define WII_SWHD_JT_SWITCH 1\n" + funcs
     if NONLEAF_SP:  # (for the run log: swhd_glue_title.h names it)
