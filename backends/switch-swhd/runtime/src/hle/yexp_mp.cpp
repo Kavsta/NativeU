@@ -18,6 +18,7 @@
 
 #include "../runtime.h"
 #include "yexp_mp_quiet.h"
+#include "../yexp/yexp_word_defaults.h"  // (base/p6) the word rule
 
 namespace threads {
 void yexp_park(std::unique_lock<std::mutex>& lk, std::condition_variable& cv, const std::function<bool()>& pred, uint32_t obj);
@@ -42,8 +43,7 @@ enum : uint32_t { Q_INIT = 1, Q_RUN = 2, Q_STOPPING = 4, Q_STOP = 8, Q_DONE = 16
 yexp_mp::Sync& mp_sync() {
     static yexp_mp::Sync s;
     static const bool init = [] {
-        const char* e = getenv("YEXP_MP_QUIET");
-        s.quiet = e && e[0] == '1' && e[1] == 0;
+        s.quiet = yexpwords::exact_one(getenv("YEXP_MP_QUIET"));  // (base/p6: default 1 in the Yoshi build)
         if (s.quiet) LOG("[yexp] YEXP_MP_QUIET=1: MP task queues notify only waiting threads, after the unlock");
         return true;
     }();

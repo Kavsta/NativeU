@@ -10,7 +10,10 @@ Every env must
   - set YEXP_STRICT_MUL to the package's strict mode (PKGMETA strict_mul=..., the pack was translated with it),
   - not turn YEXP_SO_AOT on when the package NRO links no compiled-ahead kernels (PKGMETA / PACKAGE.txt
     so_aot_kernels=0: package 4 ran its "so-aot" arm on the empty table, 12-29). Older packages without the count are
-    not checked for it.
+    not checked for it. A package with word_defaults=p6 (base/p6: runtime/src/yexp/yexp_word_defaults.h) has
+    YEXP_SO_AOT=1 built in, so there an unset YEXP_SO_AOT counts as on.
+For p6 packages one info line per env names the built-in defaults the env turns off or changes (not a problem: an A
+arm does that on purpose; a "plain" arm should show none).
 Exit 0 when all envs pass, 1 otherwise (one line per problem)."""
 import os
 import sys
@@ -37,7 +40,7 @@ def package_meta(pkg_dir):
         except OSError:
             continue
         if name == "PACKAGE.txt":
-            words = {k: v for k, v in words.items() if k == "so_aot_kernels"}
+            words = {k: v for k, v in words.items() if k in ("so_aot_kernels", "word_defaults")}
         meta.update(words)
     return meta
 
@@ -54,16 +57,33 @@ def package_aot_kernels(pkg_dir):
         return None
 
 
+# (base/p6) yexp_word_defaults.h kYoshiP6, in its order (test_pkg_env_check.py compares the two)
+P6_DEFAULTS = [("YEXP_RDV_FAST", "1"), ("YEXP_MP_QUIET", "1"), ("YEXP_SO_AOT", "1"), ("WWHD_DYNAMIC_RES", "0.6"),
+               ("YEXP_DYNRES_STEADY", "1"), ("YEXP_CORE3", "1"), ("WWHD_DK_ASYNC_COPY", "1"),
+               ("WWHD_DK_ASYNC_COPY_CORE", "3"), ("YEXP_TEX_FIRST_N", "256")]
+
+
+def package_defaults(pkg_dir):
+    """The package's built-in word defaults ({} for packages before base/p6)."""
+    return dict(P6_DEFAULTS) if package_meta(pkg_dir).get("word_defaults") == "p6" else {}
+
+
+def overridden(words, defaults):
+    """Built-in defaults that the env sets to another value: [(key, env value, default)]."""
+    return [(k, words[k], v) for k, v in defaults.items() if k in words and words[k] != v]
+
+
 def aot_on(value):
     """YEXP_SO_AOT as yexp_so::parse_aot reads it: unset, empty or a leading '0' = off."""
     return bool(value) and not value.startswith("0")
 
 
-def env_problems(words, strict, aot_kernels=None):
+def env_problems(words, strict, aot_kernels=None, defaults=None):
     problems = []
-    if aot_kernels == 0 and aot_on(words.get("YEXP_SO_AOT")):
-        problems.append("YEXP_SO_AOT=%s, but the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
-                        % words["YEXP_SO_AOT"])
+    aot = words.get("YEXP_SO_AOT", (defaults or {}).get("YEXP_SO_AOT"))
+    if aot_kernels == 0 and aot_on(aot):
+        problems.append("YEXP_SO_AOT=%s%s, but the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
+                        % (aot, "" if "YEXP_SO_AOT" in words else " (built-in default)"))
     if words.get("YEXP_REMOTE_FRESH") != "1":
         problems.append("YEXP_REMOTE_FRESH=1 missing (the run would not end in a fresh process)")
     if strict is not None:
@@ -79,12 +99,18 @@ def main(argv):
         return 2
     strict = package_strict(argv[0])
     aot = package_aot_kernels(argv[0])
+    defaults = package_defaults(argv[0])
     bad = 0
     for path in argv[1:]:
         with open(path) as f:
-            for p in env_problems(read_words(f.read()), strict, aot):
-                print("%s: %s" % (path, p))
-                bad += 1
+            words = read_words(f.read())
+        for p in env_problems(words, strict, aot, defaults):
+            print("%s: %s" % (path, p))
+            bad += 1
+        if defaults:
+            ov = overridden(words, defaults)
+            print("%s: info: built-in defaults changed by the env: %s" % (
+                path, ", ".join("%s=%s (default %s)" % o for o in ov) if ov else "none (plain)"))
     if not bad:
         print("env check ok (%d env files, strict_mul %s, so_aot_kernels %s)" % (len(argv) - 1, strict,
                                                                                "?" if aot is None else aot))

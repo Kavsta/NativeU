@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// (base/p6) licence TBD by USER.
+//
+// Package 6: the Yoshi build's best measured words are its built-in defaults, so a plain env gets the best config.
+// Source: HW queue q-p5 arm 09-best on package 5 (aa47f7c, 1-1, 2026-12-29): 58.35 fps, p50 16.67 ms, picture OK,
+// 0 live compiles (so-off 45.0, SO_AOT=1 alone 50.6). yexp_main.cpp sets each word here that nothing else set (env file,
+// --set=) BEFORE its common defaults table, so a key in both takes this value (WWHD_DYNAMIC_RES: 0 there, 0.6 here).
+// Every word still turns off with =0 in the env (the readers below; tools/swhdbase/test_word_defaults.cpp checks each).
+// Left out on purpose:
+//   YEXP_SO_REUSE  never measured alone on HW; neutral on package 4 (q-cpu "so" arms) -> stays off unless set
+//   YEXP_DYNRES_STEADY only together with its floor WWHD_DYNAMIC_RES=0.6 (the 09-best pair)
+// Note for launches without host core 3 (a plain hbmenu launch): YEXP_CORE3=1 is then a no-op and
+// WWHD_DK_ASYNC_COPY_CORE=3 clamps to core 2 (beside the render thread); there WWHD_DK_ASYNC_COPY=0 is the old behaviour.
+// The nxremote / forwarder launches (mask 0xf) are where 09-best was measured.
+// Pure logic (no libnx), so the host test can include it.
+#pragma once
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+
+namespace yexpwords {
+
+struct Default {
+    const char* key;
+    const char* value;
+};
+
+// q-p5 09-best minus the base words (and minus SO_REUSE, see above). Order = the boot log's order.
+inline constexpr Default kYoshiP6[] = {
+    {"YEXP_RDV_FAST", "1"},            // rendezvous without the lock hand-off (main spins <= 100 us)
+    {"YEXP_MP_QUIET", "1"},            // MP task queues notify only waiters, after the unlock
+    {"YEXP_SO_AOT", "1"},              // compiled-ahead stream-out kernels (the package must link them: so_aot_kernels)
+    {"WWHD_DYNAMIC_RES", "0.6"},       // dynamic resolution on, floor 0.6
+    {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)
+    {"YEXP_CORE3", "1"},               // game threads may use host core 3 when the launch gives it
+    {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
+    {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
+    {"YEXP_TEX_FIRST_N", "256"},       // full texture hash every 256 frames for never-changed small textures
+};
+
+// Sets every key of the table that get(key) reports unset (nullptr); get/set are the environment's (or a test map's).
+// Returns how many it set; on_set(key, value) for the boot log.
+template <class Get, class Set, class OnSet>
+inline int apply(const Default* table, size_t n, Get get, Set set, OnSet on_set) {
+    int k = 0;
+    for (size_t i = 0; i < n; i++)
+        if (!get(table[i].key)) {
+            set(table[i].key, table[i].value);
+            on_set(table[i].key, table[i].value);
+            k++;
+        }
+    return k;
+}
+
+// ---- the readers' rules (the consumers call these, so the test checks what the build does)
+// exactly "1" is on; unset, "", "0", "yes", "10" are off (YEXP_RDV_FAST, YEXP_MP_QUIET)
+inline bool exact_one(const char* e) { return e && e[0] == '1' && e[1] == 0; }
+// WWHD_DYNAMIC_RES: on unless a value <= 0 (backend.cpp dynamic_res_requested)
+inline bool dynres_on(const char* e) { return !(e && *e && atof(e) <= 0.0); }
+// WWHD_DYNAMIC_RES: a value strictly between 0 and 1 is the lowest scale (clamped to 0.5..1), else 0.75
+inline float dynres_lo(const char* e) {
+    const double v = e && *e ? atof(e) : 0.0;
+    return v > 0 && v < 1.0 ? std::clamp(float(v), 0.5f, 1.0f) : 0.75f;
+}
+// WWHD_DK_ASYNC_COPY: a value decides (non-zero = on); unset or "": the fallback (memory.cpp: the process has core 3)
+inline bool async_copy_on(const char* e, bool fallback) { return e && *e ? atoi(e) != 0 : fallback; }
+// WWHD_DK_ASYNC_COPY_CORE: a value, clamped to 0..3 (0..2 without core 3); unset: 3 with core 3 in use, else 0
+inline int async_copy_core(const char* e, bool coreAllowed, bool core3InUse) {
+    return e && *e ? std::clamp(atoi(e), 0, coreAllowed ? 3 : 2) : core3InUse ? 3 : 0;
+}
+
+}  // namespace yexpwords

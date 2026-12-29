@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <strings.h>
 #include <sys/stat.h>
@@ -19,6 +20,7 @@
 #include "hle/yexp_cpak_fs.h"
 #include "yexp_home.h"
 #include "yexp_code_blocks.h"
+#include "yexp_word_defaults.h"  // (base/p6) the Yoshi build's best words as defaults
 #include <thread>
 #ifdef __SWITCH__
 #include <switch.h>
@@ -114,7 +116,7 @@ static std::string overlay_file(std::string path) {
     return path + "/env.txt";
 }
 // What a word is when nothing sets it: this build starts as the player's review without any env file.
-static constexpr const char* kDefaults[][2] = {
+static constexpr yexpwords::Default kDefaults[] = {
     {"YEXP_GAME_DIR", YEXP_DEFAULT_GAME_DIR}, {"YEXP_SAVE_DIR", YEXP_HOME "/save"},
     {"SCBL_GAMEPAD", "1"},   {"WWHD_FPS", "1"},          {"YEXP_UNIMPL_CONTINUE", "1"}, {"WWHD_DYNAMIC_RES", "0"},
     {"SCBL_FSR", "0"},       {"WWHD_RES_SCALE", "0.875"}, {"WWHD_SALTYNX", "0"},        {"WWHD_CORE3", "0"},
@@ -154,11 +156,15 @@ __attribute__((constructor(101))) static void read_env_txt() {
             setenv(w.substr(6, e - 6).c_str(), w.c_str() + e + 1, 1);
             words += "[env] argument " + w.substr(6) + "\n";
         }
-    for (const auto& d : kDefaults)
-        if (!getenv(d[0])) {
-            setenv(d[0], d[1], 1);
-            words += std::string("[env] default ") + d[0] + "=" + d[1] + "\n";
-        }
+    const auto env_get = [](const char* k) -> const char* { return getenv(k); };
+    const auto env_set = [](const char* k, const char* v) { setenv(k, v, 1); };
+    const auto log_default = [&words](const char* k, const char* v) { words += std::string("[env] default ") + k + "=" + v + "\n"; };
+#ifdef YEXP_TITLE_YOSHI
+    // (base/p6) package 6: the measured best words first (yexp_word_defaults.h; =0 in the env turns each off), so a key
+    // also in kDefaults (WWHD_DYNAMIC_RES) takes the Yoshi value
+    yexpwords::apply(yexpwords::kYoshiP6, std::size(yexpwords::kYoshiP6), env_get, env_set, log_default);
+#endif
+    yexpwords::apply(kDefaults, std::size(kDefaults), env_get, env_set, log_default);
     env_lines() = std::string("[env] --overlay ") + (overlay ? overlay : "(not given)") + " -> " + path + ": " +
                   (f ? "read OK" : "CANNOT BE READ") + ", " + std::to_string(count) + " words; game dir in effect " +
                   getenv("YEXP_GAME_DIR") + "\n" + words;

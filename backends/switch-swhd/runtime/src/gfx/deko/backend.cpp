@@ -5,6 +5,7 @@
 #include "yexp/yexp_stats.h"
 #include "yexp/yexp_loadscreen.h"  // (swhd-base) YEXP_LOADSCREEN
 #include "yexp/yexp_hudload.h"  // (swhd-base) YEXP_HUD_LOAD
+#include "yexp/yexp_word_defaults.h"  // (base/p6) the WWHD_DYNAMIC_RES rules
 #include <unistd.h>
 extern "C" char* fake_heap_end;  // libnx: the end of the heap malloc grows into (sbrk)
 #include "platform/bench_switch.h"  // (this fork) the performance test
@@ -897,8 +898,7 @@ bool capturing() { return R.frame + 1 == g_captureFrame; }
 bool dynamic_res_requested() {
     static const bool on = [] {
         // (scbl-nx) on unless WWHD_DYNAMIC_RES=0 (with FSR 1 for its upscale, both the defaults since 2026-12-01)
-        const char* e = getenv("WWHD_DYNAMIC_RES");
-        return !(e && *e && atof(e) <= 0.0);
+        return yexpwords::dynres_on(getenv("WWHD_DYNAMIC_RES"));  // (base/p6: default 0.6 in the Yoshi build)
     }();
     return on;
 }
@@ -937,11 +937,10 @@ struct DynamicRes {
     void setup() {
         ready = true;
         hi = res_scale();
-        const char* e = getenv("WWHD_DYNAMIC_RES");
         on = dynamic_res_requested();
         // (scbl-nx) a value below 1 is the lowest scale; 1 means "on" (the README's 0 / 1): before, 1 made the range
-        // 1.00 to 1.00 and the resolution never changed, 2026-12-01
-        if (e && atof(e) > 0 && atof(e) < 1.0) lo = std::clamp(float(atof(e)), 0.5f, 1.0f);
+        // 1.00 to 1.00 and the resolution never changed, 2026-12-01 (base/p6: the rule in yexp_word_defaults.h)
+        lo = yexpwords::dynres_lo(getenv("WWHD_DYNAMIC_RES"));
         loAsked = lo;
         lo = std::min(lo, hi);
         scale = hi;

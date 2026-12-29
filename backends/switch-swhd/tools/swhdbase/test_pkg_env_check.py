@@ -98,6 +98,49 @@ class EnvCheckTest(unittest.TestCase):
             f.write("strict_mul=vs\nso_aot_kernels=x\n")
         self.assertIsNone(c.package_aot_kernels(self.pkg))
 
+    def test_p6_defaults_match_header(self):
+        import re
+        with open(os.path.join(HERE, "..", "..", "runtime", "src", "yexp", "yexp_word_defaults.h")) as f:
+            h = f.read()
+        table = h[h.index("kYoshiP6[]"):]
+        table = table[:table.index("};")]
+        self.assertEqual(re.findall(r'\{"(\w+)", "([^"]*)"\}', table), c.P6_DEFAULTS)
+
+    def test_p6_unset_aot_counts_as_on(self):
+        base = {"YEXP_REMOTE_FRESH": "1", "YEXP_STRICT_MUL": "vs"}
+        d = dict(c.P6_DEFAULTS)
+        p = c.env_problems(base, "vs", 0, d)
+        self.assertEqual(len(p), 1)
+        self.assertIn("built-in default", p[0])
+        self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT="0"), "vs", 0, d), [])
+        self.assertEqual(c.env_problems(base, "vs", 38, d), [])
+        self.assertEqual(c.env_problems(base, "vs", 0, {}), [])  # older package: unset = off
+
+    def test_p6_package_meta_and_info(self):
+        with open(os.path.join(self.pkg, "PACKAGE.txt"), "w") as f:
+            f.write("package p (x)\nso_aot_kernels=38\nword_defaults=p6\n")
+        self.assertEqual(c.package_defaults(self.pkg), dict(c.P6_DEFAULTS))
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=38\nword_defaults=p6\n")
+        plain = self.write("plain.txt", "YEXP_STRICT_MUL=vs\nYEXP_REMOTE_FRESH=1\nYEXP_TEX_FIRST_N=256\n")
+        off = self.write("off.txt", "YEXP_STRICT_MUL=vs\nYEXP_REMOTE_FRESH=1\nWWHD_DYNAMIC_RES=0\nYEXP_RDV_FAST=0\n")
+        rc, out = self.run_cli(plain, off)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("plain.txt: info: built-in defaults changed by the env: none (plain)", out)
+        self.assertIn("off.txt: info: built-in defaults changed by the env: YEXP_RDV_FAST=0 (default 1), "
+                      "WWHD_DYNAMIC_RES=0 (default 0.6)", out)
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=0\nword_defaults=p6\n")
+        rc, out = self.run_cli(plain)
+        self.assertEqual(rc, 1, out)
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=38\n")
+        with open(os.path.join(self.pkg, "PACKAGE.txt"), "w") as f:
+            f.write("package p (x)\nso_aot_kernels=38\n")
+        self.assertEqual(c.package_defaults(self.pkg), {})
+        rc, out = self.run_cli(plain)
+        self.assertNotIn("info:", out)
+
     def test_cli_usage(self):
         r = subprocess.run([sys.executable, os.path.join(HERE, "pkg_env_check.py")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)

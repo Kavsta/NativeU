@@ -42,6 +42,7 @@
 #include "state_metadata_validation.h"
 #include "scheduler_tick.h"
 #include "rendezvous.h"
+#include "yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "render_prof.h"
 #include "hle/os_time.h"
 #include "fixed_seed.h"
@@ -2081,8 +2082,7 @@ struct RdvFastWords {
 const RdvFastWords& rdv_fast_words() {
     static const RdvFastWords w = [] {
         RdvFastWords v;
-        const char* e = getenv("YEXP_RDV_FAST");
-        v.on = e && e[0] == '1' && e[1] == 0;
+        v.on = yexpwords::exact_one(getenv("YEXP_RDV_FAST"));  // (base/p6: default 1 in the Yoshi build)
         if (const char* s = getenv("YEXP_RDV_SPIN_US"); s && *s) {
             const long us = strtol(s, nullptr, 10);
             v.spin_ns = us <= 0 ? 0 : uint64_t(std::min<long>(us, 2000)) * 1000;

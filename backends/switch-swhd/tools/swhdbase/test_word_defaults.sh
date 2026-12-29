@@ -1,0 +1,56 @@
+#!/bin/bash
+# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# (base/p6) licence TBD by USER. Host test of package 6's built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
+# through the readers the build uses, plus its mutation check with --mutate (each mutant edits a temporary copy of the
+# header; the test must fail for every one). ASan + UBSan, synthetic env, no game data.
+#   tools/swhdbase/test_word_defaults.sh [--mutate]
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+R=$root/runtime/src
+src="$R/yexp/yexp_word_defaults.h"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/wdef.XXXXXX"); trap 'rm -rf "$tmp"' EXIT
+# the stream-out parser (yexp_so::parse_aot) is compiled once; the test file is rebuilt per mutant
+${CXX:-clang++} -std=c++20 -O1 -g -w -ffp-contract=off -fsanitize=address,undefined -I"$R/yexp" -c \
+  "$R/yexp/yexp_so_cpu.cpp" -o "$tmp/so_cpu.o"
+${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_split.cpp" -o "$tmp/so_split.o"
+${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_reuse.cpp" -o "$tmp/so_reuse.o"
+${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_aot_stub.cpp" -o "$tmp/so_stub.o"
+build() {  # $1 dir with yexp_word_defaults.h (searched first), $2 output
+  ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1" -I"$R/yexp" -I"$R/gfx/deko" \
+    -I"$R/platform" "$here/test_word_defaults.cpp" "$tmp/so_cpu.o" "$tmp/so_split.o" "$tmp/so_reuse.o" "$tmp/so_stub.o" -o "$2"
+}
+build "$R/yexp" "$tmp/t"; "$tmp/t"
+[ "${1:-}" = --mutate ] || exit 0
+killed=0; total=0
+while IFS='|' read -r name old new; do
+  [ -z "$name" ] && continue
+  total=$((total + 1)); mkdir -p "$tmp/m"
+  python3 -c 'import sys; s=open(sys.argv[1]).read(); assert s.count(sys.argv[2])==1, "STALE"; open(sys.argv[3],"w").write(s.replace(sys.argv[2], sys.argv[4]))' "$src" "$old" "$tmp/m/yexp_word_defaults.h" "$new" || { echo "STALE $name"; continue; }
+  if build "$tmp/m" "$tmp/mt" 2>/dev/null && "$tmp/mt" >/dev/null 2>&1; then echo "SURVIVED $name"; else killed=$((killed + 1)); fi
+done <<'M'
+rdv off|{"YEXP_RDV_FAST", "1"},|{"YEXP_RDV_FAST", "0"},
+mp row gone|    {"YEXP_MP_QUIET", "1"},            // MP task queues notify only waiters, after the unlock|
+aot verify|{"YEXP_SO_AOT", "1"},|{"YEXP_SO_AOT", "2"},
+dynres floor 0.75|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "1"},
+dynres off|{"WWHD_DYNAMIC_RES", "0.6"},|{"WWHD_DYNAMIC_RES", "0"},
+steady row gone|    {"YEXP_DYNRES_STEADY", "1"},       // the steady controller (dynres_steady.h)|
+core3 yes|{"YEXP_CORE3", "1"},|{"YEXP_CORE3", "yes"},
+async copy off|{"WWHD_DK_ASYNC_COPY", "1"},|{"WWHD_DK_ASYNC_COPY", "0"},
+async core 2|{"WWHD_DK_ASYNC_COPY_CORE", "3"},|{"WWHD_DK_ASYNC_COPY_CORE", "2"},
+tex 128|{"YEXP_TEX_FIRST_N", "256"},|{"YEXP_TEX_FIRST_N", "128"},
+reuse added|    {"YEXP_TEX_FIRST_N", "256"},|    {"YEXP_TEX_FIRST_N", "256"}, {"YEXP_SO_REUSE", "1"},
+apply overwrites|        if (!get(table[i].key)) {|        if (true) {|
+apply never sets|            set(table[i].key, table[i].value);|            (void)set;
+apply not counted|            k++;|            (void)0;
+exact one any 1x|inline bool exact_one(const char* e) { return e && e[0] == '1' && e[1] == 0; }|inline bool exact_one(const char* e) { return e && e[0] == '1'; }
+dynres on at 0|return !(e && *e && atof(e) <= 0.0);|return !(e && *e && atof(e) < 0.0);
+dynres lo takes 1|return v > 0 && v < 1.0 ? std::clamp|return v > 0 && v <= 1.0 ? std::clamp
+dynres lo clamp 0.4|std::clamp(float(v), 0.5f, 1.0f)|std::clamp(float(v), 0.4f, 1.0f)
+async fallback ignored|return e && *e ? atoi(e) != 0 : fallback;|return e && *e ? atoi(e) != 0 : false;
+async value ignored|return e && *e ? atoi(e) != 0 : fallback;|return e && *e ? true : fallback;
+async core no clamp|std::clamp(atoi(e), 0, coreAllowed ? 3 : 2)|std::clamp(atoi(e), 0, 3)
+async core unset 3|: core3InUse ? 3 : 0;|: 3;
+async core empty as value|return e && *e ? std::clamp|return e ? std::clamp
+M
+echo "$killed of $total mutations killed"; [ $killed = $total ]

@@ -6,6 +6,7 @@
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_VTX_PERSIST
 #include "render_prof.h"
 #include "../../platform/cores_switch.h"
+#include "../../yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "../../yexp/yexp_guest_guard.h"  // (pmcs-hwfix) YEXP_GUARD_UPLOAD
 
 #include <algorithm>
@@ -353,11 +354,7 @@ FrameTable<UploadEntry> g_uploads;
 // in-boot A/B there (2026-11-10, handheld, stock clocks) gave outset_village +0.34 fps (+-0.16), lava, Windfall, Dragon
 // Roost and the lookout unchanged. On core 0 (hbmenu, or WWHD_CORE3=0) it gained nothing (the copy thread waits
 // behind the host service threads there): off. WWHD_DK_ASYNC_COPY=0/1 ([dev]) decides instead.
-std::atomic<bool> g_asyncCopy{[] {
-    const char* e = getenv("WWHD_DK_ASYNC_COPY");
-    if (e && *e) return atoi(e) != 0;
-    return cores::core3();
-}()};
+std::atomic<bool> g_asyncCopy{[] { return yexpwords::async_copy_on(getenv("WWHD_DK_ASYNC_COPY"), cores::core3()); }()};
 // how long the copy thread waits for the next job (spinning) before it sleeps; a wake-up costs the render thread a
 // kernel call, and a sleeping thread leaves the next copies to the render thread's finish (WWHD_DK_ASYNC_COPY_SPIN_US,
 // the debug server's "asynccopyspin"). 300 us (2026-11-10, outset_village, against 3 us): wake-ups 188 -> 113 a
@@ -429,8 +426,8 @@ void copy_thread_main(void*) {
 bool copy_thread_start() {
     static Thread thread;
     leventInit(&g_copyEvent, false, true);
-    const char* e = getenv("WWHD_DK_ASYNC_COPY_CORE");  // (a test: another core)
-    const int core = e && *e ? std::clamp(atoi(e), 0, cores::allowed() ? 3 : 2) : cores::core3() ? 3 : 0;
+    // (a test: another core; base/p6: default 3 in the Yoshi build)
+    const int core = yexpwords::async_copy_core(getenv("WWHD_DK_ASYNC_COPY_CORE"), cores::allowed(), cores::core3());
     // 0x2C, as the render thread (which waits for it at a finish); it runs while the render thread copies
     const Result rc = threadCreate(&thread, copy_thread_main, nullptr, nullptr, 0x4000, 0x2C, core);
     if (R_FAILED(rc) || R_FAILED(threadStart(&thread))) {
