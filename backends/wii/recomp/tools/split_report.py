@@ -13,6 +13,13 @@ For an earlier part A and a later part B, each byte falls in one class:
 - output: both wrote it, and B never read A's. Each needs its own copy, and B's is the one to keep.
 - anti: A read it from outside and B wrote it. A needs a copy from before B, or B's writes kept aside.
 
+Those classes take A as wholly before B. Parts often take turns instead, so the report also follows time: "a->b" and
+"b->a" are the words one side read with a value only the other could have given it.
+
+Not in here: what a native function did to memory (its call is an event), parts of different pictures, and an interrupt
+handler against a part (its slices are in the record, marked). After a guest longjmp, marks stay open until the frame that
+set it returns.
+
 Usage: split_report.py <record> --a func:<hex> --b func:<hex> [--map <ranges file>] [--top N]
        split_report.py <record> --tree
 A ranges file has lines "<start hex> <end hex> <name>", the first match naming an address.
@@ -38,7 +45,7 @@ class Slice:
 
 def read_record(path, memory=None):
     """Every slice, in time order. memory, if given, gets {(start, picture): bytes}."""
-    slices = []
+    slices, ended = [], False
     with open(path, "rb") as record:
         while True:
             header = record.read(12)
@@ -65,9 +72,12 @@ def read_record(path, memory=None):
                 if memory is not None:
                     memory[(start, picture)] = data
             elif kind == END:
+                ended = True
                 break
             else:
                 sys.exit(f"stop: {path} has a record of kind {kind}")
+    if not ended:
+        sys.exit(f"stop: {path} has no end, so its last picture is short")
     return slices
 
 
@@ -130,6 +140,36 @@ def conflicts(a, b):
                                           ("anti", a_exposed & b_written, a_reader, b_writer)):
             if mask:
                 found.append((name, address, mask, first, second))
+    return found
+
+
+def flows_in_time(slices, side):
+    """[(from side, address, byte mask, writer's address, reader's address)] for parts that take turns.
+
+    side(slice) is 0, 1 or None. Each side is taken to see memory as it was before both, plus its own writes and what
+    already flowed to it.
+    """
+    first, views, writers, found = {}, ({}, {}), {}, []
+    for one in slices:
+        here = side(one)
+        if here is None:
+            continue
+        view = views[here]
+        for address, exposed, _, written, before, after, reader, writer in one.words:
+            first.setdefault(address, before)
+            wrong = exposed & differing_bytes(view.get(address, first[address]), before)
+            if wrong:
+                found.append((1 - here, address, wrong, writers.get((address, 1 - here), 0), reader))
+            seen = view.get(address, first[address])
+            for lane in range(4):
+                bits = 0xff << (24 - 8 * lane)
+                if written >> lane & 1:
+                    seen = seen & ~bits | after & bits
+                elif exposed >> lane & 1:
+                    seen = seen & ~bits | before & bits
+            view[address] = seen
+            if written:
+                writers[(address, here)] = writer
     return found
 
 
@@ -203,6 +243,15 @@ def main():
             print(f"  {key[0]:9} {key[1]:24} {count} bytes")
             for (first, second), words in sites[key].most_common(arguments.top):
                 print(f"            {words:6} words, {first:08x} then {second:08x}")
+        both = sum(one.under(*arguments.a) and one.under(*arguments.b) for one in here)
+        if both:
+            print(f"  {both} slices are under both marks, and count as a's below")
+        turns = Counter()
+        for source, address, _, writer, reader in flows_in_time(
+                here, lambda one: 0 if one.under(*arguments.a) else 1 if one.under(*arguments.b) else None):
+            turns[("a->b" if source == 0 else "b->a", class_of(address, ranges, a, b), writer, reader)] += 1
+        for (way, name, writer, reader), words in turns.most_common(arguments.top):
+            print(f"  in time   {way} {name:19} {words} words, {writer:08x} then {reader:08x}")
         for label, part in (("a", a), ("b", b)):
             for (kind, pc, address), count in part.events.most_common(arguments.top):
                 print(f"  {label}: {EVENT_NAMES[kind]} at {pc:08x}, {address:08x}: {count}")

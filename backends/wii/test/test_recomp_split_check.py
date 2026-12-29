@@ -21,10 +21,11 @@ FLAGS = ["-w", "-O1", "-fwrapv", "-fno-strict-aliasing", "-DWII_RECOMP_SPLIT_CHE
 DATA = 0x00180000
 A, B, HANDLER = 0x80100200, 0x80100300, 0x80100600
 # test_split_check.c's words, and what each is between the two functions.
-FLOW, ANTI, OUTPUT, RESTORED, BYTES, SCRATCH, BOTH_READ, HANDLED, SAME = 0, 4, 8, 12, 20, 24, 28, 40, 48
+FLOW, ANTI, OUTPUT, RESTORED, BYTES, SCRATCH, BOTH_READ, HANDLED, SAME, MOVED = 0, 4, 8, 12, 20, 24, 28, 40, 48, 256
 EXPECTED = {("flow", DATA + FLOW, 15), ("anti", DATA + ANTI, 15), ("output", DATA + OUTPUT, 15), ("restored", DATA + RESTORED, 15),
-            ("output", DATA + SCRATCH, 15), ("restored", DATA + SAME, 15)}
+            ("output", DATA + SCRATCH, 15), ("restored", DATA + SAME, 15), ("flow", DATA + MOVED, 15)}
 MUTANTS = {
+    "locked cache transfers not logged": ("if (spr == SPR_DMA_LOW) note_transfer(pc, cpu.r[d_of(word)]);", ""),
     "reads not logged": ("word->exposed |= exposed;", ""),
     "a part's own writes don't hide its reads": ("mask & (uint8_t)~word->written", "mask"),
     "writes not logged": ("word->written |= mask;", ""),
@@ -79,9 +80,9 @@ class SplitCheck(unittest.TestCase):
                 return "the handler's write in a part"
             if a.words[DATA + BOTH_READ][:3] != [15, 15, 0]:
                 return "a read"
-            if [key[0] for key in a.events] != [3] or [key[0] for key in b.events] != [1]:
+            if [key[0] for key in a.events] != [7, 7, 3] or [key[0] for key in b.events] != [1]:
                 return "events"
-            if (a.instructions, b.instructions) != (33, 25):
+            if (a.instructions, b.instructions) != (42, 26):
                 return f"instructions {a.instructions} {b.instructions}"
         handled = [one for one in slices if one.is_interrupt]
         if len(handled) != 1 or [row[0] for row in handled[0].words] != [DATA + HANDLED]:
@@ -113,10 +114,37 @@ class SplitCheck(unittest.TestCase):
         self.assertIsNotNone(self.run_program())
         report = [sys.executable, str(TOOLS / "split_report.py"), str(self.record)]
         text = subprocess.run([*report, "--a", "func:80100200", "--b", "func:80100300"], check=True, capture_output=True, text=True).stdout
-        self.assertEqual(text.count("  flow      MEM1                     4 bytes"), 2, text)
-        self.assertIn("b: register read at 80100340, cc002000: 1", re.sub(" +", " ", text))
+        self.assertEqual(text.count("  flow      MEM1                     8 bytes"), 2, text)
+        self.assertEqual(text.count("a->b MEM1"), 4, text)
+        self.assertNotIn("b->a", text)
+        self.assertIn("b: register read at 80100344, cc002000: 1", re.sub(" +", " ", text))
         tree = subprocess.run([*report, "--tree"], check=True, capture_output=True, text=True).stdout
-        self.assertIn("func 80100200 -> 80100200: 1.0 times, 33 instructions a picture", tree)
+        self.assertIn("func 80100200 -> 80100200: 1.0 times, 42 instructions a picture", tree)
+
+    def slice(self, side, *words):
+        one = split_report.Slice()
+        one.marks, one.words = [("func", side, 0, 0, 0)], [(*word, 0x1000 + side, 0x2000 + side) for word in words]
+        return one
+
+    def in_time(self, *slices):
+        return split_report.flows_in_time(slices, lambda one: one.marks[0][1])
+
+    def test_parts_that_take_turns(self):
+        writes = lambda side, before, after: self.slice(side, (0x40, 0, 0, 15, before * 0x01010101, after * 0x01010101))
+        reads = lambda side, value: self.slice(side, (0x40, 15, 15, 0, value * 0x01010101, value * 0x01010101))
+        # The second side writes between the first side's own write and read: hidden when each is taken as one piece.
+        self.assertEqual(self.in_time(writes(0, 1, 2), writes(1, 2, 3), reads(0, 3)), [(1, 0x40, 15, 0x2001, 0x1000)])
+        self.assertEqual(self.in_time(writes(0, 1, 2), writes(1, 2, 3), writes(0, 3, 4), reads(0, 4)), [])
+        self.assertEqual(self.in_time(writes(0, 1, 2), writes(0, 2, 1), reads(1, 1)), [])  # Put back.
+        self.assertEqual(self.in_time(writes(0, 1, 2), reads(1, 2), reads(1, 2)), [(0, 0x40, 15, 0x2000, 0x1001)])
+        # Only the byte that changed, and only if it was the one read.
+        self.assertEqual(self.in_time(self.slice(0, (0x40, 0, 0, 8, 1, 2)), self.slice(1, (0x40, 1, 1, 0, 2, 2))), [])
+
+    def test_a_record_cut_short_is_refused(self):
+        self.assertIsNotNone(self.run_program())
+        self.record.write_bytes(self.record.read_bytes()[:-12])
+        with self.assertRaises(SystemExit):
+            split_report.read_record(self.record)
 
     def test_an_ordinary_build_has_none_of_it(self):
         built = self.folder / "plain.o"

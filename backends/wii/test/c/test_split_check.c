@@ -22,7 +22,8 @@ uint64_t guest_time_base(void) { return 0; }
 void guest_time_base_set(int high_half, uint32_t value) {}
 void decrementer_set(uint32_t value) {}
 uint32_t decrementer_get(void) { return 99; }
-void locked_cache_transfer(void) {}
+#define DMA_FROM 0x80180100u  // One line, to memory, out of the locked cache.
+void locked_cache_transfer(void) { for (uint32_t i = 0; i < 32; i += 4) wr32(DMA_FROM + i, 0x1000 + rd32(0x80180080u) + i); }
 void graphics_pipe_reset(void) {}
 void interrupts_turned_on(void) {}
 void system_call(uint32_t address) {}
@@ -57,6 +58,7 @@ enum { FLOW = 0, ANTI = 4, OUTPUT = 8, RESTORED = 12, OWN_A = 16, BYTES = 20, SC
 #define PSQ_ST(d, i, a) D(60, d, a, i)
 #define ADDI(d, a, i) D(14, d, a, i)
 #define LIS(d, i) D(15, d, 0, i)
+#define MTSPR(n, d) (0x7c0003a6u | (uint32_t)(d) << 21 | ((n) & 31u) << 16 | ((n) >> 5) << 11)
 #define MFLR(d) (0x7c0802a6u | (uint32_t)(d) << 21)
 #define MTLR(d) (0x7c0803a6u | (uint32_t)(d) << 21)
 #define BLR 0x4e800020u
@@ -82,6 +84,8 @@ static void write_program(void) {
       STW(6, OWN_A, 31), LWZ(9, OWN_A, 31),
       STB(6, BYTES, 31),                                                // B reads another byte of the word.
       STW(6, SCRATCH, 31), LWZ(9, BOTH_READ, 31),
+      LWZ(9, 0x80, 31), ADDI(9, 9, 1), STW(9, 0x80, 31),                // So the line below differs each picture.
+      LIS(9, 0x0018), ADDI(9, 9, 0x100), MTSPR(922u, 9), LIS(9, 0xe000), ADDI(9, 9, 6), MTSPR(923u, 9),
       LWZ(9, SAME, 31), STW(9, SAME, 31),                               // Written with the value it had.
       LIS(10, 0xcc01), STB(6, -0x8000, 10), STFS(1, -0x8000, 10), ADDI(10, 10, -0x8000), PSQ_ST(1, 0, 10));
   leaf_return = put_at + 4;
@@ -91,7 +95,7 @@ static void write_program(void) {
   PUT(PUSH, STW(5, 8, 1),
       LWZ(6, FLOW, 31), STW(6, ANTI, 31), STW(5, OUTPUT, 31), LWZ(7, RESTORED, 31), LBZ(7, BYTES + 3, 31),
       STW(5, SCRATCH, 31), LWZ(7, SCRATCH, 31),                         // Its own value, not A's.
-      LWZ(9, BOTH_READ, 31), LWZ(9, SAME, 31), STW(6, OWN_B, 31), STW(6, LOGIC_OUT, 31),
+      LWZ(9, BOTH_READ, 31), LWZ(9, SAME, 31), LWZ(9, 0x100, 31), STW(6, OWN_B, 31), STW(6, LOGIC_OUT, 31),
       LIS(10, 0xcc00), LWZ(9, 0x2000, 10),                              // A hardware register.
       LIS(10, 0xcc01), STB(5, -0x8000, 10), LWZ(0, 20, 1), ADDI(1, 1, 16), MTLR(0));
   branch(LEAF, 0);  // A tail call: LEAF's return is B's.

@@ -40,6 +40,8 @@
 #define EXCEPTION_DECREMENTER 8
 #define PIPE_START 0xcc008000u
 #define PIPE_BYTES 0x1000u
+#define SPR_DMA_HIGH 922
+#define SPR_DMA_LOW 923
 #define TICKS_A_SECOND 60750000ull
 
 enum { REC_SLICE = 1, REC_WORDS, REC_FUNCTIONS, REC_PIPE, REC_EVENTS, REC_MEMORY, REC_END };
@@ -297,6 +299,17 @@ static uint32_t stored_bytes(uint32_t word, uint8_t *to) {
   return bytes;
 }
 
+// The locked cache's transfers, which a store to a special register starts (hardware.c does them).
+static void note_transfer(uint32_t pc, uint32_t low) {
+  uint32_t high = cpu.spr[SPR_DMA_HIGH], lines = (high & 0x1f) << 2 | ((low >> 2) & 3), load = low & 0x10;
+  if (!(low & 2)) return;
+  uint32_t memory = (high & ~0x1fu) | 0x80000000u, cache = low & ~0x1fu, bytes = (lines ? lines : 128) * 32;
+  for (uint32_t i = 0; i < bytes; i += 32) {
+    note_access(pc, load ? memory + i : cache + i, 32, 0);
+    note_access(pc, load ? cache + i : memory + i, 32, 1);
+  }
+}
+
 static void note_instruction(uint32_t pc, uint32_t word) {
   SplitAccess access;
   int writes;
@@ -316,7 +329,10 @@ static void note_instruction(uint32_t pc, uint32_t word) {
   if (primary_of(word) == 31) {
     int extended = (word >> 1) & 0x3ff, spr = a_of(word) | b_of(word) << 5;
     if (extended == 146) event(cpu.r[d_of(word)] & 0x8000u ? EVENT_MSR_ON : EVENT_MSR_OFF, pc, 0, cpu.msr);
-    else if (extended == 467 && spr != 1 && spr != 8 && spr != 9) event(EVENT_SPR_WRITE, pc, (uint32_t)spr, cpu.r[d_of(word)]);
+    else if (extended == 467 && spr != 1 && spr != 8 && spr != 9) {
+      event(EVENT_SPR_WRITE, pc, (uint32_t)spr, cpu.r[d_of(word)]);
+      if (spr == SPR_DMA_LOW) note_transfer(pc, cpu.r[d_of(word)]);
+    }
     else if (extended == 371) event(EVENT_TIME_READ, pc, 0, 0);
   } else if (primary_of(word) == 63) {
     int extended = (word >> 1) & 0x3ff;
@@ -459,6 +475,7 @@ static void follow(Run *run, uint32_t pc) {
         int depth = run->depth;
         while (depth > 0 && run->frames[depth - 1].back != pc) depth--;
         if (depth > 0) leave_functions(run, depth - 1);
+        if (depth == 1 && pc == run->entry_link && picture == last_picture) return;
         continue;
       }
       pc = cpu.lr & ~3u;  // Not `next`: a context saved here returns twice, and only the guest's state is kept.
