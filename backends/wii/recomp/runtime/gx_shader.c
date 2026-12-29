@@ -8,6 +8,7 @@
 #include <string.h>
 
 #include "gx_backend.h"
+#include "gx_hash.h"
 
 enum { SHADER_TEXT_BYTES = 64 * 1024, FIRST_SLOTS = 256 };
 
@@ -48,10 +49,10 @@ void gx_text_add(ShaderText *text, const char *format, ...) {
   text->used += (size_t)wrote;
 }
 
+// WII_RECOMP_FAST_KEYS=1: eight bytes a step in four chains (gx_hash.c). Only where a key sits
+// in the table depends on it: finding one still compares every byte.
 static uint32_t hash_bytes(const uint8_t *bytes, uint32_t count) {
-  uint32_t hash = 2166136261u;
-  for (uint32_t i = 0; i < count; i++) hash = (hash ^ bytes[i]) * 16777619u;
-  return hash;
+  return gx_fast_key_hash() ? gx_hash_key_words(bytes, count) : gx_hash_key_bytes(bytes, count);
 }
 
 static uint32_t find_slot(const Cache *cache, const void *key) {

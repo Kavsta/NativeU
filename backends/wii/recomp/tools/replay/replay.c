@@ -33,8 +33,11 @@ static void picture_sink(void (*sink)(const uint8_t *, int, int)) {
 #endif
 }
 
+extern const GxBackend gx_backend_null;  // null_backend.c: no GPU, for timing the graphics files' own work.
+
 static void choose_backend(void) {
   const char *wanted = getenv("WII_RECOMP_RENDERER");
+  if (wanted && !strcmp(wanted, "null")) { gx_backend = &gx_backend_null; return; }
 #ifdef GX_WITH_METAL
   if (wanted && !strcmp(wanted, "metal")) { gx_backend = &gx_backend_metal; return; }
 #endif

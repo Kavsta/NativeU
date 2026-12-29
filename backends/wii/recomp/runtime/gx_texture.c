@@ -4,6 +4,7 @@
 
 #include "cpu.h"
 #include "gx.h"
+#include "gx_hash.h"
 #include "memory_watch.h"
 
 enum {
@@ -179,10 +180,9 @@ static uint32_t stored_levels(int map, uint32_t width, uint32_t height) {
   return levels;
 }
 
+// WII_RECOMP_FAST_HASH=1: eight bytes at each sampled place, in four chains (gx_hash.c).
 static uint64_t hash_bytes(const uint8_t *data, uint32_t bytes) {
-  uint64_t value = 1469598103934665603ull;
-  for (uint32_t i = 0; i < bytes; i += 1 + bytes / 4096) value = (value ^ data[i]) * 1099511628211ull;
-  return value;
+  return gx_fast_texture_hash() ? gx_hash_sampled_words(data, bytes) : gx_hash_sampled_bytes(data, bytes);
 }
 
 // Unwritten memory hashes as it did before, so only a written range is read again.

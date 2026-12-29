@@ -378,6 +378,30 @@ class Replay(unittest.TestCase):
         out, result = self.play(state, [(load_over_slot_2 + commands, sorted(updates, key=lambda update: update[0]))])
         self.assertEqual(self.pixel(Image.open(out / "frame-0000.png"), 150, 150), expected, result.stderr)
 
+    def test_a_texture_byte_rewritten_shows_unwatched_with_either_hash(self):
+        """As on the Switch (no watch): each frame hashes the texture again, with the one-byte or the
+        eight-byte hash (WII_RECOMP_FAST_HASH). The byte is the last, the bottom row's last two texels."""
+        state, ((commands, updates),), first = palette_recording()
+        red, green, blue = 5, 60, 20
+        state[4][(3 << 9) + 4:(3 << 9) + 6] = struct.pack(">H", (red << 11) | (green << 5) | blue)  # Color 2 of the slot.
+        second = (red * 255 // 31, green * 255 // 63, blue * 255 // 31)
+        frames = [(commands, updates), (commands, [(0, 0x00200000 + 31, bytes([0x22]))])]
+        for settings in ({}, {"WII_RECOMP_FAST_HASH": "1", "WII_RECOMP_FAST_KEYS": "1"}):
+            out, result = self.play(state, frames, WII_RECOMP_NO_WATCH="1", **settings)
+            before, after = Image.open(out / "frame-0000.png"), Image.open(out / "frame-0001.png")
+            self.assertEqual(self.pixel(before, 240, 240), first, settings)
+            self.assertEqual(self.pixel(after, 240, 240), second, (settings, result.stderr))
+            self.assertEqual(self.pixel(after, 60, 60), first, settings)
+
+    def test_null_renderer_times_without_a_picture(self):
+        recording = self.folder / "scene.dff"
+        write_dff(recording, base_state(), [triangle_frame(), updates_frame(), triangle_frame(GREEN)])
+        result = subprocess.run([str(program()), str(recording), str(self.folder / "frames"), "--repeat", "3"], capture_output=True, text=True,
+                                timeout=120, env={**os.environ, "WII_RECOMP_RENDERER": "null"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("timed 4 frames", result.stdout)
+        self.assertIn("saved 0 of 3 frames", result.stdout)
+
     def test_repeats_exactly(self):
         out_a, _ = self.play(base_state(), [triangle_frame(), updates_frame()])
         renamed = self.folder / "again"

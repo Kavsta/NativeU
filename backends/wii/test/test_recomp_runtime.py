@@ -52,6 +52,21 @@ class Runtime(unittest.TestCase):
     def test_planned_vertex_decoding_matches_the_general(self):
         self.build_and_run([HERE / "c/test_vertex_decode.c"])
 
+    def test_graphics_hashes(self):
+        """gx_hash.c: the eight-byte texture hash sees all the one-byte one sees and reads nothing past the end."""
+        self.build_and_run([HERE / "c/test_gx_hash.c", RUNTIME / "gx_hash.c"], flags=["-fsanitize=address,undefined", "-fno-sanitize-recover=all"])
+
+    def test_graphics_hash_words(self):
+        program = self.compile([HERE / "c/test_gx_hash.c", RUNTIME / "gx_hash.c"])
+        for texture, keys, want in ((None, None, "0 0"), ("1", None, "1 0"), (None, "1", "0 1"), ("1", "1", "1 1"), ("0", "0", "0 0"), ("yes", "", "0 0")):
+            env = {k: v for k, v in os.environ.items() if k not in ("WII_RECOMP_FAST_HASH", "WII_RECOMP_FAST_KEYS")}
+            if texture is not None:
+                env["WII_RECOMP_FAST_HASH"] = texture
+            if keys is not None:
+                env["WII_RECOMP_FAST_KEYS"] = keys
+            result = subprocess.run([str(program), "words"], capture_output=True, text=True, timeout=20, env=env)
+            self.assertEqual(result.stdout.strip(), want, (texture, keys))
+
     def test_guest_memory_window(self):
         self.build_and_run([HERE / "c/test_guest_memory.c", RUNTIME / "guest_memory.c", RUNTIME / "memory_watch.c"])
 
