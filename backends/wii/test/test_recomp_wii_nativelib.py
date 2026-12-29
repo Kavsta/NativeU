@@ -8,6 +8,8 @@
 - A mutation of a body (runtime/swhd/wii_nativelib.h) fails the C test.
 - GX rows: spans, callees and params past the function (state / in / near / self), hardware addresses kept in the shape,
   the batches' words; the check tool's pipe capture finds a deliberately wrong body on a made-up function.
+- Batch mem1 (memory, strings, the delay): what its rows match and what they do not; the bodies on the runtime's own
+  watched, held and guard pages (test_wii_nativelib_watch.c).
 Everything is synthetic: made-up instruction words, no game code. The equivalence against a game's own translated
 functions is recomp/tools/check_wii_nativelib.py (it needs a game's generated code, which stays local).
 """
@@ -369,6 +371,81 @@ class Batches(unittest.TestCase):
         self.assertLess(names, size)
 
 
+class MemoryRows(unittest.TestCase):
+    """the rows of batch mem1 as they are defined, their shapes swapped for made-up code of the same length"""
+    AT, FILL = 0x80010000, 0x80020000
+
+    def setUp(self):
+        self.rows = [r for r in nl.ROWS if r.batch == "mem1"]
+        self.saved = [(r, r.crc) for r in self.rows] + [(nl.PARTS["msl_fill_mem"], nl.PARTS["msl_fill_mem"].crc)]
+        self.exact = dict(nl.EXACT_WORDS)
+        self.words = {}
+        for k, r in enumerate(self.rows):
+            w = [0x38600000 | (100 * k + i) for i in range(r.words - 1)] + [BLR]  # li r3, a number
+            if r.name == "c_memset":
+                w[5] = bl(self.AT + 20, self.FILL)
+            self.words[r.name] = w
+            r.crc = nl.shape(w, self.AT)[1]
+        self.fill = [ADD] * 44 + [BLR]
+        nl.PARTS["msl_fill_mem"].crc = nl.shape(self.fill, self.FILL)[1]
+        nl.EXACT_WORDS["c_strlen"] = {nl.raw_crc(self.words["c_strlen"])}
+        nl.configure(frozenset({"mem1"}), {})
+
+    def tearDown(self):
+        for r, crc in self.saved:
+            r.crc = crc
+        nl.EXACT_WORDS.clear(); nl.EXACT_WORDS.update(self.exact)
+        nl.configure(False, {})
+
+    def place(self, words, fill=None):
+        mem = {self.AT + 4 * k: w for k, w in enumerate(words)}
+        mem.update({self.FILL + 4 * k: w for k, w in enumerate(fill or self.fill)})
+
+        def at(addr, n):
+            out = [mem.get(addr + 4 * k) for k in range(n)]
+            return None if None in out else out
+        return nl.transform(text_of(self.AT, words), at)
+
+    def test_each_row_is_placed(self):
+        self.assertEqual([r.name for r in self.rows],
+                         ["c_memmove", "c_memset", "c_strcmp", "c_strncmp", "c_strlen", "axfx_delay_kernel"])
+        for r in self.rows:
+            new = self.place(self.words[r.name])
+            self.assertIsNotNone(new, r.name)
+            self.assertIn("if (__builtin_expect(!nl_%s(c), 0)) { NL_FALLBACK(%d); s_%08X_game(c); return; }"
+                          % (r.name, nl.ROW_ID[r.name], self.AT), new)
+
+    def test_near_misses_stay(self):
+        for r in self.rows:
+            w = self.words[r.name]
+            for k in (0, len(w) // 2 + 1, len(w) - 1):
+                self.assertIsNone(self.place(w[:k] + [w[k] ^ 1] + w[k + 1:]), "%s word %d" % (r.name, k))
+            self.assertIsNone(self.place(w[:-1]), r.name)
+            self.assertIsNone(self.place(w + [BLR]), r.name)
+
+    def test_memset_needs_its_fill(self):
+        w = self.words["c_memset"]
+        self.assertIsNone(self.place(w, [ADD ^ 0x800] + self.fill[1:]))
+        self.assertIsNone(self.place(w[:5] + [w[5] & ~1] + w[6:]))  # a jump, not a call
+        self.assertIsNone(nl.transform(text_of(self.AT, w)))  # no reader: the callee cannot be checked
+
+    def test_an_unnamed_call_is_no_match(self):
+        r = nl.BY_NAME["c_strcmp"]
+        w = list(self.words["c_strcmp"])
+        w[9] = bl(self.AT + 36, self.FILL)
+        r.crc = nl.shape(w, self.AT)[1]
+        self.assertIsNone(self.place(w))
+
+    def test_the_short_row_needs_its_exact_words(self):
+        nl.EXACT_WORDS["c_strlen"] = {0}
+        self.assertIsNone(self.place(self.words["c_strlen"]))
+
+    def test_off_with_the_batch_off(self):
+        nl.configure(True, {})
+        for r in self.rows:
+            self.assertIsNone(self.place(self.words[r.name]), r.name)
+
+
 class PipeCapture(unittest.TestCase):
     """the check tool on a made-up function that packs a register and sends it: r3 into the state's word 0x10"""
     AT = 0x80010000
@@ -527,6 +604,15 @@ class Runtime(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertIn("all passed", r.stdout)
 
+    def test_memory_rows_on_watched_pages(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "t"
+            subprocess.run(["clang", str(HERE / "c/test_wii_nativelib_watch.c"), str(RUNTIME / "guest_memory.c"),
+                            str(RUNTIME / "memory_watch.c"), *FLAGS, f"-I{RUNTIME}", "-lm", "-o", str(out)],
+                           check=True, capture_output=True, text=True)
+            r = subprocess.run([str(out)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
+
     def test_a_broken_body_fails(self):
         text = (RUNTIME / "swhd/wii_nativelib.h").read_text()
         for old, new in [("if (ei[k] >= elen || ci[k] >= clen[k] || li[k] >= llen[k]) return 0;",
@@ -535,6 +621,10 @@ class Runtime(unittest.TestCase):
                          ("if (i == 16) { c->f[2] = single_to_double(w0); c->p[2] = single_to_double(w1); }", ""),
                          ("v0 = to_single(f9_0 * f0_1 + f13_0);", "v0 = to_single(f9_0 * f0_0 + f13_0);"),
                          ("(bytes + 3) >> 2", "bytes >> 2"),
+                         ("nl_ram_left(d) < n || ", ""),
+                         ("if (i >= left) return -1;", ""),
+                         ("n > 32 ? 16 : 0;  /* 33", "0;  /* 33"),
+                         ("fresh * x[k]", "old * x[k]"),
                          ("wii_pipe_put8(8); wii_pipe_put8(reg);", "wii_pipe_put8(reg); wii_pipe_put8(8);")]:
             self.assertIn(old, text)
             with tempfile.TemporaryDirectory() as d:

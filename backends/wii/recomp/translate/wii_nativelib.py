@@ -180,6 +180,27 @@ ROWS += [
     _gx("gx5", "gx_set_tev_color", 24, 0x18738A54, note="GXSetTevColor"),
     _gx("gx5", "gx_clear_vtx_desc", 13, 0x605860B6, note="GXClearVtxDesc"),
 ]
+
+
+def _plain(batch, name, words, crc, note="", **kw):
+    """a row whose body needs nothing but the registers: nl_<name>(c)"""
+    return Row(name, words, crc, batch=batch, note=note, body="""\
+    if (__builtin_expect(!nl_%s(c), 0)) { NL_FALLBACK(%%(id)s); %%(game)s(c); return; }
+""" % name, **kw)
+
+
+# The compiler's C library and the AX delay effect. The bodies take only ranges whole inside MEM1 or MEM2 and of 64 KiB
+# at most (NL_MEM_MAX: the game's loops look for interrupts at every turn, a body at its entry), and give back the
+# registers the translation writes back.
+ROWS += [
+    # -- batch mem1
+    _plain("mem1", "c_memmove", 167, 0x94E46D23, note="MSL memcpy / memmove (one function, picks its direction)"),
+    _plain("mem1", "c_memset", 12, 0x7D2AFF0C, calls={5: "msl_fill_mem"}, note="MSL memset with __fill_mem"),
+    _plain("mem1", "c_strcmp", 71, 0x14ACDF38, note="MSL strcmp"),
+    _plain("mem1", "c_strncmp", 16, 0xE0CE1644, note="MSL strncmp"),
+    _plain("mem1", "c_strlen", 7, 0xDC373D17, note="MSL strlen"),  # short: tied to its exact words, which hold no address
+    _plain("mem1", "axfx_delay_kernel", 158, 0x1E7CAF34, note="RVL SDK AXFX delay kernel (AX callback, 96 x 3)"),
+]
 # Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
 # too short for a shape.
 
@@ -213,7 +234,7 @@ BATCHES = tuple(sorted({r.batch for r in ROWS if r.batch}))
 BY_NAME = {r.name: r for r in ROWS}
 ROW_ID = {r.name: i for i, r in enumerate(ROWS)}
 # Rows shorter than MIN_WORDS are matched on their exact words too (EXACT_WORDS[name] = CRC of the raw words).
-EXACT_WORDS = {"ps_mtx_copy": {0x90AEAA44}}  # row name -> raw CRCs (one per variant)
+EXACT_WORDS = {"ps_mtx_copy": {0x90AEAA44}, "c_strlen": {0xDC373D17}}  # row name -> raw CRCs (one per variant)
 
 STATS = {"rows": {}, "shape_miss": 0}
 ENABLED = None  # set by configure(); None = not configured (off)

@@ -53,3 +53,12 @@ batch gx5 off
 8068B0B0 gx_set_tev_kalpha_sel
 8068AF30 gx_set_tev_color
 80686BB0 gx_clear_vtx_desc
+
+# mem1: the compiler's C library (memory and strings) and the AX delay effect
+batch mem1 off
+800043C4 c_memmove
+80004714 c_memset
+806948A8 c_strcmp
+806949C4 c_strncmp
+8068CA10 c_strlen
+80683A10 axfx_delay_kernel
