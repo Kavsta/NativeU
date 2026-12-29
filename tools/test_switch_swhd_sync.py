@@ -170,7 +170,17 @@ tools/swhdbase/pmcs-handheld/port_lighting.py tools/swhdbase/pmcs-handheld/route
 tools/swhdbase/pmcs-handheld/test_mac_to_dksh.py tools/swhdbase/pmcs-handheld/test_profiles.py
 tools/swhdbase/pmcs-handheld/verify_component.cpp tools/swhdbase/pmcs_lz_hooks.py tools/swhdbase/pmcs_movie_drain.py
 tools/swhdbase/pmcs_movie_hooks.py""".split()
-PMCS_MOVED = {"runtime/src/yexp/title_pmcs/dsp_block.h": "runtime/src/hle/dsp_block.h"}
+# shared1 moved dsp_block.h; shared2 (titles/<t>/ profiles) moved the Color Splash-only files to titles/pmcs/src and the
+# generic ones (H.264 decoder, recorder header) into the shared runtime
+PMCS_MOVED = {"runtime/src/yexp/title_pmcs/dsp_block.h": "runtime/src/hle/dsp_block.h",
+              "runtime/src/yexp/title_pmcs/pmcs_heaps.cpp": "titles/pmcs/src/pmcs_heaps.cpp",
+              "runtime/src/yexp/title_pmcs/lab_frames.cpp": "titles/pmcs/src/lab_frames.cpp",
+              "runtime/src/yexp/title_pmcs/movie_assets.h": "titles/pmcs/src/movie_assets.h",
+              "runtime/src/yexp/title_pmcs/pmcs_lz.h": "titles/pmcs/src/pmcs_lz.h",
+              "runtime/src/yexp/title_pmcs/lab_frames.h": "runtime/src/yexp/lab_frames.h",
+              "runtime/src/yexp/title_pmcs/h264_callback_slots.h": "runtime/src/hle/h264_callback_slots.h",
+              "runtime/src/yexp/title_pmcs/h264_ffmpeg.h": "runtime/src/hle/h264_ffmpeg.h",
+              "runtime/src/yexp/title_pmcs/pmcs_h264.cpp": "runtime/src/hle/h264dec.cpp"}
 BACKENDS = Path(__file__).resolve().parent.parent / "backends"
 
 
