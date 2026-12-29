@@ -88,13 +88,65 @@ static void store(Cache *cache, const void *key, unsigned object) {
 
 static unsigned find(const Cache *cache, const void *key) { return cache->slots ? cache->objects[find_slot(cache, key)] : 0; }
 
+// WII_RECOMP_SHADER_FALLBACK=1 (NX_WII_SHADER_FALLBACK on the Switch): a fragment shader the backend
+// doesn't have is stood in for by gx_tev_fallback_key's, instead of its draws being left out. Not the right
+// picture: something close in the right place. WII_RECOMP_SHADER_WITHHOLD=<n> (tests): every fragment
+// text whose hash divides by n counts as one the backend doesn't have, on any backend.
+unsigned gx_shader_fallbacks, gx_shader_fallbacks_none;
+static int fallback_on = -1;
+static uint32_t withhold;
+
+static void fallback_decide(void) {
+  const char *word = getenv("WII_RECOMP_SHADER_FALLBACK"), *nx_word = getenv("NX_WII_SHADER_FALLBACK"), *held = getenv("WII_RECOMP_SHADER_WITHHOLD");
+  if (!word) word = nx_word;
+  fallback_on = word && word[0] == '1';
+  withhold = held ? (uint32_t)strtoul(held, 0, 10) : 0;
+  if (fallback_on || withhold) fprintf(stderr, "shader: fallback %s, withhold %u\n", fallback_on ? "on" : "off", withhold);
+}
+
+static uint32_t text_hash(const char *text) {
+  uint32_t value = 2166136261u;
+  for (; *text; text++) value = (value ^ (uint8_t)*text) * 16777619u;
+  return value;
+}
+
+static int stage_missing(unsigned shader, const char *text, int may_withhold) {
+  if (may_withhold && withhold && text_hash(text) % withhold == 0) return 1;
+  return !shader || (gx_backend->stage_ok && !gx_backend->stage_ok(shader));
+}
+
 static unsigned fragment_shader(const FragmentKey *key) {
-  static char characters[SHADER_TEXT_BYTES];
+  static char characters[SHADER_TEXT_BYTES], stand_in[SHADER_TEXT_BYTES];
   unsigned shader = find(&fragment_shaders, key);
   if (shader) return shader;
+  if (fallback_on < 0) fallback_decide();
   ShaderText text = {characters, 0, sizeof characters};
   gx_tev_write_shader(&key->tev, key->bounding_box, &text);
   shader = gx_backend->stage_compile(GX_STAGE_FRAGMENT, characters);
+  if ((fallback_on || withhold) && stage_missing(shader, characters, 1)) {
+    TevKey reduced;
+    unsigned other = 0;
+    int have = fallback_on && gx_tev_fallback_key(&key->tev, &reduced);
+    if (have) {
+      ShaderText second = {stand_in, 0, sizeof stand_in};
+      gx_tev_write_shader(&reduced, key->bounding_box, &second);
+      other = gx_backend->stage_compile(GX_STAGE_FRAGMENT, stand_in);
+      if (stage_missing(other, stand_in, 0)) other = 0;
+    }
+    if (other) {
+      gx_shader_fallbacks++;
+      fprintf(stderr, "shader: fallback for fragment %08x (%d stages): one stage, %s%s%s\n", text_hash(characters), key->tev.stages,
+              reduced.stage[0].texture_on ? "texture" : "", reduced.stage[0].texture_on && reduced.stage[0].reads_raster ? " x " : "",
+              reduced.stage[0].reads_raster ? "colour" : "");
+      shader = other;
+    } else {
+      gx_shader_fallbacks_none++;
+      if (fallback_on) fprintf(stderr, "shader: no fallback for fragment %08x (%s): its draws are left out\n", text_hash(characters),
+                               have ? "the stand-in is missing too" : "no safe stand-in");
+      // A withheld stage on a backend that did build it: 0 is "no stage", which a backend with stage_ok leaves out.
+      if (gx_backend->stage_ok && gx_backend->stage_ok(shader)) shader = 0;
+    }
+  }
   store(&fragment_shaders, key, shader);
   return shader;
 }

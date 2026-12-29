@@ -90,7 +90,7 @@ int main(int argc, char **argv) {
   }
   static char characters[TEXT_BYTES];
   GxRecipe recipe;
-  unsigned recipes = 0, written = 0;
+  unsigned recipes = 0, written = 0, fallbacks = 0;
   while (fread(&recipe, sizeof recipe, 1, in) == 1) {
     recipes++;
     ShaderText text = {characters, 0, sizeof characters};
@@ -99,8 +99,18 @@ int main(int argc, char **argv) {
     text.used = 0;
     gx_tev_write_shader(&recipe.tev, 0, &text);
     if (write_text(argv[2], GX_STAGE_FRAGMENT, characters, &written)) return 1;
+    // The stand-in a console would use if it met this key without its shader (gx_tev_fallback_key): keys the
+    // pack doesn't have mostly differ from ones it has in their stages, which the stand-in doesn't keep.
+    TevKey reduced;
+    if (gx_tev_fallback_key(&recipe.tev, &reduced)) {
+      text.used = 0;
+      gx_tev_write_shader(&reduced, 0, &text);
+      unsigned before = written;
+      if (write_text(argv[2], GX_STAGE_FRAGMENT, characters, &written)) return 1;
+      fallbacks += written - before;
+    }
   }
   fclose(in);
-  printf("%u recipes, %u new texts in %s (scale %d/%d)\n", recipes, written, argv[2], gx_scale_numerator, gx_scale_denominator);
+  printf("%u recipes, %u new texts in %s (%u of them fallback stand-ins; scale %d/%d)\n", recipes, written, argv[2], fallbacks, gx_scale_numerator, gx_scale_denominator);
   return 0;
 }

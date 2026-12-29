@@ -660,6 +660,8 @@ static GxShader shader_link(GxStage vertex, GxStage fragment) {
   return ++program_count;
 }
 
+static int stage_ok(GxStage stage) { return stage && stage <= stage_count && stages[stage - 1].ok; }
+
 static void shader_use(GxShader shader) { program_wanted = shader; }
 
 static void constants_send(int index, const void *data, size_t bytes) {
@@ -1153,6 +1155,10 @@ static void log_now(void) {
              chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
              (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
              (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);
+  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none;  // gx_shader.c, NX_WII_SHADER_FALLBACK=1.
+  if (gx_shader_fallbacks || gx_shader_fallbacks_none) {
+    nx_wii_log("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in)", gx_shader_fallbacks, gx_shader_fallbacks_none);
+  }
 }
 
 static void present(const GxRectangle *from) {
@@ -1195,6 +1201,7 @@ const GxBackend gx_backend_deko = {
   .start = start,
   .stage_compile = stage_compile,
   .shader_link = shader_link,
+  .stage_ok = stage_ok,
   .shader_use = shader_use,
   .constants_send = constants_send,
   .render_state = render_state,

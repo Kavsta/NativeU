@@ -436,6 +436,51 @@ void gx_tev_reads(const TevKey *key, unsigned *maps, unsigned *coordinates, unsi
   if (key->no_coordinates) *coordinates = 0;  // The chip reads them all as 0.
 }
 
+int gx_tev_fallback_key(const TevKey *wanted, TevKey *out) {
+  enum { COLOR_ZERO = 15, ALPHA_ZERO = 7, SWAP_AS_IS = 0xe4 };
+  int map = -1, coordinate = -1, raster = -1;
+  for (int i = 0; i < wanted->stages && i < MAX_STAGES; i++) {
+    const TevStage *s = &wanted->stage[i];
+    // With no coordinates on, the text has none to sample with. (An indirect stage's texture is taken unwarped.)
+    if (map < 0 && s->texture_on && !wanted->no_coordinates) map = s->map, coordinate = s->coordinate;
+    if (raster < 0 && s->reads_raster && s->raster < RASTER_NONE) raster = s->raster;
+  }
+  if (map < 0 && raster < 0) return 0;
+  if (wanted->depth_mode != DEPTH_OFF && wanted->depth_mode != DEPTH_FROZEN) return 0;
+  *out = *wanted;
+  memset(out->stage, 0, sizeof out->stage);
+  memset(out->indirect_source, 0, sizeof out->indirect_source);
+  out->stages = 1;
+  out->wrap_output = 0;
+  out->bump_alpha = 0;
+  out->projected = map < 0 ? 0 : (uint8_t)(wanted->projected & (1u << coordinate));
+  out->biased_maps = map < 0 ? 0 : (uint8_t)(wanted->biased_maps & (1u << map));
+  out->diagonal_maps = map < 0 ? 0 : (uint8_t)(wanted->diagonal_maps & (1u << map));
+  TevStage *s = &out->stage[0];
+  // A stage gives d + (1 - c) * a + c * b: with a and d zero that is b * c.
+  for (int n = 0; n < 4; n++) s->color_in[n] = COLOR_ZERO, s->alpha_in[n] = ALPHA_ZERO;
+  if (map >= 0 && raster >= 0) {
+    s->color_in[1] = COLOR_TEXTURE, s->color_in[2] = COLOR_RASTER;
+    s->alpha_in[1] = ALPHA_TEXTURE, s->alpha_in[2] = ALPHA_RASTER;
+  } else {
+    s->color_in[3] = map >= 0 ? COLOR_TEXTURE : COLOR_RASTER;
+    s->alpha_in[3] = map >= 0 ? ALPHA_TEXTURE : ALPHA_RASTER;
+  }
+  s->color_clamp = s->alpha_clamp = 1;
+  if (map >= 0) {
+    s->reads_texture = s->texture_on = 1;
+    s->map = (uint8_t)map;
+    s->coordinate = (uint8_t)coordinate;
+    s->texture_swap = SWAP_AS_IS;
+  }
+  if (raster >= 0) {
+    s->reads_raster = 1;
+    s->raster = (uint8_t)raster;
+    s->raster_swap = SWAP_AS_IS;
+  }
+  return 1;
+}
+
 // Writes one color input as an expression.
 static void add_color_input(ShaderText *text, int input) {
   static const char *const named[] = {"T.rgb", "vec3(T.a)", "C.rgb", "vec3(C.a)", "vec3(1.0)", "vec3(0.5)", "K", "vec3(0.0)"};
