@@ -239,12 +239,14 @@ void route_on_swap() {
 #ifdef __SWITCH__
         if (a.kind == 'c') gfxsw::request_capture();
         else {
-            // (yexprect2) the window picture into the run folder as route-<frame>.png (gfx/deko/capture.cpp); while another named picture is pending, this one goes to captures/<frame>/ as before
+            // (yexprect2) the window picture into the run folder as route-<frame>.png (gfx/deko/capture.cpp).
+            // While another named picture is pending (shot chord, YEXP_SHOT_AT_S), both requests are
+            // one picture under that name (review: the request is a single flag)
             int idle = -1;
             const bool named = g_shot_second.compare_exchange_strong(idle, keys::kRouteShot);
             frame = gfxsw::request_pictures();
             if (named) name = "route-";
-            else LOG("[route] swap %llu: a named picture is pending, this shot goes to captures/",
+            else LOG("[route] swap %llu: a named picture is pending: this shot is that picture",
                             (unsigned long long)swap);
         }
 #endif
