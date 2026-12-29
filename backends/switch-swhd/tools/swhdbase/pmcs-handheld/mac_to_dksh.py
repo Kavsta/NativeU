@@ -123,7 +123,7 @@ def collect(src,sm,manifest,mac,profiles=(),extra=()):
     need(states,'no matching shader states')
     return states,{r[1:3]:codes[r[1:3]] for r in states},dict(source_keys=len(seen),direct_programs=direct,source_programs=len(stages),derived_states=mac_count,matched_states=len(states)-mac_count,unmatched_programs=len(missing))
 
-def convert(src,sm,compiler,dest,manifest=(),mac=True,reference=None,profiles=(),nro=None,extra=()):
+def convert(src,sm,compiler,dest,manifest=(),mac=True,reference=None,profiles=(),nro=None,extra=(),variant=None):
     need(not dest.exists(),'destination already exists')
     states,programs,result=collect(src,sm,manifest,mac,profiles,extra)
     env=dict(os.environ,YEXP_STRICT_MUL='off')
@@ -157,10 +157,18 @@ def convert(src,sm,compiler,dest,manifest=(),mac=True,reference=None,profiles=()
             overlap=records.keys() & actual.keys()
             result.update(reference_total=len(actual),hits=len(overlap),identical_binary=sum(records[h]==actual[h] for h in overlap))
             need(result['identical_binary']==len(overlap), 'reference binary mismatch')
+        # Optional private companion. Keep the baseline and never persist translated source.
+        if variant is not None:
+            name, payload = variant(compiler, gl, cache)
+            need(name in ('lighting.bin', 'camera.bin'), 'unexpected variant filename')
+            result.update(variant=name, variant_sha256=hashlib.sha256(payload).hexdigest())
         # No source bundles, gameplay files, or intermediate shader programs in the output.
         dest.mkdir(mode=0o700)
         (dest/'stats.json').write_text(json.dumps(result,indent=2)+'\n')
         cache.rename(dest/cache.name)
+        if variant is not None:
+            with (dest/name).open('xb') as f:
+                f.write(payload)
         return result
 
 if __name__=='__main__':
