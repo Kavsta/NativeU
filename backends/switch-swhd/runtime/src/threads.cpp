@@ -1562,9 +1562,7 @@ static ObjTable<HMutex> g_mutexes;
 namespace {
 uint64_t mutex_spin_ns() {
     static const uint64_t ns = [] {
-        const char* s = getenv("YEXP_MUTEX_SPIN_US");
-        const long us = s && *s ? strtol(s, nullptr, 10) : 0;
-        const uint64_t v = us <= 0 ? 0 : uint64_t(std::min<long>(us, 2000)) * 1000;
+        const uint64_t v = yexpwords::mutex_spin_ns(getenv("YEXP_MUTEX_SPIN_US"));  // (base/p8: default 50 in the Yoshi build)
         if (v) LOG("[yexp] YEXP_MUTEX_SPIN_US=%llu: the main thread spins on a held guest mutex before it parks",
                    (unsigned long long)(v / 1000));
         return v;

@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p6) licence TBD by USER. Host test of package 6's built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
+# (base/p6, p8) licence TBD by USER. Host test of package 6's (and 8's kYoshiP8) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
 # through the readers the build uses, plus its mutation check with --mutate (each mutant edits a temporary copy of the
 # header; the test must fail for every one). ASan + UBSan, synthetic env, no game data.
 #   tools/swhdbase/test_word_defaults.sh [--mutate]
@@ -57,8 +57,17 @@ core3 pair never|        if (core3_usable()) k += apply(kYoshiP6Core3|        if
 common before yoshi|    if (yoshi) {\n        k += apply(kYoshiP6,|    k += apply(common, N, get, set, on_set);\n    if (yoshi) {\n        k += apply(kYoshiP6,
 yoshi ignored|    if (yoshi) {\n        k += apply(kYoshiP6,|    if (true) {\n        k += apply(kYoshiP6,
 common skipped|    return k + apply(common, N, get, set, on_set);|    return k;
-core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        if (c3)
-marker|"word defaults p6"|"word defaults"
+core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        if (c3)
+marker|"word defaults p8"|"word defaults"
+p8 whole off|{"YEXP_SO_WHOLE", "1"},|{"YEXP_SO_WHOLE", "0"},
+p8 whole verify|{"YEXP_SO_WHOLE", "1"},|{"YEXP_SO_WHOLE", "2"},
+p8 join row gone|    {"YEXP_JOIN_FAST", "1"},           // OSIsThreadSuspended without the thread's lock|
+p8 spin 100|{"YEXP_MUTEX_SPIN_US", "50"},|{"YEXP_MUTEX_SPIN_US", "100"},
+p8 table never applied|        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n|
+p8 idx keep added|    {"YEXP_MUTEX_SPIN_US", "50"},|    {"YEXP_MUTEX_SPIN_US", "50"}, {"YEXP_IDX_KEEP", "1"},
+spin no cap|uint64_t(std::min<long>(us, 2000)) * 1000|uint64_t(us) * 1000
+spin negative on|return us <= 0 ? 0 :|return us == 0 ? 0 :
+spin us not scaled|uint64_t(std::min<long>(us, 2000)) * 1000;|uint64_t(std::min<long>(us, 2000));
 async pair into main table|    {"YEXP_TEX_FIRST_N", "256"},       // full|    {"WWHD_DK_ASYNC_COPY", "1"}, {"YEXP_TEX_FIRST_N", "256"},       // full
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]

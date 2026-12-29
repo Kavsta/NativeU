@@ -12,9 +12,15 @@ Every env must
     so_aot_kernels=0: package 4 ran its "so-aot" arm on the empty table, 12-29). Older packages without the count are
     not checked for it. A package with word_defaults=p6 (base/p6: runtime/src/yexp/yexp_word_defaults.h) has
     YEXP_SO_AOT=1 built in, so there an unset YEXP_SO_AOT counts as on.
-For p6 packages one info line per env names the built-in defaults the env turns off or changes (not a problem: an A
+For p6 / p8 packages one info line per env names the built-in defaults the env turns off or changes (not a problem: an A
 arm does that on purpose; a "plain" arm should show none).
-Exit 0 when all envs pass, 1 otherwise (one line per problem)."""
+(base/p8) A package whose PACKAGE.txt / PKGMETA has pgo_train_words= (the configs its NRO's PGO profile was trained on,
+'|' between configs, ',' between words, 'default' = the built-in defaults alone) gets one warning line per env that
+runs none of them: a trained word turned off or an untrained word turned on runs code the profile laid out cold (q-p7:
+the default arm ran 2 fps slow on a profile trained with YEXP_SO_WHOLE on). A warning is not a problem (exit stays 0):
+an A/B arm that leaves the trained config on purpose shows it, and its numbers then carry that cost.
+Exit 0 when all envs pass, 1 otherwise (one line per problem).
+    pkg_env_check.py --train-words <env file> [K=V ...]   prints a training run's pgo_train_words part"""
 import os
 import sys
 
@@ -40,7 +46,7 @@ def package_meta(pkg_dir):
         except OSError:
             continue
         if name == "PACKAGE.txt":
-            words = {k: v for k, v in words.items() if k in ("so_aot_kernels", "word_defaults")}
+            words = {k: v for k, v in words.items() if k in ("so_aot_kernels", "word_defaults", "pgo_train_words")}
         meta.update(words)
     return meta
 
@@ -64,9 +70,78 @@ P6_DEFAULTS = [("YEXP_RDV_FAST", "1"), ("YEXP_MP_QUIET", "1"), ("YEXP_SO_AOT", "
                ("WWHD_DK_ASYNC_COPY", "1"), ("WWHD_DK_ASYNC_COPY_CORE", "3")]
 
 
+# (base/p8) yexp_word_defaults.h kYoshiP8, applied after kYoshiP6 (before the core-3 pair)
+P8_DEFAULTS = [("YEXP_SO_WHOLE", "1"), ("YEXP_JOIN_FAST", "1"), ("YEXP_MUTEX_SPIN_US", "50")]
+
+
+def defaults_of(word_defaults):
+    """The built-in defaults of a word_defaults= value ({} for packages before base/p6)."""
+    if word_defaults == "p6":
+        return dict(P6_DEFAULTS)
+    if word_defaults == "p8":
+        return dict(P6_DEFAULTS[:7] + P8_DEFAULTS + P6_DEFAULTS[7:])
+    return {}
+
+
 def package_defaults(pkg_dir):
     """The package's built-in word defaults ({} for packages before base/p6)."""
-    return dict(P6_DEFAULTS) if package_meta(pkg_dir).get("word_defaults") == "p6" else {}
+    return defaults_of(package_meta(pkg_dir).get("word_defaults"))
+
+
+# (base/p8) words whose code paths a PGO profile lays out: the built-in defaults plus these (on = an untrained path)
+PGO_WORDS = ("YEXP_SO_AOT", "YEXP_SO_WHOLE", "YEXP_SO_HELPER", "YEXP_SO_REUSE", "YEXP_SO_FAST", "YEXP_IDX_KEEP",
+             "YEXP_IDX_PERSIST", "YEXP_JOIN_FAST", "YEXP_MUTEX_SPIN_US", "YEXP_RDV_FAST", "YEXP_MP_QUIET",
+             "YEXP_TEX_FIRST_N", "WWHD_DYNAMIC_RES", "YEXP_DYNRES_STEADY", "YEXP_CORE3", "WWHD_DK_ASYNC_COPY",
+             "WWHD_DK_ASYNC_COPY_CORE", "YEXP_SO_CPU", "YEXP_SO_GRAIN", "YEXP_SO_HELPER_CORE", "YEXP_SO_HELPER_SPIN_US")
+
+
+def train_words(words):
+    """The PGO_WORDS a training env sets (env file words + the run's own), for pgo_train_words: 'K=V,K=V' or 'default'."""
+    got = ["%s=%s" % (k, words[k]) for k in sorted(words) if k in PGO_WORDS and _norm(words[k])]
+    return ",".join(got) or "default"
+
+
+def parse_train_words(value):
+    """pgo_train_words value -> [(label, {word: value})]; None when the value is missing or empty."""
+    if not value:
+        return None
+    out = []
+    for conf in value.split("|"):
+        conf = conf.strip()
+        words = {}
+        for w in conf.split(","):
+            w = w.strip()
+            if not w or w == "default":
+                continue
+            if "=" not in w:
+                return None
+            k, v = w.split("=", 1)
+            words[k.strip()] = v.strip()
+        out.append((conf or "default", words))
+    return out or None
+
+
+def _norm(v):
+    """off values compare equal: unset, '' and '0'"""
+    return "" if v is None or v in ("", "0") else v
+
+
+def pgo_leaves(words, defaults, configs):
+    """[] when the env runs one of the trained configs (over PGO_WORDS + the defaults + the configs' words), else the
+    differences to the nearest config: [(word, env value, trained value)] (values '' = off)."""
+    keys = set(PGO_WORDS) | set(defaults)
+    for _, c in configs:
+        keys |= set(c)
+    env = {k: _norm(words.get(k, defaults.get(k))) for k in keys}
+    best = None
+    for _, c in configs:
+        want = {k: _norm(c.get(k, defaults.get(k))) for k in keys}
+        diff = sorted((k, env[k], want[k]) for k in keys if env[k] != want[k])
+        if not diff:
+            return []
+        if best is None or len(diff) < len(best):
+            best = diff
+    return best
 
 
 def overridden(words, defaults):
@@ -86,6 +161,8 @@ def env_problems(words, strict, aot_kernels=None, defaults=None):
         problems.append("YEXP_SO_AOT=%s%s, but the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
                         % (aot, "" if "YEXP_SO_AOT" in words else " (built-in default)"))
     # (base/p7) YEXP_SO_WHOLE runs the table's whole-program functions: nothing without the table, nor with AOT off
+    # (base/p8: a built-in default YEXP_SO_WHOLE with the env's YEXP_SO_AOT=0 is not a problem: the runtime then runs
+    # neither, as the env asked; only a WHOLE the env itself turns on is checked)
     whole = words.get("YEXP_SO_WHOLE", "")
     if aot_on(whole) and (aot_kernels == 0 or not aot_on(aot)):
         problems.append("YEXP_SO_WHOLE=%s, but %s" % (whole, "the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
@@ -100,12 +177,24 @@ def env_problems(words, strict, aot_kernels=None, defaults=None):
 
 
 def main(argv):
+    if argv[:1] == ["--train-words"]:  # (base/p8) b1_chain.sh: pkg_env_check.py --train-words <env file> [K=V ...]
+        if len(argv) < 2:
+            return 2
+        with open(argv[1]) as f:
+            words = read_words(f.read())
+        words.update(read_words("\n".join(argv[2:])))
+        print(train_words(words))
+        return 0
     if len(argv) < 2:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     strict = package_strict(argv[0])
     aot = package_aot_kernels(argv[0])
     defaults = package_defaults(argv[0])
+    train_value = package_meta(argv[0]).get("pgo_train_words")
+    configs = parse_train_words(train_value)
+    if train_value and configs is None:
+        print("%s: warning: pgo_train_words=%s cannot be read" % (argv[0], train_value))
     bad = 0
     for path in argv[1:]:
         with open(path) as f:
@@ -117,6 +206,12 @@ def main(argv):
             ov = overridden(words, defaults)
             print("%s: info: built-in defaults changed by the env: %s" % (
                 path, ", ".join("%s=%s (default %s)" % o for o in ov) if ov else "none (plain)"))
+        if configs:
+            leaves = pgo_leaves(words, defaults, configs)
+            if leaves:
+                print("%s: warning: runs outside the PGO-trained configs (%s): %s" % (
+                    path, " | ".join(label for label, _ in configs),
+                    ", ".join("%s=%s (trained %s)" % (k, e or "off", t or "off") for k, e, t in leaves)))
     if not bad:
         print("env check ok (%d env files, strict_mul %s, so_aot_kernels %s)" % (len(argv) - 1, strict,
                                                                                "?" if aot is None else aot))

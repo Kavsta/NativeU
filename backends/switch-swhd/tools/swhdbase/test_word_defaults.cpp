@@ -33,7 +33,8 @@ static const char* word(const Env& e, const char* k) {
     auto it = e.find(k);
     return it == e.end() ? nullptr : it->second.c_str();
 }
-static constexpr size_t kAll = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP6Core3);
+static constexpr size_t kYoshi = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP8);  // (base/p8)
+static constexpr size_t kAll = kYoshi + std::size(yexpwords::kYoshiP6Core3);
 
 // yexp_main.cpp's boot: env file / --set= first (here: `given`), then yexpwords::apply_boot (the function the build calls)
 // with the core-3 rule as cores::allowed() (the launch's mask + YEXP_CORE3, read after the Yoshi words are in)
@@ -74,12 +75,18 @@ static const Reader kReaders[] = {
     {"WWHD_DK_ASYNC_COPY", [](const char* e) { return yexpwords::async_copy_on(e, false); }},
     {"WWHD_DK_ASYNC_COPY_CORE", [](const char* e) { return yexpwords::async_copy_core(e, true, false) == 3; }},
     {"YEXP_TEX_FIRST_N", [](const char* e) { return gfxdk::tex_first_n_parse(e) == 256; }},
+    // (base/p8)
+    {"YEXP_SO_WHOLE", [](const char* e) { return yexp_so::parse_whole(e) == 1; }},
+    {"YEXP_JOIN_FAST", [](const char* e) { return yexpwords::exact_one(e); }},
+    {"YEXP_MUTEX_SPIN_US", [](const char* e) { return yexpwords::mutex_spin_ns(e) == 50000; }},
 };
 
 static void test_table() {
     std::set<std::string> keys;
-    for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP6Core3[0]}) {
-        const size_t n = t == yexpwords::kYoshiP6 ? std::size(yexpwords::kYoshiP6) : std::size(yexpwords::kYoshiP6Core3);
+    for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP8[0], &yexpwords::kYoshiP6Core3[0]}) {
+        const size_t n = t == yexpwords::kYoshiP6   ? std::size(yexpwords::kYoshiP6)
+                         : t == yexpwords::kYoshiP8 ? std::size(yexpwords::kYoshiP8)
+                                                    : std::size(yexpwords::kYoshiP6Core3);
         for (size_t i = 0; i < n; i++) {
             CHECK(keys.insert(t[i].key).second);  // unique over both tables
             bool covered = false;
@@ -90,6 +97,9 @@ static void test_table() {
     CHECK(!std::strcmp(yexpwords::kYoshiP6Core3[0].key, "WWHD_DK_ASYNC_COPY") && std::size(yexpwords::kYoshiP6Core3) == 2);
     CHECK(keys.size() == std::size(kReaders));
     CHECK(!keys.count("YEXP_SO_REUSE"));  // never measured alone on HW: not a default
+    CHECK(!keys.count("YEXP_IDX_KEEP") && !keys.count("YEXP_IDX_PERSIST"));  // (base/p8) words until an HW verify arm
+    CHECK(keys.count("YEXP_SO_WHOLE") && keys.count("YEXP_SO_AOT"));  // whole needs AOT: both defaults
+    CHECK(std::size(yexpwords::kYoshiP8) == 3);
     CHECK(keys.count("YEXP_DYNRES_STEADY") && keys.count("WWHD_DYNAMIC_RES"));  // steady only with its floor
 }
 
@@ -126,7 +136,7 @@ static void test_precedence_and_values() {
     CHECK(!std::strcmp(word(boot({{"YEXP_TEX_FIRST_N", "64"}}), "YEXP_TEX_FIRST_N"), "64"));
     int n = 0;
     boot({{"YEXP_RDV_FAST", "1"}, {"YEXP_CORE3", "0"}}, true, &n);
-    CHECK(n == int(std::size(yexpwords::kYoshiP6)) - 2);  // YEXP_CORE3=0: the async pair is not defaulted either
+    CHECK(n == int(kYoshi) - 2);  // YEXP_CORE3=0: the async pair is not defaulted either
     // an empty value counts as set (getenv returns ""): the default is not applied, the readers read "" as off/fallback
     const Env empty = boot({{"YEXP_MP_QUIET", ""}});
     CHECK(!std::strcmp(word(empty, "YEXP_MP_QUIET"), ""));
@@ -140,7 +150,7 @@ static bool async_on(const Env& e) {
 static void test_core3_gate() {
     int n = 0;
     const Env nomask = boot({}, true, &n, 0x7);
-    CHECK(n == int(std::size(yexpwords::kYoshiP6)));
+    CHECK(n == int(kYoshi));
     CHECK(!word(nomask, "WWHD_DK_ASYNC_COPY") && !word(nomask, "WWHD_DK_ASYNC_COPY_CORE") && !async_on(nomask));
     CHECK(yexpwords::exact_one(word(nomask, "YEXP_RDV_FAST")));  // the rest still defaulted
     const Env off = boot({{"YEXP_CORE3", "0"}});
@@ -149,7 +159,7 @@ static void test_core3_gate() {
     // asked explicitly without core 3: the env decides, clamped to core 2 as before
     const Env asked = boot({{"WWHD_DK_ASYNC_COPY", "1"}, {"WWHD_DK_ASYNC_COPY_CORE", "3"}}, true, nullptr, 0x7);
     CHECK(async_on(asked) && yexpwords::async_copy_core(word(asked, "WWHD_DK_ASYNC_COPY_CORE"), false, false) == 2);
-    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p6"));  // pack_b1_remote.sh greps the ELF for it
+    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8"));  // pack_b1_remote.sh greps the ELF for it
 }
 
 static void test_reader_rules() {
@@ -164,6 +174,10 @@ static void test_reader_rules() {
     CHECK(async_copy_core("9", true, true) == 3 && async_copy_core("-1", true, true) == 0);
     CHECK(async_copy_core(nullptr, true, true) == 3 && async_copy_core(nullptr, true, false) == 0 && async_copy_core("", false, true) == 3);
     CHECK(gfxdk::tex_first_n_parse("0") == 32);  // =0: back to the old default interval
+    // (base/p8) YEXP_MUTEX_SPIN_US: microseconds -> ns, <= 0 off, capped at 2000 us
+    CHECK(mutex_spin_ns(nullptr) == 0 && mutex_spin_ns("") == 0 && mutex_spin_ns("0") == 0 && mutex_spin_ns("-5") == 0);
+    CHECK(mutex_spin_ns("1") == 1000 && mutex_spin_ns("2000") == 2000000 && mutex_spin_ns("5000") == 2000000);
+    CHECK(yexp_so::parse_whole("2") == 2 && yexp_so::parse_whole("0") == 0 && yexp_so::parse_whole(nullptr) == 0);
 }
 
 int main() {

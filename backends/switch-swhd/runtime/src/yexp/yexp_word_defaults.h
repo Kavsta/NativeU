@@ -15,11 +15,17 @@
 // core 3 AND YEXP_CORE3 is on): without it (a plain hbmenu launch, or YEXP_CORE3=0) a copy thread would land on core 2
 // beside the render thread at the same priority, where it gained nothing before; then the copy stays off unless asked.
 // The nxremote / forwarder launches (mask 0xf) are where 09-best was measured.
+// (base/p8) Package 8 adds kYoshiP8 after the p6 table: YEXP_SO_WHOLE=1, YEXP_JOIN_FAST=1, YEXP_MUTEX_SPIN_US=50, the q-p7
+// "all words" arm (HW 12-29: 58.8 fps bench, 17.69 ms late 1-1) minus YEXP_IDX_KEEP / _PERSIST, which stay words until an
+// HW verify arm (=2) has run. Each turns off with =0 as before. The package's NRO is PGO-trained on exactly this default
+// config (and on default + the IDX words, merged): PACKAGE.txt pgo_train_words, pkg_env_check.py warns for an arm that
+// leaves the trained configs (q-p7: the default arm ran 2 fps slow on a profile trained with SO_WHOLE on).
 // Pure logic (no libnx), so the host test can include it.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 
 namespace yexpwords {
@@ -40,13 +46,19 @@ inline constexpr Default kYoshiP6[] = {
                                        // threads stay on 0-2: WWHD_CORE3 / WWHD_GUEST_CORE3 are 0; the copy thread goes there)
     {"YEXP_TEX_FIRST_N", "256"},       // full texture hash every 256 frames for never-changed small textures
 };
+// (base/p8) after kYoshiP6, same rules
+inline constexpr Default kYoshiP8[] = {
+    {"YEXP_SO_WHOLE", "1"},            // whole-program stream-out kernels (needs YEXP_SO_AOT, above)
+    {"YEXP_JOIN_FAST", "1"},           // OSIsThreadSuspended without the thread's lock
+    {"YEXP_MUTEX_SPIN_US", "50"},      // the main thread spins <= 50 us on a held guest mutex before it parks
+};
 // only when core 3 is usable (above)
 inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
     {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
 };
-// the boot log names it, and pack_b1_remote.sh finds it in the ELF (word_defaults=p6 in PACKAGE.txt)
-inline constexpr const char kMarker[] = "word defaults p6";
+// the boot log names it, and pack_b1_remote.sh finds it in the ELF (word_defaults=p8 in PACKAGE.txt; p6 before base/p8)
+inline constexpr const char kMarker[] = "word defaults p8";
 
 // Sets every key of the table that get(key) reports unset (nullptr); get/set are the environment's (or a test map's).
 // Returns how many it set; on_set(key, value) for the boot log.
@@ -62,13 +74,14 @@ inline int apply(const Default* table, size_t n, Get get, Set set, OnSet on_set)
     return k;
 }
 
-// The boot order (yexp_main.cpp; the test runs the same function): Yoshi words, then the core-3 pair if
+// The boot order (yexp_main.cpp; the test runs the same function): Yoshi words (p6, then p8), then the core-3 pair if
 // core3_usable() (called after the Yoshi words are in, so it sees YEXP_CORE3), then the title-independent table.
 template <size_t N, class Get, class Set, class OnSet, class Core3>
 inline int apply_boot(bool yoshi, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
     int k = 0;
     if (yoshi) {
         k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);
+        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);
         if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
     }
     return k + apply(common, N, get, set, on_set);
@@ -89,6 +102,12 @@ inline bool async_copy_on(const char* e, bool fallback) { return e && *e ? atoi(
 // WWHD_DK_ASYNC_COPY_CORE: a value, clamped to 0..3 (0..2 without core 3); unset: 3 with core 3 in use, else 0
 inline int async_copy_core(const char* e, bool coreAllowed, bool core3InUse) {
     return e && *e ? std::clamp(atoi(e), 0, coreAllowed ? 3 : 2) : core3InUse ? 3 : 0;
+}
+
+// (base/p8) YEXP_MUTEX_SPIN_US (threads.cpp): microseconds, <= 0 / unset / "" off, at most 2000; returns nanoseconds
+inline uint64_t mutex_spin_ns(const char* e) {
+    const long us = e && *e ? strtol(e, nullptr, 10) : 0;
+    return us <= 0 ? 0 : uint64_t(std::min<long>(us, 2000)) * 1000;
 }
 
 }  // namespace yexpwords
