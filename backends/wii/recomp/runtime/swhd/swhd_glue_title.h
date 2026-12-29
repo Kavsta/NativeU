@@ -11,6 +11,9 @@
 #include <switch.h>
 #else
 #include <dlfcn.h>
+#ifndef RTLD_DEFAULT
+#define RTLD_DEFAULT ((void*)0)  // glibc names it only with _GNU_SOURCE.
+#endif
 #endif
 
 #include "swhd_glue.h"
@@ -58,7 +61,8 @@ static unsigned long swhd_polls;
 // due (interrupts.c, "The deadline ticker"), not at every tick. Set before the ticker starts, never after.
 static int swhd_tick_deadline;
 static void (*swhd_tick_opened)(void), (*swhd_tick_settled)(void);
-static int (*swhd_tick_due)(void);
+static int (*swhd_tick_due)(long tick_us);
+static long swhd_tick_period;
 void swhd_poll(Cpu* c) {
   c->preempt = 0;
   swhd_polls++;
@@ -180,7 +184,7 @@ static long swhd_tick_us(void) {
 static unsigned long swhd_tick_reasons[16];
 #ifdef __SWITCH__
 extern void interrupts_tick_opened(void), interrupts_tick_settled(void);
-extern int interrupts_tick_due(void);
+extern int interrupts_tick_due(long tick_us);
 #endif
 static void swhd_tick_choose(void) {
   const char* v = getenv("NX_WII_TICK_DEADLINE");
@@ -190,8 +194,9 @@ static void swhd_tick_choose(void) {
 #else  // The runtime is the program that loaded this title; a harness may have no interrupts.c.
   swhd_tick_opened = (void (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_opened");
   swhd_tick_settled = (void (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_settled");
-  swhd_tick_due = (int (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_due");
+  swhd_tick_due = (int (*)(long))dlsym(RTLD_DEFAULT, "interrupts_tick_due");
 #endif
+  swhd_tick_period = swhd_tick_us();
   swhd_tick_deadline = swhd_tick_opened && swhd_tick_settled && swhd_tick_due;
   fprintf(stderr, "swhd: NX_WII_TICK_DEADLINE=1: %s\n", swhd_tick_deadline ? "checks only when something is due, at most 1 ms apart"
                                                                             : "ignored, the runtime has no deadlines");
@@ -199,7 +204,7 @@ static void swhd_tick_choose(void) {
 static void swhd_tick(void) {
   if (swhd_tick_deadline) {
     if (cpu.preempt) return;  // Asked already.
-    int why = swhd_tick_due();
+    int why = swhd_tick_due(swhd_tick_period);
     swhd_tick_reasons[why & 15]++;
     if (!why) return;
   }

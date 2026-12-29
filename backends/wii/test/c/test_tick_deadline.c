@@ -70,7 +70,9 @@ void hardware_update(uint64_t now) {
   if (dsp_answer) atomic_store(&due_at[DEV_DSP], dsp_answer), dsp_answer = 0;
   device_update(DEV_DSP, now); device_update(DEV_AI, now);
 }
-uint64_t dsp_next_due(void) { return atomic_load(&due_at[DEV_DSP]); }
+static int interpreted;  // An answer nobody has a time for, from a program the interpreter runs.
+int dsp_interpreting(void) { return interpreted; }
+uint64_t dsp_next_due(void) { return interpreted ? time_base() + TIME_BASE_HZ / 1000 : atomic_load(&due_at[DEV_DSP]); }
 void floating_point_exceptions_check(void) {}
 void vi_update(uint64_t now) { device_update(DEV_VI, now); }
 uint64_t vi_next_due(uint64_t now) { return atomic_load(&due_at[DEV_VI]); }
@@ -276,6 +278,7 @@ int main(int count, char **arguments) {
   with_input = quiet || !strcmp(arguments[4], "mixed");
   may_switch = !strcmp(arguments[4], "switch");
   for (int k = 0; k < KINDS; k++) if (!strcmp(arguments[4], names[k])) alone = k;
+  if (!strcmp(arguments[4], "interpreted")) alone = DEV_DSP, interpreted = 1;
   with_input |= alone == DEV_INPUT;
   same_signals = clear_of_ticks = may_switch || !strcmp(arguments[4], "timed");
   print_events = !quiet;

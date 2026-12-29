@@ -29,6 +29,7 @@ void net_update(uint64_t now) {}
 int net_waiting(void) { return 0; }
 void enter_exception(uint32_t k, uint32_t h) {}
 unsigned hw_registers_written;
+int dsp_interpreting(void) { return 0; }
 uint32_t hw_peek(uint32_t a, int n) { return 0; }
 int main(void) {
   memory_start();

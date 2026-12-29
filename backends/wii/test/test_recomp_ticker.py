@@ -24,16 +24,17 @@ MUTANTS = [
     ("graphics left out", "interrupts.c", "  due = earlier(due, graphics_next_due());\n", ""),
     ("audio left out", "interrupts.c", "  due = earlier(due, audio_next_due());\n", ""),
     ("dsp left out", "interrupts.c", "  due = earlier(due, dsp_next_due());", ""),
-    ("disc worker left out", "interrupts.c", "int busy = (interrupts_io_busy && interrupts_io_busy()) || ", "int busy = "),
+    ("disc worker left out", "interrupts.c", "(interrupts_io_busy && interrupts_io_busy()) || ", ""),
+    ("interpreter left out", "interrupts.c", "int busy = dsp_interpreting() || ", "int busy = "),
     ("network left out", "interrupts.c", "net_waiting() ||\n", "\n"),
     ("sample counter left out", "interrupts.c", "== AI_COUNTS_TO_INTERRUPT;", "== 99;"),
     ("decrementer left out", "interrupts.c", "return TICK_DECREMENTER;", ";"),
     ("line up left out", "interrupts.c", "if (irq_pending()) return TICK_LINE_UP;", ""),
     ("register writes left out", "interrupts.c", "return TICK_REGISTER_WRITTEN;", ";"),
     ("checks elsewhere left out", "interrupts.c", "return TICK_CHECKED_ELSEWHERE;", ";"),
-    ("deadline a tick late", "interrupts.c", "if (now >= due) return", "if (now >= due + TICK_LONGEST_WAIT) return"),
+    ("deadline a tick late", "interrupts.c", "if (now >= due) return", "if (now >= due + TIME_BASE_HZ / 4000) return"),
     ("floor removed", "interrupts.c", "return TICK_FLOOR_REACHED;", "return 0;"),
-    ("floor a tick late", "interrupts.c", "settled + TICK_FLOOR - TICK_LONGEST_WAIT", "settled + TICK_FLOOR + TICK_LONGEST_WAIT / 2"),
+    ("floor a tick late", "interrupts.c", ">= settled + TICK_FLOOR)", ">= settled + TICK_FLOOR + TIME_BASE_HZ / 2000)"),
     ("signals ask nothing", "interrupts.c", "memory_order_relaxed)) cpu.preempt = 1;", "memory_order_relaxed)) ;"),
     ("nothing settled", "swhd/swhd_glue_title.h", "if (swhd_tick_deadline) swhd_tick_settled();", ""),
     ("condition register not moved for a check", "swhd/swhd_glue_title.h", "  swhd_cr_out(c);\n  poll_interrupts();", "  poll_interrupts();"),
@@ -85,6 +86,7 @@ class DeadlineTicker(unittest.TestCase):
                     count, most, _ = self.run_one(program, word, seed, seconds, kind)["late"][kind]
                     self.assertGreater(count, 50, kind)
                     self.assertLessEqual(most, TICK + STRETCH, f"{kind} alone, word {word}")
+        self.assertLessEqual(self.run_one(program, "on", 1, seconds, "interpreted")["late"]["dsp"][1], TICK + STRETCH)
         for seed in (1, 2):  # Alone: only the floor brings it.
             count, most, _ = self.run_one(program, "on", seed, seconds, "input")["late"]["input"]
             self.assertGreater(count, 90 * seconds)

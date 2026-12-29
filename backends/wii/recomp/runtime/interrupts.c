@@ -250,7 +250,6 @@ int interrupts_due_now(void) { return something_due(); }
 // commands ring's unshown bytes, input, the reset button, a disc change, reports) waits for the floor, which keeps
 // checks at most TICK_FLOOR apart. Another thread that makes something due calls interrupts_signal_sent.
 #define TICK_FLOOR (TIME_BASE_HZ / 1000)
-#define TICK_LONGEST_WAIT (TIME_BASE_HZ / 4000)  // Till the next tick: the floor's tick is the last one inside it.
 #define AI_CONTROL_REGISTER 0xcc006c00u
 #define AI_COUNTS_TO_INTERRUPT 5u  // Playing, with the sample counter's interrupt enabled.
 enum { TICK_NOTHING, TICK_CHECKING, TICK_CHECKED_ELSEWHERE, TICK_REGISTER_WRITTEN, TICK_LINE_UP, TICK_DECREMENTER, TICK_TIMED, TICK_BUSY,
@@ -281,8 +280,8 @@ void interrupts_tick_settled(void) {
   due = earlier(due, graphics_next_due());
   due = earlier(due, audio_next_due());
   due = earlier(due, dsp_next_due());  // Soon, while a mix is out on its worker.
-  // Nobody can say when: a disc read on its worker, a held network request, the audio interface's sample counter.
-  int busy = (interrupts_io_busy && interrupts_io_busy()) || net_waiting() ||
+  // Nobody can say when: a DSP program the interpreter runs (only in checks), a disc read on its worker, a held network request, the audio interface's sample counter.
+  int busy = dsp_interpreting() || (interrupts_io_busy && interrupts_io_busy()) || net_waiting() ||
              (hw_peek(AI_CONTROL_REGISTER, 4) & AI_COUNTS_TO_INTERRUPT) == AI_COUNTS_TO_INTERRUPT;
   uint32_t open = atomic_load_explicit(&tick.turn, memory_order_relaxed) | 1;
   atomic_store_explicit(&tick.turn, open, memory_order_relaxed);
@@ -295,9 +294,9 @@ void interrupts_tick_settled(void) {
   atomic_store_explicit(&tick.turn, open + 1, memory_order_release);
 }
 
-// On the ticker's thread: why the game should check now, or 0. The game's own variables are read as they stand; one
+// On the ticker's thread, every tick_us: why the game should check now, or 0. The floor's tick is the last inside it. The game's own variables are read as they stand; one
 // changed at this very moment is seen a tick later, as it would be had it changed just after the tick.
-int interrupts_tick_due(void) {
+int interrupts_tick_due(long tick_us) {
   uint32_t turn = atomic_load_explicit(&tick.turn, memory_order_acquire);
   uint64_t due = atomic_load_explicit(&tick.due, memory_order_relaxed), settled = atomic_load_explicit(&tick.settled_at, memory_order_relaxed);
   unsigned long long polls = atomic_load_explicit(&tick.polls, memory_order_relaxed);
@@ -312,7 +311,7 @@ int interrupts_tick_due(void) {
   if (__atomic_load_n(&decrementer_armed, __ATOMIC_RELAXED) && now >= __atomic_load_n(&decrementer_deadline, __ATOMIC_RELAXED)) return TICK_DECREMENTER;
   if (now >= due) return TICK_TIMED;
   if (busy) return TICK_BUSY;
-  if (now >= settled + TICK_FLOOR - TICK_LONGEST_WAIT) return TICK_FLOOR_REACHED;
+  if (now + (uint64_t)tick_us * TIME_BASE_HZ / 1000000 >= settled + TICK_FLOOR) return TICK_FLOOR_REACHED;
   return TICK_NOTHING;
 }
 
