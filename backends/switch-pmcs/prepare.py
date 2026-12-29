@@ -16,14 +16,14 @@ BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
 # One shared tree for both titles: the switch-swhd overlay now carries the Color Splash movie, audio and renderer
 # units (formerly runtime.patch + overlay.txt here) behind title hooks. Choose the title at configure time
 # (-DYEXP_TITLE=yoshi|pmcs); tools/switch_swhd_sync.py pins prints this id.
-SHARED_TREE = "029e17b03c2f22848dba8d3ca1c8371d520d707c"
+SHARED_TREE = "6a657a661cd8ada7e8619fefd92034a5c482bfba"
 TITLE_NAMES = {"yoshi": "Woolly World", "pmcs": "Color Splash EU"}
 # Optional Color Splash EU layers (variants/<name>/: runtime.patch + overlay.txt), applied on the verified shared tree.
 # "lab" is the shared tree itself. The timing experiment (clock-test) never enters a player build.
 VARIANT_TREES = {
     "lab": SHARED_TREE,
-    "player": "be19454031746bbd260d97b12c4ce26b354ab181",
-    "clock-test": "0f7b61fd71a8d5099f19097103fdf6ca7a61a552",
+    "player": "8baa1e6dc5a25ed65d6e99027c2c986b85b85d7a",
+    "clock-test": "9448aafdbecd276e6b4f27edad8a3931d05390f9",
 }
 
 
@@ -105,7 +105,7 @@ def prepare(dest, title="pmcs", cache=None, local_overlay=None, variant="lab"):
             layer = HERE / "variants" / variant
             subprocess.run(["git", "-C", dest, "update-index", "-q", "--refresh"], env=env,
                            check=False)  # a fresh review index has no file stats yet
-            git("apply", "--index", "--unidiff-zero", "--whitespace=error", str(layer / "runtime.patch"))
+            git("apply", "--index", "--whitespace=error", str(layer / "runtime.patch"))
             extra = (layer / "overlay.txt").read_text().splitlines()
             for rel in extra:
                 if (dest / rel).exists():

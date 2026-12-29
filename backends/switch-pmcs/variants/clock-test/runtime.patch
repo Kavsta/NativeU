@@ -1,8 +1,11 @@
 diff --git a/runtime/src/gx2/gx2_core.cpp b/runtime/src/gx2/gx2_core.cpp
-index c6c5c0a424814e59d1eca77ad563eb4d0e1be71a..418e63360a37516d4eb1fcc2b0ba241cb0d501e6 100644
+index c9300cddf30f02af6ead78aeae575e1ea5d1beb4..27505df71d0dddc37e89ae03d8be1fe30f817f4a 100644
 --- a/runtime/src/gx2/gx2_core.cpp
 +++ b/runtime/src/gx2/gx2_core.cpp
-@@ -9,0 +10,9 @@
+@@ -8,6 +8,15 @@
+ #include "gfx/display_modes.h"
+ #include "../game_clock.h"
+ #include "vsync_pacing.h"
 +#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
 +#include "release_clock.h"
 +#include <cstdlib>
@@ -12,7 +15,13 @@ index c6c5c0a424814e59d1eca77ad563eb4d0e1be71a..418e63360a37516d4eb1fcc2b0ba241c
 +    return on;
 +}
 +#endif
-@@ -1283,0 +1293,7 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
+ #include "../mods/fast_forward.h"
+ #include "../mods/mod_actor_shadow_proof.h"
+ #include "../platform/host.h"
+@@ -1365,6 +1374,13 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
+             present_observer::render_swap(uint64_t(p[3]) | (uint64_t(p[4]) << 32), render::frame_count());
+         render::set_present_interval(n >= 6 ? p[5] : 0u, n >= 2 && p[1]);
+         render::swap();
 +#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
 +        if (pmcs_done_enabled()) {
 +            const auto id = render::frames_completed();
@@ -20,9 +29,19 @@ index c6c5c0a424814e59d1eca77ad563eb4d0e1be71a..418e63360a37516d4eb1fcc2b0ba241c
 +                std::chrono::steady_clock::now().time_since_epoch()).count());
 +        }
 +#endif
-@@ -1552,0 +1569 @@ static void update_flips() {  // g_flip_mutex held
+         yexp_draw_table_swap();
+         break;
+     }
+@@ -1654,12 +1670,35 @@ static void update_flips() {  // g_flip_mutex held
+         uint64_t at = now / vsync_granule() * vsync_granule();
+         // Preserve the actual scheduler target BEFORE this flip may move its grid.
+         const auto dueAt = (trace_flips_file() || observeDeadlines) ? tick_time(due) : std::chrono::steady_clock::time_point{};
 +        int64_t creditNs = 0;
-@@ -1558 +1575,23 @@ static void update_flips() {  // g_flip_mutex held
+         const int64_t shiftBefore = observeDeadlines ? g_vsync_shift.load(std::memory_order_relaxed) : 0;
+         if (!uncapped_benchmark()) {  // on its vsync, or late: then the grid may move (vsync_pacing.h)
+             int64_t shift = g_vsync_shift.load(std::memory_order_relaxed);
+             const int64_t t = vsync_clock_now();
+             const int64_t dueTime = kVsyncClock.time(due, shift);
 -            at = vsync_pacing::flip_executed(kVsyncClock, shift, due, t, vsync_granule());
 +#if defined(YEXP_TITLE_PMCS) && defined(__SWITCH__)
 +            // GX2SwapScanBuffers may retire the previous frame long after it
@@ -47,8 +66,17 @@ index c6c5c0a424814e59d1eca77ad563eb4d0e1be71a..418e63360a37516d4eb1fcc2b0ba241c
 +            }
 +#endif
 +            at = vsync_pacing::flip_executed(kVsyncClock, shift, due, t-creditNs, vsync_granule());
-@@ -1579 +1618,3 @@ static void update_flips() {  // g_flip_mutex held
+             g_late_flips += at != due;
+             {  // (pmcsfountain)
+                 const int64_t late = t - dueTime;
+@@ -1687,7 +1726,9 @@ static void update_flips() {  // g_flip_mutex held
+         trace_flip(g_pending_flips.front(), dueAt, due, at);
+         g_pending_flips.pop_front();
+         g_last_flip_vsync = at;
 -        g_last_flip_time = timebase::simulation_now();
 +        const auto stamp = timebase::simulation_now();
 +        const auto off = static_cast<uint64_t>(creditNs) * timebase::kTicksPerSec / 1000000000ULL;
 +        g_last_flip_time = off && stamp > off && stamp-off >= g_last_flip_time ? stamp-off : stamp;
+         g_flip_count++;
+     }
+ }

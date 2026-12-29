@@ -30,10 +30,10 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the shared Switch tree from [the Switch sources included in NativeU](../switch-swhd/). Woolly World and Color Splash EU build from the same tree; the title is chosen at configure time (`-DYEXP_TITLE=pmcs`). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-029e17b03c2f22848dba8d3ca1c8371d520d707c
+6a657a661cd8ada7e8619fefd92034a5c482bfba
 ```
 
-This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `be19454031746bbd260d97b12c4ce26b354ab181`, clock-test `0f7b61fd71a8d5099f19097103fdf6ca7a61a552`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
+This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `8baa1e6dc5a25ed65d6e99027c2c986b85b85d7a`, clock-test `9448aafdbecd276e6b4f27edad8a3931d05390f9`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
 
 The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 

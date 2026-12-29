@@ -1,8 +1,11 @@
 diff --git a/cmake/ScblSwitch.cmake b/cmake/ScblSwitch.cmake
-index d23708e8a19b36babbb7e54e7f9215241cfae068..3f6e004110fcaebbd94ebe7c0dd11fada96610c5 100644
+index 90853acf93497476c998ce70dcb4e6449e22f03d..d49aa8fe44bea86d417dbe6f2173755d27b832fb 100644
 --- a/cmake/ScblSwitch.cmake
 +++ b/cmake/ScblSwitch.cmake
-@@ -153 +153,11 @@ macro(scbl_switch_executable)
+@@ -150,7 +150,17 @@ macro(scbl_switch_executable)
+   endforeach()
+ 
+   if(NOT YEXP_TITLE STREQUAL "blacklist")  # (yoshi-exp) a research build, not a port
 -    nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "${YEXP_NACP_NAME}" AUTHOR "yoshi-exp"
 +    option(PMCS_PLAYER "Standalone PMCS player with private saves and physical GamePad input" OFF)
 +    set(_title_author "yoshi-exp")
@@ -15,15 +18,27 @@ index d23708e8a19b36babbb7e54e7f9215241cfae068..3f6e004110fcaebbd94ebe7c0dd11fad
 +      target_compile_definitions(scbl PRIVATE PMCS_PLAYER=1)
 +    endif()
 +    nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "${YEXP_NACP_NAME}" AUTHOR "${_title_author}"
+                      VERSION "${PROJECT_VERSION}")
+   else()
+   nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "Splinter Cell Blacklist" AUTHOR "scbl-nx"
 diff --git a/runtime/src/gfx/deko/backend.cpp b/runtime/src/gfx/deko/backend.cpp
-index 08bf3f6da33a8b83c50bb206cb0cfb03e48ccf69..a14870be9e98ab39a2d96be60f820100179e524f 100644
+index 40a4cf2c65b26ea9bbb0c359e59b28c03c61daf0..b3145e45c647d5bb4e909e71794d258370d5c7e6 100644
 --- a/runtime/src/gfx/deko/backend.cpp
 +++ b/runtime/src/gfx/deko/backend.cpp
-@@ -5,0 +6,3 @@
+@@ -3,6 +3,9 @@
+ // the FPS counter and the settings overlay (hold Minus); black until the game has copied a picture to the TV
+ // scan buffer. Also here: submits, the statistics, hitch log and trace.
+ #include "yexp/lab_frames.h"
 +#ifdef PMCS_PLAYER
 +#include "yexp/title_pmcs/single_screen.h"
 +#endif
-@@ -1944,0 +1948,13 @@ void present() {
+ #include "yexp/yexp_stats.h"
+ #include "yexp/yexp_loadscreen.h"  // (swhd-base) YEXP_LOADSCREEN
+ #include "yexp/yexp_hudload.h"  // (swhd-base) YEXP_HUD_LOAD
+@@ -1982,6 +1985,19 @@ void present() {
+     }
+     static int shown = -1;  // the last frame's: 1 the game's picture, 0 black (logged when it changes)
+     // the GamePad picture instead of the TV's while switched to it (ZL + ZR + Minus); the TV's while there is none
 +#ifdef PMCS_PLAYER
 +    static pmcsplayer::Display display;
 +    static const bool follow = !getenv("PMCS_FOLLOW_SCREEN") || strcmp(getenv("PMCS_FOLLOW_SCREEN"),"0");
@@ -37,15 +52,27 @@ index 08bf3f6da33a8b83c50bb206cb0cfb03e48ccf69..a14870be9e98ab39a2d96be60f820100
 +        }
 +    }
 +#endif
+     static int padShown = -1;
+     if (!trim && g_gamepadView.load(std::memory_order_relaxed)) pad = gamepad_source();
+     g_padShown.store(pad.surface != nullptr, std::memory_order_relaxed);
 diff --git a/runtime/src/hle/system_stubs.cpp b/runtime/src/hle/system_stubs.cpp
 index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d78d105d6 100644
 --- a/runtime/src/hle/system_stubs.cpp
 +++ b/runtime/src/hle/system_stubs.cpp
-@@ -8,0 +9,3 @@
+@@ -6,6 +6,9 @@
+ 
+ #include "../runtime.h"
+ #include "../scbl/pad.h"
 +#ifdef PMCS_PLAYER
 +#include "../yexp/title_pmcs/player_controls.h"
 +#endif
-@@ -90 +93,11 @@ HLE(vpad, VPADRead) {
+ #include "../yexp/yexp_route.h"
+ 
+ namespace pad {
+@@ -87,7 +90,17 @@ HLE(vpad, VPADRead) {
+     last_hold = hold;
+     stf32(st + 0x0C, p.lx); stf32(st + 0x10, p.ly);
+     stf32(st + 0x14, p.rx); stf32(st + 0x18, p.ry);
 -    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // touch panel: no touch (invalid XY)
 +#ifdef PMCS_PLAYER
 +    const auto point = pmcsplayer::contact(p.touch, p.tx, p.ty);
@@ -58,79 +85,105 @@ index f61133ea5d1e52b6090ef52faba01fecc80fd01d..4f4a2b403abb75d5a8d42b8711c6f63d
 +#else
 +    for (uint32_t tp = 0x52; tp <= 0x62; tp += 8) st16(st + tp + 6, 3);  // no touch
 +#endif
+     st8(st + 0xA0, 0xFF); st8(st + 0xA3, 0xFF);  // slide volume
+     st8(st + 0xA1, 0xC0);                        // battery full
+     if (err) st32(err, 0);
 diff --git a/runtime/src/platform/input_switch.cpp b/runtime/src/platform/input_switch.cpp
 index f985f91639669c569dfae3ab7349bc37311ad1f0..38b7cf60572f9b7d74149dea5b4c5db343eeb8be 100644
 --- a/runtime/src/platform/input_switch.cpp
 +++ b/runtime/src/platform/input_switch.cpp
-@@ -27,0 +28,3 @@
+@@ -25,6 +25,9 @@
+ #include "../gfx/switch_renderer.h"
+ #include "debug_server.h"
+ #include "input_switch.h"
 +#ifdef PMCS_PLAYER
 +#include "../yexp/title_pmcs/player_controls.h"
 +#endif
-@@ -333,0 +337,5 @@ void update() {
+ #include "settings_switch.h"
+ 
+ namespace mods {
+@@ -331,6 +334,11 @@ void update() {
+     PadState s;
+     for (auto& m : kMap)
+         if (held & m.hid) s.buttons |= m.vpad;
 +#ifdef PMCS_PLAYER
 +    static pmcsplayer::Toggle view;
 +    if (view.step(s.buttons, kZL | kZR | kMinus))
 +        gfxsw::set_gamepad_view(!gfxsw::gamepad_view());
 +#endif
+     // Minus is shared with the settings menu (held half a second opens it, overlay.cpp) and ZL + ZR + Minus
+     // (TV / GamePad picture): the game gets a Minus only as a short press that did neither, after its release
+     // (a pulse of 100 ms, read by a few game frames). In the single-screen GamePad experience it is the game's Plus
 diff --git a/runtime/src/scbl/pad.h b/runtime/src/scbl/pad.h
 index ee778144f5136aa9af822fc2339e184bc79d343a..071312142cbf008bb189a303ef9d015ba9e85111 100644
 --- a/runtime/src/scbl/pad.h
 +++ b/runtime/src/scbl/pad.h
-@@ -17,0 +18,4 @@ struct State {
+@@ -15,6 +15,10 @@ enum : uint32_t {
+ struct State {
+     uint32_t buttons = 0;
+     float lx = 0, ly = 0, rx = 0, ry = 0;  // -1..1, up positive
 +#ifdef PMCS_PLAYER
 +    bool touch = false;
 +    float tx = 0, ty = 0;
 +#endif
-diff --git a/titles/pmcs/src/lab_frames.cpp b/titles/pmcs/src/lab_frames.cpp
-index 6ecb53ce5cda0c1f31b8bd4998ba12c1e8548eab..01d6ca713330708543d6ef01bef346e454a67d34 100644
---- a/titles/pmcs/src/lab_frames.cpp
-+++ b/titles/pmcs/src/lab_frames.cpp
-@@ -14,0 +15 @@ static std::atomic<uint32_t> length{0};
-+// The measurements are part of the lab build. Keep movie counters in lab_frames.h for the decoder.
-@@ -15,0 +17,3 @@ void push(uint64_t ns,uint64_t draws,bool picture,float scale,double busy,uint64
-+#ifdef PMCS_PLAYER
-+    return;
-+#endif
-@@ -32,0 +37,3 @@ void slow(char kind,uint32_t guest,uint32_t key,uint32_t lr,uint64_t ns){
-+#ifdef PMCS_PLAYER
-+    return;
-+#endif
-@@ -39,0 +47,3 @@ void finish() {
-+#ifdef PMCS_PLAYER
-+    return;
-+#endif
-@@ -79,0 +90,3 @@ void health() {
-+#ifdef PMCS_PLAYER
-+    return;
-+#endif
+ };
+ 
+ // the controller the game sees: a Wii U Pro Controller on channel 0 (default; the GamePad reads as disconnected, so
 diff --git a/runtime/src/yexp/yexp_home.cpp b/runtime/src/yexp/yexp_home.cpp
-index 1d48dd9e015262d5cd214bd3c57ff5ae1e4c7c40..abd39b4e76fcabdf01face457f6207bbf50e8f10 100644
+index 8671febbf1e089a7a8c907ec82fa2696b14a0220..2d16305d01d51308633d1b369e6368e7d9d7dc70 100644
 --- a/runtime/src/yexp/yexp_home.cpp
 +++ b/runtime/src/yexp/yexp_home.cpp
-@@ -81 +81 @@ bool write_allowed(const std::string& path, const char* what) {
+@@ -78,7 +78,7 @@ std::string normal_path(const std::string& path) {
+ bool write_allowed(const std::string& path, const char* what) {
+     const std::string p = normal_path(path);
+     if (below(p, home_dir()) || below(p, run_dir())) return true;
 -#ifdef __SWITCH__
 +#if defined(__SWITCH__) && !defined(PMCS_PLAYER)
+     // (yexp30fix) the two files a remote-test agent reads: the run folder's name and the end record (exact paths only)
+     if (YEXP_DEV_TOOLS && (p == "sdmc:/nxport/latest.txt" || p == "sdmc:/switch/nxremote/last.txt")) return true;
+ #endif
 diff --git a/runtime/src/yexp/yexp_main.cpp b/runtime/src/yexp/yexp_main.cpp
-index f6491c1e016daa510484b87a0868a8b88d7b247d..b5552be9db1b602aeefa633ab48a8fc86079c51c 100644
+index e02c6d9d402e17fec1d70ff3261045f6b8560de3..e4c07bc33c6886da757a3e3c5028910dfac98f0a 100644
 --- a/runtime/src/yexp/yexp_main.cpp
 +++ b/runtime/src/yexp/yexp_main.cpp
-@@ -26,0 +27,3 @@
+@@ -28,6 +28,9 @@
+ #include <switch.h>
+ #include "../platform/cores_switch.h"  // (base/steady) the [cores] line
+ #include <unistd.h>
 +#ifdef PMCS_PLAYER
 +#include "title_pmcs/single_screen.h"
 +#endif
-@@ -89,0 +93,4 @@ static const std::vector<std::string>& launch_args() {
+ namespace render { void register_deko3d(); }  // gfx/deko/backend.cpp
+ extern "C" { extern int __system_argc; extern char** __system_argv; }  // libnx: set before the constructors run
+ void scbl_install_crash_handler();  // scbl/crash_switch.cpp
+@@ -91,6 +94,10 @@ static const std::vector<std::string>& launch_args() {
+     static const std::vector<std::string> args = [] {
+         std::vector<std::string> v;
+         for (int i = 0; i < __system_argc; i++) v.push_back(__system_argv[i]);
 +#ifdef PMCS_PLAYER
 +        // Launchers can pass arguments and the rig can leave an argv.txt. Never inherit either.
 +        return std::vector<std::string>{};
 +#endif
-@@ -117,0 +125,6 @@ static constexpr const char* kDefaults[][2] = {
+         if (v.size() > 1 || !YEXP_DEV_TOOLS) return v;  // argv.txt: the rig's, development builds only
+         if (FILE* f = fopen((yexp::home_dir() + "/argv.txt").c_str(), "r")) {
+             if (v.empty()) v.push_back("(argv.txt)");
+@@ -119,6 +126,12 @@ static std::string overlay_file(std::string path) {
+ }
+ // What a word is when nothing sets it: this build starts as the player's review without any env file.
+ static constexpr yexpwords::Default kDefaults[] = {
 +#ifdef PMCS_PLAYER
 +    {"YEXP_GAME_DIR", "sdmc:/switch/nxport-000500001f600b00/content"},
 +    {"YEXP_SAVE_DIR", YEXP_HOME "/save"}, {"WWHD_FPS","0"}, {"YEXP_STATS","0"},
 +    {"PMCS_TV","1"}, {"WWHD_RES_SCALE","1.0"}, {"WWHD_DK_UF_CACHE","1"},
 +    {"YEXP_DKSH_PACK",YEXP_HOME "/pmcs-eu-83886b73e5d34538.nxpak"},
 +#endif
-@@ -172,0 +186,13 @@ static void switch_start() {
+     {"YEXP_GAME_DIR", YEXP_DEFAULT_GAME_DIR}, {"YEXP_SAVE_DIR", YEXP_HOME "/save"},
+     {"SCBL_GAMEPAD", "1"},   {"YEXP_UNIMPL_CONTINUE", "1"}, {"WWHD_DYNAMIC_RES", "0"},
+     {"SCBL_FSR", "0"},       {"WWHD_RES_SCALE", "0.875"}, {"WWHD_SALTYNX", "0"},        {"WWHD_CORE3", "0"},
+@@ -191,6 +204,19 @@ static void switch_start() {
+     const std::string& home = yexp::home_dir();
+     mkdir(home.c_str(), 0777);
+     chdir(home.c_str());
 +#ifdef PMCS_PLAYER
 +    const char* const agent = nullptr;
 +    mkdir((home + "/save").c_str(), 0777);
@@ -144,13 +197,31 @@ index f6491c1e016daa510484b87a0868a8b88d7b247d..b5552be9db1b602aeefa633ab48a8fc8
 +        rename(current.c_str(), previous.c_str());
 +    }
 +#else
-@@ -194,0 +221 @@ static void switch_start() {
+     const char* agent = arg_value("--remote-home");
+     if (!agent || !*agent) agent = getenv("YEXP_NEXT_LOAD");
+     if (agent && *agent) yexp::set_next_load(agent);
+@@ -218,6 +244,7 @@ static void switch_start() {
+         fprintf(f, "%s\n", d.compare(0, 18, "sdmc:/nxport/runs/") == 0 && cut != std::string::npos ? d.c_str() + cut + 1 : d.c_str());
+         fclose(f);
+     }
 +#endif
-@@ -267,0 +295,3 @@ int main(int argc, char** argv) {
+     // (fully buffered: core_switch.cpp's writer thread flushes it four times a second, the crash handler at once)
+     if (freopen(yexp::run_file(name).c_str(), "w", stderr)) setvbuf(stderr, nullptr, _IOFBF, 64 * 1024);
+     scbl_install_crash_handler();
+@@ -291,6 +318,9 @@ int main(int argc, char** argv) {
+ #endif
+     config::game_dir.clear();  // (core.cpp starts them as "game" and "save": YEXP_GAME_DIR would never be read)
+     config::save_dir.clear();
 +#ifdef PMCS_PLAYER
 +    argc = 0;  // no --save or --game override from a launcher
 +#endif
-@@ -315,0 +346,10 @@ int main(int argc, char** argv) {
+     for (int i = 1; i < argc; i++) {
+         if (!strcmp(argv[i], "--game") && i + 1 < argc) config::game_dir = argv[++i];
+         else if (!strcmp(argv[i], "--save") && i + 1 < argc) config::save_dir = argv[++i];
+@@ -339,6 +369,16 @@ int main(int argc, char** argv) {
+ #endif
+ 
+     check_game();
 +#if defined(PMCS_PLAYER) && defined(__SWITCH__)
 +    // Confine first-boot settings to this player's private directory.
 +    if (config::save_dir == YEXP_HOME "/save" && !pad::pro_controller() &&
@@ -161,7 +232,13 @@ index f6491c1e016daa510484b87a0868a8b88d7b247d..b5552be9db1b602aeefa633ab48a8fc8
 +            init == pmcsplayer::Preference::Existing ? "kept previous choice" : "unavailable; use Minus on title");
 +    }
 +#endif
-@@ -340 +380,7 @@ int main(int argc, char** argv) {
+     mem::init();
+     LoadedModule m{};
+     std::string rpx = config::game_dir + "/code/" + kRpx;
+@@ -363,7 +403,13 @@ int main(int argc, char** argv) {
+     // the host's controllers and keyboard (SDL, input_map) are the game's controller
+     pad::set_source([] {
+         input::PadState p = input::read();
 -        return pad::State{p.buttons, p.lx, p.ly, p.rx, p.ry};
 +        pad::State out{p.buttons, p.lx, p.ly, p.rx, p.ry};
 +#ifdef PMCS_PLAYER
@@ -170,3 +247,52 @@ index f6491c1e016daa510484b87a0868a8b88d7b247d..b5552be9db1b602aeefa633ab48a8fc8
 +        out.ty = p.ty;
 +#endif
 +        return out;
+     });
+     input::set_pro_controller(pad::pro_controller());  // the host's GamePad window stays hidden then
+ #ifdef __SWITCH__
+diff --git a/titles/pmcs/src/lab_frames.cpp b/titles/pmcs/src/lab_frames.cpp
+index f52a599c011148b90e4cb903d919084d7a036f60..aac412be82ddc79707ddb09fa4420ea4df144911 100644
+--- a/titles/pmcs/src/lab_frames.cpp
++++ b/titles/pmcs/src/lab_frames.cpp
+@@ -15,7 +15,11 @@ struct Rec {uint64_t ns,swap,draws,gpuN; uint32_t frames; float scale,busy; bool
+     uint32_t reading,decoding;};
+ static Rec table[48000];
+ static std::atomic<uint32_t> length{0};
++// The measurements are part of the lab build. Keep movie counters in lab_frames.h for the decoder.
+ void push(uint64_t ns,uint64_t draws,bool picture,float scale,double busy,uint64_t samples,uint64_t t0,uint64_t t1,uint64_t t2,uint64_t t3) {
++#ifdef PMCS_PLAYER
++    return;
++#endif
+     const auto i=length.load(std::memory_order_relaxed);
+     if(i>=48000) return;
+     uint64_t calls,fs; fs_stats(calls,fs);
+@@ -33,6 +37,9 @@ static Stall stalls[512];
+ static std::atomic<bool> ready[512]{};
+ static std::atomic<unsigned> inserted{0};
+ void slow(char kind,uint32_t guest,uint32_t key,uint32_t lr,uint64_t ns){
++#ifdef PMCS_PLAYER
++    return;
++#endif
+     if(ns<4000000 || !opening()) return;
+     unsigned i=inserted.fetch_add(1,std::memory_order_relaxed);
+     if(i>=512) return;
+@@ -40,6 +47,9 @@ void slow(char kind,uint32_t guest,uint32_t key,uint32_t lr,uint64_t ns){
+     ready[i].store(true,std::memory_order_release);
+ }
+ void finish() {
++#ifdef PMCS_PLAYER
++    return;
++#endif
+     for(unsigned i=0;i<512 && i<inserted.load();++i) {
+         if(!ready[i].load(std::memory_order_acquire)) continue;
+         const auto& s=stalls[i];
+@@ -84,6 +94,9 @@ static unsigned clockHz(PcvModuleId id) {
+ }
+ #endif
+ void health() {
++#ifdef PMCS_PLAYER
++    return;
++#endif
+     static auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
+     const auto now=std::chrono::steady_clock::now();
+     if(now<deadline) return;
