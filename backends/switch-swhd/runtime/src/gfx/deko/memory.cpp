@@ -4,6 +4,7 @@
 // memory_init (main thread, before the render thread starts).
 #include "dk.h"
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_VTX_PERSIST
+#include "dk_draw.h"  // (yexpshopt) shader_census_requested
 #include "render_prof.h"
 #include "../../platform/cores_switch.h"
 #include "../../yexp/yexp_word_defaults.h"  // (base/p6) the word rules
@@ -222,7 +223,9 @@ void memory_init() {
         }
         LOG("[dk] image heap trace on (WWHD_DK_IMAGE_TRACE): %s, written every 5 s", kTracePath);
     }
-    g_queries = make_block(kQuerySize + kOcclusionQuerySize + kHudQuerySize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "queries");
+    // (yexpshopt) YEXP_SHADER_CENSUS: its samples-passed reports after the load overlay's timestamps, only with the word
+    const uint32_t censusBytes = shader_census_requested() ? shcensus::kMemorySize : 0;
+    g_queries = make_block(kQuerySize + kOcclusionQuerySize + kHudQuerySize + censusBytes, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached, "queries");
     if (!add_chunk(kImageChunkSize))  // the first image heap chunk now: its size shows in the start-up memory figures
         fatal("[dk] image heap: no memory for its first chunk");
 }

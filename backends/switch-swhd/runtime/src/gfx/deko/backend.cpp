@@ -1783,6 +1783,7 @@ void begin_commands() {
 #ifdef YEXP_HOME
     if (yexp::hud::enabled()) hudGpu.frame_start(gpuClock.factor);  // (swhd-base)
 #endif
+    shader_census_frame_start(frame);  // (yexpshopt) YEXP_SHADER_CENSUS, off without the word
     // the lanes' per-frame work (docs/deko3d-plan.md, "P2 lanes")
     surfaces_frame_start();
     shaders_frame_start();

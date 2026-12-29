@@ -27,6 +27,8 @@
 
 #include "dk.h"
 
+#include "shader_census.h"
+
 namespace gfxdk {
 struct Surface;
 
@@ -105,5 +107,11 @@ std::string trace_name(const Surface* s);
 // GPU time per render pass (timestamps by dkCmdBufReportCounter, P3): a pass starts where targets change
 bool gpu_sampling_active();
 void gpu_pass_mark(const char* kind, const Surface* color, const Surface* depth);
+// (yexpshopt) YEXP_SHADER_CENSUS (shader_census.h, shader_census_dk.cpp): samples passed per draw of a sampled frame
+bool shader_census_requested();  // memory_init: reads the word once, sets g_shaderCensusOn
+extern bool g_shaderCensusOn;
+void shader_census_frame_start(uint64_t frame);
+void shader_census_before_draw();
+void shader_census_after_draw(const shcensus::Draw& d);
 
 }  // namespace gfxdk

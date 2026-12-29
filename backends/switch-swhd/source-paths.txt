@@ -24,6 +24,8 @@
 100644 runtime/src/gfx/deko/memory.cpp
 100644 runtime/src/gfx/deko/native_snapshot.h
 100644 runtime/src/gfx/deko/persist_cache.h
+100644 runtime/src/gfx/deko/shader_census.h
+100644 runtime/src/gfx/deko/shader_census_dk.cpp
 100644 runtime/src/gfx/deko/shader_files.cpp
 100644 runtime/src/gfx/deko/shader_files.h
 100644 runtime/src/gfx/deko/shaders/detail_fsh.glsl
@@ -172,6 +174,8 @@
 100644 runtime/tools/yexp_manifest_text_test.cpp
 100644 runtime/tools/yexp_mp_quiet_test.cpp
 100644 runtime/tools/yexp_route_test.cpp
+100755 runtime/tools/yexp_shader_census_mutants.sh
+100644 runtime/tools/yexp_shader_census_test.cpp
 100755 runtime/tools/yexp_so_diag_mutants.sh
 100644 runtime/tools/yexp_so_diag_test.cpp
 100755 runtime/tools/yexp_strict_mul_mutants.sh
@@ -207,6 +211,7 @@
 100644 tools/swhdbase/mutate_pmcs_movie.sh
 100755 tools/swhdbase/mutate_rdvfast.py
 100755 tools/swhdbase/mutate_rect.py
+100644 tools/swhdbase/mutate_shader_cost.py
 100755 tools/swhdbase/mutate_so_cpu.py
 100755 tools/swhdbase/mutate_tex_check.py
 100644 tools/swhdbase/mutate_yexp_pack.py
@@ -233,6 +238,7 @@
 100755 tools/swhdbase/prof_text.py
 100755 tools/swhdbase/remote_full_build.sh
 100755 tools/swhdbase/seed_so_aot_remote.sh
+100644 tools/swhdbase/shader_cost.py
 100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_check_live.py
 100644 tools/swhdbase/test_check_load_so.py
@@ -264,6 +270,7 @@
 100755 tools/swhdbase/test_rect.sh
 100755 tools/swhdbase/test_remote_config.sh
 100755 tools/swhdbase/test_root_resolve.sh
+100644 tools/swhdbase/test_shader_cost.py
 100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp
 100755 tools/swhdbase/test_so_cpu.sh

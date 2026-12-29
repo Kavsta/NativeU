@@ -2686,6 +2686,10 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // whose red and green channels hold the occlusion (1 = none, as on open ground), gets those channels set to 1
     // instead (the draw's own scissor, the targets already bound), so the blur and the composite see no occlusion
     // and the real shadows (the other channels) stay. The pass's inputs are still made.
+    // (yexpshopt) YEXP_SHADER_CENSUS: off without the word; not for the skipped-AO clear (no shader runs)
+    const bool censusDraw = g_shaderCensusOn && !(g_skipAo.load(std::memory_order_relaxed) && is_occlusion(r, false) &&
+                                                  is_occlusion(r, true));
+    if (censusDraw) shader_census_before_draw();
     if (g_skipAo.load(std::memory_order_relaxed) && is_occlusion(r, false) && is_occlusion(r, true)) {
         int slot = 0;
         for (int i = 0; i < 8; i++)
@@ -2714,6 +2718,27 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         dkCmdBufDrawIndexed(R.cmd, mode, indices.count, instances, 0, int32_t(baseVertex) - int32_t(trim), 0);
     } else
         dkCmdBufDraw(R.cmd, mode, count, instances, baseVertex - trim, 0);
+    if (censusDraw) {  // (yexpshopt) YEXP_SHADER_CENSUS
+        shcensus::Draw cd;
+        cd.vs = vs->glslHash;
+        cd.ps = ps->glslHash;
+        const Surface* t = nullptr;
+        for (auto* c : colors)
+            if (c) {
+                t = c;
+                break;
+            }
+        if (!t) t = depth;
+        if (t) {
+            cd.w = t->width;
+            cd.h = t->height;
+        }
+        cd.prim = prim;
+        cd.count = indexed ? indices.count : count;
+        cd.instances = instances;
+        cd.depthTest = depth && (r[REGADDR::DB_DEPTH_CONTROL] & 2) != 0;  // Z_ENABLE (bit 1)
+        shader_census_after_draw(cd);
+    }
     lap(R.perf.submitNs);
     rprof::mark(rprof::kRecord);
 

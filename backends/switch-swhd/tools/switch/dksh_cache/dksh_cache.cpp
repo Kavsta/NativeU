@@ -12,6 +12,8 @@
 //     dksh_cache translate <shader_manifest.bin> <programs.bin> <shadercache_gl.bin> [<reference shadercache_dksh.bin>]
 //                          [--map <file>]
 //         a console's shader manifest translated again from the player's dump (translate.cpp)
+//     dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]
+//         writes glsl_to_deko's output (what uamlib compiles) as <dir>/<hash>.vert / .frag (all sources, or the listed)
 //     dksh_cache dump <shadercache_dksh.bin> <dir>
 //         writes each record's DKSH to <dir>/<hash>_vs.dksh or _ps.dksh (comparisons with the uam CLI)
 //     dksh_cache id
@@ -360,6 +362,31 @@ int compile_all(const char* in, const char* out, const char* failuresPath) {
     printf("compile %s: %zu sources, %zu compiled, %zu failed -> %s; FMUL.FMZ %zu, pattern left as branch %zu\n", in,
            src.size(), ok, failed, out, mulzMatched, mulzMissed);
     return 0;
+
+// (yexpshopt) convert: the glsl_to_deko output (what uamlib compiles) of the listed sources (all when none), as
+// <dir>/<hash>.vert / .frag, for compiling them with another uam build (shader arms, tools/swhdbase/shader_cost.py)
+int convert(const char* in, const char* dir, const std::vector<uint64_t>& only) {
+    std::vector<Wgs1Source> src = load_wgs1(in);
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    size_t n = 0, failed = 0, seen = 0;
+    for (const Wgs1Source& s : src) {
+        if (!only.empty() && std::find(only.begin(), only.end(), s.hash) == only.end()) continue;
+        seen++;
+        ConvertedBindings b;
+        const std::string glsl = glsl_to_deko(s.glsl, s.vertex, &b);
+        if (glsl.empty()) {
+            fprintf(stderr, "%016llx: glsl_to_deko failed: %s\n", (unsigned long long)s.hash, b.error.c_str());
+            failed++;
+            continue;
+        }
+        char name[64];
+        snprintf(name, sizeof name, "/%016llx.%s", (unsigned long long)s.hash, s.vertex ? "vert" : "frag");
+        if (write_file(dir + std::string(name), std::vector<uint8_t>(glsl.begin(), glsl.end()))) n++;
+        else failed++;
+    }
+    printf("%zu converted sources written to %s (%zu asked, %zu failed)\n", n, dir, only.empty() ? seen : only.size(), failed);
+    return (failed || (!only.empty() && seen != only.size())) ? 1 : 0;
 }
 }  // namespace
 
@@ -374,6 +401,14 @@ int main(int argc, char** argv) {
     if (argc == 4 && !strcmp(argv[1], "dump")) return dump(argv[2], argv[3]);
     if (argc == 2 && !strcmp(argv[1], "id")) return id();
     if (argc == 5 && !strcmp(argv[1], "compile")) return compile_all(argv[2], argv[3], argv[4]);
+    if (argc >= 4 && !strcmp(argv[1], "convert")) {
+        std::vector<uint64_t> only;
+        for (int i = 4; i < argc; i++) {
+            const uint64_t h = strtoull(argv[i], nullptr, 16);
+            if (std::find(only.begin(), only.end(), h) == only.end()) only.push_back(h);
+        }
+        return convert(argv[2], argv[3], only);
+    }
     if (argc >= 5 && !strcmp(argv[1], "translate")) {
         const char* reference = nullptr;
         const char* map = nullptr;
@@ -389,6 +424,7 @@ int main(int argc, char** argv) {
             "usage: dksh_cache build <shadercache_gl.bin> <shadercache_dksh.bin>\n"
             "       dksh_cache stress <shadercache_gl.bin> <threads> [first N sources]\n"
             "       dksh_cache coverage <console shadercache_gl.bin> <harvest shadercache_gl.bin>\n"
+            "       dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]\n"
             "       dksh_cache dump <shadercache_dksh.bin> <dir>\n"
             "       dksh_cache id\n"
             "       dksh_cache compile <shadercache_gl.bin> <out.wdk1> <failures.tsv>\n");
