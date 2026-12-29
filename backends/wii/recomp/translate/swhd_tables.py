@@ -14,7 +14,11 @@ to from outside stays an indirect jump.
 What the site becomes (jump()) doesn't trust any of that: the index only picks which case to compare the address really
 loaded (CTR) with, and an address that isn't that case's takes the indirect path as before. So an index out of range,
 or a table the program wrote over, behaves as without the word. The cases keep emit.py's functions for anything that
-still enters one by address."""
+still enters one by address.
+
+What does change is where interrupts are taken: a case entered as a function polled there with every register written
+back; now the loop turn that reaches it polls, with registers in locals, as SWHD's loops do (swhd_ppc.h, PPC_LOOP).
+WII_SWHD_LOOP_POLL=0 (a debugging word) turns those polls off too: a loop made of a switch then has none."""
 import bisect
 
 BCTR = 0x4E800420

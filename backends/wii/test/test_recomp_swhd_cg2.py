@@ -236,8 +236,9 @@ def gqr_leaf(a):
     a.word(merge(6, 2, 5))
     a.word(4 << 26 | 7 << 21 | 0 << 16 | 1 << 11 | 21 << 1)  # ps_add f7, f0, f1
     a.word(psq_st(4, 4, 0))
-    a.word(psq_st(6, 4, 8, w=1))
-    a.word(psq_st(7, 4, 12, i=2))
+    a.word(psq_st(6, 4, 8))                # (what came through GQR1 is in here)
+    a.word(psq_st(4, 4, 16, w=1))
+    a.word(psq_st(7, 4, 20, i=2))
     a.word(psq(57, 1, 3, 48))              # psq_lu
     a.word(psq(61, 1, 4, 32))              # psq_stu
     a.word(4 << 26 | 2 << 21 | 0 << 16 | 3 << 11 | 6 << 1)   # psq_lx f2, 0, r3
@@ -482,12 +483,18 @@ class ProgramsTest(unittest.TestCase):
         # each word alone, and all three without NONLEAF_SP (registers in the Cpu struct where there are calls)
         cls.arms = {w: Translated({"WII_SWHD_NONLEAF_SP": "1", w: "1"}) for w in list(WORDS)[1:]}
         cls.arms["struct"] = Translated({w: "1" for w in list(WORDS)[1:]})
+        # the hot list's layout and inline copies of small leaves, by several workers as a title is translated
+        cls.lists = tempfile.TemporaryDirectory()
+        hot = Path(cls.lists.name) / "hot.txt"
+        hot.write_text("".join("%08X\n" % a for a in cls.on.starts))
+        cls.arms["hot"] = Translated({**WORDS, "WII_SWHD_HOT_LIST": str(hot), "WWHD_RECOMP_JOBS": "4"})
         cls.arms["all"] = cls.on
 
     @classmethod
     def tearDownClass(cls):
         for t in [cls.off, *cls.arms.values()]:
             t.close()
+        cls.lists.cleanup()
 
     def check(self, r, name=""):
         self.assertEqual(r.returncode, 0, name + r.stdout[-4000:] + r.stderr[-2000:])
@@ -509,7 +516,7 @@ class ProgramsTest(unittest.TestCase):
     def reference(self, name):
         """What an arm is compared with under polls: a case merged into its function polls at the loop turn that reaches
         it and no longer as a function entered, so an arm with switches is compared with switches alone."""
-        return self.arms["WII_SWHD_JT_SWITCH"] if name in ("all", "struct") else self.off
+        return self.arms["WII_SWHD_JT_SWITCH"] if name in ("all", "struct", "hot") else self.off
 
     def test_same_results_as_without_the_words(self):
         # with a poll at every loop turn, some of which leave another GQR0 behind: as many polls on both sides
@@ -608,7 +615,8 @@ class ProgramsTest(unittest.TestCase):
                 t = Translated(WORDS, {"swhd_tables.py": change})
                 try:
                     taken = re.search(r"found, (\d+) in their", t.run.stdout)
-                    self.assertTrue(t.run.returncode or taken.group(1) != "7", t.log)
+                    self.assertEqual(t.run.returncode, 0, t.log)
+                    self.assertNotEqual(taken.group(1), "7", t.log)
                 finally:
                     t.close()
 

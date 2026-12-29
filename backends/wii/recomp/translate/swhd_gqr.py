@@ -118,4 +118,4 @@ def transform(text):
             general.append("    %s %s" % (re.sub(r"\bgoto L_", "goto G_", statement), comment))
     tail = lines[last + 1:-1]
     entry = ["    PPC_CHECK_GQR0(G_ENTRY);"] if addresses[0] in needed else []
-    return "\n".join(lines[:first] + entry + fast + tail + ["G_ENTRY: PPC_COLD_LABEL;"] + general + tail + ["}"])
+    return "\n".join(lines[:first] + entry + fast + tail + ["    return;", "G_ENTRY: PPC_COLD_LABEL;"] + general + tail + ["}"])

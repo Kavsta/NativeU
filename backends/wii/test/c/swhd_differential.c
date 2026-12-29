@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
       random_state();
       start = cpu;
       memcpy(before, flat(AREA), AREA_BYTES);
-      struct itimerval t = {{0, 0}, {0, 20000}}, off = {{0, 0}, {0, 0}};
+      struct itimerval t = {{0, 0}, {0, 20000}}, longer = {{0, 0}, {3, 0}}, off = {{0, 0}, {0, 0}};
       hw_digest = 0, dispatched = 0;
       escaping = 1;
       setitimer(ITIMER_REAL, &t, 0);
@@ -185,7 +185,7 @@ int main(int argc, char** argv) {
       memcpy(flat(AREA), before, AREA_BYTES);
       hw_digest = 0, dispatched = 0;
       escaping = 1;
-      setitimer(ITIMER_REAL, &t, 0);
+      setitimer(ITIMER_REAL, &longer, 0);  // (the first side ended: only a loop without end takes this long)
       if (sigsetjmp(escape, 1)) {
         setitimer(ITIMER_REAL, &off, 0); escaping = 0;
         printf("%08x state %d: emit.py's code ran, SWHD's escaped or faulted\n", cases[k].address, s);
