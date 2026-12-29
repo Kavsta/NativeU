@@ -1,0 +1,7 @@
+# Switch backend provenance
+
+The Color Splash EU experiment uses [computerguy526's Switch build](https://github.com/computerguy526/swhd-switch-share/tree/df201c01e87e22d2756cd57dc0d0482aa97fe9c5) at revision `df201c01e87e22d2756cd57dc0d0482aa97fe9c5`. That work builds on [scbl-nx](https://github.com/itouchdennis/scbl-nx), [SwitchWakerHD](https://github.com/centollOS/SwitchWakerHD) and [ZeldaWWHDRecomp](https://github.com/ZeldaWWHDRecomp/ZeldaWWHDRecomp). Credit for the base recompiler, Switch runtime and deko3d implementation stays with their respective authors.
+
+The [upstream notice](https://github.com/computerguy526/swhd-switch-share/blob/df201c01e87e22d2756cd57dc0d0482aa97fe9c5/NOTICE.md) identifies the MPL-covered files and separately marks additions with unresolved terms. The [Mozilla Public License 2.0](LICENSE) applies to covered source and modifications. Preserve the individual notices and [third-party terms](https://github.com/computerguy526/swhd-switch-share/blob/df201c01e87e22d2756cd57dc0d0482aa97fe9c5/THIRD_PARTY.md). No licence is asserted here for files marked `LicenseRef-TBD-by-USER`.
+
+The preparation script retrieves the base from its original repository. The resulting checkout retains its own notices. Review those terms and the licences of your codec dependencies before redistributing any combined build. The NativeU branch supplies changes, build instructions, tests and settings. Game assets, generated game code, compiled packs and NROs remain local.

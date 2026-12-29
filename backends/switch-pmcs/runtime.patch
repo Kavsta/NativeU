@@ -1,0 +1,880 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30a0ee10c4c1da9a0c942623a3f158d11b5a4283..03cace00495367f60cee42f9c4c9fae112b51cb0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -194,0 +195,10 @@ endif()
++
++# Independent local PMCS experiment. Only the movie adapter sees FFmpeg headers.
++if(SCBL_SWITCH AND YEXP_TITLE STREQUAL "pmcs")
++  set(PMCS_CODECS "${CMAKE_CURRENT_SOURCE_DIR}/../codec" CACHE PATH "Local Switch FFmpeg")
++  set_property(SOURCE ${R}/yexp/title_pmcs/pmcs_h264.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
++  foreach(lib avcodec swresample avutil dav1d)
++    target_link_libraries(scbl PRIVATE "${PMCS_CODECS}/lib/lib${lib}.a")
++  endforeach()
++  target_link_libraries(scbl PRIVATE ZLIB::ZLIB)
++endif()
+diff --git a/runtime/src/audio_out.cpp b/runtime/src/audio_out.cpp
+index dc894224f858542c51c27c1c13b395697eba6887..e2c60722235c5f5fa2e1076e6753150f6cd0e71e 100644
+--- a/runtime/src/audio_out.cpp
++++ b/runtime/src/audio_out.cpp
+@@ -0,0 +1 @@
++#include "yexp/title_pmcs/lab_frames.h"
+@@ -135,0 +137,8 @@ void pull(int16_t *out, uint32_t frames) {
++    // Meter actual post-gain samples delivered to audout, excluding underrun padding.
++    labframes::pulled.fetch_add(n, std::memory_order_relaxed);
++    for (uint32_t i=0; i<n*g_channels; ++i) {
++        if (out[i] > 2 || out[i] < -2) {
++            labframes::audible.fetch_add(1,std::memory_order_relaxed);
++            break;
++        }
++    }
+@@ -428,0 +438,4 @@ void push(const int16_t *stereo, int frames) {
++    labframes::pcm.fetch_add(frames, std::memory_order_relaxed);
++    for(int i=0;i<frames*channels;i++) if(stereo[i]!=0) {
++        labframes::active.fetch_add(1,std::memory_order_relaxed);break;
++    }
+diff --git a/runtime/src/gfx/deko/backend.cpp b/runtime/src/gfx/deko/backend.cpp
+index 2f4341ef844fed80cf3259e7cf1153829092aced..08bf3f6da33a8b83c50bb206cb0cfb03e48ccf69 100644
+--- a/runtime/src/gfx/deko/backend.cpp
++++ b/runtime/src/gfx/deko/backend.cpp
+@@ -4,0 +5 @@
++#include "yexp/title_pmcs/lab_frames.h"
+@@ -69,0 +71,4 @@ namespace gx2 { extern bool g_flush_forced; }  // (gx2_core.cpp)
++#include "detail_fsh_dksh.h"
++#include "phase_fsh_dksh.h"
++#include "diagonal_fsh_dksh.h"
++#include "softlimit_fsh_dksh.h"
+@@ -198,0 +204,4 @@ void load_shaders() {
++        {detail_fsh_dksh, detail_fsh_dksh_size, "detail_fsh"},
++        {phase_fsh_dksh, phase_fsh_dksh_size, "phase_fsh"},
++        {diagonal_fsh_dksh, diagonal_fsh_dksh_size, "diagonal_fsh"},
++        {softlimit_fsh_dksh, softlimit_fsh_dksh_size, "softlimit_fsh"},
+@@ -860,0 +870 @@ std::string clock_report() {
++    if (getenv("YEXP_NO_PCV")) return {}; // No clock service in the emulator.
+@@ -1648,3 +1658,38 @@ void set_fxaa(bool on) {
+-// one full-screen triangle (present_vsh) through fxaa_fsh, from src (linear filter, its own grid) into all of dst
+-bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
+-    if (!g_presentOk || !g_shaderOk[kFxaaFs] || !src.valid || !dst.valid) return false;
++int handheld_reconstruction() {
++    // Read after the launcher's environment is installed. Never affect docked
++    // presentation, native-size surfaces, other output sizes, or the FXAA path.
++    static const int strength = [] {
++        const char* v = getenv("YEXP_HANDHELD_DETAIL");
++        if (!v || !*v) return 0;
++        char* end = nullptr;
++        const long n = strtol(v, &end, 10);
++        return *end || n < 1 || n > 100 ? 0 : int(n);
++    }();
++    return g_opMode.load(std::memory_order_relaxed) == 0 && g_winW == 1280 && g_winH == 720 ? strength : 0;
++}
++
++// one full-screen triangle (present_vsh) through fxaa_fsh or detail_fsh, from src (linear filter, its own grid) into all of dst
++bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, int reconstruction) {
++    ShaderId filter = reconstruction ? kDetailFs : kFxaaFs;
++    if (reconstruction) {
++        static const int choice = [] {
++            const char* name = getenv("YEXP_HANDHELD_FILTER");
++            if (!name) return 0;
++            if (!strcmp(name, "phase")) return 1;
++            if (!strcmp(name, "diagonal")) return 2;
++            if (!strcmp(name, "softlimit")) return 3;
++            if (!strcmp(name, "compare") && getenv("PMCS_PORT_SWAPS")) return 4;
++            return 0;
++        }();
++        static constexpr ShaderId filters[] = {kDetailFs, kPhaseFs, kDiagonalFs, kSoftlimitFs};
++        int mode = choice;
++        if (choice == 4) {
++            const uint64_t port = labframes::port.load(), now = labframes::swap.load();
++            const uint64_t elapsed = port && now > port ? now - port : 0;
++            constexpr int order[] = {0,1,2,3,3,2,1,0};
++            mode = elapsed < 440 ? 0 : order[((elapsed - 440) / 90) % 8];
++        }
++        filter = filters[mode];
++        labframes::filterId = mode;
++    }
++    if (!g_presentOk || !g_shaderOk[filter] || !src.valid || !dst.valid) return false;
+@@ -1654,4 +1699,18 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
+-    const int32_t mode[4] = {linear ? 1 : 0, 0, 0, 0};  // fxaa_fsh.glsl, std140
+-    memcpy(u.cpu, mode, sizeof mode);
+-    if (g_traceFrame) trace_event("fxaa %ux%u -> %ux%u", src.pw, src.ph, dst.pw, dst.ph);
+-    gpu_pass_mark("fxaa", nullptr, nullptr);
++    if (reconstruction) {
++        const float size[4] = {1.0f / src.pw, 1.0f / src.ph, 0.01f * reconstruction, 0.0f};
++        memcpy(u.cpu, size, sizeof size);
++    } else {
++        const int32_t mode[4] = {linear ? 1 : 0, 0, 0, 0};
++        memcpy(u.cpu, mode, sizeof mode);
++    }
++    const char* kind = filter == kPhaseFs ? "phase" : filter == kDiagonalFs ? "diagonal" :
++                       filter == kSoftlimitFs ? "softlimit" : reconstruction ? "detail" : "fxaa";
++    if (reconstruction) {
++        static bool logged = false;
++        if (!logged) {
++            LOG("[dk] handheld detail %d%% before HUD, %ux%u -> %ux%u", reconstruction, src.pw, src.ph, dst.pw, dst.ph);
++            logged = true;
++        }
++    }
++    if (g_traceFrame) trace_event("%s %ux%u -> %ux%u", kind, src.pw, src.ph, dst.pw, dst.ph);
++    gpu_pass_mark(kind, nullptr, nullptr);
+@@ -1672 +1731 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
+-    const DkShader* sh[] = {&g_presentShaders[0], &g_shaders[kFxaaFs]};
++    const DkShader* sh[] = {&g_presentShaders[0], &g_shaders[filter]};
+@@ -1684,0 +1744 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
++bool gpu_sampling_active() { return g_gpuPassSampling; }
+@@ -1872,0 +1933 @@ void present() {
++    gpu_pass_mark("window clear", nullptr, nullptr);
+@@ -1892,0 +1954 @@ void present() {
++    gpu_pass_mark("window output", nullptr, nullptr);
+@@ -1951,0 +2014 @@ void present() {
++    labframes::push(t4,R.drawCount,shownPicture!=nullptr,res_scale(),gpuPasses.lastBusyMs,gpuPasses.collected, t0,t1,t2,t3);
+diff --git a/runtime/src/gfx/deko/capture.cpp b/runtime/src/gfx/deko/capture.cpp
+index 38c0f0b8cee35f8cbb47c51fec462bf9df813939..e60a07f10f630a114694e6a7b3ff49c8bef53103 100644
+--- a/runtime/src/gfx/deko/capture.cpp
++++ b/runtime/src/gfx/deko/capture.cpp
+@@ -868 +868,4 @@ void capture_present(const DkImage& window, uint32_t ww, uint32_t wh, const Pres
+-        if (asked == yexp::keys::kUserShot) {
++        if (asked == -1 && getenv("PMCS_RUN_SHOTS")) {
++            snprintf(shot_name, sizeof shot_name, "window-%llu.png", (unsigned long long)frame);
++            shot = 0;
++        } else if (asked == yexp::keys::kUserShot) {
+diff --git a/runtime/src/gfx/deko/dk.h b/runtime/src/gfx/deko/dk.h
+index e132518c1086b82e7a7b5e4a557ec4d089ebe5fb..89ad8d95732362bb1fd2851f71b9aa8498373452 100644
+--- a/runtime/src/gfx/deko/dk.h
++++ b/runtime/src/gfx/deko/dk.h
+@@ -209 +209 @@ void overlay_draw(ImDrawData* d, int ww, int wh);
+-enum ShaderId { kTextVs, kTextFs, kImguiVs, kImguiFs, kDepthOnlyFs, kFxaaFs, kShaderCount };
++enum ShaderId { kTextVs, kTextFs, kImguiVs, kImguiFs, kDepthOnlyFs, kFxaaFs, kDetailFs, kPhaseFs, kDiagonalFs, kSoftlimitFs, kShaderCount };
+diff --git a/runtime/src/gfx/deko/dk_draw.h b/runtime/src/gfx/deko/dk_draw.h
+index e072c82b327f0a62e30378ed271797840ce1bde6..7a5d80c5a901242267810ac21ef3303f4302153e 100644
+--- a/runtime/src/gfx/deko/dk_draw.h
++++ b/runtime/src/gfx/deko/dk_draw.h
+@@ -104,0 +105 @@ std::string trace_name(const Surface* s);
++bool gpu_sampling_active();
+diff --git a/runtime/src/gfx/deko/dk_surfaces.h b/runtime/src/gfx/deko/dk_surfaces.h
+index 2e9979ac26bd22208e4f58bb5f6b2e7ff489815f..d28c89091cf66d95c14dbd222bc9762788cf414f 100644
+--- a/runtime/src/gfx/deko/dk_surfaces.h
++++ b/runtime/src/gfx/deko/dk_surfaces.h
+@@ -41,0 +42 @@ enum class Convert : uint8_t {
++    Z24_PACKED, // 24-bit unorm depth in bits 31..8, stencil in 7..0
+@@ -97,0 +99,2 @@ bool fxaa_enabled();
++// Optional handheld reconstruction for a scaled scene before the HUD (0 = normal blit).
++int handheld_reconstruction();
+@@ -142,0 +146 @@ struct Surface {
++    uint32_t checkVisits = 0;   // schedule follows uses, even with alternating buffers
+@@ -267 +271 @@ void destroy_surface_image(Surface* s);  // image memory and descriptors freed o
+-Surface* feedback_copy(Surface* s);
++Surface* feedback_copy(Surface* s, Surface* const* bound, size_t count);
+@@ -335 +339 @@ bool scale_settled(const Surface* s);
+-bool fxaa_scene(Surface* tv);
++bool fxaa_scene(Surface* tv, int reconstruction = 0);
+@@ -338 +342 @@ bool fxaa_scene(Surface* tv);
+-bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear);
++bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, int reconstruction = 0);
+diff --git a/runtime/src/gfx/deko/draw.cpp b/runtime/src/gfx/deko/draw.cpp
+index d84c69e4eaabc131e6af24627b8b7ba5c9bb2de1..d5446ad8f43025703b19d578cf52ca39aa9bdffc 100644
+--- a/runtime/src/gfx/deko/draw.cpp
++++ b/runtime/src/gfx/deko/draw.cpp
+@@ -598 +598 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
+-            s = feedback_copy(s);
++            s = feedback_copy(s, colors.data(), colors.size());
+@@ -1851,0 +1852,17 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
++    // Some layouts reuse the scene depth attachment after the HUD promotion.
++    // Preserve a single promoted display target through the final overlay.
++    // Discard only a provably inert depth binding. Keep active tests and
++    // writes by matching the depth image to the HUD size for this pass.
++    bool hudDepth = false;
++    if (depth && colors[0] && colors[0]->hudFull && colors[0] == shown_source() &&
++        colors[0]->scale == 1.0f && colors[0]->readFrame == R.frame &&
++        !rectDraw && depth->scalable && depth->width == colors[0]->width &&
++        depth->height == colors[0]->height && !slices[0] && !depthSlice &&
++        std::none_of(colors.begin()+1, colors.end(), [](const Surface* s) { return s != nullptr; })) {
++        LATTE_DB_DEPTH_CONTROL dc;
++        memcpy((void*)&dc, r + REGADDR::DB_DEPTH_CONTROL, 4);
++        const bool ignore = !dc.get_STENCIL_ENABLE() && !dc.get_BACK_STENCIL_ENABLE() &&
++            (!dc.get_Z_ENABLE() || (uint32_t(dc.get_Z_FUNC()) == 7 && !dc.get_Z_WRITE_ENABLE()));
++        if (ignore) depth = nullptr;
++        else hudDepth = true;
++    }
+@@ -1901 +1918,2 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
+-        fit_scale(depth, true);
++        if (hudDepth) rescale_surface(depth, 1.0f, true);
++        else fit_scale(depth, true);
+@@ -1908 +1926 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
+-            if (c->hudFull && depth) c->hudFull = false;
++            if (c->hudFull && depth && !hudDepth) c->hudFull = false;
+@@ -2070 +2088,5 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
+-            const bool smoothed = smooth && fxaa_scene(target);
++            // Reconstruct the final scaled scene once, before any text is drawn. Keep
++            // the 2D engine for off-screen targets and when the shader is unavailable.
++            const int reconstruction = scaled && !smooth && target->fmt.kind == FormatInfo::FLOAT
++                                           ? handheld_reconstruction() : 0;
++            const bool smoothed = (smooth || reconstruction) && fxaa_scene(target, reconstruction);
+@@ -2160 +2182,16 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
+-            gpu_pass_mark("draw", first >= 0 ? colors[first] : nullptr, depth);
++            static const bool detailCensus = [] {
++                const char* s = getenv("YEXP_GPU_DETAIL");
++                return s && *s == '1';
++            }();
++            if (detailCensus && gpu_sampling_active() &&
++                first >= 0 && colors[first]->width == 1280 && colors[first]->height == 720) {
++                // Separate the multiple attachments and single-quad compositors
++                // sharing a common primary format in the coarse census.
++                char label[52];
++                if (prim == 19 && ps)
++                    snprintf(label,sizeof label,"quad %016llX",(unsigned long long)ps->glslHash);
++                else
++                    snprintf(label,sizeof label,"targets %d ps %08X", n, ps ? uint32_t(ps->glslHash) : 0);
++                gpu_pass_mark(label, nullptr, nullptr);
++            } else
++                gpu_pass_mark("draw", first >= 0 ? colors[first] : nullptr, depth);
+diff --git a/runtime/src/gfx/deko/formats.cpp b/runtime/src/gfx/deko/formats.cpp
+index a7da7133def5472350a30803044371eb608fde83..eaecebab958a2f98640bd83157b91cf6165e7fba 100644
+--- a/runtime/src/gfx/deko/formats.cpp
++++ b/runtime/src/gfx/deko/formats.cpp
+@@ -4,0 +5,2 @@
++#include <cstdlib>
++#include "native_snapshot.h"
+@@ -22,0 +25,7 @@ FormatInfo make(DkImageFormat image, uint32_t bpb, FormatInfo::Kind kind = Forma
++bool use_packed_depth() {
++    static const bool on = [] {
++        const char* e = getenv("YEXP_Z24");
++        return e && !strcmp(e, "1");
++    }();
++    return on;
++}
+@@ -47 +56,6 @@ FormatInfo format_lookup(uint32_t fmt, bool isDepth) {
+-            f = make(DkImageFormat_ZF32_X24S8, 4, FormatInfo::FLOAT, Convert::D24S8, 8);
++            // Only the exact UNORM D24_S8 guest format. Floating-point and alternate
++            // interpretations retain the original layout and conversion.
++            if (fmt == 0x11 && use_packed_depth())
++                f = make(DkImageFormat_Z24S8, 4, FormatInfo::FLOAT, Convert::Z24_PACKED);
++            else
++                f = make(DkImageFormat_ZF32_X24S8, 4, FormatInfo::FLOAT, Convert::D24S8, 8);
+@@ -224,0 +239,8 @@ void convert_row(Convert c, const uint8_t* src, uint8_t* dst, uint32_t n) {
++    case Convert::Z24_PACKED:
++        for (uint32_t i = 0; i < n; ++i) {
++            uint32_t v;
++            memcpy(&v, src + 4 * i, sizeof v);
++            v = snapshot::pack_z24(v);
++            memcpy(dst + 4 * i, &v, sizeof v);
++        }
++        break;
+diff --git a/runtime/src/gfx/deko/surfaces.cpp b/runtime/src/gfx/deko/surfaces.cpp
+index 599455fbc51b683946946194733703a7b81098bd..76a96ac9b513547b85dba59584e0cdd570cdeef4 100644
+--- a/runtime/src/gfx/deko/surfaces.cpp
++++ b/runtime/src/gfx/deko/surfaces.cpp
+@@ -13,0 +14 @@
++#include "latte_components.h"
+@@ -33,0 +35 @@
++#include "native_snapshot.h"
+@@ -696 +698 @@ uint32_t sampled_view_id(Surface* s, const uint32_t* texWords) {
+-    const uint32_t sel[4] = {uint32_t(w4.get_DST_SEL_X()), uint32_t(w4.get_DST_SEL_Y()), uint32_t(w4.get_DST_SEL_Z()),
++    uint32_t sel[4] = {uint32_t(w4.get_DST_SEL_X()), uint32_t(w4.get_DST_SEL_Y()), uint32_t(w4.get_DST_SEL_Z()),
+@@ -697,0 +700,7 @@ uint32_t sampled_view_id(Surface* s, const uint32_t* texWords) {
++    // Resolve the effective selection before the identity fast path and descriptor key.
++    static const bool replicate=[] {
++        const char* opt=getenv("YEXP_SINGLE_CHANNEL_REPLICATE");
++        return opt && opt[0]=='1';
++    }();
++    if (replicate)
++        for (auto& channel : sel) channel = gfxdk::sampled_component(s->format, channel, s->fmt.depth, true);
+@@ -737,0 +747 @@ void upload_surface(Surface* s) {
++    const bool intermittent = s->lastCheckedFrame + 1 != R.frame;
+@@ -740,2 +750,2 @@ void upload_surface(Surface* s) {
+-    // changed in the last 64 frames, else every 4th frame. Invalidated ones (dirty) are checked fully
+-    // at once, and every texture fully every 256 frames. The schedule is staggered by a hash of the
++    // changed in the last 64 frames, else every 4th use. Invalidated ones (dirty) are checked fully
++    // at once, and every texture fully every 256 uses. The schedule is staggered by a hash of the
+@@ -744 +754 @@ void upload_surface(Surface* s) {
+-    // full every 4th frame: the sparse samples missed a letter or two, which stayed garbage until the full check
++    // full every 4th use: the sparse samples missed a letter or two, which stayed garbage until the full check
+@@ -747,2 +757,2 @@ void upload_surface(Surface* s) {
+-    // YEXP_TEX_FIRST_N frames (default 32). The rules: tex_check.h (host tests).
+-    const uint64_t phase = R.frame + ((uint32_t(s->addr) * 0x9E3779B1u) >> 20);
++    // YEXP_TEX_FIRST_N uses (default 32). The rules: tex_check.h (host tests).
++    const uint32_t phase = texture_phase(s->addr, s->checkVisits++);
+@@ -755 +765 @@ void upload_surface(Surface* s) {
+-    const TexCheck check = tex_check({R.frame, phase, s->dirty, s->dataSize, s->reuploads, s->changedFrame}, firstN);
++    const TexCheck check = tex_check({R.frame, phase, s->dirty, s->dataSize, s->reuploads, s->changedFrame, intermittent}, firstN);
+@@ -934,0 +945 @@ void resample(Surface* s, SurfaceImage& from, SurfaceImage& to) {
++    gpu_pass_mark("scale pixels", s, nullptr);
+@@ -1068 +1079 @@ constexpr uint64_t kFxaaImageIdle = 300;
+-bool fxaa_scene(Surface* s) {
++bool fxaa_scene(Surface* s, int reconstruction) {
+@@ -1082 +1093 @@ bool fxaa_scene(Surface* s) {
+-        if (!fxaa_pass(s->twin, s->img, linear)) {
++        if (!fxaa_pass(s->twin, s->img, linear, reconstruction)) {
+@@ -1114 +1125 @@ bool fxaa_scene(Surface* s) {
+-    R.perf.fxaaPasses++;
++    if (!reconstruction) R.perf.fxaaPasses++;
+@@ -1547,0 +1559 @@ void blit(Surface* src, uint32_t srcLevel, uint32_t srcLayer, uint32_t sw, uint3
++    gpu_pass_mark("blit pixels", dst, nullptr);
+@@ -1572 +1584,33 @@ void blit(Surface* src, uint32_t srcLevel, uint32_t srcLayer, uint32_t sw, uint3
+-Surface* feedback_copy(Surface* s) {
++namespace {
++struct RecentCopy {
++    Surface *src = nullptr, *dst = nullptr;
++    snapshot::Version version{};
++    bool enabled() const {
++        static const bool on = env_flag("YEXP_FEEDBACK_REUSE", false);
++        return on;
++    }
++    void record(Surface* a, Surface* b) {
++        if (!enabled() || !snapshot::compatible(a,b) || a->img.type != DkImageType_2D ||
++            b->img.type != DkImageType_2D || cpu_read_surface(b)) return;
++        src = a; dst = b;
++        version = {R.frame, R.textureEpoch, a->writeSeq, b->writeSeq};
++    }
++    Surface* lookup(Surface* s, Surface* const* bound, size_t count) const {
++        if (!s || s != src || version.frame != R.frame || version.epoch != R.textureEpoch ||
++            !snapshot::compatible(s,dst) ||
++            !version.matches({R.frame,R.textureEpoch,s->writeSeq,dst->writeSeq})) return nullptr;
++        for (size_t i = 0; i < count; ++i) if (bound[i] == dst) return nullptr;
++        // sync_draw_sample() will track the pending transfer and subsequent reads
++        // against the actual destination. No sampling from a bound attachment.
++        return dst;
++    }
++} recentCopy;
++}
++Surface* feedback_copy(Surface* s, Surface* const* bound, size_t count) {
++    if (Surface* prior = recentCopy.lookup(s, bound, count)) {
++        if (g_traceFrame) trace_event("reuse snapshot %s of %s", trace_name(prior).c_str(), trace_name(s).c_str());
++        static bool logged = false;
++        if (!logged) { LOG("[dk] using matching colour snapshot"); logged = true; }
++        prior->useFrame = R.frame + 1;
++        return prior;
++    }
+@@ -1603,0 +1648 @@ Surface* feedback_copy(Surface* s) {
++            gpu_pass_mark("feedback pixels", s, nullptr);
+@@ -1644,0 +1690 @@ Surface* volume_source(Surface* s, const uint32_t* texWords) {
++        gpu_pass_mark("feedback pixels", s, nullptr);
+@@ -2115,0 +2162 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
++            gpu_pass_mark("surface copy", dst, nullptr);
+@@ -2121,0 +2169,2 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
++        if (!gpuLevel && !srcSlice && !dstSlice && cw == gpuSrc->width && ch == gpuSrc->height)
++            recentCopy.record(gpuSrc, dst);
+@@ -2256,0 +2306 @@ void copy_scan(Surface* src, std::unique_ptr<Surface>& scan) {
++    gpu_pass_mark("scan copy", src, nullptr);
+diff --git a/runtime/src/gfx/deko/tex_check.h b/runtime/src/gfx/deko/tex_check.h
+index 1847558d1e9ec9370ee7db5878bf8ea72099fb5b..31f2198ac2dbaaa1734279b516dbf883aed2b65f 100644
+--- a/runtime/src/gfx/deko/tex_check.h
++++ b/runtime/src/gfx/deko/tex_check.h
+@@ -8,2 +8,2 @@
+-//   frames (staggered by address). Default 32 = the old rule. 256 = only the every-256-frames full check of every
+-//   texture (the first change the sparse samples miss then shows up to 256 frames late, ~4 s at 60 fps; one with
++//   uses (staggered by address). Default 32 = the old rule. 256 = only the every-256-uses full check of every
++//   texture (the first change the sparse samples miss then shows up to 256 uses late; one with
+@@ -11 +11 @@
+-// A texture changed before (reuploads > 0) keeps its every-4th-frame / every-frame rule whatever N is.
++// A texture changed before (reuploads > 0) keeps its every-4th-use / every-frame rule whatever N is.
+@@ -26,0 +27,7 @@ inline uint32_t tex_first_n_parse(const char* v) {
++// Advance per texture, once per observed frame. A frame-number stagger can
++// otherwise exclude one member of a rotating set forever (e.g. video planes
++// read on even frames, checked only on odd frames after a long white fade).
++inline uint32_t texture_phase(uint32_t address, uint32_t visits) {
++    return visits + ((address * 0x9E3779B1u) >> 20);
++}
++
+@@ -35 +42 @@ struct TexCheckIn {
+-    uint64_t phase;         // frame + the texture's address stagger
++    uint64_t phase;         // visit index + the texture's address stagger
+@@ -39,0 +47 @@ struct TexCheckIn {
++    bool intermittent = false; // a different frame intervened since last use
+@@ -46 +54 @@ inline TexCheck tex_check(const TexCheckIn& s, uint32_t firstN) {
+-    // frame for 120 frames after a change, else every 4th frame
++    // frame for 120 frames after a change, else every 4th use
+@@ -50 +58 @@ inline TexCheck tex_check(const TexCheckIn& s, uint32_t firstN) {
+-    // (its first change) every firstN frames
++    // (its first change) every firstN uses
+@@ -52,0 +61,4 @@ inline TexCheck tex_check(const TexCheckIn& s, uint32_t firstN) {
++    // React immediately when a previously streaming plane starts changing
++    // again. Only probe a few words on an unscheduled visit. A difference
++    // still goes through the full content check before an upload.
++    if (s.intermittent && s.reuploads > 1 && s.dataSize <= kSmall) return TexCheck::Sparse;
+diff --git a/runtime/src/hle/ax.cpp b/runtime/src/hle/ax.cpp
+index 215d3a562a2bd419fa32f991eaaeca13661e2931..788a58feb3324d2f5e83af0ad08a2983b9c05c66 100644
+--- a/runtime/src/hle/ax.cpp
++++ b/runtime/src/hle/ax.cpp
+@@ -0,0 +1,3 @@
++#include "../yexp/title_pmcs/dsp_block.h"
++#include "../yexp/title_pmcs/lab_frames.h"
++#include "../yexp/yexp_guest_guard.h"
+@@ -683 +686,9 @@ void frame_thread() {
+-        double stretch = 1.0 + std::clamp(level * 0.15, -0.15, 0.05);
++        // A virtual device that takes <45.7k frames/s cannot drain even the
++        // slowest producer. Allow a wider correction only above twice the
++        // target queue depth. Keep the normal console control curve intact.
++        static const bool elastic = [] {
++            const char* v = std::getenv("YEXP_AX_ELASTIC");
++            return v && v[0] == '1';
++        }();
++        const double ceiling = elastic ? std::clamp(0.05 + (level - 1.) * 0.04, 0.05, 0.15) : 0.05;
++        double stretch = 1.0 + std::clamp(level * 0.15, -0.15, ceiling);
+@@ -1313 +1324,21 @@ HLE(snd_core, AXSetVoiceRmtIIRCoefs) {}
+-HLE(snd_core, AXDecodeAdpcmData) { LOG("[ax] AXDecodeAdpcmData called (not implemented)"); }
++HLE(snd_core, AXDecodeAdpcmData) {
++    // Bounded one-frame DSP stream call used to calculate new loop history.
++    // Each successive call retains the base pointer but advances the nibble offset.
++    const uint32_t base=c->r[3], ctx=c->r[4], n=c->r[5], out=c->r[6];
++    const auto valid=[](uint64_t p,uint32_t length) {
++        return p>=4096 && p+length<=0x100000000ULL &&
++               yexp::guest_guard::check(uint32_t(p),length,"AXDecodeAdpcmData");
++    };
++    const auto fail=[] { labframes::unsupported.fetch_add(1,std::memory_order_relaxed); };
++    if (base<4096 || !n || n>14 || !valid(ctx,0x44) || !valid(out,n*2)) return fail();
++    const uint32_t cur=ld32(ctx+0x18);
++    const uint64_t src=uint64_t(base)+(cur>>4)*8;
++    if ((cur&15)!=2 || !valid(src,1+(n+1)/2)) return fail();
++    const uint16_t ps=ld16(ctx+0x3e);
++    const uint32_t coef=ctx+0x1c+((ps>>4)&7)*4;
++    int16_t samples[14];
++    pmcs::dsp_block(mem::ptr(uint32_t(src)),ps,int16_t(ld16(coef)),int16_t(ld16(coef+2)),
++                    int16_t(ld16(ctx+0x40)),int16_t(ld16(ctx+0x42)),samples,n);
++    for(uint32_t i=0;i<n;i++) st16(out+i*2,uint16_t(samples[i]));
++    labframes::decoded.fetch_add(1,std::memory_order_relaxed);
++}
+diff --git a/runtime/src/hle/coreinit_mem.cpp b/runtime/src/hle/coreinit_mem.cpp
+index ec7bbf999be2e4208a156869a4dc21dba0b38c07..918c2c07293d06f3a7558f9dcef89de8f6341132 100644
+--- a/runtime/src/hle/coreinit_mem.cpp
++++ b/runtime/src/hle/coreinit_mem.cpp
+@@ -3,0 +4,2 @@
++#include <cstdlib>
++#include "exp_fit.h"
+@@ -19,0 +22,2 @@ struct ExpHeap {
++    std::unique_ptr<ExpFit> index;
++
+@@ -22,0 +27 @@ struct ExpHeap {
++        index.reset();
+@@ -33,0 +39,17 @@ struct ExpHeap {
++        // Build lazily, also after savestate restore. Small heaps and unusual
++        // alignments retain the original walk. Every update runs under g_mem_mutex.
++        if (free.size() >= 64 && !index) {
++            static const bool enable = [] { const char* e = std::getenv("YEXP_EXP_INDEX"); return e && *e == '1'; }();
++            if (enable) {
++                index = std::make_unique<ExpFit>();
++                for (const auto& f : free) index->set(f.first, f.second);
++            }
++        }
++        if (index && a <= 4096 && !(a & (a - 1))) {
++            uint32_t bs = index->find(size, a, from_top);
++            if (bs == UINT32_MAX) return 0;
++            auto it = free.find(bs);
++            uint32_t user = (from_top ? bs + it->second - size : bs + a - 1) & ~(a - 1);
++            take(it, user, size);
++            return user;
++        }
+@@ -60,0 +83,4 @@ struct ExpHeap {
++        if (index) {
++            index->set(bs, user - bs);
++            if (tail) index->set(user + size, tail);
++        }
+@@ -81,0 +108 @@ struct ExpHeap {
++            if (index) index->set(nx->first, 0);
+@@ -83,0 +111 @@ struct ExpHeap {
++        if (index) index->set(n->first, n->second);
+diff --git a/runtime/src/hle/fs.cpp b/runtime/src/hle/fs.cpp
+index 4d563ef49d56f78a95183b19587a3e6ae6897001..f65f18f21a9dbc8774ac610fbe5711d79da6bbc0 100644
+--- a/runtime/src/hle/fs.cpp
++++ b/runtime/src/hle/fs.cpp
+@@ -24,0 +25,3 @@
++#if defined(__SWITCH__) && defined(YEXP_HOME)
++#include "../yexp/title_pmcs/lab_frames.h"
++#endif
+@@ -313 +316 @@ HLE(coreinit, FSCloseFile) {
+-static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f) {
++static size_t read_guest_data(uint32_t dst, size_t bytes, FILE* f) {
+@@ -320,0 +324,21 @@ static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f) {
++static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f, uint32_t handle) {
++#if defined(__SWITCH__) && defined(YEXP_HOME)
++    const auto t=std::chrono::steady_clock::now();
++    labframes::readsPending.fetch_add(1, std::memory_order_relaxed);
++    const size_t n = read_guest_data(dst, bytes, f);
++    labframes::readsPending.fetch_sub(1, std::memory_order_relaxed);
++    labframes::readUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
++        std::chrono::steady_clock::now()-t).count(), std::memory_order_relaxed);
++    bool movie=false;
++    {
++        std::lock_guard<std::mutex> lk(g_fs_mutex);
++        auto it=g_files.find(handle);
++        movie = it!=g_files.end() && it->second.path.find(".mp4")!=std::string::npos;
++    }
++    (movie?labframes::movieBytes:labframes::otherBytes).fetch_add(n,std::memory_order_relaxed);
++    return n;
++#else
++    (void)handle;
++    return read_guest_data(dst,bytes,f);
++#endif
++}
+@@ -333 +357,2 @@ HLE(coreinit, FSReadFile) {
+-    FILE* f = file(arg(c, 5));
++    const uint32_t handle = arg(c, 5);
++    FILE* f = file(handle);
+@@ -340 +365 @@ HLE(coreinit, FSReadFile) {
+-        n = fread_guest(dst, (size_t)size * count, f);
++        n = fread_guest(dst, (size_t)size * count, f, handle);
+@@ -348 +373,2 @@ HLE(coreinit, FSWriteFile) {
+-    FILE* f = file(arg(c, 5));
++    const uint32_t handle = arg(c, 5);
++    FILE* f = file(handle);
+@@ -457 +483,2 @@ HLE(coreinit, FSReadFileWithPos) {
+-    FILE* f = file(arg(c, 6));
++    const uint32_t handle = arg(c, 6);
++    FILE* f = file(handle);
+@@ -464 +491 @@ HLE(coreinit, FSReadFileWithPos) {
+-        n = fread_guest(dst, (size_t)size * count, f);
++        n = fread_guest(dst, (size_t)size * count, f, handle);
+@@ -494 +521,2 @@ HLE(coreinit, FSWriteFileWithPos) {
+-    FILE* f = file(arg(c, 6));
++    const uint32_t handle = arg(c, 6);
++    FILE* f = file(handle);
+diff --git a/runtime/src/platform/core_switch.cpp b/runtime/src/platform/core_switch.cpp
+index 006e95a0e804f83ff147a212c63979b7ff4092c5..52fb4027f1d314d100be5cd0c64449f581573a00 100644
+--- a/runtime/src/platform/core_switch.cpp
++++ b/runtime/src/platform/core_switch.cpp
+@@ -144,0 +145,47 @@ namespace {
++// Adapted from the local NativeU nx_platform.cpp loader fallback.
++// nxmem: our own process handle (svcMapProcessCodeMemory refuses the pseudo handle). hbloader passes one in the
++// homebrew ABI; otherwise (Ryujinx NRO loader) copy CUR_PROCESS_HANDLE to ourselves over a private session, the way
++// hbloader itself gets it.
++Handle g_self_handle = INVALID_HANDLE;
++void self_handle_receiver(void* arg) {
++    Handle session = static_cast<Handle>(reinterpret_cast<uintptr_t>(arg));
++    void* tls = armGetTls();
++    HipcMetadata none{};
++    hipcMakeRequest(tls, none);
++    s32 index = 0;
++    if (R_SUCCEEDED(svcReplyAndReceive(&index, &session, 1, INVALID_HANDLE, UINT64_MAX))) {
++        const HipcParsedRequest r = hipcParseRequest(tls);
++        if (r.meta.num_copy_handles == 1) g_self_handle = r.data.copy_handles[0];
++    }
++    svcCloseHandle(session);
++}
++Handle own_process_handle(const char** how) {
++    const Handle env = envGetOwnProcessHandle();
++    if (env != INVALID_HANDLE && env != 0) {
++        *how = "homebrew ABI";
++        return env;
++    }
++    *how = "self session";
++    Handle server = INVALID_HANDLE, client = INVALID_HANDLE;
++    if (R_FAILED(svcCreateSession(&server, &client, 0, 0))) return INVALID_HANDLE;
++    Thread t;
++    if (R_FAILED(threadCreate(&t, self_handle_receiver, reinterpret_cast<void*>(static_cast<uintptr_t>(server)), nullptr,
++                              0x4000, 0x2C, -2))) {
++        svcCloseHandle(server);
++        svcCloseHandle(client);
++        return INVALID_HANDLE;
++    }
++    if (R_FAILED(threadStart(&t))) {
++        threadClose(&t); svcCloseHandle(server); svcCloseHandle(client);
++        return INVALID_HANDLE;
++    }
++    HipcMetadata meta{};
++    meta.num_copy_handles = 1;
++    hipcMakeRequest(armGetTls(), meta).copy_handles[0] = CUR_PROCESS_HANDLE;
++    svcSendSyncRequest(client);  // returns once the receiver closed its end
++    svcCloseHandle(client);
++    threadWaitForExit(&t);
++    threadClose(&t);
++    return g_self_handle;
++}
++
+@@ -166 +213,4 @@ void core_switch::init_memory() {
+-    Handle self = envGetOwnProcessHandle();
++    const char* source = nullptr;
++    Handle self = own_process_handle(&source);
++    if (!self || self==INVALID_HANDLE) fatal("guest memory: no application handle");
++    LOG("[mem] own handle from %s",source);
+@@ -205 +255 @@ unsigned core_switch::release_memory() {
+-    const Handle self = envGetOwnProcessHandle();
++    const Handle self = g_self_handle!=INVALID_HANDLE ? g_self_handle : envGetOwnProcessHandle();
+@@ -210,0 +261,4 @@ unsigned core_switch::release_memory() {
++    if(g_self_handle!=INVALID_HANDLE) {
++        svcCloseHandle(g_self_handle);
++        g_self_handle=INVALID_HANDLE;
++    }
+diff --git a/runtime/src/platform/input_switch.cpp b/runtime/src/platform/input_switch.cpp
+index 92520286d796f2c33d306f0541995098431f405b..f985f91639669c569dfae3ab7349bc37311ad1f0 100644
+--- a/runtime/src/platform/input_switch.cpp
++++ b/runtime/src/platform/input_switch.cpp
+@@ -438 +438,2 @@ void set_pro_controller(bool on) {
+-    gfxsw::set_gamepad_view(!on && screen_mode::single_screen());
++    const char* tv = getenv("PMCS_TV");
++    gfxsw::set_gamepad_view(!on && screen_mode::single_screen() && !(tv && *tv == '1'));
+diff --git a/runtime/src/threads.cpp b/runtime/src/threads.cpp
+index 5408a940116baa6ccd9ee28f9249699884c685c8..b3196ebd55db87ba0b3b5ae3cbbeeb3126f82391 100644
+--- a/runtime/src/threads.cpp
++++ b/runtime/src/threads.cpp
+@@ -14,0 +15,19 @@
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++#include "yexp/title_pmcs/lab_frames.h"
++// Promote only frame producers, only while a movie is active. Never change
++// Espresso priority or outrank host rendering, alarms and audio. The loader
++// and AVC may execute concurrently on the original, time-sliced host tier.
++static thread_local bool movieProducer=false;
++static void movie_priority() {
++    if(!movieProducer) return;
++    static thread_local s32 previous=-1;
++    const bool movie=labframes::movies.load(std::memory_order_relaxed)!=0;
++    if(movie && previous<0) {
++        s32 p;
++        if(R_SUCCEEDED(svcGetThreadPriority(&p,threadGetCurHandle())) && (p==0x3a||p==0x3b) &&
++           R_SUCCEEDED(svcSetThreadPriority(threadGetCurHandle(),0x39))) previous=p;
++    } else if(!movie && previous>=0) {
++        if(R_SUCCEEDED(svcSetThreadPriority(threadGetCurHandle(),previous))) previous=-1;
++    }
++}
++#endif
+@@ -298,0 +318,3 @@ static void core_acquire(HostThread* t) {
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    const uint32_t holder = k.owner ? k.owner->guest : 0;
++#endif
+@@ -324,0 +347,4 @@ static void core_acquire(HostThread* t) {
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    if(queued && now-start>=std::chrono::milliseconds(4))
++        labframes::slow('Q',t->guest,holder,t->cpu.lr,std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count());
++#endif
+@@ -330,0 +357,3 @@ static void core_acquire(HostThread* t) {
++#ifdef YEXP_TITLE_PMCS
++    movie_priority();
++#endif
+@@ -347,0 +377,3 @@ static void core_release(HostThread* t) {
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++        if(held>=4000000) labframes::slow('H',t->guest,t->held_core,t->cpu.lr,held);
++#endif
+@@ -973,0 +1006,6 @@ static void* thread_main(void* p) {
++#endif
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    const char* qos=getenv("YEXP_MOVIE_QOS");
++    movieProducer=qos && !strcmp(qos,"1") && host::core_layout_on() &&
++        (ht->is_main || name.rfind("gfx::dr::Manager(",0)==0);
++    if(movieProducer) LOG("[movie-qos] registered %08X",ht->guest);
+@@ -1297,0 +1336,4 @@ HLE(coreinit, OSYieldThread) {
++#if defined(YEXP_TITLE_PMCS)
++// Diagnostic only. Observes the real caller and ring state, never mutates guest state.
++extern void pmcs_movie_poll(Cpu*);
++#endif
+@@ -1298,0 +1341,3 @@ HLE(coreinit, OSSleepTicks) {
++#if defined(YEXP_TITLE_PMCS)
++    if (c->lr == 0x02434C78u) pmcs_movie_poll(c);
++#endif
+@@ -1774,0 +1820,4 @@ HLE(coreinit, OSWaitEvent) {
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    const bool measure=t_self && t_self->is_main && labframes::opening();
++    const auto t0=measure?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
++#endif
+@@ -1775,0 +1825,4 @@ HLE(coreinit, OSWaitEvent) {
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    if(measure) labframes::slow('E',t_self->guest,arg(c,0),c->lr,
++        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count());
++#endif
+diff --git a/runtime/src/yexp/title_pmcs/pmcs_heaps.cpp b/runtime/src/yexp/title_pmcs/pmcs_heaps.cpp
+index d57c05ad7c0e31c06a2e37058b95199e6c3394e2..f6a63dfe2c0c277acc46ed48c63f9ff4d033f7ca 100644
+--- a/runtime/src/yexp/title_pmcs/pmcs_heaps.cpp
++++ b/runtime/src/yexp/title_pmcs/pmcs_heaps.cpp
+@@ -9,2 +9,2 @@
+-// - YEXP_PMCS_SKIP_MOVIE=1 (default; 0 plays it): the intro movie's allocator (made at 0x0243348C) gets no heap, so
+-//   the game skips the movie (this port has no H.264 decoder).
++// - YEXP_PMCS_SKIP_MOVIE=1 (diagnostic only; 0 plays it by default): the intro movie's allocator (made at 0x0243348C) gets no heap, so
++//   the game skips the movie (the local build supplies the H.264 decoder).
+@@ -40 +40 @@ uint32_t yexp_title_allocator_heap(uint32_t lr, uint32_t heap) {
+-    static const bool skip = word_on("YEXP_PMCS_SKIP_MOVIE", true);
++    static const bool skip = word_on("YEXP_PMCS_SKIP_MOVIE", false);
+@@ -46,0 +47,127 @@ uint32_t yexp_title_allocator_heap(uint32_t lr, uint32_t heap) {
++
++#include <memory>
++#include <chrono>
++#include "pmcs_lz.h"
++#include "../yexp_guest_guard.h"
++#include "lab_frames.h"
++namespace {
++using Tick = std::chrono::steady_clock;
++struct UnpackSample {
++    uint32_t swap, bytes, length, work, wait, total, single;
++};
++UnpackSample jobs[4096];
++std::atomic<bool> published[4096]{};
++std::atomic<unsigned> jobCount{0}, declined{0}, small{0};
++unsigned elapsed(Tick::time_point a, Tick::time_point b) {
++    return unsigned(std::chrono::duration_cast<std::chrono::microseconds>(b-a).count());
++}
++}
++extern "C" int pmcs_unpack(uint32_t src, uint32_t bytes, uint32_t dst, uint32_t len, unsigned single) {
++    static const bool on = word_on("YEXP_PMCS_LZ", false);
++    if (!on) return 0;
++    if (len < 4096) { ++small; return 0; }
++    if (bytes <= 8 || bytes > (24u<<20) || len > (48u<<20) || !src || !dst ||
++        uint64_t(src)+bytes > 0x100000000ull || uint64_t(dst)+len > 0x100000000ull ||
++        !yexp::guest_guard::check(src,bytes,"archive input") ||
++        !yexp::guest_guard::check(dst,len,"archive output") ||
++        !pmcs_lz::matches(mem::ptr(src), bytes, len)) { ++declined; return 0; }
++    const auto t0 = Tick::now();
++    const uint32_t swap = uint32_t(labframes::swap.load());
++    // Compressed bytes can overlap their destination. Only private storage
++    // is touched while the guest CPU is free for the movie and audio threads.
++    const bool release = len >= 65536;
++    std::unique_ptr<uint8_t[]> scratch(new (std::nothrow) uint8_t[len + (release ? bytes : 0)]);
++    if (!scratch) { ++declined; return 0; }
++    bool ok;
++    auto t1 = t0, t2 = t0;
++    if (release) {
++        std::memcpy(scratch.get()+len, mem::ptr(src), bytes);
++        BlockingScope unlock;
++        t1 = Tick::now();
++        ok = pmcs_lz::decode(scratch.get()+len, bytes, scratch.get(), len);
++        t2 = Tick::now();
++    } else {
++        ok = pmcs_lz::decode(mem::ptr(src), bytes, scratch.get(), len);
++        t2 = Tick::now();
++    }
++    const auto t3 = Tick::now();
++    if (!ok) { ++declined; return 0; }
++    std::memcpy(mem::ptr(dst),scratch.get(),len);
++    auto i = jobCount.fetch_add(1);
++    if (i < 4096) {
++        jobs[i] = {swap,bytes,len,elapsed(t1,t2),elapsed(t2,t3),elapsed(t0,Tick::now()),single};
++        published[i].store(true,std::memory_order_release);
++    }
++    return 1;
++}
++void pmcs_lz_report() {
++    const unsigned n = jobCount.load();
++    LOG("[archive] native=%u small=%u fallback=%u", n, small.load(), declined.load());
++    for (unsigned i=0; i<std::min(n,4096u); ++i) {
++        if (!published[i].load(std::memory_order_acquire)) continue;
++        auto& j=jobs[i];
++        if (j.length >= 131072 || j.total >= 2000)
++            LOG("[archive] swap=%u bytes=%u len=%u decode=%u wait=%u total=%u single=%u",
++                j.swap,j.bytes,j.length,j.work,j.wait,j.total,j.single);
++    }
++}
++
++#include "../../audio_out.h"
++void pmcs_movie_poll(Cpu* c) {
++    static const bool observe = word_on("YEXP_AUDIO_POLL", false);
++    if (!observe) return;
++    const unsigned frame = labframes::videos.load();
++    if (frame < 2410) return;
++    const unsigned swap = labframes::swap.load();
++    static std::atomic<unsigned> last{0};
++    unsigned prev = last.load();
++    if (swap-prev < 24 || !last.compare_exchange_strong(prev,swap)) return;
++    auto valid=[](uint32_t a) {return a >= 0x10000000 && a < 0x4ffff000;};
++    const auto sp = c->r[1], player = c->r[31];
++    if (!valid(sp) || !valid(player)) return;
++    const auto ring = ld32(player+0xb0);
++    if (!valid(ring)) return;
++    const auto w = ld16(ring+0x54), r = ld16(ring+0x56);
++    if (w>=64 || r>=64) return;
++    LOG("[audio-poll] f=%u swap=%u caller=%08X queue=%d state=%08X cmd=%02x status=%02x tail=%02x pos=%u end=%u w=%u r=%u slot=%u stamp=%u",
++        frame,swap,ld32s(sp+20),audio::buffered_frames(),ld32(player+0xb4),ld8(ring+0x40),ld8(ring+0x41),
++        ld8(ring+0x42),ld32(ring+0x3c),ld32(ring+0x4c),w,r,ld8(ring+0x5c+8*w),ld32(ring+0x58+8*r));
++}
++
++#include "movie_assets.h"
++namespace {
++// Live guest flags at manager +0x130 (stop), +0x131 (busy), +0x132
++// (asynchronous). See 0211AA64/0211AAA0 for the paired idle-only transitions.
++// Ownership is single-core. The final report reads only atomic counters.
++pmcs_assets::Lease assetLease;
++uint32_t workerManager;
++std::atomic<unsigned> assetCounts[12]{};
++}
++extern "C" void pmcs_asset_step(Cpu* c, unsigned kind, uint32_t m) {
++    static const bool on=word_on("YEXP_MOVIE_ASSETS",false);
++    if (!on || c->core!=1 || !m) return;
++    const bool movie=labframes::movies.load(std::memory_order_relaxed)!=0;
++    if (kind==0) {
++        if (c->main_thread) return;
++        if (!workerManager) workerManager=m;
++    }
++    if (m!=workerManager) return;
++    if (kind==1) { workerManager=0; assetLease={}; return; }
++    if (movie && kind>0 && kind<=8) ++assetCounts[kind];
++    if (kind==5) { assetLease.guest_request(movie); return; }
++    if (kind==0 ? !assetLease.owned || movie : (!c->main_thread || (kind!=2 && kind!=3))) return;
++    if (!movie && !assetLease.owned && !assetLease.declined) return;
++    // Standard, non-forced work only. The existing readiness and per-object
++    // tests, locks and completion methods are shared with synchronous loading.
++    const auto change=assetLease.poll(movie,!ld8(m+0x130),ld8(m+0x131),ld8(m+0x132),c->main_thread);
++    if (change!=pmcs_assets::keep) {
++        const bool enable=change==pmcs_assets::enable;
++        st8(m+0x132,enable?1:0);
++        ++assetCounts[enable?9:10];
++    }
++}
++void pmcs_asset_report() {
++    LOG("[assets] start=%u restore=%u boundary=%u normal=%u forced=%u requests=%u worker=%u limited=%u sync=%u",
++        assetCounts[9].load(),assetCounts[10].load(),assetCounts[2].load(),assetCounts[3].load(),
++        assetCounts[4].load(),assetCounts[5].load(),assetCounts[6].load(),assetCounts[7].load(),assetCounts[8].load());
++}
+diff --git a/runtime/src/yexp/yexp_exit_switch.cpp b/runtime/src/yexp/yexp_exit_switch.cpp
+index 1d66f584ec4eac231e66e29779d24278ea743ab1..c9812da913adfe85719dc4d9dbf3acc5e5230b41 100644
+--- a/runtime/src/yexp/yexp_exit_switch.cpp
++++ b/runtime/src/yexp/yexp_exit_switch.cpp
+@@ -12,0 +13 @@
++#include "yexp/title_pmcs/lab_frames.h"
+@@ -532,0 +534,7 @@ bool main_loop_tick() {
++    static const auto stop=[] {const auto* e=getenv("PMCS_PORT_SWAPS");return e?strtoull(e,nullptr,10):0ull;}();
++    labframes::health();
++    if(!exit_requested() && stop && labframes::port.load() && labframes::swap.load()>=labframes::port.load()+stop) {
++        LOG("[lab] port window complete target=%llu",stop);
++        yexp_unimpl_dump();
++        request_exit("PMCS_PORT_COMPLETE");
++    }
+@@ -534,0 +543 @@ bool main_loop_tick() {
++        static const bool flushed=(labframes::finish(),true); (void)flushed;
+diff --git a/runtime/src/yexp/yexp_fresh.h b/runtime/src/yexp/yexp_fresh.h
+index a367fd5b26b3dd14d562a2864cfb9edff5dd0cdd..1afc9b808bf768397bc6cea25268d5370fd6c59b 100644
+--- a/runtime/src/yexp/yexp_fresh.h
++++ b/runtime/src/yexp/yexp_fresh.h
+@@ -84 +84 @@ inline const char* status_of(std::string_view reason) {
+-    if (reason == "YEXP_EXIT_AFTER_S" || reason == "exit chord") return "ok";
++    if (reason == "PMCS_PORT_COMPLETE" || reason == "YEXP_EXIT_AFTER_S" || reason == "exit chord") return "ok";
+diff --git a/runtime/src/yexp/yexp_route.cpp b/runtime/src/yexp/yexp_route.cpp
+index cbb6191892b9105ed7260bc5eedd0c9da0730034..d8b80633dc3c5213da76a335805d30a1d5b55ebf 100644
+--- a/runtime/src/yexp/yexp_route.cpp
++++ b/runtime/src/yexp/yexp_route.cpp
+@@ -19,0 +20 @@
++#include "yexp/title_pmcs/lab_frames.h"
+@@ -201,0 +203 @@ void route_on_swap() {
++    labframes::swap=swap;
+@@ -250,0 +253 @@ void route_file_open(const std::string& path) {
++    if(m.name=="port")labframes::port=swap;
+diff --git a/runtime/src/yexp/yexp_stats.cpp b/runtime/src/yexp/yexp_stats.cpp
+index 76890c21e8f5c46f0233fbb44ecfe837d2a11c72..1d39c616b59c5de1263742646ee493e8fc773eab 100644
+--- a/runtime/src/yexp/yexp_stats.cpp
++++ b/runtime/src/yexp/yexp_stats.cpp
+@@ -7,0 +8,3 @@
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++#include "title_pmcs/lab_frames.h"
++#endif
+@@ -239 +242,6 @@ void wait_end(uint8_t why, uint64_t t0) {
+-    add(g_wait_t[why], tick() - t0);
++    const auto elapsed=tick()-t0;
++#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
++    if(elapsed>76000 && why!=kWCore && why!=kWEvent && why!=kWSleep && labframes::opening())
++        labframes::slow('W',0,why,0,uint64_t(tick_ms(elapsed)*1000000.0));
++#endif
++    add(g_wait_t[why], elapsed);
+diff --git a/tools/swhdbase/test_tex_check.cpp b/tools/swhdbase/test_tex_check.cpp
+index 96ca8756156d91047e0b2ce9344ab2f00e811184..f144c084b36e6ee1a0b68a9f7ee7cfb233df5bd9 100644
+--- a/tools/swhdbase/test_tex_check.cpp
++++ b/tools/swhdbase/test_tex_check.cpp
+@@ -116,0 +117,16 @@ int main() {
++    // Every phase of double, triple and multi-buffer rotation must be
++    // covered after a static interval, including the two video planes.
++    for (uint32_t n : {2u,3u,4u,8u,16u}) {
++        for (uint32_t b=0; b<n; ++b) {
++            for (unsigned change : {0u,1u,2u,1000u}) {
++                unsigned full=0;
++                for (unsigned i=0; i<256; ++i) {
++                    const auto phase=texture_phase(0x12340000u+b*0x4000u,i);
++                    const auto check=tex_check({1000+n*i+b,phase,false,921600,change,10,true},32);
++                    full += (check==TexCheck::Full);
++                    if (change>1) CHECK(check!=TexCheck::Skip);
++                }
++                CHECK(full==(change ? 64u : 8u));
++            }
++        }
++    }
