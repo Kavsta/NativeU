@@ -305,6 +305,15 @@ class RulesTest(unittest.TestCase):
         m = self.model({0x80001000: f, 0x80002000: g})
         self.assertTrue(m.checked(0x80001004))
 
+    def test_returned_argument(self):
+        # g returns what it was given (mr r3, r3 -> or r3,r3,r3); f1 gives it a hardware address, f2 a plain one
+        g = [0x7C631B78, 0x4E800020]
+        f1 = [lis(3, 0xCC00), 18 << 26 | 0x1000 - 4 | 1, dform(LWZ, 4, 3, 0), 0x4E800020]
+        f2 = [lis(3, 0x8030), 18 << 26 | 0x0F00 - 4 | 1, dform(LWZ, 4, 3, 0), 0x4E800020]
+        m = self.model({0x80001000: f1, 0x80001100: f2, 0x80002000: g})
+        self.assertTrue(m.checked(0x80001008))
+        self.assertFalse(m.checked(0x80001108))
+
     def test_constant_kept_across_a_call(self):
         # lis r31, hi; bl h; stw rHW, lo(r31): the global is found though a call came between
         f = [lis(5, 0xCC00), lis(31, 0x8030), 18 << 26 | 0x1000 - 8 | 1, dform(STW, 5, 31, 0x40), 0x4E800020]

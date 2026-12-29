@@ -256,15 +256,14 @@ class Model:
         self.hw_globals_stored = set()
         self.solve()
 
-    def function_taint(self, start):
+    def function_taint(self, start, seeded=True):
         words = self.bodies[start]
-        tainted = set(self.seeds[start])
+        tainted = set(self.seeds[start]) if seeded else set()
         for _, w in words:
             if name_of(w) in ("addis", "oris") and is_hardware_upper(w):
                 tainted.add(rt(w) if name_of(w) == "addis" else ra(w))
         loads_global = {a for a, w, ea in self.absolute[start] if name_of(w) in INT_LOADS and ea in self.hw_globals}
-        if any(t in self.returns_taint for t in self.calls[start]):
-            tainted.add(3)  # a callee that may return a hardware address in r3
+        tainted |= self.returned_taint(start, record=seeded)
         for a, w in words:
             if a in loads_global:
                 tainted.add(rt(w))
@@ -300,6 +299,79 @@ class Model:
                             changed = True
         return tainted, bool(loads_global)
 
+    def returned_taint(self, start, record=True):
+        """After a call to a function that may return a hardware address: r3 and what is made from it, followed in
+        address order to the next call, return or jump. The accesses through them keep the test (local_checked);
+        a callee-saved register (r14-r31) given one is tainted for the whole function. Tainting r3 for the whole
+        function instead would mark nearly every access (r3 is in most of them)."""
+        out = set()
+        words = self.bodies[start]
+        for k, (a, w) in enumerate(words):
+            if not (w >> 26 == 18 and w & 1):
+                continue
+            disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+            callee = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+            if callee in self.returns_pass and callee not in self.returns_taint:
+                # it returns what it was given (a constructor's this, a list's next): only when this call gives one
+                before = self.taint.get(start, set())
+                loads_global = {a2 for a2, w2, ea in self.absolute[start] if name_of(w2) in INT_LOADS and ea in self.hw_globals}
+                if not any(self.reaches(start, k, r, before, loads_global) for r in range(3, 11)):
+                    continue
+            elif callee not in self.returns_taint:
+                continue
+            local = {3}
+            for a2, w2 in words[k + 1:]:
+                op = w2 >> 26
+                regs = memory_registers(w2)
+                if regs and set(regs) & local and record:
+                    self.local_checked.add(a2)
+                if op == 18 or w2 in (0x4E800020, 0x4E800420, 0x4E800021, 0x4E800421):
+                    break
+                p = propagates(w2)
+                made = set(p[1]) if p and p[0] & local else set()
+                for r in written_registers(w2):
+                    local.discard(r)
+                local |= made
+                out |= {r for r in made if r >= 14}
+                if not local:
+                    break
+        return out
+
+    def reaches(self, start, k, r, tainted, loads_global, given=True):
+        """Whether register r may hold a hardware address just before instruction k of the function: the last write
+        of r before it (in address order) makes one (lis / oris of a hardware upper half, a hardware global's load,
+        a copy or sum of a tainted register, a stack reload of one, a call that returns one in r3), or nothing in the
+        function writes r and it was given one. The function's taint has no order (it says which registers ever
+        hold one); this asks the write that reaches the call, return or jump, so a register that once held a
+        hardware address isn't passed on everywhere. What it misses faults (see the module notes)."""
+        words = self.bodies[start]
+        for a, w in reversed(words[:k]):
+            op = w >> 26
+            if op == 18 and w & 1:  # a call: the volatile registers are its
+                if r != 3 and not 14 <= r <= 31:
+                    return False
+                if r == 3:
+                    disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                    return ((disp if w & 2 else a + disp) & 0xFFFFFFFF) in self.returns_taint
+                continue
+            if r == CTR and w & 0xFC1FFFFF == 0x7C0903A6:
+                return rt(w) in tainted
+            if r not in written_registers(w):
+                continue
+            if name_of(w) in ("addis", "oris") and is_hardware_upper(w) or a in loads_global:
+                return True
+            if name_of(w) in ("lwz", "lwzu") and ra(w) == 1:
+                return r in tainted  # a stack reload: the function's slots say
+            p = propagates(w)
+            return bool(p and p[0] & tainted and r in p[1])
+        return given and r in self.seeds[start]
+
+    def returns_hardware(self, start, tainted):
+        loads_global = {a for a, w, ea in self.absolute[start] if name_of(w) in INT_LOADS and ea in self.hw_globals}
+        # (given=False: a function handed a hardware address in r3 that leaves r3 alone is mostly a void one)
+        return any(w == 0x4E800020 and self.reaches(start, k, 3, tainted, loads_global, given=False)
+                   for k, (_, w) in enumerate(self.bodies[start]))
+
     def edges(self):
         """Per function: direct calls (bl), and the functions it continues into without a call: b / bc targets in
         other functions, and the next function when the last instruction may fall through (SWHD splits a function
@@ -307,6 +379,7 @@ class Model:
         entry_set = set(self.entries)
         self.calls = {s: set() for s in self.entries}
         self.continues = {s: set() for s in self.entries}
+        self.fall = {s: None for s in self.entries}
         for i, start in enumerate(self.entries):
             words = self.bodies[start]
             end = self.entries[i + 1] if i + 1 < len(self.entries) else None
@@ -334,6 +407,38 @@ class Model:
                     or (last >> 26 == 19 and (last >> 21) & 0x14 == 0x14 and not last & 1)
                 if not unconditional:
                     self.continues[start].add(end)
+                    self.fall[start] = end
+
+    def pass_on(self, start, tainted):
+        """Seeds for the functions this one calls or continues into: the tainted registers that reach the call
+        (r3-r10, the arguments), the jump or the fall-through (all of them)."""
+        loads_global = {a for a, w, ea in self.absolute[start] if name_of(w) in INT_LOADS and ea in self.hw_globals}
+        words = self.bodies[start]
+        regs = tainted - {1, 2}
+
+        def give(target, k, candidates):
+            new = {r for r in candidates - self.seeds[target] if self.reaches(start, k, r, tainted, loads_global)}
+            self.seeds[target] |= new
+
+        for k, (a, w) in enumerate(words):
+            op = w >> 26
+            if op == 18:
+                disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+            elif op == 16:
+                disp = ((w & 0xFFFC) ^ 0x8000) - 0x8000
+            else:
+                continue
+            target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+            owner = self.owner(target)
+            if owner is None or owner == start and target != start:
+                continue
+            if w & 1:
+                if op == 18 and owner == target:
+                    give(target, k, regs & set(range(3, 11)))
+            else:
+                give(owner, k, regs)
+        if words and self.fall[start] is not None:
+            give(self.fall[start], len(words), regs)
 
     def owner(self, address):
         i = bisect.bisect_right(self.entries, address) - 1
@@ -343,10 +448,13 @@ class Model:
         self.absolute = {s: absolute_addresses(self.image, self.bodies[s]) for s in self.entries}
         self.hw_globals = set(self.hw_globals_data)
         self.returns_taint = set()
+        self.returns_pass = set()
+        self.local_checked = set()
         self.edges()
         entry_set = set(self.entries)
         for _ in range(200):
-            before = (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint))
+            before = (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint),
+                      len(self.returns_pass), len(self.local_checked))
             for start in self.entries:
                 tainted, loads = self.function_taint(start)
                 self.taint[start] = tainted
@@ -354,20 +462,17 @@ class Model:
                     if name_of(w) in STORE_WORD and rt(w) in tainted:
                         self.hw_globals.add(ea)
                         self.hw_globals_stored.add(ea)
-                if 3 in tainted and start not in self.returns_taint and any(w in (0x4E800020,) for _, w in self.bodies[start]):
-                    self.returns_taint.add(start)
-                for target in self.continues[start]:  # the same registers go on (a split, a tail jump)
-                    if not tainted <= self.seeds[target]:
-                        self.seeds[target] |= tainted
-                passed = tainted & set(range(3, 11))
-                if passed:
-                    for a, w in self.bodies[start]:
-                        if w >> 26 == 18:  # bl / b (a tail jump passes its arguments too)
-                            disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
-                            target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
-                            if target in entry_set and target != start and not passed <= self.seeds[target]:
-                                self.seeds[target] |= passed
-            if (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint)) == before:
+                if 3 in tainted and start not in self.returns_taint:
+                    # made inside (from no argument): every caller gets one; else only callers that give one
+                    own = self.function_taint(start, seeded=False)[0] if self.seeds[start] else tainted
+                    if self.returns_hardware(start, own):
+                        self.returns_taint.add(start)
+                    elif start not in self.returns_pass and self.returns_hardware(start, tainted):
+                        self.returns_pass.add(start)
+                if tainted - {1, 2}:
+                    self.pass_on(start, tainted)
+            if (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint),
+                    len(self.returns_pass), len(self.local_checked)) == before:
                 break
         else:
             raise SystemExit("yoshicpu: the taint did not settle in 200 rounds")
@@ -393,7 +498,7 @@ class Model:
         regs = memory_registers(w)
         if regs is None:
             return True
-        if start in self.all_checked or regs[0] == 0:
+        if start in self.all_checked or regs[0] == 0 or address in self.local_checked:
             return True
         return bool(set(regs) & self.taint[start])
 
