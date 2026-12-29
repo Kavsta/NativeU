@@ -92,3 +92,25 @@ def test_nothing_is_written_into_the_repository(world):
                                           capture_output=True, text=True).stdout
     assert status == ""
     assert Path(world.builds()[0][-1]).is_relative_to(world.home)
+
+
+@pytest.mark.parametrize("place", ["content/keys/prod.keys", "content/a/common-key.bin"])
+def test_key_file_deep_in_a_title_folder_is_refused(world, place):
+    rpx = world.rpx()
+    path = rpx.parent.parent / place
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"synthetic")
+    assert world.build("alpha", rpx) == 6
+    assert world.calls() == []
+
+
+@pytest.mark.parametrize("name", ["code/app.xml", "meta/meta.xml", "content/link.bin"])
+def test_linked_metadata_leading_to_a_key_is_refused(world, name):
+    rpx = world.rpx()
+    target = world.dumps / "otp.bin"
+    target.write_bytes(b"synthetic")
+    link = rpx.parent.parent / name
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(target)
+    assert world.build("alpha", rpx) == 6
+    assert world.calls() == []

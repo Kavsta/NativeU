@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import sys
 import time
 
 from . import events, game as games, manifest, plan as plans, source
-from .errors import (GAME, NOT_BUILT, OK, PREREQUISITE, REFUSED, UNKNOWN, USAGE, NuError,
-                     step_code)
+from .errors import (DISK, ERROR, GAME, INTERRUPTED, NOT_BUILT, OK, PREREQUISITE, REFUSED, UNKNOWN,
+                     USAGE, NuError, step_code)
 from .runner import build_lock, check_disk, read_json, run_logged, tree_digest, write_json
 from .safety import nu_home, output_folder, refuse_keys
 
@@ -109,7 +110,7 @@ class Request:
         found = games.inspect(self.repo, *self.paths)
         if self.title is None:
             matches = [t for t in self.titles.values()
-                       if t.platform == found.platform and games.match_known(t, found)]
+                       if games.names_title(t, found)]
             if len(matches) != 1:
                 raise NuError(USAGE, "This dump does not match exactly one title; name it")
             self.title = matches[0]
@@ -179,10 +180,20 @@ class Build:
                 artefacts, known = [], plan.known
                 if self.selected("verify"):
                     artefacts, known = self.verify()
+                elif self.selected("package"):
+                    known = self.check_known()
             except NuError as exc:
-                self.record(exc.code, [], plan.known)
+                # A refusal to start says nothing about the last build; keep its record.
+                if exc.code not in (USAGE, PREREQUISITE, DISK):
+                    self.record(exc.code, [], plan.known)
                 raise
-            self.record(OK, artefacts, known)
+            except OSError as exc:
+                step = self.current[0]
+                self.record(step_code(step), [], plan.known)
+                self.fail(step, f"{step} failed: {exc}")
+            # A partial run must not replace the record of the last whole build.
+            if self.selected("verify"):
+                self.record(OK, artefacts, known)
             self.remember()
         self.out.emit("result", code=OK, artefacts=artefacts, known=known,
                       next=f"open {shlex.quote(str(plan.app))}" if artefacts else None)
@@ -226,14 +237,18 @@ class Build:
         self.begin("source")
         hit = source.ready(home, tree) and not self.forced("source")
         if not hit:
-            if self.forced("source"):
-                shutil.rmtree(source.source_dir(home, tree), ignore_errors=True)
             try:
-                source.export(self.request.repo, home, tree)
+                source.export(self.request.repo, home, tree, again=self.forced("source"))
             except Exception as exc:  # any failure here is this step's failure
                 self.fail("source", f"Could not make the work copy: {exc}")
         self.mark("source")
         self.end("source", cache="hit" if hit else "miss")
+
+    @staticmethod
+    def input_there(app):
+        """A Wii U app names its game input; a staged one can be gone."""
+        record = app / "Contents/Resources/input.txt"
+        return not record.is_file() or Path(record.read_text().strip()).is_file()
 
     def package(self):
         plan = self.plan
@@ -243,7 +258,7 @@ class Build:
             raise NuError(USAGE, "The source step has not run for this version; build without --step")
         state = self.cached("package")
         if (state and not self.forced("package") and plan.app.is_dir()
-                and tree_digest(plan.app) == state.get("sha256")):
+                and tree_digest(plan.app) == state.get("sha256") and self.input_there(plan.app)):
             self.begin("package", log)
             self.end("package", cache="hit", log=log)
             return
@@ -259,29 +274,40 @@ class Build:
         self.child("package", step["argv"], step["cwd"], log)
         if not plan.app.is_dir():
             self.fail("package", "The builder finished without making the app", log)
-        self.mark("package", sha256=tree_digest(plan.app))
+        self.mark("package", sha256=tree_digest(plan.app), tree=plan.tree)
         self.end("package", log=log)
+
+    def check_known(self):
+        """Settle a version the plan could not tell, from what the builder printed."""
+        plan = self.plan
+        known = plan.known
+        if known is not None:
+            return known
+        log = self.base / "steps/package.log"
+        text = log.read_text(errors="replace") if log.is_file() else ""
+        seen = games.parse_inspect(f"{plan.game.platform} builder selected\n{text}",
+                                   games.Game(plan.game.path))
+        known = games.match_known(plan.title, seen)
+        if known is False and not self.args.allow_unknown:
+            if self.current[0] == "verify":
+                self.end("verify", state="failed")
+            raise NuError(UNKNOWN, f"The app was built from a version of {plan.title.name} "
+                                   "that is not the known one")
+        return known
 
     def verify(self):
         plan = self.plan
         log = self.base / "steps/verify.log"
-        package_log = self.base / "steps/package.log"
         self.begin("verify", log)
+        state = self.cached("package")
+        if not (state and plan.app.is_dir() and tree_digest(plan.app) == state.get("sha256")):
+            raise NuError(USAGE, "The app there was not built from these inputs; build without --step")
         launch = plan.app / "Contents/MacOS/Launch"
         if not (launch.is_file() and os.access(launch, os.X_OK)):
             self.fail("verify", f"{plan.app} has no launcher")
         if shutil.which("codesign"):
             self.child("verify", plan.step("verify")["argv"], plan.step("verify")["cwd"], log)
-        known = plan.known
-        if known is None:
-            text = package_log.read_text(errors="replace") if package_log.is_file() else ""
-            seen = games.parse_inspect(f"{plan.game.platform} builder selected\n{text}",
-                                       games.Game(plan.game.path))
-            known = games.match_known(plan.title, seen)
-            if known is False and not self.args.allow_unknown:
-                self.end("verify", state="failed")
-                raise NuError(UNKNOWN, f"The app was built from a version of {plan.title.name} "
-                                       "that is not the known one")
+        known = self.check_known()
         artefacts = [{"kind": "app", "path": str(plan.app), "sha256": tree_digest(plan.app)}]
         self.mark("verify")
         self.end("verify", log=log)
@@ -291,7 +317,7 @@ class Build:
         plan = self.plan
         old = read_json(self.base / "result.json") or {}
         write_json(self.base / "result.json", {
-            "code": code, "known": known, "allow_unknown": self.args.allow_unknown,
+            "code": code, "known": known, "allow_unknown": self.args.allow_unknown, "app": str(plan.app),
             "tree": plan.tree, "commit": plan.commit, "dirty": plan.dirty,
             "words": plan.step("package")["words"], "inputs": plan.step("package")["inputs"],
             "artefacts": artefacts, "secs": {**old.get("secs", {}), **self.secs},
@@ -323,16 +349,14 @@ def cmd_titles(args):
 def cmd_inspect(args):
     repo = source.repo_root()
     found = games.inspect(repo, args.game, args.update)
-    matches = {t.name: games.match_known(t, found) for t in manifest.load_all().values()
-               if t.platform == found.platform}
-    known = [name for name, value in matches.items() if value]
+    known = [t.name for t in manifest.load_all().values() if games.names_title(t, found)]
     if args.json:
         print(json.dumps({"platform": found.platform, "rpx_sha256": found.digest,
                           "disc_id": found.disc_id, "revision": found.revision,
                           "dol_sha256": found.dol_sha256, "titles": known}, indent=2))
     else:
         print(found.text.strip())
-        print("Known title: " + (", ".join(known) or "none that can be told without building"))
+        print("Title: " + (", ".join(known) or "none that can be told without building"))
     return OK
 
 
@@ -405,7 +429,10 @@ def cmd_status(args):
                 raise NuError(GAME, "no dump remembered")
             repo = source.repo_root()
             found = games.inspect(repo, last["game"], last.get("update", ()))
-            plan = plans.make(title, target, found, games.match_known(title, found), repo, home)
+            # The record holds what the build learned; the plan must ask the same way.
+            app = Path(result["app"])
+            out = None if app.parent == base / "steps/package" else app.parent
+            plan = plans.make(title, target, found, games.match_known(title, found), repo, home, out=out)
             redo = []
             for step in plan.steps:
                 state = read_json(base / "steps" / f"{step['id']}.json") or {}
@@ -414,6 +441,8 @@ def cmd_status(args):
                 elif step["id"] == "package" and (
                         state.get("key") != step["key"] or any(a["state"] != "ok" for a in artefacts)):
                     redo += ["package", "verify"]
+                elif step["id"] == "verify" and "package" not in redo and state.get("key") != step["key"]:
+                    redo.append("verify")
             row["would_redo"] = redo
         except NuError as exc:
             row["would_redo_unknown"] = str(exc)
@@ -443,7 +472,12 @@ def clean_list(home, title, target):
     for record in home.glob("titles/*/*/result.json"):
         if not any(record.is_relative_to(p) for p in gone):
             kept.add((read_json(record) or {}).get("tree"))
-    trees = [p for p in sorted(home.glob("work/src/*")) if p.name.removesuffix(".partial") not in kept]
+    for record in home.glob("titles/*/*/steps/package.json"):
+        if not any(record.is_relative_to(p) for p in gone):
+            kept.add((read_json(record) or {}).get("tree"))
+    # Only folders nu made: a marker, or the half-made copy of a tree id.
+    trees = [p for p in sorted(home.glob("work/src/*"))
+             if p.name.removesuffix(".partial") not in kept and source.ours(p)]
     return gone + trees
 
 
@@ -469,6 +503,18 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     emitter = events.Emitter("--events" in argv)
     os.umask(0o077)
+    def stopped(signum, frame):
+        raise KeyboardInterrupt
+
+    previous = {s: signal.signal(s, stopped) for s in (signal.SIGINT, signal.SIGTERM)}
+
+    def report(code, message):
+        if emitter.as_json:
+            emitter.emit("result", code=code, message=message)
+        else:
+            print(f"nu: {message}", file=sys.stderr)
+        return code
+
     try:
         args = parser().parse_args(argv)
         if args.command == "build":
@@ -478,8 +524,11 @@ def main(argv=None):
         return {"titles": cmd_titles, "inspect": cmd_inspect, "plan": cmd_plan,
                 "status": cmd_status, "clean": cmd_clean}[args.command](args)
     except NuError as exc:
-        if emitter.as_json:
-            emitter.emit("result", code=exc.code, message=str(exc))
-        else:
-            print(f"nu: {exc}", file=sys.stderr)
-        return exc.code
+        return report(exc.code, str(exc))
+    except KeyboardInterrupt:
+        return report(INTERRUPTED, "Stopped by a signal")
+    except OSError as exc:
+        return report(ERROR, str(exc))
+    finally:
+        for s, handler in previous.items():
+            signal.signal(s, handler)

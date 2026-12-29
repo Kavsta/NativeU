@@ -2,6 +2,7 @@
 """The exit-code table. It is a contract: the UI, CI and agents rely on it."""
 
 OK = 0
+ERROR = 1         # the system failed us outside any step (disk, permissions)
 USAGE = 2
 PREREQUISITE = 3
 GAME = 4          # not found, or not a supported form

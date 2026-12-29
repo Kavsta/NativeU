@@ -69,6 +69,7 @@ def test_what_makes_it_build_again(world, change):
 @pytest.mark.parametrize("what", ["words", "flags", "input"])
 def test_step_key_holds(world, monkeypatch, what):
     monkeypatch.setattr(source, "identity", lambda repo: ("t" * 40, None, False))
+    monkeypatch.setattr(source, "blob", lambda repo, tree, path: (repo / path).read_bytes())
     title = manifest.load_all()["alpha"]
     rpx = world.rpx()
 
@@ -309,3 +310,99 @@ def test_a_disabled_target_is_not_offered_and_says_why(world, command, target):
     assert world.nu(command, "gamma", "--target", target, "--game", world.disc()) == 2
     assert "pending its hardware gate" in world.err
     assert world.calls() == []
+
+
+def test_modified_disc_image_is_caught_after_the_build(world, monkeypatch):
+    monkeypatch.setenv("FAKE_DOL", "0" * 64)
+    assert world.build("gamma", world.disc()) == 5
+    assert world.result("gamma")["artefacts"] == []
+    assert world.build("gamma", world.disc(), "--step", "package") == 5
+    assert world.build("gamma", world.disc(), "--allow-unknown") == 0
+    assert world.result("gamma")["known"] is False
+
+
+@pytest.mark.parametrize("step", ["source", "package"])
+def test_a_partial_run_keeps_the_last_record(world, step):
+    rpx = world.rpx()
+    assert world.build("alpha", rpx) == 0
+    before = world.result("alpha")
+    assert world.build("alpha", rpx, "--step", step) == 0
+    assert world.result("alpha")["artefacts"] == before["artefacts"]
+
+
+def test_verify_alone_needs_the_app_of_these_inputs(world):
+    assert world.build("alpha", world.rpx(data=OTHER), "--allow-unknown") == 0
+    assert world.build("alpha", world.rpx(), "--step", "verify") == 2
+    assert world.result("alpha")["known"] is False
+
+
+def test_making_the_sources_again_keeps_build(world):
+    rpx = world.rpx()
+    assert world.build("alpha", rpx) == 0
+    staged = world.home / "work/src" / world.result("alpha")["tree"] / "build/dual/updates/x"
+    staged.parent.mkdir(parents=True)
+    staged.write_text("staged game")
+    assert world.build("alpha", rpx, "--from", "source") == 0
+    assert staged.read_text() == "staged game"
+
+
+def test_a_missing_staged_input_rebuilds(world):
+    rpx = world.rpx()
+    assert world.build("alpha", rpx) == 0
+    record = world.app("alpha") / "Contents/Resources/input.txt"
+    record.parent.mkdir()
+    record.write_text(str(world.base / "gone.rpx"))
+    state = world.home / "titles/alpha/mac/steps/package.json"
+    data = json.loads(state.read_text())
+    data["sha256"] = runner.tree_digest(world.app("alpha"))
+    state.write_text(json.dumps(data))
+    assert world.build("alpha", rpx) == 0
+    assert len(world.builds()) == 2
+
+
+def test_content_under_an_update_is_in_the_key(world):
+    update = world.rpx("update", UPDATE)
+    asset = world.rpx().parent.parent / "content/a.bin"
+    asset.parent.mkdir()
+    asset.write_bytes(b"one")
+    assert world.build("beta", world.rpx(), "--update", update.parent.parent) == 0
+    asset.write_bytes(b"three")
+    assert world.build("beta", world.rpx(), "--update", update.parent.parent) == 0
+    assert len(world.builds()) == 2
+
+
+def test_status_after_failed_verify_and_with_out(world):
+    rpx = world.rpx()
+    assert world.build("alpha", rpx, "--out", world.home / "apps") == 0
+    assert world.nu("status", "alpha", "--json") == 0
+    assert json.loads(world.out)["targets"]["mac"]["would_redo"] == []
+    (world.home / "titles/alpha/mac/steps/verify.json").unlink()
+    assert world.nu("status", "alpha", "--json") == 0
+    assert json.loads(world.out)["targets"]["mac"]["would_redo"] == ["verify"]
+
+
+def test_clean_leaves_folders_nu_did_not_make(world):
+    mine = world.home / "work/src/my-project"
+    mine.mkdir(parents=True)
+    other = world.home / "work/src" / ("a" * 40)
+    other.mkdir()
+    assert world.build("alpha", world.rpx()) == 0
+    assert world.nu("clean", "alpha") == 0
+    assert mine.is_dir() and other.is_dir()
+
+
+def test_unknown_archive_gets_no_title_config(world, monkeypatch):
+    world.dumps.mkdir()
+    (world.dumps / "game.wua").write_bytes(bytes(0x80))
+    monkeypatch.setenv("FAKE_WUA_DIGEST", "0" * 64)
+    assert world.build("alpha", world.dumps / "game.wua", "--allow-unknown") == 0
+    assert "--config" not in world.builds()[0]
+
+
+@pytest.mark.parametrize("error, code", [(KeyboardInterrupt, 130), (PermissionError("no"), 1)])
+def test_errors_outside_a_step_still_report(world, monkeypatch, error, code):
+    def boom(*args):
+        raise error
+    monkeypatch.setattr(game, "inspect", boom)
+    assert world.build("alpha", world.rpx()) == code
+    assert world.events[-1]["code"] == code

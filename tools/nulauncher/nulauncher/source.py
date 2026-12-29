@@ -5,6 +5,7 @@ import hashlib
 import io
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tarfile
@@ -48,22 +49,40 @@ def identity(repo):
     return digest.hexdigest()[:40], None, False
 
 
+def blob(repo, tree, path):
+    """The bytes of one file as the work copy will have it."""
+    if (repo / ".git").exists():
+        return _git(repo, "cat-file", "blob", f"{tree}:{path}")
+    return (repo / path).read_bytes()
+
+
 def source_dir(home, tree):
     return home / "work/src" / tree
+
+
+def ours(folder):
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    marker = folder / MARKER
+    if marker.is_file():
+        return marker.read_text().strip() == folder.name
+    return bool(re.fullmatch(r"[0-9a-f]{40,64}\.partial", folder.name))
 
 
 def ready(home, tree):
     return (source_dir(home, tree) / MARKER).is_file()
 
 
-def export(repo, home, tree):
-    """Make the work copy for this tree id, or keep the one that is there (with its build/)."""
+def export(repo, home, tree, again=False):
+    """Make the work copy for this tree id, or keep the one that is there.
+
+    Its build/ stays even when the sources are made again: apps built from an update
+    read their staged game from there."""
     folder = source_dir(home, tree)
-    if (folder / MARKER).is_file():
+    if (folder / MARKER).is_file() and not again:
         return folder
     partial = folder.with_name(folder.name + ".partial")
     shutil.rmtree(partial, ignore_errors=True)
-    shutil.rmtree(folder, ignore_errors=True)
     if (repo / ".git").exists():
         partial.mkdir(parents=True)
         with tarfile.open(fileobj=io.BytesIO(_git(repo, "archive", "--format=tar", tree))) as tar:
@@ -71,5 +90,9 @@ def export(repo, home, tree):
     else:
         shutil.copytree(repo, partial, ignore=SKIP, symlinks=True)
     (partial / MARKER).write_text(tree + "\n")
+    if (folder / "build").is_dir():
+        shutil.rmtree(partial / "build", ignore_errors=True)
+        (folder / "build").rename(partial / "build")
+    shutil.rmtree(folder, ignore_errors=True)
     partial.rename(folder)
     return folder

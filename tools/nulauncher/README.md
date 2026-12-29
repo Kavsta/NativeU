@@ -37,6 +37,7 @@ decrypting is not a supported form.
 | code | meaning |
 |---|---|
 | 0 | done |
+| 1 | a system error outside any step |
 | 2 | usage |
 | 3 | prerequisite missing |
 | 4 | game not found or not a supported form |

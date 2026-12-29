@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """What the user's dump is. The repository's own `native_build.py --inspect` answers; it compiles nothing."""
 import dataclasses
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,8 +12,8 @@ from .runner import child_env, sha256_file, sha256_json
 from .safety import is_key_path, refuse_keys
 
 SUFFIXES = (".rpx", ".wua", ".rvz", ".iso", ".wbfs")
-# Files of a folder dump that the builder opens: a link among them must not lead to key material.
-INNER = ("code/*", "meta/meta.xml", "sys/main.dol", "sys/boot.bin", "sys/fst.bin", "tmd.bin")
+# The parts of a Wii U title folder the builder opens or copies.
+WIIU_PARTS = ("code", "content", "meta")
 
 
 @dataclasses.dataclass
@@ -27,6 +28,49 @@ class Game:
     text: str = ""
 
 
+def walk(folder, seen=None):
+    """Every file under folder, following links, by name only: nothing is opened.
+    A key file or keys folder, directly or behind a link, refuses the whole dump."""
+    seen = set() if seen is None else seen
+    real = os.path.realpath(folder)
+    if real in seen:
+        return
+    seen.add(real)
+    with os.scandir(folder) as entries:
+        for entry in sorted(entries, key=lambda e: e.name):
+            if is_key_path(entry.name) or (entry.is_symlink()
+                                           and is_key_path(os.path.realpath(entry.path))):
+                raise NuError(REFUSED, f"Refused: the dump holds a key file or keys folder: {entry.path}")
+            if entry.is_dir():
+                yield from walk(entry.path, seen)
+            elif entry.is_file():
+                yield Path(entry.path)
+
+
+def title_root(path):
+    """The Wii U title folder around an input, or None."""
+    if path.is_dir():
+        return path
+    return path.parent.parent if path.parent.name.lower() == "code" else None
+
+
+def dump_files(path):
+    """The files of one input the builder can reach, after refusing keys among them."""
+    root = title_root(path)
+    if root is None:
+        return [path] if path.is_file() else []
+    if not (root / "code").is_dir():  # a Wii disc folder: the builder reads all of it
+        return list(walk(root))
+    files = []
+    for part in WIIU_PARTS:
+        folder = root / part
+        if folder.is_symlink() and is_key_path(os.path.realpath(folder)):
+            raise NuError(REFUSED, f"Refused: {folder} leads into a keys folder")
+        if folder.is_dir():
+            files += walk(folder)
+    return files
+
+
 def check_paths(game, updates=()):
     """Refusals and existence, before anything opens a file."""
     paths = []
@@ -34,13 +78,11 @@ def check_paths(game, updates=()):
         path = refuse_keys(given)
         if not path.exists():
             raise NuError(GAME, f"Not found: {given}")
-        if path.is_dir():
-            for pattern in INNER:
-                for inner in path.glob(pattern):
-                    refuse_keys(inner)
-        elif path.suffix.lower() not in SUFFIXES:
+        if not path.is_dir() and path.suffix.lower() not in SUFFIXES:
             raise NuError(GAME, f"Not a supported form: {given}. Use a Wii disc image or folder, or a "
                                 "decrypted Wii U folder, .rpx or .wua.")
+        # The given spelling and the resolved one can sit in different title folders.
+        dump_files(path)
         paths.append(path)
     return paths[0], tuple(paths[1:])
 
@@ -90,15 +132,38 @@ def match_known(title, game):
         return None
     for k in title.known:
         if (game.disc_id, game.revision) == (k["disc_id"], k["revision"]):
-            # A folder shows the executable, so a modified one does not pass as known.
-            return game.dol_sha256 in (None, k["dol_sha256"])
+            # An image shows no executable hash until the build has extracted it.
+            return None if game.dol_sha256 is None else game.dol_sha256 == k["dol_sha256"]
     return False
+
+
+def names_title(title, game):
+    """Is this dump this title's: the known executable, or for a disc image its header."""
+    if game.platform != title.platform:
+        return False
+    if title.platform == "wiiu":
+        return match_known(title, game) is True
+    return any((game.disc_id, game.revision) == (k["disc_id"], k["revision"]) for k in title.known)
+
+
+def listing_digest(path):
+    """Names, sizes and times of a title folder: cheap, and it moves when content does."""
+    root = title_root(path)
+    rows = []
+    for file in dump_files(path):
+        stat = file.stat()
+        rows.append((str(file.relative_to(root or path.parent)), stat.st_size, stat.st_mtime_ns))
+    return sha256_json(sorted(rows))
 
 
 def input_hashes(game):
     """Hashes of what the build reads, for the step key."""
     hashes = {}
     for path in (game.path, *game.updates):
+        files = dump_files(path)
+        if game.updates:
+            # The builder stages a copy of base and update, so their content shapes the app.
+            hashes[f"{path}#listing"] = listing_digest(path)
         if path.is_file():
             hashes[str(path)] = sha256_file(path)
             if path.suffix.lower() == ".rpx":
@@ -107,12 +172,7 @@ def input_hashes(game):
                         hashes[str(meta)] = sha256_file(refuse_keys(meta))
             continue
         if game.platform == "wiiu":
-            # Assets stay in the folder and are read at run time; only these shape the app.
+            # Without an update, assets stay in the folder and are read at run time.
             files = [*path.glob("code/*.rpx"), *path.glob("code/app.xml"), *path.glob("meta/meta.xml")]
-        else:
-            files = [p for p in path.rglob("*") if p.is_file()]
-        for inner in files:
-            if is_key_path(inner.relative_to(path)) or is_key_path(inner.resolve()):
-                raise NuError(REFUSED, f"Refused: the dump folder holds a key file: {inner}")
         hashes[str(path)] = sha256_json({str(p.relative_to(path)): sha256_file(p) for p in sorted(files)})
     return hashes

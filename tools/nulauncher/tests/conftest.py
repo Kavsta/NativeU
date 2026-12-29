@@ -31,6 +31,8 @@ if game.is_file() and game.read_bytes()[:4] == b"RVZ\x01":
     head = game.read_bytes()[0x58:0x60]
     print("wii builder selected for", game)
     print(f"Wii {head[:6].decode()} disc {head[6]} revision {head[7]}, console USA, saves Wii/x")
+    if "--inspect" not in argv:
+        print("DOL SHA-256", os.environ.get("FAKE_DOL") or hashlib.sha256(b"dol").hexdigest())
 else:
     print("wiiu builder selected for", game)
     if game.suffix == ".rpx":

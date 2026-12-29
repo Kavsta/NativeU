@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MPL-2.0
 """The plan: ordered steps, their exact commands, inputs and keys. Making one runs no build."""
 import dataclasses
+import hashlib
 from pathlib import Path
 import shutil
 import sys
@@ -39,10 +40,11 @@ def title_home(home, title, target):
     return home / "titles" / title.name / target
 
 
-def words(repo, spec):
+def words(repo, tree, spec):
     """The default words in effect, by reference: the config file that holds the rows, and the flags."""
-    config = Path(repo) / spec.config if spec.config else None
-    return {"config": spec.config, "config_sha256": sha256_file(config) if config else None,
+    config = source.blob(repo, tree, spec.config) if spec.config else None
+    return {"config": spec.config,
+            "config_sha256": None if config is None else hashlib.sha256(config).hexdigest(),
             "pass_config": spec.pass_config, "flags": list(spec.flags)}
 
 
@@ -56,7 +58,7 @@ def package_argv(src, spec, game, app, known, jobs=None):
     for update in game.updates:
         argv += ["--update", str(update)]
     # A title config carries address hooks of one executable: never hand it to an unknown one.
-    if spec.pass_config and known is not False:
+    if spec.pass_config and known is True:
         argv += ["--config", spec.config]
     argv += list(spec.flags)
     argv += ["--app", str(app)]
@@ -74,7 +76,7 @@ def make(title, target, game, known, repo, home, out=None, jobs=None):
     base = title_home(home, title, target)
     app = (out or base / "steps/package") / f"{title.name}.app"
     hashes = games.input_hashes(game)
-    used = words(repo, spec)
+    used = words(repo, tree, spec)
     manifest = sha256_file(title.path)
 
     inspect_key = step_key(None, "inspect", inputs=hashes, tree=tree, manifest=manifest)
