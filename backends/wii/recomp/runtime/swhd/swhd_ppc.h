@@ -80,6 +80,33 @@ int swhd_emit_form(Cpu* c, uint32_t address);
         if (__builtin_expect(c->preempt, 0)) swhd_loop_poll(c);               \
     } while (0)
 
+/* (wii) WII_SWHD_GQR_STATIC (translate/swhd_gqr.py): a function's first body takes GQR0 as plain floats, loads and
+ * stores (the type fields' top bit clear in both halves, psq_load_l's and psq_store_l's test); these look at the
+ * register and go on in the second body when it isn't. A loop turn looks only after a poll. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define PPC_COLD_LABEL __attribute__((cold))
+#else
+#define PPC_COLD_LABEL ((void)0)
+#endif
+#ifdef WII_SWHD_SPLIT_COLD
+/* (build option NX_WII_SPLIT_COLD) GCC moves only what surely calls a cold function out of the hot section, and what
+ * is reached from there alone: so every way into a second body calls this one, which does nothing. */
+static __attribute__((noinline, cold, unused)) void swhd_cold_here(void) { __asm__ __volatile__(""); }
+#else
+#define swhd_cold_here() ((void)0)
+#endif
+#define PPC_GQR0_PLAIN(c) (((c)->spr[912] & 0x00040004u) == 0)
+#define PPC_CHECK_GQR0(general) do {                                          \
+        if (__builtin_expect(!PPC_GQR0_PLAIN(c), 0)) { swhd_cold_here(); goto general; } \
+    } while (0)
+#define PPC_LOOP_GQR0(leave) do {                                             \
+        __asm__ __volatile__("" ::: "memory");                                \
+        if (__builtin_expect(c->preempt, 0)) {                                \
+            swhd_loop_poll(c);                                                \
+            if (!PPC_GQR0_PLAIN(c)) { swhd_cold_here(); leave; }              \
+        }                                                                     \
+    } while (0)
+
 /* Callee-saved registers held in locals across a call (SWHD's leaflocal.py). The default trusts the PowerPC EABI
  * as SWHD's Switch build does. WII_SWHD_SAFE_EABI: SWHD's desktop form (written back before a call, read again
  * after). WII_SWHD_NONLEAF_CHECK: written back, and a callee that changed one is reported (swhd_keep_failed).
@@ -459,21 +486,94 @@ static __attribute__((noinline)) void psq_store_slow_l(Cpu* c, double v0, double
 #ifndef PPC_GQR_STATIC_FLOAT
 #define PPC_GQR_STATIC_FLOAT 0
 #endif
+/* (wii) an access as two plain floats (or one, with w) */
+#ifdef WII_SWHD_PS_BYVALUE
+/* (translation word WII_SWHD_PS_BYVALUE) One comparison finds a NaN in either element; only then is each converted by
+ * its bits, as before (a cast would quiet a signaling NaN; infinities convert exactly). The general load returns its
+ * pair in registers: with pointers to them, every float local a psq_l touches was kept on the host's stack. On AArch64
+ * the general paths keep q8-q23, as the hardware paths above. */
+typedef struct { double first, second; } PsPair;
+#ifdef __aarch64__
+#define PSQ_GENERAL static __attribute__((noinline, cold, aarch64_vector_pcs))
+#else
+#define PSQ_GENERAL static __attribute__((noinline, cold))
+#endif
+PSQ_GENERAL PsPair psq_load_general(uint32_t g, uint32_t ea, int w) {
+    int type = (g >> 16) & 7;
+    double factor = ps_power_of_two(-ps_scale((g >> 24) & 63));
+    PsPair v;
+    v.first = ps_load_one(ea, type, factor);
+    v.second = w ? 1.0 : ps_load_one(ea + (uint32_t)ps_bytes(type), type, factor);
+    return v;
+}
+PSQ_GENERAL void psq_store_general(uint32_t g, double v0, double v1, uint32_t ea, int w) {
+    int type = g & 7;
+    double factor = ps_power_of_two(ps_scale((g >> 8) & 63));
+    ps_store_one(ea, type, factor, v0);
+    if (!w) ps_store_one(ea + (uint32_t)ps_bytes(type), type, factor, v1);
+}
+/* a value that isn't a NaN as psq_st stores it: denormals become zero */
+static inline __attribute__((always_inline)) uint32_t psq_number_bits(double d) {
+    uint32_t bits = f32_as_u32((float)d);
+    return bits & 0x7f800000u ? bits : bits & 0x80000000u;
+}
+static inline __attribute__((always_inline)) void psq_load_plain(double* p0, double* p1, uint32_t ea, int w) {
+    uint32_t a = ld32(ea);
+    if (w) { *p0 = ppc_lfs_value(a); *p1 = 1.0; return; }
+    uint32_t b = ld32(ea + 4);
+    float x = u32_as_f32(a), y = u32_as_f32(b);
+    if (__builtin_expect(__builtin_isunordered(x, y), 0)) { *p0 = ppc_lfs_value(a); *p1 = ppc_lfs_value(b); return; }
+    *p0 = x;
+    *p1 = y;
+}
+static inline __attribute__((always_inline)) void psq_store_plain(double v0, double v1, uint32_t ea, int w) {
+    if (w) { st32(ea, double_to_single_flushed(v0)); return; }
+    uint32_t a, b;
+    if (__builtin_expect(__builtin_isunordered(v0, v1), 0)) a = double_to_single_flushed(v0), b = double_to_single_flushed(v1);
+    else a = psq_number_bits(v0), b = psq_number_bits(v1);
+    st32(ea, a);
+    st32(ea + 4, b);
+}
+#else
+static inline __attribute__((always_inline)) void psq_load_plain(double* p0, double* p1, uint32_t ea, int w) {
+    *p0 = ppc_lfs_value(ld32(ea));
+    *p1 = w ? 1.0 : ppc_lfs_value(ld32(ea + 4));
+}
+static inline __attribute__((always_inline)) void psq_store_plain(double v0, double v1, uint32_t ea, int w) {
+    st32(ea, double_to_single_flushed(v0)); /* (wii) psq_st flushes denormals, as emit.py's does */
+    if (!w) st32(ea + 4, double_to_single_flushed(v1));
+}
+#endif
 static inline __attribute__((always_inline)) void psq_load_l(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i) {
     if (((PPC_GQR_STATIC_FLOAT >> i) & 1) || __builtin_expect(((PPC_GQR(c, i) >> 16) & 7) < 4, 1)) {
-        *p0 = ppc_lfs_value(ld32(ea));
-        *p1 = w ? 1.0 : ppc_lfs_value(ld32(ea + 4));
+        psq_load_plain(p0, p1, ea, w);
         return;
     }
+#ifdef WII_SWHD_PS_BYVALUE
+    PsPair v = psq_load_general(PPC_GQR(c, i), ea, w);
+    *p0 = v.first;
+    *p1 = v.second;
+#else
     psq_load_slow_l(c, p0, p1, ea, w, i);
+#endif
 }
 static inline __attribute__((always_inline)) void psq_store_l(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
     if (((PPC_GQR_STATIC_FLOAT >> i) & 1) || __builtin_expect((PPC_GQR(c, i) & 7) < 4, 1)) {
-        st32(ea, double_to_single_flushed(v0)); /* (wii) psq_st flushes denormals, as emit.py's does */
-        if (!w) st32(ea + 4, double_to_single_flushed(v1));
+        psq_store_plain(v0, v1, ea, w);
         return;
     }
+#ifdef WII_SWHD_PS_BYVALUE
+    psq_store_general(PPC_GQR(c, i), v0, v1, ea, w);
+#else
     psq_store_slow_l(c, v0, v1, ea, w, i);
+#endif
+}
+/* the same on the register file (functions whose registers aren't in locals) */
+static inline __attribute__((always_inline)) void psq_load_plain_c(Cpu* c, int fd, uint32_t ea, int w) {
+    psq_load_plain(&c->f[fd], &c->p[fd], ea, w);
+}
+static inline __attribute__((always_inline)) void psq_store_plain_c(Cpu* c, int fs, uint32_t ea, int w) {
+    psq_store_plain(c->f[fs], c->p[fs], ea, w);
 }
 static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint32_t ea, int w, int i) {
     psq_load_l(c, &c->f[fd], &c->p[fd], ea, w, i);

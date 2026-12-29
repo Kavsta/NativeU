@@ -231,3 +231,67 @@ endif()
 
 # ---- worker threads (recomp/runtime/worker.h): async disc reads, texture decode ----
 target_sources(wii_runtime_nx PRIVATE ${S}/nx_worker.c)
+
+# ---- the game code's cold blocks in a section of their own (codegen round 2; off by default) ----
+# devkitA64's GCC leaves them in their function: hardware accesses, NaNs, quantized paired singles, and the second bodies
+# of WII_SWHD_GQR_STATIC.
+option(NX_WII_SPLIT_COLD "the game code's cold blocks apart from the hot ones" OFF)
+if(NX_WII_SPLIT_COLD AND TARGET wii_title_nx)
+    message(STATUS "switch: cold blocks apart")
+    target_compile_options(wii_title_nx PRIVATE -freorder-blocks-and-partition)
+    target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_SPLIT_COLD)
+endif()
+
+# ---- profile-guided optimisation (codegen round 2; both off by default) ----
+# NX_WII_PGO_GEN: an instrumented program; a run writes its counts to <root>/pgo (src/nx_pgo.c, NX_WII_PGO_DUMP_S).
+# NX_WII_PGO_USE=<folder of those .gcda files>: the program built from them. After cmake and before ninja,
+# tools/wii_pgo_profile.py <build folder> <folder> puts them where GCC looks (<build folder>/pgo). The generated code and
+# the options must be the ones the counts come from. What the run never reached is optimised as without a profile
+# (-fprofile-partial-training), not for size.
+option(NX_WII_PGO_GEN "instrumented build: a run writes execution counts to <root>/pgo" OFF)
+set(NX_WII_PGO_USE "" CACHE PATH "a folder of .gcda files from an instrumented build's run")
+if(NX_WII_PGO_GEN AND NX_WII_PGO_USE)
+    message(FATAL_ERROR "NX_WII_PGO_GEN and NX_WII_PGO_USE: one at a time")
+endif()
+set(_pgo_targets wii_runtime_nx)
+if(TARGET wii_title_nx)
+    list(APPEND _pgo_targets wii_title_nx)
+endif()
+# Counts of other game code would be dropped file by file without a word, and the program only look built from them: the
+# run writes what it was made of beside them (stamp.txt), compared here.
+if(NX_WII_PGO_GEN OR NX_WII_PGO_USE)
+    file(GLOB _pgo_files ${R}/swhd/*.h)
+    list(APPEND _pgo_files ${TITLE_SOURCES})
+    set(_pgo_all "")
+    foreach(_f ${_pgo_files})
+        file(SHA256 ${_f} _h)
+        string(APPEND _pgo_all ${_h})
+    endforeach()
+    string(SHA256 _pgo_stamp "${_pgo_all}")
+endif()
+if(NX_WII_PGO_USE)
+    set(_pgo_theirs "none")
+    if(EXISTS ${NX_WII_PGO_USE}/stamp.txt)
+        file(STRINGS ${NX_WII_PGO_USE}/stamp.txt _pgo_theirs LIMIT_COUNT 1)
+    endif()
+    if(NOT _pgo_theirs STREQUAL _pgo_stamp)
+        message(FATAL_ERROR "NX_WII_PGO_USE: the counts in ${NX_WII_PGO_USE} are of other game code (stamp ${_pgo_theirs}, this is ${_pgo_stamp})")
+    endif()
+endif()
+if(NX_WII_PGO_GEN)
+    message(STATUS "switch: profile: instrumented build, stamp ${_pgo_stamp}")
+    set_source_files_properties(${S}/nx_pgo.c PROPERTIES COMPILE_DEFINITIONS "NX_WII_PGO_STAMP=\"${_pgo_stamp}\"")
+    target_sources(wii_runtime_nx PRIVATE ${S}/nx_pgo.c)
+    foreach(_t ${_pgo_targets})
+        target_compile_options(${_t} PRIVATE -fprofile-generate -fprofile-update=single)
+        target_compile_definitions(${_t} PRIVATE NX_WII_PGO_GEN)
+    endforeach()
+    target_link_options(${NX_WII_NAME} PRIVATE -fprofile-generate)
+elseif(NX_WII_PGO_USE)
+    message(STATUS "switch: profile: built from ${NX_WII_PGO_USE}")
+    foreach(_t ${_pgo_targets})
+        target_compile_options(${_t} PRIVATE -fprofile-use=${CMAKE_BINARY_DIR}/pgo -fprofile-correction
+            -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+        target_compile_definitions(${_t} PRIVATE NX_WII_PGO_USE)
+    endforeach()
+endif()

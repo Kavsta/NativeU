@@ -17,6 +17,10 @@
 #include "swhd/swhd_glue.h"
 
 typedef struct { uint32_t address; GuestFunction ours; PpcFunc swhd; } Case;
+// Options of test_recomp_swhd_cg2.py: SWHD_RANDOM_GQR0: GQR0 quantized in a third of the states. SWHD_TABLES: switch
+// tables {address, value} put in memory, one entry changed in some states. SWHD_ON_OFF: the first side is SWHD's own
+// translation without a word (off_X, reached through SWHD's entries here), and every loop turn polls: the poll
+// changes GQR0 now and then, and both sides must have polled as often.
 #include SWHD_CASES  // const Case cases[]; const int case_count;
 
 Cpu cpu;
@@ -31,11 +35,19 @@ void poll_interrupts(void) { interrupt_budget = 1 << 30; }
 uint32_t hw_read(uint32_t a, int b) { hw_digest = hw_digest * 31 + a * 7 + (uint32_t)b; return a * 2654435761u >> (32 - 8 * b); }
 void hw_write(uint32_t a, uint32_t v, int b) { hw_digest = hw_digest * 31 + a * 13 + v * 3 + (uint32_t)b; }
 uint64_t guest_time_base(void) { return 123456789; }
+#ifdef SWHD_ON_OFF
+static int first_side, polls, polls_first;
+#define SIDE(k) (first_side ? off_side(k) : (k)->swhd)
+static PpcFunc off_side(const Case* k);
+#else
+#define SIDE(k) ((k)->swhd)
+#endif
 // Calls through a register reach the cases (each side its own form); anything else escapes.
 static const Case* case_at(uint32_t a);
+static int dispatched;  // emit.py's form dispatches by a call: one that never ends runs out of stack before time
 void dispatch(uint32_t a) {
   const Case* k = case_at(a);
-  if (!k) siglongjmp(escape, 2);
+  if (!k || ++dispatched > 2000) siglongjmp(escape, 2);
   k->ours();
 }
 void unimplemented(uint32_t a, const char* n) { (void)a; (void)n; siglongjmp(escape, 2); }
@@ -45,24 +57,28 @@ void escape_now(void) { siglongjmp(escape, 2); }
 // SWHD's runtime entries: a case that reaches one is skipped (ours ran) or fails.
 void swhd_poll(Cpu* c) { (void)c; }
 void swhd_poll_again(Cpu* c) { (void)c; siglongjmp(escape, 2); }
+#ifdef SWHD_ON_OFF
+void swhd_loop_poll(Cpu* c) { if (++polls % 3 == 0) c->spr[912] = c->spr[912] ? 0 : 0x05060705u; }
+#else
 void swhd_loop_poll(Cpu* c) { (void)c; }
+#endif
 PpcFunc swhd_self;
 void ppc_dispatch(Cpu* c) {
   const Case* k = case_at(c->pc);
   if (!k) siglongjmp(escape, 2);
-  k->swhd(c);
+  SIDE(k)(c);
 }
 void swhd_icall_miss(Cpu* c, uint32_t t, uint32_t* a, PpcFunc* f) {
   const Case* k = case_at(t);
   if (!k) siglongjmp(escape, 2);
-  *a = t, *f = k->swhd;
-  k->swhd(c);
+  *a = t, *f = SIDE(k);
+  SIDE(k)(c);
 }
 PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* a, PpcFunc* f) {
   const Case* k = case_at(c->pc);
   if (!k) siglongjmp(escape, 2);
-  *a = c->pc, *f = k->swhd;
-  return k->swhd;
+  *a = c->pc, *f = SIDE(k);
+  return SIDE(k);
 }
 void ppc_unimplemented(Cpu* c, uint32_t a, uint32_t i) { (void)c; (void)a; (void)i; siglongjmp(escape, 2); }
 void ppc_trap(Cpu* c, uint32_t a) { (void)c; (void)a; }
@@ -78,6 +94,10 @@ static const Case* case_at(uint32_t a) {  // cases are in address order
   }
   return 0;
 }
+
+#ifdef SWHD_ON_OFF
+static PpcFunc off_side(const Case* k) { return off_functions[k - cases]; }
+#endif
 
 static void on_signal(int s) { (void)s; if (escaping) siglongjmp(escape, 1); _exit(9); }
 
@@ -107,6 +127,9 @@ static void random_state(void) {
     uint64_t v = next();
     cpu.spr[912 + i] = types[v % 5] | (uint32_t)((v >> 8) & 63) << 8 | types[(v >> 16) % 5] << 16 | (uint32_t)((v >> 24) & 63) << 24;
   }
+#ifdef SWHD_RANDOM_GQR0
+  if (next() % 3 == 0) cpu.spr[912] = types[next() % 5] | (uint32_t)(next() & 63) << 8 | types[next() % 5] << 16 | (uint32_t)(next() & 63) << 24;
+#endif
   uint8_t* m = flat(AREA);
   // Words of memory: pointers into the area (structures that point at each other), small numbers, or anything.
   for (uint32_t i = 0; i < AREA_BYTES; i += 4) {
@@ -115,6 +138,10 @@ static void random_state(void) {
                : AREA + (uint32_t)(v >> 8) % (AREA_BYTES - 0x1000);
     m[i] = (uint8_t)(w >> 24); m[i + 1] = (uint8_t)(w >> 16); m[i + 2] = (uint8_t)(w >> 8); m[i + 3] = (uint8_t)w;
   }
+#ifdef SWHD_TABLES
+  int count = sizeof table_words / sizeof *table_words, change = next() % 2;
+  for (int i = 0; i < count; i++) wr32s(table_words[i].address, table_words[change && next() % 4 == 0 ? next() % count : (unsigned)i].value);
+#endif
 }
 
 static int same_double(double a, double b) {
@@ -140,11 +167,14 @@ int main(int argc, char** argv) {
       random_state();
       start = cpu;
       memcpy(before, flat(AREA), AREA_BYTES);
-      struct itimerval t = {{0, 0}, {0, 20000}}, off = {{0, 0}, {0, 0}};
-      hw_digest = 0;
+      struct itimerval t = {{0, 0}, {0, 20000}}, longer = {{0, 0}, {3, 0}}, off = {{0, 0}, {0, 0}};
+      hw_digest = 0, dispatched = 0;
       escaping = 1;
       setitimer(ITIMER_REAL, &t, 0);
       if (sigsetjmp(escape, 1)) { setitimer(ITIMER_REAL, &off, 0); escaping = 0; skipped++; continue; }
+#ifdef SWHD_ON_OFF
+      first_side = 1, polls = 0;
+#endif
       cases[k].ours();
       setitimer(ITIMER_REAL, &off, 0);
       escaping = 0;
@@ -153,20 +183,27 @@ int main(int argc, char** argv) {
       memcpy(after_ours, flat(AREA), AREA_BYTES);
       cpu = start;
       memcpy(flat(AREA), before, AREA_BYTES);
-      hw_digest = 0;
+      hw_digest = 0, dispatched = 0;
       escaping = 1;
-      setitimer(ITIMER_REAL, &t, 0);
+      setitimer(ITIMER_REAL, &longer, 0);  // (the first side ended: only a loop without end takes this long)
       if (sigsetjmp(escape, 1)) {
         setitimer(ITIMER_REAL, &off, 0); escaping = 0;
         printf("%08x state %d: emit.py's code ran, SWHD's escaped or faulted\n", cases[k].address, s);
         failed = 1; break;
       }
+#ifdef SWHD_ON_OFF
+      first_side = 0, polls_first = polls, polls = 0;
+#endif
       swhd_cr_in(&cpu);
       cases[k].swhd(&cpu);
       swhd_cr_out(&cpu);
       setitimer(ITIMER_REAL, &off, 0);
       escaping = 0;
       ran++;
+      if (ours.spr[912] != cpu.spr[912]) { printf("%08x state %d: gqr0 %08x vs %08x\n", cases[k].address, s, ours.spr[912], cpu.spr[912]); failed = 1; }
+#ifdef SWHD_ON_OFF
+      if (polls != polls_first) { printf("%08x state %d: polls %d vs %d\n", cases[k].address, s, polls_first, polls); failed = 1; }
+#endif
       static const int gprs[] = {1, 2, 3, 4, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
       for (unsigned i = 0; i < sizeof gprs / sizeof *gprs; i++)
         if (ours.r[gprs[i]] != cpu.r[gprs[i]]) { if (verbose || !failed) printf("%08x state %d: r%d %08x vs %08x\n", cases[k].address, s, gprs[i], ours.r[gprs[i]], cpu.r[gprs[i]]); failed = 1; }
