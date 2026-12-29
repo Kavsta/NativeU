@@ -6,6 +6,7 @@
 // 4-byte words. A disc pack (disc_pack.h) holds an extracted disc's folder in a few big
 // files; its pieces are read through the pack's index.
 #include <errno.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -67,7 +68,14 @@ static uint8_t *bounce;
 static size_t bounce_bytes;
 static int bounce_chosen;
 
+// With an I/O worker (io_worker.c) two threads read: the open file, the pack's buffer and its
+// chunks are one thread's at a time. Without one the lock is never taken.
+static pthread_mutex_t source_lock = PTHREAD_MUTEX_INITIALIZER;
+static int shared;
+void (*drive_eject_hook)(void);
+
 static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out);
+static void choose_bounce(void);
 
 static uint32_t big32(const uint8_t *data) {
   return (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
@@ -94,6 +102,7 @@ const char *drive_platform(void) {
 }
 
 void drive_eject(void) {
+  if (drive_eject_hook) drive_eject_hook();  // The worker finishes what it was asked, and reads no more.
   if (open_file) fclose(open_file);
   open_file = 0;
   open_source = -1;
@@ -422,14 +431,16 @@ static void choose_bounce(void) {
 // timed exits, platform/switch/src/nx_remote_nx.c) sets this; told once each time the file changes.
 void (*drive_file_read_hook)(const char *name);
 
-static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+static void tell_source(int source) {
   static int told = -1;
   if (drive_file_read_hook && source != told) {
     told = source;
     const char *name = pack ? disc_pack_name(pack, source) : source >= 0 && source < source_count ? sources[source] : 0;
     if (name) drive_file_read_hook(name);
   }
-  watch_before_write(out, (size_t)bytes);
+}
+
+static int read_bytes(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
   if (pack) return disc_pack_read(pack, source, at, out, (size_t)bytes) == bytes;
   FILE *file = source_file(source);
   if (!file || fseeko(file, (off_t)at, SEEK_SET)) return 0;
@@ -444,11 +455,59 @@ static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
   return 1;
 }
 
-int drive_read(uint64_t offset, uint32_t bytes, uint8_t *out) {
-  if (!has_disc) return 0;
+static int read_source_shared(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  if (shared) pthread_mutex_lock(&source_lock);
+  int ok = read_bytes(source, at, bytes, out);
+  if (shared) pthread_mutex_unlock(&source_lock);
+  return ok;
+}
+
+static int read_source(int source, uint64_t at, uint64_t bytes, uint8_t *out) {
+  tell_source(source);
+  watch_before_write(out, (size_t)bytes);
+  return read_source_shared(source, at, bytes, out);
+}
+
+static void log_read(uint64_t offset, uint32_t bytes) {
   static int logged = -1;  // WII_RECOMP_DISC_LOG: each read's place in the data partition and size.
   if (logged < 0) logged = getenv("WII_RECOMP_DISC_LOG") != 0;
   if (logged) fprintf(stderr, "disc read %llx %x\n", (unsigned long long)offset, bytes);
+}
+
+void drive_share(void) {
+  if (!bounce_chosen) choose_bounce();
+  if (!bounce) {  // The kernel can't fill a page the memory watch has just closed; a copy out of here can.
+    bounce = malloc(1u << 20);
+    bounce_bytes = bounce ? 1u << 20 : 0;
+  }
+  shared = 1;
+}
+
+void drive_read_started(uint64_t offset, uint32_t bytes, uint8_t *out) {
+  log_read(offset, bytes);
+  watch_before_write(out, bytes);
+  for (int index = piece_from(offset); index < piece_count && pieces[index].offset < offset + bytes; index++) tell_source(pieces[index].source);
+}
+
+uint64_t drive_file_end(uint64_t offset, uint64_t *start) {
+  int index = has_disc ? piece_from(offset) : piece_count;
+  if (index == piece_count || pieces[index].offset > offset) return 0;
+  *start = pieces[index].offset;
+  return pieces[index].offset + pieces[index].size;
+}
+
+static int read_pieces(uint64_t offset, uint32_t bytes, uint8_t *out, int (*read)(int, uint64_t, uint64_t, uint8_t *));
+int drive_read_quietly(uint64_t offset, uint32_t bytes, uint8_t *out) {
+  return has_disc && read_pieces(offset, bytes, out, read_source_shared);
+}
+
+int drive_read(uint64_t offset, uint32_t bytes, uint8_t *out) {
+  if (!has_disc) return 0;
+  log_read(offset, bytes);
+  return read_pieces(offset, bytes, out, read_source);
+}
+
+static int read_pieces(uint64_t offset, uint32_t bytes, uint8_t *out, int (*read)(int, uint64_t, uint64_t, uint8_t *)) {
   int index = piece_from(offset);
   while (bytes) {
     const Piece *piece = index < piece_count ? &pieces[index] : 0;
@@ -462,7 +521,7 @@ int drive_read(uint64_t offset, uint32_t bytes, uint8_t *out) {
     }
     uint64_t inside = offset - piece->offset, left = piece->size - inside;
     uint32_t part = left < bytes ? (uint32_t)left : bytes;
-    if (!read_source(piece->source, piece->source_offset + inside, part, out)) return 0;
+    if (!read(piece->source, piece->source_offset + inside, part, out)) return 0;
     offset += part, out += part, bytes -= part;
     index++;
   }
@@ -475,7 +534,7 @@ int drive_read_raw(uint64_t offset, uint32_t bytes, uint8_t *out) {
   return 1;
 }
 
-static size_t read_part(Part part, const char *folder_path, int packed, uint8_t *out, size_t limit) {
+static size_t read_part_alone(Part part, const char *folder_path, int packed, uint8_t *out, size_t limit) {
   if (!has_disc) return 0;
   if (pack) {
     if (packed < 0) return 0;
@@ -484,7 +543,10 @@ static size_t read_part(Part part, const char *folder_path, int packed, uint8_t 
   }
   if (is_image) {
     size_t bytes = part.size < limit ? (size_t)part.size : limit;
-    return part.size && read_source(0, part.at, bytes, out) ? bytes : 0;
+    if (!part.size) return 0;
+    tell_source(0);
+    watch_before_write(out, bytes);
+    return read_bytes(0, part.at, bytes, out) ? bytes : 0;
   }
   FILE *file = fopen(folder_path, "rb");
   if (!file) return 0;
@@ -500,6 +562,13 @@ static size_t read_part(Part part, const char *folder_path, int packed, uint8_t 
       if (step < want) { got += step; break; }
     }
   fclose(file);
+  return got;
+}
+
+static size_t read_part(Part part, const char *folder_path, int packed, uint8_t *out, size_t limit) {
+  if (shared) pthread_mutex_lock(&source_lock);
+  size_t got = read_part_alone(part, folder_path, packed, out, limit);
+  if (shared) pthread_mutex_unlock(&source_lock);
   return got;
 }
 
