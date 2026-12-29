@@ -32,6 +32,7 @@ WII_SWHD_JT_SWITCH. Under WII_CPU_MODEL=yoshi they are ignored with one line eac
 Mutants for tests: WII_YOSHI_MUTANT=copy (taint not carried by integer operations), list (WII_YOSHI_HW_FUNCS
 ignored), noreaders (no function counted as reading LR).
 """
+import bisect
 import os
 import re
 import struct
@@ -80,6 +81,7 @@ def rb(w):
     return (w >> 11) & 31
 
 
+CTR = 32  # the count register, as a pseudo-register for the taint (mtctr / mfctr)
 INT_LOADS = {"lwz", "lwzu", "lwzx", "lwzux", "lwbrx"}
 STORE_WORD = {"stw", "stwu", "stwx", "stwux"}
 INDEXED_MEMORY = {"lwzx", "lwzux", "lbzx", "lbzux", "lhzx", "lhzux", "lhax", "lhaux", "lwbrx", "lhbrx", "stwx",
@@ -139,12 +141,14 @@ class Image:
 def absolute_addresses(image, words):
     """(address, word, EA) for the D-form loads and stores in `words` whose address is a constant: rA from a lis /
     addi / ori just before (in address order), or r13 / r2 (small data)."""
-    consts, out = {}, []
+    sda = {r: v for r, v in image.sda.items() if v is not None}
+    consts, out = dict(sda), []
+    volatile = set(range(0, 13)) - {1, 2}
     for a, w in words:
         op = w >> 26
         if op in D_MEMORY_OPS and op not in (56, 57, 60, 61):
             base = ra(w)
-            value = consts.get(base, image.sda.get(base) if base in (2, 13) else None)
+            value = consts.get(base) if base else None
             if value is not None:
                 out.append((a, w, (value + sext16(w)) & 0xFFFFFFFF))
         # registers this instruction writes
@@ -152,12 +156,17 @@ def absolute_addresses(image, words):
             consts[rt(w)] = (w & 0xFFFF) << 16
         elif op == 14 and rt(w) in consts and ra(w) == rt(w):
             consts[rt(w)] = (consts[rt(w)] + sext16(w)) & 0xFFFFFFFF
+        elif op == 14 and ra(w) == 0:  # li
+            consts[rt(w)] = sext16(w) & 0xFFFFFFFF
         elif op == 14 and ra(w) in consts:
             consts[rt(w)] = (consts[ra(w)] + sext16(w)) & 0xFFFFFFFF
         elif op == 24 and rt(w) in consts:  # ori rA, rS, imm
             consts[ra(w)] = consts[rt(w)] | (w & 0xFFFF)
-        elif op in (18, 16) or (op == 19):
-            consts = {}  # a branch: what follows may be reached from elsewhere
+        elif op in (18, 16) and w & 1:  # a call: the volatile registers change, r13 / r2 / r14-r31 stay
+            for r in volatile:
+                consts.pop(r, None)
+        elif op in (18, 16) or (op == 19 and (w >> 1) & 0x3FF in (16, 50, 528)):
+            consts = dict(sda)  # a branch: what follows may be reached from elsewhere
         else:
             for r in written_registers(w):
                 consts.pop(r, None)
@@ -236,7 +245,13 @@ class Model:
             self.bodies[start] = [(a, image.text[a]) for a in range(start, end, 4) if a in image.text]
         self.seeds = {a: set() for a in self.entries}
         self.taint = {}
-        self.rules = {"data": set(), "stored": set(), "list": set(self.listed & set(self.entries)), "seeded": set()}
+        self.rules = {"data": set(), "stored": set(), "list": set(), "seeded": set()}
+        for a in self.listed:
+            i = bisect.bisect_right(self.entries, a) - 1
+            if i >= 0:
+                self.rules["list"].add(self.entries[i])
+            else:
+                print("yoshi: listed %08X is in no function" % a)
         self.hw_globals_data = {a for a, w in image.data_words if is_hardware(w) and w >> 28 in (0x0, 0xC)}
         self.hw_globals_stored = set()
         self.solve()
@@ -248,6 +263,8 @@ class Model:
             if name_of(w) in ("addis", "oris") and is_hardware_upper(w):
                 tainted.add(rt(w) if name_of(w) == "addis" else ra(w))
         loads_global = {a for a, w, ea in self.absolute[start] if name_of(w) in INT_LOADS and ea in self.hw_globals}
+        if any(t in self.returns_taint for t in self.calls[start]):
+            tainted.add(3)  # a callee that may return a hardware address in r3
         for a, w in words:
             if a in loads_global:
                 tainted.add(rt(w))
@@ -266,6 +283,15 @@ class Model:
                     changed = True
                 if MUTANT == "copy":
                     continue
+                if w & 0xFC1FFFFF == 0x7C0903A6 and rt(w) in tainted and CTR not in tainted:  # mtctr
+                    tainted.add(CTR)
+                    changed = True
+                if w & 0xFC1FFFFF == 0x7C0902A6 and CTR in tainted and rt(w) not in tainted:  # mfctr
+                    tainted.add(rt(w))
+                    changed = True
+                if name and name.rstrip(".").endswith("ux") and {ra(w), rb(w)} & tainted and ra(w) not in tainted:
+                    tainted.add(ra(w))  # an indexed update form: rA = rA + rB
+                    changed = True
                 p = propagates(w)
                 if p and p[0] & tainted:
                     for r in p[1]:
@@ -274,12 +300,53 @@ class Model:
                             changed = True
         return tainted, bool(loads_global)
 
+    def edges(self):
+        """Per function: direct calls (bl), and the functions it continues into without a call: b / bc targets in
+        other functions, and the next function when the last instruction may fall through (SWHD splits a function
+        where a branch lands inside it)."""
+        entry_set = set(self.entries)
+        self.calls = {s: set() for s in self.entries}
+        self.continues = {s: set() for s in self.entries}
+        for i, start in enumerate(self.entries):
+            words = self.bodies[start]
+            end = self.entries[i + 1] if i + 1 < len(self.entries) else None
+            for a, w in words:
+                op = w >> 26
+                if op == 18:
+                    disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                elif op == 16:
+                    disp = ((w & 0xFFFC) ^ 0x8000) - 0x8000
+                else:
+                    continue
+                target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+                owner = self.owner(target)
+                if owner is None or owner == start and target != start:
+                    continue
+                if w & 1:
+                    if target in entry_set:
+                        self.calls[start].add(target)
+                else:
+                    self.continues[start].add(owner)
+            real = [w for _, w in words if name_of(w) is not None]  # padding (zero words) after a return isn't code
+            if real and end is not None:
+                last = real[-1]
+                unconditional = last >> 26 == 18 and not last & 1 or last in (0x4E800020, 0x4E800420, 0x4C000064) \
+                    or (last >> 26 == 19 and (last >> 21) & 0x14 == 0x14 and not last & 1)
+                if not unconditional:
+                    self.continues[start].add(end)
+
+    def owner(self, address):
+        i = bisect.bisect_right(self.entries, address) - 1
+        return self.entries[i] if i >= 0 else None
+
     def solve(self):
         self.absolute = {s: absolute_addresses(self.image, self.bodies[s]) for s in self.entries}
         self.hw_globals = set(self.hw_globals_data)
+        self.returns_taint = set()
+        self.edges()
         entry_set = set(self.entries)
-        for _ in range(64):
-            before = (len(self.hw_globals), sum(len(v) for v in self.seeds.values()))
+        for _ in range(200):
+            before = (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint))
             for start in self.entries:
                 tainted, loads = self.function_taint(start)
                 self.taint[start] = tainted
@@ -287,6 +354,11 @@ class Model:
                     if name_of(w) in STORE_WORD and rt(w) in tainted:
                         self.hw_globals.add(ea)
                         self.hw_globals_stored.add(ea)
+                if 3 in tainted and start not in self.returns_taint and any(w in (0x4E800020,) for _, w in self.bodies[start]):
+                    self.returns_taint.add(start)
+                for target in self.continues[start]:  # the same registers go on (a split, a tail jump)
+                    if not tainted <= self.seeds[target]:
+                        self.seeds[target] |= tainted
                 passed = tainted & set(range(3, 11))
                 if passed:
                     for a, w in self.bodies[start]:
@@ -295,8 +367,10 @@ class Model:
                             target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
                             if target in entry_set and target != start and not passed <= self.seeds[target]:
                                 self.seeds[target] |= passed
-            if (len(self.hw_globals), sum(len(v) for v in self.seeds.values())) == before:
+            if (len(self.hw_globals), sum(len(v) for v in self.seeds.values()), len(self.returns_taint)) == before:
                 break
+        else:
+            raise SystemExit("yoshicpu: the taint did not settle in 200 rounds")
         for start in self.entries:
             _, loads = self.function_taint(start)
             if loads:
@@ -356,19 +430,26 @@ def transform(text, model, counts):
     return "".join(out)
 
 
+_LISTED = re.compile(r"^(?:s_|si_|fi_|f_|e_)?([0-9A-Fa-f]{8})(?:_orig)?$")
+
+
 def load_list(path):
+    """Guest functions, one a line: hex, or a name the verify log prints (s_XXXXXXXX, si_, f_, _orig)."""
     if not path:
         return set()
     out = set()
     for line in Path(path).read_text().splitlines():
         line = line.split("#")[0].strip()
-        if line:
-            out.add(int(line.split()[0], 16))
+        if not line:
+            continue
+        m = _LISTED.match(line.split()[0])
+        if not m:
+            raise SystemExit("yoshicpu: %s: not a guest function: %r" % (path, line))
+        out.add(int(m.group(1), 16))
     return out
 
 
-TITLE_MARK = ('__attribute__((visibility("default"))) const int wii_recomp_title_yoshi_mem = 1;\n'
-              '__attribute__((visibility("default"))) const int wii_recomp_title_cpu_crb_at = (int)__builtin_offsetof(Cpu, crb);')
+TITLE_MARK = '__attribute__((visibility("default"))) const int wii_recomp_title_yoshi_mem = 1;'
 
 # Stage-2 sub-words (each default off, also under the model; not exact as known: see yoshi_mem.h):
 #   WII_YOSHI_TRUST_EABI: SWHD's trusting form (callee-saved registers in locals neither stored before a call nor read
@@ -394,6 +475,11 @@ def reads_register(w, r):
     if name is None:
         return True
     op = w >> 26
+    base_read = ra(w) == r and r != 0  # rA = 0 in an address or addi / addis is the number 0, not r0
+    if op in D_MEMORY_OPS or op in (14, 15):
+        return base_read or (name.startswith(("st", "psq_st")) and rt(w) == r)
+    if op == 31 and (name.startswith(("l", "st", "dcb", "icb", "psq")) or name in ("stwcx.", "eciwx", "ecowx")):
+        return base_read or rb(w) == r or (name.startswith("st") and rt(w) == r)
     if name.startswith(("st", "psq_st")) or name in ("stwcx.",):
         return rt(w) == r or ra(w) == r or (op == 31 and rb(w) == r)
     if op in (24, 25, 26, 27, 28, 29, 20, 21, 23):
@@ -413,14 +499,23 @@ def lr_readers(model):
             if not is_mflr(w):
                 continue
             d = rt(w)
-            for a2, w2 in words[k + 1:k + 12]:
+            for a2, w2 in words[k + 1:]:
                 if name_of(w2) in ("stw", "stwu") and rt(w2) == d and ra(w2) == 1:
-                    continue
+                    continue  # saved in the frame
+                if w2 & 0xFC1FFFFF == 0x7C0803A6 and rt(w2) == d:
+                    continue  # mtlr rD: put back
                 if reads_register(w2, d):
                     out.add(start)
                     break
                 if d in written_registers(w2):
                     break
+    changed = True
+    while changed:  # a function that continues into a reader (tail jump, split) reads it too
+        changed = False
+        for start in model.entries:
+            if start not in out and model.continues[start] & out:
+                out.add(start)
+                changed = True
     return out
 
 

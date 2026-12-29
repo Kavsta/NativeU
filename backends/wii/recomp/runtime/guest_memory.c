@@ -310,11 +310,14 @@ static void yoshi_note(uint64_t pc, uintptr_t at) {
     if (yoshi_seen[i] == pc) return;
   unsigned slot = atomic_fetch_add(&yoshi_seen_count, 1);
   if (slot < YOSHI_SEEN) yoshi_seen[slot] = pc;
-  Dl_info where;
+  Dl_info where = {0};
   const char *name = dladdr((void *)(uintptr_t)pc, &where) && where.dli_sname ? where.dli_sname : "?";
-  char line[200];
-  int k = snprintf(line, sizeof line, "yoshi-mmio %08x at %#llx in %s\n", (uint32_t)(at - (uintptr_t)GUEST_BASE) | 0xc0000000u,
-                   (unsigned long long)pc, name);
+  char line[256];
+  // The offset in the title (atos -o title.dylib -l 0 <offset>): an inlined leaf (si_) is named by its caller here,
+  // and the leaf is what WII_YOSHI_HW_FUNCS must list.
+  unsigned long long offset = where.dli_fbase ? (unsigned long long)(pc - (uint64_t)(uintptr_t)where.dli_fbase) : 0;
+  int k = snprintf(line, sizeof line, "yoshi-mmio %08x at %#llx in %s (offset %#llx)\n",
+                   (uint32_t)(at - (uintptr_t)GUEST_BASE) | 0xc0000000u, (unsigned long long)pc, name, offset);
   if (k > 0 && write(2, line, (size_t)k) < 0) {}
 }
 
@@ -447,8 +450,10 @@ int guest_hardware_block_closed(void) {
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
     mach_port_t object = MACH_PORT_NULL;
-    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object))
-      return 1;  // Nothing mapped from here on.
+    kern_return_t kr = mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info,
+                                      &count, &object);
+    if (kr == KERN_INVALID_ADDRESS) return 1;  // Nothing mapped from here on.
+    if (kr != KERN_SUCCESS) return 0;
     if (region >= end) return 1;
     if (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) return 0;
     at = region + size;

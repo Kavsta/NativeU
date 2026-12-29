@@ -282,6 +282,49 @@ class RulesTest(unittest.TestCase):
         self.assertTrue(m.checked(0x80001004))
         self.assertFalse(m.checked(0x80001008))
 
+    def test_fallthrough_into_a_split(self):
+        # lis r31 in f, which falls into g (a function start SWHD made): g's access through r31 stays checked
+        f = [lis(31, 0xCC01), dform(LWZ, 3, 3, 0)]
+        g = [dform(STW, 3, 31, -0x8000), 0x4E800020]
+        m = self.model({0x80001000: f, 0x80001008: g})
+        self.assertTrue(m.checked(0x80001008))
+
+    def test_branch_into_another_function(self):
+        disp = 0x1000 - 4
+        f = [lis(30, 0xCC01), 18 << 26 | disp]  # b g
+        g = [dform(STW, 3, 30, -0x8000), dform(STW, 3, 4, 0), 0x4E800020]
+        m = self.model({0x80001000: f, 0x80002000: g})
+        self.assertTrue(m.checked(0x80002000))
+        self.assertFalse(m.checked(0x80002004))
+
+    def test_returned_pointer(self):
+        # g returns a hardware address in r3; f's access through r3 after the call stays checked
+        disp = 0x1000
+        f = [18 << 26 | disp | 1, dform(LWZ, 4, 3, 0), 0x4E800020]
+        g = [lis(3, 0xCC00), ori(3, 3, 0x3000), 0x4E800020]
+        m = self.model({0x80001000: f, 0x80002000: g})
+        self.assertTrue(m.checked(0x80001004))
+
+    def test_constant_kept_across_a_call(self):
+        # lis r31, hi; bl h; stw rHW, lo(r31): the global is found though a call came between
+        f = [lis(5, 0xCC00), lis(31, 0x8030), 18 << 26 | 0x1000 - 8 | 1, dform(STW, 5, 31, 0x40), 0x4E800020]
+        g = [lis(6, 0x8030), dform(LWZ, 7, 6, 0x40), dform(LWZ, 8, 3, 0), 0x4E800020]
+        m = self.model({0x80001000: f, 0x80002000: g, 0x80001ff0: [0x4E800020]})
+        self.assertIn(0x80002000, m.rules["stored"])
+
+    def test_count_register(self):
+        m = self.model({0x80001000: [lis(4, 0xCC01), 0x7C8903A6, 0x7CA902A6, dform(STW, 3, 5, 0), 0x4E800020]})
+        self.assertTrue(m.checked(0x8000100C))
+
+    def test_list_names(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "l.txt"
+            path.write_text("s_80001000\nsi_80002000_orig  # inlined\n80003000\n")
+            self.assertEqual(yoshicpu.load_list(str(path)), {0x80001000, 0x80002000, 0x80003000})
+            path.write_text("nonsense\n")
+            with self.assertRaises(SystemExit):
+                yoshicpu.load_list(str(path))
+
     def test_codegen2_words_dropped(self):
         os.environ["WII_SWHD_GQR_STATIC"] = "1"
         yoshicpu.drop_codegen2_words()
@@ -442,6 +485,10 @@ class SubwordsTest(unittest.TestCase):
                 self.assertNotEqual(h.returncode, 0, "an LR reader not kept went unnoticed")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
+
+
+class HostF32Test(unittest.TestCase):
+    """WII_YOSHI_HOST_F32's known difference: loads differ only for NaNs (signalling ones come back quiet)."""
 
     def test_host_f32_differs_only_for_nans(self):
         src = r'''

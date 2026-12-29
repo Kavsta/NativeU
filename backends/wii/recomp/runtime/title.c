@@ -66,6 +66,12 @@ void title_load(const char *path) {
   guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
   guest_yoshi_mem = dlsym(library, YOSHI_SYMBOL) != 0;
   const int *crb_at = dlsym(library, "wii_recomp_title_cpu_crb_at");  // (kirbyyoshicpu) the title's Cpu layout
+#ifdef WII_CPU_LAYOUT_YOSHI
+  if (!crb_at) {
+    fprintf(stderr, "stop: this console has the Cpu layout WII_CPU_LAYOUT_YOSHI and the title doesn't say its own\n");
+    exit(10);
+  }
+#endif
   if (crb_at && *crb_at != (int)offsetof(Cpu, crb)) {
     fprintf(stderr, "stop: the title's Cpu layout (crb at %d) isn't this console's (%d): build both with or without "
             "WII_CPU_LAYOUT_YOSHI\n", *crb_at, (int)offsetof(Cpu, crb));
