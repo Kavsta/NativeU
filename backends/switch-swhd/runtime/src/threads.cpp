@@ -2125,6 +2125,7 @@ struct RdvFastHooks {
         __builtin_ia32_pause();
 #endif
     }
+    void before_spin() { flush_deferred_wakes(); }  // (block_begin does it for a park)
     void park_begin(std::unique_lock<std::mutex>& lk) {
         if (HostThread* t = t_self) {
             t->wait_kind = W_RDV;

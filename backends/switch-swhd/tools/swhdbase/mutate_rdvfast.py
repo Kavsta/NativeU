@@ -31,6 +31,7 @@ MUTATIONS = [
     (RDV, "miss leaves the gate open", "else if (skip.load(std::memory_order_relaxed) == 0) skip.store(1, std::memory_order_relaxed);", ""),
     (RDV, "miss not counted", "ctr.spin_miss.fetch_add(1, std::memory_order_relaxed);", ""),
     (RDV, "park not counted", "ctr.park.fetch_add(1, std::memory_order_relaxed);", ""),
+    (RDV, "deferred wakes not delivered before the spin", "        h.before_spin();", "        (void)0;"),
     (RDV, "spins although done at arrival", "    if (done) return;\n", "\n"),
     (MP, "quiet notifies without waiters", "const bool notify = dirty_ && s_.waiters != 0;", "const bool notify = dirty_;"),
     (MP, "quiet never notifies", "if (notify) s_.notify();", "(void)notify;"),

@@ -81,6 +81,7 @@ struct RdvFastCounters {
 //   void arrived(uint32_t arrived_cores)           after the caller's arrival (event trace)
 //   uint64_t now_ns()                              a monotonic clock for the spin budget
 //   void relax()                                   one spin step (yield instruction)
+//   void before_spin()                             before the spin (threads.cpp: deliver deferred wakes, as a park would)
 //   void park_begin(std::unique_lock<std::mutex>&) before the condition wait, lock held on entry and exit (marks,
 //                                                  park state, the core given up: unlock, block_begin, lock)
 //   void park_end()                                after the wake, without the lock (save-state gate, core taken back)
@@ -99,6 +100,7 @@ void rdv_fast_wait(std::mutex& m, std::condition_variable& cv, RendezvousCores& 
     if (notify) cv.notify_all();  // after the unlock: a woken waiter does not find the mutex held by this thread
     if (done) return;
     if (spin_ns && f.may_spin()) {
+        h.before_spin();  // (a thread the spinner waits for may wait for a wake this thread deferred)
         const uint64_t t0 = h.now_ns();
         for (uint32_t i = 1;; i++) {
             if (f.complete(mask)) {

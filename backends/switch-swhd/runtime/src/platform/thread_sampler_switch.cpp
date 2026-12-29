@@ -337,20 +337,19 @@ void hitch_main(void*) {
     uint64_t round = 0, samples = 0, failed = 0, pausedNs = 0, worstNs = 0, written = 0, truncated = 0;
     uint64_t lastReport = armGetSystemTick();
     Result lastError = 0;
-    std::vector<FailStreak> streak(n);
-    std::vector<uint8_t> dropped(n, 0);  // (yoshi-exp) exited, or failing kDropAfter times in a row
+    std::vector<uint8_t> dropped(n, 0);  // (yoshi-exp) exited (no failure-streak drop here: the session-long mode
+                                         // would lose a live thread for good after a short run of failures)
     for (;;) {
         svcSleepThread(1'000'000);
         const int slot = int(round % kRing);
         ringTick[slot] = armGetSystemTick();
         for (int i = 0; i < n; i++) {
             Sample& s = ring[size_t(slot) * n + i];
-            if (!dropped[i] && target_gone(g_targets[i])) dropped[i] = 1;
-            const bool ok = !dropped[i] && sample_thread(i, s, pausedNs, worstNs, failed, lastError);
-            if (!dropped[i]) {
-                if (ok) streak[i].ok();
-                else if (streak[i].fail()) dropped[i] = 1;
+            if (!dropped[i] && target_gone(g_targets[i])) {
+                dropped[i] = 1;
+                LOG("[profile] hitch mode: %s exited, no longer sampled", g_targets[i].tag);
             }
+            const bool ok = !dropped[i] && sample_thread(i, s, pausedNs, worstNs, failed, lastError);
             ringOk[size_t(slot) * n + i] = ok;
             samples += ok;
         }

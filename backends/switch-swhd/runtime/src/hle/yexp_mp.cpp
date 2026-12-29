@@ -39,7 +39,7 @@ enum : uint32_t { TASK_INIT = 1, TASK_READY = 2, TASK_RUN = 4, TASK_DONE = 8 };
 enum : uint32_t { Q_INIT = 1, Q_RUN = 2, Q_STOPPING = 4, Q_STOP = 8, Q_DONE = 16 };
 
 // the queues' lock + condition variable; YEXP_MP_QUIET=1: notify only with waiters, after the unlock (yexp_mp_quiet.h)
-yexp_mp::Sync& sync() {
+yexp_mp::Sync& mp_sync() {
     static yexp_mp::Sync s;
     static const bool init = [] {
         const char* e = getenv("YEXP_MP_QUIET");
@@ -85,7 +85,7 @@ HLE(coreinit, MPTermTask) { ret(c, 1); }
 // (task, MPTaskInfo*): state, result, core, run time
 HLE(coreinit, MPGetTaskInfo) {
     const uint32_t t = arg(c, 0), info = arg(c, 1);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     st32(info + 0x00, ld32(t + kTaskState));
     st32(info + 0x04, ld32(t + kTaskResult));
     st32(info + 0x08, ld32(t + kTaskCore));
@@ -99,7 +99,7 @@ HLE(coreinit, MPSetTaskUserData) { st32(arg(c, 0) + kTaskUser, arg(c, 1)); }
 // (queue, MPTask** array, capacity)
 HLE(coreinit, MPInitTaskQ) {
     const uint32_t q = arg(c, 0);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     memset(mem::ptr(q), 0, kQBytes);
     st32(q + kQSelf, q);
     st32(q + kQState, Q_INIT);
@@ -111,7 +111,7 @@ HLE(coreinit, MPInitTaskQ) {
 }
 HLE(coreinit, MPTermTaskQ) {
     const uint32_t q = arg(c, 0);
-    yexp_mp::Sync& s = sync();
+    yexp_mp::Sync& s = mp_sync();
     yexp_mp::lock(s);
     std::unique_lock<std::mutex> lk(s.m, std::adopt_lock);
     if (ld32(q + kQState) == Q_RUN) {
@@ -125,7 +125,7 @@ HLE(coreinit, MPTermTaskQ) {
 // (queue, task) -> queued. A queue that is done runs again with the new task.
 HLE(coreinit, MPEnqueTask) {
     const uint32_t q = arg(c, 0), t = arg(c, 1);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     const uint32_t state = ld32(q + kQState), end = ld32(q + kQEnd + kSlot);
     if (ld32(t + kTaskState) != TASK_INIT || end >= ld32(q + kQCapacity) ||
         !(state & (Q_INIT | Q_RUN | Q_STOPPING | Q_STOP | Q_DONE))) {
@@ -145,7 +145,7 @@ HLE(coreinit, MPEnqueTask) {
 // (queue) -> started (it was initialised or stopped)
 HLE(coreinit, MPStartTaskQ) {
     const uint32_t q = arg(c, 0);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     const uint32_t state = ld32(q + kQState);
     if (state != Q_INIT && state != Q_STOP) { ret(c, 0); return; }
     st32(q + kQState, Q_RUN);
@@ -154,7 +154,7 @@ HLE(coreinit, MPStartTaskQ) {
 }
 HLE(coreinit, MPStopTaskQ) {
     const uint32_t q = arg(c, 0);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     if (ld32(q + kQState) != Q_RUN) { ret(c, 0); return; }
     st32(q + kQState, ld32(q + kQRunning) ? Q_STOPPING : Q_STOP);
     lk.changed();
@@ -163,7 +163,7 @@ HLE(coreinit, MPStopTaskQ) {
 // (queue) -> reset: a done or stopped queue goes back to its initial state with the same tasks, all ready again
 HLE(coreinit, MPResetTaskQ) {
     const uint32_t q = arg(c, 0);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     const uint32_t state = ld32(q + kQState);
     if (state != Q_DONE && state != Q_STOP) { ret(c, 0); return; }
     const uint32_t end = ld32(q + kQEnd + kSlot), tasks = ld32(q + kQTasks);
@@ -189,7 +189,7 @@ HLE(coreinit, MPResetTaskQ) {
 // (queue, MPTaskQInfo*): state, tasks, ready, running, done
 HLE(coreinit, MPGetTaskQInfo) {
     const uint32_t q = arg(c, 0), info = arg(c, 1);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     st32(info + 0x00, ld32(q + kQState));
     st32(info + 0x04, ld32(q + kQCount));
     st32(info + 0x08, ld32(q + kQReady));
@@ -200,7 +200,7 @@ HLE(coreinit, MPGetTaskQInfo) {
 // (queue) -> the next ready task (0: none or the queue does not run); the caller runs it itself
 HLE(coreinit, MPDequeTask) {
     const uint32_t q = arg(c, 0);
-    Guard lk(sync());
+    Guard lk(mp_sync());
     const uint32_t next = ld32(q + kQNext + kSlot);
     if (ld32(q + kQState) != Q_RUN || next == ld32(q + kQEnd + kSlot)) { ret(c, 0); return; }
     st32(q + kQNext + kSlot, next + 1);
@@ -215,7 +215,7 @@ HLE(coreinit, MPRunTasksFromTaskQ) {
     for (;;) {
         uint32_t first, n, tasks;
         {
-            Guard lk(sync());
+            Guard lk(mp_sync());
             const uint32_t state = ld32(q + kQState);
             if (state != Q_RUN) {
                 ret(c, (state & Q_DONE) != 0);
@@ -247,14 +247,14 @@ HLE(coreinit, MPRunTasksFromTaskQ) {
             st32(t + kTaskState, TASK_DONE);
             ran = true;
         }
-        Guard lk(sync());
+        Guard lk(mp_sync());
         finish(lk, q, n);
     }
 }
 // (queue, states) -> TRUE once the queue is in one of the states asked for (MP_TASKQ_STATE_RUN / STOP / DONE bits)
 HLE(coreinit, MPWaitTaskQ) {
     const uint32_t q = arg(c, 0), mask = arg(c, 1);
-    yexp_mp::Sync& s = sync();
+    yexp_mp::Sync& s = mp_sync();
     yexp_mp::lock(s);
     std::unique_lock<std::mutex> lk(s.m, std::adopt_lock);
     yexp_mp::Waiter w(s);
@@ -266,7 +266,7 @@ HLE(coreinit, MPWaitTaskQWithTimeout) {
     const uint32_t q = arg(c, 0), mask = arg(c, 1);
     const uint64_t ns = arg64(c, 5);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns);
-    yexp_mp::Sync& s = sync();
+    yexp_mp::Sync& s = mp_sync();
     yexp_mp::lock(s);
     std::unique_lock<std::mutex> lk(s.m, std::adopt_lock);
     yexp_mp::Waiter waiter(s);  // (counted while it polls: a change wakes it before the 1 ms step ends)

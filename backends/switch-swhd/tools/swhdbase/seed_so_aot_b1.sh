@@ -13,4 +13,6 @@ S=$HOME/fast/swhd-yoshi/shared/so_aot/so_aot_kernels.cpp; D=$HOME/fast/swhd-yosh
 if [ ! -f "$S" ]; then echo "so_aot: WARNING no $S: slot $SLOT links the EMPTY kernel table"; exit 0; fi
 mkdir -p "$D"
 if cmp -s "$S" "$D/so_aot_kernels.cpp"; then echo "so_aot: $SLOT has the shared kernels (unchanged)"
-else cp "$S" "$D/so_aot_kernels.cpp"; echo "so_aot: seeded $SLOT from shared ($(shasum -a 256 "$S" | cut -c1-16))"; fi
+else cp "$S" "$D/so_aot_kernels.cpp"
+  # CMakeLists.txt picks the file at configure time (if(EXISTS)): a configured build folder must configure again
+  touch "$HOME/fast/swhd-yoshi/$SLOT/src/CMakeLists.txt"; echo "so_aot: seeded $SLOT from shared ($(shasum -a 256 "$S" | cut -c1-16))"; fi

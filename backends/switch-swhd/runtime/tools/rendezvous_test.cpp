@@ -41,6 +41,7 @@ struct Hooks {
         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     }
     void relax() { std::this_thread::yield(); }
+    void before_spin();
     void park_begin(std::unique_lock<std::mutex>& lk) {
         lk.unlock();
         std::this_thread::yield();
@@ -59,6 +60,7 @@ struct Rendezvous {
     uint64_t spin_ns = 20'000'000;      // a generous budget: the spin tests decide hit/miss by timing
     std::function<void()> on_park_end;  // (once) test action after a wake, without the lock
     std::atomic<int> parks_ended{0};
+    std::atomic<int> spins_begun{0};
 
     explicit Rendezvous(Mode md = Mode::Plain) : mode(md) {}
     void init() {
@@ -92,6 +94,7 @@ struct Rendezvous {
         return ok;
     }
 };
+void Hooks::before_spin() { r->spins_begun.fetch_add(1); }
 void Hooks::park_end() {
     r->parks_ended.fetch_add(1);
     if (r->on_park_end) {
@@ -285,6 +288,7 @@ void fast_specifics() {
         CHECK(passes(main_wait));
         CHECK(r.ctr.spin_hit.load() == 1 && r.ctr.spin_miss.load() == 0 && r.ctr.park.load() == 0);
         CHECK(r.parks_ended.load() == 0);
+        CHECK(r.spins_begun.load() == 1);  // deferred wakes delivered before the spin
     }
     // a spinner whose own arrival completes the mask neither spins nor parks
     {
