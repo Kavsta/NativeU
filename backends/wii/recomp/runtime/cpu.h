@@ -15,6 +15,13 @@ typedef struct {
   uint32_t spr[1024];
   uint32_t ov, xer_string;  // XER's overflow bit, and its byte count and compare fields.
   uint32_t sr[16];          // Segment registers. Stored only, as nothing maps through them.
+  // For code from SwitchWakerHD's translator (translate/swhd_wii.py, swhd/swhd_ppc.h), after everything above so
+  // the rest keeps its place. Its condition register is one byte per bit, cr above is the same register while
+  // anything else runs (swhd/swhd_glue.h moves it at every crossing); pc is where an indirect call goes; preempt
+  // asks its code to check for interrupts at the next function entry or loop turn; res_* hold lwarx's reservation.
+  uint8_t crb[32];
+  volatile uint8_t preempt;
+  uint32_t pc, res_addr, res_val;
 } Cpu;
 
 #ifdef _WIN32

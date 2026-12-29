@@ -1,0 +1,360 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+ * distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+ *
+ * Modified from SwitchWakerHD's runtime/include/ppc.h (swhd-base, MPL-2.0): the helpers the code from its
+ * translator (tools/recomp) calls, fitted to this runtime for a Wii program (translate/swhd_wii.py):
+ *   - the register file is this runtime's Cpu (cpu.h); swhd_wii.py renames SWHD's fields in the generated text
+ *     (f[n].ps0/ps1 -> f[n]/p[n], cr -> crb, xer_* -> so/ov/ca, gqr[i] -> spr[912+i]);
+ *   - guest memory is cpu.h's: the 1 GiB window with its mask, and the check that sends the Wii's hardware
+ *     registers to hw_read/hw_write (the write-gather pipe included); stack accesses (r1) skip the check as
+ *     emit.py's do;
+ *   - interrupts: a function entry and a loop turn look at cpu.preempt (set by a ticker and by the runtime when
+ *     something is due) and poll there (swhd_glue.h);
+ *   - indirect calls and jumps find SWHD's function through swhd_table (a one-entry cache per site), else the
+ *     runtime's dispatch;
+ *   - the Switch's forms everywhere (EABI trusted: callee-saved registers are not read again after a call, the
+ *     return address of a direct call is not stored).
+ * Changes are marked "(wii)". */
+#pragma once
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "../cpu.h"
+
+typedef void (*PpcFunc)(Cpu*);
+/* (wii) the stack pointer as translate/swhd_wii.py writes it (c->r[R1]): kept out of SWHD's register locals */
+#define R1 1
+#define MUSTTAIL __attribute__((musttail))
+
+/* (wii) the runtime side (swhd_glue.h) */
+void swhd_poll(Cpu* c);
+void swhd_poll_again(Cpu* c);
+void swhd_loop_poll(Cpu* c);
+extern PpcFunc swhd_self;
+void ppc_dispatch(Cpu* c);
+void swhd_icall_miss(Cpu* c, uint32_t t, uint32_t* site_address, PpcFunc* site_function);
+PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function);
+void ppc_unimplemented(Cpu* c, uint32_t addr, uint32_t insn);
+void ppc_trap(Cpu* c, uint32_t addr);
+
+#define PPC_HOOK_CALL(c, fn) fn(c)
+/* (wii) indirect call: the last target of this site, else the table (swhd_icall_miss) */
+#define PPC_ICALL(c, t) do {                                                                       \
+        static uint32_t ia_; static PpcFunc if_;                                                   \
+        uint32_t t_ = (t);                                                                         \
+        if (__builtin_expect(ia_ == t_ && if_ != 0, 1)) if_(c);                                    \
+        else swhd_icall_miss(c, t_, &ia_, &if_);                                                   \
+    } while (0)
+#define PPC_IJUMP(c) ({                                                                            \
+        static uint32_t ja_; static PpcFunc jf_;                                                   \
+        (__builtin_expect(ja_ == (c)->pc && jf_ != 0, 1)) ? jf_ : swhd_ijump_miss((c), &ja_, &jf_);\
+    })
+
+/* (wii) a debugging build (WII_SWHD_BISECT_BUILD=1 at translation): a function whose address is in
+ * WII_SWHD_EMIT=lo-hi runs emit.py's form instead (swhd_emit_form), to find one SWHD's form gets wrong. */
+#ifdef WII_SWHD_BISECT
+extern uint32_t swhd_emit_lo, swhd_emit_hi;
+int swhd_emit_form(Cpu* c, uint32_t address);
+#define SWHD_BISECT_CHECK(a) do {                                                                  \
+        if (__builtin_expect((uint32_t)(a) - swhd_emit_lo < swhd_emit_hi - swhd_emit_lo, 0) && swhd_emit_form(c, (a))) return; \
+    } while (0)
+#else
+#define SWHD_BISECT_CHECK(a) ((void)0)
+#endif
+/* (wii) interrupts at a function entry: cpu.preempt, not a count kept in memory */
+#define PPC_ENTER(a) do {                                                     \
+        SWHD_BISECT_CHECK(a);                                                 \
+        if (__builtin_expect(c->preempt, 0)) swhd_poll(c);                    \
+    } while (0)
+#define PPC_ENTER_FN(a, self) do {                                            \
+        SWHD_BISECT_CHECK(a);                                                 \
+        if (__builtin_expect(c->preempt, 0)) { swhd_self = self; MUSTTAIL return swhd_poll_again(c); } \
+    } while (0)
+/* (wii) loop turn: a compiler barrier (guest memory read again, see SWHD's text) and the same check; the slow
+ * path polls as an entry does (the stack pointer is always in the register file, see R1) */
+#define PPC_LOOP() do {                                                       \
+        __asm__ __volatile__("" ::: "memory");                                \
+        if (__builtin_expect(c->preempt, 0)) swhd_loop_poll(c);               \
+    } while (0)
+
+/* Callee-saved registers held in locals across a call (SWHD's leaflocal.py). The default trusts the PowerPC EABI
+ * as SWHD's Switch build does. WII_SWHD_SAFE_EABI: SWHD's desktop form (written back before a call, read again
+ * after). WII_SWHD_NONLEAF_CHECK: written back, and a callee that changed one is reported (swhd_keep_failed). */
+#if defined(WII_SWHD_NONLEAF_CHECK)
+void swhd_keep_failed(Cpu* c, int reg, uint32_t fn);
+#define PPC_KEEP_R(c, n, v, fn) do { if ((c)->r[n] != (v)) swhd_keep_failed(c, n, fn), (v) = (c)->r[n]; } while (0)
+#define PPC_KEEP_F(c, n, v0, v1, fn) do {                                                                 \
+        double a_ = (c)->f[n], b_ = (c)->p[n], x_ = (v0), y_ = (v1);                                     \
+        if (memcmp(&a_, &x_, 8) || memcmp(&b_, &y_, 8)) swhd_keep_failed(c, 32 + (n), fn), (v0) = a_, (v1) = b_; \
+    } while (0)
+#define PPC_WB_SAVED(x) ((void)(x))
+#define PPC_RELOAD_SKIPPED(...) __VA_ARGS__
+#elif defined(WII_SWHD_SAFE_EABI)
+#define PPC_KEEP_R(c, n, v, fn) ((v) = (c)->r[n])
+#define PPC_KEEP_F(c, n, v0, v1, fn) ((v0) = (c)->f[n], (v1) = (c)->p[n])
+#define PPC_WB_SAVED(x) ((void)(x))
+#define PPC_RELOAD_SKIPPED(...) __VA_ARGS__
+#else
+#define PPC_KEEP_R(c, n, v, fn) ((void)0)
+#define PPC_KEEP_F(c, n, v0, v1, fn) ((void)0)
+#define PPC_WB_SAVED(x) ((void)0)
+#define PPC_RELOAD_SKIPPED(...)
+#endif
+/* (wii) the return address is stored as the processor does: the game's frames keep it (backtraces, OSReport),
+ * and the runtime reads it (OSSaveContext's resume point, setjmp). WII_SWHD_NO_LR elides it as SWHD does. */
+#ifdef WII_SWHD_NO_LR
+#define PPC_SET_LR(c, v) ((void)0)
+#else
+#define PPC_SET_LR(c, v) ((c)->lr = (v))
+#endif
+#define PPC_CR_DEAD(c, i) ((void)0)
+#define PPC_CRL_DEAD(p) ((void)0)
+
+/* ---- memory (wii: cpu.h's accessors) ---- */
+static inline uint8_t* ppc_ptr(uint32_t ea) { return flat(ea); }
+static inline uint8_t ld8(uint32_t ea) { return (uint8_t)rd8(ea); }
+static inline uint16_t ld16(uint32_t ea) { return (uint16_t)rd16(ea); }
+static inline uint32_t ld32(uint32_t ea) { return rd32(ea); }
+static inline uint64_t ld64(uint32_t ea) { return rd64(ea); }
+static inline void st8(uint32_t ea, uint8_t v) { wr8(ea, v); }
+static inline void st16(uint32_t ea, uint16_t v) { wr16(ea, v); }
+static inline void st32(uint32_t ea, uint32_t v) { wr32(ea, v); }
+static inline void st64(uint32_t ea, uint64_t v) { wr64(ea, v); }
+static inline uint8_t ld8s(uint32_t ea) { return (uint8_t)rd8s(ea); }
+static inline uint16_t ld16s(uint32_t ea) { return (uint16_t)rd16s(ea); }
+static inline uint32_t ld32s(uint32_t ea) { return rd32s(ea); }
+static inline uint64_t ld64s(uint32_t ea) { return rd64s(ea); }
+static inline void st8s(uint32_t ea, uint8_t v) { wr8s(ea, v); }
+static inline void st16s(uint32_t ea, uint16_t v) { wr16s(ea, v); }
+static inline void st32s(uint32_t ea, uint32_t v) { wr32s(ea, v); }
+static inline void st64s(uint32_t ea, uint64_t v) { wr64s(ea, v); }
+
+/* ---- bit casts ---- */
+static inline double u64_as_f64(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }
+static inline uint64_t f64_as_u64(double d) { uint64_t u; memcpy(&u, &d, 8); return u; }
+static inline float u32_as_f32(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static inline uint32_t f32_as_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+#define snan_chk32(b, ea, kind) (b)
+#define snan_chk64(d, ea, kind) (d)
+
+/* (wii) single-precision loads and stores: emit.py's conversions (cpu.h), which keep a NaN's bits */
+static inline uint32_t ppc_stfs_bits(double d) { return double_to_single(d); }
+static inline double ppc_lfs_value(uint32_t w) { return single_to_double(w); }
+static inline double ldf32(uint32_t ea) { return ppc_lfs_value(ld32(ea)); }
+static inline double ldf64(uint32_t ea) { return u64_as_f64(ld64(ea)); }
+static inline void stf32(uint32_t ea, double d) { st32(ea, ppc_stfs_bits(d)); }
+static inline void stf64(uint32_t ea, double d) { st64(ea, f64_as_u64(d)); }
+static inline double ldf32s(uint32_t ea) { return ppc_lfs_value(ld32s(ea)); }
+static inline double ldf64s(uint32_t ea) { return u64_as_f64(ld64s(ea)); }
+static inline void stf32s(uint32_t ea, double d) { st32s(ea, ppc_stfs_bits(d)); }
+static inline void stf64s(uint32_t ea, double d) { st64s(ea, f64_as_u64(d)); }
+
+/* ---- integer helpers ---- */
+static inline uint32_t rotl32(uint32_t v, uint32_t sh) { sh &= 31; return sh ? (v << sh) | (v >> (32 - sh)) : v; }
+
+static inline void cr_set_s(Cpu* c, int f, int32_t a, int32_t b) {
+    c->crb[4 * f + 0] = a < b; c->crb[4 * f + 1] = a > b; c->crb[4 * f + 2] = a == b; c->crb[4 * f + 3] = (uint8_t)c->so;
+}
+static inline void cr_set_u(Cpu* c, int f, uint32_t a, uint32_t b) {
+    c->crb[4 * f + 0] = a < b; c->crb[4 * f + 1] = a > b; c->crb[4 * f + 2] = a == b; c->crb[4 * f + 3] = (uint8_t)c->so;
+}
+static inline void cr0_rc(Cpu* c, uint32_t v) { cr_set_s(c, 0, (int32_t)v, 0); }
+static inline __attribute__((always_inline)) void cr_set_s_m(Cpu* c, int f, int32_t a, int32_t b, int m) {
+    if (m & 1) c->crb[4 * f + 0] = a < b;
+    if (m & 2) c->crb[4 * f + 1] = a > b;
+    if (m & 4) c->crb[4 * f + 2] = a == b;
+    if (m & 8) c->crb[4 * f + 3] = (uint8_t)c->so;
+}
+static inline __attribute__((always_inline)) void cr_set_u_m(Cpu* c, int f, uint32_t a, uint32_t b, int m) {
+    if (m & 1) c->crb[4 * f + 0] = a < b;
+    if (m & 2) c->crb[4 * f + 1] = a > b;
+    if (m & 4) c->crb[4 * f + 2] = a == b;
+    if (m & 8) c->crb[4 * f + 3] = (uint8_t)c->so;
+}
+static inline __attribute__((always_inline)) void cr0_rc_m(Cpu* c, uint32_t v, int m) { cr_set_s_m(c, 0, (int32_t)v, 0, m); }
+
+static inline uint32_t ppc_divw(uint32_t a, uint32_t b) {
+    if (b == 0 || (a == 0x80000000u && b == 0xFFFFFFFFu)) return ((int32_t)a < 0) ? 0xFFFFFFFFu : 0;
+    return (uint32_t)((int32_t)a / (int32_t)b);
+}
+static inline uint32_t ppc_divwu(uint32_t a, uint32_t b) { return b ? a / b : 0; }
+
+static inline uint32_t ppc_cr_pack8(const uint8_t* p) {
+    uint64_t x;
+    memcpy(&x, p, 8);
+    return (uint32_t)(((x & 0x0101010101010101ull) * 0x8040201008040201ull) >> 56);
+}
+static inline __attribute__((always_inline)) uint32_t ppc_mfcr(const Cpu* c) {
+    return ppc_cr_pack8(c->crb) << 24 | ppc_cr_pack8(c->crb + 8) << 16 | ppc_cr_pack8(c->crb + 16) << 8 | ppc_cr_pack8(c->crb + 24);
+}
+static inline void ppc_mtcrf(Cpu* c, uint32_t crm, uint32_t v) {
+    for (int f = 0; f < 8; f++)
+        if (crm & (0x80u >> f))
+            for (int b = 0; b < 4; b++) c->crb[4 * f + b] = (v >> (31 - (4 * f + b))) & 1;
+}
+/* (wii) XER: so/ov/ca and the string byte count as cpu.h keeps them */
+static inline uint32_t ppc_mfxer(const Cpu* c) {
+    return (c->so << 31) | (c->ov << 30) | (c->ca << 29) | c->xer_string;
+}
+static inline void ppc_mtxer(Cpu* c, uint32_t v) {
+    c->so = (v >> 31) & 1; c->ov = (v >> 30) & 1; c->ca = (v >> 29) & 1; c->xer_string = v & 0xFF7Fu;
+}
+
+/* (wii) lwarx / stwcx.: one processor, so a reservation holds unless another stwcx. took it */
+static inline uint32_t ppc_lwarx(Cpu* c, uint32_t ea) {
+    uint32_t v = ld32(ea);
+    c->res_addr = ea; c->res_val = v;
+    return v;
+}
+static inline void ppc_stwcx(Cpu* c, uint32_t ea, uint32_t v) {
+    int ok = c->res_addr == ea;
+    if (ok) st32(ea, v);
+    c->res_addr = 0xFFFFFFFFu;
+    c->crb[0] = 0; c->crb[1] = 0; c->crb[2] = (uint8_t)ok; c->crb[3] = (uint8_t)c->so;
+}
+/* (wii) dcbz / dcbz_l: through the accessors, so the locked cache (0xe0000000) works as emit.py's does */
+static inline void ppc_dcbz(uint32_t ea) { ea &= ~31u; for (int i = 0; i < 32; i += 4) wr32(ea + i, 0); }
+
+/* ---- floating point ---- */
+static inline double round25(double d) {
+#ifdef SWHD_TEST_NO_ROUND25 /* (wii) test/c/swhd_differential.c: emit.py's code doesn't round the operand */
+    return d;
+#endif
+    uint64_t v = f64_as_u64(d);
+    v = (v & 0xFFFFFFFFF8000000ull) + (v & 0x8000000ull);
+    return u64_as_f64(v);
+}
+static inline double to_single(double d) { return (double)(float)d; }
+/* (wii) emit.py's reciprocal estimates: exact host math (the game's numbers as with emit.py's code) */
+static inline double ppc_fres(double x) { return (double)(float)(1.0 / x); }
+static inline double ppc_frsqrte(double x) { return 1.0 / sqrt(x); }
+static inline uint64_t ppc_timebase(void) { return guest_time_base(); }
+
+static inline void cr_set_f(Cpu* c, int f, double a, double b) {
+    c->crb[4 * f + 0] = a < b; c->crb[4 * f + 1] = a > b;
+    c->crb[4 * f + 2] = a == b; c->crb[4 * f + 3] = (uint8_t)__builtin_isunordered(a, b);
+}
+static inline __attribute__((always_inline)) void cr_set_f_m(Cpu* c, int f, double a, double b, int m) {
+    if (m & 1) c->crb[4 * f + 0] = a < b;
+    if (m & 2) c->crb[4 * f + 1] = a > b;
+    if (m & 4) c->crb[4 * f + 2] = a == b;
+    if (m & 8) c->crb[4 * f + 3] = (uint8_t)__builtin_isunordered(a, b);
+}
+static inline __attribute__((always_inline)) void crl_set_s_m(uint8_t* lt, uint8_t* gt, uint8_t* eq, uint8_t* so,
+                                                              const Cpu* c, int32_t a, int32_t b, int m) {
+    if (m & 1) *lt = a < b;
+    if (m & 2) *gt = a > b;
+    if (m & 4) *eq = a == b;
+    if (m & 8) *so = (uint8_t)c->so;
+}
+static inline __attribute__((always_inline)) void crl_set_u_m(uint8_t* lt, uint8_t* gt, uint8_t* eq, uint8_t* so,
+                                                              const Cpu* c, uint32_t a, uint32_t b, int m) {
+    if (m & 1) *lt = a < b;
+    if (m & 2) *gt = a > b;
+    if (m & 4) *eq = a == b;
+    if (m & 8) *so = (uint8_t)c->so;
+}
+static inline __attribute__((always_inline)) void crl_set_f_m(uint8_t* lt, uint8_t* gt, uint8_t* eq, uint8_t* so,
+                                                              const Cpu* c, double a, double b, int m) {
+    (void)c;
+    if (m & 1) *lt = a < b;
+    if (m & 2) *gt = a > b;
+    if (m & 4) *eq = a == b;
+    if (m & 8) *so = (uint8_t)__builtin_isunordered(a, b);
+}
+static inline __attribute__((always_inline)) void crl0_rc_m(uint8_t* lt, uint8_t* gt, uint8_t* eq, uint8_t* so,
+                                                            const Cpu* c, uint32_t v, int m) {
+    crl_set_s_m(lt, gt, eq, so, c, (int32_t)v, 0, m);
+}
+#define crl_set_s(lt, gt, eq, so, c, a, b) crl_set_s_m(lt, gt, eq, so, c, a, b, 15)
+#define crl_set_u(lt, gt, eq, so, c, a, b) crl_set_u_m(lt, gt, eq, so, c, a, b, 15)
+#define crl_set_f(lt, gt, eq, so, c, a, b) crl_set_f_m(lt, gt, eq, so, c, a, b, 15)
+#define crl0_rc(lt, gt, eq, so, c, v) crl0_rc_m(lt, gt, eq, so, c, v, 15)
+
+static inline uint64_t ppc_fctiwz(double d) {
+    int32_t r;
+    if (isnan(d)) r = (int32_t)0x80000000;
+    else if (d >= 2147483647.0) r = 0x7FFFFFFF;
+    else if (d <= -2147483648.0) r = (int32_t)0x80000000;
+    else r = (int32_t)d;
+    return 0xFFF8000000000000ull | (uint32_t)r;
+}
+static inline uint64_t ppc_fctiw(Cpu* c, double d) {
+    switch (c->fpscr & 3) {
+    case 0: d = nearbyint(d); break;
+    case 1: d = trunc(d); break;
+    case 2: d = ceil(d); break;
+    case 3: d = floor(d); break;
+    }
+    return ppc_fctiwz(d);
+}
+static inline double ppc_fsel(double a, double b, double cc) { return a >= 0.0 ? cc : b; }
+
+/* ---- paired single quantization ---- */
+static inline float psq_pow2(int e) { return u32_as_f32((uint32_t)(127 + e) << 23); }
+static inline double psq_dequant(uint32_t data, uint32_t type, uint32_t scale) {
+    if (type < 4) return ppc_lfs_value(data);
+    float s = psq_pow2(-(int)((int32_t)(scale << 26) >> 26));
+    switch (type) {
+    case 4: return (float)(uint8_t)data * s;
+    case 5: return (float)(uint16_t)data * s;
+    case 6: return (float)(int8_t)data * s;
+    case 7: return (float)(int16_t)data * s;
+    default: return ppc_lfs_value(data);
+    }
+}
+static inline uint32_t psq_quant(double d, uint32_t type, uint32_t scale) {
+    if (type < 4) return ppc_stfs_bits(d);
+    float v = (float)d;
+    if (__builtin_expect(v != v, 0)) v = (f64_as_u64(d) >> 63) ? -INFINITY : INFINITY;
+    float s = psq_pow2((int)((int32_t)(scale << 26) >> 26));
+    switch (type) {
+    case 4: v *= s; v = v < 0 ? 0 : v > 255 ? 255 : v; return (uint8_t)(uint32_t)v;
+    case 5: v *= s; v = v < 0 ? 0 : v > 65535 ? 65535 : v; return (uint16_t)(uint32_t)v;
+    case 6: v *= s; v = v < -128 ? -128 : v > 127 ? 127 : v; return (uint8_t)(int32_t)v;
+    case 7: v *= s; v = v < -32768 ? -32768 : v > 32767 ? 32767 : v; return (uint16_t)(int32_t)v;
+    default: return ppc_stfs_bits(d);
+    }
+}
+#define PPC_GQR(c, i) ((c)->spr[912 + (i)])  /* (wii) GQRs are SPRs 912-919 in cpu.h */
+/* (wii) quantized loads and stores: emit.py's (cpu.h ps_load_one, ps_store_one), so both forms round alike */
+static __attribute__((noinline)) void psq_load_slow_l(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i) {
+    uint32_t g = PPC_GQR(c, i);
+    int type = (g >> 16) & 7;
+    double factor = ps_power_of_two(-ps_scale((g >> 24) & 63));
+    *p0 = ps_load_one(ea, type, factor);
+    *p1 = w ? 1.0 : ps_load_one(ea + (uint32_t)ps_bytes(type), type, factor);
+}
+static __attribute__((noinline)) void psq_store_slow_l(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
+    uint32_t g = PPC_GQR(c, i);
+    int type = g & 7;
+    double factor = ps_power_of_two(ps_scale((g >> 8) & 63));
+    ps_store_one(ea, type, factor, v0);
+    if (!w) ps_store_one(ea + (uint32_t)ps_bytes(type), type, factor, v1);
+}
+#ifndef PPC_GQR_STATIC_FLOAT
+#define PPC_GQR_STATIC_FLOAT 0
+#endif
+static inline __attribute__((always_inline)) void psq_load_l(Cpu* c, double* p0, double* p1, uint32_t ea, int w, int i) {
+    if (((PPC_GQR_STATIC_FLOAT >> i) & 1) || __builtin_expect(((PPC_GQR(c, i) >> 16) & 7) < 4, 1)) {
+        *p0 = ppc_lfs_value(ld32(ea));
+        *p1 = w ? 1.0 : ppc_lfs_value(ld32(ea + 4));
+        return;
+    }
+    psq_load_slow_l(c, p0, p1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_store_l(Cpu* c, double v0, double v1, uint32_t ea, int w, int i) {
+    if (((PPC_GQR_STATIC_FLOAT >> i) & 1) || __builtin_expect((PPC_GQR(c, i) & 7) < 4, 1)) {
+        st32(ea, double_to_single_flushed(v0)); /* (wii) psq_st flushes denormals, as emit.py's does */
+        if (!w) st32(ea + 4, double_to_single_flushed(v1));
+        return;
+    }
+    psq_store_slow_l(c, v0, v1, ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint32_t ea, int w, int i) {
+    psq_load_l(c, &c->f[fd], &c->p[fd], ea, w, i);
+}
+static inline __attribute__((always_inline)) void psq_store(Cpu* c, int fs, uint32_t ea, int w, int i) {
+    psq_store_l(c, c->f[fs], c->p[fs], ea, w, i);
+}

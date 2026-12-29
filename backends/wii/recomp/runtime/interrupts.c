@@ -139,6 +139,7 @@ void interrupts_turned_on_soon(void) {
   if (!something_due() || interrupt_budget <= 0) return;
   slice_length -= interrupt_budget;  // The rest of the count wasn't run, and mustn't read as work.
   interrupt_budget = 0;
+  cpu.preempt = 1;  // Code from SWHD's translator checks this instead (swhd/swhd_ppc.h).
 }
 
 uint64_t work_cycles_taken(void) { return atomic_exchange_explicit(&work_cycles, 0, memory_order_relaxed); }
