@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: MPL-2.0
+schema   = 1
+name     = "yoshi"
+platform = "wiiu"
+
+[[known]]
+label    = "EU v16"
+title_id = "0005000010184E00"
+product  = "WUP-P-AYCP"
+file     = "code/pj023.rpx"      # the update's executable
+sha256   = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
+version  = 16
+needs    = ["base", "update"]
+
+[target.mac]
+via         = "native_build"
+config      = "configs/yoshi-eu-v16.toml"
+pass_config = true
+flags       = ["--wiiu-fast"]
+level       = "ingame"

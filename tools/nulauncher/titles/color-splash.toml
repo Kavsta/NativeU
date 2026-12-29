@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MPL-2.0
+schema   = 1
+name     = "color-splash"
+platform = "wiiu"
+
+[[known]]
+label    = "EU v0"
+title_id = "000500001F600B00"
+product  = "WUP-P-CNFP"
+file     = "code/main.rpx"
+sha256   = "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2"
+version  = 0
+needs    = ["base"]
+
+# docs/games/color-splash.md: no extra flags; the builder picks the config by executable.
+[target.mac]
+via    = "native_build"
+config = "configs/color-splash.toml"
+level  = "playable"
