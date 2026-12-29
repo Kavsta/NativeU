@@ -238,6 +238,12 @@ int gx_tev_fallback_key(const TevKey *wanted, TevKey *out);
 unsigned gx_tev_apply(TevKey *key);
 
 void gx_transform_read(TevKey *tev, VertexKey *key);
+// The same for a vertex key. Where each vertex lands, the inputs, and every output with its shape are the
+// wanted key's, so any fragment shader made for that one is fed. Lighting is left out (a lit channel gives
+// its base color, the material's or the vertex's, as if fully lit), and an emboss coordinate is the one it
+// starts from. It reads only blocks gx_transform_apply fills for the wanted key. Returns 0 only for emboss
+// coordinates that start from each other. A key with no lighting or emboss is its own stand-in.
+int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out);
 unsigned gx_channels_counted(void);
 void gx_transform_write_shader(const VertexKey *key, ShaderText *text);
 void gx_transform_apply(const VertexKey *key);
