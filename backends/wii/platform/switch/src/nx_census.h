@@ -15,6 +15,7 @@ enum {
   NX_CENSUS_PIPE_WRITE,  // the write-gather pipe: hardware writes into it (bytes).
   NX_CENSUS_PIPE_BURST,  // 32-byte bursts sent on.
   NX_CENSUS_PIPE_PUMP,   // the FIFO copied to the command stream (bytes).
+  NX_CENSUS_KICK,        // gx_deko kick: the frame's commands so far handed to the GPU (NX_WII_GPU_KICK).
   NX_CENSUS_KINDS
 };
 

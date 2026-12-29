@@ -176,7 +176,7 @@ void nx_wii_audio_plan(const char *core, const char *buffers, uint64_t core_mask
 // nx_census.h's line: per kind, ms a picture, times a picture, and KiB a picture where bytes count.
 int nx_census_format(const NxCensusTotals *totals, unsigned frames, double seconds, double tick_hz, char *out, int size) {
   static const char *const names[NX_CENSUS_KINDS] = {"fence", "acquire", "present", "flush", "upload", "read wait", "log",
-                                                     "pipe writes", "bursts", "pump"};
+                                                     "pipe writes", "bursts", "pump", "kicks"};
   int at = snprintf(out, (size_t)size, "census %.1f s, %u pictures (%.1f a second)", seconds, frames, seconds > 0 ? frames / seconds : 0);
   double per = frames ? 1.0 / frames : 0;
   for (int k = 0; k < NX_CENSUS_KINDS && at < size; k++) {
@@ -396,4 +396,14 @@ int nx_prof_slow(unsigned pictures, const unsigned seconds[5]) {
   unsigned sum = 0;
   for (int i = 0; i < 5; i++) sum += seconds[i];
   return sum >= 5 && sum < 150;
+}
+
+// NX_WII_GPU_KICK: draws between hand-overs of the frame's commands to the GPU, 8 to 100000;
+// 0 (off) for anything else.
+unsigned nx_wii_gpu_kick_word(const char *text) {
+  if (!text || !*text) return 0;
+  char *end;
+  unsigned long n = strtoul(text, &end, 10);
+  if (end == text || *end || text[0] == '-' || n < 8 || n > 100000) return 0;
+  return (unsigned)n;
 }

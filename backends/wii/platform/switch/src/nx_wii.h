@@ -43,6 +43,7 @@ typedef struct {
 } NxBoost;
 void nx_wii_boost_init(NxBoost *boost, const char *mode, double now);
 int nx_wii_boost_step(NxBoost *boost, double now, unsigned pictures);  // +1 boost on, -1 off, 0 as it is.
+unsigned nx_wii_gpu_kick_word(const char *text);  // NX_WII_GPU_KICK (gx_deko.c).
 int nx_wii_side_core(const char *asked, uint64_t core_mask, int avoid_a, int avoid_b);
 void nx_clocks_start(void);  // nx_clocks.c, on the console.
 // The sampler (nx_sampler.c: NX_WII_PROF_S, NX_WII_PROF_AFTER) and its file's text, tested on the host.

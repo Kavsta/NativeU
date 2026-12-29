@@ -353,6 +353,20 @@ static void frame_begin(void) {
 
 static void submit(void) { dkQueueSubmitCommands(queue, dkCmdBufFinishList(cmd)); }
 
+// NX_WII_GPU_KICK=<draws> (nx_wii_gpu_kick_word; off by default): the frame's commands so far are
+// handed to the GPU every that many draws and after each picture copy, without waiting, so it
+// starts on the frame while the game is still making it, rather than at the first read back or
+// at present (PrimeTrilogyNX's batching). The next list starts from nothing, as after a read back.
+static unsigned kick_every, draws_since_kick;
+static void kick(void) {
+  uint64_t started_at = nx_census_start();
+  submit();
+  dkQueueFlush(queue);
+  bind_basics();
+  draws_since_kick = 0;
+  nx_census_add(NX_CENSUS_KICK, started_at, 0);
+}
+
 // A ring of this frame is full: everything so far is drawn, then the frame's rings start again.
 static void flush_wait(void) {
   TRACE("flush_wait");
@@ -480,6 +494,8 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
 
   DkQueueMaker queue_maker;
   dkQueueMakerDefaults(&queue_maker, device);
+  kick_every = nx_wii_gpu_kick_word(getenv("NX_WII_GPU_KICK"));
+  if (kick_every) nx_wii_log("deko: the GPU is handed the frame's commands every %u draws and after each picture copy (NX_WII_GPU_KICK)", kick_every);
   const char *zcull = getenv("NX_WII_ZCULL");
   queue_maker.flags = DkQueueFlags_Graphics | DkQueueFlags_MediumPrio |
                       (zcull && zcull[0] == '1' ? DkQueueFlags_EnableZcull : DkQueueFlags_DisableZcull);
@@ -883,6 +899,7 @@ static void draw(int primitive, int count) {
     nx_wii_log("%s", line);
   }
   dkCmdBufDraw(cmd, kind, (uint32_t)count, 1, first_vertex, 0);
+  if (kick_every && ++draws_since_kick >= kick_every) kick();
 }
 
 static void clear(const GxClear *c) {
@@ -944,6 +961,7 @@ static void blit_from_picture(GxTexture *to, const GxRectangle *from, int width,
   dkCmdBufBlitImage(cmd, &source, &source_rect, &target, &target_rect, smooth && !depth ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
   transfer_end(&to->image.image);
   counts.copies++;
+  if (kick_every) kick();
 }
 
 static void copy_color(GxTexture *to, const GxRectangle *from, int width, int height, GxChannels channels, int smooth) {

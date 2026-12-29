@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "../../platform/switch/src/nx_wii.h"
+#include "../../platform/switch/src/nx_census.h"
 #ifdef SWITCH_WINDOW
 #include "guest_memory.h"
 uint8_t *guest_window;
@@ -137,6 +138,22 @@ static void clock_words(void) {
   CHECK(nx_wii_cpu_step_mhz("1581.0") == 0 && nx_wii_cpu_step_mhz("") == 0 && nx_wii_cpu_step_mhz(0) == 0);
 }
 
+static void kick_words(void) {
+  CHECK(nx_wii_gpu_kick_word(0) == 0 && nx_wii_gpu_kick_word("") == 0 && nx_wii_gpu_kick_word("0") == 0);
+  CHECK(nx_wii_gpu_kick_word("100") == 100 && nx_wii_gpu_kick_word("8") == 8 && nx_wii_gpu_kick_word("100000") == 100000);
+  CHECK(nx_wii_gpu_kick_word("7") == 0 && nx_wii_gpu_kick_word("100001") == 0);
+  CHECK(nx_wii_gpu_kick_word("-100") == 0 && nx_wii_gpu_kick_word("100x") == 0 && nx_wii_gpu_kick_word("1e3") == 0);
+}
+
+static void census_line(void) {
+  NxCensusTotals totals;
+  memset(&totals, 0, sizeof totals);
+  totals.ticks[NX_CENSUS_KICK] = 19200, totals.count[NX_CENSUS_KICK] = 20;  // 1 ms in all, 20 kicks, over 2 pictures.
+  char line[640];
+  nx_census_format(&totals, 2, 1.0, 19200000.0, line, sizeof line);
+  CHECK(strstr(line, ", kicks 0.50 ms 10.0x") != 0);
+}
+
 static void load_boost(void) {
   NxBoost b;
   nx_wii_boost_init(&b, 0, 0);
@@ -264,6 +281,8 @@ static void sampler_parts(void) {
 
 int main(int count, char **arguments) {
   clock_words();
+  kick_words();
+  census_line();
   load_boost();
   side_cores();
   sampler_parts();
