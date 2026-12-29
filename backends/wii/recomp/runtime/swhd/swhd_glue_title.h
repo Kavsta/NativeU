@@ -213,6 +213,9 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_PS_BYVALUE
          " ps-byvalue"
 #endif
+#ifdef WII_SWHD_JT_SWITCH
+         " jt-switch"
+#endif
          "";
 }
 #ifdef __SWITCH__

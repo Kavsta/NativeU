@@ -55,6 +55,7 @@ import recomp  # noqa: E402
 import rawstore  # noqa: E402
 import stackplain  # noqa: E402
 
+import swhd_tables  # noqa: E402  (this folder: switch statements, WII_SWHD_JT_SWITCH)
 import wii_nativelib  # noqa: E402  (this folder: the native-function library, rows found by code shape)
 
 DECREMENTER, CACHE_DMA_LOW, WRITE_PIPE_ADDRESS = 22, 923, 921
@@ -81,10 +82,19 @@ class DolText:
             if s and lo <= a < hi:
                 words[a - lo:min(a + s, hi) - lo] = data[o:o + min(s, hi - a)]
         self.text_lo, self.text_hi = lo, hi
+        # What the file loads outside its text, for the tables of switch statements: (address, words).
+        self.data_sections = [(addr[i], struct.unpack(">%dI" % (size[i] // 4), data[off[i]:off[i] + size[i] // 4 * 4]))
+                              for i in range(7, 18) if size[i] and not addr[i] & 3]
         self.words = struct.unpack(">%dI" % ((hi - lo) // 4), bytes(words))
         self.entry = struct.unpack(">I", data[224:228])[0]
         self.import_calls, self.import_data, self.undef_calls, self.code_refs = {}, {}, set(), {}
         self.jump_tables = {}
+
+    def data_word(self, a):
+        for start, words in self.data_sections:
+            if start <= a < start + 4 * len(words):
+                return words[(a - start) >> 2]
+        return None
 
     word = analyze.Program.word
     in_text = analyze.Program.in_text
@@ -208,6 +218,8 @@ def load_hot_list(path=HOT_LIST):
 # WII_SWHD_PS_BYVALUE=1: psq loads through the general path give their pair by value and one NaN test serves both
 # elements (swhd_ppc.h; the generated swhd_funcs.h carries the word).
 PS_BYVALUE = os.environ.get("WII_SWHD_PS_BYVALUE", "0") == "1"
+# WII_SWHD_JT_SWITCH=1: switch statements stay switches in their function (swhd_tables.py).
+JT_SWITCH = os.environ.get("WII_SWHD_JT_SWITCH", "0") == "1"
 SP_TEXT = "PPC_SP" if NONLEAF_SP else "c->r[R1]"
 
 
@@ -264,8 +276,37 @@ def wii_translate_any(addr, w, ctx, _base):
     return _base(addr, w, ctx)
 
 
-def make_recompiler(dol, entries, kept):
-    r = object.__new__(recomp.Recompiler)
+class WiiRecompiler(recomp.Recompiler):
+    """SWHD's Recompiler with the codegen words above; without them its output is the base class's."""
+    tables = {}
+    merged = frozenset()
+
+    def indirect_jump(self, addr):
+        table = self.tables.get(addr)
+        if table is None:
+            return super().indirect_jump(addr)
+        self.labels.update(table.cases)
+        return swhd_tables.jump(table, addr, "c->pc = c->ctr; MUSTTAIL return %s;" % self.ijump_call)
+
+
+def merge_tables(r, kept, banned):
+    """WII_SWHD_JT_SWITCH: the cases of the program's switch statements back into their functions (swhd_tables.py).
+    banned: sites to leave alone (their function turned out to need emit.py's form)."""
+    p = r.p
+    found = swhd_tables.find(p, p.data_word, r.p.starts)
+    tables = {s: t for s, t in found.items() if s not in banned}
+    conditional = {swhd_tables.direct_target(p.text_lo + 4 * k, w) for k, w in enumerate(p.words) if w >> 26 == 16 and w & 1}
+    hard = r.p.call_targets | conditional | swhd_tables.pointers_to_code(p, p.data_sections, found) | set(kept) | {p.entry}
+    r.tables, r.entries = swhd_tables.plan(tables, r.entries, hard, swhd_tables.grower(p))
+    r.merged = frozenset(a for a in r.p.starts if a not in r.entries)
+    p.jump_tables = {s: (swhd_tables.Targets(t.distinct), len(t.distinct)) for s, t in r.tables.items()}
+    print("swhd: switch tables: %d found, %d in their functions (%d cases, %d by index), %d function starts merged" %
+          (len(found), len(r.tables), sum(len(t.distinct) for t in r.tables.values()),
+           sum(t.hint is not None for t in r.tables.values()), len(r.merged)))
+
+
+def make_recompiler(dol, entries, kept, banned=()):
+    r = object.__new__(WiiRecompiler)
     r.build = WiiBuild()
     r.mod_hooks, r.mod_checked, r.counted, r.switch_skipped = False, None, {}, set()
     r.preserve_registers = False
@@ -273,14 +314,17 @@ def make_recompiler(dol, entries, kept):
     r.entries = {a for a in entries if r.p.in_text(a)}
     r.imports, r.data_import_addr, r.imm_override = {}, {}, {}
     r.canon_of, r.sites, r.skipped_hooks, r.hooks_in_changed = {}, set(), [], []
-    r.hooks = {a for a in kept if a in r.entries}
-    r._fixpoint()
     called = set()
     for k, w in enumerate(r.p.words):
         if w >> 26 == 18 and w & 1:
             at = r.p.text_lo + 4 * k
             called.add((analyze.sext(w & 0x03FFFFFC, 26) + (0 if w & 2 else at)) & 0xFFFFFFFF)
     r.p.call_targets = called
+    r.p.starts = frozenset(r.entries)
+    if JT_SWITCH:
+        merge_tables(r, kept, banned)
+    r.hooks = {a for a in kept if a in r.p.starts}  # (emit.py has no function for the entries SWHD adds)
+    r._fixpoint()
     # No relocations: any entry no bl reaches may be reached through a pointer (single-precision analysis).
     r.p.addr_taken = r.entries - called
     r.decomp_hooks_file, r.decomp, r.decomp_kept = None, set(), []
@@ -410,29 +454,37 @@ def main():
     # rawstore.py keeps an lfs word for a later stfs until a call: an indirect call (bctrl, blrl) is one too, and
     # may return a float in that register (Kirby's 8075A110: lfs f1; bctrl; stfs f1 stored the word from before).
     rawstore._CALL = re.compile(rawstore._CALL.pattern + r"|\bPPC_ICALL\(|\bPPC_IJUMP\(|\bPPC_HOOK_CALL\(")
-    r = make_recompiler(data, entries, kept)
-    _NATIVE_WORDS[0] = native_words(r)
-    outside = {a for a in entries if a not in r.entries}
+    text = DolText(data)
+    outside = {a for a in entries if not text.in_text(a)}
     kept |= outside
     swhd_out = generated / "swhd"
-    r.run(str(swhd_out), 30000)
-    # Functions whose SWHD text still has an untranslated word keep emit.py's form too.
-    for path in sorted(swhd_out.glob("code_*.c")):
-        text = path.read_text()
-        for m in re.finditer(r"ppc_unimplemented\(c, 0x([0-9A-F]{8})u, 0x([0-9A-F]{8})u\)", text):
-            kept.add(r.func_of(int(m.group(1), 16)))
-    kept.discard(None)
-    if kept - set(r.hooks) - outside:
-        # A function newly kept must be a hook in SWHD's text: once more with the final list.
-        r = make_recompiler(data, entries, kept)
+    banned = set()  # switch statements left as indirect jumps
+    while True:
+        r = make_recompiler(data, entries, kept, banned)
         _NATIVE_WORDS[0] = native_words(r)
         FOLDED.clear()
         wii_nativelib.configure(title_on)
         r.run(str(swhd_out), 30000)
+        # Functions whose SWHD text still has an untranslated word keep emit.py's form too; one that got the cases of a
+        # switch back is first tried without them.
+        again = False
+        for path in sorted(swhd_out.glob("code_*.c")):
+            for m in re.finditer(r"ppc_unimplemented\(c, 0x([0-9A-F]{8})u, 0x([0-9A-F]{8})u\)", path.read_text()):
+                f = r.func_of(int(m.group(1), 16))
+                switches = {s for s in r.tables if r.func_of(s) == f}
+                if switches:
+                    again, banned = True, banned | switches
+                elif f is not None and f not in kept:
+                    again = True
+                    kept.add(f)
+        if not again:
+            break
+        # A function newly kept must be a hook in SWHD's text: once more with the final list.
     for path in sorted(swhd_out.glob("code_*.c")):  # rows placed (written by the translator's workers)
         wii_nativelib.collect(path.read_text())
     print(wii_nativelib.report(expected), end="")
-    write_title(generated, swhd_out, r, bodies, kept)
+    # The cases a switch took back keep emit.py's functions, for anything that still enters one by its address.
+    write_title(generated, swhd_out, r, bodies, kept | (r.merged & set(bodies)))
 
 
 def write_title(generated, swhd_out, r, bodies, kept):
@@ -442,6 +494,8 @@ def write_title(generated, swhd_out, r, bodies, kept):
         funcs = "#define WII_SWHD_BISECT 1\n" + funcs
     if PS_BYVALUE:
         funcs = "#define WII_SWHD_PS_BYVALUE 1\n" + funcs
+    if JT_SWITCH:
+        funcs = "#define WII_SWHD_JT_SWITCH 1\n" + funcs
     if NONLEAF_SP:  # (for the run log: swhd_glue_title.h names it)
         funcs = "#define WII_SWHD_NONLEAF_SP 1\n" + funcs
     funcs = fit(funcs.replace('#include "inline_leaves.h"', '#include "swhd_inline_leaves.h"'))
