@@ -47,6 +47,7 @@
 100644 runtime/src/hle/yexp_cpak_fs.h
 100644 runtime/src/hle/yexp_fs.cpp
 100644 runtime/src/hle/yexp_mp.cpp
+100644 runtime/src/hle/yexp_mp_quiet.h
 100644 runtime/src/hle/yexp_offline.cpp
 100644 runtime/src/hle/yexp_wua.cpp
 100644 runtime/src/hle/yexp_zlib.cpp
@@ -56,7 +57,11 @@
 100644 runtime/src/platform/cores_switch.h
 100644 runtime/src/platform/host.h
 100644 runtime/src/platform/input_switch.cpp
+100644 runtime/src/platform/sampler_targets.h
+100644 runtime/src/platform/thread_sampler.h
+100644 runtime/src/platform/thread_sampler_switch.cpp
 100644 runtime/src/platform/yexp_core3.h
+100644 runtime/src/rendezvous.h
 100644 runtime/src/runtime.h
 100644 runtime/src/scbl/crash_switch.cpp
 100644 runtime/src/scbl/pgo_scbl.cpp
@@ -129,6 +134,8 @@
 100644 runtime/third_party/uam/source/tgsi_support.cpp
 100644 runtime/third_party/uam/uam_api.cpp
 100644 runtime/third_party/uam/uam_api.h
+100644 runtime/tools/rendezvous_test.cpp
+100644 runtime/tools/sampler_targets_test.cpp
 100644 runtime/tools/yexp_cpak_test.cpp
 100755 runtime/tools/yexp_fresh_mutate.sh
 100644 runtime/tools/yexp_fresh_test.cpp
@@ -137,6 +144,7 @@
 100755 runtime/tools/yexp_keys_mutate.sh
 100644 runtime/tools/yexp_keys_test.cpp
 100644 runtime/tools/yexp_manifest_text_test.cpp
+100644 runtime/tools/yexp_mp_quiet_test.cpp
 100644 runtime/tools/yexp_route_test.cpp
 100755 runtime/tools/yexp_so_diag_mutants.sh
 100644 runtime/tools/yexp_so_diag_test.cpp
@@ -169,6 +177,7 @@
 100755 tools/swhdbase/mutate_manifest_programs.py
 100755 tools/swhdbase/mutate_manifest_text.py
 100755 tools/swhdbase/mutate_persist_cache.py
+100755 tools/swhdbase/mutate_rdvfast.py
 100755 tools/swhdbase/mutate_rect.py
 100755 tools/swhdbase/mutate_so_cpu.py
 100755 tools/swhdbase/mutate_tex_check.py
@@ -178,6 +187,8 @@
 100644 tools/swhdbase/pkg_prune.py
 100755 tools/swhdbase/prof_text.py
 100755 tools/swhdbase/remote_full_build.sh
+100755 tools/swhdbase/seed_so_aot_b1.sh
+100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_check_live.py
 100644 tools/swhdbase/test_check_load_so.py
 100644 tools/swhdbase/test_code_blocks.cpp
@@ -198,9 +209,11 @@
 100644 tools/swhdbase/test_prof_text.cpp
 100755 tools/swhdbase/test_prof_text.sh
 100755 tools/swhdbase/test_prof_tools.py
+100755 tools/swhdbase/test_rdvfast.sh
 100644 tools/swhdbase/test_rect.cpp
 100755 tools/swhdbase/test_rect.sh
 100755 tools/swhdbase/test_remote_config.sh
+100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp
 100755 tools/swhdbase/test_so_cpu.sh
 100644 tools/swhdbase/test_tex_check.cpp

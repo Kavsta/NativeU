@@ -36,7 +36,7 @@ thread_local Role t_role = kRoleNone;
 
 namespace {
 using Cnt = std::atomic<uint64_t>;
-constexpr int kMaxThreads = 128, kMaxExtern = 40, kPresentRing = 8192, kOps = 10;
+constexpr int kMaxThreads = 128, kMaxExtern = 48, kPresentRing = 8192, kOps = 10;
 const char* const kWaitName[kWaits] = {"drawdone", "flip", "copy", "gpu", "mutex", "event", "msgsend", "msgrecv",
                                        "sleepq", "join", "rdv", "sleep", "queuefull", "core", "other"};
 const char* const kImpName[kImpCats] = {"gx2", "coreinit", "fs", "snd", "other"};

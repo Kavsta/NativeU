@@ -24,7 +24,7 @@ const char* const g_yexp_gx2_stub_names[kYexpStubCount] = {
 };
 
 // The stats line (runtime/src/yexp) prints registered counters per frame. Weak: this file links without
-// that module too. Its table holds 40 counters for all modules: the per-name stubs and special states stay out
+// that module too. Its table holds 48 counters for all modules: the per-name stubs and special states stay out
 // (their totals and the names table are here for a debugger or a later line).
 namespace yexp {
 void register_counter(const char* name, const void* counter) __attribute__((weak));

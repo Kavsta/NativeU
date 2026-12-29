@@ -2050,6 +2050,16 @@ void swap() {
             return e ? atof(e) : 0.0;
         }();
         pgo::tick();  // (scbl-nx) a training build's automatic dump
+        // (yoshi-exp) the trace.now file poll: an SD card access on the render thread every 30th frame (HW profile
+        // 12-29: ~7 ms stalls, 0.23 ms a frame on average). Off in YEXP_HOME builds unless YEXP_TRACE_POLL=1; L3+R3 traces.
+#ifdef YEXP_HOME
+        static const bool tracePoll = [] {
+            const char* e = getenv("YEXP_TRACE_POLL");
+            return e && e[0] == '1' && e[1] == 0;
+        }();
+#else
+        constexpr bool tracePoll = true;
+#endif
         if (combo && pgo::training()) {
             comboLast = now;
             pgo::dump("L3+R3");
@@ -2058,7 +2068,7 @@ void swap() {
             const std::string why = thread_sampler::start(profileSeconds);
             LOG("[profile] L3+R3: %s", why.empty() ? "started" : why.c_str());
             threads::evtrace_start(3.0);  // (the first 3 s: who waits for whom, logs/events_<n>.txt)
-        } else if (combo || (R.frame % 30 == 0 && access("trace.now", F_OK) == 0)) {
+        } else if (combo || (tracePoll && R.frame % 30 == 0 && access("trace.now", F_OK) == 0)) {
             if (combo) comboLast = now;
             else unlink("trace.now");
             traceUntil = R.frame + 2;

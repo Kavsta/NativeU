@@ -92,7 +92,15 @@ yexp_so::ReuseCache* reuse_cache() {  // (render thread only)
 }
 
 int aot_mode() {
-    static const int m = yexp_so::parse_aot(getenv("YEXP_SO_AOT"));
+    static const int m = [] {
+        const int v = yexp_so::parse_aot(getenv("YEXP_SO_AOT"));
+        if (v) {  // (yoshi-exp) the build's table size: 0 = the empty stub (package 4 ran AOT=1 with no kernels)
+            size_t n = 0;
+            yexp_so::aot_table(&n);
+            LOG("[yexp-so] YEXP_SO_AOT=%d: %zu compiled-ahead kernels in this build%s", v, n, n ? "" : " (EMPTY TABLE: AOT cannot engage)");
+        }
+        return v;
+    }();
     return m;
 }
 

@@ -63,6 +63,41 @@ class EnvCheckTest(unittest.TestCase):
         self.assertIn("b.txt", out)
         self.assertNotIn("g.txt", out)
 
+    def test_aot_refused_on_empty_table(self):
+        base = {"YEXP_REMOTE_FRESH": "1", "YEXP_STRICT_MUL": "vs"}
+        for v in ("1", "2", "yes"):
+            p = c.env_problems(dict(base, YEXP_SO_AOT=v), "vs", 0)
+            self.assertEqual(len(p), 1, v)
+            self.assertIn("so_aot_kernels=0", p[0])
+        for v in ("0", "", "00"):
+            self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT=v), "vs", 0), [], v)
+        self.assertEqual(c.env_problems(base, "vs", 0), [])
+        self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT="1"), "vs", 38), [])
+        self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT="1"), "vs", None), [])  # older package: unknown
+
+    def test_aot_count_from_package_files(self):
+        with open(os.path.join(self.pkg, "PACKAGE.txt"), "w") as f:
+            f.write("package abc (built ...; run env MUST have YEXP_STRICT_MUL=vs)\n" + "a" * 64 + "  x.nro\nso_aot_kernels=0\n")
+        self.assertEqual(c.package_aot_kernels(self.pkg), 0)
+        self.assertIsNone(c.package_strict(self.pkg))  # (PACKAGE.txt gives only the count)
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=38\n")
+        self.assertEqual(c.package_aot_kernels(self.pkg), 38)  # PKGMETA wins
+        e = self.write("aot.txt", "YEXP_STRICT_MUL=vs\nYEXP_REMOTE_FRESH=1\nYEXP_SO_AOT=1\n")
+        rc, out = self.run_cli(e)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("so_aot_kernels 38", out)
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=0\n")
+        rc, out = self.run_cli(e)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("aot.txt", out)
+
+    def test_aot_unknown_count_value(self):
+        with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:
+            f.write("strict_mul=vs\nso_aot_kernels=x\n")
+        self.assertIsNone(c.package_aot_kernels(self.pkg))
+
     def test_cli_usage(self):
         r = subprocess.run([sys.executable, os.path.join(HERE, "pkg_env_check.py")], capture_output=True, text=True)
         self.assertEqual(r.returncode, 2)

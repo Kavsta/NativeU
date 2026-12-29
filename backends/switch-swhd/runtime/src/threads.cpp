@@ -1035,6 +1035,7 @@ static void* thread_main(void* p) {
     }
     ht->cv.notify_all();
 #ifdef __SWITCH__
+    thread_sampler::remove_current_thread();  // (yoshi-exp) no dead handle in the profiler's rounds
     {  // (scbl-nx) detached: its handle closes with it ([sched] would read another thread's ticks)
         std::lock_guard<std::mutex> lk(g_threads_mutex);
         ht->nx = INVALID_HANDLE;
@@ -2059,27 +2060,110 @@ struct HRendezvous {
     std::mutex m;
     std::condition_variable cv;
     threads::RendezvousCores cores;
+    threads::RdvFast fast;  // (yoshi-exp) YEXP_RDV_FAST: the atomic copy of `cores` (kept in step in both modes)
+    void set(uint32_t arrived) { threads::rdv_set(cores, fast, arrived); }  // m held
 };
 static ObjTable<HRendezvous> g_rdv;
 static const bool g_trace_rdv = getenv("WWHD_TRACE_RDV") != nullptr;
 HLE(coreinit, OSInitRendezvous) {
     HRendezvous* r = g_rdv.get(arg(c, 0));
     std::lock_guard<std::mutex> lk(r->m);
-    r->cores.reset();
+    r->set(0);
 }
+// (yoshi-exp) YEXP_RDV_FAST=1: the rendezvous protocol of rendezvous.h (no lock hand-off to a thread without a host core;
+// the main thread spins up to YEXP_RDV_SPIN_US, default 100, 0 = never). Waits with a timeout keep the plain path.
+// Counters in the [yexp] work line: rdv_spin_hit / rdv_spin_miss / rdv_park (per frame).
+namespace {
+struct RdvFastWords {
+    bool on = false;
+    uint64_t spin_ns = 100000;
+};
+const RdvFastWords& rdv_fast_words() {
+    static const RdvFastWords w = [] {
+        RdvFastWords v;
+        const char* e = getenv("YEXP_RDV_FAST");
+        v.on = e && e[0] == '1' && e[1] == 0;
+        if (const char* s = getenv("YEXP_RDV_SPIN_US"); s && *s) {
+            const long us = strtol(s, nullptr, 10);
+            v.spin_ns = us <= 0 ? 0 : uint64_t(std::min<long>(us, 2000)) * 1000;
+        }
+        if (v.on) LOG("[yexp] YEXP_RDV_FAST=1: rendezvous without the lock hand-off, main thread spins up to %llu us",
+                      (unsigned long long)(v.spin_ns / 1000));
+        return v;
+    }();
+    return w;
+}
+threads::RdvFastCounters g_rdv_ctr;
+}  // namespace
+namespace yexp {
+void register_counter(const char* name, const void* counter) __attribute__((weak));
+}
+namespace {
+struct RdvFastRegister {
+    RdvFastRegister() {
+        if (!yexp::register_counter) return;
+        static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "the stats line reads counters as uint64");
+        yexp::register_counter("rdv_spin_hit", &g_rdv_ctr.spin_hit);
+        yexp::register_counter("rdv_spin_miss", &g_rdv_ctr.spin_miss);
+        yexp::register_counter("rdv_park", &g_rdv_ctr.park);
+    }
+} g_rdv_fast_register;
+}  // namespace
+// the hooks of threads::rdv_fast_wait in this runtime (park as park_wait does, without its re-lock after the wake)
+struct RdvFastHooks {
+    uint32_t addr, mask;
+    void lock(std::mutex& m) { lock_spin(m); }
+    // (base/cpuprof) event trace R as the plain path writes it: mask << 8 | arrived cores (the caller's included)
+    void arrived(uint32_t cores) { threads::evtrace_note('R', addr, (mask & 0xFF) << 8 | (cores & 0xFF)); }
+    uint64_t now_ns() {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void relax() {
+#if defined(__aarch64__)
+        __asm__ __volatile__("yield");
+#elif defined(__x86_64__)
+        __builtin_ia32_pause();
+#endif
+    }
+    void park_begin(std::unique_lock<std::mutex>& lk) {
+        if (HostThread* t = t_self) {
+            t->wait_kind = W_RDV;
+            t->wait_obj = addr;
+            t->wst.store(kParked);
+        }
+        lk.unlock();
+        threads::block_begin();
+        lk.lock();
+    }
+    void park_end() {
+        if (HostThread* t = t_self) park_gate(t);
+        threads::block_end();
+    }
+};
 // timeout_ns < 0: no timeout. False on timeout (the caller's core stays marked, as on Cafe OS).
 static bool rendezvous_wait(Cpu* c, uint32_t addr, uint32_t mask, int64_t timeout_ns) {
     HRendezvous* r = g_rdv.get(addr);
     const uint32_t core = t_self ? t_self->core : 1u;  // as OSGetCoreId
     const auto t0 = std::chrono::steady_clock::now();
+    if (timeout_ns < 0 && !g_trace_rdv && rdv_fast_words().on) {
+        mainprof::Mark main_mark(t_self ? &t_self->cpu : nullptr, "wait: rendezvous");
+        YEXP_MARK_WAIT(yexp::kWRendezvous);
+        const bool spinner = t_self && t_self->is_main && t_self->core == 1;
+        RdvFastHooks h{addr, mask};
+        threads::rdv_fast_wait(r->m, r->cv, r->cores, r->fast, core, mask, spinner ? rdv_fast_words().spin_ns : 0, g_rdv_ctr, h);
+        threads::evtrace_note('r', addr, 1);
+        return true;
+    }
     std::unique_lock<std::mutex> lk(r->m);
     if (g_trace_rdv) LOG("[rdv] wait %08X core %u mask %X arrived %X lr %08X", addr, core, mask, r->cores.arrived, c->lr);
     r->cores.arrive(core);
+    r->fast.arrived.store(r->cores.arrived, std::memory_order_release);
     r->cv.notify_all();
     auto done = [&] { return r->cores.complete(mask); };
     // (base/cpuprof) event trace: R = arrives (lr field: mask << 8 | arrived cores before waiting), r = goes on
     threads::evtrace_note('R', addr, (mask & 0xFF) << 8 | (r->cores.arrived & 0xFF));
     bool ok;
+    r->fast.parked++;  // (counted for YEXP_RDV_FAST arrivals, which notify only when a waiter is parked)
     if (timeout_ns < 0) ok = park_wait(lk, r->cv, done, W_RDV, addr);
     else {
         const auto deadline = t0 + std::chrono::nanoseconds(timeout_ns);
@@ -2087,6 +2171,7 @@ static bool rendezvous_wait(Cpu* c, uint32_t addr, uint32_t mask, int64_t timeou
             timebase::simulation_now() + (uint64_t)((unsigned __int128)timeout_ns * timebase::kTicksPerSec / 1000000000ull);
         ok = park_wait(lk, r->cv, done, W_RDV, addr, &deadline, &simulation_deadline);
     }
+    r->fast.parked--;
     threads::evtrace_note('r', addr, ok ? 1 : 0);
     if (g_trace_rdv)
         LOG("[rdv] %s %08X core %u mask %X arrived %X after %.3f ms lr %08X", ok ? "pass" : "timeout", addr, core, mask, r->cores.arrived,
@@ -2783,13 +2868,13 @@ void threads_ss_load(ss::Reader& r) {
     cnt = r.u32();
     for (auto& [a, x] : sorted<HRendezvous>(g_rdv)) {
         std::lock_guard<std::mutex> l(x->m);
-        x->cores.reset();
+        x->set(0);
     }
     for (uint32_t i = 0; i < cnt; i++) {
         uint32_t a = r.u32(), arrived = r.u32();
         HRendezvous* x = g_rdv.get(a);
         std::lock_guard<std::mutex> l(x->m);
-        x->cores.arrived = arrived & threads::RendezvousCores::kCoreMask;
+        x->set(arrived);
     }
     // alarms; the guest clock continues from the saved time
     uint64_t saved_now;

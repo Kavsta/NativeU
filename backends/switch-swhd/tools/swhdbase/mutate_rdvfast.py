@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# (swhd-base rdvfast) licence TBD by USER. Mutation check of the YEXP_RDV_FAST / YEXP_MP_QUIET / sampler-list tests: each
+# mutation breaks one rule of a header in a temporary copy of runtime/src (the tree is never touched); the matching
+# test (runtime/tools/*_test.cpp, ASan+UBSan, then TSan for the threaded ones) must fail or hang (60 s limit) for
+# every mutant. EQUIVALENT lists mutants that only change cost, not behaviour (noted, not counted as escapes).
+# Usage: tools/swhdbase/mutate_rdvfast.py [name-filter]
+import os, shutil, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+RDV, MP, ST = "rendezvous.h", "hle/yexp_mp_quiet.h", "platform/sampler_targets.h"
+TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test"}
+MUTATIONS = [
+    (RDV, "arrival copy relaxed", "f.arrived.store(cores.arrived, std::memory_order_release);\n    const bool notify",
+     "f.arrived.store(cores.arrived, std::memory_order_relaxed);\n    const bool notify"),
+    (RDV, "arrival not copied", "f.arrived.store(cores.arrived, std::memory_order_release);\n    const bool notify",
+     "const bool notify"),
+    (RDV, "notify only without parked", "const bool notify = f.parked != 0;", "const bool notify = f.parked == 0;"),
+    (RDV, "never notify", "if (notify) cv.notify_all();", "(void)notify;"),
+    (RDV, "parked not counted", "        f.parked++;\n", "\n"),
+    (RDV, "parked not uncounted", "        f.parked--;\n", "\n"),
+    (RDV, "spin blind", "            if (f.complete(mask)) {\n                ctr.spin_hit", "            if (false) {\n                ctr.spin_hit"),
+    (RDV, "spin budget ignored", "h.now_ns() - t0 >= spin_ns", "true"),
+    (RDV, "wake returns without re-check", "        if (f.complete(mask)) return;  // no second lock", "        return;  // no second lock"),
+    (RDV, "rdv_set skips the copy", "    f.arrived.store(cores.arrived, std::memory_order_release);\n}",
+     "}"),
+    (RDV, "complete ignores the core mask", "const uint32_t m = mask & RendezvousCores::kCoreMask;", "const uint32_t m = mask;"),
+    (RDV, "gate never skips", "        if (s == 0) return true;", "        return true;"),
+    (RDV, "gate probe every 8th", "return (s & 15) == 0;", "return (s & 7) == 0;"),
+    (RDV, "hit keeps the gate closed", "if (hit) skip.store(0, std::memory_order_relaxed);", "if (hit) {}"),
+    (RDV, "miss leaves the gate open", "else if (skip.load(std::memory_order_relaxed) == 0) skip.store(1, std::memory_order_relaxed);", ""),
+    (RDV, "miss not counted", "ctr.spin_miss.fetch_add(1, std::memory_order_relaxed);", ""),
+    (RDV, "park not counted", "ctr.park.fetch_add(1, std::memory_order_relaxed);", ""),
+    (RDV, "spins although done at arrival", "    if (done) return;\n", "\n"),
+    (MP, "quiet notifies without waiters", "const bool notify = dirty_ && s_.waiters != 0;", "const bool notify = dirty_;"),
+    (MP, "quiet never notifies", "if (notify) s_.notify();", "(void)notify;"),
+    (MP, "quiet notifies under the lock per change", "if (s_.quiet) dirty_ = true;", "if (false) dirty_ = true;"),
+    (MP, "waiter not counted", "explicit Waiter(Sync& s) : s_(s) { s_.waiters++; }", "explicit Waiter(Sync& s) : s_(s) {}"),
+    (MP, "waiter never uncounted", "~Waiter() { s_.waiters--; }", "~Waiter() {}"),
+    (MP, "locked change silent", "if (!s.quiet || s.waiters != 0) s.notify();", "if (!s.quiet) s.notify();"),
+    (MP, "plain change silent", "        else s_.notify();", "        else {}"),
+    (MP, "guard leaves the lock held", "        s_.m.unlock();\n", "\n"),
+    (ST, "gone kept", "        if (gone(list[i])) continue;", ""),
+    (ST, "order lost", "        if (k != i) list[k] = list[i];\n        k++;", "        if (k != i) list[k] = list[n - 1 - (i - k)];\n        k++;"),
+    (ST, "drop after 4", "constexpr uint32_t kDropAfter = 3;", "constexpr uint32_t kDropAfter = 4;"),
+    (ST, "success keeps the streak", "    void ok() { n = 0; }", "    void ok() {}"),
+]
+EQUIVALENT = [
+    (RDV, "lock spin hook unused (cost only)", "    h.lock(m);\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive",
+     "    m.lock();\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive"),
+    (MP, "no try-lock spin (cost only)", "    if (s.quiet) {\n        for", "    if (false) {\n        for"),
+]
+
+
+def compile_and_run(src_dir, test, san, scale):
+    d = tempfile.mkdtemp(prefix="rdvmut_")
+    try:
+        exe = os.path.join(d, "t")
+        c = subprocess.run([os.environ.get("CXX", "clang++"), "-std=c++20", "-O1", "-w", "-fsanitize=" + san,
+                            "-I" + src_dir, os.path.join(ROOT, "runtime/tools", test + ".cpp"), "-o", exe],
+                           capture_output=True, text=True)
+        if c.returncode:
+            return "compile error"
+        env = dict(os.environ, TSAN_OPTIONS="halt_on_error=1")
+        try:
+            r = subprocess.run([exe, scale], capture_output=True, text=True, timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            return "hang"
+        return "fail" if r.returncode else "pass"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def mutant(header, old, new, sans):
+    d = tempfile.mkdtemp(prefix="rdvsrc_")
+    try:
+        for rel in (RDV, MP, ST):
+            os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, "runtime/src", rel), os.path.join(d, rel))
+        p = os.path.join(d, header)
+        text = open(p).read()
+        if text.count(old) != 1:
+            return "pattern %d times" % text.count(old)
+        open(p, "w").write(text.replace(old, new))
+        for san in sans:
+            res = compile_and_run(d, TESTS[header], san, "1")
+            if res != "pass":
+                return "killed (%s, %s)" % (res, san.split(",")[0])
+        return "SURVIVED"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def main():
+    flt = sys.argv[1] if len(sys.argv) > 1 else ""
+    killed = total = 0
+    for header, name, old, new in MUTATIONS:
+        if flt not in name:
+            continue
+        sans = ["address,undefined"] + (["thread"] if header != ST else [])
+        res = mutant(header, old, new, sans)
+        total += 1
+        killed += res.startswith("killed")
+        print("%-45s %s" % (name, res), flush=True)
+    for header, name, old, new in EQUIVALENT:
+        if flt not in name:
+            continue
+        res = mutant(header, old, new, ["address,undefined"])
+        print("%-45s %s (equivalent: expected to survive)" % (name, res), flush=True)
+    print("mutate_rdvfast: %d/%d killed" % (killed, total))
+    return 0 if killed == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
