@@ -161,12 +161,18 @@ __attribute__((constructor(101))) static void read_env_txt() {
     const auto log_default = [&words](const char* k, const char* v) { words += std::string("[env] default ") + k + "=" + v + "\n"; };
 #ifdef YEXP_TITLE_YOSHI
     constexpr bool yoshi = true;
+    constexpr auto title = yexpwords::Title::yoshi;
+#elif defined(YEXP_TITLE_PMCS)
+    constexpr bool yoshi = false;
+    constexpr auto title = yexpwords::Title::pmcs;  // (swhd-base shared1) kPmcs
 #else
     constexpr bool yoshi = false;
+    constexpr auto title = yexpwords::Title::other;
 #endif
     // (base/p6) package 6: the measured best words first (yexp_word_defaults.h; =0 in the env turns each off), the async
     // copy pair only when core 3 is usable (cores::allowed() reads the mask + YEXP_CORE3, now set), then kDefaults
-    yexpwords::apply_boot(yoshi, kDefaults, env_get, env_set, log_default, [] { return cores::allowed(); });
+    yexpwords::apply_boot(title, kDefaults, env_get, env_set, log_default, [] { return cores::allowed(); });
+    if (title == yexpwords::Title::pmcs) words += std::string("[env] ") + yexpwords::kPmcsMarker + "\n";
     if (yoshi) words += std::string("[env] ") + yexpwords::kMarker + (cores::allowed() ? " (core 3 usable)" : " (no core 3: async copy not defaulted)") + "\n";
     env_lines() = std::string("[env] --overlay ") + (overlay ? overlay : "(not given)") + " -> " + path + ": " +
                   (f ? "read OK" : "CANNOT BE READ") + ", " + std::to_string(count) + " words; game dir in effect " +

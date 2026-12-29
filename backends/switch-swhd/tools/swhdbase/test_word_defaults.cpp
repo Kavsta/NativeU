@@ -180,7 +180,46 @@ static void test_reader_rules() {
     CHECK(yexp_so::parse_whole("2") == 2 && yexp_so::parse_whole("0") == 0 && yexp_so::parse_whole(nullptr) == 0);
 }
 
+// (swhd-base shared1) Color Splash's title table: its six words for a pmcs boot, never for Yoshi or other titles;
+// explicit values win; none of them is a Yoshi speed word; the Yoshi boot is exactly package 8's
+static Env boot_title(const Env& given, yexpwords::Title t, int* count = nullptr) {
+    Env env = given;
+    auto get = [&env](const char* k) -> const char* {
+        auto it = env.find(k);
+        return it == env.end() ? nullptr : it->second.c_str();
+    };
+    auto set = [&env](const char* k, const char* v) { env[k] = v; };
+    static constexpr yexpwords::Default kCommon[] = {{"WWHD_DYNAMIC_RES", "0"}, {"SCBL_FSR", "0"}};
+    int logged = 0;
+    const int n = yexpwords::apply_boot(t, kCommon, get, set, [&](const char*, const char*) { logged++; },
+                                        [&] { return yexpcore3::allowed(true, true, 0xf, get("YEXP_CORE3")); });
+    CHECK(n == logged);
+    if (count) *count = n;
+    return env;
+}
+static void test_pmcs_table() {
+    using yexpwords::Title;
+    const char* want[][2] = {{"PMCS_TV", "1"}, {"WWHD_DK_SKIP_TV", "0"}, {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},
+                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"}, {"YEXP_REMOTE_FRESH", "1"}};
+    CHECK(std::size(yexpwords::kPmcs) == std::size(want));
+    int n = 0;
+    const Env p = boot_title({}, Title::pmcs, &n);
+    CHECK(n == int(std::size(want)) + 2);  // + the common table
+    for (const auto& w : want) CHECK(word(p, w[0]) && !std::strcmp(word(p, w[0]), w[1]));
+    for (const auto& r : kReaders) CHECK(!r.on(word(p, r.key)));  // no Yoshi speed word for Color Splash
+    CHECK(!std::strcmp(word(p, "WWHD_DYNAMIC_RES"), "0"));
+    const Env y = boot_title({}, Title::yoshi), o = boot_title({}, Title::other);
+    for (const auto& w : want) CHECK(!word(y, w[0]) && !word(o, w[0]));  // Yoshi / others never get them
+    CHECK(y == boot({}));  // the Yoshi boot = package 8's (bool form)
+    CHECK(o == boot({}, false));
+    const Env x = boot_title({{"PMCS_TV", "0"}, {"YEXP_REMOTE_FRESH", "0"}}, Title::pmcs, &n);
+    CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == 6);
+    CHECK(gfxdk::tex_per_use_parse(word(p, "YEXP_TEX_PER_USE")) && !gfxdk::tex_per_use_parse(word(y, "YEXP_TEX_PER_USE")));
+    CHECK(!std::strcmp(yexpwords::kPmcsMarker, "word defaults pmcs-s1"));
+}
+
 int main() {
+    test_pmcs_table();
     test_table();
     test_unset_on_zero_off();
     test_off_without_table();

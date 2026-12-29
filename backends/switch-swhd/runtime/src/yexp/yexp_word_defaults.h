@@ -57,6 +57,21 @@ inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
     {"WWHD_DK_ASYNC_COPY_CORE", "3"},  // on core 3
 };
+// (swhd-base shared1) Color Splash's title defaults: what its runs need whatever the arm file says (upstream lesson
+// 12-29: an arm without PMCS_TV=1 showed the GamePad picture, without SINGLE_CHANNEL_REPLICATE red water), the two
+// pmcsmovie rules that are words now (Yoshi keeps package 8's behaviour without them), and the fresh-process exit for
+// unattended runs (harmless without an agent: yexp_fresh.h decides "no agent to go back to"). Speed words of the
+// Yoshi tables are NOT here: each needs its own Color Splash A/B first.
+inline constexpr Default kPmcs[] = {
+    {"PMCS_TV", "1"},                        // the single screen shows the TV picture (input_switch.cpp)
+    {"WWHD_DK_SKIP_TV", "0"},                // the TV picture is drawn
+    {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)
+    {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)
+    {"YEXP_HUD_DEPTH", "1"},                 // the promoted HUD target keeps its depth (draw.cpp)
+    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h)
+};
+inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
+
 // the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=p8 in PACKAGE.txt; p6 before base/p8)
 inline constexpr const char kMarker[] = "word defaults p8";
 
@@ -76,15 +91,23 @@ inline int apply(const Default* table, size_t n, Get get, Set set, OnSet on_set)
 
 // The boot order (yexp_main.cpp; the test runs the same function): Yoshi words (p6, then p8), then the core-3 pair if
 // core3_usable() (called after the Yoshi words are in, so it sees YEXP_CORE3), then the title-independent table.
+enum class Title { other, yoshi, pmcs };
 template <size_t N, class Get, class Set, class OnSet, class Core3>
-inline int apply_boot(bool yoshi, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
+inline int apply_boot(Title title, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
     int k = 0;
+    const bool yoshi = title == Title::yoshi;
     if (yoshi) {
         k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);
         k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);
         if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
     }
+    if (title == Title::pmcs) k += apply(kPmcs, sizeof kPmcs / sizeof kPmcs[0], get, set, on_set);
     return k + apply(common, N, get, set, on_set);
+}
+// (the package-8 form: Yoshi or no title table)
+template <size_t N, class Get, class Set, class OnSet, class Core3>
+inline int apply_boot(bool yoshi, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
+    return apply_boot(yoshi ? Title::yoshi : Title::other, common, get, set, on_set, core3_usable);
 }
 
 // ---- the readers' rules (the consumers call these, so the test checks what the build does)
