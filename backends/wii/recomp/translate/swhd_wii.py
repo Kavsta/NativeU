@@ -436,7 +436,7 @@ def main():
     print(wii_nativelib.report(expected), end="")
     write_title(generated, swhd_out, r, bodies, kept)
     if yoshicpu.active():  # (kirbyyoshicpu)
-        yoshicpu.apply(generated, data, r.sorted_entries)
+        yoshicpu.apply(generated, data, r.sorted_entries, r.hooks)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

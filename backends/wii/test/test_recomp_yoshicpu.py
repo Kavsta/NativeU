@@ -130,7 +130,17 @@ def yoshi_programs():
         a.word(dform(STW, 8, 3, 0))
         a.blr()
 
-    return [("pipe_stores", pipe_stores), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
+    def lr_reader(a):
+        # f calls g, which returns LR's value (as OSSaveContext / setjmp shapes read it): its caller keeps the store
+        a.enter()
+        a.branch("g", 1)
+        a.leave()
+        a.mark_end = a.at
+        a.label("g")
+        a.word(0x7C6802A6)                     # mflr r3
+        a.blr()
+
+    return [("lr_reader", lr_reader), ("pipe_stores", pipe_stores), ("argument_pointer", argument_pointer), ("stack_slot", stack_slot),
             ("through_memory", through_memory), ("through_memory_listed", through_memory),
             ("stored_global", stored_global), ("data_global", data_global)]
 
@@ -404,6 +414,64 @@ int main(int argc, char **argv) {
   return 0;
 }
 '''
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class SubwordsTest(unittest.TestCase):
+    """Stage-2 sub-words: NO_LR keeps the store where LR is read; HOST_F32 differs only where it is known to."""
+
+    def test_no_lr(self):
+        folder, generated, emit_copy, starts, r = translate({"WII_YOSHI_NO_LR": "1"})
+        try:
+            self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+            self.assertIn("yoshi: sub-words: no_lr", r.stdout)
+            self.assertIn("#define WII_SWHD_NO_LR 1", (generated / "swhd_funcs.h").read_text())
+            self.assertIn("PPC_SET_LR_KEEP(", function_text(generated, start_of("lr_reader")))
+            with tempfile.TemporaryDirectory() as f2:
+                h = swhd_tests.link_harness(f2, generated, emit_copy, starts, [start_of("lr_reader")])
+                self.assertEqual(h.returncode, 0, h.stdout[-2000:])
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_no_lr_mutant(self):
+        folder, generated, emit_copy, starts, r = translate({"WII_YOSHI_NO_LR": "1", "WII_YOSHI_MUTANT": "noreaders"})
+        try:
+            self.assertNotIn("PPC_SET_LR_KEEP(", function_text(generated, start_of("lr_reader")))
+            with tempfile.TemporaryDirectory() as f2:
+                h = swhd_tests.link_harness(f2, generated, emit_copy, starts, [start_of("lr_reader")])
+                self.assertNotEqual(h.returncode, 0, "an LR reader not kept went unnoticed")
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+
+    def test_host_f32_differs_only_for_nans(self):
+        src = r'''
+#include "swhd/swhd_ppc.h"
+#include <stdio.h>
+Cpu cpu; int interrupt_budget; GxPipe gx_pipe; int gx_efb_pokes_waiting;
+uint32_t hw_read(uint32_t a, int b) { (void)a; (void)b; return 0; } void hw_write(uint32_t a, uint32_t v, int b) {}
+int main(void) {
+  uint64_t x = 88172645463325252ull; long nan_diff = 0, other_diff = 0, round_diff = 0;
+  for (long i = 0; i < 4000000; i++) {
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    uint32_t w = (uint32_t)x; double h = (double)u32_as_f32(w), e = single_to_double(w);
+    if (memcmp(&h, &e, 8)) { if ((w & 0x7fffffff) > 0x7f800000) nan_diff++; else other_diff++; }
+    double d = u64_as_f64(x >> 2 | 0x3000000000000000ull);  /* doubles from 2^-255 .. not singles mostly */
+    if (f32_as_u32((float)d) != double_to_single(d)) round_diff++;
+  }
+  printf("nan %ld other %ld rounding %ld\\n", nan_diff, other_diff, round_diff);
+  return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            c = Path(folder) / "f32.c"
+            c.write_text(src)
+            r = subprocess.run(["clang", str(c), *swhd_tests.FLAGS, "-o", str(Path(folder) / "f32"), "-lm"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr[-3000:])
+            out = subprocess.run([str(Path(folder) / "f32")], capture_output=True, text=True).stdout
+            nan, other, rounding = map(int, re.findall(r"\d+", out))
+            self.assertEqual(other, 0, out)      # loads: only NaNs differ (signalling ones come back quiet)
+            self.assertGreater(nan, 0, out)
+            print("HOST_F32 expected differences: " + out.strip())
 
 
 @unittest.skipUnless(sys.platform == "darwin" and os.uname().machine == "arm64", "the Mac's handler (arm64)")

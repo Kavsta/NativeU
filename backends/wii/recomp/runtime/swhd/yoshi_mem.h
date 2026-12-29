@@ -62,3 +62,8 @@ YOSHI_MEM void ypsq_store_l(Cpu* c, double v0, double v1, uint32_t ea, int w, in
 }
 YOSHI_MEM void ypsq_load(Cpu* c, int fd, uint32_t ea, int w, int i) { ypsq_load_l(c, &c->f[fd], &c->p[fd], ea, w, i); }
 YOSHI_MEM void ypsq_store(Cpu* c, int fs, uint32_t ea, int w, int i) { ypsq_store_l(c, c->f[fs], c->p[fs], ea, w, i); }
+
+/* WII_YOSHI_NO_LR (translate/yoshicpu.py): PPC_SET_LR is left out (WII_SWHD_NO_LR) at direct calls to functions that
+ * don't read LR as data; every other call keeps the store. NOT exact: a callee's frame then saves a stale LR (stack
+ * walkers, OSReport backtraces see the wrong return address). */
+#define PPC_SET_LR_KEEP(c, v) ((c)->lr = (v))

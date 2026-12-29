@@ -30,7 +30,7 @@ is unmapped), on the Mac the fault handler does it and logs it (yoshi verify).
 Not part of this model (codegen2's, on the default model): WII_SWHD_PS_BYVALUE, WII_SWHD_GQR_STATIC,
 WII_SWHD_JT_SWITCH. Under WII_CPU_MODEL=yoshi they are ignored with one line each (never both mechanisms on a site).
 Mutants for tests: WII_YOSHI_MUTANT=copy (taint not carried by integer operations), list (WII_YOSHI_HW_FUNCS
-ignored).
+ignored), noreaders (no function counted as reading LR).
 """
 import os
 import re
@@ -367,21 +367,105 @@ def load_list(path):
     return out
 
 
-TITLE_MARK = '__attribute__((visibility("default"))) const int wii_recomp_title_yoshi_mem = 1;'
+TITLE_MARK = ('__attribute__((visibility("default"))) const int wii_recomp_title_yoshi_mem = 1;\n'
+              '__attribute__((visibility("default"))) const int wii_recomp_title_cpu_crb_at = (int)__builtin_offsetof(Cpu, crb);')
+
+# Stage-2 sub-words (each default off, also under the model; not exact as known: see yoshi_mem.h):
+#   WII_YOSHI_TRUST_EABI: SWHD's trusting form (callee-saved registers in locals neither stored before a call nor read
+#     after; needs a build without NX_WII_SWHD_WB_SAVED, which takes precedence in swhd_ppc.h);
+#   WII_YOSHI_NO_LR: no return address stored at a direct call to a function that doesn't read LR as data (and isn't
+#     kept in emit.py's form / a runtime hook); everything else keeps it (PPC_SET_LR_KEEP);
+#   WII_YOSHI_HOST_F32: the host's single conversions (swhd_ppc.h).
+SUBWORDS = {"WII_YOSHI_TRUST_EABI": "WII_SWHD_TRUST_EABI", "WII_YOSHI_NO_LR": "WII_SWHD_NO_LR",
+            "WII_YOSHI_HOST_F32": "WII_YOSHI_HOST_F32"}
 
 
-def apply(generated, dol_bytes, entries):
+def subwords():
+    return [w for w in SUBWORDS if os.environ.get(w, "0") == "1"]
+
+
+def is_mflr(w):
+    return w & 0xFC1FFFFF == 0x7C0802A6
+
+
+def reads_register(w, r):
+    """Does the instruction read general register r (as a source)? Over-approximate."""
+    name = name_of(w)
+    if name is None:
+        return True
+    op = w >> 26
+    if name.startswith(("st", "psq_st")) or name in ("stwcx.",):
+        return rt(w) == r or ra(w) == r or (op == 31 and rb(w) == r)
+    if op in (24, 25, 26, 27, 28, 29, 20, 21, 23):
+        return rt(w) == r or (op == 23 and rb(w) == r) or (op == 20 and ra(w) == r)
+    if op == 31:
+        return r in (rt(w), ra(w), rb(w)) and not name.startswith("mf")
+    return ra(w) == r or rb(w) == r
+
+
+def lr_readers(model):
+    """Functions that use LR's value other than to save it in their frame (stw rD, d(r1)) and put it back."""
+    out = set()
+    if MUTANT == "noreaders":
+        return out
+    for start, words in model.bodies.items():
+        for k, (a, w) in enumerate(words):
+            if not is_mflr(w):
+                continue
+            d = rt(w)
+            for a2, w2 in words[k + 1:k + 12]:
+                if name_of(w2) in ("stw", "stwu") and rt(w2) == d and ra(w2) == 1:
+                    continue
+                if reads_register(w2, d):
+                    out.add(start)
+                    break
+                if d in written_registers(w2):
+                    break
+    return out
+
+
+_SET_LR = re.compile(r"\bPPC_SET_LR\(")
+
+
+def keep_lr(text, model, readers, hooks, counts):
+    out = []
+    for line in text.splitlines(keepends=True):
+        if "PPC_SET_LR(" in line:
+            m = _LINE.search(line)
+            keep = True
+            if m:
+                a, w = int(m.group(1), 16), int(m.group(2), 16)
+                if w >> 26 == 18 and w & 1:
+                    disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                    target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+                    keep = target in readers or target in hooks or target not in model.bodies
+            if keep:
+                line = _SET_LR.sub("PPC_SET_LR_KEEP(", line)
+                counts["lr_kept"] += 1
+            else:
+                counts["lr_elided"] += 1
+        out.append(line)
+    return "".join(out)
+
+
+def apply(generated, dol_bytes, entries, hooks=()):
     """After swhd_wii.py has written the title: the unchecked accessors where the model allows, the model's word in
     swhd_funcs.h (yoshi_mem.h comes in through swhd_ppc.h) and the title's mark (the runtime's checks)."""
     generated = Path(generated)
     listed = load_list(os.environ.get("WII_YOSHI_HW_FUNCS", ""))
     model = Model(Image(dol_bytes), entries, listed)
-    counts = {"checked": 0, "unchecked": 0, "checked_other": 0}
+    counts = {"checked": 0, "unchecked": 0, "checked_other": 0, "lr_kept": 0, "lr_elided": 0}
+    words = subwords()
+    readers = lr_readers(model) if "WII_YOSHI_NO_LR" in words else set()
     for path in sorted(generated.glob("swhd_code_*.c")) + [generated / "swhd_inline_leaves.h"]:
         if path.exists():
-            path.write_text(transform(path.read_text(), model, counts))
+            text = transform(path.read_text(), model, counts)
+            if "WII_YOSHI_NO_LR" in words:
+                text = keep_lr(text, model, readers, set(hooks), counts)
+            path.write_text(text)
     funcs = generated / "swhd_funcs.h"
-    funcs.write_text("#define WII_CPU_MODEL_YOSHI 1\n" + funcs.read_text())
+    defines = "#define WII_CPU_MODEL_YOSHI 1\n" + "".join("#define %s 1\n" % SUBWORDS[w] for w in words)
+    funcs.write_text(defines + funcs.read_text())
     glue = sorted(generated.glob("swhd_glue_*.c"))[-1]
     glue.write_text(glue.read_text() + TITLE_MARK + "\n")
     lines = [
@@ -394,6 +478,10 @@ def apply(generated, dol_bytes, entries):
             "%08X" % model.image.sda[13] if model.image.sda[13] is not None else "?",
             "%08X" % model.image.sda[2] if model.image.sda[2] is not None else "?"),
     ]
+    lines.append("yoshi: sub-words: %s" % (" ".join(w[len("WII_YOSHI_"):].lower() for w in words) or "none"))
+    if "WII_YOSHI_NO_LR" in words:
+        lines.append("yoshi: return address stores kept %d, left out %d (%d functions read LR as data)" % (
+            counts["lr_kept"], counts["lr_elided"], len(readers)))
     if MUTANT:
         lines.append("yoshi: MUTANT %s (a test build)" % MUTANT)
     (generated / "yoshi_report.txt").write_text("\n".join(lines) + "\n" + "".join(

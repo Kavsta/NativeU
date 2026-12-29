@@ -1,6 +1,7 @@
 // Loads a title's native code. The console is one program; each title's translated code
 // is a library beside it or inside its disc image, and it only runs on the console it
 // was built for, with the program it was translated from.
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #ifdef _WIN32
@@ -64,6 +65,12 @@ void title_load(const char *path) {
   title_counts_work = dlsym(library, CHARGES_SYMBOL) != 0;
   guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
   guest_yoshi_mem = dlsym(library, YOSHI_SYMBOL) != 0;
+  const int *crb_at = dlsym(library, "wii_recomp_title_cpu_crb_at");  // (kirbyyoshicpu) the title's Cpu layout
+  if (crb_at && *crb_at != (int)offsetof(Cpu, crb)) {
+    fprintf(stderr, "stop: the title's Cpu layout (crb at %d) isn't this console's (%d): build both with or without "
+            "WII_CPU_LAYOUT_YOSHI\n", *crb_at, (int)offsetof(Cpu, crb));
+    exit(10);
+  }
   if (guest_yoshi_mem) fprintf(stderr, "yoshi: memory model on (unchecked accesses where the translation shows no hardware)\n");
   gx_fifo_defers_interrupts = dlsym(library, DEFER_SYMBOL) != 0;
   fprintf(stderr, "title %08x-%08x: %d native functions%s%s\n", title->title_high, title->title_low, title->function_count,
