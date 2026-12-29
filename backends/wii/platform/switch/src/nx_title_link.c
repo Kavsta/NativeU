@@ -10,6 +10,7 @@ extern const char wii_recomp_title __attribute__((weak));
 extern const char wii_recomp_title_charges __attribute__((weak));
 extern const char wii_recomp_title_defers_interrupts __attribute__((weak));
 extern const char wii_recomp_title_flat __attribute__((weak));
+extern const char wii_recomp_title_yoshi_mem __attribute__((weak));  // (kirbyyoshicpu) WII_CPU_MODEL=yoshi
 
 static int linked_in;
 static const char *last_error = "no title is linked into this build";
@@ -28,6 +29,7 @@ void *dlsym(void *library, const char *name) {
   if (!strcmp(name, "wii_recomp_title")) return (void *)&wii_recomp_title;
   if (!strcmp(name, "wii_recomp_title_charges")) return (void *)&wii_recomp_title_charges;
   if (!strcmp(name, "wii_recomp_title_defers_interrupts")) return (void *)&wii_recomp_title_defers_interrupts;
+  if (!strcmp(name, "wii_recomp_title_yoshi_mem")) return (void *)&wii_recomp_title_yoshi_mem;
   last_error = "symbol not linked in";
   return NULL;
 }

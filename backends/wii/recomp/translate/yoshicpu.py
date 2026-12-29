@@ -1,0 +1,402 @@
+# This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+# distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
+"""WII_CPU_MODEL=yoshi (translation word, default off): the Yoshi port's guest memory model for a Wii program.
+
+SWHD's translator (tools/recomp) is already the one the Yoshi port uses: Kirby's checkout (swhd-base base/main) is an
+ancestor of base/shared2, and the translator differs only in title rows a Wii build never uses. What differs is the
+runtime's memory path. Yoshi (a Wii U game, no hardware registers in game code) reaches guest memory with one add:
+base + address. A Wii game also drives the hardware through ordinary loads and stores (0xCC00xxxx / 0xCD00xxxx,
+the write-gather pipe at 0xCC008000, the picture memory at 0xC8000000), so swhd_ppc.h's accessors test every access
+(cpu.h's is_hardware). This model drops that test wherever the translation can show the address is not hardware:
+
+  - Per function, the registers that may hold a hardware address (taint), collected without regard to order (never
+    too few): an addis / oris with a hardware upper half (emit.py --flat-memory's rule); anything computed from a
+    tainted register by an integer operation; a stack slot a tainted register is stored to (r1 + d), and what is
+    loaded back from it; a word loaded from a hardware-pointer global (below); argument registers r3-r10 a caller
+    passes tainted at a direct call or tail jump (the callee starts with them tainted; to a fixpoint over the calls).
+  - Hardware-pointer globals: a word of the program's data that is a hardware address, or a global (absolute or
+    r13/r2-relative address) a tainted register is stored to anywhere (the SDK's register bases: __piReg = 0xCC003000
+    is written at start-up, so the image holds 0 there). A function that loads one of them is all-checked.
+  - WII_YOSHI_HW_FUNCS=<file>: guest functions (hex, one per line) kept all-checked; for accesses the rules miss
+    (yoshi verify runs on the Mac log them: the fault handler does them through hw_read / hw_write and names the
+    function).
+An access through a register the rules mark, or from address zero (rA = 0), keeps the checked accessor (the same
+cpu.h path: pipe_append, hw_read, hw_write); every other one becomes runtime/swhd/yoshi_mem.h's unchecked yld / yst
+(window + masked address, no test). The mask stays: Yoshi's unmasked form needs the 0x80/0xC0/0x00 quarters mapped
+onto the same memory, which a plain Horizon NRO can't do. An unchecked access that does reach the hardware hits the
+window's unmapped hardware block: on the Switch a crash (the runtime refuses to start a yoshi title unless that block
+is unmapped), on the Mac the fault handler does it and logs it (yoshi verify).
+
+Not part of this model (codegen2's, on the default model): WII_SWHD_PS_BYVALUE, WII_SWHD_GQR_STATIC,
+WII_SWHD_JT_SWITCH. Under WII_CPU_MODEL=yoshi they are ignored with one line each (never both mechanisms on a site).
+Mutants for tests: WII_YOSHI_MUTANT=copy (taint not carried by integer operations), list (WII_YOSHI_HW_FUNCS
+ignored).
+"""
+import os
+import re
+import struct
+from pathlib import Path
+
+from decode import name_of
+
+CODEGEN2_WORDS = ("WII_SWHD_PS_BYVALUE", "WII_SWHD_GQR_STATIC", "WII_SWHD_JT_SWITCH")
+MUTANT = os.environ.get("WII_YOSHI_MUTANT", "")
+
+
+def active():
+    return os.environ.get("WII_CPU_MODEL", "") == "yoshi"
+
+
+def drop_codegen2_words():
+    """Run before swhd_wii.py reads its words: the default model's site rewrites stay off under this model."""
+    for word in CODEGEN2_WORDS:
+        if os.environ.pop(word, None) is not None:
+            print("yoshi: %s ignored (WII_CPU_MODEL=yoshi)" % word)
+
+
+def is_hardware(address):
+    """cpu.h's is_hardware: the masked hardware block 0x08000000-0x0fffffff (0xCC/0xCD registers, 0xC8 picture)."""
+    return (address & 0x38000000) == 0x08000000
+
+
+def is_hardware_upper(immediate):
+    return is_hardware((immediate & 0xFFFF) << 16)
+
+
+def sext16(v):
+    v &= 0xFFFF
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def rt(w):
+    return (w >> 21) & 31
+
+
+def ra(w):
+    return (w >> 16) & 31
+
+
+def rb(w):
+    return (w >> 11) & 31
+
+
+INT_LOADS = {"lwz", "lwzu", "lwzx", "lwzux", "lwbrx"}
+STORE_WORD = {"stw", "stwu", "stwx", "stwux"}
+INDEXED_MEMORY = {"lwzx", "lwzux", "lbzx", "lbzux", "lhzx", "lhzux", "lhax", "lhaux", "lwbrx", "lhbrx", "stwx",
+                  "stwux", "stbx", "stbux", "sthx", "sthux", "stwbrx", "sthbrx", "lfsx", "lfsux", "lfdx", "lfdux",
+                  "stfsx", "stfsux", "stfdx", "stfdux", "stfiwx", "psq_lx", "psq_stx", "psq_lux", "psq_stux",
+                  "dcbz", "dcbz_l", "lwarx", "stwcx.", "lswx", "stswx", "eciwx", "ecowx"}
+D_MEMORY_OPS = set(range(32, 62)) - {58, 59}  # lwz..psq_stu (56, 57, 60, 61 are psq_l(u) / psq_st(u))
+
+
+def memory_registers(w):
+    """The address registers of a load or store (None: not one). rA = 0 in a D-form or indexed form is the number 0."""
+    name = name_of(w)
+    if w >> 26 in D_MEMORY_OPS:
+        return (ra(w),)
+    if name in INDEXED_MEMORY:
+        return (ra(w), rb(w))
+    if name in ("lswi", "stswi"):
+        return (ra(w),)
+    return None
+
+
+class Image:
+    """The DOL: words by address (text and data), its text range, and the small-data bases (r13, r2)."""
+
+    def __init__(self, data):
+        off = struct.unpack(">18I", data[0:72])
+        addr = struct.unpack(">18I", data[72:144])
+        size = struct.unpack(">18I", data[144:216])
+        self.sections = [(addr[i], data[off[i]:off[i] + size[i]], i < 7) for i in range(18) if size[i]]
+        self.data_words = []
+        for a, body, text in self.sections:
+            if not text:
+                self.data_words += [(a + 4 * k, struct.unpack_from(">I", body, 4 * k)[0]) for k in range(len(body) // 4)]
+        self.text = {}
+        for a, body, text in self.sections:
+            if text:
+                for k in range(len(body) // 4):
+                    self.text[a + 4 * k] = struct.unpack_from(">I", body, 4 * k)[0]
+        self.sda = {13: self.base_register(13), 2: self.base_register(2)}
+
+    def base_register(self, n):
+        """lis rN, hi; ori/addi rN, rN, lo (the start-up code's small-data base), or None."""
+        for a in sorted(self.text):
+            w = self.text[a]
+            if w >> 26 == 15 and rt(w) == n and ra(w) == 0:
+                for k in (4, 8, 12):
+                    v = self.text.get(a + k)
+                    if v is None:
+                        break
+                    if v >> 26 == 24 and rt(v) == n and ra(v) == n:  # ori rN, rN, lo (rS at 21, rA at 16)
+                        return ((w & 0xFFFF) << 16 | (v & 0xFFFF)) & 0xFFFFFFFF
+                    if v >> 26 == 14 and rt(v) == n and ra(v) == n:
+                        return ((w & 0xFFFF) << 16) + sext16(v) & 0xFFFFFFFF
+        return None
+
+
+def absolute_addresses(image, words):
+    """(address, word, EA) for the D-form loads and stores in `words` whose address is a constant: rA from a lis /
+    addi / ori just before (in address order), or r13 / r2 (small data)."""
+    consts, out = {}, []
+    for a, w in words:
+        op = w >> 26
+        if op in D_MEMORY_OPS and op not in (56, 57, 60, 61):
+            base = ra(w)
+            value = consts.get(base, image.sda.get(base) if base in (2, 13) else None)
+            if value is not None:
+                out.append((a, w, (value + sext16(w)) & 0xFFFFFFFF))
+        # registers this instruction writes
+        if op == 15 and ra(w) == 0:
+            consts[rt(w)] = (w & 0xFFFF) << 16
+        elif op == 14 and rt(w) in consts and ra(w) == rt(w):
+            consts[rt(w)] = (consts[rt(w)] + sext16(w)) & 0xFFFFFFFF
+        elif op == 14 and ra(w) in consts:
+            consts[rt(w)] = (consts[ra(w)] + sext16(w)) & 0xFFFFFFFF
+        elif op == 24 and rt(w) in consts:  # ori rA, rS, imm
+            consts[ra(w)] = consts[rt(w)] | (w & 0xFFFF)
+        elif op in (18, 16) or (op == 19):
+            consts = {}  # a branch: what follows may be reached from elsewhere
+        else:
+            for r in written_registers(w):
+                consts.pop(r, None)
+    return out
+
+
+RA_WRITERS_31 = {"and", "andc", "or", "orc", "nor", "nand", "xor", "eqv", "slw", "srw", "sraw", "srawi", "cntlzw",
+                 "extsb", "extsh"}
+NO_GPR_31 = {"cmp", "cmpl", "tw", "mtcrf", "mtmsr", "mtspr", "mtsr", "mtsrin", "sync", "eieio", "isync", "dcbf", "dcbst",
+             "dcbi", "dcbt", "dcbtst", "dcbz", "icbi", "tlbie", "tlbsync", "mcrxr", "ecowx"}
+
+
+def written_registers(w):
+    """The general registers an instruction writes (for the constant tracking only; unknown: all)."""
+    op, name = w >> 26, name_of(w)
+    if name is None:
+        return range(32)
+    base = name.rstrip(".")
+    if op in (16, 17, 18, 19, 3, 10, 11) or op in (59, 63):
+        return ()
+    if op in (20, 21, 23, 24, 25, 26, 27, 28, 29):
+        return (ra(w),)
+    if op == 4:  # paired singles: only the update forms write a general register
+        return (ra(w),) if base in ("psq_lux", "psq_stux") else ()
+    if op == 31:
+        if base in RA_WRITERS_31:
+            return (ra(w),)
+        if base in NO_GPR_31 or base.startswith(("stf", "stfs", "stfd", "stfiw")):
+            return (ra(w),) if base.endswith("ux") else ()
+        if base.startswith("st") or base.startswith(("lf",)):
+            return (ra(w),) if base.endswith("ux") else ()
+        if base == "stwcx":
+            return ()
+        return (rt(w), ra(w)) if base.endswith("ux") else (rt(w),)
+    if base == "lmw":
+        return range(rt(w), 32)
+    if base.startswith(("st", "psq_st", "lf", "psq_l")):
+        return (ra(w),) if base.endswith("u") else ()
+    if base.startswith("l"):
+        return (rt(w), ra(w)) if base.endswith("u") else (rt(w),)
+    return (rt(w),)  # addi, addis, mulli, subfic, addic
+
+
+def propagates(w):
+    """An integer operation carries taint from its sources to what it writes: (sources, targets), or None. Per form
+    (emit.py's rule takes rT, rA and rB as both, which over-marks callers' argument registers)."""
+    op, name = w >> 26, name_of(w)
+    if not name:
+        return None
+    base = name.rstrip(".")
+    if op in (14, 15, 12, 13, 7, 8):  # addi, addis, addic(.), mulli, subfic: rT from rA (rA = 0: the number 0)
+        return ({ra(w)} if ra(w) or op not in (14, 15) else set()), (rt(w),)
+    if op in (24, 25, 26, 27, 28, 29, 21, 23):  # ori..andis., rlwinm, rlwnm: rA from rS (and rB)
+        return ({rt(w), rb(w)} if op == 23 else {rt(w)}), (ra(w),)
+    if op == 20:  # rlwimi: rA from rS and its old value
+        return {rt(w), ra(w)}, (ra(w),)
+    if op == 31:
+        if base in RA_WRITERS_31:
+            return {rt(w), rb(w)}, (ra(w),)
+        if base in ("add", "addc", "adde", "addze", "addme", "subf", "subfc", "subfe", "subfze", "subfme", "neg",
+                    "mullw", "mulhw", "mulhwu", "divw", "divwu", "addo", "subfo", "nego"):
+            return {ra(w), rb(w)}, (rt(w),)
+        if base in ("mr",):
+            return {rt(w)}, (ra(w),)
+    return None
+
+
+class Model:
+    def __init__(self, image, entries, listed=()):
+        self.image = image
+        self.entries = sorted(entries)
+        self.listed = set(listed) if MUTANT != "list" else set()
+        self.bodies = {}
+        ends = self.entries[1:] + [max(image.text) + 4 if image.text else 0]
+        for start, end in zip(self.entries, ends):
+            self.bodies[start] = [(a, image.text[a]) for a in range(start, end, 4) if a in image.text]
+        self.seeds = {a: set() for a in self.entries}
+        self.taint = {}
+        self.rules = {"data": set(), "stored": set(), "list": set(self.listed & set(self.entries)), "seeded": set()}
+        self.hw_globals_data = {a for a, w in image.data_words if is_hardware(w) and w >> 28 in (0x0, 0xC)}
+        self.hw_globals_stored = set()
+        self.solve()
+
+    def function_taint(self, start):
+        words = self.bodies[start]
+        tainted = set(self.seeds[start])
+        for _, w in words:
+            if name_of(w) in ("addis", "oris") and is_hardware_upper(w):
+                tainted.add(rt(w) if name_of(w) == "addis" else ra(w))
+        loads_global = {a for a, w, ea in self.absolute[start] if name_of(w) in INT_LOADS and ea in self.hw_globals}
+        for a, w in words:
+            if a in loads_global:
+                tainted.add(rt(w))
+        slots = set()
+        changed = True
+        while changed:
+            changed = False
+            for _, w in words:
+                name = name_of(w)
+                if name in STORE_WORD and ra(w) == 1 and rt(w) in tainted and not name.endswith("x"):
+                    if sext16(w) not in slots:
+                        slots.add(sext16(w))
+                        changed = True
+                if name in ("lwz", "lwzu") and ra(w) == 1 and sext16(w) in slots and rt(w) not in tainted:
+                    tainted.add(rt(w))
+                    changed = True
+                if MUTANT == "copy":
+                    continue
+                p = propagates(w)
+                if p and p[0] & tainted:
+                    for r in p[1]:
+                        if r not in tainted:
+                            tainted.add(r)
+                            changed = True
+        return tainted, bool(loads_global)
+
+    def solve(self):
+        self.absolute = {s: absolute_addresses(self.image, self.bodies[s]) for s in self.entries}
+        self.hw_globals = set(self.hw_globals_data)
+        entry_set = set(self.entries)
+        for _ in range(64):
+            before = (len(self.hw_globals), sum(len(v) for v in self.seeds.values()))
+            for start in self.entries:
+                tainted, loads = self.function_taint(start)
+                self.taint[start] = tainted
+                for a, w, ea in self.absolute[start]:
+                    if name_of(w) in STORE_WORD and rt(w) in tainted:
+                        self.hw_globals.add(ea)
+                        self.hw_globals_stored.add(ea)
+                passed = tainted & set(range(3, 11))
+                if passed:
+                    for a, w in self.bodies[start]:
+                        if w >> 26 == 18:  # bl / b (a tail jump passes its arguments too)
+                            disp = ((w & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
+                            target = (disp if w & 2 else a + disp) & 0xFFFFFFFF
+                            if target in entry_set and target != start and not passed <= self.seeds[target]:
+                                self.seeds[target] |= passed
+            if (len(self.hw_globals), sum(len(v) for v in self.seeds.values())) == before:
+                break
+        for start in self.entries:
+            _, loads = self.function_taint(start)
+            if loads:
+                ea_data = any(ea in self.hw_globals_data for _, w, ea in self.absolute[start] if name_of(w) in INT_LOADS)
+                self.rules["data" if ea_data else "stored"].add(start)
+            if self.seeds[start]:
+                self.rules["seeded"].add(start)
+        self.all_checked = self.rules["data"] | self.rules["stored"] | self.rules["list"]
+        self.function_of = {}
+        for start in self.entries:
+            for a, _ in self.bodies[start]:
+                self.function_of[a] = start
+
+    def checked(self, address):
+        """True when the access at `address` keeps the hardware test."""
+        w = self.image.text.get(address)
+        start = self.function_of.get(address)
+        if w is None or start is None:
+            return True
+        regs = memory_registers(w)
+        if regs is None:
+            return True
+        if start in self.all_checked or regs[0] == 0:
+            return True
+        return bool(set(regs) & self.taint[start])
+
+
+_LINE = re.compile(r"/\* ([0-9A-F]{8}): ([0-9A-F]{8}) \*/\s*$")
+_ACCESS = re.compile(r"\b(ld|st)(8|16|32|64)\(|\b(ldf|stf)(32|64)\(|\bpsq_(load|store)(_l)?\(")
+
+
+def _rename(m):
+    if m.group(1):
+        return "y%s%s(" % (m.group(1), m.group(2))
+    if m.group(3):
+        return "y%s%s(" % (m.group(3), m.group(4))
+    return "ypsq_%s%s(" % (m.group(5), m.group(6) or "")
+
+
+def transform(text, model, counts):
+    """One generated file: each line an instruction comment ends, whose instruction is a load or store the model
+    leaves unchecked, takes the unchecked accessors."""
+    out = []
+    for line in text.splitlines(keepends=True):
+        m = _LINE.search(line)
+        if m and _ACCESS.search(line):
+            a = int(m.group(1), 16)
+            if model.checked(a):
+                counts["checked"] += len(_ACCESS.findall(line))
+            else:
+                n = len(_ACCESS.findall(line))
+                line = _ACCESS.sub(_rename, line)
+                counts["unchecked"] += n
+        elif _ACCESS.search(line):
+            counts["checked_other"] += len(_ACCESS.findall(line))
+        out.append(line)
+    return "".join(out)
+
+
+def load_list(path):
+    if not path:
+        return set()
+    out = set()
+    for line in Path(path).read_text().splitlines():
+        line = line.split("#")[0].strip()
+        if line:
+            out.add(int(line.split()[0], 16))
+    return out
+
+
+TITLE_MARK = '__attribute__((visibility("default"))) const int wii_recomp_title_yoshi_mem = 1;'
+
+
+def apply(generated, dol_bytes, entries):
+    """After swhd_wii.py has written the title: the unchecked accessors where the model allows, the model's word in
+    swhd_funcs.h (yoshi_mem.h comes in through swhd_ppc.h) and the title's mark (the runtime's checks)."""
+    generated = Path(generated)
+    listed = load_list(os.environ.get("WII_YOSHI_HW_FUNCS", ""))
+    model = Model(Image(dol_bytes), entries, listed)
+    counts = {"checked": 0, "unchecked": 0, "checked_other": 0}
+    for path in sorted(generated.glob("swhd_code_*.c")) + [generated / "swhd_inline_leaves.h"]:
+        if path.exists():
+            path.write_text(transform(path.read_text(), model, counts))
+    funcs = generated / "swhd_funcs.h"
+    funcs.write_text("#define WII_CPU_MODEL_YOSHI 1\n" + funcs.read_text())
+    glue = sorted(generated.glob("swhd_glue_*.c"))[-1]
+    glue.write_text(glue.read_text() + TITLE_MARK + "\n")
+    lines = [
+        "yoshi: memory model on (WII_CPU_MODEL=yoshi): accesses unchecked %d, checked %d (+%d not tied to one load or "
+        "store)" % (counts["unchecked"], counts["checked"], counts["checked_other"]),
+        "yoshi: functions all-checked: data hardware globals %d, stored hardware globals %d, list %d (of %d listed); "
+        "callees given tainted arguments %d; hardware globals %d (data %d, stored %d); small data r13=%s r2=%s" % (
+            len(model.rules["data"]), len(model.rules["stored"]), len(model.rules["list"]), len(listed),
+            len(model.rules["seeded"]), len(model.hw_globals), len(model.hw_globals_data), len(model.hw_globals_stored),
+            "%08X" % model.image.sda[13] if model.image.sda[13] is not None else "?",
+            "%08X" % model.image.sda[2] if model.image.sda[2] is not None else "?"),
+    ]
+    if MUTANT:
+        lines.append("yoshi: MUTANT %s (a test build)" % MUTANT)
+    (generated / "yoshi_report.txt").write_text("\n".join(lines) + "\n" + "".join(
+        "all-checked %08X %s\n" % (a, rule) for rule in ("data", "stored", "list") for a in sorted(model.rules[rule])))
+    print("\n".join(lines))
+    return model, counts

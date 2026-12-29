@@ -38,6 +38,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
+# (kirbyyoshicpu) WII_CPU_MODEL=yoshi: the Yoshi port's memory model (yoshicpu.py). Before any other word is read.
+sys.path.insert(0, str(HERE))
+import yoshicpu  # noqa: E402
+if yoshicpu.active():
+    yoshicpu.drop_codegen2_words()
+
 
 def option(name, default=None):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
@@ -429,6 +435,8 @@ def main():
         wii_nativelib.collect(path.read_text())
     print(wii_nativelib.report(expected), end="")
     write_title(generated, swhd_out, r, bodies, kept)
+    if yoshicpu.active():  # (kirbyyoshicpu)
+        yoshicpu.apply(generated, data, r.sorted_entries)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

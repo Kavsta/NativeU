@@ -481,3 +481,9 @@ static inline __attribute__((always_inline)) void psq_load(Cpu* c, int fd, uint3
 static inline __attribute__((always_inline)) void psq_store(Cpu* c, int fs, uint32_t ea, int w, int i) {
     psq_store_l(c, c->f[fs], c->p[fs], ea, w, i);
 }
+
+/* (kirbyyoshicpu) WII_CPU_MODEL=yoshi: the unchecked accessors translate/yoshicpu.py writes (swhd_funcs.h defines the
+ * word before including this header). */
+#ifdef WII_CPU_MODEL_YOSHI
+#include "yoshi_mem.h"
+#endif

@@ -137,7 +137,38 @@ void guest_memory_reserve(void) {
   nx_wii_log("guest memory: window %p, MEM1 + MEM2 + locked cache mapped", (void *)guest_window);
 }
 
-void guest_memory_init(void) { guest_memory_reserve(); }
+// (kirbyyoshicpu) A title translated with WII_CPU_MODEL=yoshi skips the hardware test where the translation shows no
+// hardware: an access its rules missed must fault, not reach memory. Every byte of the window's hardware block
+// (0x08000000-0x0fffffff: the registers at 0xcc/0xcd and the picture memory at 0xc8) must be unmapped; the locked
+// cache (0x20000000, the game's 0xe0000000) and MEM1 / MEM2 stay ordinary memory, mapped by map_part.
+int guest_hardware_block_closed(void) {
+  if (!guest_window) return 0;
+  u64 at = (u64)(uintptr_t)(guest_window + 0x08000000u), end = at + 0x08000000u;
+  while (at < end) {
+    MemoryInfo info;
+    u32 page = 0;
+    if (R_FAILED(svcQueryMemory(&info, &page, at))) return 0;
+    if (info.type != MemType_Unmapped || (info.perm & (Perm_R | Perm_W))) return 0;
+    if (info.addr + info.size <= at) return 0;
+    at = info.addr + info.size;
+  }
+  return 1;
+}
+
+void guest_yoshi_check(void) {
+  if (!guest_yoshi_mem) return;
+  if (!guest_hardware_block_closed()) {
+    nx_wii_log("stop: this title was translated with WII_CPU_MODEL=yoshi (unchecked accesses), and the window's hardware "
+               "block 0x08000000-0x0fffffff is not unmapped: a missed hardware access would be plain memory");
+    exit(11);
+  }
+  nx_wii_log("yoshi: memory model on; the window's hardware block is unmapped (a missed hardware access crashes)");
+}
+
+void guest_memory_init(void) {
+  guest_memory_reserve();
+  guest_yoshi_check();
+}
 
 // GameCube mode's 32 MB at 0x7e000000 (guest_memory.c).
 void guest_memory_open_virtual(void) {

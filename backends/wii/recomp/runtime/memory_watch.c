@@ -41,6 +41,7 @@ static int watchable(uint32_t address, uint32_t bytes, uint32_t *first, uint32_t
 }
 
 int guest_flat;  // guest_memory.h
+int guest_yoshi_mem;  // guest_memory.h (kirbyyoshicpu)
 
 // At every quarter of the window that maps the page: one, or four in the flat window.
 static void protect(uint32_t first_page, uint32_t pages, int prot) {

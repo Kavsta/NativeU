@@ -72,10 +72,20 @@ void guest_memory_init(void) {
     fprintf(stderr, "stop: this title was translated for the flat memory window, which Windows doesn't have yet\n");
     exit(10);
   }
+  guest_yoshi_check();  // (kirbyyoshicpu) Windows has no check of the hardware block: a yoshi title stops.
   guest_memory_reserve();
   log_faults = getenv("WII_RECOMP_GUARD_LOG") != 0;
   watch_start(4096);
   AddVectoredExceptionHandler(1, on_fault);
+}
+
+int guest_hardware_block_closed(void) { return 0; }
+void guest_yoshi_check(void) {
+  if (guest_yoshi_mem) {
+    fprintf(stderr, "stop: this title was translated with WII_CPU_MODEL=yoshi, which needs the window's hardware block "
+            "checked unmapped (not done on Windows)\n");
+    exit(11);
+  }
 }
 
 void guest_memory_open_virtual(void) {
@@ -97,6 +107,11 @@ void guest_memory_report(void) {
 #define _DARWIN_C_SOURCE
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <stdio.h>
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <signal.h>
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -270,6 +285,7 @@ int guest_mmio_apply(uint32_t word, uint64_t registers[32], uintptr_t at) {
   }
   if (address != at && !(access.bytes == 8 && address + 4 == at)) return 0;
   uint32_t guest = (uint32_t)(address - (uint64_t)(uintptr_t)GUEST_BASE);
+  if (!guest_flat) guest |= 0xc0000000u;  // (kirbyyoshicpu) the masked window: the hardware as the game addresses it
   if (access.load) {
     uint64_t raw = guest_mmio_bytes_loaded(guest, access.bytes);
     if (access.sign) raw = (uint64_t)(access.bytes == 1 ? (int64_t)(int8_t)raw : access.bytes == 2 ? (int64_t)(int16_t)raw : (int64_t)(int32_t)raw);
@@ -282,6 +298,26 @@ int guest_mmio_apply(uint32_t word, uint64_t registers[32], uintptr_t at) {
   return 1;
 }
 
+// (kirbyyoshicpu) The yoshi verify log: each host instruction that reached the hardware unchecked, once, with the
+// title function it is in (dladdr: not meant for a signal handler, but this is a verify run, and the faulting thread
+// is guest code that holds no lock of the loader's). WII_YOSHI_HW_FUNCS takes the s_XXXXXXXX names it prints.
+enum { YOSHI_SEEN = 1024 };
+static uint64_t yoshi_seen[YOSHI_SEEN];
+static _Atomic unsigned yoshi_seen_count;
+static void yoshi_note(uint64_t pc, uintptr_t at) {
+  unsigned n = atomic_load(&yoshi_seen_count);
+  for (unsigned i = 0; i < n && i < YOSHI_SEEN; i++)
+    if (yoshi_seen[i] == pc) return;
+  unsigned slot = atomic_fetch_add(&yoshi_seen_count, 1);
+  if (slot < YOSHI_SEEN) yoshi_seen[slot] = pc;
+  Dl_info where;
+  const char *name = dladdr((void *)(uintptr_t)pc, &where) && where.dli_sname ? where.dli_sname : "?";
+  char line[200];
+  int k = snprintf(line, sizeof line, "yoshi-mmio %08x at %#llx in %s\n", (uint32_t)(at - (uintptr_t)GUEST_BASE) | 0xc0000000u,
+                   (unsigned long long)pc, name);
+  if (k > 0 && write(2, line, (size_t)k) < 0) {}
+}
+
 static int mmio_log = -1;
 static int do_mmio(ucontext_t *thread, uintptr_t at) {
   uint64_t *pc = program_counter(thread), registers[32];
@@ -290,6 +326,7 @@ static int do_mmio(ucontext_t *thread, uintptr_t at) {
   for (int n = 0; n < 32; n++) *register_slot(thread, n) = registers[n];
   *pc += 4;
   atomic_fetch_add_explicit(&mmio_faults, 1, memory_order_relaxed);
+  if (guest_yoshi_mem && !guest_flat) yoshi_note(*pc - 4, at);
   if (mmio_log < 0) mmio_log = getenv("WII_RECOMP_MMIO_LOG") != 0;
   if (mmio_log) {  // WII_RECOMP_MMIO_LOG: each access, so a hot one can be found and given a checked form.
     uint32_t guest = (uint32_t)(at - (uintptr_t)GUEST_BASE);
@@ -309,6 +346,7 @@ static unsigned reported;
 static struct sigaction before_segv, before_bus;
 static uintptr_t page_size;
 static int log_faults;
+static int yoshi_strict;  // WII_YOSHI_STRICT=1 (kirbyyoshicpu)
 
 static void write_hex(char *to, uint64_t value) {
   for (int i = 0; i < 16; i++) to[15 - i] = "0123456789abcdef"[(value >> (i * 4)) & 15];
@@ -367,6 +405,14 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
   }
   uint64_t physical = guest_flat ? (at - base) & (GUEST_QUARTER - 1) : at - base;
   if (watch_fault(physical)) return;
+  if (guest_yoshi_mem && !guest_flat && ((uint32_t)physical & 0x38000000u) == 0x08000000u) {
+    // (kirbyyoshicpu) an unchecked access the translation's rules missed: done here (verify), never a guard page
+#if defined(__aarch64__)
+    if (!yoshi_strict && do_mmio(context, at)) return;
+#endif
+    pass_on(signal, info, context);
+    return;
+  }
   if (guest_flat && at - base < GUEST_FLAT_WINDOW && ((uint32_t)physical & 0x38000000u) == 0x08000000u) {
 #if defined(__aarch64__)
     if (do_mmio(context, at)) return;
@@ -390,6 +436,56 @@ static void on_fault(int signal, siginfo_t *info, void *context) {
   if (slot < OPENED_KEPT) opened[slot] = (uint32_t)(at - base);
 }
 
+// (kirbyyoshicpu) Is every page of the window's hardware block closed (no read, no write)? The masked window only.
+#if defined(__APPLE__)
+int guest_hardware_block_closed(void) {
+  mach_vm_address_t at = (mach_vm_address_t)(uintptr_t)(GUEST_BASE + 0x08000000u);
+  const mach_vm_address_t end = at + 0x08000000u;
+  while (at < end) {
+    mach_vm_address_t region = at;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object))
+      return 1;  // Nothing mapped from here on.
+    if (region >= end) return 1;
+    if (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) return 0;
+    at = region + size;
+  }
+  return 1;
+}
+#elif defined(__linux__)
+int guest_hardware_block_closed(void) {
+  uintptr_t lo = (uintptr_t)(GUEST_BASE + 0x08000000u), hi = lo + 0x08000000u;
+  FILE *maps = fopen("/proc/self/maps", "r");
+  if (!maps) return 0;
+  char line[512];
+  int closed = 1;
+  while (fgets(line, sizeof line, maps)) {
+    unsigned long a, b;
+    char prot[5] = {0};
+    if (sscanf(line, "%lx-%lx %4s", &a, &b, prot) != 3) continue;
+    if (b > lo && a < hi && (prot[0] == 'r' || prot[1] == 'w')) closed = 0;
+  }
+  fclose(maps);
+  return closed;
+}
+#else
+int guest_hardware_block_closed(void) { return 0; }
+#endif
+
+void guest_yoshi_check(void) {
+  if (!guest_yoshi_mem) return;
+  if (guest_flat || !guest_hardware_block_closed()) {
+    fprintf(stderr, "stop: this title was translated with WII_CPU_MODEL=yoshi (unchecked accesses), and the window's "
+            "hardware block 0x08000000-0x0fffffff is %s: a missed hardware access would be plain memory\n",
+            guest_flat ? "the flat window's" : "not closed");
+    exit(11);
+  }
+  fprintf(stderr, "yoshi: the window's hardware block is closed (a missed hardware access faults)\n");
+}
+
 void guest_memory_init(void) {
 #if !defined(__aarch64__)
   if (guest_flat) {
@@ -399,6 +495,8 @@ void guest_memory_init(void) {
 #endif
   if (guest_flat) reserve_flat();
   else guest_memory_reserve();
+  guest_yoshi_check();
+  yoshi_strict = getenv("WII_YOSHI_STRICT") && !strcmp(getenv("WII_YOSHI_STRICT"), "1");
   page_size = (uintptr_t)sysconf(_SC_PAGESIZE);
   log_faults = getenv("WII_RECOMP_GUARD_LOG") != 0;
   watch_start((unsigned long)page_size);

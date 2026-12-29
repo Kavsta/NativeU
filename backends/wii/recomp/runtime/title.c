@@ -28,6 +28,7 @@ int title_counts_work;
 #define CHARGES_SYMBOL "wii_recomp_title_charges"  // In a library whose code counts its cycles (emit.py).
 #define DEFER_SYMBOL "wii_recomp_title_defers_interrupts"  // Interrupts wait for the next check (gx_fifo.c).
 #define FLAT_SYMBOL "wii_recomp_title_flat"  // In a library whose code uses the flat window (guest_memory.h).
+#define YOSHI_SYMBOL "wii_recomp_title_yoshi_mem"  // WII_CPU_MODEL=yoshi: unchecked accesses (guest_memory.h).
 
 uint64_t title_check(const uint8_t *data, unsigned long length) {
   uint64_t value = 0xcbf29ce484222325ull;
@@ -62,6 +63,8 @@ void title_load(const char *path) {
   title = open_library(path, &library);
   title_counts_work = dlsym(library, CHARGES_SYMBOL) != 0;
   guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
+  guest_yoshi_mem = dlsym(library, YOSHI_SYMBOL) != 0;
+  if (guest_yoshi_mem) fprintf(stderr, "yoshi: memory model on (unchecked accesses where the translation shows no hardware)\n");
   gx_fifo_defers_interrupts = dlsym(library, DEFER_SYMBOL) != 0;
   fprintf(stderr, "title %08x-%08x: %d native functions%s%s\n", title->title_high, title->title_low, title->function_count,
           title_counts_work ? ", which count their work" : "", guest_flat ? ", flat memory window" : "");
