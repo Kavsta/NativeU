@@ -48,6 +48,17 @@ shot: word off by default|return !(word && word[0] == '0' && word[1] == '\0');|r
 shot: prefix 0 turns off|word[0] == '0' && word[1] == '\0'|word[0] == '0'
 shot: name without frame|"shot-%llu.png", frame|"shot-%llu.png", frame / 10
 shot: user marker is idle|inline constexpr int kUserShot = -2;|inline constexpr int kUserShot = -1;
+int count not rounded|                long long k = llround(double(n) * factor);|                long long k = (long long)(double(n) * factor);
+int count may reach 0|                if (k < 1) k = 1;|                if (k < 0) k = 0;
+int count not clamped|                if (k > 0x7FFFFFFF) k = 0x7FFFFFFF;|                if (false) k = 0x7FFFFFFF;
+int negative count scaled|                if (n <= 0) return false;|                if (n == 0) return false;
+int row scaled as a float|            if (integer) {|            if (false) {
+rows: i suffix ignored|        if (*end == 'i') integer = true, ++end;|        if (*end == 'i') ++end;
+rows: junk after factor kept|        if (*end != ',' && *end != '\0') break;|        while (*end && *end != ',') ++end;
+rows: code addresses kept|        if (at >= 0x10000000ul && at <= 0xFFFFFFFCul|        if (at <= 0xFFFFFFFCul
+rows: unaligned kept|&& !(at & 3) && factor > 0|&& factor > 0
+rows: factor 8 kept|factor > 0 && factor < 8)|factor > 0 && factor <= 8)
+rows: cap ignored|    for (const char* p = e; p && *p && n < cap;) {|    for (const char* p = e; p && *p && n < cap + 1;) {
 gpu any MHz|        if (khz == (long long)s) return s;|        if (khz > 0) return uint32_t(khz);
 gpu whole MHz only|    const long long khz = llround(mhz * 1000.0);|    const long long khz = (long long)mhz * 1000;
 gpu trailing text ok|*end != '\0'|false

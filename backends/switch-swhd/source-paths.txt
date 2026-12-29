@@ -98,6 +98,7 @@
 100644 runtime/src/yexp/title_pmcs/routes/port.txt
 100644 runtime/src/yexp/title_yoshi/yexp_jprobe_switch.cpp
 100644 runtime/src/yexp/title_yoshi/yexp_level30_switch.cpp
+100644 runtime/src/yexp/title_yoshi/yexp_tprobe_switch.cpp
 100644 runtime/src/yexp/yexp_build_stamp.cpp
 100644 runtime/src/yexp/yexp_build_stamp.h
 100644 runtime/src/yexp/yexp_clock_switch.cpp

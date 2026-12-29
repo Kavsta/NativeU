@@ -179,6 +179,45 @@ int main() {
         CHECK(shot_name(nm, sizeof nm, 4711) == 13 && !strcmp(nm, "shot-4711.png"));
         CHECK(kUserShot < -1);  // never a second of YEXP_SHOT_AT_S, never the idle -1
     }
+    {  // (yexptongue) a step count: rounded, at least 1, put back; a count of 0 or less left alone
+        ScaledWord n{0x102B7228, 0.5f, "TNG_ints"};
+        n.integer = true;
+        uint32_t out = 0, mem = 0;
+        CHECK(!n.step(mem, true, &out));                       // not loaded
+        mem = 12;
+        CHECK(n.step(mem, true, &out) && out == 6);            // 30: halved
+        mem = out;
+        CHECK(!n.step(mem, true, &out));                       // ours, still in place
+        CHECK(n.step(mem, false, &out) && out == 12);          // back at 60
+        mem = out;
+        CHECK(!n.step(mem, false, &out));                      // the game's own at 60: nothing
+        mem = 7;
+        CHECK(n.step(mem, true, &out) && out == 4);            // 3.5 rounds away from zero
+        n.written = 0;
+        CHECK(!n.step(1, true, &out) && out == 1);              // 1 x 0.5 rounds back to 1: nothing to write
+        n.written = 0;
+        CHECK(!n.step(uint32_t(-5), true, &out));              // negative counts are not counts
+        ScaledWord d{0x102B7228, 2.0f, "x"};
+        d.integer = true;
+        CHECK(d.step(0x7FFFFFF0u, true, &out) && out == 0x7FFFFFFFu);  // clamped, never wraps negative
+        ScaledWord q{0x102B7228, 0.25f, "q"};
+        q.integer = true;
+        CHECK(q.step(1, true, &out) == false);                 // 0.25 -> at least 1 = unchanged: no write
+        CHECK(q.step(3, true, &out) && out == 1);              // 0.75 rounds to 1
+    }
+    {  // (yexptongue) parse_rows
+        ScaledWord r[4];
+        CHECK(parse_rows("102B724C:2,102B7228:0.5i", r, 4, "env") == 2);
+        CHECK(r[0].at == 0x102B724C && r[0].factor == 2.0f && !r[0].integer);
+        CHECK(r[1].at == 0x102B7228 && r[1].factor == 0.5f && r[1].integer);
+        CHECK(parse_rows("102B724C:2,zz", r, 4, "env") == 1);   // stops at the first malformed row
+        CHECK(parse_rows("102B724C:2x,102B7228:2", r, 4, "env") == 0);  // junk after a factor
+        CHECK(parse_rows("0FFFFFFC:2,102B7228:2", r, 4, "env") == 1 && r[0].at == 0x102B7228);  // code: dropped
+        CHECK(parse_rows("102B7229:2", r, 4, "env") == 0);      // unaligned
+        CHECK(parse_rows("102B7228:0,102B7228:8,102B7228:7.9", r, 4, "env") == 1 && r[0].factor == 7.9f);
+        CHECK(parse_rows("102B7228:1,102B722C:1,102B7230:1", r, 2, "env") == 2);  // cap
+        CHECK(parse_rows("", r, 4, "env") == 0 && parse_rows(nullptr, r, 4, "env") == 0);
+    }
     {  // YEXP_GPU_MHZ
         CHECK(gpu_step_khz("460.8") == 460800 && gpu_step_khz("384") == 384000 && gpu_step_khz("384.0") == 384000);
         CHECK(gpu_step_khz("307.2") == 307200 && gpu_step_khz("768") == 768000 && gpu_step_khz("76.8") == 76800);

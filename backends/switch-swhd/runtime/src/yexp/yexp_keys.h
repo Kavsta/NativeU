@@ -91,20 +91,32 @@ inline uint32_t word_write(const Word& w, uint32_t now, bool at30) {
 // per-frame velocity): at 30 fps it must be `factor` times the shipped value. The shipped value is learnt from the word
 // itself (the parameter file writes it when a level loads; it may load again while the game runs at 30), so no value
 // of one game version is built in. 0 (file not loaded) is left alone. Returns true and sets *out when it must be written.
+// (yexptongue) integer = true: the word is a signed step count (a state's length in frames, compared with a per-step
+// counter); at 30 fps it holds round(shipped x factor), at least 1 (a count of 0 or less is left alone).
 struct ScaledWord {
     uint32_t at;
     float factor;
     const char* what;
+    bool integer = false;
     uint32_t shipped = 0, written = 0;  // the game's own bits, and what was written over them
     bool step(uint32_t now, bool at30, uint32_t* out) {
         if (now == 0) return false;
         if (at30) {
             if (written && now == written) return false;  // ours, still in place
-            float f;
-            memcpy(&f, &now, 4);
-            f *= factor;
             uint32_t v;
-            memcpy(&v, &f, 4);
+            if (integer) {
+                const int32_t n = int32_t(now);
+                if (n <= 0) return false;
+                long long k = llround(double(n) * factor);
+                if (k < 1) k = 1;
+                if (k > 0x7FFFFFFF) k = 0x7FFFFFFF;
+                v = uint32_t(k);
+            } else {
+                float f;
+                memcpy(&f, &now, 4);
+                f *= factor;
+                memcpy(&v, &f, 4);
+            }
             shipped = now;
             written = v;
             *out = v;
@@ -119,6 +131,31 @@ struct ScaledWord {
         return false;
     }
 };
+
+// "<hex addr>:<factor>[i],..." (YEXP_JUMP30_ROWS, YEXP_TONGUE30_ROWS): rows of ScaledWord; a trailing 'i' marks a step
+// count (integer). Rows outside guest data (< 0x10000000), unaligned, or with a factor outside (0, 8) are dropped; parsing
+// stops at the first malformed row. Writes at most `cap` rows to `out`, returns how many.
+inline int parse_rows(const char* e, ScaledWord* out, int cap, const char* what) {
+    int n = 0;
+    for (const char* p = e; p && *p && n < cap;) {
+        char* end = nullptr;
+        const unsigned long at = strtoul(p, &end, 16);
+        if (end == p || *end != ':') break;
+        const char* f = end + 1;
+        const float factor = strtof(f, &end);
+        if (end == f) break;
+        bool integer = false;
+        if (*end == 'i') integer = true, ++end;
+        if (*end != ',' && *end != '\0') break;
+        if (at >= 0x10000000ul && at <= 0xFFFFFFFCul && !(at & 3) && factor > 0 && factor < 8) {
+            out[n] = ScaledWord{uint32_t(at), factor, what};
+            out[n].integer = integer;
+            ++n;
+        }
+        p = *end == ',' ? end + 1 : end;
+    }
+    return n;
+}
 
 // YEXP_GPU_MHZ: the official GPU steps of the Erista (Tegra X1) allowed here, in kHz, up to the docked 768.0.
 inline constexpr uint32_t kGpuStepsKhz[] = {76800, 153600, 230400, 307200, 384000, 460800, 537600, 614400, 691200, 768000};

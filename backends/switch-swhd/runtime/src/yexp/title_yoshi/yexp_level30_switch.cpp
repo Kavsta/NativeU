@@ -70,6 +70,8 @@ extern "C" void __wrap_f_02B38D54(Cpu* c) {
 
 namespace yexp {
 void jprobe_on_swap();  // yexp_jprobe_switch.cpp (YEXP_JUMP_PROBE=1, rig only)
+void tprobe_on_swap();  // yexp_tprobe_switch.cpp (YEXP_TONGUE_PROBE=1, rig only)
+void tprobe_file_open(const std::string& path);
 // (GX2SwapScanBuffers, the game's thread) Five numbers of the levels' code do not follow the frame mode. Three are the
 // literal 1/60 of a launch gimmick, used where the length of a step belongs; two are launch speeds from a parameter file
 // that is loaded with a level (0.4; 0.64 gives the height of the 60 mode). Addresses and values: our own
@@ -81,6 +83,15 @@ static constexpr keys::Word kWords[] = {
     {0x102B7138, 0x3ECCCCCD, 0x3F23D70A, "BLOW_START_GROUND_SPD_Y"},
     {0x102B7140, 0x3ECCCCCD, 0x3F23D70A, "BLOW_START_AIR_SPD_Y"},
 };
+
+// The tongue rows of YEXP_TONGUE30=1 (yexptongue; fitted on rig [tprobe] traces, see kTongue30 in the research log).
+static std::vector<keys::ScaledWord> kTongue30Rows() {
+    std::vector<keys::ScaledWord> v = {
+        {0x102B724C, 2.0f, "TNG_SEEK_X_SPD"},
+        {0x102B7254, 2.0f, "TNG_SEEK_Y_SPD"},
+    };
+    return v;
+}
 
 // YEXP_JUMP30=1 (yexp30fix): the player's jump parameters that the game counts per step and does not scale with the
 // mode (static reading of the jump code 0x028867D0 / 0x02886A8C: the gravity rates grow by *_GRAVRATE_ADD every step,
@@ -119,9 +130,49 @@ static std::vector<keys::ScaledWord>& jump_rows() {
     return rows;
 }
 
+// YEXP_TONGUE30=1 (yexptongue): the tongue's parameters that the game counts per step and does not scale with the mode
+// (yexp_tprobe_switch.cpp has the reading). YEXP_TONGUE30_ROWS=<hex addr>:<factor>[i],... replaces the list ('i' = a step
+// count, rounded, at least 1). Rows are logged with their values.
+static std::vector<keys::ScaledWord>& tongue_rows() {
+    static std::vector<keys::ScaledWord> rows = [] {
+        std::vector<keys::ScaledWord> v;
+        const char* on = getenv("YEXP_TONGUE30");
+        if (!on || *on != '1') return v;
+        if (const char* e = getenv("YEXP_TONGUE30_ROWS"); e && *e) {
+            keys::ScaledWord buf[32];
+            const int n = keys::parse_rows(e, buf, 32, "env row");
+            v.assign(buf, buf + n);
+        } else {
+            v = kTongue30Rows();
+        }
+        for (const auto& r : v) LOG("[yexp] tongue30 row %08X x%.3f%s (%s)", r.at, r.factor, r.integer ? " int" : "", r.what);
+        return v;
+    }();
+    return rows;
+}
+
+static void apply_rows(std::vector<keys::ScaledWord>& rows, bool at30, const char* tag) {
+    for (auto& r : rows) {
+        const uint32_t now = ld32(r.at);
+        uint32_t v = 0;
+        if (r.step(now, at30, &v)) {
+            st32(r.at, v);
+            if (r.integer) {
+                LOG("[yexp] %s: %08X %d -> %d (%s)", tag, r.at, int(int32_t(now)), int(int32_t(v)), r.what);
+            } else {
+                float a, b;
+                memcpy(&a, &now, 4);
+                memcpy(&b, &v, 4);
+                LOG("[yexp] %s: %08X %.5f -> %.5f (%s)", tag, r.at, a, b, r.what);
+            }
+        }
+    }
+}
+
 void level30_on_swap(Cpu* c) {
     start30();
     jprobe_on_swap();
+    tprobe_on_swap();
     if (g_file_seen.load(std::memory_order_relaxed)) {
         // YEXP_MODE_TOGGLE_SWAPS=<n>,...: the toggle as if its keys were held n swaps after the game first opened a file
         // whose path holds YEXP_MODE_TOGGLE_FILE (default stage/map008: level 1-1); rig tests only
@@ -190,21 +241,15 @@ void level30_on_swap(Cpu* c) {
     static uint64_t file_swaps = 0;
     if (g_file_seen.load(std::memory_order_relaxed)) file_swaps++;
     const bool rows_now = rows_after <= 0 || (long)file_swaps >= rows_after;
-    if (rows_now) for (auto& r : jump_rows()) {
-        const uint32_t now = ld32(r.at);
-        uint32_t v = 0;
-        if (r.step(now, at30, &v)) {
-            st32(r.at, v);
-            float a, b;
-            memcpy(&a, &now, 4);
-            memcpy(&b, &v, 4);
-            LOG("[yexp] jump30: %08X %.5f -> %.5f (%s)", r.at, a, b, r.what);
-        }
+    if (rows_now) {
+        apply_rows(jump_rows(), at30, "jump30");
+        apply_rows(tongue_rows(), at30, "tongue30");
     }
 }
 
 // every file the game opens (hle/fs.cpp open_file)
 void mode_file_open(const std::string& path) {
+    tprobe_file_open(path);
     static const char* const swaps = getenv("YEXP_MODE_TOGGLE_SWAPS");
     if (!swaps || !*swaps || g_file_seen.load(std::memory_order_relaxed)) return;
     static const char* const part = [] {
