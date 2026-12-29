@@ -365,6 +365,7 @@ int compile_all(const char* in, const char* out, const char* failuresPath) {
     printf("compile %s: %zu sources, %zu compiled, %zu failed -> %s; FMUL.FMZ %zu, pattern left as branch %zu\n", in,
            src.size(), ok, failed, out, mulzMatched, mulzMissed);
     return 0;
+}
 
 // (yexpshopt) convert: the glsl_to_deko output (what uamlib compiles) of the listed sources (all when none), as
 // <dir>/<hash>.vert / .frag, for compiling them with another uam build (shader arms, tools/swhdbase/shader_cost.py)
