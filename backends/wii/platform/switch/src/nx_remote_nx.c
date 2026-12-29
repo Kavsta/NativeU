@@ -385,8 +385,13 @@ static int start_thread(Thread *thread, ThreadFunc entry, uint8_t *stack, size_t
 }
 
 // The old way out returns to the loader, which unmaps this program: none of our threads may still run it.
+void io_worker_stop(void);   // recomp/runtime/io_worker.c, tex_worker.c: any thread; each returns once its worker is gone.
+void tex_worker_stop(void);
+
 static void stop_threads(void) {
   atomic_store(&threads_stop, 1);
+  io_worker_stop();
+  tex_worker_stop();
   Handle self = threadGetCurHandle();
   Thread *each[3] = {&exit_thread, &guard_thread, &debug_thread};
   int *on[3] = {&exit_thread_on, &guard_on, &debug_on};

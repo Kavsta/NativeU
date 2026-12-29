@@ -355,6 +355,10 @@ void io_worker_stop(void) {
   atomic_flag_clear_explicit(&held_by_one, memory_order_release);
 }
 
+extern void (*interrupts_io_poll)(void);  // interrupts.c
+extern int (*interrupts_io_busy)(void);
+extern void (*dvd_settle)(void);          // devices.c
+
 // The hooks are in place from the start; the words are read at the first request after a poll,
 // when the platform has set them.
 __attribute__((constructor)) static void place_hooks(void) {
@@ -362,4 +366,7 @@ __attribute__((constructor)) static void place_hooks(void) {
   di_read_later = di_later;
   di_read_settle = di_settle;
   drive_eject_hook = before_eject;
+  interrupts_io_poll = io_worker_poll;
+  interrupts_io_busy = io_worker_busy;
+  dvd_settle = io_worker_settle;
 }

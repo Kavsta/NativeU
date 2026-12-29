@@ -295,8 +295,8 @@ DecodedTexture gx_decode_texture(int map, TextureMemo *memo) {
     pixels_size = pixel_count * RGBA_BYTES;
     pixels = realloc(pixels, pixels_size);
   }
-  // Every format that has any bytes (image_bytes) writes every pixel.
-  if (!fast_wanted()) memset(pixels, 0, pixel_count * RGBA_BYTES);
+  // Every format that has any bytes (image_bytes) writes every pixel; one that has none leaves them 0.
+  if (!fast_wanted() || !image_bytes(format, 8, 8)) memset(pixels, 0, pixel_count * RGBA_BYTES);
   uint8_t *out = pixels;
   for (uint32_t level = 0; level < levels; level++) {
     uint32_t level_width = level_size(width, level), level_height = level_size(height, level);

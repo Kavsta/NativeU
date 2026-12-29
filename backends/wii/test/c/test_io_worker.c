@@ -27,6 +27,10 @@ int irq_pending(void) { return line_up; }
 int ios_find_device(const char *path) { return strcmp(path, "/dev/di") ? -1 : 0; }
 const char *ios_device_name(int device) { return "/dev/di"; }
 int ios_device_request(int device, uint32_t command, uint32_t request) { return dvd_request(command, request); }
+// interrupts.c's and devices.c's, which this test stands in for: io_worker.c places its functions in them.
+void (*interrupts_io_poll)(void);
+int (*interrupts_io_busy)(void);
+void (*dvd_settle)(void);
 void ios_device_closed(int device) { io_worker_settle(); }
 int files_open(const char *path, uint32_t mode) { return FS_ENOENT; }
 void files_close(int id) {}

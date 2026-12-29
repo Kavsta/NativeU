@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include "console.h"
+#include "io_worker.h"
+#include "tex_worker.h"
 #include "drive.h"
 #include "dsp_record.h"
 #include "gaps.h"
@@ -169,6 +171,8 @@ void console_power_off(const char *how) {
   gap_flush();
   dsp_record_end();
   net_stop_local_server();
+  io_worker_stop();  // The workers end before the process does (io_worker.c, tex_worker.c).
+  tex_worker_stop();
   wii_nl_report();
 #ifdef GX_WITH_VULKAN
   gx_vulkan_save_cache();

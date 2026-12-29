@@ -94,7 +94,7 @@ class ShaderFallback(unittest.TestCase):
             self.assertEqual(len(sources), 60)
             for source in sources:
                 source.write_text(prefix + source.read_text())
-                checked = subprocess.run([shutil.which("glslangValidator"), "-G", str(source)], capture_output=True, text=True)
+                checked = subprocess.run([shutil.which("glslangValidator"), "-G", str(source)], capture_output=True, text=True, cwd=folder)
                 self.assertEqual(checked.returncode, 0, checked.stdout + source.read_text())
 
     def test_mutants_are_caught(self):
@@ -176,7 +176,7 @@ class ShaderFallback(unittest.TestCase):
                 for index, text in enumerate(texts):
                     source = folder / f"{index}.frag"
                     source.write_text(prefix + text)
-                    checked = subprocess.run([validator, "-G", str(source)], capture_output=True, text=True)
+                    checked = subprocess.run([validator, "-G", str(source)], capture_output=True, text=True, cwd=folder)
                     self.assertEqual(checked.returncode, 0, checked.stdout)
 
 

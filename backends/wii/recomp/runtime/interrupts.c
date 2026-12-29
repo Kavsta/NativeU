@@ -151,6 +151,10 @@ void interrupts_describe(void) {
   fprintf(stderr, "state: %llu checks, %llu with interrupts off, %llu interrupts taken\n", interrupt_polls, interrupt_polls_masked, interrupts_taken);
 }
 
+// io_worker.c places these (a program built without it has no worker): its poll, and whether a read is out.
+void (*interrupts_io_poll)(void);
+int (*interrupts_io_busy)(void);
+
 void poll_interrupts(void) {
   interrupt_polls++;
   if (title_counts_work) atomic_fetch_add_explicit(&work_cycles, (uint64_t)(slice_length - interrupt_budget), memory_order_relaxed);
@@ -163,6 +167,7 @@ void poll_interrupts(void) {
   vi_update(now);  // Display interrupts and retraces, as the beam passes them.
   net_update(now);
   if (title->virtual_bluetooth) bluetooth_update(now);
+  if (interrupts_io_poll) interrupts_io_poll();  // A disc read a worker finished becomes its reply or interrupt here (io_worker.c).
   ipc_update();
   graphics_update();
   audio_update(now);
@@ -212,7 +217,7 @@ void idle_wait(void) {
   wait = sooner(wait, now, graphics_next_due());
   wait = sooner(wait, now, audio_next_due());
   wait = sooner(wait, now, dsp_next_due());
-  if (graphics_busy() || net_waiting()) wait = sooner(wait, now, now + BUSY_SLEEP_TICKS);  // A signal may come at any time.
+  if (graphics_busy() || net_waiting() || (interrupts_io_busy && interrupts_io_busy())) wait = sooner(wait, now, now + BUSY_SLEEP_TICKS);  // A signal may come at any time.
   // An interrupt is taken ahead of the timer, and most sleeps end by raising one, so
   // sleeping past a timer that's due could put it off for good.
   int timer_due = decrementer_armed && decrementer_deadline <= now;
