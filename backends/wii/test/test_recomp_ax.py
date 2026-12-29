@@ -22,10 +22,12 @@ class AxPrograms(unittest.TestCase):
                         "-o", str(program)], check=True, capture_output=True, text=True)
         return program
 
-    def run_program(self, program, *arguments, worker=False, timeout=60):
-        env = {k: v for k, v in os.environ.items() if k != "WII_RECOMP_MIX_WORKER"}
+    def run_program(self, program, *arguments, worker=False, timeout=60, stop_after=None):
+        env = {k: v for k, v in os.environ.items() if k not in ("WII_RECOMP_MIX_WORKER", "TEST_AX_STOP_AFTER")}
         if worker:
             env["WII_RECOMP_MIX_WORKER"] = "1"
+        if stop_after:
+            env["TEST_AX_STOP_AFTER"] = str(stop_after)
         result = subprocess.run([str(program), *arguments], capture_output=True, text=True, timeout=timeout, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
@@ -47,6 +49,20 @@ class AxPrograms(unittest.TestCase):
         lines = [re.search(r"random: .*", out).group(0) for out in outs]
         self.assertEqual(lines[0], lines[1])
         self.assertIn("gaps 0", lines[0])
+        self.assertEqual(re.search(r"worker lists (\d+)", outs[1]).group(1), str(150 * 3))
+
+    def test_the_exit_stops_the_worker_after_its_list(self):
+        """ax_worker_stop (the exit paths): the list in flight is finished, the thread joined, later lists run on the
+        caller; the same bytes as the worker off."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = self.build(folder)
+            plain = self.run_program(program, "random", "60").stdout
+            stopped = self.run_program(program, "random", "60", worker=True, stop_after=50).stdout
+            again = self.run_program(program, "random", "60", worker=False, stop_after=5).stdout  # No worker: nothing to stop.
+        line = lambda out: re.search(r"random: .*", out).group(0)
+        self.assertEqual(line(plain), line(stopped))
+        self.assertEqual(line(plain), line(again))
+        self.assertEqual(re.search(r"worker lists (\d+)", stopped).group(1), "50")  # Its 50th was its last.
 
     @unittest.skipUnless(sys.platform == "darwin" or sys.platform.startswith("linux"), "TSan on macOS or Linux")
     def test_the_mix_worker_under_thread_sanitizer(self):

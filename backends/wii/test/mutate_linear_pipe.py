@@ -30,6 +30,9 @@ NAMED = [
     ("gx_fifo.c", "  if (gx_linear_active) {\n    linear_store(value, bytes);\n    return;\n  }", "", "slow store ignores linear"),
     ("gx_fifo.c", "  gx_linear_settle(1);\n  burst_used = 0;", "  burst_used = 0;", "WPAR without leaving"),
     ("gx_fifo.c", "  if (end > shown + lin.block) end = shown + lin.block;", "", "no block limit"),
+    ("gx_fifo.c", "    linear_mirror_take(linear_shown_end());\n", "", "register read without the FIFO's memory"),
+    ("gx_fifo.c", "void graphics_update(void) {\n  graphics_show_commands();", "void graphics_update(void) {", "interrupt check shows nothing"),
+    ("gx_fifo.c", "  uint64_t shown = gx_linear_active ? linear_shown_end() : ring_head;", "  uint64_t shown = gx_linear_active ? atomic_load_explicit(&ring_written, memory_order_relaxed) : ring_head;", "linear shows nothing at ring_show"),
     ("cpu.h", ">= (uintptr_t)n)", ">= (uintptr_t)n - 1)", "window room off by one"),
     ("cpu.h", "    gx_pipe.lin_at = at + n;", "    gx_pipe.lin_at = at + 4;", "window step fixed"),
 ]
@@ -101,7 +104,9 @@ def digests(program, env):
             return None
         out.append(re.search(r"(pipe|recorded): .*", result.stdout).group(0))
         # The fast path's burst count is the registers' bookkeeping: linear must count the same bursts.
-        out.append(re.search(r"bursts \d+ fast \d+", result.stdout).group(0))
+        bursts = re.search(r"bursts \d+ fast \d+", result.stdout)
+        if bursts:
+            out.append(bursts.group(0))
         entries, leaves = map(int, re.search(r"linear: entries (\d+) leaves (\d+)", result.stdout).groups())
         if linear and (entries == 0 or entries != leaves):
             return None

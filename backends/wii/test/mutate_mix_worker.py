@@ -19,7 +19,8 @@ FLAGS = ["-w", "-O1", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-
 SWAPS = [(" == ", " != "), (" != ", " == "), (" && ", " || "), (" || ", " && "), ("!", ""), ("= 1;", "= 0;"),
          ("= 0;", "= 1;"), ("(0)", "(1)"), ("(1)", "(0)"), (" < ", " <= ")]
 NAMED = [
-    ("    run_list_now();\n    atomic_fetch_add", "    atomic_store_explicit(&worker.running, 0, memory_order_release);\n    run_list_now();\n    atomic_fetch_add",
+    ("    run_list_now();\n    gx_zone_leave(zone);\n    atomic_fetch_add",
+     "    atomic_store_explicit(&worker.running, 0, memory_order_release);\n    run_list_now();\n    gx_zone_leave(zone);\n    atomic_fetch_add",
      "completion raised early"),
     ("  mix_collect_now(1);  // The real program", "  // (taken out)", "mail while mixing not waited"),
     ("  mail_state = WAIT_NEXT_TASK;\n}\nstatic void ax_collect", "}\nstatic void ax_collect", "state not moved on"),

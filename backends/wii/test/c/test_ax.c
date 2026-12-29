@@ -51,6 +51,11 @@ static void run_list(const uint16_t *list, int words) {
   sent_count = 0;
   ax_program.mail(0xbabe0000u | (uint32_t)words);
   ax_program.mail(LIST);
+  // TEST_AX_STOP_AFTER=<n>: the exit path's ax_worker_stop right after the n-th list is handed over: it finishes
+  // that list, and the later ones run on this thread, the same bytes.
+  static int stop_after = -1, lists_sent;
+  if (stop_after < 0) stop_after = getenv("TEST_AX_STOP_AFTER") ? atoi(getenv("TEST_AX_STOP_AFTER")) : 0;
+  if (stop_after && ++lists_sent == stop_after) ax_worker_stop();
   // WII_RECOMP_MIX_WORKER=1: the list runs on the worker; its yield comes once it's done (as the game's next
   // mailbox read or update check collects it).
   while (ax_program.busy && ax_program.busy()) ax_program.collect();
@@ -380,6 +385,9 @@ int main(int count, char **arguments) {
     random_frames(OLDEST, 0xfa450138u, frames, &hash);
     if (gaps) printf("last gap %s\n", last_gap);
     printf("random: %d frames a layout, gaps %d, hash %016llx\n", frames, gaps, (unsigned long long)hash);
+    uint64_t lists, waits;
+    ax_worker_report(&lists, &waits);
+    printf("worker lists %llu\n", (unsigned long long)lists);
     return finish();
   }
   test_unmixed_depop_cleared();

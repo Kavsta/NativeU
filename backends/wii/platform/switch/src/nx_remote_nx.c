@@ -28,6 +28,7 @@
 #include <switch.h>
 
 #include "../../../recomp/runtime/drive.h"
+#include "../../../recomp/runtime/dsp.h"
 #include "nx_census.h"
 #include "nx_remote.h"
 #include "nx_dev.h"
@@ -380,6 +381,7 @@ static int start_thread(Thread *thread, ThreadFunc entry, uint8_t *stack, size_t
 // The old way out returns to the loader, which unmaps this program: none of our threads may still run it.
 static void stop_threads(void) {
   atomic_store(&threads_stop, 1);
+  ax_worker_stop();  // The AX mix worker (NX_WII_MIX_WORKER) too: joined, a list in flight finished first.
   Handle self = threadGetCurHandle();
   Thread *each[3] = {&exit_thread, &guard_thread, &debug_thread};
   int *on[3] = {&exit_thread_on, &guard_on, &debug_on};

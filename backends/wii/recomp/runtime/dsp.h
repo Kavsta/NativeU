@@ -44,7 +44,13 @@ typedef struct {
   // `busy` says it is still running, so the game's idle wait comes back soon.
   void (*collect)(void);
   int (*busy)(void);
+  void (*stop)(void);  // Optional: the DSP leaves this program (reset or swap): its running work finishes first.
 } DspProgram;
+
+// ax.c's mix worker (WII_RECOMP_MIX_WORKER=1) ended and joined, a list in flight finished first: the exit paths.
+void ax_worker_stop(void);
+// Work of the program running elsewhere finished and answered (the audio DMA's frame boundary, audio.c).
+void dsp_finish_work(void);
 
 void dsp_start(void);
 void dsp_update(uint64_t now);

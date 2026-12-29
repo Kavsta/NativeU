@@ -29,7 +29,7 @@ class RareRequests(unittest.TestCase):
         return result
 
     def test_replies_crypto_usb_and_cover_status(self):
-        self.build_and_run([HERE / "c/test_ios_rare.c"] + [RUNTIME / name for name in ("ios.c", "usb.c", "crypto.c", "dvd.c", "gaps.c")])
+        self.build_and_run([HERE / "c/test_ios_rare.c"] + [RUNTIME / name for name in ("ios.c", "usb.c", "crypto.c", "dvd.c", "gaps.c", "gx_zones.c")])
 
     def test_power_and_reset_controller(self):
         self.build_and_run([HERE / "c/test_stm.c", RUNTIME / "stm.c"])

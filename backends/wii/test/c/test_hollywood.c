@@ -2,6 +2,7 @@
 #include "../../recomp/runtime/ios.c"
 #include "../../recomp/runtime/stm.c"
 #include "../../recomp/runtime/dvd.c"
+#include "../../recomp/runtime/gx_zones.c"  // dvd.c times its reads in a zone.
 #include "../harness.h"
 #include <string.h>
 
