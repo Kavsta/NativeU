@@ -25,12 +25,15 @@ NAMED = [
     ("  mix_collect_now(1);  // The real program", "  // (taken out)", "mail while mixing not waited"),
     ("  mail_state = WAIT_NEXT_TASK;\n}\nstatic void ax_collect", "}\nstatic void ax_collect", "state not moved on"),
     ("      worker.job = 1;\n", "", "job never handed"),
+    ("    pthread_join(worker.thread, 0);", "", "stop doesn't join"),
+    ("    worker.wanted = 0;  // Later lists", "    // Later lists", "stop leaves lists to a gone worker"),
+    ("    worker.stop = 1;\n", "", "stop never asked"),
 ]
 
 
 def mutants(text):
     a = text.index("enum { WAIT_LIST_SIZE, WAIT_LIST_ADDRESS, WAIT_NEXT_TASK, MIXING };")
-    b = text.index("void ax_worker_report")
+    b = text.index("void ax_worker_report")  # ax_worker_stop is inside this range too.
     c = text.index("  case WAIT_LIST_ADDRESS: {")
     d = text.index("    run_list_now();\n    gx_zone_leave(zone);")
     ranges = [(text.count("\n", 0, a) + 1, text.count("\n", 0, b) + 1), (text.count("\n", 0, c) + 1, text.count("\n", 0, d) + 1)]
@@ -60,11 +63,17 @@ def outcome(text, folder):
         return None
     env = dict(os.environ, WII_RECOMP_MIX_WORKER="1")
     out = []
-    for arguments in ([], ["random", "60"]):
-        run = subprocess.run([str(program), *arguments], capture_output=True, text=True, timeout=60, env=env)
+    for arguments, extra in (([], {}), (["random", "60"], {}), (["random", "60"], {"TEST_AX_STOP_AFTER": "50"}),
+                             (["random", "60"], {"TEST_AX_NO_COLLECT": "1"}), (["random", "60"], {"WII_RECOMP_MIX_WORKER": "0"})):
+        try:
+            run = subprocess.run([str(program), *arguments], capture_output=True, text=True, timeout=60, env=dict(env, **extra))
+        except subprocess.TimeoutExpired:
+            return None
         if run.returncode or not run.stdout.endswith("ok\n"):
             return None
         out.append(re.search(r"random: .*", run.stdout).group(0) if arguments else "checks")
+        if "TEST_AX_STOP_AFTER" in extra:  # ax_worker_stop: the 50th list was the worker's last.
+            out.append(re.search(r"worker lists \d+", run.stdout).group(0))
     return out
 
 

@@ -23,8 +23,8 @@ SWAPS = [(" < ", " <= "), (" <= ", " < "), (" > ", " >= "), (" >= ", " > "), (" 
 # register update, no memory fill by either thread, a part burst not moved back.
 NAMED = [
     ("gx_fifo.c", "  ring_show();\n  linear_set_registers();", "  linear_set_registers();", "settle without showing"),
-    ("gx_fifo.c", "  linear_set_registers();\n  if (!leave) return;", "  if (!leave) return;", "settle without registers"),
-    ("gx_fifo.c", "  if (shown > done) linear_mirror_copy(done, shown);", "", "leave without filling memory"),
+    ("gx_fifo.c", "  linear_set_registers();\n  if (!leave) {", "  if (!leave) {", "settle without registers"),
+    ("gx_fifo.c", "  linear_mirror_take(shown);  // The commands thread stops", "  // linear_mirror_take(shown);  // The commands thread stops", "leave without filling memory"),
     ("gx_fifo.c", "      linear_mirror_copy(done, written);", "", "commands thread doesn't fill memory"),
     ("gx_fifo.c", "  burst_used = part;", "  burst_used = 0;", "part burst dropped"),
     ("gx_fifo.c", "  if (gx_linear_active) {\n    linear_store(value, bytes);\n    return;\n  }", "", "slow store ignores linear"),

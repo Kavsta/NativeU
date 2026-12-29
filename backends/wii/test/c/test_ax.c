@@ -58,6 +58,10 @@ static void run_list(const uint16_t *list, int words) {
   if (stop_after && ++lists_sent == stop_after) ax_worker_stop();
   // WII_RECOMP_MIX_WORKER=1: the list runs on the worker; its yield comes once it's done (as the game's next
   // mailbox read or update check collects it).
+  // TEST_AX_NO_COLLECT=1: the game's next mail comes at once, with nothing collected (ax_mail waits itself).
+  static int no_collect = -1;
+  if (no_collect < 0) no_collect = getenv("TEST_AX_NO_COLLECT") != 0;
+  if (no_collect) return;
   while (ax_program.busy && ax_program.busy()) ax_program.collect();
 }
 

@@ -51,6 +51,17 @@ class AxPrograms(unittest.TestCase):
         self.assertIn("gaps 0", lines[0])
         self.assertEqual(re.search(r"worker lists (\d+)", outs[1]).group(1), str(150 * 3))
 
+    def test_the_next_mail_waits_for_the_worker(self):
+        """A mail written while the worker still mixes (no mailbox read between) waits for it: the same bytes."""
+        with tempfile.TemporaryDirectory() as folder:
+            program = self.build(folder)
+            plain = self.run_program(program, "random", "60").stdout
+            env = dict(os.environ, TEST_AX_NO_COLLECT="1", WII_RECOMP_MIX_WORKER="1")
+            rushed = subprocess.run([str(program), "random", "60"], capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(rushed.returncode, 0, rushed.stdout + rushed.stderr)
+        line = lambda out: re.search(r"random: .*", out).group(0)
+        self.assertEqual(line(plain), line(rushed.stdout))
+
     def test_the_exit_stops_the_worker_after_its_list(self):
         """ax_worker_stop (the exit paths): the list in flight is finished, the thread joined, later lists run on the
         caller; the same bytes as the worker off."""
