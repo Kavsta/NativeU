@@ -124,6 +124,7 @@ volatile unsigned char wii_nl_count = 1;
 static unsigned long hits[64], falls[64];
 static int gx_kind;  /* a gx_* row is under test */
 static int mem_kind;  /* a c_* row is */
+static int places;    /* a c_* row or the delay: the memory beside the arena counts too, its closed pages open */
 int wii_nl_on(int row) { return wii_nl_state[row] == 1; }
 void wii_nl_hit(int row) { hits[row]++; }
 void wii_nl_fallback(int row) { falls[row]++; }
@@ -456,12 +457,18 @@ static void prep_mem(Cpu* c, const char* row) {
     }
     if ((a >> 28) == 0xE || (two && (c->r[4] >> 28) == 0xE)) outside = strcmp(row, "c_strncmp") || c->r[5];
 }
-static int over_state;
+static int over_state, dl_tables;
 static uint32_t dl_line(uint32_t n) {  /* a line or a buffer of the delay: now and then where a body must not go */
     uint32_t a = take(4 * n);
     for (uint32_t i = 0; i < n; i++) w32(a + 4 * i, ri());
     switch (rnd() % 300) {
     case 0: return 0xCC008000u;
+    case 9: case 10: case 11: case 12: {  /* against a memory's end: touching it, or a word or more past it */
+        uint32_t past = rnd() & 1 ? 0 : 1 + (uint32_t)rnd() % n, end = rnd() & 1 ? 0x81800000u : 0x94000000u;
+        a = end - 4 * (n - past);
+        for (uint32_t i = 0; i < n - past; i++) w32(a + 4 * i, ri());
+        return a; }
+    case 13: case 14: if (dl_tables) return BUFS + 4 * (uint32_t)(rnd() % 9);  /* over the pointer tables, which are read once */
     case 1: over_state = 1; return ST + 0x4Cu;                             /* over the state's last word */
     case 2: return STACK - 0x40u - 4 * (uint32_t)(rnd() % 3);              /* over the registers the game's code keeps */
     case 3: case 4: case 5: case 6: case 7: case 8: return LINES + 4 * (uint32_t)(rnd() % ((heap - LINES) / 4 - n + 1));  /* overlapping */
@@ -473,11 +480,12 @@ static void prep_delay(Cpu* c) {
     heap = LINES;
     for (uint32_t i = 0; i < 0x50; i += 4) w32(ST + i, rnd() % 4 ? (uint32_t)rnd() % 129 : (uint32_t)rnd());
     uint32_t len = 1 + (uint32_t)rnd() % 200, tabs = BUFS;
-    over_state = 0;
+    over_state = dl_tables = 0;
     outside = rnd() % 60 == 0;  /* an index past the line: not what the body checked */
     w32(ST + 0x10, len); w32(ST + 0x0C, outside ? len + (uint32_t)rnd() % 3 : (uint32_t)rnd() % len);
     for (int k = 0; k < 3; k++) w32(ST + 0x1C + 4 * k, ri());
     for (int t = 0; t < 3; t++) for (int k = 0; k < 3; k++) w32(tabs + 12 * t + 4 * k, dl_line(96));
+    dl_tables = 1;  /* made: a line may lie over them */
     for (int k = 0; k < 3; k++) w32(ST + 4 * k, dl_line(len));
     w32(ST + 0x34, rnd() % 16 == 0 ? (uint32_t)rnd() | 1 : 0);
     if (rdl32(ST + 0x34)) outside = 0;
@@ -576,7 +584,7 @@ static void on_fault(int sig, siginfo_t* si, void* uc) {
     (void)uc;
     char m[200];
     long off = (long)((uint8_t*)si->si_addr - (uint8_t*)GUEST_BASE);
-    if (mem_kind && cur_side != 2 && off >= 0 && off < 0x40000000 && open_page((uint32_t)off)) return;
+    if (places && cur_side != 2 && off >= 0 && off < 0x40000000 && open_page((uint32_t)off)) return;
     int n = snprintf(m, sizeof m, "FAIL %s round %d: %s touched memory outside the arena (signal %d, window offset 0x%lx)\n",
                      cur_row, cur_round, cur_side == 2 ? "the test's setup" : cur_side ? "the row" : "the game's translation", sig, off);
     write(1, m, (size_t)n);
@@ -592,7 +600,7 @@ static int compare_places(const char* row, int round, int by_body) {
         }
         if (by_body && opened[i] && CLOSED[i] != HELD) { printf("FAIL %s round %d: the body went past a memory's end (%08X)\n", row, round, CLOSED[i]); return 1; }
     }
-    if (by_body && (outside || hw_n || hw_game_n)) { printf("FAIL %s round %d: the body took a range that is not all memory, or over its bound\n", row, round); return 1; }
+    if (by_body && (outside || hw_n || hw_game_n)) { printf("FAIL %s round %d: the body took a range that is not all memory, an index past its line, or more than its bound\n", row, round); return 1; }
     for (int i = 0; i < NZONES; i++)
         if (memcmp(zone_game[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes)) { printf("FAIL %s round %d: memory differs from %08X on\n", row, round, ZONES[i].at); return 1; }
     return 0;
@@ -666,6 +674,7 @@ int main(int argc, char** argv) {
         unsigned long native = 0, pipe = 0;
         gx_kind = T[t].kind == 10;
         mem_kind = hw_values = T[t].kind == 20;
+        places = T[t].kind >= 20;
         cur_asize = gx_kind ? GX_ASIZE : mem_kind ? MEM_ASIZE : ASIZE;
         mprotect(ppc_ptr(HELD), PAGE, PROT_READ | PROT_WRITE);
         if (mem_kind) { opened[2] = 1; close_pages(); }
@@ -684,7 +693,7 @@ int main(int argc, char** argv) {
             if (T[t].unit) { w32(T[t].unit, rf()); w32(T[t].unit + 4, rf()); w32(T[t].unit + 8, rf()); w32(T[t].unit + 12, rf()); }
             memcpy(snap, ppc_ptr(ARENA), cur_asize);
             uint8_t unit_snap[16]; if (T[t].unit) memcpy(unit_snap, ppc_ptr(T[t].unit), 16);
-            if (mem_kind) for (int i = 0; i < NZONES; i++) memcpy(zone_snap[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes);
+            if (places) for (int i = 0; i < NZONES; i++) memcpy(zone_snap[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes);
             cin = c; cgame = c; cur_row = T[t].row; cur_side = 0; cur_round = round;
             hw_n = 0;
             T[t].game(&cgame);
@@ -692,7 +701,7 @@ int main(int argc, char** argv) {
             memcpy(after_game, ppc_ptr(ARENA), cur_asize);
             memcpy(ppc_ptr(ARENA), snap, cur_asize);
             if (T[t].unit) memcpy(ppc_ptr(T[t].unit), unit_snap, 16);
-            if (mem_kind) {
+            if (places) {
                 cur_side = 2;
                 for (int i = 0; i < NZONES; i++) { memcpy(zone_game[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes); memcpy(ppc_ptr(ZONES[i].at), zone_snap[i], ZONES[i].bytes); }
                 for (int i = 0; i < NCLOSED; i++) { opened_game[i] = opened[i]; if (opened[i]) memcpy(closed_game[i], ppc_ptr(CLOSED[i]), PAGE); }
@@ -705,13 +714,12 @@ int main(int argc, char** argv) {
             T[t].host(&ch);
             int by_body = wii_nl_state[T[t].id] == 1 && falls[T[t].id] == f0;
             native += (unsigned long)by_body;
-            if (mem_kind) {
+            if (places) {
                 cur_side = 2;
                 bad |= compare_places(T[t].row, round, by_body);
                 close_pages();
             }
             pipe += (unsigned long)hw_game_n;
-            if (T[t].kind == 21 && by_body && outside) { printf("FAIL %s round %d: the body took an index past its line\n", T[t].row, round); bad = 1; }
             if (T[t].kind >= 20) bad |= compare_hw(T[t].row, round, &nan_pairs);
             if (gx_kind) { drop_dead(&cgame, &ch, !strcmp(T[t].row, "gx_set_dirty_state")); bad |= compare_hw(T[t].row, round, &nan_pairs); }
             if (bad) break;
@@ -952,6 +960,9 @@ MEM_MUTANTS = [
     (_DL, "nl_apart((a), (n), st, SIZE) && ", ""),
     (_DL, " && nl_apart((a), (n), r1 - 0x40, 0x48)", ""),
     (_DL, "(nl_ram_left(a) >= (n) && ", "("),
+    (_DL, "nl_ram_left(a) >= (n) && ", "nl_ram_left(a) >= 4 && "),
+    (_DL, "nl_ram_left(a) >= (n) && ", "nl_ram_left(a) + 4 >= (n) && "),
+    (_DL, "x[k] = nl_rd32(B, in[k] + i)", "x[k] = nl_rd32(B, nl_rd32(B, r3 + 4u * k) + i)"),
     (_DL, "fresh = 0x80 - old", "fresh = 0x7F - old"),
     (_DL, "(int32_t)(v) >> 7", "(v) >> 7"),
     (_DL, "NL_SAR7(fresh * x[k] + old * low[k])", "NL_SAR7(fresh * x[k]) + NL_SAR7(old * low[k])"),
