@@ -21,6 +21,10 @@
 #include "canon_fetch.h"  // (yexpshaderall) YEXP_DK_CANON_FETCH
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_build_stamp.h"  // (swhd-base) the package stamp
+#ifdef YEXP_HOME
+#include "yexp/yexp_fresh.h"  // (swhd-base shared1) YEXP_PACK_REQUIRED
+#include "yexp/yexp_home.h"
+#endif
 #include "../../platform/thread_heap_switch.h"
 
 #include <switch.h>
@@ -111,6 +115,17 @@ constexpr char kTransMagic[4] = {'W', 'D', 'T', '1'};
 // bump when the shader keys (gather_state, texture_state_hash, translate's keyFor), the decompiler's output or the
 // record layout change: a file of another version is started again
 constexpr uint32_t kTransVersion = 5;  // (swhd-base) 5: slots SQ_VTX_SEMANTIC_CLEAR clears are no input (yexpcanon); 4: no comment for unused attributes (other GLSL hashes); (this fork, #37) 2: exact keys (variant_core), the exports mask in each record; (scbl-nx) 3: the decompiler's ALU_BREAK fix
+#ifdef YEXP_HOME
+// (swhd-base shared1) YEXP_PACK_REQUIRED=1: a bad pack ends an unattended run at boot (yexp_fresh.h), the way the exit
+// chord does (clean return to the agent), before the game's first draws compile live
+static void pack_gate(yexp::fresh::Pack p, const char* what) {
+    if (!yexp::fresh::pack_gate_leaves(getenv(yexp::fresh::kPackWord), p)) return;
+    const char* reason = yexp::fresh::pack_reason(p);
+    LOG("[yexp-pack] PACK REQUIRED (YEXP_PACK_REQUIRED=1): %s (%s): leaving at boot, nothing compiled live on purpose",
+        reason, what);
+    yexp::request_exit(reason);
+}
+#endif
 // (yoshi-exp) YEXP_DKSH_PACK=<file>: the shaders compiled on a computer, read in place from outside the home folder
 const char* const kOfflinePath = [] {
     const char* e = getenv("YEXP_DKSH_PACK");
@@ -1571,6 +1586,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
 #ifdef YEXP_HOME
             if (!which) LOG("[yexp-pack] !!! PACK MISMATCH !!! no pack at %s (YEXP_DKSH_PACK%s): every shader compiles live",
                             path, getenv("YEXP_DKSH_PACK") ? "" : " unset");
+            if (!which) pack_gate(yexp::fresh::Pack::missing, path);
 #endif
             LOG("[dk] shader cache %s: none%s", path,
                 which ? "" : " (copy build/shader-harvest/shadercache_dksh.bin next to the NRO: without it every "
@@ -1585,6 +1601,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
             LOG("[dk] shader cache %s: not used: %s", path, error.c_str());
 #ifdef YEXP_HOME
             if (!which) LOG("[yexp-pack] !!! PACK MISMATCH !!! %s: %s", path, error.c_str());
+            if (!which) pack_gate(yexp::fresh::Pack::unreadable, error.c_str());
 #endif
             continue;
         }
@@ -1605,6 +1622,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
             if (problems.empty()) LOG("[yexp-pack] pack matches this NRO (stamp %s)", yexp_build_stamp());
             else LOG("[yexp-pack] !!! PACK MISMATCH !!! %zu problem(s): shaders not in a matching pack compile live",
                      problems.size());
+            if (!problems.empty()) pack_gate(yexp::fresh::Pack::mismatch, problems.front().c_str());
         }
 #endif
         if (fileId != uamId) {

@@ -47,6 +47,14 @@ build keeps .nro|    if (b.size() > 4 && b.substr(b.size() - 4) == ".nro") b.rem
 param id uncut|std::string(id.substr(0, 16))|std::string(id)
 param keeps control chars|        if (c < ' ' |        if (false && c < ' ' 
 after restart swapped|return rc_ok ? kExitNro : home;|return rc_ok ? home : kExitNro;
+pack gate any value|inline bool pack_gate_leaves(const char* word, Pack p) { return word_on(word) && p != Pack::ok; }|inline bool pack_gate_leaves(const char* word, Pack p) { return word && *word && p != Pack::ok; }
+pack gate on ok|return word_on(word) && p != Pack::ok;|return word_on(word);
+pack gate never|return word_on(word) && p != Pack::ok;|return false;
+pack gate ignores word|return word_on(word) && p != Pack::ok;|return p != Pack::ok;
+pack reason ok text|    default: return "";|    default: return "pack required";
+pack mismatch reason|"pack required: pack not this NRO's"|"pack required: pack"
+pack word name|"YEXP_PACK_REQUIRED"|"YEXP_PACK_REQUIRE"
+port complete not ok|if (reason == "PMCS_PORT_COMPLETE" |if (reason == "PMCS_PORT_DONE" 
 LIST
 echo "killed $killed, survived $survived"
 [ $survived -eq 0 ]

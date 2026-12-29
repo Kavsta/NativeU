@@ -86,6 +86,22 @@ inline const char* status_of(std::string_view reason) {
     return "error";
 }
 
+// (swhd-base shared1) YEXP_PACK_REQUIRED=1 (unattended queue arms): a run whose precompiled shader pack is missing,
+// unreadable or not this NRO's leaves at boot (status error, reason "pack required: <what>") instead of compiling every
+// shader live (a live-compile run is no measurement, and pmcs-up once hit a GPU fault that way). Unset / "0": the old
+// behaviour (the PACK MISMATCH line, live compiles) for playtests.
+inline constexpr const char* kPackWord = "YEXP_PACK_REQUIRED";
+enum class Pack : uint8_t { ok, missing, unreadable, mismatch };
+inline bool pack_gate_leaves(const char* word, Pack p) { return word_on(word) && p != Pack::ok; }
+inline const char* pack_reason(Pack p) {
+    switch (p) {
+    case Pack::missing: return "pack required: no pack";
+    case Pack::unreadable: return "pack required: pack unreadable";
+    case Pack::mismatch: return "pack required: pack not this NRO's";
+    default: return "";
+    }
+}
+
 // A record field: printable ASCII without spaces ('_' instead), "-" when empty, max 96 bytes (nxremote's rule).
 inline std::string field(std::string_view v) {
     if (v.empty()) return "-";

@@ -66,6 +66,19 @@ int main() {
         CHECK(std::string(status_of("YEXP_EXIT_AFTER_S")) == "ok");
         CHECK(std::string(status_of("exit chord")) == "ok");
         CHECK(std::string(status_of("watchdog: no frame")) == "timeout");
+        // (swhd-base shared1) the pack gate: only exactly "1", only for a bad pack; its reasons are errors, not ok
+        CHECK(!pack_gate_leaves(nullptr, Pack::missing) && !pack_gate_leaves("0", Pack::missing) &&
+              !pack_gate_leaves("", Pack::mismatch) && !pack_gate_leaves("10", Pack::unreadable));
+        CHECK(pack_gate_leaves("1", Pack::missing) && pack_gate_leaves("1", Pack::unreadable) &&
+              pack_gate_leaves("1", Pack::mismatch) && !pack_gate_leaves("1", Pack::ok));
+        CHECK(std::string(pack_reason(Pack::missing)) == "pack required: no pack");
+        CHECK(std::string(pack_reason(Pack::unreadable)) == "pack required: pack unreadable");
+        CHECK(std::string(pack_reason(Pack::mismatch)) == "pack required: pack not this NRO's");
+        CHECK(std::string(pack_reason(Pack::ok)).empty());
+        for (Pack p : {Pack::missing, Pack::unreadable, Pack::mismatch})
+            CHECK(std::string(status_of(pack_reason(p))) == "error");
+        CHECK(std::string(kPackWord) == "YEXP_PACK_REQUIRED");
+        CHECK(std::string(status_of("PMCS_PORT_COMPLETE")) == "ok");
         CHECK(std::string(status_of("exit(3)")) == "error");
         CHECK(std::string(status_of("")) == "error");
     }

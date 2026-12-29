@@ -584,6 +584,9 @@ bool main_loop_tick() {
     }
     if (s.exit_after > 0 && play >= s.exit_after) {
         LOG("[yexp] run control: %.1f s %s: leaving the way the exit chord does", play, from_file ? "of play" : "since the start");
+        // (swhd-base shared1) with PMCS_PORT_SWAPS the time is the hard cap: say that the swap window did not complete
+        if (stop) LOG("[lab] hard cap before the port window: port mark %s, swap %llu (PMCS_PORT_SWAPS=%llu)",
+                      labframes::port.load() ? "seen" : "NOT seen", (unsigned long long)labframes::swap.load(), stop);
         yexp_unimpl_dump();
         request_exit("YEXP_EXIT_AFTER_S");
         return false;  // the next tick takes the exit_requested() branch above, as the chord does: the exit export
