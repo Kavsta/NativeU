@@ -24,7 +24,7 @@
 //                              <16 hex of its sha256>, NX_WII_SAVES_FROM); a failed one: status aborted:preflight
 //   NX_WII_SAVES_FROM=<dir>    the pristine home (<dir>/saves, <dir>/title-data) copied to NX_WII_ROOT/fresh-home
 //                              at every start and used: each run starts from the same save
-//   NX_WII_EXIT_CHORD=0        no exit chord (default on in remote mode): L+R+Plus+Minus 1 s or Plus+Minus 2 s
+//   NX_WII_EXIT_CHORD=0        no exit chord (default on in remote mode): Plus + D-pad Up 2 s (or L+R+Plus+Minus 1 s)
 //   NX_WII_FILE_LOG=1          "[file] <disc path> t=<s> picture=<n>" each time another disc file is read
 //   NX_WII_MARK_FILE=<part>    the first read of a disc file whose path holds <part> is the level mark:
 //                              "[mark] level <path> t=<s> picture=<n>"; route times "m+<s>" count from it
@@ -110,6 +110,20 @@ typedef struct {
 } NxChord;
 int nx_chord_step(NxChord *chord, uint64_t held, uint64_t now_ns);
 
+// The player's exit combos, with libnx's button bits (nx_remote_nx.c checks them against HidNpadButton_*).
+// NX_KEY_UP is the D-pad's Up alone, never a stick's.
+#define NX_KEY_L (1ull << 6)
+#define NX_KEY_R (1ull << 7)
+#define NX_KEY_PLUS (1ull << 10)
+#define NX_KEY_MINUS (1ull << 11)
+#define NX_KEY_UP (1ull << 13)
+#define NX_EXIT_CHORDS 2
+void nx_exit_chords_init(NxChord chords[NX_EXIT_CHORDS]);
+// 1 while Plus + D-pad Up are both down: the game doesn't see the two then (nx_pads.c).
+int nx_exit_combo_held(uint64_t held);
+// The buttons the combos look at: the real ones, plus a scripted route's Plus / Up (rig runs).
+uint64_t nx_exit_keys(uint64_t held, int script_plus, int script_up);
+
 // ---- run control: the timed exits, the watchdog and the measure marks, from the time and pictures ----
 #define NX_BOOT_WATCHDOG_MIN_S 90.0
 typedef struct {
@@ -146,7 +160,7 @@ int nx_remote_active(void);
 // Ends the run (any thread). In remote mode on the fresh way it never returns; else it returns
 // when the old way out (the caller's) should be taken.
 void nx_remote_leave(NxEnd end, int code, const char *detail);
-void nx_remote_buttons(uint64_t held);          // nx_pads.c, each poll: the exit chord
+int nx_remote_buttons(uint64_t held);           // nx_pads.c, each poll: the exit chord; 1: swallow Plus and Up
 void nx_remote_thread_named(const char *name);  // nx_census_thread: the game's thread is remembered
 double nx_remote_gpu_hang_s(void);              // gx_deko.c's fence waits (0: for ever)
 double nx_remote_mark_seconds(void);            // seconds since the level mark, < 0 before it

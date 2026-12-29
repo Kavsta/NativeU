@@ -230,6 +230,40 @@ static void chord(void) {
   CHECK(nx_chord_step(&none, ~0ull, 5 * s) == NX_CHORD_NONE);  // An empty mask never fires.
 }
 
+// The exit combos as shipped (nx_exit_chords_init), both stepped each poll; the name of the first to fire.
+static const char *exits(NxChord *c, uint64_t held, uint64_t from, uint64_t to, uint64_t *when) {
+  for (uint64_t t = from; t <= to; t += 10000000ull) {
+    for (int i = 0; i < NX_EXIT_CHORDS; i++) {
+      if (nx_chord_step(&c[i], held, t) == NX_CHORD_FIRED) return *when = t, c[i].name;
+    }
+  }
+  return *when = to, "";
+}
+
+static void exit_combo(void) {
+  const uint64_t s = 1000000000ull, ms = 1000000ull, plus = NX_KEY_PLUS, up = NX_KEY_UP;
+  uint64_t when;
+  NxChord c[NX_EXIT_CHORDS];
+  nx_exit_chords_init(c);
+  CHECK(!*exits(c, plus, 10 * s, 15 * s, &when));                  // Plus alone.
+  CHECK(!*exits(c, up, 16 * s, 21 * s, &when));                    // Up alone.
+  CHECK(!*exits(c, plus | NX_KEY_MINUS, 22 * s, 27 * s, &when));   // The Wii's HOME: no exit any more.
+  CHECK(!*exits(c, up | NX_KEY_MINUS, 28 * s, 33 * s, &when));
+  CHECK(!*exits(c, plus | up, 40 * s, 42 * s - 10 * ms, &when));   // Not yet 2 s.
+  CHECK(!*exits(c, 0, 42 * s, 43 * s, &when));                     // Let go: the count is gone.
+  CHECK(!*exits(c, plus | up, 44 * s, 46 * s - 10 * ms, &when));
+  CHECK(!*exits(c, plus, 46 * s, 47 * s, &when));                  // One of the two let go resets too.
+  CHECK(!strcmp(exits(c, plus | up, 50 * s, 55 * s, &when), "Plus + D-pad Up") && when == 52 * s);
+  nx_exit_chords_init(c);
+  CHECK(!*exits(c, NX_KEY_L | NX_KEY_R | NX_KEY_MINUS, 56 * s, 58 * s, &when));  // Three of the four.
+  const uint64_t four = NX_KEY_L | NX_KEY_R | plus | NX_KEY_MINUS;
+  CHECK(!strcmp(exits(c, four, 60 * s, 65 * s, &when), "L + R + Plus + Minus") && when == 61 * s);
+  CHECK(nx_exit_combo_held(plus | up) && nx_exit_combo_held(plus | up | NX_KEY_L));
+  CHECK(!nx_exit_combo_held(plus) && !nx_exit_combo_held(up) && !nx_exit_combo_held(0));
+  CHECK(nx_exit_keys(0, 1, 1) == (plus | up) && nx_exit_keys(0, 1, 0) == plus && nx_exit_keys(0, 0, 1) == up);
+  CHECK(nx_exit_keys(NX_KEY_L, 0, 0) == NX_KEY_L);
+}
+
 static void run_control(void) {
   NxRunControl rc;
   nx_run_control_init(&rc, 90, 0, 30);
@@ -367,6 +401,7 @@ int main(int count, char **arguments) {
   way_home();
   statuses_and_records();
   chord();
+  exit_combo();
   run_control();
   route_split();
   preflight();

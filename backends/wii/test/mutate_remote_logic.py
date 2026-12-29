@@ -17,7 +17,8 @@ TEST = HERE / "c/test_switch_remote.c"
 SWAPS = [(" < ", " <= "), (" <= ", " < "), (" > ", " >= "), (" >= ", " > "), (" && ", " || "), (" || ", " && "),
          (" == ", " != "), (" != ", " == "), (" + 1", " + 0"), (" - 1", " - 0"), (" + ", " - "), ("!strcmp", "strcmp"),
          ("return 0;", "return 1;"), ("return 1;", "return 0;"), ("\"ok\"", "\"error\""), ("\"timeout\"", "\"error\""),
-         ("NX_EXIT_RESTART", "NX_EXIT_NEXT_LOAD"), ("96", "95"), ("16", "15"), ("= 1;", "= 0;"), ("++", "--")]
+         ("NX_EXIT_RESTART", "NX_EXIT_NEXT_LOAD"), ("96", "95"), ("16", "15"), ("= 1;", "= 0;"), ("++", "--"),
+         ("NX_KEY_UP", "NX_KEY_PLUS"), ("NX_KEY_PLUS", "NX_KEY_MINUS"), ("2000000000", "1000000000"), ("held | (", "held & (")]
 
 
 def mutants(text, first, last):
