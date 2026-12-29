@@ -434,9 +434,11 @@ public:
         // (nxrcpu, same entries dropped) is set here, before any stream is cached.
         if (so_land_mode_ != 0) stream_cache_.set_indexed(true);
         if (so_land_mode_ != 0 || so_reuse_mode_ != 0)
-            std::fprintf(stderr, "so-land: land=%d reuse=%d%s\n", so_land_mode_, so_reuse_mode_,
-                         so_reuse_mode_ != 0 && gen_map_ == nullptr ? " (reuse needs NWIIU_NX_GEN: nothing skipped)"
-                                                                     : "");
+            std::fprintf(stderr, "so-land: land=%d reuse=%d%s%s\n", so_land_mode_, so_reuse_mode_,
+                         so_reuse_mode_ != 0 && gen_map_ == nullptr ? " (reuse needs NWIIU_NX_GEN: nothing skipped)" : "",
+                         so_reuse_mode_ != 0 && (so_cpu_mode_ != 1 || so_fast_mode_ != 1)
+                             ? " (reuse needs NWIIU_SO_CPU=1 + NWIIU_SO_FAST=1: nothing skipped)"
+                             : "");
         // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
         if (pkt_mode_ != drawpkt::Mode::off) {
             pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
@@ -11489,7 +11491,13 @@ private:
         for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
             if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
             const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
-            image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            try {
+                image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            } catch (...) {  // the buffers already landed are invalidated, as the per-buffer order did
+                for (const auto& sp : spans)
+                    stream_cache_.invalidate_range(static_cast<uint32_t>(sp.begin), static_cast<uint32_t>(sp.end));
+                throw;
+            }
             const uint64_t end = uint64_t{so.draw_address[b]} + so.draw_bytes[b];
             wraps = wraps || end > 0xFFFFFFFFull;
             spans.push_back({so.draw_address[b], end});
@@ -11761,18 +11769,19 @@ private:
             if (so_reuse_mode_ != 0) {
                 const auto& r = so_reuse_.stats();
                 framelog::print("SO-REUSE swap=%llu mode=%d probes=%llu hits=%llu stores=%llu store_refused=%llu "
-                                "dropped=%llu entries=%zu miss_new=%llu miss_shape=%llu miss_uni=%llu miss_in_gen=%llu "
-                                "miss_in_late=%llu miss_out=%llu miss_nogen=%llu verify_jobs=%llu verify_bad_jobs=%llu "
+                                "dropped=%llu entries=%zu kb=%zu miss_new=%llu miss_shape=%llu miss_uni=%llu miss_in_gen=%llu "
+                                "miss_in_late=%llu miss_out=%llu miss_nogen=%llu miss_age=%llu verify_jobs=%llu verify_bad_jobs=%llu "
                                 "verify_bad_words=%llu\n",
                                 swap, so_reuse_mode_, (unsigned long long)r.probes, (unsigned long long)r.hits,
                                 (unsigned long long)r.stores, (unsigned long long)r.store_refused,
-                                (unsigned long long)r.dropped, so_reuse_.size(),
+                                (unsigned long long)r.dropped, so_reuse_.size(), so_reuse_.bytes() >> 10,
                                 (unsigned long long)r.misses[soreuse::kNew], (unsigned long long)r.misses[soreuse::kShape],
                                 (unsigned long long)r.misses[soreuse::kUniforms],
                                 (unsigned long long)r.misses[soreuse::kInputGen],
                                 (unsigned long long)r.misses[soreuse::kInputLate],
                                 (unsigned long long)r.misses[soreuse::kOutput],
-                                (unsigned long long)r.misses[soreuse::kNoGen], (unsigned long long)r.verify_jobs,
+                                (unsigned long long)r.misses[soreuse::kNoGen], (unsigned long long)r.misses[soreuse::kAge],
+                                (unsigned long long)r.verify_jobs,
                                 (unsigned long long)r.verify_bad_jobs, (unsigned long long)r.verify_bad_words);
                 so_reuse_.reset_stats();
                 so_reuse_.sweep(swap_count_, 600);

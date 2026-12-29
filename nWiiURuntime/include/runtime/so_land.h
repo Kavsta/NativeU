@@ -84,6 +84,7 @@ struct Range {
 // does not), so such a job is never skipped.
 inline std::optional<Range> input_span(uint32_t address, uint32_t stride, uint32_t min_off, uint32_t max_off,
                                        uint32_t first, uint32_t vertices) {
+    if (stride != 0 && uint64_t{first} + vertices > (uint64_t{1} << 32)) return std::nullopt;  // no uint64 overflow
     const uint64_t lo = uint64_t{address} + min_off + (stride != 0 ? uint64_t{first} * stride : 0);
     const uint64_t hi = uint64_t{address} + max_off + (stride != 0 ? (uint64_t{first} + vertices) * stride : 0) + 16;
     if (hi > (uint64_t{1} << 32) || hi <= lo || hi - lo > 0xFFFFFFFFull) return std::nullopt;
@@ -112,11 +113,12 @@ inline uint64_t identity(const Shape& s) {
     for (uint32_t b = 0; b < 4; ++b) mix((uint64_t{s.out_address[b]} << 32) | s.out_bytes[b]);
     mix((uint64_t{s.params[0]} << 32) | s.params[2]);
     mix(s.out_mask);
+    for (uint32_t a : s.attrs) mix(a);
     return h;
 }
 
-enum Miss : uint8_t { kNew, kShape, kUniforms, kInputGen, kInputLate, kOutput, kNoGen, kMissKinds };
-inline constexpr const char* kMissNames[kMissKinds] = {"new", "shape", "uni", "in_gen", "in_late", "out", "nogen"};
+enum Miss : uint8_t { kNew, kShape, kUniforms, kInputGen, kInputLate, kOutput, kNoGen, kAge, kMissKinds };
+inline constexpr const char* kMissNames[kMissKinds] = {"new", "shape", "uni", "in_gen", "in_late", "out", "nogen", "age"};
 
 struct Stats {
     uint64_t probes{}, hits{}, stores{}, store_refused{}, dropped{};
@@ -136,7 +138,10 @@ struct Probe {
 
 class Table {
 public:
-    explicit Table(size_t max_entries = 4096) : max_entries_(max_entries) {}
+    // max_bytes: uniform images + record copies kept; max_age: an entry is recomputed at least every
+    // max_age swaps (spread by its identity), a safety net for an input write nxgen never saw.
+    explicit Table(size_t max_entries = 4096, size_t max_bytes = size_t{32} << 20, uint64_t max_age = 32)
+        : max_entries_(max_entries), max_bytes_(max_bytes), max_age_(max_age == 0 ? 1 : max_age) {}
 
     // gen(address, size) -> write generation of the range; read(address, size,
     // dst) -> false when the bytes can not be read. epoch = generation clock at
@@ -165,6 +170,7 @@ public:
             return miss(p, kUniforms);
         if (late) return miss(p, kInputLate);
         if (p.gens != e.gens) return miss(p, kInputGen);
+        if (swap >= e.stored + max_age_ - (it->first % (max_age_ / 2 + 1))) return miss(p, kAge);
         // the records are still in guest memory, byte for byte
         size_t at = 0;
         for (uint32_t b = 0; b < 4; ++b) {
@@ -195,14 +201,20 @@ public:
         if (!p.storable || p.gens.size() != inputs.size()) {
             ++stats_.store_refused;
             const auto it = map_.find(identity(s));
-            if (it != map_.end()) map_.erase(it);  // never keep an entry older than the landed records
+            if (it != map_.end()) erase(it);  // never keep an entry older than the landed records
             return;
         }
-        if (map_.size() >= max_entries_ && map_.find(identity(s)) == map_.end()) {
+        const size_t add = uni.size() * 4 + out.size() + inputs.size() * (sizeof(Range) + 4);
+        if (const auto it = map_.find(identity(s)); it != map_.end()) erase(it);
+        if (map_.size() >= max_entries_ || bytes_ + add > max_bytes_) {
             stats_.dropped += map_.size();
             map_.clear();
+            bytes_ = 0;
         }
         Entry& e = map_[identity(s)];
+        e.bytes = add;
+        bytes_ += add;
+        e.stored = swap;
         e.shape = s;
         e.uni.assign(uni.begin(), uni.end());
         e.inputs.assign(inputs.begin(), inputs.end());
@@ -237,6 +249,7 @@ public:
         for (auto it = map_.begin(); it != map_.end();) {
             if (it->second.swap + idle < swap) {
                 if (last_ == &it->second) last_ = nullptr;
+                bytes_ -= it->second.bytes;
                 it = map_.erase(it);
                 ++stats_.dropped;
             } else {
@@ -245,6 +258,7 @@ public:
         }
     }
     size_t size() const { return map_.size(); }
+    size_t bytes() const { return bytes_; }
     const Stats& stats() const { return stats_; }
     void reset_stats() { stats_ = {}; }
 
@@ -255,15 +269,22 @@ private:
         std::vector<Range> inputs;
         std::vector<uint32_t> gens;
         std::vector<uint8_t> out;
-        uint64_t swap{};
+        uint64_t swap{}, stored{};
+        size_t bytes{};
     };
+    void erase(typename std::unordered_map<uint64_t, Entry>::iterator it) {
+        if (last_ == &it->second) last_ = nullptr;
+        bytes_ -= it->second.bytes;
+        map_.erase(it);
+    }
     Probe& miss(Probe& p, Miss why) {
         p.why = why;
         ++stats_.misses[why];
         last_ = nullptr;
         return p;
     }
-    size_t max_entries_;
+    size_t max_entries_, max_bytes_, bytes_{};
+    uint64_t max_age_;
     std::unordered_map<uint64_t, Entry> map_;
     std::vector<uint8_t> scratch_;
     const Entry* last_{};
