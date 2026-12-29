@@ -4,10 +4,13 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __SWITCH__
 #include <switch.h>
+#else
+#include <dlfcn.h>
 #endif
 
 #include "swhd_glue.h"
@@ -51,12 +54,19 @@ static PpcFunc swhd_find(uint32_t address) {
 // through f_x) expect it.
 // Polls answered (cpu.preempt seen set), for the ticker's activity line.
 static unsigned long swhd_polls;
+// NX_WII_TICK_DEADLINE=1 (run time; default off): the ticker sets cpu.preempt only when the runtime has something
+// due (interrupts.c, "The deadline ticker"), not at every tick. Set before the ticker starts, never after.
+static int swhd_tick_deadline;
+static void (*swhd_tick_opened)(void), (*swhd_tick_settled)(void);
+static int (*swhd_tick_due)(void);
 void swhd_poll(Cpu* c) {
   c->preempt = 0;
   swhd_polls++;
+  if (swhd_tick_deadline) swhd_tick_opened();
   swhd_cr_out(c);
   poll_interrupts();
   swhd_cr_in(c);
+  if (swhd_tick_deadline) swhd_tick_settled();
 }
 void swhd_poll_again(Cpu* c) {
   PpcFunc self = swhd_self;
@@ -166,6 +176,35 @@ static long swhd_tick_us(void) {
   long us = v ? atol(v) : 250;
   return us < 20 ? 20 : us;
 }
+// The deadline ticker's answers by reason (interrupts.c's TICK_ numbers; 0: nothing due, no check).
+static unsigned long swhd_tick_reasons[16];
+#ifdef __SWITCH__
+extern void interrupts_tick_opened(void), interrupts_tick_settled(void);
+extern int interrupts_tick_due(void);
+#endif
+static void swhd_tick_choose(void) {
+  const char* v = getenv("NX_WII_TICK_DEADLINE");
+  if (!v || strcmp(v, "1")) return;
+#ifdef __SWITCH__
+  swhd_tick_opened = interrupts_tick_opened, swhd_tick_settled = interrupts_tick_settled, swhd_tick_due = interrupts_tick_due;
+#else  // The runtime is the program that loaded this title; a harness may have no interrupts.c.
+  swhd_tick_opened = (void (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_opened");
+  swhd_tick_settled = (void (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_settled");
+  swhd_tick_due = (int (*)(void))dlsym(RTLD_DEFAULT, "interrupts_tick_due");
+#endif
+  swhd_tick_deadline = swhd_tick_opened && swhd_tick_settled && swhd_tick_due;
+  fprintf(stderr, "swhd: NX_WII_TICK_DEADLINE=1: %s\n", swhd_tick_deadline ? "checks only when something is due, at most 1 ms apart"
+                                                                            : "ignored, the runtime has no deadlines");
+}
+static void swhd_tick(void) {
+  if (swhd_tick_deadline) {
+    if (cpu.preempt) return;  // Asked already.
+    int why = swhd_tick_due();
+    swhd_tick_reasons[why & 15]++;
+    if (!why) return;
+  }
+  cpu.preempt = 1;
+}
 static void* swhd_ticker(void* arg) {
   (void)arg;
   long us = swhd_tick_us();
@@ -178,12 +217,17 @@ static void* swhd_ticker(void* arg) {
 #else
     usleep((useconds_t)us);
 #endif
-    cpu.preempt = 1;
+    swhd_tick();
     if (++swhd_ticks == reported_at) {
       clock_gettime(CLOCK_MONOTONIC, &now);
       double seconds = (double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1e9;
       fprintf(stderr, "swhd: ticker %lu ticks, %lu polls in %.1f s (every %ld us asked)\n", (unsigned long)swhd_ticks, swhd_polls,
               seconds, us);
+      if (swhd_tick_deadline) {
+        unsigned long* n = swhd_tick_reasons;
+        fprintf(stderr, "swhd: deadline ticks: %lu nothing due; asked: %lu checking, %lu checked elsewhere, %lu register written, "
+                "%lu line up, %lu decrementer, %lu timed, %lu busy, %lu floor\n", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8]);
+      }
     }
   }
   return 0;
@@ -221,6 +265,7 @@ void wii_swhd_ticker_start(void) {
   static int started;
   if (started) return;
   started = 1;
+  swhd_tick_choose();
   // Above the game's priority so it runs on time; on core 0 (the game is on 1, graphics on 2) unless told.
   const char* core = getenv("NX_WII_TICK_CORE");
   int on = core && *core ? atoi(core) : 0;
@@ -239,6 +284,7 @@ __attribute__((constructor)) static void swhd_ticker_start(void) {
     const char* options = swhd_build_options();
     fprintf(stderr, "swhd: %d functions from SWHD's translator; build options:%s\n", swhd_table_count, *options ? options : " none");
   }
+  swhd_tick_choose();
   pthread_t t;
   if (pthread_create(&t, 0, swhd_ticker, 0) == 0) pthread_detach(t);
 }

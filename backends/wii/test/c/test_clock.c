@@ -28,6 +28,8 @@ uint64_t vi_next_due(uint64_t now) { return 0; }
 void net_update(uint64_t now) {}
 int net_waiting(void) { return 0; }
 void enter_exception(uint32_t k, uint32_t h) {}
+unsigned hw_registers_written;
+uint32_t hw_peek(uint32_t a, int n) { return 0; }
 int main(void) {
   memory_start();
   CHECK_EQ(wii_ticks_at(946684800, 0), 0);

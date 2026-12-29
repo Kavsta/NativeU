@@ -29,6 +29,8 @@ at run time WII_SWHD_EMIT=lo-hi runs emit.py's form for functions entered in tha
 rebuilding. Native rows (wii_nativelib.py): --native-profile configs/<title>/native.txt (`nativelib on` turns the
 generic set on; its address lines are the rows the title expects), WII_RECOMP_NATIVELIB=0|1, WII_RECOMP_NATIVELIB_OFF.
 Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX_WII_TICK_CORE.
+NX_WII_TICK_DEADLINE=1 (run time, default off): the ticker asks for a check only when something is due, 1 ms apart at
+most (interrupts.c). WII_SWHD_HOOK_LAZY_CR=1 (translation, default off): see HOOK_LAZY_CR.
 """
 import os
 import re
@@ -148,6 +150,25 @@ def instruction_hook_body(addr, w):
     if op == 19 and xo == 50:
         return "cpu.msr = cpu.spr[27]; dispatch(cpu.spr[26]);"
     return None
+
+
+# WII_SWHD_HOOK_LAZY_CR=1 (translation; default off): an instruction hook moves the condition register only where the
+# runtime can look at it. mtmsr: only when a check for interrupts is about to run (interrupts_due_now), as its handler
+# saves it in the thread's context and a switch loads another's. The hooks below never look at it: no crossing.
+HOOK_LAZY_CR = os.environ.get("WII_SWHD_HOOK_LAZY_CR") == "1"
+_HOOK_NO_CR = re.compile(r"(cpu\.spr\[\d+\] = cpu\.r\[\d+\]; )?(decrementer_set|locked_cache_transfer|graphics_pipe_reset|guest_time_base_set|"
+                         r"fpscr_write_fields?|fpscr_clear_bit|fpscr_set_bit)\([^;]*\);|cpu\.f\[\d+\] = fpscr_as_double\(\);")
+_HOOK_TURNED_ON = "if (cpu.msr & 0x8000u) interrupts_turned_on();"
+
+
+def instruction_hook_function(name, body, lazy):
+    if lazy and _HOOK_TURNED_ON in body:
+        body = body.replace(_HOOK_TURNED_ON, "if ((cpu.msr & 0x8000u) && interrupts_due_now()) "
+                            "{ SWHD_CR_OUT(c); interrupts_turned_on(); SWHD_CR_IN(c); }")
+        return "void %s(Cpu* c) { extern int interrupts_due_now(void); %s }" % (name, body)
+    if lazy and _HOOK_NO_CR.fullmatch(body):
+        return "void %s(Cpu* c) { %s }" % (name, body)
+    return "void %s(Cpu* c) { SWHD_CR_OUT(c); %s SWHD_CR_IN(c); }" % (name, body)
 
 
 def cache_fold(p, addr, w):
@@ -474,7 +495,10 @@ def write_title(generated, swhd_out, r, bodies, kept):
     for a in hooks:
         hook_part.append("void hook_%08X(Cpu* c) { SWHD_CR_OUT(c); f_%08x(); SWHD_CR_IN(c); }" % (a, a))
     for name, body in sorted(HOOK_BODIES.items()):
-        hook_part.append("void %s(Cpu* c) { SWHD_CR_OUT(c); %s SWHD_CR_IN(c); }" % (name, body))
+        hook_part.append(instruction_hook_function(name, body, HOOK_LAZY_CR))
+    if HOOK_LAZY_CR:
+        print("swhd: WII_SWHD_HOOK_LAZY_CR=1: %d of %d instruction hooks without the condition register's round trip" %
+              (sum(instruction_hook_function(n, b, True) != instruction_hook_function(n, b, False) for n, b in HOOK_BODIES.items()), len(HOOK_BODIES)))
     table = ",\n".join("{0x%08xu, s_%08X}" % (a, a) for a in swhd_entries)
     hook_part.append("const SwhdEntry swhd_table[] = {\n%s\n};\nconst int swhd_table_count = %d;" % (table, len(swhd_entries)))
     if bisect:
