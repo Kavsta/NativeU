@@ -210,6 +210,9 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_WB_SAVED
          " wb-saved"
 #endif
+#ifdef WII_SWHD_PS_BYVALUE
+         " ps-byvalue"
+#endif
          "";
 }
 #ifdef __SWITCH__

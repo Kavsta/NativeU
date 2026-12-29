@@ -204,6 +204,10 @@ def load_hot_list(path=HOT_LIST):
     if not path:
         return []
     return [int(l.split()[0], 16) for l in Path(path).read_text().splitlines() if l.strip() and not l.startswith("#")]
+# Translation words of kirbyengine2's codegen round 2 (each default off):
+# WII_SWHD_PS_BYVALUE=1: psq loads through the general path give their pair by value and one NaN test serves both
+# elements (swhd_ppc.h; the generated swhd_funcs.h carries the word).
+PS_BYVALUE = os.environ.get("WII_SWHD_PS_BYVALUE", "0") == "1"
 SP_TEXT = "PPC_SP" if NONLEAF_SP else "c->r[R1]"
 
 
@@ -436,6 +440,8 @@ def write_title(generated, swhd_out, r, bodies, kept):
     funcs = (swhd_out / "funcs.h").read_text().replace('#include "ppc.h"', adapter)
     if os.environ.get("WII_SWHD_BISECT_BUILD") == "1":
         funcs = "#define WII_SWHD_BISECT 1\n" + funcs
+    if PS_BYVALUE:
+        funcs = "#define WII_SWHD_PS_BYVALUE 1\n" + funcs
     if NONLEAF_SP:  # (for the run log: swhd_glue_title.h names it)
         funcs = "#define WII_SWHD_NONLEAF_SP 1\n" + funcs
     funcs = fit(funcs.replace('#include "inline_leaves.h"', '#include "swhd_inline_leaves.h"'))
