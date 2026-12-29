@@ -10,6 +10,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include "yexp/title_pmcs/lab_frames.h"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -545,8 +546,16 @@ bool main_loop_tick() {
     };
     static State s;
     const auto now = Clock::now();
+    static const auto stop=[] {const auto* e=getenv("PMCS_PORT_SWAPS");return e?strtoull(e,nullptr,10):0ull;}();
+    labframes::health();
+    if(!exit_requested() && stop && labframes::port.load() && labframes::swap.load()>=labframes::port.load()+stop) {
+        LOG("[lab] port window complete target=%llu",stop);
+        yexp_unimpl_dump();
+        request_exit("PMCS_PORT_COMPLETE");
+    }
     if (exit_requested()) {  // for the picture that says so, and the shader cache writer (it gathers for 1 s)
         static const auto since = now;
+        static const bool flushed=(labframes::finish(),true); (void)flushed;
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - since).count();
         return export_finished(ms) && ms >= 1300;
     }

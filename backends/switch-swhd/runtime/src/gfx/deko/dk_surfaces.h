@@ -39,6 +39,7 @@ enum class Convert : uint8_t {
     ABGR1555,   // Latte 5_5_5_1 -> RGBA8
     RGBA4,      // Latte 4_4_4_4 -> RGBA8
     RG4,        // Latte 4_4 -> RG8
+    Z24_PACKED, // 24-bit unorm depth in bits 31..8, stencil in 7..0
     D24S8,      // 24-bit depth + 8-bit stencil -> ZF32_X24S8 (kept at first, plan section 3)
     D24_R32F,   // 24-bit depth sampled as a color texture -> R32F
     X24_8_32F,  // 32F depth + 8 stencil in 64 bits -> ZF32_X24S8
@@ -95,6 +96,8 @@ int aniso_level();               // 1 (off), 2, 4, 8, 16
 void set_aniso_level(int level);  // the same from the next frame; others round down
 // edge smoothing (FXAA, issue #21; WWHD_FXAA=1, the Switch tab's Picture): any thread, from the next frame
 bool fxaa_enabled();
+// Optional handheld reconstruction for a scaled scene before the HUD (0 = normal blit).
+int handheld_reconstruction();
 void set_fxaa(bool on);
 // the barrier that makes this frame's descriptor writes visible (nothing when none since the last one)
 void commit_descriptors();
@@ -140,6 +143,7 @@ struct Surface {
     // draw path keeps such a lookup while this is unchanged (WWHD_DK_TEX_SHARED_CACHE). Null for private copies.
     uint64_t* addrWrites = nullptr;
     uint64_t changedFrame = 0;   // the last frame its guest data was uploaded (upload_surface)
+    uint32_t checkVisits = 0;   // schedule follows uses, even with alternating buffers
     uint32_t reuploads = 0;      // (scbl-nx) uploads after the first: the CPU changes it while the game runs
     // texture eviction (issue #11, surfaces.cpp): the recording frame of its last lookup or sampling draw; evicted:
     // its image, views and descriptors were freed (a texture made again from guest memory at its next lookup)
@@ -264,7 +268,7 @@ void create_surface_image(Surface* s);   // the image at the surface's scale (an
 void destroy_surface_image(Surface* s);  // image memory and descriptors freed once the GPU is done
 // a snapshot of a surface the draw also renders to (sampling a bound target is undefined): a copy made
 // when the surface was written since the last one
-Surface* feedback_copy(Surface* s);
+Surface* feedback_copy(Surface* s, Surface* const* bound, size_t count);
 // the surface a draw samples for texture words that ask for a 3D texture: s itself, or for a layered render
 // target (a 3D color buffer is drawn slice by slice into layers: deko3d renders into no 3D image) a 3D copy of
 // its layers, made again when the layers were written since the last one (the Picto Box's colour table)
@@ -332,10 +336,10 @@ bool scale_settled(const Surface* s);
 // internal resolution the scene goes to the full-size image through FXAA instead of the 2D engine's upscale; at
 // full resolution it goes through FXAA into a kept image of the same size, which takes the buffer's place.
 // Once a frame; false when it did not run (the shader did not load, or out of memory: the scene as it was)
-bool fxaa_scene(Surface* tv);
+bool fxaa_scene(Surface* tv, int reconstruction = 0);
 // one FXAA pass (backend.cpp): src sampled at its own grid, drawn over all of dst; linear: the samples are linear
 // light. Forgets the draw state (forget_state)
-bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear);
+bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, int reconstruction = 0);
 size_t rescale_pool_bytes();      // images a rescale let go, kept for the next one (stats)
 
 // once per frame from begin_commands: retire freed descriptor slots and images the GPU is done with

@@ -99,6 +99,10 @@ set(RUNTIME_SOURCES
 # (yoshi-exp) the Yoshi experiment's own sources: runtime/src/yexp/*.cpp and runtime/src/hle/yexp_*.cpp (new files go there)
 file(GLOB YEXP_SOURCES CONFIGURE_DEPENDS ${R}/yexp/*.cpp ${R}/hle/yexp_*.cpp ${R}/yexp/title_${YEXP_TITLE}/*.cpp)
 list(APPEND RUNTIME_SOURCES ${YEXP_SOURCES})
+# (swhd-base pmcsmovie) the frame/stall recorder is called from shared code: every title links it
+if(NOT YEXP_TITLE STREQUAL "pmcs")
+  list(APPEND RUNTIME_SOURCES ${R}/yexp/title_pmcs/lab_frames.cpp)
+endif()
 if(NOT YEXP_TITLE STREQUAL "blacklist")
   # Blacklist's main and its hooks (tools/recomp/hooks.txt) are not Yoshi's: yexp/yexp_main.cpp, yexp/yexp_stubs_a.cpp
   list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/(scbl_main|scbl/(heap_check|audio_native|graphics_options|havok_native|havok_rays|cheats|gc|pad_ui|locked_cache|anim_threads|visibility_hooks|settings_menu|sound_trace))\\.cpp$")
@@ -191,4 +195,24 @@ elseif(NOT SCBL_RENDERER STREQUAL "null")
   wwhd_pipeline_runtime_identity("${CMAKE_SOURCE_DIR}" SCBL_PIPELINE_RUNTIME_ID)
   set_property(SOURCE ${R}/gfx/vulkan/backend.cpp APPEND PROPERTY
     COMPILE_DEFINITIONS "WWHD_PIPELINE_RUNTIME_ID=\"${SCBL_PIPELINE_RUNTIME_ID}\"")
+endif()
+
+# Independent local PMCS experiment. Only the movie adapter sees FFmpeg headers.
+if(SCBL_SWITCH AND YEXP_TITLE STREQUAL "pmcs")
+  set(PMCS_CODECS "${CMAKE_CURRENT_SOURCE_DIR}/../codec" CACHE PATH "Local Switch FFmpeg")
+  set_property(SOURCE ${R}/yexp/title_pmcs/pmcs_h264.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
+  # (swhd-base) avcodec + avutil are required (H.264 software decoder); swresample and dav1d are linked when the
+  # codec prefix has them (devkitPro switch-ffmpeg does, the minimal H.264-only build on b1 does not)
+  foreach(lib avcodec avutil)
+    if(NOT EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
+      message(FATAL_ERROR "PMCS_CODECS=${PMCS_CODECS}: lib/lib${lib}.a missing (Switch FFmpeg with the H.264 decoder)")
+    endif()
+  endforeach()
+  foreach(lib avcodec swresample avutil dav1d)
+    if(EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
+      target_link_libraries(scbl PRIVATE "${PMCS_CODECS}/lib/lib${lib}.a")
+      message(STATUS "pmcs movie: linking lib${lib}.a from ${PMCS_CODECS}")
+    endif()
+  endforeach()
+  target_link_libraries(scbl PRIVATE ZLIB::ZLIB)
 endif()

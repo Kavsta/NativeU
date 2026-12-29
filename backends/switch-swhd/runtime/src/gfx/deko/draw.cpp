@@ -600,7 +600,7 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
         }
         if (g_capture) capture_note_texture(s, sh->vertex, unit, words, samplerWords, compare, aliases);
         if (aliases) {  // sampling a bound render target is undefined: a snapshot
-            s = feedback_copy(s);
+            s = feedback_copy(s, colors.data(), colors.size());
             view = sampled_view_id(s, words);
             smp = sampler_id(samplerWords, compare, s->fmt.kind != FormatInfo::FLOAT);
         }
@@ -1902,6 +1902,23 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
             }
         }
     }
+    // Some layouts reuse the scene depth attachment after the HUD promotion.
+    // Preserve a single promoted display target through the final overlay.
+    // Discard only a provably inert depth binding. Keep active tests and
+    // writes by matching the depth image to the HUD size for this pass.
+    bool hudDepth = false;
+    if (depth && colors[0] && colors[0]->hudFull && colors[0] == shown_source() &&
+        colors[0]->scale == 1.0f && colors[0]->readFrame == R.frame &&
+        !rectDraw && depth->scalable && depth->width == colors[0]->width &&
+        depth->height == colors[0]->height && !slices[0] && !depthSlice &&
+        std::none_of(colors.begin()+1, colors.end(), [](const Surface* s) { return s != nullptr; })) {
+        LATTE_DB_DEPTH_CONTROL dc;
+        memcpy((void*)&dc, r + REGADDR::DB_DEPTH_CONTROL, 4);
+        const bool ignore = !dc.get_STENCIL_ENABLE() && !dc.get_BACK_STENCIL_ENABLE() &&
+            (!dc.get_Z_ENABLE() || (uint32_t(dc.get_Z_FUNC()) == 7 && !dc.get_Z_WRITE_ENABLE()));
+        if (ignore) depth = nullptr;
+        else hudDepth = true;
+    }
     // (swhd-base) YEXP_RECT: the rect's pixel corners -> clip space for the whole target, viewport = the whole target
     // with depth 0..1, for this draw only (RectPatch puts the registers back at any return below)
     RectPatch rectPatch;
@@ -1951,14 +1968,15 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // some could take it but others wait for an allocation budget, all of them take it now
     if (depth) {
         before_write(depth);
-        fit_scale(depth, true);
+        if (hudDepth) rescale_surface(depth, 1.0f, true);
+        else fit_scale(depth, true);
     }
     float shared = depth ? depth->scale : 0.0f;
     bool mixed = false;
     for (auto* c : colors)
         if (c) {
             before_write(c);
-            if (c->hudFull && depth) c->hudFull = false;
+            if (c->hudFull && depth && !hudDepth) c->hudFull = false;
             fit_scale(c, true);
             if (shared == 0.0f) shared = c->scale;
             mixed |= c->scale != shared;
@@ -2120,7 +2138,11 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         if (single) {
             const bool scaled = target->scale < 1.0f;
             if (marked) g_hudMarkUsed = R.frame;  // (the next frame waits for its mark too)
-            const bool smoothed = smooth && fxaa_scene(target);
+            // Reconstruct the final scaled scene once, before any text is drawn. Keep
+            // the 2D engine for off-screen targets and when the shader is unavailable.
+            const int reconstruction = scaled && !smooth && target->fmt.kind == FormatInfo::FLOAT
+                                           ? handheld_reconstruction() : 0;
+            const bool smoothed = (smooth || reconstruction) && fxaa_scene(target, reconstruction);
             if (smoothed && marked) {
                 R.perf.hudMarks++;
                 if (g_traceFrame) trace_event("HUD start: the game's mark (%s)", trace_name(target).c_str());
@@ -2210,7 +2232,22 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
             gs.targetsTextureEpoch = R.textureEpoch;
             gs.colorWriteKnown = false;  // the gap targets' masks
             if (g_traceFrame) trace_pass(colors, depth);
-            gpu_pass_mark("draw", first >= 0 ? colors[first] : nullptr, depth);
+            static const bool detailCensus = [] {
+                const char* s = getenv("YEXP_GPU_DETAIL");
+                return s && *s == '1';
+            }();
+            if (detailCensus && gpu_sampling_active() &&
+                first >= 0 && colors[first]->width == 1280 && colors[first]->height == 720) {
+                // Separate the multiple attachments and single-quad compositors
+                // sharing a common primary format in the coarse census.
+                char label[52];
+                if (prim == 19 && ps)
+                    snprintf(label,sizeof label,"quad %016llX",(unsigned long long)ps->glslHash);
+                else
+                    snprintf(label,sizeof label,"targets %d ps %08X", n, ps ? uint32_t(ps->glslHash) : 0);
+                gpu_pass_mark(label, nullptr, nullptr);
+            } else
+                gpu_pass_mark("draw", first >= 0 ? colors[first] : nullptr, depth);
         }
     }
 

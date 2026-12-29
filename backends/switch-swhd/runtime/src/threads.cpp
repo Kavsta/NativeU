@@ -12,6 +12,25 @@
 #endif
 #include "platform/host.h"
 #include "platform/sleep.h"
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+#include "yexp/title_pmcs/lab_frames.h"
+// Promote only frame producers, only while a movie is active. Never change
+// Espresso priority or outrank host rendering, alarms and audio. The loader
+// and AVC may execute concurrently on the original, time-sliced host tier.
+static thread_local bool movieProducer=false;
+static void movie_priority() {
+    if(!movieProducer) return;
+    static thread_local s32 previous=-1;
+    const bool movie=labframes::movies.load(std::memory_order_relaxed)!=0;
+    if(movie && previous<0) {
+        s32 p;
+        if(R_SUCCEEDED(svcGetThreadPriority(&p,threadGetCurHandle())) && (p==0x3a||p==0x3b) &&
+           R_SUCCEEDED(svcSetThreadPriority(threadGetCurHandle(),0x39))) previous=p;
+    } else if(!movie && previous>=0) {
+        if(R_SUCCEEDED(svcSetThreadPriority(threadGetCurHandle(),previous))) previous=-1;
+    }
+}
+#endif
 #ifdef __SWITCH__
 #include "platform/cores_switch.h"  // (this fork) guest threads on core 3 (docs/guest-core3-plan.md)
 #endif
@@ -299,6 +318,9 @@ static void core_acquire(HostThread* t) {
     std::unique_lock<std::mutex> lk(k.m, std::adopt_lock);
     k.ready.push_back(t);
     const bool queued = k.owner || best_ready(k) != t;
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+    const uint32_t holder = k.owner ? k.owner->guest : 0;
+#endif
     if (queued) g_tick.ready_delta(1);
     if (queued) YEXP_MARK_COUNT(yexp::kCntCoreQueued);
     if (k.owner && t->prio < k.owner->prio) k.owner->cpu.preempt = 1;
@@ -325,12 +347,19 @@ static void core_acquire(HostThread* t) {
     if (queued) threads::evtrace_note('q', 0, core);
     auto now = std::chrono::steady_clock::now();
     t->wait_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now - start).count();
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+    if(queued && now-start>=std::chrono::milliseconds(4))
+        labframes::slow('Q',t->guest,holder,t->cpu.lr,std::chrono::duration_cast<std::chrono::nanoseconds>(now-start).count());
+#endif
     t->acquired = now;
     t->cpu.core = t->core;  // (what the game sees, also on the extra lane)
     HostThread* next = best_ready(k);
     t->cpu.preempt = next && next->prio < t->prio;
     if (__builtin_expect(t->suspend_req.load(std::memory_order_relaxed), 0)) t->cpu.preempt = 1;  // (yoshi-exp) suspend_park
 #ifdef __SWITCH__
+#ifdef YEXP_TITLE_PMCS
+    movie_priority();
+#endif
     if (host::core_layout_on()) cores::place_guest_thread(core, t->lane_mask, t->prio < 15);  // (this fork) docs/guest-core3-plan.md
 #endif
 }
@@ -348,6 +377,9 @@ static void core_release(HostThread* t) {
         t->holds_core = false;
         const uint64_t held = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t->acquired).count();
         t->held_ns += held;
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+        if(held>=4000000) labframes::slow('H',t->guest,t->held_core,t->cpu.lr,held);
+#endif
         if (mainprof::on(&t->cpu)) mainprof::note_release(held);
         t->cpu.preempt = 0;
         next = best_ready(k);
@@ -975,6 +1007,12 @@ static void* thread_main(void* p) {
         if (ht->prio > 8) LOG("[thread] \"%s\" runs above the render thread (WWHD_BOOST_THREADS)", name.c_str());
     }
 #endif
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+    const char* qos=getenv("YEXP_MOVIE_QOS");
+    movieProducer=qos && !strcmp(qos,"1") && host::core_layout_on() &&
+        (ht->is_main || name.rfind("gfx::dr::Manager(",0)==0);
+    if(movieProducer) LOG("[movie-qos] registered %08X",ht->guest);
+#endif
     bool registeredAsGame = false;
     {
         // the game's main thread (the first, unnamed one) builds every frame's GX2 commands
@@ -1301,7 +1339,14 @@ HLE(coreinit, OSYieldThread) {
     BlockingScope b;
     std::this_thread::yield();
 }
+#if defined(YEXP_TITLE_PMCS)
+// Diagnostic only. Observes the real caller and ring state, never mutates guest state.
+extern void pmcs_movie_poll(Cpu*);
+#endif
 HLE(coreinit, OSSleepTicks) {
+#if defined(YEXP_TITLE_PMCS)
+    if (c->lr == 0x02434C78u) pmcs_movie_poll(c);
+#endif
     if (!mods::fast_forward()) {
         threads::park_sleep_until(std::chrono::steady_clock::now() + ticks_to_ns(arg64(c, 3)));
         return;
@@ -1855,7 +1900,15 @@ HLE(coreinit, OSResetEvent) {
 HLE(coreinit, OSWaitEvent) {
     if (g_trace_msg) LOG("[evt] wait %08X lr=%08X thread=%08X", arg(c, 0), c->lr, threads::current_thread());
     threads::evtrace_note('W', arg(c, 0), c->lr);
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+    const bool measure=t_self && t_self->is_main && labframes::opening();
+    const auto t0=measure?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{};
+#endif
     event_wait(arg(c, 0), nullptr);
+#if defined(__SWITCH__) && defined(YEXP_TITLE_PMCS)
+    if(measure) labframes::slow('E',t_self->guest,arg(c,0),c->lr,
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now()-t0).count());
+#endif
     threads::evtrace_note('w', arg(c, 0), c->lr);
 }
 HLE(coreinit, OSWaitEventWithTimeout) {

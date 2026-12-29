@@ -206,7 +206,7 @@ void overlay_draw(ImDrawData* d, int ww, int wh);
 // ---- the renderer's own shaders (embedded DKSH, backend.cpp)
 // kDepthOnlyFs: an empty pixel shader for the game's depth-only draws (draw.cpp, WWHD_DK_DEPTH_ONLY)
 // kFxaaFs: edge smoothing before the HUD (fxaa_pass, dk_draw.h), with the present pass's vertex shader
-enum ShaderId { kTextVs, kTextFs, kImguiVs, kImguiFs, kDepthOnlyFs, kFxaaFs, kShaderCount };
+enum ShaderId { kTextVs, kTextFs, kImguiVs, kImguiFs, kDepthOnlyFs, kFxaaFs, kDetailFs, kPhaseFs, kDiagonalFs, kSoftlimitFs, kShaderCount };
 const DkShader* shader(ShaderId id);  // null if it did not load (logged)
 
 // the draw path times its stages: on the Switch the tick counter is read directly

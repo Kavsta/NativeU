@@ -22,6 +22,9 @@
 #include <unordered_map>
 
 #include "../runtime.h"
+#if defined(__SWITCH__) && defined(YEXP_HOME)
+#include "../yexp/title_pmcs/lab_frames.h"
+#endif
 #include "../write_watch.h"
 #include "fs_problems.h"  // (this fork, #47)
 #include "save_root.h"
@@ -310,13 +313,34 @@ HLE(coreinit, FSCloseFile) {
 // (pmcs-hwfix) guest memory is never an IPC buffer: on the console the kernel unmaps a read's buffer pages from the
 // process while the request runs, and another thread touching them faults (yexp/yexp_guest_io.h). Without a bounce
 // buffer (YEXP_IO_BOUNCE=0, or no heap for it) the old direct calls.
-static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f) {
+static size_t read_guest_data(uint32_t dst, size_t bytes, FILE* f) {
     uint8_t* b = yexp::guest_io::buffer();
     if (!b) return fread(mem::ptr(dst), 1, bytes, f);
     uint64_t got = 0;  // (fread's count on an error too: the bytes before it)
     yexp::guest_io::read_bounced([f](uint64_t, uint8_t* buf, size_t want) { return int64_t(fread(buf, 1, want, f)); },
                                  mem::ptr(dst), bytes, b, yexp::guest_io::buffer_size(), &got);
     return size_t(got);
+}
+static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f, uint32_t handle) {
+#if defined(__SWITCH__) && defined(YEXP_HOME)
+    const auto t=std::chrono::steady_clock::now();
+    labframes::readsPending.fetch_add(1, std::memory_order_relaxed);
+    const size_t n = read_guest_data(dst, bytes, f);
+    labframes::readsPending.fetch_sub(1, std::memory_order_relaxed);
+    labframes::readUs.fetch_add(std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now()-t).count(), std::memory_order_relaxed);
+    bool movie=false;
+    {
+        std::lock_guard<std::mutex> lk(g_fs_mutex);
+        auto it=g_files.find(handle);
+        movie = it!=g_files.end() && it->second.path.find(".mp4")!=std::string::npos;
+    }
+    (movie?labframes::movieBytes:labframes::otherBytes).fetch_add(n,std::memory_order_relaxed);
+    return n;
+#else
+    (void)handle;
+    return read_guest_data(dst,bytes,f);
+#endif
 }
 static size_t fwrite_guest(uint32_t src, size_t bytes, FILE* f) {
     uint8_t* b = yexp::guest_io::buffer();
@@ -330,14 +354,15 @@ static size_t fwrite_guest(uint32_t src, size_t bytes, FILE* f) {
 HLE(coreinit, FSReadFile) {
     if (yexp_cpak_fs::read_file(c)) return;
     uint32_t dst = arg(c, 2), size = arg(c, 3), count = arg(c, 4);
-    FILE* f = file(arg(c, 5));
+    const uint32_t handle = arg(c, 5);
+    FILE* f = file(handle);
     if (!f || size == 0) { ret(c, 0); return; }
     size_t n;
     {
         HostFsCall call;  // the calling thread waits for the disc; others on its core run
         // the kernel writes guest memory here: write-protected texture pages would fail the read (write_watch.h)
         wwatch::HostWrite w(dst, (uint32_t)std::min<uint64_t>((uint64_t)size * count, 0x100000000ull - dst));
-        n = fread_guest(dst, (size_t)size * count, f);
+        n = fread_guest(dst, (size_t)size * count, f, handle);
     }
     scbl_note_host_write("FSReadFile", dst, (uint32_t)n, c->lr);
     ret(c, (uint32_t)(n / size));
@@ -345,7 +370,8 @@ HLE(coreinit, FSReadFile) {
 
 HLE(coreinit, FSWriteFile) {
     uint32_t src = arg(c, 2), size = arg(c, 3), count = arg(c, 4);
-    FILE* f = file(arg(c, 5));
+    const uint32_t handle = arg(c, 5);
+    FILE* f = file(handle);
     if (!f || size == 0) { ret(c, 0); return; }
     size_t n;
     {
@@ -454,14 +480,15 @@ HLE(coreinit, FSIsEof) {
 HLE(coreinit, FSReadFileWithPos) {
     if (yexp_cpak_fs::read_file_with_pos(c)) return;
     uint32_t dst = arg(c, 2), size = arg(c, 3), count = arg(c, 4), pos = arg(c, 5);
-    FILE* f = file(arg(c, 6));
+    const uint32_t handle = arg(c, 6);
+    FILE* f = file(handle);
     if (!f || size == 0) { ret(c, 0); return; }
     size_t n;
     {
         HostFsCall call;
         if (fseeko(f, (off_t)pos, SEEK_SET) != 0) { ret(c, 0); return; }
         wwatch::HostWrite w(dst, (uint32_t)std::min<uint64_t>((uint64_t)size * count, 0x100000000ull - dst));
-        n = fread_guest(dst, (size_t)size * count, f);
+        n = fread_guest(dst, (size_t)size * count, f, handle);
     }
     scbl_note_host_write("FSReadFileWithPos", dst, (uint32_t)n, c->lr);
     ret(c, (uint32_t)(n / size));
@@ -491,7 +518,8 @@ HLE(coreinit, FSRename) {
 // (client, cmd, src, size, count, pos, handle, flag, error mask)
 HLE(coreinit, FSWriteFileWithPos) {
     uint32_t src = arg(c, 2), size = arg(c, 3), count = arg(c, 4), pos = arg(c, 5);
-    FILE* f = file(arg(c, 6));
+    const uint32_t handle = arg(c, 6);
+    FILE* f = file(handle);
     if (!f || size == 0) { ret(c, 0); return; }
     size_t n;
     {

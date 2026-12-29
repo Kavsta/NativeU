@@ -114,6 +114,22 @@ int main() {
     CHECK(tex_check({5024, 5024, false, 4u << 20, 0, 10}, 32) == TexCheck::Full);
     CHECK(tex_check({5024, 5024, false, (4u << 20) + 1, 0, 10}, 32) == TexCheck::Sparse);
 
+    // Every phase of double, triple and multi-buffer rotation must be
+    // covered after a static interval, including the two video planes.
+    for (uint32_t n : {2u,3u,4u,8u,16u}) {
+        for (uint32_t b=0; b<n; ++b) {
+            for (unsigned change : {0u,1u,2u,1000u}) {
+                unsigned full=0;
+                for (unsigned i=0; i<256; ++i) {
+                    const auto phase=texture_phase(0x12340000u+b*0x4000u,i);
+                    const auto check=tex_check({1000+n*i+b,phase,false,921600,change,10,true},32);
+                    full += (check==TexCheck::Full);
+                    if (change>1) CHECK(check!=TexCheck::Skip);
+                }
+                CHECK(full==(change ? 64u : 8u));
+            }
+        }
+    }
     printf("test_tex_check: %d checks, %d failures\n", checks, fails);
     return fails ? 1 : 0;
 }

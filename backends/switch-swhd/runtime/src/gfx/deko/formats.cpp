@@ -2,6 +2,8 @@
 // gfx/vulkan/formats.cpp (and gfx/gl/formats.cpp), with the CPU conversions kept as they are there (RGB565,
 // 5551, 4444, RG4 -> RGBA8 / RG8; D24S8 -> ZF32_X24S8; D24 sampled as a color -> R32F).
 #include <cstring>
+#include <cstdlib>
+#include "native_snapshot.h"
 
 #include "dk_surfaces.h"
 #include "runtime.h"
@@ -19,6 +21,13 @@ FormatInfo make(DkImageFormat image, uint32_t bpb, FormatInfo::Kind kind = Forma
     f.convert = cv;
     f.kind = kind;
     return f;
+}
+bool use_packed_depth() {
+    static const bool on = [] {
+        const char* e = getenv("YEXP_Z24");
+        return e && !strcmp(e, "1");
+    }();
+    return on;
 }
 FormatInfo compressed(DkImageFormat image, uint32_t bpb, bool srgb = false) {
     FormatInfo f = make(image, bpb);
@@ -44,7 +53,12 @@ FormatInfo format_lookup(uint32_t fmt, bool isDepth) {
         case 0x0E: f = make(DkImageFormat_ZF32, 4); break;
         // 24-bit depth: ZF32_X24S8 with a CPU conversion, as gfx/gl and gfx/vulkan (plan section 3)
         case 0x11: case 0x12: case 0x13: case 0x14:
-            f = make(DkImageFormat_ZF32_X24S8, 4, FormatInfo::FLOAT, Convert::D24S8, 8);
+            // Only the exact UNORM D24_S8 guest format. Floating-point and alternate
+            // interpretations retain the original layout and conversion.
+            if (fmt == 0x11 && use_packed_depth())
+                f = make(DkImageFormat_Z24S8, 4, FormatInfo::FLOAT, Convert::Z24_PACKED);
+            else
+                f = make(DkImageFormat_ZF32_X24S8, 4, FormatInfo::FLOAT, Convert::D24S8, 8);
             f.stencil = true;
             break;
         case 0x1C:
@@ -220,6 +234,14 @@ void convert_row(Convert c, const uint8_t* src, uint8_t* dst, uint32_t n) {
             uint8_t v = src[i];
             dst[2 * i + 0] = ex4(v >> 4);
             dst[2 * i + 1] = ex4(v & 0xF);
+        }
+        break;
+    case Convert::Z24_PACKED:
+        for (uint32_t i = 0; i < n; ++i) {
+            uint32_t v;
+            memcpy(&v, src + 4 * i, sizeof v);
+            v = snapshot::pack_z24(v);
+            memcpy(dst + 4 * i, &v, sizeof v);
         }
         break;
     case Convert::D24S8:

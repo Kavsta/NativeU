@@ -1,3 +1,6 @@
+#include "../yexp/title_pmcs/dsp_block.h"
+#include "../yexp/title_pmcs/lab_frames.h"
+#include "../yexp/yexp_guest_guard.h"
 #include "../game_clock.h"
 // snd_core (AX): voices, the 3 ms audio frame, mixing and output.
 //
@@ -680,7 +683,15 @@ void frame_thread() {
         // pace frames by the device: run slightly faster/slower to keep the target queued (up to 15%
         // faster while refilling after a stall, at most 5% slower)
         double level = (double)(audio::buffered_frames() - audio::target_frames()) / audio::target_frames();
-        double stretch = 1.0 + std::clamp(level * 0.15, -0.15, 0.05);
+        // A virtual device that takes <45.7k frames/s cannot drain even the
+        // slowest producer. Allow a wider correction only above twice the
+        // target queue depth. Keep the normal console control curve intact.
+        static const bool elastic = [] {
+            const char* v = std::getenv("YEXP_AX_ELASTIC");
+            return v && v[0] == '1';
+        }();
+        const double ceiling = elastic ? std::clamp(0.05 + (level - 1.) * 0.04, 0.05, 0.15) : 0.05;
+        double stretch = 1.0 + std::clamp(level * 0.15, -0.15, ceiling);
         next += std::chrono::microseconds((int64_t)(3000 * stretch / game_clock::rate()));
         threads::service_begin();  // a save state waits until the frame is done (voices, callbacks)
         keep_dsp_channels();
@@ -1310,7 +1321,27 @@ HLE(snd_core, AXSetVoiceMixerSelect) { ret(c, 0); }
 HLE(snd_core, AXSetVoiceRmtOn) {}
 HLE(snd_core, AXSetVoiceRmtIIR) {}
 HLE(snd_core, AXSetVoiceRmtIIRCoefs) {}
-HLE(snd_core, AXDecodeAdpcmData) { LOG("[ax] AXDecodeAdpcmData called (not implemented)"); }
+HLE(snd_core, AXDecodeAdpcmData) {
+    // Bounded one-frame DSP stream call used to calculate new loop history.
+    // Each successive call retains the base pointer but advances the nibble offset.
+    const uint32_t base=c->r[3], ctx=c->r[4], n=c->r[5], out=c->r[6];
+    const auto valid=[](uint64_t p,uint32_t length) {
+        return p>=4096 && p+length<=0x100000000ULL &&
+               yexp::guest_guard::check(uint32_t(p),length,"AXDecodeAdpcmData");
+    };
+    const auto fail=[] { labframes::unsupported.fetch_add(1,std::memory_order_relaxed); };
+    if (base<4096 || !n || n>14 || !valid(ctx,0x44) || !valid(out,n*2)) return fail();
+    const uint32_t cur=ld32(ctx+0x18);
+    const uint64_t src=uint64_t(base)+(cur>>4)*8;
+    if ((cur&15)!=2 || !valid(src,1+(n+1)/2)) return fail();
+    const uint16_t ps=ld16(ctx+0x3e);
+    const uint32_t coef=ctx+0x1c+((ps>>4)&7)*4;
+    int16_t samples[14];
+    pmcs::dsp_block(mem::ptr(uint32_t(src)),ps,int16_t(ld16(coef)),int16_t(ld16(coef+2)),
+                    int16_t(ld16(ctx+0x40)),int16_t(ld16(ctx+0x42)),samples,n);
+    for(uint32_t i=0;i<n;i++) st16(out+i*2,uint16_t(samples[i]));
+    labframes::decoded.fetch_add(1,std::memory_order_relaxed);
+}
 
 // ---------------------------------------------------------------- (scbl-nx) the older AX calls Blacklist makes
 HLE(snd_core, AXIsInit) { ret(c, g_vpb_base != 0); }

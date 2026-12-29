@@ -139,9 +139,54 @@ extern "C" int __wrap_thrd_create(void* thread, int (*fn)(void*), void* arg) {
 // Horizon commits every mapping, so only the guest ranges the game and the runtime use are backed:
 // heap pages are aliased into a reserved 4 GiB window (code-memory region, read/write). Everything the
 // desktop builds can touch (all of it is mapped there) except the large gaps is backed.
-// (swhd-base port) the own process handle for yexp_code_blocks_switch.cpp (svcMap/UnmapProcessCodeMemory refuse the pseudo handle)
-Handle core_switch_own_process_handle() { return envGetOwnProcessHandle(); }
 namespace {
+// Adapted from the local NativeU nx_platform.cpp loader fallback.
+// nxmem: our own process handle (svcMapProcessCodeMemory refuses the pseudo handle). hbloader passes one in the
+// homebrew ABI; otherwise (Ryujinx NRO loader) copy CUR_PROCESS_HANDLE to ourselves over a private session, the way
+// hbloader itself gets it.
+Handle g_self_handle = INVALID_HANDLE;
+void self_handle_receiver(void* arg) {
+    Handle session = static_cast<Handle>(reinterpret_cast<uintptr_t>(arg));
+    void* tls = armGetTls();
+    HipcMetadata none{};
+    hipcMakeRequest(tls, none);
+    s32 index = 0;
+    if (R_SUCCEEDED(svcReplyAndReceive(&index, &session, 1, INVALID_HANDLE, UINT64_MAX))) {
+        const HipcParsedRequest r = hipcParseRequest(tls);
+        if (r.meta.num_copy_handles == 1) g_self_handle = r.data.copy_handles[0];
+    }
+    svcCloseHandle(session);
+}
+Handle own_process_handle(const char** how) {
+    const Handle env = envGetOwnProcessHandle();
+    if (env != INVALID_HANDLE && env != 0) {
+        *how = "homebrew ABI";
+        return env;
+    }
+    *how = "self session";
+    Handle server = INVALID_HANDLE, client = INVALID_HANDLE;
+    if (R_FAILED(svcCreateSession(&server, &client, 0, 0))) return INVALID_HANDLE;
+    Thread t;
+    if (R_FAILED(threadCreate(&t, self_handle_receiver, reinterpret_cast<void*>(static_cast<uintptr_t>(server)), nullptr,
+                              0x4000, 0x2C, -2))) {
+        svcCloseHandle(server);
+        svcCloseHandle(client);
+        return INVALID_HANDLE;
+    }
+    if (R_FAILED(threadStart(&t))) {
+        threadClose(&t); svcCloseHandle(server); svcCloseHandle(client);
+        return INVALID_HANDLE;
+    }
+    HipcMetadata meta{};
+    meta.num_copy_handles = 1;
+    hipcMakeRequest(armGetTls(), meta).copy_handles[0] = CUR_PROCESS_HANDLE;
+    svcSendSyncRequest(client);  // returns once the receiver closed its end
+    svcCloseHandle(client);
+    threadWaitForExit(&t);
+    threadClose(&t);
+    return g_self_handle;
+}
+
 struct GuestRange { uint32_t start, size; };
 constexpr GuestRange kGuestRanges[] = {
     // (scbl-nx) low memory and Blacklist.rpx's .text (50 MB from 0x02000020, to 0x05028394: the recompiled code
@@ -163,7 +208,10 @@ void core_switch::init_memory() {
     if (!envIsSyscallHinted(0x77) || !envIsSyscallHinted(0x73))
         fatal("guest memory needs svcMapProcessCodeMemory/svcSetProcessMemoryPermission (run from hbmenu over a game, "
               "not the album applet)");
-    Handle self = envGetOwnProcessHandle();
+    const char* source = nullptr;
+    Handle self = own_process_handle(&source);
+    if (!self || self==INVALID_HANDLE) fatal("guest memory: no application handle");
+    LOG("[mem] own handle from %s",source);
     virtmemLock();
     void* window = virtmemFindCodeMemory(0x100000000ull, 0x10000);
     if (!window || !virtmemAddReservation(window, 0x100000000ull)) {
@@ -202,11 +250,18 @@ void core_switch::init_memory() {
 // to the heap. The first error, 0 when all ranges are back.
 unsigned core_switch::release_memory() {
     Result first = 0;
-    const Handle self = envGetOwnProcessHandle();
+    const Handle self = g_self_handle!=INVALID_HANDLE ? g_self_handle : envGetOwnProcessHandle();
     while (g_givenCount) {
         const GivenRange& r = g_given[--g_givenCount];
         const Result rc = svcUnmapProcessCodeMemory(self, r.dst, r.src, r.size);
         if (R_FAILED(rc) && !first) first = rc;
     }
+    if(g_self_handle!=INVALID_HANDLE) {
+        svcCloseHandle(g_self_handle);
+        g_self_handle=INVALID_HANDLE;
+    }
     return first;
 }
+// (swhd-base port) the own process handle for yexp_code_blocks_switch.cpp (svcMap/UnmapProcessCodeMemory refuse the
+// pseudo handle): the homebrew ABI's, or the self-session one init_memory made (kept until release_memory).
+Handle core_switch_own_process_handle() { return g_self_handle != INVALID_HANDLE ? g_self_handle : envGetOwnProcessHandle(); }

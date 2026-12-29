@@ -1,6 +1,8 @@
 // coreinit MEM heaps (expanded heap, frame heap) and memory utilities.
 // Heap bookkeeping is kept host-side; the guest heap handle is the heap's start address.
 #include <map>
+#include <cstdlib>
+#include "exp_fit.h"
 #include <mutex>
 #include <unordered_map>
 
@@ -17,9 +19,12 @@ struct ExpHeap {
     std::map<uint32_t, uint32_t> used;   // user addr -> (block start) ; size in used_size
     std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> blocks;  // user addr -> {block start, block size}
 
+    std::unique_ptr<ExpFit> index;
+
     void init(uint32_t s, uint32_t e) {
         start = s;
         end = e;
+        index.reset();
         free.clear();
         blocks.clear();
         free[s] = e - s;
@@ -31,6 +36,23 @@ struct ExpHeap {
         bool from_top = align < 0;
         uint32_t a = (uint32_t)(align < 0 ? -align : align);
         if (a < 4) a = 4;
+        // Build lazily, also after savestate restore. Small heaps and unusual
+        // alignments retain the original walk. Every update runs under g_mem_mutex.
+        if (free.size() >= 64 && !index) {
+            static const bool enable = [] { const char* e = std::getenv("YEXP_EXP_INDEX"); return e && *e == '1'; }();
+            if (enable) {
+                index = std::make_unique<ExpFit>();
+                for (const auto& f : free) index->set(f.first, f.second);
+            }
+        }
+        if (index && a <= 4096 && !(a & (a - 1))) {
+            uint32_t bs = index->find(size, a, from_top);
+            if (bs == UINT32_MAX) return 0;
+            auto it = free.find(bs);
+            uint32_t user = (from_top ? bs + it->second - size : bs + a - 1) & ~(a - 1);
+            take(it, user, size);
+            return user;
+        }
         if (!from_top) {
             for (auto it = free.begin(); it != free.end(); ++it) {
                 uint32_t bs = it->first, bsz = it->second;
@@ -58,6 +80,10 @@ struct ExpHeap {
         if (user > bs) free[bs] = user - bs;
         uint32_t tail = bs + bsz - (user + size);
         if (tail) free[user + size] = tail;
+        if (index) {
+            index->set(bs, user - bs);
+            if (tail) index->set(user + size, tail);
+        }
         blocks[user] = {user, size};
     }
 
@@ -79,8 +105,10 @@ struct ExpHeap {
         auto nx = std::next(n);
         if (nx != free.end() && n->first + n->second == nx->first) {
             n->second += nx->second;
+            if (index) index->set(nx->first, 0);
             free.erase(nx);
         }
+        if (index) index->set(n->first, n->second);
         return true;
     }
 

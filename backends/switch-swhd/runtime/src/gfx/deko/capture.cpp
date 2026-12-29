@@ -869,7 +869,10 @@ void capture_present(const DkImage& window, uint32_t ww, uint32_t wh, const Pres
         const int asked = yexp::g_shot_second.exchange(-1);
         char shot_name[48];
         int shot = asked;
-        if (asked == yexp::keys::kUserShot) {
+        if (asked == -1 && getenv("PMCS_RUN_SHOTS")) {
+            snprintf(shot_name, sizeof shot_name, "window-%llu.png", (unsigned long long)frame);
+            shot = 0;
+        } else if (asked == yexp::keys::kUserShot) {
             yexp::keys::shot_name(shot_name, sizeof shot_name, (unsigned long long)frame);
             shot = 0;
             LOG("[shot] user frame %llu -> %s", (unsigned long long)frame, yexp::run_file(shot_name).c_str());

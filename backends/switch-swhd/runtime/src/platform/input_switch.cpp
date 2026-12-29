@@ -435,7 +435,8 @@ void set_pro_controller(bool on) {
     const bool was = g_pro.exchange(on);
     // the GamePad picture in the single screen (the game itself, in Off-TV Play); the TV's with the Wii U GamePad
     // choice (TV play: the GamePad picture is its own screen, ZL + ZR + Minus) and the Pro Controller
-    gfxsw::set_gamepad_view(!on && screen_mode::single_screen());
+    const char* tv = getenv("PMCS_TV");
+    gfxsw::set_gamepad_view(!on && screen_mode::single_screen() && !(tv && *tv == '1'));
     LOG("[input] Switch controller acts as %s", on ? "Pro Controller" : "GamePad");
     // (upstream sync bfd7dd6) upstream's controller_reapply listens: as the SDL host, only a change, and not before
     // the guest memory exists (the start's choice comes from main_switch::start; the listener reads the game's mode)

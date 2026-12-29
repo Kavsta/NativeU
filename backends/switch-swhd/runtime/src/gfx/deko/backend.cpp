@@ -2,6 +2,7 @@
 // Every GX2 swap presents the game's TV picture (present_source, dk_surfaces.h) with the picture adjustments,
 // the FPS counter and the settings overlay (hold Minus); black until the game has copied a picture to the TV
 // scan buffer. Also here: submits, the statistics, hitch log and trace.
+#include "yexp/title_pmcs/lab_frames.h"
 #include "yexp/yexp_stats.h"
 #include "yexp/yexp_loadscreen.h"  // (swhd-base) YEXP_LOADSCREEN
 #include "yexp/yexp_hudload.h"  // (swhd-base) YEXP_HUD_LOAD
@@ -68,6 +69,10 @@ namespace gx2 { extern bool g_flush_forced; }  // (gx2_core.cpp)
 
 // the renderer's own shaders, compiled by uam at build time (CMakeLists.txt, gfx/deko/shaders)
 #include "depth_fsh_dksh.h"
+#include "detail_fsh_dksh.h"
+#include "phase_fsh_dksh.h"
+#include "diagonal_fsh_dksh.h"
+#include "softlimit_fsh_dksh.h"
 #include "fxaa_fsh_dksh.h"
 #include "imgui_fsh_dksh.h"
 #include "imgui_vsh_dksh.h"
@@ -197,6 +202,10 @@ void load_shaders() {
         {text_vsh_dksh, text_vsh_dksh_size, "text_vsh"},          {text_fsh_dksh, text_fsh_dksh_size, "text_fsh"},
         {imgui_vsh_dksh, imgui_vsh_dksh_size, "imgui_vsh"},       {imgui_fsh_dksh, imgui_fsh_dksh_size, "imgui_fsh"},
         {depth_fsh_dksh, depth_fsh_dksh_size, "depth_fsh"},        {fxaa_fsh_dksh, fxaa_fsh_dksh_size, "fxaa_fsh"},
+        {detail_fsh_dksh, detail_fsh_dksh_size, "detail_fsh"},
+        {phase_fsh_dksh, phase_fsh_dksh_size, "phase_fsh"},
+        {diagonal_fsh_dksh, diagonal_fsh_dksh_size, "diagonal_fsh"},
+        {softlimit_fsh_dksh, softlimit_fsh_dksh_size, "softlimit_fsh"},
     };
     size_t bytes = 0;
     int ok = 0;
@@ -859,6 +868,7 @@ void loadscreen_present(bool gamePicture, uint64_t frame) {
 // The clocks the console runs at (CPU, GPU, memory), as the OpenGL renderer reports them: clkrst
 // (8.0.0+) or pcv; nothing if the game may use neither.
 std::string clock_report() {
+    if (getenv("YEXP_NO_PCV")) return {}; // No clock service in the emulator.
     static int state = 0;  // 0: not tried, 1: clkrst, 2: pcv, -1: unavailable
     static ClkrstSession sessions[3];
     static const PcvModuleId ids[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
@@ -1644,16 +1654,65 @@ void set_fxaa(bool on) {
     if (g_fxaa.exchange(on) != on) LOG("[dk] edge smoothing (FXAA) %s (from the next frame)", on ? "on" : "off");
 }
 
-// one full-screen triangle (present_vsh) through fxaa_fsh, from src (linear filter, its own grid) into all of dst
-bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
-    if (!g_presentOk || !g_shaderOk[kFxaaFs] || !src.valid || !dst.valid) return false;
+int handheld_reconstruction() {
+    // Read after the launcher's environment is installed. Never affect docked
+    // presentation, native-size surfaces, other output sizes, or the FXAA path.
+    static const int strength = [] {
+        const char* v = getenv("YEXP_HANDHELD_DETAIL");
+        if (!v || !*v) return 0;
+        char* end = nullptr;
+        const long n = strtol(v, &end, 10);
+        return *end || n < 1 || n > 100 ? 0 : int(n);
+    }();
+    return g_opMode.load(std::memory_order_relaxed) == 0 && g_winW == 1280 && g_winH == 720 ? strength : 0;
+}
+
+// one full-screen triangle (present_vsh) through fxaa_fsh or detail_fsh, from src (linear filter, its own grid) into all of dst
+bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, int reconstruction) {
+    ShaderId filter = reconstruction ? kDetailFs : kFxaaFs;
+    if (reconstruction) {
+        static const int choice = [] {
+            const char* name = getenv("YEXP_HANDHELD_FILTER");
+            if (!name) return 0;
+            if (!strcmp(name, "phase")) return 1;
+            if (!strcmp(name, "diagonal")) return 2;
+            if (!strcmp(name, "softlimit")) return 3;
+            if (!strcmp(name, "compare") && getenv("PMCS_PORT_SWAPS")) return 4;
+            return 0;
+        }();
+        static constexpr ShaderId filters[] = {kDetailFs, kPhaseFs, kDiagonalFs, kSoftlimitFs};
+        int mode = choice;
+        if (choice == 4) {
+            const uint64_t port = labframes::port.load(), now = labframes::swap.load();
+            const uint64_t elapsed = port && now > port ? now - port : 0;
+            constexpr int order[] = {0,1,2,3,3,2,1,0};
+            mode = elapsed < 440 ? 0 : order[((elapsed - 440) / 90) % 8];
+        }
+        filter = filters[mode];
+        labframes::filterId = mode;
+    }
+    if (!g_presentOk || !g_shaderOk[filter] || !src.valid || !dst.valid) return false;
     constexpr uint32_t kUboSize = 256;
     StreamAlloc u = stream_alloc(kUboSize, DK_UNIFORM_BUF_ALIGNMENT);
     if (!u) return false;
-    const int32_t mode[4] = {linear ? 1 : 0, 0, 0, 0};  // fxaa_fsh.glsl, std140
-    memcpy(u.cpu, mode, sizeof mode);
-    if (g_traceFrame) trace_event("fxaa %ux%u -> %ux%u", src.pw, src.ph, dst.pw, dst.ph);
-    gpu_pass_mark("fxaa", nullptr, nullptr);
+    if (reconstruction) {
+        const float size[4] = {1.0f / src.pw, 1.0f / src.ph, 0.01f * reconstruction, 0.0f};
+        memcpy(u.cpu, size, sizeof size);
+    } else {
+        const int32_t mode[4] = {linear ? 1 : 0, 0, 0, 0};
+        memcpy(u.cpu, mode, sizeof mode);
+    }
+    const char* kind = filter == kPhaseFs ? "phase" : filter == kDiagonalFs ? "diagonal" :
+                       filter == kSoftlimitFs ? "softlimit" : reconstruction ? "detail" : "fxaa";
+    if (reconstruction) {
+        static bool logged = false;
+        if (!logged) {
+            LOG("[dk] handheld detail %d%% before HUD, %ux%u -> %ux%u", reconstruction, src.pw, src.ph, dst.pw, dst.ph);
+            logged = true;
+        }
+    }
+    if (g_traceFrame) trace_event("%s %ux%u -> %ux%u", kind, src.pw, src.ph, dst.pw, dst.ph);
+    gpu_pass_mark(kind, nullptr, nullptr);
     forget_state();  // the game's next draw binds its targets and state again
     // the scene complete and the texture cache current before it is sampled
     sync_barrier(DkBarrier_Fragments, DkInvalidateFlags_Image, SyncWhy::ReadAfterWrite);
@@ -1668,7 +1727,7 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
     dkCmdBufBindRenderTargets(R.cmd, colors, 1, nullptr);
     bind_pass_state(false, false);
     set_view(0, 0, dst.pw, dst.ph);
-    const DkShader* sh[] = {&g_presentShaders[0], &g_shaders[kFxaaFs]};
+    const DkShader* sh[] = {&g_presentShaders[0], &g_shaders[filter]};
     dkCmdBufBindShaders(R.cmd, DkStageFlag_GraphicsMask, sh, 2);
     const DkBufExtents ubo = {u.gpu, kUboSize};
     dkCmdBufBindUniformBuffers(R.cmd, DkStage_Fragment, 0, &ubo, 1);
@@ -1681,6 +1740,7 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear) {
 }
 
 // GPU time per render pass (dk_draw.h): a timestamp in sampled frames
+bool gpu_sampling_active() { return g_gpuPassSampling; }
 void gpu_pass_mark(const char* kind, const Surface* color, const Surface* depth) {
     if (g_gpuPassSampling) gpuPasses.mark(kind, color, depth);
 }
@@ -1869,6 +1929,7 @@ void present() {
     // what the frame's passes rendered (and uploads still waiting for their barrier) is complete before the
     // picture is sampled (gpu_sync.cpp)
     sync_present();
+    gpu_pass_mark("window clear", nullptr, nullptr);
     const PresentSource src = present_source();
     DkImageView color, depth;
     dkImageViewDefaults(&color, &g_swapImages[slot]);
@@ -1889,6 +1950,7 @@ void present() {
     }
     if (!pad.surface) g_padRect[2] = 0;
     Surface* shownPicture = nullptr;  // (this fork, #67) what the window shows: hashed by a lockstep run
+    gpu_pass_mark("window output", nullptr, nullptr);
     if (pad.surface && draw_picture(pad, capture)) {
         shownPicture = pad.surface;
     } else if (draw_picture(src, capture)) {
@@ -1948,6 +2010,7 @@ void present() {
     g_times.submitNs += t4 - t3;
     frame_stats();
     dynamicRes.frame(now_ns(), gpuBehind, gpuPasses.lastIdleMs, gpuPasses.lastBusyMs, gpuPasses.collected, gpuPasses.lastScale);
+    labframes::push(t4,R.drawCount,shownPicture!=nullptr,res_scale(),gpuPasses.lastBusyMs,gpuPasses.collected, t0,t1,t2,t3);
     bench::present(now_ns(), gpuBehind, gpuPasses.lastBusyMs, gpuPasses.collected, res_scale(), R.drawCount);  // (this fork)
     latch_res_scale();  // a new internal resolution from the next frame on
 }

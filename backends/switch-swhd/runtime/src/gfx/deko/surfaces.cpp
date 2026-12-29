@@ -11,6 +11,7 @@
 //   (conservative, plan section 6.3); clears leave their result visible to sampling the same way
 // - views: each sampled (type, swizzle) view gets an image descriptor slot (descriptors.cpp)
 // Render thread only.
+#include "latte_components.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -31,6 +32,7 @@
 #include "gfx/render_mips.h"
 #include "dk_draw.h"
 #include "dk_surfaces.h"
+#include "native_snapshot.h"
 #include "dk_sync.h"
 #include "tex_check.h"
 #include "gx2/gx2.h"
@@ -693,8 +695,15 @@ uint32_t sampled_view_id(Surface* s, const uint32_t* texWords) {
         break;
     default: break;
     }
-    const uint32_t sel[4] = {uint32_t(w4.get_DST_SEL_X()), uint32_t(w4.get_DST_SEL_Y()), uint32_t(w4.get_DST_SEL_Z()),
+    uint32_t sel[4] = {uint32_t(w4.get_DST_SEL_X()), uint32_t(w4.get_DST_SEL_Y()), uint32_t(w4.get_DST_SEL_Z()),
                              uint32_t(w4.get_DST_SEL_W())};
+    // Resolve the effective selection before the identity fast path and descriptor key.
+    static const bool replicate=[] {
+        const char* opt=getenv("YEXP_SINGLE_CHANNEL_REPLICATE");
+        return opt && opt[0]=='1';
+    }();
+    if (replicate)
+        for (auto& channel : sel) channel = gfxdk::sampled_component(s->format, channel, s->fmt.depth, true);
     const bool identity = s->fmt.depth || (sel[0] == 0 && sel[1] == 1 && sel[2] == 2 && sel[3] == 3);
     if (identity && type == own && !srgbView) return s->img.imageId;
     // key: view type, swizzle, sRGB twin; (first mip and mip count: the image's own, as gfx/gl's views)
@@ -735,24 +744,25 @@ void target_view(Surface* s, uint32_t level, uint32_t layer, DkImageView* out, b
 void upload_surface(Surface* s) {
     if (!s || !s->img.valid || s->gpuWritten) return;
     if (s->lastCheckedFrame == R.frame) return;
+    const bool intermittent = s->lastCheckedFrame + 1 != R.frame;
     s->lastCheckedFrame = R.frame;
     // Textures the game changes without GX2Invalidate are found by sampling: every frame for one that
-    // changed in the last 64 frames, else every 4th frame. Invalidated ones (dirty) are checked fully
-    // at once, and every texture fully every 256 frames. The schedule is staggered by a hash of the
+    // changed in the last 64 frames, else every 4th use. Invalidated ones (dirty) are checked fully
+    // at once, and every texture fully every 256 uses. The schedule is staggered by a hash of the
     // address (gfx/gl: staggering by address bits made many come due in the same frame).
     // (scbl-nx) a small texture the CPU has changed before (Blacklist's glyph cache: a new subtitle's letters) in
-    // full every 4th frame: the sparse samples missed a letter or two, which stayed garbage until the full check
+    // full every 4th use: the sparse samples missed a letter or two, which stayed garbage until the full check
     // every 256 frames (2026-11-28); one the CPU changed in the last 120 frames (a video it decodes into a texture: the
     // cutscenes' Bink holograms) in full every frame (2026-11-29). A small one never changed: every
-    // YEXP_TEX_FIRST_N frames (default 32). The rules: tex_check.h (host tests).
-    const uint64_t phase = R.frame + ((uint32_t(s->addr) * 0x9E3779B1u) >> 20);
+    // YEXP_TEX_FIRST_N uses (default 32). The rules: tex_check.h (host tests).
+    const uint32_t phase = texture_phase(s->addr, s->checkVisits++);
     static const uint32_t firstN = [] {
         const uint32_t n = tex_first_n();
         if (const char* e = getenv("YEXP_TEX_FIRST_N"))
             LOG("[yexp] texture first-change check: YEXP_TEX_FIRST_N='%s' -> full hash every %u frames (default 32; 4..256, power of two)", e, n);
         return n;
     }();
-    const TexCheck check = tex_check({R.frame, phase, s->dirty, s->dataSize, s->reuploads, s->changedFrame}, firstN);
+    const TexCheck check = tex_check({R.frame, phase, s->dirty, s->dataSize, s->reuploads, s->changedFrame, intermittent}, firstN);
     if (check == TexCheck::Skip) return;
     const bool full = check == TexCheck::Full;
     ScopedTime timer{R.perf.uploadNs};
@@ -932,6 +942,7 @@ void resample(Surface* s, SurfaceImage& from, SurfaceImage& to) {
     dkImageViewDefaults(&dv, &to.image);
     const DkImageRect sr = {0, 0, 0, from.pw, from.ph, 1}, dr = {0, 0, 0, to.pw, to.ph, 1};
     const bool linear = !s->fmt.depth && s->fmt.kind == FormatInfo::FLOAT;
+    gpu_pass_mark("scale pixels", s, nullptr);
     dkCmdBufBlitImage(R.cmd, &sv, &sr, &dv, &dr, linear ? DkBlitFlag_FilterLinear : DkBlitFlag_FilterNearest, 0);
     transfer_end();
 }
@@ -1065,7 +1076,7 @@ uint64_t g_fxaaImageUsed = 0;  // the last frame the full-resolution path used i
 constexpr uint64_t kFxaaImageIdle = 300;
 }  // namespace
 
-bool fxaa_scene(Surface* s) {
+bool fxaa_scene(Surface* s, int reconstruction) {
     static uint64_t doneFrame = ~0ull, noImageUntil = 0;
     if (!s || !s->img.valid || doneFrame == R.frame) return false;
     // tried once a frame, even when it fails: a later HUD draw must not filter the HUD already drawn
@@ -1079,7 +1090,7 @@ bool fxaa_scene(Surface* s) {
         s->hudFull = true;
         rescale_surface(s, 1.0f, false, true);
         if (s->scale != 1.0f || !s->twin.valid) return false;
-        if (!fxaa_pass(s->twin, s->img, linear)) {
+        if (!fxaa_pass(s->twin, s->img, linear, reconstruction)) {
             resample(s, s->twin, s->img);
             return false;
         }
@@ -1111,7 +1122,7 @@ bool fxaa_scene(Surface* s) {
     // size ends at the frame start, come after the frame-start barrier; rescales are transfers, with their own).
     // A read mark would give the first HUD draw a write-after-read barrier it does not need.
     s->syncWrite = sync_epoch();
-    R.perf.fxaaPasses++;
+    if (!reconstruction) R.perf.fxaaPasses++;
     return true;
 }
 
@@ -1545,6 +1556,7 @@ void blit(Surface* src, uint32_t srcLevel, uint32_t srcLayer, uint32_t sw, uint3
     dh = std::min(dh, std::max(dst->img.ph >> dstLevel, 1u));
     if (!sw || !sh || !dw || !dh) return;
     transfer_begin(src, dst);
+    gpu_pass_mark("blit pixels", dst, nullptr);
     if (same_2d_class(src, dst) && !src->fmt.compressed) {
         // 2D engine (depth always: plan section 3)
         DkImageView sv = transfer_view(src->img, srcLevel), dv = transfer_view(dst->img, dstLevel);
@@ -1569,7 +1581,39 @@ void blit(Surface* src, uint32_t srcLevel, uint32_t srcLayer, uint32_t sw, uint3
         transfer_end(dst);
 }
 
-Surface* feedback_copy(Surface* s) {
+namespace {
+struct RecentCopy {
+    Surface *src = nullptr, *dst = nullptr;
+    snapshot::Version version{};
+    bool enabled() const {
+        static const bool on = env_flag("YEXP_FEEDBACK_REUSE", false);
+        return on;
+    }
+    void record(Surface* a, Surface* b) {
+        if (!enabled() || !snapshot::compatible(a,b) || a->img.type != DkImageType_2D ||
+            b->img.type != DkImageType_2D || cpu_read_surface(b)) return;
+        src = a; dst = b;
+        version = {R.frame, R.textureEpoch, a->writeSeq, b->writeSeq};
+    }
+    Surface* lookup(Surface* s, Surface* const* bound, size_t count) const {
+        if (!s || s != src || version.frame != R.frame || version.epoch != R.textureEpoch ||
+            !snapshot::compatible(s,dst) ||
+            !version.matches({R.frame,R.textureEpoch,s->writeSeq,dst->writeSeq})) return nullptr;
+        for (size_t i = 0; i < count; ++i) if (bound[i] == dst) return nullptr;
+        // sync_draw_sample() will track the pending transfer and subsequent reads
+        // against the actual destination. No sampling from a bound attachment.
+        return dst;
+    }
+} recentCopy;
+}
+Surface* feedback_copy(Surface* s, Surface* const* bound, size_t count) {
+    if (Surface* prior = recentCopy.lookup(s, bound, count)) {
+        if (g_traceFrame) trace_event("reuse snapshot %s of %s", trace_name(prior).c_str(), trace_name(s).c_str());
+        static bool logged = false;
+        if (!logged) { LOG("[dk] using matching colour snapshot"); logged = true; }
+        prior->useFrame = R.frame + 1;
+        return prior;
+    }
     static std::unordered_map<Surface*, std::pair<uint64_t, std::unique_ptr<Surface>>> copies;
     if (!s || !s->img.valid) return s;
     auto& [seq, copy] = copies[s];
@@ -1601,6 +1645,7 @@ Surface* feedback_copy(Surface* s) {
                 blit(s, 0, layer, s->width, s->height, copy.get(), 0, layer, s->width, s->height);
         } else {
             transfer_begin(s, copy.get());
+            gpu_pass_mark("feedback pixels", s, nullptr);
             copy_image(s, 0, 0, copy.get(), 0, 0, s->img.pw, s->img.ph,
                        s->img.type == DkImageType_3D ? std::max(s->slices, 1u) : layers);
             transfer_end(copy.get());
@@ -1642,6 +1687,7 @@ Surface* volume_source(Surface* s, const uint32_t* texWords) {
         if (g_traceFrame) trace_event("3D copy of %s", trace_name(s).c_str());
         // (the copy engine: layer z of the array -> slice z of the 3D image)
         transfer_begin(s, copy.get());
+        gpu_pass_mark("feedback pixels", s, nullptr);
         copy_image(s, 0, 0, copy.get(), 0, 0, s->img.pw, s->img.ph, s->img.layers);
         transfer_end(copy.get());
         note_write(copy.get());
@@ -2113,12 +2159,15 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
             const uint32_t pw = std::min(scaled_size(cw, dst->scale), std::max(gpuSrc->img.pw >> gpuLevel, 1u));
             const uint32_t ph = std::min(scaled_size(ch, dst->scale), std::max(gpuSrc->img.ph >> gpuLevel, 1u));
             transfer_begin(gpuSrc, dst);
+            gpu_pass_mark("surface copy", dst, nullptr);
             copy_image(gpuSrc, gpuLevel, gpuSrc->img.type == DkImageType_2D ? 0 : srcSlice, dst, 0,
                        dst->img.type == DkImageType_2D ? 0 : dstSlice, std::min(pw, dst->img.pw), std::min(ph, dst->img.ph), 1);
             transfer_end(dst);
         } else  // depth (2D engine), the same image, or resampled between internal resolutions
             blit(gpuSrc, gpuLevel, srcSlice, cw, ch, dst, 0, dstSlice, cw, ch);
         mark_gpu_written(dst);
+        if (!gpuLevel && !srcSlice && !dstSlice && cw == gpuSrc->width && ch == gpuSrc->height)
+            recentCopy.record(gpuSrc, dst);
         // (scbl-nx) the copy's linear destination waits for the next GX2DrawDone / GX2WaitTimeStamp, where a game must
         // synchronise before it reads GPU results on the console too (a copy is asynchronous there). Written back here
         // at once, each copy waited for the whole GPU: Blacklist's histogram reduction copies ten times a frame, and the
@@ -2254,6 +2303,7 @@ void copy_scan(Surface* src, std::unique_ptr<Surface>& scan) {
         create_surface_image_or_reset(scan);
     }
     transfer_begin(src, scan.get());
+    gpu_pass_mark("scan copy", src, nullptr);
     copy_image(src, 0, 0, scan.get(), 0, 0, std::min(src->img.pw, scan->img.pw), std::min(src->img.ph, scan->img.ph), 1);
     transfer_end(scan.get());
     mark_gpu_written(scan.get());
