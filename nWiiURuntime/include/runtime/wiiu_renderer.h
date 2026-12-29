@@ -60,6 +60,7 @@
 #include "runtime/nx_alpha_fold.h"
 #include "runtime/so_batch.h"
 #include "runtime/so_cpu.h"
+#include "runtime/so_land.h"
 #include "runtime/so_spirv.h"
 #include "runtime/dd_fast.h"
 #include "runtime/so_guest.h"
@@ -429,6 +430,13 @@ public:
                          wgen::kInvalPolicyNames[static_cast<int>(gen_cfg_.inval)],
                          gen_map_->stats_atomic() ? "atomic" : "per-thread");  // nxcapdiet
         }
+        // nusoport2 NWIIU_SO_LAND / NWIIU_SO_REUSE (so_land.h): the indexed stream-cache invalidate
+        // (nxrcpu, same entries dropped) is set here, before any stream is cached.
+        if (so_land_mode_ != 0) stream_cache_.set_indexed(true);
+        if (so_land_mode_ != 0 || so_reuse_mode_ != 0)
+            std::fprintf(stderr, "so-land: land=%d reuse=%d%s\n", so_land_mode_, so_reuse_mode_,
+                         so_reuse_mode_ != 0 && gen_map_ == nullptr ? " (reuse needs NWIIU_NX_GEN: nothing skipped)"
+                                                                     : "");
         // nxdrawpkt NWIIU_NX_DRAW_PACKET=1|verify (default off): per-site inline caches (draw_packet.h).
         if (pkt_mode_ != drawpkt::Mode::off) {
             pkt_table_.configure(envparse::count_at_least(std::getenv("NWIIU_NX_DRAW_PACKET_N"), 16, 4096));
@@ -10846,18 +10854,27 @@ private:
             }
             const int r = so_cpu_fast(k, state, slots, first, vertices, fparams, fout_dwords, out);
             if (r < 0) { skip("uniforms-failed"); note_stream_out("uniforms-failed", state); return false; }
+            if (r == 2) {
+                // nusoport2 NWIIU_SO_REUSE=1: the same job's records are still in guest memory
+                cpprof::count(cpprof::SoDraws);
+                ++so_draws_;
+                ++so_land_stats_.reused;
+                so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
+                if (swap_trace)
+                    std::fprintf(stderr, "STREAM-OUT-T swap=%llu d=%llu vs=%08X key=%016llx verts=%u first=%u reused\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), state.vertex_shader_address,
+                                 static_cast<unsigned long long>(key), vertices, first);
+                return true;
+            }
             if (r > 0 && so_fast_mode_ == 1) {
                 cpu_landed = true;
                 const uint64_t ph_land0 = cpprof::now_ns();
-                for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
-                    if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
-                    const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + fparams[4 + b]);
-                    image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
-                    stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
-                }
+                so_land_records(so, out, fparams);
                 cpprof::count(cpprof::SoDraws);
                 ++so_draws_;
                 so_yarn_.ph_land_ns += cpprof::now_ns() - ph_land0;
+                if (so_reuse_active_) so_reuse_after_land(so, out, fparams);
                 so_cpu_stats_.total_ns += cpprof::now_ns() - so_t0;
                 ++so_yarn_.fast_jobs;
                 feat::use(feat::so_fast_jobs);  // featlog evidence
@@ -11404,9 +11421,137 @@ private:
         }
         return true;
     }
+    // nusoport2 NWIIU_SO_LAND: one bulk write per buffer (write_bytes bumps the write generation once),
+    // then one stream-cache invalidate per merged contiguous range (indexed cache, see the constructor).
+    // Word off: the old per-buffer write + extra kSrcStreamOut note + invalidate. Both timed (SO-LAND line).
+    void so_land_records(const Gx2StreamOutState& so, const std::vector<uint32_t>& out,
+                         const std::array<uint32_t, 12>& params) {
+        const uint64_t t0 = cpprof::now_ns();
+        uint64_t t1 = t0;
+        if (so_land_mode_ == 0) {
+            uint64_t copy = 0;
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                const uint64_t c0 = cpprof::now_ns();
+                const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
+                image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0); wgen::note_write(so.draw_address[b], so.draw_bytes[b], wgen::kSrcStreamOut);
+                const uint64_t c1 = cpprof::now_ns();
+                copy += c1 - c0;
+                stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+                ++so_land_stats_.invalidates;
+            }
+            const uint64_t t2 = cpprof::now_ns();
+            so_land_stats_.copy_ns += copy;
+            so_land_stats_.inval_ns += (t2 - t0) - copy;
+            ++so_land_stats_.jobs;
+            return;
+        }
+        std::vector<soland::Span>& spans = so_land_spans_;
+        spans.clear();
+        bool wraps = false;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
+            image_.memory.write_bytes(so.draw_address[b], std::span<const uint8_t>(bytes, so.draw_bytes[b]), 0);
+            const uint64_t end = uint64_t{so.draw_address[b]} + so.draw_bytes[b];
+            wraps = wraps || end > 0xFFFFFFFFull;
+            spans.push_back({so.draw_address[b], end});
+        }
+        t1 = cpprof::now_ns();
+        if (wraps) {  // the old (wrapping uint32) calls, unchanged
+            for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+                if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+                stream_cache_.invalidate_range(so.draw_address[b], so.draw_address[b] + so.draw_bytes[b]);
+                ++so_land_stats_.invalidates;
+            }
+        } else {
+            const size_t n = spans.size();
+            if (n > 1) spans = soland::merge(std::move(spans));
+            so_land_stats_.merged += n - spans.size();
+            for (const auto& sp : spans) {
+                stream_cache_.invalidate_range(static_cast<uint32_t>(sp.begin), static_cast<uint32_t>(sp.end));
+                ++so_land_stats_.invalidates;
+            }
+        }
+        const uint64_t t2 = cpprof::now_ns();
+        so_land_stats_.copy_ns += t1 - t0;
+        so_land_stats_.inval_ns += t2 - t1;
+        ++so_land_stats_.jobs;
+    }
+    // nusoport2 NWIIU_SO_REUSE: the job's shape (kernel, parameters, outputs, attribute bindings) and a
+    // superset of its input bytes per attribute buffer. False = never skipped (a slot past the table, a
+    // range crossing 2^32).
+    bool so_reuse_shape(const StreamOutKernel& k, const Gx2State& state, const std::array<uint32_t, 12>& params,
+                        uint32_t slots, uint32_t first, uint32_t vertices) {
+        const auto& so = state.stream_out;
+        auto& s = so_reuse_shape_;
+        s.kernel = k.key;
+        s.params = params;
+        s.out_mask = so.draw_mask;
+        for (uint32_t b = 0; b < 4; ++b) {
+            const bool on = b < kGx2StreamOutBuffers && (so.draw_mask & (1u << b)) != 0;
+            s.out_address[b] = on ? so.draw_address[b] : 0;
+            s.out_bytes[b] = on ? so.draw_bytes[b] : 0;
+        }
+        s.attrs.clear();
+        so_reuse_inputs_.clear();
+        if (k.inputs.size() != slots) return false;
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in = k.inputs[slot];
+            if (in.buffer >= state.attribute_buffers.size()) return false;
+            const auto& ab = state.attribute_buffers[in.buffer];
+            s.attrs.insert(s.attrs.end(), {in.buffer, ab.valid ? 1u : 0u, ab.address, ab.stride, ab.size});
+        }
+        // one range per bound buffer, offsets of every slot reading it
+        for (uint32_t slot = 0; slot < slots; ++slot) {
+            const auto& in0 = k.inputs[slot];
+            const auto& ab = state.attribute_buffers[in0.buffer];
+            if (!ab.valid) continue;
+            bool seen = false;
+            for (uint32_t s2 = 0; s2 < slot && !seen; ++s2) seen = k.inputs[s2].buffer == in0.buffer;
+            if (seen) continue;
+            uint32_t lo = in0.offset, hi = in0.offset;
+            for (uint32_t s2 = slot; s2 < slots; ++s2) {
+                if (k.inputs[s2].buffer != in0.buffer) continue;
+                lo = std::min(lo, k.inputs[s2].offset);
+                hi = std::max(hi, k.inputs[s2].offset);
+            }
+            const auto r = soreuse::input_span(ab.address, ab.stride, lo, hi, first, vertices);
+            if (!r) return false;
+            so_reuse_inputs_.push_back(*r);
+        }
+        return true;
+    }
+    // After a landed job: verify (=2, on a would-be skip) and keep its records for the next probe.
+    void so_reuse_after_land(const Gx2StreamOutState& so, const std::vector<uint32_t>& out,
+                             const std::array<uint32_t, 12>& params) {
+        const uint64_t t0 = cpprof::now_ns();
+        std::vector<uint8_t> landed;
+        for (uint32_t b = 0; b < kGx2StreamOutBuffers; ++b) {
+            if ((so.draw_mask & (1u << b)) == 0 || so.draw_bytes[b] == 0) continue;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(out.data() + params[4 + b]);
+            landed.insert(landed.end(), bytes, bytes + so.draw_bytes[b]);
+        }
+        if (so_reuse_probe_.hit && so_reuse_mode_ == 2) {
+            if (const auto* stored = so_reuse_.hit_output()) {
+                const uint64_t bad0 = so_reuse_.stats().verify_bad_jobs;
+                so_reuse_.verify(landed, *stored);
+                if (so_reuse_.stats().verify_bad_jobs != bad0 && so_notes_.size() < 4096 &&
+                    so_notes_.insert("so-reuse-bad-" + std::to_string(so_reuse_shape_.kernel)).second)
+                    std::fprintf(stderr, "SO-REUSE-BAD swap=%llu key=%016llx out=%08X+%u\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(so_reuse_shape_.kernel),
+                                 so_reuse_shape_.out_address[0], so_reuse_shape_.out_bytes[0]);
+            }
+        }
+        so_reuse_.store(so_reuse_shape_, std::span<const uint32_t>(so_uni_.data(), so_uni_.size()),
+                        so_reuse_inputs_, so_reuse_probe_, std::move(landed), swap_count_);
+        so_reuse_active_ = false;
+        so_land_stats_.reuse_ns += cpprof::now_ns() - t0;
+    }
     // One CPU job the fast way. 1 = ran (out holds the records), 0 = refused
     // (caller takes the legacy path), -1 = the uniform read failed (caller skips,
-    // like the legacy path).
+    // like the legacy path), 2 = NWIIU_SO_REUSE=1 skip (the records are in guest memory).
     int so_cpu_fast(const StreamOutKernel& k, const Gx2State& state, uint32_t slots, uint32_t first,
                     uint32_t vertices, const std::array<uint32_t, 12>& params, uint32_t out_dwords,
                     std::vector<uint32_t>& out) {
@@ -11418,6 +11563,36 @@ private:
             return -1;
         }
         so_yarn_.ph_uni_ns += cpprof::now_ns() - ph_uni0;
+        so_reuse_active_ = false;
+        if (so_reuse_mode_ != 0 && so_fast_mode_ == 1 && image_words != 0) {
+            // nusoport2 NWIIU_SO_REUSE: probe before the inputs are read (the generations it
+            // keeps are the ones before this job's reads)
+            const uint64_t t0 = cpprof::now_ns();
+            if (so_reuse_shape(k, state, params, slots, first, vertices)) {
+                const bool gen_ok = gen_map_ != nullptr && gen_map_->usable();
+                const uint32_t epoch = current_live_ != nullptr ? current_live_->gen_epoch : ~0u;
+                so_reuse_probe_ = so_reuse_.probe(
+                    so_reuse_shape_, std::span<const uint32_t>(so_uni_.data(), so_uni_.size()), so_reuse_inputs_,
+                    gen_ok, epoch, [this](uint32_t a, uint32_t n) { return gen_map_->range_gen(a, n); },
+                    [this](uint32_t a, uint32_t n, uint8_t* dst) {
+                        try {
+                            image_.memory.read_bytes(a, std::span<uint8_t>(dst, n), 0);
+                            return true;
+                        } catch (const std::exception&) {
+                            return false;
+                        }
+                    },
+                    swap_count_);
+                so_reuse_active_ = true;
+                if (so_reuse_probe_.hit && so_reuse_mode_ == 1) {
+                    so_land_stats_.reuse_ns += cpprof::now_ns() - t0;
+                    return 2;
+                }
+            } else {
+                ++so_land_stats_.unshaped;
+            }
+            so_land_stats_.reuse_ns += cpprof::now_ns() - t0;
+        }
         socpu::Job job;
         job.slots = slots;
         job.uniforms = so_uni_.data();
@@ -11539,6 +11714,32 @@ private:
                             (unsigned long long)y.gather_jobs, (unsigned long long)y.gather_reads,
                             (unsigned long long)y.gather_diff);
             so_yarn_ = {};
+            const auto& l = so_land_stats_;
+            framelog::print("SO-LAND swap=%llu land=%d reuse=%d jobs=%llu copy_us=%.0f inval_us=%.0f invalidates=%llu "
+                            "merged=%llu reused=%llu unshaped=%llu reuse_us=%.0f\n",
+                            swap, so_land_mode_, so_reuse_mode_, (unsigned long long)l.jobs, l.copy_ns / 1e3,
+                            l.inval_ns / 1e3, (unsigned long long)l.invalidates, (unsigned long long)l.merged,
+                            (unsigned long long)l.reused, (unsigned long long)l.unshaped, l.reuse_ns / 1e3);
+            so_land_stats_ = {};
+            if (so_reuse_mode_ != 0) {
+                const auto& r = so_reuse_.stats();
+                framelog::print("SO-REUSE swap=%llu mode=%d probes=%llu hits=%llu stores=%llu store_refused=%llu "
+                                "dropped=%llu entries=%zu miss_new=%llu miss_shape=%llu miss_uni=%llu miss_in_gen=%llu "
+                                "miss_in_late=%llu miss_out=%llu miss_nogen=%llu verify_jobs=%llu verify_bad_jobs=%llu "
+                                "verify_bad_words=%llu\n",
+                                swap, so_reuse_mode_, (unsigned long long)r.probes, (unsigned long long)r.hits,
+                                (unsigned long long)r.stores, (unsigned long long)r.store_refused,
+                                (unsigned long long)r.dropped, so_reuse_.size(),
+                                (unsigned long long)r.misses[soreuse::kNew], (unsigned long long)r.misses[soreuse::kShape],
+                                (unsigned long long)r.misses[soreuse::kUniforms],
+                                (unsigned long long)r.misses[soreuse::kInputGen],
+                                (unsigned long long)r.misses[soreuse::kInputLate],
+                                (unsigned long long)r.misses[soreuse::kOutput],
+                                (unsigned long long)r.misses[soreuse::kNoGen], (unsigned long long)r.verify_jobs,
+                                (unsigned long long)r.verify_bad_jobs, (unsigned long long)r.verify_bad_words);
+                so_reuse_.reset_stats();
+                so_reuse_.sweep(swap_count_, 600);
+            }
         }
         const uint64_t ok = s.kernels_ok, rejected = s.kernels_rejected;
         s = {};
@@ -17633,6 +17834,18 @@ private:
     std::vector<drawprep::SoSlot> so_gather_slots_;
     std::vector<drawprep::SoBuffer> so_gather_bufs_;
     drawprep::SoGatherScratch so_gather_scratch_;
+    // nusoport2 NWIIU_SO_LAND / NWIIU_SO_REUSE (runtime/so_land.h), default off
+    int so_land_mode_{soland::parse_mode(std::getenv("NWIIU_SO_LAND"))};
+    int so_reuse_mode_{soreuse::parse_mode(std::getenv("NWIIU_SO_REUSE"))};
+    struct SoLandStats {
+        uint64_t jobs{}, copy_ns{}, inval_ns{}, invalidates{}, merged{}, reused{}, unshaped{}, reuse_ns{};
+    } so_land_stats_;
+    std::vector<soland::Span> so_land_spans_;
+    soreuse::Table so_reuse_;
+    soreuse::Shape so_reuse_shape_;
+    std::vector<soreuse::Range> so_reuse_inputs_;
+    soreuse::Probe so_reuse_probe_;
+    bool so_reuse_active_{};
     SoPlanes so_planes_;
     std::vector<uint32_t> so_uni_, so_scalars_, so_fast_out_;
     uint64_t so_spike_ns_{};  // monotonic stream-out ns on the render thread (SPIKE so=)
