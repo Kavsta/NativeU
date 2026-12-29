@@ -177,7 +177,9 @@ __attribute__((constructor(101))) static void read_env_txt() {
     if (title == yexpwords::Title::pmcs) words += std::string("[env] ") + yexpwords::kPmcsMarker + "\n";
     if (yoshi) words += std::string("[env] ") + yexpwords::kMarker + (cores::allowed() ? " (core 3 usable)" : " (no core 3: async copy not defaulted)") + "\n";
     // (release defaults) one line a release smoke run asserts: debug=off, or the diagnostics that are on (yexp_debug.h)
-    words += "[yexp] " + yexpdebug::summary(env_get) + (YEXP_DEV_TOOLS ? " (dev tools built in)" : "") + "\n";
+    words += yexpdebug::boot_marker(env_get, YEXP_DEV_TOOLS) + "\n";
+    // the file log from here on: a player build keeps error lines only (YEXP_LOG=1 = everything)
+    yexpdebug::g_log_mode.store(yexpdebug::log_mode_from(env_get("YEXP_LOG"), YEXP_DEV_TOOLS));
     env_lines() = std::string("[env] --overlay ") + (overlay ? overlay : "(not given)") + " -> " + path + ": " +
                   (f ? "read OK" : "CANNOT BE READ") + ", " + std::to_string(count) + " words; game dir in effect " +
                   getenv("YEXP_GAME_DIR") + "\n" + words;
@@ -205,7 +207,7 @@ static void switch_start() {
     }
     // the run folder's name for a remote-test agent (as NativeU does): the console clock is not the host computer's, so a
     // harness reads this instead of guessing the stamp. Folder name only ("yexp-<unix>"), or the whole path on the fallback.
-    if (FILE* f = fopen("sdmc:/nxport/latest.txt", "w")) {
+    if (FILE* f = YEXP_DEV_TOOLS ? fopen("sdmc:/nxport/latest.txt", "w") : nullptr) {  // (agent only)
         const std::string& d = yexp::run_dir();
         const size_t cut = d.rfind('/');
         fprintf(f, "%s\n", d.compare(0, 18, "sdmc:/nxport/runs/") == 0 && cut != std::string::npos ? d.c_str() + cut + 1 : d.c_str());

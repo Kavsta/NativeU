@@ -1,5 +1,6 @@
 // SwitchWakerHD (this fork): the Switch parts of core.cpp, behind its marked hooks (core_switch.h): the
 // buffered SD-card log and its writer thread, heap statistics, libnx thread fixes and the guest memory window.
+#include "yexp/yexp_debug.h"
 #include "core_switch.h"
 
 #include <switch.h>
@@ -64,6 +65,7 @@ static void log_writer_start() {
 }
 
 static void log_sink(const char* line, size_t n) {
+    if (!yexpdebug::keep_log_line(line, n)) return;  // (nuswitchshared) a player build's quiet log: yexp_debug.h
     {
         std::lock_guard<std::mutex> lk(g_pending_mutex);
         if (g_log_pending.size() + n + 1 <= kLogPendingMax) {

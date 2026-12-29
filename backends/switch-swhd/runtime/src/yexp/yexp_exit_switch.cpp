@@ -424,12 +424,13 @@ keys::Chord g_exit_chords[] = {
      400'000'000ull},
     {"Plus + Minus", HidNpadButton_Plus | HidNpadButton_Minus, 2'000'000'000ull, 400'000'000ull}};
 std::atomic<uint32_t> g_exit_left_ms{0};  // the overlay's count down (0: no chord held)
-// YEXP_SHOT_CHORD (on unless "0"): ZL + ZR + Plus held 0.5 s -> the next presented frame as shot-<frame>.png
+// YEXP_SHOT_CHORD (developer builds: on unless "0"; player builds: none): ZL + ZR + Plus held 0.5 s -> the next presented frame as shot-<frame>.png
 // in the run folder (gfx/deko/capture.cpp, the YEXP_SHOT_AT_S path; g_shot_second = kUserShot names it)
 keys::Chord g_shot_chord{"ZL + ZR + Plus", HidNpadButton_ZL | HidNpadButton_ZR | HidNpadButton_Plus, 500'000'000ull,
                          200'000'000ull};
 void shot_buttons(uint64_t held, uint64_t now) {
-    static const bool on = keys::shot_chord_on(getenv("YEXP_SHOT_CHORD"));
+    // dev-only (USER 12-29): a player build (YEXP_DEV_TOOLS=OFF) never reads the word and has no chord
+    static const bool on = YEXP_DEV_TOOLS ? keys::shot_chord_on(getenv("YEXP_SHOT_CHORD")) : false;
     if (!on) return;
     if (g_shot_chord.step(keys::shot_chord_input(held, HidNpadButton_Minus), now) != keys::Chord::kFired) return;
     int idle = -1;

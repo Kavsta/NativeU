@@ -99,6 +99,31 @@ def check_source(root):
             fails.append(f"built-in default turns a diagnostic on: {key}={value}")
         if key in verify and value == "2":
             fails.append(f"built-in default asks a verify mode: {key}=2")
+    # one switch: YEXP_DEV_TOOLS OFF = the player build = base/generic's YEXP_RELEASE (no separate option); the boot
+    # marker and the quiet file log are wired in
+    cm = (root / "CMakeLists.txt").read_text()
+    off = cm[cm.index("if(YEXP_DEV_TOOLS)"):]
+    off = off[off.index("else()"):off.index("endif()\nendif()")]
+    if "add_compile_definitions(YEXP_DEV_TOOLS=0 YEXP_RELEASE=1)" not in off:
+        fails.append("CMakeLists: the YEXP_DEV_TOOLS=OFF branch must define YEXP_RELEASE=1 (one switch)")
+    if re.search(r"option\(YEXP_RELEASE\b", cm) or 'FATAL_ERROR "YEXP_RELEASE is not an option' not in cm:
+        fails.append("CMakeLists: YEXP_RELEASE must not be an option of its own")
+    if not re.search(r'option\(YEXP_DEV_TOOLS "[^"]*" OFF\)', cm):
+        fails.append("CMakeLists: YEXP_DEV_TOOLS must default to OFF")
+    main = (root / "runtime/src/yexp/yexp_main.cpp").read_text()
+    if "yexpdebug::boot_marker(env_get, YEXP_DEV_TOOLS)" not in main:
+        fails.append("yexp_main.cpp: the boot marker line (build=release debug=off) is gone")
+    if not re.search(r'^\s*yexpdebug::g_log_mode\.store\(yexpdebug::log_mode_from\(env_get\("YEXP_LOG"\), YEXP_DEV_TOOLS\)\);',
+                     main, re.M):
+        fails.append("yexp_main.cpp: the file log level is not set from YEXP_LOG / the build")
+    ex = (root / "runtime/src/yexp/yexp_exit_switch.cpp").read_text()
+    if not re.search(r'^\s*static const bool on = YEXP_DEV_TOOLS \? keys::shot_chord_on\(getenv\("YEXP_SHOT_CHORD"\)\) : false;',
+                     ex, re.M):
+        fails.append("yexp_exit_switch.cpp: the screenshot chord must be dev-only (not read in a player build)")
+    sink = (root / "runtime/src/platform/core_switch.cpp").read_text()
+    sink = sink[sink.index("static void log_sink("):]
+    if "if (!yexpdebug::keep_log_line(line, n)) return;" not in sink[:sink.index("\n}")]:
+        fails.append("core_switch.cpp: the log sink does not ask keep_log_line (a player build would log everything)")
     src = root / "runtime/src"
     for path in sorted(src.rglob("*.cpp")):
         rel = path.relative_to(src).as_posix()
@@ -128,6 +153,25 @@ int main() {
     expect(run({{"YEXP_STATS", "1"}}), "debug=on: YEXP_STATS=1");
     expect(run({{"YEXP_SO_AOT", "2"}, {"WWHD_FPS", "1"}}), "debug=on: WWHD_FPS=1,YEXP_SO_AOT=2");
     expect(run({{"YEXP_ROUTE", "sdmc:/r.txt"}}), "debug=on: YEXP_ROUTE=sdmc:/r.txt");
+    // the boot marker a player build prints with nothing set
+    const auto none = [](const char*) -> const char* { return nullptr; };
+    expect(yexpdebug::boot_marker(none, false), "[yexp] build=release debug=off");
+    expect(yexpdebug::boot_marker(none, true), "[yexp] build=dev debug=off");
+    // the file log: quiet after boot in a player build, full in a developer build, YEXP_LOG overrides
+    auto num = [&](int got, int want, const char* what) { if (got != want) { std::printf("%s: got %d want %d\n", what, got, want); bad++; } };
+    num(yexpdebug::g_log_mode.load(), -1, "log mode before the words");
+    num(yexpdebug::log_mode_from(nullptr, false), 0, "player log");
+    num(yexpdebug::log_mode_from("", false), 0, "player log, empty word");
+    num(yexpdebug::log_mode_from("1", false), 1, "player log, YEXP_LOG=1");
+    num(yexpdebug::log_mode_from(nullptr, true), 1, "dev log");
+    num(yexpdebug::log_mode_from("0", true), 0, "dev log, YEXP_LOG=0");
+    yexpdebug::g_log_mode.store(0);
+    num(yexpdebug::keep_log_line("[dk] frame 120 drawn", 20), 0, "quiet log keeps a plain line");
+    num(yexpdebug::keep_log_line("FATAL: out of memory", 20), 1, "quiet log drops a fatal line");
+    num(yexpdebug::keep_log_line("[fs] open failed: x", 19), 1, "quiet log drops a failure");
+    yexpdebug::g_log_mode.store(-1);
+    num(yexpdebug::keep_log_line("[dk] device", 11), 1, "boot lines kept");
+    expect(run({{"YEXP_LOG", "1"}}), "debug=on: YEXP_LOG=1");
     return bad ? 1 : 0;
 }
 '''

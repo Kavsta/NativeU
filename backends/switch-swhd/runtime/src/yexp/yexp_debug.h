@@ -4,13 +4,17 @@
 // Every diagnostic is OFF unless its word is set: tools/swhdbase/test_release_defaults.py checks that no built-in default
 // table turns one on and that this list covers every diagnostic word compiled into the NRO.
 #pragma once
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 
 namespace yexpdebug {
 // words that turn on a statistic, log, sampler, profiler, trace, dump, capture, probe, census, test hook, watchdog
 // change, the remote-test agent or an automated route (any value but "" and "0" is on)
 inline constexpr const char* kDiagWords[] = {
+    "YEXP_LOG",  // the full file log in a player build (it keeps the boot lines and errors only)
     "PMCS_RUN_SHOTS", "SCBL_AB_TRACE", "SCBL_COUNT_INVALIDATE", "SCBL_EVTRACE_AT", "SCBL_FPS", "SCBL_PROFILE",
     "SCBL_SHOW_FPS", "SCBL_STATS", "SCBL_TRACE_SURFACES", "WWHD_AUDIO_DUMP", "WWHD_AUDIO_MODE_TRACE",
     "WWHD_AX_GAMEPAD_TRACE", "WWHD_AX_STATS", "WWHD_CRASH_GUEST_MEMORY", "WWHD_DEBUG_FRAME_MS",
@@ -49,5 +53,32 @@ std::string summary(Get get) {
     for (const char* k : kVerifyWords)
         if (const char* v = get(k); v && std::strcmp(v, "2") == 0) add(k, v);
     return on_list.empty() ? "debug=off" : "debug=on: " + on_list;
+}
+
+// the boot marker: "[yexp] build=release debug=off" in a player build with nothing on
+template <class Get>
+std::string boot_marker(Get get, bool dev_tools) {
+    return std::string("[yexp] build=") + (dev_tools ? "dev" : "release") + " " + summary(get);
+}
+
+// ---- the file log's level (platform/core_switch.cpp's sink asks keep() for every line)
+// -1 = boot (every line, until the words are read), 0 = quiet (error lines only), 1 = full.
+// A player build is quiet after boot unless YEXP_LOG=1; a developer build is full unless YEXP_LOG=0.
+inline std::atomic<int> g_log_mode{-1};
+inline int log_mode_from(const char* v, bool dev_tools) {
+    if (v && *v) return std::strcmp(v, "0") != 0 ? 1 : 0;
+    return dev_tools ? 1 : 0;
+}
+inline bool is_error_line(const char* l, size_t n) {
+    static constexpr const char* kTokens[] = {"FATAL", "fatal", "ERROR", "error", "failed", "abort", "crash",
+                                              "WARNING", "unimplemented", "out of memory", "debug=on"};
+    const std::string_view line(l, n);
+    for (const char* t : kTokens)
+        if (line.find(t) != std::string_view::npos) return true;
+    return false;
+}
+inline bool keep_log_line(const char* l, size_t n) {
+    const int m = g_log_mode.load(std::memory_order_relaxed);
+    return m != 0 || is_error_line(l, n);
 }
 }  // namespace yexpdebug

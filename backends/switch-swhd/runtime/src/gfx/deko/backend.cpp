@@ -1609,7 +1609,9 @@ void frame_stats() {
             STATLOG("[dk] pacing: %s", pace.c_str());  // (this fork, #23)
             if (paceStats) LOG("[yexp] vblank %s", pace.c_str());
         }
-        if (std::string st = dynamicRes.steady_report(); !st.empty()) LOG("[yexp] dynres %s", st.c_str());
+        // (nuswitchshared) the 5 s dynres line: developer builds, or SCBL_STATS=1 (a player build logs nothing periodic)
+        if (YEXP_DEV_TOOLS || stats_logging())
+            if (std::string st = dynamicRes.steady_report(); !st.empty()) LOG("[yexp] dynres %s", st.c_str());
     }
     if (std::string passes = gpuPasses.report(); !passes.empty()) STATLOG("[dk] GPU passes: %s", passes.c_str());
     if (std::string sync = sync_report(frames); !sync.empty()) STATLOG("[dk] GPU sync %s", sync.c_str());
