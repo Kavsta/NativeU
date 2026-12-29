@@ -5,6 +5,7 @@
 // The thread sleeps on a user-mode event when the ring is empty, woken by new commands or
 // handed work only while it sleeps, and never longer than the runtime's short time limit.
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,14 @@
 
 static int game_core = -1, game_priority = -1, core = -1, asked_ok;
 static u64 mask;
+
+// The core the graphics thread will take if NX_WII_GX_THREAD=1, before the game's thread is
+// known (it can't take the game's core either way); -1 when it isn't asked for.
+int nx_wii_planned_gx_core(uint64_t core_mask) {
+  const char *asked = getenv("NX_WII_GX_THREAD");
+  if (!asked || strcmp(asked, "1")) return -1;
+  return nx_wii_gx_core(getenv("NX_WII_GX_CORE"), core_mask, -1, 0);
+}
 
 // Asked on the game's thread. No core of its own to have: the commands stay on the game's thread.
 int nx_gx_thread_wanted(void) {
@@ -36,12 +45,13 @@ void nx_gx_thread_placed(void) {
   const char *asked = getenv("NX_WII_GX_CORE");
   Result placed = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core), priority = 0;
   if (game_priority >= 0) priority = svcSetThreadPriority(CUR_THREAD_HANDLE, (u32)game_priority);
-  const char *audio = getenv("NX_WII_AUDIO_CORE");
   if (asked && *asked && !asked_ok) nx_wii_log("gx thread: NX_WII_GX_CORE=%s isn't a free core in mask %#llx", asked, (unsigned long long)mask);
   if (R_FAILED(placed)) nx_wii_log("gx thread: core %d refused (%#x): it shares the game's core", core, placed);
+  char audio[16] = "as started";
+  if (nx_wii_audio_core_placed >= 0) snprintf(audio, sizeof audio, "%d", nx_wii_audio_core_placed);
   nx_wii_log("threads: game core %d prio %#x | gx core %d (now on %u, set %#x) prio %#x (%#x) | sound output core %s | mask %#llx",
-             game_core, game_priority, core, svcGetCurrentProcessorNumber(), placed, game_priority, priority,
-             audio && *audio ? audio : "default", (unsigned long long)mask);
+             game_core, game_priority, core, svcGetCurrentProcessorNumber(), placed, game_priority, priority, audio,
+             (unsigned long long)mask);
 }
 
 static UEvent idle;

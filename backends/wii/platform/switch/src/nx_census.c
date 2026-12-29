@@ -12,6 +12,9 @@ int nx_census_on;
 static _Atomic uint64_t ticks[NX_CENSUS_KINDS], count[NX_CENSUS_KINDS], bytes[NX_CENSUS_KINDS];
 static uint64_t window_start;
 static unsigned frames;
+static _Atomic unsigned pictures;  // Shown since the start, census on or off (nx_clocks.c, nx_sampler.c).
+
+unsigned nx_census_pictures(void) { return atomic_load_explicit(&pictures, memory_order_relaxed); }
 
 uint64_t nx_census_start(void) { return nx_census_on ? armGetSystemTick() : 0; }
 
@@ -58,6 +61,7 @@ void nx_census_begin(void) {
 }
 
 void nx_census_thread(const char *name) {
+  nx_sampler_register(name);  // NX_WII_PROF_S: every named thread is sampled.
   if (!nx_census_on) return;
   s32 priority = 0;
   svcGetThreadPriority(&priority, CUR_THREAD_HANDLE);
@@ -65,6 +69,7 @@ void nx_census_thread(const char *name) {
 }
 
 void nx_census_frame(void) {
+  atomic_fetch_add_explicit(&pictures, 1, memory_order_relaxed);
   if (!nx_census_on) return;
   frames++;
   uint64_t now = armGetSystemTick();

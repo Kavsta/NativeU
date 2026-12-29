@@ -32,6 +32,7 @@ int wii_console_main(int count, char **arguments);
 #define NX_WII_RUN_NAME "wii"
 #endif
 static FILE *log_file;
+static volatile int log_core_word_ready;
 
 void nx_wii_log(const char *format, ...) {
   va_list list;
@@ -47,6 +48,17 @@ void nx_wii_log(const char *format, ...) {
 // the log is pushed out every second: a run stopped from outside still leaves its log.
 static void *flush_log(void *unused) {
   (void)unused;
+  // NX_WII_LOG_CORE=<n|auto>: off the game's core (libnx starts it on core 1, the game's), at its
+  // priority; auto as the sound's (nx_wii_side_core). Read once the env file is in.
+  for (int waited = 0; waited < 50 && !log_core_word_ready; waited++) svcSleepThread(10000000ll);
+  const char *core_word = getenv("NX_WII_LOG_CORE");
+  if (core_word && *core_word) {
+    u64 mask = 0;
+    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    int core = nx_wii_side_core(core_word, mask, 1, nx_wii_planned_gx_core(mask));
+    Result placed = core >= 0 ? svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core) : (Result)-1;
+    nx_wii_log("log: writer %s core %d (NX_WII_LOG_CORE=%s, rc %#x)", R_SUCCEEDED(placed) ? "on" : "not moved to", core, core_word, placed);
+  }
   for (;;) {
     svcSleepThread(1000000000ll);
     uint64_t start = nx_census_start();
@@ -120,6 +132,13 @@ int main(int count, char **arguments) {
   int read = nx_wii_load_env(env_file);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();
+  log_core_word_ready = 1;
+  // NX_WII_READBACK_ASYNC=1: picture copies land a picture later instead of waiting for the GPU as
+  // they're made (gx_copy.c, WII_RECOMP_READBACK_ASYNC), as memory can't be held here.
+  const char *readback = getenv("NX_WII_READBACK_ASYNC");
+  if (readback && !strcmp(readback, "1")) setenv("WII_RECOMP_READBACK_ASYNC", "1", 1);
+  nx_sampler_start();  // NX_WII_PROF_S: before any thread names itself.
+  nx_clocks_start();   // NX_WII_GPU_MHZ / NX_WII_CPU_MHZ / NX_WII_LOAD_BOOST: before the census reads the clocks.
   // NX_WII_GX_THREAD=1: the graphics commands on a core of their own (src/nx_gx_thread.c), with the
   // pipe's fast path unless NX_WII_PIPE_FAST=0; NX_WII_PIPE_FAST=1 alone takes the fast path only.
   const char *pipe_fast = nx_wii_pipe_fast_word(getenv("NX_WII_GX_THREAD"), getenv("NX_WII_PIPE_FAST"));
@@ -129,7 +148,12 @@ int main(int count, char **arguments) {
   nx_census_thread("main");
   {
     const char *t = getenv("NX_WII_GX_THREAD"), *c = getenv("NX_WII_GX_CORE"), *f = getenv("WII_RECOMP_PIPE_FAST");
-    nx_wii_log("switch: graphics commands %s (NX_WII_GX_THREAD=%s, NX_WII_GX_CORE=%s), pipe fast path %s",
+    {
+    const char *a = getenv("NX_WII_AUDIO_CORE"), *g = getenv("NX_WII_GPU_MHZ"), *c = getenv("NX_WII_CPU_MHZ"), *r = getenv("WII_RECOMP_READBACK_ASYNC");
+    nx_wii_log("switch: words NX_WII_AUDIO_CORE=%s NX_WII_GPU_MHZ=%s NX_WII_CPU_MHZ=%s, picture copies read back %s", a ? a : "",
+               g ? g : "", c ? c : "", r && !strcmp(r, "1") ? "without waiting (a picture late)" : "as made, waiting");
+  }
+  nx_wii_log("switch: graphics commands %s (NX_WII_GX_THREAD=%s, NX_WII_GX_CORE=%s), pipe fast path %s",
                t && !strcmp(t, "1") ? "asked on their own thread (gx_fifo.c decides; \"threads:\" line when it starts)" : "on the game's thread", t ? t : "", c ? c : "",
                f && !strcmp(f, "1") ? "on" : "off");
   }

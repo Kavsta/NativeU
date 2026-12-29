@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""The Switch sampler's file (src/nx_sampler.c: prof-samples.txt in the run folder, NX_WII_PROF_S) as a
+table of where each thread's time goes, named from the build's ELF.
+
+  wii_prof.py prof-samples.txt --elf build/kirby_nx.elf [--thread game] [--top 30] [--log kirby.log]
+  wii_prof.py prof-samples.txt --nm kirby_nx.nm.txt ...        # `aarch64-none-elf-nm -n <elf>` saved
+
+The file is swhd-base's YEXPPROFT1 text (base/cpuprof yexp_prof_text.h): a header, the thread tags,
+the program's base as loaded, then one sample a line: <thread> <frame>..., a frame being <hex> (inside
+the program, minus its base: the ELF's address from __start__), g<hex> (a guest return address, from
+the PowerPC stack) or x<hex> (anything else). The first frame is where the thread was (its pc), the
+second the lr, then the frame records the stack still holds.
+
+Per thread: the share of samples waiting in the kernel (the pc in one of libnx's svc stubs) against the
+rest ("busy": running, or ready and waiting for its core), then the busy samples' top functions by self
+time (the pc), by time inside (any frame, once a sample), and the guest functions the time was spent
+under (the innermost guest return address). Translated guest code is f_XXXXXXXX (its guest address).
+With --log, the sampler's line ("game thread N ms of processor a picture") turns shares into ms a picture.
+"""
+import argparse
+import bisect
+import collections
+import re
+import subprocess
+import sys
+
+GUEST = 1 << 63
+WAIT_LEAVES = ("svcWaitSynchronization", "svcWaitProcessWideKeyAtomic", "svcArbitrateLock", "svcSleepThread",
+               "svcWaitForAddress", "svcReplyAndReceive", "svcSendSyncRequest", "svcWaitSynchronizationSingle")
+
+
+class Bad(Exception):
+    pass
+
+
+def parse(text):
+    """-> (tags, base, [(thread, [frame...])]); frames: ("p", offset) | ("g", guest) | ("x", value)."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if not lines or not lines[0].startswith("YEXPPROFT1 "):
+        raise Bad("not a YEXPPROFT1 file")
+    try:
+        n = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        raise Bad("bad thread count")
+    if n < 0 or len(lines) < n + 2:
+        raise Bad("header cut off")
+    tags = lines[1:1 + n]
+    b = lines[1 + n].split()
+    if len(b) != 2 or b[0] != "base":
+        raise Bad("no base line")
+    base = int(b[1], 16)
+    records = []
+    for no, line in enumerate(lines[2 + n:], 3 + n):
+        parts = line.split(" ")
+        try:
+            thread = int(parts[0])
+            frames = []
+            for f in parts[1:]:
+                if f[0] in "gx":
+                    frames.append((f[0], int(f[1:], 16)))
+                else:
+                    frames.append(("p", int(f, 16)))
+        except (ValueError, IndexError):
+            raise Bad("line %d: bad record" % no)
+        if not 0 <= thread < n:
+            raise Bad("line %d: thread %d of %d" % (no, thread, n))
+        records.append((thread, frames))
+    return tags, base, records
+
+
+class Symbols:
+    """Text symbols from `nm -n`: an address -> the function holding it."""
+
+    def __init__(self, nm_text):
+        pairs = []
+        self.start = 0
+        for line in nm_text.splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            address, kind, name = parts
+            try:
+                value = int(address, 16)
+            except ValueError:
+                continue
+            if name == "__start__":
+                self.start = value
+            if kind in "tTwW":
+                pairs.append((value, name))
+        pairs.sort()
+        self.addresses = [a for a, _ in pairs]
+        self.names = [n for _, n in pairs]
+
+    def name(self, offset):
+        address = offset + self.start
+        i = bisect.bisect_right(self.addresses, address) - 1
+        return self.names[i] if i >= 0 else "?%x" % address
+
+
+GUEST_NAME = re.compile(r"^f_([0-9a-f]{8})$")
+
+
+def label(name):
+    m = GUEST_NAME.match(name)
+    return "%s (guest %s)" % (name, m.group(1)) if m else name
+
+
+def summarise(tags, records, symbols, thread=None, top=30, ms_per_picture=None):
+    out = []
+    wanted = [i for i, t in enumerate(tags) if thread is None or t == thread]
+    if thread is not None and not wanted:
+        raise Bad("no thread %r (threads: %s)" % (thread, ", ".join(tags)))
+    for t in wanted:
+        mine = [frames for th, frames in records if th == t]
+        if not mine:
+            out.append("thread %s: no samples" % tags[t])
+            continue
+        waits, busy = 0, []
+        for frames in mine:
+            leaf = symbols.name(frames[0][1]) if frames and frames[0][0] == "p" else None
+            if leaf in WAIT_LEAVES:
+                waits += 1
+            else:
+                busy.append(frames)
+        total = len(mine)
+        out.append("thread %s: %d samples, %.1f %% waiting in the kernel, %d busy" % (tags[t], total, 100.0 * waits / total, len(busy)))
+        if not busy:
+            continue
+        scale = None
+        if ms_per_picture is not None and tags[t] == "game":
+            scale = ms_per_picture / len(busy)  # The game thread's processor ms a picture over its busy samples.
+        self_count, inside, under = collections.Counter(), collections.Counter(), collections.Counter()
+        for frames in busy:
+            names = [symbols.name(v) if k == "p" else None for k, v in frames]
+            if names and names[0]:
+                self_count[names[0]] += 1
+            for n in set(n for n in names if n):
+                inside[n] += 1
+            guest = next((v for k, v in frames if k == "g"), None)
+            under["guest %08x" % guest if guest is not None else "(no guest frame)"] += 1
+
+        def table(title, counter):
+            out.append("  %s:" % title)
+            for name, count in counter.most_common(top):
+                share = 100.0 * count / len(busy)
+                ms = "  %6.2f ms/picture" % (count * scale) if scale is not None else ""
+                out.append("    %6.2f %%  %6d%s  %s" % (share, count, ms, label(name)))
+
+        table("self (where the pc was)", self_count)
+        table("inside (any frame)", inside)
+        table("under the guest return address", under)
+    return "\n".join(out)
+
+
+def ms_from_log(text):
+    found = re.findall(r"prof: .*game thread ([0-9.]+) ms of processor a picture", text)
+    return float(found[-1]) if found else None
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("samples")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--elf", help="the build's ELF (aarch64-none-elf-nm is run on it)")
+    g.add_argument("--nm", help="saved output of aarch64-none-elf-nm -n <elf>")
+    p.add_argument("--nm-tool", default="aarch64-none-elf-nm")
+    p.add_argument("--thread")
+    p.add_argument("--top", type=int, default=30)
+    p.add_argument("--log", help="the run's log: the sampler's ms a picture for the game thread")
+    a = p.parse_args(argv)
+    with open(a.samples) as f:
+        tags, _, records = parse(f.read())
+    if a.nm:
+        with open(a.nm) as f:
+            nm_text = f.read()
+    else:
+        nm_text = subprocess.run([a.nm_tool, "-n", a.elf], check=True, capture_output=True, text=True).stdout
+    ms = None
+    if a.log:
+        with open(a.log, errors="replace") as f:
+            ms = ms_from_log(f.read())
+    print(summarise(tags, records, Symbols(nm_text), a.thread, a.top, ms))
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Bad as e:
+        print("wii_prof: %s" % e, file=sys.stderr)
+        sys.exit(2)

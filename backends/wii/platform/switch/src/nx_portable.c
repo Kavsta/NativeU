@@ -215,3 +215,185 @@ const char *nx_wii_pipe_fast_word(const char *gx_thread, const char *pipe_fast) 
   if (gx_thread && !strcmp(gx_thread, "1")) return "1";
   return 0;
 }
+
+// ---- clocks (nx_clocks.c) ----
+// NX_WII_GPU_MHZ: an official Erista GPU step, as written ("384", "384.0", "460.8"), up to the
+// handheld top the USER allows for tests (460.8); kHz, or 0 for anything else.
+static const uint32_t gpu_steps_khz[] = {76800, 153600, 230400, 307200, 384000, 460800};
+uint32_t nx_wii_gpu_step_khz(const char *text) {
+  if (!text || !*text) return 0;
+  char *end;
+  double mhz = strtod(text, &end);
+  if (end == text || *end || !(mhz > 0) || mhz > 10000) return 0;
+  long long khz = (long long)(mhz * 1000.0 + 0.5);
+  for (size_t i = 0; i < sizeof gpu_steps_khz / sizeof *gpu_steps_khz; i++) {
+    if (khz == (long long)gpu_steps_khz[i]) return gpu_steps_khz[i];
+  }
+  return 0;
+}
+
+// NX_WII_CPU_MHZ: an official CPU clock for play, whole MHz: 1020 (the standard), 1224, 1581 (the
+// test arms' top). 1785 is the console's load boost only (NX_WII_LOAD_BOOST); anything else 0.
+uint32_t nx_wii_cpu_step_mhz(const char *text) {
+  static const uint32_t steps[] = {1020, 1224, 1581};
+  if (!text || !*text) return 0;
+  char *end;
+  long mhz = strtol(text, &end, 10);
+  if (end == text || *end) return 0;
+  for (size_t i = 0; i < sizeof steps / sizeof *steps; i++) {
+    if (mhz == (long)steps[i]) return steps[i];
+  }
+  return 0;
+}
+
+// NX_WII_LOAD_BOOST: 0 never (default); 1 the console's CPU boost (FastLoad, 1785 MHz; the GPU drops
+// to 76.8 meanwhile) from the start until the game has shown `boot_pictures` pictures, at most
+// BOOST_BOOT_S; 2 as 1, then again while no picture comes for `gap` seconds (a load), off at
+// the next picture, each time at most BOOST_ON_S and then BOOST_REST_S off.
+enum { BOOST_BOOT_PICTURES = 300, BOOST_BOOT_S = 90, BOOST_ON_S = 30, BOOST_REST_S = 10 };
+void nx_wii_boost_init(NxBoost *boost, const char *mode, double now) {
+  memset(boost, 0, sizeof *boost);
+  boost->mode = mode && (!strcmp(mode, "1") || !strcmp(mode, "2")) ? mode[0] - '0' : 0;
+  boost->boot_pictures = BOOST_BOOT_PICTURES;
+  boost->gap = 1.0;
+  boost->start = boost->last_change = boost->off_since = now;
+  boost->booting = boost->mode > 0;
+}
+
+int nx_wii_boost_step(NxBoost *boost, double now, unsigned pictures) {
+  if (!boost->mode) return 0;
+  int new_picture = pictures != boost->last_pictures;
+  if (new_picture) boost->last_pictures = pictures, boost->last_change = now;
+  if (boost->booting) {
+    if (pictures >= boost->boot_pictures || now - boost->start >= BOOST_BOOT_S) {
+      boost->booting = 0;
+      if (boost->on) {
+        boost->on = 0, boost->off_since = now, boost->transitions++;
+        return -1;
+      }
+      return 0;
+    }
+    if (!boost->on) {
+      boost->on = 1, boost->on_since = now, boost->transitions++;
+      return 1;
+    }
+    return 0;
+  }
+  if (boost->on) {
+    if (new_picture || now - boost->on_since >= BOOST_ON_S) {
+      boost->on = 0, boost->off_since = now, boost->transitions++;
+      return -1;
+    }
+    return 0;
+  }
+  if (boost->mode == 2 && now - boost->last_change >= boost->gap && now - boost->off_since >= BOOST_REST_S) {
+    boost->on = 1, boost->on_since = now, boost->transitions++;
+    return 1;
+  }
+  return 0;
+}
+
+// A core for work beside the game (the sound's output, the log's writer, the sampler): "auto"
+// takes core 0 (the main thread's, which only polls the pads) or else 3, one the process may
+// use and that isn't `avoid_a` or `avoid_b` (the game's and the graphics thread's; -1 none);
+// a number 0-3 in the mask is taken as given. -1: none (the thread stays where it starts).
+int nx_wii_side_core(const char *asked, uint64_t core_mask, int avoid_a, int avoid_b) {
+  if (!asked || !*asked) return -1;
+  if (!strcmp(asked, "auto")) {
+    static const int order[] = {0, 3};
+    for (int i = 0; i < 2; i++) {
+      int n = order[i];
+      if ((core_mask >> n & 1) && n != avoid_a && n != avoid_b) return n;
+    }
+    return -1;
+  }
+  char *end;
+  long n = strtol(asked, &end, 10);
+  if (end == asked || *end || n < 0 || n > 3 || !(core_mask >> n & 1)) return -1;
+  return (int)n;
+}
+
+// ---- the sampler's file (nx_sampler.c), as swhd-base's yexp_prof_text.h writes it ----
+//   YEXPPROFT1 <threads> / one tag a line / base <hex> / <thread> <frame>... a record a line,
+// a frame: <hex> inside the program (minus its base), g<hex> a guest return address, x<hex> other.
+int nx_prof_frame_text(char *out, size_t size, uint64_t frame, uint64_t base) {
+  if (frame & NX_PROF_GUEST) return snprintf(out, size, "g%llx", (unsigned long long)(frame & ~NX_PROF_GUEST));
+  if (frame >= base && frame - base < (1ull << 32)) return snprintf(out, size, "%llx", (unsigned long long)(frame - base));
+  return snprintf(out, size, "x%llx", (unsigned long long)frame);
+}
+
+int nx_prof_record_text(char *out, size_t size, uint32_t thread, const uint64_t *frames, uint32_t count, uint64_t base) {
+  int at = snprintf(out, size, "%u", thread);
+  for (uint32_t i = 0; i < count && at > 0 && (size_t)at + 1 < size; i++) {
+    out[at++] = ' ';
+    out[at] = 0;
+    at += nx_prof_frame_text(out + at, size - (size_t)at, frames[i], base);
+  }
+  if (at < 0 || (size_t)at + 2 > size) return -1;  // Cut off: the caller's line is too small.
+  out[at++] = '\n';
+  out[at] = 0;
+  return at;
+}
+
+// The host's call chain from a paused thread: pc, lr, then the frame records (x29 -> {x29, x30})
+// while they stay inside [low, high) of the thread's stack and climb. `frames` holds at most `most`.
+uint32_t nx_prof_host_chain(uint64_t pc, uint64_t lr, uint64_t fp, uint64_t low, uint64_t high, uint64_t *frames, uint32_t most) {
+  uint32_t n = 0;
+  if (n < most) frames[n++] = pc;
+  if (lr && n < most) frames[n++] = lr;
+  while (n < most && fp >= low && fp + 16 <= high && !(fp & 7)) {
+    const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
+    uint64_t next = record[0], back = record[1];
+    if (!back) break;
+    frames[n++] = back;
+    if (next <= fp) break;
+    fp = next;
+  }
+  return n;
+}
+
+// The guest's call chain from r1: each frame's back chain, and the return address its caller's
+// frame keeps one word after it (the PowerPC EABI's LR save word), while both stay in guest
+// memory (`word` says 0 for a place that isn't) and the chain climbs. Return addresses are kept
+// only inside [code_low, code_high), tagged NX_PROF_GUEST.
+uint32_t nx_prof_guest_chain(uint32_t sp, int (*word)(uint32_t address, uint32_t *value), uint32_t code_low, uint32_t code_high,
+                             uint64_t *frames, uint32_t n, uint32_t most) {
+  for (int depth = 0; n < most && depth < 32; depth++) {
+    uint32_t next, back;
+    if ((sp & 3) || !word(sp, &next)) break;
+    if (next <= sp || (next & 3) || !word(next + 4, &back)) break;
+    if (back >= code_low && back < code_high) frames[n++] = NX_PROF_GUEST | back;
+    sp = next;
+  }
+  return n;
+}
+
+// NX_WII_PROF_S: seconds to sample, 1-120 (0 or anything else: off); NX_WII_PROF_AFTER: pictures
+// shown before it starts (default 0), or "slow": once the game runs slow (nx_prof_slow).
+int nx_prof_words(const char *seconds, const char *after, double *out_seconds, unsigned *out_after) {
+  *out_seconds = 0;
+  *out_after = 0;
+  if (!seconds || !*seconds) return 0;
+  char *end;
+  double s = strtod(seconds, &end);
+  if (end == seconds || *end || !(s >= 1) || s > 120) return 0;
+  if (after && !strcmp(after, "slow")) {
+    *out_after = NX_PROF_AFTER_SLOW;
+  } else if (after && *after) {
+    unsigned long n = strtoul(after, &end, 10);
+    if (end != after && !*end && n < 1000000) *out_after = (unsigned)n;
+  }
+  *out_seconds = s;
+  return 1;
+}
+
+// NX_WII_PROF_AFTER=slow: past the first PROF_SLOW_FROM pictures (boot and menus), the last five
+// seconds' pictures (`seconds[0..4]`, one count a second) came at 1 to 29 a second: a busy scene, not
+// a menu at 60 and not a load (none).
+enum { PROF_SLOW_FROM = 600 };
+int nx_prof_slow(unsigned pictures, const unsigned seconds[5]) {
+  if (pictures < PROF_SLOW_FROM) return 0;
+  unsigned sum = 0;
+  for (int i = 0; i < 5; i++) sum += seconds[i];
+  return sum >= 5 && sum < 150;
+}

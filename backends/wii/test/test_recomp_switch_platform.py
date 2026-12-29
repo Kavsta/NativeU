@@ -115,3 +115,112 @@ class DekoLogic(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def load_prof_tool():
+    spec = importlib.util.spec_from_file_location("wii_prof", TOOLS / "wii_prof.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+NM = """0000000000000000 a __start__
+0000000000001000 T svcWaitSynchronization
+0000000000001010 T svcSleepThread
+0000000000002000 T hw_write
+0000000000002400 t feed_stream
+0000000000003000 T f_80012340
+0000000000003800 T f_80045670
+0000000000004000 D some_data
+"""
+# Threads: game (0), gx (1). Offsets are ELF addresses (__start__ is 0).
+SAMPLES = """YEXPPROFT1 2
+game
+gx
+base 7100000000
+0 3010 3804 g80045674 g80001000
+0 3020 3804 g80045674
+0 2004 2410 3010 g80012344
+0 2008 3010 3014
+0 1004 3010
+1 1014 x10
+1 2404
+"""
+
+
+class ProfileTable(unittest.TestCase):
+    """tools/wii_prof.py: the sampler's text file named from nm's symbols (synthetic data)."""
+
+    def setUp(self):
+        self.tool = load_prof_tool()
+
+    def test_parse_reads_tags_base_and_frames(self):
+        tags, base, records = self.tool.parse(SAMPLES)
+        self.assertEqual(tags, ["game", "gx"])
+        self.assertEqual(base, 0x7100000000)
+        self.assertEqual(records[0], (0, [("p", 0x3010), ("p", 0x3804), ("g", 0x80045674), ("g", 0x80001000)]))
+        self.assertEqual(records[5], (1, [("p", 0x1014), ("x", 0x10)]))
+
+    def test_parse_refuses_damaged_files(self):
+        for text in ("", "YEXPPROFT2 1\na\nbase 0\n", "YEXPPROFT1 1\na\n", "YEXPPROFT1 1\na\nbase 0\n1 10\n",
+                     "YEXPPROFT1 1\na\nbase 0\n0 zz\n", "YEXPPROFT1 1\na\nbase 0\n0 g\n"):
+            with self.assertRaises(self.tool.Bad, msg=text):
+                self.tool.parse(text)
+
+    def test_symbols_take_text_only_and_the_start(self):
+        symbols = self.tool.Symbols(NM)
+        self.assertEqual(symbols.name(0x3010), "f_80012340")
+        self.assertEqual(symbols.name(0x37ff), "f_80012340")
+        self.assertEqual(symbols.name(0x3800), "f_80045670")
+        self.assertEqual(symbols.name(0x4010), "f_80045670")  # Data isn't a function: the last one before.
+        moved = self.tool.Symbols(NM.replace("0000000000000000 a __start__", "0000000000001000 a __start__"))
+        self.assertEqual(moved.name(0x2010), "f_80012340")  # Offsets count from __start__.
+
+    def test_summary_splits_waits_and_ranks_self_inside_and_guest(self):
+        tags, _, records = self.tool.parse(SAMPLES)
+        text = self.tool.summarise(tags, records, self.tool.Symbols(NM), top=30, ms_per_picture=40.0)
+        lines = text.splitlines()
+        self.assertIn("thread game: 5 samples, 20.0 % waiting in the kernel, 4 busy", lines)
+        self.assertIn("thread gx: 2 samples, 50.0 % waiting in the kernel, 1 busy", lines)
+        game = lines[lines.index("thread game: 5 samples, 20.0 % waiting in the kernel, 4 busy"):lines.index("thread gx: 2 samples, 50.0 % waiting in the kernel, 1 busy")]
+        self_part = game[game.index("  self (where the pc was):") + 1:game.index("  inside (any frame):")]
+        # 2 of 4 busy samples in f_80012340, 2 in hw_write; 40 ms a picture over 4 busy samples = 10 ms each.
+        self.assertEqual(self_part[0], "     50.00 %       2   20.00 ms/picture  f_80012340 (guest 80012340)")
+        self.assertEqual(self_part[1], "     50.00 %       2   20.00 ms/picture  hw_write")
+        inside = game[game.index("  inside (any frame):") + 1:game.index("  under the guest return address:")]
+        self.assertEqual(inside[0], "    100.00 %       4   40.00 ms/picture  f_80012340 (guest 80012340)")
+        under = game[game.index("  under the guest return address:") + 1:]
+        self.assertEqual(under[0], "     50.00 %       2   20.00 ms/picture  guest 80045674")
+        self.assertIn("     25.00 %       1   10.00 ms/picture  guest 80012344", under)
+        self.assertIn("     25.00 %       1   10.00 ms/picture  (no guest frame)", under)
+        gx = lines[lines.index("thread gx: 2 samples, 50.0 % waiting in the kernel, 1 busy"):]
+        self.assertIn("    100.00 %       1  feed_stream", gx)  # No ms for threads other than the game's.
+
+    def test_one_thread_and_top(self):
+        tags, _, records = self.tool.parse(SAMPLES)
+        text = self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="gx", top=1)
+        self.assertNotIn("thread game", text)
+        with self.assertRaises(self.tool.Bad):
+            self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="sound")
+        text = self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="game", top=1)
+        self.assertEqual(sum(1 for line in text.splitlines() if "%" in line and "samples" not in line), 3)
+
+    def test_log_line_gives_ms_and_the_command_line_runs(self):
+        log = "prof: 20 samples in 20.0 s (260 pictures), 0 failed (last 0), paused 9.0 us a sample (worst 40 us); game thread 63.5 ms of processor a picture\n"
+        self.assertEqual(self.tool.ms_from_log(log), 63.5)
+        self.assertIsNone(self.tool.ms_from_log("nothing"))
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {name: Path(folder) / name for name in ("s.txt", "nm.txt", "log.txt")}
+            paths["s.txt"].write_text(SAMPLES)
+            paths["nm.txt"].write_text(NM)
+            paths["log.txt"].write_text(log)
+            result = subprocess.run([sys.executable, "-I", str(TOOLS / "wii_prof.py"), str(paths["s.txt"]), "--nm", str(paths["nm.txt"]),
+                                     "--log", str(paths["log.txt"]), "--thread", "game"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("31.75 ms/picture  hw_write", result.stdout)  # 63.5 / 4 busy * 2.
+            self.assertIn("15.88 ms/picture  feed_stream", result.stdout)
+            paths["s.txt"].write_text("nope\n")
+            result = subprocess.run([sys.executable, "-I", str(TOOLS / "wii_prof.py"), str(paths["s.txt"]), "--nm", str(paths["nm.txt"])],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("not a YEXPPROFT1 file", result.stderr)

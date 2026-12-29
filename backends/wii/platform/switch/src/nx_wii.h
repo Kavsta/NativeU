@@ -1,5 +1,6 @@
 // Switch: what the Horizon platform files share.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 // The folder on the SD card that holds everything (env.txt, disc/, saves, logs).
@@ -32,5 +33,32 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
 int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.
 uint64_t nx_glsl_key(int kind, const char *text);    // A shader text's key (FNV-1a 64, salted by stage).
 char *nx_dirname(char *path);                        // POSIX dirname.
+// Clocks (nx_clocks.c: NX_WII_GPU_MHZ, NX_WII_CPU_MHZ, NX_WII_LOAD_BOOST), tested on the host.
+uint32_t nx_wii_gpu_step_khz(const char *text);
+uint32_t nx_wii_cpu_step_mhz(const char *text);
+typedef struct {
+  int mode, on, booting;
+  unsigned boot_pictures, last_pictures, transitions;
+  double start, gap, last_change, on_since, off_since;
+} NxBoost;
+void nx_wii_boost_init(NxBoost *boost, const char *mode, double now);
+int nx_wii_boost_step(NxBoost *boost, double now, unsigned pictures);  // +1 boost on, -1 off, 0 as it is.
+int nx_wii_side_core(const char *asked, uint64_t core_mask, int avoid_a, int avoid_b);
+void nx_clocks_start(void);  // nx_clocks.c, on the console.
+// The sampler (nx_sampler.c: NX_WII_PROF_S, NX_WII_PROF_AFTER) and its file's text, tested on the host.
+#define NX_PROF_GUEST (1ull << 63)
+int nx_prof_frame_text(char *out, size_t size, uint64_t frame, uint64_t base);
+int nx_prof_record_text(char *out, size_t size, uint32_t thread, const uint64_t *frames, uint32_t count, uint64_t base);
+uint32_t nx_prof_host_chain(uint64_t pc, uint64_t lr, uint64_t fp, uint64_t low, uint64_t high, uint64_t *frames, uint32_t most);
+uint32_t nx_prof_guest_chain(uint32_t sp, int (*word)(uint32_t address, uint32_t *value), uint32_t code_low, uint32_t code_high,
+                             uint64_t *frames, uint32_t n, uint32_t most);
+#define NX_PROF_AFTER_SLOW 0xffffffffu  // NX_WII_PROF_AFTER=slow.
+int nx_prof_words(const char *seconds, const char *after, double *out_seconds, unsigned *out_after);
+int nx_prof_slow(unsigned pictures, const unsigned seconds[5]);
+void nx_sampler_start(void);                 // nx_sampler.c: reads the words; a thread when asked.
+void nx_sampler_register(const char *tag);   // The calling thread, sampled when the sampler runs.
+// The sound output's and the log writer's cores as placed (-1: where they started), for the threads line.
+extern int nx_wii_audio_core_placed;
+int nx_wii_planned_gx_core(uint64_t core_mask);  // nx_gx_thread.c.
 // gx_nx.c: writes a shader text once to NX_WII_ROOT/glsl/<key>.<v|f>.glsl (NX_WII_DUMP_GLSL=0: never).
 void nx_wii_dump_glsl(int kind, uint64_t key, const char *text);

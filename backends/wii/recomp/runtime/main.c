@@ -37,6 +37,7 @@ Cpu cpu;
 #endif
 
 #ifdef __SWITCH__
+#include "../../platform/switch/src/nx_census.h"  // The game thread's line, and the sampler's (NX_WII_PROF_S).
 // Horizon commits a thread's stack when it starts. TODO(switch): size from the deepest run measured.
 #define STACK_BYTES (16u * 1024u * 1024u)
 #else
@@ -110,6 +111,9 @@ static void *run(void *unused) {
 #endif
   stage_sample_thread(0);
   cpu_log_thread(CPU_LOG_GAME);
+#ifdef __SWITCH__
+  nx_census_thread("game");
+#endif
   fill_code_slots();
   uint32_t entry = load_program(&boot);
   set_up_low_memory(&boot);

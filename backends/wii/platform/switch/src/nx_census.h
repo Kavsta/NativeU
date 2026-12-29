@@ -26,7 +26,8 @@ extern int nx_census_on;
 uint64_t nx_census_start(void);  // The tick now, or 0 when off.
 void nx_census_add(int kind, uint64_t start, uint64_t bytes);
 void nx_census_begin(void);      // Reads NX_WII_CENSUS; logs the clocks and the core mask.
-void nx_census_thread(const char *name);  // Logs the calling thread's core (when on).
-void nx_census_frame(void);      // Once a picture: every 5 s, a line, and the totals start over.
+void nx_census_thread(const char *name);  // Logs the calling thread's core (when on); the sampler takes it.
+void nx_census_frame(void);
+unsigned nx_census_pictures(void);  // Pictures shown since the start (counted with the census off too).      // Once a picture: every 5 s, a line, and the totals start over.
 // The line for `totals` over `frames` pictures in `seconds` (ticks at `tick_hz`); its length.
 int nx_census_format(const NxCensusTotals *totals, unsigned frames, double seconds, double tick_hz, char *out, int size);
