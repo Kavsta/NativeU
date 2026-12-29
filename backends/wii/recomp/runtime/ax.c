@@ -9,6 +9,9 @@
 // The versions differ by checksum: the GameCube's 5 ms frames and command set (with one
 // older layout and mixer), the Wii's 3 ms frames, its older command numbering, and its
 // three parameter block layouts.
+#include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -757,8 +760,81 @@ static void wii_run_list(void) {
 // Dolphin's AX_EMPTY_COMMAND_LIST_CYCLES: some games hang if the yield comes sooner.
 #define LIST_CYCLES 2500u
 
-enum { WAIT_LIST_SIZE, WAIT_LIST_ADDRESS, WAIT_NEXT_TASK };
+enum { WAIT_LIST_SIZE, WAIT_LIST_ADDRESS, WAIT_NEXT_TASK, MIXING };
 static int mail_state;
+
+// WII_RECOMP_MIX_WORKER=1 (the Switch: NX_WII_MIX_WORKER=1): the list runs on a thread of its own (the Switch
+// places it through ax_worker_placed, set before the game starts: NX_WII_MIX_CORE), not on the game's thread inside its mail write. The
+// game's thread copies the list and hands it over; the yield mail is sent once the worker is done, from the
+// next mailbox read or update check (collect), so to the game the processor only takes longer, as the real
+// one does. Every mail the game writes meanwhile, and a restart, wait for the worker first. The list's run
+// is the same code on the same memory: its writes are the same bytes (test_recomp_ax.py, worker on and off).
+void (*ax_worker_placed)(void);
+static struct {
+  int wanted;  // -1 not read yet.
+  pthread_t thread;
+  pthread_mutex_t lock;
+  pthread_cond_t wake;
+  int started, job;           // job: a list handed over, under lock.
+  _Atomic int running;        // Handed over and not yet done.
+  _Atomic uint64_t lists, waits;
+} worker = {.wanted = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
+
+static void run_list_now(void) {
+  if (ax.wii) wii_run_list();
+  else gc_run_list();
+  ax.list_size = 0;
+}
+
+static void *mix_worker(void *unused) {
+  (void)unused;
+  if (ax_worker_placed) ax_worker_placed();
+  for (;;) {
+    pthread_mutex_lock(&worker.lock);
+    while (!worker.job) pthread_cond_wait(&worker.wake, &worker.lock);
+    worker.job = 0;
+    pthread_mutex_unlock(&worker.lock);
+    run_list_now();
+    atomic_fetch_add_explicit(&worker.lists, 1, memory_order_relaxed);
+    atomic_store_explicit(&worker.running, 0, memory_order_release);
+  }
+  return 0;
+}
+
+static int mix_worker_on(void) {
+  if (worker.wanted < 0) {
+    const char *asked = getenv("WII_RECOMP_MIX_WORKER");
+    worker.wanted = asked && !strcmp(asked, "1");
+    if (worker.wanted) {
+      pthread_attr_t attributes;
+      pthread_attr_init(&attributes);
+      pthread_attr_setstacksize(&attributes, 256u * 1024u);
+      worker.started = pthread_create(&worker.thread, &attributes, mix_worker, 0) == 0;
+      if (!worker.started) worker.wanted = 0;
+      fprintf(stderr, "sound: AX mix %s\n", worker.started ? "on a worker thread" : "on the game's thread (no worker thread)");
+    }
+  }
+  return worker.wanted;
+}
+
+// The game's thread: the worker's yield, once it is done (wait: until it is).
+static void mix_collect_now(int wait) {
+  if (mail_state != MIXING) return;
+  if (atomic_load_explicit(&worker.running, memory_order_acquire)) {
+    if (!wait) return;
+    atomic_fetch_add_explicit(&worker.waits, 1, memory_order_relaxed);
+    while (atomic_load_explicit(&worker.running, memory_order_acquire)) sched_yield();
+  }
+  dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);
+  mail_state = WAIT_NEXT_TASK;
+}
+static void ax_collect(void) { mix_collect_now(0); }
+static int ax_busy(void) { return mail_state == MIXING; }
+
+void ax_worker_report(uint64_t *lists, uint64_t *waits) {
+  *lists = atomic_load(&worker.lists);
+  *waits = atomic_load(&worker.waits);
+}
 
 // The Wii's versions (UCodes.cpp); dsp.c sends the GameCube's here too.
 static int is_wii(uint32_t crc) {
@@ -770,6 +846,9 @@ static int is_wii(uint32_t crc) {
 }
 
 static void ax_start(void) {
+  if (mail_state == MIXING) {  // A restart while the worker runs: it finishes first, its answer dropped.
+    while (atomic_load_explicit(&worker.running, memory_order_acquire)) sched_yield();
+  }
   memset(&ax, 0, sizeof ax);
   ax.crc = dsp_program_crc();
   ax.wii = is_wii(ax.crc);
@@ -783,6 +862,7 @@ static void ax_start(void) {
 }
 
 static void ax_mail(uint32_t mail) {
+  mix_collect_now(1);  // The real program reads no mail while it runs a list.
   switch (mail_state) {
   case WAIT_LIST_SIZE:
     if ((mail & TASK_MAIL_MASK) == MAIL_LIST) {
@@ -796,9 +876,18 @@ static void ax_mail(uint32_t mail) {
     uint64_t started = time_base();
     int zone = gx_zone_enter(ZONE_GAME_AUDIO);
     copy_list(mail, ax.list_size);
-    if (ax.wii) wii_run_list();
-    else gc_run_list();
-    ax.list_size = 0;
+    if (mix_worker_on()) {
+      atomic_store_explicit(&worker.running, 1, memory_order_relaxed);
+      mail_state = MIXING;
+      pthread_mutex_lock(&worker.lock);
+      worker.job = 1;
+      pthread_cond_signal(&worker.wake);
+      pthread_mutex_unlock(&worker.lock);
+      gx_zone_leave(zone);
+      stage_add(STAGE_AUDIO, time_base() - started);
+      break;
+    }
+    run_list_now();
     gx_zone_leave(zone);
     stage_add(STAGE_AUDIO, time_base() - started);
     dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);
@@ -821,4 +910,4 @@ static void ax_update(void) {
   if (dsp_needs_resume_mail()) dsp_push_mail(DSP_MAIL_RESUME, 1, 0);
 }
 
-const DspProgram ax_program = {"AX", ax_start, ax_mail, ax_update};
+const DspProgram ax_program = {"AX", ax_start, ax_mail, ax_update, ax_collect, ax_busy};

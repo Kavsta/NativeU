@@ -20,6 +20,21 @@
 enum { OUT_RATE = 48000, IN_FRAMES = AUDIO_FRAME_SAMPLES * 10, OUT_FRAMES = IN_FRAMES * 3 / 2, MAX_BUFFERS = 8 };
 _Static_assert(AUDIO_SAMPLE_RATE == 32000 && AUDIO_CHANNELS == 2, "the resampler is written for 32 kHz stereo");
 
+// The AX mix's worker (WII_RECOMP_MIX_WORKER=1, ax.c): NX_WII_MIX_CORE (default 0; a core the process has and
+// not the game's), priority 0x2c: under the sound output (0x2b), over the game's thread (0x3b).
+extern void (*ax_worker_placed)(void);
+static void mix_worker_placed(void) {
+  u64 mask = 0;
+  svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+  const char *word = getenv("NX_WII_MIX_CORE");
+  int core = nx_wii_mix_core(word, mask, 1);
+  Result placed = core >= 0 ? svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core) : 0;
+  Result priority = svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2c);
+  nx_census_thread("mix");
+  nx_wii_log("sound: AX mix worker on core %d (%#x), priority 0x2c (%#x)%s", core, placed, priority,
+             word && *word && core < 0 ? " (NX_WII_MIX_CORE not usable: left where it started)" : "");
+}
+
 static AudioOutBuffer buffers[MAX_BUFFERS];
 static NxAudioPlan plan;
 int nx_wii_audio_core_placed = -1;
@@ -68,6 +83,14 @@ int audio_output_open(void) {
     core_word = automatic;
   }
   nx_wii_audio_plan(core_word, getenv("NX_WII_AUDIO_BUFFERS"), mask, &plan);
+  // The mix on its worker answers a little later: one more 30 ms buffer queued as a cushion, unless set.
+  const char *mix = getenv("WII_RECOMP_MIX_WORKER");
+  if (mix && !strcmp(mix, "1")) {
+    ax_worker_placed = mix_worker_placed;
+    const char *asked = getenv("NX_WII_AUDIO_BUFFERS");
+    if ((!asked || !*asked) && plan.buffers < MAX_BUFFERS) plan.buffers++;
+    nx_wii_log("sound: mix worker on: %d output buffers", plan.buffers);
+  }
   size_t bytes = (OUT_FRAMES * 2 * sizeof(int16_t) + 0xfff) & ~(size_t)0xfff;
   for (int i = 0; i < plan.buffers; i++) {
     void *data = memalign(0x1000, bytes);

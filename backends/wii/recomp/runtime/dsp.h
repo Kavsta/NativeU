@@ -39,6 +39,11 @@ typedef struct {
   void (*start)(void);
   void (*mail)(uint32_t mail);  // A mail from the game.
   void (*update)(void);         // Every millisecond.
+  // Optional (AX with WII_RECOMP_MIX_WORKER=1): work running on another thread. `collect` sends what it
+  // answers once it is done (on the game's thread: before a mailbox read and at every update check), and
+  // `busy` says it is still running, so the game's idle wait comes back soon.
+  void (*collect)(void);
+  int (*busy)(void);
 } DspProgram;
 
 void dsp_start(void);

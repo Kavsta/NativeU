@@ -414,6 +414,7 @@ int dsp_read(uint32_t address, int bytes, uint32_t *value) {
     return 1;
   }
   uint32_t mail = address < MAILBOX_FROM_DSP ? to_dsp : 0;
+  if (address >= MAILBOX_FROM_DSP && current.program && current.program->collect) current.program->collect();
   if (address == MAILBOX_FROM_DSP) {
     uint32_t high = read_high();
     *value = bytes == 4 ? high << 16 | read_low() : high;
@@ -473,6 +474,7 @@ void dsp_update(uint64_t now) {
     interpret(now, MOST_CYCLES_OWED);
     return;
   }
+  if (current.program && current.program->collect) current.program->collect();
   if (now < next_update) return;
   next_update = now + UPDATE_TICKS;
   if (current.program) current.program->update();
@@ -481,6 +483,11 @@ void dsp_update(uint64_t now) {
 uint64_t dsp_next_due(void) {
   if (interpreting && !dsp_lle_halted()) return time_base() + UPDATE_TICKS;  // It runs while the game sleeps.
   uint64_t due = later_count ? later[later_first].due : 0;
+  // A mix on its worker: back soon to send its answer (about a tenth of a millisecond).
+  if (current.program && current.program->busy && current.program->busy()) {
+    uint64_t soon = time_base() + UPDATE_TICKS / 10 + 1;
+    if (!due || soon < due) due = soon;
+  }
   for (uint32_t i = 0; i < TIMERS; i++) {
     if (timers[i] && (!due || timers[i] < due)) due = timers[i];
   }

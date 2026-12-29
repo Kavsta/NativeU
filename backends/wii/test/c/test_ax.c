@@ -51,6 +51,9 @@ static void run_list(const uint16_t *list, int words) {
   sent_count = 0;
   ax_program.mail(0xbabe0000u | (uint32_t)words);
   ax_program.mail(LIST);
+  // WII_RECOMP_MIX_WORKER=1: the list runs on the worker; its yield comes once it's done (as the game's next
+  // mailbox read or update check collects it).
+  while (ax_program.busy && ax_program.busy()) ax_program.collect();
 }
 
 // Where a word of Dolphin's largest Wii block (AXPBWii) is in memory, for each layout.
@@ -296,7 +299,89 @@ static void test_unmixed_depop_cleared(void) {
   CHECK_EQ(sample_at(OUTPUT + 2), 1000);
 }
 
-int main(void) {
+// Made-up frames for comparing the list's writes with and without the worker (test_recomp_ax.py runs this twice):
+// a chain of voices with random volumes, filters, rates and formats over random samples, aux mixes, the output
+// and the remotes, the voices' fields changed between frames as a game does. Prints one hash of every frame's
+// memory and mail.
+static uint64_t random_state = 0x2545f4914f6cdd1dull;
+static uint32_t next_random(void) {
+  random_state ^= random_state << 13;
+  random_state ^= random_state >> 7;
+  random_state ^= random_state << 17;
+  return (uint32_t)(random_state >> 11);
+}
+enum { VOICES = 12, RANDOM_PB = 0x10000, AUX = 0x20000, REMOTE = 0x24000, SETUP_AT = 0x26000, AREA = 0x50000 };
+static void random_voice(int layout, int v, uint32_t next) {
+  uint32_t pb = RANDOM_PB + (uint32_t)v * 0x200;
+  for (int i = 0; i < 192; i++) wr16(pb + i * 2, 0);
+#define RW(index, value) wr16(pb + wii_word(layout, index) * 2, (value))
+  if (next) { RW(0, next >> 16); RW(1, next & 0xffff); }
+  RW(2, pb >> 16); RW(3, pb & 0xffff);
+  RW(W_SRC_TYPE, next_random() % 3);
+  RW(5, next_random() % 3);  // The coefficient table.
+  RW(6, next_random() & 0xffff); RW(W_MIXER_LO, next_random() & 0xffff);
+  RW(W_RUNNING, next_random() % 8 != 0);
+  for (int i = 10; i < 34; i += 2) { RW(i, next_random() & 0xffff); RW(i + 1, (next_random() % 64) - 32); }
+  RW(W_VOLUME, next_random() & 0xffff); RW(W_VOLUME + 1, (next_random() % 16) - 8);
+  int adpcm = next_random() % 3 == 0;
+  RW(W_FORMAT, adpcm ? 0x00 : (next_random() % 2 ? 0x0a : 0x19));
+  uint32_t first = SAMPLES / 2 + (next_random() % 0x1000), length = 0x400 + next_random() % 0x4000;
+  RW(W_LOOP - 1, next_random() % 2);  // Looping.
+  RW(W_LOOP, first >> 16); RW(W_LOOP + 1, first & 0xffff);
+  RW(W_END, (first + length) >> 16); RW(W_END + 1, (first + length) & 0xffff);
+  RW(W_CURRENT, first >> 16); RW(W_CURRENT + 1, first & 0xffff);
+  for (int i = 68; i < 84; i++) RW(i, (next_random() % 4096) - 2048);  // ADPCM coefficients.
+  RW(W_GAIN, next_random() % 0x1000); RW(W_GAIN + 1, next_random() & 0x7f);
+  RW(W_RATIO, next_random() % 3); RW(W_RATIO + 1, next_random() & 0xffff);
+  for (int i = 0; i < 4; i++) RW(W_LAST + i, next_random() & 0xffff);
+  RW(W_LPF, next_random() % 2); RW(W_LPF + 2, next_random() & 0x7fff); RW(W_LPF + 3, next_random() & 0x7fff);
+  if (layout != OLDEST) for (int i = 0; i < 10; i++) RW(W_BIQUAD + i, i == 0 ? next_random() % 2 : (next_random() % 0x4000) - 0x2000);
+#undef RW
+}
+static void random_frames(int layout, uint32_t crc, int frames, uint64_t *hash) {
+  start(crc);
+  for (int i = 0; i < 0x800; i++) coefficients[i] = (int16_t)((next_random() % 0x4000) - 0x2000);
+  for (int i = 0; i < 0x30000; i++) wr16(SAMPLES + i * 2, next_random() & 0xffff);
+  for (int v = 0; v < VOICES; v++) random_voice(layout, v, v + 1 < VOICES ? RANDOM_PB + (uint32_t)(v + 1) * 0x200 : 0);
+  for (int f = 0; f < frames; f++) {
+    for (int i = 0; i < 60; i++) wr16(SETUP_AT + i * 2, next_random() % 4 ? 0 : next_random() & 0xffff);
+    for (int i = 0; i < 4 * 96 * 3; i++) wr32(AUX + 0x2000 + i * 4, (next_random() % 20000) - 10000);  // What the game's aux callback returned.
+    if (f % 7 == 3) random_voice(layout, (int)(next_random() % VOICES), 0);  // A voice restarted (the chain ends there for a frame).
+    uint16_t list[] = {0x00, SETUP_AT >> 16, SETUP_AT & 0xffff,
+                       0x04, RANDOM_PB >> 16, RANDOM_PB & 0xffff,
+                       0x05, 0x7000, AUX >> 16, AUX & 0xffff, (AUX + 0x2000) >> 16, (AUX + 0x2000) & 0xffff,
+                       0x06, 0x6000, (AUX + 0x800) >> 16, (AUX + 0x800) & 0xffff, (AUX + 0x2600) >> 16, (AUX + 0x2600) & 0xffff,
+                       0x0b, (uint16_t)(0x4000 + next_random() % 0x4000), SURROUND >> 16, SURROUND & 0xffff, OUTPUT >> 16, OUTPUT & 0xffff,
+                       0x0d, REMOTE >> 16, REMOTE & 0xffff, REMOTE >> 16, (REMOTE + 0x100) & 0xffff, REMOTE >> 16, (REMOTE + 0x200) & 0xffff,
+                       REMOTE >> 16, (REMOTE + 0x300) & 0xffff,
+                       0x0e};
+    int words = sizeof list / 2;
+    if (layout == OLDEST) {  // The oldest number one higher from 4 on, with a separate voice-list command; output has no volume.
+      uint16_t old[] = {0x00, SETUP_AT >> 16, SETUP_AT & 0xffff, 0x04, RANDOM_PB >> 16, RANDOM_PB & 0xffff, 0x05,
+                        0x0c, SURROUND >> 16, SURROUND & 0xffff, OUTPUT >> 16, OUTPUT & 0xffff, 0x0f};
+      words = sizeof old / 2;
+      memcpy(list, old, sizeof old);
+    }
+    run_list(list, words);
+    ax_program.mail(TASK_CONTINUE);  // As the game answers the yield.
+    uint64_t h = *hash;
+    for (uint32_t a = 0; a < AREA; a += 2) h = (h ^ rd16(a)) * 0x100000001b3ull;
+    for (int i = 0; i < sent_count && i < 16; i++) h = (h ^ sent[i]) * 0x100000001b3ull;
+    *hash = h;
+  }
+}
+
+int main(int count, char **arguments) {
+  if (count > 1 && !strcmp(arguments[1], "random")) {
+    uint64_t hash = 0xcbf29ce484222325ull;
+    int frames = count > 2 ? atoi(arguments[2]) : 200;
+    random_frames(NEWEST, 0x347112bau, frames, &hash);
+    random_frames(MIDDLE, 0xadbc06bdu, frames, &hash);
+    random_frames(OLDEST, 0xfa450138u, frames, &hash);
+    if (gaps) printf("last gap %s\n", last_gap);
+    printf("random: %d frames a layout, gaps %d, hash %016llx\n", frames, gaps, (unsigned long long)hash);
+    return finish();
+  }
   test_unmixed_depop_cleared();
   test_polyphase();
   test_linear();

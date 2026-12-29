@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Mutation check for the AX mix worker (kirbyengine1): ax.c's worker section and its hand-over in ax_mail, and
+dsp.c's collect/busy hooks. Each mutant (one operator or value changed on one line, or a named statement taken
+out) is built with test/c/test_ax.c and run with WII_RECOMP_MIX_WORKER=1: the hand-written checks and the made-up
+frames' hash (the same as the path without the worker) must both hold, or it is caught (a crash or a hang counts).
+Needs clang only.  python3 mutate_mix_worker.py [--limit N] [--jobs 8]"""
+import argparse
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).parent
+RUNTIME = HERE.parent / "recomp/runtime"
+FLAGS = ["-w", "-O1", "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off", "-lm"]
+SWAPS = [(" == ", " != "), (" != ", " == "), (" && ", " || "), (" || ", " && "), ("!", ""), ("= 1;", "= 0;"),
+         ("= 0;", "= 1;"), ("(0)", "(1)"), ("(1)", "(0)"), (" < ", " <= ")]
+NAMED = [
+    ("    run_list_now();\n    atomic_fetch_add", "    atomic_store_explicit(&worker.running, 0, memory_order_release);\n    run_list_now();\n    atomic_fetch_add",
+     "completion raised early"),
+    ("  mix_collect_now(1);  // The real program", "  // (taken out)", "mail while mixing not waited"),
+    ("  mail_state = WAIT_NEXT_TASK;\n}\nstatic void ax_collect", "}\nstatic void ax_collect", "state not moved on"),
+    ("      worker.job = 1;\n", "", "job never handed"),
+]
+
+
+def mutants(text):
+    a = text.index("enum { WAIT_LIST_SIZE, WAIT_LIST_ADDRESS, WAIT_NEXT_TASK, MIXING };")
+    b = text.index("void ax_worker_report")
+    c = text.index("  case WAIT_LIST_ADDRESS: {")
+    d = text.index("    run_list_now();\n    gx_zone_leave(zone);")
+    ranges = [(text.count("\n", 0, a) + 1, text.count("\n", 0, b) + 1), (text.count("\n", 0, c) + 1, text.count("\n", 0, d) + 1)]
+    lines = text.split("\n")
+    for number, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not any(lo <= number <= hi for lo, hi in ranges) or not stripped or stripped.startswith(("//", "#")):
+            continue
+        for old, new in SWAPS:
+            for match in re.finditer(re.escape(old), line):
+                changed = line[:match.start()] + new + line[match.end():]
+                yield f"{number}: {old.strip()} -> {new.strip()}", "\n".join(lines[:number - 1] + [changed] + lines[number:])
+
+
+def outcome(text, folder):
+    root = Path(folder)
+    shutil.copytree(RUNTIME, root / "recomp/runtime", symlinks=True)
+    if text is not None:
+        (root / "recomp/runtime/ax.c").write_text(text)
+    (root / "test/c").mkdir(parents=True)
+    shutil.copy(HERE / "harness.h", root / "test/harness.h")
+    shutil.copy(HERE / "c/test_ax.c", root / "test/c/test_ax.c")
+    program = root / "program"
+    built = subprocess.run(["clang", str(root / "test/c/test_ax.c"), str(root / "recomp/runtime/dsp_accelerator.c"), *FLAGS,
+                            f"-I{root / 'recomp/runtime'}", f"-I{root / 'test'}", "-o", str(program)], capture_output=True, text=True)
+    if built.returncode:
+        return None
+    env = dict(os.environ, WII_RECOMP_MIX_WORKER="1")
+    out = []
+    for arguments in ([], ["random", "60"]):
+        run = subprocess.run([str(program), *arguments], capture_output=True, text=True, timeout=60, env=env)
+        if run.returncode or not run.stdout.endswith("ok\n"):
+            return None
+        out.append(re.search(r"random: .*", run.stdout).group(0) if arguments else "checks")
+    return out
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--jobs", type=int, default=8)
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as folder:
+        reference = outcome(None, folder)
+    assert reference, "the unchanged code fails"
+    source = (RUNTIME / "ax.c").read_text()
+    jobs = list(mutants(source))
+    for old, new, what in NAMED:
+        assert old in source, what
+        jobs.append(("named: " + what, source.replace(old, new, 1)))
+    if args.limit:
+        jobs = jobs[:args.limit]
+
+    def caught(job):
+        what, text = job
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                return what, outcome(text, folder) != reference
+            except subprocess.TimeoutExpired:
+                return what, True
+    survivors = []
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
+        for what, dead in pool.map(caught, jobs):
+            if not dead:
+                survivors.append(what)
+    print(f"mix worker mutants: {len(jobs) - len(survivors)}/{len(jobs)} caught")
+    for s in survivors:
+        print("  survives:", s)
+
+
+if __name__ == "__main__":
+    main()
