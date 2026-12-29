@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <sys/stat.h>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -539,6 +540,7 @@ void start_flagged() {
             g_thresholdMs = unsigned(v);
             g_hitchText = true;
             byWord = true;
+            mkdir("logs", 0777);  // (rig review: without the card flag file the home may have no logs/ folder yet)
         } else
             LOG("[profile] hitch mode: YEXP_HITCH_MS=%s refused (20..1000)", e);
     }
