@@ -152,9 +152,10 @@ static DkGpuAddr written[MOST_WRITTEN];
 static int written_count;
 
 static struct {
-  uint64_t presents, draws, skipped, missing_stages, uploads, upload_bytes, copies, reads, waits, flushes;
+  uint64_t presents, draws, skipped, missing_stages, uploads, upload_bytes, copies, reads, flushes;
   uint64_t no_memory, last_tick, reads_evicted;
 } counts;
+static DekoReadCounts read_counts;  // waits = the GPU still running when the bytes were asked for.
 
 // What ran out, counted apart, and the first few of each in the log with their size.
 enum { NO_MEMORY_IMAGE_SIZE, NO_MEMORY_IMAGE_HEAP, NO_MEMORY_DESCRIPTOR, NO_MEMORY_UPLOAD, NO_MEMORY_VERTEX, NO_MEMORY_READ, NO_MEMORY_KINDS };
@@ -981,11 +982,13 @@ static void copy_depth(GxTexture *to, const GxRectangle *from, int width, int he
 
 static int read_wait(int i) {
   if (!reads[i].pending) return 1;
-  counts.waits++;
-  uint64_t waited = nx_census_start();
-  DkResult done = dkFenceWait(&reads[i].fence, -1);
-  nx_census_add(NX_CENSUS_READ_WAIT, waited, 0);
-  if (done != DkResult_Success) return 0;
+  int signalled = dkFenceWait(&reads[i].fence, 0) == DkResult_Success;
+  if (deko_read_must_wait(&read_counts, 1, signalled)) {
+    uint64_t waited = nx_census_start();
+    DkResult done = dkFenceWait(&reads[i].fence, -1);
+    nx_census_add(NX_CENSUS_READ_WAIT, waited, 0);
+    if (done != DkResult_Success) return 0;
+  }
   reads[i].pending = 0;
   armDCacheFlush((uint8_t *)dkMemBlockGetCpuAddr(read_block) + reads[i].at, reads[i].bytes);  // Clean + invalidate: the GPU's bytes.
   return 1;
@@ -1104,12 +1107,12 @@ static void log_now(void) {
   if (counts.presents != 1 && now - counts.last_tick < armNsToTicks(5000000000ull)) return;
   counts.last_tick = now;
   nx_wii_log("present %llu: %llu draws (%llu skipped), %u stages (%llu missing), %u programs, %llu uploads (%llu MiB), "
-             "%llu copies, %llu reads (%llu waits, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
+             "%llu copies, %llu reads (%llu waits, %llu back already, %llu let go for room), %llu flushes, %d image chunks, %d retired, %llu out of memory "
              "(image %llu+%llu, descriptors %llu, upload %llu, vertices %llu, read-back %llu)",
              (unsigned long long)counts.presents, (unsigned long long)counts.draws, (unsigned long long)counts.skipped, stage_count,
              (unsigned long long)counts.missing_stages, program_count, (unsigned long long)counts.uploads,
              (unsigned long long)(counts.upload_bytes >> 20), (unsigned long long)counts.copies, (unsigned long long)counts.reads,
-             (unsigned long long)counts.waits, (unsigned long long)counts.reads_evicted, (unsigned long long)counts.flushes,
+             (unsigned long long)read_counts.waits, (unsigned long long)read_counts.back_already, (unsigned long long)counts.reads_evicted, (unsigned long long)counts.flushes,
              chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
              (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
              (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);

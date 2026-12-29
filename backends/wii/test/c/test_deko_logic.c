@@ -486,7 +486,17 @@ static void census_lines(void) {
   CHECK(nx_census_format(&t, 300, 5, 1000, line, 16) == 15 && strlen(line) == 15);  // Cut short, still ended.
 }
 
+// kirbyhw8slow: a read back whose fence already signalled is not a wait.
+static void read_waits(void) {
+  DekoReadCounts counts = {0};
+  CHECK(deko_read_must_wait(&counts, 0, 0) == 0 && counts.waits == 0 && counts.back_already == 0);  // Nothing pending.
+  CHECK(deko_read_must_wait(&counts, 1, 1) == 0 && counts.waits == 0 && counts.back_already == 1);
+  CHECK(deko_read_must_wait(&counts, 1, 0) == 1 && counts.waits == 1 && counts.back_already == 1);
+  CHECK(deko_read_must_wait(&counts, 0, 1) == 0 && counts.waits == 1 && counts.back_already == 1);
+}
+
 int main(int argc, char **argv) {
+  read_waits();
   if (argc >= 3) packs(argv[1], argv[2]);
   heaps();
   rings();

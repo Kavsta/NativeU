@@ -27,8 +27,11 @@ static PpcFunc swhd_find(uint32_t address) {
 
 // Interrupts: the runtime's poll, with the condition register where its code (and the game's handlers, entered
 // through f_x) expect it.
+// Polls answered (cpu.preempt seen set), for the ticker's activity line.
+static unsigned long swhd_polls;
 void swhd_poll(Cpu* c) {
   c->preempt = 0;
+  swhd_polls++;
   swhd_cr_out(c);
   poll_interrupts();
   swhd_cr_in(c);
@@ -134,11 +137,17 @@ void ppc_trap(Cpu* c, uint32_t addr) {
 
 // The ticker: SWHD's code checks cpu.preempt only, so something must set it. The runtime's own requests
 // (interrupt_budget set to 0 when something is due) are seen here too. WII_SWHD_TICK_US (default 250).
-static void* swhd_ticker(void* arg) {
-  (void)arg;
+// Once, after its first 10 s: "swhd: ticker N ticks, M polls in 10 s" (SWHD's code is running and polling).
+static _Atomic unsigned long swhd_ticks;
+static long swhd_tick_us(void) {
   const char* v = getenv("WII_SWHD_TICK_US");
   long us = v ? atol(v) : 250;
-  if (us < 20) us = 20;
+  return us < 20 ? 20 : us;
+}
+static void* swhd_ticker(void* arg) {
+  (void)arg;
+  long us = swhd_tick_us();
+  unsigned long reported_at = (unsigned long)(10000000 / us);
   for (;;) {
 #ifdef __SWITCH__
     svcSleepThread(us * 1000);
@@ -146,24 +155,34 @@ static void* swhd_ticker(void* arg) {
     usleep((useconds_t)us);
 #endif
     cpu.preempt = 1;
+    if (++swhd_ticks == reported_at)
+      fprintf(stderr, "swhd: ticker %lu ticks, %lu polls in 10 s (every %ld us)\n", (unsigned long)swhd_ticks, swhd_polls, us);
   }
   return 0;
 }
 #ifdef __SWITCH__
 static Thread swhd_ticker_thread;
 static void swhd_ticker_entry(void* arg) { swhd_ticker(arg); }
-#endif
-__attribute__((constructor)) static void swhd_ticker_start(void) {
-  if (getenv("WII_SWHD_VERBOSE")) fprintf(stderr, "swhd: %d functions from SWHD's translator\n", swhd_table_count);
-#ifdef __SWITCH__
+// Horizon: started by the platform's main (nx_wii_main.c) once env.txt is read, so NX_WII_TICK_CORE and
+// WII_SWHD_TICK_US are seen (a constructor runs before the file is read: hw8's ticker never saw them).
+void wii_swhd_ticker_start(void) {
+  static int started;
+  if (started) return;
+  started = 1;
   // Above the game's priority so it runs on time; on core 0 (the game is on 1, graphics on 2) unless told.
   const char* core = getenv("NX_WII_TICK_CORE");
-  if (R_SUCCEEDED(threadCreate(&swhd_ticker_thread, swhd_ticker_entry, 0, 0, 0x4000, 0x2b, core ? atoi(core) : 0)))
-    threadStart(&swhd_ticker_thread);
+  int on = core && *core ? atoi(core) : 0;
+  if (R_SUCCEEDED(threadCreate(&swhd_ticker_thread, swhd_ticker_entry, 0, 0, 0x4000, 0x2b, on)) &&
+      R_SUCCEEDED(threadStart(&swhd_ticker_thread)))
+    fprintf(stderr, "swhd: %d functions from SWHD's translator; ticker every %ld us on core %d, priority 0x2b\n",
+            swhd_table_count, swhd_tick_us(), on);
   else
     fprintf(stderr, "swhd: no ticker thread: interrupts wait for the runtime's own requests\n");
+}
 #else
+__attribute__((constructor)) static void swhd_ticker_start(void) {
+  if (getenv("WII_SWHD_VERBOSE")) fprintf(stderr, "swhd: %d functions from SWHD's translator\n", swhd_table_count);
   pthread_t t;
   if (pthread_create(&t, 0, swhd_ticker, 0) == 0) pthread_detach(t);
-#endif
 }
+#endif

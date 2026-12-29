@@ -39,7 +39,16 @@ void nx_wii_dump_glsl(int kind, uint64_t key, const char *text) {
     if (dump_glsl) mkdir(NX_WII_ROOT "/glsl", 0777);
   }
   if (!dump_glsl) return;
-  char path[128];
+  char path[320];
+  // Also into the nxremote run folder, which the agent pulls (flat), so the next pack can have it:
+  // every run, even when an earlier run already left it in NX_WII_ROOT/glsl (callers ask once a key a run).
+  if (strcmp(nx_wii_out_dir, NX_WII_ROOT) && nx_wii_run_glsl_path(path, sizeof path, nx_wii_out_dir, key, kind == GX_STAGE_VERTEX) > 0) {
+    FILE *copy = fopen(path, "wb");
+    if (copy) {
+      fputs(text, copy);
+      fclose(copy);
+    }
+  }
   snprintf(path, sizeof path, NX_WII_ROOT "/glsl/%016llx.%c.glsl", (unsigned long long)key, kind == GX_STAGE_VERTEX ? 'v' : 'f');
   FILE *existing = fopen(path, "rb");
   if (existing) { fclose(existing); return; }

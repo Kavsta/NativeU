@@ -230,3 +230,75 @@ class ProfileTable(unittest.TestCase):
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 2)
             self.assertIn("not a YEXPPROFT1 file", result.stderr)
+
+    def test_each_thread_has_its_own_ms_line(self):
+        # kirbyhw8slow: the sampler logs every sampled thread's ms; the gx table is scaled by the gx line.
+        log = ("prof: 20 samples in 20.0 s (260 pictures), 0 failed (last 0), paused 9.0 us a sample (worst 40 us); game thread 63.5 ms of processor a picture\n"
+               "prof: thread game 63.5 ms of processor a picture\nprof: thread gx 20.0 ms of processor a picture\n"
+               "prof: thread sound output 1.5 ms of processor a picture\n")
+        self.assertEqual(self.tool.thread_ms_from_log(log), {"game": 63.5, "gx": 20.0, "sound output": 1.5})
+        old = log.splitlines()[0] + "\n"  # hw8: the game thread's number alone.
+        self.assertEqual(self.tool.thread_ms_from_log(old), {"game": 63.5})
+        self.assertIsNone(self.tool.thread_ms_from_log("nothing"))
+        tags, _, records = self.tool.parse(SAMPLES)
+        text = self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="gx", ms_per_picture={"game": 63.5, "gx": 20.0})
+        self.assertIn("    100.00 %       1   20.00 ms/picture  feed_stream", text.splitlines())  # 1 busy gx sample = all 20 ms.
+        text = self.tool.summarise(tags, records, self.tool.Symbols(NM), thread="gx", ms_per_picture=63.5)
+        self.assertIn("    100.00 %       1  feed_stream", text.splitlines())  # A bare number is the game thread's only.
+        with tempfile.TemporaryDirectory() as folder:
+            paths = {name: Path(folder) / name for name in ("s.txt", "nm.txt", "log.txt")}
+            paths["s.txt"].write_text(SAMPLES)
+            paths["nm.txt"].write_text(NM)
+            paths["log.txt"].write_text(log)
+            result = subprocess.run([sys.executable, "-I", str(TOOLS / "wii_prof.py"), str(paths["s.txt"]), "--nm", str(paths["nm.txt"]),
+                                     "--log", str(paths["log.txt"]), "--thread", "gx"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("20.00 ms/picture  feed_stream", result.stdout)
+
+
+class PackNames(unittest.TestCase):
+    """wii_dksh_pack.py takes the console's run-folder names (glsl_<key>.<v|f>.glsl) as well (kirbyhw8slow)."""
+
+    def test_run_folder_names(self):
+        tool = load_pack_tool()
+        self.assertEqual(tool.text_name("2e6ae62b1c0ddca5.f.glsl"), "2e6ae62b1c0ddca5")
+        self.assertEqual(tool.text_name("glsl_2e6ae62b1c0ddca5.f.glsl"), "2e6ae62b1c0ddca5")
+        self.assertEqual(tool.text_name("glslx_2e6ae62b1c0ddca5.f.glsl"), "glslx_2e6ae62b1c0ddca5")
+
+    def test_a_renamed_text_is_refused_and_a_run_folder_text_is_compiled(self):
+        tool = load_pack_tool()
+        text = b"void main() {}\n"
+        key = tool.glsl_key(1, text)
+        with tempfile.TemporaryDirectory() as folder:
+            good = Path(folder) / ("glsl_%016x.f.glsl" % key)
+            bad = Path(folder) / ("glsl_%016x.f.glsl" % (key ^ 1))
+            good.write_bytes(text)
+            bad.write_bytes(text)
+            fake_uam = Path(folder) / "uam.sh"  # Writes a stand-in DKSH where uam would: the name check is what's tested.
+            fake_uam.write_text('#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done; printf DKSH > "$2"\n')
+            fake_uam.chmod(0o755)
+            work = Path(folder) / "work"
+            work.mkdir()
+            _, result, why = tool.compile_one(str(fake_uam), good, work)
+            self.assertEqual(result, (key, b"DKSH"), why)
+            _, result, why = tool.compile_one(str(fake_uam), bad, work)
+            self.assertIsNone(result)
+            self.assertIn("doesn't match", why)
+
+
+class SwhdTicker(unittest.TestCase):
+    """kirbyhw8slow: on Horizon the SWHD ticker starts after env.txt is read (a constructor never saw
+    NX_WII_TICK_CORE / WII_SWHD_TICK_US, which come from that file), and says where it runs."""
+
+    def test_started_from_main_after_the_env_file(self):
+        main = (PLATFORM / "nx_wii_main.c").read_text()
+        self.assertIn("__attribute__((weak)) void wii_swhd_ticker_start(void);", main)
+        self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("if (wii_swhd_ticker_start) wii_swhd_ticker_start();"))
+        self.assertIn('nx_wii_log("code: emit form (no SWHD ticker)")', main)
+        glue = (RUNTIME / "swhd/swhd_glue_title.h").read_text()
+        switch_part = glue[glue.index("#ifdef __SWITCH__\nstatic Thread swhd_ticker_thread;"):]
+        switch_part = switch_part[:switch_part.index("#else")]
+        self.assertNotIn("__attribute__((constructor))", switch_part)
+        self.assertIn("void wii_swhd_ticker_start(void)", switch_part)
+        self.assertIn('getenv("NX_WII_TICK_CORE")', switch_part)
+        self.assertIn("ticker every %ld us on core %d", switch_part)

@@ -180,6 +180,8 @@ static void sampler(void *unused) {
   size_t used = 0;
   double tick_hz = (double)armGetSystemTickFreq();
   uint64_t start = armGetSystemTick(), game_start = game >= 0 ? thread_ticks(targets[game].handle) : 0;
+  uint64_t thread_start[MAX_THREADS];  // Each sampled thread's running time, for its ms a picture.
+  for (int i = 0; i < threads; i++) thread_start[i] = thread_ticks(targets[i].handle);
   unsigned first_picture = nx_census_pictures();
   int full = 0;
   nx_wii_log("prof: sampling %d threads for %.0f s from picture %u", threads, seconds, first_picture);
@@ -201,6 +203,12 @@ static void sampler(void *unused) {
              (unsigned long long)totals.samples, took, pictures, full ? ", memory full: stopped early" : "", (unsigned long long)totals.failed,
              totals.last_error, totals.samples ? (double)totals.paused_ticks * 1e6 / tick_hz / (double)(totals.samples + totals.failed) : 0.0,
              (double)totals.worst_ticks * 1e6 / tick_hz, pictures ? (double)game_used * 1000.0 / tick_hz / pictures : 0.0);
+  // Every sampled thread's own line (the GX thread's table needs its ms too: wii_prof.py --thread gx --log).
+  for (int i = 0; i < threads; i++) {
+    char line[160];
+    if (nx_prof_thread_ms_text(line, sizeof line, targets[i].tag, thread_ticks(targets[i].handle) - thread_start[i], tick_hz, pictures) > 0)
+      nx_wii_log("%s", line);
+  }
   write_file(data, used, threads, program_base());
   free(data);
 out:

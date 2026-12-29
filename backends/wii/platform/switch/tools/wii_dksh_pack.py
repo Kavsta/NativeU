@@ -13,6 +13,8 @@ A key is the text's own hash (FNV-1a 64 salted by its stage), so the name of a f
 its text, and a text from any source lands in the same slot.
 
   wii_dksh_pack.py <out.dkp> <folder with .glsl> [more folders] [--uam PATH] [--jobs N]
+A run folder pulled from the console works as a folder too: its glsl_<key>.<v|f>.glsl texts are taken.
+The same key from two folders is one entry (the texts are the same by the key's definition).
 """
 import argparse
 import concurrent.futures
@@ -71,11 +73,18 @@ def pack(entries: dict) -> bytes:
     return head + table + bytes(blobs)
 
 
+def text_name(name: str) -> str:
+    """The key part of a text's file name: <key>.<v|f>.glsl, or glsl_<key>.<v|f>.glsl as the console
+    also leaves it in an nxremote run folder (flat, beside the log)."""
+    stem = name.split(".")[0]
+    return stem[len("glsl_"):] if stem.startswith("glsl_") else stem
+
+
 def compile_one(uam: str, path: Path, work: Path):
     kind = STAGES[path.name.split(".")[-2]]
     text = path.read_bytes()
     key = glsl_key(kind, text)
-    if f"{key:016x}" != path.name.split(".")[0]:
+    if f"{key:016x}" != text_name(path.name):
         return path, None, "name doesn't match its text's key"
     source = work / f"{key:016x}.{'vert' if kind == 0 else 'frag'}.glsl"
     source.write_bytes(PREFIX.encode() + text)

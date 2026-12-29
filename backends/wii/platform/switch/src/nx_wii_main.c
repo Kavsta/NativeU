@@ -104,6 +104,9 @@ static void load_next(void) {
   if (next_load[0]) envSetNextLoad(next_load, next_load);
 }
 
+// The SWHD glue's (recomp/runtime/swhd/swhd_glue_title.h), in builds whose game code SWHD translated.
+__attribute__((weak)) void wii_swhd_ticker_start(void);
+
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
   NxWiiLaunch launch;
@@ -152,6 +155,10 @@ int main(int count, char **arguments) {
   const char *pipe_fast = nx_wii_pipe_fast_word(getenv("NX_WII_GX_THREAD"), getenv("NX_WII_PIPE_FAST"));
   if (pipe_fast) setenv("WII_RECOMP_PIPE_FAST", pipe_fast, 1);
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
+  // Game code from SWHD's translator: its interrupt ticker, now that env.txt's words are set
+  // (NX_WII_TICK_CORE, WII_SWHD_TICK_US). Emit-form builds have none: "code: emit form".
+  if (wii_swhd_ticker_start) wii_swhd_ticker_start();
+  else nx_wii_log("code: emit form (no SWHD ticker)");
   nx_census_begin();
   nx_census_thread("main");
   {

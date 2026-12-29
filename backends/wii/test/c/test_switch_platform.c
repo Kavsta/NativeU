@@ -279,7 +279,24 @@ static void sampler_parts(void) {
   CHECK(!nx_prof_slow(5000, edge));  // 30 a second is not slow.
 }
 
+// kirbyhw8slow: each sampled thread's ms line, and the run-folder name of a shader text.
+static void thread_lines(void) {
+  char text[96];
+  // 19.2 MHz ticks: 0.5 s of running over 25 pictures = 20 ms a picture.
+  CHECK(nx_prof_thread_ms_text(text, sizeof text, "gx", 9600000, 19200000.0, 25) > 0 && !strcmp(text, "prof: thread gx 20.0 ms of processor a picture"));
+  CHECK(nx_prof_thread_ms_text(text, sizeof text, "sound output", 192000, 19200000.0, 10) > 0
+        && !strcmp(text, "prof: thread sound output 1.0 ms of processor a picture"));
+  CHECK(nx_prof_thread_ms_text(text, sizeof text, "game", 5, 19200000.0, 0) > 0 && !strcmp(text, "prof: thread game 0.0 ms of processor a picture"));
+  CHECK(nx_prof_thread_ms_text(text, 10, "gx", 1, 19200000.0, 1) == -1);  // Too small: refused, not cut.
+  CHECK(nx_prof_thread_ms_text(text, sizeof text, "", 1, 19200000.0, 1) == -1 && nx_prof_thread_ms_text(text, sizeof text, "gx", 1, 0, 1) == -1);
+  CHECK(nx_wii_run_glsl_path(text, sizeof text, "sdmc:/nxport/runs/kirby-1", 0x2e6ae62b1c0ddca5ull, 0) > 0
+        && !strcmp(text, "sdmc:/nxport/runs/kirby-1/glsl_2e6ae62b1c0ddca5.f.glsl"));
+  CHECK(nx_wii_run_glsl_path(text, sizeof text, "r", 0xf20ae23e320ebd3eull, 1) > 0 && !strcmp(text, "r/glsl_f20ae23e320ebd3e.v.glsl"));
+  CHECK(nx_wii_run_glsl_path(text, 20, "r", 1, 1) == -1 && nx_wii_run_glsl_path(text, sizeof text, "", 1, 1) == -1);
+}
+
 int main(int count, char **arguments) {
+  thread_lines();
   clock_words();
   kick_words();
   census_line();

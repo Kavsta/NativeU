@@ -398,6 +398,25 @@ int nx_prof_slow(unsigned pictures, const unsigned seconds[5]) {
   return sum >= 5 && sum < 150;
 }
 
+// The sampler's line for one sampled thread (kirbyhw8slow): its processor ms a picture over the
+// sampling, e.g. "prof: thread gx 21.3 ms of processor a picture" (wii_prof.py --log scales that
+// thread's table by it). Horizon counts a thread's running time, spinning included. -1 when it
+// doesn't fit.
+int nx_prof_thread_ms_text(char *out, size_t size, const char *tag, uint64_t ticks, double tick_hz, unsigned pictures) {
+  if (!out || !tag || !*tag || tick_hz <= 0) return -1;
+  double ms = pictures ? (double)ticks * 1000.0 / tick_hz / pictures : 0.0;
+  int n = snprintf(out, size, "prof: thread %s %.1f ms of processor a picture", tag, ms);
+  return n > 0 && (size_t)n < size ? n : -1;
+}
+
+// A shader text the pack lacks, also kept in the run folder that nxremote pulls (flat: no
+// subfolders there): <run>/glsl_<key>.<v|f>.glsl; wii_dksh_pack.py takes these names too.
+int nx_wii_run_glsl_path(char *out, size_t size, const char *run_folder, uint64_t key, int vertex) {
+  if (!out || !run_folder || !*run_folder) return -1;
+  int n = snprintf(out, size, "%s/glsl_%016llx.%c.glsl", run_folder, (unsigned long long)key, vertex ? 'v' : 'f');
+  return n > 0 && (size_t)n < size ? n : -1;
+}
+
 // NX_WII_GPU_KICK: draws between hand-overs of the frame's commands to the GPU, 8 to 100000;
 // 0 (off) for anything else.
 unsigned nx_wii_gpu_kick_word(const char *text) {

@@ -81,3 +81,9 @@ uint32_t deko_upload_layout(uint32_t width, uint32_t height, uint32_t levels, ui
                             DekoLevel *out);
 // Copies one level's tight rows (width * 4 bytes each) to rows `pitch` bytes apart.
 void deko_rows_copy(uint8_t *to, const uint8_t *from, uint32_t width, uint32_t height, uint32_t pitch);
+
+// A read back's fence when its bytes are asked for (gx_deko.c read_wait): one already signalled is
+// "back already", only one still running is a wait. Returns 1 when the caller must wait on the fence.
+// (hw8's present line counted every pending read as a wait, signalled or not: kirbyhw8slow.)
+typedef struct { uint64_t waits, back_already; } DekoReadCounts;
+int deko_read_must_wait(DekoReadCounts *counts, int pending, int signalled);

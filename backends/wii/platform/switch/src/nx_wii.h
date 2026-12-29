@@ -56,6 +56,8 @@ uint32_t nx_prof_guest_chain(uint32_t sp, int (*word)(uint32_t address, uint32_t
 #define NX_PROF_AFTER_SLOW 0xffffffffu  // NX_WII_PROF_AFTER=slow.
 int nx_prof_words(const char *seconds, const char *after, double *out_seconds, unsigned *out_after);
 int nx_prof_slow(unsigned pictures, const unsigned seconds[5]);
+int nx_prof_thread_ms_text(char *out, size_t size, const char *tag, uint64_t ticks, double tick_hz, unsigned pictures);
+int nx_wii_run_glsl_path(char *out, size_t size, const char *run_folder, uint64_t key, int vertex);
 void nx_sampler_start(void);                 // nx_sampler.c: reads the words; a thread when asked.
 void nx_sampler_register(const char *tag);   // The calling thread, sampled when the sampler runs.
 // The sound output's and the log writer's cores as placed (-1: where they started), for the threads line.

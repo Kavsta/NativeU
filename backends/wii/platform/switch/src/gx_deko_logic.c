@@ -246,3 +246,13 @@ uint32_t deko_heap_take_evicting(DekoHeap *heap, uint32_t bytes, uint32_t alignm
     evict(oldest, user);
   }
 }
+
+int deko_read_must_wait(DekoReadCounts *counts, int pending, int signalled) {
+  if (!pending) return 0;
+  if (signalled) {
+    counts->back_already++;
+    return 0;
+  }
+  counts->waits++;
+  return 1;
+}

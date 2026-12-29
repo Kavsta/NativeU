@@ -130,8 +130,12 @@ def summarise(tags, records, symbols, thread=None, top=30, ms_per_picture=None):
         if not busy:
             continue
         scale = None
-        if ms_per_picture is not None and tags[t] == "game":
-            scale = ms_per_picture / len(busy)  # The game thread's processor ms a picture over its busy samples.
+        # A thread's processor ms a picture over its busy samples: a number is the game thread's (older
+        # logs), a dict holds each thread's ("prof: thread <tag> N ms of processor a picture" lines).
+        thread_ms = ms_per_picture.get(tags[t]) if isinstance(ms_per_picture, dict) else (
+            ms_per_picture if tags[t] == "game" else None)
+        if thread_ms is not None:
+            scale = thread_ms / len(busy)
         self_count, inside, under = collections.Counter(), collections.Counter(), collections.Counter()
         for frames in busy:
             names = [symbols.name(v) if k == "p" else None for k, v in frames]
@@ -160,6 +164,15 @@ def ms_from_log(text):
     return float(found[-1]) if found else None
 
 
+def thread_ms_from_log(text):
+    """Each sampled thread's ms a picture: the per-thread lines (hw9 on), else the game thread's alone."""
+    found = dict(re.findall(r"prof: thread (.+?) ([0-9.]+) ms of processor a picture", text))
+    ms = {tag: float(value) for tag, value in found.items()}
+    if "game" not in ms and ms_from_log(text) is not None:
+        ms["game"] = ms_from_log(text)
+    return ms or None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("samples")
@@ -181,7 +194,7 @@ def main(argv=None):
     ms = None
     if a.log:
         with open(a.log, errors="replace") as f:
-            ms = ms_from_log(f.read())
+            ms = thread_ms_from_log(f.read())
     print(summarise(tags, records, Symbols(nm_text), a.thread, a.top, ms))
     return 0
 
