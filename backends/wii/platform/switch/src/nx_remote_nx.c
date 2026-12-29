@@ -28,6 +28,7 @@
 #include <switch.h>
 
 #include "../../../recomp/runtime/drive.h"
+#include "../../../recomp/runtime/dsp.h"
 #include "nx_census.h"
 #include "nx_remote.h"
 #include "nx_dev.h"
@@ -392,6 +393,7 @@ static void stop_threads(void) {
   atomic_store(&threads_stop, 1);
   io_worker_stop();
   tex_worker_stop();
+  ax_worker_stop();  // The AX mix worker (NX_WII_MIX_WORKER) too: joined, a list in flight finished first.
   Handle self = threadGetCurHandle();
   Thread *each[3] = {&exit_thread, &guard_thread, &debug_thread};
   int *on[3] = {&exit_thread_on, &guard_on, &debug_on};

@@ -13,6 +13,7 @@
 #include "io_worker.h"
 #include "tex_worker.h"
 #include "drive.h"
+#include "dsp.h"
 #include "dsp_record.h"
 #include "gaps.h"
 #include "gx_backend.h"
@@ -166,6 +167,7 @@ void console_remember(char **arguments) { started_with = arguments; }
 // is called here too (test_recomp_runtime.py checks none is missing).
 void console_power_off(const char *how) {
   fprintf(stderr, "console: turning %s\n", how);
+  ax_worker_stop();  // No mix writes guest memory from here on.
   files_save_all();
   profile_save();
   gap_flush();

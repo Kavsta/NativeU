@@ -77,7 +77,8 @@ class FifoRing(unittest.TestCase):
                     modes = re.search(r"modes: threaded (\d), plain ring (\d), fast (\d); bursts (\d+) fast (\d+); "
                                       r"stores (\d+) through hw_write (\d+)", out)
                     threaded, plain, fast, bursts, fast_bursts, stores, calls = map(int, modes.groups())
-                    entries, leaves = map(int, re.search(r"linear: entries (\d+) leaves (\d+)", out).groups())
+                    entries, leaves, polls = map(int, re.search(r"linear: entries (\d+) leaves (\d+); (\d+) shown by an interrupt", out).groups())
+                    self.assertGreater(polls, 10)  # The token + spin shape: one interrupt check shows every whole burst.
                     self.assertEqual(entries > 0, "linear" in mode and "inline" not in mode, out)
                     self.assertEqual(entries, leaves)
                     self.assertEqual(threaded, 0 if "inline" in mode else 1)
