@@ -34,7 +34,8 @@ NAMED = [
     ("  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);\n  dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);",
      "  dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);\n  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);",
      "the yield ahead of the output's mail"),
-    ("  worker.outputs = 0;\n", "", "a reset keeps the output's mail for the next start"),
+    ("  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);\n  mail_state = WAIT_NEXT_TASK;\n}\n\n// The exit",
+     "  mail_state = WAIT_NEXT_TASK;\n}\n\n// The exit", "a reset keeps the output's mail for the next start"),
 ]
 
 

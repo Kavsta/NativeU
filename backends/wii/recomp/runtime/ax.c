@@ -876,7 +876,8 @@ static int ax_busy(void) { return mail_state == MIXING; }
 static void ax_stop(void) {
   if (mail_state != MIXING) return;
   mix_wait_done();
-  worker.outputs = 0;
+  // Its mails go with the program (dsp.c empties the queue next), but their interrupt flag stays, as without the worker.
+  for (; worker.outputs; worker.outputs--) dsp_push_mail(DSP_MAIL_SYNC, 1, 0);
   mail_state = WAIT_NEXT_TASK;
 }
 

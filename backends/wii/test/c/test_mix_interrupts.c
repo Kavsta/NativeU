@@ -107,11 +107,13 @@ static void start(void) {
   hw_write(PI_MASK, CAUSE_OF(IRQ_DSP) | CAUSE_OF(IRQ_IPC), 4);
   hw_write(DSP_CONTROL, DSP_ENABLES, 2);
   dsp_set_program(AX_NEWEST);
-  static const uint16_t list[] = {0x00, ZEROS >> 16, ZEROS & 0xffff, 0x0b, 0x8000, 0x8000, 0x5000, 0x8000, 0x6000, 0x0e};
+  // Two output commands: each owes a mail.
+  static const uint16_t list[] = {0x00, ZEROS >> 16, ZEROS & 0xffff, 0x0b, 0x8000, 0x8000, 0x5000, 0x8000, 0x6000,
+                                  0x0b, 0x8000, 0x8000, 0x5000, 0x8000, 0x6000, 0x0e};
   for (uint32_t i = 0; i < sizeof list / 2; i++) wr16(LIST + i * 2, list[i]);
 }
 static void send_list(void) {
-  hw_write(TO_DSP, 0xbabe000au, 4);
+  hw_write(TO_DSP, 0xbabe0010u, 4);
   hw_write(TO_DSP, LIST, 4);
 }
 // The game's audio interrupt handler: the flag answered, a mail taken (0: none was there).
@@ -136,15 +138,17 @@ static void test_only_the_games_thread_answers(int worker) {
     send_list();
     if (worker) {
       do ax_worker_report(&lists, &waits); while (lists == before);
-      nanosleep(&(struct timespec){0, 2000000}, 0);  // Past its last store.
+      nanosleep(&(struct timespec){0, 2000000}, 0);  // Past its last store, mostly: nothing may show either way.
       CHECK(!dsp_up());
       CHECK(!(hw_peek(DSP_CONTROL, 2) & DSP_MAIL_FLAG));
       CHECK(!dsp_mail_pending());
+      dsp_finish_work();  // The game's thread collects it (the audio frame's boundary), however late the worker is.
     }
     hardware_update(made_up_now);
     CHECK(dsp_up());
     CHECK_EQ(take_mail(), DSP_MAIL_SYNC);
-    CHECK(dsp_up());  // The yield asked for its interrupt while the output's mail waited.
+    CHECK(dsp_up());  // The later mails asked for theirs while the first waited: one, as the first is read (dsp.c).
+    CHECK_EQ(take_mail(), DSP_MAIL_SYNC);
     CHECK_EQ(take_mail(), DSP_MAIL_YIELD);
     CHECK(!dsp_up());
     CHECK_EQ(take_mail(), 0);  // Each once.
@@ -161,6 +165,7 @@ static void test_only_the_games_thread_answers(int worker) {
     send_list();
     if (worker && ended) do ax_worker_report(&lists, &waits); while (lists == before);
     dsp_set_program(AX_NEWEST);
+    CHECK(hw_peek(DSP_CONTROL, 2) & DSP_MAIL_FLAG);  // The outputs' interrupt flag stays, as without the worker.
     CHECK_EQ(take_mail(), DSP_MAIL_INIT);
     hardware_update(made_up_now);
     CHECK_EQ(take_mail(), 0);
@@ -168,6 +173,7 @@ static void test_only_the_games_thread_answers(int worker) {
   send_list();
   hardware_update(made_up_now);
   dsp_finish_work();
+  CHECK_EQ(take_mail(), DSP_MAIL_SYNC);
   CHECK_EQ(take_mail(), DSP_MAIL_SYNC);
   CHECK_EQ(take_mail(), DSP_MAIL_YIELD);
   CHECK_EQ(take_mail(), 0);
@@ -201,15 +207,17 @@ static void stress(int lists, uint64_t patience_ms) {
       if (!(ipc & 2)) asking = 0, replies++;
     }
     hardware_update(time_base());
-    if (up & CAUSE_OF(IRQ_DSP)) {
-      uint32_t mail = take_mail();
-      if (mail == DSP_MAIL_INIT) send_list();
-      if (mail == DSP_MAIL_SYNC) syncs++;
-      if (mail == DSP_MAIL_YIELD) {
-        done++;
-        last_yield = time_base();
-        hw_write(TO_DSP, TASK_CONTINUE, 4);
-        send_list();
+    if (up & CAUSE_OF(IRQ_DSP)) {  // The handler reads every mail there is.
+      for (uint32_t mail; (mail = take_mail());) {
+        if (mail == DSP_MAIL_INIT) send_list();
+        if (mail == DSP_MAIL_SYNC) syncs++;
+        if (mail == DSP_MAIL_YIELD) {
+          done++;
+          last_yield = time_base();
+          hw_write(TO_DSP, TASK_CONTINUE, 4);
+          send_list();
+          break;  // Without the worker its mails are there at once: the next check takes them.
+        }
       }
     }
     if (time_base() - last_yield > patience_ms * 60750) {  // The sound's own interrupt or mail lost: starts it again.
@@ -224,7 +232,7 @@ static void stress(int lists, uint64_t patience_ms) {
   CHECK(!lost_ipc);
   CHECK_EQ(lost_sound, 0);
   CHECK_EQ(done, lists);
-  CHECK_EQ(syncs, done);
+  CHECK(syncs == 2 * done || syncs == 2 * done + 2);  // The list out at the end may have sent its two.
 }
 
 int main(int count, char **arguments) {
