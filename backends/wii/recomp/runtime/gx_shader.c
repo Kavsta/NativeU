@@ -92,7 +92,8 @@ static unsigned find(const Cache *cache, const void *key) { return cache->slots 
 // is stood in for by gx_tev_fallback_key's or gx_transform_fallback_key's, instead of its draws being left
 // out. Not the right picture: something close in the right place. WII_RECOMP_SHADER_WITHHOLD=<n> (tests):
 // every fragment text whose hash divides by n counts as one the backend doesn't have, on any backend;
-// WII_RECOMP_SHADER_WITHHOLD_VERTEX=<n> the same for vertex texts.
+// WII_RECOMP_SHADER_WITHHOLD_VERTEX=<n> the same for vertex texts. (One withheld with no stand-in is asked for
+// again by each program that has it, so the counts of those left out run high in such tests.)
 unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none;
 static int fallback_on = -1;
 static uint32_t withhold[2];  // By GX_STAGE_VERTEX or GX_STAGE_FRAGMENT.

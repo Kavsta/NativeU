@@ -156,19 +156,17 @@ int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out) {
   *out = *wanted;
   memset(out->color, 0, sizeof out->color);
   memset(out->alpha, 0, sizeof out->alpha);
-  memset(out->coordinate, 0, sizeof out->coordinate);
-  out->coordinates_made = wanted->coordinates_read;
-  out->has_normal = out->normals_present = out->embossed = out->uses_lights = out->post_matrices = 0;
+  // An emboss coordinate starts from another and moves by the normals and a light: with one, all of them stay.
+  if (!wanted->embossed) {
+    out->coordinates_made = wanted->coordinates_read;
+    out->has_normal = out->normals_present = out->uses_lights = out->post_matrices = 0;
+  }
   for (int i = 0; i < MAX_TEXTURE_MAPS; i++) {
-    if (!(wanted->coordinates_read & (1u << i))) continue;
-    // An emboss coordinate is another one moved a little towards a light: here, that other one unmoved.
-    int from = i;
-    for (int steps = 0; wanted->coordinate[from].emboss; steps++) {
-      if (steps == MAX_TEXTURE_MAPS) return 0;  // They only start from each other.
-      from = wanted->coordinate[from].emboss_source;
+    if (!(out->coordinates_made & (1u << i))) {
+      memset(&out->coordinate[i], 0, sizeof out->coordinate[i]);
+      continue;
     }
-    const CoordinateKey *c = &wanted->coordinate[from];
-    out->coordinate[i] = *c;
+    const CoordinateKey *c = &wanted->coordinate[i];
     if (c->from_color) channels |= 1u << (c->from_color - 1);
     else if (c->generated) out->post_matrices = wanted->post_matrices;
   }

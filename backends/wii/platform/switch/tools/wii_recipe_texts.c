@@ -57,7 +57,7 @@ void gx_text_add(ShaderText *text, const char *format, ...) {
   text->used += (size_t)wrote;
 }
 
-enum { TEXT_BYTES = 64 * 1024, HEADER_BYTES = 32, MOST_STAND_INS = 256, MOST_VERTEX_KEYS = 1024, MOST_ROWS = 32, LIKELY_COORDINATES = 3 };
+enum { TEXT_BYTES = 64 * 1024, HEADER_BYTES = 32, MOST_STAND_INS = 4096, MOST_CROSSED = 256, MOST_VERTEX_KEYS = 1024, MOST_ROWS = 32, LIKELY_COORDINATES = 3 };
 static TevKey stand_ins[MOST_STAND_INS];
 static VertexKey vertex_stand_ins[MOST_STAND_INS], vertex_keys[MOST_VERTEX_KEYS];
 static unsigned stand_in_count, vertex_stand_in_count, vertex_key_count;
@@ -78,13 +78,17 @@ static int write_text(const char *folder, int kind, const char *text, unsigned *
   return 0;
 }
 
-// Keeps a key not kept yet. A full list drops the rest, which only leaves texts out.
-static void keep(void *list, unsigned *count, unsigned most, const void *key, size_t bytes) {
+// Every stand-in kept is written, but of very many only the first ones are crossed.
+static unsigned crossed_of(unsigned count) { return count < MOST_CROSSED ? count : MOST_CROSSED; }
+
+// Keeps a key not kept yet; -1 when the list is full.
+static int keep(void *list, unsigned *count, unsigned most, const void *key, size_t bytes) {
   for (unsigned i = 0; i < *count; i++) {
-    if (!memcmp((uint8_t *)list + i * bytes, key, bytes)) return;
+    if (!memcmp((uint8_t *)list + i * bytes, key, bytes)) return 0;
   }
-  if (*count == most) { fprintf(stderr, "more than %u keys of one kind: the rest aren't crossed\n", most); return; }
+  if (*count == most) { fprintf(stderr, "more than %u keys of one kind\n", most); return -1; }
   memcpy((uint8_t *)list + (*count)++ * bytes, key, bytes);
+  return 0;
 }
 
 static int write_vertex(const VertexKey *key, unsigned *written) {
@@ -207,21 +211,21 @@ static int write_halves(const TevKey *color, const TevKey *alpha, const TevKey *
 
 static int write_likely_fragments(unsigned *written) {
   static TevKey settings[MOST_STAND_INS];
-  unsigned setting_count = 0;
-  for (unsigned i = 0; i < stand_in_count; i++) {
+  unsigned setting_count = 0, crossed = crossed_of(stand_in_count);
+  for (unsigned i = 0; i < crossed; i++) {
     TevKey one = stand_ins[i];
     memset(one.stage, 0, sizeof one.stage);
     one.stages = one.projected = one.biased_maps = one.diagonal_maps = 0;
     keep(settings, &setting_count, MOST_STAND_INS, &one, sizeof one);
   }
-  for (unsigned i = 0; i < stand_in_count; i++) {
-    for (unsigned j = 0; j < stand_in_count; j++) {
+  for (unsigned i = 0; i < crossed; i++) {
+    for (unsigned j = 0; j < crossed; j++) {
       for (unsigned k = 0; k < setting_count; k++) {
         if (write_halves(&stand_ins[i], &stand_ins[j], &settings[k], 0, 0, written)) return -1;
       }
       // Its texture elsewhere, only with the settings most keys have: none on.
       TevKey plain = {0};
-      for (unsigned k = 0; k < stand_in_count; k++) {
+      for (unsigned k = 0; k < crossed; k++) {
         for (int n = 0; n < stand_ins[k].stages; n++) {
           const TevStage *place = &stand_ins[k].stage[n];
           if (place->texture_on && write_halves(&stand_ins[i], &stand_ins[j], &plain, place, &stand_ins[k], written)) return -1;
@@ -237,7 +241,10 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s <shaders.bin> <out folder> [scale] [likely]\n", argv[0]);
     return 2;
   }
-  if (argc > 3 && sscanf(argv[3], "%d/%d", &gx_scale_numerator, &gx_scale_denominator) < 1) return 2;
+  if (argc > 3 && sscanf(argv[3], "%d/%d", &gx_scale_numerator, &gx_scale_denominator) < 1) {
+    fprintf(stderr, "%s: not a scale\n", argv[3]);
+    return 2;
+  }
   int likely = argc > 4 && !strcmp(argv[4], "likely");
   if (argc > 4 && !likely) { fprintf(stderr, "%s: not \"likely\"\n", argv[4]); return 2; }
   out_folder = argv[2];
@@ -267,22 +274,25 @@ int main(int argc, char **argv) {
     text.used = 0;
     gx_tev_write_shader(&recipe.tev, 0, &text);
     if (write_text(argv[2], GX_STAGE_FRAGMENT, characters, &written)) return 1;
-    keep(vertex_keys, &vertex_key_count, MOST_VERTEX_KEYS, &recipe.vertex, sizeof recipe.vertex);
+    if (keep(vertex_keys, &vertex_key_count, MOST_VERTEX_KEYS, &recipe.vertex, sizeof recipe.vertex)) return 1;
     // The stand-in a console would use if it met this key without its shader (gx_tev_fallback_key): keys the
     // pack doesn't have mostly differ from ones it has in their stages, which the stand-in doesn't keep.
     TevKey reduced;
     VertexKey reduced_vertex;
-    if (gx_tev_fallback_key(&recipe.tev, &reduced)) keep(stand_ins, &stand_in_count, MOST_STAND_INS, &reduced, sizeof reduced);
-    if (gx_transform_fallback_key(&recipe.vertex, &reduced_vertex)) {
-      keep(vertex_stand_ins, &vertex_stand_in_count, MOST_STAND_INS, &reduced_vertex, sizeof reduced_vertex);
-    }
+    if (gx_tev_fallback_key(&recipe.tev, &reduced) && keep(stand_ins, &stand_in_count, MOST_STAND_INS, &reduced, sizeof reduced)) return 1;
+    if (gx_transform_fallback_key(&recipe.vertex, &reduced_vertex)
+        && keep(vertex_stand_ins, &vertex_stand_in_count, MOST_STAND_INS, &reduced_vertex, sizeof reduced_vertex)) return 1;
   }
   fclose(in);
   unsigned plain = written;
   // Every stand-in seen, and each one's stages under every other one's settings (alpha test, depth, fog,
   // blending help): a key not met yet most often pairs stages and settings that were each met apart.
   for (unsigned i = 0; i < stand_in_count; i++) {
-    for (unsigned j = 0; j < stand_in_count; j++) {
+    if (write_fragment(&stand_ins[i], &written)) return 1;
+  }
+  unsigned crossed = crossed_of(stand_in_count);
+  for (unsigned i = 0; i < crossed; i++) {
+    for (unsigned j = 0; j < crossed; j++) {
       TevKey mixed = stand_ins[i], again;
       const TevKey *from = &stand_ins[j];
       mixed.stages = from->stages;
@@ -298,7 +308,7 @@ int main(int argc, char **argv) {
   // stand-ins only, so each is its own stand-in.
   for (unsigned i = 0; i < vertex_stand_in_count; i++) {
     if (write_vertex(&vertex_stand_ins[i], &written)) return 1;
-    if (is_two_halves(&vertex_stand_ins[i]) && write_mixed(vertex_stand_ins, vertex_stand_in_count, &vertex_stand_ins[i], &written)) return 1;
+    if (i < MOST_CROSSED && is_two_halves(&vertex_stand_ins[i]) && write_mixed(vertex_stand_ins, crossed_of(vertex_stand_in_count), &vertex_stand_ins[i], &written)) return 1;
   }
   unsigned vertices = written - plain - fragments;
   if (likely && (write_likely(&written) || write_likely_fragments(&written))) return 1;

@@ -32,19 +32,29 @@ MUTANTS = [
     ("gx_tev.c", "if (compares) made = joined(joined(in[0], in[1], 0), in[2], 0);\n  else if", "if"),
     ("gx_tev.c", "s->texture_on && !wanted->no_coordinates ? (TevSource)", "s->texture_on ? (TevSource)"),
     ("gx_tev.c", "s->reads_raster && s->raster < RASTER_NONE ? (TevSource)", "s->reads_raster ? (TevSource)"),
-    ("gx_tev.c", "rgb[n] = from & 1 ? alpha[from >> 1] : color[from >> 1];", "rgb[n] = color[from >> 1];"),
+    ("gx_tev.c", "rgb[n] = from & 1 ? spread(alpha[from >> 1]) : color[from >> 1];", "rgb[n] = color[from >> 1];"),
     ("gx_tev.c", "if (from == COLOR_TEXTURE) rgb[n].colors = texture.textures;", "rgb[n].colors = texture.textures;"),
     ("gx_tev.c", "if (firsts == 2 && by_texture", "if (firsts == 3 && by_texture"),
     ("gx_tev.c", "&& s->color_bias != BIAS_COMPARE) made_color.blend", ") made_color.blend"),
     ("gx_tev.c", "color[s->color_target] = made_color, alpha[s->alpha_target] = made_alpha;", "color[0] = made_color, alpha[0] = made_alpha;"),
     ("gx_tev.c", "if (first < 0) first = first_stage(a.textures);", ""),
     ("gx_tev.c", "alpha_reads_first = 1;\n    else if (mask < 0) mask = i;", "alpha_reads_first = 1;"),
-    ("gx_tev.c", "return a->map == b->map && a->coordinate == b->coordinate;", "return a->map == b->map;"),
+    ("gx_tev.c", "a->coordinate == b->coordinate && a->texture_swap", "a->texture_swap"),
+    ("gx_tev.c", " && a->texture_swap == b->texture_swap;", ";"),
+    ("gx_tev.c", "alpha.spread = alpha.registers, alpha.registers = 0,", ""),
+    ("gx_tev.c", "alpha.registers = 0, alpha.raster_spread = alpha.raster != 0;", "alpha.registers = 0;"),
+    ("gx_tev.c", "  out.raster_spread = a.raster ? a.raster_spread : b.raster_spread;\n", ""),
+    ("gx_tev.c", "a.raster ? a.raster_spread : b.raster_spread", "a.raster_spread"),
+    ("gx_tev.c", "out.spread = a.spread | b.spread, ", ""),
+    ("gx_tev.c", "from == COLOR_RASTER ? raster : spread(raster)", "raster"),
+    ("gx_tev.c", "s[1].color_in[C] = raster_color", "s[1].color_in[C] = COLOR_RASTER"),
+    ("gx_tev.c", "if (count < 2 && rgb.spread)", "if (0)"),
+    ("gx_tev.c", " || s[i].color_in[n] == COLOR_RASTER_ALPHA;", ";"),
     ("gx_tev.c", "memset(out->stage, 0, sizeof out->stage);\n  memset(out->indirect_source", "memset(out->stage, 0, sizeof out->stage[0]);\n  memset(out->indirect_source"),
     ("gx_tev.c", "  memset(out->indirect_source, 0, sizeof out->indirect_source);\n", ""),
     ("gx_tev.c", "  out->wrap_output = 0;\n", ""),
     ("gx_tev.c", "  out->bump_alpha = 0;\n", ""),
-    ("gx_tev.c", "if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = COLOR_RASTER, raster = rgb.raster - 1, second = 1;", ""),
+    ("gx_tev.c", "if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = raster_color, raster = rgb.raster - 1, second = 1;", ""),
     ("gx_tev.c", "factors[count++] = rgb.colors ? COLOR_TEXTURE : COLOR_TEXTURE_ALPHA", "factors[count++] = COLOR_TEXTURE"),
     ("gx_tev.c", "if (count < 2 && rgb.konst)", "if (0)"),
     ("gx_tev.c", "if (count < 2 && rgb.registers)", "if (0)"),
@@ -86,14 +96,12 @@ MUTANTS = [
     ("gx_transform.c", "channels = wanted->channels_read & ~(unsigned)wanted->channels_zero;", "channels = wanted->channels_read;"),
     ("gx_transform.c", "  memset(out->color, 0, sizeof out->color);\n", ""),
     ("gx_transform.c", "  memset(out->alpha, 0, sizeof out->alpha);\n", ""),
-    ("gx_transform.c", "  memset(out->coordinate, 0, sizeof out->coordinate);\n", ""),
-    ("gx_transform.c", "  out->coordinates_made = wanted->coordinates_read;\n", ""),
-    ("gx_transform.c", "out->has_normal = out->normals_present = out->embossed = out->uses_lights = out->post_matrices = 0;", "out->has_normal = out->normals_present = out->embossed = out->uses_lights = 0;"),
-    ("gx_transform.c", "out->has_normal = out->normals_present = out->embossed = out->uses_lights = out->post_matrices = 0;", "out->has_normal = out->normals_present = out->embossed = out->post_matrices = 0;"),
-    ("gx_transform.c", "if (!(wanted->coordinates_read & (1u << i))) continue;\n    // An", "if (!(wanted->coordinates_made & (1u << i))) continue;\n    // An"),
-    ("gx_transform.c", "if (steps == MAX_TEXTURE_MAPS) return 0;", "if (steps == MAX_TEXTURE_MAPS) break;"),
-    ("gx_transform.c", "if (steps == MAX_TEXTURE_MAPS) return 0;", "if (steps == 1) return 0;"),
-    ("gx_transform.c", "      from = wanted->coordinate[from].emboss_source;\n    }\n    const", "      from = wanted->coordinate[from].emboss_source; break;\n    }\n    const"),
+    ("gx_transform.c", "  if (!wanted->embossed) {", "  if (1) {"),
+    ("gx_transform.c", "  if (!wanted->embossed) {", "  if (0) {"),
+    ("gx_transform.c", "    out->coordinates_made = wanted->coordinates_read;\n", ""),
+    ("gx_transform.c", "out->has_normal = out->normals_present = out->uses_lights = out->post_matrices = 0;", "out->has_normal = out->normals_present = out->uses_lights = 0;"),
+    ("gx_transform.c", "out->has_normal = out->normals_present = out->uses_lights = out->post_matrices = 0;", "out->has_normal = out->normals_present = out->post_matrices = 0;"),
+    ("gx_transform.c", "      memset(&out->coordinate[i], 0, sizeof out->coordinate[i]);\n", ""),
     ("gx_transform.c", "    if (c->from_color) channels |= 1u << (c->from_color - 1);\n    else if (c->generated) out", "    if (c->from_color) ;\n    else if (c->generated) out"),
     ("gx_transform.c", "    else if (c->generated) out->post_matrices = wanted->post_matrices;", "    else if (c->generated) out->post_matrices = 1;"),
     ("gx_transform.c", "    else if (c->generated) out->post_matrices = wanted->post_matrices;", ""),
@@ -256,6 +264,57 @@ class ShaderFallback(unittest.TestCase):
                     source.write_text(prefix + text)
                     checked = subprocess.run([validator, "-G", str(source)], capture_output=True, text=True, cwd=folder)
                     self.assertEqual(checked.returncode, 0, checked.stdout)
+
+    def test_pack_tool_writes_every_stand_in_of_many(self):
+        """More different stand-ins than are crossed (256): each is still written."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c")]]
+            (folder / "maker.c").write_text(
+                "#define main tool_main\n#include \"" + str(SWITCH / "tools/wii_recipe_texts.c") + "\"\n#undef main\n" + """
+int main(int argc, char **argv) {
+  static GxRecipe recipe;
+  static char characters[TEXT_BYTES];
+  uint32_t header[8] = {0, 1, sizeof(GxRecipe)};
+  memcpy(header, "WRSR", 4);
+  FILE *out = fopen(argv[1], "wb");
+  fwrite(header, sizeof header, 1, out);
+  for (int i = 0; i < 300; i++) {  // Each its own konst choice and maps, and lit coordinate rows.
+    memset(&recipe, 0, sizeof recipe);
+    TevStage *s = recipe.tev.stage;
+    recipe.tev.stages = 1;
+    s->color_in[0] = s->color_in[3] = 15, s->color_in[1] = 8, s->color_in[2] = 14, s->alpha_in[0] = s->alpha_in[1] = s->alpha_in[2] = 7, s->alpha_in[3] = 4;
+    s->reads_texture = s->texture_on = 1, s->map = i & 7, s->coordinate = (i >> 3) & 7, s->texture_swap = 0xe4, s->konst_color = 12 + (i >> 6);
+    VertexKey *v = &recipe.vertex;
+    v->coordinates_read = v->coordinates_made = 7;
+    for (int n = 0, left = i; n < 3; n++, left /= 7) v->coordinate[n] = (CoordinateKey){.generated = 1, .source = 5 + left % 7};
+    fwrite(&recipe, sizeof recipe, 1, out);
+    TevKey reduced;
+    VertexKey reduced_vertex;
+    if (!gx_tev_fallback_key(&recipe.tev, &reduced) || !gx_transform_fallback_key(v, &reduced_vertex)) return 1;
+    ShaderText text = {characters, 0, sizeof characters};
+    gx_tev_write_shader(&reduced, 0, &text);
+    printf("%016llx.f\\n", (unsigned long long)nx_glsl_key(GX_STAGE_FRAGMENT, characters));
+    text.used = 0;
+    gx_transform_write_shader(&reduced_vertex, &text);
+    printf("%016llx.v\\n", (unsigned long long)nx_glsl_key(GX_STAGE_VERTEX, characters));
+  }
+  fclose(out);
+  return 0;
+}
+""")
+            for name, source in (("texts", SWITCH / "tools/wii_recipe_texts.c"), ("maker", folder / "maker.c")):
+                built = subprocess.run(["clang", "-w", "-O1", f"-I{RUNTIME}", f"-I{SWITCH / 'src'}", str(source), *sources, "-o", str(folder / name)],
+                                       capture_output=True, text=True)
+                self.assertEqual(built.returncode, 0, built.stderr)
+            made = subprocess.run([str(folder / "maker"), str(folder / "shaders.bin")], capture_output=True, text=True, check=True)
+            wanted = set(made.stdout.split())
+            self.assertEqual(len(wanted), 600)
+            out = folder / "glsl"
+            out.mkdir()
+            ran = subprocess.run([str(folder / "texts"), str(folder / "shaders.bin"), str(out)], capture_output=True, text=True)
+            self.assertEqual(ran.returncode, 0, ran.stderr)
+            self.assertLessEqual(wanted, {path.name[:-5] for path in out.glob("*.glsl")})
 
     def test_pack_tool_crosses_vertex_keys(self):
         """Two recipes: one coordinate under a lit channel, two others under the vertex's own color. The

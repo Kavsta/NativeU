@@ -441,12 +441,14 @@ void gx_tev_reads(const TevKey *key, unsigned *maps, unsigned *coordinates, unsi
 typedef struct {
   uint16_t textures, colors;  // By stage. `colors`: read as a color, not as an alpha spread over one.
   uint8_t raster, registers, konst;  // One more than a vertex color's number; first registers by bit; one more than a constant's number.
+  uint8_t spread, raster_spread;  // First registers by bit, and whether the vertex color: an alpha spread over a color.
   uint8_t zero, blend;  // Nothing at all. One more than the stage that blends two first registers by its texture.
 } TevSource;
 
 static TevSource joined(TevSource a, TevSource b, int keep_constants) {
   TevSource out = {.textures = a.textures | b.textures, .colors = a.colors | b.colors, .raster = a.raster ? a.raster : b.raster, .blend = a.blend ? a.blend : b.blend};
-  if (keep_constants) out.registers = a.registers | b.registers, out.konst = a.konst ? a.konst : b.konst;
+  out.raster_spread = a.raster ? a.raster_spread : b.raster_spread;
+  if (keep_constants) out.registers = a.registers | b.registers, out.spread = a.spread | b.spread, out.konst = a.konst ? a.konst : b.konst;
   return out;
 }
 
@@ -466,7 +468,15 @@ static TevSource stage_source(const TevSource in[4], int compares) {
   return joined(made, in[3], 0);
 }
 
-static int same_texture(const TevStage *a, const TevStage *b) { return a->map == b->map && a->coordinate == b->coordinate; }
+// An alpha spread over a color.
+static TevSource spread(TevSource alpha) {
+  alpha.spread = alpha.registers, alpha.registers = 0, alpha.raster_spread = alpha.raster != 0;
+  return alpha;
+}
+
+static int same_texture(const TevStage *a, const TevStage *b) {
+  return a->map == b->map && a->coordinate == b->coordinate && a->texture_swap == b->texture_swap;
+}
 static int first_stage(unsigned stages) { return stages ? __builtin_ctz(stages) : -1; }
 
 static void use_texture(TevStage *s, const TevStage *from) {
@@ -491,13 +501,13 @@ int gx_tev_fallback_key(const TevKey *wanted, TevKey *out) {
     for (int n = 0; n < 4; n++) {
       int from = s->color_in[n];
       if (from < COLOR_REGISTERS_END) {
-        rgb[n] = from & 1 ? alpha[from >> 1] : color[from >> 1];
-        firsts += n < C && !(from & 1) && rgb[n].registers == 1u << (from >> 1) && !rgb[n].textures && !rgb[n].raster && !rgb[n].konst;
+        rgb[n] = from & 1 ? spread(alpha[from >> 1]) : color[from >> 1];
+        firsts += n < C && !(from & 1) && rgb[n].registers == 1u << (from >> 1) && !rgb[n].spread && !rgb[n].textures && !rgb[n].raster && !rgb[n].konst;
       } else if (from == COLOR_TEXTURE || from == COLOR_TEXTURE_ALPHA) {
         rgb[n] = texture;
         if (from == COLOR_TEXTURE) rgb[n].colors = texture.textures;
       } else if (from == COLOR_RASTER || from == COLOR_RASTER_ALPHA) {
-        rgb[n] = raster;
+        rgb[n] = from == COLOR_RASTER ? raster : spread(raster);
       } else {
         rgb[n] = from == COLOR_KONST && s->konst_color >= KONST_FRACTIONS_END ? (TevSource){.konst = (uint8_t)(s->konst_color + 1)} : from == COLOR_ZERO ? nothing : one;
       }
@@ -537,16 +547,17 @@ int gx_tev_fallback_key(const TevKey *wanted, TevKey *out) {
   // The first stage multiplies two things, or blends two registers; the second, where needed, one more.
   // A stage gives d + (1 - c) * a + c * b: with a and d zero that is b * c.
   int reads_first = 0, second = 0, third_alpha = 0, raster = -1;
-  uint8_t factors[4], count = 0;
+  uint8_t factors[4], count = 0, raster_color = rgb.raster_spread ? COLOR_RASTER_ALPHA : COLOR_RASTER;
   if (blend) {
     for (int n = A; n <= C; n++) s[0].color_in[n] = blend->color_in[n];
     reads_first = 1;
-    if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = COLOR_RASTER, raster = rgb.raster - 1, second = 1;
+    if (rgb.raster) s[1].color_in[B] = 0, s[1].color_in[C] = raster_color, raster = rgb.raster - 1, second = 1;
   } else if (!rgb.zero) {
     if (rgb.textures) factors[count++] = rgb.colors ? COLOR_TEXTURE : COLOR_TEXTURE_ALPHA, reads_first = 1;
-    if (rgb.raster) factors[count++] = COLOR_RASTER, raster = rgb.raster - 1;
+    if (rgb.raster) factors[count++] = raster_color, raster = rgb.raster - 1;
     if (count < 2 && rgb.konst) factors[count++] = COLOR_KONST, s[0].konst_color = rgb.konst - 1;
     if (count < 2 && rgb.registers) factors[count++] = (uint8_t)(first_stage(rgb.registers) * 2);
+    if (count < 2 && rgb.spread) factors[count++] = (uint8_t)(first_stage(rgb.spread) * 2 + 1);
     if (count > 1) s[0].color_in[B] = factors[0], s[0].color_in[C] = factors[1];
     else s[0].color_in[D] = count ? factors[0] : COLOR_ONE;
   }
@@ -574,7 +585,7 @@ int gx_tev_fallback_key(const TevKey *wanted, TevKey *out) {
   if (reads_first) use_texture(&s[0], &wanted->stage[first]);
   for (int i = 0; i < 2; i++) {
     int reads = s[i].alpha_in[C] == ALPHA_RASTER || s[i].alpha_in[D] == ALPHA_RASTER;
-    for (int n = B; n <= D; n++) reads |= s[i].color_in[n] == COLOR_RASTER;
+    for (int n = B; n <= D; n++) reads |= s[i].color_in[n] == COLOR_RASTER || s[i].color_in[n] == COLOR_RASTER_ALPHA;
     for (int n = B; n <= D; n++) reads |= s[i].alpha_in[n] == ALPHA_RASTER;
     if (reads) s[i].reads_raster = 1, s[i].raster = (uint8_t)raster, s[i].raster_swap = SWAP_AS_IS;
   }

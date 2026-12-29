@@ -147,6 +147,10 @@ static void test_exact(void) {
     {2, {{"fff8", "7467", 0, 0x1c}, {"f0af", "7057", 0, 0}}, 2},
     {3, {{"ffff", "7777", 0, 0}, {"fff8", "7774", 1, 0}, {"f0ef", "7067", 0, 0x0c}}, 1},
     {1, {{"28ff", "1477", 0, 0}}, 1},                                        // Blended none of the way: a register alone.
+    {1, {{"fff3", "7771", 0, 0}}, 1},                                        // A register's alpha as the color.
+    {2, {{"fffb", "7774", 0, 0}, {"f08f", "7770", 1, 0}}, 2},                // A vertex color's alpha as the color.
+    {2, {{"ffff", "7775", 0, 0}, {"f18f", "7774", 1, 0}}, 1},                // The same through a register.
+    {2, {{"248f", "7774", 0, 0}, {"f0bf", "7770", 0, 0}}, 2},                // Text x such an alpha.
     {2, {{"fffa", "7774", 0, 0}, {"fff1", "7770", 0, 0}}, 1},                // The alpha so far as the color.
     {2, {{"fff9", "7774", 1, 0}, {"f0af", "7057", 0, 0}}, 1},                // A texture's alpha as the color.
     {2, {{"fffa", "7774", 0, 0}, {"fff0", "7057", 0, 0}}, 1},                // The color has no texture, the alpha has.
@@ -266,6 +270,9 @@ static int test_keys(void) {
   set_stage(&key.stage[0], "fff8", "7776", 0, 0), set_stage(&key.stage[1], "fff0", "7774", 0, 0);
   key.stage[1].coordinate = 1;
   CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 2 && out.stage[1].map == 0 && out.stage[1].coordinate == 1 && out.stage[0].coordinate == 0);
+  // One read with another swap is two as well: the shape may be in its red.
+  key.stage[1].coordinate = 0, key.stage[1].texture_swap = 0;
+  CHECK(gx_tev_fallback_key(&key, &out) && out.stages == 2 && out.stage[0].texture_swap == 0xe4 && out.stage[1].texture_on && out.stage[1].texture_swap == 0);
   // The color's vertex color comes first where the alpha has the other one.
   set_stage(&key.stage[0], "fffa", "7777", 0, 0), set_stage(&key.stage[1], "fff0", "7775", 0, 0);
   key.stage[1].raster = 1;
@@ -298,7 +305,7 @@ static void random_vertex_key(VertexKey *key) {
   unsigned channels = key->channels_read & ~(unsigned)key->channels_zero, made = key->coordinates_read;
   int normals = rnd() % 3 == 0 ? 0 : rnd() % 2 ? 3 : 1, post = rnd() & 1;
   uint8_t emboss[8], source[8];
-  for (int i = 0; i < 8; i++) emboss[i] = rnd() % 5 == 0, source[i] = rnd() & 7;
+  for (int i = 0; i < 8; i++) emboss[i] = i && rnd() % 5 == 0, source[i] = i ? rnd() % (unsigned)i : 0;  // From an earlier one, as the chip has it.
   for (int pass = 0; pass < 8; pass++) for (int i = 0; i < 8; i++) if ((made & (1u << i)) && emboss[i]) made |= 1u << source[i];
   key->coordinates_made = (uint8_t)made;
   for (int i = 0; i < 8; i++) {
@@ -354,39 +361,29 @@ static int lights_in(const VertexKey *key) { return key->color[0].lights | key->
 static int test_vertex_keys(void) {
   static const CoordinateKey no_coordinate;
   static const ChannelKey no_channel;
-  int stood_in = 0, refused = 0, lit = 0, embossed = 0, same = 0;
+  int stood_in = 0, lit = 0, embossed = 0, same = 0;
   for (int round = 0; round < 20000; round++) {
     VertexKey wanted, out, again;
     random_vertex_key(&wanted);
     memset(&out, 0xaa, sizeof out);
-    if (!gx_transform_fallback_key(&wanted, &out)) {
-      // Refused only for emboss coordinates that never reach one made another way.
-      int circle = 0;
-      for (int i = 0; i < 8; i++) {
-        int from = i;
-        for (int steps = 0; steps < 9 && wanted.coordinate[from].emboss; steps++) from = wanted.coordinate[from].emboss_source;
-        circle |= (wanted.coordinates_read & (1u << i)) && wanted.coordinate[from].emboss;
-      }
-      CHECK(circle);
-      refused++;
-      continue;
-    }
+    CHECK(gx_transform_fallback_key(&wanted, &out));
     stood_in++, lit += wanted.uses_lights, embossed += wanted.embossed, same += !memcmp(&wanted, &out, sizeof out);
     // The fragment shader's side: every output it was written for, each in its shape.
     CHECK(out.coordinates_read == wanted.coordinates_read && out.coordinates_projected == wanted.coordinates_projected);
     CHECK(out.channels_read == wanted.channels_read && out.channels_zero == wanted.channels_zero);
     CHECK(out.expanded == wanted.expanded);
-    CHECK(out.coordinates_made == out.coordinates_read);
+    CHECK(out.coordinates_made == (wanted.embossed ? wanted.coordinates_made : out.coordinates_read));
     int ambient = out.color[0].lit | out.color[1].lit | out.alpha[0].lit | out.alpha[1].lit;
-    CHECK(!out.embossed && out.uses_lights == ambient && out.has_normal == ambient && out.normals_present == (ambient ? wanted.normals_present : 0));
+    // An emboss coordinate needs a light and the normals, which are sent for the wanted key too.
+    int normals = ambient || wanted.embossed;
+    CHECK(out.embossed == wanted.embossed && out.uses_lights == normals && out.has_normal == normals && out.normals_present == (normals ? wanted.normals_present : 0));
     // Blocks filled for the wanted key alone (gx_transform_apply).
     CHECK(!out.post_matrices || wanted.post_matrices);
     CHECK(!(out.channels_used & ~wanted.channels_used) && !((out.channels_read & ~out.channels_zero) & ~out.channels_used));
     for (int i = 0; i < 8; i++) {
       const CoordinateKey *c = &out.coordinate[i];
-      CHECK(!c->emboss);
-      if (!(wanted.coordinates_read & (1u << i))) CHECK(!memcmp(c, &no_coordinate, sizeof *c));
-      else if (!wanted.coordinate[i].emboss) CHECK(!memcmp(c, &wanted.coordinate[i], sizeof *c));
+      if (!(out.coordinates_made & (1u << i))) CHECK(!memcmp(c, &no_coordinate, sizeof *c));
+      else CHECK(!memcmp(c, &wanted.coordinate[i], sizeof *c));
       if (c->from_color) CHECK(out.channels_used & c->from_color);
       if (c->generated && !c->from_color) CHECK(out.post_matrices == wanted.post_matrices);
     }
@@ -410,10 +407,18 @@ static int test_vertex_keys(void) {
       if (i && i < 7) CHECK(some[0]);
     }
     CHECK(!strstr(second, "light +="));
-    if (!ambient) CHECK(!strstr(second, "NormalMatrices") && !strstr(second, "cached_normal.") && !strstr(second, "light"));
+    if (!normals) CHECK(!strstr(second, "NormalMatrices") && !strstr(second, "cached_normal.") && !strstr(second, "light"));
     CHECK(!strstr(second, "NormalMatrices") || strstr(first, "NormalMatrices"));
     CHECK(!strstr(second, "= unit(turned_normal(cached_normal") || strstr(first, "= unit(turned_normal(cached_normal"));
     if (!lights_in(&wanted) && !wanted.embossed && wanted.coordinates_made == wanted.coordinates_read) CHECK(!strcmp(first, second));
+    // Every input declared is the wanted shader's, at the same place, and every coordinate is made the same way.
+    for (const char *at = second; (at = strstr(at, "layout(location=")); at++) {
+      char line[256];
+      snprintf(line, sizeof line, "%.*s", (int)strcspn(at, "\n"), at);
+      CHECK(strstr(first, line));
+    }
+    lines_from(first, "    made", some, sizeof some), lines_from(second, "    made", others, sizeof others);
+    if (wanted.embossed) CHECK(!strcmp(some, others));
     CHECK(!strstr(second, "PostMatrices") || strstr(first, "PostMatrices"));
     // Every input it reads is one the wanted key's shader could have asked for: each is at its own place in
     // the one vertex layout, so its declarations are the usual ones.
@@ -429,27 +434,28 @@ static int test_vertex_keys(void) {
     }
     free(first), free(second);
   }
-  printf("vertex keys: %d stood in (%d lit, %d embossed, %d their own), %d refused\n", stood_in, lit, embossed, same, refused);
-  CHECK(stood_in > 15000 && lit > 5000 && embossed > 2000 && same > 1000 && refused > 100);
-  // By hand: a lit channel gives its base, an emboss coordinate its start's, through two of them.
+  printf("vertex keys: %d stood in (%d lit, %d embossed, %d their own)\n", stood_in, lit, embossed, same);
+  CHECK(stood_in > 15000 && lit > 5000 && embossed > 2000 && same > 1000);
+  // By hand: a lit channel gives its base, and emboss coordinates stay with all they start from.
   VertexKey key, out;
   memset(&key, 0, sizeof key);
-  key.coordinates_read = 2, key.coordinates_made = 13 | 2, key.coordinates_projected = 2, key.channels_read = key.channels_used = 1;
+  key.coordinates_read = 2, key.coordinates_made = 11, key.coordinates_projected = 2, key.channels_read = key.channels_used = 1;
   key.has_normal = key.embossed = key.uses_lights = key.post_matrices = 1, key.normals_present = 3;
   key.color[0] = (ChannelKey){.vertex_base = 1, .lit = 1, .vertex_start = 1, .lights = 7, .diffuse = 2, .attenuation = 3};
   key.alpha[0] = (ChannelKey){.lit = 1, .lights = 1};
   key.coordinate[0] = (CoordinateKey){.generated = 1, .source = 6, .projected = 1, .third_varies = 1};
-  key.coordinate[1] = (CoordinateKey){.generated = 1, .emboss = 1, .emboss_source = 3, .third_varies = 1};
   key.coordinate[3] = (CoordinateKey){.generated = 1, .emboss = 1, .emboss_source = 0, .emboss_light = 2, .third_varies = 1};
+  key.coordinate[1] = (CoordinateKey){.generated = 1, .emboss = 1, .emboss_source = 3, .third_varies = 1};
   CHECK(gx_transform_fallback_key(&key, &out));
-  CHECK(out.coordinate[1].source == 6 && out.coordinate[1].projected && !out.coordinate[0].generated && !out.coordinate[3].generated);
-  CHECK(out.color[0].vertex_base && !out.color[0].lit && !out.alpha[0].lit && !out.alpha[0].vertex_base && !out.uses_lights && out.post_matrices && out.coordinates_made == 2);
-  key.coordinate[3].emboss_source = 1;  // From each other.
-  CHECK(!gx_transform_fallback_key(&key, &out));
-  // An emboss coordinate from one made of a color, whose channel nothing else reads.
-  key.coordinate[3].emboss_source = 0, key.coordinate[0] = (CoordinateKey){.generated = 1, .from_color = 2}, key.channels_used = 3;
+  CHECK(!memcmp(out.coordinate, key.coordinate, sizeof key.coordinate) && out.coordinates_made == 11 && out.post_matrices && out.embossed && out.uses_lights && out.normals_present == 3);
+  CHECK(out.color[0].vertex_base && !out.color[0].lit && !out.alpha[0].lit && !out.alpha[0].vertex_base);
+  // One made of a color, whose channel nothing else reads.
+  key.coordinate[0] = (CoordinateKey){.generated = 1, .from_color = 2}, key.channels_used = 3, key.post_matrices = 0;
   key.color[1].vertex_base = 1;
   CHECK(gx_transform_fallback_key(&key, &out) && out.channels_used == 3 && out.color[1].vertex_base && !out.post_matrices);
+  // That one alone, in a key that asks for a block nothing reads any more.
+  key.coordinates_read = key.coordinates_made = key.post_matrices = 1, key.embossed = 0;
+  CHECK(gx_transform_fallback_key(&key, &out) && out.channels_used == 3 && !out.post_matrices && !out.uses_lights);
   return failures;
 }
 
