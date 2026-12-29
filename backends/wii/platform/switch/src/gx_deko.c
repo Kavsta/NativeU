@@ -28,7 +28,7 @@
 // copy filter (named by gx_copy.c, as on Vulkan).
 //
 // Settings (env.txt): NX_WII_SHOTS=n,n,...  presents to save as frames/frame_<n>.ppm (the shown
-// picture at the Wii's size); NX_WII_SWAP_INTERVAL (1); NX_WII_ZCULL=1 lets the GPU keep zcull;
+// picture at the Wii's size); NX_WII_SWAP_INTERVAL (1; dev builds only, nx_dev.h); NX_WII_ZCULL=1 lets the GPU keep zcull;
 // NX_WII_FRONT=cw turns the facing over (a bring-up switch); NX_WII_SHADER_PACK another pack.
 #include <stdio.h>
 #include <stdlib.h>
@@ -42,6 +42,7 @@
 #include "../../../recomp/runtime/gx_shot.h"
 #include "../../../recomp/runtime/gx_zones.h"
 #include "gx_deko_logic.h"
+#include "nx_dev.h"
 #include "nx_census.h"
 #include "nx_wii.h"
 #include "nx_remote.h"
@@ -590,8 +591,7 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
   DkSwapchainMaker swap_maker;
   dkSwapchainMakerDefaults(&swap_maker, device, nwindowGetDefault(), swap_list, SWAP_IMAGES);
   swapchain = dkSwapchainCreate(&swap_maker);
-  const char *interval = getenv("NX_WII_SWAP_INTERVAL");
-  dkSwapchainSetSwapInterval(swapchain, interval ? (uint32_t)atoi(interval) : 1);
+  dkSwapchainSetSwapInterval(swapchain, nx_wii_swap_interval());  // 1 (60 fps cap) outside dev builds (nx_dev.h).
 
   // Every vertex has the same layout (gx_draw.c's Vertex); locations no attribute names stay fixed.
   vertex_bytes = bytes;

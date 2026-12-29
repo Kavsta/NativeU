@@ -2,6 +2,7 @@
 window's Horizon branch), compiled with the host's clang and run on synthetic data."""
 import importlib.util
 import os
+import re
 import shutil
 import struct
 import sys
@@ -348,6 +349,62 @@ class RemoteRuns(unittest.TestCase):
         self.assertIn('getenv("NX_WII_INPUT_FILE")', pads)
 
 
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class DevOnlyWords(unittest.TestCase):
+    """kirbydevonly: a release build (no NX_WII_DEV) never reads the dev words, so the 60 fps cap holds."""
+
+    def run_dev(self, defines, portable=None):
+        with tempfile.TemporaryDirectory() as folder:
+            source = PLATFORM / "nx_portable.c"
+            if portable is not None:
+                source = Path(folder) / "nx_portable.c"
+                source.write_text(portable)
+            program = Path(folder) / "program"
+            subprocess.run(["clang", "-w", "-O1", *defines, f"-I{PLATFORM}", f"-I{RUNTIME}", str(HERE / "c/test_switch_dev.c"),
+                            str(source), "-o", str(program)], check=True, capture_output=True, text=True)
+            run = Path(folder) / "run"
+            run.mkdir()
+            return subprocess.run([str(program)], capture_output=True, text=True,
+                                  env=dict(os.environ, TEST_RUN_FOLDER=str(run)))
+
+    def test_release_default_and_dev(self):
+        for defines in ([], ["-DNX_WII_DEV=0"], ["-DNX_WII_DEV=1"]):
+            result = self.run_dev(defines)
+            self.assertEqual(result.returncode, 0, (defines, result.stderr))
+
+    def test_the_build_is_release_unless_asked(self):
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        self.assertIn('option(NX_WII_DEV "read the dev-only words (src/nx_dev.h)" OFF)', cmake)
+        self.assertIn("target_compile_definitions(wii_runtime_nx PRIVATE NX_WII_DEV=$<BOOL:${NX_WII_DEV}>)", cmake)
+
+    def test_the_console_code_goes_through_the_gate(self):
+        dev = (PLATFORM / "nx_dev.h").read_text()
+        words = re.findall(r'X\("(\w+)"\)', dev)
+        self.assertIn("NX_WII_SWAP_INTERVAL", words)
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        library = cmake[cmake.index("add_library(wii_runtime_nx"):]
+        self.assertIn("${S}/nx_portable.c", library[:library.index(")\n")])  # The define is private to this target.
+        sources = {p.name: p.read_text() for p in [*PLATFORM.glob("*.c"), *RUNTIME.rglob("*.[chm]")]}
+        for word in words:
+            for name, text in sources.items():
+                self.assertNotIn(f'getenv("{word}")', text, name)
+        self.assertEqual(sum(t.count("dkSwapchainSetSwapInterval(") for t in sources.values()), 1)
+        self.assertIn("dkSwapchainSetSwapInterval(swapchain, nx_wii_swap_interval());", sources["gx_deko.c"])
+        main = sources["nx_wii_main.c"]
+        self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("nx_wii_dev_summary(dev_line"))
+
+    def test_mutants_of_the_gate_are_caught(self):
+        source = (PLATFORM / "nx_portable.c").read_text()
+        gate = "return NX_WII_DEV ? getenv(name) : 0;"
+        word = 'nx_wii_dev_word("NX_WII_SWAP_INTERVAL")'
+        for old, new, defines in ((gate, "return getenv(name);", []),
+                                  (word, 'getenv("NX_WII_SWAP_INTERVAL")', []),
+                                  (gate, "return 0;", ["-DNX_WII_DEV=1"]),
+                                  ("(uint32_t)atoi(interval) : 1;", "(uint32_t)atoi(interval) : 0;", [])):
+            self.assertEqual(source.count(old), 1, old)
+            self.assertNotEqual(self.run_dev(defines, source.replace(old, new)).returncode, 0, new)
+
+
 class SwhdTicker(unittest.TestCase):
     """kirbyhw8slow: on Horizon the SWHD ticker starts after env.txt is read (a constructor never saw
     NX_WII_TICK_CORE / WII_SWHD_TICK_US, which come from that file), and says where it runs."""
@@ -364,6 +421,52 @@ class SwhdTicker(unittest.TestCase):
         self.assertIn("void wii_swhd_ticker_start(void)", switch_part)
         self.assertIn('getenv("NX_WII_TICK_CORE")', switch_part)
         self.assertIn("ticker every %ld us on core %d", switch_part)
+
+
+class PackReport(unittest.TestCase):
+    """The console's missing-shaders.txt (NX_WII_SHADER_REPORT) as a source of texts for the pack."""
+
+    @staticmethod
+    def record(tool, stage, text, key=None, length=None):
+        key = tool.glsl_key(tool.STAGES[stage], text) if key is None else key
+        return b"== %016x %s %d\n" % (key, stage.encode(), len(text) if length is None else length) + text + b"\n"
+
+    def test_whole_records_only_and_keys_checked(self):
+        tool = load_pack_tool()
+        first, second = b"void main() {\n}\n", b"void main() { }"
+        report = (self.record(tool, "f", first) + self.record(tool, "v", second, length=999)  # Torn.
+                  + self.record(tool, "v", second, key=5) + self.record(tool, "v", second, length=3)
+                  + self.record(tool, "v", second) + self.record(tool, "f", first)[:-4])
+        found = list(tool.report_texts(report))
+        self.assertEqual([(s, t) for _, s, t in found], [("f", first), ("v", second)])
+        self.assertEqual(found[0][0], "%016x" % tool.glsl_key(1, first))
+        cut = self.record(tool, "f", first)[:-6]  # A failed write: no newline before the next record.
+        self.assertEqual([t for _, _, t in tool.report_texts(cut + self.record(tool, "v", second))], [second])
+
+    def test_a_report_folder_packs_with_a_glsl_folder(self):
+        tool = load_pack_tool()
+        dumped, reported = b"void main() { /* dumped */ }\n", b"void main() { /* reported */ }\n"
+        with tempfile.TemporaryDirectory() as folder:
+            run, glsl = Path(folder) / "run", Path(folder) / "glsl"
+            run.mkdir()
+            glsl.mkdir()
+            (run / "missing-shaders.txt").write_bytes(self.record(tool, "f", reported) + self.record(tool, "v", dumped))
+            (glsl / ("%016x.v.glsl" % tool.glsl_key(0, dumped))).write_bytes(dumped)
+            fake_uam = Path(folder) / "uam.sh"
+            fake_uam.write_text('#!/bin/sh\nwhile [ "$1" != "-o" ]; do shift; done; printf DKSH > "$2"\n')
+            fake_uam.chmod(0o755)
+            out = Path(folder) / "s.dkp"
+            self.assertEqual(tool.main([str(out), str(run), str(glsl), "--uam", str(fake_uam), "--strict"]), 0)
+            data = out.read_bytes()
+        count = int.from_bytes(data[8:12], "little")
+        keys = {int.from_bytes(data[16 + 16 * i:24 + 16 * i], "little") for i in range(count)}
+        self.assertEqual(keys, {tool.glsl_key(1, reported), tool.glsl_key(0, dumped)})
+
+    def test_the_console_reports_from_the_missing_text_path(self):
+        gx = (PLATFORM / "gx_nx.c").read_text()
+        body = gx[gx.index("void nx_wii_dump_glsl("):]
+        self.assertLess(body.index("nx_wii_shader_report(nx_wii_out_dir, NX_WII_ROOT, key, kind == GX_STAGE_VERTEX, text);"),
+                        body.index("if (dump_glsl < 0)"))
 
 
 class PackOnePerKey(unittest.TestCase):

@@ -99,6 +99,10 @@ set(NX_WII_ROOT "sdmc:/wii_recomp" CACHE STRING "the SD folder that holds env.tx
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_ROOT=\"${NX_WII_ROOT}\"")
 set(NX_WII_RUN_NAME "wii" CACHE STRING "nxremote run folder prefix and log name (sdmc:/nxport/runs/<name>-<unix>/<name>.log)")
 target_compile_definitions(wii_runtime_nx PRIVATE "NX_WII_RUN_NAME=\"${NX_WII_RUN_NAME}\"")
+# Dev-only words (src/nx_dev.h): OFF for release / player builds; ON for our own test and gate builds.
+option(NX_WII_DEV "read the dev-only words (src/nx_dev.h)" OFF)
+target_compile_definitions(wii_runtime_nx PRIVATE NX_WII_DEV=$<BOOL:${NX_WII_DEV}>)
+message(STATUS "switch: dev-only words ${NX_WII_DEV}")
 # The deko3d files are new: they build with warnings on (the runtime's own files keep -w).
 set_source_files_properties(${S}/gx_deko.c ${S}/gx_deko_logic.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Wno-unused-parameter")
 # deko3d from libnx's portlibs; NX_WII_DEKO_DEBUG=ON links its checking build (messages go to log.txt).

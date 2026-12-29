@@ -16,6 +16,7 @@
 #include <switch.h>
 
 #include "../../../recomp/runtime/gx_backend.h"
+#include "nx_dev.h"
 #include "nx_wii.h"
 
 struct GxTexture {
@@ -33,6 +34,7 @@ static uint64_t presents, draws, last_report_tick;
 
 // Also the deko3d backend's (gx_deko.c), for a text its shader pack lacks.
 void nx_wii_dump_glsl(int kind, uint64_t key, const char *text) {
+  nx_wii_shader_report(nx_wii_out_dir, NX_WII_ROOT, key, kind == GX_STAGE_VERTEX, text);
   if (dump_glsl < 0) {
     const char *wanted = getenv("NX_WII_DUMP_GLSL");
     dump_glsl = !wanted || wanted[0] != '0';

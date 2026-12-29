@@ -11,6 +11,7 @@
 
 #include "nx_wii.h"
 #include "nx_census.h"
+#include "nx_dev.h"
 
 // 32 kHz to 48 kHz, one input frame late: out[i] sits at input frame i * 2 / 3 - 1, between
 // two read frames, with `last` the frame before in[0]. So it never reads ahead of in[].
@@ -441,4 +442,38 @@ unsigned nx_wii_gpu_kick_word(const char *text) {
   unsigned long n = strtoul(text, &end, 10);
   if (end == text || *end || text[0] == '-' || n < 8 || n > 100000) return 0;
   return (unsigned)n;
+}
+
+// ---- dev-only words (nx_dev.h) ----
+const char *nx_wii_dev_word(const char *name) { return NX_WII_DEV ? getenv(name) : 0; }
+
+int nx_wii_shader_report(const char *run_folder, const char *root, uint64_t key, int vertex, const char *text) {
+  const char *word = nx_wii_dev_word("NX_WII_SHADER_REPORT");
+  if (!word || strcmp(word, "1") || !run_folder || !*run_folder || !strcmp(run_folder, root)) return -1;
+  char path[320];
+  int n = snprintf(path, sizeof path, "%s/missing-shaders.txt", run_folder);
+  if (n <= 0 || (size_t)n >= sizeof path) return -1;
+  FILE *file = fopen(path, "ab");
+  if (!file) return -1;
+  int ok = fprintf(file, "== %016llx %c %zu\n%s\n", (unsigned long long)key, vertex ? 'v' : 'f', strlen(text), text) > 0;
+  return fclose(file) || !ok ? -1 : 0;
+}
+
+uint32_t nx_wii_swap_interval(void) {
+  const char *interval = nx_wii_dev_word("NX_WII_SWAP_INTERVAL");
+  return interval ? (uint32_t)atoi(interval) : 1;
+}
+
+void nx_wii_dev_summary(char *out, size_t size) {
+#define NX_WII_DEV_NAME(name) name,
+  static const char *const words[] = {NX_WII_DEV_WORDS(NX_WII_DEV_NAME)};
+#undef NX_WII_DEV_NAME
+  char set[200] = "";
+  for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+    if (!getenv(words[i])) continue;
+    size_t used = strlen(set);
+    snprintf(set + used, sizeof set - used, " %s", words[i]);
+  }
+  snprintf(out, size, "debug=%s%s%s", NX_WII_DEV ? "on (dev build)" : "off (dev words not read)",
+           !*set ? "" : NX_WII_DEV ? ", dev words set:" : ", dev words set but ignored:", set);
 }
