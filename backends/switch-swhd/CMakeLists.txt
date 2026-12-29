@@ -202,7 +202,7 @@ if(SCBL_SWITCH AND YEXP_TITLE STREQUAL "pmcs")
   set(PMCS_CODECS "${CMAKE_CURRENT_SOURCE_DIR}/../codec" CACHE PATH "Local Switch FFmpeg")
   set_property(SOURCE ${R}/yexp/title_pmcs/pmcs_h264.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
   # (swhd-base) avcodec + avutil are required (H.264 software decoder); swresample and dav1d are linked when the
-  # codec prefix has them (devkitPro switch-ffmpeg does, the minimal H.264-only build on b1 does not)
+  # codec prefix has them (devkitPro switch-ffmpeg does, a minimal H.264-only build does not)
   foreach(lib avcodec avutil)
     if(NOT EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
       message(FATAL_ERROR "PMCS_CODECS=${PMCS_CODECS}: lib/lib${lib}.a missing (Switch FFmpeg with the H.264 decoder)")

@@ -29,8 +29,8 @@ variant key; the console loads them at start (YEXP_DK_TRANS_SEED copies a file i
       records, vertex / pixel, programs, bytes, and the distinct decompiler outputs (the record without its key, the
       unset texture-list tail zeroed): how many keys map onto one output.
 
-Everything this tool reads or writes is game-derived (manifests: register states; programs; records): laptop / b1 /
-the USER's card only, never a repository or a release.
+Everything this tool reads or writes is game-derived (manifests: register states; programs; records): your own machines and
+console only, never a repository or a release.
 """
 import argparse
 import os

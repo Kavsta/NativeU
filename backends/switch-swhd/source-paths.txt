@@ -284,7 +284,6 @@
 100644 tools/swhdbase/test_rect.cpp
 100755 tools/swhdbase/test_rect.sh
 100755 tools/swhdbase/test_remote_config.sh
-100755 tools/swhdbase/test_root_resolve.sh
 100644 tools/swhdbase/test_shader_cost.py
 100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp

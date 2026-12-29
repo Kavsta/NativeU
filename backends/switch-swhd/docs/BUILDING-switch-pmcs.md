@@ -15,9 +15,11 @@ No game data, generated game code, shader packs or translated shaders are in thi
 - Toolchain: devkitA64 (GCC), CMake + Ninja, `cmake/ScblSwitch.cmake`.
 - Configure: `-DYEXP_TITLE=pmcs -DYEXP_HOME=sdmc:/switch/<your folder>` (default home `sdmc:/switch/yexp`; use a separate folder per title).
 - Release build (`-O3` from the top-level CMakeLists). Optional switches: `YEXP_SWITCH_HIDDEN`, `YEXP_BASE_REG`,
-  `SCBL_PGO` (GEN/USE), `YEXP_HOT_ORDER`, `YEXP_HOT_ALIGN` (see `tools/swhdbase/b1_full_build.sh`).
-- The helper scripts `tools/swhdbase/build_b1.sh` / `build_full_b1.sh` drive a remote build host; they find the
-  workspace through `NPS5_ROOT` (or the first parent with `tools-host/sshb1.sh`). Adapt them to your own host.
+  `SCBL_PGO` (GEN/USE), `YEXP_HOT_ORDER`, `YEXP_HOT_ALIGN` (see `tools/swhdbase/remote_full_build.sh`).
+- The helper scripts `tools/swhdbase/build_remote.sh` / `build_full_remote.sh` drive a remote build host over ssh:
+  `SWHD_HOST` (ssh destination, required), `SWHD_SSH` (default `ssh`), `SWHD_RDIR` (work folder on the host, default
+  `swhd-yoshi`), `SWHD_DATA` (local folder for corpus inputs and packages, outside any repository). See the script
+  headers; `tools/swhdbase/test_remote_config.sh` checks the wiring.
 
 ## Shader pack (zero live compiles)
 - `tools/swhdbase/yexp_pack.py` builds `yexp-dkshcache.nxpak` + `manifest.json` from a Cemu shader/pipeline list
@@ -30,6 +32,7 @@ No game data, generated game code, shader packs or translated shaders are in thi
 - `YEXP_STRICT_MUL=vs`, `YEXP_LOADSCREEN` (boot picture), `YEXP_HUD_LOAD=1` (CPU/GPU load under the fps),
   `YEXP_DYNRES_STEADY=1` (dynamic resolution), `WWHD_RES_SCALE` + `SCBL_FSR`, `WWHD_DK_ASYNC_COPY=1`.
 - Clocks: official steps only (`YEXP_GPU_MHZ`, `YEXP_LOAD_BOOST`).
+- `YEXP_NO_PCV=1`: emulators without the clock services (clock hold and load counters skipped).
 
 ## Tests
 `tools/swhdbase/test_*.sh|py|cpp` (host) and the matching `mutate_*.py`; run them before every change.
@@ -39,3 +42,8 @@ No game data, generated game code, shader packs or translated shaders are in thi
   crashed on hardware because the kernel unmaps IPC buffers during the read.
 - The pack is built per strict mode; `off` is the default env for this title, `vs` is optional (pictures matched on
   the rig in both modes).
+
+## Licence
+Files that come from upstream (SwitchWakerHD / scbl-nx and their sources) stay under the MPL-2.0 (`LICENSE`).
+Files added on this line carry `SPDX-License-Identifier: LicenseRef-TBD-by-USER`: their licence is still to be
+decided by the author. See `NOTICE.md`.
