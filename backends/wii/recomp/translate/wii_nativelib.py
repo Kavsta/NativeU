@@ -60,7 +60,7 @@ class Row:
                  exact=True, span=None, batch=None):
         self.name, self.words, self.crc, self.body = name, words, crc, body
         self.calls = calls or {}
-        self.cold = tuple(cold)
+        self.cold = tuple(cold)  # calls made only where the body hands back to the game's code: any target will do
         self.helper, self.note = helper, note
         self.params = params or {}
         self.variants = tuple(variants)  # ((words, crc), ...) other SDK builds of the same behaviour
@@ -126,7 +126,7 @@ ROWS += [
         params={"t_comp": ("in", 31, ("sda", 7)), "t_nrm": ("in", 31, ("sda", 38)), "t_tex": ("in", 31, ("sda", 44)),
                 "k_half": ("in", 146, ("sda", 2)), "k_zofs": ("in", 146, ("sda", 20))},
         note="GX __GXSetDirtyState and what it calls"),
-    _gx("gx1", "gx_begin", 83, 0x9030E2B3, note="GXBegin with nothing dirty (else the game's, which calls the row above)"),
+    _gx("gx1", "gx_begin", 83, 0x9030E2B3, cold=(14,), note="GXBegin with nothing dirty (else the game's, which calls the row above)"),
     _gx("gx1", "gx_load_tex_obj", 21, 0x501DFB4A, ", %(region_cb)s, %(t0)s, %(t1)s, %(t2)s, %(t3)s, %(t4)s, %(t5)s",
         calls={14: "gx_load_tex_obj_preloaded"},
         params=dict({k: ("in", 14, v) for k, v in _ID_TABLES.items()}, region_cb=("near", "gx_default_tex_region")),
@@ -368,7 +368,14 @@ def param_values(row, words, addr=0, words_at=None):
     """the row's params from its words (the span's, when it has one). Raises NoParam."""
     if row.span:
         words = whole_words(row, words_at, addr)
-    return {name: _param(row, p, words, addr, words_at) for name, p in row.params.items()}
+    values = {name: _param(row, p, words, addr, words_at) for name, p in row.params.items()}
+    state = [values[name] for name, p in row.params.items() if p[0] == "state"]
+    for name, p in row.params.items():
+        if p[0] == "near" and state:  # code the body stands in for: it must use the same state block
+            at, sub = int(values[name].rstrip("u"), 16), named(p[1])
+            loads = _state_loads(sub, words_at(at, sub.words), at, words_at)
+            _one([int(state[0])] + loads, "state of %s" % p[1])
+    return values
 
 
 def configure(title_on, env=None):
@@ -420,6 +427,21 @@ def whole_words(row, words_at, addr):
     return None
 
 
+def unnamed_calls(row, words):
+    return [i for i, w in enumerate(words) if w >> 26 == BRANCH and w & 1 and i not in row.calls
+            and i not in getattr(row, "cold", ())]
+
+
+def saves_registers(words_at, addr):
+    """the compiler's helper that stores or loads rN..r31 below r11 (_savegpr_N / _restgpr_N), entered at rN"""
+    first = words_at(addr, 1)
+    if not first:
+        return False
+    op, r = first[0] >> 26, (first[0] >> 21) & 31
+    want = [(op << 26) | (k << 21) | (11 << 16) | ((-4 * (32 - k)) & 0xFFFF) for k in range(r, 32)] + [0x4E800020]
+    return op in (32, 36) and r >= 14 and words_at(addr, len(want)) == want
+
+
 def matches(row, words_at, addr, depth=0):
     """True when the function at addr has the row's shape (its span's too), and so do the callees it names.
     words_at(addr, n) gives n instruction words (or None past the text)."""
@@ -434,6 +456,9 @@ def matches(row, words_at, addr, depth=0):
     if row.span:
         words = words_at(addr, row.span[0])
         if not words or shape(words, addr) != tuple(row.span):
+            return False
+    for i in unnamed_calls(row, words):  # the shape leaves the target out, so it would go unseen
+        if words[i] & 2 or not saves_registers(words_at, _branch_target(addr + 4 * i, words[i])):
             return False
     for i, callee in row.calls.items():
         if words[i] >> 26 != BRANCH or words[i] & 2 or not words[i] & 1:
@@ -475,7 +500,7 @@ def row_for(text, words_at=None):
             continue
         if not any(len(words) == n for n, _ in r.shapes()) or not has_shape(r, words, addr):
             continue
-        if needs_words_at(r):
+        if needs_words_at(r) or unnamed_calls(r, words):
             try:
                 if words_at is None or not matches(r, words_at, addr):
                     raise NoParam("callees or span")

@@ -247,6 +247,8 @@ static void test_gx(void) {
   CHECK(nl_gx_begin(&c, KGX) == 1 && sent("98 0002 00000000 00000000 00000000 80 0004") && r32(GXS) == 1, "GXBegin with the flush primitive");
   c = gx_cpu(); w32(GXS + 0x5FC, 1);
   CHECK(nl_gx_begin(&c, KGX) == 0 && pipe_n == 0, "GXBegin with something dirty hands back");
+  c = gx_cpu(); w32(GXS, 0); w32(GXS + 4, 0xFFFF0200u); c.r[3] = 0x80; c.r[5] = 4;
+  CHECK(nl_gx_begin(&c, KGX) == 0 && pipe_n == 0, "GXBegin with a flush primitive past the bound hands back");
   // a matrix: bits kept (a signalling NaN too), denormals flushed
   c = gx_cpu(); c.r[3] = OBJ; c.r[4] = 3;
   for (int i = 0; i < 12; i++) w32(OBJ + 4 * i, 0x3F800000u + i);

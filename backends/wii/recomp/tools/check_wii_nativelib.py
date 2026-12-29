@@ -268,6 +268,7 @@ static void prep_gx(Cpu* c, size_t t) {
     } else if (IS("gx_load_pos_mtx_imm") || IS("gx_load_tex_mtx_imm")) {
         c->r[3] = rnd() % 32 ? GX_MTX + 4 * (uint32_t)(rnd() % 8) : 0xCC001000u;
         c->r[4] = rnd() % 8 ? 3 * (uint32_t)(rnd() % 42) : (uint32_t)rnd();
+        if (rnd() % 8 == 0) c->r[4] = 0x3C + (uint32_t)rnd() % 8;  /* either side of the second block */
         c->r[5] = rnd() % 8 ? (uint32_t)rnd() & 1 : garg();
     } else if (IS("gx_init_tex_obj")) {
         c->r[3] = rnd() % 32 ? GX_OBJ + (uint32_t)(rnd() % 8 == 0) * 2 : 0xCC001000u;
@@ -570,6 +571,7 @@ GX_MUTANTS = [
     (_D, "nl_flush_word(nl_rd32(B, gx + 0x52C + i))", "nl_rd32(B, gx + 0x52C + i)"),
     (_D, "        nl_wr16(B, gx + 2, 1);\n    }\n    nl_wr32(B, gx + 0x5FC, 0);", "    }\n    nl_wr32(B, gx + 0x5FC, 0);"),
     (_D, "    nl_wr32(B, gx + 0x5FC, 0);\n    return 1;", "    return 1;"),
+    (_D, "return nl_range_ok(*gx, NL_GX_BYTES);", "return 1;"),
     (_D, "|| !nl_gqr0_floats(c)) return 0;", ") return 0;"),
     (_D, "nl_wr32(B, c->r[R1] + 4, c->lr);", ""),
     (_B, "if (nl_rd32(B, gx + 0x5FC)) return 0;", ""),
@@ -831,8 +833,9 @@ def main():
         for rows, old, changed in todo:
             with open(os.path.join(d, "runtime", "swhd", "wii_nativelib.h"), "w") as f:
                 f.write(changed)
-            mrc, _ = build_and_run(texts, rows, max(a.rounds // 4, 2000), os.path.join(d, "runtime"))
-            hit = mrc in (1, 5)  # 1: a difference; 5: a stray access outside the arena (the guard let a bad address through)
+            mrc, out = build_and_run(texts, rows, max(a.rounds // 4, 2000), os.path.join(d, "runtime"))
+            starved = "under a quarter of the rounds" in out  # the body was not reached: no difference was seen
+            hit = mrc in (1, 5) and not starved  # 1: a difference; 5: a stray access outside the arena (the guard let a bad address through)
             caught += hit
             name = rows[0][0] if len(rows) == 1 else "-"
             k = per_row.setdefault(name, [0, 0])

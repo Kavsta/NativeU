@@ -236,6 +236,48 @@ class WiderShapes(unittest.TestCase):
                 self.values()
             self.mem.put(at, [lwz(3 if at == self.case_at else 4, 2, -80)])
 
+    def test_a_call_nobody_named_is_no_match(self):
+        self.row.calls = {}
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+        self.row.cold = (1,)  # made only on the way back to the game's code
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+
+    def test_placing_checks_a_plain_row_s_calls_too(self):
+        self.row.calls, self.row.params, self.row.span, self.row.body = {}, {}, None, "    ;\n"
+        saved = list(nl.ROWS), dict(nl.ROW_ID)
+        nl.ROWS[:], nl.ROW_ID["t_row"], nl.ENABLED = [self.row], 0, {"t_row"}
+        try:
+            self.assertIsNone(nl.row_for(text_of(self.at, self.code), self.mem))
+            self.row.cold = (1,)
+            self.assertIs(nl.row_for(text_of(self.at, self.code), self.mem), self.row)
+        finally:
+            nl.ROWS[:] = saved[0]
+            nl.ROW_ID.clear(); nl.ROW_ID.update(saved[1])
+            nl.configure(False, {})
+
+    def test_register_save_helpers_need_no_name(self):
+        helper = 0x80004000
+        save = [stw(k, 11, -4 * (32 - k)) for k in range(29, 32)] + [BLR]
+        self.code[5] = bl(self.at + 20, helper)
+        whole = self.code + self.case
+        self.row.crc, self.row.span = nl.shape(self.code, self.at)[1], nl.shape(whole, self.at)
+        self.mem.put(self.at, whole)
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))  # nothing there
+        self.mem.put(helper, save)
+        self.assertTrue(nl.matches(self.row, self.mem, self.at))
+        self.mem.put(helper + 4, [stw(30, 11, -12)])
+        self.assertFalse(nl.matches(self.row, self.mem, self.at))
+
+    def test_near_code_must_use_the_same_state(self):
+        other = [lwz(4, 2, -80)] + [ADD] * 13 + [BLR]
+        nl.PARTS["t_near"] = nl.Part("t_near", len(other), nl.shape(other, 0x80003000)[1])
+        self.row.params["cb"] = ("near", "t_near")
+        self.mem.put(0x80003000, other)
+        self.assertEqual(self.values()["cb"], "0x80003000u")
+        self.mem.put(0x80003000, [lwz(4, 2, -84)])
+        with self.assertRaises(nl.NoParam):
+            self.values()
+
     def test_near_wants_one(self):
         self.mem.put(0x80002000, self.leaf)
         with self.assertRaises(nl.NoParam):
@@ -396,7 +438,7 @@ class Translation(unittest.TestCase):
         self.saved = (list(nl.ROWS), dict(nl.BY_NAME), dict(nl.ROW_ID))
         self.start = 0x80010000
         self.words = body(self.start, r2_off=-7584)
-        row = nl.Row("fake_row", len(self.words), nl.shape(self.words, self.start)[1], params={"k": ("sda", 2)},
+        row = nl.Row("fake_row", len(self.words), nl.shape(self.words, self.start)[1], params={"k": ("sda", 2)}, cold=(3,),
                      body="    if (!nl_fake(c, %(k)s)) { NL_FALLBACK(%(id)s); %(game)s(c); return; }\n")
         nl.ROWS[:] = nl.ROWS + [row]
         nl.BY_NAME["fake_row"] = row
