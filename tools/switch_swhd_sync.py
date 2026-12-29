@@ -88,6 +88,11 @@ def apply_path(src, commit, base, dest, rows, rel):
             del rows[rel]
             if target.exists():
                 target.unlink()
+            top = dest / OVERLAY
+            for d in target.parents:  # no empty folders left behind by a dropped subtree
+                if d == top or not d.is_relative_to(top) or any(d.iterdir()):
+                    break
+                d.rmdir()
             return f"drop {rel}"
         return None
     mode, blob = now

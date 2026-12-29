@@ -119,6 +119,14 @@ class SyncTest(unittest.TestCase):
         (self.dest / "backends/switch-swhd/source-paths.txt").write_text("100644 a.txt\n100644 new.h\n100644 s.sh\n")
         self.assertEqual(sync.check(self.src, self.first, self.base, self.dest), ["mode 100644 != 100755: s.sh"])
 
+    def test_dropped_subtree_leaves_no_folders(self):
+        c1 = commit(self.src, "add a tool folder", files={"t/u/x.py": "x\n", "t/u/g/y.txt": "y\n"})
+        c2 = commit(self.src, "remove it", delete=("t/u/x.py", "t/u/g/y.txt"))
+        sync.replay(self.src, f"{self.first}..{c2}", self.base, self.dest)
+        self.assertFalse((self.dest / "backends/switch-swhd/t").exists())
+        self.assertTrue((self.dest / "backends/switch-swhd").is_dir())
+        self.assertEqual(sync.check(self.src, c2, self.base, self.dest), [])
+
     def test_base_deletion_refused(self):
         c = commit(self.src, "delete a base file", delete=("keep.h",))
         with self.assertRaises(ValueError):
