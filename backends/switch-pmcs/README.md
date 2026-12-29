@@ -30,7 +30,7 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the shared Switch tree from [the Switch sources included in NativeU](../switch-swhd/). Woolly World and Color Splash EU build from the same tree; the title is chosen at configure time (`-DYEXP_TITLE=pmcs`). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-e7c2379de9adae91ca3c082021de9f1bed955758
+3a5a05d5508cd8fa67f2df5e2538ef977439d15e
 ```
 
 The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.

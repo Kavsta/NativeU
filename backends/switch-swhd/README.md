@@ -12,7 +12,7 @@ Run one of these commands from the NativeU root with Python 3.11 or newer and Gi
 python3 backends/switch-pmcs/prepare.py --title yoshi "$HOME/nativeu-yoshi-source"
 ```
 
-Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `e7c2379de9adae91ca3c082021de9f1bed955758` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
+Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the assembled directory. Use `--title yoshi` for recompilation and `-DYEXP_TITLE=yoshi` for CMake. The expected Git tree is `3a5a05d5508cd8fa67f2df5e2538ef977439d15e` (one tree for both titles). Source identity is verified. NativeU has no new gameplay or performance measurements for this title on this backend.
 
 ### Paper Mario: Color Splash EU
 
@@ -20,7 +20,7 @@ Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the asse
 python3 backends/switch-pmcs/prepare.py --title pmcs "$HOME/nativeu-pmcs-source"
 ```
 
-Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `e7c2379de9adae91ca3c082021de9f1bed955758`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
+Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. Build the same tree with `-DYEXP_TITLE=pmcs`; the expected Git tree is again `3a5a05d5508cd8fa67f2df5e2538ef977439d15e`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
 
 Player builds leave `YEXP_DEV_TOOLS` OFF (the default): profilers, samplers, scripted routes, shader export and the remote-test agent are not compiled, and the boot log prints `[yexp] build=release debug=off` (and the file log keeps error lines only) unless a diagnostic word is set (`tools/swhdbase/test_release_defaults.py` checks a build). Developers add their own build-host tools with `prepare.py --local-overlay <folder outside NativeU>` (a `local-paths.txt` of `mode path` rows; it can only add files) and configure with `-DYEXP_DEV_TOOLS=ON`.
 
@@ -42,4 +42,4 @@ The preparation script checks every intermediate tree, including file modes. It 
 
 ## Attribution
 
-The contributor authorised inclusion of these files in NativeU. Original headers, [notice](NOTICE.md), [MPL 2.0](LICENSE) and [third-party terms](THIRD_PARTY.md) are retained. Files marked `LicenseRef-TBD-by-USER` still have no general licence selected. See [provenance](../switch-pmcs/NOTICE.md).
+The contributor authorised inclusion of these files in NativeU. Original headers, [notice](NOTICE.md), [MPL 2.0](LICENSE) and [third-party terms](THIRD_PARTY.md) are retained. The contributor's additions, previously marked `LicenseRef-TBD-by-USER`, are licensed under the MPL-2.0 since 2026-12-29 and carry `SPDX-License-Identifier: MPL-2.0`. See [provenance](../switch-pmcs/NOTICE.md).
