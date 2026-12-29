@@ -27,7 +27,15 @@ def main():
     ap.add_argument("--src", type=Path, default=Path.home() / "Library/Caches/nWiiURecomp/color-splash-master/shaders/src")
     ap.add_argument("--profile", type=Path, action="append", help="Matching WSM1 file, repeatable")
     ap.add_argument("--reference", type=Path, help="Optional same-build WDK1 for binary comparison")
+    ap.add_argument("--variant", choices=("lighting", "camera"),
+                    help="Also compile a separate, verified private pack from the temporary WGS1")
     a = ap.parse_args()
+    variant = None
+    if a.variant:
+        from port_lighting import build_variant
+        m.need(__debug__, "run Python with assertions enabled")
+        def variant(compiler, wgs, pack):
+            return a.variant + ".bin", build_variant(compiler, wgs, pack, a.variant)
     os.umask(0o077)
     root, dest = a.game.resolve(), a.out.resolve()
     m.need(sys.byteorder == "little", "requires little-endian host")
@@ -51,7 +59,7 @@ def main():
         with index.open("xb") as f:
             subprocess.run([extractor, root], stdout=f, check=True)
         result = m.convert(a.src, sm, a.compiler.resolve(), dest, manifest=profiles, profiles=profiles,
-                           reference=a.reference, nro=a.nro, extra=extra(index))
+                           reference=a.reference, nro=a.nro, extra=extra(index), variant=variant)
         print(json.dumps(result, indent=2))
 if __name__ == "__main__":
     main()

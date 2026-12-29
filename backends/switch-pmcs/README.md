@@ -11,10 +11,11 @@ This independent backend runs the opening film with audio and reaches Port Prism
 | Sharpened dynamic, 720p output | 29.86 FPS | 29.92 FPS | 30.00 FPS |
 | Fixed 720p, runtime changes only | 23.21 FPS | 23.02 FPS | 23.89 FPS |
 | Fixed 720p, runtime and lighting pack | 29.21 FPS | 28.53 FPS | 30.00 FPS |
+| Fixed 720p, camera pack and uniform fix | — | 29.82 FPS | — |
 
-The camera shot immediately before the dialogue change averaged **24.64 FPS**, then 24.62 FPS in a shorter diagnostic repeat. The 30 FPS movement measurement covers 1,800 intervals. The benchmark used handheld clocks with no overclock.
+The latest stock handheld test covered the opening and dialogue. The incoming camera shot averaged **28.21 FPS**, up from 24.62 FPS with the earlier lighting pack on the comparison route. The first 14 frames after the cut averaged 27.92 FPS. A previous full route with the camera pack held 30.00 FPS for 1,800 movement intervals. Movement has not been remeasured with the new uniform setting.
 
-A separate experimental renderer run in Ryujinx showed brief flashes in the world behind the Port Prisma dialogue. The affected frames were outside the physical capture windows. The cause and hardware impact remain open. Experimental shader packs and tracing changes are excluded from this source import.
+The native preset now keeps changed shader values in separate memory. The [dialogue regression check](docs/PMCS-HANDHELD.md#check-dialogue-and-character-rendering) found no more flashes in the sampled frames. Both hardware repeats showed normal character colours. The earlier white streaks were intermittent, so keep checking them. The source tools reproduce the private packs locally from matching inputs.
 
 ## Prepare a local source tree
 
@@ -29,14 +30,14 @@ python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 The script fetches the pinned scbl-nx base and assembles the reviewed tree using [the Switch sources included in NativeU](../switch-swhd/). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-e861fab5895d75fdb4792baaa23f646a62fc5810
+84e028e67d8d195fd6017b074cce5ab7a134ad5a
 ```
 
-The [33 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 57 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
+The [36 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 60 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 
 ## Review and reproduce
 
 - Follow [the build steps](docs/BUILDING-switch-pmcs.md) for your local EU v0 dump and codec libraries. Run backend tools from the assembled directory.
 - See [movie and graphics changes](docs/PMCS-HANDHELD.md#what-changed) for the asset worker, heap, audio feedback, texture handling, depth and feedback-copy paths.
 - Follow [private shader conversion](docs/PMCS-HANDHELD.md#private-shader-conversion) to use the EU first-visit records. The fixed 720p lighting result requires the separate pack. Leave the original intact.
-- For the [next investigation](docs/PMCS-HANDHELD.md#outstanding-issues-and-checks), isolate the GPU cost of the introduction overlay and the post-movie stall. A successful decoder count alone cannot confirm that play resumed.
+- For the [next investigation](docs/PMCS-HANDHELD.md#outstanding-issues-and-checks), isolate the GPU cost of the introduction overlay and check occasional movie progress stalls. A successful decoder count alone cannot confirm that play resumed.

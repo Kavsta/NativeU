@@ -11,7 +11,7 @@ Start with the [source preparation command](../README.md#prepare-a-local-source-
 
 ## Generate and compile
 
-The two optional hooks edit fresh generated units in place. Their SHA-256 guards reject unexpected code. Run each once after generating the matching units. Stop if the layout differs.
+The three optional hooks edit fresh generated units in place. Their SHA-256 guards reject unexpected code. Run each once after generating the matching units. Stop if the layout differs.
 
 ```sh
 set -eu
@@ -19,6 +19,7 @@ cd "$PMCS_SOURCE"
 python3 tools/recomp/recomp.py --title pmcs "$EU_ROOT/code/main.rpx" build/gen
 python3 tools/swhdbase/pmcs_lz_hooks.py build/gen/code_028.c
 python3 tools/swhdbase/pmcs_movie_hooks.py build/gen/code_009.c
+python3 tools/swhdbase/pmcs_movie_drain.py build/gen/code_036.c
 cmake -S . -B build/switch -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
   -DCMAKE_BUILD_TYPE=Release -DYEXP_TITLE=pmcs \
@@ -27,6 +28,10 @@ cmake -S . -B build/switch -G Ninja \
   -DPMCS_CODECS="$PMCS_CODECS"
 cmake --build build/switch --target scbl_nro --parallel 5
 ```
+
+The final hook waits for an occupied PCM slot to become free before the last
+stereo flush. It handles guest cancellation and checks both input and output
+hashes. Use all three hooks to reproduce the latest handheld test.
 
 The NRO is `build/switch/scbl.nro`. The compiled home above is an example for an isolated test. Keep the NRO, private shaders and paths for each test together. Avoid reusing saves or a live cache across backends.
 

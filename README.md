@@ -4,7 +4,7 @@
 
 > **Switch 1** · [Backend source](backends/switch-swhd/) · [Woolly World](backends/switch-swhd/#yoshis-woolly-world) · [Color Splash EU](backends/switch-pmcs/) · [Hardware results](backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results)
 >
-> On stock handheld hardware, the independent backend reached Port Prisma with the full opening movie and sound. Fixed 720p averaged **30.00 FPS in movement** and **28.53 FPS in dialogue** with the lighting pack. The incoming camera shot dipped to **24.64 FPS**. The sharpened dynamic profile remains the more consistent option.
+> On stock Switch 1 hardware, Color Splash EU reached Port Prisma with the opening movie and sound. The fixed 720p camera profile averaged **29.82 FPS during dialogue** and **28.21 FPS approaching the cut**. An earlier build held **30.00 FPS over a minute of movement**. The sharpened dynamic profile remains the more consistent handheld option.
 
 Build native macOS apps from your own **Wii and Wii U games** on Apple silicon. One command identifies the platform, recompiles PowerPC code and packages a local app. Both backends are included.
 

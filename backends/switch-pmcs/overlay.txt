@@ -25,9 +25,12 @@ tools/swhdbase/pmcs-handheld/handheld.env.example
 tools/swhdbase/pmcs-handheld/lease.cpp
 tools/swhdbase/pmcs-handheld/mac_to_dksh.py
 tools/swhdbase/pmcs-handheld/native720.env.example
+tools/swhdbase/pmcs-handheld/port_camera.py
 tools/swhdbase/pmcs-handheld/port_lighting.py
 tools/swhdbase/pmcs-handheld/route.txt
 tools/swhdbase/pmcs-handheld/test_mac_to_dksh.py
+tools/swhdbase/pmcs-handheld/test_profiles.py
 tools/swhdbase/pmcs-handheld/verify_component.cpp
 tools/swhdbase/pmcs_lz_hooks.py
+tools/swhdbase/pmcs_movie_drain.py
 tools/swhdbase/pmcs_movie_hooks.py

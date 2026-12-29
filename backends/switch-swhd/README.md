@@ -20,7 +20,7 @@ Follow the [Woolly World build guide](docs/BUILDING-switch-yoshi.md) in the asse
 python3 backends/switch-pmcs/prepare.py --title pmcs "$HOME/nativeu-pmcs-source"
 ```
 
-Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. The expected Git tree is `e861fab5895d75fdb4792baaa23f646a62fc5810`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
+Follow the [EU build guide](../switch-pmcs/docs/BUILDING-switch-pmcs.md), including the private movie dependencies. The expected Git tree is `84e028e67d8d195fd6017b074cce5ab7a134ad5a`. See the [handheld measurements and limitations](../switch-pmcs/docs/PMCS-HANDHELD.md#physical-results).
 
 Use different directories for each title's generated code, CMake output, shaders, saves and SD files. Keep dumps, credentials, converted content and built NROs private. The source directories in NativeU contain the changes relative to the base. Build from the assembled directory.
 
