@@ -224,3 +224,35 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
         COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()
+
+# ---- profile-guided optimisation (codegen round 2; both off by default) ----
+# NX_WII_PGO_GEN: an instrumented program; a run writes its counts to <root>/pgo (src/nx_pgo.c, NX_WII_PGO_DUMP_S).
+# NX_WII_PGO_USE=<folder of those .gcda files>: the program built from them. After cmake and before ninja,
+# tools/wii_pgo_profile.py <build folder> <folder> puts them where GCC looks (<build folder>/pgo). The generated code and
+# the options must be the ones the counts come from. What the run never reached is optimised as without a profile
+# (-fprofile-partial-training), not for size.
+option(NX_WII_PGO_GEN "instrumented build: a run writes execution counts to <root>/pgo" OFF)
+set(NX_WII_PGO_USE "" CACHE PATH "a folder of .gcda files from an instrumented build's run")
+if(NX_WII_PGO_GEN AND NX_WII_PGO_USE)
+    message(FATAL_ERROR "NX_WII_PGO_GEN and NX_WII_PGO_USE: one at a time")
+endif()
+set(_pgo_targets wii_runtime_nx)
+if(TARGET wii_title_nx)
+    list(APPEND _pgo_targets wii_title_nx)
+endif()
+if(NX_WII_PGO_GEN)
+    message(STATUS "switch: profile: instrumented build")
+    target_sources(wii_runtime_nx PRIVATE ${S}/nx_pgo.c)
+    foreach(_t ${_pgo_targets})
+        target_compile_options(${_t} PRIVATE -fprofile-generate -fprofile-update=single)
+        target_compile_definitions(${_t} PRIVATE NX_WII_PGO_GEN)
+    endforeach()
+    target_link_options(${NX_WII_NAME} PRIVATE -fprofile-generate)
+elseif(NX_WII_PGO_USE)
+    message(STATUS "switch: profile: built from ${NX_WII_PGO_USE}")
+    foreach(_t ${_pgo_targets})
+        target_compile_options(${_t} PRIVATE -fprofile-use=${CMAKE_BINARY_DIR}/pgo -fprofile-correction
+            -fprofile-partial-training -Wno-missing-profile -Wno-coverage-mismatch)
+        target_compile_definitions(${_t} PRIVATE NX_WII_PGO_USE)
+    endforeach()
+endif()
