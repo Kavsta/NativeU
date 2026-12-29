@@ -573,8 +573,7 @@ void __wrap___libnx_exit(int rc) {
     // An exit while another is under way (the console's own exit after the window closed): wait for it.
     for (;;) svcSleepThread(1000000000ll);
   }
-  atomic_store(&exit_done, 1);
-  nx_clocks_put_back();
+  nx_clocks_put_back();  // exit_done not set yet: the guard still ends a remote run stuck here.
   fsdevCommitDevice("sdmc");
   end_process("the program ended: no return to the loader");
 }
