@@ -30,11 +30,20 @@ inline int frame_text(char* out, size_t size, uint64_t frame, uint64_t base) {
     return snprintf(out, size, "x%" PRIx64, frame);
 }
 
-// in: a WWHDSAMP1 file at its start; out: the text. False when the header is not the sampler's, a record is damaged
-// (count above kMaxFrames) or a write failed; a record cut off at the end of the file is dropped (the sampler was
-// still writing). *records: the records written.
-inline bool to_text(FILE* in, FILE* out, uint64_t* records) {
-    if (records) *records = 0;
+// one record as a text line: "<thread> <frame> <frame>..\n"; false when a write failed
+inline bool record_line(FILE* out, uint32_t thread, uint32_t count, const uint64_t* frames, uint64_t base) {
+    char text[32];
+    if (fprintf(out, "%u", unsigned(thread)) < 0) return false;
+    for (uint32_t k = 0; k < count; k++) {
+        frame_text(text, sizeof text, frames[k], base);
+        if (fprintf(out, " %s", text) < 0) return false;
+    }
+    return fputc('\n', out) != EOF;
+}
+
+// (base/p7) in: a WWHDSAMP1 file at its start; out: the text header (YEXPPROFT1, the tags, the base line). *base: the
+// executable's base. False when the header is not the sampler's or a write failed.
+inline bool header_to_text(FILE* in, FILE* out, uint64_t* base) {
     char line[128];
     if (!fgets(line, sizeof line, in)) return false;
     int n = 0;
@@ -46,24 +55,49 @@ inline bool to_text(FILE* in, FILE* out, uint64_t* records) {
         if (fputs(line, out) < 0) return false;
     }
     if (!fgets(line, sizeof line, in)) return false;
-    unsigned long long base = 0;
-    if (sscanf(line, "base %llx", &base) != 1) return false;
-    if (fprintf(out, "base %llx\n", base) < 0) return false;
+    unsigned long long b = 0;
+    if (sscanf(line, "base %llx", &b) != 1) return false;
+    if (fprintf(out, "base %llx\n", b) < 0) return false;
+    *base = b;
+    return true;
+}
+
+// in: a WWHDSAMP1 file at its start; out: the text. False when the header is not the sampler's, a record is damaged
+// (count above kMaxFrames) or a write failed; a record cut off at the end of the file is dropped (the sampler was
+// still writing). *records: the records written.
+inline bool to_text(FILE* in, FILE* out, uint64_t* records) {
+    if (records) *records = 0;
+    uint64_t base = 0;
+    if (!header_to_text(in, out, &base)) return false;
     for (;;) {
         uint32_t head[2];
         if (fread(head, 4, 2, in) != 2) break;
         if (head[1] > kMaxFrames) return false;
         uint64_t frames[kMaxFrames];
         if (fread(frames, 8, head[1], in) != head[1]) break;
-        char text[32];
-        if (fprintf(out, "%u", unsigned(head[0])) < 0) return false;
-        for (uint32_t k = 0; k < head[1]; k++) {
-            frame_text(text, sizeof text, frames[k], base);
-            if (fprintf(out, " %s", text) < 0) return false;
-        }
-        if (fputc('\n', out) == EOF) return false;
+        if (!record_line(out, head[0], head[1], frames, base)) return false;
         if (records) ++*records;
     }
     return fflush(out) == 0;
+}
+
+// (base/p7) whole records already in memory (the hitch sampler's chunks: {u32 thread, u32 count, u64 frame[count]}...)
+// appended to out as text lines. False when a record is damaged (count above kMaxFrames, or cut off: a chunk holds
+// whole records only) or a write failed. *records: the records written (added to).
+inline bool chunk_to_text(const uint8_t* data, size_t size, FILE* out, uint64_t base, uint64_t* records) {
+    size_t at = 0;
+    while (at < size) {
+        if (size - at < 8) return false;
+        uint32_t thread, count;
+        memcpy(&thread, data + at, 4);
+        memcpy(&count, data + at + 4, 4);
+        if (count > kMaxFrames || size - at - 8 < size_t(count) * 8) return false;
+        uint64_t frames[kMaxFrames];
+        memcpy(frames, data + at + 8, size_t(count) * 8);
+        if (!record_line(out, thread, count, frames, base)) return false;
+        if (records) *records += 1;
+        at += 8 + size_t(count) * 8;
+    }
+    return true;
 }
 }  // namespace yexp_prof_text

@@ -102,6 +102,48 @@ int main(int argc, char** argv) {
         CHECK(ok);
         CHECK(n == 0);
     }
+    {  // (base/p7) the hitch writer's form: the header once (header_to_text), then whole-record chunks (chunk_to_text)
+        FILE* in = tmpfile();
+        FILE* out = tmpfile();
+        const std::string head = "WWHDSAMP1 3\ngame\nrender\n{SYS Thread Def\nbase 8500000\n";
+        fwrite(head.data(), 1, head.size(), in);
+        rewind(in);
+        uint64_t b = 0, recs = 7;
+        CHECK(t::header_to_text(in, out, &b));
+        CHECK(b == base);
+        const std::string body = bin.substr(head.size());
+        // in two chunks split at a record boundary (the first record is 8 + 3 * 8 bytes)
+        CHECK(t::chunk_to_text(reinterpret_cast<const uint8_t*>(body.data()), 32, out, b, &recs));
+        CHECK(recs == 8);  // (added to)
+        CHECK(t::chunk_to_text(reinterpret_cast<const uint8_t*>(body.data()) + 32, body.size() - 32, out, b, &recs));
+        CHECK(recs == 11);
+        CHECK(t::chunk_to_text(nullptr, 0, out, b, &recs));  // an empty chunk: nothing
+        CHECK(recs == 11);
+        std::string got;
+        rewind(out);
+        char buf[4096];
+        for (size_t k; (k = fread(buf, 1, sizeof buf, out)) > 0;) got.append(buf, k);
+        CHECK(got == want);
+        // damaged chunks: a cut record, a cut head, a count over the cap
+        const std::string r1 = record(1, {base + 8, base + 16});
+        CHECK(!t::chunk_to_text(reinterpret_cast<const uint8_t*>(r1.data()), r1.size() - 1, out, b, nullptr));
+        CHECK(!t::chunk_to_text(reinterpret_cast<const uint8_t*>(r1.data()), 7, out, b, nullptr));
+        std::vector<uint64_t> f(t::kMaxFrames, base + 4);
+        const std::string full = record(0, f);
+        CHECK(t::chunk_to_text(reinterpret_cast<const uint8_t*>(full.data()), full.size(), out, b, nullptr));
+        f.push_back(base + 4);
+        const std::string over = record(0, f);
+        CHECK(!t::chunk_to_text(reinterpret_cast<const uint8_t*>(over.data()), over.size(), out, b, nullptr));
+        fclose(in);
+        fclose(out);
+        FILE* bad = tmpfile();
+        FILE* o2 = tmpfile();
+        fputs("WWHDSAMP1 1\ngame\nbass 1\n", bad);
+        rewind(bad);
+        CHECK(!t::header_to_text(bad, o2, &b));
+        fclose(bad);
+        fclose(o2);
+    }
     if (argc > 1) {
         const std::string dir = argv[1];
         FILE* f = fopen((dir + "/sample.bin").c_str(), "wb");

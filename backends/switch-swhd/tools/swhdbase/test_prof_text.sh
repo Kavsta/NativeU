@@ -37,8 +37,14 @@ h^cut record kept^if (fread(frames, 8, head[1], in) != head[1]) break;^fread(fra
 h^records not counted^if (records) ++*records;^if (records) *records = 1;
 h^header any^if (sscanf(line, "WWHDSAMP1 %d", &n) != 1 || n < 0 || n > 4096) return false;^if (sscanf(line, "WWHDSAMP%*d %d", &n) != 1 || n < 0 || n > 4096) return false;
 h^negative threads^n < 0 || n > 4096) return false;^n > 4096) return false;
-h^base line unchecked^if (sscanf(line, "base %llx", &base) != 1) return false;^sscanf(line, "base %llx", &base);
-h^thread as signed^if (fprintf(out, "%u", unsigned(head[0])) < 0) return false;^if (fprintf(out, "%d", int(head[0])) < 0) return false;
+h^base line unchecked^if (sscanf(line, "base %llx", &b) != 1) return false;^sscanf(line, "base %llx", &b);
+h^thread as signed^if (fprintf(out, "%u", unsigned(thread)) < 0) return false;^if (fprintf(out, "%d", int(thread)) < 0) return false;
+h^chunk cap off by one^if (count > kMaxFrames || size - at - 8 < size_t(count) * 8) return false;^if (count >= kMaxFrames || size - at - 8 < size_t(count) * 8) return false;
+h^chunk cut record kept^if (count > kMaxFrames || size - at - 8 < size_t(count) * 8) return false;^if (count > kMaxFrames) return false;
+h^chunk cut head^if (size - at < 8) return false;^if (size - at < 4) return false;
+h^chunk records reset^if (records) *records += 1;^if (records) *records = 1;
+h^chunk step^at += 8 + size_t(count) * 8;^at += 8 + size_t(count) * 4;
+h^header base not out^*base = b;^*base = 0;
 p^guest tag not set^frames.append(GUEST_TAG | v)^frames.append(v)
 p^base not added^frames.append(base + int(f, 16))^frames.append(int(f, 16))
 p^absolute plus base^frames.append(int(f[1:], 16))^frames.append(base + int(f[1:], 16))

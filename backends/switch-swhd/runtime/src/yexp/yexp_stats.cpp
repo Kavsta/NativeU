@@ -36,7 +36,7 @@ thread_local Role t_role = kRoleNone;
 
 namespace {
 using Cnt = std::atomic<uint64_t>;
-constexpr int kMaxThreads = 128, kMaxExtern = 48, kPresentRing = 8192, kOps = 10;
+constexpr int kMaxThreads = 128, kMaxExtern = 72, kPresentRing = 8192, kOps = 10;
 const char* const kWaitName[kWaits] = {"drawdone", "flip", "copy", "gpu", "mutex", "event", "msgsend", "msgrecv",
                                        "sleepq", "join", "rdv", "sleep", "queuefull", "core", "other"};
 const char* const kImpName[kImpCats] = {"gx2", "coreinit", "fs", "snd", "other"};
@@ -472,13 +472,103 @@ void print_group() {
     g_intervals.clear();
     g_win_t0 = now;
 }
+
+// ---- (base/p7) the hitch line: for each frame longer than YEXP_HITCH_LINE_MS (default 34; 0 = off) one line with that
+// frame's own counts (the per-window groups above only show a window's sums). Kept per frame, printed only on a hitch:
+//   [yexp] hitch swap=N ms=.. main_cpu=.. main_blocked=.. wait{drawdone=..,rdv=..,..} render_cpu=.. rop{draw=..,..}
+//          ext{<counter>=<delta>,..}   (only the waits / ops / counters that moved in that frame)
+// Cost per frame with YEXP_STATS on: two thread CPU reads (svcGetInfo) and a copy of the counters. At most
+// YEXP_HITCH_LINE_MAX lines per session (default 600: a loading screen is a run of long frames), then one line saying so.
+uint64_t hitch_max() {
+    static const uint64_t v = [] {
+        const char* e = getenv("YEXP_HITCH_LINE_MAX");
+        return e && *e ? strtoull(e, nullptr, 10) : 600ull;
+    }();
+    return v;
+}
+struct FrameSnap {
+    uint64_t wait_t[kWaits], rop[kOps], ext[kMaxExtern], main_cpu, render_cpu;
+    int ext_n;
+};
+FrameSnap g_fs;
+bool g_fs_ok = false;
+uint64_t g_hitch_lines = 0;
+int g_render_slot = -1;  // (g_mu) the render thread's slot, found once
+double hitch_ms() {
+    static const double v = [] {
+        const char* e = getenv("YEXP_HITCH_LINE_MS");
+        if (!e || !*e) return 34.0;
+        const double x = atof(e);
+        return x > 0 ? x : 0.0;
+    }();
+    return v;
+}
+void frame_snap(FrameSnap& f) {
+    for (int i = 0; i < kWaits; i++) f.wait_t[i] = g_wait_t[i].load(std::memory_order_relaxed);
+    for (int i = 0; i < kOps; i++) f.rop[i] = g_rop[i].load(std::memory_order_relaxed);
+    const int n = g_ext_n.load();
+    f.ext_n = n;
+    for (int i = 0; i < n; i++) f.ext[i] = *(const volatile uint64_t*)g_ext[i].p;
+    std::lock_guard<std::mutex> lk(g_mu);
+    f.main_cpu = t_slot >= 0 && g_thr[t_slot].alive ? cpu_ns_of(g_thr[t_slot]) : 0;
+    if (g_render_slot < 0 || !g_thr[g_render_slot].used || g_thr[g_render_slot].role != kRoleRender) {
+        g_render_slot = -1;
+        for (int i = 0; i < kMaxThreads; i++)
+            if (g_thr[i].used && g_thr[i].alive && g_thr[i].role == kRoleRender) { g_render_slot = i; break; }
+    }
+    f.render_cpu = g_render_slot >= 0 && g_thr[g_render_slot].alive ? cpu_ns_of(g_thr[g_render_slot]) : 0;
+}
+const char* const kOpName[kOps] = {"op0", "draw", "clear", "copy", "scan", "inval", "flush", "drawdone", "swap", "op9"};
+// one frame ended (main thread, in on_swap): interval in ticks
+void hitch_check(uint64_t interval) {
+    const double lim = hitch_ms();
+    if (lim <= 0) return;
+    FrameSnap cur;
+    frame_snap(cur);
+    const double ms = tick_ms(interval);
+    if (g_fs_ok && interval && ms > lim && g_hitch_lines <= hitch_max()) {
+        if (g_hitch_lines++ == hitch_max()) {
+            log_msg("[yexp] hitch: %llu lines written, no more this session", (unsigned long long)hitch_max());
+        } else {
+            std::string w, o, x;
+            char b[96];
+            double blocked = 0;
+            for (int i = 0; i < kWaits; i++) {
+                if (cur.wait_t[i] == g_fs.wait_t[i]) continue;
+                const double d = tick_ms(cur.wait_t[i] - g_fs.wait_t[i]);
+                blocked += d;
+                snprintf(b, sizeof b, "%s%s=%.2f", w.empty() ? "" : ",", kWaitName[i], d);
+                w += b;
+            }
+            for (int i = 0; i < kOps; i++) {
+                if (cur.rop[i] == g_fs.rop[i]) continue;
+                snprintf(b, sizeof b, "%s%s=%llu", o.empty() ? "" : ",", kOpName[i], (unsigned long long)(cur.rop[i] - g_fs.rop[i]));
+                o += b;
+            }
+            const int n = std::min(cur.ext_n, g_fs.ext_n);  // (a counter registered in this frame: no delta yet)
+            for (int i = 0; i < n; i++) {
+                if (cur.ext[i] == g_fs.ext[i]) continue;
+                snprintf(b, sizeof b, "%s%s=%llu", x.empty() ? "" : ",", g_ext[i].name, (unsigned long long)(cur.ext[i] - g_fs.ext[i]));
+                x += b;
+            }
+            auto dms = [](uint64_t a, uint64_t b0) { return a >= b0 && b0 ? double(a - b0) / 1e6 : -1.0; };
+            log_msg("[yexp] hitch swap=%llu ms=%.2f main_cpu=%.2f main_blocked=%.2f wait{%s} render_cpu=%.2f rop{%s} ext{%s}",
+                    (unsigned long long)g_swaps, ms, dms(cur.main_cpu, g_fs.main_cpu), blocked, w.c_str(),
+                    dms(cur.render_cpu, g_fs.render_cpu), o.c_str(), x.c_str());
+        }
+    }
+    g_fs = cur;
+    g_fs_ok = true;
+}
 }  // namespace
 
 void on_swap() {
     const uint64_t t = tick();
     g_swaps++;
-    if (g_prev_swap_t) g_intervals.push_back(t - g_prev_swap_t);
+    const uint64_t interval = g_prev_swap_t ? t - g_prev_swap_t : 0;
+    if (g_prev_swap_t) g_intervals.push_back(interval);
     g_prev_swap_t = t;
+    hitch_check(interval);  // (base/p7)
     if (g_swaps == 1 && g_imports >= 2) {  // calibrate the mark pair on this (main) thread with a scratch slot
         static ImpSlot cal;
         imp_register(&cal, "calib", "empty");

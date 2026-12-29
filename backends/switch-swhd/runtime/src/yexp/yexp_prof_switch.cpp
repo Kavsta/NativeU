@@ -14,6 +14,10 @@
 // 10): the event trace (threads.cpp evtrace: core waits, rendezvous, job-worker continue / suspend, swaps) runs for
 // that long from the sampler's start and is copied to the run folder as yexp-events.txt (tools/swhdbase/evtrace_batches.py).
 // SCBL_PROFILE=1 in the same env registers every guest thread with the sampler (threads.cpp), not only the frame threads.
+// (base/p7) The copies (prof.samples, prof-samples.txt, yexp-events.txt) run on a host thread of their own (core 3 when
+// the process may use it, else core 0 at the lowest priority): on the game thread the text conversion took over 30 s in
+// q-p6/01 (HW 12-29) and the run's no-frame watchdog ended it. The swap only marks the run done and starts that thread;
+// its line "[yexp-prof] text ... seconds=<s>" says how long the copies took.
 #ifdef YEXP_HOME
 #include <switch.h>
 
@@ -25,6 +29,7 @@
 #include <string>
 #include <sys/stat.h>
 
+#include "../platform/cores_switch.h"
 #include "../platform/thread_sampler.h"
 #include "../runtime.h"
 #include "yexp_home.h"
@@ -92,6 +97,44 @@ double events_seconds() {
     }();
     return s;
 }
+// (base/p7) the copies after a sampler run, off the game thread
+struct CopyJob {
+    std::string file, status;
+    uint64_t swaps = 0;
+    double wall = 0, cpu = 0;
+};
+void run_copies(CopyJob* job) {
+    const uint64_t t0 = armGetSystemTick();
+    bool copied = false, text = false, eventsCopied = false;
+    uint64_t records = 0;
+    if (!job->file.empty()) {
+        copied = copy_file(job->file, run_file("prof.samples"));
+        // (base/cpuprof) the pullable copies: the samples as text, and the event trace when it was asked for
+        text = text_copy(job->file, run_file("prof-samples.txt"), &records);
+    }
+    std::string events;
+    if (events_seconds() > 0) {
+        events = newest_events_file();
+        if (!events.empty()) eventsCopied = copy_file(events, run_file("yexp-events.txt"));
+    }
+    const double secs = double(armTicksToNs(armGetSystemTick() - t0)) / 1e9;
+    LOG("[yexp-prof] copied=%d; text prof-samples.txt ok=%d records=%llu; events %s copied=%d; seconds=%.1f", copied ? 1 : 0,
+        text ? 1 : 0, (unsigned long long)records, events.empty() ? "-" : events.c_str(), eventsCopied ? 1 : 0, secs);
+    delete job;
+}
+void copy_thread_main(void* arg) { run_copies(static_cast<CopyJob*>(arg)); }
+// core 3 when the process may use it (no game thread there), else core 0 at the app's lowest priority (0x3F is
+// refused for applications: 0x3B as the background shader list); on a refusal the copies run here, as before
+void start_copies(CopyJob* job) {
+    static Thread t;  // (one run per session: never joined, it ends by itself)
+    const int core = cores::core3() ? 3 : 0;
+    if (R_SUCCEEDED(threadCreate(&t, copy_thread_main, job, nullptr, 128 * 1024, 0x3B, core)) && R_SUCCEEDED(threadStart(&t))) {
+        LOG("[yexp-prof] copy thread on core %d", core);
+        return;
+    }
+    LOG("[yexp-prof] cannot start the copy thread: copies on the game thread");
+    run_copies(job);
+}
 std::atomic<uint64_t> g_swap{0};      // game swaps so far
 std::atomic<uint64_t> g_file_at{0};   // != 0: start at this swap (set once by the file trigger)
 }  // namespace
@@ -140,22 +183,15 @@ void prof_on_swap() {
         const double cpu = double(armTicksToNs(cpu_ticks_self() - cpu0)) / 1e6;
         state = 2;
         const size_t colon = st.find(".samples");
-        std::string file = colon == std::string::npos ? std::string() : st.substr(0, colon + 8);
-        bool copied = false;
-        if (!file.empty()) copied = copy_file(file, run_file("prof.samples"));
-        LOG("[yexp-prof] done swaps=%llu wall_ms=%.1f main_cpu_ms=%.1f main_ms_f=%.3f file=%s copied=%d (%s)", (unsigned long long)n, wall,
-            cpu, n ? cpu / double(n) : 0.0, file.c_str(), copied ? 1 : 0, st.c_str());
-        // (base/cpuprof) the pullable copies: the samples as text, and the event trace when it was asked for
-        uint64_t records = 0;
-        const bool text = !file.empty() && text_copy(file, run_file("prof-samples.txt"), &records);
-        std::string events;
-        bool eventsCopied = false;
-        if (events_seconds() > 0) {
-            events = newest_events_file();
-            if (!events.empty()) eventsCopied = copy_file(events, run_file("yexp-events.txt"));
-        }
-        LOG("[yexp-prof] text prof-samples.txt ok=%d records=%llu; events %s copied=%d", text ? 1 : 0, (unsigned long long)records,
-            events.empty() ? "-" : events.c_str(), eventsCopied ? 1 : 0);
+        CopyJob* job = new CopyJob;  // (owned by the copy thread)
+        job->file = colon == std::string::npos ? std::string() : st.substr(0, colon + 8);
+        job->status = st;
+        job->swaps = n;
+        job->wall = wall;
+        job->cpu = cpu;
+        LOG("[yexp-prof] done swaps=%llu wall_ms=%.1f main_cpu_ms=%.1f main_ms_f=%.3f file=%s (%s); copies on their own thread",
+            (unsigned long long)n, wall, cpu, n ? cpu / double(n) : 0.0, job->file.c_str(), st.c_str());
+        start_copies(job);
     }
 }
 }  // namespace yexp

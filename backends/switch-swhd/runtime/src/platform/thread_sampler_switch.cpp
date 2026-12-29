@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -20,6 +21,10 @@
 #include "../runtime.h"
 #include "host.h"
 #include "sampler_targets.h"
+#ifdef YEXP_HOME
+#include "../yexp/yexp_home.h"
+#include "../yexp/yexp_prof_text.h"
+#endif
 
 // the recompiler's call counters (table.c; none unless the game code was made with WWHD_RECOMP_COUNT_CALLS)
 extern "C" {
@@ -276,6 +281,12 @@ Mutex g_writeCvMu;
 std::vector<uint8_t> g_pending;
 uint64_t g_droppedBytes = 0;  // (under g_writeMu)
 char g_hitchPath[96];
+// (base/p7, YEXP_HOME builds) YEXP_HITCH_MS=<ms>: hitch mode by env word (no card flag), and its records also go to the
+// run folder as text (hitch-samples.txt, yexp_prof_text.h format: the remote agent serves .txt only). Written by the
+// writer thread after each binary write.
+bool g_hitchText = false;
+uint64_t g_hitchTextBase = 0, g_hitchTextRecords = 0;
+bool g_hitchTextFailed = false;
 
 void append(std::vector<uint8_t>& b, const Sample& s) {
     const size_t at = b.size();
@@ -302,6 +313,16 @@ void writer_main(void*) {
             fwrite(take.data(), 1, take.size(), out);
             fclose(out);
         }
+#ifdef YEXP_HOME
+        if (g_hitchText && !g_hitchTextFailed) {
+            FILE* t = fopen(yexp::run_file("hitch-samples.txt").c_str(), "a");
+            if (!t || !yexp_prof_text::chunk_to_text(take.data(), take.size(), t, g_hitchTextBase, &g_hitchTextRecords)) {
+                g_hitchTextFailed = true;
+                LOG("[profile] hitch mode: hitch-samples.txt not written (%s)", t ? "damaged chunk" : "cannot open");
+            }
+            if (t) fclose(t);
+        }
+#endif
         take.clear();
     }
 }
@@ -318,6 +339,17 @@ void hitch_main(void*) {
     }
     fclose(out);
     snprintf(g_hitchPath, sizeof g_hitchPath, "%s", path);
+#ifdef YEXP_HOME
+    if (g_hitchText) {  // the text header now, from the binary one just written
+        FILE* in = fopen(path, "rb");
+        FILE* t = fopen(yexp::run_file("hitch-samples.txt").c_str(), "w");
+        const bool ok = in && t && yexp_prof_text::header_to_text(in, t, &g_hitchTextBase);
+        if (in) fclose(in);
+        if (t) fclose(t);
+        if (!ok) g_hitchText = false;
+        LOG("[profile] hitch mode: text copy %s", ok ? "hitch-samples.txt in the run folder" : "NOT made (header)");
+    }
+#endif
     mutexInit(&g_writeCvMu);
     condvarInit(&g_writeCv);
     static Thread writer;
@@ -498,11 +530,26 @@ std::string start(double seconds) {
 }
 
 void start_flagged() {
-    FILE* f = fopen(kFlag, "r");
-    if (!f) return;
-    unsigned ms = 0;
-    if (fscanf(f, "%u", &ms) == 1 && ms >= 20 && ms <= 1000) g_thresholdMs = ms;  // (an empty file: 40 ms)
-    fclose(f);
+    bool byWord = false;
+#ifdef YEXP_HOME
+    // (base/p7) YEXP_HITCH_MS=<20..1000>: the same mode without the card flag, text copy in the run folder
+    if (const char* e = getenv("YEXP_HITCH_MS"); e && *e) {
+        const unsigned long v = strtoul(e, nullptr, 10);
+        if (v >= 20 && v <= 1000) {
+            g_thresholdMs = unsigned(v);
+            g_hitchText = true;
+            byWord = true;
+        } else
+            LOG("[profile] hitch mode: YEXP_HITCH_MS=%s refused (20..1000)", e);
+    }
+#endif
+    if (!byWord) {
+        FILE* f = fopen(kFlag, "r");
+        if (!f) return;
+        unsigned ms = 0;
+        if (fscanf(f, "%u", &ms) == 1 && ms >= 20 && ms <= 1000) g_thresholdMs = ms;  // (an empty file: 40 ms)
+        fclose(f);
+    }
     {
         std::lock_guard<std::mutex> lk(g_mu);
         if (g_count.load() == 0) {
@@ -535,7 +582,7 @@ void mark_frame(uint64_t startTick, uint64_t endTick, uint64_t frame) {
 }
 
 std::string status() {
-    if (g_hitchMode) return "hitch mode (logs/hitch_profile.flag) until the game ends";
+    if (g_hitchMode) return "hitch mode (logs/hitch_profile.flag or YEXP_HITCH_MS) until the game ends";
     std::lock_guard<std::mutex> lk(g_statusMu);
     return g_running ? "running" : g_status;
 }

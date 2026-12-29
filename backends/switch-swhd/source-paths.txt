@@ -197,6 +197,8 @@
 100755 tools/swhdbase/test_core3.sh
 100644 tools/swhdbase/test_dynres_steady.cpp
 100755 tools/swhdbase/test_dynres_steady.sh
+100644 tools/swhdbase/test_hitch_line.cpp
+100755 tools/swhdbase/test_hitch_line.sh
 100644 tools/swhdbase/test_hudload.cpp
 100644 tools/swhdbase/test_load_boost.cpp
 100644 tools/swhdbase/test_loadscreen.cpp
