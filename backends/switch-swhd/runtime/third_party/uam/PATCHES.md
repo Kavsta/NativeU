@@ -1,0 +1,116 @@
+# uam in SwitchWakerHD
+
+uam 1.1.0, https://github.com/devkitPro/uam at `5a5afc2` (LICENSE: zlib for uam's own files, MIT for
+mesa-imported/). Built by `CMakeLists.txt` (no meson) as the static library `uamlib`; the renderer uses
+it through `uam_api.h` (init / compile, one thread only). `generated/` holds what meson would produce
+with bison, flex and mako: rerun `tools/generate.sh` (bison, flex, python3-mako; e.g. the `uam-host`
+Docker image) after editing a `.yy`, `.ll`, `.y`, `.l` or `ir_expression_operation.py`.
+
+Every change to upstream files is marked `SwitchWakerHD patch N`.
+
+1. **Real mutexes** (`mesa-imported/c11/threads.h`). Upstream's header is a single-threaded stub; it
+   now maps to pthread mutexes. (Not reentrant with this alone: patch 10.)
+2. **DKSH in memory**: `DekoCompiler::WriteDksh(std::vector<uint8_t>&)` next to `OutputDksh`, same
+   bytes without a file (`source/compiler_iface.*`).
+3. **Log callback** (`source/uam_log.h`, `source/mini-os.c`): the frontend's and the compiler
+   interface's `fprintf(stderr)`, Mesa's `_mesa_warning` / out-of-memory messages, `os_log_message`
+   and nv50_ir's `ERROR()` (a no-op in release builds before) go to `uam_set_log_callback` (stderr
+   when unset). `uam::compile` collects them in `Result::log`.
+4. **No exit()/abort() from CompileGlsl**: the `exit(1)` in `st_glsl_to_tgsi.cpp`, the `abort()` in
+   `lower_mat_op_to_vec.cpp` and `nv50_ir_from_tgsi.cpp`, nv50_ir's `FATAL()` and flex's
+   `YY_FATAL_ERROR` (both lexers) call `uam_fatal()`, which logs and `longjmp`s back to
+   `DekoCompiler::CompileGlsl`; the compile returns false and what it had allocated is leaked.
+   Mesa's `assert`/`unreachable` stay compiled out (`NDEBUG` is always defined for `uamlib`); the
+   `abort()`s in `ir_validate.cpp` exist only in `DEBUG` builds.
+5. **Resident frontend** (`DekoCompiler::SetFrontendResident`, `uam::init(true)`): Mesa's built-in
+   GLSL function library and type tables are built on the first compile and kept, instead of being
+   rebuilt and freed around every `DekoCompiler` as the uam tool does. Same bytes; about 20 % less
+   compile time on the host.
+6. **Deterministic scheduling data** (`mesa-imported/codegen/nv50_ir.cpp`, `Instruction::init`):
+   `sched` starts at 0x7e0. `SchedDataCalculatorGM107::setDelay` reads the wait mask of the next
+   block's first instruction before that block is visited, i.e. uninitialised heap memory (valgrind:
+   "Conditional jump or move depends on uninitialised value(s)" in `setDelay`). Upstream uam's stall
+   counts therefore depend on what the heap held: compiled in one process after other shaders, 89 of
+   the prototype's 1561 Cemu shaders came out different from the uam tool's files, and a fresh run of
+   the prototype's own uam binary no longer reproduces 5 of the reference files it wrote. 0x7e0 (no
+   barrier, nothing to wait on) is what the scheduler gives every instruction before it runs.
+
+7. **No dual issue** (`mesa-imported/codegen/nv50_ir_emit_gm107.cpp`, `SchedDataCalculatorGM107::setDelay`):
+   uam's Maxwell dual-issue scheduling (README: "enhanced with new experimental findings"; Mesa 20.1,
+   which gfx/gl runs on, never dual-issues) made 4x8-pixel blocks (one 32-thread fragment warp) of
+   sunlit surfaces flicker with wrong lighting on Outset and in Dragon Roost Cavern. Bisected on the
+   console (2026-10-07) with the renderer's load-time patch of the scheduling words: as compiled =
+   specks, no dual issue = clean, same fps. Every instruction now gets its normal stall count instead
+   of a zero-delay pair.
+
+8. **Stall 2 before a new block** (`mesa-imported/codegen/nv50_ir_emit_gm107.cpp`,
+   `SchedDataCalculatorGM107::setDelay`; found in SwitchWaker, its patch 8, devkitPro/uam#7): Mesa
+   20.1's rule restored. A dependency barrier becomes active one clock after the instruction that
+   sets it, so Mesa gives an instruction that sets one stall 2 when the next instruction is in another
+   block (whose waits are not known yet). uam asked the next block's entry instead, and that entry's
+   "wait on every barrier" is only added when the block is visited: the last instruction of a block
+   got stall 1 and the next block's first one could pass the barrier before it was active. On
+   SwitchWaker's console (2026-10-08) the light volumes' fragment epilogue `MOV R0, 1.0` overwrote
+   `IPA.SAT R3 = a[0x8c] * R0` (R0 = 1/w) before the IPA read it: flickering 4x8-pixel specks on every
+   torch halo. Not seen here yet (latent: same uam, same pattern possible in any shader whose block
+   ends on a barrier-setting instruction). The DKSH compiler name gains "patch 8", so every cached
+   DKSH is rebuilt.
+
+9. **Free a compile's memory** (`source/glsl_frontend.cpp`, `glsl_program_free`;
+   `source/compiler_iface.cpp`, `~DekoCompiler`): uam freed the program but not its linked shaders
+   (each its own ralloc tree: the linked IR), their programs' parameter lists (malloc, not ralloc) or
+   nv50's binary (`m_info.bin.code`, MALLOC). Freed now as Mesa's `_mesa_delete_linked_shader` and
+   `_mesa_delete_program` do. On the console (2026-10-15 census, first start, ~7,800 compiles) this
+   was ~130 MiB that stayed in use after the preparation. The DKSH bytes do not change (no new
+   compiler name): `uam_dksh_test` on 589 sources, 175 identical to the unpatched tool, the other 414
+   fail in both (GL-renderer sources, driver constbuf uniforms), clean under Guard Malloc; macOS
+   `leaks` at exit: 3.43 MB before, 0.29 MB after.
+
+Check: `uam_dksh_test` (`-DWWHD_UAM_TEST=ON`) compiles a directory of GLSL files in one process and
+compares the DKSH bytes with reference files written by the `uam` tool (target `uam_tool`), one
+process per shader.
+
+10. **Reentrant** (`source/glsl_frontend.cpp`, `source/mini-os.c`, `source/uam_log.h`): the `gl_context` that
+    every compile re-initialises is one per thread (on the heap, made on the thread's first compile), and the log
+    callback and the fatal-error jump are thread-local. With the resident frontend (patch 5, `uam::init(true)`)
+    the shared parts, Mesa's type tables and built-in function library, are built under patch 1's mutexes and
+    only read afterwards, so several threads may compile at once (one `uam::compile` per thread at a time).
+    Checked with `tools/switch/dksh_cache stress` on 24,417 of the game's GLSL sources (macOS, arm64): 3 threads
+    give the same DKSH bytes as one, 2.5x as fast; ThreadSanitizer: 0 reports on 1,000 sources with 3 threads,
+    against 46 reports and an abort without this patch (the shared `gl_context`'s initialisation and the log
+    callback).
+
+11. **Window-position transform** (`source/glsl_frontend.cpp`, scbl-nx, taken from scda-nx): Mesa multiplies every
+    `dFdy()` operand and a flipped `gl_FragCoord.y` by `STATE_FB_WPOS_Y_TRANSFORM`, which uam left 0 in the DKSH's
+    constant buffer, so those came out 0 (NaN after a division): black or flickering post effects. It is now
+    (1, 0, -1, 0): deko3d draws with the origin upper left, as GL into an FBO, nothing flipped. The DKSH cache
+    identity (`gfx/deko/shader_files.h` kDkshCompilerName) names it, so caches made without it are rebuilt.
+
+The next three come from FH1-nx's uam (`thirdparty/uam/PATCHES.md` there, its fixes 9, 10 and 12; uam's own licences,
+zlib and Mesa's MIT, as that tree keeps them). They are miscompile fixes, not optimisation passes: shaders that
+compiled before give the same instructions unless they hit the bug. The DKSH compiler name gains "swhd-base patches
+12-14" (`gfx/deko/shader_files.h`), so every cached DKSH is rebuilt (the Yoshi pack by `tools/swhdbase/yexp_pack.py`).
+
+12. **Chained-MUL post-factor** (`mesa-imported/codegen/nv50_ir_peephole.cpp`, `tryCollapseChainedMULs`; FH1-nx fix 9,
+    from lp3-nx): for `r = x * 2^k; t = r * y; u = t * 2^m` the second fold overwrote the post-factor k with m (one
+    power of two lost: `x * 8 * y * 8` came out `x * y * 8`). Both folds now check the combined exponent.
+13. **Inverted zero test of a SET_AND / SET_OR / SET_XOR** (same file, `ConstantFolding::opnd`, `case OP_SET`; FH1-nx
+    fix 10, from wwe2k14-nx): `set cc (set_and a, b, p), 0` was folded by inverting the inner compare only, keeping
+    the AND with p (`!(a && p)` became `!a && p`). An origin other than a plain SET now folds only for `> 0` / `!= 0`.
+14. **32 vertex inputs** (`main/config.h`, `compiler/shader_enums.h` and `.c`, `source/glsl_frontend.cpp`,
+    `source/tgsi_support.cpp`; FH1-nx fix 12, from vivapinata-nx): Mesa's front end stopped at 16 generic vertex
+    attributes; Maxwell and deko3d have 32 (the renderer binds up to 32, `gfx/deko/draw.cpp` kVtxAttribs). 14 Yoshi
+    vertex shaders read a 17th attribute (location 16) and failed in uam (attribute location 16 past the limit). `index_to_input`
+    is one longer for the edge flag after a 32nd input.
+15. **Latte multiply as FMUL.FMZ** (`mesa-imported/codegen/nv50_ir_from_tgsi.cpp`, `nv50_ir_driver.h`,
+    `nv50_ir_peephole.cpp`, `nv50_ir_emit_gm107.cpp`; our uam fork's nxmulz / nxmulz2, `-z latte`, as NativeU uses it):
+    the TGSI of `if (a == 0.0 || b == 0.0) r = 0.0; else r = a * b;` (Cemu's mul_nonIEEE branch form, NativeU's
+    latte_mul0) is matched conservatively and emitted as one FMUL.FMZ (Maxwell: 0 * anything = 0, Latte's MUL rule),
+    never fused with an add (exact); every other multiply stays IEEE, and a block the matcher refuses stays a branch
+    (exact, slower). Off unless `uam::set_mul_zero_wins_latte(true)`; the counts come back in `uam::Result`
+    (`mulzMatched`, `mulzMissed`) instead of the fork's UAM_MULZ_STATS stderr lines (several compile threads here).
+    The renderer turns it on with YEXP_MUL_FMZ=1 (`gfx/deko/strict_mul.h`): then the decompiler writes mul_nonIEEE in
+    the branch form, and the DKSH compiler name says "+ fmz" (another uamId).
+    Status 2026-12-28 (Yoshi Cemu corpus, 4492 sources, YEXP_STRICT_MUL=1 + YEXP_MUL_FMZ=1): 19956 multiplies matched
+    as FMUL.FMZ, 241398 blocks of the shape refused (kept as branches); not exactness-tested on hardware yet. Off by
+    default; not used for packs until the matcher covers the decompiler's form and a HW picture A/B passes.

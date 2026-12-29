@@ -1,0 +1,1 @@
+# (pmcs-exp) Paper Mario: Color Splash (CNFP01): runtime hooks (canonical addresses of main.rpx). None yet.

@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// (swhd-base cpupkg) licence TBD by USER. Host tests of runtime/src/gfx/deko/tex_check.h (upload_surface's texture
+// check schedule + YEXP_TEX_FIRST_N), synthetic data only.
+#include "tex_check.h"
+
+#include <cstdio>
+#include <initializer_list>
+
+using namespace gfxdk;
+static int fails = 0, checks = 0;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        checks++;                                                        \
+        if (!(c)) {                                                      \
+            fails++;                                                     \
+            if (fails < 30) printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); \
+        }                                                                \
+    } while (0)
+
+// upload_surface's inline rule before tex_check.h (base/canon 18073e8 surfaces.cpp), verbatim but for the names:
+// the reference for N = 32
+static TexCheck old_rule(const TexCheckIn& s) {
+    const uint64_t phase = s.phase;
+    bool full = s.dirty || !s.dataSize || (phase & 255) == 0;
+    if (!full && s.reuploads && s.dataSize && s.dataSize <= (4u << 20)) {
+        if (s.frame - s.changedFrame < 120 || (phase & 3) == 0) full = true;
+    }
+    if (!full && s.dataSize && s.dataSize <= (4u << 20) && (phase & 31) == 0) full = true;
+    if (!full && s.frame - s.changedFrame >= 64 && (phase & 3) != 0) return TexCheck::Skip;
+    return full ? TexCheck::Full : TexCheck::Sparse;
+}
+
+int main() {
+    // the process word (read once): the name is YEXP_TEX_FIRST_N
+    setenv("YEXP_TEX_FIRST_N", "256", 1);
+    CHECK(tex_first_n() == 256);
+    setenv("YEXP_TEX_FIRST_N", "64", 1);
+    CHECK(tex_first_n() == 256);  // read once
+    // parse
+    CHECK(tex_first_n_parse(nullptr) == 32);
+    CHECK(tex_first_n_parse("") == 32);
+    CHECK(tex_first_n_parse("256") == 256);
+    CHECK(tex_first_n_parse("64") == 64);
+    CHECK(tex_first_n_parse("4") == 4);
+    CHECK(tex_first_n_parse("2") == 32);    // below 4
+    CHECK(tex_first_n_parse("512") == 32);  // above 256
+    CHECK(tex_first_n_parse("100") == 32);  // not a power of two
+    CHECK(tex_first_n_parse("0") == 32);
+    CHECK(tex_first_n_parse("abc") == 32);
+    CHECK(tex_first_n_parse("128x") == 32);
+    CHECK(tex_first_n_parse("-256") == 32);
+
+    // N = 32 is the old rule, over every combination of the inputs that matter
+    const uint32_t sizes[] = {0, 1, 4096, 4u << 20, (4u << 20) + 1, 64u << 20};
+    const uint32_t reups[] = {0, 1, 7};
+    const uint64_t ages[] = {0, 1, 63, 64, 65, 119, 120, 121, 5000};
+    long same = 0, total = 0;
+    for (int dirty = 0; dirty < 2; dirty++)
+        for (uint32_t size : sizes)
+            for (uint32_t re : reups)
+                for (uint64_t age : ages)
+                    for (uint64_t frame = 6000; frame < 6000 + 520; frame++)
+                        for (uint64_t stagger : {0ull, 3ull, 1000ull}) {
+                            const TexCheckIn in{frame, frame + stagger, dirty != 0, size, re, frame - age};
+                            total++;
+                            same += tex_check(in, 32) == old_rule(in);
+                        }
+    checks++;
+    if (same != total) {
+        fails++;
+        printf("FAIL N=32 differs from the old rule in %ld of %ld cases\n", total - same, total);
+    }
+
+    // N = 256: a never-changed small texture, long idle: full only when phase % 256 == 0, sparse never (skipped
+    // 3 frames of 4, sampled the 4th)
+    {
+        int full = 0, sparse = 0, skip = 0;
+        for (uint64_t f = 10000; f < 10000 + 1024; f++) {
+            const TexCheck c = tex_check({f, f, false, 65536, 0, 1}, 256);
+            full += c == TexCheck::Full;
+            sparse += c == TexCheck::Sparse;
+            skip += c == TexCheck::Skip;
+        }
+        CHECK(full == 4);
+        CHECK(sparse == 252);
+        CHECK(skip == 768);
+        // the same at N = 32: 32 full checks in 1024 frames
+        int full32 = 0;
+        for (uint64_t f = 10000; f < 10000 + 1024; f++) full32 += tex_check({f, f, false, 65536, 0, 1}, 32) == TexCheck::Full;
+        CHECK(full32 == 32);
+        int full64 = 0;
+        for (uint64_t f = 10000; f < 10000 + 1024; f++) full64 += tex_check({f, f, false, 65536, 0, 1}, 64) == TexCheck::Full;
+        CHECK(full64 == 16);
+    }
+    // N = 256 keeps every other rule
+    CHECK(tex_check({1001, 1001, true, 65536, 0, 1}, 256) == TexCheck::Full);         // dirty
+    CHECK(tex_check({1001, 1001, false, 0, 0, 0}, 256) == TexCheck::Full);            // never uploaded
+    CHECK(tex_check({1024, 1024, false, 64u << 20, 0, 1}, 256) == TexCheck::Full);    // every 256 frames, any size
+    CHECK(tex_check({1001, 1001, false, 65536, 1, 1000}, 256) == TexCheck::Full);     // changed before, recently
+    CHECK(tex_check({5004, 5004, false, 65536, 1, 10}, 256) == TexCheck::Full);       // changed before, 4th frame
+    CHECK(tex_check({5005, 5005, false, 65536, 1, 10}, 256) == TexCheck::Skip);       // changed before, old, not 4th
+    CHECK(tex_check({5005, 5005, false, (4u << 20) + 1, 1, 10}, 256) == TexCheck::Skip);  // big: no 4th-frame full
+    CHECK(tex_check({5004, 5004, false, (4u << 20) + 1, 1, 10}, 256) == TexCheck::Sparse);
+    // N = 256: a never-changed texture at phase 32 / 128 is not full any more (it was at N = 32)
+    CHECK(tex_check({5024, 5024, false, 65536, 0, 10}, 256) == TexCheck::Sparse);
+    CHECK(tex_check({5024, 5024, false, 65536, 0, 10}, 32) == TexCheck::Full);
+    CHECK(tex_check({5248, 5248, false, 65536, 0, 10}, 128) == TexCheck::Full);
+    CHECK(tex_check({5248, 5248, false, 65536, 0, 10}, 256) == TexCheck::Sparse);
+    // a recent upload (age < 64): sampled every frame, sparse
+    CHECK(tex_check({5001, 5001, false, 65536, 0, 5000}, 256) == TexCheck::Sparse);
+    CHECK(tex_check({5063, 5063, false, 65536, 0, 5000}, 256) == TexCheck::Sparse);
+    CHECK(tex_check({5065, 5065, false, 65536, 0, 5000}, 256) == TexCheck::Skip);
+    // the 4 MiB edge: exactly 4 MiB counts as small
+    CHECK(tex_check({5024, 5024, false, 4u << 20, 0, 10}, 32) == TexCheck::Full);
+    CHECK(tex_check({5024, 5024, false, (4u << 20) + 1, 0, 10}, 32) == TexCheck::Sparse);
+
+    printf("test_tex_check: %d checks, %d failures\n", checks, fails);
+    return fails ? 1 : 0;
+}

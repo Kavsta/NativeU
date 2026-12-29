@@ -1,0 +1,12 @@
+# Paper Mario: Color Splash (CNFP01), new game: boot -> title ("Press the A Button") -> new game -> Port Prisma opening
+# cutscene (Toad on the jetty, the boat, Peach + dialog), as NativeU's PMCS route v2 (A pulses counted in game swaps,
+# so the dialog advances at the same swap at any fps). Grammar: yexp/yexp_route.h.
+mark port file=Fld_TN_PortArea
+# title backdrop up from ~swap 200; A every 75 swaps until the port's map opens
+300 port A 75 4
+# the opening cutscene: A every 60 swaps
+port+60 port+2700 A 60 4
+shot port+150
+shot port+600
+shot port+1050
+shot port+1500
