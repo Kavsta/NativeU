@@ -41,6 +41,10 @@ using namespace Latte;
 extern "C" uint64_t g_shader_state_gen;  // gx2_core.cpp: bumped by shader-relevant register changes
 extern "C" uint64_t g_shader_regs_gen;   // the same, except for changes of shader program registers
 
+namespace yexp {
+void register_counter(const char* name, const void* counter) __attribute__((weak));  // (base/p7) yexp_stats.cpp
+}
+
 namespace gfxdk {
 
 bool g_traceFrame = false, g_captureDraws = false;
@@ -856,10 +860,6 @@ uint64_t g_indexGen = 1;
 // differs is counted: idx_keep_stale). A state load drops everything. Counters: idx_keep_hits (lists found in the
 // frame), idx_keep_nohash (hashes not computed), idx_keep_stale.
 std::atomic<uint64_t> g_yexp_idx_keep_hits{0}, g_yexp_idx_keep_nohash{0}, g_yexp_idx_keep_stale{0};
-namespace yexp {
-void register_counter(const char* name, const void* counter) __attribute__((weak));
-}
-namespace {
 int idx_keep_mode() {
     static const int m = [] {
         const char* e = getenv("YEXP_IDX_KEEP");
@@ -875,14 +875,12 @@ idxkeep::HashMemo g_keepHashes;
 std::atomic<bool> g_keepWipe{false};  // (a state load, from the thread that runs it)
 struct KeepRegister {
     KeepRegister() {
-        if (!yexp::register_counter || !getenv("YEXP_IDX_KEEP")) return;
-        yexp::register_counter("idx_keep_hits", &g_yexp_idx_keep_hits);
-        yexp::register_counter("idx_keep_nohash", &g_yexp_idx_keep_nohash);
-        yexp::register_counter("idx_keep_stale", &g_yexp_idx_keep_stale);
+        if (!::yexp::register_counter || !getenv("YEXP_IDX_KEEP")) return;
+        ::yexp::register_counter("idx_keep_hits", &g_yexp_idx_keep_hits);
+        ::yexp::register_counter("idx_keep_nohash", &g_yexp_idx_keep_nohash);
+        ::yexp::register_counter("idx_keep_stale", &g_yexp_idx_keep_stale);
     }
 } g_keepRegister;
-}  // namespace
-void idx_keep_state_load() { g_keepWipe.store(true, std::memory_order_release); }
 
 IndexList index_list(uint32_t prim, uint32_t count, uint32_t indexType, uint32_t indexAddr, bool restart, uint32_t restartIndex) {
     struct Entry {
@@ -1078,6 +1076,7 @@ void skip(uint64_t& reason) {
 
 int ao_mode() { return g_aoMode; }
 
+void idx_keep_state_load() { g_keepWipe.store(true, std::memory_order_release); }
 void note_invalidate(uint32_t flags, uint32_t addr, uint32_t size) {
     if ((flags & 1) && idx_keep_mode()) g_keepPages.invalidate(addr, size);
     if (flags & 1) {

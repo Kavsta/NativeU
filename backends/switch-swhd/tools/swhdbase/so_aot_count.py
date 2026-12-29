@@ -6,13 +6,14 @@
     so_aot_count.py --nm-output <file>   -> the same from saved `nm -S -C` output (tests)
 
 The generated local/so_aot/so_aot_kernels.cpp holds the table as a static `t` inside yexp_so::aot_table(); each entry
-is one yexp_so::AotKernel (0x28 bytes on aarch64). The stub (yexp_so_aot_stub.cpp) has no such object. A size that is
-not a multiple of 0x28 is an error (another struct layout: the count would be wrong)."""
+is one yexp_so::AotKernel (0x30 bytes on aarch64 since base/p7 added the whole-program pointer; 0x28 before:
+yexp_so_cpu.h static_asserts it). The stub (yexp_so_aot_stub.cpp) has no such object. A size that is
+not a multiple of 0x30 is an error (another struct layout: the count would be wrong)."""
 import re
 import subprocess
 import sys
 
-ENTRY = 0x28
+ENTRY = 0x30
 SYM = re.compile(r"^[0-9a-fA-F]+ ([0-9a-fA-F]+) [a-zA-Z] yexp_so::aot_table\(unsigned long\*\)::t$")
 
 

@@ -85,6 +85,11 @@ def env_problems(words, strict, aot_kernels=None, defaults=None):
     if aot_kernels == 0 and aot_on(aot):
         problems.append("YEXP_SO_AOT=%s%s, but the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
                         % (aot, "" if "YEXP_SO_AOT" in words else " (built-in default)"))
+    # (base/p7) YEXP_SO_WHOLE runs the table's whole-program functions: nothing without the table, nor with AOT off
+    whole = words.get("YEXP_SO_WHOLE", "")
+    if aot_on(whole) and (aot_kernels == 0 or not aot_on(aot)):
+        problems.append("YEXP_SO_WHOLE=%s, but %s" % (whole, "the package NRO links 0 compiled-ahead kernels (so_aot_kernels=0)"
+                                                      if aot_kernels == 0 else "YEXP_SO_AOT is off (the word needs it)"))
     if words.get("YEXP_REMOTE_FRESH") != "1":
         problems.append("YEXP_REMOTE_FRESH=1 missing (the run would not end in a fresh process)")
     if strict is not None:

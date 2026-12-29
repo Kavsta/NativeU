@@ -159,6 +159,7 @@ struct AotKernel {
     AotWhole whole;             // (base/p7) null: not generated (the program's CALL_FS is not its first step, or more
                                 // than 16 fetches)
 };
+static_assert(sizeof(void*) != 8 || sizeof(AotKernel) == 0x30, "tools/swhdbase/so_aot_count.py counts 0x30-byte entries");
 const AotKernel* aot_table(size_t* count);  // this build's table (generated file or the empty stub)
 // a hash of the decoded program (steps, instructions, operands, constants, register slots), independent of the
 // program's padding; generated kernels are keyed by it

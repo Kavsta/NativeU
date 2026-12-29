@@ -922,6 +922,16 @@ static void t_splitter() {
         const uint64_t before = sp.unsplit();
         sp.run(*k, f.regs.data(), f.attrs.data(), 1, mf, d, 32, &rf, &wf);
         REQ(a.mem == f.mem && sp.unsplit() == before + 1, "overlap: run whole, same bytes");
+        // (base/p7) the whole-program kernel refuses the overlapping draw (the segment path runs it), same bytes
+        {
+            Rig w = r;
+            Rig::cur = &w;
+            Memory mw{w.mem.data(), Rig::readable};
+            Result rw;
+            std::string ww;
+            run(*k, w.regs.data(), w.attrs.data(), 1, mw, d, &rw, &ww, Engine::kFast);
+            REQ(a.mem == w.mem && (!g_whole || rw.whole == 2), "overlap: whole-program kernel not run (%u), same bytes", rw.whole);
+        }
         // apart, the same draw is split_safe
         r.regs[kRegVtxUniformBlock0] = Rig::kUbo;
         REQ(split_safe(*k, r.regs.data(), r.attrs.data(), 1, d), "no overlap: split_safe");
@@ -931,6 +941,33 @@ static void t_splitter() {
         r.out(1, 4, 4 * 600);
         r.regs[kRegStrmoutBase0 + 4] = (Rig::kOut + 0x100) >> 8;  // buffer 1 inside buffer 0 (written only if the kernel writes it)
         REQ(split_safe(*k, r.regs.data(), r.attrs.data(), 1, d), "unwritten buffer ignored");
+    }
+    // (base/p7) a stream component past the stride is not written (engine and whole-program kernel alike)
+    {
+        Rig r;
+        std::vector<float> v(200 * 4);
+        for (size_t i = 0; i < v.size(); i++) v[i] = float(i % 11) - 3.0f;
+        r.attr_f4(0, 0, v);
+        Prog p;
+        p.call_fs();
+        p.alu({op2(ADD, 2, 0, G(1, 0), G(1, 1)), last(op2(MUL, 2, 1, G(1, 2), G(1, 3)))}, 0, 0, 0);
+        p.stream(0, 2, 3, 0x3, true);  // components at words 3 and 4 of a 4-word stride: the second is past it
+        r.out(0, 4, 4 * 200);
+        auto b = p.bytes();
+        auto k = compile_t(b.data(), uint32_t(b.size()), nullptr);
+        Draw d;
+        d.count = 200;
+        Rig a = r, f = r;
+        Result ra, rf;
+        std::string wa, wf;
+        Rig::cur = &a;
+        Memory ma{a.mem.data(), Rig::readable};
+        const bool oka = k && run(*k, a.regs.data(), a.attrs.data(), 1, ma, d, &ra, &wa, Engine::kReference);
+        Rig::cur = &f;
+        Memory mf{f.mem.data(), Rig::readable};
+        const bool okf = k && run(*k, f.regs.data(), f.attrs.data(), 1, mf, d, &rf, &wf, Engine::kFast);
+        note_whole(rf);
+        REQ(oka && okf && a.mem == f.mem && (!g_whole || rf.whole == 1), "stream past the stride: same bytes (whole %u)", rf.whole);
     }
     // a refused draw (undecodable attribute): the splitter answers as run() does
     Rig r;

@@ -108,14 +108,14 @@ void run_copies(CopyJob* job) {
     bool copied = false, text = false, eventsCopied = false;
     uint64_t records = 0;
     if (!job->file.empty()) {
-        copied = copy_file(job->file, run_file("prof.samples"));
+        copied = copy_file(job->file, yexp::run_file("prof.samples"));
         // (base/cpuprof) the pullable copies: the samples as text, and the event trace when it was asked for
-        text = text_copy(job->file, run_file("prof-samples.txt"), &records);
+        text = text_copy(job->file, yexp::run_file("prof-samples.txt"), &records);
     }
     std::string events;
     if (events_seconds() > 0) {
         events = newest_events_file();
-        if (!events.empty()) eventsCopied = copy_file(events, run_file("yexp-events.txt"));
+        if (!events.empty()) eventsCopied = copy_file(events, yexp::run_file("yexp-events.txt"));
     }
     const double secs = double(armTicksToNs(armGetSystemTick() - t0)) / 1e9;
     LOG("[yexp-prof] copied=%d; text prof-samples.txt ok=%d records=%llu; events %s copied=%d; seconds=%.1f", copied ? 1 : 0,

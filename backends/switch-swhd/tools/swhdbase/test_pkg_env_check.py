@@ -75,6 +75,15 @@ class EnvCheckTest(unittest.TestCase):
         self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT="1"), "vs", 38), [])
         self.assertEqual(c.env_problems(dict(base, YEXP_SO_AOT="1"), "vs", None), [])  # older package: unknown
 
+    def test_whole_needs_aot_and_kernels(self):  # (base/p7) YEXP_SO_WHOLE
+        ok = {"YEXP_REMOTE_FRESH": "1", "YEXP_STRICT_MUL": "vs", "YEXP_SO_WHOLE": "1"}
+        p6 = dict(c.P6_DEFAULTS)
+        self.assertEqual(c.env_problems(ok, "vs", 38, p6), [])                      # AOT on by the built-in default
+        self.assertEqual(len(c.env_problems(ok, "vs", 0, p6)), 2)                    # AOT refused + WHOLE refused
+        self.assertIn("YEXP_SO_AOT is off", c.env_problems(dict(ok, YEXP_SO_AOT="0"), "vs", 38, p6)[0])
+        self.assertIn("needs it", c.env_problems(ok, "vs", 38, {})[0])               # a pre-p6 package: AOT unset = off
+        self.assertEqual(c.env_problems(dict(ok, YEXP_SO_WHOLE="0"), "vs", 0, {}), [])
+
     def test_aot_count_from_package_files(self):
         with open(os.path.join(self.pkg, "PACKAGE.txt"), "w") as f:
             f.write("package abc (built ...; run env MUST have YEXP_STRICT_MUL=vs)\n" + "a" * 64 + "  x.nro\nso_aot_kernels=0\n")
