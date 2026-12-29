@@ -69,7 +69,7 @@ class AccessorsTest(unittest.TestCase):
 class CodegenTest(unittest.TestCase):
     """A matrix-like function (test/c/swhd_psq_probe.c) as the Switch title is compiled."""
 
-    def asm(self, *flags):
+    def asm(self, *flags, whole=False):
         with tempfile.TemporaryDirectory() as folder:
             out = Path(folder) / "probe.s"
             subprocess.run([str(base.GCC), "-S", "-O3", "-mcpu=cortex-a57", "-fPIC", "-w", "-fno-strict-aliasing", "-fwrapv",
@@ -77,8 +77,19 @@ class CodegenTest(unittest.TestCase):
                             f"-I{base.WII / 'platform/switch/include'}", *flags, str(HERE / "c/swhd_psq_probe.c"), "-o", str(out)],
                            check=True, capture_output=True, text=True)
             text = out.read_text()
+        if whole:
+            return text
         # GCC lays the likely path out first, up to the first return; hardware, NaNs and the general forms follow it.
         return re.search(r"^s_probe:\n(.*?^\tret)", text, re.S | re.M).group(1)
+
+    def test_split_cold(self):
+        # the second body leaves the function's hot section
+        def hot(text):
+            return len(re.findall(r"^\t[a-z]", text[text.index("\ns_probe:"):].split(".section\t.text.unlikely")[0], re.M))
+        flags = ("-DWII_SWHD_PS_BYVALUE", "-DPROBE_PLAIN")
+        together = self.asm(*flags, whole=True)
+        apart = self.asm(*flags, "-freorder-blocks-and-partition", "-DWII_SWHD_SPLIT_COLD", whole=True)
+        self.assertLess(hot(apart), 0.6 * hot(together), "%d -> %d" % (hot(together), hot(apart)))
 
     @staticmethod
     def stack(body):

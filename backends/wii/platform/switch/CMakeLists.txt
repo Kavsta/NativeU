@@ -225,6 +225,16 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()
 
+# ---- the game code's cold blocks in a section of their own (codegen round 2; off by default) ----
+# devkitA64's GCC leaves them in their function: hardware accesses, NaNs, quantized paired singles, and the second bodies
+# of WII_SWHD_GQR_STATIC.
+option(NX_WII_SPLIT_COLD "the game code's cold blocks apart from the hot ones" OFF)
+if(NX_WII_SPLIT_COLD AND TARGET wii_title_nx)
+    message(STATUS "switch: cold blocks apart")
+    target_compile_options(wii_title_nx PRIVATE -freorder-blocks-and-partition)
+    target_compile_definitions(wii_title_nx PRIVATE WII_SWHD_SPLIT_COLD)
+endif()
+
 # ---- profile-guided optimisation (codegen round 2; both off by default) ----
 # NX_WII_PGO_GEN: an instrumented program; a run writes its counts to <root>/pgo (src/nx_pgo.c, NX_WII_PGO_DUMP_S).
 # NX_WII_PGO_USE=<folder of those .gcda files>: the program built from them. After cmake and before ninja,

@@ -83,20 +83,29 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 /* (wii) WII_SWHD_GQR_STATIC (translate/swhd_gqr.py): a function's first body takes GQR0 as plain floats, loads and
  * stores (the type fields' top bit clear in both halves, psq_load_l's and psq_store_l's test); these look at the
  * register and go on in the second body when it isn't. A loop turn looks only after a poll. */
-#define PPC_GQR0_PLAIN(c) (((c)->spr[912] & 0x00040004u) == 0)
-#define PPC_CHECK_GQR0(general) do { if (__builtin_expect(!PPC_GQR0_PLAIN(c), 0)) goto general; } while (0)
-#define PPC_LOOP_GQR0(leave) do {                                             \
-        __asm__ __volatile__("" ::: "memory");                                \
-        if (__builtin_expect(c->preempt, 0)) {                                \
-            swhd_loop_poll(c);                                                \
-            if (!PPC_GQR0_PLAIN(c)) leave;                                    \
-        }                                                                     \
-    } while (0)
 #if defined(__GNUC__) && !defined(__clang__)
 #define PPC_COLD_LABEL __attribute__((cold))
 #else
 #define PPC_COLD_LABEL ((void)0)
 #endif
+#ifdef WII_SWHD_SPLIT_COLD
+/* (build option NX_WII_SPLIT_COLD) GCC moves only what surely calls a cold function out of the hot section, and what
+ * is reached from there alone: so every way into a second body calls this one, which does nothing. */
+static __attribute__((noinline, cold, unused)) void swhd_cold_here(void) { __asm__ __volatile__(""); }
+#else
+#define swhd_cold_here() ((void)0)
+#endif
+#define PPC_GQR0_PLAIN(c) (((c)->spr[912] & 0x00040004u) == 0)
+#define PPC_CHECK_GQR0(general) do {                                          \
+        if (__builtin_expect(!PPC_GQR0_PLAIN(c), 0)) { swhd_cold_here(); goto general; } \
+    } while (0)
+#define PPC_LOOP_GQR0(leave) do {                                             \
+        __asm__ __volatile__("" ::: "memory");                                \
+        if (__builtin_expect(c->preempt, 0)) {                                \
+            swhd_loop_poll(c);                                                \
+            if (!PPC_GQR0_PLAIN(c)) { swhd_cold_here(); leave; }              \
+        }                                                                     \
+    } while (0)
 
 /* Callee-saved registers held in locals across a call (SWHD's leaflocal.py). The default trusts the PowerPC EABI
  * as SWHD's Switch build does. WII_SWHD_SAFE_EABI: SWHD's desktop form (written back before a call, read again

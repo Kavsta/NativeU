@@ -219,6 +219,9 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_JT_SWITCH
          " jt-switch"
 #endif
+#ifdef WII_SWHD_SPLIT_COLD
+         " split-cold"
+#endif
 #if defined(NX_WII_PGO_GEN)
          " pgo-gen"
 #elif defined(NX_WII_PGO_USE)
