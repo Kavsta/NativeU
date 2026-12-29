@@ -19,6 +19,7 @@
 #include "dsp.h"
 #include "dsp_accelerator.h"
 #include "gaps.h"
+#include "gx_zones.h"
 
 #define HILO(name) ((uint32_t)(name##_hi) << 16 | (name##_lo))
 
@@ -793,10 +794,12 @@ static void ax_mail(uint32_t mail) {
     break;
   case WAIT_LIST_ADDRESS: {
     uint64_t started = time_base();
+    int zone = gx_zone_enter(ZONE_GAME_AUDIO);
     copy_list(mail, ax.list_size);
     if (ax.wii) wii_run_list();
     else gc_run_list();
     ax.list_size = 0;
+    gx_zone_leave(zone);
     stage_add(STAGE_AUDIO, time_base() - started);
     dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);
     mail_state = WAIT_NEXT_TASK;

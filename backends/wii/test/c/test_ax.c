@@ -4,6 +4,7 @@
 // these are the parts Mario Kart Wii's recordings don't reach, so they're checked against
 // Dolphin's code only.
 #include "../../recomp/runtime/ax.c"
+#include "../../recomp/runtime/gx_zones.c"
 #include "../harness.h"
 
 uint32_t hw_read(uint32_t address, int bytes) { (void)address; (void)bytes; return 0; }

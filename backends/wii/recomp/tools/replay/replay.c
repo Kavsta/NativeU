@@ -14,6 +14,7 @@
 #include "debug.h"
 #include "dff.h"
 #include "gx_backend.h"
+#include "gx_zones.h"
 #include "gx_inspect.h"
 #ifdef GX_WITH_VULKAN
 #include "gx_vulkan.h"
@@ -323,6 +324,7 @@ int main(int argc, char **argv) {
   uint32_t timed = 0;
   picture_sink(0);
   stage_sample_thread(1);  // WII_RECOMP_SLOW_SAMPLES=graphics: where the timed frames' time goes (debug.h).
+  gx_zones_thread(ZONE_GX_PARSE);  // WII_RECOMP_GX_ZONES=1: the timed turns' zones, one line at the end (gx_zones.h).
   for (uint32_t turn = 1; turn < repeats; turn++) {
     load_registers(dff);
     for (uint32_t i = 0; i < frames; i++) {
@@ -337,6 +339,8 @@ int main(int argc, char **argv) {
       if (took > slowest) slowest = took;
     }
   }
+  gx_zone_enter(ZONE_GX_PARSE);  // Closes the last stretch.
+  if (repeats > 1) gx_zones_second(frames * (repeats - 1));
   // Working time leaves out waiting for the graphics chip.
   {
     struct rusage used;

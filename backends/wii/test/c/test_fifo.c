@@ -1,5 +1,6 @@
 // The FIFO ring limit and 32-byte write bursts, through the real gx_fifo.c.
 #include "../../recomp/runtime/gx_fifo.c"
+#include "../../recomp/runtime/gx_zones.c"
 #include "../../recomp/runtime/timeline.c"
 #include "../harness.h"
 #include "fifo_stubs.h"

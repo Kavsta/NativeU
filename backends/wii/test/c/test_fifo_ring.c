@@ -7,6 +7,7 @@
 #define FIFO_STUBS_OWN_HW_WRITE
 #define FIFO_STUBS_OWN_RECORD
 #include "../../recomp/runtime/gx_fifo.c"
+#include "../../recomp/runtime/gx_zones.c"
 #include "../../recomp/runtime/timeline.c"
 #include "../harness.h"
 #include "fifo_stubs.h"

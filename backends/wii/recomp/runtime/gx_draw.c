@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "cpu_log.h"
+#include "gx_zones.h"
 #include "debug.h"
 #include "debug.h"
 #include "gx_backend.h"
@@ -88,6 +89,7 @@ static void start(void) {
   if (gx_fast_texture_hash() || gx_fast_key_hash()) {
     fprintf(stderr, "graphics: hashes: textures %s, shader keys %s\n", gx_fast_texture_hash() ? "8 bytes a place" : "1 byte a place",
             gx_fast_key_hash() ? "8 bytes a step" : "1 byte a step");
+    if (gx_fast_texture_hash() && gx_texture_hash_places() != 4096) fprintf(stderr, "graphics: hashes: %u texture places\n", gx_texture_hash_places());
   }
 }
 
@@ -407,6 +409,7 @@ void gx_draw(int primitive, int count) {
   int same = last.valid && !reuse_off && last.written == gx_settings_written && last.format == gx_vertex_format && last.expanding == gx_expanding
              && last.frame == frames;
   uint8_t fog_none_before = last.tev.fog_none;
+  int zone = gx_zone_enter_fine(ZONE_GX_TEV);
   if (!same) {
     last.maps = gx_tev_apply(&last.tev);
     gx_transform_read(&last.tev, &last.vertex);  // Which reads nothing fog decides.
@@ -422,8 +425,12 @@ void gx_draw(int primitive, int count) {
   const VertexKey *vertex = &last.vertex;
   int same_values = same && !memcmp(last.xf, gx_xf_written, sizeof last.xf) && !(vertex->has_normal && !vertex->normals_present) && !vertex->embossed
                     && !vertex->expanded;
-  if (!same_values) gx_transform_apply(vertex);
+  if (!same_values) {
+    gx_zone_fine(ZONE_GX_XF);
+    gx_transform_apply(vertex);
+  }
   if (!same_shader) {
+    gx_zone_fine(ZONE_GX_SHADER);
     gx_shader_use(&last.tev, vertex);
     gx_last_tev = last.tev;
   }
@@ -431,9 +438,11 @@ void gx_draw(int primitive, int count) {
   if (!same) {
     // Textures stay bound until a setting is written: a copy made, a texture's registers
     // and work handed in between two draws all count as one (gx_settings_written).
+    gx_zone_fine(ZONE_GX_TEXTURE);
     for (int map = 0; map < MAX_TEXTURE_MAPS; map++) {
       if (last.maps & (1u << map)) bind_texture(map);
     }
+    gx_zone_fine(ZONE_GX_STATE);
     apply_blending();
     apply_viewport();
     apply_scissor();
@@ -444,11 +453,13 @@ void gx_draw(int primitive, int count) {
   gx_draw_unchanged = same && same_shader && same_values;
   if (gx_frozen_plane_wanted && !((gx.bp[BP_GEN_MODE] >> Z_FREEZE_BIT) & 1)) note_depth_plane(primitive, count);
   if (gx_inspect_draw(&last.tev, last.maps, gx_vertex_format, primitive, count, gx_reserved)) {
+    gx_zone_fine(ZONE_GX_BACKEND);
     gx_backend->vertices_send(gx_reserved, count);
     gx_backend->draw(primitive, count);
   } else {
     last.valid = 0;  // The backend's last draw isn't the one before the next.
   }
+  gx_zone_leave(zone);
 }
 
 int gx_target_has_alpha(void) {
@@ -575,6 +586,7 @@ static void log_frame_rate(void) {
   if (seconds < 1) return;
   fprintf(stderr, "fps %.1f\n", shown / seconds);
   cpu_log_second(shown);
+  gx_zones_second(shown);
   shown = 0;
   second_began = now;
 }

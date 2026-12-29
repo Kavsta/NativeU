@@ -19,6 +19,7 @@
 #include "hardware.h"
 #include "vi.h"
 #include "net.h"
+#include "gx_zones.h"
 
 #define CHECK_EVERY 2000
 // A title that counts its work (hardware.h) counts down cycles: this many between checks,
@@ -221,7 +222,9 @@ void idle_wait(void) {
       idle_callers(calls);
       timeline_mark_calls("game idle", 'B', calls);
     }
-    host_sleep(wait * NANOSECONDS / TIME_BASE_HZ);  // Not a plain nanosleep, which a Mac can stretch (host_sleep.h).
+    int zone = gx_zone_enter(ZONE_GAME_IDLE);
+    host_sleep(wait * NANOSECONDS / TIME_BASE_HZ);
+    gx_zone_leave(zone);  // Not a plain nanosleep, which a Mac can stretch (host_sleep.h).
     TIMELINE_END("game idle");
     stage_add(STAGE_IDLE, time_base() - now);
   }

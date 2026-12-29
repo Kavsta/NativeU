@@ -20,6 +20,7 @@
 #endif
 
 #include "cpu_log.h"
+#include "gx_zones.h"
 
 // guest_memory.c's count of hardware accesses by fault, where it's linked; none otherwise.
 __attribute__((weak)) unsigned long guest_mmio_faults(void) { return 0; }
@@ -41,6 +42,9 @@ int cpu_log_wanted(void) {
 }
 
 void cpu_log_thread(int role) {
+  // The same two threads are the zones' (gx_zones.h): the game's from game code, the graphics thread's from parsing.
+  if (role == CPU_LOG_GAME) gx_zones_thread(ZONE_GAME);
+  if (role == CPU_LOG_COMMANDS) gx_zones_thread(ZONE_GX_PARSE);
   if (role < 0 || role >= CPU_LOG_ROLES || !cpu_log_wanted()) return;
   threads[role] = pthread_self();
 #ifdef __SWITCH__
@@ -92,3 +96,4 @@ void cpu_log_second(unsigned frames) {
           mmio - mmio_before);
   mmio_before = mmio;
 }
+

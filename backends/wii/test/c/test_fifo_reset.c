@@ -1,5 +1,6 @@
 // GXAbortFrame's FIFO reset, through the real gx_fifo.c.
 #include "../../recomp/runtime/gx_fifo.c"
+#include "../../recomp/runtime/gx_zones.c"
 #include "../../recomp/runtime/timeline.c"
 #include "../harness.h"
 #include "fifo_stubs.h"

@@ -65,13 +65,18 @@ class Runtime(unittest.TestCase):
             if keys is not None:
                 env["WII_RECOMP_FAST_KEYS"] = keys
             result = subprocess.run([str(program), "words"], capture_output=True, text=True, timeout=20, env=env)
-            self.assertEqual(result.stdout.strip(), want, (texture, keys))
+            self.assertEqual(result.stdout.strip(), want + " 4096", (texture, keys))
+        for places, want in (("128", "128"), ("16", "16"), ("15", "4096"), ("5000", "4096"), ("x", "4096")):
+            env = {k: v for k, v in os.environ.items() if k != "WII_RECOMP_HASH_PLACES"}
+            env["WII_RECOMP_HASH_PLACES"] = places
+            result = subprocess.run([str(program), "words"], capture_output=True, text=True, timeout=20, env=env)
+            self.assertEqual(result.stdout.strip().split()[2], want, places)
 
     def test_guest_memory_window(self):
         self.build_and_run([HERE / "c/test_guest_memory.c", RUNTIME / "guest_memory.c", RUNTIME / "memory_watch.c"])
 
     def test_cpu_time_log(self):
-        program = self.compile([HERE / "c/test_cpu_log.c", RUNTIME / "cpu_log.c"])
+        program = self.compile([HERE / "c/test_cpu_log.c", RUNTIME / "cpu_log.c", RUNTIME / "gx_zones.c"])
         off = subprocess.run([str(program), "off"], capture_output=True, text=True, timeout=20,
                              env={k: v for k, v in os.environ.items() if k != "WII_RECOMP_CPU_LOG"})
         self.assertEqual((off.returncode, off.stdout, off.stderr), (0, "ok\n", ""))
@@ -83,6 +88,23 @@ class Runtime(unittest.TestCase):
         self.assertEqual(lines[0], "cpu game -1.000 commands -1.000 frames 30 mmio 0")
         game = float(re.match(r"cpu game (\S+) commands -1.000 frames 30 mmio 0$", lines[1]).group(1))
         self.assertGreater(game, 0.1)  # The loop's time, spread over 30 frames.
+
+    def test_gx_zones(self):
+        program = self.compile([HERE / "c/test_gx_zones.c", RUNTIME / "gx_zones.c"])
+        quiet = {k: v for k, v in os.environ.items() if k not in ("WII_RECOMP_GX_ZONES", "WII_RECOMP_CPU_LOG")}
+        for mode in ("off", "format"):
+            result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20, env=quiet)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "ok\n", ""), mode)
+        on = subprocess.run([str(program), "on"], capture_output=True, text=True, timeout=20, env={**quiet, "WII_RECOMP_GX_ZONES": "1"})
+        self.assertEqual((on.returncode, on.stdout), (0, "ok\n"), on.stdout + on.stderr)
+        lines = on.stderr.splitlines()
+        self.assertEqual(len(lines), 2, on.stderr)
+        first = dict(re.findall(r"(\S+) (\d+\.\d+)", lines[0].replace("| gx ", "gx-")))
+        self.assertGreater(float(first["game"]), 1.9)     # 20 ms over 10 frames.
+        self.assertGreater(float(first["vertex"]), 0.9)   # 10 of its own.
+        self.assertGreater(float(first["backend"]), 0.4)
+        self.assertEqual(float(first["gx-parse"]), 0.0)
+        self.assertEqual(set(re.findall(r"\d+\.\d+", lines[1])), {"0.000"})
 
     @unittest.skipUnless(os.uname().machine in ("arm64", "aarch64"), "the flat window is arm64 only")
     def test_flat_guest_memory_window(self):
