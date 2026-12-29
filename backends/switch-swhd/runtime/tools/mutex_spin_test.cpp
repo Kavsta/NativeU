@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // (base/p7) YEXP_MUTEX_SPIN_US (runtime/src/mutex_spin.h): the core-1 spinner on a held guest mutex. The harness locks
 // the way threads.cpp's mutex_lock does (the spin, then the host mutex, the owner claimed or a park on the condition
 // variable; the owner's atomic copy written under the mutex at every change), so the claim rules are the same.

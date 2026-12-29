@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // (yoshi-exp) runtime/src/platform/sampler_targets.h: the Switch sampler's list without exited threads. Synthetic.
 #include "platform/sampler_targets.h"
 

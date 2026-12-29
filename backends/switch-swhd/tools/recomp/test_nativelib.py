@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """(native1) nativelib.py: shape matching, callee checks, gates, the generated text, the run-time table. Synthetic words
 only (no game code). The bodies themselves: check_nativelib.py against generated code."""
 import os

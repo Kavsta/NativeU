@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """(heapidx) Runs the gf_heap_* rows (nativelib.py + runtime/src/yexp/yexp_heapidx.{h,cpp}) against the translation of
 the game's heap code, on this machine.
 

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """(native1) The native-function library: guest functions replaced by host C, found by their code's SHAPE, for any title.
 
 nativefn.py replaces functions of one game build by address + CRC. This file holds rows that are not tied to one game:

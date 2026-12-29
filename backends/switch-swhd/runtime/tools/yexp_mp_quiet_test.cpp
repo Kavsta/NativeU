@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // (yoshi-exp) runtime/src/hle/yexp_mp_quiet.h: the MP task queues' lock, change notification and waiter count, plain
 // and YEXP_MP_QUIET=1. Synthetic: a counter stands in for the queue state. Build: tools/swhdbase/test_rdvfast.sh
 // (ASan+UBSan and TSan).

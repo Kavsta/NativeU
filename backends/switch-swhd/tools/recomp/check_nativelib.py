@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """(native1) Runs the native rows of nativelib.py against the translation of the game's code, on this machine.
 
   check_nativelib.py GEN_DIR [--title yoshi | --at row=ADDR ...] [--rounds N] [--mutants] [--scan]

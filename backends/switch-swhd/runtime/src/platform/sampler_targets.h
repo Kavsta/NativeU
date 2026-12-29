@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // (yoshi-exp) thread_sampler_switch.cpp's list of registered threads without the exited ones. A thread that exited
 // stayed registered: every round paused a dead handle, failed and retried 50 times (HW 12-29: 8 exited threads of 22,
 // "6912 failed", 26 rounds a second instead of 200). Now an exiting thread unregisters itself (removed at once when
