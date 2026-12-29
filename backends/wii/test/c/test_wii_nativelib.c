@@ -19,7 +19,13 @@ int gx_efb_pokes_waiting;
 int interrupt_budget;
 void poll_interrupts(void) {}
 uint32_t hw_read(uint32_t a, int b) { (void)a; (void)b; return 0; }
-void hw_write(uint32_t a, uint32_t v, int b) { (void)a; (void)v; (void)b; }
+// The write-gather pipe's sink: every byte a body sends, in order.
+static uint8_t pipe[4096];
+static int pipe_n, not_pipe;
+void hw_write(uint32_t a, uint32_t v, int b) {
+  if (a - 0xCC008000u >= 0x1000u) { not_pipe++; return; }
+  for (int i = b - 1; i >= 0 && pipe_n < (int)sizeof pipe; i--) pipe[pipe_n++] = (uint8_t)(v >> (8 * i));
+}
 uint64_t guest_time_base(void) { return 0; }
 void swhd_poll(Cpu* c) { (void)c; }
 void swhd_poll_again(Cpu* c) { (void)c; }
@@ -36,7 +42,7 @@ const int swhd_table_count;
 static int failures;
 #define CHECK(cond, ...) do { if (!(cond)) { failures++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-static const char* words[8];
+static const char* words[WII_NL_MAX_ROWS];
 static const char* row_word(int row) { return words[row]; }
 static void w32(uint32_t a, uint32_t v) { wr32s(a, v); }
 static uint32_t r32(uint32_t a) { return rd32s(a); }
@@ -59,6 +65,11 @@ static void test_words(void) {
   wii_nl_decide(s, "0", NULL, row_word);
   CHECK(s[0] == 1 && s[1] == 2 && s[2] == 2, "WII_NATIVE_<ROW> wins over WII_NATIVE=0");
   words[0] = NULL; words[2] = NULL;
+  unknown = wii_nl_decide(s, NULL, "gx2, gx_begin,gx", NULL);
+  int off2 = 1, on1 = 1;
+  for (int k = 0; k < wii_nl_batches[1].count; k++) off2 &= s[wii_nl_batches[1].first + k] == 2;
+  for (int k = 0; k < wii_nl_batches[0].count; k++) on1 &= s[wii_nl_batches[0].first + k] == (wii_nl_row_id("gx_begin", 8) == wii_nl_batches[0].first + k ? 2 : 1);
+  CHECK(unknown == 1 && off2 && on1 && s[0] == 1, "WII_NATIVE_OFF: a batch's name is its rows, others stay");
   CHECK(wii_nl_row_id("ps_mtx_copy", 11) == 2 && wii_nl_row_id("ps_mtx_cop", 10) == -1, "row ids");
 }
 
@@ -202,12 +213,96 @@ static void test_reverb(void) {
   CHECK(reverb(&c) == 0, "a state in the hardware hands back");
 }
 
+// ---- the GX rows: each body's bytes against hand-written ones, its state stores, its guard ----
+#define GXS 0x80300000u
+#define GXR2 0x80310000u
+#define GXR13 0x80320000u
+#define OBJ 0x80330000u
+#define KGX (-0x100)
+static Cpu gx_cpu(void) {
+  Cpu c; memset(&c, 0, sizeof c);
+  memset(ppc_ptr(GXS), 0, 0x40000);
+  c.r[1] = 0x80340000u; c.r[2] = GXR2; c.r[13] = GXR13; c.lr = 0x80001234u;
+  w32(GXR2 + KGX, GXS);
+  w32(GXS, 0x00010001u);
+  pipe_n = not_pipe = 0;
+  return c;
+}
+static int sent(const char* hex) {  // the pipe holds exactly these bytes
+  int n = 0;
+  for (; *hex; hex++) {
+    if (*hex == ' ') continue;
+    unsigned v; sscanf(hex, "%2x", &v); hex++;
+    if (n >= pipe_n || pipe[n] != v) { printf("byte %d: %02X want %02X; ", n, n < pipe_n ? pipe[n] : 0, v); return 0; }
+    n++;
+  }
+  return n == pipe_n && !not_pipe;
+}
+static void test_gx(void) {
+  Cpu c = gx_cpu();
+  // a draw with nothing dirty; then with the flush primitive (2 vertices of 5 bytes: 3 zero words); then dirty
+  c.r[3] = 0x98; c.r[4] = 3; c.r[5] = 0x0102;
+  CHECK(nl_gx_begin(&c, KGX) == 1 && sent("9B 0102"), "GXBegin");
+  c = gx_cpu(); w32(GXS, 0); w32(GXS + 4, 0x00020005u); c.r[3] = 0x80; c.r[5] = 4;
+  CHECK(nl_gx_begin(&c, KGX) == 1 && sent("98 0002 00000000 00000000 00000000 80 0004") && r32(GXS) == 1, "GXBegin with the flush primitive");
+  c = gx_cpu(); w32(GXS + 0x5FC, 1);
+  CHECK(nl_gx_begin(&c, KGX) == 0 && pipe_n == 0, "GXBegin with something dirty hands back");
+  // a matrix: bits kept (a signalling NaN too), denormals flushed
+  c = gx_cpu(); c.r[3] = OBJ; c.r[4] = 3;
+  for (int i = 0; i < 12; i++) w32(OBJ + 4 * i, 0x3F800000u + i);
+  w32(OBJ, 0x7F800001u); w32(OBJ + 4, 0x80000001u);
+  CHECK(nl_gx_load_pos_mtx_imm(&c) == 1 && sent("10 000B000C 7F800001 80000000 3F800002 3F800003 3F800004 3F800005 3F800006 3F800007"
+        "3F800008 3F800009 3F80000A 3F80000B"), "GXLoadPosMtxImm");
+  pipe_n = 0; c.spr[912] = 0x00040000u;
+  CHECK(nl_gx_load_pos_mtx_imm(&c) == 0 && pipe_n == 0, "a quantised GQR0 hands back before the first byte");
+  c.spr[912] = 0; c.r[3] = 0xCC001000u;
+  CHECK(nl_gx_load_pos_mtx_imm(&c) == 0 && pipe_n == 0, "a matrix in the hardware block hands back");
+  c = gx_cpu(); c.r[3] = OBJ; c.r[4] = 0x43; c.r[5] = 1;
+  CHECK(nl_gx_load_tex_mtx_imm(&c) == 1 && sent("10 0007050C 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000"), "GXLoadTexMtxImm 2x4");
+  // the dirty state: the counts, a vertex format, the descriptor's sizes, a matrix index
+  c = gx_cpu();
+  w32(GXS + 0x254, 0x00000010u); w32(GXS + 0x14, 0x00002200u); w32(GXS + 0x18, 1); wr8s(GXS + 0x5FB, 2); w32(GXS + 0x20, 0xAABBCCDDu);
+  w32(GXS + 0x80, 0x12345678u); w32(GXS + 0x84, 0x9ABCDEF0u);
+  w32(GXS + 0x5FC, 0x0400001Cu);
+  CHECK(nl_gx_set_dirty_state(&c, KGX, -0x20, -0x28, -0x30, -0x40, -0x44) == 1, "dirty state ran");
+  CHECK(sent("61 00000010  08 50 00002200 08 60 00000001 10 00001008 00000011"
+             "08 71 AABBCCDD 08 81 00000000 08 91 00000000 00"
+             "08 30 12345678 10 00001018 12345678 08 40 9ABCDEF0 10 00001019 9ABCDEF0"), "dirty state's bytes");
+  CHECK(r32(GXS + 0x5FC) == 0 && rd8s(GXS + 0x5FB) == 0 && r32(GXS) == 0x00010001u, "nothing left dirty");
+  c = gx_cpu(); w32(GXR2 + KGX, 0xCC001000u);
+  CHECK(nl_gx_set_dirty_state(&c, KGX, -0x20, -0x28, -0x30, -0x40, -0x44) == 0 && pipe_n == 0, "a state block in the hardware block hands back");
+  // a texture: the map's register numbers go in the top bytes; a palette one hands back
+  c = gx_cpu(); c.r[3] = OBJ; c.r[4] = OBJ + 0x40; c.r[5] = 1; wr8s(OBJ + 0x1F, 2); w32(OBJ + 8, 0x00012345u);
+  static const int32_t t[6] = {-0x80, -0x78, -0x70, -0x68, -0x60, -0x58};
+  for (int i = 0; i < 6; i++) wr8s(GXR13 + t[i] + 1, 0x81 + 4 * i);
+  CHECK(nl_gx_load_tex_obj_preloaded(&c, KGX, t[0], t[1], t[2], t[3], t[4], t[5]) == 1 &&
+        sent("61 81000000 61 85000000 61 89012345 61 8D000000 61 91000000 61 95000000"), "GXLoadTexObjPreLoaded");
+  CHECK(r32(GXS + 0x568) == 0x89012345u && r32(GXS + 0x5FC) == 1 && r32(GXS) == 0x00010000u, "its state");
+  wr8s(OBJ + 0x1F, 0); pipe_n = 0;
+  CHECK(nl_gx_load_tex_obj_preloaded(&c, KGX, t[0], t[1], t[2], t[3], t[4], t[5]) == 0 && pipe_n == 0, "a palette texture hands back");
+  wr8s(OBJ + 0x1F, 2); c.r[3] = OBJ; c.r[4] = 0; w32(GXS + 0x518, 0x80004000u);
+  CHECK(nl_gx_load_tex_obj(&c, KGX, 0x80004004u, t[0], t[1], t[2], t[3], t[4], t[5]) == 0 && pipe_n == 0, "another region callback hands back");
+  // a switch: the case comes from the table; an address that is no case hands back
+  c = gx_cpu(); c.r[3] = 9; c.r[4] = 3; w32(OBJ + 36, 0x80005000u + 0x0D4);
+  CHECK(nl_gx_set_vtx_desc(&c, KGX, 0x80005000u, OBJ) == 1 && r32(GXS + 0x14) == 0x600 && r32(GXS + 0x5FC) == 8, "GXSetVtxDesc position");
+  c.r[3] = 9; w32(OBJ + 36, 0x80005000u + 0x0D8); w32(GXS + 0x5FC, 0);
+  CHECK(nl_gx_set_vtx_desc(&c, KGX, 0x80005000u, OBJ) == 0 && r32(GXS + 0x5FC) == 0, "an unknown case hands back");
+  // a stage register, its bounds
+  c = gx_cpu(); c.r[3] = 2; c.r[4] = 15; c.r[5] = 8; c.r[6] = 10; c.r[7] = 1; w32(GXS + 0x188, 0xC4000000u);
+  CHECK(nl_gx_set_tev_color_in(&c, KGX) == 1 && sent("61 C400F8A1") && r32(GXS + 0x188) == 0xC400F8A1u && r32(GXS) == 0x00010000u, "GXSetTevColorIn");
+  c.r[3] = 16; pipe_n = 0;
+  CHECK(nl_gx_set_tev_color_in(&c, KGX) == 0 && pipe_n == 0, "a stage past the last hands back");
+  c = gx_cpu(); c.r[3] = 25; c.r[4] = 0x90001000u; c.r[5] = 12;
+  CHECK(nl_gx_set_array(&c) == 1 && sent("08 A1 10001000 08 B1 0000000C"), "GXSetArray (NBT is the normals' array)");
+}
+
 int main(void) {
   if (mmap(GUEST_BASE, 0x40000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != GUEST_BASE) return 3;
   test_words();
   test_copy();
   test_concat();
   test_reverb();
+  test_gx();
   printf(failures ? "%d failures\n" : "all passed\n", failures);
   return failures != 0;
 }

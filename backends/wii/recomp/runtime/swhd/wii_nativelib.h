@@ -354,3 +354,772 @@ static inline int nl_ps_mtx_copy(Cpu* c) {
     }
     return 1;
 }
+
+/* ======== RVL SDK GX: the register packers ========
+ * The library keeps the graphics chip's registers in one state block (its address in small data: `k`, the r2
+ * displacement the game's code reads it through) and sends each through the write-gather pipe. A body makes the same
+ * stores to the block and the same pipe writes, in the same order; what it leaves out is the hardware check, the
+ * pointer reload and the register-file traffic per access. Field offsets are named where they are used:
+ *   +0x000 a draw is owed the flush primitive when this word is 0 (its low half: "a register was written since the
+ *          last draw" is cleared, 1 = clean); +0x004 vertices of the flush primitive, +0x006 their size;
+ *   +0x014/+0x018 vertex descriptor (CP 0x50/0x60); +0x01C/+0x03C/+0x05C vertex formats 0-7 (CP 0x70/0x80/0x90);
+ *   +0x080/+0x084 matrix indices; +0x0A8.. channel colours and controls; +0x0C8/+0x0E8 texture coordinate generators;
+ *   +0x108/+0x128 texture sizes for coordinates; +0x150 stage orders; +0x170 indirect order; +0x180/+0x1C0 TEV colour /
+ *   alpha; +0x200 constant selectors and swap tables; +0x220 blend; +0x254 the counts; +0x520 normal kind (+0x524 NRM,
+ *   +0x525 NBT on); +0x528 projection; +0x544 viewport; +0x564/+0x584 each map's size and format; +0x5A4 each stage's
+ *   map; +0x5E4/+0x5E8 coordinates scaled by hand / stages with one; +0x5FB formats to send; +0x5FC what the next draw
+ *   must send first.
+ *
+ * Registers at the return: r3, r4, f1, f2 (where a value would be returned) as the game's code leaves them, except
+ * after gx_set_dirty_state; the other volatile ones (r0, r5-r12, ctr, ca, cr0/1/5-7, f0, f3-f13) are dead at a return
+ * by the EABI, which the translation trusts too (its leaf functions keep them in locals), and are not written. */
+
+/* The write-gather pipe. Rows send only through these: exactly the store the translation makes. */
+static inline __attribute__((always_inline)) void wii_pipe_put8(uint32_t v) { wr8(0xCC008000u, v); }
+static inline __attribute__((always_inline)) void wii_pipe_put16(uint32_t v) { wr16(0xCC008000u, v); }
+static inline __attribute__((always_inline)) void wii_pipe_put32(uint32_t v) { wr32(0xCC008000u, v); }
+static inline __attribute__((always_inline)) void nl_gx_bp(uint32_t v) { wii_pipe_put8(0x61); wii_pipe_put32(v); }
+static inline __attribute__((always_inline)) void nl_gx_cp(uint32_t reg, uint32_t v) {
+    wii_pipe_put8(8); wii_pipe_put8(reg); wii_pipe_put32(v);
+}
+static inline __attribute__((always_inline)) void nl_gx_xf(uint32_t reg, uint32_t v) {
+    wii_pipe_put8(0x10); wii_pipe_put32(reg); wii_pipe_put32(v);
+}
+
+static inline __attribute__((always_inline)) uint32_t nl_rd16(uint8_t* base, uint32_t a) {
+    uint16_t v; memcpy(&v, base + (a & 0x3fffffffu), 2); return __builtin_bswap16(v);
+}
+static inline __attribute__((always_inline)) void nl_wr16(uint8_t* base, uint32_t a, uint32_t v) {
+    uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(base + (a & 0x3fffffffu), &s, 2);
+}
+static inline __attribute__((always_inline)) uint32_t nl_rd8(uint8_t* base, uint32_t a) { return base[a & 0x3fffffffu]; }
+static inline __attribute__((always_inline)) void nl_wr8(uint8_t* base, uint32_t a, uint32_t v) { base[a & 0x3fffffffu] = (uint8_t)v; }
+/* PowerPC's bits mb..me (0 = the top one; mb > me wraps round), a field cut out, and one put into d */
+static inline __attribute__((always_inline)) uint32_t nl_bits(unsigned mb, unsigned me) {
+    const uint32_t x = 0xFFFFFFFFu >> mb, y = 0xFFFFFFFFu << (31 - me);
+    return mb <= me ? x & y : x | y;
+}
+static inline __attribute__((always_inline)) uint32_t nl_ins(uint32_t d, uint32_t s, unsigned sh, unsigned mb, unsigned me) {
+    const uint32_t m = nl_bits(mb, me);
+    return (rotl32(s, sh) & m) | (d & ~m);
+}
+static inline __attribute__((always_inline)) uint32_t nl_clz(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
+
+/* the state block's address, if it can be read and the whole block is memory */
+#define NL_GX_BYTES 0x600u
+static inline __attribute__((always_inline)) int nl_gx_state(const Cpu* c, uint8_t* B, int32_t k, uint32_t* gx) {
+    const uint32_t at = c->r[2] + (uint32_t)k;
+    if (!nl_range_ok(at, 4)) return 0;
+    *gx = nl_rd32(B, at);
+    return nl_range_ok(*gx, NL_GX_BYTES);
+}
+#define NL_GX(k) uint8_t* const B = GUEST_BASE; uint32_t gx; if (!nl_gx_state(c, B, (k), &gx)) return 0
+/* a register went to the chip: the next draw needs the flush primitive */
+#define NL_GX_SENT() nl_wr16(B, gx + 2, 0)
+
+/* ---- gx_set_dirty_state: __GXSetDirtyState, everything a draw must send first ---- */
+/* one coordinate's size and wrap bits from a map's (BP 0x30 / 0x31 pairs). `map` may be any value the state holds: its
+ * two loads keep the translation's checked form. */
+static inline void nl_gx_su_ts(uint8_t* B, uint32_t gx, uint32_t map, uint32_t coord) {
+    const uint32_t t = gx + 4 * coord, m = gx + 4 * map;
+    const uint32_t size = rd32(m + 0x564);
+    uint32_t s = nl_ins(nl_rd32(B, t + 0x108), size & 0x3FF, 0, 16, 31);
+    nl_wr32(B, t + 0x108, s);
+    uint32_t v = nl_ins(nl_rd32(B, t + 0x128), (size >> 10) & 0x3FF, 0, 16, 31);
+    nl_wr32(B, t + 0x128, v);
+    const uint32_t wrap = rd32(m + 0x584);
+    s = nl_ins(s, (wrap & 3) == 1, 16, 15, 15);
+    nl_wr32(B, t + 0x108, s);
+    v = nl_ins(v, ((wrap >> 2) & 3) == 1, 16, 15, 15);
+    nl_wr32(B, t + 0x128, v);
+    nl_gx_bp(s);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+}
+static inline void nl_gx_su_tex_regs(uint8_t* B, uint32_t gx) {
+    if (nl_rd32(B, gx + 0x5E4) == 0xFF) return;
+    const uint32_t counts = nl_rd32(B, gx + 0x254);
+    const uint32_t stages = ((counts >> 10) & 15) + 1, indirect = (counts >> 16) & 7;
+    uint32_t map = 0, coord = 0;
+    for (uint32_t i = 0; i < indirect; i++) {
+        if (i < 4) {  /* past the fourth the library's switch has no case: the last pair again */
+            const uint32_t order = nl_rd32(B, gx + 0x170) >> (6 * i);
+            map = order & 7;
+            coord = (order >> 3) & 7;
+        }
+        if (!(nl_rd32(B, gx + 0x5E4) & (1u << coord))) nl_gx_su_ts(B, gx, map, coord);
+    }
+    for (uint32_t i = 0; i < stages; i++) {
+        map = nl_rd32(B, gx + 0x5A4 + 4 * i) & ~0x100u;
+        const uint32_t order = nl_rd32(B, gx + 0x150 + 4 * (i >> 1));
+        coord = (i & 1 ? order >> 15 : order >> 3) & 7;
+        if (map != 0xFF && !(nl_rd32(B, gx + 0x5E4) & (1u << coord)) && (nl_rd32(B, gx + 0x5E8) & (1u << i)))
+            nl_gx_su_ts(B, gx, map, coord);
+    }
+}
+static inline int nl_gx_set_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32_t t_nrm, int32_t t_tex, int32_t k_half, int32_t k_zofs) {
+    NL_GX(k);
+    const uint32_t r2 = c->r[2], r13 = c->r[13];
+    if (!nl_range_ok(r13 + (uint32_t)t_comp, 4) || !nl_range_ok(r13 + (uint32_t)t_nrm, 4) || !nl_range_ok(r13 + (uint32_t)t_tex, 4) ||
+        !nl_range_ok(r2 + (uint32_t)k_half, 4) || !nl_range_ok(r2 + (uint32_t)k_zofs, 4) || !nl_gqr0_floats(c)) return 0;
+    const uint32_t dirty = nl_rd32(B, gx + 0x5FC);
+    nl_wr32(B, c->r[R1] + 4, c->lr);
+    if (dirty & 1) nl_gx_su_tex_regs(B, gx);
+    /* bit 2 (0x2): __GXUpdateBPMask, an empty function in this SDK build (the shape checks it) */
+    if (dirty & 4) {
+        nl_gx_bp(nl_rd32(B, gx + 0x254));
+        NL_GX_SENT();
+    }
+    if (dirty & 8) {  /* the vertex descriptor, and how many colours, normals and coordinates it has */
+        const uint32_t lo = nl_rd32(B, gx + 0x14), hi = nl_rd32(B, gx + 0x18);
+        nl_gx_cp(0x50, lo);
+        nl_gx_cp(0x60, hi);
+        const uint32_t normals = nl_rd8(B, gx + 0x525) ? 2 : nl_rd8(B, gx + 0x524) != 0;
+        const uint32_t colors = (33 - nl_clz((lo >> 13) & 15)) >> 1, coords = 33 - nl_clz(hi & 0xFFFF);
+        nl_gx_xf(0x1008, ((coords << 3) & ~15u) | colors | (normals << 2));
+        nl_wr16(B, gx + 2, 1);
+    }
+    if (dirty & 0x10) {  /* the vertex formats that changed */
+        uint32_t left = nl_rd8(B, gx + 0x5FB), i = 0;
+        do {
+            if (left & 1) {
+                nl_gx_cp(i | 0x70, nl_rd32(B, gx + 0x1C + 4 * i));
+                nl_gx_cp(i | 0x80, nl_rd32(B, gx + 0x3C + 4 * i));
+                nl_gx_cp(i | 0x90, nl_rd32(B, gx + 0x5C + 4 * i));
+            }
+            left >>= 1;
+            i++;
+        } while (left);
+        wii_pipe_put8(0);
+        nl_wr8(B, gx + 0x5FB, 0);
+    }
+    if ((dirty & 0x18) && nl_rd16(B, gx + 4)) {  /* the flush primitive's bytes a vertex */
+        const uint32_t lo = nl_rd32(B, gx + 0x14), hi = nl_rd32(B, gx + 0x18), fmt = nl_rd32(B, gx + 0x1C);
+        const uint32_t comp = r13 + (uint32_t)t_comp, nrm = r13 + (uint32_t)t_nrm, tex = r13 + (uint32_t)t_tex;
+        uint32_t n = (uint32_t)__builtin_popcount(lo & 0x1FF);
+        n += nl_rd8(B, comp + ((lo >> 9) & 3)) + nl_rd8(B, comp + ((lo >> 11) & 3)) * ((fmt >> 9) & 1 ? 3 : 1);
+        n += nl_rd8(B, nrm + ((lo >> 13) & 3)) + nl_rd8(B, nrm + ((lo >> 15) & 3));
+        for (unsigned s = 0; s < 16; s += 2) n += nl_rd8(B, tex + ((hi >> s) & 3));
+        nl_wr16(B, gx + 6, n);
+    }
+    if (dirty & 0xFFFFFF00u) {
+        for (uint32_t i = 0; i < 4; i++)  /* ambient and material colours */
+            if (dirty & (0x100u << i)) nl_gx_xf(0x100A + i, nl_rd32(B, gx + 0xA8 + 4 * i));
+        if (dirty & 0x01000000u) nl_gx_xf(0x1009, (nl_rd32(B, gx + 0x254) >> 4) & 7);
+        for (uint32_t n = (dirty >> 12) & 15, i = 0; n; n >>= 1, i++)
+            if (n & 1) nl_gx_xf(0x100E + i, nl_rd32(B, gx + 0xB8 + 4 * i));
+        if (dirty & 0x02000000u) nl_gx_xf(0x103F, nl_rd32(B, gx + 0x254) & 15);
+        for (uint32_t n = (dirty >> 16) & 0xFF, i = 0; n; n >>= 1, i++)
+            if (n & 1) {
+                nl_gx_xf(0x1040 + i, nl_rd32(B, gx + 0xC8 + 4 * i));
+                nl_gx_xf(0x1050 + i, nl_rd32(B, gx + 0xE8 + 4 * i));
+            }
+        if (dirty & 0x04000000u) {  /* matrix indices, to both units that keep them */
+            const uint32_t a = nl_rd32(B, gx + 0x80), b = nl_rd32(B, gx + 0x84);
+            nl_gx_cp(0x30, a);
+            nl_gx_xf(0x1018, a);
+            nl_wr16(B, gx + 2, 1);
+            nl_gx_cp(0x40, b);
+            nl_gx_xf(0x1019, b);
+        }
+        if (dirty & 0x10000000u) {  /* the viewport: left, top, width, height, near, far, and the depth scale / offset */
+            const double half = nl_ldf(B, r2 + (uint32_t)k_half), zofs = nl_ldf(B, gx + 0x55C), scale = nl_ldf(B, gx + 0x560);
+            const double h = nl_ldf(B, gx + 0x550), w = nl_ldf(B, gx + 0x54C), left = nl_ldf(B, gx + 0x544), top = nl_ldf(B, gx + 0x548);
+            const double minus_h = -h;
+            const double sx = to_single(w * half), hy = to_single(h * half), sy = to_single(minus_h * half);
+            const double zn = to_single(nl_ldf(B, gx + 0x554) * scale), zf = to_single(nl_ldf(B, gx + 0x558) * scale);
+            const double origin = nl_ldf(B, r2 + (uint32_t)k_zofs);
+            double y = to_single(top + hy), x = to_single(left + sx);
+            const double sz = to_single(zf - zn);
+            x = to_single(origin + x);
+            y = to_single(origin + y);
+            const double z = to_single(zf + zofs);
+            wii_pipe_put8(0x10);
+            wii_pipe_put32(0x0005101A);
+            wii_pipe_put32(f32_as_u32((float)sx));
+            wii_pipe_put32(f32_as_u32((float)sy));
+            wii_pipe_put32(f32_as_u32((float)sz));
+            wii_pipe_put32(f32_as_u32((float)x));
+            wii_pipe_put32(f32_as_u32((float)y));
+            wii_pipe_put32(f32_as_u32((float)z));
+        }
+        if (dirty & 0x08000000u) {  /* the projection: six floats as psq_st sends them, then its kind */
+            wii_pipe_put8(0x10);
+            wii_pipe_put32(0x00061020);
+            for (uint32_t i = 0; i < 24; i += 4) wii_pipe_put32(nl_flush_word(nl_rd32(B, gx + 0x52C + i)));
+            wii_pipe_put32(nl_rd32(B, gx + 0x528));
+        }
+        nl_wr16(B, gx + 2, 1);
+    }
+    nl_wr32(B, gx + 0x5FC, 0);
+    return 1;
+}
+
+/* ---- gx_begin: GXBegin(r3 primitive, r4 format, r5 vertices), nothing dirty ---- */
+static inline int nl_gx_begin(Cpu* c, int32_t k) {
+    NL_GX(k);
+    if (nl_rd32(B, gx + 0x5FC)) return 0;
+    const uint32_t op = c->r[4] | c->r[3];
+    if (!nl_rd32(B, gx)) {  /* a register was written since the last draw: the flush primitive, zeroes */
+        const uint32_t n = nl_rd16(B, gx + 4), size = nl_rd16(B, gx + 6), bytes = n * size;
+        if (bytes > 0x00FFFFFFu) return 0;
+        nl_wr32(B, c->r[R1] + 4, c->lr);
+        wii_pipe_put8(0x98);
+        wii_pipe_put16(n);
+        for (uint32_t i = (bytes + 3) >> 2; bytes && i; i--) wii_pipe_put32(0);
+        nl_wr16(B, gx + 2, 1);
+        c->r[4] = bytes ? 0 : size;
+    } else {
+        nl_wr32(B, c->r[R1] + 4, c->lr);
+    }
+    wii_pipe_put8(op);
+    wii_pipe_put16(c->r[5]);
+    c->r[3] = 0xCC010000u;
+    return 1;
+}
+
+/* ---- gx_load_tex_obj_preloaded(r3 object, r4 region, r5 map): a texture without a palette (object +0x1F bit 1) ----
+ * t0-t5: the r13 displacements of the six map -> BP register tables. ---- gx_load_tex_obj(r3 object, r4 map): the
+ * same with the region the library's own callback gives (region_cb: its address; it reads the object and the state). */
+static inline __attribute__((always_inline)) int nl_gx_tex_load(Cpu* c, uint8_t* B, uint32_t gx, uint32_t obj, uint32_t region, uint32_t map,
+                                 const int32_t* t) {
+    const uint32_t r13 = c->r[13];
+    for (int i = 0; i < 6; i++) if (!nl_range_ok(r13 + (uint32_t)t[i], 8)) return 0;
+#define NL_REG(i) (nl_rd8(B, r13 + (uint32_t)t[i] + map) << 24)
+    const uint32_t mode0 = nl_ins(nl_rd32(B, obj), NL_REG(0), 0, 0, 7), mode1 = nl_ins(nl_rd32(B, obj + 4), NL_REG(1), 0, 0, 7);
+    const uint32_t image0 = nl_ins(nl_rd32(B, obj + 8), NL_REG(2), 0, 0, 7), image3 = nl_ins(nl_rd32(B, obj + 12), NL_REG(5), 0, 0, 7);
+    const uint32_t image1 = nl_ins(nl_rd32(B, region), NL_REG(3), 0, 0, 7), image2 = nl_ins(nl_rd32(B, region + 4), NL_REG(4), 0, 0, 7);
+#undef NL_REG
+    nl_wr32(B, c->r[R1] + 4, c->lr);
+    nl_gx_bp(mode0);
+    nl_gx_bp(mode1);
+    nl_gx_bp(image0);
+    nl_gx_bp(image1);
+    nl_gx_bp(image2);
+    wii_pipe_put8(0x61);
+    nl_wr32(B, obj, mode0);
+    nl_wr32(B, obj + 4, mode1);
+    nl_wr32(B, obj + 8, image0);
+    nl_wr32(B, region, image1);
+    nl_wr32(B, region + 4, image2);
+    nl_wr32(B, obj + 12, image3);
+    wii_pipe_put32(image3);
+    const uint32_t size = nl_rd32(B, obj + 8), mode = nl_rd32(B, obj);  /* read again, as the game's code does */
+    nl_wr32(B, gx + 0x564 + 4 * map, size);
+    nl_wr32(B, gx + 0x584 + 4 * map, mode);
+    const uint32_t dirty = nl_rd32(B, gx + 0x5FC) | 1;
+    nl_wr32(B, gx + 0x5FC, dirty);
+    NL_GX_SENT();
+    c->r[3] = dirty;
+    c->r[4] = gx + 4 * map;
+    return 1;
+}
+static inline int nl_gx_load_tex_obj_preloaded(Cpu* c, int32_t k, int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4, int32_t t5) {
+    NL_GX(k);
+    const uint32_t obj = c->r[3], region = c->r[4], map = c->r[5];
+    if (map > 7 || !nl_range_ok(obj, 0x20) || !nl_range_ok(region, 8) || !(nl_rd8(B, obj + 0x1F) & 2)) return 0;
+    const int32_t t[6] = {t0, t1, t2, t3, t4, t5};
+    return nl_gx_tex_load(c, B, gx, obj, region, map, t);
+}
+static inline int nl_gx_load_tex_obj(Cpu* c, int32_t k, uint32_t region_cb, int32_t t0, int32_t t1, int32_t t2, int32_t t3, int32_t t4, int32_t t5) {
+    NL_GX(k);
+    const uint32_t obj = c->r[3], map = c->r[4];
+    if (map > 7 || nl_rd32(B, gx + 0x518) != region_cb || !nl_range_ok(obj, 0x20)) return 0;
+    const uint32_t flags = nl_rd8(B, obj + 0x1F), fmt = nl_rd32(B, obj + 0x14);
+    if (!(flags & 2)) return 0;
+    const uint32_t bank = fmt - 8 <= 2 ? 0x258 : fmt == 6 ? (flags & 1 ? 0x358 : 0x2D8) : (flags & 1 ? 0x2D8 : 0x258);
+    const int32_t t[6] = {t0, t1, t2, t3, t4, t5};
+    return nl_gx_tex_load(c, B, gx, obj, gx + bank + 16 * map, map, t);
+}
+
+/* ---- gx_load_pos_mtx_imm(r3 matrix, r4 slot), gx_load_tex_mtx_imm(r3 matrix, r4 slot, r5 kind): the words as
+ * psq_l / psq_st pass them through (every bit kept, denormals flushed) ---- */
+static inline int nl_gx_load_pos_mtx_imm(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t m = c->r[3];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(m, 48)) return 0;
+    wii_pipe_put8(0x10);
+    wii_pipe_put32((c->r[4] << 2) | 0x000B0000u);
+    for (uint32_t i = 0; i < 48; i += 4) wii_pipe_put32(nl_flush_word(nl_rd32(B, m + i)));
+    c->r[4] = 0xCC008000u;
+    c->f[1] = nl_ldf(B, m + 0x20); c->p[1] = nl_ldf(B, m + 0x24);
+    c->f[2] = nl_ldf(B, m + 0x18); c->p[2] = nl_ldf(B, m + 0x1C);
+    return 1;
+}
+static inline int nl_gx_load_tex_mtx_imm(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t m = c->r[3], slot = c->r[4], kind = c->r[5], bytes = kind ? 32 : 48;
+    if (!nl_gqr0_floats(c) || !nl_range_ok(m, bytes)) return 0;
+    const uint32_t at = slot < 0x40 ? slot << 2 : ((slot - 0x40) << 2) + 0x500;
+    wii_pipe_put8(0x10);
+    wii_pipe_put32(at | ((kind == 1 ? 7u : 11u) << 16));  /* the length says 12 for any kind but 1 */
+    for (uint32_t i = 0; i < bytes; i += 4) wii_pipe_put32(nl_flush_word(nl_rd32(B, m + i)));
+    c->r[4] = 0xCC008000u;
+    const uint32_t one = kind ? 0x10 : 0x20, two = kind ? 8 : 0x18;
+    c->f[1] = nl_ldf(B, m + one); c->p[1] = nl_ldf(B, m + one + 4);
+    c->f[2] = nl_ldf(B, m + two); c->p[2] = nl_ldf(B, m + two + 4);
+    return 1;
+}
+
+/* ---- gx_init_tex_obj(r3 object, r4 image, r5 width, r6 height, r7 format, r8 / r9 wraps, r10 mipmaps) ----
+ * self: the function's address, t_size: its switch's table (format -> the block size's case, as code addresses) ---- */
+static inline int nl_gx_init_tex_obj(Cpu* c, uint32_t self, uint32_t t_size, int32_t k_magic, int32_t k_scale) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t r2 = c->r[2], obj = c->r[3], image = c->r[4], w = c->r[5], h = c->r[6], fmt = c->r[7], mip = c->r[10];
+    if (!nl_range_ok(obj, 0x20) || !nl_range_ok(r2 + (uint32_t)k_magic, 8) || !nl_range_ok(r2 + (uint32_t)k_scale, 4) ||
+        !nl_range_ok(t_size, 60)) return 0;
+    uint32_t block, sx, sy;  /* the block kind and its log2 width and height */
+    switch ((fmt & 15) > 14 ? 0x1A8u : nl_rd32(B, t_size + 4 * (fmt & 15)) - self) {
+    case 0x144: block = 1; sx = 3; sy = 3; break;
+    case 0x158: block = 2; sx = 3; sy = 2; break;
+    case 0x16C: block = 2; sx = 2; sy = 2; break;
+    case 0x180: block = 3; sx = 2; sy = 2; break;
+    case 0x194: block = 0; sx = 3; sy = 3; break;
+    case 0x1A8: block = 2; sx = 2; sy = 2; break;
+    default: return 0;
+    }
+    nl_wr32(B, c->r[R1] + 4, c->lr);
+    memset(B + (obj & 0x3fffffffu), 0, 0x20);
+    uint32_t mode0 = nl_ins(nl_ins(0, c->r[8], 0, 30, 31), c->r[9], 2, 28, 29) | 0x10;
+    uint32_t flags = 2;
+    if (mip) {
+        flags = 3;
+        mode0 = nl_ins(mode0, fmt - 8 <= 2 ? 5 : 6, 5, 24, 26);
+        const uint32_t top = 31 - nl_clz(w > h ? w : h);
+        const double bias = u64_as_f64(nl_rd64(B, r2 + (uint32_t)k_magic));
+        const double levels = to_single(u64_as_f64(0x4330000000000000ull | top) - bias);
+        const uint32_t lod = (uint32_t)ppc_fctiwz(to_single(nl_ldf(B, r2 + (uint32_t)k_scale) * levels));
+        nl_wr32(B, obj + 4, nl_ins(0, lod, 8, 16, 23));
+        c->f[1] = levels; c->p[1] = levels;
+        c->f[2] = bias;
+    } else {
+        mode0 = nl_ins(mode0, 4, 5, 24, 26);
+    }
+    nl_wr32(B, obj, mode0);
+    nl_wr32(B, obj + 0x14, fmt);
+    nl_wr32(B, obj + 8, nl_ins(nl_ins(nl_ins(0, w - 1, 0, 22, 31), h - 1, 10, 12, 21), fmt, 20, 8, 11));
+    nl_wr32(B, obj + 12, nl_ins(0, image, 27, 8, 31));
+    nl_wr8(B, obj + 0x1E, block);
+    nl_wr8(B, obj + 0x1F, flags);
+    const uint32_t bw = (uint32_t)((int32_t)(w + (1u << sx) - 1) >> sx), bh = (uint32_t)((int32_t)(h + (1u << sy) - 1) >> sy);
+    nl_wr16(B, obj + 0x1C, (bw * bh) & 0x7FFF);
+    c->r[3] = h + (1u << sy);
+    c->r[4] = bw;
+    return 1;
+}
+
+/* ---- gx_init_tex_obj_lod(r3 object, r4 min filter, f1 / f2 LODs, f3 bias, r5 mag filter, r6 bias clamp, r7 edge LOD,
+ * r8 anisotropy) ---- */
+static inline int nl_gx_init_tex_obj_lod(Cpu* c, int32_t k_bmin, int32_t k_bmax, int32_t k_btop, int32_t k_bmul, int32_t k_zero,
+                                         int32_t k_lmax, int32_t k_lmul, int32_t t_filt) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t r2 = c->r[2], obj = c->r[3], filt = c->r[13] + (uint32_t)t_filt;
+    if (c->r[4] > 7 || !nl_range_ok(obj, 8) || !nl_range_ok(filt, 8) || !nl_range_ok(r2 + (uint32_t)k_bmin, 4) ||
+        !nl_range_ok(r2 + (uint32_t)k_bmax, 4) || !nl_range_ok(r2 + (uint32_t)k_btop, 4) || !nl_range_ok(r2 + (uint32_t)k_bmul, 4) ||
+        !nl_range_ok(r2 + (uint32_t)k_zero, 4) || !nl_range_ok(r2 + (uint32_t)k_lmax, 4) || !nl_range_ok(r2 + (uint32_t)k_lmul, 4)) return 0;
+#define NL_K(d) nl_ldf(B, r2 + (uint32_t)(d))
+    double bias = c->f[3];
+    if (bias < NL_K(k_bmin)) bias = NL_K(k_bmin);
+    else if (bias >= NL_K(k_bmax)) bias = NL_K(k_btop);
+    const uint32_t q = (uint32_t)ppc_fctiwz(to_single(NL_K(k_bmul) * bias));
+    uint32_t v = nl_ins(nl_ins(nl_rd32(B, obj), q, 9, 15, 22), c->r[5] == 1, 4, 27, 27);
+    nl_wr32(B, obj, v);
+    v = nl_ins(nl_ins(v, nl_rd8(B, filt + c->r[4]), 5, 24, 26), c->r[7] == 0, 8, 23, 23);
+    v = nl_ins(nl_ins(v & 0xFFF9FFFFu, c->r[8], 19, 11, 12), c->r[6], 21, 10, 10);
+    nl_wr32(B, obj, v);
+    const double zero = NL_K(k_zero), top = NL_K(k_lmax), mul = NL_K(k_lmul);
+    double lo = c->f[1], hi = c->f[2];
+    if (lo < zero) lo = zero; else if (lo > top) lo = top;
+    if (hi < zero) hi = zero; else if (hi > top) hi = top;
+#undef NL_K
+    lo = to_single(mul * lo);
+    const uint64_t lo_i = ppc_fctiwz(lo);
+    const uint32_t hi_i = (uint32_t)ppc_fctiwz(to_single(mul * hi));
+    nl_wr32(B, obj + 4, nl_ins(nl_ins(nl_rd32(B, obj + 4), (uint32_t)lo_i, 0, 24, 31), hi_i, 8, 16, 23));
+    c->r[4] = hi_i;
+    c->f[1] = u64_as_f64(lo_i); c->p[1] = lo;
+    c->f[2] = hi;
+    return 1;
+}
+
+/* ---- the switches: `self` is the function's address, `t_case` its table (guest memory: code addresses). An entry
+ * outside the cases the shape covers hands the call back. ---- */
+/* gx_set_vtx_desc(r3 attribute, r4 how) */
+static inline int nl_gx_set_vtx_desc(Cpu* c, int32_t k, uint32_t self, uint32_t t_case) {
+    NL_GX(k);
+    const uint32_t attr = c->r[3], how = c->r[4];
+    uint32_t r3 = attr;
+    if (attr <= 25) {
+        if (!nl_range_ok(t_case + 4 * attr, 4)) return 0;
+        uint32_t field = 0x14, sh, bits = 1;
+        switch (nl_rd32(B, t_case + 4 * attr) - self) {
+        case 0x020: sh = 0; break;  /* the nine matrix indices: one bit each */
+        case 0x034: sh = 1; break;
+        case 0x048: sh = 2; break;
+        case 0x05C: sh = 3; break;
+        case 0x070: sh = 4; break;
+        case 0x084: sh = 5; break;
+        case 0x098: sh = 6; break;
+        case 0x0AC: sh = 7; break;
+        case 0x0C0: sh = 8; break;
+        case 0x0D4: sh = 9; bits = 3; break;   /* position */
+        case 0x0E8: sh = 32; field = 0x524; break;  /* normal */
+        case 0x11C: sh = 32; field = 0x525; break;  /* normal, binormal, tangent */
+        case 0x150: sh = 13; bits = 3; break;  /* colours */
+        case 0x164: sh = 15; bits = 3; break;
+        case 0x178: field = 0x18; sh = 0; bits = 3; break;  /* coordinates 0-7 */
+        case 0x18C: field = 0x18; sh = 2; bits = 3; break;
+        case 0x1A0: field = 0x18; sh = 4; bits = 3; break;
+        case 0x1B4: field = 0x18; sh = 6; bits = 3; break;
+        case 0x1C8: field = 0x18; sh = 8; bits = 3; break;
+        case 0x1DC: field = 0x18; sh = 10; bits = 3; break;
+        case 0x1F0: field = 0x18; sh = 12; bits = 3; break;
+        case 0x204: field = 0x18; sh = 14; bits = 3; break;
+        case 0x214: goto common;
+        default: return 0;
+        }
+        r3 = gx;
+        if (sh < 32) {
+            const uint32_t m = bits << sh;
+            nl_wr32(B, gx + field, ((how << sh) & m) | (nl_rd32(B, gx + field) & ~m));
+        } else if (how) {  /* one kind of normal turns the other off */
+            nl_wr8(B, gx + field, 1);
+            nl_wr8(B, gx + (field ^ 1), 0);
+            nl_wr32(B, gx + 0x520, how);
+            r3 = 1;
+        } else {
+            nl_wr8(B, gx + field, 0);
+        }
+    }
+common:;
+    uint32_t lo = nl_rd32(B, gx + 0x14);
+    if (nl_rd8(B, gx + 0x524) || nl_rd8(B, gx + 0x525)) {
+        lo = nl_ins(lo, nl_rd32(B, gx + 0x520), 11, 19, 20);
+        r3 = lo;
+    } else {
+        lo &= ~0x1800u;
+    }
+    nl_wr32(B, gx + 0x14, lo);
+    nl_wr32(B, gx + 0x5FC, nl_rd32(B, gx + 0x5FC) | 8);
+    c->r[3] = r3;
+    c->r[4] = gx;
+    return 1;
+}
+/* gx_set_vtx_attr_fmt(r3 format, r4 attribute, r5 count, r6 type, r7 fraction) */
+static inline int nl_gx_set_vtx_attr_fmt(Cpu* c, int32_t k, uint32_t self, uint32_t t_case) {
+    NL_GX(k);
+    const uint32_t fmt = c->r[3], which = c->r[4] - 9, cnt = c->r[5], type = c->r[6], frac = c->r[7];
+    if (fmt > 7) return 0;
+    if (which <= 16) {
+        if (!nl_range_ok(t_case + 4 * which, 4)) return 0;
+        const uint32_t a = gx + 0x1C + 4 * fmt, b = a + 0x20, d = b + 0x20;
+#define NL_PUT(at, e) do { uint32_t v = nl_rd32(B, (at)); v = (e); nl_wr32(B, (at), v); } while (0)
+        switch (nl_rd32(B, t_case + 4 * which) - self) {
+        case 0x030: NL_PUT(a, nl_ins(nl_ins(nl_ins(v, cnt, 0, 31, 31), type, 1, 28, 30), frac, 4, 23, 27)); break;
+        case 0x048:  /* normals: count 2 is "NBT with an index each" */
+            NL_PUT(a, nl_ins(v, type, 10, 19, 21));
+            NL_PUT(a, cnt == 2 ? v | 0x80000200u : nl_ins(v, cnt, 9, 22, 22) & 0x7FFFFFFFu);
+            break;
+        case 0x084: NL_PUT(a, nl_ins(nl_ins(v, cnt, 13, 18, 18), type, 14, 15, 17)); break;
+        case 0x098: NL_PUT(a, nl_ins(nl_ins(v, cnt, 17, 14, 14), type, 18, 11, 13)); break;
+        case 0x0AC: NL_PUT(a, nl_ins(nl_ins(nl_ins(v, cnt, 21, 10, 10), type, 22, 7, 9), frac, 25, 2, 6)); break;
+        case 0x0C4: NL_PUT(b, nl_ins(nl_ins(nl_ins(v, cnt, 0, 31, 31), type, 1, 28, 30), frac, 4, 23, 27)); break;
+        case 0x0DC: NL_PUT(b, nl_ins(nl_ins(nl_ins(v, cnt, 9, 22, 22), type, 10, 19, 21), frac, 13, 14, 18)); break;
+        case 0x0F4: NL_PUT(b, nl_ins(nl_ins(nl_ins(v, cnt, 18, 13, 13), type, 19, 10, 12), frac, 22, 5, 9)); break;
+        case 0x10C:
+            NL_PUT(b, nl_ins(nl_ins(v, cnt, 27, 4, 4), type, 28, 1, 3));
+            NL_PUT(d, nl_ins(v, frac, 0, 27, 31));
+            break;
+        case 0x12C: NL_PUT(d, nl_ins(nl_ins(nl_ins(v, cnt, 5, 26, 26), type, 6, 23, 25), frac, 9, 18, 22)); break;
+        case 0x144: NL_PUT(d, nl_ins(nl_ins(nl_ins(v, cnt, 14, 17, 17), type, 15, 14, 16), frac, 18, 9, 13)); break;
+        case 0x15C: NL_PUT(d, nl_ins(nl_ins(nl_ins(v, cnt, 23, 8, 8), type, 24, 5, 7), frac, 27, 0, 4)); break;
+        case 0x170: break;
+        default: return 0;
+        }
+#undef NL_PUT
+    }
+    const uint32_t dirty = nl_rd32(B, gx + 0x5FC), formats = nl_rd8(B, gx + 0x5FB);
+    nl_wr32(B, gx + 0x5FC, dirty | 0x10);
+    nl_wr8(B, gx + 0x5FB, formats | (1u << fmt));
+    c->r[3] = formats;
+    c->r[4] = dirty;
+    return 1;
+}
+/* gx_set_tex_coord_gen(r3 coordinate, r4 function, r5 source, r6 matrix, r7 normalise, r8 second matrix) */
+static inline int nl_gx_set_tex_coord_gen(Cpu* c, int32_t k, uint32_t self, uint32_t t_case) {
+    NL_GX(k);
+    const uint32_t coord = c->r[3], func = c->r[4], src = c->r[5], mtx = c->r[6];
+    if (coord > 7) return 0;
+    uint32_t row = 5, form = 0;
+    if (src <= 20) {
+        if (!nl_range_ok(t_case + 4 * src, 4)) return 0;
+        switch (nl_rd32(B, t_case + 4 * src) - self) {
+        case 0x02C: row = 0; form = 1; break;
+        case 0x038: row = 1; form = 1; break;
+        case 0x044: row = 3; form = 1; break;
+        case 0x050: row = 4; form = 1; break;
+        case 0x05C: case 0x064: row = 2; break;
+        case 0x06C: row = 5; break;
+        case 0x074: row = 6; break;
+        case 0x07C: row = 7; break;
+        case 0x084: row = 8; break;
+        case 0x08C: row = 9; break;
+        case 0x094: row = 10; break;
+        case 0x09C: row = 11; break;
+        case 0x0A4: row = 12; break;
+        case 0x0A8: break;
+        default: return 0;
+        }
+    }
+    uint32_t gen = 0;
+    if (func - 2 <= 7) gen = nl_ins(nl_ins((form << 2) | 0x10 | (row << 7), src - 12, 12, 17, 19), func - 2, 15, 14, 16);
+    else if (func == 1) gen = (form << 2) | (row << 7);
+    else if (func == 0) gen = 2 | (form << 2) | (row << 7);
+    else if (func == 10) gen = (form << 2) | (src == 19 ? 0x20 : 0x30) | (2 << 7);
+    nl_wr32(B, gx + 0xC8 + 4 * coord, gen);
+    const uint32_t dirty = nl_rd32(B, gx + 0x5FC) | (0x10000u << coord);
+    nl_wr32(B, gx + 0x5FC, dirty);
+    const uint32_t post = nl_ins(nl_ins(0, c->r[8] - 0x40, 0, 26, 31), c->r[7], 8, 23, 23);
+    nl_wr32(B, gx + 0xE8 + 4 * coord, post);
+    const uint32_t at = gx + (coord < 4 ? 0x80 : 0x84), sh = coord < 4 ? 6 * coord + 6 : 6 * (coord - 4), m = 0x3Fu << sh;
+    nl_wr32(B, at, ((mtx << sh) & m) | (nl_rd32(B, at) & ~m));
+    nl_wr32(B, gx + 0x5FC, dirty | 0x04000000u);
+    c->r[4] = post;
+    return 1;
+}
+
+/* ---- the TEV stage packers: one register of the state block changed and sent ---- */
+/* gx_set_tev_order(r3 stage, r4 coordinate, r5 map, r6 colour); t_chan: colour -> its code */
+static inline int nl_gx_set_tev_order(Cpu* c, int32_t k, uint32_t t_chan) {
+    NL_GX(k);
+    const uint32_t stage = c->r[3], map = c->r[5];
+    uint32_t coord = c->r[4];
+    if (stage > 15) return 0;
+    const uint32_t at = gx + 0x150 + 4 * (stage >> 1), m = map & ~0x100u, m3 = m >= 8 ? 0 : m, bit = 1u << stage;
+    const uint32_t chan = c->r[6];
+    if (chan != 0xFF && !nl_range_ok(t_chan + 4 * chan, 4)) return 0;
+    const uint32_t color = chan == 0xFF ? 7 : nl_rd32(B, t_chan + 4 * chan), on = map != 0xFF && !(map & 0x100);
+    nl_wr32(B, gx + 0x5A4 + 4 * stage, map);
+    const uint32_t scaled = nl_rd32(B, gx + 0x5E8);
+    if ((int32_t)coord >= 8) {
+        nl_wr32(B, gx + 0x5E8, scaled & ~bit);
+        coord = 0;
+    } else {
+        nl_wr32(B, gx + 0x5E8, scaled | bit);
+    }
+    uint32_t v = nl_rd32(B, at);
+    if (stage & 1) v = nl_ins(nl_ins(nl_ins(nl_ins(v, m3, 12, 17, 19), coord, 15, 14, 16), color, 19, 10, 12), on, 18, 13, 13);
+    else v = nl_ins(nl_ins(nl_ins(nl_ins(v, m3, 0, 29, 31), coord, 3, 26, 28), color, 7, 22, 24), on, 6, 25, 25);
+    nl_wr32(B, at, v);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+    nl_wr32(B, gx + 0x5FC, nl_rd32(B, gx + 0x5FC) | 1);
+    c->r[3] = v;
+    c->r[4] = 0xCC010000u;
+    return 1;
+}
+/* gx_set_tev_color_s10(r3 register, r4 four signed 10-bit values): the second word three times, as the library does */
+static inline int nl_gx_set_tev_color_s10(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t reg = c->r[3] << 1, at = c->r[4];
+    if (!nl_range_ok(at, 8)) return 0;
+    const uint32_t rg = nl_rd32(B, at), ba = nl_rd32(B, at + 4);
+    const uint32_t ra = nl_ins(nl_ins((reg + 0xE0) << 24, rg, 16, 21, 31), ba, 12, 9, 19);
+    const uint32_t bg = nl_ins(nl_ins((reg + 0xE1) << 24, ba, 16, 21, 31), rg, 12, 9, 19);
+    nl_gx_bp(ra);
+    nl_gx_bp(bg);
+    nl_gx_bp(bg);
+    nl_gx_bp(bg);
+    NL_GX_SENT();
+    c->r[3] = gx;
+    c->r[4] = 0x61;
+    return 1;
+}
+/* gx_set_tev_color / gx_set_tev_kcolor (r3 register, r4 RGBA8) */
+static inline __attribute__((always_inline)) int nl_gx_tev_rgba(Cpu* c, int32_t k, int konst) {
+    NL_GX(k);
+    const uint32_t reg = c->r[3] << 1, at = c->r[4];
+    if (!nl_range_ok(at, 4)) return 0;
+    const uint32_t rgba = nl_rd32(B, at);
+    uint32_t ra = nl_ins(nl_ins((reg + 0xE0) << 24, rgba, 8, 24, 31), rgba, 12, 12, 19);
+    uint32_t bg = nl_ins(nl_ins((reg + 0xE1) << 24, rgba, 24, 24, 31), rgba, 28, 12, 19);
+    if (konst) { ra = nl_ins(ra, 8, 20, 8, 11); bg = nl_ins(bg, 8, 20, 8, 11); }
+    nl_gx_bp(ra);
+    nl_gx_bp(bg);
+    if (!konst) { nl_gx_bp(bg); nl_gx_bp(bg); }
+    NL_GX_SENT();
+    c->r[3] = gx;
+    c->r[4] = 0xCC010000u;
+    return 1;
+}
+static inline int nl_gx_set_tev_color(Cpu* c, int32_t k) { return nl_gx_tev_rgba(c, k, 0); }
+static inline int nl_gx_set_tev_kcolor(Cpu* c, int32_t k) { return nl_gx_tev_rgba(c, k, 1); }
+/* gx_set_tev_indirect(r3 stage, r4 indirect stage, r5 format, r6 bias, r7 matrix, r8 / r9 wraps, r10 add, and on the
+ * stack the LOD flag (a byte) and the alpha), gx_set_tev_direct(r3 stage): all of them 0 */
+static inline int nl_gx_set_tev_indirect(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t sp = c->r[R1], id = c->r[3] + 0x10;
+    uint32_t v = nl_ins(nl_ins(nl_ins(0, c->r[4], 0, 30, 31), c->r[5], 2, 28, 29), c->r[6], 4, 25, 27);
+    v = nl_ins(nl_ins(v, nl_rd32(B, sp + 12), 7, 23, 24), c->r[7], 9, 19, 22);
+    v = nl_ins(nl_ins(v, c->r[8], 13, 16, 18), c->r[9], 16, 13, 15);
+    v = nl_ins(nl_ins(nl_ins(v, nl_rd8(B, sp + 11), 19, 12, 12), c->r[10], 20, 11, 11), id, 24, 0, 7);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+    c->r[3] = gx;
+    c->r[4] = id;
+    return 1;
+}
+static inline int nl_gx_set_tev_direct(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t id = c->r[3] + 0x10;
+    nl_wr32(B, c->r[R1] + 4, c->lr);
+    nl_gx_bp(id << 24);
+    NL_GX_SENT();
+    c->r[3] = gx;
+    c->r[4] = id;
+    return 1;
+}
+/* gx_set_tev_swap_mode_table(r3 table, r4-r7 the four channels) */
+static inline int nl_gx_set_tev_swap_mode_table(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t table = c->r[3], at = gx + 0x200 + 8 * table;
+    if (table > 3) return 0;
+    const uint32_t rg = nl_ins(nl_ins(nl_rd32(B, at), c->r[4], 0, 30, 31), c->r[5], 2, 28, 29);
+    nl_wr32(B, at, rg);
+    nl_gx_bp(rg);
+    const uint32_t ba = nl_ins(nl_ins(nl_rd32(B, at + 4), c->r[6], 0, 30, 31), c->r[7], 2, 28, 29);
+    nl_wr32(B, at + 4, ba);
+    nl_gx_bp(ba);
+    NL_GX_SENT();
+    c->r[3] = ba;
+    c->r[4] = 8 * table + 4;
+    return 1;
+}
+/* gx_set_tev_color_in / _alpha_in (r3 stage, r4-r7 the inputs) */
+static inline int nl_gx_set_tev_color_in(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t at = gx + 0x180 + 4 * c->r[3];
+    if (c->r[3] > 15) return 0;
+    const uint32_t v = nl_ins(nl_ins(nl_ins(nl_ins(nl_rd32(B, at), c->r[4], 12, 16, 19), c->r[5], 8, 20, 23), c->r[6], 4, 24, 27),
+                              c->r[7], 0, 28, 31);
+    nl_gx_bp(v);
+    nl_wr32(B, at, v);
+    NL_GX_SENT();
+    c->r[3] = 0xCC010000u;
+    return 1;
+}
+static inline int nl_gx_set_tev_alpha_in(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t at = gx + 0x1C0 + 4 * c->r[3];
+    if (c->r[3] > 15) return 0;
+    const uint32_t v = nl_ins(nl_ins(nl_ins(nl_ins(nl_rd32(B, at), c->r[4], 13, 16, 18), c->r[5], 10, 19, 21), c->r[6], 7, 22, 24),
+                              c->r[7], 4, 25, 27);
+    nl_gx_bp(v);
+    nl_wr32(B, at, v);
+    NL_GX_SENT();
+    c->r[3] = 0xCC010000u;
+    return 1;
+}
+/* gx_set_tev_color_op / _alpha_op (r3 stage, r4 operation, r5 bias, r6 scale, r7 clamp, r8 output) */
+static inline __attribute__((always_inline)) int nl_gx_tev_op(Cpu* c, int32_t k, uint32_t first) {
+    NL_GX(k);
+    const uint32_t at = gx + first + 4 * c->r[3], op = c->r[4];
+    if (c->r[3] > 15) return 0;
+    uint32_t v = nl_ins(nl_rd32(B, at), op, 18, 13, 13);
+    if ((int32_t)op <= 1) v = nl_ins(nl_ins(v, c->r[6], 20, 10, 11), c->r[5], 16, 14, 15);
+    else v = nl_ins(v, op, 19, 10, 11) | 0x30000u;  /* the comparisons */
+    v = nl_ins(nl_ins(v, c->r[7], 19, 12, 12), c->r[8], 22, 8, 9);
+    nl_gx_bp(v);
+    nl_wr32(B, at, v);
+    NL_GX_SENT();
+    c->r[3] = 0xCC010000u;
+    return 1;
+}
+static inline int nl_gx_set_tev_color_op(Cpu* c, int32_t k) { return nl_gx_tev_op(c, k, 0x180); }
+static inline int nl_gx_set_tev_alpha_op(Cpu* c, int32_t k) { return nl_gx_tev_op(c, k, 0x1C0); }
+/* gx_set_tev_kcolor_sel / _kalpha_sel (r3 stage, r4 selection): two stages a register */
+static inline __attribute__((always_inline)) int nl_gx_tev_ksel(Cpu* c, int32_t k, unsigned odd, unsigned even) {
+    NL_GX(k);
+    const uint32_t stage = c->r[3], at = gx + 0x200 + 4 * (stage >> 1), sh = stage & 1 ? odd : even, m = 0x1Fu << sh;
+    if (stage > 15) return 0;
+    const uint32_t v = ((c->r[4] << sh) & m) | (nl_rd32(B, at) & ~m);
+    nl_wr32(B, at, v);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+    c->r[3] = v;
+    c->r[4] = 0xCC010000u;
+    return 1;
+}
+static inline int nl_gx_set_tev_kcolor_sel(Cpu* c, int32_t k) { return nl_gx_tev_ksel(c, k, 14, 4); }
+static inline int nl_gx_set_tev_kalpha_sel(Cpu* c, int32_t k) { return nl_gx_tev_ksel(c, k, 19, 9); }
+/* gx_set_tev_swap_mode(r3 stage, r4 raster table, r5 texture table) */
+static inline int nl_gx_set_tev_swap_mode(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t at = gx + 0x1C0 + 4 * c->r[3];
+    if (c->r[3] > 15) return 0;
+    const uint32_t v = nl_ins(nl_ins(nl_rd32(B, at), c->r[4], 0, 30, 31), c->r[5], 2, 28, 29);
+    nl_wr32(B, at, v);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+    c->r[3] = v;
+    return 1;
+}
+/* gx_set_alpha_compare(r3, r4 first test, r5 how they join, r6, r7 second test) */
+static inline int nl_gx_set_alpha_compare(Cpu* c, int32_t k) {
+    NL_GX(k);
+    uint32_t v = nl_ins(nl_ins(0xF3000000u, c->r[4], 0, 24, 31), c->r[7], 8, 16, 23);
+    v = nl_ins(nl_ins(nl_ins(v, c->r[3], 16, 13, 15), c->r[6], 19, 10, 12), c->r[5], 22, 8, 9);
+    nl_gx_bp(v);
+    NL_GX_SENT();
+    c->r[4] = gx;
+    return 1;
+}
+/* gx_set_blend_mode(r3 kind, r4 source, r5 destination, r6 logic operation) */
+static inline int nl_gx_set_blend_mode(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t kind = c->r[3];
+    uint32_t v = nl_ins(nl_ins(nl_ins(nl_rd32(B, gx + 0x220), kind == 3, 11, 20, 20), kind, 0, 31, 31), kind == 2, 1, 30, 30);
+    v = nl_ins(nl_ins(nl_ins(v, c->r[6], 12, 16, 19), c->r[4], 8, 21, 23), c->r[5], 5, 24, 26);
+    nl_gx_bp(v);
+    nl_wr32(B, gx + 0x220, v);
+    NL_GX_SENT();
+    return 1;
+}
+/* gx_set_chan_ctrl(r3 channel, r4 lit, r5 / r6 ambient and material sources, r7 lights, r8 diffuse, r9 attenuation) */
+static inline int nl_gx_set_chan_ctrl(Cpu* c, int32_t k) {
+    NL_GX(k);
+    const uint32_t chan = c->r[3], lights = c->r[7], atten = c->r[9], ch = chan & 3;
+    uint32_t v = nl_ins(nl_ins(nl_ins(0, c->r[4], 1, 30, 30), c->r[6], 0, 31, 31), c->r[5], 6, 25, 25);
+    v = nl_ins(nl_ins(v, atten ? c->r[8] : 0, 7, 23, 24), atten != 2, 9, 22, 22);
+    v = nl_ins(nl_ins(nl_ins(v, atten != 0, 10, 21, 21), lights, 2, 26, 29), lights, 7, 17, 20);
+    nl_wr32(B, gx + 0xB8 + 4 * ch, v);
+    uint32_t dirty = nl_rd32(B, gx + 0x5FC);
+    c->r[4] = dirty;
+    dirty |= 0x1000u << ch;
+    if (chan == 4 || chan == 5) {  /* colour and alpha together */
+        nl_wr32(B, gx + 0xC0 + 4 * (chan - 4), v);
+        dirty |= chan == 4 ? 0x5000 : 0xA000;
+    }
+    nl_wr32(B, gx + 0x5FC, dirty);
+    return 1;
+}
+/* gx_set_array(r3 attribute, r4 address, r5 stride): NBT's array is the normals' */
+static inline int nl_gx_set_array(Cpu* c) {
+    const uint32_t array = (c->r[3] == 25 ? 10 : c->r[3]) - 9, at = c->r[4] & 0x3FFFFFFFu;
+    nl_gx_cp(array | 0xA0, at);
+    nl_gx_cp(array | 0xB0, c->r[5]);
+    c->r[3] = at;
+    return 1;
+}
+/* gx_clear_vtx_desc() */
+static inline int nl_gx_clear_vtx_desc(Cpu* c, int32_t k) {
+    NL_GX(k);
+    nl_wr32(B, gx + 0x14, 0x200);
+    nl_wr32(B, gx + 0x18, 0);
+    nl_wr8(B, gx + 0x524, 0);
+    nl_wr8(B, gx + 0x525, 0);
+    nl_wr32(B, gx + 0x5FC, nl_rd32(B, gx + 0x5FC) | 8);
+    c->r[3] = 0x200;
+    c->r[4] = 0;
+    return 1;
+}

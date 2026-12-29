@@ -13,10 +13,21 @@ tool, so the two read alike. Used by translate/swhd_wii.py through SWHD's native
   `lis rX` and of an addi / ori / load / store based on such an rX or on r2 / r13 (small data), as signatures.py does for
   the system functions. Everything else (registers, structure offsets, branches inside the function) must be equal;
 - `variants`: more (words, crc) pairs, the same behaviour in other SDK builds;
-- `calls`: {word index of a bl: row name}: that callee must have the named row's shape too;
-- `params`: {name: ("sda", i)} the signed displacement of word i, {name: ("abs", i, j)} the address built by the lis at
-  word i and the addi at word j: read back from the game's words when the C is written and handed to the body (the
-  constants the game's code reads stay where they are, in the game's memory);
+- `calls`: {word index of a b / bl: row or part name}: that callee must have the named shape too (PARTS: functions a
+  body stands in for without being rows themselves);
+- `span`: (words, crc) of the code from the entry on, past the entry's own function: SWHD cuts a function at a jump
+  table's cases and at a loop entered from outside its first block, and a row that does the whole of it must know the
+  whole of it. The word indices of `calls` and `params` count through the span;
+- `params`: read back from the game's words when the C is written and handed to the body (the constants the game's code
+  reads stay where they are, in the game's memory). {name: spec}, spec one of
+  ("sda", i, ...) the signed displacement of word i (several words: they must agree),
+  ("abs", i, j, ...) the address built by the lis at word i and the addi at word j (several pairs: they must agree),
+  ("state",) the r2 displacement every lwz from r2 in the row and its callees has (the GX library's state pointer:
+  one displacement, or the row is not placed),
+  ("self",) the function's own address, ("in", i, spec) spec in the callee reached from word i,
+  ("near", part) the one address within 128 KiB whose code is the part;
+- `batch`: rows of a named batch are off unless the title's profile (`batch gx1 on`) or
+  WII_RECOMP_NATIVELIB_BATCH turns the batch on; rows without one are on with `nativelib on`;
 - `body`: host C; `%(game)s` names the game's own code (kept as s_X_game), `%(name)s` a param.
 
 Bodies are the translation's arithmetic in the translation's order (bit-exact by construction; both builds compile with
@@ -27,7 +38,8 @@ game's function on random inputs.
 Words:
 - translation: the generic set is on for a title whose configs/<title>/native.txt says `nativelib on`, or with
   WII_RECOMP_NATIVELIB=1; WII_RECOMP_NATIVELIB=0 turns it off for any title; WII_RECOMP_NATIVELIB_OFF=row,row;
-- run time (runtime/wii_nativelib.c): WII_NATIVE=0 all rows off, WII_NATIVE_OFF=row,row, WII_NATIVE_<ROW>=0|1 one row,
+  WII_RECOMP_NATIVELIB_BATCH=gx1,gx2 (or `all`, `none`): the batches on, in place of the profile's `batch` lines;
+- run time (runtime/wii_nativelib.c): WII_NATIVE=0 all rows off, WII_NATIVE_OFF=row,batch,..., WII_NATIVE_<ROW>=0|1 one row,
   WII_NATIVE_COUNT=1 calls + fallbacks per row at the exit and every 262144 calls of a row ("[native] rows: ...").
 - per-title rows: configs/<title>/native.txt lines `ADDR row` (where the title expects a row; a row the scan does not
   place there is reported as MISSING, so a profile notices when its code is not the expected one).
@@ -45,13 +57,15 @@ MIN_WORDS = 12
 
 class Row:
     def __init__(self, name, words, crc, body=None, calls=None, cold=(), helper="", note="", params=None, variants=(),
-                 exact=True):
+                 exact=True, span=None, batch=None):
         self.name, self.words, self.crc, self.body = name, words, crc, body
         self.calls = calls or {}
         self.cold = tuple(cold)
         self.helper, self.note = helper, note
         self.params = params or {}
         self.variants = tuple(variants)  # ((words, crc), ...) other SDK builds of the same behaviour
+        self.span = span  # (words, crc) of the whole code the body stands for, when SWHD cuts it into several functions
+        self.batch = batch  # None: on with `nativelib on`; else only with the batch's word
         self.exact = exact  # False: not bit-exact against the translation: off unless named on (none so far)
 
     def shapes(self):
@@ -82,6 +96,120 @@ ROWS = [
     if (__builtin_expect(!nl_ps_mtx_copy(c), 0)) { NL_FALLBACK(%(id)s); %(game)s(c); return; }
 """, note="RVL SDK PSMTXCopy"),
 ]
+
+
+def _gx(batch, name, words, crc, args="", note="", params=None, **kw):
+    """a GX library row: body nl_<name>(c, state pointer's displacement, ...args)"""
+    params = dict({"k_gx": ("state",)}, **(params or {}))
+    return Row(name, words, crc, batch=batch, params=params, note=note, body="""\
+    if (__builtin_expect(!nl_%s(c, %%(k_gx)s%s), 0)) { NL_FALLBACK(%%(id)s); %%(game)s(c); return; }
+""" % (name, args), **kw)
+
+
+def _gx_plain(batch, name, words, crc, note=""):
+    """a GX library row whose code reads no library state: body nl_<name>(c)"""
+    return Row(name, words, crc, batch=batch, note=note, body="""\
+    if (__builtin_expect(!nl_%s(c), 0)) { NL_FALLBACK(%%(id)s); %%(game)s(c); return; }
+""" % name)
+
+
+# RVL SDK GX: the register packers, which keep the chip's registers in the library's state block and send them through
+# the write-gather pipe (0xCC008000). Every body makes the same stores to the state block and the same pipe writes in
+# the same order (wii_pipe_put8/16/32), with the guard before the first of them.
+_ID_TABLES = {"t%d" % i: ("sda", w) for i, w in enumerate((2, 3, 5, 7, 9, 10))}  # GXTexMapID -> the six BP registers
+ROWS += [
+    # -- batch gx1: per draw
+    _gx("gx1", "gx_set_dirty_state", 91, 0x6630C6D7, ", %(t_comp)s, %(t_nrm)s, %(t_tex)s, %(k_half)s, %(k_zofs)s",
+        span=(160, 0x476C0649), calls={9: "gx_set_su_tex_regs", 12: "gx_empty", 25: "gx_set_vcd", 28: "gx_set_vat",
+                              31: "gx_calc_vlim", 141: "gx_set_matrix_index", 143: "gx_set_matrix_index",
+                              146: "gx_set_viewport_regs", 149: "gx_set_projection_regs"},
+        params={"t_comp": ("in", 31, ("sda", 7)), "t_nrm": ("in", 31, ("sda", 38)), "t_tex": ("in", 31, ("sda", 44)),
+                "k_half": ("in", 146, ("sda", 2)), "k_zofs": ("in", 146, ("sda", 20))},
+        note="GX __GXSetDirtyState and what it calls"),
+    _gx("gx1", "gx_begin", 83, 0x9030E2B3, note="GXBegin with nothing dirty (else the game's, which calls the row above)"),
+    _gx("gx1", "gx_load_tex_obj", 21, 0x501DFB4A, ", %(region_cb)s, %(t0)s, %(t1)s, %(t2)s, %(t3)s, %(t4)s, %(t5)s",
+        calls={14: "gx_load_tex_obj_preloaded"},
+        params=dict({k: ("in", 14, v) for k, v in _ID_TABLES.items()}, region_cb=("near", "gx_default_tex_region")),
+        note="GXLoadTexObj with the library's own region callback"),
+    _gx("gx1", "gx_load_tex_obj_preloaded", 89, 0x895BFC0E, ", %(t0)s, %(t1)s, %(t2)s, %(t3)s, %(t4)s, %(t5)s",
+        params=_ID_TABLES, note="GXLoadTexObjPreLoaded, no palette"),
+    _gx_plain("gx1", "gx_load_pos_mtx_imm", 20, 0x098568CB, note="GXLoadPosMtxImm"),
+    _gx_plain("gx1", "gx_load_tex_mtx_imm", 45, 0xBC344924, note="GXLoadTexMtxImm"),
+    # -- batch gx2
+    Row("gx_init_tex_obj", 81, 0xD5753481, batch="gx2", span=(131, 0xDCCF61DC), calls={15: "msl_memset"}, params={
+        "t_size": ("abs", 75, 77), "k_magic": ("sda", 45), "k_scale": ("sda", 47), "self": ("self",)}, body="""\
+    if (__builtin_expect(!nl_gx_init_tex_obj(c, %(self)s, %(t_size)s, %(k_magic)s, %(k_scale)s), 0)) {
+        NL_FALLBACK(%(id)s); %(game)s(c); return;
+    }
+""", note="GXInitTexObj"),
+    Row("gx_init_tex_obj_lod", 65, 0x2AF6FFC5, batch="gx2", params={
+        "k_bmin": ("sda", 0), "k_bmax": ("sda", 6), "k_btop": ("sda", 10), "k_bmul": ("sda", 11),
+        "k_zero": ("sda", 14, 41), "k_lmax": ("sda", 36, 50), "k_lmul": ("sda", 40, 54), "t_filt": ("sda", 18)}, body="""\
+    if (__builtin_expect(!nl_gx_init_tex_obj_lod(c, %(k_bmin)s, %(k_bmax)s, %(k_btop)s, %(k_bmul)s, %(k_zero)s, %(k_lmax)s,
+                                                 %(k_lmul)s, %(t_filt)s), 0)) {
+        NL_FALLBACK(%(id)s); %(game)s(c); return;
+    }
+""", note="GXInitTexObjLOD"),
+    _gx("gx2", "gx_set_vtx_desc", 8, 0xA60B3497, ", %(self)s, %(t_case)s", span=(153, 0x0BB99E0B),
+        params={"self": ("self",), "t_case": ("abs", 2, 4)}, note="GXSetVtxDesc"),
+    _gx("gx2", "gx_set_tev_order", 87, 0xA68CB6B0, ", %(t_chan)s", params={"t_chan": ("abs", 38, 40, 61, 63)},
+        note="GXSetTevOrder"),
+    _gx("gx2", "gx_set_tev_color_s10", 25, 0x6933D534, note="GXSetTevColorS10"),
+    _gx("gx2", "gx_set_tev_indirect", 26, 0x99D0EF9C, note="GXSetTevIndirect"),
+    # -- batch gx3
+    _gx("gx3", "gx_set_tev_swap_mode_table", 31, 0x118B64B9, note="GXSetTevSwapModeTable"),
+    _gx("gx3", "gx_set_tev_kcolor", 23, 0x58A7A79A, note="GXSetTevKColor"),
+    _gx("gx3", "gx_set_tev_direct", 18, 0x581D4991, calls={13: "gx_set_tev_indirect"}, note="GXSetTevDirect"),
+    _gx("gx3", "gx_set_tev_color_in", 16, 0xFB7E39D0, note="GXSetTevColorIn"),
+    _gx("gx3", "gx_set_tev_color_op", 22, 0x3052A8BD, note="GXSetTevColorOp"),
+    _gx("gx3", "gx_set_alpha_compare", 14, 0x238E08FD, note="GXSetAlphaCompare"),
+    # -- batch gx4
+    _gx("gx4", "gx_set_tev_alpha_in", 16, 0x80DB6308, note="GXSetTevAlphaIn"),
+    _gx("gx4", "gx_set_tev_alpha_op", 22, 0x1A374E92, note="GXSetTevAlphaOp"),
+    _gx("gx4", "gx_set_tev_kcolor_sel", 20, 0x50EDD39F, note="GXSetTevKColorSel"),
+    _gx("gx4", "gx_set_vtx_attr_fmt", 12, 0x27396E16, ", %(self)s, %(t_case)s", span=(104, 0x9BEE8905),
+        params={"self": ("self",), "t_case": ("abs", 6, 8)}, note="GXSetVtxAttrFmt"),
+    _gx("gx4", "gx_set_tex_coord_gen", 11, 0xABCDDFBA, ", %(self)s, %(t_case)s", span=(145, 0xC62D95D5),
+        params={"self": ("self",), "t_case": ("abs", 5, 7)}, note="GXSetTexCoordGen2"),
+    _gx("gx4", "gx_set_chan_ctrl", 41, 0xF30D3329, note="GXSetChanCtrl"),
+    # -- batch gx5: the small ones
+    _gx("gx5", "gx_set_blend_mode", 20, 0x524C5BFB, note="GXSetBlendMode"),
+    _gx_plain("gx5", "gx_set_array", 16, 0x975C495D, note="GXSetArray"),
+    _gx("gx5", "gx_set_tev_swap_mode", 15, 0xB76EF5F8, note="GXSetTevSwapMode"),
+    _gx("gx5", "gx_set_tev_kalpha_sel", 20, 0x5FD98BAE, note="GXSetTevKAlphaSel"),
+    _gx("gx5", "gx_set_tev_color", 24, 0x18738A54, note="GXSetTevColor"),
+    _gx("gx5", "gx_clear_vtx_desc", 13, 0x605860B6, note="GXClearVtxDesc"),
+]
+# Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
+# too short for a shape.
+
+
+class Part:
+    def __init__(self, name, words, crc, calls=None, exact=None):
+        self.name, self.words, self.crc, self.calls, self.exact = name, words, crc, calls or {}, exact
+        self.span, self.params, self.variants = None, {}, ()
+
+    def shapes(self):
+        return ((self.words, self.crc),)
+
+
+PARTS = {p.name: p for p in [
+    Part("gx_empty", 1, 0x80D4CB5A, exact=0x80D4CB5A),  # __GXUpdateBPMask: blr in this SDK build
+    Part("gx_set_su_tex_regs", 89, 0x0A8BA463, calls={46: "gx_su_ts", 78: "gx_su_ts"}),
+    Part("gx_su_ts", 36, 0xCEBEAAD8),
+    Part("gx_set_vcd", 44, 0x5AB39B94),
+    Part("gx_set_vat", 32, 0x993CD6C8),
+    Part("gx_calc_vlim", 75, 0x6E51AED2),
+    Part("gx_set_matrix_index", 34, 0xEDE363BC),
+    Part("gx_set_viewport_regs", 36, 0x612E45EC),
+    Part("gx_set_projection_regs", 17, 0x749D0F40),
+    Part("gx_default_tex_region", 57, 0x443303BE, calls={8: "gx_tex_obj_fmt", 11: "gx_tex_obj_mipmap"}),
+    Part("gx_tex_obj_fmt", 2, 0xB8B729CF, exact=0xB8B729CF),
+    Part("gx_tex_obj_mipmap", 3, 0x5C9019B3, exact=0x5C9019B3),
+    Part("msl_memset", 12, 0x7D2AFF0C, calls={5: "msl_fill_mem"}),
+    Part("msl_fill_mem", 45, 0x69E90371),
+]}
+BATCHES = tuple(sorted({r.batch for r in ROWS if r.batch}))
 BY_NAME = {r.name: r for r in ROWS}
 ROW_ID = {r.name: i for i, r in enumerate(ROWS)}
 # Rows shorter than MIN_WORDS are matched on their exact words too (EXACT_WORDS[name] = CRC of the raw words).
@@ -108,10 +236,17 @@ def _branch_target(addr, w):
 RA_DEST = set(range(20, 32))  # rlwimi .. andis., and opcode 31's logical forms: the result goes to the rA field
 
 
+def _hardware_hi(w):
+    """a lis of a hardware register's high half (0xCC00 / 0xCC01 / 0xCD00 ...): the same address in every title, so the
+    shape keeps it (a store to another register is not the same code)"""
+    return (w >> 8) & 0xFF in (0xCC, 0xCD)
+
+
 def normalise(words, start=0):
     """the words as the shape sees them (see the module text); start = the function's address (for b / bl targets).
     A lis's low half is blanked only when the register is then used as an address (addi / ori / load / store based on
-    it) before anything else writes it; a lis that loads a plain constant keeps it. r0 is never an address base."""
+    it) before anything else writes it; a lis that loads a plain constant keeps it, and so does one of a hardware
+    register's address (with the displacements based on it). r0 is never an address base."""
     out, lis, blank = [], {}, set()  # lis: register -> index of the lis word that set it
     end = start + 4 * len(words)
     for k, w in enumerate(words):
@@ -127,6 +262,11 @@ def normalise(words, start=0):
             writes = set()
             if d:
                 keep = (d, k)
+        elif op != BRANCH and a in lis and _hardware_hi(words[lis[a]]) and (op == ADDI or op in LOADS_AND_STORES):
+            if op == ADDI:
+                keep = (d, lis[a])
+        elif op == ORI and d in lis and _hardware_hi(words[lis[d]]):
+            writes, keep = {a}, (a, lis[d])
         elif op == ORI and d in lis:  # ori rA, rS, lo: rS is the d field here
             blank.add(lis[d])
             w &= 0xFFFF0000
@@ -166,18 +306,69 @@ def _s16(v):
     return v - 0x10000 if v & 0x8000 else v
 
 
-def param_values(row, words):
-    out = {}
-    for name, p in row.params.items():
-        if p[0] == "sda":
-            out[name] = "%d" % _s16(words[p[1]])
-        elif p[0] == "abs":
-            hi, lo = words[p[1]], words[p[2]]
-            lo_v = (lo & 0xFFFF) if lo >> 26 == ORI else _s16(lo)
-            out[name] = "0x%08Xu" % ((((hi & 0xFFFF) << 16) + lo_v) & 0xFFFFFFFF)
-        else:
-            raise ValueError("%s: unknown param kind %r" % (row.name, p[0]))
+class NoParam(Exception):
+    """a param's words disagree or its part is not found: the row is not placed"""
+
+
+def _abs(words, i, j):
+    hi, lo = words[i], words[j]
+    lo_v = (lo & 0xFFFF) if lo >> 26 == ORI else _s16(lo)
+    return (((hi & 0xFFFF) << 16) + lo_v) & 0xFFFFFFFF
+
+
+def _one(values, what):
+    values = set(values)
+    if len(values) != 1:
+        raise NoParam("%s: %d values" % (what, len(values)))
+    return values.pop()
+
+
+def _callee(row, words, addr, words_at, i):
+    """(the shape named at word i, its address, its words)"""
+    sub = named(row.calls[i])
+    at = _branch_target(addr + 4 * i, words[i])
+    return sub, at, whole_words(sub, words_at, at)
+
+
+def _state_loads(row, words, addr, words_at):
+    """the displacement of every lwz from r2, in the row's code and in its callees'"""
+    out = [_s16(w) for w in words if w >> 26 == 32 and (w >> 16) & 31 == 2]
+    for i in row.calls:
+        sub, at, w = _callee(row, words, addr, words_at, i)
+        out += _state_loads(sub, w, at, words_at)
     return out
+
+
+def _near(part, words_at, addr, reach=0x20000):
+    sub, found = named(part), []
+    for a in range(max(addr - reach, 0), addr + reach, 4):
+        if words_at(a, sub.words) and matches(sub, words_at, a):
+            found.append(a)
+    return _one(found, "near %s" % part)
+
+
+def _param(row, p, words, addr, words_at):
+    if p[0] == "sda":
+        return "%d" % _one([_s16(words[i]) for i in p[1:]], "sda")
+    if p[0] == "abs":
+        return "0x%08Xu" % _one([_abs(words, p[k], p[k + 1]) for k in range(1, len(p), 2)], "abs")
+    if p[0] == "state":
+        return "%d" % _one(_state_loads(row, words, addr, words_at), "state")
+    if p[0] == "self":
+        return "0x%08Xu" % addr
+    if p[0] == "near":
+        return "0x%08Xu" % _near(p[1], words_at, addr)
+    if p[0] == "in":
+        sub, at, w = _callee(row, words, addr, words_at, p[1])
+        return _param(sub, p[2], w, at, words_at)
+    raise ValueError("%s: unknown param kind %r" % (row.name, p[0]))
+
+
+def param_values(row, words, addr=0, words_at=None):
+    """the row's params from its words (the span's, when it has one). Raises NoParam."""
+    if row.span:
+        words = whole_words(row, words_at, addr)
+    return {name: _param(row, p, words, addr, words_at) for name, p in row.params.items()}
 
 
 def configure(title_on, env=None):
@@ -185,27 +376,53 @@ def configure(title_on, env=None):
     global ENABLED
     env = os.environ if env is None else env
     on = {"1": True, "0": False}.get(env.get("WII_RECOMP_NATIVELIB", ""), bool(title_on))
+    batches = title_on if isinstance(title_on, frozenset) else frozenset()
+    if "WII_RECOMP_NATIVELIB_BATCH" in env:
+        batches = {x.strip() for x in env["WII_RECOMP_NATIVELIB_BATCH"].split(",") if x.strip()} - {"none"}
+        batches = set(BATCHES) if batches == {"all"} else batches
+        if batches - set(BATCHES):
+            raise ValueError("WII_RECOMP_NATIVELIB_BATCH: unknown batches %s" % ", ".join(sorted(batches - set(BATCHES))))
     off = {x.strip() for x in env.get("WII_RECOMP_NATIVELIB_OFF", "").split(",") if x.strip()}
     unknown = off - set(BY_NAME)
     if unknown:
         raise ValueError("WII_RECOMP_NATIVELIB_OFF: unknown rows %s" % ", ".join(sorted(unknown)))
-    ENABLED = {r.name for r in ROWS if on and r.name not in off and r.exact and r.crc}
+    ENABLED = {r.name for r in ROWS if on and r.name not in off and r.exact and r.crc
+               and (r.batch is None or r.batch in batches)}
     STATS["rows"].clear()
     STATS["shape_miss"] = 0
     return ENABLED
 
 
+def named(name):
+    return BY_NAME.get(name) or PARTS[name]
+
+
 def has_shape(row, words, start):
     if (len(words), shape(words, start)[1]) not in row.shapes():
         return False
+    if isinstance(row, Part):
+        return row.exact is None or raw_crc(words) == row.exact
+    if row.span and row.words < MIN_WORDS:  # the span is the long shape
+        return True
     if row.words < MIN_WORDS or row.name in EXACT_WORDS:
         return raw_crc(words) in EXACT_WORDS.get(row.name, ())
     return True
 
 
+def whole_words(row, words_at, addr):
+    """the words `calls` and `params` count in: the span's, else the function's (None: not that code)"""
+    if row.span:
+        return words_at(addr, row.span[0]) if words_at else None
+    for n, _ in row.shapes():
+        words = words_at(addr, n) if words_at else None
+        if words and len(words) == n and has_shape(row, words, addr):
+            return words
+    return None
+
+
 def matches(row, words_at, addr, depth=0):
-    """True when the function at addr has the row's shape, and so do the callees it names. words_at(addr, n) gives n
-    instruction words (or None past the text)."""
+    """True when the function at addr has the row's shape (its span's too), and so do the callees it names.
+    words_at(addr, n) gives n instruction words (or None past the text)."""
     if depth > 4:
         return False
     for n, _ in row.shapes():
@@ -214,10 +431,14 @@ def matches(row, words_at, addr, depth=0):
             break
     else:
         return False
+    if row.span:
+        words = words_at(addr, row.span[0])
+        if not words or shape(words, addr) != tuple(row.span):
+            return False
     for i, callee in row.calls.items():
         if words[i] >> 26 != BRANCH or words[i] & 2 or not words[i] & 1:
             return False
-        if not matches(BY_NAME[callee], words_at, _branch_target(addr + 4 * i, words[i]), depth + 1):
+        if not matches(named(callee), words_at, _branch_target(addr + 4 * i, words[i]), depth + 1):
             return False
     return True
 
@@ -237,6 +458,11 @@ def text_words(text):
     return start, [w for _, w in seen]
 
 
+def needs_words_at(row):
+    """the row is matched or its params are read beyond its own function"""
+    return bool(row.calls or row.span or any(p[0] in ("near", "in") for p in row.params.values()))
+
+
 def row_for(text, words_at=None):
     """the row (on in this translation) whose shape the function's C text has, or None"""
     if not ENABLED:
@@ -249,9 +475,14 @@ def row_for(text, words_at=None):
             continue
         if not any(len(words) == n for n, _ in r.shapes()) or not has_shape(r, words, addr):
             continue
-        if r.calls and (words_at is None or not matches(r, words_at, addr)):
-            STATS["shape_miss"] += 1
-            continue
+        if needs_words_at(r):
+            try:
+                if words_at is None or not matches(r, words_at, addr):
+                    raise NoParam("callees or span")
+                param_values(r, words, addr, words_at)
+            except NoParam:
+                STATS["shape_miss"] += 1
+                continue
         STATS["rows"].setdefault(r.name, []).append(addr)
         return r
     return None
@@ -260,13 +491,13 @@ def row_for(text, words_at=None):
 RUNTIME_INCLUDE = '#include "../../runtime/swhd/wii_nativelib.h"\n'
 
 
-def body_text(row, addr, head, game_text, words):
+def body_text(row, addr, head, game_text, words, words_at=None):
     """the replacement: the game's code kept as s_X_game (cold: the run-time word's and the guards' way back), then the
     host body behind the row's run-time state"""
     game_name = "s_%08X_game" % addr
     game = "static __attribute__((noinline, cold)) " + game_text.replace(head, "void %s(Cpu* __restrict c) {\n" % game_name, 1)
     rid = ROW_ID[row.name]
-    values = dict(param_values(row, words), game=game_name, id=rid)
+    values = dict(param_values(row, words, addr, words_at), game=game_name, id=rid)
     check = ("    if (__builtin_expect(wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { %s(c); return; }\n"
              "    if (__builtin_expect(wii_nl_count, 0)) wii_nl_hit(%d);\n" % (rid, rid, game_name, rid))
     enter = "    PPC_ENTER_FN(0x%08Xu, f_%08X);\n" % (addr, addr)
@@ -295,12 +526,13 @@ def transform(text, words_at=None):
     if row is None:
         return None
     addr, words = text_words(text)
-    return body_text(row, addr, h.group(0), text, words)
+    return body_text(row, addr, h.group(0), text, words, words_at)
 
 
 def title_rows(path):
-    """configs/<title>/native.txt: ([(address, row name)], generic set on?). Lines `ADDR row  # comment`, `nativelib on`"""
-    out, on = [], False
+    """configs/<title>/native.txt: ([(address, row name)], what configure() takes: False, True, or the batches on as a
+    frozenset). Lines `ADDR row  # comment`, `nativelib on|off`, `batch NAME on|off`"""
+    out, on, batches = [], False, set()
     if not path or not os.path.exists(path):
         return out, on
     with open(path) as f:
@@ -318,10 +550,15 @@ def title_rows(path):
                 raise ValueError("%s: `nativelib %s`: on or off" % (path, name))
             on = name == "on"
             continue
+        if a == "batch":
+            if name not in BATCHES or len(parts) != 3 or parts[2] not in ("on", "off"):
+                raise ValueError("%s: line %r: want `batch %s on|off`" % (path, ln, "|".join(BATCHES)))
+            (batches.add if parts[2] == "on" else batches.discard)(name)
+            continue
         if name not in BY_NAME:
             raise ValueError("%s: unknown row %s" % (path, name))
         out.append((int(a, 16), name))
-    return out, on
+    return out, frozenset(batches) if on and batches else on
 
 
 def report(expected=()):
@@ -330,6 +567,8 @@ def report(expected=()):
         return "wii native library: not configured\n"
     lines = ["wii native library (wii_nativelib.py): %s" % ("on, %d rows" % len(ENABLED) if ENABLED else "off")]
     for r in ROWS:
+        if r.batch and r.name not in ENABLED:
+            continue
         at = STATS["rows"].get(r.name, [])
         lines.append("  %-22s %s" % (r.name, " ".join("%08X" % a for a in at) if at else "-"))
     placed = {(a, n) for n, v in STATS["rows"].items() for a in v}
@@ -337,5 +576,5 @@ def report(expected=()):
         if n in ENABLED and (a, n) not in placed:
             lines.append("  MISSING title row %s at %08X (its code differs from the row's shape)" % (n, a))
     if STATS["shape_miss"]:
-        lines.append("  shapes whose callees differ: %d" % STATS["shape_miss"])
+        lines.append("  shapes whose callees, span or params differ: %d" % STATS["shape_miss"])
     return "\n".join(lines) + "\n"
