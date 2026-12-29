@@ -142,6 +142,44 @@ void gx_transform_read(TevKey *tev, VertexKey *key) {
   }
 }
 
+// A lit channel no light reaches is only its ambient color times its base, such as a drop shadow's black, and
+// is kept. One with lights gives its base, as if fully lit.
+static ChannelKey without_lights(const ChannelKey *wanted) {
+  ChannelKey key = {.vertex_base = wanted->vertex_base};
+  if (wanted->lit && !wanted->lights) key.lit = 1, key.vertex_start = wanted->vertex_start;
+  return key;
+}
+
+// A stand-in for a vertex key whose shader the backend doesn't have (gx.h).
+int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out) {
+  unsigned channels = wanted->channels_read & ~(unsigned)wanted->channels_zero;
+  *out = *wanted;
+  memset(out->color, 0, sizeof out->color);
+  memset(out->alpha, 0, sizeof out->alpha);
+  // An emboss coordinate starts from another and moves by the normals and a light: with one, all of them stay.
+  if (!wanted->embossed) {
+    out->coordinates_made = wanted->coordinates_read;
+    out->has_normal = out->normals_present = out->uses_lights = out->post_matrices = 0;
+  }
+  for (int i = 0; i < MAX_TEXTURE_MAPS; i++) {
+    if (!(out->coordinates_made & (1u << i))) {
+      memset(&out->coordinate[i], 0, sizeof out->coordinate[i]);
+      continue;
+    }
+    const CoordinateKey *c = &wanted->coordinate[i];
+    if (c->from_color) channels |= 1u << (c->from_color - 1);
+    else if (c->generated) out->post_matrices = wanted->post_matrices;
+  }
+  out->channels_used = (uint8_t)channels;
+  for (int channel = 0; channel < 2; channel++) {
+    if (!(channels & (1u << channel))) continue;
+    out->color[channel] = without_lights(&wanted->color[channel]);
+    out->alpha[channel] = without_lights(&wanted->alpha[channel]);
+    if (out->color[channel].lit || out->alpha[channel].lit) out->uses_lights = out->has_normal = 1, out->normals_present = wanted->normals_present;
+  }
+  return 1;
+}
+
 static void read_projection(float rows[4][4]) {
   float a = as_float(gx.xf[XF_PROJECTION]), b = as_float(gx.xf[XF_PROJECTION + 1]), c = as_float(gx.xf[XF_PROJECTION + 2]);
   float d = as_float(gx.xf[XF_PROJECTION + 3]), e = as_float(gx.xf[XF_PROJECTION + 4]), f = as_float(gx.xf[XF_PROJECTION + 5]);
