@@ -159,6 +159,7 @@ __attribute__((constructor(101))) static void read_env_txt() {
     const auto env_get = [](const char* k) -> const char* { return getenv(k); };
     const auto env_set = [](const char* k, const char* v) { setenv(k, v, 1); };
     const auto log_default = [&words](const char* k, const char* v) { words += std::string("[env] default ") + k + "=" + v + "\n"; };
+    if (yexpwords::alias_words(env_get, env_set)) words += "[env] alias YEXP_NO_PCV -> WWHD_STUDY_NO_PCV=1\n";
 #ifdef YEXP_TITLE_YOSHI
     constexpr bool yoshi = true;
     constexpr auto title = yexpwords::Title::yoshi;

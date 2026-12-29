@@ -91,6 +91,15 @@ inline int apply(const Default* table, size_t n, Get get, Set set, OnSet on_set)
     return k;
 }
 
+// Upstream NativeU's "no clock service" word (YEXP_NO_PCV, their Color Splash rig envs) implies ours
+// (WWHD_STUDY_NO_PCV), which the clock holder and the HUD sampler read. Any value turns it on, as getenv() readers do.
+template <class Get, class Set>
+inline bool alias_words(Get get, Set set) {
+    if (!get("YEXP_NO_PCV") || get("WWHD_STUDY_NO_PCV")) return false;
+    set("WWHD_STUDY_NO_PCV", "1");
+    return true;
+}
+
 // The boot order (yexp_main.cpp; the test runs the same function): Yoshi words (p6, then p8), then the core-3 pair if
 // core3_usable() (called after the Yoshi words are in, so it sees YEXP_CORE3), then the title-independent table.
 enum class Title { other, yoshi, pmcs };

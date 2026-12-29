@@ -15,4 +15,4 @@ authors; the work of this line sits on top of it.
 
 ## No game content
 This repository contains no game code, assets, keys, shader dumps or packs, save data or generated game code. Builds
-need your own legally obtained copy of the game. Build notes: `docs/BUILDING-switch-yoshi.md`.
+need your own legally obtained copy of the game. Build notes: `docs/BUILDING-switch-yoshi.md`, `docs/BUILDING-switch-pmcs.md`.
