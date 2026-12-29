@@ -1216,9 +1216,10 @@ static void log_now(void) {
              chunk_count, retired_count, (unsigned long long)counts.no_memory, (unsigned long long)no_memory_kind[0],
              (unsigned long long)no_memory_kind[1], (unsigned long long)no_memory_kind[2], (unsigned long long)no_memory_kind[3],
              (unsigned long long)no_memory_kind[4], (unsigned long long)no_memory_kind[5]);
-  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none;  // gx_shader.c, NX_WII_SHADER_FALLBACK=1.
-  if (gx_shader_fallbacks || gx_shader_fallbacks_none) {
-    nx_wii_log("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in)", gx_shader_fallbacks, gx_shader_fallbacks_none);
+  extern unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none;  // gx_shader.c, NX_WII_SHADER_FALLBACK=1.
+  if (gx_shader_fallbacks || gx_shader_fallbacks_none || gx_shader_vertex_fallbacks || gx_shader_vertex_fallbacks_none) {
+    nx_wii_log("shaders: %u fragment keys drawn with a fallback, %u left out (no stand-in), %u vertex keys with one, %u left out",
+               gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none);
   }
 }
 

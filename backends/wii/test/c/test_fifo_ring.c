@@ -315,7 +315,7 @@ static void ring_split_test(void) {
 }
 
 static uint64_t sync_digest;
-static size_t syncs;
+static size_t syncs, poll_shows;
 static void pipe_test(size_t total) {
   hw_write(PI_FIFO_BASE, BASE, 4);
   hw_write(PI_FIFO_END, END, 4);
@@ -348,11 +348,23 @@ static void pipe_test(size_t total) {
       sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
       syncs++;
     }
-    if (commands % 577 == 0) {  // A register read (as the SDK's GXGetFifoPtrs): the positions only.
+    if (commands % 577 == 0) {  // A register read (as the SDK's GXGetFifoPtrs), then the FIFO's memory as the game reads it.
       sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
+      sync_digest = sync_digest * 31 + fnv(host(0x80000000u | BASE), OTHER_END + 4 - BASE);
       syncs++;
     }
     if (commands % 4999 == 0) hw_write(PI_FIFO_BASE, hw_peek(PI_FIFO_BASE, 4), 4);
+    // A draw-done token flushed (padded to whole bursts, short of a block), then the game spins on a memory
+    // flag: only interrupt checks (poll_interrupts -> graphics_update; on SWHD code the ticker's cpu.preempt
+    // every 250 us), no register access, no idle. One check must show every whole burst, or the token never
+    // reaches the chip (the old PIPE_BLOCK stall's shape).
+    if (commands % 1013 == 0) {
+      while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; sent++; commands++; }
+      graphics_update();
+      CHECK_EQ(gx_linear_unshown(), 0);
+      CHECK_EQ(atomic_load(&ring_written), ring_head + (gx_linear_active && gx_pipe.lin_at ? (uint64_t)(gx_pipe.lin_at - lin.origin) : 0));
+      poll_shows++;
+    }
     // A sync point: the bytes flushed with NOPs (as GXFlush), then work handed to the chip
     // runs after every command before it.
     if (commands % 7919 == 0) {
@@ -374,7 +386,8 @@ static void pipe_test(size_t total) {
   CHECK(seen_bytes == made_bytes && !memcmp(seen, made, made_bytes));
   CHECK(handed_checks > (int)(total >> 23));
   CHECK_EQ(poke_misses, 0);
-  printf("linear: entries %llu leaves %llu\n", (unsigned long long)lin.entries, (unsigned long long)lin.leaves);
+  printf("linear: entries %llu leaves %llu; %zu shown by an interrupt check alone\n", (unsigned long long)lin.entries,
+         (unsigned long long)lin.leaves, poll_shows);
   printf("pokes: %zu sent\n", pokes_sent);
   printf("modes: threaded %d, plain ring %d, fast %d; bursts %zu fast %llu; stores %zu through hw_write %zu\n", threaded,
          ring_copies, pipe_fast, made_bytes / BURST_BYTES, (unsigned long long)fast_bursts, stores, pipe_calls);

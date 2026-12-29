@@ -55,3 +55,5 @@ void gx_record_frame_shown(void) {}
 void gx_record_list_enter(void) {}
 void gx_record_list_leave(void) {}
 void cpu_log_thread(int role) { (void)role; }  // cpu_log.c
+
+void interrupts_signal_sent(void) {}

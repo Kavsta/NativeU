@@ -123,6 +123,7 @@ static _Atomic uint32_t pe_status, pe_token;
 // wait for the screen and the game ran hundreds of frames a second.
 static _Atomic uint32_t token_parsed;
 static int frame_shown;  // A copy to the screen was just read.
+void interrupts_signal_sent(void);  // interrupts.c
 static _Atomic uint64_t finish_due, token_due;
 static int at_breakpoint;
 static uint32_t fifo_flags;  // Overflow and underflow, until the game clears them.
@@ -268,6 +269,7 @@ static void write_bp(uint32_t value) {
     TIMELINE_MOMENT("draw done read");
     gx_stats.draw_done++;
     finish_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
   }
   else if (reg == BP_TOKEN || reg == BP_TOKEN_NOW) {
     atomic_store(&token_parsed, data & 0xffff);
@@ -275,6 +277,7 @@ static void write_bp(uint32_t value) {
     if (reg == BP_TOKEN_NOW && !atomic_load(&token_due) && !(pe_status & PE_TOKEN_DONE)) pe_token = data & 0xffff;
     TIMELINE_MOMENT("token read");
     if (reg == BP_TOKEN) token_due = time_base() + SIGNAL_DELAY_TICKS;
+    interrupts_signal_sent();
     if (reg == BP_TOKEN && paces_by_token) {
       held_at_token = 1;
       token_seen = retraces_held = 0;
@@ -1155,9 +1158,16 @@ static void send_burst_whole(void) {
 // window gx_pipe.lin_at..lin_end), with no burst copy, no register update and no showing per 32 bytes. The rest
 // of what fast_burst did per burst is done later, with the same result:
 //  - the ring is shown to the commands thread in whole bursts (a part burst is never shown, as the pipe never
-//    sends one), when a window fills (at least every `block` bytes) and at every place ring_show was called;
+//    sends one), when a window fills (at least every `block` bytes) and at every place ring_show was called.
+//    Bounded with no register access and no idle: every interrupt check (poll_interrupts -> graphics_update ->
+//    graphics_show_commands; on SWHD code the ticker sets cpu.preempt every 250 us, so a guest spinning on a
+//    memory flag after a token still checks) shows every whole burst. test_fifo_ring.c checks that shape: a
+//    token padded out short of a block, then one interrupt check alone, all shown. The old WII_RECOMP_PIPE_BLOCK
+//    rig stall (kirbyperf3) had the same show points and is NOT explained by this; its cause is still open, so
+//    a rig run with the linear pipe on is the check for it (the engine1 package's gate);
 //  - the FIFO's memory is filled from the ring by the commands thread (linear_mirror_step), and by the game's
-//    thread for what is left when it leaves the mode;
+//    thread for the rest at any register access (linear_mirror_take: a read too, as the game may read the
+//    memory next) and when it leaves the mode;
 //  - the CPU's and the chip's write positions (and the chip's read position, which fast_burst set to the same)
 //    are worked out from the bursts sent, before any register is read (gx_linear_settle(0), hardware.c);
 //  - before any other register write, a WPAR write or anything that can change the FIFO, the mode is left
@@ -1179,6 +1189,7 @@ static void linear_mirror_copy(uint64_t from, uint64_t to) {
 }
 
 static void linear_mirror_step(uint64_t written) {
+  if (!atomic_load_explicit(&mirror.live, memory_order_relaxed)) return;  // Off or left: no handshake (re-checked below).
   atomic_store_explicit(&mirror.busy, 1, memory_order_seq_cst);
   if (atomic_load_explicit(&mirror.live, memory_order_seq_cst)) {
     uint64_t done = atomic_load_explicit(&mirror.done, memory_order_relaxed);
@@ -1193,6 +1204,7 @@ static void linear_mirror_step(uint64_t written) {
 // The ring's count the game's thread has reached, from the window's pointer.
 static void linear_sync_head(void) {
   if (!gx_pipe.lin_at) return;
+  ring_added += (uint64_t)(gx_pipe.lin_at - lin.origin);  // The window's stores, for the stream report.
   ring_head = lin.origin_count + (uint64_t)(gx_pipe.lin_at - lin.origin);
   lin.origin_count = ring_head;
   lin.origin = gx_pipe.lin_at;
@@ -1281,17 +1293,30 @@ void gx_linear_settle(int leave) {
   gx_zone_leave(zone);
 }
 
-static void gx_linear_settle_now(int leave) {
-  ring_show();
-  linear_set_registers();
-  if (!leave) return;
-  linear_close_window();
-  uint64_t shown = linear_shown_end();
-  // The commands thread stops filling the FIFO's memory; this thread fills what it hadn't.
+// The FIFO's memory complete up to `shown` from this thread: the commands thread is held off (live 0, then its
+// busy step finished), the rest copied here. As the old path, whose stores filled it before any register access.
+static void linear_mirror_take(uint64_t shown) {
   atomic_store_explicit(&mirror.live, 0, memory_order_seq_cst);
   while (atomic_load_explicit(&mirror.busy, memory_order_seq_cst)) sched_yield();
   uint64_t done = atomic_load_explicit(&mirror.done, memory_order_acquire);
-  if (shown > done) linear_mirror_copy(done, shown);
+  if (shown > done) {
+    linear_mirror_copy(done, shown);
+    atomic_store_explicit(&mirror.done, shown, memory_order_release);
+  }
+}
+
+static void gx_linear_settle_now(int leave) {
+  ring_show();
+  linear_set_registers();
+  if (!leave) {
+    // A register read: the game may read the FIFO's memory next (review 1), so it is complete now too.
+    linear_mirror_take(linear_shown_end());
+    atomic_store_explicit(&mirror.live, 1, memory_order_release);
+    return;
+  }
+  linear_close_window();
+  uint64_t shown = linear_shown_end();
+  linear_mirror_take(shown);  // The commands thread stops filling the FIFO's memory; this thread fills what it hadn't.
   // A part burst goes back to the pipe, unshown, as the old path holds it.
   uint32_t part = (uint32_t)(ring_head - shown);
   for (uint32_t i = 0; i < part; i++) burst[i] = ring[(shown + i) & (RING_BYTES - 1)];

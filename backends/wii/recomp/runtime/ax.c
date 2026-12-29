@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cpu.h"
 #include "debug.h"
@@ -768,15 +769,22 @@ static int mail_state;
 // game's thread copies the list and hands it over; the yield mail is sent once the worker is done, from the
 // next mailbox read or update check (collect), so to the game the processor only takes longer, as the real
 // one does. Every mail the game writes meanwhile, and a restart, wait for the worker first. The list's run
-// is the same code on the same memory: its writes are the same bytes (test_recomp_ax.py, worker on and off).
+// is the same code on the same memory: its writes are the same bytes when the game leaves that memory alone
+// until the yield (test_recomp_ax.py, worker on and off). In a real run the game's thread runs meanwhile, as it
+// does beside a real DSP: anything it writes to a voice block, or reads of the output, before the yield can see
+// a different moment than the old path's instant mix. The list is always finished before the next audio DMA
+// interrupt (dsp_finish_work, audio.c), so AX's next frame (voice block sync, next list) starts from a finished
+// one. So: a legal run of a console whose DSP takes time, NOT promised byte-identical sound to the old path.
+// The exit paths end the thread (ax_worker_stop).
 void (*ax_worker_placed)(void);
 static struct {
   int wanted;  // -1 not read yet.
   pthread_t thread;
   pthread_mutex_t lock;
   pthread_cond_t wake;
-  int started, job;           // job: a list handed over, under lock.
+  int started, job, stop;     // job: a list handed over; stop: ax_worker_stop; both under lock.
   _Atomic int running;        // Handed over and not yet done.
+  _Atomic int placed;         // The worker is on its own core (ax_worker_placed done).
   _Atomic uint64_t lists, waits;
 } worker = {.wanted = -1, .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
 
@@ -786,13 +794,28 @@ static void run_list_now(void) {
   ax.list_size = 0;
 }
 
+// A wait for the worker by sleeping, not yielding: on Horizon a thread can start on the game's core under the
+// game's priority, where a yield never lets it run (review 2; gx_fifo.c's commands thread sleeps the same way).
+static void mix_pause(void) {
+  struct timespec pause = {0, 20000};
+  nanosleep(&pause, 0);
+}
+static void mix_wait_done(void) {
+  while (atomic_load_explicit(&worker.running, memory_order_acquire)) mix_pause();
+}
+
 static void *mix_worker(void *unused) {
   (void)unused;
   if (ax_worker_placed) ax_worker_placed();
+  atomic_store_explicit(&worker.placed, 1, memory_order_release);
   gx_zones_thread(ZONE_MIX_WAIT);
   for (;;) {
     pthread_mutex_lock(&worker.lock);
-    while (!worker.job) pthread_cond_wait(&worker.wake, &worker.lock);
+    while (!worker.job && !worker.stop) pthread_cond_wait(&worker.wake, &worker.lock);
+    if (!worker.job) {  // Stopped, nothing handed over.
+      pthread_mutex_unlock(&worker.lock);
+      break;
+    }
     worker.job = 0;
     pthread_mutex_unlock(&worker.lock);
     int zone = gx_zone_enter(ZONE_MIX_RUN);
@@ -814,6 +837,7 @@ static int mix_worker_on(void) {
       pthread_attr_setstacksize(&attributes, 256u * 1024u);
       worker.started = pthread_create(&worker.thread, &attributes, mix_worker, 0) == 0;
       if (!worker.started) worker.wanted = 0;
+      while (worker.started && !atomic_load_explicit(&worker.placed, memory_order_acquire)) mix_pause();  // On its core first.
       fprintf(stderr, "sound: AX mix %s\n", worker.started ? "on a worker thread" : "on the game's thread (no worker thread)");
     }
   }
@@ -826,13 +850,41 @@ static void mix_collect_now(int wait) {
   if (atomic_load_explicit(&worker.running, memory_order_acquire)) {
     if (!wait) return;
     atomic_fetch_add_explicit(&worker.waits, 1, memory_order_relaxed);
-    while (atomic_load_explicit(&worker.running, memory_order_acquire)) sched_yield();
+    mix_wait_done();
   }
   dsp_push_mail(DSP_MAIL_YIELD, 1, LIST_CYCLES);
   mail_state = WAIT_NEXT_TASK;
 }
 static void ax_collect(void) { mix_collect_now(0); }
 static int ax_busy(void) { return mail_state == MIXING; }
+// The DSP leaves this program (a reset or another program, dsp.c): a running list finishes first and its
+// answer is dropped, as the old path's yield is by the reset's emptied queue (review 3). Coming back to a
+// parked AX finds it waiting for its next task, as the old path left it.
+static void ax_stop(void) {
+  if (mail_state != MIXING) return;
+  mix_wait_done();
+  mail_state = WAIT_NEXT_TASK;
+}
+
+// The exit paths (console_power_off; the Switch's stop_threads before the old way to the loader): a list
+// handed over is finished, then the thread ends and is joined, so no mix writes guest memory during the
+// exit. Any thread but the worker; once; nothing to do when the worker never started. The answer of a list
+// finished here is never collected (the program is going away).
+void ax_worker_stop(void) {
+  static pthread_mutex_t once = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&once);
+  if (worker.started && !pthread_equal(pthread_self(), worker.thread)) {
+    pthread_mutex_lock(&worker.lock);
+    worker.stop = 1;
+    pthread_cond_signal(&worker.wake);
+    pthread_mutex_unlock(&worker.lock);
+    pthread_join(worker.thread, 0);  // A list still running ends first (the loop checks stop only between lists).
+    worker.started = 0;
+    worker.wanted = 0;  // Later lists run on the caller's thread, as with the word off.
+    atomic_store_explicit(&worker.running, 0, memory_order_release);
+  }
+  pthread_mutex_unlock(&once);
+}
 
 void ax_worker_report(uint64_t *lists, uint64_t *waits) {
   *lists = atomic_load(&worker.lists);
@@ -849,9 +901,7 @@ static int is_wii(uint32_t crc) {
 }
 
 static void ax_start(void) {
-  if (mail_state == MIXING) {  // A restart while the worker runs: it finishes first, its answer dropped.
-    while (atomic_load_explicit(&worker.running, memory_order_acquire)) sched_yield();
-  }
+  ax_stop();  // A restart while the worker runs: it finishes first, its answer dropped.
   memset(&ax, 0, sizeof ax);
   ax.crc = dsp_program_crc();
   ax.wii = is_wii(ax.crc);
@@ -913,4 +963,4 @@ static void ax_update(void) {
   if (dsp_needs_resume_mail()) dsp_push_mail(DSP_MAIL_RESUME, 1, 0);
 }
 
-const DspProgram ax_program = {"AX", ax_start, ax_mail, ax_update, ax_collect, ax_busy};
+const DspProgram ax_program = {"AX", ax_start, ax_mail, ax_update, ax_collect, ax_busy, ax_stop};

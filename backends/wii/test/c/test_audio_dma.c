@@ -9,7 +9,9 @@ uint64_t time_base(void) { return now_ticks; }
 static uint32_t ai_control = 0x40;  // 32 kHz.
 uint32_t hw_peek(uint32_t address, int bytes) { return address == 0xcc006c00u ? ai_control : 0; }
 static int interrupts, gaps;
-void audio_dma_interrupt(void) { interrupts++; }
+static int finishes;  // dsp_finish_work: the DSP's work done before every DMA interrupt (the mix worker).
+void dsp_finish_work(void) { finishes++; }
+void audio_dma_interrupt(void) { interrupts++; CHECK_EQ(finishes, interrupts); }
 static int unanswered;  // The game has yet to answer the last interrupt.
 int audio_dma_interrupt_unanswered(void) { return unanswered; }
 void gap_hit(const char *id, uint32_t detail) { gaps++; }

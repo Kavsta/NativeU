@@ -1123,3 +1123,238 @@ static inline int nl_gx_clear_vtx_desc(Cpu* c, int32_t k) {
     c->r[4] = 0;
     return 1;
 }
+
+/* ---- C library and AX delay rows (batch mem1) ----
+ * The compiler's runtime library (memcpy / memmove in one, memset, strcmp, strncmp, strlen) and the RVL SDK's AX delay
+ * effect. Results, the registers the translation writes back (r3, r4, f1, f2, ctr, ca, the stack word of a saved lr)
+ * and the bytes are the game's. A body takes only ranges that lie whole in MEM1 or MEM2: hardware, the locked cache, the
+ * guard pages past the memories and anything that would run into them go to the game's code. A store into a page the
+ * runtime watches (memory_watch.c) faults and is done again after the page is opened, whichever code makes it, so the
+ * host's block copies are as good as the translation's stores there.
+ * The game's loops look for interrupts at every turn, a body only at its entry: it takes NL_MEM_MAX bytes at most. */
+#define NL_MEM_MAX 0x10000u
+/* how many bytes from a on are memory of the same part (0: a is not in MEM1 or MEM2) */
+static inline __attribute__((always_inline)) uint32_t nl_ram_left(uint32_t a) {
+    a &= 0x3fffffffu;
+    if (a < MEM1_SIZE) return MEM1_SIZE - a;
+    return a - MEM2_START < MEM2_SIZE ? MEM2_START + MEM2_SIZE - a : 0;
+}
+static inline __attribute__((always_inline)) uint64_t nl_get64(const uint8_t* p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline __attribute__((always_inline)) void nl_put64(uint8_t* p, uint64_t v) { memcpy(p, &v, 8); }
+typedef uint8_t NlV16 __attribute__((vector_size(16)));
+/* memmove: up to 64 bytes in place (everything loaded before the first store) */
+static inline void nl_move(uint8_t* d, const uint8_t* s, uint32_t n) {
+    if (n > 64) { memmove(d, s, n); return; }
+    if (n >= 16) {
+        NlV16 a, b, y, z;
+        const uint32_t mid = n > 32 ? 16 : 0;  /* 33..64: 16 at each end and 16 inside each of them */
+        memcpy(&a, s, 16); memcpy(&b, s + mid, 16); memcpy(&y, s + n - 16 - mid, 16); memcpy(&z, s + n - 16, 16);
+        memcpy(d, &a, 16); memcpy(d + mid, &b, 16); memcpy(d + n - 16 - mid, &y, 16); memcpy(d + n - 16, &z, 16);
+    } else if (n >= 8) {
+        const uint64_t a = nl_get64(s), z = nl_get64(s + n - 8);
+        nl_put64(d, a); nl_put64(d + n - 8, z);
+    } else if (n >= 4) {
+        uint32_t a, z;
+        memcpy(&a, s, 4); memcpy(&z, s + n - 4, 4);
+        memcpy(d, &a, 4); memcpy(d + n - 4, &z, 4);
+    } else if (n) {
+        const uint8_t a = s[0], m = s[n >> 1], z = s[n - 1];
+        d[0] = a; d[n >> 1] = m; d[n - 1] = z;
+    }
+}
+/* c_memmove(r3 to, r4 from, r5 bytes): upwards when `from` is the higher address, else downwards, so overlaps come out
+ * right as long as the two addresses are in the same mirror (else the order is the addresses', not the memory's: the
+ * game's code). What it leaves: r3 kept; r4 past the source (upwards, by the size and alignment it chose its loop by);
+ * f1 / f2 the first two doubles of the last 32-byte block; ctr 0. */
+static inline int nl_c_memmove(Cpu* c) {
+    const uint32_t d = c->r[3], s = c->r[4], n = c->r[5];
+    if (n == 0 || s == d) return 1;
+    if (n > NL_MEM_MAX || nl_ram_left(d) < n || nl_ram_left(s) < n) return 0;
+    if (((s ^ d) >> 30) && !nl_apart(s, n, d, n)) return 0;
+    uint8_t* const B = GUEST_BASE;
+    nl_move(B + (d & 0x3fffffffu), B + (s & 0x3fffffffu), n);
+    const uint32_t doubles = n >= 128 && ((s ^ d) & 7) == 0;
+    if (s > d) {
+        if (doubles) {
+            const uint32_t head = d & 7 ? 8 - (d & 7) : 0, last = head + ((n - head) & ~31u) - 32;
+            c->f[1] = u64_as_f64(nl_rd64(B, d + last));
+            c->f[2] = u64_as_f64(nl_rd64(B, d + last + 8));
+            c->r[4] = s + n - (((n - head) & 31) != 0);
+        } else if (n > 20 && n < 128 && ((s ^ d) & 3) == 0) {
+            const uint32_t head = 4 - (s & 3);
+            c->r[4] = s + n - (((n - head) & 15) != 0);
+        }
+    } else if (doubles) {
+        const uint32_t last = (n - ((d + n) & 7)) & 31;  /* the lowest block, stored last */
+        c->f[1] = u64_as_f64(nl_rd64(B, d + last + 24));
+        c->f[2] = u64_as_f64(nl_rd64(B, d + last + 16));
+    }
+    c->ctr = 0;
+    return 1;
+}
+/* c_memset(r3 to, r4 byte, r5 bytes): r3 kept; r4 the byte doubled when the word loops made it so. The game's code keeps
+ * lr and r31 on the stack: a fill over them is its own. */
+static inline int nl_c_memset(Cpu* c) {
+    const uint32_t d = c->r[3], v = c->r[4] & 0xFF, n = c->r[5], r1 = c->r[R1];
+    if (n > NL_MEM_MAX || (n && (nl_ram_left(d) < n || !nl_apart(d, n, r1 - 16, 24)))) return 0;
+    uint8_t* const B = GUEST_BASE;
+    uint8_t* const p = B + (d & 0x3fffffffu);
+    nl_wr32(B, r1 + 4, c->lr);
+    c->r[0] = c->lr;
+    if (n == 0) return 1;
+    if (n > 64) memset(p, (int)v, n);
+    else {
+        const uint64_t w = v * 0x0101010101010101ull;
+        if (n >= 16) {
+            NlV16 x;
+            nl_put64((uint8_t*)&x, w); nl_put64((uint8_t*)&x + 8, w);
+            const uint32_t mid = n > 32 ? 16 : 0;
+            memcpy(p, &x, 16); memcpy(p + mid, &x, 16); memcpy(p + n - 16 - mid, &x, 16); memcpy(p + n - 16, &x, 16);
+        } else if (n >= 8) { nl_put64(p, w); nl_put64(p + n - 8, w); }
+        else if (n >= 4) { memcpy(p, &w, 4); memcpy(p + n - 4, &w, 4); }
+        else { p[0] = (uint8_t)v; p[n >> 1] = (uint8_t)v; p[n - 1] = (uint8_t)v; }
+    }
+    if (n >= 32 && v) c->r[4] = v | v << 8;
+    c->ca = 1;
+    return 1;
+}
+/* Strings, eight bytes at a time: a block is read only inside the 4 KiB page of a byte the game's code reads too, so
+ * no page is touched that it leaves alone (a held page would be filled early). In a little-endian load the first
+ * byte is the lowest: the lowest set bit of `differs | is zero` is in the first byte that ends the comparison. */
+static inline __attribute__((always_inline)) int nl_in_page(uint32_t a) { return (a & 0xFFFu) <= 0xFF8u; }
+static inline __attribute__((always_inline)) uint64_t nl_zero_bytes(uint64_t x) {
+    return (x - 0x0101010101010101ull) & ~x & 0x8080808080808080ull;
+}
+/* the index of the first byte that differs or ends both strings, or `most` when none does before it; -1: not within
+ * the memory (or NL_MEM_MAX) */
+static inline int64_t nl_str_stop(uint8_t* B, uint32_t a, uint32_t b, uint32_t most) {
+    const uint32_t la = nl_ram_left(a), lb = nl_ram_left(b);
+    uint32_t left = la < lb ? la : lb, i = 0;
+    if (left > NL_MEM_MAX) left = NL_MEM_MAX;
+    const uint8_t* const pa = B + (a & 0x3fffffffu);
+    const uint8_t* const pb = B + (b & 0x3fffffffu);
+    while (i < most) {
+        if (i + 8 <= left && nl_in_page(a + i) && nl_in_page(b + i)) {
+            const uint64_t x = nl_get64(pa + i), y = nl_get64(pb + i), stop = (x ^ y) | nl_zero_bytes(x);
+            if (stop) { i += (uint32_t)__builtin_ctzll(stop) >> 3; return i < most ? i : most; }
+            i += 8;
+        } else {
+            if (i >= left) return -1;
+            if (pa[i] != pb[i] || !pa[i]) return i;
+            i++;
+        }
+    }
+    return most;
+}
+/* c_strcmp(r3, r4): the difference of the first bytes that differ, else 0; r4 at the byte that ended it. When the two
+ * share an alignment other than 0 and the first bytes agree, ctr counts the bytes left to the first word. */
+static inline int nl_c_strcmp(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t a = c->r[3], b = c->r[4], lead = 3 - (a & 3);
+    if (!nl_ram_left(a) || !nl_ram_left(b)) return 0;
+    const uint32_t first = nl_rd8(B, a);
+    if (first != nl_rd8(B, b)) { c->r[3] = first - nl_rd8(B, b); return 1; }  /* the usual end */
+    const int64_t at = nl_str_stop(B, a, b, 0xFFFFFFFFu);
+    if (at < 0) return 0;
+    const uint32_t i = (uint32_t)at;
+    if (((a ^ b) & 3) == 0 && lead != 3 && first) {
+        c->ca = 1;
+        c->ctr = i <= lead ? lead - (i - 1) : 0;
+    }
+    c->r[3] = nl_rd8(B, a + i) - nl_rd8(B, b + i);
+    c->r[4] = b + i;
+    return 1;
+}
+/* c_strncmp(r3, r4, r5 most): r4 at the last byte compared */
+static inline int nl_c_strncmp(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t a = c->r[3], b = c->r[4], n = c->r[5];
+    const int64_t at = nl_str_stop(B, a, b, n);
+    if (at < 0) return 0;
+    const uint32_t i = (uint32_t)at;
+    c->ca = !(n == 0xFFFFFFFFu && i == 0);
+    c->r[3] = i == n ? 0 : nl_rd8(B, a + i) - nl_rd8(B, b + i);
+    c->r[4] = i == n ? b + n - 1 : b + i;
+    return 1;
+}
+/* c_strlen(r3): r4 at the end */
+static inline int nl_c_strlen(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t a = c->r[3];
+    const uint8_t* const p = B + (a & 0x3fffffffu);
+    uint32_t left = nl_ram_left(a), i = 0;
+    if (left > NL_MEM_MAX) left = NL_MEM_MAX;
+    for (;;) {
+        if (i + 8 <= left && nl_in_page(a + i)) {
+            const uint64_t stop = nl_zero_bytes(nl_get64(p + i));
+            if (stop) { i += (uint32_t)__builtin_ctzll(stop) >> 3; break; }
+            i += 8;
+        } else {
+            if (i >= left) return 0;
+            if (!p[i]) break;
+            i++;
+        }
+    }
+    c->r[3] = i;
+    c->r[4] = a + i;
+    return 1;
+}
+/* axfx_delay_kernel(r3 the three aux buffers, r4 the effect's state), one 3 ms frame of integers. The state:
+ *   +0x00 a line per channel, +0x0C their index, +0x10 their length, +0x18 feedback; +0x1C..+0x24 the lowpass's last
+ *   value per channel, +0x28 its coefficient (of 128); +0x2C output gain, +0x30 the second output's; +0x34 busy (set:
+ *   clear bit 1 and do nothing); +0x48 a send (three buffers added to the input), +0x4C a second output bus. */
+static inline int nl_axfx_delay_kernel(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t r1 = c->r[R1], r3 = c->r[3], st = c->r[4], SIZE = 0x50, BUF = 96 * 4;
+#define NL_DL_OK(a, n) (nl_ram_left(a) >= (n) && nl_apart((a), (n), st, SIZE) && nl_apart((a), (n), r1 - 0x40, 0x48))
+    if (nl_ram_left(st) < SIZE || !nl_apart(st, SIZE, r1 - 0x40, 0x48)) return 0;
+    const uint32_t busy = nl_rd32(B, st + 0x34);
+    if (busy) {
+        nl_wr32(B, r1 + 4, c->lr);
+        nl_wr32(B, st + 0x34, busy & 0xFFFFFFFDu);
+        return 1;
+    }
+    const uint32_t send = nl_rd32(B, st + 0x48), outb = nl_rd32(B, st + 0x4C);
+    if (!NL_DL_OK(r3, 12) || (send && !NL_DL_OK(send, 12)) || (outb && !NL_DL_OK(outb, 12))) return 0;
+    const uint32_t len = nl_rd32(B, st + 0x10);
+    uint32_t at = nl_rd32(B, st + 0x0C);
+    if (at >= len || len > 0x1000000u) return 0;
+    uint32_t line[3], in[3], snd[3] = {0, 0, 0}, bus[3] = {0, 0, 0}, low[3];
+    for (int k = 0; k < 3; k++) {
+        line[k] = nl_rd32(B, st + 4u * k);
+        in[k] = nl_rd32(B, r3 + 4u * k);
+        low[k] = nl_rd32(B, st + 0x1C + 4u * k);
+        if (send) snd[k] = nl_rd32(B, send + 4u * k);
+        if (outb) bus[k] = nl_rd32(B, outb + 4u * k);
+        if (!NL_DL_OK(line[k], 4 * len) || !NL_DL_OK(in[k], BUF)) return 0;
+        if ((send && !NL_DL_OK(snd[k], BUF)) || (outb && !NL_DL_OK(bus[k], BUF))) return 0;
+    }
+#undef NL_DL_OK
+    const uint32_t feed = nl_rd32(B, st + 0x18), old = nl_rd32(B, st + 0x28), fresh = 0x80 - old;
+    const uint32_t gain = nl_rd32(B, st + 0x2C), gain2 = nl_rd32(B, st + 0x30);
+    nl_wr32(B, r1 + 4, c->lr);
+#define NL_SAR7(v) ((uint32_t)((int32_t)(v) >> 7))
+    uint32_t wet[3];
+    for (uint32_t i = 0; i < BUF; i += 4) {
+        uint32_t x[3];
+        for (int k = 0; k < 3; k++) {  /* everything a sample reads, before anything it stores (buffers may overlap) */
+            wet[k] = nl_rd32(B, line[k] + 4 * at);
+            x[k] = nl_rd32(B, in[k] + i) + (send ? nl_rd32(B, snd[k] + i) : 0);
+        }
+        for (int k = 0; k < 3; k++) {
+            low[k] = NL_SAR7(fresh * x[k] + old * low[k]);
+            nl_wr32(B, line[k] + 4 * at, low[k] + NL_SAR7(wet[k] * feed));
+        }
+        if (++at >= len) at = 0;
+        for (int k = 0; k < 3; k++) nl_wr32(B, in[k] + i, NL_SAR7(wet[k] * gain));
+        if (outb) for (int k = 0; k < 3; k++) nl_wr32(B, bus[k] + i, NL_SAR7(wet[k] * gain2));
+    }
+#undef NL_SAR7
+    for (int k = 0; k < 3; k++) nl_wr32(B, st + 0x1C + 4u * k, low[k]);
+    nl_wr32(B, st + 0x0C, at);
+    const uint32_t last = wet[2] * (outb ? gain2 : gain);
+    c->ca = (int32_t)last < 0 && (last & 0x7F);
+    c->ctr = 0;
+    if (send) c->r[3] = snd[0] + BUF;
+    return 1;
+}

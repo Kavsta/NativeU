@@ -52,10 +52,14 @@ enum {
 // WII_RECOMP_GX_ZONES: 1 = the threads' zones and whole draws (a few clock reads a draw); 2 = also
 // each draw's parts (about ten a draw: under Ryujinx, whose clock read is a slow trap, that
 // halved the frame rate, so level 2 is for the console and the Mac).
-extern int gx_zones_on;
-extern _Atomic uint64_t gx_zone_ticks[ZONE_COUNT];
-extern _Thread_local int gx_zone_current;
-extern _Thread_local uint64_t gx_zone_since;
+// Weak, identical in every file that includes this (gx_zones.c too, which reads the word into gx_zones_on), so a
+// test or tool that links a file using the zones (dvd.c, threads.c, ax.c ...) without gx_zones.c still links,
+// and a file that #includes several runtime .c files gets one copy. Off and no thread timed until gx_zones.c
+// says otherwise.
+__attribute__((weak)) int gx_zones_on;
+__attribute__((weak)) _Atomic uint64_t gx_zone_ticks[ZONE_COUNT];
+__attribute__((weak)) _Thread_local int gx_zone_current = ZONE_NONE;
+__attribute__((weak)) _Thread_local uint64_t gx_zone_since;
 
 static inline uint64_t gx_zone_now(void) {
 #if defined(__SWITCH__)

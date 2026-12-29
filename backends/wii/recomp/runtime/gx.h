@@ -230,14 +230,21 @@ unsigned gx_tev_read(TevKey *key, TevValues *values);
 void gx_tev_reads(const TevKey *key, unsigned *maps, unsigned *coordinates, unsigned *channels);
 void gx_tev_write_shader(const TevKey *key, int bounding_box, ShaderText *text);
 // A stand-in for a key whose shader a console without a compiler doesn't have (gx_shader.c, the Switch's
-// pack): one stage, the wanted key's first plain texture times its first vertex colour, with everything
-// that decides which pixels are written kept (alpha test, depth, fog, constant alpha, logic help). It
-// reads only what the wanted key read, so the same vertex shader feeds it. Returns 0 where no stand-in
-// is safe (no texture and no colour to show, or depth from a texture); the draw is then left out.
+// pack): one or two stages. Followed back through the stages, the color is its first texture times its
+// vertex color (or two registers blended by the texture, as text is), and the alpha its textures, a mask
+// too, times its vertex color or constant. Everything else that decides which pixels are written is kept
+// (alpha test, depth, fog, constant alpha, logic help). It reads only what the wanted key read, so the same
+// vertex shader feeds it. Returns 0 where no stand-in is safe: with depth from a texture.
 int gx_tev_fallback_key(const TevKey *wanted, TevKey *out);
 unsigned gx_tev_apply(TevKey *key);
 
 void gx_transform_read(TevKey *tev, VertexKey *key);
+// The same for a vertex key. Where each vertex lands, the inputs, and every output with its shape are the
+// wanted key's, so any fragment shader made for that one is fed. Lights are left out (a channel with some
+// gives its base color, the material's or the vertex's, as if fully lit; one with only ambient light keeps
+// it), but for the one an emboss coordinate moves by. It reads only blocks gx_transform_apply fills for the
+// wanted key. Never refuses one today (1). A key with no lights draws the same picture as its stand-in.
+int gx_transform_fallback_key(const VertexKey *wanted, VertexKey *out);
 unsigned gx_channels_counted(void);
 void gx_transform_write_shader(const VertexKey *key, ShaderText *text);
 void gx_transform_apply(const VertexKey *key);

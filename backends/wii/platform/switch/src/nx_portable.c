@@ -12,7 +12,7 @@
 #include "nx_wii.h"
 #include "nx_census.h"
 #include "nx_dev.h"
-#include "gx_zones.h"
+#include "../../../recomp/runtime/gx_zones.h"
 
 // 32 kHz to 48 kHz, one input frame late: out[i] sits at input frame i * 2 / 3 - 1, between
 // two read frames, with `last` the frame before in[0]. So it never reads ahead of in[].

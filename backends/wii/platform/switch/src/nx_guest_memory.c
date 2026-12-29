@@ -66,10 +66,17 @@ static Handle own_process(void) {
   return received_self;
 }
 
+enum { BIG_BLOCK = 0x200000 };
+static int align_2m;
+
 // Moves `bytes` of fresh zeroed heap to window offset `at`. 0 on success.
 static int map_part(uint32_t at, uint32_t bytes) {
   uint32_t rounded = (bytes + 0xfffu) & ~0xfffu;
-  void *source = aligned_alloc(0x1000, rounded);
+  // NX_WII_RAM_ALIGN_2M=1: a part of whole 2 MiB pieces comes from heap on a 2 MiB line (and the window sits on
+  // one, below), so the kernel can map it in 2 MiB blocks where the heap behind it is in one piece: fewer TLB
+  // misses over the guest's 88 MiB. Whether it does, and what that is worth, only hardware timing shows.
+  size_t line = align_2m && rounded >= BIG_BLOCK && !(rounded & (BIG_BLOCK - 1)) ? BIG_BLOCK : 0x1000;
+  void *source = aligned_alloc(line, rounded);
   if (!source) {
     nx_wii_log("guest memory: no heap for %u KiB at %08x", rounded >> 10, at);
     return -1;
@@ -103,10 +110,13 @@ void guest_memory_reserve(void) {
   // NX_WII_WINDOW=code takes the code region at once (to test that path where the stack region has room).
   const char *where = getenv("NX_WII_WINDOW");
   void *at = 0;
+  const char *big = getenv("NX_WII_RAM_ALIGN_2M");
+  align_2m = big && !strcmp(big, "1");
+  size_t slack = align_2m ? BIG_BLOCK : 0;  // Room to start the window on a 2 MiB line.
   if (!where || strcmp(where, "code")) {
     virtmemLock();
-    at = virtmemFindStack(size, 0x10000);
-    if (at) reservation = virtmemAddReservation(at, size);
+    at = virtmemFindStack(size + slack, 0x10000);
+    if (at) reservation = virtmemAddReservation(at, size + slack);
     virtmemUnlock();
   }
   if (!at || !reservation) {
@@ -114,8 +124,8 @@ void guest_memory_reserve(void) {
     if (envIsSyscallHinted(0x77) && envIsSyscallHinted(0x73)) self = own_process();
     if (self != INVALID_HANDLE) {
       virtmemLock();
-      at = virtmemFindCodeMemory(size, 0x10000);
-      if (at) reservation = virtmemAddReservation(at, size);
+      at = virtmemFindCodeMemory(size + slack, 0x10000);
+      if (at) reservation = virtmemAddReservation(at, size + slack);
       virtmemUnlock();
       in_code_region = at && reservation;
     }
@@ -126,6 +136,10 @@ void guest_memory_reserve(void) {
       exit(1);
     }
     nx_wii_log("guest memory: the stack region has no room; window in the code region");
+  }
+  if (align_2m) {
+    at = (void *)(((uintptr_t)at + BIG_BLOCK - 1) & ~(uintptr_t)(BIG_BLOCK - 1));
+    nx_wii_log("guest memory: window and its large parts on 2 MiB lines (NX_WII_RAM_ALIGN_2M=1)");
   }
   guest_window = at;
   if (map_part(MEM1_START, MEM1_SIZE) || map_part(MEM2_START, MEM2_SIZE) || map_part(LOCKED_CACHE_PHYSICAL, LOCKED_CACHE_SIZE)) {

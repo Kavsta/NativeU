@@ -298,6 +298,109 @@ static void test_gx(void) {
   CHECK(nl_gx_set_array(&c) == 1 && sent("08 A1 10001000 08 B1 0000000C"), "GXSetArray (NBT is the normals' array)");
 }
 
+// The memory and string rows (batch mem1) against plain byte loops written from their description, and the guards.
+#define MA 0x80020000u
+#define MB 0x80028000u
+#define DELAY 0x80030000u
+static Cpu mem_cpu(uint32_t r3, uint32_t r4, uint32_t r5) {
+  Cpu c; memset(&c, 0x11, sizeof c);
+  c.r[1] = 0x80010000u; c.r[3] = r3; c.r[4] = r4; c.r[5] = r5; c.lr = 0x80001234u; c.ca = 0;
+  return c;
+}
+static void test_memory(void) {
+  static uint8_t want[1024], line[1024];
+  uint8_t* m = ppc_ptr(MA);
+  int bad = 0, regs = 0;
+  for (int n = 0; n < 300; n++)  // every length and alignment, overlaps on both sides
+    for (int by = -40; by <= 40; by += 1 + (n + by & 3)) {
+      for (int i = 0; i < 1024; i++) m[i] = line[i] = (uint8_t)(i * 13 + n);
+      const int from = 100 + (n & 7);
+      memcpy(want, line, sizeof want);
+      for (int i = 0; i < n; i++) want[from + by + i] = line[from + i];
+      Cpu c = mem_cpu(MA + from + by, MA + from, n);
+      bad += nl_c_memmove(&c) != 1 || memcmp(m, want, sizeof want);
+      regs += c.r[3] != MA + from + by || c.ctr != (n && by ? 0 : 0x11111111u);
+      // upwards the source ends past, or on, its last byte; downwards, or byte by byte, it is as it was
+      regs += by < 0 && n >= 128 && !(by & 7) ? c.r[4] - (MA + from + n - 1) > 1 : by < 0 && n > 20 && n < 128 && !(by & 3) ? c.r[4] - (MA + from + n - 1) > 1 : c.r[4] != MA + from;
+      if (n >= 128 && by && !(by & 7)) regs += c.f[1] == mem_cpu(0, 0, 0).f[1];  // the last block's doubles
+    }
+  CHECK(!bad && !regs, "memmove: %d wrong, %d with a wrong register", bad, regs);
+  for (int n = 0; n < 300; n++)
+    for (int at = 0; at < 8; at++) {
+      const uint8_t v = n % 3 ? 0xA0 + at : 0;
+      for (int i = 0; i < 1024; i++) m[i] = want[i] = (uint8_t)i;
+      for (int i = 0; i < n; i++) want[64 + at + i] = v;
+      Cpu c = mem_cpu(MA + 64 + at, 0xFFFFFF00u | v, n);
+      bad += nl_c_memset(&c) != 1 || memcmp(m, want, sizeof want) || r32(c.r[1] + 4) != c.lr;
+      regs += c.r[3] != MA + 64 + at || c.r[4] != (n >= 32 && v ? v | v << 8 : 0xFFFFFF00u | v) || c.ca != (n != 0);
+    }
+  CHECK(!bad && !regs, "memset: %d wrong, %d with a wrong register", bad, regs);
+  static const uint32_t away[] = {0xCC008000u, 0xCD000000u, 0xC8000000u, 0xE0000000u, 0x81800000u, 0x94000000u, 0x817FFFFFu, 0x93FFFFFFu, 0x20000000u};
+  for (unsigned i = 0; i < sizeof away / sizeof away[0]; i++) {
+    Cpu c = mem_cpu(away[i], MA, 2); CHECK(nl_c_memmove(&c) == 0, "memmove to %08X hands back", away[i]);
+    c = mem_cpu(MA, away[i], 2); CHECK(nl_c_memmove(&c) == 0, "memmove from %08X hands back", away[i]);
+    c = mem_cpu(away[i], 0, 2); CHECK(nl_c_memset(&c) == 0, "memset at %08X hands back", away[i]);
+    c = mem_cpu(away[i], MA, 0); CHECK(nl_c_memmove(&c) == 1 && nl_c_memset(&c) == 1, "no bytes, nothing touched");
+    if ((away[i] & 0xFFFF) == 0xFFFF) wr8s(away[i], 'x');
+    c = mem_cpu(away[i], MA, 0); CHECK(nl_c_strlen(&c) == 0, "strlen at %08X hands back", away[i]);
+    if ((away[i] & 0xFFFF) == 0xFFFF) wr8s(MA, 'x');
+    c = mem_cpu(away[i], MA, 2); CHECK(nl_c_strcmp(&c) == 0 && nl_c_strncmp(&c) == 0, "strcmp at %08X hands back", away[i]);
+    c = mem_cpu(MA, away[i], 2); CHECK(nl_c_strcmp(&c) == 0 && nl_c_strncmp(&c) == 0, "strcmp with %08X hands back", away[i]);
+  }
+  Cpu c = mem_cpu(MA, MB, 0x10000); CHECK(nl_c_memmove(&c) == 1, "64 KiB is taken");
+  c = mem_cpu(MA, MB, 0x10001); CHECK(nl_c_memmove(&c) == 0 && nl_c_memset(&c) == 0, "more is the game's");
+  c = mem_cpu(MA, (MA + 8) ^ 0x40000000u, 64); CHECK(nl_c_memmove(&c) == 0, "an overlap through the other mirror hands back");
+  c = mem_cpu(MA, MB ^ 0x40000000u, 64); CHECK(nl_c_memmove(&c) == 1, "no overlap: any mirror");
+  c = mem_cpu(0x80010004u, 0, 4); CHECK(nl_c_memset(&c) == 0, "a fill over the saved lr hands back");
+  c = mem_cpu(0x80010008u, 0, 4); CHECK(nl_c_memset(&c) == 1, "above it is fine");
+}
+static void test_strings(void) {
+  int bad = 0;
+  for (int n = 0; n < 40; n++) for (int x = 0; x < 8; x++) for (int y = 0; y < 8; y++) for (int kind = 0; kind < 4; kind++) {
+    uint8_t* a = ppc_ptr(MA + x); uint8_t* b = ppc_ptr(MB + y);
+    memset(ppc_ptr(MA), 0xEE, 128); memset(ppc_ptr(MB), 0xDD, 128);
+    for (int i = 0; i < n; i++) a[i] = b[i] = (uint8_t)(1 + (i * 37 + n) % 255);
+    a[n] = b[n] = 0;
+    int at = n;  // where it ends
+    if (kind && n) {
+      at = (n * 5 + x) % n;
+      if (kind == 1) a[at] = 0; else if (kind == 2) b[at] = 0; else b[at] = b[at] == 0xFF ? 1 : 0xFF;
+    }
+    const uint32_t want = (uint32_t)a[at] - b[at];
+    Cpu c = mem_cpu(MA + x, MB + y, 0);
+    bad += nl_c_strcmp(&c) != 1 || c.r[3] != want || c.r[4] != MB + y + at;
+    for (int most = 0; most < n + 10; most++) {
+      c = mem_cpu(MA + x, MB + y, most);
+      bad += nl_c_strncmp(&c) != 1 || c.r[3] != (at < most ? want : 0) || c.r[4] != MB + y + (at < most ? at : most - 1) || c.ca != 1;
+    }
+    c = mem_cpu(MB + y, 0, 0);
+    const uint32_t len = (uint32_t)strlen((char*)b);
+    bad += nl_c_strlen(&c) != 1 || c.r[3] != len || c.r[4] != MB + y + len;
+  }
+  CHECK(!bad, "strings: %d wrong", bad);
+  memset(ppc_ptr(MA), 'x', 0x10008);
+  Cpu c = mem_cpu(MA, MA, 0); CHECK(nl_c_strlen(&c) == 0 && nl_c_strcmp(&c) == 0, "over 64 KiB hands back");
+}
+static void test_delay(void) {
+  // one channel's line of 4 samples: 128 of 128 of the input kept, half of the delayed sample out and back in
+  for (uint32_t i = 0; i < 0x4000; i += 4) w32(DELAY + i, 0);
+  for (int k = 0; k < 3; k++) {
+    w32(DELAY + 4 * k, DELAY + 0x100 + 0x40 * k);
+    w32(DELAY + 0x80 + 4 * k, DELAY + 0x1000 + 0x400 * k);
+    w32(DELAY + 0x1000 + 0x400 * k, 0x1000 << k);
+  }
+  w32(DELAY + 0x10, 4); w32(DELAY + 0x18, 64); w32(DELAY + 0x28, 0); w32(DELAY + 0x2C, 64);
+  Cpu c = mem_cpu(DELAY + 0x80, DELAY, 0);
+  CHECK(nl_axfx_delay_kernel(&c) == 1 && c.ctr == 0 && c.r[3] == DELAY + 0x80, "the delay ran");
+  int bad = 0;
+  for (int k = 0; k < 3; k++) for (int i = 0; i < 96; i++)
+    bad += r32(DELAY + 0x1000 + 0x400 * k + 4 * i) != (i && i % 4 == 0 && i / 4 < 32 ? (uint32_t)(0x1000 << k) >> (i / 4) : 0);
+  CHECK(!bad && r32(DELAY + 0x0C) == 0, "echoes every 4 samples, each half as loud (%d wrong)", bad);
+  w32(DELAY + 0x0C, 4); c = mem_cpu(DELAY + 0x80, DELAY, 0); CHECK(nl_axfx_delay_kernel(&c) == 0, "an index past the line hands back");
+  w32(DELAY + 0x0C, 0); w32(DELAY + 4, 0xCC008000u); CHECK(nl_axfx_delay_kernel(&c) == 0, "a line in the hardware hands back");
+  w32(DELAY + 0x34, 3); CHECK(nl_axfx_delay_kernel(&c) == 1 && r32(DELAY + 0x34) == 1, "busy: bit 1 cleared, nothing else");
+}
+
 int main(void) {
   if (mmap(GUEST_BASE, 0x40000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != GUEST_BASE) return 3;
   test_words();
@@ -305,6 +408,9 @@ int main(void) {
   test_concat();
   test_reverb();
   test_gx();
+  test_memory();
+  test_strings();
+  test_delay();
   printf(failures ? "%d failures\n" : "all passed\n", failures);
   return failures != 0;
 }

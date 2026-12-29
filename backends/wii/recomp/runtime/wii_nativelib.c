@@ -5,7 +5,7 @@
 // (0 = not decided yet, 1 = on, 2 = off). The first call of any row reads the words once (after the env file):
 //   WII_NATIVE=0             every row off (the game's own code, kept in the build as s_X_game)
 //   WII_NATIVE_OFF=a,b       these rows off (names as in wii_nativelib.py; an unknown name is reported); a batch's
-//                            name (gx1 .. gx5) stands for its rows
+//                            name (gx1 .. gx5, mem1) stands for its rows
 //   WII_NATIVE_<ROW>=0|1     one row (name upper-cased, e.g. WII_NATIVE_PS_MTX_CONCAT=0); wins over the two above
 //   WII_NATIVE_COUNT=1       calls and guard fallbacks per row, "[native] rows: ..." at the exit (and every 262144 calls of a row)
 // Titles without rows never call in here.
@@ -85,7 +85,7 @@ static void decide_now(void) {
     size_t n = strlen(to);
     snprintf(to + n, sizeof on - n, "%s%s", n ? " " : "", wii_nl_rows[i]);
   }
-  // "on" is the run-time word's side: a row runs only where the translation placed it (its log lists them; the gx
+  // "on" is the run-time word's side: a row runs only where the translation placed it (its log lists them; the
   // batches are placed only with their translation word).
   fprintf(stderr, "[native] rows on: %s; off: %s%s\n", on[0] ? on : "-", off[0] ? off : "-",
           unknown ? " (WII_NATIVE_OFF names a row that does not exist)" : "");
