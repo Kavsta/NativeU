@@ -82,17 +82,35 @@ void locked_cache_transfer(void);
 // Writing WPAR resets the CPU's write-gather pipe, dropping bytes it hadn't sent, as
 // Dolphin's GPFifo does (gx_fifo.c). GXBeginDisplayList relies on it.
 void graphics_pipe_reset(void);
+// The linear pipe (gx_fifo.c): on while stores go straight to the commands ring. hardware.c settles it before
+// any other register access: 0 brings the FIFO's write registers up to date, 1 also leaves the linear mode
+// (the FIFO's memory complete, a part burst back in gx_pipe) before a register write can change the FIFO.
+extern int gx_linear_active;
+void gx_linear_settle(int leave);
 // The pipe's burst being filled (gx_fifo.c). With WII_RECOMP_PIPE_INLINE (the Switch build) a
 // store to the pipe that doesn't finish a burst is appended here inline, without hw_write;
 // gx_fifo.c turns that on (`on`) only for WII_RECOMP_PIPE_FAST=1, and the store that fills
 // the burst, or any while EFB pokes wait, still goes the whole way.
-typedef struct { uint8_t bytes[32]; uint32_t used; int on; } GxPipe;
+// WII_RECOMP_PIPE_LINEAR=1 (the Switch: NX_WII_LINEAR_PIPE=1): while the FIFO is the live, linked one, a
+// store goes straight into the commands thread's ring at lin_at, up to lin_end (gx_fifo.c opens that window);
+// closed, both are 0 and the test fails. The FIFO's memory and write registers follow on the commands thread
+// and at the next register access (gx_fifo.c, linear pipe).
+typedef struct { uint8_t bytes[32]; uint32_t used; int on; uint8_t *lin_at, *lin_end; } GxPipe;
 extern GxPipe gx_pipe;
 #ifdef WII_RECOMP_PIPE_INLINE
 extern int gx_efb_pokes_waiting;
 static inline int pipe_append(uint32_t a, uint32_t v, int n) {
-  if (a - 0xcc008000u >= 0x1000u || !gx_pipe.on || gx_pipe.used + (uint32_t)n >= 32u || gx_efb_pokes_waiting) return 0;
-  uint8_t *at = gx_pipe.bytes + gx_pipe.used;
+  if (a - 0xcc008000u >= 0x1000u) return 0;
+  uint8_t *at = gx_pipe.lin_at;
+  if ((uintptr_t)gx_pipe.lin_end - (uintptr_t)at >= (uintptr_t)n) {  // The linear window: one test, one store.
+    if (n == 4) { uint32_t s = __builtin_bswap32(v); memcpy(at, &s, 4); }
+    else if (n == 2) { uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(at, &s, 2); }
+    else at[0] = (uint8_t)v;
+    gx_pipe.lin_at = at + n;
+    return 1;
+  }
+  if (!gx_pipe.on || gx_pipe.used + (uint32_t)n >= 32u || gx_efb_pokes_waiting) return 0;
+  at = gx_pipe.bytes + gx_pipe.used;
   if (n == 4) { uint32_t s = __builtin_bswap32(v); memcpy(at, &s, 4); }
   else if (n == 2) { uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(at, &s, 2); }
   else at[0] = (uint8_t)v;

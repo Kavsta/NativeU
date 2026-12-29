@@ -6,16 +6,44 @@
 // environment asks; prints what the chip read, the FIFO's memory and its registers as digests.
 #define FIFO_STUBS_OWN_HW_WRITE
 #define FIFO_STUBS_OWN_RECORD
+#define FIFO_STUBS_OWN_POKES
 #include "../../recomp/runtime/gx_fifo.c"
 #include "../../recomp/runtime/gx_zones.c"
 #include "../../recomp/runtime/timeline.c"
+#include "../../recomp/runtime/dff.c"
 #include "../harness.h"
 #include "fifo_stubs.h"
 void raise_irq(int b) {}
 void clear_irq(int b) {}
 void gap_hit(const char *i, uint32_t d) {}
 enum { VERTEX_BYTES = 7 };
-uint32_t gx_vertices_size(int f, int c) { return (uint32_t)c * VERTEX_BYTES; }
+// A recording's draws take their real sizes, from its vertex formats (gx_vertex.c's vertex_bytes, written out
+// again here as that file can't be built beside these stubs); made-up commands take VERTEX_BYTES a vertex.
+static int real_sizes;
+static uint32_t field(uint32_t v, int low, int count) { return (v >> low) & ((1u << count) - 1); }
+static uint32_t kind_bytes(uint32_t kind, uint32_t direct) { return kind == 1 ? direct : kind == 2 ? 1 : kind == 3 ? 2 : 0; }
+static uint32_t component(uint32_t type) { return type == 4 ? 4 : type >= 2 ? 2 : 1; }
+static uint32_t recorded_vertex_bytes(int v) {
+  uint32_t low = gx.cp[0x50], high = gx.cp[0x60], a = gx.cp[0x70 + v], b = gx.cp[0x80 + v], c = gx.cp[0x90 + v];
+  static const uint32_t color_sizes[] = {2, 3, 4, 2, 3, 4};
+  static const struct { int word, count, type; } layout[8] = {{0, 21, 22}, {1, 0, 1}, {1, 9, 10}, {1, 18, 19}, {1, 27, 28}, {2, 5, 6}, {2, 14, 15}, {2, 23, 24}};
+  const uint32_t words[3] = {a, b, c};
+  uint32_t size = low & 1, normal = field(low, 11, 2), normal_components = field(a, 9, 1) ? 9 : 3;
+  for (int i = 0; i < 8; i++) size += field(low, 1 + i, 1);
+  size += kind_bytes(field(low, 9, 2), (field(a, 0, 1) ? 3 : 2) * component(field(a, 1, 3)));
+  size += kind_bytes(normal, normal_components * component(field(a, 10, 3))) *
+          (field(a, 31, 1) && normal_components == 9 && normal >= 2 ? 3 : 1);
+  for (int i = 0; i < 2; i++) {
+    uint32_t type = field(a, i ? 18 : 14, 3);
+    size += kind_bytes(field(low, i ? 15 : 13, 2), color_sizes[type > 5 ? 0 : type]);
+  }
+  for (int i = 0; i < 8; i++) {
+    uint32_t word = words[layout[i].word];
+    size += kind_bytes(field(high, i * 2, 2), (field(word, layout[i].count, 1) ? 2 : 1) * component(field(word, layout[i].type, 3)));
+  }
+  return size;
+}
+uint32_t gx_vertices_size(int f, int c) { return (real_sizes ? recorded_vertex_bytes(f & 7) : VERTEX_BYTES) * (uint32_t)c; }
 int gx_read_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }
 
 // What the chip read: every command, in order, whole.
@@ -32,9 +60,19 @@ void gx_record_command(const uint8_t *b, uint32_t c) {
 }
 
 static size_t pipe_calls, stores;  // Pipe stores that reached hw_write, and all of them.
+// EFB pokes (gx_efb.c): sent before the pipe's next byte. Each records how many stores came before it.
+static size_t pokes_raised_at = (size_t)-1, poke_misses, pokes_sent;
+void gx_efb_send_pokes(void) {
+  if (!gx_efb_pokes_waiting) return;
+  gx_efb_pokes_waiting = 0;
+  pokes_sent++;
+  if (stores - pokes_raised_at > 1) poke_misses++;  // By the next register write, or in the next store.
+}
 void hw_write(uint32_t a, uint32_t v, int n) {  // As hardware.c's: the pipe, else a register.
   if (a - PIPE_FIRST <= PIPE_LAST - PIPE_FIRST) { pipe_calls++; graphics_pipe_write(v, n); return; }
+  if (gx_linear_active) gx_linear_settle(1);
   hw_registers_written++;
+  if (gx_efb_pokes_waiting) gx_efb_send_pokes();
   if (!graphics_write(a, v, n)) hw_poke(a, v, n);
 }
 
@@ -140,7 +178,8 @@ static void command_lengths(void) {
   CHECK_EQ(command_bytes(draw, 0), 0);
 }
 
-enum { BASE = 0x100000, END = BASE + 0x10000 - 4, OTHER = 0x140000, OTHER_END = OTHER + 0x8000 - 4 };
+// FIFOs off any power of two in place and size, as the SDK's are (a mistake in the turn-over sums shows).
+enum { BASE = 0x1003a0, END = BASE + 0xfe60 - 4, OTHER = 0x140ae0, OTHER_END = OTHER + 0x7f20 - 4 };
 static size_t handed_saw;
 static void count_parsed(void *argument) { (void)argument; handed_saw = seen_commands; }
 
@@ -152,6 +191,8 @@ static uint64_t fnv(const uint8_t *p, size_t n) {
 
 // Stores of 1, 2 and 4 bytes, as the game's code makes them (wr8/16/32: cpu.h).
 static void store(const uint8_t *p, int n) {
+  // The linear pipe shows the chip at least every block (WII_RECOMP_PIPE_LINEAR_BLOCK).
+  if (gx_linear_active && stores % 97 == 0) CHECK(gx_linear_unshown() <= lin.block + BURST_BYTES);
   stores++;
   uint32_t v = 0;
   for (int i = 0; i < n; i++) v = v << 8 | p[i];
@@ -181,7 +222,28 @@ static void move_fifo(uint32_t base, uint32_t end) {
 // The game points the pipe somewhere else for a while (GXRedirectWriteGatherPipe): the CPU's
 // FIFO registers only, the chip's left alone. What it writes lands there, not in the chip.
 enum { ASIDE = 0x180000 };
+static uint32_t game_peek(uint32_t a, int n) {  // A register read as the game makes it (hardware.c's hw_read settles first).
+  if (gx_linear_active) {
+    gx_linear_settle(0);
+    CHECK_EQ(gx_linear_unshown(), (uint64_t)gx_pipe_part_bytes());  // Every whole burst shown at a register read.
+  }
+  return hw_peek(a, n);
+}
+// The game raises EFB pokes (a write to the picture's memory: hardware.c leaves the linear pipe first).
+static void raise_pokes(void) {
+  if (gx_linear_active) gx_linear_settle(1);
+  gx_efb_pokes_waiting = 1;
+  pokes_raised_at = stores;
+}
+// A WPAR write with a part burst in the pipe: those bytes are dropped (GXBeginDisplayList's reset).
+static void reset_with_part(void) {
+  int junk = 1 + (int)(next_random() % 31);
+  for (int i = 0; i < junk; i++) { uint8_t nop = COMMAND_NOP; store(&nop, 1); }  // Never reaches the chip.
+  graphics_pipe_reset();
+  CHECK_EQ(gx_pipe_part_bytes(), 0);
+}
 static void redirect_pipe(void) {
+  if (gx_linear_active) gx_linear_settle(0);
   uint32_t base = hw_peek(PI_FIFO_BASE, 4), end = hw_peek(PI_FIFO_END, 4), write = hw_peek(PI_FIFO_WRITE, 4);
   size_t before = seen_commands;
   hw_write(PI_FIFO_BASE, ASIDE, 4);
@@ -190,7 +252,7 @@ static void redirect_pipe(void) {
   uint8_t *aside = host(0x80000000u | ASIDE);
   memset(aside, 0, 64);
   for (int i = 0; i < 16; i++, stores++) wr32(PIPE_FIRST, 0x61f30000u | (uint32_t)i);  // BP words, 64 bytes: two bursts.
-  CHECK_EQ(hw_peek(PI_FIFO_WRITE, 4), ASIDE + 64);
+  CHECK_EQ(game_peek(PI_FIFO_WRITE, 4), ASIDE + 64);
   CHECK_EQ(aside[0], 0x61);
   CHECK_EQ(aside[63], 15);
   hw_write(PI_FIFO_BASE, base, 4);
@@ -252,6 +314,8 @@ static void ring_split_test(void) {
   ring_copies = 0;
 }
 
+static uint64_t sync_digest;
+static size_t syncs;
 static void pipe_test(size_t total) {
   hw_write(PI_FIFO_BASE, BASE, 4);
   hw_write(PI_FIFO_END, END, 4);
@@ -277,32 +341,101 @@ static void pipe_test(size_t total) {
       sent += (size_t)n;
     }
     // The game writes a register now and then (the same value: the FIFO stays as it is).
-    if (commands % 3001 == 0) hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+    if (commands % 3001 == 0) {
+      hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+      // After a register write: the FIFO's memory and every position as the game would read them.
+      sync_digest = sync_digest * 31 + fnv(host(0x80000000u | BASE), OTHER_END + 4 - BASE);
+      sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
+      syncs++;
+    }
+    if (commands % 577 == 0) {  // A register read (as the SDK's GXGetFifoPtrs): the positions only.
+      sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
+      syncs++;
+    }
     if (commands % 4999 == 0) hw_write(PI_FIFO_BASE, hw_peek(PI_FIFO_BASE, 4), 4);
     // A sync point: the bytes flushed with NOPs (as GXFlush), then work handed to the chip
     // runs after every command before it.
     if (commands % 7919 == 0) {
-      while (gx_pipe.used) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; sent++; commands++; }
+      while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; sent++; commands++; }
       gx_run_on_graphics(count_parsed, 0);
       CHECK_EQ(handed_saw, commands);
       handed_checks++;
+      if (handed_checks % 2 == 0) reset_with_part();
+      if (handed_checks % 5 == 2) raise_pokes();
       if (handed_checks % 4 == 1) redirect_pipe();
       if (handed_checks % 3 == 0) move_fifo(handed_checks % 2 ? OTHER : BASE, handed_checks % 2 ? OTHER_END : END);
     }
   }
-  while (gx_pipe.used) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; commands++; }
+  while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); made[made_bytes++] = COMMAND_NOP; commands++; }
+  if (gx_linear_active) gx_linear_settle(1);  // The game's next register access: memory and registers up to date.
   while (graphics_busy()) sched_yield();
   gx_run_on_graphics(count_parsed, 0);  // Also orders what the commands thread recorded before this thread reads it.
   CHECK_EQ(seen_commands, commands);
   CHECK(seen_bytes == made_bytes && !memcmp(seen, made, made_bytes));
   CHECK(handed_checks > (int)(total >> 23));
+  CHECK_EQ(poke_misses, 0);
+  printf("linear: entries %llu leaves %llu\n", (unsigned long long)lin.entries, (unsigned long long)lin.leaves);
+  printf("pokes: %zu sent\n", pokes_sent);
   printf("modes: threaded %d, plain ring %d, fast %d; bursts %zu fast %llu; stores %zu through hw_write %zu\n", threaded,
          ring_copies, pipe_fast, made_bytes / BURST_BYTES, (unsigned long long)fast_bursts, stores, pipe_calls);
-  printf("pipe: %zu commands, %zu bytes, read %llx, fifo %llx, "
-         "registers %x %x %x\n", seen_commands, made_bytes,
+  printf("pipe: %zu commands, %zu bytes, %zu syncs %llx, read %llx, fifo %llx, "
+         "registers %x %x %x\n", seen_commands, made_bytes, syncs, (unsigned long long)sync_digest,
          (unsigned long long)fnv(seen, seen_bytes), (unsigned long long)fnv(host(0x80000000u | BASE), OTHER_END + 4 - BASE),
          hw_peek(PI_FIFO_WRITE, 4), read_pair(CP_FIFO_READ), read_pair(CP_FIFO_WRITE));
   free(made);
+}
+
+// A recorded stream (a Dolphin FIFO recording's frames, recomp/runtime/dff.c): its bytes through the pipe's
+// stores in random sizes, with register reads and writes between, as pipe_test. The test's command lengths
+// (VERTEX_BYTES) aren't the recording's, so the chip reads them as other commands, the same way in every mode:
+// what counts is that every mode reads the same, leaves the same FIFO and shows the same registers.
+static void recorded_test(const char *path, int frames) {
+  Dff *recording = dff_load(path);
+  real_sizes = 1;
+  for (int i = 0; i < DFF_CP_WORDS; i++) gx.cp[i] = recording->cp[i];
+  gx_cp_written++;
+  hw_write(PI_FIFO_BASE, BASE, 4);
+  hw_write(PI_FIFO_END, END, 4);
+  hw_write(PI_FIFO_WRITE, BASE, 4);
+  write_pair(CP_FIFO_BASE, BASE);
+  write_pair(CP_FIFO_END, END);
+  write_pair(CP_FIFO_READ, BASE);
+  write_pair(CP_FIFO_WRITE, BASE);
+  hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+  gx_recording = 1;
+  seen_bytes = seen_commands = 0;
+  size_t bytes = 0, reads = 0;
+  if (frames <= 0 || (uint32_t)frames > recording->frame_count) frames = (int)recording->frame_count;
+  for (int f = 0; f < frames; f++) {
+    const DffFrame *frame = &recording->frames[f];
+    for (uint32_t at = 0; at < frame->fifo_bytes;) {
+      int n = (int)(1u << (next_random() % 3));
+      if (at + (uint32_t)n > frame->fifo_bytes) n = 1;
+      store(frame->fifo + at, n);
+      at += (uint32_t)n;
+      bytes += (size_t)n;
+      if (next_random() % 4096 == 0) {
+        sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
+        reads++;
+      }
+    }
+    // The frame's end: the SDK's flush pads the burst, then a register write (as GXSetDrawDone's chain does).
+    while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); bytes++; }
+    hw_write(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_LINK, 2);
+    sync_digest = sync_digest * 31 + fnv(host(0x80000000u | BASE), END + 4 - BASE);
+    sync_digest = sync_digest * 31 + game_peek(PI_FIFO_WRITE, 4) + read_pair(CP_FIFO_READ) * 7ull + read_pair(CP_FIFO_WRITE) * 13ull;
+  }
+  // The longest command (an XF block of 64 K words) cut off by the end is finished by NOPs.
+  for (int i = 0; i < 262208; i++) { uint8_t nop = COMMAND_NOP; store(&nop, 1); bytes++; }
+  while (gx_pipe_part_bytes()) { uint8_t nop = COMMAND_NOP; store(&nop, 1); bytes++; }
+  if (gx_linear_active) gx_linear_settle(1);
+  while (graphics_busy()) sched_yield();
+  gx_run_on_graphics(count_parsed, 0);
+  printf("linear: entries %llu leaves %llu\n", (unsigned long long)lin.entries, (unsigned long long)lin.leaves);
+  printf("recorded: %d frames, %zu bytes, %zu reads, chip read %zu bytes %zu commands %llx, syncs %llx, fifo %llx, registers %x %x %x\n",
+         frames, bytes, reads, seen_bytes, seen_commands, (unsigned long long)fnv(seen, seen_bytes), (unsigned long long)sync_digest,
+         (unsigned long long)fnv(host(0x80000000u | BASE), END + 4 - BASE), hw_peek(PI_FIFO_WRITE, 4), read_pair(CP_FIFO_READ),
+         read_pair(CP_FIFO_WRITE));
 }
 
 int main(int count, char **arguments) {
@@ -314,6 +447,8 @@ int main(int count, char **arguments) {
     command_lengths();
     ring_test();
     ring_split_test();
+  } else if (!strcmp(what, "recorded")) {
+    recorded_test(arguments[2], count > 3 ? atoi(arguments[3]) : 0);
   } else if (!strcmp(what, "breakpoint")) {
     breakpoint_test();
   } else {

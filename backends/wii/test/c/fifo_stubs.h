@@ -4,7 +4,9 @@
 // what it watches, stay in it.
 #pragma once
 int gx_efb_pokes_waiting;
+#ifndef FIFO_STUBS_OWN_POKES
 void gx_efb_send_pokes(void) {}
+#endif
 void stage_add(int s, uint64_t t) {}
 void stage_note(int kind) {}
 const Title *title = &(Title){0};

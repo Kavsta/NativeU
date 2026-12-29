@@ -89,6 +89,14 @@ class Runtime(unittest.TestCase):
         game = float(re.match(r"cpu game (\S+) commands -1.000 frames 30 mmio 0$", lines[1]).group(1))
         self.assertGreater(game, 0.1)  # The loop's time, spread over 30 frames.
 
+    def test_interrupt_zone(self):
+        """threads.c: an interrupt handler's time is ZONE_GAME_IRQ; the interrupted code goes on in its own zone."""
+        program = self.compile([HERE / "c/test_threads_zones.c", RUNTIME / "threads.c", RUNTIME / "gx_zones.c"])
+        quiet = {k: v for k, v in os.environ.items() if k != "WII_RECOMP_GX_ZONES"}
+        for mode in ("off", "on"):
+            result = subprocess.run([str(program), mode], capture_output=True, text=True, timeout=20, env=quiet)
+            self.assertEqual((result.returncode, result.stdout), (0, "ok\n"), mode + result.stdout + result.stderr)
+
     def test_gx_zones(self):
         program = self.compile([HERE / "c/test_gx_zones.c", RUNTIME / "gx_zones.c"])
         quiet = {k: v for k, v in os.environ.items() if k not in ("WII_RECOMP_GX_ZONES", "WII_RECOMP_CPU_LOG")}

@@ -176,6 +176,20 @@ int main(int count, char **arguments) {
   // pipe's fast path unless NX_WII_PIPE_FAST=0; NX_WII_PIPE_FAST=1 alone takes the fast path only.
   const char *pipe_fast = nx_wii_pipe_fast_word(getenv("NX_WII_GX_THREAD"), getenv("NX_WII_PIPE_FAST"));
   if (pipe_fast) setenv("WII_RECOMP_PIPE_FAST", pipe_fast, 1);
+  // Engine words (kirbyengine1), off unless exactly 1: NX_WII_LINEAR_PIPE (the pipe's stores straight into the
+  // commands ring, gx_fifo.c; needs the fast path), NX_WII_LINEAR_PIPE_BLOCK (bytes between showings, 4096),
+  // NX_WII_MIX_WORKER (the DSP's AX mix on a worker thread, ax.c; NX_WII_MIX_CORE, default 0).
+  {
+    int linear = nx_wii_word_on(getenv("NX_WII_LINEAR_PIPE")), mix = nx_wii_word_on(getenv("NX_WII_MIX_WORKER"));
+    const char *block = getenv("NX_WII_LINEAR_PIPE_BLOCK");
+    if (linear) setenv("WII_RECOMP_PIPE_LINEAR", "1", 1);
+    if (block && *block) setenv("WII_RECOMP_PIPE_LINEAR_BLOCK", block, 1);
+    if (mix) setenv("WII_RECOMP_MIX_WORKER", "1", 1);
+    nx_wii_log("switch: engine words NX_WII_LINEAR_PIPE=%d%s NX_WII_MIX_WORKER=%d", linear,
+               linear && !(pipe_fast && !strcmp(pipe_fast, "1")) ? " (ignored: the pipe's fast path is off)" : "", mix);
+  }
+  // NX_WII_PROF_SPLIT=1 (dev builds): the zones for the "[prof]" split lines (gx_deko.c prints them).
+  if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);
   nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
   // Game code from SWHD's translator: its interrupt ticker, now that env.txt's words are set
   // (NX_WII_TICK_CORE, WII_SWHD_TICK_US). Emit-form builds have none: "code: emit form".

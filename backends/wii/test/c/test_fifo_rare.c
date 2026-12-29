@@ -20,6 +20,9 @@ enum { BASE = 0x100000, END = BASE + 0x10000 - 4, LIMIT = BASE + 0x10000 };
 static void send(uint32_t value, int bytes) { graphics_write(PIPE_FIRST, value, bytes); }
 int main(void) {
   memory_start();
+  static const GxBackend none = {.name = "none"};
+  gx_backend = &none;  // The commands thread asks it for held pictures (it was 0: a crash now and then at exit).
+
   setenv("WII_RECOMP_GX_INLINE", "1", 1);  // The chip reads on this thread, so the test sees it finish.
 
   // The metrics command is one byte, and the BP command after it lands whole.

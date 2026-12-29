@@ -13,6 +13,9 @@ int gx_read_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }
 enum { BASE = 0x100000, END = BASE + 0x10000 - 4, LIMIT = BASE + 0x10000 };
 int main(void) {
   memory_start();
+  static const GxBackend none = {.name = "none"};
+  gx_backend = &none;  // The commands thread asks it for held pictures (it was 0: a crash now and then at exit).
+
   CHECK_EQ(ring_limit(END), LIMIT);
   CHECK_EQ(ring_limit(LIMIT), LIMIT);
   CHECK_EQ(ring_limit(LIMIT + 1), LIMIT + 32);

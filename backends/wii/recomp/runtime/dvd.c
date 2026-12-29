@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "drive.h"
 #include "gaps.h"
+#include "gx_zones.h"
 #include "ios.h"
 #include "ios_vectors.h"
 
@@ -163,7 +164,9 @@ int dvd_answer(uint32_t command, uint32_t request) {
   if (code == UNENCRYPTED_READ) return read_unencrypted((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
   if (code == READ) {
     uint64_t started = time_base();
+    int zone = gx_zone_enter(ZONE_GAME_DISC);
     int result = read_disc((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
+    gx_zone_leave(zone);
     stage_add(STAGE_DISC, time_base() - started);
     return result;
   }

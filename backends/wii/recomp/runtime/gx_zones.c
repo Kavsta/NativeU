@@ -36,13 +36,13 @@ void gx_zones_thread(int base) {
 }
 
 static const char *const zone_names[ZONE_COUNT] = {
-    "game", "ring-full", "handed", "idle", "audio", "parse", "draw", "vertex", "tev", "xf", "shader", "texture",
-    "state", "backend", "copy", "present", "clear", "fence", "acquire", "handed", "held", "yield", "idle"};
+    "game", "ring-full", "handed", "idle", "audio", "pipe", "disc", "irq", "parse", "draw", "vertex", "tev", "xf", "shader",
+    "texture", "state", "backend", "copy", "present", "clear", "fence", "acquire", "handed", "held", "yield", "idle", "run", "wait"};
 
 int gx_zones_format(const double *ms, char *out, int size) {
   int at = snprintf(out, (size_t)size, "zones");
   for (int zone = 0; zone < ZONE_COUNT && at < size; zone++) {
-    at += snprintf(out + at, (size_t)(size - at), "%s %s %.3f", zone == ZONE_GX_PARSE ? " | gx" : "", zone_names[zone], ms[zone]);
+    at += snprintf(out + at, (size_t)(size - at), "%s %s %.3f", zone == ZONE_GX_PARSE ? " | gx" : zone == ZONE_MIX_RUN ? " | mix" : "", zone_names[zone], ms[zone]);
   }
   return at < size ? at : size - 1;
 }
@@ -56,7 +56,7 @@ void gx_zones_second(unsigned frames) {
     ms[zone] = (double)(now - before[zone]) * scale;
     before[zone] = now;
   }
-  char line[512];
+  char line[640];
   gx_zones_format(ms, line, sizeof line);
   fprintf(stderr, "%s\n", line);
 }

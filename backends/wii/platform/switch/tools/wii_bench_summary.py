@@ -22,8 +22,9 @@ import re
 import statistics
 import sys
 
-ZONES = ["game", "ring-full", "handed", "idle", "audio", "gx-parse", "gx-draw", "gx-vertex", "gx-tev", "gx-xf", "gx-shader", "gx-texture",
-         "gx-state", "gx-backend", "gx-copy", "gx-present", "gx-clear", "gx-fence", "gx-acquire", "gx-handed", "gx-held", "gx-yield", "gx-idle"]
+ZONES = ["game", "ring-full", "handed", "idle", "audio", "pipe", "disc", "irq", "gx-parse", "gx-draw", "gx-vertex", "gx-tev", "gx-xf",
+         "gx-shader", "gx-texture", "gx-state", "gx-backend", "gx-copy", "gx-present", "gx-clear", "gx-fence", "gx-acquire", "gx-handed",
+         "gx-held", "gx-yield", "gx-idle", "mix-run", "mix-wait"]
 COLUMNS = ["tag", "seconds", "window", "fps", "fps_p10", "game_ms", "gx_ms", "draws_f", "copies_f", "uploads_f"] + \
           ["z_" + z for z in ZONES] + ["meta"]
 
@@ -34,8 +35,9 @@ CPU = re.compile(r"^cpu game (-?[\d.]+) commands (-?[\d.]+) frames (\d+)")
 def zone_values(line):
     """{'game': 1.0, ..., 'gx-parse': ...} from a zones line."""
     head, _, gx = line[len("zones "):].partition(" | gx ")
+    gx, _, mix = gx.partition(" | mix ")  # Older logs have no mix part (and no pipe/disc/irq: those stay empty).
     values = {}
-    for part, prefix in ((head, ""), (gx, "gx-")):
+    for part, prefix in ((head, ""), (gx, "gx-"), (mix, "mix-")):
         words = part.split()
         for name, value in zip(words[0::2], words[1::2]):
             values[prefix + name] = float(value)

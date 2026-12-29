@@ -1,6 +1,7 @@
 // Guest threads. Translated code runs on the host stack, so each guest context
 // gets a host stack of its own. Saving and loading a context switches stacks.
 #define _XOPEN_SOURCE 700
+#define _DARWIN_C_SOURCE  // gx_zones.h: clock_gettime_nsec_np
 #include <stdio.h>
 #include <stdlib.h>
 #if !defined(_WIN32) && !defined(__SWITCH__)
@@ -8,6 +9,7 @@
 #endif
 
 #include "cpu.h"
+#include "gx_zones.h"
 
 // OSContext layout in guest memory.
 enum {
@@ -98,6 +100,7 @@ typedef struct Slot {
   CallerRegisters caller;
   int use_caller;
 #endif
+  int zone_before;  // enter_exception: the zone (gx_zones.h) the interrupted code was in, back at its resume.
 } Slot;
 
 static Slot slots[MAX_CONTEXTS];
@@ -430,6 +433,9 @@ void load_context(void) {
     exit(5);
   }
   record("load", c, pc);
+  // An interrupt handler's time (ZONE_GAME_IRQ, enter_exception) ends when it loads a context: the
+  // interrupted one (its resume gives back the zone it was in) or another thread's.
+  if (gx_zone_current == ZONE_GAME_IRQ) gx_zone_enter(ZONE_GAME);
   read_registers(c);
   wr16(c + CONTEXT_STATE, rd16(c + CONTEXT_STATE) & ~STATE_IN_EXCEPTION);
   Slot *slot = slot_for(c);
@@ -680,8 +686,13 @@ void enter_exception(uint32_t kind, uint32_t handler) {
   slot->use_caller = 0;
 #endif
   slot->on = running;
+  slot->zone_before = ZONE_NONE;
   getcontext(&slot->host);
-  if (slot->resumed) return;
+  if (slot->resumed) {
+    gx_zone_leave(slot->zone_before);  // The handler's time ends where the interrupted code goes on.
+    return;
+  }
+  slot->zone_before = gx_zone_enter(ZONE_GAME_IRQ);
   cpu.r[3] = kind;
   cpu.r[4] = c;
   cpu.msr &= ~INTERRUPTS_ENABLED;

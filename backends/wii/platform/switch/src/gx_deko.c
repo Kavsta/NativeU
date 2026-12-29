@@ -359,6 +359,64 @@ static DkResult fence_wait(DkFence *fence, const char *where) {
   }
 }
 
+// NX_WII_PROF_SPLIT=1 (dev builds, nx_wii_prof_split): each frame slot's list starts with a top-of-pipe
+// timestamp and its present ends with an end-of-work one, into a small CPU-readable block; once the slot's
+// fence is signalled the span is read (frame_begin), and every 5 s present prints the "[prof]" lines (GPU ms
+// a picture, the zones' game / gx split). Off: no block, no reports, one test a frame.
+enum { PROF_REPORT_BYTES = 16, PROF_LOG_NS = 5000000000ull };
+static int prof_split;
+static DkMemBlock prof_block;
+static NxProfGpu prof_gpu;
+static uint64_t prof_zone_ticks[ZONE_COUNT], prof_since, prof_pictures;
+
+static void prof_start(void) {
+  prof_split = nx_wii_prof_split();
+  if (!prof_split) return;
+  prof_block = block_make(SLOTS * 2 * PROF_REPORT_BYTES, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached);
+  memset(dkMemBlockGetCpuAddr(prof_block), 0, SLOTS * 2 * PROF_REPORT_BYTES);
+  prof_since = armGetSystemTick();
+  nx_wii_log("[prof] GPU timestamps and the game / gx split on (NX_WII_PROF_SPLIT=1, dev build)");
+}
+
+// The timestamp field of a slot's report (a four-word report: payload, then the 64-bit timestamp).
+static volatile uint64_t *prof_report(int slot_index, int end) {
+  return (volatile uint64_t *)((uint8_t *)dkMemBlockGetCpuAddr(prof_block) + (slot_index * 2 + end) * PROF_REPORT_BYTES + 8);
+}
+static DkGpuAddr prof_report_gpu(int slot_index, int end) {
+  return dkMemBlockGetGpuAddr(prof_block) + (DkGpuAddr)(slot_index * 2 + end) * PROF_REPORT_BYTES;
+}
+
+// After the slot's fence: its last frame's span, then both reports cleared for the next.
+static void prof_read_slot(void) {
+  int index = (int)(slot - slots);
+  volatile uint64_t *begin = prof_report(index, 0), *end = prof_report(index, 1);
+  nx_wii_prof_gpu_add(&prof_gpu, *begin ? dkTimestampToNs(*begin) : 0, *end ? dkTimestampToNs(*end) : 0);
+  *begin = *end = 0;
+}
+
+static void prof_log(void) {
+  prof_pictures++;
+  uint64_t now = armGetSystemTick();
+  if (now - prof_since < armNsToTicks(PROF_LOG_NS)) return;
+  double ms[ZONE_COUNT], scale = 1000.0 / gx_zone_tick_hz() / (double)prof_pictures;
+  for (int zone = 0; zone < ZONE_COUNT; zone++) {
+    uint64_t ticks = atomic_load_explicit(&gx_zone_ticks[zone], memory_order_relaxed);
+    ms[zone] = (double)(ticks - prof_zone_ticks[zone]) * scale;
+    prof_zone_ticks[zone] = ticks;
+  }
+  char text[768];
+  nx_wii_prof_format(ms, ZONE_COUNT, &prof_gpu, text, sizeof text);
+  for (char *line = text, *next; *line; line = next) {
+    next = strchr(line, '\n');
+    if (!next) break;
+    *next++ = 0;
+    nx_wii_log("%s", line);
+  }
+  prof_gpu = (NxProfGpu){0};
+  prof_pictures = 0;
+  prof_since = now;
+}
+
 static void frame_begin(void) {
   TRACE("frame_begin");
   slot = &slots[frame % SLOTS];
@@ -370,6 +428,7 @@ static void frame_begin(void) {
     nx_census_add(NX_CENSUS_FENCE, waited, 0);
     if (slot->frame > completed) completed = slot->frame;
     release_finished();
+    if (prof_split) prof_read_slot();
   }
   for (int i = 0; i < slot->extra_count; i++) dkMemBlockDestroy(slot->extra[i]);
   slot->extra_count = 0;
@@ -377,6 +436,7 @@ static void frame_begin(void) {
   slot_rings_reset();
   dkCmdBufClear(cmd);
   dkCmdBufAddMemory(cmd, slot->command, 0, dkMemBlockGetSize(slot->command));
+  if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_TimestampPipelineTop, prof_report_gpu((int)(slot - slots), 0));
   bind_basics();
 }
 
@@ -610,6 +670,7 @@ static void start(const GxAttribute *given, int given_count, size_t bytes) {
     if (location + 1 > attribute_count) attribute_count = location + 1;
   }
   load_pack();
+  prof_start();
   started = 1;
   frame_begin();
   viewport_wanted = (DkViewport){0, 0, (float)efb_width, (float)efb_height, 0, 1};
@@ -1182,6 +1243,7 @@ static void present(const GxRectangle *from) {
     dkCmdBufBlitImage(cmd, &source, &picture, &target, &screen, DkBlitFlag_FilterLinear, 0);
   }
   transfer_end(0);
+  if (prof_split) dkCmdBufReportCounter(cmd, DkCounter_Timestamp, prof_report_gpu((int)(slot - slots), 1));
   submit();
   dkQueueSignalFence(queue, &slot->fence, true);
   slot->signalled = 1;
@@ -1190,6 +1252,7 @@ static void present(const GxRectangle *from) {
   nx_census_add(NX_CENSUS_PRESENT, presented, 0);
   nx_census_frame();
   log_now();
+  if (prof_split) prof_log();
   frame++;
   frame_begin();
 }
