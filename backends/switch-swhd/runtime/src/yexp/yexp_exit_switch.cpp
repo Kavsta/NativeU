@@ -170,7 +170,7 @@ int check_heap(bool report) {
     say("[exit] leaving: %s (frame %llu)", reason, (unsigned long long)render::frame_count());
     if (pgo::training()) pgo::dump_now("the way out");  // (swhd-base port) a SCBL_PGO=GEN build's counters, before the pause
     // (yexp30fix) the end record for nxremote, while every service still runs (the teardown below closes files)
-    const std::string id = fresh::arg_value(g_args, "--remote-id");
+    const std::string id = YEXP_DEV_TOOLS ? fresh::arg_value(g_args, "--remote-id") : std::string();  // agent: dev builds
     const char* const status = fresh::status_of(reason);
     if (!id.empty()) {
         mkdir("sdmc:/switch/nxremote", 0777);
@@ -387,7 +387,9 @@ extern "C" void NX_NORETURN __libnx_exit(int rc) {
 }
 
 namespace yexp {
-void set_next_load(const std::string& nro) { g_next = nro; }
+void set_next_load(const std::string& nro) {
+    if (YEXP_DEV_TOOLS) g_next = nro;  // the remote-test agent to go back to: development builds only
+}
 void set_launch_args(const std::vector<std::string>& args) { g_args = args; }
 
 void request_exit(const char* reason) {

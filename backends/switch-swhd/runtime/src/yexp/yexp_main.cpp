@@ -21,6 +21,7 @@
 #include "yexp_home.h"
 #include "yexp_code_blocks.h"
 #include "yexp_word_defaults.h"  // (base/p6) the Yoshi build's best words as defaults
+#include "yexp_debug.h"  // (release defaults) the debug=off boot line
 #include <thread>
 #ifdef __SWITCH__
 #include <switch.h>
@@ -89,7 +90,7 @@ static const std::vector<std::string>& launch_args() {
     static const std::vector<std::string> args = [] {
         std::vector<std::string> v;
         for (int i = 0; i < __system_argc; i++) v.push_back(__system_argv[i]);
-        if (v.size() > 1) return v;
+        if (v.size() > 1 || !YEXP_DEV_TOOLS) return v;  // argv.txt: the rig's, development builds only
         if (FILE* f = fopen((yexp::home_dir() + "/argv.txt").c_str(), "r")) {
             if (v.empty()) v.push_back("(argv.txt)");
             char line[1024];
@@ -175,6 +176,8 @@ __attribute__((constructor(101))) static void read_env_txt() {
     yexpwords::apply_boot(title, kDefaults, env_get, env_set, log_default, [] { return cores::allowed(); });
     if (title == yexpwords::Title::pmcs) words += std::string("[env] ") + yexpwords::kPmcsMarker + "\n";
     if (yoshi) words += std::string("[env] ") + yexpwords::kMarker + (cores::allowed() ? " (core 3 usable)" : " (no core 3: async copy not defaulted)") + "\n";
+    // (release defaults) one line a release smoke run asserts: debug=off, or the diagnostics that are on (yexp_debug.h)
+    words += "[yexp] " + yexpdebug::summary(env_get) + (YEXP_DEV_TOOLS ? " (dev tools built in)" : "") + "\n";
     env_lines() = std::string("[env] --overlay ") + (overlay ? overlay : "(not given)") + " -> " + path + ": " +
                   (f ? "read OK" : "CANNOT BE READ") + ", " + std::to_string(count) + " words; game dir in effect " +
                   getenv("YEXP_GAME_DIR") + "\n" + words;

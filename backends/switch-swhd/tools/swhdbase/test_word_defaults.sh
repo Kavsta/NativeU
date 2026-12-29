@@ -16,18 +16,21 @@ ${CXX:-clang++} -std=c++20 -O1 -g -w -ffp-contract=off -fsanitize=address,undefi
 ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_split.cpp" -o "$tmp/so_split.o"
 ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_reuse.cpp" -o "$tmp/so_reuse.o"
 ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_aot_stub.cpp" -o "$tmp/so_stub.o"
-build() {  # $1 dir with yexp_word_defaults.h (searched first), $2 output
-  ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1" -I"$R/yexp" -I"$R/gfx/deko" \
+build() {  # $1 dir with yexp_word_defaults.h (searched first), $2 output; DEV=1: a YEXP_DEV_TOOLS=ON build
+  ${CXX:-clang++} -DYEXP_DEV_TOOLS=${DEV:-0} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1" -I"$R/yexp" -I"$R/gfx/deko" \
     -I"$R/platform" "$here/test_word_defaults.cpp" "$tmp/so_cpu.o" "$tmp/so_split.o" "$tmp/so_reuse.o" "$tmp/so_stub.o" -o "$2"
 }
 build "$R/yexp" "$tmp/t"; "$tmp/t"
+DEV=1 build "$R/yexp" "$tmp/td"; "$tmp/td"  # the development build's tables (+ the agent word)
 [ "${1:-}" = --mutate ] || exit 0
 killed=0; total=0
 while IFS='|' read -r name old new; do
   [ -z "$name" ] && continue
   total=$((total + 1)); mkdir -p "$tmp/m"
   python3 -c 'import sys; a=[x.replace("\\n", "\n") for x in sys.argv]; s=open(a[1]).read(); assert s.count(a[2])==1, "STALE"; open(a[3],"w").write(s.replace(a[2], a[4]))' "$src" "$old" "$tmp/m/yexp_word_defaults.h" "$new" || { echo "STALE $name"; continue; }
-  if build "$tmp/m" "$tmp/mt" 2>/dev/null && "$tmp/mt" >/dev/null 2>&1; then echo "SURVIVED $name"; else killed=$((killed + 1)); fi
+  if build "$tmp/m" "$tmp/mt" 2>/dev/null && "$tmp/mt" >/dev/null 2>&1 \
+     && DEV=1 build "$tmp/m" "$tmp/mtd" 2>/dev/null && "$tmp/mtd" >/dev/null 2>&1; then  # both builds' tables
+    echo "SURVIVED $name"; else killed=$((killed + 1)); fi
 done <<'M'
 rdv off|{"YEXP_RDV_FAST", "1"},|{"YEXP_RDV_FAST", "0"},
 mp row gone|    {"YEXP_MP_QUIET", "1"},            // MP task queues notify only waiters, after the unlock|

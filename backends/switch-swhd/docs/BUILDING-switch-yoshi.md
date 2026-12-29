@@ -15,11 +15,10 @@ No game data, generated game code, shader packs or translated shaders are in thi
 - Toolchain: devkitA64 (GCC), CMake + Ninja, `cmake/ScblSwitch.cmake`.
 - Configure: `-DYEXP_TITLE=yoshi -DYEXP_HOME=sdmc:/switch/<your folder>` (default home `sdmc:/switch/yexp`).
 - Release build (`-O3` from the top-level CMakeLists). Optional switches: `YEXP_SWITCH_HIDDEN`, `YEXP_BASE_REG`,
-  `SCBL_PGO` (GEN/USE), `YEXP_HOT_ORDER`, `YEXP_HOT_ALIGN` (see `tools/swhdbase/remote_full_build.sh`).
-- The helper scripts `tools/swhdbase/build_remote.sh` / `build_full_remote.sh` drive a remote build host over ssh:
-  `SWHD_HOST` (ssh destination, required), `SWHD_SSH` (default `ssh`), `SWHD_RDIR` (work folder on the host, default
-  `swhd-yoshi`), `SWHD_DATA` (local folder for corpus inputs and packages, outside any repository). See the script
-  headers; `tools/swhdbase/test_remote_config.sh` checks the wiring.
+  `SCBL_PGO` (GEN/USE), `YEXP_HOT_ORDER`, `YEXP_HOT_ALIGN`, `YEXP_DEV_TOOLS` (developer tools, below).
+- Player builds leave `YEXP_DEV_TOOLS` OFF (the default): profilers, samplers, the route player, shader export,
+  diagnosis and the remote-test agent are not compiled, and the boot log says `[yexp] debug=off` unless a diagnostic
+  word is set. `tools/swhdbase/test_release_defaults.py [--elf build/.../scbl.elf --nm aarch64-none-elf-nm]` checks it.
 
 ## Shader pack (zero live compiles)
 - `tools/swhdbase/yexp_pack.py` builds `yexp-dkshcache.nxpak` + `manifest.json` from a Cemu shader/pipeline list

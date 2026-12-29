@@ -200,7 +200,12 @@ static Env boot_title(const Env& given, yexpwords::Title t, int* count = nullptr
 static void test_pmcs_table() {
     using yexpwords::Title;
     const char* want[][2] = {{"PMCS_TV", "1"}, {"WWHD_DK_SKIP_TV", "0"}, {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},
-                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"}, {"YEXP_REMOTE_FRESH", "1"}};
+                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"},
+#if YEXP_DEV_TOOLS
+                             {"YEXP_REMOTE_FRESH", "1"},
+#endif
+                             };
+    CHECK(!!word(boot_title({}, Title::pmcs), "YEXP_REMOTE_FRESH") == bool(YEXP_DEV_TOOLS));  // agent word: dev builds only
     CHECK(std::size(yexpwords::kPmcs) == std::size(want));
     int n = 0;
     const Env p = boot_title({}, Title::pmcs, &n);

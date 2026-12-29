@@ -22,6 +22,9 @@
 // leaves the trained configs (q-p7: the default arm ran 2 fps slow on a profile trained with SO_WHOLE on).
 // Pure logic (no libnx), so the host test can include it.
 #pragma once
+#ifndef YEXP_DEV_TOOLS
+#define YEXP_DEV_TOOLS 0  // CMake defines it (option YEXP_DEV_TOOLS, OFF by default)
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -69,8 +72,10 @@ inline constexpr Default kPmcs[] = {
     {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)
     {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)
     {kHudDepthWord, "1"},                    // the promoted HUD target keeps its depth (draw.cpp)
+#if YEXP_DEV_TOOLS  // the remote-test agent's word: a development build only (player builds have no agent path)
     {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h); off only with
                                              // YEXP_REMOTE_FRESH=0 (NWIIU_NX_REMOTE_FRESH=0 cannot: the two are ORed)
+#endif
 };
 inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
 

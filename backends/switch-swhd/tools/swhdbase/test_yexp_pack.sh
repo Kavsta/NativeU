@@ -14,10 +14,12 @@ trap 'rm -rf "$tmp"' EXIT
 PY=${PYTHON:-python3}
 "$PY" "$here/test_yexp_pack.py" 2>&1 | grep -E '^(Ran|OK|FAILED|FAIL:|ERROR:)' 
 "$PY" "$here/test_yexp_pack.py" >/dev/null 2>&1 || { echo "test_yexp_pack.py FAILED"; exit 1; }
-"$PY" "$here/test_pkg_prune.py" >/dev/null 2>&1 || { echo "test_pkg_prune.py FAILED"; exit 1; }
-echo "test_pkg_prune.py OK"
-"$PY" "$here/test_pkg_env_check.py" >/dev/null 2>&1 || { echo "test_pkg_env_check.py FAILED"; exit 1; }
-echo "test_pkg_env_check.py OK"
+# the package tools (pkg_prune.py, pkg_env_check.py) belong to the local build-host toolchain: tested when present
+for t in test_pkg_prune.py test_pkg_env_check.py; do
+  [ -f "$here/$t" ] || continue
+  "$PY" "$here/$t" >/dev/null 2>&1 || { echo "$t FAILED"; exit 1; }
+  echo "$t OK"
+done
 ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
   -I"$root/runtime/src/gfx/deko" "$here/test_pack_stamp.cpp" "$root/runtime/src/gfx/deko/shader_files.cpp" -lz -o "$tmp/t"
 "$tmp/t"

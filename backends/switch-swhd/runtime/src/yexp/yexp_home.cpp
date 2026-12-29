@@ -80,7 +80,7 @@ bool write_allowed(const std::string& path, const char* what) {
     if (below(p, home_dir()) || below(p, run_dir())) return true;
 #ifdef __SWITCH__
     // (yexp30fix) the two files a remote-test agent reads: the run folder's name and the end record (exact paths only)
-    if (p == "sdmc:/nxport/latest.txt" || p == "sdmc:/switch/nxremote/last.txt") return true;
+    if (YEXP_DEV_TOOLS && (p == "sdmc:/nxport/latest.txt" || p == "sdmc:/switch/nxremote/last.txt")) return true;
 #endif
 #ifndef __SWITCH__
     if (!config::save_dir.empty() && below(p, normal_path(config::save_dir))) return true;  // --save <dir>

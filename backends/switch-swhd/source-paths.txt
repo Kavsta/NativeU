@@ -91,8 +91,6 @@
 100644 runtime/src/scbl/stubs_switch.cpp
 100644 runtime/src/threads.cpp
 100644 runtime/src/yexp/audio_meter.h
-100644 runtime/src/yexp/routes/w1_1.txt
-100644 runtime/src/yexp/routes/w1_1_level30.txt
 100644 runtime/src/yexp/title_hooks.h
 100644 runtime/src/yexp/title_hooks_none.cpp
 100644 runtime/src/yexp/title_pmcs/h264_callback_slots.h
@@ -113,6 +111,8 @@
 100644 runtime/src/yexp/yexp_clock_switch.cpp
 100644 runtime/src/yexp/yexp_code_blocks.h
 100644 runtime/src/yexp/yexp_code_blocks_switch.cpp
+100644 runtime/src/yexp/yexp_debug.h
+100644 runtime/src/yexp/yexp_dev_stubs.cpp
 100644 runtime/src/yexp/yexp_exit_switch.cpp
 100644 runtime/src/yexp/yexp_export_switch.cpp
 100644 runtime/src/yexp/yexp_fresh.h
@@ -210,8 +210,6 @@
 100644 tools/recomp/test_pic_tables.py
 100644 tools/swhdbase/bench_so_cpu.cpp
 100755 tools/swhdbase/bench_so_cpu.sh
-100755 tools/swhdbase/build_full_remote.sh
-100755 tools/swhdbase/build_remote.sh
 100755 tools/swhdbase/check_live.py
 100644 tools/swhdbase/check_load_so.py
 100755 tools/swhdbase/evtrace_batches.py
@@ -234,9 +232,6 @@
 100755 tools/swhdbase/mutate_so_cpu.py
 100755 tools/swhdbase/mutate_tex_check.py
 100644 tools/swhdbase/mutate_yexp_pack.py
-100755 tools/swhdbase/pack_remote.sh
-100644 tools/swhdbase/pkg_env_check.py
-100644 tools/swhdbase/pkg_prune.py
 100644 tools/swhdbase/pmcs-handheld/check_dsp.cpp
 100644 tools/swhdbase/pmcs-handheld/check_lz.cpp
 100644 tools/swhdbase/pmcs-handheld/check_movie.cpp
@@ -258,8 +253,6 @@
 100644 tools/swhdbase/pmcs_movie_drain.py
 100644 tools/swhdbase/pmcs_movie_hooks.py
 100755 tools/swhdbase/prof_text.py
-100755 tools/swhdbase/remote_full_build.sh
-100755 tools/swhdbase/seed_so_aot_remote.sh
 100644 tools/swhdbase/shader_cost.py
 100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_audio_health.cpp
@@ -285,8 +278,6 @@
 100644 tools/swhdbase/test_pack_stamp.cpp
 100644 tools/swhdbase/test_persist_cache.cpp
 100755 tools/swhdbase/test_persist_cache.sh
-100644 tools/swhdbase/test_pkg_env_check.py
-100644 tools/swhdbase/test_pkg_prune.py
 100644 tools/swhdbase/test_pmcs_movie_slots.cpp
 100644 tools/swhdbase/test_prof_text.cpp
 100755 tools/swhdbase/test_prof_text.sh
@@ -294,7 +285,7 @@
 100755 tools/swhdbase/test_rdvfast.sh
 100644 tools/swhdbase/test_rect.cpp
 100755 tools/swhdbase/test_rect.sh
-100755 tools/swhdbase/test_remote_config.sh
+100644 tools/swhdbase/test_release_defaults.py
 100644 tools/swhdbase/test_shader_cost.py
 100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp
