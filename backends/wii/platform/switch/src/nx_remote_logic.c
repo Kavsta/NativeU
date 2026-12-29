@@ -114,6 +114,8 @@ int nx_remote_env_value(const char *path, const char *key, char *out, size_t siz
   return found;
 }
 
+int nx_remote_fresh_wanted(const char *word, int kit) { return word && *word ? nx_remote_word_on(word) : kit; }
+
 int nx_remote_decide(const NxExitIn *in, const char **why) {
   const char *unused;
   if (!why) why = &unused;

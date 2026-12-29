@@ -268,6 +268,12 @@ static void exit_combo(void) {
   CHECK(nx_exit_keys(NX_KEY_L, 0, 0) == NX_KEY_L);
 }
 
+static void fresh_wanted(void) {
+  CHECK(nx_remote_fresh_wanted(0, 1) == 1 && nx_remote_fresh_wanted("", 1) == 1);  // The kit launched us: fresh.
+  CHECK(nx_remote_fresh_wanted(0, 0) == 0 && nx_remote_fresh_wanted("", 0) == 0);
+  CHECK(nx_remote_fresh_wanted("0", 1) == 0 && nx_remote_fresh_wanted("1", 0) == 1);  // A set word wins.
+}
+
 static void run_control(void) {
   NxRunControl rc;
   nx_run_control_init(&rc, 90, 0, 30);
@@ -406,6 +412,7 @@ int main(int count, char **arguments) {
   statuses_and_records();
   chord();
   exit_combo();
+  fresh_wanted();
   run_control();
   route_split();
   preflight();

@@ -100,8 +100,8 @@ static void set_defaults(void) {
 char nx_wii_out_dir[256] = NX_WII_ROOT;
 static char next_load[512];
 
-// Under the nxremote agent the program ends by loading the agent again (its contract: no applet
-// call, just the next load, on every way out).
+// The agent named as the next load, for a return from main. The program itself ends the process
+// (nx_remote_nx.c's __wrap___libnx_exit); the way back to the agent is the fresh restart.
 static void load_next(void) {
   if (next_load[0]) envSetNextLoad(next_load, next_load);
 }
