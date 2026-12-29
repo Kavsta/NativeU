@@ -388,6 +388,8 @@ if __name__ == "__main__":
 def translate_programs(words):
     folder = tempfile.mkdtemp()
     dol, generated, emit_copy, starts = build_programs(folder)
+    if callable(words):
+        words = words(folder, starts)
     r = subprocess.run([sys.executable, str(TRANSLATE / "swhd_wii.py"), str(dol), str(generated), "--swhd", str(SWHD)],
                        capture_output=True, text=True, timeout=600, env={**os.environ, "WWHD_RECOMP_JOBS": "1", **words})
     return folder, generated, emit_copy, starts, r
@@ -627,3 +629,43 @@ class FindCacheTest(unittest.TestCase):
             (Path(folder) / "swhd/swhd_glue_title.h").write_text(source.replace(old, "if (s) return swhd_table[s - 1].run;"))
             r = run_c(HERE / "c/test_swhd_find.c", Path(folder) / "find", ["-DWII_SWHD_FIND_CACHE", "-lpthread"], include_first=folder)
             self.assertNotEqual(r.returncode, 0, "a slot used without its address check went unnoticed")
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class HotListTest(unittest.TestCase):
+    """WII_SWHD_HOT_LIST: SWHD's hot layout and inline copies of the small hot leaves, from our list (every program
+    function listed here); the same results as emit.py's code."""
+
+    @classmethod
+    def setUpClass(cls):
+        def words(folder, starts):
+            hot = Path(folder) / "hot.txt"
+            hot.write_text("# test\n" + "".join("%08X\n" % a for a in reversed(starts)))
+            return {"WII_SWHD_HOT_LIST": str(hot), "WII_SWHD_NONLEAF_SP": "1"}
+        cls.t = translate_programs(words)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.t[0], ignore_errors=True)
+
+    def test_listed_and_inlined(self):
+        out = self.t[4].stdout
+        self.assertEqual(self.t[4].returncode, 0, out[-2000:] + self.t[4].stderr[-2000:])
+        self.assertRegex(out, r"swhd: hot list .*: %d functions" % len(self.t[3]))
+        self.assertGreater(int(re.search(r"hot functions \(hot_functions.txt\) in code_hot_\*.c: (\d+)", out).group(1)), 0, out)
+        self.assertGreater(int(re.search(r"small hot leaves inlined into callers: (\d+)", out).group(1)), 0, out)
+        self.assertIn("static inline", (self.t[1] / "swhd_inline_leaves.h").read_text())
+
+    def test_same_results_as_emit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            r = link_harness(folder, self.t[1], self.t[2], self.t[3], self.t[3], extra=("-DWII_SWHD_WB_SAVED", "-DWII_SWHD_MEM_INLINE"))
+            self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-2000:])
+
+    def test_without_the_word_no_list(self):
+        # SWHD's own hot_functions.txt (another game's addresses) is never used: no hot files without the word
+        t = translate_programs({"WII_SWHD_NONLEAF_SP": "1"})
+        try:
+            self.assertNotIn("swhd: hot list", t[4].stdout)
+            self.assertIn("in code_hot_*.c: 0", t[4].stdout)
+        finally:
+            shutil.rmtree(t[0], ignore_errors=True)

@@ -189,6 +189,17 @@ _R1 = re.compile(r"c->r\[1\]")
 # the plain form only 1,143 of Kirby's functions with calls got their registers in locals (hw9: 21,305 kept every
 # register in the Cpu struct, 13.6 ms of the game thread's guest time). Same register file, same code otherwise.
 NONLEAF_SP = os.environ.get("WII_SWHD_NONLEAF_SP", "0") == "1"
+# WII_SWHD_HOT_LIST=<file> (translation word, default none): guest functions, hex, one per line, hottest first
+# (platform/switch/tools/wii_hot_order.py --swhd-hot, from a sampler profile): SWHD's hot layout (fork_passes.py:
+# these first, in their own files) and an always-inline copy of the small leaves among them for every caller. Without
+# it no list: SWHD's own hot_functions.txt names another game's addresses.
+HOT_LIST = os.environ.get("WII_SWHD_HOT_LIST", "")
+
+
+def load_hot_list(path=HOT_LIST):
+    if not path:
+        return []
+    return [int(l.split()[0], 16) for l in Path(path).read_text().splitlines() if l.strip() and not l.startswith("#")]
 SP_TEXT = "PPC_SP" if NONLEAF_SP else "c->r[R1]"
 
 
@@ -359,6 +370,10 @@ def main():
     kept = {a for a, body in bodies.items() if keeps_emit_form(body)}
     kept |= outside_only(entries, os.environ.get("WII_SWHD_ONLY", ""))
     nativefn.BODIES.clear()
+    hot = load_hot_list()
+    fork_passes.load_hot_functions = lambda: hot
+    if HOT_LIST:
+        print("swhd: hot list %s: %d functions" % (HOT_LIST, len(hot)))
     ppc2c.translate = recomp.translate = fork_passes.translate = wii_translate
     stackplain.transform = stack_plain
     # Every psq access checks its GQR: SWHD counts GQR0 and GQR1 as floats when no mtspr writes them, as its runtime

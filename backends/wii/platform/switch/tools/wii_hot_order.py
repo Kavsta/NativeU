@@ -58,6 +58,29 @@ def order_text(w, minimum=2, align=None, most=4000):
     return "\n".join(lines) + "\n", names
 
 
+GUEST_FUNCTION = re.compile(r"^s_([0-9A-F]{8})(?:\.\w+)*$")
+
+
+def swhd_hot_text(w, share=0.95, most=1500):
+    """translate/swhd_wii.py's WII_SWHD_HOT_LIST: guest functions (SWHD's s_X) by weight, until `share` of the
+    guest functions' weight is listed (SWHD puts them first, in their own files, and gives the small leaves among
+    them an inline copy for their callers)."""
+    guest = collections.Counter()
+    for n, c in w.items():
+        m = GUEST_FUNCTION.match(n)
+        if m:
+            guest[m.group(1)] += c
+    total = sum(guest.values())
+    listed, run = [], 0
+    for a, c in sorted(guest.items(), key=lambda kv: (-kv[1], kv[0])):
+        if run >= share * total or len(listed) >= most:
+            break
+        listed.append(a)
+        run += c
+    return ("# wii_hot_order.py: %d guest functions, %.0f%% of the sampled guest weight\n" % (
+        len(listed), 100.0 * run / total if total else 0) + "".join("%s\n" % a for a in listed)), listed
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("samples")
@@ -68,6 +91,8 @@ def main(argv=None):
     ap.add_argument("--min", type=int, default=2, help="least weight to be listed (2 = one running sample)")
     ap.add_argument("--align", type=int, default=0, help="align each listed function (bytes), 0 = as compiled")
     ap.add_argument("--max", type=int, default=4000)
+    ap.add_argument("--swhd-hot", help="also write the guest functions' list for WII_SWHD_HOT_LIST")
+    ap.add_argument("--swhd-share", type=float, default=0.95)
     a = ap.parse_args(argv)
     if a.nm:
         nm = Path(a.nm).read_text()
@@ -77,9 +102,14 @@ def main(argv=None):
         ap.error("--elf or --nm")
     _tags, _base, records = wii_prof.parse(Path(a.samples).read_text())
     symbols = wii_prof.Symbols(nm)
-    text, names = order_text(weights(records, symbols), a.min, a.align or None, a.max)
+    w = weights(records, symbols)
+    text, names = order_text(w, a.min, a.align or None, a.max)
     Path(a.out).write_text(text)
     print("wii_hot_order: %d functions listed in %s" % (len(names), a.out))
+    if a.swhd_hot:
+        text, listed = swhd_hot_text(w, a.swhd_share)
+        Path(a.swhd_hot).write_text(text)
+        print("wii_hot_order: %d guest functions listed in %s" % (len(listed), a.swhd_hot))
     return 0
 
 

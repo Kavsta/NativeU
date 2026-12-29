@@ -59,6 +59,17 @@ class HotOrderTest(unittest.TestCase):
         rows = ["0 1210", "0 1510", "0 1110", "0 1010"]
         self.assertEqual(self.order(rows)[1][0], self.order(list(reversed(rows)))[1][0])
 
+    def test_swhd_hot_list(self):
+        w = {"s_80001000": 60, "s_80002000": 30, "s_80003000.part.0": 8, "s_80003000": 1, "rd32": 500, "s_80004000": 1}
+        text, listed = wii_hot_order.swhd_hot_text(w, share=0.9)
+        self.assertEqual(listed, ["80001000", "80002000"])  # 90 of 100: rd32 (not guest code) never listed
+        _, listed = wii_hot_order.swhd_hot_text(w, share=0.99)
+        self.assertEqual(listed, ["80001000", "80002000", "80003000"])
+        _, listed = wii_hot_order.swhd_hot_text(w, share=1.0)
+        self.assertEqual(listed, ["80001000", "80002000", "80003000", "80004000"])  # a clone counts for its function
+        self.assertTrue(text.startswith("# "))
+        self.assertEqual(text.splitlines()[1], "80001000")
+
     def test_cli(self):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / "p.txt").write_text(samples(["0 1210"] * 3))
