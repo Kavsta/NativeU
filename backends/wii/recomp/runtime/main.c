@@ -13,6 +13,9 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef WII_RECOMP_SPLIT_CHECK
+#include "split_check.h"
+#endif
 #include "audio.h"
 #include "dsp.h"
 #include "console.h"
@@ -115,6 +118,9 @@ static void *run(void *unused) {
   nx_census_thread("game");
 #endif
   fill_code_slots();
+#ifdef WII_RECOMP_SPLIT_CHECK
+  split_check_arm();  // Dev-only measurement (split_check.c).
+#endif
   uint32_t entry = load_program(&boot);
   set_up_low_memory(&boot);
   fprintf(stderr, "running from %08x\n", entry);
