@@ -2,6 +2,7 @@
 window's Horizon branch), compiled with the host's clang and run on synthetic data."""
 import importlib.util
 import os
+import re
 import shutil
 import struct
 import sys
@@ -346,6 +347,56 @@ class RemoteRuns(unittest.TestCase):
         self.assertLess(pads.index("uint64_t held = padGetButtons(&pad);"), pads.index("nx_remote_buttons(held);"))
         self.assertIn("nx_remote_route_split(", pads)
         self.assertIn('getenv("NX_WII_INPUT_FILE")', pads)
+
+
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class DevOnlyWords(unittest.TestCase):
+    """kirbydevonly: a release build (no NX_WII_DEV) never reads the dev words, so the 60 fps cap holds."""
+
+    def run_dev(self, defines, portable=None):
+        with tempfile.TemporaryDirectory() as folder:
+            source = PLATFORM / "nx_portable.c"
+            if portable is not None:
+                source = Path(folder) / "nx_portable.c"
+                source.write_text(portable)
+            program = Path(folder) / "program"
+            subprocess.run(["clang", "-w", "-O1", *defines, f"-I{PLATFORM}", f"-I{RUNTIME}", str(HERE / "c/test_switch_dev.c"),
+                            str(source), "-o", str(program)], check=True, capture_output=True, text=True)
+            return subprocess.run([str(program)], capture_output=True, text=True)
+
+    def test_release_default_and_dev(self):
+        for defines in ([], ["-DNX_WII_DEV=0"], ["-DNX_WII_DEV=1"]):
+            result = self.run_dev(defines)
+            self.assertEqual(result.returncode, 0, (defines, result.stderr))
+
+    def test_the_build_is_release_unless_asked(self):
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        self.assertIn('option(NX_WII_DEV "read the dev-only words (src/nx_dev.h)" OFF)', cmake)
+        self.assertIn("target_compile_definitions(wii_runtime_nx PRIVATE NX_WII_DEV=$<BOOL:${NX_WII_DEV}>)", cmake)
+
+    def test_the_console_code_goes_through_the_gate(self):
+        dev = (PLATFORM / "nx_dev.h").read_text()
+        words = re.findall(r'X\("(\w+)"\)', dev)
+        self.assertIn("NX_WII_SWAP_INTERVAL", words)
+        sources = {p.name: p.read_text() for p in PLATFORM.glob("*.c")}
+        for word in words:
+            for name, text in sources.items():
+                self.assertNotIn(f'getenv("{word}")', text, name)
+        self.assertEqual(sum(t.count("dkSwapchainSetSwapInterval(") for t in sources.values()), 1)
+        self.assertIn("dkSwapchainSetSwapInterval(swapchain, nx_wii_swap_interval());", sources["gx_deko.c"])
+        main = sources["nx_wii_main.c"]
+        self.assertLess(main.index("nx_wii_load_env(env_file)"), main.index("nx_wii_dev_summary(dev_line"))
+
+    def test_mutants_of_the_gate_are_caught(self):
+        source = (PLATFORM / "nx_portable.c").read_text()
+        gate = "return NX_WII_DEV ? getenv(name) : 0;"
+        word = 'nx_wii_dev_word("NX_WII_SWAP_INTERVAL")'
+        for old, new, defines in ((gate, "return getenv(name);", []),
+                                  (word, 'getenv("NX_WII_SWAP_INTERVAL")', []),
+                                  (gate, "return 0;", ["-DNX_WII_DEV=1"]),
+                                  ("(uint32_t)atoi(interval) : 1;", "(uint32_t)atoi(interval) : 0;", [])):
+            self.assertEqual(source.count(old), 1, old)
+            self.assertNotEqual(self.run_dev(defines, source.replace(old, new)).returncode, 0, new)
 
 
 class SwhdTicker(unittest.TestCase):
