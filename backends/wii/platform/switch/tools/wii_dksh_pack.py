@@ -13,12 +13,14 @@ A key is the text's own hash (FNV-1a 64 salted by its stage), so the name of a f
 its text, and a text from any source lands in the same slot.
 
   wii_dksh_pack.py <out.dkp> <folder with .glsl> [more folders] [--uam PATH] [--jobs N]
-A run folder pulled from the console works as a folder too: its glsl_<key>.<v|f>.glsl texts are taken.
+A run folder pulled from the console works as a folder too: its glsl_<key>.<v|f>.glsl texts are taken, and
+so are the texts in its missing-shaders.txt (dev builds with NX_WII_SHADER_REPORT=1).
 The same key from two folders is one entry (the texts are the same by the key's definition).
 """
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -89,6 +91,25 @@ def one_per_key(paths):
     return sorted(chosen.values())
 
 
+def report_texts(report: bytes):
+    """(key hex, "v"|"f", text) of each whole record of a missing-shaders.txt (nx_wii_shader_report). A torn
+    record (a run that died mid-write) is skipped, and reading goes on at the next record."""
+    for head in re.finditer(rb"^== ([0-9a-f]{16}) ([vf]) (\d+)\n", report, re.M):
+        text = report[head.end():head.end() + int(head.group(3))]
+        key, stage = head.group(1).decode(), head.group(2).decode()
+        if f"{glsl_key(STAGES[stage], text):016x}" == key:  # A torn or cut record doesn't hash to its key.
+            yield key, stage, text
+
+
+def extract_reports(folders, into: Path):
+    """The texts of the folders' missing-shaders*.txt files, as <key>.<v|f>.glsl files in `into`."""
+    for folder in folders:
+        for report in sorted(Path(folder).glob("missing-shaders*.txt")):
+            for key, stage, text in report_texts(report.read_bytes()):
+                (into / f"{key}.{stage}.glsl").write_bytes(text)
+    return sorted(into.glob("*.glsl"))
+
+
 def compile_one(uam: str, path: Path, work: Path):
     kind = STAGES[path.name.split(".")[-2]]
     text = path.read_bytes()
@@ -114,11 +135,12 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--strict", action="store_true", help="fail when any text fails (default: pack the rest, warn)")
     args = parser.parse_args(argv)
-    texts = one_per_key(p for folder in args.folders for p in Path(folder).glob("*.glsl")
-                        if p.name.count(".") == 2 and p.name.split(".")[1] in STAGES)
     entries, failed = {}, []
-    with tempfile.TemporaryDirectory() as folder, \
+    with tempfile.TemporaryDirectory() as folder, tempfile.TemporaryDirectory() as extracted, \
             concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        found = [p for f in args.folders for p in Path(f).glob("*.glsl")
+                 if p.name.count(".") == 2 and p.name.split(".")[1] in STAGES]
+        texts = one_per_key(found + extract_reports(args.folders, Path(extracted)))
         for path, result, why in pool.map(lambda p: compile_one(args.uam, p, Path(folder)), texts):
             if result:
                 entries[result[0]] = result[1]

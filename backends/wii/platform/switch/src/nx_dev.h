@@ -21,11 +21,16 @@
   X("NX_WII_SWAP_INTERVAL")    /* gx_deko.c: 0 lifts the 60 fps cap */ \
   X("NX_WII_DEBUG_CRASH_S")    /* nx_remote_nx.c: crash on purpose */ \
   X("NX_WII_DEBUG_CRASH_KIND") \
-  X("NX_WII_DEBUG_HANG_S")     /* nx_remote_nx.c: stop the game's thread */
+  X("NX_WII_DEBUG_HANG_S")     /* nx_remote_nx.c: stop the game's thread */ \
+  X("NX_WII_SHADER_REPORT")    /* gx_nx.c: texts the pack lacks into <run>/missing-shaders.txt */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);
 // The swapchain's swap interval: 1 (60 fps cap) unless a dev build is told otherwise.
 uint32_t nx_wii_swap_interval(void);
+// NX_WII_SHADER_REPORT=1 (dev builds): one text the pack lacks, appended to <run>/missing-shaders.txt, a
+// plain text file that the nxremote pull takes (it takes no .glsl). A record is "== <key> <v|f> <bytes>\n",
+// the text, "\n"; wii_dksh_pack.py reads it. 0 = written, -1 = not (word unset, no run folder, I/O).
+int nx_wii_shader_report(const char *run_folder, const char *root, uint64_t key, int vertex, const char *text);
 // The boot line's text: "debug=on ..." or "debug=off ...", with the dev words that are set.
 void nx_wii_dev_summary(char *out, size_t size);

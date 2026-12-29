@@ -431,6 +431,18 @@ unsigned nx_wii_gpu_kick_word(const char *text) {
 // ---- dev-only words (nx_dev.h) ----
 const char *nx_wii_dev_word(const char *name) { return NX_WII_DEV ? getenv(name) : 0; }
 
+int nx_wii_shader_report(const char *run_folder, const char *root, uint64_t key, int vertex, const char *text) {
+  const char *word = nx_wii_dev_word("NX_WII_SHADER_REPORT");
+  if (!word || strcmp(word, "1") || !run_folder || !*run_folder || !strcmp(run_folder, root)) return -1;
+  char path[320];
+  int n = snprintf(path, sizeof path, "%s/missing-shaders.txt", run_folder);
+  if (n <= 0 || (size_t)n >= sizeof path) return -1;
+  FILE *file = fopen(path, "ab");
+  if (!file) return -1;
+  int ok = fprintf(file, "== %016llx %c %zu\n%s\n", (unsigned long long)key, vertex ? 'v' : 'f', strlen(text), text) > 0;
+  return fclose(file) || !ok ? -1 : 0;
+}
+
 uint32_t nx_wii_swap_interval(void) {
   const char *interval = nx_wii_dev_word("NX_WII_SWAP_INTERVAL");
   return interval ? (uint32_t)atoi(interval) : 1;
