@@ -341,7 +341,7 @@ uint32_t nx_prof_host_chain(uint64_t pc, uint64_t lr, uint64_t fp, uint64_t low,
   uint32_t n = 0;
   if (n < most) frames[n++] = pc;
   if (lr && n < most) frames[n++] = lr;
-  while (n < most && fp >= low && fp + 16 <= high && !(fp & 7)) {
+  while (n < most && high >= 16 && fp >= low && fp <= high - 16 && !(fp & 7)) {
     const uint64_t *record = (const uint64_t *)(uintptr_t)fp;
     uint64_t next = record[0], back = record[1];
     if (!back) break;

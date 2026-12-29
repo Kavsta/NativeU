@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 
 #include <switch.h>
 #include <time.h>
@@ -32,7 +33,6 @@ int wii_console_main(int count, char **arguments);
 #define NX_WII_RUN_NAME "wii"
 #endif
 static FILE *log_file;
-static volatile int log_core_word_ready;
 
 void nx_wii_log(const char *format, ...) {
   va_list list;
@@ -46,20 +46,23 @@ void nx_wii_log(const char *format, ...) {
 
 // Ryujinx (and a killed program on hardware) keeps file writes until the file is flushed, so
 // the log is pushed out every second: a run stopped from outside still leaves its log.
+// NX_WII_LOG_CORE=<n|auto>: off the game's core (libnx starts it on core 1, the game's), at its
+// priority; auto as the sound's (nx_wii_side_core). The core comes from main, read once the env
+// file is in (the writer starts with the log, before it): -1 leaves the thread where it is.
+static _Atomic int log_core = -2;  // -2: not known yet.
+
 static void *flush_log(void *unused) {
   (void)unused;
-  // NX_WII_LOG_CORE=<n|auto>: off the game's core (libnx starts it on core 1, the game's), at its
-  // priority; auto as the sound's (nx_wii_side_core). Read once the env file is in.
-  for (int waited = 0; waited < 50 && !log_core_word_ready; waited++) svcSleepThread(10000000ll);
-  const char *core_word = getenv("NX_WII_LOG_CORE");
-  if (core_word && *core_word) {
-    u64 mask = 0;
-    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
-    int core = nx_wii_side_core(core_word, mask, 1, nx_wii_planned_gx_core(mask));
-    Result placed = core >= 0 ? svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core) : (Result)-1;
-    nx_wii_log("log: writer %s core %d (NX_WII_LOG_CORE=%s, rc %#x)", R_SUCCEEDED(placed) ? "on" : "not moved to", core, core_word, placed);
-  }
+  int placed_once = 0;
   for (;;) {
+    int core = atomic_load(&log_core);
+    if (!placed_once && core != -2) {
+      placed_once = 1;
+      if (core >= 0) {
+        Result placed = svcSetThreadCoreMask(CUR_THREAD_HANDLE, core, 1u << core);
+        nx_wii_log("log: writer %s core %d (rc %#x)", R_SUCCEEDED(placed) ? "on" : "not moved to", core, placed);
+      }
+    }
     svcSleepThread(1000000000ll);
     uint64_t start = nx_census_start();
     fflush(stderr);
@@ -132,7 +135,12 @@ int main(int count, char **arguments) {
   int read = nx_wii_load_env(env_file);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s", nx_wii_out_dir, env_file, next_load);
   set_defaults();
-  log_core_word_ready = 1;
+  {
+    const char *word = getenv("NX_WII_LOG_CORE");
+    u64 mask = 0;
+    svcGetInfo(&mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0);
+    atomic_store(&log_core, word && *word ? nx_wii_side_core(word, mask, 1, nx_wii_planned_gx_core(mask)) : -1);
+  }
   // NX_WII_READBACK_ASYNC=1: picture copies land a picture later instead of waiting for the GPU as
   // they're made (gx_copy.c, WII_RECOMP_READBACK_ASYNC), as memory can't be held here.
   const char *readback = getenv("NX_WII_READBACK_ASYNC");

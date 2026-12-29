@@ -221,6 +221,8 @@ static void sampler_parts(void) {
   CHECK(nx_prof_host_chain(0x10, 0, low, low, high, out, 8) == 4 && out[1] == 0xa1);  // No lr.
   CHECK(nx_prof_host_chain(0x10, 0x20, high, low, high, out, 8) == 2);                 // fp outside the stack.
   CHECK(nx_prof_host_chain(0x10, 0x20, low + 4, low, high, out, 8) == 2);              // fp not aligned.
+  CHECK(nx_prof_host_chain(0x10, 0x20, UINT64_MAX - 7, 0, UINT64_MAX, out, 8) == 2);   // Garbage at the top: no wrap.
+  CHECK(nx_prof_host_chain(0x10, 0x20, 8, 0, 8, out, 8) == 2);                         // A stack too small for a record.
   stack[2] = low, stack[3] = 0xa4;  // Below the record that goes down: a loop, were it followed.
   CHECK(nx_prof_host_chain(0x10, 0x20, low, low, high, out, 8) == 5);
   stack[5] = 0;

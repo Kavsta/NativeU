@@ -284,6 +284,12 @@ static const uint8_t *encode(Copy *copy, const char *why) {
               copy->height, why, gx_frame_number());
     }
     read = ticket ? gx_backend->read_finish(ticket, &width, &height) : 0;
+    // A read back the backend no longer has (its slot taken by later ones): the card's copy
+    // still holds the pixels, so they're read again.
+    if (!read && ticket) {
+      ticket = read_copy(copy);
+      read = ticket ? gx_backend->read_finish(ticket, &width, &height) : 0;
+    }
   }
   if (!read || !width || !height) return 0;
   // The texture keeps the picture's full detail. Each texel takes the pixel at its middle,
@@ -763,8 +769,16 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
     int covered = copy_start(other) >= start && copy_end(other) <= end
                && (shape.stride == shape.row_bytes || (other->stride == shape.stride && inside % shape.stride + other->row_bytes <= shape.row_bytes));
     if (other->memory == MEMORY_HELD) {
-      if (covered) drop(other);
-      else if (other == copy) keep_apart(copy, shape.width, shape.height);
+      if (covered && other->deferred && other->deferred_at != pictures_shown) {
+        // Deferred, not back by the picture it was made in, and made again: it lands now
+        // (waiting), or a copy remade every picture on a slow card would never reach memory.
+        counts.deferred_waited++;
+        write_back(other, "deferred, made again a picture later");
+      } else if (covered) {
+        drop(other);
+      } else if (other == copy) {
+        keep_apart(copy, shape.width, shape.height);
+      }
     }
     other->live = 0;
   }
@@ -816,7 +830,7 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
   copy->memory = MEMORY_HELD;
   counts.held++;
   if (!watch_hold(start, end - start)) {
-    if (readback_async()) {
+    if (readback_async() && host(start | 0x80000000u) && host((end - 1) | 0x80000000u)) {
       // Let go at once, as a touch beside it would: its pages noted, its read back started.
       take_before(copy);
       copy->ticket = read_copy(copy);

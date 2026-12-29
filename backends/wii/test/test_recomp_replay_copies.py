@@ -213,6 +213,13 @@ class CopiesWhereMemoryCantBeHeld(Played):
         self.assertEqual(self.memory(made + [b""], TARGET, 64 * 64 * 2), bytes([0x15, 0xa5]) * (64 * 64))
         self.assertNotIn("waited for the card", self.log)
 
+    def test_with_the_word_a_copy_outside_memory_is_left_alone(self):
+        # Past MEM1 and before MEM2: no memory to note or land in; it goes the old way (a gap).
+        self.asynchronous()
+        made = flat_quad(RED, 0, 0, 64, 64) + copy_picture(0x01f00000, COPY_RGB565)
+        self.play([made, b""])
+        self.assertIn("0 read back without waiting", self.log)
+
     def test_with_the_word_a_copy_read_as_a_texture_at_once_waits_and_is_right(self):
         # A smaller texture there reads memory in the picture the copy is made in: that one
         # waits for the card, and memory has the copy's bytes.

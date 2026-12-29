@@ -40,6 +40,7 @@ static double seconds;
 static unsigned after;
 static int wanted;
 static Thread thread;
+static _Atomic int stop, finished;  // The program leaving: what's sampled so far is written (sampler_stop).
 
 void nx_sampler_register(const char *tag) {
   if (!wanted) return;
@@ -145,20 +146,24 @@ static void sampler(void *unused) {
     unsigned seconds_seen[5] = {0}, last = nx_census_pictures();
     for (unsigned beat = 0;; beat++) {
       svcSleepThread(1000000000ll);
+      if (atomic_load(&stop)) goto out;
       unsigned now = nx_census_pictures();
       seconds_seen[beat % 5] = now - last;
       last = now;
       if (beat >= 4 && nx_prof_slow(now, seconds_seen)) break;
     }
   } else {
-    while (nx_census_pictures() < after) svcSleepThread(100000000ll);
+    while (nx_census_pictures() < after) {
+      if (atomic_load(&stop)) goto out;
+      svcSleepThread(100000000ll);
+    }
   }
   int threads = atomic_load(&target_count);
   uint8_t *data = malloc(SAMPLE_BYTES);
   if (!data || !threads) {
     nx_wii_log("prof: nothing to sample (%d threads%s)", threads, data ? "" : ", no memory");
     free(data);
-    return;
+    goto out;
   }
   int game = -1;
   for (int i = 0; i < threads; i++) {
@@ -171,7 +176,7 @@ static void sampler(void *unused) {
   unsigned first_picture = nx_census_pictures();
   int full = 0;
   nx_wii_log("prof: sampling %d threads for %.0f s from picture %u", threads, seconds, first_picture);
-  while ((double)(armGetSystemTick() - start) / tick_hz < seconds && !full) {
+  while ((double)(armGetSystemTick() - start) / tick_hz < seconds && !full && !atomic_load(&stop)) {
     svcSleepThread(1000000ll);
     for (int i = 0; i < threads; i++) {
       if (used + 8 + MAX_FRAMES * 8 > SAMPLE_BYTES) {
@@ -191,6 +196,14 @@ static void sampler(void *unused) {
              (double)totals.worst_ticks * 1e6 / tick_hz, pictures ? (double)game_used * 1000.0 / tick_hz / pictures : 0.0);
   write_file(data, used, threads, (uint64_t)(uintptr_t)__start__);
   free(data);
+out:
+  atomic_store(&finished, 1);
+}
+
+// At exit: a sampling cut short is written as it stands (at most 3 s waited for).
+static void sampler_stop(void) {
+  atomic_store(&stop, 1);
+  for (int i = 0; i < 300 && !atomic_load(&finished); i++) svcSleepThread(10000000ll);
 }
 
 void nx_sampler_start(void) {
@@ -211,6 +224,7 @@ void nx_sampler_start(void) {
     wanted = 0;
     return;
   }
+  atexit(sampler_stop);
   if (after == NX_PROF_AFTER_SLOW) nx_wii_log("prof: NX_WII_PROF_S=%.0f once the game runs slow, sampler on core %d", seconds, core);
   else nx_wii_log("prof: NX_WII_PROF_S=%.0f from picture %u, sampler on core %d", seconds, after, core);
 }
