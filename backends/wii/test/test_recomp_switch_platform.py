@@ -440,6 +440,8 @@ class PackReport(unittest.TestCase):
         found = list(tool.report_texts(report))
         self.assertEqual([(s, t) for _, s, t in found], [("f", first), ("v", second)])
         self.assertEqual(found[0][0], "%016x" % tool.glsl_key(1, first))
+        cut = self.record(tool, "f", first)[:-6]  # A failed write: no newline before the next record.
+        self.assertEqual([t for _, _, t in tool.report_texts(cut + self.record(tool, "v", second))], [second])
 
     def test_a_report_folder_packs_with_a_glsl_folder(self):
         tool = load_pack_tool()

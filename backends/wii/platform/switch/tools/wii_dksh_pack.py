@@ -94,7 +94,7 @@ def one_per_key(paths):
 def report_texts(report: bytes):
     """(key hex, "v"|"f", text) of each whole record of a missing-shaders.txt (nx_wii_shader_report). A torn
     record (a run that died mid-write) is skipped, and reading goes on at the next record."""
-    for head in re.finditer(rb"^== ([0-9a-f]{16}) ([vf]) (\d+)\n", report, re.M):
+    for head in re.finditer(rb"== ([0-9a-f]{16}) ([vf]) (\d+)\n", report):
         text = report[head.end():head.end() + int(head.group(3))]
         key, stage = head.group(1).decode(), head.group(2).decode()
         if f"{glsl_key(STAGES[stage], text):016x}" == key:  # A torn or cut record doesn't hash to its key.
