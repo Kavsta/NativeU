@@ -8,10 +8,7 @@
 
 #include "gx_zones.h"
 
-int gx_zones_on = -1;
-_Atomic uint64_t gx_zone_ticks[ZONE_COUNT];
-_Thread_local int gx_zone_current = ZONE_NONE;
-_Thread_local uint64_t gx_zone_since;
+static int zones_read;  // WII_RECOMP_GX_ZONES read into gx_zones_on (gx_zones.h's globals).
 
 double gx_zone_tick_hz(void) {
 #if defined(__SWITCH__)
@@ -22,7 +19,8 @@ double gx_zone_tick_hz(void) {
 }
 
 static int zones_wanted(void) {
-  if (gx_zones_on < 0) {
+  if (!zones_read) {
+    zones_read = 1;
     const char *value = getenv("WII_RECOMP_GX_ZONES");
     gx_zones_on = value && *value >= '1' && *value <= '9' ? (*value >= '2' ? 2 : 1) : 0;
   }
