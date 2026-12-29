@@ -246,7 +246,7 @@ static void mappings(void) {
 }
 
 // deko3d's pick (dk_image.cpp pickTileSize on 1.5 x the height) and the texture unit's shrink
-// (adjustTileSize / Ryujinx MipGobBlocksInY), written out apart from the code under test.
+// (adjustTileSize / Ryujinx MipGobBlocksInY); the pinned values below guard both apart from this model.
 static int deko_pick(uint32_t height) {
   uint32_t gobs = (height + height / 2 + 7) / 8;
   int tile = 0;
