@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Synthetic fixtures only: a fake repository whose native_build.py writes a fake app, fake dumps
 (a few bytes with the right magic), fake brew / cmake / ninja / codesign."""
 import hashlib

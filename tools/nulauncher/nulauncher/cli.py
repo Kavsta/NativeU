@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The nu commands."""
 import argparse
 import datetime
@@ -10,9 +11,10 @@ import sys
 import time
 
 from . import events, game as games, manifest, plan as plans, source
-from .errors import GAME, OK, PREREQUISITE, UNKNOWN, USAGE, STEP_IDS, NuError, step_code
+from .errors import (GAME, NOT_BUILT, OK, PREREQUISITE, REFUSED, UNKNOWN, USAGE, NuError,
+                     step_code)
 from .runner import build_lock, check_disk, read_json, run_logged, tree_digest, write_json
-from .safety import nu_home, output_folder
+from .safety import nu_home, output_folder, refuse_keys
 
 FLOOR_GB = 10
 
@@ -51,6 +53,10 @@ def parser():
             which.add_argument("--from", dest="from_step", choices=plans.ORDER,
                                help="redo this step and the ones after it")
             s.add_argument("--floor-gb", type=float, default=FLOOR_GB)
+    s = sub.add_parser("run", help="print how to launch what was built (nu does not launch yet)")
+    s.add_argument("title")
+    s.add_argument("--target", required=True, choices=("mac",))
+    s.add_argument("--events", action="store_true")
     s = sub.add_parser("status", help="last result, artefacts, what a rebuild would redo")
     s.add_argument("title")
     s.add_argument("--json", action="store_true")
@@ -343,6 +349,30 @@ def cmd_build(args, emitter):
     return Build(request, emitter).run()
 
 
+def launch_argv(app):
+    """The Mac player: the app's own launcher, run directly so a later phase can watch and stop it."""
+    return [str(Path(app) / "Contents/MacOS/Launch")]
+
+
+def cmd_run(args, emitter):
+    """Plan only: check what was built and print the command. Nothing is started."""
+    home = nu_home()
+    title = lookup(manifest.load_all(), args.title)
+    result = read_json(plans.title_home(home, title, args.target) / "result.json") or {}
+    built = [a for a in result.get("artefacts", []) if a["kind"] == "app"]
+    if result.get("code") != OK or not built:
+        raise NuError(NOT_BUILT, f"{title.name} has no finished {args.target} build; run nu build first")
+    app = refuse_keys(built[0]["path"])
+    if not app.is_relative_to(home):
+        raise NuError(REFUSED, f"Refused: the recorded app {app} is outside NU_HOME")
+    if not app.is_dir() or tree_digest(app) != built[0]["sha256"]:
+        raise NuError(NOT_BUILT, f"{app} is missing or changed since it was built; build again")
+    command = shlex.join(launch_argv(app))
+    emitter.emit("note", msg="Not launched: nu does not start the player yet")
+    emitter.emit("result", code=OK, artefacts=built, known=result.get("known"), next=command)
+    return OK
+
+
 def cmd_status(args):
     home = nu_home()
     title = lookup(manifest.load_all(), args.title)
@@ -435,6 +465,8 @@ def main(argv=None):
         args = parser().parse_args(argv)
         if args.command == "build":
             return cmd_build(args, emitter)
+        if args.command == "run":
+            return cmd_run(args, emitter)
         return {"titles": cmd_titles, "inspect": cmd_inspect, "plan": cmd_plan,
                 "status": cmd_status, "clean": cmd_clean}[args.command](args)
     except NuError as exc:

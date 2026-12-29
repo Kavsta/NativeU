@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Title manifests (titles/<name>.toml): numbers and names only.
 
 A manifest is an index into the files that own the facts (configs/*.toml, builds.py);

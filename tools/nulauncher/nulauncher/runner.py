@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """Children, the one-build lock, the disk floor, hashes."""
 from contextlib import contextmanager
 import datetime

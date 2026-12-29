@@ -1,8 +1,8 @@
+# SPDX-License-Identifier: MPL-2.0
 """Refusals. Every path the user names passes through here before anything opens it."""
 import fnmatch
 import os
 from pathlib import Path
-import sys
 
 from .errors import REFUSED, NuError
 
@@ -41,12 +41,8 @@ def git_tree_of(path):
 
 def nu_home(environ=None):
     environ = os.environ if environ is None else environ
-    if environ.get("NU_HOME"):
-        home = Path(environ["NU_HOME"])
-    elif sys.platform == "darwin":
-        home = Path(environ["HOME"]) / "Library/Application Support/nulauncher"
-    else:
-        home = Path(environ["HOME"]) / ".local/share/nulauncher"
+    home = Path(environ["NU_HOME"]) if environ.get("NU_HOME") else (
+        Path(environ["HOME"]) / "Library/Application Support/nulauncher")
     home = refuse_keys(home)
     if git_tree_of(home):
         raise NuError(REFUSED, f"Refused: NU_HOME {home} is inside a git work tree. "

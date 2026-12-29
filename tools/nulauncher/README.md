@@ -6,11 +6,12 @@ One build front end for the recompilers in this repository. It runs the existing
     tools/nulauncher/nu titles
     tools/nulauncher/nu plan  yoshi --target mac --game <dump> [--update <folder>]
     tools/nulauncher/nu build yoshi --target mac --game <dump> [--update <folder>] [--events]
+    tools/nulauncher/nu run   yoshi --target mac    # prints the launch command; does not launch yet
     tools/nulauncher/nu status yoshi
     tools/nulauncher/nu clean  yoshi --dry-run
 
 `nu inspect --game <dump>` says what a dump is. `plan` (or `build --dry-run`) prints every command.
-Only the `mac` target exists so far.
+macOS only. Only the `mac` target exists so far.
 
 ## Where things go
 
@@ -41,6 +42,8 @@ decrypting is not a supported form.
 | 5 | not the known version (`--allow-unknown` builds it, marked in the result) |
 | 6 | refused for safety: key file, output place, lock held |
 | 7 | disk below the floor (`--floor-gb`, default 10) |
+| 8 | `run`: nothing built to launch, or it changed since the build |
+| 9 | `run`: the player ended with an error (reserved) |
 | 10+ | a step failed: inspect 10, source 11, recompile 12, runtime 13, packs 14, package 15, verify 16, sd-plan 17 |
 | 130 | stopped by a signal |
 
@@ -48,10 +51,16 @@ decrypting is not a supported form.
 
 ## Events
 
-`build --events` writes one JSON object per line. The schema is `nulauncher/events.py`; fields are only added.
+`build --events` and `run --events` write one JSON object per line. The schema is `nulauncher/events.py`; fields are
+only added. `run.start` and `run.exit` are reserved for the player.
 
 ## Tests
 
     python3 -m pytest tools/nulauncher/tests
 
 Synthetic data only.
+
+## Licence
+
+The files in this folder are under the Mozilla Public License 2.0 (`LICENSE`). That covers nu only, not the
+builders it runs.

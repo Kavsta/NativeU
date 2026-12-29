@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """nu: one build front end for the NativeU recompilers (see README.md)."""
 import sys
 

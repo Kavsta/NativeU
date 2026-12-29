@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The plan: ordered steps, their exact commands, inputs and keys. Making one runs no build."""
 import dataclasses
 from pathlib import Path

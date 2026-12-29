@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 import fcntl
 import json
 import os
@@ -260,3 +261,39 @@ def test_dirty_tree_is_said(world):
     (world.repo / "configs/alpha.toml").write_text((world.repo / "configs/alpha.toml").read_text() + "#\n")
     assert world.build("alpha", world.rpx()) == 0
     assert any(e["ev"] == "note" for e in world.events)
+
+
+def run(world):
+    code = world.nu("run", "alpha", "--target", "mac", "--events")
+    world.events = [json.loads(line) for line in world.out.splitlines()]
+    for event in world.events:
+        events.validate(event)
+    return code
+
+
+def test_run_prints_the_launch_command_and_starts_nothing(world):
+    assert run(world) == 8
+    assert world.build("alpha", world.rpx()) == 0
+    launch = world.app("alpha") / "Contents/MacOS/Launch"
+    marker = world.base / "launched"
+    launch.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    assert run(world) == 8  # changed since the build
+    assert world.build("alpha", world.rpx()) == 0
+    assert run(world) == 0
+    assert world.events[-1]["next"] == str(world.app("alpha") / "Contents/MacOS/Launch")
+    assert not marker.exists() and not any(e["ev"].startswith("run.") for e in world.events)
+
+
+def test_run_after_a_failed_build(world, monkeypatch):
+    monkeypatch.setenv("FAKE_FAIL", "1")
+    assert world.build("alpha", world.rpx()) == 15
+    assert run(world) == 8
+
+
+def test_run_refuses_an_app_recorded_outside_nu_home(world):
+    assert world.build("alpha", world.rpx()) == 0
+    record = world.home / "titles/alpha/mac/result.json"
+    data = json.loads(record.read_text())
+    data["artefacts"][0]["path"] = str(world.base / "elsewhere.app")
+    record.write_text(json.dumps(data))
+    assert run(world) == 6

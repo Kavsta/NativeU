@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The event schema, and what nu relies on in the repository's own builder."""
 import io
 import json
@@ -33,7 +34,16 @@ def test_schema_and_emitter_agree(world, monkeypatch):
     assert world.build("alpha", world.rpx("o", OTHER)) == 5
     collect()
     declared = {ev: set(required) | set(optional) for ev, (required, optional) in events.SCHEMA.items()}
+    for reserved in ("run.start", "run.exit"):
+        del declared[reserved]
     assert seen == declared
+
+
+def test_run_events_are_reserved_in_the_schema():
+    events.validate({"v": 1, "ev": "run.start", "title": "a", "argv": ["x"], "cwd": "/"})
+    events.validate({"v": 1, "ev": "run.exit", "code": 0, "secs": 3})
+    with pytest.raises(ValueError):
+        events.validate({"v": 1, "ev": "run.start", "title": "a"})
 
 
 @pytest.mark.parametrize("event", [

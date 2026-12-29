@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """A work copy of the repository under NU_HOME. native_build.py writes build/ beside itself,
 so it must not run from the checkout: outputs never go inside a git tree."""
 import hashlib

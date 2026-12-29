@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The shipped manifests against the files they point at, and the golden commands."""
 from pathlib import Path
 import shutil

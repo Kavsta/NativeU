@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """The --events stream: one JSON object per line. Fields are only ever added."""
 import json
 import sys
@@ -9,6 +10,9 @@ SCHEMA = {
     "step": (("id", "state"), ("n", "of", "log", "secs", "cache")),
     "note": (("msg",), ()),
     "result": (("code",), ("message", "artefacts", "known", "next")),
+    # Reserved for the player: nu does not launch yet, so nothing emits these.
+    "run.start": (("title", "argv", "cwd"), ()),
+    "run.exit": (("code",), ("secs",)),
 }
 STATES = ("run", "done", "failed")
 CACHE = ("hit", "miss")
@@ -51,6 +55,10 @@ class Emitter:
             return "steps: " + " ".join(e["steps"])
         if e["ev"] == "note":
             return "note: " + e["msg"]
+        if e["ev"] == "run.start":
+            return "launch: " + " ".join(e["argv"])
+        if e["ev"] == "run.exit":
+            return f"player ended: {e['code']}"
         if e["ev"] == "step":
             if "n" in e:
                 return f"{e['id']}: {e['n']}/{e['of']}"

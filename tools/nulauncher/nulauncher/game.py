@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 """What the user's dump is. The repository's own `native_build.py --inspect` answers; it compiles nothing."""
 import dataclasses
 from pathlib import Path
