@@ -7,6 +7,7 @@
 // -fprofile-correction. The log's "[pgo] counts written" line is the proof that they're complete.
 #include <gcov.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <switch.h>
 #include <sys/stat.h>
@@ -22,6 +23,8 @@ static void *write_counts(void *unused) {
   mkdir(NX_WII_ROOT "/pgo", 0777);
   setenv("GCOV_PREFIX", NX_WII_ROOT "/pgo", 1);
   setenv("GCOV_PREFIX_STRIP", "99", 1);  // Leaves the file's own name.
+  FILE *stamp = fopen(NX_WII_ROOT "/pgo/stamp.txt", "w");  // What the counts are of, for the build that reads them.
+  if (stamp) fprintf(stamp, "%s\n", NX_WII_PGO_STAMP), fclose(stamp);
   nx_wii_log("[pgo] writing counts to " NX_WII_ROOT "/pgo at %.0f s", seconds);
   __gcov_dump();
   nx_wii_log("[pgo] counts written");
