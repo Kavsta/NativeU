@@ -46,7 +46,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE.parent / "runtime"
-SOURCES = ["dsp.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c", "dsp_record.c", "ax.c", "zelda.c"]
+SOURCES = ["dsp.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c", "dsp_record.c", "ax.c", "zelda.c", "gx_zones.c"]
 FLAGS = ["-O2", "-w", "-fwrapv", "-fno-strict-aliasing", "-fsigned-char", "-ffp-contract=off", f"-I{RUNTIME}", "-lm"]
 
 
