@@ -301,6 +301,7 @@
 100644 tools/swhdbase/test_yexp_pack.py
 100755 tools/swhdbase/test_yexp_pack.sh
 100644 tools/swhdbase/test_yexp_transpack.py
+100644 tools/swhdbase/unity/unity_waivers.tsv
 100644 tools/swhdbase/yexp_pack.py
 100644 tools/swhdbase/yexp_transpack.py
 100644 tools/switch/dksh_cache/CMakeLists.txt
