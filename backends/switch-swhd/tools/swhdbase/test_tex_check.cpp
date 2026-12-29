@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base cpupkg) licence TBD by USER. Host tests of runtime/src/gfx/deko/tex_check.h (upload_surface's texture
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base cpupkg) MPL-2.0. Host tests of runtime/src/gfx/deko/tex_check.h (upload_surface's texture
 // check schedule + YEXP_TEX_FIRST_N), synthetic data only.
 #include "tex_check.h"
 

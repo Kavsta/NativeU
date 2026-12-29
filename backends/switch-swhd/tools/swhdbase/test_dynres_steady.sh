@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/steady) licence TBD by USER. Host unit tests of YEXP_DYNRES_STEADY's controller (runtime/src/gfx/deko/dynres_steady.h),
+# SPDX-License-Identifier: MPL-2.0
+# (base/steady) MPL-2.0. Host unit tests of YEXP_DYNRES_STEADY's controller (runtime/src/gfx/deko/dynres_steady.h),
 # synthetic GPU-time traces. Usage: tools/swhdbase/test_dynres_steady.sh [extra compiler flags]   (CXX=g++ to use gcc)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

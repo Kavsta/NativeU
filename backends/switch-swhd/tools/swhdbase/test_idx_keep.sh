@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p7) licence TBD by USER. Host unit tests of runtime/src/gfx/deko/idx_keep.h (YEXP_IDX_KEEP), synthetic data.
+# SPDX-License-Identifier: MPL-2.0
+# (base/p7) MPL-2.0. Host unit tests of runtime/src/gfx/deko/idx_keep.h (YEXP_IDX_KEEP), synthetic data.
 # Usage: tools/swhdbase/test_idx_keep.sh [extra compiler flags]   (CXX=g++ to use gcc)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

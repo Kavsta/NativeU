@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p9audio) licence TBD by USER. Host tests of runtime/src/audio_health.h: the words, the per-window counters,
+// SPDX-License-Identifier: MPL-2.0
+// (base/p9audio) MPL-2.0. Host tests of runtime/src/audio_health.h: the words, the per-window counters,
 // the audout drain (YEXP_AUDOUT_DRAIN) against a model of audout
 // (one released buffer per GetReleased call, one autoclear event per wake). Synthetic data only.
 #include "audio_health.h"

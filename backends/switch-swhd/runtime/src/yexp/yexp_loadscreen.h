@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0.
 //
 // YEXP_LOADSCREEN (default on; 0 = the old black screen with a grey bar): the Wii U's own loading screen. While the
 // console starts a title it shows the title's boot picture, meta/bootTvTex.tga (1280x720 on the TV), until the

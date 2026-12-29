@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Mutation check of the program search for console manifests (.bfsha and the other
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Mutation check of the program search for console manifests (.bfsha and the other
 # loose shader files), the GLSL re-naming, the coverage report and check_live.py: each mutation in a temporary copy must make test_shader_manifest.py or test_yexp_pack.py fail.
 # Usage: tools/swhdbase/mutate_manifest_programs.py
 import os, shutil, subprocess, sys, tempfile

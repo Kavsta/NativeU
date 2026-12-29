@@ -1,0 +1,52 @@
+# SPDX-License-Identifier: MPL-2.0
+# Words that every title should carry (work/research/generic-opts-catalog-2026-12-29.md sections 2 and 3).
+# Edit this file (or overrides.tsv / detected.tsv), then: python3 tools/swhdbase/generic/generic_gen.py
+# layer diag + policy off-in-release = a diagnostic word: no default (value -); on only through a dev:<v> override.
+# layer: runtime = built into every title's defaults table (yexp_generic_words.h); harness / build = recorded only,
+#        the harness or the build sets it (never emitted into the player's defaults).
+# policy: on = every title; on-detected = titles listed in detected.tsv; opt-in = off unless an overrides.tsv row turns it on.
+# Catalog 3.1 rows with no boolean word (not listed): X2 nxq rules, L3 buffered logs, W4 free diagnostics, C1 build flags,
+# C2 PGO build step (pgo_train_words), T2 translation records (a packaging step; YEXP_DK_TRANS_SEED is a per-package path).
+# YEXP_SHOT_CHORD (ZL + ZR + Plus picture) is on when unset in dev builds; a release build does not read it (off).
+# word	value	layer	policy	evidence	platform	since
+YEXP_AUDOUT_DRAIN	1	runtime	on	A1 HW: Yoshi q-p9a two A/B pairs, nxslow:19699	switch	g1
+YEXP_FS_CPAK	1	runtime	on	L2 HW: content pack, catalog 1.7 (reader default is already on)	switch	g1
+YEXP_DYNRES_STEADY	1	runtime	on	G2 HW-Y: fixed 0.60 = dynamic within noise; inert while WWHD_DYNAMIC_RES=0	switch	g1
+YEXP_REMOTE_FRESH	-	diag	off-in-release	X1 HW: 14/14 fresh exits, nxslow:19698; the remote-test agent word (yexp_debug.h): dev builds only (shared2: one switch YEXP_DEV_TOOLS)	switch	g1
+YEXP_PACK_REQUIRED	1	harness	on	T1 HW: LIVE PASS 14/14, nxslow:19698; queue arms set it (a player keeps live compiles)	switch	g1
+YEXP_AUDIO_PRIO	1	runtime	opt-in	A2 needs: HW A/B on 2 titles (arm: drain on, priority off/on)	switch	g1
+WWHD_DK_DEPTH_COMPRESSION	1	runtime	opt-in	Yoshi HW +1.1 fps 12-29 (Yoshi default kYoshiS2); needs: HW A/B on 2 titles (2nd: Color Splash)	switch	g1
+YEXP_LATE_FLIP_NOWAIT	1	runtime	opt-in	P1 needs: HW A/B on 2 titles (model + HW diagnosis only)	switch	g1
+YEXP_LOAD_BOOST	2	runtime	opt-in	L1 needs: HW A/B on 2 titles + USER yes (HW-Y -0.63 s)	switch	g1
+YEXP_NATIVE	1	runtime	opt-in	N1/N2 needs: HW A/B on 2 titles (rows not rig-checked)	switch	g1
+YEXP_JOIN_FAST	1	runtime	opt-in	H1 needs: HW A/B on 2 titles (=0 arms not isolated)	switch	g1
+YEXP_MUTEX_SPIN_US	50	runtime	opt-in	H1 needs: HW A/B on 2 titles (=0 arms not isolated)	switch	g1
+YEXP_DK_CANON_FETCH	1	runtime	opt-in	T3 needs: HW A/B on 2 titles (rig run + own record file first)	switch	g1
+YEXP_TEX_FIRST_N	256	runtime	opt-in	H7 needs: HW A/B on 2 titles (HW-Y on Yoshi; movie surfaces excluded elsewhere)	switch	g1
+YEXP_STATS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_STATS_IMPORTS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_FPS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+SCBL_SHOW_FPS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+SCBL_STATS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_PACE_STATS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_AX_STATS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_HITCH_MS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_HITCH_AT_FILE	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_GPU_CENSUS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_SHADER_CENSUS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_EXPORT_SHADERS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_HUD_LOAD	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_SHOT_AT_S	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_PROF_AT_SWAP	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_PROF_AT_FILE	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_PROF_AFTER_SWAPS	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_SO_DIAG	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_VSYNC_DIAG	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_NATIVE_COUNT	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_TRACE_POLL	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_DK_GPU_PASSES	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_CAPTURE	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_PROFILE	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_MAIN_SAMPLER	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+WWHD_LOG_FILE	-	diag	off-in-release	USER 12-29: shipped builds have diagnostics off	switch	g1
+YEXP_SHOT_CHORD	-	diag	off-in-release	USER 12-29 dev-only	switch	g1

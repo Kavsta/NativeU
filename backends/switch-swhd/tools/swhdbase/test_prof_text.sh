@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base, base/cpuprof; licence TBD by USER) Host tests of the profile hand-over: yexp_prof_text.h (C++, ASan+UBSan),
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base, base/cpuprof; MPL-2.0) Host tests of the profile hand-over: yexp_prof_text.h (C++, ASan+UBSan),
 # tools/swhdbase/prof_text.py + evtrace_batches.py (Python), and the C++ -> Python round trip of one file.
 # --mutate: every listed mutant of the three sources must fail these tests. (Not listed, equivalent: dropping
 # `frame >= base` in frame_text; the unsigned difference of an address below the base is above the window anyway.)

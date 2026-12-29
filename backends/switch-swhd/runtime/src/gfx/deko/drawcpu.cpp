@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base drawcpu) licence TBD by USER. The glue of drawcpu.h: the words, the two arenas (GPU memory blocks for
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base drawcpu) MPL-2.0. The glue of drawcpu.h: the words, the two arenas (GPU memory blocks for
 // index lists and vertex streams kept across frames, persist_cache.h), the content hash and the 5 s lines.
 // Render thread only.
 #include "drawcpu.h"

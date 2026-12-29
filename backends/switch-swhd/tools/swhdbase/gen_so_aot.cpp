@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Generator of the compiled-ahead stream-out kernels (yexp_so_cpu.h, YEXP_SO_AOT):
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Generator of the compiled-ahead stream-out kernels (yexp_so_cpu.h, YEXP_SO_AOT):
 // compiles each Latte vertex program given (raw little-endian program words, e.g. the census dump of the game's
 // stream-out programs) with yexp_so::compile and writes one C++ file with the kernels of all accepted ones.
 // The programs and the generated file are game data: keep both outside the repository (local/so_aot is gitignored;

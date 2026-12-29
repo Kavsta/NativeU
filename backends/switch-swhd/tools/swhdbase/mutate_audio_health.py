@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p9audio) licence TBD by USER. Mutation check of the audio health tests: each mutation below breaks one rule of
+# SPDX-License-Identifier: MPL-2.0
+# (base/p9audio) MPL-2.0. Mutation check of the audio health tests: each mutation below breaks one rule of
 # runtime/src/audio_health.h in a temporary copy (the source tree is never touched); tools/swhdbase/test_audio_health.cpp
 # must fail for every one ("build failed" counts as a survivor). Usage: tools/swhdbase/mutate_audio_health.py
 import os, shutil, subprocess, sys, tempfile

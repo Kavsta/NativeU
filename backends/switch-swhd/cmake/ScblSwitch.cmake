@@ -145,9 +145,9 @@ macro(scbl_switch_executable)
     target_compile_definitions(scbl PRIVATE YEXP_HOME="${YEXP_HOME}")
     target_link_options(scbl PRIVATE -Wl,--wrap=threadCreate -Wl,--wrap=threadClose -Wl,--wrap=tmemWaitForPermission)
   endif()
-  if(YEXP_TITLE STREQUAL "yoshi")  # (yoshi-exp) yexp/title_yoshi/yexp_level30_switch.cpp: the game's frame-mode function
-    target_link_options(scbl PRIVATE -Wl,--wrap=f_02B38D54)
-  endif()
+  foreach(_wrap ${YEXP_TITLE_LINK_WRAP})  # (yoshi-exp) game functions the title's sources replace (title.toml [switch])
+    target_link_options(scbl PRIVATE -Wl,--wrap=${_wrap})
+  endforeach()
 
   if(NOT YEXP_TITLE STREQUAL "blacklist")  # (yoshi-exp) a research build, not a port
     nx_generate_nacp(${CMAKE_CURRENT_BINARY_DIR}/scbl.nacp NAME "${YEXP_NACP_NAME}" AUTHOR "yoshi-exp"

@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base port, licence TBD by USER; from NativeU mut_nx_code_blocks.sh, ours) mutants of yexp_code_blocks.h and the
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base port, MPL-2.0; from NativeU mut_nx_code_blocks.sh, ours) mutants of yexp_code_blocks.h and the
 # asm stub in yexp_code_blocks_switch.cpp against tools/swhdbase/test_code_blocks.cpp.
 # Each mutant edits a scratch copy (the tree is never touched), builds the host test and runs it; a mutant is caught
 # when the build or the test fails. Usage: tools/swhdbase/mut_code_blocks.sh [repo root]  (CXX overrides c++)

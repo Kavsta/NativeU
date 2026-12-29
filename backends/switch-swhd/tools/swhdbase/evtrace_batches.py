@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-"""(swhd-base, base/cpuprof; licence TBD by USER) yexp-events.txt (the runtime's event trace, threads.cpp evtrace, started
+# SPDX-License-Identifier: MPL-2.0
+"""(swhd-base, base/cpuprof; MPL-2.0) yexp-events.txt (the runtime's event trace, threads.cpp evtrace, started
 by YEXP_PROF_EVENTS) -> where the main thread's waits for the job workers go, per frame.
 
   evtrace_batches.py yexp-events.txt

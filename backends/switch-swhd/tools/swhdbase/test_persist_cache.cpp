@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base drawcpu) licence TBD by USER. Host unit tests of runtime/src/gfx/deko/persist_cache.h (synthetic data).
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base drawcpu) MPL-2.0. Host unit tests of runtime/src/gfx/deko/persist_cache.h (synthetic data).
 // Usage: tools/swhdbase/test_persist_cache.sh
 #include "persist_cache.h"
 

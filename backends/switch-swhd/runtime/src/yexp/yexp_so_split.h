@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 //
 // One stream-out draw shared between the render thread and a helper thread on another core (YEXP_SO_HELPER):
 // both take ranges of vertices from one counter and run them with yexp_so::run_part (disjoint ranges, regs read

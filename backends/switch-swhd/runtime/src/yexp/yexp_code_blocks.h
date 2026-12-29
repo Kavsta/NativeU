@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) Ported from our NativeU nu/nx-a57 b73fad54 (nx/code_blocks.h, our own code).
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) Ported from our NativeU nu/nx-a57 b73fad54 (nx/code_blocks.h, our own code).
 // The text of the NRO on 2 MiB-aligned memory. Platform-neutral parts (word, plan, address math, fallback reasons),
 // unit-tested on the host (tools/swhdbase/test_code_blocks.cpp); the svc calls and the swap stub are in
 // yexp_code_blocks_switch.cpp.

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/steady) licence TBD by USER. Host unit test of runtime/src/gfx/deko/dynres_steady.h (YEXP_DYNRES_STEADY):
+// SPDX-License-Identifier: MPL-2.0
+// (base/steady) MPL-2.0. Host unit test of runtime/src/gfx/deko/dynres_steady.h (YEXP_DYNRES_STEADY):
 // the controller driven by synthetic GPU-time traces (a plant: busy = fixed + pixel part x scale^2, optional noise,
 // spikes, ramps), plus the words. Run: tools/swhdbase/test_dynres_steady.sh
 #include <algorithm>

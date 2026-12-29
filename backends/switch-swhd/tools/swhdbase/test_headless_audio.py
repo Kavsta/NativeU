@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER: new file of the Yoshi Switch base.
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0: new file of the Yoshi Switch base.
 """The headless (null renderer) build has no audio_out.cpp: scbl/stubs.cpp must define every audio:: function that the
 yexp sources call (a missing one is a link error only the headless macOS build sees; master_volume was one).
 

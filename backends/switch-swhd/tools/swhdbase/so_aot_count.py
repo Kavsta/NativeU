@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """How many compiled-ahead stream-out kernels (YEXP_SO_AOT) a build links.
 
     so_aot_count.py <nm> <scbl.elf>      -> prints the count (0 = the empty stub)

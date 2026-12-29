@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Tests of the pack step (synthetic shaders only):
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Tests of the pack step (synthetic shaders only):
 #   1. tools/swhdbase/test_yexp_pack.py (yexp_pack.py with a fake dksh_cache)
 #   2. test_pack_stamp.cpp: the runtime's trailer reader/writer and mismatch rules (ASan + UBSan)
 #   3. cross-check: a pack written by yexp_pack.py, read by the runtime's shader_files.cpp

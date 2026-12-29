@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base, base/cpuprof; licence TBD by USER) yexp_prof_text.h: the sampler's binary file as text.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base, base/cpuprof; MPL-2.0) yexp_prof_text.h: the sampler's binary file as text.
 // Run by tools/swhdbase/test_prof_text.sh; with a directory argument it also leaves sample.bin / sample.txt there for
 // the Python side's round trip.
 #include "yexp/yexp_prof_text.h"

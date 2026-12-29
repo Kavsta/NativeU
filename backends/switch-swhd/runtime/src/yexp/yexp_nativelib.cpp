@@ -54,13 +54,25 @@ extern "C" void yexp_nl_hit(int row) {
     if (row >= 0 && row < nativelib::kMaxRows) g_hits[row].fetch_add(1, std::memory_order_relaxed);
 }
 
+extern "C" int yexp_hx_report(char* buf, int size);  // (heapidx) yexp_heapidx.cpp
+
 // the exit report (yexp_exit_switch.cpp, weak): one line, rows with their native calls (and calls of rows set off)
 void yexp_nativelib_report() {
+    {   // (heapidx) the engine heap index: on / off, per-heap walk statistics
+        static char hx[4096];
+        yexp_hx_report(hx, int(sizeof hx));
+        for (char* l = hx; l && *l;) {
+            char* e = strchr(l, '\n');
+            if (e) *e = 0;
+            LOG("%s", l);
+            l = e ? e + 1 : nullptr;
+        }
+    }
     if (!__atomic_load_n(&yexp_nl_state[1], __ATOMIC_ACQUIRE) && !yexp_nl_count) {
         LOG("[native] rows: no replaced function was called (or the build has no rows)");
         return;
     }
-    char line[1024];
+    char line[2048];
     size_t n = 0;
     for (int i = 0; i < nativelib::kNumRows && n < sizeof line - 1; i++) {
         const unsigned st = __atomic_load_n(&yexp_nl_state[i], __ATOMIC_ACQUIRE);

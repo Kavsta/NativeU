@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
 // Host unit test of yexp/yexp_route: the parser and the swap -> buttons rule. Arguments: route files that must parse.
-//   c++ -std=c++20 -DYEXP_ROUTE_TEST runtime/tools/yexp_route_test.cpp runtime/src/yexp/yexp_route.cpp -o t && ./t runtime/src/yexp/routes/*.txt
+//   c++ -std=c++20 -DYEXP_ROUTE_TEST runtime/tools/yexp_route_test.cpp runtime/src/yexp/yexp_route.cpp -o t && ./t titles/yoshi/routes/*.txt
 #include <cstdio>
 #include <fstream>
 #include <sstream>

@@ -11,7 +11,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
-#include "../../runtime.h"
+#include "runtime.h"
 
 extern "C" void f_028867B4(Cpu* c);
 extern "C" void f_028867D0(Cpu* c);

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Host unit tests of runtime/src/yexp/yexp_rect.h (YEXP_RECT), synthetic data only.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Host unit tests of runtime/src/yexp/yexp_rect.h (YEXP_RECT), synthetic data only.
 #include "yexp_rect.h"
 
 #include <algorithm>

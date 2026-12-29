@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p7) licence TBD by USER. Host test of the stats hitch line (runtime/src/yexp/yexp_stats.cpp), ASan+UBSan;
+# SPDX-License-Identifier: MPL-2.0
+# (base/p7) MPL-2.0. Host test of the stats hitch line (runtime/src/yexp/yexp_stats.cpp), ASan+UBSan;
 # --mutate: the listed mutants of the hitch code must fail it. (Not listed, equivalent: dropping g_fs_ok from the
 # print test; the first swap has interval 0 and stores the first snapshot.)
 set -euo pipefail

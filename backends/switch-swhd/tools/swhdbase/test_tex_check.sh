@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base cpupkg) licence TBD by USER. Host unit tests of runtime/src/gfx/deko/tex_check.h, synthetic data.
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base cpupkg) MPL-2.0. Host unit tests of runtime/src/gfx/deko/tex_check.h, synthetic data.
 # Usage: tools/swhdbase/test_tex_check.sh [extra compiler flags]   (CXX=g++ to use gcc)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

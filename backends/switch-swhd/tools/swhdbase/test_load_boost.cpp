@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) yexp_load_boost.h: the LoadBoost cases of NativeU's nx_clock_plan_test (ours),
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) yexp_load_boost.h: the LoadBoost cases of NativeU's nx_clock_plan_test (ours),
 // boot counted in swaps.
 #include "yexp/yexp_load_boost.h"
 

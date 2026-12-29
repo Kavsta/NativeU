@@ -23,6 +23,21 @@ inline constexpr const char* kRows[] = {
     "g3d_resdic_find_index",
     "g3d_resdic_find_data",
     "cxx_string_compare_pos",
+    // (heapidx) engine heap (Yoshi); the four with bodies use the index only with YEXP_HEAPIDX=1
+    "gf_heap_hdr",
+    "gf_heap_unlink",
+    "gf_heap_set_hdr",
+    "gf_heap_adjacent",
+    "gf_heap_merge_next",
+    "gf_heap_link_before",
+    "gf_heap_merge_prev",
+    "gf_heap_data",
+    "gf_heap_push",
+    "gf_heap_sum_free",
+    "gf_heap_free",
+    "gf_heap_alloc",
+    "gf_heap_init",
+    "gf_heap_clear",
 };
 inline constexpr int kNumRows = int(sizeof kRows / sizeof kRows[0]);
 inline constexpr int kMaxRows = 64;

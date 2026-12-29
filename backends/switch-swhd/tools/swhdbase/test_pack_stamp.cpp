@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Host test of the pack stamp trailer (runtime/src/gfx/deko/shader_files.h), synthetic
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Host test of the pack stamp trailer (runtime/src/gfx/deko/shader_files.h), synthetic
 // records only. With an argument (a pack written by tools/swhdbase/yexp_pack.py): prints "<records> <uamId> <stamp>"
 // of its trailer as the runtime reads it, for the cross-check in test_yexp_pack.sh.
 #include <cstdio>

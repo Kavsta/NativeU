@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/steady) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (base/steady) MPL-2.0.
 //
 // YEXP_DYNRES_STEADY=1: a dynamic-resolution controller tuned for a steady frame rate (backend.cpp DynamicRes uses
 // it instead of its own rules when the word is on; without the word nothing here runs). Pure logic, no deko3d, so

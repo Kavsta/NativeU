@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p6, p8) licence TBD by USER. Host test of package 6's (and 8's kYoshiP8) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
+# SPDX-License-Identifier: MPL-2.0
+# (base/p6, p8, feat-yoshifeat) MPL-2.0. Host test of package 6's (and 8's kYoshiP8, shared2 kYoshiS2, kYoshiF1) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
 # through the readers the build uses, plus its mutation check with --mutate (each mutant edits a temporary copy of the
 # header; the test must fail for every one). ASan + UBSan, synthetic env, no game data.
 #   tools/swhdbase/test_word_defaults.sh [--mutate]
@@ -17,7 +17,8 @@ ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c
 ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_reuse.cpp" -o "$tmp/so_reuse.o"
 ${CXX:-clang++} -std=c++20 -O1 -g -w -fsanitize=address,undefined -I"$R/yexp" -c "$R/yexp/yexp_so_aot_stub.cpp" -o "$tmp/so_stub.o"
 build() {  # $1 dir with yexp_word_defaults.h (searched first), $2 output; DEV=1: a YEXP_DEV_TOOLS=ON build
-  ${CXX:-clang++} -DYEXP_DEV_TOOLS=${DEV:-0} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1" -I"$R/yexp" -I"$R/gfx/deko" \
+  # (shared2) DEV=0 = the player build: CMake defines YEXP_RELEASE=1 with YEXP_DEV_TOOLS=0
+  ${CXX:-clang++} -DYEXP_DEV_TOOLS=${DEV:-0} $([ "${DEV:-0}" = 1 ] || echo -DYEXP_RELEASE=1) -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -I"$1" -I"$R/yexp" -I"$R/gfx/deko" \
     -I"$R/platform" "$here/test_word_defaults.cpp" "$tmp/so_cpu.o" "$tmp/so_split.o" "$tmp/so_reuse.o" "$tmp/so_stub.o" -o "$2"
 }
 build "$R/yexp" "$tmp/t"; "$tmp/t"
@@ -60,8 +61,12 @@ core3 pair never|        if (core3_usable()) k += apply(kYoshiP6Core3|        if
 common before yoshi|    if (yoshi) {\n        k += apply(kYoshiP6,|    k += apply(common, N, get, set, on_set);\n    if (yoshi) {\n        k += apply(kYoshiP6,
 yoshi ignored|    if (yoshi) {\n        k += apply(kYoshiP6,|    if (true) {\n        k += apply(kYoshiP6,
 common skipped|    return k + apply(common, N, get, set, on_set);|    return k;
-core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        if (c3)
-marker|"word defaults p8"|"word defaults"
+core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        if (c3)
+marker|"word defaults p8 s2 f1"|"word defaults p8 f1"
+s2 depth off|{"WWHD_DK_DEPTH_COMPRESSION", "1"},|{"WWHD_DK_DEPTH_COMPRESSION", "0"},
+s2 depth row gone|    {"WWHD_DK_DEPTH_COMPRESSION", "1"},  // depth render targets with HwCompression (surfaces.cpp depth_compression)|
+s2 table never applied|        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n|
+s2 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiS2, 1, get, set, on_set) + apply(kPmcs
 p8 whole off|{"YEXP_SO_WHOLE", "1"},|{"YEXP_SO_WHOLE", "0"},
 p8 whole verify|{"YEXP_SO_WHOLE", "1"},|{"YEXP_SO_WHOLE", "2"},
 p8 join row gone|    {"YEXP_JOIN_FAST", "1"},           // OSIsThreadSuspended without the thread's lock|
@@ -77,12 +82,25 @@ pmcs skip tv on|{"WWHD_DK_SKIP_TV", "0"},|{"WWHD_DK_SKIP_TV", "1"},
 pmcs replicate gone|    {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)|
 pmcs per use gone|    {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)|
 pmcs hud depth off|{kHudDepthWord, "1"},|{kHudDepthWord, "0"},
-pmcs fresh gone|    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h)|
 pmcs table never|    if (title == Title::pmcs) k += apply(kPmcs|    if (false) k += apply(kPmcs
 pmcs table for yoshi|    if (title == Title::pmcs) k += apply(kPmcs|    if (title != Title::other) k += apply(kPmcs
 pmcs speed word|    {kHudDepthWord, "1"},|    {kHudDepthWord, "1"}, {"YEXP_RDV_FAST", "1"},
+generic never applied|    k += apply_generic(title, get, set, on_set);\n|
+generic yoshi gets other|               apply(kGenericDevYoshi, kGenericDevYoshiCount|               apply(kGenericDevOther, kGenericDevOtherCount
+generic pmcs gets yoshi|               apply(kGenericDevPmcs, kGenericDevPmcsCount|               apply(kGenericDevYoshi, kGenericDevYoshiCount
+generic other empty|    return apply(kGenericOther, kGenericOtherCount, get, set, on_set) +\n|    return 0 *\n
+dev rows never|apply(kGenericDevYoshi, kGenericDevYoshiCount, get, set, on_set);|0;
 bool form maps wrong|yoshi ? Title::yoshi : Title::other|yoshi ? Title::yoshi : Title::pmcs
 hud depth name|"YEXP_HUD_DEPTH";|"YEXP_HUD_DEPT";
 pmcs marker|"word defaults pmcs-s1"|"word defaults pmcs"
+f1 so off|{"YEXP_SO_CPU", "1"},|{"YEXP_SO_CPU", "0"},
+f1 so verify|{"YEXP_SO_CPU", "1"},|{"YEXP_SO_CPU", "2"},
+f1 so row gone|    {"YEXP_SO_CPU", "1"},              // stream-out|    // stream-out
+f1 strict all|{"YEXP_STRICT_MUL", "vs"},|{"YEXP_STRICT_MUL", "1"},
+f1 strict ps|{"YEXP_STRICT_MUL", "vs"},|{"YEXP_STRICT_MUL", "ps"},
+f1 strict row gone|    {"YEXP_STRICT_MUL", "vs"},         // Latte|    // Latte
+f1 table never applied|        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n|
+f1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiF1, 2, get, set, on_set) + apply(kPmcs
+f1 marker|"word defaults p8 s2 f1"|"word defaults p8 s2"
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]

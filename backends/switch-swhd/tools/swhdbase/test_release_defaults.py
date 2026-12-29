@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """Release-default gate (player builds ship with every diagnostic OFF).
 
 Source checks (always): the built-in default tables of runtime/src/yexp/yexp_word_defaults.h, read as a

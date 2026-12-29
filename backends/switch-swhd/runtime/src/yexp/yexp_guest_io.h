@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (pmcs-hwfix, licence TBD by USER) File reads and writes of guest memory through a host bounce buffer.
+// SPDX-License-Identifier: MPL-2.0
+// (pmcs-hwfix, MPL-2.0) File reads and writes of guest memory through a host bounce buffer.
 //
 // Why (PMCS HW e72419e0, 2026-12-28: data abort, translation fault L3, GX2 render thread reading a uniform block):
 // on the console, a file read is an IPC with a receive buffer (fsFileRead, map-alias "B" buffer). While the request is

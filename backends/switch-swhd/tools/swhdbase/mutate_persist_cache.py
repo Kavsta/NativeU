@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base drawcpu) licence TBD by USER. Mutation check of the YEXP_IDX_PERSIST / YEXP_VTX_PERSIST cache tests: each
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base drawcpu) MPL-2.0. Mutation check of the YEXP_IDX_PERSIST / YEXP_VTX_PERSIST cache tests: each
 # mutation breaks one rule of runtime/src/gfx/deko/persist_cache.h in a temporary copy (the tree is never touched);
 # tools/swhdbase/test_persist_cache.cpp must fail for every one. Usage: tools/swhdbase/mutate_persist_cache.py
 import os, shutil, subprocess, sys, tempfile

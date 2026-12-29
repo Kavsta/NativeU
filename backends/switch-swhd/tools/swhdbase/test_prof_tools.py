@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-"""(swhd-base, base/cpuprof; licence TBD by USER) prof_text.py and evtrace_batches.py on synthetic data.
+# SPDX-License-Identifier: MPL-2.0
+"""(swhd-base, base/cpuprof; MPL-2.0) prof_text.py and evtrace_batches.py on synthetic data.
   python3 -I tools/swhdbase/test_prof_tools.py        (PROF_ROUNDTRIP_DIR=<dir with sample.bin / sample.txt from
   test_prof_text.cpp> adds the C++ -> Python byte-for-byte round trip)"""
 import os

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER (licence TBD by USER)
+# SPDX-License-Identifier: MPL-2.0 (MPL-2.0)
 """Mutation check of check_load_so.py: each mutant must make test_check_load_so.py fail.
     python3 -I tools/swhdbase/mutate_check_load_so.py"""
 import os

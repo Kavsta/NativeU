@@ -486,6 +486,7 @@ void transfer_end() {
 // (scbl-nx) a copy from src into dst with lazy barriers (dk_sync.h): before it only what it depends on, after it
 // nothing until dst is used
 void transfer_begin(const Surface* src, const Surface* dst) {
+    sync_copy_read(src);  // (yexpgpucut) YEXP_COPY_DEAD
     if (!sync_lazy_transfers()) {
         transfer_begin();
         return;
@@ -494,7 +495,10 @@ void transfer_begin(const Surface* src, const Surface* dst) {
     sync_transfer_wait(src, dst);
     if (sync_transfer_needs_before(src, dst)) sync_barrier(DkBarrier_Full, DkInvalidateFlags_Image, SyncWhy::TransferBefore);
 }
+static bool g_inCopySurface = false;  // (yexpgpucut) YEXP_COPY_DEAD: copy_surface's transfer is a GX2CopySurface
 void transfer_end(Surface* dst) {
+    // (yexpgpucut) YEXP_COPY_DEAD (copy_surface notes its own copy after this)
+    sync_copy_written(dst, g_inCopySurface ? gpucut::Writer::Copy : gpucut::Writer::Transfer);
     if (!sync_lazy_transfers()) {
         transfer_end();
         return;
@@ -502,7 +506,10 @@ void transfer_end(Surface* dst) {
     sync_transfer_written(dst);
     g_transferWork = work_counter();
 }
-void upload_begin(Surface* s) { sync_upload_begin(s, work_counter() != g_transferWork); }
+void upload_begin(Surface* s) {
+    sync_copy_written(s, gpucut::Writer::Upload);  // (yexpgpucut) YEXP_COPY_DEAD
+    sync_upload_begin(s, work_counter() != g_transferWork);
+}
 void upload_end() {
     sync_upload_end();
     g_transferWork = work_counter();
@@ -657,6 +664,7 @@ void destroy_surface_image(Surface* s) {
     R.surfaceEpoch++;   // and its descriptors may be in the draw caches
     R.textureEpoch++;
     before_write(s);
+    sync_copy_destroyed(s);  // (yexpgpucut) YEXP_COPY_DEAD
     free_image(s->img);
     free_image(s->twin);
 }
@@ -1085,6 +1093,7 @@ bool fxaa_scene(Surface* s, int reconstruction) {
     // what the shader decides edges on: the samples are linear light when the image decodes sRGB, or when the
     // present pass encodes them (an sRGB TV format)
     const bool linear = s->fmt.srgb || R.tvSrgb.load(std::memory_order_relaxed);
+    sync_copy_read(s);  // (yexpgpucut) YEXP_COPY_DEAD: the filter samples the picture before it writes it
     before_write(s);
     if (s->scale < 1.0f) {
         // the full-size image the HUD switch would make, filled through FXAA instead of the 2D engine's upscale
@@ -2163,9 +2172,16 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
             gpu_pass_mark("surface copy", dst, nullptr);
             copy_image(gpuSrc, gpuLevel, gpuSrc->img.type == DkImageType_2D ? 0 : srcSlice, dst, 0,
                        dst->img.type == DkImageType_2D ? 0 : dstSlice, std::min(pw, dst->img.pw), std::min(ph, dst->img.ph), 1);
+            g_inCopySurface = true;
             transfer_end(dst);
-        } else  // depth (2D engine), the same image, or resampled between internal resolutions
+            g_inCopySurface = false;
+        } else {  // depth (2D engine), the same image, or resampled between internal resolutions
+            g_inCopySurface = true;
             blit(gpuSrc, gpuLevel, srcSlice, cw, ch, dst, 0, dstSlice, cw, ch);
+            g_inCopySurface = false;
+        }
+        sync_copy_copied(dst);  // (yexpgpucut) YEXP_COPY_DEAD: a GX2CopySurface destination
+        if (cpu_read_surface(dst)) sync_copy_read(dst);  // (read back by the CPU: guest_writeback)
         mark_gpu_written(dst);
         if (!gpuLevel && !srcSlice && !dstSlice && cw == gpuSrc->width && ch == gpuSrc->height)
             recentCopy.record(gpuSrc, dst);

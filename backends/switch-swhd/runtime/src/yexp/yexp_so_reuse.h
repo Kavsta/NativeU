@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 //
 // Output reuse for the CPU stream-out (YEXP_SO_REUSE): a draw whose kernel, register words, draw fields and every
 // guest byte it can read (yexp_so::draw_deps) are the same as at its last run, and whose output range still holds

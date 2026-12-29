@@ -1,4 +1,4 @@
-<!-- SPDX-License-Identifier: LicenseRef-TBD-by-USER -->
+<!-- SPDX-License-Identifier: MPL-2.0 -->
 # Building the Switch NRO: `YEXP_TITLE=pmcs`
 
 For the EU opening movie, required codec libraries, optional generated-unit hooks, private shader conversion,
@@ -44,5 +44,4 @@ No game data, generated game code, shader packs or translated shaders are in thi
 
 ## Licence
 Files that come from upstream (SwitchWakerHD / scbl-nx and their sources) stay under the MPL-2.0 (`LICENSE`).
-Files added on this line carry `SPDX-License-Identifier: LicenseRef-TBD-by-USER`: their licence is still to be
-decided by the author. See `NOTICE.md`.
+Files added on this line are MPL-2.0 too and carry `SPDX-License-Identifier: MPL-2.0`. See `NOTICE.md`.

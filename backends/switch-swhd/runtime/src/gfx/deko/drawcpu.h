@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base drawcpu) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base drawcpu) MPL-2.0.
 //
 // The render thread's per-draw CPU cost (HW 2026-12-28, Yoshi 1-1: ~32 us of render CPU per draw, 280-550 draws a
 // frame). Words, all off unless set (env.txt):

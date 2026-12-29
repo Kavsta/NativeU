@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base rdvfast) licence TBD by USER. Host unit tests, synthetic data:
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base rdvfast) MPL-2.0. Host unit tests, synthetic data:
 #   runtime/tools/rendezvous_test.cpp      rendezvous.h: OSRendezvous semantics in plain / fast / fast+spin modes, the fast
 #                                          protocol (spin hit/miss/skip gate, no re-lock, reset after a wake), no lost
 #                                          wake, the A/B/C job batch protocol with a shared task queue (3 threads)

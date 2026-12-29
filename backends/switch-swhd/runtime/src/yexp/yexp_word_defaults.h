@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p6) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (base/p6) MPL-2.0.
 //
 // Package 6: the Yoshi build's best measured words are its built-in defaults, so a plain env gets (nearly) the best config.
 // Source: HW queue q-p5 arm 09-best on package 5 (aa47f7c, 1-1, 2026-12-29): 58.35 fps, p50 16.67 ms, picture OK,
@@ -55,6 +55,23 @@ inline constexpr Default kYoshiP8[] = {
     {"YEXP_JOIN_FAST", "1"},           // OSIsThreadSuspended without the thread's lock
     {"YEXP_MUTEX_SPIN_US", "50"},      // the main thread spins <= 50 us on a held guest mutex before it parks
 };
+// (swhd-base shared2, USER 12-29) after kYoshiP8, same rules. Evidence: nxq stock GPU 307.2 A-B-A-B (jobs 62-65 + 06):
+// on 56.16 / 56.32 / 56.28 fps vs off 55.18 / 55.08 (+1.1 fps, p50 -0.6 ms), pictures checked (shadows, depth of
+// field, HUD). Yoshi only: generic_set.tsv keeps the row opt-in until a Color Splash A/B.
+inline constexpr Default kYoshiS2[] = {
+    {"WWHD_DK_DEPTH_COMPRESSION", "1"},  // depth render targets with HwCompression (surfaces.cpp depth_compression)
+};
+// (swhd-base feat-yoshifeat, USER 12-29 "check and close Yoshi's missing features") after kYoshiS2, same rules: the two
+// picture fixes every Yoshi run env has carried since 12-28 become built-in, so a player build without an env file draws
+// the level-transition loading card and the yarn (stream-out on the CPU) and a coloured yarn bow (the vertex shaders'
+// Latte multiply). Evidence: 142 HW logs with YEXP_SO_CPU=1, 135 with YEXP_STRICT_MUL=vs (nxq 12-29, 0 live compiles:
+// the title's pack is translated with strict_mul = "vs", titles/yoshi/title.toml); HW 12-28 19:11 bow coloured; HW
+// 12-29 check_load_so.py PASS (0 skipped / refused stream-out draws across the load). Without them a no-env boot
+// skipped every stream-out draw (black yarn, no loading card) and missed the pack's strict VS keys (live compiles).
+inline constexpr Default kYoshiF1[] = {
+    {"YEXP_SO_CPU", "1"},              // stream-out draws run on the CPU (yexp_so_glue.cpp; engine = YEXP_SO_FAST, fast when unset)
+    {"YEXP_STRICT_MUL", "vs"},         // Latte multiply (0 * x = 0) in vertex shaders (gfx/deko/strict_mul.h)
+};
 // only when core 3 is usable (above)
 inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
@@ -72,15 +89,18 @@ inline constexpr Default kPmcs[] = {
     {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)
     {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)
     {kHudDepthWord, "1"},                    // the promoted HUD target keeps its depth (draw.cpp)
-#if YEXP_DEV_TOOLS  // the remote-test agent's word: a development build only (player builds have no agent path)
-    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h); off only with
-                                             // YEXP_REMOTE_FRESH=0 (NWIIU_NX_REMOTE_FRESH=0 cannot: the two are ORed)
-#endif
+    // (shared2) YEXP_REMOTE_FRESH=1, the remote-test agent's word, comes from the generic dev table (kGenericDevPmcs,
+    // overrides.tsv dev:1): development builds only, as c279258's #if YEXP_DEV_TOOLS row here did
 };
 inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
 
-// the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=p8 in PACKAGE.txt; p6 before base/p8)
-inline constexpr const char kMarker[] = "word defaults p8";
+// the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=s2 in PACKAGE.txt; p8 / p6 before
+// base/shared2; "word defaults p8" stays a prefix so older greps still see a p8-or-later build)
+inline constexpr const char kMarker[] = "word defaults p8 s2 f1";  // (feat-yoshifeat: + kYoshiF1)
+
+// (base/generic) kGenericYoshi / kGenericPmcs / kGenericOther: the words every title carries, generated from
+// tools/swhdbase/generic/generic_set.tsv; applied after the title tables, before the common table, unset words only.
+#include "yexp_generic_words.h"
 
 // Sets every key of the table that get(key) reports unset (nullptr); get/set are the environment's (or a test map's).
 // Returns how many it set; on_set(key, value) for the boot log.
@@ -108,6 +128,17 @@ inline bool alias_words(Get get, Set set) {
 // The boot order (yexp_main.cpp; the test runs the same function): Yoshi words (p6, then p8), then the core-3 pair if
 // core3_usable() (called after the Yoshi words are in, so it sees YEXP_CORE3), then the title-independent table.
 enum class Title { other, yoshi, pmcs };
+template <class Get, class Set, class OnSet>
+inline int apply_generic(Title title, Get get, Set set, OnSet on_set) {
+    if (title == Title::yoshi)
+        return apply(kGenericYoshi, kGenericYoshiCount, get, set, on_set) +
+               apply(kGenericDevYoshi, kGenericDevYoshiCount, get, set, on_set);  // (dev-only diagnostics)
+    if (title == Title::pmcs)
+        return apply(kGenericPmcs, kGenericPmcsCount, get, set, on_set) +
+               apply(kGenericDevPmcs, kGenericDevPmcsCount, get, set, on_set);
+    return apply(kGenericOther, kGenericOtherCount, get, set, on_set) +
+           apply(kGenericDevOther, kGenericDevOtherCount, get, set, on_set);
+}
 template <size_t N, class Get, class Set, class OnSet, class Core3>
 inline int apply_boot(Title title, const Default (&common)[N], Get get, Set set, OnSet on_set, Core3 core3_usable) {
     int k = 0;
@@ -115,9 +146,12 @@ inline int apply_boot(Title title, const Default (&common)[N], Get get, Set set,
     if (yoshi) {
         k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);
         k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);
+        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);
+        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);
         if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
     }
     if (title == Title::pmcs) k += apply(kPmcs, sizeof kPmcs / sizeof kPmcs[0], get, set, on_set);
+    k += apply_generic(title, get, set, on_set);
     return k + apply(common, N, get, set, on_set);
 }
 // (the package-8 form: Yoshi or no title table)

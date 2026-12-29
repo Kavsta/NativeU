@@ -1,6 +1,7 @@
 #include "yexp/yexp_so_cpu.h"  // (swhd-base) yexp_so_cpu_draw / yexp_so_cpu_on
 #include "yexp/yexp_rect.h"  // (swhd-base) yexp_special_state
 #include "occlusion.h"
+#include "cmd_block.h"  // (yexpgpucut) YEXP_DL_BLOCK / YEXP_INVAL_COALESCE
 #include "gfx/depth_peek.h"
 #include "platform/present_observer.h"
 #include "platform/r5_slow_render.h"
@@ -67,8 +68,8 @@ namespace yexp { void register_counter(const char* name, const void* counter) __
 #ifdef YEXP_HOME
 namespace yexp { void prof_on_swap(); }
 #endif
-#if defined(YEXP_HOME) && defined(YEXP_TITLE_YOSHI)
-namespace yexp { void level30_on_swap(Cpu* c); }
+#ifdef YEXP_HOME
+#include "../yexp/title_frame_mode.h"  // (swhd-base titles) level30_on_swap: a title with its own frame mode
 #endif
 
 using namespace Latte;
@@ -972,6 +973,84 @@ void emit(Op op, const uint32* payload, uint32 n) {
     }
     std::lock_guard<std::recursive_mutex> lk(g_exec_mutex);
     host::with_autorelease_pool([&] { execute_one(op, payload, n); });
+}
+
+// (yexpgpucut) YEXP_DL_BLOCK=1: a block of whole commands (our own encoding, already checked: op < OP_COUNT, inside the
+// block) staged in one copy instead of command by command. Only on a staging thread, outside a display-list recording,
+// and for blocks without the commands that hand the stage over (OP_FLUSH..OP_FENCE): false = the caller emits each
+// command itself, as before. The render thread executes the same commands (a register write the command path would
+// have merged into the command before it, or turned into a pairs command, stays its own command: the same
+// registers in the same order).
+static std::atomic<uint64_t> g_yexp_block_emits{0}, g_yexp_block_cmds{0}, g_yexp_inval_coalesced{0}, g_yexp_inval_seen{0};
+// why a block went command by command after all: inside a recording, on a thread that does not stage, a block the
+// scan refused (a corrupt command or one that hands the stage over)
+static std::atomic<uint64_t> g_yexp_block_rec{0}, g_yexp_block_unstaged{0}, g_yexp_block_scan{0};
+static bool dl_block_on() {
+    static const bool on = [] {
+        const char* e = getenv("YEXP_DL_BLOCK");
+        const bool v = e && !strcmp(e, "1");
+        if (v && yexp::register_counter) {
+            yexp::register_counter("gx2_block_emits", &g_yexp_block_emits);
+            yexp::register_counter("gx2_block_cmds", &g_yexp_block_cmds);
+            yexp::register_counter("gx2_block_no_rec", &g_yexp_block_rec);
+            yexp::register_counter("gx2_block_no_stage", &g_yexp_block_unstaged);
+            yexp::register_counter("gx2_block_no_scan", &g_yexp_block_scan);
+        }
+        return v;
+    }();
+    return on;
+}
+bool emit_block_enabled() { return dl_block_on(); }
+bool emit_commands(const uint32* w, uint32 count) {
+    if (!dl_block_on() || !count || !g_render_thread) return false;
+#ifndef __SWITCH__
+    if (g_draw_context_provider) return false;  // (the debug draw context is described per command, in emit)
+#endif
+    if (Recording* rec = recording(); rec && rec->start) return g_yexp_block_rec.fetch_add(1, std::memory_order_relaxed), false;
+    Staging& s = stage();
+    if (s.eligible != 1)  // (decided at the thread's first command)
+        return g_yexp_block_unstaged.fetch_add(1, std::memory_order_relaxed), false;
+    // copied first, then checked in the copy: another guest thread rewriting the list cannot slip words past the scan
+    const size_t base = s.words.size();
+    s.words.insert(s.words.end(), w, w + count);
+    uint32 last = 0, cmds = 0;
+    if (!gx2block::scan(s.words.data() + base, count, OP_COUNT, OP_FLUSH, OP_FENCE, last, cmds)) {
+        s.words.resize(base);
+        return g_yexp_block_scan.fetch_add(1, std::memory_order_relaxed), false;
+    }
+    start_render_thread();
+    s.last = base + last;
+    s.staged += cmds;
+    g_yexp_block_emits.fetch_add(1, std::memory_order_relaxed);
+    g_yexp_block_cmds.fetch_add(cmds, std::memory_order_relaxed);
+    if (s.words.size() >= kStageWords ||
+        (g_progress.idle.load(std::memory_order_relaxed) && s.words.size() >= g_idlePublishWords))
+        publish_staged();
+    return true;
+}
+// (yexpgpucut) YEXP_INVAL_COALESCE=1: a GX2Invalidate equal (flags, address, size) to the command this thread staged
+// last is left out: nothing ran between the two, and an invalidate's effects (pages / surfaces marked changed, the
+// stream generation bumped) are the same done once or twice in a row. Only on a staging thread outside a
+// display-list recording (a list keeps every command)
+static bool inval_coalesce_on() {
+    static const bool on = [] {
+        const char* e = getenv("YEXP_INVAL_COALESCE");
+        const bool v = e && !strcmp(e, "1");
+        if (v && yexp::register_counter) {
+            yexp::register_counter("gx2_inval_coalesced", &g_yexp_inval_coalesced);
+            yexp::register_counter("gx2_inval_checked", &g_yexp_inval_seen);  // (checked: staged, not recorded)
+        }
+        return v;
+    }();
+    return on;
+}
+static bool staged_repeat(Op op, const uint32* p, uint32 n) {
+    if (!g_render_thread) return false;
+    if (Recording* rec = recording(); rec && rec->start) return false;
+    Staging* st = t_stage_p;
+    if (!st || st->eligible != 1 || st->last == SIZE_MAX) return false;
+    g_yexp_inval_seen.fetch_add(1, std::memory_order_relaxed);
+    return gx2block::ends_with(st->words.data(), st->words.size(), st->last, op, p, n);
 }
 
 // host-only commands never go into display lists
@@ -1930,6 +2009,13 @@ HLE(gx2, GX2Invalidate) {
             lastSwap = swap;
         }
     }
+    if (inval_coalesce_on()) {  // (yexpgpucut)
+        const uint32 p[3] = {arg(c, 0), arg(c, 1), arg(c, 2)};
+        if (staged_repeat(OP_INVALIDATE, p, 3)) {
+            g_yexp_inval_coalesced.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
     emit(OP_INVALIDATE, {arg(c, 0), arg(c, 1), arg(c, 2)});
 }
 
@@ -1999,8 +2085,8 @@ HLE(gx2, GX2SwapScanBuffers) {
         BlockingScope b;
         yexp::route_pace();
     }
-#if defined(YEXP_HOME) && defined(YEXP_TITLE_YOSHI)
-    yexp::level30_on_swap(c);  // (yoshi-exp A; yexp30fix: c for the mode toggle) yexp/title_yoshi/yexp_level30_switch.cpp
+#ifdef YEXP_HOME
+    if constexpr (yexp::title::kFrameMode) yexp::level30_on_swap(c);  // (yoshi-exp A; yexp30fix: c for the mode toggle)
 #endif
 #ifdef YEXP_HOME
     yexp::prof_on_swap();     // (yoshi-exp swaptest) yexp/yexp_prof_switch.cpp

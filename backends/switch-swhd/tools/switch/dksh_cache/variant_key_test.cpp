@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base yexpshaderall) licence TBD by USER. Host test of variant_key.h's canonical fetch hash (YEXP_DK_CANON_FETCH)
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base yexpshaderall) MPL-2.0. Host test of variant_key.h's canonical fetch hash (YEXP_DK_CANON_FETCH)
 // and key parts on synthetic fetch shaders and registers (no game data).
 //   cmake --build <dir> --target variant_key_test && <dir>/variant_key_test
 #include <cstdio>

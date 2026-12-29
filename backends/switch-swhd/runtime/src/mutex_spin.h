@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p7) licence TBD by USER. YEXP_MUTEX_SPIN_US=<n> (threads.cpp): the main thread (emulated core 1) finding a guest
+// SPDX-License-Identifier: MPL-2.0
+// (base/p7) MPL-2.0. YEXP_MUTEX_SPIN_US=<n> (threads.cpp): the main thread (emulated core 1) finding a guest
 // mutex (OSLockMutex) held by another thread polls an atomic copy of its owner for up to n us before it takes the lock
 // path, which parks it (the core given up, a kernel wait and a wake: HW p6 profile, the main thread's contended locks).
 // A spin that sees the mutex free only lets the lock path run at once: the claim stays under the object's host mutex, so

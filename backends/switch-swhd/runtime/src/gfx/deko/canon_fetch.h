@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base yexpshaderall) licence TBD by USER. YEXP_DK_CANON_FETCH=1 (default off): a vertex variant's key takes the fetch
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base yexpshaderall) MPL-2.0. YEXP_DK_CANON_FETCH=1 (default off): a vertex variant's key takes the fetch
 // shader as the GLSL translation reads it instead of the hash of the fetch program's bytes (shaders_dk.cpp translate).
 // Per attribute, in the decompiler's order (buffer groups, then attributes): semantic, format, number format, sign,
 // endian swap, destination selects, fetch type, the divisor of instance data, whether the buffer index is valid. Not

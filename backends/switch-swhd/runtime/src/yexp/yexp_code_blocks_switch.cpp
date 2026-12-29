@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) YEXP_CODE_BLOCKS: the NRO's text re-aliased from 2 MiB-aligned heap memory at
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) YEXP_CODE_BLOCKS: the NRO's text re-aliased from 2 MiB-aligned heap memory at
 // the same address (yexp_code_blocks.h has the why, the words and the plan; host test tools/swhdbase/test_code_blocks.cpp).
 // Ported from our NativeU nu/nx-a57 b73fad54 (platform/switch/src/nx_code_blocks.cpp, our own code).
 //

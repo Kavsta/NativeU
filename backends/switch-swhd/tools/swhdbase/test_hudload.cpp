@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base, licence TBD by USER) yexp_hudload.h: tick deltas, smoothing, wraparound, GPU pairs, the window, the text.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base, MPL-2.0) yexp_hudload.h: tick deltas, smoothing, wraparound, GPU pairs, the window, the text.
 //   c++ -std=c++20 -Wall -Wextra -I runtime/src tools/swhdbase/test_hudload.cpp -o /tmp/t && /tmp/t
 #include "yexp/yexp_hudload.h"
 

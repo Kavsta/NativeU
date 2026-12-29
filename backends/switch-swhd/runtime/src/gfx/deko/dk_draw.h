@@ -107,6 +107,9 @@ std::string trace_name(const Surface* s);
 // GPU time per render pass (timestamps by dkCmdBufReportCounter, P3): a pass starts where targets change
 bool gpu_sampling_active();
 void gpu_pass_mark(const char* kind, const Surface* color, const Surface* depth);
+// (yexpgpucut) YEXP_CENSUS_SPLIT: a Full barrier's wait under its own label, then the pass it interrupted resumed
+void gpu_pass_barrier_begin(const char* waitLabel);
+void gpu_pass_barrier_end();
 // (yexpshopt) YEXP_SHADER_CENSUS (shader_census.h, shader_census_dk.cpp): samples passed per draw of a sampled frame
 bool shader_census_requested();  // memory_init: reads the word once, sets g_shaderCensusOn
 extern bool g_shaderCensusOn;

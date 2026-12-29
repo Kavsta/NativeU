@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base, base/cpuprof; licence TBD by USER) The thread sampler's file (platform/thread_sampler_switch.cpp,
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base, base/cpuprof; MPL-2.0) The thread sampler's file (platform/thread_sampler_switch.cpp,
 // "WWHDSAMP1": a text header, then binary records {u32 thread, u32 count, u64 frame[count]}) as text, so that the run
 // folder holds it under a name the remote agent serves (.txt): prof.samples stayed on the card in every HW run so far.
 //   YEXPPROFT1 <threads>

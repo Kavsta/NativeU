@@ -1,7 +1,7 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
 // distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/.
 //
-// (yoshi-exp) The boot of Yoshi's Woolly World's recompiled code (pj023.rpx), adapted from scbl_main.cpp
+// (yoshi-exp, agent A) The boot of Yoshi's Woolly World's recompiled code (pj023.rpx), adapted from scbl_main.cpp
 // (pmcs-exp) the same boot for any YEXP_TITLE: the executable name and the default game folder come from CMake
 // (scbl-nx, MPL-2.0). On the Switch everything it writes lives in the home folder (yexp_home.h);
 // env.txt there or the --overlay file has KEY=VALUE lines put into the environment before the runtime starts.
@@ -22,6 +22,7 @@
 #include "yexp_code_blocks.h"
 #include "yexp_word_defaults.h"  // (base/p6) the Yoshi build's best words as defaults
 #include "yexp_debug.h"  // (release defaults) the debug=off boot line
+#include "yexp_run_place.h"  // (shared2) run folders: developer builds only
 #include <thread>
 #ifdef __SWITCH__
 #include <switch.h>
@@ -119,9 +120,10 @@ static std::string overlay_file(std::string path) {
 // What a word is when nothing sets it: this build starts as the player's review without any env file.
 static constexpr yexpwords::Default kDefaults[] = {
     {"YEXP_GAME_DIR", YEXP_DEFAULT_GAME_DIR}, {"YEXP_SAVE_DIR", YEXP_HOME "/save"},
-    {"SCBL_GAMEPAD", "1"},   {"WWHD_FPS", "1"},          {"YEXP_UNIMPL_CONTINUE", "1"}, {"WWHD_DYNAMIC_RES", "0"},
+    {"SCBL_GAMEPAD", "1"},   {"YEXP_UNIMPL_CONTINUE", "1"}, {"WWHD_DYNAMIC_RES", "0"},
     {"SCBL_FSR", "0"},       {"WWHD_RES_SCALE", "0.875"}, {"WWHD_SALTYNX", "0"},        {"WWHD_CORE3", "0"},
-    {"WWHD_GUEST_CORE3", "0"}, {"YEXP_STATS", "300"},    {"YEXP_WATCHDOG_S", "0"},
+    {"WWHD_GUEST_CORE3", "0"}, {"YEXP_WATCHDOG_S", "0"},
+    // (base/generic) diagnostics (WWHD_FPS, YEXP_STATS) are dev-only rows of generic/overrides.tsv
 };
 // KEY=VALUE lines into the environment (the renderer's and the runtime's switches), before any static initialiser
 // reads them (priority 101: libnx has mounted the SD card; the lines are logged in main): the --overlay file, or
@@ -161,21 +163,18 @@ __attribute__((constructor(101))) static void read_env_txt() {
     const auto env_set = [](const char* k, const char* v) { setenv(k, v, 1); };
     const auto log_default = [&words](const char* k, const char* v) { words += std::string("[env] default ") + k + "=" + v + "\n"; };
     if (yexpwords::alias_words(env_get, env_set)) words += "[env] alias YEXP_NO_PCV -> WWHD_STUDY_NO_PCV=1\n";
-#ifdef YEXP_TITLE_YOSHI
-    constexpr bool yoshi = true;
-    constexpr auto title = yexpwords::Title::yoshi;
-#elif defined(YEXP_TITLE_PMCS)
-    constexpr bool yoshi = false;
-    constexpr auto title = yexpwords::Title::pmcs;  // (swhd-base shared1) kPmcs
-#else
-    constexpr bool yoshi = false;
-    constexpr auto title = yexpwords::Title::other;
+    // (swhd-base titles) the title's word-default table: titles/<t>/title.toml words = (CMake: YEXP_WORDS_TITLE)
+#ifndef YEXP_WORDS_TITLE
+#define YEXP_WORDS_TITLE other
 #endif
+    constexpr auto title = yexpwords::Title::YEXP_WORDS_TITLE;
+    constexpr bool yoshi = title == yexpwords::Title::yoshi;
     // (base/p6) package 6: the measured best words first (yexp_word_defaults.h; =0 in the env turns each off), the async
     // copy pair only when core 3 is usable (cores::allowed() reads the mask + YEXP_CORE3, now set), then kDefaults
     yexpwords::apply_boot(title, kDefaults, env_get, env_set, log_default, [] { return cores::allowed(); });
     if (title == yexpwords::Title::pmcs) words += std::string("[env] ") + yexpwords::kPmcsMarker + "\n";
     if (yoshi) words += std::string("[env] ") + yexpwords::kMarker + (cores::allowed() ? " (core 3 usable)" : " (no core 3: async copy not defaulted)") + "\n";
+    words += std::string("[env] ") + yexpwords::kGenericMarker + "\n";
     // (release defaults) one line a release smoke run asserts: debug=off, or the diagnostics that are on (yexp_debug.h)
     words += yexpdebug::boot_marker(env_get, YEXP_DEV_TOOLS) + "\n";
     // the file log from here on: a player build keeps error lines only (YEXP_LOG=1 = everything)
@@ -187,6 +186,7 @@ __attribute__((constructor(101))) static void read_env_txt() {
 }
 // Save, shader caches and the rest live in the home folder; the log and pictures in the run folder
 // sdmc:/nxport/runs/yexp-<unix time>/ (a remote-test agent fetches files from there only); <home>/logs if that fails.
+// Player builds: <home>/logs/yexp.log only (yexp_run_place.h).
 static void switch_start() {
     const std::string& home = yexp::home_dir();
     mkdir(home.c_str(), 0777);
@@ -196,16 +196,21 @@ static void switch_start() {
     if (agent && *agent) yexp::set_next_load(agent);
     yexp::set_launch_args(launch_args());
     const std::string stamp = std::to_string((long long)time(nullptr));
-    std::string name = "yexp.log";
-    yexp::set_run_dir("sdmc:/nxport/runs/yexp-" + stamp);
-    mkdir("sdmc:/nxport", 0777);
-    mkdir("sdmc:/nxport/runs", 0777);
-    if (mkdir(yexp::run_dir().c_str(), 0777) != 0) {
-        yexp::set_run_dir(home + "/logs");
-        mkdir(yexp::run_dir().c_str(), 0777);
-        name = "yexp-" + stamp + ".log";
+    // (shared2) yexp_run_place.h: a player build (YEXP_DEV_TOOLS=OFF) never makes sdmc:/nxport/runs/yexp-<stamp>;
+    // it keeps one rolling <home>/logs/yexp.log
+    yexp::RunPlace place = yexp::run_place(YEXP_DEV_TOOLS, home, stamp);
+    // the run folder first: the fs guard (yexp_home.cpp) lets a write through only below home or the run folder, so the
+    // mkdir of sdmc:/nxport/runs/yexp-<stamp> is refused unless the run folder is set before it (shared2 rig s2g-p1)
+    yexp::set_run_dir(place.dir);  // before the mkdir
+    if (place.runFolder) {
+        mkdir("sdmc:/nxport", 0777);
+        mkdir(yexp::kRunsRoot, 0777);
+        if (mkdir(place.dir.c_str(), 0777) != 0) place = yexp::run_place(YEXP_DEV_TOOLS, home, stamp, false);
     }
-    // the run folder's name for a remote-test agent (as NativeU does): the console clock is not the host computer's, so a
+    if (!place.runFolder) mkdir(place.dir.c_str(), 0777);
+    yexp::set_run_dir(place.dir);
+    const std::string name = place.log;
+    // the run folder's name for a remote-test agent (as NativeU does): the console clock is not the laptop's, so a
     // harness reads this instead of guessing the stamp. Folder name only ("yexp-<unix>"), or the whole path on the fallback.
     if (FILE* f = YEXP_DEV_TOOLS ? fopen("sdmc:/nxport/latest.txt", "w") : nullptr) {  // (agent only)
         const std::string& d = yexp::run_dir();

@@ -10,7 +10,7 @@
 #include <switch.h>
 
 #include <algorithm>
-#include "yexp/title_pmcs/lab_frames.h"
+#include "yexp/lab_frames.h"
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -553,10 +553,12 @@ bool main_loop_tick() {
     const auto now = Clock::now();
     static const auto stop=[] {const auto* e=getenv("PMCS_PORT_SWAPS");return e?strtoull(e,nullptr,10):0ull;}();
     labframes::health();
-    if(!exit_requested() && stop && labframes::port.load() && labframes::swap.load()>=labframes::port.load()+stop) {
-        LOG("[lab] port window complete target=%llu",stop);
-        yexp_unimpl_dump();
-        request_exit("PMCS_PORT_COMPLETE");
+    if constexpr (labframes::kOn) {
+        if(!exit_requested() && stop && labframes::port.load() && labframes::swap.load()>=labframes::port.load()+stop) {
+            LOG("[lab] port window complete target=%llu",stop);
+            yexp_unimpl_dump();
+            request_exit("PMCS_PORT_COMPLETE");
+        }
     }
     if (exit_requested()) {  // for the picture that says so, and the shader cache writer (it gathers for 1 s)
         static const auto since = now;
@@ -590,8 +592,10 @@ bool main_loop_tick() {
     if (s.exit_after > 0 && play >= s.exit_after) {
         LOG("[yexp] run control: %.1f s %s: leaving the way the exit chord does", play, from_file ? "of play" : "since the start");
         // (swhd-base shared1) with PMCS_PORT_SWAPS the time is the hard cap: say that the swap window did not complete
-        if (stop) LOG("[lab] hard cap before the port window: port mark %s, swap %llu (PMCS_PORT_SWAPS=%llu)",
-                      labframes::port.load() ? "seen" : "NOT seen", (unsigned long long)labframes::swap.load(), stop);
+        if constexpr (labframes::kOn) {
+            if (stop) LOG("[lab] hard cap before the port window: port mark %s, swap %llu (PMCS_PORT_SWAPS=%llu)",
+                          labframes::port.load() ? "seen" : "NOT seen", (unsigned long long)labframes::swap.load(), stop);
+        }
         yexp_unimpl_dump();
         request_exit("YEXP_EXIT_AFTER_S");
         return false;  // the next tick takes the exit_requested() branch above, as the chord does: the exit export

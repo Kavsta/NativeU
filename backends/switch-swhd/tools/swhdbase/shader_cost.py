@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER (licence TBD by USER)
+# SPDX-License-Identifier: MPL-2.0 (MPL-2.0)
 """(swhd-base yexpshopt) Per-shader GPU cost estimate for the deko3d renderer, without the console.
 
 Reads a WDK1 shader pack (runtime gfx/deko/shader_files.h: DKSH by GLSL hash, from uam) and the draws of a frame from

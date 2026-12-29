@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Host unit tests of the CPU stream-out (synthetic programs only).
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Host unit tests of the CPU stream-out (synthetic programs only).
 # Two builds: the first links the empty compiled-ahead table and writes the kernels of every program the suites compile
 # (SO_AOT_EMIT); the second links that generated file and runs every suite again with them attached (SO_AOT=1).
 # Usage: tools/swhdbase/test_so_cpu.sh [extra compiler flags]   (CXX=g++ to use gcc; SAN=... sanitizers)

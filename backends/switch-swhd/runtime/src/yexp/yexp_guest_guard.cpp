@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (pmcs-hwfix, licence TBD by USER) the runtime side of yexp_guest_guard.h
+// SPDX-License-Identifier: MPL-2.0
+// (pmcs-hwfix, MPL-2.0) the runtime side of yexp_guest_guard.h
 #include "yexp_guest_guard.h"
 
 #include <cstdlib>

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
-// (swhd-base pmcsmovie) unit checks for runtime/src/yexp/title_pmcs/h264_callback_slots.h (upstream NativeU switch-pmcs,
+// (swhd-base pmcsmovie) unit checks for runtime/src/hle/h264_callback_slots.h (upstream NativeU switch-pmcs,
 // Kavsta): the H264DEC callback argument blocks are reused round-robin and stay inside the decoder work buffer.
-//   clang++ -std=c++20 -Iruntime/src/yexp/title_pmcs tools/swhdbase/test_pmcs_movie_slots.cpp -o /tmp/t && /tmp/t
+//   clang++ -std=c++20 -Iruntime/src/hle tools/swhdbase/test_pmcs_movie_slots.cpp -o /tmp/t && /tmp/t
 #include <cstdio>
 #include <cstdint>
 #include "h264_callback_slots.h"

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0.
 //
 // YEXP_RECT=1 (yexp_rect.h): the word, the special-state flags as the render thread has executed them, the counters.
 #include "yexp_rect.h"

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 // The empty table of compiled-ahead stream-out kernels (yexp_so_cpu.h): linked when no generated file is built in
 // (CMakeLists.txt: local/so_aot/so_aot_kernels.cpp replaces this file when it exists).
 #include "yexp_so_cpu.h"

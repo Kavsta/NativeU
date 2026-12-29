@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (pmcs-hwfix, licence TBD by USER) Is a guest range backed? The GPU uploads (gfx/deko/memory.cpp guest_upload) ask
+// SPDX-License-Identifier: MPL-2.0
+// (pmcs-hwfix, MPL-2.0) Is a guest range backed? The GPU uploads (gfx/deko/memory.cpp guest_upload) ask
 // before they copy guest memory, so a stray guest address (a uniform block or vertex buffer the game left pointing at a
 // gap of the guest window) skips that draw with one log line instead of ending the program with a data abort.
 //

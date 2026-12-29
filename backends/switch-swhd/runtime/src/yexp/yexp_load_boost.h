@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) YEXP_LOAD_BOOST: the console's own CPU boost mode (appletSetCpuBoostMode FastLoad:
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) YEXP_LOAD_BOOST: the console's own CPU boost mode (appletSetCpuBoostMode FastLoad:
 // CPU 1785 MHz, GPU at its minimum, the official mode retail games use while loading) only while nothing renders.
 // Pure state machine ported from our NativeU nx/clock_plan.h LoadBoost (nxboost / best5 / best5c, HW-tuned 12-23);
 // host test tools/swhdbase/test_load_boost.cpp; the applet calls are in yexp_load_boost_switch.cpp.

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER (licence TBD by USER)
+# SPDX-License-Identifier: MPL-2.0 (MPL-2.0)
 """Synthetic tests for check_load_so.py (no game data): python3 -I tools/swhdbase/test_check_load_so.py"""
 import os
 import subprocess

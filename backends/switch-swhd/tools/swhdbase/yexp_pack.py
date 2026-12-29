@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 """The Yoshi base's shader pack step: corpus of GLSL sources -> incremental DKSH cache -> pack + manifest.
 
   yexp_pack.py ingest --corpus DIR PATH...
@@ -9,6 +9,12 @@
       recomputed (a source that does not match is dropped and named); new sources are appended to
       DIR/sources.wgs1, asked shaders to DIR/asked.tsv. A file already ingested (same sha256) is skipped. Origin "hw"
       when the path has a /hw/ or /hwlogs/ folder, else "rig".
+      --game-text TEXT (repeatable; base/transstd): a file in a console run folder (one with a yexp.log) is taken only
+      when that log's "game dir in effect" line names a TEXT (another title's runs share the HW log folders: 162
+      Color Splash shaders sat in the Yoshi p8 pack); files of folders without a yexp.log (rig caches) or whose log
+      has no such line (a run that ended before it) are taken.
+      --purge-other (with --game-text): also takes out of the corpus what the other title's files brought (their
+      sources, asked lines and manifests), unless a taken file brings the same.
   yexp_pack.py build --corpus DIR --cache DIR --tool DKSH_CACHE --stamp STAMP --out DIR [--budget-mib 112]
                      [--jobs 4] [--no-cemu]
       union of DIR/sources.wgs1 and DIR/cemu/cemu_manifest.bin + cemu_programs.bin translated by the tool (with this
@@ -37,6 +43,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 import zlib
 
 M64 = (1 << 64) - 1
@@ -249,6 +256,108 @@ def origin_of(path):
     return "hw" if ("hw" in parts or "hwlogs" in parts) else "rig"
 
 
+def run_game_line(path):
+    """the "game dir in effect" line of the yexp.log beside path: None when there is no yexp.log (not a console run
+    folder), b"" when the log has no such line"""
+    log = os.path.join(os.path.dirname(os.path.abspath(path)), "yexp.log")
+    try:
+        with open(log, "rb") as f:
+            for line in f:
+                if b"game dir in effect" in line:
+                    return line
+    except OSError:
+        return None
+    return b""
+
+
+def title_ok(path, texts):
+    """path belongs to the title: no game texts given, no run log beside it, a log without the game-dir line (a run
+    that ended before it: unknown, taken as before), or the log's line names one of texts"""
+    if not texts:
+        return True
+    line = run_game_line(path)
+    return not line or any(t.encode() in line for t in texts)
+
+
+def file_hashes(path, d):
+    """(source hashes, asked hashes) a file brings into the corpus (a console manifest brings neither: its own file)"""
+    if d.startswith(MTEXT_MAGIC) or d[:4] == b"WSM1":
+        return set(), set()
+    if os.path.basename(path) == "yexp.log":
+        return set(), {int(m[2], 16) for m in re.finditer(rb"\[dk-want\] (vs|ps) ([0-9a-f]{16}) (\S+)", d)}
+    try:
+        if d[:4] == b"WGS1":
+            return {h for _, h, _ in wgs1_records(d)}, set()
+        return {h for _, h, _ in read_text_export(d)}, set()
+    except ValueError:
+        return set(), set()
+
+
+def purge_other(a, P, inputs):
+    """takes out of the corpus what files of another title brought (sources, asked lines, manifests), unless a file of
+    this title (or one without a run log) brings the same; -> (sources, asked, manifests) removed"""
+    keep_src, keep_ask, keep_man = set(), set(), set()
+    drop_src, drop_ask, drop_man = set(), set(), set()
+    for path in inputs:
+        with open(path, "rb") as f:
+            d = f.read()
+        srcs, asks = file_hashes(path, d)
+        man = None
+        if d.startswith(MTEXT_MAGIC) or d[:4] == b"WSM1":  # ingest's name: manifests/<sha256 of the file read>[:16]
+            man = hashlib.sha256(d).hexdigest()[:16] + ".wsm1"
+        if title_ok(path, a.game_text):
+            keep_src |= srcs
+            keep_ask |= asks
+            if man:
+                keep_man.add(man)
+        else:
+            drop_src |= srcs
+            drop_ask |= asks
+            if man:
+                drop_man.add(man)
+    drop_src -= keep_src
+    drop_ask -= keep_ask
+    drop_man -= keep_man
+    removed = [0, 0, 0]
+    if drop_src or drop_ask or drop_man:  # (review) what goes is kept aside once: purged/<time>/
+        bak = os.path.join(a.corpus, "purged", time.strftime("%Y%m%d-%H%M%S"))
+        os.makedirs(bak, exist_ok=True)
+        for k in ("sources", "asked"):
+            if os.path.exists(P[k]):
+                shutil.copyfile(P[k], os.path.join(bak, os.path.basename(P[k])))
+        for m in sorted(drop_man):
+            mp = os.path.join(a.corpus, "manifests", m)
+            if os.path.exists(mp):
+                shutil.copyfile(mp, os.path.join(bak, m))
+    if drop_src and os.path.exists(P["sources"]):
+        with open(P["sources"], "rb") as f:
+            d = f.read()
+        end = []
+        kept = []
+        for v, h, rec in wgs1_records(d, end):
+            if h in drop_src:
+                removed[0] += 1
+            else:
+                kept.append(rec)
+        tmp = P["sources"] + ".new"
+        with open(tmp, "wb") as f:
+            f.write(b"WGS1" + b"".join(kept))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, P["sources"])
+    asked = load_asked(P["asked"])
+    for h in drop_ask:
+        if asked.pop(h, None) is not None:
+            removed[1] += 1
+    save_asked(P["asked"], asked)
+    for m in sorted(drop_man):
+        mp = os.path.join(a.corpus, "manifests", m)
+        if os.path.exists(mp):
+            os.remove(mp)
+            removed[2] += 1
+    return removed
+
+
 def cmd_ingest(a):
     P = corpus_paths(a.corpus)
     os.makedirs(a.corpus, exist_ok=True)
@@ -271,9 +380,13 @@ def cmd_ingest(a):
         with open(P["ingested"]) as f:
             done = {line.split("\t")[0] for line in f if not line.startswith("#")}
     asked = load_asked(P["asked"])
-    new_total = bad_total = files = 0
+    new_total = bad_total = files = other = 0
+    inputs = find_inputs(a.paths)
     with open(P["sources"], "ab") as out, open(P["ingested"], "a") as log:
-        for path in find_inputs(a.paths):
+        for path in inputs:
+            if not title_ok(path, a.game_text):  # (base/transstd) another title's run folder
+                other += 1
+                continue
             sha = sha256_file(path)
             if sha in done:
                 continue
@@ -344,6 +457,14 @@ def cmd_ingest(a):
             new_total += new if kind not in ("log", "wsm1") else 0
             bad_total += bad
     save_asked(P["asked"], asked)
+    if a.game_text:
+        print("ingest: %d files of another title skipped (game dir not %s)" % (other, " / ".join(a.game_text)))
+    if a.purge_other:
+        r = purge_other(a, P, inputs)
+        print("ingest: purge of the other title's files: %d sources, %d asked lines, %d manifests removed" % tuple(r))
+        with open(P["sources"], "rb") as f:
+            have = {h for _, h, _ in wgs1_records(f.read())}
+        asked = load_asked(P["asked"])
     print("ingest: %d new files, %d new sources (%d dropped); corpus %d sources, %d asked" %
           (files, new_total, bad_total, len(have), len(asked)))
     return EXIT_DROPPED if bad_total else 0
@@ -933,6 +1054,10 @@ def main(argv):
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("ingest")
     s.add_argument("--corpus", required=True)
+    s.add_argument("--game-text", action="append", default=[], help="only console run folders whose yexp.log's game "
+                   "dir line names this text (repeatable); folders without a yexp.log are always taken")
+    s.add_argument("--purge-other", action="store_true", help="with --game-text: remove what another title's files "
+                   "brought into the corpus earlier")
     s.add_argument("paths", nargs="+")
     s = sub.add_parser("build")
     s.add_argument("--corpus", required=True)
@@ -957,6 +1082,8 @@ def main(argv):
     s = sub.add_parser("info")
     s.add_argument("pack")
     a = ap.parse_args(argv)
+    if a.cmd == "ingest" and a.purge_other and not a.game_text:
+        die("--purge-other needs --game-text")
     return {"ingest": cmd_ingest, "build": cmd_build, "check": cmd_check, "info": cmd_info}[a.cmd](a)
 
 

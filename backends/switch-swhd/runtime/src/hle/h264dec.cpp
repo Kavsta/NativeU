@@ -1,5 +1,6 @@
-// Local EU experiment. Adapt the NativeU Cafe H.264 ABI and decoder to the
-// scbl-nx Cpu/guest_call interface. Keep packet timestamps through reordering.
+// H264DEC imports (nsysnet-style HLE table): the NativeU Cafe H.264 ABI and decoder on the scbl-nx Cpu/guest_call
+// interface, packet timestamps kept through reordering. Built only for a title with features.codecs
+// (titles/<t>/title.toml); the decoder adapter (h264_ffmpeg.h) needs the Switch FFmpeg prefix (PMCS_CODECS).
 #include <algorithm>
 #include <map>
 #include <mutex>
@@ -7,14 +8,17 @@
 #include <utility>
 #include <cmath>
 #include <chrono>
-#include "lab_frames.h"
+#include "../yexp/lab_frames.h"
+#include "../yexp/title_hooks.h"
 #include "h264_ffmpeg.h"
 #include "h264_callback_slots.h"
 #ifndef PMCS_ABI_TEST
-#include "../../runtime.h"
-#include "../yexp_guest_guard.h"
-#include "../yexp_route.h"
+#include "../runtime.h"
+#include "../yexp/yexp_guest_guard.h"
 #endif
+
+// a title overrides it (yexp/title_hooks.h); defined here so only a codec title's build has the symbol
+__attribute__((weak)) void yexp_title_movie_drained() {}
 
 namespace {
 namespace av = nwii::runtime::h264;
@@ -202,8 +206,8 @@ HLE(h264,H264DECExecute) { ret(c,submitFrame(c,false)); }
 HLE(h264,H264DECEnd) {
     const auto rc=submitFrame(c,true);
 #ifndef PMCS_ABI_TEST
-    // PortArea assets are prefetched at the start of the movie. Input may only start after drain.
-    if (rc==0 && labframes::videos.load()>0) yexp::route_file_open("PMCS_MOVIE_DRAINED");
+    // a title may act on a finished film (Color Splash: scripted input starts only now)
+    if (rc==0 && labframes::videos.load()>0) yexp_title_movie_drained();
 #endif
     ret(c,rc);
 }

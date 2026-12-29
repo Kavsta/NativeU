@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 # (swhd-base) Mutation check of yexp_hudload.h: every mutant must make test_hudload fail.
 import pathlib, shutil, subprocess, sys, tempfile
 

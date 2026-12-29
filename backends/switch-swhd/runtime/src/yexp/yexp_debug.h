@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // (swhd-base release defaults) The diagnostic words this runtime reads, and the boot line that says whether any is on:
-// "[yexp] build=release debug=off" for a player run, else "[yexp] debug=on: WORD=value,..." (a release smoke run asserts debug=off).
+// "[yexp] debug=off" for a player run, else "[yexp] debug=on: WORD=value,..." (a release smoke run asserts debug=off).
 // Every diagnostic is OFF unless its word is set: tools/swhdbase/test_release_defaults.py checks that no built-in default
 // table turns one on and that this list covers every diagnostic word compiled into the NRO.
 #pragma once

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER (licence TBD by USER)
+# SPDX-License-Identifier: MPL-2.0 (MPL-2.0)
 """(swhd-base yexpload) Loading-screen gate: no stream-out draw skipped across a level load.
 
 Yoshi's level transition (map -> card -> page lift -> NOW LOADING -> the page slides off the level) draws the page

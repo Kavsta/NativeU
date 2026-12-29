@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base yexpshaderall) licence TBD by USER. tools/switch/dksh_cache/variant_key.h holds VERBATIM copies of the runtime's
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base yexpshaderall) MPL-2.0. tools/switch/dksh_cache/variant_key.h holds VERBATIM copies of the runtime's
 # variant-key functions (runtime/src/gfx/deko/shaders_dk.cpp): records made on a computer are found by the console only
 # under the console's key. This test fails when a copied body, translate()'s keyFor expression or the record version
 # drifts. Usage: python3 tools/swhdbase/test_variant_key_sync.py [-v]

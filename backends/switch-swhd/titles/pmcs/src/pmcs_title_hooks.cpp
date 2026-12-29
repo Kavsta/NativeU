@@ -10,10 +10,11 @@
 #include <cstring>
 #include <string_view>
 
-#include "../title_hooks.h"
-#include "lab_frames.h"
-#include "../../runtime.h"
-#include "../../platform/host.h"
+#include "yexp/title_hooks.h"
+#include "yexp/lab_frames.h"
+#include "yexp/yexp_route.h"
+#include "runtime.h"
+#include "platform/host.h"
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
@@ -49,6 +50,9 @@ void yexp_title_slow(char kind, uint32_t guest, uint32_t key, uint32_t lr, uint6
     labframes::slow(kind, guest, key, lr, ns);
 }
 bool yexp_title_main_wait_measured() { return labframes::opening(); }
+
+// PortArea assets are prefetched at the start of the movie. Scripted input may only start after the drain.
+void yexp_title_movie_drained() { yexp::route_file_open("PMCS_MOVIE_DRAINED"); }
 
 // Diagnostic only. Observes the real caller and ring state, never mutates guest state.
 void pmcs_movie_poll(Cpu*);  // pmcs_heaps.cpp

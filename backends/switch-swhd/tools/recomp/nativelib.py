@@ -14,7 +14,8 @@ A row names the code by its shape:
 The match is checked when the generated code is written (recomp.py -> nativefn.transform): a function whose words differ in
 any way keeps its translation. Nothing changes in the callers.
 
-A body writes only registers the game's code writes too (r3 / r4 here) and no guest memory. The game's code also writes
+A body writes only registers the game's code writes too (r3 / r4 here) and no guest memory (except the gf_heap_*
+rows (heapidx): exactly the game's own stores, checked byte for byte by check_heapidx.py). The game's code also writes
 volatile registers (r0, r5-r12, CR0/CR1, XER CA, CTR), the LR save word in the caller's frame and its own stack frame
 below r1; the bodies leave those alone (callers cannot rely on them under the ABI). tools/recomp/check_nativelib.py runs
 each body against the translation of the game's code on random inputs (r3, r4, r1, r13-r31, guest data memory).
@@ -104,8 +105,9 @@ static inline __attribute__((always_inline)) uint32_t nl_bytes_diff(uint32_t a, 
 
 
 class Row:
-    def __init__(self, name, words, crc, body=None, calls=None, helper="", note="", cold=(), uses=()):
+    def __init__(self, name, words, crc, body=None, calls=None, helper="", note="", cold=(), uses=(), game_hot=False):
         self.name, self.words, self.crc, self.body = name, words, crc, body
+        self.game_hot = game_hot  # (heapidx) the body runs the game's copy on its normal path: not marked cold
         self.uses = tuple(uses)  # rows whose host code this body inlines: off when any of them is off at run time
         self.calls = calls or {}
         self.cold = tuple(cold)  # word indexes of bl only on a path the body leaves to the game's code (check harness stubs)
@@ -159,6 +161,70 @@ ROWS = [
     if (!r) r = n1 < n2 ? 0xFFFFFFFFu : (n1 != n2);
     c->r[3] = r;
 """, note="C++ runtime std::string compare(pos, n, s, n2) (seen in Yoshi level entry)"),
+]
+
+# (heapidx) Yoshi's Woolly World's engine heap (Good-Feel; not Cafe OS MEM, not in Color Splash): first-fit, an
+# address-sorted free list, 16-byte headers (runtime/src/yexp/yexp_heapidx.h has the layout). Its free walks the free
+# list from the head: O(free blocks) per free (HW 12-29: 30 % of the 225 ms model-build frame). gf_heap_free is the
+# game's free done natively with the walk replaced by a host index (yexp_heapidx.cpp); alloc / init / clear run the
+# game's own code and then update / drop the index, so every function that edits the list is a row (the helpers below
+# are called only from these four in Yoshi's text: an xref of every b / bl, 12-29; the callee shapes are checked here).
+# The four are placed all together or not at all (family_ok): free with the index but a re-init the index does not see
+# would accept the old list's still self-consistent headers. Off unless YEXP_HEAPIDX=1 (the rows then call the game's code).
+# Unlike the rows above these bodies write guest memory: exactly the game's stores (tools/recomp/check_heapidx.py
+# compares the guest bytes and r3 / r4 after every operation of random alloc / free / init sequences).
+_HX_DECL = r"""
+#ifndef NL_HEAPIDX_DECL_
+#define NL_HEAPIDX_DECL_
+extern volatile unsigned char yexp_hx_state;
+int yexp_hx_decide(void);
+void yexp_hx_free(Cpu* c);
+void yexp_hx_after_alloc(uint32_t heap, uint32_t p);
+void yexp_hx_drop(uint32_t heap);
+#define NL_HX_ON() (__builtin_expect(yexp_hx_state == 1, 1) || (yexp_hx_state == 0 && yexp_hx_decide()))
+#endif
+"""
+_HX_FAMILY = ("gf_heap_free", "gf_heap_alloc", "gf_heap_init", "gf_heap_clear")
+ROWS += [
+    # helpers (no body): only called from the four rows; their shapes are checked as callees
+    Row("gf_heap_hdr", 2, 0x41931080, note="engine heap: header of a data pointer (data - 0x10)"),
+    Row("gf_heap_unlink", 19, 0xBC2CD9E1, note="engine heap: unlink a block from a list"),
+    Row("gf_heap_set_hdr", 8, 0x3B1095D4, note="engine heap: write a block header"),
+    Row("gf_heap_adjacent", 13, 0xDF972587, note="engine heap: merge b into a when adjacent"),
+    Row("gf_heap_merge_next", 33, 0x0C5520AE, calls={4: "gf_heap_adjacent"}, note="engine heap: merge with the next free block"),
+    Row("gf_heap_link_before", 15, 0xFE6BB8AD, note="engine heap: link a block in before another"),
+    Row("gf_heap_merge_prev", 22, 0x51243377, calls={3: "gf_heap_adjacent"}, note="engine heap: merge into the previous free block"),
+    Row("gf_heap_data", 2, 0x8D837C93, note="engine heap: data pointer of a header (+ 0x10)"),
+    Row("gf_heap_push", 13, 0xBF5998A0, note="engine heap: push a block on a list"),
+    Row("gf_heap_sum_free", 13, 0x1992120A, note="engine heap: recompute the free total"),
+    # free(heap, data): native, the walk replaced by the index. r3 / r4 as the game's code leaves them.
+    Row("gf_heap_free", 80, 0xFC44338C, helper=_HX_DECL, uses=_HX_FAMILY[1:],
+        calls={10: "gf_heap_hdr", 15: "gf_heap_unlink", 26: "gf_heap_set_hdr", 36: "gf_heap_merge_next",
+               43: "gf_heap_link_before", 50: "gf_heap_merge_prev", 62: "gf_heap_merge_prev"}, body="""\
+    if (!NL_HX_ON()) { %(game)s(c); return; }
+    yexp_hx_free(c);
+""", note="engine heap free (Yoshi): native, host index instead of the free-list walk"),
+    # alloc(heap, size, align): the game's first-fit code, then the index takes the block out (or puts the split rest
+    # in its place)
+    Row("gf_heap_alloc", 119, 0x214046A8, helper=_HX_DECL, uses=("gf_heap_free",), game_hot=True,
+        calls={21: "gf_heap_data", 41: "gf_heap_set_hdr", 66: "gf_heap_set_hdr", 69: "gf_heap_push", 71: "gf_heap_data",
+               82: "gf_heap_unlink", 91: "gf_heap_set_hdr", 94: "gf_heap_push", 96: "gf_heap_data"}, body="""\
+    const uint32_t heap = c->r[3];
+    %(game)s(c);
+    if (NL_HX_ON()) yexp_hx_after_alloc(heap, c->r[3]);
+""", note="engine heap alloc (Yoshi): the game's code + index update"),
+    # init(heap, start, size) / clear(heap): the game's code, then the heap's index is rebuilt at its next free
+    Row("gf_heap_init", 20, 0x383CA8D2, helper=_HX_DECL, uses=("gf_heap_free",), game_hot=True,
+        calls={11: "gf_heap_set_hdr", 14: "gf_heap_push", 15: "gf_heap_sum_free"}, body="""\
+    const uint32_t heap = c->r[3];
+    %(game)s(c);
+    if (NL_HX_ON()) yexp_hx_drop(heap);
+""", note="engine heap init (Yoshi): the game's code + index drop"),
+    Row("gf_heap_clear", 7, 0x93EA4865, helper=_HX_DECL, uses=("gf_heap_free",), game_hot=True, body="""\
+    const uint32_t heap = c->r[3];
+    %(game)s(c);
+    if (NL_HX_ON()) yexp_hx_drop(heap);
+""", note="engine heap clear (Yoshi): the game's code + index drop"),
 ]
 BY_NAME = {r.name: r for r in ROWS}
 ROW_ID = {r.name: i for i, r in enumerate(ROWS)}
@@ -219,6 +285,27 @@ def matches(row, words_at, addr, depth=0):
     return True
 
 
+HEAP_FAMILY = ("gf_heap_free", "gf_heap_alloc", "gf_heap_init", "gf_heap_clear")
+
+
+def family_ok(words_at):
+    """(heapidx) the gf_heap_* rows only as a whole family: all four enabled, each listed once in the title's native.txt
+    (FAMILY_AT, set by recomp.py) and having its shape there, callees too, with no hook / site (recomp.py native_words
+    gives no words for those). A title without the four lines gets none of them."""
+    if any(n not in (ENABLED or ()) for n in HEAP_FAMILY):
+        return False
+    if not FAMILY_AT:
+        return False
+    for n in HEAP_FAMILY:
+        at = [a for a, r in FAMILY_AT if r == n]
+        if len(at) != 1 or not matches(BY_NAME[n], words_at, at[0]):
+            return False
+    return True
+
+
+FAMILY_AT = []  # (heapidx) [(address, row)] from titles/<t>/native.txt, set by recomp.py
+
+
 def row_for(text, words_at):
     """the row (with a body, on in this recompile) whose shape the function's C text has, or None"""
     if not ENABLED:
@@ -237,6 +324,9 @@ def row_for(text, words_at):
         if words_at is None or not r.calls or matches(r, words_at, addr):
             if r.calls and words_at is None:
                 continue  # callees cannot be checked: keep the game's code
+            if r.name in HEAP_FAMILY and (words_at is None or (addr, r.name) not in FAMILY_AT or not family_ok(words_at)):
+                STATS["family_off"] = STATS.get("family_off", 0) + 1
+                return None  # (heapidx) not the whole family: the game's code
             STATS["rows"].setdefault(r.name, []).append(addr)
             return r
         STATS["shape_miss"] += 1
@@ -246,7 +336,11 @@ def row_for(text, words_at):
 def body_text(row, addr, head, game_text):
     """the replacement: the game's code kept as f_X_game (the run-time word's way back), the helpers, the host body"""
     name = "f_%08X_game" % addr
-    game = "static __attribute__((noinline, cold)) " + game_text.replace(head, "void %s(Cpu* __restrict c) {\n" % name, 1)
+    game = "static __attribute__((noinline%s)) " % ("" if row.game_hot else ", cold") + game_text.replace(head, "void %s(Cpu* __restrict c) {\n" % name, 1)
+    if row.game_hot:
+        # (heapidx) the body goes on after the game's copy returns: a yield at the copy's entry must restart the copy,
+        # not the whole replacement (which would run the body's own work twice)
+        game = game.replace("PPC_ENTER_FN(0x%08Xu, f_%08X);" % (addr, addr), "PPC_ENTER_FN(0x%08Xu, %s);" % (addr, name), 1)
     rid = ROW_ID[row.name]
     check = "".join("    if (__builtin_expect(yexp_nl_state[%d] != 1, 0) && !yexp_nl_on(%d)) { %s(c); return; }\n" % (i, i, name)
                     for i in [rid] + [ROW_ID[u] for u in row.uses])

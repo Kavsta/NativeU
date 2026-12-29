@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-"""(swhd-base, base/cpuprof; licence TBD by USER) prof-samples.txt (runtime/src/yexp/yexp_prof_text.h, the thread
+# SPDX-License-Identifier: MPL-2.0
+"""(swhd-base, base/cpuprof; MPL-2.0) prof-samples.txt (runtime/src/yexp/yexp_prof_text.h, the thread
 sampler's file as text, pulled from a HW run folder) back into the sampler's binary file, and a first table.
 
   prof_text.py to-bin prof-samples.txt prof.samples      # byte for byte the card's prof.samples

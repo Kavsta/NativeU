@@ -6,15 +6,15 @@
 # usage (tree root): bash tools/swhdbase/mutate_pmcs_movie.sh   -> "killed K/N", exit 1 when a mutant survives
 set -u
 cd "$(dirname "$0")/../.."
-P=runtime/src/yexp/title_pmcs; H=runtime/src/hle; TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+H=runtime/src/hle; P=$H; TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 killed=0; total=0; noop=0
 for t in tools/swhdbase/test_pmcs_movie_slots.cpp tools/swhdbase/pmcs-handheld/check_dsp.cpp; do  # baselines must pass
   clang++ -std=c++20 -O1 -I$P -I$H "$t" -o "$TMP/base" && "$TMP/base" >/dev/null || { echo "BASELINE FAILS: $t"; exit 2; }
 done
-mut() {  # file sed-expr test-cpp (the file is in $P, or $H for dsp_block.h)
+mut() {  # file sed-expr test-cpp (both headers are in runtime/src/hle)
   local f=$1 e=$2 t=$3 d=$P
   [ "$f" = dsp_block.h ] && d=$H
-  rm -rf "$TMP/m"; mkdir -p "$TMP/m"; cp $P/*.h $H/dsp_block.h "$TMP/m/"
+  rm -rf "$TMP/m"; mkdir -p "$TMP/m"; cp $H/*.h "$TMP/m/"
   sed -E "$e" "$d/$f" > "$TMP/m/$f"
   if cmp -s "$d/$f" "$TMP/m/$f"; then echo "NOOP mutant ($f: $e)"; noop=$((noop+1)); return; fi
   total=$((total+1))

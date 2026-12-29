@@ -11,7 +11,7 @@
 #include <atomic>
 #include <cstdlib>
 
-#include "../../runtime.h"
+#include "runtime.h"
 
 namespace {
 bool word_on(const char* name, bool dflt) {
@@ -48,8 +48,8 @@ uint32_t yexp_title_allocator_heap(uint32_t lr, uint32_t heap) {
 #include <memory>
 #include <chrono>
 #include "pmcs_lz.h"
-#include "../yexp_guest_guard.h"
-#include "lab_frames.h"
+#include "yexp/yexp_guest_guard.h"
+#include "yexp/lab_frames.h"
 namespace {
 using Tick = std::chrono::steady_clock;
 struct UnpackSample {
@@ -112,7 +112,7 @@ void pmcs_lz_report() {
     }
 }
 
-#include "../../audio_out.h"
+#include "audio_out.h"
 void pmcs_movie_poll(Cpu* c) {
     static const bool observe = word_on("YEXP_AUDIO_POLL", false);
     if (!observe) return;

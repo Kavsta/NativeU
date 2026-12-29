@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Host unit tests of YEXP_LOADSCREEN's logic (runtime/src/yexp/yexp_loadscreen.h):
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Host unit tests of YEXP_LOADSCREEN's logic (runtime/src/yexp/yexp_loadscreen.h):
 // synthetic TGAs and folders only (no game file). Run: tools/swhdbase/test_loadscreen.sh
 #include "yexp_loadscreen.h"
 

@@ -20,8 +20,12 @@ import hashlib
 import json
 import os
 import re
+import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE) if HERE not in sys.path else None
+import titles  # noqa: E402  (title.toml reader)
+
 CANONICAL = "EUR"
 
 
@@ -119,25 +123,18 @@ class _Shift:
 
 
 # (yoshi-exp) the titles this recompiler knows. YEXP_TITLE (or recomp.py --title) picks one; the default is the
-# game this fork was made for. Yoshi's Woolly World (pj023.rpx, update v? of 0005000E10184E00) has no other builds,
-# no hooks (hooks_yoshi.txt) and none of Blacklist's host bodies (nativefn.py).
-TITLES = {
-    "blacklist": None,  # _CANONICAL below, builds/*.json, hooks.txt + hooks_*.txt
-    "yoshi": {
-        "name": "YOSHI",
-        "title_id": "0005000010184E00",
-        "rpx_sha256": "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb",
-        "nativelib": True,  # (native1) the shape-matched native rows (nativelib.py); run-time words YEXP_NATIVE(_OFF)
-    },
-    # (pmcs-exp) Paper Mario: Color Splash, CNFP01 main.rpx (title version 0; the same sha256 as Project Lumen
-    # Etherion's CNFP01 build). Hooks: hooks_pmcs.txt (none yet).
-    "pmcs": {
-        "name": "CNFP01",
-        "title_id": "000500001F600B00",
-        "rpx_sha256": "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2",
-        "nativelib": True,  # (native1) same rows as Yoshi, found by shape (titles/pmcs/native.txt); run time YEXP_NATIVE=0 = off
-    },
-}
+# game this fork was made for. The others are the profiles titles/<t>/title.toml (titles.py, swhd-base titles): no other
+# builds, hooks in titles/<t>/hooks.txt, none of Blacklist's host bodies (nativefn.py). "nativelib": the shape-matched
+# native rows (nativelib.py; per-title expected places in titles/<t>/native.txt; run time YEXP_NATIVE=0 = off).
+def _profile(t):
+    p = titles.load(t)
+    return {"name": p["recomp_name"], "title_id": p["title_id"], "rpx_sha256": p["rpx_sha256"],
+            "nativelib": p["features"]["nativelib"]}
+
+
+TITLES = {"blacklist": None}  # _CANONICAL below, builds/*.json, hooks.txt + hooks_*.txt
+if titles.tomllib is not None:
+    TITLES.update((t, _profile(t)) for t in titles.names())
 
 
 def title():
@@ -253,8 +250,8 @@ def read_hooks(paths, build):
 
 def hook_files(directory=None):
     d = directory or HERE
-    if TITLES[title()] is not None:  # (yoshi-exp) a title of its own: hooks_<title>.txt only
-        return [os.path.join(d, "hooks_%s.txt" % title())]
+    if TITLES[title()] is not None:  # (yoshi-exp) a title of its own: titles/<title>/hooks.txt only
+        return [os.path.join(titles.TITLES_DIR, title(), "hooks.txt")]
     return [os.path.join(d, "hooks.txt")] + sorted(p for p in glob.glob(os.path.join(glob.escape(d), "hooks_*.txt"))
                                               if os.path.basename(p)[6:-4] not in TITLES)
 

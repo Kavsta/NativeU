@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Mutation check of yexp_pack.py: each mutant (one textual change) must make
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Mutation check of yexp_pack.py: each mutant (one textual change) must make
 # test_yexp_pack.py fail. Usage: python3 tools/swhdbase/mutate_yexp_pack.py   -> "killed N/M", exit 1 if any survive.
 import os
 import subprocess
@@ -76,9 +76,24 @@ MUTANTS = [
     ("        if t is not None:\n            forms.append(t)\n            added += 1", "        if t is not None:\n            forms.append(t)"),
     ("out.append(record if regs is r[6] else pack_record(r[:6] + [regs, r[7]]))", "out.append(record)"),
     ("    translated.append((manifest, out + \".map\"))", "    translated.append((open(P[\"manifest\"], \"rb\").read(), out + \".map\"))"),
-    ("        os.remove(mp)\n", ""),
+    ("                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n        os.remove(mp)\n", "                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)\n"),
     ("    return [vertex, h, n, prefix, compact, fetch, regs, d[o:]]", "    return [vertex, h, n, prefix, compact, fetch, regs, b\"\"]"),
     ('    items = sorted((a, v) for a, v in regs.items() if v)\n    d = struct.pack("<BQIQBI"', '    items = [(a, v) for a, v in regs.items() if v]\n    d = struct.pack("<BQIQBI"'),
+    # (base/transstd) ingest title filter + purge
+    ("            if not title_ok(path, a.game_text):  # (base/transstd)", "            if False:  # (base/transstd)"),
+    ("    return not line or any(t.encode() in line for t in texts)", "    return any(t.encode() in (line or b'') for t in texts)"),
+    ("    return not line or any(t.encode() in line for t in texts)", "    return True"),
+    ("    if not texts:\n        return True\n    line = run_game_line(path)", "    line = run_game_line(path)"),
+    ('    log = os.path.join(os.path.dirname(os.path.abspath(path)), "yexp.log")', '    log = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(path))), "yexp.log")'),
+    ("    drop_src -= keep_src\n", ""),
+    ("    drop_ask -= keep_ask\n", ""),
+    ("    drop_man -= keep_man\n", ""),
+    ("            if h in drop_src:", "            if h not in drop_src:"),
+    ("        if asked.pop(h, None) is not None:", "        if asked.get(h) is not None:"),
+    ("            os.remove(mp)\n            removed[2] += 1", "            removed[2] += 1"),
+    ("    if a.purge_other:\n        r = purge_other(a, P, inputs)", "    if False:\n        r = purge_other(a, P, inputs)"),
+    ('    if a.cmd == "ingest" and a.purge_other and not a.game_text:\n        die', '    if False:\n        die'),
+    ("                shutil.copyfile(P[k], os.path.join(bak, os.path.basename(P[k])))", "                pass"),
 ]
 killed = 0
 with tempfile.TemporaryDirectory() as t:

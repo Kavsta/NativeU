@@ -665,6 +665,8 @@ if __name__ == "__main__":
         nativefn.BODIES.clear()  # (yoshi-exp) host bodies written for Blacklist's code (CRC-guarded anyway)
     # (native1) the shape-matched library (nativelib.py): the title profile's flag, WWHD_RECOMP_NATIVELIB=0|1 overrides
     nativelib.configure(NATIVEFN and bool((game_builds.TITLES.get(game_builds.title()) or {}).get("nativelib")))
+    nativelib.FAMILY_AT = nativelib.title_rows(os.path.join(  # (heapidx) the gf_heap_* rows: whole family or none
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", "titles", game_builds.title(), "native.txt"))
     ppc2c.NAN_PROPAGATION = a.ppc_nan_propagation
     if a.randomizer and a.build:
         ap.error("--randomizer and --build cannot be combined")

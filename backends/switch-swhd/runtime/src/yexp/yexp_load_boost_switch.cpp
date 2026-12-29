@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) YEXP_LOAD_BOOST (yexp_load_boost.h has the words and the rule): a 50 ms timer
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) YEXP_LOAD_BOOST (yexp_load_boost.h has the words and the rule): a 50 ms timer
 // thread steps the state machine from the game's swap count and calls appletSetCpuBoostMode. The main loop cannot do it:
 // it is blocked exactly while a load stalls the frames. Normal at focus loss (applet hook) and on the way out
 // (yexp_exit_switch.cpp calls load_boost_stop before the threads are paused). Ported from NativeU nx_main.cpp (ours).

@@ -81,6 +81,9 @@ void emit(Op op, const uint32_t* payload, uint32_t n);
 inline void emit(Op op, std::initializer_list<uint32_t> payload) { emit(op, payload.begin(), (uint32_t)payload.size()); }
 // Producer-thread state: recorded commands may be replayed after a mode change.
 bool recording_display_list();
+// (yexpgpucut) YEXP_DL_BLOCK=1: whole commands (checked) staged as one block; false = emit them one by one (gx2_core.cpp)
+bool emit_commands(const uint32_t* words, uint32_t count);
+bool emit_block_enabled();
 
 // a uniform block bound by GX2Set*UniformBlock (noted for the display list being recorded)
 void note_uniform_block_on(uint32_t addr, uint32_t size);

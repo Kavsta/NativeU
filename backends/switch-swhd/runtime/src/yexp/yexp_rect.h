@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0.
 //
 // YEXP_RECT=1: the game's GX2SetSpecialState(0) clear helper rects (GX2 primitive 0x11, RECT_LIST), drawn.
 //

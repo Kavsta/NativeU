@@ -18,9 +18,9 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include "../../runtime.h"
-#include "../yexp_home.h"
-#include "../yexp_keys.h"
+#include "runtime.h"
+#include "yexp/yexp_home.h"
+#include "yexp/yexp_keys.h"
 
 extern "C" void __real_f_02B38D54(Cpu* c);
 namespace render { uint64_t frame_count(); }

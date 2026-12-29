@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Mutation check of the YEXP_LOADSCREEN tests: each mutation below breaks one rule of
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Mutation check of the YEXP_LOADSCREEN tests: each mutation below breaks one rule of
 # runtime/src/yexp/yexp_loadscreen.h in a temporary copy (the source tree is never touched);
 # tools/swhdbase/test_loadscreen.cpp must fail for every one. Usage: tools/swhdbase/mutate_loadscreen.py
 import os, shutil, subprocess, sys, tempfile

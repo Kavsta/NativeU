@@ -38,7 +38,7 @@ void guest_call(Cpu* c,unsigned target,std::initializer_list<unsigned> args){
  av_sha_update(sha,mem::ptr(dst),1280*720*3/2);++outputs;
  c->r[3]=0x7777;
 }
-#include "pmcs_h264.cpp"
+#include "h264dec.cpp"
 int main(int argc,char**argv){
  Cpu c{};
  auto call=[&](auto fn,unsigned a,unsigned b=0,unsigned d=0){c.r[3]=a;c.r[4]=b;c.r[5]=d;fn(&c);return c.r[3];};

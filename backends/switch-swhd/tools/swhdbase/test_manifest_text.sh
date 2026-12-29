@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Tests of the console manifest's text form (synthetic manifests only):
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Tests of the console manifest's text form (synthetic manifests only):
 #   1. runtime/tools/yexp_manifest_text_test.cpp (yexp_manifest_text.h: round trips, refusals; ASan + UBSan)
 #   2. cross-check: every file the runtime's encoder wrote is read back by yexp_pack.py's manifest_from_text, and
 #      yexp_pack.py's manifest_to_text writes the same bytes

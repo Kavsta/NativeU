@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p7) licence TBD by USER. YEXP_IDX_KEEP: index lists kept while no GX2Invalidate of attribute buffers (flag 1;
+// SPDX-License-Identifier: MPL-2.0
+// (base/p7) MPL-2.0. YEXP_IDX_KEEP: index lists kept while no GX2Invalidate of attribute buffers (flag 1;
 // index buffers are those) touched their guest bytes, instead of while no invalidate at all happened in the frame
 // (g_indexGen) and instead of hashing the bytes at every use across frames (YEXP_IDX_PERSIST).
 //

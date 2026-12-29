@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p7) licence TBD by USER. Mutation check of the YEXP_IDX_KEEP tests: each mutation breaks one rule of
+# SPDX-License-Identifier: MPL-2.0
+# (base/p7) MPL-2.0. Mutation check of the YEXP_IDX_KEEP tests: each mutation breaks one rule of
 # runtime/src/gfx/deko/idx_keep.h in a temporary copy (the tree is never touched); tools/swhdbase/test_idx_keep.cpp must
 # fail for every one. Usage: tools/swhdbase/mutate_idx_keep.py
 import os, shutil, subprocess, sys, tempfile

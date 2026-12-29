@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p8) licence TBD by USER. Host unit tests of runtime/src/yexp/yexp_so_memo.h (YEXP_SO_MEMO_INVAL), synthetic data;
+# SPDX-License-Identifier: MPL-2.0
+# (base/p8) MPL-2.0. Host unit tests of runtime/src/yexp/yexp_so_memo.h (YEXP_SO_MEMO_INVAL), synthetic data;
 # --mutate: the mutation check (each mutant edits a temporary copy of the header; the test must fail for every one).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

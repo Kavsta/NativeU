@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/steady) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (base/steady) MPL-2.0.
 //
 // YEXP_CORE3=1: the yoshi-exp builds may use host core 3 when the launch gives the process that core (the NPDM's
 // core mask: a keyless hbl / exefs route as Application). Without the word (the default) the game's threads and the

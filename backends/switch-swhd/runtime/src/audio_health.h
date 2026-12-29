@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p9audio) licence TBD by USER. Host audio health: per-window counters of the output path and the words of the
+// SPDX-License-Identifier: MPL-2.0
+// (base/p9audio) MPL-2.0. Host audio health: per-window counters of the output path and the words of the
 // audio threads, header-only (no link dependency: audio_out.cpp, platform/audio_out_switch.cpp, hle/ax.cpp write it,
 // yexp/yexp_stats.cpp reads it). Pure; host-tested by tools/swhdbase/test_audio_health.cpp.
 //

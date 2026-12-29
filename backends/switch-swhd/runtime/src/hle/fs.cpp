@@ -23,7 +23,7 @@
 
 #include "../runtime.h"
 #if defined(__SWITCH__) && defined(YEXP_HOME)
-#include "../yexp/title_pmcs/lab_frames.h"
+#include "../yexp/lab_frames.h"
 #endif
 #include "../write_watch.h"
 #include "fs_problems.h"  // (this fork, #47)
@@ -323,7 +323,7 @@ static size_t read_guest_data(uint32_t dst, size_t bytes, FILE* f) {
 }
 static size_t fread_guest(uint32_t dst, size_t bytes, FILE* f, uint32_t handle) {
 #if defined(__SWITCH__) && defined(YEXP_HOME)
-    // (swhd-base shared1) the read timing + movie/data byte split feed Color Splash's recorder only
+    // (swhd-base shared1) the read timing + movie/data byte split feed a title's recorder only (yexp/lab_frames.h)
     if constexpr (!labframes::kOn) { (void)handle; return read_guest_data(dst, bytes, f); }
     const auto t=std::chrono::steady_clock::now();
     labframes::readsPending.fetch_add(1, std::memory_order_relaxed);

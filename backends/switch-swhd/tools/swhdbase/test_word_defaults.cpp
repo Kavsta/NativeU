@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p6) licence TBD by USER. Host test of package 6's built-in word defaults (runtime/src/yexp/yexp_word_defaults.h):
+// SPDX-License-Identifier: MPL-2.0
+// (base/p6) MPL-2.0. Host test of package 6's built-in word defaults (runtime/src/yexp/yexp_word_defaults.h):
 // the word table. For every default word, through the reader the build uses: unset -> after the defaults it is ON (the
 // 09-best value); =0 in the env -> OFF (the old behaviour). Plus: apply() keeps explicit values, the Yoshi table wins
 // over the common table (WWHD_DYNAMIC_RES 0.6, not 0), SO_REUSE is not a default, every key has a reader check here.
@@ -18,6 +18,7 @@
 #include "tex_check.h"
 #include "yexp_core3.h"
 #include "yexp_so_cpu.h"
+#include "strict_mul.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -33,8 +34,19 @@ static const char* word(const Env& e, const char* k) {
     auto it = e.find(k);
     return it == e.end() ? nullptr : it->second.c_str();
 }
-static constexpr size_t kYoshi = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP8);  // (base/p8)
+static constexpr size_t kYoshi = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP8) +
+                                 std::size(yexpwords::kYoshiS2) + std::size(yexpwords::kYoshiF1);  // (base/p8, shared2, feat)
 static constexpr size_t kAll = kYoshi + std::size(yexpwords::kYoshiP6Core3);
+// (base/generic) generic words a title's boot adds beyond its own tables: Yoshi AUDOUT_DRAIN, FS_CPAK (DYNRES_STEADY
+// is already Yoshi's); pmcs also DYNRES_STEADY (and, dev builds, the agent word YEXP_REMOTE_FRESH); both the three dev-only
+// diagnostics (WWHD_FPS, YEXP_STATS, YEXP_SHOT_CHORD). Values: test_generic_words.cpp.
+// (shared2) a player build (YEXP_DEV_TOOLS=0, which defines YEXP_RELEASE) has no dev rows; pmcs dev adds YEXP_REMOTE_FRESH
+static constexpr size_t kGenericNewYoshi = YEXP_DEV_TOOLS ? 5 : 2, kGenericNewPmcs = YEXP_DEV_TOOLS ? 7 : 3;
+static bool is_generic(const yexpwords::Default* t, size_t n, const char* k) {
+    for (size_t i = 0; i < n; i++)
+        if (!std::strcmp(t[i].key, k)) return true;
+    return false;
+}
 
 // yexp_main.cpp's boot: env file / --set= first (here: `given`), then yexpwords::apply_boot (the function the build calls)
 // with the core-3 rule as cores::allowed() (the launch's mask + YEXP_CORE3, read after the Yoshi words are in)
@@ -79,13 +91,21 @@ static const Reader kReaders[] = {
     {"YEXP_SO_WHOLE", [](const char* e) { return yexp_so::parse_whole(e) == 1; }},
     {"YEXP_JOIN_FAST", [](const char* e) { return yexpwords::exact_one(e); }},
     {"YEXP_MUTEX_SPIN_US", [](const char* e) { return yexpwords::mutex_spin_ns(e) == 50000; }},
+    // (shared2) surfaces.cpp env_flag(name, false): a value not starting with '0' is on
+    {"WWHD_DK_DEPTH_COMPRESSION", [](const char* e) { return e && *e ? *e != '0' : false; }},
+    // (feat-yoshifeat) yexp_so_glue.cpp mode(): parse_mode != 0 runs stream-out on the CPU; strict_mul.h: vertex stage only
+    {"YEXP_SO_CPU", [](const char* e) { return yexp_so::parse_mode(e) == 1; }},
+    {"YEXP_STRICT_MUL", [](const char* e) { return gfxdk::strict_mul_parse(e) == gfxdk::kStrictMulVertex; }},
 };
 
 static void test_table() {
     std::set<std::string> keys;
-    for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP8[0], &yexpwords::kYoshiP6Core3[0]}) {
+    for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP8[0], &yexpwords::kYoshiS2[0], &yexpwords::kYoshiF1[0],
+                          &yexpwords::kYoshiP6Core3[0]}) {
         const size_t n = t == yexpwords::kYoshiP6   ? std::size(yexpwords::kYoshiP6)
                          : t == yexpwords::kYoshiP8 ? std::size(yexpwords::kYoshiP8)
+                         : t == yexpwords::kYoshiS2 ? std::size(yexpwords::kYoshiS2)
+                         : t == yexpwords::kYoshiF1 ? std::size(yexpwords::kYoshiF1)
                                                     : std::size(yexpwords::kYoshiP6Core3);
         for (size_t i = 0; i < n; i++) {
             CHECK(keys.insert(t[i].key).second);  // unique over both tables
@@ -100,6 +120,13 @@ static void test_table() {
     CHECK(!keys.count("YEXP_IDX_KEEP") && !keys.count("YEXP_IDX_PERSIST"));  // (base/p8) words until an HW verify arm
     CHECK(keys.count("YEXP_SO_WHOLE") && keys.count("YEXP_SO_AOT"));  // whole needs AOT: both defaults
     CHECK(std::size(yexpwords::kYoshiP8) == 3);
+    CHECK(std::size(yexpwords::kYoshiS2) == 1 && keys.count("WWHD_DK_DEPTH_COMPRESSION"));  // (shared2, USER 12-29)
+    // (feat-yoshifeat) exactly the two picture fixes; STRICT_MUL is the vertex stage only (the pack's translation mode:
+    // titles/yoshi/title.toml strict_mul = "vs"; "1"/"all" would ask ~116 PS the pack does not have)
+    CHECK(std::size(yexpwords::kYoshiF1) == 2 && keys.count("YEXP_SO_CPU") && keys.count("YEXP_STRICT_MUL"));
+    for (const auto& d : yexpwords::kYoshiF1)
+        if (!std::strcmp(d.key, "YEXP_STRICT_MUL")) CHECK(!std::strcmp(d.value, "vs"));
+        else CHECK(!std::strcmp(d.value, "1"));  // SO_CPU=1, not the verify mode 2
     CHECK(keys.count("YEXP_DYNRES_STEADY") && keys.count("WWHD_DYNAMIC_RES"));  // steady only with its floor
 }
 
@@ -107,7 +134,7 @@ static void test_table() {
 static void test_unset_on_zero_off() {
     int n = 0;
     const Env plain = boot({}, true, &n);
-    CHECK(n == int(kAll));
+    CHECK(n == int(kAll + kGenericNewYoshi));
     for (const auto& r : kReaders) {
         const char* v = word(plain, r.key);
         CHECK(v != nullptr);
@@ -124,9 +151,17 @@ static void test_unset_on_zero_off() {
 
 // without the defaults (the old build / non-Yoshi titles) every word is off: the table is what turns them on
 static void test_off_without_table() {
+    for (const auto t : {yexpwords::Title::yoshi, yexpwords::Title::pmcs, yexpwords::Title::other}) {  // (base/generic)
+        Env e;
+        const int n = yexpwords::apply_generic(
+            t, [&](const char* k) -> const char* { return word(e, k); }, [&](const char* k, const char* v) { e[k] = v; },
+            [](const char*, const char*) {});
+        CHECK(n == int(t == yexpwords::Title::yoshi ? 3 + 3 * YEXP_DEV_TOOLS : 3 + 4 * YEXP_DEV_TOOLS) && e.size() == size_t(n));  // generic + dev rows (dev builds)
+    }
     const Env other = boot({}, false);
     CHECK(!std::strcmp(word(other, "WWHD_DYNAMIC_RES"), "0"));  // the common table's value for other titles
-    for (const auto& r : kReaders) CHECK(!r.on(word(other, r.key)));
+    for (const auto& r : kReaders)  // only the generic words are on without a title table
+        if (!is_generic(yexpwords::kGenericOther, yexpwords::kGenericOtherCount, r.key)) CHECK(!r.on(word(other, r.key)));
 }
 
 static void test_precedence_and_values() {
@@ -136,7 +171,7 @@ static void test_precedence_and_values() {
     CHECK(!std::strcmp(word(boot({{"YEXP_TEX_FIRST_N", "64"}}), "YEXP_TEX_FIRST_N"), "64"));
     int n = 0;
     boot({{"YEXP_RDV_FAST", "1"}, {"YEXP_CORE3", "0"}}, true, &n);
-    CHECK(n == int(kYoshi) - 2);  // YEXP_CORE3=0: the async pair is not defaulted either
+    CHECK(n == int(kYoshi + kGenericNewYoshi) - 2);  // YEXP_CORE3=0: the async pair is not defaulted either
     // an empty value counts as set (getenv returns ""): the default is not applied, the readers read "" as off/fallback
     const Env empty = boot({{"YEXP_MP_QUIET", ""}});
     CHECK(!std::strcmp(word(empty, "YEXP_MP_QUIET"), ""));
@@ -150,7 +185,7 @@ static bool async_on(const Env& e) {
 static void test_core3_gate() {
     int n = 0;
     const Env nomask = boot({}, true, &n, 0x7);
-    CHECK(n == int(kYoshi));
+    CHECK(n == int(kYoshi + kGenericNewYoshi));
     CHECK(!word(nomask, "WWHD_DK_ASYNC_COPY") && !word(nomask, "WWHD_DK_ASYNC_COPY_CORE") && !async_on(nomask));
     CHECK(yexpwords::exact_one(word(nomask, "YEXP_RDV_FAST")));  // the rest still defaulted
     const Env off = boot({{"YEXP_CORE3", "0"}});
@@ -159,7 +194,7 @@ static void test_core3_gate() {
     // asked explicitly without core 3: the env decides, clamped to core 2 as before
     const Env asked = boot({{"WWHD_DK_ASYNC_COPY", "1"}, {"WWHD_DK_ASYNC_COPY_CORE", "3"}}, true, nullptr, 0x7);
     CHECK(async_on(asked) && yexpwords::async_copy_core(word(asked, "WWHD_DK_ASYNC_COPY_CORE"), false, false) == 2);
-    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8"));  // pack_remote.sh greps the ELF for it
+    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8 s2 f1"));  // pack_remote.sh greps the ELF for it
 }
 
 static void test_reader_rules() {
@@ -200,25 +235,27 @@ static Env boot_title(const Env& given, yexpwords::Title t, int* count = nullptr
 static void test_pmcs_table() {
     using yexpwords::Title;
     const char* want[][2] = {{"PMCS_TV", "1"}, {"WWHD_DK_SKIP_TV", "0"}, {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},
-                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"},
-#if YEXP_DEV_TOOLS
-                             {"YEXP_REMOTE_FRESH", "1"},
-#endif
-                             };
+                             {"YEXP_TEX_PER_USE", "1"}, {"YEXP_HUD_DEPTH", "1"}};
+    // (shared2) YEXP_REMOTE_FRESH: the generic dev table's (agent word, dev builds only), no longer a kPmcs row
     CHECK(!!word(boot_title({}, Title::pmcs), "YEXP_REMOTE_FRESH") == bool(YEXP_DEV_TOOLS));  // agent word: dev builds only
     CHECK(std::size(yexpwords::kPmcs) == std::size(want));
     int n = 0;
     const Env p = boot_title({}, Title::pmcs, &n);
-    CHECK(n == int(std::size(want)) + 2);  // + the common table
+    CHECK(n == int(std::size(want) + kGenericNewPmcs) + 2);  // + generic + the common table
     for (const auto& w : want) CHECK(word(p, w[0]) && !std::strcmp(word(p, w[0]), w[1]));
-    for (const auto& r : kReaders) CHECK(!r.on(word(p, r.key)));  // no Yoshi speed word for Color Splash
+    for (const auto& r : kReaders)  // no Yoshi speed word for Color Splash beyond the generic set
+        if (!is_generic(yexpwords::kGenericPmcs, yexpwords::kGenericPmcsCount, r.key)) CHECK(!r.on(word(p, r.key)));
     CHECK(!std::strcmp(word(p, "WWHD_DYNAMIC_RES"), "0"));
     const Env y = boot_title({}, Title::yoshi), o = boot_title({}, Title::other);
-    for (const auto& w : want) CHECK(!word(y, w[0]) && !word(o, w[0]));  // Yoshi / others never get them
+    for (const auto& w : want) {  // Yoshi / others never get them, unless the word is generic for that title
+        CHECK(!word(y, w[0]) || is_generic(yexpwords::kGenericYoshi, yexpwords::kGenericYoshiCount, w[0]));
+        CHECK(!word(o, w[0]) || is_generic(yexpwords::kGenericOther, yexpwords::kGenericOtherCount, w[0]));
+    }
+    CHECK(!word(y, "YEXP_REMOTE_FRESH") && !word(y, "PMCS_TV"));
     CHECK(y == boot({}));  // the Yoshi boot = package 8's (bool form)
     CHECK(o == boot({}, false));
     const Env x = boot_title({{"PMCS_TV", "0"}, {"YEXP_REMOTE_FRESH", "0"}}, Title::pmcs, &n);
-    CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == 6);
+    CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == int(4 + kGenericNewPmcs - (YEXP_DEV_TOOLS ? 1 : 0)) + 2);
     CHECK(gfxdk::tex_per_use_parse(word(p, "YEXP_TEX_PER_USE")) && !gfxdk::tex_per_use_parse(word(y, "YEXP_TEX_PER_USE")));
     CHECK(!std::strcmp(yexpwords::kPmcsMarker, "word defaults pmcs-s1"));
     // YEXP_HUD_DEPTH: draw.cpp reads kHudDepthWord through exact_one: on for Color Splash, off for Yoshi

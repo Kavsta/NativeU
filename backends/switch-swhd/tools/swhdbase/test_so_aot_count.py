@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 # (swhd-base) Tests of tools/swhdbase/so_aot_count.py on synthetic nm output (no game data, no ELF).
 import os, subprocess, sys, tempfile, unittest
 

@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p9audio) licence TBD by USER. Host tests of runtime/src/audio_health.h (YEXP_AUDIO_PRIO, YEXP_AUDOUT_DRAIN,
+# SPDX-License-Identifier: MPL-2.0
+# (base/p9audio) MPL-2.0. Host tests of runtime/src/audio_health.h (YEXP_AUDIO_PRIO, YEXP_AUDOUT_DRAIN,
 # YEXP_AX_ELASTIC, the [yexp] audio counters), synthetic data.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

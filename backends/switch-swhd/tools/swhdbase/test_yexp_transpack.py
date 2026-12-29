@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base yexpshaderall) licence TBD by USER. Unit tests of tools/swhdbase/yexp_transpack.py on synthetic data (no game
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base yexpshaderall) MPL-2.0. Unit tests of tools/swhdbase/yexp_transpack.py on synthetic data (no game
 # data): WDT1 records, merge, output identity, gather (dedupe, title filter, Cemu SQ_CONFIG), pack-append (stamp kept).
 #   python3 tools/swhdbase/test_yexp_transpack.py [-v]
 #   YEXP_TRANSPACK_UNDER_TEST=<path>: test another copy (mutation checks).
@@ -130,6 +130,16 @@ class Gather(unittest.TestCase):
         _, st = yt.gather([self.d])
         self.assertEqual(st["records"], 2)
 
+    def test_binary_manifest_title_filter(self):  # (base/transstd review)
+        r1, r2 = record(1, 10, {1: 1}), record(1, 12, {1: 2})
+        self.write("y/shader_manifest.bin", wsm1([r1]))
+        self.write("y/yexp.log", b"game dir in effect sdmc:/switch/nxport-yoshi/content\n")
+        self.write("p/shader_manifest.bin", wsm1([r2]))
+        self.write("p/yexp.log", b"game dir in effect sdmc:/switch/nxport-pmcs/content\n")
+        self.write("rig/cache/x.wsm1", wsm1([record(1, 14, {1: 3})]))  # no run log beside: taken
+        _, st = yt.gather([self.d], game_text=["nxport-yoshi"])
+        self.assertEqual((st["records"], st["other_title"]), (2, 1))
+
     def test_text_without_log_refused_when_filtering(self):
         self.write("r/yexp-manifest.txt", yp.manifest_to_text(wsm1([record(1, 1, {1: 1})])))
         _, st = yt.gather([self.d], game_text=["nxport-yoshi"])
@@ -209,6 +219,165 @@ class PackAppend(unittest.TestCase):
     def test_nothing_added_is_identical(self):
         base = self.pack([self.rec(0, 1)])
         self.assertEqual(yt.pack_append(base, [])[0], base)
+
+
+# (base/transstd) the package step: a fake dksh_cache (transrec: one record per manifest record, keyed by its bytes;
+# the env it saw and its arguments in FAKE_LOG; FAKE_RC: its exit code)
+FAKE_TOOL = r"""#!/usr/bin/env python3
+import hashlib, os, struct, sys
+out, programs, manifest = sys.argv[2], sys.argv[3], sys.argv[4]
+with open(os.environ["FAKE_LOG"], "a") as f:
+    f.write("%s strict=%s canon=%s pack=%s progs=%d\n" % (sys.argv[1], os.environ.get("YEXP_STRICT_MUL"),
+            os.environ.get("YEXP_DK_CANON_FETCH"), sys.argv[sys.argv.index("--pack") + 1] if "--pack" in sys.argv else "",
+            struct.unpack_from("<I", open(programs, "rb").read(), 4)[0]))
+rc = int(os.environ.get("FAKE_RC", "0"))
+d = open(manifest, "rb").read()
+n = os.path.getsize(programs)
+recs = []
+i = 8
+while i + 9 <= len(d):
+    size = struct.unpack_from("<I", d, i + 1)[0]  # {u8 1, u32 packed, u32 size, zlib}
+    key = int.from_bytes(hashlib.sha256(d[i:i + 9 + size] + bytes([n & 255])).digest()[:8], "little")
+    recs.append(struct.pack("<BQQIIQ", 1, key, 1, 0, 0, key) + bytes(120))
+    i += 9 + size
+with open(out, "wb") as f:
+    f.write(b"WDT1" + struct.pack("<I", 5) + b"".join(struct.pack("<I", len(p)) + p for p in recs))
+sys.exit(rc)
+"""
+FAKE_MANIFEST_TOOL = r"""#!/usr/bin/env python3
+import struct, sys
+assert sys.argv[1] == "programs"
+with open(sys.argv[4], "wb") as f:
+    f.write(b"WSP1" + struct.pack("<I", 1) + struct.pack("<QI", 77, 4) + b"game")
+"""
+
+
+class Package(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        self.tool = self.script("dksh_cache", FAKE_TOOL)
+        self.mtool = self.script("shader_manifest.py", FAKE_MANIFEST_TOOL)
+        self.log = os.path.join(self.d, "tool.log")
+        os.environ["FAKE_LOG"] = self.log
+        os.environ.pop("FAKE_RC", None)
+        self.pack = self.write("pkg/yexp-dkshcache.nxpak", b"WDK1 pack")
+        self.cemu_p = os.path.join(self.d, "cemu.wsp1")
+        yp.write_programs(self.cemu_p, {(5, 3): b"abc"})
+        self.r1, self.r2 = record(1, 10, {1: 1}), record(1, 12, {1: 2})
+        self.write("hw/run1/yexp-manifest.txt", yp.manifest_to_text(wsm1([self.r1])))
+        self.write("hw/run1/yexp.log", b"[env] game dir in effect sdmc:/switch/nxport-yoshi/content\n")
+        self.write("hw/run2/yexp-manifest.txt", yp.manifest_to_text(wsm1([self.r2])))
+        self.write("hw/run2/yexp.log", b"[env] game dir in effect sdmc:/switch/nxport-pmcs/content\n")
+
+    def tearDown(self):
+        os.environ.pop("FAKE_RC", None)
+        self.tmp.cleanup()
+
+    def script(self, name, text):
+        p = os.path.join(self.d, name)
+        with open(p, "w") as f:
+            f.write(text)
+        os.chmod(p, 0o755)
+        return p
+
+    def write(self, rel, data):
+        p = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def run_package(self, *extra, cache=True):
+        out = os.path.join(self.d, "pkg", "yexp-dktrans.bin")
+        args = ["package", "--tool", self.tool, "--pack", self.pack, "--out", out, "--cemu-programs", self.cemu_p,
+                "--game-text", "nxport-yoshi"] + (["--cache", os.path.join(self.d, "cache")] if cache else []) + \
+            list(extra) + [os.path.join(self.d, "hw")]
+        self.assertEqual(yt.main(args), 0)
+        with open(out, "rb") as f:
+            return yt.trans_records(f.read())
+
+    def calls(self):
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as f:
+            return f.read().split("\n")[:-1]
+
+    def test_title_states_only_and_modes(self):
+        recs = self.run_package()
+        self.assertEqual(len(recs), 1)  # run2 is Color Splash's
+        self.assertEqual(self.calls(), ["transrec strict=vs canon=0 pack=" + self.pack + " progs=1"])
+        self.assertFalse(os.path.exists(os.path.join(self.d, "pkg", "yexp-dktrans.bin.tmp")))
+
+    def test_cached_second_time(self):
+        a = self.run_package()
+        b = self.run_package()
+        self.assertEqual(a, b)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_cache_keyed_by_modes_pack_and_tool(self):
+        self.run_package()
+        self.run_package("--canon", "1")
+        self.run_package("--strict-mul", "off")
+        self.assertEqual([c.split()[1:3] for c in self.calls()],
+                         [["strict=vs", "canon=0"], ["strict=vs", "canon=1"], ["strict=off", "canon=0"]])
+        with open(self.pack, "ab") as f:
+            f.write(b"more")
+        self.run_package()
+        with open(self.tool, "a") as f:
+            f.write("# another build\n")
+        self.run_package()
+        self.assertEqual(len(self.calls()), 5)
+        self.write("hw/run3/yexp-manifest.txt", yp.manifest_to_text(wsm1([record(1, 30, {1: 9})])))  # a new state
+        self.write("hw/run3/yexp.log", b"[env] game dir in effect sdmc:/switch/nxport-yoshi/content\n")
+        self.run_package()
+        self.assertEqual(len(self.calls()), 6)
+        yp.write_programs(self.cemu_p, {(5, 3): b"abd"})  # other program bytes
+        self.run_package()
+        self.assertEqual(len(self.calls()), 7)
+
+    def test_cemu_and_game_programs(self):
+        cm = self.write("cemu.wsm1", wsm1([record(1, 20, {1: 3})]))
+        recs = self.run_package("--cemu-manifest", cm, "--game-dir", self.d, "--manifest-tool", self.mtool)
+        self.assertEqual(len(recs), 2)
+        self.assertTrue(self.calls()[-1].endswith(" progs=2"))  # the game's program + the Cemu one
+
+    def test_no_programs_refused(self):
+        with self.assertRaises(SystemExit):
+            yt.main(["package", "--tool", self.tool, "--pack", self.pack, "--out", os.path.join(self.d, "o.bin"),
+                     os.path.join(self.d, "hw")])
+
+    def test_collision_or_failure_gives_no_file(self):
+        for rc in ("2", "1"):
+            os.environ["FAKE_RC"] = rc
+            with self.assertRaises(SystemExit):
+                self.run_package(cache=False)
+            self.assertFalse(os.path.exists(os.path.join(self.d, "pkg", "yexp-dktrans.bin")))
+            self.assertFalse(os.path.isdir(os.path.join(self.d, "cache")))
+
+
+class PkgMeta(unittest.TestCase):
+    def test_lines_and_env_check_reads_them(self):
+        import hashlib
+        try:
+            import pkg_env_check  # the local build-host toolchain's reader: checked when present
+        except ImportError:
+            self.skipTest("pkg_env_check.py is not part of this tree")
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "yexp-dktrans.bin")
+            self.assertEqual(yt.pkgmeta_lines(f, 0), ["dktrans_records=0"])  # missing
+            with open(f, "wb") as o:
+                o.write(b"WGS1....")
+            self.assertEqual(yt.pkgmeta_lines(f, 0), ["dktrans_records=0"])  # not WDT1
+            data = yt.trans_file([(1, payload(1)), (2, payload(2))])
+            with open(f, "wb") as o:
+                o.write(data)
+            lines = yt.pkgmeta_lines(f, 1)
+            self.assertEqual(lines, ["dktrans_records=2", "dktrans_canon=1",
+                                     "dktrans_sha256=" + hashlib.sha256(data).hexdigest()])
+            with open(os.path.join(d, "PKGMETA"), "w") as o:
+                o.write("strict_mul=vs\n" + "\n".join(lines) + "\n")
+            self.assertEqual(pkg_env_check.package_records(pkg_env_check.package_meta(d)), (2, "1"))
 
 
 if __name__ == "__main__":

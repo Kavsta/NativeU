@@ -17,7 +17,7 @@
 
 #include "../scbl/pad.h"
 #ifndef YEXP_ROUTE_TEST
-#include "yexp/title_pmcs/lab_frames.h"
+#include "yexp/lab_frames.h"
 #include "../runtime.h"
 #ifdef __SWITCH__
 #include "../gfx/switch_renderer.h"

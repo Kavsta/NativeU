@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base, licence TBD by USER) The console side of yexp_hudload.h. The kernel gives a core's idle ticks only to a
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base, MPL-2.0) The console side of yexp_hudload.h. The kernel gives a core's idle ticks only to a
 // thread on that core (libnx InfoType_IdleTickCount), so each core the program may use has its own sampler thread that
 // sleeps and reads twice a second. The first one also reads the GPU clock and the GPU's own load counter (both service
 // calls, so not on the render thread).

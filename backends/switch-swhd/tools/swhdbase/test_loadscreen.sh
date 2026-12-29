@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Host unit tests of YEXP_LOADSCREEN's logic (runtime/src/yexp/yexp_loadscreen.h), synthetic data.
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Host unit tests of YEXP_LOADSCREEN's logic (runtime/src/yexp/yexp_loadscreen.h), synthetic data.
 # Usage: tools/swhdbase/test_loadscreen.sh [extra compiler flags]   (CXX=g++ to use gcc)
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 //
 // The operations the compiled-ahead stream-out kernels are made of (yexp_so_cpu.h, emit_aot_file), on 4 lanes at a
 // time (yso_v). Each is the reference interpreter's operation on 32-bit words (run_reference), one rounding per float

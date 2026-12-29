@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base cpupkg) licence TBD by USER. Mutation check of the texture check schedule tests: each mutation breaks one
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base cpupkg) MPL-2.0. Mutation check of the texture check schedule tests: each mutation breaks one
 # rule of runtime/src/gfx/deko/tex_check.h in a temporary copy (the tree is never touched);
 # tools/swhdbase/test_tex_check.cpp must fail for every one. Usage: tools/swhdbase/mutate_tex_check.py
 import os, shutil, subprocess, sys, tempfile

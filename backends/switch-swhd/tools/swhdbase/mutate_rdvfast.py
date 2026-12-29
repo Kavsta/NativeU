@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base rdvfast) licence TBD by USER. Mutation check of the YEXP_RDV_FAST / YEXP_MP_QUIET / sampler-list tests: each
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base rdvfast) MPL-2.0. Mutation check of the YEXP_RDV_FAST / YEXP_MP_QUIET / sampler-list tests: each
 # mutation breaks one rule of a header in a temporary copy of runtime/src (the tree is never touched); the matching
 # test (runtime/tools/*_test.cpp, ASan+UBSan, then TSan for the threaded ones) must fail or hang (60 s limit) for
 # every mutant. EQUIVALENT lists mutants that only change cost, not behaviour (noted, not counted as escapes).

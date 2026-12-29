@@ -9,9 +9,8 @@ authors; the work of this line sits on top of it.
 ## Licences
 - **Upstream files** are licensed under the **MPL-2.0** (see [LICENSE](LICENSE)); third-party code keeps its own
   licence (see [THIRD_PARTY.md](THIRD_PARTY.md)). Upstream files changed on this line remain MPL-2.0.
-- **Files added on this line** carry `SPDX-License-Identifier: LicenseRef-TBD-by-USER` (or "licence TBD by USER" in
-  their header): **their licence has not been chosen yet and is to be decided by the author.** Until then, no licence
-  is granted for them beyond what the law allows.
+- **Files added on this line** are licensed under the **MPL-2.0** too (the author's decision of 2026-12-29); they
+  carry `SPDX-License-Identifier: MPL-2.0`.
 
 ## No game content
 This repository contains no game code, assets, keys, shader dumps or packs, save data or generated game code. Builds

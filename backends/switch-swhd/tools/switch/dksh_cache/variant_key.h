@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base yexpshaderall) licence TBD by USER. The runtime's variant key, for host tools: VERBATIM copies of
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base yexpshaderall) MPL-2.0. The runtime's variant key, for host tools: VERBATIM copies of
 // runtime/src/gfx/deko/shaders_dk.cpp hash_words4, gather_state, texture_unit_state, texture_state_hash, variant_core
 // and declared_block_bytes (tools/swhdbase/test_variant_key_sync.py fails when a body differs), plus variant_key(),
 // which is translate()'s keyFor. A translation record made on a computer (dksh_cache transrec) is found by the

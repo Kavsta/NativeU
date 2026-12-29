@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER (licence TBD by USER)
+# SPDX-License-Identifier: MPL-2.0 (MPL-2.0)
 """Tests of shader_cost.py on synthetic DKSH, WDK1 packs and log lines (no game data).
     python3 -I tools/swhdbase/test_shader_cost.py"""
 import io

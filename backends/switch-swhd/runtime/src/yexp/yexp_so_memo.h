@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p8) licence TBD by USER: new file of the Yoshi Switch base.
+// SPDX-License-Identifier: MPL-2.0
+// (base/p8) MPL-2.0: new file of the Yoshi Switch base.
 //
 // The stream-out kernel key of a draw's programs without hashing them every draw (YEXP_SO_WHOLE's memo, yexp_so_glue.cpp).
 // Slots are direct-mapped by the programs' addresses and sizes and hold copies of both programs plus the semantic table.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Unit tests of tools/swhdbase/yexp_pack.py with synthetic shaders and a fake
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Unit tests of tools/swhdbase/yexp_pack.py with synthetic shaders and a fake
 # dksh_cache (no game data). Usage: python3 tools/swhdbase/test_yexp_pack.py [-v]
 #   YEXP_PACK_UNDER_TEST=<path>: test another copy of yexp_pack.py (the mutation check).
 import hashlib
@@ -507,6 +507,96 @@ class PackTest(unittest.TestCase):
                              ("0123456789abcdefXYZ", 0x132cff9d48f62ad3, 0x394177f095f2c42b)):
             self.assertEqual(yp.glsl_hash(text.encode(), True), vs)
             self.assertEqual(yp.glsl_hash(text.encode(), False), ps)
+
+    # (base/transstd) another title's runs share the HW log folders
+    def other_title_run(self, name="pmcs1"):
+        o = os.path.join(self.t, "hwlogs", name)
+        os.makedirs(o)
+        P = src("void main() { pmcs; }")
+        with open(os.path.join(o, "yexp-glsl.txt"), "wb") as f:
+            f.write(text_export([P, self.A]))  # A: also a Yoshi source (rig): stays
+        with open(os.path.join(o, "yexp.log"), "w") as f:
+            f.write("[yexp] game dir in effect: sdmc:/switch/nxport-pmcs/content\n[dk-want] vs %016x queued\n"
+                    "[dk-want] vs %016x pack\n" % (P[1], self.A[1]))
+        with open(os.path.join(o, "yexp-manifest.txt"), "wb") as f:
+            f.write(yp.manifest_to_text(wsm1([b"VS pmcs "])))
+        with open(os.path.join(self.hw, "yexp.log"), "a") as f:
+            f.write("[yexp] game dir in effect: sdmc:/switch/nxport-yoshi/content\n")
+        return o, P
+
+    def corpus_hashes(self):
+        with open(os.path.join(self.corpus, "sources.wgs1"), "rb") as f:
+            return {h for _, h, _ in yp.wgs1_records(f.read())}
+
+    def test_ingest_game_filter(self):
+        o, P = self.other_title_run()
+        nolog = os.path.join(self.t, "hwlogs", "nolog")  # a run log without the game-dir line: unknown, taken
+        os.makedirs(nolog)
+        Q = src("void main() { q; }")
+        with open(os.path.join(nolog, "yexp-glsl.txt"), "wb") as f:
+            f.write(text_export([Q]))
+        with open(os.path.join(nolog, "yexp.log"), "w") as f:
+            f.write("crashed early\n")
+        self.assertEqual(self.ingest("--game-text", "nxport-yoshi", self.rig, self.hw, o, nolog), 0)
+        hs = self.corpus_hashes()
+        self.assertNotIn(P[1], hs)
+        self.assertIn(Q[1], hs)
+        self.assertTrue({self.A[1], self.B[1], self.C[1]} <= hs)  # the rig folder's log has no game line: taken
+        self.assertNotIn(P[1], yp.load_asked(os.path.join(self.corpus, "asked.tsv")))
+        self.assertFalse(os.path.exists(os.path.join(self.corpus, "manifests")))
+        with open(os.path.join(self.corpus, "ingested.tsv")) as f:
+            self.assertNotIn("pmcs1", f.read())  # skipped files are not marked done (a later run of the right title)
+
+    def test_ingest_without_filter_takes_all(self):
+        o, P = self.other_title_run()
+        self.assertEqual(self.ingest(self.rig, self.hw, o), 0)
+        self.assertIn(P[1], self.corpus_hashes())
+
+    def test_ingest_rig_cache_without_log_taken(self):
+        r2 = os.path.join(self.t, "runs", "r2", "cache")
+        os.makedirs(r2)
+        with open(os.path.join(r2, "shadercache_gl.bin"), "wb") as f:
+            f.write(wgs1([self.D]))
+        self.assertEqual(self.ingest("--game-text", "nxport-yoshi", r2), 0)
+        self.assertIn(self.D[1], self.corpus_hashes())
+
+    def test_purge_other(self):
+        o, P = self.other_title_run()
+        self.assertEqual(self.ingest(self.rig, self.hw, o), 0)  # the old way: Color Splash in the corpus
+        self.assertIn(P[1], self.corpus_hashes())
+        self.assertEqual(len(os.listdir(os.path.join(self.corpus, "manifests"))), 1)
+        asked = yp.load_asked(os.path.join(self.corpus, "asked.tsv"))
+        self.assertIn(P[1], asked)
+        self.assertEqual(self.ingest("--game-text", "nxport-yoshi", "--purge-other", self.rig, self.hw, o), 0)
+        hs = self.corpus_hashes()
+        self.assertNotIn(P[1], hs)
+        self.assertTrue({self.A[1], self.B[1], self.C[1], self.F[1]} <= hs)  # A is in both: kept
+        asked = yp.load_asked(os.path.join(self.corpus, "asked.tsv"))
+        self.assertNotIn(P[1], asked)
+        self.assertIn(self.A[1], asked)
+        self.assertEqual(os.listdir(os.path.join(self.corpus, "manifests")), [])
+        with open(os.path.join(self.corpus, "sources.wgs1"), "rb") as f:
+            d = f.read()
+        end = []
+        yp.wgs1_records(d, end)
+        self.assertEqual(end[0], len(d))  # a whole file
+        self.ingest("--game-text", "nxport-yoshi", "--purge-other", self.rig, self.hw, o)  # again: nothing more
+        self.assertEqual(self.corpus_hashes(), hs)
+
+    def test_purge_keeps_shared_manifest_and_backs_up(self):
+        o, P = self.other_title_run()
+        shutil.copyfile(os.path.join(o, "yexp-manifest.txt"), os.path.join(self.hw, "yexp-manifest.txt"))  # same bytes
+        self.assertEqual(self.ingest(self.rig, self.hw, o), 0)
+        self.assertEqual(self.ingest("--game-text", "nxport-yoshi", "--purge-other", self.rig, self.hw, o), 0)
+        self.assertEqual(len(os.listdir(os.path.join(self.corpus, "manifests"))), 1)  # a Yoshi run has it too
+        bak = os.listdir(os.path.join(self.corpus, "purged"))
+        self.assertEqual(len(bak), 1)
+        with open(os.path.join(self.corpus, "purged", bak[0], "sources.wgs1"), "rb") as f:
+            self.assertIn(P[1], {h for _, h, _ in yp.wgs1_records(f.read())})  # the old corpus kept aside
+
+    def test_purge_needs_game_text(self):
+        with self.assertRaises(SystemExit):
+            self.ingest("--purge-other", self.rig)
 
     def test_ingested_file_not_read_again(self):
         self.ingest(self.hw)

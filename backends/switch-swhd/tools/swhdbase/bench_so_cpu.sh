@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Microbench + differential of the CPU stream-out engines on given program files
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Microbench + differential of the CPU stream-out engines on given program files
 # (game data: keep them outside the repository). Same flags as the Switch build of yexp_so_cpu.cpp (-O3,
 # -ffp-contract=off). Usage: tools/swhdbase/bench_so_cpu.sh PROGRAM.bin...   (BENCH_VERTS, BENCH_REPS; AOT_SRC=the
 # generated kernels file from gen_so_aot.sh adds the compiled-ahead arm)

@@ -14,6 +14,8 @@
 #include "runtime.h"
 #include "yexp_gx2_counts.h"
 
+#include <vector>
+
 using namespace Latte;
 using gx2::set_reg;
 
@@ -47,6 +49,38 @@ uint32 pm4_register_base(uint32 opcode) {
     }
 }
 
+// (yexpgpucut) YEXP_DL_BLOCK=1: the commands are built into a block first and staged as one (gx2::emit_commands),
+// or emitted one by one where that does not apply; the same commands either way, also for a list cut short.
+struct Pm4Out {
+    bool block = gx2::emit_block_enabled();
+    std::vector<uint32>& buf() {
+        static thread_local std::vector<uint32> b;
+        return b;
+    }
+    Pm4Out() {
+        if (block) buf().clear();
+    }
+    void regs(const uint32* cmd, uint32 n) {
+        if (!block) {
+            gx2::emit(gx2::OP_SET_REGS, cmd, n);
+            return;
+        }
+        auto& b = buf();
+        b.push_back(gx2::OP_SET_REGS | (n << 8));
+        b.insert(b.end(), cmd, cmd + n);
+    }
+    ~Pm4Out() {
+        if (!block) return;
+        auto& b = buf();
+        if (b.empty() || gx2::emit_commands(b.data(), uint32(b.size()))) return;
+        for (size_t i = 0; i < b.size();) {
+            const uint32 n = b[i] >> 8;
+            gx2::emit(gx2::Op(b[i] & 0xFF), b.data() + i + 1, n);
+            i += 1 + n;
+        }
+    }
+};
+
 // The list's register packets become OP_SET_REGS commands through emit(): into the display list being recorded,
 // or onto the command stream, as values (the list's words now, as GX2 copies a list into the command buffer). Only
 // register state is understood: Yoshi's NW4F lists bind shaders (SQ_PGM_*, semantics, exports). Other packets are
@@ -55,6 +89,7 @@ void pm4_translate(uint32 list, uint32 size) {
     yexp_count(g_yexp_gx2_pm4_lists);
     const uint32 words = size / 4;
     uint32 cmd[1 + 256];
+    Pm4Out out;  // (yexpgpucut) emits at the return
     uint32 i = 0;
     while (i < words) {
         const uint32 hdr = ld32(list + 4 * i);
@@ -94,7 +129,7 @@ void pm4_translate(uint32 list, uint32 size) {
                 if (reg + n > gx2::kNumRegs) break;
                 cmd[0] = reg;
                 for (uint32 k = 0; k < n; k++) cmd[1 + k] = ld32(list + 4 * (at + k));
-                gx2::emit(gx2::OP_SET_REGS, cmd, n + 1);
+                out.regs(cmd, n + 1);
                 yexp_count(g_yexp_gx2_pm4_regs, n);
                 left -= n;
                 at += n;
@@ -136,6 +171,9 @@ HLE(gx2, GX2CopyDisplayList) {
     yexp_count(g_yexp_gx2_dl_copies);
     const uint32* w = (const uint32*)mem::ptr(list);
     const uint32 count = size / 4;
+    // (yexpgpucut) YEXP_DL_BLOCK=1: a list of whole commands staged in one copy (checked first: anything else goes the
+    // command-by-command way below, which stops at a corrupt command as before)
+    if (gx2::emit_commands(w, count)) return;
     for (uint32 i = 0; i < count;) {
         const uint32 op = w[i] & 0xFF, n = w[i] >> 8;
         if (op >= gx2::OP_COUNT || i + 1 + n > count) {

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/steady) licence TBD by USER. Host unit test of runtime/src/platform/yexp_core3.h (YEXP_CORE3).
+// SPDX-License-Identifier: MPL-2.0
+// (base/steady) MPL-2.0. Host unit test of runtime/src/platform/yexp_core3.h (YEXP_CORE3).
 // Run: tools/swhdbase/test_core3.sh
 #include <cstdio>
 

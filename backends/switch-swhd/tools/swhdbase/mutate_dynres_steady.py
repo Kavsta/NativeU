@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/steady) licence TBD by USER. Mutation check of the YEXP_DYNRES_STEADY tests: each mutation breaks one rule
+# SPDX-License-Identifier: MPL-2.0
+# (base/steady) MPL-2.0. Mutation check of the YEXP_DYNRES_STEADY tests: each mutation breaks one rule
 # of runtime/src/gfx/deko/dynres_steady.h in a temporary copy (the source tree is never touched);
 # tools/swhdbase/test_dynres_steady.cpp must fail for every one. Usage: tools/swhdbase/mutate_dynres_steady.py
 import os, shutil, subprocess, sys, tempfile

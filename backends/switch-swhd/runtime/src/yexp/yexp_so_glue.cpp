@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 //
 // The GX2 front end's side of the CPU stream-out (yexp_so_cpu.h): on the render thread, a draw with VGT_STRMOUT_EN
 // set is run by the interpreter instead of being dropped, when YEXP_SO_CPU=1 (2: also log each new kernel and each

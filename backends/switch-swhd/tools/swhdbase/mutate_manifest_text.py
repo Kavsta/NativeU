@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Mutation check of the manifest text form: each mutation breaks one rule of
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Mutation check of the manifest text form: each mutation breaks one rule of
 # runtime/src/yexp/yexp_manifest_text.h or of yexp_pack.py's manifest_from_text / manifest_to_text in a temporary
 # copy (the tree is never touched); tools/swhdbase/test_manifest_text.sh (C++ test + cross-check) or
 # test_yexp_pack.py must then fail. Usage: tools/swhdbase/mutate_manifest_text.py

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base, licence TBD by USER) YEXP_HUD_LOAD=1: lines under the FPS counter with the load of each CPU core, the
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base, MPL-2.0) YEXP_HUD_LOAD=1: lines under the FPS counter with the load of each CPU core, the
 // main / render / guest threads' busy time per frame, and the GPU's time per frame and clock. Default off; drawn only
 // with the counter itself on (WWHD_FPS, on by default in this fork). Here the
 // arithmetic and the text, free of libnx and deko3d (host test tools/swhdbase/test_hudload.cpp); the console side is

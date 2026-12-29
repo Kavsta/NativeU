@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: MPL-2.0
+# For policy on-detected rows: the titles whose detector fired (counter run or import scan).
+# title	word	evidence

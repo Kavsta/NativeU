@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p8) licence TBD by USER. Host unit tests of runtime/src/yexp/yexp_so_memo.h (the stream-out kernel memo, p7 rule
+// SPDX-License-Identifier: MPL-2.0
+// (base/p8) MPL-2.0. Host unit tests of runtime/src/yexp/yexp_so_memo.h (the stream-out kernel memo, p7 rule
 // and YEXP_SO_MEMO_INVAL's rule), synthetic programs in fake guest memory.
 #include "yexp/yexp_so_memo.h"
 

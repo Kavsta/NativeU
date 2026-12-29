@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/p8) licence TBD by USER. Host tests of runtime/src/gfx/deko/trans_seed.h (YEXP_DK_TRANS_SEED), synthetic files.
+# SPDX-License-Identifier: MPL-2.0
+# (base/p8) MPL-2.0. Host tests of runtime/src/gfx/deko/trans_seed.h (YEXP_DK_TRANS_SEED), synthetic files.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

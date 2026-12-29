@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 // Stream-out on the CPU (yexp_so_cpu.h). Built with -ffp-contract=off (CMakeLists.txt): one rounding per operation,
 // so the host tests and the Switch give the same bits.
 #include "yexp_so_cpu.h"

@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (pmcs-hwfix, licence TBD by USER) host unit test of yexp/yexp_guest_io.h (bounced guest file I/O) and
+// SPDX-License-Identifier: MPL-2.0
+// (pmcs-hwfix, MPL-2.0) host unit test of yexp/yexp_guest_io.h (bounced guest file I/O) and
 // yexp/yexp_guest_guard.h (backed-range check of the GPU uploads). Synthetic data only, no game content.
 //   c++ -std=c++20 -O2 -I runtime/src runtime/tools/yexp_guest_io_test.cpp -o /tmp/yexp_guest_io_test && /tmp/yexp_guest_io_test
 #include <chrono>

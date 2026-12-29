@@ -35,35 +35,28 @@ if(NOT YEXP_DEBUG_INFO)
   add_compile_options(-g0)
 endif()
 
-# (yoshi-exp) which game: yoshi (Yoshi's Woolly World, pj023.rpx), pmcs (Paper Mario: Color Splash, CNFP01 main.rpx)
-# or blacklist. yoshi / pmcs use the yexp main and no Blacklist hooks; runtime/src/yexp/title_<title>/*.cpp hold what
-# belongs to one game only (pmcs-exp)
-set(YEXP_TITLE yoshi CACHE STRING "yoshi, pmcs or blacklist (tools/recomp/recomp.py --title)")
-if(YEXP_TITLE STREQUAL "yoshi")
-  set(YEXP_RPX "pj023.rpx")
-  set(YEXP_DEFAULT_GAME_DIR "sdmc:/switch/nxport-yoshi/content")
-  set(YEXP_DEFAULT_HOME "sdmc:/switch/yexp")
-  set(YEXP_NACP_NAME "yoshi-exp (research)")
-elseif(YEXP_TITLE STREQUAL "pmcs")
-  # (swhd-base shared1) title hooks this title implements (yexp/title_hooks.h, yexp/audio_meter.h)
-  add_compile_definitions(YEXP_TITLE_THREAD_PROBES=1 YEXP_TITLE_AUDIO_METER=1)
-  set(YEXP_RPX "main.rpx")
-  set(YEXP_DEFAULT_GAME_DIR "sdmc:/switch/nxport-pmcs/content")
-  set(YEXP_DEFAULT_HOME "sdmc:/switch/pmcsx")
-  set(YEXP_NACP_NAME "pmcs-exp (research)")
-elseif(NOT YEXP_TITLE STREQUAL "blacklist")
-  message(FATAL_ERROR "YEXP_TITLE=${YEXP_TITLE}: yoshi, pmcs or blacklist")
-endif()
+# (yoshi-exp) which game: a title profile titles/<title>/ (title.toml: names, folders, features; src/: what belongs to
+# one game only), or blacklist. A title uses the yexp main and no Blacklist hooks. tools/recomp/titles.py turns the
+# profile into title.cmake (the recompiler and tools/swhdbase/build.sh read the same file)
+set(YEXP_TITLE yoshi CACHE STRING "a folder of titles/, or blacklist (tools/recomp/recomp.py --title)")
 if(NOT YEXP_TITLE STREQUAL "blacklist")
-  string(TOUPPER "${YEXP_TITLE}" _yexp_title_uc)
-  add_compile_definitions(YEXP_TITLE_${_yexp_title_uc}=1 YEXP_RPX="${YEXP_RPX}"
-                          YEXP_DEFAULT_GAME_DIR="${YEXP_DEFAULT_GAME_DIR}")
+  find_package(Python3 3.11 REQUIRED COMPONENTS Interpreter)
+  set(_title_cmake ${CMAKE_BINARY_DIR}/title.cmake)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/recomp/titles.py cmake ${YEXP_TITLE} ${_title_cmake}
+                  RESULT_VARIABLE _title_rc)
+  if(NOT _title_rc EQUAL 0)
+    message(FATAL_ERROR "YEXP_TITLE=${YEXP_TITLE}: titles/${YEXP_TITLE}/title.toml is missing or bad (above)")
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/titles/${YEXP_TITLE}/title.toml
+               ${CMAKE_SOURCE_DIR}/tools/recomp/titles.py)
+  include(${_title_cmake})
+  add_compile_definitions(${YEXP_TITLE_DEFINES} YEXP_RPX="${YEXP_RPX}" YEXP_DEFAULT_GAME_DIR="${YEXP_DEFAULT_GAME_DIR}")
 endif()
 
 # ---- the game's code, recompiled by tools/recomp/recomp.py (stays on your machine)
 set(GEN_DIR ${CMAKE_SOURCE_DIR}/build/gen CACHE PATH "recompiler output")
 # (yoshi-exp) GAMECODE_LIB: a libgamecode.a already compiled from GEN_DIR with the same toolchain and flags (shared
-# by several build trees); the generated code is then not compiled again
+# by several build trees: ~/fast/swhd-yoshi/BUILD.md); the generated code is then not compiled again
 set(GAMECODE_LIB "" CACHE FILEPATH "prebuilt libgamecode.a of GEN_DIR (optional)")
 if(GAMECODE_LIB)
   if(NOT EXISTS "${GAMECODE_LIB}" OR NOT EXISTS "${GEN_DIR}/funcs.h")
@@ -102,11 +95,13 @@ set(RUNTIME_SOURCES
   ${R}/game_clock.cpp ${R}/native_quiescence.cpp ${R}/crash_memory.cpp ${R}/fixed_seed.cpp ${R}/main_profile.cpp
   ${R}/write_watch.cpp ${R}/scbl/stubs.cpp ${R}/scbl/stubs_vulkan.cpp ${R}/platform/wayland_startup.cpp ${R}/scbl/write_trace.cpp ${R}/scbl/heap_check.cpp ${R}/scbl/audio_native.cpp ${R}/scbl/graphics_options.cpp ${R}/scbl/havok_native.cpp ${R}/scbl/havok_rays.cpp ${R}/scbl/cheats.cpp ${R}/scbl/gc.cpp ${R}/scbl/ab_test.cpp ${R}/scbl/pad_ui.cpp ${R}/scbl/locked_cache.cpp ${R}/scbl/anim_threads.cpp ${R}/scbl/visibility_hooks.cpp ${R}/scbl/settings_menu.cpp ${R}/scbl/sound_trace.cpp ${R}/hle/scbl_coreinit.cpp ${R}/hle/scbl_offline.cpp
   ${R}/render_prof.cpp ${R}/perf_metrics.cpp)
-# (yoshi-exp) the Yoshi experiment's own sources: runtime/src/yexp/*.cpp and runtime/src/hle/yexp_*.cpp (new files go there)
-file(GLOB YEXP_SOURCES CONFIGURE_DEPENDS ${R}/yexp/*.cpp ${R}/hle/yexp_*.cpp ${R}/yexp/title_${YEXP_TITLE}/*.cpp)
+# (yoshi-exp) the Yoshi experiment's own sources: runtime/src/yexp/*.cpp and runtime/src/hle/yexp_*.cpp (agents add files there)
+file(GLOB YEXP_SOURCES CONFIGURE_DEPENDS ${R}/yexp/*.cpp ${R}/hle/yexp_*.cpp ${CMAKE_SOURCE_DIR}/titles/${YEXP_TITLE}/src/*.cpp)
 list(APPEND RUNTIME_SOURCES ${YEXP_SOURCES})
-# (swhd-base shared1) the Color Splash frame/stall recorder (title_pmcs/lab_frames.cpp) links only into the pmcs build:
-# shared code sees inline no-ops elsewhere (lab_frames.h, labframes::kOn)
+# (swhd-base titles) the H264DEC imports (hle/h264dec.cpp) only for a title with features.codecs
+if(YEXP_TITLE_CODECS)
+  list(APPEND RUNTIME_SOURCES ${R}/hle/h264dec.cpp)
+endif()
 if(NOT YEXP_TITLE STREQUAL "blacklist")
   # Blacklist's main and its hooks (tools/recomp/hooks.txt) are not Yoshi's: yexp/yexp_main.cpp, yexp/yexp_stubs_a.cpp
   list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/(scbl_main|scbl/(heap_check|audio_native|graphics_options|havok_native|havok_rays|cheats|gc|pad_ui|locked_cache|anim_threads|visibility_hooks|settings_menu|sound_trace))\\.cpp$")
@@ -156,9 +151,10 @@ if(EXISTS "${YEXP_SO_AOT_SRC}")
 endif()
 # (rounds as the game's code does: a fused multiply-add would take other branches, tools/scbl/check_havok_rays.py)
 set_source_files_properties(${R}/scbl/havok_rays.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-if(DEFINED YEXP_RELEASE)
+if(YEXP_RELEASE)
   message(FATAL_ERROR "YEXP_RELEASE is not an option: player builds are YEXP_DEV_TOOLS=OFF (the default)")
 endif()
+unset(YEXP_RELEASE CACHE)  # (shared2) a build folder configured with base/generic's old OFF option keeps working
 if(YEXP_DEV_TOOLS)
   add_compile_definitions(YEXP_DEV_TOOLS=1)
   list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/yexp/yexp_dev_stubs\\.cpp$")
@@ -168,7 +164,7 @@ else()
   # defined here, never a separate option
   add_compile_definitions(YEXP_DEV_TOOLS=0 YEXP_RELEASE=1)
   if(SCBL_SWITCH)
-    set(_yexp_dev_units "/yexp/yexp_(prof|export)_switch\\.cpp$|/yexp/title_yoshi/yexp_[jt]probe_switch\\.cpp$|/yexp/yexp_route\\.cpp$|/yexp/yexp_so_diag\\.cpp$|/yexp/title_pmcs/lab_frames\\.cpp$|/platform/thread_sampler_switch\\.cpp$")
+    set(_yexp_dev_units "/yexp/yexp_(prof|export)_switch\\.cpp$|/titles/[^/]+/src/yexp_[jt]probe_switch\\.cpp$|/yexp/yexp_route\\.cpp$|/yexp/yexp_so_diag\\.cpp$|/titles/[^/]+/src/lab_frames\\.cpp$|/platform/thread_sampler_switch\\.cpp$")
     list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "${_yexp_dev_units}")
     list(FILTER GX2_SOURCES EXCLUDE REGEX "${_yexp_dev_units}")
   endif()
@@ -178,7 +174,7 @@ target_include_directories(scbl PRIVATE runtime/include ${R} ${R}/gx2 runtime/th
 target_compile_options(scbl PRIVATE -fno-strict-aliasing -w)
 target_link_libraries(scbl PRIVATE gamecode cemu_latte ZLIB::ZLIB Threads::Threads)
 # (pmcs-exp) zstd for the .wua reader (hle/yexp_wua.cpp): YEXP_ZSTD_DIR = a folder with include/zstd.h and lib/libzstd.a
-# built for this target (Switch: a devkitA64 build of zstd; host: e.g. the Homebrew prefix). Without it .wua archives are refused.
+# built for this target (b1: Switch ~/fast/nx/perf/zstd-nx, host /opt/homebrew). Without it .wua archives are refused.
 set(YEXP_ZSTD_DIR "" CACHE PATH "zstd (include/, lib/libzstd.a) for the .wua reader (optional)")
 if(YEXP_ZSTD_DIR)
   set_source_files_properties(${R}/hle/yexp_wua.cpp PROPERTIES COMPILE_DEFINITIONS YEXP_HAVE_ZSTD=1
@@ -218,12 +214,12 @@ elseif(NOT SCBL_RENDERER STREQUAL "null")
     COMPILE_DEFINITIONS "WWHD_PIPELINE_RUNTIME_ID=\"${SCBL_PIPELINE_RUNTIME_ID}\"")
 endif()
 
-# Independent local PMCS experiment. Only the movie adapter sees FFmpeg headers.
-if(SCBL_SWITCH AND YEXP_TITLE STREQUAL "pmcs")
+# A title with features.codecs (H.264 movies). Only the decoder (hle/h264dec.cpp) sees FFmpeg headers.
+if(SCBL_SWITCH AND YEXP_TITLE_CODECS)
   set(PMCS_CODECS "${CMAKE_CURRENT_SOURCE_DIR}/../codec" CACHE PATH "Local Switch FFmpeg")
-  set_property(SOURCE ${R}/yexp/title_pmcs/pmcs_h264.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
+  set_property(SOURCE ${R}/hle/h264dec.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${PMCS_CODECS}/include")
   # (swhd-base) avcodec + avutil are required (H.264 software decoder); swresample and dav1d are linked when the
-  # codec prefix has them (devkitPro switch-ffmpeg does, a minimal H.264-only build does not)
+  # codec prefix has them (devkitPro switch-ffmpeg does, the minimal H.264-only build on b1 does not)
   foreach(lib avcodec avutil)
     if(NOT EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
       message(FATAL_ERROR "PMCS_CODECS=${PMCS_CODECS}: lib/lib${lib}.a missing (Switch FFmpeg with the H.264 decoder)")
@@ -232,7 +228,7 @@ if(SCBL_SWITCH AND YEXP_TITLE STREQUAL "pmcs")
   foreach(lib avcodec swresample avutil dav1d)
     if(EXISTS "${PMCS_CODECS}/lib/lib${lib}.a")
       target_link_libraries(scbl PRIVATE "${PMCS_CODECS}/lib/lib${lib}.a")
-      message(STATUS "pmcs movie: linking lib${lib}.a from ${PMCS_CODECS}")
+      message(STATUS "${YEXP_TITLE} movie: linking lib${lib}.a from ${PMCS_CODECS}")
     endif()
   endforeach()
   target_link_libraries(scbl PRIVATE ZLIB::ZLIB)

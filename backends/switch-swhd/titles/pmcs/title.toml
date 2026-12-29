@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: MPL-2.0
+# Paper Mario: Color Splash (CNFP01, title version 0). Keys: see titles/yoshi/title.toml and tools/recomp/titles.py.
+name = "pmcs"
+recomp_name = "CNFP01"
+title_id = "000500001F600B00"
+rpx = "main.rpx"
+rpx_sha256 = "6c6369eaf984994ac64cde79b4244a4622bab5dc153e0e07a4fe5f5d60d7f7b2"
+nacp_name = "pmcs-exp (research)"
+game_dir = "sdmc:/switch/nxport-pmcs/content"
+home = "sdmc:/switch/pmcsx"
+words = "pmcs"
+
+[features]
+codecs = true
+nativelib = true
+frame_mode = false
+thread_probes = true               # src/pmcs_title_hooks.cpp: movie QoS, stall records
+audio_meter = true                 # [sound] / [health] lines (src/lab_frames.cpp)
+lab_recorder = true                # src/lab_frames.cpp
+
+[build]
+dir = "swhd-pmcs"
+package_prefix = "pmcs"
+remote_home = "sdmc:/switch/nxremote/pmcs"
+strict_mul = "off"
+gen = "gen"
+# the generated units the title's hook scripts edit (hash-checked, on a copy <gen>-hooked of the generated code)
+gen_hooks = ["tools/swhdbase/pmcs_movie_hooks.py:code_009.c", "tools/swhdbase/pmcs_lz_hooks.py:code_028.c",
+             "tools/swhdbase/pmcs_movie_drain.py:code_036.c"]
+cmake = ["-DYEXP_SWITCH_HIDDEN=ON", "-DYEXP_BASE_REG=ON"]
+so_aot = false
+zstd = true                        # the .wua reader: SWHD_ZSTD_DIR on the build host

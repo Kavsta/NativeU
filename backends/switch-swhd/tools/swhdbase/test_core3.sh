@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (base/steady) licence TBD by USER. Host unit tests of YEXP_CORE3's rule (runtime/src/platform/yexp_core3.h), plus
+# SPDX-License-Identifier: MPL-2.0
+# (base/steady) MPL-2.0. Host unit tests of YEXP_CORE3's rule (runtime/src/platform/yexp_core3.h), plus
 # its mutation check when called with --mutate.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

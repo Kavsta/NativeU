@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Host microbench + differential of the CPU stream-out engines (yexp_so_cpu.h):
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Host microbench + differential of the CPU stream-out engines (yexp_so_cpu.h):
 // runs each Latte vertex program given on the command line (raw little-endian program words, e.g. dumped from a
 // shader cache: those files are game data and stay local, never in this repository) with synthetic inputs through
 // kReference and kFast (and kFast with the compiled-ahead kernel when the build links a generated table: bench_so_cpu.sh

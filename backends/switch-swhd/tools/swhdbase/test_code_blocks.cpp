@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base port, licence TBD by USER) ported from NativeU nu/nx-a57 platform/switch/tests/nx_code_blocks_test.cpp (ours).
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base port, MPL-2.0) ported from NativeU nu/nx-a57 platform/switch/tests/nx_code_blocks_test.cpp (ours).
 // a57 (2026-12-28): nx/code_blocks.h (NWIIU_NX_CODE_BLOCKS word, plan / address math, fallback reasons, the stub's
 // control flow) and the asm stub's svc sequence in src/nx_code_blocks.cpp. Synthetic data only.
 #include "yexp/yexp_code_blocks.h"

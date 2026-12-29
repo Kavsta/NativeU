@@ -1,6 +1,6 @@
 #!/bin/bash
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Builds and runs the compiled-ahead stream-out kernel generator (gen_so_aot.cpp).
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Builds and runs the compiled-ahead stream-out kernel generator (gen_so_aot.cpp).
 # Usage: tools/swhdbase/gen_so_aot.sh OUT.cpp PROGRAM.bin...   (game data in and out: keep both out of the repository;
 # the build uses local/so_aot/so_aot_kernels.cpp when it exists)
 set -euo pipefail

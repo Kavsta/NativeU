@@ -7,3 +7,19 @@
 02C449F0 g3d_resdic_find_index  # HW q-p8/01: 6.8 % of main in the level-entry frames
 02C44A64 g3d_resdic_find_data   # HW q-p8/01: 20.7 % of main in the level-entry frames, 9.9 % in-level spikes
 020224C8 cxx_string_compare_pos  # HW q-p8/01: 6.7 % of main in the level-entry frames (C++ runtime string compare)
+# (heapidx) the engine heap (yexp_heapidx.h): HW q-p8/01 model-build frame 4629: 02BC0024 30.5 % of main (the free-list
+# walk). Index used only with YEXP_HEAPIDX=1. Helpers listed so a differing build is reported.
+02BBFED0 gf_heap_hdr
+02BBFCA8 gf_heap_unlink
+02BBFBB4 gf_heap_set_hdr
+02BBFED8 gf_heap_adjacent
+02BBFF0C gf_heap_merge_next
+02BBFF90 gf_heap_link_before
+02BBFFCC gf_heap_merge_prev
+02BBFBAC gf_heap_data
+02BBFBD4 gf_heap_push
+02BBFC08 gf_heap_sum_free
+02BC0024 gf_heap_free
+02BBFCF4 gf_heap_alloc
+02BBFC3C gf_heap_init
+02BBFC8C gf_heap_clear

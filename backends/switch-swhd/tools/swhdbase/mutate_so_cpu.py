@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base) licence TBD by USER. Mutation check of the CPU stream-out tests: each mutation below breaks one rule of
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base) MPL-2.0. Mutation check of the CPU stream-out tests: each mutation below breaks one rule of
 # runtime/src/yexp/yexp_so_cpu.cpp (or the file named as a 4th field: the compiled-ahead kernels' runtime header, the
 # output reuse) in a temporary copy (the source tree is never touched); the unit tests must fail for every one. The
 # tests run as test_so_cpu.sh does: once with the empty compiled-ahead table (writing the kernels), once with them, once

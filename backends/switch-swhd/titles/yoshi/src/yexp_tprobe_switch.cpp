@@ -19,7 +19,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
-#include "../../runtime.h"
+#include "runtime.h"
 
 extern "C" void f_028E003C(Cpu* c);
 

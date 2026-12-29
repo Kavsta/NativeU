@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (pmcs-hwfix, licence TBD by USER) the per-thread bounce buffer of yexp_guest_io.h
+// SPDX-License-Identifier: MPL-2.0
+// (pmcs-hwfix, MPL-2.0) the per-thread bounce buffer of yexp_guest_io.h
 #include "yexp_guest_io.h"
 
 #include <atomic>

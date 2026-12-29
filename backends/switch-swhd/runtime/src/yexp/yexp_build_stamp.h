@@ -1,6 +1,6 @@
 #pragma once
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 //
 // The NRO's build stamp: the source state it was built from (git short hash, "+d<8 hex>" when the tree had
 // uncommitted changes), written by tools/swhdbase/build_remote.sh into yexp_build_stamp.inc before the build; "unstamped"

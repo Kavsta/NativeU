@@ -1,8 +1,11 @@
 void pmcs_lz_report();
 void pmcs_asset_report();
-#include "lab_frames.h"
-#include "../yexp_home.h"
-#include "../../runtime.h"
+#include "yexp/lab_frames.h"
+// (shared2) the recorder exists only where lab_frames.h declares it (features.lab_recorder AND YEXP_DEV_TOOLS); else the
+// header's inline no-ops stand in and this file is empty on every platform
+#if defined(YEXP_TITLE_LAB_RECORDER) && YEXP_TITLE_LAB_RECORDER && YEXP_DEV_TOOLS
+#include "yexp/yexp_home.h"
+#include "runtime.h"
 namespace labframes {
 // One producer, no per-frame I/O. The exit thread reads a published prefix only.
 struct Rec {uint64_t ns,swap,draws,gpuN; uint32_t frames; float scale,busy; bool picture;
@@ -63,8 +66,8 @@ void finish() {
     if(fclose(file))LOG("[lab] frame log close failed");
 }
 }
-#include "../../audio_out.h"
-#include "../yexp_guest_guard.h"
+#include "audio_out.h"
+#include "yexp/yexp_guest_guard.h"
 #ifdef __SWITCH__
 #include <switch.h>
 #endif
@@ -105,3 +108,4 @@ void health() {
         (unsigned long long)yexp::guest_guard::refused(),cpu,gpu,memclock);
 }
 }
+#endif  // the recorder

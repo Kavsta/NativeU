@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base drawcpu) licence TBD by USER.
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base drawcpu) MPL-2.0.
 //
 // Cross-frame copies of guest data in GPU memory (YEXP_IDX_PERSIST, YEXP_VTX_PERSIST; glue in gfx/deko/drawcpu.cpp).
 //

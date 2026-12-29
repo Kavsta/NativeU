@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (base/p7) licence TBD by USER. Host test of the yexp stats hitch line (runtime/src/yexp/yexp_stats.cpp, YEXP_STATS +
+// SPDX-License-Identifier: MPL-2.0
+// (base/p7) MPL-2.0. Host test of the yexp stats hitch line (runtime/src/yexp/yexp_stats.cpp, YEXP_STATS +
 // YEXP_HITCH_LINE_MS): a frame over the limit gets one '[yexp] hitch' line with that frame's own waits, render ops and
 // moved counters; frames under it none; the per-session cap; off with YEXP_HITCH_LINE_MS=0. Synthetic: the clock is
 // steady_clock here (frames are slept), thread CPU reads return 0 on macOS (printed as -1).

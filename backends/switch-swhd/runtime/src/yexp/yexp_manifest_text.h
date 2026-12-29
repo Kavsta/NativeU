@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. The console's shader manifest (gfx/deko/shader_manifest.cpp, WSM1) as a text file,
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. The console's shader manifest (gfx/deko/shader_manifest.cpp, WSM1) as a text file,
 // so a remote run can fetch it (the agent serves text files of a run folder, not .bin):
 //     //@@ yexp-manifest 1
 //     //@@ bytes <N> records <R> sha256 <64 hex of the N bytes>

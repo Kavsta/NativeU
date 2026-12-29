@@ -91,21 +91,43 @@ struct ShaderCode {
 namespace {
 // (this fork) WWHD_DK_SHADER_CACHE_DIR=<folder> (settings.ini [dev]): the four cache files below live there instead
 // of in the working directory, e.g. an empty folder to see a new player's first start without touching the caches
+// (base/transstd) the cache dir and the translation records' seed (trans_seed.h plan): a package's records beside its
+// pack load without a word (YEXP_DK_TRANS_AUTO=0 off), into <home>/dk-<stamp>-<records size> unless
+// WWHD_DK_SHADER_CACHE_DIR names a dir; YEXP_DK_TRANS_SEED names another seed. Decided once, at static init.
+long long file_size_of(const char* path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (long long)st.st_size : -1;
+}
+const dkseed::Plan& cache_plan() {
+    static const dkseed::Plan plan = dkseed::plan(getenv("WWHD_DK_SHADER_CACHE_DIR"), getenv("YEXP_DK_TRANS_SEED"),
+                                                  getenv("YEXP_DKSH_PACK"), getenv("YEXP_DK_TRANS_AUTO"),
+#ifdef YEXP_HOME
+                                                  YEXP_HOME,
+#else
+                                                  nullptr,
+#endif
+                                                  yexp_build_stamp(), file_size_of);
+    return plan;
+}
 const char* cache_path(const char* name) {
     static const std::string dir = [] {
-        const char* e = getenv("WWHD_DK_SHADER_CACHE_DIR");
-        if (!e || !*e) return std::string();
-        mkdir(e, 0777);
-        return std::string(e) + "/";
+        const std::string& d = cache_plan().dir;
+        if (d.empty()) return std::string();
+        if (cache_plan().derivedDir) dkseed::make_dirs(d);  // (home may not exist yet at static init)
+        else mkdir(d.c_str(), 0777);
+        return d + "/";
     }();
     return dir.empty() ? name : strdup((dir + name).c_str());
 }
 // (base/p8) YEXP_DK_TRANS_SEED=<file>: a new cache dir starts from another dir's translation records (same decompiler:
 // the file's version header decides at load, a record whose DKSH is missing falls back to the decompiler). Copied on
-// the card only when the dir has no translations file yet; logged at the cache load.
+// the card only when the dir has no translations file yet; logged at the cache load. (base/transstd) also the records
+// beside the pack, without the word (cache_plan).
 std::string g_transSeedNote;
 const char* seeded_trans_path(const char* path) {
-    dkseed::seed_copy(getenv("YEXP_DK_TRANS_SEED"), path, &g_transSeedNote);
+    const dkseed::Plan& p = cache_plan();
+    dkseed::seed_copy(p.seed.empty() ? nullptr : p.seed.c_str(), path, &g_transSeedNote);
+    if (!p.note.empty()) g_transSeedNote = p.note + (g_transSeedNote.empty() ? "" : "; ") + g_transSeedNote;
     return path;
 }
 const char* const kGlCachePath = cache_path("shadercache_gl.bin");  // sdmc:/switch/wwhd (the working directory)
@@ -1756,7 +1778,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
         LOG("[dk] %s: %zu translation records (version %u%s); variants seen before skip the decompiler "
             "(WWHD_DK_TRANSLATION_CACHE=0 off)", kTransPath, storedTrans.size(), kTransVersion,
             good ? "" : ", started again");
-        if (!g_transSeedNote.empty()) LOG("[dk] translation records: YEXP_DK_TRANS_SEED %s", g_transSeedNote.c_str());
+        if (!g_transSeedNote.empty()) LOG("[dk] translation records seed: %s", g_transSeedNote.c_str());
     } else
         LOG("[dk] translation records: off (WWHD_DK_TRANSLATION_CACHE=0)");
 

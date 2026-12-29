@@ -1,8 +1,8 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // (swhd-base dev-tools gate) YEXP_DEV_TOOLS=OFF (the default, player builds): the profiler, hitch sampler, route player,
 // shader export, stream-out diagnosis, Yoshi probes and the Color Splash frame recorder are not compiled (CMakeLists.txt
 // lists them). Their callers link these no-ops instead; their words then do nothing. ON compiles the real units and
-// leaves this file out. tools/swhdbase/test_release_defaults.py checks a default build.
+// leaves this file out. A title's own dev units have their stubs in titles/<t>/src (Yoshi: yexp_probe_stubs.cpp). tools/swhdbase/test_release_defaults.py checks a default build.
 #if !YEXP_DEV_TOOLS && defined(__SWITCH__)
 #include <cstdint>
 #include <cstddef>
@@ -21,11 +21,6 @@ long route_pace_us() { return 0; }
 void route_pace() {}
 void route_file_open(const std::string&) {}
 bool route_pad(pad::State&) { return false; }
-#ifdef YEXP_TITLE_YOSHI
-void jprobe_on_swap() {}
-void tprobe_on_swap() {}
-void tprobe_file_open(const std::string&) {}
-#endif
 }  // namespace yexp
 
 namespace thread_sampler {

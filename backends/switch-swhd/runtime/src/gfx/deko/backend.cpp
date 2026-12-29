@@ -2,7 +2,7 @@
 // Every GX2 swap presents the game's TV picture (present_source, dk_surfaces.h) with the picture adjustments,
 // the FPS counter and the settings overlay (hold Minus); black until the game has copied a picture to the TV
 // scan buffer. Also here: submits, the statistics, hitch log and trace.
-#include "yexp/title_pmcs/lab_frames.h"
+#include "yexp/lab_frames.h"
 #include "yexp/yexp_stats.h"
 #include "yexp/yexp_loadscreen.h"  // (swhd-base) YEXP_LOADSCREEN
 #include "yexp/yexp_hudload.h"  // (swhd-base) YEXP_HUD_LOAD
@@ -21,6 +21,7 @@ extern "C" char* fake_heap_end;  // libnx: the end of the heap malloc grows into
 #include "dk_sync.h"
 #include "frame_pacing.h"  // (this fork, #23) vblank statistics and pacing modes
 #include "gpu_census.h"  // (yoshi-exp-gpu) YEXP_GPU_CENSUS, YEXP_DYNRES_60
+#include "gpucut.h"  // (yexpgpucut) YEXP_CENSUS_SPLIT, YEXP_PRESENT_TRIM, YEXP_COPY_DEAD
 #include "dynres_steady.h"  // (base/steady) YEXP_DYNRES_STEADY, YEXP_DYNRES_SAMPLE, YEXP_DYNRES_FRAME_MS
 #ifdef YEXP_HOME
 namespace yexp { std::string run_file(const std::string& name); }  // (swhd-base) yexp_home.h: YEXP_LOADSCREEN_PROOF
@@ -651,16 +652,9 @@ bool unorm_picture(const Surface& s) {
 bool draw_picture(const PresentSource& src, bool capture, bool corner = false) {
     if (!g_presentOk || !src.surface || !src.width || !src.height) return false;
     commit_descriptors();  // present_source wrote the picture's view into kPresentImageId
-    const float a = float(src.width) / float(src.height);
-    const int areaW = corner ? int(g_winW) / 3 : int(g_winW), areaH = int(g_winH);
-    int w = areaW, h = int(float(areaW) / a);
-    if (h > areaH) {
-        h = areaH;
-        w = int(float(areaH) * a);
-    }
-    const int margin = corner ? int(g_winH) / 40 : 0;
-    const int x = corner ? int(g_winW) - w - margin : (int(g_winW) - w) / 2;
-    const int y = corner ? int(g_winH) - h - margin : (int(g_winH) - h) / 2;
+    // (yexpgpucut) the place as before, computed by gpucut::picture_rect (present() asks it too: YEXP_PRESENT_TRIM)
+    const gpucut::Rect place = gpucut::picture_rect(src.width, src.height, g_winW, g_winH, corner);
+    const int x = place.x, y = place.y, w = place.w, h = place.h;
     const bool pad = src.imageId == kGamepadImageId;
     g_padRect[0] = x, g_padRect[1] = y, g_padRect[3] = h;
     g_padRect[2] = pad ? w : 0;
@@ -1208,6 +1202,7 @@ struct GpuPasses {
     uint64_t sampledFrame = 0;  // the frame being sampled, and its internal resolution (printed one period later)
     float sampledScale = 1.0f;
     std::string lastLabel = "frame start";  // the pass the next list continues
+    std::string resumeLabel;                // (yexpgpucut) YEXP_CENSUS_SPLIT: the pass a Full barrier interrupted
     // the GPU idle at a sampled frame's start, against the CPU time from the frame's start to the first pass
     // being recorded: equal when the GPU waits for the game to send the frame (not for its own work)
     double idleSumMs = 0, queueSumMs = 0;
@@ -1615,6 +1610,8 @@ void frame_stats() {
     }
     if (std::string passes = gpuPasses.report(); !passes.empty()) STATLOG("[dk] GPU passes: %s", passes.c_str());
     if (std::string sync = sync_report(frames); !sync.empty()) STATLOG("[dk] GPU sync %s", sync.c_str());
+    if (std::string cd = sync_copy_report(frames); !cd.empty()) LOG("%s", cd.c_str());  // (yexpgpucut) YEXP_COPY_DEAD
+    if (std::string tr = sync_trim_report(frames); !tr.empty()) LOG("%s", tr.c_str());  // (yexpgpucut) YEXP_PRESENT_TRIM
     {  // (issue #145) the vertex copies on the copy thread
         const AsyncCopyStats a = async_copy_stats_take();
         if (a.jobs)
@@ -1684,14 +1681,17 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, in
         }();
         static constexpr ShaderId filters[] = {kDetailFs, kPhaseFs, kDiagonalFs, kSoftlimitFs};
         int mode = choice;
-        if (choice == 4) {
-            const uint64_t port = labframes::port.load(), now = labframes::swap.load();
-            const uint64_t elapsed = port && now > port ? now - port : 0;
-            constexpr int order[] = {0,1,2,3,3,2,1,0};
-            mode = elapsed < 440 ? 0 : order[((elapsed - 440) / 90) % 8];
+        if (choice == 4) {  // "compare" walks the filters by the lab recorder's port mark; without a recorder: filter 0
+            mode = 0;
+            if constexpr (labframes::kOn) {
+                const uint64_t port = labframes::port.load(), now = labframes::swap.load();
+                const uint64_t elapsed = port && now > port ? now - port : 0;
+                constexpr int order[] = {0,1,2,3,3,2,1,0};
+                mode = elapsed < 440 ? 0 : order[((elapsed - 440) / 90) % 8];
+            }
         }
         filter = filters[mode];
-        labframes::filterId = mode;
+        if constexpr (labframes::kOn) labframes::filterId = mode;
     }
     if (!g_presentOk || !g_shaderOk[filter] || !src.valid || !dst.valid) return false;
     constexpr uint32_t kUboSize = 256;
@@ -1745,6 +1745,14 @@ bool fxaa_pass(const SurfaceImage& src, const SurfaceImage& dst, bool linear, in
 bool gpu_sampling_active() { return g_gpuPassSampling; }
 void gpu_pass_mark(const char* kind, const Surface* color, const Surface* depth) {
     if (g_gpuPassSampling) gpuPasses.mark(kind, color, depth);
+}
+void gpu_pass_barrier_begin(const char* waitLabel) {
+    if (!g_gpuPassSampling) return;
+    gpuPasses.resumeLabel = gpuPasses.lastLabel;
+    gpuPasses.mark(waitLabel, nullptr, nullptr);
+}
+void gpu_pass_barrier_end() {
+    if (g_gpuPassSampling) gpuPasses.mark(gpucut::after_label(true, gpuPasses.resumeLabel.c_str()), nullptr, nullptr);
 }
 
 // The frame's commands start here (dk.h): at the first GX2 command that records after a present, or at the
@@ -1934,18 +1942,48 @@ void present() {
     sync_present();
     gpu_pass_mark("window clear", nullptr, nullptr);
     const PresentSource src = present_source();
+    // (yexpgpucut) YEXP_PRESENT_TRIM=1: no depth buffer (no draw of this pass tests depth: bind_pass_state(.., false),
+    // the overlay's own state), and no colour clear when the picture shown covers the whole window (the present
+    // shader writes every pixel, alpha 1). With the word the GamePad picture's source is asked before the clear (its
+    // descriptor write is a command of its own, before the draws either way); without it after the clear, as before
+    const bool trim = sync_present_trim();
+    PresentSource pad;
+    if (trim && g_gamepadView.load(std::memory_order_relaxed)) pad = gamepad_source();
+    bool clearLater = false;
     DkImageView color, depth;
     dkImageViewDefaults(&color, &g_swapImages[slot]);
-    dkImageViewDefaults(&depth, &g_depth);
     const DkImageView* colors[] = {&color};
-    dkCmdBufBindRenderTargets(R.cmd, colors, 1, &depth);
+    if (trim) {
+        dkCmdBufBindRenderTargets(R.cmd, colors, 1, nullptr);
+    } else {
+        dkImageViewDefaults(&depth, &g_depth);
+        dkCmdBufBindRenderTargets(R.cmd, colors, 1, &depth);
+    }
     set_view(0, 0, g_winW, g_winH);
-    dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);  // the bars, or no picture yet
-    dkCmdBufClearDepthStencil(R.cmd, true, 1.0f, 0xFF, 0);
+    // (yexpgpucut) the clear left out only while the picture about to be drawn covers the window: before each attempt
+    // (a failed draw_picture records no draw) the clear goes in after all when that picture does not
+    auto covers = [&](const PresentSource& p) {
+        return g_presentOk && p.surface &&
+               gpucut::covers_window(gpucut::picture_rect(p.width, p.height, g_winW, g_winH, false), g_winW, g_winH);
+    };
+    auto clear_unless = [&](const PresentSource* p) {
+        if (!clearLater || (p && covers(*p))) return;
+        dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        clearLater = false;
+        sync_present_clear_unskipped();
+    };
+    if (trim) {
+        clearLater = covers(pad.surface ? pad : src);
+        if (!clearLater) dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);
+        else sync_present_clear_skipped();  // (counted when left out; clear_unless puts it back and uncounts)
+    } else {
+        dkCmdBufClearColorFloat(R.cmd, 0, DkColorMask_RGBA, 0.0f, 0.0f, 0.0f, 1.0f);  // the bars, or no picture yet
+        dkCmdBufClearDepthStencil(R.cmd, true, 1.0f, 0xFF, 0);
+    }
     static int shown = -1;  // the last frame's: 1 the game's picture, 0 black (logged when it changes)
     // the GamePad picture instead of the TV's while switched to it (ZL + ZR + Minus); the TV's while there is none
     static int padShown = -1;
-    const PresentSource pad = g_gamepadView.load(std::memory_order_relaxed) ? gamepad_source() : PresentSource{};
+    if (!trim && g_gamepadView.load(std::memory_order_relaxed)) pad = gamepad_source();
     g_padShown.store(pad.surface != nullptr, std::memory_order_relaxed);
     if (int(pad.surface != nullptr) != padShown) {
         padShown = pad.surface != nullptr;
@@ -1954,9 +1992,10 @@ void present() {
     if (!pad.surface) g_padRect[2] = 0;
     Surface* shownPicture = nullptr;  // (this fork, #67) what the window shows: hashed by a lockstep run
     gpu_pass_mark("window output", nullptr, nullptr);
+    if (pad.surface) clear_unless(&pad);
     if (pad.surface && draw_picture(pad, capture)) {
         shownPicture = pad.surface;
-    } else if (draw_picture(src, capture)) {
+    } else if (clear_unless(&src), draw_picture(src, capture)) {
         shownPicture = src.surface;
         if (shown != 1) LOG("[dk] frame %llu: presenting the game's TV picture", (unsigned long long)frame);
         shown = 1;
@@ -1969,6 +2008,7 @@ void present() {
             LOG("[dk] frame %llu: GamePad picture in the corner %s", (unsigned long long)frame, pip ? "shown" : "not shown");
         }
     } else {
+        clear_unless(nullptr);  // (yexpgpucut) nothing drawn: the clear after all
         // black until the game copies a picture to the TV scan buffer ((swhd-base) the boot picture, YEXP_LOADSCREEN)
         if (shown != 0)
             LOG("[dk] frame %llu: no TV picture to present (%s): black", (unsigned long long)frame,
@@ -1977,6 +2017,7 @@ void present() {
                                : "the picture has no size");
         shown = 0;
     }
+    sync_copy_read(shownPicture);  // (yexpgpucut) YEXP_COPY_DEAD: the window shows it
     loadscreen_present(shownPicture != nullptr, frame);  // (swhd-base) nothing once the game has shown a picture
     // the next frame draws into the buffer again: it gets its own copy only if the game copies it (gfx/gl)
     S.scanSrc = nullptr;

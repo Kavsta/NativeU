@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MPL-2.0
+# Yoshi's Woolly World. One file per title: CMakeLists.txt, tools/recomp/builds.py and tools/swhdbase/build.sh read it
+# (tools/recomp/titles.py checks it; an unknown or missing key is an error).
+name = "yoshi"
+recomp_name = "YOSHI"
+title_id = "0005000010184E00"
+rpx = "pj023.rpx"
+rpx_sha256 = "30a26c9dacbb32e8c3dee0d7c080daf8499cba046e3b719ec127a7e3fc79f0fb"
+nacp_name = "yoshi-exp (research)"
+game_dir = "sdmc:/switch/nxport-yoshi/content"
+home = "sdmc:/switch/yexp"
+words = "yoshi"                    # the table in runtime/src/yexp/yexp_word_defaults.h
+
+[features]
+codecs = false                     # H264DEC (hle/h264dec.cpp) + the Switch FFmpeg prefix
+nativelib = true                   # the shape-matched native rows (tools/recomp/nativelib.py)
+frame_mode = true                  # src/yexp_level30_switch.cpp: the game's 30/60 frame mode
+thread_probes = false              # yexp/title_hooks.h thread hooks
+audio_meter = false                # yexp/audio_meter.h counters
+lab_recorder = false               # yexp/lab_frames.h frame / stall recorder
+
+[switch]
+link_wrap = ["f_02B38D54"]         # the game's requestFrameMode (yexp_level30_switch.cpp)
+
+[build]                            # tools/swhdbase/build.sh
+dir = "swhd-yoshi"                 # the build host's work folder
+package_prefix = "yexp"            # <prefix>-<stamp>.nro and <prefix>-dkshcache.nxpak
+remote_home = "sdmc:/switch/nxremote/yexp"
+strict_mul = "vs"
+gen = "gen"
+so_aot = true                      # the word defaults turn YEXP_SO_AOT on: the kernel file must be seeded
+cmake = ["-DYEXP_SWITCH_HIDDEN=ON", "-DYEXP_BASE_REG=ON"]
+pgo_cmake = ["-DYEXP_HOT_ORDER=pgo", "-DYEXP_HOT_ALIGN=64"]

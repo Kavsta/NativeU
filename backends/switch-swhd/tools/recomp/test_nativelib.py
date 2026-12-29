@@ -207,5 +207,69 @@ class RealRows(unittest.TestCase):
         self.assertEqual(nativelib.shape([1, 2]), (2, zlib.crc32(bytes([0, 0, 0, 1, 0, 0, 0, 2]))))
 
 
+class HeapRows(unittest.TestCase):
+    """(heapidx) the gf_heap_* rows: one family (all on or all off), the walk-free body only with the run-time word,
+    the hot game copies restart themselves after a yield"""
+    FAM = ("gf_heap_free", "gf_heap_alloc", "gf_heap_init", "gf_heap_clear")
+
+    def gen(self, name, addr):
+        r = nativelib.BY_NAME[name]
+        head = "void f_%08X(Cpu* __restrict c) {\n" % addr
+        game = head + "    PPC_ENTER_FN(0x%08Xu, f_%08X);\n    ;\n}" % (addr, addr)
+        return nativelib.body_text(r, addr, head, game)
+
+    def test_family_toggles_together(self):
+        for n in self.FAM:
+            r = nativelib.BY_NAME[n]
+            linked = set(r.uses) | {n}
+            self.assertIn("gf_heap_free", linked, n)
+        self.assertEqual(set(nativelib.BY_NAME["gf_heap_free"].uses), set(self.FAM[1:]))
+
+    def test_free_body_gated_by_word(self):
+        t = self.gen("gf_heap_free", 0x02000000)
+        self.assertIn("if (!NL_HX_ON()) { f_02000000_game(c); return; }", t)
+        self.assertLess(t.index("NL_HX_ON()) {"), t.index("yexp_hx_free(c);"))
+        self.assertIn("noinline, cold", t)  # the free's copy runs only with the word off
+
+    def test_hot_copies_restart_themselves(self):
+        for n in self.FAM[1:]:
+            t = self.gen(n, 0x02000100)
+            self.assertIn("PPC_ENTER_FN(0x02000100u, f_02000100_game);", t, n)
+            self.assertNotIn("noinline, cold", t, n)
+            self.assertEqual(t.count("f_02000100_game(c);"), 1 + len(nativelib.BY_NAME[n].uses) + 1, n)
+            self.assertLess(t.index("f_02000100_game(c);\n    if (NL_HX_ON())"), len(t), n)
+
+    def test_cold_rows_unchanged(self):
+        t = self.gen("g3d_resdic_find", 0x02000200)
+        self.assertIn("PPC_ENTER_FN(0x02000200u, f_02000200);", t.split("void f_02000200(Cpu")[0])
+
+    def test_family_all_or_none(self):
+        saved = (nativelib.ENABLED, nativelib.FAMILY_AT, nativelib.matches)
+        try:
+            nativelib.matches = lambda r, w, a, depth=0: True
+            nativelib.ENABLED = set(nativelib.BY_NAME)
+            fam = [(0x100 * (i + 1), n) for i, n in enumerate(self.FAM)]
+            nativelib.FAMILY_AT = fam
+            self.assertTrue(nativelib.family_ok(lambda a, n: [0] * n))
+            nativelib.FAMILY_AT = fam[:3]  # clear not listed
+            self.assertFalse(nativelib.family_ok(lambda a, n: [0] * n))
+            nativelib.FAMILY_AT = fam + [(0x900, "gf_heap_init")]  # init twice
+            self.assertFalse(nativelib.family_ok(lambda a, n: [0] * n))
+            nativelib.FAMILY_AT = fam
+            nativelib.ENABLED = set(nativelib.BY_NAME) - {"gf_heap_init"}  # WWHD_RECOMP_NATIVELIB_OFF
+            self.assertFalse(nativelib.family_ok(lambda a, n: [0] * n))
+            nativelib.ENABLED = set(nativelib.BY_NAME)
+            nativelib.matches = lambda r, w, a, depth=0: r.name != "gf_heap_clear"  # hooked / other code
+            self.assertFalse(nativelib.family_ok(lambda a, n: [0] * n))
+        finally:
+            nativelib.ENABLED, nativelib.FAMILY_AT, nativelib.matches = saved
+
+    def test_shapes_distinct(self):
+        seen = {}
+        for r in nativelib.ROWS:
+            self.assertNotIn((r.words, r.crc), seen, r.name)
+            seen[(r.words, r.crc)] = r.name
+
+
 if __name__ == "__main__":
     unittest.main()

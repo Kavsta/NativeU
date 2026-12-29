@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Unit tests of the CPU stream-out (runtime/src/yexp/yexp_so_cpu.h) on synthetic
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Unit tests of the CPU stream-out (runtime/src/yexp/yexp_so_cpu.h) on synthetic
 // programs from a small Latte assembler (no game data). Run: tools/swhdbase/test_so_cpu.sh
 #include "yexp_so_cpu.h"
 #include "yexp_so_reuse.h"

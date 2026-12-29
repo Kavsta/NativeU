@@ -1,5 +1,5 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
-// (swhd-base) licence TBD by USER. Host test of runtime/src/yexp/yexp_manifest_text.h (synthetic manifests only):
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base) MPL-2.0. Host test of runtime/src/yexp/yexp_manifest_text.h (synthetic manifests only):
 // encode -> decode round trips, refusals, and with an output folder the encoded files for the pack step's reader
 // (tools/swhdbase/test_manifest_text.sh runs both). macOS (CommonCrypto for the SHA-256):
 //   c++ -std=c++20 -I runtime/src/yexp runtime/tools/yexp_manifest_text_test.cpp -o /tmp/t && /tmp/t [OUT_DIR]

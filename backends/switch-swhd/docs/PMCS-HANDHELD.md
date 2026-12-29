@@ -202,6 +202,6 @@ normal return in addition to the decoder count.
 Run `python3 -B -m unittest test_mac_to_dksh test_profiles` from the handheld tools folder.
 Host C++ checks cover DSP, movie callbacks, texture components, depth and feedback,
 worker ownership and LZ11. Use C++20 with assertions enabled and include the
-runtime deko and title_pmcs headers. The component and LZ checks also use NativeU
+runtime deko and hle headers. The component and LZ checks also use NativeU
 runtime headers, the latter with its lz.cpp. The movie check needs host FFmpeg.
 Keep all generated data, binaries, logs and captures private.

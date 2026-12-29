@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
-# (swhd-base yexpshaderall) licence TBD by USER: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
+# SPDX-License-Identifier: MPL-2.0
+# (swhd-base yexpshaderall) MPL-2.0: new file of the Yoshi Switch base, not from SwitchWakerHD or Cemu.
 """Translation records made on a computer: the console then skips the Latte decompiler for every variant they hold.
 
 Why: with a whole DKSH pack a first-visit variant still costs a decompiler run on the render thread (5-10 ms on the
@@ -25,6 +25,17 @@ variant key; the console loads them at start (YEXP_DK_TRANS_SEED copies a file i
       a package's DKSH pack with the records of other WDK1 files appended (each GLSL hash once, failed records not
       taken), its stamp trailer kept (same stamp, uamId and flags; the record count updated): the NRO still takes it
       as its own. Refused when a file's uamId is not the pack's.
+  yexp_transpack.py package --tool DKSH_CACHE --pack PACK --out OUT.bin [--strict-mul vs] [--canon 0|1]
+                    [--game-text TEXT]... [--game-dir GAME --manifest-tool shader_manifest.py]
+                    [--cemu-manifest M --cemu-programs P] [--cache DIR] PATH...
+      (base/transstd) the package step: the records file for THIS package (its NRO's decompiler = the tool built
+      from the same tree; its pack): gather PATH... (console / rig manifests, title-filtered) + the Cemu states
+      expanded, the programs from the game dump (shader_manifest.py programs) + the Cemu programs, then transrec with
+      the package's YEXP_STRICT_MUL and YEXP_DK_CANON_FETCH (the NRO's default). Cached under --cache by the sha256 of
+      the tool, the states, the programs, the pack and the modes. Prints "package: records=N sha256=H canon=C".
+  yexp_transpack.py pkgmeta [--canon C] FILE
+      (base/transstd) the package's lines for PACKAGE.txt / PKGMETA: dktrans_records=N, dktrans_canon=C,
+      dktrans_sha256=H; dktrans_records=0 when FILE is missing or not WDT1 of this version.
   yexp_transpack.py info WDT1
       records, vertex / pixel, programs, bytes, and the distinct decompiler outputs (the record without its key, the
       unset texture-list tail zeroed): how many keys map onto one output.
@@ -33,7 +44,9 @@ Everything this tool reads or writes is game-derived (manifests: register states
 console only, never a repository or a release.
 """
 import argparse
+import hashlib
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -173,6 +186,9 @@ def gather(paths, game_text=(), expand_cemu=None):
             except ValueError:
                 bad += 1
                 continue
+        elif not yp.title_ok(path, game_text):  # (base/transstd review) a binary manifest in another title's run folder
+            skipped += 1
+            continue
         body = yp.manifest_records(d)
         if body is None:
             bad += 1
@@ -275,6 +291,106 @@ def cmd_pack_append(a):
     print("pack-append: +%d records -> %s (%d bytes)" % (added, a.out, len(out)))
 
 
+def union_manifests(datas):
+    """one WSM1 of every distinct record of several WSM1 files (stable order: by bytes)"""
+    recs = set()
+    for d in datas:
+        if yp.manifest_records(d) is not None:
+            recs.update(yp.split_manifest(d[8:]))
+    return b"WSM1" + struct.pack("<I", yp.WSM1_VERSION) + b"".join(sorted(recs))
+
+
+def package_key(tool, states, programs, pack, strict_mul, canon):
+    h = hashlib.sha256(b"yexp-transpack package 1|strict_mul=%s|canon=%d|" % (strict_mul.encode(), canon))
+    for path in (tool, pack):
+        h.update(yp.sha256_file(path).encode())
+    h.update(hashlib.sha256(states).digest())
+    h.update(hashlib.sha256(programs).digest())
+    return h.hexdigest()
+
+
+def cmd_package(a):
+    seen, st = gather(a.paths, a.game_text)
+    print("package: %(files)d manifests (%(other_title)d of another title, %(unreadable)d unreadable), "
+          "%(records)d distinct states" % st)
+    datas = [seen]
+    if a.cemu_manifest:
+        cemu, cst = gather([], (), a.cemu_manifest)
+        print("package: Cemu states %d (expanded +%d)" % (cst["records"], cst["cemu_expanded"]))
+        datas.append(cemu)
+    every = union_manifests(datas)
+    with tempfile.TemporaryDirectory() as tmp:
+        mp = os.path.join(tmp, "every.wsm1")
+        with open(mp, "wb") as f:
+            f.write(every)
+        progs = {}
+        if a.game_dir:  # the programs of the console states, from the game dump
+            sp, pp = os.path.join(tmp, "seen.wsm1"), os.path.join(tmp, "seen.wsp1")
+            with open(sp, "wb") as f:
+                f.write(seen)
+            r = subprocess.run([sys.executable, a.manifest_tool, "programs", sp, a.game_dir, pp])
+            if r.returncode != 0 or not os.path.exists(pp):
+                die("programs from the game dump failed (%d)" % r.returncode)
+            progs.update(yp.read_programs(pp))
+        if a.cemu_programs:
+            for k, v in yp.read_programs(a.cemu_programs).items():
+                progs.setdefault(k, v)
+        if not progs:
+            die("no programs (--game-dir / --cemu-programs)")
+        pp = os.path.join(tmp, "all.wsp1")
+        yp.write_programs(pp, progs)
+        with open(pp, "rb") as f:
+            pbytes = f.read()
+        key = package_key(a.tool, every, pbytes, a.pack, a.strict_mul, a.canon)
+        cached = os.path.join(a.cache, key + ".wdt1") if a.cache else None
+        if cached and os.path.exists(cached):
+            print("package: cached " + cached)
+        else:
+            out = os.path.join(tmp, "out.wdt1")
+            env = dict(os.environ, YEXP_STRICT_MUL=a.strict_mul, YEXP_DK_CANON_FETCH=str(a.canon))
+            r = subprocess.run([a.tool, "transrec", out, pp, mp, "--pack", a.pack,
+                                "--gl", os.path.join(tmp, "missing.wgs1")], env=env)
+            # (2 = two variants of one key gave other outputs: a key that misses state; such records could draw a
+            # wrong picture, so the package gets none)
+            if r.returncode != 0 or not os.path.exists(out):
+                die("transrec failed (%d%s)" % (r.returncode, ": KEY COLLISION" if r.returncode == 2 else ""))
+            if cached:
+                os.makedirs(a.cache, exist_ok=True)
+                shutil.copyfile(out, cached + ".tmp")
+                os.replace(cached + ".tmp", cached)
+            else:
+                cached = os.path.join(tmp, "keep.wdt1")
+                os.replace(out, cached)
+        with open(cached, "rb") as f:
+            d = f.read()
+        try:
+            info_ = info(trans_records(d))
+        except ValueError as e:
+            die("records: %s" % e)
+        with open(a.out + ".tmp", "wb") as f:
+            f.write(d)
+        os.replace(a.out + ".tmp", a.out)
+    print("package: records=%d sha256=%s canon=%d strict_mul=%s vs=%d ps=%d programs=%d bytes=%d -> %s" % (
+        info_["records"], hashlib.sha256(d).hexdigest(), a.canon, a.strict_mul, info_["vs"], info_["ps"],
+        info_["programs"], len(d), a.out))
+    return 0
+
+
+def pkgmeta_lines(path, canon):
+    try:
+        with open(path, "rb") as f:
+            d = f.read()
+        n = len(trans_records(d))
+    except (OSError, ValueError):
+        return ["dktrans_records=0"]
+    return ["dktrans_records=%d" % n, "dktrans_canon=%d" % canon, "dktrans_sha256=" + hashlib.sha256(d).hexdigest()]
+
+
+def cmd_pkgmeta(a):
+    print("\n".join(pkgmeta_lines(a.file, a.canon)))
+    return 0
+
+
 def cmd_info(a):
     with open(a.file, "rb") as f:
         st = info(trans_records(f.read()))
@@ -306,11 +422,28 @@ def main(argv):
     s.add_argument("--pack", required=True)
     s.add_argument("--add", action="append", required=True)
     s.add_argument("--out", required=True)
+    s = sub.add_parser("package")
+    s.add_argument("--tool", required=True)
+    s.add_argument("--pack", required=True)
+    s.add_argument("--out", required=True)
+    s.add_argument("--strict-mul", default="vs", choices=sorted(yp.STRICT_MUL))
+    s.add_argument("--canon", type=int, default=0, choices=(0, 1))
+    s.add_argument("--game-text", action="append", default=[])
+    s.add_argument("--game-dir", default="")
+    s.add_argument("--manifest-tool", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "switch",
+                                                           "shader_manifest.py"))
+    s.add_argument("--cemu-manifest", default="")
+    s.add_argument("--cemu-programs", default="")
+    s.add_argument("--cache", default="")
+    s.add_argument("paths", nargs="*")
+    s = sub.add_parser("pkgmeta")
+    s.add_argument("--canon", type=int, default=0, choices=(0, 1))
+    s.add_argument("file")
     s = sub.add_parser("info")
     s.add_argument("file")
     a = ap.parse_args(argv)
     return {"gather": cmd_gather, "build": cmd_build, "merge": cmd_merge, "pack-append": cmd_pack_append,
-            "info": cmd_info}[a.cmd](a) or 0
+            "package": cmd_package, "pkgmeta": cmd_pkgmeta, "info": cmd_info}[a.cmd](a) or 0
 
 
 if __name__ == "__main__":
