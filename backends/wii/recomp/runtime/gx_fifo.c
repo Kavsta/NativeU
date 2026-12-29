@@ -637,11 +637,11 @@ static void *commands_thread(void *unused) {
     // Work handed over after commands came in after `written` was read: those commands go
     // first (the hand-over publishes them before the work), so the work sees every command
     // sent before it. Only a part of a command left over lets the work run in between.
-    if (!used && atomic_load_explicit(&handed_waiting, memory_order_acquire)
-        && atomic_load_explicit(&ring_written, memory_order_acquire) != written) {
-      continue;
-    }
-    run_handed(used != 0);
+    // One look at `handed_waiting` decides the turn, and `ring_written` is read after it: work
+    // that comes in after the look, its commands not looked for, waits for the next turn.
+    int waiting = atomic_load_explicit(&handed_waiting, memory_order_acquire);
+    if (waiting && !used && atomic_load_explicit(&ring_written, memory_order_acquire) != written) continue;
+    if (waiting) run_handed(used != 0);
     if (gx_backend->show_held) gx_backend->show_held();
     if (used) {
       parsed += used;
