@@ -254,17 +254,82 @@ void test_table_reasons() {
     run(16);
     auto s2 = j.shape;
     j.shape.attrs[3] = 32;  // stride differs, same identity
-    test::require(run(17).why == soreuse::kShape, "reason: attribute binding");
+    test::require(run(17).why == soreuse::kNew, "reason: attribute binding = its own entry");
     j.shape = s2;
     j.inputs[0].size += 4;
     test::require(run(18).why == soreuse::kShape, "reason: input range");
     test::require(run(19).hit, "reason: final hit");
+    j.inputs[1].size -= 4;  // input range alone (shape unchanged)
+    test::require(run(20).why == soreuse::kShape, "reason: input range alone");
+    test::require(t.hit_output() == nullptr, "reason: no hit output after a miss");
+    test::require(run(21).hit, "reason: hit after input range");
+    test::require(t.hit_output() != nullptr, "reason: hit output after a hit");
+    t.sweep(21, 600);
+    test::require(run(19).hit, "reason: hit before sweep test");
     // sweep
     t.sweep(19 + 600, 600);
     test::require(t.size() == 1, "sweep: recent entry kept");
     t.sweep(19 + 601, 600);
     test::require(t.size() == 0, "sweep: idle entry dropped");
     test::require(t.hit_output() == nullptr, "sweep: no dangling hit");
+}
+
+// A single-buffer job: an unreadable record page misses even right after a hit read the same bytes.
+void test_unreadable_after_hit() {
+    std::mt19937 rng(5);
+    Guest g;
+    for (auto& b : g.mem) b = static_cast<uint8_t>(rng());
+    Job j = make_job(rng, 0);
+    test::require(j.shape.out_mask == 1u, "unreadable: one buffer");
+    soreuse::Table t;
+    const auto gen = [&](uint32_t a, uint32_t n) { return g.gen(a, n); };
+    const auto rd = [&](uint32_t a, uint32_t n, uint8_t* d) { return g.read(a, n, d); };
+    auto p = t.probe(j.shape, j.uni, j.inputs, true, g.clock, gen, rd, 1);
+    const auto out = compute(g, j, false);
+    land(g, j, out);
+    t.store(j.shape, j.uni, j.inputs, p, out, 1);
+    test::require(t.probe(j.shape, j.uni, j.inputs, true, g.clock, gen, rd, 2).hit, "unreadable: hit first");
+    g.unreadable[j.shape.out_address[0] / kPage] = true;
+    p = t.probe(j.shape, j.uni, j.inputs, true, g.clock, gen, rd, 3);
+    test::require(!p.hit && p.why == soreuse::kOutput, "unreadable: miss");
+}
+
+// Age: an unchanged job is recomputed at least every max_age swaps; byte budget: the table clears past it.
+void test_age_and_budget() {
+    std::mt19937 rng(9);
+    Guest g;
+    for (auto& b : g.mem) b = static_cast<uint8_t>(rng());
+    Job j = make_job(rng, 2);
+    const auto gen = [&](uint32_t a, uint32_t n) { return g.gen(a, n); };
+    const auto rd = [&](uint32_t a, uint32_t n, uint8_t* d) { return g.read(a, n, d); };
+    soreuse::Table t(4096, size_t{32} << 20, 8);
+    uint64_t last_store = 0, max_gap = 0, ages = 0;
+    for (uint64_t swap = 1; swap < 400; ++swap) {
+        const auto p = t.probe(j.shape, j.uni, j.inputs, true, g.clock, gen, rd, swap);
+        if (p.hit) continue;
+        if (p.why == soreuse::kAge) ++ages;
+        if (last_store) max_gap = std::max(max_gap, swap - last_store);
+        last_store = swap;
+        const auto out = compute(g, j, false);
+        land(g, j, out);
+        t.store(j.shape, j.uni, j.inputs, p, out, swap);
+    }
+    test::require(ages > 30, "age: recomputes happen");
+    test::require(max_gap <= 8 && max_gap >= 4, "age: at most max_age swaps between recomputes");
+    test::require(t.stats().hits > 200, "age: still mostly hits");
+    // budget: entries of ~ (uni + records) bytes; a 1 KiB budget holds only a few
+    soreuse::Table small(4096, 1024, 32);
+    for (int i = 0; i < 40; ++i) {
+        Job k = make_job(rng, i % 8);
+        k.shape.params[2] = 1000 + i;  // a new identity each time
+        const auto p = small.probe(k.shape, k.uni, k.inputs, true, g.clock, gen, rd, 1);
+        small.store(k.shape, k.uni, k.inputs, p, compute(g, k, false), 1);
+        test::require(small.bytes() <= 1024 || small.size() == 1, "budget: bytes kept within the budget");
+    }
+    test::require(small.stats().dropped > 0, "budget: clears happen");
+    size_t before = small.bytes();
+    small.sweep(10000, 1);
+    test::require(small.size() == 0 && small.bytes() == 0 && before > 0, "budget: sweep returns the bytes");
 }
 
 void test_verify_counts() {
@@ -298,6 +363,8 @@ int main() {
     test_input_span();
     test_verify_counts();
     test_table_reasons();
+    test_unreadable_after_hit();
+    test_age_and_budget();
     for (uint32_t seed : {1u, 2u, 3u})
         for (bool partial : {false, true}) test_table_model(seed, partial);
     std::puts("so_land_test ok");
