@@ -20,6 +20,13 @@
 // picture, 2.8 ms of the Pi's card for nothing. A place where that happened a few times
 // in a row starts the read back only once a picture has been shown with the copy still there.
 // WII_RECOMP_COPIES_ON_CARD=1 leaves memory alone, as before copies reached it.
+// Where memory can't be held (the Switch: no page faults to catch a touch), each copy was
+// read back and landed as it was made, the game waiting for the card every time: 9.4 ms a
+// picture for Kirby's Epic Yarn on the console. WII_RECOMP_READBACK_ASYNC=1 lets such a
+// copy go as if a touch beside it had: what its pages hold is noted, its read back starts
+// without waiting, and it lands as a picture is shown once the card has it, at the latest
+// one picture later (then waiting). A page the game wrote into meanwhile keeps the game's
+// bytes, as for any copy let go early. Until it lands, memory has the copy before it.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,12 +84,16 @@ typedef struct {
   // those pages opened as they were made since the place was last looked at afresh.
   uint64_t touched_beside;
   unsigned shared_streak, shared_uses;
+  // Made where memory can't be held, under WII_RECOMP_READBACK_ASYNC: its read back is on
+  // its way, and `deferred_at` is the count of pictures shown when it was made.
+  int deferred;
+  unsigned deferred_at;
 } Copy;
 
 static Copy copies[MAX_COPIES], older[MAX_OLDER];
 static int copy_count;
 static uint32_t copies_made;
-static struct { unsigned held, landed_early, waited, kept_apart, kept_off, unused_reads; } counts;
+static struct { unsigned held, landed_early, waited, kept_apart, kept_off, unused_reads, deferred, deferred_waited; } counts;
 static unsigned pictures_shown;
 enum { UNUSED_READS = 3 };
 
@@ -142,6 +153,16 @@ static int copy_log(void) {
   static int log = -1;
   if (log < 0) log = getenv("WII_RECOMP_COPY_LOG") != 0;
   return log;
+}
+
+// WII_RECOMP_READBACK_ASYNC=1: copies where memory can't be held land later (top of file).
+static int readback_async(void) {
+  static int async = -1;
+  if (async < 0) {
+    const char *value = getenv("WII_RECOMP_READBACK_ASYNC");
+    async = value && !strcmp(value, "1");
+  }
+  return async;
 }
 
 // Every copy still held, places' and older ones alike.
@@ -338,8 +359,13 @@ static void write_back(Copy *copy, const char *why) {
     if (copy_log()) fprintf(stderr, "copies: %08x %ux%u lands, frame %u, %s\n", copy_start(one), one->width, one->height, gx_frame_number(), why);
     uint32_t first = copy_start(one) & ~(page_bytes - 1), pages = (copy_end(one) - first + page_bytes - 1) / page_bytes;
     held[i] = malloc(pages);
-    // Unwatched memory was never held, and the copy lands as it's made.
-    for (uint32_t page = 0; page < pages; page++) held[i][page] = (uint8_t)(!watch_enabled() || watch_held(first + page * page_bytes, 1));
+    // Unwatched memory was never held, and the copy lands as it's made, unless it was let go
+    // to land later (deferred): then each page is let go, and a page the game wrote into
+    // since keeps the game's bytes.
+    for (uint32_t page = 0; page < pages; page++) {
+      int watched = watch_enabled() && watch_held(first + page * page_bytes, 1);
+      held[i][page] = (uint8_t)(one->deferred ? watched : !watch_enabled() || watched);
+    }
     uint32_t at = copy_start(one) | 0x80000000u;
     const uint8_t *bytes = host(at) && host(at + copy_bytes(one) - 1) ? encode(one, why) : 0;
     encoded[i] = bytes ? malloc((size_t)one->rows * one->row_bytes) : 0;
@@ -520,6 +546,10 @@ void gx_copy_frame_shown(void) {
       write_back(copy, "let go early, read back already");
       copy->unused_reads = 0;
       counts.landed_early++;
+    } else if (copy->deferred && pictures_shown != copy->deferred_at) {
+      // A picture later and still not back: memory is kept at most that late.
+      counts.deferred_waited++;
+      write_back(copy, "deferred a picture ago");
     }
   }
   pictures_shown++;
@@ -534,6 +564,10 @@ void gx_copy_frame_shown(void) {
     fprintf(stderr, "copies: %u held, %u kept apart from a later one, %u landed early, %u waited for, %d places read back as made, "
             "%u pages kept from a copy as the game wrote into them, %u read back but covered before landing\n",
             counts.held, counts.kept_apart, counts.landed_early, counts.waited, places, counts.kept_off, counts.unused_reads);
+    if (readback_async()) {
+      fprintf(stderr, "copies: %u read back without waiting as memory can't be held, %u of them waited for a picture later\n",
+              counts.deferred, counts.deferred_waited);
+    }
   }
 }
 
@@ -766,6 +800,7 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
   copy->live = 1;
   copy->ticket = 0;
   copy->read_later = 0;
+  copy->deferred = 0;
   copy->made = ++copies_made;
   if (copy->before_taken) memset(copy->before_taken, 0, copy->before_size / page_size() + 2);
   // Leaving memory as it was, for measuring what landing costs.
@@ -781,6 +816,17 @@ void gx_copy_to_texture(uint32_t control, int from_depth) {
   copy->memory = MEMORY_HELD;
   counts.held++;
   if (!watch_hold(start, end - start)) {
+    if (readback_async()) {
+      // Let go at once, as a touch beside it would: its pages noted, its read back started.
+      take_before(copy);
+      copy->ticket = read_copy(copy);
+      if (copy->ticket && was_let_go(copy)) {
+        copy->deferred = 1;
+        copy->deferred_at = pictures_shown;
+        counts.deferred++;
+        return;
+      }
+    }
     write_back(copy, "as memory can't be held");
     return;
   }

@@ -34,3 +34,11 @@ void gx_recipes_start(void) {}
 #include "gx_shot.h"
 int gx_shot_wanted(void) { return 0; }
 void gx_shot_write(const uint8_t *rgba, int width, int height) { (void)rgba; (void)width; (void)height; }
+
+// No processor, so no interrupts to defer and no game writes to the FIFO's registers
+// (gx_fifo.c's fast bursts), and no CPU log (cpu_log.h).
+int interrupt_budget;
+int gx_fifo_defers_interrupts;
+unsigned hw_registers_written;
+void cpu_log_thread(int role) { (void)role; }
+void cpu_log_second(unsigned frames) { (void)frames; }
