@@ -67,6 +67,17 @@ class FifoRing(unittest.TestCase):
         self.assertIn("breakpoint: fast 0", outs[0])
         self.assertIn("breakpoint: fast 1", outs[1])
 
+    def test_work_handed_over_at_any_moment_comes_after_the_commands_before_it(self):
+        """The commands thread stopped after each of its atomic loads in turn, and work handed over there."""
+        for inline_appends in (False, True):
+            program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))
+            for mode, env in MODES.items():
+                if "inline" in mode:
+                    continue  # No commands thread.
+                with self.subTest(mode=mode, inline_appends=inline_appends):
+                    out = self.run_program(program, "handover", env=env)
+                    self.assertIn("handover: 960 stops, early 0, late 0", out)
+
     def test_every_mode_reads_the_same_and_leaves_the_same_fifo(self):
         for inline_appends in (False, True):
             program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))

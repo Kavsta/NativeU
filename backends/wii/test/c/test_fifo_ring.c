@@ -4,9 +4,19 @@
 // pieces, read back the same as written. `pipe`: commands through the pipe's stores (cpu.h,
 // inline with WII_RECOMP_PIPE_INLINE) and the game's register writes, in whichever mode the
 // environment asks; prints what the chip read, the FIFO's memory and its registers as digests.
+// `handover`: work handed to the commands thread while it stands after each of its atomic loads in turn.
 #define FIFO_STUBS_OWN_HW_WRITE
 #define FIFO_STUBS_OWN_RECORD
 #define FIFO_STUBS_OWN_POKES
+// Every atomic load gx_fifo.c makes, seen just after it (`handover` stops the commands thread there).
+#include <stdatomic.h>
+static _Atomic int stop_after = -1;  // Loads of the commands thread's still to let by; -1: it never stops.
+static void load_made(const volatile void *from);
+#undef atomic_load_explicit
+#undef atomic_load
+#define atomic_load_explicit(from, order) ({ __typeof__(__c11_atomic_load(from, order)) value_loaded = __c11_atomic_load(from, order); \
+  if (__c11_atomic_load(&stop_after, __ATOMIC_RELAXED) >= 0) load_made(from); value_loaded; })
+#define atomic_load(from) atomic_load_explicit(from, __ATOMIC_SEQ_CST)
 #include "../../recomp/runtime/gx_fifo.c"
 #include "../../recomp/runtime/gx_zones.c"
 #include "../../recomp/runtime/timeline.c"
@@ -314,6 +324,69 @@ static void ring_split_test(void) {
   ring_copies = 0;
 }
 
+// Work handed over at every point of the commands thread's turn: the thread stops after its Nth atomic load
+// (counted from a turn's first, of ring_written), the game sends commands and hands work over, and the thread
+// goes on only once the work waits. Whatever the thread had looked at by then, the work comes after every whole
+// command sent before it (gx_run_on_graphics), without waiting for the rest of a part of one; and work that's
+// soon doesn't wait for them all (gx_run_on_graphics_soon).
+static _Atomic int stopped;
+static void load_made(const volatile void *from) {
+  static int counting;  // The commands thread's alone.
+  if (!on_commands_thread || (!counting && from != &ring_written)) return;
+  counting = 1;
+  if (atomic_fetch_sub(&stop_after, 1) > 0) return;
+  counting = 0;
+  atomic_store(&stopped, 1);
+  while (!__c11_atomic_load(&handed_waiting, __ATOMIC_ACQUIRE)) sched_yield();
+}
+static void stop_commands_thread(int loads) {
+  while (graphics_busy()) sched_yield();
+  atomic_store(&stopped, 0);
+  atomic_store(&stop_after, loads);
+  while (!__c11_atomic_load(&stopped, __ATOMIC_ACQUIRE)) sched_yield();
+}
+static void store_bytes(uint8_t value, int count) { for (int i = 0; i < count; i++) store(&value, 1); }
+static void handover_test(void) {
+  enum { ROUNDS = 20, LOADS = 16, BYTES = 2 * BURST_BYTES };  // 16 loads: several turns with nothing to read.
+  move_fifo(BASE, END);
+  gx_recording = 1;
+  seen_bytes = seen_commands = 0;
+  size_t commands = BYTES, early = 0, late = 0;
+  store_bytes(COMMAND_NOP, BYTES);
+  CHECK_EQ(threaded, 1);
+  if (threaded != 1) return;  // No thread to stop.
+  for (int round = 0; round < ROUNDS; round++) {
+    for (int loads = 0; loads < LOADS; loads++) {
+      stop_commands_thread(loads);
+      store_bytes(COMMAND_NOP, BYTES);
+      commands += BYTES;
+      gx_run_on_graphics(count_parsed, 0);
+      early += handed_saw != commands;
+      // The last command's first byte alone: the work doesn't wait for the rest, which comes after it.
+      stop_commands_thread(loads);
+      store_bytes(COMMAND_NOP, BYTES - 1);
+      store_bytes(COMMAND_BP, 1);
+      commands += BYTES - 1;
+      gx_run_on_graphics(count_parsed, 0);
+      early += handed_saw != commands;
+      store_bytes(0xf3, 1);
+      store_bytes(0, 3);
+      store_bytes(COMMAND_NOP, BYTES - 4);
+      commands += 1 + BYTES - 4;
+      stop_commands_thread(loads);
+      store_bytes(COMMAND_NOP, BYTES);
+      commands += BYTES;
+      gx_run_on_graphics_soon(count_parsed, 0);
+      late += handed_saw >= commands;
+    }
+  }
+  gx_run_on_graphics(count_parsed, 0);
+  CHECK_EQ(handed_saw, commands);
+  CHECK_EQ(early, 0);
+  CHECK_EQ(late, 0);
+  printf("handover: %d stops, early %zu, late %zu\n", ROUNDS * LOADS * 3, early, late);
+}
+
 static uint64_t sync_digest;
 static size_t syncs, poll_shows;
 static void pipe_test(size_t total) {
@@ -462,6 +535,8 @@ int main(int count, char **arguments) {
     ring_split_test();
   } else if (!strcmp(what, "recorded")) {
     recorded_test(arguments[2], count > 3 ? atoi(arguments[3]) : 0);
+  } else if (!strcmp(what, "handover")) {
+    handover_test();
   } else if (!strcmp(what, "breakpoint")) {
     breakpoint_test();
   } else {
