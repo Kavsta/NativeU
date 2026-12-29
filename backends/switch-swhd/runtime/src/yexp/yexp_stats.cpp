@@ -7,6 +7,7 @@
 #include "yexp_stats.h"
 #include "title_hooks.h"  // (swhd-base shared1) title probes
 #include "yexp_hudload.h"
+#include "../audio_health.h"  // (base/p9audio) the [yexp] audio line
 
 #include <algorithm>
 #include <atomic>
@@ -389,6 +390,18 @@ void print_group() {
             blk(kRoleAudio), per(cpu[kRoleGuest]), nthr[kRoleGuest], top.size() > 0 ? top[0].name : "-",
             top.size() > 0 ? per(top[0].ms) : 0.0, top.size() > 1 ? top[1].name : "-", top.size() > 1 ? per(top[1].ms) : 0.0,
             top.size() > 2 ? top[2].name : "-", top.size() > 2 ? per(top[2].ms) : 0.0);
+    {  // (base/p9audio) the output path in this window (audio_health.h): ring fill in ms at 48 kHz, AX frame wake
+       // latency + overruns, audout refill gaps (dry = a gap longer than audout's whole queue), buffers taken by the drain
+        const audiohealth::Snapshot a = audiohealth::window().take();
+        log_msg("[yexp] audio pulls=%llu underruns=%llu underrun_ms=%.1f ring_min_ms=%.1f ring_max_ms=%.1f ax_frames=%llu "
+                "ax_wake_max_ms=%.2f ax_wake_gt3=%llu ax_overruns=%llu ax_overrun_max_ms=%.2f out_refills=%llu out_gap_max_ms=%.2f "
+                "out_dry=%llu out_drained=%llu",
+                (unsigned long long)a.pulls, (unsigned long long)a.underrun_events, a.underrun_frames / 48.0,
+                a.ring_min == audiohealth::kNone ? -1.0 : a.ring_min / 48.0, a.ring_max / 48.0, (unsigned long long)a.ax_frames,
+                a.ax_late_max_ns / 1e6, (unsigned long long)a.ax_late_over_3ms, (unsigned long long)a.ax_overruns,
+                a.ax_overrun_max_ns / 1e6, (unsigned long long)a.out_refills,
+                a.out_gap_max_ns / 1e6, (unsigned long long)a.out_dry, (unsigned long long)a.out_drained);
+    }
     // (base/p8) the host threads' CPU (registered with kRoleNone; a thread that ended in the window still counts its part)
     if (!host.empty()) {
         std::string hs;

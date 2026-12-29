@@ -25,6 +25,7 @@
 #include "../audio_output_mode.h"
 #include "guest_addr.h"
 #include "../audio_out.h"
+#include "../audio_health.h"  // (base/p9audio) counters, YEXP_AUDIO_PRIO
 #include "../audio_channels.h"
 #include "../dsp_overload_guard.h"
 #include "../runtime.h"
@@ -678,6 +679,9 @@ void frame_thread() {
     Cpu* c = threads::make_service_cpu("AX frame", 0x20000);
     host::set_thread_name("AX frame");
     threads::set_service_core(2);  // (scbl-nx) Blacklist's audio (Dare) lives on core 2; Wind Waker's on core 0
+    // (base/p9audio) YEXP_AUDIO_PRIO: above the render thread (audio_health.h)
+    if (const int p = audiohealth::prio_word(getenv("YEXP_AUDIO_PRIO")))
+        LOG("[audio] YEXP_AUDIO_PRIO: AX frame thread at priority 0x%X: %s", p, host::set_audio_priority(p) ? "ok" : "refused");
     auto next = std::chrono::steady_clock::now();
     while (g_running) {
         // pace frames by the device: run slightly faster/slower to keep the target queued (up to 15%
@@ -716,8 +720,10 @@ void frame_thread() {
         if (took) threads::release_core();
         g_aux_frame = 1 - g_aux_frame;
         threads::service_end();
+        const bool slept = std::chrono::steady_clock::now() < next;  // (base/p9audio) the work ended in time
         std::this_thread::sleep_until(next);
         auto now = std::chrono::steady_clock::now();
+        audiohealth::window().ax_frame(std::chrono::duration_cast<std::chrono::nanoseconds>(now - next).count(), slept);
         if (now - next > std::chrono::milliseconds(30)) next = now;  // don't try to catch up after a stall
     }
 }

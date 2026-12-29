@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "runtime.h"
+#include "audio_health.h"  // (base/p9audio) per-window counters
 
 namespace audio {
 namespace {
@@ -126,6 +127,7 @@ void pull(int16_t *out, uint32_t frames) {
     if (g_flush.exchange(false))
         r = w;
     uint32_t avail = w - r, n = std::min<uint32_t>(avail, frames);
+    audiohealth::window().pull(avail, frames);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = (r + i) & (kCapacity - 1);
         memcpy(out + i * g_channels, g_ring + idx * g_channels, g_channels * sizeof(int16_t));

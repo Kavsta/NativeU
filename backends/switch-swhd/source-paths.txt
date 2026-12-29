@@ -5,6 +5,7 @@
 100644 docs/BUILDING-switch-pmcs.md
 100644 docs/BUILDING-switch-yoshi.md
 100644 docs/PMCS-HANDHELD.md
+100644 runtime/src/audio_health.h
 100644 runtime/src/audio_out.cpp
 100644 runtime/src/core.cpp
 100644 runtime/src/gfx/deko/backend.cpp
@@ -75,6 +76,7 @@
 100644 runtime/src/platform/core_switch.h
 100644 runtime/src/platform/cores_switch.h
 100644 runtime/src/platform/host.h
+100644 runtime/src/platform/host_switch.h
 100644 runtime/src/platform/input_switch.cpp
 100644 runtime/src/platform/sampler_targets.h
 100644 runtime/src/platform/thread_sampler.h
@@ -207,6 +209,7 @@
 100644 tools/swhdbase/gen_so_aot.cpp
 100755 tools/swhdbase/gen_so_aot.sh
 100755 tools/swhdbase/mut_code_blocks.sh
+100755 tools/swhdbase/mutate_audio_health.py
 100644 tools/swhdbase/mutate_check_load_so.py
 100755 tools/swhdbase/mutate_dynres_steady.py
 100644 tools/swhdbase/mutate_hudload.py
@@ -250,6 +253,8 @@
 100755 tools/swhdbase/seed_so_aot_remote.sh
 100644 tools/swhdbase/shader_cost.py
 100644 tools/swhdbase/so_aot_count.py
+100644 tools/swhdbase/test_audio_health.cpp
+100755 tools/swhdbase/test_audio_health.sh
 100644 tools/swhdbase/test_check_live.py
 100644 tools/swhdbase/test_check_load_so.py
 100644 tools/swhdbase/test_code_blocks.cpp
