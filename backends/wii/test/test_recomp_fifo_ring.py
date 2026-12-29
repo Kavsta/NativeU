@@ -70,7 +70,7 @@ class FifoRing(unittest.TestCase):
     def test_every_mode_reads_the_same_and_leaves_the_same_fifo(self):
         for inline_appends in (False, True):
             program = self.build(HERE / "c/test_fifo_ring.c", *(["-DWII_RECOMP_PIPE_INLINE"] if inline_appends else []))
-            results = {}
+            results, fast_counts = {}, {}
             for mode, env in MODES.items():
                 with self.subTest(mode=mode, inline_appends=inline_appends):
                     out = self.run_program(program, "pipe", str(24 << 20), env=env)
@@ -95,7 +95,31 @@ class FifoRing(unittest.TestCase):
                         self.assertEqual(fast_bursts, 0)
                         self.assertEqual(calls, stores)
                     results[mode] = re.search(r"pipe: .*", out).group(0)
+                    if fast:
+                        fast_counts.setdefault("fast", {})[mode] = (bursts, fast_bursts)
             self.assertEqual(len(set(results.values())), 1, results)
+            # The linear pipe keeps fast_burst's count (the registers' bookkeeping) as the fast path does.
+            counts = fast_counts.pop("fast")
+            for mode in counts:
+                if "linear" in mode and "inline" not in mode:
+                    self.assertEqual(counts[mode], counts[mode.replace(", linear", "").replace(", block 64", "")], mode)
+
+    def test_the_linear_words(self):
+        """WII_RECOMP_PIPE_LINEAR=1 needs the fast path; the block is whole bursts, 64 B to 1 MiB, else 4096."""
+        program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")
+        cases = [({"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_LINEAR": "1", "WII_RECOMP_PIPE_LINEAR_BLOCK": block}, want)
+                 for block, want in (("100", "96"), ("64", "64"), ("1048576", "1048576"), ("1048577", "4096"), ("63", "4096"),
+                                     ("junk", "4096"))]
+        cases += [({"WII_RECOMP_PIPE_LINEAR": "1"}, None), ({"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_LINEAR": "yes"}, None)]
+        for env, want in cases:
+            with self.subTest(env=env):
+                result = subprocess.run([str(program), "pipe", str(1 << 20)], capture_output=True, text=True, timeout=120,
+                                        env=environment(dict(env, WII_RECOMP_GX_RING="copy")))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                said = re.search(r"linear pipe on \(shown every (\d+) bytes\)", result.stderr)
+                self.assertEqual(said.group(1) if said else None, want)
+                entries = int(re.search(r"linear: entries (\d+)", result.stdout).group(1))
+                self.assertEqual(entries > 0, want is not None)
 
     @unittest.skipUnless(os.environ.get("WII_TEST_PIPE_RECORDING"), "WII_TEST_PIPE_RECORDING=<a .dff> (game data: local only)")
     def test_a_recorded_stream_reads_the_same_linear_or_not(self):

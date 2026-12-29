@@ -100,6 +100,8 @@ def digests(program, env):
         if result.returncode or not result.stdout.endswith("ok\n"):
             return None
         out.append(re.search(r"(pipe|recorded): .*", result.stdout).group(0))
+        # The fast path's burst count is the registers' bookkeeping: linear must count the same bursts.
+        out.append(re.search(r"bursts \d+ fast \d+", result.stdout).group(0))
         entries, leaves = map(int, re.search(r"linear: entries (\d+) leaves (\d+)", result.stdout).groups())
         if linear and (entries == 0 or entries != leaves):
             return None
@@ -109,6 +111,26 @@ def digests(program, env):
     return out
 
 
+# The words: the block size (rounded down to whole bursts, 64 B to 1 MiB, else 4096), and no linear pipe
+# without the fast path.
+WORD_CASES = [({"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_LINEAR": "1", "WII_RECOMP_PIPE_LINEAR_BLOCK": block}, want)
+              for block, want in (("100", "96"), ("64", "64"), ("1048576", "1048576"), ("1048577", "4096"), ("63", "4096"))]
+WORD_CASES.append(({"WII_RECOMP_PIPE_LINEAR": "1"}, None))
+
+
+def words_ok(program):
+    for env, want in WORD_CASES:
+        result = subprocess.run([str(program), "pipe", str(1 << 20)], capture_output=True, text=True, timeout=60,
+                                env=environment({"WII_RECOMP_GX_RING": "copy", **env}))
+        if result.returncode or not result.stdout.endswith("ok\n"):
+            return False
+        said = re.search(r"linear pipe on \(shown every (\d+) bytes\)", result.stderr)
+        entries = int(re.search(r"linear: entries (\d+)", result.stdout).group(1))
+        if (said.group(1) if said else None) != want or (entries > 0) != (want is not None):
+            return False
+    return True
+
+
 def killed(job, reference):
     name, what, text = job
     with tempfile.TemporaryDirectory() as folder:
@@ -116,7 +138,7 @@ def killed(job, reference):
         if not program:
             return name, what, True
         try:
-            return name, what, any(digests(program, mode) != reference for mode in LINEAR_MODES)
+            return name, what, any(digests(program, mode) != reference for mode in LINEAR_MODES) or not words_ok(program)
         except subprocess.TimeoutExpired:
             return name, what, True
 
@@ -127,8 +149,11 @@ def main():
     parser.add_argument("--jobs", type=int, default=8)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as folder:
-        reference = digests(build(folder, None, None), REFERENCE_MODE)
+        program = build(folder, None, None)
+        reference = digests(program, REFERENCE_MODE)
         assert reference, "the unchanged code fails"
+        assert all(digests(program, mode) == reference for mode in LINEAR_MODES), "the unchanged code's linear modes differ"
+        assert words_ok(program), "the unchanged code's words fail"
     fifo = (RUNTIME / "gx_fifo.c").read_text()
     cpu = (RUNTIME / "cpu.h").read_text()
     jobs = list(line_mutants("gx_fifo.c", fifo, "// --- The linear pipe", "static void feed_stream"))
