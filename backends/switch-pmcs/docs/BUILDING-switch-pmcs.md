@@ -1,6 +1,6 @@
 # Building the independent Color Splash EU backend
 
-Start with the [source preparation command](../README.md#prepare-a-local-source-tree). The commands below run in that verified checkout. The [original build guide](https://github.com/computerguy526/swhd-switch-share/blob/df201c01e87e22d2756cd57dc0d0482aa97fe9c5/docs/BUILDING-switch-pmcs.md) is available there with a link to the handheld results.
+Start with the [source preparation command](../README.md#prepare-a-local-source-tree). The commands below run in that verified checkout. The [original build guide](../upstream/docs/BUILDING-switch-pmcs.md) is available there with a link to the handheld results.
 
 ## Inputs
 

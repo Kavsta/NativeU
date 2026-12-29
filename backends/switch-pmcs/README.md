@@ -14,9 +14,11 @@ This independent backend runs the opening film with audio and reaches Port Prism
 
 The camera shot immediately before the dialogue change averaged **24.64 FPS**, then 24.62 FPS in a shorter diagnostic repeat. The 30 FPS movement measurement covers 1,800 intervals. The benchmark used handheld clocks with no overclock.
 
+A separate experimental renderer run in Ryujinx showed brief flashes in the world behind the Port Prisma dialogue. The affected frames were outside the physical capture windows. The cause and hardware impact remain open. Experimental shader packs and tracing changes are excluded from this source import.
+
 ## Prepare a local source tree
 
-From the root of the NativeU `switch-backend` branch, use Python 3.11 or later and Git. Choose a new directory outside this checkout with an existing parent.
+From the NativeU repository root, use Python 3.11 or later and Git. Choose a new directory outside this checkout with an existing parent.
 
 ```sh
 export NATIVEU_ROOT="$PWD"
@@ -24,13 +26,13 @@ export PMCS_SOURCE="$HOME/nativeu-pmcs-source"
 python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 ```
 
-The script fetches the pinned [Switch source](NOTICE.md) and assembles the reviewed tree. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
+The script fetches the pinned scbl-nx base and assembles the reviewed tree using [the Switch sources included in NativeU](../switch-swhd/). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
 e861fab5895d75fdb4792baaa23f646a62fc5810
 ```
 
-The [33 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 57 paths participate in the tree check. The checkout intentionally shows the changes against detached upstream HEAD. Keep private build outputs outside version control.
+The [33 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 57 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 
 ## Review and reproduce
 

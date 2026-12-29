@@ -3,6 +3,8 @@
 Work in progress on the `game/yoshi` branch. Numbers below were measured on an Apple silicon Mac
 (Metal, 2026-12-20); nothing here is a release claim. No game data, saves or frames are in the repository.
 
+For the independent Switch 1 port, see the [imported source and setup](../../backends/switch-swhd/). The results on this page cover macOS.
+
 ## Status
 
 - Boots through the controller screen, title, file and mode select, the intro cutscene and Craft Island, then into

@@ -9,6 +9,7 @@ This experimental target runs Wii U code on Horizon with devkitA64, libnx and de
 | Goal | Starting point | Evidence |
 |---|---|---|
 | Reproduce the Color Splash EU handheld run | [Independent Switch backend](../backends/switch-pmcs/) | Full opening movie, Port Prisma dialogue and movement on Switch 1 |
+| Prepare Woolly World from the imported source | [Independent Switch source](../backends/switch-swhd/) | Both title source trees verified. No new Woolly World gameplay test. |
 | Develop the shared Wii U runtime or Yoshi profile | [Shared Switch target](../platform/switch/) | Title-specific results below |
 
 For the independent build, use the [preparation script and build guide](../backends/switch-pmcs/docs/BUILDING-switch-pmcs.md). Its [frames and GPU results](../backends/switch-pmcs/docs/PMCS-HANDHELD.md#physical-results) use a separate code generator and shader package. Keep the two builds, test settings and saves isolated.
