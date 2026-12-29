@@ -73,6 +73,12 @@ def lookup(titles, name):
     return titles[name]
 
 
+def refuse_hidden(title, target):
+    for name, reason in title.hidden.items():
+        if target in (name, "both"):
+            raise NuError(USAGE, f"The {name} target of {title.name} is disabled: {reason}")
+
+
 def saved(home):
     return read_json(home / "settings.json") or {}
 
@@ -82,6 +88,8 @@ class Request:
 
     def __init__(self, args):
         self.args = args
+        if args.title and args.target != "mac":
+            refuse_hidden(lookup(manifest.load_all(), args.title), args.target)
         if args.target != "mac":
             raise NuError(USAGE, f"The {args.target} target is not available yet; only mac")
         self.home = nu_home()

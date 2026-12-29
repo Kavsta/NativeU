@@ -98,3 +98,17 @@ def test_golden_plan(name, tmp_path):
     assert step["cwd"] == str(src)
     assert step["argv"] == [sys.executable, str(src / "tools/native_build.py"),
                             *[a.format(**values) for a in GOLDEN[name]]]
+
+
+def test_kirby_switch_is_listed_but_not_offered():
+    title = TITLES["kirby-epic-yarn"]
+    assert list(title.targets) == ["mac"]
+    assert title.hidden == {"switch": "pending its hardware gate"}
+
+
+@pytest.mark.parametrize("table", ['disabled = ""', 'disabled = "x"\nvia = "native_build"'])
+def test_a_disabled_target_holds_only_its_reason(tmp_path, table):
+    text = (ROOT / "tools/nulauncher/titles/yoshi.toml").read_text()
+    (tmp_path / "yoshi.toml").write_text(text + "[target.switch]\n" + table + "\n")
+    with pytest.raises(manifest.ManifestError):
+        manifest.load_all(tmp_path)

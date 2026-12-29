@@ -11,7 +11,8 @@ One build front end for the recompilers in this repository. It runs the existing
     tools/nulauncher/nu clean  yoshi --dry-run
 
 `nu inspect --game <dump>` says what a dump is. `plan` (or `build --dry-run`) prints every command.
-macOS only. Only the `mac` target exists so far.
+macOS only. Only the `mac` target exists so far; a manifest may list another target as `disabled` with its reason,
+and then nu does not offer it.
 
 ## Where things go
 

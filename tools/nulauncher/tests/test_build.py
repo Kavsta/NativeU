@@ -297,3 +297,15 @@ def test_run_refuses_an_app_recorded_outside_nu_home(world):
     data["artefacts"][0]["path"] = str(world.base / "elsewhere.app")
     record.write_text(json.dumps(data))
     assert run(world) == 6
+
+
+@pytest.mark.parametrize("command", ["plan", "build"])
+@pytest.mark.parametrize("target", ["switch", "both"])
+def test_a_disabled_target_is_not_offered_and_says_why(world, command, target):
+    toml = manifest.TITLES_DIR / "gamma.toml"
+    toml.write_text(toml.read_text() + '[target.switch]\ndisabled = "pending its hardware gate"\n')
+    assert world.nu("titles", "--json") == 0
+    assert [list(t["targets"]) for t in json.loads(world.out) if t["name"] == "gamma"] == [["mac"]]
+    assert world.nu(command, "gamma", "--target", target, "--game", world.disc()) == 2
+    assert "pending its hardware gate" in world.err
+    assert world.calls() == []

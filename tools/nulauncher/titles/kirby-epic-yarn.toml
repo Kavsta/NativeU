@@ -13,3 +13,6 @@ dol_sha256 = "a73cd2f5b1768268451aa28efa649bcf95461b25a481fc4b6cd053c941cf9079"
 via   = "native_build"
 flags = ["--sideways"]
 level = "ingame"
+
+[target.switch]
+disabled = "pending its hardware gate"

@@ -39,6 +39,7 @@ class Title:
     known: tuple
     targets: dict
     path: Path
+    hidden: dict = dataclasses.field(default_factory=dict)   # target -> why it is not offered
 
     def needs_update(self):
         return any("update" in k.get("needs", ()) for k in self.known)
@@ -68,8 +69,12 @@ def parse(path):
             _require(re.fullmatch(r"[A-Z0-9]{6}", entry.get("disc_id", "")), path, "disc_id")
             _require(isinstance(entry.get("revision"), int), path, "revision")
             _require(re.fullmatch(r"[0-9a-f]{64}", entry.get("dol_sha256", "")), path, "dol_sha256")
-    targets = {}
+    targets, hidden = {}, {}
     for target_name, table in data.get("target", {}).items():
+        if target_name == "switch" and set(table) == {"disabled"}:
+            _require(isinstance(table["disabled"], str) and table["disabled"], path, "disabled needs a reason")
+            hidden[target_name] = table["disabled"]
+            continue
         _require(target_name == "mac", path, f"target {target_name} is not supported yet")
         _require(set(table) <= TARGET, path, f"unknown target keys {sorted(set(table) - TARGET)}")
         _require(table.get("via") == "native_build", path, "via must be native_build")
@@ -78,7 +83,7 @@ def parse(path):
         targets[target_name] = Target(table["via"], table["level"], table.get("config"),
                                       table.get("pass_config", False), tuple(table.get("flags", ())))
     _require(targets, path, "no target")
-    return Title(name, platform, tuple(known), targets, path)
+    return Title(name, platform, tuple(known), targets, path, hidden)
 
 
 def load_all(folder=None):
