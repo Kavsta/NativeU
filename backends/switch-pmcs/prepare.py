@@ -13,12 +13,14 @@ SWHD = HERE.parent / "switch-swhd"
 UPSTREAM = "https://github.com/itouchdennis/scbl-nx.git"
 REVISION = "08baf3c77ec441b3740a7c54371a8f999af1d28f"
 BASE_TREE = "55fe88ca86b0dd900926b335ddc30df0a209e28a"
-YOSHI_TREE = "9745393280d6cb476d3717cc1a9b708fce9ac857"
-PMCS_TREE = "b5de4c0baca8ad9508d8a9c1ed99fdda0c050783"
-REVIEWED_TREE = "9dd5e29945534a0aafa8e8a1f4f6ecd70c2be1dc"
+# One shared tree for both titles: the switch-swhd overlay now carries the Color Splash movie, audio and renderer
+# units (formerly runtime.patch + overlay.txt here) behind title hooks. Choose the title at configure time
+# (-DYEXP_TITLE=yoshi|pmcs); tools/switch_swhd_sync.py pins prints this id.
+SHARED_TREE = "cc34faea6906a28034be95982cc93eefb87d42ba"
+TITLE_NAMES = {"yoshi": "Woolly World", "pmcs": "Color Splash EU"}
 
 
-def install(root, dest, rel, mode="100644", *, new=False):
+def install(root, dest, rel, mode="100644"):
     path = Path(rel)
     src, dst = root / path, dest / path
     if (path.is_absolute() or ".." in path.parts or ".git" in path.parts
@@ -28,7 +30,7 @@ def install(root, dest, rel, mode="100644", *, new=False):
             or mode not in ("100644", "100755")):
         raise ValueError(f"Invalid source path or mode for {rel}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    with src.open("rb") as original, dst.open("xb" if new else "wb") as output:
+    with src.open("rb") as original, dst.open("wb") as output:
         shutil.copyfileobj(original, output)
     dst.chmod(int(mode, 8) & 0o777)
 
@@ -72,37 +74,9 @@ def prepare(dest, title="pmcs", cache=None):
             install(SWHD, dest, rel, mode)
             files.append(rel)
         git("add", "--force", "--", *files)
-        verify(YOSHI_TREE)
-        if title == "yoshi":
-            print(f"Verified Woolly World source tree {YOSHI_TREE}\nBuild from {dest}")
-            return
-
-        # The second contributor commit changes only the notice and the title guide.
-        yoshi_guide = "docs/BUILDING-switch-yoshi.md"
-        guide = "docs/BUILDING-switch-pmcs.md"
-        (dest / yoshi_guide).unlink()
-        install(HERE / "upstream", dest, "NOTICE.md")
-        install(HERE / "upstream", dest, guide, new=True)
-        git("add", "--force", "--", yoshi_guide, guide, "NOTICE.md")
-        verify(PMCS_TREE)
-
-        # Only Color Splash uses the additional movie, audio and renderer units.
-        git("update-index", "--refresh")
-        git("apply", "--index", "--unidiff-zero", "--whitespace=error",
-            str(HERE / "runtime.patch"))
-        lines = (dest / guide).read_bytes().splitlines(keepends=True)
-        lines[3:5] = [
-            b"For the EU opening movie, required codec libraries, optional generated-unit hooks, private shader conversion,\n",
-            b"handheld presets and actual Switch timings, see [Color Splash EU handheld testing](PMCS-HANDHELD.md).\n",
-        ]
-        (dest / guide).write_bytes(b"".join(lines))
-        added = (HERE / "overlay.txt").read_text().splitlines()
-        for rel in added:
-            install(HERE, dest, rel, new=True)
-        git("add", "--", guide, *added)
-        git("diff", "--cached", "--check", PMCS_TREE)
-        verify(REVIEWED_TREE)
-    print(f"Verified Color Splash EU source tree {REVIEWED_TREE}\nBuild from {dest}")
+        verify(SHARED_TREE)
+    print(f"Verified {TITLE_NAMES[title]} source tree {SHARED_TREE}\n"
+          f"Build from {dest} with -DYEXP_TITLE={title}")
 
 
 if __name__ == "__main__":

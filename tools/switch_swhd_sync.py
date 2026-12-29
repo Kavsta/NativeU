@@ -10,7 +10,7 @@ repository (an export branch with the public, workspace-neutral form of the Swit
           source-paths.txt and SOURCE.txt (base and last synced source commit) in the same commit.
   check   compare backends/switch-swhd with one source commit: every path that differs from the base is
           present with the same bytes and mode, nothing else is listed. Exit 1 on any drift.
-  pins    print the base / assembled tree ids that prepare.py checks (Woolly World tree = base + overlay).
+  pins    print the base / assembled tree ids that prepare.py checks (shared tree = base + overlay, both titles).
 
 Merge commits in the range are replayed as their first-parent diff. A source commit that deletes or
 un-modifies a path removes it from the overlay. A source commit that deletes a path of the base itself
@@ -190,7 +190,7 @@ def check(src, commit, base, dest):
 def pins(src, commit, base):
     def tree(c):
         return text(src, "rev-parse", f"{c}^{{tree}}")
-    return {"BASE_TREE": tree(base), "YOSHI_TREE": tree(commit)}
+    return {"BASE_TREE": tree(base), "SHARED_TREE": tree(commit)}
 
 
 def main(argv=None):

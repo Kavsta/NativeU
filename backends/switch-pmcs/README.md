@@ -1,6 +1,6 @@
 # Color Splash EU on Switch 1
 
-[Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
+[Build instructions](docs/BUILDING-switch-pmcs.md) · [Hardware measurements](docs/PMCS-HANDHELD.md#physical-results) · [Profiles and route](../switch-swhd/tools/swhdbase/pmcs-handheld/) · [Credits](NOTICE.md)
 
 This independent backend runs the opening film with audio and reaches Port Prisma on a physical Switch 1. The original [shared NativeU runtime](../../platform/switch/) remains available. Each backend has its own recompiler output, configuration and shader format.
 
@@ -27,13 +27,13 @@ export PMCS_SOURCE="$HOME/nativeu-pmcs-source"
 python3 backends/switch-pmcs/prepare.py "$PMCS_SOURCE"
 ```
 
-The script fetches the pinned scbl-nx base and assembles the reviewed tree using [the Switch sources included in NativeU](../switch-swhd/). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
+The script fetches the pinned scbl-nx base and assembles the shared Switch tree from [the Switch sources included in NativeU](../switch-swhd/). Woolly World and Color Splash EU build from the same tree; the title is chosen at configure time (`-DYEXP_TITLE=pmcs`). For offline preparation use `--cache /path/to/local/scbl-nx`. The default title is `pmcs`. Use a fresh destination and `--title yoshi` for Woolly World. It refuses an existing destination. It makes no changes to your console or to the existing NativeU runtime. Build inside the new directory after the script prints the tree ID below.
 
 ```text
-9dd5e29945534a0aafa8e8a1f4f6ecd70c2be1dc
+cc34faea6906a28034be95982cc93eefb87d42ba
 ```
 
-The [36 source additions](overlay.txt) are directly readable under `runtime/`, `tools/` and `docs/`. [runtime.patch](runtime.patch) contains the 23 edits to existing code and tests. The setup script also updates the upstream build guide. All 60 paths participate in the tree check. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
+The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 
 ## Review and reproduce
 

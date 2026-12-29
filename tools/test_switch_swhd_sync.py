@@ -132,8 +132,63 @@ class SyncTest(unittest.TestCase):
 
     def test_pins(self):
         p = sync.pins(self.src, self.first, self.base)
-        self.assertEqual(p["YOSHI_TREE"], run(self.src, "rev-parse", f"{self.first}^{{tree}}"))
+        self.assertEqual(p["SHARED_TREE"], run(self.src, "rev-parse", f"{self.first}^{{tree}}"))
         self.assertEqual(p["BASE_TREE"], run(self.src, "rev-parse", f"{self.base}^{{tree}}"))
+
+
+# Every path of the first Color Splash backend (backends/switch-pmcs runtime.patch + overlay.txt, NativeU d2cacb32 /
+# 8f857d07) must still be carried by the shared Switch overlay after the merge into one tree. Moves are listed.
+PMCS_PATCHED = """CMakeLists.txt runtime/src/audio_out.cpp runtime/src/gfx/deko/backend.cpp runtime/src/gfx/deko/capture.cpp
+runtime/src/gfx/deko/dk.h runtime/src/gfx/deko/dk_draw.h runtime/src/gfx/deko/dk_surfaces.h runtime/src/gfx/deko/draw.cpp
+runtime/src/gfx/deko/formats.cpp runtime/src/gfx/deko/surfaces.cpp runtime/src/gfx/deko/tex_check.h runtime/src/hle/ax.cpp
+runtime/src/hle/coreinit_mem.cpp runtime/src/hle/fs.cpp runtime/src/platform/core_switch.cpp
+runtime/src/platform/input_switch.cpp runtime/src/threads.cpp runtime/src/yexp/title_pmcs/pmcs_heaps.cpp
+runtime/src/yexp/yexp_exit_switch.cpp runtime/src/yexp/yexp_fresh.h runtime/src/yexp/yexp_route.cpp
+runtime/src/yexp/yexp_stats.cpp tools/swhdbase/test_tex_check.cpp""".split()
+PMCS_ADDED = """docs/PMCS-HANDHELD.md runtime/src/gfx/deko/latte_components.h runtime/src/gfx/deko/native_snapshot.h
+runtime/src/gfx/deko/shaders/detail_fsh.glsl runtime/src/gfx/deko/shaders/diagonal_fsh.glsl
+runtime/src/gfx/deko/shaders/phase_fsh.glsl runtime/src/gfx/deko/shaders/softlimit_fsh.glsl runtime/src/hle/exp_fit.h
+runtime/src/yexp/title_pmcs/dsp_block.h runtime/src/yexp/title_pmcs/h264_callback_slots.h
+runtime/src/yexp/title_pmcs/h264_ffmpeg.h runtime/src/yexp/title_pmcs/lab_frames.cpp
+runtime/src/yexp/title_pmcs/lab_frames.h runtime/src/yexp/title_pmcs/movie_assets.h
+runtime/src/yexp/title_pmcs/pmcs_h264.cpp runtime/src/yexp/title_pmcs/pmcs_lz.h
+tools/swhdbase/pmcs-handheld/check_dsp.cpp tools/swhdbase/pmcs-handheld/check_lz.cpp
+tools/swhdbase/pmcs-handheld/check_movie.cpp tools/swhdbase/pmcs-handheld/check_native.cpp
+tools/swhdbase/pmcs-handheld/first_visit.py tools/swhdbase/pmcs-handheld/first_visit_extract.cpp
+tools/swhdbase/pmcs-handheld/first_visit_pack.py tools/swhdbase/pmcs-handheld/handheld.env.example
+tools/swhdbase/pmcs-handheld/lease.cpp tools/swhdbase/pmcs-handheld/mac_to_dksh.py
+tools/swhdbase/pmcs-handheld/native720.env.example tools/swhdbase/pmcs-handheld/port_camera.py
+tools/swhdbase/pmcs-handheld/port_lighting.py tools/swhdbase/pmcs-handheld/route.txt
+tools/swhdbase/pmcs-handheld/test_mac_to_dksh.py tools/swhdbase/pmcs-handheld/test_profiles.py
+tools/swhdbase/pmcs-handheld/verify_component.cpp tools/swhdbase/pmcs_lz_hooks.py tools/swhdbase/pmcs_movie_drain.py
+tools/swhdbase/pmcs_movie_hooks.py""".split()
+PMCS_MOVED = {"runtime/src/yexp/title_pmcs/dsp_block.h": "runtime/src/hle/dsp_block.h"}
+BACKENDS = Path(__file__).resolve().parent.parent / "backends"
+
+
+@unittest.skipUnless((BACKENDS / "switch-swhd/source-paths.txt").is_file(), "no NativeU backends folder")
+class SharedTreeTest(unittest.TestCase):
+    def carried(self):
+        return {row.split(" ", 1)[1] for row in (BACKENDS / "switch-swhd/source-paths.txt").read_text().splitlines()}
+
+    def test_color_splash_paths_carried(self):
+        carried = self.carried()
+        self.assertEqual(len(PMCS_PATCHED) + len(PMCS_ADDED), 59)
+        missing = [p for p in PMCS_PATCHED + PMCS_ADDED if PMCS_MOVED.get(p, p) not in carried]
+        self.assertEqual(missing, [])
+        for rel in carried:
+            self.assertTrue((BACKENDS / "switch-swhd" / rel).is_file(), rel)
+
+    def test_color_splash_guide_matches_tree(self):
+        # the guide NativeU links under backends/switch-pmcs is the copy the assembled tree carries
+        self.assertEqual((BACKENDS / "switch-pmcs/docs/PMCS-HANDHELD.md").read_bytes(),
+                         (BACKENDS / "switch-swhd/docs/PMCS-HANDHELD.md").read_bytes())
+
+    def test_one_pinned_tree(self):
+        text = (BACKENDS / "switch-pmcs/prepare.py").read_text()
+        self.assertNotIn("runtime.patch\")", text)
+        self.assertIn('SHARED_TREE = "', text)
+        self.assertFalse((BACKENDS / "switch-pmcs/runtime.patch").exists())
 
 
 if __name__ == "__main__":
