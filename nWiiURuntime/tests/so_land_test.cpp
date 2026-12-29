@@ -66,6 +66,8 @@ void test_input_span() {
     }
     test::require(!soreuse::input_span(0xFFFFFFF8u, 0, 0, 0, 0, 1).has_value(), "input_span: crossing refused");
     test::require(soreuse::input_span(0xFFFFFFF0u, 0, 0, 0, 0, 1).has_value(), "input_span: ending at 2^32 kept");
+    test::require(!soreuse::input_span(0, 0xFFFFFFFCu, 0, 0, 0xFFFFFFFFu, 0xFFFFFFFFu).has_value(),
+                  "input_span: first + vertices past 2^32 refused (no uint64 wrap)");
     test::require(soreuse::input_span(0x1000, 0, 8, 8, 5, 100)->address == 0x1008, "input_span: stride 0 ignores first");
     test::require(soreuse::input_span(0x1000, 0, 8, 8, 5, 100)->size == 16, "input_span: stride 0 = one element");
 }
