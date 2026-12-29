@@ -418,15 +418,21 @@ bool yexp_so_cpu_draw(uint32_t* regs, uint32_t count, uint32_t instances, uint32
         }
     }
     if (yexp_so::Splitter* sp = splitter()) {
-        const uint64_t before = sp->helper_vertices(), unsplitBefore = sp->unsplit(), jobs = sp->helper_jobs(),
-                       spins = sp->spin_hits(), wakes = sp->wakes();
+        const uint64_t before = sp->helper_vertices(), unsplitBefore = sp->unsplit();
         static const uint32_t grain = uint32_t(std::max(env_int("YEXP_SO_GRAIN", 128), 32));
         ok = sp->run(kern, regs, it->second.attrs.data(), nattr, mem, d, grain, &r, &why);
         yexp_count(g_yexp_so_cpu_helper_verts, sp->helper_vertices() - before);
         if (sp->unsplit() != unsplitBefore) yexp_count(g_yexp_so_cpu_unsplit);
-        yexp_count(g_yexp_so_cpu_helper_jobs, sp->helper_jobs() - jobs);  // (base/p8; the helper's counts of this draw:
-        yexp_count(g_yexp_so_cpu_helper_spin_hits, sp->spin_hits() - spins);  // it has left the draw when run returns)
-        yexp_count(g_yexp_so_cpu_helper_wakes, sp->wakes() - wakes);
+        // (base/p8) the helper's totals since the last report (review: a spin hit of a draw taken back can land after
+        // run returns; it is counted at the next draw)
+        static uint64_t seenJobs = 0, seenSpins = 0, seenWakes = 0;
+        const uint64_t jobs = sp->helper_jobs(), spins = sp->spin_hits(), wakes = sp->wakes();
+        yexp_count(g_yexp_so_cpu_helper_jobs, jobs - seenJobs);
+        yexp_count(g_yexp_so_cpu_helper_spin_hits, spins - seenSpins);
+        yexp_count(g_yexp_so_cpu_helper_wakes, wakes - seenWakes);
+        seenJobs = jobs;
+        seenSpins = spins;
+        seenWakes = wakes;
     } else
         ok = yexp_so::run(kern, regs, it->second.attrs.data(), nattr, mem, d, &r, &why, engine());
     if (!ok) return refuse("run refused", key, why);

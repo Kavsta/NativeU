@@ -92,12 +92,14 @@ def package_defaults(pkg_dir):
 PGO_WORDS = ("YEXP_SO_AOT", "YEXP_SO_WHOLE", "YEXP_SO_HELPER", "YEXP_SO_REUSE", "YEXP_SO_FAST", "YEXP_IDX_KEEP",
              "YEXP_IDX_PERSIST", "YEXP_JOIN_FAST", "YEXP_MUTEX_SPIN_US", "YEXP_RDV_FAST", "YEXP_MP_QUIET",
              "YEXP_TEX_FIRST_N", "WWHD_DYNAMIC_RES", "YEXP_DYNRES_STEADY", "YEXP_CORE3", "WWHD_DK_ASYNC_COPY",
-             "WWHD_DK_ASYNC_COPY_CORE", "YEXP_SO_CPU", "YEXP_SO_GRAIN", "YEXP_SO_HELPER_CORE", "YEXP_SO_HELPER_SPIN_US")
+             "WWHD_DK_ASYNC_COPY_CORE", "YEXP_SO_CPU", "YEXP_SO_GRAIN", "YEXP_SO_HELPER_CORE", "YEXP_SO_HELPER_SPIN_US",
+             "YEXP_SO_MEMO_INVAL")
 
 
 def train_words(words):
     """The PGO_WORDS a training env sets (env file words + the run's own), for pgo_train_words: 'K=V,K=V' or 'default'."""
-    got = ["%s=%s" % (k, words[k]) for k in sorted(words) if k in PGO_WORDS and _norm(words[k])]
+    # (review p8) an off value is kept as K=0: a training env that turns a built-in default off trained without it
+    got = ["%s=%s" % (k, words[k] if _norm(words[k]) else "0") for k in sorted(words) if k in PGO_WORDS]
     return ",".join(got) or "default"
 
 

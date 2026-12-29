@@ -207,7 +207,7 @@ struct BgWriter {
     std::mutex mu;
     std::vector<uint8_t> pending;
     uint64_t droppedBytes = 0;     // (mu)
-    uint64_t written = 0, textBytes = 0, textRecords = 0;  // (writer thread; read after `done` or at exit)
+    std::atomic<uint64_t> written{0}, textBytes{0}, textRecords{0};  // (writer thread; read at exit: review p8)
     std::atomic<bool> busy{false}, quit{false}, done{false};
     CondVar cv;
     Mutex cvMu;
@@ -215,7 +215,7 @@ struct BgWriter {
     char path[96] = {};
     std::string textPath;           // "" = no text copy
     uint64_t textBase = 0;
-    bool textFailed = false;
+    std::atomic<bool> textFailed{false};
     const char* name = "writer";
 
     void put(const std::vector<uint8_t>& chunk) {
@@ -247,7 +247,10 @@ struct BgWriter {
             FILE* t = fopen(textPath.c_str(), "a");
             if (t) setvbuf(t, buf, _IOFBF, sizeof buf);
             const long at = t ? ftell(t) : 0;
-            if (!t || !yexp_prof_text::chunk_to_text(take.data(), take.size(), t, textBase, &textRecords)) {
+            uint64_t records = 0;
+            const bool ok = t && yexp_prof_text::chunk_to_text(take.data(), take.size(), t, textBase, &records);
+            textRecords += records;
+            if (!ok) {
                 textFailed = true;
                 LOG("[profile] %s: %s not written (%s)", name, textPath.c_str(), t ? "damaged chunk" : "cannot open");
             }
@@ -594,8 +597,19 @@ void start_hitch() {
             LOG("[profile] hitch mode: no frame thread registered yet");
             return;
         }
-        if (g_running.exchange(true)) return;
+        if (g_running.exchange(true)) {
+            // (review p8) a timed run is going: armed again, the next open of the file retries
+            LOG("[profile] hitch mode: a timed run is going; hitch mode not started (retried at the next matching file)");
+            g_hitchFileSeen = false;
+            g_hitchArmed = true;
+            return;
+        }
         compact_locked();
+    }
+    if (g_threadMade) {  // (review p8: a finished timed run's thread, joined and closed as start() does)
+        threadWaitForExit(&g_thread);
+        threadClose(&g_thread);
+        g_threadMade = false;
     }
     // above the game's threads, as "profile"; it runs until the game ends ("profile" refuses meanwhile)
     Result rc = threadCreate(&g_thread, hitch_main, nullptr, nullptr, 64 * 1024, 0x28, sampler_core());
@@ -728,7 +742,7 @@ void hitch_file_opened(const char* path) {
 }
 
 void exit_report() {
-    if (!g_hitchMode.load()) return;
+    if (!g_hitchMode.exchange(false)) return;  // (review p8: no new slow frames queued while the writer drains)
     BgWriter& w = g_hitchWriter;
     const bool drained = w.drain(3000);
     uint64_t droppedBytes, notQueued;
@@ -744,8 +758,8 @@ void exit_report() {
         "%s %llu KiB, text %llu KiB (%llu records%s); %llu KiB dropped, %llu KiB still pending%s",
         (unsigned long long)g_hitchWritten.load(), (unsigned long long)g_hitchTruncated.load(),
         (unsigned long long)notQueued, (unsigned long long)g_hitchSamples.load(), w.path,
-        (unsigned long long)(w.written >> 10), (unsigned long long)(w.textBytes >> 10),
-        (unsigned long long)w.textRecords, w.textFailed ? ", FAILED" : "", (unsigned long long)(droppedBytes >> 10),
+        (unsigned long long)(w.written.load() >> 10), (unsigned long long)(w.textBytes.load() >> 10),
+        (unsigned long long)w.textRecords.load(), w.textFailed.load() ? ", FAILED" : "", (unsigned long long)(droppedBytes >> 10),
         (unsigned long long)(w.pending_bytes() >> 10), drained ? "" : " (the writer did not finish in 3 s)");
 }
 

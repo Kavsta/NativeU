@@ -163,7 +163,6 @@ int check_heap(bool report) {
     yexp::hud::stop();  // (swhd-base) the load overlay's sampler threads end
     yexp::load_boost_stop();  // (swhd-base port) the CPU boost mode back to Normal first, so that
     yexp::gpu_clock_restore();  // the GPU clock put back is the last clock write
-    yexp_exit_reports();  // (base/p8) the hitch sampler's writer finishes; the stream-out kernel table; invalidate callers
     log_flush();
     say("[exit] leaving: %s (frame %llu)", reason, (unsigned long long)render::frame_count());
     if (pgo::training()) pgo::dump_now("the way out");  // (swhd-base port) a SCBL_PGO=GEN build's counters, before the pause
@@ -197,6 +196,12 @@ int check_heap(bool report) {
             say("[exit] last.txt: could not open %s (errno %d)", fresh::kLastTxt, errno);
         }
         fsdevCommitDevice("sdmc");
+    }
+    // (base/p8; review: after the end record, so a hang or fault here still leaves it) the hitch sampler's writer
+    // finishes (3 s at most); the stream-out kernel table; the invalidate callers
+    if (!strstr(reason, "fault") && !strstr(reason, "crash")) {
+        yexp_exit_reports();
+        log_flush();
     }
     // (yexp30fix) the way home: a fresh process (yexp_fresh.h) or the old next load. appletRestartProgram is asked HERE,
     // while every service still runs, as NativeU does: on the console (run b9de753e) the call made after the teardown

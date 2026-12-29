@@ -36,8 +36,8 @@ namespace yexp { extern std::atomic<int> g_shot_second; }
 #ifdef YEXP_HOME
 #include "../../yexp/yexp_keys.h"
 #include "../../yexp/yexp_stats.h"  // (base/p8) the picture writer on the stats' host line
-#include "gx2/yexp_gx2_counts.h"  // (base/p8) dk_captures
 #endif
+#include "gx2/yexp_gx2_counts.h"  // (base/p8) dk_captures (counted in every build: review p8)
 namespace gfxdk {
 
 uint32_t g_capture = 0;

@@ -200,7 +200,11 @@ class EnvCheckTest(unittest.TestCase):
                             "YEXP_IDX_PERSIST=1"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), "YEXP_IDX_KEEP=1,YEXP_IDX_PERSIST=1,YEXP_SO_CPU=1,YEXP_SO_FAST=1")
-        self.assertEqual(c.train_words({"YEXP_STATS": "300", "YEXP_IDX_KEEP": "0"}), "default")
+        self.assertEqual(c.train_words({"YEXP_STATS": "300"}), "default")
+        # (review p8) an off value is recorded: a built-in default turned off is not the default config
+        self.assertEqual(c.train_words({"YEXP_STATS": "300", "YEXP_IDX_KEEP": "0"}), "YEXP_IDX_KEEP=0")
+        self.assertEqual(c.train_words({"YEXP_SO_WHOLE": ""}), "YEXP_SO_WHOLE=0")
+        self.assertIn("YEXP_SO_MEMO_INVAL", c.PGO_WORDS)
         with open(os.path.join(self.pkg, "PACKAGE.txt"), "w") as f:
             f.write("package p (x)\nso_aot_kernels=38\nword_defaults=p8\npgo_train_words=YEXP_SO_CPU=1|YEXP_SO_CPU=1,YEXP_IDX_KEEP=1\n")
         with open(os.path.join(self.pkg, "PKGMETA"), "w") as f:

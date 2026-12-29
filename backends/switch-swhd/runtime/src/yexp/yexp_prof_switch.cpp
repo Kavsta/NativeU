@@ -108,6 +108,7 @@ double events_seconds() {
 // (base/p7) the copies after a sampler run, off the game thread
 struct CopyJob {
     std::string file;
+    bool inlineRun = false;  // (review p8) on the game thread: no wait for the event trace's writer
 };
 void run_copies(CopyJob* job) {
     const uint64_t t0 = armGetSystemTick();
@@ -135,9 +136,14 @@ void run_copies(CopyJob* job) {
         // (base/p8) only once the trace's writer has finished (q-p7/02: copied while it still wrote, copied=0); its own
         // file name, the newest events file as before when it names none
         bool finished = false;
-        for (int i = 0; i < 1800 && !(finished = threads::evtrace_finished(&events)); i++) svcSleepThread(100'000'000);
+        const int waits = job->inlineRun ? 0 : 1800;
+        finished = threads::evtrace_finished(&events);
+        for (int i = 0; i < waits && !finished; i++) {
+            svcSleepThread(100'000'000);
+            finished = threads::evtrace_finished(&events);
+        }
         if (finished && events.empty()) events = newest_events_file();
-        if (!finished) LOG("[yexp-prof] the event trace's writer has not finished after 180 s: not copied");
+        if (!finished) LOG("[yexp-prof] the event trace's writer has not finished%s: not copied", waits ? " after 180 s" : " (copies on the game thread: no wait)");
         else if (!events.empty())
             eventsCopied = done(copy_file(events, yexp::run_file("yexp-events.txt") + ".tmp"), "yexp-events.txt");
     }
@@ -163,6 +169,7 @@ void start_copies(CopyJob* job) {
         return;
     }
     LOG("[yexp-prof] cannot start the copy thread: copies on the game thread");
+    job->inlineRun = true;
     run_copies(job);
 }
 std::atomic<uint64_t> g_swap{0};      // game swaps so far
