@@ -80,6 +80,15 @@ def text_name(name: str) -> str:
     return stem[len("glsl_"):] if stem.startswith("glsl_") else stem
 
 
+def one_per_key(paths):
+    """One text per key and stage (the first by path): the same key from two folders (a run folder and
+    glsl/, or two runs) is the same text, and two jobs on one key would share their work files."""
+    chosen = {}
+    for path in sorted(paths):
+        chosen.setdefault((text_name(path.name), path.name.split(".")[1]), path)
+    return sorted(chosen.values())
+
+
 def compile_one(uam: str, path: Path, work: Path):
     kind = STAGES[path.name.split(".")[-2]]
     text = path.read_bytes()
@@ -105,8 +114,8 @@ def main(argv=None) -> int:
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 4)
     parser.add_argument("--strict", action="store_true", help="fail when any text fails (default: pack the rest, warn)")
     args = parser.parse_args(argv)
-    texts = sorted({p for folder in args.folders for p in Path(folder).glob("*.glsl")
-                    if p.name.count(".") == 2 and p.name.split(".")[1] in STAGES})
+    texts = one_per_key(p for folder in args.folders for p in Path(folder).glob("*.glsl")
+                        if p.name.count(".") == 2 and p.name.split(".")[1] in STAGES)
     entries, failed = {}, []
     with tempfile.TemporaryDirectory() as folder, \
             concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:

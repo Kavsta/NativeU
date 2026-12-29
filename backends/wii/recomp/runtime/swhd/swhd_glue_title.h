@@ -137,7 +137,7 @@ void ppc_trap(Cpu* c, uint32_t addr) {
 
 // The ticker: SWHD's code checks cpu.preempt only, so something must set it. The runtime's own requests
 // (interrupt_budget set to 0 when something is due) are seen here too. WII_SWHD_TICK_US (default 250).
-// Once, after its first 10 s: "swhd: ticker N ticks, M polls in 10 s" (SWHD's code is running and polling).
+// Once, after 10 s worth of ticks: "swhd: ticker N ticks, M polls in S s" (S measured; sleeps overshoot) (SWHD's code is running and polling).
 static _Atomic unsigned long swhd_ticks;
 static long swhd_tick_us(void) {
   const char* v = getenv("WII_SWHD_TICK_US");
@@ -148,6 +148,8 @@ static void* swhd_ticker(void* arg) {
   (void)arg;
   long us = swhd_tick_us();
   unsigned long reported_at = (unsigned long)(10000000 / us);
+  struct timespec began, now;
+  clock_gettime(CLOCK_MONOTONIC, &began);
   for (;;) {
 #ifdef __SWITCH__
     svcSleepThread(us * 1000);
@@ -155,8 +157,12 @@ static void* swhd_ticker(void* arg) {
     usleep((useconds_t)us);
 #endif
     cpu.preempt = 1;
-    if (++swhd_ticks == reported_at)
-      fprintf(stderr, "swhd: ticker %lu ticks, %lu polls in 10 s (every %ld us)\n", (unsigned long)swhd_ticks, swhd_polls, us);
+    if (++swhd_ticks == reported_at) {
+      clock_gettime(CLOCK_MONOTONIC, &now);
+      double seconds = (double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1e9;
+      fprintf(stderr, "swhd: ticker %lu ticks, %lu polls in %.1f s (every %ld us asked)\n", (unsigned long)swhd_ticks, swhd_polls,
+              seconds, us);
+    }
   }
   return 0;
 }

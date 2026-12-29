@@ -302,3 +302,14 @@ class SwhdTicker(unittest.TestCase):
         self.assertIn("void wii_swhd_ticker_start(void)", switch_part)
         self.assertIn('getenv("NX_WII_TICK_CORE")', switch_part)
         self.assertIn("ticker every %ld us on core %d", switch_part)
+
+
+class PackOnePerKey(unittest.TestCase):
+    """Review fix: the same key from two folders is compiled once (two jobs would share work files)."""
+
+    def test_duplicates_dropped(self):
+        tool = load_pack_tool()
+        paths = [Path("b/glsl_00000000000000aa.f.glsl"), Path("a/00000000000000aa.f.glsl"), Path("a/00000000000000aa.v.glsl"),
+                 Path("c/00000000000000bb.f.glsl")]
+        chosen = tool.one_per_key(paths)
+        self.assertEqual(chosen, [Path("a/00000000000000aa.f.glsl"), Path("a/00000000000000aa.v.glsl"), Path("c/00000000000000bb.f.glsl")])
