@@ -17,7 +17,7 @@ No game data, generated game code, shader packs or translated shaders are in thi
 - Release build (`-O3` from the top-level CMakeLists). Optional switches: `YEXP_SWITCH_HIDDEN`, `YEXP_BASE_REG`,
   `SCBL_PGO` (GEN/USE), `YEXP_HOT_ORDER`, `YEXP_HOT_ALIGN`, `YEXP_DEV_TOOLS` (developer tools, below).
 - Player builds leave `YEXP_DEV_TOOLS` OFF (the default): profilers, samplers, the route player, shader export,
-  diagnosis and the remote-test agent are not compiled, and the boot log says `[yexp] debug=off` unless a diagnostic
+  diagnosis and the remote-test agent are not compiled, and the boot log says `[yexp] build=release debug=off` (the file log then keeps error lines only; `YEXP_LOG=1` = all) unless a diagnostic
   word is set. `tools/swhdbase/test_release_defaults.py [--elf build/.../scbl.elf --nm aarch64-none-elf-nm]` checks it.
 
 ## Shader pack (zero live compiles)
