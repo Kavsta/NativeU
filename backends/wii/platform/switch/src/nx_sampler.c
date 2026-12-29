@@ -24,7 +24,14 @@
 #include "nx_census.h"
 #include "nx_wii.h"
 
-extern char __start__[];  // The program's first byte (switch.ld): its base, as loaded.
+// The program's base as loaded: the start of the code mapping that holds this file's code. (switch.ld's
+// __start__ is an absolute 0, not moved with the program: the Ryujinx rig wrote "base 0".)
+static uint64_t program_base(void) {
+  MemoryInfo info;
+  u32 page;
+  if (R_FAILED(svcQueryMemory(&info, &page, (u64)(uintptr_t)&program_base))) return 0;
+  return info.addr;
+}
 
 enum { MAX_THREADS = 12, MAX_FRAMES = 40, HOST_FRAMES = 24, SAMPLE_BYTES = 24 << 20 };
 typedef struct {
@@ -194,7 +201,7 @@ static void sampler(void *unused) {
              (unsigned long long)totals.samples, took, pictures, full ? ", memory full: stopped early" : "", (unsigned long long)totals.failed,
              totals.last_error, totals.samples ? (double)totals.paused_ticks * 1e6 / tick_hz / (double)(totals.samples + totals.failed) : 0.0,
              (double)totals.worst_ticks * 1e6 / tick_hz, pictures ? (double)game_used * 1000.0 / tick_hz / pictures : 0.0);
-  write_file(data, used, threads, (uint64_t)(uintptr_t)__start__);
+  write_file(data, used, threads, program_base());
   free(data);
 out:
   atomic_store(&finished, 1);
