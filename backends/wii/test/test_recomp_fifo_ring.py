@@ -22,6 +22,13 @@ MODES = {
     # Fast bursts shown to the commands thread a block at a time (WII_RECOMP_PIPE_BLOCK): every sync point still sees all.
     "thread, mapped twice, fast, block": {"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_BLOCK": "1024"},
     "thread, plain ring, fast, block": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_BLOCK": "65536"},
+    # The linear pipe (WII_RECOMP_PIPE_LINEAR): stores straight into the ring, bookkeeping later; the same bytes everywhere.
+    "thread, mapped twice, fast, linear": {"WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_LINEAR": "1"},
+    "thread, plain ring, fast, linear": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1", "WII_RECOMP_PIPE_LINEAR": "1"},
+    "thread, plain ring, fast, linear, block 64": {"WII_RECOMP_GX_RING": "copy", "WII_RECOMP_PIPE_FAST": "1",
+                                                   "WII_RECOMP_PIPE_LINEAR": "1", "WII_RECOMP_PIPE_LINEAR_BLOCK": "64"},
+    "inline, fast, linear (needs the thread: stays off)": {"WII_RECOMP_GX_INLINE": "1", "WII_RECOMP_PIPE_FAST": "1",
+                                                           "WII_RECOMP_PIPE_LINEAR": "1"},
 }
 
 
@@ -70,11 +77,16 @@ class FifoRing(unittest.TestCase):
                     modes = re.search(r"modes: threaded (\d), plain ring (\d), fast (\d); bursts (\d+) fast (\d+); "
                                       r"stores (\d+) through hw_write (\d+)", out)
                     threaded, plain, fast, bursts, fast_bursts, stores, calls = map(int, modes.groups())
+                    entries, leaves = map(int, re.search(r"linear: entries (\d+) leaves (\d+)", out).groups())
+                    self.assertEqual(entries > 0, "linear" in mode and "inline" not in mode, out)
+                    self.assertEqual(entries, leaves)
                     self.assertEqual(threaded, 0 if "inline" in mode else 1)
                     self.assertEqual(plain, 1 if "plain" in mode else 0)
                     self.assertEqual(fast, 1 if "fast" in mode else 0)
                     if fast:
                         self.assertGreater(fast_bursts, bursts * 9 // 10)  # Nearly every burst takes the fast path,
+                        if inline_appends and entries:
+                            self.assertLess(calls, stores // 20)  # Linear: a call only at a window's end.
                         if inline_appends:
                             self.assertLess(calls, stores // 3)  # and most stores never reach hw_write.
                         else:
@@ -84,6 +96,23 @@ class FifoRing(unittest.TestCase):
                         self.assertEqual(calls, stores)
                     results[mode] = re.search(r"pipe: .*", out).group(0)
             self.assertEqual(len(set(results.values())), 1, results)
+
+    @unittest.skipUnless(os.environ.get("WII_TEST_PIPE_RECORDING"), "WII_TEST_PIPE_RECORDING=<a .dff> (game data: local only)")
+    def test_a_recorded_stream_reads_the_same_linear_or_not(self):
+        """Differential: a recorded stream's bytes through the old fast path and the linear pipe, byte for byte."""
+        recording = os.environ["WII_TEST_PIPE_RECORDING"]
+        frames = os.environ.get("WII_TEST_PIPE_RECORDING_FRAMES", "120")
+        program = self.build(HERE / "c/test_fifo_ring.c", "-DWII_RECOMP_PIPE_INLINE")
+        results = {}
+        for mode in ("thread, plain ring, fast", "thread, plain ring, fast, linear", "thread, plain ring, fast, linear, block 64",
+                     "thread, mapped twice, fast", "thread, mapped twice, fast, linear"):
+            with self.subTest(mode=mode):
+                out = self.run_program(program, "recorded", recording, frames, env=dict(MODES[mode]), timeout=600)
+                entries = int(re.search(r"linear: entries (\d+)", out).group(1))
+                self.assertEqual(entries > 0, "linear" in mode)
+                results[mode] = re.search(r"recorded: .*", out).group(0)
+        self.assertEqual(len(set(results.values())), 1, results)
+        print(next(iter(results.values())))
 
     def test_the_fifo_tests_in_every_mode(self):
         sources = {"test_fifo.c": [], "test_fifo_reset.c": [], "test_fifo_rare.c": []}
@@ -100,7 +129,8 @@ class FifoRing(unittest.TestCase):
                                 *FLAGS, "-o", str(program)], capture_output=True, text=True)
         if built.returncode:
             self.skipTest("no thread sanitizer: " + built.stderr[-300:])
-        for mode in ("thread, plain ring", "thread, plain ring, fast", "thread, plain ring, fast, block"):
+        for mode in ("thread, plain ring", "thread, plain ring, fast", "thread, plain ring, fast, block",
+                     "thread, plain ring, fast, linear", "thread, plain ring, fast, linear, block 64"):
             env = dict(MODES[mode], TSAN_OPTIONS="halt_on_error=1 second_deadlock_stack=1")
             result = subprocess.run([str(program), "pipe", str(6 << 20)], capture_output=True, text=True, timeout=300,
                                     env=environment(env))

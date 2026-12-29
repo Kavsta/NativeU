@@ -12,6 +12,9 @@ uint32_t gx_vertices_size(int f, int c) { return 0; }
 int gx_read_vertices(const uint8_t *d, int f, int c, Vertex *o) { return c; }
 int main(void) {
   memory_start();
+  static const GxBackend none = {.name = "none"};
+  gx_backend = &none;  // The commands thread asks it for held pictures (it was 0: a crash now and then at exit).
+
   hw_poke(CP_CONTROL, CONTROL_READ_ENABLE | CONTROL_INTERRUPT_ENABLE | CONTROL_LINK, 2);
   graphics_write(PIPE_FIRST, 0x61000000u, 4);  // Half a burst, not yet sent.
   CHECK_EQ(burst_used, 4);

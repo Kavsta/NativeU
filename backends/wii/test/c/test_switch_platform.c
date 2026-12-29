@@ -109,6 +109,11 @@ static void gx_cores(void) {
 }
 
 static void pipe_fast_words(void) {
+  CHECK(nx_wii_word_on("1") && !nx_wii_word_on("0") && !nx_wii_word_on("") && !nx_wii_word_on(0) && !nx_wii_word_on("1 ") && !nx_wii_word_on("yes"));
+  CHECK(nx_wii_mix_core(0, 0xf, 1) == 0 && nx_wii_mix_core("", 0xf, 1) == 0 && nx_wii_mix_core(0, 0xe, 1) == 3);
+  CHECK(nx_wii_mix_core(0, 0x6, 1) == -1 && nx_wii_mix_core("3", 0xf, 1) == 3 && nx_wii_mix_core("1", 0xf, 1) == -1);
+  CHECK(nx_wii_mix_core("4", 0xf, 1) == -1 && nx_wii_mix_core("2x", 0xf, 1) == -1 && nx_wii_mix_core("2", 0xb, 1) == -1);
+  CHECK(nx_wii_mix_core(0, 0xf, 0) == 3);
   CHECK(nx_wii_pipe_fast_word(0, 0) == 0);
   CHECK(nx_wii_pipe_fast_word("0", 0) == 0);
   CHECK(nx_wii_pipe_fast_word("1", 0) && !strcmp(nx_wii_pipe_fast_word("1", 0), "1"));

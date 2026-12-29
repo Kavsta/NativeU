@@ -216,6 +216,22 @@ const char *nx_wii_pipe_fast_word(const char *gx_thread, const char *pipe_fast) 
   return 0;
 }
 
+// The AX mix worker's core (NX_WII_MIX_CORE): a number the process may use that isn't the game's core; unset,
+// 0 if allowed (the main thread's, which only polls the pads), else 3; -1 when none fits.
+int nx_wii_mix_core(const char *word, uint64_t core_mask, int game_core) {
+  if (word && *word) {
+    char *end;
+    long n = strtol(word, &end, 10);
+    return !*end && n >= 0 && n < 4 && (core_mask >> n & 1) && n != game_core ? (int)n : -1;
+  }
+  if ((core_mask & 1) && game_core != 0) return 0;
+  if ((core_mask >> 3 & 1) && game_core != 3) return 3;
+  return -1;
+}
+
+// An engine word (NX_WII_LINEAR_PIPE, NX_WII_MIX_WORKER): on only for exactly "1"; anything else, or none, off.
+int nx_wii_word_on(const char *value) { return value && !strcmp(value, "1"); }
+
 // ---- clocks (nx_clocks.c) ----
 // NX_WII_GPU_MHZ: an official Erista GPU step, as written ("384", "384.0", "460.8"), up to the
 // handheld top the USER allows for tests (460.8); kHz, or 0 for anything else.
