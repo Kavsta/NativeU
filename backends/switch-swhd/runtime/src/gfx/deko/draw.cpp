@@ -9,6 +9,7 @@
 // forget_state), the vertex streams and the draw itself.
 #include "dk_draw.h"
 #include "render_prof.h"
+#include "../../yexp/yexp_word_defaults.h"  // (swhd-base shared1) the YEXP_HUD_DEPTH reader
 
 #include <algorithm>
 #include <array>
@@ -1907,7 +1908,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // Discard only a provably inert depth binding. Keep active tests and
     // writes by matching the depth image to the HUD size for this pass.
     // (swhd-base shared1) YEXP_HUD_DEPTH=1: Color Splash's title default (yexp_word_defaults.h kPmcs); off = package 8
-    static const bool hudDepthRule = [] { const char* e = getenv("YEXP_HUD_DEPTH"); return e && e[0] == '1' && !e[1]; }();
+    static const bool hudDepthRule = yexpwords::exact_one(getenv(yexpwords::kHudDepthWord));
     bool hudDepth = false;
     if (hudDepthRule && depth && colors[0] && colors[0]->hudFull && colors[0] == shown_source() &&
         colors[0]->scale == 1.0f && colors[0]->readFrame == R.frame &&

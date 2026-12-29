@@ -62,13 +62,15 @@ inline constexpr Default kYoshiP6Core3[] = {
 // pmcsmovie rules that are words now (Yoshi keeps package 8's behaviour without them), and the fresh-process exit for
 // unattended runs (harmless without an agent: yexp_fresh.h decides "no agent to go back to"). Speed words of the
 // Yoshi tables are NOT here: each needs its own Color Splash A/B first.
+inline constexpr const char kHudDepthWord[] = "YEXP_HUD_DEPTH";  // draw.cpp reads it through exact_one (below)
 inline constexpr Default kPmcs[] = {
     {"PMCS_TV", "1"},                        // the single screen shows the TV picture (input_switch.cpp)
     {"WWHD_DK_SKIP_TV", "0"},                // the TV picture is drawn
     {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)
     {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)
-    {"YEXP_HUD_DEPTH", "1"},                 // the promoted HUD target keeps its depth (draw.cpp)
-    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h)
+    {kHudDepthWord, "1"},                    // the promoted HUD target keeps its depth (draw.cpp)
+    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h); off only with
+                                             // YEXP_REMOTE_FRESH=0 (NWIIU_NX_REMOTE_FRESH=0 cannot: the two are ORed)
 };
 inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
 

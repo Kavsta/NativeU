@@ -117,11 +117,13 @@ constexpr char kTransMagic[4] = {'W', 'D', 'T', '1'};
 constexpr uint32_t kTransVersion = 5;  // (swhd-base) 5: slots SQ_VTX_SEMANTIC_CLEAR clears are no input (yexpcanon); 4: no comment for unused attributes (other GLSL hashes); (this fork, #37) 2: exact keys (variant_core), the exports mask in each record; (scbl-nx) 3: the decompiler's ALU_BREAK fix
 #ifdef YEXP_HOME
 // (swhd-base shared1) YEXP_PACK_REQUIRED=1: a bad pack ends an unattended run at boot (yexp_fresh.h), the way the exit
-// chord does (clean return to the agent), before the game's first draws compile live
+// chord does (clean return to the agent). It only asks for the exit: the game runs on until the main loop's next turn
+// plus the exit wait (~1.3 s), so a few title-screen shaders may still compile live in that window; the run's verdict
+// is the exit reason. Not gated: a matching pack whose records do not load or fit (those log their own lines).
 static void pack_gate(yexp::fresh::Pack p, const char* what) {
     if (!yexp::fresh::pack_gate_leaves(getenv(yexp::fresh::kPackWord), p)) return;
     const char* reason = yexp::fresh::pack_reason(p);
-    LOG("[yexp-pack] PACK REQUIRED (YEXP_PACK_REQUIRED=1): %s (%s): leaving at boot, nothing compiled live on purpose",
+    LOG("[yexp-pack] PACK REQUIRED (YEXP_PACK_REQUIRED=1): %s (%s): leaving at boot (the run is not a measurement)",
         reason, what);
     yexp::request_exit(reason);
 }

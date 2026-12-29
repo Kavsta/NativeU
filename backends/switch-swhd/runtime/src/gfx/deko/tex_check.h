@@ -40,6 +40,10 @@ inline bool tex_per_use() {
     static const bool on = tex_per_use_parse(getenv("YEXP_TEX_PER_USE"));
     return on;
 }
+// the intermittent probe's input: only with the word, a texture not checked in the frame before this one
+inline bool tex_intermittent(bool perUse, uint64_t lastCheckedFrame, uint64_t frame) {
+    return perUse && lastCheckedFrame + 1 != frame;
+}
 inline uint64_t tex_phase(bool perUse, uint64_t frame, uint32_t address, uint32_t visits) {
     return perUse ? uint64_t(texture_phase(address, visits)) : frame + ((address * 0x9E3779B1u) >> 20);
 }

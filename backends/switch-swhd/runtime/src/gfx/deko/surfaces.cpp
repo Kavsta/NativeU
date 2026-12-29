@@ -745,7 +745,7 @@ void upload_surface(Surface* s) {
     if (!s || !s->img.valid || s->gpuWritten) return;
     if (s->lastCheckedFrame == R.frame) return;
     const bool perUse = tex_per_use();  // (swhd-base shared1) YEXP_TEX_PER_USE, tex_check.h
-    const bool intermittent = perUse && s->lastCheckedFrame + 1 != R.frame;
+    const bool intermittent = tex_intermittent(perUse, s->lastCheckedFrame, R.frame);
     s->lastCheckedFrame = R.frame;
     // Textures the game changes without GX2Invalidate are found by sampling: every frame for one that
     // changed in the last 64 frames, else every 4th use. Invalidated ones (dirty) are checked fully

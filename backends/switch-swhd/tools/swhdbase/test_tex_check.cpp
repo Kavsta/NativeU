@@ -150,13 +150,17 @@ int main() {
             for (uint32_t re : {0u, 1u, 7u})
                 for (uint64_t f = 7000; f < 7000 + 600; f++) {
                     const uint64_t ph = tex_phase(false, f, 0x2468A000u, 0);
-                    const TexCheckIn on{f, ph, false, 65536, re, 6900, false};
-                    TexCheckIn p8 = on;  // the p8 struct had no intermittent field (= false)
+                    // what upload_surface passes with the word off, a texture last checked long ago (a gap)
+                    const TexCheckIn off{f, ph, false, 65536, re, 6900, tex_intermittent(false, f - 5, f)};
                     total++;
-                    same += tex_check(on, n) == tex_check(p8, n);
+                    same += !off.intermittent;
+                    if (n == 32) same -= tex_check(off, n) != old_rule(off);  // = the rule before the word (N = 32)
                     CHECK(ph == f + ((0x2468A000u * 0x9E3779B1u) >> 20));
                 }
         CHECK(same == total);
+        // tex_intermittent: never without the word; with it, only after a gap
+        CHECK(!tex_intermittent(false, 10, 12) && !tex_intermittent(false, 11, 12));
+        CHECK(tex_intermittent(true, 10, 12) && !tex_intermittent(true, 11, 12) && tex_intermittent(true, 12, 12));
         // the intermittent probe only fires with the word on: a texture changed twice before, seen after a gap
         CHECK(tex_check({6005, 6005 + 1, false, 65536, 2, 10, true}, 256) == TexCheck::Sparse);
         CHECK(tex_check({6005, 6005 + 1, false, 65536, 2, 10, false}, 256) == TexCheck::Skip);

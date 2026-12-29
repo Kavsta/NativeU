@@ -216,6 +216,9 @@ static void test_pmcs_table() {
     CHECK(!std::strcmp(word(x, "PMCS_TV"), "0") && !std::strcmp(word(x, "YEXP_REMOTE_FRESH"), "0") && n == 6);
     CHECK(gfxdk::tex_per_use_parse(word(p, "YEXP_TEX_PER_USE")) && !gfxdk::tex_per_use_parse(word(y, "YEXP_TEX_PER_USE")));
     CHECK(!std::strcmp(yexpwords::kPmcsMarker, "word defaults pmcs-s1"));
+    // YEXP_HUD_DEPTH: draw.cpp reads kHudDepthWord through exact_one: on for Color Splash, off for Yoshi
+    CHECK(!std::strcmp(yexpwords::kHudDepthWord, "YEXP_HUD_DEPTH"));
+    CHECK(yexpwords::exact_one(word(p, yexpwords::kHudDepthWord)) && !yexpwords::exact_one(word(y, yexpwords::kHudDepthWord)));
 }
 
 int main() {

@@ -38,6 +38,8 @@ MUTATIONS = [
     ("off path counts uses", "return perUse ? uint64_t(texture_phase(address, visits)) : frame +", "return perUse ? uint64_t(texture_phase(address, visits)) : visits + frame +"),
     ("off path without stagger", ": frame + ((address * 0x9E3779B1u) >> 20);", ": frame;"),
     ("per-use ignored", "return perUse ? uint64_t(texture_phase(address, visits))", "return false ? uint64_t(texture_phase(address, visits))"),
+    ("intermittent without the word", "return perUse && lastCheckedFrame + 1 != frame;", "return lastCheckedFrame + 1 != frame;"),
+    ("intermittent every visit", "return perUse && lastCheckedFrame + 1 != frame;", "return perUse;"),
     ("intermittent probe lost", "if (s.intermittent && s.reuploads > 1", "if (false && s.reuploads > 1"),
 ]
 

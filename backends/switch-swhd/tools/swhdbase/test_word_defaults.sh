@@ -73,12 +73,13 @@ pmcs tv off|{"PMCS_TV", "1"},|{"PMCS_TV", "0"},
 pmcs skip tv on|{"WWHD_DK_SKIP_TV", "0"},|{"WWHD_DK_SKIP_TV", "1"},
 pmcs replicate gone|    {"YEXP_SINGLE_CHANNEL_REPLICATE", "1"},  // R8 / L8 views replicate their channel (surfaces.cpp)|
 pmcs per use gone|    {"YEXP_TEX_PER_USE", "1"},               // texture check schedule per use + intermittent probe (tex_check.h)|
-pmcs hud depth off|{"YEXP_HUD_DEPTH", "1"},|{"YEXP_HUD_DEPTH", "0"},
+pmcs hud depth off|{kHudDepthWord, "1"},|{kHudDepthWord, "0"},
 pmcs fresh gone|    {"YEXP_REMOTE_FRESH", "1"},              // a remote run returns through a fresh process (yexp_fresh.h)|
 pmcs table never|    if (title == Title::pmcs) k += apply(kPmcs|    if (false) k += apply(kPmcs
 pmcs table for yoshi|    if (title == Title::pmcs) k += apply(kPmcs|    if (title != Title::other) k += apply(kPmcs
-pmcs speed word|    {"YEXP_HUD_DEPTH", "1"},|    {"YEXP_HUD_DEPTH", "1"}, {"YEXP_RDV_FAST", "1"},
+pmcs speed word|    {kHudDepthWord, "1"},|    {kHudDepthWord, "1"}, {"YEXP_RDV_FAST", "1"},
 bool form maps wrong|yoshi ? Title::yoshi : Title::other|yoshi ? Title::yoshi : Title::pmcs
+hud depth name|"YEXP_HUD_DEPTH";|"YEXP_HUD_DEPT";
 pmcs marker|"word defaults pmcs-s1"|"word defaults pmcs"
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]
