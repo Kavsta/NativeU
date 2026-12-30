@@ -62,7 +62,8 @@ typedef struct {
 void nx_remote_parse_args(int count, char **words, NxRemoteArgs *args);
 // "a b  c" -> words (pointers into `text`, which is changed); at most `most`. Returns the count.
 int nx_remote_split_words(char *text, char **words, int most);
-// The value of KEY in a KEY=VALUE file, nothing else read or set. 1 when found.
+// The value of KEY in a KEY=VALUE file (any line length, nx_env_line.h), nothing else read or set. 1 when found,
+// 0 when not, -1 when the value is too long for `out` or over NX_ENV_LINE_MAX (nothing written: never a cut value).
 int nx_remote_env_value(const char *path, const char *key, char *out, size_t size);
 int nx_remote_word_on(const char *value);  // "1" only.
 // The fresh way home wanted: the word when set, else yes exactly when the kit launched us (it can only

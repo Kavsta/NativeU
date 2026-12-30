@@ -33,6 +33,9 @@ int nx_wii_word_on(const char *value);
 int nx_wii_mix_core(const char *word, uint64_t core_mask, int game_core);
 void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int16_t *out);
 int nx_wii_load_env(const char *path);              // KEY=VALUE lines; set variables keep their value.
+// Lines nx_wii_load_env did NOT set because they are over NX_ENV_LINE_MAX - 1 characters (nx_env_line.h), all calls
+// so far; *first names the first (KEY, line, file). The caller logs "env value truncated" (12-30: long inline routes).
+int nx_wii_env_cut(const char **first);
 uint64_t nx_glsl_key(int kind, const char *text);    // A shader text's key (FNV-1a 64, salted by stage).
 char *nx_dirname(char *path);                        // POSIX dirname.
 // Clocks (nx_clocks.c: NX_WII_GPU_MHZ, NX_WII_CPU_MHZ, NX_WII_LOAD_BOOST), tested on the host.

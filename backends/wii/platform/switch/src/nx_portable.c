@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include "nx_wii.h"
+#include "nx_env_line.h"
 #include "nx_census.h"
 #include "nx_dev.h"
 #include "../../../recomp/runtime/gx_zones.h"
@@ -29,23 +30,39 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
   last[0] = in[(in_frames - 1) * 2], last[1] = in[(in_frames - 1) * 2 + 1];
 }
 
-// One KEY=VALUE a line; an existing variable keeps its value. Returns how many were read.
+// One KEY=VALUE a line, any length up to NX_ENV_LINE_MAX - 1 (nx_env_line.h); an existing variable keeps its value.
+// A longer line is NOT set (a cut route or path would run wrong without a word): it is logged loudly instead.
+// Returns how many were read.
+static char cut_note[256];
+static int cuts;
+int nx_wii_env_cut(const char **first) {
+  if (first) *first = cut_note;
+  return cuts;
+}
+
 int nx_wii_load_env(const char *path) {
   FILE *file = fopen(path, "r");
   if (!file) return 0;
-  char line[512];
-  int count = 0;
-  while (fgets(line, sizeof line, file)) {
-    line[strcspn(line, "\r\n")] = 0;
+  char *line = 0;
+  size_t capacity = 0;
+  int count = 0, cut = 0, number = 0;
+  while (nx_env_read_line(file, &line, &capacity, &cut) >= 0) {
+    number++;
     char *start = line;
     while (*start == ' ' || *start == '\t') start++;
     if (!*start || *start == '#') continue;
     char *equals = strchr(start, '=');
     if (!equals || equals == start) continue;
     *equals = 0;
+    if (cut) {  // the caller logs it (nx_wii_env_cut): this file links into host tools without the log
+      cuts++;
+      if (cuts == 1) snprintf(cut_note, sizeof cut_note, "%.80s (line %d of %.120s)", start, number, path);
+      continue;
+    }
     setenv(start, equals + 1, 0);
     count++;
   }
+  free(line);
   fclose(file);
   return count;
 }
