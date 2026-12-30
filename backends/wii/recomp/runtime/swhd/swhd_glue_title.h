@@ -34,7 +34,30 @@ static PpcFunc swhd_search(uint32_t address, int* at) {
   }
   return 0;
 }
-#ifdef WII_SWHD_FIND_CACHE
+#if defined(WII_SWHD_FIND_PAIRS)
+// (build option NX_WII_SWHD_FIND_PAIRS, kirbyicache; in place of WII_SWHD_FIND_CACHE) the table by address holds the
+// address and the function together, one 64-bit word a slot (address << 32 | the function's offset from
+// swhd_pair_anchor), so a hit is one load, not two dependent ones (the A57 stalled on both: kb-prof3). A slot is read
+// and written whole (another thread sees old, new or empty, never a mix); 0 = empty (an entry that packs to 0 is not
+// kept: it is searched again, still right); a function too far from the anchor for 32 bits is not kept either.
+#define SWHD_FIND_SLOTS 16384u
+static uint64_t swhd_find_pair[SWHD_FIND_SLOTS];
+static inline uint32_t swhd_find_hash(uint32_t address) { return (address >> 2 ^ address >> 15) & (SWHD_FIND_SLOTS - 1); }
+static void swhd_pair_anchor(Cpu* c) { (void)c; }
+static PpcFunc swhd_find(uint32_t address) {
+  SWHD_COUNT(SWHD_N_FIND);
+  uint64_t* slot = &swhd_find_pair[swhd_find_hash(address)];
+  uint64_t w = __atomic_load_n(slot, __ATOMIC_RELAXED);
+  if (w && (uint32_t)(w >> 32) == address) return (PpcFunc)((uintptr_t)swhd_pair_anchor + (uintptr_t)(intptr_t)(int32_t)(uint32_t)w);
+  int at;
+  PpcFunc f = swhd_search(address, &at);
+  if (f) {
+    intptr_t d = (intptr_t)((uintptr_t)f - (uintptr_t)swhd_pair_anchor);
+    if (d == (intptr_t)(int32_t)d) __atomic_store_n(slot, (uint64_t)address << 32 | (uint32_t)(int32_t)d, __ATOMIC_RELAXED);
+  }
+  return f;
+}
+#elif defined(WII_SWHD_FIND_CACHE)
 // (build option NX_WII_SWHD_FIND_CACHE) a site cache's miss (a site that calls several targets, ~0.7 ms a picture on
 // the hw9 profile) looks in a table by address first: one 32-bit word per slot (the table's index + 1), checked
 // against the table, so a slot another thread is writing reads as old, new or empty, never as a wrong function.
@@ -170,6 +193,9 @@ PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function) 
   *site_function = f;
   return f;
 }
+#ifdef WII_SWHD_ICACHE
+#include "swhd_icache.h"
+#endif
 void ppc_unimplemented(Cpu* c, uint32_t addr, uint32_t insn) {
   (void)insn;
   swhd_cr_out(c);
@@ -221,6 +247,44 @@ static void swhd_tick(void) {
   }
   cpu.preempt = 1;
 }
+#ifdef WII_SWHD_ITRACE
+// Dev trace (kirbyicache): (site - &swhd_itrace_on) << 32 | target per indirect call / jump, in a window.
+volatile int swhd_itrace_on;
+static uint64_t* swhd_itrace_buf;
+static size_t swhd_itrace_n, swhd_itrace_cap = (size_t)1 << 25;
+void swhd_itrace(const void* site, uint32_t target) {
+  if (swhd_itrace_n < swhd_itrace_cap)
+    swhd_itrace_buf[swhd_itrace_n++] = (uint64_t)(uint32_t)((uintptr_t)site - (uintptr_t)&swhd_itrace_on) << 32 | target;
+}
+static void swhd_itrace_tick(void) {
+  static int state;  // 0 waiting, 1 on, 2 done
+  static int parsed;
+  static double start, secs;
+  static char path[512];
+  static struct timespec t0;
+  struct timespec now;
+  if (state == 2) return;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  if (!parsed) {
+    parsed = 1;
+    const char* v = getenv("WII_SWHD_ITRACE");
+    if (!v || sscanf(v, "%511[^,],%lf,%lf", path, &start, &secs) != 3 || start < 0 || secs <= 0) { state = 2; return; }
+    swhd_itrace_buf = malloc(swhd_itrace_cap * sizeof(uint64_t));
+    if (!swhd_itrace_buf) { state = 2; return; }
+    t0 = now;
+  }
+  double t = (double)(now.tv_sec - t0.tv_sec) + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
+  if (state == 0 && t >= start) { state = 1; swhd_itrace_on = 1; fprintf(stderr, "swhd itrace: on at %.1f s\n", t); }
+  else if (state == 1 && (t >= start + secs || swhd_itrace_n >= swhd_itrace_cap)) {
+    swhd_itrace_on = 0;
+    state = 2;
+    usleep(2000);
+    FILE* f = fopen(path, "wb");
+    if (f) { fwrite(swhd_itrace_buf, sizeof(uint64_t), swhd_itrace_n, f); fclose(f); }
+    fprintf(stderr, "swhd itrace: %zu events in %.2f s -> %s (site base %p)\n", swhd_itrace_n, t - start, path, (void*)&swhd_itrace_on);
+  }
+}
+#endif
 #ifdef WII_SWHD_COUNT
 // About once a second (by the clock, as sleeps overshoot): the counts since the last line, scaled to one second
 // (read without a lock: dev numbers, a count may be off by a few). "swhd count/s:" lines; per picture = these / fps.
@@ -240,8 +304,8 @@ static void swhd_count_line(long us) {
   double polls = (double)(swhd_polls - last_polls) / s;
   last_polls = swhd_polls;
   fprintf(stderr, "swhd count/s: enter %.0f loop %.0f icall %.0f icall_miss %.0f ijump %.0f ijump_miss %.0f find %.0f search %.0f "
-          "runtime %.0f polls %.0f poll_loop %.0f\n", d[SWHD_N_ENTER], d[SWHD_N_LOOP], d[SWHD_N_ICALL], d[SWHD_N_ICALL_MISS],
-          d[SWHD_N_IJUMP], d[SWHD_N_IJUMP_MISS], d[SWHD_N_FIND], d[SWHD_N_FIND_SEARCH], d[SWHD_N_RUNTIME], polls, d[SWHD_N_POLL_LOOP]);
+          "runtime %.0f polls %.0f poll_loop %.0f ways_miss %.0f\n", d[SWHD_N_ENTER], d[SWHD_N_LOOP], d[SWHD_N_ICALL], d[SWHD_N_ICALL_MISS],
+          d[SWHD_N_IJUMP], d[SWHD_N_IJUMP_MISS], d[SWHD_N_FIND], d[SWHD_N_FIND_SEARCH], d[SWHD_N_RUNTIME], polls, d[SWHD_N_POLL_LOOP], d[SWHD_N_WAYS_MISS]);
 }
 #endif
 static void* swhd_ticker(void* arg) {
@@ -257,6 +321,9 @@ static void* swhd_ticker(void* arg) {
     usleep((useconds_t)us);
 #endif
     swhd_tick();
+#ifdef WII_SWHD_ITRACE
+    swhd_itrace_tick();
+#endif
 #ifdef WII_SWHD_COUNT
     swhd_count_line(us);
 #endif
@@ -276,6 +343,8 @@ static void* swhd_ticker(void* arg) {
 }
 // The build options SWHD's code was compiled with (CMake NX_WII_BASE_REG, NX_WII_SWHD_MEM_INLINE,
 // NX_WII_SWHD_FIND_CACHE, NX_WII_HIDDEN), for the log: proof of which arm a run had.
+#define SWHD_STR_(x) #x
+#define SWHD_STR(x) SWHD_STR_(x)
 static const char* swhd_build_options(void) {
   return ""
 #ifdef WII_SWHD_BASE_REG
@@ -284,8 +353,13 @@ static const char* swhd_build_options(void) {
 #ifdef WII_SWHD_MEM_INLINE
          " mem-inline"
 #endif
-#ifdef WII_SWHD_FIND_CACHE
+#if defined(WII_SWHD_FIND_PAIRS)
+         " find-pairs"
+#elif defined(WII_SWHD_FIND_CACHE)
          " find-cache"
+#endif
+#ifdef WII_SWHD_ICACHE
+         " icache-" SWHD_STR(WII_SWHD_ICACHE)
 #endif
 #ifdef WII_SWHD_COUNT
          " count"
