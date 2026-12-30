@@ -31,6 +31,7 @@ generic set on; its address lines are the rows the title expects), WII_RECOMP_NA
 Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX_WII_TICK_CORE.
 NX_WII_TICK_DEADLINE=1 (run time, default off): the ticker asks for a check only when something is due, 1 ms apart at
 most (interrupts.c). WII_SWHD_HOOK_LAZY_CR=1 (translation, default off): see HOOK_LAZY_CR.
+WII_SWHD_WB_CLEAN=1, WII_SWHD_MFCR_BIT=1 (translation, default off; kirbyhotfn): see hotfn.py.
 WII_REGCC=1 (translation, default off; kirbyregcc): SWHD's register calling convention (swhd-base tools/recomp/regcc.py,
 word SWHD_REGCC): s_X_rc(Cpu*, r3..r9) returning r3/r4 for the functions it can prove, s_X the register-file wrapper.
 """
@@ -46,6 +47,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import yoshicpu  # noqa: E402
 import fifofast  # noqa: E402  (kirbywgpipe)
+import hotfn  # noqa: E402  (kirbyhotfn)
+hotfn.setup_env()  # (WII_SWHD_WB_CLEAN: SWHD's word, read when its modules load below)
 if yoshicpu.active():
     yoshicpu.drop_codegen2_words()
 
@@ -77,6 +80,8 @@ import ppc2c  # noqa: E402
 import recomp  # noqa: E402
 import rawstore  # noqa: E402
 import stackplain  # noqa: E402
+import leaflocal  # noqa: E402
+hotfn.check_translator(leaflocal)
 
 import swhd_gqr  # noqa: E402  (this folder: GQR0 as plain floats, WII_SWHD_GQR_STATIC)
 import swhd_tables  # noqa: E402  (this folder: switch statements, WII_SWHD_JT_SWITCH)
@@ -551,6 +556,8 @@ def main():
         yoshicpu.apply(generated, data, r.sorted_entries, r.hooks)
     if fifofast.active():  # (kirbywgpipe) after the model's renames: only checked stores are rewritten
         fifofast.apply(generated)
+    if hotfn.wb_clean() or hotfn.mfcr_bit():  # (kirbyhotfn)
+        hotfn.apply(generated)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

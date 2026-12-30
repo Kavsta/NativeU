@@ -505,6 +505,48 @@ static inline uint32_t ppc_cr_pack8(const uint8_t* p) {
 static inline __attribute__((always_inline)) uint32_t ppc_mfcr(const Cpu* c) {
     return ppc_cr_pack8(c->crb) << 24 | ppc_cr_pack8(c->crb + 8) << 16 | ppc_cr_pack8(c->crb + 16) << 8 | ppc_cr_pack8(c->crb + 24);
 }
+/* (kirbyhotfn) WII_SWHD_MFCR_BIT=1 (translate/hotfn.py): mfcr directly followed by an rlwinm taking one bit,
+ * rotl32(ppc_mfcr(c), n) & 1, is CR bit (n + 31) & 31: its byte's low bit, as ppc_cr_pack8 takes it (n 1..31). */
+#ifdef WII_SWHD_HOTFN_CHECK
+/* (a dev translation, WII_SWHD_HOTFN_CHECK=1) both ways, compared: "hotfn-check" lines on stderr */
+#include <stdio.h>
+__attribute__((weak)) uint64_t swhd_hotfn_checks[4];  /* mfcr bits checked, differing; clean registers checked, differing */
+static __attribute__((noinline, unused)) void swhd_hotfn_report(int kind, int n, uint32_t pc) {
+    swhd_hotfn_checks[2 * kind + 1]++;
+    if (swhd_hotfn_checks[2 * kind + 1] <= 20)
+        fprintf(stderr, "hotfn-check DIFFER: %s %d (lr %08x)\n", kind ? "clean register" : "mfcr bit", n, pc);
+}
+__attribute__((weak, unused)) void swhd_hotfn_summary(void) {
+    fprintf(stderr, "hotfn-check: mfcr bits %llu (differ %llu), clean registers %llu (differ %llu)\n",
+            (unsigned long long)swhd_hotfn_checks[0], (unsigned long long)swhd_hotfn_checks[1],
+            (unsigned long long)swhd_hotfn_checks[2], (unsigned long long)swhd_hotfn_checks[3]);
+}
+/* every 2^24 checks and once at exit (each file registers the destructor: the shared flag prints it once) */
+__attribute__((weak)) int swhd_hotfn_exit_done;
+__attribute__((weak, destructor, unused)) void swhd_hotfn_at_exit(void) {
+    if (!swhd_hotfn_exit_done) { swhd_hotfn_exit_done = 1; swhd_hotfn_summary(); }
+}
+static __attribute__((noinline, unused)) void swhd_hotfn_tick(int kind) {
+    if ((++swhd_hotfn_checks[2 * kind] & 0xffffff) == 0) swhd_hotfn_summary();
+}
+static inline __attribute__((always_inline)) uint32_t swhd_mfcr_bit_checked(Cpu* c, int n) {
+    uint32_t fast = (uint32_t)(c->crb[(n + 31) & 31] & 1u), full = rotl32(ppc_mfcr(c), (uint32_t)n) & 1u;
+    swhd_hotfn_tick(0);
+    if (fast != full) swhd_hotfn_report(0, n, c->lr);
+    return full;
+}
+#define PPC_MFCR_BIT(c, n) swhd_mfcr_bit_checked((c), (n))
+/* WII_SWHD_WB_CLEAN's check form (swhd-base leaflocal.py WB_CLEAN_CHECK): a register held clean at a call must be the
+ * register file's value (floats bit for bit, both halves) */
+#define PPC_WB_CHECK_R(c, n, v) do { swhd_hotfn_tick(1); if ((c)->r[n] != (v)) swhd_hotfn_report(1, (n), (c)->lr); } while (0)
+#define PPC_WB_CHECK_F(c, n, v0, v1) do {                                                                  \
+        double a_ = (c)->f[n], b_ = (c)->p[n], x_ = (v0), y_ = (v1);                                      \
+        swhd_hotfn_tick(1);                                                                               \
+        if (memcmp(&a_, &x_, 8) || memcmp(&b_, &y_, 8)) swhd_hotfn_report(1, 32 + (n), (c)->lr);         \
+    } while (0)
+#else
+#define PPC_MFCR_BIT(c, n) ((uint32_t)((c)->crb[((n) + 31) & 31] & 1u))
+#endif
 static inline void ppc_mtcrf(Cpu* c, uint32_t crm, uint32_t v) {
     for (int f = 0; f < 8; f++)
         if (crm & (0x80u >> f))
