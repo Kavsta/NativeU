@@ -1,5 +1,6 @@
 """Synthetic Git repositories only: switch_swhd_sync.py replay / check / pins."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -235,9 +236,43 @@ class SharedTreeTest(unittest.TestCase):
             self.assertTrue((BACKENDS / "switch-swhd" / rel).is_file(), rel)
 
     def test_color_splash_guide_matches_tree(self):
-        # the guide NativeU links under backends/switch-pmcs is the copy the assembled tree carries
-        self.assertEqual((BACKENDS / "switch-pmcs/docs/PMCS-HANDHELD.md").read_bytes(),
-                         (BACKENDS / "switch-swhd/docs/PMCS-HANDHELD.md").read_bytes())
+        # Only the relative link to the handheld tools differs between the two guide locations.
+        guide = BACKENDS / "switch-pmcs/docs/PMCS-HANDHELD.md"
+        source = BACKENDS / "switch-swhd/docs/PMCS-HANDHELD.md"
+        path = "tools/swhdbase/pmcs-handheld/"
+        self.assertTrue((guide.parent / "../../switch-swhd" / path).is_dir())
+        self.assertEqual(guide.read_bytes(), source.read_bytes().replace(
+            f"](../{path})".encode(), f"](../../switch-swhd/{path})".encode()))
+
+    def test_shared_host_fixtures(self):
+        # The source overlay is byte-for-byte upstream. Check that both fixture fixes still
+        # apply and that losing a stub called only by a title trips the headless audio test.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "tools/swhdbase"
+            scripts.mkdir(parents=True)
+            for name in ("test_headless_audio.py", "test_yexp_pack.sh"):
+                shutil.copy2(BACKENDS / "switch-swhd/tools/swhdbase" / name, scripts / name)
+            patch = BACKENDS / "switch-pmcs/tests/shared-host-tests.patch"
+            subprocess.run(["git", "apply", "--whitespace=error", patch], cwd=root, env=ENV, check=True)
+            src = root / "runtime/src"
+            title = root / "titles/pmcs/src"
+            for folder in (src / "scbl", src / "yexp", title):
+                folder.mkdir(parents=True)
+            (src / "audio_out.h").write_text("float master_volume();\nvoid stats();\n")
+            (src / "yexp/shared.cpp").write_text("audio::stats();")
+            (title / "lab_frames.cpp").write_text("audio::master_volume();")
+            stubs = src / "scbl/stubs.cpp"
+            code = "namespace audio {\nvoid stats() {}\nfloat master_volume() { return 1; }\n}  // namespace audio\n"
+            stubs.write_text(code)
+            cmd = [sys.executable, "-I", "-B", scripts / "test_headless_audio.py"]
+            subprocess.run(cmd, cwd=root, env=ENV, check=True, capture_output=True)
+            for stub in ("void stats() {}", "float master_volume() { return 1; }"):
+                stubs.write_text(code.replace(stub, ""))
+                self.assertNotEqual(subprocess.run(cmd, cwd=root, env=ENV, capture_output=True).returncode, 0)
+            subprocess.run(["git", "apply", "-R", patch], cwd=root, env=ENV, check=True)
+            for path in scripts.iterdir():
+                self.assertEqual(path.read_bytes(), (BACKENDS / "switch-swhd/tools/swhdbase" / path.name).read_bytes())
 
     def test_one_pinned_tree(self):
         text = (BACKENDS / "switch-pmcs/prepare.py").read_text()

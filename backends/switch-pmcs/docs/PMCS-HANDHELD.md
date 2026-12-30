@@ -26,7 +26,7 @@ shot still exceed the 33.33 ms budget. Both profiles are opt-in test configurati
    python3 tools/swhdbase/pmcs_movie_drain.py build/gen/code_036.c
    ```
 
-3. Choose a [profile](../tools/swhdbase/pmcs-handheld/), copy it to a separate
+3. Choose a [profile](../../switch-swhd/tools/swhdbase/pmcs-handheld/), copy it to a separate
    `env.txt` and supply your own `YEXP_GAME_DIR`, empty private `YEXP_SAVE_DIR`,
    `YEXP_DKSH_PACK` and `YEXP_ROUTE` pointing to the provided `route.txt`.
    These examples automate input, capture frames and exit after the measurement.
@@ -60,7 +60,7 @@ shot still exceed the 33.33 ms budget. Both profiles are opt-in test configurati
 
 ## Private shader conversion
 
-Use [the host tools](../tools/swhdbase/pmcs-handheld/) with trusted local inputs.
+Use [the host tools](../../switch-swhd/tools/swhdbase/pmcs-handheld/) with trusted local inputs.
 `mac_to_dksh.py` reads NativeU WSSC source records and uses the Switch compiler.
 Metal binaries cannot serve as DKSH. `first_visit_pack.py` also resolves the NativeU
 EU recipe list against the extracted game. The checked set covers 1,337 recipes,
