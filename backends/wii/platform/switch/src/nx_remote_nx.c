@@ -32,6 +32,7 @@
 #include "nx_census.h"
 #include "nx_remote.h"
 #include "nx_dev.h"
+#include "nx_goto_logic.h"
 #include "nx_wii.h"
 
 void nx_clocks_put_back(void);  // nx_clocks.c
@@ -59,6 +60,9 @@ static uint8_t debug_stack[0x4000] __attribute__((aligned(0x1000)));
 static _Atomic Handle game_handle;
 static _Atomic uint64_t mark_tick;  // the level mark (0: none yet)
 static const char *mark_part;
+static char goto_mark[32];  // (kirbygoto) NX_WII_GOTO_*: the stage's folder as the mark, its seconds, a used-up list
+static double goto_seconds;
+static int goto_list_done;
 static int file_log;
 
 static double seconds_since(uint64_t tick) { return (double)(armGetSystemTick() - tick) / (double)armGetSystemTickFreq(); }
@@ -276,6 +280,7 @@ static void exit_main(void *unused) {
   nx_run_control_init(&rc, exit_after_s, frames ? (unsigned)strtoul(frames, 0, 10) : 0, watchdog_s);
   const char *after_mark = getenv("NX_WII_EXIT_AFTER_MARK_S");
   if (after_mark) rc.exit_after_mark_s = atof(after_mark);
+  else if (goto_seconds > 0) rc.exit_after_mark_s = goto_seconds;
   const char *measure = getenv("NX_WII_MEASURE_S");
   if (measure && !nx_remote_measure_words(measure, &rc.measure_from, &rc.measure_to))
     say("[remote] NX_WII_MEASURE_S=%s refused (want <from>,<to> seconds after the mark)", measure);
@@ -403,8 +408,10 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
   const char *hang = getenv("NX_WII_GPU_HANG_S");
   gpu_hang_s = hang ? atof(hang) : remote ? 20 : 0;
   file_log = nx_remote_word_on(getenv("NX_WII_FILE_LOG"));
+  nx_goto_start(goto_mark, sizeof goto_mark, &goto_seconds, &goto_list_done);
   mark_part = getenv("NX_WII_MARK_FILE");
   if (mark_part && !*mark_part) mark_part = 0;
+  if (!mark_part && goto_mark[0]) mark_part = goto_mark;
   if (file_log || mark_part) drive_file_read_hook = file_read;
   if (args.rejected) nx_wii_log("[remote] agent words refused: %s (a normal launch)", args.rejected);
   if (remote) {
@@ -422,12 +429,13 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
   // Priority 0x2b: above the game's 0x2c, so a spinning game thread doesn't keep it off its core.
   int wanted = remote || getenv("NX_WII_EXIT_AFTER_S") || getenv("YEXP_EXIT_AFTER_S") || getenv("NX_WII_WATCHDOG_S") ||
                getenv("YEXP_WATCHDOG_S") || getenv("NX_WII_EXIT_AFTER_FRAMES") || getenv("NX_WII_MEASURE_S") ||
-               getenv("NX_WII_EXIT_AFTER_MARK_S") || nx_wii_dev_word("NX_WII_DEBUG_HANG_S");
+               getenv("NX_WII_EXIT_AFTER_MARK_S") || nx_wii_dev_word("NX_WII_DEBUG_HANG_S") || goto_seconds > 0 || goto_list_done;
   if (wanted) {
     if (!start_thread(&exit_thread, exit_main, exit_stack, sizeof exit_stack, 0x2b, &exit_thread_on))
       nx_wii_log("[remote] no exit thread: exits run on the thread that asks");
     if (!start_thread(&guard_thread, guard_main, guard_stack, sizeof guard_stack, 0x2b, &guard_on)) nx_wii_log("[remote] no guard thread");
   }
+  if (goto_list_done) nx_remote_leave(NX_END_TIMED, 0, "goto list done");  // (kirbygoto) both threads there
   if (nx_wii_dev_word("NX_WII_DEBUG_CRASH_S") && atof(nx_wii_dev_word("NX_WII_DEBUG_CRASH_S")) > 0) {
     nx_wii_log("[remote] DEBUG: NX_WII_DEBUG_CRASH_S=%s (%s): this run crashes on purpose", nx_wii_dev_word("NX_WII_DEBUG_CRASH_S"),
                nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") ? nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") : "abort");

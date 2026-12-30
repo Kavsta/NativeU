@@ -560,3 +560,54 @@ class PackOnePerKey(unittest.TestCase):
                  Path("c/00000000000000bb.f.glsl")]
         chosen = tool.one_per_key(paths)
         self.assertEqual(chosen, [Path("a/00000000000000aa.f.glsl"), Path("a/00000000000000aa.v.glsl"), Path("c/00000000000000bb.f.glsl")])
+
+
+@unittest.skipUnless(shutil.which("clang"), "needs clang")
+class GotoStage(unittest.TestCase):
+    """kirbygoto: direct level entry (platform/switch/src/nx_goto_logic.h). The logic on synthetic data, and the
+    console glue's wiring read from the sources."""
+
+    def test_logic(self):
+        with tempfile.TemporaryDirectory() as folder:
+            program = Path(folder) / "program"
+            subprocess.run(["clang", "-Wall", "-Werror", "-O1", str(HERE / "c/test_switch_goto.c"), str(PLATFORM / "nx_goto_logic.c"),
+                            "-o", str(program)], check=True, capture_output=True, text=True)
+            result = subprocess.run([str(program)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("goto logic ok", result.stdout)
+
+    def test_dev_words_only_and_wired_into_the_run_control(self):
+        dev = (PLATFORM / "nx_dev.h").read_text()
+        for word in ("NX_WII_GOTO_STAGE", "NX_WII_GOTO_LIST", "NX_WII_GOTO_SECONDS", "NX_WII_GOTO_NEXT"):
+            self.assertIn('X("%s")' % word, dev)
+        glue = (PLATFORM / "nx_goto_nx.c").read_text()
+        self.assertNotIn("getenv(", glue)
+        # the hook is set only after the words and the built-in profile were accepted
+        self.assertLess(glue.index("nx_goto_profile_parse(wii_entry_hook_profile"), glue.index("wii_entry_hook = hook;"))
+        self.assertIn("__attribute__((weak))", glue)
+        remote = (PLATFORM / "nx_remote_nx.c").read_text()
+        self.assertLess(remote.index("nx_goto_start(goto_mark"), remote.index('mark_part = getenv("NX_WII_MARK_FILE")'))
+        self.assertIn("if (!mark_part && goto_mark[0]) mark_part = goto_mark;", remote)
+        self.assertIn("else if (goto_seconds > 0) rc.exit_after_mark_s = goto_seconds;", remote)
+        self.assertIn("|| goto_seconds > 0 || goto_list_done;", remote)
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        self.assertIn("${S}/nx_goto_logic.c ${S}/nx_goto_nx.c", cmake)
+
+    def test_the_profile_in_the_repo_parses(self):
+        profile = (HERE.parent.parent.parent / "configs/wii-epic-yarn/goto.txt").read_text()
+        sys.path.insert(0, str(HERE.parent / "recomp/translate"))
+        import entryhooks
+        hooks, lines = entryhooks.read_profile(profile)
+        self.assertEqual([r for _, r in hooks], ["enter_code", "start_config"])
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "t.c"
+            source.write_text('#include <stdio.h>\n#include "nx_goto_logic.h"\nstatic const char text[] =\n%s;\n'
+                              'int main(void) { NxGotoProfile p; char why[120];\n'
+                              '  if (!nx_goto_profile_parse(text, &p, why, sizeof why)) { puts(why); return 1; }\n'
+                              '  return !(p.has_config && p.has_table && p.enter_code && p.start_config); }\n'
+                              % entryhooks.c_string(lines))
+            program = Path(folder) / "program"
+            subprocess.run(["clang", "-w", "-O1", f"-I{PLATFORM}", str(source), str(PLATFORM / "nx_goto_logic.c"), "-o", str(program)],
+                           check=True, capture_output=True, text=True)
+            result = subprocess.run([str(program)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout)

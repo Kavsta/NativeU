@@ -167,7 +167,7 @@ int main(int count, char **arguments) {
   if (nx_wii_env_cut(&cut_first))
     nx_wii_log("env value truncated: %d line(s) over %d characters NOT set, first %s. Put long values in a file (routes: "
                "NX_WII_INPUT_FILE)", nx_wii_env_cut(0), NX_ENV_LINE_MAX - 1, cut_first);
-  char dev_line[300];
+  char dev_line[512];
   nx_wii_dev_summary(dev_line, sizeof dev_line);
   nx_wii_log("switch: %s", dev_line);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);

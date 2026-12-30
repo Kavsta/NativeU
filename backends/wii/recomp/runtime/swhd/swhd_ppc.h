@@ -119,6 +119,13 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 #else
 #define SWHD_BISECT_CHECK(a) ((void)0)
 #endif
+/* (wii, kirbygoto) translate/entryhooks.py: the first line of each function a title's profile names (`hook ADDR ROLE`),
+ * before the interrupt check and the argument loads. The pointer lives in the title's last glue part; 0 = nothing. */
+extern void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);
+#define PPC_ENTRY_HOOK(c, a) do {                                             \
+        void (*h_)(Cpu*, uint32_t) = wii_entry_hook;                          \
+        if (__builtin_expect(h_ != 0, 0)) h_((c), (a));                       \
+    } while (0)
 /* (wii) interrupts at a function entry: cpu.preempt, not a count kept in memory */
 #define PPC_ENTER(a) do {                                                     \
         SWHD_BISECT_CHECK(a);                                                 \
