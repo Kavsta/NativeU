@@ -330,6 +330,7 @@ def merge_tables(r, kept, banned):
     tables = {s: t for s, t in found.items() if s not in banned and s not in rows}
     conditional = {swhd_tables.direct_target(p.text_lo + 4 * k, w) for k, w in enumerate(p.words) if w >> 26 == 16 and w & 1}
     hard = r.p.call_targets | conditional | swhd_tables.pointers_to_code(p, p.data_sections, found) | set(kept) | {p.entry}
+    hard |= {c for s in rows for c in found[s].cases}  # (another table's cases going back would take them away)
     r.tables, r.entries = swhd_tables.plan(tables, r.entries, hard, swhd_tables.grower(p))
     r.merged = frozenset(a for a in r.p.starts if a not in r.entries)
     p.jump_tables = {s: (swhd_tables.Targets(t.distinct), len(t.distinct)) for s, t in r.tables.items()}

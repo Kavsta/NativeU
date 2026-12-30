@@ -694,9 +694,52 @@ def row_before_cases(a):
     cases(a, ["a", "b", "a", "b", "a", "a"])
 
 
+def row_cases_spanned(a):
+    # a row's switch (left alone) whose cases another switch, in one of those cases, spans: that one going back into
+    # its function would take a case of the row's switch with it
+    first = a.table
+    for i in range(4):
+        a.word(psq_l(i, 6, 40 + 8 * i))
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("c1"); a.li(3, 1); a.blr()
+    a.label("c2")
+    rlwinm(a, 3, 4, 0, 29, 31)
+    a.table = first + 0x80
+    dispatch(a)
+    a.table = first
+    a.label("d1"); a.li(3, 2); a.blr()
+    a.label("c3"); a.li(3, 3); a.blr()
+    a.label("d2"); a.li(3, 4); a.blr()
+    a.label("default"); a.li(3, 9); a.blr()
+    a.tables = [(first, ["c1", "c2", "c3", "c1", "c2", "c3"]), (first + 0x80, ["d1", "d2", "d1", "d2", "d1", "d2"])]
+
+
+def switch_past_row(a):
+    # a switch whose first case starts one word past the word right after a row: nothing of the row's: taken
+    for i in range(4):
+        a.word(psq_l(i, 6, 64 + 8 * i))
+    for i in range(4):
+        a.word(psq_st(i, 7, 64 + 8 * i))
+    a.addi(3, 3, 1)
+    a.addi(4, 4, 2)
+    a.addi(5, 5, 3)
+    a.blr()
+    a.label("next"); a.branch("dispatch")  # a function of one word
+    a.label("a"); a.li(3, 5); a.blr()
+    a.label("b"); a.li(3, 6); a.blr()
+    a.label("dispatch")
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("default"); a.li(3, 9); a.blr()
+    cases(a, ["a", "b", "a", "b", "a", "a"])
+    a.functions = ["next"]
+
+
 ROW_AT = 0x80300000
 ROW_PROGRAMS = [(row_switch, ROW_AT), (gqr_leaf, ROW_AT + 0x1000), (plain_switch, ROW_AT + 0x2000),
-                (switch_around, ROW_AT + 0x3000), (row_before_cases, ROW_AT + 0x4000)]
+                (switch_around, ROW_AT + 0x3000), (row_before_cases, ROW_AT + 0x4000),
+                (row_cases_spanned, ROW_AT + 0x5000), (switch_past_row, ROW_AT + 0x6000)]
 
 
 def assembled(program, start):
@@ -731,9 +774,19 @@ class NativeRowsTest(unittest.TestCase):
         words, a = assembled(row_before_cases, ROW_AT + 0x4000)
         rows.append('Row("test_before_cases_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
             words[:(a.labels["a"] - ROW_AT - 0x4000) // 4], ROW_AT + 0x4000))
+        words, a = assembled(row_cases_spanned, ROW_AT + 0x5000)
+        cls.spanned = a.labels
+        rows.append('Row("test_spanned_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
+            words[:(a.labels["c1"] - ROW_AT - 0x5000) // 4], ROW_AT + 0x5000))
+        words, a = assembled(switch_past_row, ROW_AT + 0x6000)
+        cls.past = a.labels
+        assert a.labels["a"] == a.labels["next"] + 4
+        rows.append('Row("test_past_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
+            words[:(a.labels["next"] - ROW_AT - 0x6000) // 4], ROW_AT + 0x6000))
         cls.first = first
         cls.expected = {"test_switch_row": ROW_AT, "test_leaf_row": ROW_AT + 0x1000, "test_between_row": at,
-                        "test_before_cases_row": ROW_AT + 0x4000}
+                        "test_before_cases_row": ROW_AT + 0x4000, "test_spanned_row": ROW_AT + 0x5000,
+                        "test_past_row": ROW_AT + 0x6000}
         return ("BATCHES = tuple(", 'BODY = "    %%(game)s(c); return;\\n"\nROWS += [%s]\nBATCHES = tuple(' % ", ".join(rows))
 
     @classmethod
@@ -783,24 +836,39 @@ class NativeRowsTest(unittest.TestCase):
         self.assertIn("psq_load_plain", other)
         self.assertNotIn("switch (", self.off.function(ROW_AT + 0x2000))
         self.assertIn("#define WII_SWHD_PS_BYVALUE 1", (on.generated / "swhd_funcs.h").read_text())
-        self.assertIn("4 found, 1 in their functions", on.run.stdout)
-        self.assertIn("3 left alone in native rows", on.run.stdout)
+        self.assertIn("7 found, 2 in their functions", on.run.stdout)  # plain_switch's and switch_past_row's
+        self.assertIn("4 left alone in native rows", on.run.stdout)
         self.assertNotIn("switch (", on.text().split("void s_%08X_game" % ROW_AT)[1].split("\n}\n")[0])
 
     def test_a_row_turned_off_leaves_its_switch_to_the_word(self):
         t = self.translate({**WORDS, "WII_RECOMP_NATIVELIB_OFF": "test_switch_row"})
         try:
-            self.assertEqual([n for n, _ in self.placed(t)], ["test_before_cases_row", "test_between_row", "test_leaf_row"])
+            self.assertEqual([n for n, _ in self.placed(t)], ["test_before_cases_row", "test_between_row", "test_leaf_row",
+                                                             "test_past_row", "test_spanned_row"])
             self.assertIn("switch (", t.function(ROW_AT))
-            self.assertIn("2 left alone in native rows", t.run.stdout)
+            self.assertIn("3 left alone in native rows", t.run.stdout)
         finally:
             t.close()
+
+    def test_cases_of_a_rows_switch_stay_functions(self):
+        # the row's switch is left alone, so its cases are still entered by address: none may go into another function
+        # (the switch spanning one of them stays an indirect jump instead)
+        on = self.arms["all"]
+        for case in ("c1", "c2", "c3"):
+            self.assertIn(self.spanned[case], on.has(), case)
+        self.assertNotIn("switch (", on.function(self.spanned["c2"]))
+
+    def test_a_switch_one_word_past_a_row_is_taken(self):
+        on = self.arms["all"]
+        self.assertIn("switch (", on.function(self.past["next"]))
+        self.assertNotIn(self.past["a"], on.has())
+        self.assertIn(("test_past_row", "%08X" % (ROW_AT + 0x6000)), self.placed(on))
 
     def test_words_alone_place_as_many(self):
         # each word alone: the switch was the one that cost the rows; the others keep them too
         counts = {name: len(self.placed(t)) for name, t in self.arms.items()}
         self.assertEqual(counts, {name: len(self.placed(self.off)) for name in self.arms})
-        self.assertEqual(len(self.placed(self.off)), 4)
+        self.assertEqual(len(self.placed(self.off)), 6)
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
