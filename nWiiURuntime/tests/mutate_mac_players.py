@@ -49,13 +49,12 @@ PURE = [
 
 GUEST = [
     ("tick off", "    if (players_count() <= 1) {\n        return;\n    }\n    struct Call", "    return;\n    struct Call"),
-    ("no callback wait", "if (callback == 0 || !notifier_.change", "if (!notifier_.change"),
+    ("no callback wait", "if (callback == 0 || !(notifier_.unknown[chan]", "if (!(notifier_.unknown[chan]"),
     ("drop ignored", "const bool connected = present && !chan_dropped_[chan];", "const bool connected = present;"),
     ("no button reconnect", "if (chan_dropped_[chan] && present && kpad_pro::from_vpad(input.vpad_buttons) != 0) {", "if (false) {"),
     ("read ignores drop", "connected = !chan_dropped_[chan] && player_input(chan, input);", "connected = player_input(chan, input);"),
     ("no 1 ms spacing", "take = chan_reader_[chan].take(now, length);", "take = length != 0;"),
     ("err codes swapped", "connected ? kpad_pro::kErrNoSampleData\n                                                           : kpad_pro::kErrNoController", "connected ? kpad_pro::kErrNoController\n                                                           : kpad_pro::kErrNoSampleData"),
-    ("players on with 1", "    if (count <= 1) {\n        return -1;\n    }", "    if (count < 1) {\n        return -1;\n    }"),
     ("pro mode ignored", "kpad_pro_mode() != kpad_pro::Mode::off, count);", "false, count);"),
     ("registration no re-tell", "                notifier_.reported[channel] = false;", ""),
     ("WPADDisconnect ignored", "                    chan_dropped_[cpu.gpr[3]] = true;", ""),

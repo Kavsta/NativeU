@@ -371,6 +371,8 @@ void test_guest_two_players() {
     rig.wait_ms();
     rig.call("KPADReadEx", {0, kStatus, 1, kErr});
     test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "dropped: no controller");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu, "dropped: WPADProbe says no controller too");
     rig.tick();
     test::require(rig.queued(kCb0) == 0, "no button: stays dropped");
     rig.players(pressed(nwii::runtime::vpad_button::plus));
@@ -432,6 +434,11 @@ void test_guest_four_players() {
     }
     rig.call("KPADReadEx", {3, kStatus, 1, kErr});
     test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "channel 3: never (the GamePad is player 1)");
+    rig.tick();
+    test::require(rig.queued(0) == 0, "no callback registered: nothing is queued (the change waits)");
+    rig.call("KPADSetConnectCallback", {1, kCb1});
+    rig.tick();
+    test::require(rig.queued(kCb1) == 1, "a callback registered later hears player 3 once");
     nwii::runtime::players_set_count_for_test(0);
     nwii::runtime::kpad_pro_set_mode_for_test(-1);
 }
