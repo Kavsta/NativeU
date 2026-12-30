@@ -40,7 +40,7 @@ static int running, boost_failed;
 static _Atomic int stopping;
 // (kirbysmooth) The boost: asked by the game's thread, set by the clock thread.
 static _Atomic int cpu_boost_asked, crash_asked, crash_done;
-static int cpu_boost_set;
+static int cpu_boost_set, cpu_boost_ever, cpu_boost_fails;
 static uint32_t cpu_base_want;  // What NX_WII_CPU_MHZ holds (0: nothing held, the clock found at the start).
 
 static Result rate(const Held *held, uint32_t *get, uint32_t set) {
@@ -91,9 +91,14 @@ static void cpu_boost_ask(int on) { atomic_store(&cpu_boost_asked, on != 0); }
 static void cpu_boost_follow(unsigned pictures) {
   int asked = atomic_load(&cpu_boost_asked);
   if (asked == cpu_boost_set || boost.on) return;
-  cpu_boost_set = asked;
   uint32_t to = asked ? CPU_BOOST_HZ : cpu_base_want ? cpu_base_want : processor.saved;
   Result rc = rate(&processor, 0, to);
+  if (R_FAILED(rc)) {  // Not taken as done: tried again at the next beat, and the put-back still knows of the boost.
+    if (cpu_boost_fails++ < 6) nx_wii_log("clocks: CPU boost %s at picture %u: set %u kHz FAILED: rc %#x", asked ? "on" : "off", pictures, to / 1000, rc);
+    return;
+  }
+  cpu_boost_set = asked;
+  if (asked) cpu_boost_ever = 1;
   processor.want = asked ? CPU_BOOST_HZ : cpu_base_want;
   nx_wii_log("clocks: CPU boost %s at picture %u: set %u kHz: rc %#x, now %u MHz", asked ? "on" : "off", pictures, to / 1000, rc,
              read_mhz(&processor));
@@ -103,7 +108,8 @@ static void put_back_now(const char *why) {
   if (boost.on) appletSetCpuBoostMode(ApmCpuBoostMode_Normal), boost.on = 0;
   Held *each[2] = {&gpu, &processor};
   for (int i = 0; i < 2; i++) {
-    if (!each[i]->want || !each[i]->saved) continue;  // (the boost, while on, is the CPU's want)
+    // The CPU also when a boost was ever set and nothing is held (a failed "off" must not leave it boosted).
+    if ((!each[i]->want && !(each[i] == &processor && cpu_boost_ever)) || !each[i]->saved) continue;
     Result rc = rate(each[i], 0, each[i]->saved);
     nx_wii_log("clocks: %s put back to %u kHz%s: rc %#x, now %u MHz", each[i]->name, each[i]->saved / 1000, why, rc, read_mhz(each[i]));
   }
@@ -162,6 +168,7 @@ void nx_clocks_start(void) {
   nx_wii_boost_init(&boost, boost_word, 0);
   if (boost_word && *boost_word && !boost.mode) nx_wii_log("clocks: NX_WII_LOAD_BOOST=%s refused: 0, 1 or 2", boost_word);
   const char *cpu_boost_word = getenv("NX_WII_CPU_BOOST");
+  if (!cpu_boost_word || !*cpu_boost_word) cpu_boost_word = getenv("WII_RECOMP_CPU_BOOST");  // smooth.c reads either
   int cpu_boost = smooth_boost_when(cpu_boost_word) != SMOOTH_BOOST_OFF;
   if (cpu_boost && cpu_mhz * 1000000u >= CPU_BOOST_HZ) {
     nx_wii_log("clocks: NX_WII_CPU_BOOST=%s: the CPU is held at %u MHz already: no boost", cpu_boost_word, cpu_mhz);
@@ -178,6 +185,11 @@ void nx_clocks_start(void) {
       each[i]->want = 0;
       if (each[i] == &processor) cpu_boost = 0;
       continue;
+    }
+    if (each[i] == &processor && cpu_boost && each[i]->saved >= CPU_BOOST_HZ) {  // Never a step down called a boost.
+      nx_wii_log("clocks: CPU found at %u kHz, at or above the boost's %u kHz: no boost", each[i]->saved / 1000, CPU_BOOST_HZ / 1000);
+      cpu_boost = 0;
+      if (!each[i]->want) continue;
     }
     if (!each[i]->want) {  // The boost alone: nothing held until smooth.c asks.
       nx_wii_log("clocks: CPU read %u kHz; NX_WII_CPU_BOOST=%s: %u kHz while asked, %u kHz otherwise (put back when the program "

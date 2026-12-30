@@ -22,7 +22,7 @@ import re
 from pathlib import Path
 
 _HOOK = re.compile(r"^hook\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
-_SKIP = re.compile(r"^skip\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(?:0[xX][0-9A-Fa-f]+|[0-9]+))?\s*$")
+_SKIP = re.compile(r"^skip\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(0[xX][0-9A-Fa-f]{1,8}|0|[1-9][0-9]{0,9}))?\s*$")
 
 
 def profile_path(argv):
@@ -48,6 +48,8 @@ def read_profile(text, skips=None):
             if not m:
                 raise SystemExit("entry hooks: line %d: want `%s` (8 hex digits): %r"
                                  % (number, "hook ADDR ROLE" if kind == "hook" else "skip ADDR ROLE [R3]", raw))
+            if kind == "skip" and m.group(3) and int(m.group(3), 0) > 0xFFFFFFFF:  # as the runtime reads it (strtoul base 0)
+                raise SystemExit("entry hooks: line %d: R3 is not a 32-bit number: %r" % (number, raw))
             address = int(m.group(1), 16)
             if address & 3:
                 raise SystemExit("entry hooks: line %d: %08X is not a function entry (not 4-aligned)" % (number, address))

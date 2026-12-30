@@ -102,14 +102,15 @@ int smooth_profile_parse(const char *text, SmoothProfile *p, char *why, size_t s
       if (strcmp(words[2], "draw_pass")) continue;  // another module's skip
       if (p->draw_pass) return snprintf(why, size, "skip draw_pass named twice"), 0;
       v[1] = 0;
-      if (count == 4 && !number(words[3], 0, &v[1])) return snprintf(why, size, "skip draw_pass: R3 is not a number"), 0;
+      if (count == 4 && (!number(words[3], 0, &v[1]) || v[1] > 0xfffffffful))
+        return snprintf(why, size, "skip draw_pass: R3 is not a 32-bit number"), 0;
       p->draw_pass = (uint32_t)v[0];
       p->skip_result = (uint32_t)v[1];
     } else if (!strcmp(words[0], "hook") && count == 3 && !strcmp(words[2], "start_config")) {
       if (!number(words[1], 16, &v[0]) || !v[0]) return snprintf(why, size, "hook start_config: bad address"), 0;
       p->start_config = (uint32_t)v[0];
     } else if (!strcmp(words[0], "config") && count == 5) {
-      if (!number(words[2], 0, &v[1]) || !number(words[4], 0, &v[3]) || (v[1] & 3) || v[1] + 4 > v[3] || v[3] > 256)
+      if (!number(words[2], 0, &v[1]) || !number(words[4], 0, &v[3]) || (v[1] & 3) || v[3] > 256 || v[1] > 252 || v[1] + 4 > v[3])
         return snprintf(why, size, "config: stage number offset out of range"), 0;
       p->cfg_number = (uint32_t)v[1];
       p->has_config = 1;
@@ -149,7 +150,9 @@ int smooth_boost_step(SmoothBoost *b, double wall, uint32_t stage, double draw_c
     b->over = over;
     b->under = under;
     by_load = over && wall - b->over_since >= SMOOTH_BOOST_ON_S;
-    load_done = under && wall - b->under_since >= SMOOTH_BOOST_OFF_S;  // between the two marks: stay as it is
+    if (by_load) b->by_load = 1;
+    // Between the two marks a boost the load asked for stays as it is; one only a stage asked for doesn't.
+    load_done = !b->by_load || (under && wall - b->under_since >= SMOOTH_BOOST_OFF_S);
   }
   int want = b->on;
   if (!b->on) {
@@ -158,6 +161,7 @@ int smooth_boost_step(SmoothBoost *b, double wall, uint32_t stage, double draw_c
     want = b->have_since && wall - b->since < SMOOTH_BOOST_HOLD_S;
   }
   if (want != b->on) {
+    if (!want) b->by_load = 0;
     b->on = want;
     b->since = wall;
     b->have_since = 1;
