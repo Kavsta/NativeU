@@ -8,7 +8,8 @@
 // writing, so what the renderer adds to it is handed over in memory (export_append). All writing on a low priority thread.
 //   yexp-glsl.txt, then yexp-glsl-2.txt ... (a new file for each time, and before one would pass 64 MiB):
 //     //@@ yexp-glsl 1
-//     //@@ vs|ps <16 hex hash> <byte length>      then exactly that many bytes, as hashed, then one newline
+//     //@@ vs|ps|gs <16 hex hash> <byte length>   then exactly that many bytes, as hashed, then one newline
+//     ((swhd-base) gs: a geometry shader source, YEXP_GS)
 //     //@@ end <number of sources>
 // (swhd-base pack) yexp-manifest.txt: <home>/shader_manifest.bin as hex text (yexp_manifest_text.h; a remote run
 // fetches only text files of the run folder) (gfx/deko/shader_manifest.cpp: each variant's
@@ -182,7 +183,7 @@ void export_sources(const char* when) {
         }
         if (!out) out = std::make_unique<Out>(++g_part);
         char head[64];
-        out->put(head, size_t(snprintf(head, sizeof head, "//@@ %s %016llx %zu\n", s.vertex ? "vs" : "ps", (unsigned long long)s.hash, s.glsl.size())));
+        out->put(head, size_t(snprintf(head, sizeof head, "//@@ %s %016llx %zu\n", s.geometry ? "gs" : s.vertex ? "vs" : "ps", (unsigned long long)s.hash, s.glsl.size())));
         out->put(s.glsl.data(), s.glsl.size());
         out->put("\n", 1);
         out->count++;

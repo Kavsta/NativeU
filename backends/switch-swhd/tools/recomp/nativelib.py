@@ -181,6 +181,7 @@ extern volatile unsigned char yexp_hx_state;
 int yexp_hx_decide(void);
 void yexp_hx_free(Cpu* c);
 void yexp_hx_after_alloc(uint32_t heap, uint32_t p);
+int yexp_hx_alloc(Cpu* c);
 void yexp_hx_drop(uint32_t heap);
 #define NL_HX_ON() (__builtin_expect(yexp_hx_state == 1, 1) || (yexp_hx_state == 0 && yexp_hx_decide()))
 #endif
@@ -206,11 +207,14 @@ ROWS += [
     yexp_hx_free(c);
 """, note="engine heap free (Yoshi): native, host index instead of the free-list walk"),
     # alloc(heap, size, align): the game's first-fit code, then the index takes the block out (or puts the split rest
-    # in its place)
+    # in its place). (yoshispikes2) With YEXP_HEAPIDX_ALLOC=1 yexp_hx_alloc first tries the whole alloc from the index
+    # (heapidx::alloc_op: the game's stores, its zero fill through gf_heap_zero = OSBlockSet(data, 0, size)).
     Row("gf_heap_alloc", 119, 0x214046A8, helper=_HX_DECL, uses=("gf_heap_free",), game_hot=True,
         calls={21: "gf_heap_data", 41: "gf_heap_set_hdr", 66: "gf_heap_set_hdr", 69: "gf_heap_push", 71: "gf_heap_data",
-               82: "gf_heap_unlink", 91: "gf_heap_set_hdr", 94: "gf_heap_push", 96: "gf_heap_data"}, body="""\
+               75: "gf_heap_zero", 82: "gf_heap_unlink", 91: "gf_heap_set_hdr", 94: "gf_heap_push", 96: "gf_heap_data",
+               100: "gf_heap_zero"}, body="""\
     const uint32_t heap = c->r[3];
+    if (NL_HX_ON() && yexp_hx_alloc(c)) return;
     %(game)s(c);
     if (NL_HX_ON()) yexp_hx_after_alloc(heap, c->r[3]);
 """, note="engine heap alloc (Yoshi): the game's code + index update"),
@@ -226,6 +230,9 @@ ROWS += [
     %(game)s(c);
     if (NL_HX_ON()) yexp_hx_drop(heap);
 """, note="engine heap clear (Yoshi): the game's code + index drop"),
+    # (yoshispikes2) the alloc's zero fill: r4 &= 0xFF, then a tail call of the OSBlockSet import (Yoshi's import stub:
+    # the plain b keeps its displacement in the shape). No body: heapidx::alloc_op does the same memset.
+    Row("gf_heap_zero", 2, 0x10BF7A5B, note="engine heap: zero fill (OSBlockSet(data, r4 & 0xFF, size) tail call)"),
 ]
 BY_NAME = {r.name: r for r in ROWS}
 ROW_ID = {r.name: i for i, r in enumerate(ROWS)}

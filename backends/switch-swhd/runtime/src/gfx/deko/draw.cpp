@@ -36,6 +36,7 @@
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_so_diag.h"     // (yoshi-exp art)
 #include "yexp/yexp_rect.h"         // (swhd-base) YEXP_RECT
+#include "yexp/yexp_gs.h"           // (swhd-base) YEXP_GS
 #include "runtime.h"
 
 using namespace Latte;
@@ -196,6 +197,7 @@ struct StateCache {
     Surface* depth = nullptr;
     uint32_t depthSlice = 0;
     const DkShader *vs = nullptr, *ps = nullptr;
+    const DkShader* gsh = nullptr;  // (swhd-base) YEXP_GS: the bound geometry shader (null: none bound)
     bool rasterKnown = false, depthStencilKnown = false, colorKnown = false, colorWriteKnown = false;
     DkRasterizerState raster;
     DkDepthStencilState depthStencil;
@@ -228,11 +230,13 @@ struct StateCache {
     uint32_t bufferStrides[kVtxBuffers]{};
     DkBufExtents vtx[kVtxBuffers];
     uint32_t vtxKnown = 0;  // bit per vertex buffer
-    DkBufExtents ubo[2][kMaxUniformBuffers];
-    uint32_t uboKnown[2]{};
-    DkResHandle tex[2][kMaxSamplers];
-    uint32_t texKnown[2]{};
+    DkBufExtents ubo[3][kMaxUniformBuffers];  // (swhd-base) by stage slot: vertex, pixel, geometry (YEXP_GS)
+    uint32_t uboKnown[3]{};
+    DkResHandle tex[3][kMaxSamplers];
+    uint32_t texKnown[3]{};
 } gs;
+
+bool g_gsStageLive = false;  // (swhd-base) YEXP_GS: a geometry shader may be bound on the GPU (draw_impl)
 
 void sync_cache() {
     if (gs.epoch == R.stateEpoch) return;
@@ -253,7 +257,7 @@ bool g_drawSamplesRendered = false;  // it samples a texture the GPU rendered
 bool g_drawDepthWrites = false;      // it writes its depth buffer (depth writes or a stencil test on)
 bool g_drawSamplesBoundDepth = false;  // it samples its bound depth buffer in place (dk_sync.h)
 // each stage's texture units: texture pixels per guest pixel (programs with uf_texNScale; gfx/gl g_unitScale)
-float g_unitScale[2][LATTE_NUM_MAX_TEX_UNITS][2];
+float g_unitScale[3][LATTE_NUM_MAX_TEX_UNITS][2];  // (swhd-base) + the geometry stage (YEXP_GS)
 const bool g_unitScaleInit = [] {
     for (auto& stage : g_unitScale)
         for (auto& unit : stage) unit[0] = unit[1] = 1.0f;
@@ -262,7 +266,7 @@ const bool g_unitScaleInit = [] {
 uint64_t g_zcullSeen = 0;            // R.zcullEpoch when zcull data was last dropped
 
 // ---- per stage: the textures and uniform blocks of a draw, in deko3d slots (resolved before any binding)
-constexpr int kVertexStage = 0, kPixelStage = 1;
+constexpr int kVertexStage = 0, kPixelStage = 1, kGeometryStage = 2;  // (dk_shaders.h stage_slot)
 struct StageBindings {
     DkResHandle tex[kMaxSamplers];
     uint32_t texMask = 0;
@@ -282,7 +286,7 @@ struct TextureCacheEntry {
     Surface* s = nullptr;
     uint32_t view = 0, smp = 0;
 };
-TextureCacheEntry textureCache[2][LATTE_NUM_MAX_TEX_UNITS];  // vertex, pixel
+TextureCacheEntry textureCache[3][LATTE_NUM_MAX_TEX_UNITS];  // vertex, pixel, geometry
 // P4 resources lane: behind the per-unit entry (the last lookup of the unit), a table of recent lookups by their
 // words: draws that alternate materials on a unit find them there instead of redoing the lookup
 // (find_or_create_surface's multimap, the view and sampler maps)
@@ -429,17 +433,19 @@ struct UboMemo {
     uint64_t frame = ~0ull, gen = 0;
     StreamSlice slice;
 };
-UboMemo uboMemo[2][LATTE_NUM_MAX_UNIFORM_BUFFERS];
+UboMemo uboMemo[3][LATTE_NUM_MAX_UNIFORM_BUFFERS];
 
 // false: the stream slice is full (the draw is skipped)
 bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>& colors, Surface* depth,
                    StageBindings& out, Lap& lap) {
-    const int stage = sh->vertex ? kVertexStage : kPixelStage;
+    const int stage = stage_slot(sh);
     out.texMask = out.uboMask = 0;
     // ---- uniform blocks: the guest's bytes, then zeros up to a 256-byte multiple (as gfx/gl: shaders must
     // read zeros past the guest's data, and the hardware rounds a constant buffer's bound size up to 256
     // bytes, so unpadded it would read the next upload's data). Reads past the bound range return zero.
-    const uint32_t block = sh->vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    const uint32_t block = stage == kGeometryStage ? mmSQ_GS_UNIFORM_BLOCK_START
+                           : sh->vertex           ? mmSQ_VTX_UNIFORM_BLOCK_START
+                                                  : mmSQ_PS_UNIFORM_BLOCK_START;
     for (int k = 0; k < sh->uboCount; k++) {  // (the blocks with a slot, dk_shaders.h)
         const int i = sh->uboList[k];
         const int slot = sh->uboSlot[i];
@@ -476,7 +482,10 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
     }
     lap.sub(g_res.uboNs);
     // ---- textures
-    const uint32_t texbase = sh->vertex ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+    const uint32_t texbase = stage == kGeometryStage ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS
+                             : sh->vertex           ? REGADDR::SQ_TEX_RESOURCE_WORD0_N_VS
+                                                    : REGADDR::SQ_TEX_RESOURCE_WORD0_N_PS;
+    const uint32_t samplerBase = stage == kGeometryStage ? 36u : sh->vertex ? 18u : 0u;  // (GX2 sampler bases)
     const bool prof = lap.on && drawprof_on();  // (swhd-base drawcpu) YEXP_DRAWPROF: the unit's parts, sampled draws
     for (int i = 0; i < sh->texCount; i++) {  // (the hot copies of the decompiler's lists, dk_shaders.h)
         const uint64_t profStart = prof ? now_ns() : 0;
@@ -486,9 +495,9 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
         const uint32_t samplerIndex = sh->texSampler[unit];
         if (slot < 0 || slot >= kMaxSamplers || samplerIndex >= 18) continue;
         const uint32_t* words = r + texbase + unit * 7;
-        const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 + ((sh->vertex ? 18 : 0) + samplerIndex) * 3;
+        const uint32_t* samplerWords = r + REGADDR::SQ_TEX_SAMPLER_WORD0_0 + (samplerBase + samplerIndex) * 3;
         uint32_t aoSampler[3];
-        if (g_aoMode >= 1 && unit == 0 && !sh->vertex && is_occlusion(r, false)) {
+        if (g_aoMode >= 1 && unit == 0 && stage == kPixelStage && is_occlusion(r, false)) {
             // AO quirk 1: the occlusion pass's centre depth fetch, bilinear (XY mag/min filter)
             memcpy(aoSampler, samplerWords, sizeof aoSampler);
             aoSampler[0] = (aoSampler[0] & ~0x7E00u) | (1u << 9) | (1u << 12);
@@ -652,7 +661,7 @@ void bind_runs(const T* want, uint32_t mask, T* cached, uint32_t& known, Bind&& 
 }
 
 void bind_stage(int stage, const StageBindings& b) {
-    const DkStage dkStage = stage == kVertexStage ? DkStage_Vertex : DkStage_Fragment;
+    const DkStage dkStage = stage == kVertexStage ? DkStage_Vertex : stage == kGeometryStage ? DkStage_Geometry : DkStage_Fragment;
     g_res.uboWanted += __builtin_popcount(b.uboMask);
     g_res.texWanted += __builtin_popcount(b.texMask);
     bind_runs(b.ubo, b.uboMask, gs.ubo[stage], gs.uboKnown[stage], [&](uint32_t first, const DkBufExtents* e, uint32_t n) {
@@ -1535,7 +1544,22 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     LatteFetchShader* fs;
     const uint64_t frame = R.frame + 1;  // the frame being recorded
     const uint32_t primKey = prim_key(r, prim);
-    if (memo.gen == g_shader_state_gen && memo.frame == frame && memo.epoch == R.shaderEpoch && memo.prim == primKey) {
+    // (swhd-base) YEXP_GS=1: a GS-mode draw (yexp/yexp_gs.h) looks its three stages up every time (a few a frame): the
+    // vertex shader as the ES, the pixel shader with the GS's outputs as inputs, the GS with its copy shader. The memo
+    // and the combinations stay with the other draws (the next one looks up again).
+    Shader* gsh = nullptr;
+    const bool gsDraw = yexp_gs::gs_mode(r[REGADDR::VGT_GS_MODE]) && yexp_gs_on();
+    if (__builtin_expect(gsDraw, 0)) {
+        g_yexp_gs_draws.fetch_add(1, std::memory_order_relaxed);
+        uint64_t fsKey = 0, vsCore = 0, psCore = 0;
+        shader_state_hash(r, true, &vsCore);
+        shader_state_hash(r, false, &psCore);
+        fs = get_fetch_shader(r, &fsKey, frame);
+        vs = fs ? translate(r, true, fs, fsKey, frame, vsCore) : nullptr;
+        ps = fs ? translate(r, false, fs, fsKey, frame, psCore) : nullptr;
+        gsh = vs ? translate_geometry(r, vs, frame) : nullptr;
+        memo.frame = ~0ull;
+    } else if (memo.gen == g_shader_state_gen && memo.frame == frame && memo.epoch == R.shaderEpoch && memo.prim == primKey) {
         fs = memo.fs;
         vs = memo.vs;
         ps = memo.ps;
@@ -1701,7 +1725,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     // Picto Box's 8x8x8 color table there once, at the session's first picture, and samples it for every picture
     // after; skipped for a shader still compiling, the table stayed zero and every picture was black until the game
     // was closed (docs/picto-black-plan.md). At most one wait per shader.
-    if (vs && ps && ps->dec && (vs->pending() || ps->pending())) {
+    if (vs && ps && ps->dec && (vs->pending() || ps->pending() || (gsh && gsh->pending()))) {
         // the targets the draw writes, as the target lookup below finds them (a slot left set: not one of them)
         const auto used = LatteMRT::GetActiveColorBufferMask(ps->dec, *reinterpret_cast<const LatteContextRegister*>(r));
         bool volume = false;
@@ -1710,18 +1734,20 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         if (volume) {
             shader_wait(vs);
             shader_wait(ps);
+            if (gsh) shader_wait(gsh);  // (YEXP_GS)
         }
     }
-    if (!vs || !ps || !vs->ready() || !ps->ready()) {
+    if (!vs || !ps || !vs->ready() || !ps->ready() || (gsDraw && (!gsh || !gsh->ready()))) {
         // quietly: a pending shader asks the worker to hurry; a failed one was logged by the shader lane
-        bool failed = false;
-        for (Shader* sh : {vs, ps}) {
+        bool failed = gsDraw && !gsh;
+        if (gsDraw) g_yexp_gs_not_ready.fetch_add(1, std::memory_order_relaxed);
+        for (Shader* sh : {vs, ps, gsh}) {
             if (!sh || sh->ready()) continue;
             if (sh->pending()) shader_wanted(sh);
             else {
                 failed = true;
                 char what[64];
-                snprintf(what, sizeof what, "%s shader %016llx", sh->vertex ? "vertex" : "pixel",
+                snprintf(what, sizeof what, "%s shader %016llx", sh->geometry ? "geometry" : sh->vertex ? "vertex" : "pixel",
                          (unsigned long long)sh->glslHash);
                 log_once(sh->key ^ 0xFA11ED00ull, "[dk] draws with the failed %s skipped", what);
             }
@@ -1736,6 +1762,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         prefetch_shader(ps);
     }
     vs->drawnFrame = ps->drawnFrame = uint32_t(R.frame);  // (this fork, memory round 2) evict_idle_variants
+    if (gsh) gsh->drawnFrame = uint32_t(R.frame);
     lap(R.perf.lookupNs);
 
     rprof::mark(rprof::kShader);  // (render_prof.h: sampled draws only)
@@ -1810,7 +1837,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         prefetch_shader_caches(ps);
         for (const Shader* sh : {vs, ps})
             for (int i = 0; i < sh->texCount; i++)
-                if (const Surface* s = textureCache[sh->vertex ? kVertexStage : kPixelStage][sh->texUnit[i]].s)
+                if (const Surface* s = textureCache[stage_slot(sh)][sh->texUnit[i]].s)
                     __builtin_prefetch(s);
     }
 
@@ -2092,7 +2119,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
 
     rprof::mark(rprof::kTargets);
     // ---- textures and uniform blocks (may upload and copy; nothing of the draw is bound yet)
-    static StageBindings stages[2];
+    static StageBindings stages[3];  // (swhd-base) + the geometry stage (YEXP_GS)
     g_gamepadDrawing = gamepadDraw;
     g_drawSamplesRendered = false;
     g_drawSamplesBoundDepth = false;
@@ -2110,7 +2137,8 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     lap.sub(g_res.targetNs);  // (the scissor)
     if (depthOnly) stages[kPixelStage].texMask = stages[kPixelStage].uboMask = 0;
     if (!prepare_stage(r, vs, colors, depth, stages[kVertexStage], lap) ||
-        (!depthOnly && !prepare_stage(r, ps, colors, depth, stages[kPixelStage], lap))) {
+        (!depthOnly && !prepare_stage(r, ps, colors, depth, stages[kPixelStage], lap)) ||
+        (gsh && !prepare_stage(r, gsh, colors, depth, stages[kGeometryStage], lap))) {
         R.perf.streamFullSkips++;
         skip(g_drawSkips.streamFull);
         return;
@@ -2160,12 +2188,12 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         }
     }
     // the loose uniforms (ufBlock) of each stage, packed at the targets' scale
-    for (Shader* sh : {vs, ps}) {
-        if (depthOnly && !sh->vertex) continue;
+    for (Shader* sh : {vs, ps, gsh}) {
+        if (!sh || (depthOnly && stage_slot(sh) == kPixelStage)) continue;
         const int slot = sh->ufBlockSlot;
         if (slot < 0) continue;
         const bool aoNoise = g_aoMode == 2 && sh->vertex && is_occlusion(r, true);
-        const float(*texScale)[2] = g_unitScale[sh->vertex ? kVertexStage : kPixelStage];
+        const float(*texScale)[2] = g_unitScale[stage_slot(sh)];
         const StreamSlice u =
             g_ufMode ? pack_uniforms_cached(g_ufMode, sh->vertex, *sh, r, g_drawScale, g_drawScale, texScale, aoNoise)
                      : pack_uniforms(sh->vertex, *sh, r, g_drawScale, g_drawScale, texScale, aoNoise);
@@ -2174,7 +2202,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
             skip(g_drawSkips.streamFull);
             return;
         }
-        StageBindings& b = stages[sh->vertex ? kVertexStage : kPixelStage];
+        StageBindings& b = stages[stage_slot(sh)];
         b.ubo[slot] = {u.gpu, u.size};
         b.uboMask |= 1u << slot;
     }
@@ -2264,16 +2292,29 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     rprof::mark(rprof::kPass);
     // ---- shaders, textures, uniform blocks
     const DkShader* const fsh = depthOnly ? depthOnlyFs : &ps->dk;
-    if (gs.vs != &vs->dk || gs.ps != fsh) {
-        const DkShader* shaders[] = {&vs->dk, fsh};
-        dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+    // (swhd-base) YEXP_GS: a GS draw binds the geometry stage too; the next other draw unbinds it (a stage in the mask
+    // without a shader is disabled, deko3d cmd_bind_common.cpp). g_gsStageLive outlives the state cache's resets.
+    const DkShader* const gshDk = gsh ? &gsh->dk : nullptr;
+    if (gs.vs != &vs->dk || gs.ps != fsh || gs.gsh != gshDk || (g_gsStageLive && !gshDk)) {
+        if (gshDk || g_gsStageLive) {
+            const DkShader* shaders[] = {&vs->dk, fsh, gshDk};
+            dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Geometry | DkStageFlag_Fragment, shaders,
+                                gshDk ? 3 : 2);
+            g_gsStageLive = gshDk != nullptr;
+        } else {
+            const DkShader* shaders[] = {&vs->dk, fsh};
+            dkCmdBufBindShaders(R.cmd, DkStageFlag_Vertex | DkStageFlag_Fragment, shaders, 2);
+        }
         gs.vs = &vs->dk;
         gs.ps = fsh;
+        gs.gsh = gshDk;
     }
     {
         const uint64_t bindStart = timed ? now_ns() : 0;
         bind_stage(kVertexStage, stages[kVertexStage]);
         bind_stage(kPixelStage, stages[kPixelStage]);
+        if (gsh) bind_stage(kGeometryStage, stages[kGeometryStage]);
+        if (gsh) g_yexp_gs_drawn.fetch_add(1, std::memory_order_relaxed);
         if (timed) g_res.bindNs += (now_ns() - bindStart) * kDrawTimeSample;
     }
 

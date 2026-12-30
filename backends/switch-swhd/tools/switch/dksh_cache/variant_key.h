@@ -148,9 +148,9 @@ inline uint64_t variant_core(const uint32_t* regs, bool vertex, const LatteFetch
     return hash_words4(state.data(), count, vertex ? 0x1111 : 0x2222);
 }
 
-inline uint32_t declared_block_bytes(const std::string& glsl, bool vertex, int i) {
+inline uint32_t declared_block_bytes(const std::string& glsl, bool vertex, int i, bool geometry = false) {
     char name[32];
-    snprintf(name, sizeof name, "uf_block%s%d[", vertex ? "VS" : "PS", i);
+    snprintf(name, sizeof name, "uf_block%s%d[", geometry ? "GS" : vertex ? "VS" : "PS", i);
     const size_t at = glsl.find(name);
     if (at == std::string::npos) return 0;
     const unsigned long n = strtoul(glsl.c_str() + at + strlen(name), nullptr, 10);

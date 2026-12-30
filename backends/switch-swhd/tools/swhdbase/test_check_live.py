@@ -35,6 +35,11 @@ class CheckTest(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("live: vs 00000000000000ab %s" % state, out)
 
+    def test_live_gs_key(self):  # (YEXP_GS) a geometry shader compiled live fails the gate too
+        rc, out = self.run_on(PACK + "[dk-want] gs 00000000000000ef queued\n")
+        self.assertEqual(rc, 1)
+        self.assertIn("live: gs 00000000000000ef queued", out)
+
     def test_background_compiles(self):
         self.assertEqual(self.run_on(PACK + "[yexp] backend frames=9 shaders_compiled=3\n")[0], 1)
 

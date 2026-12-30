@@ -9,8 +9,41 @@ import os, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 RDV, MP, ST, MS = "rendezvous.h", "hle/yexp_mp_quiet.h", "platform/sampler_targets.h", "mutex_spin.h"
-TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test", MS: "mutex_spin_test"}
+MF = "mutex_fast.h"  # (yoshispikes2) YEXP_MUTEX_FAST
+TESTS = {RDV: "rendezvous_test", MP: "yexp_mp_quiet_test", ST: "sampler_targets_test", MS: "mutex_spin_test",
+         MF: "mutex_fast_test"}
 MUTATIONS = [
+    (MF, "mf recursion not counted",
+     "        mx.mw.count.fetch_add(1, std::memory_order_relaxed);\n        return true;\n    }\n    if (cur == 0",
+     "        return true;\n    }\n    if (cur == 0"),
+    (MF, "mf fast claim of an owned word", "    if (cur == 0 && mx.mw.word.compare_exchange_strong(", "    if (mx.mw.word.compare_exchange_strong("),
+    (MF, "mf fast unlock ignores kWait", "        if (!(cur & MutexWord::kWait) &&\n            mx.mw.word.compare_exchange_strong(cur, 0,",
+     "        if (mx.mw.word.compare_exchange_strong(cur, 0,"),
+    (MF, "mf claim never keeps kWait", "mw_self(self) | (mx.waiters > 1 ? MutexWord::kWait : 0)", "mw_self(self)"),
+    (MF, "mf waiter does not set kWait", "cur | MutexWord::kWait, std::memory_order_relaxed", "cur, std::memory_order_relaxed"),
+    (MF, "mf park waits for a free word", "return !(w & MutexWord::kWait) || (w & ~MutexWord::kWait) == mw_self(self);",
+     "return w == 0 || (w & ~MutexWord::kWait) == mw_self(self);"),
+    (MF, "mf park ignores a hand-over", "return !(w & MutexWord::kWait) || (w & ~MutexWord::kWait) == mw_self(self);",
+     "return !(w & MutexWord::kWait);"),
+    (MF, "mf waiters not counted", "    mx.waiters++;\n", "\n"),
+    (MF, "mf waiters never uncounted", "    mx.waiters--;\n", "\n"),
+    (MF, "mf slow unlock does not wake", "        if (wake) mx.cv.notify_one();\n        return true;\n    }",
+     "        (void)wake;\n        return true;\n    }"),
+    (MF, "mf cross-thread unlock frees at once", "            if (left > 0) return false;\n            mx.mw.count.store(0",
+     "            mx.mw.count.store(0"),
+    (MF, "mf set does not wake", "    mx.cv.notify_all();\n}", "}"),
+    (MF, "mf spin copy not set on a fast claim", "        mx.fast.set_owner(self, core);\n        return true;\n    }\n    return false;",
+     "        return true;\n    }\n    return false;"),
+    (MF, "mf unlock keeps the spin copy", "    mx.fast.owner.compare_exchange_strong(exp, nullptr,", "    (void)exp; if (0) mx.fast.owner.compare_exchange_strong(exp, nullptr,"),
+    (MF, "mf set wakes one", "    mx.cv.notify_all();\n}", "    mx.cv.notify_one();\n}"),
+    (MF, "mf handed resets the count", "    if (handed) return;\n", "\n"),
+    (MF, "mf trylock takes an owned word", "        if (cur != 0) return false;\n", "\n"),
+    (MF, "mf unlock CAS relaxed", "compare_exchange_strong(cur, 0, std::memory_order_release", "compare_exchange_strong(cur, 0, std::memory_order_relaxed"),
+    (MF, "mf fast claim relaxed", "    if (cur == 0 && mx.mw.word.compare_exchange_strong(cur, mw_self(self), std::memory_order_acquire",
+     "    if (cur == 0 && mx.mw.word.compare_exchange_strong(cur, mw_self(self), std::memory_order_relaxed"),
+    (MF, "mf slow claim keeps the old count", "    if (handed) return;\n    mx.mw.count.store(1, std::memory_order_relaxed);", "    if (handed) return;"),
+    (MF, "mf slow unlock leaves the word", "                mx.mw.word.store(0, std::memory_order_release);\n            wake = mx.waiters != 0;\n        }\n        mw_clear_copy",
+     "                (void)0;\n            wake = mx.waiters != 0;\n        }\n        mw_clear_copy"),
     (RDV, "arrival copy relaxed", "f.arrived.store(cores.arrived, std::memory_order_release);\n    const bool notify",
      "f.arrived.store(cores.arrived, std::memory_order_relaxed);\n    const bool notify"),
     (RDV, "arrival not copied", "f.arrived.store(cores.arrived, std::memory_order_release);\n    const bool notify",
@@ -71,6 +104,9 @@ MUTATIONS = [
     (MS, "owner copy not stored", "        owner.store(o, std::memory_order_release);\n    }", "        (void)o;\n    }"),
 ]
 EQUIVALENT = [
+    # (yoshispikes2) the unlock of a free mutex writing count / word: the same in one thread; differs only when a fast
+    # claim races it (review 12-30), which the single-threaded comparison cannot order
+    (MF, "mf free unlock writes", "        if (w == 0) {  // free", "        if (false) {  // free"),
     (RDV, "lock spin hook unused (cost only)", "    h.lock(m);\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive",
      "    m.lock();\n    std::unique_lock<std::mutex> lk(m, std::adopt_lock);\n    cores.arrive"),
     (MP, "no try-lock spin (cost only)", "    if (s.quiet) {\n        for", "    if (false) {\n        for"),
@@ -99,7 +135,7 @@ def compile_and_run(src_dir, test, san, scale):
 def mutant(header, old, new, sans):
     d = tempfile.mkdtemp(prefix="rdvsrc_")
     try:
-        for rel in (RDV, MP, ST, MS):
+        for rel in (RDV, MP, ST, MS, MF):
             os.makedirs(os.path.join(d, os.path.dirname(rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, "runtime/src", rel), os.path.join(d, rel))
         p = os.path.join(d, header)

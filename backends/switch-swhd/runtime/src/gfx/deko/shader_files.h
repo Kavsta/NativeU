@@ -3,12 +3,13 @@
 // offline cache) and on the Switch:
 //
 // shadercache_gl.bin (WGS1, written by gfx/gl/shaders.cpp; the deko3d backend keeps its keys and hashes):
-//     magic 'WGS1', then records {u8 1, u8 vertex, u64 hash, u32 packed, u32 size, zlib GLSL},
+//     magic 'WGS1', then records {u8 1, u8 stage (0 pixel, 1 vertex, (swhd-base) 2 geometry), u64 hash, u32 packed,
+//     u32 size, zlib GLSL},
 //     {u8 2, u64 vertex hash, u64 pixel hash} and {u8 3, u32 size, translation}
 //
 // shadercache_dksh.bin (WDK1): Cemu's GLSL of a WGS1 source compiled for deko3d.
 //     header  {char magic[4] = 'WDK1', u32 version = kWdk1Version, u64 uamId}
-//     records {u8 stage (uam::Stage: 0 vertex, 4 fragment), u64 glslHash (the WGS1 hash of the source),
+//     records {u8 stage (uam::Stage: 0 vertex, 4 fragment; (swhd-base) 3 geometry: YEXP_GS), u64 glslHash (the WGS1 hash of the source),
 //              i8 ubo[64], i8 sampler[64] (ConvertedBindings: Vulkan binding -> deko3d slot, -1 unused),
 //              u8 uboCount, u8 samplerCount, i8 ufBlockSlot, i8 ufBlockVkBinding,
 //              u32 size, size bytes of DKSH}
@@ -32,6 +33,7 @@ namespace gfxdk {
 struct Wgs1Source {
     uint64_t hash = 0;
     bool vertex = false;
+    bool geometry = false;  // (swhd-base) YEXP_GS: record-1 stage byte 2 (vertex false)
     std::string glsl;
 };
 // every source of a WGS1 file, first occurrence of each hash, in file order; false (why in *error) when

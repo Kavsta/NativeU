@@ -21,6 +21,7 @@
 #include "canon_fetch.h"  // (yexpshaderall) YEXP_DK_CANON_FETCH
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_build_stamp.h"  // (swhd-base) the package stamp
+#include "yexp/yexp_gs.h"  // (swhd-base) YEXP_GS: geometry shaders
 #ifdef YEXP_HOME
 #include "yexp/yexp_fresh.h"  // (swhd-base shared1) YEXP_PACK_REQUIRED
 #include "yexp/yexp_home.h"
@@ -79,6 +80,7 @@ struct ShaderCode {
     State state = Queued;
     Origin origin = Session;
     bool vertex = false;
+    bool geometry = false;  // (swhd-base) YEXP_GS: a GS's code (uam::Stage::Geometry)
     DkShader dk{};
     ConvertedBindings bindings;
     std::string error;
@@ -326,6 +328,18 @@ inline uint32_t texture_unit_state(const uint32_t* regs, bool vertex, uint32_t t
     return (w[0] & 7) | (w[4] & 0x300);
 }
 
+// (swhd-base) YEXP_GS: the same for the texture units at resource word base (the GS's: SQ_TEX_RESOURCE_WORD0_N_GS)
+uint64_t texture_state_hash_at(const uint32_t* regs, uint32_t base, uint32_t mask) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ mask;
+    for (; mask; mask &= mask - 1) {
+        const uint32_t t = __builtin_ctz(mask);
+        const uint32_t* w = regs + base + t * 7;
+        h = (h ^ (((w[0] & 7) | (w[4] & 0x300)) | t << 16)) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
 // the texture state of the units in mask (bit t: unit t)
 uint64_t texture_state_hash(const uint32_t* regs, bool vertex, uint32_t mask) {
     uint64_t h = 0x9E3779B97F4A7C15ull ^ mask;
@@ -396,6 +410,11 @@ uint64_t variant_core(const uint32_t* regs, bool vertex, const LatteFetchShader*
 }
 
 const char* stage_name(bool vertex) { return vertex ? "vertex shader" : "pixel shader"; }
+// (swhd-base) YEXP_GS: with the geometry stage
+const char* stage_name(bool vertex, bool geometry) { return geometry ? "geometry shader" : stage_name(vertex); }
+inline uint8_t wgs1_stage(bool vertex, bool geometry) {
+    return geometry ? yexp_gs::kWgs1Geometry : vertex ? yexp_gs::kWgs1Vertex : yexp_gs::kWgs1Pixel;
+}
 
 // ---- the writer thread: shadercache_gl.bin and shadercache_dksh_local.bin get their new records from it,
 // about once a second (gfx/gl cache_writer: each SD card write and flush took ~4 ms on the render thread)
@@ -454,14 +473,15 @@ void cache_write(CacheFile& file, const void* data, size_t size) {
 }
 
 // record 1 of shadercache_gl.bin (gfx/gl cache_shader)
-void cache_gl_source(uint64_t hash, bool vertex, const std::string& glsl) {
+// (swhd-base) YEXP_GS: the stage byte is yexp_gs.h kWgs1* (0 pixel, 1 vertex, 2 geometry)
+void cache_gl_source(uint64_t hash, uint8_t stage, const std::string& glsl) {
     if (!glFile.f || !glSources.insert(hash).second) return;
     uLongf packed = compressBound(glsl.size());
     std::vector<uint8_t> record(18 + packed);
     if (compress2(record.data() + 18, &packed, (const Bytef*)glsl.data(), glsl.size(), 6) != Z_OK) return;
     uint32_t sizes[2] = {uint32_t(packed), uint32_t(glsl.size())};
     record[0] = 1;
-    record[1] = vertex;
+    record[1] = stage;
     memcpy(record.data() + 2, &hash, 8);
     memcpy(record.data() + 10, sizes, 8);
     cache_write(glFile, record.data(), 18 + packed);
@@ -479,6 +499,7 @@ struct ByteWriter {
 static_assert(std::is_trivially_copyable_v<LatteDecompilerShaderResourceMapping>);
 void cache_gl_translation(const Shader* sh, uint64_t base, uint32_t units, const LatteDecompilerShaderResourceMapping& glMapping,
                           uint32_t registerCount) {
+    if (sh->geometry || sh->es) return;  // (swhd-base) YEXP_GS: the OpenGL build has no GS records
     if (!glFile.f || !sh->dec || !glTranslations.insert(sh->key).second) return;
     const LatteDecompilerShader* d = sh->dec;
     ByteWriter w;
@@ -545,12 +566,16 @@ void cache_dk_translation(const Shader* sh, uint64_t base, uint32_t units) {
     if (!g_transCache || !transFile.f || !sh->dec || !transWritten.insert(sh->key).second) return;
     const LatteDecompilerShader* d = sh->dec;
     ByteWriter w;
-    w.put<uint8_t>(sh->vertex);
-    w.put(sh->key);
-    w.put(base);
-    w.put(units);
-    w.put<uint32_t>(sh->vertex ? d->outputParameterMask : 0);  // (version 2) the exports, for the key (variant_core)
-    w.put(sh->glslHash);
+    // (swhd-base) YEXP_GS: the head through yexp_gs.h (stage 2 GS, 3 ES; the layout as before)
+    const uint8_t recStage = yexp_gs::record_stage(sh->vertex, sh->geometry, sh->es);
+    yexp_gs::RecordHead head;
+    head.stage = recStage;
+    head.key = sh->key;
+    head.base = base;
+    head.units = units;
+    head.exports = sh->vertex ? d->outputParameterMask : 0;  // (version 2) the exports, for the key (variant_core)
+    head.glslHash = sh->glslHash;
+    yexp_gs::put_head(w.b, head);
     w.put<uint8_t>(sh->fragmentWhy);
     w.put<uint32_t>(d->pixelColorOutputMask);
     w.put<uint8_t>(d->textureUnitListCount);
@@ -575,6 +600,7 @@ void cache_dk_translation(const Shader* sh, uint64_t base, uint32_t units) {
             w.put<uint16_t>(e.mappedIndexOffset);
         }
     }
+    yexp_gs::put_tail(w.b, recStage, sh->ringParams);  // (swhd-base) YEXP_GS: an ES's ring parameter count (the GS key)
     const uint32_t size = uint32_t(w.b.size());
     std::vector<uint8_t> record(4);
     memcpy(record.data(), &size, 4);
@@ -616,9 +642,9 @@ void fill_texture_lists(Shader* shader) {
 }
 
 // a DKSH record of this session for shadercache_dksh_local.bin (dksh empty: it failed here)
-void cache_dksh(uint64_t hash, bool vertex, const ConvertedBindings& b, const std::vector<uint8_t>& dksh) {
+void cache_dksh(uint64_t hash, bool vertex, bool geometry, const ConvertedBindings& b, const std::vector<uint8_t>& dksh) {
     DkshRecord r;
-    r.stage = uint8_t(vertex ? uam::Stage::Vertex : uam::Stage::Fragment);
+    r.stage = uint8_t(geometry ? uam::Stage::Geometry : vertex ? uam::Stage::Vertex : uam::Stage::Fragment);
     r.glslHash = hash;
     r.set_bindings(b);
     r.dksh = dksh;
@@ -660,6 +686,7 @@ std::atomic<bool> g_bgPaused{false};
 struct Job {
     uint64_t hash = 0;
     bool vertex = false;
+    bool geometry = false;        // (swhd-base) YEXP_GS: a GS source (vertex false)
     bool background = false;      // a shadercache_gl.bin source no draw has asked for yet
     std::string glsl;             // Cemu's GLSL, or empty and ...
     std::vector<uint8_t> packed;  // ... zlib'd as in shadercache_gl.bin (background jobs)
@@ -671,6 +698,7 @@ struct Job {
 struct JobResult {
     uint64_t hash = 0;
     bool vertex = false, background = false;
+    bool geometry = false;  // (swhd-base) YEXP_GS
     std::vector<uint8_t> dksh;  // empty: failed (error)
     ConvertedBindings bindings;
     std::string error;
@@ -740,6 +768,7 @@ void dump_failure(uint64_t hash, const std::string& glsl, const std::string& log
 void compile_job(Job& job, JobResult& r) {
     r.hash = job.hash;
     r.vertex = job.vertex;
+    r.geometry = job.geometry;
     r.background = job.background;
     yexp_count(job.background ? g_yexp_gx2_shader_compiles_bg : g_yexp_gx2_shader_compiles_fg);  // (yoshi-exp)
     const uint64_t t0 = now_ns();
@@ -759,7 +788,8 @@ void compile_job(Job& job, JobResult& r) {
         dump_failure(job.hash, job.glsl, r.error);
         return;
     }
-    uam::Result res = uam::compile(job.vertex ? uam::Stage::Vertex : uam::Stage::Fragment, glsl.c_str());
+    uam::Result res = uam::compile(job.geometry ? uam::Stage::Geometry : job.vertex ? uam::Stage::Vertex : uam::Stage::Fragment,
+                                   glsl.c_str());
     r.compileNs = now_ns() - t1;
     if (!res.ok || res.dksh.empty()) {
         r.error = "uam: " + (res.log.empty() ? std::string("failed without a message") : res.log);
@@ -961,7 +991,7 @@ void set_bindings(Shader* sh, const ShaderCode& code) {
         sh->status = ShaderStatus::Failed;
         sh->error = "resource mapping mismatch: " + why;
         if (g_failuresLogged++ < kLoggedFailures)
-            LOG("[dk] %s %016llx (GLSL %016llx): %s; its draws are skipped", stage_name(sh->vertex),
+            LOG("[dk] %s %016llx (GLSL %016llx): %s; its draws are skipped", stage_name(sh->vertex, sh->geometry),
                 (unsigned long long)sh->key, (unsigned long long)sh->glslHash, sh->error.c_str());
         return;
     }
@@ -1001,12 +1031,12 @@ size_t load_results(size_t budget) {
             code.error = r.error;
             g_total.failed++;
             if (g_failuresLogged++ < kLoggedFailures)
-                LOG("[dk] %s GLSL %016llx failed%s: %s", stage_name(r.vertex), (unsigned long long)r.hash,
+                LOG("[dk] %s GLSL %016llx failed%s: %s", stage_name(r.vertex, r.geometry), (unsigned long long)r.hash,
                     r.background ? " (background, from shadercache_gl.bin)" : "", r.error.c_str());
         } else {
             const uint64_t t0 = now_ns();
             char name[64];
-            snprintf(name, sizeof name, "%s %016llx", stage_name(r.vertex), (unsigned long long)r.hash);
+            snprintf(name, sizeof name, "%s %016llx", stage_name(r.vertex, r.geometry), (unsigned long long)r.hash);
             if (code_load(code.dk, r.dksh.data(), uint32_t(r.dksh.size()), name)) {
                 code.state = ShaderCode::Ready;
                 g_total.compiled++;
@@ -1020,11 +1050,11 @@ size_t load_results(size_t budget) {
             }
             g_total.loadNs += now_ns() - t0;
             if (!r.background && waitedMs >= 1000)
-                LOG("[dk] %s GLSL %016llx: ready %.1f s after it was queued (uam %.0f ms)", stage_name(r.vertex),
+                LOG("[dk] %s GLSL %016llx: ready %.1f s after it was queued (uam %.0f ms)", stage_name(r.vertex, r.geometry),
                     (unsigned long long)r.hash, waitedMs / 1e3, double(r.compileNs) / 1e6);
         }
         // recorded either way: a failure is not tried again with the same compiler (uamId)
-        cache_dksh(r.hash, r.vertex, r.bindings, r.dksh);
+        cache_dksh(r.hash, r.vertex, r.geometry, r.bindings, r.dksh);
     }
     return done.size();
 }
@@ -1066,10 +1096,14 @@ std::vector<Listed> g_listed;
 // null, or why the program cannot be translated
 const char* decompile(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint64_t base, uint32_t address,
                       uint32_t size, LatteDecompilerOutput_t& output) {
-    if ((regs[Latte::REGADDR::VGT_GS_MODE] & 3) != 0) return "geometry shaders are not implemented by the deko3d renderer";
+    // (swhd-base) YEXP_GS=1: a GS-mode draw's vertex shader is the ES (its outputs the ring to the GS) and its pixel
+    // shader reads the GS's outputs; without the word GS draws never get here (gx2_core.cpp yexp_skip_draw)
+    const bool gsMode = yexp_gs::gs_mode(regs[Latte::REGADDR::VGT_GS_MODE]);
+    if (gsMode && !yexp_gs_on()) return "geometry shaders are not implemented by the deko3d renderer";
     if (vertex && !fetch) return "vertex shader has no fetch program";
     LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
     LatteDecompilerOptions options;
+    options.usesGeometryShader = gsMode;
     options.strictMul = strict_mul_for(strict_mul_mode(), vertex);  // (yoshi-exp bow) YEXP_STRICT_MUL, default off
     if (vertex)
         LatteDecompiler_DecompileVertexShader(base, const_cast<uint32_t*>(regs), ppc_ptr(address), size, fetch, options,
@@ -1082,9 +1116,9 @@ const char* decompile(const uint32_t* regs, bool vertex, LatteFetchShader* fetch
 }
 
 // the bytes of GX2 uniform block i the GLSL declares ("vec4 uf_blockVS<i>[n];"): 0 when not found
-uint32_t declared_block_bytes(const std::string& glsl, bool vertex, int i) {
+uint32_t declared_block_bytes(const std::string& glsl, bool vertex, int i, bool geometry = false) {
     char name[32];
-    snprintf(name, sizeof name, "uf_block%s%d[", vertex ? "VS" : "PS", i);
+    snprintf(name, sizeof name, "uf_block%s%d[", geometry ? "GS" : vertex ? "VS" : "PS", i);
     const size_t at = glsl.find(name);
     if (at == std::string::npos) return 0;
     const unsigned long n = strtoul(glsl.c_str() + at + strlen(name), nullptr, 10);
@@ -1102,7 +1136,16 @@ ShaderCode* code_for(Shader* sh, std::string&& glsl) {
                             : code.origin == ShaderCode::Offline         ? "loaded-pack"
                             : code.origin == ShaderCode::Local           ? "loaded-local"
                                                                          : "compiled";
-        LOG("[dk-want] %s %016llx %s", sh->vertex ? "vs" : "ps", (unsigned long long)sh->glslHash, state);
+        LOG("[dk-want] %s %016llx %s", sh->geometry ? "gs" : sh->vertex ? "vs" : "ps", (unsigned long long)sh->glslHash,
+            state);
+    }
+    // (swhd-base) YEXP_GS: a GS source compiled as another stage (an old build's background list took the WGS1 stage
+    // byte 2 for "vertex") failed there: not this stage's result, compiled again as a GS
+    if (!inserted && code.state == ShaderCode::Failed && sh->geometry && !code.geometry && !glsl.empty()) {
+        LOG("[dk] geometry shader GLSL %016llx: a failure recorded for another stage; compiled again as a GS",
+            (unsigned long long)sh->glslHash);
+        inserted = true;
+        code.error.clear();
     }
     if (!inserted) {
         if (code.state == ShaderCode::Ready) {
@@ -1115,6 +1158,7 @@ ShaderCode* code_for(Shader* sh, std::string&& glsl) {
     }
     code.hash = sh->glslHash;
     code.vertex = sh->vertex;
+    code.geometry = sh->geometry;
     code.state = ShaderCode::Queued;
     code.origin = ShaderCode::Session;
     code.queuedAt = now_ns();
@@ -1122,6 +1166,7 @@ ShaderCode* code_for(Shader* sh, std::string&& glsl) {
     Job job;
     job.hash = sh->glslHash;
     job.vertex = sh->vertex;
+    job.geometry = sh->geometry;
     job.glsl = std::move(glsl);
     job.priority = draws_wait() ? ~0u : 1;  // (a draw asked for it now)
     queue_job(std::move(job));
@@ -1310,15 +1355,14 @@ uint64_t shader_combo_state_hash(const uint32_t* regs, uint32_t primitive) {
 namespace {
 // a shader rebuilt from its translation record (round 45): null when the record does not fit or its DKSH is not
 // in code memory (then the decompiler runs as before)
-Shader* shader_from_record(uint64_t key, bool vertex, std::pair<uint32_t, uint32_t> at) {
-    ByteReader r{storedBlob.data() + at.first, storedBlob.data() + at.first + at.second};
-    const bool recVertex = r.get<uint8_t>() != 0;
-    const uint64_t recKey = r.get<uint64_t>();
-    r.get<uint64_t>();  // base
-    r.get<uint32_t>();  // units
-    r.get<uint32_t>();  // exports
-    const uint64_t glslHash = r.get<uint64_t>();
-    if (!r.ok || recVertex != vertex || recKey != key) return nullptr;
+// (swhd-base) YEXP_GS: want = the record stage asked for (yexp_gs.h RecordStage: 0 pixel, 1 vertex, 2 GS, 3 ES)
+Shader* shader_from_record(uint64_t key, uint8_t want, std::pair<uint32_t, uint32_t> at) {
+    const bool vertex = yexp_gs::record_is_vertex(want), geometry = want == yexp_gs::kRecGeometry;
+    yexp_gs::RecordHead head;
+    if (!yexp_gs::read_head(storedBlob.data() + at.first, at.second, &head) || !yexp_gs::record_accepts(head, want, key))
+        return nullptr;
+    const uint64_t glslHash = head.glslHash;
+    ByteReader r{storedBlob.data() + at.first + yexp_gs::kRecordHeadSize, storedBlob.data() + at.first + at.second};
     const auto cit = codes.find(glslHash);
     if (cit == codes.end() || cit->second.state != ShaderCode::Ready) {
         g_storedMisses++;
@@ -1327,7 +1371,9 @@ Shader* shader_from_record(uint64_t key, bool vertex, std::pair<uint32_t, uint32
     auto owned = std::make_unique<Shader>();
     Shader* shader = owned.get();
     shader->fragmentWhy = r.get<uint8_t>();
-    auto dec = std::make_unique<LatteDecompilerShader>(vertex ? LatteConst::ShaderType::Vertex : LatteConst::ShaderType::Pixel);
+    auto dec = std::make_unique<LatteDecompilerShader>(geometry ? LatteConst::ShaderType::Geometry
+                                                       : vertex ? LatteConst::ShaderType::Vertex
+                                                                : LatteConst::ShaderType::Pixel);
     dec->pixelColorOutputMask = r.get<uint32_t>();
     dec->textureUnitListCount = r.get<uint8_t>();
     for (int t = 0; t < LATTE_NUM_MAX_TEX_UNITS; t++) dec->textureUnitList[t] = r.get<uint8_t>();
@@ -1355,9 +1401,13 @@ Shader* shader_from_record(uint64_t key, bool vertex, std::pair<uint32_t, uint32
             dec->list_remappedUniformEntries_bufferGroups.back().entries.push_back(e);
         }
     }
+    const uint32_t ringParams = want == yexp_gs::kRecVertexEs ? r.get<uint32_t>() : 0;  // (swhd-base) YEXP_GS
     if (!r.ok || r.p != r.end) return nullptr;  // (a record of another layout: the decompiler runs)
     shader->key = key;
     shader->vertex = vertex;
+    shader->geometry = geometry;
+    shader->es = want == yexp_gs::kRecVertexEs;
+    shader->ringParams = uint8_t(std::min<uint32_t>(ringParams, 255));
     shader->glslHash = glslHash;
     shader->drawnFrame = uint32_t(R.frame);
     shader->dec = dec.release();
@@ -1365,11 +1415,11 @@ Shader* shader_from_record(uint64_t key, bool vertex, std::pair<uint32_t, uint32
     const auto& u = shader->uniforms;
     shader->scaleUniforms = u.offset_fragCoordScale >= 0;
     for (int t = 0; t < LATTE_NUM_MAX_TEX_UNITS; t++) shader->scaleUniforms |= u.offset_texScale[t] >= 0;
-    shader->fragmentEffects = vertex || shader->fragmentWhy != 0;
+    shader->fragmentEffects = vertex || geometry || shader->fragmentWhy != 0;
     shader->code = code_for(shader, std::string());  // (the Ready code: counted as a cache hit)
     refresh(shader);
     shaders.emplace(key, std::move(owned));
-    (vertex ? g_lastVs : g_lastPs) = shader;
+    if (!geometry) (vertex ? g_lastVs : g_lastPs) = shader;
     g_storedHits++;
     return shader;
 }
@@ -1388,7 +1438,10 @@ ShaderMemory shader_memory() {
 
 Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, uint64_t fsKey, uint64_t frame,
                   uint64_t coreHash) {
-    uint32_t start = vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
+    // (swhd-base) YEXP_GS: in GS mode the vertex shader is the ES (GX2SetVertexShader wrote its program there; the VS
+    // registers hold the GS's copy shader): translated with the ring as its output (decompile), its own keys
+    const bool es = vertex && yexp_gs::gs_mode(regs[REGADDR::VGT_GS_MODE]) && yexp_gs_on();
+    uint32_t start = es ? mmSQ_PGM_START_ES : vertex ? mmSQ_PGM_START_VS : mmSQ_PGM_START_PS;
     uint32_t address = regs[start] << 8, size = regs[start + 1] << 3;
     if (!address || !size || size > 0x100000 || uint64_t(address) + size > 0x100000000ull) return nullptr;
     uint64_t base = program_hash(address, size, frame) ^ (vertex ? 0x1111 : 0x2222);
@@ -1411,7 +1464,8 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
                uint64_t(unfetched) * 0x9E3779B97F4A7C15ull ^ strict_mul_key_term(strict_mul_for(strict_mul_mode(), vertex));
     };
     auto known = textureUnits.find(base);
-    auto knownExports = vertex ? exportMasks.find(base) : exportMasks.end();
+    const uint64_t maskBase = yexp_gs::export_mask_base(base, es);  // (YEXP_GS) an ES has its own entry
+    auto knownExports = vertex ? exportMasks.find(maskBase) : exportMasks.end();
     uint64_t key = keyFor(known != textureUnits.end() ? known->second : 0,
                           !vertex ? 0u : knownExports != exportMasks.end() ? knownExports->second : ~0u);
     if (auto it = shaders.find(key); it != shaders.end()) {
@@ -1427,7 +1481,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
         return sh;
     }
     ScopedTime timer{R.perf.shaderNs};
-    if (shader_manifest::enabled()) {  // (this fork) docs/shader-cache-from-dump-plan.md: new in this session
+    if (shader_manifest::enabled() && !es) {  // (this fork) docs/shader-cache-from-dump-plan.md: new in this session
         uint32_t fetchAddress = 0, fetchSize = 0;
         bool compact = false;
         if (vertex) fetch_shader_range(regs, fetchAddress, fetchSize, &compact);
@@ -1436,7 +1490,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     }
     if (g_transCache)  // (round 45) a variant of an earlier session: rebuilt from its record, no decompiler
         if (auto it = storedTrans.find(key); it != storedTrans.end())
-            if (Shader* sh = shader_from_record(key, vertex, it->second)) return sh;
+            if (Shader* sh = shader_from_record(key, yexp_gs::record_stage(vertex, false, es), it->second)) return sh;
     g_lastDrawTranslateNs.store(now_ns(), std::memory_order_relaxed);  // (this fork) translate_listed: the decompiler
     R.perf.shaders++;
     g_total.translations++;
@@ -1445,6 +1499,7 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     Shader* shader = owned.get();
     shader->key = key;
     shader->vertex = vertex;
+    shader->es = es;
     shader->drawnFrame = uint32_t(R.frame);
     shaders.emplace(key, std::move(owned));
     (vertex ? g_lastVs : g_lastPs) = shader;
@@ -1467,14 +1522,20 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     const uint32_t units = uint32_t(output.textureUnitMask.to_ulong());
     textureUnits[base] = units;
     const uint32_t exports = vertex ? output.shader->outputParameterMask : 0;  // (this fork, #37) likewise
-    if (vertex) exportMasks[base] = exports;
+    if (vertex) exportMasks[maskBase] = exports;  // (YEXP_GS) an ES under its own entry (yexp_gs::export_mask_base)
     if (uint64_t unitsKey = keyFor(units, exports); unitsKey != key) {
         auto node = shaders.extract(key);
         node.key() = unitsKey;
         auto inserted = shaders.insert(std::move(node));
-        if (!inserted.inserted) return inserted.position->second.get();  // not reached: units were unknown
+        if (!inserted.inserted) {  // (another lookup key found an existing variant: hand that one out, as a hit would)
+            Shader* sh = inserted.position->second.get();
+            if (sh->pending()) refresh(sh);
+            (vertex ? g_lastVs : g_lastPs) = sh;  // (the new one is gone with the node)
+            return sh;
+        }
         key = shader->key = unitsKey;
     }
+    if (es) shader->ringParams = uint8_t(std::min<uint32_t>(output.shader->ringParameterCount, 255));  // (YEXP_GS)
     shader->dec = FinishDecompiledShader(output);
     decompiling.unlock();
     fill_texture_lists(shader);  // (the hot copies, dk_shaders.h)
@@ -1503,8 +1564,126 @@ Shader* translate(const uint32_t* regs, bool vertex, LatteFetchShader* fetch, ui
     }
     for (int t = 0; t < LATTE_NUM_MAX_TEX_UNITS; t++) shader->scaleUniforms |= u.offset_texScale[t] >= 0;
     // shadercache_gl.bin as gfx/gl writes it
-    cache_gl_source(shader->glslHash, vertex, glsl);
+    cache_gl_source(shader->glslHash, wgs1_stage(vertex, false), glsl);
     cache_gl_translation(shader, base, units, output.resourceMappingGL, uint32_t(output.uniformOffsetsGL.count_uniformRegister));
+    cache_dk_translation(shader, base, units);
+    shader->code = code_for(shader, std::move(glsl));
+    refresh(shader);
+    if (draws_wait() && shader->pending()) {
+        need_now(shader->code, shader->glslHash);
+        refresh(shader);
+    }
+    return shader;
+}
+
+// (swhd-base) YEXP_GS=1: the GS of a GS-mode draw (yexp/yexp_gs.h). Programs: the GS at SQ_PGM_START_GS, its copy
+// shader at SQ_PGM_START_VS (GX2SetGeometryShader); es: the draw's vertex shader translated as the ES, whose ring
+// parameter count the GS reads its inputs with. Key: both programs, that count, what the GS translation reads of the
+// registers (the shared words as the other stages, the copy shader's out ids / out config, the GS ring and output
+// primitive registers) and its texture units' state. Memoized, rebuilt from a translation record (kRecGeometry) or
+// decompiled; its GLSL goes to the worker as uam::Stage::Geometry and into shadercache_gl.bin (stage byte 2), so a
+// rig run's harvest carries it into the pack.
+Shader* translate_geometry(const uint32_t* regs, const Shader* es, uint64_t frame) {
+    const uint32_t address = regs[mmSQ_PGM_START_GS] << 8, size = regs[mmSQ_PGM_START_GS + 1] << 3;
+    const uint32_t copyAddress = regs[mmSQ_PGM_START_VS] << 8, copySize = regs[mmSQ_PGM_START_VS + 1] << 3;
+    if (!es || es->status == ShaderStatus::Failed || !address || !size || !copyAddress || !copySize || size > 0x100000 || copySize > 0x100000 ||
+        uint64_t(address) + size > 0x100000000ull || uint64_t(copyAddress) + copySize > 0x100000000ull)
+        return nullptr;
+    const uint64_t base = program_hash(address, size, frame) ^ program_hash(copyAddress, copySize, frame) * 0x9E3779B97F4A7C15ull ^
+                          (uint64_t(es->ringParams) << 48) ^ yexp_gs::kSeedGeometry;
+    const bool strict = strict_mul_for(strict_mul_mode(), true);  // (as the vertex stage: geometry code)
+    auto keyFor = [&](uint32_t units) {
+        std::array<uint32_t, kStateWords + 32> state;
+        size_t count = gather_state(regs, true, regs[REGADDR::VGT_PRIMITIVE_TYPE] & 0x3F, true, false, state.data(), 0);
+        auto put = [&](uint32_t first, uint32_t length) {
+            memcpy(state.data() + count, regs + first, length * sizeof(uint32_t));
+            count += length;
+        };
+        put(mmSPI_VS_OUT_ID_0, 10);
+        put(mmSPI_VS_OUT_CONFIG, 1);
+        put(mmPA_CL_VS_OUT_CNTL, 1);
+        put(mmVGT_GS_OUT_PRIM_TYPE, 1);
+        put(mmSQ_GS_VERT_ITEMSIZE, 1);
+        put(mmSQ_GSVS_RING_ITEMSIZE, 1);
+        return hash_words4(state.data(), count, yexp_gs::kSeedGeometry) ^ (base * 0xFF51AFD7ED558CCDull + 0x2545F4914F6CDD1Dull) ^
+               texture_state_hash_at(regs, REGADDR::SQ_TEX_RESOURCE_WORD0_N_GS, units) * 0xC2B2AE3D27D4EB4Full ^
+               strict_mul_key_term(strict);
+    };
+    auto known = textureUnits.find(base);
+    uint64_t key = keyFor(known != textureUnits.end() ? known->second : 0);
+    if (auto it = shaders.find(key); it != shaders.end()) {
+        Shader* sh = it->second.get();
+        if (sh->pending()) {
+            refresh(sh);
+            if (draws_wait() && sh->pending() && sh->code) {
+                need_now(sh->code, sh->glslHash);
+                refresh(sh);
+            }
+        }
+        return sh;
+    }
+    ScopedTime timer{R.perf.shaderNs};
+    if (g_transCache)
+        if (auto it = storedTrans.find(key); it != storedTrans.end())
+            if (Shader* sh = shader_from_record(key, yexp_gs::kRecGeometry, it->second)) return sh;
+    g_lastDrawTranslateNs.store(now_ns(), std::memory_order_relaxed);
+    R.perf.shaders++;
+    g_total.translations++;
+    yexp_count(g_yexp_dk_translations);
+    auto owned = std::make_unique<Shader>();
+    Shader* shader = owned.get();
+    shader->key = key;
+    shader->geometry = true;
+    shader->drawnFrame = uint32_t(R.frame);
+    shaders.emplace(key, std::move(owned));
+    LatteDecompilerOutput_t output{};
+    Stage stage("translating a geometry shader");
+    std::unique_lock<std::mutex> decompiling(g_decompileMutex);
+    LatteShader_UpdatePSInputs(const_cast<uint32_t*>(regs));
+    LatteDecompilerOptions options;
+    options.usesGeometryShader = true;
+    options.strictMul = strict;
+    LatteDecompiler_DecompileGeometryShader(base, const_cast<uint32_t*>(regs), ppc_ptr(address), size, ppc_ptr(copyAddress),
+                                            copySize, es->ringParams, options, &output);
+    if (!output.shader || output.shader->hasError || !output.shader->strBuf_shaderSource) {
+        shader->status = ShaderStatus::Failed;
+        shader->error = "Latte GLSL translation failed";
+        if (g_failuresLogged++ < kLoggedFailures)
+            LOG("[dk] geometry shader at %08X (%u bytes, copy shader %08X, %u bytes, program %016llx): %s; its draws are "
+                "skipped", address, size, copyAddress, copySize, (unsigned long long)base, shader->error.c_str());
+        return shader;
+    }
+    const uint32_t units = uint32_t(output.textureUnitMask.to_ulong());
+    textureUnits[base] = units;
+    if (uint64_t unitsKey = keyFor(units); unitsKey != key) {
+        auto node = shaders.extract(key);
+        node.key() = unitsKey;
+        auto inserted = shaders.insert(std::move(node));
+        if (!inserted.inserted) {  // (as translate: the existing variant, refreshed as a hit would be)
+            Shader* sh = inserted.position->second.get();
+            if (sh->pending()) refresh(sh);
+            return sh;
+        }
+        key = shader->key = unitsKey;
+    }
+    shader->dec = FinishDecompiledShader(output);
+    decompiling.unlock();
+    fill_texture_lists(shader);
+    shader->mapping = output.resourceMappingVK;
+    shader->uniforms = output.uniformOffsetsVK;
+    std::string glsl = shader->dec->strBuf_shaderSource->c_str();
+    delete shader->dec->strBuf_shaderSource;
+    shader->dec->strBuf_shaderSource = nullptr;
+    shader->glslHash = hash_bytes(glsl.data(), glsl.size(), yexp_gs::kSeedGeometry);
+    for (int i = 0; i < LATTE_NUM_MAX_UNIFORM_BUFFERS; i++)
+        if (shader->mapping.uniformBuffersBindingPoint[i] >= 0)
+            shader->uboBytes[i] = declared_block_bytes(glsl, false, i, true);
+    const auto& u = shader->uniforms;
+    shader->scaleUniforms = u.offset_fragCoordScale >= 0;
+    for (int t = 0; t < LATTE_NUM_MAX_TEX_UNITS; t++) shader->scaleUniforms |= u.offset_texScale[t] >= 0;
+    LOG("[dk] geometry shader %016llx (GLSL %016llx): program %08X + copy shader %08X, %u ring parameters from the ES",
+        (unsigned long long)key, (unsigned long long)shader->glslHash, address, copyAddress, unsigned(es->ringParams));
+    cache_gl_source(shader->glslHash, yexp_gs::kWgs1Geometry, glsl);
     cache_dk_translation(shader, base, units);
     shader->code = code_for(shader, std::move(glsl));
     refresh(shader);
@@ -1523,7 +1702,7 @@ void shader_wanted(Shader* sh) {
     if (!code || !sh->pending()) return;
     if (!code->wantedFrame++) wantedCodes.push_back(code);
     // the other stage of this draw (translated just before) waits too: compiled right after this one
-    Shader* other = sh->vertex ? g_lastPs : g_lastVs;
+    Shader* other = sh->geometry ? nullptr : sh->vertex ? g_lastPs : g_lastVs;
     if (other && other != sh && other->pending() && other->code) {
         code->partner = other->glslHash;
         if (!other->code->wantedFrame++) wantedCodes.push_back(other->code);
@@ -1537,7 +1716,7 @@ void shader_wait(Shader* sh) {
     wait_for(sh->code, sh->glslHash);
     refresh(sh);
     LOG("[dk] a draw into a 3D color target waited %.0f ms for its %s shader %016llx", double(now_ns() - t0) / 1e6,
-        sh->vertex ? "vertex" : "pixel", (unsigned long long)sh->glslHash);
+        sh->geometry ? "geometry" : sh->vertex ? "vertex" : "pixel", (unsigned long long)sh->glslHash);
 }
 
 void shaders_draw_seen() {
@@ -1665,10 +1844,15 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
                 continue;
             }
             auto [it, inserted] = codes.try_emplace(r.glslHash);
-            if (!inserted) continue;  // (the offline file's comes first; a hash twice in a file: the first)
+            // (the offline file's comes first; a hash twice in a file: the first) (swhd-base) YEXP_GS: except a failure
+            // of another stage (an old build compiled a GS source as a vertex shader): this stage's result replaces it
+            if (!inserted && !(it->second.state == ShaderCode::Failed && !r.dksh.empty() &&
+                               it->second.geometry != (r.stage == uint8_t(uam::Stage::Geometry))))
+                continue;
             ShaderCode& code = it->second;
             code.hash = r.glslHash;
             code.vertex = r.stage == uint8_t(uam::Stage::Vertex);
+            code.geometry = r.stage == uint8_t(uam::Stage::Geometry);  // (swhd-base) YEXP_GS
             code.origin = which ? ShaderCode::Local : ShaderCode::Offline;
             code.bindings.clear();
             memcpy(code.bindings.ubo, r.ubo, sizeof r.ubo);
@@ -1685,7 +1869,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
                 continue;
             }
             char name[64];
-            snprintf(name, sizeof name, "%s %016llx (%s)", stage_name(code.vertex), (unsigned long long)r.glslHash, path);
+            snprintf(name, sizeof name, "%s %016llx (%s)", stage_name(code.vertex, code.geometry), (unsigned long long)r.glslHash, path);
             if (code_load(code.dk, r.dksh.data(), uint32_t(r.dksh.size()), name)) {
                 code.state = ShaderCode::Ready;
                 loadedFiles[which]++;
@@ -1752,7 +1936,8 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
             storedTrans[key] = {uint32_t(at + 4), size};
             transWritten.insert(key);
             textureUnits[base] = units;
-            if (payload[0]) exportMasks[base] = exports;
+            if (yexp_gs::record_has_exports(payload[0]))  // (YEXP_GS: an ES record's under its own entry)
+                exportMasks[yexp_gs::export_mask_base(base, payload[0] == yexp_gs::kRecVertexEs)] = exports;
             at += 4 + size;
         }
         if (!good || at < t.size()) {  // another version, a new file or a cut record: written again (valid part kept)
@@ -1809,12 +1994,14 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
             if (glSources.insert(hash).second && !codes.count(hash)) {
                 ShaderCode& code = codes[hash];
                 code.hash = hash;
-                code.vertex = r[1] != 0;
+                code.vertex = r[1] == yexp_gs::kWgs1Vertex;  // (swhd-base) YEXP_GS: 2 = a GS source
+                code.geometry = r[1] == yexp_gs::kWgs1Geometry;
                 code.state = ShaderCode::Queued;
                 code.origin = ShaderCode::Session;
                 Job job;
                 job.hash = hash;
                 job.vertex = code.vertex;
+                job.geometry = code.geometry;
                 job.background = true;
                 job.packed.assign(r + 18, r + 18 + sizes[0]);
                 job.size = sizes[1];
@@ -1939,8 +2126,12 @@ StreamSlice pack_uniforms(bool vertex, const Shader& sh, const uint32_t* regs, f
         memcpy(&result, &value, 4);
         return result;
     };
-    const uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (vertex ? 0x400 : 0);
-    const uint32_t blockBase = vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    // (swhd-base) YEXP_GS: a GS reads the GS uniform blocks; its uniform registers at ALU constant 0, as Cemu's
+    // backends give it ("geometry shader has no ALU const")
+    const uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (vertex && !sh.geometry ? 0x400 : 0);
+    const uint32_t blockBase = sh.geometry ? mmSQ_GS_UNIFORM_BLOCK_START
+                               : vertex    ? mmSQ_VTX_UNIFORM_BLOCK_START
+                                           : mmSQ_PS_UNIFORM_BLOCK_START;
     if (offsets.offset_remapped >= 0) {
         for (const auto& entry : sh.dec->list_remappedUniformEntries_register)
             copy(offsets.offset_remapped + entry.mappedIndexOffset, regs + aluBase + entry.indexOffset / 4, 16);
@@ -2014,8 +2205,12 @@ UniformCache* uniform_cache(bool vertex, Shader& sh) {
     c->bound = (c->size + 255) & ~255u;
     c->data.assign(c->size, 0);
     auto fits = [&](int offset, uint32_t bytes) { return offset >= 0 && uint32_t(offset) + bytes <= c->size; };
-    const uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (vertex ? 0x400 : 0);
-    const uint32_t blockBase = vertex ? mmSQ_VTX_UNIFORM_BLOCK_START : mmSQ_PS_UNIFORM_BLOCK_START;
+    // (swhd-base) YEXP_GS: a GS reads the GS uniform blocks; its uniform registers at ALU constant 0, as Cemu's
+    // backends give it ("geometry shader has no ALU const")
+    const uint32_t aluBase = mmSQ_ALU_CONSTANT0_0 + (vertex && !sh.geometry ? 0x400 : 0);
+    const uint32_t blockBase = sh.geometry ? mmSQ_GS_UNIFORM_BLOCK_START
+                               : vertex    ? mmSQ_VTX_UNIFORM_BLOCK_START
+                                           : mmSQ_PS_UNIFORM_BLOCK_START;
     if (offsets.offset_remapped >= 0) {
         c->aoDst = offsets.offset_remapped;
         for (const auto& entry : sh.dec->list_remappedUniformEntries_register) {

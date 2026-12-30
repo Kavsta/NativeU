@@ -1,5 +1,6 @@
 #include "yexp/yexp_so_cpu.h"  // (swhd-base) yexp_so_cpu_draw / yexp_so_cpu_on
 #include "yexp/yexp_rect.h"  // (swhd-base) yexp_special_state
+#include "yexp/yexp_gs.h"  // (swhd-base) YEXP_GS
 #include "occlusion.h"
 #include "cmd_block.h"  // (yexpgpucut) YEXP_DL_BLOCK / YEXP_INVAL_COALESCE
 #include "gfx/depth_peek.h"
@@ -1280,6 +1281,8 @@ static bool yexp_skip_draw(uint32 count, uint32 instances, uint32 baseVertex = 0
         return true;
     }
     if (__builtin_expect(g_regs[REGADDR::VGT_GS_MODE] & 3, 0)) {
+        // (swhd-base) YEXP_GS=1: the renderer runs it (gfx/deko draw.cpp; counted there as gs_draws)
+        if (!yexp_gs::skip_draw(g_regs[REGADDR::VGT_GS_MODE], yexp_gs_on())) return false;
         yexp_count(g_yexp_gx2_draws_skip_gs);
         return true;
     }

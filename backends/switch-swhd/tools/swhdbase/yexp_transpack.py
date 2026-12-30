@@ -58,6 +58,7 @@ import yexp_pack as yp  # noqa: E402
 TRANS_MAGIC = b"WDT1"
 TRANS_VERSION = 5  # runtime shaders_dk.cpp kTransVersion
 TEX_UNITS = 18  # LATTE_NUM_MAX_TEX_UNITS
+REC_PS, REC_VS, REC_GS, REC_ES = 0, 1, 2, 3  # the record stage byte (runtime yexp/yexp_gs.h RecordStage)
 HEAD = 1 + 8 + 8 + 4 + 4 + 8  # vertex, key, base, units, exports, GLSL hash (the loader's minimum)
 
 
@@ -113,11 +114,13 @@ def output_of(payload):
 
 
 def info(records):
-    vs = sum(1 for _, p in records if p[0])
+    # payload byte 0: 0 pixel, 1 vertex, (swhd-base) YEXP_GS 2 geometry, 3 vertex as a GS's ES (runtime yexp/yexp_gs.h)
+    vs = sum(1 for _, p in records if p[0] in (REC_VS, REC_ES))
+    gs = sum(1 for _, p in records if p[0] == REC_GS)
     outputs = {output_of(p) for _, p in records}
     bases = {p[9:17] for _, p in records}
     glsl = {p[25:33] for _, p in records}
-    return {"records": len(records), "vs": vs, "ps": len(records) - vs, "programs": len(bases), "glsl": len(glsl),
+    return {"records": len(records), "vs": vs, "gs": gs, "ps": len(records) - vs - gs, "programs": len(bases), "glsl": len(glsl),
             "outputs": len(outputs), "bytes": len(trans_file(records))}
 
 

@@ -48,6 +48,10 @@
 using namespace gfxdk;
 
 namespace {
+// (swhd-base) YEXP_GS: a source's uam stage (WGS1 stage byte 2 = a geometry shader)
+uam::Stage stage_of(const Wgs1Source& s) {
+    return s.geometry ? uam::Stage::Geometry : s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment;
+}
 std::vector<uint8_t> read_file(const char* path) {
     std::ifstream f(path, std::ios::binary);
     if (!f) return {};
@@ -107,7 +111,7 @@ int stress(const char* in, int threads, size_t limit) {
         ConvertedBindings b;
         const std::string glsl = glsl_to_deko(s.glsl, s.vertex, &b);
         if (glsl.empty()) return std::vector<uint8_t>{0xFF};  // (a conversion failure: a marker no DKSH equals)
-        uam::Result res = uam::compile(s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment, glsl.c_str());
+        uam::Result res = uam::compile(stage_of(s), glsl.c_str());
         return res.ok ? std::move(res.dksh) : std::vector<uint8_t>{0xFE};
     };
     std::vector<std::vector<uint8_t>> one(src.size()), many(src.size());
@@ -132,7 +136,7 @@ int stress(const char* in, int threads, size_t limit) {
         if (one[i] != many[i]) {
             if (differ++ < 10)
                 fprintf(stderr, "  DIFFERENT: %s %016llx (%zu bytes on one thread, %zu on %d)\n",
-                        src[i].vertex ? "vertex" : "pixel", (unsigned long long)src[i].hash, one[i].size(),
+                        src[i].geometry ? "geometry" : src[i].vertex ? "vertex" : "pixel", (unsigned long long)src[i].hash, one[i].size(),
                         many[i].size(), threads);
         }
     }
@@ -162,7 +166,7 @@ int build(const char* in, const char* out, double maxMiB = 0) {
         }
         const Wgs1Source& s = src[i];
         DkshRecord r;
-        r.stage = uint8_t(s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment);
+        r.stage = uint8_t(stage_of(s));
         r.glslHash = s.hash;
         vs += s.vertex;
         ConvertedBindings b;
@@ -174,7 +178,7 @@ int build(const char* in, const char* out, double maxMiB = 0) {
         } else {
             r.set_bindings(b);
             const auto c0 = std::chrono::steady_clock::now();
-            uam::Result res = uam::compile(s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment, glsl.c_str());
+            uam::Result res = uam::compile(stage_of(s), glsl.c_str());
             ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count());
             if (res.ok && !res.dksh.empty()) {
                 codeBytes += (res.dksh.size() + kCodeAlignment - 1) & ~(kCodeAlignment - 1);
@@ -294,7 +298,7 @@ int dump(const char* in, const char* dir) {
         if (r.dksh.empty()) continue;
         char name[64];
         snprintf(name, sizeof name, "/%016llx_%s.dksh", (unsigned long long)r.glslHash,
-                 r.stage == uint8_t(uam::Stage::Vertex) ? "vs" : "ps");
+                 r.stage == uint8_t(uam::Stage::Vertex) ? "vs" : r.stage == uint8_t(uam::Stage::Geometry) ? "gs" : "ps");
         n += write_file(dir + std::string(name), r.dksh);
     }
     printf("%zu DKSH files written to %s (uamId %016llx, this build %016llx)\n", n, dir, (unsigned long long)id,
@@ -327,7 +331,7 @@ int compile_all(const char* in, const char* out, const char* failuresPath) {
     uam::set_mul_zero_wins_latte(mul_fmz_on());  // (swhd-base) YEXP_MUL_FMZ=1, as the runtime
     for (const Wgs1Source& s : src) {
         DkshRecord r;
-        r.stage = uint8_t(s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment);
+        r.stage = uint8_t(stage_of(s));
         r.glslHash = s.hash;
         ConvertedBindings b;
         const std::string glsl = glsl_to_deko(s.glsl, s.vertex, &b);
@@ -338,7 +342,7 @@ int compile_all(const char* in, const char* out, const char* failuresPath) {
             why = b.error;
         } else {
             r.set_bindings(b);
-            uam::Result res = uam::compile(s.vertex ? uam::Stage::Vertex : uam::Stage::Fragment, glsl.c_str());
+            uam::Result res = uam::compile(stage_of(s), glsl.c_str());
             mulzMatched += res.mulzMatched;
             mulzMissed += res.mulzMissed;
             if (res.ok && !res.dksh.empty()) r.dksh = std::move(res.dksh);
@@ -349,7 +353,7 @@ int compile_all(const char* in, const char* out, const char* failuresPath) {
         }
         if (where) {
             failed++;
-            fprintf(fl, "%016llx\t%s\t%s\t%s\n", (unsigned long long)s.hash, s.vertex ? "vs" : "ps", where,
+            fprintf(fl, "%016llx\t%s\t%s\t%s\n", (unsigned long long)s.hash, s.geometry ? "gs" : s.vertex ? "vs" : "ps", where,
                     one_line(why.empty() ? "(no output)" : why).c_str());
         } else {
             ok++;
@@ -385,7 +389,7 @@ int convert(const char* in, const char* dir, const std::vector<uint64_t>& only) 
             continue;
         }
         char name[64];
-        snprintf(name, sizeof name, "/%016llx.%s", (unsigned long long)s.hash, s.vertex ? "vert" : "frag");
+        snprintf(name, sizeof name, "/%016llx.%s", (unsigned long long)s.hash, s.geometry ? "geom" : s.vertex ? "vert" : "frag");
         if (write_file(dir + std::string(name), std::vector<uint8_t>(glsl.begin(), glsl.end()))) n++;
         else failed++;
     }

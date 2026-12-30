@@ -10,6 +10,7 @@
 #include "runtime.h"
 #include "../aspect.h"
 #include "yexp_gx2_counts.h"
+#include "yexp/yexp_gs.h"  // (swhd-base) YEXP_GS
 
 using namespace Latte;
 using gx2::set_reg;
@@ -201,12 +202,24 @@ HLE(gx2, GX2SetPixelShader) {
     set_reg(mmSPI_INPUT_Z, tmp[mmSPI_INPUT_Z]);
 }
 
-// (yoshi-exp) no renderer runs geometry shaders: the bind sets VGT_GS_MODE (GX2GeometryShader regs[2]) so their draws
-// are known, counted and not run (gx2_core.cpp yexp_skip_draw); GX2SetShaderModeEx without the GS mode clears it
+// (yoshi-exp) without YEXP_GS no renderer runs geometry shaders: the bind sets VGT_GS_MODE (GX2GeometryShader regs[2])
+// so their draws are known, counted and not run (gx2_core.cpp yexp_skip_draw); GX2SetShaderModeEx without the GS mode
+// clears it. (swhd-base) YEXP_GS=1: every register GX2 writes (yexp/yexp_gs.h geometry_shader_writes: the GS program,
+// the copy program into the VS registers, ring item sizes, output primitive, mode, stream-out), as Cemu does.
 HLE(gx2, GX2SetGeometryShader) {
     static bool warned = false;
-    if (!warned) { warned = true; LOG("[gx2] geometry shaders not implemented: their draws are skipped (counted)"); }
+    if (!warned) {
+        warned = true;
+        LOG(yexp_gs_on() ? "[gx2] geometry shaders: on (YEXP_GS=1)"
+                         : "[gx2] geometry shaders not implemented: their draws are skipped (counted; YEXP_GS=1 runs them)");
+    }
     if (!arg(c, 0)) return;  // (no shader: the mode stays as GX2SetShaderModeEx left it)
+    if (yexp_gs_on()) {
+        yexp_gs::RegWrite w[yexp_gs::kMaxWrites];
+        const size_t n = gx2::geometry_shader_writes(arg(c, 0), w);
+        for (size_t i = 0; i < n; i++) set_reg(w[i].reg, w[i].value);
+        return;
+    }
     uint32 mode = ld32(arg(c, 0) + 8);
     if (!(mode & 3)) mode |= 3;  // (GS_SCENARIO_G)
     set_reg(REGADDR::VGT_GS_MODE, mode);

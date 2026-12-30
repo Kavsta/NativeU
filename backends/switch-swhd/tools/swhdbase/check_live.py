@@ -11,7 +11,7 @@ yexp-glsl*.txt / yexp-manifest.txt (tools/swhdbase/build_remote.sh pushes them; 
 import re
 import sys
 
-WANT = re.compile(r"\[dk-want\] (vs|ps) ([0-9a-f]{16}) ([a-z-]+)")
+WANT = re.compile(r"\[dk-want\] (vs|ps|gs) ([0-9a-f]{16}) ([a-z-]+)")
 COUNT = re.compile(r"\[yexp\] backend .*?\bshaders_compiled=(\d+)")
 
 

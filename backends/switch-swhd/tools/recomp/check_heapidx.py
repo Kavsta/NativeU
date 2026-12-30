@@ -25,6 +25,12 @@ Modes (verify on only in clean-v; the others as shipped, verify off):
           links are still self-consistent: the index relies on init / clear being rows)
   noslot  a table of 1 heap for 2-3 heaps: the others always take the game's walk (done natively)
   off     YEXP_HEAPIDX off: the rows call the game's copies
+  (yoshispikes2) the same with YEXP_HEAPIDX_ALLOC=1 (the alloc made from the index, heapidx::alloc_op):
+  alloc-v clean-v with the alloc word: no difference, no miss / lost alloc / verify difference (the alloc verify too:
+          the game's walk over the guest list takes the block the array gives), and most allocs made from the index
+  alloc   the same with verify off
+  alloc-t tamper with the alloc word, counted editors only: an editor that changes the list without counting is
+          outside what the alloc index can see ("no earlier block fits" is not local; yexp_heapidx.h)
 
 --mutants: small changes to yexp_heapidx.h must each be caught (bytes / registers differ, or an index check fails in
 clean mode). --bench: game free vs row free time on one fragmented heap.
@@ -62,6 +68,8 @@ int yexp_nl_on(int row) { return yexp_nl_state[row] == 1; }
 void yexp_nl_hit(int row) { (void)row; }
 void yexp_hx_test_set(int on, int verify, int stats, int max_heaps);
 void yexp_hx_test_totals(uint64_t* out);
+void yexp_hx_test_alloc(int on);
+void yexp_hx_test_alloc_totals(uint64_t* out);
 static uint64_t s_ = 88172645463325252ull;
 static uint64_t rnd(void) { s_ ^= s_ << 13; s_ ^= s_ >> 7; s_ ^= s_ << 17; return s_; }
 enum { OP_FREE, OP_ALLOC, OP_INIT, OP_CLEAR, OP_SUM, OP_RESET };
@@ -72,7 +80,7 @@ static uint8_t* pre; static uint8_t* post;
 static uint64_t differ, ops, allocs_ok, frees, doubles, unexplained;
 static int last_reset[3], after_double[3];
 void yexp_hx_test_totals(uint64_t* out);
-static int tamper, mode_off;
+static int tamper, tamper_uncounted, mode_off;
 static void snap(uint8_t* to) { memcpy(to, ppc_ptr(HOBJ), 0x100); memcpy(to + 0x100, ppc_ptr(span_lo), span_hi - span_lo); }
 static void unsnap(const uint8_t* from) { memcpy(ppc_ptr(HOBJ), from, 0x100); memcpy(ppc_ptr(span_lo), from + 0x100, span_hi - span_lo); }
 /* one operation in both universes; returns the result r3 */
@@ -84,7 +92,7 @@ static uint32_t op(int kind, uint32_t a3, uint32_t a4, uint32_t a5) {
     /* tamper: the row universe runs the game's code (init / clear: rows always, see heapidx.h); half of those also put
        the heap's alloc / free counts back in both universes (an editor that does not count: only the window check
        can see it) */
-    const int tam = tamper && kind <= OP_ALLOC && rnd() % 50 == 0, uncounted = tam && rnd() % 2;
+    const int tam = tamper && kind <= OP_ALLOC && rnd() % 50 == 0, uncounted = tam && tamper_uncounted && rnd() % 2;
     const uint32_t ca = ld32(a3 + 0x1C), cf = ld32(a3 + 0x20);
     /* a miss or a lost alloc is explained only on the first row free / alloc on a heap after a double count reset */
     int hk = -1; for (int k = 0; k < nheap; k++) if (hobj[k] == a3) hk = k;
@@ -188,6 +196,29 @@ static void sequence(int nops) {
     }
 }
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static void bench_alloc(void) {
+    /* (yoshispikes2) one 4 MiB heap, 20000 small blocks, every other one freed (10000 free blocks of 16-48 bytes), then
+       3000 allocs of 64-127 bytes (none fits a hole: each walks the whole list to the tail): game's alloc vs the row */
+    for (int pass = 0; pass < 2; pass++) {
+        yexp_hx_test_set(1, 0, 0, 64);
+        yexp_hx_test_alloc(pass);
+        s_ = 54321;
+        const uint32_t base = REGION, size = 0x400000;
+        memset(ppc_ptr(HOBJ), 0, 0x2c);
+        Cpu c; memset(&c, 0, sizeof c); c.r[1] = STACK;
+        c.r[3] = HOBJ; T[OP_CLEAR].game(&c);
+        c.r[3] = HOBJ; c.r[4] = base; c.r[5] = size; T[OP_INIT].game(&c);
+        static uint32_t p[20000];
+        for (int i = 0; i < 20000; i++) { c.r[3] = HOBJ; c.r[4] = 16 + (uint32_t)(rnd() % 32); c.r[5] = 4; T[OP_ALLOC].game(&c); p[i] = c.r[3]; }
+        for (int i = 0; i < 20000; i += 2) { c.r[3] = HOBJ; c.r[4] = p[i]; T[OP_FREE].host(&c); }
+        uint32_t sum = 0;
+        const double t0 = now_s();
+        for (int i = 0; i < 3000; i++) { c.r[3] = HOBJ; c.r[4] = 64 + (uint32_t)(rnd() % 64); c.r[5] = 4; (pass ? T[OP_ALLOC].host : T[OP_ALLOC].game)(&c); sum += c.r[3]; }
+        const double t1 = now_s();
+        printf("bench: %s alloc, 3000 allocs past a list of 10000 free blocks: %.3f ms (%.0f ns per alloc), sum %08X\n",
+               pass ? "row (index)" : "game", (t1 - t0) * 1e3, (t1 - t0) * 1e9 / 3000, sum);
+    }
+}
 static void bench(void) {
     /* one 4 MiB heap, 20000 small blocks, every other one freed (10000 free blocks), then free the rest in random
        order: game's free vs the row */
@@ -219,26 +250,37 @@ int main(int argc, char** argv) {
     if (argc > 3 && !strcmp(argv[3], "bench")) {
         for (int i = 0; i < 64; i++) yexp_nl_state[i] = 1;
         bench();
+        bench_alloc();
         return 0;
     }
     /* clean-v: verify on (its assertions: the index never disagrees); the others with verify off as shipped (verify marks a
        drifted index stale after every op, which would hide drift that builds up over many ops) */
-    static const char* names[] = {"clean-v", "tamper", "noslot", "off", "clean"};
+    static const char* names[] = {"clean-v", "tamper", "noslot", "off", "clean", "alloc-v", "alloc", "alloc-t"};
     int bad = 0;
-    for (int mode = 0; mode < 5; mode++) {
+    for (int mode = 0; mode < 8; mode++) {
         for (int i = 0; i < 64; i++) yexp_nl_state[i] = 1;
-        yexp_hx_test_set(mode != 3, mode == 0, 1, mode == 2 ? 1 : 64);
-        tamper = mode == 1;
+        yexp_hx_test_set(mode != 3, mode == 0 || mode == 5, 1, mode == 2 ? 1 : 64);
+        yexp_hx_test_alloc(mode >= 5);
+        tamper = mode == 1 || mode == 7;
+        tamper_uncounted = mode == 1;
         differ = ops = allocs_ok = frees = doubles = unexplained = 0;
-        const int n = mode == 0 || mode == 4 ? seqs : seqs / 4 + 1;
+        const int n = mode == 0 || mode == 4 || mode == 5 || mode == 6 ? seqs : seqs / 4 + 1;
         for (int s = 0; s < n; s++) sequence(nops);
         uint64_t t[8]; yexp_hx_test_totals(t);
-        printf("%-6s %d sequences, %llu ops (%llu allocs, %llu frees): %llu differ; index: walks %llu, misses %llu, "
+        uint64_t at[3]; yexp_hx_test_alloc_totals(at);
+        printf("%-7s %d sequences, %llu ops (%llu allocs, %llu frees): %llu differ; index: walks %llu, misses %llu, "
                "rebuilds %llu, alloc lost %llu, verify differences %llu, no slot %llu, count resets followed %llu (double resets %llu), unexplained misses %llu\n", names[mode], n,
                (unsigned long long)ops, (unsigned long long)allocs_ok, (unsigned long long)frees, (unsigned long long)differ,
                (unsigned long long)t[1], (unsigned long long)t[2], (unsigned long long)t[3], (unsigned long long)t[4],
                (unsigned long long)t[5], (unsigned long long)t[6], (unsigned long long)t[7], (unsigned long long)doubles, (unsigned long long)unexplained);
+        if (mode >= 5) printf("        allocs from the index %llu, left to the game's code %llu, alloc verify differences %llu\n",
+                              (unsigned long long)at[0], (unsigned long long)at[1], (unsigned long long)at[2]);
         bad |= differ != 0;
+        /* (yoshispikes2) the alloc modes: as clean-v / clean / tamper, and the index made most allocs */
+        if (mode == 5) bad |= unexplained != 0 || t[1] > t[2] || t[5] != 0 || at[2] != 0 || at[0] < 4 * at[1] || t[7] == 0;
+        if (mode == 6) bad |= unexplained != 0 || t[1] > t[2] || at[0] < 4 * at[1] || t[7] == 0;
+        if (mode == 7) bad |= t[2] + t[4] == 0 || at[0] == 0;
+        if (mode >= 5) continue;
         /* clean: the index never disagrees, except on the first row op after a double count reset; every walk is a miss's */
         if (mode == 0) bad |= unexplained != 0 || t[1] > t[2] || t[5] != 0;
         if (mode == 0 || mode == 4) bad |= t[7] == 0;  /* the count resets were followed */
@@ -286,6 +328,25 @@ MUTANTS = [
     ("    if (a <= ix.allocs && f <= want_f && ld32", "    if (false && a <= ix.allocs && f <= want_f && ld32"),
     ("        ix.frees = f - dfree;", "        ix.frees = f;"),
     ("        ix.allocs = a;\n", "        ix.allocs = a + 1;\n"),
+    # (yoshispikes2) the alloc from the index (alloc modes). Not made: the signed size compare (differs only for
+    # alignment 0, whose data pointer is 0: alloc_op leaves those to the game's code) and the window checks of the
+    # chosen block (a second layer behind the counts, as the free's)
+    ("if (rest >= 0x14) {", "if (rest >= 0x10) {"),
+    ("if (s[i] >= rsize && fits(", "if (s[i] > rsize && fits("),
+    ("    st16(u + kPad, uint16_t(pad));", ""),
+    ("memset(ppc_ptr(zero_at), 0, zero_len);", "memset(ppc_ptr(zero_at), 0, zero_len - (zero_len ? 4 : 0));"),
+    ("        ix.s[i] = rest - kHdr;", ""),
+    ("            st8(heap + kChanged, 1);\n            st32(heap + kHead, R);", "            st32(heap + kHead, R);"),
+    ("        if (rn) st32(rn + kPrev, R);", ""),
+    ("    st32(heap + kAllocCount, ld32(heap + kAllocCount) + 1);\n    ix.allocs++;", "    ix.allocs++;"),
+    ("        erase_at(ix, i);\n    }\n    const uint32_t u", "    }\n    const uint32_t u"),
+    ("    for (uint32_t i = 0; i < n; i++)\n        if (s[i]", "    for (uint32_t i = n ? 1 : 0; i < n; i++)\n        if (s[i]"),
+    ("pad = ((data + align - 1) & ~(align - 1)) - data;", "pad = ((data + align) & ~(align - 1)) - data;"),
+    ("        taken = bs;", "        taken = need;"),
+    ("            st32(ld32(heap + kUsedHead) + kPrev, u);", ""),
+    ("            resize(*ix, i ? i - 1 : 0, i);", ""),
+    ("        if (use) resize(*ix, ix->n ? ix->n - 1 : 0, ix->n);", ""),
+    ("        ix.s[i] = ld32(R + kSize);", ""),
 ]
 
 

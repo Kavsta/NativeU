@@ -10,7 +10,12 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = open(os.path.join(HERE, "yexp_pack.py")).read()
 MUTANTS = [
-    ("h, n = 0x1111 if vertex else 0x2222", "h, n = 0x2222 if vertex else 0x1111"),   # hash seeds
+    ("{WGS1_VS: 0x1111, WGS1_GS: 0x3333}.get(int(stage), 0x2222)", "{WGS1_VS: 0x2222, WGS1_GS: 0x3333}.get(int(stage), 0x1111)"),  # hash seeds
+    ("{WGS1_VS: 0x1111, WGS1_GS: 0x3333}.get(int(stage), 0x2222)", "{WGS1_VS: 0x1111}.get(int(stage), 0x2222)"),  # (YEXP_GS) GS seed
+    ("out.append((d[i + 1], h, bytes(d[i:i + 18 + packed])))", "out.append((bool(d[i + 1]), h, bytes(d[i:i + 18 + packed])))"),  # GS read as VS
+    ('return struct.pack("<BBQII", 1, int(vertex), h, len(z), len(glsl)) + z', 'return struct.pack("<BBQII", 1, 1 if vertex else 0, h, len(z), len(glsl)) + z'),
+    ('rb"//@@ (?:(vs|ps|gs) ([0-9a-f]{16})', 'rb"//@@ (?:(vs|ps) ([0-9a-f]{16})'),  # gs text dropped
+    ("STAGE_OF_WGS1 = {WGS1_PS: STAGE_PS, WGS1_VS: STAGE_VS, WGS1_GS: STAGE_GS}", "STAGE_OF_WGS1 = {WGS1_PS: STAGE_PS, WGS1_VS: STAGE_VS, WGS1_GS: STAGE_VS}"),
     ("h ^= h >> 32", "h ^= h >> 31"),                                                  # hash mix
     ("return h ^ (h >> 29)", "return h"),
     ("if g is None or glsl_hash(g, v) != h:", "if g is None:"),                                         # no hash check on ingest

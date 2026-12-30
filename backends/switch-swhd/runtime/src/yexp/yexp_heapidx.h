@@ -21,6 +21,23 @@
 //
 // Pure logic on guest memory (ppc.h): the runtime glue is yexp_heapidx.cpp, the host test tools/swhdbase/test_heapidx.cpp,
 // the equivalence check against the game's translation tools/recomp/check_heapidx.py.
+//
+// (yoshispikes2) The alloc (first fit, HW 12-30 job 230: 21 ms of each ~200 ms W4-1 model-build spike, growing) can use
+// the same array with YEXP_HEAPIDX_ALLOC=1: a parallel array of the free blocks' sizes (s, kept by every row that edits
+// the list) is scanned in address order with the game's own fit test (unsigned size compare, then the signed compare
+// with the alignment pad), so the block found is the one the game's walk finds; alloc_op then makes the game's stores
+// (split / take whole, used header, used-list push, zero fill) in its order. Before they are made the chosen block's
+// tag, size and links (and the head / tail when nothing fits) are checked against guest memory; a difference leaves the
+// alloc to the game's code. Limit: unlike the free's insertion point, "no earlier block fits" is not a local property:
+// it rests on the heap's alloc / free counts (heap_same) catching every editor that is not a row; an editor that
+// changes the list without counting (none in Yoshi, xref) is seen only by the window check, so this word is a second,
+// separate switch (YEXP_HEAPIDX_VERIFY=1 compares every indexed alloc with the game's walk). The same holds for a free
+// block's size that guest code changes outside the rows (an overflow into a header, a use after free): a skipped
+// block that grew is not seen (review 12-30: keep the word off unless a VERIFY run of the title is clean).
+// "Byte-identical" covers the heap objects, the blocks and the data: like the native free, the native alloc does not
+// make the game's stack-frame stores (its saved registers below r1, LR in the caller's save word; nobody reads them).
+// The zero fill is a host memset (alloc_finish), not the OSBlockSet import: write-watch / host-write diagnostics
+// (wwhd_ww_block, scbl_note_host_write) do not see it.
 #pragma once
 
 #include <algorithm>
@@ -43,6 +60,7 @@ inline constexpr uint32_t kBadRetry = 256;       // frees before a heap whose li
 
 struct Stats {
     uint64_t frees, free_steps, allocs, alloc_steps, rebuilds, rebuild_nodes, walks, misses, alloc_lost, drops, rebases;
+    uint64_t alloc_native, alloc_game;  // (yoshispikes2) allocs made by alloc_op / left to the game's code (index on)
     uint32_t free_max, alloc_max, len_max;
 };
 
@@ -53,6 +71,7 @@ struct Index {
     uint8_t state;   // kUnused slot, kValid, kStale (rebuild at the next free), kBad (rebuild after kBadRetry frees)
     uint32_t n, cap, retry;
     uint32_t* v;     // the free list's block addresses, ascending
+    uint32_t* s;     // (yoshispikes2) their sizes (block + 0x4), the same positions as v
     // the heap's start / end and its alloc / free counts as the rows last left them: a change by any other code
     // (an alloc or free that was not a row, two count resets in a row) makes the index stale; one count reset is
     // followed (heap_same)
@@ -71,14 +90,31 @@ inline bool reserve(Index& ix, uint32_t want) {
     void* p = realloc(ix.v, size_t(cap) * 4);
     if (!p) return false;
     ix.v = (uint32_t*)p;
+    void* q = realloc(ix.s, size_t(cap) * 4);
+    if (!q) return false;  // (v is larger now, cap unchanged: still consistent)
+    ix.s = (uint32_t*)q;
     ix.cap = cap;
     return true;
+}
+
+inline void release(Index& ix) {
+    free(ix.v);
+    free(ix.s);
+    ix.v = ix.s = nullptr;
+    ix.n = ix.cap = 0;
+}
+
+// (yoshispikes2) the sizes of entries lo..hi (clamped) read again from guest memory, after a row changed them
+inline void resize(Index& ix, uint32_t lo, uint32_t hi) {
+    for (uint32_t j = lo; j <= hi && j < ix.n; j++) ix.s[j] = ld32(ix.v[j] + kSize);
 }
 
 inline bool insert_at(Index& ix, uint32_t i, uint32_t a) {
     if (!reserve(ix, ix.n + 1)) return false;
     memmove(ix.v + i + 1, ix.v + i, size_t(ix.n - i) * 4);
+    memmove(ix.s + i + 1, ix.s + i, size_t(ix.n - i) * 4);
     ix.v[i] = a;
+    ix.s[i] = ld32(a + kSize);
     ix.n++;
     if (ix.n > ix.st.len_max) ix.st.len_max = ix.n;
     return true;
@@ -86,6 +122,7 @@ inline bool insert_at(Index& ix, uint32_t i, uint32_t a) {
 
 inline void erase_at(Index& ix, uint32_t i) {
     memmove(ix.v + i, ix.v + i + 1, size_t(ix.n - i - 1) * 4);
+    memmove(ix.s + i, ix.s + i + 1, size_t(ix.n - i - 1) * 4);
     ix.n--;
 }
 
@@ -102,6 +139,7 @@ inline bool rebuild(Index& ix) {
             ix.retry = 0;
             return false;
         }
+        ix.s[ix.n] = ld32(node + kSize);
         ix.v[ix.n++] = node;
         prev = node;
         node = ld32(node + kNext);
@@ -283,6 +321,7 @@ inline uint32_t free_op(Cpu* c, Index* ix) {
             if (!ms && !mp) { if (!insert_at(*ix, i, h)) ix->state = kBad; }
             else if (ms && !mp) ix->v[i] = h;
             else if (ms && mp) erase_at(*ix, i);
+            resize(*ix, i ? i - 1 : 0, i);  // h (merged with S), or P (merged with h)
         }
     } else {
         const uint32_t m = merge_into_prev(T, h);
@@ -294,6 +333,7 @@ inline uint32_t free_op(Cpu* c, Index* ix) {
         c->r[3] = m;
         c->r[4] = T;
         if (use && !m && !insert_at(*ix, ix->n, h)) ix->state = kBad;
+        if (use) resize(*ix, ix->n ? ix->n - 1 : 0, ix->n);  // T (merged with h)
     }
     if (use) ix->frees++;
     if (ix && !use && ix->state == kValid) ix->state = kStale;
@@ -325,6 +365,7 @@ inline uint32_t after_alloc(Index& ix, uint32_t p) {
     if (link == R && R != S && R > blk && (!S || R < S) && ld8(R + kTag) == kFreeTag && ld32(R + kPrev) == P &&
         ld32(R + kNext) == S && (!S || ld32(S + kPrev) == R)) {
         ix.v[i] = R;  // split: the rest took the block's place
+        ix.s[i] = ld32(R + kSize);
     } else if (link == S && (!S || ld32(S + kPrev) == P)) {
         erase_at(ix, i);  // taken whole
     } else {
@@ -334,11 +375,140 @@ inline uint32_t after_alloc(Index& ix, uint32_t p) {
     return i + 1;
 }
 
+// (yoshispikes2) the game's fit test for a free block (address blk, size bs) and a request of rsize bytes (size rounded
+// up to 4, as the game does) at alignment align: the unsigned size compare first, then the signed compare of the size
+// with rsize plus the pad that aligns the data (blk + 0x10). pad: the pad (written only when it fits).
+inline bool fits(uint32_t blk, uint32_t bs, uint32_t rsize, uint32_t align, uint32_t& pad) {
+    if (bs < rsize) return false;
+    const uint32_t data = blk + kHdr;
+    pad = ((data + align - 1) & ~(align - 1)) - data;
+    return int32_t(bs) >= int32_t(rsize + pad);
+}
+
+// the first entry of the array that fits (n when none): the block the game's walk takes when the array is the list
+inline uint32_t first_fit(const Index& ix, uint32_t rsize, uint32_t align, uint32_t& pad) {
+    const uint32_t n = ix.n;
+    const uint32_t* s = ix.s;
+    for (uint32_t i = 0; i < n; i++)
+        if (s[i] >= rsize && fits(ix.v[i], s[i], rsize, align, pad)) return i;
+    return n;
+}
+
+// the game's walk over the guest list (the debug word's check of an indexed alloc): the block it takes, 0 for none
+inline uint32_t walk_fit(uint32_t heap, uint32_t rsize, uint32_t align) {
+    uint32_t pad = 0, k = 0;
+    for (uint32_t b = ld32(heap + kHead); b && k < kMaxNodes; b = ld32(b + kNext), k++)
+        if (fits(b, ld32(b + kSize), rsize, align, pad)) return b;
+    return 0;
+}
+
+// The game's alloc(heap = r3, size = r4, align = r5) from the index, every guest store as the game's code makes it, in
+// its order; r3 = the data pointer or 0. The last two (the zero fill and the "changed" flag) are alloc_finish(zero_at,
+// zero_len), which the caller makes after it has let go of its lock (a fill can be megabytes); zero_len = 0: nothing. The index must be kValid and agree with the heap's counts (heap_same(ix, 0)).
+// Returns false, with nothing written, when the guest list around the answer does not match the array (the caller marks
+// the index stale and runs the game's code), or when the data pointer would be 0 (the game's code then walks on). steps:
+// the game's walk steps for this alloc (its position in the list).
+inline bool alloc_op(Cpu* c, Index& ix, uint32_t& steps, uint32_t& zero_at, uint32_t& zero_len) {
+    zero_at = zero_len = 0;
+    const uint32_t heap = c->r[3], align = c->r[5], rsize = (c->r[4] + 3) & ~3u;
+    const uint32_t n = ix.n;
+    uint32_t pad = 0;
+    const uint32_t i = first_fit(ix, rsize, align, pad);
+    uint32_t blk = 0;
+    if (i < n) {
+        blk = ix.v[i];
+        const uint32_t P = i ? ix.v[i - 1] : 0, N = i + 1 < n ? ix.v[i + 1] : 0;
+        if (ld8(blk + kTag) != kFreeTag || ld32(blk + kSize) != ix.s[i] || ld32(blk + kPrev) != P || ld32(blk + kNext) != N)
+            return false;
+        if (P ? ld32(P + kNext) != blk : ld32(heap + kHead) != blk) return false;
+        if (N && ld32(N + kPrev) != blk) return false;
+        if (blk + pad + kHdr == 0) return false;
+        // (review) a pad that passes the signed compare but not an unsigned one (alignment 0 / not a power of two):
+        // the game's split lands outside the block; left to its code (the index then goes stale in after_alloc)
+        if (rsize + pad > ix.s[i] || rsize + pad < rsize) return false;
+    } else if (ld32(heap + kHead) != (n ? ix.v[0] : 0) || (n && ld32(ix.v[n - 1] + kNext) != 0)) {
+        return false;
+    }
+    steps = i < n ? i + 1 : n;
+    st32(heap + kAllocCount, ld32(heap + kAllocCount) + 1);
+    ix.allocs++;
+    if (i == n) {
+        c->r[3] = 0;
+        return true;
+    }
+    const uint32_t bs = ix.s[i], need = rsize + pad, rest = bs - need;
+    uint32_t taken;
+    if (rest >= 0x14) {  // split: the rest (a new free header right after the taken bytes) takes the block's place
+        const uint32_t R = blk + need + kHdr;
+        st8(R + kTag, kFreeTag);
+        st32(R + kSize, rest - kHdr);
+        st32(R + kPrev, 0);
+        st8(R + kZero, 0);
+        st32(R + kNext, 0);
+        st16(R + kPad, 0);
+        const uint32_t pr = ld32(blk + kPrev);
+        st32(R + kPrev, pr);
+        st32(R + kNext, ld32(blk + kNext));
+        if (pr) {
+            st32(pr + kNext, R);
+        } else {
+            st8(heap + kChanged, 1);
+            st32(heap + kHead, R);
+        }
+        const uint32_t rn = ld32(R + kNext);
+        if (rn) st32(rn + kPrev, R);
+        taken = need;
+        ix.v[i] = R;
+        ix.s[i] = rest - kHdr;
+    } else {  // taken whole: out of the free list
+        taken = bs;
+        const uint32_t pr = ld32(blk + kPrev), nx = ld32(blk + kNext);
+        if (pr) st32(pr + kNext, nx);
+        else st32(heap + kHead, nx);
+        const uint32_t n2 = ld32(blk + kNext);
+        if (n2) st32(n2 + kPrev, ld32(blk + kPrev));
+        st32(blk + kPrev, 0);
+        st32(blk + kNext, 0);
+        st8(heap + kChanged, 1);
+        erase_at(ix, i);
+    }
+    const uint32_t u = blk + pad;  // the used header, pad bytes after the block start
+    st8(u + kTag, 0x55);
+    st32(u + kSize, taken);
+    st32(u + kPrev, 0);
+    st8(u + kZero, 0);
+    st32(u + kNext, 0);
+    st16(u + kPad, uint16_t(pad));
+    {   // pushed on the used list
+        const uint32_t old = ld32(heap + kUsedHead);
+        if (old) {
+            st32(u + kNext, old);
+            st32(ld32(heap + kUsedHead) + kPrev, u);
+        } else {
+            st32(u + kNext, 0);
+            st32(u + kPrev, 0);
+        }
+        st32(heap + kUsedHead, u);
+    }
+    const uint32_t data = u + kHdr;
+    zero_at = data;
+    zero_len = rsize;
+    c->r[3] = data;
+    return true;
+}
+
+// the end of an alloc_op that took a block (zero_at != 0): the game's OSBlockSet(data, 0, rsize), then its "changed" flag
+inline void alloc_finish(uint32_t heap, uint32_t zero_at, uint32_t zero_len) {
+    if (!zero_at) return;
+    memset(ppc_ptr(zero_at), 0, zero_len);  // the game's OSBlockSet(data, 0, rsize)
+    st8(heap + kChanged, 1);
+}
+
 // the array equals the guest list (the debug word's full check)
 inline bool same_as_list(const Index& ix) {
     uint32_t node = ld32(ix.heap + kHead), k = 0;
     while (node) {
-        if (k >= ix.n || ix.v[k] != node) return false;
+        if (k >= ix.n || ix.v[k] != node || ix.s[k] != ld32(node + kSize)) return false;
         k++;
         node = ld32(node + kNext);
     }

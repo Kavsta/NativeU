@@ -147,6 +147,7 @@ def shell_text(t):
              ("T_GEN_HOOKS", " ".join(b["gen_hooks"])), ("T_CMAKE", " ".join(b["cmake"])),
              ("T_PGO_CMAKE", " ".join(b["pgo_cmake"])), ("T_ZSTD", "1" if b["zstd"] else ""),
              ("T_CODECS", "1" if t["features"]["codecs"] else ""), ("T_SO_AOT", "1" if b["so_aot"] else ""),
+             ("T_NATIVELIB", "1" if t["features"]["nativelib"] else ""),
              ("T_RPX", t["rpx"]), ("T_RPX_SHA256", t["rpx_sha256"])]
     return "".join("%s=%s\n" % (k, shlex.quote(v)) for k, v in items)
 

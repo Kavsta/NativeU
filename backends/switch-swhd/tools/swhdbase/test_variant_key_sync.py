@@ -68,10 +68,18 @@ class Sync(unittest.TestCase):
 
     def test_record_fields_in_order(self):
         """cache_dk_translation's puts and trans_payload's, as a sequence of types"""
+        # (best1230) the runtime writes the record head through yexp_gs::put_head (stage u8, key u64, base u64, units
+        # u32, exports u32, glslHash u64: test_gs.cpp checks its bytes) = the tool's first six puts; put_tail adds
+        # bytes only to an ES record (stage 3), which the offline tool never makes (VS / PS records only)
+        head = ["uint8_t", "", "", "", "uint32_t", ""]
+
         def puts(src, fn):
             i = src.find(fn)
             j = src.find("\n}", i)
-            return re.findall(r"w\.put(?:<(\w+)>)?\(", src[i:j])
+            out = []
+            for m in re.finditer(r"w\.put(?:<(\w+)>)?\(|yexp_gs::put_head\(", src[i:j]):
+                out += head if m.group(0).startswith("yexp_gs") else [m.group(1) or ""]
+            return out
         self.assertEqual(puts(self.rt, "void cache_dk_translation("), puts(self.tool, "std::vector<uint8_t> trans_payload("))
 
 

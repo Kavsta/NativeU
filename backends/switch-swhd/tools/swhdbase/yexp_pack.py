@@ -54,7 +54,11 @@ STAMP_TEXT = 104
 STAMP_MAGIC = b"YXPS"
 STAMP_VERSION = 1
 CODE_ALIGN = 0x100  # deko3d's DK_SHADER_CODE_ALIGNMENT
-STAGE_VS, STAGE_PS = 0, 4
+STAGE_VS, STAGE_GS, STAGE_PS = 0, 3, 4  # uam::Stage (STAGE_GS: YEXP_GS geometry shaders)
+WGS1_PS, WGS1_VS, WGS1_GS = 0, 1, 2  # the WGS1 record-1 stage byte (runtime yexp/yexp_gs.h)
+STAGE_OF_WGS1 = {WGS1_PS: STAGE_PS, WGS1_VS: STAGE_VS, WGS1_GS: STAGE_GS}
+NAME_OF_WGS1 = {WGS1_PS: "ps", WGS1_VS: "vs", WGS1_GS: "gs"}
+WGS1_OF_NAME = {b"ps": WGS1_PS, b"vs": WGS1_VS, b"gs": WGS1_GS}
 NRO_MARKER = b"YEXP-BUILD-STAMP:"
 PACK_NAME = "yexp-dkshcache.nxpak"
 TIERS = ("hw", "rig", "run", "cemu")
@@ -69,9 +73,10 @@ def die(msg):
     sys.exit(2)
 
 
-def glsl_hash(b, vertex):
-    """shaders_dk.cpp hash_bytes, seed 0x1111 (vertex) / 0x2222 (pixel)."""
-    h, n = 0x1111 if vertex else 0x2222, len(b) // 8 * 8
+def glsl_hash(b, stage):
+    """shaders_dk.cpp hash_bytes, seed 0x1111 (vertex) / 0x2222 (pixel) / 0x3333 (geometry). stage: the WGS1 stage
+    byte (0 pixel, 1 vertex, 2 geometry; a bool works as before)."""
+    h, n = {WGS1_VS: 0x1111, WGS1_GS: 0x3333}.get(int(stage), 0x2222), len(b) // 8 * 8
     for (w,) in struct.iter_unpack("<Q", b[:n]):
         h = ((h ^ w) * 0xFF51AFD7ED558CCD) & M64
         h ^= h >> 32
@@ -88,9 +93,10 @@ def sha256_file(path):
     return h.hexdigest()
 
 
-# ---- WGS1 (shadercache_gl.bin): records {u8 1, u8 vertex, u64 hash, u32 packed, u32 size, zlib GLSL}, {2 ...}, {3 ...}
+# ---- WGS1 (shadercache_gl.bin): records {u8 1, u8 stage, u64 hash, u32 packed, u32 size, zlib GLSL}, {2 ...}, {3 ...}
+# (stage: WGS1_PS / WGS1_VS / WGS1_GS; "vertex" below is that byte)
 def wgs1_records(d, end=None):
-    """[(vertex, hash, raw record bytes)] of the kind-1 records, in file order (every one, duplicates too).
+    """[(stage byte, hash, raw record bytes)] of the kind-1 records, in file order (every one, duplicates too).
     end (a list): gets the offset after the last whole record."""
     if d[:4] != b"WGS1":
         raise ValueError("not WGS1")
@@ -101,7 +107,7 @@ def wgs1_records(d, end=None):
             h, packed, _size = struct.unpack_from("<QII", d, i + 2)
             if i + 18 + packed > len(d):
                 break
-            out.append((bool(d[i + 1]), h, bytes(d[i:i + 18 + packed])))
+            out.append((d[i + 1], h, bytes(d[i:i + 18 + packed])))
             i += 18 + packed
         elif k == 2 and i + 17 <= len(d):
             i += 17
@@ -116,7 +122,7 @@ def wgs1_records(d, end=None):
 
 def wgs1_record(vertex, h, glsl):
     z = zlib.compress(glsl, 6)
-    return struct.pack("<BBQII", 1, 1 if vertex else 0, h, len(z), len(glsl)) + z
+    return struct.pack("<BBQII", 1, int(vertex), h, len(z), len(glsl)) + z
 
 
 # comment lines earlier builds' decompiler wrote into the GLSL, and so into its hash; this build's writes none
@@ -151,13 +157,13 @@ def read_text_export(d):
         end = d.find(b"\n", at)
         if end < 0:
             return out
-        m = re.fullmatch(rb"//@@ (?:(vs|ps) ([0-9a-f]{16}) (\d+)|end (\d+))", d[at:end])
+        m = re.fullmatch(rb"//@@ (?:(vs|ps|gs) ([0-9a-f]{16}) (\d+)|end (\d+))", d[at:end])
         if not m or (m[3] and end + 1 + int(m[3]) > len(d)):
             return out
         if m[4]:
             return out
         n = int(m[3])
-        out.append((m[1] == b"vs", int(m[2], 16), d[end + 1:end + 1 + n]))
+        out.append((WGS1_OF_NAME[m[1]], int(m[2], 16), d[end + 1:end + 1 + n]))
         at = end + 1 + n + 1
 
 
@@ -284,7 +290,7 @@ def file_hashes(path, d):
     if d.startswith(MTEXT_MAGIC) or d[:4] == b"WSM1":
         return set(), set()
     if os.path.basename(path) == "yexp.log":
-        return set(), {int(m[2], 16) for m in re.finditer(rb"\[dk-want\] (vs|ps) ([0-9a-f]{16}) (\S+)", d)}
+        return set(), {int(m[2], 16) for m in re.finditer(rb"\[dk-want\] (vs|ps|gs) ([0-9a-f]{16}) (\S+)", d)}
     try:
         if d[:4] == b"WGS1":
             return {h for _, h, _ in wgs1_records(d)}, set()
@@ -418,7 +424,7 @@ def cmd_ingest(a):
                 new = len(split_manifest(body))
             elif os.path.basename(path) == "yexp.log":
                 kind = "log"
-                for m in re.finditer(rb"\[dk-want\] (vs|ps) ([0-9a-f]{16}) (\S+)", d):
+                for m in re.finditer(rb"\[dk-want\] (vs|ps|gs) ([0-9a-f]{16}) (\S+)", d):
                     h = int(m[2], 16)
                     e = asked.setdefault(h, [m[1].decode(), 0, 0, m[3].decode()])
                     e[1 if origin == "hw" else 2] = 1
@@ -869,7 +875,7 @@ def compile_missing(a, cdir, uam, todo):
                 die("compile part %d: output does not match its input (uamId %016x, %d records for %d sources)" %
                     (j, u, len(rs), len(part)))
             for (v, h, _), (st, rh, n, raw) in zip(part, rs):
-                if st != (STAGE_VS if v else STAGE_PS):
+                if st != STAGE_OF_WGS1.get(int(v), STAGE_PS):
                     die("compile part %d: %016x stage %d" % (j, h, st))
             rf.write(b"".join(raw for _, _, _, raw in rs))
             with open(base + ".fail.tsv") as f:
@@ -965,7 +971,8 @@ def cmd_build(a):
         "pack": {
             "file": PACK_NAME, "bytes": len(pack), "sha256": hashlib.sha256(pack).hexdigest(),
             "shaders": len(body), "vs": sum(st == STAGE_VS for _, st, _ in chosen),
-            "ps": sum(st == STAGE_PS for _, st, _ in chosen), "distinct_dksh": distinct,
+            "ps": sum(st == STAGE_PS for _, st, _ in chosen), "gs": sum(st == STAGE_GS for _, st, _ in chosen),
+            "distinct_dksh": distinct,
             "code_kib": code >> 10, "budget_mib": a.budget_mib, "left_out_by_budget": len(left_out),
         },
         "corpus": {
@@ -974,7 +981,7 @@ def cmd_build(a):
             "tiers": {t: sum(1 for h in union if tier[h] == t) for t in TIERS},
             "asked": len(asked), "asked_hw": sum(1 for e in asked.values() if e[1]),
         },
-        "failures": [{"hash": "%016x" % h, "stage": "vs" if recs[h][0] == STAGE_VS else "ps",
+        "failures": [{"hash": "%016x" % h, "stage": {STAGE_VS: "vs", STAGE_GS: "gs"}.get(recs[h][0], "ps"),
                       "where": fails.get(h, ("", "?", ""))[1], "error": fails.get(h, ("", "", "?"))[2]}
                      for h in sorted(failed)],
         "missing_asked": missing,
@@ -988,8 +995,8 @@ def cmd_build(a):
           (named - len(uncovered), named, len(uncovered)))
     with open(os.path.join(a.out, "manifest.json"), "w") as f:
         f.write(mtext)
-    print("pack %s: %d shaders (%d vs, %d ps; %d distinct DKSH), %d bytes, code %d KiB of %.0f MiB, sha256 %s" %
-          (ppath, len(body), man["pack"]["vs"], man["pack"]["ps"], distinct, len(pack), code >> 10, a.budget_mib,
+    print("pack %s: %d shaders (%d vs, %d ps, %d gs; %d distinct DKSH), %d bytes, code %d KiB of %.0f MiB, sha256 %s" %
+          (ppath, len(body), man["pack"]["vs"], man["pack"]["ps"], man["pack"]["gs"], distinct, len(pack), code >> 10, a.budget_mib,
            man["pack"]["sha256"]))
     print("corpus %d sources (runs %d, cemu %d), compiled now %d, failed %d, left out by budget %d, asked %d, "
           "asked missing %d; uamId %016x; stamp %s" % (len(union), len(runs), len(cemu), compiled_now, len(failed),
@@ -1043,7 +1050,7 @@ def cmd_check(a):
 def cmd_info(a):
     uam, rs, st, end, size = pack_summary(a.pack)
     print(json.dumps({"uam_id": "%016x" % uam, "records": len(rs), "with_dksh": sum(1 for r in rs if r[2]),
-                      "vs": sum(1 for r in rs if r[0] == STAGE_VS), "stamp": st and {"records": st[0],
+                      "vs": sum(1 for r in rs if r[0] == STAGE_VS), "gs": sum(1 for r in rs if r[0] == STAGE_GS), "stamp": st and {"records": st[0],
                       "uam_id": "%016x" % st[1], "stamp": st[2], "flags": st[3]}, "bytes": size, "records_end": end,
                       "code_kib": sum(aligned(r[2]) for r in rs) >> 10}, sort_keys=True))
     return 0

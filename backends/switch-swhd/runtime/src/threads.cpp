@@ -44,6 +44,7 @@
 #include "scheduler_tick.h"
 #include "rendezvous.h"
 #include "mutex_spin.h"  // (base/p7) YEXP_MUTEX_SPIN_US
+#include "mutex_fast.h"  // (yoshispikes2) YEXP_MUTEX_FAST
 #include "yexp/yexp_word_defaults.h"  // (base/p6) the word rules
 #include "render_prof.h"
 #include "hle/os_time.h"
@@ -119,6 +120,10 @@ struct HostThread {
     std::atomic<bool> suspend_req{false};
     // (yoshi-exp) idle yield park (OSYieldThread): the mutex this thread locked last, its run of idle yields
     uint32_t last_mutex = 0;
+    // (yoshispikes2) YEXP_MUTEX_FAST: the guest mutexes this thread used last, with their host objects (an object is
+    // never replaced: ObjTable::reset is not used for mutexes), so a lock / unlock skips the table probe
+    uint32_t mx_cache_addr[2] = {0, 0};
+    void* mx_cache_obj[2] = {nullptr, nullptr};
     uint32_t idle_yields = 0;
     std::chrono::steady_clock::time_point last_yield{};
     std::atomic<bool> initialized{false};
@@ -1563,6 +1568,7 @@ struct HMutex {
     uint32_t waiters = 0;  // threads waiting for it: an unlock wakes one only if there are any (on the
                            // Switch a condition-variable signal is a kernel call even with no waiter)
     threads::MutexFast fast;  // (base/p7) YEXP_MUTEX_SPIN_US: the owner's atomic copy (kept in step in every mode)
+    threads::MutexWord mw;    // (yoshispikes2) YEXP_MUTEX_FAST=1: owner + count live here instead (mutex_fast.h)
 };
 static ObjTable<HMutex> g_mutexes;
 
@@ -1588,6 +1594,16 @@ bool join_fast() {
     }();
     return on;
 }
+// (yoshispikes2) YEXP_MUTEX_FAST=1 (default 0): mutex_fast.h, the guest mutex's uncontended lock / unlock on one atomic
+// word (no host mutex, no table probe). Decided at the first guest mutex call, for the whole run.
+bool mutex_fast() {
+    static const bool on = [] {
+        const bool v = yexpwords::exact_one(getenv("YEXP_MUTEX_FAST"));
+        if (v) LOG("[yexp] YEXP_MUTEX_FAST=1: guest mutexes lock / unlock on an atomic owner word when nobody waits");
+        return v;
+    }();
+    return on;
+}
 threads::MutexSpinCounters g_mutex_spin_ctr;
 struct MutexSpinHooks {
     uint64_t now_ns() {
@@ -1607,7 +1623,46 @@ struct MutexSpinHooks {
 // a mutex owner: the guest thread (Cpu::thread, the same as t_self), or for a host service thread its
 // own Cpu (no thread_local read: on the Switch each one is a function call)
 static inline const void* mutex_self(const Cpu* c) { return c->thread ? c->thread : (const void*)c; }
+static inline uint32_t mutex_core(const Cpu* c) { return c->thread ? ((const HostThread*)c->thread)->core : ~0u; }
+// (yoshispikes2) the host object, through the thread's two-entry cache (YEXP_MUTEX_FAST only)
+static inline HMutex* mutex_obj(Cpu* c, uint32_t addr) {
+    HostThread* t = (HostThread*)c->thread;
+    if (!t || !addr) return g_mutexes.get(addr);
+    if (t->mx_cache_addr[0] == addr) return (HMutex*)t->mx_cache_obj[0];
+    if (t->mx_cache_addr[1] == addr) {
+        std::swap(t->mx_cache_addr[0], t->mx_cache_addr[1]);
+        std::swap(t->mx_cache_obj[0], t->mx_cache_obj[1]);
+        return (HMutex*)t->mx_cache_obj[0];
+    }
+    HMutex* mx = g_mutexes.get(addr);
+    t->mx_cache_addr[1] = t->mx_cache_addr[0];
+    t->mx_cache_obj[1] = t->mx_cache_obj[0];
+    t->mx_cache_addr[0] = addr;
+    t->mx_cache_obj[0] = mx;
+    return mx;
+}
+static void mutex_spin_maybe(Cpu* c, HMutex* mx, const void* self) {
+    if (const uint64_t spin = mutex_spin_ns(); __builtin_expect(spin != 0, 0) && c->thread && c->main_thread &&
+                                               ((HostThread*)c->thread)->core == 1) {
+        MutexSpinHooks h;
+        if (mx->fast.owner_core.load(std::memory_order_relaxed) != 1) threads::mutex_spin(mx->fast, self, spin, g_mutex_spin_ctr, h);
+    }
+}
+static void mutex_lock_fastword(Cpu* c, uint32_t addr) {
+    HMutex* mx = mutex_obj(c, addr);
+    const void* self = mutex_self(c);
+    const uint32_t core = mutex_core(c);
+    if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
+    if (threads::mw_lock_fast(*mx, self, core)) return;
+    mutex_spin_maybe(c, mx, self);
+    if (threads::mw_lock_fast(*mx, self, core)) return;
+    std::unique_lock<std::mutex> lk(mx->m);
+    threads::mw_lock_slow(*mx, lk, self, core, [&](std::unique_lock<std::mutex>& l, auto pred) {
+        park_wait(l, mx->cv, pred, W_MUTEX, addr);
+    });
+}
 static void mutex_lock(Cpu* c, uint32_t addr) {
+    if (mutex_fast()) { mutex_lock_fastword(c, addr); return; }
     HMutex* mx = g_mutexes.get(addr);
     const void* self = mutex_self(c);
     if (const uint64_t spin = mutex_spin_ns(); __builtin_expect(spin != 0, 0) && c->thread && c->main_thread &&
@@ -1629,6 +1684,11 @@ static void mutex_lock(Cpu* c, uint32_t addr) {
     mx->count = 1;
 }
 static bool mutex_trylock(Cpu* c, uint32_t addr) {
+    if (mutex_fast()) {
+        HMutex* mx = mutex_obj(c, addr);
+        if (c->thread) ((HostThread*)c->thread)->last_mutex = addr;  // (yoshi-exp) yield_idle_park
+        return threads::mw_trylock(*mx, mutex_self(c), mutex_core(c));
+    }
     HMutex* mx = g_mutexes.get(addr);
     const void* self = mutex_self(c);
     std::lock_guard<std::mutex> lk(mx->m);
@@ -1640,7 +1700,13 @@ static bool mutex_trylock(Cpu* c, uint32_t addr) {
     mx->count = 1;
     return true;
 }
-static void mutex_unlock(uint32_t addr) {
+static void mutex_unlock(Cpu* c, uint32_t addr) {
+    if (mutex_fast()) {
+        if (threads::mw_unlock(*mutex_obj(c, addr), mutex_self(c)) &&
+            __builtin_expect(g_yp_parked.load(std::memory_order_relaxed) != 0, 0))
+            yield_park_notify(addr);  // (yoshi-exp)
+        return;
+    }
     HMutex* mx = g_mutexes.get(addr);
     bool wake;
     {
@@ -1659,6 +1725,11 @@ static void mutex_unlock(uint32_t addr) {
 // waiting on the old one (a waiter can get there first, or an object is re-initialized while in use)
 HLE(coreinit, OSInitMutex) {
     HMutex* mx = g_mutexes.get(arg(c, 0));
+    if (mutex_fast()) {
+        threads::mw_set(*mx, nullptr, 0, ~0u);
+        st32(arg(c, 0), 0x6D557458);  // "mUtX"
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(mx->m);
         mx->owner = nullptr;
@@ -1670,18 +1741,18 @@ HLE(coreinit, OSInitMutex) {
 }
 HLE(coreinit, OSLockMutex) { mutex_lock(c, arg(c, 0)); }
 HLE(coreinit, OSTryLockMutex) { ret(c, mutex_trylock(c, arg(c, 0))); }
-HLE(coreinit, OSUnlockMutex) { mutex_unlock(arg(c, 0)); }
+HLE(coreinit, OSUnlockMutex) { mutex_unlock(c, arg(c, 0)); }
 
 // GHS C library locks
 static uint32_t g_ghs_lock = 0xC0FFEE00;
 HLE(coreinit, __ghsLock) { mutex_lock(c, g_ghs_lock); }
-HLE(coreinit, __ghsUnlock) { mutex_unlock(g_ghs_lock); }
+HLE(coreinit, __ghsUnlock) { mutex_unlock(c, g_ghs_lock); }
 HLE(coreinit, __ghs_mtx_init) { /* arg: void** handle */ st32(arg(c, 0), mem::runtime_alloc(8)); }
 HLE(coreinit, __ghs_mtx_dst) {}
 HLE(coreinit, __ghs_mtx_lock) { mutex_lock(c, ld32(arg(c, 0))); }
-HLE(coreinit, __ghs_mtx_unlock) { mutex_unlock(ld32(arg(c, 0))); }
+HLE(coreinit, __ghs_mtx_unlock) { mutex_unlock(c, ld32(arg(c, 0))); }
 HLE(coreinit, __ghs_flock_file) { mutex_lock(c, 0xC0FFEE10); }
-HLE(coreinit, __ghs_funlock_file) { mutex_unlock(0xC0FFEE10); }
+HLE(coreinit, __ghs_funlock_file) { mutex_unlock(c, 0xC0FFEE10); }
 HLE(coreinit, __ghs_flock_ptr) { ret(c, mem::runtime_alloc(4)); }
 HLE(coreinit, __ghs_flock_destroy) {}
 
@@ -2740,8 +2811,13 @@ bool threads_ss_save(ss::Writer& w, std::string& why) {
     for (auto& [a, m] : mx) {
         std::lock_guard<std::mutex> l(m->m);
         w.u32(a);
-        w.u32(owner_guest(m->owner, ok));
-        w.u32((uint32_t)m->count);
+        if (mutex_fast()) {  // (yoshispikes2) the owner word
+            w.u32(owner_guest(threads::mw_owner(m->mw), ok));
+            w.u32((uint32_t)m->mw.count.load(std::memory_order_relaxed));
+        } else {
+            w.u32(owner_guest(m->owner, ok));
+            w.u32((uint32_t)m->count);
+        }
         if (!ok) { why = "a guest mutex is held by a host thread"; return false; }
     }
     auto ev = sorted<HEvent>(g_events);
@@ -2909,6 +2985,10 @@ void threads_ss_load(ss::Reader& r) {
         mxs[a] = {o, (int)c};
     }
     for (auto& [a, m] : sorted<HMutex>(g_mutexes)) {
+        if (mutex_fast()) {  // (yoshispikes2) one set per mutex, with its final value (a saved one: the loop below)
+            if (!mxs.count(a)) threads::mw_set(*m, nullptr, 0, ~0u);
+            continue;
+        }
         std::lock_guard<std::mutex> l(m->m);
         m->owner = nullptr;
         m->fast.set_owner(nullptr);  // (base/p7 review: the spin's copy kept in step on a state load)
@@ -2916,6 +2996,15 @@ void threads_ss_load(ss::Reader& r) {
     }
     for (auto& [a, v] : mxs) {
         HMutex* m = g_mutexes.get(a);
+        if (mutex_fast()) {  // (yoshispikes2)
+            const void* o;
+            {
+                std::lock_guard<std::mutex> lk(g_threads_mutex);
+                o = owner_host(v.first);
+            }
+            threads::mw_set(*m, o, v.second, o ? ((const HostThread*)o)->core : ~0u);
+            continue;
+        }
         std::lock_guard<std::mutex> l(m->m);
         std::lock_guard<std::mutex> lk(g_threads_mutex);
         m->owner = owner_host(v.first);

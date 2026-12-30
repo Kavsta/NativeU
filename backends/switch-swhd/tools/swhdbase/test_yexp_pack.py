@@ -508,6 +508,24 @@ class PackTest(unittest.TestCase):
             self.assertEqual(yp.glsl_hash(text.encode(), True), vs)
             self.assertEqual(yp.glsl_hash(text.encode(), False), ps)
 
+    def test_geometry_sources(self):
+        # (YEXP_GS) WGS1 stage byte 2 / text "gs": seed 0x3333, kept as a GS through ingest, compiled as uam stage 3
+        g = b"void main() { EmitVertex(); }"
+        h = yp.glsl_hash(g, yp.WGS1_GS)
+        self.assertNotIn(h, (yp.glsl_hash(g, True), yp.glsl_hash(g, False)))
+        self.assertEqual(yp.glsl_hash(g, True), yp.glsl_hash(g, yp.WGS1_VS))
+        self.assertEqual(yp.glsl_hash(g, False), yp.glsl_hash(g, yp.WGS1_PS))
+        rec = yp.wgs1_record(yp.WGS1_GS, h, g)
+        self.assertEqual(rec[1], 2)
+        self.assertEqual(yp.wgs1_records(b"WGS1" + rec), [(2, h, rec)])
+        self.assertEqual(yp.wgs1_glsl(rec), g)
+        self.assertEqual(yp.wgs1_record(True, 5, b"x")[1], 1)  # (old callers: bools)
+        self.assertEqual(yp.wgs1_record(False, 5, b"x")[1], 0)
+        t = b"//@@ yexp-glsl 1\n//@@ gs %016x %d\n" % (h, len(g)) + g + b"\n//@@ end 1\n"
+        self.assertEqual(yp.read_text_export(t), [(yp.WGS1_GS, h, g)])
+        self.assertEqual(yp.STAGE_OF_WGS1[yp.WGS1_GS], yp.STAGE_GS)
+        self.assertEqual(yp.STAGE_GS, 3)
+
     # (base/transstd) another title's runs share the HW log folders
     def other_title_run(self, name="pmcs1"):
         o = os.path.join(self.t, "hwlogs", name)

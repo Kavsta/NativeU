@@ -42,7 +42,8 @@ bool read_wgs1(const std::vector<uint8_t>& data, std::vector<Wgs1Source>* out, s
             const uint32_t packed = get<uint32_t>(d + i + 10), size = get<uint32_t>(d + i + 14);
             if (i + 18 + packed > data.size()) break;
             Wgs1Source s;
-            s.vertex = d[i + 1] != 0;
+            s.vertex = d[i + 1] == 1;  // (swhd-base) YEXP_GS: 2 = a geometry shader source
+            s.geometry = d[i + 1] == 2;
             s.hash = get<uint64_t>(d + i + 2);
             if (seen.insert(s.hash).second) {
                 s.glsl.resize(size);

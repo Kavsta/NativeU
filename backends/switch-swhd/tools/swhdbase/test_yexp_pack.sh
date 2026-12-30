@@ -26,10 +26,10 @@ ${CXX:-clang++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undef
 # the runtime's GLSL hash (shaders_dk.cpp hash_bytes, extracted from the live source) against yexp_pack.glsl_hash
 { printf '#include <cstdint>\n#include <cstring>\n#include <cstdio>\n#include <cstddef>\n'
   awk '/^uint64_t hash_bytes\(/,/^}/' "$root/runtime/src/gfx/deko/shaders_dk.cpp"
-  printf 'int main(int c,char**v){for(int i=1;i<c;i++){size_t n=strlen(v[i]);printf("%%016llx %%016llx\\n",(unsigned long long)hash_bytes(v[i],n,0x1111),(unsigned long long)hash_bytes(v[i],n,0x2222));}}\n'; } > "$tmp/h.cpp"
+  printf 'int main(int c,char**v){for(int i=1;i<c;i++){size_t n=strlen(v[i]);printf("%%016llx %%016llx %%016llx\\n",(unsigned long long)hash_bytes(v[i],n,0x1111),(unsigned long long)hash_bytes(v[i],n,0x2222),(unsigned long long)hash_bytes(v[i],n,0x3333));}}\n'; } > "$tmp/h.cpp"
 ${CXX:-clang++} -std=c++20 "$tmp/h.cpp" -o "$tmp/h"
 for x in "void main() { a; }" "x" "a longer line of GLSL text, 41 bytes!!!!"; do
-  c=$("$tmp/h" "$x"); p=$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import yexp_pack as y; b=sys.argv[2].encode(); print("%016x %016x" % (y.glsl_hash(b, True), y.glsl_hash(b, False)))' "$here" "$x")
+  c=$("$tmp/h" "$x"); p=$("$PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import yexp_pack as y; b=sys.argv[2].encode(); print("%016x %016x %016x" % (y.glsl_hash(b, True), y.glsl_hash(b, False), y.glsl_hash(b, 2)))' "$here" "$x")
   [ "$c" = "$p" ] || { echo "hash FAILED for '$x': runtime $c, yexp_pack $p"; exit 1; }
 done
 echo "glsl hash: same as the runtime's hash_bytes"

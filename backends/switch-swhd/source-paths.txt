@@ -14,6 +14,7 @@
 100644 runtime/src/gfx/deko/depth_peek_dk.cpp
 100644 runtime/src/gfx/deko/dk.h
 100644 runtime/src/gfx/deko/dk_draw.h
+100644 runtime/src/gfx/deko/dk_shaders.h
 100644 runtime/src/gfx/deko/dk_surfaces.h
 100644 runtime/src/gfx/deko/dk_sync.h
 100644 runtime/src/gfx/deko/draw.cpp
@@ -47,7 +48,9 @@
 100644 runtime/src/gx2/cmd_block.h
 100644 runtime/src/gx2/gx2_cmd.h
 100644 runtime/src/gx2/gx2_core.cpp
+100644 runtime/src/gx2/gx2_regs.h
 100644 runtime/src/gx2/gx2_resources.cpp
+100644 runtime/src/gx2/gx2_shader_regs.cpp
 100644 runtime/src/gx2/scbl_gx2.cpp
 100644 runtime/src/gx2/vsync_pacing.h
 100644 runtime/src/gx2/yexp_draw_table.cpp
@@ -79,6 +82,7 @@
 100644 runtime/src/hle/yexp_offline.cpp
 100644 runtime/src/hle/yexp_wua.cpp
 100644 runtime/src/hle/yexp_zlib.cpp
+100644 runtime/src/mutex_fast.h
 100644 runtime/src/mutex_spin.h
 100644 runtime/src/platform/audio_out_switch.cpp
 100644 runtime/src/platform/core_switch.cpp
@@ -115,6 +119,8 @@
 100644 runtime/src/yexp/yexp_export_switch.cpp
 100644 runtime/src/yexp/yexp_fresh.h
 100644 runtime/src/yexp/yexp_generic_words.h
+100644 runtime/src/yexp/yexp_gs.cpp
+100644 runtime/src/yexp/yexp_gs.h
 100644 runtime/src/yexp/yexp_guest_guard.cpp
 100644 runtime/src/yexp/yexp_guest_guard.h
 100644 runtime/src/yexp/yexp_guest_io.cpp
@@ -174,6 +180,7 @@
 100644 runtime/third_party/uam/source/tgsi_support.cpp
 100644 runtime/third_party/uam/uam_api.cpp
 100644 runtime/third_party/uam/uam_api.h
+100644 runtime/tools/mutex_fast_test.cpp
 100644 runtime/tools/mutex_spin_test.cpp
 100644 runtime/tools/rendezvous_test.cpp
 100644 runtime/tools/sampler_targets_test.cpp
@@ -249,6 +256,7 @@
 100755 tools/swhdbase/mutate_dynres_steady.py
 100644 tools/swhdbase/mutate_generic.py
 100644 tools/swhdbase/mutate_gpucut.py
+100755 tools/swhdbase/mutate_gs.py
 100644 tools/swhdbase/mutate_hudload.py
 100755 tools/swhdbase/mutate_idx_keep.py
 100755 tools/swhdbase/mutate_loadscreen.py
@@ -264,6 +272,7 @@
 100755 tools/swhdbase/mutate_tile_copy.py
 100644 tools/swhdbase/mutate_titles.py
 100644 tools/swhdbase/mutate_yexp_pack.py
+100644 tools/swhdbase/native_rows.py
 100644 tools/swhdbase/pmcs-handheld/check_dsp.cpp
 100644 tools/swhdbase/pmcs-handheld/check_lz.cpp
 100644 tools/swhdbase/pmcs-handheld/check_movie.cpp
@@ -298,6 +307,8 @@
 100755 tools/swhdbase/test_dynres_steady.sh
 100644 tools/swhdbase/test_generic_words.cpp
 100755 tools/swhdbase/test_generic_words.sh
+100644 tools/swhdbase/test_gs.cpp
+100755 tools/swhdbase/test_gs.sh
 100644 tools/swhdbase/test_headless_audio.py
 100644 tools/swhdbase/test_heapidx.cpp
 100644 tools/swhdbase/test_hitch_line.cpp
@@ -309,6 +320,7 @@
 100644 tools/swhdbase/test_loadscreen.cpp
 100755 tools/swhdbase/test_loadscreen.sh
 100755 tools/swhdbase/test_manifest_text.sh
+100644 tools/swhdbase/test_native_rows.py
 100644 tools/swhdbase/test_nativelib.cpp
 100644 tools/swhdbase/test_pack_stamp.cpp
 100644 tools/swhdbase/test_persist_cache.cpp

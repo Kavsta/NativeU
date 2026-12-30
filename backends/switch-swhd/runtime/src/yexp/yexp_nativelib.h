@@ -38,6 +38,7 @@ inline constexpr const char* kRows[] = {
     "gf_heap_alloc",
     "gf_heap_init",
     "gf_heap_clear",
+    "gf_heap_zero",  // (yoshispikes2) dependency of gf_heap_alloc
 };
 inline constexpr int kNumRows = int(sizeof kRows / sizeof kRows[0]);
 inline constexpr int kMaxRows = 64;
