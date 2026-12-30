@@ -45,6 +45,14 @@ static const char *const wii_nl_rows[] = {
     "c_strncmp",
     "c_strlen",
     "axfx_delay_kernel",
+    "ps_mtx_identity",
+    "ps_vec_mag",
+    "ps_vec_normalize",
+    "ps_mtx_mult_vec",
+    "ps_vec_cross",
+    "ps_mtx_inverse",
+    "ps_mtx_trans_apply",
+    "ps_mtx_scale_apply",
 };
 #define WII_NL_NUM_ROWS ((int)(sizeof wii_nl_rows / sizeof wii_nl_rows[0]))
 
@@ -56,6 +64,8 @@ static const struct { const char *name; int first, count; } wii_nl_batches[] = {
     {"gx4", 21, 6},
     {"gx5", 27, 6},
     {"mem1", 33, 6},
+    {"sdk1", 39, 6},
+    {"sdk2", 45, 2},
 };
 #define WII_NL_NUM_BATCHES ((int)(sizeof wii_nl_batches / sizeof wii_nl_batches[0]))
 

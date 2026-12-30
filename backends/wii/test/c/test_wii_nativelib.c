@@ -401,6 +401,91 @@ static void test_delay(void) {
   w32(DELAY + 0x34, 3); CHECK(nl_axfx_delay_kernel(&c) == 1 && r32(DELAY + 0x34) == 1, "busy: bit 1 cleared, nothing else");
 }
 
+// batches sdk1 / sdk2 (PSMTX / PSVEC): small integer-valued inputs, whose results are exact (or nearly, past the
+// reciprocal estimates), against plain arithmetic; what each writes back; and each guard
+static float rdf(uint32_t a) { return bitsf(r32(a)); }
+static void put_vec(uint32_t a, float x, float y, float z) { w32(a, fbits(x)); w32(a + 4, fbits(y)); w32(a + 8, fbits(z)); }
+static void put_mtx(uint32_t a, const float* m) { for (int i = 0; i < 12; i++) w32(a + 4 * i, fbits(m[i])); }
+#define SDA 0x80300000u
+static void test_sdk(void) {
+  Cpu c; memset(&c, 0, sizeof c);
+  const uint32_t m = A + 0x200, v = A + 0x300, d = A + 0x340, r2 = SDA + 0x8000;
+  w32(r2 - 0x10, fbits(0.0f)); w32(r2 - 0x0C, fbits(1.0f)); w32(r2 - 0x08, fbits(0.5f)); w32(r2 - 0x04, fbits(3.0f));
+  c.r[2] = r2;
+  // identity
+  for (int i = 0; i < 12; i++) w32(m + 4 * i, 0x12345678u);
+  c.r[3] = m;
+  CHECK(nl_ps_mtx_identity(&c, -0x10, -0x0C) == 1, "identity ran");
+  for (int i = 0; i < 12; i++) CHECK(rdf(m + 4 * i) == ((i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f), "identity word %d", i);
+  CHECK(c.f[1] == 0.0 && c.p[1] == 1.0 && c.f[2] == 1.0 && c.p[2] == 0.0, "identity: f1 (0, 1), f2 (1, 0)");
+  c.spr[912] = 0x00000004u;
+  CHECK(nl_ps_mtx_identity(&c, -0x10, -0x0C) == 0, "identity: quantised GQR0 store hands back");
+  c.spr[912] = 0; c.r[3] = 0xCC008000u;
+  CHECK(nl_ps_mtx_identity(&c, -0x10, -0x0C) == 0, "identity: hardware matrix hands back");
+  c.r[2] = 0xCC000010u; c.r[3] = m;
+  CHECK(nl_ps_mtx_identity(&c, -0x10, -0x0C) == 0, "identity: a constant in the hardware hands back");
+  c.r[2] = r2;
+  // magnitude, normalise
+  put_vec(v, 3, 4, 12);
+  c.r[3] = v;
+  CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 1 && fabs(c.f[1] - 13.0) < 1e-4 && c.f[1] == c.p[1], "mag (3, 4, 12) = %f", c.f[1]);
+  put_vec(v, 0, -0.0f, 0);
+  CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 1 && c.f[1] == 0.0 && c.f[2] == 0.0, "mag of zero is zero (no estimate)");
+  c.r[3] = 0xCD000000u;
+  CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 0, "mag: hardware vector hands back");
+  put_vec(v, 3, 4, 0); w32(d + 12, 0x5A5A5A5Au);
+  c.r[3] = v; c.r[4] = d;
+  CHECK(nl_ps_vec_normalize(&c, -0x08, -0x04) == 1, "normalize ran");
+  CHECK(fabs(rdf(d) - 0.6) < 1e-5 && fabs(rdf(d + 4) - 0.8) < 1e-5 && rdf(d + 8) == 0.0f && r32(d + 12) == 0x5A5A5A5Au,
+        "normalize (3, 4, 0): %f %f %f, the word past it kept", rdf(d), rdf(d + 4), rdf(d + 8));
+  CHECK(c.f[1] == 3.0 && c.p[1] == 3.0, "normalize: f1 is the 3.0 it loaded");
+  c.r[4] = 0x87FFFFFCu;
+  CHECK(nl_ps_vec_normalize(&c, -0x08, -0x04) == 0, "normalize: an output across a 128 MiB block hands back");
+  // matrix x vector, in place
+  const float tm[12] = {1, 2, 3, 10, 4, 5, 6, 20, 7, 8, 9, 30};
+  put_mtx(m, tm); put_vec(v, 1, -1, 2);
+  c.r[3] = m; c.r[4] = v; c.r[5] = v;
+  CHECK(nl_ps_mtx_mult_vec(&c) == 1, "mult_vec ran");
+  CHECK(rdf(v) == 15 && rdf(v + 4) == 31 && rdf(v + 8) == 47, "mult_vec in place: %g %g %g", rdf(v), rdf(v + 4), rdf(v + 8));
+  CHECK(c.f[1] == 2.0 && c.p[1] == 1.0 && c.f[2] == 7.0 && c.p[2] == 8.0, "mult_vec: f1 (z, 1), f2 the third row's first pair");
+  c.r[5] = 0xCC008000u;
+  CHECK(nl_ps_mtx_mult_vec(&c) == 0, "mult_vec: hardware output hands back");
+  // cross product
+  put_vec(v, 1, 2, 3); put_vec(v + 16, 4, 5, 6);
+  c.r[3] = v; c.r[4] = v + 16; c.r[5] = d;
+  CHECK(nl_ps_vec_cross(&c) == 1 && rdf(d) == -3 && rdf(d + 4) == 6 && rdf(d + 8) == -3, "cross: %g %g %g", rdf(d), rdf(d + 4), rdf(d + 8));
+  c.r[5] = v;
+  CHECK(nl_ps_vec_cross(&c) == 1 && rdf(v) == -3 && rdf(v + 4) == 6 && rdf(v + 8) == -3, "cross into its first input");
+  c.spr[912] = 0x00050000u;
+  CHECK(nl_ps_vec_cross(&c) == 0, "cross: quantised GQR0 load hands back");
+  c.spr[912] = 0;
+  // apply translation / scale (frsp first), into another matrix
+  put_mtx(m, tm);
+  c.r[3] = m; c.r[4] = m + 0x40; c.f[1] = 1.0; c.f[2] = 2.0; c.f[3] = 3.0;
+  CHECK(nl_ps_mtx_trans_apply(&c) == 1, "trans_apply ran");
+  for (int i = 0; i < 12; i++) CHECK(rdf(m + 0x40 + 4 * i) == tm[i] + (i % 4 == 3 ? (float)(i / 4 + 1) : 0.0f), "trans_apply word %d", i);
+  c.f[1] = 1.0000000001; c.f[2] = -2.0; c.f[3] = 0.5;
+  CHECK(nl_ps_mtx_scale_apply(&c) == 1 && c.f[1] == 1.0, "scale_apply ran, f1 rounded to single");
+  const float row_scale[3] = {1.0f, -2.0f, 0.5f};
+  for (int i = 0; i < 12; i++) CHECK(rdf(m + 0x40 + 4 * i) == tm[i] * row_scale[i / 4], "scale_apply word %d", i);
+  c.r[4] = 0xCC000000u;
+  CHECK(nl_ps_mtx_trans_apply(&c) == 0 && nl_ps_mtx_scale_apply(&c) == 0, "apply: hardware output hands back");
+  // inverse: diag(2, 4, 8) with a translation; a singular matrix leaves the output alone and returns 0
+  const float dm[12] = {2, 0, 0, 1, 0, 4, 0, 2, 0, 0, 8, 3};
+  put_mtx(m, dm);
+  c.r[3] = m; c.r[4] = m + 0x40;
+  CHECK(nl_ps_mtx_inverse(&c) == 1 && c.r[3] == 1, "inverse ran, returns 1");
+  const float want[12] = {0.5f, 0, 0, -0.5f, 0, 0.25f, 0, -0.5f, 0, 0, 0.125f, -0.375f};
+  for (int i = 0; i < 12; i++) CHECK(fabs(rdf(m + 0x40 + 4 * i) - want[i]) < 1e-6, "inverse word %d: %g", i, rdf(m + 0x40 + 4 * i));
+  const float sm[12] = {1, 2, 3, 0, 2, 4, 6, 0, 0, 0, 1, 0};
+  put_mtx(m, sm); for (int i = 0; i < 12; i++) w32(m + 0x40 + 4 * i, 0x77777777u);
+  c.r[3] = m;
+  CHECK(nl_ps_mtx_inverse(&c) == 1 && c.r[3] == 0, "singular: returns 0");
+  for (int i = 0; i < 12; i++) CHECK(r32(m + 0x40 + 4 * i) == 0x77777777u, "singular: output word %d untouched", i);
+  c.r[3] = m; c.r[4] = 0xCD000000u;
+  CHECK(nl_ps_mtx_inverse(&c) == 0, "inverse: hardware output hands back");
+}
+
 int main(void) {
   if (mmap(GUEST_BASE, 0x40000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) != GUEST_BASE) return 3;
   test_words();
@@ -411,6 +496,7 @@ int main(void) {
   test_memory();
   test_strings();
   test_delay();
+  test_sdk();
   printf(failures ? "%d failures\n" : "all passed\n", failures);
   return failures != 0;
 }

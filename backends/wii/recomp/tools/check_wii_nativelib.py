@@ -218,6 +218,44 @@ static void prep_mtx(Cpu* c, int kind) {
     c->r[3] = a;
     if (kind == 1) { c->r[4] = b; c->r[5] = d; } else c->r[4] = d;
 }
+/* ---- batch sdk1 (PSMTX / PSVEC rows): matrices and vectors of the bit patterns above; the output equal to an input or
+ * overlapping it, two inputs the same; GQR0 plain or quantised (the guard); the small-data constants the code loads
+ * at the row's own displacements, ordinary (0.0, 1.0, 0.5, 3.0) or any bits; f1-f3 (the scale / translation
+ * arguments) any bits. A hardware pointer now and then, except in a Yoshi-model translation, whose unchecked accesses
+ * (proved never hardware) would fault there. */
+#ifdef WII_CPU_MODEL_YOSHI
+#define SDK_HW 0
+#else
+#define SDK_HW 1
+#endif
+static void prep_sdk(Cpu* c, size_t t, int vary) {
+    const char* row = T[t].row;
+    memset(ppc_ptr(ARENA), 0, ASIZE);
+    uint32_t a = ARENA + 0x100100, b = ARENA + 0x100200, d = ARENA + 0x100300;
+    fillf(a, 12); fillf(b, 12); fillf(d, 12);
+    if (vary) {
+        switch (rnd() % 10) {
+        case 0: d = a; break; case 1: d = b; break; case 2: d = a + 4 * (uint32_t)(rnd() % 12); break;
+        case 3: b = a; break; case 4: d = b + 4 * (uint32_t)(rnd() % 3); break; case 5: b = a + 4 * (uint32_t)(rnd() % 12); break;
+        }
+        if (SDK_HW && rnd() % 40 == 0) a = 0xCC008000u;
+        if (SDK_HW && rnd() % 40 == 0) d = 0xCD000000u;
+        if (SDK_HW && rnd() % 60 == 0) b = 0xCC000000u;
+        c->spr[912] = rnd() % 6 ? (rnd() & 1 ? 0 : 0x00030003u) : (uint32_t)rnd();
+    }
+    static const uint32_t usual[4] = {0x00000000u, 0x3F800000u, 0x3F000000u, 0x40400000u};  /* k_zero k_one k_half k_three */
+    for (int k = 0; k < 4; k++)
+        if (T[t].sda[k]) w32(SDA2 + T[t].sda[k], vary && rnd() % 4 == 0 ? rf() : usual[k]);
+    if (vary && rnd() % 8 == 0) { w32(a, rnd() & 1 ? 0 : 0x80000000u); w32(a + 4, 0); w32(a + 8, rnd() % 3 ? 0 : rf()); }  /* a zero vector */
+    if (vary && rnd() % 6 == 0) for (int i = 0; i < 4; i++) w32(a + 16 + 4 * i, rnd() % 3 ? rdl32(a + 4 * i) : 0);  /* singular */
+    if (vary && rnd() % 3 == 0)  /* f1-f3 as doubles that are not singles (frsp rounds them) */
+        for (int i = 1; i <= 3; i++) { uint64_t u = rnd(); if (no_nan) u &= ~(1ull << 62); memcpy(&c->f[i], &u, 8); }
+    if (!strcmp(row, "ps_mtx_identity")) c->r[3] = d;
+    else if (!strcmp(row, "ps_vec_mag")) c->r[3] = a;
+    else if (!strcmp(row, "ps_mtx_mult_vec") || !strcmp(row, "ps_vec_cross")) { c->r[3] = a; c->r[4] = b; c->r[5] = d; }
+    else { c->r[3] = a; c->r[4] = d; }
+    if (!vary) for (int i = 1; i <= 3; i++) { c->f[i] = 0.5 * i; c->p[i] = 0.25; }
+}
 /* ---- the gx_* rows ---- */
 #define GX_STATE (ARENA + 0x4000u)
 #define GX_OBJ (ARENA + 0x5000u)
@@ -634,7 +672,7 @@ int main(int argc, char** argv) {
             Cpu c; unsigned long f0;
             for (int tries = 0;; tries++) {
                 memset(&c, 0, sizeof c); c.r[1] = STACK; c.r[2] = SDA2;
-                if (T[t].kind == 0) prep_reverb(&c); else if (T[t].kind == 20) prep_bench(&c, T[t].row); else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind >= 10) prep_gx(&c, t); else prep_mtx(&c, T[t].kind);
+                if (T[t].kind == 0) prep_reverb(&c); else if (T[t].kind == 20) prep_bench(&c, T[t].row); else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind >= 10) prep_gx(&c, t); else if (T[t].kind == 3) prep_sdk(&c, t, 0); else prep_mtx(&c, T[t].kind);
                 if (T[t].kind == 21) w32(ST + 0x34, 0);
                 c.spr[912] = 0;
                 if (T[t].kind < 10) w32(ST + 0x10C, 0);
@@ -687,7 +725,7 @@ int main(int argc, char** argv) {
             c.r[1] = STACK; c.r[2] = SDA2;
             tame = round & 1; cur_round = round; cur_side = 2;
             if (T[t].kind == 0) prep_reverb(&c); else if (gx_kind) prep_gx(&c, t); else if (mem_kind) prep_mem(&c, T[t].row);
-            else if (T[t].kind == 21) prep_delay(&c); else prep_mtx(&c, T[t].kind);
+            else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind == 3) prep_sdk(&c, t, 1); else prep_mtx(&c, T[t].kind);
             /* r2's constants: 1.0, two gains, the int-to-double magic, 0.0 (sometimes other values) */
             if (T[t].kind == 0) set_consts(t, 1);
             if (T[t].unit) { w32(T[t].unit, rf()); w32(T[t].unit + 4, rf()); w32(T[t].unit + 8, rf()); w32(T[t].unit + 12, rf()); }
@@ -735,8 +773,11 @@ int main(int argc, char** argv) {
     return bad;
 }
 """
+SDK1 = ("ps_mtx_identity", "ps_vec_mag", "ps_vec_normalize", "ps_mtx_mult_vec", "ps_vec_cross", "ps_mtx_trans_apply",
+        "ps_mtx_scale_apply", "ps_mtx_inverse")
 KIND = {"axfx_reverb_kernel": 0, "ps_mtx_concat": 1, "ps_mtx_copy": 2,  # the gx_* rows: 10
         "c_memmove": 20, "c_memset": 20, "c_strcmp": 20, "c_strncmp": 20, "c_strlen": 20, "axfx_delay_kernel": 21}
+KIND.update({r: 3 for r in SDK1})
 
 # (old, new) in runtime/swhd/wii_nativelib.h: each must make the check fail
 MUTANTS = [
@@ -977,6 +1018,37 @@ MEM_MUTANTS = [
 ]
 
 
+# batch sdk1: an operand order, a rounding, a store moved past a load, a guard, a register written back
+SDK_MUTANTS = [
+    ("ps_mtx_identity", "NL_PS_ST(f2_0, f2_1, m + 0x28);", "NL_PS_ST(f2_1, f2_0, m + 0x28);"),
+    ("ps_mtx_identity", "c->f[2] = f2_0; c->p[2] = f2_1;", "c->f[2] = f2_0; c->p[2] = f2_0;"),
+    ("ps_mtx_identity", "!nl_range_ok(m, 48) || ", ""),
+    ("ps_vec_mag", "f2_0 = to_single(f0_0 * round25(f0_0));", "f2_0 = to_single(f0_0 * f0_0);"),
+    ("ps_vec_mag", "f1_0 = to_single(f1_0 + f0_1); f1_1 = f0_1;", "f1_0 = to_single(f1_0 + f0_0); f1_1 = f0_1;"),
+    ("ps_vec_mag", "if (f1_0 == f2_0) {", "if (f1_0 == f2_0 && 0) {"),
+    ("ps_vec_normalize", "NL_PS_ST1(f3_0, d + 8);", "NL_PS_ST(f3_0, f3_1, d + 8);"),
+    ("ps_vec_normalize", "f6_0 = to_single(-(f6_0 * f4_0 - f1_0));", "f6_0 = to_single(-(f6_0 * f4_0 - f0_0));"),
+    ("ps_vec_normalize", "c->f[1] = f1_0; c->p[1] = f1_0;", "c->f[1] = f1_0; c->p[1] = 1.0;"),
+    ("ps_mtx_mult_vec", "NL_PS_ST1(f12_0, d + 4);", "NL_PS_ST1(f12_0, d + 4); NL_PS_LD(f3_0, f3_1, m + 0x28);"),
+    ("ps_mtx_mult_vec", "NL_PS_LD(f9_0, f9_1, m + 0x18);\n    NL_TS2(f10_0, f10_1, f8_0 * f0_0, f8_1 * f0_1);\n    NL_PS_ST1(to_single(f5_0 + f5_1), d);",
+     "NL_PS_ST1(to_single(f5_0 + f5_1), d);\n    NL_PS_LD(f9_0, f9_1, m + 0x18);\n    NL_TS2(f10_0, f10_1, f8_0 * f0_0, f8_1 * f0_1);"),
+    ("ps_mtx_mult_vec", "f3_1 * f1_1 + f4_1);\n    NL_PS_ST1", "f3_1 * f1_1 + f4_0);\n    NL_PS_ST1"),
+    ("ps_vec_cross", "NL_PS_ST(-f5_0, -f8_1, d + 4);", "NL_PS_ST(-f5_0, -f8_0, d + 4);"),
+    ("ps_vec_cross", "NL_TS2(f7_0, f7_1, f1_0 * f0_0, f1_1 * f0_0);", "NL_TS2(f7_0, f7_1, f1_0 * f0_0, f1_1 * f0_1);"),
+    ("ps_vec_cross", "c->f[2] = f2_0; c->p[2] = f2_0;", "c->f[2] = f2_0; c->p[2] = f2_0; c->f[3] = f3_0;"),
+    ("ps_mtx_trans_apply", "f8_1 = to_single(f3 + f8_1);", "f8_1 = to_single(f3 + f8_0);"),
+    ("ps_mtx_trans_apply", "NL_PS_LD(f6_0, f6_1, s + 0x10);\n    NL_PS_ST(f5_0, f5_1, d + 8);", "NL_PS_ST(f5_0, f5_1, d + 8);\n    NL_PS_LD(f6_0, f6_1, s + 0x10);"),
+    ("ps_mtx_trans_apply", "const double f1 = to_single(c->f[1]);", "const double f1 = c->f[1];"),
+    ("ps_mtx_scale_apply", "NL_TS2(f2_0, f2_1, f2_0 * f3, f2_1 * f3);", "NL_TS2(f2_0, f2_1, f2_0 * f3, f2_1 * y);"),
+    ("ps_mtx_scale_apply", "!nl_gqr0_floats(c) || ", ""),
+    ("ps_mtx_inverse", "c->r[3] = 0;\n        c->f[1] = f1_0; c->p[1] = f1_1;", "c->r[3] = 0;\n        c->f[1] = f1_0; c->p[1] = f1_0;"),
+    ("ps_mtx_inverse", "f0_0 = f0_1 = to_single(ppc_fres(f7_0));", "f0_0 = f0_1 = to_single(ppc_fres(f7_1));"),
+    ("ps_mtx_inverse", "NL_PS_ST1(f7_0, d + 0x2C);", "NL_PS_ST(f7_0, f7_1, d + 0x2C);"),
+    ("ps_mtx_inverse", "c->r[3] = 1;", "c->r[3] = 2;"),
+    ("ps_mtx_inverse", "f4_0 = f11_1; f4_1 = f6_1;", "f4_0 = f11_1; f4_1 = f6_0;"),
+]
+
+
 def gx_mutant(text, row, old, new):
     """the header with one change: the last place before the row's body ends where `old` stands (its own code, or a
     helper written above it); None when it is not there"""
@@ -987,8 +1059,16 @@ def gx_mutant(text, row, old, new):
     return None if at < 0 else text[:at] + new + text[at + len(old):]
 
 
+PRELUDE = []  # the generated folder's own #define lines (swhd_funcs.h: WII_CPU_MODEL_YOSHI ...), before the headers
+
+
 def load_gen(gen):
     texts = {}
+    PRELUDE[:] = []
+    funcs = os.path.join(gen, "swhd_funcs.h")
+    if os.path.exists(funcs):
+        with open(funcs) as f:
+            PRELUDE[:] = [ln for ln in f.read().splitlines() if ln.startswith("#define WII_")]
     for p in sorted(glob.glob(os.path.join(gen, "swhd_code_*.c"))):
         with open(p) as f:
             for m in _FN.finditer(f.read()):
@@ -1052,7 +1132,7 @@ def gx_fields(r, addr, pv, texts):
 
 
 def build_and_run(texts, rows, rounds, runtime=RUNTIME):
-    out = ['#include "swhd/swhd_glue.h"\n#include "swhd/wii_nativelib.h"\n#include <stddef.h>\n']
+    out = ["".join(ln + "\n" for ln in PRELUDE) + '#include "swhd/swhd_glue.h"\n#include "swhd/wii_nativelib.h"\n#include <stddef.h>\n']
     table = []
     out += ["void h_%08X(Cpu* __restrict c);\n" % addr for _, addr in rows]
     words_at = gen_reader(texts)
@@ -1078,7 +1158,8 @@ def build_and_run(texts, rows, rounds, runtime=RUNTIME):
         body = body.replace("f_%08X)" % addr, "h_%08X)" % addr).replace("%s)" % name, "h_%08X)" % addr)
         out.append(_CALLS.sub(r"g_\1", body) + "\n")
         pv = values[row]
-        sda = ", ".join(pv.get(k, "0") for k in ("k_one", "k_k1", "k_k2", "k_magic", "k_zero")) if row in KIND else "0"
+        sda = ", ".join(pv.get(k, "0") for k in (("k_zero", "k_one", "k_half", "k_three", "k_none") if KIND.get(row) == 3 else
+                                                  ("k_one", "k_k1", "k_k2", "k_magic", "k_zero"))) if row in KIND else "0"
         table.append('{.row = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, %s}'
                      % (row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, fields.get(row, ".dbl = -1")))
     out.append("static const struct { const char* row; uint32_t unit; void (*game)(Cpu* __restrict); "
@@ -1132,14 +1213,14 @@ def main():
     text = open(header).read()
     todo = []
     gx_first = text.index("RVL SDK GX: the register packers")
-    old_rows = [w for w in want if KIND.get(w[0], 10) < 10]
+    old_rows = [w for w in want if KIND.get(w[0], 10) < 3]
     if old_rows:
         for old, new in MUTANTS:
             at = text.find(old)
             if at < 0 or at > gx_first:
                 sys.exit("mutant text not found: %r" % old)
             todo.append((old_rows, old, text[:at] + new + text[at + len(old):]))
-    for row, old, new in GX_MUTANTS + MEM_MUTANTS:
+    for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS:
         rows = [w for w in want if w[0] == row]
         if not rows:
             continue

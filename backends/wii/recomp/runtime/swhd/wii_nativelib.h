@@ -355,6 +355,285 @@ static inline int nl_ps_mtx_copy(Cpu* c) {
     return 1;
 }
 
+/* ======== batches sdk1, sdk2: more of the RVL SDK MTX / VEC library (paired singles) ========
+ * The rules of the two rows above: the translation's arithmetic in the translation's order (to_single after each
+ * operation, every multiply-add's operand order, round25 on an fmuls operand, the same estimate helpers), a psq load as
+ * two lfs values (W=1: the second half 1.0), a psq store with psq_st's denormal flush, loads and stores in the game's
+ * order (an output may overlap an input), and in the register file only what the translation writes back: r3 when
+ * the function returns a value, f1 and f2 (both halves), nothing else. Guard: GQR0 plain floats both ways and every
+ * range memory, else the game's code. k_*: r2 displacements of constants the code loads from small data, read from
+ * guest memory as the code reads them (no value is assumed). */
+#define NL_PS_LD(p0, p1, ea) (p0 = nl_ldf(B, (ea)), p1 = nl_ldf(B, (ea) + 4))
+#define NL_PS_LD1(p0, p1, ea) (p0 = nl_ldf(B, (ea)), p1 = 1.0)
+#define NL_PS_ST(p0, p1, ea) (nl_stf_flush(B, (ea), p0), nl_stf_flush(B, (ea) + 4, p1))
+#define NL_PS_ST1(p0, ea) nl_stf_flush(B, (ea), p0)
+#define NL_SDA(k) (r2 + (uint32_t)(k))
+#define NL_TS2(d0, d1, e0, e1) do { double v0_ = to_single(e0), v1_ = to_single(e1); d0 = v0_; d1 = v1_; } while (0)
+
+/* ps_mtx_identity: PSMTXIdentity(r3 m). f0 = k_zero's float, f1 = k_one's */
+static inline int nl_ps_mtx_identity(Cpu* c, int32_t k_zero, int32_t k_one) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t m = c->r[3], r2 = c->r[2];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(m, 48) || !nl_range_ok(NL_SDA(k_zero), 4) || !nl_range_ok(NL_SDA(k_one), 4)) return 0;
+    const double z = nl_ldf(B, NL_SDA(k_zero)), o = nl_ldf(B, NL_SDA(k_one));
+    NL_PS_ST(z, z, m + 8);
+    const double f2_0 = o, f2_1 = z;  /* ps_merge10 f2, f1, f0 */
+    const double f1_0 = z, f1_1 = o;  /* ps_merge01 f1, f0, f1 */
+    NL_PS_ST(z, z, m + 0x18);
+    NL_PS_ST(z, z, m + 0x20);
+    NL_PS_ST(f1_0, f1_1, m + 0x10);
+    NL_PS_ST(f2_0, f2_1, m);
+    NL_PS_ST(f2_0, f2_1, m + 0x28);
+    c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_1;
+    return 1;
+}
+
+/* ps_vec_mag: PSVECMag(r3 v) -> f1. k_half (0.5) and k_three (3.0): one Newton step on frsqrte; a zero sum returns it */
+static inline int nl_ps_vec_mag(Cpu* c, int32_t k_half, int32_t k_three) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t v = c->r[3], r2 = c->r[2];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(v, 12) || !nl_range_ok(NL_SDA(k_half), 4) || !nl_range_ok(NL_SDA(k_three), 4)) return 0;
+    double f0_0, f0_1, f1_0, f1_1, f2_0, f4_0;
+    NL_PS_LD(f0_0, f0_1, v);
+    f4_0 = nl_ldf(B, NL_SDA(k_half));
+    NL_TS2(f0_0, f0_1, f0_0 * f0_0, f0_1 * f0_1);
+    f1_0 = f1_1 = nl_ldf(B, v + 8);
+    f2_0 = to_single(f4_0 - f4_0);
+    NL_TS2(f1_0, f1_1, f1_0 * f1_0 + f0_0, f1_1 * f1_1 + f0_1);
+    f1_0 = to_single(f1_0 + f0_1); f1_1 = f0_1;  /* ps_sum0 f1, f1, f0, f0 */
+    if (f1_0 == f2_0) { c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_0; return 1; }
+    f0_0 = ppc_frsqrte(f1_0);
+    const double f3_0 = nl_ldf(B, NL_SDA(k_three));
+    f2_0 = to_single(f0_0 * round25(f0_0));
+    f0_0 = to_single(f0_0 * f4_0);
+    f2_0 = to_single(-(f2_0 * f1_0 - f3_0));
+    f0_0 = to_single(f2_0 * f0_0);
+    f1_0 = to_single(f1_0 * f0_0);
+    c->f[1] = f1_0; c->p[1] = f1_0; c->f[2] = f2_0; c->p[2] = f2_0;
+    return 1;
+}
+
+/* ps_vec_normalize: PSVECNormalize(r3 src, r4 dst). k_half, k_three as ps_vec_mag (no zero test) */
+static inline int nl_ps_vec_normalize(Cpu* c, int32_t k_half, int32_t k_three) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t s = c->r[3], d = c->r[4], r2 = c->r[2];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(s, 12) || !nl_range_ok(d, 12) || !nl_range_ok(NL_SDA(k_half), 4) ||
+        !nl_range_ok(NL_SDA(k_three), 4)) return 0;
+    double f0_0, f1_0, f2_0, f2_1, f3_0, f3_1, f4_0, f5_0, f5_1, f6_0;
+    NL_PS_LD(f2_0, f2_1, s);
+    NL_PS_LD1(f3_0, f3_1, s + 8);
+    NL_TS2(f5_0, f5_1, f2_0 * f2_0, f2_1 * f2_1);
+    f0_0 = nl_ldf(B, NL_SDA(k_half));
+    f1_0 = nl_ldf(B, NL_SDA(k_three));
+    double f4_1;
+    NL_TS2(f4_0, f4_1, f3_0 * f3_0 + f5_0, f3_1 * f3_1 + f5_1);
+    (void)f4_1;
+    f4_0 = to_single(f4_0 + f5_1);  /* ps_sum0 f4, f4, f3, f5: the second half (f3's) is not used again */
+    f5_0 = ppc_frsqrte(f4_0);
+    f6_0 = to_single(f5_0 * round25(f5_0));
+    f0_0 = to_single(f5_0 * f0_0);
+    f6_0 = to_single(-(f6_0 * f4_0 - f1_0));
+    f5_0 = to_single(f6_0 * f0_0);
+    NL_TS2(f2_0, f2_1, f2_0 * f5_0, f2_1 * f5_0);
+    NL_TS2(f3_0, f3_1, f3_0 * f5_0, f3_1 * f5_0);
+    NL_PS_ST(f2_0, f2_1, d);
+    NL_PS_ST1(f3_0, d + 8);
+    c->f[1] = f1_0; c->p[1] = f1_0; c->f[2] = f2_0; c->p[2] = f2_1;
+    return 1;
+}
+
+/* ps_mtx_mult_vec: PSMTXMultVec(r3 m, r4 src, r5 dst): dst = m x (src, 1). dst may be src (or in m) */
+static inline int nl_ps_mtx_mult_vec(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t m = c->r[3], s = c->r[4], d = c->r[5];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(m, 48) || !nl_range_ok(s, 12) || !nl_range_ok(d, 12)) return 0;
+    double f0_0, f0_1, f1_0, f1_1, f2_0, f2_1, f3_0, f3_1, f4_0, f4_1, f5_0, f5_1, f8_0, f8_1, f9_0, f9_1, f10_0, f10_1;
+    double f11_0, f11_1;
+    NL_PS_LD(f0_0, f0_1, s);
+    NL_PS_LD(f2_0, f2_1, m);
+    NL_PS_LD1(f1_0, f1_1, s + 8);
+    NL_TS2(f4_0, f4_1, f2_0 * f0_0, f2_1 * f0_1);
+    NL_PS_LD(f3_0, f3_1, m + 8);
+    NL_TS2(f5_0, f5_1, f3_0 * f1_0 + f4_0, f3_1 * f1_1 + f4_1);
+    NL_PS_LD(f8_0, f8_1, m + 0x10);
+    NL_PS_LD(f9_0, f9_1, m + 0x18);
+    NL_TS2(f10_0, f10_1, f8_0 * f0_0, f8_1 * f0_1);
+    NL_PS_ST1(to_single(f5_0 + f5_1), d);
+    NL_TS2(f11_0, f11_1, f9_0 * f1_0 + f10_0, f9_1 * f1_1 + f10_1);
+    NL_PS_LD(f2_0, f2_1, m + 0x20);
+    const double f12_0 = to_single(f11_0 + f11_1);
+    NL_PS_LD(f3_0, f3_1, m + 0x28);
+    NL_TS2(f4_0, f4_1, f2_0 * f0_0, f2_1 * f0_1);
+    NL_PS_ST1(f12_0, d + 4);
+    NL_TS2(f5_0, f5_1, f3_0 * f1_0 + f4_0, f3_1 * f1_1 + f4_1);
+    NL_PS_ST1(to_single(f5_0 + f5_1), d + 8);
+    c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_1;
+    return 1;
+}
+
+/* ps_vec_cross: PSVECCrossProduct(r3 a, r4 b, r5 out) */
+static inline int nl_ps_vec_cross(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t a = c->r[3], b = c->r[4], d = c->r[5];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(a, 12) || !nl_range_ok(b, 12) || !nl_range_ok(d, 12)) return 0;
+    double f0_0, f0_1, f1_0, f1_1, f2_0, f3_0, f4_0, f4_1, f5_0, f5_1, f7_0, f7_1, f8_0, f8_1;
+    NL_PS_LD(f1_0, f1_1, b);
+    f2_0 = nl_ldf(B, a + 8);
+    NL_PS_LD(f0_0, f0_1, a);
+    const double f6_0 = f1_1, f6_1 = f1_0;  /* ps_merge10 f6, f1, f1 */
+    f3_0 = nl_ldf(B, b + 8);
+    NL_TS2(f4_0, f4_1, f1_0 * f2_0, f1_1 * f2_0);
+    NL_TS2(f7_0, f7_1, f1_0 * f0_0, f1_1 * f0_0);
+    NL_TS2(f5_0, f5_1, f0_0 * f3_0 - f4_0, f0_1 * f3_0 - f4_1);
+    NL_TS2(f8_0, f8_1, f0_0 * f6_0 - f7_0, f0_1 * f6_1 - f7_1);
+    (void)f8_0;
+    NL_PS_ST1(f5_1, d);                  /* ps_merge11 f9, f5, f5; W=1 */
+    NL_PS_ST(-f5_0, -f8_1, d + 4);       /* ps_merge01 f10, f5, f8; ps_neg */
+    c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_0;
+    return 1;
+}
+
+/* ps_mtx_trans_apply: PSMTXTransApply(r3 src, r4 dst, f1 x, f2 y, f3 z): dst = src with (x, y, z) added to its
+ * last column. The floats are rounded to single first (frsp); f3's rounding stays in the function (not written back) */
+static inline int nl_ps_mtx_trans_apply(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t s = c->r[3], d = c->r[4];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(s, 48) || !nl_range_ok(d, 48)) return 0;
+    double f4_0, f4_1, f5_0, f5_1, f6_0, f6_1, f7_0, f7_1, f8_0, f8_1, f9_0, f9_1;
+    NL_PS_LD(f4_0, f4_1, s);
+    const double f1 = to_single(c->f[1]);
+    NL_PS_LD(f5_0, f5_1, s + 8);
+    const double f2 = to_single(c->f[2]);
+    NL_PS_LD(f7_0, f7_1, s + 0x18);
+    const double f3 = to_single(c->f[3]);
+    NL_PS_LD(f8_0, f8_1, s + 0x28);
+    NL_PS_ST(f4_0, f4_1, d);
+    f5_1 = to_single(f1 + f5_1);  /* ps_sum1 f5, f1, f5, f5 */
+    NL_PS_LD(f6_0, f6_1, s + 0x10);
+    NL_PS_ST(f5_0, f5_1, d + 8);
+    f7_1 = to_single(f2 + f7_1);
+    NL_PS_LD(f9_0, f9_1, s + 0x20);
+    NL_PS_ST(f6_0, f6_1, d + 0x10);
+    f8_1 = to_single(f3 + f8_1);
+    NL_PS_ST(f7_0, f7_1, d + 0x18);
+    NL_PS_ST(f9_0, f9_1, d + 0x20);
+    NL_PS_ST(f8_0, f8_1, d + 0x28);
+    c->f[1] = f1; c->p[1] = f1; c->f[2] = f2; c->p[2] = f2;
+    return 1;
+}
+
+/* ps_mtx_scale_apply: PSMTXScaleApply(r3 src, r4 dst, f1 x, f2 y, f3 z): rows scaled by x, y, z (frsp first) */
+static inline int nl_ps_mtx_scale_apply(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t s = c->r[3], d = c->r[4];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(s, 48) || !nl_range_ok(d, 48)) return 0;
+    double f2_0, f2_1, f4_0, f4_1, f5_0, f5_1, f6_0, f6_1, f7_0, f7_1, f8_0, f8_1;
+    const double f1 = to_single(c->f[1]);
+    NL_PS_LD(f4_0, f4_1, s);
+    const double y = to_single(c->f[2]);
+    NL_PS_LD(f5_0, f5_1, s + 8);
+    const double f3 = to_single(c->f[3]);
+    NL_TS2(f4_0, f4_1, f4_0 * f1, f4_1 * f1);
+    NL_PS_LD(f6_0, f6_1, s + 0x10);
+    NL_TS2(f5_0, f5_1, f5_0 * f1, f5_1 * f1);
+    NL_PS_LD(f7_0, f7_1, s + 0x18);
+    NL_TS2(f6_0, f6_1, f6_0 * y, f6_1 * y);
+    NL_PS_LD(f8_0, f8_1, s + 0x20);
+    NL_PS_ST(f4_0, f4_1, d);
+    NL_TS2(f7_0, f7_1, f7_0 * y, f7_1 * y);
+    NL_PS_LD(f2_0, f2_1, s + 0x28);
+    NL_PS_ST(f5_0, f5_1, d + 8);
+    NL_TS2(f8_0, f8_1, f8_0 * f3, f8_1 * f3);
+    NL_PS_ST(f6_0, f6_1, d + 0x10);
+    NL_TS2(f2_0, f2_1, f2_0 * f3, f2_1 * f3);
+    NL_PS_ST(f7_0, f7_1, d + 0x18);
+    NL_PS_ST(f8_0, f8_1, d + 0x20);
+    NL_PS_ST(f2_0, f2_1, d + 0x28);
+    c->f[1] = f1; c->p[1] = f1; c->f[2] = f2_0; c->p[2] = f2_1;
+    return 1;
+}
+
+/* ps_mtx_inverse: PSMTXInverse(r3 src, r4 dst) -> r3 1, or 0 when the determinant is 0 (dst untouched). The cofactors
+ * by ps_mul / ps_msub / ps_madd, 1 / det by fres and one Newton step, then 12 stores in the game's order. All loads
+ * come before the first store. */
+static inline int nl_ps_mtx_inverse(Cpu* c) {
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t s = c->r[3], d = c->r[4];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(s, 48) || !nl_range_ok(d, 48)) return 0;
+    double f0_0, f0_1, f1_0, f1_1, f2_0, f2_1, f3_0, f3_1, f4_0, f4_1, f5_0, f5_1, f6_0, f6_1, f7_0, f7_1;
+    double f8_0, f8_1, f9_0, f9_1, f10_0, f10_1, f11_0, f11_1, f12_0, f12_1, f13_0, f13_1;
+    NL_PS_LD1(f0_0, f0_1, s);
+    NL_PS_LD(f1_0, f1_1, s + 4);
+    NL_PS_LD1(f2_0, f2_1, s + 0x10);
+    f6_0 = f1_1; f6_1 = f0_0;
+    NL_PS_LD(f3_0, f3_1, s + 0x14);
+    NL_PS_LD1(f4_0, f4_1, s + 0x20);
+    f7_0 = f3_1; f7_1 = f2_0;
+    NL_PS_LD(f5_0, f5_1, s + 0x24);
+    NL_TS2(f11_0, f11_1, f3_0 * f6_0, f3_1 * f6_1);
+    f8_0 = f5_1; f8_1 = f4_0;
+    NL_TS2(f13_0, f13_1, f5_0 * f7_0, f5_1 * f7_1);
+    NL_TS2(f11_0, f11_1, f1_0 * f7_0 - f11_0, f1_1 * f7_1 - f11_1);
+    NL_TS2(f12_0, f12_1, f1_0 * f8_0, f1_1 * f8_1);
+    NL_TS2(f13_0, f13_1, f3_0 * f8_0 - f13_0, f3_1 * f8_1 - f13_1);
+    NL_TS2(f10_0, f10_1, f3_0 * f4_0, f3_1 * f4_1);
+    NL_TS2(f12_0, f12_1, f5_0 * f6_0 - f12_0, f5_1 * f6_1 - f12_1);
+    NL_TS2(f7_0, f7_1, f0_0 * f13_0, f0_1 * f13_1);
+    NL_TS2(f9_0, f9_1, f0_0 * f5_0, f0_1 * f5_1);
+    NL_TS2(f8_0, f8_1, f1_0 * f2_0, f1_1 * f2_1);
+    NL_TS2(f7_0, f7_1, f2_0 * f12_0 + f7_0, f2_1 * f12_1 + f7_1);
+    NL_TS2(f6_0, f6_1, f6_0 - f6_0, f6_1 - f6_1);
+    NL_TS2(f10_0, f10_1, f2_0 * f5_0 - f10_0, f2_1 * f5_1 - f10_1);
+    NL_TS2(f7_0, f7_1, f4_0 * f11_0 + f7_0, f4_1 * f11_1 + f7_1);
+    NL_TS2(f9_0, f9_1, f1_0 * f4_0 - f9_0, f1_1 * f4_1 - f9_1);
+    NL_TS2(f8_0, f8_1, f0_0 * f3_0 - f8_0, f0_1 * f3_1 - f8_1);
+    if (f7_0 == f6_0) {  /* ps_cmpo0: a zero determinant */
+        c->r[3] = 0;
+        c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_1;
+        return 1;
+    }
+    f0_0 = f0_1 = to_single(ppc_fres(f7_0));
+    NL_TS2(f6_0, f6_1, f0_0 + f0_0, f0_1 + f0_1);
+    NL_TS2(f5_0, f5_1, f7_0 * f0_0, f7_1 * f0_1);
+    NL_TS2(f0_0, f0_1, -(f0_0 * f5_0 - f6_0), -(f0_1 * f5_1 - f6_1));
+    f1_0 = f1_1 = nl_ldf(B, s + 0xC);
+    NL_TS2(f13_0, f13_1, f13_0 * f0_0, f13_1 * f0_0);
+    f2_0 = f2_1 = nl_ldf(B, s + 0x1C);
+    NL_TS2(f12_0, f12_1, f12_0 * f0_0, f12_1 * f0_0);
+    f3_0 = f3_1 = nl_ldf(B, s + 0x2C);
+    NL_TS2(f11_0, f11_1, f11_0 * f0_0, f11_1 * f0_0);
+    f5_0 = f13_0; f5_1 = f12_0;
+    f4_0 = f13_1; f4_1 = f12_1;
+    NL_TS2(f6_0, f6_1, f13_0 * f1_0, f13_1 * f1_1);
+    NL_PS_ST(f5_0, f5_1, d);
+    NL_PS_ST(f4_0, f4_1, d + 0x10);
+    NL_TS2(f10_0, f10_1, f10_0 * f0_0, f10_1 * f0_0);
+    NL_TS2(f9_0, f9_1, f9_0 * f0_0, f9_1 * f0_0);
+    NL_TS2(f6_0, f6_1, f12_0 * f2_0 + f6_0, f12_1 * f2_1 + f6_1);
+    NL_PS_ST1(f10_0, d + 0x20);
+    NL_TS2(f8_0, f8_1, f8_0 * f0_0, f8_1 * f0_0);
+    NL_TS2(f6_0, f6_1, -(f11_0 * f3_0 + f6_0), -(f11_1 * f3_1 + f6_1));
+    NL_PS_ST1(f9_0, d + 0x24);
+    NL_TS2(f7_0, f7_1, f10_0 * f1_0, f10_1 * f1_1);
+    f5_0 = f11_0; f5_1 = f6_0;
+    NL_PS_ST1(f8_0, d + 0x28);
+    NL_TS2(f7_0, f7_1, f9_0 * f2_0 + f7_0, f9_1 * f2_1 + f7_1);
+    f4_0 = f11_1; f4_1 = f6_1;
+    NL_PS_ST(f5_0, f5_1, d + 8);
+    NL_TS2(f7_0, f7_1, -(f8_0 * f3_0 + f7_0), -(f8_1 * f3_1 + f7_1));
+    NL_PS_ST(f4_0, f4_1, d + 0x18);
+    NL_PS_ST1(f7_0, d + 0x2C);
+    c->r[3] = 1;
+    c->f[1] = f1_0; c->p[1] = f1_1; c->f[2] = f2_0; c->p[2] = f2_1;
+    return 1;
+}
+#undef NL_PS_LD
+#undef NL_PS_LD1
+#undef NL_PS_ST
+#undef NL_PS_ST1
+#undef NL_SDA
+#undef NL_TS2
+
 /* ======== RVL SDK GX: the register packers ========
  * The library keeps the graphics chip's registers in one state block (its address in small data: `k`, the r2
  * displacement the game's code reads it through) and sends each through the write-gather pipe. A body makes the same

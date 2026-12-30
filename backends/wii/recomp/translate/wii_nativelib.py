@@ -57,7 +57,7 @@ MIN_WORDS = 12
 
 class Row:
     def __init__(self, name, words, crc, body=None, calls=None, cold=(), helper="", note="", params=None, variants=(),
-                 exact=True, span=None, batch=None):
+                 exact=True, span=None, batch=None, shape_enough=False):
         self.name, self.words, self.crc, self.body = name, words, crc, body
         self.calls = calls or {}
         self.cold = tuple(cold)  # calls made only where the body hands back to the game's code: any target will do
@@ -67,6 +67,9 @@ class Row:
         self.span = span  # (words, crc) of the whole code the body stands for, when SWHD cuts it into several functions
         self.batch = batch  # None: on with `nativelib on`; else only with the batch's word
         self.exact = exact  # False: not bit-exact against the translation: off unless named on (none so far)
+        # True: under MIN_WORDS, yet its shape alone is enough: every word is kept but the small-data displacements
+        # (params), so the exact words (which hold them, and differ by game) are not asked for
+        self.shape_enough = shape_enough
 
     def shapes(self):
         return ((self.words, self.crc),) + self.variants
@@ -201,6 +204,31 @@ ROWS += [
     _plain("mem1", "c_strlen", 7, 0xDC373D17, note="MSL strlen"),  # short: tied to its exact words, which hold no address
     _plain("mem1", "axfx_delay_kernel", 158, 0x1E7CAF34, note="RVL SDK AXFX delay kernel (AX callback, 96 x 3)"),
 ]
+def _ps(name, words, crc, note, args="", params=None, batch="sdk1", **kw):
+    """a batch sdk1 / sdk2 row: body nl_<name>(c, ...params in order)"""
+    return Row(name, words, crc, batch=batch, params=params, note=note, body="""\
+    if (__builtin_expect(!nl_%s(c%s), 0)) { NL_FALLBACK(%%(id)s); %%(game)s(c); return; }
+""" % (name, args), **kw)
+
+
+# RVL SDK MTX / VEC, paired singles (hand-written assembly in the SDK, the same words in every build that has them, but
+# for the small-data displacements of their constants). runtime/swhd/wii_nativelib.h "batch sdk1" (sdk2 too).
+ROWS += [
+    # -- batch sdk1
+    _ps("ps_mtx_identity", 11, 0xF62B9E47, "RVL SDK PSMTXIdentity", ", %(k_zero)s, %(k_one)s",
+        {"k_zero": ("sda", 0), "k_one": ("sda", 1)}, shape_enough=True),
+    _ps("ps_vec_mag", 17, 0x950ED5D7, "RVL SDK PSVECMag", ", %(k_half)s, %(k_three)s",
+        {"k_half": ("sda", 1), "k_three": ("sda", 10)}),
+    _ps("ps_vec_normalize", 17, 0xD09D3253, "RVL SDK PSVECNormalize", ", %(k_half)s, %(k_three)s",
+        {"k_half": ("sda", 3), "k_three": ("sda", 4)}),
+    _ps("ps_mtx_mult_vec", 21, 0x9F064529, "RVL SDK PSMTXMultVec"),
+    _ps("ps_vec_cross", 15, 0x132557E6, "RVL SDK PSVECCrossProduct"),
+    _ps("ps_mtx_inverse", 62, 0xE7B1D09F, "RVL SDK PSMTXInverse"),
+    # -- batch sdk2: the two with few callers
+    _ps("ps_mtx_trans_apply", 19, 0x26F441E5, "RVL SDK PSMTXTransApply", batch="sdk2"),
+    _ps("ps_mtx_scale_apply", 22, 0x85A3B091, "RVL SDK PSMTXScaleApply", batch="sdk2"),
+]
+
 # Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
 # too short for a shape.
 
@@ -432,7 +460,7 @@ def has_shape(row, words, start):
         return row.exact is None or raw_crc(words) == row.exact
     if row.span and row.words < MIN_WORDS:  # the span is the long shape
         return True
-    if row.words < MIN_WORDS or row.name in EXACT_WORDS:
+    if (row.words < MIN_WORDS and not row.shape_enough) or row.name in EXACT_WORDS:
         return raw_crc(words) in EXACT_WORDS.get(row.name, ())
     return True
 

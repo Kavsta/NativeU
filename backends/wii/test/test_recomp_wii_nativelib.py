@@ -446,6 +446,78 @@ class MemoryRows(unittest.TestCase):
             self.assertIsNone(self.place(self.words[r.name]), r.name)
 
 
+class SdkRows(unittest.TestCase):
+    """batches sdk1 / sdk2 (PSMTX / PSVEC) as defined, their shapes swapped for made-up code of the same length: lfs
+    from small data at the params' words, made-up words elsewhere"""
+    AT = 0x80030000
+
+    def setUp(self):
+        self.rows = [r for r in nl.ROWS if r.batch in ("sdk1", "sdk2")]
+        self.saved = [(r, r.crc) for r in self.rows]
+        self.words = {}
+        for k, r in enumerate(self.rows):
+            w = [0x10000000 | (k << 16) | i for i in range(r.words - 1)] + [BLR]  # paired-single forms (opcode 4)
+            for i, (name, p) in enumerate(sorted(r.params.items())):
+                w[p[1]] = lfs(1 + i, 2, -0x1E00 - 4 * i)
+            self.words[r.name] = w
+            r.crc = nl.shape(w, self.AT)[1]
+        nl.configure(frozenset({"sdk1", "sdk2"}), {})
+
+    def tearDown(self):
+        for r, crc in self.saved:
+            r.crc = crc
+        nl.configure(False, {})
+
+    def test_rows_and_batches(self):
+        self.assertEqual([r.name for r in self.rows],
+                         ["ps_mtx_identity", "ps_vec_mag", "ps_vec_normalize", "ps_mtx_mult_vec", "ps_vec_cross",
+                          "ps_mtx_inverse", "ps_mtx_trans_apply", "ps_mtx_scale_apply"])
+        self.assertEqual({r.batch for r in self.rows[:6]}, {"sdk1"})
+        self.assertEqual({r.batch for r in self.rows[6:]}, {"sdk2"})
+        self.assertTrue(all(r.exact for r in self.rows))
+
+    def test_each_row_is_placed_with_its_constants(self):
+        for r in self.rows:
+            new = nl.transform(text_of(self.AT, self.words[r.name]))
+            self.assertIsNotNone(new, r.name)
+            call = re.search(r"if \(__builtin_expect\(!nl_%s\(c([^)]*)\), 0\)\) \{ NL_FALLBACK\(%d\); s_%08X_game\(c\); return; \}"
+                             % (r.name, nl.ROW_ID[r.name], self.AT), new)
+            self.assertIsNotNone(call, r.name)
+            want = {p[1]: -0x1E00 - 4 * i for i, (_, p) in enumerate(sorted(r.params.items()))}  # word -> displacement
+            order = re.findall(r"%\((\w+)\)s", r.body.split("!nl_", 1)[1].split("), 0)", 1)[0])
+            self.assertEqual(call.group(1), "".join(", %d" % want[r.params[n][1]] for n in order), r.name)
+
+    def test_the_short_identity_needs_no_exact_words_but_its_shape(self):
+        r = nl.BY_NAME["ps_mtx_identity"]
+        self.assertLess(r.words, nl.MIN_WORDS)
+        self.assertNotIn(r.name, nl.EXACT_WORDS)
+        w = self.words[r.name]
+        other = list(w)
+        other[0] = (w[0] & 0xFFFF0000) | (-0x10 & 0xFFFF)  # another game's small-data layout: same shape
+        self.assertIsNotNone(nl.transform(text_of(self.AT, other)))
+        for k in range(len(w)):
+            if k in (0, 1):
+                continue
+            self.assertIsNone(nl.transform(text_of(self.AT, w[:k] + [w[k] ^ 0x20] + w[k + 1:])), k)  # a register changed
+        self.assertIsNone(nl.transform(text_of(self.AT, w[:-1])))
+
+    def test_near_misses_stay(self):
+        for r in self.rows:
+            w = self.words[r.name]
+            for k in (len(w) // 2, len(w) - 2):
+                if any(p[1] == k for p in r.params.values()):
+                    continue
+                self.assertIsNone(nl.transform(text_of(self.AT, w[:k] + [w[k] ^ 1] + w[k + 1:])), "%s word %d" % (r.name, k))
+
+    def test_off_with_the_batches_off(self):
+        nl.configure(frozenset({"sdk1"}), {})
+        for r in self.rows:
+            got = nl.transform(text_of(self.AT, self.words[r.name]))
+            self.assertEqual(got is not None, r.batch == "sdk1", r.name)
+        nl.configure(frozenset({"sdk1", "sdk2"}), {"WII_RECOMP_NATIVELIB_OFF": "ps_vec_mag"})
+        self.assertIsNone(nl.transform(text_of(self.AT, self.words["ps_vec_mag"])))
+
+
 class PipeCapture(unittest.TestCase):
     """the check tool on a made-up function that packs a register and sends it: r3 into the state's word 0x10"""
     AT = 0x80010000
@@ -625,7 +697,15 @@ class Runtime(unittest.TestCase):
                          ("if (i >= left) return -1;", ""),
                          ("n > 32 ? 16 : 0;  /* 33", "0;  /* 33"),
                          ("fresh * x[k]", "old * x[k]"),
-                         ("wii_pipe_put8(8); wii_pipe_put8(reg);", "wii_pipe_put8(reg); wii_pipe_put8(8);")]:
+                         ("wii_pipe_put8(8); wii_pipe_put8(reg);", "wii_pipe_put8(reg); wii_pipe_put8(8);"),
+                         ("const double f2_0 = o, f2_1 = z;  /* ps_merge10", "const double f2_0 = z, f2_1 = o;  /* ps_merge10"),
+                         ("!nl_range_ok(m, 48) || !nl_range_ok(NL_SDA(k_zero), 4)", "!nl_range_ok(NL_SDA(k_zero), 4)"),
+                         ("NL_PS_ST1(f3_0, d + 8);", "NL_PS_ST(f3_0, f3_1, d + 8);"),
+                         ("NL_PS_ST(-f5_0, -f8_1, d + 4);", "NL_PS_ST(f5_0, -f8_1, d + 4);"),
+                         ("f8_1 = to_single(f3 + f8_1);", "f8_1 = to_single(f2 + f8_1);"),
+                         ("NL_TS2(f2_0, f2_1, f2_0 * f3, f2_1 * f3);", "NL_TS2(f2_0, f2_1, f2_0 * y, f2_1 * y);"),
+                         ("    if (f7_0 == f6_0) {  /* ps_cmpo0", "    if (0) {  /* ps_cmpo0"),
+                         ("c->r[3] = 1;\n    c->f[1] = f1_0;", "c->r[3] = 0;\n    c->f[1] = f1_0;")]:
             self.assertIn(old, text)
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "swhd").mkdir()

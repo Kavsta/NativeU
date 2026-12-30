@@ -62,3 +62,17 @@ batch mem1 off
 806949C4 c_strncmp
 8068CA10 c_strlen
 80683A10 axfx_delay_kernel
+
+# sdk1: the RVL SDK MTX / VEC library (paired singles) beyond concat / copy, the ones with many callers
+batch sdk1 off
+8066E8A0 ps_mtx_identity
+8066F7D0 ps_vec_mag
+8066F780 ps_vec_normalize
+8066F460 ps_mtx_mult_vec
+8066F840 ps_vec_cross
+8066EB70 ps_mtx_inverse
+
+# sdk2: PSMTX ...Apply (few callers)
+batch sdk2 off
+8066EF10 ps_mtx_trans_apply
+8066EF90 ps_mtx_scale_apply
