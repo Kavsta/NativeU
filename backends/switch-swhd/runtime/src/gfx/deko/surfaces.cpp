@@ -2239,15 +2239,25 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
         // (swhd-base yoshihub) YEXP_CPU_COPY_TILES=1: thin tiled on both sides, the same element order: a micro tile
         // per memcpy (gfx/surface_tile_copy.h; ~1/64 of the address computations). The two levels must not overlap
         // (the element-by-element path below stages the source first; this one does not).
+        // Logged once per (source, destination) pair and as a per-second sum, so a HW log shows the path is taken.
         const auto tileStart = std::chrono::steady_clock::now();
         const uint64_t tiles = gfx::tilecopy::copy((uint8_t*)mem::ptr(dbase), td, (const uint8_t*)mem::ptr(sbase), ts,
                                                    bw, bh, sf.bytesPerBlock);
-        static int loggedTiles = 0;
-        if (loggedTiles++ < 24)
-            LOG("[dk] CPU copy by micro tile %08X -> %08X: %ux%u, format %X -> %X, tile %u -> %u, %llu whole tiles: %.2f ms "
-                "(YEXP_CPU_COPY_TILES)", sbase, dbase, cw, ch, uint32_t(s->format.value()), uint32_t(d->format.value()),
-                uint32_t(stm), uint32_t(dtm), (unsigned long long)tiles,
-                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tileStart).count());
+        const auto tileEnd = std::chrono::steady_clock::now();
+        const double tileMs = std::chrono::duration<double, std::milli>(tileEnd - tileStart).count();
+        static gfx::tilecopy::Log tileLog;
+        if (tileLog.first(sbase, dbase))
+            LOG("[dk] CPU copy by micro tile %08X -> %08X (first for this pair): %ux%u, format %X -> %X, tile %u -> %u, "
+                "aa %u/%u, %llu whole tiles: %.2f ms (YEXP_CPU_COPY_TILES)", sbase, dbase, cw, ch,
+                uint32_t(s->format.value()), uint32_t(d->format.value()), uint32_t(stm), uint32_t(dtm), uint32_t(s->aa),
+                uint32_t(d->aa), (unsigned long long)tiles, tileMs);
+        if (tileLog.add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(tileEnd.time_since_epoch()).count()),
+                        tiles, tileMs)) {
+            LOG("[dk] CPU copy by micro tile: %llu copies, %llu whole tiles, %.2f ms (max %.2f ms) in the last second%s",
+                (unsigned long long)tileLog.copies, (unsigned long long)tileLog.tiles, tileLog.ms, tileLog.maxMs,
+                tileLog.full ? "; pair list full" : "");
+            tileLog.reset();
+        }
     } else {
     const auto slowStart = std::chrono::steady_clock::now();
     std::vector<uint8_t> rows(size_t(bw) * bh * sf.bytesPerBlock);

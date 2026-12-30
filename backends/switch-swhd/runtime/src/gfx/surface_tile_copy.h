@@ -13,6 +13,13 @@
 // memcpy from the source's run to the destination's run, whatever the two tile modes, pitches and swizzles. Elements
 // in partial micro tiles at the right and bottom edges are copied one by one, as before.
 //
+// Multisampled sides (GX2Surface aa 1-3) are copied the same way, because the element path does not look at the
+// samples either: copy_surface takes the level's layout from GX2CalculateSurfaceInfo with the surface's aa (pitch,
+// height and size for N samples) but addresses it as one sample (the micro-tiled function has no sample argument; the
+// macro-tiled setup gets numSamples 1), so it reads and writes sample 0's place of that layout. The micro-tile run
+// follows from the same addressing, so both paths touch the same bytes (Yoshi's hub source is 2x AA, aa 1/0; HW
+// 12-30). tools/swhdbase/test_tile_copy.sh checks aa 0-3 on both sides against the element path.
+//
 // YEXP_CPU_COPY_TILES=1 turns it on (default off until a HW A/B; any other value is off). Tests:
 // tools/swhdbase/test_tile_copy.sh (synthetic surfaces, against the element-by-element copy), mutants
 // tools/swhdbase/mutate_tile_copy.py.
@@ -59,11 +66,55 @@ inline bool thin_tiled(Latte::E_HWTILEMODE tm) {
     }
 }
 
-// the micro-tile path applies to this pair (bytesPerElement: of one element; compressed formats are excluded by size)
+// the micro-tile path applies to this pair (bytesPerElement: of one element; compressed formats are excluded by size;
+// aa 0-3, the GX2 modes 1x-8x, see above)
 inline bool eligible(uint32_t bytesPerElement, const Side& s, const Side& d) {
     const bool size = bytesPerElement == 1 || bytesPerElement == 2 || bytesPerElement == 4;
-    return size && s.depth == d.depth && s.aa == 0 && d.aa == 0 && thin_tiled(s.tm) && thin_tiled(d.tm);
+    return size && s.depth == d.depth && s.aa <= 3 && d.aa <= 3 && thin_tiled(s.tm) && thin_tiled(d.tm);
 }
+
+// the log of copies by micro tile: a line once per (source, destination) level pair, and a per-second sum
+struct Log {
+    static constexpr uint32_t kPairs = 256;
+    uint64_t pairs[kPairs] = {};
+    uint32_t numPairs = 0;
+    bool full = false;  // kPairs remembered: later new pairs are not logged
+    // true the first time this pair is seen (while fewer than kPairs are remembered)
+    bool first(uint32_t src, uint32_t dst) {
+        const uint64_t key = (uint64_t(src) << 32) | dst;
+        for (uint32_t i = 0; i < numPairs; i++)
+            if (pairs[i] == key) return false;
+        if (numPairs == kPairs) {
+            full = true;
+            return false;
+        }
+        pairs[numPairs++] = key;
+        return true;
+    }
+    // the second's sums
+    uint64_t copies = 0, tiles = 0;
+    double ms = 0, maxMs = 0;
+    uint64_t windowStartNs = 0;
+    bool windowOpen = false;
+    // one copy at nowNs (a steady clock); true when a second has passed since the window's first copy: the caller
+    // logs copies/tiles/ms/maxMs, then calls reset()
+    bool add(uint64_t nowNs, uint64_t copyTiles, double copyMs) {
+        if (!windowOpen) {
+            windowOpen = true;
+            windowStartNs = nowNs;
+        }
+        copies++;
+        tiles += copyTiles;
+        ms += copyMs;
+        if (copyMs > maxMs) maxMs = copyMs;
+        return nowNs - windowStartNs >= 1000000000ull;
+    }
+    void reset() {
+        copies = tiles = 0;
+        ms = maxMs = 0;
+        windowOpen = false;
+    }
+};
 
 // copies w x h elements at (0, 0) of src's slice to (0, 0) of dst's slice (level base pointers); eligible() first, and
 // the two levels must not overlap. Returns the micro tiles copied whole.
