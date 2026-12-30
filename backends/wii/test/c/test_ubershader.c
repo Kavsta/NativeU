@@ -359,6 +359,13 @@ static void test_flow(int fallback) {
   gx_shader_use(&wide, &vertex);
   CHECK(!is_uber_stage(linked_fragment[used - 1]) && gx_shader_uber_keys == 5);
   CHECK(fallback ? stage_ok(linked_fragment[used - 1]) && gx_shader_fallbacks == 1 : !stage_ok(linked_fragment[used - 1]));
+  // A vertex key the block has no room for (made up): not the ubershader, the stand-ins as before (last: it
+  // asks for stand-in texts this made-up pack lacks, which it then keeps as missing).
+  VertexKey too_wide = vertex_missing;
+  too_wide.coordinate[7].source = 16;
+  unsigned keys_before = gx_shader_uber_keys;
+  gx_shader_use(&missing, &too_wide);
+  CHECK(!is_uber_stage(linked_fragment[used - 1]) && !is_uber_stage(linked_vertex[used - 1]) && gx_shader_uber_keys == keys_before);
 }
 
 // The ubershader's own texts missing from the pack: the stand-ins, and each uber text asked for once.

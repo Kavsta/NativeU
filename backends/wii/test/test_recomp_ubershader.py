@@ -216,7 +216,11 @@ class Ubershader(unittest.TestCase):
 
     def test_mutants_are_caught(self):
         survivors, skipped = [], []
+        only = {int(n) for n in os.environ.get("UBER_MUTANTS", "").split(",") if n}  # A few by number, when looking at one.
         for number, (name, written, mutant, gpu_only) in enumerate(MUTANTS):
+            if only and number not in only:
+                skipped.append(number)
+                continue
             if gpu_only and not HAS_METAL:
                 skipped.append(number)
                 continue
@@ -234,7 +238,7 @@ class Ubershader(unittest.TestCase):
                 if passed and HAS_METAL:
                     metal, _ = build_metal(folder, copy)
                     if metal is not None:
-                        passed, _ = run_metal(metal, 80, 40, 5)
+                        passed, _ = run_metal(metal, 200, 80, 5)
                 if passed:
                     survivors.append((number, name, written))
         print(f"mutants: {len(MUTANTS) - len(skipped) - len(survivors)} caught of {len(MUTANTS) - len(skipped)} run, {len(skipped)} skipped (no GPU)")

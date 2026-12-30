@@ -5,7 +5,7 @@
 //             levels and samplers; the color out, discards included (they leave the clear color).
 //   vertex:   a triangle over the square; the same vertices, matrices, lights; the coordinates and colors
 //             the key's fragment side reads, written to float targets by a small fragment shader.
-//   test_uber_metal fragment|vertex <keys> <seed>   prints "ok" and the worst difference, or each key that differs.
+//   test_uber_metal fragment|vertex|bench <keys> <seed>   prints "ok" and the worst difference, or each key that differs.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <math.h>
@@ -182,7 +182,7 @@ static void random_values(TevValues *v) {
   v->alpha_settings[3] = random_float(0.2f, 0.6f);
   for (int i = 0; i < TEV_INDIRECT_MATRICES; i++) {
     // Few bits each, so the products are exact and a shader's own order of adding can't move a sample a texel.
-    for (int c = 0; c < 3; c++) v->indirect_row_s[i][c] = (float)(uber_pick(25) - 12) / 256, v->indirect_row_t[i][c] = (float)(uber_pick(25) - 12) / 256;
+    for (int c = 0; c < 3; c++) v->indirect_row_s[i][c] = (float)(uber_pick(65) - 32) / 16, v->indirect_row_t[i][c] = (float)(uber_pick(65) - 32) / 16;
     v->indirect_row_s[i][3] = (float)(1 + uber_pick(64)) / 64;
   }
   for (int m = 0; m < MAX_TEXTURE_MAPS; m++) {
@@ -244,6 +244,47 @@ static void exposing(char *text) {
 }
 
 static int halfway_keys;
+
+static void plain_ends(TevKey *key) {
+  key->bump_alpha = 0, key->projected = 0, key->diagonal_maps = 0, key->biased_maps = 0;
+  key->alpha_test = 0, key->fog_type = 0, key->logic_help = 0, key->constant_alpha = 0, key->wrap_output = 0;
+  key->depth_mode = 0, key->early_depth = 0;
+}
+static void shown(TevStage *s) {
+  s->texture_on = s->reads_texture = 1, s->map = (uint8_t)uber_pick(8), s->coordinate = (uint8_t)uber_pick(8), s->texture_swap = 0xe4;
+  s->color_in[0] = s->color_in[1] = s->color_in[2] = 15, s->color_in[3] = 8;  // Zero, zero, zero, the texture.
+  s->alpha_in[0] = s->alpha_in[1] = s->alpha_in[2] = 7, s->alpha_in[3] = 4;
+  s->color_clamp = s->alpha_clamp = 1;
+}
+// One key in eight: a texture sampled and shown, with its map's level bias and diagonal slopes at random.
+static void forced_plain(TevKey *key) {
+  key->no_coordinates = 0, key->stages = 1;
+  memset(&key->stage[0], 0, sizeof key->stage[0]);
+  plain_ends(key);
+  shown(&key->stage[0]);
+  key->biased_maps = (uint8_t)uber_rnd(), key->diagonal_maps = (uint8_t)uber_rnd(), key->projected = (uint8_t)uber_rnd();
+}
+// One key in eight: an indirect stage whose offset is read from a map and moved by a matrix (the
+// path random keys reach rarely), sampled at the offset and shown, so a wrong bias or scale there shows.
+static void forced_indirect(TevKey *key) {
+  key->no_coordinates = 0, key->stages = 2;
+  // First an offset of its own (not sampled, into the last register), which the second adds to or not.
+  TevStage *first = &key->stage[0];
+  memset(first, 0, sizeof *first);
+  first->indirect = 1, first->coordinate = (uint8_t)uber_pick(8), first->wrap_s = (uint8_t)uber_pick(6), first->wrap_t = (uint8_t)uber_pick(6);
+  first->color_in[0] = first->color_in[1] = first->color_in[2] = first->color_in[3] = 15;
+  first->alpha_in[0] = first->alpha_in[1] = first->alpha_in[2] = first->alpha_in[3] = 7;
+  first->color_target = first->alpha_target = 3;
+  TevStage *s = &key->stage[1];
+  memset(s, 0, sizeof *s);
+  s->add_previous = (uint8_t)uber_pick(2);
+  shown(s);
+  s->indirect = s->indirect_used = s->indirect_read = 1, s->indirect_fetch = (uint8_t)uber_pick(4);
+  s->indirect_format = (uint8_t)(uber_pick(2) ? 0 : uber_pick(4)), s->indirect_matrix = (uint8_t)(1 + uber_pick(3));
+  s->indirect_kind = (uint8_t)(uber_pick(2) ? 0 : 1 + uber_pick(2)), s->indirect_bias = (uint8_t)(1 + uber_pick(7));
+  s->wrap_s = (uint8_t)uber_pick(6), s->wrap_t = (uint8_t)uber_pick(6);
+  plain_ends(key);
+}
 static int fragment_test(int keys) {
   static char own[TEXT], uber[TEXT], feed_own[TEXT], feed_uber[TEXT];
   enum { VALUES = 2 * SIZE * SIZE * 4 + SIZE * SIZE };  // out_color, blend_alpha, depth.
@@ -253,6 +294,8 @@ static int fragment_test(int keys) {
   for (int n = 0; n < keys; n++) {
     TevKey key;
     uber_random_tev(&key, 1);
+    if (n % 8 == 3) forced_indirect(&key);
+    if (n % 8 == 7) forced_plain(&key);
     int variant = gx_uber_fragment_variant(&key);
     if (variant < 0) { fprintf(stderr, "key %d: no variant\n", n); return 1; }
     variants_seen[variant]++;
@@ -394,6 +437,11 @@ static int vertex_test(int keys) {
     // Values: the position's matrix is the identity at a random place, so the triangle covers the square.
     static float rows[66][4], post[66][4], normal_rows[66][4];
     for (int r = 0; r < 66; r++) for (int c = 0; c < 4; c++) rows[r][c] = random_float(-1, 1), post[r][c] = random_float(-1, 1), normal_rows[r][c] = random_float(-1, 1);
+    // Some matrices' third rows 0: coordinates whose third value is 0 (the rule for those, K_THIRD_VARIES).
+    for (int r = 0; r + 2 < 66; r += 3) {
+      if (!uber_pick(4)) memset(rows[r + 2], 0, sizeof rows[r + 2]);
+      if (!uber_pick(4)) memset(post[r + 2], 0, sizeof post[r + 2]);
+    }
     int at = 3 * uber_pick(20);
     for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) rows[at + r][c] = r == c ? 1.0f : 0.0f;
     DrawBlock values;
@@ -463,7 +511,99 @@ static int vertex_test(int keys) {
     }
   }
   printf("vertex: %d keys, %d differ; %ld values compared (%ld drawn, %ld of them not 0), worst %.3g\n", keys, bad_keys, compared, covered, live, worst);
-  return bad_keys != 0 || live < compared / 8;  // Nothing drawn would compare equal too.
+  return bad_keys != 0 || live < compared / 20;  // Nothing drawn would compare equal too.
+}
+
+// bench: what the fragment ubershader costs against each key's own, on this GPU: a 1024 by 1024 square drawn
+// 32 times by each, the fastest of 3 tries. Relative numbers only (another GPU, another compiler than a console's).
+static double timed(id<MTLRenderPipelineState> pipeline, const void *const *blocks, const size_t *block_bytes, id<MTLTexture> __strong *colors) {
+  double best = 1e9;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    for (int t = 0; t < 2; t++) {
+      pass.colorAttachments[t].texture = colors[t], pass.colorAttachments[t].loadAction = MTLLoadActionDontCare;
+      pass.colorAttachments[t].storeAction = MTLStoreActionStore;
+    }
+    id<MTLCommandBuffer> commands = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    [encoder setRenderPipelineState:pipeline];
+    for (int b = 0; b < GX_CONSTANT_BLOCKS; b++) {
+      if (!blocks[b]) continue;
+      [encoder setVertexBytes:blocks[b] length:block_bytes[b] atIndex:GX_METAL_FIRST_BLOCK + b];
+      [encoder setFragmentBytes:blocks[b] length:block_bytes[b] atIndex:GX_METAL_FIRST_BLOCK + b];
+    }
+    for (int m = 0; m < MAX_TEXTURE_MAPS; m++) [encoder setFragmentTexture:maps[m] atIndex:m], [encoder setFragmentSamplerState:samplers[m] atIndex:m];
+    for (int i = 0; i < 32; i++) [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [encoder endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    best = fmin(best, (commands.GPUEndTime - commands.GPUStartTime) * 1000 / 32);
+  }
+  return best;
+}
+
+static int compare_doubles(const void *a, const void *b) { double x = *(const double *)a, y = *(const double *)b; return (x > y) - (x < y); }
+
+static int bench(int keys) {
+  static char own[TEXT], uber[TEXT], feed_own[TEXT], feed_uber[TEXT];
+  id<MTLTexture> colors[2];
+  for (int t = 0; t < 2; t++) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1024 height:1024 mipmapped:NO];
+    d.usage = MTLTextureUsageRenderTarget, d.storageMode = MTLStorageModePrivate;
+    colors[t] = [device newTextureWithDescriptor:d];
+  }
+  double *ratios = malloc(keys * sizeof *ratios), own_total = 0, uber_total = 0;
+  for (int n = 0; n < keys; n++) {
+    TevKey key;
+    uber_random_tev(&key, 0);
+    key.early_depth = 0;  // No depth target here.
+    int variant = gx_uber_fragment_variant(&key);
+    ShaderText text = {own, 0, sizeof own}, u = {uber, 0, sizeof uber};
+    gx_tev_write_shader(&key, 0, &text), exposing(own);
+    gx_uber_write_fragment(variant, &u), exposing(uber);
+    float uv[4][MAX_TEXTURE_MAPS][3], color[4][2][4], depth[4] = {0.5f, 0.5f, 0.5f, 0.5f};
+    for (int v = 0; v < 4; v++) {
+      for (int c = 0; c < MAX_TEXTURE_MAPS; c++) uv[v][c][0] = random_float(-2, 2), uv[v][c][1] = random_float(-2, 2), uv[v][c][2] = random_float(0.5f, 2);
+      for (int c = 0; c < 2; c++) for (int i = 0; i < 4; i++) color[v][c][i] = random_float(0, 1);
+    }
+    feeding(own, uv, color, depth, feed_own, sizeof feed_own);
+    feeding(uber, uv, color, depth, feed_uber, sizeof feed_uber);
+    TevValues values;
+    random_values(&values);
+    GxUberBlock block;
+    VertexKey none;
+    memset(&none, 0, sizeof none);
+    gx_uber_pack(&key, &none, &block);
+    const void *blocks[GX_CONSTANT_BLOCKS] = {0};
+    size_t bytes[GX_CONSTANT_BLOCKS] = {0};
+    blocks[CONSTANTS_PIXEL] = &values, bytes[CONSTANTS_PIXEL] = sizeof values;
+    blocks[CONSTANTS_UBER] = &block, bytes[CONSTANTS_UBER] = sizeof block;
+    double ms[2];
+    @autoreleasepool {
+      for (int which = 0; which < 2; which++) {
+        MTLRenderPipelineDescriptor *p = [MTLRenderPipelineDescriptor new];
+        p.vertexFunction = function_of(GX_STAGE_VERTEX, which ? feed_uber : feed_own);
+        p.fragmentFunction = function_of(GX_STAGE_FRAGMENT, which ? uber : own);
+        for (int t = 0; t < 2; t++) {
+          // Blended, so every one of the 32 is shaded: a tiled GPU leaves out what an opaque draw covers.
+          p.colorAttachments[t].pixelFormat = MTLPixelFormatRGBA16Float, p.colorAttachments[t].blendingEnabled = YES;
+          p.colorAttachments[t].sourceRGBBlendFactor = p.colorAttachments[t].destinationRGBBlendFactor = MTLBlendFactorOne;
+          p.colorAttachments[t].sourceAlphaBlendFactor = p.colorAttachments[t].destinationAlphaBlendFactor = MTLBlendFactorOne;
+        }
+        NSError *failed = nil;
+        id<MTLRenderPipelineState> pipeline = [device newRenderPipelineStateWithDescriptor:p error:&failed];
+        if (!pipeline) { fprintf(stderr, "pipeline: %s\n", failed.localizedDescription.UTF8String); return 1; }
+        ms[which] = timed(pipeline, blocks, bytes, colors);
+      }
+    }
+    ratios[n] = ms[1] / ms[0], own_total += ms[0], uber_total += ms[1];
+    printf("key %d (%d stages): own %.3f uber %.3f ms per 1M pixels, x%.2f\n", n, key.stages, ms[0], ms[1], ratios[n]);
+  }
+  qsort(ratios, keys, sizeof *ratios, compare_doubles);
+  printf("bench: %d keys; per 1M pixels own %.3f uber %.3f ms (mean); uber/own median x%.2f, p10 x%.2f, p90 x%.2f\n", keys, own_total / keys,
+         uber_total / keys, ratios[keys / 2], ratios[keys / 10], ratios[keys * 9 / 10]);
+  free(ratios);
+  return 0;
 }
 
 int main(int argc, char **argv) {
@@ -475,7 +615,8 @@ int main(int argc, char **argv) {
     queue = [device newCommandQueue];
     depth_target = target_texture(MTLPixelFormatDepth32Float);
     make_maps();
-    int failed = !strcmp(argv[1], "fragment") ? fragment_test(atoi(argv[2])) : !strcmp(argv[1], "vertex") ? vertex_test(atoi(argv[2])) : 2;
+    int failed = !strcmp(argv[1], "fragment") ? fragment_test(atoi(argv[2])) : !strcmp(argv[1], "vertex") ? vertex_test(atoi(argv[2]))
+               : !strcmp(argv[1], "bench") ? bench(atoi(argv[2])) : 2;
     printf(failed ? "FAILED\n" : "ok\n");
     return failed;
   }

@@ -28,7 +28,7 @@ static void uber_random_tev(TevKey *k, int frozen) {
   k->stages = (uint8_t)(uber_pick(4) ? 1 + uber_pick(4) : 1 + uber_pick(MAX_STAGES));
   k->no_coordinates = uber_pick(12) == 0;
   for (int i = 0; i < TEV_INDIRECT_SOURCES; i++) {
-    k->indirect_source[i] = (TevIndirectSource){(uint8_t)uber_pick(8), (uint8_t)(k->no_coordinates ? 0 : uber_pick(8)), (uint8_t)uber_pick(16), (uint8_t)uber_pick(16)};
+    k->indirect_source[i] = (TevIndirectSource){(uint8_t)uber_pick(8), (uint8_t)(k->no_coordinates ? 0 : uber_pick(8)), (uint8_t)(uber_pick(2) ? uber_pick(3) : uber_pick(16)), (uint8_t)(uber_pick(2) ? uber_pick(3) : uber_pick(16))};  // Mostly small: fetches that vary.
   }
   for (int i = 0; i < k->stages; i++) {
     TevStage *s = &k->stage[i];
@@ -49,7 +49,7 @@ static void uber_random_tev(TevKey *k, int frozen) {
       s->reads_raster = 1, s->raster = rasters[uber_pick(5)], s->raster_swap = (uint8_t)(uber_pick(3) ? 0xe4 : uber_rnd());
       if (s->raster >= 5) k->bump_alpha = 1;
     }
-    if (uber_pick(5) == 0) {
+    if (uber_pick(4) == 0) {
       s->indirect = 1, s->indirect_used = uber_pick(4) != 0;
       if (!s->texture_on) s->coordinate = (uint8_t)(k->no_coordinates ? 0 : uber_pick(8));
       s->wrap_s = (uint8_t)uber_pick(8), s->wrap_t = (uint8_t)uber_pick(8), s->add_previous = (uint8_t)uber_pick(2);
@@ -57,7 +57,7 @@ static void uber_random_tev(TevKey *k, int frozen) {
         s->indirect_read = 1, s->indirect_fetch = (uint8_t)uber_pick(4), s->indirect_format = (uint8_t)uber_pick(4);
         s->bump_alpha = (uint8_t)uber_pick(4), s->indirect_matrix = (uint8_t)uber_pick(4);
         if (s->bump_alpha) k->bump_alpha = 1;
-        if (s->indirect_matrix) s->indirect_kind = (uint8_t)uber_pick(3), s->indirect_bias = (uint8_t)uber_pick(8);
+        if (s->indirect_matrix) s->indirect_kind = (uint8_t)(uber_pick(2) ? 0 : 1 + uber_pick(2)), s->indirect_bias = (uint8_t)uber_pick(8);
       }
     }
   }
@@ -85,6 +85,7 @@ static void uber_random_vertex(VertexKey *k) {
   k->channels_read = (uint8_t)uber_pick(4);
   k->channels_zero = (uint8_t)(k->channels_read & (uber_pick(5) ? 0 : uber_pick(4)));
   unsigned used = k->channels_read & ~(unsigned)k->channels_zero;
+  if (uber_pick(2)) used |= k->channels_zero;  // A zero channel still worked out, as for a coordinate from its color.
   k->post_matrices = (uint8_t)uber_pick(2);
   unsigned made = k->coordinates_read | (uber_rnd() & 255 & (uber_pick(3) ? 0 : 255));
   int embossed = 0;
@@ -100,7 +101,7 @@ static void uber_random_vertex(VertexKey *k) {
     if (kind == 0) {
       ck->from_color = (uint8_t)(1 + uber_pick(2));
       used |= 1u << (ck->from_color - 1);
-    } else if (kind == 1 && earlier >= 0) {
+    } else if (kind <= 2 && earlier >= 0) {
       ck->emboss = 1, ck->emboss_source = (uint8_t)earlier, ck->emboss_light = (uint8_t)(normals == 3 ? uber_pick(8) : 0);
       ck->third_varies = k->coordinate[earlier].third_varies;
       embossed = 1;
