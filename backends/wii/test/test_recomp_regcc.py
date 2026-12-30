@@ -265,10 +265,30 @@ def cond_and_loop(a):
     sum_callee(a)
 
 
+def tail_merge(a):
+    # (kirbyregccfix) f tail-calls g in its own file; g has a musttail call (to h) and a plain return: GCC inlined g at
+    # f's musttail call and stopped ("cannot tail-call: other reasons"), so g must stay out of line (regcc.py NOINLINE)
+    a.word(11 << 26 | 0 << 23 | 3 << 16 | 0)    # cmpwi r3, 0
+    a.word(0x4D820020)                          # beqlr
+    a.branch("g")
+    a.mark_end = a.at
+    a.label("g")
+    a.word(11 << 26 | 0 << 23 | 5 << 16 | 0)    # cmpwi r5, 0
+    a.conditional(12, 2, "z")                   # beq z
+    a.blr()
+    a.label("z")
+    a.li(5, 7)
+    a.branch("h")
+    a.mark_second = a.at
+    a.label("h")
+    a.word(add(3, 3, 5))
+    a.blr()
+
+
 REGCC_PROGRAMS = [("args7", args7), ("args7_indirect", args7_indirect), ("r4_untouched", r4_untouched),
                   ("tail_chain", tail_chain), ("split_loop", split_loop), ("passthrough", passthrough), ("deep", deep),
                   ("pass2", pass2), ("maybe_writes", maybe_writes), ("cond_and_loop", cond_and_loop), ("relay", relay),
-                  ("pass_r3", pass_r3)]
+                  ("pass_r3", pass_r3), ("tail_merge", tail_merge)]
 _BASE_PROGRAMS = base.programs
 
 
@@ -381,7 +401,59 @@ def against_off(on, off, extra=("-DWII_SWHD_WB_SAVED",), states=60, runtime=RUNT
 
 
 def fast_bodies(text):
-    return set(re.findall(r"^PpcRet s_([0-9A-F]{8})_rc\(Cpu\* __restrict c, uint32_t r3, uint32_t r4(?:, uint32_t r\d)*\) \{", text, re.M))
+    return set(re.findall(r"^(?:__attribute__\(\(noinline\)\) )?PpcRet s_([0-9A-F]{8})_rc\(Cpu\* __restrict c, uint32_t r3, uint32_t r4(?:, uint32_t r\d)*\) \{", text, re.M))
+
+
+def _devkita64_gcc():
+    for p in [os.environ.get("DEVKITA64_GCC", ""),
+              os.path.join(os.environ.get("DEVKITPRO", "/opt/devkitpro"), "devkitA64/bin/aarch64-none-elf-gcc"),
+              str(_REPOS.parents[1] / "tools/devkitpro-root/devkitpro/devkitA64/bin/aarch64-none-elf-gcc")]:
+        if p and Path(p).is_file():
+            return Path(p)
+    return None
+
+
+GCC_A64 = _devkita64_gcc()  # (DEVKITA64_GCC=...: devkitA64's aarch64-none-elf-gcc, as the NRO builds with)
+
+
+def gcc_a64_errors(t):
+    """t's code files compiled as the NRO's title files are (devkitA64 GCC, -O3 -mcpu=cortex-a57, the title's flags):
+    the files that fail, with GCC's words"""
+    nx = HERE.parent / "platform/switch/include"
+    flags = ["-DWII_RECOMP_PIPE_INLINE", "-DWII_SWHD_FIND_CACHE", "-DWII_SWHD_MEM_INLINE", "-DWII_SWHD_WB_SAVED",
+             f"-I{nx}", "-isystem", str(GCC_A64.parents[2] / "libnx/include"), "-mcpu=cortex-a57+crypto", "-mtp=soft",
+             "-ftls-model=local-exec", "-ffunction-sections", "-fdata-sections", "-D__SWITCH__", "-DNDEBUG", "-std=gnu11",
+             "-fPIC", "-fvisibility=hidden", "-include", str(nx / "nx_hidden.h"), "-ffixed-x28", "-w",
+             "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off", "-O3", "-mcpu=cortex-a57",
+             "-include", str(RUNTIME / "swhd/swhd_basereg.h")]
+    bad = []
+    for path in sorted(t.generated.glob("swhd_code_*.c")):
+        r = subprocess.run([str(GCC_A64), *flags, "-c", str(path), "-o", os.devnull], capture_output=True, text=True)
+        if r.returncode:
+            bad.append(path.name + ": " + r.stderr[-1500:])
+    return bad
+
+
+def noinline_rule_errors(t):
+    """regcc.py NOINLINE on the text, file by file: exactly the fast bodies that have a musttail call and are the
+    musttail target of a body in their own file are noinline"""
+    bad = []
+    for path in sorted(t.generated.glob("swhd_code_*.c")):
+        text = path.read_text()
+        bodies = {m.group(2): m.group(0) for m in re.finditer(
+            r"^(__attribute__\(\(noinline\)\) )?PpcRet (s_[0-9A-F]{8})_rc\(Cpu\* __restrict c, .*?^\}$", text, re.S | re.M)}
+        kept = set(re.findall(r"^__attribute__\(\(noinline\)\) PpcRet (s_[0-9A-F]{8})_rc\(", text, re.M))
+        tails = set(re.findall(r"MUSTTAIL return (s_[0-9A-F]{8})_rc\(c, ", text))
+        want = {n for n in tails if n in bodies and "MUSTTAIL return s_" in bodies[n]}
+        if kept != want:
+            bad.append("%s: noinline %s, want %s" % (path.name, sorted(kept), sorted(want)))
+        if text.count("noinline") != len(kept):
+            bad.append("%s: noinline elsewhere" % path.name)
+    return bad
+
+
+def _tail_merge_g():
+    return "s_%08X_rc" % (program_starts()[[n for n, _ in REGCC_PROGRAMS].index("tail_merge")] + 12)
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
@@ -429,7 +501,7 @@ class RegccTest(unittest.TestCase):
         # every fast body has its wrapper; a fast body tail-calls fast bodies only, with the arguments
         for f in fast:
             self.assertIn("void s_%s(Cpu* __restrict c) { /* regcc wrapper */" % f, text)
-        for m in re.finditer(r"^PpcRet s_([0-9A-F]{8})_rc\(.*?^\}$", text, re.S | re.M):
+        for m in re.finditer(r"^(?:__attribute__\(\(noinline\)\) )?PpcRet s_([0-9A-F]{8})_rc\(.*?^\}$", text, re.S | re.M):
             body = m.group(0)
             for tail in re.findall(r"MUSTTAIL return ([^;]*);", body):
                 self.assertRegex(tail, r"^s_[0-9A-F]{8}_rc\(c, r3, r4(?:, r\d)*\)$", m.group(1))
@@ -441,7 +513,7 @@ class RegccTest(unittest.TestCase):
                 self.assertIn("PPC_ENTER_RC(", body, m.group(1))
             self.assertNotIn("swhd_poll_again", body)
         # functions with an instruction hook (passthrough's g: mtmsr) keep the struct form, never a fast body
-        for m in re.finditer(r"^PpcRet s_([0-9A-F]{8})_rc\(.*?^\}$", text, re.S | re.M):
+        for m in re.finditer(r"^(?:__attribute__\(\(noinline\)\) )?PpcRet s_([0-9A-F]{8})_rc\(.*?^\}$", text, re.S | re.M):
             self.assertNotIn("hook_", m.group(0))
         self.assertIn("void s_", text)
         # the direct calls with seven arguments in host registers, the indirect one through the table's entry
@@ -451,6 +523,42 @@ class RegccTest(unittest.TestCase):
         # relay: the caller stores r5-r9 for h's callee, h passes them on from the register file
         self.assertRegex(text, r"_rc\(c, r3, r4, c->r\[5\], c->r\[6\], c->r\[7\], c->r\[8\], c->r\[9\]\)")
         self.assertIn("PPC_ICALL(c, t)", text)
+
+    def test_noinline_musttail_targets(self):
+        # (kirbyregccfix) the rule on the plain and the hot layouts; tail_merge's g is one, the word off has none
+        for t in (self.on, self.hot):
+            self.assertEqual(noinline_rule_errors(t), [])
+            self.assertRegex(t.run.stderr, r"regcc: [1-9]\d* fast bodies noinline")
+        self.assertIn("__attribute__((noinline)) PpcRet %s(" % _tail_merge_g(), self.on.text())
+        self.assertNotIn("noinline", self.off.text())
+
+    @unittest.skipUnless(GCC_A64, "needs devkitA64 GCC (DEVKITA64_GCC=.../aarch64-none-elf-gcc)")
+    def test_devkita64_gcc_compiles(self):
+        # (kirbyregccfix) GCC 16.1 -O3 refused a musttail call of a body inlined at a musttail call (tail_merge)
+        for t in (self.on, self.hot):
+            self.assertEqual(gcc_a64_errors(t), [])
+
+    def test_noinline_unit(self):
+        sys.path.insert(0, str(SWHD))
+        try:
+            import regcc
+        finally:
+            sys.path.remove(str(SWHD))
+
+        def body(n, tail=None, call=None):
+            return ("PpcRet f_%s_rc(Cpu* __restrict c, uint32_t r3, uint32_t r4) {\n" % n +
+                    ("    { PpcRet q_ = f_%s_rc(c, r3, r4); r3 = (uint32_t)q_.r3; r4 = (uint32_t)q_.r4; }\n" % call if call else "") +
+                    ("    if (r3) { MUSTTAIL return f_%s_rc(c, r3, r4); }\n" % tail if tail else "") +
+                    "    return PPC_RC_RET;\n}")
+        a, b, c, d = "8000000A", "8000000B", "8000000C", "8000000D"
+        funcs = [body(a, tail=b), body(b, tail=c), body(c), body(d, call=b)]
+        out, marked = regcc.noinline_tail_targets(funcs)
+        self.assertEqual(marked, {"f_" + b})  # c: no musttail of its own; d's plain call is no musttail
+        self.assertEqual(out[1], regcc.NOINLINE + funcs[1])
+        self.assertEqual([out[0], out[2], out[3]], [funcs[0], funcs[2], funcs[3]])
+        self.assertEqual(regcc.noinline_tail_targets([body(a, tail=b)])[1], set())  # b in another file
+        self.assertEqual(regcc.noinline_tail_targets([body(b, tail=c)])[1], set())  # b no one's tail target here
+        self.assertEqual(regcc.noinline_tail_targets([body(a, tail=b) + "\n\n" + body(b, tail=a)])[1], {"f_" + a, "f_" + b})
 
     @unittest.skipUnless(REF_SWHD and REF_TRANSLATE, "needs the reference trees (REGCC_REF_SWHD, REGCC_REF_TRANSLATE)")
     def test_word_off_same_bytes(self):
@@ -485,7 +593,7 @@ class RegccTest(unittest.TestCase):
 
 
 def _first_fast(text):
-    m = re.search(r"^PpcRet s_([0-9A-F]{8})_rc\(", text, re.M)
+    m = re.search(r"^(?:__attribute__\(\(noinline\)\) )?PpcRet s_([0-9A-F]{8})_rc\(", text, re.M)
     return m.group(1)
 
 
@@ -563,6 +671,45 @@ class RegccMutantTest(unittest.TestCase):
         r = against_off(t, self.off, extra=("-DWII_SWHD_WB_SAVED",) + mutant)
         self.assertNotEqual(r.returncode, 0, "the mutant went unnoticed: " + r.stdout[-2000:])
         self.assertEqual(against_off(t, self.off).returncode, 0)  # and the real header passes the same check
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class RegccNoinlineMutantTest(unittest.TestCase):
+    """(kirbyregccfix) regcc.py's NOINLINE rule broken once: a check above must fail."""
+
+    def mutant(self, edits, words=ON):
+        swhd = mutant_swhd(edits)
+        try:
+            t = Translated(words, swhd=swhd)
+        finally:
+            shutil.rmtree(swhd.parent, ignore_errors=True)
+        self.addCleanup(t.close)
+        self.assertEqual(t.run.returncode, 0, t.log)
+        return t
+
+    @unittest.skipUnless(GCC_A64, "needs devkitA64 GCC (DEVKITA64_GCC=.../aarch64-none-elf-gcc)")
+    def test_no_noinline(self):
+        t = self.mutant({"regcc.py": [('NOINLINE = "__attribute__((noinline)) "', 'NOINLINE = ""')]})
+        self.assertTrue(any("cannot tail-call" in e for e in gcc_a64_errors(t)))
+
+    def test_targets_without_musttail_too(self):
+        t = self.mutant({"regcc.py": [(" and _TAIL_FAST_NAME.search(_body(funcs[where[n]], n))", "")]})
+        self.assertNotEqual(noinline_rule_errors(t), [])
+
+    def test_hot_files_left_out(self):
+        with tempfile.TemporaryDirectory() as lists:
+            hot = Path(lists) / "hot.txt"
+            plain = Translated(OFF)  # (every function start, callees too, as RegccTest's hot list)
+            plain.close()
+            hot.write_text("".join("%08X\n" % a for a in plain.starts))
+            t = self.mutant({"fork_passes.py": [("for gs in (files, hot_files):", "for gs in (files,):")]},
+                            {**ON, "WII_SWHD_HOT_LIST": str(hot)})
+        self.assertNotEqual(noinline_rule_errors(t), [])
+
+    def test_caller_marked(self):
+        # the calling body marked instead of its musttail target
+        t = self.mutant({"regcc.py": [("marked.add(n)", "marked.add(_BODY_DEF.search(text).group(2))")]})
+        self.assertNotEqual(noinline_rule_errors(t), [])
 
 
 if __name__ == "__main__":
