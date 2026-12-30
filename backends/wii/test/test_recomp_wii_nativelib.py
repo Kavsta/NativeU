@@ -520,6 +520,93 @@ class SdkRows(unittest.TestCase):
         self.assertIsNone(nl.transform(text_of(self.AT, self.words["ps_vec_mag"])))
 
 
+class Nw4rRows(unittest.TestCase):
+    """batch nw4r1: rows `over` others (same shape; a faster body). Placed in their base's stead when the batch is on;
+    their run-time word off runs the base row; the report counts the base as placed. Shapes swapped for made-up code."""
+    AT = 0x80040000
+
+    def setUp(self):
+        # placement on a made-up shape: the concat (no callees; gx_set_dirty_state_v's base is one of the GX rows' shapes)
+        r = nl.BY_NAME["ps_mtx_concat_v"]
+        base = nl.BY_NAME[r.over]
+        self.pairs = [(r, base)]
+        self.saved = [(r, r.crc), (base, base.crc)]
+        w = [0x10000000 | i for i in range(base.words - 1)] + [BLR]
+        w[4], w[7] = lis(6, 0x8050), addi(6, 6, 0x1230)  # k_unit: lis + addi
+        r.crc = base.crc = nl.shape(w, self.AT)[1]
+        self.words = {r.name: w}
+
+    def tearDown(self):
+        for r, crc in self.saved:
+            r.crc = crc
+        nl.configure(False, {})
+        nl.STATS["rows"].clear()
+
+    def test_rows(self):
+        self.assertEqual([(r.name, b.name) for r, b in [(r, nl.BY_NAME[r.over]) for r in nl.ROWS if r.batch == "nw4r1"]],
+                         [("ps_mtx_concat_v", "ps_mtx_concat"), ("gx_set_dirty_state_v", "gx_set_dirty_state")])
+        for r in (nl.BY_NAME["ps_mtx_concat_v"], nl.BY_NAME["gx_set_dirty_state_v"]):
+            b = nl.BY_NAME[r.over]
+            self.assertEqual((r.words, r.crc, r.params, r.calls, r.span, r.variants), (b.words, b.crc, b.params, b.calls, b.span, b.variants))
+            self.assertIsNone(b.over)
+            self.assertIn("nl_%s(" % r.name, r.body)
+        self.assertNotIn("ps_mtx_concat_v", nl.configure(True, {}))  # the batch is off without its word
+        # only with its base on
+        self.assertNotIn("gx_set_dirty_state_v", nl.configure(frozenset({"nw4r1"}), {}))  # gx1 off
+        self.assertIn("gx_set_dirty_state_v", nl.configure(frozenset({"nw4r1", "gx1"}), {}))
+        self.assertNotIn("ps_mtx_concat_v", nl.configure(frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": "ps_mtx_concat"}))
+
+    def test_runtime_over_table_agrees(self):
+        text = (RUNTIME / "wii_nativelib_rows.h").read_text()
+        got = [(int(a), int(b)) for a, b in re.findall(r"^\s+\{(\d+), (\d+)\},$", text, re.M)]
+        self.assertEqual(got, [(nl.ROW_ID[r.name], nl.ROW_ID[r.over]) for r in nl.ROWS if r.over])
+
+    def placed(self, r, on, env=None):
+        nl.configure(on, env or {})
+        new = nl.transform(text_of(self.AT, self.words[r.name]))
+        self.assertIsNotNone(new, r.name)
+        return re.search(r"/\* wii_nativelib row ([a-z0-9_]+) at", new).group(1), new
+
+    def test_over_rows_win_when_their_batch_is_on(self):
+        for r, b in self.pairs:
+            got, new = self.placed(r, frozenset({"nw4r1"}))
+            self.assertEqual(got, r.name)
+            rid, bid = nl.ROW_ID[r.name], nl.ROW_ID[b.name]
+            # the row's word off: the base row's state, count and body, the game's code only past that
+            off = new.split("/* wii_nativelib row")[0]
+            self.assertIn("wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { \n" % (rid, rid), off)
+            self.assertIn("wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { s_%08X_game(c); return; }" % (bid, bid, self.AT), off)
+            self.assertIn("wii_nl_hit(%d);" % bid, off)
+            self.assertIn("nl_%s(" % b.name, off)
+            self.assertIn("NL_FALLBACK(%d)" % bid, off)
+            self.assertNotIn("nl_%s(" % r.name, off)
+            self.assertIn("NL_FALLBACK(%d)" % rid, new.split("/* wii_nativelib row")[1])
+            self.assertEqual(self.placed(r, True)[0], b.name, "batch off: the base row")
+            self.assertEqual(self.placed(r, frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": r.name})[0], b.name)
+            nl.configure(frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": b.name})
+            self.assertIsNone(nl.transform(text_of(self.AT, self.words[r.name])), "the base off: neither placed")
+
+    def test_report_counts_the_base_as_placed(self):
+        for r, b in self.pairs:
+            nl.STATS["rows"].clear()
+            nl.configure(frozenset({"nw4r1"}), {})
+            nl.collect(nl.transform(text_of(self.AT, self.words[r.name])))
+            rep = nl.report([(self.AT, b.name), (self.AT + 0x100, b.name)])
+            self.assertNotIn("MISSING title row %s at %08X" % (b.name, self.AT), rep)
+            self.assertIn("MISSING title row %s at %08X" % (b.name, self.AT + 0x100), rep)
+            self.assertIn("%s %08X" % (r.name.ljust(22), self.AT), rep)
+
+    def test_profile_turns_the_batch_on(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "native.txt"
+            p.write_text("nativelib on\nbatch nw4r1 on\n80040000 ps_mtx_concat\n")
+            rows, on = nl.title_rows(str(p))
+            self.assertEqual(on, frozenset({"nw4r1"}))
+            self.assertEqual(rows, [(0x80040000, "ps_mtx_concat")])
+        text = (WII.parents[1] / "configs/wii-epic-yarn/native.txt").read_text()
+        self.assertRegex(text, r"(?m)^batch nw4r1 off")
+
+
 class PipeCapture(unittest.TestCase):
     """the check tool on a made-up function that packs a register and sends it: r3 into the state's word 0x10"""
     AT = 0x80010000
@@ -666,10 +753,10 @@ class Runtime(unittest.TestCase):
             rows, _ = nl.title_rows(str(p))
             self.assertTrue(all(name in nl.BY_NAME for _, name in rows), p)
 
-    def run_c(self, runtime_dir):
+    def run_c(self, runtime_dir, extra=()):
         with tempfile.TemporaryDirectory() as d:
             out = Path(d) / "t"
-            subprocess.run(["clang", str(HERE / "c/test_wii_nativelib.c"), str(RUNTIME / "wii_nativelib.c"), *FLAGS,
+            subprocess.run(["clang", str(HERE / "c/test_wii_nativelib.c"), str(RUNTIME / "wii_nativelib.c"), *FLAGS, *extra,
                             f"-I{runtime_dir}", f"-I{RUNTIME}", "-lm", "-o", str(out)], check=True, capture_output=True, text=True)
             return subprocess.run([str(out)], capture_output=True, text=True, timeout=60)
 
@@ -677,6 +764,43 @@ class Runtime(unittest.TestCase):
         r = self.run_c(RUNTIME)
         self.assertEqual(r.returncode, 0, r.stdout[-3000:] + r.stderr[-2000:])
         self.assertIn("all passed", r.stdout)
+
+    def test_the_other_builds(self):  # batch nw4r1: the scalar concat_v, the dirty state through the window
+        for extra in (["-DNL_PS_SCALAR"], ["-DWII_RECOMP_PIPE_INLINE"], ["-DWII_RECOMP_PIPE_INLINE", "-DNL_PS_SCALAR"]):
+            r = self.run_c(RUNTIME, extra)
+            self.assertEqual(r.returncode, 0, "%s: %s" % (extra, r.stdout[-3000:] + r.stderr[-2000:]))
+            self.assertIn("all passed", r.stdout)
+
+    # batch nw4r1: each caught by test_nw4r (the build named: the fused concat; the window in an inline-pipe build)
+    NW4R_MUTANTS = [
+        ([], "l = (float)__builtin_fma((double)bm[4 + j], a1, l);", "l = (float)__builtin_fma((double)bm[4 + j], a2, l);"),
+        ([], "o[4 * r + 2 + j] = (float)__builtin_fma(j ? u1 : u0, a3, q);", "o[4 * r + 2 + j] = (float)__builtin_fma(j ? u0 : u1, a3, q);"),
+        ([], "q = (float)__builtin_fma((double)bm[10 + j], a2, q);", "q = __builtin_fma((double)bm[10 + j], a2, q);"),
+        ([], "w = w & 0x7f800000u ? w : w & 0x80000000u;", ""),
+        ([], "c->p[14] = o[5]; c->p[15] = o[7];", "c->p[14] = o[5]; c->p[15] = o[6];"),
+        ([], "for (int i = 0; i < 12; i++) bad |= nl_f_bad(o[i]);", "for (int i = 0; i < 11; i++) bad |= nl_f_bad(o[i]);"),
+        ([], "|| !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa", "|| !nl_range_ok(b, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa"),
+        ([], "    if (!nl_gqr0_floats(c) || !nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa", "    if (!nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa"),
+        (["-DWII_RECOMP_PIPE_INLINE"], "if ((uintptr_t)end - (uintptr_t)at < bound) return 0;", "if ((uintptr_t)end - (uintptr_t)at < 16) return 0;"),
+        (["-DWII_RECOMP_PIPE_INLINE"], "memcpy(p->w, &s, 4); p->w += 4; }", "memcpy(p->w, &s, 4); p->w += 3; }"),
+        (["-DWII_RECOMP_PIPE_INLINE"], "    if (p->w) { __atomic_store_n(&gx_pipe.lin_at, p->w, __ATOMIC_RELAXED); p->w = 0; }", "    p->w = 0;"),
+        (["-DWII_RECOMP_PIPE_INLINE"], "    nl_pw_close(p);\n    return 1;\n}\nstatic inline int nl_gx_set_dirty_state(", "    return 1;\n}\nstatic inline int nl_gx_set_dirty_state("),
+    ]
+
+    def test_nw4r_mutants(self):
+        import platform
+        fused = platform.machine() in ("arm64", "aarch64")  # the fused concat is built on AArch64 (or __FP_FAST_FMA) hosts
+        text = (RUNTIME / "swhd/wii_nativelib.h").read_text()
+        for extra, old, new in self.NW4R_MUTANTS:
+            if not fused and not extra:
+                continue
+            self.assertEqual(text.count(old), 1, old)
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "swhd").mkdir()
+                (Path(d) / "swhd/wii_nativelib.h").write_text(text.replace(old, new, 1).replace(
+                    '#include "swhd_ppc.h"', f'#include "{RUNTIME / "swhd/swhd_ppc.h"}"'))
+                r = self.run_c(d, extra)
+                self.assertNotEqual(r.returncode, 0, "mutant went unnoticed: %s" % old)
 
     def test_memory_rows_on_watched_pages(self):
         with tempfile.TemporaryDirectory() as d:

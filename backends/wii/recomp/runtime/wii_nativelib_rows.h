@@ -53,6 +53,8 @@ static const char *const wii_nl_rows[] = {
     "ps_mtx_inverse",
     "ps_mtx_trans_apply",
     "ps_mtx_scale_apply",
+    "ps_mtx_concat_v",
+    "gx_set_dirty_state_v",
 };
 #define WII_NL_NUM_ROWS ((int)(sizeof wii_nl_rows / sizeof wii_nl_rows[0]))
 
@@ -64,10 +66,19 @@ static const struct { const char *name; int first, count; } wii_nl_batches[] = {
     {"gx4", 21, 6},
     {"gx5", 27, 6},
     {"mem1", 33, 6},
+    {"nw4r1", 47, 2},
     {"sdk1", 39, 6},
     {"sdk2", 45, 2},
 };
 #define WII_NL_NUM_BATCHES ((int)(sizeof wii_nl_batches / sizeof wii_nl_batches[0]))
+
+// Rows over others (Row.over): {row, base}. The base off at run time (WII_NATIVE_OFF, its batch, WII_NATIVE_<BASE>=0)
+// turns the row over it off too (its off path is the base row's, which then hands to the game's code).
+static const struct { int row, base; } wii_nl_over[] = {
+    {47, 1},
+    {48, 3},
+};
+#define WII_NL_NUM_OVER ((int)(sizeof wii_nl_over / sizeof wii_nl_over[0]))
 
 int wii_nl_row_id(const char *name, size_t n);
 int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_word, const char *(*row_word)(int row));

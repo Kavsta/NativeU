@@ -77,7 +77,9 @@ int gx_efb_pokes_waiting;
 int interrupt_budget;
 void poll_interrupts(void) {}
 static int hw_values;  /* c_* rows: made-up values (0 now and then), else 0: null pointers and indices, writes stay low */
+static void window_read(uint32_t a);
 uint32_t hw_read(uint32_t a, int b) {
+    window_read(a);
     if (!hw_values) return 0;
     uint32_t v = 0;
     for (int i = 0; i < b; i++) { uint32_t x = (a + (uint32_t)i) * 0x9E3779B1u; v = v << 8 | (x >> 28 ? x >> 24 : 0); }
@@ -98,6 +100,75 @@ void hw_write(uint32_t a, uint32_t v, int b) {
     if (a - 0xCC008000u < 0x1000u) a = 0xCC008000u;  /* the whole page is the pipe (psq_st's second word goes to + 4) */
     if (hw_n < HW_MAX) hw_log[hw_n] = (HwWrite){a, v, b, h};
     hw_n++;
+}
+#ifdef NL_CHECK_WINDOW  /* a short window may send a viewport's head to the ring and its floats to hw_write: any NaN pair */
+#define NL_WINDOW_NAN 1
+#else
+#define NL_WINDOW_NAN 0
+#endif
+static unsigned long nan_pairs;
+#ifdef NL_CHECK_WINDOW
+/* WII_NL_PIPE_WINDOW=1 (kirbynw4r): the inline pipe (WII_RECOMP_PIPE_INLINE) with cpu.h's linear window open over a
+ * ring, closed, or too short for a call; the burst off, so a store the window does not take is a logged hw_write.
+ * The ring's bytes and where lin_at ends are compared, and a hardware read logs where lin_at stood (and closes the
+ * window, as gx_fifo.c's settle may): a row must have published its bytes before any other hardware access. */
+#define RING 8192
+static uint64_t rnd(void);
+static uint8_t ring[RING], ring_game[RING];
+static long ring_game_used, ring_game_end_set;
+static uint8_t* ring_lin_end;
+static unsigned long window_bytes;
+static void window_open(void) {
+    for (int i = 0; i < RING; i++) ring[i] = (uint8_t)(0xA5 ^ i);
+    gx_pipe.on = 0; gx_pipe.used = 0;
+    switch (rnd() % 4) {
+    case 0: gx_pipe.lin_at = gx_pipe.lin_end = 0; break;                                     /* closed */
+    case 1: gx_pipe.lin_at = ring + 16; gx_pipe.lin_end = ring + 16 + rnd() % 900; break;    /* short: may run out */
+    default: gx_pipe.lin_at = ring + 16; gx_pipe.lin_end = ring + RING - 16; break;          /* long */
+    }
+    ring_lin_end = gx_pipe.lin_end;
+}
+static void window_after_game(void) {
+    memcpy(ring_game, ring, RING);
+    ring_game_used = gx_pipe.lin_at ? gx_pipe.lin_at - ring : -1;
+    ring_game_end_set = gx_pipe.lin_end ? gx_pipe.lin_end - ring : -1;
+    for (int i = 0; i < RING; i++) ring[i] = (uint8_t)(0xA5 ^ i);
+    gx_pipe.lin_end = ring_lin_end; gx_pipe.lin_at = ring_lin_end ? ring + 16 : 0;
+}
+static int window_compare(const char* row, int round) {
+    long used = gx_pipe.lin_at ? gx_pipe.lin_at - ring : -1, end = gx_pipe.lin_end ? gx_pipe.lin_end - ring : -1;
+    const long gu = ring_game_used;
+    int i = 0;
+    while (i < RING) {  /* a float both sides send as some NaN (the viewport's, as compare_hw allows): equal enough */
+        if (ring[i] == ring_game[i]) { i++; continue; }
+        int j = i - 3 < 0 ? 0 : i - 3, ok = 0;
+        for (; j <= i && j + 4 <= RING; j++) {
+            uint32_t x = (uint32_t)ring[j] << 24 | ring[j + 1] << 16 | ring[j + 2] << 8 | ring[j + 3];
+            uint32_t y = (uint32_t)ring_game[j] << 24 | ring_game[j + 1] << 16 | ring_game[j + 2] << 8 | ring_game[j + 3];
+            if ((x & 0x7FFFFFFFu) > 0x7F800000u && (y & 0x7FFFFFFFu) > 0x7F800000u) { ok = 1; break; }
+        }
+        if (!ok) break;
+        nan_pairs++;
+        i = j + 4;
+    }
+    if (used != gu || end != ring_game_end_set || i < RING) {
+        printf("FAIL %s round %d: the linear window differs: lin_at %ld / %ld, lin_end %ld / %ld, first byte off at %d\n",
+               row, round, gu, used, ring_game_end_set, end, i);
+        return 1;
+    }
+    return 0;
+}
+#endif
+static void window_read(uint32_t a) {
+#ifdef NL_CHECK_WINDOW
+    if (gx_pipe.lin_at) {  /* where lin_at stood, as a pseudo store (address | 1: no real store is odd here) */
+        if (hw_n < HW_MAX) hw_log[hw_n] = (HwWrite){a | 1u, (uint32_t)(gx_pipe.lin_at - ring), 0, 0};
+        hw_n++;
+        gx_pipe.lin_at = gx_pipe.lin_end = 0;
+    }
+#else
+    (void)a;
+#endif
 }
 uint64_t guest_time_base(void) { return 0; }
 void swhd_poll(Cpu* c) { (void)c; }
@@ -212,13 +283,30 @@ static void prep_reverb(Cpu* c) {
     c->r[3] = rnd() % 60 ? tabs : 0xCC000000u;
     c->r[4] = rnd() % 80 ? ST : 0xCC008000u;
 }
+#ifdef WII_CPU_MODEL_YOSHI
+#define SDK_HW 0
+#else
+#define SDK_HW 1
+#endif
+/* a finite float's bits of every kind (zero, denormal, huge, any): kirbynw4r's fused concat takes its fused way only with finite outputs */
+static uint32_t rf_finite(void) {
+    uint32_t v = rf();
+    if ((v & 0x7F800000u) != 0x7F800000u) return v;
+    switch (rnd() % 4) {
+    case 0: return (uint32_t)rnd() & 0x807FFFFFu;  /* denormal */
+    case 1: return ((uint32_t)rnd() & 0x80FFFFFFu) | 0x7E000000u;  /* huge: products overflow to inf, then inf - inf */
+    default: return (uint32_t)rnd() & 0xFF7FFFFFu;  /* any finite */
+    }
+}
 static void prep_mtx(Cpu* c, int kind) {
     memset(ppc_ptr(ARENA), 0, ASIZE);
     uint32_t a = ARENA + 0x100100, b = ARENA + 0x100200, d = ARENA + 0x100300;
     fillf(a, 12); fillf(b, 12); fillf(d, 12);
-    switch (rnd() % 8) { case 0: d = a; break; case 1: d = b; break; case 2: d = a + 4 * (uint32_t)(rnd() % 12); break; }
-    if (rnd() % 40 == 0) a = 0xCC008000u;
-    if (rnd() % 40 == 0) d = 0xCD000000u;
+    if (kind == 1 && !tame && rnd() % 2 == 0)  /* finite but awkward: the fused body's own way, not the scalar one */
+        for (uint32_t i = 0; i < 12; i++) { w32(a + 4 * i, rf_finite()); w32(b + 4 * i, rf_finite()); }
+    switch (apart ? 7 : rnd() % 8) { case 0: d = a; break; case 1: d = b; break; case 2: d = a + 4 * (uint32_t)(rnd() % 12); break; }  /* --bench: apart */
+    if (SDK_HW && rnd() % 40 == 0) a = 0xCC008000u;  /* not in a Yoshi-model translation: its accesses there are unchecked */
+    if (SDK_HW && rnd() % 40 == 0) d = 0xCD000000u;
     c->spr[912] = rnd() % 6 ? (rnd() & 1 ? 0 : 0x00030003u) : (uint32_t)rnd();
     c->r[3] = a;
     if (kind == 1) { c->r[4] = b; c->r[5] = d; } else c->r[4] = d;
@@ -228,11 +316,6 @@ static void prep_mtx(Cpu* c, int kind) {
  * at the row's own displacements, ordinary (0.0, 1.0, 0.5, 3.0) or any bits; f1-f3 (the scale / translation
  * arguments) any bits. A hardware pointer now and then, except in a Yoshi-model translation, whose unchecked accesses
  * (proved never hardware) would fault there. */
-#ifdef WII_CPU_MODEL_YOSHI
-#define SDK_HW 0
-#else
-#define SDK_HW 1
-#endif
 static void prep_sdk(Cpu* c, size_t t, int vary) {
     const char* row = T[t].row;
     memset(ppc_ptr(ARENA), 0, ASIZE);
@@ -275,7 +358,7 @@ static uint32_t garg(void) {  /* an argument: small mostly, any bits now and the
 }
 static uint32_t gidx(uint32_t n) { return rnd() % 24 ? (uint32_t)rnd() % n : n + (uint32_t)rnd() % 40; }
 static void prep_gx(Cpu* c, size_t t) {
-    const char* row = T[t].row;
+    const char* row = T[t].base;  /* a row over another: that one's setup */
 #define IS(n) (!strcmp(row, n))
     memset(ppc_ptr(ARENA), 0, GX_ASIZE);
     c->r[1] = GX_STACK; c->r[2] = GX_R2; c->r[13] = GX_R13;
@@ -553,12 +636,12 @@ static int compare_hw(const char* row, int round, unsigned long* nans) {
             printf("FAIL %s round %d: the game's code makes %d hardware stores, the row %d\n", row, round, hw_game_n, hw_n);
             return 1;
         }
-        if (viewport && g->bytes == 4 && h->bytes == 4 && (g->v & 0x7FFFFFFFu) > 0x7F800000u && (h->v & 0x7FFFFFFFu) > 0x7F800000u && g->v != h->v) {
+        if ((viewport || NL_WINDOW_NAN) && g->bytes == 4 && h->bytes == 4 && (g->v & 0x7FFFFFFFu) > 0x7F800000u && (h->v & 0x7FFFFFFFu) > 0x7F800000u && g->v != h->v) {
             (*nans)++;
             h->v = g->v;
         }
         if (viewport) viewport--;
-        if (g->bytes == 4 && g->v == 0x0005101Au && !strcmp(row, "gx_set_dirty_state")) viewport = 6;
+        if (g->bytes == 4 && g->v == 0x0005101Au && !strcmp(row, "gx_set_dirty_state")) viewport = 6;  /* (a row over it: its base's name) */
         if (g->a != h->a || g->bytes != h->bytes || g->v != h->v || g->seen != h->seen) {
             printf("FAIL %s round %d: hardware store %d: game %08X = %0*X, row %08X = %0*X%s\n", row, round, i, g->a, 2 * g->bytes, g->v,
                    h->a, 2 * h->bytes, h->v, g->seen != h->seen ? " (guest memory differs at that moment)" : "");
@@ -575,11 +658,11 @@ static void drop_dead(const Cpu* g, Cpu* h, int void_too) {  /* registers a retu
     if (void_too) for (int i = 1; i <= 4; i++) { if (i > 2) h->r[i] = g->r[i]; else { h->f[i] = g->f[i]; h->p[i] = g->p[i]; } }
 }
 static uint32_t cur_asize = ASIZE;
-#define IS_FLUSH(t) (!strcmp(T[t].row, "gx_set_dirty_state"))  /* --bench: maps, counts, descriptor, a format, matrices */
+#define IS_FLUSH(t) (!strcmp(T[t].base, "gx_set_dirty_state"))  /* --bench: maps, counts, descriptor, a format, matrices */
 typedef void (*Fn)(Cpu* __restrict);
 /* Two NaN operands: which payload an operation keeps is the host compiler's choice (it may swap the operands of a
  * commutative + or *), in the translation as much as in a body, so a NaN against a NaN counts as equal (counted). */
-static unsigned long nan_pairs;
+/* nan_pairs: declared above (the window check) */
 static int fnan(uint32_t v) { return (v & 0x7F800000u) == 0x7F800000u && (v & 0x007FFFFFu); }
 static int dnan(double d) { return d != d; }
 static int int_word(int kind, uint32_t a);
@@ -707,6 +790,9 @@ int main(int argc, char** argv) {
                             for (int r = 1; r <= 3; r++) x.f[r] = c.f[r];
                             if (T[t].kind == 10) { w32(GX_STATE, first); w32(GX_STATE + 0x5FC, dirty); wr8s(GX_STATE + 0x5FB, 1); }
                         }
+#ifdef NL_CHECK_WINDOW
+                        gx_pipe.lin_at = ring + 16; gx_pipe.lin_end = ring + RING - 16;  /* --bench: an open window */
+#endif
                         (k ? T[t].host : T[t].game)(&x);
                     }
                     clock_gettime(CLOCK_MONOTONIC, &b);
@@ -750,7 +836,13 @@ int main(int argc, char** argv) {
             if (places) for (int i = 0; i < NZONES; i++) memcpy(zone_snap[i], ppc_ptr(ZONES[i].at), ZONES[i].bytes);
             cin = c; cgame = c; cur_row = T[t].row; cur_side = 0; cur_round = round;
             hw_n = 0;
+#ifdef NL_CHECK_WINDOW
+            if (gx_kind) window_open();
+#endif
             T[t].game(&cgame);
+#ifdef NL_CHECK_WINDOW
+            if (gx_kind) window_after_game();
+#endif
             hw_game_n = hw_n; memcpy(hw_game, hw_log, sizeof hw_log[0] * (size_t)(hw_n < HW_MAX ? hw_n : HW_MAX)); hw_n = 0;
             memcpy(after_game, ppc_ptr(ARENA), cur_asize);
             memcpy(ppc_ptr(ARENA), snap, cur_asize);
@@ -774,19 +866,40 @@ int main(int argc, char** argv) {
                 close_pages();
             }
             pipe += (unsigned long)hw_game_n;
+#ifdef NL_CHECK_WINDOW
+            if (gx_kind && ring_game_used > 16) window_bytes += (unsigned long)(ring_game_used - 16);
+#endif
             if (T[t].kind >= 20) bad |= compare_hw(T[t].row, round, &nan_pairs);
-            if (gx_kind) { drop_dead(&cgame, &ch, !strcmp(T[t].row, "gx_set_dirty_state")); bad |= compare_hw(T[t].row, round, &nan_pairs); }
+            if (gx_kind) { drop_dead(&cgame, &ch, !strcmp(T[t].base, "gx_set_dirty_state")); bad |= compare_hw(T[t].base, round, &nan_pairs); }
+#ifdef NL_CHECK_WINDOW
+            if (gx_kind && !bad) bad |= window_compare(T[t].row, round);
+#endif
             if (bad) break;
             bad |= compare(T[t].row, T[t].kind, round, &cgame, &ch);
         }
         printf("%s: %d rounds, %lu through the native body, %lu handed to the game's code, NaN-against-NaN words %lu, hardware stores compared %lu\n",
                T[t].row, rounds, native, falls[T[t].id], nan_pairs, pipe);
+#ifdef NL_CHECK_WINDOW
+        if (gx_kind) {
+            printf("%s: window mode: %lu pipe bytes through the linear window compared, %lu calls by one window test\n", T[t].row, window_bytes, pw_hits);
+            const size_t n = strlen(T[t].row);
+            if (!bad && n > 2 && !strcmp(T[t].row + n - 2, "_v") && pw_hits * 4 < (unsigned long)rounds) { printf("FAIL %s: under a quarter of the rounds took the one-test way\n", T[t].row); bad = 1; }
+            window_bytes = 0; pw_hits = 0;
+        }
+#endif
         if (T[t].kind == 0) {
             printf("%s: %lu frames in single precision (WII_RECOMP_AX_FX_FAST)\n", T[t].row, f32_hits);
             if (!bad && f32_hits * 8 < (unsigned long)rounds) { printf("FAIL %s: under an eighth of the rounds took the single-precision loop\n", T[t].row); bad = 1; }
             wii_nl_ax_fx_fast = 0; apart = 0;
         }
         if (!bad && native * 4 < (unsigned long)rounds) { printf("FAIL %s: under a quarter of the rounds reached the body\n", T[t].row); bad = 1; }
+#ifdef NL_PS_FUSED
+        if (!strcmp(T[t].row, "ps_mtx_concat_v")) {  /* the fused way, not only its scalar fallback (inf / NaN) */
+            printf("%s: %lu rounds by the fused way\n", T[t].row, fast_hits);
+            if (!bad && fast_hits * 4 < (unsigned long)rounds) { printf("FAIL %s: under a quarter of the rounds took the fused way\n", T[t].row); bad = 1; }
+            fast_hits = 0;
+        }
+#endif
         if (!bad && no_nan && nan_pairs) { printf("FAIL %s: NaN words without NaN inputs\n", T[t].row); bad = 1; }
         nan_pairs = 0;
     }
@@ -796,7 +909,7 @@ int main(int argc, char** argv) {
 """
 SDK1 = ("ps_mtx_identity", "ps_vec_mag", "ps_vec_normalize", "ps_mtx_mult_vec", "ps_vec_cross", "ps_mtx_trans_apply",
         "ps_mtx_scale_apply", "ps_mtx_inverse")
-KIND = {"axfx_reverb_kernel": 0, "ps_mtx_concat": 1, "ps_mtx_copy": 2,  # the gx_* rows: 10
+KIND = {"axfx_reverb_kernel": 0, "ps_mtx_concat": 1, "ps_mtx_copy": 2, "ps_mtx_concat_v": 1,  # the gx_* rows: 10
         "c_memmove": 20, "c_memset": 20, "c_strcmp": 20, "c_strncmp": 20, "c_strlen": 20, "axfx_delay_kernel": 21}
 KIND.update({r: 3 for r in SDK1})
 
@@ -846,33 +959,33 @@ _CC = "gx_set_chan_ctrl"
 # (row, old, new): the gx_* rows; `old` is looked for from the row's own body on
 GX_MUTANTS = [
     # the pipe: a byte dropped, sizes, order, a value's bytes swapped, the state stored on the other side of a write
-    (_D, "wii_pipe_put8(0x61); wii_pipe_put32(v); }", "wii_pipe_put32(v); }"),
-    (_D, "wii_pipe_put8(0x61); wii_pipe_put32(v); }", "wii_pipe_put8(0x61); wii_pipe_put32(__builtin_bswap32(v)); }"),
-    (_D, "wii_pipe_put8(8); wii_pipe_put8(reg); wii_pipe_put32(v);", "wii_pipe_put8(8); wii_pipe_put32(v); wii_pipe_put8(reg);"),
-    (_D, "wii_pipe_put8(0x10); wii_pipe_put32(reg);", "wii_pipe_put8(0x10); wii_pipe_put16(reg);"),
-    (_D, "    nl_gx_bp(s);\n    nl_gx_bp(v);", "    nl_gx_bp(v);\n    nl_gx_bp(s);"),
+    (_D, "nl_pw8(p, 0x61); nl_pw32(p, v); }", "nl_pw32(p, v); }"),
+    (_D, "nl_pw8(p, 0x61); nl_pw32(p, v); }", "nl_pw8(p, 0x61); nl_pw32(p, __builtin_bswap32(v)); }"),
+    (_D, "nl_pw8(p, 8); nl_pw8(p, reg); nl_pw32(p, v); }", "nl_pw8(p, 8); nl_pw32(p, v); nl_pw8(p, reg); }"),
+    (_D, "nl_pw8(p, 0x10); nl_pw32(p, reg);", "nl_pw8(p, 0x10); nl_pw8(p, reg);"),
+    (_D, "    nl_pw_bp(p, s);\n    nl_pw_bp(p, v);", "    nl_pw_bp(p, v);\n    nl_pw_bp(p, s);"),
     (_D, "(size >> 10) & 0x3FF, 0, 16, 31", "(size >> 9) & 0x3FF, 0, 16, 31"),
     (_D, "((wrap >> 2) & 3) == 1", "((wrap >> 2) & 3) == 0"),
-    (_D, "const uint32_t wrap = rd32(m + 0x584);", "const uint32_t wrap = nl_rd32(B, m + 0x584);"),
+    (_D, "const uint32_t wrap = nl_pw_rd32(p, m + 0x584);", "const uint32_t wrap = nl_rd32(B, m + 0x584);"),
     (_D, "if (nl_rd32(B, gx + 0x5E4) == 0xFF) return;", "if (nl_rd32(B, gx + 0x5E4)) return;"),
     (_D, "((counts >> 10) & 15) + 1", "((counts >> 10) & 15)"),
     (_D, "if (i < 4) {", "{"),
     (_D, "& ~0x100u;\n        const uint32_t order", ";\n        const uint32_t order"),
     (_D, "&& (nl_rd32(B, gx + 0x5E8) & (1u << i))", ""),
-    (_D, "nl_gx_bp(nl_rd32(B, gx + 0x254));\n        NL_GX_SENT();", "nl_gx_bp(nl_rd32(B, gx + 0x254));"),
+    (_D, "nl_pw_bp(p, nl_rd32(B, gx + 0x254));\n        NL_GX_SENT();", "nl_pw_bp(p, nl_rd32(B, gx + 0x254));"),
     (_D, "nl_rd8(B, gx + 0x525) ? 2 : nl_rd8(B, gx + 0x524) != 0", "nl_rd8(B, gx + 0x524) ? 1 : 2 * (nl_rd8(B, gx + 0x525) != 0)"),
     (_D, "((coords << 3) & ~15u)", "(coords << 3)"),
-    (_D, "        } while (left);\n        wii_pipe_put8(0);", "        } while (left);"),
+    (_D, "        } while (left);\n        nl_pw8(p, 0);", "        } while (left);"),
     (_D, "nl_wr8(B, gx + 0x5FB, 0);", ""),
     (_D, "(fmt >> 9) & 1 ? 3 : 1", "(fmt >> 9) & 1 ? 2 : 1"),
     (_D, "s < 16; s += 2", "s < 14; s += 2"),
     (_D, "(dirty & 0x18) && nl_rd16", "(dirty & 0x10) && nl_rd16"),
-    (_D, "nl_gx_xf(0x1050 + i, nl_rd32(B, gx + 0xE8 + 4 * i));", "nl_gx_xf(0x1050 + i, nl_rd32(B, gx + 0xE4 + 4 * i));"),
-    (_D, "nl_gx_xf(0x1018, a);\n            nl_wr16(B, gx + 2, 1);", "nl_gx_xf(0x1018, a);"),
+    (_D, "nl_pw_xf(p, 0x1050 + i, nl_rd32(B, gx + 0xE8 + 4 * i));", "nl_pw_xf(p, 0x1050 + i, nl_rd32(B, gx + 0xE4 + 4 * i));"),
+    (_D, "nl_pw_xf(p, 0x1018, a);\n            nl_wr16(B, gx + 2, 1);", "nl_pw_xf(p, 0x1018, a);"),
     (_D, "sy = to_single(minus_h * half)", "sy = to_single(h * half)"),
     (_D, "nl_flush_word(nl_rd32(B, gx + 0x52C + i))", "nl_rd32(B, gx + 0x52C + i)"),
     (_D, "        nl_wr16(B, gx + 2, 1);\n    }\n    nl_wr32(B, gx + 0x5FC, 0);", "    }\n    nl_wr32(B, gx + 0x5FC, 0);"),
-    (_D, "    nl_wr32(B, gx + 0x5FC, 0);\n    return 1;", "    return 1;"),
+    (_D, "    nl_wr32(B, gx + 0x5FC, 0);\n    nl_pw_close(p);", "    nl_pw_close(p);"),
     (_D, "return nl_range_ok(*gx, NL_GX_BYTES);", "return 1;"),
     (_D, "|| !nl_gqr0_floats(c)) return 0;", ") return 0;"),
     (_D, "nl_wr32(B, c->r[R1] + 4, c->lr);", ""),
@@ -1082,7 +1195,31 @@ SDK_MUTANTS = [
 ]
 
 
-SDK_HW_GUARD = {("ps_mtx_identity", "!nl_range_ok(m, 48) || ")}
+# kirbynw4r: gx_set_dirty_state_v, its pipe bytes through one window test (caught in the window mode,
+# WII_NL_PIPE_WINDOW=1: with the window closed both forms are the base row)
+_DV = "gx_set_dirty_state_v"
+GX_WINDOW_MUTANTS = [
+    (_DV, "if ((uintptr_t)end - (uintptr_t)at < bound) return 0;", "if ((uintptr_t)end - (uintptr_t)at < 16) return 0;"),
+    (_DV, "#define NL_GX_DIRTY_MAX 768u", "#define NL_GX_DIRTY_MAX 160u"),
+    (_DV, "    if (p->w) { __atomic_store_n(&gx_pipe.lin_at, p->w, __ATOMIC_RELAXED); p->w = 0; }", "    p->w = 0;"),
+    (_DV, "memcpy(p->w, &s, 4); p->w += 4; }", "memcpy(p->w, &s, 4); p->w += 3; }"),
+    (_DV, "if (p->w) *p->w++ = (uint8_t)v; else", "if (p->w) *++p->w = (uint8_t)v; else"),
+    (_DV, "    nl_pw_close(p);\n    return 1;\n}\nstatic inline int nl_gx_set_dirty_state(", "    return 1;\n}\nstatic inline int nl_gx_set_dirty_state("),
+    (_DV, "const uint32_t s = __builtin_bswap32(v); memcpy(p->w, &s, 4);", "const uint32_t s = v; memcpy(p->w, &s, 4);"),
+    (_DV, "    if (__builtin_expect(is_hardware(a), 0)) nl_pw_close(p);", ""),
+]
+# kirbynw4r: the fused concat (its own way on AArch64 / FMA hosts only: elsewhere it is the scalar row above)
+SDK_MUTANTS += [
+    ("ps_mtx_concat_v", "l = (float)__builtin_fma((double)bm[4 + j], a1, l);", "l = (float)__builtin_fma((double)bm[4 + j], a2, l);"),
+    ("ps_mtx_concat_v", "o[4 * r + 2 + j] = (float)__builtin_fma(j ? u1 : u0, a3, q);", "o[4 * r + 2 + j] = (float)__builtin_fma(j ? u0 : u1, a3, q);"),
+    ("ps_mtx_concat_v", "q = (float)__builtin_fma((double)bm[10 + j], a2, q);", "q = __builtin_fma((double)bm[10 + j], a2, q);"),
+    ("ps_mtx_concat_v", "    w = w & 0x7f800000u ? w : w & 0x80000000u;\n", ""),
+    ("ps_mtx_concat_v", "c->p[14] = o[5]; c->p[15] = o[7];", "c->p[14] = o[5]; c->p[15] = o[6];"),
+    ("ps_mtx_concat_v", "|| !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa", "|| !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa"),
+    ("ps_mtx_concat_v", "if (!nl_gqr0_floats(c) || !nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa", "if (!nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa"),
+]
+SDK_HW_GUARD = {("ps_mtx_identity", "!nl_range_ok(m, 48) || "),
+                ("ps_mtx_concat_v", "|| !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;\n    const uint8_t* const pa")}
 
 
 def gx_mutant(text, row, old, new):
@@ -1096,7 +1233,9 @@ def gx_mutant(text, row, old, new):
 
 
 # WII_RECOMP_AX_FX_FAST (kirbyaxframe): the reverb frames its single-precision loop took
-F32_HIT = "static unsigned long f32_hits;\n#define NL_REVERB_F32_HIT() (f32_hits++)\n"
+F32_HIT = ("static unsigned long f32_hits;\n#define NL_REVERB_F32_HIT() (f32_hits++)\n"
+           "static unsigned long fast_hits;\n#define NL_PS_FAST_HIT() (fast_hits++)\n"
+           "static unsigned long pw_hits;\n#define NL_PW_TAKEN() (pw_hits++)\n")  # kirbynw4r: the fused form's own way
 PRELUDE = []  # the generated folder's own #define lines (swhd_funcs.h: WII_CPU_MODEL_YOSHI ...), before the headers
 
 
@@ -1170,6 +1309,7 @@ def gx_fields(r, addr, pv, texts):
 
 
 def build_and_run(texts, rows, rounds, runtime=RUNTIME):
+    nl.configure(True, {"WII_RECOMP_NATIVELIB": "1", "WII_RECOMP_NATIVELIB_BATCH": "all"})  # an `over` row's off way: its base row
     out = ["".join(ln + "\n" for ln in PRELUDE) + F32_HIT + '#include "swhd/swhd_glue.h"\n#include "swhd/wii_nativelib.h"\n#include <stddef.h>\n']
     table = []
     out += ["void h_%08X(Cpu* __restrict c);\n" % addr for _, addr in rows]
@@ -1198,9 +1338,9 @@ def build_and_run(texts, rows, rounds, runtime=RUNTIME):
         pv = values[row]
         sda = ", ".join(pv.get(k, "0") for k in (("k_zero", "k_one", "k_half", "k_three", "k_none") if KIND.get(row) == 3 else
                                                   ("k_one", "k_k1", "k_k2", "k_magic", "k_zero"))) if row in KIND else "0"
-        table.append('{.row = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, %s}'
-                     % (row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, fields.get(row, ".dbl = -1")))
-    out.append("static const struct { const char* row; uint32_t unit; void (*game)(Cpu* __restrict); "
+        table.append('{.row = "%s", .base = "%s", .unit = %s, .game = g_%08X, .host = h_%08X, .kind = %d, .id = %d, .sda = {%s}, %s}'
+                     % (row, r.over or row, pv.get("k_unit", "0"), addr, addr, KIND.get(row, 10), nl.ROW_ID[row], sda, fields.get(row, ".dbl = -1")))
+    out.append("static const struct { const char* row; const char* base; uint32_t unit; void (*game)(Cpu* __restrict); "
                "void (*host)(Cpu* __restrict); int kind; int id; int sda[5]; int kgx; uint32_t tab, near; int nr13, r13[8], "
                "nr2, r2[8], dbl, ncases; uint32_t cases[40]; } T[] = {%s};\n" % ",\n".join(table))
     out.append("static const struct { uint32_t at; void (*fn)(Cpu* __restrict); } F[] = {%s};\n"
@@ -1213,7 +1353,10 @@ def build_and_run(texts, rows, rounds, runtime=RUNTIME):
         if os.environ.get("WII_NL_KEEP"):  # debugging: the test's source (game code: stays on this machine)
             shutil.copy(c, os.environ["WII_NL_KEEP"])
         cc = os.environ.get("CC", "clang")
-        p = subprocess.run([cc, *FLAGS, "-I", runtime, "-o", d + "/t", c, "-lm"], capture_output=True, text=True)
+        extra = os.environ.get("WII_NL_CFLAGS", "").split()  # e.g. -DNL_PS_SCALAR: the bodies' other build
+        if os.environ.get("WII_NL_PIPE_WINDOW") == "1":  # the inline pipe, its linear window open / short / closed
+            extra += ["-DWII_RECOMP_PIPE_INLINE", "-DNL_CHECK_WINDOW"]
+        p = subprocess.run([cc, *FLAGS, *extra, "-I", runtime, "-o", d + "/t", c, "-lm"], capture_output=True, text=True)
         if p.returncode:
             return 2, p.stderr[-3000:]
         p = subprocess.run([d + "/t", str(rounds)], capture_output=True, text=True, timeout=1800)
@@ -1239,9 +1382,9 @@ def main():
         [(row, addr) for addr, row in nl.title_rows(a.profile)[0]]
     words_at = gen_reader(texts)
     if any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE):
-        other = sorted({row for row, _ in want if KIND.get(row) != 3})
+        other = sorted({row for row, _ in want if KIND.get(row) not in (1, 2, 3)})
         if other:  # their inputs put pointers in the hardware block, which a Yoshi-model translation reaches unchecked
-            sys.exit("a Yoshi-model GEN_DIR (swhd_funcs.h): only the sdk1 / sdk2 rows are checked on it; check %s on a "
+            sys.exit("a Yoshi-model GEN_DIR (swhd_funcs.h): only the ps_* rows are checked on it; check %s on a "
                      "translation without WII_CPU_MODEL=yoshi" % ", ".join(other))
     for row, addr in want:
         if addr not in texts or not nl.matches(nl.BY_NAME[row], words_at, addr):
@@ -1256,16 +1399,20 @@ def main():
     text = open(header).read()
     todo = []
     gx_first = text.index("RVL SDK GX: the register packers")
-    old_rows = [w for w in want if KIND.get(w[0], 10) < 3]
+    old_rows = [w for w in want if KIND.get(w[0], 10) < 3 and not nl.BY_NAME[w[0]].over]  # (rows over others: their own lists)
+    yoshi = any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE)
     if old_rows:
         for old, new in MUTANTS:
+            if yoshi and old == "&& !is_hardware(a);":  # no hardware pointer on a Yoshi-model gen
+                print("mutant %-26s %-60r skipped (a hardware guard: no hardware pointer on a Yoshi-model gen)" % ("-", old))
+                continue
             at = text.find(old)
             if at < 0 or at > gx_first:
                 sys.exit("mutant text not found: %r" % old)
             todo.append((old_rows, old, text[:at] + new + text[at + len(old):]))
-    yoshi = any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE)
-    for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS:
-        rows = [w for w in want if w[0] == row]
+    window = os.environ.get("WII_NL_PIPE_WINDOW") == "1"
+    for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS + (GX_WINDOW_MUTANTS if window else []):
+        rows = [w for w in want if w[0] == row or (nl.BY_NAME[w[0]].over == row and row.startswith("gx_"))]  # a gx row over another: its body too
         if not rows:
             continue
         if yoshi and (row, old) in SDK_HW_GUARD:

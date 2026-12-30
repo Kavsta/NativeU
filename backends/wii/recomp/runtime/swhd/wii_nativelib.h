@@ -595,6 +595,88 @@ static inline int nl_ps_mtx_concat(Cpu* c, uint32_t k_unit) {
     return 1;
 }
 
+/* ---- ps_mtx_concat_v (batch nw4r1, kirbynw4r): the same PSMTXConcat, fewer operations a step ----
+ * Bit-exact with nl_ps_mtx_concat above, on these grounds:
+ *  - every load of a and b (and the unit row) comes before the first store, in the game's code too: so the 26 words
+ *    can all be read first, and the twelve stores (to twelve apart words of ab) made after, whatever ab overlaps;
+ *  - each output is a chain over its inputs of multiplies and adds only, and every input word reaches an output (a's
+ *    row r: that row's outputs; b's words and the unit row: a column of every row). An inf or NaN never turns back
+ *    into a finite value through x * y or x + y. So when all twelve outputs are finite, so were all 26 inputs and
+ *    every value between; when one is not, the scalar body above runs instead (it reads the inputs again: nothing
+ *    has been written yet). Below: all values finite;
+ *  - the first step to_single(x * y) of two floats is the float product x * y (the exact double product, rounded
+ *    once to a float, is the float multiply's result);
+ *  - a later step to_single(x * y + acc), x, y floats: their product is exact in a double (24 + 24 bits, no
+ *    overflow, no double denormal), so fma(x, y, acc) in double rounds the same sum once, as fmul (exact) then fadd
+ *    do; then to float, and back to double for the next step (the scalar body's to_single);
+ *  - a finite float converted to double is single_to_double's value, and a finite float's bits are what
+ *    double_to_single_flushed stores of it (denormals flushed to a zero of their sign, as psq_st does).
+ * Flush-to-zero modes act alike on both forms (no double denormal can arise; the float conversions are the same
+ * instructions). The registers: f1 = a's second pair, f2 = ab's fifth pair, the second halves of f14 / f15 (ab's
+ * third and fourth pairs) and f31 (the unit row's second word), as the scalar body.
+ * [kirbynw4r, A57 model (llvm-mca, devkitA64 -O3 -mcpu=cortex-a57): this form ~110 cycles a call; a float64x2 NEON
+ * form ~145 (the A57's vector float conversions take three issue cycles each); the scalar body more.]
+ * Where fma is not a single instruction (not AArch64, no __FP_FAST_FMA) or NL_PS_SCALAR (the tests' other build): the
+ * scalar body. */
+#ifndef NL_PS_FAST_HIT
+#define NL_PS_FAST_HIT() ((void)0)  /* tests count the calls the fused form took */
+#endif
+#if (defined(__aarch64__) || defined(__FP_FAST_FMA)) && !defined(NL_PS_SCALAR)
+#define NL_PS_FUSED 1
+/* the scalar body out of line: inputs with an inf or NaN (or a product that overflows) are rare */
+static __attribute__((noinline, cold)) int nl_ps_mtx_concat_slow(Cpu* c, uint32_t k_unit) { return nl_ps_mtx_concat(c, k_unit); }
+/* p: inside a range nl_range_ok passed, through the window (one 128 MiB block: its bytes are p[0..n) whatever the offset) */
+static inline __attribute__((always_inline)) float nl_f_rd(const uint8_t* p) { uint32_t v; memcpy(&v, p, 4); return u32_as_f32(__builtin_bswap32(v)); }
+/* 1 for an all-ones exponent (inf, NaN) */
+static inline __attribute__((always_inline)) uint32_t nl_f_bad(float f) { return ((f32_as_u32(f) & 0x7f800000u) + 0x00800000u) >> 31; }
+/* psq_st of a finite float */
+static inline __attribute__((always_inline)) void nl_f_st(uint8_t* p, float f) {
+    uint32_t w = f32_as_u32(f);
+    w = w & 0x7f800000u ? w : w & 0x80000000u;
+    w = __builtin_bswap32(w);
+    memcpy(p, &w, 4);
+}
+#endif
+static inline int nl_ps_mtx_concat_v(Cpu* c, uint32_t k_unit) {
+#ifdef NL_PS_FUSED
+    uint8_t* const B = GUEST_BASE;
+    const uint32_t a = c->r[3], b = c->r[4], ab = c->r[5];
+    if (!nl_gqr0_floats(c) || !nl_range_ok(a, 48) || !nl_range_ok(b, 48) || !nl_range_ok(ab, 48) || !nl_range_ok(k_unit, 8)) return 0;
+    const uint8_t* const pa = B + (a & 0x3fffffffu);
+    const uint8_t* const pb = B + (b & 0x3fffffffu);
+    uint8_t* const pd = B + (ab & 0x3fffffffu);
+    const uint8_t* const pu = B + (k_unit & 0x3fffffffu);
+    float bm[12], am[12], o[12];
+    for (int i = 0; i < 12; i++) { bm[i] = nl_f_rd(pb + 4 * i); am[i] = nl_f_rd(pa + 4 * i); }
+    const double u0 = nl_f_rd(pu), u1 = nl_f_rd(pu + 4);
+    /* row r of ab, lane j of its two pairs: left = b0j a0 + b2j a1 + b4j a2, right = b1j a0 + b3j a1 + b5j a2 + uj a3
+     * (bKj: b's pair K, lane j), to_single after each step, in the scalar body's order */
+    for (int r = 0; r < 3; r++) {
+        const float a0 = am[4 * r];
+        const double a1 = am[4 * r + 1], a2 = am[4 * r + 2], a3 = am[4 * r + 3];
+        for (int j = 0; j < 2; j++) {
+            double l = bm[j] * a0, q = bm[2 + j] * a0;
+            l = (float)__builtin_fma((double)bm[4 + j], a1, l);
+            q = (float)__builtin_fma((double)bm[6 + j], a1, q);
+            o[4 * r + j] = (float)__builtin_fma((double)bm[8 + j], a2, l);
+            q = (float)__builtin_fma((double)bm[10 + j], a2, q);
+            o[4 * r + 2 + j] = (float)__builtin_fma(j ? u1 : u0, a3, q);
+        }
+    }
+    uint32_t bad = 0;
+    for (int i = 0; i < 12; i++) bad |= nl_f_bad(o[i]);
+    if (__builtin_expect(bad, 0)) return nl_ps_mtx_concat_slow(c, k_unit);
+    NL_PS_FAST_HIT();
+    for (int i = 0; i < 12; i++) nl_f_st(pd + 4 * i, o[i]);
+    c->f[1] = am[2]; c->p[1] = am[3];
+    c->f[2] = o[8]; c->p[2] = o[9];
+    c->p[14] = o[5]; c->p[15] = o[7]; c->p[31] = u1;
+    return 1;
+#else
+    return nl_ps_mtx_concat(c, k_unit);
+#endif
+}
+
 /* ---- ps_mtx_copy: PSMTXCopy(src, dst), six pairs in the game's order (dst may overlap src) ----
  * A float loaded by psq_l and stored by psq_st comes back as its own bits (a NaN's included: single_to_double and
  * double_to_single keep them), except a denormal, which psq_st flushes to a zero of its sign: so each word is copied as
@@ -955,26 +1037,79 @@ static inline __attribute__((always_inline)) int nl_gx_state(const Cpu* c, uint8
 /* a register went to the chip: the next draw needs the flush primitive */
 #define NL_GX_SENT() nl_wr16(B, gx + 2, 0)
 
+/* ---- NlPw (kirbynw4r): a row's pipe bytes through the linear window with one test ----
+ * Every pipe store of a row is wr8/wr32 at the port, whose inline path (cpu.h pipe_append, WII_RECOMP_PIPE_INLINE)
+ * tests the window (lin_end - lin_at >= n), stores the bytes at lin_at and moves lin_at: lin_at and lin_end are read
+ * again after every guest store (a char store may alias them), and on the A57 each reload of lin_at waits on the
+ * store just made. A row with p->w set instead writes at a cursor in a register and moves lin_at once at the end
+ * (nl_pw_close). That is the same bytes at the same places and the same lin_at, when the window held room for every
+ * byte the row can send at its start: nl_pw_open(bound) takes the cursor only then (else 0: the row's stores one by
+ * one, the original path). Nothing in between may look at lin_at: no hardware access but the pipe's. A row that
+ * makes a checked read which may reach the hardware (nl_pw_rd32) moves lin_at first and goes on one store at a time
+ * (a hardware access may settle or close the window, gx_fifo.c). Bytes the commands thread may read: published at
+ * the end, as WII_SWHD_FIFO_FAST's runs publish theirs. */
+typedef struct { uint8_t* w; } NlPw;
+#ifndef NL_PW_TAKEN
+#define NL_PW_TAKEN() ((void)0)  /* tests count the calls that took the cursor */
+#endif
+static inline __attribute__((always_inline)) uint8_t* nl_pw_open(uintptr_t bound) {
+#ifdef WII_RECOMP_PIPE_INLINE
+    uint8_t* at = __atomic_load_n(&gx_pipe.lin_at, __ATOMIC_RELAXED);
+    uint8_t* end = __atomic_load_n(&gx_pipe.lin_end, __ATOMIC_RELAXED);
+    if ((uintptr_t)end - (uintptr_t)at < bound) return 0;
+    NL_PW_TAKEN();
+    return at;
+#else
+    (void)bound;
+    return 0;
+#endif
+}
+static inline __attribute__((always_inline)) void nl_pw_close(NlPw* p) {
+#ifdef WII_RECOMP_PIPE_INLINE
+    if (p->w) { __atomic_store_n(&gx_pipe.lin_at, p->w, __ATOMIC_RELAXED); p->w = 0; }
+#else
+    (void)p;
+#endif
+}
+static inline __attribute__((always_inline)) void nl_pw8(NlPw* p, uint32_t v) {
+    if (p->w) *p->w++ = (uint8_t)v; else wii_pipe_put8(v);
+}
+static inline __attribute__((always_inline)) void nl_pw32(NlPw* p, uint32_t v) {
+    if (p->w) { const uint32_t s = __builtin_bswap32(v); memcpy(p->w, &s, 4); p->w += 4; } else wii_pipe_put32(v);
+}
+static inline __attribute__((always_inline)) void nl_pw_bp(NlPw* p, uint32_t v) { nl_pw8(p, 0x61); nl_pw32(p, v); }
+static inline __attribute__((always_inline)) void nl_pw_cp(NlPw* p, uint32_t reg, uint32_t v) { nl_pw8(p, 8); nl_pw8(p, reg); nl_pw32(p, v); }
+static inline __attribute__((always_inline)) void nl_pw_xf(NlPw* p, uint32_t reg, uint32_t v) { nl_pw8(p, 0x10); nl_pw32(p, reg); nl_pw32(p, v); }
+/* a checked read (rd32: the hardware block goes to hw_read) */
+static inline __attribute__((always_inline)) uint32_t nl_pw_rd32(NlPw* p, uint32_t a) {
+    if (__builtin_expect(is_hardware(a), 0)) nl_pw_close(p);
+    return rd32(a);
+}
+/* the most gx_set_dirty_state sends: texture coordinate scales 2 x 5 bytes for up to 7 indirect and 16 stages (230),
+ * BP mask 5, vertex descriptor 21, formats 8 x 18 + 1, colours / counts / matrices 4 x 9 + 9 + 4 x 9 + 9 + 8 x 18,
+ * matrix indices 30, viewport 29, projection 33: 727 bytes */
+#define NL_GX_DIRTY_MAX 768u
+
 /* ---- gx_set_dirty_state: __GXSetDirtyState, everything a draw must send first ---- */
 /* one coordinate's size and wrap bits from a map's (BP 0x30 / 0x31 pairs). `map` may be any value the state holds: its
  * two loads keep the translation's checked form. */
-static inline void nl_gx_su_ts(uint8_t* B, uint32_t gx, uint32_t map, uint32_t coord) {
+static inline __attribute__((always_inline)) void nl_gx_su_ts(NlPw* p, uint8_t* B, uint32_t gx, uint32_t map, uint32_t coord) {
     const uint32_t t = gx + 4 * coord, m = gx + 4 * map;
-    const uint32_t size = rd32(m + 0x564);
+    const uint32_t size = nl_pw_rd32(p, m + 0x564);
     uint32_t s = nl_ins(nl_rd32(B, t + 0x108), size & 0x3FF, 0, 16, 31);
     nl_wr32(B, t + 0x108, s);
     uint32_t v = nl_ins(nl_rd32(B, t + 0x128), (size >> 10) & 0x3FF, 0, 16, 31);
     nl_wr32(B, t + 0x128, v);
-    const uint32_t wrap = rd32(m + 0x584);
+    const uint32_t wrap = nl_pw_rd32(p, m + 0x584);
     s = nl_ins(s, (wrap & 3) == 1, 16, 15, 15);
     nl_wr32(B, t + 0x108, s);
     v = nl_ins(v, ((wrap >> 2) & 3) == 1, 16, 15, 15);
     nl_wr32(B, t + 0x128, v);
-    nl_gx_bp(s);
-    nl_gx_bp(v);
+    nl_pw_bp(p, s);
+    nl_pw_bp(p, v);
     NL_GX_SENT();
 }
-static inline void nl_gx_su_tex_regs(uint8_t* B, uint32_t gx) {
+static inline __attribute__((always_inline)) void nl_gx_su_tex_regs(NlPw* p, uint8_t* B, uint32_t gx) {
     if (nl_rd32(B, gx + 0x5E4) == 0xFF) return;
     const uint32_t counts = nl_rd32(B, gx + 0x254);
     const uint32_t stages = ((counts >> 10) & 15) + 1, indirect = (counts >> 16) & 7;
@@ -985,50 +1120,52 @@ static inline void nl_gx_su_tex_regs(uint8_t* B, uint32_t gx) {
             map = order & 7;
             coord = (order >> 3) & 7;
         }
-        if (!(nl_rd32(B, gx + 0x5E4) & (1u << coord))) nl_gx_su_ts(B, gx, map, coord);
+        if (!(nl_rd32(B, gx + 0x5E4) & (1u << coord))) nl_gx_su_ts(p, B, gx, map, coord);
     }
     for (uint32_t i = 0; i < stages; i++) {
         map = nl_rd32(B, gx + 0x5A4 + 4 * i) & ~0x100u;
         const uint32_t order = nl_rd32(B, gx + 0x150 + 4 * (i >> 1));
         coord = (i & 1 ? order >> 15 : order >> 3) & 7;
         if (map != 0xFF && !(nl_rd32(B, gx + 0x5E4) & (1u << coord)) && (nl_rd32(B, gx + 0x5E8) & (1u << i)))
-            nl_gx_su_ts(B, gx, map, coord);
+            nl_gx_su_ts(p, B, gx, map, coord);
     }
 }
-static inline int nl_gx_set_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32_t t_nrm, int32_t t_tex, int32_t k_half, int32_t k_zofs) {
+static inline __attribute__((always_inline)) int nl_gx_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32_t t_nrm, int32_t t_tex, int32_t k_half, int32_t k_zofs,
+                                                                int fast) {
     NL_GX(k);
     const uint32_t r2 = c->r[2], r13 = c->r[13];
     if (!nl_range_ok(r13 + (uint32_t)t_comp, 4) || !nl_range_ok(r13 + (uint32_t)t_nrm, 4) || !nl_range_ok(r13 + (uint32_t)t_tex, 4) ||
         !nl_range_ok(r2 + (uint32_t)k_half, 4) || !nl_range_ok(r2 + (uint32_t)k_zofs, 4) || !nl_gqr0_floats(c)) return 0;
+    NlPw pw = {fast ? nl_pw_open(NL_GX_DIRTY_MAX) : 0}, *const p = &pw;
     const uint32_t dirty = nl_rd32(B, gx + 0x5FC);
     nl_wr32(B, c->r[R1] + 4, c->lr);
-    if (dirty & 1) nl_gx_su_tex_regs(B, gx);
+    if (dirty & 1) nl_gx_su_tex_regs(p, B, gx);
     /* bit 2 (0x2): __GXUpdateBPMask, an empty function in this SDK build (the shape checks it) */
     if (dirty & 4) {
-        nl_gx_bp(nl_rd32(B, gx + 0x254));
+        nl_pw_bp(p, nl_rd32(B, gx + 0x254));
         NL_GX_SENT();
     }
     if (dirty & 8) {  /* the vertex descriptor, and how many colours, normals and coordinates it has */
         const uint32_t lo = nl_rd32(B, gx + 0x14), hi = nl_rd32(B, gx + 0x18);
-        nl_gx_cp(0x50, lo);
-        nl_gx_cp(0x60, hi);
+        nl_pw_cp(p, 0x50, lo);
+        nl_pw_cp(p, 0x60, hi);
         const uint32_t normals = nl_rd8(B, gx + 0x525) ? 2 : nl_rd8(B, gx + 0x524) != 0;
         const uint32_t colors = (33 - nl_clz((lo >> 13) & 15)) >> 1, coords = 33 - nl_clz(hi & 0xFFFF);
-        nl_gx_xf(0x1008, ((coords << 3) & ~15u) | colors | (normals << 2));
+        nl_pw_xf(p, 0x1008, ((coords << 3) & ~15u) | colors | (normals << 2));
         nl_wr16(B, gx + 2, 1);
     }
     if (dirty & 0x10) {  /* the vertex formats that changed */
         uint32_t left = nl_rd8(B, gx + 0x5FB), i = 0;
         do {
             if (left & 1) {
-                nl_gx_cp(i | 0x70, nl_rd32(B, gx + 0x1C + 4 * i));
-                nl_gx_cp(i | 0x80, nl_rd32(B, gx + 0x3C + 4 * i));
-                nl_gx_cp(i | 0x90, nl_rd32(B, gx + 0x5C + 4 * i));
+                nl_pw_cp(p, i | 0x70, nl_rd32(B, gx + 0x1C + 4 * i));
+                nl_pw_cp(p, i | 0x80, nl_rd32(B, gx + 0x3C + 4 * i));
+                nl_pw_cp(p, i | 0x90, nl_rd32(B, gx + 0x5C + 4 * i));
             }
             left >>= 1;
             i++;
         } while (left);
-        wii_pipe_put8(0);
+        nl_pw8(p, 0);
         nl_wr8(B, gx + 0x5FB, 0);
     }
     if ((dirty & 0x18) && nl_rd16(B, gx + 4)) {  /* the flush primitive's bytes a vertex */
@@ -1042,23 +1179,23 @@ static inline int nl_gx_set_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32
     }
     if (dirty & 0xFFFFFF00u) {
         for (uint32_t i = 0; i < 4; i++)  /* ambient and material colours */
-            if (dirty & (0x100u << i)) nl_gx_xf(0x100A + i, nl_rd32(B, gx + 0xA8 + 4 * i));
-        if (dirty & 0x01000000u) nl_gx_xf(0x1009, (nl_rd32(B, gx + 0x254) >> 4) & 7);
+            if (dirty & (0x100u << i)) nl_pw_xf(p, 0x100A + i, nl_rd32(B, gx + 0xA8 + 4 * i));
+        if (dirty & 0x01000000u) nl_pw_xf(p, 0x1009, (nl_rd32(B, gx + 0x254) >> 4) & 7);
         for (uint32_t n = (dirty >> 12) & 15, i = 0; n; n >>= 1, i++)
-            if (n & 1) nl_gx_xf(0x100E + i, nl_rd32(B, gx + 0xB8 + 4 * i));
-        if (dirty & 0x02000000u) nl_gx_xf(0x103F, nl_rd32(B, gx + 0x254) & 15);
+            if (n & 1) nl_pw_xf(p, 0x100E + i, nl_rd32(B, gx + 0xB8 + 4 * i));
+        if (dirty & 0x02000000u) nl_pw_xf(p, 0x103F, nl_rd32(B, gx + 0x254) & 15);
         for (uint32_t n = (dirty >> 16) & 0xFF, i = 0; n; n >>= 1, i++)
             if (n & 1) {
-                nl_gx_xf(0x1040 + i, nl_rd32(B, gx + 0xC8 + 4 * i));
-                nl_gx_xf(0x1050 + i, nl_rd32(B, gx + 0xE8 + 4 * i));
+                nl_pw_xf(p, 0x1040 + i, nl_rd32(B, gx + 0xC8 + 4 * i));
+                nl_pw_xf(p, 0x1050 + i, nl_rd32(B, gx + 0xE8 + 4 * i));
             }
         if (dirty & 0x04000000u) {  /* matrix indices, to both units that keep them */
             const uint32_t a = nl_rd32(B, gx + 0x80), b = nl_rd32(B, gx + 0x84);
-            nl_gx_cp(0x30, a);
-            nl_gx_xf(0x1018, a);
+            nl_pw_cp(p, 0x30, a);
+            nl_pw_xf(p, 0x1018, a);
             nl_wr16(B, gx + 2, 1);
-            nl_gx_cp(0x40, b);
-            nl_gx_xf(0x1019, b);
+            nl_pw_cp(p, 0x40, b);
+            nl_pw_xf(p, 0x1019, b);
         }
         if (dirty & 0x10000000u) {  /* the viewport: left, top, width, height, near, far, and the depth scale / offset */
             const double half = nl_ldf(B, r2 + (uint32_t)k_half), zofs = nl_ldf(B, gx + 0x55C), scale = nl_ldf(B, gx + 0x560);
@@ -1072,25 +1209,33 @@ static inline int nl_gx_set_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32
             x = to_single(origin + x);
             y = to_single(origin + y);
             const double z = to_single(zf + zofs);
-            wii_pipe_put8(0x10);
-            wii_pipe_put32(0x0005101A);
-            wii_pipe_put32(f32_as_u32((float)sx));
-            wii_pipe_put32(f32_as_u32((float)sy));
-            wii_pipe_put32(f32_as_u32((float)sz));
-            wii_pipe_put32(f32_as_u32((float)x));
-            wii_pipe_put32(f32_as_u32((float)y));
-            wii_pipe_put32(f32_as_u32((float)z));
+            nl_pw8(p, 0x10);
+            nl_pw32(p, 0x0005101A);
+            nl_pw32(p, f32_as_u32((float)sx));
+            nl_pw32(p, f32_as_u32((float)sy));
+            nl_pw32(p, f32_as_u32((float)sz));
+            nl_pw32(p, f32_as_u32((float)x));
+            nl_pw32(p, f32_as_u32((float)y));
+            nl_pw32(p, f32_as_u32((float)z));
         }
         if (dirty & 0x08000000u) {  /* the projection: six floats as psq_st sends them, then its kind */
-            wii_pipe_put8(0x10);
-            wii_pipe_put32(0x00061020);
-            for (uint32_t i = 0; i < 24; i += 4) wii_pipe_put32(nl_flush_word(nl_rd32(B, gx + 0x52C + i)));
-            wii_pipe_put32(nl_rd32(B, gx + 0x528));
+            nl_pw8(p, 0x10);
+            nl_pw32(p, 0x00061020);
+            for (uint32_t i = 0; i < 24; i += 4) nl_pw32(p, nl_flush_word(nl_rd32(B, gx + 0x52C + i)));
+            nl_pw32(p, nl_rd32(B, gx + 0x528));
         }
         nl_wr16(B, gx + 2, 1);
     }
     nl_wr32(B, gx + 0x5FC, 0);
+    nl_pw_close(p);
     return 1;
+}
+static inline int nl_gx_set_dirty_state(Cpu* c, int32_t k, int32_t t_comp, int32_t t_nrm, int32_t t_tex, int32_t k_half, int32_t k_zofs) {
+    return nl_gx_dirty_state(c, k, t_comp, t_nrm, t_tex, k_half, k_zofs, 0);
+}
+/* gx_set_dirty_state_v (batch nw4r1, kirbynw4r): the same, its pipe bytes written through one window test (NlPw) */
+static inline int nl_gx_set_dirty_state_v(Cpu* c, int32_t k, int32_t t_comp, int32_t t_nrm, int32_t t_tex, int32_t k_half, int32_t k_zofs) {
+    return nl_gx_dirty_state(c, k, t_comp, t_nrm, t_tex, k_half, k_zofs, 1);
 }
 
 /* ---- gx_begin: GXBegin(r3 primitive, r4 format, r5 vertices), nothing dirty ---- */
