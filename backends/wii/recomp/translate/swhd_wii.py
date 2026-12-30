@@ -31,6 +31,8 @@ generic set on; its address lines are the rows the title expects), WII_RECOMP_NA
 Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX_WII_TICK_CORE.
 NX_WII_TICK_DEADLINE=1 (run time, default off): the ticker asks for a check only when something is due, 1 ms apart at
 most (interrupts.c). WII_SWHD_HOOK_LAZY_CR=1 (translation, default off): see HOOK_LAZY_CR.
+WII_REGCC=1 (translation, default off; kirbyregcc): SWHD's register calling convention (swhd-base tools/recomp/regcc.py,
+word SWHD_REGCC): s_X_rc(Cpu*, r3..r9) returning r3/r4 for the functions it can prove, s_X the register-file wrapper.
 """
 import os
 import re
@@ -45,6 +47,14 @@ sys.path.insert(0, str(HERE))
 import yoshicpu  # noqa: E402
 if yoshicpu.active():
     yoshicpu.drop_codegen2_words()
+
+
+# (kirbyregcc) WII_REGCC=1: SWHD's own word, read when its modules load (below).
+REGCC = os.environ.get("WII_REGCC", "0") == "1"
+if REGCC:
+    if os.environ.get("WII_SWHD_BISECT_BUILD") == "1":
+        sys.exit("swhd_wii.py: WII_REGCC=1 and WII_SWHD_BISECT_BUILD=1: one or the other (the fast bodies have no bisect check)")
+    os.environ["SWHD_REGCC"] = "1"
 
 
 def option(name, default=None):
@@ -321,8 +331,15 @@ class WiiRecompiler(recomp.Recompiler):
     def emit_function(self, start):
         text, count = super().emit_function(start)
         if GQR0_STATIC and text:
-            text = swhd_gqr.transform(text)
+            if REGCC and REGCC_WRAPPER in text:  # (kirbyregcc) the fast body, then its wrapper
+                at = text.rindex("\nvoid f_", 0, text.index(REGCC_WRAPPER))
+                text = swhd_gqr.transform(text[:at], ret="return PPC_RC_RET;") + text[at:]
+            else:
+                text = swhd_gqr.transform(text)
         return text, count
+
+
+REGCC_WRAPPER = "{ /* regcc wrapper */"
 
 
 def merge_tables(r, kept, banned):
@@ -428,8 +445,8 @@ _RENAMES = [
     (re.compile(r"c->cr\b"), "c->crb"),
     (re.compile(r"c->xer_(so|ov|ca)\b"), r"c->\1"),
     (re.compile(r"c->gqr\[(\d+)\]"), lambda m: "c->spr[%d]" % (912 + int(m.group(1)))),
-    (re.compile(r"\bf_([0-9A-F]{8})(_orig)?\b"), r"s_\1\2"),
-    (re.compile(r"\bfi_([0-9A-F]{8})\b"), r"si_\1"),
+    (re.compile(r"\bf_([0-9A-F]{8})(_orig|_rc)?\b"), r"s_\1\2"),
+    (re.compile(r"\bfi_([0-9A-F]{8})(_rc)?\b"), r"si_\1\2"),
 ]
 
 
@@ -538,6 +555,8 @@ def write_title(generated, swhd_out, r, bodies, kept):
         funcs = "#define WII_SWHD_JT_SWITCH 1\n" + funcs
     if NONLEAF_SP:  # (for the run log: swhd_glue_title.h names it)
         funcs = "#define WII_SWHD_NONLEAF_SP 1\n" + funcs
+    if REGCC:  # (kirbyregcc; funcs.h defines SWHD_REGCC itself when a function is fast)
+        funcs = "#define WII_REGCC 1\n" + funcs
     funcs = fit(funcs.replace('#include "inline_leaves.h"', '#include "swhd_inline_leaves.h"'))
     hooks = sorted(set(r.hooks))
     funcs += "\n" + "".join("void hook_%08X(Cpu* c);\n" % a for a in hooks)

@@ -107,6 +107,22 @@ static __attribute__((noinline, cold, unused)) void swhd_cold_here(void) { __asm
         }                                                                     \
     } while (0)
 
+/* (wii, kirbyregcc) WII_REGCC=1 at translation (swhd-base regcc.py): a fast body s_X_rc(c, r3..r9) has r3-r9 only in
+ * its parameters. Its entry check stores them in the register file before the poll (the handler, a context save or a
+ * thread switch sees the whole file, as at any entry) and reads them back after it (the handler or the context that
+ * was loaded may have changed them); no tail call to swhd_poll_again, the signature is not Cpu*'s. The two forms poll
+ * as PPC_ENTER and PPC_ENTER_FN do: once, or (the frame-free form, which PPC_ENTER_FN enters again) until clear. */
+#ifndef PPC_ENTER_RC  /* (a test may give its own: test_recomp_regcc.py's mutant) */
+#define PPC_ENTER_RC(a) do {                                                  \
+        if (__builtin_expect(c->preempt, 0)) { PPC_RC_SPILL(c); swhd_poll(c); PPC_RC_FILL(c); } \
+    } while (0)
+#endif
+#ifndef PPC_ENTER_FN_RC
+#define PPC_ENTER_FN_RC(a) do {                                               \
+        while (__builtin_expect(c->preempt, 0)) { PPC_RC_SPILL(c); swhd_poll(c); PPC_RC_FILL(c); } \
+    } while (0)
+#endif
+
 /* Callee-saved registers held in locals across a call (SWHD's leaflocal.py). The default trusts the PowerPC EABI
  * as SWHD's Switch build does. WII_SWHD_SAFE_EABI: SWHD's desktop form (written back before a call, read again
  * after). WII_SWHD_NONLEAF_CHECK: written back, and a callee that changed one is reported (swhd_keep_failed).
