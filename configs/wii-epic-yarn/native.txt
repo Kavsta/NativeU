@@ -76,3 +76,7 @@ batch sdk1 off
 batch sdk2 off
 8066EF10 ps_mtx_trans_apply
 8066EF90 ps_mtx_scale_apply
+
+# nw4r1 (kirbynw4r): faster forms of rows above, bit-exact with them (on: they stand in for those rows; at run time
+# WII_NATIVE_OFF=nw4r1 gives the rows back). ps_mtx_concat_v: PSMTXConcat with fused multiply-adds (8066E910 above).
+batch nw4r1 off

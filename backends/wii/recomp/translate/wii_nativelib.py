@@ -58,8 +58,11 @@ MIN_WORDS = 12
 
 class Row:
     def __init__(self, name, words, crc, body=None, calls=None, cold=(), helper="", note="", params=None, variants=(),
-                 exact=True, span=None, batch=None, shape_enough=False):
+                 exact=True, span=None, batch=None, shape_enough=False, over=None):
         self.name, self.words, self.crc, self.body = name, words, crc, body
+        # another row's name: this one stands in for it (same shape, the same work another way) where both are on, and
+        # with its own run-time state off runs that row (its state, guard and body), not the game's code
+        self.over = over
         self.calls = calls or {}
         self.cold = tuple(cold)  # calls made only where the body hands back to the game's code: any target will do
         self.helper, self.note = helper, note
@@ -230,6 +233,31 @@ ROWS += [
     _ps("ps_mtx_scale_apply", 22, 0x85A3B091, "RVL SDK PSMTXScaleApply", batch="sdk2"),
 ]
 
+# kirbynw4r: faster forms of rows above (`over`), bit-exact with them (runtime/swhd/wii_nativelib.h). Batch nw4r1: off
+# unless the profile turns it on; WII_NATIVE_OFF=nw4r1 (or the row) at run time gives back the row it stands over.
+ROWS += [
+    # -- batch nw4r1
+    Row("ps_mtx_concat_v", 51, 0x44B4E579, params={"k_unit": ("abs", 4, 7)}, batch="nw4r1", over="ps_mtx_concat", body="""\
+    if (__builtin_expect(!nl_ps_mtx_concat_v(c, %(k_unit)s), 0)) { NL_FALLBACK(%(id)s); %(game)s(c); return; }
+""", note="RVL SDK PSMTXConcat, fused form (AArch64 / FMA hosts; elsewhere the scalar body)"),
+]
+
+
+def _over(base_name, name, batch, note):
+    """a row over another with the same shape, callees, span and params; body nl_<name>(c, the base's arguments)"""
+    base = next(r for r in ROWS if r.name == base_name)
+    body = base.body.replace("nl_%s(" % base_name, "nl_%s(" % name)
+    assert body != base.body
+    return Row(name, base.words, base.crc, body=body, calls=base.calls, cold=base.cold, params=base.params,
+               variants=base.variants, span=base.span, batch=batch, over=base_name, note=note)
+
+
+ROWS += [
+    # -- batch nw4r1
+    _over("gx_set_dirty_state", "gx_set_dirty_state_v", "nw4r1",
+          "GX __GXSetDirtyState, its pipe bytes through one window test (WII_RECOMP_PIPE_INLINE builds)"),
+]
+
 # Functions the bodies above stand in for without being rows: only shapes. `exact`: CRC of the raw words, for the ones
 # too short for a shape.
 
@@ -261,6 +289,7 @@ PARTS = {p.name: p for p in [
 ]}
 BATCHES = tuple(sorted({r.batch for r in ROWS if r.batch}))
 BY_NAME = {r.name: r for r in ROWS}
+# (rows over others are tried first: row_for sorts on r.over, a stable sort over ROWS as it stands)
 ROW_ID = {r.name: i for i, r in enumerate(ROWS)}
 # Rows shorter than MIN_WORDS are matched on their exact words too (EXACT_WORDS[name] = CRC of the raw words).
 EXACT_WORDS = {"ps_mtx_copy": {0x90AEAA44}, "c_strlen": {0xDC373D17}}  # row name -> raw CRCs (one per variant)
@@ -575,7 +604,7 @@ def row_for(text, words_at=None):
     addr, words = text_words(text)
     if not words:
         return None
-    for r in ROWS:
+    for r in sorted(ROWS, key=lambda r: not r.over):
         if r.name not in ENABLED or r.body is None:
             continue
         if not any(len(words) == n for n, _ in r.shapes()) or not has_shape(r, words, addr):
@@ -603,8 +632,16 @@ def body_text(row, addr, head, game_text, words, words_at=None):
     game = "static __attribute__((noinline, cold)) " + game_text.replace(head, "void %s(Cpu* __restrict c) {\n" % game_name, 1)
     rid = ROW_ID[row.name]
     values = dict(param_values(row, words, addr, words_at), game=game_name, id=rid)
-    check = ("    if (__builtin_expect(wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { %s(c); return; }\n"
-             "    if (__builtin_expect(wii_nl_count, 0)) wii_nl_hit(%d);\n" % (rid, rid, game_name, rid))
+    off = "%s(c); return;" % game_name
+    if row.over and ENABLED and row.over in ENABLED:  # off: the row it stands over (its own state, count, guard, body)
+        base = BY_NAME[row.over]
+        bid = ROW_ID[base.name]
+        bvalues = dict(param_values(base, words, addr, words_at), game=game_name, id=bid)
+        off = ("\n        if (__builtin_expect(wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { %s(c); return; }\n"
+               "        if (__builtin_expect(wii_nl_count, 0)) wii_nl_hit(%d);\n        {\n%s        }\n        return;\n    "
+               % (bid, bid, game_name, bid, "".join("    " + ln + "\n" for ln in (base.body % bvalues).splitlines())))
+    check = ("    if (__builtin_expect(wii_nl_state[%d] != 1, 0) && !wii_nl_on(%d)) { %s }\n"
+             "    if (__builtin_expect(wii_nl_count, 0)) wii_nl_hit(%d);\n" % (rid, rid, off, rid))
     enter = "    PPC_ENTER_FN(0x%08Xu, f_%08X);\n" % (addr, addr)
     return (RUNTIME_INCLUDE + row.helper + game + "\n" + head + enter + check +
             "    /* wii_nativelib row %s at %08X */\n" % (row.name, addr) + row.body % values + "}")
@@ -677,6 +714,7 @@ def report(expected=()):
         at = STATS["rows"].get(r.name, [])
         lines.append("  %-22s %s" % (r.name, " ".join("%08X" % a for a in at) if at else "-"))
     placed = {(a, n) for n, v in STATS["rows"].items() for a in v}
+    placed |= {(a, BY_NAME[n].over) for a, n in placed if BY_NAME[n].over}  # a row over another places that one too
     for a, n in expected:
         if n in ENABLED and (a, n) not in placed:
             lines.append("  MISSING title row %s at %08X (its code differs from the row's shape)" % (n, a))
