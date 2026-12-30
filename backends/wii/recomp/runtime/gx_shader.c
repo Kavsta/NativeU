@@ -9,6 +9,7 @@
 
 #include "gx_backend.h"
 #include "gx_hash.h"
+#include "gx_uber.h"
 
 enum { SHADER_TEXT_BYTES = 64 * 1024, FIRST_SLOTS = 256 };
 
@@ -36,6 +37,10 @@ static unsigned built_count, built_capacity;
 
 static Cache fragment_shaders = {.key_bytes = sizeof(FragmentKey)}, vertex_shaders = {.key_bytes = sizeof(VertexKey)};
 static Cache programs = {.key_bytes = sizeof(ProgramKey)};
+// The program last asked for by a draw, which an ubershader's recipe is named by (gx_shader_recipe).
+static ProgramKey in_use;
+static int anything_used, preparing;
+static unsigned blocks_sent;  // Each block sent at least once (gx_constants_send), by bit.
 
 void gx_text_add(ShaderText *text, const char *format, ...) {
   va_list arguments;
@@ -96,6 +101,18 @@ static unsigned find(const Cache *cache, const void *key) { return cache->slots 
 // again by each program that has it, so the counts of those left out run high in such tests.)
 unsigned gx_shader_fallbacks, gx_shader_fallbacks_none, gx_shader_vertex_fallbacks, gx_shader_vertex_fallbacks_none;
 static int fallback_on = -1;
+// WII_RECOMP_UBERSHADER=1 (NX_WII_UBERSHADER on the Switch): a program whose exact vertex or fragment stage is
+// missing is drawn with the ubershader pair (gx_uber.h) before any stand-in is tried; the key goes to the
+// ubershader's block with each draw that changes it. Its recipe is noted as any other's. The order is the
+// exact stages, then the ubershader, then the stand-ins (with the word above), then leaving the draws out.
+// gx_shader_uber_keys counts the programs drawn so.
+unsigned gx_shader_uber_keys;
+static int uber_on;
+static GxStage uber_stages[1 + GX_UBER_VARIANTS];  // The vertex one, then each fragment variant. 0: none.
+static uint8_t uber_tried[1 + GX_UBER_VARIANTS];
+static GxShader uber_programs[GX_UBER_VARIANTS];
+// Whether each key's own stage is there, kept apart as its stage may be stood in for (exact_stage).
+static Cache exact_fragments = {.key_bytes = sizeof(FragmentKey)}, exact_vertices = {.key_bytes = sizeof(VertexKey)};
 static uint32_t withhold[2];  // By GX_STAGE_VERTEX or GX_STAGE_FRAGMENT.
 
 static uint32_t number_word(const char *name) {
@@ -109,8 +126,12 @@ static void fallback_decide(void) {
   fallback_on = word && word[0] == '1';
   withhold[GX_STAGE_FRAGMENT] = number_word("WII_RECOMP_SHADER_WITHHOLD");
   withhold[GX_STAGE_VERTEX] = number_word("WII_RECOMP_SHADER_WITHHOLD_VERTEX");
-  if (fallback_on || withhold[0] || withhold[1]) {
-    fprintf(stderr, "shader: fallback %s, withhold %u, vertex %u\n", fallback_on ? "on" : "off", withhold[GX_STAGE_FRAGMENT], withhold[GX_STAGE_VERTEX]);
+  const char *uber = getenv("WII_RECOMP_UBERSHADER");
+  if (!uber) uber = getenv("NX_WII_UBERSHADER");
+  uber_on = uber && uber[0] == '1';
+  if (fallback_on || uber_on || withhold[0] || withhold[1]) {
+    fprintf(stderr, "shader: fallback %s, ubershader %s, withhold %u, vertex %u\n", fallback_on ? "on" : "off", uber_on ? "on" : "off",
+            withhold[GX_STAGE_FRAGMENT], withhold[GX_STAGE_VERTEX]);
   }
 }
 
@@ -193,9 +214,78 @@ static unsigned vertex_shader(const VertexKey *key) {
   return shader;
 }
 
+// A key's own stage, and whether it's missing: withheld, or one the backend couldn't make. Kept by key, so
+// the backend is asked once.
+static unsigned exact_stage(int kind, const void *key, int *missing) {
+  static char characters[SHADER_TEXT_BYTES];
+  Cache *cache = kind == GX_STAGE_VERTEX ? &exact_vertices : &exact_fragments;
+  unsigned found = find(cache, key);
+  if (!found) {
+    ShaderText text = {characters, 0, sizeof characters};
+    if (kind == GX_STAGE_VERTEX) gx_transform_write_shader(key, &text);
+    else gx_tev_write_shader(&((const FragmentKey *)key)->tev, ((const FragmentKey *)key)->bounding_box, &text);
+    unsigned shader = gx_backend->stage_compile(kind, characters);
+    int absent = (withhold[kind] && text_hash(characters) % withhold[kind] == 0) || stage_unusable(shader);
+    found = shader << 1 | (unsigned)absent;  // Never 0: a shader of 0 is unusable, so absent.
+    store(cache, key, found);
+  }
+  *missing = (int)(found & 1);
+  return found >> 1;
+}
+
+// The vertex ubershader (variant -1) or a fragment one, made once; 0 if the backend lacks it.
+static GxStage uber_stage(int variant) {
+  static char characters[SHADER_TEXT_BYTES];
+  int slot = variant + 1, kind = variant < 0 ? GX_STAGE_VERTEX : GX_STAGE_FRAGMENT;
+  if (!uber_tried[slot]) {
+    ShaderText text = {characters, 0, sizeof characters};
+    if (variant < 0) gx_uber_write_vertex(&text);
+    else gx_uber_write_fragment(variant, &text);
+    GxStage made = gx_backend->stage_compile(kind, characters);
+    uber_stages[slot] = stage_unusable(made) ? 0 : made;
+    uber_tried[slot] = 1;
+    fprintf(stderr, "shader: ubershader %s %d (%08x)%s\n", variant < 0 ? "vertex" : "fragment", variant < 0 ? 0 : variant, text_hash(characters),
+            uber_stages[slot] ? "" : " missing: keys without their stages go on to the stand-ins");
+  }
+  return uber_stages[slot];
+}
+
+static int is_uber(unsigned program) {
+  for (int variant = 0; program && variant < GX_UBER_VARIANTS; variant++) {
+    if (uber_programs[variant] == program) return 1;
+  }
+  return 0;
+}
+
+// With the ubershader on: the exact program, or the ubershader's where a stage is missing. Says if it
+// decided, or if the stand-ins are to be tried (a key it can't draw, or a backend without it).
+static unsigned uber_or_exact(const ProgramKey *key, int *decided) {
+  int vertex_missing, fragment_missing;
+  unsigned vertex = exact_stage(GX_STAGE_VERTEX, &key->vertex, &vertex_missing);
+  unsigned fragment = exact_stage(GX_STAGE_FRAGMENT, &key->fragment, &fragment_missing);
+  *decided = 1;
+  if (!vertex_missing && !fragment_missing) return gx_backend->shader_link(vertex, fragment);
+  int variant = key->fragment.bounding_box ? -1 : gx_uber_fragment_variant(&key->fragment.tev);
+  if (variant >= 0 && gx_uber_vertex_ok(&key->vertex)) {
+    GxStage uber_vertex = uber_stage(-1), uber_fragment = uber_vertex ? uber_stage(variant) : 0;
+    if (uber_fragment && !uber_programs[variant]) uber_programs[variant] = gx_backend->shader_link(uber_vertex, uber_fragment);
+    if (uber_fragment && uber_programs[variant]) {
+      gx_shader_uber_keys++;
+      fprintf(stderr, "shader: ubershader %d draws a key (%d stages) missing its %s\n", variant, key->fragment.tev.stages,
+              vertex_missing && fragment_missing ? "vertex and fragment stages" : vertex_missing ? "vertex stage" : "fragment stage");
+      return uber_programs[variant];
+    }
+  }
+  *decided = 0;
+  return 0;
+}
+
 static unsigned build_program(const ProgramKey *key) {
   double start = glfwGetTime();
-  unsigned program = gx_backend->shader_link(vertex_shader(&key->vertex), fragment_shader(&key->fragment));
+  int decided = 0;
+  if (fallback_on < 0) fallback_decide();
+  unsigned program = uber_on ? uber_or_exact(key, &decided) : 0;
+  if (!decided) program = gx_backend->shader_link(vertex_shader(&key->vertex), fragment_shader(&key->fragment));
   float milliseconds = (float)((glfwGetTime() - start) * 1000);
   gx_stats.new_shaders++;
   if (milliseconds > gx_stats.slowest_shader_ms) gx_stats.slowest_shader_ms = milliseconds;
@@ -218,6 +308,15 @@ static unsigned program_for(const ProgramKey *key) {
 }
 
 int gx_shader_recipe(GxShader program, const GxRenderState *state, GxRecipe *recipe) {
+  // An ubershader program draws many keys: the one a draw asked for last is the one it is building for.
+  if (is_uber(program)) {
+    if (preparing || !anything_used || in_use.fragment.bounding_box) return 0;
+    memset(recipe, 0, sizeof *recipe);
+    recipe->tev = in_use.fragment.tev;
+    recipe->vertex = in_use.vertex;
+    recipe->state = *state;
+    return 1;
+  }
   for (unsigned i = built_count; i-- > 0;) {
     if (built[i].program != program) continue;
     if (built[i].key.fragment.bounding_box) return 0;
@@ -254,6 +353,7 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count) {
     free(kinds);
     free(texts);
   }
+  preparing = 1;
   GxShader *programs_made = malloc((count + 1) * sizeof *programs_made);
   GxRenderState *states = malloc((count + 1) * sizeof *states);
   for (unsigned i = 0; i < count; i++) {
@@ -266,13 +366,12 @@ void gx_shader_prepare(const GxRecipe *recipes, unsigned count) {
     if (gx_backend->pipeline_prepare && !gx_backend->pipelines_prepare) gx_backend->pipeline_prepare(programs_made[i], &states[i]);
   }
   if (gx_backend->pipelines_prepare) gx_backend->pipelines_prepare((int)count, programs_made, states);
+  preparing = 0;
   free(programs_made);
   free(states);
 }
 
 void gx_shader_use(const TevKey *tev, const VertexKey *vertex) {
-  static ProgramKey in_use;
-  static int anything_used;
   ProgramKey key;
   uint8_t bounding_box = (uint8_t)gx_bounding_box_on;
   if (anything_used && in_use.fragment.bounding_box == bounding_box && !memcmp(&in_use.fragment.tev, tev, sizeof *tev)
@@ -283,17 +382,35 @@ void gx_shader_use(const TevKey *tev, const VertexKey *vertex) {
   key.vertex = *vertex;
   unsigned built_before = built_count;
   unsigned program = program_for(&key);
+  in_use = key;
+  anything_used = 1;
+  int uber = is_uber(program);
   // A backend with pipelines notes its recipes as it builds them. One without, such as
   // OpenGL, needs only the program, so it's noted here, the first time it's built, for
-  // the next run to build before the first picture.
-  if (built_count != built_before && !gx_backend->pipeline_prepare) {
+  // the next run to build before the first picture. So is a key the ubershader draws, as
+  // a backend builds one pipeline for all the keys it draws with the same state.
+  if (built_count != built_before && (!gx_backend->pipeline_prepare || uber)) {
     GxRenderState no_state;
     memset(&no_state, 0, sizeof no_state);
     gx_recipe_note(program, &no_state);
   }
+  if (uber) {
+    // The vertex ubershader declares every block; a key's own shader only those it reads, which are all
+    // that were sent. A block never sent yet goes once as zeros, so none is left unbound (Metal, OpenGL).
+    static const struct { int block; unsigned bytes; } declared[] = {
+      {CONSTANTS_POST, 66 * 16}, {CONSTANTS_NORMALS, 66 * 16}, {CONSTANTS_LIGHTS, 8 * 5 * 16}};
+    for (unsigned i = 0; i < sizeof declared / sizeof declared[0]; i++) {
+      static const float zeros[66 * 4];
+      if (!(blocks_sent & (1u << declared[i].block))) gx_constants_send(declared[i].block, zeros, declared[i].bytes);
+    }
+    GxUberBlock block;
+    gx_uber_pack(tev, vertex, &block);  // It fits: the key was only drawn so if it did.
+    gx_backend->constants_send(CONSTANTS_UBER, &block, sizeof block);
+  }
   gx_backend->shader_use(program);
-  in_use = key;
-  anything_used = 1;
 }
 
-void gx_constants_send(int binding, const void *data, size_t bytes) { gx_backend->constants_send(binding, data, bytes); }
+void gx_constants_send(int binding, const void *data, size_t bytes) {
+  blocks_sent |= 1u << binding;
+  gx_backend->constants_send(binding, data, bytes);
+}

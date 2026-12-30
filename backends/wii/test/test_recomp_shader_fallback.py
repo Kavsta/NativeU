@@ -13,7 +13,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 RUNTIME = HERE.parent / "recomp" / "runtime"
 SWITCH = HERE.parent / "platform" / "switch"
-SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_hash.c"]
+SOURCES = ["gx_shader.c", "gx_tev.c", "gx_transform.c", "gx_light.c", "gx_hash.c", "gx_uber.c"]
 
 # Each must make a test fail: (file, text as written, text of the mutant).
 MUTANTS = [
@@ -206,7 +206,7 @@ class ShaderFallback(unittest.TestCase):
             folder = Path(folder)
             tool = folder / "texts"
             built = subprocess.run(["clang", "-w", "-O1", f"-I{RUNTIME}", str(SWITCH / "tools/wii_recipe_texts.c"), str(SWITCH / "src/nx_portable.c"),
-                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c")], "-o", str(tool)],
+                                    *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")], "-o", str(tool)],
                                    capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             sizer = folder / "sizer"
@@ -247,7 +247,10 @@ class ShaderFallback(unittest.TestCase):
             # Texts: one vertex (both recipes' vertex keys are the same), fragments A and B, and 4 stand-ins.
             self.assertIn("2 recipes, 7 new texts", ran.stdout)
             self.assertIn("4 of them fallback stand-ins", ran.stdout)
-            fragments = sorted(out.glob("*.f.glsl"))
+            self.assertIn("7 new ubershader texts", ran.stdout)  # Always written, apart from the others.
+            ubers = [path for path in out.glob("*.glsl") if "UberKey" in path.read_text()]
+            self.assertEqual(sorted(path.name[-7:] for path in ubers), [".f.glsl"] * 6 + [".v.glsl"])
+            fragments = sorted(path for path in out.glob("*.f.glsl") if path not in ubers)
             self.assertEqual(len(fragments), 6)
             texts = [path.read_text() for path in fragments]
             self.assertEqual(sum("Stage 1." in text for text in texts), 1)
@@ -255,6 +258,7 @@ class ShaderFallback(unittest.TestCase):
             # Run again: nothing new (texts are named by their own hash).
             ran = subprocess.run([str(tool), str(recipes), str(out)], capture_output=True, text=True)
             self.assertIn("2 recipes, 0 new texts", ran.stdout)
+            self.assertIn("0 new ubershader texts", ran.stdout)
             validator = shutil.which("glslangValidator")
             if validator:
                 prefix = ("#version 460\n#define GX_VARYING(n) layout(location = n)\n#define GX_BLOCK(n) layout(std140, binding = n)\n"
@@ -269,7 +273,7 @@ class ShaderFallback(unittest.TestCase):
         """More different stand-ins than are crossed (256): each is still written."""
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
-            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c")]]
+            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")]]
             (folder / "maker.c").write_text(
                 "#define main tool_main\n#include \"" + str(SWITCH / "tools/wii_recipe_texts.c") + "\"\n#undef main\n" + """
 int main(int argc, char **argv) {
@@ -323,7 +327,7 @@ int main(int argc, char **argv) {
         with tempfile.TemporaryDirectory() as folder:
             folder = Path(folder)
             (folder / "GLFW").mkdir()
-            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c")]]
+            sources = [str(SWITCH / "src/nx_portable.c"), *[str(RUNTIME / name) for name in ("gx_tev.c", "gx_transform.c", "gx_light.c", "gx_uber.c")]]
             tool, maker = folder / "texts", folder / "maker"
             built = subprocess.run(["clang", "-w", "-O1", "-fsanitize=address,undefined", f"-I{RUNTIME}", str(SWITCH / "tools/wii_recipe_texts.c"), *sources, "-o", str(tool)],
                                    capture_output=True, text=True)
@@ -407,7 +411,7 @@ int main(int argc, char **argv) {
                 out.mkdir()
                 ran = subprocess.run([str(tool), str(recipes), str(out), "2", *words], capture_output=True, text=True)
                 self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
-                there = {path.name[:-5] for path in out.glob("*.glsl")}
+                there = {path.name[:-5] for path in out.glob("*.glsl") if "UberKey" not in path.read_text()}
                 for name, key in named:
                     self.assertEqual(key in there, name in wanted, f"{name} {key} {words}")
                 # Two met; stand-ins: 2 lists of coordinates x 2 unlit setups, one of them met. Likely: 3 + 9 + 27
