@@ -717,5 +717,44 @@ class Runtime(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0, "mutant went unnoticed: %s" % old)
 
 
+    # WII_RECOMP_AX_FX_FAST (kirbyaxframe): the reverb's single-precision loop; test_reverb_f32 must catch each
+    REVERB_F32_MUTANTS = [
+    ("NlV4 f8 = vg0 * ve0,", "NlV4 f8 = vg1 * ve0,"),
+    ("nl_v_st(E[0] + e2, E[1] + e2, E[2] + e2, vx);", "nl_v_st(E[0] + e1, E[1] + e1, E[2] + e1, vx);"),
+    ("                f10 = f10 + f8;", "                f10 = f10 + f7;"),
+    ("            f7 = vf1 * f7;", "            f7 = vf4 * f7;"),
+    ("for (int ch = 0; ch < 3; ch++) if (++lx[ch] >= llen[ch]) lx[ch] = 0;", "for (int ch = 0; ch < 3; ch++) if (++lx[ch] > llen[ch]) lx[ch] = 0;"),
+    ("        const float f13 = t[0] + t[1];", "        const float f13 = t[0] + t[2];"),
+    ("            if (snd) x = nl_rdp(S[ch] + 4u * s) + x;", ""),
+    ("    if (bus) *r3 += BUF;", ""),
+    ("        if (hi[i - 1] > lo[i]) return 0;", "        if (hi[i - 1] > lo[i] + 4) return 0;"),
+    ("    NL_SPAN(zero_at, 4);", ""),
+    ("#define NL_SPAN(a, bytes) (lo[n] = (a) & 0x3fffffffu,", "#define NL_SPAN(a, bytes) (lo[n] = (a),"),
+    ("        if (snd) NL_SPAN(snd[ch], BUF);", ""),
+    ("        if (bus) NL_SPAN(bus[ch], BUF);", ""),
+    ("        NL_SPAN(in[ch], BUF);", ""),
+    ("((u << 8) & 0xff0000u)", "((u << 8) & 0xff00u)"),
+    ("L[2] + 4u * lx[2]);\n", "L[2] + 4u * lx[1]);\n"),
+    ("const NlV4 vpd = plen ? nl_v_ld(P[0] + p0, P[1] + p0, P[2] + p0) : vx;", "const NlV4 vpd = plen ? nl_v_ld(P[0] + p0, P[1] + p0, P[2] + p0) : vzero;"),
+    ("            vlp = f9;", ""),
+    ("        lp[k] = f32_as_u32(vlp[k]);", "        lp[k] = f32_as_u32(vlp[0]);"),
+    ("    *f2_0 = r2_0; *f2_1 = r2_1;", "    *f2_0 = r2_0;"),
+    ("            r2_1 = (double)f2;\n            r2_0", "            r2_0"),
+    ("if (plen) nl_v_st(P[0] + p0, P[1] + p0, P[2] + p0, vx);", ""),
+    ("    if (wii_nl_ax_fx_fast && nl_reverb_frame_f32(", "    if (nl_reverb_frame_f32("),
+    ("for (int k = 0; k < 2; k++) if (++ax[k] >= alen[k]) ax[k] = 0;\n        for (int ch", "for (int k = 0; k < 2; k++) if (++ax[k] > alen[k]) ax[k] = 0;\n        for (int ch"),
+    ]
+
+    def test_reverb_f32_mutants(self):
+        text = (RUNTIME / "swhd/wii_nativelib.h").read_text()
+        for old, new in self.REVERB_F32_MUTANTS:
+            self.assertEqual(text.count(old), 1, old)
+            with tempfile.TemporaryDirectory() as d:
+                (Path(d) / "swhd").mkdir()
+                (Path(d) / "swhd/wii_nativelib.h").write_text(text.replace(old, new, 1).replace(
+                    '#include "swhd_ppc.h"', f'#include "{RUNTIME / "swhd/swhd_ppc.h"}"'))
+                r = self.run_c(d)
+                self.assertNotEqual(r.returncode, 0, "mutant went unnoticed: %s" % old)
+
 if __name__ == "__main__":
     unittest.main()

@@ -121,6 +121,8 @@ const SwhdEntry swhd_table[1];
 const int swhd_table_count;
 volatile unsigned char wii_nl_state[64];
 volatile unsigned char wii_nl_count = 1;
+volatile unsigned char wii_nl_ax_fx_fast;  /* the reverb: every other pair of rounds with WII_RECOMP_AX_FX_FAST=1 */
+static int apart;  /* this reverb round: no line or buffer laid over another (so the single-precision loop may run) */
 static unsigned long hits[64], falls[64];
 static int gx_kind;  /* a gx_* row is under test */
 static int mem_kind;  /* a c_* row is */
@@ -170,7 +172,7 @@ static uint32_t line(uint32_t n) {
     uint32_t r = rnd() % 40;
     if (r == 0 && rnd() % 8 == 0) return 0xCC008000u;     /* hardware */
     if (r == 1 && rnd() % 8 == 0) return ST + 0x140u;                        /* over the state (its gains: no pointer is overwritten) */
-    if (r < 5 && heap > LINES + 64) return LINES + 4 * (uint32_t)(rnd() % ((heap - LINES) / 4));  /* overlapping */
+    if (r < 5 && !apart && heap > LINES + 64) return LINES + 4 * (uint32_t)(rnd() % ((heap - LINES) / 4));  /* overlapping */
     uint32_t a = take(4 * n); fillf(a, n); return a;
 }
 static void prep_reverb(Cpu* c) {
@@ -198,7 +200,7 @@ static void prep_reverb(Cpu* c) {
         for (int k = 0; k < 3; k++) {
             uint32_t b = buf + (uint32_t)(t * 3 + k) * 0x200;
             if (rnd() % 30 == 0) b = rnd() & 1 ? 0xCC000000u : ST + 0x140u;      /* hardware, or over the state (its gains) */
-            else if (rnd() % 20 == 0) b = buf + 4 * (uint32_t)(rnd() % 0x400);    /* overlapping */
+            else if (!apart && rnd() % 20 == 0) b = buf + 4 * (uint32_t)(rnd() % 0x400);    /* overlapping */
             w32(tabs + 12 * t + 4 * k, b);
             if (b >= BUFS && b < ARENA + ASIZE) for (uint32_t i = 0; i < 96; i++) w32(b + 4 * i, ri());
         }
@@ -667,7 +669,7 @@ int main(int argc, char** argv) {
     sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);
     int bad = 0;
     if (getenv("WII_NL_BENCH")) {  /* --bench: time per call, the game's translation against the row, on one ordinary input */
-        tame = 1;
+        tame = 1; apart = 1;
         for (size_t t = 0; t < sizeof T / sizeof T[0]; t++) {
             Cpu c; unsigned long f0;
             for (int tries = 0;; tries++) {
@@ -686,9 +688,11 @@ int main(int argc, char** argv) {
             /* the first call may have used the input up: made again (tries as above, the generator's state differs) */
             uint32_t first = 0, dirty = IS_FLUSH(t) ? 0x0400041Du : 0;
             wii_nl_count = 0;  /* no counters: as a run without WII_NATIVE_COUNT */
-            double best[2] = {1e30, 1e30};
+            double best[3] = {1e30, 1e30, 1e30};
+            const int arms = T[t].kind == 0 ? 3 : 2;  /* the reverb: also with WII_RECOMP_AX_FX_FAST=1 */
             for (int rep = 0; rep < 5; rep++)
-                for (int k = 0; k < 2; k++) {
+                for (int k = 0; k < arms; k++) {
+                    wii_nl_ax_fx_fast = k == 2;
                     struct timespec a, b; Cpu x = c;
                     clock_gettime(CLOCK_MONOTONIC, &a);
                     for (int i = 0; i < n; i++) {
@@ -705,6 +709,11 @@ int main(int argc, char** argv) {
                     if (ns < best[k]) best[k] = ns;
                 }
             printf("bench %s: game's translation %.1f ns/call, row %.1f ns/call (x%.2f)\n", T[t].row, best[0], best[1], best[0] / best[1]);
+            if (arms == 3) {
+                unsigned long h0 = f32_hits; Cpu x = c; wii_nl_ax_fx_fast = 1; T[t].host(&x); wii_nl_ax_fx_fast = 0;
+                printf("bench %s: row with WII_RECOMP_AX_FX_FAST=1 %.1f ns/call (x%.2f of the row)%s\n", T[t].row, best[2], best[1] / best[2],
+                       f32_hits != h0 ? "" : " (NOT the single-precision loop: its lines overlap)");
+            }
         }
         return 0;
     }
@@ -724,6 +733,8 @@ int main(int argc, char** argv) {
             c.lr = (uint32_t)rnd(); c.ctr = (uint32_t)rnd(); c.ca = rnd() & 1; c.so = rnd() & 1; c.ov = rnd() & 1;
             c.r[1] = STACK; c.r[2] = SDA2;
             tame = round & 1; cur_round = round; cur_side = 2;
+            wii_nl_ax_fx_fast = T[t].kind == 0 && (round >> 1) & 1;
+            apart = wii_nl_ax_fx_fast && rnd() % 4 != 0;  /* the rest as before: overlaps the loop must refuse */
             if (T[t].kind == 0) prep_reverb(&c); else if (gx_kind) prep_gx(&c, t); else if (mem_kind) prep_mem(&c, T[t].row);
             else if (T[t].kind == 21) prep_delay(&c); else if (T[t].kind == 3) prep_sdk(&c, t, 1); else prep_mtx(&c, T[t].kind);
             /* r2's constants: 1.0, two gains, the int-to-double magic, 0.0 (sometimes other values) */
@@ -765,6 +776,11 @@ int main(int argc, char** argv) {
         }
         printf("%s: %d rounds, %lu through the native body, %lu handed to the game's code, NaN-against-NaN words %lu, hardware stores compared %lu\n",
                T[t].row, rounds, native, falls[T[t].id], nan_pairs, pipe);
+        if (T[t].kind == 0) {
+            printf("%s: %lu frames in single precision (WII_RECOMP_AX_FX_FAST)\n", T[t].row, f32_hits);
+            if (!bad && f32_hits * 8 < (unsigned long)rounds) { printf("FAIL %s: under an eighth of the rounds took the single-precision loop\n", T[t].row); bad = 1; }
+            wii_nl_ax_fx_fast = 0; apart = 0;
+        }
         if (!bad && native * 4 < (unsigned long)rounds) { printf("FAIL %s: under a quarter of the rounds reached the body\n", T[t].row); bad = 1; }
         if (!bad && no_nan && nan_pairs) { printf("FAIL %s: NaN words without NaN inputs\n", T[t].row); bad = 1; }
         nan_pairs = 0;
@@ -796,6 +812,18 @@ MUTANTS = [
     ("nl_wr32(B, st + 0x10C, busy & 0xFFFFFFFDu);", "nl_wr32(B, st + 0x10C, busy & 0xFFFFFFFEu);"),
     ("if (!nl_range_ok(in[k], BUF) || !nl_apart(in[k], BUF, st, 0x148)) return 0;", "if (!nl_range_ok(in[k], BUF)) return 0;"),
     ("&& !is_hardware(a);", ";"),
+    # WII_RECOMP_AX_FX_FAST: the single-precision loop (runs in every other pair of rounds)
+    ("NlV4 f8 = vg0 * ve0,", "NlV4 f8 = vg1 * ve0,"),
+    ("nl_v_st(E[0] + e2, E[1] + e2, E[2] + e2, vx);", "nl_v_st(E[0] + e1, E[1] + e1, E[2] + e1, vx);"),
+    ("                f10 = f10 + f8;", "                f10 = f10 + f7;"),
+    ("            f7 = vf1 * f7;", "            f7 = vf4 * f7;"),
+    ("        const float f13 = t[0] + t[1];", "        const float f13 = t[0] + t[2];"),
+    ("            if (snd) x = nl_rdp(S[ch] + 4u * s) + x;", ""),
+    ("    if (bus) *r3 += BUF;", ""),
+    ("((u << 8) & 0xff0000u)", "((u << 8) & 0xff00u)"),
+    ("L[2] + 4u * lx[2]);\n", "L[2] + 4u * lx[1]);\n"),
+    ("            vlp = f9;", ""),
+    ("    *f2_0 = r2_0; *f2_1 = r2_1;", "    *f2_0 = r2_0;"),
     ("v0 = to_single(f8_0 * f0_1 + f12_0);", "v0 = to_single(f8_0 * f0_0 + f12_0);"),
     ("NL_ST(f13_0, f13_1, ab + 8);", "NL_ST(f13_1, f13_0, ab + 8);"),
     ("c->p[31] = f31_1;", ""),
@@ -1062,6 +1090,8 @@ def gx_mutant(text, row, old, new):
     return None if at < 0 else text[:at] + new + text[at + len(old):]
 
 
+# WII_RECOMP_AX_FX_FAST (kirbyaxframe): the reverb frames its single-precision loop took
+F32_HIT = "static unsigned long f32_hits;\n#define NL_REVERB_F32_HIT() (f32_hits++)\n"
 PRELUDE = []  # the generated folder's own #define lines (swhd_funcs.h: WII_CPU_MODEL_YOSHI ...), before the headers
 
 
@@ -1135,7 +1165,7 @@ def gx_fields(r, addr, pv, texts):
 
 
 def build_and_run(texts, rows, rounds, runtime=RUNTIME):
-    out = ["".join(ln + "\n" for ln in PRELUDE) + '#include "swhd/swhd_glue.h"\n#include "swhd/wii_nativelib.h"\n#include <stddef.h>\n']
+    out = ["".join(ln + "\n" for ln in PRELUDE) + F32_HIT + '#include "swhd/swhd_glue.h"\n#include "swhd/wii_nativelib.h"\n#include <stddef.h>\n']
     table = []
     out += ["void h_%08X(Cpu* __restrict c);\n" % addr for _, addr in rows]
     words_at = gen_reader(texts)

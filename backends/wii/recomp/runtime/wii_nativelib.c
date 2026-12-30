@@ -8,6 +8,8 @@
 //                            name (gx1 .. gx5, mem1) stands for its rows
 //   WII_NATIVE_<ROW>=0|1     one row (name upper-cased, e.g. WII_NATIVE_PS_MTX_CONCAT=0); wins over the two above
 //   WII_NATIVE_COUNT=1       calls and guard fallbacks per row, "[native] rows: ..." at the exit (and every 262144 calls of a row)
+//   WII_RECOMP_AX_FX_FAST=1  (kirbyaxframe; Switch NX_WII_AX_FX_FAST=1) the reverb row's samples in single precision,
+//                            the three channels side by side (swhd/wii_nativelib.h nl_reverb_frame_f32: the same bytes)
 // Titles without rows never call in here.
 #include <ctype.h>
 #include <stdio.h>
@@ -18,6 +20,7 @@
 
 volatile unsigned char wii_nl_state[WII_NL_MAX_ROWS];
 volatile unsigned char wii_nl_count;
+volatile unsigned char wii_nl_ax_fx_fast;
 static unsigned long long calls[WII_NL_MAX_ROWS], fallbacks[WII_NL_MAX_ROWS];
 
 int wii_nl_row_id(const char *name, size_t n) {
@@ -89,6 +92,11 @@ static void decide_now(void) {
   // batches are placed only with their translation word).
   fprintf(stderr, "[native] rows on: %s; off: %s%s\n", on[0] ? on : "-", off[0] ? off : "-",
           unknown ? " (WII_NATIVE_OFF names a row that does not exist)" : "");
+  const char *fx = getenv("WII_RECOMP_AX_FX_FAST");
+  if (fx && !strcmp(fx, "1")) {
+    wii_nl_ax_fx_fast = 1;
+    fprintf(stderr, "[native] WII_RECOMP_AX_FX_FAST=1: the reverb's samples in single precision\n");
+  }
   if (count && !strcmp(count, "1") && !wii_nl_count) {
     wii_nl_count = 1;
     atexit(wii_nl_report);

@@ -185,8 +185,11 @@ int main(int count, char **arguments) {
     if (linear) setenv("WII_RECOMP_PIPE_LINEAR", "1", 1);
     if (block && *block) setenv("WII_RECOMP_PIPE_LINEAR_BLOCK", block, 1);
     if (mix) setenv("WII_RECOMP_MIX_WORKER", "1", 1);
-    nx_wii_log("switch: engine words NX_WII_LINEAR_PIPE=%d%s NX_WII_MIX_WORKER=%d", linear,
-               linear && !(pipe_fast && !strcmp(pipe_fast, "1")) ? " (ignored: the pipe's fast path is off)" : "", mix);
+    // NX_WII_AX_FX_FAST (kirbyaxframe): the AX reverb row's samples in single precision (swhd/wii_nativelib.h).
+    int fx = nx_wii_word_on(getenv("NX_WII_AX_FX_FAST"));
+    if (fx) setenv("WII_RECOMP_AX_FX_FAST", "1", 1);
+    nx_wii_log("switch: engine words NX_WII_LINEAR_PIPE=%d%s NX_WII_MIX_WORKER=%d NX_WII_AX_FX_FAST=%d", linear,
+               linear && !(pipe_fast && !strcmp(pipe_fast, "1")) ? " (ignored: the pipe's fast path is off)" : "", mix, fx);
   }
   // NX_WII_PROF_SPLIT=1 (dev builds): the zones for the "[prof]" split lines (gx_deko.c prints them).
   if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);
