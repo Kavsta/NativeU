@@ -246,7 +246,7 @@ if(NX_WII_RECIPES OR NX_WII_SHADER_TEXTS)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_steps}
         COMMAND ${Python3_EXECUTABLE} ${TOOLS}/wii_dksh_pack.py ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp ${_folders}
                 --uam ${DEVKITPRO}/tools/bin/uam
-        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${R}/gx_uber.c ${NX_WII_RECIPES} ${_dumped}
+        DEPENDS ${TOOLS}/wii_recipe_texts.c ${TOOLS}/wii_dksh_pack.py ${R}/gx_tev.c ${R}/gx_transform.c ${R}/gx_light.c ${R}/gx_uber.c ${R}/gx_uber.h ${NX_WII_RECIPES} ${_dumped}
         COMMENT "shader pack: texts -> uam -> shaders.dkp" VERBATIM)
     add_custom_target(wii_shader_pack ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/shaders.dkp)
 endif()
