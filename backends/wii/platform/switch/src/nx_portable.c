@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "nx_wii.h"
+#include "nx_env_line.h"
 #include "nx_census.h"
 #include "nx_dev.h"
 #include "../../../recomp/runtime/gx_zones.h"
@@ -31,29 +32,45 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
 }
 
 // One env line (its end of line already cut): KEY=VALUE set unless KEY is set; blank and '#' lines
-// skipped. 1 when it was a setting.
-static int env_line(char *line) {
+// skipped. 1 when it was a setting. A cut line (over NX_ENV_LINE_MAX - 1, nx_env_line.h) is NOT set: it is
+// noted for nx_wii_env_cut instead (a cut route or path would run wrong without a word).
+static char cut_note[256];
+static int cuts;
+int nx_wii_env_cut(const char **first) {
+  if (first) *first = cut_note;
+  return cuts;
+}
+
+static int env_line(char *line, int cut, int number, const char *path) {
   char *start = line;
-  if (!memcmp(start, "\xef\xbb\xbf", 3)) start += 3;  // A file saved with a UTF-8 byte order mark.
+  if (!strncmp(start, "\xef\xbb\xbf", 3)) start += 3;  // A UTF-8 byte order mark (strncmp: a line may be 1 byte).
   while (*start == ' ' || *start == '\t') start++;
   if (!*start || *start == '#') return 0;
   char *equals = strchr(start, '=');
   if (!equals || equals == start) return 0;
   *equals = 0;
+  if (cut) {  // the caller logs it (nx_wii_env_cut): this file links into host tools without the log
+    cuts++;
+    if (cuts == 1) snprintf(cut_note, sizeof cut_note, "%.80s (line %d of %.120s)", start, number, path);
+    return 0;
+  }
   setenv(start, equals + 1, 0);
   return 1;
 }
 
-// One KEY=VALUE a line; an existing variable keeps its value. Returns how many were read.
+// One KEY=VALUE a line, any length up to NX_ENV_LINE_MAX - 1; an existing variable keeps its value.
+// Returns how many were read.
 int nx_wii_load_env(const char *path) {
   FILE *file = fopen(path, "r");
   if (!file) return 0;
-  char line[512];
-  int count = 0;
-  while (fgets(line, sizeof line, file)) {
-    line[strcspn(line, "\r\n")] = 0;
-    count += env_line(line);
+  char *line = 0;
+  size_t capacity = 0;
+  int count = 0, cut = 0, number = 0;
+  while (nx_env_read_line(file, &line, &capacity, &cut) >= 0) {
+    number++;
+    count += env_line(line, cut, number, path);
   }
+  free(line);
   fclose(file);
   return count;
 }
@@ -68,7 +85,7 @@ int nx_wii_load_env_text(const char *text) {
     if (length < sizeof line) {
       memcpy(line, text, length);
       line[length] = 0;
-      count += env_line(line);
+      count += env_line(line, 0, 0, 0);
     }
     text += length;
     while (*text == '\r' || *text == '\n') text++;

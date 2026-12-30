@@ -1,3 +1,4 @@
+#include <stdarg.h>
 // The Switch platform's libnx-free parts (platform/switch/src/nx_portable.c) and the guest
 // window's Horizon branch (guest_memory.h with __SWITCH__), on synthetic data.
 #include <stdint.h>
@@ -8,6 +9,7 @@
 
 #include "../../platform/switch/src/nx_wii.h"
 #include "../../platform/switch/src/nx_census.h"
+#include "../../platform/switch/src/nx_env_line.h"
 #ifdef SWITCH_WINDOW
 #include "guest_memory.h"
 uint8_t *guest_window;
@@ -84,6 +86,51 @@ static void environment(const char *folder) {
   memcpy(longer, "NXT_LONG=", 9);
   unsetenv("NXT_LONG");
   CHECK(nx_wii_load_env_text(longer) == 0 && !getenv("NXT_LONG"));
+  // Long lines (12-30: an inline route over 511 characters lost its tail, and the tail was read as a line of its own).
+  enum { LONG = 5000 };
+  static char route[LONG + 1];
+  for (int i = 0; i < LONG; i++) route[i] = "0123456789;m:press two "[i % 23];
+  route[LONG - 1] = 'Z';
+  snprintf(path, sizeof path, "%s/long.txt", folder);
+  file = fopen(path, "w");
+  // The old 512-byte fgets cut "NXT_CUT=" + 503 characters and read the tail "NXT_BOGUS=1" as a line of its own.
+  fprintf(file, "NXT_LONG=%s\r\nNXT_CUT=%.503sNXT_BOGUS=1\nNXT_AFTER=x=1\nNXT_LAST=end", route, route);  // no end of line on the last
+  fclose(file);
+  unsetenv("NXT_LONG"), unsetenv("NXT_AFTER"), unsetenv("NXT_LAST"), unsetenv("NXT_CUT"), unsetenv("NXT_BOGUS");
+  CHECK(nx_wii_load_env(path) == 4);
+  CHECK(!getenv("NXT_BOGUS") && getenv("NXT_CUT") && strlen(getenv("NXT_CUT")) == 503 + strlen("NXT_BOGUS=1"));
+  CHECK(getenv("NXT_LONG") && strlen(getenv("NXT_LONG")) == LONG && !strcmp(getenv("NXT_LONG"), route));
+  CHECK(getenv("NXT_AFTER") && !strcmp(getenv("NXT_AFTER"), "x=1"));
+  CHECK(getenv("NXT_LAST") && !strcmp(getenv("NXT_LAST"), "end"));
+  // At the limit: NX_ENV_LINE_MAX - 1 characters in the line is fine; one more is cut, logged, and not set.
+  static char huge[NX_ENV_LINE_MAX + 64];
+  for (int round = 0; round < 3; round++) {  // exactly at the limit, one over, far over with a tail
+    int extra = round > 0, tail = round == 2;
+    size_t value_length = NX_ENV_LINE_MAX - 1 - strlen("NXT_HUGE=") + extra;
+    memset(huge, 'v', value_length), huge[value_length] = 0;
+    file = fopen(path, "w");
+    // Past the limit, the rest of the line is dropped, never read as a line of its own (here "NXT_TAIL=1").
+    fprintf(file, "NXT_HUGE=%s%s\nNXT_NEXT=2\n", huge, tail ? "NXT_TAIL=1" : "");
+    fclose(file);
+    unsetenv("NXT_HUGE"), unsetenv("NXT_NEXT"), unsetenv("NXT_TAIL");
+    int before = nx_wii_env_cut(0);
+    int read = nx_wii_load_env(path);
+    const char *first = 0;
+    CHECK(getenv("NXT_NEXT") && !strcmp(getenv("NXT_NEXT"), "2") && !getenv("NXT_TAIL"));  // the next line, never the tail
+    if (!extra) {
+      CHECK(read == 2 && getenv("NXT_HUGE") && strlen(getenv("NXT_HUGE")) == value_length && nx_wii_env_cut(0) == before);
+    } else {
+      CHECK(read == 1 && !getenv("NXT_HUGE") && nx_wii_env_cut(&first) == before + 1);
+      CHECK(first && !strncmp(first, "NXT_HUGE (line 1 of ", 20));  // the first cut ever is the one named
+    }
+  }
+  // The file reader keeps the byte-order-mark rule, and a 1-character line is no setting.
+  snprintf(path, sizeof path, "%s/bom.txt", folder);
+  file = fopen(path, "w");
+  fputs("\xef\xbb\xbfNXT_BOMF=1\nx\n\n", file);
+  fclose(file);
+  unsetenv("NXT_BOMF");
+  CHECK(nx_wii_load_env(path) == 1 && getenv("NXT_BOMF") && !strcmp(getenv("NXT_BOMF"), "1"));
 }
 
 static void shader_keys(void) {

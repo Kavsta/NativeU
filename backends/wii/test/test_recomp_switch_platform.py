@@ -512,8 +512,9 @@ class PlayerBuildGate(unittest.TestCase):
         at = self.main.index(cut)
         self.assertLess(at, self.main.index("nx_wii_launch_words(count, arguments, &launch);"))
         self.assertLess(at, self.main.index("nx_remote_parse_args(count, arguments, &remote_args);"))
-        self.assertIn('if (NX_WII_DEV && !launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", '
-                      '"NX_WII_RIG_ARGV"', self.main)
+        self.assertIn('int rig_found = !NX_WII_DEV || launch.overlay || launch.remote_home ? 0 : nx_remote_env_value(NX_WII_ROOT '
+                      '"/env.txt", "NX_WII_RIG_ARGV"', self.main)
+        self.assertEqual(self.main.count('"NX_WII_RIG_ARGV", rig_text'), 1)  # read in this one guarded place only
         # The harvest files and the run folder only exist under the agent's words.
         self.assertIn("if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;", self.main)
         self.assertEqual(self.main.count("gx_recipe_harvest_hook ="), 1)

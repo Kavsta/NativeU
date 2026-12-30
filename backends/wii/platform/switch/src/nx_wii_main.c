@@ -28,6 +28,7 @@
 #include "nx_remote.h"
 #include "../../../recomp/runtime/gx_backend.h"
 #include "nx_wii.h"
+#include "nx_env_line.h"
 #include "nx_dev.h"
 
 int wii_console_main(int count, char **arguments);
@@ -130,7 +131,8 @@ int main(int count, char **arguments) {
   static char rig_text[600];
   static char *rig_words[24];
   char rig_note[64] = "";
-  if (NX_WII_DEV && !launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text)) {
+  int rig_found = !NX_WII_DEV || launch.overlay || launch.remote_home ? 0 : nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text);
+  if (rig_found > 0) {
     rig_words[0] = count > 0 && arguments[0] ? arguments[0] : (char *)"kirby_nx.nro";
     int n = 1 + nx_remote_split_words(rig_text, rig_words + 1, 22);
     count = n, arguments = rig_words;
@@ -165,6 +167,10 @@ int main(int count, char **arguments) {
   const char *env_file = NX_WII_ROOT "/env.txt";
   if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
+  const char *cut_first;
+  if (nx_wii_env_cut(&cut_first))
+    nx_wii_log("env value truncated: %d line(s) over %d characters NOT set, first %s. Put long values in a file (routes: "
+               "NX_WII_INPUT_FILE)", nx_wii_env_cut(0), NX_ENV_LINE_MAX - 1, cut_first);
   // The title's built-in settings (NX_WII_ENV_PRESET), under env.txt's: a word set there keeps its value.
   int preset = nx_wii_load_env_text(nx_wii_env_preset);
   char dev_line[900];

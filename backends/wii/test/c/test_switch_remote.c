@@ -121,6 +121,20 @@ static void env_value(const char *folder) {
   CHECK(nx_remote_env_value(path, "NX_WII_RIG_ARGV", out, sizeof out) && !strcmp(out, "--overlay=a b"));
   CHECK(!nx_remote_env_value(path, "NX_WII", out, sizeof out));
   CHECK(!nx_remote_env_value("/no/such/file", "X", out, sizeof out));
+  // Long lines: a long line before the key does not split into a fake line; a value too long for `out` is -1, unwritten.
+  enum { LONG = 3000 };
+  static char text[LONG + 1];
+  memset(text, 'a', LONG), text[LONG] = 0;
+  file = fopen(path, "w");
+  // The old 1024-byte fgets cut "NX_OTHER=" + 1014 characters, then read the tail "NX_WII_RIG_ARGV=fake" as a line.
+  fprintf(file, "NX_OTHER=%.1014sNX_WII_RIG_ARGV=fake\nNX_WII_RIG_ARGV=%s\nNX_SHORT=ok", text, text);
+  fclose(file);
+  strcpy(out, "untouched");
+  CHECK(nx_remote_env_value(path, "NX_WII_RIG_ARGV", out, sizeof out) == -1 && !strcmp(out, "untouched"));
+  static char big[LONG + 8];
+  CHECK(nx_remote_env_value(path, "NX_WII_RIG_ARGV", big, sizeof big) == 1 && !strcmp(big, text));
+  CHECK(nx_remote_env_value(path, "NX_WII_RIG_ARGV", big, LONG + 1) == 1 && nx_remote_env_value(path, "NX_WII_RIG_ARGV", big, LONG) == -1);
+  CHECK(nx_remote_env_value(path, "NX_SHORT", out, sizeof out) == 1 && !strcmp(out, "ok"));
 }
 
 static void way_home(void) {

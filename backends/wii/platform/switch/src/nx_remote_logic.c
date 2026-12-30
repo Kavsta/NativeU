@@ -10,6 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "nx_remote.h"
+#include "nx_env_line.h"
 
 int nx_remote_word_on(const char *value) { return value && value[0] == '1' && value[1] == 0; }
 
@@ -103,18 +104,20 @@ int nx_remote_split_words(char *text, char **words, int most) {
 int nx_remote_env_value(const char *path, const char *key, char *out, size_t size) {
   FILE *file = path ? fopen(path, "r") : 0;
   if (!file) return 0;
-  char line[1024];
-  size_t key_length = strlen(key);
-  int found = 0;
-  while (fgets(line, sizeof line, file)) {
-    line[strcspn(line, "\r\n")] = 0;
+  char *line = 0;
+  size_t capacity = 0, key_length = strlen(key);
+  int found = 0, cut = 0;
+  while (nx_env_read_line(file, &line, &capacity, &cut) >= 0) {
     char *start = line;
     while (*start == ' ' || *start == '\t') start++;
     if (strncmp(start, key, key_length) || start[key_length] != '=') continue;
-    snprintf(out, size, "%s", start + key_length + 1);
-    found = 1;
-    break;  // The first one wins, as nx_wii_load_env keeps a set value.
+    // The first one wins, as nx_wii_load_env keeps a set value. Cut, or too long for `out`: -1, nothing written.
+    const char *value = start + key_length + 1;
+    if (cut || strlen(value) + 1 > size) found = -1;
+    else snprintf(out, size, "%s", value), found = 1;
+    break;
   }
+  free(line);
   fclose(file);
   return found;
 }
