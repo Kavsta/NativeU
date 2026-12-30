@@ -3,9 +3,10 @@
 """Recipe harvest text (the console's <run>/recipes-harvest-NN.txt, nx_wii_recipe_harvest: one "H <header hex>"
 line a file, one "R <record hex>" line a recipe) -> shaders.bin, the file wii_recipe_texts reads.
 
-  wii_recipe_harvest.py <out shaders.bin> <run folder or .txt> [more] [--base shaders.bin]
+  wii_recipe_harvest.py <out shaders.bin> [<run folder or .txt> ...] [--base shaders.bin ...]
 
---base: an existing shaders.bin whose recipes come first (same header). Recipes are kept once each, in the order
+--base: an existing shaders.bin whose recipes come first (same header). Given more than once, every one is merged in
+that order: the title data's shaders.bin of several sessions or machines become one. Recipes are kept once each, in the order
 first seen. A line that is torn (odd or wrong length, not hex) is skipped and counted; files whose header
 differs from the first one are refused (another title or recipe version). Prints how many were read and new.
 """
@@ -39,6 +40,19 @@ def read_harvest(text: str):
     return header, records, torn
 
 
+def bin_as_text(data: bytes) -> str:
+    """A shaders.bin as harvest text, so it merges like one (a torn last record is left out)."""
+    if len(data) < HEADER_BYTES:
+        return ""
+    header = data[:HEADER_BYTES]
+    size = record_bytes(header)
+    if size <= 0:
+        return ""
+    lines = ["H " + header.hex()]
+    lines += ["R " + data[at:at + size].hex() for at in range(HEADER_BYTES, len(data) - size + 1, size)]
+    return "\n".join(lines) + "\n"
+
+
 def harvest_files(paths):
     for path in map(Path, paths):
         if path.is_dir():
@@ -53,6 +67,8 @@ def merge(base: bytes, texts):
     seen, out = set(), []
     if base:
         size = record_bytes(header)
+        if size <= 0:
+            raise ValueError("the base's header gives no record size")
         for at in range(HEADER_BYTES, len(base) - size + 1, size):
             record = base[at:at + size]
             if record not in seen:
@@ -82,11 +98,14 @@ def merge(base: bytes, texts):
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("out")
-    parser.add_argument("sources", nargs="+")
-    parser.add_argument("--base")
+    parser.add_argument("sources", nargs="*")
+    parser.add_argument("--base", action="append", default=[])
     args = parser.parse_args(argv)
-    base = Path(args.base).read_bytes() if args.base else b""
-    texts = [p.read_text(errors="replace") for p in harvest_files(args.sources)]
+    if not args.sources and not args.base:
+        parser.error("give harvest files or folders, or --base shaders.bin")
+    bases = [Path(b).read_bytes() for b in args.base]
+    base = bases[0] if bases else b""
+    texts = [bin_as_text(b) for b in bases[1:]] + [p.read_text(errors="replace") for p in harvest_files(args.sources)]
     try:
         data, read, new, torn = merge(base, texts)
     except ValueError as error:

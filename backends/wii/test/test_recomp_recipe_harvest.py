@@ -93,6 +93,27 @@ class RecipeHarvest(unittest.TestCase):
             empty.write_text("")
             self.assertEqual(self.tool.main([str(Path(folder) / "none.bin"), str(empty)]), 1)
 
+    def test_several_title_data_files_merge(self):
+        """A player build writes no harvest files: the title data's shaders.bin of several sessions merge with --base."""
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            h = header()
+            one, two = folder / "one.bin", folder / "two.bin"
+            one.write_bytes(h + b"A" * 8 + b"B" * 8)
+            two.write_bytes(h + b"B" * 8 + b"C" * 8 + b"D" * 3)  # A torn last record is left out.
+            out = folder / "shaders.bin"
+            self.assertEqual(self.tool.main([str(out), "--base", str(one), "--base", str(two)]), 0)
+            self.assertEqual(out.read_bytes(), h + b"A" * 8 + b"B" * 8 + b"C" * 8)
+            other = folder / "other.bin"
+            other.write_bytes(header(title=2) + b"E" * 8)
+            self.assertEqual(self.tool.main([str(out), "--base", str(one), "--base", str(other)]), 2)  # Another title.
+            zero = folder / "zero.bin"
+            zero.write_bytes(header(size=0))
+            self.assertEqual(self.tool.main([str(out), "--base", str(zero)]), 2)  # No record size: refused, no loop.
+            self.assertEqual(self.tool.bin_as_text(b"short"), "")
+            with self.assertRaises(SystemExit):
+                self.tool.main([str(out)])  # Nothing to read.
+
     @unittest.skipUnless(shutil.which("clang"), "needs clang")
     def test_console_writer_round_trip(self):
         """nx_wii_recipe_harvest's own output, in several chunks, reads back to the same records."""
