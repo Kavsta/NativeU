@@ -14,7 +14,134 @@ namespace nwii::runtime {
 
 namespace {
 std::atomic<int> g_kpad_pro_override{-1};
+std::atomic<int> g_players_override{0};
 }  // namespace
+
+int players_count() {
+    const int o = g_players_override.load();
+    if (o > 0) {
+        return o;
+    }
+    static const int count = mac_players::players_from(NWII_CACHED_GETENV("NWIIU_PLAYERS"));
+    return count;
+}
+
+void players_set_count_for_test(int count) { g_players_override.store(count); }
+
+int CafePadscore::channel_player(uint32_t chan) const {
+    const int count = players_count();
+    if (count <= 1) {
+        return -1;
+    }
+    // Player 1 on channel 0 (NWIIU_KPAD_PRO) keeps the Pro path above.
+    const int p = mac_players::player_of_channel(chan, kpad_pro_mode() != kpad_pro::Mode::off, count);
+    return p >= 1 ? p : -1;
+}
+
+bool CafePadscore::player_input(uint32_t chan, kpad_pro::Input& out) {
+    const int p = channel_player(chan);
+    if (p < 0 || !pro_hooks_.player_input) {
+        return false;
+    }
+    return pro_hooks_.player_input(p, out);
+}
+
+bool CafePadscore::player_connected(uint32_t chan) {
+    if (channel_player(chan) < 0) {
+        return false;
+    }
+    std::lock_guard lock(players_mu_);
+    kpad_pro::Input unused;
+    return !chan_dropped_[chan] && player_input(chan, unused);
+}
+
+void CafePadscore::players_tick() {
+    if (players_count() <= 1) {
+        return;
+    }
+    struct Call {
+        uint32_t callback, chan;
+        int32_t reason;
+    };
+    std::array<Call, 4> calls{};
+    size_t n = 0;
+    {
+        std::lock_guard lock(players_mu_);
+        for (uint32_t chan = 0; chan < 4; ++chan) {
+            const int p = channel_player(chan);
+            if (p < 0) {
+                continue;
+            }
+            kpad_pro::Input input;
+            const bool present = player_input(chan, input);
+            if (chan_dropped_[chan] && present && kpad_pro::from_vpad(input.vpad_buttons) != 0) {
+                chan_dropped_[chan] = false;  // hardware: a button press reconnects it
+                std::fprintf(stderr, "[players] KPAD channel %u (player %d): reconnect on a button\n", chan, p + 1);
+            }
+            const bool connected = present && !chan_dropped_[chan];
+            const uint32_t callback = state_.kpad_connect_callback[chan];
+            int32_t reason = 0;
+            // no callback yet: the change waits for one (it hears it once registered)
+            if (callback == 0 || !notifier_.change(chan, connected, &reason)) {
+                continue;
+            }
+            if (connected) {
+                chan_reader_[chan] = {};
+            }
+            std::fprintf(stderr, "[players] KPAD channel %u (player %d): %s\n", chan, p + 1,
+                         connected ? "connected" : "disconnected");
+            calls[n++] = {callback, chan, reason};
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (pro_hooks_.queue_connect) {
+            pro_hooks_.queue_connect(calls[i].callback, calls[i].chan, static_cast<uint32_t>(calls[i].reason));
+        }
+    }
+}
+
+uint32_t CafePadscore::read_player(GuestMemory& memory, uint32_t pc, uint32_t chan,
+                                   uint32_t buffer, uint32_t length, uint32_t error_out) {
+    kpad_pro::Input input;
+    bool connected = false;
+    bool take = false;
+    kpad_pro::Sample sample;
+    uint32_t count = 0;
+    {
+        std::lock_guard lock(players_mu_);
+        connected = !chan_dropped_[chan] && player_input(chan, input);
+        if (connected) {
+            const uint64_t now = pro_hooks_.now_ticks ? pro_hooks_.now_ticks() : 0;
+            take = chan_reader_[chan].take(now, length);
+            if (take) {
+                sample = chan_reader_[chan].next(input);
+                count = ++player_samples_[chan];
+            }
+        }
+    }
+    if (!connected || !take) {
+        if (error_out != 0) {
+            memory.write32(error_out,
+                           static_cast<uint32_t>(connected ? kpad_pro::kErrNoSampleData
+                                                           : kpad_pro::kErrNoController),
+                           pc);
+        }
+        return 0;
+    }
+    memory.validate_range(buffer, kpad_pro::kStatusSize, pc, MemoryAccess::write);
+    const auto bytes = kpad_pro::encode(sample);
+    for (uint32_t i = 0; i < kpad_pro::kStatusSize; ++i) {
+        memory.write8(buffer + i, bytes[i], pc);
+    }
+    if (error_out != 0) {
+        memory.write32(error_out, static_cast<uint32_t>(kpad_pro::kErrNone), pc);
+    }
+    if (count == 1) {
+        std::fprintf(stderr, "[players] KPAD channel %u (player %d): first sample read by the game\n", chan,
+                     channel_player(chan) + 1);
+    }
+    return 1;
+}
 
 kpad_pro::Mode kpad_pro_mode() {
     const int o = g_kpad_pro_override.load();
@@ -166,6 +293,16 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "padscore", "WPADDisconnect",
         [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] < 4 && channel_player(cpu.gpr[3]) >= 0) {
+                // macyoshi2p: a player 2-4 channel drops until a button on it
+                // (players_tick tells the callback on the next read).
+                std::lock_guard lock(players_mu_);
+                if (!chan_dropped_[cpu.gpr[3]]) {
+                    chan_dropped_[cpu.gpr[3]] = true;
+                    std::fprintf(stderr, "[players] KPAD channel %u disconnected by the game\n", cpu.gpr[3]);
+                }
+                return HleAction::return_to_lr;
+            }
             if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
                 !state_.kpad_pro_disconnected) {
                 state_.kpad_pro_disconnected = true;
@@ -209,6 +346,11 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
         "padscore", "KPADRead",
         [this](CPUContext& cpu, GuestMemory& memory) {
             pad_stats::on_kpad();  // nxinput
+            players_tick();  // macyoshi2p (no-op with NWIIU_PLAYERS <= 1)
+            if (cpu.gpr[3] < 4 && channel_player(cpu.gpr[3]) >= 0) {
+                cpu.gpr[3] = read_player(memory, cpu.pc, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], 0);
+                return HleAction::return_to_lr;
+            }
             if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
                 cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], 0);
                 return HleAction::return_to_lr;
@@ -220,6 +362,11 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
         "padscore", "KPADReadEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
             pad_stats::on_kpad();  // nxinput
+            players_tick();  // macyoshi2p (no-op with NWIIU_PLAYERS <= 1)
+            if (cpu.gpr[3] < 4 && channel_player(cpu.gpr[3]) >= 0) {
+                cpu.gpr[3] = read_player(memory, cpu.pc, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
+                return HleAction::return_to_lr;
+            }
             if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off) {
                 cpu.gpr[3] = read_pro(memory, cpu.pc, cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);
                 return HleAction::return_to_lr;
@@ -274,6 +421,12 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             const uint32_t callback = cpu.gpr[4];
             const uint32_t previous = state_.kpad_connect_callback[channel];
             state_.kpad_connect_callback[channel] = callback;
+            if (channel_player(channel) >= 0) {
+                // macyoshi2p: a new callback hears a connected player once
+                // (next players_tick, outside this call).
+                std::lock_guard lock(players_mu_);
+                notifier_.reported[channel] = false;
+            }
             // NWIIU_KPAD_PRO: the Pro Controller on channel 0 is already
             // connected, so the new callback hears it once (chan, WPAD_ERR_NONE)
             // the way Cemu's padscore tick reports a connected controller.

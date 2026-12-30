@@ -305,6 +305,11 @@ void CafeRuntime::set_vpad_input(VpadInput input) {
     vpad_latch_.publish(vpad_input_);
 }
 
+void CafeRuntime::set_player_inputs(const std::array<std::optional<VpadInput>, 3>& players) {
+    std::lock_guard lock(player_inputs_mutex_);
+    player_inputs_ = players;
+}
+
 void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
     std::lock_guard lock(vpad_input_mutex_);
     vpad_input_.buttons = buttons;
@@ -523,7 +528,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 machine_->queue_callback_args(function, channel, reason);
             }
         },
-        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; }});
+        [this] { return machine_ != nullptr ? machine_->current_time_ticks() : uint64_t{0}; },
+        // macyoshi2p NWIIU_PLAYERS: player p (1..3) from the host's per-frame sample.
+        [this](int player, kpad_pro::Input& out) {
+            std::lock_guard lock(player_inputs_mutex_);
+            if (player < 1 || player > 3 || !player_inputs_[player - 1]) return false;
+            const VpadInput& in = *player_inputs_[player - 1];
+            out.vpad_buttons = in.buttons;
+            out.lx = in.sticks[0];
+            out.ly = in.sticks[1];
+            out.rx = in.sticks[2];
+            out.ry = in.sticks[3];
+            return true;
+        }});
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
     register_offline_camera(*this);
@@ -1498,6 +1515,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
                         padscore_.kpad_pro_tick();  // NWIIU_KPAD_PRO reconnect on a button
+                        padscore_.players_tick();  // macyoshi2p NWIIU_PLAYERS connect callbacks
                         // tphdgfx NWIIU_KPAD_PRO=1: the host pad and the pad
                         // script drive the Pro Controller (KPAD channel 0); once
                         // the game reads it (it polls KPAD only from its
@@ -2018,8 +2036,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "padscore", "WPADProbe",
         [this](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
-                !padscore_.state().kpad_pro_disconnected) {
+            if ((cpu.gpr[3] == 0 && kpad_pro_mode() != kpad_pro::Mode::off &&
+                 !padscore_.state().kpad_pro_disconnected) ||
+                padscore_.player_connected(cpu.gpr[3])) {  // macyoshi2p players 2-4
                 if (cpu.gpr[4] != 0) {
                     memory.write32(cpu.gpr[4], kpad_pro::kDeviceUrcc, cpu.pc);
                 }
@@ -2146,8 +2165,9 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "padscore", "WPADGetInfoAsync",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t channel = cpu.gpr[3];
-            if (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
-                padscore_.state().kpad_pro_disconnected) {
+            const bool player = padscore_.player_connected(channel);  // macyoshi2p players 2-4
+            if (!player && (channel != 0 || kpad_pro_mode() == kpad_pro::Mode::off ||
+                            padscore_.state().kpad_pro_disconnected)) {
                 cpu.gpr[3] = 0xFFFFFFFFu;  // WPAD_ERR_NO_CONTROLLER
                 return HleAction::return_to_lr;
             }

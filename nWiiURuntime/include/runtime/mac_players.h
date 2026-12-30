@@ -1,0 +1,316 @@
+#pragma once
+
+// macyoshi2p (2026-12-30): host controllers -> up to 4 Wii U players on the Mac
+// (SDL) path, automatically, no set-up screen. The same rules as the Switch
+// core nxplayers.h (swhd-base / NativeU nxinput-1230), for SDL devices:
+//  - players in connection order with stable slots: a controller that leaves
+//    keeps its slot; the same controller (key = serial / GUID + path, same
+//    kind) coming back takes it again; player 1 is never left empty for a
+//    newcomer; otherwise the lowest slot never used, then the lowest free one;
+//    with every slot taken a newcomer waits and gets the next slot that frees.
+//  - the keyboard always drives player 1 (fallback; SdlInputControls::read).
+//  - Joy-Cons: SDL's own HIDAPI Switch driver. A pair is combined into one
+//    full controller (SDL default); NWIIU_JOYCON_SPLIT=1 makes each Joy-Con
+//    its own player. A single Joy-Con is read sideways (SDL default, its
+//    VERTICAL_JOY_CONS hint off). Pro Controller / DualSense / Xbox = full pads.
+// Guest side (cafe_padscore.cpp): player 1 stays the GamePad (VPAD); players
+// 2-4 are Wii U Pro Controllers on KPAD / WPAD channels 0-2 (GamePad mode: a
+// Wii U with a GamePad and one Pro Controller has it on channel 0), with
+// connect callbacks on hot-plug. With NWIIU_KPAD_PRO on, channel 0 stays
+// player 1 and players 2-4 are channels 1-3.
+// Words: NWIIU_PLAYERS=1..4 (default 1 = the old single-controller path),
+// NWIIU_JOYCON_SPLIT, NWIIU_P2_SYNTH=1 + NWIIU_P2_SYNTH_START_S (dev / smoke:
+// a scripted player 2 Pro Controller: walk right / left 1.8 s, A every 1 s).
+// Everything here is pure (no SDL, no guest memory); the SDL backend lives in
+// sdl_input_controls.h, tests drive Players<> with a fake backend.
+
+#include "runtime/vpad_input.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace nwii::runtime::mac_players {
+
+inline constexpr int kMaxPlayers = 4;
+inline constexpr int kChannels = 4;
+// The scripted player's device id (SDL joystick ids are small counters).
+inline constexpr uint32_t kSynthId = 0x7FFFFFF0u;
+
+enum class Kind : uint8_t { full, joycon_left, joycon_right };
+
+inline const char* kind_name(Kind kind) {
+    switch (kind) {
+        case Kind::joycon_left: return "single Joy-Con (L), sideways";
+        case Kind::joycon_right: return "single Joy-Con (R), sideways";
+        default: return "full controller";
+    }
+}
+
+struct DeviceInfo {
+    uint32_t id{};
+    std::string key;   // stable identity across reconnects
+    Kind kind{Kind::full};
+    std::string name;
+};
+
+// NWIIU_PLAYERS: 1..4, anything else = 1.
+inline int players_from(const char* value) {
+    if (value == nullptr || value[0] < '1' || value[0] > '9' || value[1] != '\0') return 1;
+    const int n = value[0] - '0';
+    return n > kMaxPlayers ? kMaxPlayers : n;
+}
+
+// Host player (0 = player 1) of a KPAD / WPAD channel, -1 = none. GamePad mode:
+// channel c = player c + 1; Pro mode (NWIIU_KPAD_PRO): channel c = player c.
+inline int player_of_channel(uint32_t chan, bool pro_mode, int players) {
+    if (chan >= static_cast<uint32_t>(kChannels)) return -1;
+    const int p = pro_mode ? static_cast<int>(chan) : static_cast<int>(chan) + 1;
+    return p < players ? p : -1;
+}
+
+// What a connect callback must be told (KPAD reasons): connected 0, gone -1.
+inline constexpr int32_t kConnected = 0;
+inline constexpr int32_t kDisconnected = -1;
+
+struct Notifier {
+    std::array<bool, kChannels> reported{};  // what the game was last told
+    bool change(uint32_t chan, bool connected, int32_t* reason) {
+        if (chan >= static_cast<uint32_t>(kChannels) || reported[chan] == connected) return false;
+        reported[chan] = connected;
+        *reason = connected ? kConnected : kDisconnected;
+        return true;
+    }
+};
+
+class Assigner {
+public:
+    struct Slot {
+        uint32_t id{};
+        std::string key;
+        Kind kind{Kind::full};
+        bool used{};
+        bool live{};
+    };
+
+    explicit Assigner(int max_players)
+        : max_(max_players < 1 ? 1 : (max_players > kMaxPlayers ? kMaxPlayers : max_players)) {}
+
+    int max_players() const { return max_; }
+
+    // A device arrived: its slot, or -1 (every slot taken: it waits).
+    // allow_p1 false: never player 1 (the scripted player 2 on a machine with
+    // no physical pad: player 1 stays the keyboard).
+    int added(const DeviceInfo& device, bool allow_p1 = true) {
+        if (const int s = live_slot_of(device.id); s >= 0) return s;
+        for (const auto& w : waiting_) {
+            if (w.id == device.id) return -1;
+        }
+        // the same controller returns to its own slot
+        for (int s = 0; s < max_; ++s) {
+            const Slot& slot = slots_[s];
+            if (slot.used && !slot.live && !device.key.empty() && slot.key == device.key &&
+                slot.kind == device.kind) {
+                bind(s, device);
+                return s;
+            }
+        }
+        const int s = newcomer_slot(allow_p1);
+        if (s < 0) {
+            waiting_.push_back(device);
+            return -1;
+        }
+        bind(s, device);
+        return s;
+    }
+
+    // A device left: the slot it held (kept for its return), or -1.
+    int removed(uint32_t id) {
+        for (size_t i = 0; i < waiting_.size(); ++i) {
+            if (waiting_[i].id == id) {
+                waiting_.erase(waiting_.begin() + static_cast<long>(i));
+                return -1;
+            }
+        }
+        const int s = live_slot_of(id);
+        if (s >= 0) slots_[s].live = false;
+        return s;
+    }
+
+    // After a removal: the first waiting device takes a free slot. Returns the
+    // slot (and *device) or -1.
+    int promote(DeviceInfo* device) {
+        if (waiting_.empty()) return -1;
+        const int s = newcomer_slot();
+        if (s < 0) return -1;
+        *device = waiting_.front();
+        waiting_.erase(waiting_.begin());
+        bind(s, *device);
+        return s;
+    }
+
+    // Device of a live slot, 0 = none.
+    uint32_t device(int slot) const {
+        return slot >= 0 && slot < max_ && slots_[slot].live ? slots_[slot].id : 0;
+    }
+    bool live(int slot) const { return slot >= 0 && slot < max_ && slots_[slot].live; }
+    const Slot& slot(int s) const { return slots_[s]; }
+    size_t waiting() const { return waiting_.size(); }
+
+private:
+    int live_slot_of(uint32_t id) const {
+        for (int s = 0; s < max_; ++s) {
+            if (slots_[s].live && slots_[s].id == id) return s;
+        }
+        return -1;
+    }
+    int newcomer_slot(bool allow_p1 = true) const {
+        if (allow_p1 && !slots_[0].live) return 0;  // player 1 is never left empty
+        for (int s = 1; s < max_; ++s) {
+            if (!slots_[s].used) return s;
+        }
+        for (int s = 1; s < max_; ++s) {
+            if (!slots_[s].live) return s;
+        }
+        return -1;
+    }
+    void bind(int s, const DeviceInfo& device) {
+        Slot& slot = slots_[s];
+        slot.id = device.id;
+        slot.key = device.key;
+        slot.kind = device.kind;
+        slot.used = true;
+        slot.live = true;
+    }
+
+    int max_;
+    std::array<Slot, kMaxPlayers> slots_{};
+    std::vector<DeviceInfo> waiting_;
+};
+
+// The scripted player (NWIIU_P2_SYNTH): walk right 1.8 s, left 1.8 s, A held
+// 150 ms at the start of every second (Co-op join / jump).
+inline VpadInput synth_input(uint64_t ms_since_start) {
+    VpadInput in;
+    const uint64_t phase = ms_since_start % 3600;
+    in.sticks[0] = phase < 1800 ? 1.0f : -1.0f;
+    if (ms_since_start % 1000 < 150) in.buttons |= vpad_button::a;
+    return in;
+}
+
+// Glue over a host backend (SDL in the app, a fake in tests):
+//   std::vector<uint32_t> list();          devices present now, connection order
+//   DeviceInfo info(uint32_t id);
+//   void* open(uint32_t id);  void close(void*);
+//   VpadInput read(void*);                 the device through the bindings
+//   void log(const char* line);
+// Player 1 (slot 0) is not opened here: the P1 controller (SdlController)
+// follows p1_device(). Players 2-4 are opened and read here.
+template <class Backend>
+class Players {
+public:
+    Players(Backend& backend, int max_players) : backend_(backend), assigner_(max_players) {}
+    ~Players() {
+        for (auto& h : handles_) {
+            if (h != nullptr) backend_.close(h);
+            h = nullptr;
+        }
+    }
+    Players(const Players&) = delete;
+    Players& operator=(const Players&) = delete;
+
+    // synth_start_ms: when the scripted player 2 plugs in (host ms); <0 = none.
+    void start(uint64_t now_ms, int64_t synth_start_ms = -1) {
+        synth_at_ = synth_start_ms;
+        now_ms_ = now_ms;
+        for (uint32_t id : backend_.list()) on_added(id);
+    }
+
+    // Idempotent: SDL also sends ADDED for the devices start() already saw.
+    void on_added(uint32_t id) {
+        for (int s = 0; s < assigner_.max_players(); ++s) {
+            if (assigner_.device(s) == id) return;
+        }
+        const DeviceInfo device = backend_.info(id);
+        const size_t waiting = assigner_.waiting();
+        const int s = assigner_.added(device);
+        if (s < 0 && assigner_.waiting() == waiting) return;  // already waiting
+        place(device, s);
+    }
+
+    void on_removed(uint32_t id) {
+        const int s = assigner_.removed(id);
+        if (s >= 0) {
+            if (handles_[s] != nullptr) backend_.close(handles_[s]);
+            handles_[s] = nullptr;
+            char line[128];
+            std::snprintf(line, sizeof line, "[players] P%d: disconnected (slot kept)", s + 1);
+            backend_.log(line);
+        }
+        DeviceInfo next;
+        while (true) {
+            const int p = assigner_.promote(&next);
+            if (p < 0) break;
+            place(next, p);
+        }
+    }
+
+    // Once per host frame: the scripted player plugs in at its time.
+    void tick(uint64_t now_ms) {
+        now_ms_ = now_ms;
+        if (synth_at_ >= 0 && !synth_added_ && now_ms >= static_cast<uint64_t>(synth_at_)) {
+            synth_added_ = true;
+            DeviceInfo synth{kSynthId, "synth", Kind::full, "scripted player (NWIIU_P2_SYNTH)"};
+            const int s = assigner_.added(synth, false);
+            place(synth, s);
+        }
+    }
+
+    // Player p (1..3 = players 2..4): false = no controller.
+    bool read(int p, VpadInput& out) {
+        if (p < 1 || p >= assigner_.max_players() || !assigner_.live(p)) return false;
+        if (assigner_.device(p) == kSynthId) {
+            out = synth_input(now_ms_ - static_cast<uint64_t>(synth_at_));
+            return true;
+        }
+        out = handles_[p] != nullptr ? backend_.read(handles_[p]) : VpadInput{};
+        return true;
+    }
+
+    uint32_t p1_device() const {
+        const uint32_t id = assigner_.device(0);
+        return id == kSynthId ? 0 : id;
+    }
+    bool p1_synth() const { return assigner_.device(0) == kSynthId; }
+    VpadInput synth_now() const { return synth_input(now_ms_ - static_cast<uint64_t>(synth_at_)); }
+    const Assigner& assigner() const { return assigner_; }
+
+private:
+    void place(const DeviceInfo& device, int s) {
+        char line[256];
+        if (s < 0) {
+            std::snprintf(line, sizeof line, "[players] %s: waiting (all %d players taken)",
+                          device.name.c_str(), assigner_.max_players());
+            backend_.log(line);
+            return;
+        }
+        if (s >= 1 && device.id != kSynthId && handles_[s] == nullptr) {
+            handles_[s] = backend_.open(device.id);
+        }
+        std::snprintf(line, sizeof line, "[players] P%d: %s, %s%s", s + 1, device.name.c_str(),
+                      kind_name(device.kind), s == 0 ? " (GamePad)" : " (Wii U Pro Controller)");
+        backend_.log(line);
+    }
+
+    Backend& backend_;
+    Assigner assigner_;
+    std::array<void*, kMaxPlayers> handles_{};
+    int64_t synth_at_{-1};
+    bool synth_added_{};
+    uint64_t now_ms_{};
+};
+
+}  // namespace nwii::runtime::mac_players

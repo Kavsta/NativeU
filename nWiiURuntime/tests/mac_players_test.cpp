@@ -1,0 +1,409 @@
+// Keep assert-style checks live in Release builds.
+#undef NDEBUG
+// macyoshi2p NWIIU_PLAYERS: host controllers -> Wii U players 1-4 on the Mac.
+// (1) the pure slot rules (mac_players::Assigner), channel map, notifier,
+// scripted player; (2) the Players<> glue on a fake SDL backend (hot-plug,
+// P1 follow, open/close, reads); (3) the guest side on a Machine rig: players
+// 2-4 as Pro Controllers on KPAD / WPAD channels with connect callbacks,
+// WPADDisconnect + button reconnect, WPADGetInfoAsync, NWIIU_PLAYERS=1 and
+// NWIIU_KPAD_PRO unchanged. Synthetic data only.
+// -DMAC_PLAYERS_PURE: only the pure parts (1) + (2), no runtime library
+// (tools: mutants of mac_players.h build in seconds).
+#include "runtime/kpad_pro.h"
+#include "runtime/mac_players.h"
+#include "test_support.h"
+#ifndef MAC_PLAYERS_PURE
+#include "runtime/cafe_padscore.h"
+#include "runtime/machine.h"
+#endif
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+namespace mp = nwii::runtime::mac_players;
+namespace kp = nwii::runtime::kpad_pro;
+using nwii::runtime::VpadInput;
+
+mp::DeviceInfo dev(uint32_t id, std::string key, mp::Kind kind = mp::Kind::full) {
+    return {id, std::move(key), kind, "pad" + std::to_string(id)};
+}
+
+void test_parse_and_channels() {
+    test::require(mp::players_from(nullptr) == 1 && mp::players_from("") == 1 && mp::players_from("0") == 1 &&
+                      mp::players_from("x") == 1 && mp::players_from("12") == 1,
+                  "NWIIU_PLAYERS unset / 0 / junk = 1");
+    test::require(mp::players_from("1") == 1 && mp::players_from("2") == 2 && mp::players_from("4") == 4 &&
+                      mp::players_from("9") == 4,
+                  "NWIIU_PLAYERS 1..4, above 4 clamps to 4");
+    // GamePad mode: channel c = player c + 1
+    test::require(mp::player_of_channel(0, false, 4) == 1 && mp::player_of_channel(2, false, 4) == 3 &&
+                      mp::player_of_channel(3, false, 4) == -1,
+                  "GamePad mode: channel 0-2 = players 2-4, channel 3 none");
+    test::require(mp::player_of_channel(0, false, 2) == 1 && mp::player_of_channel(1, false, 2) == -1,
+                  "2 players: only channel 0");
+    test::require(mp::player_of_channel(0, true, 4) == 0 && mp::player_of_channel(3, true, 4) == 3 &&
+                      mp::player_of_channel(1, true, 1) == -1 && mp::player_of_channel(4, false, 4) == -1,
+                  "Pro mode: channel c = player c; out of range = none");
+    mp::Notifier n;
+    int32_t reason = 99;
+    test::require(!n.change(0, false, &reason), "nothing connected: nothing to tell");
+    test::require(n.change(0, true, &reason) && reason == mp::kConnected, "connect told once");
+    test::require(!n.change(0, true, &reason), "not twice");
+    test::require(n.change(0, false, &reason) && reason == mp::kDisconnected, "disconnect told");
+    test::require(!n.change(7, true, &reason), "bad channel ignored");
+}
+
+void test_assigner_rules() {
+    mp::Assigner a(4);
+    test::require(a.added(dev(10, "pro")) == 0, "first controller = P1");
+    test::require(a.added(dev(11, "ds")) == 1 && a.added(dev(12, "xb")) == 2, "connection order");
+    test::require(a.added(dev(11, "ds")) == 1, "the same live id again: same slot (idempotent)");
+    test::require(a.removed(11) == 1 && !a.live(1) && a.device(1) == 0, "P2 leaves: slot 1 empty, kept");
+    test::require(a.added(dev(13, "joy", mp::Kind::joycon_left)) == 3, "a newcomer takes a never-used slot first");
+    test::require(a.added(dev(21, "ds")) == 1, "P2's controller returns (new SDL id, same key): its own slot");
+    test::require(a.removed(10) == 0, "P1 leaves");
+    test::require(a.added(dev(30, "new")) == 0, "P1 is never left empty for a newcomer");
+    test::require(a.added(dev(31, "fifth")) == -1 && a.waiting() == 1, "all 4 taken: the fifth waits");
+    test::require(a.removed(12) == 2, "P3 leaves");
+    mp::DeviceInfo next;
+    test::require(a.promote(&next) == 2 && next.id == 31 && a.waiting() == 0, "the waiting one takes the freed slot");
+    test::require(a.removed(31) == 2 && a.added(dev(32, "fifth")) == 2, "and keeps it across a reconnect");
+    test::require(a.removed(999) == -1, "unknown id: nothing");
+
+    mp::Assigner kind(4);
+    kind.added(dev(1, "a"));
+    kind.added(dev(2, "joy", mp::Kind::joycon_left));
+    kind.removed(2);
+    test::require(kind.added(dev(3, "joy", mp::Kind::full)) == 2,
+                  "same key but another kind (pair now combined) is a newcomer, not slot 1");
+
+    mp::Assigner two(2);
+    test::require(two.max_players() == 2 && two.added(dev(1, "a")) == 0 && two.added(dev(2, "b")) == 1 &&
+                      two.added(dev(3, "c")) == -1,
+                  "NWIIU_PLAYERS=2: two slots only");
+    test::require(two.removed(3) == -1 && two.waiting() == 0, "a waiting device that leaves is dropped");
+    test::require(mp::Assigner(0).max_players() == 1 && mp::Assigner(9).max_players() == 4, "clamped");
+
+    mp::Assigner synth(4);
+    test::require(synth.added(dev(mp::kSynthId, "synth"), false) == 1, "allow_p1=false: never player 1");
+    test::require(synth.added(dev(5, "pad")) == 0, "a real pad then takes P1");
+}
+
+void test_synth_script() {
+    const VpadInput a = mp::synth_input(0);
+    test::require((a.buttons & nwii::runtime::vpad_button::a) != 0 && a.sticks[0] == 1.0f, "t=0: A + walk right");
+    const VpadInput b = mp::synth_input(500);
+    test::require(b.buttons == 0 && b.sticks[0] == 1.0f, "t=0.5 s: no A, still right");
+    const VpadInput c = mp::synth_input(2000);
+    test::require((c.buttons & nwii::runtime::vpad_button::a) != 0 && c.sticks[0] == -1.0f, "t=2 s: A + walk left");
+    test::require(mp::synth_input(3600).sticks[0] == 1.0f, "repeats every 3.6 s");
+}
+
+// ---- fake SDL backend
+struct FakeBackend {
+    struct Pad {
+        mp::DeviceInfo info;
+        VpadInput input;
+    };
+    std::vector<Pad> pads;  // connected, connection order
+    std::map<uint32_t, int> open_count;
+    std::vector<std::string> lines;
+
+    std::vector<uint32_t> list() const {
+        std::vector<uint32_t> ids;
+        for (const auto& p : pads) ids.push_back(p.info.id);
+        return ids;
+    }
+    mp::DeviceInfo info(uint32_t id) const {
+        for (const auto& p : pads)
+            if (p.info.id == id) return p.info;
+        return {id, "", mp::Kind::full, "gone"};
+    }
+    void* open(uint32_t id) {
+        ++open_count[id];
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(id));
+    }
+    void close(void* h) { --open_count[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(h))]; }
+    VpadInput read(void* h) const {
+        const auto id = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(h));
+        for (const auto& p : pads)
+            if (p.info.id == id) return p.input;
+        return {};
+    }
+    void log(const char* line) { lines.emplace_back(line); }
+    void plug(uint32_t id, std::string key, mp::Kind kind = mp::Kind::full) { pads.push_back({dev(id, key, kind), {}}); }
+    void unplug(uint32_t id) {
+        for (size_t i = 0; i < pads.size(); ++i)
+            if (pads[i].info.id == id) pads.erase(pads.begin() + static_cast<long>(i));
+    }
+    Pad& pad(uint32_t id) {
+        for (auto& p : pads)
+            if (p.info.id == id) return p;
+        test::require(false, "no such fake pad");
+        return pads.front();
+    }
+    bool logged(const std::string& needle) const {
+        for (const auto& l : lines)
+            if (l.find(needle) != std::string::npos) return true;
+        return false;
+    }
+};
+
+void test_glue_fake_sdl() {
+    FakeBackend be;
+    be.plug(1, "pro");
+    be.plug(2, "joyL", mp::Kind::joycon_left);
+    {
+        mp::Players<FakeBackend> players(be, 4);
+        players.start(0);
+        test::require(players.p1_device() == 1, "start: the first present pad is P1 (SdlController follows it)");
+        test::require(be.open_count[1] == 0 && be.open_count[2] == 1, "P1 is not opened by the glue; P2 is");
+        test::require(be.logged("[players] P2: pad2, single Joy-Con (L), sideways (Wii U Pro Controller)"),
+                      "the run log names P2 and its kind");
+        const size_t lines = be.lines.size();
+        players.on_added(2);  // SDL also sends ADDED for devices present at start
+        players.on_added(1);
+        test::require(be.open_count[2] == 1 && be.lines.size() == lines,
+                      "a repeated ADDED is ignored (no second open, no second log line)");
+        VpadInput in;
+        be.pad(2).input.buttons = nwii::runtime::vpad_button::a;
+        be.pad(2).input.sticks[0] = -0.5f;
+        test::require(players.read(1, in) && in.buttons == nwii::runtime::vpad_button::a && in.sticks[0] == -0.5f,
+                      "player 2 reads its own pad");
+        test::require(!players.read(2, in) && !players.read(0, in) && !players.read(9, in),
+                      "no P3; P1 / out of range are not read here");
+        be.unplug(2);
+        players.on_removed(2);
+        test::require(be.open_count[2] == 0 && !players.read(1, in), "P2 unplugged: closed, not connected");
+        be.plug(7, "joyL", mp::Kind::joycon_left);
+        players.on_added(7);
+        test::require(players.assigner().device(1) == 7 && be.open_count[7] == 1, "the same Joy-Con returns as P2");
+        be.unplug(1);
+        players.on_removed(1);
+        test::require(players.p1_device() == 0, "P1 unplugged: no P1 pad (keyboard only), P2 stays P2");
+        be.plug(8, "xbox");
+        players.on_added(8);
+        test::require(players.p1_device() == 8 && be.open_count[8] == 0, "a newcomer fills P1 (followed, not opened)");
+    }
+    test::require(be.open_count[7] == 0, "destruction closes every open pad");
+
+    FakeBackend none;
+    mp::Players<FakeBackend> synth(none, 2);
+    synth.start(1000, 3000);
+    VpadInput in;
+    synth.tick(2999);
+    test::require(!synth.read(1, in), "scripted P2 not before its start time");
+    synth.tick(3000);
+    test::require(synth.read(1, in) && (in.buttons & nwii::runtime::vpad_button::a) != 0 && in.sticks[0] == 1.0f,
+                  "scripted P2 plugs in at its time and presses A");
+    test::require(synth.p1_device() == 0 && synth.assigner().device(1) == mp::kSynthId,
+                  "scripted P2 never takes P1 (keyboard stays P1)");
+    synth.tick(3500);
+    test::require(synth.read(1, in) && in.buttons == 0, "A released between presses");
+    test::require(none.open_count.empty(), "the scripted player opens no device");
+}
+
+// ---- guest side
+#ifndef MAC_PLAYERS_PURE
+constexpr uint32_t kReturn = 0x02000000;
+constexpr uint32_t kData = 0x10000000;
+constexpr uint32_t kDataSize = 0x40000;
+constexpr uint32_t kImportBase = 0xC0001000;
+constexpr uint32_t kCb0 = 0x02000010;
+constexpr uint32_t kCb1 = 0x02000014;
+constexpr uint32_t kInfoCb = 0x02000018;
+constexpr uint32_t kStatus = kData + 0x1000;
+constexpr uint32_t kErr = kData + 0x2000;
+constexpr uint32_t kType = kData + 0x2010;
+constexpr uint32_t kInfo = kData + 0x2100;
+constexpr uint32_t kVpad = kData + 0x3000;
+
+struct Rig {
+    nwii::runtime::ExecutionImage image;
+    std::map<std::string, uint32_t> address;
+    std::unique_ptr<nwii::runtime::Machine> machine;
+
+    Rig() {
+        image.stack_base = 0x4FF00000;
+        image.stack_top = 0x50000000;
+        image.memory.map(kReturn, 0x20, {true, false, true},
+                         {reinterpret_cast<const uint8_t*>(
+                              "\x60\0\0\0\x60\0\0\0\x60\0\0\0\x60\0\0\0"
+                              "\x60\0\0\0\x60\0\0\0\x60\0\0\0\x60\0\0\0"),
+                          0x20});
+        image.memory.map(kData, kDataSize, {true, true, false});
+        uint32_t next = kImportBase;
+        for (const auto& [module, symbol] : std::vector<std::pair<std::string, std::string>>{
+                 {"padscore", "KPADSetConnectCallback"}, {"padscore", "KPADReadEx"}, {"padscore", "KPADRead"},
+                 {"padscore", "WPADProbe"}, {"padscore", "WPADDisconnect"}, {"padscore", "WPADGetInfoAsync"},
+                 {"vpad", "VPADRead"}, {"coreinit", "OSExitThread"}}) {
+            address[symbol] = next;
+            image.imports.emplace(next, nwii::runtime::ImportTarget{module, symbol});
+            next += 4;
+        }
+        machine = std::make_unique<nwii::runtime::Machine>(image);
+    }
+    void call(const std::string& name, std::array<uint32_t, 8> args = {}) {
+        auto& cpu = machine->main_context();
+        cpu.running = true;
+        cpu.pc = address.at(name);
+        cpu.lr = kReturn;
+        for (size_t i = 0; i < args.size(); ++i) cpu.gpr[i + 3] = args[i];
+        machine->run(1, 1);
+    }
+    uint32_t r3() { return machine->main_context().gpr[3]; }
+    uint32_t rd(uint32_t a) { return image.memory.read32(a, 0); }
+    uint8_t rd8(uint32_t a) { return image.memory.read8(a, 0); }
+    void wait_ms() { machine->advance_idle_to(machine->current_time_ticks() + kp::kMinReadTicks); }
+    void players(std::optional<VpadInput> p2, std::optional<VpadInput> p3 = std::nullopt) {
+        machine->cafe_runtime().set_player_inputs({p2, p3, std::nullopt});
+    }
+    void tick() { call("VPADRead", {0, kVpad, 1, kErr}); }
+    uint64_t queued(uint32_t cb) { return machine->cancel_pending_callbacks(cb); }
+};
+
+VpadInput pressed(uint32_t buttons, float lx = 0) {
+    VpadInput in;
+    in.buttons = buttons;
+    in.sticks[0] = lx;
+    return in;
+}
+
+void test_guest_two_players() {
+    nwii::runtime::kpad_pro_set_mode_for_test(0);
+    nwii::runtime::players_set_count_for_test(2);
+    Rig rig;
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu, "no P2 controller yet: channel 0 empty");
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "no P2: KPADReadEx no controller (-2)");
+    rig.call("KPADSetConnectCallback", {0, kCb0});
+    rig.tick();
+    test::require(rig.queued(kCb0) == 0, "no controller: no connect callback");
+
+    rig.players(pressed(nwii::runtime::vpad_button::a, 0.5f));
+    rig.machine->cafe_runtime().set_vpad_buttons(nwii::runtime::vpad_button::b);
+    rig.tick();
+    test::require(rig.queued(kCb0) == 1, "P2 plugs in: channel 0's callback hears it on the next read");
+    test::require(rig.r3() == 1 && rig.rd(kVpad) == nwii::runtime::vpad_button::b,
+                  "the GamePad (P1) keeps its own input; P2's A does not leak into it");
+    rig.tick();
+    test::require(rig.queued(kCb0) == 0, "told once");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0 && rig.rd(kType) == kp::kDeviceUrcc, "WPADProbe: a Pro Controller (URCC) on 0");
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kErr) == 0 && rig.rd8(kStatus + 0x5C) == kp::kDeviceUrcc &&
+                      rig.rd(kStatus + 0x60) == kp::button::a && rig.rd(kStatus + 0x64) == kp::button::a &&
+                      rig.rd(kStatus + 0x6C) == 0x3F000000u,
+                  "KPADReadEx channel 0 = P2: Pro hold / trigger A, left stick 0.5");
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == static_cast<uint32_t>(kp::kErrNoSampleData),
+                  "second read within 1 ms: no sample (-1), still connected");
+    rig.wait_ms();
+    rig.call("KPADRead", {0, kStatus, 1});
+    test::require(rig.r3() == 1 && rig.rd(kStatus + 0x64) == 0, "KPADRead works too; A held = no new trigger");
+    rig.call("KPADReadEx", {1, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "NWIIU_PLAYERS=2: channel 1 is never connected");
+    rig.players(std::nullopt, pressed(nwii::runtime::vpad_button::a));
+    rig.call("WPADProbe", {1, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu, "NWIIU_PLAYERS=2: a P3 sample is ignored");
+
+    rig.players(std::nullopt);
+    rig.tick();
+    test::require(rig.queued(kCb0) == 1, "P2 unplugged: the callback hears the disconnect");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu, "and WPADProbe says no controller");
+    rig.players(pressed(0));
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});  // KPAD reads tick too
+    test::require(rig.queued(kCb0) == 1, "back again: told on the next KPAD read");
+
+    // the game drops the controller (WPADDisconnect): until a button on it
+    rig.call("WPADDisconnect", {0});
+    rig.tick();
+    test::require(rig.queued(kCb0) == 1, "WPADDisconnect: the callback hears the disconnect");
+    rig.wait_ms();
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "dropped: no controller");
+    rig.tick();
+    test::require(rig.queued(kCb0) == 0, "no button: stays dropped");
+    rig.players(pressed(nwii::runtime::vpad_button::plus));
+    rig.tick();
+    test::require(rig.queued(kCb0) == 1, "a button on it reconnects it (connect callback)");
+    rig.wait_ms();
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kStatus + 0x60) == kp::button::plus, "and it reads again");
+
+    // a callback registered later still hears the connected P2 once
+    rig.call("KPADSetConnectCallback", {0, kCb1});
+    test::require(rig.r3() == kCb0, "KPADSetConnectCallback returns the previous callback");
+    test::require(rig.queued(kCb1) == 0, "not inside the registration call");
+    rig.tick();
+    test::require(rig.queued(kCb1) == 1 && rig.queued(kCb0) == 0, "the new callback hears P2 on the next read");
+
+    // WPADGetInfoAsync
+    rig.call("WPADGetInfoAsync", {0, kInfo, kInfoCb});
+    test::require(rig.r3() == 0 && rig.rd8(kInfo + 0x0D) == 4 && rig.queued(kInfoCb) == 1,
+                  "WPADGetInfoAsync on P2: full battery, callback queued");
+    rig.call("WPADGetInfoAsync", {1, kInfo, kInfoCb});
+    test::require(rig.r3() == 0xFFFFFFFFu && rig.queued(kInfoCb) == 0, "empty channel: no controller, no callback");
+    nwii::runtime::players_set_count_for_test(0);
+    nwii::runtime::kpad_pro_set_mode_for_test(-1);
+}
+
+void test_guest_one_player_unchanged() {
+    nwii::runtime::kpad_pro_set_mode_for_test(0);
+    nwii::runtime::players_set_count_for_test(1);
+    Rig rig;
+    rig.players(pressed(nwii::runtime::vpad_button::a));
+    rig.call("KPADSetConnectCallback", {0, kCb0});
+    rig.tick();
+    test::require(rig.queued(kCb0) == 0, "NWIIU_PLAYERS=1: no connect callback");
+    rig.call("WPADProbe", {0, kType});
+    test::require(rig.r3() == 0xFFFFFFFFu && rig.rd(kType) == 0xFF, "NWIIU_PLAYERS=1: channel 0 empty as before");
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "NWIIU_PLAYERS=1: KPADReadEx -2 as before");
+    rig.call("WPADGetInfoAsync", {0, kInfo, kInfoCb});
+    test::require(rig.r3() == 0xFFFFFFFFu && rig.queued(kInfoCb) == 0, "NWIIU_PLAYERS=1: no info");
+    nwii::runtime::players_set_count_for_test(0);
+    nwii::runtime::kpad_pro_set_mode_for_test(-1);
+}
+
+void test_guest_pro_mode_players() {
+    nwii::runtime::kpad_pro_set_mode_for_test(static_cast<int>(kp::Mode::pro));
+    nwii::runtime::players_set_count_for_test(4);
+    Rig rig;
+    rig.machine->cafe_runtime().set_vpad_buttons(nwii::runtime::vpad_button::x);
+    rig.players(pressed(nwii::runtime::vpad_button::y));
+    rig.call("KPADReadEx", {0, kStatus, 1, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kStatus + 0x60) == kp::button::x,
+                  "NWIIU_KPAD_PRO: channel 0 stays player 1 (host pad)");
+    rig.wait_ms();
+    rig.call("KPADReadEx", {1, kStatus, 1, kErr});
+    test::require(rig.r3() == 1 && rig.rd(kStatus + 0x60) == kp::button::y, "and player 2 is channel 1");
+    rig.call("KPADReadEx", {2, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "no P3 controller: channel 2 empty");
+    nwii::runtime::players_set_count_for_test(0);
+    nwii::runtime::kpad_pro_set_mode_for_test(-1);
+}
+#endif  // MAC_PLAYERS_PURE
+}  // namespace
+
+int main() {
+    test_parse_and_channels();
+    test_assigner_rules();
+    test_synth_script();
+    test_glue_fake_sdl();
+#ifndef MAC_PLAYERS_PURE
+    test_guest_two_players();
+    test_guest_one_player_unchanged();
+    test_guest_pro_mode_players();
+#endif
+    return 0;
+}
