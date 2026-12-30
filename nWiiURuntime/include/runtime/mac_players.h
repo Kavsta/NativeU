@@ -225,6 +225,7 @@ public:
     bool live(int slot) const { return slot >= 0 && slot < max_ && slots_[slot].live; }
     const Slot& slot(int s) const { return slots_[s]; }
     size_t waiting() const { return waiting_.size(); }
+    const std::vector<DeviceInfo>& waiting_devices() const { return waiting_; }
 
 private:
     int live_slot_of(uint32_t id) const {
@@ -249,8 +250,8 @@ private:
         for (int s = 1; s < max_; ++s) {
             if (!slots_[s].live) return s;
         }
-        if (allow_p1 && !slots_[0].live) return 0;
-        return -1;
+        if (allow_p1 && !slots_[0].live && !held(0, now_ms)) return 0;
+        return -1;  // wait (P1 held for its own pad: tick() places it once the hold is over)
     }
     void bind(int s, const DeviceInfo& device) {
         Slot& slot = slots_[s];
@@ -283,6 +284,7 @@ inline VpadInput synth_input(uint64_t ms_since_start) {
 //   void* open(uint32_t id);  void close(void*);
 //   VpadInput read(void*);                 the device through the bindings
 //   void set_player(void*, int slot);      player LEDs (0 = P1)
+//   bool present(uint32_t id);             still connected (an ADDED event can arrive late)
 //   void log(const char* line);
 // Player 1 (slot 0) is not opened here: the P1 controller (SdlController)
 // follows p1_device(). Players 2-4 are opened and read here.
@@ -323,20 +325,32 @@ public:
             if (assigner_.device(s) == id) return;
         }
         for (const auto& a : aliases_) {
-            if (a.id == id) return;
+            if (a.device.id == id) return;
         }
+        if (!backend_.present(id)) return;  // gone again before we saw it (flapping)
         const DeviceInfo device = backend_.info(id);
         // the same pad through a second driver: one player, not two
-        for (int s = 0; s < assigner_.max_players(); ++s) {
-            if (assigner_.live(s) && same_pad_other_driver(info_[s], device)) {
-                aliases_.push_back(device);
-                char line[256];
-                std::snprintf(line, sizeof line, "[players] %s (driver %c): the same pad as P%d (driver %c), not a new player",
-                              device.name.c_str(), device.backend ? device.backend : '?', s + 1,
-                              info_[s].backend ? info_[s].backend : '?');
-                backend_.log(line);
-                return;
+        // (a playing pad, or one waiting for a slot)
+        uint32_t primary = 0;
+        int primary_slot = -1;
+        for (int s = 0; s < assigner_.max_players() && primary == 0; ++s) {
+            if (assigner_.live(s) && same_pad_other_driver(info_[s], device) && !has_alias(info_[s].id, device.backend)) {
+                primary = info_[s].id;
+                primary_slot = s;
             }
+        }
+        for (const auto& w : assigner_.waiting_devices()) {
+            if (primary == 0 && same_pad_other_driver(w, device) && !has_alias(w.id, device.backend)) primary = w.id;
+        }
+        if (primary != 0) {
+            aliases_.push_back({device, primary});
+            char line[256];
+            std::snprintf(line, sizeof line, "[players] %s (driver %c): the same pad as %s%d (driver %c), not a new player",
+                          device.name.c_str(), device.backend ? device.backend : '?',
+                          primary_slot >= 0 ? "P" : "waiting id ", primary_slot >= 0 ? primary_slot + 1 : int(primary),
+                          primary_slot >= 0 && info_[primary_slot].backend ? info_[primary_slot].backend : '?');
+            backend_.log(line);
+            return;
         }
         const size_t waiting = assigner_.waiting();
         const int s = assigner_.added(device, true, now_ms_);
@@ -346,7 +360,7 @@ public:
 
     void on_removed(uint32_t id) {
         for (size_t i = 0; i < aliases_.size(); ++i) {
-            if (aliases_[i].id == id) {
+            if (aliases_[i].device.id == id) {
                 aliases_.erase(aliases_.begin() + static_cast<long>(i));
                 return;  // its pad's other driver still holds the player
             }
@@ -356,13 +370,18 @@ public:
         for (int slot = 0; slot < assigner_.max_players(); ++slot) {
             if (assigner_.device(slot) != id) continue;
             for (size_t i = 0; i < aliases_.size(); ++i) {
-                if (!same_pad_other_driver(aliases_[i], info_[slot])) continue;
-                const DeviceInfo alias = aliases_[i];
+                if (aliases_[i].primary != id) continue;
+                const DeviceInfo alias = aliases_[i].device;
                 aliases_.erase(aliases_.begin() + static_cast<long>(i));
+                for (auto& a : aliases_) {
+                    if (a.primary == id) a.primary = alias.id;  // the rest follow the new device
+                }
                 if (handles_[slot] != nullptr) backend_.close(handles_[slot]);
                 handles_[slot] = nullptr;
-                assigner_.take_over(slot, alias);
-                place(alias, slot);
+                DeviceInfo keep = alias;
+                keep.key = info_[slot].key;  // the pad's identity (with its serial) stays the slot's key
+                assigner_.take_over(slot, keep);
+                place(keep, slot);
                 return;
             }
         }
@@ -374,12 +393,18 @@ public:
             std::snprintf(line, sizeof line, "[players] P%d: disconnected (slot kept)", s + 1);
             backend_.log(line);
         }
-        DeviceInfo next;
-        while (true) {
-            const int p = assigner_.promote(&next, now_ms_);
-            if (p < 0) break;
-            place(next, p);
+        // aliases of a device that is gone (e.g. a waiting one) become pads of their own
+        std::vector<DeviceInfo> orphans;
+        for (size_t i = 0; i < aliases_.size();) {
+            if (aliases_[i].primary == id) {
+                orphans.push_back(aliases_[i].device);
+                aliases_.erase(aliases_.begin() + static_cast<long>(i));
+            } else {
+                ++i;
+            }
         }
+        for (const auto& o : orphans) on_added(o.id);
+        promote_waiting();
     }
 
     // Once per host frame: the scripted player plugs in at its time.
@@ -391,6 +416,7 @@ public:
             const int s = assigner_.added(synth, false, now_ms_);
             place(synth, s);
         }
+        promote_waiting();  // a held slot (2 s) freed for a waiting pad
     }
 
     // Player p (1..3 = players 2..4): false = no controller.
@@ -412,6 +438,24 @@ public:
     size_t aliases() const { return aliases_.size(); }
 
 private:
+    struct Alias {
+        DeviceInfo device;
+        uint32_t primary;  // the device id of the same pad that plays
+    };
+    bool has_alias(uint32_t primary, char backend) const {
+        for (const auto& a : aliases_) {
+            if (a.primary == primary && a.device.backend == backend) return true;
+        }
+        return false;
+    }
+    void promote_waiting() {
+        DeviceInfo next;
+        while (assigner_.waiting() != 0) {
+            const int p = assigner_.promote(&next, now_ms_);
+            if (p < 0) break;
+            place(next, p);
+        }
+    }
     void place(const DeviceInfo& device, int s) {
         char line[256];
         if (s >= 0) info_[s] = device;
@@ -434,7 +478,7 @@ private:
     Assigner assigner_;
     std::array<void*, kMaxPlayers> handles_{};
     std::array<DeviceInfo, kMaxPlayers> info_{};
-    std::vector<DeviceInfo> aliases_;  // second-driver views of pads already playing
+    std::vector<Alias> aliases_;  // second-driver views of pads already playing / waiting
     int64_t synth_at_{-1};
     bool synth_added_{};
     uint64_t now_ms_{};

@@ -81,6 +81,14 @@ public:
         d.key = serial.empty() ? base : base + ":" + serial;
         return d;
     }
+    bool present(uint32_t id) const {
+        int count = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&count);
+        bool found = false;
+        for (int i = 0; i < count; ++i) found = found || ids[i] == id;
+        SDL_free(ids);
+        return found;
+    }
     void* open(uint32_t id) const { return SDL_OpenGamepad(id); }
     void close(void* handle) const { SDL_CloseGamepad(static_cast<SDL_Gamepad*>(handle)); }
     VpadInput read(void* handle) const { return bindings_.gamepad_input(static_cast<SDL_Gamepad*>(handle)); }
