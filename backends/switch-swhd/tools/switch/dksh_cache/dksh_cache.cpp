@@ -17,6 +17,8 @@
 //     dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] [--check WDT1]
 //                         [--map file]
 //         (swhd-base yexpshaderall) the manifests' variants as the console's translation records (translate.cpp)
+//     dksh_cache compile-dir <dir> <out.wdk1>
+//         (swhd-base yexpshtune) <dir>/<hash>.frag|.vert already in glsl_to_deko form, compiled as compile does
 //     dksh_cache dump <shadercache_dksh.bin> <dir>
 //         writes each record's DKSH to <dir>/<hash>_vs.dksh or _ps.dksh (comparisons with the uam CLI)
 //     dksh_cache id
@@ -396,6 +398,64 @@ int convert(const char* in, const char* dir, const std::vector<uint64_t>& only) 
     printf("%zu converted sources written to %s (%zu asked, %zu failed)\n", n, dir, only.empty() ? seen : only.size(), failed);
     return (failed || (!only.empty() && seen != only.size())) ? 1 : 0;
 }
+
+// (swhd-base yexpshtune) compile-dir: every <dir>/<16 hex>.frag / .vert, already in glsl_to_deko form (the output of
+// convert, or a rewrite of it), compiled with this tool's uam exactly as compile does (same dual-issue and FMZ setting),
+// into a WDK1 file in file-name order. Records carry no bindings: tools/swhdbase/shader_cost.py arm keeps the base
+// pack's. Exit 0 when every file compiled, 2 when any failed (named on stderr, left out of the file), 1 on I/O errors
+// or when the folder holds no such file.
+int compile_dir(const char* dir, const char* out) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        const std::string n = e.path().filename().string();
+        const std::string ext = e.path().extension().string();
+        if (ext != ".frag" && ext != ".vert") continue;
+        if (n.size() == 21 && n.find_first_not_of("0123456789abcdef") == 16) files.push_back(e.path());
+        else fprintf(stderr, "%s: skipped (the name must be <16 lower-case hex>.frag / .vert)\n", n.c_str());
+    }
+    if (ec) {
+        fprintf(stderr, "%s: cannot list\n", dir);
+        return 1;
+    }
+    if (files.empty()) {
+        fprintf(stderr, "%s: no <hash>.frag / .vert files\n", dir);
+        return 1;
+    }
+    std::sort(files.begin(), files.end());
+    std::vector<uint8_t> file = wdk1_header(dksh_uam_id());
+    size_t ok = 0, failed = 0, mulzMatched = 0, mulzMissed = 0;
+    uam::init(true);
+    uam::set_dual_issue(dksh_dual_issue());
+    uam::set_mul_zero_wins_latte(mul_fmz_on());
+    for (const auto& f : files) {
+        const std::vector<uint8_t> text = read_file(f.string().c_str());
+        const bool vertex = f.extension() == ".vert";
+        const std::string glsl(text.begin(), text.end());
+        uam::Result res = uam::compile(vertex ? uam::Stage::Vertex : uam::Stage::Fragment, glsl.c_str());
+        mulzMatched += res.mulzMatched;
+        mulzMissed += res.mulzMissed;
+        if (glsl.empty() || !res.ok || res.dksh.empty()) {
+            fprintf(stderr, "%s: %s\n", f.filename().string().c_str(), glsl.empty() ? "empty" : first_error(res.log).c_str());
+            failed++;
+            continue;
+        }
+        DkshRecord r;
+        r.stage = uint8_t(vertex ? uam::Stage::Vertex : uam::Stage::Fragment);
+        r.glslHash = std::stoull(f.filename().string().substr(0, 16), nullptr, 16);
+        r.dksh = std::move(res.dksh);
+        append_wdk1_record(&file, r);
+        ok++;
+    }
+    uam::shutdown();
+    if (!write_file(out, file)) {
+        fprintf(stderr, "%s: cannot write\n", out);
+        return 1;
+    }
+    printf("compile-dir %s: %zu compiled, %zu failed (left out of the file) -> %s; FMUL.FMZ %zu, pattern left as branch %zu\n",
+           dir, ok, failed, out, mulzMatched, mulzMissed);
+    return failed ? 2 : 0;
+}
 }  // namespace
 
 int translate(const char* manifest, const char* programs, const char* out, const char* reference,
@@ -418,6 +478,7 @@ int main(int argc, char** argv) {
         }
         return convert(argv[2], argv[3], only);
     }
+    if (argc == 4 && !strcmp(argv[1], "compile-dir")) return compile_dir(argv[2], argv[3]);
     if (argc >= 5 && !strcmp(argv[1], "transrec")) return transrec(argc - 2, argv + 2);
     if (argc >= 5 && !strcmp(argv[1], "translate")) {
         const char* reference = nullptr;
@@ -435,6 +496,7 @@ int main(int argc, char** argv) {
             "       dksh_cache stress <shadercache_gl.bin> <threads> [first N sources]\n"
             "       dksh_cache coverage <console shadercache_gl.bin> <harvest shadercache_gl.bin>\n"
             "       dksh_cache convert <shadercache_gl.bin> <dir> [hash ...]\n"
+            "       dksh_cache compile-dir <dir of <hash>.frag/.vert in glsl_to_deko form> <out.wdk1>\n"
             "       dksh_cache dump <shadercache_dksh.bin> <dir>\n"
             "       dksh_cache transrec <out.wdt1> <programs.wsp1> <manifest.wsm1>... [--pack WDK1] [--gl out.wgs1] "
             "[--check WDT1] [--map file]\n"

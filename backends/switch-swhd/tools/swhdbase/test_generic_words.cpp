@@ -120,6 +120,7 @@ int main(int argc, char** argv) {
     yexpwords::apply(yexpwords::kYoshiP8, std::size(yexpwords::kYoshiP8), get, put, kNoLog);
     yexpwords::apply(yexpwords::kYoshiS2, std::size(yexpwords::kYoshiS2), get, put, kNoLog);  // (shared2)
     yexpwords::apply(yexpwords::kYoshiF1, std::size(yexpwords::kYoshiF1), get, put, kNoLog);  // (feat-yoshifeat)
+    yexpwords::apply(yexpwords::kYoshiB1, std::size(yexpwords::kYoshiB1), get, put, kNoLog);  // (best1230)
     yexpwords::apply(yexpwords::kYoshiP6Core3, std::size(yexpwords::kYoshiP6Core3), get, put, kNoLog);
     yexpwords::apply(kCommonBefore, std::size(kCommonBefore), get, put, kNoLog);
     const Env after = boot(yexpwords::Title::yoshi);

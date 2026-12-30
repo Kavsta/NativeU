@@ -586,6 +586,8 @@ void make_image(Surface* s, SurfaceImage& img, uint32_t pw, uint32_t ph) {
     }
     img.flags = m.flags;
     img.format = m.format;
+    img.dims2 = m.dimensions[2];  // (yexpshbench)
+    img.tileSize = uint32_t(m.tileSize);
     dkImageLayoutInitialize(&img.layout, &m);
     const uint64_t size = dkImageLayoutGetSize(&img.layout);
     if (size >= (1ull << 31)) throw std::runtime_error("[dk] surface too large for the image heap: " + describe(s));

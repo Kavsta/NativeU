@@ -125,6 +125,7 @@ struct SurfaceImage {
     DkImageType type = DkImageType_2D;
     uint32_t pw = 0, ph = 0;      // pixels (the guest size times the surface's scale)
     uint32_t layers = 1;          // array layers (1 for 3D: depth is `slices`)
+    uint32_t dims2 = 1, tileSize = 0;  // (yexpshbench) the layout maker's dimensions[2] and tileSize (shcap_dk.cpp)
     uint32_t flags = 0;           // its DkImageFlags and format (an image kept for a rescale is reused only with
     DkImageFormat format = DkImageFormat_None;  // the same)
     uint32_t imageId = 0;         // descriptor of the default view (all mips and layers, identity swizzle); 0: none

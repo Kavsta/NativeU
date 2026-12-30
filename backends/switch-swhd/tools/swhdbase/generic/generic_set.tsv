@@ -17,6 +17,7 @@ YEXP_PACK_REQUIRED	1	harness	on	T1 HW: LIVE PASS 14/14, nxslow:19698; queue arms
 YEXP_AUDIO_PRIO	1	runtime	opt-in	A2 needs: HW A/B on 2 titles (arm: drain on, priority off/on)	switch	g1
 WWHD_DK_DEPTH_COMPRESSION	1	runtime	opt-in	Yoshi HW +1.1 fps 12-29 (Yoshi default kYoshiS2); needs: HW A/B on 2 titles (2nd: Color Splash)	switch	g1
 YEXP_LATE_FLIP_NOWAIT	1	runtime	opt-in	P1 needs: HW A/B on 2 titles (model + HW diagnosis only)	switch	g1
+YEXP_SHADER_SPEC	1	runtime	opt-in	per-state PS variants (exact words; bench-proven only); needs: HW A/B on 2 titles	switch	g1
 YEXP_LOAD_BOOST	2	runtime	opt-in	L1 needs: HW A/B on 2 titles + maintainer yes (HW-Y -0.63 s)	switch	g1
 YEXP_NATIVE	1	runtime	opt-in	N1/N2 needs: HW A/B on 2 titles (rows not rig-checked)	switch	g1
 YEXP_JOIN_FAST	1	runtime	opt-in	H1 needs: HW A/B on 2 titles (=0 arms not isolated)	switch	g1

@@ -269,6 +269,15 @@ void route_file_open(const std::string& path) {
     LOG("[route] swap %llu: mark %s (%s)", (unsigned long long)swap, m.name.c_str(), path.c_str());
 }
 
+bool route_since_mark(const char* name, uint64_t& swaps) {
+    Player& p = player();
+    if (!p.loaded) return false;
+    std::lock_guard<std::mutex> lk(p.mu);
+    for (size_t i = 0; i < p.plan.marks.size(); i++)
+        if (p.plan.marks[i].name == name && p.fired[i] != kNotFired) return swaps = g_swap.load() - p.fired[i], true;
+    return false;
+}
+
 bool route_pad(pad::State& out) {
     Player& p = player();
     if (!p.loaded) return false;

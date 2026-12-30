@@ -12,9 +12,11 @@
 100644 runtime/src/gfx/deko/canon_fetch.h
 100644 runtime/src/gfx/deko/capture.cpp
 100644 runtime/src/gfx/deko/depth_peek_dk.cpp
+100644 runtime/src/gfx/deko/descriptors.cpp
 100644 runtime/src/gfx/deko/dk.h
 100644 runtime/src/gfx/deko/dk_draw.h
 100644 runtime/src/gfx/deko/dk_shaders.h
+100644 runtime/src/gfx/deko/dk_shcap.h
 100644 runtime/src/gfx/deko/dk_surfaces.h
 100644 runtime/src/gfx/deko/dk_sync.h
 100644 runtime/src/gfx/deko/draw.cpp
@@ -35,11 +37,14 @@
 100644 runtime/src/gfx/deko/shader_census_dk.cpp
 100644 runtime/src/gfx/deko/shader_files.cpp
 100644 runtime/src/gfx/deko/shader_files.h
+100644 runtime/src/gfx/deko/shader_spec.h
 100644 runtime/src/gfx/deko/shaders/detail_fsh.glsl
 100644 runtime/src/gfx/deko/shaders/diagonal_fsh.glsl
 100644 runtime/src/gfx/deko/shaders/phase_fsh.glsl
 100644 runtime/src/gfx/deko/shaders/softlimit_fsh.glsl
 100644 runtime/src/gfx/deko/shaders_dk.cpp
+100644 runtime/src/gfx/deko/shcap.h
+100644 runtime/src/gfx/deko/shcap_dk.cpp
 100644 runtime/src/gfx/deko/strict_mul.h
 100644 runtime/src/gfx/deko/surfaces.cpp
 100644 runtime/src/gfx/deko/tex_check.h
@@ -119,6 +124,7 @@
 100644 runtime/src/yexp/yexp_export_switch.cpp
 100644 runtime/src/yexp/yexp_fresh.h
 100644 runtime/src/yexp/yexp_generic_words.h
+100644 runtime/src/yexp/yexp_goal.h
 100644 runtime/src/yexp/yexp_gs.cpp
 100644 runtime/src/yexp/yexp_gs.h
 100644 runtime/src/yexp/yexp_guest_guard.cpp
@@ -267,6 +273,9 @@
 100755 tools/swhdbase/mutate_rdvfast.py
 100755 tools/swhdbase/mutate_rect.py
 100644 tools/swhdbase/mutate_shader_cost.py
+100755 tools/swhdbase/mutate_shader_spec.py
+100644 tools/swhdbase/mutate_shspec.py
+100644 tools/swhdbase/mutate_shtune.py
 100755 tools/swhdbase/mutate_so_cpu.py
 100755 tools/swhdbase/mutate_tex_check.py
 100755 tools/swhdbase/mutate_tile_copy.py
@@ -295,6 +304,9 @@
 100644 tools/swhdbase/pmcs_movie_hooks.py
 100755 tools/swhdbase/prof_text.py
 100644 tools/swhdbase/shader_cost.py
+100644 tools/swhdbase/shbench/shbench.h
+100644 tools/swhdbase/shspec.py
+100644 tools/swhdbase/shtune.py
 100644 tools/swhdbase/so_aot_count.py
 100644 tools/swhdbase/test_audio_health.cpp
 100755 tools/swhdbase/test_audio_health.sh
@@ -307,6 +319,8 @@
 100755 tools/swhdbase/test_dynres_steady.sh
 100644 tools/swhdbase/test_generic_words.cpp
 100755 tools/swhdbase/test_generic_words.sh
+100644 tools/swhdbase/test_goal.cpp
+100755 tools/swhdbase/test_goal.sh
 100644 tools/swhdbase/test_gs.cpp
 100755 tools/swhdbase/test_gs.sh
 100644 tools/swhdbase/test_headless_audio.py
@@ -336,6 +350,12 @@
 100644 tools/swhdbase/test_run_place.cpp
 100755 tools/swhdbase/test_run_place.sh
 100644 tools/swhdbase/test_shader_cost.py
+100644 tools/swhdbase/test_shader_spec.cpp
+100755 tools/swhdbase/test_shader_spec.sh
+100644 tools/swhdbase/test_shcap.cpp
+100755 tools/swhdbase/test_shcap.sh
+100644 tools/swhdbase/test_shspec.py
+100644 tools/swhdbase/test_shtune.py
 100644 tools/swhdbase/test_so_aot_count.py
 100644 tools/swhdbase/test_so_cpu.cpp
 100755 tools/swhdbase/test_so_cpu.sh

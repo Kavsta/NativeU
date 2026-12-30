@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# (base/p6, p8, feat-yoshifeat) MPL-2.0. Host test of package 6's (and 8's kYoshiP8, shared2 kYoshiS2, kYoshiF1) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
+# (base/p6, p8, feat-yoshifeat, best1230) MPL-2.0. Host test of package 6's (and 8's kYoshiP8, shared2 kYoshiS2, kYoshiF1, best1230 kYoshiB1) built-in word defaults (runtime/src/yexp/yexp_word_defaults.h)
 # through the readers the build uses, plus its mutation check with --mutate (each mutant edits a temporary copy of the
 # header; the test must fail for every one). ASan + UBSan, synthetic env, no game data.
 #   tools/swhdbase/test_word_defaults.sh [--mutate]
@@ -61,8 +61,8 @@ core3 pair never|        if (core3_usable()) k += apply(kYoshiP6Core3|        if
 common before yoshi|    if (yoshi) {\n        k += apply(kYoshiP6,|    k += apply(common, N, get, set, on_set);\n    if (yoshi) {\n        k += apply(kYoshiP6,
 yoshi ignored|    if (yoshi) {\n        k += apply(kYoshiP6,|    if (true) {\n        k += apply(kYoshiP6,
 common skipped|    return k + apply(common, N, get, set, on_set);|    return k;
-core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        if (c3)
-marker|"word defaults p8 s2 f1"|"word defaults p8 f1"
+core3 asked before words|        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        if (core3_usable())|        const bool c3 = core3_usable();\n        k += apply(kYoshiP6, sizeof kYoshiP6 / sizeof kYoshiP6[0], get, set, on_set);\n        k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);\n        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n        if (c3)
+marker|"word defaults p8 s2 f1 b1"|"word defaults p8 f1 b1"
 s2 depth off|{"WWHD_DK_DEPTH_COMPRESSION", "1"},|{"WWHD_DK_DEPTH_COMPRESSION", "0"},
 s2 depth row gone|    {"WWHD_DK_DEPTH_COMPRESSION", "1"},  // depth render targets with HwCompression (surfaces.cpp depth_compression)|
 s2 table never applied|        k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);\n|
@@ -100,7 +100,18 @@ f1 strict all|{"YEXP_STRICT_MUL", "vs"},|{"YEXP_STRICT_MUL", "1"},
 f1 strict ps|{"YEXP_STRICT_MUL", "vs"},|{"YEXP_STRICT_MUL", "ps"},
 f1 strict row gone|    {"YEXP_STRICT_MUL", "vs"},         // Latte|    // Latte
 f1 table never applied|        k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);\n|
+b1 heapidx off|{"YEXP_HEAPIDX", "1"},|{"YEXP_HEAPIDX", "0"},
+b1 alloc row gone|    {"YEXP_HEAPIDX_ALLOC", "1"},       // allocs from the index (needs YEXP_HEAPIDX=1 and package heapidx=2)|
+b1 alloc verify|{"YEXP_HEAPIDX_ALLOC", "1"},|{"YEXP_HEAPIDX_ALLOC", "2"},
+b1 mutex off|{"YEXP_MUTEX_FAST", "1"},|{"YEXP_MUTEX_FAST", "0"},
+b1 mutex yes|{"YEXP_MUTEX_FAST", "1"},|{"YEXP_MUTEX_FAST", "yes"},
+b1 gs off|{"YEXP_GS", "1"},|{"YEXP_GS", "0"},
+b1 gs row gone|    {"YEXP_GS", "1"},                  // GX2 geometry shaders on deko3d (yexp_gs.h); =0: GS draws skipped as before|
+b1 verify added|    {"YEXP_GS", "1"},|    {"YEXP_GS", "1"}, {"YEXP_HEAPIDX_VERIFY", "1"},
+b1 table never applied|        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);\n|
+b1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiB1, 4, get, set, on_set) + apply(kPmcs
+b1 marker|"word defaults p8 s2 f1 b1"|"word defaults p8 s2 f1"
 f1 table for pmcs|    if (title == Title::pmcs) k += apply(kPmcs|    if (title == Title::pmcs) k += apply(kYoshiF1, 2, get, set, on_set) + apply(kPmcs
-f1 marker|"word defaults p8 s2 f1"|"word defaults p8 s2"
+f1 marker|"word defaults p8 s2 f1 b1"|"word defaults p8 s2 b1"
 M
 echo "$killed of $total mutations killed"; [ $killed = $total ]

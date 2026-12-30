@@ -478,6 +478,11 @@ void worker_main(void*) {
             ok = write_png(job.path, job.w, job.h, rgba);
             LOG("[dk] capture %s%s: %s%s (%.0f ms)", job.path.c_str(), ok ? "" : " NOT WRITTEN (cannot write the file)",
                 job.meta.c_str(), note.c_str(), double(now_ns() - t0) / 1e6);
+#ifdef YEXP_HOME
+            // (goal stops) the pictures YEXP_EXIT_WHEN=shots>=N counts: a route's and the timed ones, not the user's chord
+            if (ok && (job.path.rfind(yexp::run_file("route-"), 0) == 0 || job.path.rfind(yexp::run_file("frame-"), 0) == 0))
+                yexp::goal_picture_written();
+#endif
         }
         {
             std::lock_guard<std::mutex> lk(g_jobMutex);

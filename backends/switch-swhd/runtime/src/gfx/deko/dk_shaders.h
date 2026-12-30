@@ -28,12 +28,20 @@
 #include "Cafe/HW/Latte/LegacyShaderDecompiler/LatteDecompiler.h"
 #include "dk.h"
 #include "glsl_convert.h"
+#include "shader_spec.h"  // (swhd-base yexpshspec)
 
 struct LatteFetchShader;
 namespace gfxdk {
 struct ShaderCode;  // shaders_dk.cpp: one GLSL source's DKSH, shared by every Shader with that glslHash
 struct UniformCache;  // shaders_dk.cpp: the ufBlock's copy kept per shader (pack_uniforms_cached)
 struct VertexLayout;  // draw.cpp: a vertex shader's attribute layout for its fetch shader (WWHD_DK_VTX_LAYOUT_CACHE)
+
+// (swhd-base yexpshspec) YEXP_SHADER_SPEC (shader_spec.h): a pixel shader's specialised variants, made once per Shader
+// from the table (shader_spec_of). Words are (deko3d UBO slot, byte offset, value), read from what the draw binds.
+struct SpecSet {
+    std::vector<shspec::Variant> variants;  // in table order (shspec::select takes the first match)
+    std::vector<const DkShader*> dk;         // variants[i]'s loaded DKSH
+};
 
 enum class ShaderStatus : uint8_t {
     Pending,  // translated; its DKSH is not in memory yet (queued for or compiling on the worker, or done and
@@ -95,6 +103,9 @@ struct alignas(64) Shader {
     ShaderCode* code = nullptr;  // its GLSL's DKSH (shaders_dk.cpp); null when translation failed
     std::shared_ptr<UniformCache> ufCache;    // pack_uniforms_cached's state, made at the first use (uf)
     std::shared_ptr<VertexLayout> vtxLayout;  // (vertex shaders) the last attribute layout built, draw.cpp (vtx)
+    // (swhd-base yexpshspec) shader_spec_of's result: 0 not looked up yet, 1 none, 2 spec holds the variants
+    uint8_t specState = 0;
+    std::shared_ptr<SpecSet> spec;
     Shader() {
         uboSlot.fill(-1);
         textureSlot.fill(-1);
@@ -173,6 +184,20 @@ void shaders_draw_seen();
 // has not written yet (DKSH to shadercache_dksh_local.bin, sources and translations to shadercache_gl.bin as
 // gfx/gl writes them) are written now
 void save_shader_cache();
+
+// ---- (swhd-base yexpshspec) YEXP_SHADER_SPEC=1 (default OFF; shader_spec.h)
+// render thread: the variants of a Ready pixel shader (null: none, the word is off, or no table). Variants whose DKSH
+// is not loaded or whose slot is not one of the shader's GX2 blocks are left out (logged once per shader).
+const SpecSet* shader_spec_of(Shader* sh);
+// per-frame counts for the 5 s line: draws that looked for a variant, draws that used one
+struct SpecStats {
+    uint64_t looked = 0, used = 0;
+};
+SpecStats shader_spec_stats_take();
+void shader_spec_count(bool used);
+// the pixel ufBlock's word at `offset` as this draw's ufBlock holds it (WWHD_DK_UF_CACHE 1/2: the per-shader copy packed
+// for this draw; false without that copy or past its packed size)
+bool shader_uf_word(const Shader* sh, uint32_t offset, uint32_t* out);
 
 // ---- uniforms
 // the loose uniforms of one stage (ufBlock, uniformOffsetsVK layout) packed from the registers as

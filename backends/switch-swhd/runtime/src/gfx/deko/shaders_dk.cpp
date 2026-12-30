@@ -15,9 +15,11 @@
 // writes them, so the OpenGL build reads what this one saw; its sources without DKSH are compiled in the
 // background (lowest priority) from start-up.
 #include "../../platform/cores_switch.h"  // (this fork) core 3
+#include "dk_shcap.h"  // (yexpshbench) uniform_cache_bytes
 #include "dk_shaders.h"
 #include "shader_manifest.h"
 #include "strict_mul.h"  // (yoshi-exp bow) YEXP_STRICT_MUL
+#include "shader_spec.h"  // (swhd-base yexpshspec) YEXP_SHADER_SPEC
 #include "canon_fetch.h"  // (yexpshaderall) YEXP_DK_CANON_FETCH
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_build_stamp.h"  // (swhd-base) the package stamp
@@ -1738,6 +1740,115 @@ Shader::~Shader() { delete dec; }
 void select_decompiler() { g_renderer = std::make_unique<OpenGLRenderer>(); }
 
 // ---- start-up, frames, shutdown
+// ---- (swhd-base yexpshspec) YEXP_SHADER_SPEC=1: per-state variants (shader_spec.h). Loaded once at start-up into code
+// memory beside the pack's DKSH; nothing is compiled on the console for them.
+namespace {
+shspec::Table g_specTable;
+std::unordered_map<uint64_t, DkShader> g_specCodes;  // variant hash -> its loaded DKSH
+bool g_specOn = false;
+SpecStats g_specStats;
+
+void spec_load(uint64_t uamId) {
+    const char* word = getenv("YEXP_SHADER_SPEC");
+    if (!word || !*word || !strcmp(word, "0")) return;
+    if (!shspec::enabled(word)) {
+        LOG("[yexp-spec] YEXP_SHADER_SPEC=%s: not 1, off", word);
+        return;
+    }
+    std::string dir;
+    if (const char* d = getenv("YEXP_SHADER_SPEC_DIR"); d && *d) dir = d;
+    else {
+        dir = kOfflinePath;
+        const size_t slash = dir.find_last_of('/');
+        dir = slash == std::string::npos ? std::string(".") : dir.substr(0, slash);
+    }
+    const std::string tsvPath = dir + "/yexp-shspec.tsv", wdkPath = dir + "/yexp-shspec.wdk1";
+    std::vector<uint8_t> tsv = read_file(tsvPath.c_str(), nullptr, 0, 0);
+    std::vector<uint8_t> wdk = read_file(wdkPath.c_str(), nullptr, 0, 0);
+    std::string error;
+    shspec::Table table;
+    if (tsv.empty() || !shspec::parse_table(std::string(tsv.begin(), tsv.end()), &table, &error)) {
+        LOG("[yexp-spec] OFF: table %s %s", tsvPath.c_str(), tsv.empty() ? "missing or empty" : error.c_str());
+        return;
+    }
+    std::vector<DkshRecord> records;
+    uint64_t fileId = 0;
+    if (wdk.empty() || !read_wdk1(wdk, &records, &fileId, &error, nullptr)) {
+        LOG("[yexp-spec] OFF: %s %s", wdkPath.c_str(), wdk.empty() ? "missing" : error.c_str());
+        return;
+    }
+    if (fileId != uamId) {
+        LOG("[yexp-spec] OFF: %s compiled for uamId %016llx, this build is %016llx", wdkPath.c_str(),
+            (unsigned long long)fileId, (unsigned long long)uamId);
+        return;
+    }
+    size_t loaded = 0, bad = 0;
+    for (const DkshRecord& r : records) {
+        if (r.dksh.empty() || r.stage != uint8_t(uam::Stage::Fragment) || g_specCodes.count(r.glslHash)) {
+            bad++;
+            continue;
+        }
+        if (g_codeBytes + r.dksh.size() > kCodeSize - (8u << 20)) {
+            bad++;
+            continue;
+        }
+        char name[64];
+        snprintf(name, sizeof name, "spec %016llx", (unsigned long long)r.glslHash);
+        DkShader dk{};
+        if (!code_load(dk, r.dksh.data(), uint32_t(r.dksh.size()), name)) {
+            bad++;
+            continue;
+        }
+        g_codeBytes += (r.dksh.size() + DK_SHADER_CODE_ALIGNMENT - 1) & ~size_t(DK_SHADER_CODE_ALIGNMENT - 1);
+        g_specCodes.emplace(r.glslHash, dk);
+        loaded++;
+    }
+    g_specTable = std::move(table);
+    g_specOn = true;
+    LOG("[yexp-spec] ON: %zu shaders, %zu variants in the table; %zu DKSH loaded, %zu left out (%s)",
+        g_specTable.byPs.size(), g_specTable.variants, loaded, bad, dir.c_str());
+}
+}  // namespace
+
+const SpecSet* shader_spec_of(Shader* sh) {
+    if (sh->specState) return sh->specState == 2 ? sh->spec.get() : nullptr;
+    sh->specState = 1;
+    if (!g_specOn || sh->vertex || !sh->ready()) {
+        if (!sh->ready()) sh->specState = 0;  // looked up again once it is Ready
+        return nullptr;
+    }
+    const auto it = g_specTable.byPs.find(sh->glslHash);
+    if (it == g_specTable.byPs.end()) return nullptr;
+    auto set = std::make_shared<SpecSet>();
+    size_t dropped = 0;
+    for (const shspec::Variant& v : it->second) {
+        const auto c = g_specCodes.find(v.hash);
+        if (c == g_specCodes.end()) {
+            dropped++;
+            continue;
+        }
+        set->variants.push_back(v);
+        set->dk.push_back(&c->second);
+    }
+    LOG("[yexp-spec] ps %016llx: %zu variants%s", (unsigned long long)sh->glslHash, set->variants.size(),
+        dropped ? " (some left out: DKSH not loaded)" : "");
+    if (set->variants.empty()) return nullptr;
+    sh->spec = std::move(set);
+    sh->specState = 2;
+    return sh->spec.get();
+}
+
+void shader_spec_count(bool used) {
+    g_specStats.looked++;
+    g_specStats.used += used;
+}
+
+SpecStats shader_spec_stats_take() {
+    const SpecStats s = g_specStats;
+    g_specStats = {};
+    return s;
+}
+
 void shaders_init(void (*progress)(size_t done, size_t total)) {
     const uint64_t t0 = now_ns();
     const uint64_t uamId = dksh_uam_id();
@@ -1913,6 +2024,7 @@ void shaders_init(void (*progress)(size_t done, size_t total)) {
     LOG("[yexp] shader code memory: %llu of %u KiB used, %zu pack and %zu local records did not fit",
         (unsigned long long)(g_codeBytes >> 10), kCodeSize >> 10, noRoom[0], noRoom[1]);
     if (badLoads) LOG("[dk] shader caches: %zu DKSH DID NOT LOAD (see the lines above)", badLoads);
+    spec_load(uamId);
 
     // translation records (round 45): a variant of an earlier session skips the decompiler (shader_from_record);
     // each record also gives its program's texture units, which the keys are made with
@@ -2194,6 +2306,14 @@ struct UniformCache {
     DkGpuAddr gpu = 0;
 };
 
+// (shspec) one 32-bit word of the shader's ufBlock copy (UF_CACHE=2): after the struct (shader_spec_* above use it
+// only through this function)
+bool shader_uf_word(const Shader* sh, uint32_t offset, uint32_t* out) {
+    const UniformCache* c = sh->uf;
+    if (!c || c->data.size() < c->size) return false;
+    return shspec::word_at(c->data.data(), c->size, c->size, offset, out);
+}
+
 namespace {
 UniformPackStats g_ufStats;
 
@@ -2240,6 +2360,16 @@ UniformCache* uniform_cache(bool vertex, Shader& sh) {
     return c.get();
 }
 }  // namespace
+
+#if YEXP_DEV_TOOLS
+// (yexpshbench, dk_shcap.h) the ufBlock's values as packed for the draw being recorded
+bool uniform_cache_bytes(const Shader& sh, const uint8_t** data, uint32_t* size) {
+    if (!sh.uf || sh.uf->data.empty()) return false;
+    *data = sh.uf->data.data();
+    *size = uint32_t(sh.uf->data.size());
+    return true;
+}
+#endif
 
 StreamSlice pack_uniforms_cached(int mode, bool vertex, Shader& sh, const uint32_t* regs, float scaleX, float scaleY,
                                  const float (*texScale)[2], bool aoNoise) {

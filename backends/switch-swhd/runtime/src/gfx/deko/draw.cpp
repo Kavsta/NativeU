@@ -7,6 +7,7 @@
 // render targets, textures and uniform blocks (dk_surfaces.h; resolved before anything is bound), then the
 // bindings and state that differ from what the command buffer already has (StateCache, reset by
 // forget_state), the vertex streams and the draw itself.
+#include "dk_shcap.h"  // (yexpshbench) YEXP_SHADER_CAPTURE
 #include "dk_draw.h"
 #include "render_prof.h"
 #include "../../yexp/yexp_word_defaults.h"  // (swhd-base shared1) the YEXP_HUD_DEPTH reader
@@ -32,6 +33,7 @@
 #include "dk_sync.h"
 #include "drawcpu.h"  // (swhd-base drawcpu) YEXP_DRAWPROF, YEXP_IDX_PERSIST
 #include "idx_keep.h"  // (base/p7) YEXP_IDX_KEEP
+#include "shader_spec.h"  // (swhd-base yexpshspec) YEXP_SHADER_SPEC
 #include "gfx/switch_renderer.h"
 #include "gx2/yexp_gx2_counts.h"  // (yoshi-exp)
 #include "yexp/yexp_so_diag.h"     // (yoshi-exp art)
@@ -435,6 +437,26 @@ struct UboMemo {
 };
 UboMemo uboMemo[3][LATTE_NUM_MAX_UNIFORM_BUFFERS];
 
+// (swhd-base yexpshspec) YEXP_SHADER_SPEC: the pixel shader to bind. The first variant whose every keyed word equals the
+// word this draw's bound uniform buffer holds (the stream bytes the GPU reads: the guest copy or the memo's earlier copy
+// with its zero tail; the ufBlock in WWHD_DK_UF_CACHE=2 from the per-shader copy its pushes write), else the stock
+// shader. Off (no table): one load of specState per draw.
+const DkShader* spec_pick(Shader* ps, const StageBindings& b) {
+    if (__builtin_expect(ps->specState == 1, 1)) return &ps->dk;
+    const SpecSet* set = shader_spec_of(ps);
+    if (!set) return &ps->dk;
+    const auto read = [&](uint8_t slot, uint32_t offset, uint32_t* out) {
+        if (slot >= kMaxUniformBuffers || !((b.uboMask >> slot) & 1)) return false;
+        if (int(slot) == ps->ufBlockSlot && g_ufMode == 2) return shader_uf_word(ps, offset, out);
+        const DkBufExtents& e = b.ubo[slot];
+        const uint8_t* bytes = stream_cpu(e.addr, uint32_t(e.size));
+        return bytes && shspec::word_at(bytes, uint32_t(e.size), uint32_t(e.size), offset, out);
+    };
+    const int i = shspec::select(set->variants, read);
+    shader_spec_count(i >= 0);
+    return i >= 0 ? set->dk[size_t(i)] : &ps->dk;
+}
+
 // false: the stream slice is full (the draw is skipped)
 bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>& colors, Surface* depth,
                    StageBindings& out, Lap& lap) {
@@ -540,6 +562,7 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
             s = sampled_texture(words, compare, &unique);
             if (!s) {  // nothing there: transparent black
                 out.tex[slot] = dkMakeTextureHandle(null_image_id(), sampler_id(samplerWords, compare, false));
+                if (g_shcapFrame && stage != kGeometryStage) shcap_note_texture(sh->vertex, slot, nullptr);  // (yexpshbench; best1230: not the GS)
                 out.texMask |= 1u << slot;
                 cached.epoch = 0;
                 if (lap.on) g_res.textureMissNs += (now_ns() - missStart) * kDrawTimeSample;
@@ -634,6 +657,7 @@ bool prepare_stage(const uint32_t* r, Shader* sh, const std::array<Surface*, 8>&
         }
         out.tex[slot] = dkMakeTextureHandle(view, smp);
         out.texMask |= 1u << slot;
+        if (g_shcapFrame && stage != kGeometryStage) shcap_note_texture(sh->vertex, slot, s);  // (yexpshbench; best1230: not the GS)
         if (prof) g_dprof.texPostNs += (now_ns() - profFound) * kDrawTimeSample;
     }
     lap.sub(g_res.textureNs);
@@ -1204,6 +1228,10 @@ void log_resource_stats(uint64_t executed, uint64_t frames) {
     const ResourcePerf p = g_res;
     const UniformPackStats u = uniform_pack_stats_take();
     g_res = {};
+    if (const SpecStats sp = shader_spec_stats_take(); sp.looked)  // (swhd-base yexpshspec) only with a table loaded
+        LOG("[yexp-spec] draws %.1f/frame looked for a variant, %.1f/frame used one (%.0f%%)",
+            frames ? double(sp.looked) / double(frames) : 0.0, frames ? double(sp.used) / double(frames) : 0.0,
+            100.0 * double(sp.used) / double(sp.looked));
     auto us = [&](uint64_t ns) { return executed ? double(ns) / 1e3 / double(executed) : 0.0; };
     auto perDraw = [&](uint64_t n) { return executed ? double(n) / double(executed) : 0.0; };
     auto perFrame = [&](uint64_t n) { return frames ? double(n) / double(frames) : 0.0; };
@@ -2134,6 +2162,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
     g_traceTextures.clear();
     g_traceVertices.clear();
     if (g_capture) capture_draw_begin();
+    if (g_shcapFrame) shcap_draw_begin();  // (yexpshbench)
     lap.sub(g_res.targetNs);  // (the scissor)
     if (depthOnly) stages[kPixelStage].texMask = stages[kPixelStage].uboMask = 0;
     if (!prepare_stage(r, vs, colors, depth, stages[kVertexStage], lap) ||
@@ -2291,7 +2320,7 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
 
     rprof::mark(rprof::kPass);
     // ---- shaders, textures, uniform blocks
-    const DkShader* const fsh = depthOnly ? depthOnlyFs : &ps->dk;
+    const DkShader* const fsh = depthOnly ? depthOnlyFs : spec_pick(ps, stages[kPixelStage]);
     // (swhd-base) YEXP_GS: a GS draw binds the geometry stage too; the next other draw unbinds it (a stage in the mask
     // without a shader is disabled, deko3d cmd_bind_common.cpp). g_gsStageLive outlives the state cache's resets.
     const DkShader* const gshDk = gsh ? &gsh->dk : nullptr;
@@ -2760,6 +2789,57 @@ void draw_impl(const uint32_t* r, uint32_t prim, uint32_t count, uint32_t indexT
         dkCmdBufDrawIndexed(R.cmd, mode, indices.count, instances, 0, int32_t(baseVertex) - int32_t(trim), 0);
     } else
         dkCmdBufDraw(R.cmd, mode, count, instances, baseVertex - trim, 0);
+    // (yexpshbench) YEXP_SHADER_CAPTURE: the draw as bound (not the skipped-AO clear, not a depth-only draw)
+    if (g_shcapFrame && !depthOnly && !gsh && gs.ps == &ps->dk && shcap_wants(ps->glslHash) &&
+        !(g_skipAo.load(std::memory_order_relaxed) && is_occlusion(r, false) && is_occlusion(r, true))) {
+        ShcapDraw d;
+        d.vs = vs;
+        d.ps = ps;
+        for (int st = 0; st < 2; st++) {
+            d.ubo[st] = stages[st].ubo;
+            d.uboMask[st] = stages[st].uboMask;
+            d.tex[st] = stages[st].tex;
+            d.texMask[st] = stages[st].texMask;
+        }
+        d.vtx = vtx;
+        d.vtxMask = vtxMask;
+        d.attribs = gs.attribs;
+        d.attribCount = gs.attribCount == ~0u ? 0 : gs.attribCount;
+        d.bufferStates = gs.bufferStates;
+        d.bufferCount = gs.bufferStateCount == ~0u ? 0 : gs.bufferStateCount;
+        d.raster = &gs.raster;
+        d.color = &gs.color;
+        d.colorWrite = &gs.colorWrite;
+        d.blend = gs.blend;
+        d.depthStencil = &gs.depthStencil;
+        d.colors = colors.data();
+        d.slices = slices;
+        d.srgbViews = srgbViews;
+        d.depth = depth;
+        d.depthSlice = depthSlice;
+        d.viewport = gs.viewport;
+        d.flipY = gs.swizzle == 1;
+        d.scissor = gs.scissor;
+        memcpy(d.blendConst, gs.blendConst, sizeof d.blendConst);
+        d.stencil[0] = gs.stencilKnown ? (gs.stencil[0] | 0x80000000u) : 0;
+        d.stencil[1] = gs.stencilKnown ? (gs.stencil[1] | 0x80000000u) : 0;
+        d.hasBias = gs.depthBiasKnown;
+        memcpy(d.bias, gs.depthBias, sizeof d.bias);
+        d.pointSize = gs.pointSize > 0 ? gs.pointSize : 0;
+        d.prim = mode;
+        d.indexed = indexed;
+        d.count = indexed ? indices.count : count;
+        d.instances = instances;
+        if (indexed) {
+            d.idxFormat = uint32_t(indices.format);
+            d.idxAddr = indices.slice.gpu;
+            d.vertexOffset = int32_t(baseVertex) - int32_t(trim);
+            d.restart = gs.restart == 1;
+            d.restartIndex = gs.restartIndex;
+        } else
+            d.first = baseVertex - trim;
+        shcap_draw(d);
+    }
     if (censusDraw) {  // (yexpshopt) YEXP_SHADER_CENSUS
         shcensus::Draw cd;
         cd.vs = vs->glslHash;

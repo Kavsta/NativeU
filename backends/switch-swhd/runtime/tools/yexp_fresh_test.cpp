@@ -64,6 +64,8 @@ int main() {
     }
     {  // status set
         CHECK(std::string(status_of("YEXP_EXIT_AFTER_S")) == "ok");
+        CHECK(std::string(status_of("YEXP_EXIT_WHEN")) == "ok");  // (goal stops) a goal stop is a clean end
+        CHECK(std::string(status_of("YEXP_EXIT_FAIL_WHEN")) == "ok");
         CHECK(std::string(status_of("exit chord")) == "ok");
         CHECK(std::string(status_of("watchdog: no frame")) == "timeout");
         // (swhd-base shared1) the pack gate: only exactly "1", only for a bad pack; its reasons are errors, not ok

@@ -221,6 +221,12 @@ def main():
     except ValueError:
         check(True, "")
     check(len(sc.read_wdk1(p[:-206])[1]) == 3, "a cut last record ends the list")
+    # (best1230 review) a GS record (stage 3, YEXP_GS) is read past: the records after it still count
+    pg = pack([record(0, 0xA, d1), record(3, 0xD, d2), record(4, 0xB, d2)], trailer=b"YSTP" + bytes(196))
+    _, rg, eg = sc.read_wdk1(pg)
+    check([r[2] for r in rg] == [0xA, 0xB], "GS record skipped, later records kept")
+    check(pg[eg:eg + 4] == b"YSTP", "trailer after a GS record")
+    check(0xD not in sc.pack_index(pg), "no GS hash in the VS/PS index")
     # ---- log lines
     shc = ["[yexp] shc f=300 d=0 vs=000000000000000a ps=000000000000000c tgt=640x360 prim=4 n=3 inst=1 z=0 px=5",
            "[yexp] shc f=600 d=0 vs=000000000000000a ps=000000000000000b tgt=1280x720 prim=4 n=6 inst=1 z=1 px=1000",

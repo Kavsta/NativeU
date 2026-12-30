@@ -18,6 +18,7 @@
 // elsewhere.
 #pragma once
 #include <cstdint>
+#include <string>
 
 #if defined(__SWITCH__) && defined(__aarch64__)
 #define YEXP_TICK_ARM 1
@@ -67,6 +68,7 @@ void render_op(int kind);
 void dlist_call(uint32_t words);
 // extern counters: a named monotonically increasing uint64 (plain or std::atomic<uint64_t>), printed per frame as a delta
 void register_counter(const char* name, const void* counter);
+bool counter_value(const std::string& name, uint64_t& value);  // (goal stops) a registered counter as it stands
 
 // the 5 s render-thread window of gfx/deko/backend.cpp frame_stats (its own counters), summed until the next group
 struct RenderWin {

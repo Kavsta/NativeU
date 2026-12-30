@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <unordered_map>
 
+#include "dk_shcap.h"  // (yexpshbench)
 #include "runtime.h"
 
 namespace gfxdk {
@@ -208,6 +209,7 @@ void memory_init() {
                           "stream ring (4 frames: vertices, indices, uniforms, uploads)");
     g_streamCpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(g_stream));
     g_streamGpu = dkMemBlockGetGpuAddr(g_stream);
+    shcap_memory(g_streamGpu, g_streamCpu, uint64_t(kFrames) * kStreamSliceSize);  // (yexpshbench)
     g_code = make_block(kCodeSize, DkMemBlockFlags_CpuUncached | DkMemBlockFlags_GpuCached | DkMemBlockFlags_Code,
                         "shader code");
     g_descriptors = make_block(align_up((kImageDescriptors + kSamplerDescriptors) * 32, DK_MEMBLOCK_ALIGNMENT),
@@ -322,6 +324,14 @@ StreamAlloc stream_alloc(uint32_t size, uint32_t alignment) {
     s.streamUsed = offset + size;
     const uint32_t at = g_slot * kStreamSliceSize + offset;
     return {g_streamCpu + at, g_streamGpu + at};
+}
+
+// (swhd-base yexpshspec) the CPU view of stream bytes the GPU reads (uncached memory: for a few words only)
+const uint8_t* stream_cpu(DkGpuAddr gpu, uint32_t size) {
+    if (!g_streamCpu || gpu < g_streamGpu || size > uint64_t(kFrames) * kStreamSliceSize ||
+        gpu - g_streamGpu > uint64_t(kFrames) * kStreamSliceSize - size)
+        return nullptr;
+    return g_streamCpu + (gpu - g_streamGpu);
 }
 
 StreamSlice stream_upload(const void* data, uint32_t size, uint32_t alignment, uint32_t zeroTail) {
@@ -657,6 +667,7 @@ bool code_load(DkShader& shader, const void* dksh, uint32_t size, const char* na
     }
     uint8_t* const dst = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(g_code)) + at;
     memcpy(dst, dksh, size);
+    shcap_code_loaded(name, dst, size);  // (yexpshbench)
     g_shaderCodeLoaded = true;
     DkShaderMaker m;
     dkShaderMakerDefaults(&m, g_code, at);

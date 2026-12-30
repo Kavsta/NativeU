@@ -14,6 +14,7 @@ extern "C" char* fake_heap_end;  // libnx: the end of the heap malloc grows into
 
 #include "dk.h"
 #include "dk_capture.h"
+#include "dk_shcap.h"  // (yexpshbench)
 #include "dk_draw.h"
 #include "render_prof.h"
 #include "dk_shaders.h"
@@ -1794,6 +1795,7 @@ void begin_commands() {
     if (yexp::hud::enabled()) hudGpu.frame_start(gpuClock.factor);  // (swhd-base)
 #endif
     shader_census_frame_start(frame);  // (yexpshopt) YEXP_SHADER_CENSUS, off without the word
+    shcap_frame_start(frame);  // (yexpshbench) YEXP_SHADER_CAPTURE, development builds only
     // the lanes' per-frame work (docs/deko3d-plan.md, "P2 lanes")
     surfaces_frame_start();
     shaders_frame_start();
@@ -2049,6 +2051,7 @@ void present() {
                      double(t3 - t2) / 1e6, double(t4 - t3) / 1e6);
     // the frame's pictures to PNG files (both sticks, WWHD_DUMP_*): waits for the GPU, copies its images back
     if (g_capture) capture_present(g_swapImages[slot], g_winW, g_winH, src);
+    if (g_shcapFrame) shcap_present();  // (yexpshbench) the capture frame's images and records
     lockstep_present(shownPicture, false);  // (this fork, #67)
     g_times.acquireNs += t2 - t1;
     g_times.submitNs += t4 - t3;

@@ -264,6 +264,12 @@ void register_counter(const char* name, const void* counter) {
     g_ext[i] = {name, (const uint64_t*)counter, *(const volatile uint64_t*)counter};
     g_ext_n.store(i + 1);
 }
+bool counter_value(const std::string& name, uint64_t& value) {
+    const int n = g_ext_n.load();
+    for (int i = 0; i < n; i++)
+        if (name == g_ext[i].name) return value = *(const volatile uint64_t*)g_ext[i].p, true;
+    return false;
+}
 void render_window(const RenderWin& w) {
     std::lock_guard<std::mutex> lk(g_rw_mu);
     uint64_t* d = (uint64_t*)&g_rw;

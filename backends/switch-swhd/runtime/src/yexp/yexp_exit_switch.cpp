@@ -35,6 +35,9 @@
 #include "yexp_code_blocks.h"
 #include "../scbl/pgo_scbl.h"
 #include "yexp_fresh.h"
+#include "yexp_goal.h"
+#include "yexp_route.h"
+#include "yexp_stats.h"
 namespace fresh = yexp::fresh;
 
 extern "C" {
@@ -518,6 +521,48 @@ uint64_t test_buttons() {
 // boot and the menus took. hle/fs.cpp calls this at every open.
 namespace {
 std::atomic<int64_t> g_exit_file_ns{0};  // steady clock ns of that open (0: not yet)
+std::atomic<uint64_t> g_goal_pictures{0};  // (goal stops) route and timed pictures written
+}
+void goal_picture_written() { g_goal_pictures.fetch_add(1); }
+
+namespace {
+// (goal stops) YEXP_EXIT_WHEN / YEXP_EXIT_FAIL_WHEN (yexp_goal.h). Developer builds only. -> true once: leave
+// (a player build has neither the route nor the stats units: nothing here may name them)
+bool goal_reached(double play) {
+#if YEXP_DEV_TOOLS
+    static goal::Goal g = [] {
+        goal::Goal q;
+        const auto word = [](const char* name, std::vector<goal::Clause>& out) {
+            const char* e = getenv(name);
+            std::string err;
+            if (!goal::parse(e, out, err)) LOG("[yexp] goal: %s ignored: %s", name, err.c_str());
+            else if (!out.empty()) LOG("[yexp] goal: %s=%s", name, e);
+        };
+        word("YEXP_EXIT_WHEN", q.when);
+        word("YEXP_EXIT_FAIL_WHEN", q.fail);
+        return q;
+    }();
+    if (g.empty()) return false;
+    std::string why;
+    const goal::Result r = g.step(
+        play,
+        [](const std::string& name, uint64_t& v, bool& relative) {
+            relative = name == "shots" || name == "level_swaps";
+            if (name == "shots") return v = g_goal_pictures.load(), true;
+            if (name == "level_swaps") return route_since_mark("level", v);
+            return counter_value(name, v);
+        },
+        why);
+    if (r == goal::Result::none) return false;
+    LOG("[yexp] goal: %s after %.1f s: %s", r == goal::Result::met ? "met" : "FAIL", play, why.c_str());
+    yexp_unimpl_dump();
+    request_exit(r == goal::Result::met ? "YEXP_EXIT_WHEN" : "YEXP_EXIT_FAIL_WHEN");
+    return true;
+#else
+    (void)play;
+    return false;
+#endif
+}
 }
 void exit_file_open(const std::string& path) {
     static const char* const part = getenv("YEXP_EXIT_AFTER_FILE");
@@ -589,6 +634,7 @@ bool main_loop_tick() {
         const int64_t at = g_exit_file_ns.load(std::memory_order_relaxed);
         play = at ? double(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count() - at) / 1e9 : -1;
     }
+    if (goal_reached(play)) return false;  // the next tick leaves, as for the timed exit below
     if (s.exit_after > 0 && play >= s.exit_after) {
         LOG("[yexp] run control: %.1f s %s: leaving the way the exit chord does", play, from_file ? "of play" : "since the start");
         // (swhd-base shared1) with PMCS_PORT_SWAPS the time is the hard cap: say that the swap window did not complete

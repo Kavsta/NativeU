@@ -210,7 +210,8 @@ class CheckedIn(unittest.TestCase):
         self.assertEqual({r["word"] for r in g.load()[0] if r["policy"] in ("on", "on-detected")}, set(self.PINNED))
 
     OPT_IN = {"YEXP_AUDIO_PRIO", "WWHD_DK_DEPTH_COMPRESSION", "YEXP_LATE_FLIP_NOWAIT", "YEXP_LOAD_BOOST", "YEXP_NATIVE",
-              "YEXP_JOIN_FAST", "YEXP_MUTEX_SPIN_US", "YEXP_DK_CANON_FETCH", "YEXP_TEX_FIRST_N"}
+              "YEXP_JOIN_FAST", "YEXP_MUTEX_SPIN_US", "YEXP_DK_CANON_FETCH", "YEXP_TEX_FIRST_N",
+              "YEXP_SHADER_SPEC"}
 
     def test_no_row_lost(self):
         rows = g.load()[0]

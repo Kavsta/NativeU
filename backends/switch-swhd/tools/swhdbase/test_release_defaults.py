@@ -24,6 +24,10 @@ DIAG_PATTERN = re.compile(r"STAT|HITCH|CENSUS|SAMPL|PROF|EVTRACE|VERIFY|SHOT|CAP
                           r"NEXT_LOAD|PACK_REQUIRED|UNIMPL")
 # words the pattern catches that are settings, not diagnostics (each with its reason)
 NOT_DIAG = {
+    "YEXP_SHADER_CAPTURE_N": "parameter of YEXP_SHADER_CAPTURE (listed)",
+    "YEXP_SHADER_CAPTURE_FRAMES": "parameter of YEXP_SHADER_CAPTURE (listed)",
+    "YEXP_SHADER_CAPTURE_EVERY": "parameter of YEXP_SHADER_CAPTURE (listed)",
+    "YEXP_SHADER_CAPTURE_MAX_MB": "parameter of YEXP_SHADER_CAPTURE (listed)",
     "WWHD_DK_DEPTH_SAMPLE_BOUND": "renderer setting (depth sampling bound)",
     "YEXP_DYNRES_SAMPLE": "dynamic resolution controller setting",
     "YEXP_ROUTE_FILES": "parameter of YEXP_ROUTE (listed)",
@@ -55,7 +59,9 @@ FLUSH_FILES = {"core.cpp": 3, "scbl_main.cpp": 2, "platform/core_switch.cpp": 1,
                "gfx/deko/backend.cpp": 6, "gfx/deko/capture.cpp": 1, "gfx/deko/depth_peek_dk.cpp": 1,
                "gfx/deko/drawcpu.cpp": 1, "gfx/deko/memory.cpp": 3, "gfx/deko/surfaces.cpp": 4,
                "platform/debug_switch.cpp": 1, "platform/prepare_graphics_switch.cpp": 1, "scbl/crash_switch.cpp": 1,
-               "scbl/heap_check.cpp": 1}
+               "scbl/heap_check.cpp": 1,
+               # shader capture (YEXP_DEV_TOOLS builds only): before the readback block creation of a capture frame
+               "gfx/deko/shcap_dk.cpp": 1}
 
 
 def strip_dev_blocks(text):

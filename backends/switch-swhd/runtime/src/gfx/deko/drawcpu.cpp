@@ -2,6 +2,7 @@
 // (swhd-base drawcpu) MPL-2.0. The glue of drawcpu.h: the words, the two arenas (GPU memory blocks for
 // index lists and vertex streams kept across frames, persist_cache.h), the content hash and the 5 s lines.
 // Render thread only.
+#include "dk_shcap.h"  // (yexpshbench)
 #include "drawcpu.h"
 
 #include <algorithm>
@@ -57,6 +58,7 @@ struct Arena {
         }
         cpu = static_cast<uint8_t*>(dkMemBlockGetCpuAddr(block));
         gpu = dkMemBlockGetGpuAddr(block);
+        shcap_memory(gpu, cpu, size);  // (yexpshbench)
         cache.reset(size, 256);
         LOG("[dk] memory block: %s at GPU address 0x%llX", what, (unsigned long long)gpu);
         return true;

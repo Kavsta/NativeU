@@ -62,5 +62,6 @@ long route_pace_us();
 void route_pace();                          // GX2SwapScanBuffers
 void route_file_open(const std::string& path);  // every file the game opens (guest path)
 bool route_pad(pad::State& out);               // true: a route is loaded and out is this swap's controller
+bool route_since_mark(const char* name, uint64_t& swaps);  // (goal stops) game swaps since that mark fired; false: not yet
 
 }  // namespace yexp

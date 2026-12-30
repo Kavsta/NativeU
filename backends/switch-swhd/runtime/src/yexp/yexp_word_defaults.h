@@ -72,6 +72,16 @@ inline constexpr Default kYoshiF1[] = {
     {"YEXP_SO_CPU", "1"},              // stream-out draws run on the CPU (yexp_so_glue.cpp; engine = YEXP_SO_FAST, fast when unset)
     {"YEXP_STRICT_MUL", "vs"},         // Latte multiply (0 * x = 0) in vertex shaders (gfx/deko/strict_mul.h)
 };
+// (swhd-base best1230) after kYoshiF1, same rules: the spike and geometry-shader words, each proven on the console
+// (stock GPU clock, A-B-A-B on a busy level: the heap index + its alloc rows + the fast guest mutex cut the frame
+// spikes; YEXP_GS draws the geometry-shader effects at no measurable cost). HEAPIDX words need native rows the
+// package links (PACKAGE.txt heapidx=2; without rows the words do nothing). Each turns off with =0 as before.
+inline constexpr Default kYoshiB1[] = {
+    {"YEXP_HEAPIDX", "1"},             // heap free-list index (yexp_heapidx.cpp; native rows, package heapidx >= 1)
+    {"YEXP_HEAPIDX_ALLOC", "1"},       // allocs from the index (needs YEXP_HEAPIDX=1 and package heapidx=2)
+    {"YEXP_MUTEX_FAST", "1"},          // guest mutex lock / unlock on one atomic word when nobody waits (mutex_fast.h)
+    {"YEXP_GS", "1"},                  // GX2 geometry shaders on deko3d (yexp_gs.h); =0: GS draws skipped as before
+};
 // only when core 3 is usable (above)
 inline constexpr Default kYoshiP6Core3[] = {
     {"WWHD_DK_ASYNC_COPY", "1"},       // the copy thread
@@ -95,8 +105,8 @@ inline constexpr Default kPmcs[] = {
 inline constexpr const char kPmcsMarker[] = "word defaults pmcs-s1";
 
 // the boot log names it, and pack_remote.sh finds it in the ELF (word_defaults=s2 in PACKAGE.txt; p8 / p6 before
-// base/shared2; "word defaults p8" stays a prefix so older greps still see a p8-or-later build)
-inline constexpr const char kMarker[] = "word defaults p8 s2 f1";  // (feat-yoshifeat: + kYoshiF1)
+// base/shared2; f1 / b1 after; "word defaults p8" stays a prefix so older greps still see a p8-or-later build)
+inline constexpr const char kMarker[] = "word defaults p8 s2 f1 b1";  // (feat-yoshifeat: + kYoshiF1; best1230: + kYoshiB1)
 
 // (base/generic) kGenericYoshi / kGenericPmcs / kGenericOther: the words every title carries, generated from
 // tools/swhdbase/generic/generic_set.tsv; applied after the title tables, before the common table, unset words only.
@@ -148,6 +158,7 @@ inline int apply_boot(Title title, const Default (&common)[N], Get get, Set set,
         k += apply(kYoshiP8, sizeof kYoshiP8 / sizeof kYoshiP8[0], get, set, on_set);
         k += apply(kYoshiS2, sizeof kYoshiS2 / sizeof kYoshiS2[0], get, set, on_set);
         k += apply(kYoshiF1, sizeof kYoshiF1 / sizeof kYoshiF1[0], get, set, on_set);
+        k += apply(kYoshiB1, sizeof kYoshiB1 / sizeof kYoshiB1[0], get, set, on_set);
         if (core3_usable()) k += apply(kYoshiP6Core3, sizeof kYoshiP6Core3 / sizeof kYoshiP6Core3[0], get, set, on_set);
     }
     if (title == Title::pmcs) k += apply(kPmcs, sizeof kPmcs / sizeof kPmcs[0], get, set, on_set);

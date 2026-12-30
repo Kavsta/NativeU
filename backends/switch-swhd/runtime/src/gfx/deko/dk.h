@@ -115,6 +115,8 @@ struct StreamSlice {
 };
 // zeroTail: that many zero bytes follow the data
 StreamSlice stream_upload(const void* data, uint32_t size, uint32_t alignment, uint32_t zeroTail = 0);
+// (swhd-base yexpshspec) the CPU address of `size` bytes of stream memory at gpu, null when the range is not in it
+const uint8_t* stream_cpu(DkGpuAddr gpu, uint32_t size);
 // guest memory, uploaded once per frame per (address, alignment, zero tail) while R.streamGen is unchanged
 StreamSlice stream_guest(uint32_t addr, uint32_t size, uint32_t alignment, uint32_t zeroTail = 0);
 // (issue #145, WWHD_DK_ASYNC_COPY) stream_guest for a draw's vertex streams: while g_asyncCopy, a copy of 512 bytes or

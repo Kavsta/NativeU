@@ -19,6 +19,7 @@
 #include "yexp_core3.h"
 #include "yexp_so_cpu.h"
 #include "strict_mul.h"
+#include "yexp_gs.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -35,7 +36,8 @@ static const char* word(const Env& e, const char* k) {
     return it == e.end() ? nullptr : it->second.c_str();
 }
 static constexpr size_t kYoshi = std::size(yexpwords::kYoshiP6) + std::size(yexpwords::kYoshiP8) +
-                                 std::size(yexpwords::kYoshiS2) + std::size(yexpwords::kYoshiF1);  // (base/p8, shared2, feat)
+                                 std::size(yexpwords::kYoshiS2) + std::size(yexpwords::kYoshiF1) +
+                                 std::size(yexpwords::kYoshiB1);  // (base/p8, shared2, feat, best1230)
 static constexpr size_t kAll = kYoshi + std::size(yexpwords::kYoshiP6Core3);
 // (base/generic) generic words a title's boot adds beyond its own tables: Yoshi AUDOUT_DRAIN, FS_CPAK (DYNRES_STEADY
 // is already Yoshi's); pmcs also DYNRES_STEADY (and, dev builds, the agent word YEXP_REMOTE_FRESH); both the three dev-only
@@ -96,16 +98,22 @@ static const Reader kReaders[] = {
     // (feat-yoshifeat) yexp_so_glue.cpp mode(): parse_mode != 0 runs stream-out on the CPU; strict_mul.h: vertex stage only
     {"YEXP_SO_CPU", [](const char* e) { return yexp_so::parse_mode(e) == 1; }},
     {"YEXP_STRICT_MUL", [](const char* e) { return gfxdk::strict_mul_parse(e) == gfxdk::kStrictMulVertex; }},
+    // (best1230) yexp_heapidx.cpp yexp_hx_decide: exactly "1"; threads.cpp mutex_fast(): exact_one; yexp_gs.cpp parse_mode
+    {"YEXP_HEAPIDX", [](const char* e) { return yexpwords::exact_one(e); }},
+    {"YEXP_HEAPIDX_ALLOC", [](const char* e) { return yexpwords::exact_one(e); }},
+    {"YEXP_MUTEX_FAST", [](const char* e) { return yexpwords::exact_one(e); }},
+    {"YEXP_GS", [](const char* e) { return yexp_gs::parse_mode(e) == 1; }},
 };
 
 static void test_table() {
     std::set<std::string> keys;
     for (const auto* t : {&yexpwords::kYoshiP6[0], &yexpwords::kYoshiP8[0], &yexpwords::kYoshiS2[0], &yexpwords::kYoshiF1[0],
-                          &yexpwords::kYoshiP6Core3[0]}) {
+                          &yexpwords::kYoshiB1[0], &yexpwords::kYoshiP6Core3[0]}) {
         const size_t n = t == yexpwords::kYoshiP6   ? std::size(yexpwords::kYoshiP6)
                          : t == yexpwords::kYoshiP8 ? std::size(yexpwords::kYoshiP8)
                          : t == yexpwords::kYoshiS2 ? std::size(yexpwords::kYoshiS2)
                          : t == yexpwords::kYoshiF1 ? std::size(yexpwords::kYoshiF1)
+                         : t == yexpwords::kYoshiB1 ? std::size(yexpwords::kYoshiB1)
                                                     : std::size(yexpwords::kYoshiP6Core3);
         for (size_t i = 0; i < n; i++) {
             CHECK(keys.insert(t[i].key).second);  // unique over both tables
@@ -128,6 +136,11 @@ static void test_table() {
         if (!std::strcmp(d.key, "YEXP_STRICT_MUL")) CHECK(!std::strcmp(d.value, "vs"));
         else CHECK(!std::strcmp(d.value, "1"));  // SO_CPU=1, not the verify mode 2
     CHECK(keys.count("YEXP_DYNRES_STEADY") && keys.count("WWHD_DYNAMIC_RES"));  // steady only with its floor
+    // (best1230) exactly the HW-proven four, all "1"; ALLOC only together with the index; no verify / stats word
+    CHECK(std::size(yexpwords::kYoshiB1) == 4 && keys.count("YEXP_HEAPIDX") && keys.count("YEXP_HEAPIDX_ALLOC") &&
+          keys.count("YEXP_MUTEX_FAST") && keys.count("YEXP_GS"));
+    for (const auto& d : yexpwords::kYoshiB1) CHECK(!std::strcmp(d.value, "1"));
+    CHECK(!keys.count("YEXP_HEAPIDX_VERIFY") && !keys.count("YEXP_HEAPIDX_STATS"));
 }
 
 // the word table: unset -> on, =0 -> off, each word alone (the others stay at their defaults)
@@ -194,7 +207,7 @@ static void test_core3_gate() {
     // asked explicitly without core 3: the env decides, clamped to core 2 as before
     const Env asked = boot({{"WWHD_DK_ASYNC_COPY", "1"}, {"WWHD_DK_ASYNC_COPY_CORE", "3"}}, true, nullptr, 0x7);
     CHECK(async_on(asked) && yexpwords::async_copy_core(word(asked, "WWHD_DK_ASYNC_COPY_CORE"), false, false) == 2);
-    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8 s2 f1"));  // pack_remote.sh greps the ELF for it
+    CHECK(!std::strcmp(yexpwords::kMarker, "word defaults p8 s2 f1 b1"));  // pack_remote.sh greps the ELF for it
 }
 
 static void test_reader_rules() {

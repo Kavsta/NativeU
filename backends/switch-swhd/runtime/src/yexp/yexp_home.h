@@ -43,6 +43,7 @@ uint64_t load_boost_epoch();         // changes whenever the CPU boost mode goes
 uint64_t load_boost_unless_on(void (*fn)(void*), void* arg);
 void export_start();                // yexp_export_switch.cpp
 bool export_finished(int64_t ms);
+void goal_picture_written();  // (goal stops) gfx/deko/capture.cpp: a route / timed picture is on the card
 bool main_loop_tick();  // from the main loop, every few ms: YEXP_EXIT_AFTER_S, _WATCHDOG_S, _SHOT_AT_S; true: leave
 #endif
 }  // namespace yexp

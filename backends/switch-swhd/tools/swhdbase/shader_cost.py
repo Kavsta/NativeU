@@ -42,6 +42,7 @@ WDK1_RECORD_HEADER = 1 + 8 + 64 + 64 + 1 + 1 + 1 + 1 + 4  # 145
 DKSH_MAGIC = 0x48534B44
 SPH_SIZE = 0x50  # Maxwell shader program header
 STAGE_VERTEX, STAGE_FRAGMENT = 0, 4
+STAGE_GEOMETRY = 3  # (best1230 review) WDK1 GS records (YEXP_GS): read past, never returned (VS / PS tools)
 # the end of a program: NOP and the self-branch uam emits after EXIT (as nxpak/uampatch/arms.py)
 TAIL_WORDS = {0x50b0000000070f00, 0xe2400fffff87000f, 0xe2400fffff07000f, 0}
 
@@ -280,8 +281,11 @@ def read_wdk1(data):
     while i + WDK1_RECORD_HEADER <= len(data):
         stage = data[i]
         n = struct.unpack_from("<I", data, i + WDK1_RECORD_HEADER - 4)[0]
-        if stage not in (STAGE_VERTEX, STAGE_FRAGMENT) or i + WDK1_RECORD_HEADER + n > len(data):
+        if stage not in (STAGE_VERTEX, STAGE_FRAGMENT, STAGE_GEOMETRY) or i + WDK1_RECORD_HEADER + n > len(data):
             break  # a trailer (package stamp) or a cut record ends the records
+        if stage == STAGE_GEOMETRY:
+            i += WDK1_RECORD_HEADER + n
+            continue
         h = struct.unpack_from("<Q", data, i + 1)[0]
         out.append((i, stage, h, bytes(data[i + WDK1_RECORD_HEADER:i + WDK1_RECORD_HEADER + n])))
         i += WDK1_RECORD_HEADER + n
