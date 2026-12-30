@@ -248,8 +248,9 @@ def _over(base_name, name, batch, note):
     base = next(r for r in ROWS if r.name == base_name)
     body = base.body.replace("nl_%s(" % base_name, "nl_%s(" % name)
     assert body != base.body
-    return Row(name, base.words, base.crc, body=body, calls=base.calls, cold=base.cold, params=base.params,
-               variants=base.variants, span=base.span, batch=batch, over=base_name, note=note)
+    return Row(name, base.words, base.crc, body=body, calls=base.calls, cold=base.cold, helper=base.helper, params=base.params,
+               variants=base.variants, exact=base.exact, span=base.span, batch=batch, shape_enough=base.shape_enough,
+               over=base_name, note=note)
 
 
 ROWS += [
@@ -474,6 +475,7 @@ def configure(title_on, env=None):
         raise ValueError("WII_RECOMP_NATIVELIB_OFF: unknown rows %s" % ", ".join(sorted(unknown)))
     ENABLED = {r.name for r in ROWS if on and r.name not in off and r.exact and r.crc
                and (r.batch is None or r.batch in batches)}
+    ENABLED -= {r.name for r in ROWS if r.over and r.over not in ENABLED}  # a row over another: only with that one on
     STATS["rows"].clear()
     STATS["shape_miss"] = 0
     return ENABLED

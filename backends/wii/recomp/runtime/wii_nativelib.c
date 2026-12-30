@@ -61,6 +61,8 @@ int wii_nl_decide(unsigned char *state, const char *all_word, const char *off_wo
     if (v && !strcmp(v, "0")) state[i] = 2;
     else if (v && !strcmp(v, "1")) state[i] = 1;
   }
+  for (int i = 0; i < WII_NL_NUM_OVER; i++)
+    if (state[wii_nl_over[i].base] == 2) state[wii_nl_over[i].row] = 2;
   return unknown;
 }
 

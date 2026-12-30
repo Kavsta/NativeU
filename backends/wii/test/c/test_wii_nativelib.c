@@ -79,6 +79,17 @@ static void test_words(void) {
   for (int k = 0; k < wii_nl_batches[0].count; k++) on1 &= s[wii_nl_batches[0].first + k] == (wii_nl_row_id("gx_begin", 8) == wii_nl_batches[0].first + k ? 2 : 1);
   CHECK(unknown == 1 && off2 && on1 && s[0] == 1, "WII_NATIVE_OFF: a batch's name is its rows, others stay");
   CHECK(wii_nl_row_id("ps_mtx_copy", 11) == 2 && wii_nl_row_id("ps_mtx_cop", 10) == -1, "row ids");
+  const int cv = wii_nl_row_id("ps_mtx_concat_v", 15), dv = wii_nl_row_id("gx_set_dirty_state_v", 20);
+  wii_nl_decide(s, NULL, "ps_mtx_concat", NULL);
+  CHECK(s[cv] == 2 && s[dv] == 1, "a base off: the row over it off too");
+  wii_nl_decide(s, NULL, "gx1", NULL);
+  CHECK(s[dv] == 2 && s[cv] == 1, "the base's batch off: the row over it off too");
+  words[3] = "0";
+  wii_nl_decide(s, NULL, NULL, row_word);
+  CHECK(s[dv] == 2, "WII_NATIVE_<BASE>=0: the row over it off too");
+  words[3] = NULL;
+  wii_nl_decide(s, NULL, "nw4r1", NULL);
+  CHECK(s[cv] == 2 && s[dv] == 2 && s[1] == 1 && s[3] == 1, "nw4r1 off: the bases stay");
 }
 
 #define A 0x80100000u
@@ -782,37 +793,55 @@ static void test_nw4r(void) {
   CHECK(nl_ps_mtx_concat_v(&c, 0xCC000000u) == 0, "concat_v: hardware constant hands back");
 
   // the dirty state, base row through the pipe, then the _v row (through the window when the build has one)
-  static uint8_t ring[2048];
-  for (int room = 0; room < 3; room++) {
+  static uint8_t ring[2048], ring_base[2048];
+  unsigned long whole = 0; int nw_max = 0;
+  for (int round = 0; round < 600; round++) {
+    const int room = round % 3;
     Cpu g = gx_cpu();
-    w32(GXS + 0x254, 0x00000010u); w32(GXS + 0x14, 0x00002200u); w32(GXS + 0x18, 1); wr8s(GXS + 0x5FB, 2); w32(GXS + 0x20, 0xAABBCCDDu);
-    w32(GXS + 0x80, 0x12345678u); w32(GXS + 0x84, 0x9ABCDEF0u);
-    w32(GXS + 0x5FC, 0x0400001Cu);
+    if (round < 3) {
+      w32(GXS + 0x254, 0x00000010u); w32(GXS + 0x14, 0x00002200u); w32(GXS + 0x18, 1); wr8s(GXS + 0x5FB, 2); w32(GXS + 0x20, 0xAABBCCDDu);
+      w32(GXS + 0x80, 0x12345678u); w32(GXS + 0x84, 0x9ABCDEF0u);
+      w32(GXS + 0x5FC, 0x0400001Cu);
+    } else {  // every dirty bit (or a random set) over a random state: all the cursor's paths, the bound's worst cases
+      for (uint32_t i = 4; i < 0x600; i += 4) w32(GXS + i, nw_rnd() % 4 ? nw_rnd() & 0x0F0F00FFu : nw_rnd());
+      for (int i = 0; i < 4; i++) w32(GXS + 0x564 + 4 * i, 0);  // no map pointer: the C test has no hardware reads
+      for (int i = 0; i < 8; i++) w32(GXS + 0x584 + 4 * i, 0);
+      wr8s(GXS + 0x5FB, (uint8_t)nw_rnd());
+      w32(GXS + 0x5FC, round & 1 ? 0xFFFFFFFFu : nw_rnd());
+    }
     uint8_t state[0x600]; memcpy(state, ppc_ptr(GXS), sizeof state);
     Cpu g2 = g;
-    CHECK(nl_gx_set_dirty_state(&g, KGX, -0x20, -0x28, -0x30, -0x40, -0x44) == 1, "dirty state ran");
+    // the base row under the same short window (room 1): its puts fill the window, then the pipe, as cpu.h's do
+    memset(ring_base, 0xEE, sizeof ring_base);
+    gx_pipe.lin_at = room == 1 ? ring_base : 0; gx_pipe.lin_end = room == 1 ? ring_base + 100 : 0;
+    const int ran = nl_gx_set_dirty_state(&g, KGX, -0x20, -0x28, -0x30, -0x40, -0x44);
+    const long base_in = gx_pipe.lin_at ? gx_pipe.lin_at - ring_base : 0;
+    CHECK(ran == 1 || round >= 3, "dirty state ran");
+    if (round >= 3 && pipe_n > 300) whole++;
+    if (pipe_n > nw_max) nw_max = pipe_n;
     uint8_t base[4096]; const int base_n = pipe_n; memcpy(base, pipe, (size_t)pipe_n);
     uint8_t after[0x600]; memcpy(after, ppc_ptr(GXS), sizeof after);
     memcpy(ppc_ptr(GXS), state, sizeof state); pipe_n = 0;
     memset(ring, 0xEE, sizeof ring);
     // room 0: closed; 1: a window too short for the bound (the pipe); 2: room enough (one window test)
     gx_pipe.lin_at = room ? ring : 0; gx_pipe.lin_end = room == 1 ? ring + 100 : room == 2 ? ring + sizeof ring : 0;
-    CHECK(nl_gx_set_dirty_state_v(&g2, KGX, -0x20, -0x28, -0x30, -0x40, -0x44) == 1, "dirty state _v ran (room %d)", room);
+    CHECK(nl_gx_set_dirty_state_v(&g2, KGX, -0x20, -0x28, -0x30, -0x40, -0x44) == ran, "dirty state _v ran as the base (round %d)", round);
     const int in_ring = gx_pipe.lin_at ? (int)(gx_pipe.lin_at - ring) : 0;
 #ifdef WII_RECOMP_PIPE_INLINE
-    if (room == 2) CHECK(in_ring == base_n && pipe_n == 0 && !memcmp(ring, base, (size_t)base_n), "room %d: the window took all %d bytes", room, base_n);
+    if (room == 2 && ran) CHECK(in_ring == base_n && pipe_n == 0 && !memcmp(ring, base, (size_t)base_n), "room %d: the window took all %d bytes", room, base_n);
     else
 #endif
     {
-      uint8_t got[4096]; memcpy(got, ring, (size_t)in_ring); memcpy(got + in_ring, pipe, (size_t)pipe_n);
-      CHECK(in_ring + pipe_n == base_n && !memcmp(got, base, (size_t)base_n), "room %d: the bytes (%d in the window, %d through the pipe)", room, in_ring, pipe_n);
+      CHECK(in_ring == base_in && !memcmp(ring, ring_base, sizeof ring) && pipe_n == base_n && !memcmp(pipe, base, (size_t)base_n),
+            "room %d: the bytes (%d / %ld in the window, %d / %d through the pipe)", room, in_ring, base_in, pipe_n, base_n);
     }
     CHECK(!memcmp(after, ppc_ptr(GXS), sizeof after), "room %d: the state after", room);
     CHECK(!memcmp(&g, &g2, sizeof g), "room %d: the registers after", room);
     gx_pipe.lin_at = gx_pipe.lin_end = 0;
   }
+  CHECK(whole > 50, "rounds sending over 300 bytes: %lu (most %d)", whole, nw_max);
 #ifdef WII_RECOMP_PIPE_INLINE
-  CHECK(nw_window_hits == 1, "one call by the window test: %lu", nw_window_hits);
+  CHECK(nw_window_hits > 150, "calls by the window test: %lu", nw_window_hits);
 #else
   CHECK(nw_window_hits == 0, "no window without the inline pipe");
 #endif

@@ -288,7 +288,7 @@ static void prep_reverb(Cpu* c) {
 #else
 #define SDK_HW 1
 #endif
-/* a finite float's bits of every kind (zero, denormal, huge, any): kirbynw4r's two-lane concat takes only finite inputs */
+/* a finite float's bits of every kind (zero, denormal, huge, any): kirbynw4r's fused concat takes its fused way only with finite outputs */
 static uint32_t rf_finite(void) {
     uint32_t v = rf();
     if ((v & 0x7F800000u) != 0x7F800000u) return v;
@@ -302,7 +302,7 @@ static void prep_mtx(Cpu* c, int kind) {
     memset(ppc_ptr(ARENA), 0, ASIZE);
     uint32_t a = ARENA + 0x100100, b = ARENA + 0x100200, d = ARENA + 0x100300;
     fillf(a, 12); fillf(b, 12); fillf(d, 12);
-    if (kind == 1 && !tame && rnd() % 2 == 0)  /* finite but awkward: the two-lane body's own way, not the scalar one */
+    if (kind == 1 && !tame && rnd() % 2 == 0)  /* finite but awkward: the fused body's own way, not the scalar one */
         for (uint32_t i = 0; i < 12; i++) { w32(a + 4 * i, rf_finite()); w32(b + 4 * i, rf_finite()); }
     switch (apart ? 7 : rnd() % 8) { case 0: d = a; break; case 1: d = b; break; case 2: d = a + 4 * (uint32_t)(rnd() % 12); break; }  /* --bench: apart */
     if (SDK_HW && rnd() % 40 == 0) a = 0xCC008000u;  /* not in a Yoshi-model translation: its accesses there are unchecked */
@@ -1206,6 +1206,7 @@ GX_WINDOW_MUTANTS = [
     (_DV, "if (p->w) *p->w++ = (uint8_t)v; else", "if (p->w) *++p->w = (uint8_t)v; else"),
     (_DV, "    nl_pw_close(p);\n    return 1;\n}\nstatic inline int nl_gx_set_dirty_state(", "    return 1;\n}\nstatic inline int nl_gx_set_dirty_state("),
     (_DV, "const uint32_t s = __builtin_bswap32(v); memcpy(p->w, &s, 4);", "const uint32_t s = v; memcpy(p->w, &s, 4);"),
+    (_DV, "    if (__builtin_expect(is_hardware(a), 0)) nl_pw_close(p);", ""),
 ]
 # kirbynw4r: the fused concat (its own way on AArch64 / FMA hosts only: elsewhere it is the scalar row above)
 SDK_MUTANTS += [

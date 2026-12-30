@@ -551,6 +551,15 @@ class Nw4rRows(unittest.TestCase):
             self.assertIsNone(b.over)
             self.assertIn("nl_%s(" % r.name, r.body)
         self.assertNotIn("ps_mtx_concat_v", nl.configure(True, {}))  # the batch is off without its word
+        # only with its base on
+        self.assertNotIn("gx_set_dirty_state_v", nl.configure(frozenset({"nw4r1"}), {}))  # gx1 off
+        self.assertIn("gx_set_dirty_state_v", nl.configure(frozenset({"nw4r1", "gx1"}), {}))
+        self.assertNotIn("ps_mtx_concat_v", nl.configure(frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": "ps_mtx_concat"}))
+
+    def test_runtime_over_table_agrees(self):
+        text = (RUNTIME / "wii_nativelib_rows.h").read_text()
+        got = [(int(a), int(b)) for a, b in re.findall(r"^\s+\{(\d+), (\d+)\},$", text, re.M)]
+        self.assertEqual(got, [(nl.ROW_ID[r.name], nl.ROW_ID[r.over]) for r in nl.ROWS if r.over])
 
     def placed(self, r, on, env=None):
         nl.configure(on, env or {})
@@ -574,10 +583,8 @@ class Nw4rRows(unittest.TestCase):
             self.assertIn("NL_FALLBACK(%d)" % rid, new.split("/* wii_nativelib row")[1])
             self.assertEqual(self.placed(r, True)[0], b.name, "batch off: the base row")
             self.assertEqual(self.placed(r, frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": r.name})[0], b.name)
-            got, new = self.placed(r, frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": b.name})
-            self.assertEqual(got, r.name)
-            self.assertIn("{ s_%08X_game(c); return; }" % self.AT, new.split("/* wii_nativelib row")[0])
-            self.assertNotIn("nl_%s(" % b.name, new.split("/* wii_nativelib row")[0], "the base off: no base body")
+            nl.configure(frozenset({"nw4r1"}), {"WII_RECOMP_NATIVELIB_OFF": b.name})
+            self.assertIsNone(nl.transform(text_of(self.AT, self.words[r.name])), "the base off: neither placed")
 
     def test_report_counts_the_base_as_placed(self):
         for r, b in self.pairs:
@@ -781,8 +788,12 @@ class Runtime(unittest.TestCase):
     ]
 
     def test_nw4r_mutants(self):
+        import platform
+        fused = platform.machine() in ("arm64", "aarch64")  # the fused concat is built on AArch64 (or __FP_FAST_FMA) hosts
         text = (RUNTIME / "swhd/wii_nativelib.h").read_text()
         for extra, old, new in self.NW4R_MUTANTS:
+            if not fused and not extra:
+                continue
             self.assertEqual(text.count(old), 1, old)
             with tempfile.TemporaryDirectory() as d:
                 (Path(d) / "swhd").mkdir()
