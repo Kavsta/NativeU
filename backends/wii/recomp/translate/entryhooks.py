@@ -25,7 +25,10 @@ _HOOK = re.compile(r"^hook\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
 
 def profile_path(argv):
     if "--entry-hooks" in argv:
-        return argv[argv.index("--entry-hooks") + 1]
+        at = argv.index("--entry-hooks") + 1
+        if at >= len(argv):
+            raise SystemExit("entry hooks: --entry-hooks needs a profile file")
+        return argv[at]
     return os.environ.get("WII_SWHD_ENTRY_HOOKS", "") or None
 
 
@@ -45,6 +48,8 @@ def read_profile(text):
                 raise SystemExit("entry hooks: line %d: %08X is not a function entry (not 4-aligned)" % (number, address))
             if any(a == address for a, _ in hooks):
                 raise SystemExit("entry hooks: line %d: %08X named twice" % (number, address))
+            if any(r == m.group(2) for _, r in hooks):
+                raise SystemExit("entry hooks: line %d: role %s named twice" % (number, m.group(2)))
             hooks.append((address, m.group(2)))
         lines.append(" ".join(line.split()))
     return hooks, lines
@@ -71,19 +76,27 @@ def apply(generated, profile_file):
     leaves = generated / "swhd_inline_leaves.h"
     leaf_text = leaves.read_text() if leaves.exists() else ""
     found = {a: 0 for a, _ in hooks}
+    changed = {}
     for path in sorted(generated.glob("swhd_code_*.c")):
         text = path.read_text()
-        changed = text
-        for address, _ in hooks:
-            changed, n = hook_text(changed, address)
+        new = text
+        for address, role in hooks:
+            if re.search(r"\bs_%08X_rc\(" % address, text):  # WII_REGCC: direct callers enter the fast body
+                raise SystemExit("entry hooks: s_%08X (%s) has a register-convention body (WII_REGCC=1): its direct callers "
+                                 "would skip the hook; translate without WII_REGCC or keep this function out of it" % (address, role))
+            new, n = hook_text(new, address)
             found[address] += n
-        if changed != text:
-            path.write_text(changed)
+        if new != text:
+            changed[path] = new
     for address, role in hooks:
         if found[address] != 1:
             raise SystemExit("entry hooks: s_%08X (%s): %d bodies found, want 1" % (address, role, found[address]))
         if re.search(r"\bs_%08X\b" % address, leaf_text):
             raise SystemExit("entry hooks: s_%08X (%s) is inlined as a leaf: its copies would skip the hook" % (address, role))
+        if "PPC_ENTRY_HOOK(c, 0x%08Xu);" % address in "".join(p.read_text() for p in generated.glob("swhd_code_*.c")):
+            raise SystemExit("entry hooks: s_%08X (%s) is hooked already (applied twice?)" % (address, role))
+    for path, text in changed.items():  # every check first: a refusal leaves the tree as it was
+        path.write_text(text)
     glue = sorted(generated.glob("swhd_glue_*.c"))[-1]
     glue.write_text(glue.read_text() +
                     "/* (kirbygoto) entry hooks: entryhooks.py */\n"

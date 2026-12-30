@@ -7,6 +7,7 @@
 #include "../../../recomp/runtime/cpu.h"
 #include "nx_dev.h"
 #include "nx_goto_logic.h"
+#include "nx_remote.h"
 #include "nx_wii.h"
 
 #ifndef NX_WII_ROOT
@@ -20,7 +21,7 @@ extern const char wii_entry_hook_profile[] __attribute__((weak));
 static NxGotoProfile profile;
 static NxGotoTarget want;
 static NxGotoState state;
-static int table_said;
+static int table_said, table_late_said;
 
 static uint32_t read32(void *ctx, uint32_t address, int *ok) {
   (void)ctx;
@@ -42,15 +43,16 @@ static void code_text(uint32_t code, char out[5]) {
 // The game's table, once: the evidence that the profile reads what it should.
 static void say_table(uint32_t r13) {
   if (table_said) return;
-  table_said = 1;
   char line[200] = "";
   int ok = 1;
   uint32_t base = read32(0, r13 + (uint32_t)profile.sda, &ok);
   uint32_t rows = ok && base ? read32(0, base + profile.table, &ok) : 0;
   if (!ok || !rows) {
-    nx_wii_log("[goto] stage table not readable (game work %08x)", base);
+    if (!table_late_said) nx_wii_log("[goto] stage table not readable yet (game work %08x)", base);
+    table_late_said = 1;
     return;
   }
+  table_said = 1;
   for (uint32_t i = 0; i < profile.count; i++) {
     char c[5];
     code_text(read32(0, rows + i * profile.stride + profile.code_at, &ok), c);
@@ -85,6 +87,7 @@ static void hook(Cpu *c, uint32_t address) {
       c->r[4] = want.section;
     } else if (what == NX_GOTO_NOT_FOUND) {
       nx_wii_log("[goto] enter_code: %s is not in the game's stage table: the game's own %s goes on", want_text, asked_c);
+      nx_remote_leave(NX_END_TIMED, 0, "goto target not in the stage table");
     } else {
       nx_wii_log("[goto] enter_code %08x: %s section %u (%s), not swapped", address, asked_c, section,
                  asked_found ? "not a level" : "not in the table");
@@ -98,6 +101,7 @@ static void hook(Cpu *c, uint32_t address) {
     int what = nx_goto_on_start_config(&state, &profile, number, to_found);
     nx_wii_log("[goto] start_config %08x: index %u stage%03u section %u%s", address, index, number, section,
                what == NX_GOTO_REWRITE_CONFIG ? " -> rewritten" : what == NX_GOTO_NOT_FOUND ? " (target not found)" : "");
+    if (what == NX_GOTO_NOT_FOUND) nx_remote_leave(NX_END_TIMED, 0, "goto target not in the stage table");
     if (what == NX_GOTO_REWRITE_CONFIG) {
       uint32_t words[64];
       int n = nx_goto_config_words(&profile, &to, want.section, words, 64);
@@ -124,12 +128,11 @@ static int counter_take(const char *path, int count, int *k) {
   if (*k >= count) return 0;
   f = fopen(path, "wb");
   if (f) {
-    fprintf(f, "%d\n", *k + 1);
-    fclose(f);
-  } else {
-    nx_wii_log("[goto] %s: can't write the counter: the next run takes entry %d again", path, *k);
+    int ok = fprintf(f, "%d\n", *k + 1) > 0;
+    if (!fclose(f) && ok) return 1;
   }
-  return 1;
+  nx_wii_log("[goto] %s: can't write the counter: no goto (the next run would take entry %d again)", path, *k);
+  return -1;
 }
 
 int nx_goto_start(char *mark, size_t mark_size, double *seconds, int *list_done) {
@@ -150,7 +153,9 @@ int nx_goto_start(char *mark, size_t mark_size, double *seconds, int *list_done)
     int count = nx_goto_list_count(list), k = 0;
     const char *path = nx_wii_dev_word("NX_WII_GOTO_NEXT") ?: NX_WII_ROOT "/goto-next.txt";
     if (count <= 0) return nx_wii_log("[goto] refused: NX_WII_GOTO_LIST=%s (want stageNNN[/S] or a code, ','-joined)", list), 0;
-    if (!counter_take(path, count, &k)) {
+    int took = counter_take(path, count, &k);
+    if (took < 0) return 0;
+    if (!took) {
       nx_wii_log("[goto] list done (%d entries, counter %s at %d): the run leaves", count, path, k);
       *list_done = 1;
       return 0;
@@ -162,6 +167,8 @@ int nx_goto_start(char *mark, size_t mark_size, double *seconds, int *list_done)
   }
   const char *s = nx_wii_dev_word("NX_WII_GOTO_SECONDS");
   *seconds = s ? atof(s) : 0;
+  if (*seconds > 0 && !want.number)  // the mark is the stage's folder: only known from a number
+    return nx_wii_log("[goto] refused: NX_WII_GOTO_SECONDS with a code target: give stageNNN"), *seconds = 0, 0;
   char text[48];
   nx_goto_describe(&want, want.code, want.number, text, sizeof text);
   if (want.number) nx_goto_mark_part(want.number, mark, mark_size);  // by code: the number is known in game only

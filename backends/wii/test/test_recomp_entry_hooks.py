@@ -36,7 +36,8 @@ class EntryHooks(unittest.TestCase):
         hooks, lines = entryhooks.read_profile(PROFILE)
         self.assertEqual(hooks, [(0x80001000, "enter_code"), (0x80002000, "start_config")])
         self.assertEqual(lines, ["hook 80001000 enter_code", "hook 80002000 start_config", "stage_table -8 0x10 2 8 0 4"])
-        for bad in ("hook 8000100 x\n", "hook 80001002 x\n", "hook 80001000\n", "hook 80001000 a\nhook 80001000 b\n"):
+        for bad in ("hook 8000100 x\n", "hook 80001002 x\n", "hook 80001000\n", "hook 80001000 a\nhook 80001000 b\n",
+                    "hook 80001000 a\nhook 80002000 a\n"):
             with self.assertRaises(SystemExit, msg=bad):
                 entryhooks.read_profile(bad)
 
@@ -64,6 +65,21 @@ class EntryHooks(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     entryhooks.apply(g, g / "goto.txt")
                 self.assertEqual((g / "swhd_glue_001.c").read_text(), before)
+        with tempfile.TemporaryDirectory() as folder:  # a register-convention body (WII_REGCC=1)
+            g = tree(folder, [0x80001000, 0x80002000])
+            code = g / "swhd_code_000.c"
+            code.write_text(code.read_text() + "PpcRet s_80002000_rc(Cpu* __restrict c, uint32_t r3) { }\n")
+            before = code.read_text()
+            with self.assertRaises(SystemExit):
+                entryhooks.apply(g, g / "goto.txt")
+            self.assertEqual(code.read_text(), before)
+        with tempfile.TemporaryDirectory() as folder:  # applied twice
+            g = tree(folder, [0x80001000, 0x80002000])
+            entryhooks.apply(g, g / "goto.txt")
+            before = (g / "swhd_code_000.c").read_text()
+            with self.assertRaises(SystemExit):
+                entryhooks.apply(g, g / "goto.txt")
+            self.assertEqual((g / "swhd_code_000.c").read_text(), before)
         with tempfile.TemporaryDirectory() as folder:
             g = tree(folder, [0x80001000])
             (g / "goto.txt").write_text("stage_table 0 0 1 8 0 4\n")
@@ -72,6 +88,8 @@ class EntryHooks(unittest.TestCase):
 
     def test_option_and_word(self):
         self.assertEqual(entryhooks.profile_path(["x", "--entry-hooks", "p.txt"]), "p.txt")
+        with self.assertRaises(SystemExit):
+            entryhooks.profile_path(["x", "--entry-hooks"])
         old = os.environ.pop("WII_SWHD_ENTRY_HOOKS", None)
         try:
             self.assertIsNone(entryhooks.profile_path(["x"]))

@@ -281,7 +281,6 @@ static void exit_main(void *unused) {
   const char *after_mark = getenv("NX_WII_EXIT_AFTER_MARK_S");
   if (after_mark) rc.exit_after_mark_s = atof(after_mark);
   else if (goto_seconds > 0) rc.exit_after_mark_s = goto_seconds;
-  if (goto_list_done) nx_remote_leave(NX_END_TIMED, 0, "goto list done");
   const char *measure = getenv("NX_WII_MEASURE_S");
   if (measure && !nx_remote_measure_words(measure, &rc.measure_from, &rc.measure_to))
     say("[remote] NX_WII_MEASURE_S=%s refused (want <from>,<to> seconds after the mark)", measure);
@@ -436,6 +435,7 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
       nx_wii_log("[remote] no exit thread: exits run on the thread that asks");
     if (!start_thread(&guard_thread, guard_main, guard_stack, sizeof guard_stack, 0x2b, &guard_on)) nx_wii_log("[remote] no guard thread");
   }
+  if (goto_list_done) nx_remote_leave(NX_END_TIMED, 0, "goto list done");  // (kirbygoto) both threads there
   if (nx_wii_dev_word("NX_WII_DEBUG_CRASH_S") && atof(nx_wii_dev_word("NX_WII_DEBUG_CRASH_S")) > 0) {
     nx_wii_log("[remote] DEBUG: NX_WII_DEBUG_CRASH_S=%s (%s): this run crashes on purpose", nx_wii_dev_word("NX_WII_DEBUG_CRASH_S"),
                nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") ? nx_wii_dev_word("NX_WII_DEBUG_CRASH_KIND") : "abort");

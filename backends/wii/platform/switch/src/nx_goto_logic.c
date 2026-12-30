@@ -43,9 +43,11 @@ int nx_goto_profile_parse(const char *text, NxGotoProfile *p, char *why, size_t 
     long long v[9];
     if (!strcmp(words[0], "hook") && count == 3) {
       uint32_t address = (uint32_t)strtoul(words[1], 0, 16);
-      if (!strcmp(words[2], "enter_code")) p->enter_code = address;
-      else if (!strcmp(words[2], "start_config")) p->start_config = address;
-      // other roles are someone else's
+      uint32_t *slot = !strcmp(words[2], "enter_code") ? &p->enter_code : !strcmp(words[2], "start_config") ? &p->start_config : 0;
+      if (!slot) return snprintf(why, size, "unknown hook role %s", words[2]), 0;
+      if (*slot) return snprintf(why, size, "hook role %s named twice", words[2]), 0;
+      if (!address) return snprintf(why, size, "hook %s at 0", words[2]), 0;
+      *slot = address;
     } else if (!strcmp(words[0], "stage_table") && count == 7 && all_numbers(words + 1, 6, v)) {
       if (v[2] <= 0 || v[2] > NX_GOTO_MAX_ROWS || v[3] < 8 || v[4] < 0 || v[5] < 0 || v[4] + 4 > v[3] || v[5] + 4 > v[3])
         return snprintf(why, size, "stage_table out of range"), 0;

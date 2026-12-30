@@ -49,7 +49,10 @@ int main(void) {
   CHECK(p.cfg_index == 0x10 && p.cfg_number == 0x14 && p.cfg_section == 0x18 && p.cfg_size == 0x20 && p.level_from == 100);
   CHECK(nx_goto_profile_parse("# only a comment\nhook 80058428 enter_code # trailing\nstage_table 8 0 3 16 0 4\nlevel_from 7\n", &p, why, sizeof why));
   CHECK(p.enter_code == 0x80058428u && !p.start_config && p.sda == 8 && p.level_from == 7 && !p.has_config);
-  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nhook 80000000 someone_else\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nhook 80000000 enter_cod\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why) && strstr(why, "unknown hook role"));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nhook 80000000 enter_code\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why) && strstr(why, "twice"));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code extra\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 00000000 enter_code\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
   CHECK(!nx_goto_profile_parse(0, &p, why, sizeof why) && strstr(why, "no profile"));
   CHECK(!nx_goto_profile_parse("stage_table 8 0 3 16 0 4\n", &p, why, sizeof why) && strstr(why, "no enter_code"));
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\n", &p, why, sizeof why) && strstr(why, "no stage_table"));
