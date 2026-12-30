@@ -423,10 +423,10 @@ class RemoteRuns(unittest.TestCase):
 
     def test_chord_and_route_in_the_pads(self):
         pads = (PLATFORM / "nx_pads.c").read_text()
-        self.assertIn("nx_remote_buttons(nx_exit_keys(held,", pads)
+        self.assertIn("nx_remote_buttons(nx_exit_keys(held | others_held,", pads)
         self.assertIn("if (exit_keys & NX_KEY_PLUS) state.buttons &= ~PAD_PLUS;", pads)
         self.assertIn("if (exit_keys & NX_KEY_UP) state.buttons &= ~PAD_UP;", pads)
-        self.assertLess(pads.index("uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);"), pads.index("nx_remote_buttons(nx_exit_keys(held,"))
+        self.assertLess(pads.index("uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);"), pads.index("nx_remote_buttons(nx_exit_keys(held | others_held,"))
         self.assertIn("nx_remote_route_split(", pads)
         self.assertIn('getenv("NX_WII_INPUT_FILE")', pads)
 

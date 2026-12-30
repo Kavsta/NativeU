@@ -75,6 +75,9 @@ typedef struct {
     char fail_call[48];
     int applet_shown;
     void (*applet)(void);  // what the player does in the controller applet (null: nothing; fail_call fails it)
+    void (*on_sleep)(void);  // another thread's progress while this one sleeps (null: nothing)
+    int sleeps;
+    int applet_min;  // the last applet's player_count_min
     char log[256][96];
     int calls;
 } Nxfake;
@@ -116,6 +119,11 @@ static inline int nxfake_free_id(void) {
 // ---- libnx
 static inline u64 armGetSystemTick(void) { return nxfake.now_ns; }  // one tick = one ns here
 static inline u64 armTicksToNs(u64 tick) { return tick; }
+static inline void svcSleepThread(s64 ns) {
+    nxfake.sleeps++;
+    nxfake.now_ns += (u64)ns;
+    if (nxfake.on_sleep) nxfake.on_sleep();
+}
 
 static inline void padConfigureInput(u32 max_players, u32 style_set) {
     nxfake_call("padConfigureInput(%u,0x%x)", max_players, style_set);
@@ -191,7 +199,8 @@ static inline void hidLaCreateControllerSupportArg(HidLaControllerSupportArg* ar
     arg->hdr.player_count_min = 0, arg->hdr.player_count_max = 4;
 }
 static inline Result hidLaShowControllerSupport(HidLaControllerSupportResultInfo* info, const HidLaControllerSupportArg* arg) {
-    nxfake_call("hidLaShowControllerSupport(max %d)", (int)arg->hdr.player_count_max);
+    nxfake_call("hidLaShowControllerSupport(min %d, max %d)", (int)arg->hdr.player_count_min, (int)arg->hdr.player_count_max);
+    nxfake.applet_min = arg->hdr.player_count_min;
     nxfake.applet_shown++;
     const Result rc = nxfake_rc("hidLaShowControllerSupport");
     if (!rc && nxfake.applet) nxfake.applet();

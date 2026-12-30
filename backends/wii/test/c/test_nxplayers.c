@@ -192,7 +192,11 @@ static void test_slots(void) {
     // P4 leaves: the waiting controller takes the free slot
     dev[3].style = 0;
     poll_at(&s, 80);
-    check(s.players[3].device == 4, "a waiting controller takes a freed slot");
+    check(!s.players[3].connected, "a waiting controller does not take a slot freed just now (its owner may be back)");
+    poll_at(&s, 5079);
+    check(!s.players[3].connected, "...not before 5 s");
+    poll_at(&s, 5080);
+    check(s.players[3].device == 4, "a waiting controller takes a slot free for 5 s");
 }
 
 static void test_reattach(void) {
@@ -476,6 +480,748 @@ static void test_synth(void) {
     check(s.players[1].buttons & NXP_A, "synth P2's A reaches the player");
 }
 
+// ---- 12-30 test expansion (nxinput-tests-1230)
+static int live_dev(const Nxp* s, int slot) { return s->slot_live[slot] ? s->slot_dev[slot] : -1; }
+
+// every style transition the console makes, one after the other, with P2 and P3 present throughout
+static void test_transitions(void) {
+    Nxp s;
+    nxp_init(&s, 4, 1);
+    clear();
+    g_lines = 0;
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[1].style = NXP_STYLE_FULLKEY;
+    dev[2].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1000);
+    check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 1 && live_dev(&s, 2) == 2, "start: handheld P1, Pro P2, pair P3");
+    for (int round = 0; round < 3; round++) {  // detach / attach again and again: P1 stays P1, nobody else moves
+        const uint64_t t = 2000 + (uint64_t)round * 4000;
+        dev[NXP_HANDHELD].style = 0, dev[0].style = NXP_STYLE_JOYDUAL;
+        poll_at(&s, t);
+        check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == 1 && live_dev(&s, 2) == 2, "detach: the pair keeps P1");
+        dev[0].style = 0, dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+        poll_at(&s, t + 2000);
+        check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 1 && live_dev(&s, 2) == 2, "attach: handheld P1 again");
+    }
+    // the system splits P3's pair: its id keeps the left one, the right one comes on No1 (free): P3 left, the right P4
+    dev[2].style = NXP_STYLE_JOYLEFT, dev[0].style = NXP_STYLE_JOYRIGHT;
+    poll_at(&s, 20000);
+    check(live_dev(&s, 2) == 2 && s.players[2].single && live_dev(&s, 3) == 0 && s.players[3].single,
+          "split: P3 keeps the left Joy-Con, the right one is P4");
+    // re-joined: the left id is a pair again, the right id goes: P4 waits for it, P3 a pair again
+    dev[2].style = NXP_STYLE_JOYDUAL, dev[0].style = 0;
+    poll_at(&s, 21000);
+    check(live_dev(&s, 2) == 2 && !s.players[2].single && !s.players[3].connected && s.slot_dev[3] == 0,
+          "re-joined: P3 a pair, P4 empty and kept");
+    // a Pro Controller paired mid-game while P4 waits: its own id is new, the waiting slot is the only one left
+    dev[5].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 22000);
+    check(live_dev(&s, 3) == 5, "a Pro paired mid-game takes the free P4");
+    // everybody leaves and comes back in another order: each its own slot
+    dev[NXP_HANDHELD].style = dev[1].style = dev[2].style = dev[5].style = 0;
+    poll_at(&s, 30000);
+    for (int i = 0; i < 4; i++) check(!s.players[i].connected, "all gone: every slot empty");
+    dev[5].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 31000);
+    dev[2].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 31100);
+    dev[1].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 31200);
+    check(live_dev(&s, 3) == 5 && live_dev(&s, 2) == 2 && live_dev(&s, 1) == 1 && !s.players[0].connected,
+          "back in another order: each its own slot (not newcomers: P1 waits for its own)");
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 31300);
+    check(live_dev(&s, 0) == NXP_HANDHELD, "the old P1 (handheld) back: P1");
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 40000);
+    dev[7].style = NXP_STYLE_FULLKEY;  // a newcomer while P1 is empty: P1 (never left empty for a newcomer)
+    poll_at(&s, 45000);
+    check(live_dev(&s, 0) == 7, "a newcomer while P1 waits: P1");
+    for (int i = 0; i < 4; i++)
+        for (int j = i + 1; j < 4; j++) check(live_dev(&s, i) != live_dev(&s, j), "no device in two slots");
+}
+
+// handheld <-> docked, a pair reconnecting much later must not steal P1's handheld slot (fix 12-30)
+static void test_dock(void) {
+    Nxp s;
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[1].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1000);
+    dev[NXP_HANDHELD].style = 0;  // docked: the Joy-Cons on the console are gone (not a detach)
+    poll_at(&s, 5000);
+    check(!s.players[0].connected && live_dev(&s, 1) == 1, "docked: P1 waits, P2 stays");
+    dev[1].style = 0;  // P2's pair drops (battery) and comes back a minute later on its id
+    poll_at(&s, 60000);
+    dev[1].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 70000);
+    check(live_dev(&s, 1) == 1 && !s.players[0].connected, "P2's pair back: P2 again, not P1's old handheld slot");
+    // P1 picks up its Joy-Cons from the dock much later: they show as a pair on a new id: P1 (the old continuity)
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 90000);
+    check(live_dev(&s, 0) == 0, "P1's Joy-Cons picked up later: P1");
+    // undocked: handheld back while the pair is P1: the pair leaves at once, handheld is P1
+    dev[0].style = 0, dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 95000);
+    check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 1, "undocked: handheld P1, P2 unchanged");
+    // docked, a Pro picked up: P1; undocked again: handheld becomes another player, the Pro keeps P1
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 100000);
+    dev[3].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 103000);
+    check(live_dev(&s, 0) == 3, "docked + a Pro: the Pro is P1");
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 110000);
+    check(live_dev(&s, 0) == 3 && live_dev(&s, 2) == NXP_HANDHELD, "undocked with the Pro on: handheld the next never-used");
+    // a recent swap still wins over an own slot of the same id (the detach that lands on an id P2 once had)
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1000);
+    dev[0].style = 0;  // P2's pair (No1) leaves
+    poll_at(&s, 20000);
+    dev[NXP_HANDHELD].style = 0;  // P1 detaches; the system puts the pair on No1
+    poll_at(&s, 30000);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 30400);
+    check(live_dev(&s, 0) == 0 && !s.players[1].connected, "detach onto P2's old id within 1 s: still P1");
+}
+
+// four players, eight controllers: the rest wait, each logged once, and fill slots as they free
+static void test_crowd(void) {
+    Nxp s;
+    nxp_init(&s, 4, 1);
+    clear();
+    g_lines = 0;
+    for (int i = 0; i < 8; i++) dev[i].style = NXP_STYLE_FULLKEY;
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 10);
+    check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 0 && live_dev(&s, 2) == 1 && live_dev(&s, 3) == 2,
+          "crowd: handheld, No1, No2, No3");
+    int waits = 0;
+    for (int i = 0; i < g_lines; i++)
+        if (strstr(g_log[i], "all 4 players are taken")) waits++;
+    check(waits == 5, "crowd: each of the 5 waiting controllers logged once");
+    poll_at(&s, 20);
+    poll_at(&s, 30);
+    int again = 0;
+    for (int i = 0; i < g_lines; i++)
+        if (strstr(g_log[i], "all 4 players are taken")) again++;
+    check(again == waits, "crowd: not logged again on later polls");
+    dev[1].style = 0;  // P3 asleep a moment: nobody waiting takes its slot, it comes back to it
+    poll_at(&s, 40);
+    check(!s.players[2].connected, "crowd: P3's slot kept a moment for it");
+    dev[1].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 50);
+    check(live_dev(&s, 2) == 1, "crowd: P3 back in its slot");
+    dev[1].style = 0;  // P3 gone for good: the first waiting one (No4) takes its slot after 5 s
+    poll_at(&s, 100);
+    poll_at(&s, 5100);
+    check(live_dev(&s, 2) == 3, "crowd: No4 takes the slot free for 5 s");
+    dev[1].style = NXP_STYLE_FULLKEY;  // No2 back now: no slot
+    poll_at(&s, 5200);
+    for (int i = 0; i < 4; i++) check(live_dev(&s, i) != 1, "crowd: No2 back late finds every slot taken");
+    for (int n = 2; n <= 3; n++) {
+        nxp_init(&s, n, 1);
+        poll_at(&s, 60);
+        int bound = 0;
+        for (int i = 0; i < NXP_MAX_PLAYERS; i++) bound += s.players[i].connected;
+        check(bound == n && !s.players[n].connected, "max players honoured");
+    }
+}
+
+// the sideways mapping, exhaustively: every input bit of each single Joy-Con, combinations, the other Joy-Con's bits
+static void test_sideways_all_bits(void) {
+    NxpDevice d;
+    NxpPlayer p;
+    memset(&d, 0, sizeof d);
+    uint64_t kLeftOut[64] = {0}, kRightOut[64] = {0};
+    kLeftOut[12] = NXP_B, kLeftOut[13] = NXP_Y, kLeftOut[14] = NXP_X, kLeftOut[15] = NXP_A;
+    kLeftOut[24] = NXP_L, kLeftOut[25] = NXP_R, kLeftOut[11] = NXP_PLUS, kLeftOut[4] = NXP_MINUS;
+    kRightOut[2] = NXP_A, kRightOut[0] = NXP_B, kRightOut[3] = NXP_X, kRightOut[1] = NXP_Y;
+    kRightOut[26] = NXP_L, kRightOut[27] = NXP_R, kRightOut[10] = NXP_PLUS, kRightOut[5] = NXP_MINUS;
+    uint64_t all = 0;
+    int ok_l = 1, ok_r = 1;
+    for (int b = 0; b < 64; b++) {
+        d.style = NXP_STYLE_JOYLEFT, d.buttons = 1ull << b;
+        nxp_normalize(&d, 1, &p);
+        ok_l &= p.buttons == kLeftOut[b];
+        d.style = NXP_STYLE_JOYRIGHT;
+        nxp_normalize(&d, 1, &p);
+        ok_r &= p.buttons == kRightOut[b];
+        all |= kLeftOut[b];
+    }
+    check(ok_l, "left single: each of the 64 input bits maps as SDL2's table (or to nothing)");
+    check(ok_r, "right single: each of the 64 input bits maps as SDL2's table (or to nothing)");
+    d.style = NXP_STYLE_JOYLEFT, d.buttons = ~0ull;
+    nxp_normalize(&d, 1, &p);
+    check(p.buttons == all && (p.buttons & ~NXP_FULL_BUTTONS) == 0, "left: everything held = the union, full bits only");
+    d.buttons = NXP_DOWN | NXP_UP | NXP_LEFT_SR;
+    nxp_normalize(&d, 1, &p);
+    check(p.buttons == (NXP_A | NXP_Y | NXP_R), "left: a chord maps bit by bit");
+    d.style = NXP_STYLE_JOYRIGHT, d.buttons = NXP_LEFT_SL | NXP_LEFT_SR | NXP_MINUS;
+    nxp_normalize(&d, 1, &p);
+    check(p.buttons == 0, "right: the left Joy-Con's SL / SR / Minus bits mean nothing");
+    d.style = NXP_STYLE_JOYLEFT, d.buttons = NXP_RIGHT_SL | NXP_RIGHT_SR | NXP_PLUS;
+    nxp_normalize(&d, 1, &p);
+    check(p.buttons == 0, "left: the right Joy-Con's SL / SR / Plus bits mean nothing");
+    d.buttons = NXP_RIGHT_SL | NXP_LEFT_SR | NXP_A;
+    nxp_normalize(&d, 0, &p);
+    check(p.buttons == (NXP_L | NXP_R | NXP_A), "unturned: SL = L, SR = R from either bit, A as is");
+    d.style = NXP_STYLE_JOYLEFT | NXP_STYLE_JOYRIGHT, d.buttons = NXP_DOWN;
+    nxp_normalize(&d, 1, &p);
+    check(p.single && p.buttons == NXP_A, "both single bits: read as the left one");
+    d.style = NXP_STYLE_HANDHELD | NXP_STYLE_JOYLEFT, d.buttons = NXP_DOWN;
+    nxp_normalize(&d, 1, &p);
+    check(!p.single && p.buttons == NXP_DOWN, "handheld + a single bit: a full controller");
+    check(!strcmp(nxp_style_name(1u << 7), "other") && !strcmp(nxp_style_name(0), "none"), "style names: other / none");
+    check(!strcmp(nxp_style_name(NXP_STYLE_HANDHELD | NXP_STYLE_FULLKEY), "handheld (Joy-Cons attached)"),
+          "style names: handheld first");
+}
+
+// the stick turned in every quadrant (and the axes, the diagonals), no deadzone of ours (the game's own applies)
+static void test_sideways_sticks(void) {
+    static const int32_t kV[] = {-NXP_STICK_MAX, -20000, -1200, -1, 0, 1, 1200, 20000, NXP_STICK_MAX};
+    const int n = (int)(sizeof kV / sizeof *kV);
+    NxpDevice d;
+    NxpPlayer p;
+    int ok_l = 1, ok_r = 1, ok_full = 1, ok_unturned = 1;
+    memset(&d, 0, sizeof d);
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++) {
+            const float x = kV[i] / (float)NXP_STICK_MAX, y = kV[j] / (float)NXP_STICK_MAX;
+            d.style = NXP_STYLE_JOYLEFT, d.lx = kV[i], d.ly = kV[j], d.rx = 999, d.ry = -999;
+            nxp_normalize(&d, 1, &p);  // left Joy-Con: (x, y) -> (-y, x)
+            ok_l &= near(p.lx, -y) && near(p.ly, x) && near(p.rx, 0) && near(p.ry, 0);
+            d.style = NXP_STYLE_JOYRIGHT, d.rx = kV[i], d.ry = kV[j], d.lx = 999, d.ly = -999;
+            nxp_normalize(&d, 1, &p);  // right Joy-Con: (x, y) -> (y, -x)
+            ok_r &= near(p.lx, y) && near(p.ly, -x) && near(p.rx, 0) && near(p.ry, 0);
+            nxp_normalize(&d, 0, &p);
+            ok_unturned &= near(p.lx, x) && near(p.ly, y);
+            d.style = NXP_STYLE_FULLKEY, d.lx = kV[i], d.ly = kV[j], d.rx = kV[j], d.ry = kV[i];
+            nxp_normalize(&d, 1, &p);
+            ok_full &= near(p.lx, x) && near(p.ly, y) && near(p.rx, y) && near(p.ry, x);
+        }
+    check(ok_l, "left Joy-Con stick: (x, y) -> (-y, x) in every quadrant, small values kept (no deadzone here)");
+    check(ok_r, "right Joy-Con stick: (x, y) -> (y, -x) in every quadrant");
+    check(ok_unturned, "unturned: the Joy-Con's own stick as it is");
+    check(ok_full, "full controllers: both sticks as they are");
+    d.style = NXP_STYLE_JOYLEFT, d.lx = 23170, d.ly = 23170;
+    nxp_normalize(&d, 1, &p);
+    check(p.lx < 0 && p.ly > 0 && near(p.lx, -p.ly), "left: up-right on the Joy-Con = up-left for the player");
+    d.lx = -32768, d.ly = 0;
+    nxp_normalize(&d, 1, &p);
+    check(p.ly == -1.0f, "left: -32768 clamped to -1");
+}
+
+static NxpAction hold_for(Nxp* s, int d, uint32_t style, uint64_t buttons, uint64_t from, uint64_t to) {
+    dev[d].style = style, dev[d].buttons = buttons;
+    poll_at(s, from);
+    return poll_at(s, to);
+}
+// the timing edges: 0.49 / 0.5 / 0.51 s, 1.49 / 1.5 / 1.51 s, 0.99 / 1 / 1.01 s, a release mid-gesture, two at once
+static void test_gesture_edges(void) {
+    Nxp s;
+    static const struct { uint64_t ms; int fires; } kSplit[] = {{490, 0}, {499, 0}, {500, 1}, {510, 1}};
+    for (unsigned k = 0; k < sizeof kSplit / sizeof *kSplit; k++) {
+        nxp_init(&s, 4, 1);
+        clear();
+        NxpAction a = hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 5000, 5000 + kSplit[k].ms);
+        check((a.kind == NXP_ACT_SPLIT) == kSplit[k].fires, "split at exactly 0.5 s (0.49 / 0.499 no, 0.5 / 0.51 yes)");
+    }
+    static const struct { uint64_t ms; int fires; } kApplet[] = {{990, 0}, {999, 0}, {1000, 1}, {1010, 1}};
+    for (unsigned k = 0; k < sizeof kApplet / sizeof *kApplet; k++) {
+        nxp_init(&s, 4, 1);
+        clear();
+        NxpAction a = hold_for(&s, NXP_HANDHELD, NXP_STYLE_HANDHELD, NXP_L | NXP_R | NXP_MINUS, 5000, 5000 + kApplet[k].ms);
+        check((a.kind == NXP_ACT_APPLET) == kApplet[k].fires, "applet (handheld L + R + Minus) at exactly 1 s");
+    }
+    static const struct { uint64_t ms; int fires; } kMerge[] = {{1490, 0}, {1499, 0}, {1500, 1}, {1510, 1}};
+    for (unsigned k = 0; k < sizeof kMerge / sizeof *kMerge; k++) {
+        nxp_init(&s, 4, 1);
+        clear();
+        dev[1].style = NXP_STYLE_JOYRIGHT, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+        NxpAction a = hold_for(&s, 0, NXP_STYLE_JOYLEFT, NXP_LEFT_SL | NXP_LEFT_SR, 5000, 5000 + kMerge[k].ms);
+        check((a.kind == NXP_ACT_MERGE) == kMerge[k].fires, "merge at exactly 1.5 s of both");
+    }
+    // a hold from the clock's 0 is timed from 0 (it once fired at once)
+    nxp_init(&s, 4, 1);
+    clear();
+    NxpAction a = hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 0, 0);
+    check(a.kind == NXP_ACT_NONE, "a hold at time 0: not at once");
+    a = poll_at(&s, 499);
+    check(a.kind == NXP_ACT_NONE, "a hold from time 0: not at 0.499 s");
+    a = poll_at(&s, 500);
+    check(a.kind == NXP_ACT_SPLIT, "a hold from time 0: at 0.5 s");
+    nxp_init(&s, 4, 1);
+    clear();
+    a = hold_for(&s, 0, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS, 0, 0);
+    check(a.kind == NXP_ACT_NONE, "applet from time 0: not at once");
+    check(poll_at(&s, 999).kind == NXP_ACT_NONE, "applet from time 0: not at 0.999 s");
+    check(poll_at(&s, 1000).kind == NXP_ACT_APPLET, "applet from time 0: at 1 s");
+    // the clock going back (a bad tick) never fires a gesture
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 9000, 9000);
+    check(poll_at(&s, 100).kind == NXP_ACT_NONE, "a clock that goes back: no gesture");
+    // let go mid-gesture: the timer starts again
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 1400);
+    dev[0].buttons = NXP_LEFT_SL;  // SR let go
+    poll_at(&s, 1450);
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 1460);
+    check(poll_at(&s, 1600).kind == NXP_ACT_NONE, "released mid-split: no split at the old time");
+    check(poll_at(&s, 1959).kind == NXP_ACT_NONE, "released mid-split: not before 0.5 s of the new hold");
+    check(poll_at(&s, 1960).kind == NXP_ACT_SPLIT, "released mid-split: 0.5 s from the new hold");
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS, 1000, 1900);
+    dev[0].buttons = NXP_L | NXP_R;  // Minus let go
+    poll_at(&s, 1950);
+    dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 2000);
+    check(poll_at(&s, 2999).kind == NXP_ACT_NONE, "released mid-applet: not at the old time");
+    check(poll_at(&s, 3000).kind == NXP_ACT_APPLET, "released mid-applet: 1 s from the new hold");
+    // a merge where one leaves mid-hold: its timer starts again on its return
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[1].style = NXP_STYLE_JOYRIGHT, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    hold_for(&s, 0, NXP_STYLE_JOYLEFT, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 2000);
+    dev[1].style = 0;
+    poll_at(&s, 2200);
+    dev[1].style = NXP_STYLE_JOYRIGHT;
+    poll_at(&s, 2300);
+    check(poll_at(&s, 2600).kind == NXP_ACT_NONE, "merge: the right one left mid-hold: not merged on its return");
+    check(poll_at(&s, 3800).kind == NXP_ACT_MERGE, "merge: 1.5 s after it came back holding");
+    // a single Joy-Con with Plus held too is the applet chord, never a merge
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[1].style = NXP_STYLE_JOYRIGHT, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR | NXP_PLUS;
+    a = hold_for(&s, 0, NXP_STYLE_JOYLEFT, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 2000);
+    check(a.kind == NXP_ACT_APPLET && a.a == 1, "right single SL + SR + Plus: the applet, at 1 s");
+    check(poll_at(&s, 3000).kind == NXP_ACT_NONE, "...and never a merge with Plus held");
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_JOYLEFT, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 1000);
+    check(poll_at(&s, 4000).kind == NXP_ACT_NONE, "a lone single holding SL + SR: no split, no merge");
+    // two gestures at once: one action a poll, the other on the next poll (not lost)
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL, dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    dev[1].style = NXP_STYLE_FULLKEY, dev[1].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 2000);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "two at once: the first device's split");
+    a = poll_at(&s, 2010);
+    check(a.kind == NXP_ACT_APPLET && a.a == 1, "two at once: the other's applet on the next poll (not in the quiet)");
+    check(poll_at(&s, 2020).kind == NXP_ACT_NONE, "two at once: each once");
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_FULLKEY, dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    dev[1].style = NXP_STYLE_JOYDUAL, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 2000);
+    check(a.kind == NXP_ACT_APPLET && a.a == 0, "applet first (lower id)");
+    a = poll_at(&s, 2010);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 1, "the waiting split next poll (the applet sets no quiet)");
+    // two pairs splitting at once: the second waits out the quiet
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = dev[1].style = NXP_STYLE_JOYDUAL;
+    dev[0].buttons = dev[1].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 1500);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "two splits: the first");
+    check(poll_at(&s, 2000).kind == NXP_ACT_NONE, "two splits: quiet (0.5 s after)");
+    check(poll_at(&s, 2999).kind == NXP_ACT_NONE, "two splits: quiet until 1.5 s after");
+    a = poll_at(&s, 3000);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 1, "two splits: the second right after the quiet (still held)");
+    // four singles all holding: one left + one right merge
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = dev[2].style = NXP_STYLE_JOYLEFT, dev[1].style = dev[3].style = NXP_STYLE_JOYRIGHT;
+    dev[0].buttons = dev[2].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    dev[1].buttons = dev[3].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 2500);
+    check(a.kind == NXP_ACT_MERGE && (a.a == 0 || a.a == 2) && (a.b == 1 || a.b == 3), "four singles: one left + one right merge");
+    // no gestures from the synth
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_SYNTH].style = NXP_STYLE_JOYDUAL, dev[NXP_SYNTH].buttons = NXP_LEFT_SL | NXP_LEFT_SR | NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 1000);
+    check(poll_at(&s, 3000).kind == NXP_ACT_NONE, "the scripted player makes no gesture");
+}
+
+// NX_PLAYERS=1: one slot, handheld first, never an action, whatever is held
+static void test_one_player(void) {
+    Nxp s;
+    nxp_init(&s, 1, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL, dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR | NXP_L | NXP_R | NXP_MINUS;
+    dev[1].style = NXP_STYLE_JOYLEFT, dev[1].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    dev[2].style = NXP_STYLE_JOYRIGHT, dev[2].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    int any = 0;
+    for (uint64_t t = 0; t < 10000; t += 100) any |= poll_at(&s, t).kind;
+    check(!any, "1 player: no gesture ever");
+    check(live_dev(&s, 0) == 0 && !s.players[1].connected && s.players[1].device == -1, "1 player: No1 only, the rest untouched");
+    check(!s.assign_touched, "1 player: assignments never touched");
+}
+
+// NX_P2_SYNTH: the same answer for the same time, its period and edges
+static void test_synth_determinism(void) {
+    NxpDevice a, b;
+    int same = 1, periodic = 1;
+    for (uint64_t ms = 0; ms < 20000; ms += 7) {
+        nxp_synth(ms, &a);
+        nxp_synth(ms, &b);
+        same &= !memcmp(&a, &b, sizeof a);
+        nxp_synth(ms + 4000, &b);
+        periodic &= !memcmp(&a, &b, sizeof a);
+    }
+    check(same, "synth: deterministic");
+    check(periodic, "synth: a 4 s period");
+    static const struct { uint64_t ms; int32_t lx; int a; } kEdges[] = {
+        {149, NXP_STICK_MAX, 1}, {150, NXP_STICK_MAX, 0}, {1799, NXP_STICK_MAX, 0}, {1800, 0, 0}, {1999, 0, 0},
+        {2000, -NXP_STICK_MAX, 1}, {2150, -NXP_STICK_MAX, 0}, {3799, -NXP_STICK_MAX, 0}, {3800, 0, 0}, {3999, 0, 0},
+        {4000, NXP_STICK_MAX, 1}, {1000000000000ull, NXP_STICK_MAX, 1},
+    };
+    for (unsigned k = 0; k < sizeof kEdges / sizeof *kEdges; k++) {
+        nxp_synth(kEdges[k].ms, &a);
+        check(a.lx == kEdges[k].lx && !!(a.buttons & NXP_A) == kEdges[k].a && a.ly == 0 && a.rx == 0 && a.ry == 0 &&
+                  (a.buttons & ~NXP_A) == 0 && a.style == NXP_STYLE_FULLKEY,
+              "synth: the edges of its script");
+    }
+    Nxp s1, s2;
+    nxp_init(&s1, 2, 1), nxp_init(&s2, 2, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    int equal = 1;
+    for (uint64_t t = 0; t < 9000; t += 33) {
+        nxp_synth(t, &dev[NXP_SYNTH]);
+        nxp_update(&s1, dev, t, 0, 0), nxp_update(&s2, dev, t, 0, 0);
+        equal &= !memcmp(&s1.players, &s2.players, sizeof s1.players);
+    }
+    check(equal, "synth: two runs of the same script, the same players");
+}
+
+// the exit's assignment fix
+static void test_restore_plan(void) {
+    Nxp s;
+    NxpOp ops[NXP_MAX_OPS];
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYLEFT, dev[1].style = NXP_STYLE_JOYRIGHT;
+    check(nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS) == 0, "restore: nothing split or re-ordered = nothing done");
+    s.assign_touched = 1;
+    int n = nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS);
+    check(n == 3 && ops[0].kind == NXP_OP_DUAL && ops[0].a == 0 && ops[1].kind == NXP_OP_DUAL && ops[1].a == 1 &&
+              ops[2].kind == NXP_OP_MERGE && ops[2].a == 0 && ops[2].b == 1,
+          "restore: dual, dual, merge (left first)");
+    clear();
+    dev[3].style = NXP_STYLE_JOYRIGHT, dev[5].style = NXP_STYLE_JOYLEFT, dev[6].style = NXP_STYLE_JOYLEFT;
+    dev[0].style = NXP_STYLE_FULLKEY, dev[1].style = NXP_STYLE_JOYDUAL, dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[NXP_SYNTH].style = NXP_STYLE_JOYLEFT;
+    n = nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS);
+    check(n == 4 && ops[2].kind == NXP_OP_MERGE && ops[2].a == 5 && ops[2].b == 3 && ops[3].kind == NXP_OP_DUAL && ops[3].a == 6,
+          "restore: the lowest left with the lowest right, the lone left dual; full / pair / handheld / synth untouched");
+    clear();
+    for (int i = 0; i < NXP_PADS; i++) dev[i].style = (i & 1) ? NXP_STYLE_JOYRIGHT : NXP_STYLE_JOYLEFT;
+    n = nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS);
+    check(n == 12 && ops[11].kind == NXP_OP_MERGE && ops[11].a == 6 && ops[11].b == 7, "restore: 4 pairs = 12 ops");
+    n = nxp_restore_plan(&s, dev, ops, 5);
+    check(n == 3, "restore: a short op list holds whole merges only");
+    check(nxp_restore_plan(&s, dev, ops, 0) == 0, "restore: no room, nothing");
+    clear();
+    for (int i = 0; i < NXP_PADS; i++) dev[i].style = NXP_STYLE_JOYRIGHT;
+    n = nxp_restore_plan(&s, dev, ops, 3);
+    check(n == 3 && ops[2].kind == NXP_OP_DUAL && ops[2].a == 2, "restore: lone singles up to the room");
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYLEFT, dev[1].style = NXP_STYLE_JOYRIGHT;
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 1000);
+    check(poll_at(&s, 2500).kind == NXP_ACT_MERGE && !s.assign_touched, "a merge alone leaves nothing to put back");
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 1500);
+    check(s.assign_touched, "a split marks the assignment touched");
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS, 1000, 2000);
+    check(s.assign_touched, "the applet marks the assignment touched");
+    nxp_init(&s, 2, 1);
+    clear();
+    dev[1].style = NXP_STYLE_FULLKEY;
+    hold_for(&s, 0, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 1500);
+    check(!s.assign_touched, "a split refused (no free slot) touches nothing");
+    s.assign_touched = 1;
+    nxp_reset_slots(&s);
+    check(s.assign_touched, "the applet's slot reset keeps the mark");
+}
+
+// property test: random console events, the system answering the gestures, invariants after every poll
+static uint32_t g_rng;
+static uint32_t rnd(uint32_t n) {
+    g_rng ^= g_rng << 13, g_rng ^= g_rng >> 17, g_rng ^= g_rng << 5;
+    return g_rng % n;
+}
+static int kind_of(uint32_t style) {
+    return (style & NXP_STYLE_HANDHELD) ? 1 : (style & (NXP_STYLE_JOYDUAL | NXP_STYLE_JOYLEFT | NXP_STYLE_JOYRIGHT)) ? 2 : 3;
+}
+static void test_fuzz(void) {
+    static const uint32_t kStyles[] = {NXP_STYLE_FULLKEY, NXP_STYLE_JOYDUAL, NXP_STYLE_JOYLEFT, NXP_STYLE_JOYRIGHT};
+    static const uint64_t kHolds[] = {0, NXP_LEFT_SL | NXP_LEFT_SR, NXP_RIGHT_SL | NXP_RIGHT_SR, NXP_L | NXP_R | NXP_MINUS,
+                                      NXP_A | NXP_B, NXP_LEFT_SL | NXP_LEFT_SR | NXP_MINUS};
+    int bad_unique = 0, bad_p1 = 0, bad_lost = 0, bad_stable = 0, bad_players = 0, bad_range = 0, actions = 0, returns = 0;
+    for (int seq = 0; seq < 3000; seq++) {
+        Nxp s;
+        g_rng = 0x9E3779B9u ^ (uint32_t)(seq * 2654435761u);
+        const int maxp = 1 + (int)rnd(4);
+        nxp_init(&s, maxp, (int)rnd(2));
+        clear();
+        uint64_t now = rnd(3) ? 1000 : 0;
+        int away_slot[NXP_DEVICES], away_kind[NXP_DEVICES];
+        for (int d = 0; d < NXP_DEVICES; d++) away_slot[d] = -1, away_kind[d] = 0;
+        for (int step = 0; step < 200; step++) {
+            const int d = rnd(10) == 0 ? NXP_HANDHELD : (int)rnd(NXP_PADS);
+            switch (rnd(6)) {
+                case 0: dev[d].style = d == NXP_HANDHELD ? NXP_STYLE_HANDHELD : kStyles[rnd(4)]; break;
+                case 1: dev[d].style = 0, dev[d].buttons = 0; break;
+                case 2: dev[d].buttons = kHolds[rnd(6)]; break;
+                case 3: dev[d].buttons = 0; break;
+                default: break;
+            }
+            int before[NXP_MAX_PLAYERS];
+            for (int i = 0; i < NXP_MAX_PLAYERS; i++) before[i] = live_dev(&s, i);
+            now += rnd(5) == 0 ? 0 : rnd(800);
+            const NxpAction a = nxp_update(&s, dev, now, 0, 0);
+            int seen[NXP_DEVICES] = {0}, bound_live = 0;
+            for (int i = 0; i < NXP_MAX_PLAYERS; i++) {
+                const int ld = live_dev(&s, i);
+                if (i >= maxp && (s.slot_live[i] || s.players[i].connected)) bad_range++;
+                if (ld < 0) {
+                    if (s.players[i].connected || s.players[i].device != -1) bad_players++;
+                    continue;
+                }
+                if (ld >= NXP_DEVICES || !dev[ld].style) bad_range++;
+                if (seen[ld]++) bad_unique++;
+                if (!s.players[i].connected || s.players[i].device != ld || s.players[i].style != dev[ld].style) bad_players++;
+                if (s.players[i].buttons & ~NXP_FULL_BUTTONS) bad_players++;
+                bound_live++;
+            }
+            int unbound = 0;
+            for (int x = 0; x < NXP_DEVICES; x++)
+                if (dev[x].style && !seen[x]) unbound++;
+            // a free slot a waiting controller may not take yet: its owner left less than 5 s ago
+            int held_free = 0;
+            for (int i = 0; i < maxp; i++)
+                if (!s.slot_live[i] && s.slot_dev[i] >= 0 && now - s.slot_left[i] < 5000) held_free++;
+            if (unbound && !s.slot_live[0] && !(s.slot_dev[0] >= 0 && now - s.slot_left[0] < 5000))
+                bad_p1++;                                              // P1 is never left empty while a controller waits
+            if (unbound && bound_live + held_free < maxp) bad_lost++;  // waits only when every slot is taken or held
+            // stable slot: a device back with the same kind gets the slot it left (when that slot stayed free), unless a
+            // fresher attached / detached Joy-Con swap claims another, or P1 is empty (P1 is never left empty)
+            for (int x = 0; x < NXP_DEVICES; x++) {
+                const int was = away_slot[x];
+                if (was < 0 || !dev[x].style || !seen[x]) continue;
+                if (kind_of(dev[x].style) == away_kind[x] && before[was] < 0 && s.slot_dev[was] == x) {  // (still its claim)
+                    int at = -1;
+                    for (int i = 0; i < maxp; i++)
+                        if (live_dev(&s, i) == x) at = i;
+                    if (at == was) returns++;
+                    else if (!(at == 0 && before[0] < 0) && !(at >= 0 && now - s.slot_left[at] <= 1000)) {
+                        if (!bad_stable++) printf("fuzz stable: seq %d step %d dev %d was %d at %d kind %d\n", seq, step, x, was, at, away_kind[x]);
+                    }
+                }
+                away_slot[x] = -1;
+            }
+            for (int i = 0; i < maxp; i++)
+                if (before[i] >= 0 && live_dev(&s, i) < 0 && s.slot_dev[i] == before[i])
+                    away_slot[before[i]] = i, away_kind[before[i]] = kind_of(s.slot_style[i]);
+            if (a.kind != NXP_ACT_NONE) {
+                actions++;
+                if (maxp == 1) bad_range++;
+                if (a.kind == NXP_ACT_SPLIT && dev[a.a].style == NXP_STYLE_JOYDUAL) {  // the system splits it
+                    int to = -1;
+                    for (int x = 0; x < NXP_PADS && to < 0; x++)
+                        if (!dev[x].style) to = x;
+                    dev[a.a].style = NXP_STYLE_JOYLEFT, dev[a.a].buttons = 0;
+                    if (to >= 0) dev[to].style = NXP_STYLE_JOYRIGHT, dev[to].buttons = 0;
+                } else if (a.kind == NXP_ACT_MERGE) {
+                    if (!(dev[a.a].style & NXP_STYLE_JOYLEFT) || !(dev[a.b].style & NXP_STYLE_JOYRIGHT)) bad_range++;
+                    dev[a.a].style = NXP_STYLE_JOYDUAL, dev[a.a].buttons = 0;
+                    dev[a.b].style = 0, dev[a.b].buttons = 0;
+                } else if (a.kind == NXP_ACT_APPLET && rnd(2)) {
+                    nxp_reset_slots(&s);
+                    for (int x = 0; x < NXP_DEVICES; x++) away_slot[x] = -1;
+                }
+            }
+        }
+    }
+    check(!bad_unique, "fuzz: no device bound to two slots");
+    check(!bad_p1, "fuzz: P1 never empty while a controller waits");
+    check(!bad_lost, "fuzz: no lost controller (one waits only when every slot is taken)");
+    check(!bad_stable, "fuzz: a controller back with the same kind gets its own free slot (or a rule's better one)");
+    check(!bad_players, "fuzz: players match their slots (connected, device, style, full buttons only)");
+    check(!bad_range, "fuzz: slots within max players, bound devices connected, actions valid");
+    check(actions > 500 && returns > 500, "fuzz: the sequences exercise gestures and returns");
+    printf("fuzz: 3000 sequences x 200 events, %d actions, %d returns to their own slot\n", actions, returns);
+}
+
+// review 12-30: the exit chord (L + R + Plus + Minus) is never the applet; after the applet nothing still held counts
+static void test_applet_vs_exit_and_swallow(void) {
+    Nxp s;
+    nxp_init(&s, 4, 1);
+    clear();
+    NxpAction a = hold_for(&s, 0, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS | NXP_PLUS, 1000, 5000);
+    check(a.kind == NXP_ACT_NONE, "L + R + Plus + Minus (the exit chord): no applet");
+    a = hold_for(&s, NXP_HANDHELD, NXP_STYLE_HANDHELD, NXP_L | NXP_R | NXP_MINUS | NXP_PLUS, 6000, 9000);
+    check(a.kind == NXP_ACT_NONE, "handheld exit chord: no applet");
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 0, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS, 1000, 1800);
+    dev[0].buttons |= NXP_PLUS;  // Plus joins at 0.8 s: the exit chord, the applet timer stops
+    check(poll_at(&s, 2500).kind == NXP_ACT_NONE, "Plus joining the applet chord: no applet");
+    dev[0].buttons &= ~NXP_PLUS;
+    poll_at(&s, 2600);
+    check(poll_at(&s, 3599).kind == NXP_ACT_NONE && poll_at(&s, 3600).kind == NXP_ACT_APPLET, "Plus let go: 1 s from then");
+    // the applet returns with the chord and the closing A still held: swallowed until let go, no second applet
+    nxp_reset_slots(&s);
+    dev[0].buttons = NXP_L | NXP_R | NXP_MINUS | NXP_A;
+    dev[1].style = NXP_STYLE_FULLKEY, dev[1].buttons = NXP_B;
+    poll_at(&s, 3700);
+    check(s.players[0].connected && s.players[0].buttons == 0 && s.players[1].buttons == 0, "after the applet: held buttons swallowed");
+    check(poll_at(&s, 6000).kind == NXP_ACT_NONE, "after the applet: the still-held chord is no new applet");
+    dev[0].buttons = NXP_A;  // let go of some: still swallowed until nothing is held
+    poll_at(&s, 6100);
+    check(s.players[0].buttons == 0, "swallowed until every button is let go");
+    dev[0].buttons = 0, dev[1].buttons = 0;
+    poll_at(&s, 6200);
+    dev[0].buttons = NXP_A, dev[1].buttons = NXP_B;
+    poll_at(&s, 6300);
+    check(s.players[0].buttons == NXP_A && s.players[1].buttons == NXP_B, "a new press after letting go counts");
+    dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 6400);
+    check(poll_at(&s, 7400).kind == NXP_ACT_APPLET, "a new chord after letting go: the applet again");
+    // a device that comes in after the applet holding a button: swallowed too (it was in the applet's hands)
+    nxp_reset_slots(&s);
+    dev[3].style = NXP_STYLE_FULLKEY, dev[3].buttons = NXP_A;
+    poll_at(&s, 8000);
+    int p = -1;
+    for (int i = 0; i < 4; i++)
+        if (live_dev(&s, i) == 3) p = i;
+    check(p >= 0 && s.players[p].buttons == 0, "a controller paired in the applet, A still down: swallowed");
+    // the swallow does not hold buttons pressed later on another device that was idle at the return
+    nxp_reset_slots(&s);
+    dev[0].buttons = dev[1].buttons = dev[3].buttons = 0;
+    poll_at(&s, 9000);
+    dev[1].buttons = NXP_X;
+    poll_at(&s, 9100);
+    check(s.players[1].buttons == NXP_X || s.players[0].buttons == NXP_X || s.players[2].buttons == NXP_X,
+          "idle at the return: the next press counts");
+}
+
+// review 12-30 (round 1, correctness): the swap moves only newcomers; split ids put back; the applet's new order
+static void test_review1(void) {
+    Nxp s;
+    nxp_init(&s, 2, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1000);
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 2000);
+    check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == NXP_HANDHELD, "P1 pair No1, P2 handheld");
+    dev[0].style = 0;  // P1's pair drops and comes back (its own slot, not a newcomer)
+    poll_at(&s, 10000);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 10500);
+    dev[NXP_HANDHELD].style = 0, dev[1].style = NXP_STYLE_JOYDUAL;  // within 1 s P2 detaches
+    poll_at(&s, 11000);
+    check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == 1, "a returning P1 is not moved by P2's detach; P2's pair is P2");
+    // an id passed to the split, its Joy-Cons attached again at the exit: still dual again
+    NxpOp ops[NXP_MAX_OPS];
+    nxp_init(&s, 4, 1);
+    clear();
+    hold_for(&s, 2, NXP_STYLE_JOYDUAL, NXP_LEFT_SL | NXP_LEFT_SR, 1000, 1500);
+    check(s.split_ids == (1u << 2), "the split's id remembered");
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;  // both halves back on the rails
+    int n = nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS);
+    check(n == 1 && ops[0].kind == NXP_OP_DUAL && ops[0].a == 2, "exit: the split id dual again though nothing is single now");
+    dev[2].style = NXP_STYLE_JOYLEFT, dev[3].style = NXP_STYLE_JOYRIGHT;
+    n = nxp_restore_plan(&s, dev, ops, NXP_MAX_OPS);
+    check(n == 3, "exit: a split id merged is not set dual twice");
+    // the applet's new order: a Pro the player made P1 in the applet stays P1 though the console's Joy-Cons are on
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 1000);
+    check(live_dev(&s, 0) == NXP_HANDHELD, "before: handheld P1");
+    nxp_reset_slots(&s);
+    poll_at(&s, 2000);
+    check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == NXP_HANDHELD, "after the applet: No1 first (the system's order)");
+    dev[1].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 3000);
+    check(live_dev(&s, 2) == 1, "after that poll: the usual order again");
+}
+
+// mutation round 12-30: the edges the first mutation run left open
+static void test_mutation_edges(void) {
+    Nxp s;
+    // after the applet's first poll the usual order again (handheld first)
+    nxp_init(&s, 4, 1);
+    clear();
+    nxp_reset_slots(&s);
+    poll_at(&s, 1000);
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD, dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 2000);
+    check(live_dev(&s, 0) == NXP_HANDHELD, "the applet's order lasts one poll only");
+    // a pair that came 1.5 s before handheld went is someone else's: not moved
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 2000);
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 3500);
+    check(live_dev(&s, 1) == 0 && !s.players[0].connected, "race: a pair 1.5 s older than the leave is not moved");
+    // a merge held into another pair's split: not in the quiet, right after it
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYLEFT, dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    dev[1].style = NXP_STYLE_JOYRIGHT, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 1000);
+    dev[2].style = NXP_STYLE_JOYDUAL, dev[2].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 1900);
+    check(poll_at(&s, 2400).kind == NXP_ACT_SPLIT, "a split while two singles hold");
+    check(poll_at(&s, 2500).kind == NXP_ACT_NONE && poll_at(&s, 3899).kind == NXP_ACT_NONE, "no merge in the split's quiet");
+    NxpAction a = poll_at(&s, 3900);
+    check(a.kind == NXP_ACT_MERGE, "the merge right after the quiet");
+    check(poll_at(&s, 3910).kind == NXP_ACT_NONE && poll_at(&s, 9000).kind == NXP_ACT_NONE, "a merge once a hold");
+    // the applet's return while another chord is half held: no applet until it is let go and held again
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_FULLKEY, dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 1000);
+    poll_at(&s, 1500);
+    nxp_reset_slots(&s);
+    check(poll_at(&s, 2100).kind == NXP_ACT_NONE && poll_at(&s, 5000).kind == NXP_ACT_NONE, "a chord half held over the applet: not fired");
+    // the plan never writes past its room
+    NxpOp ops[NXP_MAX_OPS];
+    for (int i = 0; i < NXP_MAX_OPS; i++) ops[i].kind = 99;
+    clear();
+    s.assign_touched = 1;
+    for (int i = 0; i < NXP_PADS; i++) dev[i].style = NXP_STYLE_JOYRIGHT;
+    check(nxp_restore_plan(&s, dev, ops, 3) == 3 && ops[3].kind == 99, "restore: nothing written past the room");
+}
+
 int main(void) {
     test_words();
     test_full_styles();
@@ -487,6 +1233,19 @@ int main(void) {
     test_gestures();
     test_p1_kept();
     test_synth();
+    test_transitions();
+    test_dock();
+    test_crowd();
+    test_sideways_all_bits();
+    test_sideways_sticks();
+    test_gesture_edges();
+    test_one_player();
+    test_synth_determinism();
+    test_restore_plan();
+    test_applet_vs_exit_and_swallow();
+    test_review1();
+    test_mutation_edges();
+    test_fuzz();
     printf("nxplayers: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

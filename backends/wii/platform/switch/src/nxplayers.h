@@ -15,10 +15,13 @@
 //    and a player slot is free; a left and a right single Joy-Con both holding SL + SR 1.5 s merge back into one pair;
 //    1.5 s of quiet after either.
 //  - the system's controller applet (pairing a new Pro Controller, re-ordering) only as a fallback, on a chord:
-//    L + R + Minus held 1 s (handheld too; a single Joy-Con: SL + SR + its Plus / Minus).
+//    L + R + Minus held 1 s without Plus (handheld too; a single Joy-Con: SL + SR + its Plus / Minus). Plus held too is
+//    the runtimes' exit chord (L + R + Plus + Minus), never the applet. After the applet every button still held (the
+//    one that closed it, the chord) is swallowed until let go, and no gesture fires before a new hold.
 //  - at the exit (nxp_host_stop: the program's own exit path, atexit, the crash paths that reach it) the console gets
-//    its Joy-Cons back as they were: after a split or the applet, single Joy-Cons are merged back into pairs and every
-//    other single goes back to dual assignment (nxp_restore_plan); the hold type is put back as it was at the start.
+//    its Joy-Cons back in their default form: after a split or the applet, single Joy-Cons are merged back into pairs
+//    and every other single goes back to dual assignment (nxp_restore_plan; singles the console had before the start
+//    are merged too once the applet was used: the system's own default); the hold type is put back as at the start.
 //  - motion: only player 1's controller is read (the platform's own gyro code); players 2-4 read flat and still (Yoshi's
 //    players 2-4 are Wii U Pro Controllers, which have no sensors; Kirby's are remotes held still).
 //
@@ -107,14 +110,19 @@ typedef struct {
     int slot_live[NXP_MAX_PLAYERS];      // that device is connected now
     uint32_t slot_style[NXP_MAX_PLAYERS];  // its style when last seen
     uint64_t slot_since[NXP_MAX_PLAYERS];  // when it was bound (ms)
+    uint64_t slot_left[NXP_MAX_PLAYERS];   // when its device went (ms)
+    int slot_new[NXP_MAX_PLAYERS];         // bound as a newcomer (not back in its own / its Joy-Cons' slot)
     uint64_t quiet_until;                  // no gesture before this (after a split / merge)
     uint32_t prev_style[NXP_DEVICES];
-    uint64_t hold_since[NXP_DEVICES];   // gesture timers (ms; 0 = not held)
+    uint64_t hold_since[NXP_DEVICES];   // gesture timers (ms + 1; 0 = not held)
     int hold_fired[NXP_DEVICES];
     uint64_t applet_since[NXP_DEVICES];
     int applet_fired[NXP_DEVICES];
     NxpPlayer players[NXP_MAX_PLAYERS];
     int assign_touched;  // a split or the applet changed the Joy-Cons' assignment: put back at the exit
+    int swallow[NXP_DEVICES];  // after the applet: the device's buttons read as nothing until all are let go
+    uint32_t split_ids;        // npad ids (bits 0..7) a split was asked for: dual again at the exit
+    int reordered;             // the applet re-numbered the ids: the next binding follows No1..No8 first
 } Nxp;
 
 // What the exit does to give the console its Joy-Cons back (nxp_restore_plan): NXP_OP_DUAL a = an npad id (0..7) to
@@ -137,8 +145,9 @@ void nxp_reset_slots(Nxp* s);
 void nxp_synth(uint64_t ms, NxpDevice* out);
 const char* nxp_style_name(uint32_t style);
 // The exit's assignment fix (nothing unless a split or the applet touched it): every left single Joy-Con on No1..No8
-// paired with the next right one by id (DUAL left, DUAL right, MERGE left right), the rest DUAL alone. Returns the op
-// count (<= NXP_MAX_OPS, and <= max_ops).
+// paired with the next right one by id (DUAL left, DUAL right, MERGE left right), the rest DUAL alone, then DUAL for
+// every id a split was asked for that is not done yet (its Joy-Cons attached, asleep or off now). Returns the op count
+// (<= NXP_MAX_OPS, and <= max_ops).
 int nxp_restore_plan(const Nxp* s, const NxpDevice dev[NXP_DEVICES], NxpOp* ops, int max_ops);
 // "NX_PLAYERS"-style word value -> 1..4 (anything else: 1)
 int nxp_players_word(const char* value);
@@ -156,7 +165,8 @@ extern "C" {
 #endif
 
 #define NXP_JOYS (NXP_STYLE_JOYDUAL | NXP_STYLE_JOYLEFT | NXP_STYLE_JOYRIGHT)
-static const uint64_t kNxpSplitMs = 500, kNxpMergeMs = 1500, kNxpAppletMs = 1000, kNxpQuietMs = 1500, kNxpSwapMs = 1000;
+static const uint64_t kNxpSplitMs = 500, kNxpMergeMs = 1500, kNxpAppletMs = 1000, kNxpQuietMs = 1500, kNxpSwapMs = 1000,
+                      kNxpGraceMs = 5000;  // a controller that waited for a slot takes one freed only after this
 
 int nxp_players_word(const char* v) {
     if (!v || !v[0] || v[1]) return 1;
@@ -242,11 +252,15 @@ void nxp_synth(uint64_t ms, NxpDevice* out) {
 
 void nxp_reset_slots(Nxp* s) {
     for (int i = 0; i < NXP_MAX_PLAYERS; i++) {
-        s->slot_dev[i] = -1, s->slot_live[i] = 0, s->slot_style[i] = 0, s->slot_since[i] = 0;
+        s->slot_dev[i] = -1, s->slot_live[i] = 0, s->slot_style[i] = 0, s->slot_since[i] = 0, s->slot_left[i] = 0;
+        s->slot_new[i] = 0;
         memset(&s->players[i], 0, sizeof s->players[i]);
         s->players[i].device = -1;
     }
     memset(s->prev_style, 0, sizeof s->prev_style);
+    // what is still held from the applet (the chord, the button that closed it) is no press and no new gesture
+    for (int d = 0; d < NXP_DEVICES; d++) s->swallow[d] = 1, s->hold_fired[d] = 1, s->applet_fired[d] = 1;
+    s->reordered = 1;
 }
 
 void nxp_init(Nxp* s, int max_players, int rotate_single) {
@@ -273,31 +287,44 @@ static int nxp_slot_of(const Nxp* s, int d) {
 static int nxp_kind(uint32_t style) {
     return (style & NXP_STYLE_HANDHELD) ? 1 : (style & NXP_JOYS) ? 2 : 3;
 }
+// a free slot whose controller was the other form of the same Joy-Cons (attached <-> held apart)
+static int nxp_swapped(const Nxp* s, int i, uint32_t style) {
+    if (s->slot_dev[i] < 0) return 0;  // (a live slot: nxp_open refuses it)
+    return ((style & NXP_JOYS) && (s->slot_style[i] & NXP_STYLE_HANDHELD)) ||
+           ((style & NXP_STYLE_HANDHELD) && (s->slot_style[i] & NXP_JOYS));
+}
+// a free slot a device may take: a controller already waiting (it found no slot when it came) takes another's slot
+// only once that has been free for a grace, so the owner asleep for a moment gets it back (review 12-30)
+static int nxp_open(const Nxp* s, int i, int d, int waiting, uint64_t now_ms) {
+    if (s->slot_live[i]) return 0;
+    return !waiting || s->slot_dev[i] < 0 || s->slot_dev[i] == d || now_ms - s->slot_left[i] >= kNxpGraceMs;
+}
 // the slot a newly connected device takes (-1: all taken)
-static int nxp_choose(const Nxp* s, int d, uint32_t style) {
+static int nxp_choose(const Nxp* s, int d, uint32_t style, int waiting, uint64_t now_ms) {
     int i;
-    for (i = 0; i < s->max_players; i++) {  // Joy-Cons taken off / put back: the same player
-        if (s->slot_live[i] || s->slot_dev[i] < 0) continue;
-        if ((style & NXP_JOYS) && (s->slot_style[i] & NXP_STYLE_HANDHELD)) return i;
-        if ((style & NXP_STYLE_HANDHELD) && (s->slot_style[i] & NXP_JOYS)) return i;
-    }
+    for (i = 0; i < s->max_players; i++)  // Joy-Cons taken off / put back just now: the same player
+        if (nxp_swapped(s, i, style) && now_ms - s->slot_left[i] <= kNxpSwapMs && nxp_open(s, i, d, waiting, now_ms)) return i;
     for (i = 0; i < s->max_players; i++)  // its own slot, kept while it was away (the same kind of controller)
         if (s->slot_dev[i] == d && !s->slot_live[i] && nxp_kind(s->slot_style[i]) == nxp_kind(style)) return i;
-    if (!s->slot_live[0]) return 0;  // player 1 is never left empty for a newcomer
+    for (i = 0; i < s->max_players; i++)  // Joy-Cons taken off / put back a while later (docked, then picked up)
+        if (nxp_swapped(s, i, style) && nxp_open(s, i, d, waiting, now_ms)) return i;
+    if (nxp_open(s, 0, d, waiting, now_ms)) return 0;  // player 1 is never left empty for a newcomer
     for (i = 0; i < s->max_players; i++)
         if (s->slot_dev[i] < 0) return i;
     for (i = 0; i < s->max_players; i++)
-        if (!s->slot_live[i]) return i;
+        if (nxp_open(s, i, d, waiting, now_ms)) return i;
     return -1;
 }
 
 static int nxp_both(uint64_t b, uint64_t x, uint64_t y) { return (b & x) && (b & y); }
+// how long a timer (started at its since - 1) has run at now (0 if the clock went back)
+static uint64_t nxp_held_ms(uint64_t since, uint64_t now_ms) { return now_ms + 1 >= since ? now_ms + 1 - since : 0; }
 static int nxp_split_held(const NxpDevice* d) {
     return nxp_both(d->buttons, NXP_LEFT_SL, NXP_LEFT_SR) || nxp_both(d->buttons, NXP_RIGHT_SL, NXP_RIGHT_SR);
 }
 static int nxp_applet_held(const NxpDevice* d) {
     if (nxp_single(d->style)) return nxp_split_held(d) && (d->buttons & (NXP_PLUS | NXP_MINUS));
-    return (d->buttons & NXP_L) && (d->buttons & NXP_R) && (d->buttons & NXP_MINUS);
+    return (d->buttons & NXP_L) && (d->buttons & NXP_R) && (d->buttons & NXP_MINUS) && !(d->buttons & NXP_PLUS);
 }
 
 NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, NxpLog log, void* user) {
@@ -310,18 +337,23 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
         d = s->slot_dev[i];
         if (dev[d].style) continue;
         s->slot_live[i] = 0;
+        s->slot_left[i] = now_ms;
         snprintf(line, sizeof line, "[players] P%d: %s (%s) disconnected; the slot waits for it", i + 1, nxp_dev_name(d),
                  nxp_style_name(s->slot_style[i]));
         nxp_say(log, user, line);
         // the Joy-Cons were taken off and showed up on their own id a moment before handheld went: they are this player
         for (int j = 0; j < s->max_players; j++) {
-            if (j == i || !s->slot_live[j] || now_ms - s->slot_since[j] > kNxpSwapMs) continue;
+            // (bound after this player's controller, within 1 s: not a controller that was there with it from the start)
+            // (and bound as a newcomer: a controller back in its own slot stays there)
+            if (j == i || !s->slot_live[j] || !s->slot_new[j] || s->slot_since[j] <= s->slot_since[i] ||
+                now_ms - s->slot_since[j] > kNxpSwapMs)
+                continue;
             const int joys_now = (s->slot_style[j] & NXP_JOYS) && (s->slot_style[i] & NXP_STYLE_HANDHELD);
             const int handheld_now = (s->slot_style[j] & NXP_STYLE_HANDHELD) && (s->slot_style[i] & NXP_JOYS);
             if (!joys_now && !handheld_now) continue;
             s->slot_dev[i] = s->slot_dev[j], s->slot_live[i] = 1, s->slot_style[i] = s->slot_style[j];
-            s->slot_since[i] = s->slot_since[j];
-            s->slot_dev[j] = -1, s->slot_live[j] = 0, s->slot_style[j] = 0;
+            s->slot_since[i] = s->slot_since[j], s->slot_new[i] = 0;
+            s->slot_dev[j] = -1, s->slot_live[j] = 0, s->slot_style[j] = 0, s->slot_new[j] = 0;
             snprintf(line, sizeof line, "[players] P%d: %s moves back to P%d (the same controller)", j + 1,
                      nxp_dev_name(s->slot_dev[i]), i + 1);
             nxp_say(log, user, line);
@@ -329,11 +361,15 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
         }
     }
     // 2. arrivals, handheld first (the console's own controls are player 1 at the start), then No1..No8, synth
+    // (after the applet: No1..No8 first, the system's new order, then handheld)
     static const int kOrder[NXP_DEVICES] = {NXP_HANDHELD, 0, 1, 2, 3, 4, 5, 6, 7, NXP_SYNTH};
+    static const int kOrderApplet[NXP_DEVICES] = {0, 1, 2, 3, 4, 5, 6, 7, NXP_HANDHELD, NXP_SYNTH};
+    const int* order = s->reordered ? kOrderApplet : kOrder;
+    s->reordered = 0;
     for (int k = 0; k < NXP_DEVICES; k++) {
-        d = kOrder[k];
+        d = order[k];
         if (!dev[d].style || nxp_slot_of(s, d) >= 0) continue;
-        i = nxp_choose(s, d, dev[d].style);
+        i = nxp_choose(s, d, dev[d].style, s->prev_style[d] != 0, now_ms);
         if (i < 0) {
             if (!s->prev_style[d]) {
                 snprintf(line, sizeof line, "[players] %s (%s) connected, but all %d players are taken", nxp_dev_name(d),
@@ -342,7 +378,9 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
             }
             continue;
         }
+        const int returning = s->slot_dev[i] == d || (s->slot_dev[i] >= 0 && nxp_swapped(s, i, dev[d].style));
         s->slot_dev[i] = d, s->slot_live[i] = 1, s->slot_style[i] = dev[d].style, s->slot_since[i] = now_ms;
+        s->slot_new[i] = !returning;
         snprintf(line, sizeof line, "[players] P%d: %s, %s", i + 1, nxp_dev_name(d), nxp_style_name(dev[d].style));
         nxp_say(log, user, line);
     }
@@ -357,10 +395,13 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
         s->slot_style[i] = dev[d].style;
     }
     // 4. the players
+    for (d = 0; d < NXP_DEVICES; d++)
+        if (!dev[d].buttons) s->swallow[d] = 0;
     for (i = 0; i < s->max_players; i++) {
         if (s->slot_live[i]) {
             nxp_normalize(&dev[s->slot_dev[i]], s->rotate_single, &s->players[i]);
             s->players[i].device = s->slot_dev[i];
+            if (s->swallow[s->slot_dev[i]]) s->players[i].buttons = 0;
         } else {
             memset(&s->players[i], 0, sizeof s->players[i]);
             s->players[i].device = -1;
@@ -376,8 +417,9 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
             const NxpDevice* x = &dev[d];
             const int applet = x->style && nxp_applet_held(x);
             if (!applet) s->applet_since[d] = 0, s->applet_fired[d] = 0;
-            else if (!s->applet_since[d]) s->applet_since[d] = now_ms ? now_ms : 1;
-            if (applet && !s->applet_fired[d] && now_ms - s->applet_since[d] >= kNxpAppletMs && act.kind == NXP_ACT_NONE) {
+            else if (!s->applet_since[d]) s->applet_since[d] = now_ms + 1;
+            if (applet && !s->applet_fired[d] && nxp_held_ms(s->applet_since[d], now_ms) >= kNxpAppletMs &&
+                act.kind == NXP_ACT_NONE) {
                 act.kind = NXP_ACT_APPLET, act.a = d;
                 s->applet_fired[d] = 1;
                 snprintf(line, sizeof line, "[players] %s: the controller applet (pair / re-order controllers)", nxp_dev_name(d));
@@ -386,8 +428,8 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
             if (d == NXP_HANDHELD) continue;  // split / merge: Joy-Cons held apart only
             const int held = x->style && nxp_split_held(x);
             if (!held) s->hold_since[d] = 0, s->hold_fired[d] = 0;
-            else if (!s->hold_since[d]) s->hold_since[d] = now_ms ? now_ms : 1;
-            const uint64_t held_ms = held ? now_ms - s->hold_since[d] : 0;
+            else if (!s->hold_since[d]) s->hold_since[d] = now_ms + 1;
+            const uint64_t held_ms = held ? nxp_held_ms(s->hold_since[d], now_ms) : 0;
             if (held && !s->hold_fired[d] && !quiet && held_ms >= kNxpSplitMs && (x->style & NXP_STYLE_JOYDUAL) &&
                 act.kind == NXP_ACT_NONE) {
                 s->hold_fired[d] = 1;
@@ -416,6 +458,7 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
     }
     if (act.kind == NXP_ACT_SPLIT || act.kind == NXP_ACT_MERGE) s->quiet_until = now_ms + kNxpQuietMs;
     if (act.kind == NXP_ACT_SPLIT || act.kind == NXP_ACT_APPLET) s->assign_touched = 1;
+    if (act.kind == NXP_ACT_SPLIT && act.a < NXP_PADS) s->split_ids |= 1u << act.a;
     for (d = 0; d < NXP_DEVICES; d++) s->prev_style[d] = dev[d].style;
     return act;
 }
@@ -441,7 +484,9 @@ int nxp_restore_plan(const Nxp* s, const NxpDevice dev[NXP_DEVICES], NxpOp* ops,
         }
     }
     for (int d = 0; d < NXP_PADS; d++)
-        if (!used[d] && nxp_single(dev[d].style)) n = nxp_add_op(ops, n, max_ops, NXP_OP_DUAL, d, -1);
+        if (!used[d] && nxp_single(dev[d].style)) used[d] = 1, n = nxp_add_op(ops, n, max_ops, NXP_OP_DUAL, d, -1);
+    for (int d = 0; d < NXP_PADS; d++)
+        if (!used[d] && (s->split_ids >> d & 1)) n = nxp_add_op(ops, n, max_ops, NXP_OP_DUAL, d, -1);
     return n;
 }
 
@@ -462,7 +507,9 @@ typedef struct {
     Nxp core;
     PadState pads[NXP_HANDHELD + 1];
     int started, synth;
-    volatile int stopped;  // nxp_host_stop ran: polls and actions do nothing more (it may run on another thread)
+    int stopped;  // nxp_host_stop began: polls and actions do nothing more (atomic: it may run on another thread)
+    int stop_done;  // its put-back is over (a second caller waits for it, bounded)
+    int acting;     // nxp_host_act is talking to HID / the applet (the stop waits for it, bounded)
     uint64_t synth_start_ms, start_ms;
     HidNpadJoyHoldType hold_saved;  // the hold type before ours (put back at the exit)
     int hold_saved_ok;
@@ -490,7 +537,7 @@ static inline void nxp_host_start(NxpHost* h, int max_players) {
     for (int i = 0; i < NXP_PADS; i++) padInitialize(&h->pads[i], (HidNpadIdType)i);
     padInitialize(&h->pads[NXP_HANDHELD], HidNpadIdType_Handheld);
     h->start_ms = nxp_now_ms();
-    h->stopped = 0;
+    h->stopped = h->stop_done = h->acting = 0;
     h->started = 1;
     if (!g_nxp_exit_host) {
         g_nxp_exit_host = h;
@@ -504,7 +551,7 @@ static inline HidNpadIdType nxp_npad_id(int d) { return d == NXP_HANDHELD ? HidN
 // input first (for the applet: nothing held, since it blocks this thread), then calls nxp_host_act.
 static inline NxpAction nxp_host_poll(NxpHost* h, NxpLog log, void* user) {
     NxpAction none = {NXP_ACT_NONE, -1, -1};
-    if (!h->started || h->stopped) return none;
+    if (!h->started || __atomic_load_n(&h->stopped, __ATOMIC_SEQ_CST)) return none;
     NxpDevice dev[NXP_DEVICES];
     memset(dev, 0, sizeof dev);
     for (int d = 0; d <= NXP_HANDHELD; d++) {
@@ -523,7 +570,13 @@ static inline NxpAction nxp_host_poll(NxpHost* h, NxpLog log, void* user) {
 
 // What a gesture asked (nxp_host_poll's answer). The applet blocks this thread until the player closes it.
 static inline void nxp_host_act(NxpHost* h, NxpAction act, NxpLog log, void* user) {
-    if (act.kind == NXP_ACT_NONE || h->stopped) return;
+    if (act.kind == NXP_ACT_NONE) return;
+    // (with the stop's exchange: either the stop sees this action under way and waits, or this sees the stop and skips)
+    __atomic_store_n(&h->acting, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&h->stopped, __ATOMIC_SEQ_CST)) {
+        __atomic_store_n(&h->acting, 0, __ATOMIC_SEQ_CST);
+        return;
+    }
     char line[96];
     Result rc = 0;
     if (act.kind == NXP_ACT_SPLIT) {
@@ -537,9 +590,14 @@ static inline void nxp_host_act(NxpHost* h, NxpAction act, NxpLog log, void* use
         HidLaControllerSupportResultInfo info;
         hidLaCreateControllerSupportArg(&arg);
         arg.hdr.player_count_max = (s8)h->core.max_players;
+        // (libnx: the applet shows only when "needed") one more than the players there now, so it asks for a controller
+        int live = 0;
+        for (int i = 0; i < h->core.max_players; i++) live += h->core.slot_live[i];
+        arg.hdr.player_count_min = (s8)(live < h->core.max_players ? live + 1 : h->core.max_players);
         rc = hidLaShowControllerSupport(&info, &arg);
         if (R_SUCCEEDED(rc)) nxp_reset_slots(&h->core);  // the system re-numbered the ids: players follow its order
     }
+    __atomic_store_n(&h->acting, 0, __ATOMIC_SEQ_CST);
     snprintf(line, sizeof line, "[players] action %d: rc 0x%x", act.kind, (unsigned)rc);
     if (log) log(user, line);
 }
@@ -547,8 +605,13 @@ static inline void nxp_host_act(NxpHost* h, NxpAction act, NxpLog log, void* use
 // The exit: the Joy-Cons' assignment and the hold type as the console had them (nxp_restore_plan). Once; safe from any
 // thread and after a crash (hid's own calls only, the styles read from shared memory, no PadState of the input thread).
 static inline void nxp_host_stop(NxpHost* h, NxpLog log, void* user) {
-    if (!h || !h->started || h->stopped) return;
-    h->stopped = 1;
+    if (!h || !h->started) return;
+    if (__atomic_exchange_n(&h->stopped, 1, __ATOMIC_SEQ_CST)) {  // another thread puts back: wait for it (2 s at most)
+        for (int i = 0; i < 200 && !__atomic_load_n(&h->stop_done, __ATOMIC_SEQ_CST); i++) svcSleepThread(10000000ll);
+        return;
+    }
+    // a split / merge under way lands first (2 s at most: the applet may hold the input thread much longer)
+    for (int i = 0; i < 200 && __atomic_load_n(&h->acting, __ATOMIC_SEQ_CST); i++) svcSleepThread(10000000ll);
     NxpDevice dev[NXP_DEVICES];
     memset(dev, 0, sizeof dev);
     for (int d = 0; d < NXP_PADS; d++) dev[d].style = hidGetNpadStyleSet((HidNpadIdType)d);
@@ -566,6 +629,7 @@ static inline void nxp_host_stop(NxpHost* h, NxpLog log, void* user) {
     snprintf(line, sizeof line, "[players] exit: %d assignment change(s) put back (%d failed), hold type %s (rc 0x%x)", n,
              failed, h->hold_saved_ok ? "put back" : "unknown, left", (unsigned)hold_rc);
     if (log) log(user, line);
+    __atomic_store_n(&h->stop_done, 1, __ATOMIC_SEQ_CST);
 }
 
 #ifdef __cplusplus

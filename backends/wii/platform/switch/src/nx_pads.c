@@ -94,8 +94,9 @@ static void motion_start(void) {
 // The newest sample of the controller in use, into the player's remote. 0 when there is none.
 static int motion_sample(int player, int sideways);
 static int motion_poll(int player, int sideways) {
-  if (!motion_on || motion_scripted || !nxp_p1_motion) return 0;  // A route's own motion lines win (input.c's accel/roll/gyro).  (nxinput-1230) nxp_p1_motion: P1 on No2+, no sensor read here.
-  if (motion_sample(player, sideways)) return motion_published = 1;
+  if (!motion_on || motion_scripted) return 0;  // A route's own motion lines win (input.c's accel/roll/gyro).
+  // (nxinput-1230) nxp_p1_motion: P1 on No2+, no sensor read here: flat and still below, not the last tilt (review 12-30).
+  if (nxp_p1_motion && motion_sample(player, sideways)) return motion_published = 1;
   if (motion_published) {  // Lost (controller changed, sensor gone): flat and still, not the last tilt.
     motion_published = 0;
     input_motion(player, (const float[3]){0, 0, 1}, 0);
@@ -106,11 +107,12 @@ static int motion_poll(int player, int sideways) {
 
 static int motion_sample(int player, int sideways) {
   HidSixAxisSensorHandle handle;
-  if (padIsHandheld(&pad)) {
+  // (nxinput-1230, review 12-30) NX_PLAYERS > 1: player 1's own controller, not whatever else sits on handheld / No1
+  if (nxp_players > 1 ? nxp.core.players[0].device == NXP_HANDHELD : padIsHandheld(&pad)) {
     if (!motion_handheld_started) return 0;
     handle = motion_handles[0];
   } else {
-    uint32_t style = padGetStyleSet(&pad) & ~(uint32_t)HidNpadStyleTag_NpadHandheld;
+    uint32_t style = (nxp_players > 1 ? nxp.core.players[0].style : padGetStyleSet(&pad)) & ~(uint32_t)HidNpadStyleTag_NpadHandheld;
     // A single Joy-Con's sensor axes are its own, not turned for the sideways grip: not mapped yet
     // (unchecked on hardware), so it reads flat rather than tilting the wrong way.
     if (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) return 0;
@@ -291,6 +293,15 @@ static void run_script(void) {
   if (script_pressed && now >= script_press_until) script_pressed = 0;
 }
 
+// (nxinput-1230) a player's buttons let go and sticks centred (leaving, the applet); the next press counts as one
+static void nxp_release(int player) {
+  static const float centre[2] = {0, 0};
+  input_pad_buttons(player, 0);
+  input_classic_sticks(player, centre, centre);
+  input_nunchuk_stick(player, 0, 0);
+  if (player > 0) nxp_last_buttons[player] = 0, nxp_last_stick[player] = 0;
+}
+
 // (nxinput-1230) players 2-4: join / leave with their controllers; buttons and sticks through the player's mapping
 // (pad_map.c), as player 1's; motion stays flat for them.
 static void other_players(void) {
@@ -298,7 +309,7 @@ static void other_players(void) {
     const NxpPlayer *p = &nxp.core.players[player];
     if (p->connected != nxp_joined[player]) {
       nxp_joined[player] = p->connected;
-      if (!p->connected) input_pad_buttons(player, 0);
+      if (!p->connected) nxp_release(player);
       input_connect(player, p->connected);
       nx_wii_log("controllers: player %d %s", player + 1, p->connected ? nxp_style_name(p->style) : "left");
     }
@@ -333,16 +344,21 @@ static void other_players(void) {
 void nx_pads_stop(void) {
   if (nxp_players > 1) nxp_host_stop(&nxp, nxp_log_line, 0);
 }
+// The same from a crash / abort / the last way out: no log (stdio's lock may be held by the thread that crashed).
+void nx_pads_stop_quiet(void) {
+  if (nxp_players > 1) nxp_host_stop(&nxp, 0, 0);
+}
 
 void pads_poll(void) {
   if (!started) return;
   run_script();
   padUpdate(&pad);
   const NxpPlayer *p1 = 0;
+  uint64_t others_held = 0;
   if (nxp_players > 1) {
     NxpAction act = nxp_host_poll(&nxp, nxp_log_line, 0);
     if (act.kind == NXP_ACT_APPLET) {  // it blocks this thread: nobody holds anything meanwhile
-      for (int i = 0; i < nxp_players; i++) input_pad_buttons(i, 0);
+      for (int i = 0; i < nxp_players; i++) nxp_release(i);
       nxp_host_act(&nxp, act, nxp_log_line, 0);
       return;
     }
@@ -350,15 +366,14 @@ void pads_poll(void) {
     other_players();
     p1 = &nxp.core.players[0];
     nxp_p1_motion = p1->device == NXP_HANDHELD || p1->device == 0;
+    // (review 12-30) the exit combos from every player's buttons: player 1 may be away, or a single Joy-Con
+    for (int i = 1; i < nxp_players; i++) others_held |= nxp.core.players[i].buttons;
     static int p1_was = 1;
     if (!p1->connected) {
-      if (p1_was) {  // let go of what player 1 held, sticks centred
-        static const float centre[2] = {0, 0};
-        input_pad_buttons(0, 0);
-        input_classic_sticks(0, centre, centre);
-        input_nunchuk_stick(0, 0, 0);
-      }
+      if (p1_was) nxp_release(0);  // let go of what player 1 held, sticks centred
       p1_was = 0;
+      uint32_t scripted = script_held | script_pressed;
+      (void)nx_remote_buttons(nx_exit_keys(others_held, (scripted & PAD_PLUS) != 0, (scripted & PAD_UP) != 0));
       return;
     }
     p1_was = 1;
@@ -381,7 +396,7 @@ void pads_poll(void) {
   uint64_t held = p1 ? p1->buttons : padGetButtons(&pad);
   uint32_t scripted = script_held | script_pressed;
   // The exit combos, from the real buttons and a rig route's Plus / Up.
-  uint64_t exit_keys = nx_remote_buttons(nx_exit_keys(held, (scripted & PAD_PLUS) != 0, (scripted & PAD_UP) != 0));
+  uint64_t exit_keys = nx_remote_buttons(nx_exit_keys(held | others_held, (scripted & PAD_PLUS) != 0, (scripted & PAD_UP) != 0));
   state.buttons = nx_pad_buttons(held) | script_held | script_pressed;
   // HOME and Capture belong to the system; the Wii's HOME button is Minus + Plus together.
   if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus)) state.buttons = (state.buttons & ~(PAD_PLUS | PAD_MINUS)) | PAD_HOME;

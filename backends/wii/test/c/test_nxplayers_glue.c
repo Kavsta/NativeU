@@ -193,7 +193,8 @@ static void test_applet(void) {
     nxfake.applet = applet_swaps;
     nxfake.calls = 0;
     nxp_host_act(&h, a, logger, 0);
-    check(!strcmp(nxfake_calls(), "hidLaShowControllerSupport(max 3)"), "applet: shown once, for our player count");
+    check(!strcmp(nxfake_calls(), "hidLaShowControllerSupport(min 3, max 3)"),
+          "applet: shown once, for our player count, asking for one more than the 2 there (libnx: shown only when needed)");
     check(h.core.slot_dev[0] == -1 && h.core.slot_dev[1] == -1 && h.core.assign_touched, "applet: slots forgotten");
     npad(0, NXP_STYLE_FULLKEY, 0);
     at_ms(4100);
@@ -232,8 +233,13 @@ static void test_stop(void) {
     nxfake.calls = 0;
     nxp_host_stop(&h, logger, 0);
     check(nxfake.calls == 0, "stop: once");
+    npad(5, NXP_STYLE_FULLKEY, NXP_L | NXP_R | NXP_MINUS);
     NxpAction a = nxp_host_poll(&h, logger, 0);
-    check(a.kind == NXP_ACT_NONE && nxfake.calls == 0, "poll after the stop: nothing");
+    at_ms(9000);
+    a = nxp_host_poll(&h, logger, 0);
+    int bound = 0;
+    for (int i = 0; i < 4; i++) bound |= h.core.players[i].device == 5;
+    check(a.kind == NXP_ACT_NONE && nxfake.calls == 0 && !bound, "poll after the stop: nothing read, nothing bound or asked");
     NxpAction s = {NXP_ACT_SPLIT, 0, -1};
     nxp_host_act(&h, s, logger, 0);
     check(nxfake.calls == 0, "act after the stop: nothing (no split after the put-back)");
@@ -291,12 +297,72 @@ static void test_stop(void) {
     g_nxp_exit_host = saved;
 }
 
+static NxpHost* g_other;
+static void other_thread_finishes_stop(void) { __atomic_store_n(&g_other->stop_done, 1, __ATOMIC_SEQ_CST); }
+static void other_thread_finishes_act(void) { __atomic_store_n(&g_other->acting, 0, __ATOMIC_SEQ_CST); }
+// review 12-30: two stops at once, a stop while an action is under way, the applet's minimum
+static void test_stop_races(void) {
+    NxpHost h;
+    memset(&h, 0, sizeof h);
+    fresh();
+    nxp_host_start(&h, 4);
+    // a second caller while the first puts back: it waits for the first to finish, makes no HID call itself
+    __atomic_store_n(&h.stopped, 1, __ATOMIC_SEQ_CST);  // the first caller is inside
+    g_other = &h;
+    nxfake.on_sleep = other_thread_finishes_stop;
+    nxfake.calls = 0;
+    nxp_host_stop(&h, logger, 0);
+    check(nxfake.calls == 0 && nxfake.sleeps == 1, "a second stop: waits for the first one's put-back, no HID call");
+    nxfake.on_sleep = 0;
+    nxfake.sleeps = 0;
+    h.stop_done = 0;
+    nxp_host_stop(&h, logger, 0);
+    check(nxfake.sleeps == 200 && nxfake.calls == 0, "a second stop: gives up after 2 s if the first never ends");
+    // a stop while a split is under way: it waits for the action, then puts back what the split did
+    memset(&h, 0, sizeof h);
+    fresh();
+    nxp_host_start(&h, 4);
+    h.core.assign_touched = 1;
+    __atomic_store_n(&h.acting, 1, __ATOMIC_SEQ_CST);
+    nxfake.on_sleep = other_thread_finishes_act;
+    npad(0, NXP_STYLE_JOYLEFT, 0), npad(1, NXP_STYLE_JOYRIGHT, 0);
+    nxfake.calls = 0;
+    nxp_host_stop(&h, logger, 0);
+    check(nxfake.sleeps == 1 && called("hidMergeSingleJoyAsDualJoy(0,1)") && h.stop_done, "stop: waits for the action, then the put-back");
+    nxfake.on_sleep = 0;
+    // an action asked after the stop began: skipped, acting left clear
+    nxfake.calls = 0;
+    NxpAction s = {NXP_ACT_SPLIT, 2, -1};
+    nxp_host_act(&h, s, logger, 0);
+    check(nxfake.calls == 0 && !h.acting, "an action after the stop: skipped");
+    // an action not stopped clears acting when done
+    memset(&h, 0, sizeof h);
+    fresh();
+    nxp_host_start(&h, 2);
+    nxp_host_act(&h, s, logger, 0);
+    check(!h.acting && called("SingleByDefault(2)"), "an action: acting clear after it");
+    // the applet with every player there asks for all of them (min = max)
+    npad(0, NXP_STYLE_FULLKEY, 0), npad(1, NXP_STYLE_FULLKEY, 0);
+    at_ms(3000);
+    nxp_host_poll(&h, logger, 0);
+    NxpAction ap = {NXP_ACT_APPLET, 0, -1};
+    nxp_host_act(&h, ap, logger, 0);
+    check(nxfake.applet_min == 2, "applet: every slot taken: min = max");
+    nxp_host_poll(&h, logger, 0);
+    memset(&h, 0, sizeof h);
+    fresh();
+    nxp_host_start(&h, 4);
+    nxp_host_act(&h, ap, logger, 0);
+    check(nxfake.applet_min == 1, "applet: nobody there: min 1");
+}
+
 int main(void) {
     test_start();
     test_poll();
     test_split_merge();
     test_applet();
     test_stop();
+    test_stop_races();
     g_nxp_exit_host = 0;  // the hosts above were on the stack: the real atexit must not touch them
     printf("nxplayers glue: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
