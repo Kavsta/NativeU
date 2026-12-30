@@ -10,6 +10,8 @@
 #include "gx.h"
 #include "gx_backend.h"
 
+_Static_assert(GX_METAL_FIRST_BLOCK + GX_CONSTANT_BLOCKS <= GX_METAL_BOUNDING_BOX, "constant blocks run into the bounding box's buffer");
+
 // As the Vulkan backend's: GLSL's clip space, with depth from 0, which Metal shares.
 const char gx_metal_prefix[] =
   "#version 450\n"
