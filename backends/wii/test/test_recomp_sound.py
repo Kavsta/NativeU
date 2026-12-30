@@ -16,7 +16,7 @@ RUNTIME = ROOT / "recomp/runtime"
 TOOLS = ROOT / "recomp/tools"
 FLAGS = ["-w", "-O1", "-fwrapv", "-fno-strict-aliasing", "-fsigned-char", "-ffp-contract=off",
          f"-I{RUNTIME}", f"-I{HERE}", "-lm"]
-PLAYER_SOURCES = ["dsp.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c", "dsp_record.c", "ax.c", "zelda.c"]
+PLAYER_SOURCES = ["dsp.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c", "dsp_record.c", "ax.c", "zelda.c", "gx_zones.c"]
 
 # dsp_record.h
 MAGIC, VERSION = 0x52535257, 2
@@ -241,7 +241,7 @@ class SoundRecordings(unittest.TestCase):
         """The same interrupts and mails at the same times, muted or not: only the output
         device is left out."""
         program = Path(self.folder.name) / "mute_timing"
-        sources = ["audio.c", "ax.c", "zelda.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c"]
+        sources = ["audio.c", "ax.c", "zelda.c", "dsp_lle.c", "dsp_lle_ops.c", "dsp_accelerator.c", "gx_zones.c"]
         subprocess.run(["clang", str(HERE / "c/test_mute_timing.c"), *(str(RUNTIME / name) for name in sources), *FLAGS,
                         "-o", str(program)], check=True, capture_output=True, text=True)
         runs = []

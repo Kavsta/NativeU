@@ -5,6 +5,7 @@ failure repeats. Instruction words are made up here. Nothing comes from a disc.
 
 Run this file directly to see every disagreement, not only whether there are any.
 """
+import platform
 import random
 import re
 import shutil
@@ -19,7 +20,8 @@ sys.path.insert(0, str(HERE.parent / "recomp/translate"))
 
 from decode import (EXTENDED_4, EXTENDED_4_QUANTIZED, EXTENDED_4_SHORT, EXTENDED_19, EXTENDED_31, EXTENDED_59, EXTENDED_63,
                     EXTENDED_63_SHORT, PRIMARY, name_of)
-from emit import emit, emit_function, function_name
+import emit as emit_module
+from emit import emit, emit_function, function_name, localize
 
 RUNTIME = HERE.parent / "recomp/runtime"
 # The same meaning as the game's own build. Only the optimization differs, to compile quickly.
@@ -404,6 +406,19 @@ def count_loop(a):
     a.blr()
 
 
+def cache_loop(a, count, cache_word):
+    """r3 walks a range by 32 with a cache instruction, as DCFlushRange does, `count` rounds."""
+    a.li(3, 0x100)
+    a.li(4, count)
+    a.move_to_special(9, 4)
+    a.label("loop")
+    a.word(cache_word)
+    a.addi(3, 3, 32)
+    a.conditional(16, 0, "loop")
+    a.addi(5, 3, 1)  # Reads the result, so falling out of the loop is checked too.
+    a.blr()
+
+
 def compare_loop(a):
     a.li(3, 0)
     a.label("loop")
@@ -504,6 +519,11 @@ def programs():
              ("nested_calls", nested_calls, True), ("recursion", recursion, True), ("tail_jump", tail_jump, False),
              ("fall_through", fall_into_next_function, False), ("sc", system_call_and_return, False),
              ("rfi", return_from_interrupt, False), ("bl_next", read_own_address, False)]
+    # dcbf r0,r3 and icbi r0,r3, for 1 and 5 rounds. Folded or not, the same result. (A count of
+    # zero, 2^32 rounds, is too slow to run here: test_recomp_translate checks its formula.)
+    for count in (1, 5):
+        for cache_word in (0x7c0018ac, 0x7c001fac):
+            made.append((f"cache_loop_{count}_{cache_word:x}", lambda a, c=count, w=cache_word: cache_loop(a, c, w), False))
     return made
 
 
@@ -528,9 +548,9 @@ def generate_programs():
         ordered = sorted(words)
         code += [f"void {function_name(a)}(void);" for a in sorted(all_starts)]
         for address, body in bodies.items():
-            code.append(emit_function(program, address, body, all_starts)[0])
+            code.append(localize(emit_function(program, address, body, all_starts)[0]))
         # The same first function again, with the others reachable only through dispatch.
-        alone = emit_function(program, start, bodies[start], {start})[0]
+        alone = localize(emit_function(program, start, bodies[start], {start})[0])
         code.append(alone.replace(function_name(start), f"alone_{index}"))
         code.append(f"static const uint32_t words_{index}[] = {{{', '.join(f'0x{words[a]:08x}u' for a in ordered)}}};")
         table = ", ".join(f"{{0x{a:x}u, {function_name(a)}}}" for a in sorted(all_starts))
@@ -540,7 +560,8 @@ def generate_programs():
 
 
 def generate_source(cases, with_programs=True, translate=emit):
-    parts = ['#include "differential.h"']
+    parts = ['#include "differential.h"'] + ([emit_module.SAVING_POLL.replace("title_counts[i]++; ", "")]
+                                               if emit_module.REGISTERS_AS_LOCALS else [])
     rows, missing = [], []
     for index, (name, word, base, index_register, flags) in enumerate(cases):
         text = translate(0x80001000, word, name)
@@ -562,14 +583,14 @@ def generate_source(cases, with_programs=True, translate=emit):
     return "\n".join(parts) + "\n", missing
 
 
-def run_differential(cases, folder, with_programs=True, translate=emit, states=STATES):
+def run_differential(cases, folder, with_programs=True, translate=emit, states=STATES, flags=()):
     """Returns (output of the C driver, names emit.py couldn't translate)."""
     source, missing = generate_source(cases, with_programs, translate)
     generated = Path(folder) / "cases.c"
     generated.write_text(source)
     program = Path(folder) / "differential"
     subprocess.run(["clang", str(generated), str(HERE / "c/differential.c"), str(RUNTIME / "interp.c"), str(RUNTIME / "quantized.c"),
-                    str(RUNTIME / "guest_memory.c"), str(RUNTIME / "memory_watch.c"), *FLAGS, "-lm", "-o", str(program)], check=True, capture_output=True, text=True)
+                    str(RUNTIME / "guest_memory.c"), str(RUNTIME / "memory_watch.c"), *FLAGS, *flags, "-lm", "-o", str(program)], check=True, capture_output=True, text=True)
     result = subprocess.run([str(program), str(states)], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise RuntimeError(f"the driver failed ({result.returncode}): {result.stdout[-2000:]}{result.stderr[-2000:]}")
@@ -599,6 +620,68 @@ class Differential(unittest.TestCase):
         self.assertGreater(summary["forms"], 1500)
         self.assertGreater(summary["programs"], 80)
         self.assertEqual(summary["bad_forms"] + summary["bad_programs"] + summary["bad_decoding"], 0)
+
+    def test_folded_cache_loops_agree_with_the_interpreter(self):
+        import emit as emit_module
+        emit_module.FOLD_CACHE_LOOPS = True
+        self.addCleanup(setattr, emit_module, "FOLD_CACHE_LOOPS", False)
+        output, _ = run_differential([], self.temporary.name, states=20)
+        summary = summary_of(output)
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_programs"], 0, output[-1500:])
+
+    def test_registers_as_locals_agree_with_the_interpreter(self):
+        """Every instruction, each as a function of its own with its registers in locals, and
+        the programs (calls, dispatch, tail jumps, recursion) the same way."""
+        emit_module.REGISTERS_AS_LOCALS = emit_module.FOLD_CACHE_LOOPS = True  # Folded loops write r += n * ctr.
+        self.addCleanup(setattr, emit_module, "REGISTERS_AS_LOCALS", False)
+        self.addCleanup(setattr, emit_module, "FOLD_CACHE_LOOPS", False)
+        localized = []
+
+        def translate(address, word, name):
+            text = emit(address, word, name)
+            if text is None:
+                return None
+            function = localize(f"void case(void) {{ POLL(); {text} }}")
+            localized.append("uint32_t r_" in function)
+            return function[function.index("{") + 1:function.rindex("}")]
+
+        output, missing = run_differential(generate_cases(), self.temporary.name, translate=translate, states=60)
+        self.assertEqual(missing, [])
+        summary = summary_of(output)
+        problems = [line for line in output.splitlines() if not line.startswith("SUMMARY")]
+        self.assertEqual(problems[:40], [], output[-1000:])
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_forms"] + summary["bad_programs"], 0)
+        self.assertGreater(sum(localized), 1000)  # Most instructions really ran from locals.
+
+    @unittest.skipUnless(platform.machine() in ("arm64", "aarch64"), "the flat window is arm64 only")
+    def test_the_whole_stack_agrees_with_the_interpreter(self):
+        """Flat memory window + registers as locals + folded cache loops: every instruction and
+        every program, against the interpreter on the checked window."""
+        for name in ("FLAT_MEMORY", "REGISTERS_AS_LOCALS", "FOLD_CACHE_LOOPS"):
+            setattr(emit_module, name, True)
+            self.addCleanup(setattr, emit_module, name, False)
+        flat = []
+
+        def translate(address, word, name):
+            text = emit(address, word, name)
+            if text is None:
+                return None
+            text = emit_module.flat_access(text, word, name, set())
+            flat.append(bool(re.search(r"\b(rd|wr)\d+u\(|_inline_u\(", text)))
+            function = localize(f"void case(void) {{ POLL(); {text} }}")
+            return function[function.index("{") + 1:function.rindex("}")]
+
+        output, missing = run_differential(generate_cases(), self.temporary.name, translate=translate, states=60,
+                                           flags=["-DDIFFERENTIAL_FLAT"])
+        self.assertEqual(missing, [])
+        summary = summary_of(output)
+        problems = [line for line in output.splitlines() if not line.startswith("SUMMARY")]
+        self.assertEqual(problems[:40], [], output[-1000:])
+        self.assertGreater(summary["programs"], 80)
+        self.assertEqual(summary["bad_forms"] + summary["bad_programs"], 0)
+        self.assertGreater(sum(flat), 300)  # Loads and stores really went through the flat window.
 
     def test_a_wrong_translation_is_caught(self):
         wrong = {"add": lambda text: text.replace("+", "-", 1), "lwz": lambda text: text.replace("rd32", "rd16"),

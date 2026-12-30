@@ -11,6 +11,7 @@
 
 #include "audio.h"
 #include "cpu.h"
+#include "dsp.h"
 #include "debug.h"
 #include "gaps.h"
 #include "hardware.h"
@@ -184,6 +185,7 @@ static void play_block(void) {
     if (!dma_left) {
       dma_address = dma_start;
       dma_left = dma_control & DMA_BLOCKS;
+      dsp_finish_work();  // A mix on the worker (WII_RECOMP_MIX_WORKER) is done before the game's next audio frame.
       audio_dma_interrupt();
     }
   }
@@ -197,6 +199,7 @@ void audio_update(uint64_t now) {
   if (!dma_clock_start) dma_clock_start = now;
   if (start_interrupt_at && now >= start_interrupt_at) {
     start_interrupt_at = 0;
+    dsp_finish_work();
     audio_dma_interrupt();
   }
   if ((dma_control & DMA_ENABLE) && !(hw_peek(AI_CONTROL, 4) & AI_DMA_32KHZ)) gap_hit("hw.control", 48000);  // Played as 32 kHz.

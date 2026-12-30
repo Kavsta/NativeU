@@ -10,7 +10,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 RUNTIME = HERE.parent / "recomp/runtime"
-FLAGS = ["-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", "-I/usr/local/include", "-lm"]
+FLAGS = ["-w", "-O1", "-fwrapv", f"-I{RUNTIME}", f"-I{HERE}", "-I/usr/local/include", "-I/opt/homebrew/include", "-lm"]
 
 
 @unittest.skipUnless(shutil.which("clang"), "needs clang")
@@ -65,7 +65,7 @@ class RareRequests(unittest.TestCase):
         self.build_and_run([HERE / "c/test_players.c", RUNTIME / "input.c"])
 
     def test_controller_settings(self):
-        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c")]
+        sources = [HERE / "c/test_controllers.c"] + [RUNTIME / name for name in ("controllers.c", "settings_file.c", "input.c", "pad_map.c")]
         result = self.build_and_run(sources, self.folder)
         self.assertIn("controllers: wrote", result.stderr)
 

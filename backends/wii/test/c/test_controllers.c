@@ -149,5 +149,28 @@ int main(int count, char **arguments) {
   int status;
   waitpid(child, &status, 0);
   CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+
+  // A title's preset under the file: the preset's settings, and the file's win.
+  {
+    char error[256];
+    const char *preset = "[player1]\nsideways = yes\nattachment = none\nbuttons = a:two, b:one, r:shake\n";
+    CHECK(controllers_load_layers(preset, "", error, sizeof error) == 0);
+    const PlayerSettings *one = controllers_player(0);
+    CHECK(one->sideways && one->attachment == ATTACHMENT_NONE);
+    CHECK(one->buttons.from == (PAD_A | PAD_B | PAD_R) && one->buttons.to[0] == BUTTON_TWO && one->buttons.shake == PAD_R);
+    CHECK(controllers_load_layers(preset, "[player1]\nsideways = no\nbuttons = none\n", error, sizeof error) == 0);
+    CHECK(!controllers_player(0)->sideways && controllers_player(0)->buttons.from == 0);
+    CHECK(controllers_player(0)->attachment == ATTACHMENT_NONE);  // Not in the file: the preset's.
+    CHECK(controllers_load_layers(0, "# all at their defaults\n", error, sizeof error) == 0);
+    CHECK(!controllers_player(0)->sideways && controllers_player(0)->attachment == ATTACHMENT_NUNCHUK);
+    // A preset's mistake: its line, negative; the file's: its line.
+    CHECK(controllers_load_layers("[player1]\n\nbuttons = a:nine\n", "", error, sizeof error) == -3 && strstr(error, "nine"));
+    CHECK(controllers_load_layers(preset, "[player1]\nbuttons = q:two\n", error, sizeof error) == 2);
+    CHECK(controllers_load_layers(0, "[player1]\nsource = keyboard\n[player2]\nsource = keyboard\n", error, sizeof error)
+          == CONTROLLERS_ACROSS_LINES);
+    // The file the console writes says how.
+    CHECK(strstr(controllers_default_text(), "# buttons = none") != 0);
+    CHECK(controllers_load_text(controllers_default_text(), error, sizeof error) == 0);
+  }
   return finish();
 }

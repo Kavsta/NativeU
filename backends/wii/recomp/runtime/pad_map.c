@@ -1,5 +1,6 @@
 // The mappings and the gyro pointer pad_map.h describes.
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "pad_map.h"
@@ -56,19 +57,101 @@ static const Pair sideways[] = {
   {PAD_LEFT, BUTTON_UP}, {PAD_UP, BUTTON_RIGHT}, {PAD_RIGHT, BUTTON_DOWN}, {PAD_DOWN, BUTTON_LEFT},
 };
 
-static const float STICK_AS_PAD = 0.5f;  // How far a stick goes to press a direction.
+static const float STICK_ON = 0.3f, STICK_OFF = 0.22f;  // How far a stick goes to press a direction, and to let go.
+static const float SECTOR_MARGIN = 6;                     // Degrees past a held direction's edge before it turns.
 
-uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout) {
-  uint32_t buttons = pad->buttons;
-  if (layout == PAD_AS_SIDEWAYS) {  // One stick and few buttons: the stick works the D-pad too.
-    if (pad->left[0] < -STICK_AS_PAD) buttons |= PAD_LEFT;
-    if (pad->left[0] > STICK_AS_PAD) buttons |= PAD_RIGHT;
-    if (pad->left[1] > STICK_AS_PAD) buttons |= PAD_UP;
-    if (pad->left[1] < -STICK_AS_PAD) buttons |= PAD_DOWN;
-    return mapped(buttons, sideways, sizeof sideways / sizeof *sideways);
+static const uint32_t ways[8] = {
+  PAD_RIGHT, PAD_RIGHT | PAD_UP, PAD_UP, PAD_UP | PAD_LEFT, PAD_LEFT, PAD_LEFT | PAD_DOWN, PAD_DOWN, PAD_DOWN | PAD_RIGHT,
+};
+
+uint32_t pad_stick_dpad(float x, float y, uint32_t before) {
+  float size = sqrtf(x * x + y * y);
+  if (size < (before ? STICK_OFF : STICK_ON)) return 0;
+  float degrees = atan2f(y, x) * 57.29578f;
+  if (degrees < 0) degrees += 360;
+  int way = (int)floorf((degrees + 22.5f) / 45) % 8;
+  for (int held = 0; held < 8; held++) {
+    if (ways[held] != before || held == way) continue;
+    float off = fabsf(degrees - held * 45.0f);
+    if (off > 180) off = 360 - off;
+    if (off < 22.5f + SECTOR_MARGIN) return before;  // Still near the held way.
   }
-  if (layout == PAD_AS_CLASSIC) return mapped(buttons, classic, sizeof classic / sizeof *classic);
-  return mapped(buttons, remote, sizeof remote / sizeof *remote);
+  return ways[way];
+}
+
+static const struct { const char *name; uint32_t button; } wii_names[] = {
+  {"a", BUTTON_A}, {"b", BUTTON_B}, {"one", BUTTON_ONE}, {"two", BUTTON_TWO}, {"plus", BUTTON_PLUS},
+  {"minus", BUTTON_MINUS}, {"home", BUTTON_HOME}, {"up", BUTTON_UP}, {"down", BUTTON_DOWN}, {"left", BUTTON_LEFT},
+  {"right", BUTTON_RIGHT}, {"c", BUTTON_NUNCHUK_C}, {"z", BUTTON_NUNCHUK_Z},
+};
+
+static int bit_of(uint32_t button) {
+  for (int i = 0; i < PAD_BUTTON_COUNT; i++) {
+    if (button == 1u << i) return i;
+  }
+  return -1;
+}
+
+int pad_button_map_parse(const char *value, PadButtonMap *map, char *why, size_t why_bytes) {
+  memset(map, 0, sizeof *map);
+  if (!strcmp(value, "none")) return 1;
+  for (const char *at = value; *at;) {
+    while (*at == ' ' || *at == ',') at++;
+    if (!*at) break;
+    char item[48];
+    size_t length = strcspn(at, ",");
+    while (length && at[length - 1] == ' ') length--;
+    if (length >= sizeof item) length = sizeof item - 1;
+    memcpy(item, at, length);
+    item[length] = 0;
+    at += strcspn(at, ",");
+    char *colon = strchr(item, ':');
+    if (!colon) {
+      snprintf(why, why_bytes, "buttons are listed as controller:wii, such as a:two, not %s", item);
+      return 0;
+    }
+    *colon = 0;
+    const char *target = colon + 1;
+    int bit = bit_of(pad_button_named(item));
+    if (bit < 0) {
+      snprintf(why, why_bytes, "%s isn't a controller button", item);
+      return 0;
+    }
+    uint32_t wii = 0;
+    int shake = !strcmp(target, "shake");
+    for (size_t i = 0; !shake && i < sizeof wii_names / sizeof *wii_names; i++) {
+      if (!strcmp(target, wii_names[i].name)) wii = wii_names[i].button;
+    }
+    if (!shake && !wii) {
+      snprintf(why, why_bytes, "%s isn't a Wii button (a, b, one, two, plus, minus, home, a direction, c, z) or shake", target);
+      return 0;
+    }
+    map->from |= 1u << bit;
+    if (shake) map->shake |= 1u << bit;
+    else map->to[bit] |= wii;
+  }
+  return 1;
+}
+
+uint32_t pad_wii_buttons_mapped(const PadInput *pad, PadLayout layout, const PadButtonMap *map) {
+  uint32_t buttons = pad->buttons;
+  if (layout == PAD_AS_SIDEWAYS) buttons |= pad->stick;  // One stick and few buttons: the stick works the D-pad too.
+  uint32_t own = map ? buttons & map->from : 0, out = 0;
+  for (int i = 0; i < PAD_BUTTON_COUNT; i++) {
+    if (own & 1u << i) out |= map->to[i];
+  }
+  buttons &= ~own;
+  if (layout == PAD_AS_SIDEWAYS) return out | mapped(buttons, sideways, sizeof sideways / sizeof *sideways);
+  if (layout == PAD_AS_CLASSIC) return out | mapped(buttons, classic, sizeof classic / sizeof *classic);
+  return out | mapped(buttons, remote, sizeof remote / sizeof *remote);
+}
+
+uint32_t pad_wii_buttons(const PadInput *pad, PadLayout layout) { return pad_wii_buttons_mapped(pad, layout, 0); }
+
+uint32_t pad_shake_buttons(PadLayout layout, const PadButtonMap *map) {
+  if (layout == PAD_AS_CLASSIC) return 0;
+  uint32_t usual = layout == PAD_AS_REMOTE ? PAD_R : 0;
+  return map ? (usual & ~map->from) | map->shake : usual;
 }
 
 void pad_remote_axes(const float pad[3], int sideways_held, float remote[3]) {
@@ -80,6 +163,23 @@ void pad_remote_axes(const float pad[3], int sideways_held, float remote[3]) {
     remote[1] = -pad[2];
   }
   remote[2] = pad[1];
+}
+
+// The Switch's six-axis sensor (libnx HidSixAxisSensorState, nn::hid's axes: x right, y towards the
+// controller's top, z out of its face; acceleration in g read as gravity's pull, so flat and face up is
+// (0, 0, -1); turns in turns a second) into SDL's axes, g and degrees a second, as pads.c gets them: the
+// inverse of yuzu/Citron's SDL -> nn::hid conversion (input_common sdl_driver.cpp UpdateMotion).
+void pad_from_nx_sixaxis(const float nx_accel[3], const float nx_turns[3], float accel[3], float gyro[3]) {
+  accel[0] = -nx_accel[0], accel[1] = -nx_accel[2], accel[2] = nx_accel[1];
+  gyro[0] = nx_turns[0] * 360, gyro[1] = nx_turns[2] * 360, gyro[2] = -nx_turns[1] * 360;
+}
+
+// As pad_remote_axes, but held sideways the remote's front may be at the controller's left: a Wii Remote
+// held sideways the usual way, D-pad under the left thumb, 1 and 2 under the right. That is the remote of
+// pad_remote_axes turned half a turn about its face, so its x and y change sign.
+void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front_left, float remote[3]) {
+  pad_remote_axes(pad, sideways_held, remote);
+  if (sideways_held && front_left) remote[0] = -remote[0], remote[1] = -remote[1];
 }
 
 enum { STILL_SECONDS = 1 };

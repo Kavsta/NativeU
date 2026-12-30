@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "cpu.h"
 #include "dsp.h"
@@ -154,7 +155,26 @@ static uint32_t read_low(void) {
 static const DspProgram *program_for(uint32_t crc);
 static int hand_over(uint32_t crc, uint32_t address, uint32_t length, uint32_t dsp_address, uint32_t start);
 
+// The audio DMA's frame boundary (audio.c, before its interrupt): work running on another thread (ax.c's mix
+// worker) is finished and its answer sent, so the game's next audio frame (AX: the voice blocks' sync, the next
+// list) starts from a finished list, as the old path's. Nothing when the program has no such work.
+void dsp_finish_work(void) {
+  while (current.program && current.program->busy && current.program->busy()) {
+    current.program->collect();
+    if (current.program->busy()) {
+      struct timespec pause = {0, 20000};
+      nanosleep(&pause, 0);
+    }
+  }
+}
+
+// The program being left finishes any work running on another thread first (ax.c's mix worker).
+static void program_leave(void) {
+  if (current.program && current.program->stop) current.program->stop();
+}
+
 void dsp_set_program(uint32_t crc) {
+  program_leave();
   queue_count = 0;
   later_count = 0;
   current.crc = crc;
@@ -164,6 +184,7 @@ void dsp_set_program(uint32_t crc) {
 
 // Swapping keeps the program it leaves, once, so the game can come back to it (DSPHLE.cpp).
 static void swap_program(uint32_t crc) {
+  program_leave();
   queue_count = 0;
   later_count = 0;
   if (parked.program && parked.crc == crc) {
@@ -325,6 +346,7 @@ static int interpreter_ready(void) {
 static int hand_over(uint32_t crc, uint32_t address, uint32_t length, uint32_t dsp_address, uint32_t start) {
   const char *row = missing_row(program_for(crc));
   if (!row || !interpreter_ready()) return 0;
+  program_leave();
   fprintf(stderr, "audio: no C version of program %08x, so the interpreter runs it\n", crc);
   gap_note(row, crc);
   queue_count = 0;
@@ -414,6 +436,7 @@ int dsp_read(uint32_t address, int bytes, uint32_t *value) {
     return 1;
   }
   uint32_t mail = address < MAILBOX_FROM_DSP ? to_dsp : 0;
+  if (address >= MAILBOX_FROM_DSP && current.program && current.program->collect) current.program->collect();
   if (address == MAILBOX_FROM_DSP) {
     uint32_t high = read_high();
     *value = bytes == 4 ? high << 16 | read_low() : high;
@@ -473,6 +496,7 @@ void dsp_update(uint64_t now) {
     interpret(now, MOST_CYCLES_OWED);
     return;
   }
+  if (current.program && current.program->collect) current.program->collect();
   if (now < next_update) return;
   next_update = now + UPDATE_TICKS;
   if (current.program) current.program->update();
@@ -481,6 +505,11 @@ void dsp_update(uint64_t now) {
 uint64_t dsp_next_due(void) {
   if (interpreting && !dsp_lle_halted()) return time_base() + UPDATE_TICKS;  // It runs while the game sleeps.
   uint64_t due = later_count ? later[later_first].due : 0;
+  // A mix on its worker: back soon to send its answer (about a tenth of a millisecond).
+  if (current.program && current.program->busy && current.program->busy()) {
+    uint64_t soon = time_base() + UPDATE_TICKS / 10 + 1;
+    if (!due || soon < due) due = soon;
+  }
   for (uint32_t i = 0; i < TIMERS; i++) {
     if (timers[i] && (!due || timers[i] < due)) due = timers[i];
   }

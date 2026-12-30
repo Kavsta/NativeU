@@ -7,6 +7,7 @@
 #include "debug.h"
 #include "drive.h"
 #include "gaps.h"
+#include "gx_zones.h"
 #include "ios.h"
 #include "ios_vectors.h"
 
@@ -103,7 +104,28 @@ static int read_unencrypted(uint64_t offset, uint32_t bytes, uint32_t target) {
   return DRIVE_OK;
 }
 
+int (*dvd_later)(uint32_t command, uint32_t request);
+
+int dvd_read_result(int ok) { return ok ? DRIVE_OK : DRIVE_ERROR; }
+
+int dvd_is_read(uint32_t command, uint32_t request, uint64_t *offset, uint32_t *bytes, uint8_t **out) {
+  if (command != IOS_IOCTL || rd32(request + 12) != READ || !drive_has_disc()) return 0;
+  uint32_t input = rd32(request + 16) | 0x80000000u, target = rd32(request + 24) | 0x80000000u;
+  *offset = (uint64_t)rd32(input + 8) << 2, *bytes = rd32(input + 4);
+  if (!*bytes) return 0;
+  *out = host(target);
+  return *out && host(target + *bytes - 1) == *out + *bytes - 1;
+}
+
 int dvd_request(uint32_t command, uint32_t request) {
+  if (dvd_later) {
+    int result = dvd_later(command, request);
+    if (result != IOS_UNHANDLED) return result;
+  }
+  return dvd_answer(command, request);
+}
+
+int dvd_answer(uint32_t command, uint32_t request) {
   uint32_t code = rd32(request + 12);
   if (command == IOS_IOCTLV) return code == OPEN_PARTITION ? open_partition(request) : IOS_UNHANDLED;
   if (command != IOS_IOCTL) return IOS_UNHANDLED;
@@ -142,7 +164,9 @@ int dvd_request(uint32_t command, uint32_t request) {
   if (code == UNENCRYPTED_READ) return read_unencrypted((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
   if (code == READ) {
     uint64_t started = time_base();
+    int zone = gx_zone_enter(ZONE_GAME_DISC);
     int result = read_disc((uint64_t)rd32(input + 8) << 2, rd32(input + 4), output);
+    gx_zone_leave(zone);
     stage_add(STAGE_DISC, time_base() - started);
     return result;
   }

@@ -6,6 +6,26 @@
 
 #include "guest_memory.h"
 
+#ifdef WII_CPU_LAYOUT_YOSHI
+// (kirbyyoshicpu) The same fields, SWHD's hot ones first, as Yoshi's Cpu has them (ppc.h): the condition register
+// bits, preempt and pc near the start, so code with registers in locals reaches them with a short offset from c
+// (after spr[1024] they need c + 0x1000 in a register of their own). The whole program is built with or without it
+// (Switch: NX_WII_CPU_LAYOUT_YOSHI; Mac: WII_RECOMP_RUNTIME_FLAGS and WII_RECOMP_TITLE_FLAGS); title.c refuses a title
+// built the other way (wii_recomp_title_cpu_crb_at).
+typedef struct {
+  uint32_t r[32];
+  uint8_t crb[32];
+  volatile uint8_t preempt;
+  uint32_t pc, res_addr, res_val;
+  uint8_t cr[8];
+  uint32_t lr, ctr, ca, so, msr, fpscr;
+  double f[32];
+  double p[32];
+  uint32_t ov, xer_string;
+  uint32_t sr[16];
+  uint32_t spr[1024];
+} Cpu;
+#else
 typedef struct {
   uint32_t r[32];
   double f[32];   // Paired singles: first value.
@@ -15,7 +35,15 @@ typedef struct {
   uint32_t spr[1024];
   uint32_t ov, xer_string;  // XER's overflow bit, and its byte count and compare fields.
   uint32_t sr[16];          // Segment registers. Stored only, as nothing maps through them.
+  // For code from SwitchWakerHD's translator (translate/swhd_wii.py, swhd/swhd_ppc.h), after everything above so
+  // the rest keeps its place. Its condition register is one byte per bit, cr above is the same register while
+  // anything else runs (swhd/swhd_glue.h moves it at every crossing); pc is where an indirect call goes; preempt
+  // asks its code to check for interrupts at the next function entry or loop turn; res_* hold lwarx's reservation.
+  uint8_t crb[32];
+  volatile uint8_t preempt;
+  uint32_t pc, res_addr, res_val;
 } Cpu;
+#endif
 
 #ifdef _WIN32
 #define cpu (*(Cpu *)HOST_STATE_ADDRESS)
@@ -75,6 +103,44 @@ void locked_cache_transfer(void);
 // Writing WPAR resets the CPU's write-gather pipe, dropping bytes it hadn't sent, as
 // Dolphin's GPFifo does (gx_fifo.c). GXBeginDisplayList relies on it.
 void graphics_pipe_reset(void);
+// The linear pipe (gx_fifo.c): on while stores go straight to the commands ring. hardware.c settles it before
+// any other register access: 0 brings the FIFO's write registers up to date, 1 also leaves the linear mode
+// (the FIFO's memory complete, a part burst back in gx_pipe) before a register write can change the FIFO.
+extern int gx_linear_active;
+void gx_linear_settle(int leave);
+// The pipe's burst being filled (gx_fifo.c). With WII_RECOMP_PIPE_INLINE (the Switch build) a
+// store to the pipe that doesn't finish a burst is appended here inline, without hw_write;
+// gx_fifo.c turns that on (`on`) only for WII_RECOMP_PIPE_FAST=1, and the store that fills
+// the burst, or any while EFB pokes wait, still goes the whole way.
+// WII_RECOMP_PIPE_LINEAR=1 (the Switch: NX_WII_LINEAR_PIPE=1): while the FIFO is the live, linked one, a
+// store goes straight into the commands thread's ring at lin_at, up to lin_end (gx_fifo.c opens that window);
+// closed, both are 0 and the test fails. The FIFO's memory and write registers follow on the commands thread
+// and at the next register access (gx_fifo.c, linear pipe).
+typedef struct { uint8_t bytes[32]; uint32_t used; int on; uint8_t *lin_at, *lin_end; } GxPipe;
+extern GxPipe gx_pipe;
+#ifdef WII_RECOMP_PIPE_INLINE
+extern int gx_efb_pokes_waiting;
+static inline int pipe_append(uint32_t a, uint32_t v, int n) {
+  if (a - 0xcc008000u >= 0x1000u) return 0;
+  uint8_t *at = gx_pipe.lin_at;
+  if ((uintptr_t)gx_pipe.lin_end - (uintptr_t)at >= (uintptr_t)n) {  // The linear window: one test, one store.
+    if (n == 4) { uint32_t s = __builtin_bswap32(v); memcpy(at, &s, 4); }
+    else if (n == 2) { uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(at, &s, 2); }
+    else at[0] = (uint8_t)v;
+    gx_pipe.lin_at = at + n;
+    return 1;
+  }
+  if (!gx_pipe.on || gx_pipe.used + (uint32_t)n >= 32u || gx_efb_pokes_waiting) return 0;
+  at = gx_pipe.bytes + gx_pipe.used;
+  if (n == 4) { uint32_t s = __builtin_bswap32(v); memcpy(at, &s, 4); }
+  else if (n == 2) { uint16_t s = __builtin_bswap16((uint16_t)v); memcpy(at, &s, 2); }
+  else at[0] = (uint8_t)v;
+  gx_pipe.used += (uint32_t)n;
+  return 1;
+}
+#else
+static inline int pipe_append(uint32_t a, uint32_t v, int n) { (void)a; (void)v; (void)n; return 0; }
+#endif
 #define POLL() do { if (--interrupt_budget < 0) poll_interrupts(); } while (0)
 
 // Memory is one window at a fixed address (guest_memory.h). An access costs a mask, one
@@ -109,7 +175,10 @@ static inline uint8_t *host(uint32_t address) {
   }
 #define GUEST_STORE(bits, swap)                                 \
   static inline void wr##bits(uint32_t a, uint32_t v) {         \
-    if (__builtin_expect(is_hardware(a), 0)) { hw_write(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8); return; } \
+    if (__builtin_expect(is_hardware(a), 0)) {                 \
+      if (!pipe_append(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8)) hw_write(a, v & (uint32_t)(uint##bits##_t)~0u, bits / 8); \
+      return;                                                   \
+    }                                                           \
     uint##bits##_t s = swap((uint##bits##_t)v);                 \
     memcpy(flat(a), &s, bits / 8);                              \
   }                                                             \
@@ -149,6 +218,21 @@ static inline void wr64s(uint32_t a, uint64_t v) {
   uint64_t s = __builtin_bswap64(v);
   memcpy(flat(a), &s, 8);
 }
+
+// Flat accesses, for a title translated with emit.py --flat-memory (guest_memory.h): the
+// address as it is, no mask and no check, as the window maps every quarter and faults on
+// the hardware. Volatile, so each is one host load or store of its own size, which is what
+// the fault handler decodes. emit.py uses these where the base register can't be holding
+// a hardware address; elsewhere the checked ones above stay.
+static inline uint8_t *flat_unmasked(uint32_t address) { return GUEST_BASE + address; }
+#define GUEST_FLAT_ACCESS(bits, swap)                                                        \
+  static inline uint32_t rd##bits##u(uint32_t a) { return swap(*(volatile uint##bits##_t *)flat_unmasked(a)); } \
+  static inline void wr##bits##u(uint32_t a, uint32_t v) { *(volatile uint##bits##_t *)flat_unmasked(a) = swap((uint##bits##_t)v); }
+GUEST_FLAT_ACCESS(8, NO_SWAP)
+GUEST_FLAT_ACCESS(16, __builtin_bswap16)
+GUEST_FLAT_ACCESS(32, __builtin_bswap32)
+static inline uint64_t rd64u(uint32_t a) { return __builtin_bswap64(*(volatile uint64_t *)flat_unmasked(a)); }
+static inline void wr64u(uint32_t a, uint64_t v) { *(volatile uint64_t *)flat_unmasked(a) = __builtin_bswap64(v); }
 
 static inline float as_float(uint32_t v) { float f; memcpy(&f, &v, 4); return f; }
 static inline uint32_t float_bits(float f) { uint32_t v; memcpy(&v, &f, 4); return v; }
@@ -364,6 +448,19 @@ static inline void ps_load_inline(uint32_t address, int w, int gqr, int rd) {
   cpu.f[rd] = first;
 }
 
+// The same with flat accesses for plain floats (emit.py --flat-memory); scaled types are
+// rare and take the checked path.
+static inline void ps_load_inline_u(uint32_t address, int w, int gqr, int rd) {
+  uint32_t q = cpu.spr[912 + gqr];
+  if (__builtin_expect(((q >> 16) & 7) < 4, 1)) {
+    double first = single_to_double(rd32u(address));
+    cpu.p[rd] = w ? 1.0 : single_to_double(rd32u(address + 4));
+    cpu.f[rd] = first;
+    return;
+  }
+  ps_load_inline(address, w, gqr, rd);
+}
+
 static inline void ps_store_inline(uint32_t address, int w, int gqr, int rs) {
   uint32_t q = cpu.spr[912 + gqr];
   int type = q & 7;
@@ -375,4 +472,14 @@ static inline void ps_store_inline(uint32_t address, int w, int gqr, int rs) {
   double factor = ps_power_of_two(ps_scale((q >> 8) & 63));
   ps_store_one(address, type, factor, cpu.f[rs]);
   if (!w) ps_store_one(address + (uint32_t)ps_bytes(type), type, factor, cpu.p[rs]);
+}
+
+static inline void ps_store_inline_u(uint32_t address, int w, int gqr, int rs) {
+  uint32_t q = cpu.spr[912 + gqr];
+  if (__builtin_expect((q & 7) < 4, 1)) {
+    wr32u(address, double_to_single_flushed(cpu.f[rs]));
+    if (!w) wr32u(address + 4, double_to_single_flushed(cpu.p[rs]));
+    return;
+  }
+  ps_store_inline(address, w, gqr, rs);
 }

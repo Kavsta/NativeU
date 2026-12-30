@@ -1,0 +1,8 @@
+// Switch (forced on the runtime with -include): rename() replacing an existing file as POSIX and Windows do.
+// Horizon's FAT refuses a rename onto an existing name (EEXIST), so every save written as
+// "temporary, then rename over the old one" (files.c, profile.c, fs.c) failed after the first.
+#pragma once
+#include <stdio.h>
+
+int nx_wii_rename(const char *from, const char *to);
+#define rename(from, to) nx_wii_rename(from, to)

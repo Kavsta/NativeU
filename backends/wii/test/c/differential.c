@@ -373,6 +373,9 @@ static int check_decoding(void) {
 
 int main(int count, char **arguments) {
   int states = count > 1 ? atoi(arguments[1]) : 200, bad_cases = 0, bad_states = 0;
+#ifdef DIFFERENTIAL_FLAT
+  guest_flat = 1;  // Translated with --flat-memory (test_recomp_differential.py).
+#endif
   guest_memory_init();
   windows[0] = mem1 + MEM1_WINDOW;
   windows[1] = mem2 + MEM2_WINDOW;

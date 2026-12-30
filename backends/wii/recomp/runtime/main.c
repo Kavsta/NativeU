@@ -13,6 +13,9 @@
 #include <sys/prctl.h>
 #endif
 
+#ifdef WII_RECOMP_SPLIT_CHECK
+#include "split_check.h"
+#endif
 #include "audio.h"
 #include "dsp.h"
 #include "console.h"
@@ -20,6 +23,7 @@
 #include "input.h"
 #include "pads.h"
 #include "cpu.h"
+#include "cpu_log.h"
 #include "debug.h"
 #include "dispatch.h"
 #include "drive.h"
@@ -35,7 +39,13 @@
 Cpu cpu;
 #endif
 
+#ifdef __SWITCH__
+#include "../../platform/switch/src/nx_census.h"  // The game thread's line, and the sampler's (NX_WII_PROF_S).
+// Horizon commits a thread's stack when it starts. TODO(switch): size from the deepest run measured.
+#define STACK_BYTES (16u * 1024u * 1024u)
+#else
 #define STACK_BYTES (1024u * 1024u * 1024u)
+#endif
 
 // PC builds are compiled for x86-64-v3 (build_file.py): AVX2, FMA and BMI, which Intel's
 // Haswell, AMD's Zen and later have. On an older processor the first such instruction would
@@ -103,7 +113,14 @@ static void *run(void *unused) {
   prctl(PR_SET_TIMERSLACK, 1000);
 #endif
   stage_sample_thread(0);
+  cpu_log_thread(CPU_LOG_GAME);
+#ifdef __SWITCH__
+  nx_census_thread("game");
+#endif
   fill_code_slots();
+#ifdef WII_RECOMP_SPLIT_CHECK
+  split_check_arm();  // Dev-only measurement (split_check.c).
+#endif
   uint32_t entry = load_program(&boot);
   set_up_low_memory(&boot);
   fprintf(stderr, "running from %08x\n", entry);
@@ -197,7 +214,7 @@ int main(int count, char **arguments) {
   // window server's waits don't hold the game's frames back on. See gx_vulkan_window.c.
   setenv("MVK_CONFIG_SPECIALIZED_QUEUE_FAMILIES", "1", 0);
   if (count < 2 || (!strcmp(arguments[1], "--console") && count < 3)) {
-    fprintf(stderr, "usage: wii-recomp <disc image, or folder holding main.dol, boot.bin and fst.bin> [Wii storage folder, wii/nand by default]\n"
+    fprintf(stderr, "usage: wii-recomp <disc image, disc pack (.cpak), or folder holding main.dol, boot.bin and fst.bin> [Wii storage folder, wii/nand by default]\n"
                     "       wii-recomp --console <console folder> [--boot-disc | --title <high>-<low>]\n");
     return 1;
   }
@@ -216,6 +233,9 @@ int main(int count, char **arguments) {
     if (is_folder(arguments[1])) {  // An extracted disc or a system title, with its native code built beside the console.
       load_title_beside(arguments[0]);
       boot_from_folder(arguments[1], &boot);
+    } else if (drive_is_pack()) {  // A packed extracted disc: its native code is beside the console too.
+      load_title_beside(arguments[0]);
+      boot_from_disc(&boot);
     } else {
       load_title_from_disc();
       boot_from_disc(&boot);
