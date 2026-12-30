@@ -169,9 +169,11 @@ void smooth_start(void) {
     fprintf(stderr, "smooth: refused: %s\n", text ? why : "this title was translated without entry hooks (--entry-hooks)");
     return;
   }
-  int mode = mode_word ? atoi(mode_word) : 0;
+  // "0", "1" or "2" only; anything else is refused (-1), not read as 0.
+  int mode = !mode_word ? 0 : (mode_word[0] >= '0' && mode_word[0] <= '2' && !mode_word[1]) ? mode_word[0] - '0' : -1;
   const char *most = word("SMOOTH_MAX_SKIP");
-  if (!smooth_init(&smooth, mode, most ? atoi(most) : 1, 1.0 / 60.0)) {
+  int most_n = !most ? 1 : (most[0] >= '1' && most[0] <= '9' && !most[1]) ? most[0] - '0' : -1;
+  if (!smooth_init(&smooth, mode, most_n, 1.0 / 60.0)) {
     fprintf(stderr, "smooth: SMOOTH=%s SMOOTH_MAX_SKIP=%s refused: modes 1 or 2, 1 to %d in a row\n", mode_word ? mode_word : "",
             most ? most : "", SMOOTH_MAX_SKIP);
     mode = 0;
@@ -188,9 +190,15 @@ void smooth_start(void) {
             when == SMOOTH_BOOST_EITHER ? "by load only" : "off");
     when = when == SMOOTH_BOOST_EITHER ? SMOOTH_BOOST_LOAD : SMOOTH_BOOST_OFF;
   }
-  if (when == SMOOTH_BOOST_LOAD && (!profile.draw_pass || !skip_at)) {
-    fprintf(stderr, "smooth: CPU_BOOST by load needs the profile's `skip ADDR draw_pass` (the step's cost is measured there): off\n");
+  if (when != SMOOTH_BOOST_OFF && (!profile.draw_pass || !skip_at)) {
+    // By stage too: the boost is looked at again at every step (its hold ends there), not only when a stage starts.
+    fprintf(stderr, "smooth: CPU_BOOST needs the profile's `skip ADDR draw_pass` (the boost is judged at each step there): off\n");
     when = SMOOTH_BOOST_OFF;
+  }
+  if ((when == SMOOTH_BOOST_LOAD || when == SMOOTH_BOOST_EITHER) && work_now() < 0) {
+    fprintf(stderr, "smooth: CPU_BOOST by load refused: this system doesn't tell a thread's processor time%s\n",
+            when == SMOOTH_BOOST_EITHER ? " (by stage only)" : "");
+    when = when == SMOOTH_BOOST_EITHER ? SMOOTH_BOOST_STAGE : SMOOTH_BOOST_OFF;
   }
   smooth_boost_init(&boost, when, profile.boost_lo, profile.boost_hi);
   const char *log_word = word("SMOOTH_LOG");

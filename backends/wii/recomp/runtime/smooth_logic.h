@@ -76,6 +76,7 @@ typedef struct {
   int on, have_since;
   double since, over_since, under_since;
   int over, under;
+  int by_load;  // the load asked since it went on (then it stays on between the two marks)
   uint64_t changes;
 } SmoothBoost;
 // "stage" / "boss", "load", "either" / "both" -> SMOOTH_BOOST_*; anything else SMOOTH_BOOST_OFF.

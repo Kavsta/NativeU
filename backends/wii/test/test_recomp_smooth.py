@@ -101,6 +101,10 @@ class SmoothLogic(unittest.TestCase):
         follow = clocks[clocks.index("static void cpu_boost_follow"):clocks.index("static void put_back_now")]
         self.assertIn("if (asked == cpu_boost_set || boost.on) return;", follow)
         self.assertIn("uint32_t to = asked ? CPU_BOOST_HZ : cpu_base_want ? cpu_base_want : processor.saved;", follow)
+        # (review) a set that failed is not taken as done, and the put-back knows of a boost that was ever set
+        self.assertLess(follow.index("if (R_FAILED(rc)) {"), follow.index("cpu_boost_set = asked;"))
+        self.assertIn("if ((!each[i]->want && !(each[i] == &processor && cpu_boost_ever)) || !each[i]->saved) continue;", clocks)
+        self.assertIn("each[i]->saved >= CPU_BOOST_HZ", clocks)
         self.assertIn('nx_wii_log("clocks: CPU boost %s at picture %u', follow)  # every change is logged
         # a held clock at or above the boost: no boost
         self.assertIn("if (cpu_boost && cpu_mhz * 1000000u >= CPU_BOOST_HZ) {", clocks)
@@ -123,9 +127,12 @@ class SkipLines(unittest.TestCase):
                                  "boost_stages 301 307"])
         self.assertEqual(entryhooks.read_profile("skip 80002000 draw_pass 0x1f\n")[1], ["skip 80002000 draw_pass 0x1f"])
         self.assertEqual(entryhooks.read_profile("skip 80002000 draw_pass\n")[0], [])
+        for good in ("0", "9", "4294967295", "0xFFFFFFFF", "0X1f"):  # every R3 the translator lets by, the runtime reads
+            entryhooks.read_profile("skip 80002000 draw_pass %s\n" % good, [])
         for bad in ("skip 8000200 x\n", "skip 80002002 x\n", "skip 80002000\n", "skip 80002000 a b\n", "skip 80002000 a 1 2\n",
                     "skip 80002000 a\nskip 80002000 b\n", "hook 80002000 a\nskip 80002000 b\n", "skip 80002000 a\nhook 80002000 b\n",
-                    "hook 80001000 a\nskip 80002000 a\n", "skip 80002000 a 0xzz\n"):
+                    "hook 80001000 a\nskip 80002000 a\n", "skip 80002000 a 0xzz\n", "skip 80002000 a 09\n",
+                    "skip 80002000 a 0x100000000\n", "skip 80002000 a 4294967296\n", "skip 80002000 a 00\n"):
             with self.assertRaises(SystemExit, msg=bad):
                 entryhooks.read_profile(bad, [])
 

@@ -342,6 +342,7 @@ static int test_profile(void) {
   CHECK(smooth_profile_parse("boost_stages 5 5\n", &p, why, sizeof why) && p.boost_lo == 5 && p.boost_hi == 5);
   CHECK(smooth_profile_parse("config 0 0 4 4\n", &p, why, sizeof why) && p.has_config && p.cfg_number == 0);
   CHECK(smooth_profile_parse("config 0 252 4 256\n", &p, why, sizeof why) && p.cfg_number == 252);
+  CHECK(smooth_profile_parse("skip 80001000 draw_pass 0xffffffff\n", &p, why, sizeof why) && p.skip_result == 0xffffffffu);
   CHECK(smooth_profile_parse("hook zz9 other\nhook 8005857C start_config\nhook 80058428 enter_code\n", &p, why, sizeof why));
   CHECK(p.start_config == 0x8005857C);
   CHECK(smooth_profile_parse("config 0x10 0x14 0x18\nother 1 2 3 4\n", &p, why, sizeof why) && !p.has_config);
@@ -353,7 +354,9 @@ static int test_profile(void) {
                        "config 0x10 0x14 0x18 0x104\n", "config 0x10 x 0x18 0x20\n", "config 0x10 0x14 0x18 x\n", "boost_stages 301\n",
                        "boost_stages 307 301\n", "boost_stages 0 3\n", "boost_stages a b\n", "boost_stages 1 100000\n",
                        "boost_stages 1 2 3\n", "skip -80001000 draw_pass\n", "boost_stages 3 x\n", "config 0x10 -4 0x18 0x20\n",
-                       "config 0 0x20 0 0x20\n", "config 0 0x12 0 0x20\n", "config 0 0x1d 0 0x20\n"};
+                       "config 0 0x20 0 0x20\n", "config 0 0x12 0 0x20\n", "config 0 0x1d 0 0x20\n",
+                       "skip 80001000 draw_pass 0x100000000\n", "skip 80001000 draw_pass 09\n", "config 0 0xfffffffffffffffc 0 0x20\n",
+                       "config 0 256 0 256\n"};
   for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
     why[0] = 0;
     if (smooth_profile_parse(bad[i], &p, why, sizeof why) || !why[0]) {
@@ -398,6 +401,7 @@ static int test_boost(void) {
   CHECK(smooth_boost_step(&b, 103 + SMOOTH_BOOST_HOLD_S - 0.01, 101, 0, P));
   CHECK(!smooth_boost_step(&b, 103 + SMOOTH_BOOST_HOLD_S, 101, 0, P) && b.changes == 2);
   CHECK(!smooth_boost_step(&b, 200, 101, 1.0, P) && b.changes == 2);  // by stage only: load doesn't ask
+  CHECK(!smooth_boost_step(&b, 210, 101, 1.0, P) && b.changes == 2 && !b.over && !b.by_load);
   CHECK(smooth_boost_step(&b, 300, 304, 0, P) && b.changes == 3);
   CHECK(!smooth_boost_step(&b, 400, 3, 0, P) && b.changes == 4);       // long after: off at once
   smooth_boost_init(&b, SMOOTH_BOOST_STAGE, 301, 307);
@@ -446,6 +450,18 @@ static int test_boost(void) {
   CHECK(!smooth_boost_step(&b, 111, 101, P * 0.6, P) && b.changes == 2);
   CHECK(smooth_boost_step(&b, 120, 0, P * 1.1, P) == 0);
   CHECK(smooth_boost_step(&b, 122, 0, P * 1.1, P) == 1 && b.changes == 3);  // and by load alone
+  // (review) a boost only a stage asked for ends after the boss though the load sits between the marks ...
+  smooth_boost_init(&b, SMOOTH_BOOST_EITHER, 301, 307);
+  CHECK(smooth_boost_step(&b, 0, 301, P * 0.8, P));
+  CHECK(smooth_boost_step(&b, 10, 101, P * 0.8, P));
+  CHECK(!smooth_boost_step(&b, SMOOTH_BOOST_HOLD_S, 101, P * 0.8, P) && b.changes == 2);
+  CHECK(!smooth_boost_step(&b, 3600, 101, P * 0.8, P) && b.changes == 2);
+  // ... one the load asked for stays there, and its mark is forgotten when it goes off.
+  smooth_boost_init(&b, SMOOTH_BOOST_EITHER, 301, 307);
+  CHECK(!smooth_boost_step(&b, 0, 101, P * 1.2, P) && smooth_boost_step(&b, 2, 101, P * 1.2, P) && b.by_load);
+  CHECK(smooth_boost_step(&b, 100, 101, P * 0.8, P) && smooth_boost_step(&b, 3600, 101, P * 0.8, P));
+  CHECK(smooth_boost_step(&b, 3601, 101, P * 0.5, P) && !smooth_boost_step(&b, 3611, 101, P * 0.5, P) && !b.by_load);
+  CHECK(smooth_boost_step(&b, 3700, 303, P * 0.8, P) && !smooth_boost_step(&b, 3800, 101, P * 0.8, P));
   return 0;
 }
 
