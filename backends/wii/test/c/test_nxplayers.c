@@ -240,19 +240,31 @@ static void test_gestures(void) {
     check(a.kind == NXP_ACT_NONE, "split: not before 0.5 s");
     a = poll_at(&s, 1600);
     check(a.kind == NXP_ACT_SPLIT && a.a == 0, "split after 0.5 s of SL + SR");
-    a = poll_at(&s, 2600);
-    check(a.kind == NXP_ACT_NONE, "split: once a hold");
-    dev[0].buttons = NXP_RIGHT_SL;  // let go, then the right one's
-    poll_at(&s, 2700);
-    dev[0].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
-    poll_at(&s, 2800);
     a = poll_at(&s, 3300);
+    check(a.kind == NXP_ACT_NONE, "split: once a hold, also after the quiet");
+    dev[0].buttons = 0;
+    poll_at(&s, 3350);
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 3400);
+    a = poll_at(&s, 3950);
+    check(a.kind == NXP_ACT_SPLIT, "a new hold after the quiet splits again");
+    dev[0].buttons = 0;
+    poll_at(&s, 4000);
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 4100);
+    a = poll_at(&s, 4700);
+    check(a.kind == NXP_ACT_NONE, "no split within 1.5 s of the last");
+    dev[0].buttons = NXP_RIGHT_SL;  // let go, then the right one's
+    poll_at(&s, 5600);
+    dev[0].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 5700);
+    a = poll_at(&s, 6300);
     check(a.kind == NXP_ACT_SPLIT, "split from the right Joy-Con's SL + SR");
     dev[0].buttons = 0;
-    poll_at(&s, 3900);
+    poll_at(&s, 7900);
     dev[0].buttons = NXP_LEFT_SL | NXP_RIGHT_SR;  // one of each: not the gesture
-    poll_at(&s, 4000);
-    a = poll_at(&s, 5000);
+    poll_at(&s, 8000);
+    a = poll_at(&s, 9000);
     check(a.kind == NXP_ACT_NONE, "SL of one + SR of the other: nothing");
     // full controllers never split
     clear();
@@ -270,6 +282,10 @@ static void test_gestures(void) {
     poll_at(&s, 1);
     a = poll_at(&s, 900);
     check(a.kind == NXP_ACT_NONE, "1 player: no split");
+    dev[0].style = NXP_STYLE_FULLKEY, dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 2500);
+    check(a.kind == NXP_ACT_NONE, "1 player: no applet");
     // merge: a left and a right single, both SL + SR
     clear();
     nxp_init(&s, 4, 1);
@@ -282,7 +298,17 @@ static void test_gestures(void) {
     dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
     poll_at(&s, 800);
     a = poll_at(&s, 1400);
-    check(a.kind == NXP_ACT_MERGE && a.a == 0 && a.b == 1, "merge: left + right after 0.5 s");
+    check(a.kind == NXP_ACT_NONE, "merge: not after 0.6 s (two shoulders held in a game)");
+    a = poll_at(&s, 1600);
+    check(a.kind == NXP_ACT_NONE, "merge: not while only one has held 1.5 s");
+    a = poll_at(&s, 2400);
+    check(a.kind == NXP_ACT_MERGE && a.a == 0 && a.b == 1, "merge: left + right after 1.5 s");
+    // quiet after a merge: the pair that comes back with SL + SR still held does not split at once
+    dev[1].style = 0, dev[1].buttons = 0;
+    dev[0].style = NXP_STYLE_JOYDUAL, dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 2450);
+    a = poll_at(&s, 3200);
+    check(a.kind == NXP_ACT_NONE, "no split within the quiet after a merge");
     // applet: L + R + Minus 1 s on a full controller
     clear();
     nxp_init(&s, 4, 1);
@@ -311,6 +337,119 @@ static void test_gestures(void) {
     poll_at(&s, 100);
     a = poll_at(&s, 1200);
     check(a.kind == NXP_ACT_APPLET && a.a == 0, "single Joy-Con applet chord");
+    // applet from the attached Joy-Cons (handheld)
+    clear();
+    nxp_init(&s, 4, 1);
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[NXP_HANDHELD].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 100);
+    a = poll_at(&s, 1200);
+    check(a.kind == NXP_ACT_APPLET && a.a == NXP_HANDHELD, "handheld applet chord");
+    // no split when every slot is taken
+    clear();
+    nxp_init(&s, 2, 1);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    dev[1].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 10);
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 20);
+    a = poll_at(&s, 700);
+    check(a.kind == NXP_ACT_NONE && logged("no split"), "no split without a free slot");
+    // reset after the applet: slots rebuilt in the system's new order
+    nxp_reset_slots(&s);
+    check(s.slot_dev[0] == -1 && !s.players[0].connected, "reset clears the slots");
+    dev[0].buttons = 0;
+    dev[1].style = NXP_STYLE_FULLKEY, dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 800);
+    check(s.players[0].device == 0 && s.players[1].device == 1, "after a reset: No1 P1, No2 P2");
+}
+
+// review 12-30: P1 is never left empty; the same id with another kind of controller; the detach race
+static void test_p1_kept(void) {
+    Nxp s;
+    nxp_init(&s, 2, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1);
+    dev[NXP_HANDHELD].style = 0;  // docked, Joy-Cons stay on the console; a Pro Controller picked up
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 2);
+    check(s.players[0].device == 0 && s.players[0].connected, "docked + Pro: the Pro is P1 (not the never-used P2)");
+    // P1 handheld, P2 a Pro on No1; the Pro powers off, then the Joy-Cons come off onto No1
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 1);
+    dev[0].style = 0;
+    poll_at(&s, 2);
+    dev[NXP_HANDHELD].style = 0;
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 3);
+    check(s.players[0].device == 0 && s.players[0].connected, "Joy-Cons on the Pro's old id stay P1");
+    check(!s.players[1].connected, "P2 waits for its Pro");
+    // the race: the pair shows on No1 one poll before handheld goes
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1100);
+    check(s.players[1].device == 0, "race: the pair first shows as P2");
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 1200);
+    check(s.players[0].device == 0 && s.players[0].connected && !s.players[1].connected, "race: the pair moves back to P1");
+    check(logged("moves back to P1"), "race: logged");
+    // a real second controller arriving just before handheld goes is NOT moved (not a Joy-Con style)
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 1100);
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 1200);
+    check(s.players[1].device == 0 && s.players[1].connected, "race: a Pro stays P2");
+    // an old pair (bound long ago) is not moved when handheld goes
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1000);
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 5000);
+    check(s.players[1].device == 0, "an old pair is not moved");
+    // detach continuity off slot 1: P1 a Pro, P2 handheld; the Pro leaves, then P2 takes the Joy-Cons off
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 1);
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 2);
+    check(s.players[1].device == NXP_HANDHELD, "handheld P2");
+    dev[0].style = 0;
+    poll_at(&s, 3);
+    dev[NXP_HANDHELD].style = 0;
+    dev[1].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 5000);
+    check(s.players[1].device == 1 && s.players[1].connected && !s.players[0].connected, "P2's Joy-Cons stay P2");
+    // and put back: handheld is P2 again (P1 still free)
+    dev[1].style = 0;
+    poll_at(&s, 6000);
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 9000);
+    check(s.players[1].device == NXP_HANDHELD && !s.players[0].connected, "P2's Joy-Cons put back stay P2");
+    // the same id with another kind of controller: not its old slot
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 1);
+    dev[0].style = 0;
+    poll_at(&s, 2);
+    dev[0].style = NXP_STYLE_JOYRIGHT;  // someone else's single Joy-Con lands on No1
+    poll_at(&s, 3);
+    check(s.players[2].device == 0 && !s.players[1].connected, "another kind on the same id: a new slot, P2 waits");
 }
 
 static void test_synth(void) {
@@ -346,6 +485,7 @@ int main(void) {
     test_slots();
     test_reattach();
     test_gestures();
+    test_p1_kept();
     test_synth();
     printf("nxplayers: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

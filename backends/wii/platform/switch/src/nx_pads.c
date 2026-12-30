@@ -36,6 +36,9 @@ _Static_assert(NXP_STYLE_JOYRIGHT == HidNpadStyleTag_NpadJoyRight && NXP_STYLE_H
 static NxpHost nxp;
 static int nxp_players = 1;
 static int nxp_joined[NXP_MAX_PLAYERS];
+static Attachment nxp_saved_attachment[NXP_MAX_PLAYERS];
+static int nxp_single_now[NXP_MAX_PLAYERS];
+static int nxp_p1_motion = 1;  // player 1's controller is the handheld or No1 one (the sensors motion_sample reads)
 static uint32_t nxp_last_stick[NXP_MAX_PLAYERS], nxp_last_buttons[NXP_MAX_PLAYERS];
 static void nxp_log_line(void *user, const char *line) {
   (void)user;
@@ -91,7 +94,7 @@ static void motion_start(void) {
 // The newest sample of the controller in use, into the player's remote. 0 when there is none.
 static int motion_sample(int player, int sideways);
 static int motion_poll(int player, int sideways) {
-  if (!motion_on || motion_scripted) return 0;  // A route's own motion lines win (input.c's accel/roll/gyro).
+  if (!motion_on || motion_scripted || !nxp_p1_motion) return 0;  // A route's own motion lines win (input.c's accel/roll/gyro).  (nxinput-1230) nxp_p1_motion: P1 on No2+, no sensor read here.
   if (motion_sample(player, sideways)) return motion_published = 1;
   if (motion_published) {  // Lost (controller changed, sensor gone): flat and still, not the last tilt.
     motion_published = 0;
@@ -300,6 +303,12 @@ static void other_players(void) {
       nx_wii_log("controllers: player %d %s", player + 1, p->connected ? nxp_style_name(p->style) : "left");
     }
     if (!p->connected) continue;
+    // a single Joy-Con is a bare remote held sideways: nothing plugged in while it is (the player's own setting back after)
+    if (p->single != nxp_single_now[player]) {
+      if (p->single) nxp_saved_attachment[player] = input_attachment(player), input_attach(player, ATTACHMENT_NONE);
+      else input_attach(player, nxp_saved_attachment[player]);
+      nxp_single_now[player] = p->single;
+    }
     const PlayerSettings *settings = controllers_player(player);
     int sideways = p->single || settings->sideways;
     PadLayout layout = pad_layout(input_attachment(player), sideways);
@@ -325,10 +334,33 @@ void pads_poll(void) {
   padUpdate(&pad);
   const NxpPlayer *p1 = 0;
   if (nxp_players > 1) {
-    nxp_host_poll(&nxp, nxp_log_line, 0);
+    NxpAction act = nxp_host_poll(&nxp, nxp_log_line, 0);
+    if (act.kind == NXP_ACT_APPLET) {  // it blocks this thread: nobody holds anything meanwhile
+      for (int i = 0; i < nxp_players; i++) input_pad_buttons(i, 0);
+      nxp_host_act(&nxp, act, nxp_log_line, 0);
+      return;
+    }
+    nxp_host_act(&nxp, act, nxp_log_line, 0);
     other_players();
     p1 = &nxp.core.players[0];
-    if (!p1->connected) return;
+    nxp_p1_motion = p1->device == NXP_HANDHELD || p1->device == 0;
+    static int p1_was = 1;
+    if (!p1->connected) {
+      if (p1_was) {  // let go of what player 1 held, sticks centred
+        static const float centre[2] = {0, 0};
+        input_pad_buttons(0, 0);
+        input_classic_sticks(0, centre, centre);
+        input_nunchuk_stick(0, 0, 0);
+      }
+      p1_was = 0;
+      return;
+    }
+    p1_was = 1;
+    if (p1->single != nxp_single_now[0]) {
+      if (p1->single) nxp_saved_attachment[0] = input_attachment(0), input_attach(0, ATTACHMENT_NONE);
+      else input_attach(0, nxp_saved_attachment[0]);
+      nxp_single_now[0] = p1->single;
+    }
   } else if (!padIsConnected(&pad)) {
     return;
   }
