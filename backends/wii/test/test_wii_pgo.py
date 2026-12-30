@@ -54,10 +54,22 @@ class PgoProfileTest(unittest.TestCase):
 
     def test_two_files_of_one_name(self):
         (self.build / "build.ninja").write_text(RULES + RULES.splitlines()[0].replace("dir/gen", "dir/other") + "\n")
+        for name in ("swhd_code_0001.c", "swhd_code_0002.c"):
+            (self.profile / (name + ".gcda")).write_text(name)
+        r = self.run_tool()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("share one file", r.stderr)
+        self.assertIn("wii_title_nx: counts for 1 of 3 files", r.stdout)
+        names = sorted(p.name for p in (self.build / "pgo").iterdir())
+        self.assertEqual(len(names), 1)  # only swhd_code_0002: neither of the two swhd_code_0001 objects
+        self.assertTrue(names[0].endswith("#gen#swhd_code_0002.c.gcda"), names)
+
+    def test_only_the_shared_name_alone(self):
+        (self.build / "build.ninja").write_text(RULES + RULES.splitlines()[0].replace("dir/gen", "dir/other") + "\n")
         (self.profile / "swhd_code_0001.c.gcda").write_text("x")
         r = self.run_tool()
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("share one file", r.stderr)
+        self.assertNotEqual(r.returncode, 0)  # the shared file was the game's only counts
+        self.assertIn("no counts for the game's code", r.stderr)
 
     @unittest.skipUnless(GCC.exists(), "needs devkitA64 (DEVKITPRO)")
     def test_name_is_where_gcc_looks(self):

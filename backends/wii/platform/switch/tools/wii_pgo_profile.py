@@ -27,17 +27,22 @@ def place(build, profile):
     folder.mkdir(exist_ok=True)
     for old in folder.glob("*.gcda"):
         old.unlink()
-    counts, used = {}, {}
-    for path, target, name in objects(build):
+    counts, users = {}, {}
+    rules = objects(build)
+    for path, target, name in rules:
+        users.setdefault(name, []).append(path)
+    for name, paths in sorted(users.items()):
+        # The instrumented program names a file of counts after its source alone: two objects of one name wrote into the same
+        # file, so its counts are of neither for sure. Neither gets them (GCC builds both without a profile).
+        if len(paths) > 1 and (profile / (name + ".gcda")).exists():
+            print("wii_pgo_profile.py: %s share one file of counts (%s.gcda): left without" % (" and ".join(paths), name), file=sys.stderr)
+    for path, target, name in rules:
         source = profile / (name + ".gcda")
         have, total = counts.get(target, (0, 0))
-        found = source.exists()
+        found = source.exists() and len(users[name]) == 1
         counts[target] = have + found, total + 1
         if not found:
             continue
-        if name in used:
-            sys.exit("wii_pgo_profile.py: %s and %s share one file of counts" % (used[name], path))
-        used[name] = path
         (folder / (str(build / path).replace("/", "#") + ".gcda")).symlink_to(source)
     return counts
 
