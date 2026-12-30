@@ -916,7 +916,7 @@ void test_yoshi_fast_profile() {
     }
     // macdirect: yoshi-direct = yoshi-fast + the two direct words; yoshi-fast itself does not carry them.
     const auto direct = title_profile_vars("yoshi-direct", path.c_str());
-    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 2, "yoshi-direct parses");
+    test::require(direct.found && direct.error.empty() && direct.vars.size() == fast.vars.size() + 3, "yoshi-direct parses (+ UNIFORM_DIRECT, MTL_DRAW_DIRECT, PCORE)");
     for (const auto& [k, v] : fast.vars)
         test::require(has(direct.vars, k.c_str(), v.c_str()), "yoshi-direct keeps every yoshi-fast row: " + k);
     test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
