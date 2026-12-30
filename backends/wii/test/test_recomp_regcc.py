@@ -205,9 +205,29 @@ def maybe_writes(a):
     a.blr()
 
 
+def cond_and_loop(a):
+    # a conditional call (beql) of a fast leaf, then the same leaf called in a loop of 1-4 rounds
+    a.enter()
+    set_args(a)
+    a.conditional(12, 2, "g", 1)               # beql g (cr0.eq from the state)
+    a.word(28 << 26 | 10 << 21 | 10 << 16 | 3)  # andi. r10, r10, 3
+    a.addi(10, 10, 1)
+    a.label("top")
+    a.word(word_d(36, 10, 1, 8))               # stw r10, 8(r1)
+    a.branch("g", 1)
+    a.word(word_d(32, 10, 1, 8))               # lwz r10, 8(r1)
+    a.addi(10, 10, -1)
+    a.word(11 << 26 | 0 << 23 | 10 << 16 | 0)  # cmpwi r10, 0
+    a.conditional(12, 1, "top")                # bgt top
+    a.leave()
+    a.mark_end = a.at
+    a.label("g")
+    sum_callee(a)
+
+
 REGCC_PROGRAMS = [("args7", args7), ("args7_indirect", args7_indirect), ("r4_untouched", r4_untouched),
                   ("tail_chain", tail_chain), ("split_loop", split_loop), ("passthrough", passthrough), ("deep", deep),
-                  ("pass2", pass2), ("maybe_writes", maybe_writes)]
+                  ("pass2", pass2), ("maybe_writes", maybe_writes), ("cond_and_loop", cond_and_loop)]
 _BASE_PROGRAMS = base.programs
 
 
@@ -326,11 +346,19 @@ class RegccTest(unittest.TestCase):
     def setUpClass(cls):
         cls.off = Translated(OFF)
         cls.on = Translated(ON)
+        # with the hot layout and inline copies of every small leaf (a struct-form caller of a fast leaf among them:
+        # passthrough's g), GQR0's two bodies, and several workers, as a title is translated
+        cls.lists = tempfile.TemporaryDirectory()
+        hot = Path(cls.lists.name) / "hot.txt"
+        hot.write_text("".join("%08X\n" % a for a in cls.on.starts))
+        cls.hot = Translated({**ON, "WII_SWHD_HOT_LIST": str(hot), "WII_SWHD_GQR_STATIC": "1", "WWHD_RECOMP_JOBS": "4"})
 
     @classmethod
     def tearDownClass(cls):
         cls.off.close()
         cls.on.close()
+        cls.hot.close()
+        cls.lists.cleanup()
 
     def ok(self, r, what=""):
         self.assertEqual(r.returncode, 0, what + r.stdout[-4000:] + r.stderr[-2000:])
@@ -391,6 +419,12 @@ class RegccTest(unittest.TestCase):
         for extra in (("-DWII_SWHD_WB_SAVED",), ("-DWII_SWHD_WB_SAVED", "-DWII_SWHD_MEM_INLINE"), ("-DWII_SWHD_SAFE_EABI",)):
             with self.subTest(extra=extra):
                 self.ok(against_emit(self.on, extra), str(extra))
+
+    def test_hot_list_and_gqr(self):
+        self.assertEqual(self.hot.run.returncode, 0, self.hot.log)
+        leaves = (self.hot.generated / "swhd_inline_leaves.h").read_text()
+        self.assertIn("PpcRet si_", leaves)  # fast leaves inlined in their fast form
+        self.ok(against_emit(self.hot, ("-DWII_SWHD_WB_SAVED", "-DWII_SWHD_MEM_INLINE")), "hot")
 
     def test_same_results_as_off_under_polls(self):
         r = against_off(self.on, self.off)

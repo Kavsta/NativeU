@@ -55,6 +55,8 @@ if REGCC:
     if os.environ.get("WII_SWHD_BISECT_BUILD") == "1":
         sys.exit("swhd_wii.py: WII_REGCC=1 and WII_SWHD_BISECT_BUILD=1: one or the other (the fast bodies have no bisect check)")
     os.environ["SWHD_REGCC"] = "1"
+else:
+    os.environ.pop("SWHD_REGCC", None)  # (only through WII_REGCC: the GQR split and the BISECT check know of it)
 
 
 def option(name, default=None):
@@ -64,6 +66,8 @@ def option(name, default=None):
 SWHD = option("--swhd", os.environ.get("SWHD_RECOMP", ""))
 if not SWHD or not Path(SWHD, "recomp.py").exists():
     sys.exit("swhd_wii.py: --swhd <swhd-base>/tools/recomp (or SWHD_RECOMP) is needed")
+if REGCC and not Path(SWHD, "regcc.py").exists():
+    sys.exit("swhd_wii.py: WII_REGCC=1 needs a translator with regcc.py (swhd-base base/kirby-regcc): %s has none" % SWHD)
 sys.path.insert(0, SWHD)
 import analyze  # noqa: E402
 import fork_passes  # noqa: E402

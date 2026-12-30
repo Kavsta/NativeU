@@ -535,7 +535,7 @@ def transform(text, model, counts):
     return "".join(out)
 
 
-_LISTED = re.compile(r"^(?:s_|si_|fi_|f_|e_)?([0-9A-Fa-f]{8})(?:_orig)?$")
+_LISTED = re.compile(r"^(?:s_|si_|fi_|f_|e_)?([0-9A-Fa-f]{8})(?:_orig|_rc)?$")
 
 
 def load_list(path):
