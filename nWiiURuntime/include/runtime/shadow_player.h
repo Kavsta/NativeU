@@ -27,7 +27,11 @@
 //     delay=30         frames a missing shadow waits before it is (re)spawned
 //     partner=9A0      optional: player + partner = the 8-byte partner handle
 //                      the game gives each of its two players (a copy of the
-//                      other's first 8 bytes); the shadow gets player 1's
+//                      other's first 8 bytes); the shadow gets player 1's,
+//                      written in after_spawn already: with a 2-player count
+//                      the game's player update calls through the partner
+//                      without a null check (02881050), so a body without
+//                      one faults on its first update
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -210,15 +214,7 @@ public:
                     ++device_fixes_;
                 }
                 // the partner handle points at player 1 (revive / carry target)
-                if (spec_.partner != 0 && f.bodies.first != 0) {
-                    for (uint32_t w = 0; w < 8; w += 4) {
-                        const uint32_t want = memory.read32(f.bodies.first + w, 0);
-                        if (memory.read32(f.bodies.shadow + spec_.partner + w, 0) != want) {
-                            memory.write32(f.bodies.shadow + spec_.partner + w, want, 0);
-                            if (w == 0) ++partner_sets_;
-                        }
-                    }
-                }
+                set_partner(memory, f.bodies.shadow, f.bodies.first);
             } catch (const GuestFault&) {
             }
             return f;
@@ -244,6 +240,7 @@ public:
         wait_ = 0;
         pending_ = true;
         spawn_device_ = f.device;
+        spawn_partner_ = f.bodies.first;
         f.spawn = true;
         f.stage = stage;
         return f;
@@ -256,6 +253,7 @@ public:
         if (player == 0) return false;
         try {
             memory.write32(player + spec_.device, spawn_device_, 0);
+            set_partner(memory, player, spawn_partner_);  // before the body's first update
             const uint32_t n = memory.read32(stage + spec_.count, 0);
             if (n > 0) memory.write32(stage + spec_.count, n - 1, 0);  // the game counts its own players only
         } catch (const GuestFault&) {
@@ -274,11 +272,23 @@ public:
     static constexpr int kMaxNodes = 64;
 
 private:
+    void set_partner(GuestMemory& memory, uint32_t body, uint32_t partner) {
+        if (spec_.partner == 0 || partner == 0) return;
+        for (uint32_t w = 0; w < 8; w += 4) {
+            const uint32_t want = memory.read32(partner + w, 0);
+            if (memory.read32(body + spec_.partner + w, 0) != want) {
+                memory.write32(body + spec_.partner + w, want, 0);
+                if (w == 0) ++partner_sets_;
+            }
+        }
+    }
+
     Spec spec_;
     uint32_t remembered_ = 0;
     uint32_t wait_ = 0;
     bool pending_ = false;
     uint32_t spawn_device_ = 0;
+    uint32_t spawn_partner_ = 0;
     uint64_t spawns_ = 0;
     uint64_t device_fixes_ = 0;
     uint64_t partner_sets_ = 0;

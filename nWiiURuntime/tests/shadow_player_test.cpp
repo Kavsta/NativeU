@@ -210,6 +210,23 @@ void test_after_spawn_count_floor() {
     r.mem.write32(0x10001000 + 0xF4, 0, 0);
     test::require(s.after_spawn(r.mem, 0x10001000, body) && r.count() == 0, "count never wraps below 0");
 }
+void test_partner_at_spawn() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0, 0xAAAA0001, 0);
+    r.mem.write32(p1 + 4, 0xBBBB0002, 0);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.bodies.first == p1, "spawn");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body), "after_spawn");
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0001 && r.mem.read32(body + 0x9A4, 0) == 0xBBBB0002,
+                  "the partner handle is set before the body's first update");
+}
+
 void test_pick_device() {
     sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
     test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
@@ -252,6 +269,7 @@ void test_partner() {
     test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0003 && s.partner_sets() == 2, "follows player 1");
     sh::Shadow none(sh::parse_spec(kSpec));
     r.mem.write32(body + 0x9A0, 0, 0);
+    r.mem.write32(body + 0x9A4, 0, 0);
     none.on_frame(r.mem, kBoth);
     test::require(r.mem.read32(body + 0x9A0, 0) == 0 && none.partner_sets() == 0, "no partner key: untouched");
 }
@@ -270,6 +288,7 @@ int main() {
     test_after_spawn_count_floor();
     test_partner();
     test_pick_device();
+    test_partner_at_spawn();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
