@@ -32,6 +32,20 @@
 //                      the game's player update calls through the partner
 //                      without a null check (02881050), so a body without
 //                      one faults on its first update
+//     join=0211BB4C    optional: the game's own drop-in join(stage, controller
+//                      id, 0, 0, 0) instead of the bare spawn. It spawns AND
+//                      places the body (area, activation, a bubble next to
+//                      player 1); the bare spawn leaves a body that never
+//                      enters the level (yoshi3p run c6). The join looks the
+//                      joiner up by number and only spawns when that number
+//                      is free, so for the call the source's number is hidden
+//                      (0xFFFF), the live count is one lower (the game pairs
+//                      player 1 with the source again), and afterwards the
+//                      number, the count, the partner handles of player 1 and
+//                      the source and `slot_bytes` bytes at stage + `slot`
+//                      (the join slot the call rewrites) are put back.
+//     slot=10C         with join: stage + slot = the source's join slot
+//     slot_bytes=14    with join: its size (at most 64)
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -59,6 +73,7 @@ namespace nwii::runtime::shadow {
 struct Spec {
     uint32_t stage = 0, count = 0, objmgr = 0, list = 0, number = 0, device = 0, spawn = 0;
     uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0;
+    uint32_t join = 0, slot = 0, slot_bytes = 0;
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -96,6 +111,8 @@ inline Spec parse_spec(std::string_view text) {
             {"channel", &Spec::channel, 0, 16},
             {"delay", &Spec::delay, 0, 10},   {"expect", &Spec::expect, 0, 16},
             {"expect_at", &Spec::expect_at, 0, 16}, {"partner", &Spec::partner, 0, 16},
+            {"join", &Spec::join, 0, 16},     {"slot", &Spec::slot, 0, 16},
+            {"slot_bytes", &Spec::slot_bytes, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -110,6 +127,9 @@ inline Spec parse_spec(std::string_view text) {
     if (seen != 127)
         throw std::runtime_error("shadow spec: needs stage, count, objmgr, list, number, device and spawn");
     if (s.channel > 3) throw std::runtime_error("shadow spec: channel must be 0..3");
+    if (s.slot_bytes > 64 || (s.slot_bytes % 4) != 0)
+        throw std::runtime_error("shadow spec: slot_bytes must be a multiple of 4, at most 64");
+    if (s.join != 0 && s.slot_bytes == 0) throw std::runtime_error("shadow spec: join needs slot and slot_bytes");
     return s;
 }
 
@@ -192,7 +212,8 @@ public:
     }
 
     struct Frame {
-        bool spawn = false;      // call SpawnPlayer(stage, source) now
+        bool spawn = false;      // call SpawnPlayer(stage, source) now, or with
+                                 // spec.join: prepare_join, join(stage, device, 0, 0, 0), finish_join
         uint32_t stage = 0;      // its first argument
         uint32_t device = 0;     // the shadow's controller id (0 = none connected)
         Bodies bodies;
@@ -264,6 +285,69 @@ public:
         return true;
     }
 
+    // spec.join: before the call. false = the guest state is unreadable (no call).
+    bool prepare_join(GuestMemory& memory, uint32_t stage, const Bodies& b) {
+        try {
+            saved_ = Saved{};
+            saved_.stage = stage;
+            saved_.source = b.source;
+            saved_.first = b.first;
+            saved_.count = memory.read32(stage + spec_.count, 0);
+            saved_.number = memory.read32(b.source + spec_.number, 0);
+            for (uint32_t i = 0; i < spec_.slot_bytes / 4; ++i)
+                saved_.slot[i] = memory.read32(stage + spec_.slot + 4 * i, 0);
+            if (spec_.partner != 0) {
+                for (uint32_t w = 0; w < 2; ++w) {
+                    if (b.first != 0) saved_.first_partner[w] = memory.read32(b.first + spec_.partner + 4 * w, 0);
+                    saved_.source_partner[w] = memory.read32(b.source + spec_.partner + 4 * w, 0);
+                }
+            }
+            if (saved_.count == 0) return false;
+            memory.write32(b.source + spec_.number, kHidden, 0);
+            memory.write32(stage + spec_.count, saved_.count - 1, 0);
+        } catch (const GuestFault&) {
+            pending_ = false;
+            return false;
+        }
+        saved_.armed = true;
+        return true;
+    }
+
+    // spec.join: after the call. Puts everything back and adopts the new
+    // body (the second body with the source number). Returns it (0 = none).
+    uint32_t finish_join(GuestMemory& memory) {
+        pending_ = false;
+        if (!saved_.armed) return 0;
+        saved_.armed = false;
+        uint32_t body = 0;
+        try {
+            memory.write32(saved_.source + spec_.number, saved_.number, 0);
+            memory.write32(saved_.stage + spec_.count, saved_.count, 0);
+            for (uint32_t i = 0; i < spec_.slot_bytes / 4; ++i)
+                memory.write32(saved_.stage + spec_.slot + 4 * i, saved_.slot[i], 0);
+            if (spec_.partner != 0) {
+                for (uint32_t w = 0; w < 2; ++w) {
+                    if (saved_.first != 0)
+                        memory.write32(saved_.first + spec_.partner + 4 * w, saved_.first_partner[w], 0);
+                    memory.write32(saved_.source + spec_.partner + 4 * w, saved_.source_partner[w], 0);
+                }
+            }
+            remembered_ = 0;
+            const Bodies b = scan(memory);
+            if (b.shadow == 0 || b.source != saved_.source) return 0;
+            body = b.shadow;
+            memory.write32(body + spec_.device, spawn_device_, 0);
+            set_partner(memory, body, spawn_partner_);
+        } catch (const GuestFault&) {
+            return 0;
+        }
+        remembered_ = body;
+        ++spawns_;
+        return body;
+    }
+
+    static constexpr uint32_t kHidden = 0xFFFF;  // the source's number during a join call
+
     uint64_t spawns() const { return spawns_; }
     uint64_t device_fixes() const { return device_fixes_; }
     uint64_t partner_sets() const { return partner_sets_; }
@@ -283,7 +367,15 @@ private:
         }
     }
 
+    struct Saved {
+        bool armed = false;
+        uint32_t stage = 0, source = 0, first = 0, count = 0, number = 0;
+        uint32_t slot[16] = {};
+        uint32_t first_partner[2] = {}, source_partner[2] = {};
+    };
+
     Spec spec_;
+    Saved saved_;
     uint32_t remembered_ = 0;
     uint32_t wait_ = 0;
     bool pending_ = false;

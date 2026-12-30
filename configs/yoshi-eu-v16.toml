@@ -304,10 +304,12 @@ NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
 # (runtime/shadow_player.h). Inert unless NWIIU_SHADOW_PLAYERS=1 (play_yoshi NWIIU_YOSHI_PLAYERS=3, which also needs
 # NWIIU_PLAYERS >= 3): a second body with P2's number 1 (P2's colour, settings, counters and records), controller
 # id 2 = KPAD channel 1 (the Mac's player 3; another connected channel if P2 confirmed on that one), spawned through
-# the game's SpawnPlayer 02119998 once P2 is in a level, and again 30 frames after it is gone. Its partner handle
-# (+0x9A0, which the game sets only between its two players) is player 1's. The spawn's live-count increment (stage +0xF4) is undone, so every 2-slot array and
-# count stays as the game knows it. No generated-code change (it runs from the GamePad read).
-NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0"
+# the game's own drop-in join 0211BB4C (spawn + area + a bubble next to P1; the bare SpawnPlayer 02119998 leaves a
+# body that never enters the level) once P2 is in a level, and again 30 frames after it is gone. For the call P2's
+# number is hidden and the count lowered; afterwards they, P1/P2's partner handles and P2's join slot (stage +0x10C,
+# 0x14 bytes) are restored. The shadow's partner handle (+0x9A0, set by the game only between its two players) is
+# player 1's. The live count (stage +0xF4) stays 2, so every 2-slot array and count stays as the game knows it. No generated-code change (it runs from the GamePad read).
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,channel=1,delay=30,partner=9A0,join=0211BB4C,slot=10C,slot_bytes=14"
 # macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
 # thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34
 # app, 3 + 3 runs: level 59.59 -> 59.92 fps, p50 16.75 -> 16.68, p99 17.04 -> 16.90 (frames on the 59.94 grid),

@@ -320,6 +320,30 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     }
     if (!f.spawn) return false;
     const uint32_t stage = f.stage;
+    if (sh.spec().join != 0) {
+        if (!sh.prepare_join(memory, stage, f.bodies)) {
+            std::fprintf(stderr, "SHADOW join: guest state unreadable, no call\n");
+            return false;
+        }
+        std::fprintf(stderr, "SHADOW join: join(stage=%08X, controller id %u) next to %08X\n", stage, f.device,
+                     f.bodies.source);
+        machine.call_guest_function(cpu, sh.spec().join, stage, f.device,
+            [&memory, owner, dump, source = f.bodies.source](CPUContext&, uint32_t) {
+                ShadowRun& r = shadow_run(owner);
+                if (!r.shadow) return;
+                const uint32_t body = r.shadow->finish_join(memory);
+                std::fprintf(stderr, "SHADOW joined body=%08X %s (spawn #%llu)\n", body, body != 0 ? "ok" : "FAILED",
+                             static_cast<unsigned long long>(r.shadow->spawns()));
+                if (dump && body != 0) {
+                    shadow_dump(memory, "source@spawn", source);
+                    shadow_dump(memory, "shadow@spawn", body);
+                }
+            },
+            0u);
+        cpu.gpr[6] = 0;
+        cpu.gpr[7] = 0;
+        return true;
+    }
     std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X, controller id %u\n", stage,
                  sh.spec().source, f.bodies.source, f.device);
     machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,

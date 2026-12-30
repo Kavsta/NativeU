@@ -227,6 +227,81 @@ void test_partner_at_spawn() {
                   "the partner handle is set before the body's first update");
 }
 
+void test_join_parse() {
+    const std::string base = "stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7";
+    const sh::Spec j = sh::parse_spec(base + ",join=0211BB4C,slot=10C,slot_bytes=14");
+    test::require(j.join == 0x0211BB4C && j.slot == 0x10C && j.slot_bytes == 0x14, "join keys");
+    test::require(sh::parse_spec(base).join == 0, "join is optional");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8"); }, "join needs slot", "join without a slot");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8,slot=10C,slot_bytes=44"); }, "slot_bytes",
+                         "slot too big");
+    test::require_throws([&] { sh::parse_spec(base + ",join=8,slot=10C,slot_bytes=6"); }, "slot_bytes",
+                         "slot not whole words");
+}
+
+// The join call as the game makes it: it reads the number-1 lookup (hidden),
+// spawns a number-1 body, rewrites the join slot, pairs the first two list
+// members, bumps the count.
+void test_join_cycle() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0,join=02000100,slot=10C,slot_bytes=14"));
+    const uint32_t stage = 0x10001000;
+    const uint32_t p1 = r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    r.mem.write32(p1 + 0, 0x11110000, 0);
+    r.mem.write32(p1 + 4, 0x11110004, 0);
+    r.mem.write32(p2 + 0, 0x22220000, 0);
+    r.mem.write32(p2 + 4, 0x22220004, 0);
+    r.mem.write32(p1 + 0x9A0, 0x22220000, 0);  // the game's own pairing
+    r.mem.write32(p1 + 0x9A4, 0x22220004, 0);
+    r.mem.write32(p2 + 0x9A0, 0x11110000, 0);
+    r.mem.write32(p2 + 0x9A4, 0x11110004, 0);
+    for (uint32_t i = 0; i < 5; ++i) r.mem.write32(stage + 0x10C + 4 * i, 0xC0DE0000 + i, 0);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 2 && s.pending(), "asks for the join");
+    test::require(s.prepare_join(r.mem, f.stage, f.bodies), "prepare");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == sh::Shadow::kHidden && r.count() == 1,
+                  "the source's number is hidden, the count one lower");
+    // the guest join
+    const uint32_t body = r.add(1, 1);
+    r.mem.write32(stage + 0x10C, 1, 0);
+    r.mem.write32(stage + 0x110, 2, 0);
+    r.mem.write32(p1 + 0x9A0, 0xBAD, 0);
+    r.mem.write32(p2 + 0x9A0, 0xBAD, 0);
+    r.mem.write32(stage + 0xF4, r.count() + 1, 0);
+    test::require(s.on_frame(r.mem, kBoth).spawn == false, "no second request while pending");
+    test::require(s.finish_join(r.mem) == body && !s.pending() && s.spawns() == 1, "adopts the new body");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == 1 && r.count() == 2, "number + count back");
+    for (uint32_t i = 0; i < 5; ++i)
+        test::require(r.mem.read32(stage + 0x10C + 4 * i, 0) == 0xC0DE0000 + i, "the join slot back");
+    test::require(r.mem.read32(p1 + 0x9A0, 0) == 0x22220000 && r.mem.read32(p2 + 0x9A0, 0) == 0x11110000,
+                  "P1 and P2 partner handles back");
+    test::require(r.mem.read32(body + 0x574, 0) == 2 && r.mem.read32(body + 0x9A0, 0) == 0x11110000 &&
+                      r.mem.read32(body + 0x9A4, 0) == 0x11110004,
+                  "the shadow's controller + partner = P1");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.source == p2 && g.bodies.shadow == body && !g.spawn, "stable after the join");
+    test::require(s.finish_join(r.mem) == 0, "a second finish does nothing");
+}
+
+void test_join_failed() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",join=02000100,slot=10C,slot_bytes=14"));
+    r.add(0, 5);
+    const uint32_t p2 = r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && s.prepare_join(r.mem, f.stage, f.bodies), "prepare");
+    test::require(s.finish_join(r.mem) == 0 && !s.pending() && s.spawns() == 0, "no body = no shadow");
+    test::require(r.mem.read32(p2 + 0x56C, 0) == 1 && r.count() == 2, "restored anyway");
+    r.mem.write32(0x10001000 + 0xF4, 0, 0);
+    test::require(!s.prepare_join(r.mem, f.stage, f.bodies) && r.mem.read32(p2 + 0x56C, 0) == 1,
+                  "count 0: no call, nothing hidden");
+}
+
 void test_pick_device() {
     sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
     test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
@@ -289,6 +364,9 @@ int main() {
     test_partner();
     test_pick_device();
     test_partner_at_spawn();
+    test_join_parse();
+    test_join_cycle();
+    test_join_failed();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
