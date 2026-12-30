@@ -20,9 +20,10 @@
 // follows from the same addressing, so both paths touch the same bytes (Yoshi's hub source is 2x AA, aa 1/0; HW
 // 12-30). tools/swhdbase/test_tile_copy.sh checks aa 0-3 on both sides against the element path.
 //
-// YEXP_CPU_COPY_TILES=1 turns it on (default off until a HW A/B; any other value is off). Tests:
-// tools/swhdbase/test_tile_copy.sh (synthetic surfaces, against the element-by-element copy), mutants
-// tools/swhdbase/mutate_tile_copy.py.
+// On by default for every title (HW 12-30: Yoshi's hub back to 30 fps); YEXP_CPU_COPY_TILES=0 turns it off (only "0";
+// any other value, or unset, is on). Its log lines go through the normal log: a player build's file log drops them
+// after boot unless YEXP_LOG=1. Tests: tools/swhdbase/test_tile_copy.sh (synthetic surfaces, against the
+// element-by-element copy), mutants tools/swhdbase/mutate_tile_copy.py.
 #pragma once
 #include <cstdint>
 #include <cstdlib>
@@ -136,8 +137,8 @@ inline uint64_t copy(uint8_t* dst, const Side& d, const uint8_t* src, const Side
     return tiles;
 }
 
-// YEXP_CPU_COPY_TILES: "1" on, anything else (or unset) off
-inline bool word_parse(const char* v) { return v && v[0] == '1' && v[1] == '\0'; }
+// YEXP_CPU_COPY_TILES: "0" off, anything else (or unset) on
+inline bool word_parse(const char* v) { return !(v && v[0] == '0' && v[1] == '\0'); }
 inline bool word_on() {
     static const bool on = word_parse(getenv("YEXP_CPU_COPY_TILES"));
     return on;

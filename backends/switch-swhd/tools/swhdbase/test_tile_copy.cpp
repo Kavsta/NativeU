@@ -216,18 +216,17 @@ int main() {
     CHECK(!tc::eligible(2, dep, a.side));
 
     // the word
+    CHECK(tc::word_parse(nullptr));  // unset = on (the default)
+    CHECK(tc::word_parse(""));
     CHECK(tc::word_parse("1"));
-    CHECK(!tc::word_parse(nullptr));
-    CHECK(!tc::word_parse(""));
-    CHECK(!tc::word_parse("0"));
-    CHECK(!tc::word_parse("2"));
-    CHECK(!tc::word_parse("10"));
-    CHECK(!tc::word_parse("1 "));
-    unsetenv("YEXP_CPU_COPY_TILES");
-    setenv("YEXP_CPU_COPY_TILES", "1", 1);
-    CHECK(tc::word_on());
+    CHECK(!tc::word_parse("0"));  // the opt-out
+    CHECK(tc::word_parse("2"));
+    CHECK(tc::word_parse("00"));
+    CHECK(tc::word_parse("0 "));
     setenv("YEXP_CPU_COPY_TILES", "0", 1);
-    CHECK(tc::word_on());  // read once
+    CHECK(!tc::word_on());
+    setenv("YEXP_CPU_COPY_TILES", "1", 1);
+    CHECK(!tc::word_on());  // read once
 
     // the log: once per pair, a bounded pair list, the per-second sum
     {

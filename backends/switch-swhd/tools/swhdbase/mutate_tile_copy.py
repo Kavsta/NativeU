@@ -51,8 +51,9 @@ MUTATIONS = [
     ("3B thin refused", "case 12: case 14: return true;", "case 12: return true;"),
     ("2D thin1 refused", "case 2: case 4: case 5:", "case 2: case 5:"),
     ("linear accepted", "case 2: case 4:", "case 0: case 2: case 4:"),
-    ("word: any 1-prefix on", "return v && v[0] == '1' && v[1] == '\\0';", "return v && v[0] == '1';"),
-    ("word: always on", "return v && v[0] == '1' && v[1] == '\\0';", "return true;"),
+    ("word: any 0-prefix off", "return !(v && v[0] == '0' && v[1] == '\\0');", "return !(v && v[0] == '0');"),
+    ("word: always on", "return !(v && v[0] == '0' && v[1] == '\\0');", "return true;"),
+    ("word: default off", "return !(v && v[0] == '0' && v[1] == '\\0');", "return v && v[0] == '1';"),
     ("word read every call", "static const bool on = word_parse", "const bool on = word_parse"),
     ("word name wrong", 'getenv("YEXP_CPU_COPY_TILES")', 'getenv("YEXP_CPU_COPY_TILE")'),
 ]

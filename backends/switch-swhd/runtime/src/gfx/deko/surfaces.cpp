@@ -30,7 +30,7 @@
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "dk_capture.h"
 #include "gfx/render_mips.h"
-#include "gfx/surface_tile_copy.h"  // (swhd-base yoshihub) YEXP_CPU_COPY_TILES
+#include "gfx/surface_tile_copy.h"  // (swhd-base yoshihub) YEXP_CPU_COPY_TILES=0: off
 #include "dk_draw.h"
 #include "dk_surfaces.h"
 #include "native_snapshot.h"
@@ -2236,7 +2236,7 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
                td{&di, dtm, dstSlice, &dci, ddepth, uint32_t(d->aa)};
                gfx::tilecopy::word_on() && gfx::tilecopy::eligible(sf.bytesPerBlock, ts, td) &&
                (uint64_t(sbase) + si.surfSize <= dbase || uint64_t(dbase) + di.surfSize <= sbase)) {
-        // (swhd-base yoshihub) YEXP_CPU_COPY_TILES=1: thin tiled on both sides, the same element order: a micro tile
+        // (swhd-base yoshihub) Unless YEXP_CPU_COPY_TILES=0: thin tiled on both sides, the same element order: a micro tile
         // per memcpy (gfx/surface_tile_copy.h; ~1/64 of the address computations). The two levels must not overlap
         // (the element-by-element path below stages the source first; this one does not).
         // Logged once per (source, destination) pair and as a per-second sum, so a HW log shows the path is taken.
@@ -2248,7 +2248,7 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
         static gfx::tilecopy::Log tileLog;
         if (tileLog.first(sbase, dbase))
             LOG("[dk] CPU copy by micro tile %08X -> %08X (first for this pair): %ux%u, format %X -> %X, tile %u -> %u, "
-                "aa %u/%u, %llu whole tiles: %.2f ms (YEXP_CPU_COPY_TILES)", sbase, dbase, cw, ch,
+                "aa %u/%u, %llu whole tiles: %.2f ms (YEXP_CPU_COPY_TILES=0 turns it off)", sbase, dbase, cw, ch,
                 uint32_t(s->format.value()), uint32_t(d->format.value()), uint32_t(stm), uint32_t(dtm), uint32_t(s->aa),
                 uint32_t(d->aa), (unsigned long long)tiles, tileMs);
         if (tileLog.add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(tileEnd.time_since_epoch()).count()),
