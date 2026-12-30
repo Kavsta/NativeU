@@ -23,7 +23,11 @@
   X("NX_WII_DEBUG_CRASH_KIND") \
   X("NX_WII_DEBUG_HANG_S")     /* nx_remote_nx.c: stop the game's thread */ \
   X("NX_WII_SHADER_REPORT")    /* gx_nx.c: texts the pack lacks into <run>/missing-shaders.txt */ \
-  X("NX_WII_PROF_SPLIT")       /* nx_wii_main.c, gx_deko.c: the "[prof]" lines (GPU ms, game/gx split) */
+  X("NX_WII_PROF_SPLIT")       /* nx_wii_main.c, gx_deko.c: the "[prof]" lines (GPU ms, game/gx split) */ \
+  X("NX_WII_GOTO_STAGE")       /* nx_goto_nx.c: the first level started is this one (stage102, stage102/2, SN12) */ \
+  X("NX_WII_GOTO_LIST")        /* nx_goto_nx.c: stage,stage,...: each run takes the next (counter NX_WII_GOTO_NEXT) */ \
+  X("NX_WII_GOTO_SECONDS")     /* nx_goto_nx.c: leave the run this many s after the stage's first disc read */ \
+  X("NX_WII_GOTO_NEXT")        /* nx_goto_nx.c: the list counter file (default NX_WII_ROOT/goto-next.txt) */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);

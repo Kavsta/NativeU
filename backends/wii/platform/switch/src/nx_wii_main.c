@@ -159,7 +159,7 @@ int main(int count, char **arguments) {
   const char *env_file = NX_WII_ROOT "/env.txt";
   if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
-  char dev_line[300];
+  char dev_line[512];
   nx_wii_dev_summary(dev_line, sizeof dev_line);
   nx_wii_log("switch: %s", dev_line);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);

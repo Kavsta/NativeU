@@ -1,0 +1,15 @@
+# Kirby's Epic Yarn (RK5E01): direct level entry for shader harvests (kirbygoto, 2026-12-30; dev builds only).
+# Translation: swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt (translate/entryhooks.py). Run time:
+# NX_WII_GOTO_STAGE / _LIST / _SECONDS (platform/switch/src/nx_goto_logic.h). Addresses and offsets only: no game code.
+#
+# The in-game unit's "start the stage" state reads the save slot's current stage code and calls 80058428 with it and
+# section 1; that builds the 32-byte start config (index, stage number from the stage table, section) and hands it to
+# 8005857C, which drops the running stage's manager and starts the new one. All three start builders (stage by code,
+# by door/room, the home) go through 8005857C.
+hook 80058428 enter_code
+hook 8005857C start_config
+# the game work at r13-0x2388; its stage table pointer at +0x5F8: 51 rows of 0x30, code word +0, stage number +4
+stage_table -0x2388 0x5F8 51 0x30 0 4
+# start config: index +0x10, stage number +0x14, section +0x18, 0x20 bytes
+config 0x10 0x14 0x18 0x20
+level_from 100

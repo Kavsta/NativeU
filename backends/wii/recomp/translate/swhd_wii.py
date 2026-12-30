@@ -32,6 +32,7 @@ Run-time words: WII_SWHD_TICK_US (ticker, default 250), WII_SWHD_LOOP_POLL=0, NX
 NX_WII_TICK_DEADLINE=1 (run time, default off): the ticker asks for a check only when something is due, 1 ms apart at
 most (interrupts.c). WII_SWHD_HOOK_LAZY_CR=1 (translation, default off): see HOOK_LAZY_CR.
 WII_SWHD_WB_CLEAN=1, WII_SWHD_MFCR_BIT=1 (translation, default off; kirbyhotfn): see hotfn.py.
+--entry-hooks configs/<title>/goto.txt (or WII_SWHD_ENTRY_HOOKS; translation, default off; kirbygoto): see entryhooks.py.
 WII_REGCC=1 (translation, default off; kirbyregcc): SWHD's register calling convention (swhd-base tools/recomp/regcc.py,
 word SWHD_REGCC): s_X_rc(Cpu*, r3..r9) returning r3/r4 for the functions it can prove, s_X the register-file wrapper.
 """
@@ -48,6 +49,7 @@ sys.path.insert(0, str(HERE))
 import yoshicpu  # noqa: E402
 import fifofast  # noqa: E402  (kirbywgpipe)
 import hotfn  # noqa: E402  (kirbyhotfn)
+import entryhooks  # noqa: E402  (kirbygoto)
 hotfn.setup_env()  # (WII_SWHD_WB_CLEAN: SWHD's word, read when its modules load below)
 if yoshicpu.active():
     yoshicpu.drop_codegen2_words()
@@ -558,6 +560,9 @@ def main():
         fifofast.apply(generated)
     if hotfn.wb_clean() or hotfn.mfcr_bit():  # (kirbyhotfn)
         hotfn.apply(generated)
+    hooks_profile = entryhooks.profile_path(sys.argv)  # (kirbygoto) last: the bodies as every pass left them
+    if hooks_profile:
+        entryhooks.apply(generated, hooks_profile)
 
 
 def write_title(generated, swhd_out, r, bodies, kept):

@@ -511,7 +511,7 @@ void nx_wii_dev_summary(char *out, size_t size) {
 #define NX_WII_DEV_NAME(name) name,
   static const char *const words[] = {NX_WII_DEV_WORDS(NX_WII_DEV_NAME)};
 #undef NX_WII_DEV_NAME
-  char set[200] = "";
+  char set[400] = "";  // (kirbygoto: 10 words take 194)
   for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
     if (!getenv(words[i])) continue;
     size_t used = strlen(set);
