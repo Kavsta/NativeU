@@ -476,21 +476,6 @@ int nx_remote_preflight_boot(void) {
   return 0;
 }
 
-static int remove_tree(const char *path) {
-  DIR *dir = opendir(path);
-  if (!dir) return unlink(path) && errno != ENOENT ? -1 : 0;
-  struct dirent *entry;
-  char child[512];
-  int bad = 0;
-  while ((entry = readdir(dir))) {
-    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-    snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
-    bad |= remove_tree(child);
-  }
-  closedir(dir);
-  return rmdir(path) ? -1 : bad;
-}
-
 static int copy_tree(const char *from, const char *to, long long *bytes, int *files) {
   DIR *dir = opendir(from);
   if (!dir) {
@@ -530,7 +515,22 @@ int nx_remote_fresh_home(void) {
   if (!from || !*from) return 1;
   const char *home = NX_WII_ROOT "/fresh-home";
   uint64_t t0 = armGetSystemTick();
-  remove_tree(home);
+  // The last run's home is kept as fresh-home.prev, one deep: a USER session's saves and shader recipes
+  // survive the next fresh run until the one after (kirbyplay1230; nx_remote_keep_previous).
+  int kept = nx_remote_keep_previous(home);
+  if (kept < 0) {
+    // Never cleared: moved aside under the time instead, else the run stops before touching it.
+    char aside[96];
+    snprintf(aside, sizeof aside, "%s.kept-%lld", home, (long long)time(0));
+    if (rename(home, aside)) {
+      nx_wii_log("[remote] fresh home: could not keep the last one as %s.prev or %s: left as it was, run stopped", home, aside);
+      nx_remote_leave(NX_END_PREFLIGHT, 3, "fresh home could not be kept aside");
+      return 0;
+    }
+    nx_wii_log("[remote] fresh home: %s.prev could not be replaced: the last one is kept as %s", home, aside);
+  } else if (kept) {
+    nx_wii_log("[remote] fresh home: the last one is kept as %s.prev", home);
+  }
   mkdir(home, 0777);
   long long bytes = 0;
   int files = 0, bad = 0;

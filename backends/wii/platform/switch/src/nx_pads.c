@@ -4,9 +4,12 @@
 // Held sideways, as some games play: the profile's `sideways` (controllers.ini) or a single
 // Joy-Con turns the layout (pad_map.c). R shakes the remote, as on the Mac, unless the
 // player's `buttons` (or the title's preset, NX_WII_CONTROLLERS_PRESET) say otherwise.
-// TODO(switch): six-axis motion (hidGetSixAxisSensorStates) into pad_pointer_update and
-// input_motion/input_gyro, for games that tilt or point; rumble (hidSendVibrationValues);
-// players 2-4.
+// Six-axis motion (kirbyplay1230): libnx's sensor (handheld, Pro Controller, the right Joy-Con of a pair,
+// or a single Joy-Con) through pad_from_nx_sixaxis into input_motion/input_gyro, as pads.c does on the
+// Mac, so tilting the Switch tilts the remote (Kirby's tank in 2-1). Held sideways the remote's front is
+// at the left, as the sideways D-pad has it; NX_WII_TILT_INVERT=1 puts it at the right (the Mac's turn,
+// pad_remote_axes). NX_WII_MOTION=0 turns motion off (the remote then reads flat and still).
+// TODO(switch): the gyro pointer for games that point; rumble (hidSendVibrationValues); players 2-4.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,6 +26,109 @@
 static PadState pad;
 static uint32_t last_buttons, last_stick;
 static int started;
+static int shot_chord_on, shot_chord_held;  // NX_WII_SHOT_CHORD=1: Minus + D-pad Down takes a picture.
+
+// ---- six-axis motion ----
+static int motion_on = 1, motion_front_left = 1, motion_logged, motion_published, motion_scripted;
+static uint64_t motion_retry_tick;  // A controller sensor that would not start is tried again after this.
+static HidSixAxisSensorHandle motion_handles[2];  // [0] handheld, [1] the first controller's, for its style now.
+static uint32_t motion_style;                      // The style motion_handles[1] was started for.
+static int motion_handheld_started;
+static PadPointer motion_pointer;
+
+static int word_is(const char *name, const char *value) {
+  const char *word = getenv(name);
+  return word && !strcmp(word, value);
+}
+
+// The first controller's sensor for its style: a pair's right Joy-Con (pads.c takes the same one).
+static int start_controller_sensor(uint32_t style) {
+  HidSixAxisSensorHandle handles[2];
+  HidNpadStyleTag tag = (style & HidNpadStyleTag_NpadFullKey) ? HidNpadStyleTag_NpadFullKey
+                        : (style & HidNpadStyleTag_NpadJoyDual) ? HidNpadStyleTag_NpadJoyDual
+                        : (style & HidNpadStyleTag_NpadJoyLeft) ? HidNpadStyleTag_NpadJoyLeft
+                        : (style & HidNpadStyleTag_NpadJoyRight) ? HidNpadStyleTag_NpadJoyRight : 0;
+  if (!tag) return 0;
+  int count = tag == HidNpadStyleTag_NpadJoyDual ? 2 : 1;
+  if (R_FAILED(hidGetSixAxisSensorHandles(handles, count, HidNpadIdType_No1, tag))) return 0;
+  motion_handles[1] = handles[count - 1];
+  return R_SUCCEEDED(hidStartSixAxisSensor(motion_handles[1]));
+}
+
+static void motion_start(void) {
+  motion_on = !word_is("NX_WII_MOTION", "0");
+  motion_front_left = !word_is("NX_WII_TILT_INVERT", "1");
+  pad_pointer_reset(&motion_pointer);
+  if (!motion_on) {
+    nx_wii_log("controllers: motion off (NX_WII_MOTION=0): the remote reads flat and still");
+    return;
+  }
+  if (R_SUCCEEDED(hidGetSixAxisSensorHandles(&motion_handles[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld)))
+    motion_handheld_started = R_SUCCEEDED(hidStartSixAxisSensor(motion_handles[0]));
+  nx_wii_log("controllers: six-axis motion on (handheld sensor %s), sideways front at the %s (NX_WII_TILT_INVERT=1 swaps)",
+             motion_handheld_started ? "started" : "NOT started", motion_front_left ? "left" : "right");
+}
+
+// The newest sample of the controller in use, into the player's remote. 0 when there is none.
+static int motion_sample(int player, int sideways);
+static int motion_poll(int player, int sideways) {
+  if (!motion_on || motion_scripted) return 0;  // A route's own motion lines win (input.c's accel/roll/gyro).
+  if (motion_sample(player, sideways)) return motion_published = 1;
+  if (motion_published) {  // Lost (controller changed, sensor gone): flat and still, not the last tilt.
+    motion_published = 0;
+    input_motion(player, (const float[3]){0, 0, 1}, 0);
+    input_gyro(player, (const float[3]){0, 0, 0});
+  }
+  return 0;
+}
+
+static int motion_sample(int player, int sideways) {
+  HidSixAxisSensorHandle handle;
+  if (padIsHandheld(&pad)) {
+    if (!motion_handheld_started) return 0;
+    handle = motion_handles[0];
+  } else {
+    uint32_t style = padGetStyleSet(&pad) & ~(uint32_t)HidNpadStyleTag_NpadHandheld;
+    // A single Joy-Con's sensor axes are its own, not turned for the sideways grip: not mapped yet
+    // (unchecked on hardware), so it reads flat rather than tilting the wrong way.
+    if (style & (HidNpadStyleTag_NpadJoyLeft | HidNpadStyleTag_NpadJoyRight)) return 0;
+    if (style != motion_style) {
+      if (motion_style) hidStopSixAxisSensor(motion_handles[1]);
+      motion_style = 0;
+      uint64_t now = armGetSystemTick();
+      if (now < motion_retry_tick) return 0;
+      if (!start_controller_sensor(style)) {
+        motion_retry_tick = now + armNsToTicks(2000000000ull);  // Every 2 s, not every poll.
+        return 0;
+      }
+      motion_style = style;
+    }
+    handle = motion_handles[1];
+  }
+  HidSixAxisSensorState state;
+  if (hidGetSixAxisSensorStates(handle, &state, 1) < 1 || !(state.attributes & HidSixAxisSensorAttribute_IsConnected)) return 0;
+  float pull = state.acceleration.x * state.acceleration.x + state.acceleration.y * state.acceleration.y +
+               state.acceleration.z * state.acceleration.z;
+  if (pull < 0.01f) return 0;  // All zeros (no sensor, an emulator without motion): not a free fall.
+  float nx_accel[3] = {state.acceleration.x, state.acceleration.y, state.acceleration.z};
+  float nx_turns[3] = {state.angular_velocity.x, state.angular_velocity.y, state.angular_velocity.z};
+  float accel[3], gyro[3], remote[3], turn[3], turn_remote[3];
+  pad_from_nx_sixaxis(nx_accel, nx_turns, accel, gyro);
+  if (!motion_logged && (accel[0] != 0 || accel[1] != 0 || accel[2] != 0)) {
+    motion_logged = 1;
+    nx_wii_log("controllers: first six-axis sample: %.2f %.2f %.2f g, %.1f %.1f %.1f deg/s (SDL axes)", accel[0], accel[1], accel[2],
+               gyro[0], gyro[1], gyro[2]);
+  }
+  // Gravity, smoothed, for the remote's roll; the gyro's zero while still (pad_map.c).
+  pad_pointer_update(&motion_pointer, accel, gyro, (float)pads_wait_seconds(), 1, sideways);
+  pad_remote_axes_front_left(accel, sideways, motion_front_left, remote);
+  float roll = pad_roll(&motion_pointer, sideways);
+  input_motion(player, remote, sideways && motion_front_left ? -roll : roll);
+  for (int i = 0; i < 3; i++) turn[i] = gyro[i] - motion_pointer.bias[i];
+  pad_remote_axes_front_left(turn, sideways, motion_front_left, turn_remote);
+  input_gyro(player, turn_remote);
+  return 1;
+}
 
 // libnx's buttons, by where they sit, as pad_map.h names them.
 uint32_t nx_pad_buttons(uint64_t held) {
@@ -49,6 +155,10 @@ void pads_start(void) {
   padInitializeDefault(&pad);
   started = 1;
   nx_wii_log("controllers: libnx pads, player 1 = handheld or first controller");
+  motion_start();
+  const char *chord = getenv("NX_WII_SHOT_CHORD");
+  shot_chord_on = chord && !strcmp(chord, "1");
+  if (shot_chord_on) nx_wii_log("controllers: Minus + D-pad Down takes a picture (NX_WII_SHOT_CHORD=1, up to %d a run)", NX_WII_SHOT_CHORD_MAX);
 }
 
 double pads_wait_seconds(void) { return 0.004; }
@@ -91,6 +201,8 @@ static int pad_script_command(const char *command) {
 static void run_script_command(const char *command, void *user) {
   (void)user;
   int known = !strncmp(command, "pad ", 4) ? pad_script_command(command) : input_run_command(command);
+  if (known && (!strncmp(command, "accel", 5) || !strncmp(command, "roll", 4) || !strncmp(command, "gyro", 4) || !strncmp(command, "motion", 6)))
+    motion_scripted = 1;
   nx_wii_log("input: %s%s", command, known ? "" : " (not known)");
 }
 
@@ -172,6 +284,14 @@ void pads_poll(void) {
   // Once Plus + D-pad Up are down together they are the exit's, not the game's, until let go.
   if (exit_keys & NX_KEY_PLUS) state.buttons &= ~PAD_PLUS;
   if (exit_keys & NX_KEY_UP) state.buttons &= ~PAD_UP;
+  // The picture chord: a shot the moment both are down; neither reaches the game while both are held.
+  if (nx_wii_shot_chord(shot_chord_on, state.buttons, &shot_chord_held) && !nx_wii_shot_request())
+    nx_wii_log("shot: the run's %d chord pictures are taken already", NX_WII_SHOT_CHORD_MAX);
+  // Each of the two stays the chord's until it is let go, so letting one go first gives the game no press.
+  static uint32_t chord_masked;
+  if (shot_chord_held) chord_masked = PAD_MINUS | PAD_DOWN;
+  chord_masked &= state.buttons;
+  state.buttons &= ~chord_masked;
   HidAnalogStickState left = padGetStickPos(&pad, 0), right = padGetStickPos(&pad, 1);
   state.left[0] = stick_axis(left.x), state.left[1] = stick_axis(left.y);  // libnx's y already grows up.
   state.right[0] = stick_axis(right.x), state.right[1] = stick_axis(right.y);
@@ -185,5 +305,6 @@ void pads_poll(void) {
   if (layout == PAD_AS_CLASSIC) input_classic_sticks(player, state.left, state.right);
   else if (layout == PAD_AS_REMOTE) input_nunchuk_stick(player, state.left[0], state.left[1]);
   if (pressed & pad_shake_buttons(layout, &settings->buttons)) input_shake(player);
+  motion_poll(player, sideways);
   input_pad_sampled(player);
 }

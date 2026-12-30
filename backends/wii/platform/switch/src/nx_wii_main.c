@@ -25,6 +25,7 @@
 #include "../../../recomp/runtime/drive.h"
 #include "nx_census.h"
 #include "nx_remote.h"
+#include "../../../recomp/runtime/gx_backend.h"
 #include "nx_wii.h"
 #include "nx_dev.h"
 
@@ -109,6 +110,12 @@ static void load_next(void) {
 // The SWHD glue's (recomp/runtime/swhd/swhd_glue_title.h), in builds whose game code SWHD translated.
 __attribute__((weak)) void wii_swhd_ticker_start(void);
 
+static void harvest_recipe(const void *header, size_t header_bytes, const void *record, size_t record_bytes) {
+  static int failed;
+  if (nx_wii_recipe_harvest(nx_wii_out_dir, NX_WII_ROOT, header, header_bytes, record, record_bytes) && !failed++)
+    nx_wii_log("shader recipes: can't write the harvest file in %s", nx_wii_out_dir);
+}
+
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
   NxWiiLaunch launch;
@@ -158,6 +165,9 @@ int main(int count, char **arguments) {
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);
   // Unattended runs (nx_remote.h): the start record, the exit thread (timed exits, watchdog, chord), the boot checks.
   nx_remote_start(&remote_args, launch.remote_home ? nx_wii_out_dir : 0, started);
+  // Each new shader recipe also goes to the run folder as text the agent fetches (kirbyplay1230): a session's
+  // recipes outlive the fresh home the next run clears.
+  if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;
   if (!nx_remote_fresh_home()) return 1;
   set_defaults();
   {

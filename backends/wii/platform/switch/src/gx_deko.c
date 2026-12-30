@@ -30,6 +30,7 @@
 // Settings (env.txt): NX_WII_SHOTS=n,n,...  presents to save as frames/frame_<n>.ppm (the shown
 // picture at the Wii's size); NX_WII_SWAP_INTERVAL (1; dev builds only, nx_dev.h); NX_WII_ZCULL=1 lets the GPU keep zcull;
 // NX_WII_FRONT=cw turns the facing over (a bring-up switch); NX_WII_SHADER_PACK another pack.
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +186,14 @@ static unsigned next_ticket = 1;
 
 static uint64_t shots[32];
 static int shot_count;
+// The picture chord (nx_pads.c, NX_WII_SHOT_CHORD=1): asked for from the game's thread, taken here.
+static atomic_int shot_asked, shots_taken_by_chord;
+
+int nx_wii_shot_request(void) {
+  if (atomic_load(&shots_taken_by_chord) + atomic_load(&shot_asked) >= NX_WII_SHOT_CHORD_MAX) return 0;
+  atomic_fetch_add(&shot_asked, 1);
+  return 1;
+}
 
 // ---- memory ----
 
@@ -1193,6 +1202,19 @@ static void shot_if_wanted(const GxRectangle *from) {
     // The run folder is flat (the agent fetches no subfolders); the rig keeps frames/.
     if (strcmp(nx_wii_out_dir, NX_WII_ROOT)) snprintf(path, sizeof path, "%s/frame_%llu.ppm", nx_wii_out_dir, (unsigned long long)counts.presents);
     else snprintf(path, sizeof path, NX_WII_ROOT "/frames/frame_%llu.ppm", (unsigned long long)counts.presents);
+    gx_shot(path);
+  }
+  if (atomic_load(&shot_asked) > 0) {
+    atomic_fetch_sub(&shot_asked, 1);
+    int number = atomic_fetch_add(&shots_taken_by_chord, 1) + 1;
+    char path[320];
+    if (strcmp(nx_wii_out_dir, NX_WII_ROOT))
+      snprintf(path, sizeof path, "%s/shot_%02d_%llu.ppm", nx_wii_out_dir, number, (unsigned long long)counts.presents);
+    else {
+      mkdir(NX_WII_ROOT "/frames", 0777);
+      snprintf(path, sizeof path, NX_WII_ROOT "/frames/shot_%02d_%llu.ppm", number, (unsigned long long)counts.presents);
+    }
+    nx_wii_log("shot %d (chord) at present %llu: %s", number, (unsigned long long)counts.presents, path);
     gx_shot(path);
   }
   if (!gx_shot_wanted()) return;

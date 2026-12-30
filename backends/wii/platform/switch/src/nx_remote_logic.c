@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <dirent.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "nx_remote.h"
 
 int nx_remote_word_on(const char *value) { return value && value[0] == '1' && value[1] == 0; }
@@ -338,4 +342,29 @@ int nx_remote_preflight(const NxPreflight *p, char *why, size_t size) {
   }
   snprintf(why, size, "ok");
   return 1;
+}
+
+// ---- the fresh home's previous copy (kirbyplay1230) ----
+int nx_remote_remove_tree(const char *path) {
+  DIR *dir = opendir(path);
+  if (!dir) return unlink(path) && errno != ENOENT ? -1 : 0;
+  struct dirent *entry;
+  char child[512];
+  int bad = 0;
+  while ((entry = readdir(dir))) {
+    if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+    snprintf(child, sizeof child, "%s/%s", path, entry->d_name);
+    bad |= nx_remote_remove_tree(child);
+  }
+  closedir(dir);
+  return rmdir(path) ? -1 : bad;
+}
+
+int nx_remote_keep_previous(const char *home) {
+  struct stat info;
+  if (stat(home, &info)) return 0;
+  char previous[512];
+  if (snprintf(previous, sizeof previous, "%s.prev", home) >= (int)sizeof previous) return -1;
+  if (nx_remote_remove_tree(previous)) return -1;  // The older copy would not go: the home is left as it was.
+  return rename(home, previous) ? -1 : 1;
 }

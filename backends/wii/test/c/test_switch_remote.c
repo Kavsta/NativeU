@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "../../platform/switch/src/nx_remote.h"
 
@@ -405,10 +406,72 @@ static void preflight(void) {
   CHECK(!nx_remote_preflight(&p, why, sizeof why) && strstr(why, "NX_WII_SAVES_FROM"));
 }
 
+
+// kirbyplay1230: the fresh home's last copy is kept one deep, not cleared.
+static int write_file(const char *path, const char *text) {
+  FILE *file = fopen(path, "wb");
+  if (!file) return -1;
+  fputs(text, file);
+  return fclose(file);
+}
+static int file_says(const char *path, const char *text) {
+  char got[64] = {0};
+  FILE *file = fopen(path, "rb");
+  if (!file) return 0;
+  size_t n = fread(got, 1, sizeof got - 1, file);
+  fclose(file);
+  return n == strlen(text) && !memcmp(got, text, n);
+}
+static void keep_previous(const char *folder) {
+  char home[300], prev[320], path[400];
+  struct stat info;
+  snprintf(home, sizeof home, "%s/fresh-home", folder);
+  snprintf(prev, sizeof prev, "%s.prev", home);
+  CHECK(nx_remote_keep_previous(home) == 0);  // Nothing there yet.
+  CHECK(stat(prev, &info) != 0);
+  mkdir(home, 0777);
+  snprintf(path, sizeof path, "%s/saves", home);
+  mkdir(path, 0777);
+  snprintf(path, sizeof path, "%s/saves/play1.bin", home);
+  CHECK(write_file(path, "session one") == 0);
+  CHECK(nx_remote_keep_previous(home) == 1);
+  CHECK(stat(home, &info) != 0);  // Moved, not copied.
+  snprintf(path, sizeof path, "%s/saves/play1.bin", prev);
+  CHECK(file_says(path, "session one"));
+  // The next run's home replaces the older copy: one deep.
+  mkdir(home, 0777);
+  snprintf(path, sizeof path, "%s/two.txt", home);
+  CHECK(write_file(path, "session two") == 0);
+  CHECK(nx_remote_keep_previous(home) == 1);
+  snprintf(path, sizeof path, "%s/two.txt", prev);
+  CHECK(file_says(path, "session two"));
+  snprintf(path, sizeof path, "%s/saves/play1.bin", prev);
+  CHECK(stat(path, &info) != 0);
+  // An older copy that will not go (a locked folder in it): the home is left exactly as it was.
+  mkdir(home, 0777);
+  snprintf(path, sizeof path, "%s/three.txt", home);
+  CHECK(write_file(path, "session three") == 0);
+  char locked[400], inside[420];
+  snprintf(locked, sizeof locked, "%s/locked", prev);
+  mkdir(locked, 0777);
+  snprintf(inside, sizeof inside, "%s/f", locked);
+  CHECK(write_file(inside, "x") == 0);
+  chmod(locked, 0500);
+  CHECK(nx_remote_keep_previous(home) == -1);
+  CHECK(file_says(path, "session three"));
+  chmod(locked, 0700);
+  CHECK(nx_remote_keep_previous(home) == 1);
+  snprintf(path, sizeof path, "%s/three.txt", prev);
+  CHECK(file_says(path, "session three"));
+  CHECK(nx_remote_remove_tree(prev) == 0 && stat(prev, &info) != 0);
+  CHECK(nx_remote_remove_tree(prev) == 0);  // Already gone.
+}
+
 int main(int count, char **arguments) {
   launch_words();
   env_value(count > 1 ? arguments[1] : ".");
   way_home();
+  keep_previous(count > 1 ? arguments[1] : ".");
   statuses_and_records();
   chord();
   exit_combo();

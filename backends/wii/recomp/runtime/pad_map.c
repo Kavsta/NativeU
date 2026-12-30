@@ -165,6 +165,23 @@ void pad_remote_axes(const float pad[3], int sideways_held, float remote[3]) {
   remote[2] = pad[1];
 }
 
+// The Switch's six-axis sensor (libnx HidSixAxisSensorState, nn::hid's axes: x right, y towards the
+// controller's top, z out of its face; acceleration in g read as gravity's pull, so flat and face up is
+// (0, 0, -1); turns in turns a second) into SDL's axes, g and degrees a second, as pads.c gets them: the
+// inverse of yuzu/Citron's SDL -> nn::hid conversion (input_common sdl_driver.cpp UpdateMotion).
+void pad_from_nx_sixaxis(const float nx_accel[3], const float nx_turns[3], float accel[3], float gyro[3]) {
+  accel[0] = -nx_accel[0], accel[1] = -nx_accel[2], accel[2] = nx_accel[1];
+  gyro[0] = nx_turns[0] * 360, gyro[1] = nx_turns[2] * 360, gyro[2] = -nx_turns[1] * 360;
+}
+
+// As pad_remote_axes, but held sideways the remote's front may be at the controller's left: a Wii Remote
+// held sideways the usual way, D-pad under the left thumb, 1 and 2 under the right. That is the remote of
+// pad_remote_axes turned half a turn about its face, so its x and y change sign.
+void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front_left, float remote[3]) {
+  pad_remote_axes(pad, sideways_held, remote);
+  if (sideways_held && front_left) remote[0] = -remote[0], remote[1] = -remote[1];
+}
+
 enum { STILL_SECONDS = 1 };
 static const float STILL_DEGREES = 3, STILL_G = 0.05f, GRAVITY_SECONDS = 0.08f, POINTER_LIMIT = 1.6f;
 static const float VERTICAL_SHARE = 0.75f;  // The Wii's picture is 4:3: up and down is three quarters as far.

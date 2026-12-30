@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Recipe harvest text (the console's <run>/recipes-harvest-NN.txt, nx_wii_recipe_harvest: one "H <header hex>"
+line a file, one "R <record hex>" line a recipe) -> shaders.bin, the file wii_recipe_texts reads.
+
+  wii_recipe_harvest.py <out shaders.bin> <run folder or .txt> [more] [--base shaders.bin]
+
+--base: an existing shaders.bin whose recipes come first (same header). Recipes are kept once each, in the order
+first seen. A line that is torn (odd or wrong length, not hex) is skipped and counted; files whose header
+differs from the first one are refused (another title or recipe version). Prints how many were read and new.
+"""
+import argparse
+import sys
+from pathlib import Path
+
+HEADER_BYTES = 32  # gx_recipes.c RecipeHeader: magic, version, record_bytes, title_high, title_low, unused[3].
+
+
+def record_bytes(header: bytes) -> int:
+    return int.from_bytes(header[8:12], "little")
+
+
+def read_harvest(text: str):
+    """(header bytes or None, [record bytes], torn line count) of one harvest file."""
+    header, records, torn = None, [], 0
+    for line in text.splitlines():
+        tag, _, value = line.partition(" ")
+        try:
+            data = bytes.fromhex(value)
+        except ValueError:
+            torn += 1
+            continue
+        if tag == "H" and len(data) == HEADER_BYTES and header is None:
+            header = data
+        elif tag == "R" and header is not None and len(data) == record_bytes(header):
+            records.append(data)
+        else:
+            torn += 1
+    return header, records, torn
+
+
+def harvest_files(paths):
+    for path in map(Path, paths):
+        if path.is_dir():
+            yield from sorted(path.glob("recipes-harvest-*.txt"))
+        else:
+            yield path
+
+
+def merge(base: bytes, texts):
+    """(shaders.bin bytes, read, new, torn). base may be empty."""
+    header = base[:HEADER_BYTES] if base else None
+    seen, out = set(), []
+    if base:
+        size = record_bytes(header)
+        for at in range(HEADER_BYTES, len(base) - size + 1, size):
+            record = base[at:at + size]
+            if record not in seen:
+                seen.add(record)
+                out.append(record)
+    read = new = torn = 0
+    for text in texts:
+        file_header, records, file_torn = read_harvest(text)
+        torn += file_torn
+        if file_header is None:
+            continue
+        if header is None:
+            header = file_header
+        elif file_header != header:
+            raise ValueError("a harvest file's header differs from the first (another title or recipe version)")
+        for record in records:
+            read += 1
+            if record not in seen:
+                seen.add(record)
+                out.append(record)
+                new += 1
+    if header is None:
+        return b"", read, new, torn
+    return header + b"".join(out), read, new, torn
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("out")
+    parser.add_argument("sources", nargs="+")
+    parser.add_argument("--base")
+    args = parser.parse_args(argv)
+    base = Path(args.base).read_bytes() if args.base else b""
+    texts = [p.read_text(errors="replace") for p in harvest_files(args.sources)]
+    try:
+        data, read, new, torn = merge(base, texts)
+    except ValueError as error:
+        print(f"wii_recipe_harvest: {error}", file=sys.stderr)
+        return 2
+    if not data:
+        print("wii_recipe_harvest: no harvest header found", file=sys.stderr)
+        return 1
+    Path(args.out).write_bytes(data)
+    print(f"{len(texts)} files, {read} recipes read, {new} new, {torn} torn lines skipped -> {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

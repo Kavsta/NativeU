@@ -171,4 +171,9 @@ double nx_remote_gpu_hang_s(void);              // gx_deko.c's fence waits (0: f
 double nx_remote_mark_seconds(void);            // seconds since the level mark, < 0 before it
 int nx_remote_preflight_boot(void);             // the boot checks on the card; 0 = it left (never returns then)
 int nx_remote_fresh_home(void);                 // NX_WII_SAVES_FROM; 0 = the copy failed (it left, or the caller stops)
+// The fresh home's last copy, kept one deep: drops <home>.prev, then moves <home> there. 1 moved, 0 no home
+// to move, -1 it could not be moved (the home is left as it was, never cleared). nx_remote_remove_tree: a file or a folder
+// and all in it; 0 when it is gone (or was never there).
+int nx_remote_keep_previous(const char *home);
+int nx_remote_remove_tree(const char *path);
 void nx_remote_args(NxRemoteArgs *out);         // the launch words as parsed (the route file's arm folder)

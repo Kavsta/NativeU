@@ -53,6 +53,41 @@ int main(void) {
   pad_remote_axes((float[3]){1, 0, 0}, 1, remote);  // Sideways, the far end is the controller's right.
   CHECK(near(remote[1], 1, 1e-6f));
 
+  // The Switch's six-axis sensor into SDL's axes (kirbyplay1230): flat and face up nn::hid reads (0, 0, -1),
+  // SDL (0, 1, 0).
+  float sdl[3], sdl_gyro[3];
+  pad_from_nx_sixaxis((float[3]){0, 0, -1}, (float[3]){0, 0, 0}, sdl, sdl_gyro);
+  CHECK(near(sdl[0], 0, 1e-6f) && near(sdl[1], 1, 1e-6f) && near(sdl[2], 0, 1e-6f));
+  pad_from_nx_sixaxis((float[3]){0.25f, 0.5f, -0.75f}, (float[3]){0.5f, -0.25f, 1}, sdl, sdl_gyro);
+  CHECK(near(sdl[0], -0.25f, 1e-6f) && near(sdl[1], 0.75f, 1e-6f) && near(sdl[2], 0.5f, 1e-6f));
+  CHECK(near(sdl_gyro[0], 180, 1e-4f) && near(sdl_gyro[1], 360, 1e-4f) && near(sdl_gyro[2], 90, 1e-4f));
+  // Round trip against yuzu's SDL -> nn::hid (accel_x = -d0, accel_y = d2, accel_z = -d1; gyro_x = d0,
+  // gyro_y = -d2, gyro_z = d1, in turns): every axis lands back.
+  for (int axis = 0; axis < 3; axis++) {
+    float nx[3] = {0, 0, 0}, nt[3] = {0, 0, 0};
+    nx[axis] = 0.6f, nt[axis] = 0.3f;
+    pad_from_nx_sixaxis(nx, nt, sdl, sdl_gyro);
+    float back[3] = {-sdl[0], sdl[2], -sdl[1]}, back_turns[3] = {sdl_gyro[0] / 360, -sdl_gyro[2] / 360, sdl_gyro[1] / 360};
+    for (int i = 0; i < 3; i++) CHECK(near(back[i], nx[i], 1e-6f) && near(back_turns[i], nt[i], 1e-6f));
+  }
+  // A flat Switch at rest is a flat remote. Held sideways with the remote's front at the left (as the D-pad
+  // turns above: the stick's left is the remote's up), dipping the left side points the remote's front down,
+  // which a remote reads as y < 0 (pointing up reads +1, above).
+  pad_from_nx_sixaxis((float[3]){0, 0, -1}, (float[3]){0, 0, 0}, sdl, sdl_gyro);
+  pad_remote_axes_front_left(sdl, 1, 1, remote);
+  CHECK(near(remote[0], 0, 1e-6f) && near(remote[1], 0, 1e-6f) && near(remote[2], 1, 1e-6f));
+  float lean = 0.4f;  // Left side down by `lean`: SDL's reading (the push against gravity) leans towards the right.
+  pad_remote_axes_front_left((float[3]){sinf(lean), cosf(lean), 0}, 1, 1, remote);
+  CHECK(near(remote[1], -sinf(lean), 1e-6f) && near(remote[2], cosf(lean), 1e-6f));
+  pad_remote_axes_front_left((float[3]){sinf(lean), cosf(lean), 0}, 1, 0, remote);  // Front at the right: the old turn.
+  CHECK(near(remote[1], sinf(lean), 1e-6f));
+  pad_remote_axes_front_left((float[3]){0, 0, -1}, 1, 1, remote);  // Pushed towards the far side: the remote's right.
+  CHECK(near(remote[0], 1, 1e-6f));
+  pad_remote_axes_front_left((float[3]){0.3f, 0.2f, 0.1f}, 0, 1, remote);  // Upright: front_left changes nothing.
+  float plain[3];
+  pad_remote_axes((float[3]){0.3f, 0.2f, 0.1f}, 0, plain);
+  for (int i = 0; i < 3; i++) CHECK(near(remote[i], plain[i], 1e-6f));
+
   // Roll from gravity, turned clockwise as its holder sees it.
   PadPointer pointer;
   pad_pointer_reset(&pointer);

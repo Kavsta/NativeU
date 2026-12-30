@@ -520,3 +520,39 @@ void nx_wii_dev_summary(char *out, size_t size) {
   snprintf(out, size, "debug=%s%s%s", NX_WII_DEV ? "on (dev build)" : "off (dev words not read)",
            !*set ? "" : NX_WII_DEV ? ", dev words set:" : ", dev words set but ignored:", set);
 }
+
+// ---- kirbyplay1230: the picture chord and the recipe harvest (nx_wii.h) ----
+int nx_wii_shot_chord(int on, uint32_t buttons, int *held) {
+  enum { MINUS = 1 << 9, DOWN = 1 << 15 };  // pad_map.h's PAD_MINUS, PAD_DOWN.
+  int both = on && (buttons & (MINUS | DOWN)) == (MINUS | DOWN);
+  int made = both && !*held;
+  *held = both;
+  return made;
+}
+
+static int hex_line(FILE *file, char tag, const void *bytes, size_t count) {
+  static const char digits[] = "0123456789abcdef";
+  const uint8_t *at = bytes;
+  if (fputc(tag, file) == EOF || fputc(' ', file) == EOF) return -1;
+  for (size_t i = 0; i < count; i++)
+    if (fputc(digits[at[i] >> 4], file) == EOF || fputc(digits[at[i] & 15], file) == EOF) return -1;
+  return fputc('\n', file) == EOF ? -1 : 0;
+}
+
+int nx_wii_recipe_harvest(const char *run_folder, const char *root, const void *header, size_t header_bytes, const void *record,
+                          size_t record_bytes) {
+  if (!run_folder || !*run_folder || (root && !strcmp(run_folder, root)) || !header || !record || !record_bytes) return -1;
+  char path[320];
+  struct stat info;
+  for (int chunk = 0; chunk < 100; chunk++) {
+    int n = snprintf(path, sizeof path, "%s/recipes-harvest-%02d.txt", run_folder, chunk);
+    if (n <= 0 || (size_t)n >= sizeof path) return -1;
+    int fresh = stat(path, &info) != 0 || info.st_size == 0;  // An empty file (a crash after fopen) gets its header too.
+    if (!fresh && info.st_size >= NX_WII_HARVEST_CHUNK) continue;
+    FILE *file = fopen(path, "ab");
+    if (!file) return -1;
+    int bad = (fresh && hex_line(file, 'H', header, header_bytes)) || hex_line(file, 'R', record, record_bytes);
+    return fclose(file) || bad ? -1 : 0;
+  }
+  return -1;
+}

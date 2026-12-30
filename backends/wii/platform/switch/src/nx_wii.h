@@ -67,3 +67,18 @@ extern int nx_wii_audio_core_placed;
 int nx_wii_planned_gx_core(uint64_t core_mask);  // nx_gx_thread.c.
 // gx_nx.c: writes a shader text once to NX_WII_ROOT/glsl/<key>.<v|f>.glsl (NX_WII_DUMP_GLSL=0: never).
 void nx_wii_dump_glsl(int kind, uint64_t key, const char *text);
+
+// ---- kirbyplay1230: pictures on demand, recipes the agent can fetch ----
+// The picture chord: Minus + D-pad Down held together (buttons in pad_map.h's PAD_ bits). With `on`, 1 the
+// moment both are down (a shot wanted), 0 otherwise; *held carries the state between polls. NX_WII_SHOT_CHORD=1.
+int nx_wii_shot_chord(int on, uint32_t buttons, int *held);
+enum { NX_WII_SHOT_CHORD_MAX = 24 };  // Shots a run may take this way (each ~4 MB on the card).
+// A new shader recipe, as text the agent can fetch from the run folder (nxremote GETs .txt only): appended to
+// <run_folder>/recipes-harvest-NN.txt, NN from 00, a new file once one passes NX_WII_HARVEST_CHUNK bytes. Each
+// file starts "H <header hex>" (the shaders.bin header) and has one "R <record hex>" line a recipe. Nothing
+// outside an nxremote run (no run folder, or run_folder == root). 0 written, -1 not.
+enum { NX_WII_HARVEST_CHUNK = 256 << 10 };
+int nx_wii_recipe_harvest(const char *run_folder, const char *root, const void *header, size_t header_bytes, const void *record,
+                          size_t record_bytes);
+// gx_deko.c: take a picture at the next present (the chord); 0 once the run's NX_WII_SHOT_CHORD_MAX are taken.
+int nx_wii_shot_request(void);

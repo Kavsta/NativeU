@@ -56,6 +56,13 @@ uint32_t pad_shake_buttons(PadLayout layout, const PadButtonMap *map);
 // sideways, the remote's length runs along the controller's x.
 void pad_remote_axes(const float pad[3], int sideways, float remote[3]);
 
+// The Switch's six-axis sensor (nn::hid axes, g read as gravity's pull, turns a second) into SDL's axes,
+// g and degrees a second (pad_map.c says how).
+void pad_from_nx_sixaxis(const float nx_accel[3], const float nx_turns[3], float accel[3], float gyro[3]);
+// pad_remote_axes with the remote's front at the controller's left when held sideways (front_left), as a
+// Wii Remote is held sideways with the D-pad under the left thumb; else the same as pad_remote_axes.
+void pad_remote_axes_front_left(const float pad[3], int sideways_held, int front_left, float remote[3]);
+
 // The pointer from the gyro, and which way is down from the accelerometer.
 typedef struct {
   float x, y;           // Where it points, -1 to 1 across the screen, y growing down.

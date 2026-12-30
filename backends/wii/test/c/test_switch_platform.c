@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "../../platform/switch/src/nx_wii.h"
 #include "../../platform/switch/src/nx_census.h"
@@ -300,6 +301,71 @@ static void thread_lines(void) {
   CHECK(nx_wii_run_glsl_path(text, 20, "r", 1, 1) == -1 && nx_wii_run_glsl_path(text, sizeof text, "", 1, 1) == -1);
 }
 
+
+// kirbyplay1230: the picture chord and the recipe harvest files.
+static void shot_chord_and_harvest(const char *folder) {
+  enum { MINUS = 1 << 9, DOWN = 1 << 15, A = 1 };
+  int held = 0;
+  CHECK(nx_wii_shot_chord(0, MINUS | DOWN, &held) == 0 && !held);  // Word off: never.
+  CHECK(nx_wii_shot_chord(1, MINUS, &held) == 0);
+  CHECK(nx_wii_shot_chord(1, DOWN | A, &held) == 0);
+  CHECK(nx_wii_shot_chord(1, MINUS | DOWN | A, &held) == 1 && held);  // The moment both are down.
+  CHECK(nx_wii_shot_chord(1, MINUS | DOWN, &held) == 0);              // Held: one shot.
+  CHECK(nx_wii_shot_chord(1, MINUS, &held) == 0 && !held);
+  CHECK(nx_wii_shot_chord(1, MINUS | DOWN, &held) == 1);              // Again after letting go.
+  char run[300], path[400], text[600];
+  snprintf(run, sizeof run, "%s/harvest-run", folder);
+  mkdir(run, 0777);
+  const uint8_t header[3] = {0x57, 0x00, 0xff}, record[2] = {0x0a, 0xb1};
+  CHECK(nx_wii_recipe_harvest(0, "root", header, 3, record, 2) == -1);
+  CHECK(nx_wii_recipe_harvest("", "root", header, 3, record, 2) == -1);
+  CHECK(nx_wii_recipe_harvest(run, run, header, 3, record, 2) == -1);  // Not an nxremote run.
+  CHECK(nx_wii_recipe_harvest(run, "root", header, 3, record, 0) == -1);
+  CHECK(nx_wii_recipe_harvest(run, "root", header, 3, record, 2) == 0);
+  CHECK(nx_wii_recipe_harvest(run, "root", header, 3, record + 1, 1) == 0);
+  snprintf(path, sizeof path, "%s/recipes-harvest-00.txt", run);
+  FILE *file = fopen(path, "rb");
+  CHECK(file != 0);
+  if (file) {
+    size_t n = fread(text, 1, sizeof text - 1, file);
+    text[n] = 0;
+    fclose(file);
+    CHECK(!strcmp(text, "H 5700ff\nR 0ab1\nR b1\n"));
+  }
+  // An empty chunk (a crash after fopen) still gets its header line.
+  {
+    char empty_run[320], empty[400];
+    snprintf(empty_run, sizeof empty_run, "%s/harvest-empty", folder);
+    mkdir(empty_run, 0777);
+    snprintf(empty, sizeof empty, "%s/recipes-harvest-00.txt", empty_run);
+    FILE *made = fopen(empty, "wb");
+    if (made) fclose(made);
+    CHECK(nx_wii_recipe_harvest(empty_run, "root", header, 3, record, 2) == 0);
+    made = fopen(empty, "rb");
+    if (made) {
+      size_t n = fread(text, 1, sizeof text - 1, made);
+      text[n] = 0;
+      fclose(made);
+      CHECK(!strcmp(text, "H 5700ff\nR 0ab1\n"));
+    }
+  }
+  // A full chunk: the next record starts file 01 with its own header line.
+  file = fopen(path, "ab");
+  static char filler[NX_WII_HARVEST_CHUNK];
+  memset(filler, 'x', sizeof filler);
+  if (file) fwrite(filler, 1, sizeof filler, file), fclose(file);
+  CHECK(nx_wii_recipe_harvest(run, "root", header, 3, record, 2) == 0);
+  snprintf(path, sizeof path, "%s/recipes-harvest-01.txt", run);
+  file = fopen(path, "rb");
+  CHECK(file != 0);
+  if (file) {
+    size_t n = fread(text, 1, sizeof text - 1, file);
+    text[n] = 0;
+    fclose(file);
+    CHECK(!strcmp(text, "H 5700ff\nR 0ab1\n"));
+  }
+}
+
 int main(int count, char **arguments) {
   thread_lines();
   clock_words();
@@ -315,6 +381,7 @@ int main(int count, char **arguments) {
   shader_keys();
   dirnames();
   window();
+  shot_chord_and_harvest(count > 1 ? arguments[1] : ".");
   if (!failures) printf("switch platform: all passed\n");
   return failures != 0;
 }
