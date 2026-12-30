@@ -922,6 +922,19 @@ void test_yoshi_fast_profile() {
     test::require(has(direct.vars, "NWIIU_UNIFORM_DIRECT", "1") && has(direct.vars, "NWIIU_MTL_DRAW_DIRECT", "1") &&
                       !has(fast.vars, "NWIIU_UNIFORM_DIRECT", "1") && !has(fast.vars, "NWIIU_MTL_DRAW_DIRECT", "1"),
                   "yoshi-direct adds UNIFORM_DIRECT + MTL_DRAW_DIRECT");
+    // macyoshi-1230: yoshi-4k = yoshi-direct + MetalFX spatial 3x present (opt-in); no internal res scale, no
+    // deferred present (latency), and no other profile picks up the upscaler.
+    const auto k4 = title_profile_vars("yoshi-4k", path.c_str());
+    test::require(k4.found && k4.error.empty() && k4.vars.size() == direct.vars.size() + 4, "yoshi-4k parses");
+    for (const auto& [k, v] : direct.vars)
+        test::require(has(k4.vars, k.c_str(), v.c_str()), "yoshi-4k keeps every yoshi-direct row: " + k);
+    test::require(has(k4.vars, "NWIIU_UPSCALE", "metalfx") && has(k4.vars, "NWIIU_UPSCALE_SCALE", "3") &&
+                      has(k4.vars, "NWIIU_UPSCALE_ZEROCOPY", "1") && has(k4.vars, "NWIIU_UPSCALE_SHARPEN", "0.3"),
+                  "yoshi-4k: MetalFX 3x zero-copy with sharpen 0.3");
+    for (const char* k : {"NWIIU_RES_SCALE", "NWIIU_UPSCALE_DEFER"})
+        for (const auto& [kk, vv] : k4.vars) test::require(kk != k, std::string("yoshi-4k does not set ") + k);
+    for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
+        for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_UPSCALE", "only yoshi-4k sets NWIIU_UPSCALE");
     // macbest: the Mac play card (shared runtime words of the Switch card) + grid recovery, in yoshi-fast only.
     const auto card = title_profile_vars("yoshi-mac-card", path.c_str());
     test::require(card.found && card.error.empty() && card.vars.size() >= 40, "yoshi-mac-card parses");

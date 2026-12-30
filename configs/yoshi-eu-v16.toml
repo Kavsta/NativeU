@@ -330,6 +330,18 @@ base = "yoshi-fast"
 NWIIU_UNIFORM_DIRECT = "1"
 NWIIU_MTL_DRAW_DIRECT = "1"
 
+# macyoshi-1230 (NWIIU_PROFILE=yoshi-4k, macOS Metal; opt-in, default off): yoshi-direct + MetalFX spatial upscale of
+# the presented 1280x720 TV frame to 3x = 3840x2160 (a 4K TV gets 1:1 pixels; smaller drawables are scaled down by the
+# SDL present). The game itself still renders at 720p (no RES_SCALE). Zero-copy IOSurface ring + our 0.3 sharpen as in
+# color-splash-fast. No NWIIU_UPSCALE_DEFER: it would add one frame of present latency (USER-approved for Color Splash
+# only). Same switch as the Mac menu "Upscaler > MetalFX (3x)", but with the zero-copy path the menu alone does not set.
+[env_profile.yoshi-4k]
+base = "yoshi-direct"
+NWIIU_UPSCALE = "metalfx"
+NWIIU_UPSCALE_SCALE = "3"
+NWIIU_UPSCALE_ZEROCOPY = "1"
+NWIIU_UPSCALE_SHARPEN = "0.3"
+
 # nxspeed 2026-12-22: Switch play profile (NWIIU_PROFILE=yoshi-nx in sdmc:/switch/nxport-yoshi/env.txt). The same
 # Mac-validated speed sets as yoshi-fast, minus what has no deko3d meaning or costs Switch memory:
 #  - SHADER_OPTIMIZE / MSL_SCALAR_REGS off: Switch shaders are the offline DKSH of the plain SPIR-V (keyed by
