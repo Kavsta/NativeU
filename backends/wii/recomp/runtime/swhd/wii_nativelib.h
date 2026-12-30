@@ -72,7 +72,12 @@ static inline int nl_gqr0_floats(const Cpu* c) {
  *    apart (as memory sees them: the mirrors masked), or it returns 0 with nothing written and the double loop runs.
  *    Measured [kirbyaxframe]: A57 model (llvm-mca) 838 -> 230 cycles a sample; M4 4.1 -> 1.25 us a frame.
  * Off unless the word is "1" (wii_nativelib.c reads it with the rows' words). Not where floats evaluate wider. */
-extern volatile unsigned char wii_nl_ax_fx_fast;
+extern volatile unsigned char wii_nl_ax_fx_fast;  /* 1 on; 2 check: both loops on every frame, compared (wii_nativelib.c) */
+/* the check (word 2, dev runs): the spans' bytes before; the single-precision loop's bytes and state after; then the
+ * double loop runs on the bytes as they were and its result is compared (NaN against NaN alike) */
+void wii_nl_fx_save(const uint8_t* B, const uint64_t* lo, const uint64_t* hi, const uint8_t* ints, int n);
+void wii_nl_fx_swap(uint8_t* B, const uint32_t* state, int words);
+void wii_nl_fx_compare(const uint8_t* B, const uint32_t* state, int words);
 #ifndef NL_REVERB_F32_HIT
 #define NL_REVERB_F32_HIT() ((void)0)  /* tests count the frames the single-precision loop took */
 #endif
@@ -107,13 +112,14 @@ static inline __attribute__((always_inline)) void nl_v_st(uint8_t* a, uint8_t* b
     const uint32_t x = u[0], y = u[1], z = u[2];
     memcpy(a, &x, 4); memcpy(b, &y, 4); memcpy(c, &z, 4);
 }
-/* n spans [lo, hi) as memory sees them: none overlaps another (sorted in place) */
-static inline int nl_spans_apart(uint64_t* lo, uint64_t* hi, int n) {
+/* n spans [lo, hi) as memory sees them: none overlaps another (sorted in place, with their tags) */
+static inline int nl_spans_apart(uint64_t* lo, uint64_t* hi, uint8_t* tag, int n) {
     for (int i = 1; i < n; i++) {
         const uint64_t l = lo[i], h = hi[i];
+        const uint8_t g = tag[i];
         int j = i;
-        while (j > 0 && lo[j - 1] > l) { lo[j] = lo[j - 1]; hi[j] = hi[j - 1]; j--; }
-        lo[j] = l; hi[j] = h;
+        while (j > 0 && lo[j - 1] > l) { lo[j] = lo[j - 1]; hi[j] = hi[j - 1]; tag[j] = tag[j - 1]; j--; }
+        lo[j] = l; hi[j] = h; tag[j] = g;
     }
     for (int i = 1; i < n; i++)
         if (hi[i - 1] > lo[i]) return 0;
@@ -130,22 +136,26 @@ static inline int nl_reverb_frame_f32(uint8_t* B, uint32_t zero_at, double magic
     if (!NL_REVERB_F32) return 0;
     const uint32_t N = 96, BUF = 96 * 4;
     uint64_t lo[34], hi[34];
-    int n = 0;
-#define NL_SPAN(a, bytes) (lo[n] = (a) & 0x3fffffffu, hi[n] = lo[n] + (uint64_t)(bytes), n++)
+    uint8_t ints[34];  /* 1: int32 samples (the buffers), 0: floats (the lines, the zero) */
+    int n = 0, is_buf = 0;
+#define NL_SPAN(a, bytes) (lo[n] = (a) & 0x3fffffffu, hi[n] = lo[n] + (uint64_t)(bytes), ints[n] = (bytes) == BUF && is_buf, n++)
     for (int ch = 0; ch < 3; ch++) {
         NL_SPAN(eb[ch], 4ull * elen);
         if (plen) NL_SPAN(pb[ch], 4ull * plen);
         for (int k = 0; k < 3; k++) NL_SPAN(cb[ch][k], 4ull * clen[k]);
         for (int k = 0; k < 2; k++) NL_SPAN(ab[ch][k], 4ull * alen[k]);
         NL_SPAN(lb[ch], 4ull * llen[ch]);
+        is_buf = 1;
         NL_SPAN(in[ch], BUF);
         if (snd) NL_SPAN(snd[ch], BUF);
         if (bus) NL_SPAN(bus[ch], BUF);
+        is_buf = 0;
     }
     NL_SPAN(zero_at, 4);
 #undef NL_SPAN
-    if (!nl_spans_apart(lo, hi, n)) return 0;
+    if (!nl_spans_apart(lo, hi, ints, n)) return 0;
     NL_REVERB_F32_HIT();
+    if (__builtin_expect(wii_nl_ax_fx_fast == 2, 0)) wii_nl_fx_save(B, lo, hi, ints, n);
     /* the constants as floats, from their bits (a signalling NaN kept, as single_to_double keeps it) */
     const float eg0 = nl_ldp(B + ((st + 0x20) & 0x3fffffffu)), eg1 = nl_ldp(B + ((st + 0x24) & 0x3fffffffu));
     const float eg2 = nl_ldp(B + ((st + 0x28) & 0x3fffffffu));
@@ -378,10 +388,21 @@ static inline int nl_axfx_reverb_kernel(Cpu* c, int32_t k_one, int32_t k_k1, int
     double f2_0 = c->f[2], f2_1 = c->p[2];
     uint32_t r3 = send ? snd[1] : r3_in;
     if (outb) r3 = bus[0];
+    int fx_check = 0;
+    if (wii_nl_ax_fx_fast == 2) {  /* the check: the single-precision loop on copies, then the double loop for real */
+        uint32_t k_in[3] = {in[0], in[1], in[2]}, k_snd[3] = {snd[0], snd[1], snd[2]}, k_bus[3] = {bus[0], bus[1], bus[2]};
+        uint32_t k[20] = {r3, ei[0], ei[1], ei[2], pi, ci[0], ci[1], ci[2], ai[0], ai[1], li[0], li[1], li[2], lp[0], lp[1], lp[2]};
+        double k_f2_0 = f2_0, k_f2_1 = f2_1;
+        fx_check = nl_reverb_frame_f32(B, r2 + (uint32_t)k_zero, magic, f4, f5, f6, st, elen, plen, clen, alen, llen, eb, pb, cb, ab, lb,
+                                       k_in, send ? k_snd : NULL, outb ? k_bus : NULL, &k[0], &k[1], &k[4], &k[5], &k[8], &k[10], &k[13],
+                                       &k_f2_0, &k_f2_1);
+        memcpy(&k[16], &k_f2_0, 8); memcpy(&k[18], &k_f2_1, 8);
+        if (fx_check) wii_nl_fx_swap(B, k, 20);
+    } else
     if (wii_nl_ax_fx_fast && nl_reverb_frame_f32(B, r2 + (uint32_t)k_zero, magic, f4, f5, f6, st, elen, plen, clen, alen, llen, eb, pb, cb, ab, lb,
                                                  in, send ? snd : NULL, outb ? bus : NULL, &r3, ei, &pi, ci, ai, li, lp, &f2_0, &f2_1)) {
-        /* WII_RECOMP_AX_FX_FAST: the samples done in single precision (the same bytes and registers) */
-    } else
+        goto nl_reverb_done;  /* WII_RECOMP_AX_FX_FAST: the samples done in single precision (the same bytes and registers) */
+    }
     for (uint32_t s = 0; s < N; s++) {
         uint32_t tmp[3];
         for (int ch = 0; ch < 3; ch++) {
@@ -489,6 +510,12 @@ static inline int nl_axfx_reverb_kernel(Cpu* c, int32_t k_one, int32_t k_k1, int
         for (int k = 0; k < 3; k++) if (++ci[k] >= clen[k]) ci[k] = 0;
         for (int k = 0; k < 2; k++) if (++ai[k] >= alen[k]) ai[k] = 0;
     }
+    if (__builtin_expect(fx_check, 0)) {
+        uint32_t k[20] = {r3, ei[0], ei[1], ei[2], pi, ci[0], ci[1], ci[2], ai[0], ai[1], li[0], li[1], li[2], lp[0], lp[1], lp[2]};
+        memcpy(&k[16], &f2_0, 8); memcpy(&k[18], &f2_1, 8);
+        wii_nl_fx_compare(B, k, 20);
+    }
+nl_reverb_done:
     /* the state's indices and lowpass values, as the game's code leaves them */
     for (int k = 0; k < 3; k++) {
         nl_wr32(B, st + 0x0C + 4u * k, ei[k]);

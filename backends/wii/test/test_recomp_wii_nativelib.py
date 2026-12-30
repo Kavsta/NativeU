@@ -742,6 +742,8 @@ class Runtime(unittest.TestCase):
     ("            r2_1 = (double)f2;\n            r2_0", "            r2_0"),
     ("if (plen) nl_v_st(P[0] + p0, P[1] + p0, P[2] + p0, vx);", ""),
     ("    if (wii_nl_ax_fx_fast && nl_reverb_frame_f32(", "    if (nl_reverb_frame_f32("),
+    ("        nl_wrp(I[0] + 4u * s, (uint32_t)ppc_fctiwz((double)(f9 * og)));", "        nl_wrp(I[0] + 4u * s, (uint32_t)ppc_fctiwz((double)(f9 * og)) ^ (f9 < 0));"),
+    ("    *f2_0 = r2_0; *f2_1 = r2_1;", "    *f2_0 = u64_as_f64(f64_as_u64(r2_0) ^ 1); *f2_1 = r2_1;"),
     ("for (int k = 0; k < 2; k++) if (++ax[k] >= alen[k]) ax[k] = 0;\n        for (int ch", "for (int k = 0; k < 2; k++) if (++ax[k] > alen[k]) ax[k] = 0;\n        for (int ch"),
     ]
 

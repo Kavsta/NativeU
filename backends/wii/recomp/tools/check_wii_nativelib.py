@@ -122,6 +122,9 @@ const int swhd_table_count;
 volatile unsigned char wii_nl_state[64];
 volatile unsigned char wii_nl_count = 1;
 volatile unsigned char wii_nl_ax_fx_fast;  /* the reverb: every other pair of rounds with WII_RECOMP_AX_FX_FAST=1 */
+void wii_nl_fx_save(const uint8_t* B, const uint64_t* lo, const uint64_t* hi, const uint8_t* ints, int n) { (void)B; (void)lo; (void)hi; (void)ints; (void)n; abort(); }
+void wii_nl_fx_swap(uint8_t* B, const uint32_t* state, int words) { (void)B; (void)state; (void)words; abort(); }
+void wii_nl_fx_compare(const uint8_t* B, const uint32_t* state, int words) { (void)B; (void)state; (void)words; abort(); }
 static int apart;  /* this reverb round: no line or buffer laid over another (so the single-precision loop may run) */
 static unsigned long hits[64], falls[64];
 static int gx_kind;  /* a gx_* row is under test */
@@ -685,6 +688,7 @@ int main(int argc, char** argv) {
                 if (tries > 1000) { printf("%s: no input the body takes\n", T[t].row); return 4; }
             }
             int n = T[t].kind == 0 || T[t].kind == 21 ? 20000 : 2000000;
+            if (T[t].kind == 0) memcpy(snap, ppc_ptr(ARENA), ASIZE);
             /* the first call may have used the input up: made again (tries as above, the generator's state differs) */
             uint32_t first = 0, dirty = IS_FLUSH(t) ? 0x0400041Du : 0;
             wii_nl_count = 0;  /* no counters: as a run without WII_NATIVE_COUNT */
@@ -693,6 +697,7 @@ int main(int argc, char** argv) {
             for (int rep = 0; rep < 5; rep++)
                 for (int k = 0; k < arms; k++) {
                     wii_nl_ax_fx_fast = k == 2;
+                    if (T[t].kind == 0) memcpy(ppc_ptr(ARENA), snap, ASIZE);  /* every arm and rep from the same lines */
                     struct timespec a, b; Cpu x = c;
                     clock_gettime(CLOCK_MONOTONIC, &a);
                     for (int i = 0; i < n; i++) {

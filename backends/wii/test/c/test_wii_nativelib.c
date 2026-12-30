@@ -11,6 +11,7 @@
 
 // WII_RECOMP_AX_FX_FAST: frames the reverb's single-precision loop took (test_reverb_f32)
 static unsigned long reverb_f32_hits;
+void wii_nl_fx_counts(unsigned long long out[4]);
 #define NL_REVERB_F32_HIT() (reverb_f32_hits++)
 #include "swhd/swhd_glue.h"
 #include "swhd/wii_nativelib.h"
@@ -520,7 +521,7 @@ static uint32_t xf(int tame) {
 }
 #define RV_MEM 0x80400000u   // the test's heap: state, constants, tables, buffers, lines
 #define RV_SIZE 0x40000u
-static uint32_t rv_heap;
+static uint32_t rv_heap, rv_ints_lo, rv_ints_hi;  // the buffers (int32 samples): compared exactly
 static uint32_t rv_take(uint32_t bytes, int gap) { uint32_t a = rv_heap; rv_heap += bytes + (gap ? 4u * (xr() % 5) : 0); return a; }
 static uint32_t rv_line(uint32_t n, int tame) {
   uint32_t a = rv_take(4 * n, xr() & 1);
@@ -549,6 +550,7 @@ static void rv_make(Cpu* c, int tame, int send, int outb, int pre) {
     for (int k = 0; k < 2; k++) w32(st + 0x98 + 8 * ch + 4 * k, rv_line(r32(st + 0xB8 + 4 * k), tame));
     w32(st + 0xC8 + 4 * ch, rv_line(n, tame));
   }
+  rv_ints_lo = rv_heap - RV_MEM;
   for (int t = 0; t < 3; t++)
     for (int k = 0; k < 3; k++) {
       uint32_t b = rv_take(96 * 4, xr() & 1);
@@ -558,10 +560,11 @@ static void rv_make(Cpu* c, int tame, int send, int outb, int pre) {
         w32(b + 4 * i, v);
       }
     }
+  rv_ints_hi = rv_heap - RV_MEM;
   w32(st + 0x138, send ? tabs + 12 : 0);
   w32(st + 0x13C, outb ? tabs + 24 : 0);
   w32(r2 - 16, tame ? fbits(1.0f) : xf(0)); w32(r2 - 12, xf(tame)); w32(r2 - 8, xf(tame));
-  w32(r2 - 32, 0x43300000u); w32(r2 - 28, xr() % 8 ? 0x80000000u : xr()); w32(r2 - 20, xr() % 4 ? 0 : xf(tame));
+  w32(r2 - 32, xr() % 16 ? 0x43300000u : xf(0)); w32(r2 - 28, xr() % 8 ? 0x80000000u : xr()); w32(r2 - 20, xr() % 4 ? 0 : xf(tame));
   memset(c, 0, sizeof *c);
   for (int i = 0; i < 32; i++) { c->f[i] = single_to_double(xf(0)); c->p[i] = single_to_double(xf(0)); }
   c->r[1] = RV_MEM + 0x3F000; c->r[2] = r2; c->r[3] = tabs; c->r[4] = st; c->lr = 0x80001234u; c->ctr = 77;
@@ -585,8 +588,8 @@ static int rv_same(Cpu* c, int* fast, const char* what) {
   // A NaN against a NaN is alike (as check_wii_nativelib.py counts them): the compiler may swap a + or *'s operands
   // in either loop, and which NaN's bits come out follows the order. No sample can show it: a NaN reaches the
   // output only through fctiwz (0x80000000 whatever its bits) and nothing compares one.
-  for (int i = 0; i < 32; i++) {
-    if (isnan(on.f[i]) && isnan(off.f[i])) on.f[i] = off.f[i];
+  for (int i = 0; i < 32; i++) {  // f2's first half holds fctiwz's bits (a NaN as a double): exactly
+    if (i != 2 && isnan(on.f[i]) && isnan(off.f[i])) on.f[i] = off.f[i];
     if (isnan(on.p[i]) && isnan(off.p[i])) on.p[i] = off.p[i];
   }
   int at = -1;
@@ -595,7 +598,8 @@ static int rv_same(Cpu* c, int* fast, const char* what) {
     if (!memcmp(rv_off + i, m + i, 4)) continue;
     uint32_t a, b; memcpy(&a, rv_off + i, 4); memcpy(&b, m + i, 4);
     a = __builtin_bswap32(a); b = __builtin_bswap32(b);
-    if ((a & 0x7f800000u) == 0x7f800000u && (a & 0x7fffffu) && (b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffffu)) { rv_nan_pairs++; continue; }
+    const int ints = (uint32_t)i >= rv_ints_lo && (uint32_t)i < rv_ints_hi;
+    if (!ints && (a & 0x7f800000u) == 0x7f800000u && (a & 0x7fffffu) && (b & 0x7f800000u) == 0x7f800000u && (b & 0x7fffffu)) { rv_nan_pairs++; continue; }
     at = i;
   }
   int same = r_on == r_off && !memcmp(&on, &off, sizeof on) && at < 0;
@@ -604,6 +608,9 @@ static int rv_same(Cpu* c, int* fast, const char* what) {
           memcmp(&on, &off, sizeof on) ? "differ" : "alike", at, at >= 0 ? "" : " (none)");
   return same;
 }
+#if defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
 #if defined(__aarch64__)
 static uint64_t fpcr_get(void) { uint64_t v; __asm__ volatile("mrs %0, fpcr" : "=r"(v)); return v; }
 static void fpcr_set(uint64_t v) { __asm__ volatile("msr fpcr, %0" : : "r"(v)); }
@@ -613,10 +620,14 @@ static void test_reverb_f32(void) {
   int fast, ran = 0, refused = 0, rounds = 3000;
 #if defined(__aarch64__)
   const uint64_t fpcr0 = fpcr_get();
+#elif defined(__x86_64__)
+  const unsigned csr0 = _mm_getcsr();
 #endif
   for (int i = 0; i < rounds; i++) {
 #if defined(__aarch64__)
     fpcr_set(i % 5 == 4 ? fpcr0 | (1ull << 24) : fpcr0);  // FZ now and then: both loops flush alike
+#elif defined(__x86_64__)
+    _mm_setcsr(i % 5 == 4 ? csr0 | 0x8040u : csr0);      // FTZ + DAZ now and then
 #endif
     rv_make(&c, i & 1, xr() % 3 == 0, xr() % 3 == 0, xr() % 3 != 0);
     if (!rv_same(&c, &fast, "random effect")) { printf("  (round %d)\n", i); break; }
@@ -624,6 +635,8 @@ static void test_reverb_f32(void) {
   }
 #if defined(__aarch64__)
   fpcr_set(fpcr0);
+#elif defined(__x86_64__)
+  _mm_setcsr(csr0);
 #endif
   CHECK(ran == rounds, "every apart effect takes the single-precision loop: %d of %d", ran, rounds);
   if (getenv("RV_DEBUG")) printf("  reverb f32: %d rounds, NaN-against-NaN words %lu\n", rounds, rv_nan_pairs);
@@ -654,6 +667,47 @@ static void test_reverb_f32(void) {
   rv_make(&c, 1, 0, 0, 0);
   w32(st + 0x44 + 4, r32(st + 0x44) + 4 * r32(st + 0x74));  // ch0 comb 1 right after ch0 comb 0
   CHECK(rv_same(&c, &fast, "touching lines") && fast, "touching lines take the single-precision loop");
+  // word 2 (the check for dev runs): the double loop's result, both loops compared and found alike
+  unsigned long long k0[4], k1[4];
+  wii_nl_fx_counts(k0);
+  int checked = 0;
+  for (int i = 0; i < 200; i++) {
+    rv_make(&c, i & 1, xr() % 3 == 0, xr() % 3 == 0, xr() % 3 != 0);
+    memcpy(rv_snap, ppc_ptr(RV_MEM), RV_SIZE);
+    Cpu off = c, chk = c;
+    wii_nl_ax_fx_fast = 0; reverb(&off);
+    memcpy(rv_off, ppc_ptr(RV_MEM), RV_SIZE);
+    memcpy(ppc_ptr(RV_MEM), rv_snap, RV_SIZE);
+    unsigned long h0 = reverb_f32_hits;
+    wii_nl_ax_fx_fast = 2; reverb(&chk); wii_nl_ax_fx_fast = 0;
+    checked += reverb_f32_hits != h0;
+    CHECK(!memcmp(&off, &chk, sizeof off) && !memcmp(rv_off, ppc_ptr(RV_MEM), RV_SIZE), "check word: the double loop's bytes and registers exactly (round %d)", i);
+  }
+  wii_nl_fx_counts(k1);
+  CHECK(checked == 200 && k1[0] - k0[0] == 200 && k1[1] - k0[1] == 200 && k1[2] == k0[2], "check word: %llu frames, %llu alike, %llu differ",
+        k1[0] - k0[0], k1[1] - k0[1], k1[2] - k0[2]);
+  // and it sees a difference: a word changed between the two loops' results
+  {
+    uint8_t* B = GUEST_BASE;
+    uint64_t lo = 0x00500000u, hi = lo + 64;
+    uint32_t st[20] = {0};
+    const uint8_t zero_tag = 1;  // samples: compared exactly
+    memset(B + lo, 0x11, 64);
+    wii_nl_fx_save(B, &lo, &hi, &zero_tag, 1);
+    memset(B + lo, 0x22, 64);                  // "the single-precision loop's" bytes
+    wii_nl_fx_swap(B, st, 20);
+    CHECK(B[lo] == 0x11, "check word: the bytes put back before the double loop");
+    memset(B + lo, 0x22, 64); B[lo + 8] = 0x23;  // "the double loop's": one word off
+    wii_nl_fx_counts(k0);
+    wii_nl_fx_compare(B, st, 20);
+    wii_nl_fx_counts(k1);
+    CHECK(k1[2] == k0[2] + 1, "check word: a differing word is counted");
+    wii_nl_fx_save(B, &lo, &hi, &zero_tag, 1); wii_nl_fx_swap(B, st, 20);
+    st[3] = 1;                                   // the same bytes, an index off
+    wii_nl_fx_compare(B, st, 20);
+    wii_nl_fx_counts(k0);
+    CHECK(k0[2] == k1[2] + 1, "check word: a differing index is counted");
+  }
   // the busy frame and the guards are the word's too: nothing changes
   rv_make(&c, 1, 0, 0, 1);
   w32(st + 0x10C, 6);
@@ -667,6 +721,11 @@ int main(void) {
   test_concat();
   test_reverb();
   test_reverb_f32();
+  // the word through the rows' decision (once a run): exactly "1" turns it on
+  setenv("WII_RECOMP_AX_FX_FAST", "1", 1);
+  wii_nl_on(0);
+  CHECK(wii_nl_ax_fx_fast == 1, "WII_RECOMP_AX_FX_FAST=1 read with the rows' words");
+  wii_nl_ax_fx_fast = 0;
   test_gx();
   test_memory();
   test_strings();
