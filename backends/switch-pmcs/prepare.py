@@ -27,6 +27,13 @@ VARIANT_TREES = {
 }
 
 
+# Opt-in Color Splash source snapshots. The default shared and player pins stay reproducible.
+FOUNTAIN_TREES = {
+    "lab": "3b1fa7dcd33b4b68248c993b704c93c5ee810f1a",
+    "player": "ab0a14a1013f4a97f9a9888d58efdab5aa91668c",
+}
+
+
 def install(root, dest, rel, mode="100644"):
     path = Path(rel)
     src, dst = root / path, dest / path
@@ -59,11 +66,14 @@ def apply_local_overlay(dest, overlay):
     return rows
 
 
-def prepare(dest, title="pmcs", cache=None, local_overlay=None, variant="lab"):
+def prepare(dest, title="pmcs", cache=None, local_overlay=None, variant="lab", fountain=False):
     if title not in ("pmcs", "yoshi"):
         raise ValueError("Unknown Switch title")
     if variant not in VARIANT_TREES or (variant != "lab" and title != "pmcs"):
         raise ValueError("Player and clock-test variants require Color Splash EU")
+    if fountain and (title != "pmcs" or variant not in FOUNTAIN_TREES):
+        raise ValueError("The fountain fixes require Color Splash EU lab or player")
+    verified_tree = (FOUNTAIN_TREES if fountain else VARIANT_TREES)[variant]
     dest = dest.expanduser().resolve()
     if dest.is_relative_to(HERE.parents[1]):
         raise ValueError("Choose a fresh directory outside the NativeU checkout")
@@ -114,11 +124,20 @@ def prepare(dest, title="pmcs", cache=None, local_overlay=None, variant="lab"):
             git("add", "--", *extra)
             git("diff", "--cached", "--check", SHARED_TREE)
             verify(VARIANT_TREES[variant])
+        if fountain:
+            fixes = HERE / "variants" / "fountain"
+            subprocess.run(["git", "-C", dest, "update-index", "-q", "--refresh"], env=env,
+                           check=False)
+            git("apply", "--index", "--whitespace=error", str(fixes / "common.patch"))
+            if variant == "lab":
+                git("apply", "--index", "--whitespace=error", str(fixes / "queue.patch"))
+            git("diff", "--cached", "--check", VARIANT_TREES[variant])
+            verify(verified_tree)
         if local_overlay is not None:
             added = apply_local_overlay(dest, local_overlay)
             git("add", "--force", "--", *added)
             print(f"Local overlay: {len(added)} file(s), tree {git('write-tree')} (not a player build)")
-    print(f"Verified {TITLE_NAMES[title]} source tree {VARIANT_TREES[variant]}\n"
+    print(f"Verified {TITLE_NAMES[title]} source tree {verified_tree}\n"
           f"Build from {dest} with -DYEXP_TITLE={title}"
           + (" -DYEXP_DEV_TOOLS=ON (developer build)" if local_overlay is not None else ""))
 
@@ -132,7 +151,11 @@ if __name__ == "__main__":
                         help="a developer's own tool folder outside NativeU (local-paths.txt), added after verification")
     parser.add_argument("--variant", choices=tuple(VARIANT_TREES), default="lab",
                         help="Color Splash EU source layer (player, clock-test); the default lab is the shared tree")
+    parser.add_argument("--fountain", action="store_true",
+                        help="apply the PMCS vertex, pacing and mask fixes (lab or player only)")
     args = parser.parse_args()
+    if args.fountain and (args.title != "pmcs" or args.variant not in FOUNTAIN_TREES):
+        parser.error("--fountain requires --title pmcs with --variant lab or player")
     if args.title != "pmcs" and args.variant != "lab":
         parser.error("--variant player and clock-test require --title pmcs")
-    prepare(args.destination, args.title, args.cache, args.local_overlay, args.variant)
+    prepare(args.destination, args.title, args.cache, args.local_overlay, args.variant, args.fountain)

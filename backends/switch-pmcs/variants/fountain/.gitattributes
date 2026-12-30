@@ -1,0 +1,3 @@
+# The first space in unified diff context is syntax. prepare.py checks the
+# resulting source with both git apply --whitespace=error and git diff --check.
+*.patch whitespace=-blank-at-eol,-space-before-tab

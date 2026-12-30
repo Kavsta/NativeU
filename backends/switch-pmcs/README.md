@@ -17,6 +17,10 @@ The camera and uniform test covered the opening and dialogue. The incoming camer
 
 The native preset now keeps changed shader values in separate memory. The [dialogue regression check](docs/PMCS-HANDHELD.md#check-dialogue-and-character-rendering) found no more flashes in the sampled frames. Both hardware repeats showed normal character colours. The earlier white streaks were intermittent, so keep checking them. The source tools reproduce the private packs locally from matching inputs.
 
+## Reproduce the Switch 1 fountain comparison
+
+Add `--fountain` to the lab or player preparation command for the [Ruddy Road and frame pacing fixes](docs/FOUNTAIN-RETEST.md). The fixed 720p lab comparison averaged **23.82 FPS** at the fountain with the pacing change enabled and **17.49 FPS** with it disabled. The original preparation commands still reproduce the earlier sources.
+
 ## Prepare a local source tree
 
 From the NativeU repository root, use Python 3.11 or later and Git. Choose a new directory outside this checkout with an existing parent.
