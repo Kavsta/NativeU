@@ -18,9 +18,11 @@ static const char *GOOD =
 enum { MEM = 0x4000, R13 = 0x10000 };
 static uint32_t mem[MEM / 4];
 static int reads_fail_at = -1;  // a row number whose words can't be read
+static uint32_t fail_address = 1, game_work = 0x2000;
 static uint32_t rd(void *ctx, uint32_t a, int *ok) {
   (void)ctx;
-  if (a == R13 - 0x2388) return 0x2000;
+  if (a == fail_address) return *ok = 0, 0;
+  if (a == R13 - 0x2388) return game_work;
   if (a >= MEM || (a & 3) || (reads_fail_at >= 0 && a >= 0x3000 + 0x30u * (uint32_t)reads_fail_at &&
                               a < 0x3000 + 0x30u * (uint32_t)(reads_fail_at + 1))) return *ok = 0, 0;
   return mem[a / 4];
@@ -68,6 +70,17 @@ int main(void) {
   CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 0 4 8 12\n", &p, why, sizeof why));
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nlevel_from -1\n", &p, why, sizeof why));
   CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nwhat 1\n", &p, why, sizeof why) && strstr(why, "what"));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nlevel_from x\n", &p, why, sizeof why));
+  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nlevel_from 0\n", &p, why, sizeof why) && !p.level_from);
+  CHECK(!nx_goto_profile_parse("hook 80058428\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nhook 80058428\nstage_table 8 0 3 16 0 4\n", &p, why, sizeof why));
+  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 128 8 0 4\n", &p, why, sizeof why));
+  CHECK(nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 0 4 8 256\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 0 4 8 260\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 0 4 4 8\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 0 4 8 14\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4\nconfig 2 4 8 12\n", &p, why, sizeof why));
+  CHECK(!nx_goto_profile_parse("hook 80058428 enter_code\nstage_table 8 0 3 16 0 4 1 2 3 4 5\n", &p, why, sizeof why));
   // ---- targets ----
   NxGotoTarget t;
   CHECK(nx_goto_target_parse("stage102", 8, &t) && t.number == 102 && !t.code && t.section == 1);
@@ -110,7 +123,13 @@ int main(void) {
   CHECK(!strcmp(text, "stage/stage102/"));
   nx_goto_mark_part(7, text, sizeof text);
   CHECK(!strcmp(text, "stage/stage007/"));
+  nx_goto_mark_part(999, text, sizeof text);
+  CHECK(!strcmp(text, "stage/stage999/"));
   nx_goto_target_parse("stage102/2", 10, &t);
+  nx_goto_describe(&t, 0x7E202001u, 999, text, sizeof text);
+  CHECK(!strcmp(text, "stage999/2 (~  ?)"));
+  nx_goto_describe(&t, 0x1F7F4141u, 1, text, sizeof text);
+  CHECK(!strcmp(text, "stage001/2 (??AA)"));
   nx_goto_describe(&t, code("SN12"), 102, text, sizeof text);
   CHECK(!strcmp(text, "stage102/2 (SN12)"));
   nx_goto_describe(&t, 0, 102, text, sizeof text);
@@ -128,12 +147,26 @@ int main(void) {
   CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 0, &row));  // nothing asked (number 0 = the ROOM row's: never by number)
   CHECK(!nx_goto_find(&p, rd, 0, R13 + 4, 0, 102, &row));  // the game work not readable
   mem[(0x2000 + 0x5F8) / 4] = 0;
+  mem[0x60 / 4] = code("SN12"), mem[0x64 / 4] = 102;  // what a table at 0 would hold: never read
   CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 102, &row));  // no table yet
   table();
   reads_fail_at = 1;
   CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 102, &row));  // a row not readable
   CHECK(nx_goto_find(&p, rd, 0, R13, 0, 100, &row) && row.index == 0);
   reads_fail_at = -1;
+  game_work = 0;
+  mem[0x5F8 / 4] = 0x3000;  // what a game work at 0 would point to: never read
+  CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 102, &row));  // no game work yet
+  game_work = 0x2000;
+  fail_address = 0x2000 + 0x5F8;
+  CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 102, &row));  // its table word not readable
+  fail_address = 0x3000 + 4;
+  CHECK(!nx_goto_find(&p, rd, 0, R13, code("SN11"), 0, &row));  // row 0's number not readable
+  fail_address = 1;
+  p.code_at = 4, p.number_at = 0;  // swapped fields: the code is read at +CODE
+  CHECK(!nx_goto_find(&p, rd, 0, R13, code("SN11"), 0, &row));
+  CHECK(nx_goto_find(&p, rd, 0, R13, 101, 0, &row) && row.index == 1 && row.number == code("SN11"));
+  p.code_at = 0, p.number_at = 4;
   p.count = 2;
   CHECK(!nx_goto_find(&p, rd, 0, R13, 0, 102, &row));  // past COUNT rows: not looked at
   p.count = 4;
