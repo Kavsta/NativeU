@@ -164,6 +164,11 @@ struct FakeBackend {
             if (p.info.id == id) return p.info;
         return {id, "", mp::Kind::full, "gone"};
     }
+    bool present(uint32_t id) const {
+        for (const auto& p : pads)
+            if (p.info.id == id) return true;
+        return false;
+    }
     void* open(uint32_t id) {
         ++open_count[id];
         return reinterpret_cast<void*>(static_cast<uintptr_t>(id));
@@ -301,6 +306,59 @@ void test_playtest_xbox_duplicate_and_flap() {
     test::require(players.assigner().device(1) == 4 && players.aliases() == 0, "alias gone: P2 unchanged");
 }
 
+void test_review_alias_cases() {
+    constexpr uint32_t kXbox = 0x045E0B13u;
+    // two real pads of the same model on one driver: two players
+    FakeBackend be;
+    be.plug_as(1, "Xbox", kXbox, 'h');
+    be.plug_as(2, "Xbox", kXbox, 'h');
+    mp::Players<FakeBackend> two(be, 4);
+    two.start(0);
+    test::require(two.assigner().device(0) == 1 && two.assigner().device(1) == 2 && two.aliases() == 0,
+                  "same model, same driver: not merged");
+    // each has its own second-driver view; each view belongs to its own pad
+    be.plug_as(3, "Xbox", kXbox, 'm');
+    two.on_added(3, 100);
+    be.plug_as(4, "Xbox", kXbox, 'm');
+    two.on_added(4, 110);
+    test::require(two.aliases() == 2 && !two.assigner().live(2), "one alias per pad and driver");
+    be.unplug(2);
+    two.on_removed(2, 200);
+    test::require(two.assigner().device(1) == 4 && two.assigner().device(0) == 1,
+                  "P2's own second view takes P2 (not P1's view)");
+    // the first pad's 'h' device goes: its own 'm' view (id 3) takes P1
+    be.unplug(1);
+    two.on_removed(1, 300);
+    test::require(two.assigner().device(0) == 3 && two.aliases() == 0, "P1's view takes P1");
+
+    // a late ADDED for a device already gone is ignored
+    FakeBackend late;
+    mp::Players<FakeBackend> lp(late, 4);
+    lp.start(0);
+    lp.on_added(42, 10);
+    test::require(!lp.assigner().live(0) && lp.assigner().waiting() == 0, "late ADDED of a vanished device: ignored");
+
+    // the duplicate of a waiting pad is not queued as a second player; it
+    // becomes the pad when the waiting device goes
+    FakeBackend full;
+    full.plug_as(1, "A", 0x1, 'h');
+    full.plug_as(2, "B", 0x2, 'h');
+    mp::Players<FakeBackend> fp(full, 2);
+    fp.start(0);
+    full.plug_as(3, "Xbox", kXbox, 'h');
+    fp.on_added(3, 10);
+    full.plug_as(4, "Xbox", kXbox, 'm');
+    fp.on_added(4, 20);
+    test::require(fp.assigner().waiting() == 1 && fp.aliases() == 1, "duplicate of a waiting pad: merged");
+    full.unplug(3);
+    fp.on_removed(3, 30);
+    test::require(fp.assigner().waiting() == 1 && fp.aliases() == 0, "its other view waits in its place");
+    full.unplug(2);
+    fp.on_removed(2, 40);
+    fp.tick(2100);
+    test::require(fp.assigner().device(1) == 4, "and gets the slot once one frees (after the hold)");
+}
+
 void test_hold_and_pin() {
     mp::Assigner a(4);
     a.added(dev(1, "p1"), true, 0);
@@ -311,6 +369,22 @@ void test_hold_and_pin() {
     a.removed(3, 4000);
     test::require(a.added(dev(5, "x"), true, 4100) == 3, "a just-freed slot is held too: never-used first");
     test::require(a.added(dev(6, "y"), true, 4200) == 2, "full otherwise: the held slot is used rather than wait");
+
+    // NWIIU_PLAYERS=2, P2 playing, P1's pad just went: a newcomer waits for the hold, then gets P1
+    FakeBackend be;
+    be.plug_as(1, "P1 pad", 0x1, 'h');
+    be.plug_as(2, "P2 pad", 0x2, 'h');
+    mp::Players<FakeBackend> two(be, 2);
+    two.start(0);
+    be.unplug(1);
+    two.on_removed(1, 1000);
+    be.plug_as(3, "other", 0x3, 'h');
+    two.on_added(3, 1200);
+    test::require(two.p1_device() == 0 && two.assigner().waiting() == 1, "P1 held: the newcomer waits");
+    two.tick(2500);
+    test::require(two.p1_device() == 0, "still held at 1.5 s");
+    two.tick(3001);
+    test::require(two.p1_device() == 3 && two.assigner().waiting() == 0, "hold over: the waiting pad is P1");
 
     mp::Assigner pin(4);
     pin.set_p1_pin("Xbox");
@@ -561,6 +635,7 @@ int main() {
     test_glue_fake_sdl();
     test_playtest_xbox_duplicate_and_flap();
     test_hold_and_pin();
+    test_review_alias_cases();
 #ifndef MAC_PLAYERS_PURE
     test_guest_two_players();
     test_guest_four_players();
