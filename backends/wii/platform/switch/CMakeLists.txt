@@ -282,6 +282,9 @@ if(NX_WII_PGO_GEN)
     message(STATUS "switch: profile: instrumented build, stamp ${_pgo_stamp}")
     set_source_files_properties(${S}/nx_pgo.c PROPERTIES COMPILE_DEFINITIONS "NX_WII_PGO_STAMP=\"${_pgo_stamp}\"")
     target_sources(wii_runtime_nx PRIVATE ${S}/nx_pgo.c)
+    # libgcov's indirect-call profiler with libnx's thread pointer (src/nx_pgo_tls.c). It goes in the program itself, so
+    # it is not instrumented and it comes before -lgcov in the link.
+    target_sources(${NX_WII_NAME} PRIVATE ${S}/nx_pgo_tls.c)
     foreach(_t ${_pgo_targets})
         target_compile_options(${_t} PRIVATE -fprofile-generate -fprofile-update=single)
         target_compile_definitions(${_t} PRIVATE NX_WII_PGO_GEN)
