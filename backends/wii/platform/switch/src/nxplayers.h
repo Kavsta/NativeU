@@ -15,7 +15,8 @@
 //    at the start) splits by itself into two single Joy-Cons held sideways, 0.3 s after it shows, when a player slot is
 //    free (auto_split, NX_JOY_AUTOSPLIT, default on). Put back on the console they are player 1's handheld again.
 //    By hand: SL + SR of a pair held 0.5 s splits it; a left and a right single Joy-Con both holding SL + SR 1.5 s merge
-//    back into one pair, which then stays a pair (no auto split) until it disconnects; 1.5 s of quiet after either.
+//    back into one pair, which then stays a pair (no auto split) until it is gone 1 s; in a grip (SL / SR covered) the
+//    left one's L or ZL and the right one's R or ZR held together 1.5 s merge as well; 1.5 s of quiet after either.
 //  - the system's controller applet (pairing a new Pro Controller, re-ordering) only as a fallback, on a chord:
 //    L + R + Minus held 1 s without Plus (handheld too; a single Joy-Con: SL + SR + its Plus / Minus). Plus held too is
 //    the runtimes' exit chord (L + R + Plus + Minus), never the applet. After the applet every button still held (the
@@ -128,6 +129,10 @@ typedef struct {
     int reordered;             // the applet re-numbered the ids: the next binding follows No1..No8 first
     int auto_split;            // a Joy-Con pair splits by itself (nxp_init: 0; the glue sets NX_JOY_AUTOSPLIT, default 1)
     int auto_off[NXP_PADS];    // this id's pair stays a pair (asked once, merged by hand, the applet's): until it goes
+    uint64_t gone_since[NXP_PADS];   // (review 2) ms + 1 since the id showed nothing (auto_off re-armed after 1 s of it)
+    uint64_t grip_since[NXP_PADS];   // (review 2) ms + 1 since a single held its grip merge button (left L/ZL, right R/ZR)
+    int grip_fired[NXP_PADS];
+    uint64_t held_back[NXP_PADS];    // (12-30 HW) ms + 1 since Joy-Cons showed while handheld is still there, unbound
 } Nxp;
 
 // What the exit does to give the console its Joy-Cons back (nxp_restore_plan): NXP_OP_DUAL a = an npad id (0..7) to
@@ -170,7 +175,7 @@ extern "C" {
 #endif
 
 #define NXP_JOYS (NXP_STYLE_JOYDUAL | NXP_STYLE_JOYLEFT | NXP_STYLE_JOYRIGHT)
-static const uint64_t kNxpAutoSplitMs = 300, kNxpSplitMs = 500, kNxpMergeMs = 1500, kNxpAppletMs = 1000, kNxpQuietMs = 1500, kNxpSwapMs = 1000,
+static const uint64_t kNxpGoneMs = 1000, kNxpAutoSplitMs = 300, kNxpSplitMs = 500, kNxpMergeMs = 1500, kNxpAppletMs = 1000, kNxpQuietMs = 1500, kNxpSwapMs = 1000,
                       kNxpGraceMs = 5000;  // a controller that waited for a slot takes one freed only after this
 
 int nxp_players_word(const char* v) {
@@ -265,6 +270,8 @@ void nxp_reset_slots(Nxp* s) {
     memset(s->prev_style, 0, sizeof s->prev_style);
     // what is still held from the applet (the chord, the button that closed it) is no press and no new gesture
     for (int d = 0; d < NXP_DEVICES; d++) s->swallow[d] = 1, s->hold_fired[d] = 1, s->applet_fired[d] = 1;
+    for (int d = 0; d < NXP_PADS; d++) s->grip_fired[d] = 1;
+    memset(s->gone_since, 0, sizeof s->gone_since);  // (review 3) an old absence does not re-arm the applet's pairs
     for (int d = 0; d < NXP_PADS; d++) s->auto_off[d] = 1;  // the pairs the player left in the applet stay pairs
     s->reordered = 1;
 }
@@ -329,7 +336,9 @@ static int nxp_split_held(const NxpDevice* d) {
     return nxp_both(d->buttons, NXP_LEFT_SL, NXP_LEFT_SR) || nxp_both(d->buttons, NXP_RIGHT_SL, NXP_RIGHT_SR);
 }
 static int nxp_applet_held(const NxpDevice* d) {
-    if (nxp_single(d->style)) return nxp_split_held(d) && (d->buttons & (NXP_PLUS | NXP_MINUS));
+    // (review 2) not with a stick click: a sideways single's exit chord (yexp) is SL + SR + Minus / Plus + its stick
+    if (nxp_single(d->style))
+        return nxp_split_held(d) && (d->buttons & (NXP_PLUS | NXP_MINUS)) && !(d->buttons & (NXP_STICKL | NXP_STICKR));
     return (d->buttons & NXP_L) && (d->buttons & NXP_R) && (d->buttons & NXP_MINUS) && !(d->buttons & NXP_PLUS);
 }
 
@@ -337,8 +346,11 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
     NxpAction act = {NXP_ACT_NONE, -1, -1};
     char line[160];
     int d, i;
-    for (d = 0; d < NXP_PADS; d++)
-        if (!dev[d].style) s->auto_off[d] = 0;  // a pair that comes again (taken off again) splits again
+    for (d = 0; d < NXP_PADS; d++) {  // a pair that comes again (taken off again) splits again: gone 1 s, not a blip
+        if (!dev[d].style && !s->gone_since[d]) s->gone_since[d] = now_ms + 1;
+        if (s->gone_since[d] && nxp_held_ms(s->gone_since[d], now_ms) >= kNxpGoneMs) s->auto_off[d] = 0;
+        if (dev[d].style) s->gone_since[d] = 0;
+    }
     // 1. leaves: the slot stays the player's, for the same controller (or the Joy-Cons) coming back
     for (i = 0; i < s->max_players; i++) {
         if (!s->slot_live[i]) continue;
@@ -376,9 +388,29 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
     s->reordered = 0;
     for (int k = 0; k < NXP_DEVICES; k++) {
         d = order[k];
-        if (!dev[d].style || nxp_slot_of(s, d) >= 0) continue;
-        i = nxp_choose(s, d, dev[d].style, s->prev_style[d] != 0, now_ms);
+        if (!dev[d].style || nxp_slot_of(s, d) >= 0) {
+            if (d < NXP_PADS) s->held_back[d] = 0;
+            continue;
+        }
+        // (12-30 HW, "3 controllers") a Joy-Con pair that shows while the console's handheld is still there is most likely those
+        // Joy-Cons taken off a moment early: held back up to 1 s (no player 2 that joins and leaves again); when handheld
+        // goes meanwhile they are player 1 at once (the swap rule); still there after 1 s, they are someone else's
+        const int was_held = d < NXP_PADS && s->held_back[d] != 0;
+        int own = 0;  // (a controller back in its own kept slot is not held back)
+        for (int k2 = 0; k2 < s->max_players; k2++) own |= s->slot_dev[k2] == d && !s->slot_live[k2];
+        if (d < NXP_PADS && dev[d].style == NXP_STYLE_JOYDUAL && !own) {
+            int handheld_live = 0;  // (bound before this poll: Joy-Cons there with it from the start are someone else's)
+            for (int k2 = 0; k2 < s->max_players; k2++)
+                handheld_live |= s->slot_live[k2] && (s->slot_style[k2] & NXP_STYLE_HANDHELD) && s->slot_since[k2] < now_ms;
+            if (handheld_live) {
+                if (!s->held_back[d]) s->held_back[d] = now_ms + 1;
+                if (nxp_held_ms(s->held_back[d], now_ms) < kNxpSwapMs) continue;
+            }
+        }
+        // (a held-back controller is no waiting one: it may take handheld's freed slot at once, the swap rule)
+        i = nxp_choose(s, d, dev[d].style, s->prev_style[d] != 0 && !was_held, now_ms);
         if (i < 0) {
+            if (d < NXP_PADS) s->held_back[d] = 0;
             if (!s->prev_style[d]) {
                 snprintf(line, sizeof line, "[players] %s (%s) connected, but all %d players are taken", nxp_dev_name(d),
                          nxp_style_name(dev[d].style), s->max_players);
@@ -388,6 +420,7 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
         }
         const int returning = s->slot_dev[i] == d || (s->slot_dev[i] >= 0 && nxp_swapped(s, i, dev[d].style));
         s->slot_dev[i] = d, s->slot_live[i] = 1, s->slot_style[i] = dev[d].style, s->slot_since[i] = now_ms;
+        if (d < NXP_PADS && s->held_back[d]) s->slot_since[i] = s->held_back[d] - 1, s->held_back[d] = 0;  // there since
         s->slot_new[i] = !returning;
         snprintf(line, sizeof line, "[players] P%d: %s, %s", i + 1, nxp_dev_name(d), nxp_style_name(dev[d].style));
         nxp_say(log, user, line);
@@ -419,8 +452,8 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
     if (s->max_players > 1) {
         int merge_left = -1, merge_right = -1, free_slot = 0;
         const int quiet = now_ms < s->quiet_until;
-        for (i = 0; i < s->max_players; i++)
-            if (!s->slot_live[i]) free_slot = 1;
+        for (i = 0; i < s->max_players; i++)  // (review 2) a slot whose owner just slept is not free for a split yet
+            if (nxp_open(s, i, -1, 1, now_ms)) free_slot = 1;
         for (d = 0; d <= NXP_HANDHELD; d++) {
             const NxpDevice* x = &dev[d];
             const int applet = x->style && nxp_applet_held(x);
@@ -464,22 +497,41 @@ NxpAction nxp_update(Nxp* s, const NxpDevice dev[NXP_DEVICES], uint64_t now_ms, 
                 else merge_right = d;
             }
         }
+        // (review 2/3) a grip covers SL / SR: a left single's L or ZL and a right single's R or ZR held together 1.5 s merge
+        // too (buttons a sideways single leaves unmapped: the game sees nothing, no pause)
+        {
+            int grip_left = -1, grip_right = -1;
+            for (d = 0; d < NXP_PADS; d++) {
+                const NxpDevice* x = &dev[d];
+                const int grip = nxp_single(x->style) && !nxp_split_held(x) &&
+                                 (((x->style & NXP_STYLE_JOYLEFT) && (x->buttons & (NXP_L | NXP_ZL))) ||
+                                  ((x->style & NXP_STYLE_JOYRIGHT) && (x->buttons & (NXP_R | NXP_ZR))));
+                if (!grip) s->grip_since[d] = 0, s->grip_fired[d] = 0;
+                else if (!s->grip_since[d]) s->grip_since[d] = now_ms + 1;
+                if (grip && !s->grip_fired[d] && !quiet && nxp_held_ms(s->grip_since[d], now_ms) >= kNxpMergeMs) {
+                    if (x->style & NXP_STYLE_JOYLEFT) grip_left = d;
+                    else grip_right = d;
+                }
+            }
+            if (grip_left >= 0 && grip_right >= 0 && (merge_left < 0 || merge_right < 0)) {
+                merge_left = grip_left, merge_right = grip_right;
+                s->grip_fired[grip_left] = s->grip_fired[grip_right] = 1;
+            }
+        }
         if (merge_left >= 0 && merge_right >= 0 && act.kind == NXP_ACT_NONE) {
             act.kind = NXP_ACT_MERGE, act.a = merge_left, act.b = merge_right;
             s->hold_fired[merge_left] = s->hold_fired[merge_right] = 1;
             s->auto_off[merge_left] = 1;  // merged by hand: it stays a pair
-            snprintf(line, sizeof line, "[players] %s + %s: SL + SR held on both, the Joy-Cons join as one pair",
+            s->swallow[merge_left] = s->swallow[merge_right] = 1;  // (review 3) the held buttons are the gesture's, not the game's
+            snprintf(line, sizeof line, "[players] %s + %s: held on both (SL + SR, or L / ZL + R / ZR in a grip), the Joy-Cons join as one pair",
                      nxp_dev_name(merge_left), nxp_dev_name(merge_right));
             nxp_say(log, user, line);
         }
         // Joy-Cons held apart are two players: a pair bound 0.3 s splits by itself (once a showing; a free slot)
         for (i = 0; i < s->max_players && s->auto_split && free_slot && !quiet && act.kind == NXP_ACT_NONE; i++) {
             d = s->slot_dev[i];
-            // (harness 12-30, the HW "3 controllers") while the console's handheld is still there, a newly come pair may be
-            // those Joy-Cons a moment early (step 1 moves it to handheld's player): it waits out that 1 s first
-            int handheld_live = 0;
-            for (int k = 0; k < s->max_players; k++) handheld_live |= s->slot_live[k] && (s->slot_style[k] & NXP_STYLE_HANDHELD);
-            const uint64_t wait_ms = handheld_live && s->slot_new[i] ? kNxpSwapMs + 1 : kNxpAutoSplitMs;
+            // (a pair that showed while handheld was there was held back 1 s, its since its first showing: step 2)
+            const uint64_t wait_ms = kNxpAutoSplitMs;
             if (!s->slot_live[i] || d < 0 || d >= NXP_PADS || s->auto_off[d] || dev[d].style != NXP_STYLE_JOYDUAL ||
                 nxp_held_ms(s->slot_since[i] + 1, now_ms) < wait_ms)
                 continue;
