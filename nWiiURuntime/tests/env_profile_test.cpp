@@ -934,8 +934,8 @@ void test_yoshi_fast_profile() {
                   "yoshi-4k: MetalFX 3x zero-copy, sharpen 0.3, deferred present");
     // macyoshi2p: 2-4 players on the TV profile only (automatic; one controller = as before)
     test::require(has(k4.vars, "NWIIU_PLAYERS", "4"), "yoshi-4k: NWIIU_PLAYERS=4");
-    test::require(has(fast.vars, "NWIIU_PCORE", "1") && has(direct.vars, "NWIIU_PCORE", "1") && has(k4.vars, "NWIIU_PCORE", "1"),
-                  "yoshi-fast / -direct / -4k: NWIIU_PCORE=1 (P-core QoS)");
+    test::require(!has(fast.vars, "NWIIU_PCORE", "1") && has(direct.vars, "NWIIU_PCORE", "1") && has(k4.vars, "NWIIU_PCORE", "1"),
+                  "yoshi-direct / -4k: NWIIU_PCORE=1 (P-core QoS, Mac only: not in yoshi-fast, which yoshi-nx carries)");
     for (const auto* vars : {&plain.vars, &fast.vars, &direct.vars})
         for (const auto& [kk, vv] : *vars) test::require(kk != "NWIIU_PLAYERS", "only yoshi-4k sets NWIIU_PLAYERS");
     for (const char* k : {"NWIIU_RES_SCALE"})
