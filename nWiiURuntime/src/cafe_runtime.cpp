@@ -339,6 +339,15 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
                 ShadowRun& r = shadow_run(owner);
                 if (!r.shadow) return;
                 const uint32_t body = r.shadow->finish_join(memory);
+                // NWIIU_SHADOW_PLAYER_COUNT_PLUS=1 (diagnostic): the live count includes the shadow
+                if (body != 0 && NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_COUNT_PLUS") != nullptr) {
+                    try {
+                        const uint32_t st = memory.read32(r.shadow->spec().stage, 0);
+                        const uint32_t at = st + r.shadow->spec().count;
+                        memory.write32(at, memory.read32(at, 0) + 1, 0);
+                    } catch (const GuestFault&) {
+                    }
+                }
                 std::fprintf(stderr, "SHADOW joined body=%08X %s (spawn #%llu)\n", body, body != 0 ? "ok" : "FAILED",
                              static_cast<unsigned long long>(r.shadow->spawns()));
                 if (dump && body != 0) {
