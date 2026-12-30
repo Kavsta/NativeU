@@ -12,6 +12,8 @@
 //                            the three channels side by side (swhd/wii_nativelib.h nl_reverb_frame_f32: the same bytes)
 //   WII_RECOMP_AX_FX_FAST=2  a check for dev runs: both loops on every frame of the real game, the double loop's
 //                            result kept, the two compared ("[native] ax fx check: ..." every 1000 frames and at exit)
+//   WII_NATIVE_BSPLINE_CHECK=1  (kirbyyarnnative) a check for dev runs: every call of the row bspline2_eval both ways,
+//                            the game's code and the body, compared and timed ("[native] bspline check: ..." lines)
 // Titles without rows never call in here.
 #include <ctype.h>
 #include <stdint.h>
@@ -24,6 +26,7 @@
 volatile unsigned char wii_nl_state[WII_NL_MAX_ROWS];
 volatile unsigned char wii_nl_count;
 volatile unsigned char wii_nl_ax_fx_fast;
+volatile unsigned char wii_nl_bs_check;
 static unsigned long long calls[WII_NL_MAX_ROWS], fallbacks[WII_NL_MAX_ROWS];
 
 int wii_nl_row_id(const char *name, size_t n) {
@@ -103,6 +106,11 @@ static void decide_now(void) {
     fprintf(stderr, "[native] WII_RECOMP_AX_FX_FAST=%s: %s\n", fx, fx[0] == '1' ? "the reverb's samples in single precision" :
             "check: the reverb's samples both ways on every frame, compared ([native] ax fx check lines)");
   }
+  const char *bs = getenv("WII_NATIVE_BSPLINE_CHECK");
+  if (bs && !strcmp(bs, "1")) {
+    wii_nl_bs_check = 1;
+    fprintf(stderr, "[native] WII_NATIVE_BSPLINE_CHECK=1: bspline2_eval both ways on every call, compared and timed\n");
+  }
   if (count && !strcmp(count, "1") && !wii_nl_count) {
     wii_nl_count = 1;
     atexit(wii_nl_report);
@@ -125,6 +133,38 @@ void wii_nl_hit(int row) {
   if ((++calls[row] & 0x3FFFFu) == 0) wii_nl_report();
 }
 void wii_nl_fallback(int row) { fallbacks[row]++; }
+
+// WII_NATIVE_BSPLINE_CHECK=1 (swhd/wii_nativelib.h nl_bspline2_checked): the counts and the two ways' times. Times
+// over 4096 ticks (an interrupt or another thread ran inside the call) are counted apart, not summed.
+static unsigned long long bs_n[5], bs_timed, bs_long, bs_game_ticks, bs_row_ticks;
+void wii_nl_bs_counts(unsigned long long out[8]) {
+  for (int i = 0; i < 5; i++) out[i] = bs_n[i];
+  out[5] = bs_timed; out[6] = bs_game_ticks; out[7] = bs_row_ticks;
+}
+static void bs_report(void) {
+  double hz = 0;
+#if defined(__aarch64__)
+  uint64_t f; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); hz = (double)f;
+#endif
+  const double k = hz > 0 && bs_timed ? 1e9 / hz / (double)bs_timed : 0;
+  fprintf(stderr, "[native] bspline check: alike %llu, registers differ %llu, memory differs %llu, handed back %llu, not checked %llu; "
+          "timed %llu (long %llu): game's code %.1f ns/call, body %.1f ns/call\n",
+          bs_n[0], bs_n[1], bs_n[2], bs_n[3], bs_n[4], bs_timed, bs_long, (double)bs_game_ticks * k, (double)bs_row_ticks * k);
+}
+void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t span, double t) {
+  static int first = 1;
+  if (first) { first = 0; atexit(bs_report); }
+  if (what < 0 || what > 4) return;
+  bs_n[what]++;
+  if (what == 1 || what == 2) {
+    if (bs_n[1] + bs_n[2] <= 5) fprintf(stderr, "[native] bspline check: %s (span %u, t %a)\n", what == 1 ? "registers differ" : "memory differs", span, t);
+  }
+  if (what <= 2) {
+    if (game_ticks > 4096 || row_ticks > 4096) bs_long++;
+    else { bs_timed++; bs_game_ticks += game_ticks; bs_row_ticks += row_ticks; }
+  }
+  if (what != 4 && ((bs_n[0] + bs_n[1] + bs_n[2] + bs_n[3]) & 0xFFFFu) == 0) bs_report();
+}
 
 // WII_RECOMP_AX_FX_FAST=2: the reverb frame both ways (swhd/wii_nativelib.h). Interrupts run on the game's thread
 // only, so one frame at a time: plain statics.
