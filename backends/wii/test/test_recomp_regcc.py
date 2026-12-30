@@ -82,6 +82,25 @@ def args7_indirect(a):
     sum_callee(a)
 
 
+def relay(a):
+    # h reads only r3 itself (arity 2) and calls g, which reads r3-r9: r5-r9 reach g through the register file,
+    # stored by this caller (g's summary reads them, h's parameters do not hold them)
+    a.enter()
+    set_args(a)
+    a.branch("h", 1)
+    a.word(add(3, 3, 4))
+    a.leave()
+    a.mark_end = a.at
+    a.label("h")
+    a.enter()
+    a.addi(3, 3, 1)
+    a.branch("g", 1)
+    a.leave()
+    a.mark_second = a.at
+    a.label("g")
+    sum_callee(a)
+
+
 def r4_untouched(a):
     # the callee writes r3 only: the caller's r4 after the call is its own (the pair gives it back unchanged)
     a.enter()
@@ -187,6 +206,27 @@ def pass2(a):
     a.blr()
 
 
+def pass_r3(a):
+    # as pass2 with r3/r4, which a fast body always takes as parameters (dirty at its entry): A changes them, B calls
+    # C (struct form) without touching them, C reads them from the register file: B must store them first
+    a.enter()
+    a.addi(3, 3, 5)
+    a.addi(4, 4, 7)
+    a.branch("b", 1)
+    a.leave()
+    a.mark_end = a.at
+    a.label("b")
+    a.enter()
+    a.branch("c", 1)
+    a.leave()
+    a.mark_second = a.at
+    a.label("c")
+    a.word(x31(0, 0, 0, 83))            # mfmsr r0
+    a.word(x31(0, 0, 0, 146))           # mtmsr r0
+    a.word(add(3, 3, 4))
+    a.blr()
+
+
 def maybe_writes(a):
     # g may write r5 (never does: r0 is 0) and f reads r5 after the call (outside the EABI, as Green Hills code does
     # with a callee it knows): f must store r5 before the call, as it reads it back from the register file after
@@ -227,7 +267,8 @@ def cond_and_loop(a):
 
 REGCC_PROGRAMS = [("args7", args7), ("args7_indirect", args7_indirect), ("r4_untouched", r4_untouched),
                   ("tail_chain", tail_chain), ("split_loop", split_loop), ("passthrough", passthrough), ("deep", deep),
-                  ("pass2", pass2), ("maybe_writes", maybe_writes), ("cond_and_loop", cond_and_loop)]
+                  ("pass2", pass2), ("maybe_writes", maybe_writes), ("cond_and_loop", cond_and_loop), ("relay", relay),
+                  ("pass_r3", pass_r3)]
 _BASE_PROGRAMS = base.programs
 
 
@@ -275,6 +316,9 @@ def mutant_swhd(edits):
             text = text.replace(old, new, 1)
         (folder / name).write_text(text)
     return folder
+
+
+TRUST = ("-DWII_SWHD_TRUST_EABI",)
 
 
 def against_emit(t, extra=("-DWII_SWHD_WB_SAVED",), mutate=None):
@@ -337,7 +381,7 @@ def against_off(on, off, extra=("-DWII_SWHD_WB_SAVED",), states=60, runtime=RUNT
 
 
 def fast_bodies(text):
-    return set(re.findall(r"^PpcRet s_([0-9A-F]{8})_rc\(Cpu\* __restrict c, PPC_RC_PARAMS\) \{", text, re.M))
+    return set(re.findall(r"^PpcRet s_([0-9A-F]{8})_rc\(Cpu\* __restrict c, uint32_t r3, uint32_t r4(?:, uint32_t r\d)*\) \{", text, re.M))
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
@@ -388,7 +432,7 @@ class RegccTest(unittest.TestCase):
         for m in re.finditer(r"^PpcRet s_([0-9A-F]{8})_rc\(.*?^\}$", text, re.S | re.M):
             body = m.group(0)
             for tail in re.findall(r"MUSTTAIL return ([^;]*);", body):
-                self.assertRegex(tail, r"^s_[0-9A-F]{8}_rc\(c, PPC_RC_ARGS\)$", m.group(1))
+                self.assertRegex(tail, r"^s_[0-9A-F]{8}_rc\(c, r3, r4(?:, r\d)*\)$", m.group(1))
                 self.assertIn(tail[2:10], fast)
             self.assertNotIn("return;", body.replace("return PPC_RC_RET;", ""), m.group(1))
             self.assertRegex(body, r"PPC_ENTER(_FN)?_RC\(")
@@ -401,7 +445,11 @@ class RegccTest(unittest.TestCase):
             self.assertNotIn("hook_", m.group(0))
         self.assertIn("void s_", text)
         # the direct calls with seven arguments in host registers, the indirect one through the table's entry
-        self.assertIn("_rc(c, PPC_RC_ARGS); r3 = (uint32_t)q_.r3; r4 = (uint32_t)q_.r4;", text)
+        self.assertIn("_rc(c, r3, r4, r5, r6, r7, r8, r9); r3 = (uint32_t)q_.r3; r4 = (uint32_t)q_.r4;", text)
+        # arity: a body takes the arguments its summary may read (r3/r4 always); args7's callee reads all seven
+        self.assertRegex(text, r"PpcRet s_[0-9A-F]{8}_rc\(Cpu\* __restrict c, uint32_t r3, uint32_t r4\) \{")
+        # relay: the caller stores r5-r9 for h's callee, h passes them on from the register file
+        self.assertRegex(text, r"_rc\(c, r3, r4, c->r\[5\], c->r\[6\], c->r\[7\], c->r\[8\], c->r\[9\]\)")
         self.assertIn("PPC_ICALL(c, t)", text)
 
     @unittest.skipUnless(REF_SWHD and REF_TRANSLATE, "needs the reference trees (REGCC_REF_SWHD, REGCC_REF_TRANSLATE)")
@@ -425,6 +473,9 @@ class RegccTest(unittest.TestCase):
         leaves = (self.hot.generated / "swhd_inline_leaves.h").read_text()
         self.assertIn("PpcRet si_", leaves)  # fast leaves inlined in their fast form
         self.ok(against_emit(self.hot, ("-DWII_SWHD_WB_SAVED", "-DWII_SWHD_MEM_INLINE")), "hot")
+
+    def test_same_results_as_off_under_polls_trusting(self):
+        self.ok(against_off(self.on, self.off, extra=TRUST), "TRUST_EABI")
 
     def test_same_results_as_off_under_polls(self):
         r = against_off(self.on, self.off)
@@ -461,16 +512,23 @@ class RegccMutantTest(unittest.TestCase):
         return t
 
     def caught(self, t, runtime=RUNTIME):
-        r1 = against_emit(t)
-        r2 = against_off(t, self.off, runtime=runtime)
-        self.assertTrue(r1.returncode != 0 or r2.returncode != 0,
-                        "the mutant went unnoticed: " + r1.stdout[-1500:] + r2.stdout[-1500:])
+        # WB_SAVED (the title's build) and SAFE_EABI store skipped registers before calls anyway (PPC_WB_SAVED),
+        # which hides a missing store
+        rs = [against_emit(t), against_off(t, self.off, runtime=runtime)]
+        if any(r.returncode != 0 for r in rs):
+            return
+        # the trusting form (no PPC_WB_SAVED stores, which also store what a call's elision skipped): against the
+        # word off in the same form
+        rs.append(against_off(t, self.off, extra=TRUST, runtime=runtime))
+        if rs[-1].returncode != 0:
+            return
+        self.fail("the mutant went unnoticed: " + "".join(r.stdout[-800:] for r in rs))
 
     def test_arguments_not_dirty_at_entry(self):
         # leaflocal: a fast body's arguments taken as already in the register file: no store before a struct-form
         # or indirect callee
         self.caught(self.translated_mutant({"leaflocal.py": [(
-            "d_in[0] = set(regcc.ARGS) if fast is not None else set()", "d_in[0] = set()")]}))
+            "d_in[0] = set(args) if fast is not None else set()", "d_in[0] = set()")]}))
 
     def test_r3_not_from_the_pair(self):
         self.caught(self.translated_mutant({"regcc.py": [("r3 = (uint32_t)q_.r3; r4", "r4")]}))
@@ -480,7 +538,15 @@ class RegccMutantTest(unittest.TestCase):
                                                           "c->r[3] = (uint32_t)q_.r3;")]}))
 
     def test_argument_not_passed(self):
-        self.caught(self.translated_mutant({"regcc.py": [('PASS = "PPC_RC_ARGS"', 'PASS = "r3, r4, r5, r6, r7, r8, 0"')]}))
+        self.caught(self.translated_mutant({"regcc.py": [(
+            'args = ", ".join(("r%d" if n in locals_ else "c->r[%d]") % n for n in sorted(args_of(name)))',
+            'args = ", ".join([("r%d" if n in locals_ else "c->r[%d]") % n for n in sorted(args_of(name))][:-1] + ["0"])')]}))
+
+    def test_relay_without_the_callers_stores(self):
+        # arguments past the callee's parameters that its summary reads: not stored before a fast call
+        self.caught(self.translated_mutant({"leaflocal.py": [(
+            "store = {r for r in dv if (r not in passed and li >> r & 1)", "store = {r for r in dv if (False)")]}))
+
 
     def test_fast_call_stores_too_little(self):
         # r5-r9 the caller reads back after the call (the callee may write them) not stored first
@@ -492,8 +558,8 @@ class RegccMutantTest(unittest.TestCase):
         # the runtime's entry checks poll with the arguments only in locals: the poll's round trip loses them
         t = Translated(ON)
         self.addCleanup(t.close)
-        mutant = ("-DPPC_ENTER_RC(a)=do { if (c->preempt) { swhd_poll(c); PPC_RC_FILL(c); } } while (0)",
-                  "-DPPC_ENTER_FN_RC(a)=do { while (c->preempt) { swhd_poll(c); PPC_RC_FILL(c); } } while (0)")
+        mutant = ("-DPPC_ENTER_RC(a,k)=do { if (c->preempt) { swhd_poll(c); PPC_RC_FILL(c, k); } } while (0)",
+                  "-DPPC_ENTER_FN_RC(a,k)=do { while (c->preempt) { swhd_poll(c); PPC_RC_FILL(c, k); } } while (0)")
         r = against_off(t, self.off, extra=("-DWII_SWHD_WB_SAVED",) + mutant)
         self.assertNotEqual(r.returncode, 0, "the mutant went unnoticed: " + r.stdout[-2000:])
         self.assertEqual(against_off(t, self.off).returncode, 0)  # and the real header passes the same check
