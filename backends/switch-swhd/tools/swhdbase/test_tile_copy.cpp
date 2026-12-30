@@ -28,25 +28,29 @@ struct Surf {
 };
 
 // as copy_surface sets up one side (level 0, slice 0)
-static void make(Surf& s, uint32_t fmt, uint32_t w, uint32_t h, uint32_t tile, uint32_t swizzle, bool depth, uint32_t bpe) {
-    LatteAddrLib::GX2CalculateSurfaceInfo((Latte::E_GX2SURFFMT)fmt, w, h, 1, Latte::E_DIM::DIM_2D,
+static void make(Surf& s, uint32_t fmt, uint32_t w, uint32_t h, uint32_t tile, uint32_t swizzle, bool depth, uint32_t bpe,
+                 uint32_t slice = 0) {
+    const uint32_t layers = slice ? 4 : 1;
+    LatteAddrLib::GX2CalculateSurfaceInfo((Latte::E_GX2SURFFMT)fmt, w, h, layers,
+                                          slice ? Latte::E_DIM::DIM_2D_ARRAY : Latte::E_DIM::DIM_2D,
                                           (Latte::E_GX2TILEMODE)tile, 0, 0, &s.info);
     const auto tm = (Latte::E_HWTILEMODE)s.info.hwTileMode;
     if (Latte::TM_IsMacroTiled(tm))
-        LatteAddrLib::SetupCachedSurfaceAddrInfo(&s.ci, 0, 0, bpe * 8, s.info.pitch, s.info.height, s.info.depth, 1, tm,
+        LatteAddrLib::SetupCachedSurfaceAddrInfo(&s.ci, slice, 0, bpe * 8, s.info.pitch, s.info.height, s.info.depth, 1, tm,
                                                  depth, (swizzle >> 8) & 1, (swizzle >> 9) & 3);
-    s.side = {&s.info, tm, 0, &s.ci, depth, 0};
+    s.side = {&s.info, tm, slice, &s.ci, depth, 0};
     s.swizzle = swizzle;
 }
 
-// an element's offset straight from Cemu's address functions (uncached), independent of tc::element_offset
+// an element's offset straight from Cemu's address functions; for macro-tiled modes the uncached one (independent of
+// tc::element_offset's cached path), for micro-tiled and linear the same function element_offset calls
 static uint32_t ref_offset(const Surf& s, uint32_t x, uint32_t y, uint32_t bpp) {
     const auto tm = s.side.tm;
     if (tm == Latte::E_HWTILEMODE::TM_LINEAR_GENERAL || tm == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)
-        return LatteAddrLib::ComputeSurfaceAddrFromCoordLinear(x, y, 0, 0, bpp, s.info.pitch, s.info.height, s.info.depth);
+        return LatteAddrLib::ComputeSurfaceAddrFromCoordLinear(x, y, s.side.slice, 0, bpp, s.info.pitch, s.info.height, s.info.depth);
     if (!Latte::TM_IsMacroTiled(tm))
-        return LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x, y, 0, bpp, s.info.pitch, s.info.height, tm, s.side.depth);
-    return LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiled(x, y, 0, 0, bpp, s.info.pitch, s.info.height, 1, tm,
+        return LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x, y, s.side.slice, bpp, s.info.pitch, s.info.height, tm, s.side.depth);
+    return LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiled(x, y, s.side.slice, 0, bpp, s.info.pitch, s.info.height, 1, tm,
                                                                s.side.depth, (s.swizzle >> 8) & 1, (s.swizzle >> 9) & 3);
 }
 
@@ -66,10 +70,11 @@ static void fill(std::vector<uint8_t>& v) {
 
 // one copy: w x h elements from a (sw x sh, tile st, swizzle sz) surface into a (dw x dh, dt, dz) one
 static bool same_as_reference(uint32_t bpe, bool depth, uint32_t sw, uint32_t sh, uint32_t st, uint32_t sz, uint32_t dw,
-                              uint32_t dh, uint32_t dt, uint32_t dz, uint32_t w, uint32_t h, uint64_t* tilesOut = nullptr) {
+                              uint32_t dh, uint32_t dt, uint32_t dz, uint32_t w, uint32_t h, uint64_t* tilesOut = nullptr,
+                              uint32_t sslice = 0, uint32_t dslice = 0) {
     Surf s, d;
-    make(s, fmt_of(bpe), sw, sh, st, sz, depth, bpe);
-    make(d, fmt_of(bpe), dw, dh, dt, dz, depth, bpe);
+    make(s, fmt_of(bpe), sw, sh, st, sz, depth, bpe, sslice);
+    make(d, fmt_of(bpe), dw, dh, dt, dz, depth, bpe, dslice);
     if (!tc::eligible(bpe, s.side, d.side)) {
         printf("  not eligible: bpe %u tiles %u -> %u (hw %u -> %u)\n", bpe, st, dt, uint32_t(s.side.tm), uint32_t(d.side.tm));
         return false;
@@ -93,7 +98,7 @@ static bool same_as_reference(uint32_t bpe, bool depth, uint32_t sw, uint32_t sh
 
 int main() {
     const uint32_t thin[] = {2, 4, 5, 6, 8, 9, 10, 12, 14};
-    const uint32_t swz[] = {0x000, 0x100, 0x200, 0x700, 0xD0000};
+    const uint32_t swz[] = {0x000, 0x100, 0x500, 0x700, 0xD0300};
     // every thin pair, every element size, colour and depth order, at a size with edge tiles both ways
     int combos = 0;
     for (uint32_t bpe : {1u, 2u, 4u})
@@ -115,6 +120,10 @@ int main() {
     // a part of the source into a larger destination (the rest of the destination untouched), different swizzles
     CHECK(same_as_reference(2, false, 256, 256, 4, 0x100, 512, 300, 4, 0x600, 200, 130, &tiles));
     CHECK(tiles == (200 / 8) * (128 / 8));
+    // slices of 2D arrays (slice 2 -> slice 3, slice 1 -> a plain 2D surface), with edges
+    for (uint32_t st : thin)
+        CHECK(same_as_reference(2, false, 72, 40, st, 0x300, 72, 40, 4, 0x500, 70, 37, nullptr, 2, 3));
+    CHECK(same_as_reference(4, true, 64, 64, 4, 0x700, 64, 64, 12, 0x100, 64, 64, nullptr, 1, 0));
     // tiny and edge-only copies
     CHECK(same_as_reference(1, false, 7, 5, 4, 0, 9, 9, 4, 0x100, 7, 5, &tiles));
     CHECK(tiles == 0);

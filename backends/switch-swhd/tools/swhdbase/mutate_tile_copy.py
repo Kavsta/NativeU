@@ -24,6 +24,7 @@ MUTATIONS = [
      "memcpy(dst + offset(s, x, y, bpp), src + offset(d, x, y, bpp), run);"),
     ("edge offsets of the source side", "memcpy(dst + offset(d, x, y, bpp), src + offset(s, x, y, bpp), bytesPerElement);",
      "memcpy(dst + offset(s, x, y, bpp), src + offset(s, x, y, bpp), bytesPerElement);"),
+    ("slice ignored", "return element_offset(*s.info, s.tm, x, y, s.slice, bpp,", "return element_offset(*s.info, s.tm, x, y, 0, bpp,"),
     ("macro tiled as micro", "if (!Latte::TM_IsMacroTiled(tm))", "if (true)"),
     ("8-byte elements accepted", "bytesPerElement == 4;", "bytesPerElement == 4 || bytesPerElement == 8;"),
     ("3-byte elements accepted", "bytesPerElement == 1 || bytesPerElement == 2", "bytesPerElement == 1 || bytesPerElement == 2 || bytesPerElement == 3"),
