@@ -35,6 +35,8 @@ The script fetches the pinned scbl-nx base and assembles the shared Switch tree 
 
 This ID is for the default lab. Choose [`--variant player`](docs/PLAYER.md) for manual play or [`--variant clock-test`](docs/FOUNTAIN.md) to reproduce the timing experiment. Each variant layer (`variants/<name>/`) applies on the verified shared tree and has its own tree check (player `a1062f8e465ee64191bd918eb4526b41a29e0bf0`, clock-test `2524077d639c44a2b0d6f432442187eca8d79651`). The player excludes the experimental clock. Woolly World uses the unchanged default path.
 
+**Hardware check of this tree (stock 307.2 MHz GPU, automated opening route, A-B-A):** the Color Splash build from this tree held 30.0 FPS (median frame 33.31 ms, render thread 13.16 ms, main thread 10.26 ms), the same as both runs of the previous Color Splash tree (30.0 FPS, 33.31–33.34 ms, 13.33–13.37 ms, 10.25–10.27 ms). No shaders compiled during play. The unhandled command-buffer packets that the previous tree logged during the movie and preload are gone. The only remaining gaps are the clear rectangles at boot, which stay off for Color Splash.
+
 The Color Splash movie, audio and renderer units that this backend first shipped as 36 additions and a 23-file patch are now part of [the shared Switch sources](../switch-swhd/source-paths.txt), behind title hooks so a Woolly World build leaves them out. `tools/test_switch_swhd_sync.py` checks that every one of those paths is still carried. The checkout intentionally shows the changes against the detached scbl-nx base. Keep private build outputs outside version control.
 
 ## Review and reproduce
