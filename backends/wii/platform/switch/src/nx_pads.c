@@ -179,8 +179,8 @@ void pads_start(void) {
   if (nxp_players > 1) {
     nxp_host_start(&nxp, nxp_players);
     nx_wii_log("controllers: NX_PLAYERS=%d: each controller its own player (single Joy-Cons sideways%s); SL + SR on a Joy-Con pair "
-               "splits it, L + R + Minus 1 s opens the controller applet%s",
-               nxp_players, nxp.core.rotate_single ? "" : ", NX_JOY_ROTATE=0: unturned", nxp.synth ? "; NX_P2_SYNTH=1: scripted P2" : "");
+               "splits it (a pair taken off splits by itself%s), L + R + Minus 1 s opens the controller applet%s",
+               nxp_players, nxp.core.rotate_single ? "" : ", NX_JOY_ROTATE=0: unturned", nxp.core.auto_split ? "" : ": NX_JOY_AUTOSPLIT=0, off", nxp.synth ? "; NX_P2_SYNTH=1: scripted P2" : "");
   } else {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   }

@@ -130,6 +130,25 @@ MUTATIONS = [
     ("glue: stop failures not counted", "if (R_FAILED(rc)) failed++;", ""),
     ("glue: stop done never set", "    __atomic_store_n(&h->stop_done, 1, __ATOMIC_SEQ_CST);\n}", "}"),
     ("glue: synth never", "if (h->synth && now - h->start_ms >= h->synth_start_ms)", "if (0)"),
+    # USER 12-30 HW: Joy-Cons taken off split by themselves
+    ("no auto split", "act.kind = NXP_ACT_SPLIT, act.a = d;\n            snprintf(line, sizeof line, \"[players] P%d: %s, Joy-Cons", "act.kind = NXP_ACT_NONE, act.a = d;\n            snprintf(line, sizeof line, \"[players] P%d: %s, Joy-Cons"),
+    ("auto split at once", "nxp_held_ms(s->slot_since[i] + 1, now_ms) < wait_ms", "0"),
+    ("auto split every poll", "            s->auto_off[d] = 1;  // asked once", "            (void)0;  // asked once"),
+    ("auto split without room", "s->auto_split && free_slot && !quiet", "s->auto_split && !quiet"),
+    ("auto split in the quiet", "s->auto_split && free_slot && !quiet", "s->auto_split && free_slot"),
+    ("auto split whatever the word", "s->auto_split && free_slot", "free_slot"),
+    ("auto split of any style", "dev[d].style != NXP_STYLE_JOYDUAL ||\n", "!dev[d].style ||\n"),
+    ("hand merge auto split again", "            s->auto_off[merge_left] = 1;", "            (void)0;"),
+    ("gone pair stays unsplit", "if (!dev[d].style) s->auto_off[d] = 0;", "if (0) s->auto_off[d] = 0;"),
+    ("applet pairs split", "for (int d = 0; d < NXP_PADS; d++) s->auto_off[d] = 1;", "(void)0;"),
+    ("auto split word ignored", "h->core.auto_split = !(autosplit && autosplit[0] == '0');", "h->core.auto_split = 1;"),
+    ("auto split off by default", "h->core.auto_split = !(autosplit && autosplit[0] == '0');", "h->core.auto_split = autosplit && autosplit[0] == '1';"),
+    ("glue: HW style bits kept", "dev[d].style = padGetStyleSet(p) & NXP_STYLES;", "dev[d].style = padGetStyleSet(p);"),
+    ("SL + SR not logged", "\"[players] %s: SL + SR seen (%s)\"", "\"[players] %s: SL+SR (%s)\""),
+    ("applet chord not logged", "\"[players] %s: L + R + Minus seen (%s)\"", "\"[players] %s: chord (%s)\""),
+    ("glue: call not named", "call = \"hidSetNpadJoyAssignmentModeSingleByDefault\";", "call = \"?\";"),
+    ("auto split races handheld", "handheld_live && s->slot_new[i] ? kNxpSwapMs + 1 : kNxpAutoSplitMs", "kNxpAutoSplitMs"),
+    ("auto split waits for old pairs", "handheld_live && s->slot_new[i] ? kNxpSwapMs", "handheld_live ? kNxpSwapMs"),
 ]
 
 

@@ -34,7 +34,7 @@ static void at_ms(uint64_t ms) { nxfake.now_ns = ms * 1000000ull; }
 static void fresh(void) {
     nxfake_reset();
     g_lines = 0;
-    unsetenv("NX_JOY_ROTATE"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
+    unsetenv("NX_JOY_ROTATE"), unsetenv("NX_JOY_AUTOSPLIT"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
 }
 static void npad(int id, uint32_t style, uint64_t buttons) {
     NxfakeNpad* n = &nxfake.npad[id == NXP_HANDHELD ? 8 : id];
@@ -356,6 +356,55 @@ static void test_stop_races(void) {
     check(nxfake.applet_min == 1, "applet: nobody there: min 1");
 }
 
+// USER 12-30 playtest, end to end through HID: started handheld, Joy-Cons taken off -> two players by themselves.
+// Real HW style sets carry libnx's NpadSystemExt / NpadSystem bits as well: the same with them.
+static void test_user_detach_glue(void) {
+    for (int hwbits = 0; hwbits < 2; hwbits++) {
+        const uint32_t sys = hwbits ? (1u << 29) | (1u << 30) : 0;
+        NxpHost h;
+        memset(&h, 0, sizeof h);
+        fresh();
+        nxp_host_start(&h, 4);
+        check(h.core.auto_split, "NX_JOY_AUTOSPLIT unset: on");
+        npad(NXP_HANDHELD, NXP_STYLE_HANDHELD | sys, 0);
+        at_ms(1000);
+        nxp_host_poll(&h, logger, 0);
+        check(h.core.players[0].device == NXP_HANDHELD, "launched handheld: P1");
+        npad(NXP_HANDHELD, 0, 0), npad(0, NXP_STYLE_JOYDUAL | sys, 0);  // the style set changes on No1, read every poll
+        at_ms(9000);
+        NxpAction a = nxp_host_poll(&h, logger, 0);
+        check(a.kind == NXP_ACT_NONE && h.core.players[0].device == 0, "taken off: the pair seen on No1 at the next poll");
+        at_ms(9300);
+        a = nxp_host_poll(&h, logger, 0);
+        check(a.kind == NXP_ACT_SPLIT && a.a == 0, hwbits ? "auto split with HW's system style bits" : "auto split");
+        nxfake.calls = 0;
+        nxp_host_act(&h, a, logger, 0);
+        check(!strcmp(nxfake_calls(), "hidSetNpadJoyAssignmentModeSingleByDefault(0)"), "taken off: single assignment asked of HID");
+        check(logged("action 1: rc 0x0 (hidSetNpadJoyAssignmentModeSingleByDefault, No1)"), "the assignment call logged");
+        nxfake.npad[0].style |= sys, nxfake.npad[1].style |= sys;
+        at_ms(9320);
+        nxp_host_poll(&h, logger, 0);
+        int live = 0;
+        for (int i = 0; i < 4; i++) live += h.core.players[i].connected;
+        check(live == 2 && h.core.players[0].single && h.core.players[1].single && h.core.players[1].device == 1,
+              "two players sideways, exactly two");
+        npad(0, NXP_STYLE_JOYLEFT | sys, NXP_DOWN);
+        at_ms(9340);
+        nxp_host_poll(&h, logger, 0);
+        check(h.core.players[0].buttons == NXP_A && !h.core.players[1].buttons, "No1's press: P1 alone");
+        nxfake.calls = 0;
+        nxp_host_stop(&h, logger, 0);
+        check(called("hidMergeSingleJoyAsDualJoy(0,1)"), "the exit merges them back");
+    }
+    NxpHost h;
+    memset(&h, 0, sizeof h);
+    fresh();
+    setenv("NX_JOY_AUTOSPLIT", "0", 1);
+    nxp_host_start(&h, 4);
+    unsetenv("NX_JOY_AUTOSPLIT");
+    check(!h.core.auto_split, "NX_JOY_AUTOSPLIT=0: off");
+}
+
 int main(void) {
     test_start();
     test_poll();
@@ -363,6 +412,7 @@ int main(void) {
     test_applet();
     test_stop();
     test_stop_races();
+    test_user_detach_glue();
     g_nxp_exit_host = 0;  // the hosts above were on the stack: the real atexit must not touch them
     printf("nxplayers glue: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

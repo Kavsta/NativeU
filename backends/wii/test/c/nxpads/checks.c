@@ -38,15 +38,17 @@ static int exact(size_t from, const char *line) {
 #define RIGHTJ HidNpadStyleTag_NpadJoyRight
 #define HELD HidNpadStyleTag_NpadHandheld
 
-static void start(int players) {
+static void start_with(int players, int auto_split) {
   char word[4];
   harness_reset();
   snprintf(word, sizeof word, "%d", players);
   setenv("NX_PLAYERS", word, 1);
+  if (!auto_split) setenv("NX_JOY_AUTOSPLIT", "0", 1);
   for (int i = 0; i < PLAYERS; i++) g_attachment[i] = ATTACHMENT_NUNCHUK;
   pads_start();
   drain();
 }
+static void start(int players) { start_with(players, 1); }
 static uint32_t wii(uint32_t pad_bits, PadLayout layout) {
   PadInput in = {0};
   in.buttons = pad_bits;
@@ -185,11 +187,11 @@ static void single_attachment(int p, int first_id) {
   check(g_attachment[p] == ATTACHMENT_NUNCHUK, "and back again");
 }
 static void t_single_p1(void) {
-  start(2);
+  start_with(2, 0);  // a pair that stays a pair (NX_JOY_AUTOSPLIT=0) and singles: the attachment saved and put back
   single_attachment(0, 0);
 }
 static void t_single_p2(void) {
-  start(3);
+  start_with(3, 0);
   plug(HANDHELD, HELD), polls(2);
   single_attachment(1, 1);
   check(g_attachment[0] == ATTACHMENT_NUNCHUK && g_attachment[2] == ATTACHMENT_NUNCHUK, "other players' attachments untouched");
@@ -206,6 +208,22 @@ static void t_split_through_adapter(void) {
   check(g_attachment[0] == ATTACHMENT_NONE && g_attachment[1] == ATTACHMENT_NONE, "both single: nothing plugged in");
 }
 
+// USER 12-30 HW (d63e515): started handheld, Joy-Cons taken off -> one pair on No2 for P1. Now it splits by itself.
+static void t_auto_split(void) {
+  start(2);
+  plug(HANDHELD, HELD), polls(2);
+  size_t m = mark();
+  plug(HANDHELD, 0), plug(1, DUAL);
+  for (int i = 0; i < 30; i++) poll();
+  check(count(m, "hid hidSetNpadJoyAssignmentModeSingleByDefault(1)") == 1, "taken off: the adapter splits the pair by itself");
+  check(count(m, "log [players] P1: No2, Joy-Cons held apart: two players") == 1, "and logs it");
+  polls(5);
+  check(exact(m, "connect 1 1") == 1, "the right Joy-Con joins as P2");
+  check(g_attachment[0] == ATTACHMENT_NONE && g_attachment[1] == ATTACHMENT_NONE, "both single, sideways: nothing plugged in");
+  start_with(2, 0);
+  plug(1, DUAL), polls(40);
+  check(count(0, "hidSetNpadJoyAssignmentModeSingleByDefault") == 0, "NX_JOY_AUTOSPLIT=0: the pair stays one player");
+}
 static void t_p1_disconnect(void) {
   start(2);
   plug(0, FULL), plug(1, FULL), polls(2);
@@ -378,7 +396,7 @@ static void x_handheld_sensor_for_pro(void) {
 static const struct { const char *name; void (*run)(void); } kTests[] = {
   {"join_leave_2", t_join_leave_2}, {"join_leave_3", t_join_leave_3}, {"join_leave_4", t_join_leave_4}, {"isolation", t_isolation}, {"per_player_layout", t_per_player_layout}, {"shake", t_shake},
   {"single_p1", t_single_p1}, {"single_p2", t_single_p2}, {"split_through_adapter", t_split_through_adapter},
-  {"p1_disconnect", t_p1_disconnect}, {"applet", t_applet}, {"motion", t_motion}, {"motion_p1_elsewhere", t_motion_p1_elsewhere},
+  {"p1_disconnect", t_p1_disconnect}, {"auto_split", t_auto_split}, {"applet", t_applet}, {"motion", t_motion}, {"motion_p1_elsewhere", t_motion_p1_elsewhere},
   {"exit_and_home", t_exit_and_home}, {"script_is_p1", t_script_is_p1}, {"stop_on", t_stop_on}, {"stop_off", t_stop_off},
   {"stuck_tilt", x_stuck_tilt}, {"handheld_sensor_for_pro", x_handheld_sensor_for_pro}, {"stop_quiet", t_stop_quiet},
 };

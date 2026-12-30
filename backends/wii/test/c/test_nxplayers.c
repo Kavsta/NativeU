@@ -18,11 +18,11 @@ static void check(int ok, const char* what) {
 }
 static int near(float a, float b) { return fabsf(a - b) < 1e-4f; }
 
-static char g_log[64][160];
+static char g_log[1024][160];
 static int g_lines;
 static void logger(void* user, const char* line) {
     (void)user;
-    if (g_lines < 64) snprintf(g_log[g_lines++], sizeof g_log[0], "%s", line);
+    if (g_lines < 1024) snprintf(g_log[g_lines++], sizeof g_log[0], "%s", line);
 }
 static int logged(const char* part) {
     for (int i = 0; i < g_lines; i++)
@@ -394,6 +394,7 @@ static void test_p1_kept(void) {
     check(!s.players[1].connected, "P2 waits for its Pro");
     // the race: the pair shows on No1 one poll before handheld goes
     nxp_init(&s, 4, 1);
+    g_lines = 0;
     clear();
     dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
     poll_at(&s, 1000);
@@ -983,6 +984,7 @@ static void test_fuzz(void) {
         g_rng = 0x9E3779B9u ^ (uint32_t)(seq * 2654435761u);
         const int maxp = 1 + (int)rnd(4);
         nxp_init(&s, maxp, (int)rnd(2));
+        s.auto_split = (int)rnd(2);
         clear();
         uint64_t now = rnd(3) ? 1000 : 0;
         int away_slot[NXP_DEVICES], away_kind[NXP_DEVICES];
@@ -1222,6 +1224,252 @@ static void test_mutation_edges(void) {
     check(nxp_restore_plan(&s, dev, ops, 3) == 3 && ops[3].kind == 99, "restore: nothing written past the room");
 }
 
+// USER 12-30 playtest (d63e515 on the Switch): "Still treating 2 controllers as one ... disconnecting after launching
+// the game, they show as one controller still." Joy-Cons held apart are two players now, by themselves.
+static void sys_split(int id) {  // what the system does with hidSetNpadJoyAssignmentModeSingleByDefault(id)
+    int to = -1;
+    for (int x = 0; x < NXP_PADS && to < 0; x++)
+        if (!dev[x].style) to = x;
+    dev[id].style = NXP_STYLE_JOYLEFT, dev[id].buttons = 0;
+    if (to >= 0) dev[to].style = NXP_STYLE_JOYRIGHT, dev[to].buttons = 0;
+}
+// exactly n players connected, no device in two slots, and a press on each device reaches its player alone
+static int exactly(Nxp* s, int n, uint64_t at) {
+    int live = 0, ok = 1;
+    for (int i = 0; i < NXP_MAX_PLAYERS; i++) {
+        live += s->players[i].connected;
+        for (int j = i + 1; j < NXP_MAX_PLAYERS; j++)
+            if (s->players[i].connected && s->players[j].connected && s->players[i].device == s->players[j].device) ok = 0;
+    }
+    for (int d = 0; d < NXP_DEVICES; d++) {
+        if (!dev[d].style) continue;
+        const uint64_t saved = dev[d].buttons;
+        dev[d].buttons = NXP_DOWN | NXP_X | NXP_A;  // the A of any style (sideways left: Down; sideways right: X)
+        nxp_update(s, dev, at, 0, 0);
+        int got = 0;
+        for (int i = 0; i < NXP_MAX_PLAYERS; i++)
+            if (s->players[i].buttons) got++, ok &= s->players[i].device == d;
+        ok &= got <= 1;
+        dev[d].buttons = saved;
+        nxp_update(s, dev, at, 0, 0);
+    }
+    return ok && live == n;
+}
+static void test_user_detach(void) {
+    Nxp s;
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    g_lines = 0;
+    // the USER's sequence: the game started handheld, then both Joy-Cons taken off
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    check(poll_at(&s, 1000).kind == NXP_ACT_NONE && live_dev(&s, 0) == NXP_HANDHELD, "launched handheld: P1");
+    check(poll_at(&s, 5000).kind == NXP_ACT_NONE, "handheld: nothing to split");
+    dev[NXP_HANDHELD].style = 0, dev[0].style = NXP_STYLE_JOYDUAL;  // taken off: the system's pair on No1
+    NxpAction a = poll_at(&s, 20000);
+    check(a.kind == NXP_ACT_NONE && live_dev(&s, 0) == 0, "taken off: the pair is P1 for a moment");
+    check(poll_at(&s, 20299).kind == NXP_ACT_NONE, "...not split before 0.3 s");
+    a = poll_at(&s, 20300);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "taken off: split by itself after 0.3 s (no gesture needed)");
+    check(logged("Joy-Cons held apart: two players"), "the auto split logged");
+    sys_split(0);
+    poll_at(&s, 20320);
+    check(live_dev(&s, 0) == 0 && s.players[0].single && live_dev(&s, 1) == 1 && s.players[1].single,
+          "two players: P1 the left Joy-Con, P2 the right one, both sideways");
+    check(exactly(&s, 2, 20330), "two players exactly, each press to one player only");
+    check(poll_at(&s, 30000).kind == NXP_ACT_NONE, "singles: nothing more to do");
+    // put back on the console: player 1's handheld again, P2 waits
+    dev[0].style = dev[1].style = 0, dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 40000);
+    check(live_dev(&s, 0) == NXP_HANDHELD && !s.players[1].connected && exactly(&s, 1, 40010), "put back: P1 handheld, P2 waits");
+    // taken off again: splits again
+    dev[NXP_HANDHELD].style = 0, dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 50000);
+    a = poll_at(&s, 50300);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "taken off again: split again");
+    check(poll_at(&s, 50400).kind == NXP_ACT_NONE && poll_at(&s, 60000).kind == NXP_ACT_NONE, "a split not done: asked once");
+    // the HW report's path, auto split off (d63e515's rules): attached -> detached -> SL + SR split -> exactly 2 players
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_JOYDUAL;  // the pair shows one poll before handheld goes
+    poll_at(&s, 3000);
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 3016);
+    check(live_dev(&s, 0) == 0 && exactly(&s, 1, 3020), "detached: one player (the pair), no stale handheld entry");
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    g_lines = 0;
+    poll_at(&s, 4000);
+    check(logged("No1: SL + SR seen (Joy-Con pair)"), "SL + SR seen: logged at once");
+    a = poll_at(&s, 4500);
+    check(a.kind == NXP_ACT_SPLIT, "SL + SR: split");
+    sys_split(0);
+    poll_at(&s, 4520);
+    check(exactly(&s, 2, 4530), "after the split: exactly 2 players (not 3), no input on two slots");
+    // one Joy-Con taken off at a time
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[NXP_HANDHELD].style = 0, dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 2000);
+    a = poll_at(&s, 2300);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "one off: the half pair split (single)");
+    dev[0].style = NXP_STYLE_JOYLEFT;
+    poll_at(&s, 2320);
+    dev[1].style = NXP_STYLE_JOYRIGHT;
+    poll_at(&s, 5300);
+    check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == 1 && exactly(&s, 2, 5310), "the second off later: P2, two players");
+    // launched with the Joy-Cons already off: singles from the start
+    nxp_init(&s, 2, 1);
+    s.auto_split = 1;
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    check(poll_at(&s, 100).kind == NXP_ACT_NONE, "launched detached: the pair P1 first");
+    a = poll_at(&s, 400);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "launched detached: split 0.3 s after the start");
+    // no free slot: a pair stays a pair
+    nxp_init(&s, 2, 1);
+    s.auto_split = 1;
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL, dev[1].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 100);
+    check(poll_at(&s, 5000).kind == NXP_ACT_NONE, "every slot taken: no auto split");
+    dev[1].style = 0;
+    check(poll_at(&s, 6000).kind == NXP_ACT_SPLIT, "a slot frees: the pair splits then");
+    // merged by hand: it stays a pair, SL + SR splits it again by hand
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[0].style = NXP_STYLE_JOYLEFT, dev[1].style = NXP_STYLE_JOYRIGHT;
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR, dev[1].buttons = NXP_RIGHT_SL | NXP_RIGHT_SR;
+    poll_at(&s, 1000);
+    a = poll_at(&s, 2500);
+    check(a.kind == NXP_ACT_MERGE, "merge by hand");
+    dev[0].style = NXP_STYLE_JOYDUAL, dev[1].style = 0, dev[0].buttons = dev[1].buttons = 0;
+    poll_at(&s, 2600);
+    check(poll_at(&s, 5000).kind == NXP_ACT_NONE && poll_at(&s, 9000).kind == NXP_ACT_NONE, "merged by hand: stays a pair");
+    dev[0].buttons = NXP_LEFT_SL | NXP_LEFT_SR;
+    poll_at(&s, 9100);
+    check(poll_at(&s, 9600).kind == NXP_ACT_SPLIT, "SL + SR: the manual toggle back to singles");
+    // the applet's pairs stay pairs; 1 player and auto split off never split
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[2].style = NXP_STYLE_JOYDUAL;
+    nxp_reset_slots(&s);
+    poll_at(&s, 100);
+    check(poll_at(&s, 3000).kind == NXP_ACT_NONE, "after the applet: its pairs stay pairs");
+    nxp_init(&s, 1, 1);
+    s.auto_split = 1;
+    poll_at(&s, 100);
+    check(poll_at(&s, 3000).kind == NXP_ACT_NONE, "1 player: never split");
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 100);
+    check(poll_at(&s, 3000).kind == NXP_ACT_NONE, "auto split off: the pair is one player");
+    // a pair on another player's slot splits too; the scripted player never
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[3].style = NXP_STYLE_FULLKEY;
+    dev[NXP_SYNTH].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 100);
+    dev[5].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 200);
+    a = poll_at(&s, 500);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 5, "P2's pair splits too; the scripted player never");
+    // the USER's HW log (d63e515): handheld P1, a Pro on No1 as P2, Joy-Cons taken off -> ONE pair on No2 for P1.
+    // Now: the pair on No2 splits by itself; the right one comes on No3: three players, each its own
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    g_lines = 0;
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_FULLKEY;
+    poll_at(&s, 2000);
+    check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 0, "HW log: P1 handheld, P2 the Pro on No1");
+    dev[NXP_HANDHELD].style = 0;
+    poll_at(&s, 3000);
+    dev[1].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 3500);
+    check(live_dev(&s, 0) == 1, "HW log: the pair on No2 is P1");
+    a = poll_at(&s, 3800);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 1, "HW log: the pair on No2 splits by itself");
+    dev[1].style = NXP_STYLE_JOYLEFT, dev[2].style = NXP_STYLE_JOYRIGHT;
+    poll_at(&s, 3820);
+    check(live_dev(&s, 0) == 1 && live_dev(&s, 1) == 0 && live_dev(&s, 2) == 2 && s.players[0].single && s.players[2].single &&
+              exactly(&s, 3, 3830), "HW log: P1 left Joy-Con, P2 the Pro, P3 right Joy-Con; nothing on two slots");
+    dev[1].style = dev[2].style = 0, dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 9000);
+    check(live_dev(&s, 0) == NXP_HANDHELD && live_dev(&s, 1) == 0, "HW log: put back, P1 handheld again, the Pro still P2");
+    // gestures are logged when seen, fired or not
+    g_lines = 0;
+    dev[0].buttons = NXP_L | NXP_R | NXP_MINUS;
+    poll_at(&s, 9100);
+    check(logged("No1: L + R + Minus seen (Pro Controller)"), "applet chord seen: logged");
+    dev[0].buttons = 0;
+    // a second pair taken off during a split's quiet waits for the quiet
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 100);
+    check(poll_at(&s, 400).kind == NXP_ACT_SPLIT, "first pair split (quiet 1.5 s)");
+    dev[0].style = NXP_STYLE_JOYLEFT, dev[1].style = NXP_STYLE_JOYRIGHT, dev[2].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 500);
+    check(poll_at(&s, 1000).kind == NXP_ACT_NONE && poll_at(&s, 1899).kind == NXP_ACT_NONE, "second pair: not in the quiet");
+    check(poll_at(&s, 1900).kind == NXP_ACT_SPLIT, "second pair: split after the quiet");
+    // (harness 12-30, the HW "3 controllers") the pair shows 0.5 s before handheld goes: no split while it may be
+    // handheld's Joy-Cons; it moves to P1, then splits: exactly two players
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[0].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 2000);
+    check(poll_at(&s, 2300).kind == NXP_ACT_NONE && poll_at(&s, 2500).kind == NXP_ACT_NONE, "early pair: no split while handheld is there");
+    dev[NXP_HANDHELD].style = 0;
+    a = poll_at(&s, 2500 + 16);
+    check(live_dev(&s, 0) == 0 && !s.players[1].connected, "early pair: moved to P1");
+    if (a.kind != NXP_ACT_SPLIT) a = poll_at(&s, 2600);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 0, "early pair: then split");
+    sys_split(0);
+    poll_at(&s, 2620);
+    check(live_dev(&s, 0) == 0 && live_dev(&s, 1) == 1 && exactly(&s, 2, 2630), "early pair: exactly two players (not three)");
+    // a second pair while handheld stays (a friend's): split after the 1 s
+    nxp_init(&s, 4, 1);
+    s.auto_split = 1;
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[3].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 2000);
+    check(poll_at(&s, 2999).kind == NXP_ACT_NONE, "a friend's pair: waits the 1 s");
+    a = poll_at(&s, 3001);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 3, "a friend's pair: split after it");
+    // a pair back in its own slot while handheld is there is no early handheld pair: the usual 0.3 s
+    nxp_init(&s, 4, 1);
+    clear();
+    dev[NXP_HANDHELD].style = NXP_STYLE_HANDHELD;
+    poll_at(&s, 1000);
+    dev[3].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 1100);
+    dev[3].style = 0;
+    poll_at(&s, 2000);
+    s.auto_split = 1;
+    dev[3].style = NXP_STYLE_JOYDUAL;
+    poll_at(&s, 3000);
+    check(live_dev(&s, 1) == 3, "the pair back in its own slot (P2)");
+    a = poll_at(&s, 3300);
+    check(a.kind == NXP_ACT_SPLIT && a.a == 3, "back in its own slot: split after 0.3 s");
+}
+
 int main(void) {
     test_words();
     test_full_styles();
@@ -1245,6 +1493,7 @@ int main(void) {
     test_applet_vs_exit_and_swallow();
     test_review1();
     test_mutation_edges();
+    test_user_detach();
     test_fuzz();
     printf("nxplayers: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

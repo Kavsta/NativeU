@@ -94,7 +94,7 @@ static void harness_reset(void) {
   nxfake_reset();
   nxfake.now_ns = g_ms * 1000000ull;
   memset(&nxfake_sixaxis, 0, sizeof nxfake_sixaxis);
-  unsetenv("NX_PLAYERS"), unsetenv("NX_JOY_ROTATE"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
+  unsetenv("NX_PLAYERS"), unsetenv("NX_JOY_ROTATE"), unsetenv("NX_JOY_AUTOSPLIT"), unsetenv("NX_P2_SYNTH"), unsetenv("NX_P2_SYNTH_START_S");
   unsetenv("NX_WII_INPUT"), unsetenv("NX_WII_INPUT_FILE"), unsetenv("NX_WII_MOTION"), unsetenv("NX_WII_TILT_INVERT");
   unsetenv("NX_WII_SHOT_CHORD");
   if (getenv("NXPADS_PLAYERS")) setenv("NX_PLAYERS", getenv("NXPADS_PLAYERS"), 1);  // golden: the runner's word
