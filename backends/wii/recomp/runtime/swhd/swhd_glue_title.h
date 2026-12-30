@@ -19,8 +19,12 @@
 #include "swhd_glue.h"
 
 PpcFunc swhd_self;
+#ifdef WII_SWHD_COUNT
+unsigned long swhd_n[SWHD_N_COUNT];
+#endif
 
 static PpcFunc swhd_search(uint32_t address, int* at) {
+  SWHD_COUNT(SWHD_N_FIND_SEARCH);
   int lo = 0, hi = swhd_table_count - 1;
   while (lo <= hi) {
     int mid = (lo + hi) >> 1;
@@ -38,6 +42,7 @@ static PpcFunc swhd_search(uint32_t address, int* at) {
 static uint32_t swhd_find_slot[SWHD_FIND_SLOTS];
 static inline uint32_t swhd_find_hash(uint32_t address) { return (address >> 2 ^ address >> 15) & (SWHD_FIND_SLOTS - 1); }
 static PpcFunc swhd_find(uint32_t address) {
+  SWHD_COUNT(SWHD_N_FIND);
   uint32_t* slot = &swhd_find_slot[swhd_find_hash(address)];
   uint32_t s = __atomic_load_n(slot, __ATOMIC_RELAXED);
   if (s && swhd_table[s - 1].address == address) return swhd_table[s - 1].run;
@@ -48,6 +53,7 @@ static PpcFunc swhd_find(uint32_t address) {
 }
 #else
 static PpcFunc swhd_find(uint32_t address) {
+  SWHD_COUNT(SWHD_N_FIND);
   int at;
   return swhd_search(address, &at);
 }
@@ -85,7 +91,7 @@ void swhd_loop_poll(Cpu* c) {
     const char* v = getenv("WII_SWHD_LOOP_POLL");
     swhd_loop_on = !(v && *v == '0');
   }
-  if (swhd_loop_on) swhd_poll(c);
+  if (swhd_loop_on) { SWHD_COUNT(SWHD_N_POLL_LOOP); swhd_poll(c); }
 }
 
 #ifdef WII_SWHD_NONLEAF_CHECK
@@ -131,16 +137,19 @@ int swhd_emit_form(Cpu* c, uint32_t address) {
 void ppc_dispatch(Cpu* c) {
   PpcFunc f = swhd_find(c->pc);
   if (f) MUSTTAIL return f(c);
+  SWHD_COUNT(SWHD_N_RUNTIME);
   swhd_cr_out(c);
   dispatch(c->pc);
   swhd_cr_in(c);
 }
 static void swhd_runtime_jump(Cpu* c) {
+  SWHD_COUNT(SWHD_N_RUNTIME);
   swhd_cr_out(c);
   dispatch(c->pc);
   swhd_cr_in(c);
 }
 void swhd_icall_miss(Cpu* c, uint32_t t, uint32_t* site_address, PpcFunc* site_function) {
+  SWHD_COUNT(SWHD_N_ICALL_MISS);
   PpcFunc f = swhd_find(t);
   if (f) {
     *site_address = t;
@@ -148,11 +157,13 @@ void swhd_icall_miss(Cpu* c, uint32_t t, uint32_t* site_address, PpcFunc* site_f
     f(c);
     return;
   }
+  SWHD_COUNT(SWHD_N_RUNTIME);
   swhd_cr_out(c);
   dispatch(t);
   swhd_cr_in(c);
 }
 PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function) {
+  SWHD_COUNT(SWHD_N_IJUMP_MISS);
   PpcFunc f = swhd_find(c->pc);
   if (!f) return swhd_runtime_jump;
   *site_address = c->pc;
@@ -210,6 +221,29 @@ static void swhd_tick(void) {
   }
   cpu.preempt = 1;
 }
+#ifdef WII_SWHD_COUNT
+// About once a second (by the clock, as sleeps overshoot): the counts since the last line, scaled to one second
+// (read without a lock: dev numbers, a count may be off by a few). "swhd count/s:" lines; per picture = these / fps.
+// "enter" counts an entry that polls first (PPC_ENTER_FN) twice: high by at most "polls".
+static void swhd_count_line(long us) {
+  (void)us;
+  static unsigned long last[SWHD_N_COUNT], last_polls;
+  static struct timespec was;
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  if (!was.tv_sec) { was = now; return; }
+  double s = (double)(now.tv_sec - was.tv_sec) + (double)(now.tv_nsec - was.tv_nsec) / 1e9;
+  if (s < 1.0) return;
+  was = now;
+  double d[SWHD_N_COUNT];
+  for (int i = 0; i < SWHD_N_COUNT; i++) { unsigned long v = swhd_n[i]; d[i] = (double)(v - last[i]) / s; last[i] = v; }
+  double polls = (double)(swhd_polls - last_polls) / s;
+  last_polls = swhd_polls;
+  fprintf(stderr, "swhd count/s: enter %.0f loop %.0f icall %.0f icall_miss %.0f ijump %.0f ijump_miss %.0f find %.0f search %.0f "
+          "runtime %.0f polls %.0f poll_loop %.0f\n", d[SWHD_N_ENTER], d[SWHD_N_LOOP], d[SWHD_N_ICALL], d[SWHD_N_ICALL_MISS],
+          d[SWHD_N_IJUMP], d[SWHD_N_IJUMP_MISS], d[SWHD_N_FIND], d[SWHD_N_FIND_SEARCH], d[SWHD_N_RUNTIME], polls, d[SWHD_N_POLL_LOOP]);
+}
+#endif
 static void* swhd_ticker(void* arg) {
   (void)arg;
   long us = swhd_tick_us();
@@ -223,6 +257,9 @@ static void* swhd_ticker(void* arg) {
     usleep((useconds_t)us);
 #endif
     swhd_tick();
+#ifdef WII_SWHD_COUNT
+    swhd_count_line(us);
+#endif
     if (++swhd_ticks == reported_at) {
       clock_gettime(CLOCK_MONOTONIC, &now);
       double seconds = (double)(now.tv_sec - began.tv_sec) + (double)(now.tv_nsec - began.tv_nsec) / 1e9;
@@ -249,6 +286,9 @@ static const char* swhd_build_options(void) {
 #endif
 #ifdef WII_SWHD_FIND_CACHE
          " find-cache"
+#endif
+#ifdef WII_SWHD_COUNT
+         " count"
 #endif
 #ifdef WII_HIDDEN_VISIBILITY
          " hidden"

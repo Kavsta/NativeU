@@ -40,16 +40,29 @@ PpcFunc swhd_ijump_miss(Cpu* c, uint32_t* site_address, PpcFunc* site_function);
 void ppc_unimplemented(Cpu* c, uint32_t addr, uint32_t insn);
 void ppc_trap(Cpu* c, uint32_t addr);
 
+/* (wii) build option WII_SWHD_COUNT (dev only, kirbybranchx): counts of the dispatch and interrupt-check paths, printed
+ * once a second by the ticker (swhd_glue_title.h). Index: SWHD_N_* below. Off: nothing. Set through the title's C flags
+ * (Mac: WII_RECOMP_TITLE_FLAGS=-DWII_SWHD_COUNT); no Switch CMake option on purpose (never in a shipped NRO). */
+enum { SWHD_N_ENTER, SWHD_N_LOOP, SWHD_N_ICALL, SWHD_N_ICALL_MISS, SWHD_N_IJUMP, SWHD_N_IJUMP_MISS, SWHD_N_FIND,
+       SWHD_N_FIND_SEARCH, SWHD_N_RUNTIME, SWHD_N_POLL_LOOP, SWHD_N_COUNT };
+#ifdef WII_SWHD_COUNT
+extern unsigned long swhd_n[SWHD_N_COUNT];
+#define SWHD_COUNT(i) ((void)(swhd_n[i]++))
+#else
+#define SWHD_COUNT(i) ((void)0)
+#endif
 #define PPC_HOOK_CALL(c, fn) fn(c)
 /* (wii) indirect call: the last target of this site, else the table (swhd_icall_miss) */
 #define PPC_ICALL(c, t) do {                                                                       \
         static uint32_t ia_; static PpcFunc if_;                                                   \
         uint32_t t_ = (t);                                                                         \
+        SWHD_COUNT(SWHD_N_ICALL);                                                                  \
         if (__builtin_expect(ia_ == t_ && if_ != 0, 1)) if_(c);                                    \
         else swhd_icall_miss(c, t_, &ia_, &if_);                                                   \
     } while (0)
 #define PPC_IJUMP(c) ({                                                                            \
         static uint32_t ja_; static PpcFunc jf_;                                                   \
+        SWHD_COUNT(SWHD_N_IJUMP);                                                                  \
         (__builtin_expect(ja_ == (c)->pc && jf_ != 0, 1)) ? jf_ : swhd_ijump_miss((c), &ja_, &jf_);\
     })
 
@@ -67,16 +80,19 @@ int swhd_emit_form(Cpu* c, uint32_t address);
 /* (wii) interrupts at a function entry: cpu.preempt, not a count kept in memory */
 #define PPC_ENTER(a) do {                                                     \
         SWHD_BISECT_CHECK(a);                                                 \
+        SWHD_COUNT(SWHD_N_ENTER);                                             \
         if (__builtin_expect(c->preempt, 0)) swhd_poll(c);                    \
     } while (0)
 #define PPC_ENTER_FN(a, self) do {                                            \
         SWHD_BISECT_CHECK(a);                                                 \
+        SWHD_COUNT(SWHD_N_ENTER);                                             \
         if (__builtin_expect(c->preempt, 0)) { swhd_self = self; MUSTTAIL return swhd_poll_again(c); } \
     } while (0)
 /* (wii) loop turn: a compiler barrier (guest memory read again, see SWHD's text) and the same check; the slow
  * path polls as an entry does (the stack pointer is always in the register file, see R1) */
 #define PPC_LOOP() do {                                                       \
         __asm__ __volatile__("" ::: "memory");                                \
+        SWHD_COUNT(SWHD_N_LOOP);                                              \
         if (__builtin_expect(c->preempt, 0)) swhd_loop_poll(c);               \
     } while (0)
 
@@ -101,6 +117,7 @@ static __attribute__((noinline, cold, unused)) void swhd_cold_here(void) { __asm
     } while (0)
 #define PPC_LOOP_GQR0(leave) do {                                             \
         __asm__ __volatile__("" ::: "memory");                                \
+        SWHD_COUNT(SWHD_N_LOOP);                                              \
         if (__builtin_expect(c->preempt, 0)) {                                \
             swhd_loop_poll(c);                                                \
             if (!PPC_GQR0_PLAIN(c)) { swhd_cold_here(); leave; }              \
