@@ -305,8 +305,11 @@ public:
     Players& operator=(const Players&) = delete;
 
     // synth_start_ms: when the scripted player 2 plugs in (host ms); <0 = none.
-    void start(uint64_t now_ms, int64_t synth_start_ms = -1) {
+    // synth_count 2 (yoshi3p NWIIU_P3_SYNTH): a second scripted player (P3) plugs
+    // in with it; its script runs 0.9 s behind P2's.
+    void start(uint64_t now_ms, int64_t synth_start_ms = -1, int synth_count = 1) {
         synth_at_ = synth_start_ms;
+        synth_count_ = synth_count < 1 ? 1 : (synth_count > 2 ? 2 : synth_count);
         now_ms_ = now_ms;
         for (uint32_t id : backend_.list()) on_added(id);
     }
@@ -410,9 +413,11 @@ public:
     // Once per host frame: the scripted player plugs in at its time.
     void tick(uint64_t now_ms) {
         now_ms_ = now_ms;
-        if (synth_at_ >= 0 && !synth_added_ && now_ms >= static_cast<uint64_t>(synth_at_)) {
-            synth_added_ = true;
-            DeviceInfo synth{kSynthId, "synth", Kind::full, "scripted player (NWIIU_P2_SYNTH)"};
+        while (synth_at_ >= 0 && synth_added_ < synth_count_ && now_ms >= static_cast<uint64_t>(synth_at_)) {
+            const bool p3 = synth_added_ == 1;
+            DeviceInfo synth{kSynthId + static_cast<uint32_t>(synth_added_), p3 ? "synth3" : "synth", Kind::full,
+                             p3 ? "scripted player (NWIIU_P3_SYNTH)" : "scripted player (NWIIU_P2_SYNTH)"};
+            ++synth_added_;
             const int s = assigner_.added(synth, false, now_ms_);
             place(synth, s);
         }
@@ -422,8 +427,10 @@ public:
     // Player p (1..3 = players 2..4): false = no controller.
     bool read(int p, VpadInput& out) {
         if (p < 1 || p >= assigner_.max_players() || !assigner_.live(p)) return false;
-        if (assigner_.device(p) == kSynthId) {
-            out = synth_input(now_ms_ - static_cast<uint64_t>(synth_at_));
+        if (const uint32_t id = assigner_.device(p); is_synth(id)) {
+            const uint64_t lag = (id - kSynthId) * 900ull;  // P3's script runs behind P2's
+            const uint64_t t = now_ms_ - static_cast<uint64_t>(synth_at_);
+            out = t >= lag ? synth_input(t - lag) : VpadInput{};
             return true;
         }
         out = handles_[p] != nullptr ? backend_.read(handles_[p]) : VpadInput{};
@@ -432,7 +439,7 @@ public:
 
     uint32_t p1_device() const {
         const uint32_t id = assigner_.device(0);
-        return id == kSynthId ? 0 : id;
+        return is_synth(id) ? 0 : id;
     }
     const Assigner& assigner() const { return assigner_; }
     size_t aliases() const { return aliases_.size(); }
@@ -465,7 +472,7 @@ private:
             backend_.log(line);
             return;
         }
-        if (s >= 1 && device.id != kSynthId && handles_[s] == nullptr) {
+        if (s >= 1 && !is_synth(device.id) && handles_[s] == nullptr) {
             handles_[s] = backend_.open(device.id);
         }
         if (s >= 1 && handles_[s] != nullptr) backend_.set_player(handles_[s], s);  // the pad's player lights
@@ -479,8 +486,10 @@ private:
     std::array<void*, kMaxPlayers> handles_{};
     std::array<DeviceInfo, kMaxPlayers> info_{};
     std::vector<Alias> aliases_;  // second-driver views of pads already playing / waiting
+    static bool is_synth(uint32_t id) { return id >= kSynthId && id < kSynthId + 2; }
     int64_t synth_at_{-1};
-    bool synth_added_{};
+    int synth_added_{};
+    int synth_count_{1};
     uint64_t now_ms_{};
 };
 

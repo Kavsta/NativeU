@@ -300,6 +300,13 @@ NWIIU_VTX_CACHE = "1"
 NWIIU_YIELD_PARK_EVENT = "1"
 NWIIU_PKT_STABLE = "1"
 NWIIU_VSYNC_GRACE_RECOVER_US = "1000"
+# yoshi3p 2026-12-30 (USER: a 3rd player on the Mac, sharing P2's stats): the layout of the shadow player
+# (runtime/shadow_player.h). Inert unless NWIIU_SHADOW_PLAYERS=1 (play_yoshi NWIIU_YOSHI_PLAYERS=3, which also needs
+# NWIIU_PLAYERS >= 3): a second body with P2's number 1 (P2's colour, counters and records), controller id 2 = KPAD
+# channel 1 (the Mac's player 3), spawned through the game's SpawnPlayer 02119998 once P2 is in a level, and again
+# 30 frames after it is gone. The spawn's live-count increment (stage +0xF4) is undone, so every 2-slot array and
+# count stays as the game knows it. No generated-code change (it runs from the GamePad read).
+NWIIU_SHADOW_PLAYER_SPEC = "stage=102A7714,count=F4,objmgr=102B473C,list=90,number=56C,device=574,spawn=02119998,expect=915E00F4,expect_at=80,source=1,shadow_device=2,channel=1,delay=30"
 # macbest NWIIU_MAC_THREAD_RT=rt (macOS only, mac_thread_rt.h; no-op elsewhere): Mach time-constraint policy on the guest
 # thread and the render-ring consumer (period = 1/FPS_CAP, 50 % computation). On top of the rows above, mac-best34
 # app, 3 + 3 runs: level 59.59 -> 59.92 fps, p50 16.75 -> 16.68, p99 17.04 -> 16.90 (frames on the 59.94 grid),
