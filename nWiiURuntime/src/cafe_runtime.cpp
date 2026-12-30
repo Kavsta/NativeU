@@ -145,6 +145,24 @@ const PadScript& scripted_pad() {
     return script;
 }
 uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swap); }
+// yoshi3p NWIIU_PAD_SCRIPT_P2 / _P3 (dev / smoke): a pad script (pad_script.h
+// format, guest swaps) for player 2 / 3. While set, that player's input is the
+// script only (a connected controller with nothing pressed between entries).
+const PadScript* player_script(int player) {
+    static const std::array<std::optional<PadScript>, 2> scripts = [] {
+        std::array<std::optional<PadScript>, 2> out;
+        const char* names[2] = {"NWIIU_PAD_SCRIPT_P2", "NWIIU_PAD_SCRIPT_P3"};
+        for (int i = 0; i < 2; ++i) {
+            const char* path = std::getenv(names[i]);  // once (static init)
+            if (path == nullptr || *path == '\0') continue;
+            out[i].emplace();
+            out[i]->load_file(path);
+            std::fprintf(stderr, "[players] %s=%s: player %d follows the script\n", names[i], path, i + 2);
+        }
+        return out;
+    }();
+    return player >= 1 && player <= 2 && scripts[player - 1] ? &*scripts[player - 1] : nullptr;
+}
 }  // namespace
 
 // nxspeed2: progress markers / captures of NWIIU_PAD_SCRIPT (runtime/pad_script.h).
@@ -584,6 +602,11 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             out.ly = in.sticks[1];
             out.rx = in.sticks[2];
             out.ry = in.sticks[3];
+            if (const PadScript* script = player_script(player)) {
+                const uint32_t mask = script->mask(gx2_.state().swap_count);
+                out.vpad_buttons = mask & ~PadScript::kStickBits;
+                PadScript::sticks(mask, out.lx, out.ly, out.rx, out.ry);
+            }
             return true;
         }});
     act_.register_handlers(*this);
