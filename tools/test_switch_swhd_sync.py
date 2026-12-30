@@ -1,5 +1,6 @@
 """Synthetic Git repositories only: switch_swhd_sync.py replay / check / pins."""
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +65,43 @@ class SyncTest(unittest.TestCase):
 
     def test_initial_import_in_sync(self):
         self.assertEqual(sync.check(self.src, self.first, self.base, self.dest), [])
+
+    def test_preview_models_multiple_commits_without_writing(self):
+        first = commit(self.src, "add", files={"dir/add.cpp": "add\n", "s.sh": "changed\n"})
+        last = commit(self.src, "drop", delete=("dir/add.cpp",))
+        before = run(self.dest, "rev-parse", "HEAD")
+        preview = sync.replay(self.src, f"{self.first}..{last}", self.base, self.dest, dry=True)
+        self.assertEqual([c for c, _ in preview], [first, last])
+        self.assertEqual(preview[-1][1], ["drop dir/add.cpp"])
+        self.assertEqual(run(self.dest, "status", "--porcelain"), "")
+        self.assertEqual(run(self.dest, "rev-parse", "HEAD"), before)
+        self.assertEqual(sync.replay(self.src, f"{self.first}..{last}", self.base, self.dest), preview)
+
+    def test_replay_leaves_existing_work_alone(self):
+        change = commit(self.src, "update", files={"a.txt": "updated\n"})
+        before = run(self.dest, "rev-parse", "HEAD")
+        (self.dest / "unrelated").write_text("keep")
+        run(self.dest, "add", "unrelated")
+        with self.assertRaisesRegex(ValueError, "staged"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertEqual(run(self.dest, "diff", "--cached", "--name-only"), "unrelated")
+        run(self.dest, "restore", "--staged", "unrelated")
+        target = self.dest / sync.OVERLAY / "a.txt"
+        target.write_text("my edit")
+        with self.assertRaisesRegex(ValueError, "overlay"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertEqual(target.read_text(), "my edit")
+        self.assertEqual(run(self.dest, "rev-parse", "HEAD"), before)
+
+    def test_replay_rejects_symlink_parent(self):
+        folder = self.dest / "local"
+        folder.mkdir()
+        (self.dest / sync.OVERLAY / "subdir").symlink_to(folder, target_is_directory=True)
+        commit(self.dest, "directory link")
+        change = commit(self.src, "add", files={"subdir/a.h": "a"})
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            sync.replay(self.src, f"{self.first}..{change}", self.base, self.dest)
+        self.assertFalse((folder / "a.h").exists())
 
     def test_replay_keeps_author_and_message_and_tracks_paths(self):
         c1 = commit(self.src, "add d.h, modify c.cpp\n\nbody line", author=("Ann", "ann@example.invalid"),
@@ -198,9 +236,43 @@ class SharedTreeTest(unittest.TestCase):
             self.assertTrue((BACKENDS / "switch-swhd" / rel).is_file(), rel)
 
     def test_color_splash_guide_matches_tree(self):
-        # the guide NativeU links under backends/switch-pmcs is the copy the assembled tree carries
-        self.assertEqual((BACKENDS / "switch-pmcs/docs/PMCS-HANDHELD.md").read_bytes(),
-                         (BACKENDS / "switch-swhd/docs/PMCS-HANDHELD.md").read_bytes())
+        # Only the relative link to the handheld tools differs between the two guide locations.
+        guide = BACKENDS / "switch-pmcs/docs/PMCS-HANDHELD.md"
+        source = BACKENDS / "switch-swhd/docs/PMCS-HANDHELD.md"
+        path = "tools/swhdbase/pmcs-handheld/"
+        self.assertTrue((guide.parent / "../../switch-swhd" / path).is_dir())
+        self.assertEqual(guide.read_bytes(), source.read_bytes().replace(
+            f"](../{path})".encode(), f"](../../switch-swhd/{path})".encode()))
+
+    def test_shared_host_fixtures(self):
+        # The source overlay is byte-for-byte upstream. Check that both fixture fixes still
+        # apply and that losing a stub called only by a title trips the headless audio test.
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scripts = root / "tools/swhdbase"
+            scripts.mkdir(parents=True)
+            for name in ("test_headless_audio.py", "test_yexp_pack.sh"):
+                shutil.copy2(BACKENDS / "switch-swhd/tools/swhdbase" / name, scripts / name)
+            patch = BACKENDS / "switch-pmcs/tests/shared-host-tests.patch"
+            subprocess.run(["git", "apply", "--whitespace=error", patch], cwd=root, env=ENV, check=True)
+            src = root / "runtime/src"
+            title = root / "titles/pmcs/src"
+            for folder in (src / "scbl", src / "yexp", title):
+                folder.mkdir(parents=True)
+            (src / "audio_out.h").write_text("float master_volume();\nvoid stats();\n")
+            (src / "yexp/shared.cpp").write_text("audio::stats();")
+            (title / "lab_frames.cpp").write_text("audio::master_volume();")
+            stubs = src / "scbl/stubs.cpp"
+            code = "namespace audio {\nvoid stats() {}\nfloat master_volume() { return 1; }\n}  // namespace audio\n"
+            stubs.write_text(code)
+            cmd = [sys.executable, "-I", "-B", scripts / "test_headless_audio.py"]
+            subprocess.run(cmd, cwd=root, env=ENV, check=True, capture_output=True)
+            for stub in ("void stats() {}", "float master_volume() { return 1; }"):
+                stubs.write_text(code.replace(stub, ""))
+                self.assertNotEqual(subprocess.run(cmd, cwd=root, env=ENV, capture_output=True).returncode, 0)
+            subprocess.run(["git", "apply", "-R", patch], cwd=root, env=ENV, check=True)
+            for path in scripts.iterdir():
+                self.assertEqual(path.read_bytes(), (BACKENDS / "switch-swhd/tools/swhdbase" / path.name).read_bytes())
 
     def test_one_pinned_tree(self):
         text = (BACKENDS / "switch-pmcs/prepare.py").read_text()

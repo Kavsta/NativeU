@@ -1,0 +1,29 @@
+diff --git a/tools/swhdbase/test_headless_audio.py b/tools/swhdbase/test_headless_audio.py
+--- a/tools/swhdbase/test_headless_audio.py
++++ b/tools/swhdbase/test_headless_audio.py
+@@ -28,5 +28,7 @@
+ def main(root):
+     src = pathlib.Path(root) / "runtime/src"
+-    sources = [p.read_text(errors="replace") for p in sorted((src / "yexp").rglob("*.cpp"))]
++    shared = sorted((src / "yexp").rglob("*.cpp"))
++    profiles = sorted((src.parent.parent / "titles").glob("*/src/*.cpp"))
++    sources = [p.read_text(errors="replace") for p in shared + profiles]
+     header = (src / "audio_out.h").read_text()
+     stubs = (src / "scbl/stubs.cpp").read_text()
+diff --git a/tools/swhdbase/test_yexp_pack.sh b/tools/swhdbase/test_yexp_pack.sh
+--- a/tools/swhdbase/test_yexp_pack.sh
++++ b/tools/swhdbase/test_yexp_pack.sh
+@@ -63,7 +63,10 @@
+ import os, sys
+ sys.path.insert(0, sys.argv[1]); import yexp_pack as yp
+-vs = b"#version 450\nlayout(location = 0) in vec4 a0;\nvoid main() { gl_Position = a0 * 2.0; }\n"
+-vs17 = (b"#version 450\n" + b"".join(b"layout(location = %d) in vec4 a%d;\n" % (i, i) for i in range(17)) +
+-        b"void main() { gl_Position = " + b" + ".join(b"a%d" % i for i in range(17)) + b"; }\n")
++def vertex(inputs):
++    # Use the position macro and entry point layout emitted by the decompiler.
++    return (b"#version 450\n#ifdef VULKAN\n#define SET_POSITION(_v) gl_Position = _v\n#endif\n"
++            + b"".join(b"layout(location = %d) in vec4 a%d;\n" % (i, i) for i in range(inputs))
++            + b"void main()\n{\n    SET_POSITION(" + b" + ".join(b"a%d" % i for i in range(inputs)) + b");\n}\n")
++vs, vs17 = vertex(1), vertex(17)
+ ps = b"#version 450\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(1.0, 0.5, 0.25, 1.0); }\n"
+ bad = b"#version 450\nvoid main() { this is not glsl; }\n"

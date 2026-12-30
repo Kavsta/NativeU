@@ -22,7 +22,7 @@ cmake -S . -B build/switch -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
   -DCMAKE_BUILD_TYPE=Release -DYEXP_TITLE=pmcs \
   -DYEXP_BASE_REG=ON -DYEXP_SWITCH_HIDDEN=ON \
-  -DPMCS_PLAYER=ON -DYEXP_HOME=sdmc:/switch/pmcs-eu \
+  -DPMCS_PLAYER=ON -DYEXP_DEV_TOOLS=OFF -DYEXP_HOME=sdmc:/switch/pmcs-eu \
   -DPMCS_CODECS="$PMCS_CODECS"
 cmake --build build/switch --target scbl_nro --parallel 5
 ~~~
@@ -62,4 +62,4 @@ clang++ -std=c++17 -DPMCS_PLAYER=1 -O2 -I"$PMCS_SOURCE/runtime/src" \
 "$PMCS_SOURCE/build/host-checks/player"
 ~~~
 
-This tests preference creation and preservation, screen roles, manual overrides, chord release, invalid contacts and all 921,600 panel coordinates against the calibration used by the runtime. The [title replay](../tests/title-switch.route) is only for an isolated emulator copy with a blank save. Its two Minus taps move from GamePad to TV and back. The verified run displayed the GamePad at frame 7, TV at 752 and GamePad at 932. All 2,500 movie frames decoded with zero errors, followed by visible 3D and dialogue. For a manual hardware check, verify selecting, painting and flicking a card in the first battle, then save and reload. The fountain checkpoint starts after that battle.
+This tests preference creation and preservation, screen roles, manual overrides, chord release, invalid contacts and all 921,600 panel coordinates against the calibration used by the runtime. The manual build above omits scripted input. For the [title replay](../tests/title-switch.route), configure a separate emulator build with `-DYEXP_DEV_TOOLS=ON` and use a blank, isolated save. Its two Minus taps move from GamePad to TV and back. The verified run displayed the GamePad at frame 7, TV at 752 and GamePad at 932. All 2,500 movie frames decoded with zero errors, followed by visible 3D and dialogue. For a manual hardware check, verify selecting, painting and flicking a card in the first battle, then save and reload. The fountain checkpoint starts after that battle.

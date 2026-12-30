@@ -11,6 +11,8 @@ Start with the [source preparation command](../README.md#prepare-a-local-source-
 
 ## Generate and compile
 
+These commands build the **lab**. Set `YEXP_DEV_TOOLS=ON` for scripted routes, the remote launcher and frame measurements. For normal play, use the [single-screen player instructions](PLAYER.md) in a separate build directory and leave developer tools off.
+
 The three optional hooks edit fresh generated units in place. Their SHA-256 guards reject unexpected code. Run each once after generating the matching units. Stop if the layout differs.
 
 ```sh
@@ -24,7 +26,7 @@ cmake -S . -B build/switch -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
   -DCMAKE_BUILD_TYPE=Release -DYEXP_TITLE=pmcs \
   -DYEXP_BASE_REG=ON -DYEXP_SWITCH_HIDDEN=ON \
-  -DYEXP_HOME=sdmc:/switch/pmcs-eu-test \
+  -DYEXP_DEV_TOOLS=ON -DYEXP_HOME=sdmc:/switch/pmcs-eu-test \
   -DPMCS_CODECS="$PMCS_CODECS"
 cmake --build build/switch --target scbl_nro --parallel 5
 ```
@@ -46,7 +48,7 @@ export DKSH_CACHE="$PWD/build/host-dksh/dksh_cache"
 export NRO="$PWD/build/switch/scbl.nro"
 ```
 
-Follow [the conversion guide](PMCS-HANDHELD.md#private-shader-conversion) with local source records and the matching shader profile. The two [example presets](../tools/swhdbase/pmcs-handheld/) omit machine-specific paths. Set the four paths described in [test isolation](PMCS-HANDHELD.md#build-and-isolate-the-test). The supplied route automates controls and exits. Leave it out of manual play and remove the timed exit and capture settings for that use.
+Follow [the conversion guide](PMCS-HANDHELD.md#private-shader-conversion) with local source records and the matching shader profile. The two [example presets](../../switch-swhd/tools/swhdbase/pmcs-handheld/) omit machine-specific paths. Set the four paths described in [test isolation](PMCS-HANDHELD.md#build-and-isolate-the-test). The supplied route automates controls and exits. Leave it out of manual play and remove the timed exit and capture settings for that use.
 
 ## Checks without a game launch
 
@@ -55,12 +57,20 @@ Run from the assembled checkout. Use a host compiler with assertions enabled.
 ```sh
 T=tools/swhdbase/pmcs-handheld
 D=runtime/src/gfx/deko
-P=runtime/src/yexp/title_pmcs
+P=titles/pmcs/src
 N="$NATIVEU_ROOT/nWiiURuntime"
 mkdir -p build/host-checks
-( cd "$T" && python3 -B -m unittest test_mac_to_dksh )
+(
+  set -e
+  tests="$NATIVEU_ROOT/backends/switch-pmcs/tests/shared-host-tests.patch"
+  git apply --whitespace=error "$tests"
+  trap 'git apply -R "$tests"' EXIT
+  python3 -B tools/swhdbase/test_headless_audio.py
+  bash tools/swhdbase/test_yexp_pack.sh
+)
+( cd "$T" && python3 -B -m unittest test_mac_to_dksh test_profiles )
 for test in check_dsp lease check_native verify_component; do
-  clang++ -std=c++20 -O2 -I"$D" -I"$P" -I"$N/include" "$T/$test.cpp" -o "build/host-checks/$test"
+  clang++ -std=c++20 -O2 -I"$D" -Iruntime/src/hle -I"$P" -I"$N/include" "$T/$test.cpp" -o "build/host-checks/$test"
   "build/host-checks/$test"
 done
 clang++ -std=c++20 -O2 -I"$D" tools/swhdbase/test_tex_check.cpp -o build/host-checks/textures
@@ -68,5 +78,7 @@ build/host-checks/textures
 clang++ -std=c++20 -O2 -I"$P" -I"$N/include" "$T/check_lz.cpp" "$N/src/lz.cpp" -lz -o build/host-checks/lz
 build/host-checks/lz
 ```
+
+The [host test patch](../tests/shared-host-tests.patch) temporarily updates two test scripts in the assembled checkout. The audio check follows calls into `titles/*/src`. The shader test uses the position macro and entry point layout the decompiler emits. Export `DKSH_CACHE` as above to exercise the actual compiler, including the 17-input vertex shader. Without it the pack test skips that section. The patch leaves the runtime and pinned source export unchanged.
 
 The no-argument LZ check compares 40,000 seeded inputs. To validate archive members, supply private `Fld_TN_*.lzarc` files as additional arguments. The optional `check_movie.cpp` test needs the opening film and host FFmpeg. The measured results and remaining uncertainties are in [the handheld report](PMCS-HANDHELD.md).
