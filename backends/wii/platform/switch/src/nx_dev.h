@@ -3,8 +3,10 @@
 // -DNX_WII_DEV=ON (our own test builds only) reads them. A new dev-only word is one more row here,
 // read with nx_wii_dev_word() and nowhere with getenv().
 //
-// Dev-like words NOT on the list (still read in every build): NX_WII_FRESH_DRYRUN, NX_WII_RIG_ARGV,
-// NX_WII_GPU_MHZ, NX_WII_CPU_MHZ, NX_WII_LOAD_BOOST, NX_WII_INPUT, NX_WII_INPUT_FILE,
+// A player build also ignores a test agent's launch words ("--overlay=", "--remote-home=", nx_wii_main.c):
+// no run folders, end records, fresh way home or recipe harvest files; the env file is NX_WII_ROOT/env.txt.
+//
+// Dev-like words NOT on the list (still read in every build, all off unless set): NX_WII_GPU_MHZ, NX_WII_CPU_MHZ, NX_WII_LOAD_BOOST, NX_WII_INPUT, NX_WII_INPUT_FILE,
 // NX_WII_EXIT_AFTER_S / _FRAMES / _MARK_S (and YEXP_EXIT_AFTER_S), NX_WII_MEASURE_S, NX_WII_PREFLIGHT,
 // NX_WII_PROF_S / _AFTER / _CORE, NX_WII_FILE_LOG, NX_WII_LOG_LINES, NX_WII_CENSUS, NX_WII_SHOTS,
 // NX_WII_DUMP_GLSL, NX_WII_DEKO_TRACE / _DRAW_LOG / _UPLOAD / _TILES / _ONE_STAGE, NX_WII_GPU_KICK,
@@ -27,7 +29,14 @@
   X("NX_WII_GOTO_STAGE")       /* nx_goto_nx.c: the first level started is this one (stage102, stage102/2, SN12) */ \
   X("NX_WII_GOTO_LIST")        /* nx_goto_nx.c: stage,stage,...: each run takes the next (counter NX_WII_GOTO_NEXT) */ \
   X("NX_WII_GOTO_SECONDS")     /* nx_goto_nx.c: leave the run this many s after the stage's first disc read */ \
-  X("NX_WII_GOTO_NEXT")        /* nx_goto_nx.c: the list counter file (default NX_WII_ROOT/goto-next.txt) */
+  X("NX_WII_GOTO_NEXT")        /* nx_goto_nx.c: the list counter file (default NX_WII_ROOT/goto-next.txt) */ \
+  X("NX_WII_SHOT_CHORD")       /* nx_pads.c: Minus + D-pad Down saves a picture */ \
+  X("NX_WII_REMOTE_FRESH")     /* nx_remote_nx.c: a test agent's fresh way home */ \
+  X("YEXP_REMOTE_FRESH")       \
+  X("NWIIU_NX_REMOTE_FRESH")   \
+  X("NX_WII_FRESH_DRYRUN")     /* nx_remote_nx.c: the fresh way home decided and logged, not taken */ \
+  X("NX_WII_SAVES_FROM")       /* nx_remote_nx.c: a pristine home copied in at every start (test runs) */ \
+  X("NX_WII_RIG_ARGV")         /* nx_wii_main.c: a test agent's launch words from the root env.txt */
 
 // getenv(name) in a dev build, else 0. (nx_portable.c, tested on the host.)
 const char *nx_wii_dev_word(const char *name);

@@ -11,7 +11,7 @@
 int main(void) {
 #define UNSET(name) unsetenv(name);
   NX_WII_DEV_WORDS(UNSET)
-  char line[300];
+  char line[900];
   CHECK(nx_wii_swap_interval() == 1);
   nx_wii_dev_summary(line, sizeof line);
   CHECK(!strcmp(line, NX_WII_DEV ? "debug=on (dev build)" : "debug=off (dev words not read)"));

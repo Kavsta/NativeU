@@ -42,7 +42,7 @@ class SwitchPlatform(unittest.TestCase):
 
     def test_the_linked_in_title_and_its_markers(self):
         # Mach-O wants weak references that stay undefined named; ELF doesn't.
-        undefined = [f"-Wl,-U,_wii_recomp_title_{name}" for name in ("charges", "defers_interrupts", "flat")] \
+        undefined = [f"-Wl,-U,_wii_recomp_title_{name}" for name in ("charges", "defers_interrupts", "flat", "yoshi_mem", "cpu_crb_at")] \
             if sys.platform == "darwin" else []
         for defines in ([], ["-DDEFERS"], ["-DFLAT"]):
             with tempfile.TemporaryDirectory() as folder:
@@ -485,6 +485,99 @@ class DevOnlyWords(unittest.TestCase):
                                   ("(uint32_t)atoi(interval) : 1;", "(uint32_t)atoi(interval) : 0;", [])):
             self.assertEqual(source.count(old), 1, old)
             self.assertNotEqual(self.run_dev(defines, source.replace(old, new)).returncode, 0, new)
+
+
+class PlayerBuildGate(unittest.TestCase):
+    """kirby1230 export: a player build (NX_WII_DEV off) is a plain launch. A test agent's launch words, its fresh way
+    home, the pristine-home copy, the rig's words and the picture chord are dev-only; the recipe harvest files are
+    written only under the agent."""
+
+    def setUp(self):
+        self.main = (PLATFORM / "nx_wii_main.c").read_text()
+        self.words = re.findall(r'X\("(\w+)"\)', (PLATFORM / "nx_dev.h").read_text())
+
+    def test_agent_and_rig_words_are_dev_words(self):
+        for word in ("NX_WII_SHOT_CHORD", "NX_WII_REMOTE_FRESH", "YEXP_REMOTE_FRESH", "NWIIU_NX_REMOTE_FRESH",
+                     "NX_WII_FRESH_DRYRUN", "NX_WII_SAVES_FROM", "NX_WII_RIG_ARGV"):
+            self.assertIn(word, self.words)
+        self.assertIn('nx_wii_dev_word("NX_WII_SHOT_CHORD")', (PLATFORM / "nx_pads.c").read_text())
+        remote = (PLATFORM / "nx_remote_nx.c").read_text()
+        for word in ("NX_WII_REMOTE_FRESH", "YEXP_REMOTE_FRESH", "NWIIU_NX_REMOTE_FRESH", "NX_WII_FRESH_DRYRUN"):
+            self.assertIn(f'nx_wii_dev_word("{word}")', remote)
+        self.assertEqual(remote.count('nx_wii_dev_word("NX_WII_SAVES_FROM")'), 2)  # The boot check and the copy.
+
+    def test_launch_words_cut_before_they_are_read(self):
+        cut = "if (!NX_WII_DEV) count = count > 1 ? 1 : count;"
+        self.assertEqual(self.main.count(cut), 1)
+        at = self.main.index(cut)
+        self.assertLess(at, self.main.index("nx_wii_launch_words(count, arguments, &launch);"))
+        self.assertLess(at, self.main.index("nx_remote_parse_args(count, arguments, &remote_args);"))
+        self.assertIn('if (NX_WII_DEV && !launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", '
+                      '"NX_WII_RIG_ARGV"', self.main)
+        # The harvest files and the run folder only exist under the agent's words.
+        self.assertIn("if (launch.remote_home) gx_recipe_harvest_hook = harvest_recipe;", self.main)
+        self.assertEqual(self.main.count("gx_recipe_harvest_hook ="), 1)
+
+    def test_parse_of_a_cut_launch_is_a_plain_launch(self):
+        # nx_remote_parse_args on argv[0] alone, as a player build passes it: no agent, no kit, nothing refused.
+        logic = (PLATFORM / "nx_remote_logic.c").read_text()
+        self.assertIn("for (int i = 1; words && i < count; i++)", logic)
+        self.assertIn("if (!any) return;", logic)
+
+
+class TitleDefaults(unittest.TestCase):
+    """kirby1230 export: the title's built-in settings (NX_WII_ENV_PRESET). For Kirby the AX mix worker and the fast
+    reverb are on by default (HW B-WIN 12-30); NX_WII_MIX_WORKER=0 / NX_WII_AX_FX_FAST=0 in env.txt turn them off."""
+
+    PRESET = HERE.parents[2] / "configs/wii-epic-yarn/env.txt"
+
+    def setUp(self):
+        self.main = (PLATFORM / "nx_wii_main.c").read_text()
+        self.lines = [l.strip() for l in self.PRESET.read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+
+    def preset_value(self, word):
+        values = [l.split("=", 1)[1] for l in self.lines if l.split("=", 1)[0] == word]
+        self.assertEqual(len(values), 1, word)
+        return values[0]
+
+    def test_mix_worker_on_by_default(self):
+        self.assertEqual(self.preset_value("NX_WII_MIX_WORKER"), "1")
+        self.assertIn('mix = nx_wii_word_on(getenv("NX_WII_MIX_WORKER"))', self.main)  # Exactly "1": "0" is off.
+        self.assertIn('if (mix) setenv("WII_RECOMP_MIX_WORKER", "1", 1);', self.main)
+
+    def test_ax_fx_fast_on_by_default(self):
+        self.assertEqual(self.preset_value("NX_WII_AX_FX_FAST"), "1")
+        self.assertIn('int fx = nx_wii_word_on(getenv("NX_WII_AX_FX_FAST"));', self.main)
+        self.assertIn('if (fx) setenv("WII_RECOMP_AX_FX_FAST", "1", 1);', self.main)
+
+    def test_preset_has_no_dev_or_path_words(self):
+        dev = set(re.findall(r'X\("(\w+)"\)', (PLATFORM / "nx_dev.h").read_text()))
+        for line in self.lines:
+            word, _, value = line.partition("=")
+            self.assertNotIn(word, dev)
+            self.assertNotIn("sdmc:", value)
+        self.assertEqual(sorted(l.split("=")[0] for l in self.lines), ["NX_WII_AX_FX_FAST", "NX_WII_MIX_WORKER"])
+
+    def test_preset_read_after_env_txt_and_before_the_engine_words(self):
+        env = self.main.index("int read = nx_wii_load_env(env_file);")
+        preset = self.main.index("int preset = nx_wii_load_env_text(nx_wii_env_preset);")
+        self.assertLess(env, preset)
+        self.assertLess(preset, self.main.index('getenv("NX_WII_MIX_WORKER")'))
+        self.assertLess(preset, self.main.index('getenv("NX_WII_AX_FX_FAST")'))
+        self.assertIn("__attribute__((weak)) const char *nx_wii_env_preset = 0;", self.main)
+
+    def test_cmake_builds_the_preset_in(self):
+        cmake = (PLATFORM.parent / "CMakeLists.txt").read_text()
+        self.assertIn('set(NX_WII_ENV_PRESET "" CACHE FILEPATH', cmake)
+        self.assertIn("const char *nx_wii_env_preset = text;", cmake)
+        self.assertIn("target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/env_preset.c)", cmake)
+
+    def test_the_mac_build_is_unchanged(self):
+        # The defaults are the Switch title's: the shared runtime still reads WII_RECOMP_MIX_WORKER / _AX_FX_FAST as off
+        # unless set (ax.c, wii_nativelib.c).
+        ax = (RUNTIME / "ax.c").read_text()
+        self.assertIn('getenv("WII_RECOMP_MIX_WORKER")', ax)
+        self.assertNotIn('setenv("WII_RECOMP_MIX_WORKER"', ax)
 
 
 class SwhdTicker(unittest.TestCase):

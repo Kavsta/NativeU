@@ -397,8 +397,10 @@ int nx_remote_start(const NxRemoteArgs *given, const char *folder, long long sta
     snprintf(run_leaf, sizeof run_leaf, "%s", nx_remote_leaf(folder));
   }
   fresh_word = nx_remote_fresh_wanted(
-      nx_remote_either(getenv("NX_WII_REMOTE_FRESH"), nx_remote_either(getenv("YEXP_REMOTE_FRESH"), getenv("NWIIU_NX_REMOTE_FRESH"))), args.kit);
-  dry = nx_remote_word_on(getenv("NX_WII_FRESH_DRYRUN"));
+      nx_remote_either(nx_wii_dev_word("NX_WII_REMOTE_FRESH"),
+                       nx_remote_either(nx_wii_dev_word("YEXP_REMOTE_FRESH"), nx_wii_dev_word("NWIIU_NX_REMOTE_FRESH"))),
+      args.kit);
+  dry = nx_remote_word_on(nx_wii_dev_word("NX_WII_FRESH_DRYRUN"));
   NxExitIn in = {remote, envHasNextLoad() || dry, fresh_word,
                  args.kit && (dry || nx_remote_loader_is_kit(envGetLoaderInfo(), envGetLoaderInfoSize())), (int)appletGetAppletType()};
   plan = nx_remote_decide(&in, &plan_why);
@@ -472,7 +474,7 @@ int nx_remote_preflight_boot(void) {
   if (!remote || (off && !strcmp(off, "0"))) return 1;
   NxPreflight p = {getenv("NX_WII_DISC_PACK"), getenv("NX_WII_DISC") ? getenv("NX_WII_DISC") : NX_WII_ROOT "/disc/sys",
                    getenv("NX_WII_SHADER_PACK") ? getenv("NX_WII_SHADER_PACK") : NX_WII_ROOT "/shaders.dkp",
-                   getenv("NX_WII_SHADER_PACK_SHA"), getenv("NX_WII_SAVES_FROM"), size_of, sha16_of};
+                   getenv("NX_WII_SHADER_PACK_SHA"), nx_wii_dev_word("NX_WII_SAVES_FROM"), size_of, sha16_of};
   char why[400];
   if (nx_remote_preflight(&p, why, sizeof why)) {
     nx_wii_log("[remote] preflight ok (disc %s, shaders %s%s)", p.disc_pack && *p.disc_pack ? p.disc_pack : p.disc_folder,
@@ -519,7 +521,7 @@ static int copy_tree(const char *from, const char *to, long long *bytes, int *fi
 }
 
 int nx_remote_fresh_home(void) {
-  const char *from = getenv("NX_WII_SAVES_FROM");
+  const char *from = nx_wii_dev_word("NX_WII_SAVES_FROM");  // Dev builds only (nx_dev.h).
   if (!from || !*from) return 1;
   const char *home = NX_WII_ROOT "/fresh-home";
   uint64_t t0 = armGetSystemTick();

@@ -212,6 +212,19 @@ if(NX_WII_CONTROLLERS_PRESET)
     target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/controllers_preset.c)
     message(STATUS "switch: controller preset ${NX_WII_CONTROLLERS_PRESET}")
 endif()
+# A title's default settings, built in: -DNX_WII_ENV_PRESET=<configs/<title>/env.txt>. KEY=VALUE lines read after
+# the card's env.txt, so a line there wins (WORD=0 turns a preset word off). Player-safe words only: dev words
+# (src/nx_dev.h) are not read in a release build wherever they come from.
+set(NX_WII_ENV_PRESET "" CACHE FILEPATH "the title's default settings, read after env.txt")
+if(NX_WII_ENV_PRESET)
+    file(READ ${NX_WII_ENV_PRESET} _env HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _env "${_env}")
+    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/env_preset.c
+         "static const char text[] = {${_env}0};\nconst char *nx_wii_env_preset = text;\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${NX_WII_ENV_PRESET})
+    target_sources(${NX_WII_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/env_preset.c)
+    message(STATUS "switch: settings preset ${NX_WII_ENV_PRESET}")
+endif()
 nx_generate_nacp(${NX_WII_NAME}.nacp NAME "${NX_WII_NAME}" AUTHOR "Wii Recomp" VERSION "0.1-switch1")
 nx_create_nro(${NX_WII_NAME} NACP ${NX_WII_NAME}.nacp)
 

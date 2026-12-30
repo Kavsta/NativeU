@@ -20,6 +20,7 @@
 #include "../../../recomp/runtime/input.h"
 #include "../../../recomp/runtime/pad_map.h"
 #include "../../../recomp/runtime/pads.h"
+#include "nx_dev.h"
 #include "nx_remote.h"
 #include "nx_wii.h"
 
@@ -156,7 +157,7 @@ void pads_start(void) {
   started = 1;
   nx_wii_log("controllers: libnx pads, player 1 = handheld or first controller");
   motion_start();
-  const char *chord = getenv("NX_WII_SHOT_CHORD");
+  const char *chord = nx_wii_dev_word("NX_WII_SHOT_CHORD");  // Dev builds only (nx_dev.h).
   shot_chord_on = chord && !strcmp(chord, "1");
   if (shot_chord_on) nx_wii_log("controllers: Minus + D-pad Down takes a picture (NX_WII_SHOT_CHORD=1, up to %d a run)", NX_WII_SHOT_CHORD_MAX);
 }

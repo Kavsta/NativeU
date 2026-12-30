@@ -29,6 +29,19 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
   last[0] = in[(in_frames - 1) * 2], last[1] = in[(in_frames - 1) * 2 + 1];
 }
 
+// One env line (its end of line already cut): KEY=VALUE set unless KEY is set; blank and '#' lines
+// skipped. 1 when it was a setting.
+static int env_line(char *line) {
+  char *start = line;
+  while (*start == ' ' || *start == '\t') start++;
+  if (!*start || *start == '#') return 0;
+  char *equals = strchr(start, '=');
+  if (!equals || equals == start) return 0;
+  *equals = 0;
+  setenv(start, equals + 1, 0);
+  return 1;
+}
+
 // One KEY=VALUE a line; an existing variable keeps its value. Returns how many were read.
 int nx_wii_load_env(const char *path) {
   FILE *file = fopen(path, "r");
@@ -37,16 +50,27 @@ int nx_wii_load_env(const char *path) {
   int count = 0;
   while (fgets(line, sizeof line, file)) {
     line[strcspn(line, "\r\n")] = 0;
-    char *start = line;
-    while (*start == ' ' || *start == '\t') start++;
-    if (!*start || *start == '#') continue;
-    char *equals = strchr(start, '=');
-    if (!equals || equals == start) continue;
-    *equals = 0;
-    setenv(start, equals + 1, 0);
-    count++;
+    count += env_line(line);
   }
   fclose(file);
+  return count;
+}
+
+// The same lines from a text (the title's built-in settings, NX_WII_ENV_PRESET), read after env.txt so
+// that file's lines win (a "WORD=0" there turns a preset word off). Returns how many were read.
+int nx_wii_load_env_text(const char *text) {
+  int count = 0;
+  char line[512];
+  while (text && *text) {
+    size_t length = strcspn(text, "\r\n");
+    if (length < sizeof line) {
+      memcpy(line, text, length);
+      line[length] = 0;
+      count += env_line(line);
+    }
+    text += length;
+    while (*text == '\r' || *text == '\n') text++;
+  }
   return count;
 }
 
@@ -511,7 +535,7 @@ void nx_wii_dev_summary(char *out, size_t size) {
 #define NX_WII_DEV_NAME(name) name,
   static const char *const words[] = {NX_WII_DEV_WORDS(NX_WII_DEV_NAME)};
 #undef NX_WII_DEV_NAME
-  char set[400] = "";  // (kirbygoto: 10 words take 194)
+  char set[768] = "";  // Room for every word on the list.
   for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
     if (!getenv(words[i])) continue;
     size_t used = strlen(set);

@@ -109,6 +109,8 @@ static void load_next(void) {
 
 // The SWHD glue's (recomp/runtime/swhd/swhd_glue_title.h), in builds whose game code SWHD translated.
 __attribute__((weak)) void wii_swhd_ticker_start(void);
+// CMake's env_preset.c when NX_WII_ENV_PRESET is given (nx_wii.h).
+__attribute__((weak)) const char *nx_wii_env_preset = 0;
 
 static void harvest_recipe(const void *header, size_t header_bytes, const void *record, size_t record_bytes) {
   static int failed;
@@ -119,12 +121,15 @@ static void harvest_recipe(const void *header, size_t header_bytes, const void *
 int main(int count, char **arguments) {
   mkdir(NX_WII_ROOT, 0777);
   NxWiiLaunch launch;
+  // A test agent's launch words (nx_remote.h) are read in dev builds only (nx_dev.h): a player build is
+  // a plain launch, its settings from NX_WII_ROOT/env.txt, whatever words the loader passed.
+  if (!NX_WII_DEV) count = count > 1 ? 1 : count;
   nx_wii_launch_words(count, arguments, &launch);
   // The rig (no agent, no launch words): NX_WII_RIG_ARGV in the root env.txt stands in for the agent's.
   static char rig_text[600];
   static char *rig_words[24];
   char rig_note[64] = "";
-  if (!launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text)) {
+  if (NX_WII_DEV && !launch.overlay && !launch.remote_home && nx_remote_env_value(NX_WII_ROOT "/env.txt", "NX_WII_RIG_ARGV", rig_text, sizeof rig_text)) {
     rig_words[0] = count > 0 && arguments[0] ? arguments[0] : (char *)"kirby_nx.nro";
     int n = 1 + nx_remote_split_words(rig_text, rig_words + 1, 22);
     count = n, arguments = rig_words;
@@ -159,7 +164,9 @@ int main(int count, char **arguments) {
   const char *env_file = NX_WII_ROOT "/env.txt";
   if (launch.overlay) env_file = nx_wii_overlay_file(launch.overlay, overlay_file, sizeof overlay_file);
   int read = nx_wii_load_env(env_file);
-  char dev_line[512];
+  // The title's built-in settings (NX_WII_ENV_PRESET), under env.txt's: a word set there keeps its value.
+  int preset = nx_wii_load_env_text(nx_wii_env_preset);
+  char dev_line[900];
   nx_wii_dev_summary(dev_line, sizeof dev_line);
   nx_wii_log("switch: %s", dev_line);
   if (launch.remote_home) nx_wii_log("nxremote: run folder %s, settings from %s, next load %s%s", nx_wii_out_dir, env_file, next_load, rig_note);
@@ -203,7 +210,7 @@ int main(int count, char **arguments) {
   }
   // NX_WII_PROF_SPLIT=1 (dev builds): the zones for the "[prof]" split lines (gx_deko.c prints them).
   if (nx_wii_prof_split()) setenv("WII_RECOMP_GX_ZONES", "1", 1);
-  nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt", read);
+  nx_wii_log("switch: Wii runtime on Horizon, %d settings from env.txt, %d from the title's preset", read, preset);
   // Game code from SWHD's translator: its interrupt ticker, now that env.txt's words are set
   // (NX_WII_TICK_CORE, WII_SWHD_TICK_US). Emit-form builds have none: "code: emit form".
   if (wii_swhd_ticker_start) wii_swhd_ticker_start();

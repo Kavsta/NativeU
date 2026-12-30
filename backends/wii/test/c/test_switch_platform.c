@@ -58,6 +58,29 @@ static void environment(const char *folder) {
   CHECK(!strcmp(getenv("NXT_KEPT"), "old"));
   snprintf(path, sizeof path, "%s/missing.txt", folder);
   CHECK(nx_wii_load_env(path) == 0);
+  // The title's built-in settings (NX_WII_ENV_PRESET): the same lines from a text, read after env.txt.
+  CHECK(nx_wii_load_env_text(0) == 0 && nx_wii_load_env_text("") == 0);
+  unsetenv("NXT_P1"), unsetenv("NXT_P2"), unsetenv("NXT_P3");
+  CHECK(nx_wii_load_env_text("# preset\r\n\n NXT_P1=1\r\nNXT_P2=x=y\nNXT_KEPT=preset\n=no\nnone\nNXT_P3=last") == 4);
+  CHECK(getenv("NXT_P1") && !strcmp(getenv("NXT_P1"), "1"));
+  CHECK(getenv("NXT_P2") && !strcmp(getenv("NXT_P2"), "x=y"));
+  CHECK(getenv("NXT_P3") && !strcmp(getenv("NXT_P3"), "last"));  // No end of line after the last one.
+  CHECK(!strcmp(getenv("NXT_KEPT"), "old"));
+  // The off switch: "WORD=0" in env.txt (read first) wins over the preset's WORD=1.
+  snprintf(path, sizeof path, "%s/off.txt", folder);
+  file = fopen(path, "w");
+  fputs("NXT_ENGINE=0\n", file);
+  fclose(file);
+  unsetenv("NXT_ENGINE"), unsetenv("NXT_ENGINE2");
+  CHECK(nx_wii_load_env(path) == 1);
+  CHECK(nx_wii_load_env_text("NXT_ENGINE=1\nNXT_ENGINE2=1\n") == 2);
+  CHECK(!nx_wii_word_on(getenv("NXT_ENGINE")) && nx_wii_word_on(getenv("NXT_ENGINE2")));
+  // A line too long for the reader is skipped whole, not cut into a setting.
+  static char longer[700];
+  memset(longer, 'A', sizeof longer - 1);
+  memcpy(longer, "NXT_LONG=", 9);
+  unsetenv("NXT_LONG");
+  CHECK(nx_wii_load_env_text(longer) == 0 && !getenv("NXT_LONG"));
 }
 
 static void shader_keys(void) {
