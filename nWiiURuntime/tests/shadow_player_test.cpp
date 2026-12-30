@@ -20,7 +20,7 @@ struct Rig {
     GuestMemory mem;
     uint32_t nodes = 0;
     Rig() {
-        mem.map(0x02000000, 0x1000, {true, false, true});
+        mem.map(0x02000000, 0x1000, {true, true, true});
         mem.map(0x10000000, 0x40000, {true, true, false});
         mem.write32(0x02000080, 0x915E00F4, 0);
         mem.write32(0x10000000, 0x10001000, 0);
