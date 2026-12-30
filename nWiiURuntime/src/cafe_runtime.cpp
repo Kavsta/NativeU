@@ -2011,13 +2011,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     // Each returns the "nothing here / not available" answer and never
     // touches guest memory beyond the documented out-parameter.
     for (const char* symbol :
-         {"VPADBASEGetHeadphoneStatus", "WPADGetBatteryLevel",
+         {"VPADBASEGetHeadphoneStatus",
           "SYSLaunchAccount", "SYSLaunchSettings",
           "GetPrincipalId__Q2_2nn3actFv"}) {
         const char* module =
             std::string_view(symbol) == "VPADBASEGetHeadphoneStatus"
                 ? "vpadbase"
-            : std::string_view(symbol) == "WPADGetBatteryLevel" ? "padscore"
             : std::string_view(symbol).starts_with("SYSLaunch") ? "sysapp"
                                                                 : "nn_act";
         register_handler(module, symbol,
@@ -2026,6 +2025,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    // WPADGetBatteryLevel(chan): 0 (empty) as before, 4 (full) for a connected
+    // NWIIU_PLAYERS player 2-4 (macyoshi2p review).
+    register_handler("padscore", "WPADGetBatteryLevel",
+                     [this](CPUContext& cpu, GuestMemory&) {
+                         cpu.gpr[3] = padscore_.player_connected(cpu.gpr[3]) ? 4u : 0u;
+                         return HleAction::return_to_lr;
+                     });
     register_handler("padscore", "WPADControlMotor",
                      [](CPUContext&, GuestMemory&) {
                          return HleAction::return_to_lr;
@@ -2176,7 +2182,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 for (uint32_t offset = 0; offset < 0x18; offset += 4) {
                     memory.write32(cpu.gpr[4] + offset, 0, cpu.pc);
                 }
-                memory.write8(cpu.gpr[4] + 0x0D, 4, cpu.pc);  // batteryLevel FULL
+                // WPADInfo: 5 BOOLs (0x00-0x13), batteryLevel at 0x14 (review 12-30: was 0x0D = lowBattery)
+                memory.write8(cpu.gpr[4] + 0x14, 4, cpu.pc);  // batteryLevel FULL
             }
             if (cpu.gpr[5] != 0 && machine_ != nullptr) {
                 machine_->queue_callback_args(cpu.gpr[5], channel, 0);

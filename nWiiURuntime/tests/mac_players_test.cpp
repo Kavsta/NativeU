@@ -58,6 +58,9 @@ void test_parse_and_channels() {
     test::require(!n.change(0, true, &reason), "not twice");
     test::require(n.change(0, false, &reason) && reason == mp::kDisconnected, "disconnect told");
     test::require(!n.change(7, true, &reason), "bad channel ignored");
+    n.unknown[1] = true;
+    test::require(n.force(1, false, &reason) && reason == mp::kDisconnected && !n.unknown[1],
+                  "after a state load the state is told even when unchanged");
 }
 
 void test_assigner_rules() {
@@ -77,12 +80,46 @@ void test_assigner_rules() {
     test::require(a.removed(31) == 2 && a.added(dev(32, "fifth")) == 2, "and keeps it across a reconnect");
     test::require(a.removed(999) == -1, "unknown id: nothing");
 
+    mp::Assigner back(4);
+    back.added(dev(1, "a"));
+    back.added(dev(2, "b"));
+    back.added(dev(3, "c"));
+    back.removed(2);
+    back.removed(3);
+    test::require(back.added(dev(9, "c")) == 2, "P3's pad returns to P3 although P2 is free");
+
     mp::Assigner kind(4);
     kind.added(dev(1, "a"));
     kind.added(dev(2, "joy", mp::Kind::joycon_left));
     kind.removed(2);
     test::require(kind.added(dev(3, "joy", mp::Kind::full)) == 2,
                   "same key but another kind (pair now combined) is a newcomer, not slot 1");
+
+    // SDL replaces Joy-Con devices when a pair joins or splits
+    mp::Assigner joy(4);
+    joy.added(dev(1, "pro"), true, 0);
+    test::require(joy.added(dev(2, "jl", mp::Kind::joycon_left), true, 100) == 1, "single L = P2");
+    test::require(joy.added(dev(3, "jr", mp::Kind::joycon_right), true, 200) == 2, "single R = P3 for now");
+    joy.removed(2, 300);
+    joy.removed(3, 300);
+    test::require(joy.added(dev(4, "pair", mp::Kind::joycon_pair), true, 400) == 1,
+                  "the combined pair takes the slot its Joy-Cons just left (P2)");
+    joy.removed(4, 5000);
+    test::require(joy.added(dev(5, "jl", mp::Kind::joycon_left), true, 5100) == 1,
+                  "split again: the first single takes the pair's slot");
+    test::require(joy.added(dev(6, "other", mp::Kind::joycon_left), true, 9000) == 3,
+                  "a Joy-Con long after: an ordinary newcomer (never-used slot first)");
+    mp::Assigner late(4);
+    late.added(dev(1, "pro"), true, 0);
+    late.added(dev(2, "jl", mp::Kind::joycon_left), true, 0);
+    late.removed(2, 0);
+    test::require(late.added(dev(3, "pair", mp::Kind::joycon_pair), true, 1501) == 2,
+                  "outside the 1.5 s window the old slot is not taken");
+    mp::Assigner fullpad(4);
+    fullpad.added(dev(1, "pro"), true, 0);
+    fullpad.added(dev(2, "jl", mp::Kind::joycon_left), true, 0);
+    fullpad.removed(2, 0);
+    test::require(fullpad.added(dev(3, "xbox"), true, 10) == 2, "a non-Joy-Con never takes a Joy-Con's slot");
 
     mp::Assigner two(2);
     test::require(two.max_players() == 2 && two.added(dev(1, "a")) == 0 && two.added(dev(2, "b")) == 1 &&
@@ -138,6 +175,8 @@ struct FakeBackend {
         return {};
     }
     void log(const char* line) { lines.emplace_back(line); }
+    std::map<uint32_t, int> player_led;
+    void set_player(void* h, int slot) { player_led[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(h))] = slot; }
     void plug(uint32_t id, std::string key, mp::Kind kind = mp::Kind::full) { pads.push_back({dev(id, key, kind), {}}); }
     void unplug(uint32_t id) {
         for (size_t i = 0; i < pads.size(); ++i)
@@ -165,6 +204,7 @@ void test_glue_fake_sdl() {
         players.start(0);
         test::require(players.p1_device() == 1, "start: the first present pad is P1 (SdlController follows it)");
         test::require(be.open_count[1] == 0 && be.open_count[2] == 1, "P1 is not opened by the glue; P2 is");
+        test::require(be.player_led[2] == 1 && be.player_led.count(1) == 0, "P2's lights show player 2");
         test::require(be.logged("[players] P2: pad2, single Joy-Con (L), sideways (Wii U Pro Controller)"),
                       "the run log names P2 and its kind");
         const size_t lines = be.lines.size();
@@ -242,7 +282,7 @@ struct Rig {
         uint32_t next = kImportBase;
         for (const auto& [module, symbol] : std::vector<std::pair<std::string, std::string>>{
                  {"padscore", "KPADSetConnectCallback"}, {"padscore", "KPADReadEx"}, {"padscore", "KPADRead"},
-                 {"padscore", "WPADProbe"}, {"padscore", "WPADDisconnect"}, {"padscore", "WPADGetInfoAsync"},
+                 {"padscore", "WPADProbe"}, {"padscore", "WPADDisconnect"}, {"padscore", "WPADGetInfoAsync"}, {"padscore", "WPADGetBatteryLevel"},
                  {"vpad", "VPADRead"}, {"coreinit", "OSExitThread"}}) {
             address[symbol] = next;
             image.imports.emplace(next, nwii::runtime::ImportTarget{module, symbol});
@@ -347,12 +387,51 @@ void test_guest_two_players() {
     rig.tick();
     test::require(rig.queued(kCb1) == 1 && rig.queued(kCb0) == 0, "the new callback hears P2 on the next read");
 
+    rig.call("KPADSetConnectCallback", {0, kCb1});
+    rig.tick();
+    test::require(rig.queued(kCb1) == 0, "the same callback registered again: not told again");
+    // savestate load: the game's view is unknown -> told the current state, also a disconnect
+    rig.machine->cafe_runtime().padscore().players_state_loaded();
+    rig.tick();
+    test::require(rig.queued(kCb1) == 1, "after a state load: P2 (still there) is told again");
+    rig.machine->cafe_runtime().padscore().players_state_loaded();
+    rig.players(std::nullopt);
+    rig.tick();
+    test::require(rig.queued(kCb1) == 1, "after a state load with P2 gone: the disconnect is told");
+    rig.tick();
+    test::require(rig.queued(kCb1) == 0, "once");
+    rig.players(pressed(0));
+    rig.tick();
+    test::require(rig.queued(kCb1) == 1, "P2 back");
+    rig.call("WPADGetBatteryLevel", {0});
+    test::require(rig.r3() == 4, "WPADGetBatteryLevel: full for P2");
+    rig.call("WPADGetBatteryLevel", {1});
+    test::require(rig.r3() == 0, "empty channel: 0 as before");
+
     // WPADGetInfoAsync
     rig.call("WPADGetInfoAsync", {0, kInfo, kInfoCb});
-    test::require(rig.r3() == 0 && rig.rd8(kInfo + 0x0D) == 4 && rig.queued(kInfoCb) == 1,
-                  "WPADGetInfoAsync on P2: full battery, callback queued");
+    test::require(rig.r3() == 0 && rig.rd8(kInfo + 0x14) == 4 && rig.rd8(kInfo + 0x0D) == 0 && rig.queued(kInfoCb) == 1,
+                  "WPADGetInfoAsync on P2: batteryLevel (0x14) full, lowBattery (0x0D) false, callback queued");
     rig.call("WPADGetInfoAsync", {1, kInfo, kInfoCb});
     test::require(rig.r3() == 0xFFFFFFFFu && rig.queued(kInfoCb) == 0, "empty channel: no controller, no callback");
+    nwii::runtime::players_set_count_for_test(0);
+    nwii::runtime::kpad_pro_set_mode_for_test(-1);
+}
+
+void test_guest_four_players() {
+    nwii::runtime::kpad_pro_set_mode_for_test(0);
+    nwii::runtime::players_set_count_for_test(4);
+    Rig rig;
+    rig.machine->cafe_runtime().set_player_inputs(
+        {pressed(nwii::runtime::vpad_button::a), pressed(nwii::runtime::vpad_button::b),
+         pressed(nwii::runtime::vpad_button::x)});
+    const uint32_t want[] = {kp::button::a, kp::button::b, kp::button::x};
+    for (uint32_t chan = 0; chan < 3; ++chan) {
+        rig.call("KPADReadEx", {chan, kStatus, 1, kErr});
+        test::require(rig.r3() == 1 && rig.rd(kStatus + 0x60) == want[chan], "players 2-4 on channels 0-2, own input");
+    }
+    rig.call("KPADReadEx", {3, kStatus, 1, kErr});
+    test::require(rig.r3() == 0 && rig.rd(kErr) == 0xFFFFFFFEu, "channel 3: never (the GamePad is player 1)");
     nwii::runtime::players_set_count_for_test(0);
     nwii::runtime::kpad_pro_set_mode_for_test(-1);
 }
@@ -402,6 +481,7 @@ int main() {
     test_glue_fake_sdl();
 #ifndef MAC_PLAYERS_PURE
     test_guest_two_players();
+    test_guest_four_players();
     test_guest_one_player_unchanged();
     test_guest_pro_mode_players();
 #endif

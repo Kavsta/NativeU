@@ -57,28 +57,28 @@ public:
         switch (SDL_GetGamepadTypeForID(id)) {
             case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT: d.kind = mac_players::Kind::joycon_left; break;
             case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT: d.kind = mac_players::Kind::joycon_right; break;
+            case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: d.kind = mac_players::Kind::joycon_pair; break;
             default: d.kind = mac_players::Kind::full; break;
         }
         char guid[33]{};
         SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof(guid));
         // identity across reconnects: the serial (Bluetooth address) when SDL
-        // has one, else GUID + device path
+        // has one, else the GUID (macOS device paths change per connection;
+        // two identical pads then share a key and return to the lowest slot)
         std::string serial;
         if (SDL_Gamepad* pad = SDL_OpenGamepad(id)) {
             if (const char* s = SDL_GetGamepadSerial(pad); s && *s) serial = s;
             SDL_CloseGamepad(pad);  // reference counted: an open handle stays open
         }
-        if (!serial.empty()) {
-            d.key = std::string(guid) + ":" + serial;
-        } else {
-            const char* path = SDL_GetGamepadPathForID(id);
-            d.key = std::string(guid) + ":" + (path ? path : d.name);
-        }
+        d.key = serial.empty() ? std::string(guid) : std::string(guid) + ":" + serial;
         return d;
     }
     void* open(uint32_t id) const { return SDL_OpenGamepad(id); }
     void close(void* handle) const { SDL_CloseGamepad(static_cast<SDL_Gamepad*>(handle)); }
     VpadInput read(void* handle) const { return bindings_.gamepad_input(static_cast<SDL_Gamepad*>(handle)); }
+    void set_player(void* handle, int slot) const {
+        SDL_SetGamepadPlayerIndex(static_cast<SDL_Gamepad*>(handle), slot);
+    }
     void log(const char* line) const { std::fprintf(stderr, "%s\n", line); }
 
 private:
@@ -152,8 +152,8 @@ public:
             std::lock_guard lock(mu_);
             controller_.handle(event);
             if (players_) {
-                if (event.type == SDL_EVENT_GAMEPAD_ADDED) players_->on_added(event.gdevice.which);
-                if (event.type == SDL_EVENT_GAMEPAD_REMOVED) players_->on_removed(event.gdevice.which);
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED) players_->on_added(event.gdevice.which, SDL_GetTicks());
+                if (event.type == SDL_EVENT_GAMEPAD_REMOVED) players_->on_removed(event.gdevice.which, SDL_GetTicks());
                 controller_.follow(players_->p1_device());
             }
         }
@@ -358,6 +358,10 @@ public:
                      count, synth_at >= 0 ? ", scripted P2 (NWIIU_P2_SYNTH)" : "");
         players_->start(now_ms, synth_at);
         controller_.follow(players_->p1_device());
+        if (!bindings_.device.empty()) {
+            std::fprintf(stderr, "[players] the controller chosen in the Input menu is not used with NWIIU_PLAYERS > 1: "
+                                 "player 1 = the first controller connected\n");
+        }
     }
 
     // The pad thread's sample: pump the gamepad driver, then read the pad through

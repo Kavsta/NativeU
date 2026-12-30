@@ -89,6 +89,7 @@ public:
     // nustate (savestate.h).
     void state_io(state::Archive& ar) {
         ar.fields(state_);
+        if (ar.loading()) players_state_loaded();
         if (ar.version() >= 6) {
             ar.fields(kpad_params_, vpad_params_);
         } else if (ar.loading()) {
@@ -122,6 +123,9 @@ public:
     // connect callbacks of every player channel that came or went, and
     // reconnects a channel the game dropped (WPADDisconnect) on a button.
     void players_tick();
+    // After a savestate load the game's view of its players is unknown: the
+    // next tick tells every player channel with a callback its current state.
+    void players_state_loaded();
 
     // The generic VPADRead adapter applies configured orientation only to the
     // direction field. Gyro samples remain the host-provided raw values.

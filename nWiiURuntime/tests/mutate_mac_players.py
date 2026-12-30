@@ -23,7 +23,7 @@ PURE = [
     ("kind ignored on return", "slot.key == device.key &&\n                slot.kind == device.kind", "slot.key == device.key &&\n                true"),
     ("freed before never-used", "if (!slots_[s].used) return s;", "if (!slots_[s].live) return s;"),
     ("no free slot reuse", "        for (int s = 1; s < max_; ++s) {\n            if (!slots_[s].live) return s;\n        }\n        return -1;", "        return -1;"),
-    ("removed keeps live", "if (s >= 0) slots_[s].live = false;", "(void)s;"),
+    ("removed keeps live", "            slots_[s].live = false;\n", ""),
     ("waiting not dropped", "waiting_.erase(waiting_.begin() + static_cast<long>(i));\n                return -1;", "return -1;"),
     ("promote off", "if (waiting_.empty()) return -1;", "return -1;"),
     ("players clamp", "return n > kMaxPlayers ? kMaxPlayers : n;", "return n;"),
@@ -39,6 +39,11 @@ PURE = [
     ("no close on remove", "if (handles_[s] != nullptr) backend_.close(handles_[s]);\n            handles_[s] = nullptr;", "handles_[s] = nullptr;"),
     ("added not idempotent", "if (assigner_.device(s) == id) return;", "(void)s;"),
     ("read P1", "if (p < 1 || p >= assigner_.max_players()", "if (p < 0 || p >= assigner_.max_players()"),
+    ("no joycon swap", "        if (is_joycon(device.kind)) {\n            for (int j", "        if (false) {\n            for (int j"),
+    ("swap window unbounded", "now_ms - slot.left_ms <= kJoyconSwapMs", "true"),
+    ("swap takes any kind", "if (slot.used && !slot.live && is_joycon(slot.kind) &&", "if (slot.used && !slot.live &&"),
+    ("force no-op", "        unknown[chan] = false;\n        reported[chan] = connected;\n        *reason", "        unknown[chan] = false;\n        return false;\n        *reason"),
+    ("no player lights", "if (s >= 1 && handles_[s] != nullptr) backend_.set_player(handles_[s], s);", ""),
     ("no destructor close", "if (h != nullptr) backend_.close(h);\n            h = nullptr;", "h = nullptr;"),
 ]
 
@@ -55,6 +60,8 @@ GUEST = [
     ("registration no re-tell", "                notifier_.reported[channel] = false;", ""),
     ("WPADDisconnect ignored", "                    chan_dropped_[cpu.gpr[3]] = true;", ""),
     ("connected ignores drop", "    return !chan_dropped_[chan] && player_input(chan, unused);", "    return player_input(chan, unused);"),
+    ("re-register re-tells", "channel_player(channel) >= 0 && callback != previous", "channel_player(channel) >= 0"),
+    ("state load ignored", "    notifier_.unknown.fill(true);\n", ""),
     ("KPADReadEx no tick", "            players_tick();  // macyoshi2p (no-op with NWIIU_PLAYERS <= 1)\n            if (cpu.gpr[3] < 4 && channel_player(cpu.gpr[3]) >= 0) {\n                cpu.gpr[3] = read_player(memory, cpu.pc, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);", "            if (cpu.gpr[3] < 4 && channel_player(cpu.gpr[3]) >= 0) {\n                cpu.gpr[3] = read_player(memory, cpu.pc, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6]);"),
 ]
 

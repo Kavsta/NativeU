@@ -55,6 +55,13 @@ bool CafePadscore::player_connected(uint32_t chan) {
     return !chan_dropped_[chan] && player_input(chan, unused);
 }
 
+void CafePadscore::players_state_loaded() {
+    std::lock_guard lock(players_mu_);
+    notifier_.unknown.fill(true);
+    chan_dropped_.fill(false);
+    for (auto& r : chan_reader_) r = {};
+}
+
 void CafePadscore::players_tick() {
     if (players_count() <= 1) {
         return;
@@ -82,7 +89,8 @@ void CafePadscore::players_tick() {
             const uint32_t callback = state_.kpad_connect_callback[chan];
             int32_t reason = 0;
             // no callback yet: the change waits for one (it hears it once registered)
-            if (callback == 0 || !notifier_.change(chan, connected, &reason)) {
+            if (callback == 0 || !(notifier_.unknown[chan] ? notifier_.force(chan, connected, &reason)
+                                                          : notifier_.change(chan, connected, &reason))) {
                 continue;
             }
             if (connected) {
@@ -421,8 +429,8 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             const uint32_t callback = cpu.gpr[4];
             const uint32_t previous = state_.kpad_connect_callback[channel];
             state_.kpad_connect_callback[channel] = callback;
-            if (channel_player(channel) >= 0) {
-                // macyoshi2p: a new callback hears a connected player once
+            if (channel_player(channel) >= 0 && callback != previous) {
+                // macyoshi2p: a new callback (not the same one again) hears a connected player once
                 // (next players_tick, outside this call).
                 std::lock_guard lock(players_mu_);
                 notifier_.reported[channel] = false;
