@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Direct level entry for shader harvests (kirbygoto, 2026-12-30): dev builds only (nx_dev.h words), default off.
 //
 // NX_WII_GOTO_STAGE=<stage>        the first LEVEL the game starts in this run is <stage> instead (the pristine save's

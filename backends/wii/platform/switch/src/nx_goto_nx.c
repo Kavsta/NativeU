@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Direct level entry, the console side (nx_goto_logic.h): the dev words, the list counter, the entry hook.
 // kirbygoto, 2026-12-30. Dev builds only: in a release build nx_wii_dev_word reads nothing and this sets nothing.
 #include <stdio.h>

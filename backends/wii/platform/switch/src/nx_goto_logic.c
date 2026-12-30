@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Direct level entry: the parts with no console in them (nx_goto_logic.h). kirbygoto, 2026-12-30.
 #include "nx_goto_logic.h"
 

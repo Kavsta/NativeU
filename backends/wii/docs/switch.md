@@ -95,7 +95,7 @@ Each round of play and rebuild covers more of the game. Keep the pack private li
 
 ## Dev builds
 
-`-DNX_WII_DEV=ON` is for your own testing builds only. It reads the dev words listed in `nx_dev.h` (lifting the 60 fps cap, profiling lines, missing-shader reports, a picture chord, forced crash and hang checks) and the launch words of an unattended test agent: its run folders, end records, fresh way home, pristine-home copy and the per-run recipe files (`recipes-harvest-NN.txt`, merged with `wii_recipe_harvest.py`). None of these is read in a player build. A few test settings (timed exits, a watchdog, scripted input, sampling, per-frame pictures) are read in every build but do nothing unless set; leave them out of a player's `env.txt` (the list is in `nx_dev.h`).
+`-DNX_WII_DEV=ON` is for your own testing builds only. It reads the dev words listed in `nx_dev.h` (lifting the 60 fps cap, profiling lines, missing-shader reports, a picture chord, forced crash and hang checks, and `NX_WII_GOTO_*`: starting a chosen level directly for recipe harvests, with a translation built with `swhd_wii.py --entry-hooks configs/wii-epic-yarn/goto.txt`) and the launch words of an unattended test agent: its run folders, end records, fresh way home, pristine-home copy and the per-run recipe files (`recipes-harvest-NN.txt`, merged with `wii_recipe_harvest.py`). None of these is read in a player build. A few test settings (timed exits, a watchdog, scripted input, sampling, per-frame pictures) are read in every build but do nothing unless set; leave them out of a player's `env.txt` (the list is in `nx_dev.h`).
 
 ## Licence
 
