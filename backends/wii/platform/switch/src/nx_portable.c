@@ -34,6 +34,7 @@ void nx_resample_32_to_48(const int16_t *in, int in_frames, int16_t last[2], int
 // skipped. 1 when it was a setting.
 static int env_line(char *line) {
   char *start = line;
+  if (!memcmp(start, "\xef\xbb\xbf", 3)) start += 3;  // A file saved with a UTF-8 byte order mark.
   while (*start == ' ' || *start == '\t') start++;
   if (!*start || *start == '#') return 0;
   char *equals = strchr(start, '=');
@@ -261,7 +262,7 @@ int nx_wii_word_on(const char *value) { return value && !strcmp(value, "1"); }
 
 // ---- clocks (nx_clocks.c) ----
 // NX_WII_GPU_MHZ: an official Erista GPU step, as written ("384", "384.0", "460.8"), up to the
-// handheld top the USER allows for tests (460.8); kHz, or 0 for anything else.
+// handheld top allowed for tests (460.8); kHz, or 0 for anything else.
 static const uint32_t gpu_steps_khz[] = {76800, 153600, 230400, 307200, 384000, 460800};
 uint32_t nx_wii_gpu_step_khz(const char *text) {
   if (!text || !*text) return 0;

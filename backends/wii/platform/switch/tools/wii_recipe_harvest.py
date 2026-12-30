@@ -103,7 +103,17 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if not args.sources and not args.base:
         parser.error("give harvest files or folders, or --base shaders.bin")
-    bases = [Path(b).read_bytes() for b in args.base]
+    bases = []
+    for name in args.base:
+        try:
+            data = Path(name).read_bytes()
+        except OSError as error:
+            print(f"wii_recipe_harvest: {name}: {error.strerror}", file=sys.stderr)
+            return 2
+        if len(data) < HEADER_BYTES or record_bytes(data[:HEADER_BYTES]) <= 0:
+            print(f"wii_recipe_harvest: {name}: not a shaders.bin (no header or no record size)", file=sys.stderr)
+            return 2
+        bases.append(data)
     base = bases[0] if bases else b""
     texts = [bin_as_text(b) for b in bases[1:]] + [p.read_text(errors="replace") for p in harvest_files(args.sources)]
     try:

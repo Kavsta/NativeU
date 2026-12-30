@@ -110,6 +110,11 @@ class RecipeHarvest(unittest.TestCase):
             zero = folder / "zero.bin"
             zero.write_bytes(header(size=0))
             self.assertEqual(self.tool.main([str(out), "--base", str(zero)]), 2)  # No record size: refused, no loop.
+            self.assertEqual(self.tool.main([str(out), "--base", str(one), "--base", str(zero)]), 2)  # Second place too.
+            short = folder / "short.bin"
+            short.write_bytes(h[:20])
+            self.assertEqual(self.tool.main([str(out), "--base", str(one), "--base", str(short)]), 2)
+            self.assertEqual(self.tool.main([str(out), "--base", str(folder / "missing.bin")]), 2)
             self.assertEqual(self.tool.bin_as_text(b"short"), "")
             with self.assertRaises(SystemExit):
                 self.tool.main([str(out)])  # Nothing to read.

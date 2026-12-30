@@ -526,7 +526,7 @@ int nx_remote_fresh_home(void) {
   if (!from || !*from) return 1;
   const char *home = NX_WII_ROOT "/fresh-home";
   uint64_t t0 = armGetSystemTick();
-  // The last run's home is kept as fresh-home.prev, one deep: a USER session's saves and shader recipes
+  // The last run's home is kept as fresh-home.prev, one deep: a played session's saves and shader recipes
   // survive the next fresh run until the one after (kirbyplay1230; nx_remote_keep_previous).
   int kept = nx_remote_keep_previous(home);
   if (kept < 0) {

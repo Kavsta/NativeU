@@ -2,7 +2,7 @@
 // Switch: clocks for test arms, as the Yoshi fork's YEXP_GPU_MHZ / YEXP_LOAD_BOOST (swhd-base
 // yexp_clock_switch.cpp, yexp_load_boost_switch.cpp). All off unless asked:
 //   NX_WII_GPU_MHZ=<step>   the GPU held at an official step (nx_wii_gpu_step_khz: 307.2 is the
-//                           handheld default, 384 the USER's base, 460.8 the test top)
+//                           handheld default, 384 a common test base, 460.8 the test top)
 //   NX_WII_CPU_MHZ=<mhz>    the CPU held at 1020, 1224 or 1581 (nx_wii_cpu_step_mhz)
 //   NX_WII_LOAD_BOOST=1|2   the console's own boost mode (FastLoad: CPU 1785, GPU 76.8) while booting,
 //                           2 also while no picture comes (nx_wii_boost_step)

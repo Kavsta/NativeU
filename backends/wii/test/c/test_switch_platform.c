@@ -75,6 +75,9 @@ static void environment(const char *folder) {
   CHECK(nx_wii_load_env(path) == 1);
   CHECK(nx_wii_load_env_text("NXT_ENGINE=1\nNXT_ENGINE2=1\n") == 2);
   CHECK(!nx_wii_word_on(getenv("NXT_ENGINE")) && nx_wii_word_on(getenv("NXT_ENGINE2")));
+  // A UTF-8 byte order mark before the first line is not part of its name.
+  unsetenv("NXT_BOM");
+  CHECK(nx_wii_load_env_text("\xef\xbb\xbfNXT_BOM=0\n") == 1 && getenv("NXT_BOM") && !strcmp(getenv("NXT_BOM"), "0"));
   // A line too long for the reader is skipped whole, not cut into a setting.
   static char longer[700];
   memset(longer, 'A', sizeof longer - 1);

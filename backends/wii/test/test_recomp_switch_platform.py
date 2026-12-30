@@ -488,7 +488,7 @@ class DevOnlyWords(unittest.TestCase):
 
 
 class PlayerBuildGate(unittest.TestCase):
-    """kirby1230 export: a player build (NX_WII_DEV off) is a plain launch. A test agent's launch words, its fresh way
+    """A player build (NX_WII_DEV off) is a plain launch. A test agent's launch words, its fresh way
     home, the pristine-home copy, the rig's words and the picture chord are dev-only; the recipe harvest files are
     written only under the agent."""
 
@@ -526,8 +526,8 @@ class PlayerBuildGate(unittest.TestCase):
 
 
 class TitleDefaults(unittest.TestCase):
-    """kirby1230 export: the title's built-in settings (NX_WII_ENV_PRESET). For Kirby the AX mix worker and the fast
-    reverb are on by default (HW B-WIN 12-30); NX_WII_MIX_WORKER=0 / NX_WII_AX_FX_FAST=0 in env.txt turn them off."""
+    """The title's built-in settings (NX_WII_ENV_PRESET). For Kirby the AX mix worker and the fast
+    reverb are on by default (hardware-tested); NX_WII_MIX_WORKER=0 / NX_WII_AX_FX_FAST=0 in env.txt turn them off."""
 
     PRESET = HERE.parents[2] / "configs/wii-epic-yarn/env.txt"
 
