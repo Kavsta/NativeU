@@ -685,7 +685,7 @@ class SplineRows(unittest.TestCase):
             self.assertLess(max(nl._BS_ZERO[k] + nl._BS_ONE[k]), nl.PARTS["bspline_basis%d" % k].words)
         self.assertEqual([len(x) for x in nl._BS_ONE], [1, 3, 3, 1])  # the level-0 values that are 1.0: C(3, k)
         text = (WII.parents[1] / "configs/wii-epic-yarn/native.txt").read_text()
-        self.assertRegex(text, r"(?m)^batch spline1 off")
+        self.assertRegex(text, r"(?m)^batch spline1 on$")  # default on since the HW A/B (12-30)
         self.assertRegex(text, r"(?m)^80013E7C bspline2_eval")
 
     def test_placed_with_its_constants_and_the_check_word(self):

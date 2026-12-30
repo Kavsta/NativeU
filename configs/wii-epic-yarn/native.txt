@@ -83,5 +83,7 @@ batch nw4r1 off
 
 # spline1 (kirbyyarnnative): the game's own planar cubic B-spline point (the yarn strands' subdivision evaluates it
 # for every new point): one native body for the function and the four basis functions it calls.
-batch spline1 off
+# ON by default (kirbyyarnfull 12-30): bit-exact vs the translation (random differential + 2.3 M real stage-307 calls
+# both ways) and faster on the Switch (HW A/B, boss 307: game CPU p50 -1.0 ms). WII_NATIVE_OFF=bspline2_eval turns it off.
+batch spline1 on
 80013E7C bspline2_eval
