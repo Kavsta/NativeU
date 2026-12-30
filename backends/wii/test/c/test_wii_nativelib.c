@@ -433,6 +433,15 @@ static void test_sdk(void) {
   CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 1 && c.f[1] == 0.0 && c.f[2] == 0.0, "mag of zero is zero (no estimate)");
   c.r[3] = 0xCD000000u;
   CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 0, "mag: hardware vector hands back");
+  c.r[3] = v; c.r[2] = 0xCC000010u;
+  CHECK(nl_ps_vec_mag(&c, -0x08, -0x04) == 0, "mag: a constant in the hardware hands back");
+  c.r[2] = 0xCC000008u;
+  CHECK(nl_ps_vec_mag(&c, -0x08, 0x10) == 0, "mag: the second constant in the hardware hands back");
+  c.r[4] = d; c.r[2] = 0xCC000010u;
+  CHECK(nl_ps_vec_normalize(&c, -0x08, -0x04) == 0, "normalize: a constant in the hardware hands back");
+  c.r[2] = 0xCC000008u;
+  CHECK(nl_ps_vec_normalize(&c, -0x08, 0x10) == 0, "normalize: the second constant in the hardware hands back");
+  c.r[2] = r2;
   put_vec(v, 3, 4, 0); w32(d + 12, 0x5A5A5A5Au);
   c.r[3] = v; c.r[4] = d;
   CHECK(nl_ps_vec_normalize(&c, -0x08, -0x04) == 1, "normalize ran");

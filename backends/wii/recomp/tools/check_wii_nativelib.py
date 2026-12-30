@@ -233,6 +233,8 @@ static void prep_sdk(Cpu* c, size_t t, int vary) {
     memset(ppc_ptr(ARENA), 0, ASIZE);
     uint32_t a = ARENA + 0x100100, b = ARENA + 0x100200, d = ARENA + 0x100300;
     fillf(a, 12); fillf(b, 12); fillf(d, 12);
+    if (vary && rnd() % 8 == 0) { w32(a, rnd() & 1 ? 0 : 0x80000000u); w32(a + 4, 0); w32(a + 8, rnd() % 3 ? 0 : rf()); }  /* a zero vector */
+    if (vary && rnd() % 6 == 0) for (int i = 0; i < 4; i++) w32(a + 16 + 4 * i, rnd() % 3 ? rdl32(a + 4 * i) : 0);  /* singular */
     if (vary) {
         switch (rnd() % 10) {
         case 0: d = a; break; case 1: d = b; break; case 2: d = a + 4 * (uint32_t)(rnd() % 12); break;
@@ -246,8 +248,6 @@ static void prep_sdk(Cpu* c, size_t t, int vary) {
     static const uint32_t usual[4] = {0x00000000u, 0x3F800000u, 0x3F000000u, 0x40400000u};  /* k_zero k_one k_half k_three */
     for (int k = 0; k < 4; k++)
         if (T[t].sda[k]) w32(SDA2 + T[t].sda[k], vary && rnd() % 4 == 0 ? rf() : usual[k]);
-    if (vary && rnd() % 8 == 0) { w32(a, rnd() & 1 ? 0 : 0x80000000u); w32(a + 4, 0); w32(a + 8, rnd() % 3 ? 0 : rf()); }  /* a zero vector */
-    if (vary && rnd() % 6 == 0) for (int i = 0; i < 4; i++) w32(a + 16 + 4 * i, rnd() % 3 ? rdl32(a + 4 * i) : 0);  /* singular */
     if (vary && rnd() % 3 == 0)  /* f1-f3 as doubles that are not singles (frsp rounds them) */
         for (int i = 1; i <= 3; i++) { uint64_t u = rnd(); if (no_nan) u &= ~(1ull << 62); memcpy(&c->f[i], &u, 8); }
     if (!strcmp(row, "ps_mtx_identity")) c->r[3] = d;
@@ -1022,7 +1022,7 @@ MEM_MUTANTS = [
 SDK_MUTANTS = [
     ("ps_mtx_identity", "NL_PS_ST(f2_0, f2_1, m + 0x28);", "NL_PS_ST(f2_1, f2_0, m + 0x28);"),
     ("ps_mtx_identity", "c->f[2] = f2_0; c->p[2] = f2_1;", "c->f[2] = f2_0; c->p[2] = f2_0;"),
-    ("ps_mtx_identity", "!nl_range_ok(m, 48) || ", ""),
+    ("ps_mtx_identity", "!nl_range_ok(m, 48) || ", ""),  # HW_GUARD: needs hardware pointers (not on a Yoshi-model gen)
     ("ps_vec_mag", "f2_0 = to_single(f0_0 * round25(f0_0));", "f2_0 = to_single(f0_0 * f0_0);"),
     ("ps_vec_mag", "f1_0 = to_single(f1_0 + f0_1); f1_1 = f0_1;", "f1_0 = to_single(f1_0 + f0_0); f1_1 = f0_1;"),
     ("ps_vec_mag", "if (f1_0 == f2_0) {", "if (f1_0 == f2_0 && 0) {"),
@@ -1047,6 +1047,9 @@ SDK_MUTANTS = [
     ("ps_mtx_inverse", "c->r[3] = 1;", "c->r[3] = 2;"),
     ("ps_mtx_inverse", "f4_0 = f11_1; f4_1 = f6_1;", "f4_0 = f11_1; f4_1 = f6_0;"),
 ]
+
+
+SDK_HW_GUARD = {("ps_mtx_identity", "!nl_range_ok(m, 48) || ")}
 
 
 def gx_mutant(text, row, old, new):
@@ -1200,6 +1203,11 @@ def main():
     want = [(x.split("=")[0], int(x.split("=")[1], 16)) for x in a.at] or \
         [(row, addr) for addr, row in nl.title_rows(a.profile)[0]]
     words_at = gen_reader(texts)
+    if any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE):
+        other = sorted({row for row, _ in want if KIND.get(row) != 3})
+        if other:  # their inputs put pointers in the hardware block, which a Yoshi-model translation reaches unchecked
+            sys.exit("a Yoshi-model GEN_DIR (swhd_funcs.h): only the sdk1 / sdk2 rows are checked on it; check %s on a "
+                     "translation without WII_CPU_MODEL=yoshi" % ", ".join(other))
     for row, addr in want:
         if addr not in texts or not nl.matches(nl.BY_NAME[row], words_at, addr):
             sys.exit("%s at %08X: the code in GEN_DIR does not have the row's shape" % (row, addr))
@@ -1220,9 +1228,13 @@ def main():
             if at < 0 or at > gx_first:
                 sys.exit("mutant text not found: %r" % old)
             todo.append((old_rows, old, text[:at] + new + text[at + len(old):]))
+    yoshi = any("WII_CPU_MODEL_YOSHI" in ln for ln in PRELUDE)
     for row, old, new in GX_MUTANTS + MEM_MUTANTS + SDK_MUTANTS:
         rows = [w for w in want if w[0] == row]
         if not rows:
+            continue
+        if yoshi and (row, old) in SDK_HW_GUARD:
+            print("mutant %-26s %-60r skipped (a hardware guard: no hardware pointer on a Yoshi-model gen)" % (row, old[:60]))
             continue
         changed = gx_mutant(text, row, old, new)
         if changed is None:

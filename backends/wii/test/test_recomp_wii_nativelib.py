@@ -484,8 +484,10 @@ class SdkRows(unittest.TestCase):
                              % (r.name, nl.ROW_ID[r.name], self.AT), new)
             self.assertIsNotNone(call, r.name)
             want = {p[1]: -0x1E00 - 4 * i for i, (_, p) in enumerate(sorted(r.params.items()))}  # word -> displacement
-            order = re.findall(r"%\((\w+)\)s", r.body.split("!nl_", 1)[1].split("), 0)", 1)[0])
-            self.assertEqual(call.group(1), "".join(", %d" % want[r.params[n][1]] for n in order), r.name)
+            # the body's arguments: (name, the word its lfs is) as the SDK code has them, written out here
+            fixed = {"ps_mtx_identity": [0, 1], "ps_vec_mag": [1, 10], "ps_vec_normalize": [3, 4]}.get(r.name, [])
+            self.assertEqual(sorted(p[1] for p in r.params.values()), sorted(fixed), r.name)
+            self.assertEqual(call.group(1), "".join(", %d" % want[k] for k in fixed), r.name)
 
     def test_the_short_identity_needs_no_exact_words_but_its_shape(self):
         r = nl.BY_NAME["ps_mtx_identity"]
