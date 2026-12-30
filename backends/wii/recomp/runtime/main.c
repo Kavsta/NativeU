@@ -32,6 +32,7 @@
 #include "ios.h"
 #include "loader.h"
 #include "profile.h"
+#include "smooth.h"
 #include "title.h"
 #include "net.h"
 
@@ -114,6 +115,7 @@ static void *run(void *unused) {
 #endif
   stage_sample_thread(0);
   cpu_log_thread(CPU_LOG_GAME);
+  smooth_start();  // WII_RECOMP_SMOOTH / _CPU_BOOST (smooth.h): off unless asked.
 #ifdef __SWITCH__
   nx_census_thread("game");
 #endif

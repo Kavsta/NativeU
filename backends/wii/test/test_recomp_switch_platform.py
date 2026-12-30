@@ -42,9 +42,11 @@ class SwitchPlatform(unittest.TestCase):
 
     def test_the_linked_in_title_and_its_markers(self):
         # Mach-O wants weak references that stay undefined named; ELF doesn't.
-        undefined = [f"-Wl,-U,_wii_recomp_title_{name}" for name in ("charges", "defers_interrupts", "flat", "yoshi_mem", "cpu_crb_at")] \
-            if sys.platform == "darwin" else []
-        for defines in ([], ["-DDEFERS"], ["-DFLAT"]):
+        undefined = [f"-Wl,-U,_{name}" for name in ("wii_recomp_title_charges", "wii_recomp_title_defers_interrupts",
+                                                    "wii_recomp_title_flat", "wii_recomp_title_yoshi_mem",
+                                                    "wii_recomp_title_cpu_crb_at", "wii_entry_watch", "wii_entry_skip",
+                                                    "wii_entry_hook_profile")] if sys.platform == "darwin" else []
+        for defines in ([], ["-DDEFERS"], ["-DFLAT"], ["-DENTRY"]):
             with tempfile.TemporaryDirectory() as folder:
                 program = Path(folder) / "program"
                 subprocess.run(["clang", "-w", *defines, f"-I{HERE.parent / 'platform/switch/include'}",
