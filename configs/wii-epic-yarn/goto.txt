@@ -17,5 +17,10 @@ level_from 100
 # The draw task list's run function. The game itself leaves it at its entry with r3 = 0 on every 6th step when the
 # TV is 50 Hz (60 steps, 50 pictures a second): `skip` lets the runtime take that same exit on a late step.
 skip 80646850 draw_pass 0
-# the boss stages (stage numbers as in the stage table): where NX_WII_CPU_BOOST=stage asks for the boost clock
+# the boss stages (stage numbers as in the stage table): where NX_WII_CPU_BOOST=stage asks for the boost clock.
+# All seven bosses (kirbyyarnfull 12-30, static): the table's 51 rows are SN01 (100), six levels a world (101-142),
+# SB10..SB70 = 301..307 and ROOM (0); stage/ on the disc holds 301-307 and no other boss stage. The eighth boss
+# figure's files load inside 307 (with stage401's map data, read beside 307's: no start of its own), so no other stage
+# number is started for a boss. Fights inside levels are not boss stages: NX_WII_CPU_BOOST=either adds a by-load boost.
+# Boss boost ON by default for play builds (USER 12-30: NX_WII_SMOOTH=1 NX_WII_CPU_BOOST=stage in the title's env).
 boost_stages 301 307
