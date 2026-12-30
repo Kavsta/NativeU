@@ -89,6 +89,7 @@ public:
         if (id == id_ && gamepad_ && SDL_GamepadConnected(gamepad_)) return;
         close();
         if (id != 0) open(id);
+        if (gamepad_) SDL_SetGamepadPlayerIndex(gamepad_, 0);  // player 1 lights
     }
     bool following() const { return following_; }
 

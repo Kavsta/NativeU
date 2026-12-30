@@ -40,12 +40,15 @@ inline constexpr int kChannels = 4;
 // The scripted player's device id (SDL joystick ids are small counters).
 inline constexpr uint32_t kSynthId = 0x7FFFFFF0u;
 
-enum class Kind : uint8_t { full, joycon_left, joycon_right };
+enum class Kind : uint8_t { full, joycon_left, joycon_right, joycon_pair };
+
+inline bool is_joycon(Kind kind) { return kind != Kind::full; }
 
 inline const char* kind_name(Kind kind) {
     switch (kind) {
         case Kind::joycon_left: return "single Joy-Con (L), sideways";
         case Kind::joycon_right: return "single Joy-Con (R), sideways";
+        case Kind::joycon_pair: return "Joy-Con pair";
         default: return "full controller";
     }
 }
@@ -78,6 +81,14 @@ inline constexpr int32_t kDisconnected = -1;
 
 struct Notifier {
     std::array<bool, kChannels> reported{};  // what the game was last told
+    std::array<bool, kChannels> unknown{};   // after a state load: tell the state, whatever it is
+    bool force(uint32_t chan, bool connected, int32_t* reason) {
+        if (chan >= static_cast<uint32_t>(kChannels)) return false;
+        unknown[chan] = false;
+        reported[chan] = connected;
+        *reason = connected ? kConnected : kDisconnected;
+        return true;
+    }
     bool change(uint32_t chan, bool connected, int32_t* reason) {
         if (chan >= static_cast<uint32_t>(kChannels) || reported[chan] == connected) return false;
         reported[chan] = connected;
@@ -94,7 +105,11 @@ public:
         Kind kind{Kind::full};
         bool used{};
         bool live{};
+        uint64_t left_ms{};  // when its device went
     };
+    // A Joy-Con slot whose device went this recently is taken by the next
+    // Joy-Con style newcomer (SDL swaps a pair <-> two singles as new devices).
+    static constexpr uint64_t kJoyconSwapMs = 1500;
 
     explicit Assigner(int max_players)
         : max_(max_players < 1 ? 1 : (max_players > kMaxPlayers ? kMaxPlayers : max_players)) {}
@@ -104,7 +119,7 @@ public:
     // A device arrived: its slot, or -1 (every slot taken: it waits).
     // allow_p1 false: never player 1 (the scripted player 2 on a machine with
     // no physical pad: player 1 stays the keyboard).
-    int added(const DeviceInfo& device, bool allow_p1 = true) {
+    int added(const DeviceInfo& device, bool allow_p1 = true, uint64_t now_ms = 0) {
         if (const int s = live_slot_of(device.id); s >= 0) return s;
         for (const auto& w : waiting_) {
             if (w.id == device.id) return -1;
@@ -118,6 +133,18 @@ public:
                 return s;
             }
         }
+        // a Joy-Con pair joined / split by SDL: the new device takes the slot its
+        // Joy-Cons just left (lowest such slot)
+        if (is_joycon(device.kind)) {
+            for (int j = 0; j < max_; ++j) {
+                const Slot& slot = slots_[j];
+                if (slot.used && !slot.live && is_joycon(slot.kind) && now_ms >= slot.left_ms &&
+                    now_ms - slot.left_ms <= kJoyconSwapMs && (allow_p1 || j > 0)) {
+                    bind(j, device);
+                    return j;
+                }
+            }
+        }
         const int s = newcomer_slot(allow_p1);
         if (s < 0) {
             waiting_.push_back(device);
@@ -128,7 +155,7 @@ public:
     }
 
     // A device left: the slot it held (kept for its return), or -1.
-    int removed(uint32_t id) {
+    int removed(uint32_t id, uint64_t now_ms = 0) {
         for (size_t i = 0; i < waiting_.size(); ++i) {
             if (waiting_[i].id == id) {
                 waiting_.erase(waiting_.begin() + static_cast<long>(i));
@@ -136,7 +163,10 @@ public:
             }
         }
         const int s = live_slot_of(id);
-        if (s >= 0) slots_[s].live = false;
+        if (s >= 0) {
+            slots_[s].live = false;
+            slots_[s].left_ms = now_ms;
+        }
         return s;
     }
 
@@ -206,6 +236,7 @@ inline VpadInput synth_input(uint64_t ms_since_start) {
 //   DeviceInfo info(uint32_t id);
 //   void* open(uint32_t id);  void close(void*);
 //   VpadInput read(void*);                 the device through the bindings
+//   void set_player(void*, int slot);      player LEDs (0 = P1)
 //   void log(const char* line);
 // Player 1 (slot 0) is not opened here: the P1 controller (SdlController)
 // follows p1_device(). Players 2-4 are opened and read here.
@@ -230,19 +261,27 @@ public:
     }
 
     // Idempotent: SDL also sends ADDED for the devices start() already saw.
+    void on_added(uint32_t id, uint64_t now_ms) {
+        now_ms_ = now_ms;
+        on_added(id);
+    }
+    void on_removed(uint32_t id, uint64_t now_ms) {
+        now_ms_ = now_ms;
+        on_removed(id);
+    }
     void on_added(uint32_t id) {
         for (int s = 0; s < assigner_.max_players(); ++s) {
             if (assigner_.device(s) == id) return;
         }
         const DeviceInfo device = backend_.info(id);
         const size_t waiting = assigner_.waiting();
-        const int s = assigner_.added(device);
+        const int s = assigner_.added(device, true, now_ms_);
         if (s < 0 && assigner_.waiting() == waiting) return;  // already waiting
         place(device, s);
     }
 
     void on_removed(uint32_t id) {
-        const int s = assigner_.removed(id);
+        const int s = assigner_.removed(id, now_ms_);
         if (s >= 0) {
             if (handles_[s] != nullptr) backend_.close(handles_[s]);
             handles_[s] = nullptr;
@@ -284,8 +323,6 @@ public:
         const uint32_t id = assigner_.device(0);
         return id == kSynthId ? 0 : id;
     }
-    bool p1_synth() const { return assigner_.device(0) == kSynthId; }
-    VpadInput synth_now() const { return synth_input(now_ms_ - static_cast<uint64_t>(synth_at_)); }
     const Assigner& assigner() const { return assigner_; }
 
 private:
@@ -300,6 +337,7 @@ private:
         if (s >= 1 && device.id != kSynthId && handles_[s] == nullptr) {
             handles_[s] = backend_.open(device.id);
         }
+        if (s >= 1 && handles_[s] != nullptr) backend_.set_player(handles_[s], s);  // the pad's player lights
         std::snprintf(line, sizeof line, "[players] P%d: %s, %s%s", s + 1, device.name.c_str(),
                       kind_name(device.kind), s == 0 ? " (GamePad)" : " (Wii U Pro Controller)");
         backend_.log(line);
