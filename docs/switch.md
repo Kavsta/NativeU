@@ -25,7 +25,7 @@ python3 tools/swhdbase/test_release_defaults.py --elf build/switch/scbl.elf --nm
 
 The NRO is `build/switch/scbl.nro`. To avoid live shader compiles, build the shader pack with `tools/swhdbase/yexp_pack.py` and, optionally, translation records with `tools/swhdbase/yexp_transpack.py`, both from your own game and runs. Then copy the NRO, the pack and an env file into the home folder on your own SD card. For Color Splash EU, use `--title pmcs` and the extra hooks and codecs from its [build guide](../backends/switch-pmcs/docs/BUILDING-switch-pmcs.md).
 
-The pack holds every stage the runs asked for, including geometry shaders: a GX2 geometry-shader draw is translated into an ES vertex stage plus a geometry stage (the copy shader inlined), and both go into the pack like the vertex and pixel shaders. `tools/swhdbase/check_live.py <yexp.log>` reports any shader a run still compiled live (`vs`, `ps` or `gs`); add that run's log to the pack inputs and rebuild the pack until it reports none.
+The pack holds every stage the runs asked for, including geometry shaders: a GX2 geometry-shader draw is translated into an ES vertex stage plus a geometry stage (the copy shader inlined), and both go into the pack like the vertex and pixel shaders. `tools/swhdbase/check_live.py <yexp.log>` reports any shader a run still compiled live (`vs`, `ps` or `gs`); add that run's log to the pack inputs and rebuild the pack until it reports none. `tools/swhdbase/check_gaps.py <yexp.log>` is the wider gate: it also reports skipped draws, stand-ins, unimplemented calls and GX2 stubs a run hit. The pack builder translates every geometry-shader state offline (`dksh_cache --gs`), so the pack holds geometry shaders a run has not reached yet.
 
 ### Built-in word defaults (Woolly World)
 
@@ -36,6 +36,7 @@ A player build starts with its measured best words, so an empty env file is the 
 | `YEXP_GS=1` | geometry shaders are drawn on deko3d (before: GS draws were skipped) |
 | `YEXP_HEAPIDX=1`, `YEXP_HEAPIDX_ALLOC=1` | the game's heap free list is indexed (needs the generated code's native rows: `tools/recomp/recomp.py` reports them) |
 | `YEXP_MUTEX_FAST=1` | an uncontended guest mutex locks and unlocks on one atomic word |
+| `YEXP_RECT=1` | the game's clear-helper rects are drawn (quads, or clears for the depth-clear state); Woolly World only |
 
 The boot log lists every default it applied (`[env] default K=V`) and the marker `word defaults p8 s2 f1 b1`.
 
