@@ -325,6 +325,13 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
         shadow_dump(memory, "source", f.bodies.source);
         shadow_dump(memory, "shadow", f.bodies.shadow);
     }
+    if (f.activate_body != 0) {
+        std::fprintf(stderr, "SHADOW activate: %08X(body=%08X, area=%08X)\n", sh.spec().activate, f.activate_body,
+                     f.activate_area);
+        machine.call_guest_function(cpu, sh.spec().activate, f.activate_body, f.activate_area,
+                                    [](CPUContext&, uint32_t) {});
+        return true;
+    }
     if (!f.spawn) return false;
     const uint32_t stage = f.stage;
     if (sh.spec().join != 0) {

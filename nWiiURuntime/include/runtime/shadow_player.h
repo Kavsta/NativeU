@@ -44,6 +44,10 @@
 //                      number, the count, the partner handles of player 1 and
 //                      the source and `slot_bytes` bytes at stage + `slot`
 //                      (the join slot the call rewrites) are put back.
+//     activate=0280E398  optional: guest activate(shadow, *(player 1 + area))
+//     area=D8          called once, the frame after a bare spawn: puts the
+//                      body into player 1's area (a bare SpawnPlayer body is
+//                      not in any area: not drawn, not updated)
 //     slot=10C         with join: stage + slot = the source's join slot
 //     slot_bytes=14    with join: its size (at most 64)
 //
@@ -73,7 +77,7 @@ namespace nwii::runtime::shadow {
 struct Spec {
     uint32_t stage = 0, count = 0, objmgr = 0, list = 0, number = 0, device = 0, spawn = 0;
     uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0;
-    uint32_t join = 0, slot = 0, slot_bytes = 0;
+    uint32_t join = 0, slot = 0, slot_bytes = 0, activate = 0, area = 0;
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -113,6 +117,7 @@ inline Spec parse_spec(std::string_view text) {
             {"expect_at", &Spec::expect_at, 0, 16}, {"partner", &Spec::partner, 0, 16},
             {"join", &Spec::join, 0, 16},     {"slot", &Spec::slot, 0, 16},
             {"slot_bytes", &Spec::slot_bytes, 0, 16},
+            {"activate", &Spec::activate, 0, 16}, {"area", &Spec::area, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -212,6 +217,7 @@ public:
     }
 
     struct Frame {
+        uint32_t activate_body = 0, activate_area = 0;  // call spec.activate(body, area) now
         bool spawn = false;      // call SpawnPlayer(stage, source) now, or with
                                  // spec.join: prepare_join, join(stage, device, 0, 0, 0), finish_join
         uint32_t stage = 0;      // its first argument
@@ -236,6 +242,14 @@ public:
                 }
                 // the partner handle points at player 1 (revive / carry target)
                 set_partner(memory, f.bodies.shadow, f.bodies.first);
+                if (activate_due_ == f.bodies.shadow && spec_.activate != 0 && f.bodies.first != 0) {
+                    activate_due_ = 0;
+                    f.activate_area = memory.read32(f.bodies.first + spec_.area, 0);
+                    if (f.activate_area != 0) {
+                        f.activate_body = f.bodies.shadow;
+                        ++activations_;
+                    }
+                }
             } catch (const GuestFault&) {
             }
             return f;
@@ -281,6 +295,7 @@ public:
             return false;
         }
         remembered_ = player;
+        activate_due_ = player;
         ++spawns_;
         return true;
     }
@@ -349,6 +364,7 @@ public:
     static constexpr uint32_t kHidden = 0xFFFF;  // the source's number during a join call
 
     uint64_t spawns() const { return spawns_; }
+    uint64_t activations() const { return activations_; }
     uint64_t device_fixes() const { return device_fixes_; }
     uint64_t partner_sets() const { return partner_sets_; }
     bool pending() const { return pending_; }
@@ -381,6 +397,8 @@ private:
     bool pending_ = false;
     uint32_t spawn_device_ = 0;
     uint32_t spawn_partner_ = 0;
+    uint32_t activate_due_ = 0;
+    uint64_t activations_ = 0;
     uint64_t spawns_ = 0;
     uint64_t device_fixes_ = 0;
     uint64_t partner_sets_ = 0;

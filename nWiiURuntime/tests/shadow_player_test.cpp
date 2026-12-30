@@ -302,6 +302,26 @@ void test_join_failed() {
                   "count 0: no call, nothing hidden");
 }
 
+void test_activate_once() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",activate=02000200,area=D8"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0xD8, 0xA2EA0000, 0);
+    r.add(1, 1);
+    s.on_frame(r.mem, kBoth);
+    s.on_frame(r.mem, kBoth);
+    const auto f = s.on_frame(r.mem, kBoth);
+    const uint32_t body = r.add(1, 1);
+    test::require(f.spawn && s.after_spawn(r.mem, f.stage, body), "spawn");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.activate_body == body && g.activate_area == 0xA2EA0000 && s.activations() == 1,
+                  "activate into player 1's area the frame after");
+    test::require(s.on_frame(r.mem, kBoth).activate_body == 0, "only once");
+    sh::Shadow none(sh::parse_spec(kSpec));
+    none.on_frame(r.mem, kBoth);
+    test::require(none.on_frame(r.mem, kBoth).activate_body == 0, "no activate without the key");
+}
+
 void test_pick_device() {
     sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
     test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
@@ -367,6 +387,7 @@ int main() {
     test_join_parse();
     test_join_cycle();
     test_join_failed();
+    test_activate_once();
     test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
