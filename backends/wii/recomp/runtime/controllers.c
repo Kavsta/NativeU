@@ -49,6 +49,7 @@ static struct {
   PlayerSettings players[PLAYERS];
   int board;
   MotionSettings motion;  // [motion]
+  int join_on_press;  // [pads] join = press: a controller is no one's until its first button press.
   char remote_mode[16];
   int keys[KEY_CONTROLS][KEYS_PER_CONTROL];
   int key_counts[KEY_CONTROLS];
@@ -296,6 +297,14 @@ static int on_key(void *context, const char *section, const char *key, const cha
     return 0;
   }
   if (!strcmp(section, "motion")) return motion_key(&settings.motion, key, value, why, why_bytes);
+  if (!strcmp(section, "pads")) {
+    if (!strcmp(key, "join") && (!strcmp(value, "connect") || !strcmp(value, "press"))) {
+      settings.join_on_press = !strcmp(value, "press");
+      return 1;
+    }
+    snprintf(why, why_bytes, "[pads] has join = connect or press");
+    return 0;
+  }
   if (!strcmp(section, "keys")) {
     int control = one_of(key, control_names, KEY_CONTROLS);
     if (control < 0) {
@@ -304,7 +313,7 @@ static int on_key(void *context, const char *section, const char *key, const cha
     }
     return bind_keys((KeyControl)control, value, why, why_bytes);
   }
-  snprintf(why, why_bytes, "the sections are [remotes], [player1] to [player%d], [motion], [board] and [keys]", PLAYERS);
+  snprintf(why, why_bytes, "the sections are [remotes], [player1] to [player%d], [motion], [pads], [board] and [keys]", PLAYERS);
   return 0;
 }
 
@@ -407,6 +416,11 @@ const char *controllers_default_text(void) {
       "# strong_g = 5.2\n"
       "# swing_seconds = 0.32\n"
       "# swing_direction = 0 0 -1\n");
+  PUT("\n[pads]\n"
+      "# When a controller becomes a player: connect (in the order they connect) or press (in the\n"
+      "# order of their first button press, which is swallowed; a controller that is connected\n"
+      "# but never used, such as a driver's stand-in, then takes no one's place).\n"
+      "# join = connect\n");
   PUT("\n[board]\n"
       "# The simulated Balance Board, in games made for one: keyboard, or none.\n"
       "# source = keyboard\n\n"
@@ -447,6 +461,10 @@ const MotionSettings *controllers_motion(void) {
   return &settings.motion;
 }
 
+int controllers_join_on_press(void) {
+  ready();
+  return settings.join_on_press;
+}
 
 
 int controllers_controls_for(int key, KeyControl controls[], int most) {

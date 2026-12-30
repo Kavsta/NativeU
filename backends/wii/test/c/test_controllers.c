@@ -134,6 +134,18 @@ int main(int count, char **arguments) {
   CHECK_EQ(line_of("[motion]\nswing_direction = 0 1 0 2\n"), 2);
   CHECK_EQ(line_of("[motion]\nwobble = yes\n"), 2);
   CHECK(strstr(controllers_default_text(), "[motion]\n") && strstr(controllers_default_text(), "# throw = motion\n"));
+  // [pads] join: connect by default, press when asked, and back to connect on a fresh load.
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = press\n"), 0);
+  CHECK(controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = connect\n"), 0);
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("[pads]\njoin = press\n"), 0);
+  CHECK_EQ(line_of("[board]\nsource = none\n"), 0);
+  CHECK(!controllers_join_on_press());
+  CHECK_EQ(line_of("\n[pads]\njoin = later\n"), 3);
+  CHECK_EQ(line_of("[pads]\nwhen = press\n"), 2);
+  CHECK(strstr(controllers_default_text(), "[pads]\n") && strstr(controllers_default_text(), "# join = connect\n"));
 
   // Each mistake is caught on its own line.
   CHECK_EQ(line_of("[player1]\nsource = keyboard\n[player5]\nsource = pad\n"), 4);

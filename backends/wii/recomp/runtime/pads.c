@@ -27,6 +27,9 @@ typedef struct {
   SDL_Gamepad *gamepad;
   SDL_JoystickID id;
   int player;  // -1 while no player takes it.
+  int waiting;  // Connected with [pads] join = press, and not yet pressed: no one's yet.
+  int swallow;  // Its joining press, kept from the game until every button is let go.
+  uint32_t waiting_buttons;  // What it held at the last poll while waiting, to see a new press.
   char name[64], serial[64];
   int single_joycon;
   PadPointer pointer;
@@ -130,6 +133,8 @@ static void enable_sensor(Pad *pad, SDL_SensorType type) {
   if (SDL_GamepadHasSensor(pad->gamepad, type)) SDL_SetGamepadSensorEnabled(pad->gamepad, type, true);
 }
 
+static int pad_join(Pad *pad);
+
 static void pad_added(SDL_JoystickID id) {
   if (pad_with(id)) return;
   Pad *pad = 0;
@@ -164,20 +169,37 @@ static void pad_added(SDL_JoystickID id) {
   enable_sensor(pad, pad->motion_accel);
   enable_sensor(pad, pad->motion_gyro);
   if (pad->has_left_accel) enable_sensor(pad, SDL_SENSOR_ACCEL_L);
-  pad->player = choose_player(pad);
   pad_count++;
-  if (pad->player < 0) {
-    fprintf(stderr, "controllers: %s connected, but no player takes a controller: set a player's source to pad in controllers.ini\n", pad->name);
+  if (controllers_join_on_press()) {
+    pad->waiting = 1;
+    fprintf(stderr, "controllers: %s%s%s connected, and becomes a player at its first button press\n", pad->name,
+            pad->serial[0] ? " " : "", pad->serial);
     return;
   }
+  pad_join(pad);
+}
+
+// The controller takes its player now: at connection, or at its first press with join = press.
+// A waiting controller that finds no free player keeps waiting, for its next press.
+static int pad_join(Pad *pad) {
+  pad->player = choose_player(pad);
+  if (pad->player < 0) {
+    if (pad->waiting) fprintf(stderr, "controllers: %s was pressed, but every player that takes a controller has one\n", pad->name);
+    else fprintf(stderr, "controllers: %s connected, but no player takes a controller: set a player's source to pad in controllers.ini\n", pad->name);
+    return 0;
+  }
+  // Calibrated while it waited; the pointer starts from the middle.
+  if (pad->waiting) pad_pointer_centre(&pad->pointer);
+  pad->waiting = 0;
   input_connect(pad->player, 1);
-  if (trace_on) fprintf(stderr, "pad trace: %s [id %u] connected: player %d (%d pads)\n", pad->name, (unsigned)id, pad->player + 1, pad_count);
+  if (trace_on) fprintf(stderr, "pad trace: %s [id %u] connected: player %d (%d pads)\n", pad->name, (unsigned)pad->id, pad->player + 1, pad_count);
   fprintf(stderr, "controllers: %s%s%s is player %d%s\n", pad->name, pad->serial[0] ? " " : "", pad->serial, pad->player + 1,
           pad->has_gyro ? ", with its gyro as the pointer" : ", with no gyro");
   const MotionSettings *motion = controllers_motion();
   if (motion->throw_mode == THROW_METER && input_attachment(pad->player) != ATTACHMENT_CLASSIC) {
     fprintf(stderr, "controllers: player %d throws with the meter: hold %s, let go at the strength wanted\n", pad->player + 1, motion->throw_button);
   }
+  return 1;
 }
 
 static void pad_removed(SDL_JoystickID id) {
@@ -187,6 +209,7 @@ static void pad_removed(SDL_JoystickID id) {
   SDL_CloseGamepad(pad->gamepad);
   pad->gamepad = 0;
   pad_count--;
+  if (pad->waiting) fprintf(stderr, "controllers: %s disconnected before it was pressed\n", pad->name);
   if (player < 0) return;
   // The player's remote lets go of everything, and leaves unless a keyboard or mouse keeps it.
   input_pad_buttons(player, 0);
@@ -218,12 +241,16 @@ static void sensor_sample(const SDL_GamepadSensorEvent *event) {
       input_accel(pad->player, remote);
     }
   }
-  if (!gyro || pad->player < 0) return;
+  if (!gyro || (pad->player < 0 && !pad->waiting)) return;
   // Each gyro sample turns the pointer by the time since the last, by the controller's own clock.
   float seconds = pad->last_gyro_ns ? (float)(event->sensor_timestamp - pad->last_gyro_ns) / 1e9f : 0;
   pad->last_gyro_ns = event->sensor_timestamp;
-  const PlayerSettings *settings = controllers_player(pad->player);
-  pad_pointer_update(&pad->pointer, pad->accel, pad->gyro, seconds, settings->gyro_speed, pad->single_joycon || settings->sideways);
+  // A waiting controller learns its gyro's zero and which way is down, at speed 1; the
+  // pointer it moves is centred when it joins.
+  const PlayerSettings *settings = controllers_player(pad->player < 0 ? 0 : pad->player);
+  float speed = pad->player < 0 ? 1 : settings->gyro_speed;
+  int sideways = pad->single_joycon || (pad->player >= 0 && settings->sideways);
+  pad_pointer_update(&pad->pointer, pad->accel, pad->gyro, seconds, speed, sideways);
   pad->samples++;
 }
 
@@ -293,6 +320,11 @@ static void pass_to_player(Pad *pad, float seconds, uint64_t now_ms) {
   state.right[0] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTX, 0);
   state.right[1] = axis(pad->gamepad, SDL_GAMEPAD_AXIS_RIGHTY, 1);
   state.stick = pad->last_stick = pad_stick_dpad(state.left[0], state.left[1], pad->last_stick);
+  if (pad->swallow) {
+    // Triggers count as let go below TRIGGER_PRESSED, as everywhere: SDL's virtual pads rest at half way.
+    if (!state.buttons) pad->swallow = 0;
+    state.buttons = 0;  // The joining press isn't the game's.
+  }
   uint32_t pressed = state.buttons & ~pad->last_buttons, old_stick = pad->traced_stick;
   int changed = state.buttons != pad->last_buttons || state.stick != old_stick;
   pad->last_buttons = state.buttons, pad->traced_stick = state.stick;
@@ -576,7 +608,15 @@ void pads_poll(void) {
   float seconds = last_poll_ns ? (float)(now_ns - last_poll_ns) / 1e9f : 0;
   last_poll_ns = now_ns;
   for (int i = 0; i < PADS; i++) {
-    if (pads[i].gamepad && pads[i].player >= 0) pass_to_player(&pads[i], seconds, now_ms);
+    Pad *pad = &pads[i];
+    if (pad->gamepad && pad->waiting) {
+      float triggers[2];
+      uint32_t held = buttons_of(pad->gamepad, triggers);
+      // A new press joins; held on from a press that found no free player, it waits for the next.
+      if ((held & ~pad->waiting_buttons) && pad_join(pad)) pad->swallow = 1;
+      pad->waiting_buttons = held;
+    }
+    if (pad->gamepad && pad->player >= 0) pass_to_player(pad, seconds, now_ms);
   }
   throw_meter_hint_tick(seconds);  // Once a poll, after every controller offered the meter or didn't.
   if (stats_on && now_ms - stats_ms >= STATS_EVERY_MS) print_stats(now_ms);

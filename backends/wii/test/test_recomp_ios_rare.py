@@ -101,6 +101,24 @@ class RareRequests(unittest.TestCase):
         self.assertIn("control: player 1 swings at 4.00 g", result.stderr)
         self.assertIn("control: there's no virtual controller 3", result.stderr)
 
+    def test_controllers_join_at_first_press(self):
+        sys.path.insert(0, str(HERE.parent / "recomp/translate"))
+        import build_file
+        compile_flags, link_flags = build_file.sdl3_flags()
+        sources = [HERE / "c/test_pads_join.c"] + [RUNTIME / name for name in ("pads.c", "pad_map.c", "input.c", "controllers.c", "settings_file.c", "swing.c")]
+        program = self.folder / "program"
+        subprocess.run(["clang", *map(str, sources), *FLAGS, *compile_flags.split(), *link_flags.split(), "-o", str(program)], check=True)
+        result = subprocess.run([str(program)], capture_output=True, text=True, timeout=60, env={**os.environ, "SDL_JOYSTICK_HIDAPI": "0"})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(result.stdout.endswith("ok\n"), result.stdout)
+        self.assertIn("controllers: Virtual Joy-Con pair connected, and becomes a player at its first button press", result.stderr)
+        self.assertIn("controllers: Virtual Pro Controller is player 1, with its gyro as the pointer", result.stderr)
+        self.assertIn("controllers: Virtual Joy-Con pair is player 2", result.stderr)
+        self.assertIn("controllers: Virtual Joy-Con pair was pressed, but every player that takes a controller has one", result.stderr)
+        self.assertIn("controllers: Virtual Joy-Con pair is player 1", result.stderr)
+        self.assertIn("controllers: Virtual Pro Controller disconnected before it was pressed", result.stderr)
+        self.assertEqual(result.stderr.count("was pressed, but every player"), 1, result.stderr)
+
     def test_motionplus_through_the_chip(self):
         sources = ["bluetooth.c", "bluetooth_channels.c", "wii_remote.c", "wii_motionplus.c", "remote_link.c", "wii_attachment.c",
                    "wii_attachment_key.c", "wii_board.c", "wii_camera.c", "input.c", "gaps.c"]
