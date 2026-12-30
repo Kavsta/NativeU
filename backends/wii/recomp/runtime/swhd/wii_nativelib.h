@@ -2219,7 +2219,13 @@ extern volatile unsigned char wii_nl_bs_check;
 void wii_nl_bs_note(int what, uint64_t game_ticks, uint64_t row_ticks, uint32_t span, double t);  /* what: 0 alike, 1 registers differ, 2 memory differs, 3 handed back, 4 not checked */
 #if NL_BSPLINE
 typedef struct { uint32_t r[23], lr; double f[22], p[22]; uint8_t mem[0x90]; } NlBsSeen;
+/* the host's counter: the physical one on the Switch (the one its kernel lets a program read, libnx armGetSystemTick;
+ * the virtual one stopped the rig there), the virtual one elsewhere (macOS) */
+#ifdef __SWITCH__
+static inline uint64_t nl_bs_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntpct_el0" : "=r"(v)); return v; }
+#else
 static inline uint64_t nl_bs_ticks(void) { uint64_t v; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+#endif
 static void nl_bs_seen(const Cpu* c, const uint8_t* pf, const uint8_t* po, NlBsSeen* s) {
     memset(s, 0, sizeof *s);
     for (int i = 0; i < 4; i++) s->r[i] = c->r[1 + i];
