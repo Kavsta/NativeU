@@ -339,18 +339,19 @@ SWITCHES = {"switch_simple": 1, "switch_loop": 1, "switch_overwritten": 1, "swit
 GQR = {"gqr_leaf", "gqr_call", "gqr_own", "gqr_loop", "gqr_switch_loop"}  # a body without GQR0's test
 
 
-def build(folder):
-    """A DOL with the programs and their tables, emit.py's part file for it, the function starts, the table words."""
+def build(folder, programs=None):
+    """A DOL with the programs and their tables, emit.py's part file for it, the function starts, the table words.
+    programs: [(program, start)] (PROGRAMS at START by default)."""
     from emit import emit_function, function_name, localize
     from functions import walk
     from test_recomp_differential import Assembler, FakeProgram
     words, starts, table_words = {}, set(), {}
-    for index, program in enumerate(PROGRAMS):
-        a = Assembler(START[program.__name__])
+    for index, (program, start) in enumerate(programs or [(x, START[x.__name__]) for x in PROGRAMS]):
+        a = Assembler(start)
         a.table, a.tables, a.functions = TABLES + 0x100 * index, [], []
         program(a)
         words.update(a.finish())
-        starts |= {START[program.__name__]} | {a.labels[f] for f in a.functions}
+        starts |= {start} | {a.labels[f] for f in a.functions}
         for address, names in a.tables:
             table_words.update({address + 4 * k: a.labels[n] for k, n in enumerate(names)})
     starts |= set(table_words.values())  # as functions.py finds them: data that points at code
@@ -377,10 +378,11 @@ def build(folder):
 
 
 class Translated:
-    def __init__(self, words, change=None):
-        """The programs translated with these words; change: {file of recomp/translate: [(old, new)]} (a mutant)."""
+    def __init__(self, words, change=None, programs=None, args=()):
+        """The programs translated with these words; change: {file of recomp/translate: [(old, new)]} (a mutant);
+        programs: build()'s; args: more of swhd_wii.py's arguments."""
         self.folder = Path(tempfile.mkdtemp())
-        self.dol, self.generated, self.starts, self.table_words = build(self.folder)
+        self.dol, self.generated, self.starts, self.table_words = build(self.folder, programs)
         translate = TRANSLATE
         if change:
             translate = self.folder / "translate"
@@ -393,7 +395,7 @@ class Translated:
                 (translate / name).write_text(text)
         clean = {k: v for k, v in os.environ.items() if not k.startswith("WII_SWHD_")}
         self.run = subprocess.run([sys.executable, str(translate / "swhd_wii.py"), str(self.dol), str(self.generated),
-                                   "--swhd", str(SWHD)], capture_output=True, text=True, timeout=600,
+                                   "--swhd", str(SWHD), *args], capture_output=True, text=True, timeout=600,
                                   env={**clean, "WWHD_RECOMP_JOBS": "1", **words})
         self.log = self.run.stdout[-3000:] + self.run.stderr[-3000:]
 
@@ -629,6 +631,244 @@ class ProgramsTest(unittest.TestCase):
                     self.assertNotEqual(taken.group(1), "7", t.log)
                 finally:
                     t.close()
+
+
+def row_switch(a, offset=0):
+    # a native row's code with what each word takes: accesses through GQR0 (GQR_STATIC; PS_BYVALUE: psq loads) and a
+    # switch (JT_SWITCH), whose cases cut the row's function (the row's span goes on through them), as in Kirby's
+    # GXSetVtxDesc / GXInitTexObj
+    a.word(psq_l(1, 6, offset))
+    a.word(psq_l(2, 6, 8))
+    a.word(psq_st(1, 7, 0))
+    a.word(psq_st(2, 7, 8))
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("a"); a.word(psq_st(1, 7, 16)); a.li(3, 5); a.blr()
+    a.label("b"); a.word(psq_st(2, 7, 24)); a.li(3, 6); a.blr()
+    a.label("default"); a.li(3, 9); a.blr()
+    cases(a, ["a", "b", "a", "b", "default", "a"])
+
+
+def plain_switch(a):
+    row_switch(a, 16)  # the same code with another shape: no row, so the words take it
+
+
+def switch_around(a):
+    # a row between a switch and its cases, entered by its address only: the cases going back into the switch's
+    # function would take the row's start with them
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("row")
+    for i in range(4):
+        a.word(psq_l(i, 6, 8 * i))
+    for i in range(4):
+        a.word(psq_st(i, 7, 8 * i))
+    a.addi(3, 3, 1)
+    a.addi(4, 4, 2)
+    a.addi(5, 5, 3)
+    a.blr()
+    a.label("a"); a.li(3, 5); a.blr()
+    a.label("b"); a.li(3, 6); a.blr()
+    a.label("default"); a.li(3, 9); a.blr()
+    cases(a, ["a", "b", "a", "b", "default", "a"])
+    a.functions = ["row"]
+
+
+def row_before_cases(a):
+    # a row whose function ends where a switch's first case starts, the switch further on: the cases going back into
+    # their function would make the row's function run on through them
+    for i in range(4):
+        a.word(psq_l(i, 6, 8 * i))
+    for i in range(4):
+        a.word(psq_st(i, 7, 8 * i))
+    a.addi(3, 3, 1)
+    a.addi(4, 4, 2)
+    a.addi(5, 5, 3)
+    a.branch("dispatch")
+    a.label("a"); a.li(3, 5); a.blr()
+    a.label("b"); a.li(3, 6); a.blr()
+    a.label("dispatch")
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("default"); a.li(3, 9); a.blr()
+    cases(a, ["a", "b", "a", "b", "a", "a"])
+
+
+def row_cases_spanned(a):
+    # a row's switch (left alone) whose cases another switch, in one of those cases, spans: that one going back into
+    # its function would take a case of the row's switch with it
+    first = a.table
+    for i in range(4):
+        a.word(psq_l(i, 6, 40 + 8 * i))
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("c1"); a.li(3, 1); a.blr()
+    a.label("c2")
+    rlwinm(a, 3, 4, 0, 29, 31)
+    a.table = first + 0x80
+    dispatch(a)
+    a.table = first
+    a.label("d1"); a.li(3, 2); a.blr()
+    a.label("c3"); a.li(3, 3); a.blr()
+    a.label("d2"); a.li(3, 4); a.blr()
+    a.label("default"); a.li(3, 9); a.blr()
+    a.tables = [(first, ["c1", "c2", "c3", "c1", "c2", "c3"]), (first + 0x80, ["d1", "d2", "d1", "d2", "d1", "d2"])]
+
+
+def switch_past_row(a):
+    # a switch whose first case starts one word past the word right after a row: nothing of the row's: taken
+    for i in range(4):
+        a.word(psq_l(i, 6, 64 + 8 * i))
+    for i in range(4):
+        a.word(psq_st(i, 7, 64 + 8 * i))
+    a.addi(3, 3, 1)
+    a.addi(4, 4, 2)
+    a.addi(5, 5, 3)
+    a.blr()
+    a.label("next"); a.branch("dispatch")  # a function of one word
+    a.label("a"); a.li(3, 5); a.blr()
+    a.label("b"); a.li(3, 6); a.blr()
+    a.label("dispatch")
+    rlwinm(a, 3, 3, 0, 29, 31)
+    dispatch(a)
+    a.label("default"); a.li(3, 9); a.blr()
+    cases(a, ["a", "b", "a", "b", "a", "a"])
+    a.functions = ["next"]
+
+
+ROW_AT = 0x80300000
+ROW_PROGRAMS = [(row_switch, ROW_AT), (gqr_leaf, ROW_AT + 0x1000), (plain_switch, ROW_AT + 0x2000),
+                (switch_around, ROW_AT + 0x3000), (row_before_cases, ROW_AT + 0x4000),
+                (row_cases_spanned, ROW_AT + 0x5000), (switch_past_row, ROW_AT + 0x6000)]
+
+
+def assembled(program, start):
+    from test_recomp_differential import Assembler
+    a = Assembler(start)
+    a.table, a.tables, a.functions = TABLES, [], []
+    program(a)
+    words = a.finish()
+    return [words[x] for x in sorted(words)], a
+
+
+@unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")
+class NativeRowsTest(unittest.TestCase):
+    """The codegen words leave a native row's site as the row's shape (wii_nativelib.py) knows it: Kirby's GX rows with a
+    switch went MISSING with WII_SWHD_JT_SWITCH, whose cases made the function longer than the row's words."""
+
+    @classmethod
+    def row_edit(cls):
+        sys.path.insert(0, str(TRANSLATE))
+        import wii_nativelib
+        rows = []
+        words, a = assembled(row_switch, ROW_AT)
+        first = (a.labels["a"] - ROW_AT) // 4  # the function as SWHD cuts it at the first case; the span: all of it
+        rows.append('Row("test_switch_row", %d, 0x%08X, span=(%d, 0x%08X), body=BODY)' % (
+            *wii_nativelib.shape(words[:first], ROW_AT), *wii_nativelib.shape(words, ROW_AT)))
+        words, _ = assembled(gqr_leaf, ROW_AT + 0x1000)
+        rows.append('Row("test_leaf_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(words, ROW_AT + 0x1000))
+        words, a = assembled(switch_around, ROW_AT + 0x3000)
+        at, end = a.labels["row"], a.labels["a"]
+        cut = words[(at - ROW_AT - 0x3000) // 4:(end - ROW_AT - 0x3000) // 4]
+        rows.append('Row("test_between_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(cut, at))
+        words, a = assembled(row_before_cases, ROW_AT + 0x4000)
+        rows.append('Row("test_before_cases_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
+            words[:(a.labels["a"] - ROW_AT - 0x4000) // 4], ROW_AT + 0x4000))
+        words, a = assembled(row_cases_spanned, ROW_AT + 0x5000)
+        cls.spanned = a.labels
+        rows.append('Row("test_spanned_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
+            words[:(a.labels["c1"] - ROW_AT - 0x5000) // 4], ROW_AT + 0x5000))
+        words, a = assembled(switch_past_row, ROW_AT + 0x6000)
+        cls.past = a.labels
+        assert a.labels["a"] == a.labels["next"] + 4
+        rows.append('Row("test_past_row", %d, 0x%08X, body=BODY)' % wii_nativelib.shape(
+            words[:(a.labels["next"] - ROW_AT - 0x6000) // 4], ROW_AT + 0x6000))
+        cls.first = first
+        cls.expected = {"test_switch_row": ROW_AT, "test_leaf_row": ROW_AT + 0x1000, "test_between_row": at,
+                        "test_before_cases_row": ROW_AT + 0x4000, "test_spanned_row": ROW_AT + 0x5000,
+                        "test_past_row": ROW_AT + 0x6000}
+        return ("BATCHES = tuple(", 'BODY = "    %%(game)s(c); return;\\n"\nROWS += [%s]\nBATCHES = tuple(' % ", ".join(rows))
+
+    @classmethod
+    def translate(cls, words, edits=()):
+        return Translated(words, {"wii_nativelib.py": [cls.edit, *edits]}, ROW_PROGRAMS, ["--native-profile", str(cls.profile)])
+
+    @classmethod
+    def setUpClass(cls):
+        cls.edit = cls.row_edit()
+        cls.lists = tempfile.TemporaryDirectory()
+        cls.profile = Path(cls.lists.name) / "native.txt"
+        cls.profile.write_text("nativelib on\n" + "".join("%08X %s\n" % (x, n) for n, x in cls.expected.items()))
+        cls.off = cls.translate({"WII_SWHD_NONLEAF_SP": "1"})
+        cls.arms = {w: cls.translate({"WII_SWHD_NONLEAF_SP": "1", w: "1"}) for w in list(WORDS)[1:]}
+        cls.arms["all"] = cls.translate(WORDS)
+
+    @classmethod
+    def tearDownClass(cls):
+        for t in [cls.off, *cls.arms.values()]:
+            t.close()
+        cls.lists.cleanup()
+
+    def placed(self, t):
+        self.assertEqual(t.run.returncode, 0, t.log)
+        return sorted(re.findall(r"/\* wii_nativelib row (\w+) at ([0-9A-F]{8}) \*/", t.text()))
+
+    def game(self, t, address):
+        m = re.search(r"void s_%08X_game\(Cpu\* __restrict c\) \{\n.*?^\}\n" % address, t.text(), re.S | re.M)
+        return m.group(0) if m else ""
+
+    def test_rows_placed_with_the_words(self):
+        self.assertEqual(self.placed(self.off), sorted((n, "%08X" % x) for n, x in self.expected.items()))
+        self.assertGreater(self.first, 12)  # (a row of its own words, not only its exact ones)
+        for name, t in self.arms.items():
+            with self.subTest(arm=name):
+                self.assertEqual(self.placed(t), self.placed(self.off))  # placement count and places as without
+                self.assertNotIn("MISSING", t.run.stdout)
+                for at in self.expected.values():  # the text the rows were matched on, as without the words
+                    self.assertTrue(self.game(t, at))
+                    self.assertEqual(self.game(t, at), self.game(self.off, at))
+
+    def test_words_still_take_the_rest(self):
+        on = self.arms["all"]
+        other = on.function(ROW_AT + 0x2000)
+        self.assertIn("switch (", other)
+        self.assertIn("G_ENTRY: PPC_COLD_LABEL;", other)
+        self.assertIn("psq_load_plain", other)
+        self.assertNotIn("switch (", self.off.function(ROW_AT + 0x2000))
+        self.assertIn("#define WII_SWHD_PS_BYVALUE 1", (on.generated / "swhd_funcs.h").read_text())
+        self.assertIn("7 found, 2 in their functions", on.run.stdout)  # plain_switch's and switch_past_row's
+        self.assertIn("4 left alone in native rows", on.run.stdout)
+        self.assertNotIn("switch (", on.text().split("void s_%08X_game" % ROW_AT)[1].split("\n}\n")[0])
+
+    def test_a_row_turned_off_leaves_its_switch_to_the_word(self):
+        t = self.translate({**WORDS, "WII_RECOMP_NATIVELIB_OFF": "test_switch_row"})
+        try:
+            self.assertEqual([n for n, _ in self.placed(t)], ["test_before_cases_row", "test_between_row", "test_leaf_row",
+                                                             "test_past_row", "test_spanned_row"])
+            self.assertIn("switch (", t.function(ROW_AT))
+            self.assertIn("3 left alone in native rows", t.run.stdout)
+        finally:
+            t.close()
+
+    def test_cases_of_a_rows_switch_stay_functions(self):
+        # the row's switch is left alone, so its cases are still entered by address: none may go into another function
+        # (the switch spanning one of them stays an indirect jump instead)
+        on = self.arms["all"]
+        for case in ("c1", "c2", "c3"):
+            self.assertIn(self.spanned[case], on.has(), case)
+        self.assertNotIn("switch (", on.function(self.spanned["c2"]))
+
+    def test_a_switch_one_word_past_a_row_is_taken(self):
+        on = self.arms["all"]
+        self.assertIn("switch (", on.function(self.past["next"]))
+        self.assertNotIn(self.past["a"], on.has())
+        self.assertIn(("test_past_row", "%08X" % (ROW_AT + 0x6000)), self.placed(on))
+
+    def test_words_alone_place_as_many(self):
+        # each word alone: the switch was the one that cost the rows; the others keep them too
+        counts = {name: len(self.placed(t)) for name, t in self.arms.items()}
+        self.assertEqual(counts, {name: len(self.placed(self.off)) for name in self.arms})
+        self.assertEqual(len(self.placed(self.off)), 6)
 
 
 @unittest.skipUnless(SWHD, "needs SWHD's translator (SWHD_RECOMP=.../tools/recomp)")

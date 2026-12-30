@@ -46,6 +46,7 @@ Words:
 
 No game code is in this file: the shapes are hashes of instruction words, the bodies are written from the behaviour.
 """
+import bisect
 import os
 import re
 import zlib
@@ -515,6 +516,36 @@ def matches(row, words_at, addr, depth=0):
         if not matches(named(callee), words_at, _branch_target(addr + 4 * i, words[i]), depth + 1):
             return False
     return True
+
+
+def extent(row):
+    """the words a row is matched on from its entry (its function as SWHD cuts it): its longest shape's"""
+    return max(n for n, _ in row.shapes())
+
+
+def overlapping(ranges, entries, words_at):
+    """The keys of `ranges` ({key: (lo, hi)}, code addresses lo <= a < hi) that meet a row's own words or start just
+    past them: from an entry where a row on in this translation has its shape (its span's too), over the words it is
+    matched on, which end where the next function starts. swhd_wii.py's WII_SWHD_JT_SWITCH leaves a switch whose site,
+    cases or the code between meet them as it was: putting the cases back into the function makes its text longer
+    than the row's words (or takes the row's start into another function), and the row is not placed (Kirby's
+    GXInitTexObj, GXSetVtxDesc, GXSetVtxAttrFmt and GXSetTexCoordGen2 went MISSING). A switch further on in a row's
+    span changes no text the row is matched on: it is taken."""
+    rows = [r for r in ROWS if ENABLED and r.name in ENABLED and r.body is not None]
+    if not rows:
+        return set()
+    reach = 4 * max(extent(r) for r in rows)
+    order = sorted(entries)
+    seen, out = {}, set()
+    for key, (lo, hi) in ranges.items():
+        for e in order[bisect.bisect_left(order, lo - reach):bisect.bisect_left(order, hi)]:
+            for r in rows:
+                if lo <= e + 4 * extent(r):  # (a case just past them: the function ends there)
+                    if (r.name, e) not in seen:
+                        seen[(r.name, e)] = matches(r, words_at, e)
+                    if seen[(r.name, e)]:
+                        out.add(key)
+    return out
 
 
 def text_words(text):
