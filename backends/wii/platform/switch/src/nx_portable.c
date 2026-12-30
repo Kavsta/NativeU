@@ -46,7 +46,8 @@ int nx_wii_load_env(const char *path) {
   char *line = 0;
   size_t capacity = 0;
   int count = 0, cut = 0, number = 0;
-  while (nx_env_read_line(file, &line, &capacity, &cut) >= 0) {
+  long got;
+  while ((got = nx_env_read_line(file, &line, &capacity, &cut)) >= 0) {
     number++;
     char *start = line;
     while (*start == ' ' || *start == '\t') start++;
@@ -62,6 +63,7 @@ int nx_wii_load_env(const char *path) {
     setenv(start, equals + 1, 0);
     count++;
   }
+  if (got == -2 && ++cuts == 1) snprintf(cut_note, sizeof cut_note, "(out of memory at line %d of %.120s: the rest NOT read)", number + 1, path);
   free(line);
   fclose(file);
   return count;

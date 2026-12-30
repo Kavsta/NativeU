@@ -9,7 +9,7 @@
 #define NX_ENV_LINE_MAX (64 << 10)  // the same as a route file (NX_WII_INPUT_FILE, nx_pads.c)
 
 // Reads one line into *buffer (grown with realloc; free it when done) without its "\n" / "\r\n". Returns the
-// length, or -1 at the end of the file (or when memory runs out). A line of NX_ENV_LINE_MAX characters or more
+// length, -1 at the end of the file, -2 when memory runs out (the rest of the file is not read). A line of NX_ENV_LINE_MAX characters or more
 // keeps its first NX_ENV_LINE_MAX - 1, the rest is read and dropped, and *cut is set to 1 (else 0).
 static inline long nx_env_read_line(FILE *file, char **buffer, size_t *capacity, int *cut) {
   long length = 0;
@@ -18,6 +18,11 @@ static inline long nx_env_read_line(FILE *file, char **buffer, size_t *capacity,
   while ((c = fgetc(file)) != EOF) {
     any = 1;
     if (c == '\n') break;
+    if (c == '\r') {  // "\r\n" ends the line (never counted, so a CRLF line at the limit is not cut); a lone '\r' is kept
+      int next = fgetc(file);
+      if (next == '\n' || next == EOF) break;
+      ungetc(next, file);
+    }
     if (length >= NX_ENV_LINE_MAX - 1) {
       *cut = 1;
       continue;
@@ -26,7 +31,7 @@ static inline long nx_env_read_line(FILE *file, char **buffer, size_t *capacity,
       size_t grown = *capacity ? *capacity * 2 : 256;
       if (grown > NX_ENV_LINE_MAX) grown = NX_ENV_LINE_MAX;
       char *more = realloc(*buffer, grown);
-      if (!more) return -1;
+      if (!more) return -2;
       *buffer = more, *capacity = grown;
     }
     (*buffer)[length++] = (char)c;
@@ -34,10 +39,9 @@ static inline long nx_env_read_line(FILE *file, char **buffer, size_t *capacity,
   if (!any) return -1;
   if (!*buffer) {  // an empty last line: still a line
     *buffer = malloc(1);
-    if (!*buffer) return -1;
+    if (!*buffer) return -2;
     *capacity = 1;
   }
-  if (length > 0 && (*buffer)[length - 1] == '\r' && !*cut) length--;
   (*buffer)[length] = 0;
   return length;
 }

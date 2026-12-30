@@ -76,6 +76,25 @@ static void environment(const char *folder) {
   CHECK(getenv("NXT_LONG") && strlen(getenv("NXT_LONG")) == LONG && !strcmp(getenv("NXT_LONG"), route));
   CHECK(getenv("NXT_AFTER") && !strcmp(getenv("NXT_AFTER"), "x=1"));
   CHECK(getenv("NXT_LAST") && !strcmp(getenv("NXT_LAST"), "end"));
+  // '\r': "\r\n" and a last "\r" end a line; a lone '\r' inside a value is kept. A CRLF line of exactly
+  // NX_ENV_LINE_MAX - 1 characters is not cut (review 12-30).
+  file = fopen(path, "w");
+  fprintf(file, "NXT_CR=a\rb\r\nNXT_CREND=z\r");
+  fclose(file);
+  unsetenv("NXT_CR"), unsetenv("NXT_CREND");
+  CHECK(nx_wii_load_env(path) == 2 && !strcmp(getenv("NXT_CR"), "a\rb") && !strcmp(getenv("NXT_CREND"), "z"));
+  {
+    static char crlf[NX_ENV_LINE_MAX + 8];
+    size_t n = NX_ENV_LINE_MAX - 1 - strlen("NXT_CRLF=");
+    memset(crlf, 'c', n), crlf[n] = 0;
+    file = fopen(path, "w");
+    fprintf(file, "NXT_CRLF=%s\r\nNXT_NEXT2=3\r\n", crlf);
+    fclose(file);
+    unsetenv("NXT_CRLF"), unsetenv("NXT_NEXT2");
+    int before = nx_wii_env_cut(0);
+    CHECK(nx_wii_load_env(path) == 2 && nx_wii_env_cut(0) == before);
+    CHECK(getenv("NXT_CRLF") && strlen(getenv("NXT_CRLF")) == n && !strcmp(getenv("NXT_NEXT2"), "3"));
+  }
   // At the limit: NX_ENV_LINE_MAX - 1 characters in the line is fine; one more is cut, logged, and not set.
   static char huge[NX_ENV_LINE_MAX + 64];
   for (int round = 0; round < 3; round++) {  // exactly at the limit, one over, far over with a tail

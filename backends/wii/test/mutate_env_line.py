@@ -1,12 +1,15 @@
 """Hand mutants of the env-line reader (nx_env_line.h, nx_wii_load_env, nx_remote_env_value): each is built with the two
-platform C tests and must fail them. kirbyplay1230 12-30: 15/15 killed. Run: python3 test/mutate_env_line.py (needs clang)."""
+platform C tests and must fail them. kirbyplay1230 12-30: 18/18 killed (after the review fixes). Run: python3 test/mutate_env_line.py (needs clang)."""
 import subprocess,tempfile,shutil,pathlib,sys
 W=pathlib.Path(__file__).resolve().parent.parent  # backends/wii
 S=W/'platform/switch/src'
 M=[('nx_env_line.h','#define NX_ENV_LINE_MAX (64 << 10)','#define NX_ENV_LINE_MAX 512'),
    ('nx_env_line.h','      *cut = 1;\n','\n'),
    ('nx_env_line.h','      continue;\n    }\n    if ((size_t)length','      break;\n    }\n    if ((size_t)length'),
-   ('nx_env_line.h',"  if (length > 0 && (*buffer)[length - 1] == '\\r' && !*cut) length--;","  "),
+   ('nx_env_line.h',"      if (next == '\\n' || next == EOF) break;","      if (next == '\\n') break;"),
+   ('nx_env_line.h',"      if (next == '\\n' || next == EOF) break;","      if (next == EOF) break;"),
+   ('nx_env_line.h',"      ungetc(next, file);","      ;"),
+   ('nx_env_line.h',"    if (c == '\\r') {","    if (0) {"),
    ('nx_env_line.h','  if (!any) return -1;','  if (!any && 0) return -1;'),
    ('nx_env_line.h','    if (length >= NX_ENV_LINE_MAX - 1) {','    if (length >= NX_ENV_LINE_MAX - 2) {'),
    ('nx_env_line.h','    if (length >= NX_ENV_LINE_MAX - 1) {','    if (length > NX_ENV_LINE_MAX - 1) {'),
