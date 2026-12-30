@@ -5,7 +5,8 @@
 Translation word: --entry-hooks FILE (or WII_SWHD_ENTRY_HOOKS=FILE), default off. Off, nothing in the generated text
 changes. FILE is a title's profile (configs/<title>/goto.txt): lines `hook ADDR ROLE` name the guest functions; every
 other line is the profile's own (the runtime reads them, platform/switch/src/nx_goto_logic.c). Addresses only, no
-game code.
+game code. (kirbysmooth) Lines `skip ADDR ROLE [R3]` name functions the runtime may leave out: their first line is
+`if (PPC_ENTRY_SKIP(c, 0xADDRu)) return;` (runtime/smooth.c decides and sets r3; the pointer is 0 until it asks).
 
 On, after every other pass (swhd_wii.py main):
   - each named function's body (swhd_code_*.c, `void s_ADDR(Cpu* ...) {`) gets `PPC_ENTRY_HOOK(c, 0xADDRu);` as its
@@ -21,6 +22,7 @@ import re
 from pathlib import Path
 
 _HOOK = re.compile(r"^hook\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_SKIP = re.compile(r"^skip\s+([0-9A-Fa-f]{8})\s+([A-Za-z_][A-Za-z0-9_]*)(?:\s+(0[xX][0-9A-Fa-f]{1,8}|0|[1-9][0-9]{0,9}))?\s*$")
 
 
 def profile_path(argv):
@@ -32,35 +34,43 @@ def profile_path(argv):
     return os.environ.get("WII_SWHD_ENTRY_HOOKS", "") or None
 
 
-def read_profile(text):
-    """-> (hooks [(address, role)], profile lines without comments or blanks). Refuses a bad hook line."""
-    hooks, lines = [], []
+def read_profile(text, skips=None):
+    """-> (hooks [(address, role)], profile lines without comments or blanks). Refuses a bad hook or skip line.
+    skips: a list that gets the `skip` lines' (address, role)."""
+    hooks, lines, skipped = [], [], []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        if line.split()[0] == "hook":
-            m = _HOOK.match(line)
+        kind = line.split()[0]
+        if kind in ("hook", "skip"):
+            m = (_HOOK if kind == "hook" else _SKIP).match(line)
             if not m:
-                raise SystemExit("entry hooks: line %d: want `hook ADDR ROLE` (8 hex digits): %r" % (number, raw))
+                raise SystemExit("entry hooks: line %d: want `%s` (8 hex digits): %r"
+                                 % (number, "hook ADDR ROLE" if kind == "hook" else "skip ADDR ROLE [R3]", raw))
+            if kind == "skip" and m.group(3) and int(m.group(3), 0) > 0xFFFFFFFF:  # as the runtime reads it (strtoul base 0)
+                raise SystemExit("entry hooks: line %d: R3 is not a 32-bit number: %r" % (number, raw))
             address = int(m.group(1), 16)
             if address & 3:
                 raise SystemExit("entry hooks: line %d: %08X is not a function entry (not 4-aligned)" % (number, address))
-            if any(a == address for a, _ in hooks):
+            if any(a == address for a, _ in hooks + skipped):
                 raise SystemExit("entry hooks: line %d: %08X named twice" % (number, address))
-            if any(r == m.group(2) for _, r in hooks):
+            if any(r == m.group(2) for _, r in hooks + skipped):
                 raise SystemExit("entry hooks: line %d: role %s named twice" % (number, m.group(2)))
-            hooks.append((address, m.group(2)))
+            (hooks if kind == "hook" else skipped).append((address, m.group(2)))
         lines.append(" ".join(line.split()))
+    if skips is not None:
+        skips.extend(skipped)
     return hooks, lines
 
 
-def hook_text(text, address):
-    """The text with the hook at the entry of s_ADDR; (text, count of bodies found)."""
+def hook_text(text, address, skip=False):
+    """The text with the hook (or the skip test) at the entry of s_ADDR; (text, count of bodies found)."""
     head = re.compile(r"^(void s_%08X\(Cpu\* (?:__restrict )?c\) \{\n)" % address, re.M)
     found = len(head.findall(text))
     if found:
-        text = head.sub(lambda m: m.group(1) + "    PPC_ENTRY_HOOK(c, 0x%08Xu);\n" % address, text)
+        first = "    if (PPC_ENTRY_SKIP(c, 0x%08Xu)) return;\n" if skip else "    PPC_ENTRY_HOOK(c, 0x%08Xu);\n"
+        text = head.sub(lambda m: m.group(1) + first % address, text)
     return text, found
 
 
@@ -70,30 +80,33 @@ def c_string(lines):
 
 def apply(generated, profile_file):
     generated = Path(generated)
-    hooks, lines = read_profile(Path(profile_file).read_text())
-    if not hooks:
-        raise SystemExit("entry hooks: %s names no `hook ADDR ROLE` line" % profile_file)
+    skips = []
+    hooks, lines = read_profile(Path(profile_file).read_text(), skips)
+    if not hooks and not skips:
+        raise SystemExit("entry hooks: %s names no `hook ADDR ROLE` or `skip ADDR ROLE` line" % profile_file)
     leaves = generated / "swhd_inline_leaves.h"
     leaf_text = leaves.read_text() if leaves.exists() else ""
-    found = {a: 0 for a, _ in hooks}
+    every = [(a, r, False) for a, r in hooks] + [(a, r, True) for a, r in skips]
+    found = {a: 0 for a, _, _ in every}
     changed = {}
     for path in sorted(generated.glob("swhd_code_*.c")):
         text = path.read_text()
         new = text
-        for address, role in hooks:
+        for address, role, skip in every:
             if re.search(r"\bs_%08X_rc\(" % address, text):  # WII_REGCC: direct callers enter the fast body
                 raise SystemExit("entry hooks: s_%08X (%s) has a register-convention body (WII_REGCC=1): its direct callers "
                                  "would skip the hook; translate without WII_REGCC or keep this function out of it" % (address, role))
-            new, n = hook_text(new, address)
+            new, n = hook_text(new, address, skip)
             found[address] += n
         if new != text:
             changed[path] = new
-    for address, role in hooks:
+    for address, role, skip in every:
         if found[address] != 1:
             raise SystemExit("entry hooks: s_%08X (%s): %d bodies found, want 1" % (address, role, found[address]))
         if re.search(r"\bs_%08X\b" % address, leaf_text):
             raise SystemExit("entry hooks: s_%08X (%s) is inlined as a leaf: its copies would skip the hook" % (address, role))
-        if "PPC_ENTRY_HOOK(c, 0x%08Xu);" % address in "".join(p.read_text() for p in generated.glob("swhd_code_*.c")):
+        if re.search(r"PPC_ENTRY_(?:HOOK|SKIP)\(c, 0x%08Xu\)" % address,
+                     "".join(p.read_text() for p in generated.glob("swhd_code_*.c"))):
             raise SystemExit("entry hooks: s_%08X (%s) is hooked already (applied twice?)" % (address, role))
     for path, text in changed.items():  # every check first: a refusal leaves the tree as it was
         path.write_text(text)
@@ -101,7 +114,10 @@ def apply(generated, profile_file):
     glue.write_text(glue.read_text() +
                     "/* (kirbygoto) entry hooks: entryhooks.py */\n"
                     "void (*volatile wii_entry_hook)(Cpu* c, uint32_t address);\n"
+                    "__attribute__((visibility(\"default\"))) void (*volatile wii_entry_watch)(Cpu* c, uint32_t address);\n"
+                    "__attribute__((visibility(\"default\"))) int (*volatile wii_entry_skip)(Cpu* c, uint32_t address);\n"
                     "__attribute__((visibility(\"default\"))) const char wii_entry_hook_profile[] =\n%s;\n" % c_string(lines))
-    print("entry hooks: %s: %d (%s)" % (profile_file, len(hooks),
-                                        ", ".join("%08X %s" % (a, r) for a, r in hooks)))
+    print("entry hooks: %s: %d (%s)%s" % (profile_file, len(hooks), ", ".join("%08X %s" % (a, r) for a, r in hooks),
+                                          "; skips: %d (%s)" % (len(skips), ", ".join("%08X %s" % (a, r) for a, r in skips))
+                                          if skips else ""))
     return hooks

@@ -62,6 +62,8 @@ int nx_goto_profile_parse(const char *text, NxGotoProfile *p, char *why, size_t 
       p->cfg_size = (uint32_t)v[3], p->has_config = 1;
     } else if (!strcmp(words[0], "level_from") && count == 2 && all_numbers(words + 1, 1, v) && v[0] >= 0) {
       p->level_from = (uint32_t)v[0];
+    } else if (!strcmp(words[0], "skip") || !strcmp(words[0], "boost_stages")) {
+      // (kirbysmooth) runtime/smooth_logic.c's lines of the same profile: not this module's.
     } else {
       return snprintf(why, size, "line not understood: %s", words[0]), 0;
     }

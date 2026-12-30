@@ -59,9 +59,14 @@ static const Title *open_library(const char *path, void **opened) {
 
 const Title *title_open(const char *path) { return open_library(path, 0); }
 
+static void *title_library;
+// (kirbysmooth) A symbol of the running title's library, or 0 (entry-hook pointers: swhd_ppc.h).
+void *title_symbol(const char *name) { return title_library ? dlsym(title_library, name) : 0; }
+
 void title_load(const char *path) {
   void *library;
   title = open_library(path, &library);
+  title_library = library;
   title_counts_work = dlsym(library, CHARGES_SYMBOL) != 0;
   guest_flat = dlsym(library, FLAT_SYMBOL) != 0;
   guest_yoshi_mem = dlsym(library, YOSHI_SYMBOL) != 0;
