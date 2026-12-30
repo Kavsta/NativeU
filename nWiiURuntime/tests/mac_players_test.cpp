@@ -72,7 +72,8 @@ void test_assigner_rules() {
     test::require(a.added(dev(13, "joy", mp::Kind::joycon_left)) == 3, "a newcomer takes a never-used slot first");
     test::require(a.added(dev(21, "ds")) == 1, "P2's controller returns (new SDL id, same key): its own slot");
     test::require(a.removed(10) == 0, "P1 leaves");
-    test::require(a.added(dev(30, "new")) == 0, "P1 is never left empty for a newcomer");
+    test::require(a.added(dev(30, "new"), true, 2000) == 0,
+                  "P1 is never left empty for a newcomer (once its own pad's 2 s hold is over)");
     test::require(a.added(dev(31, "fifth")) == -1 && a.waiting() == 1, "all 4 taken: the fifth waits");
     test::require(a.removed(12) == 2, "P3 leaves");
     mp::DeviceInfo next;
@@ -178,6 +179,10 @@ struct FakeBackend {
     std::map<uint32_t, int> player_led;
     void set_player(void* h, int slot) { player_led[static_cast<uint32_t>(reinterpret_cast<uintptr_t>(h))] = slot; }
     void plug(uint32_t id, std::string key, mp::Kind kind = mp::Kind::full) { pads.push_back({dev(id, key, kind), {}}); }
+    void plug_as(uint32_t id, std::string name, uint32_t vidpid, char driver) {
+        mp::DeviceInfo d{id, "vp" + std::to_string(vidpid), mp::Kind::full, std::move(name), vidpid, driver};
+        pads.push_back({d, {}});
+    }
     void unplug(uint32_t id) {
         for (size_t i = 0; i < pads.size(); ++i)
             if (pads[i].info.id == id) pads.erase(pads.begin() + static_cast<long>(i));
@@ -226,10 +231,10 @@ void test_glue_fake_sdl() {
         players.on_added(7);
         test::require(players.assigner().device(1) == 7 && be.open_count[7] == 1, "the same Joy-Con returns as P2");
         be.unplug(1);
-        players.on_removed(1);
+        players.on_removed(1, 10000);
         test::require(players.p1_device() == 0, "P1 unplugged: no P1 pad (keyboard only), P2 stays P2");
         be.plug(8, "xbox");
-        players.on_added(8);
+        players.on_added(8, 12500);
         test::require(players.p1_device() == 8 && be.open_count[8] == 0, "a newcomer fills P1 (followed, not opened)");
     }
     test::require(be.open_count[7] == 0, "destruction closes every open pad");
@@ -248,6 +253,74 @@ void test_glue_fake_sdl() {
     synth.tick(3500);
     test::require(synth.read(1, in) && in.buttons == 0, "A released between presses");
     test::require(none.open_count.empty(), "the scripted player opens no device");
+}
+
+// Playtest 12-30 (log of the USER's TV session): a virtual "Xbox Series X
+// Controller" (a Switch 2 Pro Controller behind a driver app) showed up twice
+// at once (P1 + P3), flapped, landed in new slots and took P1 from the USER's
+// Pro Controller. The exact sequences, fixed.
+void test_playtest_xbox_duplicate_and_flap() {
+    constexpr uint32_t kXbox = 0x045E0B13u;
+    FakeBackend be;
+    be.plug_as(1, "Nintendo Switch Pro Controller", 0x057E2009u, 'h');
+    mp::Players<FakeBackend> players(be, 4);
+    players.start(0);
+    be.plug_as(2, "Xbox Series X Controller", kXbox, 'h');
+    players.on_added(2, 1000);
+    test::require(players.assigner().device(1) == 2, "the Xbox pad = P2");
+    be.plug_as(3, "Xbox Series X Controller", kXbox, 'm');
+    players.on_added(3, 1010);
+    test::require(players.aliases() == 1 && !players.assigner().live(2) && be.open_count[3] == 0,
+                  "the same pad through a second driver is not a new player (no P3, not opened)");
+    test::require(be.logged("the same pad as P2"), "and the log says so");
+    // the driver the player uses goes, the other stays: the player continues
+    be.unplug(2);
+    players.on_removed(2, 2000);
+    test::require(players.assigner().device(1) == 3 && be.open_count[3] == 1 && be.open_count[2] == 0 &&
+                      players.aliases() == 0,
+                  "the other driver's device takes over P2 (opened), the game sees P2 stay");
+    be.unplug(3);
+    players.on_removed(3, 2100);
+    test::require(!players.assigner().live(1), "both gone: P2 disconnected (slot kept)");
+    // flap: the USER's P1 pad goes at the same moment, the Xbox comes back
+    be.unplug(1);
+    players.on_removed(1, 2100);
+    be.plug_as(4, "Xbox Series X Controller", kXbox, 'm');
+    players.on_added(4, 2600);
+    test::require(players.assigner().device(1) == 4 && players.p1_device() == 0,
+                  "the Xbox pad returns to P2 (vendor:product key), does NOT take the P1 that just went");
+    be.plug_as(5, "Xbox Series X Controller", kXbox, 'h');
+    players.on_added(5, 2610);
+    test::require(players.aliases() == 1 && !players.assigner().live(2), "its second driver again: merged");
+    be.plug_as(6, "Nintendo Switch Pro Controller", 0x057E2009u, 'h');
+    players.on_added(6, 3000);
+    test::require(players.p1_device() == 6, "the USER's Pro Controller returns to P1");
+    // remove the alias: nothing changes
+    be.unplug(5);
+    players.on_removed(5, 3100);
+    test::require(players.assigner().device(1) == 4 && players.aliases() == 0, "alias gone: P2 unchanged");
+}
+
+void test_hold_and_pin() {
+    mp::Assigner a(4);
+    a.added(dev(1, "p1"), true, 0);
+    a.added(dev(2, "p2"), true, 0);
+    a.removed(1, 1000);
+    test::require(a.added(dev(3, "new"), true, 1500) == 2, "P1 held 2 s for its own pad: a newcomer goes to P3");
+    test::require(a.added(dev(4, "new2"), true, 3000) == 0, "after 2 s a newcomer fills P1");
+    a.removed(3, 4000);
+    test::require(a.added(dev(5, "x"), true, 4100) == 3, "a just-freed slot is held too: never-used first");
+    test::require(a.added(dev(6, "y"), true, 4200) == 2, "full otherwise: the held slot is used rather than wait");
+
+    mp::Assigner pin(4);
+    pin.set_p1_pin("Xbox");
+    mp::DeviceInfo pro{1, "pro", mp::Kind::full, "Nintendo Switch Pro Controller"};
+    mp::DeviceInfo xbox{2, "xb", mp::Kind::full, "Xbox Series X Controller"};
+    test::require(pin.added(pro, true, 0) == 1, "NWIIU_P1_PAD=Xbox: another pad never takes P1");
+    test::require(pin.added(xbox, true, 10) == 0, "the pinned pad is P1 (case-insensitive)");
+    pin.removed(2, 100);
+    mp::DeviceInfo ds{3, "ds", mp::Kind::full, "DualSense Wireless Controller"};
+    test::require(pin.added(ds, true, 5000) == 2, "pinned pad gone: still no other pad on P1");
 }
 
 // ---- guest side
@@ -486,6 +559,8 @@ int main() {
     test_assigner_rules();
     test_synth_script();
     test_glue_fake_sdl();
+    test_playtest_xbox_duplicate_and_flap();
+    test_hold_and_pin();
 #ifndef MAC_PLAYERS_PURE
     test_guest_two_players();
     test_guest_four_players();

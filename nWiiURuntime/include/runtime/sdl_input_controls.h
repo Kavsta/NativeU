@@ -61,7 +61,10 @@ public:
             default: d.kind = mac_players::Kind::full; break;
         }
         char guid[33]{};
-        SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof(guid));
+        const SDL_GUID g = SDL_GetGamepadGUIDForID(id);
+        SDL_GUIDToString(g, guid, sizeof(guid));
+        d.vidpid = (uint32_t(SDL_GetGamepadVendorForID(id)) << 16) | SDL_GetGamepadProductForID(id);
+        d.backend = static_cast<char>(g.data[14]);  // SDL driver signature ('h' HIDAPI, 'm' MFi ...)
         // identity across reconnects: the serial (Bluetooth address) when SDL
         // has one, else the GUID (macOS device paths change per connection;
         // two identical pads then share a key and return to the lowest slot)
@@ -70,7 +73,12 @@ public:
             if (const char* s = SDL_GetGamepadSerial(pad); s && *s) serial = s;
             SDL_CloseGamepad(pad);  // reference counted: an open handle stays open
         }
-        d.key = serial.empty() ? std::string(guid) : std::string(guid) + ":" + serial;
+        // vendor:product rather than the GUID: the GUID also carries the bus and
+        // the driver, which change when a pad re-enumerates (playtest 12-30)
+        char vp[16];
+        std::snprintf(vp, sizeof vp, "%04x:%04x", d.vidpid >> 16, d.vidpid & 0xFFFF);
+        const std::string base = d.vidpid != 0 ? std::string(vp) : std::string(guid);
+        d.key = serial.empty() ? base : base + ":" + serial;
         return d;
     }
     void* open(uint32_t id) const { return SDL_OpenGamepad(id); }
@@ -80,6 +88,24 @@ public:
         SDL_SetGamepadPlayerIndex(static_cast<SDL_Gamepad*>(handle), slot);
     }
     void log(const char* line) const { std::fprintf(stderr, "%s\n", line); }
+    // Every SDL add / remove with what identifies it (the next playtest log
+    // shows duplicates and flapping as they happen).
+    void log_event(bool added, uint32_t id) const {
+        if (!added) {
+            std::fprintf(stderr, "[players] SDL remove id=%u t=%llu ms\n", id,
+                         static_cast<unsigned long long>(SDL_GetTicks()));
+            return;
+        }
+        const mac_players::DeviceInfo d = info(id);
+        char guid[33]{};
+        SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), guid, sizeof(guid));
+        const char* path = SDL_GetGamepadPathForID(id);
+        std::fprintf(stderr, "[players] SDL add id=%u t=%llu ms name=\"%s\" vid:pid=%04x:%04x driver=%c type=%d guid=%s path=%s key=%s virtual=%d\n",
+                     id, static_cast<unsigned long long>(SDL_GetTicks()), d.name.c_str(), d.vidpid >> 16,
+                     d.vidpid & 0xFFFF, d.backend >= 32 && d.backend < 127 ? d.backend : '?',
+                     int(SDL_GetGamepadTypeForID(id)), guid, path ? path : "-", d.key.c_str(),
+                     SDL_IsJoystickVirtual(id) ? 1 : 0);
+    }
 
 private:
     const InputBindings& bindings_;
@@ -152,6 +178,8 @@ public:
             std::lock_guard lock(mu_);
             controller_.handle(event);
             if (players_) {
+                if (event.type == SDL_EVENT_GAMEPAD_ADDED || event.type == SDL_EVENT_GAMEPAD_REMOVED)
+                    players_backend_->log_event(event.type == SDL_EVENT_GAMEPAD_ADDED, event.gdevice.which);
                 if (event.type == SDL_EVENT_GAMEPAD_ADDED) players_->on_added(event.gdevice.which, SDL_GetTicks());
                 if (event.type == SDL_EVENT_GAMEPAD_REMOVED) players_->on_removed(event.gdevice.which, SDL_GetTicks());
                 controller_.follow(players_->p1_device());
@@ -334,7 +362,11 @@ public:
         if (count <= 1) return;
         std::lock_guard lock(mu_);
         players_backend_ = std::make_unique<SdlPlayersBackend>(bindings_);
-        players_ = std::make_unique<mac_players::Players<SdlPlayersBackend>>(*players_backend_, count);
+        const char* pin = NWII_CACHED_GETENV("NWIIU_P1_PAD");
+        players_ = std::make_unique<mac_players::Players<SdlPlayersBackend>>(*players_backend_, count,
+                                                                             pin && *pin ? pin : nullptr);
+        for (uint32_t id : players_backend_->list()) players_backend_->log_event(true, id);
+        if (pin && *pin) std::fprintf(stderr, "[players] NWIIU_P1_PAD=%s: only a pad whose name contains it is player 1\n", pin);
         int64_t synth_at = -1;
         if (const char* synth = NWII_CACHED_GETENV("NWIIU_P2_SYNTH"); synth && synth[0] == '1') {
             const char* start_s = NWII_CACHED_GETENV("NWIIU_P2_SYNTH_START_S");
