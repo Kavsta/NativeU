@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """A Wii program's code through SwitchWakerHD's recompiler (swhd-base tools/recomp, MPL-2.0, used as it is,
 from its own checkout), fitted to this runtime.
 

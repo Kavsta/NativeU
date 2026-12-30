@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The guest window's address in x28 for code from SWHD's translator (build option NX_WII_BASE_REG, Switch only):
 // SwitchWakerHD's own Switch default (WWHD_SWITCH_BASE_REG: ppc.h ppc_mem_base_reg, core.cpp GuestBaseScope), here
 // for this runtime. Forced in first (-include) into every title file, so the declaration comes before any function

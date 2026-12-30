@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Differential check of SWHD's translation (s_X, swhd/swhd_ppc.h) against emit.py's (f_x) for the same guest
 // functions: test_recomp_swhd.py builds this with a generated list (SWHD_CASES: {address, f_x, s_X}) and the two
 // translations. Each case runs from the same pseudo-random registers and memory under both; what a caller can see

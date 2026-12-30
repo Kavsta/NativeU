@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // (WII_SWHD_ICACHE=N, swhd_ppc.h; kirbyicache) the out-of-line side of an N-entry indirect call / jump site.
 // The includer defines first: swhd_find(address) -> SWHD's function or 0, swhd_runtime_jump (an indirect jump's way
 // into the runtime), dispatch(address) and the condition-register crossings (swhd_glue.h). Included once per title by

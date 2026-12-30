@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Compiled to assembly only (devkitA64 GCC, -O3, as the Switch title is) by test_recomp_swhd.py's CodegenTest: what the
 // build options NX_WII_SWHD_MEM_INLINE and NX_WII_BASE_REG make of SWHD-form code. A function in SWHD's form with
 // guest loads and stores between them (so a base read from a variable would have to be read again after each store),

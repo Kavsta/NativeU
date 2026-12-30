@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // NX_WII_CENSUS=1: where a frame's time goes on the console, one line every 5 seconds, plus the
 // clocks, the cores the process may use and the core each named thread runs on at the start.
 // Off, a start is 0 and an add returns at once: nothing is read and nothing is printed.

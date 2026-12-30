@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """A section ordering file for the Switch link (CMake -DNX_WII_HOT_ORDER=<file>: ld --section-ordering-file) from
 a sampler profile (prof-samples.txt, src/nx_sampler.c) of the same code: the functions the busy threads were in
 most, together and first in .text, so the hot code shares instruction-cache lines, TLB entries and pages.

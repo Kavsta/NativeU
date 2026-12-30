@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Crossings between code from SwitchWakerHD's translator (swhd_ppc.h, s_X(Cpu*)) and everything else (the runtime,
 // emit.py's code): included by the title's generated swhd_glue_*.c (translate/swhd_wii.py).
 //

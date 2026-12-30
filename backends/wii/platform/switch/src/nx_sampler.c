@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: a function sampler for the program's own threads, as swhd-base's
 // platform/thread_sampler_switch.cpp (no debug rights needed: a thread of this process is paused
 // with svcSetThreadActivity, its registers read with svcGetThreadContext3, and resumed).

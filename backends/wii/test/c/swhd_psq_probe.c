@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Compiled to assembly only by test_recomp_swhd_cg2.py: paired singles as SWHD's translation writes them in a function
 // with its registers in locals (a made-up 2x2 product over eight pairs), with a second body behind GQR0's test as
 // translate/swhd_gqr.py makes it (PROBE_PLAIN). Synthetic: no game code.

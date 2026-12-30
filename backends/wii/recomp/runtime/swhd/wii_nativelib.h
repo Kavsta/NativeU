@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: LicenseRef-TBD-by-USER
+/* SPDX-License-Identifier: MPL-2.0
  *
  * The Wii native-function library's host bodies (translate/wii_nativelib.py places them in SWHD's generated code).
  * Each body does what the translation of the game's function does, in the same order of loads and stores and with

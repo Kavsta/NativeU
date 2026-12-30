@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the libnx-free parts of unattended runs (nx_remote.h), tested on the host
 // (test/c/test_switch_remote.c).
 #include <stdio.h>

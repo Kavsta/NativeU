@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """Codegen round 2 of SWHD's translation: the words WII_SWHD_PS_BYVALUE, WII_SWHD_GQR_STATIC and WII_SWHD_JT_SWITCH
 (recomp/translate/swhd_wii.py, swhd_gqr.py, swhd_tables.py; runtime/swhd/swhd_ppc.h).
 

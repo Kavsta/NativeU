@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The deadline ticker (NX_WII_TICK_DEADLINE=1): interrupts.c's part and swhd_glue_title.h's, against a synthetic
 // guest program on a clock of its own. The same program and the same 250 us ticks run with the word off and on
 // ("off|on SEED SECONDS timed|switch|mixed|quiet|<a source>" prints every interrupt taken and the counts; test_recomp_ticker.py

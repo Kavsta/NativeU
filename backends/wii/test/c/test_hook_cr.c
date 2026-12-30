@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The instruction hooks swhd_wii.py writes, in the plain form (plain_X) and with WII_SWHD_HOOK_LAZY_CR=1 (lazy_X), one
 // after the other from the same random state: the same calls into the runtime with the same registers, the same
 // context saved where an interrupt is taken inside the hook (its condition register included) and the same state after.

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the few POSIX calls the runtime makes that Horizon's C library lacks. Each says
 // plainly that it can't, so the runtime takes its usual fallback.
 #include <errno.h>

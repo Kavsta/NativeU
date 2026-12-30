@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // WII_SWHD_ICACHE=N (swhd_ppc.h PPC_ICALL / PPC_IJUMP, swhd/swhd_icache.h): an indirect call / jump site that
 // remembers N targets. Built by test_swhd_icache.py with -DWII_SWHD_ICACHE=N -DWII_SWHD_COUNT (and with and without
 // -DWII_SWHD_FIND_PAIRS). Synthetic: 64 small functions in swhd_table, each records that it ran.

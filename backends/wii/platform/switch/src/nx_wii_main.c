@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the program's start on Horizon. Sets up logging and the environment, then runs
 // the console's own main (main.c, built with -Dmain=wii_console_main) on an extracted disc.
 //

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """The deadline ticker (NX_WII_TICK_DEADLINE=1: runtime/interrupts.c, runtime/swhd/swhd_glue_title.h).
 
 A synthetic guest program with every kind of interrupt source runs on a clock of its own with the word off and on

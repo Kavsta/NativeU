@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Switch, build machine: shader texts (<key>.<v|f>.glsl, from wii_recipe_texts or the console's own dumps
 in sdmc:/wii_recomp/glsl) -> uam -> one pack of deko3d shaders, shaders.dkp, that the console's deko3d
 backend (src/gx_deko.c) loads at start. Horizon has no shader compiler, so a text missing here is a draw

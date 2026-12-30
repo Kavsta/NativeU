@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The run-time side of the Wii native-function library (translate/wii_nativelib.py, swhd/wii_nativelib.h): which
 // rows are on, and per-row counters. Each replaced function starts with
 //     if (wii_nl_state[row] != 1 && !wii_nl_on(row)) { s_X_game(c); return; }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Only in an instrumented build (-DNX_WII_PGO_GEN=ON). It is built into the program itself, without the counting options.
 // devkitA64's libgcov.a is built for GCC's default thread pointer (-mtp=el0: TPIDR_EL0), but libnx keeps the pointer
 // elsewhere (-mtp=soft, __aarch64_read_tp) and Horizon leaves TPIDR_EL0 at 0. So libgcov's indirect-call profiler read

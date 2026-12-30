@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: what the Horizon platform files share.
 #pragma once
 #include <stddef.h>

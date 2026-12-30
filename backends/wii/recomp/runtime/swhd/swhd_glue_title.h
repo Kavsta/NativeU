@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The functions swhd_ppc.h names, once per title (the last generated swhd_glue_*.c includes this).
 #pragma once
 #include <pthread.h>

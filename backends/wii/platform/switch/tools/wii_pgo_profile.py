@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """The counts of an instrumented run where GCC looks for them.
 
 usage: wii_pgo_profile.py BUILD PROFILE

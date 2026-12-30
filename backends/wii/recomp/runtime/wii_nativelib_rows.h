@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The Wii native-function library's rows, in translate/wii_nativelib.py's ROWS order (the row id in the generated
 // code). Append only; test_recomp_wii_nativelib.py checks both lists agree.
 #pragma once

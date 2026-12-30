@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: unattended runs under the nxremote agent, the console side (see nx_remote.h).
 //
 // One exit for every way a run ends. Any thread asks (nx_remote_leave); the exit thread, which

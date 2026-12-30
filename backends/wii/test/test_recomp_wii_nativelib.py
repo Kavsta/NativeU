@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """The Wii native-function library (recomp/translate/wii_nativelib.py, runtime/wii_nativelib.c, swhd/wii_nativelib.h).
 
 - Shapes: what normalise() blanks (calls leaving the function, lis-built addresses, small data) and what it keeps;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: Horizon has no mmap. The guest window is made in src/nx_guest_memory.c; the only
 // other user, memory_watch.c (debug watchpoints), gets a refusal and says so.
 #pragma once

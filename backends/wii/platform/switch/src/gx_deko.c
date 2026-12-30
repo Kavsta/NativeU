@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the deko3d graphics backend (gx_backend.h), WII_RECOMP_RENDERER=deko, the default on Horizon.
 //
 // What it does, in the same shape as gx_gl.c and gx_metal.m:

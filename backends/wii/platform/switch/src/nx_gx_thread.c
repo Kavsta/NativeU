@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the graphics commands thread's place on Horizon (recomp/runtime/gx_fifo.c asks).
 // NX_WII_GX_THREAD=1 runs the commands (GX decode and deko3d) on a thread of their own, on
 // NX_WII_GX_CORE (default 2; only a core in the process's mask and not the game's), at the

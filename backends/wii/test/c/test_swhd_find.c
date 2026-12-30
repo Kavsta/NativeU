@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // swhd_glue_title.h's function lookup for a site cache's miss (swhd_find): with WII_SWHD_FIND_CACHE (a table by
 // address in front of the search) every address gives the same function as the plain binary search, found or not,
 // also where many addresses share a slot. Run by test_recomp_swhd.py with and without the option. Synthetic table.

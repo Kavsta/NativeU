@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: Switch controllers as Wii Remotes (pads.h), through libnx's pad API and the
 // SDL-free mapping in pad_map.c. Player 1 is the handheld or first controller.
 //

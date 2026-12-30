@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch, build machine: every shader text a title's recipes (shaders.bin, gx_recipes.c) need, written
 // as <key>.<v|f>.glsl, the same names the console's deko3d backend dumps and looks up (nx_glsl_key).
 // These texts are the input of wii_dksh_pack.py (GLSL -> uam -> DKSH pack), so the console starts with

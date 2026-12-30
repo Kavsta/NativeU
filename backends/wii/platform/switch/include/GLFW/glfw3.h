@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the part of GLFW 3.4 the Wii runtime uses (window.c, controllers.c, gx_shader.c),
 // for Horizon. There is one screen and no keyboard or mouse: the "window" is the console's
 // display, closing it is the HOME menu's close, and time is the system tick. Implemented in

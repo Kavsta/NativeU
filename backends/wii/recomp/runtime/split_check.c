@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Dev-only measurement, compiled only with -DWII_RECOMP_SPLIT_CHECK: runs whole pictures of a title's main thread under
 // the interpreter and writes down every guest memory word each part of them read or wrote. tools/split_report.py turns
 // the record into conflicts between parts.

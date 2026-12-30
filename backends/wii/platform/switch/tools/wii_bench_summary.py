@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """One row for a bench run of the Wii runtime: medians over a window of seconds of the log.
 
 The log's own lines, one set a second (WII_RECOMP_FPS_LOG=1, + WII_RECOMP_CPU_LOG=1 and

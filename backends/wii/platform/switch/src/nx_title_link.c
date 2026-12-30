@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the title's translated code is linked in (include/dlfcn.h). title.c asks for the
 // title's description and its markers: counting cycles, deferring interrupts (registers in
 // locals), and the flat window, which Horizon can't give yet (no aliases, no resumable faults).

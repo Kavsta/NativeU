@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the Horizon graphics backend, step 1 (gx_backend.h).
 //
 // Nothing is drawn yet: every draw is accepted and dropped, and each picture the game

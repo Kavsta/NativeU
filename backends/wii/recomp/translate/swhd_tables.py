@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """Switch statements for swhd_wii.py (translation word WII_SWHD_JT_SWITCH=1).
 
 A compiler's switch is `cmplwi rX, N; bgt default; lis/addi table; rlwinm rO, rX, 2, 0, 29; lwzx rE, table, rO; mtctr rE;

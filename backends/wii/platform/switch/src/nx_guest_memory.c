@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the guest memory window on Horizon (guest_memory.h's Switch branch).
 //
 // A Wii needs only 88 MiB behind its 1 GiB window: MEM1 (24 MiB), MEM2 (64 MiB) and the

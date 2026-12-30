@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """platform/switch/tools/wii_hot_order.py: the section ordering file from a sampler profile. Synthetic samples."""
 import sys
 import tempfile

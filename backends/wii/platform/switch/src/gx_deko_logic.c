@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: see gx_deko_logic.h.
 #include "gx_deko_logic.h"
 

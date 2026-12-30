@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: worker.h's threads and events on Horizon. A worker gets one core, which must be in
 // the process's mask and neither the core of the thread that starts it nor the graphics thread's
 // (one asked for from the graphics thread can still be the game's: the words must not say so). The low priority is libnx's

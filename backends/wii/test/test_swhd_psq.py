@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """SWHD-form paired-single accesses (runtime/swhd/swhd_ppc.h), with and without WII_SWHD_PS_BYVALUE: against cpu.h's, bit
 for bit (test/c/test_swhd_psq.c), mutants of them, and what a matrix-like function becomes in devkitA64's assembly
 (test/c/swhd_psq_probe.c). Everything here is synthetic."""

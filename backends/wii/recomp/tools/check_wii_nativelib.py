@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """Runs the native rows of translate/wii_nativelib.py against SWHD's translation of the game's own functions.
 
   check_wii_nativelib.py GEN_DIR [--profile configs/<title>/native.txt | --at row=ADDR ...] [--rounds N] [--mutants]

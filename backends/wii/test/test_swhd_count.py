@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """swhd_ppc.h's inline dev counters (WII_SWHD_COUNT, kirbybranchx): counts right with the word, no reference to the
 counters without it, the same behaviour either way, and mutants of the counting macros caught (test/c/test_swhd_count.c).
 The glue's miss/find/poll counters (swhd_glue_title.h) are not covered.

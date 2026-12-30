@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the Horizon platform's parts that need nothing of libnx, so the host's unit
 // tests (backends/wii/platform/switch/tests) run them as they are.
 #include <stdint.h>

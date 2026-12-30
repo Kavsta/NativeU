@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // SWHD-form paired-single accesses (swhd/swhd_ppc.h) against cpu.h's ps_load_inline / ps_store_inline, bit for bit, with
 // and without WII_SWHD_PS_BYVALUE (test_recomp_swhd_cg2.py): every GQR type and scale, one value and two, NaNs with
 // payloads in either element, infinities, denormals, and the same hardware accesses in the same order.

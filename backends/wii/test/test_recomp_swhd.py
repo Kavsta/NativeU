@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """SWHD's translator for a Wii program (recomp/translate/swhd_wii.py, runtime/swhd/).
 
 - The crossings and the adapter's conversions (test/c/test_swhd_glue.c), and that the test sees a broken

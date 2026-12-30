@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """Recipe harvest text (the console's <run>/recipes-harvest-NN.txt, nx_wii_recipe_harvest: one "H <header hex>"
 line a file, one "R <record hex>" line a recipe) -> shaders.bin, the file wii_recipe_texts reads.
 

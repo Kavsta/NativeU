@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """The Wii native-function library: guest functions replaced by host C, found by their code's SHAPE, for any Wii title.
 
 Nintendo's libraries (the RVL SDK: AX effects, MTX paired-single math, ...) are linked byte for byte into every game, at

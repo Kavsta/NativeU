@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: clocks for test arms, as the Yoshi fork's YEXP_GPU_MHZ / YEXP_LOAD_BOOST (swhd-base
 // yexp_clock_switch.cpp, yexp_load_boost_switch.cpp). All off unless asked:
 //   NX_WII_GPU_MHZ=<step>   the GPU held at an official step (nx_wii_gpu_step_khz: 307.2 is the

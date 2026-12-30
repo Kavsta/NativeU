@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """kirbyregcc: SWHD's register calling convention for a Wii program (translation word WII_REGCC=1; swhd-base
 tools/recomp/regcc.py, word SWHD_REGCC; runtime/swhd/swhd_ppc.h PPC_ENTER_RC).
 

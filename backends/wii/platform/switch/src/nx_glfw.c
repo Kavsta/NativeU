@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: GLFW's window calls on Horizon (include/GLFW/glfw3.h). One screen, no keyboard
 // or mouse; the size follows docked (1920x1080) or handheld (1280x720) play.
 #include <GLFW/glfw3.h>

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Kirby's dev-only words. A release / player build (CMake NX_WII_DEV=OFF, the default) never reads
 // them: each acts as unset, and the boot line "switch: debug=off ..." names any that env.txt set.
 // -DNX_WII_DEV=ON (our own test builds only) reads them. A new dev-only word is one more row here,

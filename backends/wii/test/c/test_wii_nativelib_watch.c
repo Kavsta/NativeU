@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The Wii native-function library's memory and string rows (swhd/wii_nativelib.h, batch mem1) on the runtime's real
 // memory (guest_memory.c, memory_watch.c): a host block copy into a watched page, or out of a held one, does what the
 // translation's single stores and loads do there (the page faults, is opened or filled, and the access is done

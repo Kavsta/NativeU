@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """Reads a split check record (runtime/split_check.c) and says what stands between two parts of a picture and two cores.
 
 A part is every slice under one mark, in time order. Of its memory, what matters is:

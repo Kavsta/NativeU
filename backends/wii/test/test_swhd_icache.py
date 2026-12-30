@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """kirbyicache: WII_SWHD_ICACHE=N (an indirect call / jump site remembers N targets: swhd_ppc.h PPC_ICALL / PPC_IJUMP,
 swhd/swhd_icache.h) and WII_SWHD_FIND_PAIRS (the miss lookup table holds address + function in one word:
 swhd_glue_title.h). Both default off.

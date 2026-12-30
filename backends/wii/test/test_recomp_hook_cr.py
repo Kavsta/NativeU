@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """WII_SWHD_HOOK_LAZY_CR=1 (translate/swhd_wii.py): instruction hooks that move the condition register only for a check
 that runs. Every kind of hook in both forms from the same states, interrupts pending and not (test/c/test_hook_cr.c),
 mutants of the lazy form, and test_recomp_swhd's whole programs translated with the word."""

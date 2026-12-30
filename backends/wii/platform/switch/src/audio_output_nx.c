@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: sound out through audout. The mixer runs at the Wii's 32 kHz (audio.h) and audout
 // only takes 48 kHz, so a thread pulls 2 samples for every 3 it sends, in between linearly.
 // TODO(switch): audren with a 32 kHz voice would leave the resampling to the system DSP.

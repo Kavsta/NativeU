@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
 """The Switch sampler's file (src/nx_sampler.c: prof-samples.txt in the run folder, NX_WII_PROF_S) as a
 table of where each thread's time goes, named from the build's ELF.
 

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Dev-only measurement (WII_RECOMP_SPLIT_CHECK builds; nothing here is compiled otherwise): which memory each part of
 // a title's picture reads and writes, to say whether two parts could run on two host cores. See split_check.c.
 #pragma once

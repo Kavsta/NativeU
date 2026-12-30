@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The crossings between SWHD's code and the rest (swhd/swhd_glue.h) and the adapter's choices in swhd/swhd_ppc.h
 // that must agree with emit.py's code (cpu.h): run by test_recomp_swhd.py. Synthetic values only.
 #include <math.h>

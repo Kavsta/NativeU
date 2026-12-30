@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """platform/switch/tools/wii_pgo_profile.py: an instrumented run's counts, put where GCC looks for them."""
 import importlib.util
 import os

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: the deko3d backend's (gx_deko.c) parts that need no console, so the host's unit tests
 // (test/c/test_deko_logic.c) run them as they are: the shader pack, the image heap, rings, the
 // mapping of GxBackend's state to deko3d's, rectangles at the picture's scale, and reading a

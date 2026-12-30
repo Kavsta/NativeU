@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // The Wii native-function library's run-time side and bodies (runtime/wii_nativelib.c, swhd/wii_nativelib.h), on
 // synthetic data: the row words, each body's guard (hardware addresses, GQR0, indices, overlaps hand the call back),
 // and the bodies' results against plain reference arithmetic. The equivalence with the game's own translated code is

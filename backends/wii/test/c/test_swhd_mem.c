@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // SWHD's guest-memory accessors (swhd/swhd_ppc.h) against cpu.h's, which emit.py's code uses: the same bytes in
 // guest memory, the same values back, the same hardware calls (address, value, size) in the same order, the same
 // write-gather pipe appends. Built by test_recomp_swhd.py with and without -DWII_SWHD_MEM_INLINE (the build option

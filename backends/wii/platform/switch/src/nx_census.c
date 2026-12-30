@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // The console's side of nx_census.h (the line itself is nx_portable.c's nx_census_format).
 #include <stdatomic.h>
 #include <stdlib.h>

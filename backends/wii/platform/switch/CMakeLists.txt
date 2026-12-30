@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MPL-2.0
 # Switch: the Wii runtime (backends/wii/recomp) as a Nintendo Switch homebrew program (libnx),
 # built with devkitA64:
 #   cmake -S backends/wii/platform/switch -B build-nx -G Ninja -DCMAKE_TOOLCHAIN_FILE=$DEVKITPRO/cmake/Switch.cmake \

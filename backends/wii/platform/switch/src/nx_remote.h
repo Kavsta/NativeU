@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MPL-2.0
 // Switch: unattended runs under the nxremote agent (kirbyremote, 2026-12-29), the Wii port's
 // side of the contract the Yoshi fork keeps (swhd-base runtime/src/yexp/yexp_fresh.h,
 // yexp_exit_switch.cpp) and NativeU's nx/remote_fresh.h + nx/remote_mode.h.

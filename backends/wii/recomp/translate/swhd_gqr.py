@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-TBD-by-USER
+# SPDX-License-Identifier: MPL-2.0
 """GQR0 as plain floats for swhd_wii.py (translation word WII_SWHD_GQR_STATIC=1).
 
 The compilers that built the games keep GQR0 at 0 (floats, no scaling) and use it for every matrix, vector and saved

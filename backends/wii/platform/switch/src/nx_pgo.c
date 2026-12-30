@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // Only in an instrumented build (-DNX_WII_PGO_GEN=ON): writes GCC's execution counts (.gcda) to <root>/pgo, for a build
 // with -DNX_WII_PGO_USE=<that folder> (tools/wii_pgo_profile.py). NX_WII_PGO_DUMP_S seconds after the start (default
 // 120; the run keeps going, so leave some for the writing before it ends), from a thread of its own: libgcov's files go

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-TBD-by-USER
+// SPDX-License-Identifier: MPL-2.0
 // swhd_ppc.h's dev counters (WII_SWHD_COUNT, kirbybranchx): the inline ones (entries of both forms, loop turns of both
 // forms, indirect calls and jumps) counted where they happen; the miss/find/poll counters live in swhd_glue_title.h and
 // are not covered here, and nothing at all without the word (then swhd_n is not even defined here, so a counting
