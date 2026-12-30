@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 namespace {
 namespace sh = nwii::runtime::shadow;
@@ -11,7 +12,10 @@ using nwii::runtime::GuestMemory;
 
 constexpr const char* kSpec =
     "stage=10000000,count=F4,objmgr=10000004,list=90,number=56C,device=574,spawn=02000000,"
-    "expect=915E00F4,expect_at=80,source=1,shadow_device=2,channel=1,delay=3";
+    "expect=915E00F4,expect_at=80,source=1,channel=1,delay=3";
+
+constexpr uint32_t kBoth = 0b11;    // KPAD 0 (player 2) + KPAD 1 (player 3) connected
+constexpr uint32_t kP2Only = 0b01;  // only player 2's controller
 
 // Heap layout: 10000000 -> stage 10001000, 10000004 -> mgr 10002000,
 // mgr+0x90 -> list 10003000, list+8 -> sentinel 10003100, nodes from 10003200,
@@ -63,9 +67,9 @@ void test_parse() {
                       s.number == 0x56C && s.device == 0x574 && s.spawn == 0x02000000,
                   "required keys");
     test::require(s.has_expect && s.expect == 0x915E00F4 && s.expect_at == 0x80, "expect + offset");
-    test::require(s.source == 1 && s.shadow_device == 2 && s.channel == 1 && s.delay == 3, "options");
+    test::require(s.source == 1 && s.channel == 1 && s.delay == 3 && s.partner == 0, "options");
     const sh::Spec d = sh::parse_spec(" stage=1, count=2,objmgr=3,list=4,number=5,device=6,spawn=7 ,");
-    test::require(d.source == 1 && d.shadow_device == 2 && d.channel == 1 && d.delay == 30 && !d.has_expect,
+    test::require(d.source == 1 && d.channel == 1 && d.delay == 30 && !d.has_expect,
                   "defaults, spaces, trailing comma");
     test::require(sh::parse_spec("stage=1,count=2,objmgr=3,list=4,number=5,device=6,spawn=7,delay=10").delay == 10,
                   "delay is decimal");
@@ -109,9 +113,10 @@ void test_scan() {
     sh::Bodies b = s.scan(r.mem);
     test::require(b.players == 2 && b.source == p2 && b.shadow == 0, "P1 + P2, inactive skipped");
     (void)p1;
-    const uint32_t sh3 = r.add(1, 2);
+    const uint32_t sh3 = r.add(1, 1);
     b = s.scan(r.mem);
-    test::require(b.players == 3 && b.source == p2 && b.shadow == sh3, "the shadow is number 1 + controller 2");
+    test::require(b.players == 3 && b.source == p2 && b.shadow == sh3 && b.source_device == 1,
+                  "the second number-1 body is the shadow");
     // a broken pointer chain is no bodies, not a fault
     r.mem.write32(0x10000004, 0x30000000, 0);
     test::require(s.scan(r.mem).players == 0, "unmapped manager");
@@ -135,14 +140,14 @@ void test_spawn_cycle() {
     sh::Shadow s(sh::parse_spec(kSpec));
     r.add(0, 5);
     // no P2 yet: nothing, however long
-    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, true).spawn, "no source, no spawn");
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "no source, no spawn");
     const uint32_t p2 = r.add(1, 1);
     // not connected: waits
-    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, false).spawn, "P3 pad not connected");
-    test::require(!s.on_frame(r.mem, true).spawn && !s.on_frame(r.mem, true).spawn, "delay 3: frames 1-2 wait");
-    const auto f = s.on_frame(r.mem, true);
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kP2Only).spawn, "P3 pad not connected");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "delay 3: frames 1-2 wait");
+    const auto f = s.on_frame(r.mem, kBoth);
     test::require(f.spawn && f.stage == 0x10001000 && f.bodies.source == p2, "frame 3 spawns with the stage");
-    test::require(s.pending() && !s.on_frame(r.mem, true).spawn, "one spawn in flight at a time");
+    test::require(s.pending() && !s.on_frame(r.mem, kBoth).spawn, "one spawn in flight at a time");
     // the guest SpawnPlayer made a body with number 1 (controller 1) and bumped the count
     const uint32_t body = r.add(1, 1);
     r.mem.write32(0x10001000 + 0xF4, 3, 0);
@@ -150,18 +155,18 @@ void test_spawn_cycle() {
     test::require(r.mem.read32(body + 0x574, 0) == 2 && r.count() == 2 && !s.pending() && s.spawns() == 1,
                   "controller id 2, count back to 2");
     for (int i = 0; i < 10; ++i) {
-        const auto g = s.on_frame(r.mem, true);
+        const auto g = s.on_frame(r.mem, kBoth);
         test::require(!g.spawn && g.bodies.shadow == body && g.bodies.source == p2, "shadow present: no spawn");
     }
     // the game resets the controller id: the shadow keeps its own
     r.mem.write32(body + 0x574, 1, 0);
-    const auto g = s.on_frame(r.mem, true);
+    const auto g = s.on_frame(r.mem, kBoth);
     test::require(g.bodies.shadow == body && g.bodies.source == p2, "remembered body stays the shadow");
     test::require(r.mem.read32(body + 0x574, 0) == 2 && s.device_fixes() == 1, "controller id restored");
     // the body is gone (death / level exit): respawn after the delay
     r.remove(body);
-    test::require(!s.on_frame(r.mem, true).spawn && !s.on_frame(r.mem, true).spawn, "respawn waits");
-    test::require(s.on_frame(r.mem, true).spawn, "respawn");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "respawn waits");
+    test::require(s.on_frame(r.mem, kBoth).spawn, "respawn");
     test::require(!s.after_spawn(r.mem, 0x10001000, 0) && !s.pending() && s.spawns() == 1, "a failed spawn");
 }
 
@@ -169,10 +174,10 @@ void test_waits_reset() {
     Rig r;
     sh::Shadow s(sh::parse_spec(kSpec));
     r.add(1, 1);
-    test::require(!s.on_frame(r.mem, true).spawn && !s.on_frame(r.mem, true).spawn, "2 frames");
-    test::require(!s.on_frame(r.mem, false).spawn, "disconnect resets the wait");
-    test::require(!s.on_frame(r.mem, true).spawn && !s.on_frame(r.mem, true).spawn, "waits again");
-    test::require(s.on_frame(r.mem, true).spawn, "full delay after the reconnect");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "2 frames");
+    test::require(!s.on_frame(r.mem, kP2Only).spawn, "disconnect resets the wait");
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "waits again");
+    test::require(s.on_frame(r.mem, kBoth).spawn, "full delay after the reconnect");
 }
 
 void test_count_guard() {
@@ -180,10 +185,10 @@ void test_count_guard() {
     sh::Shadow s(sh::parse_spec(kSpec));
     r.add(1, 1);
     r.mem.write32(0x10001000 + 0xF4, 1, 0);  // a 1-player count with a number-1 body (demo, scene change)
-    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, true).spawn, "count <= source: no spawn");
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "count <= source: no spawn");
     r.mem.write32(0x10000000, 0, 0);
     r.mem.write32(0x10001000 + 0xF4, 2, 0);
-    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, true).spawn, "no stage: no spawn");
+    for (int i = 0; i < 10; ++i) test::require(!s.on_frame(r.mem, kBoth).spawn, "no stage: no spawn");
 }
 
 void test_savestate_adopt() {
@@ -193,7 +198,7 @@ void test_savestate_adopt() {
     r.add(1, 1);
     const uint32_t old = r.add(1, 2);  // a shadow from before the load
     for (int i = 0; i < 10; ++i) {
-        const auto f = s.on_frame(r.mem, true);
+        const auto f = s.on_frame(r.mem, kBoth);
         test::require(!f.spawn && f.bodies.shadow == old, "adopted, not spawned again");
     }
 }
@@ -204,6 +209,51 @@ void test_after_spawn_count_floor() {
     const uint32_t body = r.add(1, 1);
     r.mem.write32(0x10001000 + 0xF4, 0, 0);
     test::require(s.after_spawn(r.mem, 0x10001000, body) && r.count() == 0, "count never wraps below 0");
+}
+void test_pick_device() {
+    sh::Shadow s(sh::parse_spec(kSpec));  // channel 1 = controller id 2
+    test::require(s.pick_device(0b11, 1) == 2, "the spec channel");
+    test::require(s.pick_device(0b11, 2) == 1, "P2 confirmed on channel 1: the shadow takes channel 0");
+    test::require(s.pick_device(0b01, 1) == 0 && s.pick_device(0, 1) == 0, "nothing free = 0");
+    test::require(s.pick_device(0b1101, 1) == 3, "the lowest other connected channel");
+    test::require(s.pick_device(0b10, 5) == 2, "P2 on the GamePad (5)");
+}
+
+void test_device_follows_source() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(kSpec));
+    const uint32_t p2 = r.add(1, 2);  // P2 confirmed on the Mac's player-3 controller
+    test::require(!s.on_frame(r.mem, kBoth).spawn && !s.on_frame(r.mem, kBoth).spawn, "delay");
+    const auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.spawn && f.device == 1, "spawn on the free channel 0");
+    const uint32_t body = r.add(1, 1);
+    test::require(s.after_spawn(r.mem, f.stage, body) && r.mem.read32(body + 0x574, 0) == 1, "controller id 1");
+    const auto g = s.on_frame(r.mem, kBoth);
+    test::require(g.bodies.source == p2 && g.bodies.shadow == body && s.device_fixes() == 0, "stable");
+}
+
+void test_partner() {
+    Rig r;
+    sh::Shadow s(sh::parse_spec(std::string(kSpec) + ",partner=9A0"));
+    const uint32_t p1 = r.add(0, 5);
+    r.mem.write32(p1 + 0, 0xAAAA0001, 0);
+    r.mem.write32(p1 + 4, 0xBBBB0002, 0);
+    r.add(1, 1);
+    const uint32_t body = r.add(1, 2);
+    auto f = s.on_frame(r.mem, kBoth);
+    test::require(f.bodies.first == p1 && f.bodies.shadow == body, "player 1 found");
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0001 && r.mem.read32(body + 0x9A4, 0) == 0xBBBB0002 &&
+                      s.partner_sets() == 1,
+                  "the shadow's partner handle = player 1's");
+    s.on_frame(r.mem, kBoth);
+    test::require(s.partner_sets() == 1, "written once while it holds");
+    r.mem.write32(p1 + 0, 0xAAAA0003, 0);  // player 1 respawned
+    s.on_frame(r.mem, kBoth);
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0xAAAA0003 && s.partner_sets() == 2, "follows player 1");
+    sh::Shadow none(sh::parse_spec(kSpec));
+    r.mem.write32(body + 0x9A0, 0, 0);
+    none.on_frame(r.mem, kBoth);
+    test::require(r.mem.read32(body + 0x9A0, 0) == 0 && none.partner_sets() == 0, "no partner key: untouched");
 }
 } // namespace
 
@@ -218,6 +268,9 @@ int main() {
     test_count_guard();
     test_savestate_adopt();
     test_after_spawn_count_floor();
+    test_partner();
+    test_pick_device();
+    test_device_follows_source();
     std::puts("shadow_player_test: ok");
     return 0;
 }

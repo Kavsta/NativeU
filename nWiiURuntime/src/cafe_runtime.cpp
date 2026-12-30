@@ -294,20 +294,25 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
             return false;
         }
         const auto& sp = run.shadow->spec();
-        std::fprintf(stderr, "SHADOW on: an extra body with number %u, controller id %u (KPAD channel %u), spawn %08X\n",
-                     sp.source, sp.shadow_device, sp.channel, sp.spawn);
+        std::fprintf(stderr, "SHADOW on: an extra body with number %u, KPAD channel %u (controller id %u), spawn %08X%s\n",
+                     sp.source, sp.channel, sp.channel + 1, sp.spawn, sp.partner != 0 ? ", partner = player 1" : "");
     }
     shadow::Shadow& sh = *run.shadow;
-    const bool connected = padscore.player_connected(sh.spec().channel);
+    uint32_t connected = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        if (padscore.player_connected(c)) connected |= 1u << c;
+    }
     const shadow::Shadow::Frame f = sh.on_frame(memory, connected);
     const bool log = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_LOG") != nullptr;
     const bool dump = NWII_CACHED_GETENV("NWIIU_SHADOW_PLAYER_DUMP") != nullptr;
     ++run.frames;
     if (log && run.frames % 300 == 0) {
-        std::fprintf(stderr, "SHADOW frame=%llu players=%u source=%08X shadow=%08X connected=%d spawns=%llu device_fixes=%llu\n",
-                     static_cast<unsigned long long>(run.frames), f.bodies.players, f.bodies.source, f.bodies.shadow,
-                     connected ? 1 : 0, static_cast<unsigned long long>(sh.spawns()),
-                     static_cast<unsigned long long>(sh.device_fixes()));
+        std::fprintf(stderr, "SHADOW frame=%llu players=%u p1=%08X source=%08X (dev %u) shadow=%08X (dev %u) kpad=%X spawns=%llu "
+                             "device_fixes=%llu partner_sets=%llu\n",
+                     static_cast<unsigned long long>(run.frames), f.bodies.players, f.bodies.first, f.bodies.source,
+                     f.bodies.source_device, f.bodies.shadow, f.device, connected,
+                     static_cast<unsigned long long>(sh.spawns()), static_cast<unsigned long long>(sh.device_fixes()),
+                     static_cast<unsigned long long>(sh.partner_sets()));
     }
     if (dump && run.frames % 600 == 0 && f.bodies.shadow != 0) {
         shadow_dump(memory, "source", f.bodies.source);
@@ -315,8 +320,8 @@ bool shadow_frame(CPUContext& cpu, GuestMemory& memory, Machine& machine, CafePa
     }
     if (!f.spawn) return false;
     const uint32_t stage = f.stage;
-    std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X\n", stage, sh.spec().source,
-                 f.bodies.source);
+    std::fprintf(stderr, "SHADOW spawn: SpawnPlayer(stage=%08X, %u) next to %08X, controller id %u\n", stage,
+                 sh.spec().source, f.bodies.source, f.device);
     machine.call_guest_function(cpu, sh.spec().spawn, stage, sh.spec().source,
         [&memory, owner, stage, dump, source = f.bodies.source](CPUContext&, uint32_t player) {
             ShadowRun& r = shadow_run(owner);

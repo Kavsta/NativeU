@@ -18,10 +18,16 @@
 //     expect=915E00F4  optional: the guest word at spawn + expect_at (the
 //     expect_at=80     count store; another version installs nothing)
 //     source=1         the number the shadow shares (stats, colour, counters)
-//     shadow_device=2  the shadow's controller id
-//     channel=1        the KPAD channel of that controller: the shadow joins
-//                      while it is connected
+//     channel=1        the shadow's KPAD channel (controller id = channel + 1:
+//                      1-4 = KPAD 0-3); it joins while a KPAD channel is
+//                      connected. When the source player took that
+//                      controller (it confirmed on it in the game's
+//                      controller screen), the shadow takes the lowest other
+//                      connected channel.
 //     delay=30         frames a missing shadow waits before it is (re)spawned
+//     partner=9A0      optional: player + partner = the 8-byte partner handle
+//                      the game gives each of its two players (a copy of the
+//                      other's first 8 bytes); the shadow gets player 1's
 //
 // Each frame (the title's GamePad read on its game thread) the runtime calls
 // Shadow::on_frame. It walks the player list; when the source player is in
@@ -31,8 +37,9 @@
 // sets its controller id and takes the spawn back out of the live count (so
 // every per-number array and count stays as the game knows it).
 //
-// A shadow is the remembered body, or after a savestate load any body with
-// the source number and the shadow controller id.
+// The source is the first body with the source number in list order (the
+// game spawned it); the shadow is the remembered body, or after a savestate
+// load the second body with that number (it was spawned after the source).
 
 #include "runtime/memory.h"
 
@@ -47,7 +54,7 @@ namespace nwii::runtime::shadow {
 
 struct Spec {
     uint32_t stage = 0, count = 0, objmgr = 0, list = 0, number = 0, device = 0, spawn = 0;
-    uint32_t source = 1, shadow_device = 2, channel = 1, delay = 30, expect_at = 0;
+    uint32_t source = 1, channel = 1, delay = 30, expect_at = 0, partner = 0;
     bool has_expect = false;
     uint32_t expect = 0;
 };
@@ -82,9 +89,9 @@ inline Spec parse_spec(std::string_view text) {
             {"objmgr", &Spec::objmgr, 4, 16}, {"list", &Spec::list, 8, 16},
             {"number", &Spec::number, 16, 16}, {"device", &Spec::device, 32, 16},
             {"spawn", &Spec::spawn, 64, 16},  {"source", &Spec::source, 0, 16},
-            {"shadow_device", &Spec::shadow_device, 0, 16}, {"channel", &Spec::channel, 0, 16},
+            {"channel", &Spec::channel, 0, 16},
             {"delay", &Spec::delay, 0, 10},   {"expect", &Spec::expect, 0, 16},
-            {"expect_at", &Spec::expect_at, 0, 16},
+            {"expect_at", &Spec::expect_at, 0, 16}, {"partner", &Spec::partner, 0, 16},
         };
         bool known = false;
         for (const Key& key : keys) {
@@ -108,9 +115,11 @@ inline bool enabled_in(const char* env) {
 }
 
 struct Bodies {
+    uint32_t first = 0;   // the first body with number 0 (player 1), 0 = none
     uint32_t source = 0;  // the source player (not the shadow), 0 = none
     uint32_t shadow = 0;  // the shadow body, 0 = none
     uint32_t players = 0; // live list members seen
+    uint32_t source_device = 0;  // the source player's controller id
 };
 
 class Shadow {
@@ -132,6 +141,7 @@ public:
     // Walks the player list (bounded). Unreadable memory = no bodies.
     Bodies scan(const GuestMemory& memory) const {
         Bodies b;
+        uint32_t second = 0;
         try {
             const uint32_t mgr = memory.read32(spec_.objmgr, 0);
             if (mgr == 0) return b;
@@ -145,47 +155,76 @@ public:
                 node = memory.read32(node, 0);
                 if (obj == 0 || memory.read32(obj + 0xC, 0) != 1) continue;
                 ++b.players;
-                if (memory.read32(obj + spec_.number, 0) != spec_.source) continue;
-                const bool shadow = obj == remembered_ ||
-                                    memory.read32(obj + spec_.device, 0) == spec_.shadow_device;
-                if (shadow) {
-                    if (b.shadow == 0) b.shadow = obj;
+                const uint32_t number = memory.read32(obj + spec_.number, 0);
+                if (number == 0 && b.first == 0) b.first = obj;
+                if (number != spec_.source) continue;
+                if (obj == remembered_) {
+                    b.shadow = obj;
                 } else if (b.source == 0) {
                     b.source = obj;
+                } else if (second == 0) {
+                    second = obj;
                 }
             }
+            // no remembered body (state load, new session): the later one
+            if (b.shadow == 0) b.shadow = second;
+            if (b.source != 0) b.source_device = memory.read32(b.source + spec_.device, 0);
         } catch (const GuestFault&) {
             return {};
         }
         return b;
     }
 
+    // The shadow's controller id for this frame: the spec channel unless the
+    // source player reads it, else the lowest other connected channel; 0 =
+    // none connected. `connected`: bit c = KPAD channel c has a controller.
+    uint32_t pick_device(uint32_t connected, uint32_t source_device) const {
+        const uint32_t pref = spec_.channel + 1;
+        if ((connected >> spec_.channel) & 1u && pref != source_device) return pref;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (((connected >> c) & 1u) && c + 1 != source_device) return c + 1;
+        }
+        return 0;
+    }
+
     struct Frame {
         bool spawn = false;      // call SpawnPlayer(stage, source) now
         uint32_t stage = 0;      // its first argument
+        uint32_t device = 0;     // the shadow's controller id (0 = none connected)
         Bodies bodies;
     };
 
-    // Once per game frame. `connected` = the shadow's controller channel.
-    Frame on_frame(GuestMemory& memory, bool connected) {
+    // Once per game frame. `connected`: bit c = KPAD channel c has a controller.
+    Frame on_frame(GuestMemory& memory, uint32_t connected) {
         Frame f;
         f.bodies = scan(memory);
+        f.device = pick_device(connected, f.bodies.source_device);
         if (f.bodies.shadow != 0) {
             remembered_ = f.bodies.shadow;
             wait_ = 0;
             // the game may reset the controller id (revive, transformations):
             // the shadow keeps its own controller
             try {
-                if (memory.read32(f.bodies.shadow + spec_.device, 0) != spec_.shadow_device) {
-                    memory.write32(f.bodies.shadow + spec_.device, spec_.shadow_device, 0);
+                if (f.device != 0 && memory.read32(f.bodies.shadow + spec_.device, 0) != f.device) {
+                    memory.write32(f.bodies.shadow + spec_.device, f.device, 0);
                     ++device_fixes_;
+                }
+                // the partner handle points at player 1 (revive / carry target)
+                if (spec_.partner != 0 && f.bodies.first != 0) {
+                    for (uint32_t w = 0; w < 8; w += 4) {
+                        const uint32_t want = memory.read32(f.bodies.first + w, 0);
+                        if (memory.read32(f.bodies.shadow + spec_.partner + w, 0) != want) {
+                            memory.write32(f.bodies.shadow + spec_.partner + w, want, 0);
+                            if (w == 0) ++partner_sets_;
+                        }
+                    }
                 }
             } catch (const GuestFault&) {
             }
             return f;
         }
         remembered_ = 0;
-        if (pending_ || !connected || f.bodies.source == 0) {
+        if (pending_ || f.device == 0 || f.bodies.source == 0) {
             wait_ = 0;
             return f;
         }
@@ -204,6 +243,7 @@ public:
         if (++wait_ < spec_.delay) return f;
         wait_ = 0;
         pending_ = true;
+        spawn_device_ = f.device;
         f.spawn = true;
         f.stage = stage;
         return f;
@@ -215,7 +255,7 @@ public:
         pending_ = false;
         if (player == 0) return false;
         try {
-            memory.write32(player + spec_.device, spec_.shadow_device, 0);
+            memory.write32(player + spec_.device, spawn_device_, 0);
             const uint32_t n = memory.read32(stage + spec_.count, 0);
             if (n > 0) memory.write32(stage + spec_.count, n - 1, 0);  // the game counts its own players only
         } catch (const GuestFault&) {
@@ -228,6 +268,7 @@ public:
 
     uint64_t spawns() const { return spawns_; }
     uint64_t device_fixes() const { return device_fixes_; }
+    uint64_t partner_sets() const { return partner_sets_; }
     bool pending() const { return pending_; }
 
     static constexpr int kMaxNodes = 64;
@@ -237,8 +278,10 @@ private:
     uint32_t remembered_ = 0;
     uint32_t wait_ = 0;
     bool pending_ = false;
+    uint32_t spawn_device_ = 0;
     uint64_t spawns_ = 0;
     uint64_t device_fixes_ = 0;
+    uint64_t partner_sets_ = 0;
 };
 
 } // namespace nwii::runtime::shadow
