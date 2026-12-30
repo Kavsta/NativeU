@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: MPL-2.0
+// (swhd-base yoshihub) MPL-2.0. Host tests of runtime/src/gfx/surface_tile_copy.h (YEXP_CPU_COPY_TILES): the copy
+// by micro tile leaves the destination byte for byte as the element-by-element copy of gfx/deko/surfaces.cpp does,
+// for every thin tile mode pair, element sizes 1/2/4, colour and depth order, swizzles, whole and partial micro
+// tiles; the pairs it must refuse are refused; the word parses. Synthetic data only.
+#include "gfx/surface_tile_copy.h"
+
+#include <cstdio>
+#include <random>
+#include <vector>
+
+namespace tc = gfx::tilecopy;
+
+static int g_fail = 0;
+#define CHECK(c)                                                         \
+    do {                                                                 \
+        if (!(c)) {                                                      \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c);          \
+            g_fail++;                                                    \
+        }                                                                \
+    } while (0)
+
+struct Surf {
+    LatteAddrLib::AddrSurfaceInfo_OUT info{};
+    LatteAddrLib::CachedSurfaceAddrInfo ci{};
+    tc::Side side{};
+    uint32_t swizzle = 0;
+};
+
+// as copy_surface sets up one side (level 0, slice 0)
+static void make(Surf& s, uint32_t fmt, uint32_t w, uint32_t h, uint32_t tile, uint32_t swizzle, bool depth, uint32_t bpe) {
+    LatteAddrLib::GX2CalculateSurfaceInfo((Latte::E_GX2SURFFMT)fmt, w, h, 1, Latte::E_DIM::DIM_2D,
+                                          (Latte::E_GX2TILEMODE)tile, 0, 0, &s.info);
+    const auto tm = (Latte::E_HWTILEMODE)s.info.hwTileMode;
+    if (Latte::TM_IsMacroTiled(tm))
+        LatteAddrLib::SetupCachedSurfaceAddrInfo(&s.ci, 0, 0, bpe * 8, s.info.pitch, s.info.height, s.info.depth, 1, tm,
+                                                 depth, (swizzle >> 8) & 1, (swizzle >> 9) & 3);
+    s.side = {&s.info, tm, 0, &s.ci, depth, 0};
+    s.swizzle = swizzle;
+}
+
+// an element's offset straight from Cemu's address functions (uncached), independent of tc::element_offset
+static uint32_t ref_offset(const Surf& s, uint32_t x, uint32_t y, uint32_t bpp) {
+    const auto tm = s.side.tm;
+    if (tm == Latte::E_HWTILEMODE::TM_LINEAR_GENERAL || tm == Latte::E_HWTILEMODE::TM_LINEAR_ALIGNED)
+        return LatteAddrLib::ComputeSurfaceAddrFromCoordLinear(x, y, 0, 0, bpp, s.info.pitch, s.info.height, s.info.depth);
+    if (!Latte::TM_IsMacroTiled(tm))
+        return LatteAddrLib::ComputeSurfaceAddrFromCoordMicroTiled(x, y, 0, bpp, s.info.pitch, s.info.height, tm, s.side.depth);
+    return LatteAddrLib::ComputeSurfaceAddrFromCoordMacroTiled(x, y, 0, 0, bpp, s.info.pitch, s.info.height, 1, tm,
+                                                               s.side.depth, (s.swizzle >> 8) & 1, (s.swizzle >> 9) & 3);
+}
+
+static uint32_t fmt_of(uint32_t bpe) { return bpe == 1 ? 0x01 : bpe == 2 ? 0x07 : 0x1A; }  // R8, RG8, RGBA8
+
+// the element-by-element copy (surfaces.cpp's path), on Cemu's uncached address functions
+static void reference(uint8_t* dst, const Surf& d, const uint8_t* src, const Surf& s, uint32_t w, uint32_t h, uint32_t bpe) {
+    for (uint32_t y = 0; y < h; y++)
+        for (uint32_t x = 0; x < w; x++)
+            memcpy(dst + ref_offset(d, x, y, bpe * 8), src + ref_offset(s, x, y, bpe * 8), bpe);
+}
+
+static std::mt19937 g_rng(12345);
+static void fill(std::vector<uint8_t>& v) {
+    for (auto& b : v) b = uint8_t(g_rng());
+}
+
+// one copy: w x h elements from a (sw x sh, tile st, swizzle sz) surface into a (dw x dh, dt, dz) one
+static bool same_as_reference(uint32_t bpe, bool depth, uint32_t sw, uint32_t sh, uint32_t st, uint32_t sz, uint32_t dw,
+                              uint32_t dh, uint32_t dt, uint32_t dz, uint32_t w, uint32_t h, uint64_t* tilesOut = nullptr) {
+    Surf s, d;
+    make(s, fmt_of(bpe), sw, sh, st, sz, depth, bpe);
+    make(d, fmt_of(bpe), dw, dh, dt, dz, depth, bpe);
+    if (!tc::eligible(bpe, s.side, d.side)) {
+        printf("  not eligible: bpe %u tiles %u -> %u (hw %u -> %u)\n", bpe, st, dt, uint32_t(s.side.tm), uint32_t(d.side.tm));
+        return false;
+    }
+    std::vector<uint8_t> src(size_t(s.info.surfSize)), a(size_t(d.info.surfSize)), b;
+    fill(src);
+    fill(a);
+    b = a;
+    reference(a.data(), d, src.data(), s, w, h, bpe);
+    const uint64_t tiles = tc::copy(b.data(), d.side, src.data(), s.side, w, h, bpe);
+    if (tilesOut) *tilesOut = tiles;
+    if (a != b) {
+        size_t i = 0;
+        while (a[i] == b[i]) i++;
+        printf("  differs: bpe %u depth %d %ux%u t%u z%X -> %ux%u t%u z%X copy %ux%u: first byte %zu\n", bpe, int(depth), sw,
+               sh, st, sz, dw, dh, dt, dz, w, h, i);
+        return false;
+    }
+    return true;
+}
+
+int main() {
+    const uint32_t thin[] = {2, 4, 5, 6, 8, 9, 10, 12, 14};
+    const uint32_t swz[] = {0x000, 0x100, 0x200, 0x700, 0xD0000};
+    // every thin pair, every element size, colour and depth order, at a size with edge tiles both ways
+    int combos = 0;
+    for (uint32_t bpe : {1u, 2u, 4u})
+        for (bool depth : {false, true})
+            for (uint32_t st : thin)
+                for (uint32_t dt : thin) {
+                    const uint32_t sz = swz[(st + dt) % 5], dz = swz[(st * 3 + dt + bpe) % 5];
+                    CHECK(same_as_reference(bpe, depth, 100, 52, st, sz, 100, 52, dt, dz, 100, 52));
+                    combos++;
+                }
+    CHECK(combos == 3 * 2 * 9 * 9);
+    // the HW case: 1280x720 RG8, 2D tiled thin1, swizzle D0000 both sides, the whole level: all whole micro tiles
+    uint64_t tiles = 0;
+    CHECK(same_as_reference(2, false, 1280, 720, 4, 0xD0000, 1280, 720, 4, 0xD0000, 1280, 720, &tiles));
+    CHECK(tiles == (1280 / 8) * (720 / 8));
+    // the boot copy (RGBA8 TV buffer) and a retile 2D -> 1D
+    CHECK(same_as_reference(4, false, 1280, 720, 4, 0xD0000, 1280, 720, 4, 0xD0000, 1280, 720));
+    CHECK(same_as_reference(4, false, 640, 360, 4, 0x300, 640, 360, 2, 0, 640, 360));
+    // a part of the source into a larger destination (the rest of the destination untouched), different swizzles
+    CHECK(same_as_reference(2, false, 256, 256, 4, 0x100, 512, 300, 4, 0x600, 200, 130, &tiles));
+    CHECK(tiles == (200 / 8) * (128 / 8));
+    // tiny and edge-only copies
+    CHECK(same_as_reference(1, false, 7, 5, 4, 0, 9, 9, 4, 0x100, 7, 5, &tiles));
+    CHECK(tiles == 0);
+    CHECK(same_as_reference(4, false, 8, 8, 2, 0, 8, 8, 4, 0x200, 8, 8, &tiles));
+    CHECK(tiles == 1);
+    CHECK(same_as_reference(2, true, 1, 1, 4, 0, 1, 1, 4, 0, 1, 1));
+    CHECK(same_as_reference(2, false, 33, 17, 5, 0x500, 41, 23, 6, 0x100, 33, 17));
+
+    // refused: thick, linear, multisampled, 8- and 16-byte elements, a 3-byte one, depth vs colour
+    Surf a, b;
+    make(a, 0x07, 64, 64, 4, 0, false, 2);
+    make(b, 0x07, 64, 64, 4, 0, false, 2);
+    CHECK(tc::eligible(2, a.side, b.side));
+    CHECK(!tc::eligible(8, a.side, b.side));
+    CHECK(!tc::eligible(16, a.side, b.side));
+    CHECK(!tc::eligible(3, a.side, b.side));
+    CHECK(!tc::eligible(0, a.side, b.side));
+    for (uint32_t t : {0u, 1u, 3u, 7u, 11u, 13u, 15u}) {
+        tc::Side x = b.side;
+        x.tm = (Latte::E_HWTILEMODE)t;
+        CHECK(!tc::eligible(2, a.side, x));
+        CHECK(!tc::eligible(2, x, a.side));
+    }
+    for (uint32_t t : thin) {
+        tc::Side x = b.side;
+        x.tm = (Latte::E_HWTILEMODE)t;
+        CHECK(tc::eligible(1, a.side, x) && tc::eligible(4, x, a.side));
+    }
+    tc::Side aa = b.side;
+    aa.aa = 1;
+    CHECK(!tc::eligible(2, a.side, aa));
+    CHECK(!tc::eligible(2, aa, a.side));
+    tc::Side dep = b.side;
+    dep.depth = true;
+    CHECK(!tc::eligible(2, a.side, dep));
+    CHECK(!tc::eligible(2, dep, a.side));
+
+    // the word
+    CHECK(tc::word_parse("1"));
+    CHECK(!tc::word_parse(nullptr));
+    CHECK(!tc::word_parse(""));
+    CHECK(!tc::word_parse("0"));
+    CHECK(!tc::word_parse("2"));
+    CHECK(!tc::word_parse("10"));
+    CHECK(!tc::word_parse("1 "));
+    unsetenv("YEXP_CPU_COPY_TILES");
+    setenv("YEXP_CPU_COPY_TILES", "1", 1);
+    CHECK(tc::word_on());
+    setenv("YEXP_CPU_COPY_TILES", "0", 1);
+    CHECK(tc::word_on());  // read once
+
+    if (g_fail) {
+        printf("test_tile_copy: %d failure(s)\n", g_fail);
+        return 1;
+    }
+    printf("test_tile_copy: all passed (%d tile mode pairs)\n", combos);
+    return 0;
+}

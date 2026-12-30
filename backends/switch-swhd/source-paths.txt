@@ -43,6 +43,7 @@
 100644 runtime/src/gfx/deko/surfaces.cpp
 100644 runtime/src/gfx/deko/tex_check.h
 100644 runtime/src/gfx/deko/trans_seed.h
+100644 runtime/src/gfx/surface_tile_copy.h
 100644 runtime/src/gx2/cmd_block.h
 100644 runtime/src/gx2/gx2_cmd.h
 100644 runtime/src/gx2/gx2_core.cpp
@@ -260,6 +261,7 @@
 100644 tools/swhdbase/mutate_shader_cost.py
 100755 tools/swhdbase/mutate_so_cpu.py
 100755 tools/swhdbase/mutate_tex_check.py
+100755 tools/swhdbase/mutate_tile_copy.py
 100644 tools/swhdbase/mutate_titles.py
 100644 tools/swhdbase/mutate_yexp_pack.py
 100644 tools/swhdbase/pmcs-handheld/check_dsp.cpp
@@ -329,6 +331,8 @@
 100755 tools/swhdbase/test_so_memo.sh
 100644 tools/swhdbase/test_tex_check.cpp
 100755 tools/swhdbase/test_tex_check.sh
+100644 tools/swhdbase/test_tile_copy.cpp
+100755 tools/swhdbase/test_tile_copy.sh
 100644 tools/swhdbase/test_trans_seed.cpp
 100755 tools/swhdbase/test_trans_seed.sh
 100644 tools/swhdbase/test_variant_key_sync.py

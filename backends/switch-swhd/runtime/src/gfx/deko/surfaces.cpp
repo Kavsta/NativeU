@@ -30,6 +30,7 @@
 #include "Cafe/HW/Latte/LatteAddrLib/LatteAddrLib.h"
 #include "dk_capture.h"
 #include "gfx/render_mips.h"
+#include "gfx/surface_tile_copy.h"  // (swhd-base yoshihub) YEXP_CPU_COPY_TILES
 #include "dk_draw.h"
 #include "dk_surfaces.h"
 #include "native_snapshot.h"
@@ -2231,6 +2232,22 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
         cw >= sw && ch >= sh && sw == lw && sh == lh && si.surfSize <= (64u << 20)) {
         memmove(mem::ptr(dbase), mem::ptr(sbase), size_t(si.surfSize));
         R.perf.cpuSurfaceCopiesFast++;
+    } else if (const gfx::tilecopy::Side ts{&si, stm, srcSlice, &sci, sdepth, uint32_t(s->aa)},
+               td{&di, dtm, dstSlice, &dci, ddepth, uint32_t(d->aa)};
+               gfx::tilecopy::word_on() && gfx::tilecopy::eligible(sf.bytesPerBlock, ts, td) &&
+               (uint64_t(sbase) + si.surfSize <= dbase || uint64_t(dbase) + di.surfSize <= sbase)) {
+        // (swhd-base yoshihub) YEXP_CPU_COPY_TILES=1: thin tiled on both sides, the same element order: a micro tile
+        // per memcpy (gfx/surface_tile_copy.h; ~1/64 of the address computations). The two levels must not overlap
+        // (the element-by-element path below stages the source first; this one does not).
+        const auto tileStart = std::chrono::steady_clock::now();
+        const uint64_t tiles = gfx::tilecopy::copy((uint8_t*)mem::ptr(dbase), td, (const uint8_t*)mem::ptr(sbase), ts,
+                                                   bw, bh, sf.bytesPerBlock);
+        static int loggedTiles = 0;
+        if (loggedTiles++ < 24)
+            LOG("[dk] CPU copy by micro tile %08X -> %08X: %ux%u, format %X -> %X, tile %u -> %u, %llu whole tiles: %.2f ms "
+                "(YEXP_CPU_COPY_TILES)", sbase, dbase, cw, ch, uint32_t(s->format.value()), uint32_t(d->format.value()),
+                uint32_t(stm), uint32_t(dtm), (unsigned long long)tiles,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tileStart).count());
     } else {
     const auto slowStart = std::chrono::steady_clock::now();
     std::vector<uint8_t> rows(size_t(bw) * bh * sf.bytesPerBlock);
@@ -2248,6 +2265,19 @@ void copy_surface(uint32_t srcAddr, uint32_t srcMip, uint32_t srcSlice, uint32_t
             "slice %u -> %u, pitch %u/%u: %.2f ms", sbase, dbase, cw, ch, sw, sh, lw, lh, uint32_t(s->format.value()),
             uint32_t(d->format.value()), uint32_t(stm), uint32_t(dtm), sswz, dswz, srcSlice, dstSlice, si.pitch, di.pitch,
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - slowStart).count());
+    // (swhd-base yoshihub, diagnosis) why the whole-level memmove above did not apply, and what the renderer holds at
+    // the source address (a GPU image there that is not GPU-written, or none)
+    if (logged <= 24) {
+        const Surface* at = nullptr;
+        for (const Surface* image : S.list)
+            if (image->addr == sbase && (!at || image->writeSeq > at->writeSeq)) at = image;
+        LOG("[dk] CPU copy %08X: height %u/%u depth %u/%u size %llu/%llu aa %u/%u dim %u/%u resFlag %X/%X depth-order %d/%d; "
+            "image at the source: %s %ux%u format %X gpuWritten %d", sbase, si.height, di.height, si.depth, di.depth,
+            (unsigned long long)si.surfSize, (unsigned long long)di.surfSize, uint32_t(s->aa), uint32_t(d->aa),
+            uint32_t(s->dim.value()), uint32_t(d->dim.value()), uint32_t(s->resFlag), uint32_t(d->resFlag), int(sdepth),
+            int(ddepth), at ? "yes" : "none", at ? at->width : 0, at ? at->height : 0, at ? at->format : 0,
+            at ? int(at->gpuWritten) : -1);
+    }
     }
     for (Surface* image : S.list)
         if (image->addr == dbase) {
